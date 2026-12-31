@@ -52,8 +52,16 @@ public final class StageLedger {
   private static final BigDecimal MAX_BONUS_FACTOR = BigDecimal.valueOf(100);
 
   public static long net(long base, String rate) {
-    var delta =
-        rate == null || rate.isBlank() ? BigDecimal.ZERO : new BigDecimal(rate.trim());
+    BigDecimal delta;
+    if (rate == null || rate.isBlank()) {
+      delta = BigDecimal.ZERO;
+    } else {
+      try {
+        delta = new BigDecimal(rate.trim());
+      } catch (NumberFormatException ex) {
+        throw new IllegalArgumentException("Invalid clear bonus rate: " + rate, ex);
+      }
+    }
     var factor = BigDecimal.ONE.add(delta);
     if (base < 0 || factor.signum() < 0 || factor.compareTo(MAX_BONUS_FACTOR) > 0) {
       throw new IllegalArgumentException("Invalid clear bonus");
@@ -98,6 +106,7 @@ public final class StageLedger {
       long soloBridge)
       throws Exception {
     createTables(connection);
+    long goldDiff = Math.subtractExact(nativeValue.netGold, nativeValue.gold);
     int launch = ExperiencePolicy.get(connection);
     writeExperience(connection, role, run, before, after, nativeValue, launch,
         experienceCeiling(connection), soloBridge);
@@ -108,7 +117,7 @@ public final class StageLedger {
         "GOLD",
         before.gold,
         nativeValue.gold,
-        nativeValue.netGold - nativeValue.gold,
+        goldDiff,
         cardGold,
         soloGold,
         0,
@@ -153,6 +162,7 @@ public final class StageLedger {
     long full =
         Math.addExact(
             before.xp, Math.addExact(Math.multiplyExact(nativeValue.netXp, launch), soloBridge));
+    long capDelta = full > ceiling ? Math.negateExact(Math.subtractExact(full, ceiling)) : 0L;
     row(
         connection,
         role,
@@ -160,10 +170,10 @@ public final class StageLedger {
         "XP",
         before.xp,
         Math.multiplyExact(nativeValue.xp, launch),
-        Math.multiplyExact(nativeValue.netXp - nativeValue.xp, launch),
+        Math.multiplyExact(Math.subtractExact(nativeValue.netXp, nativeValue.xp), launch),
         0,
         soloBridge,
-        -Math.max(0L, full - ceiling),
+        capDelta,
         after.xp);
   }
 

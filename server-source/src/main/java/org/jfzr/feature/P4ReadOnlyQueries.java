@@ -25,9 +25,6 @@ final class P4ReadOnlyQueries {
           Map.entry(0x2f1a, new Shape(0, 0x8515)),
           Map.entry(0x7c2a, new Shape(1, 0xc2cc)),
           Map.entry(0xd84b, new Shape(0, 0xc6f4)),
-          Map.entry(0xa6b6, new Shape(0, 0x07f6)),
-          Map.entry(0x2427, new Shape(0, 0x5d87)),
-          Map.entry(0x1803, new Shape(0, 0x54ef)),
           Map.entry(0xadd9, new Shape(4, 0x3fd1)),
           Map.entry(0xcea8, new Shape(0, 0x9f7a)),
           // Auto-sent by JFZR.exe RankSystem::VillageLoadEnd (@ 0x01a21520) on every village load:

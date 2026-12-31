@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import org.jfzr.data.Database;
+import org.jfzr.feature.SkillTabSnapshotStore;
 import org.jfzr.protocol.SdbSectorReader;
 
 public final class CharacterPromotionDao {
@@ -151,6 +152,116 @@ public final class CharacterPromotionDao {
     return PromotionNpcRules.summonAllowed(db, stageId, npcId, trainerId);
   }
 
+  public boolean canSummonTrialTrainer(
+      long characterId, String stageId, String mentorNpcId, String trainerNpcId) {
+    if (characterId <= 0 || isBlank(stageId) || isBlank(mentorNpcId) || isBlank(trainerNpcId)
+        || !summonAllowed(stageId, mentorNpcId, trainerNpcId)) {
+      return false;
+    }
+    try (var connection = db.open()) {
+      String baseClass = creatableClass(connection, characterId);
+      if (baseClass == null) {
+        return false;
+      }
+      int level = eligibleCharacterLevel(connection, characterId);
+      if (level < 0) {
+        return false;
+      }
+      for (String questId : localNpcQuests(connection, stageId, trainerNpcId)) {
+        if (trialQuestEligible(connection, characterId, baseClass, level, questId)) {
+          return true;
+        }
+      }
+      return false;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read trial trainer eligibility failed", failure);
+    }
+  }
+
+  private static boolean isBlank(String value) {
+    return value == null || value.isBlank();
+  }
+
+  private static int eligibleCharacterLevel(Connection connection, long characterId)
+      throws java.sql.SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT ch.level FROM game_character ch WHERE ch.id=?"
+            + " AND NOT EXISTS(SELECT 1 FROM character_class_change cc WHERE cc.character_id=ch.id)")) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : -1;
+      }
+    }
+  }
+
+  private static List<String> localNpcQuests(
+      Connection connection, String stageId, String trainerNpcId) throws java.sql.SQLException {
+    var quests = new ArrayList<String>();
+    try (var query = connection.prepareStatement(
+        "SELECT quest_id FROM promotion_local_npc WHERE stage_id=? AND npc_id=?")) {
+      query.setString(1, stageId);
+      query.setString(2, trainerNpcId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          quests.add(rows.getString(1));
+        }
+      }
+    }
+    return quests;
+  }
+
+  private static boolean trialQuestEligible(
+      Connection connection, long characterId, String baseClass, int level, String questId)
+      throws Exception {
+    if (completedPromotionAncestor(connection, characterId, questId)) {
+      return false;
+    }
+    var rule = QuestRulesDao.find(connection, questId);
+    if (rule == null || level < rule.level()) {
+      return false;
+    }
+    var classes = rule.accept().child("Classes").strings();
+    if (!classes.isEmpty() && !classes.contains(baseClass)) {
+      return false;
+    }
+    String state = characterQuestState(connection, characterId, questId);
+    if (state != null) {
+      return "AVAILABLE".equals(state) || "ACCEPTED".equals(state) || "COMPLETABLE".equals(state);
+    }
+    return precedingQuestsCompleted(connection, characterId, rule.accept());
+  }
+
+  private static String characterQuestState(
+      Connection connection, long characterId, String questId) throws java.sql.SQLException {
+    try (var query = connection.prepareStatement(
+        "SELECT state FROM character_quest WHERE character_id=? AND quest_id=?")) {
+      query.setLong(1, characterId);
+      query.setString(2, questId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  private static boolean precedingQuestsCompleted(
+      Connection connection, long characterId, QuestRulesDao.Value accept) throws java.sql.SQLException {
+    for (String prior : accept.child("PrecedingQuests").strings()) {
+      if (!completedPromotionAncestor(connection, characterId, prior)) {
+        return false;
+      }
+    }
+    var alternatives = accept.child("PrecedingQuestsTypeOr").strings();
+    if (alternatives.isEmpty()) {
+      return true;
+    }
+    for (String alternative : alternatives) {
+      if (completedPromotionAncestor(connection, characterId, alternative)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public String templateClass(String templateClassKey) {
     try (Connection connection = this.db.open();
         PreparedStatement findClassInfo =
@@ -202,7 +313,7 @@ public final class CharacterPromotionDao {
       throws java.sql.SQLException {
     try (PreparedStatement findCharacterSkill =
         connection.prepareStatement(
-            "SELECT skill_id,slot_order FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'")) {
+            "SELECT skill_id,slot_order FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'")) {
       findCharacterSkill.setLong(1, grantId);
 
       try (ResultSet currentRows = findCharacterSkill.executeQuery()) {
@@ -229,7 +340,7 @@ public final class CharacterPromotionDao {
 
     try (PreparedStatement deleteCharacterSkill =
         connection.prepareStatement(
-            "DELETE FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'")) {
+            "DELETE FROM character_skill WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'")) {
       deleteCharacterSkill.setLong(1, grantId);
       deleteCharacterSkill.executeUpdate();
     }
@@ -357,6 +468,7 @@ public final class CharacterPromotionDao {
     }
 
     SkillGrowthDao.synchronize(connection, grantId);
+    SkillTabSnapshotStore.clearSnapshots(connection, grantId);
 
     try (PreparedStatement insertCharacterClassChange =
         connection.prepareStatement(
@@ -452,10 +564,10 @@ public final class CharacterPromotionDao {
         && hasSpendingIdColumn(db);
     String sql = withCursor
         ? "SELECT COALESCE(SUM(sp_cost),0) FROM character_skill_spending"
-            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'"
+            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'"
             + " AND id>COALESCE((SELECT last_id FROM character_skill_reset_mark WHERE character_id=?),0)"
         : "SELECT COALESCE(SUM(sp_cost),0) FROM character_skill_spending"
-            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'";
+            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'";
     try (var query = db.prepareStatement(sql)) {
       query.setLong(1, characterId);
       if (withCursor) {

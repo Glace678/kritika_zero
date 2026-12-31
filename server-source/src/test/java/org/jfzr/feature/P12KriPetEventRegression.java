@@ -94,12 +94,47 @@ public final class P12KriPetEventRegression {
     try (Connection connection = database.open();
         Statement statement = connection.createStatement()) {
       statement.execute(
+          "CREATE TABLE IF NOT EXISTS game_character("
+              + "id INTEGER PRIMARY KEY, name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 60, "
+              + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      statement.execute(
           "CREATE TABLE IF NOT EXISTS character_inventory ("
               + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
               + "character_id INTEGER NOT NULL,"
+              + "slot_key INTEGER NOT NULL DEFAULT 0,"
+              + "slot_index INTEGER NOT NULL DEFAULT 0,"
+              + "item_serial INTEGER NOT NULL DEFAULT 0,"
+              + "item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+              + "tab INTEGER NOT NULL DEFAULT 2,"
+              + "item_row_id INTEGER NOT NULL DEFAULT 201,"
               + "item_id TEXT NOT NULL,"
               + "stack_count INTEGER NOT NULL,"
-              + "equipped INTEGER NOT NULL DEFAULT 0)");
+              + "equipped INTEGER NOT NULL DEFAULT 0,"
+              + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+              + "durability REAL NOT NULL DEFAULT 100,"
+              + "grade TEXT NOT NULL DEFAULT 'NORMAL',"
+              + "option_choice TEXT NOT NULL DEFAULT '')");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+      statement.execute(
+          "INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml', 1, 24, 0)");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+              + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+      statement.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES ('MATERIAL', 2, 'ROLE')");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+              + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+              + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      statement.execute(
+          "INSERT OR IGNORE INTO ItemInfo VALUES (101, '"
+              + P12KriPetEventService.EVOLUTION_REWARD_ITEM_ID
+              + "', 'MATERIAL', 99, 99, 'RARE', 100.0)");
     }
   }
 
@@ -109,15 +144,23 @@ public final class P12KriPetEventRegression {
 
   private static void addItem(Database database, int characterId, String itemId, int count)
       throws Exception {
-    try (Connection connection = database.open();
-        PreparedStatement statement =
-            connection.prepareStatement(
-                "INSERT INTO character_inventory(character_id, item_id, stack_count, equipped) "
-                    + "VALUES (?, ?, ?, 0)")) {
-      statement.setInt(1, characterId);
-      statement.setString(2, itemId);
-      statement.setInt(3, count);
-      statement.executeUpdate();
+    try (Connection connection = database.open()) {
+      try (PreparedStatement ensureChar =
+          connection.prepareStatement(
+              "INSERT OR IGNORE INTO game_character(id, name, level, gold, dia) "
+                  + "VALUES (?, 'KriPetHero', 60, 0, 0)")) {
+        ensureChar.setInt(1, characterId);
+        ensureChar.executeUpdate();
+      }
+      try (PreparedStatement statement =
+          connection.prepareStatement(
+              "INSERT INTO character_inventory(character_id, item_id, stack_count, equipped) "
+                  + "VALUES (?, ?, ?, 0)")) {
+        statement.setInt(1, characterId);
+        statement.setString(2, itemId);
+        statement.setInt(3, count);
+        statement.executeUpdate();
+      }
     }
   }
 

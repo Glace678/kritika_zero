@@ -16,6 +16,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.GuildMigration;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 
 public final class Phase18GuildEquipmentParity {
   private static void check(boolean condition, String reason) {
@@ -107,8 +108,38 @@ public final class Phase18GuildEquipmentParity {
     }
   }
 
+  private static void verifyOrdinaryCreationLedger(Database db, GuildDao store, long guildOid) throws Exception {
+    String key = "guild:creation:gold:" + guildOid;
+    check(count(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=4224 AND request_key='" + key + "'") == 1,
+        "missing non-solo guild creation ledger tx");
+    check(count(db, "SELECT count(*) FROM economy_double_entry_journal j JOIN economy_ledger_tx t ON t.tx_id=j.tx_id "
+        + "WHERE t.request_key='" + key + "' AND j.reason_opcode=4224 AND j.source_account='character:21' "
+        + "AND j.sink_account='system:guild_creation' AND j.asset_type='GOLD' AND j.item_uid=0 "
+        + "AND j.side=-1 AND j.delta_amount=-100 AND j.balance_after=900") == 1,
+        "missing non-solo guild creation debit leg");
+    check(count(db, "SELECT count(*) FROM economy_double_entry_journal j JOIN economy_ledger_tx t ON t.tx_id=j.tx_id "
+        + "WHERE t.request_key='" + key + "' AND j.reason_opcode=4224 AND j.source_account='character:21' "
+        + "AND j.sink_account='system:guild_creation' AND j.asset_type='GOLD' AND j.item_uid=0 "
+        + "AND j.side=1 AND j.delta_amount=100 AND j.balance_after=100") == 1,
+        "missing non-solo guild creation credit leg");
+    sql(db, "INSERT INTO game_character VALUES(24,25,500)");
+    check(store.create(24, "Practice", "memo").result() == 4, "duplicate guild name rejected");
+    check(store.create(23, "PoorGuild", "memo").result() == 5, "insufficient gold rejected");
+    check(count(db, "SELECT gold FROM game_character WHERE id=24") == 500, "duplicate failure changed gold");
+    check(count(db, "SELECT gold FROM game_character WHERE id=23") == 10, "insufficient gold failure changed gold");
+    sql(db, "UPDATE guild_rule SET value='0' WHERE key='CostToCreateGuild'");
+    var free = store.create(24, "FreeGuild", "memo");
+    check(free.changed() && free.result() == 0, "free guild creation");
+    check(count(db, "SELECT gold FROM game_character WHERE id=24") == 500, "free creation debited gold");
+    check(count(db, "SELECT count(*) FROM economy_ledger_tx") == 1, "failed or free creation wrote ledger tx");
+    check(count(db, "SELECT count(*) FROM economy_double_entry_journal") == 2,
+        "failed or free creation wrote journal rows");
+  }
+
   private static void ordinaryCreate(Path root, String mode) throws Exception {
     try (var db = new Database(root.resolve("owned-guild-creation.db").toString())) {
+      check(!db.solo().enabled() && UnifiedGameLedgerRepository.enabled(),
+          "ordinary creation test requires non-solo mode with unified ledger enabled");
       creationSetup(db);
       var store = new GuildDao(db);
       if (mode.equals("normal")) {
@@ -118,6 +149,8 @@ public final class Phase18GuildEquipmentParity {
         check(store.create(99, "Practice", "memo").result() == 1, "unknown role");
         check(store.create(22, "Practice", "memo").result() == 6, "original level rule");
         check(store.create(23, "Practice", "memo").result() == 5, "original cost rule");
+        check(count(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_ledger_tx'") == 0,
+            "rejected creations initialized ledger");
       } else {
         String fault = switch (mode) {
           case "fee-rewrite" -> "CREATE TRIGGER fault AFTER UPDATE OF gold ON game_character"
@@ -133,6 +166,8 @@ public final class Phase18GuildEquipmentParity {
         check(count(db, "SELECT gold FROM game_character WHERE id=21") == 1000, "failed debit changed balance");
         check(count(db, "SELECT count(*) FROM game_guild") == 0, "failed creation left guild");
         check(count(db, "SELECT count(*) FROM guild_member") == 0, "failed creation left member");
+        check(count(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_ledger_tx'") == 0,
+            "rolled-back creation left ledger");
         sql(db, "DROP TRIGGER fault");
       }
       var created = store.create(21, "Practice", "memo");
@@ -141,6 +176,7 @@ public final class Phase18GuildEquipmentParity {
       check(count(db, "SELECT gold FROM game_character WHERE id=21") == 900, "exactly one debit");
       check(count(db, "SELECT count(*) FROM guild_member") == 1, "exactly one membership");
       check(count(db, "SELECT gold FROM game_character WHERE id=22") == 1000, "another role changed");
+      verifyOrdinaryCreationLedger(db, store, created.guild().oid());
       System.out.println("PASS ordinary guild creation " + mode);
     }
   }
@@ -334,17 +370,143 @@ public final class Phase18GuildEquipmentParity {
     String flag = "jfzr.p14.ordinaryEquipmentPresets";
     String prior = System.getProperty(flag);
     System.setProperty(flag, "true");
-    try (var db = new Database(folder.resolve("presets.sqlite").toString(), rules)) {
-      presetSchema(db);
-      var store = new EquipmentPresetDao(db);
-      check(store.save(owner, 1).isEmpty(), "genuinely empty preset");
-      verifyPresetWrites(db, store, owner, scenario);
+    try {
+      try (var db = new Database(folder.resolve("presets.sqlite").toString(), rules)) {
+        presetSchema(db);
+        var store = new EquipmentPresetDao(db);
+        check(store.save(owner, 1).isEmpty(), "genuinely empty preset");
+        verifyPresetWrites(db, store, owner, scenario);
+      }
+      if (scenario.equals("all") || scenario.equals("preset-expire")) {
+        verifyPresetExpiry(folder, rules, owner);
+      }
     } finally {
       if (prior == null) {
         System.clearProperty(flag);
       } else {
         System.setProperty(flag, prior);
       }
+    }
+  }
+
+  private static void presetExpirySchema(Database db) throws Exception {
+    sql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,"
+            + "class_id INTEGER,level INTEGER,delete_at INTEGER)",
+        "CREATE TABLE ClassInfo(ClassType TEXT,EquipCategories TEXT)",
+        "CREATE TABLE ItemInfo(row_id INTEGER,Id TEXT,EquipInfo_EquipPart TEXT,"
+            + "EquipInfo_EquipCategory TEXT,EquipInfo_LimitLevel TEXT,StatusCondition_key TEXT)",
+        "CREATE TABLE equipment_slot_map(slot_index INTEGER,inventory_tab TEXT,equip_tab TEXT,"
+            + "enabled INTEGER,tab_index INTEGER,slot TEXT,required_unlock TEXT)",
+        "CREATE TABLE inventory_tab_map(code TEXT,scope TEXT,tab_value INTEGER)",
+        "CREATE TABLE character_inventory_expansion(character_id INTEGER,paid_expand_level INTEGER)",
+        "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER,SlotSize INTEGER,"
+            + "CashInventoryNumber INTEGER,src_file TEXT)",
+        "CREATE TABLE character_equipment(character_id INTEGER,slot TEXT,equip_id INTEGER,"
+            + "instance_id INTEGER,source TEXT,updated_at TEXT)",
+        "CREATE TABLE character_inventory(id INTEGER,character_id INTEGER,tab INTEGER,"
+            + "slot_index INTEGER,slot_key INTEGER,item_row_id INTEGER,item_id TEXT,"
+            + "stack_count INTEGER,option_choice TEXT,equipped INTEGER,item_serial INTEGER,"
+            + "item_serial_hi INTEGER,expire_time TEXT)",
+        "INSERT INTO game_character VALUES(77,8,1,50,NULL)",
+        "INSERT INTO ClassInfo VALUES('1','EQ')",
+        "INSERT INTO InventoryExtendLevelInfo VALUES(1,1,0,'GeneralInfo_CN.xml')",
+        "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB','ROLE',4)",
+        "INSERT INTO equipment_slot_map VALUES(0,'EQUIPMENT_TAB','BASIC',1,0,'HEAD',''),"
+            + "(1,'EQUIPMENT_TAB','BASIC',1,0,'BODY',''),"
+            + "(2,'EQUIPMENT_TAB','BASIC',1,0,'MAIN_WEAPON',''),"
+            + "(3,'EQUIPMENT_TAB','BASIC',1,0,'GLOVES',''),"
+            + "(4,'EQUIPMENT_TAB','BASIC',1,0,'SHOES','')",
+        "INSERT INTO ItemInfo VALUES(101,'hat_exp','HEAD','EQ','(1,70)',''),"
+            + "(102,'shirt_fut','BODY','EQ','(1,70)',''),"
+            + "(103,'blade_perm','MAIN_WEAPON','EQ','(1,70)',''),"
+            + "(104,'glove_empty','GLOVES','EQ','(1,70)',''),"
+            + "(105,'shoe_bad','SHOES','EQ','(1,70)','')",
+        "INSERT INTO character_inventory VALUES"
+            + "(21,77,4,-1,0,101,'hat_exp',1,'',1,2001,0,'2020-01-01 00:00:00'),"
+            + "(22,77,4,-1,0,102,'shirt_fut',1,'',1,2002,0,'2099-01-01 00:00:00'),"
+            + "(23,77,4,-1,0,103,'blade_perm',1,'',1,2003,0,NULL),"
+            + "(24,77,4,-1,0,104,'glove_empty',1,'',1,2004,0,''),"
+            + "(25,77,4,-1,0,105,'shoe_bad',1,'',1,2005,0,'invalid-time')",
+        "INSERT INTO character_equipment VALUES(77,'HEAD',101,21,'seed',''),"
+            + "(77,'BODY',102,22,'seed',''),(77,'MAIN_WEAPON',103,23,'seed',''),"
+            + "(77,'GLOVES',104,24,'seed',''),(77,'SHOES',105,25,'seed','')");
+  }
+
+  private static void verifyPresetExpiry(
+      Path folder, org.jfzr.balance.SoloBalance rules, EquipmentPresetDao.Owner owner)
+      throws Exception {
+    Path expiryDb = folder.resolve("presets-expiry.sqlite");
+    try (var db = new Database(expiryDb.toString(), rules)) {
+      presetExpirySchema(db);
+      var store = new EquipmentPresetDao(db);
+      var saved1 = store.save(owner, 1);
+      var expected1 = List.of(
+          new EquipmentPresetDao.Slot(1, 2002),
+          new EquipmentPresetDao.Slot(2, 2003),
+          new EquipmentPresetDao.Slot(3, 2004));
+      check(saved1.equals(expected1), "save must filter expired and malformed worn items");
+      verifyPresetExpiryApply(db, store, owner);
+      preparePresetExpiryPreview(db);
+    }
+    verifyPresetExpiryPreview(expiryDb, owner);
+    System.out.println("PRESET_EXPIRY real SQLite: save filter, apply unequip+rollback, offline preview");
+  }
+
+  private static void verifyPresetExpiryApply(
+      Database db, EquipmentPresetDao store, EquipmentPresetDao.Owner owner) throws Exception {
+    sql(db, "UPDATE character_inventory SET expire_time='2099-01-01 00:00:00' WHERE id=21");
+    check(store.save(owner, 2).size() == 4, "valid worn items saved to historical preset");
+    sql(db, "UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE id=21",
+        "DELETE FROM character_equipment WHERE slot='SHOES'",
+        "INSERT INTO character_inventory VALUES(99,77,4,0,0,101,'blocker',1,'',0,9999,0,NULL)");
+    boolean rolledBack = false;
+    try {
+      store.apply(owner, 2);
+    } catch (IllegalArgumentException fullBag) {
+      rolledBack = fullBag.getMessage() != null;
+    }
+    check(rolledBack, "apply must fail when bag is full for expired unequip");
+    check(count(db, "SELECT count(*) FROM character_equipment WHERE character_id=77 AND slot='HEAD'") == 1,
+        "expired worn row must remain after full-bag rollback");
+    check(count(db, "SELECT count(*) FROM character_inventory WHERE id=21 AND equipped=1") == 1,
+        "expired inventory row must stay equipped after rollback");
+    sql(db, "DELETE FROM character_inventory WHERE id=99");
+    var changes = store.apply(owner, 2);
+    check(changes.size() == 1 && !changes.getFirst().equip() && "HEAD".equals(changes.getFirst().slot()),
+        "apply must unequip expired same-UID worn item");
+    check(count(db, "SELECT count(*) FROM character_equipment WHERE character_id=77 AND slot='HEAD'") == 0,
+        "expired worn slot must be removed from character_equipment");
+    check(count(db, "SELECT count(*) FROM character_inventory WHERE id=21 AND equipped=0 AND slot_index=0") == 1,
+        "expired item must move to bag slot 0");
+    check(count(db, "SELECT count(*) FROM character_equipment WHERE character_id=77 AND slot='BODY'") == 1,
+        "valid worn slot must stay equipped");
+  }
+
+  private static void preparePresetExpiryPreview(Database db) throws Exception {
+    sql(db, "UPDATE character_inventory SET equipped=1,slot_index=-1 WHERE id=21",
+        "INSERT INTO character_equipment VALUES(77,'HEAD',101,21,'seed','')",
+        "DELETE FROM character_equipment WHERE slot='GLOVES'",
+        "UPDATE character_inventory SET equipped=0,slot_index=0,expire_time='2020-01-01 00:00:00' WHERE id=24",
+        "UPDATE character_inventory SET equipped=0,slot_index=1,expire_time='' WHERE id=25",
+        "INSERT INTO p14_ordinary_preset_slot VALUES(77,2,4,2005)",
+        "PRAGMA wal_checkpoint(TRUNCATE)");
+  }
+
+  private static void verifyPresetExpiryPreview(Path expiryDb, EquipmentPresetDao.Owner owner)
+      throws Exception {
+    try (var ro = EquipmentPresetPreview.openReadOnly(expiryDb)) {
+      var rows = EquipmentPresetDao.previewOffline(ro, owner, 2);
+      check(rows.size() == 5, "expected five ordinary preview rows");
+      check(rows.get(0).action() == EquipmentPresetDao.PreviewAction.CLEAR
+          && rows.get(0).desired() == null, "expired worn same-UID must preview CLEAR");
+      check(rows.get(1).action() == EquipmentPresetDao.PreviewAction.KEEP
+          && "shirt_fut".equals(rows.get(1).desired()), "unexpired worn same-UID must preview KEEP");
+      check(rows.get(2).action() == EquipmentPresetDao.PreviewAction.KEEP
+          && "blade_perm".equals(rows.get(2).desired()), "permanent worn same-UID must preview KEEP");
+      check(rows.get(3).action() == EquipmentPresetDao.PreviewAction.MISSING
+          && rows.get(3).desired() == null, "expired bag target must preview MISSING");
+      check(rows.get(4).action() == EquipmentPresetDao.PreviewAction.EQUIP
+          && "shoe_bad".equals(rows.get(4).desired()), "permanent bag target must preview EQUIP");
     }
   }
 
@@ -542,6 +704,7 @@ public final class Phase18GuildEquipmentParity {
     var root = Files.createDirectory(Path.of(args[0]));
     departure(root, "all");
     presets(root, "all");
+    ordinaryCreate(root, "normal");
     try (var db = new Database(root.resolve("isolated.db").toString())) {
       seed(db);
       guild(db);

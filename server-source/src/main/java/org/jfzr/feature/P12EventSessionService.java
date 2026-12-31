@@ -1,5 +1,5 @@
 /* 【模块职责】隔离活动、教学、会话设置及限时挑战的上行处理。
- * 【上游入口与下游输出】P12WaveHandlers 将 0x8E56、0x6008 等交给 EventRequests，返回原协议回执。
+ * 【上游入口与下游输出】P12WaveHandlers 委派本类，按路由分发至 EventRequests.tutorial 及 P12 各活动服务，返回原协议回执。
  * 【线程模型与不变量】活动校验完成后才提交 WAL；查询不创建奖励，缺少标识不猜默认活动。
  * 【安全修改指南（供人类与轻量 AI 阅读）】核对 C2S 字段后运行 ZenithSocialRegression；会话认证另行维护。
  */
@@ -17,11 +17,13 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.SessionValuesDao.SecondPasswordOutcome;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -41,10 +43,21 @@ public final class P12EventSessionService {
   public static final int OP_UPDATE_CUSTOM_CUT_MENU = 0xC85B;
   public static final int OP_UPDATE_CUSTOM_HUD_OFFSET = 0xDEDD;
   public static final int OP_UPDATE_PLAYER_OPTION = 0x5C9F;
+  public static final int OP_ALIVE = 0x0A45;
+  public static final int OP_ON_NEWBIE_EXPIRED = 0x7411;
+  public static final int OP_LOG_OTP_ON = 0xADFC;
+  public static final int OP_ACCESSED_PLAYER_COUNT = 0xE98A;
+  public static final int OP_REQUEST_USAGE_INFO = 0xF4EF;
   public static final int S2C_PLAYER_OPTION = 0xB554;
   public static final int S2C_SYNC_CUSTOM_CUT_MENU = 0xE9D9;
+  public static final int MAX_ALIVE_PAYLOAD_BYTES = 64;
+  public static final int MAX_SESSION_SIGNAL_PAYLOAD_BYTES = 1024;
+  public static final int MAX_SESSION_TELEMETRY_PAYLOAD_BYTES = 4096;
   private static final int MAX_WIRE_STRING_LEN = 65_534;
   private static final String LEGACY_SAVED_PLACEHOLDER = "SAVED";
+  private record SessionHeartbeatState(long lastAliveAtMs, long aliveCount) {}
+  private static final ConcurrentHashMap<Integer, SessionHeartbeatState> SESSION_HEARTBEATS =
+      new ConcurrentHashMap<>();
   public static final int OP_CREATE_SECOND_PWD = 0x22E7;
   public static final int OP_DELETE_SECOND_PWD_RESET = 0x3B22;
   public static final int OP_RESET_SECOND_PWD = 0x6995;
@@ -56,7 +69,14 @@ public final class P12EventSessionService {
   public static final int OP_VALIDATE_CAPTCHA = 0xABA7;
   public static final int OP_LOGOFF = 0x7B9C;
   private static final int SECURITY_KB_MAX_LOSSLESS_SEED = 0x00FFFFFF;
+  private static final long SECURITY_KB_SEED_TTL_MS = 5L * 60L * 1000L;
+  private static final int MAX_SECURITY_KB_SEEDS = 16_384;
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  private static final ConcurrentHashMap<String, SecurityKeyboardSeed> SECURITY_KB_SEEDS =
+      new ConcurrentHashMap<>();
+  private static volatile LongSupplier securityKbClockMs = System::currentTimeMillis;
+
+  private record SecurityKeyboardSeed(int seed, long issuedAtMs, long expiresAtMs) {}
 
   public static final int OP_EVENT_RESET_BOARD = 0x06B3;
   public static final int OP_EVENT_ATTEND_ROULETTE = 0x06D8;
@@ -154,13 +174,99 @@ public final class P12EventSessionService {
     return loadAnonymityState(stateDao, characterId);
   }
 
+  public static long lastAliveTimestampMs(int characterId) {
+    if (characterId <= 0) {
+      return 0L;
+    }
+    SessionHeartbeatState state = SESSION_HEARTBEATS.get(characterId);
+    return state == null ? 0L : state.lastAliveAtMs();
+  }
+
+  public static long aliveHeartbeatCount(int characterId) {
+    if (characterId <= 0) {
+      return 0L;
+    }
+    SessionHeartbeatState state = SESSION_HEARTBEATS.get(characterId);
+    return state == null ? 0L : state.aliveCount();
+  }
+
+  public static void clearHeartbeatStateForTest() {
+    SESSION_HEARTBEATS.clear();
+  }
+
+  public static boolean loadNewbieExpired(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return false;
+    }
+    String stored = stateDao.getPreferenceReadOnly(characterId, "newbie_expired", "");
+    return stored != null && "true".equalsIgnoreCase(stored.trim());
+  }
+
+  public static boolean loadOtpLoggedOn(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return false;
+    }
+    String stored = stateDao.getPreferenceReadOnly(characterId, "otp_logged_on", "");
+    return stored != null && "true".equalsIgnoreCase(stored.trim());
+  }
+
+  public static long loadOtpLoggedOnAtMs(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0L;
+    }
+    return parseNonNegativeLong(
+        stateDao.getPreferenceReadOnly(characterId, "otp_logged_on_at_ms", ""));
+  }
+
+  public static long loadAccessedPlayerCount(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0L;
+    }
+    return parseNonNegativeLong(
+        stateDao.getPreferenceReadOnly(characterId, "accessed_player_count_last", ""));
+  }
+
+  public static int loadAccessedPlayerCountReports(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0;
+    }
+    return parseNonNegativeInt(
+        stateDao.getPreferenceReadOnly(characterId, "accessed_player_count_reports", ""));
+  }
+
+  public static int loadUsageInfoRequestCount(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0;
+    }
+    return parseNonNegativeInt(
+        stateDao.getPreferenceReadOnly(characterId, "usage_info_requests", ""));
+  }
+
+  public static int loadUsageInfoLastBytes(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0;
+    }
+    return parseNonNegativeInt(
+        stateDao.getPreferenceReadOnly(characterId, "usage_info_last_bytes", ""));
+  }
+
+  public static long loadUsageInfoLastAtMs(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || characterId <= 0) {
+      return 0L;
+    }
+    return parseNonNegativeLong(
+        stateDao.getPreferenceReadOnly(characterId, "usage_info_at_ms", ""));
+  }
+
   public static List<Packet> buildEntryPreferencePackets(
       P12WaveStateDao stateDao, int characterId, String playerName) {
     if (stateDao == null || characterId <= 0) {
       return List.of();
     }
     List<Packet> packets = new ArrayList<>(2);
-    byte[] playerOption = loadPlayerOption(stateDao, characterId);
+    byte[] playerOption =
+        P12SessionPreferenceStore.unwrapNarrowStringPayload(
+            loadPlayerOption(stateDao, characterId));
     if (playerOption.length > 0 && playerOption.length <= MAX_WIRE_STRING_LEN) {
       String compressedOption = new String(playerOption, StandardCharsets.ISO_8859_1);
       packets.add(
@@ -183,20 +289,6 @@ public final class P12EventSessionService {
               S2C_SYNC_CUSTOM_CUT_MENU, Map.of("CustomCutMenu", customCutMenu)));
     }
     return List.copyOf(packets);
-  }
-
-  public static void issueSecondPasswordResetToken(
-      P12WaveStateDao stateDao, int characterId, String resetToken) {
-    if (stateDao == null
-        || characterId <= 0
-        || resetToken == null
-        || resetToken.isEmpty()) {
-      throw new IllegalArgumentException("invalid second password reset token arguments");
-    }
-    stateDao.putPreference(
-        characterId,
-        "second_pwd_reset_token",
-        sha256Hex("p12:reset:" + characterId + ":" + resetToken));
   }
 
   public static Packet issueCaptchaChallenge(P12WaveStateDao stateDao, int characterId) {
@@ -232,12 +324,50 @@ public final class P12EventSessionService {
     return P12SessionCaptchaStore.hasPending(characterId);
   }
 
+  public static void clearCaptchaState(int characterId) {
+    P12SessionCaptchaStore.clearCharacter(characterId);
+  }
+
   public static void setCaptchaClockForTest(LongSupplier customClock) {
     P12SessionCaptchaStore.setClockForTest(customClock);
   }
 
   public static void clearCaptchaStateForTest() {
     P12SessionCaptchaStore.clearAllForTest();
+  }
+
+  public static int activeSecurityKeyboardSeed(Session clientSession) {
+    if (clientSession == null || clientSession.isRevoked()) {
+      return 0;
+    }
+    String key = securityKeyboardKey(clientSession);
+    if (key.isEmpty()) {
+      return 0;
+    }
+    SecurityKeyboardSeed entry = SECURITY_KB_SEEDS.get(key);
+    if (entry == null) {
+      return 0;
+    }
+    if (securityKbClockMs.getAsLong() > entry.expiresAtMs()) {
+      SECURITY_KB_SEEDS.remove(key, entry);
+      return 0;
+    }
+    return entry.seed();
+  }
+
+  public static void clearSecurityKeyboardSeed(Session clientSession) {
+    String key = securityKeyboardKey(clientSession);
+    if (!key.isEmpty()) {
+      SECURITY_KB_SEEDS.remove(key);
+    }
+  }
+
+  public static void setSecurityKeyboardClockForTest(LongSupplier customClock) {
+    securityKbClockMs = customClock == null ? System::currentTimeMillis : customClock;
+  }
+
+  public static void clearSecurityKeyboardStateForTest() {
+    SECURITY_KB_SEEDS.clear();
   }
 
   public static void handleWave5(
@@ -250,19 +380,19 @@ public final class P12EventSessionService {
     int opcode = packet.opcode();
     try {
       SocialBody.require(clientSession != null, "missing session");
-      if ("SessionSystem".equals(systemName) && isSecondPasswordOpcode(opcode)) {
+      if ("SessionSystem".equals(systemName) && isPreCharacterSessionOpcode(opcode)) {
         boolean validActor =
             (characterId > 0 && characterId == clientSession.characterId())
                 || (characterId == 0
                     && clientSession.characterId() <= 0
                     && (clientSession.accountId() > 0L || !clientSession.account().isBlank()));
         SocialBody.require(validActor, "missing actor");
-        if (clientSession.channel() != null) {
-          SocialBody.require(
-              clientSession.accountId() > 0L || !clientSession.account().isBlank(),
-              "unbound session");
+        packet = unwrapPreCharacterBusinessPacket(clientSession, packet);
+        if (opcode == OP_CREATE_SECURITY_KB) {
+          handleCreateSecurityKeyboard(clientSession, overrides);
+        } else {
+          handleSecondPassword(stateDao, characterId, clientSession, opcode, packet, overrides);
         }
-        handleSecondPassword(stateDao, characterId, clientSession, opcode, packet, overrides);
         return;
       }
       SocialBody.require(
@@ -312,12 +442,9 @@ public final class P12EventSessionService {
     }
     if (opcode == OP_LOGOFF && clientSession != null) {
       clientSession.secondPasswordAuthenticated(false);
+      clearSecurityKeyboardSeed(clientSession);
     }
     if (characterId <= 0) {
-      return;
-    }
-    if (opcode == OP_CREATE_SECURITY_KB) {
-      handleCreateSecurityKeyboard(stateDao, characterId, overrides);
       return;
     }
     if (opcode == OP_VALIDATE_CAPTCHA) {
@@ -327,17 +454,87 @@ public final class P12EventSessionService {
     handleSessionPreferences(stateDao, characterId, clientSession, opcode, packet);
   }
 
+  private static boolean isPreCharacterSessionOpcode(int opcode) {
+    return isSecondPasswordOpcode(opcode) || opcode == OP_CREATE_SECURITY_KB;
+  }
+
+  private static Packet unwrapPreCharacterBusinessPacket(Session clientSession, Packet packet) {
+    SocialBody.require(packet.body() != null, "missing application payload");
+    if (clientSession.channel() == null) {
+      return packet;
+    }
+    SocialBody.require(
+        clientSession.accountId() > 0L || !clientSession.account().isBlank(), "unbound session");
+    try {
+      byte[] payload = NativeRequestEnvelope.payload(packet, 0, 65526);
+      return new Packet(packet.opcode(), payload);
+    } catch (IllegalArgumentException invalid) {
+      throw new BusinessRejectionException("invalid native request envelope");
+    }
+  }
+
   private static void handleCreateSecurityKeyboard(
-      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
-    if (characterId <= 0) {
+      Session clientSession, Map<String, Object> overrides) {
+    String key = securityKeyboardKey(clientSession);
+    if (clientSession == null || clientSession.isRevoked() || key.isEmpty()) {
+      clearSecurityKeyboardSeed(clientSession);
       overrides.put("Result", 1);
       overrides.put("Seed", 0.0f);
       return;
     }
+    long nowMs = securityKbClockMs.getAsLong();
+    evictSecurityKeyboardSeedsIfOversized(nowMs);
     int seed = 1 + SECURE_RANDOM.nextInt(SECURITY_KB_MAX_LOSSLESS_SEED);
+    SECURITY_KB_SEEDS.put(
+        key, new SecurityKeyboardSeed(seed, nowMs, nowMs + SECURITY_KB_SEED_TTL_MS));
     overrides.put("Result", 0);
     overrides.put("Seed", (float) seed);
-    stateDao.putPreference(characterId, "sec_kb_seed", Integer.toString(seed));
+  }
+
+  private static String securityKeyboardKey(Session clientSession) {
+    if (clientSession == null) {
+      return "";
+    }
+    String sessionId = clientSession.id() == null ? "" : clientSession.id();
+    if (clientSession.accountId() > 0L) {
+      return sessionId + "#acc:" + clientSession.accountId();
+    }
+    if (!clientSession.account().isBlank()) {
+      return sessionId + "#login:" + clientSession.account();
+    }
+    if (clientSession.characterId() > 0) {
+      return sessionId + "#char:" + clientSession.characterId();
+    }
+    return "";
+  }
+
+  private static void evictSecurityKeyboardSeedsIfOversized(long nowMs) {
+    if (SECURITY_KB_SEEDS.size() < MAX_SECURITY_KB_SEEDS) {
+      return;
+    }
+    SECURITY_KB_SEEDS.entrySet().removeIf(entry -> nowMs > entry.getValue().expiresAtMs());
+    if (SECURITY_KB_SEEDS.size() < MAX_SECURITY_KB_SEEDS) {
+      return;
+    }
+    int toRemove = SECURITY_KB_SEEDS.size() - MAX_SECURITY_KB_SEEDS + 1;
+    var iterator = SECURITY_KB_SEEDS.keySet().iterator();
+    while (toRemove > 0 && iterator.hasNext()) {
+      iterator.next();
+      iterator.remove();
+      toRemove--;
+    }
+  }
+
+  private static boolean consumeSecurityKeyboardSeedIfPresent(Session clientSession, long nowMs) {
+    String key = securityKeyboardKey(clientSession);
+    if (key.isEmpty()) {
+      return true;
+    }
+    SecurityKeyboardSeed issued = SECURITY_KB_SEEDS.remove(key);
+    if (issued == null) {
+      return true;
+    }
+    return !clientSession.isRevoked() && nowMs <= issued.expiresAtMs();
   }
 
   private static void handleSessionPreferences(
@@ -365,10 +562,7 @@ public final class P12EventSessionService {
       }
       boolean anonymous = (packet.body()[0] & 0xFF) != 0;
       if (clientSession != null && clientSession.accountId() > 0 && stateDao.database() != null) {
-        if (!new SessionValuesDao(stateDao.database())
-            .updateAnonymityState(clientSession.accountId(), anonymous)) {
-          SessionValuesDao.updateAnonymity(stateDao.database(), clientSession.accountId(), anonymous);
-        }
+        SessionValuesDao.updateAnonymity(stateDao.database(), clientSession.accountId(), anonymous);
       }
       stateDao.putPreference(characterId, "anonymity_state", Boolean.toString(anonymous));
       return;
@@ -377,9 +571,126 @@ public final class P12EventSessionService {
       saveCustomCutMenu(stateDao, characterId, packet);
       return;
     }
-    if (opcode == OP_UPDATE_CUSTOM_HUD_OFFSET || opcode == OP_UPDATE_PLAYER_OPTION) {
+    if (opcode == OP_UPDATE_CUSTOM_HUD_OFFSET) {
       P12SessionPreferenceStore.saveRawPayload(stateDao, characterId, opcode, packet.body());
+      return;
     }
+    if (opcode == OP_UPDATE_PLAYER_OPTION) {
+      savePlayerOption(stateDao, characterId, packet);
+      return;
+    }
+    if (opcode == OP_ALIVE) {
+      handleAlive(characterId, packet);
+      return;
+    }
+    if (opcode == OP_ON_NEWBIE_EXPIRED) {
+      handleOnNewbieExpired(stateDao, characterId, packet);
+      return;
+    }
+    if (opcode == OP_LOG_OTP_ON) {
+      handleLogOtpOn(stateDao, characterId, packet);
+      return;
+    }
+    if (opcode == OP_ACCESSED_PLAYER_COUNT) {
+      handleAccessedPlayerCount(stateDao, characterId, packet);
+      return;
+    }
+    if (opcode == OP_REQUEST_USAGE_INFO) {
+      handleRequestUsageInfo(stateDao, characterId, packet);
+    }
+  }
+
+  private static void savePlayerOption(P12WaveStateDao stateDao, int characterId, Packet packet) {
+    byte[] body = packet.body();
+    if (body.length > P12SessionPreferenceStore.MAX_RAW_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0x5C9F UpdatePlayerOption payload for character={} bytes={}",
+          characterId,
+          body.length);
+      return;
+    }
+    byte[] normalized = P12SessionPreferenceStore.unwrapNarrowStringPayload(body);
+    P12SessionPreferenceStore.saveRawPayload(
+        stateDao, characterId, OP_UPDATE_PLAYER_OPTION, normalized);
+  }
+
+  private static void handleAlive(int characterId, Packet packet) {
+    if (packet.bodyLength() > MAX_ALIVE_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0x0A45 Alive payload for character={} bytes={}",
+          characterId,
+          packet.bodyLength());
+      return;
+    }
+    long nowMs = System.currentTimeMillis();
+    SESSION_HEARTBEATS.compute(
+        characterId,
+        (id, previous) ->
+            new SessionHeartbeatState(nowMs, previous == null ? 1L : previous.aliveCount() + 1L));
+  }
+
+  private static void handleOnNewbieExpired(
+      P12WaveStateDao stateDao, int characterId, Packet packet) {
+    if (packet.bodyLength() > MAX_SESSION_SIGNAL_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0x7411 OnNewbieExpired payload for character={} bytes={}",
+          characterId,
+          packet.bodyLength());
+      return;
+    }
+    if (!loadNewbieExpired(stateDao, characterId)) {
+      stateDao.putPreference(characterId, "newbie_expired", "true");
+    }
+  }
+
+  private static void handleLogOtpOn(P12WaveStateDao stateDao, int characterId, Packet packet) {
+    if (packet.bodyLength() > MAX_SESSION_SIGNAL_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0xADFC LogOTPOn payload for character={} bytes={}",
+          characterId,
+          packet.bodyLength());
+      return;
+    }
+    long nowMs = System.currentTimeMillis();
+    stateDao.putPreference(characterId, "otp_logged_on", "true");
+    stateDao.putPreference(characterId, "otp_logged_on_at_ms", Long.toString(nowMs));
+  }
+
+  private static void handleAccessedPlayerCount(
+      P12WaveStateDao stateDao, int characterId, Packet packet) {
+    int length = packet.bodyLength();
+    if (length > MAX_SESSION_TELEMETRY_PAYLOAD_BYTES || (length > 0 && length < 4)) {
+      log.warn(
+          "Rejecting malformed 0xE98A AccessedPlayerCount payload for character={} bytes={}",
+          characterId,
+          length);
+      return;
+    }
+    long reportedCount =
+        length >= 4 ? Integer.toUnsignedLong(P12WireDecoders.readIntAt(packet.body(), 0)) : 0L;
+    int nextReports = loadAccessedPlayerCountReports(stateDao, characterId) + 1;
+    stateDao.putPreference(characterId, "accessed_player_count_last", Long.toString(reportedCount));
+    stateDao.putPreference(
+        characterId, "accessed_player_count_reports", Integer.toString(nextReports));
+    stateDao.putPreference(
+        characterId, "accessed_player_count_at_ms", Long.toString(System.currentTimeMillis()));
+  }
+
+  private static void handleRequestUsageInfo(
+      P12WaveStateDao stateDao, int characterId, Packet packet) {
+    int length = packet.bodyLength();
+    if (length > MAX_SESSION_TELEMETRY_PAYLOAD_BYTES) {
+      log.warn(
+          "Rejecting oversized 0xF4EF RequestUsageInfo payload for character={} bytes={}",
+          characterId,
+          length);
+      return;
+    }
+    int nextRequests = loadUsageInfoRequestCount(stateDao, characterId) + 1;
+    stateDao.putPreference(characterId, "usage_info_requests", Integer.toString(nextRequests));
+    stateDao.putPreference(characterId, "usage_info_last_bytes", Integer.toString(length));
+    stateDao.putPreference(
+        characterId, "usage_info_at_ms", Long.toString(System.currentTimeMillis()));
   }
 
   private static void saveCustomCutMenu(P12WaveStateDao stateDao, int characterId, Packet packet) {
@@ -390,15 +701,33 @@ public final class P12EventSessionService {
           packet.bodyLength());
       return;
     }
-    String menu = P12WireDecoders.tryReadWideString(packet.body());
-    if (menu.isEmpty() || menu.length() > MAX_CUSTOM_CUT_MENU_CHARS) {
+    String menu = decodeStrictWideString(packet.body());
+    if (menu == null || menu.length() > MAX_CUSTOM_CUT_MENU_CHARS) {
       log.warn(
           "Rejecting invalid 0xC85B UpdateCustomCutMenu payload for character={} chars={}",
           characterId,
-          menu.length());
+          menu == null ? -1 : menu.length());
       return;
     }
     stateDao.putPreference(characterId, "custom_cut_menu", menu);
+  }
+
+  private static String decodeStrictWideString(byte[] body) {
+    if (body == null || body.length < 4) {
+      return null;
+    }
+    int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
+    int byteEnd = 2 + codeUnits * 2;
+    if (codeUnits < 1 || byteEnd > body.length) {
+      return null;
+    }
+    if (body[byteEnd - 2] != 0 || body[byteEnd - 1] != 0) {
+      return null;
+    }
+    if (codeUnits == 1) {
+      return body.length == 4 ? "" : null;
+    }
+    return new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE);
   }
 
   private static boolean isSecondPasswordOpcode(int opcode) {
@@ -420,52 +749,36 @@ public final class P12EventSessionService {
     if (!isSecondPasswordOpcode(opcode)) {
       return false;
     }
+    if (opcode == OP_RESET_SECOND_PWD || opcode == OP_DELETE_SECOND_PWD_RESET) {
+      clearSecurityKeyboardSeed(clientSession);
+    } else if (!consumeSecurityKeyboardSeedIfPresent(clientSession, securityKbClockMs.getAsLong())) {
+      throw new BusinessRejectionException("expired security keyboard seed");
+    }
     long nowMs = System.currentTimeMillis();
-    SecondPasswordOutcome outcome =
-        stateDao.runAtomic(
-            true,
-            connection -> {
-              long accountId = resolveSecondPasswordAccountId(connection, clientSession, characterId);
-              return switch (opcode) {
-                case OP_CREATE_SECOND_PWD ->
-                    SessionValuesDao.createSecondPassword(
-                        connection,
-                        accountId,
-                        P12WireDecoders.tryReadWideString(packet.body()),
-                        nowMs);
-                case OP_AUTH_SECOND_PWD ->
-                    SessionValuesDao.authenticateSecondPassword(
-                        connection,
-                        accountId,
-                        P12WireDecoders.tryReadWideString(packet.body()),
-                        nowMs);
-                case OP_DELETE_SECOND_PWD ->
-                    SessionValuesDao.deleteSecondPassword(
-                        connection,
-                        accountId,
-                        P12WireDecoders.tryReadWideString(packet.body()),
-                        nowMs);
-                case OP_CHANGE_SECOND_PWD -> {
-                  String rawOld = P12WireDecoders.tryReadWideString(packet.body());
-                  int nextOff = P12WireDecoders.nextWideStringOffset(packet.body(), 0);
-                  String rawNew = P12WireDecoders.tryReadWideStringAt(packet.body(), nextOff);
-                  yield SessionValuesDao.changeSecondPassword(
-                      connection, accountId, rawOld, rawNew, nowMs);
-                }
-                case OP_RESET_SECOND_PWD ->
-                    SessionValuesDao.requestResetSecondPassword(connection, accountId, nowMs);
-                case OP_DELETE_SECOND_PWD_RESET ->
-                    SessionValuesDao.deleteSecondPasswordByReset(connection, accountId, nowMs);
-                default ->
-                    new SecondPasswordOutcome(
-                        false, 1, 0, 0, SessionValuesDao.SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
-              };
-            });
+    SessionValuesDao.ensureSecondPasswordSchema(stateDao.database());
+    SecondPasswordOutcome outcome;
+    try {
+      outcome = executeSecondPasswordAtomic(stateDao, clientSession, characterId, opcode, packet, nowMs);
+    } catch (RuntimeException failure) {
+      if (stateDao.database() == null || !SessionValuesDao.isMissingSchemaThrowable(failure)) {
+        throw failure;
+      }
+      SessionValuesDao.invalidateSecondPasswordSchemaCache(stateDao.database());
+      SessionValuesDao.ensureSecondPasswordSchema(stateDao.database());
+      outcome = executeSecondPasswordAtomic(stateDao, clientSession, characterId, opcode, packet, nowMs);
+    }
 
     switch (opcode) {
-      case OP_CREATE_SECOND_PWD -> overrides.put("Result", outcome.result());
+      case OP_CREATE_SECOND_PWD -> {
+        if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(true);
+          clientSession.secondPasswordAuthenticated(false);
+        }
+        overrides.put("Result", outcome.result());
+      }
       case OP_AUTH_SECOND_PWD -> {
         if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(true);
           clientSession.secondPasswordAuthenticated(true);
         }
         overrides.put("RetryCount", outcome.retryCount());
@@ -474,21 +787,30 @@ public final class P12EventSessionService {
       }
       case OP_DELETE_SECOND_PWD -> {
         if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(false);
           clientSession.secondPasswordAuthenticated(false);
         }
         overrides.put("RetryCount", outcome.retryCount());
         overrides.put("Result", outcome.result());
       }
       case OP_CHANGE_SECOND_PWD -> {
+        if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(true);
+          clientSession.secondPasswordAuthenticated(true);
+        }
         overrides.put("RetryCount", outcome.retryCount());
         overrides.put("Result", outcome.result());
       }
       case OP_RESET_SECOND_PWD -> {
+        if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(true);
+        }
         overrides.put("ResetDateTime", outcome.resetDateTimeMicros());
         overrides.put("IsSuccess", outcome.success());
       }
       case OP_DELETE_SECOND_PWD_RESET -> {
         if (outcome.success() && clientSession != null) {
+          clientSession.secondPasswordRequired(false);
           clientSession.secondPasswordAuthenticated(false);
         }
         overrides.put("IsSuccess", outcome.success());
@@ -498,6 +820,54 @@ public final class P12EventSessionService {
       default -> {}
     }
     return true;
+  }
+
+  private static SecondPasswordOutcome executeSecondPasswordAtomic(
+      P12WaveStateDao stateDao,
+      Session clientSession,
+      int characterId,
+      int opcode,
+      Packet packet,
+      long nowMs) {
+    return stateDao.runAtomic(
+        true,
+        connection -> {
+          long accountId = resolveSecondPasswordAccountId(connection, clientSession, characterId);
+          return switch (opcode) {
+            case OP_CREATE_SECOND_PWD ->
+                SessionValuesDao.createSecondPassword(
+                    connection,
+                    accountId,
+                    P12WireDecoders.tryReadWideString(packet.body()),
+                    nowMs);
+            case OP_AUTH_SECOND_PWD ->
+                SessionValuesDao.authenticateSecondPassword(
+                    connection,
+                    accountId,
+                    P12WireDecoders.tryReadWideString(packet.body()),
+                    nowMs);
+            case OP_DELETE_SECOND_PWD ->
+                SessionValuesDao.deleteSecondPassword(
+                    connection,
+                    accountId,
+                    P12WireDecoders.tryReadWideString(packet.body()),
+                    nowMs);
+            case OP_CHANGE_SECOND_PWD -> {
+              String rawOld = P12WireDecoders.tryReadWideString(packet.body());
+              int nextOff = P12WireDecoders.nextWideStringOffset(packet.body(), 0);
+              String rawNew = P12WireDecoders.tryReadWideStringAt(packet.body(), nextOff);
+              yield SessionValuesDao.changeSecondPassword(
+                  connection, accountId, rawOld, rawNew, nowMs);
+            }
+            case OP_RESET_SECOND_PWD ->
+                SessionValuesDao.requestResetSecondPassword(connection, accountId, nowMs);
+            case OP_DELETE_SECOND_PWD_RESET ->
+                SessionValuesDao.deleteSecondPasswordByReset(connection, accountId, nowMs);
+            default ->
+                new SecondPasswordOutcome(
+                    false, 1, 0, 0, SessionValuesDao.SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
+          };
+        });
   }
 
   private static long resolveSecondPasswordAccountId(
@@ -594,7 +964,7 @@ public final class P12EventSessionService {
     }
     if (opcode == OP_EVENT_FATIGUE) {
       P12ConfiguredEventService.defaultInstance()
-          .handleFatigueEvent(stateDao, characterId, overrides);
+          .handleFatigueEvent(stateDao, characterId, packet, overrides);
       return true;
     }
     return P12SocialActivityEventService.handle(stateDao, characterId, opcode, packet, overrides);
@@ -694,6 +1064,18 @@ public final class P12EventSessionService {
       }
     }
     return Integer.parseInt(raw);
+  }
+
+  private static long parseNonNegativeLong(String raw) {
+    if (raw == null || raw.isEmpty() || raw.length() > 18) {
+      return 0L;
+    }
+    for (int i = 0; i < raw.length(); i++) {
+      if (!Character.isDigit(raw.charAt(i))) {
+        return 0L;
+      }
+    }
+    return Long.parseLong(raw);
   }
 
   private static String sha256Hex(String input) {

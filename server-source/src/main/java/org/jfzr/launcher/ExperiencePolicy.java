@@ -6,14 +6,17 @@ package org.jfzr.launcher;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
+import java.time.Instant;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class ExperiencePolicy {
   private ExperiencePolicy() {}
 
+  private static final Logger log = LoggerFactory.getLogger(ExperiencePolicy.class);
   private static final int DEFAULT = 3;
-  private static final java.util.concurrent.atomic.AtomicBoolean invalidReported =
-      new java.util.concurrent.atomic.AtomicBoolean();
+  private static final AtomicBoolean invalidReported = new AtomicBoolean();
 
   public static int get(Connection connection) throws Exception {
     try (var query =
@@ -31,8 +34,7 @@ public final class ExperiencePolicy {
         return value;
       } catch (IllegalArgumentException ex) {
         if (invalidReported.compareAndSet(false, true)) {
-          org.slf4j.LoggerFactory.getLogger(ExperiencePolicy.class)
-              .warn("Invalid saved experience setting; using the default until corrected");
+          log.warn("Invalid saved experience setting; using the default until corrected");
         }
 
         return DEFAULT;
@@ -41,14 +43,30 @@ public final class ExperiencePolicy {
   }
 
   public static void set(Connection connection, int setIndex) throws Exception {
-    validate(setIndex);
+    setMultiplier(connection, setIndex, "local");
+  }
+
+  public static int setMultiplier(Connection connection, int newMultiplier, String sourceIp)
+      throws Exception {
+    validate(newMultiplier);
+    int oldMultiplier = get(connection);
 
     try (PreparedStatement insertGameplaySetting =
         connection.prepareStatement(
             "INSERT INTO gameplay_setting(key,value,source) VALUES('progression.experience_multiplier',?,'ISSUE-081 launcher') ON CONFLICT(key) DO UPDATE SET value=excluded.value")) {
-      insertGameplaySetting.setString(1, Integer.toString(setIndex));
+      insertGameplaySetting.setString(1, Integer.toString(newMultiplier));
       insertGameplaySetting.executeUpdate();
     }
+
+    String normalizedSourceIp =
+        (sourceIp == null || sourceIp.isBlank()) ? "unknown" : sourceIp.trim();
+    log.info(
+        "AUDIT experience_multiplier_updated sourceIp={} oldMultiplier={} newMultiplier={} timestamp={}",
+        normalizedSourceIp,
+        oldMultiplier,
+        newMultiplier,
+        Instant.now());
+    return oldMultiplier;
   }
 
   private static void validate(int validateIndex) {

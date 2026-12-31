@@ -16,6 +16,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
+import org.jfzr.combat.SkillBlessings;
 import org.jfzr.data.dao.*;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
@@ -45,6 +47,7 @@ final class SkillResetSync {
       """;
 
   private static void publishSkillReset(GameContext ctx, Session clientSession, Result result) {
+    SkillBlessings.clearForCharacter(clientSession.characterId());
     FeatureDb.InvRow before = result.stone();
     ctx.sendPacket(
         clientSession, new Packet(60812, ConsumableUseCodec.used(before, before.count() - 1)));
@@ -109,6 +112,30 @@ final class SkillResetSync {
     ctx.sendPacket(clientSession, new Packet(0x3725, response));
   }
 
+  private static boolean isTownSafe(Session clientSession) {
+    if (!clientSession.villageEntry()) {
+      return false;
+    }
+    String runId = clientSession.dungeonRunId();
+    if (runId != null && !runId.isBlank()) {
+      return false;
+    }
+    var room = clientSession.stageRoom();
+    if (room == null) {
+      return true;
+    }
+    var combat = room.combat();
+    return combat == null
+        || (combat.playerSerial() <= 0 && combat.monsterSerials().isEmpty());
+  }
+
+  private static void resetSpecialAttackState(GameContext ctx, Session clientSession) {
+    P12WaveStateDao stateDao =
+        new P12WaveStateDao(ctx.database(), P12WaveRouter.batchEngineFor(ctx.database()));
+    SpecialAttackStateService.resetActiveSession(
+        stateDao, clientSession.characterId(), System.currentTimeMillis());
+  }
+
   static boolean handle(GameContext ctx, Session clientSession, Packet packet) {
     if (packet.opcode() != 0xBBC1 || clientSession.characterId() <= 0) {
       return false;
@@ -122,7 +149,8 @@ final class SkillResetSync {
     }
     Result result;
     try (var connection = ctx.database().open()) {
-      result = applyIfReset(connection, clientSession, input);
+      result =
+          applyIfReset(connection, clientSession, input, true, () -> WearSync.selected(ctx, clientSession));
       if (result == null) {
         return false;
       }
@@ -139,12 +167,25 @@ final class SkillResetSync {
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Apply skill reset transaction", currentFailure);
     }
+    resetSpecialAttackState(ctx, clientSession);
     publishSkillReset(ctx, clientSession, result);
+    clientSession.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, clientSession);
     return true;
   }
 
   /** Non-reset items fall through without competing for a writer. Recheck ownership after acquiring it. */
   static Result applyIfReset(Connection connection, Session owner, ConsumableUseCodec.Request input)
+      throws Exception {
+    return applyIfReset(connection, owner, input, false, () -> true);
+  }
+
+  private static Result applyIfReset(
+      Connection connection,
+      Session owner,
+      ConsumableUseCodec.Request input,
+      boolean requireTownSafe,
+      BooleanSupplier ownedCheck)
       throws Exception {
     try (var item = connection.prepareStatement(INPUT)) {
       item.setLong(1, owner.characterId());
@@ -155,12 +196,22 @@ final class SkillResetSync {
           return null;
         }
       }
+      if (requireTownSafe && !isTownSafe(owner)) {
+        throw new IllegalArgumentException("Skill reset is only allowed in town");
+      }
+      if (!ownedCheck.getAsBoolean()) {
+        throw new IllegalArgumentException("No owned character");
+      }
       try (var transaction = new WriteTxn(connection)) {
         var result = reset(connection, item, owner, input);
         transaction.commit();
         return result;
       }
     }
+  }
+
+  static boolean hasLivingHp(double hp) {
+    return Double.isFinite(hp) && (hp > 0.0 || hp == -1.0);
   }
 
   private static FeatureDb.InvRow checkedResetStone(
@@ -232,11 +283,64 @@ final class SkillResetSync {
     return new SpendingHistory(before, refund, high, levels, previous);
   }
 
-  private static Integer paidSlot(PreparedStatement query, String skill, int expected)
+  private static boolean matchesAutoGrowth(
+      Connection connection, long characterId, String skill, int expected, int actual)
+      throws SQLException {
+    if (actual <= expected) {
+      return false;
+    }
+    String rule = """
+        SELECT ch.level,s.SkillDetailInfo_MinLevelToLearn,s.SkillDetailInfo_LearnInterval,
+               s.SkillDetailInfo_MaxLevel,s.SkillDetailInfo_AutoLearnSkillLevel,s.SkillDetailInfo_LimitedLevel
+        FROM skill_level_growth_rule rule JOIN Skill s ON s.Id=rule.skill_id
+        JOIN game_character ch ON ch.id=? JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id
+        WHERE rule.enabled=1 AND rule.skill_id=?
+          AND (s.OwnerClassType=ci.Id OR ('|'||s.UsableClassTypeList||'|') LIKE ('%|'||ci.Id||'|%'))
+          AND s.SkillType='PASSIVE' AND CAST(s.SkillDetailInfo_SpToLearn AS INTEGER)=0
+        """;
+    try (var query = connection.prepareStatement(rule)) {
+      query.setLong(1, characterId);
+      query.setString(2, skill);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        int maximum = rows.getInt(4);
+        int limit = rows.getInt(6);
+        int target = SkillGrowthDao.level(
+            rows.getInt(1), rows.getInt(2), rows.getInt(3), maximum, rows.getInt(5),
+            limit == 0 ? maximum : limit);
+        if (target != actual) {
+          return false;
+        }
+      }
+    }
+    String event = """
+        SELECT 1 FROM character_skill_growth_event
+        WHERE character_id=? AND skill_id=? AND new_level=? AND (old_level IS NULL OR old_level>=?)
+        LIMIT 1
+        """;
+    try (var query = connection.prepareStatement(event)) {
+      query.setLong(1, characterId);
+      query.setString(2, skill);
+      query.setInt(3, actual);
+      query.setInt(4, expected);
+      try (var rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static Integer paidSlot(
+      Connection connection, long characterId, PreparedStatement query, String skill, int expected)
       throws SQLException {
     query.setString(2, skill);
     try (var rows = query.executeQuery()) {
-      if (!rows.next() || rows.getInt(1) != expected) {
+      if (!rows.next()) {
+        throw new IllegalArgumentException("Skill changed outside paid history");
+      }
+      int actual = rows.getInt(1);
+      if (actual != expected && !matchesAutoGrowth(connection, characterId, skill, expected, actual)) {
         throw new IllegalArgumentException("Skill changed outside paid history");
       }
       int slot = rows.getInt(2);
@@ -257,7 +361,7 @@ final class SkillResetSync {
       delete.setLong(1, characterId);
       for (var skill : history.levels().entrySet()) {
         String name = skill.getKey();
-        Integer slot = paidSlot(read, name, history.previous().get(name));
+        Integer slot = paidSlot(connection, characterId, read, name, history.previous().get(name));
         int base = skill.getValue();
         int changed;
         if (base > 0) {
@@ -369,7 +473,9 @@ final class SkillResetSync {
       ConsumableUseCodec.Request in)
       throws Exception {
     long characterId = clientSession.characterId();
-    if (clientSession.combatPlayerHp() == 0 || in.slot() < 0
+    if (!clientSession.villageEntry()
+        || !hasLivingHp(clientSession.combatPlayerHp())
+        || in.slot() < 0
         || in.slot() >= InventoryCapacityDao.capacity(connection, characterId, in.tab())) {
       throw new IllegalArgumentException("Invalid slot or actor");
     }

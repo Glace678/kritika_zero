@@ -19,7 +19,11 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.feature.P12AttendanceRouletteService;
+import org.jfzr.feature.P12EventSessionService;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
@@ -28,6 +32,7 @@ import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -69,10 +74,21 @@ public final class RouteExceptionIsolationRegression {
       verifyRouteRuntimeIsolation(handler, actor);
       verifyErrorPropagates(handler, actor);
       verifyPreCharacterUnregisteredAndDisabledProtocolGating(ctx, handler, actor);
+      verifyUnregisteredOwnerAndLoadingGateGating(ctx, handler, actor);
+      verifyNonOwnerUnregisteredAndIsolatedBlocked(ctx, handler, actor);
+      verifySlashAndGmCommandStateMachineGuards(ctx, handler, actor);
       verifyLoadingGateDefaultDeny(ctx, handler, actor);
+      verifyLoadingGateRollbackOnRouteFailure(ctx, handler, actor);
+      verifyConsecutiveExceptionCircuitBreaker(ctx, handler, actor);
+      verifyPhase9InternalExceptionPropagatesToGameHandler(ctx, handler, actor);
+      verifyLoadingGateTimeoutAndOverflowDisconnect(ctx, handler, actor);
+
       verifyEconomyTransientFailureReplies(ctx, handler, actor);
+      verifyP12SyncFailureDoesNotFlushPartialReply(ctx, handler, actor);
     }
-    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D");
+    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D,E,F,G,H");
+    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D,E");
+
   }
 
   private static Path prepareMinimalResources(Path work) throws Exception {
@@ -111,7 +127,12 @@ public final class RouteExceptionIsolationRegression {
 
   private static Session createSession(
       GameContext ctx, EmbeddedChannel channel, CharacterDao.Character actor) {
-    Session session = new Session("route-iso-session", channel, Stage.GAME);
+    return createSession(ctx, channel, actor, "route-iso-session");
+  }
+
+  private static Session createSession(
+      GameContext ctx, EmbeddedChannel channel, CharacterDao.Character actor, String sessionId) {
+    Session session = new Session(sessionId, channel, Stage.GAME);
     session.account("route_iso_fixture");
     session.selectCharacter(actor);
     session.villageEntry(true);
@@ -207,9 +228,11 @@ public final class RouteExceptionIsolationRegression {
 
   private static void verifyPreCharacterUnregisteredOpcode(GameContext ctx, GameHandler handler) {
     EmbeddedChannel preCharChannel = new EmbeddedChannel();
+    Session preCharSession = new Session("route-iso-prechar", preCharChannel, Stage.GAME);
     try {
-      Session preCharSession = new Session("route-iso-prechar", preCharChannel, Stage.GAME);
       preCharSession.account("route_iso_fixture");
+      ctx.sessions().add(preCharSession);
+      ctx.sessions().claimAccountOwnership(preCharSession);
       long hitsBefore = handler.unregisteredOpcodeHits();
       ctx.unhandledOpcodes().clear();
 
@@ -220,8 +243,208 @@ public final class RouteExceptionIsolationRegression {
       require(
           handler.unregisteredOpcodeHits() == hitsBefore + 1,
           "pre-character unregistered opcode must increment unregisteredOpcodeHits");
+      require(
+          preCharChannel.isOpen() && !preCharSession.isRevoked(),
+          "active owner pre-character session must remain open on unregistered opcode");
     } finally {
+      ctx.sessions().remove(preCharSession);
       preCharChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyUnregisteredOwnerAndLoadingGateGating(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    verifyUnregisteredBlockedDuringLoadingGate(ctx, handler, actor);
+    verifyUnregisteredBlockedForStaleOwner(ctx, handler, actor);
+    verifyUnregisteredRecordedForActiveSelectedSession(ctx, handler, actor);
+  }
+
+  private static void verifyUnregisteredBlockedDuringLoadingGate(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = createSession(ctx, channel, actor);
+    try {
+      require(session.gate().open("unregistered_loading_gate"), "loading gate must open");
+      long gateHitsBefore = handler.loadingGateBlockedHits();
+      long unregisteredBefore = handler.unregisteredOpcodeHits();
+      ctx.unhandledOpcodes().remove(0xBEEF);
+
+      handler.onPacket(session, new Packet(0xBEEF, new byte[0]));
+      require(
+          handler.loadingGateBlockedHits() == gateHitsBefore + 1,
+          "加载期未注册操作码必须递增 loadingGateBlockedHits");
+      require(
+          handler.unregisteredOpcodeHits() == unregisteredBefore,
+          "加载期未注册操作码不得递增 unregisteredOpcodeHits");
+      require(
+          !ctx.unhandledOpcodes().contains(0xBEEF),
+          "加载期未注册操作码不得写入 unhandledOpcodes");
+    } finally {
+      ctx.sessions().remove(session);
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyUnregisteredBlockedForStaleOwner(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel oldChannel = new EmbeddedChannel();
+    EmbeddedChannel newChannel = new EmbeddedChannel();
+    Session oldSession = createSession(ctx, oldChannel, actor);
+    Session newSession = new Session("route-iso-takeover", newChannel, Stage.GAME);
+    try {
+      newSession.account("route_iso_fixture");
+      newSession.selectCharacter(actor);
+      ctx.sessions().add(newSession);
+      ctx.sessions().claimAccountOwnership(newSession);
+      require(!ctx.sessions().isActiveAccountOwner(oldSession), "旧连接应失去活跃归属权");
+
+      long unregisteredBefore = handler.unregisteredOpcodeHits();
+      ctx.unhandledOpcodes().remove(0xCAFE);
+      handler.onPacket(oldSession, new Packet(0xCAFE, new byte[0]));
+      require(!oldChannel.isOpen(), "非活跃 owner 发送未注册操作码必须关闭旧连接通道");
+      require(
+          handler.unregisteredOpcodeHits() == unregisteredBefore,
+          "非活跃 owner 发送未注册操作码不得递增 unregisteredOpcodeHits");
+      require(
+          !ctx.unhandledOpcodes().contains(0xCAFE),
+          "非活跃 owner 发送未注册操作码不得写入 unhandledOpcodes");
+    } finally {
+      ctx.sessions().remove(oldSession);
+      ctx.sessions().remove(newSession);
+      oldChannel.finishAndReleaseAll();
+      newChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyUnregisteredRecordedForActiveSelectedSession(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = createSession(ctx, channel, actor);
+    try {
+      long unregisteredBefore = handler.unregisteredOpcodeHits();
+      ctx.unhandledOpcodes().remove(0xCAFE);
+      handler.onPacket(session, new Packet(0xCAFE, new byte[0]));
+      require(channel.isOpen(), "正常已选角活跃会话发送未注册操作码不应断连");
+      require(
+          handler.unregisteredOpcodeHits() == unregisteredBefore + 1,
+          "正常已选角活跃会话发送未注册操作码必须递增 unregisteredOpcodeHits");
+      require(
+          ctx.unhandledOpcodes().contains(0xCAFE),
+          "正常已选角活跃会话发送未注册操作码必须记录至 unhandledOpcodes");
+      ctx.unhandledOpcodes().remove(0xCAFE);
+    } finally {
+      ctx.sessions().remove(session);
+      channel.finishAndReleaseAll();
+    }
+  }
+  private static void verifyNonOwnerUnregisteredAndIsolatedBlocked(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    int[] blockedOpcodes = new int[] {0xBEEF, 0x0019};
+    EmbeddedChannel ownerChannel = new EmbeddedChannel();
+    Session owner = createSession(ctx, ownerChannel, actor);
+    try {
+      for (int op : blockedOpcodes) {
+        EmbeddedChannel staleChannel = new EmbeddedChannel();
+        Session stale = new Session("route-iso-stale-" + op, staleChannel, Stage.GAME);
+        try {
+          stale.account("route_iso_fixture");
+          stale.selectCharacter(actor);
+          ctx.sessions().add(stale);
+          ctx.unhandledOpcodes().clear();
+          long unregBefore = handler.unregisteredOpcodeHits();
+          long isoBefore = handler.isolatedOpcodeHits();
+
+          handler.onPacket(stale, new Packet(op, new byte[0]));
+
+          require(stale.isRevoked(), "non-owner must be revoked for op 0x" + Integer.toHexString(op));
+          require(!staleChannel.isOpen(), "non-owner channel must close for op 0x" + Integer.toHexString(op));
+          require(ctx.unhandledOpcodes().isEmpty(), "non-owner must not pollute unhandledOpcodes");
+          require(handler.unregisteredOpcodeHits() == unregBefore, "non-owner must not bump unregistered hits");
+          require(handler.isolatedOpcodeHits() == isoBefore, "non-owner must not bump isolated hits");
+          require(drain(staleChannel).isEmpty(), "non-owner must receive zero outbound frames");
+        } finally {
+          ctx.sessions().remove(stale);
+          staleChannel.finishAndReleaseAll();
+        }
+      }
+      require(ownerChannel.isOpen() && !owner.isRevoked(), "active owner must remain unaffected");
+    } finally {
+      ctx.sessions().remove(owner);
+      ownerChannel.finishAndReleaseAll();
+    }
+  }
+
+  private record CommandGuardCase(
+      String name,
+      boolean claimOwner,
+      boolean revokeBefore,
+      boolean selectChar,
+      boolean openGate,
+      boolean expectDisconnect,
+      boolean expectAllow) {}
+
+  private static void verifySlashAndGmCommandStateMachineGuards(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    List<CommandGuardCase> cases = List.of(
+        new CommandGuardCase("revoked", true, true, true, false, true, false),
+        new CommandGuardCase("non-owner", false, false, true, false, true, false),
+        new CommandGuardCase("pre-character", true, false, false, false, false, false),
+        new CommandGuardCase("loading-gate-open", true, false, true, true, false, false),
+        new CommandGuardCase("valid-active-owner", true, false, true, false, false, true));
+    for (CommandGuardCase tc : cases) {
+      String[] commands = tc.expectAllow() ? new String[] {"/s guard_ok"} : new String[] {"/s guard_deny", "/gm status"};
+      for (String cmd : commands) {
+        runCommandGuardCase(ctx, handler, actor, tc, cmd);
+      }
+    }
+  }
+
+  private static void runCommandGuardCase(
+      GameContext ctx,
+      GameHandler handler,
+      CharacterDao.Character actor,
+      CommandGuardCase tc,
+      String command) {
+    EmbeddedChannel ownerCh = new EmbeddedChannel();
+    Session owner = createSession(ctx, ownerCh, actor);
+    EmbeddedChannel testCh = new EmbeddedChannel();
+    Session target = new Session("cmd-guard-" + tc.name(), testCh, Stage.GAME);
+    try {
+      target.account("route_iso_fixture");
+      if (tc.selectChar()) {
+        target.selectCharacter(actor);
+      }
+      target.playerSerial(101);
+      target.currentStage("RouteIsoTown");
+      target.villageEntry(true);
+      ctx.sessions().add(target);
+      if (tc.claimOwner()) {
+        ctx.sessions().claimAccountOwnership(target);
+      }
+      if (tc.openGate()) {
+        require(target.gate().open("cmd_guard_test"), "loading gate must open for " + tc.name());
+      }
+      if (tc.revokeBefore()) {
+        target.revoke();
+      }
+      handler.handleSlashOrGmCommand(target, command);
+      List<Packet> replies = drain(testCh);
+      if (tc.expectAllow()) {
+        require(!replies.isEmpty(), tc.name() + " must execute slash command " + command);
+        require(testCh.isOpen() && !target.isRevoked(), tc.name() + " must stay open");
+      } else {
+        require(replies.isEmpty(), tc.name() + " must block command " + command);
+        if (tc.expectDisconnect()) {
+          require(target.isRevoked() && !testCh.isOpen(), tc.name() + " must revoke and close for " + command);
+        } else {
+          require(!target.isRevoked() && testCh.isOpen(), tc.name() + " must reject without disconnect");
+        }
+      }
+    } finally {
+      ctx.sessions().remove(target);
+      ctx.sessions().remove(owner);
+      testCh.finishAndReleaseAll();
+      ownerCh.finishAndReleaseAll();
     }
   }
 
@@ -371,6 +594,313 @@ public final class RouteExceptionIsolationRegression {
       channel.finishAndReleaseAll();
     }
   }
+
+  private static void verifyLoadingGateRollbackOnRouteFailure(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createSession(ctx, channel, actor, "route-iso-gate-rollback");
+      require(!session.gate().isOpen(), "fresh session loading gate must start closed");
+
+      var openThenBoom =
+          new Target<GameHandler>(
+              "test.openGateBoom",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                s.gate().open("half_open_enter");
+                throw new IllegalStateException("simulated failure after opening LoadingGate");
+              });
+      boolean succeeded =
+          handler.dispatchTarget(session, new Packet(0xD20F, new byte[0]), openThenBoom, true);
+      require(!succeeded, "dispatchTarget must return false when route throws");
+      require(
+          !session.gate().isOpen(),
+          "newly opened LoadingGate must be discarded on route exception");
+      require(channel.isOpen(), "single route exception must not close channel");
+
+      AtomicInteger followUpCalls = new AtomicInteger();
+      var healthy =
+          new Target<GameHandler>(
+              "test.postRollbackHealthy",
+              Preparation.POSITION,
+              (h, s, p) -> followUpCalls.incrementAndGet());
+      require(
+          handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), healthy, true),
+          "healthy route must succeed after LoadingGate rollback");
+      require(followUpCalls.get() == 1, "subsequent packet must not be blocked after rollback");
+
+      // If LoadingGate was already open before dispatch, rollback must NOT close it.
+      require(session.gate().open("pre_existing_load"), "pre-existing LoadingGate must open");
+      var allowedDuringLoadingBoom =
+          new Target<GameHandler>(
+              "test.allowedLoadingBoom",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                throw new RuntimeException("simulated failure while gate already open");
+              },
+              true,
+              true);
+      boolean allowedSucceeded =
+          handler.dispatchTarget(
+              session, new Packet(0xD20F, new byte[0]), allowedDuringLoadingBoom, true);
+      require(!allowedSucceeded, "failing loading-allowed route must return false");
+      require(
+          session.gate().isOpen(),
+          "rollback hook must not discard a LoadingGate that was already open before dispatch");
+      session.gate().discard("test_cleanup");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyConsecutiveExceptionCircuitBreaker(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    int threshold = GameHandler.maxConsecutiveRouteFailures();
+    require(threshold == 5, "default consecutive failure threshold must be 5, got " + threshold);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createSession(ctx, channel, actor, "route-iso-circuit");
+      var boom =
+          new Target<GameHandler>(
+              "test.circuitBoom",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                throw new IllegalStateException("simulated consecutive failure");
+              });
+      var healthy =
+          new Target<GameHandler>("test.circuitReset", Preparation.POSITION, (h, s, p) -> {});
+
+      for (int i = 1; i < threshold; i++) {
+        require(
+            !handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), boom, true),
+            "failing dispatch must return false");
+        require(!session.isRevoked() && channel.isOpen(), "session must stay alive below threshold");
+        require(
+            handler.consecutiveRouteFailures(session) == i,
+            "expected consecutive failure count " + i);
+      }
+
+      require(
+          handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), healthy, true),
+          "healthy route must return true");
+      require(
+          handler.consecutiveRouteFailures(session) == 0,
+          "healthy route must reset consecutive failure counter");
+
+      for (int i = 1; i < threshold; i++) {
+        handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), boom, true);
+        require(!session.isRevoked() && channel.isOpen(), "session must stay alive after reset");
+      }
+      handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), boom, true);
+      require(session.isRevoked(), "reaching threshold consecutive failures must revoke session");
+      require(!channel.isOpen(), "reaching threshold consecutive failures must close channel");
+      require(
+          handler.consecutiveRouteFailures(session) == 0,
+          "tripped circuit breaker must clear session failure counter");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+
+    EmbeddedChannel disconnectChannel = new EmbeddedChannel();
+    try {
+      Session disconnectSession =
+          createSession(ctx, disconnectChannel, actor, "route-iso-circuit-disconnect");
+      var boom =
+          new Target<GameHandler>(
+              "test.disconnectCleanupBoom",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                throw new RuntimeException("simulated failure before disconnect");
+              });
+      handler.dispatchTarget(disconnectSession, new Packet(OP_REPAIR, new byte[0]), boom, true);
+      handler.dispatchTarget(disconnectSession, new Packet(OP_REPAIR, new byte[0]), boom, true);
+      require(
+          handler.consecutiveRouteFailures(disconnectSession) == 2,
+          "expected 2 consecutive failures before disconnect");
+      handler.onDisconnect(disconnectSession);
+      require(
+          handler.consecutiveRouteFailures(disconnectSession) == 0,
+          "onDisconnect must clear consecutive failure counter");
+    } finally {
+      disconnectChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPhase9InternalExceptionPropagatesToGameHandler(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Logger logger = (Logger) LoggerFactory.getLogger(GameHandler.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    logger.addAppender(appender);
+    try (var conn = ctx.database().open();
+        var stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS p9_book(account INTEGER,k TEXT,PRIMARY KEY(account,k))");
+      stmt.execute("DROP TRIGGER IF EXISTS fail_p9_book_insert");
+      stmt.execute(
+          "CREATE TRIGGER fail_p9_book_insert BEFORE INSERT ON p9_book "
+              + "BEGIN SELECT RAISE(ABORT, 'simulated p9 internal failure'); END");
+    }
+    try {
+      Session session = createSession(ctx, channel, actor, "route-iso-phase9");
+      byte[] payload =
+          new PacketWriter().bytes(RoleListBuilder.wstr("TestCollection")).u8(1).toByteArray();
+      Packet bookmarkPacket = signedNativePacket(0x12A6, payload);
+
+      handler.onPacket(session, bookmarkPacket);
+      require(
+          channel.isOpen() && channel.isActive(),
+          "Phase9 internal exception must be isolated by GameHandler without closing channel");
+      require(
+          handler.consecutiveRouteFailures(session) == 1,
+          "Phase9 internal exception must increment GameHandler consecutive failure count");
+      boolean sawIsolationLog =
+          appender.list.stream()
+              .anyMatch(
+                  event ->
+                      event.getFormattedMessage().contains("[Game] route=")
+                          && event.getFormattedMessage().contains("op=0x12A6")
+                          && event.getThrowableProxy() != null
+                          && IllegalStateException.class
+                              .getName()
+                              .equals(event.getThrowableProxy().getClassName()));
+      require(
+          sawIsolationLog,
+          "Phase9 internal exception must propagate to GameHandler isolation error log");
+    } finally {
+      try (var conn = ctx.database().open();
+          var stmt = conn.createStatement()) {
+        stmt.execute("DROP TRIGGER IF EXISTS fail_p9_book_insert");
+      }
+      logger.detachAppender(appender);
+      appender.stop();
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyP12SyncFailureDoesNotFlushPartialReply(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {
+    String prevStockSync = System.getProperty("jfzr.p12.stockSync");
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      System.setProperty("jfzr.p12.stockSync", "true");
+      Session session = createSession(ctx, channel, actor, "route-iso-p12-flush");
+      // Recreate minimal game_character(id, gold) after verifyEconomyTransientFailureReplies
+      // dropped it: P12AttendanceRouletteService commits and produces a reply + stockWalletDirty,
+      // while GoldSender.sendVerbatim -> CharacterDao.findById throws during syncAfterCommit.
+      try (var conn = ctx.database().open();
+          var stmt = conn.createStatement()) {
+        stmt.execute("DROP TABLE IF EXISTS game_character");
+        stmt.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY, "
+                + "gold INTEGER NOT NULL DEFAULT 0, "
+                + "dia INTEGER NOT NULL DEFAULT 0, "
+                + "updated_at TEXT)");
+        stmt.execute("INSERT INTO game_character(id, gold, dia) VALUES(" + actor.id() + ", 0, 0)");
+      }
+      long now = System.currentTimeMillis();
+      P12AttendanceRouletteService.configureEventWindow(
+          new P12WaveStateDao(ctx.database()), true, now - 60_000L, now + 60_000L);
+
+      Packet roulettePacket =
+          signedNativePacket(P12EventSessionService.OP_EVENT_ATTEND_ROULETTE, new byte[0]);
+      handler.onPacket(session, roulettePacket);
+      require(
+          channel.isOpen() && channel.isActive(),
+          "P12 sync failure must be isolated by GameHandler without closing channel");
+      require(
+          handler.consecutiveRouteFailures(session) == 1,
+          "P12 sync failure must increment GameHandler consecutive failure count");
+      List<Packet> flushed = drain(channel);
+      require(
+          flushed.isEmpty(),
+          "P12 sync failure must not flush half-baked reply packets on WriteBatchScope.close(), got "
+              + flushed.size());
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(ctx.database());
+      restoreProperty("jfzr.p12.stockSync", prevStockSync);
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static Packet signedNativePacket(int opcode, byte[] payload) {
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    body[payload.length] = 0; // sequence byte
+    int crc = computeNativeChecksum(opcode, body);
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static int computeNativeChecksum(int opcode, byte[] body) {
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int value = 0;
+    int[] header = {
+      total & 0xFF,
+      (total >>> 8) & 0xFF,
+      stream & 0xFF,
+      (stream >>> 8) & 0xFF,
+      opcode & 0xFF,
+      (opcode >>> 8) & 0xFF
+    };
+    for (int b : header) {
+      value = crcStep(value, b);
+    }
+    for (int i = 0; i < body.length - 2; i++) {
+      value = crcStep(value, body[i] & 0xFF);
+    }
+    return value;
+  }
+
+  private static int crcStep(int value, int input) {
+    int v = ((value >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      v = ((v << 1) ^ ((v & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((value << 8) & 0xFFFF) ^ v;
+  }
+
+  private static void verifyLoadingGateTimeoutAndOverflowDisconnect(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {
+    EmbeddedChannel timeoutChannel = new EmbeddedChannel();
+    try {
+      Session session = createSession(ctx, timeoutChannel, actor);
+      require(session.gate().open("timeout-regression"), "timeout gate must open");
+      require(session.gate().intercept(0xF704, new byte[] {1, 2}), "frame must buffer");
+      var openedAt = org.jfzr.protocol.LoadingGate.class.getDeclaredField("openedAt");
+      openedAt.setAccessible(true);
+      openedAt.setLong(
+          session.gate(),
+          System.currentTimeMillis() - org.jfzr.protocol.LoadingGate.TIMEOUT_MS - 50L);
+      handler.onPacket(session, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+      require(session.gate().expired(), "timed-out loading gate must mark expired");
+      require(session.isRevoked() && !timeoutChannel.isOpen(), "timeout must revoke and disconnect");
+    } finally {
+      timeoutChannel.finishAndReleaseAll();
+    }
+
+    EmbeddedChannel overflowChannel = new EmbeddedChannel();
+    try {
+      Session session = createSession(ctx, overflowChannel, actor);
+      require(session.gate().open("overflow-regression"), "overflow gate must open");
+      for (int i = 0; i <= org.jfzr.protocol.LoadingGate.MAX_BUFFERED_FRAMES; i++) {
+        session.gate().intercept(0xF704, new byte[] {1});
+      }
+      require(session.gate().overflowed(), "exceeding MAX_BUFFERED_FRAMES must mark overflowed");
+      handler.onPacket(session, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+      require(
+          session.isRevoked() && !overflowChannel.isOpen(),
+          "overflow must revoke and disconnect");
+    } finally {
+      overflowChannel.finishAndReleaseAll();
+    }
+  }
+
 
   private static void verifyEconomyTransientFailureReplies(
       GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {

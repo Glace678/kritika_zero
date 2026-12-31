@@ -19,6 +19,7 @@ final class ImprintingCoins {
     if (cost <= 0) {
       throw new IllegalArgumentException("Imprinting coin deduct cost must be positive");
     }
+    requireActiveOwner(connection, owner);
     ProgressionSchema.exec(
         connection,
         "INSERT INTO p8_imprinting_wallet(character_id,coin_count) VALUES(?,0) ON CONFLICT DO NOTHING",
@@ -41,6 +42,7 @@ final class ImprintingCoins {
     if (delta <= 0) {
       throw new IllegalArgumentException("Imprinting coin credit delta must be positive");
     }
+    requireActiveOwner(connection, owner);
     ProgressionSchema.exec(
         connection,
         "INSERT INTO p8_imprinting_wallet(character_id,coin_count) VALUES(?,0) ON CONFLICT DO NOTHING",
@@ -54,11 +56,51 @@ final class ImprintingCoins {
         maxBefore);
     if (changed != 1) {
       if (readImprintingCoinsLong(connection, owner) > maxBefore) {
-        throw new IllegalStateException("Imprinting wallet credit exceeded int32 limit");
+        throw new IllegalArgumentException("Imprinting wallet credit exceeded int32 limit");
       }
       throw new SQLException("Imprinting wallet credit was not saved");
     }
     return readImprintingCoins(connection, owner);
+  }
+
+  private static void requireActiveOwner(Connection connection, long owner) throws SQLException {
+    if (owner <= 0L) {
+      throw new IllegalArgumentException("Invalid imprinting owner");
+    }
+    Boolean hasDeleteAt = inspectCharacterDeleteAtColumn(connection);
+    if (hasDeleteAt == null) {
+      return;
+    }
+    String sql =
+        hasDeleteAt
+            ? "SELECT 1 FROM game_character WHERE id=? AND COALESCE(delete_at,'')='' LIMIT 1"
+            : "SELECT 1 FROM game_character WHERE id=? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, owner);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Unknown imprinting owner");
+        }
+      }
+    }
+  }
+
+  private static Boolean inspectCharacterDeleteAtColumn(Connection connection) throws SQLException {
+    boolean tableExists = false;
+    boolean hasDeleteAt = false;
+    try (PreparedStatement stmt = connection.prepareStatement("PRAGMA table_info(game_character)");
+        ResultSet rows = stmt.executeQuery()) {
+      while (rows.next()) {
+        tableExists = true;
+        if ("delete_at".equalsIgnoreCase(rows.getString("name"))) {
+          hasDeleteAt = true;
+        }
+      }
+    }
+    if (!tableExists) {
+      return null;
+    }
+    return hasDeleteAt;
   }
 
   private static long readImprintingCoinsLong(Connection connection, long owner)
@@ -83,9 +125,13 @@ final class ImprintingCoins {
   }
 
   static int updateImprintingCoins(Database db, long owner, int delta) throws Exception {
+    if (owner <= 0L) {
+      throw new IllegalArgumentException("Invalid imprinting owner");
+    }
     try (var connection = db.open();
         var txn = new WriteTxn(connection)) {
       ProgressionSchema.ensureSchema(connection);
+      requireActiveOwner(connection, owner);
       int coins;
       if (delta < 0) {
         coins = deductImprintingCoinsInTx(connection, owner, Math.negateExact(delta));

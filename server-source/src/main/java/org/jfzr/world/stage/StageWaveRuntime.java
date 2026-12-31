@@ -106,7 +106,7 @@ public final class StageWaveRuntime {
       // 已完成的扇区不因拾取、观察而再次超时；死亡限额和护送对象仍然有效。
       var graph = state.binding().definition();
       if (graph.fatalPlayerDeaths() > 0 || !graph.defendedObjects().isEmpty()) {
-        var reason = StageWaveEngine.failure(graph, sector, 0, room.metrics().deathCount(),
+        var reason = StageWaveEngine.failureWithoutDeadline(graph, room.metrics().deathCount(),
             combat.defeatedWaveNpcCounts(session));
         if (reason != StageWaveEngine.Reason.READY) {
           return Passage.RUN_CONDITION;
@@ -167,8 +167,12 @@ public final class StageWaveRuntime {
   private void refresh(Binding bound) {
     Set<String> retired = objects == null ? Set.of() : objects.scripted();
     var fronts = engine.fronts();
-    int totalLocations = bound.definition().sectors().get(bound.sector()).locations().size();
-    int remaining = Math.max(0, totalLocations - emittedLocations.size());
+    int remaining = 0;
+    for (var event : bound.definition().sectors().get(bound.sector()).locations()) {
+      if (event.users() == 1 && event.monsters() == 0 && !emittedLocations.contains(event.id())) {
+        remaining++;
+      }
+    }
     snapshot = new ClearSnapshot(bound, fronts, retired, objects != null && objects.waiting(fronts), remaining);
   }
 
@@ -312,7 +316,8 @@ public final class StageWaveRuntime {
       return 0;
     }
     var bound = state.binding();
-    if (context.stageInfos().catalog().stage(bound.stage()) != bound.definition()) {
+    if (context.stageInfos().catalog().stage(bound.stage()) != bound.definition()
+        || sectorFailed(bound)) {
       return 0;
     }
     int delivered = 0;
@@ -324,15 +329,27 @@ public final class StageWaveRuntime {
     return delivered;
   }
 
+  private boolean sectorFailed(Binding bound) {
+    var session = bound.owner();
+    var room = session.stageRoom();
+    return StageWaveEngine.failure(
+        bound.definition(), bound.sector(), System.nanoTime() - bound.started(),
+        room.metrics().deathCount(), room.combat().defeatedWaveNpcCounts(session))
+        != StageWaveEngine.Reason.READY;
+  }
+
   private int location(
       GameContext context, Binding bound, StageGraph.LocationEffect event, double x, double z) {
+    if (sectorFailed(bound)) {
+      return 0;
+    }
     List<WaveSpawner.WaveNpc> actors;
     try (var connection = context.database().open()) {
       actors = context.stageInfos().verifiedLocation(connection, bound.stage(), bound.sector(), event, x, z);
     } catch (Exception failure) {
       throw new IllegalStateException("Cannot verify sector location event " + event.id(), failure);
     }
-    if (actors.isEmpty() || !current(bound) || !emittedLocations.add(event.id())) {
+    if (actors.isEmpty() || !current(bound) || sectorFailed(bound) || !emittedLocations.add(event.id())) {
       return 0;
     }
     try (var batch = context.writeBatch(bound.owner())) {

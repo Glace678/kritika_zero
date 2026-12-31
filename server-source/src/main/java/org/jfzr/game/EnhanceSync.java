@@ -157,6 +157,8 @@ public final class EnhanceSync {
       publishMaterialAndResult(ctx, clientSession, attempt, inv, downgraded);
       new QuestSync(ctx).publishCommittedQuestChanges(clientSession, owner, attempt.changedQuests());
     } catch (IllegalArgumentException ex) {
+      // Send safe FAILED (1) 0x18AE frame without mutating gear/slots so the client unlocks its enhance UI.
+      ctx.sendPacket(clientSession, buildEnhanceResultPacket(1, 0, 0));
       ctx.sendPacket(
           clientSession, new Packet(3695, RoleListBuilder.wstr("强化条件不满足，请检查装备、金币、强化石或符文。")));
     } catch (SQLException sqlFailure) {
@@ -189,23 +191,29 @@ public final class EnhanceSync {
     publishBagSlot(ctx, clientSession, inv, attempt.materialTab(), attempt.materialSlot());
     GoldSender.send(ctx, clientSession, attempt.gold());
     // Dated client enum registration: SUCCESS=0, FAILED=1, DESTROYED=2. Never send DESTROYED.
+    ctx.sendPacket(
+        clientSession,
+        buildEnhanceResultPacket(attempt.improved() ? 0 : 1, attempt.losses(), attempt.level()));
+    if (!attempt.improved()) {
+      ctx.sendPacket(
+          clientSession,
+          new Packet(3695, RoleListBuilder.wstr(failureNotice(attempt, downgraded))));
+    }
+  }
+
+  private static Packet buildEnhanceResultPacket(int resultCode, int losses, int level) {
     var packetWriter =
         new PacketWriter()
-            .u32(attempt.improved() ? 0 : 1)
+            .u32(resultCode)
             .fieldTag("RewardItems")
             .u16(14652)
             .u32(0)
             .fieldTag("BlockExpiration")
             .u16(30425)
             .u64(0)
-            .u32(attempt.losses())
-            .u32(attempt.level());
-    ctx.sendPacket(clientSession, new Packet(0x18AE, packetWriter.toByteArray()));
-    if (!attempt.improved()) {
-      ctx.sendPacket(
-          clientSession,
-          new Packet(3695, RoleListBuilder.wstr(failureNotice(attempt, downgraded))));
-    }
+            .u32(losses)
+            .u32(level);
+    return new Packet(0x18AE, packetWriter.toByteArray());
   }
 
   private static String percent(int basisPoints) {
@@ -332,7 +340,7 @@ public final class EnhanceSync {
       int curEnh,
       String targetPart)
       throws SQLException {
-    return EnhanceItemCatalog.runeBonusBps(
+    return EnhanceService.resolveRuneBonusBps(
         conn, itemRowId, itemId, targetItemLevel, curEnh, targetPart);
   }
 
@@ -344,7 +352,7 @@ public final class EnhanceSync {
       int curEnh,
       String targetPart)
       throws SQLException {
-    return EnhanceItemCatalog.isProtectionItem(
+    return EnhanceService.resolveProtectionItem(
         conn, itemRowId, itemId, targetItemLevel, curEnh, targetPart);
   }
 

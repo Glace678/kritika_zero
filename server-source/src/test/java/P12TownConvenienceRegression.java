@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】改动 P12TownConvenienceService 或 P12InventoryTransformService 后运行本回归与 P12AllWavesRegression。
  */
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -11,11 +12,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12InventoryTransformService;
@@ -63,6 +66,24 @@ public final class P12TownConvenienceRegression {
     w.u32(tabIndex);
     w.u16(slotIndex);
     return w.toByteArray();
+  }
+
+  private static byte[] encodeSlotBody8(int tabIndex, int slotIndex) {
+    PacketWriter w = new PacketWriter();
+    w.u32(tabIndex);
+    w.u32(slotIndex);
+    return w.toByteArray();
+  }
+
+  private static Session makeOnlineSession(
+      EmbeddedChannel channel, int characterId, int serial, String account, boolean inTown, double hp) {
+    Session session = new Session("town-online-" + characterId, channel, null);
+    session.characterId(characterId);
+    session.playerSerial(serial);
+    session.account(account);
+    session.villageEntry(inTown);
+    session.combatPlayerHp(hp);
+    return session;
   }
 
   private static void seedStockSchema(Database db) throws Exception {
@@ -238,6 +259,11 @@ public final class P12TownConvenienceRegression {
     Database db = new Database(dbFile.toString());
     try {
       seedStockSchema(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT OR REPLACE INTO game_character (id, account, name, level, gold, dia) "
+                + "VALUES (102, 'friend_acc', 'FriendBeta', 60, 10000, 0)");
+      }
       insertInventory(db, 101, 1, 2, 2001L, "ITEM_PARCEL_BOX_01", 3);
       insertInventory(db, 101, 2, 7, 2002L, "ITEM_SUMMON_BOSS_01", 2);
       P12WaveStateDao dao = new P12WaveStateDao(db);
@@ -291,8 +317,12 @@ public final class P12TownConvenienceRegression {
       List<?> parcelSync = (List<?>) parcelOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
       check(parcelSync != null && parcelSync.size() == 1, "case2 0xC82A 60812 sync list non-empty");
       check(queryStackCount(db, 101, 1, 2) == 2, "case2 0xC82A deducted parcel box by 1");
+      check(queryItemTotalCount(db, 102, "ITEM_PARCEL_BOX_01") == 1,
+          "case2 0xC82A delivered parcel box to FriendBeta");
       check(queryCount(db, "SELECT COUNT(*) FROM p12_parcel_box_log WHERE character_id = 101") == 1,
           "case2 0xC82A parcel log persisted");
+      check(queryCount(db, "SELECT COUNT(*) FROM p12_parcel_box_delivery WHERE character_id = 101 AND target_character_id = 102") == 1,
+          "case2 0xC82A parcel delivery persisted");
 
       // 4) 0xE1A6 RequestExpSupportItem
       Map<String, Object> expReply =
@@ -451,6 +481,317 @@ public final class P12TownConvenienceRegression {
     }
   }
 
+  private static void verifyCase5OnlinePushPipelineAndTownGate() throws Exception {
+    String prevProp = System.getProperty(P12TownConvenienceService.RESOURCE_DIR_PROP);
+    Path dir = Files.createTempDirectory("p12-town-case5-");
+    Files.writeString(
+        dir.resolve(P12TownConvenienceService.PARCEL_BOX_TABLE_FILE),
+        "item_id\tconsume_count\nITEM_PARCEL_BOX_01\t1\n", StandardCharsets.UTF_8);
+    Files.writeString(
+        dir.resolve(P12TownConvenienceService.EXP_SUPPORT_TABLE_FILE),
+        "step_index\treward_item_id\treward_count\ttarget_tab\n1\tITEM_EXP_POTION_01\t2\t1\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        dir.resolve(P12TownConvenienceService.SUMMON_NPC_TABLE_FILE),
+        "item_id\tnpc_id\tmax_challenge_count\trevive_limit_count\nITEM_SUMMON_BOSS_01\tNPC_BOSS_LIVE\t3\t2\n",
+        StandardCharsets.UTF_8);
+    System.setProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, dir.toString());
+
+    Database db = new Database(dir.resolve("stock.db").toString());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      seedStockSchema(db);
+      insertInventory(db, 101, 1, 4, 5001L, "ITEM_SUMMON_BOSS_01", 2);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12TownConvenienceService.ensureSchema(dao);
+      try (Connection conn = db.open()) {
+        P12TownConvenienceService.recordExpSupportProgressInTx(conn, 101, 900L, 2, 1000L);
+      }
+
+      // Online session outside town / dead must be rejected with zero push packets
+      Session outsideTown = makeOnlineSession(channel, 101, 905, "hero_acc", false, 100.0);
+      List<Packet> blockedSummon = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          db, outsideTown, new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody8(1, 4)),
+          blockedSummon::add);
+      check(blockedSummon.isEmpty(), "case5 outside town 0x5018 emits no 0xD66C push");
+      check(queryStackCount(db, 101, 1, 4) == 2, "case5 outside town 0x5018 item untouched");
+
+      Session deadTown = makeOnlineSession(channel, 101, 905, "hero_acc", true, 0.0);
+      List<Packet> blockedExp = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          db, deadTown, new Packet(P12InventoryTransformService.OP_EXP_SUPPORT_ITEM, new byte[0]),
+          blockedExp::add);
+      check(blockedExp.size() == 1, "case5 dead session 0xE1A6 emits only failure reply, no pushes");
+      Map<String, Object> deadExpDecoded = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(P12InventoryTransformService.OP_EXP_SUPPORT_ITEM), blockedExp.get(0).body());
+      check(((Number) deadExpDecoded.get("Result")).intValue() == 1, "case5 dead session 0xE1A6 Result==1");
+
+      // Online session in town & alive receives real push packets from P12WaveRouter.dispatch
+      Session liveTown = makeOnlineSession(channel, 101, 905, "hero_acc", true, 100.0);
+      List<Packet> summonOut = new ArrayList<>();
+      boolean summonHandled = P12WaveRouter.dispatch(
+          db, liveTown, new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody8(1, 4)),
+          summonOut::add);
+      check(summonHandled, "case5 live 0x5018 handled");
+      check(summonOut.size() == 1
+          && summonOut.get(0).opcode() == P12TownConvenienceService.S2C_SUMMON_NPC_BY_ITEM,
+          "case5 live 0x5018 replySink received 0xD66C push");
+      Map<String, Object> d66c = P12BinaryWireCodec.decodeS2c(summonOut.get(0).opcode(), summonOut.get(0).body());
+      check(((Number) d66c.get("Result")).intValue() == 0, "case5 0xD66C Result==0");
+      check(((Number) d66c.get("RemainingChallengeCount")).longValue() == 2L, "case5 0xD66C Remaining==2");
+      check("NPC_BOSS_LIVE".equals(d66c.get("NpcId")), "case5 0xD66C NpcId==NPC_BOSS_LIVE");
+
+      List<Packet> expOut = new ArrayList<>();
+      boolean expHandled = P12WaveRouter.dispatch(
+          db, liveTown, new Packet(P12InventoryTransformService.OP_EXP_SUPPORT_ITEM, new byte[0]),
+          expOut::add);
+      check(expHandled, "case5 live 0xE1A6 handled");
+      check(expOut.size() == 3, "case5 live 0xE1A6 replySink received main reply + 0x5B62 + 0xFF30");
+      boolean sawCountPush = false;
+      boolean sawSyncPush = false;
+      for (Packet pkt : expOut) {
+        if (pkt.opcode() == P12TownConvenienceService.S2C_EXP_SUPPORT_COUNT_CHANGED) {
+          Map<String, Object> decoded = P12BinaryWireCodec.decodeS2c(pkt.opcode(), pkt.body());
+          check(((Number) decoded.get("NewRewardReceivableCount")).longValue() == 1L, "case5 0x5B62 receivable==1");
+          sawCountPush = true;
+        } else if (pkt.opcode() == P12TownConvenienceService.S2C_SYNC_EXP_SUPPORT_INFO) {
+          Map<String, Object> decoded = P12BinaryWireCodec.decodeS2c(pkt.opcode(), pkt.body());
+          check(((Number) decoded.get("Point")).longValue() == 900L, "case5 0xFF30 Point==900");
+          check(((Number) decoded.get("RewardReceivedCount")).longValue() == 1L, "case5 0xFF30 received==1");
+          check(((Number) decoded.get("RewardReceivableCount")).longValue() == 1L, "case5 0xFF30 receivable==1");
+          sawSyncPush = true;
+        }
+      }
+      check(sawCountPush && sawSyncPush, "case5 live 0xE1A6 emitted both 0x5B62 and 0xFF30 pushes");
+
+      P12WaveRouter.flushBatchEngine(db);
+      SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(db);
+      check(shared != null && shared.errors() == 0L, "case5 WAL errors == 0");
+    } finally {
+      channel.finishAndReleaseAll();
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      restoreProp(prevProp);
+    }
+  }
+
+  private static void verifyCase6ParcelRecipientAndAtomicRollback() throws Exception {
+    String prevProp = System.getProperty(P12TownConvenienceService.RESOURCE_DIR_PROP);
+    Path dir = Files.createTempDirectory("p12-town-case6-");
+    Files.writeString(
+        dir.resolve(P12TownConvenienceService.PARCEL_BOX_TABLE_FILE),
+        "item_id\tconsume_count\nITEM_PARCEL_BOX_01\t1\n", StandardCharsets.UTF_8);
+    System.setProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, dir.toString());
+
+    Database db = new Database(dir.resolve("stock.db").toString());
+    try {
+      seedStockSchema(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+        st.execute("CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, Grade TEXT)");
+        st.execute("INSERT INTO ItemInfo (row_id, Id, Grade) VALUES (9001, 'ITEM_PARCEL_BOX_01', 'RARE')");
+        st.execute(
+            "INSERT INTO game_character (id, account, name, level, gold, dia, delete_at) "
+                + "VALUES (102, 'friend_acc', 'FriendBeta', 60, 10000, 0, NULL)");
+        st.execute(
+            "INSERT INTO game_character (id, account, name, level, gold, dia, delete_at) "
+                + "VALUES (103, 'deleted_acc', 'DeletedUser', 60, 10000, 0, '2026-01-01T00:00:00Z')");
+      }
+      insertInventory(db, 101, 1, 2, 6001L, "ITEM_PARCEL_BOX_01", 3);
+      Session session = makeSession(101, 906, "hero_acc");
+
+      // 1) Non-existent recipient
+      Map<String, Object> missing = dispatchAndDecode(
+          db, session, P12InventoryTransformService.OP_SEND_PARCEL_BOX, encodeParcelBody("GhostPlayer", 1, 2));
+      check(((Number) missing.get("Result")).intValue() == 1, "case6 non-existent recipient Result==1");
+      check(queryStackCount(db, 101, 1, 2) == 3, "case6 non-existent recipient sender stack untouched");
+
+      // 2) Deleted recipient
+      Map<String, Object> deleted = dispatchAndDecode(
+          db, session, P12InventoryTransformService.OP_SEND_PARCEL_BOX, encodeParcelBody("DeletedUser", 1, 2));
+      check(((Number) deleted.get("Result")).intValue() == 1, "case6 deleted recipient Result==1");
+      check(queryStackCount(db, 101, 1, 2) == 3, "case6 deleted recipient sender stack untouched");
+
+      // 3) Self-send
+      Map<String, Object> selfSend = dispatchAndDecode(
+          db, session, P12InventoryTransformService.OP_SEND_PARCEL_BOX, encodeParcelBody("HeroAlpha", 1, 2));
+      check(((Number) selfSend.get("Result")).intValue() == 1, "case6 self-send Result==1");
+      check(queryStackCount(db, 101, 1, 2) == 3, "case6 self-send sender stack untouched");
+
+      // 4) Valid delivery to FriendBeta
+      Map<String, Object> ok = dispatchAndDecode(
+          db, session, P12InventoryTransformService.OP_SEND_PARCEL_BOX, encodeParcelBody("FriendBeta", 1, 2));
+      check(((Number) ok.get("Result")).intValue() == 0, "case6 valid recipient Result==0");
+      check(queryStackCount(db, 101, 1, 2) == 2, "case6 valid delivery deducted sender by 1");
+      check(queryItemTotalCount(db, 102, "ITEM_PARCEL_BOX_01") == 1, "case6 FriendBeta received 1 item");
+      check(queryCount(db, "SELECT item_row_id FROM character_inventory WHERE character_id = 102 AND item_id = 'ITEM_PARCEL_BOX_01'") == 9001,
+          "case6 FriendBeta item_row_id matches ItemInfo.row_id");
+      check(queryCount(db, "SELECT COUNT(*) FROM p12_parcel_box_delivery WHERE character_id = 101 AND target_character_id = 102 AND item_row_id = 9001 AND granted_uid > 0") == 1,
+          "case6 delivery audit persisted");
+
+      // 5) Full recipient bag triggers full transaction rollback
+      for (int slot = 0; slot < InventoryDao.SLOT_COUNT; slot++) {
+        if (queryStackCount(db, 102, 1, slot) == 0) {
+          insertInventory(db, 102, 1, slot, 6100L + slot, "ITEM_FILLER_" + slot, 1);
+        }
+      }
+      Map<String, Object> fullRecipient = dispatchAndDecode(
+          db, session, P12InventoryTransformService.OP_SEND_PARCEL_BOX, encodeParcelBody("FriendBeta", 1, 2));
+      check(((Number) fullRecipient.get("Result")).intValue() == 1, "case6 full recipient bag Result==1");
+      check(queryStackCount(db, 101, 1, 2) == 2, "case6 full recipient bag rolled back sender stack");
+      check(queryCount(db, "SELECT COUNT(*) FROM p12_parcel_box_delivery WHERE character_id = 101") == 1,
+          "case6 full recipient bag rolled back delivery audit");
+
+      P12WaveRouter.flushBatchEngine(db);
+      SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(db);
+      check(shared != null && shared.errors() == 0L, "case6 WAL errors == 0");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      restoreProp(prevProp);
+    }
+  }
+
+  private static void verifyCase7ExpSupportUpstreamRowIdAndVanillaExp() throws Exception {
+    String prevProp = System.getProperty(P12TownConvenienceService.RESOURCE_DIR_PROP);
+    Path dir = Files.createTempDirectory("p12-town-case7-");
+    Files.writeString(
+        dir.resolve(P12TownConvenienceService.EXP_SUPPORT_TABLE_FILE),
+        "step_index\treward_item_id\treward_count\ttarget_tab\texp_amount\n"
+            + "1\tITEM_EXP_POTION_01\t3\t1\t350\n",
+        StandardCharsets.UTF_8);
+    System.setProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, dir.toString());
+
+    Database db = new Database(dir.resolve("stock.db").toString());
+    try {
+      seedStockSchema(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE game_character ADD COLUMN exp INTEGER NOT NULL DEFAULT 0");
+        st.execute("UPDATE game_character SET level = 1, exp = 0 WHERE id = 101");
+        st.execute("CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, Grade TEXT)");
+        st.execute("INSERT INTO ItemInfo (row_id, Id, Grade) VALUES (7777, 'ITEM_EXP_POTION_01', 'EPIC')");
+        st.execute("CREATE TABLE character_exp_curve (level INTEGER PRIMARY KEY, required_exp INTEGER NOT NULL)");
+        st.execute("INSERT INTO character_exp_curve (level, required_exp) VALUES (1, 200), (2, 500), (3, 1000)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (Connection conn = db.open()) {
+        P12TownConvenienceService.recordExpSupportProgressInTx(conn, 101, 400L, 1, 1000L);
+        P12TownConvenienceService.recordExpSupportProgressInTx(conn, 101, 250L, 1, 2000L);
+      }
+      check(queryCount(db, "SELECT point FROM p12_exp_support_state WHERE character_id = 101") == 650,
+          "case7 recordExpSupportProgressInTx accumulated point==650");
+      check(queryCount(db, "SELECT receivable_count FROM p12_exp_support_state WHERE character_id = 101") == 2,
+          "case7 recordExpSupportProgressInTx accumulated receivable_count==2");
+
+      Session session = makeSession(101, 907, "hero_acc");
+      Map<String, Object> overrides = P12WaveHandlers.applyBusinessLogic(
+          dao, session, P12BinaryWireCodec.route(P12InventoryTransformService.OP_EXP_SUPPORT_ITEM),
+          new Packet(P12InventoryTransformService.OP_EXP_SUPPORT_ITEM, new byte[0]));
+      check(((Number) overrides.get("Result")).intValue() == 0, "case7 0xE1A6 Result==0");
+      check(queryCount(db, "SELECT item_row_id FROM character_inventory WHERE character_id = 101 AND item_id = 'ITEM_EXP_POTION_01'") == 7777,
+          "case7 0xE1A6 item_row_id matches ItemInfo.row_id (7777, not stepIndex 1)");
+      check(queryCount(db, "SELECT level FROM game_character WHERE id = 101") == 2,
+          "case7 0xE1A6 leveled up via character_exp_curve to level 2");
+      check(queryCount(db, "SELECT exp FROM game_character WHERE id = 101") == 150,
+          "case7 0xE1A6 remaining exp == 150 after level-up");
+      Object progSync = overrides.get(P12StockSaveBridge.PROGRESSION_SYNC_KEY);
+      check(progSync instanceof CharacterProgressionDao.Change change && change.applied(),
+          "case7 0xE1A6 attached PROGRESSION_SYNC_KEY");
+
+      P12WaveRouter.flushBatchEngine(db);
+      SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(db);
+      check(shared == null || shared.errors() == 0L, "case7 WAL errors == 0");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      restoreProp(prevProp);
+    }
+  }
+
+  private static void verifyCase8Summon8BytePayloadPerNpcDailyAndRollover() throws Exception {
+    String prevProp = System.getProperty(P12TownConvenienceService.RESOURCE_DIR_PROP);
+    Path dir = Files.createTempDirectory("p12-town-case8-");
+    Files.writeString(
+        dir.resolve(P12TownConvenienceService.SUMMON_NPC_TABLE_FILE),
+        "item_id\tnpc_id\tmax_challenge_count\trevive_limit_count\n"
+            + "ITEM_SUMMON_A\tNPC_ALPHA\t2\t1\n"
+            + "ITEM_SUMMON_B\tNPC_BETA\t1\t3\n",
+        StandardCharsets.UTF_8);
+    System.setProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, dir.toString());
+
+    Database db = new Database(dir.resolve("stock.db").toString());
+    try {
+      seedStockSchema(db);
+      insertInventory(db, 101, 1, 2, 8001L, "ITEM_SUMMON_A", 4);
+      insertInventory(db, 101, 1, 3, 8002L, "ITEM_SUMMON_B", 2);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session session = makeSession(101, 908, "hero_acc");
+
+      // 1) 8-byte payload with high 16-bit set (0x00010002 = 65538) must NOT be truncated to slot 2
+      Map<String, Object> truncatedPrep = dispatchAndDecode(
+          db, session, P12InventoryTransformService.OP_SUMMON_NPC_PREPARE, encodeSlotBody8(1, 0x00010002));
+      check(((Number) truncatedPrep.get("Result")).intValue() == 1,
+          "case8 8-byte high-slot 0x00010002 rejected without truncation");
+
+      // 2) Valid 8-byte payload summons NPC_ALPHA twice (max=2), 3rd rejected
+      Map<String, Object> a1 = P12WaveHandlers.applyBusinessLogic(
+          dao, session, P12BinaryWireCodec.route(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM),
+          new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody8(1, 2)));
+      check(((Number) a1.get("Result")).intValue() == 0, "case8 NPC_ALPHA #1 Result==0");
+      Packet pA1 = (Packet) a1.get(P12TownConvenienceService.SUMMON_NPC_PUSH_KEY);
+      check(((Number) P12BinaryWireCodec.decodeS2c(pA1.opcode(), pA1.body()).get("RemainingChallengeCount")).longValue() == 1L,
+          "case8 NPC_ALPHA #1 remaining==1");
+
+      Map<String, Object> a2 = P12WaveHandlers.applyBusinessLogic(
+          dao, session, P12BinaryWireCodec.route(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM),
+          new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody8(1, 2)));
+      check(((Number) a2.get("Result")).intValue() == 0, "case8 NPC_ALPHA #2 Result==0");
+      Packet pA2 = (Packet) a2.get(P12TownConvenienceService.SUMMON_NPC_PUSH_KEY);
+      check(((Number) P12BinaryWireCodec.decodeS2c(pA2.opcode(), pA2.body()).get("RemainingChallengeCount")).longValue() == 0L,
+          "case8 NPC_ALPHA #2 remaining==0");
+
+      Map<String, Object> a3 = P12WaveHandlers.applyBusinessLogic(
+          dao, session, P12BinaryWireCodec.route(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM),
+          new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody8(1, 2)));
+      check(((Number) a3.get("Result")).intValue() == 1, "case8 NPC_ALPHA #3 rejected at daily cap");
+      check(queryStackCount(db, 101, 1, 2) == 2, "case8 NPC_ALPHA #3 did not deduct item");
+
+      // 3) NPC_BETA has independent daily count (not blocked by NPC_ALPHA)
+      Map<String, Object> b1 = P12WaveHandlers.applyBusinessLogic(
+          dao, session, P12BinaryWireCodec.route(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM),
+          new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody8(1, 3)));
+      check(((Number) b1.get("Result")).intValue() == 0, "case8 NPC_BETA #1 succeeds independently");
+      Packet pB1 = (Packet) b1.get(P12TownConvenienceService.SUMMON_NPC_PUSH_KEY);
+      check(((Number) P12BinaryWireCodec.decodeS2c(pB1.opcode(), pB1.body()).get("RemainingChallengeCount")).longValue() == 0L,
+          "case8 NPC_BETA #1 remaining==0");
+
+      // 4) Simulate day rollover for NPC_ALPHA -> today's count resets to 0
+      String yesterday = LocalDate.now().minusDays(1).toString();
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "UPDATE p12_npc_summon_daily SET day_key = ? WHERE character_id = 101 AND npc_id = 'NPC_ALPHA'")) {
+        ps.setString(1, yesterday);
+        ps.executeUpdate();
+      }
+      Map<String, Object> aNextDay = P12WaveHandlers.applyBusinessLogic(
+          dao, session, P12BinaryWireCodec.route(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM),
+          new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody8(1, 2)));
+      check(((Number) aNextDay.get("Result")).intValue() == 0, "case8 NPC_ALPHA resets after day rollover");
+      Packet pNext = (Packet) aNextDay.get(P12TownConvenienceService.SUMMON_NPC_PUSH_KEY);
+      check(((Number) P12BinaryWireCodec.decodeS2c(pNext.opcode(), pNext.body()).get("RemainingChallengeCount")).longValue() == 1L,
+          "case8 NPC_ALPHA after rollover remaining==1");
+
+      P12WaveRouter.flushBatchEngine(db);
+      SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(db);
+      check(shared == null || shared.errors() == 0L, "case8 WAL errors == 0");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      restoreProp(prevProp);
+    }
+  }
+
   private static void restoreProp(String prevProp) {
     if (prevProp == null) {
       System.clearProperty(P12TownConvenienceService.RESOURCE_DIR_PROP);
@@ -464,6 +805,10 @@ public final class P12TownConvenienceRegression {
     verifyCase2PositiveLoopAndRelog();
     verifyCase3InvalidAndRollback();
     verifyCase4PetBranchesUntouched();
+    verifyCase5OnlinePushPipelineAndTownGate();
+    verifyCase6ParcelRecipientAndAtomicRollback();
+    verifyCase7ExpSupportUpstreamRowIdAndVanillaExp();
+    verifyCase8Summon8BytePayloadPerNpcDailyAndRollover();
     System.out.println("{\"p12TownConvenienceAssertions\":" + assertions + ",\"status\":\"PASS\"}");
   }
 }

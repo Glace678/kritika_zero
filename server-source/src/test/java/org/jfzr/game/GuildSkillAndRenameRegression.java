@@ -222,7 +222,7 @@ public final class GuildSkillAndRenameRegression {
       check(count(db, "SELECT count(*) FROM guild_rename_cooldown WHERE guild_id=10") == 1, "cooldown row exists pre-breakup");
       P12WaveRouter.shutdownBatchEngine(db);
 
-      GuildDao.Change broken = new GuildDao(db).breakup(101L, "FinalAlpha");
+      GuildDao.Dissolution broken = new GuildDao(db).breakup(101L, "FinalAlpha");
       check(broken.result() == 0 && broken.changed(), "guild breakup succeeds");
       check(count(db, "SELECT count(*) FROM guild_skill_state WHERE guild_id=10") == 0,
           "breakup cleans guild_skill_state");

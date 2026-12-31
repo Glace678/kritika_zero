@@ -40,6 +40,7 @@ public final class P12InventoryTransformService {
   public static final int OP_STAR_ENGRAVE_PIECE = 0x1BF1;
   public static final int OP_CHANGE_PET_SHAPE = 0x27CF;
   public static final int OP_UPGRADE_JEWEL_SOCKET = 0x8CA4;
+  public static final int OP_REFORGE_DICE_WIRE = 0xC843;
   public static final int OP_REFORGE_DICE = 0xC844;
   public static final int OP_UPGRADE_JEWEL_ITEM = 0xCC18;
   public static final int OP_APPLY_CASH_OPTION = 0xD388;
@@ -193,16 +194,12 @@ public final class P12InventoryTransformService {
     P12StockSaveBridge.StockActionResult stock =
         P12TownConvenienceService.sellInventoryItemsAtomic(
             stateDao, characterId, decoded.items(), visibleNpc, online);
-    if (stock.rejected() || (online && !stock.applied())) {
+    if (!stock.applied()) {
       overrides.put("Result", 1);
       return;
     }
-    if (stock.applied()) {
-      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-      overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, stock.syncedSlots());
-    } else if (stock.outcome() == P12StockSaveBridge.Outcome.NOT_APPLICABLE) {
-      stateDao.incrementProgressionLevel(characterId, "shop_batch_sells", "SOLD", 1);
-    }
+    overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, stock.syncedSlots());
   }
 
   private static boolean isOnlineOrMissing(Session session) {
@@ -226,10 +223,27 @@ public final class P12InventoryTransformService {
     return !stock.applied() && session.channel() != null && P12StockSaveBridge.isEnabled();
   }
 
+  private static boolean isTownAliveItemTransform(int opcode) {
+    return opcode == OP_REFORGE_DICE
+        || opcode == OP_REFORGE_DICE_WIRE
+        || opcode == OP_STAR_ENGRAVE_PIECE
+        || opcode == OP_STAR_ENGRAVE_LEVELUP
+        || opcode == OP_MAKE_JEWEL_SOCKET
+        || opcode == OP_UPGRADE_JEWEL_SOCKET
+        || opcode == OP_INSERT_JEWEL_ITEM;
+  }
+
   private static void handleItemTransform(P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
-    if (opcode == OP_REFORGE_DICE) {
+    if (isTownAliveItemTransform(opcode) && !isOnlineTownAlive(clientSession)) {
+      overrides.put("Result", 1);
+      if (opcode == OP_STAR_ENGRAVE_PIECE) {
+        overrides.put("IsMakeSuccess", false);
+      }
+      return;
+    }
+    if (opcode == OP_REFORGE_DICE || opcode == OP_REFORGE_DICE_WIRE) {
       ReforgeDiceService.handleReforgeDice(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
@@ -335,6 +349,10 @@ public final class P12InventoryTransformService {
         stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
     }
+    if (isOnlineOrMissing(clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
     stateDao.incrementProgressionLevel(
         characterId, "inventory_op_" + Integer.toHexString(opcode), "OK", 1);
   }
@@ -362,6 +380,10 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_EQUIP_AVATAR_QUICKSLOT) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       P12TownConvenienceService.handleEquipAvatarQuickSlot(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
@@ -414,26 +436,54 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_PLAY_MINI_SLOT_GAME) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("ValidateResult", 1);
+        overrides.put("Result", 1);
+        return true;
+      }
       P12TownConvenienceService.handlePlayMiniSlotGame(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_OPEN_QUIZ_BOX) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("QuizId", "");
+        overrides.put("IsJackpot", Boolean.FALSE);
+        return true;
+      }
       P12TownConvenienceService.handleOpenQuizBox(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_ANSWER_QUIZ) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("QuizId", "");
+        overrides.put("IsJackpot", Boolean.FALSE);
+        return true;
+      }
       P12TownConvenienceService.handleAnswerQuiz(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_REQUEST_RENAME) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("AlterationName", "");
+        return true;
+      }
       P12TownConvenienceService.handleCharacterRename(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_CHANGE_EQUIP_NAME) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("Serial", 0);
+        overrides.put("GivenName", "");
+        return true;
+      }
       P12TownConvenienceService.handleChangeEquipGivenName(
           stateDao, characterId, clientSession, packet, overrides);
       return true;

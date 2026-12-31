@@ -1,6 +1,7 @@
 #include "geometry.hpp"
 
 #include <cmath>
+#include <stdexcept>
 #include <vector>
 
 namespace phase10::geometry {
@@ -90,6 +91,9 @@ int exactSign(Vec anchor, Vec second, Vec third, Vec probe) {
 // Sign, not magnitude. The determinant filter defers ambiguous values to
 // exact expansions of the original represented coordinates, not rounded edges.
 int orient3(Vec anchor, Vec second, Vec third, Vec probe) {
+    if (!isFinite(anchor) || !isFinite(second) || !isFinite(third) || !isFinite(probe)) {
+        throw std::invalid_argument("non-finite orient3 input");
+    }
     constexpr double relativeGuard = 0x1p-48;
     Vec firstEdge = second - anchor;
     Vec secondEdge = third - anchor;

@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kritika Zero · 只读作战大屏</title>
+  <link rel="stylesheet" href="./warroom.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <div>
+        <h1>Kritika Zero 实盘作战大屏</h1>
+        <p class="subtitle">严格只读 · 同源 SSE 复用 · 零写请求</p>
+      </div>
+    </div>
+
+    <div class="mode-switcher" role="group" aria-label="数据源切换">
+      <button type="button" data-source-mode="LIVE" aria-pressed="true" class="mode-btn is-active">
+        LIVE（实盘只读）
+      </button>
+      <button type="button" data-source-mode="OFFLINE" aria-pressed="false" class="mode-btn">
+        OFFLINE（取证包回放）
+      </button>
+      <button type="button" data-source-mode="MOCK" aria-pressed="false" class="mode-btn">
+        MOCK（离线演练）
+      </button>
+    </div>
+
+    <div class="meta-strip">
+      <span id="identity-badge" class="meta-pill">未识别会话</span>
+      <span id="mesh-badge" class="meta-pill">通道：STANDALONE</span>
+      <span id="countdown-badge" class="meta-pill">会话倒计时：--</span>
+      <span id="updated-at" class="meta-pill">等待数据</span>
+    </div>
+  </header>
+
+  <section class="status-bar">
+    <div id="conn-status" class="status-pill status-idle">IDLE · 初始化中...</div>
+  </section>
+
+  <section id="expired-banner" class="expired-banner" hidden role="alert">
+    <div>
+      <strong>只读会话已到期（HTTP 401）</strong>
+      <span>服务端 1800s 固定会话已失效，已立即停止全部 SSE 与轮询请求。请在原控制面重新签发只读会话后重试，或切入离线演练。</span>
+    </div>
+    <div class="banner-actions">
+      <button id="btn-retry-session" type="button" class="action-btn primary">重新检测会话</button>
+      <button id="btn-switch-mock" type="button" class="action-btn">一键切换 MOCK</button>
+      <button id="btn-switch-offline" type="button" class="action-btn">加载离线取证包</button>
+    </div>
+  </section>
+
+  <section id="offline-dropzone" class="dropzone" hidden>
+    <p>将本地 JSON 取证包拖拽至此区域，或点击选择文件进行离线只读回放：</p>
+    <input id="bundle-file-input" type="file" accept=".json,application/json">
+    <p id="offline-error" class="error-text"></p>
+  </section>
+
+  <main class="dashboard-grid">
+    <section class="panel panel-wide">
+      <div class="panel-head">
+        <h2>全服实时态势（KPI）</h2>
+        <span class="panel-tag">GET /api/events · GET /api/view?view=live</span>
+      </div>
+      <div id="kpi-grid" class="kpi-grid"></div>
+      <div class="chart-wrap">
+        <div class="chart-legend">
+          <span class="legend-item legend-online">在线角色</span>
+          <span class="legend-item legend-heap">JVM 堆 (MiB)</span>
+        </div>
+        <canvas id="trend-canvas" width="920" height="150" role="img" aria-label="实时在线与堆内存趋势"></canvas>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>场景热力分布（World）</h2>
+        <span id="world-truncation-badge" class="truncation-badge" hidden>当前后端上限 200 人截断样本</span>
+      </div>
+      <div id="world-heatmap" class="heatmap-list"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>FairPlay 告警队列</h2>
+        <span class="panel-tag">signalRevision 增量刷新</span>
+      </div>
+      <div id="fairplay-panel"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>封禁审计记录（Bans）</h2>
+        <span class="panel-tag">只读视口</span>
+      </div>
+      <div id="bans-panel"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>运行时遥测（Telemetry）</h2>
+        <span class="panel-tag">GM / SUPER_ADMIN</span>
+      </div>
+      <div id="telemetry-panel"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>服区倍率参数（Tuning）</h2>
+        <span class="panel-tag">全角色可读</span>
+      </div>
+      <div id="tuning-panel"></div>
+    </section>
+  </main>
+
+  <script type="module" src="./warroom.js"></script>
+</body>
+</html>

@@ -3,22 +3,22 @@
 // 【线程模型与不变量】不共享其他连接的版本、恢复队列或展示缓存。
 // 【安全修改指南（供人类与轻量 AI 阅读）】验证穿脱后发布和第二会话隔离。
 // Inventory restore, equipment revisions and published status projections.
-// Updated on the owning game session event loop; field visibility semantics are unchanged.
+// Updated on the owning game session event loop with cross-thread visibility guarantees.
 package org.jfzr.session;
 
-import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.dao.EquipmentSnapshot;
 
 final class SessionEquipmentView {
-  private int pendingInventoryRestore;
+  private volatile int pendingInventoryRestore;
   private volatile boolean playerSelected;
-  private EquipmentSnapshot equipmentSnapshot;
-  private String equipmentPublishedRevision;
-  private String actorStatusPublishedRevision;
-  private Map<String, Double> actorStatusValues = Map.of();
-  private boolean equipmentWatchStarted;
-  private final Map<Long, String> equipmentListRevisions = new LinkedHashMap<>();
+  private volatile EquipmentSnapshot equipmentSnapshot;
+  private volatile String equipmentPublishedRevision;
+  private volatile String actorStatusPublishedRevision;
+  private volatile Map<String, Double> actorStatusValues = Map.of();
+  private volatile boolean equipmentWatchStarted;
+  private final Map<Long, String> equipmentListRevisions = new ConcurrentHashMap<>();
 
   int pendingInventoryRestore() {
     return this.pendingInventoryRestore;
@@ -78,5 +78,15 @@ final class SessionEquipmentView {
 
   void playerSelected(boolean inputPlayerSelected) {
     this.playerSelected = inputPlayerSelected;
+  }
+
+  void resetForCharacterSwitch() {
+    this.pendingInventoryRestore = 0;
+    this.playerSelected = false;
+    this.equipmentSnapshot = null;
+    this.equipmentPublishedRevision = null;
+    this.actorStatusPublishedRevision = null;
+    this.actorStatusValues = Map.of();
+    this.equipmentListRevisions.clear();
   }
 }

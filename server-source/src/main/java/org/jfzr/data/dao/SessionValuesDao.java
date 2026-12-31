@@ -30,6 +30,8 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 import org.jfzr.data.Database;
@@ -53,8 +55,16 @@ public final class SessionValuesDao {
   private static final int PBKDF2_SALT_BYTES = 16;
   private static final int PBKDF2_KEY_BITS = 256;
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  private static final Set<String> SECOND_PASSWORD_SCHEMA_INITIALIZED =
+      ConcurrentHashMap.newKeySet();
+  private static final Object SECOND_PASSWORD_SCHEMA_LOCK = new Object();
+  private static final AtomicLong SECOND_PASSWORD_SCHEMA_ENSURE_COUNT = new AtomicLong();
   private static final DateTimeFormatter CLOCK_SEC = DateTimeFormatter.ofPattern("H:mm:ss");
   private static final DateTimeFormatter CLOCK_MIN = DateTimeFormatter.ofPattern("H:mm");
+  private static final LocalDateTime MAX_RESET_EFFECTIVE_UTC =
+      LocalDateTime.of(9999, 12, 31, 23, 59, 59);
+  private static final long MAX_RESET_EFFECTIVE_EPOCH_MS =
+      MAX_RESET_EFFECTIVE_UTC.toInstant(ZoneOffset.UTC).toEpochMilli();
   private final Database db;
 
   public SessionValuesDao(Database inputDb) {
@@ -77,7 +87,10 @@ public final class SessionValuesDao {
   public static boolean consumeFatigue(
       Connection connection, long character, VipEffectsDao.Active active, LocalDate day, int cost)
       throws SQLException {
-    if (cost <= 0) {
+    if (cost < 0) {
+      throw new IllegalArgumentException("Fatigue cost must not be negative: " + cost);
+    }
+    if (cost == 0) {
       return true;
     }
     resetFatigueDay(connection, character, day);
@@ -221,11 +234,38 @@ public final class SessionValuesDao {
   }
 
   public boolean isAnonymity(long accountId) {
-    return WaveCharacterState.isAnonymity(this.db, accountId);
+    return readAnonymityState(accountId).orElse(false);
   }
 
   public static boolean updateAnonymity(Database db, long accountId, boolean anonymous) {
-    return WaveCharacterState.updateAnonymity(db, accountId, anonymous);
+    if (db == null || accountId <= 0L) {
+      return false;
+    }
+    try (var connection = db.open();
+        var write = WriteTxn.withFiveSecondWait(connection)) {
+      if (!tableExists(connection, "account_login_profile")) {
+        return false;
+      }
+      String sql =
+          "INSERT INTO account_login_profile(account_id,is_anonymity) SELECT ?,? WHERE "
+              + "(NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='account') "
+              + "OR EXISTS(SELECT 1 FROM account WHERE id=?)) "
+              + "ON CONFLICT(account_id) DO UPDATE SET is_anonymity=excluded.is_anonymity";
+      boolean updated;
+      try (PreparedStatement upsert = connection.prepareStatement(sql)) {
+        upsert.setLong(1, accountId);
+        upsert.setInt(2, anonymous ? 1 : 0);
+        upsert.setLong(3, accountId);
+        updated = upsert.executeUpdate() > 0;
+      }
+      write.commit();
+      return updated;
+    } catch (SQLException failure) {
+      if (isMissingSchema(failure)) {
+        return false;
+      }
+      throw new IllegalStateException("Update anonymity state failed", failure);
+    }
   }
 
   public static void ensureSecurityOption(Connection connection, long ensureSecurityOptionId)
@@ -298,14 +338,77 @@ public final class SessionValuesDao {
     SecondPasswordOutcome execute(Connection connection) throws SQLException;
   }
 
+  public static long secondPasswordSchemaEnsureCount() {
+    return SECOND_PASSWORD_SCHEMA_ENSURE_COUNT.get();
+  }
+
+  public static void invalidateSecondPasswordSchemaCache(Database db) {
+    if (db != null) {
+      SECOND_PASSWORD_SCHEMA_INITIALIZED.remove(schemaCacheKey(db));
+    }
+  }
+
+  public static void ensureSecondPasswordSchema(Database db) {
+    if (db == null) {
+      return;
+    }
+    String key = schemaCacheKey(db);
+    if (SECOND_PASSWORD_SCHEMA_INITIALIZED.contains(key)) {
+      return;
+    }
+    try (Connection connection = db.open()) {
+      ensureSecondPasswordSchemaIfNeeded(db, connection);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Initialize account secondary-password schema failed", failure);
+    }
+  }
+
+  private static String schemaCacheKey(Database db) {
+    if (db != null && db.file() != null) {
+      return db.file().toAbsolutePath().normalize().toString();
+    }
+    return "db#" + System.identityHashCode(db);
+  }
+
+  private static void ensureSecondPasswordSchemaIfNeeded(Database db, Connection connection)
+      throws SQLException {
+    if (db == null) {
+      ensureSecondPasswordSchema(connection);
+      SECOND_PASSWORD_SCHEMA_ENSURE_COUNT.incrementAndGet();
+      return;
+    }
+    String key = schemaCacheKey(db);
+    if (SECOND_PASSWORD_SCHEMA_INITIALIZED.contains(key)) {
+      return;
+    }
+    synchronized (SECOND_PASSWORD_SCHEMA_LOCK) {
+      if (SECOND_PASSWORD_SCHEMA_INITIALIZED.contains(key)) {
+        return;
+      }
+      ensureSecondPasswordSchema(connection);
+      SECOND_PASSWORD_SCHEMA_ENSURE_COUNT.incrementAndGet();
+      SECOND_PASSWORD_SCHEMA_INITIALIZED.add(key);
+    }
+  }
+
   private SecondPasswordOutcome runSecondPasswordTxn(SecondPasswordTxnWork work) {
     try (Connection connection = this.db.open()) {
-      ensureSecondPasswordSchema(connection);
-      try (WriteTxn write = WriteTxn.withFiveSecondWait(connection)) {
-        SecondPasswordOutcome outcome = work.execute(connection);
-        write.commit();
-        return outcome;
+      ensureSecondPasswordSchemaIfNeeded(this.db, connection);
+      for (int attempt = 0; attempt < 2; attempt++) {
+        try (WriteTxn write = WriteTxn.withFiveSecondWait(connection)) {
+          SecondPasswordOutcome outcome = work.execute(connection);
+          write.commit();
+          return outcome;
+        } catch (SQLException failure) {
+          if (attempt == 0 && isMissingSchema(failure)) {
+            invalidateSecondPasswordSchemaCache(this.db);
+            ensureSecondPasswordSchemaIfNeeded(this.db, connection);
+            continue;
+          }
+          throw failure;
+        }
       }
+      throw new IllegalStateException("Account secondary-password update failed");
     } catch (SQLException failure) {
       throw new IllegalStateException("Account secondary-password update failed", failure);
     }
@@ -322,7 +425,7 @@ public final class SessionValuesDao {
               + "locked_until_ms INTEGER NOT NULL DEFAULT 0,"
               + "reset_requested_at_ms INTEGER NOT NULL DEFAULT 0,"
               + "reset_effective_at_ms INTEGER NOT NULL DEFAULT 0,"
-              + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+              + "updated_at TEXT NOT NULL DEFAULT '')");
     }
     Set<String> cols = tableColumns(connection, "account_secondary_password_state");
     ensureColumn(connection, cols, "password_hash", "TEXT NOT NULL DEFAULT ''");
@@ -339,7 +442,6 @@ public final class SessionValuesDao {
       return new SecondPasswordOutcome(
           false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
     }
-    ensureSecondPasswordSchema(connection);
     SecondPasswordRow existing = loadSecondPasswordRow(connection, accountId);
     if (existing != null && existing.isConfigured() && !existing.passwordHash().isEmpty()) {
       return new SecondPasswordOutcome(
@@ -376,7 +478,6 @@ public final class SessionValuesDao {
       return new SecondPasswordOutcome(
           false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
     }
-    ensureSecondPasswordSchema(connection);
     SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
     if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
       return new SecondPasswordOutcome(
@@ -395,7 +496,10 @@ public final class SessionValuesDao {
           true, 0, 0, 1, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
     }
     int nextFail = baseFailCount + 1;
-    long nextLock = nextFail >= SECOND_PASSWORD_MAX_FAILURES ? nowMs + lockoutMillis() : 0L;
+    long nextLock =
+        nextFail >= SECOND_PASSWORD_MAX_FAILURES
+            ? saturatingAddMillis(nowMs, lockoutMillis())
+            : 0L;
     updateFailState(connection, accountId, nextFail, nextLock);
     return new SecondPasswordOutcome(
         false, 1, nextFail, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
@@ -412,7 +516,6 @@ public final class SessionValuesDao {
       return new SecondPasswordOutcome(
           false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
     }
-    ensureSecondPasswordSchema(connection);
     SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
     if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
       return new SecondPasswordOutcome(
@@ -431,7 +534,10 @@ public final class SessionValuesDao {
     }
     if (!verifySecondPasswordHash(oldPassword, row.passwordHash())) {
       int nextFail = baseFailCount + 1;
-      long nextLock = nextFail >= SECOND_PASSWORD_MAX_FAILURES ? nowMs + lockoutMillis() : 0L;
+      long nextLock =
+          nextFail >= SECOND_PASSWORD_MAX_FAILURES
+              ? saturatingAddMillis(nowMs, lockoutMillis())
+              : 0L;
       updateFailState(connection, accountId, nextFail, nextLock);
       return new SecondPasswordOutcome(
           false, 1, nextFail, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
@@ -457,7 +563,6 @@ public final class SessionValuesDao {
       return new SecondPasswordOutcome(
           false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
     }
-    ensureSecondPasswordSchema(connection);
     SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
     if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
       return new SecondPasswordOutcome(
@@ -472,7 +577,10 @@ public final class SessionValuesDao {
         (row.lockedUntilMs() > 0L && row.lockedUntilMs() <= nowMs) ? 0 : row.failCount();
     if (!verifySecondPasswordHash(rawPassword, row.passwordHash())) {
       int nextFail = baseFailCount + 1;
-      long nextLock = nextFail >= SECOND_PASSWORD_MAX_FAILURES ? nowMs + lockoutMillis() : 0L;
+      long nextLock =
+          nextFail >= SECOND_PASSWORD_MAX_FAILURES
+              ? saturatingAddMillis(nowMs, lockoutMillis())
+              : 0L;
       updateFailState(connection, accountId, nextFail, nextLock);
       return new SecondPasswordOutcome(
           false, 1, nextFail, 0, SECOND_PASSWORD_STATE_CONFIGURED, resetMicros);
@@ -487,7 +595,6 @@ public final class SessionValuesDao {
       return new SecondPasswordOutcome(
           false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
     }
-    ensureSecondPasswordSchema(connection);
     SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
     if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
       return new SecondPasswordOutcome(
@@ -503,13 +610,7 @@ public final class SessionValuesDao {
           toAppleMicros(row.resetEffectiveAtMs()));
     }
     long cooldownMs = resetCooldownMillis();
-    LocalDateTime effectiveUtc =
-        LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMs + cooldownMs), ZoneOffset.UTC);
-    if (cooldownMs > 0L && effectiveUtc.getNano() > 0) {
-      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
-    } else {
-      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS);
-    }
+    LocalDateTime effectiveUtc = resolveResetEffectiveUtc(nowMs, cooldownMs);
     long effectiveMs = effectiveUtc.toInstant(ZoneOffset.UTC).toEpochMilli();
     String resetIso = effectiveUtc.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME);
     long resetMicros = LoginProtocolCodec.appleMicroseconds(effectiveUtc);
@@ -534,7 +635,6 @@ public final class SessionValuesDao {
       return new SecondPasswordOutcome(
           false, 1, 0, 0, SECOND_PASSWORD_STATE_NOT_CONFIGURED, 0L);
     }
-    ensureSecondPasswordSchema(connection);
     SecondPasswordRow row = loadSecondPasswordRow(connection, accountId);
     if (row == null || !row.isConfigured() || row.passwordHash().isEmpty()) {
       return new SecondPasswordOutcome(
@@ -649,14 +749,15 @@ public final class SessionValuesDao {
         update.setLong(3, accountId);
         update.executeUpdate();
       }
-    } else if (!configured) {
+    } else {
       try (PreparedStatement insert =
           connection.prepareStatement(
               "UPDATE account_protocol_option "
                   + "SET json_value=json_insert(json_value,'$.OP[#]',"
-                  + "json_object('Name','SecondPassword_NotUse','Value','true')),"
+                  + "json_object('Name','SecondPassword_NotUse','Value',?)),"
                   + "updated_at=CURRENT_TIMESTAMP WHERE account_id=?")) {
-        insert.setLong(1, accountId);
+        insert.setString(1, targetValue);
+        insert.setLong(2, accountId);
         insert.executeUpdate();
       }
     }
@@ -698,10 +799,13 @@ public final class SessionValuesDao {
   private static Set<String> tableColumns(Connection connection, String tableName)
       throws SQLException {
     Set<String> cols = new HashSet<>();
-    try (Statement statement = connection.createStatement();
-        ResultSet rows = statement.executeQuery("PRAGMA table_info(" + tableName + ")")) {
-      while (rows.next()) {
-        cols.add(rows.getString("name"));
+    try (PreparedStatement query =
+        connection.prepareStatement("SELECT name FROM pragma_table_info(?)")) {
+      query.setString(1, tableName);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          cols.add(rows.getString(1));
+        }
       }
     }
     return cols;
@@ -722,12 +826,36 @@ public final class SessionValuesDao {
     }
   }
 
+  private static long saturatingAddMillis(long baseMs, long durationMs) {
+    if (durationMs > 0L && baseMs > Long.MAX_VALUE - durationMs) {
+      return Long.MAX_VALUE;
+    }
+    if (durationMs < 0L && baseMs < Long.MIN_VALUE - durationMs) {
+      return Long.MIN_VALUE;
+    }
+    return baseMs + durationMs;
+  }
+
+  private static LocalDateTime resolveResetEffectiveUtc(long nowMs, long cooldownMs) {
+    long rawEffectiveMs = saturatingAddMillis(nowMs, cooldownMs);
+    long clampedMs = Math.min(rawEffectiveMs, MAX_RESET_EFFECTIVE_EPOCH_MS);
+    LocalDateTime effectiveUtc =
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(clampedMs), ZoneOffset.UTC);
+    if (cooldownMs > 0L && effectiveUtc.getNano() > 0) {
+      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS).plusSeconds(1);
+    } else {
+      effectiveUtc = effectiveUtc.truncatedTo(ChronoUnit.SECONDS);
+    }
+    return effectiveUtc.isAfter(MAX_RESET_EFFECTIVE_UTC) ? MAX_RESET_EFFECTIVE_UTC : effectiveUtc;
+  }
+
   private static long toAppleMicros(long epochMillis) {
     if (epochMillis <= 0L) {
       return 0L;
     }
+    long safeEpochMillis = Math.min(epochMillis, MAX_RESET_EFFECTIVE_EPOCH_MS);
     LocalDateTime utc =
-        LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneOffset.UTC)
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(safeEpochMillis), ZoneOffset.UTC)
             .truncatedTo(ChronoUnit.SECONDS);
     return LoginProtocolCodec.appleMicroseconds(utc);
   }
@@ -826,25 +954,7 @@ public final class SessionValuesDao {
   }
 
   public boolean updateAnonymityState(long accountId, boolean anonymous) {
-    if (accountId <= 0) {
-      return false;
-    }
-    try (var connection = db.open();
-        var write = WriteTxn.withFiveSecondWait(connection);
-        var update =
-            connection.prepareStatement(
-                "UPDATE account_login_profile SET is_anonymity=? WHERE account_id=?")) {
-      update.setInt(1, anonymous ? 1 : 0);
-      update.setLong(2, accountId);
-      boolean updated = update.executeUpdate() == 1;
-      write.commit();
-      return updated;
-    } catch (SQLException failure) {
-      if (isMissingSchema(failure)) {
-        return false;
-      }
-      throw new IllegalStateException("Update anonymity state failed", failure);
-    }
+    return updateAnonymity(this.db, accountId, anonymous);
   }
 
   public Optional<Boolean> readAnonymityState(long accountId) {
@@ -865,6 +975,15 @@ public final class SessionValuesDao {
       }
       throw new IllegalStateException("Read anonymity state failed", failure);
     }
+  }
+
+  public static boolean isMissingSchemaThrowable(Throwable failure) {
+    for (Throwable current = failure; current != null; current = current.getCause()) {
+      if (current instanceof SQLException sqlFailure && isMissingSchema(sqlFailure)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean isMissingSchema(SQLException failure) {
@@ -894,10 +1013,26 @@ public final class SessionValuesDao {
   }
 
   public DyePurchase buyDye(long account, long product) {
-    return buyDye(account, -1L, product);
+    return buyDye(account, -1L, product, null);
   }
 
   public DyePurchase buyDye(long account, long characterId, long product) {
+    return buyDye(account, characterId, product, null);
+  }
+
+  public static String resolveDyeRequestKey(
+      org.jfzr.economy.zenith.CashPointJournal.ReplayKeyWindow window,
+      long account,
+      long characterId,
+      long product) {
+    if (window == null) {
+      return null;
+    }
+    String actorKey = account + ":" + characterId;
+    return window.resolve("dye-e036", actorKey, Long.toString(account), Long.toString(product));
+  }
+
+  public DyePurchase buyDye(long account, long characterId, long product, String requestKey) {
     try (var connection = db.open(); var write = WriteTxn.withFiveSecondWait(connection)) {
       int before = dyePoints(connection, account);
       int cash = readDyeAccountCash(connection, account);
@@ -917,7 +1052,7 @@ public final class SessionValuesDao {
       int price = offer.policy.effectivePrice();
       int after = Math.addExact(before, offer.points);
       int cashAfter = cash - price;
-      debitDyeCurrency(connection, account, price, cashAfter, after);
+      debitDyeCurrency(connection, account, price, cashAfter, after, requestKey);
       recordDyePurchase(connection, account, product, offer.points, price, before, after);
       write.commit();
       return new DyePurchase(true, before, after, price, cashAfter);
@@ -960,7 +1095,7 @@ public final class SessionValuesDao {
   }
 
   private static void debitDyeCurrency(
-      Connection connection, long account, int price, int cashAfter, int after)
+      Connection connection, long account, int price, int cashAfter, int after, String requestKey)
       throws SQLException {
     String debit = "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?";
     try (var update = connection.prepareStatement(debit)) {
@@ -972,7 +1107,7 @@ public final class SessionValuesDao {
       }
     }
     org.jfzr.economy.zenith.CashPointJournal.consume(
-        connection, 0xE036, null, account, "dye_point", price, 0L, cashAfter, 0L);
+        connection, 0xE036, requestKey, account, "dye_point", price, 0L, cashAfter, 0L);
     String credit = "INSERT INTO account_dye_point VALUES(?,?) "
         + "ON CONFLICT(account_id) DO UPDATE SET points=excluded.points";
     try (var update = connection.prepareStatement(credit)) {

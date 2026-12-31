@@ -19,8 +19,12 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class StageG12LifecycleBridge {
+  private static final Logger log = LoggerFactory.getLogger(StageG12LifecycleBridge.class);
+  public static final String CHAOS_TOWER_RANK_PROP = "jfzr.ranking.chaosTowerWrite";
   private static final int SYNC_BATCH_LIMIT = 128;
 
   private static final String CREATE_CURSOR_TABLE_SQL =
@@ -116,8 +120,11 @@ public final class StageG12LifecycleBridge {
     int routeIndex = Math.max(0, sectorRenewals - 1);
     boolean pvp = stageName.toLowerCase(Locale.ROOT).contains("pvp");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    StageLobbyStateStore.observeSession(session);
     StageLobbyStateStore.registerWatchableRoom(
         dao, roomNumber, characterId, stageHash, sectorId, difficulty, routeIndex, pvp);
+    StageLobbyStateStore.broadcastToSpectators(
+        roomNumber, StageLobbyStateStore.buildChangeSectorLoadEndPacket(session));
   }
 
   public static void onStageEnded(Database db, Session session) {
@@ -136,6 +143,8 @@ public final class StageG12LifecycleBridge {
     if (roomNumber <= 0L) {
       return;
     }
+    StageLobbyStateStore.broadcastToSpectators(
+        roomNumber, StageLobbyStateStore.buildStageMoveFinishedPacket(true));
     StageLobbyStateStore.closeWatchableRoom(dao, roomNumber);
   }
 
@@ -266,11 +275,26 @@ public final class StageG12LifecycleBridge {
     int level = Math.max(1, row.level());
 
     boolean isMonsterWave = isMonsterWaveStage(stageId);
-    boolean isArena = !isMonsterWave && isArenaStage(stageId);
+    boolean isChaosTower = !isMonsterWave && isChaosTowerStage(stageId);
+    boolean isArena = !isMonsterWave && !isChaosTower && isArenaStage(stageId);
     if (isMonsterWave) {
       StageRankingStore.recordMonsterWaveClear(
           dao, row.characterId(), playerName, classType, level,
           clearedSectors, scorePoint, clearTimeMs, dps, overcome);
+    } else if (isChaosTower) {
+      if (Boolean.parseBoolean(System.getProperty(CHAOS_TOWER_RANK_PROP, "true"))) {
+        try {
+          StageRankingStore.recordChaosTowerClear(
+              dao, row.characterId(), playerName, classType, level,
+              clearedSectors, scorePoint, clearTimeMs, dps, overcome);
+        } catch (RuntimeException failure) {
+          log.warn(
+              "[g12] chaos tower ranking write failed char={} stage={}: {}",
+              row.characterId(),
+              stageId,
+              failure.getMessage());
+        }
+      }
     } else if (isArena) {
       StageRankingStore.recordArenaClear(
           dao, row.characterId(), playerName, classType, level,
@@ -335,11 +359,14 @@ public final class StageG12LifecycleBridge {
         || upper.contains("_WAVE");
   }
 
+  private static boolean isChaosTowerStage(String stageId) {
+    String upper = stageId.toUpperCase(Locale.ROOT);
+    return upper.contains("CHAOS") || upper.contains("TOWER");
+  }
+
   private static boolean isArenaStage(String stageId) {
     String upper = stageId.toUpperCase(Locale.ROOT);
     return upper.contains("ARENA")
-        || upper.contains("CHAOS")
-        || upper.contains("TOWER")
         || upper.contains("GRADED")
         || upper.contains("INFINITE");
   }

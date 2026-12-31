@@ -6,9 +6,13 @@
 package org.jfzr.physics.navigation;
 
 import java.math.BigDecimal;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.jfzr.physics.navigation.NavigationMesh.Edge;
 import org.jfzr.physics.navigation.NavigationMesh.Triangle;
@@ -16,35 +20,84 @@ import org.jfzr.physics.navigation.NavigationMesh.Triangle;
 /**
  * Exact binary64 clearance certificates using decimal integers/rationals without
  * rounding. Tangency at distance R is permitted; callers can add extra margin.
- * Point visibility checks that the union of closed triangle intervals covers [0,1].
+ * Point visibility checks that an internal-edge-connected chain of overlapping
+ * closed triangle intervals covers [0,1].
  */
 public final class PathSafety {
     private PathSafety() {
     }
 
     public static boolean segmentInDomain(NavigationMesh mesh, Point2 start, Point2 finish) {
-        List<Interval> intervals = new ArrayList<>();
+        Map<Triangle, Interval> intervals = collectFaceIntervals(mesh, start, finish);
+        List<Triangle> startFaces = facesAtEndpoint(intervals, Fraction.ZERO);
+        List<Triangle> finishFaces = facesAtEndpoint(intervals, Fraction.ONE);
+        if (startFaces.isEmpty() || finishFaces.isEmpty()) {
+            return false;
+        }
+        Set<Triangle> reachable = reachableFaces(mesh, intervals, startFaces.getFirst());
+        return reachable.containsAll(startFaces) && reachable.containsAll(finishFaces);
+    }
+
+    private static Map<Triangle, Interval> collectFaceIntervals(NavigationMesh mesh, Point2 start, Point2 finish) {
+        Map<Triangle, Interval> intervals = new LinkedHashMap<>();
         for (Triangle triangle : mesh.triangles()) {
             if (!boundsOverlap(triangle, start, finish)) {
                 continue;
             }
             Interval interval = faceInterval(triangle, start, finish);
             if (interval != null) {
-                intervals.add(interval);
+                intervals.put(triangle, interval);
             }
         }
-        intervals.sort(Comparator.comparing(Interval::minimum));
-        Fraction end = Fraction.ZERO;
-        for (Interval interval : intervals) {
-            if (end.compareTo(interval.minimum) < 0) {
-                return false;
-            }
-            end = end.max(interval.maximum);
-            if (end.compareTo(Fraction.ONE) >= 0) {
-                return true;
+        return intervals;
+    }
+
+    private static List<Triangle> facesAtEndpoint(Map<Triangle, Interval> intervals, Fraction parameter) {
+        List<Triangle> matches = new ArrayList<>();
+        for (Map.Entry<Triangle, Interval> entry : intervals.entrySet()) {
+            if (entry.getValue().contains(parameter)) {
+                matches.add(entry.getKey());
             }
         }
-        return false;
+        return matches;
+    }
+
+    private static Set<Triangle> reachableFaces(NavigationMesh mesh, Map<Triangle, Interval> intervals,
+                                                Triangle seed) {
+        Set<Triangle> visited = new HashSet<>();
+        ArrayDeque<Triangle> queue = new ArrayDeque<>();
+        visited.add(seed);
+        queue.add(seed);
+        while (!queue.isEmpty()) {
+            enqueueAdjacentFaces(mesh, intervals, queue.removeFirst(), visited, queue);
+        }
+        return visited;
+    }
+
+    private static void enqueueAdjacentFaces(NavigationMesh mesh, Map<Triangle, Interval> intervals,
+                                             Triangle current, Set<Triangle> visited, ArrayDeque<Triangle> queue) {
+        Interval currentInterval = intervals.get(current);
+        for (Edge edge : current.edges()) {
+            if (mesh.boundaries().contains(edge)) {
+                continue;
+            }
+            enqueueSharedEdgeNeighbors(mesh.adjacency().get(edge), intervals, currentInterval, visited, queue);
+        }
+    }
+
+    private static void enqueueSharedEdgeNeighbors(List<Triangle> incident, Map<Triangle, Interval> intervals,
+                                                   Interval currentInterval, Set<Triangle> visited,
+                                                   ArrayDeque<Triangle> queue) {
+        if (incident == null) {
+            return;
+        }
+        for (Triangle neighbor : incident) {
+            Interval neighborInterval = intervals.get(neighbor);
+            if (neighborInterval != null && !visited.contains(neighbor) && currentInterval.overlaps(neighborInterval)) {
+                visited.add(neighbor);
+                queue.addLast(neighbor);
+            }
+        }
     }
 
     private static boolean boundsOverlap(Triangle triangle, Point2 start, Point2 finish) {
@@ -57,6 +110,13 @@ public final class PathSafety {
     }
 
     private record Interval(Fraction minimum, Fraction maximum) {
+        boolean contains(Fraction value) {
+            return minimum.compareTo(value) <= 0 && maximum.compareTo(value) >= 0;
+        }
+
+        boolean overlaps(Interval other) {
+            return minimum.compareTo(other.maximum) <= 0 && other.minimum.compareTo(maximum) <= 0;
+        }
     }
 
     private static Interval faceInterval(Triangle triangle, Point2 start, Point2 finish) {

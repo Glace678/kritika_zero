@@ -19,17 +19,50 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 
 final class P12EventRewardBridge {
+  record RewardBundleSync(
+      boolean goldUpdated,
+      List<FeatureDb.InventoryChange> changes,
+      List<InventorySlotSync> syncedSlots) {}
+
   private P12EventRewardBridge() {}
 
   static boolean canGrantRewardItem(Connection connection, int characterId, String itemId)
       throws SQLException {
-    if (characterId <= 0 || itemId == null || itemId.isBlank()) {
+    if (!P12StockSaveBridge.isEnabled() || characterId <= 0 || itemId == null || itemId.isBlank()) {
       return false;
     }
     if (!hasFullRewardSchema(connection)) {
       return false;
     }
     return characterExists(connection, characterId) && hasUsableItemDefinition(connection, itemId);
+  }
+
+  static void requireStockCharacterInTx(Connection connection, int characterId)
+      throws SQLException {
+    if (!P12StockSaveBridge.isEnabled()) {
+      throw new BusinessRejectionException("stock save bridge disabled");
+    }
+    if (characterId <= 0
+        || !TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.columnExists(connection, "game_character", "gold")
+        || !characterExists(connection, characterId)) {
+      throw new BusinessRejectionException("stock character unavailable: " + characterId);
+    }
+  }
+
+  static void requireFullRewardSchemaInTx(Connection connection) throws SQLException {
+    if (!P12StockSaveBridge.isEnabled()) {
+      throw new BusinessRejectionException("stock save bridge disabled");
+    }
+    if (!hasFullRewardSchema(connection)) {
+      throw new BusinessRejectionException("stock reward inventory schema unavailable");
+    }
+  }
+
+  static void requireUsableItemInTx(Connection connection, String itemId) throws SQLException {
+    if (itemId == null || itemId.isBlank() || !hasUsableItemDefinition(connection, itemId)) {
+      throw new BusinessRejectionException("event reward item missing in catalog: " + itemId);
+    }
   }
 
   static List<InventorySlotSync> grantRewardItemInTx(
@@ -40,11 +73,31 @@ final class P12EventRewardBridge {
       Runnable onFull,
       String fullMessage)
       throws SQLException {
-    if (quantity <= 0 || !canGrantRewardItem(connection, characterId, itemId)) {
+    return toAcquiredSlots(
+        grantRewardItemChangesInTx(connection, characterId, itemId, quantity, onFull, fullMessage));
+  }
+
+  static List<FeatureDb.InventoryChange> grantRewardItemChangesInTx(
+      Connection connection,
+      long ownerId,
+      String itemId,
+      int quantity,
+      Runnable onFull,
+      String fullMessage)
+      throws SQLException {
+    if (quantity < 0) {
+      throw new BusinessRejectionException("invalid negative event reward quantity: " + quantity);
+    }
+    if (quantity == 0) {
       return List.of();
     }
+    requireFullRewardSchemaInTx(connection);
+    if (ownerId <= 0L || !characterExists(connection, ownerId)) {
+      throw new BusinessRejectionException("event reward recipient unavailable: " + ownerId);
+    }
+    requireUsableItemInTx(connection, itemId);
     try {
-      return toAcquiredSlots(RewardInventory.give(connection, characterId, itemId, quantity));
+      return RewardInventory.give(connection, ownerId, itemId, quantity);
     } catch (RewardInventory.Full full) {
       if (onFull != null) {
         onFull.run();
@@ -55,6 +108,55 @@ final class P12EventRewardBridge {
     } catch (Exception failure) {
       throw new BusinessRejectionException("event reward grant failed: " + failure.getMessage());
     }
+  }
+
+  static boolean grantGoldStrictInTx(Connection connection, int characterId, long goldDelta)
+      throws SQLException {
+    if (goldDelta < 0L) {
+      throw new BusinessRejectionException("invalid negative event gold reward: " + goldDelta);
+    }
+    if (goldDelta == 0L) {
+      return false;
+    }
+    requireStockCharacterInTx(connection, characterId);
+    if (TradeModels.columnExists(connection, "game_character", "dia")
+        && TradeModels.columnExists(connection, "game_character", "updated_at")) {
+      StockLedgerRows.adjustCharacterWallet(connection, characterId, goldDelta, 0L);
+      return true;
+    }
+    if (goldDelta > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("wallet ceiling exceeded for event reward");
+    }
+    long ceiling = Integer.MAX_VALUE - goldDelta;
+    String sql =
+        "UPDATE game_character SET gold = gold + ? "
+            + "WHERE id = ? AND typeof(gold) = 'integer' AND gold BETWEEN 0 AND ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, goldDelta);
+      stmt.setInt(2, characterId);
+      stmt.setLong(3, ceiling);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("wallet ceiling exceeded for event reward");
+      }
+      return true;
+    }
+  }
+
+  static RewardBundleSync grantRewardBundleStrictInTx(
+      Connection connection,
+      int characterId,
+      long goldDelta,
+      String itemId,
+      int itemCount,
+      String fullMessage)
+      throws SQLException {
+    if (goldDelta < 0L || itemCount < 0) {
+      throw new BusinessRejectionException("invalid negative event reward bundle");
+    }
+    boolean goldUpdated = grantGoldStrictInTx(connection, characterId, goldDelta);
+    List<FeatureDb.InventoryChange> changes =
+        grantRewardItemChangesInTx(connection, characterId, itemId, itemCount, null, fullMessage);
+    return new RewardBundleSync(goldUpdated, changes, toAcquiredSlots(changes));
   }
 
   static List<InventorySlotSync> toAcquiredSlots(List<FeatureDb.InventoryChange> changes) {
@@ -96,7 +198,7 @@ final class P12EventRewardBridge {
     }
   }
 
-  private static boolean hasFullRewardSchema(Connection connection) throws SQLException {
+  static boolean hasFullRewardSchema(Connection connection) throws SQLException {
     return TradeModels.tableExists(connection, "game_character")
         && TradeModels.tableExists(connection, "character_inventory")
         && TradeModels.tableExists(connection, "character_inventory_expansion")
@@ -105,10 +207,16 @@ final class P12EventRewardBridge {
         && TradeModels.tableExists(connection, "inventory_tab_map");
   }
 
-  private static boolean characterExists(Connection connection, int characterId) throws SQLException {
+  static boolean hasStockCharacter(Connection connection, long ownerId) throws SQLException {
+    return ownerId > 0L
+        && TradeModels.tableExists(connection, "game_character")
+        && characterExists(connection, ownerId);
+  }
+
+  private static boolean characterExists(Connection connection, long ownerId) throws SQLException {
     String sql = "SELECT 1 FROM game_character WHERE id = ? LIMIT 1";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setInt(1, characterId);
+      statement.setLong(1, ownerId);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next();
       }

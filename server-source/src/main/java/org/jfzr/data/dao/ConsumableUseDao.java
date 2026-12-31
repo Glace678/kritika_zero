@@ -149,10 +149,21 @@ public final class ConsumableUseDao {
       int remaining,
       List<FeatureDb.InventoryChange> rewards,
       String detail,
-      SelectionIssue selectionIssue) {
+      SelectionIssue selectionIssue,
+      List<RewardInventory.Removed> consumedItems,
+      Long walletGoldAfter) {
+    public Outcome {
+      consumedItems = consumedItems == null ? List.of() : List.copyOf(consumedItems);
+    }
+
     public Outcome(String code, String effect, FeatureDb.InvRow before, int remaining,
         List<FeatureDb.InventoryChange> rewards, String detail) {
-      this(code, effect, before, remaining, rewards, detail, SelectionIssue.NONE);
+      this(code, effect, before, remaining, rewards, detail, SelectionIssue.NONE, List.of(), null);
+    }
+
+    public Outcome(String code, String effect, FeatureDb.InvRow before, int remaining,
+        List<FeatureDb.InventoryChange> rewards, String detail, SelectionIssue selectionIssue) {
+      this(code, effect, before, remaining, rewards, detail, selectionIssue, List.of(), null);
     }
 
     public boolean ok() {

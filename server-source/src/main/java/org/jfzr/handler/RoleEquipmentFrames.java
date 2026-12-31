@@ -70,15 +70,22 @@ final class RoleEquipmentFrames {
   }
 
   static void checkEquipment(GameHandler game, Session clientSession) {
-    if (clientSession.channel().isActive() && !clientSession.gate().isOpen()) {
-      try {
-        refreshCharacterEquipment(game, clientSession);
-      } catch (RuntimeException currentRuntimeException) {
-        log.error(
-            "[Equipment] refresh failed for character {}: {}",
-            clientSession.characterId(),
-            currentRuntimeException.getMessage());
-      }
+    if (clientSession == null
+        || game == null
+        || clientSession.isRevoked()
+        || !game.isActiveAccountOwner(clientSession)
+        || clientSession.channel() == null
+        || !clientSession.channel().isActive()
+        || clientSession.gate().isOpen()) {
+      return;
+    }
+    try {
+      refreshCharacterEquipment(game, clientSession);
+    } catch (RuntimeException currentRuntimeException) {
+      log.error(
+          "[Equipment] refresh failed for character {}: {}",
+          clientSession.characterId(),
+          currentRuntimeException.getMessage());
     }
   }
 

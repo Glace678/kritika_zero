@@ -22,6 +22,8 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.economy.EnchantService;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
+import org.jfzr.feature.JewelSocketService;
+import org.jfzr.feature.StarEngraveService;
 
 public final class InventoryItemBusiness {
   private static final LocalDateTime EPOCH = LocalDateTime.of(1400, 1, 1, 0, 0);
@@ -68,16 +70,58 @@ public final class InventoryItemBusiness {
     }
   }
 
+  public record P12Batch(
+      Map<Long, JewelSocketService.ItemSocketState> sockets,
+      Map<Long, P12ItemWireHelper.StarEngraveData> starEngraves) {
+    public static final P12Batch EMPTY = new P12Batch(Map.of(), Map.of());
+
+    NativeItemCodec.ItemExtensions forItem(long inventoryRowId) {
+      JewelSocketService.ItemSocketState sock = sockets.get(inventoryRowId);
+      P12ItemWireHelper.StarEngraveData star = starEngraves.get(inventoryRowId);
+      return toExtensions(sock, star);
+    }
+  }
+
+  public static P12Batch loadBatch(long characterId) {
+    InventoryItemBusiness biz = bound;
+    if (biz == null || characterId <= 0L || characterId > Integer.MAX_VALUE) {
+      return P12Batch.EMPTY;
+    }
+    try (Connection connection = biz.database.open()) {
+      return loadBatch(connection, (int) characterId);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException(
+          "Batch load P12 item extensions failed for character: " + characterId, sqlFailure);
+    }
+  }
+
+  public static P12Batch loadBatch(Connection connection, int characterId) throws SQLException {
+    if (connection == null || characterId <= 0) {
+      return P12Batch.EMPTY;
+    }
+    return new P12Batch(
+        JewelSocketService.loadCharacterSocketStates(connection, characterId),
+        StarEngraveService.loadCharacterStarEngraveData(connection, characterId));
+  }
+
   public static Map<String, Object> empty() {
     return Map.of("OptionalFlags", 0L, "ItemHash", 0L);
   }
 
   public static Map<String, Object> equipped(EquipmentSnapshot.Item inputItem) {
+    return equipped(inputItem, null);
+  }
+
+  public static Map<String, Object> equipped(EquipmentSnapshot.Item inputItem, P12Batch batch) {
     if (inputItem == null) {
       return empty();
     } else {
       List<Map<String, Object>> liveEnchants =
           EnchantService.loadWireEnchantsByInventoryId(inputItem.inventoryId());
+      NativeItemCodec.ItemExtensions extensions =
+          batch != null
+              ? batch.forItem(inputItem.inventoryId())
+              : loadSingleExtensionsByRowId(inputItem.inventoryId());
       Map lookup =
           NativeItemCodec.basic(
               inputItem.itemHash(),
@@ -89,7 +133,8 @@ public final class InventoryItemBusiness {
               inputItem.status(),
               NO_LOCK,
               NO_EXPIRATION,
-              liveEnchants);
+              liveEnchants,
+              extensions);
       lookup.put("EnhanceLevel", (long) inputItem.enhanceLevel());
       lookup.put("EnhanceFactors", floatEntries(inputItem.enhanceFactors()));
       return lookup;
@@ -157,6 +202,8 @@ public final class InventoryItemBusiness {
             : Map.of();
     List<Map<String, Object>> liveEnchants =
         EnchantService.loadWireEnchants(connection, characterId, invRow.id());
+    NativeItemCodec.ItemExtensions extensions =
+        loadSingleExtensions(connection, invRow.id());
     Map currentLookup =
         NativeItemCodec.basic(
             number,
@@ -168,11 +215,50 @@ public final class InventoryItemBusiness {
             lookup,
             NO_LOCK,
             expiration(rows.getString("expire_time")),
-            liveEnchants);
+            liveEnchants,
+            extensions);
     currentLookup.put("EnhanceLevel", (long) rows.getInt("enhance_level"));
     Map<String, Float> sortedLookup = readEnhanceFactors(connection, invRow.id());
     currentLookup.put("EnhanceFactors", floatEntries(sortedLookup));
     return currentLookup;
+  }
+
+  private static NativeItemCodec.ItemExtensions loadSingleExtensionsByRowId(long inventoryRowId) {
+    InventoryItemBusiness biz = bound;
+    if (biz == null || inventoryRowId <= 0L) {
+      return NativeItemCodec.ItemExtensions.EMPTY;
+    }
+    try (Connection connection = biz.database.open()) {
+      return loadSingleExtensions(connection, inventoryRowId);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException(
+          "Read P12 item extensions failed for row: " + inventoryRowId, sqlFailure);
+    }
+  }
+
+  private static NativeItemCodec.ItemExtensions loadSingleExtensions(
+      Connection connection, long inventoryRowId) throws SQLException {
+    if (connection == null || inventoryRowId <= 0L) {
+      return NativeItemCodec.ItemExtensions.EMPTY;
+    }
+    JewelSocketService.ItemSocketState sock =
+        JewelSocketService.loadItemSocketStateByRowId(connection, inventoryRowId).orElse(null);
+    P12ItemWireHelper.StarEngraveData star =
+        StarEngraveService.loadStarEngraveDataByRowId(connection, inventoryRowId).orElse(null);
+    return toExtensions(sock, star);
+  }
+
+  private static NativeItemCodec.ItemExtensions toExtensions(
+      JewelSocketService.ItemSocketState sock, P12ItemWireHelper.StarEngraveData star) {
+    if (sock == null && star == null) {
+      return NativeItemCodec.ItemExtensions.EMPTY;
+    }
+    return new NativeItemCodec.ItemExtensions(
+        sock == null ? "" : sock.primarySocketShapeId(),
+        sock == null ? "" : sock.secondarySocketShapeId(),
+        sock == null ? "" : sock.primaryJewelId(),
+        sock == null ? "" : sock.secondaryJewelId(),
+        star);
   }
 
   private static Map<String, Float> readEnhanceFactors(Connection connection, long instance)

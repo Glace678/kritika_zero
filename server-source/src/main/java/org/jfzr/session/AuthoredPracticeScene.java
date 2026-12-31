@@ -15,6 +15,8 @@ import org.jfzr.physics.authored.ScenePhysics.Outcome;
 
 public final class AuthoredPracticeScene {
   private static final long RESULT_GRACE = 50_000_000L;
+  private static final int MAX_RESCHEDULES = 3;
+  private static final long MIN_RESCHEDULE_DELAY_NANOS = 1_000L;
   public record View(long castId, Pose origin, Outcome localGeometry) {}
   private record Ticket(long epoch, String run, Pose origin, PaidPractice cast) {}
 
@@ -41,29 +43,36 @@ public final class AuthoredPracticeScene {
     pending = ticket;
     observed = null;
     view = null;
-    schedule(backend, ticket);
+    long initialDelay = Math.max(0L, paid.startNanos() - System.nanoTime());
+    schedule(backend, ticket, 0, initialDelay);
   }
 
   private boolean alreadySubmitted(PaidPractice paid) {
     return submitted != null && sameRoom(submitted) && paid.castId() <= submitted.cast().castId();
   }
 
-  private void schedule(PracticeSceneBackend backend, Ticket ticket) {
-    long delay = Math.max(0, ticket.cast().startNanos() - System.nanoTime());
+  private void schedule(PracticeSceneBackend backend, Ticket ticket, int reschedules, long delayNanos) {
     try {
-      owner.channel().eventLoop().schedule(() -> activated(backend, ticket), delay, TimeUnit.NANOSECONDS);
+      owner.channel().eventLoop().schedule(
+          () -> activated(backend, ticket, reschedules), delayNanos, TimeUnit.NANOSECONDS);
     } catch (RejectedExecutionException closing) {
       expire(ticket);
     }
   }
 
-  private void activated(PracticeSceneBackend backend, Ticket ticket) {
-    if (!samePaidActor(ticket) || System.nanoTime() - ticket.cast().endNanos() >= 0) {
+  private void activated(PracticeSceneBackend backend, Ticket ticket, int reschedules) {
+    long now = System.nanoTime();
+    if (!samePaidActor(ticket) || now - ticket.cast().endNanos() >= 0) {
       expire(ticket);
       return;
     }
-    if (System.nanoTime() - ticket.cast().startNanos() < 0) {
-      schedule(backend, ticket);
+    long remaining = ticket.cast().startNanos() - now;
+    if (remaining > 0) {
+      if (reschedules >= MAX_RESCHEDULES) {
+        expire(ticket);
+        return;
+      }
+      schedule(backend, ticket, reschedules + 1, Math.max(MIN_RESCHEDULE_DELAY_NANOS, remaining));
       return;
     }
     if (!backend.queue(result -> room.runOnOwner(() -> publish(backend, ticket, result)))) {
@@ -90,6 +99,8 @@ public final class AuthoredPracticeScene {
 
   View view() {
     if (observed == null || !sameRoom(observed)) {
+      observed = null;
+      view = null;
       return null;
     }
     return view;

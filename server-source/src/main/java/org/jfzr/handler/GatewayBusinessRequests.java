@@ -49,15 +49,23 @@ final class GatewayBusinessRequests {
           this.ctx.sendPacket(
               clientSession, this.loginFrames.requestedAccountOption(clientSession, packet));
         } catch (IllegalArgumentException rejected) {
-          log.debug("[Gateway] Invalid account option query len={}", packet.bodyLength());
+          handleRejectedRequest(clientSession, "33002", rejected, false);
         }
         break;
       case 38875:
-        this.loginFrames.clearInputCommandReset(clientSession, packet);
+        try {
+          this.loginFrames.clearInputCommandReset(clientSession, packet);
+        } catch (IllegalArgumentException rejected) {
+          handleRejectedRequest(clientSession, "38875", rejected, false);
+        }
         break;
       case 58185:
         log.info("[Gateway] 客户端请求关闭（0xE349 ShutDown）—— 会话正常收尾");
         clientSession.shutdownRequested(true);
+        clientSession.revoke();
+        if (clientSession.channel() != null) {
+          clientSession.channel().close();
+        }
         break;
       case 63239:
         this.onRequestChannelList(clientSession, packet);
@@ -66,7 +74,7 @@ final class GatewayBusinessRequests {
         try {
           this.loginFrames.updateAccountOption(clientSession, packet);
         } catch (IllegalArgumentException rejected) {
-          log.debug("[Gateway] Invalid account option update len={}", packet.bodyLength());
+          handleRejectedRequest(clientSession, "63849", rejected, false);
         }
         break;
       default:
@@ -84,7 +92,13 @@ final class GatewayBusinessRequests {
             + " ChannelList",
         Hex.toHex(packet.body()));
     if (!clientSession.accountOptionSent()) {
-      Packet currentPacket = this.loginFrames.byOpcode(clientSession, 2151);
+      Packet currentPacket;
+      try {
+        currentPacket = this.loginFrames.byOpcode(clientSession, 2151);
+      } catch (IllegalArgumentException rejected) {
+        handleRejectedRequest(clientSession, "63239", rejected, true);
+        return;
+      }
       this.ctx.sendPacket(clientSession, currentPacket);
       clientSession.accountOptionSent(true);
       log.info(
@@ -101,18 +115,43 @@ final class GatewayBusinessRequests {
   }
 
   private void onRequestSwitchChannel(Session clientSession, Packet packet) {
-    clientSession.switchChannelRequested(true);
     log.info(
         "[Gateway] RequestSwitchChannel \u6536\u5230 body={} \u2192 \u56de AllowSwitchChannel",
         Hex.toHex(packet.body()));
-    this.ctx.sendPacket(clientSession, this.loginFrames.byOpcode(clientSession, 28780));
+    try {
+      Packet reply = this.loginFrames.byOpcode(clientSession, 28780);
+      clientSession.switchChannelRequested(true);
+      this.ctx.sendPacket(clientSession, reply);
+    } catch (IllegalArgumentException rejected) {
+      handleRejectedRequest(clientSession, "4761", rejected, true);
+    }
   }
 
   private void onAccountOption(Session clientSession, Packet packet) {
     log.info(
         "[Gateway] AccountOption \u8bf7\u6c42 body={} \u2192 \u56de AccountOption",
         Hex.toHex(packet.body()));
-    this.ctx.sendPacket(clientSession, this.loginFrames.byOpcode(clientSession, 2151));
+    try {
+      this.ctx.sendPacket(clientSession, this.loginFrames.byOpcode(clientSession, 2151));
+    } catch (IllegalArgumentException rejected) {
+      handleRejectedRequest(clientSession, "2151", rejected, true);
+    }
+  }
+
+  private void handleRejectedRequest(
+      Session clientSession, String op, IllegalArgumentException rejected, boolean forceClose) {
+    if (clientSession != null && (forceClose || clientSession.isRevoked())) {
+      clientSession.revoke();
+      String account = clientSession.account();
+      if (account != null && !account.isBlank()) {
+        this.loginFrames.revokeSwitchTickets(account);
+        this.ctx.sessions().revokeAccountSessions(account);
+      }
+      if (clientSession.channel() != null) {
+        clientSession.channel().close();
+      }
+    }
+    log.debug("[Gateway] rejected op={} reason={}", op, rejected.getMessage());
   }
 
   void onKnownNoReply(Session clientSession, Packet packet) {

@@ -6,6 +6,7 @@ package org.jfzr.handler;
 
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.P4FeatureRouter;
 import org.jfzr.feature.Phase9GameplayRouter;
@@ -92,13 +93,63 @@ final class FeatureCommandRouter {
     if (session == null || packet == null) {
       return;
     }
-    boolean allowPreCharacterSecondPassword =
-        OpcodeCatalog.isPreCharacterSecondPassword(packet.opcode())
+    boolean allowPreCharacterBinary =
+        OpcodeCatalog.isPreCharacterBinaryAllowed(packet.opcode())
             && session.accountId() > 0L;
-    if (session.characterId() <= 0 && !allowPreCharacterSecondPassword) {
+    if (session.characterId() <= 0 && !allowPreCharacterBinary) {
+      return;
+    }
+    if (isTradeAdvanceBlocked(session, packet.opcode())) {
       return;
     }
     requireDispatch(game, session, P12WaveRouter.tryHandle(game.ctx, session, packet), packet);
+  }
+
+  private static boolean isTradeAdvanceBlocked(Session session, int opcode) {
+    if (!isTradeAdvanceOpcode(opcode)) {
+      return false;
+    }
+    String reason = tradeBlockReason(session);
+    if (reason == null) {
+      return false;
+    }
+    log.warn(
+        "[trade] blocked op=0x{} char={} stage={} village={} hp={} reason={}",
+        Integer.toHexString(opcode).toUpperCase(),
+        session.characterId(),
+        session.currentStage(),
+        session.villageEntry(),
+        session.combatPlayerHp(),
+        reason);
+    return true;
+  }
+
+  private static boolean isTradeAdvanceOpcode(int opcode) {
+    return switch (opcode) {
+      case P12SocialService.OP_TRADE_BEGIN,
+          P12SocialService.OP_TRADE_ANSWER,
+          P12SocialService.OP_TRADE_PUT_ITEM,
+          P12SocialService.OP_TRADE_PUT_GOLD,
+          P12SocialService.OP_TRADE_FIRST_CONFIRM,
+          P12SocialService.OP_TRADE_SECOND_CONFIRM -> true;
+      default -> false;
+    };
+  }
+
+  private static String tradeBlockReason(Session session) {
+    if (!session.villageEntry()) {
+      return "not-in-village";
+    }
+    if (session.combatPlayerHp() == 0.0) {
+      return "character-dead";
+    }
+    if (session.gate() != null && session.gate().isOpen()) {
+      return "loading-gate-open";
+    }
+    if (StageLifecycleRouter.isEntryInProgress(session)) {
+      return "entry-in-progress";
+    }
+    return null;
   }
 
   static void requireDispatch(GameHandler game, Session session, boolean handled, Packet packet)

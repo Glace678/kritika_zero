@@ -17,10 +17,12 @@ import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.BiConsumer;
 import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.NpcCombatStatsResolver;
+import org.jfzr.combat.SkillCast;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.SessionObservations;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.physics.SweptColliderCCD;
 import org.jfzr.physics.Vec;
@@ -44,8 +46,35 @@ public final class StageProjectileRangeAndLosRegression {
     s.characterId(charId);
     s.account(account);
     s.playerSerial(PLAYER_SERIAL);
+    s.villageEntry(false);
+    s.identityFrameSent(true);
     s.combatPlayerHp(1000.0);
     return s;
+  }
+
+  private static byte[] positionSyncBody(int serial, float x, float y, float z, int ts) {
+    ByteBuffer buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(serial);
+    buf.putFloat(x);
+    buf.putFloat(y);
+    buf.putFloat(z);
+    buf.putInt(ts);
+    return buf.array();
+  }
+
+  private static void anchorPlayer(StageCombatState room, Session session, float[] pos, long now) {
+    session.scenePosition(pos);
+    session.sceneDirection(new float[] {1f, 0f, 0f});
+    Packet pkt1 =
+        new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(session.playerSerial(), pos[0], pos[1], pos[2], 1000));
+    Packet pkt2 =
+        new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(session.playerSerial(), pos[0], pos[1], pos[2], 1050));
+    room.geometry.observe(session, pkt1, now - 50_000_000L);
+    room.geometry.observe(session, pkt2, now);
+  }
+
+  private static void anchorPlayer(StageCombatState room, Session session, float[] pos) {
+    anchorPlayer(room, session, pos, System.nanoTime());
   }
 
   private static StageCombatState newRoom(Database db) throws Exception {
@@ -76,6 +105,7 @@ public final class StageProjectileRangeAndLosRegression {
       verifyCase4PhysicsWallOcclusionAndClearLos();
       verifyCase5ValidInRangeRegression();
       verifyCase6CatalogDynamicRangeAndRollbackSwitch();
+      verifyCase7AntiBypassPositionSyncAndProjectileAttack();
       System.out.println("ALL StageProjectileRangeAndLosRegression CHECKS PASSED");
     } finally {
       restoreProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
@@ -101,7 +131,7 @@ public final class StageProjectileRangeAndLosRegression {
     try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
       StageCombatState room = newRoom(db);
       Session session = newSession(1001, "l14_range_tester");
-      session.scenePosition(new float[] {100f, 0f, 100f});
+      anchorPlayer(room, session, new float[] {100f, 0f, 100f});
       session.lootPosition(NPC_SERIAL, new float[] {6500f, 0f, 100f});
 
       // Verify reflection signature preserved for 5-arg projectileContactAllowed
@@ -153,7 +183,7 @@ public final class StageProjectileRangeAndLosRegression {
     try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
       StageCombatState room = newRoom(db);
       Session session = newSession(1002, "l14_zero_tester");
-      session.scenePosition(new float[] {100f, 0f, 100f});
+      anchorPlayer(room, session, new float[] {100f, 0f, 100f});
       // Even if a prior valid coordinate was cached, explicit (0,0,0) poisoning must fail-closed
       room.roster.recordValidPosition(NPC_SERIAL, new float[] {250f, 0f, 100f});
       session.lootPosition(NPC_SERIAL, new float[] {0f, 0f, 0f});
@@ -196,7 +226,7 @@ public final class StageProjectileRangeAndLosRegression {
           "case3: (0,0,0) origin rejected fail-closed");
 
       // Valid origin, NaN target -> false
-      session.scenePosition(new float[] {100f, 0f, 100f});
+      anchorPlayer(room, session, new float[] {100f, 0f, 100f});
       session.lootPosition(NPC_SERIAL, new float[] {Float.NaN, 0f, 100f});
       check(
           !StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
@@ -244,7 +274,7 @@ public final class StageProjectileRangeAndLosRegression {
       setPhysics(room, new ServerPhysicsWorld(true, List.of(wall), List.of(), false, e -> {}));
 
       Session session = newSession(1004, "l14_los_tester");
-      session.scenePosition(new float[] {100f, 0f, 100f});
+      anchorPlayer(room, session, new float[] {100f, 0f, 100f});
       session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
 
       long tamperBefore = room.rejectedTamperCount(NPC_SERIAL);
@@ -281,7 +311,7 @@ public final class StageProjectileRangeAndLosRegression {
     try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
       StageCombatState room = newRoom(db);
       Session session = newSession(1005, "l14_valid_tester");
-      session.scenePosition(new float[] {100f, 0f, 100f});
+      anchorPlayer(room, session, new float[] {100f, 0f, 100f});
       session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
       check(
           StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
@@ -318,7 +348,7 @@ public final class StageProjectileRangeAndLosRegression {
       StageCombatState room = newRoom(db);
       room.combatResources = dir;
       Session session = newSession(1006, "l14_catalog_tester");
-      session.scenePosition(new float[] {100f, 0f, 100f});
+      anchorPlayer(room, session, new float[] {100f, 0f, 100f});
       // Distance = 2500: exceeds conservative default (1500+360=1860), within SkillLong (3000+360=3360)
       session.lootPosition(NPC_SERIAL, new float[] {2600f, 0f, 100f});
       check(
@@ -343,6 +373,175 @@ public final class StageProjectileRangeAndLosRegression {
       System.clearProperty(FAIL_CLOSED_PROP);
       deleteTree(dir);
     }
+  }
+
+  /**
+   * 用例 7：反旁路组合攻击回归。验证 enforceReports=false 下伪造/瞬移 0xA8B2 无法污染会话坐标，
+   * 且紧随其后的 0xA6B8 命中被射程、近战距离、LOS 遮挡与飞行时间校验准确拒绝并下发 0xE776 纠偏。
+   */
+  private static void verifyCase7AntiBypassPositionSyncAndProjectileAttack() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    check(!FairPlayReportBridge.enforceReportsEnabled(), "case7: enforceReports defaults to false");
+
+    Path dir = Files.createTempDirectory("l14-case7-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      Path projDir = Files.createDirectories(dir.resolve("Common/Database/Projectile"));
+      Files.writeString(
+          dir.resolve("Common/Database/ProjectileList.xml"),
+          "<allm><ProjectileList type='array'>"
+              + "<item type='resource' value='/Database/Projectile/Case7Flight.xml'/>"
+              + "</ProjectileList></allm>");
+      Files.writeString(
+          projDir.resolve("Case7Flight.xml"),
+          "<allm>"
+              + "<item type='Test::Projectile'><Id value='Case7Move'/><SkillIds value='CASE7_FLIGHT'/>"
+              + "<AttackPowerRate value='150'/><Speed value='1000'/><LifeTime value='3.5'/>"
+              + "<PierceCount value='4'/><MaxRange value='2500'/></item>"
+              + "</allm>");
+      Path resRoot = createSyntheticFormulaRoot(dir);
+      StageCombatState room = newRoom(db);
+      room.combatResources = resRoot;
+      room.damageEngine = new DamageFormulaEngine(org.jfzr.combat.FormulaTables.load(resRoot));
+
+      Session session = newSession(1007, "l14_antibypass_tester");
+      session.actorStatusValues(Map.of("AttackPower", 1000.0));
+      FairPlayReportBridge.clear(session);
+      long t0 = System.nanoTime();
+
+      // 1. Legitimate baseline 0xA8B2 + geometry anchor at (100, 0, 100)
+      Packet baselinePkt =
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, 100f, 0f, 100f, 1000));
+      P12CombatReports.handle(db, session, baselinePkt, null, null);
+      anchorPlayer(room, session, new float[] {100f, 0f, 100f}, t0);
+      check(session.scenePosition()[0] == 100f, "case7: baseline scenePosition is 100");
+
+      // 2. Spoofed wrong serial, NaN, Infinity, out-of-bounds, and teleport 0xA8B2 under enforceReports=false
+      Packet wrongSerialPkt =
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL + 99, 6490f, 0f, 100f, 1050));
+      P12CombatReports.handle(db, session, wrongSerialPkt, null, null);
+      check(session.scenePosition()[0] == 100f, "case7: wrong-serial 0xA8B2 does not pollute scenePosition");
+
+      Packet nanPkt =
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, Float.NaN, 0f, 100f, 1060));
+      P12CombatReports.handle(db, session, nanPkt, null, null);
+      check(session.scenePosition()[0] == 100f, "case7: NaN 0xA8B2 does not pollute scenePosition");
+      check(hasObservation(db, Signal.Kind.GEOMETRY), "case7: NaN 0xA8B2 records GEOMETRY violation");
+
+      Packet infPkt =
+          new Packet(
+              P12CombatReports.OP_POSITION_SYNC,
+              positionSyncBody(PLAYER_SERIAL, Float.POSITIVE_INFINITY, 0f, 100f, 1070));
+      P12CombatReports.handle(db, session, infPkt, null, null);
+      check(session.scenePosition()[0] == 100f, "case7: Infinity 0xA8B2 does not pollute scenePosition");
+
+      Packet oobPkt =
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, 200_000f, 0f, 100f, 1080));
+      P12CombatReports.handle(db, session, oobPkt, null, null);
+      check(session.scenePosition()[0] == 100f, "case7: out-of-bounds 0xA8B2 does not pollute scenePosition");
+
+      // 3. Teleport 0xA8B2 next to far monster (6500, 0, 100), then send 0xA6B8 -> range check rejects
+      Packet teleportFar =
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, 6480f, 0f, 100f, 1090));
+      P12CombatReports.handle(db, session, teleportFar, null, null);
+      room.geometry.observe(session, teleportFar, t0 + 50_000_000L);
+      check(session.scenePosition()[0] == 100f, "case7: teleport 0xA8B2 does not overwrite scenePosition");
+
+      var playerActor = new DamageFormulaEngine.Actor(1, true, "PLAYER", Map.of("AttackPower", 1000.0));
+      var npcActor = new DamageFormulaEngine.Actor(1, false, "NORMAL", Map.of("Defense", 100.0));
+      var npcStats = new NpcCombatStatsResolver.Stats(10_000L, npcActor);
+      session.lootPosition(NPC_SERIAL, new float[] {6500f, 0f, 100f});
+      List<Integer> opcodes = new ArrayList<>();
+      boolean farApplied =
+          StageProjectileContact.applyValidatedProjectileContact(
+              room, session, (op, body) -> opcodes.add(op), NPC_SERIAL, PLAYER_SERIAL, true, NPC_SERIAL,
+              npcStats, playerActor, npcActor, ThreadLocalRandom.current(), t0 + 60_000_000L);
+      check(!farApplied, "case7: teleport + far 0xA6B8 rejected by authoritative range");
+      check(opcodes.contains(OP_CHANGE_HP), "case7: corrective 0xE776 emitted on far rejection");
+      check(room.monsterHp(NPC_SERIAL) == 10_000.0, "case7: far monster HP untouched");
+
+      // 4. Teleport next to unregistered melee target at (1000, 0, 100) (within 1500 range, > 350 melee)
+      int meleeNpc = 9101;
+      room.monsterHp(meleeNpc, 10_000.0);
+      session.lootPosition(meleeNpc, new float[] {1000f, 0f, 100f});
+      Packet teleportMelee =
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, 980f, 0f, 100f, 1100));
+      P12CombatReports.handle(db, session, teleportMelee, null, null);
+      room.geometry.observe(session, teleportMelee, t0 + 70_000_000L);
+      opcodes.clear();
+      boolean meleeApplied =
+          StageProjectileContact.applyValidatedProjectileContact(
+              room, session, (op, body) -> opcodes.add(op), meleeNpc, PLAYER_SERIAL, true, meleeNpc,
+              npcStats, playerActor, npcActor, ThreadLocalRandom.current(), t0 + 80_000_000L);
+      check(!meleeApplied, "case7: teleport + unregistered melee 0xA6B8 rejected by verifyProjectileAuthority");
+      check(opcodes.contains(OP_CHANGE_HP), "case7: corrective 0xE776 emitted on melee rejection");
+      check(room.monsterHp(meleeNpc) == 10_000.0, "case7: melee monster HP untouched");
+
+      // 5. Teleport past wall next to occluded target (500, 0, 100) -> LOS check rejects
+      var wall = new SweptColliderCCD.Box(1, new Vec(280, -10, 0), new Vec(320, 100, 200));
+      setPhysics(room, new ServerPhysicsWorld(true, List.of(wall), List.of(), false, e -> {}));
+      int wallNpc = 9102;
+      room.monsterHp(wallNpc, 10_000.0);
+      session.lootPosition(wallNpc, new float[] {500f, 0f, 100f});
+      Packet teleportWall =
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, 480f, 0f, 100f, 1110));
+      P12CombatReports.handle(db, session, teleportWall, null, null);
+      room.geometry.observe(session, teleportWall, t0 + 90_000_000L);
+      opcodes.clear();
+      boolean wallApplied =
+          StageProjectileContact.applyValidatedProjectileContact(
+              room, session, (op, body) -> opcodes.add(op), wallNpc, PLAYER_SERIAL, true, wallNpc,
+              npcStats, playerActor, npcActor, ThreadLocalRandom.current(), t0 + 100_000_000L);
+      check(!wallApplied, "case7: teleport + wall-occluded 0xA6B8 rejected by LOS");
+      check(opcodes.contains(OP_CHANGE_HP), "case7: corrective 0xE776 emitted on LOS rejection");
+      check(room.monsterHp(wallNpc) == 10_000.0, "case7: occluded monster HP untouched");
+
+      // 6. Remove wall, test flight-time anti-bypass for moving projectile
+      setPhysics(room, new ServerPhysicsWorld(true, List.of(), List.of(), false, e -> {}));
+      int nearNpc = 9103;
+      int farFlightNpc = 9104;
+      room.monsterHp(nearNpc, 10_000.0);
+      room.monsterHp(farFlightNpc, 10_000.0);
+      session.lootPosition(nearNpc, new float[] {150f, 0f, 100f});
+      session.lootPosition(farFlightNpc, new float[] {1650f, 0f, 100f});
+      List<SkillCast.Contact> contacts =
+          List.of(
+              new SkillCast.Contact(1.5, "", "", "CASE7_FLIGHT", 701L, 0),
+              new SkillCast.Contact(1.5, "", "", "CASE7_FLIGHT", 701L, 1));
+      setField(room.casts, "contacts", contacts);
+      setField(room.casts, "next", 0);
+      setField(room.casts, "until", t0 + 10_000_000_000L);
+      setField(room.casts, "pulse", 0L);
+      setField(room.casts, "nextEligible", 0L);
+
+      opcodes.clear();
+      boolean firstFlightHit =
+          StageProjectileContact.applyValidatedProjectileContact(
+              room, session, (op, body) -> opcodes.add(op), nearNpc, PLAYER_SERIAL, true, nearNpc,
+              npcStats, playerActor, npcActor, ThreadLocalRandom.current(), t0 + 110_000_000L);
+      check(firstFlightHit && room.monsterHp(nearNpc) < 10_000.0, "case7: first near flight hit accepted");
+
+      Packet teleportFlight =
+          new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, 1600f, 0f, 100f, 1120));
+      P12CombatReports.handle(db, session, teleportFlight, null, null);
+      room.geometry.observe(session, teleportFlight, t0 + 120_000_000L);
+      opcodes.clear();
+      boolean earlyFlightHit =
+          StageProjectileContact.applyValidatedProjectileContact(
+              room, session, (op, body) -> opcodes.add(op), farFlightNpc, PLAYER_SERIAL, true, farFlightNpc,
+              npcStats, playerActor, npcActor, ThreadLocalRandom.current(), t0 + 200_000_000L);
+      check(!earlyFlightHit, "case7: teleport + early far flight hit rejected by authoritative flight time");
+      check(opcodes.contains(OP_CHANGE_HP), "case7: corrective 0xE776 emitted on early flight rejection");
+      check(room.monsterHp(farFlightNpc) == 10_000.0, "case7: far flight monster HP untouched");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void setField(Object target, String name, Object value) throws Exception {
+    Field f = target.getClass().getDeclaredField(name);
+    f.setAccessible(true);
+    f.set(target, value);
   }
 
   private static Path createSyntheticFormulaRoot(Path base) throws Exception {

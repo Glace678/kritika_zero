@@ -38,6 +38,10 @@ public final class P12LuckyWave2E2ERegression {
   private static final int TAG_BOARD_INFO = 15191;
   private static final int TYPE_BOARD_INFO = 63617;
   private static final int TAG_UPDATE_TIME = 61304;
+  private static final int LUCKY_HISTORY_TYPE16 =
+      org.jfzr.protocol.OpcodeHash.hash16("Apple::LuckyNumbersHistoryInfo");
+  private static final int LUCKY_LANTERN_RESULT_TYPE16 =
+      org.jfzr.protocol.OpcodeHash.hash16("Apple::LuckyLanternDrawResult");
 
   private static int assertions;
 
@@ -142,6 +146,36 @@ public final class P12LuckyWave2E2ERegression {
     return values;
   }
 
+  private static int readHistoryArray(PacketReader reader, int expectedFieldTag, int expectedElemType) {
+    check(reader.u16() == expectedFieldTag, "history array tag " + expectedFieldTag);
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "history array type tag");
+    int count = (int) reader.u32();
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "history item tag " + i);
+      check(reader.u16() == expectedElemType, "history item type " + i);
+      long historyId = reader.u64();
+      long drawnNum = reader.u32();
+      long tier = reader.u32();
+      long createdAt = reader.u64();
+      check(historyId > 0L && drawnNum > 0L && tier > 0L && createdAt > 0L, "valid history row " + i);
+    }
+    return count;
+  }
+
+  private static int[][] readAffixBoardMap(PacketReader reader, int expectedFieldTag) {
+    check(reader.u16() == expectedFieldTag, "board map tag " + expectedFieldTag);
+    check(reader.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "board map type tag");
+    int count = (int) reader.u32();
+    int[][] out = new int[count][3];
+    for (int i = 0; i < count; i++) {
+      out[i][0] = (int) reader.u32(); // slot index
+      out[i][1] = (int) reader.u32(); // affix id
+      out[i][2] = reader.u8();        // locked flag
+      check(out[i][1] > 0 && (out[i][2] == 0 || out[i][2] == 1), "valid board slot " + i);
+    }
+    return out;
+  }
+
   private static int readU32Map(PacketReader reader, int expectedFieldTag) {
     check(reader.u16() == expectedFieldTag, "map tag " + expectedFieldTag);
     check(reader.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "map type tag");
@@ -209,10 +243,10 @@ public final class P12LuckyWave2E2ERegression {
         PacketReader dr = new PacketReader(drawReply.body());
         check(dr.u32() == 0L, "0x244C Result=0");
         List<Long> drawnNums = readU32Array(dr, TAG_NUMBERS);
-        List<Long> drawnHist = readU32Array(dr, TAG_HISTORIES);
+        int drawnHistCount = readHistoryArray(dr, TAG_HISTORIES, LUCKY_HISTORY_TYPE16);
         int drawRanks = readRankArray(dr, TAG_LUCKY_NUMBERS_RANKS, P12EconomyService.LUCKY_RANK_ENTRY_TYPE16);
         check(dr.remaining() == 0, "0x244C 0 unread bytes");
-        check(drawnNums.size() == 1 && drawnHist.size() == 2 && drawRanks == 1,
+        check(drawnNums.size() == 1 && drawnHistCount == 2 && drawRanks == 1,
             "0x244C returns non-empty Numbers, LuckyNumbersHistroys, LuckyNumbersRanks");
         check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 49800L,
             "two 0x244C draws deducted 200 gold");
@@ -222,25 +256,26 @@ public final class P12LuckyWave2E2ERegression {
             + " WHERE character_id=101 AND opcode=9292 AND grant_mode='REWARD_INVENTORY'") == 2L,
             "0x244C recorded REWARD_INVENTORY grant ledger");
 
-        // 3. 0x42CB DrawLuckyLantern: verify native fields + RewardInventory grant
+        // 3. 0x42CB DrawLuckyLantern: verify native fields (LuckyCount isolated to lantern_draws, 4-tier SuccessCounts)
         Packet lanternReply = dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, new byte[0]);
         PacketReader lr = new PacketReader(lanternReply.body());
         check(lr.u32() == 0L, "0x42CB Result=0");
-        check(lr.u32() == 3L, "0x42CB LuckyCount=3");
+        check(lr.u32() == 1L, "0x42CB LuckyCount=1 (isolated lantern_draws)");
         List<Long> successCounts = readU32Array(lr, TAG_SUCCESS_COUNTS);
-        List<Long> drawResults = readU32Array(lr, TAG_DRAW_RESULTS);
+        int drawResultsCount = readHistoryArray(lr, TAG_DRAW_RESULTS, LUCKY_LANTERN_RESULT_TYPE16);
         int lanternRanks = readRankArray(lr, TAG_LANTERN_DRAW_RANKS, P12EconomyService.LUCKY_LANTERN_RANK_ENTRY_TYPE16);
         check(lr.remaining() == 0, "0x42CB 0 unread bytes");
-        check(successCounts.size() == 1 && successCounts.get(0) == 1L
-            && drawResults.size() == 1 && lanternRanks == 1,
-            "0x42CB returns non-empty SuccessCounts, DrawResults, Ranks");
+        long successSum = successCounts.stream().mapToLong(Long::longValue).sum();
+        check(successCounts.size() == 4 && successSum == 1L
+            && drawResultsCount == 1 && lanternRanks == 1,
+            "0x42CB returns 4-tier SuccessCounts, typed DrawResults, Ranks");
         check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger"
             + " WHERE character_id=101 AND opcode=17099 AND grant_mode='REWARD_INVENTORY'") == 1L,
             "0x42CB granted real lantern reward via RewardInventory");
 
-        // 4. 0xC15E FixAffixBoard: verify all 9 native fields + duplicate reject
+        // 4. 0xC15E FixAffixBoard: lock slots 0,2 (mask=0b0101=5) + verify microsecond UpdateTime
         Packet fixReply = dispatchReply(
-            db, alice, ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, new PacketWriter().u32(7).toByteArray());
+            db, alice, ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, new PacketWriter().u32(0b0101).toByteArray());
         PacketReader fr = new PacketReader(fixReply.body());
         check(fr.u32() == 0L, "0xC15E Result=0");
         check(fr.u16() == TAG_BOARD_INFO && fr.u16() == TYPE_BOARD_INFO, "0xC15E BoardInfo struct_hdr");
@@ -252,30 +287,57 @@ public final class P12LuckyWave2E2ERegression {
         check(fr.u32() == 0L, "0xC15E RewardRerollCount=0");
         check(fr.u16() == TAG_UPDATE_TIME && fr.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
             "0xC15E UpdateTime date_time header");
-        check(fr.u64() > 0L, "0xC15E UpdateTime > 0");
+        check(fr.u64() >= 1_000_000_000_000_000L, "0xC15E UpdateTime in microseconds");
         check(fr.remaining() == 0, "0xC15E 0 unread bytes");
 
-        // 5. 0xCD42 RerollAffixBoard: verify all 12 native fields + RewardInventory grant
-        Packet rerollReply = dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
-        PacketReader rr = new PacketReader(rerollReply.body());
-        check(rr.u32() == 0L, "0xCD42 Result=0");
-        check(rr.u32() == 1L, "0xCD42 Type=1");
-        check(readU32Map(rr, TAG_BOARD_DATA) == 2, "0xCD42 BoardData non-empty");
-        check(rr.u16() == TAG_BOARD_INFO && rr.u16() == TYPE_BOARD_INFO, "0xCD42 BoardInfo struct_hdr");
-        check(rr.u8() == 0, "0xCD42 IsFixed=false");
-        rr.u8(); // IsReceiveBothJackpot
-        rr.u8(); // IsReceiveStageJackpot
-        rr.u8(); // IsReceiveLevelJackpot
-        check(rr.u32() == 1L, "0xCD42 RerollCount=1");
-        check(rr.u32() == 1L, "0xCD42 RewardRerollCount=1");
-        check(rr.u16() == TAG_UPDATE_TIME && rr.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
-            "0xCD42 UpdateTime header");
-        check(rr.u64() > 0L, "0xCD42 UpdateTime > 0");
-        check(readU32Map(rr, TAG_REWARD_DATA) == 1, "0xCD42 RewardData non-empty");
-        check(rr.remaining() == 0, "0xCD42 0 unread bytes");
+        // 5. 0xCD42 RerollAffixBoard x5: locked slots 0,2 preserved 100%, IsFixed stays true, unlocked slots refresh
+        int lockedSlot0 = -1;
+        int lockedSlot2 = -1;
+        boolean firstRerollStageJackpot = false;
+        for (int iter = 1; iter <= 5; iter++) {
+          Packet rerollReply = dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
+          PacketReader rr = new PacketReader(rerollReply.body());
+          check(rr.u32() == 0L, "0xCD42 iter " + iter + " Result=0");
+          check(rr.u32() == 1L, "0xCD42 iter " + iter + " Type=1");
+          int[][] board = readAffixBoardMap(rr, TAG_BOARD_DATA);
+          check(board.length == 4, "0xCD42 BoardData has 4 slots");
+          check(board[0][2] == 1 && board[1][2] == 0 && board[2][2] == 1 && board[3][2] == 0,
+              "0xCD42 BoardData locked flags match mask 0b0101");
+          if (iter == 1) {
+            lockedSlot0 = board[0][1];
+            lockedSlot2 = board[2][1];
+          } else {
+            check(board[0][1] == lockedSlot0 && board[2][1] == lockedSlot2,
+                "0xCD42 iter " + iter + " preserves locked slots 0 & 2 verbatim");
+          }
+          check(rr.u16() == TAG_BOARD_INFO && rr.u16() == TYPE_BOARD_INFO, "0xCD42 BoardInfo struct_hdr");
+          check(rr.u8() == 1, "0xCD42 iter " + iter + " preserves IsFixed=true");
+          rr.u8(); // IsReceiveBothJackpot
+          boolean stageJackpot = rr.u8() == 1;
+          if (iter == 1) {
+            firstRerollStageJackpot = stageJackpot;
+          }
+          rr.u8(); // IsReceiveLevelJackpot
+          check(rr.u32() == (long) iter, "0xCD42 RerollCount=" + iter);
+          check(rr.u32() == (long) iter, "0xCD42 RewardRerollCount=" + iter);
+          check(rr.u16() == TAG_UPDATE_TIME && rr.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
+              "0xCD42 UpdateTime header");
+          check(rr.u64() >= 1_000_000_000_000_000L, "0xCD42 UpdateTime in microseconds");
+          check(readU32Map(rr, TAG_REWARD_DATA) == 1, "0xCD42 RewardData non-empty");
+          check(rr.remaining() == 0, "0xCD42 0 unread bytes");
+        }
+        check(!firstRerollStageJackpot, "first 0xCD42 does not unconditionally force IsReceiveStageJackpot=true");
         check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger"
-            + " WHERE character_id=101 AND opcode=52546 AND grant_mode='REWARD_INVENTORY'") == 1L,
-            "0xCD42 granted real reroll reward via RewardInventory");
+            + " WHERE character_id=101 AND opcode=52546 AND grant_mode='REWARD_INVENTORY'") == 5L,
+            "0xCD42 granted 5 real reroll rewards via RewardInventory");
+
+        // Lock all 4 slots (0b1111=15) -> 0xCD42 must reject with 0 gold deducted
+        dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, new PacketWriter().u32(15).toByteArray());
+        long aliceGoldBeforeAllLocked = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+        Packet allLockedReply = dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
+        check(new PacketReader(allLockedReply.body()).u32() == 1L, "all-4-locked 0xCD42 rejected with Result=1");
+        check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == aliceGoldBeforeAllLocked,
+            "all-4-locked 0xCD42 deducts 0 gold");
 
         // 6. 0x59DC & 0xCA27 Rank queries
         dispatchReply(db, bob, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]);
@@ -295,7 +357,7 @@ public final class P12LuckyWave2E2ERegression {
             "0xCA27 returns 2 players");
         check(lrr.remaining() == 0, "0xCA27 0 unread bytes");
 
-        // 7. Inventory full atomic rollback check on Bob (fill all 120 slots in tab 1)
+        // 7. Inventory full atomic rollback check on Bob (no mail tables -> rollback with 0 gold deducted)
         long bobGoldBeforeFull = queryLong(db, "SELECT gold FROM game_character WHERE id=102");
         exec(db, "DELETE FROM character_inventory WHERE character_id=102");
         for (int slot = 0; slot < 120; slot++) {
@@ -305,11 +367,30 @@ public final class P12LuckyWave2E2ERegression {
         Packet fullReject = dispatchReply(db, bob, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]);
         Map<String, Object> fullDecoded = P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(ContractAndLuckyService.OP_LUCKY_DRAW), fullReject.body());
-        check(((Number) fullDecoded.get("Result")).intValue() == 1, "full inventory rejects 0x244C with Result=1");
+        check(((Number) fullDecoded.get("Result")).intValue() == 1, "full inventory without mail rejects 0x244C with Result=1");
         check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGoldBeforeFull,
             "full inventory rollback leaves Bob gold untouched");
 
-        // 8. 0x57F3 LuckyNumbersEventExpired: stateful_ack (0 replies), marks expired, blocks subsequent ops
+        // 7b. Inventory full WITH mail tables -> atomic MAIL_FALLBACK delivery
+        exec(db, "CREATE TABLE track2_mail(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL,"
+            + " milestone INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, message TEXT NOT NULL,"
+            + " sent_at INTEGER NOT NULL, gold INTEGER NOT NULL DEFAULT 0, item TEXT NOT NULL DEFAULT '',"
+            + " quantity INTEGER NOT NULL DEFAULT 0, is_read INTEGER NOT NULL DEFAULT 0,"
+            + " claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)");
+        exec(db, "CREATE TABLE p4_mail_delivery(owner INTEGER NOT NULL, source_key TEXT NOT NULL,"
+            + " mail_id INTEGER NOT NULL, PRIMARY KEY(owner, source_key))");
+        Packet mailFallbackReply = dispatchReply(db, bob, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]);
+        check(new PacketReader(mailFallbackReply.body()).u32() == 0L,
+            "full inventory with mail tables succeeds via MAIL_FALLBACK");
+        check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGoldBeforeFull - 100L,
+            "MAIL_FALLBACK deducts 100 gold");
+        check(queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=102 AND quantity>0") == 1L,
+            "MAIL_FALLBACK inserted reward row into track2_mail");
+        check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger"
+            + " WHERE character_id=102 AND grant_mode='MAIL_FALLBACK'") == 1L,
+            "MAIL_FALLBACK recorded in e2_lucky_reward_ledger");
+
+        // 8. 0x57F3 LuckyNumbersEventExpired & Cross-Round Reset (round 50 -> round 51)
         long aliceGoldBeforeExpire = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
         List<Packet> expReplies = dispatchAll(
             db, alice, ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED, new byte[0]);
@@ -331,6 +412,22 @@ public final class P12LuckyWave2E2ERegression {
             P12BinaryWireCodec.route(ContractAndLuckyService.OP_LUCKY_RANK_INFO), expiredRank.body());
         check(Boolean.FALSE.equals(expiredRankDec.get("SyncUI")), "expired 0x59DC returns SyncUI=false");
 
+        // Switch to round 51 -> SyncUI recovers to true, draw succeeds and resets event_active=1
+        exec(db, "UPDATE p12_lucky_config SET active=0 WHERE round_id=50");
+        exec(db, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+            + " VALUES(51, 1, 100, 100, 200, 100, 1)");
+        Packet recoveredRank = dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_RANK_INFO, new byte[0]);
+        check(new PacketReader(recoveredRank.body()).u8() == 1, "round 51 recovers 0x59DC SyncUI=true");
+        Packet recoveredDraw = dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_DRAW, new byte[0]);
+        check(new PacketReader(recoveredDraw.body()).u32() == 0L, "round 51 0x244C draw succeeds");
+        check(queryLong(db, "SELECT event_active FROM e2_lucky_state WHERE character_id=101") == 1L,
+            "round 51 write resets e2_lucky_state.event_active=1");
+
+        // 9. Targeted acceptance cases: empty DB auto-schema + fail-closed, 0-byte 0xC15E no-free-lock, 06:00 CST reset, single-engine parity
+        verifyEmptyDbSchemaAndFailClosed(tempDir);
+        verifyZeroByteFixNotFreeAndDailyReset(tempDir);
+        verifySingleEngineParity(db, alice);
+
         System.out.println("{\"p12LuckyWave2E2EAssertions\":" + assertions + ",\"status\":\"PASS\"}");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
@@ -340,5 +437,96 @@ public final class P12LuckyWave2E2ERegression {
         walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
       }
     }
+  }
+
+  private static void verifyEmptyDbSchemaAndFailClosed(Path tempDir) throws Exception {
+    Path emptyDbPath = tempDir.resolve("empty-auto-schema.db");
+    try (Database emptyDb = new Database(emptyDbPath.toString())) {
+      ContractAndLuckyService.ensureSchema(emptyDb);
+      check(queryLong(emptyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_lucky_config'") == 1L,
+          "ensureSchema creates p12_lucky_config on empty DB");
+      check(queryLong(emptyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_lucky_reward_pool'") == 1L,
+          "ensureSchema creates p12_lucky_reward_pool on empty DB");
+      long now = 1_780_000_000L;
+      int[] writeOps = {
+        ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER,
+        ContractAndLuckyService.OP_LUCKY_DRAW,
+        ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN,
+        ContractAndLuckyService.OP_LUCKY_FIX_AFFIX,
+        ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX
+      };
+      for (int op : writeOps) {
+        var res = ContractAndLuckyService.handleLuckyOp(emptyDb, 201L, op, 5, now);
+        check(!res.accepted() && "unconfigured".equals(res.reason()),
+            "empty DB fails closed for op=0x" + Integer.toHexString(op));
+      }
+      var rankNum = ContractAndLuckyService.handleLuckyOp(emptyDb, 201L, ContractAndLuckyService.OP_LUCKY_RANK_INFO, 0, now);
+      var rankLan = ContractAndLuckyService.handleLuckyOp(emptyDb, 201L, ContractAndLuckyService.OP_LUCKY_LANTERN_RANK, 0, now);
+      check(Boolean.FALSE.equals(rankNum.fields().get("SyncUI"))
+          && Boolean.FALSE.equals(rankLan.fields().get("SyncUI")),
+          "empty DB rank queries return SyncUI=false");
+      exec(emptyDb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+          + " VALUES(1, 1, 99, 100, 200, 5, 1)");
+      var allowed = ContractAndLuckyService.handleLuckyOp(
+          emptyDb, 201L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 18, now);
+      check(allowed.accepted(), "inserting active p12_lucky_config row enables lucky ops");
+    }
+  }
+
+  private static void verifyZeroByteFixNotFreeAndDailyReset(Path tempDir) throws Exception {
+    Path resetDbPath = tempDir.resolve("daily-reset.db");
+    try (Database rdb = new Database(resetDbPath.toString())) {
+      ContractAndLuckyService.ensureSchema(rdb);
+      exec(rdb, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+          + " delete_at TEXT, updated_at TEXT)");
+      exec(rdb, "INSERT INTO game_character VALUES(301, 1, 'PoorHero', 0, 0, NULL, 'now'),"
+          + "(302, 2, 'DailyHero', 10000, 0, NULL, 'now')");
+      exec(rdb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+          + " VALUES(10, 1, 99, 100, 0, 2, 1)");
+
+      // 0-byte 0xC15E with 0 gold and 0 tokens MUST be rejected (no free lock)
+      long tBefore6 = java.time.ZonedDateTime.of(
+          2026, 6, 15, 5, 59, 0, 0, java.time.ZoneId.of("Asia/Shanghai")).toEpochSecond();
+      long tAt6 = java.time.ZonedDateTime.of(
+          2026, 6, 15, 6, 0, 0, 0, java.time.ZoneId.of("Asia/Shanghai")).toEpochSecond();
+      var freeFixAttempt = ContractAndLuckyService.handlePacket(
+          rdb, 301L, new Packet(ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, new byte[0]), tBefore6);
+      check(!freeFixAttempt.accepted(), "0-byte 0xC15E rejected when player has 0 gold and 0 tokens");
+
+      // 06:00 CST daily limit = 2: 2 draws succeed at 05:59 CST, 3rd rejected with 0 gold deducted
+      check(ContractAndLuckyService.handleLuckyOp(rdb, 302L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, tBefore6).accepted(),
+          "05:59 CST draw #1 succeeds");
+      check(ContractAndLuckyService.handleLuckyOp(rdb, 302L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, tBefore6 + 10).accepted(),
+          "05:59 CST draw #2 succeeds");
+      long goldAtLimit = queryLong(rdb, "SELECT gold FROM game_character WHERE id=302");
+      var overLimit = ContractAndLuckyService.handleLuckyOp(rdb, 302L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, tBefore6 + 20);
+      check(!overLimit.accepted() && "draw_limit_reached".equals(overLimit.reason()),
+          "05:59 CST draw #3 rejected by daily_limit=2");
+      check(queryLong(rdb, "SELECT gold FROM game_character WHERE id=302") == goldAtLimit,
+          "daily_limit rejection deducts 0 gold");
+
+      // Advance clock to 06:00 CST -> quota resets automatically
+      var nextDayDraw = ContractAndLuckyService.handleLuckyOp(rdb, 302L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, tAt6);
+      check(nextDayDraw.accepted(), "06:00 CST resets daily quota and allows draw");
+      check(queryLong(rdb, "SELECT gold FROM game_character WHERE id=302") == goldAtLimit - 100L,
+          "06:00 CST draw deducts 100 gold");
+    }
+  }
+
+  private static void verifySingleEngineParity(Database db, Session alice) throws Exception {
+    long now = System.currentTimeMillis() / 1000L;
+    // Lock mask=0b0011 via handleLuckyOp -> P12WaveRouter 0xCD42 sees the exact same lock mask
+    var lockRes = ContractAndLuckyService.handleLuckyOp(
+        db, 101L, ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, 0b0011, now);
+    check(lockRes.accepted() && Integer.valueOf(3).equals(lockRes.fields().get("AffixLockMask")),
+        "handleLuckyOp locks mask=3 in round 51");
+    Packet routerReroll = dispatchReply(db, alice, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
+    PacketReader rr = new PacketReader(routerReroll.body());
+    check(rr.u32() == 0L, "P12WaveRouter 0xCD42 succeeds on handleLuckyOp lock state");
+    rr.u32(); // Type
+    int[][] board = readAffixBoardMap(rr, TAG_BOARD_DATA);
+    check(board.length == 4 && board[0][2] == 1 && board[1][2] == 1 && board[2][2] == 0 && board[3][2] == 0,
+        "P12WaveRouter 0xCD42 shares exact affix_lock_mask=0b0011 with handleLuckyOp");
   }
 }

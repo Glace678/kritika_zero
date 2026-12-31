@@ -161,9 +161,14 @@ public final class StageSettlementDao {
     if (this.random.nextDouble() * 100.0 >= dropProb) {
       return;
     }
-    List<QuestRulesDao.Value> dropInfos = category.child("DropInfos").children();
+    List<QuestRulesDao.Value> dropInfos =
+        MonsterCategoryDrops.filterMatchingDropInfos(
+            category.child("DropInfos").children(), stageId, stageLevel);
     double goldProb = Math.max(0.0,
         MonsterCategoryDrops.parseLooseNumber(category.child("Gold").value("Probability"), 0.0));
+    if (dropInfos.isEmpty() && goldProb <= 0.0) {
+      return;
+    }
     List<Double> weights = new ArrayList<>();
     weights.add(goldProb);
     for (QuestRulesDao.Value info : dropInfos) {

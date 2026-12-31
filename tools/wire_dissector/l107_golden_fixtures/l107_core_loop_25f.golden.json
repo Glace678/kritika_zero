@@ -1,0 +1,203 @@
+{
+  "schema": "l107-golden-manifest-v1",
+  "fixture": "l107_core_loop_25f.jsonl",
+  "s2c_count": 18,
+  "session_sha256": "8b0979c3cc1e0d1ffb4f506da5f50dd3d2074a93c8575161e6cde5129a64ac8f",
+  "frames": [
+    {
+      "s2c_index": 1,
+      "frame_index": 1,
+      "role": "worldstatus",
+      "opcode": "0xFF6D",
+      "opcode_name": "Apple::Protocol::FromServer::SessionSystem::WorldInfo",
+      "body_len": 46,
+      "mask_ranges": [],
+      "sha256": "bf89e9e494173c7b2ff902cea527eac039a6371d2df32ff66e54c8b1250071e4"
+    },
+    {
+      "s2c_index": 2,
+      "frame_index": 2,
+      "role": "gateway",
+      "opcode": "0x945D",
+      "opcode_name": "Apple::Protocol::FromServer::SessionSystem::WhoAreYou",
+      "body_len": 24,
+      "mask_ranges": [
+        [
+          14,
+          22
+        ]
+      ],
+      "sha256": "5985f4c037014ccf62c718d841a90822838511027e35338619536b1eb8d6b836"
+    },
+    {
+      "s2c_index": 3,
+      "frame_index": 4,
+      "role": "gateway",
+      "opcode": "0x57B6",
+      "opcode_name": "Apple::Protocol::FromServer::SessionSystem::LogOn",
+      "body_len": 48,
+      "mask_ranges": [],
+      "sha256": "597e6200db763086973b28fe0d9f73dd1a2ad9aa3ad3df31b987e3236f4ab41b"
+    },
+    {
+      "s2c_index": 4,
+      "frame_index": 6,
+      "role": "gateway",
+      "opcode": "0x7E0B",
+      "opcode_name": "Apple::Protocol::FromServer::SessionSystem::ChannelList",
+      "body_len": 48,
+      "mask_ranges": [],
+      "sha256": "9220c1a0d95c15f8ea0619f09c8a9917bc96ac3c7aaafcc9db03068730f73f7a"
+    },
+    {
+      "s2c_index": 5,
+      "frame_index": 8,
+      "role": "gateway",
+      "opcode": "0x706C",
+      "opcode_name": "Apple::Protocol::FromServer::SessionSystem::AllowSwitchChannel",
+      "body_len": 124,
+      "mask_ranges": [
+        [
+          68,
+          -1
+        ]
+      ],
+      "sha256": "d5786f86158474588970cebda9cda3824d3ed7e436d8850e0ab4b11cd42a7a6e"
+    },
+    {
+      "s2c_index": 6,
+      "frame_index": 9,
+      "role": "game",
+      "opcode": "0x945D",
+      "opcode_name": "Apple::Protocol::FromServer::SessionSystem::WhoAreYou",
+      "body_len": 24,
+      "mask_ranges": [
+        [
+          14,
+          22
+        ]
+      ],
+      "sha256": "81684d19287ad98dbb5c9d3fa8b60dfbcc57bf7d75aec26ffdeda910c26f2fa3"
+    },
+    {
+      "s2c_index": 7,
+      "frame_index": 11,
+      "role": "game",
+      "opcode": "0xBF8A",
+      "opcode_name": "Apple::Protocol::FromServer::SessionSystem::SwitchChannel",
+      "body_len": 32,
+      "mask_ranges": [],
+      "sha256": "e5864d3df4ab8b879a04fa1475db2683b418192714c2d944ce8bb1c69d77d7b8"
+    },
+    {
+      "s2c_index": 8,
+      "frame_index": 13,
+      "role": "game",
+      "opcode": "0xEF98",
+      "opcode_name": "Apple::Protocol::FromServer::SessionSystem::RequestSecondPasswordState",
+      "body_len": 2,
+      "mask_ranges": [],
+      "sha256": "c81f8653a4aeec31384acf724900d1f29f326087e9b3773a6e0638deca7ad8dd"
+    },
+    {
+      "s2c_index": 9,
+      "frame_index": 15,
+      "role": "game",
+      "opcode": "0xB775",
+      "opcode_name": "Apple::Protocol::FromServer::CashShopSystem::DirectPurchaseProductInfoListResult",
+      "body_len": 4,
+      "mask_ranges": [],
+      "sha256": "7ebc4545c5e3599b9865f872286aba16105ef198558f13e88ae305da489306e8"
+    },
+    {
+      "s2c_index": 10,
+      "frame_index": 17,
+      "role": "game",
+      "opcode": "0x906E",
+      "opcode_name": "0x906E",
+      "body_len": 44,
+      "mask_ranges": [],
+      "sha256": "fb8656aecdaeb98bea17924a10ee580b876c26c11df13b54f84980d62a89d7a8"
+    },
+    {
+      "s2c_index": 11,
+      "frame_index": 18,
+      "role": "game",
+      "opcode": "0xF512",
+      "opcode_name": "Apple::Protocol::FromServer::PlantSystem::SyncPlantInfos",
+      "body_len": 8,
+      "mask_ranges": [],
+      "sha256": "081baa4cab9c601d9a28ee623424d191e0108269709da68672f21765e6210525"
+    },
+    {
+      "s2c_index": 12,
+      "frame_index": 20,
+      "role": "game",
+      "opcode": "0x3B88",
+      "opcode_name": "0x3B88",
+      "body_len": 28,
+      "mask_ranges": [],
+      "sha256": "d4444bb02fde8763c66fde1335b11f3168b0a631e7de217fb1dfdb91624cf1bd"
+    },
+    {
+      "s2c_index": 13,
+      "frame_index": 21,
+      "role": "game",
+      "opcode": "0xDD48",
+      "opcode_name": "0xDD48",
+      "body_len": 12,
+      "mask_ranges": [],
+      "sha256": "bcb8d3c5a8b7f9b18d05841539ba4ca5ab66ff248ac3351cc62fe1ace85a5cea"
+    },
+    {
+      "s2c_index": 14,
+      "frame_index": 23,
+      "role": "game",
+      "opcode": "0xA425",
+      "opcode_name": "0xA425",
+      "body_len": 32,
+      "mask_ranges": [],
+      "sha256": "1db770fd7d61acc43afb31f70bb921b15c175a0c36cac592aef44805abadadf3"
+    },
+    {
+      "s2c_index": 15,
+      "frame_index": 25,
+      "role": "game",
+      "opcode": "0x1DD9",
+      "opcode_name": "0x1DD9",
+      "body_len": 54,
+      "mask_ranges": [],
+      "sha256": "6956ae4749b2547b20cabc1b7060beff6249c518657d567b5df115bbe13ec97c"
+    },
+    {
+      "s2c_index": 16,
+      "frame_index": 27,
+      "role": "game",
+      "opcode": "0xDE1C",
+      "opcode_name": "Apple::Protocol::FromServer::QuestSystem::AcceptQuestResult",
+      "body_len": 39,
+      "mask_ranges": [],
+      "sha256": "303ba85d70a979909bcff5271f869356638824843915c020df6a3421e3f24609"
+    },
+    {
+      "s2c_index": 17,
+      "frame_index": 29,
+      "role": "game",
+      "opcode": "0x4297",
+      "opcode_name": "Apple::Protocol::FromServer::StageSystem::StartStage",
+      "body_len": 50,
+      "mask_ranges": [],
+      "sha256": "44f64f308b6ef37cf449232478c6f143da9b9c89fb687fff767c74b2257ccac4"
+    },
+    {
+      "s2c_index": 18,
+      "frame_index": 30,
+      "role": "game",
+      "opcode": "0xF704",
+      "opcode_name": "Apple::Protocol::FromServer::ActorSystem::CreatePopInfoNpc",
+      "body_len": 36,
+      "mask_ranges": [],
+      "sha256": "3369697eb170d7b0d2ac7fd24a8ae0efd5c9d4e72fed536628b5a4aa4e00482a"
+    }
+  ]
+}

@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,6 +21,7 @@ import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -81,13 +83,17 @@ public final class P12CombatReports {
           OP_DETACH_BY_CAT, OP_REMOVE_FLOOR, OP_ADD_FLOOR, OP_CHANGE_FLOOR, OP_DEADLY_GAUGE,
           OP_DAMAGE, OP_HEAL, OP_CHANGE_HP_RESULTS, OP_CHANGE_MP_RESULTS);
   public static final String REBIRTH_REQUIRE_TOKEN_PROP = "jfzr.p12.rebirthRequireToken";
+  public static final String RANKING_DPS_WRITE_PROP = "jfzr.ranking.combatDpsWrite";
   private static final int DAMAGE_PREFIX_BYTES = 18;
   private static final int HEAL_PREFIX_BYTES = 13;
   private static final int MAX_GAUGE_STEP = 100;
   private static final int MAX_BATCH_ENTRIES = 256;
-  private static final float MAX_LOCAL_REBIRTH_RADIUS = 150.0F;
+  private static final double MAX_REBIRTH_HORIZONTAL_RADIUS = 500.0;
+  private static final double MAX_REBIRTH_VERTICAL_DELTA = 300.0;
   private static final float MAX_FLOOR_DURATION_SEC = 600.0F;
+  public static final int MAX_ACTIVE_FLOORS_PER_PLAYER = 8;
   private static final int ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS = 77;
+  private static final float MAX_LOCAL_REBIRTH_RADIUS = 150.0F;
   private static final ConcurrentHashMap<String, ActorReportState> STATES = new ConcurrentHashMap<>();
   private static volatile BuffTickScheduler defaultBuffScheduler = new BuffTickScheduler(null, null);
 
@@ -114,6 +120,7 @@ public final class P12CombatReports {
     public volatile boolean airActive;
     public volatile boolean airReserved;
     public volatile boolean stageFailed;
+    public volatile String activeDungeonRunId;
     public volatile boolean popupScoreActive = true;
     public volatile boolean popupSwitchOn;
     public volatile int sectorRenewals;
@@ -146,7 +153,15 @@ public final class P12CombatReports {
   }
 
   public static void authorizeRebirth(Session session) {
-    stateOf(session).rebirthAuthorized = true;
+    ActorReportState state = stateOf(session);
+    state.rebirthAuthorized = true;
+    state.dead = false;
+    float[] anchor = session != null ? session.scenePosition() : null;
+    if (CombatReportValues.isFiniteVec3(anchor)) {
+      state.deathPosition = anchor.clone();
+    } else if (state.deathPosition == null && CombatReportValues.isFiniteVec3(state.lastPosition)) {
+      state.deathPosition = state.lastPosition.clone();
+    }
   }
 
   public static void recordVerifiedPositionSync(Session session, float[] pos, long clientTs) {
@@ -164,6 +179,9 @@ public final class P12CombatReports {
   public static void clearState(Session session) {
     STATES.remove(sessionKey(session));
     FairPlayReportBridge.clear(session);
+    if (session != null && session.playerSerial() > 0) {
+      defaultBuffScheduler.removeActor(session.playerSerial());
+    }
   }
 
   public static boolean supports(int opcode) {
@@ -255,14 +273,17 @@ public final class P12CombatReports {
    *
    * <p><b>隔离警示：</b>底层委托 {@link P12ConditionalS2cCodec#encodeProjectileHit}（22 字节私服自定义
    * {@code HitInfoEntry}，非原版 109 字节 {@code Apple::Serializable::HitInfo}），<b>严禁直接向原版客户端发送</b>，
-   * 否则会导致客户端反序列化错位。
+   * 否则会导致客户端反序列化错位。生产热路径 {@code StageProjectileContact.java:L678-L686}
+   * 已默认阻断 22 字节下发，仅在显式开启 {@code -Djfzr.combat.allowLegacy22bProjectileHit=true}
+   * 时用于私服回环测试兼容。
    *
-   * <p><b>跨边界协作契约：</b>须由协议编解码组修改 {@code P12ConditionalS2cCodec.java}、
-   * {@code ConditionalEffectMessages.java}（并同步升级生产调用方
-   * {@code StageProjectileContact.java:L351}）至原版 109 字节 {@code Apple::Serializable::HitInfo}
-   * 线格式后，方可解除本方法隔离。
+   * <p><b>跨边界协作契约：</b>须由协议编解码组修改 {@code StageCombatWire.java:L21}、
+   * {@code P12ConditionalS2cCodec.java:L292} 与 {@code ConditionalEffectMessages.java:L61-L80}
+   * 实现原版 109 字节 {@code Apple::Serializable::HitInfo} 线格式后，再于
+   * {@code StageProjectileContact.java:L678-L686} 切换为 109 字节接口并移除 22 字节门控，
+   * 方可解除本方法隔离。
    *
-   * @deprecated 仅限 22 字节私服回环测试边界，严禁向原版客户端下发。
+   * @deprecated 仅限 22 字节私服回环测试边界，生产热路径已默认阻断，严禁向原版客户端下发。
    */
   @Deprecated
   public static Packet encodeProjectileHitPacket(P12ConditionalS2cCodec.ProjectileHitData data) {
@@ -342,7 +363,7 @@ public final class P12CombatReports {
     if (handleActionUplink(db, opcode, body, session, state)) {
       return true;
     }
-    if (handleStageUplink(db, opcode, session, state, buffs, nowMs)) {
+    if (handleStageUplink(db, opcode, body, session, state, buffs, nowMs)) {
       return true;
     }
     if (handleBuffUplink(opcode, body, session, state, buffs, nowMs)) {
@@ -378,31 +399,35 @@ public final class P12CombatReports {
   private static boolean handleStageUplink(
       Database db,
       int opcode,
+      byte[] body,
       Session session,
       ActorReportState state,
       BuffTickScheduler buffs,
       long nowMs) {
     switch (opcode) {
       case OP_LOCAL_DEAD -> {
-        if (session == null || !(session.combatPlayerHp() <= 0.0)) {
+        if (session == null || session.villageEntry() || !(session.combatPlayerHp() <= 0.0)) {
           return true;
         }
         state.dead = true;
         float[] currentPos = session.scenePosition();
-        if (currentPos != null && currentPos.length >= 3) {
+        if (CombatReportValues.isFiniteVec3(currentPos)) {
           state.deathPosition = currentPos.clone();
-        } else if (state.lastPosition != null && state.lastPosition.length >= 3) {
+        } else if (CombatReportValues.isFiniteVec3(state.lastPosition)) {
           state.deathPosition = state.lastPosition.clone();
         }
         if (session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
+          buffs.removeFloorsByOwner(session.playerSerial());
         }
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_RENEW_SECTOR -> {
         state.sectorRenewals++;
         state.activeProjectiles.clear();
-        clearOwnerFloors(session, buffs, nowMs);
+        if (session != null && session.playerSerial() > 0) {
+          buffs.removeFloorsByOwner(session.playerSerial());
+        }
         if (db != null) {
           StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
         }
@@ -410,12 +435,17 @@ public final class P12CombatReports {
       }
       case OP_STAGE_FAIL -> {
         state.stageFailed = true;
+        if (session != null && session.playerSerial() > 0) {
+          buffs.detachAll(session.playerSerial(), false, nowMs);
+          buffs.removeFloorsByOwner(session.playerSerial());
+        }
         if (db != null) {
           StageG12LifecycleBridge.onStageEnded(db, session);
         }
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_UPDATE_DPS -> state.dpsUpdates++;
+
       case OP_STOP_POPUP_SCORE -> state.popupScoreActive = false;
       case OP_SWITCH_POPUP -> state.popupSwitchOn = true;
       default -> {
@@ -423,6 +453,157 @@ public final class P12CombatReports {
       }
     }
     return true;
+  }
+
+  static void clearSessionBuffsAndFloors(Session session, long nowMs) {
+    if (session == null || session.playerSerial() <= 0) {
+      return;
+    }
+    BuffTickScheduler buffs = defaultBuffScheduler;
+    if (buffs == null) {
+      return;
+    }
+    buffs.removeActor(session.playerSerial());
+    clearOwnerFloors(session, buffs, nowMs);
+  }
+
+  private static boolean isOwnedBySession(Session session, int targetSerial) {
+    return session != null && session.playerSerial() > 0 && targetSerial == session.playerSerial();
+  }
+
+  private static boolean isInActiveDungeon(Session session) {
+    return session != null
+        && !session.villageEntry()
+        && session.dungeonRunId() != null
+        && !session.dungeonRunId().isBlank();
+  }
+
+  private static boolean isAuthoritativelyDead(Session session) {
+    return session != null && !session.villageEntry() && session.combatPlayerHp() == 0.0;
+  }
+
+  private static void syncDungeonRunState(Session session, ActorReportState state) {
+    String runId = session.dungeonRunId();
+    if (state.activeDungeonRunId != null && !state.activeDungeonRunId.equals(runId)) {
+      state.stageFailed = false;
+    }
+    state.activeDungeonRunId = runId;
+  }
+
+  private static void applyRenewSector(
+      Database db, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    if (!isInActiveDungeon(session)) {
+      return;
+    }
+    syncDungeonRunState(session, state);
+    if (isAuthoritativelyDead(session) || state.stageFailed) {
+      return;
+    }
+    state.sectorRenewals++;
+    state.activeProjectiles.clear();
+    clearOwnerFloors(session, buffs, nowMs);
+    if (db != null) {
+      StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
+    }
+    clearAwakeningAndSpecialAttack(db, session, nowMs);
+  }
+
+  private static void applyStageFail(
+      Database db, Session session, ActorReportState state, long nowMs) {
+    if (!isInActiveDungeon(session)) {
+      return;
+    }
+    syncDungeonRunState(session, state);
+    if (state.stageFailed) {
+      return;
+    }
+    state.stageFailed = true;
+    if (db != null) {
+      StageG12LifecycleBridge.onStageEnded(db, session);
+    }
+    clearAwakeningAndSpecialAttack(db, session, nowMs);
+  }
+
+  private static void recordDpsRankingFromUplink(
+      Database db, byte[] body, Session session, long nowMs) {
+    if (!Boolean.parseBoolean(System.getProperty(RANKING_DPS_WRITE_PROP, "true"))
+        || db == null
+        || session == null
+        || session.characterId() <= 0
+        || body == null
+        || body.length < 4) {
+      return;
+    }
+    long[] parsed = parseDpsPayload(body);
+    long dps = parsed[0];
+    long clearTimeMs = parsed[1];
+    if (dps <= 0L) {
+      return;
+    }
+    String rawStage = session.currentStage() == null ? "" : session.currentStage().trim();
+    boolean overcome = session.dungeonDifficulty() >= 4;
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      if (isKirenosStage(rawStage)) {
+        RankingPersistenceService.recordDpsFromCombatReport(
+            dao, session, session.characterId(), RankingPersistenceService.STAGE_GROUP_KIRENOS,
+            dps, clearTimeMs, overcome, nowMs,
+            RankingPersistenceService.DEFAULT_COMBAT_REPORT_THROTTLE_MS);
+        return;
+      }
+      RankingPersistenceService.recordDpsFromCombatReport(
+          dao, session, session.characterId(), RankingPersistenceService.STAGE_GROUP_GLOBAL,
+          dps, clearTimeMs, overcome, nowMs,
+          RankingPersistenceService.DEFAULT_COMBAT_REPORT_THROTTLE_MS);
+      if (isSingleStageRankingTarget(rawStage)) {
+        RankingPersistenceService.recordDpsFromCombatReport(
+            dao, session, session.characterId(), rawStage, dps, clearTimeMs, overcome, nowMs,
+            RankingPersistenceService.DEFAULT_COMBAT_REPORT_THROTTLE_MS);
+      }
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[combat] OP_UPDATE_DPS ranking write failed char={}: {}",
+          session.characterId(),
+          failure.getMessage());
+    }
+  }
+
+  private static long[] parseDpsPayload(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    if (body.length >= 12) {
+      long totalDamage = reader.u64();
+      float seconds = Float.intBitsToFloat((int) reader.u32());
+      if (Float.isFinite(seconds) && seconds > 0.0F) {
+        long dps = Math.round(totalDamage / (double) seconds);
+        long clearTimeMs = Math.max(1L, Math.round(seconds * 1000.0));
+        return new long[] {dps, clearTimeMs};
+      }
+      return new long[] {totalDamage, 0L};
+    }
+    if (body.length >= 8) {
+      return new long[] {reader.u64(), 0L};
+    }
+    return new long[] {reader.u32(), 0L};
+  }
+
+  private static boolean isKirenosStage(String stageId) {
+    if (stageId == null || stageId.isEmpty()) {
+      return false;
+    }
+    String upper = stageId.toUpperCase(Locale.ROOT);
+    return upper.contains("KIRENOS") || upper.contains("KNIGHT");
+  }
+
+  private static boolean isSingleStageRankingTarget(String stageId) {
+    if (stageId == null || stageId.isEmpty()) {
+      return false;
+    }
+    String upper = stageId.toUpperCase(Locale.ROOT);
+    return !upper.equals(RankingPersistenceService.STAGE_GROUP_GLOBAL)
+        && !upper.equals(RankingPersistenceService.STAGE_GROUP_KIRENOS)
+        && !upper.contains("VILLAGE")
+        && !upper.contains("TOWN");
+
   }
 
   private static void clearOwnerFloors(Session session, BuffTickScheduler buffs, long nowMs) {
@@ -437,8 +618,14 @@ public final class P12CombatReports {
     }
   }
 
-  private static boolean isOwnedBySession(Session session, int targetSerial) {
-    return session != null && session.playerSerial() > 0 && targetSerial == session.playerSerial();
+  private static boolean isBuffUplink(int opcode) {
+    return opcode == OP_DETACH_ALL
+        || opcode == OP_DETACH_BY_ID
+        || opcode == OP_DETACH
+        || opcode == OP_DETACH_BY_CAT
+        || opcode == OP_REMOVE_FLOOR
+        || opcode == OP_ADD_FLOOR
+        || opcode == OP_CHANGE_FLOOR;
   }
 
   private static boolean handleBuffUplink(
@@ -448,6 +635,13 @@ public final class P12CombatReports {
       ActorReportState state,
       BuffTickScheduler buffs,
       long nowMs) {
+    if (!isBuffUplink(opcode)) {
+      return false;
+    }
+    if (session == null || session.playerSerial() <= 0) {
+      warnOwnershipMismatch(opcode, 0, -1);
+      return true;
+    }
     PacketReader reader = new PacketReader(body);
     switch (opcode) {
       case OP_DETACH_ALL -> applyDetachAll(reader, session, state, buffs, nowMs);
@@ -464,6 +658,11 @@ public final class P12CombatReports {
     return true;
   }
 
+  private static void warnOwnershipMismatch(int opcode, int expected, int got) {
+    log.warn("[combat] Rejected buff/floor uplink 0x{}: expected owner={} got={}",
+        Integer.toHexString(opcode), expected, got);
+  }
+
   private static void applyDetachAll(
       PacketReader reader,
       Session session,
@@ -477,6 +676,8 @@ public final class P12CombatReports {
     boolean detachGlobal = reader.u8() != 0;
     if (isOwnedBySession(session, targetSerial)) {
       state.buffDetachCount += buffs.detachAll(targetSerial, detachGlobal, nowMs);
+    } else {
+      warnOwnershipMismatch(OP_DETACH_ALL, session.playerSerial(), targetSerial);
     }
   }
 
@@ -491,6 +692,7 @@ public final class P12CombatReports {
     }
     int targetSerial = (int) reader.u32();
     if (!isOwnedBySession(session, targetSerial)) {
+      warnOwnershipMismatch(OP_DETACH_BY_ID, session.playerSerial(), targetSerial);
       return;
     }
     String buffId = CombatReportValues.readWstrStrict(reader);
@@ -502,40 +704,35 @@ public final class P12CombatReports {
   }
 
   private static void applyDetachBySerial(
-      PacketReader reader,
-      Session session,
-      ActorReportState state,
-      BuffTickScheduler buffs,
-      long nowMs) {
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
     if (reader.remaining() < 8) {
       return;
     }
     int targetSerial = (int) reader.u32();
     int buffSerial = (int) reader.u32();
-    if (isOwnedBySession(session, targetSerial)
-        && buffs.detachBySerial(targetSerial, buffSerial, nowMs)) {
+    if (!isOwnedBySession(session, targetSerial)) {
+      warnOwnershipMismatch(OP_DETACH, session.playerSerial(), targetSerial);
+      return;
+    }
+    if (buffs.detachBySerial(targetSerial, buffSerial, nowMs)) {
       state.buffDetachCount++;
     }
   }
 
   private static void applyDetachByCategory(
-      PacketReader reader,
-      Session session,
-      ActorReportState state,
-      BuffTickScheduler buffs,
-      long nowMs) {
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
     if (reader.remaining() < 6) {
       return;
     }
     int targetSerial = (int) reader.u32();
     if (!isOwnedBySession(session, targetSerial)) {
+      warnOwnershipMismatch(OP_DETACH_BY_CAT, session.playerSerial(), targetSerial);
       return;
     }
     String category = CombatReportValues.readWstrStrict(reader);
-    if (category == null) {
-      return;
+    if (category != null) {
+      state.buffDetachCount += buffs.detachByCategory(targetSerial, category, nowMs);
     }
-    state.buffDetachCount += buffs.detachByCategory(targetSerial, category, nowMs);
   }
 
   private static void applyRemoveFloor(
@@ -548,6 +745,8 @@ public final class P12CombatReports {
     int serial = (int) reader.u32();
     if (isOwnedBySession(session, creator) && buffs.removeFloor(creator, serial)) {
       state.floorOpCount++;
+    } else if (!isOwnedBySession(session, creator)) {
+      warnOwnershipMismatch(OP_REMOVE_FLOOR, session.playerSerial(), creator);
     }
   }
 
@@ -560,24 +759,19 @@ public final class P12CombatReports {
     int creator = (int) reader.u32();
     int serial = (int) reader.u32();
     if (!isOwnedBySession(session, creator)) {
+      warnOwnershipMismatch(OP_CHANGE_FLOOR, session.playerSerial(), creator);
       return;
     }
     float[] pos = readVec3(reader);
     float[] dir = readVec3(reader);
-    if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)) {
-      return;
-    }
-    if (buffs.updateFloor(creator, serial, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2])) {
+    if (CombatReportValues.isFiniteVec3(pos) && CombatReportValues.isFiniteVec3(dir)
+        && buffs.updateFloor(creator, serial, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2])) {
       state.floorOpCount++;
     }
   }
 
   private static void applyAddFloor(
-      PacketReader reader,
-      Session session,
-      ActorReportState state,
-      BuffTickScheduler buffs,
-      long nowMs) {
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
     if (reader.remaining() < 18) {
       return;
     }
@@ -585,6 +779,7 @@ public final class P12CombatReports {
     int creator = (int) reader.u32();
     int serial = (int) reader.u32();
     if (!isOwnedBySession(session, creator)) {
+      warnOwnershipMismatch(OP_ADD_FLOOR, session.playerSerial(), creator);
       return;
     }
     reader.u32();
@@ -596,10 +791,6 @@ public final class P12CombatReports {
     reader.u32();
     long floorPointCount = reader.u32();
     if (floorPointCount != 0L) {
-      log.warn(
-          "[combat] Rejected OP_ADD_FLOOR with unsupported non-empty FloorPoints count={} for creator={}",
-          floorPointCount,
-          creator);
       return;
     }
     reader.bytes(24);
@@ -607,29 +798,26 @@ public final class P12CombatReports {
     float[] dir = readVec3(reader);
     reader.bytes(13);
     float dur = CombatReportValues.readFiniteF32(reader);
-    if (!CombatReportValues.isFiniteVec3(pos)
-        || !CombatReportValues.isFiniteVec3(dir)
-        || !Float.isFinite(dur)
-        || dur <= 0.0F) {
+    if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)
+        || !Float.isFinite(dur) || dur <= 0.0F) {
       return;
     }
     float clampedDur = Math.min(dur, MAX_FLOOR_DURATION_SEC);
     long durMs = Math.max(1L, Math.round(clampedDur * 1000.0D));
     long endMs = nowMs > Long.MAX_VALUE - durMs ? Long.MAX_VALUE - 1L : nowMs + durMs;
-    buffs.addFloor(
-        new BuffTickScheduler.FloorEffect(
-            creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true));
-    state.floorOpCount++;
+    if (buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
+        creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true))) {
+      state.floorOpCount++;
+    }
   }
 
-  private static float[] readVec3(PacketReader reader) {
+  static float[] readVec3(PacketReader reader) {
     return new float[] {
       CombatReportValues.readF32(reader),
       CombatReportValues.readF32(reader),
       CombatReportValues.readF32(reader)
     };
   }
-
   private static boolean handleStatusAndGaugeUplink(
       Database db, int opcode, byte[] body, Session session, ActorReportState state,
       BiConsumer<Integer, byte[]> emitter) {
@@ -737,18 +925,14 @@ public final class P12CombatReports {
       return;
     }
     PacketReader r = new PacketReader(body);
-    int serial = (int) r.u32();
+    int actorSerial = (int) r.u32();
     float[] pos = readVec3(r);
     float[] dir = readVec3(r);
-    if (session != null && session.playerSerial() > 0 && serial != session.playerSerial()) {
-      FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
-      return;
-    }
     if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)) {
       FairPlayReportBridge.recordGeometryViolation(db, session);
       return;
     }
-    if (!canAcceptRebirthPose(session, state, pos)) {
+    if (!state.rebirthAuthorized) {
       FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
       return;
     }
@@ -756,37 +940,39 @@ public final class P12CombatReports {
       FairPlayReportBridge.recordGeometryViolation(db, session);
       return;
     }
+    if (session == null || session.playerSerial() <= 0 || actorSerial != session.playerSerial()) {
+      FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
+      return;
+    }
+    float[] anchor = resolveRebirthAnchor(session, state);
+    if (anchor == null || !isWithinRebirthRadius(anchor, pos)) {
+      FairPlayReportBridge.recordUnauthorizedRebirth(db, session, pos);
+      return;
+    }
     state.lastPosition = pos;
     state.lastDirection = dir;
     state.dead = false;
     state.rebirthAuthorized = false;
     state.deathPosition = null;
-    if (session != null) {
-      session.scenePosition(pos);
-      session.sceneDirection(dir);
-      FairPlayReportBridge.recordWarp(session, pos);
-    }
+    session.scenePosition(pos);
+    session.sceneDirection(dir);
+    FairPlayReportBridge.recordWarp(session, pos);
   }
 
-  private static boolean canAcceptRebirthPose(
-      Session session, ActorReportState state, float[] pos) {
-    if (state.rebirthAuthorized) {
-      return true;
+  private static float[] resolveRebirthAnchor(Session session, ActorReportState state) {
+    if (CombatReportValues.isFiniteVec3(state.deathPosition)) {
+      return state.deathPosition;
     }
-    if (Boolean.getBoolean(REBIRTH_REQUIRE_TOKEN_PROP)) {
-      return false;
-    }
-    if (!state.dead || session == null || !(session.combatPlayerHp() <= 0.0)) {
-      return false;
-    }
-    float[] deathPos = state.deathPosition;
-    if (!CombatReportValues.isFiniteVec3(deathPos)) {
-      return false;
-    }
-    double dx = (double) pos[0] - deathPos[0];
-    double dy = (double) pos[1] - deathPos[1];
-    double dz = (double) pos[2] - deathPos[2];
-    return Math.hypot(dx, Math.hypot(dy, dz)) <= MAX_LOCAL_REBIRTH_RADIUS;
+    float[] scenePos = session.scenePosition();
+    return CombatReportValues.isFiniteVec3(scenePos) ? scenePos : null;
+  }
+
+  private static boolean isWithinRebirthRadius(float[] anchor, float[] target) {
+    double dx = (double) target[0] - anchor[0];
+    double dy = Math.abs((double) target[1] - anchor[1]);
+    double dz = (double) target[2] - anchor[2];
+    return Math.hypot(dx, dz) <= MAX_REBIRTH_HORIZONTAL_RADIUS
+        && dy <= MAX_REBIRTH_VERTICAL_DELTA;
   }
 
   private static void applyPositionSync(
@@ -795,12 +981,19 @@ public final class P12CombatReports {
       return;
     }
     PacketReader r = new PacketReader(body);
-    r.u32();
+    int serial = (int) r.u32();
+    if (session != null && session.playerSerial() > 0 && serial != session.playerSerial()) {
+      return;
+    }
     float[] pos = new float[] {
         CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
     long clientTs = r.u32();
+    if (!CombatReportValues.isFiniteVec3(pos) || !FairPlayReportBridge.isWithinBounds(pos)) {
+      FairPlayReportBridge.recordGeometryViolation(db, session);
+      return;
+    }
     Signal signal = FairPlayReportBridge.checkPosition(db, session, pos, clientTs);
-    if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
+    if (!signal.allowedEvent()) {
       return;
     }
     state.lastPosition = pos;
@@ -845,17 +1038,25 @@ public final class P12CombatReports {
     }
     boolean enforce = FairPlayReportBridge.enforceReportsEnabled();
     long totalPlayerDelta = 0L;
+    long totalPlayerPositiveDelta = 0L;
     boolean hasPlayerEntry = false;
+    int playerSerial = session.playerSerial();
     for (int i = 0; i < count; i++) {
       int serial = (int) r.u32();
       int deltaMp = (int) r.u32();
-      Signal signal = FairPlayReportBridge.checkMpDelta(db, session, serial, deltaMp);
+      if (serial == playerSerial) {
+        totalPlayerDelta += deltaMp;
+        if (deltaMp > 0) {
+          totalPlayerPositiveDelta += deltaMp;
+        }
+        hasPlayerEntry = true;
+      }
+    }
+    if (totalPlayerPositiveDelta > 0L) {
+      int checkedDelta = (int) Math.min(Integer.MAX_VALUE, totalPlayerPositiveDelta);
+      Signal signal = FairPlayReportBridge.checkMpDelta(db, session, playerSerial, checkedDelta);
       if (!signal.allowedEvent() && enforce) {
         return;
-      }
-      if (serial == session.playerSerial()) {
-        totalPlayerDelta += deltaMp;
-        hasPlayerEntry = true;
       }
     }
     double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -13,8 +15,38 @@ namespace {
 constexpr int binsPerAxis = 16;
 constexpr int targetLeafSize = 4;
 
+bool isFiniteVec(const Vec& vec) {
+    return std::isfinite(vec.x) && std::isfinite(vec.y) && std::isfinite(vec.z);
+}
+
+void validateBounds(const Bounds& bounds) {
+    if (!isFiniteVec(bounds.min) || !isFiniteVec(bounds.max)) {
+        throw std::invalid_argument("non-finite bounds");
+    }
+    if (bounds.min.x > bounds.max.x || bounds.min.y > bounds.max.y || bounds.min.z > bounds.max.z) {
+        throw std::invalid_argument("inverted bounds");
+    }
+}
+
+void validateSweep(const Sweep& sweep) {
+    if (!isFiniteVec(sweep.origin) || !isFiniteVec(sweep.velocity)
+            || !isFiniteVec(sweep.halfExtent) || !std::isfinite(sweep.duration)) {
+        throw std::invalid_argument("non-finite sweep");
+    }
+    if (sweep.duration < 0 || sweep.halfExtent.x < 0 || sweep.halfExtent.y < 0 || sweep.halfExtent.z < 0) {
+        throw std::invalid_argument("negative sweep parameter");
+    }
+}
+
 int binIndex(double centroid, double min, double span) {
-    return std::min(binsPerAxis - 1, static_cast<int>(((centroid - min) / span) * binsPerAxis));
+    const double scaled = ((centroid - min) / span) * binsPerAxis;
+    if (!std::isfinite(scaled) || scaled <= 0.0) {
+        return 0;
+    }
+    if (scaled >= static_cast<double>(binsPerAxis - 1)) {
+        return binsPerAxis - 1;
+    }
+    return std::clamp(static_cast<int>(scaled), 0, binsPerAxis - 1);
 }
 
 struct Bin {
@@ -107,7 +139,12 @@ double Bounds::entryTime(const Sweep& sweep, double limit) const {
 }
 
 SahBvh::SahBvh(const std::vector<Bounds>& bounds) {
+    if (bounds.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("bounds size exceeds int limit");
+    }
+    primitives_.reserve(bounds.size());
     for (const Bounds& item : bounds) {
+        validateBounds(item);
         int id = static_cast<int>(primitives_.size());
         primitives_.push_back({id, item});
     }
@@ -228,6 +265,7 @@ SahBvh::Workspace SahBvh::workspace() const {
 }
 
 Hit SahBvh::nearest(const Sweep& sweep, Workspace& workspace) const {
+    validateSweep(sweep);
     Hit hit{-1, sweep.duration, 0, 0};
     workspace.clear();
     if (nodes_.empty()) {
@@ -265,6 +303,7 @@ Hit SahBvh::nearest(const Sweep& sweep, Workspace& workspace) const {
 }
 
 Hit SahBvh::nearestLinear(const Sweep& sweep) const {
+    validateSweep(sweep);
     Hit hit{-1, sweep.duration, 0, 0};
     scan(0, static_cast<int>(primitives_.size()), sweep, hit);
     return hit;

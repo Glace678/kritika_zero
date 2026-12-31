@@ -7,10 +7,13 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.ContractAndLuckyService.ActionResult;
@@ -25,6 +28,9 @@ import static org.jfzr.feature.ContractAndLuckyService.exec;
 final class ContractStore {
   private static final String CONTRACT_KIND_CLAUSE = "UPPER(kind) <> 'ITEM_PERIOD'";
   private static final String ITEM_PERIOD_KIND_CLAUSE = "UPPER(kind) IN ('ITEM_PERIOD', 'EVENT')";
+  private static final String NOBLE_MEMBERSHIP_CONTRACT_ID = "contract_noble_membership";
+  private static final DateTimeFormatter VIP_EXPIRE_FMT =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
   private record StoredContract(String status, String kind, long expiresAt) {}
 
@@ -153,6 +159,60 @@ final class ContractStore {
       String sql = "UPDATE p12_cashshop_quota SET expires_at = MIN(expires_at, ?), updated_at = ?"
           + " WHERE character_id = ? AND quota_key = ?";
       exec(conn, sql, nowMs, nowMs, characterId, contractId);
+    }
+    if (NOBLE_MEMBERSHIP_CONTRACT_ID.equals(contractId)) {
+      syncAccountVipMembershipAfterRevokeInTx(conn, characterId, nowEpoch);
+    }
+  }
+
+  private static void syncAccountVipMembershipAfterRevokeInTx(
+      Connection conn, long characterId, long nowEpoch) throws SQLException {
+    if (!TradeModels.tableExists(conn, "game_character")
+        || !TradeModels.tableExists(conn, "account_vip")) {
+      return;
+    }
+    if (!P12EntitlementCatalogGuard.loadColumns(conn, "account_vip").contains("membership_expire")) {
+      return;
+    }
+    long accountId = queryAccountIdForCharacter(conn, characterId);
+    if (accountId <= 0L) {
+      return;
+    }
+    long maxRemainingSec = queryMaxActiveNobleMembershipExpireSec(conn, accountId, nowEpoch);
+    String nextExpire = maxRemainingSec > 0L
+        ? Instant.ofEpochSecond(maxRemainingSec)
+            .atZone(DailyGrants.ZONE)
+            .toLocalDateTime()
+            .format(VIP_EXPIRE_FMT)
+        : "";
+    exec(conn, "UPDATE account_vip SET membership_expire = ? WHERE account_id = ?", nextExpire, accountId);
+  }
+
+  private static long queryAccountIdForCharacter(Connection conn, long characterId) throws SQLException {
+    String sql = "SELECT account_id FROM game_character WHERE id = ? LIMIT 1";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long queryMaxActiveNobleMembershipExpireSec(
+      Connection conn, long accountId, long nowEpoch) throws SQLException {
+    Set<String> charCols = P12EntitlementCatalogGuard.loadColumns(conn, "game_character");
+    String deleteClause = charCols.contains("delete_at") ? " AND gc.delete_at IS NULL" : "";
+    String sql = "SELECT MAX(c.expires_at) FROM e2_contracts c"
+        + " JOIN game_character gc ON gc.id = c.character_id"
+        + " WHERE gc.account_id = ? AND c.contract_id = ? AND c.status = 'ACTIVE' AND c.expires_at > ?"
+        + deleteClause;
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, accountId);
+      query.setString(2, NOBLE_MEMBERSHIP_CONTRACT_ID);
+      query.setLong(3, nowEpoch);
+      try (var rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
     }
   }
 

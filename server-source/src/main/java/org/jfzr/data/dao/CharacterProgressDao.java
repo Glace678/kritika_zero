@@ -126,11 +126,13 @@ public final class CharacterProgressDao {
   }
 
   public void upsert(long upsertId, String upsertKey, String inputUpsertKey, boolean enabled) {
+    int tutorialDone = enabled ? 1 : 0;
     try (Connection connection = this.db.open();
         PreparedStatement insertCharacterProgress =
             connection.prepareStatement(
                 "INSERT INTO character_progress(character_id, current_village, tutorial_stage,"
-                    + " tutorial_done) VALUES(?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET"
+                    + " tutorial_done, tutorial_end_at) VALUES(?,?,?,?,CASE WHEN ?=1 THEN"
+                    + " datetime('now') ELSE NULL END) ON CONFLICT(character_id) DO UPDATE SET"
                     + " current_village=excluded.current_village,"
                     + " tutorial_stage=excluded.tutorial_stage, tutorial_end_at = CASE WHEN"
                     + " excluded.tutorial_done=1 THEN COALESCE(character_progress.tutorial_end_at,"
@@ -139,7 +141,8 @@ public final class CharacterProgressDao {
       insertCharacterProgress.setLong(1, upsertId);
       insertCharacterProgress.setString(2, upsertKey);
       insertCharacterProgress.setString(3, inputUpsertKey);
-      insertCharacterProgress.setInt(4, enabled ? 1 : 0);
+      insertCharacterProgress.setInt(4, tutorialDone);
+      insertCharacterProgress.setInt(5, tutorialDone);
       insertCharacterProgress.executeUpdate();
     } catch (Exception failure) {
       throw new IllegalStateException("\u5199\u8fdb\u5ea6\u5931\u8d25: " + upsertId, failure);

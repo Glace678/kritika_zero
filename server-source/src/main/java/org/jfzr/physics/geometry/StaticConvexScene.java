@@ -18,6 +18,7 @@ import org.jfzr.physics.geometry.Convex.Motion;
  * not in exact arithmetic. Do not treat a POTENTIAL_CONTACT as a measured overlap.
  */
 public final class StaticConvexScene {
+    private static final double NARROW_PHASE_SAFE_MAGNITUDE = 1e150;
     private static final Vec3 Y = new Vec3(0, 1, 0);
     private static final Vec3 Z = new Vec3(0, 0, 1);
 
@@ -52,12 +53,50 @@ public final class StaticConvexScene {
                 || !Double.isFinite(clearance) || !Double.isFinite(distanceTolerance)) {
             throw new IllegalArgumentException("invalid clearance");
         }
+        if (!Double.isFinite(duration) || duration < 0) {
+            throw new IllegalArgumentException("invalid duration");
+        }
         double expansion = Math.nextUp(mover.shape().radius() + clearance);
+        NarrowSearch search = new NarrowSearch(mover, duration, clearance, distanceTolerance);
+        if (!Double.isFinite(expansion)) {
+            for (int id = 0; id < colliders.size(); id++) {
+                search.test(id);
+            }
+            return search.best;
+        }
         Vec3 extent = new Vec3(expansion, expansion, expansion);
         Sweep sweep = new Sweep(mover.origin(), mover.velocity(), extent, duration);
-        NarrowSearch search = new NarrowSearch(mover, duration, clearance, distanceTolerance);
         broadPhase.visitCandidates(sweep, workspace, search::test);
         return search.best;
+    }
+
+    private static boolean narrowPhaseMayOverflow(Motion mover, Motion collider, double duration) {
+        double moverRadius = mover.shape().radius();
+        double colliderRadius = collider.shape().radius();
+        double combinedRadius = moverRadius + colliderRadius;
+        if (!Double.isFinite(combinedRadius)
+                || combinedRadius > NARROW_PHASE_SAFE_MAGNITUDE
+                || !Double.isFinite(Math.abs(mover.angularSpeed()) * moverRadius)) {
+            return true;
+        }
+        return axisMayOverflow(mover.origin().x(), collider.origin().x(),
+                mover.velocity().x(), duration, combinedRadius)
+                || axisMayOverflow(mover.origin().y(), collider.origin().y(),
+                mover.velocity().y(), duration, combinedRadius)
+                || axisMayOverflow(mover.origin().z(), collider.origin().z(),
+                mover.velocity().z(), duration, combinedRadius);
+    }
+
+    private static boolean axisMayOverflow(double moverOrigin, double colliderOrigin,
+                                           double velocity, double duration, double combinedRadius) {
+        double originGap = moverOrigin - colliderOrigin;
+        double travel = velocity * duration;
+        double startExtent = Math.abs(originGap) + combinedRadius;
+        double endExtent = Math.abs(originGap + travel) + combinedRadius;
+        return !Double.isFinite(originGap)
+                || !Double.isFinite(travel)
+                || !(startExtent <= NARROW_PHASE_SAFE_MAGNITUDE)
+                || !(endExtent <= NARROW_PHASE_SAFE_MAGNITUDE);
     }
 
     private static Bounds3 boundsOf(Motion motion) {
@@ -85,8 +124,12 @@ public final class StaticConvexScene {
         }
 
         void test(int id) {
-            Result pair = ConservativeAdvancement.firstContact(
-                    mover, colliders.get(id), duration, clearance, distanceTolerance);
+            Motion collider = colliders.get(id);
+            Result pair = narrowPhaseMayOverflow(mover, collider, duration)
+                    ? new Result(ConservativeAdvancement.State.POTENTIAL_CONTACT, 0,
+                            Double.POSITIVE_INFINITY, 0)
+                    : ConservativeAdvancement.firstContact(
+                            mover, collider, duration, clearance, distanceTolerance);
             if (!pair.mayContact()) {
                 return;
             }

@@ -27,6 +27,7 @@ public final class CashProductCodec {
   public static final int TAG_ITEM_INDEX = hash16("item_");
   public static final int TAG_APPLE_DATETIME = hash16("Apple::DateTime");
   public static final long SALE_PERIOD_NONE = 271389657600000000L;
+  public static final int MAX_PRODUCT_LIST_SIZE = 4096;
 
   private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(CashProductCodec.class);
   private static final DateTimeFormatter SALE_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss")
@@ -45,86 +46,159 @@ public final class CashProductCodec {
   }
 
   public static CashProductCodec.Element decode(byte[] payload, int decodeIndex, int[] numbers) {
+    if (payload == null) {
+      throw new IllegalArgumentException("CashProduct payload must not be null");
+    }
+    if (decodeIndex < 0 || decodeIndex > payload.length) {
+      throw new IllegalArgumentException("CashProduct decodeIndex out of range: " + decodeIndex);
+    }
+    if (numbers != null && numbers.length < 1) {
+      throw new IllegalArgumentException("CashProduct numbers output array length must be >= 1");
+    }
     CashProductCodec.Element element = new CashProductCodec.Element();
-    int number = decodeIndex + 2;
-    element.oidProduct = (long) i32r(payload, number) & 4294967295L;
-    number += 4;
-    number = str(payload, number, decodeKey -> element.productId = decodeKey);
-    number = str(payload, number, inputDecodeKey -> element.productName = inputDecodeKey);
-    element.count = i32r(payload, number);
-    number += 4;
-    element.usableClass = i32r(payload, number);
-    number += 4;
-    element.price = i32r(payload, number);
-    number += 4;
-    element.discountPrice = i32r(payload, number);
-    number += 4;
-    element.category = i32r(payload, number);
-    number += 4;
-    number += 8;
-    number += 8;
-    element.expireProduct = i32r(payload, number);
-    number += 4;
-    element.kpointLimit = i32r(payload, number);
-    number += 4;
-    element.accountMaxQuantity = i32r(payload, number);
-    number += 4;
-    element.purchaseInterval = i32r(payload, number);
-    number += 4;
-    number += 2;
-    number += 2;
-    long currentSalePeriodMicros = 0L;
-
-    for (int index = 7; index >= 0; index--) {
-      currentSalePeriodMicros =
-          currentSalePeriodMicros << 8 | (long) payload[number + index] & 255L;
-    }
-
-    element.salePeriodMicros = currentSalePeriodMicros;
-    number += 8;
-    element.refundable = payload[number++] != 0;
-    element.presentable = payload[number++] != 0;
-    element.cashUsable = payload[number++] != 0;
-    element.kpointUsable = payload[number++] != 0;
-    element.mileageUsable = payload[number++] != 0;
-    element.goldUsable = payload[number++] != 0;
-    element.relationSortDesc = payload[number++] != 0;
-    element.productType = i32r(payload, number);
-    number += 4;
-    element.productTag = i32r(payload, number);
-    number += 4;
-    element.limitProductCount = i32r(payload, number);
-    number += 4;
-    element.soldCount = i32r(payload, number);
-    number += 4;
-    element.orderCategory = i32r(payload, number);
-    number += 4;
-    number = str(payload, number, localDecodeKey -> element.limitWeek = localDecodeKey);
-    number = str(payload, number, decodeKey2 -> element.limitTime = decodeKey2);
-    element.buyableVip = payload[number++] != 0;
+    int pos = expectTag(payload, decodeIndex, TAG_CASH_PRODUCT, "CashProduct");
+    element.oidProduct = (long) readI32(payload, pos) & 4294967295L;
+    pos += 4;
+    pos = readWstrStrict(payload, pos, decodeKey -> element.productId = decodeKey);
+    pos = readWstrStrict(payload, pos, inputDecodeKey -> element.productName = inputDecodeKey);
+    element.count = readI32(payload, pos);
+    pos += 4;
+    element.usableClass = readI32(payload, pos);
+    pos += 4;
+    element.price = readI32(payload, pos);
+    pos += 4;
+    element.discountPrice = readI32(payload, pos);
+    pos += 4;
+    element.category = readI32(payload, pos);
+    pos += 4;
+    pos = readEmptyContainer(payload, pos, TAG_PACKAGE_LIST, "PackageList");
+    element.packageCount = 0;
+    pos = readEmptyContainer(payload, pos, TAG_RELATION_LIST, "RelationList");
+    element.relationCount = 0;
+    element.expireProduct = readI32(payload, pos);
+    pos += 4;
+    element.kpointLimit = readI32(payload, pos);
+    pos += 4;
+    element.accountMaxQuantity = readI32(payload, pos);
+    pos += 4;
+    element.purchaseInterval = readI32(payload, pos);
+    pos += 4;
+    pos = expectTag(payload, pos, TAG_SALE_PERIOD, "SalePeriod");
+    pos = expectTag(payload, pos, TAG_APPLE_DATETIME, "Apple::DateTime");
+    element.salePeriodMicros = readI64(payload, pos);
+    pos += 8;
+    pos = readFlagsAndTail(payload, pos, element);
+    validateElement(element);
     if (numbers != null) {
-      numbers[0] = number - decodeIndex;
+      numbers[0] = pos - decodeIndex;
     }
-
     return element;
   }
 
-  private static int i32r(byte[] payload, int i32RIndex) {
-    return payload[i32RIndex] & 0xFF
-        | (payload[i32RIndex + 1] & 0xFF) << 8
-        | (payload[i32RIndex + 2] & 0xFF) << 16
-        | (payload[i32RIndex + 3] & 0xFF) << 24;
+  private static int readFlagsAndTail(byte[] payload, int pos, CashProductCodec.Element element) {
+    element.refundable = readBoolStrict(payload, pos++);
+    element.presentable = readBoolStrict(payload, pos++);
+    element.cashUsable = readBoolStrict(payload, pos++);
+    element.kpointUsable = readBoolStrict(payload, pos++);
+    element.mileageUsable = readBoolStrict(payload, pos++);
+    element.goldUsable = readBoolStrict(payload, pos++);
+    element.relationSortDesc = readBoolStrict(payload, pos++);
+    element.productType = readI32(payload, pos);
+    pos += 4;
+    element.productTag = readI32(payload, pos);
+    pos += 4;
+    element.limitProductCount = readI32(payload, pos);
+    pos += 4;
+    element.soldCount = readI32(payload, pos);
+    pos += 4;
+    element.orderCategory = readI32(payload, pos);
+    pos += 4;
+    pos = readWstrStrict(payload, pos, localDecodeKey -> element.limitWeek = localDecodeKey);
+    pos = readWstrStrict(payload, pos, decodeKey2 -> element.limitTime = decodeKey2);
+    element.buyableVip = readBoolStrict(payload, pos++);
+    return pos;
   }
 
-  private static int str(byte[] payload, int strIndex, CashProductCodec.StrSink strSink) {
-    int number = payload[strIndex] & 255 | (payload[strIndex + 1] & 255) << 8;
-    String text = new String(payload, strIndex + 2, number * 2, StandardCharsets.UTF_16LE);
-    strSink.set(text.replace("\u0000", ""));
-    return strIndex + 2 + number * 2;
+  private static void requireBytes(byte[] payload, int pos, int needed) {
+    if (needed < 0 || pos < 0 || pos > payload.length || needed > payload.length - pos) {
+      throw new IllegalArgumentException(
+          "Truncated CashProduct payload at offset " + pos + " (needed " + needed + " bytes)");
+    }
+  }
+
+  private static int readU16(byte[] payload, int pos) {
+    requireBytes(payload, pos, 2);
+    return (payload[pos] & 0xFF) | ((payload[pos + 1] & 0xFF) << 8);
+  }
+
+  private static int readI32(byte[] payload, int pos) {
+    requireBytes(payload, pos, 4);
+    return (payload[pos] & 0xFF)
+        | ((payload[pos + 1] & 0xFF) << 8)
+        | ((payload[pos + 2] & 0xFF) << 16)
+        | ((payload[pos + 3] & 0xFF) << 24);
+  }
+
+  private static long readI64(byte[] payload, int pos) {
+    requireBytes(payload, pos, 8);
+    long value = 0L;
+    for (int index = 7; index >= 0; index--) {
+      value = (value << 8) | ((long) payload[pos + index] & 0xFFL);
+    }
+    return value;
+  }
+
+  private static boolean readBoolStrict(byte[] payload, int pos) {
+    requireBytes(payload, pos, 1);
+    int value = payload[pos] & 0xFF;
+    if (value > 1) {
+      throw new IllegalArgumentException("Invalid native bool byte at offset " + pos + ": " + value);
+    }
+    return value == 1;
+  }
+
+  private static int expectTag(byte[] payload, int pos, int expectedTag, String label) {
+    int actual = readU16(payload, pos);
+    if (actual != expectedTag) {
+      throw new IllegalArgumentException(
+          "Unexpected " + label + " tag: expected " + expectedTag + ", got " + actual);
+    }
+    return pos + 2;
+  }
+
+  private static int readEmptyContainer(byte[] payload, int pos, int fieldTag, String label) {
+    pos = expectTag(payload, pos, fieldTag, label);
+    pos = expectTag(payload, pos, TAG_ARRAY, label + " array");
+    int count = readI32(payload, pos);
+    if (count != 0) {
+      throw new IllegalArgumentException("Unsupported non-zero " + label + " count: " + count);
+    }
+    return pos + 4;
+  }
+
+  private static int readWstrStrict(byte[] payload, int pos, CashProductCodec.StrSink strSink) {
+    int codeUnits = readU16(payload, pos);
+    if (codeUnits < 1 || codeUnits > 32767) {
+      throw new IllegalArgumentException("Invalid native wstring size: " + codeUnits);
+    }
+    int byteLen = codeUnits * 2;
+    int dataStart = pos + 2;
+    requireBytes(payload, dataStart, byteLen);
+    int nulPos = dataStart + byteLen - 2;
+    if (payload[nulPos] != 0 || payload[nulPos + 1] != 0) {
+      throw new IllegalArgumentException("Unterminated native wstring at offset " + pos);
+    }
+    String text = new String(payload, dataStart, byteLen - 2, StandardCharsets.UTF_16LE);
+    if (text.indexOf('\u0000') >= 0) {
+      throw new IllegalArgumentException("Embedded NUL in native wstring at offset " + pos);
+    }
+    strSink.set(text);
+    return dataStart + byteLen;
   }
 
   public static void writeElement(
       ByteArrayOutputStream payloadStream, CashProductCodec.Element element) {
+    validateElement(element);
     u16(payloadStream, 39297);
     i32(payloadStream, (int) element.oidProduct);
     wstr(payloadStream, element.productId);
@@ -171,14 +245,60 @@ public final class CashProductCodec {
 
   public static void writeProductList(
       ByteArrayOutputStream payloadStream, List<CashProductCodec.Element> elementList) {
+    int size = elementList == null ? 0 : elementList.size();
+    if (size > MAX_PRODUCT_LIST_SIZE) {
+      throw new IllegalArgumentException(
+          "elementList size out of range [0, " + MAX_PRODUCT_LIST_SIZE + "]: " + size);
+    }
+    if (elementList != null) {
+      for (int index = 0; index < size; index++) {
+        validateElement(elementList.get(index));
+      }
+    }
     u16(payloadStream, 7344);
     u16(payloadStream, 14652);
-    i32(payloadStream, elementList == null ? 0 : elementList.size());
+    i32(payloadStream, size);
     if (elementList != null) {
-      for (int index = 0; index < elementList.size(); index++) {
+      for (int index = 0; index < size; index++) {
         u16(payloadStream, hash16("item_" + index));
-        writeElement(payloadStream, (CashProductCodec.Element) elementList.get(index));
+        writeElement(payloadStream, elementList.get(index));
       }
+    }
+  }
+
+  private static void validateElement(CashProductCodec.Element element) {
+    if (element == null) {
+      throw new IllegalArgumentException("element must not be null");
+    }
+    if (element.oidProduct < 0L || element.oidProduct > 0xFFFFFFFFL) {
+      throw new IllegalArgumentException(
+          "oidProduct out of u32 range [0, 4294967295]: " + element.oidProduct);
+    }
+    if (element.count < 1) {
+      throw new IllegalArgumentException("count must be >= 1: " + element.count);
+    }
+    requireNonNegative("price", element.price);
+    if (element.discountPrice < 0 || element.discountPrice > element.price) {
+      throw new IllegalArgumentException(
+          "discountPrice out of range [0, " + element.price + "]: " + element.discountPrice);
+    }
+    requireNonNegative("expireProduct", element.expireProduct);
+    requireNonNegative("kpointLimit", element.kpointLimit);
+    requireNonNegative("accountMaxQuantity", element.accountMaxQuantity);
+    requireNonNegative("purchaseInterval", element.purchaseInterval);
+    requireNonNegative("limitProductCount", element.limitProductCount);
+    requireNonNegative("soldCount", element.soldCount);
+    if (element.packageCount != 0) {
+      throw new IllegalArgumentException("packageCount must be 0: " + element.packageCount);
+    }
+    if (element.relationCount != 0) {
+      throw new IllegalArgumentException("relationCount must be 0: " + element.relationCount);
+    }
+  }
+
+  private static void requireNonNegative(String fieldName, int value) {
+    if (value < 0) {
+      throw new IllegalArgumentException(fieldName + " must be >= 0: " + value);
     }
   }
 
@@ -245,6 +365,13 @@ public final class CashProductCodec {
   private static void wstr(ByteArrayOutputStream payloadStream, String wstrKey) {
     if (wstrKey == null) {
       wstrKey = "";
+    }
+    if (wstrKey.indexOf('\u0000') >= 0) {
+      throw new IllegalArgumentException("Embedded NUL in native wstring");
+    }
+    if (wstrKey.length() > 32766) {
+      throw new IllegalArgumentException(
+          "Native wstring length exceeds 32766 code units: " + wstrKey.length());
     }
 
     String text = wstrKey + "\u0000";

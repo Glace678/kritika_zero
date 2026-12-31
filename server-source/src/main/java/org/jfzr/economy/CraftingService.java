@@ -269,10 +269,10 @@ public final class CraftingService {
           int level;
           try (var findGameCharacter =
               connection.prepareStatement(
-                  """
-                    SELECT ch.level,s.Id FROM game_character ch JOIN FixedNpcInfo f ON f.Id=? AND f.Shop_table='ShopInfo'
-                    JOIN ShopInfo s ON s.row_id=f.Shop_row_id AND s.IsCanonical=1 WHERE ch.id=?
-                    GROUP BY ch.level,s.Id""")) {
+                  "SELECT ch.level,s.Id FROM game_character ch JOIN FixedNpcInfo f ON f.Id=? AND f.Shop_table='ShopInfo' "
+                      + "JOIN ShopInfo s ON s.row_id=f.Shop_row_id AND s.IsCanonical=1 WHERE ch.id=?"
+                      + EconomyTransaction.activeCharacterClause(connection, "ch")
+                      + " GROUP BY ch.level,s.Id")) {
             findGameCharacter.setString(1, fixedNpc);
             findGameCharacter.setLong(2, owner);
             try (var rows = findGameCharacter.executeQuery()) {
@@ -348,7 +348,7 @@ public final class CraftingService {
 
   private void recordGold(Connection connection, long owner, int fee, long wallet)
       throws SQLException {
-    if (fee > 0 && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+    if (fee > 0 && UnifiedGameLedgerRepository.enabled()) {
       var ledger = new UnifiedGameLedgerRepository(connection, 0xE4E4, null);
       ledger.consume(owner, "craft", "GOLD", 0, fee, wallet);
     }
@@ -358,6 +358,7 @@ public final class CraftingService {
       throws SQLException {
     EconomyTransaction.change(connection, "DELETE FROM equipment_instance_status WHERE instance_id=?", instanceId);
     EconomyTransaction.change(connection, "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?", instanceId, owner);
+    DisassembleService.cleanupExtendedAttributes(connection, owner, instanceId);
     if (TradeModels.tableExists(connection, "character_item_enchants")) {
       EconomyTransaction.change(connection, "DELETE FROM character_item_enchants WHERE inventory_id=?", instanceId);
     }
@@ -365,7 +366,11 @@ public final class CraftingService {
       EconomyTransaction.change(connection, "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?", owner, instanceId);
     }
     if (TradeModels.tableExists(connection, "pending_reidentify_options")) {
-      EconomyTransaction.change(connection, "DELETE FROM pending_reidentify_options WHERE instance_id=?", instanceId);
+      EconomyTransaction.change(
+          connection,
+          "DELETE FROM pending_reidentify_options WHERE character_id=? AND instance_id=?",
+          owner,
+          instanceId);
     }
   }
 

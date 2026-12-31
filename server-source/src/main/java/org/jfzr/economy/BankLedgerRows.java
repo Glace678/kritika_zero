@@ -9,7 +9,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.BankState;
 import static org.jfzr.economy.BankService.DEFAULT_CAPACITY;
@@ -22,8 +28,13 @@ final class BankLedgerRows {
   private static final String T_STAR_PIECES = "p12_item_star_engrave_pieces";
   private static final String T_BASE_STATUS = "p12_base_status_state";
   private static final String T_DICE_REFORGE = "p12_dice_reforge_state";
+  private static final String T_GIVEN_NAME = "p12_equipment_given_name";
 
   record ExtAttrRow(String attrTable, int rowSeq, String payloadJson) {}
+
+  record BankItemStatusPreview(Map<String, Float> status, Map<String, Float> enhanceFactors) {
+    static final BankItemStatusPreview EMPTY = new BankItemStatusPreview(Map.of(), Map.of());
+  }
 
   private BankLedgerRows() {}
 
@@ -34,7 +45,7 @@ final class BankLedgerRows {
                 CREATE TABLE IF NOT EXISTS p8_bank_account (
                     owner_id INTEGER NOT NULL,
                     category INTEGER NOT NULL,
-                    gold INTEGER NOT NULL DEFAULT 0 CHECK(gold >= 0),
+                    gold INTEGER NOT NULL DEFAULT 0 CHECK(gold >= 0 AND gold <= 2147483647),
                     capacity INTEGER NOT NULL DEFAULT 48 CHECK(capacity BETWEEN 48 AND 288),
                     PRIMARY KEY (owner_id, category)
                 )
@@ -54,6 +65,7 @@ final class BankLedgerRows {
                     grade TEXT NOT NULL DEFAULT '',
                     durability REAL NOT NULL DEFAULT 0,
                     option_choice TEXT NOT NULL DEFAULT '',
+                    is_bound INTEGER NOT NULL DEFAULT 0,
                     UNIQUE (owner_id, category, page, slot)
                 )
                 """);
@@ -79,6 +91,21 @@ final class BankLedgerRows {
                 )
                 """);
     }
+    ensureBankItemBoundColumn(connection);
+  }
+
+  private static void ensureBankItemBoundColumn(Connection connection) throws SQLException {
+    try (var st = connection.createStatement();
+        var rs = st.executeQuery("PRAGMA table_info(p8_bank_item)")) {
+      while (rs.next()) {
+        if ("is_bound".equalsIgnoreCase(rs.getString(2))) {
+          return;
+        }
+      }
+    }
+    try (var st = connection.createStatement()) {
+      st.execute("ALTER TABLE p8_bank_item ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   /** Category 0 = Personal character bank; Category 1 (or >0) = Shared account bank. */
@@ -86,10 +113,6 @@ final class BankLedgerRows {
       throws SQLException {
     if (category < 0 || category > 4) {
       throw new IllegalArgumentException("Invalid BankCategory: " + category);
-    }
-
-    if (category == 0) {
-      return characterId;
     }
 
     try (var findGameCharacter =
@@ -101,7 +124,7 @@ final class BankLedgerRows {
           throw new IllegalArgumentException("Unknown character");
         }
 
-        return rows.getLong(1);
+        return category == 0 ? characterId : rows.getLong(1);
       }
     }
   }
@@ -154,7 +177,7 @@ final class BankLedgerRows {
     var out = new ArrayList<BankItem>();
     try (var findP =
         connection.prepareStatement(
-            "SELECT id,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice "
+            "SELECT id,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice,COALESCE(is_bound,0) "
                 + "FROM p8_bank_item WHERE owner_id=? AND category=? AND page=? ORDER BY slot")) {
       findP.setLong(1, ownerId);
       findP.setInt(2, category);
@@ -172,7 +195,7 @@ final class BankLedgerRows {
       Connection connection, long ownerId, int category, int page, int slot) throws SQLException {
     try (var findP =
         connection.prepareStatement(
-            "SELECT id,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice "
+            "SELECT id,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice,COALESCE(is_bound,0) "
                 + "FROM p8_bank_item WHERE owner_id=? AND category=? AND page=? AND slot=?")) {
       findP.setLong(1, ownerId);
       findP.setInt(2, category);
@@ -195,7 +218,8 @@ final class BankLedgerRows {
         rows.getInt(7),
         rows.getString(8),
         rows.getDouble(9),
-        rows.getString(10));
+        rows.getString(10),
+        rows.getInt(11));
   }
 
   static void compactSlot(Connection connection, long owner, int category, BankItem item, int nextSlot)
@@ -207,6 +231,84 @@ final class BankLedgerRows {
     if (moved != 1) {
       throw new SQLException("Warehouse rearrangement did not move exactly one item");
     }
+  }
+
+  static Map<Long, BankItemStatusPreview> readBankStatusMap(
+      Connection connection, Collection<Long> bankItemIds) throws SQLException {
+    if (bankItemIds == null
+        || bankItemIds.isEmpty()
+        || !TradeModels.tableExists(connection, "p8_bank_item_status")) {
+      return Map.of();
+    }
+    List<Long> uniqueIds = collectPositiveIds(bankItemIds);
+    if (uniqueIds.isEmpty()) {
+      return Map.of();
+    }
+    String placeholders = String.join(",", Collections.nCopies(uniqueIds.size(), "?"));
+    String sql =
+        "SELECT bank_item_id,kind,status_key,value FROM p8_bank_item_status "
+            + "WHERE bank_item_id IN ("
+            + placeholders
+            + ") AND kind IN ('STATUS','ENHANCE') ORDER BY bank_item_id,status_key";
+    var statusByItem = new LinkedHashMap<Long, TreeMap<String, Float>>();
+    var enhanceByItem = new LinkedHashMap<Long, TreeMap<String, Float>>();
+    try (var query = connection.prepareStatement(sql)) {
+      for (int i = 0; i < uniqueIds.size(); i++) {
+        query.setLong(i + 1, uniqueIds.get(i));
+      }
+      try (var rows = query.executeQuery()) {
+        collectStatusRows(rows, statusByItem, enhanceByItem);
+      }
+    }
+    return buildStatusPreviews(uniqueIds, statusByItem, enhanceByItem);
+  }
+
+  private static List<Long> collectPositiveIds(Collection<Long> ids) {
+    var uniqueIds = new ArrayList<Long>();
+    var seen = new HashSet<Long>();
+    for (Long id : ids) {
+      if (id != null && id > 0L && seen.add(id)) {
+        uniqueIds.add(id);
+      }
+    }
+    return uniqueIds;
+  }
+
+  private static void collectStatusRows(
+      ResultSet rows,
+      Map<Long, TreeMap<String, Float>> statusByItem,
+      Map<Long, TreeMap<String, Float>> enhanceByItem)
+      throws SQLException {
+    while (rows.next()) {
+      long id = rows.getLong(1);
+      String kind = rows.getString(2);
+      String key = rows.getString(3);
+      float value = (float) rows.getDouble(4);
+      if ("STATUS".equals(kind)) {
+        statusByItem.computeIfAbsent(id, k -> new TreeMap<>()).put(key, value);
+      } else if ("ENHANCE".equals(kind)) {
+        enhanceByItem.computeIfAbsent(id, k -> new TreeMap<>()).put(key, value);
+      }
+    }
+  }
+
+  private static Map<Long, BankItemStatusPreview> buildStatusPreviews(
+      List<Long> uniqueIds,
+      Map<Long, TreeMap<String, Float>> statusByItem,
+      Map<Long, TreeMap<String, Float>> enhanceByItem) {
+    var previews = new LinkedHashMap<Long, BankItemStatusPreview>();
+    for (Long id : uniqueIds) {
+      TreeMap<String, Float> status = statusByItem.get(id);
+      TreeMap<String, Float> enhance = enhanceByItem.get(id);
+      if (status != null || enhance != null) {
+        Map<String, Float> statusMap =
+            status == null ? Map.of() : Collections.unmodifiableMap(status);
+        Map<String, Float> enhanceMap =
+            enhance == null ? Map.of() : Collections.unmodifiableMap(enhance);
+        previews.put(id, new BankItemStatusPreview(statusMap, enhanceMap));
+      }
+    }
+    return Collections.unmodifiableMap(previews);
   }
 
   static boolean hasBankExtAttrs(Connection connection, long bankItemId) throws SQLException {
@@ -257,7 +359,8 @@ final class BankLedgerRows {
   }
 
   static List<ExtAttrRow> readEquipmentExtAttrs(
-      Connection connection, long characterId, long instanceId) throws SQLException {
+      Connection connection, long characterId, long instanceId, long itemSerial)
+      throws SQLException {
     var out = new ArrayList<ExtAttrRow>();
     collectExtRows(connection, T_DYE,
         "SELECT channel,color FROM p3_dye WHERE instance=? ORDER BY channel",
@@ -297,6 +400,12 @@ final class BankLedgerRows {
             + "FROM p12_dice_reforge_state WHERE character_id=? AND instance_id=? ORDER BY option_slot",
         out, characterId, instanceId, rs -> encodeJsonArray(
             rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getLong(4)));
+    if (itemSerial > 0L) {
+      collectExtRows(connection, T_GIVEN_NAME,
+          "SELECT given_name,updated_at FROM p12_equipment_given_name "
+              + "WHERE character_id=? AND item_serial=?",
+          out, characterId, itemSerial, rs -> encodeJsonArray(rs.getString(1), rs.getLong(2)));
+    }
     return out;
   }
 
@@ -332,7 +441,8 @@ final class BankLedgerRows {
   }
 
   static void deleteEquipmentExtAttrs(
-      Connection connection, long characterId, long instanceId) throws SQLException {
+      Connection connection, long characterId, long instanceId, long itemSerial)
+      throws SQLException {
     deleteIfExists(connection, T_DYE, "DELETE FROM p3_dye WHERE instance=?", instanceId);
     deleteIfExists(
         connection, T_ENCHANTS, "DELETE FROM character_item_enchants WHERE inventory_id=?", instanceId);
@@ -356,6 +466,12 @@ final class BankLedgerRows {
         connection, T_DICE_REFORGE,
         "DELETE FROM p12_dice_reforge_state WHERE character_id=? AND instance_id=?",
         characterId, instanceId);
+    if (itemSerial > 0L) {
+      deleteIfExists(
+          connection, T_GIVEN_NAME,
+          "DELETE FROM p12_equipment_given_name WHERE character_id=? AND item_serial=?",
+          characterId, itemSerial);
+    }
   }
 
   private static void deleteIfExists(
@@ -366,19 +482,25 @@ final class BankLedgerRows {
   }
 
   static void restoreBankExtAttrsToEquipment(
-      Connection connection, long bankItemId, long characterId, long instanceId) throws SQLException {
+      Connection connection, long bankItemId, long characterId, long instanceId, long itemSerial)
+      throws SQLException {
     List<ExtAttrRow> rows = readBankExtAttrs(connection, bankItemId);
     for (ExtAttrRow row : rows) {
       if (!TradeModels.tableExists(connection, row.attrTable())) {
         continue;
       }
       List<String> v = decodeJsonArray(row.payloadJson());
-      restoreExtAttrRow(connection, row.attrTable(), characterId, instanceId, v);
+      restoreExtAttrRow(connection, row.attrTable(), characterId, instanceId, itemSerial, v);
     }
   }
 
   private static void restoreExtAttrRow(
-      Connection connection, String table, long characterId, long instanceId, List<String> v)
+      Connection connection,
+      String table,
+      long characterId,
+      long instanceId,
+      long itemSerial,
+      List<String> v)
       throws SQLException {
     try {
       switch (table) {
@@ -439,6 +561,17 @@ final class BankLedgerRows {
                   + "event_option_id,reforge_count,updated_at) VALUES(?,?,?,?,?,?)",
               characterId, instanceId, Integer.parseInt(v.get(0)), v.get(1),
               Integer.parseInt(v.get(2)), Long.parseLong(v.get(3)));
+        }
+        case T_GIVEN_NAME -> {
+          requireFields(table, v, 2);
+          long updatedAt = Long.parseLong(v.get(1));
+          if (itemSerial > 0L) {
+            EconomyTransaction.change(connection,
+                "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+                    + "VALUES(?,?,?,?) ON CONFLICT(character_id,item_serial) DO UPDATE SET "
+                    + "given_name=excluded.given_name, updated_at=excluded.updated_at",
+                characterId, itemSerial, v.get(0), updatedAt);
+          }
         }
         default -> throw new SQLException("Unknown bank extended attribute table: " + table);
       }

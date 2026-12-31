@@ -20,14 +20,18 @@ import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -724,11 +728,15 @@ public final class CashShopCatalogPolicyRegression {
         sql.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level)"
             + " VALUES(7,1,0,'VipDirectRole',1,5)");
         sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml'),"
-            + "(1001,56,1,'GeneralInfo_CN.xml'),(1002,64,2,'GeneralInfo_CN.xml')");
-        sql.execute("INSERT INTO inventory_expansion_product VALUES(1001,501),(1002,502)");
+            + "(1001,56,1,'GeneralInfo_CN.xml'),(1002,64,2,'GeneralInfo_CN.xml'),"
+            + "(1003,72,3,'GeneralInfo_CN.xml')");
+        sql.execute("INSERT INTO inventory_expansion_product VALUES(1001,501),(1002,502),(1003,503)");
         sql.execute("INSERT INTO direct_purchase_product(oid_product,price,discount_price,product_type,"
             + "enabled,is_cash_usable,is_buyable_vip) VALUES(501,100,0,5,1,1,1),(502,150,0,6,1,1,1),"
             + "(601,80,0,1,1,1,1)");
+        sql.execute("INSERT INTO direct_purchase_product(oid_product,price,discount_price,product_type,"
+            + "enabled,is_cash_usable,is_buyable_vip,limit_product_count,sold_count)"
+            + " VALUES(503,90,0,7,1,1,0,1,NULL)");
         sql.execute("INSERT INTO dye_point_product VALUES(601,10)");
       }
 
@@ -801,15 +809,433 @@ public final class CashShopCatalogPolicyRegression {
           "direct dye fails closed when account_vip lacks expiry columns");
       require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 590,
           "fail-closed direct dye rejections zero debit");
+
+      // Nullable direct_purchase_product.sold_count with limit_product_count=1 must succeed once.
+      var nullSoldExp = capacity.purchase(7, 1, "direct-null-sold-count-1");
+      require(nullSoldExp.ok() && nullSoldExp.changed() && nullSoldExp.state().slots() == 72
+              && nullSoldExp.cash() == 500,
+          "direct expansion with NULL sold_count and limit_product_count=1 succeeds");
+      require(queryInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=503") == 1,
+          "direct expansion increments NULL sold_count to 1");
+      try (var c = db.open(); var s = c.createStatement()) {
+        s.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level)"
+            + " VALUES(8,1,1,'VipDirectRole2',1,5)");
+        s.execute("INSERT INTO character_inventory_expansion(character_id,paid_expand_level) VALUES(8,1002)");
+      }
+      var soldOutExp = capacity.purchase(8, 1, "direct-null-sold-count-2");
+      require(!soldOutExp.ok() && "UNAVAILABLE".equals(soldOutExp.code()) && !soldOutExp.changed(),
+          "direct expansion rejected once limit_product_count=1 is exhausted");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 500,
+          "sold-out direct expansion zero debit");
+    }
+  }
+
+  private static void verifyP12SaleWindowDelegation() {
+    LocalDateTime endMidday = LocalDateTime.of(2026, 6, 1, 12, 0, 0);
+    LocalDateTime endLastSec = LocalDateTime.of(2026, 6, 1, 23, 59, 59);
+    LocalDateTime afterEnd = LocalDateTime.of(2026, 6, 2, 0, 0, 0);
+    require(P12EntitlementCatalogGuard.isWithinSaleWindow("2026-06-01", "2026-06-01", "", "", endMidday),
+        "pure-date sale_period_end allows 12:00:00 on end day");
+    require(P12EntitlementCatalogGuard.isWithinSaleWindow("2026-06-01", "2026-06-01", "", "", endLastSec),
+        "pure-date sale_period_end allows 23:59:59 on end day");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("2026-06-01", "2026-06-01", "", "", afterEnd),
+        "pure-date sale_period_end rejects after 23:59:59");
+
+    LocalDateTime wedMorning = LocalDateTime.of(2026, 6, 3, 10, 30, 0);
+    LocalDateTime wedLate = LocalDateTime.of(2026, 6, 3, 23, 59, 59);
+    LocalDateTime wedMid = LocalDateTime.of(2026, 6, 3, 15, 0, 0);
+    LocalDateTime satMorning = LocalDateTime.of(2026, 6, 6, 10, 30, 0);
+    String multiWindow = "09:00~12:00,22:00-24:00";
+    require(P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "MON-FRI", multiWindow, wedMorning),
+        "MON-FRI and ~ time window accepted");
+    require(P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "MON-FRI", multiWindow, wedLate),
+        "MON-FRI and 24:00 upper bound accepted");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "MON-FRI", multiWindow, wedMid),
+        "outside multi-window time rejected");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "MON-FRI", multiWindow, satMorning),
+        "Saturday rejected for MON-FRI");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "WED,BAD_DAY", "", wedMorning),
+        "invalid weekday token fails closed");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "", "09:00-12:00,BAD_TIME", wedMorning),
+        "invalid time token fails closed");
+  }
+
+  private static void verifyP12NullableGlobalStock(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      try (var c = db.open(); var sql = c.createStatement()) {
+        sql.execute("CREATE TABLE account(id INTEGER PRIMARY KEY,cash_point INTEGER,bound_cash_point INTEGER DEFAULT 0)");
+        sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER,"
+            + "class_id INTEGER DEFAULT 1,level INTEGER DEFAULT 40,gold INTEGER DEFAULT 0,delete_at TEXT)");
+        sql.execute("CREATE TABLE cash_product(product_id TEXT PRIMARY KEY,oid_product INTEGER,"
+            + "category TEXT,price_point INTEGER,discount_price INTEGER DEFAULT 0,"
+            + "is_cash_usable INTEGER DEFAULT 1,is_gold_usable INTEGER DEFAULT 0,"
+            + "on_shelf INTEGER DEFAULT 1,limit_product_count INTEGER,sold_count INTEGER)");
+        sql.execute("INSERT INTO account(id,cash_point) VALUES(1,1000)");
+        sql.execute("INSERT INTO game_character(id,account_id,class_id,level) VALUES(7,1,1,40)");
+        sql.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,"
+            + "limit_product_count,sold_count) VALUES"
+            + "('entitlement_e58d',8001,'BATTLE_PASS',100,1,NULL),"
+            + "('entitlement_e0e9',8002,'CUSTOM_PACKAGE',120,NULL,NULL)");
+      }
+      var dao = new P12WaveStateDao(db);
+      var bpStatus = P12EntitlementTransactions.checkBuyableStatus(
+          dao, 7, P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, 0L, null);
+      require(bpStatus.buyable(), "P12 precheck allows NULL sold_count with limit_product_count=1");
+      var bpBuy = P12EntitlementTransactions.purchaseEntitlementAtomic(
+          dao, 7, P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, 0L,
+          "bp_null_sold", 0L, null, 0, (P12EntitlementTransactions.QuotaRule) null, null);
+      require(bpBuy != null, "P12 purchase succeeds with NULL sold_count and limit_product_count=1");
+      require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='entitlement_e58d'") == 1,
+          "P12 purchase increments NULL sold_count to 1");
+
+      var customStatus = P12EntitlementTransactions.checkBuyableStatus(
+          dao, 7, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, 0L, null);
+      require(customStatus.buyable(), "P12 precheck allows NULL limit_product_count and NULL sold_count");
+      var customBuy = P12EntitlementTransactions.purchaseEntitlementAtomic(
+          dao, 7, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, 0L,
+          "custom_null_limit", 0L, null, 0, (P12EntitlementTransactions.QuotaRule) null, null);
+      require(customBuy != null, "P12 purchase succeeds with NULL limit_product_count");
+      require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='entitlement_e0e9'") == 1,
+          "P12 purchase increments NULL sold_count when limit_product_count is NULL");
+
+      verifyP12ConsumeSoldCountWithoutLimitColumn(db);
+    }
+  }
+
+  private static void verifyP12ConsumeSoldCountWithoutLimitColumn(Database db) throws Exception {
+    try (var c = db.open(); var sql = c.createStatement()) {
+      sql.execute("DROP TABLE cash_product");
+      sql.execute("CREATE TABLE cash_product(product_id TEXT PRIMARY KEY,sold_count INTEGER)");
+      sql.execute("INSERT INTO cash_product(product_id,sold_count) VALUES('entitlement_legacy',NULL)");
+      var offer = new P12EntitlementCatalogGuard.CatalogOffer(
+          new P12EntitlementTransactions.EntitlementOffer("entitlement_legacy", 100L, true),
+          "CONSUME", 0, 0, 0, 0, "", "", 0L, "", "", 0, 0, 0, 0, true, false, false, 0L);
+      P12EntitlementCatalogGuard.consumeGlobalStockInTx(c, offer);
+    }
+    require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='entitlement_legacy'") == 1,
+        "consumeGlobalStockInTx handles NULL sold_count without limit_product_count column");
+  }
+
+
+  private static int dispatchCancel0x5706(Database db, Session session, long storageId) {
+    List<Packet> sink = new ArrayList<>();
+    P12WaveRouter.dispatch(
+        db,
+        session,
+        new Packet(
+            P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+            new PacketWriter().u64(storageId).toByteArray()),
+        sink::add);
+    require(!sink.isEmpty(), "0x5706 must emit a reply packet");
+    Map<String, Object> decoded =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE),
+            sink.get(0).body());
+    return ((Number) decoded.get("Result")).intValue();
+  }
+
+  private static void verifyPurchaseLogIdRefundClosure(Path dbPath) throws Exception {
+    try (var ctx = openContext(dbPath, true)) {
+      var db = ctx.database();
+      var service = ctx.features().service();
+      var stateDao = new P12WaveStateDao(db);
+      try (var c = db.open(); var s = c.createStatement()) {
+        insertProduct(c, "refund_item_a", 4001, "CONSUME", 1, 100, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+        s.execute("UPDATE cash_product SET is_refundable=1 WHERE product_id='refund_item_a'");
+        s.execute("UPDATE account SET cash_point=10000, bound_cash_point=0 WHERE id=1");
+      }
+
+      var channel = new EmbeddedChannel();
+      try {
+        var session = makeSession(channel);
+
+        // 1. Price-change arbitrage prevention: buy at 100 (#1), raise price to 500, buy at 500 (#2),
+        // cancel #1 -> exact +100, cancel #2 -> exact +500, net refund == 600 == net paid.
+        require(service.purchase(1, 7, "refund_item_a").ok(), "promo purchase at 100 ok");
+        long storage1 =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        long log1 =
+            queryInt(
+                db,
+                "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + storage1);
+        require(log1 > 0, "storage #1 linked to positive purchase_log_id");
+
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute("UPDATE cash_product SET price_point=500 WHERE product_id='refund_item_a'");
+        }
+        require(service.purchase(1, 7, "refund_item_a").ok(), "full-price purchase at 500 ok");
+        long storage2 =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        long log2 =
+            queryInt(
+                db,
+                "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + storage2);
+        require(log2 > log1, "storage #2 linked to distinct purchase_log_id");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 9400,
+            "total debited after 100 + 500 purchases is 600");
+
+        require(
+            dispatchCancel0x5706(db, session, storage1) == 0,
+            "cancel storage #1 (100) returns Result=0");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 9500,
+            "cancelling storage #1 refunds exact 100 (not 500)");
+
+        require(
+            dispatchCancel0x5706(db, session, storage2) == 0,
+            "cancel storage #2 (500) returns Result=0");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == 10000,
+            "cancelling storage #2 refunds exact 500 (total refunded == 600)");
+
+        // 2. Free reward cash-out prevention: buy at 500 and mark CLAIMED, then grant free reward
+        // with the same product_id via grantStorageRewardInTx; 0x5706 cancel must be rejected.
+        require(service.purchase(1, 7, "refund_item_a").ok(), "paid purchase at 500 before reward ok");
+        long paidStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute("UPDATE character_cash_storage SET status='CLAIMED' WHERE id=" + paidStorage);
+          CashShopStore.grantStorageRewardInTx(c, 7L, 101L, "ITEM_TEST", "refund_item_a", 1);
+        }
+        long freeStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        require(
+            queryText(
+                    db,
+                    "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + freeStorage)
+                == null,
+            "free storage reward persists purchase_log_id IS NULL");
+        int cashBeforeFreeCancel = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        require(cashBeforeFreeCancel == 9500, "cash balance before free reward cancel is 9500");
+        require(
+            dispatchCancel0x5706(db, session, freeStorage) == 1,
+            "0x5706 rejects free reward storage entry with Result=1");
+        require(
+            !CashShopStore.cancelPurchase(stateDao, 1L, 7, freeStorage),
+            "CashShopStore.cancelPurchase rejects free reward storage entry");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeCancel,
+            "rejected free reward cancel leaves cash_point unchanged");
+        require(
+            "STORED".equals(
+                queryText(db, "SELECT status FROM character_cash_storage WHERE id=" + freeStorage)),
+            "rejected free reward remains STORED");
+
+        // 3. Legacy unlinked record fail-closed: STORED row with purchase_log_id IS NULL must fail
+        // even when an unrefunded OK purchase log exists for the same product.
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute(
+              "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
+                  + "status,tab,slot_index,stack_count,purchase_log_id)"
+                  + " VALUES(7,101,'ITEM_TEST','refund_item_a','STORED','PURCHASE',99,1,NULL)");
+        }
+        long legacyStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        require(
+            dispatchCancel0x5706(db, session, legacyStorage) == 1,
+            "legacy purchase_log_id IS NULL entry rejected fail-closed");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeCancel,
+            "rejected legacy cancel leaves cash_point unchanged");
+
+        // 4. Duplicate refund prevention for the same purchase_log_id: another STORED row pointing
+        // to an already-refunded purchase_log_id must be rejected.
+        try (var c = db.open(); var s = c.createStatement()) {
+          s.execute(
+              "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
+                  + "status,tab,slot_index,stack_count,purchase_log_id)"
+                  + " VALUES(7,101,'ITEM_TEST','refund_item_a','STORED','PURCHASE',100,1,"
+                  + log2 + ")");
+        }
+        long dupLinkStorage =
+            queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+        require(
+            dispatchCancel0x5706(db, session, dupLinkStorage) == 1,
+            "already-refunded purchase_log_id cannot be refunded twice");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFreeCancel,
+            "duplicate purchase_log_id cancel leaves cash_point unchanged");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+        channel.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static void verifyDirectOidRoutingAllSixGroups() {
+    long[] contractOids = {104100211L, 104100212L, 104100213L, 105000023L, 105000024L, 105000025L};
+    for (long oid : contractOids) {
+      require(
+          P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(oid)
+              == P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND,
+          "inferOpcodeFromDirectOid(" + oid + ") == 0x2263");
+    }
+    long[] stepUpOids = {104100501L, 104100502L, 104100503L, 104100504L, 121002688L};
+    for (long oid : stepUpOids) {
+      require(
+          P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(oid)
+              == P12EconomyService.OP_CASHSHOP_VIP_STEP_UP,
+          "inferOpcodeFromDirectOid(" + oid + ") == 0xA2CB");
+    }
+    long[] boostOids = {104100401L, 104100402L, 104100403L};
+    for (long oid : boostOids) {
+      require(
+          P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(oid)
+              == P12EconomyService.OP_CASHSHOP_VIP_BOOST,
+          "inferOpcodeFromDirectOid(" + oid + ") == 0x4977");
+    }
+    for (long oid = 104100801L; oid <= 104100810L; oid++) {
+      require(
+          P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(oid)
+              == P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION,
+          "inferOpcodeFromDirectOid(" + oid + ") == 0x2184");
+    }
+    long[] periodOids = {121008436L, 121008440L, 121008446L, 121008689L, 122000401L};
+    for (long oid : periodOids) {
+      require(
+          P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(oid)
+              == P12EconomyService.OP_CASHSHOP_PERIOD_PKG,
+          "inferOpcodeFromDirectOid(" + oid + ") == 0x0040");
+    }
+    long[] customOids = {121003953L, 121003956L, 122000932L, 122000933L};
+    for (long oid : customOids) {
+      require(
+          P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(oid)
+              == P12EconomyService.OP_CASHSHOP_BUY_CUSTOM,
+          "inferOpcodeFromDirectOid(" + oid + ") == 0xE0E9");
+    }
+    require(
+        P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(999999999L) == 0,
+        "inferOpcodeFromDirectOid(unknown) == 0");
+  }
+
+  private static void verifyCooldownAndLevelParity(Path dbPath) throws Exception {
+    try (var ctx = openContext(dbPath, true)) {
+      var db = ctx.database();
+      var service = ctx.features().service();
+      var featureDb = new FeatureDb(db);
+      var stateDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      try {
+        try (var c = db.open(); var st = c.createStatement()) {
+          st.execute("ALTER TABLE cash_product ADD COLUMN min_level INTEGER NOT NULL DEFAULT 0");
+          st.execute("ALTER TABLE cash_product ADD COLUMN max_level INTEGER NOT NULL DEFAULT 0");
+          insertProduct(c, "cooldown_1d", 4101, "CONSUME", 1, 100, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+          st.execute("UPDATE cash_product SET purchase_interval=1 WHERE product_id='cooldown_1d'");
+          insertProduct(c, "lvl50_item", 4102, "CONSUME", 1, 120, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+          st.execute("UPDATE cash_product SET min_level=50, max_level=60 WHERE product_id='lvl50_item'");
+          st.execute("UPDATE game_character SET level=10 WHERE id=7");
+        }
+
+        // 1. purchase_interval=1: visible in catalog, allowed before first buy, rejected during cooldown, allowed after cooldown.
+        var cooldownProduct = CashCatalogQueries.product(featureDb, "cooldown_1d");
+        try (var c = db.open()) {
+          require(
+              CashShopCatalogPolicy.isCatalogProductVisible(c, cooldownProduct, 1L, 1, DailyGrants.now()),
+              "purchase_interval=1 product remains visible in catalog");
+          var offer = CashShopCatalogPolicy.loadOffer(featureDb, c, "cooldown_1d");
+          require(
+              CashShopCatalogPolicy.isOfferAvailable(c, offer, 1L, 7L, 1, 10, true, DailyGrants.now()),
+              "purchase_interval=1 offer available before first purchase");
+        }
+        require(
+            P12EntitlementTransactions.checkBuyableStatus(stateDao, 7, 4101L, null).buyable(),
+            "0x0353 allows purchase_interval=1 product before first purchase");
+
+        int cashBeforeCooldown = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        require(service.purchase(1, 7, "cooldown_1d").ok(), "first purchase of purchase_interval=1 succeeds");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeCooldown - 100,
+            "first purchase of purchase_interval=1 debits 100");
+
+        var duringCooldownPrecheck = P12EntitlementTransactions.checkBuyableStatus(stateDao, 7, 4101L, null);
+        require(
+            !duringCooldownPrecheck.buyable() && duringCooldownPrecheck.remainDays() == 1L,
+            "0x0353 rejects purchase_interval=1 during cooldown with remainDays=1");
+        try (var c = db.open()) {
+          var offer = CashShopCatalogPolicy.loadOffer(featureDb, c, "cooldown_1d");
+          require(
+              !CashShopCatalogPolicy.isOfferAvailable(c, offer, 1L, 7L, 1, 10, true, DailyGrants.now()),
+              "CashShopCatalogPolicy.isOfferAvailable rejects purchase_interval=1 during cooldown");
+        }
+        var secondDuringCooldown = service.purchase(1, 7, "cooldown_1d");
+        require(!secondDuringCooldown.ok(), "CashShopStore rejects repurchase during cooldown");
+        require(
+            queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeCooldown - 100,
+            "rejected cooldown repurchase zero debit");
+
+        // Backdate purchase timestamp by 2 days -> cooldown expired
+        String twoDaysAgo = DailyGrants.now().minusDays(2).format(TS);
+        try (var c = db.open();
+            var ps = c.prepareStatement(
+                "UPDATE cash_purchase_log SET at=? WHERE character_id=7 AND product_id='cooldown_1d'")) {
+          ps.setString(1, twoDaysAgo);
+          ps.executeUpdate();
+        }
+        require(
+            P12EntitlementTransactions.checkBuyableStatus(stateDao, 7, 4101L, null).buyable(),
+            "0x0353 allows purchase_interval=1 after cooldown expires");
+        try (var c = db.open()) {
+          var offer = CashShopCatalogPolicy.loadOffer(featureDb, c, "cooldown_1d");
+          require(
+              CashShopCatalogPolicy.isOfferAvailable(c, offer, 1L, 7L, 1, 10, true, DailyGrants.now()),
+              "CashShopCatalogPolicy.isOfferAvailable allows purchase_interval=1 after cooldown expires");
+        }
+        require(service.purchase(1, 7, "cooldown_1d").ok(), "CashShopStore allows repurchase after cooldown expires");
+
+        // 2. min_level=50, max_level=60: level 10 character rejected by both 0x0353 and CashShopStore with zero debit.
+        int cashBeforeLvl = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+        require(
+            !P12EntitlementTransactions.checkBuyableStatus(stateDao, 7, 4102L, null).buyable(),
+            "0x0353 rejects min_level=50 product for level 10 character");
+        var lowLvlBuy = service.purchase(1, 7, "lvl50_item");
+        require(!lowLvlBuy.ok() && "UNAVAILABLE".equals(lowLvlBuy.code()),
+            "CashShopStore rejects min_level=50 product for level 10 character");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeLvl,
+            "CashShopStore rejected low-level purchase zero debit");
+
+        // Level 70 exceeds max_level=60 -> rejected by both 0x0353 and CashShopStore
+        try (var c = db.open(); var st = c.createStatement()) {
+          st.execute("UPDATE game_character SET level=70 WHERE id=7");
+        }
+        require(
+            !P12EntitlementTransactions.checkBuyableStatus(stateDao, 7, 4102L, null).buyable(),
+            "0x0353 rejects max_level=60 product for level 70 character");
+        require(!service.purchase(1, 7, "lvl50_item").ok(),
+            "CashShopStore rejects max_level=60 product for level 70 character");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeLvl,
+            "CashShopStore rejected over-level purchase zero debit");
+
+        // Level 50 meets range -> accepted by both 0x0353 and CashShopStore
+        try (var c = db.open(); var st = c.createStatement()) {
+          st.execute("UPDATE game_character SET level=50 WHERE id=7");
+        }
+        require(
+            P12EntitlementTransactions.checkBuyableStatus(stateDao, 7, 4102L, null).buyable(),
+            "0x0353 accepts min_level=50 product for level 50 character");
+        require(service.purchase(1, 7, "lvl50_item").ok(),
+            "CashShopStore accepts min_level=50 product for level 50 character");
+        require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeLvl - 120,
+            "CashShopStore level 50 purchase debits 120");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
     }
   }
 
   public static void main(String[] args) throws Exception {
     Path workDir = args.length > 0 ? Path.of(args[0]) : Files.createTempDirectory("cashshop-policy-");
     Files.createDirectories(workDir);
+    verifyDirectOidRoutingAllSixGroups();
     verifySoloSuite(workDir.resolve("solo.sqlite"));
     verifyVanillaSuite(workDir.resolve("vanilla.sqlite"));
     verifyDirectPurchaseVipGate(workDir.resolve("direct-vip.sqlite"));
+    verifyP12SaleWindowDelegation();
+    verifyP12NullableGlobalStock(workDir.resolve("p12-null-stock.sqlite"));
+    verifyCooldownAndLevelParity(workDir.resolve("cooldown-level.sqlite"));
     System.out.println("PASS cashshop catalog policy, global stock, stack delivery, and strict protocol guards");
+
+    verifyPurchaseLogIdRefundClosure(workDir.resolve("refund-log-id.sqlite"));
+    System.out.println("PASS cashshop catalog policy, global stock, stack delivery, refund log-id closure, and strict protocol guards");
   }
 }

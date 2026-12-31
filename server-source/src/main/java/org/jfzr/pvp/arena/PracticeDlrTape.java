@@ -8,6 +8,34 @@ import java.util.zip.CRC32;
 public record PracticeDlrTape(int first, int last, byte[] dlr, byte[] projection) {
   public static final int TRACK_BYTES = 40;
 
+  public PracticeDlrTape {
+    if (first < 0 || last < first) {
+      throw new IllegalArgumentException("invalid ghost frame range");
+    }
+    long span = (long) last - first + 1L;
+    if (span > PracticeTimebox.DISPLAY) {
+      throw new IllegalArgumentException("ghost frame range exceeds display limit");
+    }
+    if (dlr == null || dlr.length == 0) {
+      throw new IllegalArgumentException("ghost dlr payload required");
+    }
+    if (projection == null || projection.length != span * TRACK_BYTES) {
+      throw new IllegalArgumentException("ghost projection length mismatch");
+    }
+    dlr = dlr.clone();
+    projection = projection.clone();
+  }
+
+  @Override
+  public byte[] dlr() {
+    return dlr.clone();
+  }
+
+  @Override
+  public byte[] projection() {
+    return projection.clone();
+  }
+
   static PracticeDlrTape capture(PracticeTimebox room, int frames) {
     var p = PracticeDlrPlan.forWindow(room.tick(), frames);
     if (p.base() < room.oldest()) {
@@ -53,7 +81,7 @@ public record PracticeDlrTape(int first, int last, byte[] dlr, byte[] projection
   }
 
   public double[] at(int index) {
-    if (index < 0 || index > last - first) {
+    if (index < 0 || index > (long) last - first) {
       throw new IllegalArgumentException("ghost frame outside its own recording");
     }
     var p =
