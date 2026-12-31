@@ -18,11 +18,9 @@ final class EquipmentIdentificationValues {
   private static final Set<String> ARMOR_PARTS =
       Set.of("HEAD", "UPPER", "LOWER", "HAND", "FOOT", "BACK", "WAIST", "SHOULDER");
   private static final Set<String> ACCESSORY_PARTS =
-      Set.of("NECKLACE", "EARRING", "RING", "BRACELET", "BELT");
+      Set.of("NECKLACE", "EARRING", "RING", "BRACELET", "BELT", "NECK", "EAR", "FINGER");
   private static final Set<String> AVATAR_EXTRA_PARTS =
       Set.of("WING", "BADGE", "WAPPEN", "EYE", "FACE", "HAIR");
-  static final String CATALYST_EFFECTS =
-      "('REIDENTIFY_ALL_GOOD','REIDENTIFY_GOOD','REIDENTIFY_ALL','REIDENTIFY','REIDENTIFY_ALL_IN_ONE')";
   static final String PROTECTOR_EFFECTS =
       "('REIDENTIFY_PROTECT','REIDENTIFY_PROTECTOR','PROTECT_REIDENTIFY','REIDENTIFY_KEEP_OPTION','REIDENTIFY_SELECT_OPTION')";
   static final String LOCK_EFFECTS =
@@ -182,22 +180,21 @@ final class EquipmentIdentificationValues {
       CatalystSpec spec)
       throws SQLException {
     boolean goodPool = parseCatalystPoolMode(spec.useEffect());
-    if (!matchesTargetItemType(spec.paramKeys(), spec.paramValues(), gear.part(), details.equipCategory())) {
-      throw new IllegalArgumentException("Catalyst target item type mismatch");
-    }
-    var gradeRange = parseLimitRange(spec.targetLimitGrade());
-    if (!isUnlimited(gradeRange) && !gradeRange.has(gradeRank(gear.grade()))) {
-      throw new IllegalArgumentException("Catalyst target grade out of range");
-    }
-    var itemLevelRange = parseLimitRange(spec.targetLimitItemLevel());
-    if (!isUnlimited(itemLevelRange) && !itemLevelRange.has(gear.level())) {
-      throw new IllegalArgumentException("Catalyst target item level out of range");
-    }
-    var charLevelRange = parseLimitRange(spec.limitLevel());
-    if (!isUnlimited(charLevelRange) && !charLevelRange.has(readCharacterLevel(connection, owner))) {
-      throw new IllegalArgumentException("Character level out of catalyst limit");
-    }
+    validateTargetConstraints(connection, owner, gear, details, spec);
     return goodPool;
+  }
+
+  static void validateTargetConstraints(
+      Connection connection,
+      long owner,
+      RepairAndOptionService.Gear gear,
+      Base details,
+      CatalystSpec spec)
+      throws SQLException {
+    String violation = targetConstraintViolation(connection, owner, gear, details, spec);
+    if (violation != null) {
+      throw new IllegalArgumentException(violation);
+    }
   }
 
   private static boolean matchesItemLimits(
@@ -207,19 +204,32 @@ final class EquipmentIdentificationValues {
       Base details,
       CatalystSpec spec)
       throws SQLException {
+    return targetConstraintViolation(connection, owner, gear, details, spec) == null;
+  }
+
+  private static String targetConstraintViolation(
+      Connection connection,
+      long owner,
+      RepairAndOptionService.Gear gear,
+      Base details,
+      CatalystSpec spec)
+      throws SQLException {
     if (!matchesTargetItemType(spec.paramKeys(), spec.paramValues(), gear.part(), details.equipCategory())) {
-      return false;
+      return "Catalyst target item type mismatch";
     }
     var gradeRange = parseLimitRange(spec.targetLimitGrade());
     if (!isUnlimited(gradeRange) && !gradeRange.has(gradeRank(gear.grade()))) {
-      return false;
+      return "Catalyst target grade out of range";
     }
     var itemLevelRange = parseLimitRange(spec.targetLimitItemLevel());
     if (!isUnlimited(itemLevelRange) && !itemLevelRange.has(gear.level())) {
-      return false;
+      return "Catalyst target item level out of range";
     }
     var charLevelRange = parseLimitRange(spec.limitLevel());
-    return isUnlimited(charLevelRange) || charLevelRange.has(readCharacterLevel(connection, owner));
+    if (!isUnlimited(charLevelRange) && !charLevelRange.has(readCharacterLevel(connection, owner))) {
+      return "Character level out of catalyst limit";
+    }
+    return null;
   }
 
   private static boolean parseCatalystPoolMode(String useEffect) {
@@ -891,9 +901,6 @@ final class EquipmentIdentificationValues {
       consumedOut.add(consumeEligibleItem(
           connection, owner, gear, details, protectorId, PROTECTOR_EFFECTS, false, 0,
           "Missing eligible reidentify protector"));
-    }
-    if (!evaluationId.isBlank()) {
-      rejectUnsupportedEvaluationScroll(connection, owner, evaluationId);
     }
     return new ReidentifyBundle(locked, catalyst.goodPool());
   }

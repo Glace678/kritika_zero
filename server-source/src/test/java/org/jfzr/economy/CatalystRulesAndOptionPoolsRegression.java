@@ -32,6 +32,7 @@ public final class CatalystRulesAndOptionPoolsRegression {
     testSpecializedCategoryAndNonAddPools(tmp.resolve("pools.db"), res);
     testRouterSkipsExpiredCatalystStack(tmp.resolve("router.db"), res);
     testModifierReidentifyPoolsAndSegmentedLimits(tmp.resolve("modifiers.db"), res);
+    testAccessoryPartsAndModifierTargetConstraints(tmp.resolve("accessory.db"), res);
     System.out.println("ALL CATALYST SDB RULES & OPTION POOLS REGRESSION CHECKS PASSED!");
   }
 
@@ -210,7 +211,108 @@ public final class CatalystRulesAndOptionPoolsRegression {
           && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=206") == protBefore,
           "rejected modifier reidentify must atomically roll back catalyst and protector");
     }
-    System.out.println("PASS [4/4]: 修饰重鉴定真实池模式、无保护石直落、分段保护石与 0xD73C 记账");
+    System.out.println("PASS [4/5]: 修饰重鉴定真实池模式、无保护石直落、分段保护石与 0xD73C 记账");
+  }
+
+  private static void testAccessoryPartsAndModifierTargetConstraints(Path dbPath, Path res)
+      throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      createSchema(db);
+      seedBaseLimitRows(db);
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(31,'Neck_Rare_60','EQUIPMENT_TAB','NECK','','60',100.0,'true',NULL,NULL,'','','','','','',''),"
+          + "(32,'Ear_Rare_60','EQUIPMENT_TAB','EAR','','60',100.0,'true',NULL,NULL,'','','','','','',''),"
+          + "(33,'Finger_Rare_60','EQUIPMENT_TAB','FINGER','','60',100.0,'true',NULL,NULL,'','','','','','',''),"
+          + "(34,'Head_Rare_60','EQUIPMENT_TAB','HEAD','','60',100.0,'true',NULL,NULL,'','','','','','',''),"
+          + "(35,'Cat_Acc_Good','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ACCESSORY','(1,5)','(50,70)','(60,75)'),"
+          + "(36,'Cat_Acc_Normal','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ACCESSORY','(0,0)','(0,0)','(0,0)'),"
+          + "(37,'Prot_Acc','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','ACCESSORY','(1,5)','(50,70)','(60,75)'),"
+          + "(38,'Prot_All','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','ALL','(0,0)','(0,0)','(0,0)')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(106,1,5,5,1006,1,'Neck_Rare_60',31,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
+          + "(107,1,6,6,1007,1,'Ear_Rare_60',32,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
+          + "(108,1,7,7,1008,1,'Finger_Rare_60',33,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
+          + "(109,1,8,8,1009,1,'Head_Rare_60',34,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
+          + "(211,1,3,3,2011,1,'Cat_Acc_Good',35,'RARE',0.0,10,0,1,NULL,'2099-01-01 00:00:00'),"
+          + "(212,1,4,4,2012,1,'Cat_Acc_Normal',36,'RARE',0.0,10,0,1,NULL,'2099-01-01 00:00:00'),"
+          + "(213,1,5,5,2013,1,'Prot_Acc',37,'RARE',0.0,10,0,1,NULL,'2099-01-01 00:00:00'),"
+          + "(214,1,6,6,2014,1,'Prot_All',38,'RARE',0.0,10,0,1,NULL,'2099-01-01 00:00:00')");
+      exec(db, "INSERT INTO equipment_instance_status VALUES(109,'STATUS','AttackPower',77.0,'p3:SDB-identify')");
+      var svc = new RepairAndOptionService(db, res);
+
+      // 1. SDB accessory parts NECK / EAR / FINGER (empty EquipCategory) pass TargetItemType=ACCESSORY
+      //    in both reidentifyBag and reidentifyWithModifiers.
+      int[] accSlots = {5, 6, 7};
+      long[] accIds = {106L, 107L, 108L};
+      for (int i = 0; i < accSlots.length; i++) {
+        svc.reidentifyBag(1L, 0, accSlots[i], "Cat_Acc_Normal", 40L + i);
+        req(queryStats(db, accIds[i]).contains("NormalOpt=12.0"),
+            "reidentifyBag ACCESSORY normal catalyst must accept SDB part slot " + accSlots[i]);
+        var modRes = svc.reidentifyWithModifiers(
+            1L, 0, accSlots[i], "Cat_Acc_Good",
+            new RepairAndOptionService.ReidentifyModifiers("Prot_Acc", "", java.util.Map.of()),
+            50L + i, 0xD73C);
+        req(modRes.pending() && modRes.candidateOptions().containsKey("GoodOpt"),
+            "reidentifyWithModifiers ACCESSORY catalyst+protector must accept SDB part slot " + accSlots[i]);
+        svc.confirmPendingReidentify(1L, accIds[i], true);
+        req(queryStats(db, accIds[i]).contains("GoodOpt=50.0"),
+            "confirmed ACCESSORY modifier reidentify must persist GoodOpt for slot " + accSlots[i]);
+      }
+
+      // 2. TargetItemType=WEAPON catalyst on HEAD armor via reidentifyWithModifiers -> atomic reject.
+      long wepCatBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201");
+      long protAllBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=214");
+      String headBefore = queryStats(db, 109L);
+      expectReject(
+          () -> svc.reidentifyWithModifiers(
+              1L, 0, 8, "Cat_Limited",
+              new RepairAndOptionService.ReidentifyModifiers("Prot_All", "", java.util.Map.of()),
+              61L, 0xD73C),
+          "WEAPON catalyst on HEAD armor via reidentifyWithModifiers must reject");
+      req(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == wepCatBefore
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=214") == protAllBefore
+          && headBefore.equals(queryStats(db, 109L)),
+          "WEAPON catalyst on HEAD reject must roll back all items and preserve stats");
+
+      // 3. Segmented (1,5)/(50,70)/(60,75) catalyst via reidentifyWithModifiers: in-range passes, out-of-range rejects.
+      var inRange = svc.reidentifyWithModifiers(
+          1L, 0, 0, "Cat_Limited",
+          new RepairAndOptionService.ReidentifyModifiers("Prot_All", "", java.util.Map.of()),
+          62L, 0xDAFF);
+      req(inRange.pending() && inRange.candidateOptions().containsKey("GoodOpt"),
+          "segmented (50,70) catalyst in reidentifyWithModifiers must pass on RARE Lv60 weapon");
+      svc.confirmPendingReidentify(1L, 101L, false);
+
+      long catAfterPass = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201");
+      long protAfterPass = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=214");
+      // Lv40 weapon out of (50,70)
+      expectReject(
+          () -> svc.reidentifyWithModifiers(
+              1L, 0, 3, "Cat_Limited",
+              new RepairAndOptionService.ReidentifyModifiers("Prot_All", "", java.util.Map.of()),
+              63L, 0xDAFF),
+          "Lv40 weapon out of (50,70) via reidentifyWithModifiers must reject");
+      // MYTH weapon out of (1,5)
+      expectReject(
+          () -> svc.reidentifyWithModifiers(
+              1L, 0, 2, "Cat_Limited",
+              new RepairAndOptionService.ReidentifyModifiers("Prot_All", "", java.util.Map.of()),
+              64L, 0xDAFF),
+          "MYTH weapon out of (1,5) via reidentifyWithModifiers must reject");
+      // Character level 50 out of (60,75)
+      exec(db, "UPDATE game_character SET level=50 WHERE id=1");
+      expectReject(
+          () -> svc.reidentifyWithModifiers(
+              1L, 0, 0, "Cat_Limited",
+              new RepairAndOptionService.ReidentifyModifiers("Prot_All", "", java.util.Map.of()),
+              65L, 0xDAFF),
+          "char level 50 out of (60,75) via reidentifyWithModifiers must reject");
+      req(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == catAfterPass
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=214") == protAfterPass,
+          "out-of-range segmented catalyst rejects in reidentifyWithModifiers must not consume items");
+    }
+    System.out.println("PASS [5/5]: 原版 SDB 饰品部位 NECK/EAR/FINGER 与修饰路径跨部位/分段区间原子校验");
   }
 
   private static void seedBaseLimitRows(Database db) throws Exception {
@@ -348,6 +450,26 @@ public final class CatalystRulesAndOptionPoolsRegression {
             + "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/><EquipCategory value=\"KATANA\"/><Id value=\"\"/>"
             + "<OptionDetails/><GoodOptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
             + "<Statuses><item><IncreaseType value=\"MULTIPLY\"/><Id value=\"AttackPower\"/><ValueRange value=\"(1.5, 1.5)\"/><Probability value=\"1.0\"/></item></Statuses></item></GoodOptionDetails></item>"
+            + "<item><EquipPart value=\"NECK\"/><Grade value=\"RARE\"/><EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
+            + "<Statuses><item><IncreaseType value=\"ADD\"/><Id value=\"NormalOpt\"/><ValueRange value=\"(12, 12)\"/><Probability value=\"1.0\"/></item></Statuses></item></OptionDetails>"
+            + "<GoodOptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
+            + "<Statuses><item><IncreaseType value=\"ADD\"/><Id value=\"GoodOpt\"/><ValueRange value=\"(50, 50)\"/><Probability value=\"1.0\"/></item></Statuses></item></GoodOptionDetails></item>"
+            + "<item><EquipPart value=\"EAR\"/><Grade value=\"RARE\"/><EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
+            + "<Statuses><item><IncreaseType value=\"ADD\"/><Id value=\"NormalOpt\"/><ValueRange value=\"(12, 12)\"/><Probability value=\"1.0\"/></item></Statuses></item></OptionDetails>"
+            + "<GoodOptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
+            + "<Statuses><item><IncreaseType value=\"ADD\"/><Id value=\"GoodOpt\"/><ValueRange value=\"(50, 50)\"/><Probability value=\"1.0\"/></item></Statuses></item></GoodOptionDetails></item>"
+            + "<item><EquipPart value=\"FINGER\"/><Grade value=\"RARE\"/><EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
+            + "<Statuses><item><IncreaseType value=\"ADD\"/><Id value=\"NormalOpt\"/><ValueRange value=\"(12, 12)\"/><Probability value=\"1.0\"/></item></Statuses></item></OptionDetails>"
+            + "<GoodOptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
+            + "<Statuses><item><IncreaseType value=\"ADD\"/><Id value=\"GoodOpt\"/><ValueRange value=\"(50, 50)\"/><Probability value=\"1.0\"/></item></Statuses></item></GoodOptionDetails></item>"
+            + "<item><EquipPart value=\"HEAD\"/><Grade value=\"RARE\"/><EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
+            + "<Statuses><item><IncreaseType value=\"ADD\"/><Id value=\"NormalOpt\"/><ValueRange value=\"(12, 12)\"/><Probability value=\"1.0\"/></item></Statuses></item></OptionDetails>"
+            + "<GoodOptionDetails><item><LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(1, 1)\"/>"
+            + "<Statuses><item><IncreaseType value=\"ADD\"/><Id value=\"GoodOpt\"/><ValueRange value=\"(50, 50)\"/><Probability value=\"1.0\"/></item></Statuses></item></GoodOptionDetails></item>"
             + "</item></root>");
     Files.writeString(itemDir.resolve("IdentifyUnsealCostInfo.xml"),
         "<root><item><IdentifyCost><item><CostType value=\"IDENTIFY\"/><Grade value=\"RARE\"/>"

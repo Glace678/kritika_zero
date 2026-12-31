@@ -118,7 +118,8 @@ public final class ReidentifyPendingConfirmRegression {
       verifyImmediateApplyWithoutProtector(dbPath);
       verifyProtectorStagedCancelAndRelogConfirm(dbPath);
       verifyAllInOneWithProtectorAnd328C(dbPath);
-      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (7/7)!");
+      verifySdbAccessoryPartsReidentify(dbPath);
+      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (8/8)!");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -174,8 +175,14 @@ public final class ReidentifyPendingConfirmRegression {
                         "",
                         List.of(Map.entry(0L, "AttackPower")))))) {
           var replies = dispatchAndDrain(ctx, session, channel, bad);
-          req(findReidentifyResult(replies) == 1,
-              "armor catalyst on weapon must return 0x3234 result=1");
+          if (bad.opcode() == 0xD73C) {
+            var res = findReidentifyAllInOneResult(replies);
+            req(res != null && res.result() == 1,
+                "armor catalyst on weapon 0xD73C must return 0xE45E result=1");
+          } else {
+            req(findReidentifyResult(replies) == 1,
+                "armor catalyst on weapon 0xDAFF must return 0x3234 result=1");
+          }
           req(stackCount(db, 5107L) == armorBefore, "armor catalyst must roll back on reject");
           req(stackCount(db, 5103L) == lockBefore, "lock stone must roll back on reject");
           req(stackCount(db, 5104L) == protectBefore, "protector must roll back on reject");
@@ -273,8 +280,9 @@ public final class ReidentifyPendingConfirmRegression {
                     0xD73C,
                     buildReidentifyPayload(
                         "Reidentify_All_01", "Reidentify_Protect_01", 0L, 0, "", List.of())));
-        req(findReidentifyResult(stagedNormal) == 0,
-            "normal catalyst + protector 0xD73C must succeed");
+        var stagedNormalRes = findReidentifyAllInOneResult(stagedNormal);
+        req(stagedNormalRes != null && stagedNormalRes.result() == 0,
+            "normal catalyst + protector 0xD73C must succeed with 0xE45E result=0");
         req(pendingCount(db, 101L, 5101L) == 1, "protector 0xD73C must stage pending row");
         String normalJson = queryString(
             db, "SELECT candidate_options_json FROM pending_reidentify_options WHERE character_id=101 AND instance_id=5101");
@@ -547,7 +555,63 @@ public final class ReidentifyPendingConfirmRegression {
         channel.finishAndReleaseAll();
       }
     }
-    System.out.println("PASS [7/7]: Protected 0xD73C ReidentifyAllInOne + 0x328C confirm compatibility");
+    System.out.println("PASS [7/8]: Protected 0xD73C ReidentifyAllInOne + 0x328C confirm compatibility");
+  }
+
+  private static void verifySdbAccessoryPartsReidentify(Path dbPath) throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        long accCatBefore = stackCount(db, 5109L);
+        String weaponBefore = queryStats(db, 5101L);
+
+        // 1. TargetItemType=ACCESSORY catalyst must reject MAIN_WEAPON atomically.
+        var badWeapon =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xD73C,
+                    buildReidentifyPayload("Reidentify_Acc_01", "", 0L, 0, "", List.of())));
+        var badWeaponRes = findReidentifyAllInOneResult(badWeapon);
+        req(badWeaponRes != null && badWeaponRes.result() == 1,
+            "ACCESSORY catalyst on MAIN_WEAPON 0xD73C must return 0xE45E result=1");
+        req(stackCount(db, 5109L) == accCatBefore,
+            "ACCESSORY catalyst stack must remain unchanged on weapon reject");
+        req(weaponBefore.equals(queryStats(db, 5101L)),
+            "MAIN_WEAPON stats must remain unchanged on ACCESSORY catalyst reject");
+
+        // 2. EquipPart=NECK (empty EquipCategory) passes TargetItemType=ACCESSORY on 0xDAFF + protector + 0x9F4C confirm.
+        var stagedNeck =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_Acc_01", "Reidentify_Protect_01", 0L, 2, "", List.of())));
+        req(findReidentifyResult(stagedNeck) == 0,
+            "NECK accessory with ACCESSORY catalyst + protector on 0xDAFF must succeed");
+        req(pendingCount(db, 101L, 5108L) == 1,
+            "NECK protected 0xDAFF must stage pending row");
+        var confirmNeck =
+            dispatchAndDrain(ctx, session, channel, nativePacket(0x9F4C, new byte[] {1}));
+        req(confirmNeck.stream().anyMatch(p -> p.opcode() == 60812),
+            "0x9F4C confirm=true on NECK must push equipment snapshot");
+        req(pendingCount(db, 101L, 5108L) == 0,
+            "0x9F4C confirm=true on NECK must clear pending row");
+        String afterNeck = queryStats(db, 5108L);
+        req(afterNeck.equals("AttackPower=10.0;CriticalDamage=88.0;"),
+            "NECK confirmed stats must apply GoodOptionDetails, got: " + afterNeck);
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [8/8]: SDB accessory NECK passes TargetItemType=ACCESSORY on 0xDAFF/0x9F4C and rejects weapon");
   }
 
   private static void resetWeaponStats(Database db) throws Exception {
@@ -1094,35 +1158,16 @@ public final class ReidentifyPendingConfirmRegression {
       st.execute("DELETE FROM ShopInfo");
       st.execute("INSERT INTO ShopInfo VALUES(1,'Test_Craft_Shop',1)");
       st.execute(
-          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
-              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
-              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
-      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,64,0,'GeneralInfo_CN.xml')");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, scope TEXT, tab_value INTEGER)");
-      st.execute("DELETE FROM inventory_tab_map");
-      st.execute(
-          "INSERT INTO inventory_tab_map VALUES"
-              + "('EQUIPMENT_TAB','ROLE',0),('CONSUME_TAB','ROLE',1),('MATERIAL_TAB','ROLE',2)");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT DEFAULT '')");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS DisassemblyOutput("
-              + "row_id INTEGER PRIMARY KEY, _parent_row_id TEXT, _parent_table TEXT, "
-              + "_ordinal TEXT, ItemId TEXT, QuantityRange TEXT)");
-      st.execute("INSERT INTO ItemDisassemblyInfo VALUES(1,'Mat','')");
-      st.execute("INSERT INTO DisassemblyOutput VALUES(1,'1','ItemDisassemblyInfo','0','Mat','(1,1)')");
-      st.execute(
           "INSERT INTO ItemInfo VALUES"
-              + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'',''),"
-              + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(103,'Reidentify_Lock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(106,'Reidentify_All_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(107,'Reidentify_Armor_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ARMOR','(0,0)','(0,0)','(0,0)','RARE',99,0,'','')");
+              + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'','','true'),"
+              + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(103,'Reidentify_Lock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(106,'Reidentify_All_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(107,'Reidentify_Armor_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ARMOR','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(108,'Neck_Reid_01','EQUIPMENT_TAB','NECK','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'','','true'),"
+              + "(109,'Reidentify_Acc_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ACCESSORY','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true')");
       st.execute(
           "INSERT INTO character_inventory(id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
               + "(5101,101,0,95101,101,'Weapon_Reid_01',0,0,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
@@ -1131,11 +1176,14 @@ public final class ReidentifyPendingConfirmRegression {
               + "(5104,101,2,95104,104,'Reidentify_Protect_01',1,2,10,0,0,'RARE',0,''),"
               + "(5105,101,3,95105,105,'Reidentify_Eval_01',1,3,3,0,0,'RARE',0,''),"
               + "(5106,101,4,95106,106,'Reidentify_All_01',1,4,10,0,0,'RARE',0,''),"
-              + "(5107,101,5,95107,107,'Reidentify_Armor_01',1,5,5,0,0,'RARE',0,'')");
+              + "(5107,101,5,95107,107,'Reidentify_Armor_01',1,5,5,0,0,'RARE',0,''),"
+              + "(5108,101,2,95108,108,'Neck_Reid_01',0,2,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
+              + "(5109,101,6,95109,109,'Reidentify_Acc_01',1,6,5,0,0,'RARE',0,'')");
       st.execute(
           "INSERT INTO equipment_instance_status VALUES"
               + "(5101,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
               + "(5101,'STATUS','CriticalRating',45.0,'p3:SDB-identify'),"
+              + "(5108,'STATUS','AttackPower',55.0,'p3:SDB-identify'),"
               + "(5110,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
               + "(5111,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
               + "(5112,'STATUS','AttackPower',123.5,'p3:SDB-identify')");
@@ -1174,6 +1222,27 @@ public final class ReidentifyPendingConfirmRegression {
     Files.writeString(
         dbDir.resolve("IdentifyTest.xml"),
         "<root><item><item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails><item>"
+            + "<LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(2, 2)\"/>"
+            + "<EventOptionCountRange value=\"(0, 0)\"/><MasteryStatusCountRange value=\"(0, 0)\"/>"
+            + "<Statuses>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"AttackPower\"/>"
+            + "<ValueRange value=\"(10, 10)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"MaxHp\"/>"
+            + "<ValueRange value=\"(50, 50)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses>"
+            + "</item></OptionDetails><GoodOptionDetails><item>"
+            + "<LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(2, 2)\"/>"
+            + "<EventOptionCountRange value=\"(0, 0)\"/><MasteryStatusCountRange value=\"(0, 0)\"/>"
+            + "<Statuses>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"AttackPower\"/>"
+            + "<ValueRange value=\"(10, 10)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"CriticalDamage\"/>"
+            + "<ValueRange value=\"(88, 88)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses>"
+            + "</item></GoodOptionDetails></item>"
+            + "<item><EquipPart value=\"NECK\"/><Grade value=\"RARE\"/>"
             + "<EquipCategory value=\"\"/><Id value=\"\"/>"
             + "<OptionDetails><item>"
             + "<LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(2, 2)\"/>"
