@@ -396,6 +396,8 @@ final class SessionGatewayRouter {
       }
       session.leaveStageRoom();
       P12CombatReports.clearState(session);
+      StageLoadRouter.clearLoadedMark(session);
+      StageLifecycleRouter.clearEntryInProgress(session);
       Phase8GameplayRouter.clearAwakeningState(session.characterId());
     }
   }
