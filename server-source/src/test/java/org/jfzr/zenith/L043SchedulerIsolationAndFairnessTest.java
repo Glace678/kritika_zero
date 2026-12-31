@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更调度器隔离或预算逻辑后须重跑本测试及 PhaseCCombatAiRegression。
 package org.jfzr.zenith;
 
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -12,6 +13,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import org.jfzr.combat.ai.MonsterAiBrain;
 import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
@@ -28,6 +30,7 @@ public final class L043SchedulerIsolationAndFairnessTest {
 
   public static void main(String[] args) throws Exception {
     verifyTargetSupplierExceptionIsolation();
+    verifyMultiTargetSupplierExceptionIsolation();
     verifySingleMonsterExceptionIsolation();
     verifyRegistrationCap();
     verifyTimeSliceBudgetAndThousandMonsterFairness();
@@ -85,6 +88,58 @@ public final class L043SchedulerIsolationAndFairnessTest {
       scheduled.register(new MonsterAiBrain(102, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
       check(recoveredLatch.await(3L, TimeUnit.SECONDS),
           "targetSupplier 连续抛 RuntimeException 后后台调度线程仍保持存活并恢复");
+    }
+  }
+
+  private static void verifyMultiTargetSupplierExceptionIsolation() {
+    MonsterAiScheduler.TargetSnapshot p1 =
+        new MonsterAiScheduler.TargetSnapshot(11, 80.0, 0.0, true);
+    MonsterAiScheduler.TargetSnapshot p2 =
+        new MonsterAiScheduler.TargetSnapshot(12, 120.0, 0.0, true);
+    AtomicReference<Supplier<List<MonsterAiScheduler.TargetSnapshot>>> provider =
+        new AtomicReference<>(() -> List.of(p1, p2));
+    try (MonsterAiScheduler scheduler =
+        MonsterAiScheduler.withMultiTargets(() -> provider.get().get(), null, null)) {
+      MonsterAiBrain mob = new MonsterAiBrain(111, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0);
+      check(scheduler.register(mob), "多目标调度器正常注册怪物成功");
+      scheduler.tickOnce(100L);
+      scheduler.tickOnce(400L);
+      check(mob.state() == MonsterAiBrain.State.APPROACH, "多目标正常快照下进入 APPROACH");
+
+      provider.set(() -> {
+        throw new IllegalStateException("模拟多目标 targetsSupplier 运行时异常");
+      });
+      List<MonsterAiBrain.AiEvent> degradedEvents = scheduler.tickOnce(500L);
+      check(!degradedEvents.isEmpty() && mob.state() == MonsterAiBrain.State.IDLE,
+          "withMultiTargets 抛 RuntimeException 时房间怪物应完成单帧调度并降级无目标");
+
+      provider.set(() -> List.of(p1, p2));
+      List<MonsterAiBrain.AiEvent> recoveredEvents = scheduler.tickOnce(600L);
+      check(!recoveredEvents.isEmpty() && mob.state() == MonsterAiBrain.State.AGGRO,
+          "withMultiTargets 恢复后怪物应重新进入 AGGRO");
+
+      provider.set(() -> null);
+      scheduler.tickOnce(700L);
+      check(mob.state() == MonsterAiBrain.State.IDLE, "withMultiTargets 返回 null 应安全降级无目标");
+
+      provider.set(() -> Arrays.asList(
+          null,
+          MonsterAiScheduler.TargetSnapshot.NONE,
+          new MonsterAiScheduler.TargetSnapshot(13, Double.NaN, 0.0, true)));
+      scheduler.tickOnce(800L);
+      check(mob.state() == MonsterAiBrain.State.IDLE,
+          "withMultiTargets 返回含 null 或无效元素列表应安全过滤为无目标");
+
+      provider.set(() -> {
+        throw new AssertionError("模拟多目标提供者致命断言错误");
+      });
+      boolean errorPropagated = false;
+      try {
+        scheduler.tickOnce(900L);
+      } catch (AssertionError expected) {
+        errorPropagated = true;
+      }
+      check(errorPropagated, "withMultiTargets 抛出 AssertionError 必须向外传播而不被吞掉");
     }
   }
 

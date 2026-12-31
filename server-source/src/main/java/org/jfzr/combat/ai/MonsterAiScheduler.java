@@ -82,7 +82,6 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private final int threadCount;
   private final int maxActors;
   private final long tickBudgetNanos;
-  private final Supplier<TargetSnapshot> targetSupplier;
   private volatile Supplier<List<TargetSnapshot>> targetsSupplier;
   private final MonsterAiOutbox outbox;
   private final AtomicLong lastSupplierWarnNanos = new AtomicLong(Long.MIN_VALUE);
@@ -157,7 +156,6 @@ public final class MonsterAiScheduler implements AutoCloseable {
     this.threadCount = Math.clamp(threadCount, 1, MAX_THREADS);
     this.maxActors = maxActors;
     this.tickBudgetNanos = tickBudgetNanos;
-    this.targetSupplier = targetSupplier != null ? targetSupplier : () -> TargetSnapshot.NONE;
     this.targetsSupplier = wrapSingleTargetSupplier(targetSupplier);
     this.outbox = new MonsterAiOutbox(eventListener, packetEmitter);
   }
@@ -478,8 +476,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
     recordMonotonicNowMs(nowMs);
-    List<TargetSnapshot> candidates = filterValidTargets(targetsSupplier.get());
-    TargetSnapshot target = candidates.isEmpty() ? TargetSnapshot.NONE : candidates.getFirst();
+    List<TargetSnapshot> candidates = resolveTargetSnapshots();
     List<MonsterAiBrain.AiEvent> events = new ArrayList<>();
     int cursor = resumeFromCursor ? tickCursor : lastGranted;
     TickFrame frame = new TickFrame();
@@ -506,15 +503,14 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return valid;
   }
 
-  private TargetSnapshot resolveTargetSnapshot() {
+  private List<TargetSnapshot> resolveTargetSnapshots() {
     try {
-      TargetSnapshot provided = targetSupplier.get();
-      return provided == null ? TargetSnapshot.NONE : provided;
+      return filterValidTargets(targetsSupplier.get());
     } catch (RuntimeException failure) {
       if (shouldWarn(lastSupplierWarnNanos)) {
-        log.warn("[ai] Target supplier failed; degrading to TargetSnapshot.NONE", failure);
+        log.warn("[ai] Target supplier failed; degrading to empty target list", failure);
       }
-      return TargetSnapshot.NONE;
+      return List.of();
     }
   }
 
