@@ -1366,6 +1366,10 @@ final class CashShopStore {
     if ((cashAmount > 0L && cashAfter < 0L) || (boundAmount > 0L && boundAfter < 0L)) {
       throw new BusinessRejectionException("Negative cash balance after credit");
     }
+    if ((cashAmount > 0L && cashAfter > Integer.MAX_VALUE)
+        || (boundAmount > 0L && boundAfter > Integer.MAX_VALUE)) {
+      throw new BusinessRejectionException("Cash balance exceeds 32-bit bound after credit");
+    }
   }
 
   private static void assertAccountCreditBalances(

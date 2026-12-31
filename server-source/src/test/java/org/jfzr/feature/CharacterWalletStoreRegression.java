@@ -6,9 +6,15 @@ package org.jfzr.feature;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 
 public final class CharacterWalletStoreRegression {
   private CharacterWalletStoreRegression() {}
@@ -25,7 +31,10 @@ public final class CharacterWalletStoreRegression {
     checkMissingAccountTableBoundCashThrows(root.resolve("missing-account-table.sqlite"));
     checkClosedDatabaseBoundCashThrows(root.resolve("closed-bound-cash.sqlite"));
     checkCharacterDaoMaxSlotsAndNextFreeSlot(root.resolve("character-slots.sqlite"));
-    System.out.println("PASS CharacterWalletStore gold failure propagation and legacy boundCashPoint fallback");
+    checkRebateClaimExact32BitBoundarySucceeds(root.resolve("rebate-exact-max.sqlite"));
+    checkRebateClaimOverflowRejectsAndRollsBack(root.resolve("rebate-overflow.sqlite"));
+    checkCreditJournalRejects32BitUpperBound(root.resolve("credit-journal-overflow.sqlite"));
+    System.out.println("PASS CharacterWalletStore gold failure propagation, legacy boundCashPoint fallback, and rebate 32-bit overflow guard");
   }
 
   private static void checkNormalAndMissingGold(Path dbPath) throws Exception {
@@ -196,6 +205,208 @@ public final class CharacterWalletStoreRegression {
       require(
           dao.maxCharacterSlots("slot_tester") == 16,
           "maxCharacterSlots must be capped at 8 + 8 = 16");
+    }
+  }
+
+  private static void checkRebateClaimExact32BitBoundarySucceeds(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao stateDao = seedRebateAccountFixture(db, 101L, 1001, 2_147_483_640L);
+      insertPendingRebate(db, 1L, 101L, 1001, 7L);
+
+      P12EconomyService.RebateClaimResult result =
+          P12EntitlementTransactions.claimPendingRebatesAtomic(stateDao, 1001, 0L);
+      require(result.claimed(), "exact Integer.MAX_VALUE rebate claim should succeed");
+      require(result.resultCode() == 0, "exact boundary resultCode should be 0");
+      require(result.claimedCount() == 1, "exact boundary claimedCount should be 1");
+      require(result.claimedPoints() == 7L, "exact boundary claimedPoints should be 7");
+      require(result.cashPointAfter() == Integer.MAX_VALUE, "cashPointAfter should equal Integer.MAX_VALUE");
+
+      FeatureDb wallet = new FeatureDb(db);
+      AccountDao accountDao = new AccountDao(db);
+      require(wallet.cashPoint(101L) == Integer.MAX_VALUE, "CharacterWalletStore.cashPoint should read 2147483647");
+      require(accountDao.cashPoint(101L) == Integer.MAX_VALUE, "AccountDao.cashPoint should read 2147483647");
+      require(countRows(db, "p12_cashshop_point_ledger", "account_id = 101 AND status = 'CLAIMED'") == 1L,
+          "exact boundary ledger row should be CLAIMED");
+      require(countRows(db, "p12_cashshop_point_history", "account_id = 101") == 1L,
+          "exact boundary claim should insert 1 history row");
+      require(countRows(db, "economy_cash_double_entry_journal", "sink_account = 'account:101'") == 2L,
+          "exact boundary claim should write 2 unified ledger journal rows");
+    }
+  }
+
+  private static void checkRebateClaimOverflowRejectsAndRollsBack(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao stateDao = seedRebateAccountFixture(db, 201L, 2001, 2_147_483_640L);
+      insertPendingRebate(db, 10L, 201L, 2001, 8L);
+      assertRebateOverflowRolledBack(db, stateDao, 201L, 2001, 2_147_483_640L, 1L, "single +1 overflow");
+
+      seedExtraRebateAccount(db, 202L, 2002, 2_147_483_640L);
+      insertPendingRebate(db, 11L, 202L, 2002, 4L);
+      insertPendingRebate(db, 12L, 202L, 2002, 4L);
+      assertRebateOverflowRolledBack(db, stateDao, 202L, 2002, 2_147_483_640L, 2L, "multi-row balance overflow");
+
+      seedExtraRebateAccount(db, 203L, 2003, 0L);
+      insertPendingRebate(db, 13L, 203L, 2003, 1_500_000_000L);
+      insertPendingRebate(db, 14L, 203L, 2003, 1_000_000_000L);
+      assertRebateOverflowRolledBack(db, stateDao, 203L, 2003, 0L, 2L, "multi-row delta > Integer.MAX_VALUE");
+
+      seedExtraRebateAccount(db, 204L, 2004, -10L);
+      insertPendingRebate(db, 15L, 204L, 2004, 5L);
+      assertRebateOverflowRolledBack(db, stateDao, 204L, 2004, -10L, 1L, "negative existing cash_point");
+    }
+  }
+
+  private static void assertRebateOverflowRolledBack(
+      Database db,
+      P12WaveStateDao stateDao,
+      long accountId,
+      int characterId,
+      long expectedCash,
+      long expectedPendingRows,
+      String scenario)
+      throws Exception {
+    P12EconomyService.RebateClaimResult result =
+        P12EntitlementTransactions.claimPendingRebatesAtomic(stateDao, characterId, 0L);
+    require(!result.claimed(), "overflow claim must be rejected for " + scenario);
+    require(result.resultCode() == 1, "overflow claim resultCode must be 1 for " + scenario);
+    require(result.claimedCount() == 0 && result.claimedPoints() == 0L,
+        "overflow claim must report zero claimed rows/points for " + scenario);
+
+    require(queryLong(db, "SELECT cash_point FROM account WHERE id = ?", accountId) == expectedCash,
+        "account.cash_point must remain unchanged for " + scenario);
+    if (expectedCash >= 0L) {
+      FeatureDb wallet = new FeatureDb(db);
+      AccountDao accountDao = new AccountDao(db);
+      require(wallet.cashPoint(accountId) == (int) expectedCash,
+          "CharacterWalletStore.cashPoint mismatch after rollback for " + scenario);
+      require(accountDao.cashPoint(accountId) == (int) expectedCash,
+          "AccountDao.cashPoint mismatch after rollback for " + scenario);
+    }
+    require(
+        countRows(db, "p12_cashshop_point_ledger", "account_id = " + accountId + " AND status = 'PENDING' AND claimed_at = 0")
+            == expectedPendingRows,
+        "all rebate rows must remain PENDING after rollback for " + scenario);
+    require(countRows(db, "p12_cashshop_point_history", "account_id = " + accountId) == 0L,
+        "no claim history should be written after rollback for " + scenario);
+    require(countJournalRowsIfTableExists(db, accountId) == 0L,
+        "no unified ledger journal should be written after rollback for " + scenario);
+  }
+
+  private static void checkCreditJournalRejects32BitUpperBound(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString());
+        Connection connection = db.open()) {
+      expectCreditJournalOverflow(
+          connection, 10L, 0L, (long) Integer.MAX_VALUE + 1L, 0L, "cashAfter > Integer.MAX_VALUE");
+      expectCreditJournalOverflow(
+          connection, 0L, 10L, 0L, (long) Integer.MAX_VALUE + 1L, "boundAfter > Integer.MAX_VALUE");
+    }
+  }
+
+  private static void expectCreditJournalOverflow(
+      Connection connection,
+      long cashAmount,
+      long boundAmount,
+      long cashAfter,
+      long boundAfter,
+      String scenario)
+      throws SQLException {
+    try {
+      CashShopStore.recordCashCreditJournalInTx(
+          connection,
+          P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+          null,
+          301L,
+          "p12_cashshop_rebate",
+          cashAmount,
+          boundAmount,
+          cashAfter,
+          boundAfter);
+      throw new AssertionError("expected BusinessRejectionException for " + scenario);
+    } catch (BusinessRejectionException rejected) {
+      require(
+          "Cash balance exceeds 32-bit bound after credit".equals(rejected.getMessage()),
+          "unexpected rejection message for " + scenario + ": " + rejected.getMessage());
+    }
+  }
+
+  private static P12WaveStateDao seedRebateAccountFixture(
+      Database db, long accountId, int characterId, long cashPoint) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute(
+          "CREATE TABLE account(id INTEGER PRIMARY KEY, cash_point INTEGER NOT NULL DEFAULT 0,"
+              + " bound_cash_point INTEGER NOT NULL DEFAULT 0)");
+      sql.execute(
+          "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+              + " delete_at TEXT)");
+    }
+    seedExtraRebateAccount(db, accountId, characterId, cashPoint);
+    P12WaveStateDao stateDao = new P12WaveStateDao(db);
+    P12EntitlementTransactions.ensurePointLedgerSchema(stateDao);
+    return stateDao;
+  }
+
+  private static void seedExtraRebateAccount(
+      Database db, long accountId, int characterId, long cashPoint) throws Exception {
+    try (var connection = db.open()) {
+      try (PreparedStatement stmt =
+          connection.prepareStatement("INSERT INTO account(id, cash_point, bound_cash_point) VALUES(?, ?, 0)")) {
+        stmt.setLong(1, accountId);
+        stmt.setLong(2, cashPoint);
+        stmt.executeUpdate();
+      }
+      try (PreparedStatement stmt =
+          connection.prepareStatement("INSERT INTO game_character(id, account_id, delete_at) VALUES(?, ?, NULL)")) {
+        stmt.setInt(1, characterId);
+        stmt.setLong(2, accountId);
+        stmt.executeUpdate();
+      }
+    }
+  }
+
+  private static void insertPendingRebate(
+      Database db, long purchaseLogId, long accountId, int characterId, long rebatePoints)
+      throws Exception {
+    String sql =
+        "INSERT INTO p12_cashshop_point_ledger("
+            + "purchase_log_id, account_id, character_id, oid_product, spent_points, rebate_points,"
+            + " status, created_at, claimed_at, updated_at)"
+            + " VALUES(?, ?, ?, 2001, 1000, ?, 'PENDING', 1700000000000, 0, 1700000000000)";
+    try (var connection = db.open(); PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, purchaseLogId);
+      stmt.setLong(2, accountId);
+      stmt.setInt(3, characterId);
+      stmt.setLong(4, rebatePoints);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static long countRows(Database db, String table, String whereClause) throws Exception {
+    try (var connection = db.open();
+        var stmt = connection.createStatement();
+        ResultSet rows = stmt.executeQuery("SELECT COUNT(*) FROM " + table + " WHERE " + whereClause)) {
+      return rows.next() ? rows.getLong(1) : 0L;
+    }
+  }
+
+  private static long countJournalRowsIfTableExists(Database db, long accountId) throws Exception {
+    try (var connection = db.open();
+        var stmt = connection.createStatement();
+        ResultSet rows =
+            stmt.executeQuery(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'economy_cash_double_entry_journal'")) {
+      if (!rows.next()) {
+        return 0L;
+      }
+    }
+    return countRows(db, "economy_cash_double_entry_journal", "sink_account = 'account:" + accountId + "'");
+  }
+
+  private static long queryLong(Database db, String sql, long param) throws Exception {
+    try (var connection = db.open(); PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, param);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
     }
   }
 
