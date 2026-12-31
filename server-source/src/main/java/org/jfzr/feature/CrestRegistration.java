@@ -148,6 +148,7 @@ final class CrestRegistration {
         require(one(connection, HAS, account, group.id()) == 1);
       }
     }
+    CollectionPassiveService.invalidateAccount(account);
     return source.crest();
   }
 }
