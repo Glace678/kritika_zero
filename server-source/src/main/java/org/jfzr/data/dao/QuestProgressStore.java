@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 
@@ -284,7 +285,8 @@ final class QuestProgressStore {
       boolean changed = QuestActionCoordinator.resetAbandonedQuest(connection, character, quest) > 0;
       List<RewardInventory.Removed> removed = List.of();
       if (changed) {
-        if (shouldClearAcceptRewardEvent(rule)) {
+        if (shouldClearAcceptRewardEvent(rule)
+            && canReclaimAcceptRewardItems(connection, character, rule)) {
           removed = reclaimAcceptRewardItems(connection, character, rule);
           clearAcceptRewardEvent(connection, character, rule);
         }
@@ -315,6 +317,44 @@ final class QuestProgressStore {
       }
     }
     return true;
+  }
+
+  private static boolean canReclaimAcceptRewardItems(
+      Connection connection, long character, QuestRulesDao.Rule rule) throws Exception {
+    var items = rule.reward("ACCEPT").child("ItemsToGive").pairs();
+    for (var entry : items.entrySet()) {
+      int qty = Integer.parseInt(entry.getValue());
+      if (qty <= 0) {
+        continue;
+      }
+      String itemId = entry.getKey();
+      long held = RewardInventory.count(connection, character, itemId, true);
+      if (held >= qty) {
+        continue;
+      }
+      if (!isQuestTabItem(connection, itemId)
+          || RewardInventory.totalCount(connection, character, itemId) != held) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean isQuestTabItem(Connection connection, String itemId) throws SQLException {
+    if (!tableExists(connection, "ItemInfo")) {
+      return false;
+    }
+    try (var find = connection.prepareStatement(
+        "SELECT InventoryTab FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1")) {
+      find.setString(1, itemId);
+      try (var rows = find.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        String tab = rows.getString(1);
+        return tab != null && "QUEST_TAB".equals(tab.trim().toUpperCase(Locale.ROOT));
+      }
+    }
   }
 
   private static List<RewardInventory.Removed> reclaimAcceptRewardItems(
