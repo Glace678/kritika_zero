@@ -107,6 +107,58 @@ final class GmDataOperations {
     return activeMutes;
   }
 
+  static String normalizeGmAccount(String raw) {
+    return raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+  }
+
+  private static void migrateGmRolesCaseInsensitive(Connection connection) throws SQLException {
+    var tableRows =
+        rows(
+            connection,
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='p9_gm_roles'");
+    if (tableRows.isEmpty()) {
+      return;
+    }
+    String ddl = String.valueOf(tableRows.getFirst().get("sql"));
+    boolean hasNocase = ddl.toUpperCase(Locale.ROOT).contains("COLLATE NOCASE");
+    long nonCanonical =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM p9_gm_roles WHERE account COLLATE BINARY != LOWER(TRIM(account))");
+    if (hasNocase && nonCanonical == 0) {
+      return;
+    }
+    update(connection, "DROP TABLE IF EXISTS p9_gm_roles_v2");
+    update(
+        connection,
+        "CREATE TABLE p9_gm_roles_v2("
+            + "account TEXT PRIMARY KEY COLLATE NOCASE, "
+            + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+            + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+    Set<String> seen = new HashSet<>();
+    for (var row :
+        rows(
+            connection,
+            "SELECT account,role,granted_at,granted_by FROM p9_gm_roles "
+                + "ORDER BY granted_at DESC, "
+                + "CASE role WHEN 'VIEWER' THEN 0 WHEN 'GM_OPERATOR' THEN 1 "
+                + "WHEN 'SUPER_ADMIN' THEN 2 ELSE 3 END ASC, rowid DESC")) {
+      String normalized = normalizeGmAccount(row.get("account") == null ? "" : String.valueOf(row.get("account")));
+      if (normalized.isEmpty() || !seen.add(normalized)) {
+        continue;
+      }
+      update(
+          connection,
+          "INSERT INTO p9_gm_roles_v2(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+          normalized,
+          row.get("role"),
+          row.get("granted_at"),
+          row.get("granted_by"));
+    }
+    update(connection, "DROP TABLE p9_gm_roles");
+    update(connection, "ALTER TABLE p9_gm_roles_v2 RENAME TO p9_gm_roles");
+  }
+
   static void ensureSchema(Connection connection) throws SQLException {
     update(
         connection,
@@ -137,10 +189,10 @@ final class GmDataOperations {
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_gm_roles("
-            + "account TEXT PRIMARY KEY, "
+            + "account TEXT PRIMARY KEY COLLATE NOCASE, "
             + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
             + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
-    normalizeLegacyGmRoles(connection);
+    migrateGmRolesCaseInsensitive(connection);
     update(
         connection,
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_p9_gm_roles_account_lower "
@@ -179,48 +231,6 @@ final class GmDataOperations {
             + "audit_id INTEGER NOT NULL, "
             + "sent_count INTEGER NOT NULL, "
             + "created_at INTEGER NOT NULL)");
-  }
-
-  private static void normalizeLegacyGmRoles(Connection connection) throws SQLException {
-    long dirtyCount =
-        scalar(
-            connection,
-            "SELECT COUNT(*) FROM ("
-                + "SELECT 1 FROM p9_gm_roles WHERE account <> LOWER(account) "
-                + "UNION ALL "
-                + "SELECT 1 FROM p9_gm_roles GROUP BY LOWER(account) HAVING COUNT(*) > 1)");
-    if (dirtyCount == 0L) {
-      return;
-    }
-    var allRows =
-        rows(
-            connection,
-            "SELECT LOWER(account) AS lower_account, account, role, granted_at, granted_by "
-                + "FROM p9_gm_roles "
-                + "ORDER BY LOWER(account) ASC, granted_at DESC, "
-                + "CASE role WHEN 'VIEWER' THEN 0 WHEN 'GM_OPERATOR' THEN 1 "
-                + "WHEN 'SUPER_ADMIN' THEN 2 ELSE 3 END ASC, rowid DESC");
-    Set<String> processed = new HashSet<>();
-    for (var row : allRows) {
-      String lowerAccount = String.valueOf(row.get("lower_account"));
-      if (!processed.add(lowerAccount)) {
-        continue;
-      }
-      update(
-          connection,
-          "DELETE FROM p9_gm_roles WHERE LOWER(account)=? AND account<>?",
-          lowerAccount,
-          lowerAccount);
-      update(
-          connection,
-          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
-              + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,"
-              + "granted_at=excluded.granted_at,granted_by=excluded.granted_by",
-          lowerAccount,
-          String.valueOf(row.get("role")),
-          ((Number) row.get("granted_at")).longValue(),
-          String.valueOf(row.get("granted_by")));
-    }
   }
 
   private static final String RECENT_AUDIT_COLUMNS =

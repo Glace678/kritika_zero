@@ -430,7 +430,7 @@ public final class LiveGmOperator {
   }
 
   static String normalizeGmAccount(String account) {
-    return account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+    return GmDataOperations.normalizeGmAccount(account);
   }
 
   private static int gmRolePrivilegeRank(String role) {
@@ -500,7 +500,7 @@ public final class LiveGmOperator {
     String beforeRole = selectBeforeRole(existing);
     update(
         conn,
-        "DELETE FROM p9_gm_roles WHERE LOWER(account)=? AND account<>?",
+        "DELETE FROM p9_gm_roles WHERE LOWER(account)=? AND account COLLATE BINARY <> ?",
         normalizedAccount,
         normalizedAccount);
     update(conn,

@@ -141,6 +141,7 @@ public final class LiveGmAndBanRegression {
         verifyKickMuteAndRollbackGuards(db, adminClient, base, aCookie, csrf);
         verifyRoleHierarchyReservedIpAndUnbanGuards(db, sessions, adminClient, base, aCookie, csrf);
         verifyGmRoleGrantAuditActive(db);
+        verifyGmRoleCaseNormalizationAndMigration(db, sessions, dir);
         verifyGmRoleCaseNormalizationAndRevocation(db, sessions, base);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
         verifyConsoleSessionAudit(db, adminClient, base, aCookie, csrf);
@@ -2512,6 +2513,129 @@ public final class LiveGmAndBanRegression {
       ok(
           AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditsBefore,
           "rejected grantGmRole did not write p9_admin_audit_log");
+    }
+  }
+
+  private static boolean callIsProtectedAccount(java.sql.Connection conn, String account)
+      throws Exception {
+    var m =
+        Class.forName("org.jfzr.admin.GmEnforcementGuards")
+            .getDeclaredMethod("isProtectedAccount", java.sql.Connection.class, String.class);
+    m.setAccessible(true);
+    return (Boolean) m.invoke(null, conn, account);
+  }
+
+  private static void callEnsureSchema(java.sql.Connection conn) throws Exception {
+    var m =
+        Class.forName("org.jfzr.admin.GmDataOperations")
+            .getDeclaredMethod("ensureSchema", java.sql.Connection.class);
+    m.setAccessible(true);
+    m.invoke(null, conn);
+  }
+
+  private static void verifyGmRoleCaseNormalizationAndMigration(
+      Database db, SessionManager sessions, Path dir) throws Exception {
+    // 1. 混合大小写授降权：Alice -> SUPER_ADMIN，再以 alice 降权为 VIEWER
+    LiveGmOperator.grantGmRole(db, "Alice", "SUPER_ADMIN", "admin_ops");
+    try (var conn = db.open()) {
+      ok(callIsProtectedAccount(conn, "Alice"), "Alice protected while SUPER_ADMIN");
+      ok(callIsProtectedAccount(conn, "alice"), "alice protected while SUPER_ADMIN");
+    }
+    LiveGmOperator.grantGmRole(db, "alice", "VIEWER", "root_ops");
+    try (var conn = db.open()) {
+      var roleRows =
+          AdminSupport.rows(
+              conn, "SELECT account,role FROM p9_gm_roles WHERE LOWER(account)='alice'");
+      ok(roleRows.size() == 1, "mixed-case grant/demote leaves exactly 1 p9_gm_roles row");
+      ok(
+          "alice".equals(roleRows.getFirst().get("account"))
+              && "VIEWER".equals(roleRows.getFirst().get("role")),
+          "canonical lowercase account alice demoted to VIEWER");
+      ok(!callIsProtectedAccount(conn, "Alice"), "Alice no longer protected after demotion");
+      ok(!callIsProtectedAccount(conn, "alice"), "alice no longer protected after demotion");
+      var auditRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT before_json,after_json FROM p9_admin_audit_log "
+                  + "WHERE action='grant_gm_role' AND target='account:alice' ORDER BY id");
+      ok(auditRows.size() == 2, "mixed-case grant/demote wrote 2 audit rows on account:alice");
+      ok(
+          String.valueOf(auditRows.get(1).get("before_json")).contains("\"role\":\"SUPER_ADMIN\"")
+              && String.valueOf(auditRows.get(1).get("after_json")).contains("\"role\":\"VIEWER\""),
+          "demote audit before_json records SUPER_ADMIN instead of NONE");
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after mixed-case demotion");
+    }
+    Session aliceSession = new Session(sessions.nextId(), null, Stage.GAME);
+    aliceSession.account("Alice");
+    aliceSession.characterId(101);
+    var aliceStatus = LiveGmOperator.dispatchInGameGmCommand(aliceSession, "/gm status");
+    ok(
+        Boolean.FALSE.equals(aliceStatus.get("ok"))
+            && "access_denied".equals(aliceStatus.get("error")),
+        "demoted Alice session denied on /gm status");
+
+    // 2. 合法 GM 跨大小写执行：ModUser 授 GM_OPERATOR，以 moduser 执行 /gm status
+    LiveGmOperator.grantGmRole(db, "ModUser", "GM_OPERATOR", "admin_ops");
+    Session modSession = new Session(sessions.nextId(), null, Stage.GAME);
+    modSession.account("moduser");
+    modSession.characterId(102);
+    var modStatus = LiveGmOperator.dispatchInGameGmCommand(modSession, "/gm status");
+    ok(Boolean.TRUE.equals(modStatus.get("ok")), "cross-case GM moduser allowed on /gm status");
+
+    // 3. 存量旧表（无 COLLATE NOCASE 且含双行）单事务幂等去重迁移
+    Path legacyDbPath = dir.resolve("legacy-gm-roles-nocase.db");
+    try (Database legacyDb = new Database(legacyDbPath.toString())) {
+      try (var conn = legacyDb.open()) {
+        AdminSupport.update(
+            conn,
+            "CREATE TABLE p9_gm_roles("
+                + "account TEXT PRIMARY KEY, "
+                + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+                + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+            "LegacyGm",
+            "SUPER_ADMIN",
+            100L,
+            "sys");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+            "legacygm",
+            "VIEWER",
+            200L,
+            "sys");
+      }
+      LiveGmOperator.grantGmRole(legacyDb, "OtherGm", "VIEWER", "sys");
+      try (var conn = legacyDb.open()) {
+        var migrated =
+            AdminSupport.rows(
+                conn, "SELECT account,role FROM p9_gm_roles WHERE LOWER(account)='legacygm'");
+        ok(migrated.size() == 1, "legacy duplicate p9_gm_roles deduplicated to 1 row");
+        ok(
+            "legacygm".equals(migrated.getFirst().get("account"))
+                && "VIEWER".equals(migrated.getFirst().get("role")),
+            "legacy migration keeps latest granted_at row as lowercase legacygm=VIEWER");
+        var ddlRows =
+            AdminSupport.rows(
+                conn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='p9_gm_roles'");
+        ok(
+            !ddlRows.isEmpty()
+                && String.valueOf(ddlRows.getFirst().get("sql"))
+                    .toUpperCase(Locale.ROOT)
+                    .contains("COLLATE NOCASE"),
+            "migrated p9_gm_roles schema includes COLLATE NOCASE");
+        callEnsureSchema(conn);
+        var afterIdempotent =
+            AdminSupport.rows(
+                conn, "SELECT account,role FROM p9_gm_roles WHERE LOWER(account)='legacygm'");
+        ok(
+            afterIdempotent.size() == 1
+                && "legacygm".equals(afterIdempotent.getFirst().get("account"))
+                && "VIEWER".equals(afterIdempotent.getFirst().get("role")),
+            "repeated ensureSchema remains idempotent on migrated p9_gm_roles");
+      }
     }
   }
 
