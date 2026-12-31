@@ -1,5 +1,5 @@
 // 【模块职责】维护载具持有表与角色骑乘状态表的 SQLite 读写及表存在性检查。
-// 【上游入口与下游输出】仅供同包 VehicleValidationService 调用，读写 p14_* 载具表与 p4_account_collection。
+// 【上游入口与下游输出】供同包 VehicleValidationService 与 PetAndServantLifecycleService 调用，读写 p14_* 载具表、p4_account_collection 及双向互斥清理 p19_servant_ride_state。
 // 【线程模型与不变量】所有写入由调用方 WriteTxn 控事务；只读路径不触发建表或写锁；SQL 异常直接向上抛出。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增表字段或查询条件后，运行 VehicleRideStateRegression 与 VehicleMountSecurityRegression。
 
@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Optional;
+import org.jfzr.data.dao.PermanentVehicleCollection;
 import org.jfzr.protocol.OpcodeHash;
 
 final class VehicleRideStore {
@@ -30,16 +31,8 @@ final class VehicleRideStore {
   private VehicleRideStore() {}
 
   static void ensureSchema(Connection connection) throws SQLException {
+    PermanentVehicleCollection.ensurePermanentVehicleTable(connection);
     try (var st = connection.createStatement()) {
-      st.execute(
-          """
-          CREATE TABLE IF NOT EXISTS p14_permanent_vehicle (
-            account_id INTEGER NOT NULL,
-            vehicle_id TEXT NOT NULL,
-            source_uid INTEGER NOT NULL UNIQUE,
-            PRIMARY KEY (account_id, vehicle_id)
-          )
-          """);
       st.execute(
           """
           CREATE TABLE IF NOT EXISTS p14_vehicle_ride_state (
@@ -127,6 +120,37 @@ final class VehicleRideStore {
       ps.setString(3, vehicleId);
       ps.setInt(4, mounted ? 1 : 0);
       ps.setLong(5, updatedAt);
+      ps.executeUpdate();
+    }
+  }
+
+  static void clearServantRideIfActive(Connection connection, long characterId, long updatedAt)
+      throws SQLException {
+    if (!hasTable(connection, "p19_servant_ride_state")) {
+      return;
+    }
+    String sql =
+        "UPDATE p19_servant_ride_state SET riding = 0, updated_at = ? "
+            + "WHERE character_id = ? AND riding <> 0";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, updatedAt);
+      ps.setLong(2, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  static void clearVehicleRideIfMounted(Connection connection, long characterId, long updatedAt)
+      throws SQLException {
+    if (!hasTable(connection, "p14_vehicle_ride_state")) {
+      return;
+    }
+    String sql =
+        "UPDATE p14_vehicle_ride_state "
+            + "SET vehicle_hash = 0, vehicle_id = '', mounted = 0, updated_at = ? "
+            + "WHERE character_id = ? AND mounted <> 0";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, updatedAt);
+      ps.setLong(2, characterId);
       ps.executeUpdate();
     }
   }
