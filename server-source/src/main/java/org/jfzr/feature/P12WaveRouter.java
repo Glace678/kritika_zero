@@ -257,9 +257,15 @@ public final class P12WaveRouter {
     return true;
   }
 
+  private static final String[] TOWN_PUSH_KEYS = {
+    P12TownParcelSupportService.SUMMON_NPC_PUSH_KEY,
+    P12TownParcelSupportService.EXP_SUPPORT_COUNT_PUSH_KEY,
+    P12TownParcelSupportService.EXP_SUPPORT_SYNC_PUSH_KEY
+  };
+
   private static void emitPushPackets(
       Session clientSession, Map<String, Object> overrides, Consumer<Packet> replySink) {
-    if (replySink == null || clientSession.channel() == null) {
+    if (replySink == null || clientSession.channel() == null || overrides == null) {
       return;
     }
     Object raw = overrides.get(org.jfzr.world.zenithboss.WorldBossQueries.PUSH_PACKETS_KEY);
@@ -268,6 +274,11 @@ public final class P12WaveRouter {
         if (item instanceof Packet pushPacket) {
           replySink.accept(pushPacket);
         }
+      }
+    }
+    for (String key : TOWN_PUSH_KEYS) {
+      if (overrides.get(key) instanceof Packet pushPacket) {
+        replySink.accept(pushPacket);
       }
     }
   }
