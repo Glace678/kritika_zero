@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.feature.P12SocialService.TradeEscrowState;
 
 public final class TradeJournal {
@@ -143,8 +144,8 @@ public final class TradeJournal {
       throws SQLException {
     String source = player(initiatorId);
     String partner = player(partnerId);
-    long netA = "DIA".equals(asset) ? a - a / 20 : a;
-    long netB = "DIA".equals(asset) ? b - b / 20 : b;
+    long netA = "DIA".equals(asset) ? a - TradeTransactionService.calculateDiaFee(a) : a;
+    long netB = "DIA".equals(asset) ? b - TradeTransactionService.calculateDiaFee(b) : b;
     if (startA - a + netB != endA || startB - b + netA != endB) {
       throw new BusinessRejectionException("Unbalanced trade");
     }

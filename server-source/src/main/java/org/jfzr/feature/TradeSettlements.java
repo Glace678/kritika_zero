@@ -301,8 +301,8 @@ final class TradeSettlements {
     } else {
       TradeEscrowBook.persistEscrow(stateDao, outcome);
     }
-    long diaFeeA = beforeSnap.dia() / 20L;
-    long diaFeeB = beforeSnap.partnerDia() / 20L;
+    long diaFeeA = TradeTransactionService.calculateDiaFee(beforeSnap.dia());
+    long diaFeeB = TradeTransactionService.calculateDiaFee(beforeSnap.partnerDia());
     long totalDiaFee = diaFeeA + diaFeeB;
     long totalGrossDia = beforeSnap.dia() + beforeSnap.partnerDia();
     overrides.put("DiaFee", (int) Math.min(Integer.MAX_VALUE, totalDiaFee));

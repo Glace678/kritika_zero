@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TradeJournal;
 import org.jfzr.util.SlotKey;
@@ -82,8 +83,8 @@ final class StockTradeSettlement {
     if (goldA < 0L || goldB < 0L || diaA < 0L || diaB < 0L) {
       throw new BusinessRejectionException("Negative trade currency");
     }
-    long netDiaToB = diaA - (diaA / 20L);
-    long netDiaToA = diaB - (diaB / 20L);
+    long netDiaToB = diaA - TradeTransactionService.calculateDiaFee(diaA);
+    long netDiaToA = diaB - TradeTransactionService.calculateDiaFee(diaB);
     long deltaGoldA;
     long deltaGoldB;
     long deltaDiaA;
