@@ -2,6 +2,8 @@ package org.jfzr.zenith;
 
 import java.util.Arrays;
 import java.util.Random;
+import org.jfzr.crypto.CryptorFactory;
+import org.jfzr.crypto.ICryptor;
 import org.jfzr.crypto.ReplayDetectedException;
 import org.jfzr.crypto.ReplayWindow;
 import org.jfzr.crypto.SboxCryptor;
@@ -244,6 +246,155 @@ public final class L045SboxReplayAndBoundsTest {
     require(freshUplink.replayWindow() != uplink.replayWindow(), "fresh must not share ReplayWindow");
   }
 
+  private static void testPolymorphicReplayWindowEnforcement() {
+    byte[] sensitivePlain = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, (byte) 0x88};
+    byte[] fillerPlain = new byte[REPLAY_DELTA - sensitivePlain.length];
+    new Random(145L).nextBytes(fillerPlain);
+    byte[] followUpPlain = {0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x30, 0x31};
+
+    SboxCryptor clientEnc = SboxCryptor.forServerDownlink(DEFAULT_SEED);
+    byte[] firstCipher = clientEnc.encode(sensitivePlain, 0, sensitivePlain.length);
+    byte[] fillerCipher = clientEnc.encode(fillerPlain, 0, fillerPlain.length);
+    byte[] followUpCipher = clientEnc.encode(followUpPlain, 0, followUpPlain.length);
+
+    // 1. Polymorphic ICryptor.decode(...) on forClientUplinkWithReplayWindow blocks 185-byte replay.
+    ICryptor polyDecode = SboxCryptor.forClientUplinkWithReplayWindow(DEFAULT_SEED);
+    verifyPolymorphicDecodeBlocksReplay(
+        polyDecode, firstCipher, sensitivePlain, fillerCipher, fillerPlain, followUpCipher, followUpPlain);
+
+    // 2. Polymorphic ICryptor.decodeInPlace(...) on CryptorFactory.clientUplinkWithReplayWindow blocks replay.
+    ICryptor factoryInPlace = CryptorFactory.clientUplinkWithReplayWindow(DEFAULT_SEED);
+    verifyPolymorphicDecodeInPlaceBlocksReplay(
+        factoryInPlace, firstCipher, sensitivePlain, fillerCipher, fillerPlain, followUpCipher, followUpPlain);
+
+    // 3. fresh() preserves ReplayWindow enforcement on polymorphic decodeInPlace.
+    ICryptor freshFactory = factoryInPlace.fresh();
+    verifyPolymorphicDecodeInPlaceBlocksReplay(
+        freshFactory, firstCipher, sensitivePlain, fillerCipher, fillerPlain, followUpCipher, followUpPlain);
+  }
+
+  private static void testPolymorphicHeartbeatAndUnwindowedParity() {
+    // 1. Zero-length and 2-byte heartbeat frames remain exempted through ICryptor.decode / decodeInPlace.
+    ICryptor hbCryptor = CryptorFactory.clientUplinkWithReplayWindow(DEFAULT_SEED);
+    SboxCryptor hbSbox = (SboxCryptor) hbCryptor;
+    byte[] empty = new byte[0];
+    require(hbCryptor.decode(empty, 0, 0).length == 0, "ICryptor.decode zero-length failed");
+    hbCryptor.decodeInPlace(empty, 0, 0);
+    require(hbSbox.counter() == DEFAULT_SEED, "zero-length moved counter via ICryptor");
+
+    byte[] hb = {0x37, 0x02};
+    hbCryptor.decode(hb, 0, 2);
+    byte[] pad = new byte[254];
+    hbCryptor.decodeInPlace(pad, 0, pad.length);
+    byte[] hbCopy = hb.clone();
+    hbCryptor.decodeInPlace(hbCopy, 0, 2);
+    require(hbSbox.replayWindow().rejectedCount() == 0L, "2-byte heartbeat rejected via ICryptor");
+
+    // 2. Unwindowed CryptorFactory.clientUplink(seed) preserves streaming chunk parity and null window.
+    ICryptor unwindowed = CryptorFactory.clientUplink(DEFAULT_SEED);
+    require(((SboxCryptor) unwindowed).replayWindow() == null, "clientUplink must remain unwindowed");
+    byte[] streamPlain = new byte[512];
+    new Random(2027L).nextBytes(streamPlain);
+    byte[] streamCipher = CryptorFactory.serverDownlink(DEFAULT_SEED).encode(streamPlain, 0, streamPlain.length);
+    byte[] splitOut = new byte[streamCipher.length];
+    int[] chunks = {0, 1, 3, 17, 185, 64, 242};
+    int pos = 0;
+    for (int sz : chunks) {
+      byte[] piece = unwindowed.decode(streamCipher, pos, sz);
+      System.arraycopy(piece, 0, splitOut, pos, sz);
+      pos += sz;
+    }
+    require(pos == streamCipher.length, "unwindowed chunk sizes must sum to 512");
+    require(Arrays.equals(streamPlain, splitOut), "unwindowed streaming decode mismatch");
+  }
+
+  private static void verifyPolymorphicDecodeBlocksReplay(
+      ICryptor cryptor,
+      byte[] firstCipher,
+      byte[] sensitivePlain,
+      byte[] fillerCipher,
+      byte[] fillerPlain,
+      byte[] followUpCipher,
+      byte[] followUpPlain) {
+    SboxCryptor sbox = (SboxCryptor) cryptor;
+    require(sbox.replayWindow() != null, "expected non-null ReplayWindow");
+    require(Arrays.equals(sensitivePlain, cryptor.decode(firstCipher, 0, firstCipher.length)), "first decode");
+    require(Arrays.equals(fillerPlain, cryptor.decode(fillerCipher, 0, fillerCipher.length)), "filler decode");
+    require(sbox.replayWindow().size() == 2, "windowSize should record both frames");
+
+    int counterBefore = sbox.counter();
+    long framesBefore = sbox.frameCount();
+    byte[] replayInput = firstCipher.clone();
+    boolean rejected = false;
+    try {
+      cryptor.decode(replayInput, 0, replayInput.length);
+    } catch (ReplayDetectedException expected) {
+      rejected = true;
+      require(expected.startRow() == SboxCryptor.rowOf(counterBefore), "poly decode startRow mismatch");
+      require(expected.length() == replayInput.length, "poly decode length mismatch");
+      require(expected.counter() == counterBefore, "poly decode counter snapshot mismatch");
+    }
+    require(rejected, "ICryptor.decode must reject 185-byte replay when ReplayWindow is configured");
+    require(sbox.counter() == counterBefore, "ICryptor.decode polluted counter on replay");
+    require(sbox.frameCount() == framesBefore, "ICryptor.decode polluted frameCount on replay");
+    require(Arrays.equals(firstCipher, replayInput), "ICryptor.decode mutated input on replay");
+    require(sbox.replayWindow().rejectedCount() == 1L, "rejectedCount mismatch on ICryptor.decode");
+
+    byte[] nextPlain = cryptor.decode(followUpCipher, 0, followUpCipher.length);
+    require(Arrays.equals(followUpPlain, nextPlain), "follow-up decode corrupted after ICryptor.decode rejection");
+  }
+
+  private static void verifyPolymorphicDecodeInPlaceBlocksReplay(
+      ICryptor cryptor,
+      byte[] firstCipher,
+      byte[] sensitivePlain,
+      byte[] fillerCipher,
+      byte[] fillerPlain,
+      byte[] followUpCipher,
+      byte[] followUpPlain) {
+    SboxCryptor sbox = (SboxCryptor) cryptor;
+    require(sbox.replayWindow() != null, "expected non-null ReplayWindow");
+
+    byte[] firstBuf = firstCipher.clone();
+    cryptor.decodeInPlace(firstBuf, 0, firstBuf.length);
+    require(Arrays.equals(sensitivePlain, firstBuf), "first decodeInPlace mismatch");
+
+    byte[] fillerBuf = fillerCipher.clone();
+    cryptor.decodeInPlace(fillerBuf, 0, fillerBuf.length);
+    require(Arrays.equals(fillerPlain, fillerBuf), "filler decodeInPlace mismatch");
+    require(sbox.replayWindow().size() == 2, "windowSize should be 2 after decodeInPlace");
+
+    int counterBefore = sbox.counter();
+    long framesBefore = sbox.frameCount();
+    // Embed replay ciphertext at a non-zero offset with sentinel bytes to verify zero buffer mutation.
+    byte[] paddedReplay = new byte[firstCipher.length + 4];
+    paddedReplay[0] = (byte) 0xAA;
+    paddedReplay[1] = (byte) 0xBB;
+    System.arraycopy(firstCipher, 0, paddedReplay, 2, firstCipher.length);
+    paddedReplay[paddedReplay.length - 2] = (byte) 0xCC;
+    paddedReplay[paddedReplay.length - 1] = (byte) 0xDD;
+    byte[] paddedSnapshot = paddedReplay.clone();
+
+    boolean rejected = false;
+    try {
+      cryptor.decodeInPlace(paddedReplay, 2, firstCipher.length);
+    } catch (ReplayDetectedException expected) {
+      rejected = true;
+      require(expected.startRow() == SboxCryptor.rowOf(counterBefore), "inPlace startRow mismatch");
+      require(expected.length() == firstCipher.length, "inPlace length mismatch");
+      require(expected.counter() == counterBefore, "inPlace counter snapshot mismatch");
+    }
+    require(rejected, "ICryptor.decodeInPlace must reject 185-byte replay when ReplayWindow is configured");
+    require(sbox.counter() == counterBefore, "ICryptor.decodeInPlace polluted counter on replay");
+    require(sbox.frameCount() == framesBefore, "ICryptor.decodeInPlace polluted frameCount on replay");
+    require(Arrays.equals(paddedSnapshot, paddedReplay), "ICryptor.decodeInPlace mutated buffer on replay");
+    require(sbox.replayWindow().rejectedCount() == 1L, "rejectedCount mismatch on ICryptor.decodeInPlace");
+
+    byte[] nextBuf = followUpCipher.clone();
+    cryptor.decodeInPlace(nextBuf, 0, nextBuf.length);
+    require(Arrays.equals(followUpPlain, nextBuf), "follow-up decodeInPlace corrupted after rejection");
+  }
+
   private static void assertThrowsIllegalArgument(Runnable action, String label) {
     try {
       action.run();
@@ -260,6 +411,8 @@ public final class L045SboxReplayAndBoundsTest {
     testMaxChunkBoundsAndStrongExceptionSafety();
     testZeroLengthCounterWrapAndFragmentedParity();
     testDirectionAndOutOfBoundsExceptionSafety();
-    System.out.println("PASS: L045SboxReplayAndBoundsTest (all 6 suites passed)");
+    testPolymorphicReplayWindowEnforcement();
+    testPolymorphicHeartbeatAndUnwindowedParity();
+    System.out.println("PASS: L045SboxReplayAndBoundsTest (all 8 suites passed)");
   }
 }
