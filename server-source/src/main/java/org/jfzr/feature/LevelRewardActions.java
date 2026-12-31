@@ -14,6 +14,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.Packet;
@@ -40,7 +41,12 @@ public final class LevelRewardActions {
   static void handleLevelUpDaily(GameContext ctx, Session clientSession, Packet packet)
       throws Exception {
     NativeRequestEnvelope.payload(packet, 0, 0);
-    DailyClaim claim = claimDailyLevelUp(ctx.database(), clientSession.characterId(), Instant.now());
+    DailyClaim claim;
+    try {
+      claim = claimDailyLevelUp(ctx.database(), clientSession.characterId(), Instant.now());
+    } catch (RewardInventory.Full full) {
+      throw new IllegalArgumentException("Inventory full", full);
+    }
     if (claim.grant().newlyClaimed()) {
       syncGrantedAssets(ctx, clientSession, claim.grant());
     }
@@ -63,7 +69,12 @@ public final class LevelRewardActions {
   static void handleLevelUpPoint(GameContext ctx, Session clientSession, Packet packet)
       throws Exception {
     NativeRequestEnvelope.payload(packet, 0, 0);
-    PointClaim claim = claimLevelUpPoint(ctx.database(), clientSession.characterId());
+    PointClaim claim;
+    try {
+      claim = claimLevelUpPoint(ctx.database(), clientSession.characterId());
+    } catch (RewardInventory.Full full) {
+      throw new IllegalArgumentException("Inventory full", full);
+    }
     if (claim.grant().newlyClaimed()) {
       syncGrantedAssets(ctx, clientSession, claim.grant());
     }
@@ -86,7 +97,12 @@ public final class LevelRewardActions {
     }
 
     long owner = clientSession.characterId();
-    LevelClaim claim = claimLevelRewardAtomic(ctx.database(), owner, level);
+    LevelClaim claim;
+    try {
+      claim = claimLevelRewardAtomic(ctx.database(), owner, level);
+    } catch (RewardInventory.Full full) {
+      throw new IllegalArgumentException("Inventory full", full);
+    }
     if (claim.grant().newlyClaimed()) {
       syncGrantedAssets(ctx, clientSession, claim.grant());
     }
