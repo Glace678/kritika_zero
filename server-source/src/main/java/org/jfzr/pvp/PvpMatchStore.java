@@ -594,6 +594,11 @@ final class PvpMatchStore {
   private record JoinRoomRow(
       String state, int maxPlayers, String password, boolean isSecret, int closedMask) {}
 
+  static boolean joinRoomAutoBalance(Connection conn, int room, int owner, String name)
+      throws SQLException {
+    return joinRoom(conn, room, owner, name, 0);
+  }
+
   static boolean joinRoom(Connection conn, int room, int owner, String name, int team) throws SQLException {
     return joinRoomDetailed(conn, room, owner, name, "", false, team).joined();
   }
@@ -1205,6 +1210,27 @@ final class PvpMatchStore {
       ps.setInt(1, newHostId);
       ps.setLong(2, now);
       ps.setInt(3, roomSerial);
+      ps.executeUpdate();
+    }
+  }
+
+  static void ensureTeam1PresentForHost(Connection conn, int roomSerial, int newHostId)
+      throws SQLException {
+    String countSql = "SELECT COUNT(*) FROM pvp_room_member "
+        + "WHERE room_serial=? AND list_type=0 AND team=1";
+    try (PreparedStatement ps = conn.prepareStatement(countSql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next() && rs.getInt(1) > 0) {
+          return;
+        }
+      }
+    }
+    String updateSql = "UPDATE pvp_room_member SET team=1 "
+        + "WHERE room_serial=? AND character_id=? AND list_type=0";
+    try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, newHostId);
       ps.executeUpdate();
     }
   }

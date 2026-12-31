@@ -381,6 +381,17 @@ public final class PvpMatchService {
   }
 
   public static boolean joinRoom(
+      P12WaveStateDao dao, int roomSerial, int characterId, String playerName) {
+    if (dao == null || roomSerial <= 0 || characterId <= 0) {
+      return false;
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return PvpMatchStore.joinRoomAutoBalance(conn, roomSerial, characterId, playerName);
+    });
+  }
+
+  public static boolean joinRoom(
       P12WaveStateDao dao, int roomSerial, int characterId, String playerName, int team) {
     if (dao == null || roomSerial <= 0 || characterId <= 0) {
       return false;
@@ -925,6 +936,7 @@ public final class PvpMatchService {
         PvpMatchStore.markRoomSettled(conn, roomSerial, now);
       } else if (room.hostId() == characterId) {
         PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
+        PvpMatchStore.ensureTeam1PresentForHost(conn, roomSerial, nextHost);
       }
     }
   }
