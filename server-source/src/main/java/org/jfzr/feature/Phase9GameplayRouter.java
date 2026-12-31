@@ -27,6 +27,7 @@ public final class Phase9GameplayRouter {
       Set.of(
           0x12A6, 0xE990, 0x1259, 0xE6AA, 0x389B, 0x5A69, 0x1893, 0x402B, 0xCB98, 0x848B, 0x4C03,
           0xC84E);
+  private static final boolean[] TOWN_ONLY_OPCODES = buildTownOnlyTable();
   private static final Set<Integer> STATUS_SYNC_OPCODES =
       Set.of(0x5B01, 0xE990, 0x1259, 0xD652, 0x1192, 0xE6AA, 0x389B, 0x0BA8, 0x4C4B, 0x9D6A);
   private static final boolean SAMPLE = Boolean.getBoolean("jfzr.p9.dispatchTiming");
@@ -96,6 +97,13 @@ public final class Phase9GameplayRouter {
     if (!WearSync.selected(ctx, clientSession)) {
       return true;
     }
+    if (isTownOnlyOpcode(inputPacket.opcode()) && !clientSession.villageEntry()) {
+      LOG.warn(
+          "[Phase9] blocked wrong-scene opcode=0x{} inTown=false char={}",
+          Integer.toHexString(inputPacket.opcode()).toUpperCase(),
+          clientSession.characterId());
+      return true;
+    }
 
     try {
       var game =
@@ -137,6 +145,27 @@ public final class Phase9GameplayRouter {
       LOG.error("P9 transaction failed for opcode 0x{}", Integer.toHexString(inputPacket.opcode()), internal);
     }
     return true;
+  }
+
+  private static boolean[] buildTownOnlyTable() {
+    boolean[] table = new boolean[1 << 16];
+    for (Phase9Wire.Shape shape : Phase9Wire.shapes()) {
+      if (isTownOnlySystem(shape.system())) {
+        table[shape.opcode()] = true;
+      }
+    }
+    return table;
+  }
+
+  private static boolean isTownOnlySystem(String system) {
+    return switch (system) {
+      case "Market", "Fishing", "Plant", "Collection", "Force" -> true;
+      default -> false;
+    };
+  }
+
+  private static boolean isTownOnlyOpcode(int opcode) {
+    return opcode >= 0 && opcode < TOWN_ONLY_OPCODES.length && TOWN_ONLY_OPCODES[opcode];
   }
 
   private static void settleSessionIfNeeded(Session clientSession, Phase9Endgame game) {

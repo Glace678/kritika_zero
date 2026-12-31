@@ -140,13 +140,18 @@ public final class P12WaveRouter {
       return false;
     }
     int opcode = packet.opcode();
-    if (isRedlineOpcode(opcode) || !P12BinaryWireCodec.supportsC2s(opcode)) {
+    P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
+    if (isRedlineOpcode(opcode) || routeSchema == null) {
       return false;
     }
+    if (!isSceneAllowed(routeSchema, clientSession)) {
+      rejectWrongScene(
+          routeSchema, clientSession, reply -> context.sendPacket(clientSession, reply));
+      return true;
+    }
     if (P12RaidQueries.supports(opcode)) {
-      var schema = P12BinaryWireCodec.route(opcode);
       respondRaidQuery(
-          context.database(), schema, reply -> context.sendPacket(clientSession, reply));
+          context.database(), routeSchema, reply -> context.sendPacket(clientSession, reply));
       return true;
     }
     Channel channel = clientSession.channel();
@@ -221,6 +226,10 @@ public final class P12WaveRouter {
     P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
     if (routeSchema == null) {
       return false;
+    }
+    if (clientSession.channel() != null && !isSceneAllowed(routeSchema, clientSession)) {
+      rejectWrongScene(routeSchema, clientSession, replySink);
+      return true;
     }
     if (P12RaidQueries.supports(opcode)) {
       respondRaidQuery(database, routeSchema, replySink);
@@ -498,6 +507,53 @@ public final class P12WaveRouter {
       return;
     }
     P12RaidQueries.respond(new P12WaveStateDao(database, null), schema, replySink);
+  }
+
+  private static boolean isSceneAllowed(
+      P12BinaryWireCodec.RouteSchema schema, Session clientSession) {
+    if (schema.wave() == 1) {
+      return !clientSession.villageEntry();
+    }
+    if (schema.wave() == 2 && isTownOnlyWave2System(schema.systemName())) {
+      return clientSession.villageEntry();
+    }
+    return true;
+  }
+
+  private static boolean isTownOnlyWave2System(String systemName) {
+    return switch (systemName) {
+      case "BankSystem",
+          "BettingSystem",
+          "CashExchangeSystem",
+          "CashShopSystem",
+          "ItemTransformSystem",
+          "LuckyNumbersSystem",
+          "ShopSystem" -> true;
+      default -> false;
+    };
+  }
+
+  private static void rejectWrongScene(
+      P12BinaryWireCodec.RouteSchema schema, Session clientSession, Consumer<Packet> replySink) {
+    log.warn(
+        "[p12] blocked wrong-scene w{} {} op=0x{} inTown={} char={}",
+        schema.wave(),
+        schema.systemName(),
+        Integer.toHexString(schema.c2sOpcode()).toUpperCase(),
+        clientSession.villageEntry(),
+        clientSession.characterId());
+    if (replySink != null && schema.emitsReply() && hasResultField(schema)) {
+      replySink.accept(P12BinaryWireCodec.encodeReply(schema, Map.of("Result", 1)));
+    }
+  }
+
+  private static boolean hasResultField(P12BinaryWireCodec.RouteSchema schema) {
+    for (P12BinaryWireCodec.FieldSpec field : schema.fields()) {
+      if ("Result".equals(field.name())) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean[] buildRedlineTable() {

@@ -70,11 +70,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private final AtomicLong isolatedOpcodeHits = new AtomicLong();
   private final AtomicLong unregisteredOpcodeHits = new AtomicLong();
   private final AtomicLong loadingGateBlockedHits = new AtomicLong();
+  private final AtomicLong sceneBlockedHits = new AtomicLong();
   private final OpcodeRateLimiter isolatedLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unregisteredLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter loadingGateLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter sceneGateLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unroutedDetailLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
@@ -544,6 +547,11 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       recordLoadingGateBlocked(session, packet, target);
       return;
     }
+    ScenePolicy scenePolicy = OpcodeCatalog.scenePolicyFor(op, target.name());
+    if (!scenePolicy.allows(session.villageEntry())) {
+      recordSceneBlocked(session, packet, target, scenePolicy);
+      return;
+    }
     try {
       if (target.preparation() != Preparation.IMMEDIATE) {
         TownServiceRouter.notePosition(this, session, packet);
@@ -586,6 +594,27 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   long loadingGateBlockedHits() {
     return this.loadingGateBlockedHits.get();
+  }
+
+  long sceneBlockedHits() {
+    return this.sceneBlockedHits.get();
+  }
+
+  private void recordSceneBlocked(
+      Session session, Packet packet, Target<GameHandler> target, ScenePolicy policy) {
+    long hits = this.sceneBlockedHits.incrementAndGet();
+    if (this.sceneGateLogLimiter.tryAcquire(
+        packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+      log.warn(
+          "[Game] blocked wrong-scene packet route={} op={} policy={} inTown={} session={} account={} hits={}",
+          target.name(),
+          packet.opcodeHex(),
+          policy,
+          session.villageEntry(),
+          sessionId(session),
+          sessionAccount(session),
+          hits);
+    }
   }
 
   private void recordLoadingGateBlocked(

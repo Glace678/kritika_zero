@@ -4,9 +4,23 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
-
+import org.jfzr.protocol.P12BinaryWireCodec;
 
 final class OpcodeCatalog {
+  enum ScenePolicy {
+    ANY,
+    TOWN_ONLY,
+    DUNGEON_ONLY;
+
+    boolean allows(boolean inTown) {
+      return switch (this) {
+        case ANY -> true;
+        case TOWN_ONLY -> inTown;
+        case DUNGEON_ONLY -> !inTown;
+      };
+    }
+  }
+
   static final int OP_SWITCH_CHANNEL = 46725;
   static final int OP_REQUEST_SWITCH_CHANNEL = 4761;
   static final int OP_SECOND_PASSWORD = 48859;
@@ -172,6 +186,88 @@ final class OpcodeCatalog {
           OP_LIST_PLAYERS,
           OP_GATEWAY_COMMAND,
           OP_LOGOFF -> true;
+      default -> false;
+    };
+  }
+
+  static ScenePolicy scenePolicyFor(int opcode, String routeName) {
+    if (opcode == OP_STAGE_ENTER_MID
+        || opcode == OP_RETURN_VILLAGE
+        || opcode == OP_TOWN_SERVICE
+        || opcode == OP_CHARACTER_CONSUMABLE) {
+      return ScenePolicy.ANY;
+    }
+    ScenePolicy byOpcode = scenePolicyByOpcode(opcode);
+    if (byOpcode != null) {
+      return byOpcode;
+    }
+    if (routeName == null || routeName.isEmpty()) {
+      return ScenePolicy.ANY;
+    }
+    if (routeName.startsWith("combat.")) {
+      return ScenePolicy.DUNGEON_ONLY;
+    }
+    if ("binary".equals(routeName)) {
+      return scenePolicyForP12Binary(opcode);
+    }
+    return scenePolicyByRoute(routeName);
+  }
+
+  private static ScenePolicy scenePolicyByOpcode(int opcode) {
+    return switch (opcode) {
+      case 0x4DF6 -> ScenePolicy.DUNGEON_ONLY;
+      case 0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A -> ScenePolicy.TOWN_ONLY;
+      default -> null;
+    };
+  }
+
+  private static ScenePolicy scenePolicyByRoute(String routeName) {
+    return switch (routeName) {
+      case "stage.sector",
+          "stage.wave",
+          "stage.clear",
+          "stage.reward",
+          "stage.destroy",
+          "stage.gate",
+          "stage.tower" -> ScenePolicy.DUNGEON_ONLY;
+      case "endgame.Market",
+          "endgame.Fishing",
+          "endgame.Plant",
+          "endgame.Collection",
+          "endgame.Force",
+          "economy.shop",
+          "economy.enhance",
+          "economy.dye",
+          "economy.order",
+          "character.bank",
+          "town.travel" -> ScenePolicy.TOWN_ONLY;
+      default -> ScenePolicy.ANY;
+    };
+  }
+
+  private static ScenePolicy scenePolicyForP12Binary(int opcode) {
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+    if (schema == null) {
+      return ScenePolicy.ANY;
+    }
+    if (schema.wave() == 1) {
+      return ScenePolicy.DUNGEON_ONLY;
+    }
+    if (schema.wave() == 2 && isTownOnlyP12Wave2System(schema.systemName())) {
+      return ScenePolicy.TOWN_ONLY;
+    }
+    return ScenePolicy.ANY;
+  }
+
+  private static boolean isTownOnlyP12Wave2System(String systemName) {
+    return switch (systemName) {
+      case "BankSystem",
+          "BettingSystem",
+          "CashExchangeSystem",
+          "CashShopSystem",
+          "ItemTransformSystem",
+          "LuckyNumbersSystem",
+          "ShopSystem" -> true;
       default -> false;
     };
   }
