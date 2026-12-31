@@ -312,7 +312,22 @@ public final class TcpEventLoopOwnershipRegression {
       service.start();
       int port = service.port();
       verifyIdleDisconnects(port, sessions, quota);
-      verifyHeartbeatStaysOpen(port, sessions, quota);
+    }
+    var authHandler = new CountingHandler(Stage.GAME, "loopback_player");
+    try (var authService =
+        new TcpService(
+            "127.0.0.1",
+            0,
+            Stage.GAME,
+            authHandler,
+            null,
+            null,
+            null,
+            quota,
+            300L,
+            () -> new ConnectionHandler(sessions, codec, null, Stage.GAME, authHandler))) {
+      authService.start();
+      verifyHeartbeatStaysOpen(authService.port(), sessions, quota);
       System.out.println("LOOPBACK read_idle_silent=closed read_idle_half_packet=closed heartbeat=kept");
     }
   }
@@ -524,10 +539,16 @@ public final class TcpEventLoopOwnershipRegression {
 
   private static final class CountingHandler implements StageHandler.DisconnectObserver {
     private final Stage stage;
+    private final String autoAccount;
     private final AtomicInteger connects = new AtomicInteger();
 
     private CountingHandler(Stage stage) {
+      this(stage, "");
+    }
+
+    private CountingHandler(Stage stage, String autoAccount) {
       this.stage = stage;
+      this.autoAccount = autoAccount == null ? "" : autoAccount;
     }
 
     @Override
@@ -537,6 +558,9 @@ public final class TcpEventLoopOwnershipRegression {
 
     @Override
     public void onConnect(Session session) {
+      if (!autoAccount.isEmpty()) {
+        session.account(autoAccount);
+      }
       connects.incrementAndGet();
     }
 

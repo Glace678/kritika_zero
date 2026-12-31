@@ -24,6 +24,7 @@ import org.slf4j.LoggerFactory;
 
 public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private static final Logger log = LoggerFactory.getLogger(ConnectionHandler.class);
+  public static final int PRE_AUTH_MAX_ACC_BYTES = 4096;
   private static final int MIN_ACC_CAPACITY = 4096;
   private static final int SHRINK_THRESHOLD_BYTES = 64 * 1024;
   private final GameContext ctx;
@@ -44,6 +45,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private boolean additionalHeaderWarned;
   private boolean unknownContainerOpcodeWarned;
   private boolean unwritableLogged;
+  private boolean authenticated;
   private boolean closed;
   private boolean disconnectDelivered;
   private boolean pumpScheduled;
@@ -98,6 +100,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   public void channelActive(ChannelHandlerContext channelContext) {
     this.closed = false;
+    this.authenticated = false;
     this.disconnectDelivered = false;
     this.pumpScheduled = false;
     this.unwritableLogged = false;
@@ -111,12 +114,16 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         Math.min(
             this.rateLimiter.maxAccBytes(),
             Math.max(MIN_ACC_CAPACITY, this.frameCodec.dumpLimit() * 4));
-    this.acc = new byte[this.defaultAccCapacity];
+    this.acc = null;
     this.accPos = 0;
     this.accLen = 0;
     this.lastRxAtNanos = this.nanoClock.getAsLong();
     log.info("[{}] 客户端接入 {}", this.stage.label(), this.session.remote());
     this.handler.onConnect(this.session);
+    this.syncAuthenticationState();
+    if (!this.closed) {
+      this.acc = new byte[Math.min(this.defaultAccCapacity, this.effectiveMaxAccBytes())];
+    }
     if (this.ctx != null
         && this.stage != Stage.WORLD_STATUS
         && this.frameCodec.mode() == FrameCodec.Mode.FRAMED) {
@@ -158,7 +165,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         return;
       }
 
-      ReadIdleHandler.recordReadProgress(this.session.channel());
+      if (this.stage != Stage.WORLD_STATUS) {
+        ReadIdleHandler.recordReadProgress(this.session.channel());
+      }
       log.info("[{}] 原始 {} 字节: [omitted]", this.session, readableBytes);
       if (this.handler instanceof StageHandler.RawObserver observer) {
         byte[] rawBytes = new byte[readableBytes];
@@ -313,6 +322,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     FrameCodec.Decoded decoded = this.frameCodec.tryDecode(frameBytes, frameLength);
     Packet outerPacket = decoded.frame();
     if (outerPacket == null) {
+      if (this.stage == Stage.WORLD_STATUS) {
+        this.c_close("世界状态畸形帧");
+      }
       return false;
     }
     this.session.countRxFrame();
@@ -323,16 +335,35 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       return this.handleHeartbeat(frameLength);
     }
     this.dispatchDecoded(frameBytes, outerPacket);
+    this.syncAuthenticationState();
+    if (this.stage == Stage.WORLD_STATUS) {
+      return false;
+    }
     return this.isDispatchOpen();
   }
 
-  private boolean isUnauthenticatedAccountStage() {
+  private boolean isPreAuthStage() {
+    if (this.stage == Stage.WORLD_STATUS) {
+      return true;
+    }
     return (this.stage == Stage.GAME || this.stage == Stage.GATEWAY)
-        && this.session.account().isEmpty();
+        && (this.session == null || this.session.account().isEmpty());
+  }
+
+  private void syncAuthenticationState() {
+    if (!this.authenticated && !this.isPreAuthStage()) {
+      this.authenticated = true;
+      ReadIdleHandler.markAuthenticated(this.session.channel());
+    }
+  }
+
+  private int effectiveMaxAccBytes() {
+    int configuredMax = this.rateLimiter.maxAccBytes();
+    return this.isPreAuthStage() ? Math.min(PRE_AUTH_MAX_ACC_BYTES, configuredMax) : configuredMax;
   }
 
   private boolean handleHeartbeat(int frameLength) {
-    if (this.isUnauthenticatedAccountStage()) {
+    if (this.isPreAuthStage()) {
       return false;
     }
     if (WireDiagnostics.frames()) {
@@ -342,7 +373,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private boolean handleAdditionalHeader(int frameLength) {
-    if (this.isUnauthenticatedAccountStage()) {
+    if (this.isPreAuthStage()) {
       log.warn(
           "[{}] 未认证会话收到 0xFCAA AdditionalHeaderNetStream len={} —— 断开连接",
           this.session,
@@ -439,26 +470,25 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private boolean appendFromBuf(ByteBuf src, int len) {
+    int maxAcc = this.effectiveMaxAccBytes();
     int rem = this.accLen - this.accPos;
     long projected = (long) rem + len;
-    if (projected > this.rateLimiter.maxAccBytes()) {
+    if (projected > maxAcc) {
       log.warn(
-          "[{}] 入站累计缓冲超限 ({} > {} B) —— 断开连接",
-          this.session,
-          projected,
-          this.rateLimiter.maxAccBytes());
+          "[{}] 入站累计缓冲超限 ({} > {} B, preAuth={}) —— 断开连接",
+          new Object[] {this.session, projected, maxAcc, this.isPreAuthStage()});
       this.c_close("累计缓冲超限");
       return false;
     }
     if (this.acc == null) {
-      this.acc = new byte[Math.max(1, this.defaultAccCapacity)];
+      this.acc = new byte[Math.max(1, Math.min(this.defaultAccCapacity, maxAcc))];
     }
     if (this.accPos > 0 && this.accLen + len > this.acc.length) {
       this.compactIfNeeded();
     }
     if (this.accLen + len > this.acc.length) {
       int needed = this.accLen + len;
-      int nextCap = Math.min(this.rateLimiter.maxAccBytes(), Math.max(this.acc.length * 2, needed));
+      int nextCap = Math.min(maxAcc, Math.max(this.acc.length * 2, needed));
       byte[] grown = new byte[nextCap];
       rem = this.accLen - this.accPos;
       if (rem > 0) {
@@ -487,7 +517,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.accLen = 0;
   }
 
-  int accCapacity() {
+  public int accCapacity() {
     return this.acc == null ? 0 : this.acc.length;
   }
 
@@ -548,6 +578,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.closed = true;
     this.pumpScheduled = false;
     this.discardBuffered();
+    this.clearAcc();
     if (this.session != null) {
       log.warn("[{}] 主动断开（{}）| {}", new Object[] {this.session, reason, this.session.stats()});
       this.session.channel().close();

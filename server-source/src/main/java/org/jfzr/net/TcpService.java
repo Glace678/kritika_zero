@@ -82,6 +82,25 @@ public final class TcpService implements AutoCloseable {
         null);
   }
 
+  public static TcpService withHandlerFactory(
+      String inputBindAddress,
+      int inputPort,
+      Stage inputStage,
+      StageHandler inputHandler,
+      Supplier<ConnectionHandler> inputHandlerFactory) {
+    return new TcpService(
+        inputBindAddress,
+        inputPort,
+        inputStage,
+        inputHandler,
+        null,
+        null,
+        null,
+        ConnectionQuota.shared(),
+        -1L,
+        inputHandlerFactory);
+  }
+
   TcpService(
       String inputBindAddress,
       int inputPort,
@@ -186,10 +205,8 @@ public final class TcpService implements AutoCloseable {
     socket.closeFuture().addListener(ignored -> permit.release());
     socket.pipeline().addLast("quotaRelease", new QuotaReleaseHandler(permit));
     long idleMs =
-        readerIdleMillis >= 0L ? readerIdleMillis : ReadIdleHandler.defaultTimeoutMillis(stage);
-    if (idleMs > 0L) {
-      socket.pipeline().addLast("readIdle", new ReadIdleHandler(idleMs));
-    }
+        readerIdleMillis > 0L ? readerIdleMillis : ReadIdleHandler.resolveIdleTimeoutMs(stage);
+    socket.pipeline().addLast("readIdle", new ReadIdleHandler(idleMs));
     ConnectionHandler connectionHandler =
         handlerFactory != null ? handlerFactory.get() : new ConnectionHandler(ctx, stage, handler);
     socket.pipeline().addLast("connection", connectionHandler);
