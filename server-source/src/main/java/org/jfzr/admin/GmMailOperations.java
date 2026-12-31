@@ -14,6 +14,7 @@ final class GmMailOperations {
   static final long MAX_BATCH_GOLD = 10_000_000_000L;
   static final long MAX_BATCH_ITEM_QTY = 100_000L;
   private static final String BATCH_ID_PREFIX = "mail_batch_";
+  private static final long IDEMPOTENCY_TTL_SECONDS = 2_592_000L;
   private static final String IDEMPOTENCY_KEY_PATTERN = "^[A-Za-z0-9_.:-]{1,64}$";
   private static final String REQUIRE_IDEMPOTENCY_KEY_PROP = "jfzr.p9.requireMailIdempotencyKey";
 
@@ -360,6 +361,10 @@ final class GmMailOperations {
       throws SQLException {
     update(
         connection,
+        "DELETE FROM p9_gm_mail_idempotency WHERE created_at < ?",
+        createdAt - IDEMPOTENCY_TTL_SECONDS);
+    update(
+        connection,
         "INSERT INTO p9_gm_mail_idempotency("
             + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
             + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
@@ -659,8 +664,9 @@ final class GmMailOperations {
 
   Map<String, Object> recallMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
-    if (args.containsKey("batch_id")) {
-      return recallMailBatch(user, args.get("batch_id"));
+    String rawBatchId = args.get("batch_id");
+    if (rawBatchId != null && !rawBatchId.isBlank()) {
+      return recallMailBatch(user, rawBatchId);
     }
     long mailId = number(args, "mail_id", 1, Integer.MAX_VALUE);
     return services.sql().write(
