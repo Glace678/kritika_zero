@@ -62,8 +62,8 @@ public final class LiveGmOperator {
       new GmDataOperations.DeniedAuditThrottle();
   private final GmDataOperations.DeniedAuditThrottle unauthWebDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(3, 20);
-  private final GmDataOperations.DeniedAuditThrottle authRbacDeniedThrottle =
-      new GmDataOperations.DeniedAuditThrottle(10, 60);
+  private final EnumMap<AdminAuth.Role, GmDataOperations.DeniedAuditThrottle>
+      authRbacDeniedThrottles = GmDataOperations.newRoleAuthRbacThrottles();
   private final java.util.concurrent.atomic.AtomicLong lastAuthRbacThrottleWarnNs =
       new java.util.concurrent.atomic.AtomicLong();
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
@@ -791,11 +791,12 @@ public final class LiveGmOperator {
     if (safeAction.isEmpty()) {
       safeAction = "unknown";
     }
+    AdminAuth.Role safeRole = role == null ? AdminAuth.Role.VIEWER : role;
     String throttleKey =
         GmDataOperations.denialThrottleKey(effectiveTier, safeIp, safeActor, safeAction, status);
     GmDataOperations.DeniedAuditThrottle throttle =
         effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
-            ? authRbacDeniedThrottle
+            ? authRbacDeniedThrottles.get(safeRole)
             : unauthWebDeniedThrottle;
     long nowNs = System.nanoTime();
     long suppressed = throttle.acquire(throttleKey, nowNs);
@@ -805,7 +806,6 @@ public final class LiveGmOperator {
       }
       return;
     }
-    AdminAuth.Role safeRole = role == null ? AdminAuth.Role.VIEWER : role;
     String event = status == 403 ? "access_denied" : "auth_denied";
     String target = safeAction + ":" + status;
     Map<String, Object> after = new LinkedHashMap<>();

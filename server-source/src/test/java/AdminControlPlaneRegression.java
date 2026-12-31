@@ -317,6 +317,7 @@ public final class AdminControlPlaneRegression {
           verifyReadOnlyBansActiveFilter(sessions);
           verifyBackupsRotationResilience(sessions);
           verifyReadOnlyDenialThrottleIsolationAndSuppressed(db, sessions);
+          verifyAuthRbacUnknownClassificationAndRoleIsolation(sessions);
 
         }
         try (var currentConnection = db.open()) {
@@ -1896,6 +1897,113 @@ public final class AdminControlPlaneRegression {
       }
     } finally {
       base = savedBase;
+    }
+  }
+
+  private static void verifyAuthRbacUnknownClassificationAndRoleIsolation(SessionManager sessions)
+      throws Exception {
+    verifyReadWriteAuthRbacRoleIsolation(sessions);
+    verifyReadOnlyAuthRbacRoleIsolation(sessions);
+  }
+
+  private static void verifyReadWriteAuthRbacRoleIsolation(SessionManager sessions)
+      throws Exception {
+    Path tempDir = Files.createTempDirectory("p9-rbac-role-iso-rw-");
+    URI savedBase = base;
+    try (var rwDb = new Database(tempDir.resolve("rw-rbac.db").toString())) {
+      rwDb.applySchema();
+      var secrets = new HashMap<String, char[]>();
+      for (var name : List.of("admin", "operator", "viewer")) {
+        secrets.put(name, TEST_PASSWORD.toCharArray());
+      }
+      try (var plane = new AdminControlPlane(rwDb, sessions, 0, secrets, true)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var viewer = login("viewer", "VIEWER");
+        var operator = login("operator", "GM_OPERATOR");
+
+        // R01: viewer 连续发送 60 次未知视图探测，归类为 view:unknown 且落库 <= 10。
+        for (int i = 0; i < 60; i++) {
+          get("/api/view?view=probe" + i, viewer, 403);
+        }
+        post("/api/gm", operator, "action=backup", 403);
+        assertReadWriteRbacAudit(rwDb, "view:probe%:403", "backup:403", "unknown views");
+
+        // 未知 POST 路径 /api/p0..p59 归类为 unknown_post_path，同样限流 <= 10 且不阻塞 operator。
+        for (int i = 0; i < 60; i++) {
+          post("/api/p" + i, viewer, "x=1", 403);
+        }
+        post("/api/gm", operator, "action=rollback&token=FakeTokR01", 403);
+        assertReadWriteRbacAudit(rwDb, "/api/p%:403", "rollback:403", "unknown POST paths");
+      }
+    } finally {
+      base = savedBase;
+      deleteTree(tempDir);
+    }
+  }
+
+  private static void assertReadWriteRbacAudit(
+      Database rwDb, String viewerTargetLike, String opTarget, String label) throws Exception {
+    try (var conn = rwDb.open()) {
+      long viewerRows =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='access_denied' AND actor='viewer' AND target LIKE ?",
+              viewerTargetLike);
+      check(
+          viewerRows >= 1L && viewerRows <= 10L,
+          "viewer 60 " + label + " must throttle to <= 10 rows, got=" + viewerRows);
+      long opRows =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action='access_denied' AND actor='operator' AND target=?",
+              opTarget);
+      check(
+          opRows == 1L,
+          "operator " + opTarget + " must persist 1 row after viewer " + label + ", got=" + opRows);
+      check(LiveGmOperator.verifyAuditChain(conn), "audit chain remains valid after " + label);
+    }
+  }
+
+  private static void verifyReadOnlyAuthRbacRoleIsolation(SessionManager sessions)
+      throws Exception {
+    Path tempDir = Files.createTempDirectory("p9-rbac-role-iso-ro-");
+    URI savedBase = base;
+    try (var roDb = new Database(tempDir.resolve("ro-rbac.db").toString())) {
+      var secrets = new HashMap<String, char[]>();
+      for (var name : List.of("admin", "operator", "viewer")) {
+        secrets.put(name, TEST_PASSWORD.toCharArray());
+      }
+      try (var plane = new AdminControlPlane(roDb, sessions, 0, secrets, false)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var viewer = login("viewer", "VIEWER");
+        var operator = login("operator", "GM_OPERATOR");
+        var admin = login("admin", "SUPER_ADMIN");
+
+        for (int i = 0; i < 60; i++) {
+          get("/api/view?view=probe" + i, viewer, 403);
+          post("/api/p" + i, viewer, "x=1", 403);
+        }
+        get("/api/view?view=inspect", operator, 403);
+
+        String auditBody = get("/api/view?view=audit", admin, 200).body();
+        int viewerViewRows = countOccurrences(auditBody, "\"target\":\"view:probe");
+        int viewerPostRows = countOccurrences(auditBody, "\"target\":\"/api/p");
+        check(
+            viewerViewRows >= 1 && viewerViewRows <= 10,
+            "read-only viewer 60 unknown views must throttle to <= 10, got=" + viewerViewRows);
+        check(
+            viewerPostRows >= 1 && viewerPostRows <= 10,
+            "read-only viewer 60 unknown POST paths must throttle to <= 10, got=" + viewerPostRows);
+        check(
+            auditBody.contains("\"actor\":\"operator\"")
+                && auditBody.contains("\"target\":\"view:inspect:403\""),
+            "read-only operator 403 must be recorded despite viewer unknown flood");
+      }
+    } finally {
+      base = savedBase;
+      deleteTree(tempDir);
     }
   }
 }
