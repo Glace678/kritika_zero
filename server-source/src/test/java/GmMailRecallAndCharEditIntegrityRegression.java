@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.admin.AdminControlPlane;
@@ -87,6 +88,34 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
       Object adminLogin = createAdminLogin("admin", "SUPER_ADMIN");
       Method execute = findExecuteMethod();
 
+      // Broadcast send_mail without confirm_broadcast=true must be rejected without writing mail
+      for (Map<String, String> unconfirmed :
+          List.of(
+              Map.of("action", "send_mail", "owner", "0", "title", "NoConfirm", "gold", "500"),
+              Map.of(
+                  "action",
+                  "send_mail",
+                  "owner",
+                  "0",
+                  "confirm_broadcast",
+                  "false",
+                  "title",
+                  "FalseConfirm",
+                  "gold",
+                  "500"))) {
+        Throwable rejected = invokeExpectingFailure(execute, gm, adminLogin, unconfirmed);
+        ok(
+            rejected instanceof IllegalArgumentException
+                && "broadcast_confirmation_required".equals(rejected.getMessage()),
+            "unconfirmed broadcast send_mail must throw broadcast_confirmation_required, got="
+                + rejected);
+      }
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT COUNT(*) FROM track2_mail") == 0,
+            "rejected unconfirmed broadcast writes zero mails");
+      }
+
       @SuppressWarnings("unchecked")
       Map<String, Object> sendRes =
           (Map<String, Object>)
@@ -94,7 +123,16 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
                   gm,
                   adminLogin,
                   Map.of(
-                      "action", "send_mail", "owner", "0", "title", "BatchReward", "gold", "500"));
+                      "action",
+                      "send_mail",
+                      "owner",
+                      "0",
+                      "confirm_broadcast",
+                      "true",
+                      "title",
+                      "BatchReward",
+                      "gold",
+                      "500"));
       String batchId = String.valueOf(sendRes.get("batchId"));
       long milestone = -Long.parseLong(batchId.substring("mail_batch_".length()));
 
@@ -183,6 +221,8 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
                       "send_mail",
                       "owner",
                       "0",
+                      "confirm_broadcast",
+                      "true",
                       "title",
                       "ProtectedBatch",
                       "gold",
@@ -273,7 +313,17 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
               execute.invoke(
                   gm,
                   adminLogin,
-                  Map.of("action", "send_mail", "owner", "0", "title", "BulkBatch", "gold", "10"));
+                  Map.of(
+                      "action",
+                      "send_mail",
+                      "owner",
+                      "0",
+                      "confirm_broadcast",
+                      "true",
+                      "title",
+                      "BulkBatch",
+                      "gold",
+                      "10"));
       String batchId = String.valueOf(sendRes.get("batchId"));
       long milestone = -Long.parseLong(batchId.substring("mail_batch_".length()));
 
