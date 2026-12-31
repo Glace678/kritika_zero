@@ -1,5 +1,5 @@
-/* 【模块职责】为每日待办与战令红点推送提供每会话短窗口脏位合帧调度器。
- * 【上游入口与下游输出】L020DailyBattlePassPushModule 入队 0x8F32/0x0E58/0x5584/0xF95E；窗口到期或显式刷出时按序投递至下发回调。
+/* 【模块职责】为每日待办与战令红点推送提供每会话短窗口脏位合帧调度器，并支持接入统一 L020FramePrivacyGuard 受众门禁。
+ * 【上游入口与下游输出】L020DailyBattlePassPushModule 入队 0x8F32/0x0E58/0x5584/0xF95E；窗口到期或显式刷出时按序经隐私门禁投递至下发回调。
  * 【线程模型与不变量】按 sessionId 隔离批次并由批次锁保护；同一会话严格先推 0x8F32/0x0E58/0x5584，最后推合并后的单帧 0xF95E，0x5584 完成 ID 不丢不乱序。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整合帧窗口或刷出顺序后运行 L020DailyBattlePassPushTest 验证 10 连完成去重与多会话隔离。
  */
@@ -19,6 +19,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
+import org.jfzr.expansion.l020.L020FramePrivacyGuard.AudienceSubject;
 import org.jfzr.feature.DailyMissionService;
 import org.jfzr.protocol.DailyMissionWire;
 import org.jfzr.protocol.Packet;
@@ -27,33 +28,48 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Per-session short-window coalescing dispatcher for daily todo and battle-pass push frames. */
-public final class SocialBadgePushDispatcher_PR888 implements AutoCloseable {
+public final class L020DailyBattlePassDispatcher implements AutoCloseable {
   public static final long DEFAULT_WINDOW_MILLIS = 50L;
-  private static final Logger LOG = LoggerFactory.getLogger(SocialBadgePushDispatcher_PR888.class);
+  private static final Logger LOG = LoggerFactory.getLogger(L020DailyBattlePassDispatcher.class);
 
   private final long windowMillis;
   private final Clock clock;
   private final BiConsumer<Session, Packet> sender;
+  private final L020FramePrivacyGuard privacyGuard;
   private final ConcurrentHashMap<String, SessionBatch> batches = new ConcurrentHashMap<>();
   private final ScheduledExecutorService scheduler;
 
-  public SocialBadgePushDispatcher_PR888(BiConsumer<Session, Packet> sender) {
-    this(DEFAULT_WINDOW_MILLIS, Clock.systemUTC(), sender, true);
+  public L020DailyBattlePassDispatcher(BiConsumer<Session, Packet> sender) {
+    this(DEFAULT_WINDOW_MILLIS, Clock.systemUTC(), sender, true, null);
   }
 
-  public SocialBadgePushDispatcher_PR888(
+  public L020DailyBattlePassDispatcher(
       long windowMillis, Clock clock, BiConsumer<Session, Packet> sender, boolean autoSchedule) {
+    this(windowMillis, clock, sender, autoSchedule, null);
+  }
+
+  public L020DailyBattlePassDispatcher(
+      long windowMillis,
+      Clock clock,
+      BiConsumer<Session, Packet> sender,
+      boolean autoSchedule,
+      L020FramePrivacyGuard privacyGuard) {
     if (windowMillis < 0L) {
       throw new IllegalArgumentException("windowMillis must be >= 0");
     }
     this.windowMillis = windowMillis;
     this.clock = Objects.requireNonNull(clock, "clock");
     this.sender = Objects.requireNonNull(sender, "sender");
+    this.privacyGuard = privacyGuard;
     this.scheduler = autoSchedule ? startScheduler(Math.max(10L, windowMillis)) : null;
   }
 
   public long windowMillis() {
     return windowMillis;
+  }
+
+  public L020FramePrivacyGuard privacyGuard() {
+    return privacyGuard;
   }
 
   public int pendingSessionCount() {
@@ -64,10 +80,12 @@ public final class SocialBadgePushDispatcher_PR888 implements AutoCloseable {
     if (session == null || acceptedStates == null || acceptedStates.isEmpty()) {
       return;
     }
+    AudienceSubject capturedSubject = captureSubject(session);
     SessionBatch batch = batchFor(session);
     long nowMillis = clock.millis();
     synchronized (batch) {
       batch.session = session;
+      batch.audienceSubject = capturedSubject;
       batch.markDirty(nowMillis);
       for (DailyMissionService.State state : acceptedStates) {
         if (state != null) {
@@ -93,10 +111,12 @@ public final class SocialBadgePushDispatcher_PR888 implements AutoCloseable {
     if (!hasChanged && !hasCompleted && !hasBattlePass) {
       return;
     }
+    AudienceSubject capturedSubject = captureSubject(session);
     SessionBatch batch = batchFor(session);
     long nowMillis = clock.millis();
     synchronized (batch) {
       batch.session = session;
+      batch.audienceSubject = capturedSubject;
       batch.markDirty(nowMillis);
       applyChangeLocked(batch, playerId, changedStates, completedIds, completedAt, battlePassSupplier);
     }
@@ -148,6 +168,13 @@ public final class SocialBadgePushDispatcher_PR888 implements AutoCloseable {
       scheduler.shutdownNow();
     }
     batches.clear();
+  }
+
+  private AudienceSubject captureSubject(Session session) {
+    if (privacyGuard == null) {
+      return null;
+    }
+    return privacyGuard.currentSubject(session);
   }
 
   private SessionBatch batchFor(Session session) {
@@ -206,17 +233,25 @@ public final class SocialBadgePushDispatcher_PR888 implements AutoCloseable {
         orderedFrames.add(syncPacket);
       }
     }
+    int delivered = 0;
     for (Packet packet : orderedFrames) {
-      sender.accept(snapshot.session, packet);
+      if (privacyGuard != null) {
+        if (privacyGuard.guardedSend(snapshot.session, snapshot.audienceSubject, packet, sender)) {
+          delivered++;
+        }
+      } else {
+        sender.accept(snapshot.session, packet);
+        delivered++;
+      }
     }
-    return orderedFrames.size();
+    return delivered;
   }
 
   private ScheduledExecutorService startScheduler(long periodMillis) {
     ScheduledExecutorService executor =
         Executors.newSingleThreadScheduledExecutor(
             runnable -> {
-              Thread thread = new Thread(runnable, "l020-social-badge-push");
+              Thread thread = new Thread(runnable, "l020-daily-battlepass-push");
               thread.setDaemon(true);
               return thread;
             });
@@ -228,12 +263,13 @@ public final class SocialBadgePushDispatcher_PR888 implements AutoCloseable {
     try {
       flushDue();
     } catch (RuntimeException ex) {
-      LOG.warn("SocialBadgePushDispatcher_PR888 scheduled flush failed", ex);
+      LOG.warn("L020DailyBattlePassDispatcher scheduled flush failed", ex);
     }
   }
 
   private record FlushedSnapshot(
       Session session,
+      AudienceSubject audienceSubject,
       String playerId,
       List<DailyMissionService.State> acceptedStates,
       List<DailyMissionService.State> changedStates,
@@ -243,6 +279,7 @@ public final class SocialBadgePushDispatcher_PR888 implements AutoCloseable {
 
   private static final class SessionBatch {
     private Session session;
+    private AudienceSubject audienceSubject;
     private String playerId = "";
     private long firstDirtyAtMillis = -1L;
     private final LinkedHashMap<String, DailyMissionService.State> acceptedById =
@@ -271,6 +308,7 @@ public final class SocialBadgePushDispatcher_PR888 implements AutoCloseable {
       FlushedSnapshot snapshot =
           new FlushedSnapshot(
               session,
+              audienceSubject,
               playerId,
               List.copyOf(acceptedById.values()),
               List.copyOf(changedById.values()),
@@ -281,6 +319,7 @@ public final class SocialBadgePushDispatcher_PR888 implements AutoCloseable {
       changedById.clear();
       completedIds.clear();
       battlePassSupplier = null;
+      audienceSubject = null;
       firstDirtyAtMillis = -1L;
       return snapshot;
     }

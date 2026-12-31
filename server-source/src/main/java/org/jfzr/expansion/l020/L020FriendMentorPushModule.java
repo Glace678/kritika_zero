@@ -13,6 +13,7 @@ import java.util.Optional;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l020.L020BroadcastDebouncer.DebounceKey;
+import org.jfzr.expansion.l020.L020FramePrivacyGuard.AudienceSubject;
 import org.jfzr.expansion.l020.L020ZeroTrustSocialPolicy.AuditSnapshot;
 import org.jfzr.expansion.l020.L020ZeroTrustSocialPolicy.Decision;
 import org.jfzr.feature.P12FriendMentorService;
@@ -39,13 +40,15 @@ public final class L020FriendMentorPushModule {
   private final BiConsumer<Session, Packet> packetSender;
   private final L020ZeroTrustSocialPolicy policy;
   private final L020BroadcastDebouncer debouncer;
+  private final L020FramePrivacyGuard privacyGuard;
 
   private L020FriendMentorPushModule(
       Database db,
       SessionManager sessions,
       BiConsumer<Session, Packet> packetSender,
       Clock clock,
-      Duration cooldown) {
+      Duration cooldown,
+      L020FramePrivacyGuard privacyGuard) {
     if (sessions == null || packetSender == null) {
       throw new IllegalArgumentException("SessionManager and packetSender must not be null");
     }
@@ -53,9 +56,15 @@ public final class L020FriendMentorPushModule {
     this.packetSender = packetSender;
     this.policy = new L020ZeroTrustSocialPolicy(db);
     this.debouncer = new L020BroadcastDebouncer(clock, cooldown, policy::recordDebounceSuppressed);
+    this.privacyGuard = privacyGuard;
   }
 
   public static L020FriendMentorPushModule install(GameContext context) {
+    return install(context, null);
+  }
+
+  public static L020FriendMentorPushModule install(
+      GameContext context, L020FramePrivacyGuard privacyGuard) {
     if (context == null) {
       throw new IllegalArgumentException("GameContext must not be null");
     }
@@ -64,7 +73,8 @@ public final class L020FriendMentorPushModule {
         context.sessions(),
         context::sendPacket,
         Clock.systemUTC(),
-        L020BroadcastDebouncer.DEFAULT_COOLDOWN);
+        L020BroadcastDebouncer.DEFAULT_COOLDOWN,
+        privacyGuard);
   }
 
   public static L020FriendMentorPushModule install(
@@ -73,10 +83,33 @@ public final class L020FriendMentorPushModule {
       BiConsumer<Session, Packet> packetSender,
       Clock clock,
       Duration cooldown) {
+    return install(db, sessions, packetSender, clock, cooldown, null);
+  }
+
+  public static L020FriendMentorPushModule install(
+      Database db,
+      SessionManager sessions,
+      BiConsumer<Session, Packet> packetSender,
+      Clock clock,
+      Duration cooldown,
+      L020FramePrivacyGuard privacyGuard) {
     L020FriendMentorPushModule module =
-        new L020FriendMentorPushModule(db, sessions, packetSender, clock, cooldown);
+        new L020FriendMentorPushModule(db, sessions, packetSender, clock, cooldown, privacyGuard);
     module.mount();
     return module;
+  }
+
+  public L020FramePrivacyGuard privacyGuard() {
+    return privacyGuard;
+  }
+
+  public void onSessionUnbind(long accountId, int characterId) {
+    if (characterId > 0) {
+      debouncer.removeTarget("char", characterId);
+    }
+    if (accountId > 0L) {
+      debouncer.removeTarget("acct", accountId);
+    }
   }
 
   public void mount() {
@@ -203,13 +236,17 @@ public final class L020FriendMentorPushModule {
     if ("OnLine".equalsIgnoreCase(changeType) || "Memo".equalsIgnoreCase(changeType)) {
       String signature = changeType + "|" + stringField(fields, "Value1") + "|" + fields.get("Value2");
       DebounceKey key = new DebounceKey("char:" + friendName, "char", targetCharId, changeType);
+      AudienceSubject capturedSubject = captureCharacterSubject(targetCharId);
       debouncer.submit(
           key,
           signature,
           () -> policy.authorizeFriendCharacterPush(friendName, targetCharId, checkStealth)
               == Decision.ALLOW,
           () -> deliverToCharacter(
-              targetCharId, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_INFO, payload));
+              targetCharId,
+              L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_INFO,
+              payload,
+              capturedSubject));
       return;
     }
     deliverToCharacter(targetCharId, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_INFO, payload);
@@ -255,13 +292,17 @@ public final class L020FriendMentorPushModule {
     }
     String signature = "BestOnLine|" + fields.get("IsOnLine");
     DebounceKey key = new DebounceKey("acct:" + actorLogin, "acct", targetAccountId, "BestOnLine");
+    AudienceSubject capturedSubject = captureAccountSubject(targetAccountId);
     debouncer.submit(
         key,
         signature,
         () -> policy.authorizeBestFriendAccountPush(actorLogin, targetAccountId, true)
             == Decision.ALLOW,
         () -> deliverToAccount(
-            targetAccountId, L020MentoringInfoChangeCodec.OP_S2C_UPDATE_BEST_FRIEND_ONLINE, payload));
+            targetAccountId,
+            L020MentoringInfoChangeCodec.OP_S2C_UPDATE_BEST_FRIEND_ONLINE,
+            payload,
+            capturedSubject));
   }
 
   private void handleMentorPush(
@@ -293,23 +334,67 @@ public final class L020FriendMentorPushModule {
   }
 
   private boolean deliverToCharacter(int targetCharId, int opcode, byte[] payload) {
+    return deliverToCharacter(targetCharId, opcode, payload, null);
+  }
+
+  private boolean deliverToCharacter(
+      int targetCharId, int opcode, byte[] payload, AudienceSubject capturedSubject) {
     Session session = findActiveCharacterSession(targetCharId);
     if (session == null) {
       return false;
     }
-    packetSender.accept(session, new Packet(opcode, payload.clone()));
+    Packet packet = new Packet(opcode, payload.clone());
+    if (privacyGuard != null) {
+      AudienceSubject expected =
+          capturedSubject != null ? capturedSubject : privacyGuard.currentSubject(session);
+      if (!privacyGuard.guardedSend(session, expected, packet, packetSender)) {
+        return false;
+      }
+    } else {
+      packetSender.accept(session, packet);
+    }
     policy.recordDelivered();
     return true;
   }
 
   private boolean deliverToAccount(long targetAccountId, int opcode, byte[] payload) {
+    return deliverToAccount(targetAccountId, opcode, payload, null);
+  }
+
+  private boolean deliverToAccount(
+      long targetAccountId, int opcode, byte[] payload, AudienceSubject capturedSubject) {
     Session session = findActiveAccountSession(targetAccountId);
     if (session == null) {
       return false;
     }
-    packetSender.accept(session, new Packet(opcode, payload.clone()));
+    Packet packet = new Packet(opcode, payload.clone());
+    if (privacyGuard != null) {
+      AudienceSubject expected =
+          capturedSubject != null ? capturedSubject : privacyGuard.currentSubject(session);
+      if (!privacyGuard.guardedSend(session, expected, packet, packetSender)) {
+        return false;
+      }
+    } else {
+      packetSender.accept(session, packet);
+    }
     policy.recordDelivered();
     return true;
+  }
+
+  private AudienceSubject captureCharacterSubject(int targetCharId) {
+    if (privacyGuard == null) {
+      return null;
+    }
+    Session session = findActiveCharacterSession(targetCharId);
+    return session == null ? null : privacyGuard.currentSubject(session);
+  }
+
+  private AudienceSubject captureAccountSubject(long targetAccountId) {
+    if (privacyGuard == null) {
+      return null;
+    }
+    Session session = findActiveAccountSession(targetAccountId);
+    return session == null ? null : privacyGuard.currentSubject(session);
   }
 
   private Session findActiveCharacterSession(int characterId) {

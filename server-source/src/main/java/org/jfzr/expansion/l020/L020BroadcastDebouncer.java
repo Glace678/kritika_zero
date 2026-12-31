@@ -105,6 +105,14 @@ public final class L020BroadcastDebouncer {
     slots.clear();
   }
 
+  public void removeTarget(String targetScope, long targetId) {
+    if (targetScope == null || targetScope.isBlank() || targetId <= 0L) {
+      return;
+    }
+    slots.keySet().removeIf(
+        key -> targetScope.equals(key.targetScope()) && key.targetId() == targetId);
+  }
+
   private void collectDueSlot(DebounceKey key, long now, List<PendingDelivery> due) {
     slots.computeIfPresent(key, (ignored, slot) -> {
       if (now < slot.cooldownUntilMillis) {

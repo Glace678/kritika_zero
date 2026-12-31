@@ -1,5 +1,5 @@
 /* 【模块职责】独占扩展模块 L020，统一编排 0x0E58、0x5584、0x8F32 与 0xF95E 实时推送及短窗口合帧。
- * 【上游入口与下游输出】供副本结算与日常待办变更只读挂钩调用；复用 BattlePassRewardService.buildSyncBattlePassPush 经 SocialBadgePushDispatcher_PR888 下发。
+ * 【上游入口与下游输出】供副本结算与日常待办变更只读挂钩调用；复用 BattlePassRewardService.buildSyncBattlePassPush 经 L020DailyBattlePassDispatcher 与 L020FramePrivacyGuard 下发。
  * 【线程模型与不变量】所有数据库查询严格只读；合帧窗口内同一会话保证 0x8F32 -> 0x0E58 -> 0x5584 -> 0xF95E 严格有序。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改动合帧策略或只读快照逻辑后运行 L020DailyBattlePassPushTest 与 build.py 验证。
  */
@@ -26,25 +26,40 @@ public final class L020DailyBattlePassPushModule implements AutoCloseable {
   public static final int OP_ACCEPTED_DAILY_TODO = 0x8F32;
   public static final int OP_SYNC_BATTLE_PASS = BattlePassRewardService.S2C_SYNC_BATTLE_PASS;
 
-  private final SocialBadgePushDispatcher_PR888 dispatcher;
+  private final L020DailyBattlePassDispatcher dispatcher;
   private final Clock clock;
 
   public L020DailyBattlePassPushModule(BiConsumer<Session, Packet> sender) {
-    this(new SocialBadgePushDispatcher_PR888(sender), Clock.systemUTC());
+    this(new L020DailyBattlePassDispatcher(sender), Clock.systemUTC());
   }
 
   public L020DailyBattlePassPushModule(
       long windowMillis, Clock clock, BiConsumer<Session, Packet> sender, boolean autoSchedule) {
-    this(new SocialBadgePushDispatcher_PR888(windowMillis, clock, sender, autoSchedule), clock);
+    this(new L020DailyBattlePassDispatcher(windowMillis, clock, sender, autoSchedule), clock);
   }
 
-  public L020DailyBattlePassPushModule(SocialBadgePushDispatcher_PR888 dispatcher, Clock clock) {
+  public L020DailyBattlePassPushModule(
+      long windowMillis,
+      Clock clock,
+      BiConsumer<Session, Packet> sender,
+      boolean autoSchedule,
+      L020FramePrivacyGuard privacyGuard) {
+    this(
+        new L020DailyBattlePassDispatcher(windowMillis, clock, sender, autoSchedule, privacyGuard),
+        clock);
+  }
+
+  public L020DailyBattlePassPushModule(L020DailyBattlePassDispatcher dispatcher, Clock clock) {
     this.dispatcher = Objects.requireNonNull(dispatcher, "dispatcher");
     this.clock = Objects.requireNonNull(clock, "clock");
   }
 
-  public SocialBadgePushDispatcher_PR888 dispatcher() {
+  public L020DailyBattlePassDispatcher dispatcher() {
     return dispatcher;
+  }
+
+  public L020FramePrivacyGuard privacyGuard() {
+    return dispatcher.privacyGuard();
   }
 
   public static Packet encodeActiveDailyTodoChanged(

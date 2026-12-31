@@ -20,6 +20,7 @@ import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l020.L020FramePrivacyGuard.AudienceSubject;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -32,6 +33,7 @@ public final class L020GuildPushModule {
   private final BiConsumer<Session, Packet> packetSink;
   private final LongSupplier clockMs;
   private final L020GuildPushQueue queue;
+  private final L020FramePrivacyGuard privacyGuard;
   private final ConcurrentHashMap<Long, GuildProgressSnapshot> progressWatermarks =
       new ConcurrentHashMap<>();
 
@@ -53,21 +55,42 @@ public final class L020GuildPushModule {
       BiConsumer<Session, Packet> packetSink,
       LongSupplier clockMs,
       long coalesceWindowMs) {
+    this(database, onlineSessions, packetSink, clockMs, coalesceWindowMs, null);
+  }
+
+  public L020GuildPushModule(
+      Database database,
+      Supplier<Collection<Session>> onlineSessions,
+      BiConsumer<Session, Packet> packetSink,
+      LongSupplier clockMs,
+      long coalesceWindowMs,
+      L020FramePrivacyGuard privacyGuard) {
     this.database = Objects.requireNonNull(database, "database");
     this.onlineSessions = Objects.requireNonNull(onlineSessions, "onlineSessions");
     this.packetSink = Objects.requireNonNull(packetSink, "packetSink");
     this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
     this.queue = new L020GuildPushQueue(coalesceWindowMs);
+    this.privacyGuard = privacyGuard;
   }
 
   public static L020GuildPushModule forGameContext(GameContext context) {
+    return forGameContext(context, null);
+  }
+
+  public static L020GuildPushModule forGameContext(
+      GameContext context, L020FramePrivacyGuard privacyGuard) {
     Objects.requireNonNull(context, "context");
     return new L020GuildPushModule(
         context.database(),
         () -> context.sessions().all(),
         context::sendPacket,
         System::currentTimeMillis,
-        DEFAULT_COALESCE_WINDOW_MS);
+        DEFAULT_COALESCE_WINDOW_MS,
+        privacyGuard);
+  }
+
+  public L020FramePrivacyGuard privacyGuard() {
+    return privacyGuard;
   }
 
   public GuildProgressSnapshot primeGuildProgress(long guildOid) {
@@ -120,7 +143,7 @@ public final class L020GuildPushModule {
     long now = clockMs.getAsLong();
     Set<Long> members = resolveOnlineEnrolledMembers(guildOid);
     for (long characterId : members) {
-      queue.enqueueInfo(characterId, guildOid, payload, now);
+      queue.enqueueInfo(characterId, guildOid, captureSubject(characterId), payload, now);
     }
     return members.size();
   }
@@ -131,7 +154,7 @@ public final class L020GuildPushModule {
     long now = clockMs.getAsLong();
     Set<Long> members = resolveOnlineEnrolledMembers(guildOid);
     for (long characterId : members) {
-      queue.enqueueContribution(characterId, guildOid, payload, now);
+      queue.enqueueContribution(characterId, guildOid, captureSubject(characterId), payload, now);
     }
     return members.size();
   }
@@ -143,7 +166,7 @@ public final class L020GuildPushModule {
     long now = clockMs.getAsLong();
     Set<Long> members = resolveOnlineEnrolledMembers(guildOid);
     for (long characterId : members) {
-      queue.enqueueNotice(characterId, guildOid, payload, now);
+      queue.enqueueNotice(characterId, guildOid, captureSubject(characterId), payload, now);
     }
     return members.size();
   }
@@ -161,9 +184,16 @@ public final class L020GuildPushModule {
     long now = clockMs.getAsLong();
     Set<Long> members = resolveOnlineEnrolledMembers(guildOid);
     for (long characterId : members) {
-      queue.enqueueMember(characterId, guildOid, payload, now);
+      queue.enqueueMember(characterId, guildOid, captureSubject(characterId), payload, now);
     }
     return members.size();
+  }
+
+  public long onSessionUnbind(long characterId) {
+    if (characterId <= 0L) {
+      return 0L;
+    }
+    return queue.revoke(characterId, 0L);
   }
 
   public long onMemberLeft(long guildOid, long characterId) {
@@ -285,9 +315,24 @@ public final class L020GuildPushModule {
       droppedByMembershipCount.incrementAndGet();
       return false;
     }
-    packetSink.accept(targetSession, frame.packet());
+    if (privacyGuard != null) {
+      if (!privacyGuard.guardedSend(
+          targetSession, frame.audienceSubject(), frame.packet(), packetSink)) {
+        return false;
+      }
+    } else {
+      packetSink.accept(targetSession, frame.packet());
+    }
     deliveredCount.incrementAndGet();
     return true;
+  }
+
+  private AudienceSubject captureSubject(long characterId) {
+    if (privacyGuard == null) {
+      return null;
+    }
+    Session target = findOnlineSession(characterId);
+    return target == null ? null : privacyGuard.currentSubject(target);
   }
 
   private Set<Long> resolveOnlineEnrolledMembers(long guildOid) {
