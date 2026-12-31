@@ -508,11 +508,11 @@ org.jfzr.expansion.l009.L009BlockListPartialPusher.pushAllForCharacter(
 
 ---
 
-<!-- Merged from PR #988 -->
+<!-- Merged from PR #988 / Unified Mentor Break Engine -->
 
-# L009 师徒和平解约（`0x394F`）、三推送闭环与上线水合挂载清单
+# L009 师徒和平解约（`0x394F`）、冷却防刷、三推送闭环与上线水合统一引擎挂载清单
 
-本模块代码完全隔离在 `server-source/src/main/java/org/jfzr/expansion/l009/` 下，合入主干前对线上零影响。次日串行合入时仅需添加以下挂载调用，无任何数据库不可逆结构变更。
+本模块代码完全隔离在 `server-source/src/main/java/org/jfzr/expansion/l009/` 下，合入主干前对线上零影响。统一引擎 `L009MentorBreakEngine` 整合了协议编解码（`0x1A76`/`0x394F`/`0xA7D6`）、冷却与里程碑防刷（`L009MentorBreakGuardStore`）、三推送装配（`L009MentorPushBootstrap`，兼容 `SocialRuntimeBridge`）与纯只读上线水合（`L009MentorLoginHydrator`），次日串行合入仅需以下 2 行核心挂载即可一次性打通全部师徒能力。
 
 ## 1. 次日 2 行核心挂载代码
 
@@ -524,10 +524,10 @@ org.jfzr.expansion.l009.L009BlockListPartialPusher.pushAllForCharacter(
 org.jfzr.expansion.l009.L009ExtensionRegistrar.registerRoutes(index);
 ```
 
-- 注册的 C2S 协议号：
+- 注册的 C2S 协议号（全部共享 `L009MentorBreakEngine` 单事务状态机）：
   - `0x394F` (`14671`) — `FriendSystem::BreakMentorAgreeRequest`（IG5 公式真值）
   - `0xA7D6` (`42966`) — `FriendSystem::BreakMentorAgreeRequest`（存量回归兼容）
-  - `0x1A76` (`6774`) — `FriendSystem::BreakMentor`（发起和平解约 / 单方强解，补齐提交后 `0xBCA0` + `0xEBEA` 推送）
+  - `0x1A76` (`6774`) — `FriendSystem::BreakMentor`（发起和平解约 / 单方强解，强制校验拒绝 600s 冷却与单日 5 次封顶，补齐提交后 `0xBCA0` + `0xEBEA` 推送）
 
 ### (2) 推送钩子装配 — 服务端初始化入口（`GameContext` 就绪后）
 
@@ -540,23 +540,36 @@ org.jfzr.expansion.l009.L009ExtensionRegistrar.bootstrapHooks(ctx);
 - 效果：
   - 绑定 `GameContext` 到 `L009ExtensionRegistrar`。
   - 调用存量公开方法 `P12FriendMentorService.setPushHook(...)`，将师徒推送桥接到 `ctx.sessions()` 与 `ctx.sendPacket(...)`（角色离线时安全丢弃并记 `DEBUG` 日志，绝不抛异常）。
+  - 兼容 `SocialRuntimeBridge`：即使仅由 `SocialRuntimeBridge.bind(game)` 装配了 `P12SocialService.socialPacketPusher()` 与 `socialPresenceLookup()`，`L009MentorPushBootstrap` 亦会自动回退复用其通道完成在线态判定与 `0xDEE7`/`0xBCA0`/`0xEBEA` 下发。
 
-### (3) 角色上线水合（可选同行联动）
+### (3) 角色上线水合与里程碑防重刷（同行联动）
 
-在角色登录完成会话绑定后（与 `P12SocialService.onCharacterOnline` 同处）调用：
+- 角色登录完成会话绑定后（与 `SocialRuntimeBridge.onCharacterOnline` 同处）调用：
 
 ```java
 org.jfzr.expansion.l009.L009ExtensionRegistrar.onCharacterOnline(ctx, session);
 ```
 
-- 效果：纯只读查询 `p12_mentor_binding` 与 `p12_mentor_penalty`，存在有效绑定、未过期待审 `BreakRequest` 或未过期强解惩罚时下发一条 `0xBCA0`（`TotalMentoringInfoChange`，Apple 微秒时间）覆盖 `RoleCreatedProjection` 的静态空占位；无状态时零下发。
+  - 效果：纯只读无写锁查询 `p12_mentor_binding` 与 `p12_mentor_penalty`，存在有效绑定、未过期待审 `BreakRequest` 或未过期强解惩罚时下发一条完整 `0xBCA0`（`TotalMentoringInfoChange`，Apple 微秒时间，同时包含 `BreakRequest` 与 `PenaltyExpireDateTime`）覆盖 `RoleCreatedProjection` 的静态空占位；无状态时零下发。
+
+- 师徒里程碑结算写入 `p12_mentor_milestone_log` 前增加 1 行去重：
+
+```java
+if (!org.jfzr.expansion.l009.L009ExtensionRegistrar.tryClaimPairMilestone(
+    conn, binding.mentorId(), binding.apprenticeId(), clearKey, now)) {
+  continue;
+}
+```
 
 ## 2. 运行时开关与 `0x3DD6` 哈希碰撞核验
 
 | 系统属性 | 默认值 | 说明 |
 | --- | --- | --- |
-| `-Djfzr.l009.enabled` | `true` | 紧急熔断开关，置为 `false` 立即停用 L009 扩展路由与上线水合 |
+| `-Djfzr.l009.enabled` | `true` | 紧急熔断开关，置为 `false` 立即停用 L009 扩展路由、冷却闸门与上线水合 |
 | `-Djfzr.l009.breakAgreeReplyOpcode` | `0xF2DE` | `BreakMentorAgreeRequest` S2C 回包协议号，默认与 `p12_s2c_catalog.tsv:L372`（`0x01b872c0`）一致 |
+| `-Djfzr.l009.mentorDenyCooldownSeconds` | `600` | 拒绝和平解约后的重发冷却秒数 |
+| `-Djfzr.l009.mentorPeacefulCooldownSeconds` | `86400` | 同意和平解约后师徒双方的重绑冷却秒数（零违约惩罚） |
+| `-Djfzr.l009.mentorDenyDailyLimit` | `5` | 同一绑定单 UTC 日拒绝次数上限（置 `0` 关闭） |
 
 ### 上线前实机抓包核验要点
 1. `p12_wire_schemas.tsv:L139` 所录二进制地址（`0x02095960` / `0x01b872c0`）对应 `0xF2DE` (`62174`)，而 IG5 公式计算结果为 `0x3DD6` (`15830`)。

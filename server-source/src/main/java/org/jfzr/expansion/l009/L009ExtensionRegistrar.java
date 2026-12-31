@@ -6,6 +6,8 @@
 
 package org.jfzr.expansion.l009;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -48,9 +50,21 @@ public final class L009ExtensionRegistrar {
     return L009MentorLoginHydrator.onCharacterOnline(effective, session);
   }
 
+  public static boolean tryClaimPairMilestone(
+      Connection conn, long mentorId, long apprenticeId, String clearKey, long now)
+      throws SQLException {
+    if (!L009MentorBreakEngine.isEnabled()) {
+      return true;
+    }
+    return L009MentorBreakGuardStore.tryClaimPairMilestone(
+        conn, mentorId, apprenticeId, clearKey, now);
+  }
+
   public static void resetForTest() {
     BOUND_CONTEXT.set(null);
     L009MentorPushBootstrap.uninstall();
+    L009MentorBreakEngine.resetClock();
+    L009MentorLoginHydrator.setClockForTest(null);
   }
 
   private static void dispatchBoundRoute(Session session, Packet packet) {
