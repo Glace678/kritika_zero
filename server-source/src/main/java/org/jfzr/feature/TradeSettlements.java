@@ -7,6 +7,7 @@ package org.jfzr.feature;
 
 import static org.jfzr.feature.TradeEscrowBook.FIRST_APPROVER;
 import static org.jfzr.feature.TradeEscrowBook.LOCKED_SNAPSHOT_HASH;
+import static org.jfzr.feature.TradeEscrowBook.LOCKED_VERSION;
 import static org.jfzr.feature.TradeEscrowBook.OFFER_UPDATED_MS;
 import static org.jfzr.feature.TradeEscrowBook.QUANTITIES;
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
@@ -45,7 +46,7 @@ final class TradeSettlements {
       return;
     }
     if (opcode == OP_TRADE_CANCEL) {
-      handleCancel(stateDao, tradeId, partyId, overrides);
+      handleCancel(stateDao, actorName, tradeId, partyId, overrides);
     }
   }
 
@@ -102,7 +103,7 @@ final class TradeSettlements {
       }
       LOCKED_SNAPSHOT_HASH.put(id, snapshotHash);
       FIRST_APPROVER.put(id, partyId);
-      TradeEscrowBook.bumpVersion(id);
+      LOCKED_VERSION.put(id, TradeEscrowBook.bumpVersion(id));
       locked[0] = nextLocked;
       return nextLocked;
     });
@@ -113,7 +114,7 @@ final class TradeSettlements {
     overrides.put("Confirmer", actorName);
   }
 
-  private static void handleCancel(P12WaveStateDao stateDao, String tradeId,
+  private static void handleCancel(P12WaveStateDao stateDao, String actorName, String tradeId,
       int partyId, Map<String, Object> overrides) {
     healCharacterOrphansOnCancel(stateDao, partyId);
     if (tradeId == null || tradeId.isEmpty()) {
@@ -122,7 +123,12 @@ final class TradeSettlements {
     }
     TradeEscrowState[] cancelled = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
-      if (!isParticipant(existing, partyId)) {
+      boolean pendingTarget = "PENDING".equals(existing.status())
+          && existing.partnerId() == 0
+          && partyId != existing.initiatorId()
+          && TradeEscrowBook.matchesTargetIdentity(
+              stateDao, partyId, actorName, existing.targetName());
+      if (!isParticipant(existing, partyId) && !pendingTarget) {
         overrides.put("Result", 1);
         return existing;
       }
@@ -211,7 +217,11 @@ final class TradeSettlements {
       if (first == null || first == partyId || !isParticipant(existing, partyId)) {
         return existing;
       }
-      if (!legacyUnversioned && TradeEscrowBook.currentVersion(id) != expectedVersion) {
+      Integer lockedVersion = LOCKED_VERSION.get(id);
+      if (lockedVersion == null || TradeEscrowBook.currentVersion(id) != lockedVersion) {
+        return existing;
+      }
+      if (!legacyUnversioned && lockedVersion != expectedVersion) {
         return existing;
       }
       long remainingMs = remainingCooldownMs(id, legacyUnversioned);

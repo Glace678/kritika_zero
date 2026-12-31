@@ -1400,65 +1400,122 @@ public final class PhaseDEconomyRegression {
         Session bob = fallbackSession(2, "Bob");
         var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
 
-        // Group 1 & 2: PENDING OP_TRADE_PUT_ITEM guard + OP_TRADE_ANSWER auth after partnerId binding.
+        // Group 1 & 2 (PROBE 5b & 5c): Passive lookup must not bind partnerId; PENDING putItem & self-answer rejected.
         dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
         String tid1 = P12SocialService.currentTrade(1).tradeId();
+        Method resolveSession = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredMethod(
+            "resolveTradeIdForSession", P12WaveStateDao.class, int.class, String.class);
+        resolveSession.setAccessible(true);
+        check("".equals(resolveSession.invoke(null, dao, 2, "Bob"))
+            && P12SocialService.currentTrade(1).partnerId() == 0
+            && P12SocialService.currentTrade(2) == null,
+            "PROBE 5c: Bob 被动查询不提前绑定 partnerId");
         Map<String, Object> pendingPutAlice = new HashMap<>();
         P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
             new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1)), pendingPutAlice);
         check(Integer.valueOf(1).equals(pendingPutAlice.get("Result"))
             && "PENDING".equals(P12SocialService.currentTrade(1).status())
-            && P12SocialService.currentTrade(1).itemsA().isEmpty(),
-            "PENDING 态发起方 OP_TRADE_PUT_ITEM 返回 Result=1 且不切入 ESCROW");
+            && P12SocialService.currentTrade(1).itemsA().isEmpty()
+            && P12SocialService.currentTrade(1).itemsB().isEmpty(),
+            "PROBE 5b: PENDING 态发起方 OP_TRADE_PUT_ITEM 返回 Result=1 且不切入 ESCROW");
         Map<String, Object> pendingPutBob = new HashMap<>();
         P12SocialService.handleWave3(dao, 2, bob, "TradeSystem",
             new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1)), pendingPutBob);
         check(Integer.valueOf(1).equals(pendingPutBob.get("Result"))
             && "PENDING".equals(P12SocialService.currentTrade(1).status())
-            && P12SocialService.currentTrade(1).partnerId() == 2
+            && P12SocialService.currentTrade(1).partnerId() == 0
             && P12SocialService.currentTrade(1).itemsB().isEmpty(),
-            "PENDING 态受邀方未应答前 OP_TRADE_PUT_ITEM 返回 Result=1 且不切入 ESCROW");
+            "PROBE 5b/5c: PENDING 态受邀方未应答前 OP_TRADE_PUT_ITEM 返回 Result=1 且不提前绑定 partnerId");
 
-        // Now partnerId == 2 is bound while status is still PENDING.
+        // Initiator self-answer & third-party answer rejected while status remains PENDING.
         Map<String, Object> aliceAns0 = new HashMap<>();
         P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
             new Packet(P12SocialService.OP_TRADE_ANSWER, u32s(0)), aliceAns0);
         check(Integer.valueOf(1).equals(aliceAns0.get("Result"))
-            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
-            "partnerId 绑定后发起方 OP_TRADE_ANSWER(0) 返回 Result=1 且保持 PENDING");
+            && "PENDING".equals(P12SocialService.currentTrade(1).status())
+            && P12SocialService.currentTrade(1).partnerId() == 0,
+            "PROBE 5c: 发起方 OP_TRADE_ANSWER(0) 返回 Result=1 且保持 PENDING");
         Map<String, Object> aliceAns1 = new HashMap<>();
         P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
             new Packet(P12SocialService.OP_TRADE_ANSWER, u32s(1)), aliceAns1);
         check(Integer.valueOf(1).equals(aliceAns1.get("Result"))
             && "PENDING".equals(P12SocialService.currentTrade(1).status()),
-            "partnerId 绑定后发起方 OP_TRADE_ANSWER(1) 返回 Result=1 且保持 PENDING");
+            "PROBE 5c: 发起方 OP_TRADE_ANSWER(1) 返回 Result=1 且保持 PENDING");
         Method answerMethod = Class.forName("org.jfzr.feature.TradeOfferEdits").getDeclaredMethod(
-            "handleTradeAnswer", P12WaveStateDao.class, int.class, String.class, byte[].class, Map.class);
+            "handleTradeAnswer", P12WaveStateDao.class, int.class, String.class, String.class,
+            byte[].class, Map.class);
         answerMethod.setAccessible(true);
         Map<String, Object> carolAnswerOut = new HashMap<>();
-        answerMethod.invoke(null, dao, 3, tid1, u32s(0), carolAnswerOut);
+        answerMethod.invoke(null, dao, 3, "Carol", tid1, u32s(0), carolAnswerOut);
         check(Integer.valueOf(1).equals(carolAnswerOut.get("Result"))
-            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
-            "partnerId 绑定后第三方 OP_TRADE_ANSWER 返回 Result=1 且保持 PENDING");
+            && "PENDING".equals(P12SocialService.currentTrade(1).status())
+            && P12SocialService.currentTrade(1).partnerId() == 0,
+            "PROBE 5c: 第三方 OP_TRADE_ANSWER 返回 Result=1 且保持 PENDING");
 
-        // Legitimate invited partner accepts -> OPEN, then test non-participant handleTradePutItem.
+        // PROBE 5a: Same-target duplicate begin & busy-target begin must preserve existing session.
+        Map<String, Object> dupSameTarget = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob")), dupSameTarget);
+        check(Integer.valueOf(1).equals(dupSameTarget.get("Result"))
+            && P12SocialService.currentTrade(1) != null
+            && tid1.equals(P12SocialService.currentTrade(1).tradeId())
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "PROBE 5a: 对同目标重复 OP_TRADE_BEGIN 返回 Result=1 且保留原 PENDING 会话");
+        Session carol = fallbackSession(3, "Carol");
+        dispatchFallback(db, carol, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Dave"));
+        Map<String, Object> busyTargetBegin = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Dave")), busyTargetBegin);
+        check(Integer.valueOf(1).equals(busyTargetBegin.get("Result"))
+            && P12SocialService.currentTrade(1) != null
+            && tid1.equals(P12SocialService.currentTrade(1).tradeId())
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "PROBE 5a: 向忙碌目标建单失败返回 Result=1 时完整保留 Alice 原 PENDING 会话");
+
+        // Legitimate invited partner accepts -> binds partnerId and enters OPEN.
         Map<String, Object> bobAns0 = new HashMap<>();
         P12SocialService.handleWave3(dao, 2, bob, "TradeSystem",
             new Packet(P12SocialService.OP_TRADE_ANSWER, u32s(0)), bobAns0);
         check(bobAns0.get("Result") == null
             && "OPEN".equals(P12SocialService.currentTrade(1).status())
+            && P12SocialService.currentTrade(1).partnerId() == 2
+            && P12SocialService.currentTrade(2) != null
             && fallbackOfferVersion(tid1) == 1,
-            "受邀方 Bob 应答成功进入 OPEN 且版本递增为 1");
-        Method putItemMethod = P12SocialService.class.getDeclaredMethod("handleTradePutItem",
-            P12WaveStateDao.class, int.class, String.class, byte[].class, boolean.class, Map.class);
+            "PROBE 5c: 受邀方 Bob 应答成功绑定 partnerId=2、进入 OPEN 且版本递增为 1");
+        Map<String, Object> busyOnOpen = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Dave")), busyOnOpen);
+        check(Integer.valueOf(1).equals(busyOnOpen.get("Result"))
+            && P12SocialService.currentTrade(1) != null
+            && tid1.equals(P12SocialService.currentTrade(1).tradeId())
+            && "OPEN".equals(P12SocialService.currentTrade(1).status()),
+            "PROBE 5a: OPEN 态向忙碌目标建单失败返回 Result=1 时完整保留 Alice 原 OPEN 会话");
+        dispatchFallback(db, carol, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+
+        Method putItemMethod = Class.forName("org.jfzr.feature.TradeOfferEdits").getDeclaredMethod(
+            "handleTradePutItem", P12WaveStateDao.class, int.class, String.class, byte[].class,
+            boolean.class, Map.class);
         putItemMethod.setAccessible(true);
-        Map<String, Object> carolPutOut = new HashMap<>();
-        putItemMethod.invoke(null, dao, 3, tid1, u32s(0, 0, 0, 1), false, carolPutOut);
-        check(Integer.valueOf(1).equals(carolPutOut.get("Result"))
+        Map<String, Object> evePutOut = new HashMap<>();
+        putItemMethod.invoke(null, dao, 4, tid1, u32s(0, 0, 0, 1), false, evePutOut);
+        check(Integer.valueOf(1).equals(evePutOut.get("Result"))
             && "OPEN".equals(P12SocialService.currentTrade(1).status())
             && P12SocialService.currentTrade(1).itemsA().isEmpty()
             && P12SocialService.currentTrade(1).itemsB().isEmpty(),
-            "非参与者调用 OP_TRADE_PUT_ITEM 返回 Result=1 且不改 itemsA/itemsB");
+            "PROBE 5b: 非参与者 Eve 调用 OP_TRADE_PUT_ITEM 返回 Result=1 且不改 itemsA/itemsB");
+        Map<String, Object> alicePut1 = new HashMap<>();
+        putItemMethod.invoke(null, dao, 1, tid1, u32s(7777), false, alicePut1);
+        check(alicePut1.get("Result") == null && P12SocialService.currentTrade(1).itemsA().contains(7777L),
+            "合法参与者放入 itemUid=7777 成功");
+        Map<String, Object> aliceDupPut = new HashMap<>();
+        putItemMethod.invoke(null, dao, 1, tid1, u32s(7777), false, aliceDupPut);
+        check(Integer.valueOf(1).equals(aliceDupPut.get("Result")),
+            "PROBE 5b: 重复 itemUid 放物返回 Result=1");
+        Map<String, Object> bobDupPut = new HashMap<>();
+        putItemMethod.invoke(null, dao, 2, tid1, u32s(7777), false, bobDupPut);
+        check(Integer.valueOf(1).equals(bobDupPut.get("Result"))
+            && P12SocialService.currentTrade(1).itemsB().isEmpty(),
+            "PROBE 5b: 跨方重复 itemUid 放物返回 Result=1");
         dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
 
         // Group 3: 1000ms cooldown floor, expectedVersion optimistic lock, and legacy 0-byte toggle (3000ms).
@@ -1490,6 +1547,11 @@ public final class PhaseDEconomyRegression {
               "匹配版本号且满 1000ms 后一确成功");
           int lockedVer3 = fallbackOfferVersion(tid3);
           check(lockedVer3 == ver3 + 1, "一确成功后版本号递增");
+          rewindFallbackOfferUpdatedMs(tid3, 200L);
+          check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(lockedVer3)) == 1
+              && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
+              "二确复查冷却窗口：200ms < 1000ms 时二确被拒绝");
+          rewindFallbackOfferUpdatedMs(tid3, 1100L);
           check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) == 1,
               "默认关闭旧 0 字节确认时二确被拒绝");
           check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(ver3)) == 1,
@@ -1512,6 +1574,17 @@ public final class PhaseDEconomyRegression {
             check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 0
                 && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
                 "满 3000ms 后允许 0 字节一确");
+            var verField = Class.forName("org.jfzr.feature.TradeEscrowBook")
+                .getDeclaredField("OFFER_VERSION");
+            verField.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            Map<String, Integer> offerVerMap = (Map<String, Integer>) verField.get(null);
+            int savedLockedVer = offerVerMap.get(legacyTid);
+            offerVerMap.put(legacyTid, savedLockedVer + 1);
+            check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) == 1
+                && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
+                "0 字节兼容二确复查内部锁定版本：版本不一致被拒绝");
+            offerVerMap.put(legacyTid, savedLockedVer);
             check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) == 0,
                 "满 3000ms 后允许 0 字节二确结算");
           } finally {
