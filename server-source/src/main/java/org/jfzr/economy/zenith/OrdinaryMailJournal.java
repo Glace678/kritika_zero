@@ -86,7 +86,8 @@ public final class OrdinaryMailJournal {
       List<EscrowedItemSpec> items)
       throws SQLException {
     List<EscrowedItemSpec> safeItems = items == null ? List.of() : items;
-    require(gold > 0 || dia > 0L || !safeItems.isEmpty());
+    require(sender > 0L && recipient > 0L && sender != recipient && id > 0L);
+    require(gold >= 0 && dia >= 0L && (gold > 0 || dia > 0L || !safeItems.isEmpty()));
     var ledger = new UnifiedGameLedgerRepository(connection, SEND, key("send", recipient, id));
     String source = UnifiedGameLedgerRepository.player(sender);
     String sink = escrow(recipient, id);
@@ -118,10 +119,14 @@ public final class OrdinaryMailJournal {
     }
     String sink = escrow(recipient, mail.id());
     Map<Long, EscrowedItemSpec> byUid = indexItems(heldItems);
+    String sendKey = key("send", recipient, mail.id());
     BookedEscrow sendProof = readProof(
-        connection, key("send", recipient, mail.id()), SEND, recipient, mail, dia, byUid, false);
+        connection, sendKey, SEND, recipient, mail, dia, byUid, false);
     if (sendProof != null) {
       return sendProof;
+    }
+    if (hasTransaction(connection, sendKey)) {
+      return null;
     }
     BookedEscrow returnProof = readReturnProof(connection, recipient, mail, dia, byUid, sink);
     if (returnProof != null) {
@@ -155,15 +160,21 @@ public final class OrdinaryMailJournal {
       boolean returnTransfer)
       throws SQLException {
     String sink = escrow(recipient, mail.id());
+    BookedEscrow booked;
     try (var query = connection.prepareStatement(SEND_PROOF)) {
       query.setString(1, requestKey);
       try (var rows = query.executeQuery()) {
         if (!rows.next()) {
           return null;
         }
-        return parseProofRows(rows, expectedOpcode, recipient, sink, mail, expectedDia, heldByUid, returnTransfer);
+        booked = parseProofRows(
+            rows, expectedOpcode, recipient, sink, mail, expectedDia, heldByUid, returnTransfer);
       }
     }
+    if (hasOutboundSettlement(connection, sink)) {
+      return null;
+    }
+    return booked;
   }
 
   private static BookedEscrow readReturnProof(
@@ -365,7 +376,9 @@ public final class OrdinaryMailJournal {
       long diaAfter)
       throws SQLException {
     require(booked != null && escrow(recipient, mail.id()).equals(booked.account()));
-    var ledger = new UnifiedGameLedgerRepository(connection, CLAIM, key("claim", recipient, mail.id()));
+    String requestKey = key("claim", recipient, mail.id());
+    requireUnsettledBeforeWrite(connection, requestKey, booked.account());
+    var ledger = new UnifiedGameLedgerRepository(connection, CLAIM, requestKey);
     String sink = UnifiedGameLedgerRepository.player(recipient);
     if (booked.gold() > 0) {
       ledger.transfer(booked.account(), sink, "GOLD", 0L, booked.gold(), 0L, goldAfter);
@@ -407,11 +420,13 @@ public final class OrdinaryMailJournal {
     require(origRecipient > 0L && origMailId > 0L && senderId > 0L && returnMailId > 0L
         && booked != null && escrow(origRecipient, origMailId).equals(booked.account()));
     String requestKey = key("return", origRecipient, origMailId);
+    String sink = escrow(senderId, returnMailId);
     if (hasLedger(connection) && hasTransaction(connection, requestKey)) {
+      verifyReturnReplay(connection, requestKey, booked, sink);
       return;
     }
+    requireUnsettledBeforeWrite(connection, requestKey, booked.account());
     var ledger = new UnifiedGameLedgerRepository(connection, REFUND, requestKey);
-    String sink = escrow(senderId, returnMailId);
     if (booked.gold() > 0) {
       ledger.transfer(booked.account(), sink, "GOLD", 0L, booked.gold(), 0L, booked.gold());
     }
@@ -433,6 +448,7 @@ public final class OrdinaryMailJournal {
     require(recipientId > 0L && mailId > 0L && booked != null
         && escrow(recipientId, mailId).equals(booked.account())
         && idempotencyKey != null && !idempotencyKey.isBlank());
+    requireUnsettledBeforeWrite(connection, idempotencyKey, booked.account());
     var ledger = new UnifiedGameLedgerRepository(connection, REFUND, idempotencyKey);
     if (booked.gold() > 0) {
       ledger.forfeitToOrphanEscrow(booked.account(), "GOLD", 0L, booked.gold());
@@ -458,6 +474,41 @@ public final class OrdinaryMailJournal {
     require(idempotencyKey != null && !idempotencyKey.isBlank());
     var ledger = new UnifiedGameLedgerRepository(connection, REFUND, idempotencyKey);
     ledger.forfeitToOrphanEscrow(escrow(recipientId, mailId), currency, amount);
+  }
+
+  private static void requireUnsettledBeforeWrite(
+      Connection connection, String requestKey, String escrowAccount) throws SQLException {
+    if (hasLedger(connection) && !hasTransaction(connection, requestKey)) {
+      require(!hasOutboundSettlement(connection, escrowAccount));
+    }
+  }
+
+  private static void verifyReturnReplay(
+      Connection connection, String requestKey, BookedEscrow booked, String sink)
+      throws SQLException {
+    require(booked.gold() >= 0 && booked.dia() >= 0L && booked.dia() <= Integer.MAX_VALUE);
+    var expected = new ArrayList<BookedItem>();
+    if (booked.gold() > 0) {
+      expected.add(new BookedItem("GOLD", 0L, booked.gold()));
+    }
+    if (booked.dia() > 0L) {
+      expected.add(new BookedItem("DIA", 0L, (int) booked.dia()));
+    }
+    if (booked.items() != null) {
+      expected.addAll(booked.items());
+    }
+    require(!expected.isEmpty());
+    var actual = new ArrayList<BookedItem>(expected.size());
+    try (var query = connection.prepareStatement(SEND_PROOF)) {
+      query.setString(1, requestKey);
+      try (var rows = query.executeQuery()) {
+        int pairNo = 1;
+        while (rows.next()) {
+          actual.add(readPair(rows, REFUND, booked.account(), sink, pairNo++));
+        }
+      }
+    }
+    require(actual.equals(expected));
   }
 
   private static void require(boolean condition) throws SQLException {
