@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
+import org.jfzr.feature.P12ConfiguredEventService;
 import org.jfzr.feature.P12EventConfigStore;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12SessionPreferenceStore;
@@ -689,8 +690,12 @@ public final class P12SessionPrefsAndMiscEventRegression {
     seedFullInventorySchema(db);
     Session alice = makeSession(101, "Alice");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(dao, "lucky_draw:record", true, now - 60_000L, now + 60_000L);
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
 
-    // 0x6008 LuckyDraw: whitelisted eventId draws up to daily limit (3) atomically.
+    // 0x6008 LuckyDraw: configured eventId draws up to daily limit (3) atomically.
     byte[] drawReq = new PacketWriter().bytes(RoleListBuilder.wstr("record")).u32(3).toByteArray();
     LuckyDrawWireReply drawReply = dispatchLuckyDraw(db, alice, drawReq);
     check(drawReply.result() == 0, "0x6008 grant Result=0");
@@ -788,6 +793,10 @@ public final class P12SessionPrefsAndMiscEventRegression {
   private static void testEventRewardsMinimalDbDegradation(Database db) throws Exception {
     Session actor = makeSession(301, "MinimalHero");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(dao, "lucky_draw:record", true, now - 60_000L, now + 60_000L);
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
 
     // Minimal DB without stock inventory tables must fail closed on 0x6008 (no silent LEDGER_ONLY).
     byte[] draw3 = new PacketWriter().bytes(RoleListBuilder.wstr("record")).u32(3).toByteArray();

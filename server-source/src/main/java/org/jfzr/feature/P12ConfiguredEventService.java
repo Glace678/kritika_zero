@@ -1,6 +1,6 @@
-/* 【模块职责】接管校园签到 V1/V2(0xD634/0x8E56)、活动幸运抽(0x6008)、礼物准备(0x1E9B)与疲劳活动(0x0F7C)的配置驱动发奖。
- * 【上游入口与下游输出】由 P12EventSessionService 活动分支委派，读 P12EventConfigStore 并在单事务内写库存、钱包、去重表与台账。
- * 【线程模型与不变量】严格按东八区 06:00 CST 业务日去重；禁止静默 LEDGER_ONLY(qty=0)；背包满或无合法配置时整单回滚。
+/* 【模块职责】接管校园签到 V1/V2(0xD634/0x8E56)、活动幸运抽(0x6008)、礼物准备(0x1E9B)配置驱动发奖及疲劳活动(0x0F7C)只读查询。
+ * 【上游入口与下游输出】由 P12EventSessionService 活动分支委派，以 P12EventConfigStore 为唯一窗口真源并在单事务内复检后发奖。
+ * 【线程模型与不变量】所有配置活动均 fail-closed 且事务内复检；0x0F7C 纯只读无写副作用；背包满或无合法配置时整单回滚。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更五条活动路由规则后运行 P12ConfiguredEventServiceRegression 与 P12AllWavesRegression。
  */
 
@@ -15,10 +15,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.P12WaveStateDao;
-import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -32,20 +30,9 @@ public final class P12ConfiguredEventService {
   public static final String LUCKY_DRAW_KEY_PREFIX = "lucky_draw:";
   public static final String PRESENT_READY_EVENT_KEY = "event_present_ready";
 
-  private static final Set<String> COMPAT_SCHOOL_EVENTS =
-      Set.of("Campus", "P12_SCHOOL_ATTENDANCE_DEFAULT");
-  private static final Set<String> COMPAT_LUCKY_DRAW_EVENTS =
-      Set.of("record", "P12_LUCKY_DRAW_DEFAULT");
-  private static final String[] FATIGUE_SUPPLY_CANDIDATES = {
-    "Consume_FatiguePotion_Event",
-    "Event_FatiguePotion",
-    P12EventRewardSupport.DEFAULT_REWARD_ITEM
-  };
-
   private static final int MAX_CLIENT_REQUEST_COUNT = 5;
   private static final int DEFAULT_LUCKY_DRAW_DAILY_LIMIT = 3;
   private static final int DEFAULT_PRESENT_DAILY_LIMIT = 3;
-  private static final long FATIGUE_SUPPLY_GOLD = 1_000L;
 
   private static final RewardEntry[] LUCKY_DRAW_POOL = {
     new RewardEntry(0, P12EventRewardSupport.DEFAULT_REWARD_ITEM, 1, 100L),
@@ -74,9 +61,6 @@ public final class P12ConfiguredEventService {
   private record PresentOutcome(
       int receiveCount, List<FeatureDb.InventoryChange> changes, long targetOwner) {}
 
-  private record FatigueOutcome(
-      boolean granted, List<FeatureDb.InventoryChange> changes, boolean goldUpdated) {}
-
   public P12ConfiguredEventService(Clock clock) {
     this.clock = Objects.requireNonNull(clock, "clock");
   }
@@ -96,10 +80,9 @@ public final class P12ConfiguredEventService {
     String eventId = isV2 ? body.id() : "";
     body.done();
     String configKey = isV2 ? SCHOOL_KEY_PREFIX + eventId : SCHOOL_DEFAULT_KEY;
-    boolean compatAllowed = !isV2 || COMPAT_SCHOOL_EVENTS.contains(eventId);
     long nowMillis = clock.millis();
     require(
-        P12EventRewardSupport.isEventAllowed(stateDao, configKey, compatAllowed, nowMillis),
+        P12EventConfigStore.isEventActive(stateDao, configKey, nowMillis),
         "unregistered or inactive school attendance event");
     P12EventRewardSupport.ensureSchema(stateDao);
     String businessDay = DailyGrants.businessDay(clock.instant()).toString();
@@ -108,7 +91,14 @@ public final class P12ConfiguredEventService {
             true,
             connection ->
                 executeSchoolAttendanceInTx(
-                    connection, characterId, session, packet.opcode(), eventId, businessDay, nowMillis));
+                    connection,
+                    characterId,
+                    session,
+                    packet.opcode(),
+                    eventId,
+                    configKey,
+                    businessDay,
+                    nowMillis));
     overrides.put("AccountAttendCount", outcome.attendCount());
     if (!eventId.isEmpty()) {
       overrides.put("EventId", eventId);
@@ -128,10 +118,9 @@ public final class P12ConfiguredEventService {
     body.done();
     require(requestedCount <= MAX_CLIENT_REQUEST_COUNT, "requested count exceeds server limit");
     String configKey = LUCKY_DRAW_KEY_PREFIX + eventId;
-    boolean compatAllowed = COMPAT_LUCKY_DRAW_EVENTS.contains(eventId);
     long nowMillis = clock.millis();
     require(
-        P12EventRewardSupport.isEventAllowed(stateDao, configKey, compatAllowed, nowMillis),
+        P12EventConfigStore.isEventActive(stateDao, configKey, nowMillis),
         "unregistered or inactive lucky draw event");
     P12EventRewardSupport.ensureSchema(stateDao);
     String businessDay = DailyGrants.businessDay(clock.instant()).toString();
@@ -159,7 +148,7 @@ public final class P12ConfiguredEventService {
     require(requestedCount <= MAX_CLIENT_REQUEST_COUNT, "requested count exceeds server limit");
     long nowMillis = clock.millis();
     require(
-        P12EventRewardSupport.isEventAllowed(stateDao, PRESENT_READY_EVENT_KEY, true, nowMillis),
+        P12EventConfigStore.isEventActive(stateDao, PRESENT_READY_EVENT_KEY, nowMillis),
         "present ready event inactive");
     P12EventRewardSupport.ensureSchema(stateDao);
     String businessDay = DailyGrants.businessDay(clock.instant()).toString();
@@ -177,25 +166,13 @@ public final class P12ConfiguredEventService {
   }
 
   public void handleFatigueEvent(
-      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+    new SocialBody(packet).done();
     long nowMillis = clock.millis();
     boolean active =
         P12EventConfigStore.isEventActive(
             stateDao, P12EventConfigStore.EVENT_KEY_FATIGUE, nowMillis);
     overrides.put("IsActive", active);
-    if (!active || !P12EventRewardSupport.hasStockCharacterReadOnly(stateDao, characterId)) {
-      return;
-    }
-    P12EventRewardSupport.ensureSchema(stateDao);
-    String businessDay = DailyGrants.businessDay(clock.instant()).toString();
-    FatigueOutcome outcome =
-        stateDao.runAtomic(
-            true,
-            connection -> executeFatigueSupplyInTx(connection, characterId, businessDay, nowMillis));
-    if (outcome.granted()) {
-      P12EventRewardSupport.applyStockSyncOverrides(
-          overrides, outcome.changes(), outcome.goldUpdated());
-    }
   }
 
   private SchoolOutcome executeSchoolAttendanceInTx(
@@ -204,9 +181,13 @@ public final class P12ConfiguredEventService {
       Session session,
       int opcode,
       String eventId,
+      String configKey,
       String businessDay,
       long nowMillis)
       throws SQLException {
+    require(
+        P12EventConfigStore.isEventActiveInTx(connection, configKey, nowMillis),
+        "unregistered or inactive school attendance event");
     CommunityIdentity actor = CommunityIdentity.owner(connection, session);
     require(actor.characterId() == characterId, "attendance owner changed");
     int attendCount =
@@ -229,12 +210,11 @@ public final class P12ConfiguredEventService {
     boolean goldUpdated =
         P12EventRewardSupport.grantGoldIfSupported(connection, characterId, goldReward);
     if (!changes.isEmpty() || goldUpdated) {
-      String eventKey = eventId.isEmpty() ? SCHOOL_DEFAULT_KEY : SCHOOL_KEY_PREFIX + eventId;
       P12EventRewardSupport.insertRewardLedger(
           connection,
           characterId,
           opcode,
-          eventKey,
+          configKey,
           0L,
           1,
           grantedItem,
@@ -253,6 +233,9 @@ public final class P12ConfiguredEventService {
       String businessDay,
       long nowMillis)
       throws SQLException {
+    require(
+        P12EventConfigStore.isEventActiveInTx(connection, eventKey, nowMillis),
+        "unregistered or inactive lucky draw event");
     require(
         P12EventRewardSupport.hasFullInventorySchema(connection)
             && P12EventRewardSupport.hasStockCharacter(connection, characterId),
@@ -325,6 +308,9 @@ public final class P12ConfiguredEventService {
       String businessDay,
       long nowMillis)
       throws SQLException {
+    require(
+        P12EventConfigStore.isEventActiveInTx(connection, PRESENT_READY_EVENT_KEY, nowMillis),
+        "present ready event inactive");
     int usedToday =
         P12EventRewardSupport.loadDailyPlayCount(
             connection, characterId, PRESENT_READY_EVENT_KEY, businessDay);
@@ -403,49 +389,5 @@ public final class P12ConfiguredEventService {
     }
     int tier = Math.max(1, (level + 9) / 10);
     return Math.min(DEFAULT_PRESENT_DAILY_LIMIT, tier);
-  }
-
-  private FatigueOutcome executeFatigueSupplyInTx(
-      Connection connection, int characterId, String businessDay, long nowMillis)
-      throws SQLException {
-    boolean claimed =
-        P12EventRewardSupport.consumeDailyQuota(
-            connection,
-            characterId,
-            P12EventConfigStore.EVENT_KEY_FATIGUE,
-            businessDay,
-            1,
-            1,
-            nowMillis);
-    if (!claimed) {
-      return new FatigueOutcome(false, List.of(), false);
-    }
-    List<FeatureDb.InventoryChange> changes = List.of();
-    String grantedItem = "";
-    int grantedQty = 0;
-    String usableItem =
-        P12EventRewardSupport.findFirstUsableItem(connection, FATIGUE_SUPPLY_CANDIDATES);
-    if (!usableItem.isEmpty()) {
-      changes = P12EventRewardSupport.grantItemStrict(connection, characterId, usableItem, 1);
-      grantedItem = usableItem;
-      grantedQty = 1;
-    }
-    boolean goldUpdated =
-        P12EventRewardSupport.grantGoldIfSupported(connection, characterId, FATIGUE_SUPPLY_GOLD);
-    if (changes.isEmpty() && !goldUpdated) {
-      throw new BusinessRejectionException("fatigue event reward catalog unavailable");
-    }
-    P12EventRewardSupport.insertRewardLedger(
-        connection,
-        characterId,
-        P12EventSessionService.OP_EVENT_FATIGUE,
-        P12EventConfigStore.EVENT_KEY_FATIGUE,
-        0L,
-        1,
-        grantedItem,
-        grantedQty,
-        P12EventRewardSupport.STATUS_GRANTED,
-        nowMillis);
-    return new FatigueOutcome(true, changes, goldUpdated);
   }
 }

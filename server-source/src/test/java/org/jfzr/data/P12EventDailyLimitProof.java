@@ -22,6 +22,8 @@ import java.util.concurrent.Future;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.P12AttendanceRouletteService;
+import org.jfzr.feature.P12ConfiguredEventService;
+import org.jfzr.feature.P12EventConfigStore;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -108,6 +110,9 @@ final class P12EventDailyLimitProof {
       need(scalarLong(db, "SELECT count(*) FROM sqlite_master WHERE name='p14_school_attendance'") == 0
           || scalarLong(db, "SELECT count(*) FROM p14_school_attendance") == 0,
           "rejected school event must not persist rows");
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      long now = System.currentTimeMillis();
+      P12EventConfigStore.configureWindow(dao, "school:Campus", true, now - 60_000L, now + 60_000L);
       var first = dispatchReply(db, heroA, P12EventSessionService.OP_SCHOOL_ATTENDANCE_V2,
           RoleListBuilder.wstr("Campus"));
       need(isSuccess(first) && intField(first, "AccountAttendCount") == 1,
@@ -128,6 +133,10 @@ final class P12EventDailyLimitProof {
   private static void verifyRecordEventWhitelistAndFixedStep(Database db) throws Exception {
     Session heroA = actor(601, 501L, "UtcTester");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(dao, "lucky_draw:record", true, now - 60_000L, now + 60_000L);
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
     byte[] badId = new PacketWriter().bytes(RoleListBuilder.wstr("evil_unregistered")).u32(1).toByteArray();
     need(!isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_LUCKY_DRAW, badId)),
         "unregistered lucky draw eventId must be rejected");

@@ -110,45 +110,6 @@ final class P12EventRewardSupport {
     }
   }
 
-  static boolean isEventAllowed(
-      P12WaveStateDao stateDao, String configKey, boolean defaultCompatAllowed, long nowMillis) {
-    if (stateDao == null || stateDao.database() == null || configKey == null || configKey.isBlank()) {
-      return false;
-    }
-    if (hasConfigRowReadOnly(stateDao, configKey)) {
-      return P12EventConfigStore.isEventActive(stateDao, configKey, nowMillis);
-    }
-    return defaultCompatAllowed;
-  }
-
-  private static boolean hasConfigRowReadOnly(P12WaveStateDao stateDao, String configKey) {
-    try (Connection connection = stateDao.database().open()) {
-      if (!TradeModels.tableExists(connection, "p12_event_config")) {
-        return false;
-      }
-      try (PreparedStatement stmt =
-          connection.prepareStatement("SELECT 1 FROM p12_event_config WHERE event_key = ? LIMIT 1")) {
-        stmt.setString(1, configKey);
-        try (ResultSet rows = stmt.executeQuery()) {
-          return rows.next();
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to inspect p12_event_config for " + configKey, failure);
-    }
-  }
-
-  static boolean hasStockCharacterReadOnly(P12WaveStateDao stateDao, int characterId) {
-    if (stateDao == null || stateDao.database() == null || characterId <= 0) {
-      return false;
-    }
-    try (Connection connection = stateDao.database().open()) {
-      return hasStockCharacter(connection, characterId);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to check stock character " + characterId, failure);
-    }
-  }
-
   static int loadDailyPlayCount(
       Connection connection, int characterId, String eventKey, String businessDay)
       throws SQLException {
