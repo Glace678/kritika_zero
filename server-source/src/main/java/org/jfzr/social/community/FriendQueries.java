@@ -15,6 +15,9 @@ import java.util.List;
 import java.util.Optional;
 
 public final class FriendQueries {
+  public static final int DEFAULT_FRIEND_APPLY_QUERY_LIMIT =
+      FriendLedger.MAX_INCOMING_FRIEND_APPLIES;
+
   private FriendQueries() {}
 
   public record FriendRecord(
@@ -88,8 +91,36 @@ public final class FriendQueries {
     return List.copyOf(results);
   }
 
+  public static int countIncomingFriendApplies(
+      Connection connection, int targetCharacterId, String targetName) throws SQLException {
+    String sql = "SELECT COUNT(*) "
+        + "FROM p12_friend_relation peer "
+        + "JOIN game_character sender ON sender.id=peer.character_id AND sender.delete_at IS NULL "
+        + "JOIN game_character target ON target.id=? AND target.name=peer.target_name "
+        + "  AND target.delete_at IS NULL "
+        + "WHERE peer.target_name=? AND peer.relation_type='FRIEND' "
+        + "  AND NOT EXISTS ("
+        + "    SELECT 1 FROM p12_friend_relation own "
+        + "    WHERE own.character_id=target.id AND own.target_name=sender.name"
+        + "      AND own.relation_type='FRIEND'"
+        + "  )";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, targetCharacterId);
+      statement.setString(2, targetName);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
   public static List<FriendApplyRecord> listIncomingFriendApplies(
       Connection connection, String actorName) throws SQLException {
+    return listIncomingFriendApplies(connection, actorName, DEFAULT_FRIEND_APPLY_QUERY_LIMIT);
+  }
+
+  public static List<FriendApplyRecord> listIncomingFriendApplies(
+      Connection connection, String actorName, int limit) throws SQLException {
+    int safeLimit = Math.max(1, limit);
     String classExpr = CommunityIdentity.classNameExpression(connection, "sender");
     String sql = "SELECT peer.rowid, sender.account_id, sender.id, sender.name, " + classExpr
         + ", sender.level, peer.updated_at "
@@ -102,12 +133,20 @@ public final class FriendQueries {
         + "    WHERE own.character_id=actor.id AND own.target_name=sender.name"
         + "      AND own.relation_type='FRIEND'"
         + "  ) "
-        + "ORDER BY peer.updated_at DESC, peer.rowid DESC";
-    return queryApplies(connection, sql, actorName);
+        + "ORDER BY peer.updated_at DESC, peer.rowid DESC "
+        + "LIMIT ?";
+    return queryApplies(connection, sql, actorName, safeLimit);
   }
 
   public static List<FriendApplyRecord> listOutgoingFriendApplies(
       Connection connection, int characterId, String actorName) throws SQLException {
+    return listOutgoingFriendApplies(
+        connection, characterId, actorName, DEFAULT_FRIEND_APPLY_QUERY_LIMIT);
+  }
+
+  public static List<FriendApplyRecord> listOutgoingFriendApplies(
+      Connection connection, int characterId, String actorName, int limit) throws SQLException {
+    int safeLimit = Math.max(1, limit);
     String classExpr = CommunityIdentity.classNameExpression(connection, "target");
     String sql = "SELECT own.rowid, target.account_id, target.id, target.name, " + classExpr
         + ", target.level, own.updated_at "
@@ -119,11 +158,13 @@ public final class FriendQueries {
         + "    WHERE peer.character_id=target.id AND peer.target_name=?"
         + "      AND peer.relation_type='FRIEND'"
         + "  ) "
-        + "ORDER BY own.updated_at DESC, own.rowid DESC";
+        + "ORDER BY own.updated_at DESC, own.rowid DESC "
+        + "LIMIT ?";
     List<FriendApplyRecord> results = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, actorName);
+      statement.setInt(3, safeLimit);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
           results.add(readApplyRow(rows));
@@ -270,10 +311,11 @@ public final class FriendQueries {
   }
 
   private static List<FriendApplyRecord> queryApplies(
-      Connection connection, String sql, String param) throws SQLException {
+      Connection connection, String sql, String param, int limit) throws SQLException {
     List<FriendApplyRecord> results = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setString(1, param);
+      statement.setInt(2, limit);
       try (ResultSet rows = statement.executeQuery()) {
         while (rows.next()) {
           results.add(readApplyRow(rows));

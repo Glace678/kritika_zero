@@ -9,6 +9,8 @@ package org.jfzr.feature;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -18,12 +20,16 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
 import org.jfzr.feature.P12SocialService.SocialPacketPusher;
 import org.jfzr.feature.P12SocialService.SocialPresenceLookup;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
@@ -31,6 +37,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.FriendLedger;
 import org.jfzr.social.community.FriendPushBridge;
 
 public final class FriendReadPushAndBestFriendRegression {
@@ -444,6 +451,257 @@ public final class FriendReadPushAndBestFriendRegression {
     check("".equals(addReply.get("ClassName")), "missing ClassInfo must fallback to empty string");
   }
 
+  private void testIncomingApplyLimitAndRecovery() throws Exception {
+    int limit = FriendLedger.MAX_INCOMING_FRIEND_APPLIES;
+    int totalSenders = limit + 25;
+    int victimCharId = 6000;
+    long victimAcctId = 60000L;
+    String victimName = "LimitVictim";
+    Session victim = actor(victimCharId, victimAcctId, "VictimAcct");
+
+    try (Connection conn = db.open();
+        PreparedStatement insAcct = conn.prepareStatement("INSERT INTO account(id,login) VALUES(?,?)");
+        PreparedStatement insChar = conn.prepareStatement(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level) VALUES(?,?,0,?,10,50)")) {
+      insAcct.setLong(1, victimAcctId);
+      insAcct.setString(2, "VictimAcct");
+      insAcct.executeUpdate();
+      insChar.setInt(1, victimCharId);
+      insChar.setLong(2, victimAcctId);
+      insChar.setString(3, victimName);
+      insChar.executeUpdate();
+      for (int i = 0; i < totalSenders + 5; i++) {
+        long acctId = 70000L + i;
+        int charId = 7000 + i;
+        insAcct.setLong(1, acctId);
+        insAcct.setString(2, "FloodAcct" + i);
+        insAcct.addBatch();
+        insChar.setInt(1, charId);
+        insChar.setLong(2, acctId);
+        insChar.setString(3, "Flooder" + i);
+        insChar.addBatch();
+      }
+      insAcct.executeBatch();
+      insChar.executeBatch();
+    }
+
+    // 并发投递超过上限的好友申请，仅前 MAX_INCOMING_FRIEND_APPLIES 条成功入库
+    AtomicInteger accepted = new AtomicInteger();
+    AtomicInteger rejected = new AtomicInteger();
+    ExecutorService pool = Executors.newFixedThreadPool(8);
+    try {
+      List<Future<?>> futures = new ArrayList<>(totalSenders);
+      for (int i = 0; i < totalSenders; i++) {
+        final int idx = i;
+        futures.add(pool.submit(() -> {
+          Session sender = actor(7000 + idx, 70000L + idx, "FloodAcct" + idx);
+          List<Packet> frames = new ArrayList<>();
+          boolean handled = P12WaveRouter.dispatch(
+              db,
+              sender,
+              new Packet(P12FriendMentorService.OP_ADD_FRIEND, pair(victimName, "Flooder" + idx)),
+              frames::add);
+          check(handled && frames.size() == 1, "concurrent OP_ADD_FRIEND dispatch failed");
+          Map<String, Object> decoded = P12BinaryWireCodec.decodeReply(
+              P12BinaryWireCodec.route(P12FriendMentorService.OP_ADD_FRIEND),
+              frames.getFirst().body());
+          if (((Number) decoded.get("Result")).intValue() == 0) {
+            accepted.incrementAndGet();
+          } else {
+            rejected.incrementAndGet();
+          }
+        }));
+      }
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      pool.shutdown();
+    }
+    check(accepted.get() == limit,
+        "expected exactly " + limit + " accepted applies, got " + accepted.get());
+    check(rejected.get() == totalSenders - limit,
+        "expected " + (totalSenders - limit) + " rejected applies, got " + rejected.get());
+    check(countIncomingPendingRows(victimName) == limit,
+        "DB pending rows must equal " + limit);
+
+    // 满载状态下额外请求被拒绝
+    Session extra1 = actor(7000 + totalSenders, 70000L + totalSenders, "FloodAcct" + totalSenders);
+    callRoute(extra1, P12FriendMentorService.OP_ADD_FRIEND,
+        pair(victimName, "Flooder" + totalSenders), false);
+
+    // 拒绝 1 条后释放额度，新申请可成功
+    String firstPendingSender = findOnePendingSenderName(victimName);
+    callRoute(victim, P12FriendMentorService.OP_RESPONSE_ADD_FRIEND,
+        friendResp(0, firstPendingSender, victimName), true);
+    check(countIncomingPendingRows(victimName) == limit - 1, "decline must reduce pending count");
+    callRoute(extra1, P12FriendMentorService.OP_ADD_FRIEND,
+        pair(victimName, "Flooder" + totalSenders), true);
+    check(countIncomingPendingRows(victimName) == limit, "pending count restored to limit");
+
+    // 接受 1 条成为双向好友后释放待审额度，新申请可成功
+    String secondPendingSender = findOnePendingSenderName(victimName);
+    callRoute(victim, P12FriendMentorService.OP_RESPONSE_ADD_FRIEND,
+        friendResp(1, secondPendingSender, victimName), true);
+    Session extra2 = actor(7000 + totalSenders + 1, 70000L + totalSenders + 1,
+        "FloodAcct" + (totalSenders + 1));
+    callRoute(extra2, P12FriendMentorService.OP_ADD_FRIEND,
+        pair(victimName, "Flooder" + (totalSenders + 1)), true);
+
+    // 软删除 1 名待审发送者后不计入活跃待审数，新申请可成功
+    String thirdPendingSender = findOnePendingSenderName(victimName);
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE name=?")) {
+      ps.setString(1, thirdPendingSender);
+      ps.executeUpdate();
+    }
+    Session extra3 = actor(7000 + totalSenders + 2, 70000L + totalSenders + 2,
+        "FloodAcct" + (totalSenders + 2));
+    callRoute(extra3, P12FriendMentorService.OP_ADD_FRIEND,
+        pair(victimName, "Flooder" + (totalSenders + 2)), true);
+  }
+
+  private void testLegacy800LongNameAppliesFrameBudget() throws Exception {
+    int legacyVictimCharId = 9000;
+    long legacyVictimAcctId = 90000L;
+    String legacyVictimName = "LegacyVictim";
+    Session legacyVictim = actor(legacyVictimCharId, legacyVictimAcctId, "LegacyVictimAcct");
+    String longClassName = "超长职业名称测试".repeat(45); // 360 chars -> 724 UTF-16LE bytes per record
+
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      try (Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, "
+            + "ClassType INTEGER, Id TEXT, ClassName TEXT)");
+        st.execute("INSERT OR REPLACE INTO ClassInfo(row_id, ClassType, Id, ClassName) "
+            + "VALUES(99, 99, 'LONG_CLASS', '" + longClassName + "')");
+      }
+      try (PreparedStatement insAcct = conn.prepareStatement("INSERT INTO account(id,login) VALUES(?,?)");
+          PreparedStatement insChar = conn.prepareStatement(
+              "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level) VALUES(?,?,0,?,99,60)");
+          PreparedStatement insRel = conn.prepareStatement(
+              "INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+                  + "VALUES(?,?,'FRIEND','',?)")) {
+        insAcct.setLong(1, legacyVictimAcctId);
+        insAcct.setString(2, "LegacyVictimAcct");
+        insAcct.executeUpdate();
+        insChar.setInt(1, legacyVictimCharId);
+        insChar.setLong(2, legacyVictimAcctId);
+        insChar.setString(3, legacyVictimName);
+        insChar.executeUpdate();
+        for (int i = 0; i < 800; i++) {
+          long acctId = 91000L + i;
+          int charId = 10000 + i;
+          String longName = String.format("历史长名称申请者%04d_", i) + "甲乙丙丁戊己庚辛".repeat(6);
+          insAcct.setLong(1, acctId);
+          insAcct.setString(2, "LegacyAcct" + i);
+          insAcct.addBatch();
+          insChar.setInt(1, charId);
+          insChar.setLong(2, acctId);
+          insChar.setString(3, longName);
+          insChar.addBatch();
+          insRel.setInt(1, charId);
+          insRel.setString(2, legacyVictimName);
+          insRel.setLong(3, 1_700_000_000_000L + i);
+          insRel.addBatch();
+          if (i < 80) {
+            // 同时预置 80 条外发长名称申请，验证双列表共享帧预算
+            long outAcctId = 95000L + i;
+            int outCharId = 15000 + i;
+            String outName = String.format("外发长名称目标%04d_", i) + "子丑寅卯辰巳午未".repeat(6);
+            insAcct.setLong(1, outAcctId);
+            insAcct.setString(2, "OutAcct" + i);
+            insAcct.addBatch();
+            insChar.setInt(1, outCharId);
+            insChar.setLong(2, outAcctId);
+            insChar.setString(3, outName);
+            insChar.addBatch();
+            insRel.setInt(1, legacyVictimCharId);
+            insRel.setString(2, outName);
+            insRel.setLong(3, 1_700_000_000_000L + i);
+            insRel.addBatch();
+          }
+        }
+        insAcct.executeBatch();
+        insChar.executeBatch();
+        insRel.executeBatch();
+      }
+      conn.commit();
+      conn.setAutoCommit(true);
+    }
+
+    Map<String, Object> applyOut = new LinkedHashMap<>();
+    P12FriendMentorService.handleFriendSystem(
+        dao,
+        legacyVictimCharId,
+        legacyVictim,
+        new Packet(P12FriendMentorService.OP_REQ_FRIEND_APPLY_INFOS, EMPTY),
+        applyOut);
+    check(Integer.valueOf(0).equals(applyOut.get("Result")), "legacy 800 apply read Result expected 0");
+    ContainerPayload received = (ContainerPayload) applyOut.get("ReceivedRequests");
+    check(
+        received != null
+            && !received.arrayItems().isEmpty()
+            && received.arrayItems().size() <= FriendLedger.MAX_INCOMING_FRIEND_APPLIES,
+        "legacy 800 ReceivedRequests must be non-empty and bounded, got "
+            + (received == null ? "null" : received.arrayItems().size()));
+
+    Packet applyWire = P12BinaryWireCodec.encodeS2c(21743, applyOut);
+    byte[] assembled = FrameCodec.assemble(
+        FrameCodec.HASH_NETSTREAM, 21743, FrameCodec.tail(21743, applyWire.body()));
+    check(assembled.length <= FrameCodec.MAX_FRAME_U16,
+        "assembled frame length must be <= 65535, got " + assembled.length);
+
+    // 验证受害者可以正常解析首条申请并执行拒绝清理
+    PacketReader firstItem = new PacketReader(received.arrayItems().getFirst());
+    firstItem.u64(); // oidApply
+    firstItem.u64(); // accountId
+    firstItem.u64(); // characterId
+    String firstSenderName = readWide(firstItem);
+    callRoute(legacyVictim, P12FriendMentorService.OP_RESPONSE_ADD_FRIEND,
+        friendResp(0, firstSenderName, legacyVictimName), true);
+  }
+
+  private int countIncomingPendingRows(String targetName) throws Exception {
+    String sql = "SELECT COUNT(*) FROM p12_friend_relation peer "
+        + "JOIN game_character sender ON sender.id=peer.character_id AND sender.delete_at IS NULL "
+        + "JOIN game_character target ON target.name=peer.target_name AND target.delete_at IS NULL "
+        + "WHERE peer.target_name=? AND peer.relation_type='FRIEND' "
+        + "  AND NOT EXISTS ("
+        + "    SELECT 1 FROM p12_friend_relation own "
+        + "    WHERE own.character_id=target.id AND own.target_name=sender.name"
+        + "      AND own.relation_type='FRIEND'"
+        + "  )";
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, targetName);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "count query returned no row");
+        return rs.getInt(1);
+      }
+    }
+  }
+
+  private String findOnePendingSenderName(String targetName) throws Exception {
+    String sql = "SELECT sender.name FROM p12_friend_relation peer "
+        + "JOIN game_character sender ON sender.id=peer.character_id AND sender.delete_at IS NULL "
+        + "JOIN game_character target ON target.name=peer.target_name AND target.delete_at IS NULL "
+        + "WHERE peer.target_name=? AND peer.relation_type='FRIEND' "
+        + "  AND NOT EXISTS ("
+        + "    SELECT 1 FROM p12_friend_relation own "
+        + "    WHERE own.character_id=target.id AND own.target_name=sender.name"
+        + "      AND own.relation_type='FRIEND'"
+        + "  ) "
+        + "ORDER BY peer.updated_at DESC, peer.rowid DESC LIMIT 1";
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, targetName);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "expected at least one pending sender for " + targetName);
+        return rs.getString(1);
+      }
+    }
+  }
+
   private void verifyFriendInfosWire(
       byte[] body, String expectedName, String expectedMemo, boolean expectedOnline) {
     PacketReader r = new PacketReader(body);
@@ -546,6 +804,8 @@ public final class FriendReadPushAndBestFriendRegression {
       suite.testDisplayFieldsAndPostCommitPushes();
       suite.testReadListsAndOnlineDisconnectPushes();
       suite.testMissingClassInfoFallback();
+      suite.testIncomingApplyLimitAndRecovery();
+      suite.testLegacy800LongNameAppliesFrameBudget();
       System.out.println("PASS: FriendReadPushAndBestFriendRegression assertions="
           + suite.checks.get());
     } finally {

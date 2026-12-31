@@ -48,6 +48,10 @@ public final class FriendPushBridge {
   private static final int LAST_UPDATE_DATE_TAG16 = 25232;
   private static final int PRESENT_SEND_DATE_TIME_TAG16 = 26403;
   private static final int DELETED_DATE_TIME_TAG16 = 42008;
+  private static final int ARRAY_ITEM_HEADER_BYTES = 4;
+  static final int MAX_APPLY_INFOS_PAYLOAD_BUDGET = 60_000;
+
+  private record EncodedApplyList(ContainerPayload payload, int wireBytes) {}
 
   private static final Logger log = LoggerFactory.getLogger(FriendPushBridge.class);
 
@@ -338,9 +342,14 @@ public final class FriendPushBridge {
           FriendLedger.listIncomingFriendApplies(conn, actor.name());
       List<FriendQueries.FriendApplyRecord> outgoing =
           FriendLedger.listOutgoingFriendApplies(conn, actor.characterId(), actor.name());
+      EncodedApplyList sent =
+          encodeFriendApplyInfosWithBudget(outgoing, MAX_APPLY_INFOS_PAYLOAD_BUDGET / 2);
+      EncodedApplyList received =
+          encodeFriendApplyInfosWithBudget(
+              incoming, MAX_APPLY_INFOS_PAYLOAD_BUDGET - sent.wireBytes());
       return Map.of(
-          "ReceivedRequests", encodeFriendApplyInfos(incoming),
-          "SentRequests", encodeFriendApplyInfos(outgoing));
+          "ReceivedRequests", received.payload(),
+          "SentRequests", sent.payload());
     });
     overrides.put("Result", 0);
     overrides.put("SentRequests", data.get("SentRequests"));
@@ -404,26 +413,42 @@ public final class FriendPushBridge {
 
   private static ContainerPayload encodeFriendApplyInfos(
       List<FriendQueries.FriendApplyRecord> records) {
-    if (records == null || records.isEmpty()) {
-      return ContainerPayload.arrayOf(List.of(), FRIEND_APPLY_INFO_TYPE16);
+    return encodeFriendApplyInfosWithBudget(records, MAX_APPLY_INFOS_PAYLOAD_BUDGET).payload();
+  }
+
+  private static EncodedApplyList encodeFriendApplyInfosWithBudget(
+      List<FriendQueries.FriendApplyRecord> records, int maxWireBytes) {
+    if (records == null || records.isEmpty() || maxWireBytes <= 0) {
+      return new EncodedApplyList(ContainerPayload.arrayOf(List.of(), FRIEND_APPLY_INFO_TYPE16), 0);
     }
     List<byte[]> items = new ArrayList<>(records.size());
+    int usedBytes = 0;
     for (FriendQueries.FriendApplyRecord item : records) {
-      items.add(
-          new PacketWriter()
-              .u64(item.oidApply())
-              .u64(item.accountId())
-              .u64((long) item.characterId())
-              .bytes(RoleListBuilder.wstr(safeText(item.characterName())))
-              .bytes(RoleListBuilder.wstr(safeText(item.className())))
-              .u32(item.level())
-              .u8(0)
-              .u16(DELETED_DATE_TIME_TAG16)
-              .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
-              .u64(0L)
-              .toByteArray());
+      byte[] encoded = encodeFriendApplyInfo(item);
+      int itemWireBytes = ARRAY_ITEM_HEADER_BYTES + encoded.length;
+      if (usedBytes + itemWireBytes > maxWireBytes) {
+        break;
+      }
+      items.add(encoded);
+      usedBytes += itemWireBytes;
     }
-    return ContainerPayload.arrayOf(items, FRIEND_APPLY_INFO_TYPE16);
+    return new EncodedApplyList(
+        ContainerPayload.arrayOf(items, FRIEND_APPLY_INFO_TYPE16), usedBytes);
+  }
+
+  private static byte[] encodeFriendApplyInfo(FriendQueries.FriendApplyRecord item) {
+    return new PacketWriter()
+        .u64(item.oidApply())
+        .u64(item.accountId())
+        .u64((long) item.characterId())
+        .bytes(RoleListBuilder.wstr(safeText(item.characterName())))
+        .bytes(RoleListBuilder.wstr(safeText(item.className())))
+        .u32(item.level())
+        .u8(0)
+        .u16(DELETED_DATE_TIME_TAG16)
+        .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+        .u64(0L)
+        .toByteArray();
   }
 
   private static ContainerPayload encodeBlockingInfos(List<FriendQueries.BlockingRecord> blocking) {

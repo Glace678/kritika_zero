@@ -30,6 +30,7 @@ public final class FriendLedger {
   static final String BLOCKED = "BLOCKED";
   static final int MAX_BEST_FRIENDS = 1;
   static final int MAX_FRIENDS = 100;
+  public static final int MAX_INCOMING_FRIEND_APPLIES = 100;
   static final int MAX_BLOCKED = 100;
   static final int MAX_FRIEND_SEND_PER_PAIR_DAILY = 1;
   static final int MAX_FRIEND_SEND_TOTAL_DAILY = 50;
@@ -97,6 +98,15 @@ public final class FriendLedger {
   void requireNotMutuallyBlocked(long targetAccountId) throws SQLException {
     require(!isBlockedBetweenAccounts(connection, actor.accountId(), targetAccountId),
         "blocked between accounts");
+  }
+
+  void requireIncomingFriendApplyQuota(
+      long targetAccountId, int targetCharacterId, String targetName) throws SQLException {
+    if (hasPeerRelation(FRIEND, targetAccountId, targetCharacterId)) {
+      return;
+    }
+    int pending = FriendQueries.countIncomingFriendApplies(connection, targetCharacterId, targetName);
+    require(pending < MAX_INCOMING_FRIEND_APPLIES, "incoming_friend_apply_limit_reached");
   }
 
   public static boolean isAccountBlockedBy(
