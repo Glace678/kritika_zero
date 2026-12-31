@@ -1,5 +1,5 @@
 /* 【模块职责】验证 L020 扩展模块的 0x0E58 逐字节编解码、0xF95E 实时只读同步与 10 连待办短窗口合帧不变量。
- * 【上游入口与下游输出】创建隔离临时 SQLite 数据库与可控时钟，测试 ActiveDailyTodoCodec、SocialBadgePushDispatcher_PR888 与 L020DailyBattlePassPushModule。
+ * 【上游入口与下游输出】创建隔离临时 SQLite 数据库与可控时钟，测试 ActiveDailyTodoCodec、L020DailyBattlePassDispatcher 与 L020DailyBattlePassPushModule。
  * 【线程模型与不变量】确定性单线程可控时钟驱动，无 sleep 竞态；结束时清理临时库，不触碰真实存档。
  * 【安全修改指南（供人类与轻量 AI 阅读）】运行 python3 server-source/build.py 后编译并执行 org.jfzr.expansion.L020DailyBattlePassPushTest。
  */

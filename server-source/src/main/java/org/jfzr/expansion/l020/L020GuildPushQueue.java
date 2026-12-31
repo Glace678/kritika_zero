@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.expansion.l020.L020FramePrivacyGuard.AudienceSubject;
 import org.jfzr.protocol.Packet;
 
 final class L020GuildPushQueue {
@@ -32,22 +33,37 @@ final class L020GuildPushQueue {
     this.coalesceWindowMs = coalesceWindowMs;
   }
 
-  record StampedFrame(long guildOid, long revocationEpoch, Packet packet) {}
+  record StampedFrame(
+      long guildOid, long revocationEpoch, AudienceSubject audienceSubject, Packet packet) {}
 
   private record InfoKey(long guildOid, int changeType, int changeName) {}
 
   private record ContributionKey(long guildOid, String playerId) {}
 
-  private record ContributionEntry(long guildOid, long epoch, String playerId, long deltaPoint) {}
+  private record ContributionEntry(
+      long guildOid,
+      long epoch,
+      AudienceSubject audienceSubject,
+      String playerId,
+      long deltaPoint) {}
 
   private record InfoEntry(
-      long guildOid, long epoch, L020GuildPushCodec.MyGuildInfoChanged payload) {}
+      long guildOid,
+      long epoch,
+      AudienceSubject audienceSubject,
+      L020GuildPushCodec.MyGuildInfoChanged payload) {}
 
   private record NoticeEntry(
-      long guildOid, long epoch, L020GuildPushCodec.GuildNoticeChanged payload) {}
+      long guildOid,
+      long epoch,
+      AudienceSubject audienceSubject,
+      L020GuildPushCodec.GuildNoticeChanged payload) {}
 
   private record MemberEntry(
-      long guildOid, long epoch, L020GuildPushCodec.MemberInfoChanged payload) {}
+      long guildOid,
+      long epoch,
+      AudienceSubject audienceSubject,
+      L020GuildPushCodec.MemberInfoChanged payload) {}
 
   private static final class SessionState {
     long revocationEpoch = 1L;
@@ -149,6 +165,7 @@ final class L020GuildPushQueue {
   void enqueueInfo(
       long characterId,
       long guildOid,
+      AudienceSubject audienceSubject,
       L020GuildPushCodec.MyGuildInfoChanged payload,
       long nowMs) {
     SessionState state = stateOf(characterId);
@@ -156,7 +173,8 @@ final class L020GuildPushQueue {
       state.boundGuildOid = guildOid;
       state.openWindowIfNeeded(nowMs);
       InfoKey key = new InfoKey(guildOid, payload.changeType(), payload.changeName());
-      state.pendingInfo.put(key, new InfoEntry(guildOid, state.revocationEpoch, payload));
+      state.pendingInfo.put(
+          key, new InfoEntry(guildOid, state.revocationEpoch, audienceSubject, payload));
       state.dirtyMask |= DIRTY_INFO;
     }
   }
@@ -164,6 +182,7 @@ final class L020GuildPushQueue {
   void enqueueContribution(
       long characterId,
       long guildOid,
+      AudienceSubject audienceSubject,
       L020GuildPushCodec.NoticeGuildContribution payload,
       long nowMs) {
     SessionState state = stateOf(characterId);
@@ -178,7 +197,9 @@ final class L020GuildPushQueue {
         coalescedContributionCount.incrementAndGet();
       }
       state.pendingContribution.put(
-          key, new ContributionEntry(guildOid, state.revocationEpoch, payload.playerId(), mergedDelta));
+          key,
+          new ContributionEntry(
+              guildOid, state.revocationEpoch, audienceSubject, payload.playerId(), mergedDelta));
       state.dirtyMask |= DIRTY_CONTRIBUTION;
     }
   }
@@ -186,13 +207,15 @@ final class L020GuildPushQueue {
   void enqueueNotice(
       long characterId,
       long guildOid,
+      AudienceSubject audienceSubject,
       L020GuildPushCodec.GuildNoticeChanged payload,
       long nowMs) {
     SessionState state = stateOf(characterId);
     synchronized (state) {
       state.boundGuildOid = guildOid;
       state.openWindowIfNeeded(nowMs);
-      state.pendingNotice.put(guildOid, new NoticeEntry(guildOid, state.revocationEpoch, payload));
+      state.pendingNotice.put(
+          guildOid, new NoticeEntry(guildOid, state.revocationEpoch, audienceSubject, payload));
       state.dirtyMask |= DIRTY_NOTICE;
     }
   }
@@ -200,13 +223,15 @@ final class L020GuildPushQueue {
   void enqueueMember(
       long characterId,
       long guildOid,
+      AudienceSubject audienceSubject,
       L020GuildPushCodec.MemberInfoChanged payload,
       long nowMs) {
     SessionState state = stateOf(characterId);
     synchronized (state) {
       state.boundGuildOid = guildOid;
       state.openWindowIfNeeded(nowMs);
-      state.pendingMembers.add(new MemberEntry(guildOid, state.revocationEpoch, payload));
+      state.pendingMembers.add(
+          new MemberEntry(guildOid, state.revocationEpoch, audienceSubject, payload));
       state.dirtyMask |= DIRTY_MEMBER;
     }
   }
@@ -238,6 +263,7 @@ final class L020GuildPushQueue {
           new StampedFrame(
               info.guildOid(),
               info.epoch(),
+              info.audienceSubject(),
               L020GuildPushCodec.encodeMyGuildInfoChanged(info.payload())));
     }
     for (ContributionEntry contribution : state.pendingContribution.values()) {
@@ -248,6 +274,7 @@ final class L020GuildPushQueue {
           new StampedFrame(
               contribution.guildOid(),
               contribution.epoch(),
+              contribution.audienceSubject(),
               L020GuildPushCodec.encodeNoticeGuildContribution(merged)));
     }
     for (NoticeEntry notice : state.pendingNotice.values()) {
@@ -255,6 +282,7 @@ final class L020GuildPushQueue {
           new StampedFrame(
               notice.guildOid(),
               notice.epoch(),
+              notice.audienceSubject(),
               L020GuildPushCodec.encodeGuildNoticeChanged(notice.payload())));
     }
     for (MemberEntry member : state.pendingMembers) {
@@ -262,6 +290,7 @@ final class L020GuildPushQueue {
           new StampedFrame(
               member.guildOid(),
               member.epoch(),
+              member.audienceSubject(),
               L020GuildPushCodec.encodeMemberInfoChanged(member.payload())));
     }
     state.pendingInfo.clear();
