@@ -187,7 +187,7 @@ public final class ZenithGuildStageRegression {
           "CREATE TABLE guild_application(guild_id INTEGER,character_id INTEGER)",
           "CREATE TABLE guild_invitation(guild_id INTEGER,character_id INTEGER,inviter_id INTEGER,"
               + "created_at INTEGER,PRIMARY KEY(guild_id,character_id))",
-          "CREATE TABLE game_character(id INTEGER PRIMARY KEY,name,level,class_id)",
+          "CREATE TABLE game_character(id INTEGER PRIMARY KEY,name,level,class_id,delete_at TEXT)",
           "CREATE TABLE ClassInfo(ClassType INTEGER,Id TEXT)",
           "CREATE TABLE character_protocol_identity(character_id INTEGER,player_serial INTEGER)",
           "CREATE TABLE character_novice_guild(character_id INTEGER PRIMARY KEY,state,updated_at)",
@@ -198,7 +198,7 @@ public final class ZenithGuildStageRegression {
               + "(20,2,'MASTER','','',0,0,0),(40,1,'NORMAL','','',0,0,0)",
           "INSERT INTO guild_application VALUES(1,12),(2,22)",
           "INSERT INTO guild_invitation VALUES(1,13,10,0),(2,23,20,0)",
-          "INSERT INTO game_character VALUES(10,'Owner',99,1),(11,'Member',99,1),(20,'Other',99,1)",
+          "INSERT INTO game_character(id,name,level,class_id) VALUES(10,'Owner',99,1),(11,'Member',99,1),(20,'Other',99,1)",
           "INSERT INTO guild_rule VALUES('novice_leave_level','20'),('novice_join_level','1')")) {
         statement.execute(sql);
       }
@@ -350,7 +350,7 @@ public final class ZenithGuildStageRegression {
       org.jfzr.data.dao.GuildDao store) throws Exception {
     commandSql(db, "INSERT INTO game_guild VALUES(3,'Novice','',50,1,8,1,0,'','','',0)");
     commandSql(db, "INSERT INTO guild_rule VALUES('novice_id','Novice')");
-    commandSql(db, "INSERT INTO game_character VALUES(50,'Newbie',10,1)");
+    commandSql(db, "INSERT INTO game_character(id,name,level,class_id) VALUES(50,'Newbie',10,1)");
     require(store.current(50) == null && store.reconcile(50).changed(), "ordinary novice joins");
     require(store.current(50).oid() == 3 && !store.reconcile(50).changed(), "repeat novice join");
     commandSql(db, "UPDATE game_character SET level=20 WHERE id=50");
@@ -472,7 +472,7 @@ public final class ZenithGuildStageRegression {
 
   private static void verifyInviteRevocation(org.jfzr.data.Database db,
       org.jfzr.data.dao.GuildDao store) throws Exception {
-    commandSql(db, "INSERT INTO game_character VALUES(14,'ManagerB',99,1),(15,'Successor',99,1),"
+    commandSql(db, "INSERT INTO game_character(id,name,level,class_id) VALUES(14,'ManagerB',99,1),(15,'Successor',99,1),"
         + "(31,'InviteeA',99,1),(32,'InviteeB',99,1),(33,'InviteeC',99,1),(34,'InviteeD',99,1),"
         + "(35,'InviteeE',99,1),(36,'InviteeF',99,1),(37,'InviteeG',99,1),(38,'InviteeH',99,1),"
         + "(39,'InviteeI',99,1)");
@@ -538,8 +538,13 @@ public final class ZenithGuildStageRegression {
 
   private static void answerInvite(GuildHandler handler, Session session, String guild, long oid,
       String inviter, String invitee, long result) {
+    answerInvite(handler, session, guild, oid, inviter, 10L, invitee, result);
+  }
+
+  private static void answerInvite(GuildHandler handler, Session session, String guild, long oid,
+      String inviter, long oidInviter, String invitee, long result) {
     byte[] encoded = org.jfzr.protocol.GuildCodec.encode(30322, GuildSync.m("GuildId", guild,
-        "OidGuild", oid, "InviterId", inviter, "OidInviter", 10L, "InviteeId", invitee, "Result", result));
+        "OidGuild", oid, "InviterId", inviter, "OidInviter", oidInviter, "InviteeId", invitee, "Result", result));
     require(handler.handle(session, 30322, java.util.Arrays.copyOf(encoded, encoded.length + 3)), "handled 30322");
   }
 
