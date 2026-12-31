@@ -449,6 +449,120 @@ public final class GuildLifecycleAdversarialRegression {
     }
   }
 
+  // Case G: 会长软删自动递补、旧会长降级防双 MASTER 与冷静期撤销删除回归
+  private static void verifyCaseGSoftDeletedMasterSuccessionAndDemote(
+      Database db, GuildDao dao) throws Exception {
+    CharacterDao chars = new CharacterDao(db);
+    addChar(db, 701, 60, "WindMaster");
+    addChar(db, 702, 61, "SnowManager");
+    addChar(db, 703, 62, "WindInvitee");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(7001,'SoftHealGuild',701,10)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
+        + "(701,7001,'MASTER',1),(702,7001,'MANAGER',2)");
+    exec(db, "INSERT INTO guild_invitation VALUES(7001,703,701,100)");
+
+    // 对照组：会长存活时，副会长解散必须返回错误码 2
+    GuildDao.Dissolution denied = dao.breakup(702, "SoftHealGuild");
+    require(denied.result() == 2 && !denied.changed(),
+        "Case G: 对照组会长存活时副会长 breakup 必须返回错误码 2");
+
+    // 实验组：会长进入 72h 软删冷静期，副会长触发 reconcile 自动递补
+    require(chars.markDeleted("adv-test", "WindMaster"), "Case G: 会长软删必须成功");
+    GuildDao.Transition healed = dao.reconcile(702);
+    require(healed.changed() && healed.after() != null && healed.after().master() == 702L,
+        "Case G: 会长软删后 reconcile 必须将副会长 702 晋升为新会长");
+    require("MASTER".equals(rawGrade(db, 7001L, 702L)),
+        "Case G: 新会长 702 职级必须更新为 MASTER");
+    require("NORMAL".equals(rawGrade(db, 7001L, 701L)),
+        "Case G: 旧会长 701 职级必须同步降级为 NORMAL");
+    require(rawCount(db, "guild_invitation", 7001L) == 0,
+        "Case G: 旧会长未决邀请必须在递补事务内撤销");
+
+    // 旧会长在冷静期内撤销删除恢复存活，不能出现双 MASTER
+    require(chars.restore("adv-test", "WindMaster"), "Case G: 旧会长撤销删除必须成功");
+    List<GuildDao.Member> roster = dao.members(7001L);
+    long masterCount = roster.stream().filter(m -> "MASTER".equals(m.grade())).count();
+    require(roster.size() == 2 && masterCount == 1L,
+        "Case G: 旧会长恢复后公会只能存在唯一 MASTER");
+    require(roster.stream().anyMatch(m -> m.character() == 702L && "MASTER".equals(m.grade()))
+            && roster.stream().anyMatch(m -> m.character() == 701L && "NORMAL".equals(m.grade())),
+        "Case G: 旧会长恢复后必须以 NORMAL 身份回归且 702 保持唯一 MASTER");
+
+    // 新会长可直接解散公会并清空关联表
+    GuildDao.Dissolution broken = dao.breakup(702, "SoftHealGuild");
+    require(broken.result() == 0 && broken.changed()
+            && rawCount(db, "game_guild", 7001L) == 0
+            && rawCount(db, "guild_member", 7001L) == 0,
+        "Case G: 新会长 702 解散公会必须成功并清空关联表");
+
+    // G2: 会长软删后副会长不经 reconcile 直接调用 breakup，也必须自动递补并解散成功
+    addChar(db, 704, 63, "DirectSoftMaster");
+    addChar(db, 705, 64, "DirectSoftManager");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(7005,'SoftBreakupGuild',704,10)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
+        + "(704,7005,'MASTER',1),(705,7005,'MANAGER',2)");
+    require(chars.markDeleted("adv-test", "DirectSoftMaster"), "Case G2: 会长软删必须成功");
+    GuildDao.Dissolution directBreakup = dao.breakup(705, "SoftBreakupGuild");
+    require(directBreakup.result() == 0 && directBreakup.changed()
+            && rawCount(db, "game_guild", 7005L) == 0
+            && rawCount(db, "guild_member", 7005L) == 0,
+        "Case G2: 会长软删后副会长直接 breakup 必须自动递补并解散成功");
+    System.out.println("PASS Case G: soft-deleted master succession, old-master demotion & restore");
+  }
+
+  // Case H: 零存活成员空壳公会自愈解散与同名重建（reconcile / apply 入口）
+  private static void verifyCaseHSoftDeletedEmptyShellDissolve(
+      Database db, GuildDao dao) throws Exception {
+    CharacterDao chars = new CharacterDao(db);
+    // H1: 单人公会会长软删后，reconcile 触发空壳解散并释放公会名
+    addChar(db, 711, 65, "SoloSoftMaster");
+    addChar(db, 712, 66, "ReclaimFounder");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(7010,'SoftGhostA',711,10)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES(711,7010,'MASTER',1)");
+    require(chars.markDeleted("adv-test", "SoloSoftMaster"), "Case H1: 单人会长软删必须成功");
+
+    GuildDao.Transition dissolved = dao.reconcile(711);
+    require(dissolved.changed() && dissolved.after() == null,
+        "Case H1: 零存活成员公会 reconcile 必须触发空壳解散");
+    require(rawCount(db, "game_guild", 7010L) == 0 && rawCount(db, "guild_member", 7010L) == 0,
+        "Case H1: 空壳解散后 game_guild 与 guild_member 行数必须为 0");
+    GuildDao.Change recreated = dao.create(712, "SoftGhostA", "NewEra");
+    require(recreated.result() == 0 && recreated.changed() && recreated.guild().master() == 712L,
+        "Case H1: 空壳公会解散后新玩家必须可用同名重建");
+
+    // H2: 全员软删（含普通成员）后，外部角色 apply 触发自愈解散并释放公会名
+    addChar(db, 713, 67, "DuoSoftMaster");
+    addChar(db, 714, 68, "DuoSoftMember");
+    addChar(db, 715, 69, "ExternalApplicant");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(7020,'SoftGhostB',713,10)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
+        + "(713,7020,'MASTER',1),(714,7020,'NORMAL',2)");
+    require(chars.markDeleted("adv-test", "DuoSoftMaster"), "Case H2: 会长软删必须成功");
+    require(chars.markDeleted("adv-test", "DuoSoftMember"), "Case H2: 成员软删必须成功");
+
+    GuildDao.Change applied = dao.apply(715, 7020L, "SoftGhostB", "hi");
+    require(applied.result() == 1 && !applied.changed() && applied.guild() == null,
+        "Case H2: 外部角色申请零存活成员公会必须触发空壳解散并返回错误码 1");
+    require(rawCount(db, "game_guild", 7020L) == 0 && rawCount(db, "guild_member", 7020L) == 0,
+        "Case H2: apply 触发解散后 game_guild 与 guild_member 行数必须为 0");
+    GuildDao.Change reclaimed = dao.create(715, "SoftGhostB", "Reclaimed");
+    require(reclaimed.result() == 0 && reclaimed.changed() && reclaimed.guild().master() == 715L,
+        "Case H2: 外部角色申请解散空壳公会后可立即同名建会");
+    System.out.println("PASS Case H: zero-alive empty-shell guild dissolution & name reuse");
+  }
+
+  private static String rawGrade(Database db, long guildId, long characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement q = conn.prepareStatement(
+            "SELECT grade FROM guild_member WHERE guild_id=? AND character_id=?")) {
+      q.setLong(1, guildId);
+      q.setLong(2, characterId);
+      try (ResultSet rows = q.executeQuery()) {
+        return rows.next() ? rows.getString(1) : "";
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("guild-lifecycle-adversarial-");
     ServerConfig cfg = new ServerConfig("127.0.0.1", 39138, 39136, 39135,
@@ -465,9 +579,11 @@ public final class GuildLifecycleAdversarialRegression {
         verifyCaseCMasterSelfHeal(db, dao, ctx);
         verifyCaseDSoftDeletedTwinName(db, dao);
         verifyCaseEGracePeriodRestore(db, dao);
+        verifyCaseGSoftDeletedMasterSuccessionAndDemote(db, dao);
+        verifyCaseHSoftDeletedEmptyShellDissolve(db, dao);
         verifyCaseFDissolveAll26Tables(db, dao);
       }
     }
-    System.out.println("PASS GuildLifecycleAdversarialRegression: all cases A-F verified");
+    System.out.println("PASS GuildLifecycleAdversarialRegression: all cases A-H verified");
   }
 }
