@@ -9,9 +9,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
+import org.jfzr.feature.replay.ReplayBlockDecoder;
 
 public final class L034ReplayArchiveIsolationTest {
   private L034ReplayArchiveIsolationTest() {}
@@ -26,6 +28,7 @@ public final class L034ReplayArchiveIsolationTest {
       testDirectoryQuotaAndLruEviction(root, fastZstd);
       testTrailerIncludedInArchiveLimit(root);
       testSealFailureCleanupWithoutTryWithResources(root, fastZstd);
+      testReadArchiveInRootAndSymlinkRejection(root, fastZstd);
       System.out.println("L034_REPLAY_ARCHIVE_ISOLATION_OK");
     } finally {
       deleteTree(root);
@@ -34,7 +37,20 @@ public final class L034ReplayArchiveIsolationTest {
 
   private static Path writeFastZstd(Path root) throws IOException {
     Path script = root.resolve("fast-zstd.sh");
-    Files.writeString(script, "#!/bin/sh\nprintf 'ZSTD_PAYLOAD_BLOCK_0123456789'\n", StandardCharsets.UTF_8);
+    String body =
+        "#!/bin/sh\n"
+            + "decompress=0\n"
+            + "last=\"\"\n"
+            + "for arg in \"$@\"; do\n"
+            + "  if [ \"$arg\" = \"-d\" ]; then decompress=1; fi\n"
+            + "  last=\"$arg\"\n"
+            + "done\n"
+            + "if [ \"$decompress\" = \"1\" ]; then\n"
+            + "  exec tail -c +5 \"$last\"\n"
+            + "fi\n"
+            + "printf '\\050\\265\\057\\375'\n"
+            + "exec cat \"$last\"\n";
+    Files.writeString(script, body, StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
     return script;
   }
@@ -43,16 +59,19 @@ public final class L034ReplayArchiveIsolationTest {
       throws IOException {
     Path counter = root.resolve(name + ".count");
     Path script = root.resolve(name + ".sh");
+    int firstPad = firstSize - 4;
+    int lastPad = lastSize - 4;
     String body =
         "#!/bin/sh\n"
             + "c=0\n"
             + "if [ -f \"" + counter + "\" ]; then c=$(cat \"" + counter + "\"); fi\n"
             + "c=$((c + 1))\n"
             + "printf '%s' \"$c\" > \"" + counter + "\"\n"
+            + "printf '\\050\\265\\057\\375'\n"
             + "if [ \"$c\" -le " + firstBlocks + " ]; then\n"
-            + "  head -c " + firstSize + " /dev/zero\n"
+            + "  head -c " + firstPad + " /dev/zero\n"
             + "else\n"
-            + "  head -c " + lastSize + " /dev/zero\n"
+            + "  head -c " + lastPad + " /dev/zero\n"
             + "fi\n";
     Files.writeString(script, body, StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
@@ -348,6 +367,75 @@ public final class L034ReplayArchiveIsolationTest {
     assertTrue(
         countTempRecordDirs(archiveDir) == 0,
         "TOCTOU seal failure without try-with-resources must leave zero .p18-record-* dirs");
+  }
+
+  private static void testReadArchiveInRootAndSymlinkRejection(Path root, Path fastZstd)
+      throws Exception {
+    Path archiveDir = Files.createDirectory(root.resolve("read-root"));
+    Path outsideDir = Files.createDirectory(root.resolve("read-outside"));
+    Path symlinkRoot = root.resolve("read-root-link");
+    Files.createSymbolicLink(symlinkRoot, archiveDir);
+
+    int[][] frame0 = new int[1][11];
+    frame0[0][0] = 101;
+    frame0[0][5] = 999;
+    int[][] frame1 = new int[1][11];
+    frame1[0][0] = 105;
+    frame1[0][5] = 888;
+
+    Path published;
+    try (var archive =
+        MatchReplayArchiveService.openInRoot(
+            archiveDir,
+            "legit_match",
+            fastZstd,
+            MatchReplayArchiveService.Source.AUTHORIZED_MATCH,
+            2,
+            1)) {
+      archive.append(frame0);
+      archive.append(frame1);
+      published = archive.seal();
+    }
+
+    ReplayBlockDecoder.DecodedReplay decoded =
+        MatchReplayArchiveService.readArchiveInRoot(archiveDir, "legit_match", fastZstd);
+    assertTrue(decoded.frames().length == 2, "readArchiveInRoot must decode 2 frames");
+    assertTrue(
+        Arrays.equals(frame0[0], decoded.frames()[0][0])
+            && Arrays.equals(frame1[0], decoded.frames()[1][0]),
+        "readArchiveInRoot round-trip frame mismatch");
+
+    Path outsideArchive = outsideDir.resolve("outside.kd2");
+    Files.copy(published, outsideArchive);
+    Path symlinkInsideRoot = archiveDir.resolve("symlink_entry.kd2");
+    Files.createSymbolicLink(symlinkInsideRoot, outsideArchive);
+
+    expectIoException(
+        "readArchiveInRoot must reject symlink file inside root",
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveDir, "symlink_entry", fastZstd));
+    expectIoException(
+        "readArchive must reject symlink file",
+        () -> MatchReplayArchiveService.readArchive(symlinkInsideRoot, fastZstd));
+    expectIoException(
+        "ReplayBlockDecoder.decode must reject symlink file",
+        () -> ReplayBlockDecoder.decode(symlinkInsideRoot, fastZstd));
+
+    expectIoException(
+        "readArchiveInRoot must reject symlink root directory",
+        () -> MatchReplayArchiveService.readArchiveInRoot(symlinkRoot, "legit_match", fastZstd));
+    expectIoException(
+        "readArchive must reject symlink parent directory",
+        () -> MatchReplayArchiveService.readArchive(symlinkRoot.resolve("legit_match.kd2"), fastZstd));
+    expectIoException(
+        "ReplayBlockDecoder.decode must reject symlink parent directory",
+        () -> ReplayBlockDecoder.decode(symlinkRoot.resolve("legit_match.kd2"), fastZstd));
+
+    expectIoException(
+        "readArchiveInRoot must reject traversal replayId",
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveDir, "../read-outside/outside", fastZstd));
+    expectIoException(
+        "readArchiveInRoot must reject nested path replayId",
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveDir, "sub/legit_match", fastZstd));
   }
 
   private static long totalKd2Bytes(Path dir) throws IOException {

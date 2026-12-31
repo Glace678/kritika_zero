@@ -37,7 +37,11 @@ public final class L034ReplayCodecSecurityTest {
           writeStub(
               root,
               "trailing-zstd.sh",
-              "#!/bin/sh\ntail -c +5 \"$5\"\nprintf 'X'\n");
+              "#!/bin/sh\n"
+                  + "last=\"\"\n"
+                  + "for arg in \"$@\"; do last=\"$arg\"; done\n"
+                  + "tail -c +5 \"$last\"\n"
+                  + "printf 'X'\n");
       Path hangZstd = writeStub(root, "hang-zstd.sh", "#!/bin/sh\nexec sleep 30\n");
 
       verifyForgedMagicRejected(root, forgedZstd);
@@ -45,6 +49,10 @@ public final class L034ReplayCodecSecurityTest {
       verifyEncoderBoundsAndUnsignedMask();
       verifyKd2RoundTripAndTamperRejection(root, validZstd);
       verifyDecodeBlockVarintBoundaries();
+      verifyHeapAmplificationBombRejected(root, validZstd);
+      verifySingleFrameFragmentationStormRejected(root);
+      verifyMemoryLimitArgAndArchiveTimeout(root, validZstd);
+      verifyReadPathSymlinksRejected(root, validZstd);
       System.out.println("L034_REPLAY_CODEC_SECURITY_OK");
     } finally {
       deleteTree(root);
@@ -53,13 +61,19 @@ public final class L034ReplayCodecSecurityTest {
 
   private static String validZstdScript() {
     return "#!/bin/sh\n"
+        + "decompress=0\n"
+        + "last=\"\"\n"
         + "for arg in \"$@\"; do\n"
         + "  if [ \"$arg\" = \"-d\" ]; then\n"
-        + "    exec tail -c +5 \"$5\"\n"
+        + "    decompress=1\n"
         + "  fi\n"
+        + "  last=\"$arg\"\n"
         + "done\n"
+        + "if [ \"$decompress\" = \"1\" ]; then\n"
+        + "  exec tail -c +5 \"$last\"\n"
+        + "fi\n"
         + "printf '\\050\\265\\057\\375'\n"
-        + "exec cat \"$6\"\n";
+        + "exec cat \"$last\"\n";
   }
 
   private static Path writeStub(Path dir, String name, String content) throws IOException {
@@ -289,6 +303,297 @@ public final class L034ReplayCodecSecurityTest {
         "trailing byte inside raw block must be rejected");
   }
 
+  private static void verifyHeapAmplificationBombRejected(Path root, Path validZstd)
+      throws Exception {
+    Object enc = newReplayBlockEncoder(16);
+    int[][] zeroFrame = new int[16][11];
+    for (int f = 0; f < 600; f++) {
+      invokeEncoderAdd(enc, zeroFrame);
+    }
+    byte[] rawBlock = invokeEncoderBytes(enc);
+    var crc = new java.util.zip.CRC32();
+    crc.update(rawBlock);
+    int blockCrc = (int) crc.getValue();
+
+    byte[] compressedBlock = new byte[35];
+    System.arraycopy(ZSTD_MAGIC, 0, compressedBlock, 0, 4);
+
+    int blockCount = 720;
+    int totalFrames = 432_000;
+    byte[] bombArchive =
+        buildSyntheticArchive(
+            16, 120, 600, totalFrames, blockCount, compressedBlock, rawBlock.length, blockCrc, 600);
+    assertTrue(
+        bombArchive.length < 48 * 1024,
+        "synthetic heap bomb archive should be ~42.5 KB, got " + bombArchive.length);
+
+    Path bombFile = root.resolve("heap-bomb.kd2");
+    Files.write(bombFile, bombArchive);
+
+    System.gc();
+    long beforeUsed = usedHeapBytes();
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decode(bombFile, validZstd),
+        "42.5 KB 432k-frame heap amplification bomb must be rejected");
+    long afterUsed = usedHeapBytes();
+    assertTrue(
+        afterUsed - beforeUsed < 16L * 1024 * 1024,
+        "heap amplification bomb caused excessive heap growth: " + (afterUsed - beforeUsed));
+
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decodeBlock(rawBlock, 16, 65_000),
+        "decodeBlock exceeding heap budget must be rejected");
+  }
+
+  private static void verifySingleFrameFragmentationStormRejected(Path root) throws Exception {
+    Path counterFile = root.resolve("zstd-invocations.count");
+    Path countingZstd =
+        writeStub(
+            root,
+            "counting-zstd.sh",
+            "#!/bin/sh\n"
+                + "c=0\n"
+                + "if [ -f \"" + counterFile + "\" ]; then c=$(cat \"" + counterFile + "\"); fi\n"
+                + "c=$((c + 1))\n"
+                + "printf '%s' \"$c\" > \"" + counterFile + "\"\n"
+                + "last=\"\"\n"
+                + "for arg in \"$@\"; do last=\"$arg\"; done\n"
+                + "exec tail -c +5 \"$last\"\n");
+
+    Object enc = newReplayBlockEncoder(1);
+    invokeEncoderAdd(enc, new int[1][11]);
+    byte[] singleFrameRaw = invokeEncoderBytes(enc);
+    var crc = new java.util.zip.CRC32();
+    crc.update(singleFrameRaw);
+    int singleCrc = (int) crc.getValue();
+    byte[] singleCompressed = new byte[4 + singleFrameRaw.length];
+    System.arraycopy(ZSTD_MAGIC, 0, singleCompressed, 0, 4);
+    System.arraycopy(singleFrameRaw, 0, singleCompressed, 4, singleFrameRaw.length);
+
+    // Case 1: blockCount > ceil(totalFrames / span) (20 single-frame blocks when span=10)
+    byte[] tooManyBlocks =
+        buildSyntheticArchive(
+            1, 2, 10, 20, 20, singleCompressed, singleFrameRaw.length, singleCrc, 1);
+    Path tooManyFile = root.resolve("frag-too-many-blocks.kd2");
+    Files.write(tooManyFile, tooManyBlocks);
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decode(tooManyFile, countingZstd),
+        "blockCount > ceil(totalFrames / span) must be rejected");
+
+    // Case 2: blockCount == ceil(totalFrames / span) = 2, but non-final block has frames=1 < span
+    byte[] shortNonFinal =
+        buildSyntheticTwoBlockArchive(
+            1, 2, 10, 11, singleCompressed, singleFrameRaw.length, singleCrc, 1, 10);
+    Path shortNonFinalFile = root.resolve("frag-short-nonfinal.kd2");
+    Files.write(shortNonFinalFile, shortNonFinal);
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decode(shortNonFinalFile, countingZstd),
+        "non-final block with frames < span must be rejected");
+
+    assertTrue(
+        !Files.exists(counterFile),
+        "fragmentation storms must be rejected before invoking any zstd subprocess");
+  }
+
+  private static void verifyMemoryLimitArgAndArchiveTimeout(Path root, Path validZstd)
+      throws Exception {
+    Path argsLog = root.resolve("zstd-args.log");
+    Path recordingZstd =
+        writeStub(
+            root,
+            "recording-zstd.sh",
+            "#!/bin/sh\n"
+                + "decompress=0\n"
+                + "last=\"\"\n"
+                + "for arg in \"$@\"; do\n"
+                + "  if [ \"$arg\" = \"-d\" ]; then decompress=1; fi\n"
+                + "  last=\"$arg\"\n"
+                + "done\n"
+                + "if [ \"$decompress\" = \"1\" ]; then\n"
+                + "  printf '%s\\n' \"$*\" >> \"" + argsLog + "\"\n"
+                + "  exec tail -c +5 \"$last\"\n"
+                + "fi\n"
+                + "printf '\\050\\265\\057\\375'\n"
+                + "exec cat \"$last\"\n");
+
+    Path multiBlockKd2 = root.resolve("multi-block.kd2");
+    int tracks = 2;
+    int rate = 1; // span = 5 -> 20 frames = 4 blocks
+    int totalFrames = 20;
+    int[][][] input = buildSyntheticFrames(totalFrames, tracks);
+    try (var svc =
+        new MatchReplayArchiveService(
+            multiBlockKd2,
+            validZstd,
+            MatchReplayArchiveService.Source.AUTHORIZED_MATCH,
+            rate,
+            tracks)) {
+      for (int f = 0; f < totalFrames; f++) {
+        svc.append(input[f]);
+      }
+      svc.seal();
+    }
+
+    ReplayBlockDecoder.DecodedReplay decoded =
+        ReplayBlockDecoder.decode(multiBlockKd2, recordingZstd);
+    assertFramesEqual(input, decoded.frames());
+    String loggedArgs = Files.readString(argsLog, StandardCharsets.UTF_8);
+    assertTrue(
+        loggedArgs.contains("--memory=16MB -- "),
+        "zstd decompress invocation must include --memory=16MB before --, got: " + loggedArgs);
+
+    Path slowZstd =
+        writeStub(
+            root,
+            "slow-zstd.sh",
+            "#!/bin/sh\n"
+                + "sleep 2\n"
+                + "last=\"\"\n"
+                + "for arg in \"$@\"; do last=\"$arg\"; done\n"
+                + "exec tail -c +5 \"$last\"\n");
+    Path slowScratch = Files.createDirectory(root.resolve("slow-scratch"));
+    long startNanos = System.nanoTime();
+    expectThrows(
+        IOException.class,
+        () -> invokeDecodeWithTimeout(multiBlockKd2, slowZstd, 4_500L),
+        "multi-block slow archive must abort when archive timeout budget is exhausted");
+    long elapsedMillis = (System.nanoTime() - startNanos) / 1_000_000L;
+    assertTrue(
+        elapsedMillis < 7_500L,
+        "archive timeout should abort promptly near 4.5s budget, elapsed=" + elapsedMillis + "ms");
+
+    // Also verify ReplayCompression reuses fixed dec-block.zst and leaves no temp files
+    Object timedComp = newReplayCompressionWithTimeout(slowZstd, slowScratch, 1_000L);
+    byte[] validCompressed = new byte[20];
+    System.arraycopy(ZSTD_MAGIC, 0, validCompressed, 0, 4);
+    expectThrows(
+        IOException.class,
+        () -> invokeDecompress(timedComp, validCompressed, 16),
+        "ReplayCompression archive timeout must abort slow block");
+    try (var entries = Files.list(slowScratch)) {
+      long leaked = entries.count();
+      assertTrue(leaked == 0, "leaked temp files after archive timeout: " + leaked);
+    }
+  }
+
+  private static void verifyReadPathSymlinksRejected(Path root, Path validZstd) throws Exception {
+    Path realDir = Files.createDirectory(root.resolve("real-read-dir"));
+    Path validKd2 = realDir.resolve("legit.kd2");
+    try (var svc =
+        new MatchReplayArchiveService(
+            validKd2, validZstd, MatchReplayArchiveService.Source.OBSERVED_DOJO, 2, 1)) {
+      svc.append(new int[1][11]);
+      svc.seal();
+    }
+
+    Path symlinkFile = realDir.resolve("link-file.kd2");
+    Files.createSymbolicLink(symlinkFile, validKd2);
+    Path symlinkDir = root.resolve("link-read-dir");
+    Files.createSymbolicLink(symlinkDir, realDir);
+
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decode(symlinkFile, validZstd),
+        "ReplayBlockDecoder.decode must reject symlink archive file");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchive(symlinkFile, validZstd),
+        "MatchReplayArchiveService.readArchive must reject symlink archive file");
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decode(symlinkDir.resolve("legit.kd2"), validZstd),
+        "ReplayBlockDecoder.decode must reject symlink parent directory");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchive(symlinkDir.resolve("legit.kd2"), validZstd),
+        "MatchReplayArchiveService.readArchive must reject symlink parent directory");
+  }
+
+  private static byte[] buildSyntheticArchive(
+      int tracks,
+      int rate,
+      int span,
+      int totalFrames,
+      int blockCount,
+      byte[] compressedBlock,
+      int rawLength,
+      int blockCrc,
+      int framesPerBlock) {
+    long indexOffset = 32L + (long) blockCount * compressedBlock.length;
+    int totalSize = (int) (indexOffset + 4L + (long) blockCount * 24L);
+    ByteBuffer buf = ByteBuffer.allocate(totalSize);
+    buf.put(new byte[] {'K', 'D', '2', 'P', '1', '8', 1, 10});
+    buf.put((byte) MatchReplayArchiveService.Source.CONTROLLED_FIXTURE.ordinal());
+    buf.put((byte) tracks);
+    buf.putShort((short) rate);
+    buf.put((byte) 11);
+    buf.put((byte) 0);
+    buf.putShort((short) span);
+    buf.putInt(totalFrames);
+    buf.putInt(blockCount);
+    buf.putLong(indexOffset);
+    for (int i = 0; i < blockCount; i++) {
+      buf.put(compressedBlock);
+    }
+    buf.putInt(0x49445831);
+    long offset = 32L;
+    for (int i = 0; i < blockCount; i++) {
+      buf.putLong(offset);
+      buf.putInt(compressedBlock.length);
+      buf.putInt(rawLength);
+      buf.putInt(blockCrc);
+      buf.putShort((short) framesPerBlock);
+      buf.putShort((short) 0);
+      offset += compressedBlock.length;
+    }
+    return buf.array();
+  }
+
+  private static byte[] buildSyntheticTwoBlockArchive(
+      int tracks,
+      int rate,
+      int span,
+      int totalFrames,
+      byte[] compressedBlock,
+      int rawLength,
+      int blockCrc,
+      int firstBlockFrames,
+      int secondBlockFrames) {
+    long indexOffset = 32L + 2L * compressedBlock.length;
+    int totalSize = (int) (indexOffset + 4L + 2L * 24L);
+    ByteBuffer buf = ByteBuffer.allocate(totalSize);
+    buf.put(new byte[] {'K', 'D', '2', 'P', '1', '8', 1, 10});
+    buf.put((byte) MatchReplayArchiveService.Source.CONTROLLED_FIXTURE.ordinal());
+    buf.put((byte) tracks);
+    buf.putShort((short) rate);
+    buf.put((byte) 11);
+    buf.put((byte) 0);
+    buf.putShort((short) span);
+    buf.putInt(totalFrames);
+    buf.putInt(2);
+    buf.putLong(indexOffset);
+    buf.put(compressedBlock);
+    buf.put(compressedBlock);
+    buf.putInt(0x49445831);
+    buf.putLong(32L);
+    buf.putInt(compressedBlock.length);
+    buf.putInt(rawLength);
+    buf.putInt(blockCrc);
+    buf.putShort((short) firstBlockFrames);
+    buf.putShort((short) 0);
+    buf.putLong(32L + compressedBlock.length);
+    buf.putInt(compressedBlock.length);
+    buf.putInt(rawLength);
+    buf.putInt(blockCrc);
+    buf.putShort((short) secondBlockFrames);
+    buf.putShort((short) 0);
+    return buf.array();
+  }
+
   private static int[][][] buildSyntheticFrames(int totalFrames, int tracks) {
     int[][][] input = new int[totalFrames][tracks][11];
     for (int f = 0; f < totalFrames; f++) {
@@ -338,6 +643,24 @@ public final class L034ReplayCodecSecurityTest {
     Constructor<?> ctor = cls.getDeclaredConstructor(Path.class, Path.class);
     ctor.setAccessible(true);
     return unwrap(() -> ctor.newInstance(executable, scratch));
+  }
+
+  private static Object newReplayCompressionWithTimeout(
+      Path executable, Path scratch, long timeoutMillis) throws Exception {
+    Class<?> cls = Class.forName("org.jfzr.feature.replay.ReplayCompression");
+    Constructor<?> ctor = cls.getDeclaredConstructor(Path.class, Path.class, long.class);
+    ctor.setAccessible(true);
+    return unwrap(() -> ctor.newInstance(executable, scratch, timeoutMillis));
+  }
+
+  private static ReplayBlockDecoder.DecodedReplay invokeDecodeWithTimeout(
+      Path archive, Path compressor, long timeoutMillis) throws Exception {
+    Method m =
+        ReplayBlockDecoder.class.getDeclaredMethod(
+            "decode", Path.class, Path.class, long.class);
+    m.setAccessible(true);
+    return (ReplayBlockDecoder.DecodedReplay)
+        unwrap(() -> m.invoke(null, archive, compressor, timeoutMillis));
   }
 
   private static byte[] invokeDecompress(Object comp, byte[] compressed, int expectedRaw)

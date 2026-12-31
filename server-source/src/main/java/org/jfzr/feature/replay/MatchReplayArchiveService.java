@@ -326,6 +326,21 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     return ReplayBlockDecoder.decode(archive, compressor);
   }
 
+  public static ReplayBlockDecoder.DecodedReplay readArchiveInRoot(
+      Path archiveRoot, String replayId, Path compressor) throws IOException {
+    String fileName = validateReplayId(replayId);
+    Path realRoot = resolveRealDirectory(archiveRoot);
+    Path candidate = realRoot.resolve(fileName).normalize();
+    if (!realRoot.equals(candidate.getParent()) || !candidate.startsWith(realRoot)) {
+      throw new IOException("replay path escapes archive root");
+    }
+    if (Files.isSymbolicLink(candidate)
+        || !Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("kd2 archive file not found");
+    }
+    return ReplayBlockDecoder.decode(candidate, compressor);
+  }
+
   @Override
   public void close() throws IOException {
     if (closed) {
