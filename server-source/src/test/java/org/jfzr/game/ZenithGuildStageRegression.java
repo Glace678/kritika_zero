@@ -1028,6 +1028,226 @@ public final class ZenithGuildStageRegression {
     }
   }
 
+  private static void inviteMember(
+      GuildHandler handler, Session session, String guild, String inviter, String invitee) {
+    byte[] encoded = org.jfzr.protocol.GuildCodec.encode(
+        5767, GuildSync.m("GuildId", guild, "InviterId", inviter, "InviteeId", invitee));
+    require(handler.handle(session, 5767, java.util.Arrays.copyOf(encoded, encoded.length + 3)),
+        "handled 5767");
+  }
+
+  private static void requestApplicants(GuildHandler handler, Session session, String guild) {
+    byte[] encoded = org.jfzr.protocol.GuildCodec.encode(41007, GuildSync.m("GuildId", guild));
+    require(handler.handle(session, 41007, java.util.Arrays.copyOf(encoded, encoded.length + 3)),
+        "handled 41007");
+  }
+
+  private static void submitApplication(
+      GuildHandler handler, Session session, long oidGuild, String guild, String memo) {
+    byte[] encoded = org.jfzr.protocol.GuildCodec.encode(
+        38596, GuildSync.m("OidGuild", oidGuild, "TargetGuildID", guild, "Memo", memo));
+    require(handler.handle(session, 38596, java.util.Arrays.copyOf(encoded, encoded.length + 3)),
+        "handled 38596");
+  }
+
+  private static long packetResult(java.util.List<org.jfzr.protocol.Packet> packets, int opcode) {
+    var reply = packets.stream().filter(p -> p.opcode() == opcode).findFirst().orElseThrow();
+    return ((Number) org.jfzr.protocol.GuildCodec.decode(opcode, reply.body()).values().get("Result"))
+        .longValue();
+  }
+
+  private static java.util.List<?> applicantList(
+      java.util.List<org.jfzr.protocol.Packet> packets) {
+    var reply = packets.stream().filter(p -> p.opcode() == 48053).findFirst().orElseThrow();
+    return (java.util.List<?>)
+        org.jfzr.protocol.GuildCodec.decode(48053, reply.body()).values().get("ApplicantList");
+  }
+
+  private static void updateRecruitMask(
+      org.jfzr.data.dao.P12WaveStateDao waveDao, int masterId, int mask) {
+    var ov = new java.util.LinkedHashMap<String, Object>();
+    byte[] body = org.jfzr.pvp.GuildExpeditionService.encodeUpdateAuthorityRequest(
+        java.util.Map.of(org.jfzr.pvp.GuildExpeditionService.AUTH_KEY_RECRUIT, mask));
+    org.jfzr.pvp.GuildExpeditionService.handlePacket(
+        waveDao,
+        masterId,
+        null,
+        new org.jfzr.protocol.Packet(
+            org.jfzr.pvp.GuildExpeditionService.OP_GUILD_UPDATE_AUTH, body),
+        ov);
+    require(Integer.valueOf(0).equals(ov.get("Result")), "0xCA1A RECRUIT update must succeed");
+  }
+
+  private static void verifyRecruitAuthorityMatrix() throws Exception {
+    var dir = java.nio.file.Files.createTempDirectory("guild-recruit-auth-");
+    var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 39138, 39136, 39135,
+        dir.resolve("t.db").toString(), dir.toString(),
+        org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
+        "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "",
+        org.jfzr.balance.SoloBalance.VANILLA);
+    try (var db = new org.jfzr.data.Database(cfg.databasePath())) {
+      seedInvitationFixture(dir, db);
+      commandSql(db, "DROP TABLE guild_application");
+      commandSql(db, "CREATE TABLE guild_application("
+          + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+          + "memo TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, "
+          + "PRIMARY KEY(guild_id, character_id))");
+      commandSql(db, "DROP TABLE guild_invitation");
+      commandSql(db, "CREATE TABLE guild_invitation("
+          + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+          + "inviter_id INTEGER NOT NULL, created_at INTEGER NOT NULL, "
+          + "PRIMARY KEY(guild_id, character_id))");
+      commandSql(db, "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES"
+          + "(20,1,4,'RecruitMgr',1,99,0,100),(21,1,5,'RecruitNorm',1,99,0,100),"
+          + "(22,1,6,'DeadMgr',1,99,0,100),(31,1,7,'InviteeOne',1,99,0,100),"
+          + "(32,1,8,'InviteeTwo',1,99,0,100),(33,1,9,'ApplicantOne',1,99,0,100),"
+          + "(34,1,10,'ApplicantTwo',1,99,0,100)");
+      commandSql(db, "UPDATE game_character SET delete_at=1000 WHERE id=22");
+      commandSql(db, "INSERT INTO guild_member VALUES"
+          + "(20,701,'MANAGER','','',0,0,0),(21,701,'NORMAL','','',0,0,0),"
+          + "(22,701,'MANAGER','','',0,0,0)");
+      commandSql(db, "INSERT OR REPLACE INTO guild_rule VALUES('MaxApplicantCount','30','test')");
+      commandSql(db, "INSERT INTO guild_application VALUES(701,33,'Join me',0)");
+      try (var ctx = new GameContext(cfg, db, org.jfzr.protocol.WaveSpawner.prepareResourceRoot(dir.toString()))) {
+        var handler = new GuildHandler(ctx);
+        var dao = new org.jfzr.data.dao.GuildDao(db);
+        var waveDao = new org.jfzr.data.dao.P12WaveStateDao(db);
+
+        Session master = onlineSession(ctx, "auth-master", 10);
+        Session manager = onlineSession(ctx, "auth-manager", 20);
+        Session normal = onlineSession(ctx, "auth-normal", 21);
+        Session invitee1 = onlineSession(ctx, "auth-invitee1", 31);
+        Session invitee2 = onlineSession(ctx, "auth-invitee2", 32);
+        Session applicant1 = onlineSession(ctx, "auth-app1", 33);
+        Session applicant2 = onlineSession(ctx, "auth-app2", 34);
+
+        // 1. Default fallback without guild_management_authority table/row: MASTER & MANAGER allowed, NORMAL denied
+        require(dao.hasAuthority(701L, 10L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true),
+            "default MASTER has RECRUIT");
+        require(dao.hasAuthority(701L, 20L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true),
+            "default MANAGER has RECRUIT");
+        require(!dao.hasAuthority(701L, 21L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true),
+            "default NORMAL lacks RECRUIT");
+        require(!dao.hasAuthority(701L, 999L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true),
+            "non-member lacks RECRUIT");
+        require(dao.authorizedMemberIds(701L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true)
+            .equals(java.util.Set.of(10L, 20L)),
+            "default authorizedMemberIds includes alive MASTER & MANAGER only");
+
+        inviteMember(handler, manager, "InviteDemo", "RecruitMgr", "InviteeOne");
+        require(packetResult(drainFrames(manager), 14307) == 0L
+            && packetResult(drainFrames(invitee1), 14307) == 0L,
+            "default MANAGER invite succeeds and forwards 14307");
+        inviteMember(handler, normal, "InviteDemo", "RecruitNorm", "InviteeTwo");
+        require(packetResult(drainFrames(normal), 14307) == 5L && drainFrames(invitee2).isEmpty(),
+            "default NORMAL invite denied without forwarding");
+        requestApplicants(handler, manager, "InviteDemo");
+        var defMgrApps = drainFrames(manager);
+        require(packetResult(defMgrApps, 48053) == 0L && applicantList(defMgrApps).size() == 1,
+            "default MANAGER fetches applicants");
+        requestApplicants(handler, normal, "InviteDemo");
+        var defNormApps = drainFrames(normal);
+        require(packetResult(defNormApps, 48053) == 1L && applicantList(defNormApps).isEmpty(),
+            "default NORMAL denied applicants");
+
+        // 2. 0xCA1A revokes MANAGER RECRUIT (MASTER-only mask = 1)
+        updateRecruitMask(waveDao, 10, org.jfzr.data.dao.GuildDao.AUTH_MASK_MASTER);
+        require(!dao.hasAuthority(701L, 20L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true)
+            && dao.authorizedMemberIds(701L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true)
+                .equals(java.util.Set.of(10L)),
+            "revoked MANAGER removed from RECRUIT authority");
+
+        inviteMember(handler, manager, "InviteDemo", "RecruitMgr", "InviteeTwo");
+        require(packetResult(drainFrames(manager), 14307) == 5L && drainFrames(invitee2).isEmpty(),
+            "revoked MANAGER 5767 invite denied");
+        var mgrDaoInvite = dao.invite(20L, "InviteDemo", "RecruitMgr", "InviteeTwo");
+        require(mgrDaoInvite.result() == 5 && !mgrDaoInvite.changed(),
+            "revoked MANAGER DAO invite returns result=5 changed=false");
+
+        // Pending invite from revoked MANAGER fails 30322 re-check and is deleted
+        answerInvite(handler, invitee1, "InviteDemo", 701L, "RecruitMgr", 20L, "InviteeOne", 7L);
+        require(packetResult(drainFrames(invitee1), 2091) == 5L && drainFrames(manager).isEmpty()
+            && dao.current(31L) == null && guildCount(db, "guild_invitation", 701) == 0,
+            "revoked MANAGER pending invite rejected with Result=5 and cleaned up");
+
+        requestApplicants(handler, manager, "InviteDemo");
+        var revMgrApps = drainFrames(manager);
+        require(packetResult(revMgrApps, 48053) == 1L && applicantList(revMgrApps).isEmpty(),
+            "revoked MANAGER 41007 returns Result=1 and empty ApplicantList");
+        requestApplicants(handler, master, "InviteDemo");
+        var masterApps = drainFrames(master);
+        require(packetResult(masterApps, 48053) == 0L && applicantList(masterApps).size() == 1,
+            "MASTER still allowed 41007 under MASTER-only mask");
+
+        drainFrames(master);
+        drainFrames(manager);
+        drainFrames(normal);
+        cancelApplication(handler, applicant1, "InviteDemo", 701L);
+        var cancelApp1 = drainFrames(applicant1);
+        var cancelMaster = drainFrames(master);
+        var cancelManager = drainFrames(manager);
+        var cancelNormal = drainFrames(normal);
+        require(cancelResult(cancelApp1) == 0L, "applicant1 cancel must return 0");
+        require(packetResult(cancelMaster, 48053) == 0L, "MASTER must receive 48053 on cancel");
+        require(cancelManager.isEmpty(), "revoked MANAGER must not receive 48053 on cancel");
+        require(cancelNormal.isEmpty(),
+            "NORMAL must not receive 48053 on cancel, got opcodes="
+                + cancelNormal.stream().map(org.jfzr.protocol.Packet::opcode).toList());
+
+        // 3. 0xCA1A grants NORMAL RECRUIT (MASTER | NORMAL = 5)
+        updateRecruitMask(waveDao, 10,
+            org.jfzr.data.dao.GuildDao.AUTH_MASK_MASTER | org.jfzr.data.dao.GuildDao.AUTH_MASK_NORMAL);
+        require(dao.hasAuthority(701L, 21L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true)
+            && !dao.hasAuthority(701L, 20L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true)
+            && dao.authorizedMemberIds(701L, org.jfzr.data.dao.GuildDao.AUTH_KEY_RECRUIT, true)
+                .equals(java.util.Set.of(10L, 21L)),
+            "NORMAL granted RECRUIT while revoked MANAGER stays excluded");
+
+        inviteMember(handler, normal, "InviteDemo", "RecruitNorm", "InviteeTwo");
+        require(packetResult(drainFrames(normal), 14307) == 0L
+            && packetResult(drainFrames(invitee2), 14307) == 0L,
+            "granted NORMAL 5767 invite succeeds and forwards 14307");
+        answerInvite(handler, invitee2, "InviteDemo", 701L, "RecruitNorm", 21L, "InviteeTwo", 7L);
+        require(packetResult(drainFrames(invitee2), 2091) == 0L
+            && packetResult(drainFrames(normal), 2091) == 0L
+            && dao.current(32L) != null && dao.current(32L).oid() == 701L,
+            "invitee accepts granted NORMAL invite and joins guild");
+        drainFrames(master);
+        drainFrames(manager);
+        drainFrames(normal);
+
+        submitApplication(handler, applicant2, 701L, "InviteDemo", "Hello");
+        require(packetResult(drainFrames(applicant2), 59755) == 0L, "applicant2 submit succeeds");
+        var normPush = drainFrames(normal);
+        var masterPush = drainFrames(master);
+        require(packetResult(normPush, 48053) == 0L && applicantList(normPush).size() == 1
+            && packetResult(masterPush, 48053) == 0L && applicantList(masterPush).size() == 1
+            && drainFrames(manager).isEmpty(),
+            "apply notify pushes 48053 to MASTER and granted NORMAL, not revoked MANAGER");
+
+        requestApplicants(handler, normal, "InviteDemo");
+        var grantedNormApps = drainFrames(normal);
+        require(packetResult(grantedNormApps, 48053) == 0L && applicantList(grantedNormApps).size() == 1,
+            "granted NORMAL 41007 returns Result=0 and non-empty ApplicantList");
+
+        cancelApplication(handler, applicant2, "InviteDemo", 701L);
+        require(cancelResult(drainFrames(applicant2)) == 0L
+            && packetResult(drainFrames(master), 48053) == 0L
+            && packetResult(drainFrames(normal), 48053) == 0L
+            && drainFrames(manager).isEmpty(),
+            "cancel notify pushes 48053 to MASTER and granted NORMAL, not revoked MANAGER");
+
+        // MASTER remains allowed on invite under MASTER | NORMAL mask
+        inviteMember(handler, master, "InviteDemo", "Inviter", "InviteeOne");
+        require(packetResult(drainFrames(master), 14307) == 0L
+            && packetResult(drainFrames(invitee1), 14307) == 0L,
+            "MASTER remains allowed to invite under any RECRUIT mask");
+
+        System.out.println("PASS guild RECRUIT authority matrix: fallback, MANAGER revoke, NORMAL grant & stale invite cleanup");
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 2 && "--ordinary-governance".equals(args[0])) {
       governanceFixture(args[1]);
@@ -1046,6 +1266,7 @@ public final class ZenithGuildStageRegression {
     verifyConcurrentDisbandSnapshot();
     verifySoftDeletedNameShadowingDao();
     verifySoftDeletedNameShadowingReplyForwarding();
+    verifyRecruitAuthorityMatrix();
     System.out.println("PASS ZenithGuildStageRegression: absent, selecting, 200 ordered transitions");
   }
 }

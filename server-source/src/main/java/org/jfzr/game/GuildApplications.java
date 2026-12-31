@@ -8,7 +8,6 @@ import static org.jfzr.game.GuildSync.number;
 import static org.jfzr.game.GuildSync.text;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -247,11 +246,8 @@ final class GuildApplications {
       sendApplicants(clientSession, 1L, List.of());
       return;
     }
-    var reviewer = dao.members(guild.oid()).stream()
-        .filter(member -> member.character() == clientSession.characterId())
-        .findFirst().orElse(null);
-    if (reviewer == null
-        || !dao.hasAuthority(guild.oid(), reviewer.grade(), GuildDao.AUTH_KEY_RECRUIT)) {
+    if (!dao.hasAuthority(
+        guild.oid(), clientSession.characterId(), GuildDao.AUTH_KEY_RECRUIT, true)) {
       sendApplicants(clientSession, 1L, List.of());
       return;
     }
@@ -271,12 +267,8 @@ final class GuildApplications {
   }
 
   private void notifyApplicants(GuildDao.Guild inputGuild) {
-    var reviewers = new HashSet<Long>();
-    for (GuildDao.Member member : this.dao.members(inputGuild.oid())) {
-      if (this.dao.hasAuthority(inputGuild.oid(), member.grade(), GuildDao.AUTH_KEY_RECRUIT)) {
-        reviewers.add(member.character());
-      }
-    }
+    var reviewers =
+        this.dao.authorizedMemberIds(inputGuild.oid(), GuildDao.AUTH_KEY_RECRUIT, true);
     if (reviewers.isEmpty()) {
       return;
     }
