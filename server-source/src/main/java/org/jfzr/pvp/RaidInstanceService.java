@@ -410,10 +410,10 @@ public final class RaidInstanceService {
 
   public static void configureEntryRequirement(
       P12WaveStateDao dao, String regionId, int minLevel, long minOverPower) {
-    if (dao == null || regionId == null || regionId.isBlank()) {
+    String safeRegion = SoloRaidDirector.normalizeRegionId(regionId);
+    if (dao == null || safeRegion == null) {
       return;
     }
-    String safeRegion = regionId.trim();
     dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       RaidInstanceStore.upsertEntryRequirement(conn, safeRegion, minLevel, minOverPower);
@@ -2044,7 +2044,11 @@ public final class RaidInstanceService {
       putCreateRaidFailure(overrides, account, COND_INVALID_STATE, "Invalid raid request");
       return;
     }
-    SoloRaidDirector.RegionSpec spec = SoloRaidDirector.resolveRegionSpec(req.regionId());
+    SoloRaidDirector.RegionSpec spec = resolveCreateOpcodeRegionSpec(dao, req.regionId());
+    if (spec == null) {
+      putCreateRaidFailure(overrides, account, COND_INVALID_STATE, "Unknown raid region");
+      return;
+    }
     SoloRaidDirector.RegionMetadata xmlMeta = SoloRaidDirector.resolveRegionMetadata(spec.regionId());
     int maxPhases = !xmlMeta.stageIds().isEmpty() ? xmlMeta.maxPhases() : spec.maxPhases();
     int clearLimitSeconds = !xmlMeta.stageIds().isEmpty() ? xmlMeta.clearLimitSeconds() : spec.clearLimitSeconds();
@@ -2084,6 +2088,39 @@ public final class RaidInstanceService {
     overrides.put("AccountId", account);
     overrides.put("BlockReason", "");
     overrides.put("BlockExpiration", 0L);
+  }
+
+  private static SoloRaidDirector.RegionSpec resolveCreateOpcodeRegionSpec(
+      P12WaveStateDao dao, String rawRegionId) {
+    String trimmed = rawRegionId == null ? "" : rawRegionId.trim();
+    if (trimmed.isEmpty()) {
+      return SoloRaidDirector.resolveAuthoritativeRegionSpec(SoloRaidDirector.DEFAULT_REGION_ID);
+    }
+    SoloRaidDirector.RegionSpec authoritative =
+        SoloRaidDirector.resolveAuthoritativeRegionSpec(trimmed);
+    if (authoritative != null) {
+      return authoritative;
+    }
+    String configuredRegion = findConfiguredRuleRegionIdReadOnly(dao, trimmed);
+    if (configuredRegion == null) {
+      return null;
+    }
+    return SoloRaidDirector.resolveRegionSpec(configuredRegion);
+  }
+
+  private static String findConfiguredRuleRegionIdReadOnly(
+      P12WaveStateDao dao, String regionId) {
+    if (dao == null || regionId == null || regionId.isBlank()) {
+      return null;
+    }
+    if (dao.usesBatchEngine()) {
+      return dao.runRead(conn -> RaidInstanceStore.findConfiguredRuleRegionId(conn, regionId));
+    }
+    try (Connection conn = dao.database().open()) {
+      return RaidInstanceStore.findConfiguredRuleRegionId(conn, regionId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to inspect configured raid entry rule", failure);
+    }
   }
 
   private static void putCreateRaidFailure(

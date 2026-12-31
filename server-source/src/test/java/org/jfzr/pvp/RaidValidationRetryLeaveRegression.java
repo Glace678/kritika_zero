@@ -38,12 +38,13 @@ public final class RaidValidationRetryLeaveRegression {
       testRaidFailResetLeaveDisconnectAndRetry(dao);
       testUnifiedLastMemberLeaveSemantics(dao);
       testTerminalStateGuardsRetryCleanupAndDelayedStart(dao);
+      testCreateRaidRegionWhitelistNormalizationAndEntryCompat(dao);
     } finally {
       Files.deleteIfExists(dbWithProfile);
       Files.deleteIfExists(dbMinimal);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: RaidValidationRetryLeaveRegression (all 6 suites passed)");
+    System.out.println("PASS: RaidValidationRetryLeaveRegression (all 7 suites passed)");
   }
 
   private static void seedProfileTables(P12WaveStateDao dao) throws Exception {
@@ -636,6 +637,84 @@ public final class RaidValidationRetryLeaveRegression {
       check(rs.next(), "missing row for: " + sql);
       return rs.getString(1);
     }
+  }
+
+  private static void testCreateRaidRegionWhitelistNormalizationAndEntryCompat(P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character(id, level) VALUES(601,70),(602,60),(603,70),(604,70)");
+      st.execute("INSERT INTO rank_combat_power VALUES"
+          + "(601,'LockLead',1,70,'G',30000,1),"
+          + "(602,'Lvl60Lead',1,60,'G',30000,1),"
+          + "(603,'Lvl70Lead',1,70,'G',30000,1),"
+          + "(604,'CompatLead',1,70,'G',30000,1)");
+    }
+    verifyCreateRaidCaseVariantsAndUnknownRejection(dao);
+    verifyCreateRaidRgRd07EntryAndPhasePreservation(dao);
+    verifyCreateRaidEmptyBodyAndConfiguredRuleCompat(dao);
+  }
+
+  private static void verifyCreateRaidCaseVariantsAndUnknownRejection(P12WaveStateDao dao)
+      throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    int beforeCount = queryInt(dao, "SELECT count(*) FROM raid_instance");
+    // 用例 A：通关 RgRd01 写入周锁后，RgRd01 / rgrd01 / RGRD01 均命中周锁，RgRd01_2 被白名单拒绝
+    try (Connection conn = dao.database().open(); PreparedStatement ps = conn.prepareStatement(
+        "INSERT INTO raid_weekly_lockout(character_id,region_id,week_key,clear_count,"
+            + "last_raid_serial,cleared_at) VALUES(601,'RgRd01',?,1,1001,1)")) {
+      ps.setString(1, wk);
+      ps.executeUpdate();
+    }
+    for (String variant : new String[] {"RgRd01", "rgrd01", "RGRD01"}) {
+      assertRejectedEntry(sendCreateRaid(dao, 601, "LockRoom", variant),
+          RaidInstanceService.COND_MEMBER_LOCKED_OUT, "0x685A weekly lock variant " + variant);
+    }
+    assertRejectedEntry(sendCreateRaid(dao, 601, "FakeRoom", "RgRd01_2"),
+        RaidInstanceService.COND_INVALID_STATE, "0x685A unknown region RgRd01_2");
+    check(queryInt(dao, "SELECT count(*) FROM raid_instance") == beforeCount,
+        "rejected 0x685A variants/unknown region inserted no raid_instance rows");
+  }
+
+  private static void verifyCreateRaidRgRd07EntryAndPhasePreservation(P12WaveStateDao dao)
+      throws Exception {
+    // 用例 B：RgRd07 配置 min_level=70 后，60 级发送 rgrd07 被拦截，70 级落库 RgRd07 且 max_phases=5
+    RaidInstanceService.configureEntryRequirement(dao, "RgRd07", 70, 10000L);
+    assertRejectedEntry(sendCreateRaid(dao, 602, "Low70Room", "rgrd07"),
+        RaidInstanceService.COND_LEVEL_TOO_LOW, "60级角色 rgrd07 命中 RgRd07 70级准入");
+
+    Map<String, Object> ok70 = sendCreateRaid(dao, 603, "High70Room", "rgrd07");
+    check(Integer.valueOf(0).equals(ok70.get("Result")), "70级角色 rgrd07 建房成功");
+    int serial70 = ((Number) ok70.get("Serial")).intValue();
+    check(serial70 > 0, "RgRd07 有效团本序列号");
+    check("RgRd07".equals(queryStr(dao, "SELECT region_id FROM raid_instance WHERE raid_serial=" + serial70)),
+        "rgrd07 落库规范 region_id='RgRd07'");
+    check(queryInt(dao, "SELECT max_phases FROM raid_instance WHERE raid_serial=" + serial70) == 5,
+        "rgrd07 保持权威 max_phases=5 不降级");
+    RaidInstanceService.onDisconnect(dao, 603);
+  }
+
+  private static void verifyCreateRaidEmptyBodyAndConfiguredRuleCompat(P12WaveStateDao dao)
+      throws Exception {
+    // 用例 D：空体 OP_CREATE_RAID 默认 RgRd01；已配置规则 ABYSS_RAID 大小写兼容，未配置字符串被拒绝
+    Map<String, Object> emptyCreate = sendSimpleOp(dao, 604, RaidInstanceService.OP_CREATE_RAID);
+    check(Integer.valueOf(0).equals(emptyCreate.get("Result")), "空体 OP_CREATE_RAID 默认建房成功");
+    int emptySerial = ((Number) emptyCreate.get("Serial")).intValue();
+    check("RgRd01".equals(queryStr(dao, "SELECT region_id FROM raid_instance WHERE raid_serial=" + emptySerial)),
+        "空体 OP_CREATE_RAID 默认落库 RgRd01");
+    RaidInstanceService.onDisconnect(dao, 604);
+
+    RaidInstanceService.configureEntryRequirement(dao, "ABYSS_RAID", 60, 15000L);
+    assertRejectedEntry(sendCreateRaid(dao, 102, "LowAbyssLower", "abyss_raid"),
+        RaidInstanceService.COND_LEVEL_TOO_LOW, "abyss_raid 命中 ABYSS_RAID 准入规则");
+    Map<String, Object> lowerAbyssOk = sendCreateRaid(dao, 604, "OkAbyssLower", "abyss_raid");
+    check(Integer.valueOf(0).equals(lowerAbyssOk.get("Result")), "合格角色 abyss_raid 建房成功");
+    int abyssSerial = ((Number) lowerAbyssOk.get("Serial")).intValue();
+    check("ABYSS_RAID".equals(queryStr(dao, "SELECT region_id FROM raid_instance WHERE raid_serial=" + abyssSerial)),
+        "abyss_raid 规范落库为已配置的 ABYSS_RAID");
+    RaidInstanceService.onDisconnect(dao, 604);
+
+    assertRejectedEntry(sendCreateRaid(dao, 604, "Unregistered", "UNREGISTERED_RAID_99"),
+        RaidInstanceService.COND_INVALID_STATE, "未配置且非权威区域被拒绝");
   }
 
   private static void check(boolean ok, String msg) {
