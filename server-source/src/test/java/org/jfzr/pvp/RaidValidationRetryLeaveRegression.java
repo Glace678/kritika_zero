@@ -192,6 +192,9 @@ public final class RaidValidationRetryLeaveRegression {
       throws Exception {
     check(Integer.valueOf(0).equals(sendRegisterRequester(dao, 105, "ABYSS_RAID", 2).get("Result")),
         "qualified 105 registered via 0xE520");
+    // 全区招募登记不是指定队伍的入团申请；由角色先选择本团，再让团长审批。
+    check(Integer.valueOf(0).equals(sendJoinRaid(dao, 105, raidSerial).get("Result")),
+        "qualified 105 explicitly applied to this raid");
     check(Integer.valueOf(0).equals(sendAnswerJoin(dao, 101, 105L, 1).get("Result")),
         "qualified 105 approved via 0xFD46");
     check(Integer.valueOf(0).equals(sendInviteRequester(dao, 101, 106L).get("Result")),

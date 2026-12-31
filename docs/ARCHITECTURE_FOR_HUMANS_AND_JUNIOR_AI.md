@@ -41,3 +41,7 @@ SaleSchedule 统一按周几、时段和跨午夜边界判断是否开售。Rewa
 ### CP030：团队副本服务与消息读写
 
 RaidInstanceService 仍负责队伍筛选、成员、准备、阶段和每周结算。RaidPackets 只读写这条现役路径的请求与回包；公开 RaidWire 常量和字符串读取接口保留。要改结算请看服务，不要在消息编解码层写库。此轮核对了五类普通现有场景的九表结果，不等于全部三端口系统验收。
+
+### CP031：沿玩家动作定位团队副本实现
+
+RaidInstanceService 只保留公开协议、结果和值班路由。建团和开战看 RaidFormation，申请和审批看 RaidApplications，邀请看 RaidInvitations；伤害与进度看 RaidCombatProgress，周锁与奖励看 RaidLootSettlement。RaidDirectory 读取大厅，不为了空队伍列表建表。全局招募仅表示愿意入队，不等于向任意一支队伍提交申请。

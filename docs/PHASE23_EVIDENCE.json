@@ -1,444 +1,393 @@
 {
   "phase": 23,
-  "checkpoint": "CP030",
+  "checkpoint": "CP031",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2026-12-31T19:43:01.956986+00:00",
+  "utc": "2026-12-31T20:08:33.908020+00:00",
   "parents": {
-    "kritika_zero": "5cc059b2e7351c0746cce13bb3f72b954419a877",
-    "kritika123": "61479bd7a5521c9e3f21975199ff9d3c1b8a5d61"
+    "kritika_zero": "d0c13ce31a5c25b6ae7a5446a24217459cb26952",
+    "kritika123": "971206a7650d3be41bc0ddd948bae5d2f9780766"
   },
   "previous_index": {
-    "server_commit": "5cc059b2e7351c0746cce13bb3f72b954419a877",
+    "server_commit": "d0c13ce31a5c25b6ae7a5446a24217459cb26952",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "837666fbcf48e11e889fdc7a88432ab0b495af48a1769696e56989b8fb7bd0ab"
+    "sha256": "d806aeee32e08bc0b1c26fa3a3d1c4053817400a87ed41446ae070bdf353ff6b"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
     "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
-  "scope": "Owned Windows JAR, ordinary synthetic SQLite actors, normal authorized domain and user-visible audit CLI. Original game unrun. Current status is partial, not final acceptance.",
+  "scope": "Self-owned Windows release, synthetic ordinary legitimate SQLite accounts, normal first-party socket, ordinary XML audit. Never original game or whole-suite acceptance.",
   "current": {
-    "M04_M08_ordinary_raids": {
-      "combined_physical_lines_before": 3594,
-      "active_service_physical_lines": 2723,
-      "cohesive_new_packet_codec_physical_lines": 374,
-      "combined_net_physical_reduction": 497,
-      "unreachable_private_members": 18,
-      "unreachable_nonpublic_codec_methods": 5,
-      "unreferenced_internal_shapes_removed": 3,
-      "normal_codecs_moved": 27,
-      "no_behavior_loss_controls": "Source references, compiled CONSTANT_Methodref across root and nestmates, full JDK21 release build (1893 sources/5672 classes); two affected source files strict -Xlint:all -Werror; public descriptor hashes of five preexisting public types identical. Active packet dispatcher and role gates retained.",
-      "full_production_jar_sha256": "001cef9ebfee5100877bb6dd9bd307e5a05d62c6b9ac62cc9a7c8edd9033c959",
-      "three_paired_enterprise_scenarios": {
-        "scope": "Five ordinary existing test methods plus one seed replay; seven positive raid wire subgroups, no malformed-input subgroup. SQLite plus EmbeddedChannel only, not M16 or full M23.",
-        "row_counts_and_nine_ordered_table_projections_each_equal": {
-          "game_character": 21,
-          "character_inventory": 7,
-          "raid_instance": 8,
-          "raid_member": 12,
-          "raid_join_requester": 0,
-          "raid_join_invite": 0,
-          "raid_stage_state": 12,
-          "raid_weekly_lockout": 9,
-          "raid_loot_log": 9
-        },
-        "six_rcs": [
-          0,
-          0,
-          0,
-          0,
-          0,
-          0
-        ]
+    "M04_M08_M09_raid_domains": {
+      "physical_before": 2723,
+      "after": {
+        "RaidInstanceService": 440,
+        "RaidLootSettlement": 174,
+        "RaidSessionDelivery": 226,
+        "RaidMemberStatePackets": 258,
+        "RaidFormation": 166,
+        "RaidCombatProgress": 227,
+        "RaidMemberRecovery": 215,
+        "RaidNotifications": 122,
+        "RaidMemberVotes": 338,
+        "RaidDirectory": 201,
+        "RaidApplications": 331,
+        "RaidInvitations": 190,
+        "RaidLifecyclePackets": 214
       },
-      "full_java_tree_before": {
-        "main_files": 1892,
-        "main_sloc": 478798,
-        "test_files": 1432,
-        "test_sloc": 514006
+      "strict_compilation": "javac --release 21 -Xlint:all -Werror",
+      "public_types_unchanged": 14,
+      "old_public_or_package_entry_bridges": 24,
+      "private_to_package_for_confirmed_callers": 39,
+      "normal_release": {
+        "sources": 1905,
+        "classes": 5684,
+        "jar_sha256": "2ba2f203ce35f299ee4c6be5b47c6770b4b5850677c642dd7dbbdaeb20e90ede"
       },
-      "full_java_tree_after": {
+      "three_paired_SQLite_nine_table_projections_equal": true,
+      "seven_valid_wire_groups_embedded_not_sockets": [
+        "create own raid",
+        "filtered paged raid list",
+        "edit raid",
+        "request/list/approve/simple detail",
+        "toggle readiness",
+        "party assignment/member update",
+        "leader handoff"
+      ],
+      "whole_repo": {
         "main": {
-          "files": 1893,
-          "sloc": 478317,
-          "physical_lines": 539879,
-          "over_450_sloc": 140,
-          "ordered_count_list_sha256": "dd0f6353bb693e1cc737b35a9277132c9639d15c7daf25250b748f3ea70d3a7e"
+          "files": 1905,
+          "sloc": 478598,
+          "physical_lines": 540258,
+          "over_450_sloc": 139,
+          "ordered_count_list_sha256": "1bb8d9be435e9ce6e76aabc3b4ae76b8ba8f84f2ff4a745816427295ca5e164c"
         },
         "test": {
           "files": 1432,
-          "sloc": 514006,
-          "physical_lines": 577141,
+          "sloc": 514008,
+          "physical_lines": 577144,
           "over_450_sloc": 254,
-          "ordered_count_list_sha256": "7fe4c0b326ee7ad1479412b7fa1f0c765f45228dc5382960b2ac39378e6dcf5c"
+          "ordered_count_list_sha256": "f02b0ced0bc4c38eb1a9e8da661cb7d1de7bedb28e3e7c3790f1be9f7fa7e452"
         }
       },
-      "main_net_delta_this_batch": -481,
-      "threshold_main_sloc": 357265,
-      "threshold_test_sloc": 201320,
-      "max_test_files": 180,
-      "M04_M05_M08_pass": false
-    },
-    "unchanged_balance": "Kept incompatible Kirenos tables separate: DBList designates 10-level character-progression source; independent season payout amounts are not established by those rows. No changes to class/skill/reward values.",
-    "M17_read_only_audit": {
-      "scope": "Two processes, same 4653 real read-only XML files. Audit diagnostics are not durable W07 outcomes. No original XML changes.",
-      "prior_durable_W07_failing": {
-        "physically_verified": 4125,
-        "kept_plain_xml": 6,
-        "strict_rejects": 522
+      "main_sloc_delta_vs_CP030": 281,
+      "test_sloc_delta_vs_CP030": 2,
+      "main_giants_delta": -1,
+      "limits": {
+        "main_sloc_max": 357265,
+        "test_sloc_max": 201320,
+        "test_files_max": 180
       },
-      "M17_pass": false,
-      "decision": {
-        "scope": "Normal read-only full-corpus audit CLI, not durable compilation or NTFS loading; 2 workers; six observations in balanced order. Live development can overlap and this is not a CPU-isolated claim. Conservative selection from direct CP029 comparison, no claim about historical unbounded throughput.",
-        "gates": "All results and statuses equal, <=4 in-flight, >=10% lower same-host wall median and wins in at least two pairs. Memory is separately measured, not forced green.",
-        "selected": true,
-        "medians": {
-          "stock": {
-            "elapsed_s": 214.922,
-            "peak_process_group_rss_B": 878907392,
-            "peak_parent_rss_B": 31387648
-          },
-          "candidate": {
-            "elapsed_s": 187.273,
-            "peak_process_group_rss_B": 925052928,
-            "peak_parent_rss_B": 31330304
-          }
-        },
-        "raw_seconds_pairs": [
-          {
-            "stock": 220.801,
-            "candidate": 191.991
-          },
-          {
-            "stock": 214.922,
-            "candidate": 187.273
-          },
-          {
-            "stock": 214.604,
-            "candidate": 186.297
-          }
+      "M04_M05_M08_M09_global_pass": false
+    },
+    "legitimate_raid_application_fixture": {
+      "before": {
+        "profile_failures": 6,
+        "registered_readonly_passes": 6,
+        "global_listing_row": [
+          0,
+          105,
+          "ABYSS_RAID"
         ],
-        "wins": 3,
-        "median_elapsed_reduction_pct": 12.8647,
-        "canonical_report_sha256": "0ad314c5eb60ec69a741ed7792006f1f10ad367cf0e46284c4bdd43f1ea91d10",
-        "source_or_durable_W07_changed": false,
-        "M17_pass": false,
-        "final_source_sha256": "5cf140f84eba2065a271574341c10220730bbcf95d07027c97eeefd4fe96732b",
-        "final_regression_sha256": "23ba50cd3659a48489fdd507cacfc22a974456fe87b5d26e31d8f5354539764a",
-        "normal_production_controller": {
-          "actual_rc": 1,
-          "files": 258,
-          "totals": {
-            "verified": 234,
-            "plain_xml": 1,
-            "not_compiled": 1,
-            "needs_source_contract": 22
-          },
-          "physical_report_sha256": "ef4805060207db90f749bea9eff8e481423dde516d0b501ef2690f7e7f27d210",
-          "registered_order_and_empty_root_and_outputs_and_pending_cap_rc": 0
-        }
+        "target_party": 1
       },
-      "each_physical_audit_rc": 1,
-      "raw_totals": {
-        "verified": 4124,
-        "needs_source_contract": 491,
-        "plain_xml": 6,
-        "not_compiled": 32
-      }
-    },
-    "M21_owned_native_absolute_contract": {
-      "status": "Measured on requested Windows 11 machine for feature sources, not a performance speedup or physical loudspeaker test.",
-      "feature_ref": "61479bd7a5521c9e3f21975199ff9d3c1b8a5d61",
-      "unchanged_native_inputs_verified_to_worktree": 77,
-      "native_build_steps_passed": 9,
-      "two_independent_hosts_three_times_each": {
-        "cpp_process": 3,
-        "python_ctypes": 3,
-        "frames": 72,
-        "microsteps": 288,
-        "active_cpp_allocations": 0,
-        "positive_control": 1,
-        "equal_public_views": 72,
-        "world_object_alloc_imports": [
-          "U operator new(unsigned long long)"
-        ]
+      "fix": "Keep the original global listing and every assertion. Also call existing normal party-specific application action before requesting approval. Production requirements unchanged.",
+      "after": {
+        "entrypoints": 2,
+        "runs_per_entrypoint": 6,
+        "all_paired_SQLite_projections_match": true
       },
-      "three_paired_original_and_feature_owned_nonmusical_audio": {
-        "format": [
-          16,
-          48000,
-          48000,
-          2
-        ],
-        "six_wav_byte_identity_sha256": "6946d6969b9497d9c4982e4eb5432992fef53d444abf58927d8e2dd6886a98d8",
-        "distinct_channels": 16,
-        "max_channel_basis_error": 2.1051441279063e-07
-      },
-      "main_build_boundary": "Untouched frozen main original world/camera did not compile under same MinGW because sweep.hpp redeclares armA, armB, hasSpin. No invented before physics time or comparison. Main acoustics compiled and ran three times.",
-      "feature_registered_M21_numeric_contract": true
+      "scope": "Existing recruitment/invitation/ready, ordinary rating failure, leave/disconnect/retry and last-member profiles + independent registered read-only. Not full suite; local transport test is not TCP."
     },
-    "M19_owned_native_absolute_contract": {
-      "source_ref": "61479bd7a5521c9e3f21975199ff9d3c1b8a5d61",
-      "each_run": [
-        {
-          "frames": 288,
-          "labels_per_frame": 64,
-          "room_frames": [
-            144,
-            144
-          ],
-          "spikes_ge_15000ns": 3,
-          "collision_pairs": 0,
-          "outside_labels": 0,
-          "median_ns": 3400.0,
-          "p95_ns": 5600,
-          "max_ns": 40600,
-          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
-        },
-        {
-          "frames": 288,
-          "labels_per_frame": 64,
-          "room_frames": [
-            144,
-            144
-          ],
-          "spikes_ge_15000ns": 1,
-          "collision_pairs": 0,
-          "outside_labels": 0,
-          "median_ns": 3400.0,
-          "p95_ns": 5100,
-          "max_ns": 18100,
-          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
-        },
-        {
-          "frames": 288,
-          "labels_per_frame": 64,
-          "room_frames": [
-            144,
-            144
-          ],
-          "spikes_ge_15000ns": 0,
-          "collision_pairs": 0,
-          "outside_labels": 0,
-          "median_ns": 3500.0,
-          "p95_ns": 5400,
-          "max_ns": 12900,
-          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
-        }
-      ],
-      "threshold_ns": 15000,
-      "M19_pass": false,
-      "scope": "Three registered native two-room launches. Only one 0/288, other two nonzero. Frozen original main did not build the same camera, so no speedup claim. No original 3D game."
-    },
-    "M16_M23_single_role_component": {
-      "scenario": "Isolated first-party ordinary HTTP registration once, then login, select character and normal list-own-raids request over sockets. No access-control changes. Never counted as fifty accounts or all seven domains.",
-      "state_at_checkpoint": "normal selected role, one read-only raid-list request",
-      "finished_arms": 2,
-      "complete": false,
-      "normal_initial_game_account_and_role_counts": [
-        1,
-        1
-      ],
-      "first_party_first_stage_result": [
+    "M16_M23_TCP_CP029_against_CP030_final": {
+      "scope": "One ordinary self-owned QA registration via the existing first-party local launcher and normal admission; zero retries after refusal. Entire workload is normal portal/TCP login, character selection and read-only raid listing on private copies; no original game, no assigned high level, no new account per pair, no direct actor edits. Unmeasured actor credentials remain only in this process, not in evidence. Not M16, not all seven domains.",
+      "first_normal_stage": [
         true,
         "Ep01Stage01"
       ],
-      "actual_typed_replies": [
-        {
-          "pair": 1,
-          "side": "stock",
-          "bytes": 17,
-          "success_as_encoded": false,
-          "physical_sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a"
-        },
-        {
-          "pair": 1,
-          "side": "candidate",
-          "bytes": 17,
-          "success_as_encoded": false,
-          "physical_sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a"
-        }
+      "accounts_roles": [
+        1,
+        1
       ],
-      "empty_list_not_populated_raid_admission": "An empty fresh own DB can encode IsSuccess=false. A matching genuine typed response is not proof of a successful populated raid list.",
-      "M16_pass": false,
-      "M23_pass": false
+      "six_genuine_reply_hashes": [
+        "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
+        "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
+        "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
+        "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
+        "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
+        "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a"
+      ],
+      "success_field": false,
+      "database_had_no_raid_table": true,
+      "not_post_CP031_source": "Separate real CP031 socket station was queued after independent heavy audit; never substitute this CP029/030 result.",
+      "M16_M23_pass": false
+    },
+    "M19_rejected_dense_fusion": {
+      "stock_vs_private_spikes_summed": {
+        "stock": 2,
+        "candidate": 11
+      },
+      "p95_wins_out_of_three": 0,
+      "all_six_ordered_outputs_identical": true,
+      "collision_and_outside_zero": true,
+      "selected": false,
+      "threshold_ns": 15000,
+      "M19_pass": false
+    },
+    "M17_rejected_explicit_single_process": {
+      "initial_station": {
+        "stock": {
+          "elapsed_s": 4.7364,
+          "peak_group_rss": 64667648,
+          "peak_parent_rss": 22507520,
+          "sampled_max_children": 2
+        },
+        "candidate": {
+          "elapsed_s": 4.482,
+          "peak_group_rss": 42590208,
+          "peak_parent_rss": 31457280,
+          "sampled_max_children": 1
+        }
+      },
+      "initial_nonselection": "Both Windows processes have a console helper child. Previous selection also required zero total descendants and remains not selected.",
+      "fresh_worker_classified_three_pairs": {
+        "stock": {
+          "elapsed_s": 4.6312,
+          "peak_group_rss": 64958464,
+          "peak_parent_rss": 22749184,
+          "sampled_max_children": 2,
+          "observed_python_workers": 1
+        },
+        "candidate": {
+          "elapsed_s": 4.5239,
+          "peak_group_rss": 42315776,
+          "peak_parent_rss": 31178752,
+          "sampled_max_children": 1,
+          "observed_python_workers": 0
+        }
+      },
+      "report_sha256": "ef4805060207db90f749bea9eff8e481423dde516d0b501ef2690f7e7f27d210",
+      "prespecified_5pct_wall_improvement_missed": true,
+      "selected": false,
+      "M17_whole_gate": false
+    },
+    "M17_partial_SBF4_independent_report_publication": {
+      "genuine_sources": {
+        "persisted_verified": 7,
+        "original_plain_registry": 1
+      },
+      "normal_named_report_sha256": "76ed8447022791b65d83ddd129ac655f2f3971479860c19146450bc7458986bb",
+      "normal_report_identical_in_all_six_and_three_deployed_runs": true,
+      "operational_fault": "Simulated short disk write after physically writing a real prefix: both commands fail, but stock leaves 9 actual Windows bytes (8 text characters with CRLF) at final path, candidate leaves no public path. Both keep a pre-existing output unchanged. Stock also fails the added disk-flush regression; candidate passes. Local private fixture, not an actually full volume.",
+      "implementation": "Existing verifier now uses the already shared flush + publish-if-absent metadata receipt route; stdout and JSON data unchanged. No change to XML acceptance.",
+      "M17_whole_pass": false
+    },
+    "M17_partial_bounded_input_weight_audit": {
+      "genuine_input_files_per_completed_arm": 4653,
+      "completed_arms_at_seal": 6,
+      "experiment_complete": true,
+      "selection_rule_before_all_arms_finished": {
+        "utc_recorded": "2026-12-31T19:56:35.781692+00:00",
+        "existing_emitted_arms": 2,
+        "cut_before": "End of the six-arm corpus; not pretended pre-study registration. First accepted final qualification needs observed identical per-path reports, >=5% lower median group working set, at least 2 of 3 RSS wins and median time no worse than 2%; if met here require a separately registered repeat before adoption. Group figures include Windows RSS, not guaranteed by file byte weights.",
+        "memory_ratio_upper": 0.95,
+        "wall_ratio_upper": 1.02,
+        "minimum_paired_memory_wins": 2,
+        "no_deployment_from_incomplete_or_unreplicated_trial": true
+      },
+      "not_deployed": true,
+      "does_not_bound_OS_working_set": "64 MiB limits source metadata weights, not decoded objects or Windows RSS.",
+      "medians": {
+        "stock": {
+          "elapsed_s": 187.026,
+          "peak_process_group_rss_B": 940748800,
+          "peak_parent_rss_B": 31322112
+        },
+        "candidate": {
+          "elapsed_s": 226.343,
+          "peak_process_group_rss_B": 910323712,
+          "peak_parent_rss_B": 31412224
+        }
+      },
+      "memory_wins": 3,
+      "too_early_for_adoption_even_if_qualified": true,
+      "qualification": false
+    },
+    "post_decomposition_actual_socket_station": {
+      "step": "waiting for independent full-corpus comparison to finish",
+      "physical_responses_at_seal": 0,
+      "complete": false,
+      "only_one_normal_registration_no_retry": true,
+      "M16_M23_not_claimed": true
     }
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
   "receipts": {
-    "cp030-owned-rank/conservative.json": {
-      "bytes": 3904,
-      "sha256": "a5f45ab096042f1540806dd0796fe4269f0c48d64d6fd12bac9f63e14280bd43"
+    "cp031-raid-facade/source-partitions.json": {
+      "bytes": 6589,
+      "sha256": "f0b0ec589d4f23898fbba354b1e2c3bf8ff86308f75316e4d34266ddf0664aa3"
     },
-    "cp030-owned-rank/scan.py": {
-      "bytes": 3000,
-      "sha256": "0975e5688a714fb865ba1ceaaed96b6b1b6e8a4ced29062ca8ec9e51c0af4337"
+    "cp031-raid-facade/module-guide.json": {
+      "bytes": 4844,
+      "sha256": "b68887112128a73f59d512b72e2e671b230295cc73042587d0d3a452d5d1db5b"
     },
-    "cp030-owned-rank/Layout.java": {
-      "bytes": 1283,
-      "sha256": "d89000d2942c48000c56dd2339aac47257644347d06443b257055f4d0691f7ec"
+    "cp031-raid-facade/adoption-in-progress.json": {
+      "bytes": 1675,
+      "sha256": "1298aa1539f336f8210fb39b32b907d24e359f3949a5707d6a1806b99b9e3aba"
     },
-    "cp030-owned-rank/layout.txt": {
-      "bytes": 3724,
-      "sha256": "30103cd319c07245835bba22c0464d5c72a68e4010ed67a27ae228def94d3442"
+    "cp031-raid-facade/all-public-api.json": {
+      "bytes": 3743,
+      "sha256": "fa4894c58dc1badafa5b02b19e66684a038359bbeb052034c988ee396ea0f649"
     },
-    "cp030-owned-rank/removed-final.json": {
-      "bytes": 4054,
-      "sha256": "ee0491be2d6bd0999158ceeed0e2bd0012507b7e0e46b00d09f2bd1fab2c9cc0"
+    "cp031-raid-facade/ordinary-reflection-index.json": {
+      "bytes": 172,
+      "sha256": "42c869e05d8bbbd92db6f9c905d7bbe9a9b2f4ad0d70000ec3c9911913195956"
     },
-    "cp030-owned-rank/codec-extraction.json": {
-      "bytes": 1798,
-      "sha256": "7db7d1acddb5d12974070e830b4b3e91d9601b35fc0f5c78df525884c8a0afbe"
+    "cp031-raid-facade/preflight.json": {
+      "bytes": 2752,
+      "sha256": "8955f3f1b560b7b9f338113f3df1cc8a1a0a8e143506e02be8deea9a9518965e"
     },
-    "cp030-owned-rank/public-api/comparison.json": {
-      "bytes": 1296,
-      "sha256": "217365dccc162ca4af29bd7c0f27ea39d1107738c344279c4611a7c657f15b43"
-    },
-    "cp030-owned-rank/public-api/strict-affected.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp030-owned-rank/normal-operations/pairs.json": {
+    "cp031-raid-facade/normal-final/pairs.json": {
       "bytes": 10451,
-      "sha256": "8c00af77b3e37d84a6c119f2df1cd84d0cb1f5a843e58ee5b9851df71264dbdd"
+      "sha256": "92472aae245654069b714244f53e9c2abd0a0edeb7149aad4c047a5cb8da06de"
     },
-    "cp030-owned-rank/normal-operations/selection.json": {
+    "cp031-raid-facade/normal-final/selection.json": {
       "bytes": 712,
       "sha256": "cad7a8b856759bfa4abee59c5b1152faa3e836423374bfdccd27bd9d126922ac"
     },
-    "cp030-owned-rank/normal-operations/run.py": {
-      "bytes": 3594,
-      "sha256": "4e4d6ff99e13454e7e11cfc26696163f37fb4d812dd11cd778a11f3a30b63849"
+    "cp031-raid-facade/normal-final/run.py": {
+      "bytes": 3590,
+      "sha256": "da9129d74c10f70d3373767e5b5edf2dde16cc3e8c1249211a31fd027f0a7f14"
     },
-    "cp030-owned-rank/normal-operations/RaidOrdinary.java": {
-      "bytes": 952,
-      "sha256": "92f62943c945e5c034595f8fa2b223385980c6a7d45cb79e99a254df79913a42"
+    "cp031-raid-facade/MemberDeps.java": {
+      "bytes": 3696,
+      "sha256": "ffe8f193c4e1ee32106311423ebd48d2990d06c5d35b3e9491a80d6a6190641b"
     },
-    "cp030-ship-live-codec/build.log": {
-      "bytes": 113,
-      "sha256": "5cdfa7783ad055617031f3865d85e528f02f5142f07595be0ab9d5baf2ee420d"
+    "cp031-raid-facade/members.tsv": {
+      "bytes": 13015,
+      "sha256": "31dc336b31b3a7e68f11a16fdc9485b1aead971fdefd2e5274fa3d617a3bfd13"
     },
-    "cp030-owned-sloc/run.py": {
-      "bytes": 1480,
-      "sha256": "39135a5138f51b0c7e5c5b3856934c7622051b7c944cab1f28d8c7c04ec1b73c"
+    "cp031-raid-facade/uses.tsv": {
+      "bytes": 42362,
+      "sha256": "37766255859df46f08d6d2b3c4e93642a9c06d9bef8399b0e359196ae7956cac"
     },
-    "cp030-owned-sloc/current.json": {
+    "cp031-raid-facade/signature.tsv": {
+      "bytes": 8554,
+      "sha256": "d3e6e28da1858e8ec26cc37e7b187e871cac71f5ad7246586e4d68742fabead5"
+    },
+    "cp031-raid-facade/domains.py": {
+      "bytes": 5539,
+      "sha256": "f1ce6b59673536fd84257122f6d355438f67f6f494fa71953d785619b1a45a06"
+    },
+    "cp031-ship-raid-domains/build.log": {
+      "bytes": 115,
+      "sha256": "593fb608a278bfae34a679a7c3379576a90e17a286a85c383bce2c59cb3c2a30"
+    },
+    "cp031-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "0440041c26f392878c784a60471e8d6bafd84c7cd25e56d5d27ab9db0297b50e"
+      "sha256": "5e8d9ca77928d6b2cea3bbbfbca65cdfe2d7dc98845be0b3a78e7b32a5cff2fe"
     },
-    "cp029-owned-sloc/after-immutable.json": {
+    "cp030-owned-sloc/after-immutable.json": {
       "bytes": 767,
-      "sha256": "58687f2f7bb90368f481b72346b3a5c1c584e742ee06df63f5995e462b90c0c3"
+      "sha256": "2ae1e07c51d3a6ca4bfc4202f16be25c081ba834c28183608c986e145e008bb3"
     },
-    "cp030-kirenos-contracts/discovery.json": {
-      "bytes": 4565,
-      "sha256": "a7c1d68927c3cac29c4f1ca31fbfdc2097b9b6c3bd0a18461b710e62fde30553"
+    "cp031-raid-lifecycle-replays/results.json": {
+      "bytes": 4592,
+      "sha256": "ab99fae8ebcc15f4bd36088e5942eaddc8617edf30bf28a724b4e2f08fb9b938"
     },
-    "cp030-audit-throughput/decide.py": {
-      "bytes": 4165,
-      "sha256": "d53147295658a238c005575a37b19f5314268e689a43c9170fb30a0dd81010e3"
+    "cp031-raid-lifecycle-corrected/results.json": {
+      "bytes": 11616,
+      "sha256": "8aefa89bcf3f762da45926675413fd8ae8df3b53cf1899c5a6aa1d3efa85dcaa"
     },
-    "cp030-audit-throughput/full/full.py": {
-      "bytes": 3201,
-      "sha256": "5fdb48ddd7b06747787c593cfcfb6511e917d8c1805b89f32aed017d83727382"
+    "cp031-raid-lifecycle-corrected/contract-evidence.json": {
+      "bytes": 849,
+      "sha256": "bf7ebb335a82168dfd561e2c7e93347b30958c9e63359b5f4c4a208a678a4da7"
     },
-    "cp030-audit-throughput/full/full.json": {
-      "bytes": 3896,
-      "sha256": "9af1d0aacfcd891ab053f298ce315f812f540041140aca78f4ede17cfb1cd8b4"
+    "cp031-raid-lifecycle-corrected/run.py": {
+      "bytes": 3493,
+      "sha256": "0c01679edfcb6eb6bf9a7d6451c33305c1d9b02cf293c6a91a56008f93d74a52"
     },
-    "cp030-audit-throughput/full/stock-registered.log": {
-      "bytes": 161,
-      "sha256": "c9d989d081e98ce7a15a96c27e442533736639cd82605dc09c2480b3a4e6486f"
+    "cp030-owned-raid-tcp/normal-tcp.json": {
+      "bytes": 3069,
+      "sha256": "3bf6ade379c08ac48e6d751f49f385b0321031f191738e031baa01d3f2934737"
     },
-    "cp030-audit-throughput/full/candidate-registered.log": {
-      "bytes": 161,
-      "sha256": "c9d989d081e98ce7a15a96c27e442533736639cd82605dc09c2480b3a4e6486f"
+    "cp031-owned-raid-tcp-final/frozen-at-CP031.json": {
+      "bytes": 636,
+      "sha256": "080af2fa01969ffd4070779bbeb4defeabc3488e79965e0ad57937d17845434e"
     },
-    "cp030-audit-throughput/registered-final.log": {
-      "bytes": 161,
-      "sha256": "c9d989d081e98ce7a15a96c27e442533736639cd82605dc09c2480b3a4e6486f"
+    "cp031-owned-raid-tcp-final/run.py": {
+      "bytes": 5081,
+      "sha256": "a6dfaecdfc5af5e44e959eceb15398a4a82c8e67faee1ec8e3106d8f7b4e58af"
     },
-    "cp030-audit-throughput/normal-user-final.json": {
-      "bytes": 134466,
-      "sha256": "ef4805060207db90f749bea9eff8e481423dde516d0b501ef2690f7e7f27d210"
+    "cp031-audit-single/result.json": {
+      "bytes": 3623,
+      "sha256": "075ac79bd2f1ad417f3dba4d8b110172fd70da2414b892c40f3b120b9dff20a3"
     },
-    "cp030-audit-throughput/normal-user-final.log": {
-      "bytes": 260,
-      "sha256": "f730c4d190c2db1c607317dbfcbb65382bcfaea24fe1f96571bd9ecc4c0e9040"
+    "cp031-audit-single/child-roles.json": {
+      "bytes": 892,
+      "sha256": "0045742d8cc600bbbb719683eb72870b8938268826a81e5265cc5049abaf4601"
     },
-    "cp030-audit-throughput/decision.json": {
-      "bytes": 1845,
-      "sha256": "4ca998eb7df9e44009f1f9ea9863a36687246fb98f0f1adca6802ddeb449db3e"
+    "cp031-audit-single-role/result.json": {
+      "bytes": 4097,
+      "sha256": "2edc970c2eb470dc88b294628107e02cdeab20e024a81ee83bec5986a4b41c48"
     },
-    "cp031-native-extra/export.py": {
-      "bytes": 1948,
-      "sha256": "2da09736dcc45a590d33097c062af530841aa812054bc10d43f26a5262b3852c"
+    "cp031-audit-single-role/run.py": {
+      "bytes": 3226,
+      "sha256": "5097a2bae5640a94780b1cec51b4445165f0f0e3a44dbb338b654a0520a2b577"
     },
-    "cp031-native-extra/inputs.json": {
-      "bytes": 18172,
-      "sha256": "9dc4d75b31e91df74afb5d2ee0eac0a75dbb755be532fddb6b8210584d810837"
+    "cp031-audit-memory/full/frozen-at-CP031.json": {
+      "bytes": 4036,
+      "sha256": "0454dd9d1aba21b99567276fddc5fc045c41667e2c57e3a1471c9e4969b48bb2"
     },
-    "cp031-native-extra/run.py": {
-      "bytes": 4703,
-      "sha256": "ac3eb18a31f11dc8db8b79bd84ea45a28c10c2d0bd5bfa2a1c3d8560b847f3b5"
+    "cp031-audit-memory/full/full.py": {
+      "bytes": 3780,
+      "sha256": "22ebaecd5e93af90cf50d9b5d9ced7640ff03c9057c47e6e382a3a507d874c2f"
     },
-    "cp031-native-extra/native-pairs.json": {
-      "bytes": 8640,
-      "sha256": "1736be165cd6a3c8bcc577ceb9bd4abb5e5aa6a6fe3489bf45872ac657158d62"
+    "cp031-audit-memory/selection-contract.json": {
+      "bytes": 648,
+      "sha256": "7848524e6b4a95a3f58beee41632183cb5f961bdf364e744e02195dea746ec5f"
     },
-    "cp031-native-extra/ctypes-verification.json": {
-      "bytes": 5765,
-      "sha256": "83729db076302c4d755942c61e098064e981376218088eab0a12de7ae163c766"
+    "cp031-g19-dense/run.py": {
+      "bytes": 2858,
+      "sha256": "3a0a0c641add482bd746d020949663bf3d699b5f24559f887a2563383f5113f1"
     },
-    "cp031-native-extra/feature-build/native-build.json": {
-      "bytes": 2012,
-      "sha256": "636f3cf30a1585c96781ce10c820f0fc4ef8cbf290a5c50354e2de0db9f62711"
+    "cp031-g19-dense/plan.json": {
+      "bytes": 769,
+      "sha256": "d54a25d809563244cb5108d1d87627f77ca2851764a37222bfe91dc555ed778e"
     },
-    "cp031-native-extra/frozen-main-build/native-build.json": {
-      "bytes": 6841,
-      "sha256": "76c31754e252d4e51fadc50d978cd4c84c7307c9e06ac8c8d35dc0630355afcd"
+    "cp031-g19-dense/decision.json": {
+      "bytes": 4069,
+      "sha256": "0a0f2992ac2ee158926bfedf63814d1d67b6ca4a7df08e80d682414183049333"
     },
-    "cp031-native-extra/frozen-main-build/world-object.log": {
-      "bytes": 1597,
-      "sha256": "b8df84323974d3518224a659f8f66b3cba864192ca5dff5949043e4c92d832e1"
+    "cp031-proof-publication/run.py": {
+      "bytes": 3920,
+      "sha256": "c0a63b98159eedc5dd059c23134a10390c06c2bd16669c804ff50edc340f0c64"
     },
-    "cp031-native-extra/frozen-main-build/camera.log": {
-      "bytes": 1539,
-      "sha256": "7de65ad15fac89d3fd71fe17dfee186d8c930b2227f5c9d08b0cc76b96b6e1b0"
+    "cp031-proof-publication/source-plan.json": {
+      "bytes": 565,
+      "sha256": "47cd8ffd6e54c48f1a8c39b645a5c1120f1b6c9d0d72eed6acd2718048ebcec9"
     },
-    "cp031-native-extra/1-feature-gallery.log": {
-      "bytes": 735993,
-      "sha256": "ed5510c83839a364a9b03de55ef7f0a348c3e34e17ebd58edb89064fa5889d53"
+    "cp031-proof-publication/input-identities.json": {
+      "bytes": 1426,
+      "sha256": "61eb24bf1130cf60173ab8a5e45b365b6c1005580a6e1a69da62468e4137f7c8"
     },
-    "cp031-native-extra/2-feature-gallery.log": {
-      "bytes": 735993,
-      "sha256": "ff1be265ca902d98615479f40ad1e9fc9817c08b930cb9fa140bb7851dad7415"
+    "cp031-proof-publication/paired.json": {
+      "bytes": 3228,
+      "sha256": "8b96cb2a66434d02f23458c349bdf76f7428e69ad9e5d90f256e6a3ae59b5c45"
     },
-    "cp031-native-extra/3-feature-gallery.log": {
-      "bytes": 735993,
-      "sha256": "345dafe2d6ff6a41a1db027df3eeb1a430be572257a3eb9dc1c2d5897344e46e"
+    "cp031-proof-publication/full-compile.log": {
+      "bytes": 103,
+      "sha256": "dd12f1955201df81ccd4922b33a02a23439cac7e739316834d9df29788db86d0"
     },
-    "cp031-native-extra/feature-world-ctypes-1.log": {
-      "bytes": 682,
-      "sha256": "766a8d65d1ed01c2cdb4dab228326e18ab5e1a5f8fd2f4d02f957b8b9bcab18e"
+    "cp031-proof-publication/deployed/active.json": {
+      "bytes": 616,
+      "sha256": "58f931bb358248108b784fba8d2218168708672d656a891bfef30bdcfc445f12"
     },
-    "cp031-native-extra/feature-world-ctypes-2.log": {
-      "bytes": 682,
-      "sha256": "766a8d65d1ed01c2cdb4dab228326e18ab5e1a5f8fd2f4d02f957b8b9bcab18e"
-    },
-    "cp031-native-extra/feature-world-ctypes-3.log": {
-      "bytes": 682,
-      "sha256": "766a8d65d1ed01c2cdb4dab228326e18ab5e1a5f8fd2f4d02f957b8b9bcab18e"
-    },
-    "cp030-owned-raid-tcp/frozen-at-CP030.json": {
-      "bytes": 1409,
-      "sha256": "48996e789c5132457bf5c9bd9e465a1dded1515a5793022c9c7d6dfe94b7ee19"
-    },
-    "cp030-owned-raid-tcp/run.py": {
-      "bytes": 5044,
-      "sha256": "abaadd72cfd13b2163408735d29f4e38b1d556f85abc5702b9845bdd20d4e495"
+    "cp031-proof-publication/deployed/registered.log": {
+      "bytes": 236,
+      "sha256": "31678c6b924b66129dff5adc6639ad78ce9255ab9ec8bd522ecddb64ccec4e79"
     }
   }
 }
