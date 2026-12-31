@@ -751,6 +751,22 @@ public final class PartyDungeonSync {
     return snap;
   }
 
+  private static boolean isActiveInDungeonLocked(MutableRun run, int charId) {
+    return run.memberOrder.contains(charId)
+        && run.inDungeonCharIds.contains(charId)
+        && !run.disconnectedMembers.containsKey(charId);
+  }
+
+  private static List<Integer> activeDungeonMembersLocked(MutableRun run) {
+    List<Integer> active = new ArrayList<>(run.memberOrder.size());
+    for (int charId : run.memberOrder) {
+      if (isActiveInDungeonLocked(run, charId)) {
+        active.add(charId);
+      }
+    }
+    return active;
+  }
+
   public MonsterHpSnapshot applyMonsterDamage(
       int partySerial, int monsterSerial, long rawDamage, int attackerCharId) {
     if (rawDamage <= 0) {
@@ -760,7 +776,7 @@ public final class PartyDungeonSync {
     MonsterHpSnapshot updated;
     synchronized (this) {
       MutableRun run = runs.get(partySerial);
-      if (run == null || run.completed || !run.memberOrder.contains(attackerCharId)) {
+      if (run == null || run.completed || !isActiveInDungeonLocked(run, attackerCharId)) {
         return null;
       }
       MonsterHpSnapshot prev = run.monsters.get(monsterSerial);
@@ -814,14 +830,18 @@ public final class PartyDungeonSync {
       if (run == null
           || run.completed
           || run.memberOrder.isEmpty()
-          || !run.memberOrder.contains(killerCharId)) {
+          || !isActiveInDungeonLocked(run, killerCharId)) {
         return null;
       }
       DropAssignment existing = run.drops.get(dropId);
       if (existing != null) {
         return existing;
       }
-      int owner = resolveDropOwner(run, killerCharId);
+      List<Integer> activeMembers = activeDungeonMembersLocked(run);
+      if (activeMembers.isEmpty()) {
+        return null;
+      }
+      int owner = resolveDropOwner(run, killerCharId, activeMembers);
       boolean ffa = run.lootRule == LootRule.FREE_FOR_ALL;
       assignment = new DropAssignment(dropId, itemId, quantity, owner, run.lootRule, ffa);
       run.drops.put(dropId, assignment);
@@ -835,24 +855,20 @@ public final class PartyDungeonSync {
     return assignment;
   }
 
-  private int resolveDropOwner(MutableRun run, int killerCharId) {
-    List<Integer> onlineMembers = new ArrayList<>(run.memberOrder.size());
-    for (int charId : run.memberOrder) {
-      if (!run.disconnectedMembers.containsKey(charId)) {
-        onlineMembers.add(charId);
-      }
+  private int resolveDropOwner(MutableRun run, int killerCharId, List<Integer> activeMembers) {
+    if (activeMembers.isEmpty()) {
+      return 0;
     }
-    List<Integer> candidates = onlineMembers.isEmpty() ? run.memberOrder : onlineMembers;
     return switch (run.lootRule) {
-      case FREE_FOR_ALL -> candidates.contains(killerCharId) ? killerCharId : candidates.get(0);
+      case FREE_FOR_ALL -> 0;
       case LEADER_MASTER ->
-          candidates.contains(run.leaderCharId) ? run.leaderCharId : candidates.get(0);
+          isActiveInDungeonLocked(run, run.leaderCharId) ? run.leaderCharId : killerCharId;
       case ROUND_ROBIN -> {
-        int idx = Math.floorMod(run.roundRobinCursor, candidates.size());
-        run.roundRobinCursor = (idx + 1) % candidates.size();
-        yield candidates.get(idx);
+        int idx = Math.floorMod(run.roundRobinCursor, activeMembers.size());
+        run.roundRobinCursor = (idx + 1) % activeMembers.size();
+        yield activeMembers.get(idx);
       }
-      case RANDOM -> candidates.get(random.nextInt(candidates.size()));
+      case RANDOM -> activeMembers.get(random.nextInt(activeMembers.size()));
     };
   }
 
