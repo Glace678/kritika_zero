@@ -226,13 +226,19 @@ final class HomesteadInventoryBridge {
   static void grantItem(
       Connection connection, long owner, String itemId, String tabCode, String grade, int count)
       throws Exception {
+    grantItem(connection, owner, itemId, tabCode, grade, count, false);
+  }
+
+  static void grantItem(
+      Connection connection, long owner, String itemId, String tabCode, String grade, int count,
+      boolean inventoryRequired) throws Exception {
     Phase9Endgame.require(owner > 0 && itemId != null && !itemId.isBlank() && count > 0);
-    if (!hasTable(connection, "character_inventory")) {
-      // Minimal test schemas (e.g. Phase18PlantDisplayProof) omit character_inventory;
-      // p9_goods remains the authoritative ledger in those environments.
+    Set<String> cols = inventoryColumns(connection);
+    if (cols.isEmpty()) {
+      if (inventoryRequired) throw new SQLException("Ordinary homestead inventory is unavailable");
+      // A standalone ledger can deliberately omit character_inventory.
       return;
     }
-    Set<String> cols = inventoryColumns(connection);
     if (!cols.contains("character_id") || !cols.contains("item_id")) {
       throw new IllegalStateException(
           "character_inventory missing required columns: character_id, item_id");

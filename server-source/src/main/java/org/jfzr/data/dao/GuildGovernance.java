@@ -46,53 +46,31 @@ final class GuildGovernance {
     });
   }
 
-  private static boolean canEditMemo(
-      long editId, long targetId, String targetGrade, boolean isMaster, boolean isOfficer) {
-    if (targetId == editId) {
-      return true;
-    }
-    if (!isOfficer || "MASTER".equals(targetGrade)) {
-      return false;
-    }
-    return isMaster || !"MANAGER".equals(targetGrade);
-  }
-  static GuildDao.Change leave(GuildDao owner, long leaveId, String leaveKey) {
-    return owner.transaction(
-        connection -> {
-          GuildDao.Guild currentGuild = GuildDirectory.current(connection, leaveId);
-          if (currentGuild == null || !currentGuild.id().equals(leaveKey)) {
-            return new GuildDao.Change(2, currentGuild, leaveId, false);
-          } else if (currentGuild.novice()) {
-            if (!owner.db.solo().enabled()) {
-              return new GuildDao.Change(4, currentGuild, leaveId, false);
-            }
-
-            // Explicit solo withdrawal from the automatic novice guild; prevents rejoining on the
-            // next login.
-            GuildMembership.remove(connection, leaveId);
-            try (var insertCharacterNoviceGuild =
-                connection.prepareStatement(
-                    "INSERT INTO character_novice_guild VALUES(?,'LEAVED',?) ON CONFLICT(character_id) DO UPDATE SET state='LEAVED',updated_at=excluded.updated_at")) {
-              insertCharacterNoviceGuild.setLong(1, leaveId);
-              insertCharacterNoviceGuild.setLong(2, GuildMembership.now());
-              insertCharacterNoviceGuild.executeUpdate();
-            }
-            GuildMembership.clearPending(connection, leaveId);
-            return new GuildDao.Change(0, currentGuild, leaveId, true);
-          } else {
-            currentGuild = prepareOrdinary(connection, currentGuild);
-            if (currentGuild == null) {
-              return new GuildDao.Change(2, null, leaveId, false);
-            }
-            if (currentGuild.master() == leaveId) {
-              return new GuildDao.Change(3, currentGuild, leaveId, false);
-            }
-            GuildMembership.remove(connection, leaveId);
-            GuildMembership.clearPending(connection, leaveId);
-            GuildInvitations.revokeByInviter(connection, currentGuild.oid(), leaveId);
-            return new GuildDao.Change(0, currentGuild, leaveId, true);
-          }
-        });
+  static GuildDao.Change leave(GuildDao owner, long role, String guildKey) {
+    return owner.transaction(connection -> {
+      GuildDao.Guild guild = GuildDirectory.current(connection, role);
+      if (guild == null || !guild.id().equals(guildKey)) {
+        return new GuildDao.Change(2, guild, role, false);
+      }
+      if (guild.novice() && !owner.db.solo().enabled()) {
+        return new GuildDao.Change(4, guild, role, false);
+      }
+      if (!guild.novice()) {
+        guild = prepareOrdinary(connection, guild);
+        if (guild == null) return new GuildDao.Change(2, null, role, false);
+      }
+      if (!guild.novice() && guild.master() == role) {
+        return new GuildDao.Change(3, guild, role, false);
+      }
+      GuildMembership.remove(connection, role);
+      if (guild.novice()) {
+        // Explicit solo withdrawal prevents the next login from enrolling the same member.
+        GuildMembership.markLeft(connection, role, true);
+      }
+      GuildMembership.clearPending(connection, role);
+      if (!guild.novice()) GuildInvitations.revokeByInviter(connection, guild.oid(), role);
+      return new GuildDao.Change(0, guild, role, true);
+    });
   }
 
   static GuildDao.Dissolution breakup(GuildDao owner, long role, String guildKey) {
@@ -135,7 +113,7 @@ final class GuildGovernance {
     return List.copyOf(members);
   }
 
-  private static GuildDao.Guild prepareOrdinary(Connection connection, GuildDao.Guild guild)
+  static GuildDao.Guild prepareOrdinary(Connection connection, GuildDao.Guild guild)
       throws Exception {
     GuildMembership.pruneOrphanRows(connection, guild.oid());
     return healMasterIfMissing(connection, guild);
@@ -212,59 +190,6 @@ final class GuildGovernance {
         return rows.next();
       }
     }
-  }
-
-  static GuildDao.Change kick(GuildDao owner, long kickId, String kickKey, String inputKickKey) {
-    return owner.transaction(
-        connection -> {
-          GuildDao.Guild currentGuild = GuildDirectory.current(connection, kickId);
-          if (!(currentGuild != null && currentGuild.id().equals(kickKey))) {
-            return new GuildDao.Change(1, currentGuild, 0L, false);
-          }
-
-          if (!currentGuild.novice()) {
-            currentGuild = prepareOrdinary(connection, currentGuild);
-            if (currentGuild == null) {
-              return new GuildDao.Change(1, null, 0L, false);
-            }
-          }
-          String actorGrade = GuildMembership.grade(connection, kickId, currentGuild.oid());
-          if (!currentGuild.novice()
-              && hasAuthority(connection, currentGuild.oid(), actorGrade, "KICK", true)) {
-            long identifier = 0L;
-            String currentKey = "";
-
-            try (PreparedStatement findGuildMember =
-                connection.prepareStatement(
-                    "SELECT m.character_id,m.grade FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=? AND "
-                        + GuildDao.alivePredicate(connection, "ch")
-                        + " ORDER BY ch.id DESC LIMIT 1")) {
-              findGuildMember.setLong(1, currentGuild.oid());
-              findGuildMember.setString(2, inputKickKey);
-
-              try (ResultSet rows = findGuildMember.executeQuery()) {
-                if (rows.next()) {
-                  identifier = rows.getLong(1);
-                  currentKey = rows.getString(2);
-                }
-              }
-            }
-
-            if (identifier == 0L) {
-              return new GuildDao.Change(2, currentGuild, 0L, false);
-            } else if (identifier != kickId
-                && !currentKey.equals("MASTER")
-                && ("MASTER".equals(actorGrade) || !currentKey.equals("MANAGER"))) {
-              GuildMembership.remove(connection, identifier);
-              GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
-              return new GuildDao.Change(0, currentGuild, identifier, true);
-            } else {
-              return new GuildDao.Change(5, currentGuild, identifier, false);
-            }
-          } else {
-            return new GuildDao.Change(5, currentGuild, 0L, false);
-          }
-        });
   }
 
   static GuildDao.Change cancel(
@@ -356,7 +281,7 @@ final class GuildGovernance {
           }
           boolean canMemo =
               hasAuthority(connection, currentGuild.oid(), currentGrade, "MEMO", true);
-          return editGuildMember(
+          return GuildMemberEdits.editGuildMember(
               connection,
               editId,
               inputEditKey,
@@ -366,83 +291,6 @@ final class GuildGovernance {
               currentGuild,
               enabled,
               canMemo);
-        });
-  }
-
-  static GuildDao.Change delegate(
-      GuildDao owner,
-      long delegateId,
-      String delegateKey,
-      String inputDelegateKey,
-      String localDelegateKey) {
-    return owner.transaction(
-        connection -> {
-          GuildDao.Guild currentGuild = GuildDirectory.current(connection, delegateId);
-          if (currentGuild != null && !currentGuild.novice() && currentGuild.id().equals(delegateKey)) {
-            currentGuild = prepareOrdinary(connection, currentGuild);
-          }
-          if (currentGuild != null
-              && !currentGuild.novice()
-              && currentGuild.id().equals(delegateKey)
-              && currentGuild.master() == delegateId) {
-            long identifier = 0L;
-
-            try (PreparedStatement findGuildMember =
-                connection.prepareStatement(
-                    "SELECT ch.id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=? AND "
-                        + GuildDao.alivePredicate(connection, "ch")
-                        + " ORDER BY ch.id DESC LIMIT 1")) {
-              findGuildMember.setLong(1, currentGuild.oid());
-              findGuildMember.setString(2, localDelegateKey);
-
-              try (ResultSet rows = findGuildMember.executeQuery()) {
-                if (rows.next()) {
-                  identifier = rows.getLong(1);
-                }
-              }
-            }
-
-            try (PreparedStatement findGameCharacter =
-                connection.prepareStatement(
-                    "SELECT name FROM game_character WHERE id=? AND "
-                        + GuildDao.alivePredicate(connection, ""))) {
-              findGameCharacter.setLong(1, delegateId);
-
-              try (ResultSet currentRows = findGameCharacter.executeQuery()) {
-                if (!currentRows.next()
-                    || !currentRows.getString(1).equals(inputDelegateKey)
-                    || identifier == 0L
-                    || identifier == delegateId) {
-                  return new GuildDao.Change(1, currentGuild, identifier, false);
-                }
-              }
-            }
-
-            try (PreparedStatement updateGuildMember =
-                connection.prepareStatement(
-                    "UPDATE guild_member SET grade=CASE WHEN character_id=? THEN 'MASTER' ELSE 'NORMAL' END WHERE character_id IN (?,?) AND guild_id=?")) {
-              updateGuildMember.setLong(1, identifier);
-              updateGuildMember.setLong(2, identifier);
-              updateGuildMember.setLong(3, delegateId);
-              updateGuildMember.setLong(4, currentGuild.oid());
-              updateGuildMember.executeUpdate();
-            }
-
-            try (PreparedStatement updateGameGuild =
-                connection.prepareStatement(
-                    "UPDATE game_guild SET master_character_id=? WHERE id=?")) {
-              updateGameGuild.setLong(1, identifier);
-              updateGameGuild.setLong(2, currentGuild.oid());
-              updateGameGuild.executeUpdate();
-            }
-
-            GuildInvitations.revokeByInviter(connection, currentGuild.oid(), delegateId);
-
-            return new GuildDao.Change(
-                0, GuildDirectory.find(connection, currentGuild.oid(), ""), identifier, true);
-          } else {
-            return new GuildDao.Change(1, currentGuild, 0L, false);
-          }
         });
   }
 
@@ -464,18 +312,28 @@ final class GuildGovernance {
     if (title == null || content == null) {
       return new GuildDao.Change(3, currentGuild, 0L, false);
     }
-    try (PreparedStatement updateGameGuild =
-        connection.prepareStatement(
-            "UPDATE game_guild SET notice_title=?,notice_content=?,notice_time=?,notice_writer=(SELECT name FROM game_character WHERE id=?) WHERE id=?")) {
-      updateGameGuild.setString(1, title);
-      updateGameGuild.setString(2, content);
-      updateGameGuild.setLong(3, GuildMembership.now());
-      updateGameGuild.setLong(4, editId);
-      updateGameGuild.setLong(5, currentGuild.oid());
-      updateGameGuild.executeUpdate();
+    String writer = GuildMemberEdits.characterName(connection, editId);
+    if (writer == null) {
+      throw new SQLException("Missing guild notice writer");
     }
-    return new GuildDao.Change(
-        0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
+    long timestamp = GuildMembership.now();
+    String sql = "UPDATE game_guild SET notice_title=?,notice_content=?,notice_time=?,notice_writer=? WHERE id=?";
+    try (var update = connection.prepareStatement(sql)) {
+      update.setString(1, title);
+      update.setString(2, content);
+      update.setLong(3, timestamp);
+      update.setString(4, writer);
+      update.setLong(5, currentGuild.oid());
+      if (update.executeUpdate() != 1) {
+        throw new SQLException("Guild notice was not saved");
+      }
+    }
+    GuildDao.Guild refreshed = GuildDirectory.find(connection, currentGuild.oid(), "");
+    if (refreshed == null || !title.equals(refreshed.noticeTitle()) || !content.equals(refreshed.noticeContent())
+        || timestamp != refreshed.noticeTime() || !writer.equals(refreshed.noticeWriter())) {
+      throw new SQLException("Guild notice differs from the saved request");
+    }
+    return new GuildDao.Change(0, refreshed, editId, true);
   }
 
   static GuildDao.Change editGuildPromotion(
@@ -493,128 +351,21 @@ final class GuildGovernance {
     if (promotion == null) {
       return new GuildDao.Change(3, currentGuild, 0L, false);
     }
-    try (PreparedStatement currentUpdateGameGuild =
-        connection.prepareStatement("UPDATE game_guild SET promotion=? WHERE id=?")) {
-      currentUpdateGameGuild.setString(1, promotion);
-      currentUpdateGameGuild.setLong(2, currentGuild.oid());
-      currentUpdateGameGuild.executeUpdate();
-    }
-    return new GuildDao.Change(
-        0, GuildDirectory.find(connection, currentGuild.oid(), ""), editId, true);
-  }
-
-  static GuildDao.Change editGuildMember(
-      Connection connection,
-      long editId,
-      String inputEditKey,
-      String inputKey,
-      String localEditKey,
-      String editKey2,
-      GuildDao.Guild currentGuild,
-      boolean enabled,
-      boolean currentEnabled)
-      throws Exception {
-    long identifier = 0L;
-    String currentKey = "";
-    String currentMemo = "";
-
-    try (PreparedStatement findGuildMember =
-        connection.prepareStatement(
-            "SELECT ch.id,m.grade,m.memo FROM guild_member m JOIN game_character ch ON ch.id=m.character_id WHERE m.guild_id=? AND ch.name=? AND "
-                + GuildDao.alivePredicate(connection, "ch")
-                + " ORDER BY ch.id DESC LIMIT 1")) {
-      findGuildMember.setLong(1, currentGuild.oid());
-      findGuildMember.setString(2, inputEditKey);
-
-      try (ResultSet rows = findGuildMember.executeQuery()) {
-        if (rows.next()) {
-          identifier = rows.getLong(1);
-          currentKey = rows.getString(2);
-          currentMemo = Objects.toString(rows.getString(3), "");
-        }
+    try (var update = connection.prepareStatement("UPDATE game_guild SET promotion=? WHERE id=?")) {
+      update.setString(1, promotion);
+      update.setLong(2, currentGuild.oid());
+      if (update.executeUpdate() != 1) {
+        throw new SQLException("Guild promotion was not saved");
       }
     }
-
-    if (identifier == 0L) {
-      return new GuildDao.Change(2, currentGuild, 0L, false);
+    GuildDao.Guild refreshed = GuildDirectory.find(connection, currentGuild.oid(), "");
+    if (refreshed == null || !promotion.equals(refreshed.promotion())) {
+      throw new SQLException("Guild promotion differs from the saved request");
     }
-    if (inputKey.equals("memo")) {
-      return editMemberMemo(
-          connection, editId, identifier, currentKey, currentMemo, localEditKey,
-          currentGuild, enabled, currentEnabled);
-    }
-    if (!inputKey.equals("grade")) {
-      throw new IllegalArgumentException("Unknown guild edit");
-    }
-    return editMemberGrade(
-        connection, editId, identifier, currentKey, localEditKey, editKey2, currentGuild, enabled);
+    return new GuildDao.Change(0, refreshed, editId, true);
   }
 
-  private static GuildDao.Change editMemberMemo(
-      Connection connection,
-      long editId,
-      long identifier,
-      String targetGrade,
-      String currentMemo,
-      String rawMemo,
-      GuildDao.Guild currentGuild,
-      boolean isMaster,
-      boolean isOfficer)
-      throws SQLException {
-    if (!canEditMemo(editId, identifier, targetGrade, isMaster, isOfficer)) {
-      return new GuildDao.Change(3, currentGuild, identifier, false);
-    }
-    int maxMemo = GuildTextPolicy.maxMemberMemo(connection);
-    String sanitizedMemo = sanitizeText(rawMemo, maxMemo, false);
-    if (sanitizedMemo == null || !GuildTextPolicy.isValid(sanitizedMemo, maxMemo)) {
-      return new GuildDao.Change(3, currentGuild, identifier, false);
-    }
-    if (sanitizedMemo.equals(currentMemo)) {
-      return new GuildDao.Change(0, currentGuild, identifier, false);
-    }
-    try (PreparedStatement updateGuildMember =
-        connection.prepareStatement("UPDATE guild_member SET memo=? WHERE character_id=?")) {
-      updateGuildMember.setString(1, sanitizedMemo);
-      updateGuildMember.setLong(2, identifier);
-      updateGuildMember.executeUpdate();
-    }
-    return new GuildDao.Change(0, currentGuild, identifier, true);
-  }
 
-  private static GuildDao.Change editMemberGrade(
-      Connection connection,
-      long editId,
-      long identifier,
-      String targetGrade,
-      String nextGrade,
-      String rawTitle,
-      GuildDao.Guild currentGuild,
-      boolean isMaster)
-      throws Exception {
-    if (!isMaster
-        || identifier == editId
-        || targetGrade.equals("MASTER")
-        || !List.of("NORMAL", "MANAGER").contains(nextGrade)) {
-      return new GuildDao.Change(3, currentGuild, identifier, false);
-    }
-    int maxTitle = GuildTextPolicy.maxMemberTitle(connection);
-    String sanitizedTitle = sanitizeText(rawTitle, maxTitle, false);
-    if (sanitizedTitle == null || !GuildTextPolicy.isValid(sanitizedTitle, maxTitle)) {
-      return new GuildDao.Change(3, currentGuild, identifier, false);
-    }
-    try (PreparedStatement currentUpdateGuildMember =
-        connection.prepareStatement(
-            "UPDATE guild_member SET grade=?,title=? WHERE character_id=?")) {
-      currentUpdateGuildMember.setString(1, nextGrade);
-      currentUpdateGuildMember.setString(2, sanitizedTitle);
-      currentUpdateGuildMember.setLong(3, identifier);
-      currentUpdateGuildMember.executeUpdate();
-    }
-    if (nextGrade.equals("NORMAL")) {
-      GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
-    }
-    return new GuildDao.Change(0, currentGuild, identifier, true);
-  }
 
   static boolean hasAuthority(
       Connection connection,

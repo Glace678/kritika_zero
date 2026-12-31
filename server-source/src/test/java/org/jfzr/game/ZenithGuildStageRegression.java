@@ -4,6 +4,11 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】配合两角色并发选角 TCP 验证，不能因本单测通过而省略原生公会整帧。
 package org.jfzr.game;
 
+import static org.jfzr.game.GuildGovernanceRegression.commandSql;
+import static org.jfzr.game.GuildGovernanceRegression.guildCount;
+import static org.jfzr.game.GuildGovernanceRegression.require;
+import static org.jfzr.game.GuildGovernanceRegression.seedGovernance;
+
 import java.util.Objects;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
@@ -171,195 +176,6 @@ public final class ZenithGuildStageRegression {
     }
   }
 
-  private static void require(boolean condition, String message) {
-    if (!condition) {
-      throw new AssertionError(message);
-    }
-  }
-
-  private static void seedGovernance(org.jfzr.data.Database db) throws Exception {
-    try (var connection = db.open(); var statement = connection.createStatement()) {
-      for (String sql : java.util.List.of(
-          "CREATE TABLE game_guild(id INTEGER PRIMARY KEY,guild_id,promotion,master_character_id,"
-              + "level,capacity,novice,hidden,notice_title,notice_content,notice_writer,notice_time)",
-          "CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER,grade,title,"
-              + "memo,joined_at,contribution,coin)",
-          "CREATE TABLE guild_application(guild_id INTEGER,character_id INTEGER)",
-          "CREATE TABLE guild_invitation(guild_id INTEGER,character_id INTEGER,inviter_id INTEGER,"
-              + "created_at INTEGER,PRIMARY KEY(guild_id,character_id))",
-          "CREATE TABLE game_character(id INTEGER PRIMARY KEY,name,level,class_id,delete_at TEXT)",
-          "CREATE TABLE ClassInfo(ClassType INTEGER,Id TEXT)",
-          "CREATE TABLE character_protocol_identity(character_id INTEGER,player_serial INTEGER)",
-          "CREATE TABLE character_novice_guild(character_id INTEGER PRIMARY KEY,state,updated_at)",
-          "CREATE TABLE guild_rule(key,value)",
-          "INSERT INTO game_guild VALUES(1,'Practice','',10,1,8,0,0,'','','',0),"
-              + "(2,'Other','',20,1,8,0,0,'','','',0)",
-          "INSERT INTO guild_member VALUES(10,1,'MASTER','','',0,0,0),(11,1,'NORMAL','','',0,0,0),"
-              + "(20,2,'MASTER','','',0,0,0),(40,1,'NORMAL','','',0,0,0)",
-          "INSERT INTO guild_application VALUES(1,12),(2,22)",
-          "INSERT INTO guild_invitation VALUES(1,13,10,0),(2,23,20,0)",
-          "INSERT INTO game_character(id,name,level,class_id) VALUES(10,'Owner',99,1),(11,'Member',99,1),(20,'Other',99,1)",
-          "INSERT INTO guild_rule VALUES('novice_leave_level','20'),('novice_join_level','1')")) {
-        statement.execute(sql);
-      }
-    }
-  }
-
-  private static void commandSql(org.jfzr.data.Database db, String sql) throws Exception {
-    try (var connection = db.open(); var statement = connection.createStatement()) {
-      statement.execute(sql);
-    }
-  }
-
-  private static int guildCount(org.jfzr.data.Database db, String table, int guild) throws Exception {
-    String column = table.equals("game_guild") ? "id" : "guild_id";
-    try (var connection = db.open(); var query = connection.prepareStatement(
-        "SELECT count(*) FROM " + table + " WHERE " + column + "=?")) {
-      query.setInt(1, guild);
-      try (var rows = query.executeQuery()) {
-        require(rows.next(), "missing count");
-        return rows.getInt(1);
-      }
-    }
-  }
-
-  private static void verifyGuildDynamic(org.jfzr.data.dao.GuildDao store) {
-    require(store.dynamic(10).equals(java.util.Map.of(
-        "OidGuild", 1L, "GradeInGuild", "MASTER", "NoviceGuildJoin", "LEAVED")), "master view");
-    require(store.dynamic(11).equals(java.util.Map.of(
-        "OidGuild", 1L, "GradeInGuild", "NORMAL", "NoviceGuildJoin", "LEAVED")), "member view");
-    require(store.dynamic(40).equals(java.util.Map.of(
-        "OidGuild", 1L, "GradeInGuild", "UNKNOWN", "NoviceGuildJoin", "NONE")), "orphan view");
-    require(store.dynamic(99).equals(java.util.Map.of(
-        "OidGuild", 0L, "GradeInGuild", "UNKNOWN", "NoviceGuildJoin", "NONE")), "empty view");
-    System.out.println("PASS ordinary guild dynamic master, member, orphan and empty");
-  }
-
-  private static void assertMemberCount(org.jfzr.data.Database db, int expected) throws Exception {
-    require(guildCount(db, "guild_member", 1) == expected, "ordinary membership count changed");
-    require(guildCount(db, "guild_member", 2) == 1, "another guild changed");
-  }
-
-  private static void memberWrite(org.jfzr.data.Database db, org.jfzr.data.dao.GuildDao store,
-      String mode) throws Exception {
-    String trigger = mode.equals("leave-ignore")
-        ? "CREATE TRIGGER fixture_write BEFORE DELETE ON guild_member WHEN old.character_id=11"
-            + " BEGIN SELECT RAISE(IGNORE); END"
-        : "CREATE TRIGGER fixture_write AFTER DELETE ON guild_member WHEN old.character_id=11"
-            + " BEGIN INSERT INTO guild_member VALUES(old.character_id,old.guild_id,old.grade,"
-            + "old.title,old.memo,old.joined_at,old.contribution,old.coin); END";
-    commandSql(db, trigger);
-    requireFailure(() -> store.leave(11, "Practice"));
-    assertMemberCount(db, 3);
-    commandSql(db, "DROP TRIGGER fixture_write");
-    require(store.leave(11, "Practice").changed(), "normal leave retry");
-    assertMemberCount(db, 2);
-    System.out.println("PASS guild membership actual receipt " + mode);
-  }
-
-  private static void requireFailure(Runnable operation) {
-    try {
-      operation.run();
-      throw new AssertionError("unwritten ordinary guild change reported success");
-    } catch (IllegalStateException failure) {
-      require(failure.getCause() instanceof java.sql.SQLException, "missing SQLite failure");
-    }
-  }
-
-  private static void verifyDissolvedCounts(org.jfzr.data.Database db, boolean dissolved)
-      throws Exception {
-    for (String table : java.util.List.of("game_guild", "guild_member", "guild_application", "guild_invitation")) {
-      int original = table.equals("guild_member") ? 3 : 1;
-      require(guildCount(db, table, 1) == (dissolved ? 0 : original), "partial dissolution: " + table);
-      require(guildCount(db, table, 2) == 1, "other guild changed: " + table);
-    }
-  }
-
-  private static void dissolutionWrite(org.jfzr.data.Database db,
-      org.jfzr.data.dao.GuildDao store, String table) throws Exception {
-    var wrongGuild = store.breakup(10, "WrongGuild");
-    require(wrongGuild.result() == 1 && !wrongGuild.changed() && wrongGuild.members().isEmpty(),
-        "mismatched guild dissolution must return result=1 and empty members");
-    var outsider = store.breakup(99, "Practice");
-    require(outsider.result() == 1 && !outsider.changed() && outsider.members().isEmpty(),
-        "outsider dissolution must return result=1 and empty members");
-    verifyDissolvedCounts(db, false);
-    String column = table.equals("game_guild") ? "id" : "guild_id";
-    commandSql(db, "CREATE TRIGGER fixture_write BEFORE DELETE ON " + table + " WHEN old."
-        + column + "=1 BEGIN SELECT RAISE(IGNORE); END");
-    requireFailure(() -> store.breakup(10, "Practice"));
-    verifyDissolvedCounts(db, false);
-    commandSql(db, "DROP TRIGGER fixture_write");
-    var nonMaster = store.breakup(11, "Practice");
-    require(nonMaster.result() == 2 && !nonMaster.changed() && nonMaster.members().isEmpty(),
-        "non-master dissolution must return result=2 and empty members");
-    var dissolution = store.breakup(10, "Practice");
-    require(dissolution.result() == 0 && dissolution.changed(), "normal dissolution retry");
-    require(dissolution.guild() != null && dissolution.guild().oid() == 1L
-        && "Practice".equals(dissolution.guild().id()), "dissolution guild snapshot");
-    require(dissolution.members().equals(java.util.List.of(
-        new org.jfzr.data.dao.GuildDao.DissolvedMember(10L, "Owner"),
-        new org.jfzr.data.dao.GuildDao.DissolvedMember(11L, "Member"))),
-        "dissolution members must include [10/Owner, 11/Member] and exclude orphan 40 / other 20");
-    verifyDissolvedCounts(db, true);
-    System.out.println("PASS ordinary guild dissolution actual receipt " + table);
-  }
-
-  private static void approvalWrite(org.jfzr.data.Database db, org.jfzr.data.dao.GuildDao store,
-      String mode) throws Exception {
-    commandSql(db, "INSERT INTO guild_invitation VALUES(1,12,10,0)");
-    String trigger = approvalTrigger(mode);
-    commandSql(db, trigger);
-    boolean accepted = !mode.startsWith("reject-");
-    requireFailure(() -> store.approve(10, "Practice", 12, accepted));
-    require(store.current(12) == null, "failed approval left membership");
-    require(guildCount(db, "guild_application", 1) == 1
-        && guildCount(db, "guild_invitation", 1) == 2, "failed approval consumed pending records");
-    commandSql(db, "DROP TRIGGER fixture_write");
-    require(store.approve(10, "Practice", 12, accepted).changed(), "normal decision retry");
-    require((store.current(12) != null) == accepted, "normal approval decision changed");
-    require(guildCount(db, "guild_application", 1) == 0, "normal request remained pending");
-    require(guildCount(db, "guild_invitation", 1) == (accepted ? 1 : 2), "normal invitation state");
-    require(guildCount(db, "guild_application", 2) == 1
-        && guildCount(db, "guild_invitation", 2) == 1, "unrelated requests changed");
-    System.out.println("PASS ordinary guild approval actual receipt " + mode);
-  }
-
-  private static String approvalTrigger(String mode) {
-    if (mode.equals("join-ignore")) {
-      return "CREATE TRIGGER fixture_write BEFORE INSERT ON guild_member WHEN new.character_id=12"
-          + " BEGIN SELECT RAISE(IGNORE); END";
-    }
-    if (mode.equals("join-delete")) {
-      return "CREATE TRIGGER fixture_write AFTER INSERT ON guild_member WHEN new.character_id=12"
-          + " BEGIN DELETE FROM guild_member WHERE character_id=12; END";
-    }
-    if (mode.equals("join-invitation-ignore")) {
-      return "CREATE TRIGGER fixture_write BEFORE DELETE ON guild_invitation WHEN old.character_id=12"
-          + " BEGIN SELECT RAISE(IGNORE); END";
-    }
-    if (mode.equals("reject-reinsert")) {
-      return "CREATE TRIGGER fixture_write AFTER DELETE ON guild_application WHEN old.character_id=12"
-          + " BEGIN INSERT INTO guild_application VALUES(old.guild_id,old.character_id); END";
-    }
-    return "CREATE TRIGGER fixture_write BEFORE DELETE ON guild_application WHEN old.character_id=12"
-        + " BEGIN SELECT RAISE(IGNORE); END";
-  }
-
-  private static void verifyNoviceTransitions(org.jfzr.data.Database db,
-      org.jfzr.data.dao.GuildDao store) throws Exception {
-    commandSql(db, "INSERT INTO game_guild VALUES(3,'Novice','',50,1,8,1,0,'','','',0)");
-    commandSql(db, "INSERT INTO guild_rule VALUES('novice_id','Novice')");
-    commandSql(db, "INSERT INTO game_character(id,name,level,class_id) VALUES(50,'Newbie',10,1)");
-    require(store.current(50) == null && store.reconcile(50).changed(), "ordinary novice joins");
-    require(store.current(50).oid() == 3 && !store.reconcile(50).changed(), "repeat novice join");
-    commandSql(db, "UPDATE game_character SET level=20 WHERE id=50");
-    require(store.reconcile(50).changed() && store.current(50) == null, "normal novice exits");
-    commandSql(db, "UPDATE game_character SET level=10 WHERE id=50");
-    require(!store.reconcile(50).changed() && store.current(50) == null, "left novice stays left");
-    System.out.println("PASS ordinary novice join, repeat, exit and no reenrollment");
-  }
-
   private static int invitationCount(org.jfzr.data.Database db, long guildId, long characterId)
       throws Exception {
     try (var connection = db.open();
@@ -486,23 +302,14 @@ public final class ZenithGuildStageRegression {
   }
 
   private static void governanceFixture(String mode) throws Exception {
-    var directory = java.nio.file.Files.createTempDirectory("owned-guild-governance-");
-    try (var db = new org.jfzr.data.Database(directory.resolve("practice.db").toString())) {
+    if (!mode.equals("invite-revocation")) {
+      GuildGovernanceRegression.run(mode);
+      return;
+    }
+    var dir = java.nio.file.Files.createTempDirectory("owned-guild-invites-");
+    try (var db = new org.jfzr.data.Database(dir.resolve("practice.db").toString())) {
       seedGovernance(db);
-      var store = new org.jfzr.data.dao.GuildDao(db);
-      if (mode.equals("dynamic")) {
-        verifyGuildDynamic(store);
-      } else if (mode.equals("novice")) {
-        verifyNoviceTransitions(db, store);
-      } else if (mode.equals("invite-revocation")) {
-        verifyInviteRevocation(db, store);
-      } else if (mode.startsWith("join-") || mode.startsWith("reject-")) {
-        approvalWrite(db, store, mode);
-      } else if (mode.startsWith("leave-")) {
-        memberWrite(db, store, mode);
-      } else {
-        dissolutionWrite(db, store, mode);
-      }
+      verifyInviteRevocation(db, new org.jfzr.data.dao.GuildDao(db));
     }
   }
 
@@ -1028,11 +835,62 @@ public final class ZenithGuildStageRegression {
     }
   }
 
+  private static void codecFields() throws Exception {
+    var fixtures = new java.util.LinkedHashMap<Integer, java.util.Map<String, Object>>();
+    fixtures.put(38596, GuildSync.m("TargetGuildID", "Ordinary", "Memo", "owned memo", "OidGuild", 723L));
+    fixtures.put(49769, GuildSync.m("TargetGuildID", "Ordinary"));
+    fixtures.put(59755, GuildSync.m("Result", 1L, "OidGuild", 723L,
+        "GuildId", "Ordinary", "BlockExpiration", 42L));
+    fixtures.put(63803, GuildSync.m("GuildId", "Ordinary", "Result", 1L,
+        "IsForTargetUser", 1, "IsNoviceGuild", 0));
+    fixtures.put(10952, GuildSync.m("PlayerId", "Member", "IsNeedOtherPlayerInfo", 1));
+    fixtures.put(14256, GuildSync.m("GuildId", "Ordinary", "OidTargetPlayer", 913L));
+    fixtures.put(20878, GuildSync.m("Step", 2L, "MemoList", java.util.List.of()));
+    fixtures.put(20947, GuildSync.m());
+    fixtures.put(34327, GuildSync.m("Step", 3L, "MemberList", java.util.List.of()));
+    fixtures.put(59635, GuildSync.m("GuildId", "Ordinary", "PlayerId", "Member"));
+    fixtures.put(65315, GuildSync.m("SearchWord", "Practice", "SearchType", 1L, "AlignType", 2L,
+        "MinimumLevel", 11, "MaximumLevel", 71));
+    fixtures.put(4224, GuildSync.m("GuildId", "Ordinary", "Promotion", "owned texts"));
+    fixtures.put(28561, GuildSync.m("GuildId", "Ordinary", "Title", "Notice", "Content", "Today"));
+    fixtures.put(33600, GuildSync.m("GuildId", "Ordinary", "Result", 3L));
+    fixtures.put(37745, GuildSync.m("Result", 4L, "BlockReason", "ordinary", "BlockExpiration", 42L));
+    fixtures.put(41093, GuildSync.m("RequesterId", "Owner", "Result", 5L,
+        "BlockReason", "", "BlockExpiration", 78L));
+    fixtures.put(54617, GuildSync.m("GuildId", "Ordinary", "OidGuild", 723L));
+    var digest = java.security.MessageDigest.getInstance("SHA-256");
+    for (var fixture : fixtures.entrySet()) {
+      appendCodecReceipt(digest, fixture.getKey(), fixture.getValue());
+    }
+    System.out.printf("GUILD_FIELDS ordinary_cases=%d sha256=%s%n",
+        fixtures.size(), java.util.HexFormat.of().formatHex(digest.digest()));
+  }
+
+  private static void appendCodecReceipt(java.security.MessageDigest digest, int index,
+      java.util.Map<String, Object> fields) {
+    var encoded = org.jfzr.protocol.GuildCodec.encode(index, fields);
+    var decoded = org.jfzr.protocol.GuildCodec.decode(index, encoded).values();
+    if (!java.util.Arrays.equals(encoded, org.jfzr.protocol.GuildCodec.encode(index, decoded))) {
+      throw new AssertionError("ordinary guild fields changed during round trip " + index);
+    }
+    if (org.jfzr.protocol.GuildCodec.REQUESTS.contains(index)) {
+      var body = java.util.Arrays.copyOf(encoded, encoded.length + 3);
+      var request = org.jfzr.protocol.GuildCodec.request(index, body);
+      if (!java.util.Arrays.equals(encoded, org.jfzr.protocol.GuildCodec.encode(index, request))) {
+        throw new AssertionError("ordinary requested guild fields changed during round trip " + index);
+      }
+    }
+    digest.update(java.nio.ByteBuffer.allocate(8).putInt(index).putInt(encoded.length).array());
+    digest.update(encoded);
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length == 2 && "--ordinary-governance".equals(args[0])) {
       governanceFixture(args[1]);
       return;
     }
+    codecFields();
+    if (args.length == 1 && "--ordinary-codec".equals(args[0])) return;
     largeFieldMap();
     check(null, "");
     Session client = new Session("synthetic-scene", null, Stage.GAME);

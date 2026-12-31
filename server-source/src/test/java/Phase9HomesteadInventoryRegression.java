@@ -42,7 +42,7 @@ public final class Phase9HomesteadInventoryRegression {
 
   public static void runAll() throws Exception {
     for (String mode : List.of("double", "ignored_insert", "rewritten_insert",
-        "rewritten_stack", "ignored_stack", "missing_table")) {
+        "rewritten_stack", "ignored_stack", "missing_table", "standalone_ledger")) {
       run(mode);
     }
   }
@@ -54,6 +54,11 @@ public final class Phase9HomesteadInventoryRegression {
     try (var db = new Database(root.resolve("inventory.db").toString(), SoloBalance.from(properties))) {
       Phase9EndgameAndWaterRegression.prepare(root, db);
       var clock = new Time();
+      if (mode.equals("standalone_ledger")) {
+        standaloneLedger(root, clock);
+        System.out.println("PASS ordinary homestead inventory " + mode);
+        return;
+      }
       var game = new Phase9Endgame(db, 1, root.toString(), clock);
       game.sow(PLANT);
       clock.advance();
@@ -106,6 +111,20 @@ public final class Phase9HomesteadInventoryRegression {
     sql(db, "DROP TRIGGER ordinary_inventory_fault");
     game.harvest(0);
     require((garden(db, game) + "/" + stacks(db)).equals("0/5015/2/1/3"), "ordinary stack retry");
+  }
+
+  private static void standaloneLedger(Path root, Time clock) throws Exception {
+    try (var ledger = new Database(root.resolve("standalone.db").toString(),
+        new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      Phase9Endgame.install(ledger);
+      sql(ledger, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER)",
+          "INSERT INTO game_character VALUES(1,5000)");
+      var game = new Phase9Endgame(ledger, 1, root.toString(), clock);
+      game.sow(PLANT);
+      clock.advance();
+      game.harvest(0);
+      require(garden(ledger, game).equals("0/5015/2/1"), "standalone ledger-only harvest");
+    }
   }
 
   private static void absent(Database db, Phase9Endgame game) throws Exception {

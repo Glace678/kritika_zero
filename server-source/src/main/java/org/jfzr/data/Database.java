@@ -24,8 +24,14 @@ public final class Database implements AutoCloseable {
   private final String jdbcUrl;
   private final Path file;
   private final boolean readOnlySnapshot;
+  private volatile boolean serverSchemaApplied;
 
   private final org.jfzr.balance.SoloBalance solo;
+
+  /** True only after this handle has installed the full server schema, not for standalone projections. */
+  public boolean serverSchemaApplied() {
+    return serverSchemaApplied;
+  }
 
   public org.jfzr.balance.SoloBalance solo() {
     return solo;
@@ -443,6 +449,7 @@ public final class Database implements AutoCloseable {
     }
 
     applySchemaSql(text);
+    serverSchemaApplied = true;
     log.info("schema \u5df2\u5e94\u7528");
   }
 
