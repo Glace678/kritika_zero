@@ -11,14 +11,12 @@ import org.jfzr.expansion.l006.L006TournamentStore.EntryRow;
 import org.jfzr.expansion.l006.L006TournamentStore.MatchRow;
 import org.jfzr.expansion.l006.L006TournamentStore.RoomRow;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
-import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.PvpMatchService;
 
 public final class L006TournamentGuardService {
   public static final int OP_C2S_TOURN_WINNER = PvpMatchService.OP_TOURN_WINNER;
   public static final int OP_C2S_TOURN_UPDATE_CANCEL = PvpMatchService.OP_TOURN_UPDATE_CANCEL;
-  public static final int OP_S2C_UPDATE_TOURN_CANCEL = 0x2BB2;
+  public static final int OP_S2C_UPDATE_TOURN_CANCEL = L006Opcodes.S2C_UPDATE_PVP_TOURNAMENT_CANCEL;
 
   private static final String PHASE_REGISTRATION = "REGISTRATION";
   private static final String STATE_WAITING = "WAITING";
@@ -42,16 +40,11 @@ public final class L006TournamentGuardService {
   private L006TournamentGuardService() {}
 
   public static Packet encodeUpdateCancelS2c(boolean isCancel) {
-    byte[] body = new PacketWriter().u8(isCancel ? 1 : 0).toByteArray();
-    return new Packet(OP_S2C_UPDATE_TOURN_CANCEL, body);
+    return L006WireCodec.encodeTournamentCancel(isCancel);
   }
 
   public static boolean decodeUpdateCancelS2c(byte[] body) {
-    if (body == null || body.length != 1) {
-      throw new IllegalArgumentException("Invalid 0x2BB2 body length");
-    }
-    PacketReader reader = new PacketReader(body);
-    return reader.u8() != 0;
+    return L006WireCodec.decodeTournamentCancel(body).isCancel();
   }
 
   public static UpdateCancelResult handleUpdateCancel(
@@ -76,13 +69,26 @@ public final class L006TournamentGuardService {
   public static CrownResult crownWinnerAtomic(
       P12WaveStateDao dao, int seasonId, int roundNumber,
       int winnerId, String winnerName, long nowMs) {
+    return crownWinnerAtomic(
+        dao, seasonId, roundNumber, winnerId, winnerName, nowMs,
+        L006TournamentArchiveService.DEFAULT_HALL_OF_FAME_DISPLAY_WINDOW_MS);
+  }
+
+  public static CrownResult crownWinnerAtomic(
+      P12WaveStateDao dao, int seasonId, int roundNumber,
+      int winnerId, String winnerName, long nowMs, long displayWindowMs) {
     if (dao == null || seasonId <= 0 || winnerId <= 0 || isBlank(winnerName)) {
       return new CrownResult(false, false, seasonId, 0, "", "INVALID_WINNER");
+    }
+    if (displayWindowMs < 0L) {
+      return new CrownResult(false, false, seasonId, 0, "", "INVALID_DISPLAY_WINDOW");
     }
     long ts = normalizeNow(nowMs);
     String cleanName = winnerName.trim();
     return dao.runAtomic(
-        true, conn -> crownWinnerInTxn(conn, seasonId, roundNumber, winnerId, cleanName, ts));
+        true,
+        conn -> crownWinnerInTxn(
+            conn, seasonId, roundNumber, winnerId, cleanName, ts, displayWindowMs));
   }
 
   public static CrownLockRow loadCrownedWinner(P12WaveStateDao dao, int seasonId) {
@@ -177,7 +183,8 @@ public final class L006TournamentGuardService {
     int unsettled = L006TournamentStore.countUnsettledMatches(conn, match.seasonId());
     if (remaining <= 1 && unsettled == 0) {
       CrownResult crown = crownWinnerInTxn(
-          conn, match.seasonId(), match.roundNumber(), winnerId, winnerName, nowMs);
+          conn, match.seasonId(), match.roundNumber(), winnerId, winnerName, nowMs,
+          L006TournamentArchiveService.DEFAULT_HALL_OF_FAME_DISPLAY_WINDOW_MS);
       return new ForfeitAdvanceResult(
           true, match.seasonId(), roomSerial, winnerId, winnerName, leaverId,
           match.roundNumber(), crown.crowned(), crown.crowned() ? "FORFEIT_CROWNED" : crown.reason());
@@ -192,7 +199,7 @@ public final class L006TournamentGuardService {
 
   private static CrownResult crownWinnerInTxn(
       Connection conn, int seasonId, int roundNumber,
-      int winnerId, String winnerName, long nowMs) throws SQLException {
+      int winnerId, String winnerName, long nowMs, long displayWindowMs) throws SQLException {
     L006TournamentStore.ensureCrownLockTable(conn);
     CrownLockRow existing = L006TournamentStore.loadCrownLock(conn, seasonId);
     if (existing != null) {
@@ -219,7 +226,18 @@ public final class L006TournamentGuardService {
     L006TournamentStore.markEntryWinner(conn, seasonId, winnerId, nowMs);
     L006TournamentStore.recordScheduleWinnerEnded(
         conn, seasonId, roundNumber, winnerId, winnerName, nowMs);
+    int[] winLoss = L006TournamentStore.loadFinalsWinLoss(conn, seasonId, winnerId);
+    long displayUntilMs = computeDisplayUntil(nowMs, displayWindowMs);
+    L006TournamentArchiveStore.insertChampionIfAbsent(
+        conn, seasonId, winnerId, winnerName, winLoss[0], winLoss[1], nowMs, displayUntilMs);
     return new CrownResult(true, false, seasonId, winnerId, winnerName, "CROWNED");
+  }
+
+  private static long computeDisplayUntil(long crownedAtMs, long displayWindowMs) {
+    if (Long.MAX_VALUE - crownedAtMs < displayWindowMs) {
+      return Long.MAX_VALUE;
+    }
+    return crownedAtMs + displayWindowMs;
   }
 
   private static String resolveWinnerName(

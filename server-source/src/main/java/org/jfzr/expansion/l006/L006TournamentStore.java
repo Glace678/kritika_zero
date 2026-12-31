@@ -406,4 +406,28 @@ final class L006TournamentStore {
       ps.executeUpdate();
     }
   }
+
+  static int[] loadFinalsWinLoss(Connection conn, int seasonId, int characterId)
+      throws SQLException {
+    if (!hasTable(conn, "pvp_tournament_match")) {
+      return new int[] {0, 0};
+    }
+    String sql = "SELECT COALESCE(SUM(CASE WHEN red_character_id=? THEN red_wins ELSE blue_wins END), 0), "
+        + "COALESCE(SUM(CASE WHEN red_character_id=? THEN blue_wins ELSE red_wins END), 0) "
+        + "FROM pvp_tournament_match WHERE season_id=? AND state='SETTLED' "
+        + "AND (red_character_id=? OR blue_character_id=?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, characterId);
+      ps.setInt(3, seasonId);
+      ps.setInt(4, characterId);
+      ps.setInt(5, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new int[] {0, 0};
+        }
+        return new int[] {Math.max(0, rs.getInt(1)), Math.max(0, rs.getInt(2))};
+      }
+    }
+  }
 }

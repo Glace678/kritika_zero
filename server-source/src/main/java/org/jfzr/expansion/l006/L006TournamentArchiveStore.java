@@ -20,6 +20,14 @@ final class L006TournamentArchiveStore {
   static final String TABLE_FINAL_SNAPSHOT = "l006_tourn_final_snapshot";
   static final String TABLE_HALL_OF_FAME = "l006_tourn_hall_of_fame";
 
+  private static final String SNAPSHOT_SELECT =
+      "SELECT season_id, round_number, slot_index, red_oid, red_name_frozen, "
+          + "blue_oid, blue_name_frozen, red_wins, blue_wins, frozen_at "
+          + "FROM l006_tourn_final_snapshot ";
+  private static final String HOF_SELECT =
+      "SELECT season_id, winner_oid, winner_name_frozen, finals_wins, finals_losses, "
+          + "crowned_at, display_until FROM l006_tourn_hall_of_fame ";
+
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS l006_tourn_final_snapshot ("
         + "season_id INTEGER NOT NULL, "
@@ -133,6 +141,112 @@ final class L006TournamentArchiveStore {
       ps.setLong(6, crownedAtMs);
       ps.setLong(7, displayUntilMs);
       return ps.executeUpdate() == 1;
+    }
+  }
+
+  static Optional<FinalistSnapshot> querySnapshot(
+      Connection conn, int seasonId, int roundNumber, int slotIndex) throws SQLException {
+    if (!hasTable(conn, TABLE_FINAL_SNAPSHOT)) {
+      return Optional.empty();
+    }
+    String sql = SNAPSHOT_SELECT + "WHERE season_id = ? AND round_number = ? AND slot_index = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, roundNumber);
+      ps.setInt(3, slotIndex);
+      return readSingleSnapshot(ps);
+    }
+  }
+
+  static List<FinalistSnapshot> queryRoundSnapshots(
+      Connection conn, int seasonId, int roundNumber) throws SQLException {
+    if (!hasTable(conn, TABLE_FINAL_SNAPSHOT)) {
+      return List.of();
+    }
+    String sql = SNAPSHOT_SELECT
+        + "WHERE season_id = ? AND round_number = ? ORDER BY slot_index ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, roundNumber);
+      return readSnapshotList(ps);
+    }
+  }
+
+  static List<FinalistSnapshot> querySeasonSnapshots(Connection conn, int seasonId)
+      throws SQLException {
+    if (!hasTable(conn, TABLE_FINAL_SNAPSHOT)) {
+      return List.of();
+    }
+    String sql = SNAPSHOT_SELECT + "WHERE season_id = ? ORDER BY round_number ASC, slot_index ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      return readSnapshotList(ps);
+    }
+  }
+
+  static Optional<FinalistSnapshot> queryLatestFinalSnapshot(Connection conn, int seasonId)
+      throws SQLException {
+    if (!hasTable(conn, TABLE_FINAL_SNAPSHOT)) {
+      return Optional.empty();
+    }
+    String sql = SNAPSHOT_SELECT
+        + "WHERE season_id = ? ORDER BY round_number DESC, slot_index ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      return readSingleSnapshot(ps);
+    }
+  }
+
+  static List<FinalistSnapshot> querySnapshotsByPlayerOid(Connection conn, long playerOid)
+      throws SQLException {
+    if (!hasTable(conn, TABLE_FINAL_SNAPSHOT)) {
+      return List.of();
+    }
+    String sql = SNAPSHOT_SELECT
+        + "WHERE red_oid = ? OR blue_oid = ? "
+        + "ORDER BY season_id ASC, round_number ASC, slot_index ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, playerOid);
+      ps.setLong(2, playerOid);
+      return readSnapshotList(ps);
+    }
+  }
+
+  static Optional<HallOfFameEntry> queryDisplayChampion(
+      Connection conn, int currentSeasonId, long nowMs) throws SQLException {
+    if (!hasTable(conn, TABLE_HALL_OF_FAME)) {
+      return Optional.empty();
+    }
+    String sql = HOF_SELECT
+        + "WHERE season_id <= ? AND display_until >= ? ORDER BY season_id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, currentSeasonId);
+      ps.setLong(2, nowMs);
+      return readSingleHallOfFame(ps);
+    }
+  }
+
+  static Optional<HallOfFameEntry> queryHallOfFameBySeason(Connection conn, int seasonId)
+      throws SQLException {
+    if (!hasTable(conn, TABLE_HALL_OF_FAME)) {
+      return Optional.empty();
+    }
+    String sql = HOF_SELECT + "WHERE season_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      return readSingleHallOfFame(ps);
+    }
+  }
+
+  static List<HallOfFameEntry> queryHallOfFameByWinnerOid(Connection conn, long winnerOid)
+      throws SQLException {
+    if (!hasTable(conn, TABLE_HALL_OF_FAME)) {
+      return List.of();
+    }
+    String sql = HOF_SELECT + "WHERE winner_oid = ? ORDER BY season_id ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, winnerOid);
+      return readHallOfFameList(ps);
     }
   }
 
