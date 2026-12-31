@@ -33,6 +33,7 @@ import org.jfzr.feature.CashCatalogQueries.CatalogProductRow;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
 import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
+import org.jfzr.redteam.guards.L066_WalletArithmeticGuard;
 
 final class P12EntitlementTransactions {
   private static final long DAY_MS = 86_400_000L;
@@ -2658,15 +2659,8 @@ final class P12EntitlementTransactions {
 
   private static long creditAccountCashPointInTx(
       Connection connection, long accountId, long deltaPoints) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("UPDATE account SET cash_point = cash_point + ? WHERE id = ?")) {
-      stmt.setLong(1, deltaPoints);
-      stmt.setLong(2, accountId);
-      if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Account not found for rebate credit");
-      }
-    }
-    return readAccountCashPoint(connection, accountId);
+    return L066_WalletArithmeticGuard.creditCashPointBoundedInTx(
+        connection, accountId, deltaPoints);
   }
 
   private static void insertClaimHistoryInTx(

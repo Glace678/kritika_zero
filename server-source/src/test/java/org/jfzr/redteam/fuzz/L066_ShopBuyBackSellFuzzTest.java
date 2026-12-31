@@ -13,7 +13,10 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.Random;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12EconomyService.RebateClaimResult;
 import org.jfzr.redteam.guards.L066_WalletArithmeticGuard;
 
 public final class L066_ShopBuyBackSellFuzzTest {
@@ -35,6 +38,7 @@ public final class L066_ShopBuyBackSellFuzzTest {
     checkCashPointExactMaxAccepted(root.resolve("exact-max.sqlite"));
     checkCashPointEdgeRejections(root.resolve("edge-rejections.sqlite"));
     checkCashPointNormalCredit(root.resolve("normal-credit.sqlite"));
+    checkRebateClaimBoundedTx(root.resolve("rebate-claim-bounded.sqlite"));
     System.out.println("PASS L066_ShopBuyBackSellFuzzTest (multiply fuzz + bounded cash_point tx)");
   }
 
@@ -192,6 +196,148 @@ public final class L066_ShopBuyBackSellFuzzTest {
       long longAfter = L066_WalletArithmeticGuard.creditCashPointBoundedInTx(conn, 3001L, 750L);
       require(longAfter == 2_000L, "long credit result mismatch: " + longAfter);
       require(readRawLong(conn, 3001L) == 2_000L, "final balance mismatch");
+    }
+  }
+
+  private static void checkRebateClaimBoundedTx(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      initRebateFixtureSchema(db);
+      P12WaveStateDao stateDao = new P12WaveStateDao(db);
+
+      // 1. 精确命中 Integer.MAX_VALUE 应入账成功，再超限 1 点应拒绝并完整回滚
+      seedRebateAccount(db, 4001L, 401, Integer.MAX_VALUE - 10L);
+      seedPendingRebate(db, 9001L, 4001L, 401, 10L);
+      RebateClaimResult exact = P12EconomyService.claimCashShopPointRebates(stateDao, 401);
+      require(exact.claimed() && exact.cashPointAfter() == Integer.MAX_VALUE, "exact max rebate failed");
+      require(readRawLong(db, 4001L) == Integer.MAX_VALUE, "exact max rebate balance mismatch");
+      require("CLAIMED".equals(readLedgerStatus(db, 9001L)), "exact max ledger should be CLAIMED");
+
+      seedPendingRebate(db, 9002L, 4001L, 401, 1L);
+      RebateClaimResult overOne = P12EconomyService.claimCashShopPointRebates(stateDao, 401);
+      require(!overOne.claimed() && overOne.resultCode() == 1, "MAX_VALUE + 1 rebate must reject");
+      require(readRawLong(db, 4001L) == Integer.MAX_VALUE, "overflow rebate must leave balance unchanged");
+      require("PENDING".equals(readLedgerStatus(db, 9002L)), "overflow rebate must roll back ledger status");
+      require(countClaimHistory(db, 4001L) == 1L, "overflow rebate must not insert claim history");
+
+      // 2. 汇总 deltaPoints > Integer.MAX_VALUE 应在减法前拦截并完整回滚
+      seedRebateAccount(db, 4002L, 402, 0L);
+      seedPendingRebate(db, 9003L, 4002L, 402, 1_500_000_000L);
+      seedPendingRebate(db, 9004L, 4002L, 402, 1_500_000_000L);
+      RebateClaimResult overIntDelta = P12EconomyService.claimCashShopPointRebates(stateDao, 402);
+      require(!overIntDelta.claimed(), "sum delta > Integer.MAX_VALUE must reject");
+      require(readRawLong(db, 4002L) == 0L, "over-int delta must leave balance 0");
+      require("PENDING".equals(readLedgerStatus(db, 9003L)), "first ledger must roll back to PENDING");
+      require("PENDING".equals(readLedgerStatus(db, 9004L)), "second ledger must roll back to PENDING");
+      require(countClaimHistory(db, 4002L) == 0L, "over-int delta must not insert history");
+
+      // 3. 历史负余额账户拒绝入账并回滚；正常账户正常入账
+      seedRebateAccount(db, 4003L, 403, -50L);
+      seedPendingRebate(db, 9005L, 4003L, 403, 100L);
+      RebateClaimResult negAcct = P12EconomyService.claimCashShopPointRebates(stateDao, 403);
+      require(!negAcct.claimed(), "negative balance account rebate must reject");
+      require(readRawLong(db, 4003L) == -50L, "negative account must remain unchanged");
+      require("PENDING".equals(readLedgerStatus(db, 9005L)), "negative account ledger must roll back");
+
+      seedRebateAccount(db, 4004L, 404, 1_000L);
+      seedPendingRebate(db, 9006L, 4004L, 404, 250L);
+      RebateClaimResult normal = P12EconomyService.claimCashShopPointRebates(stateDao, 404);
+      require(normal.claimed() && normal.claimedPoints() == 250L && normal.cashPointAfter() == 1_250L,
+          "normal rebate claim should succeed");
+      require(readRawLong(db, 4004L) == 1_250L, "normal rebate balance mismatch");
+      require("CLAIMED".equals(readLedgerStatus(db, 9006L)), "normal rebate ledger should be CLAIMED");
+    }
+  }
+
+  private static void initRebateFixtureSchema(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE account("
+              + "id INTEGER PRIMARY KEY, cash_point INTEGER NOT NULL, bound_cash_point INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, delete_at INTEGER)");
+      st.execute(
+          "CREATE TABLE p12_cashshop_point_ledger("
+              + "ledger_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "purchase_log_id INTEGER NOT NULL UNIQUE,"
+              + "account_id INTEGER NOT NULL, character_id INTEGER NOT NULL,"
+              + "oid_product INTEGER NOT NULL DEFAULT 0, spent_points INTEGER NOT NULL,"
+              + "rebate_points INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING',"
+              + "created_at INTEGER NOT NULL, claimed_at INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE p12_cashshop_point_history("
+              + "history_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "account_id INTEGER NOT NULL, character_id INTEGER NOT NULL,"
+              + "event_type TEXT NOT NULL, points INTEGER NOT NULL,"
+              + "balance_after INTEGER NOT NULL DEFAULT 0, ledger_count INTEGER NOT NULL DEFAULT 0,"
+              + "created_at INTEGER NOT NULL)");
+    }
+  }
+
+  private static void seedRebateAccount(Database db, long accountId, int characterId, long cashPoint)
+      throws Exception {
+    try (Connection conn = db.open()) {
+      seedAccount(conn, accountId, cashPoint);
+      try (PreparedStatement ps =
+          conn.prepareStatement(
+              "INSERT INTO game_character(id, account_id, delete_at) VALUES(?, ?, NULL)")) {
+        ps.setInt(1, characterId);
+        ps.setLong(2, accountId);
+        ps.executeUpdate();
+      }
+    }
+  }
+
+  private static void seedPendingRebate(
+      Database db, long purchaseLogId, long accountId, int characterId, long rebatePoints)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO p12_cashshop_point_ledger("
+                    + "purchase_log_id, account_id, character_id, spent_points, rebate_points,"
+                    + " status, created_at) VALUES(?, ?, ?, ?, ?, 'PENDING', ?)")) {
+      ps.setLong(1, purchaseLogId);
+      ps.setLong(2, accountId);
+      ps.setInt(3, characterId);
+      ps.setLong(4, rebatePoints);
+      ps.setLong(5, rebatePoints);
+      ps.setLong(6, System.currentTimeMillis());
+      ps.executeUpdate();
+    }
+  }
+
+  private static long readRawLong(Database db, long accountId) throws Exception {
+    try (Connection conn = db.open()) {
+      return readRawLong(conn, accountId);
+    }
+  }
+
+  private static String readLedgerStatus(Database db, long purchaseLogId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id = ?")) {
+      ps.setLong(1, purchaseLogId);
+      try (ResultSet rs = ps.executeQuery()) {
+        require(rs.next(), "missing ledger row for purchaseLogId=" + purchaseLogId);
+        return rs.getString(1);
+      }
+    }
+  }
+
+  private static long countClaimHistory(Database db, long accountId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COUNT(*) FROM p12_cashshop_point_history WHERE account_id = ?")) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        require(rs.next(), "missing history count");
+        return rs.getLong(1);
+      }
     }
   }
 
