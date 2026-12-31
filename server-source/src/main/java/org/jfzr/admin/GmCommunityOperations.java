@@ -22,7 +22,13 @@ final class GmCommunityOperations {
 
   GmCommunityOperations(GmOperationServices services) { this.services = services; }
 
-  Map<String, Object> kickSession(AdminAuth.Login user, Map<String, String> args)
+  private record KickOutcome(long auditId, boolean denied, Set<String> protectedAccounts) {}
+
+  Map<String, Object> kickSession(
+      AdminAuth.Login user,
+      Map<String, String> args,
+      Set<String> protectedBindHosts,
+      AdminAuth adminAuth)
       throws Exception {
     String rawType = args.get("target_type");
     if (rawType == null) {
@@ -36,45 +42,82 @@ final class GmCommunityOperations {
             && VALID_KICK_TYPES.contains(targetType),
         "invalid_target_type");
     String targetValue = text(args, "target_value", 96);
-    if (user.role() != AdminAuth.Role.SUPER_ADMIN
-        && denyKickIfProtected(user, targetType, targetValue)) {
-      throw new AdminAuth.Denied(403);
+    if ("IP".equals(targetType)) {
+      String ipRejection = GmEnforcementGuards.validateBanIp(targetValue, protectedBindHosts);
+      if (ipRejection != null) {
+        recordDeniedKick(user, "IP:" + targetValue, ipRejection);
+        throw new IllegalArgumentException(ipRejection);
+      }
     }
-    long auditId =
+    KickOutcome outcome =
         services.sql().write(
             true,
-            connection -> {
-              GmDataOperations.ensureSchema(connection);
-              return services.audit().append(
-                  connection,
-                  user,
-                  "kick",
-                  targetType + ":" + targetValue,
-                  Map.of("targetType", targetType),
-                  Map.of("targetType", targetType, "targetValue", targetValue),
-                  null);
-            });
-    int kicked = FairPlayBanStore.kickMatching(services.sessions(), targetType, targetValue);
-    return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", auditId);
+            connection ->
+                commitKickOrDeny(connection, user, adminAuth, targetType, targetValue));
+    if (outcome.denied()) {
+      throw new AdminAuth.Denied(403);
+    }
+    int kicked =
+        (user.role() != AdminAuth.Role.SUPER_ADMIN && "IP".equals(targetType))
+            ? GmEnforcementGuards.kickNonProtectedIpSessions(
+                services.sessions(), targetValue, outcome.protectedAccounts())
+            : FairPlayBanStore.kickMatching(services.sessions(), targetType, targetValue);
+    return Map.of("ok", true, "action", "kick", "kicked", kicked, "auditId", outcome.auditId());
   }
 
-  private boolean denyKickIfProtected(
-      AdminAuth.Login user, String targetType, String targetValue) throws Exception {
-    boolean isProtected =
-        services.sql().read(
-            connection ->
-                GmEnforcementGuards.isProtectedTarget(
-                    connection, services.sessions(), targetType, targetValue));
-    if (!isProtected) {
-      return false;
+  private void recordDeniedKick(AdminAuth.Login user, String target, String reasonCode)
+      throws Exception {
+    services.sql().write(
+        true,
+        connection -> {
+          GmDataOperations.ensureSchema(connection);
+          return services.audit().append(
+              connection,
+              user,
+              "kick_denied",
+              target,
+              Map.of(),
+              Map.of("denied", true, "reason", reasonCode),
+              null);
+        });
+  }
+
+  private KickOutcome commitKickOrDeny(
+      Connection connection,
+      AdminAuth.Login user,
+      AdminAuth adminAuth,
+      String targetType,
+      String targetValue)
+      throws Exception {
+    GmDataOperations.ensureSchema(connection);
+    boolean nonSuperAdmin = user.role() != AdminAuth.Role.SUPER_ADMIN;
+    if (nonSuperAdmin
+        && GmEnforcementGuards.isProtectedTarget(
+            connection, services.sessions(), adminAuth, targetType, targetValue)) {
+      services.audit().append(
+          connection,
+          user,
+          "kick_denied",
+          targetType + ":" + targetValue,
+          Map.of(),
+          Map.of("denied", true, "reason", "protected_super_admin_target"),
+          null);
+      return new KickOutcome(-1L, true, Set.of());
     }
-    services.deniedAudit().record(
-        user,
-        "kick_denied",
-        targetType + ":" + targetValue,
-        Map.of(),
-        Map.of("denied", true, "reason", "protected_super_admin_target"));
-    return true;
+    Set<String> protectedAccounts =
+        (nonSuperAdmin && "IP".equals(targetType))
+            ? GmEnforcementGuards.loadProtectedSuperAdminAccounts(connection)
+            : Set.of();
+    long auditId =
+        services.audit().append(
+            connection,
+            user,
+            "kick",
+            targetType + ":" + targetValue,
+            Map.of("targetType", targetType),
+            Map.of("targetType", targetType, "targetValue", targetValue),
+            null);
+    return new KickOutcome(auditId, false, protectedAccounts);
   }
 
   private static void persistMute(
@@ -255,7 +298,11 @@ final class GmCommunityOperations {
     return broadcastNotice(login, Map.of("message", parts[2].trim()));
   }
 
-  Map<String, Object> handleGmKick(AdminAuth.Login login, String[] parts)
+  Map<String, Object> handleGmKick(
+      AdminAuth.Login login,
+      String[] parts,
+      Set<String> protectedBindHosts,
+      AdminAuth adminAuth)
       throws Exception {
     if (parts.length < 3 || parts[2].isBlank()) {
       return Map.of("ok", false, "error", "missing_target");
@@ -264,7 +311,11 @@ final class GmCommunityOperations {
     String type = targetParts.length == 2 ? targetParts[0] : "CHARACTER";
     String value = targetParts.length == 2 ? targetParts[1] : targetParts[0];
     try {
-      return kickSession(login, Map.of("target_type", type, "target_value", value));
+      return kickSession(
+          login,
+          Map.of("target_type", type, "target_value", value),
+          protectedBindHosts,
+          adminAuth);
     } catch (AdminAuth.Denied ex) {
       return Map.of("ok", false, "error", "access_denied");
     }

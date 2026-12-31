@@ -74,7 +74,7 @@ final class GmCharacterOperations {
         });
   }
 
-  private record RateUpdateResult(double before, Map<String, Double> snapshot, long auditId) {}
+  private record RateUpdateResult(double before, long auditId) {}
 
   Map<String, Object> updateRate(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
@@ -113,7 +113,8 @@ final class GmCharacterOperations {
             connection -> {
               GmDataOperations.ensureSchema(connection);
               ServerTuning.validateSingleValue(key, value);
-              Map<String, Double> current = ServerTuning.snapshotInTx(connection);
+              Map<String, Double> current =
+                  GmDataOperations.loadConfigSnapshot(connection).snapshot();
               double before = current.getOrDefault(key, ServerTuning.DEFAULT.get(key));
               Map<String, Double> next = new LinkedHashMap<>(current);
               next.put(key, value);
@@ -136,9 +137,9 @@ final class GmCharacterOperations {
                       Map.of("key", key, "value", before),
                       Map.of("key", key, "value", value),
                       tok);
-              return new RateUpdateResult(before, Map.copyOf(next), auditId);
+              return new RateUpdateResult(before, auditId);
             },
-            updated -> services.tuning().replaceSnapshot(updated.snapshot()));
+            updated -> services.tuning().applyCommittedKey(key, value));
     return Map.of(
         "ok",
         true,

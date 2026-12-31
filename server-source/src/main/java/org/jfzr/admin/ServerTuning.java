@@ -84,6 +84,7 @@ public final class ServerTuning {
     return values;
   }
 
+<<<<<<< HEAD
   static Map<String, Double> snapshotInTx(Connection connection) throws SQLException {
     Map<String, Double> merged = new LinkedHashMap<>(DEFAULT);
     for (var row : AdminSupport.rows(connection, "SELECT key,value FROM p9_server_live_config")) {
@@ -115,9 +116,15 @@ public final class ServerTuning {
     return value >= .1 && value <= 100;
   }
 
-  void replaceSnapshot(Map<String, Double> candidate) {
+  synchronized void replaceSnapshot(Map<String, Double> candidate) {
     Map<String, Double> merged = validatedCandidate(candidate);
     this.values = Map.copyOf(merged);
+  }
+
+  synchronized void applyCommittedKey(String key, double value) {
+    Map<String, Double> merged = new LinkedHashMap<>(this.values);
+    merged.put(key, value);
+    this.values = Map.copyOf(validatedCandidate(merged));
   }
 
   public static void validateSnapshot(Map<String, Double> snapshot) {

@@ -231,6 +231,30 @@ final class GmDataOperations {
             + "audit_id INTEGER NOT NULL, "
             + "sent_count INTEGER NOT NULL, "
             + "created_at INTEGER NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_super_admin_ips("
+            + "ip TEXT PRIMARY KEY, "
+            + "account TEXT NOT NULL, "
+            + "last_seen_at INTEGER NOT NULL)");
+  }
+
+  static void recordSuperAdminIp(Connection connection, String ip, String account)
+      throws SQLException {
+    String canonicalIp = GmEnforcementGuards.canonicalIpLiteral(ip);
+    if (canonicalIp == null) {
+      return;
+    }
+    String safeAccount =
+        (account == null || account.isBlank()) ? "admin" : account.trim().toLowerCase(Locale.ROOT);
+    update(
+        connection,
+        "INSERT INTO p9_super_admin_ips(ip,account,last_seen_at) VALUES(?,?,?) "
+            + "ON CONFLICT(ip) DO UPDATE SET account=excluded.account,"
+            + "last_seen_at=excluded.last_seen_at",
+        canonicalIp,
+        safeAccount,
+        now());
   }
 
   private static final String RECENT_AUDIT_COLUMNS =

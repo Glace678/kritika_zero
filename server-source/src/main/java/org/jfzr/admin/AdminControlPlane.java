@@ -266,7 +266,7 @@ public final class AdminControlPlane implements AutoCloseable {
     allowed = Cidr.parse(allowCidr);
     auth = new AdminAuth(secrets);
     engine = new SqliteWriteBatchEngine(db, 8, 3);
-    gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost) : null;
+    gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost, auth) : null;
     data = new ConsoleData(db, sessions, engine, observed, gm);
     try {
       staticAssets = loadStaticAssets();
@@ -678,6 +678,9 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     try {
       data.record(id.profile().user(), id.profile().role(), "login");
+      if (gm != null && id.profile().role() == AdminAuth.Role.SUPER_ADMIN) {
+        gm.recordSuperAdminIp(id.profile().address(), id.profile().user());
+      }
     } catch (Exception ex) {
       auth.logout(id.token());
       throw ex;
