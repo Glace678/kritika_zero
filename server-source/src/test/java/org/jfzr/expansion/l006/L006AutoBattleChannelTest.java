@@ -13,6 +13,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -24,6 +25,8 @@ import org.jfzr.expansion.l006.L006AutoBattleBroadcastCodec.RemovePlayerFromRoom
 import org.jfzr.expansion.l006.L006AutoBattleBroadcastCodec.RemovePlayerInStagePayload;
 import org.jfzr.expansion.l006.L006AutoBattleChannelService.ChannelQueryResult;
 import org.jfzr.expansion.l006.L006AutoBattleChannelService.ChannelSnapshot;
+import org.jfzr.expansion.l006.L006WireCodec.AutoBattleChannel;
+import org.jfzr.expansion.l006.L006WireCodec.AutoBattleChannelsReply;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.FieldSpec;
@@ -92,15 +95,32 @@ public final class L006AutoBattleChannelTest {
       check(ch104.channelId() == 104 && ch104.activeRooms() == 0 && ch104.activePlayers() == 0,
           "ch104 should be empty");
 
-      // Verify encoded 0xDB71 packet round-trips identically to snapshots.
+      // Verify encoded 0xDB71 packet decodes cleanly via L006WireCodec native pair<wstring, wstring>.
       check(res.s2cPacket() != null && res.s2cPacket().opcode() == 0xDB71, "opcode must be 0xDB71");
-      List<ChannelEntry> wire =
+      AutoBattleChannelsReply wireReply =
+          L006WireCodec.decodeAutoBattleChannels(res.s2cPacket().body());
+      List<AutoBattleChannel> broadcastDecoded =
           L006AutoBattleBroadcastCodec.decodeGetAutoBattleChannels(res.s2cPacket().body());
-      check(wire.size() == 4, "wire channel count mismatch");
-      check(wire.get(0).channelId() == 101 && wire.get(0).activePlayers() == 3
-          && wire.get(0).activeRooms() == 2, "wire ch101 mismatch");
-      check(wire.get(1).channelId() == 102 && wire.get(1).activePlayers() == 1
-          && wire.get(1).activeRooms() == 1, "wire ch102 mismatch");
+      check(wireReply.channels().equals(broadcastDecoded), "codec and L006WireCodec must match");
+      check(wireReply.channels().size() == 4, "wire channel count mismatch");
+      verifyNativePairWireFrame(res.s2cPacket().body(), 4);
+      check("101".equals(wireReply.channels().get(0).channelId())
+          && "name=新手自动对战频道;minPower=0;players=3;rooms=2/50"
+              .equals(wireReply.channels().get(0).channelStatus()),
+          "wire ch101 native pair mismatch: " + wireReply.channels().get(0));
+      check("102".equals(wireReply.channels().get(1).channelId())
+          && "name=进阶自动对战频道;minPower=15000;players=1;rooms=1/50"
+              .equals(wireReply.channels().get(1).channelStatus()),
+          "wire ch102 native pair mismatch: " + wireReply.channels().get(1));
+      check("103".equals(wireReply.channels().get(2).channelId())
+          && "name=精英自动对战频道;minPower=50000;players=0;rooms=0/40"
+              .equals(wireReply.channels().get(2).channelStatus()),
+          "wire ch103 native pair mismatch: " + wireReply.channels().get(2));
+      check("104".equals(wireReply.channels().get(3).channelId())
+          && "name=巅峰自动对战频道;minPower=120000;players=0;rooms=0/30"
+              .equals(wireReply.channels().get(3).channelStatus()),
+          "wire ch104 native pair mismatch: " + wireReply.channels().get(3));
+      check(ch101.toWireChannel().equals(wireReply.channels().get(0)), "snapshot toWireChannel mismatch");
     }
   }
 
@@ -187,11 +207,15 @@ public final class L006AutoBattleChannelTest {
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(0, 0, 10_000_000, 1, 51)),
           "pagination_out_of_bounds");
 
-      // Valid filtered query (channelId=101) succeeds at t=50_000
+      // Valid filtered query (channelId=101) succeeds at t=50_000 and cross-validates via L006WireCodec
       ChannelQueryResult valid = service.handleGetAutoBattleChannelList(
           dao, 101, buildFilter(101, 0, 50_000, 1, 10));
       check(valid.allowed() && valid.channels().size() == 1 && valid.channels().get(0).channelId() == 101,
           "valid channelId=101 filter must succeed");
+      AutoBattleChannelsReply validWire =
+          L006WireCodec.decodeAutoBattleChannels(valid.s2cPacket().body());
+      check(validWire.channels().size() == 1 && "101".equals(validWire.channels().get(0).channelId()),
+          "filtered channelId=101 wire pair mismatch");
 
       // Burst within 500ms for same characterId=101 must be rate-limited
       clock.set(50_499L);
@@ -202,6 +226,12 @@ public final class L006AutoBattleChannelTest {
           dao, 102, buildFilter(0, 15_000, 60_000, 1, 10));
       check(otherChar.allowed() && otherChar.channels().size() == 2,
           "power filter [15000, 60000] should match channels 102 and 103");
+      AutoBattleChannelsReply otherWire =
+          L006WireCodec.decodeAutoBattleChannels(otherChar.s2cPacket().body());
+      check(otherWire.channels().size() == 2
+          && "102".equals(otherWire.channels().get(0).channelId())
+          && "103".equals(otherWire.channels().get(1).channelId()),
+          "power filter [15000, 60000] wire pair order mismatch");
 
       // After 500ms window passes, characterId=101 can query again; out-of-range page rejected
       clock.set(50_500L);
@@ -220,23 +250,34 @@ public final class L006AutoBattleChannelTest {
     check(OpcodeHash.hash16("Channels") == 14449, "Channels hash16 mismatch");
     check(OpcodeHash.hash16("result") == 52541, "result hash16 mismatch");
 
-    // 1. 0xDB71 GetAutoBattleChannels (empty + populated)
+    // 1. 0xDB71 GetAutoBattleChannels (empty + populated, delegated to L006WireCodec native pair)
     Packet emptyChannels = L006AutoBattleBroadcastCodec.encodeGetAutoBattleChannels(List.of());
     check(emptyChannels.opcode() == 0xDB71 && emptyChannels.body().length == 8,
         "empty 0xDB71 must be 8 bytes (tag16+type16+u32 count)");
+    check(Arrays.equals(
+        emptyChannels.body(), L006WireCodec.encodeAutoBattleChannels(List.of()).body()),
+        "empty 0xDB71 must be byte-identical to L006WireCodec");
     check(L006AutoBattleBroadcastCodec.decodeGetAutoBattleChannels(emptyChannels.body()).isEmpty(),
         "empty 0xDB71 decode mismatch");
+    check(L006WireCodec.decodeAutoBattleChannels(emptyChannels.body()).channels().isEmpty(),
+        "empty 0xDB71 L006WireCodec decode mismatch");
 
     List<ChannelEntry> sampleChannels = List.of(
         new ChannelEntry(101, "新手自动对战频道", 0, 12, 6, 50),
         new ChannelEntry(104, "巅峰自动对战频道", 120_000, 4, 2, 30));
     Packet chPacket = L006AutoBattleBroadcastCodec.encodeGetAutoBattleChannels(sampleChannels);
-    PacketReader chHeader = new PacketReader(chPacket.body());
-    check(chHeader.u16() == 14449 && chHeader.u16() == 14652 && chHeader.u32() == 2L,
-        "0xDB71 raw header bytes mismatch");
-    List<ChannelEntry> decodedChannels =
+    verifyNativePairWireFrame(chPacket.body(), 2);
+    List<AutoBattleChannel> expectedWire = List.of(
+        new AutoBattleChannel("101", "name=新手自动对战频道;minPower=0;players=12;rooms=6/50"),
+        new AutoBattleChannel("104", "name=巅峰自动对战频道;minPower=120000;players=4;rooms=2/30"));
+    check(Arrays.equals(
+        chPacket.body(), L006WireCodec.encodeAutoBattleChannels(expectedWire).body()),
+        "0xDB71 must be byte-identical to L006WireCodec.encodeAutoBattleChannels");
+    List<AutoBattleChannel> decodedChannels =
         L006AutoBattleBroadcastCodec.decodeGetAutoBattleChannels(chPacket.body());
-    check(sampleChannels.equals(decodedChannels), "0xDB71 round-trip mismatch");
+    check(expectedWire.equals(decodedChannels), "0xDB71 round-trip mismatch");
+    check(expectedWire.equals(L006WireCodec.decodeAutoBattleChannels(chPacket.body()).channels()),
+        "0xDB71 L006WireCodec cross-decode mismatch");
 
     // 2. 0x5A13 RemovePlayerInStage (owner=true & owner=false)
     Packet rmStageOwner = L006AutoBattleBroadcastCodec.encodeRemovePlayerInStage("剑魔一号", true);
@@ -250,22 +291,24 @@ public final class L006AutoBattleChannelTest {
         L006AutoBattleBroadcastCodec.decodeRemovePlayerInStage(rmStageGuest.body());
     check("GuestHero".equals(decGuest.playerId()) && !decGuest.isRoomOwner(), "0x5A13 guest round-trip failed");
 
-    // 3. 0x9D9F SyncBattleResult (empty + multi-round)
+    // 3. 0x9D9F SyncBattleResult (empty verified; non-empty gated pending native disassembly)
     Packet emptySync = L006AutoBattleBroadcastCodec.encodeSyncBattleResult(List.of());
     check(emptySync.opcode() == 0x9D9F && emptySync.body().length == 8, "empty 0x9D9F must be 8 bytes");
+    PacketReader syncHeader = new PacketReader(emptySync.body());
+    check(syncHeader.u16() == 52541 && syncHeader.u16() == 14652 && syncHeader.u32() == 0L,
+        "0x9D9F empty raw header bytes mismatch");
     check(L006AutoBattleBroadcastCodec.decodeSyncBattleResult(emptySync.body()).isEmpty(),
         "empty 0x9D9F decode mismatch");
 
     List<BattleResultEntry> sampleResults = List.of(
-        new BattleResultEntry(1, 0, "房主勇者", 1, 0, true),
-        new BattleResultEntry(2, 1, "挑战者B", 1, 1, false));
-    Packet syncPacket = L006AutoBattleBroadcastCodec.encodeSyncBattleResult(sampleResults);
-    PacketReader syncHeader = new PacketReader(syncPacket.body());
-    check(syncHeader.u16() == 52541 && syncHeader.u16() == 14652 && syncHeader.u32() == 2L,
-        "0x9D9F raw header bytes mismatch");
-    List<BattleResultEntry> decodedResults =
-        L006AutoBattleBroadcastCodec.decodeSyncBattleResult(syncPacket.body());
-    check(sampleResults.equals(decodedResults), "0x9D9F round-trip mismatch");
+        new BattleResultEntry(1, 0, "房主勇者", 1, 0, true));
+    expectUnsupported(
+        () -> L006AutoBattleBroadcastCodec.encodeSyncBattleResult(sampleResults),
+        "non-empty 0x9D9F encode");
+    byte[] nonEmptySyncHeader = new PacketWriter().u16(52541).u16(14652).u32(1).toByteArray();
+    expectUnsupported(
+        () -> L006AutoBattleBroadcastCodec.decodeSyncBattleResult(nonEmptySyncHeader),
+        "non-empty 0x9D9F decode");
 
     // 4. 0xC7A8 RemovePlayerFromRoom
     Packet rmRoom = L006AutoBattleBroadcastCodec.encodeRemovePlayerFromRoom("离场玩家");
@@ -450,6 +493,31 @@ public final class L006AutoBattleChannelTest {
       return;
     }
     throw new AssertionError("expected IllegalArgumentException for " + label);
+  }
+
+  private static void expectUnsupported(Runnable action, String label) {
+    try {
+      action.run();
+    } catch (UnsupportedOperationException expected) {
+      return;
+    }
+    throw new AssertionError("expected UnsupportedOperationException for " + label);
+  }
+
+  private static void verifyNativePairWireFrame(byte[] body, int expectedCount) {
+    PacketReader reader = new PacketReader(body);
+    check(reader.u16() == L006Opcodes.TAG_CHANNELS, "0xDB71 TAG_CHANNELS(14449) mismatch");
+    check(reader.u16() == L006Opcodes.TYPE_ARRAY, "0xDB71 TYPE_ARRAY(14652) mismatch");
+    check(reader.u32() == expectedCount, "0xDB71 count mismatch");
+    for (int i = 0; i < expectedCount; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i), "0xDB71 item_" + i + " tag mismatch");
+      check(reader.u16() == L006Opcodes.TYPE_PAIR, "0xDB71 TYPE_PAIR(45978) mismatch");
+      int firstUnits = reader.u16();
+      reader.bytes(firstUnits * 2);
+      int secondUnits = reader.u16();
+      reader.bytes(secondUnits * 2);
+    }
+    check(reader.remaining() == 0, "0xDB71 must have 0 trailing bytes");
   }
 
   private static void check(boolean condition, String message) {

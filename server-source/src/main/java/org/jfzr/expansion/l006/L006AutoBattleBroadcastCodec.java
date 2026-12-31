@@ -1,37 +1,38 @@
-/* 【模块职责】实现 0xDB71、0x5A13、0x9D9F、0xC7A8 四条自动对战 S2C 报文的逐字节编解码与结构校验。
- * 【上游入口与下游输出】L006AutoBattleChannelService 与次日 AOI 广播接线调用，严格对齐 p12_s2c_catalog.tsv。
- * 【线程模型与不变量】无状态纯函数编解码；容器 tag16、ARRAY_TYPE_TAG(14652)、item_N 与零尾随字节须完全一致。
- * 【安全修改指南（供人类与轻量 AI 阅读）】变更字段或标签前核对 p12_s2c_catalog.tsv，并运行 L006AutoBattleChannelTest。
+/* 【模块职责】实现 0xDB71（委托 L006WireCodec 原生 pair）、0x5A13、0xC7A8 及 0x9D9F（空数组与未解析边界）S2C 编解码。
+ * 【上游入口与下游输出】L006AutoBattleChannelService 与 AOI 广播接线调用，0xDB71 单一委托 L006WireCodec，严格对齐 p12_s2c_catalog.tsv。
+ * 【线程模型与不变量】无状态纯函数编解码；0xDB71 严格输出 TAG_CHANNELS(14449)/TYPE_ARRAY(14652)/item_N/TYPE_PAIR(45978) 双 wstring 且零尾随字节。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更字段或标签前核对 native_structured_schema.xml 与 p12_s2c_catalog.tsv，并运行 L006AutoBattleChannelTest。
  */
 
 package org.jfzr.expansion.l006;
 
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.expansion.l006.L006WireCodec.AutoBattleChannel;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
-import org.jfzr.protocol.PacketWriter;
-import org.jfzr.protocol.RoleListBuilder;
 
-/** Byte-exact S2C encoder and reverse decoder for 0xDB71, 0x5A13, 0x9D9F, and 0xC7A8. */
+/**
+ * S2C wire codec for L006 auto-battle broadcasts: delegates 0xDB71 to {@link L006WireCodec} native
+ * {@code vector<pair<wstring, wstring>>}, preserves verified scalar codecs (0x5A13, 0xC7A8), and
+ * explicitly gates non-empty 0x9D9F payloads until native element layout disassembly is confirmed.
+ */
 public final class L006AutoBattleBroadcastCodec {
-  public static final int OP_GET_AUTO_BATTLE_CHANNELS = 0xDB71;
+  public static final int OP_GET_AUTO_BATTLE_CHANNELS = L006Opcodes.S2C_GET_AUTO_BATTLE_CHANNELS;
   public static final int OP_REMOVE_PLAYER_IN_STAGE = 0x5A13;
   public static final int OP_SYNC_BATTLE_RESULT = 0x9D9F;
   public static final int OP_REMOVE_PLAYER_FROM_ROOM = 0xC7A8;
 
-  public static final int CHANNELS_FIELD_TAG16 = 14449;
+  public static final int CHANNELS_FIELD_TAG16 = L006Opcodes.TAG_CHANNELS;
   public static final int RESULT_FIELD_TAG16 = 52541;
-  public static final int CHANNEL_INFO_TYPE16 = OpcodeHash.hash16("Apple::AutoBattle::ChannelInfo");
-  public static final int BATTLE_RESULT_TYPE16 =
-      OpcodeHash.hash16("Apple::AutoBattle::BattleResultEntry");
   private static final int MAX_ARRAY_ITEMS = 65_535;
+  private static final String SYNC_BATTLE_RESULT_UNVERIFIED_MSG =
+      "0x9D9F SyncBattleResult non-empty element wire schema pending native disassembly "
+          + "(writer 0x01839900 / reader 0x018c9880)";
 
   private L006AutoBattleBroadcastCodec() {}
 
@@ -61,6 +62,10 @@ public final class L006AutoBattleBroadcastCodec {
     }
   }
 
+  /**
+   * Server-side structured battle result model. Wire serialization of non-empty 0x9D9F arrays is
+   * intentionally gated until native element layout disassembly is verified.
+   */
   public record BattleResultEntry(
       int roundNo,
       int winnerTeamType,
@@ -82,42 +87,40 @@ public final class L006AutoBattleBroadcastCodec {
     }
   }
 
-  public static Packet encodeGetAutoBattleChannels(List<ChannelEntry> channels) {
-    Objects.requireNonNull(channels, "channels");
-    List<byte[]> encodedItems = new ArrayList<>(channels.size());
-    for (ChannelEntry entry : channels) {
-      Objects.requireNonNull(entry, "channel entry");
-      PacketWriter writer = new PacketWriter();
-      writer.u32(entry.channelId());
-      writer.bytes(RoleListBuilder.wstr(entry.channelName()));
-      writer.u32(entry.minCombatPower());
-      writer.u32(entry.activePlayers());
-      writer.u32(entry.activeRooms());
-      writer.u32(entry.maxRooms());
-      encodedItems.add(writer.toByteArray());
-    }
-    ContainerPayload payload = ContainerPayload.arrayOf(encodedItems, CHANNEL_INFO_TYPE16);
-    return P12BinaryWireCodec.encodeS2c(OP_GET_AUTO_BATTLE_CHANNELS, Map.of("Channels", payload));
+  /** Formats structured channel metadata into a native 0xDB71 {@code pair<wstring, wstring>}. */
+  public static AutoBattleChannel toWireChannel(ChannelEntry entry) {
+    Objects.requireNonNull(entry, "channel entry");
+    return new AutoBattleChannel(String.valueOf(entry.channelId()), formatChannelStatus(entry));
   }
 
-  public static List<ChannelEntry> decodeGetAutoBattleChannels(byte[] body) {
-    PacketReader reader = new PacketReader(body);
-    int count = readArrayHeader(reader, CHANNELS_FIELD_TAG16);
-    List<ChannelEntry> entries = new ArrayList<>(count);
-    for (int index = 0; index < count; index++) {
-      expectItemHeader(reader, index, CHANNEL_INFO_TYPE16);
-      int channelId = (int) reader.u32();
-      String channelName = readWideString(reader);
-      int minCombatPower = (int) reader.u32();
-      int activePlayers = (int) reader.u32();
-      int activeRooms = (int) reader.u32();
-      int maxRooms = (int) reader.u32();
-      entries.add(
-          new ChannelEntry(
-              channelId, channelName, minCombatPower, activePlayers, activeRooms, maxRooms));
+  /** Formats channel name, combat power threshold, and live load into the pair.second wstring. */
+  public static String formatChannelStatus(ChannelEntry entry) {
+    Objects.requireNonNull(entry, "channel entry");
+    return "name="
+        + entry.channelName()
+        + ";minPower="
+        + entry.minCombatPower()
+        + ";players="
+        + entry.activePlayers()
+        + ";rooms="
+        + entry.activeRooms()
+        + "/"
+        + entry.maxRooms();
+  }
+
+  /** Encodes 0xDB71 via {@link L006WireCodec#encodeAutoBattleChannels(List)} native pair codec. */
+  public static Packet encodeGetAutoBattleChannels(List<ChannelEntry> channels) {
+    Objects.requireNonNull(channels, "channels");
+    List<AutoBattleChannel> wireChannels = new ArrayList<>(channels.size());
+    for (ChannelEntry entry : channels) {
+      wireChannels.add(toWireChannel(entry));
     }
-    requireConsumed(reader, OP_GET_AUTO_BATTLE_CHANNELS);
-    return List.copyOf(entries);
+    return L006WireCodec.encodeAutoBattleChannels(wireChannels);
+  }
+
+  /** Decodes 0xDB71 via {@link L006WireCodec#decodeAutoBattleChannels(byte[])} native pair codec. */
+  public static List<AutoBattleChannel> decodeGetAutoBattleChannels(byte[] body) {
+    return L006WireCodec.decodeAutoBattleChannels(body).channels();
   }
 
   public static Packet encodeRemovePlayerInStage(String playerId, boolean isRoomOwner) {
@@ -135,42 +138,34 @@ public final class L006AutoBattleBroadcastCodec {
     return new RemovePlayerInStagePayload(playerId, isRoomOwner);
   }
 
+  /**
+   * Encodes 0x9D9F {@code SyncBattleResult}. Empty arrays match verified {@code p12_s2c_catalog.tsv}
+   * container headers; non-empty arrays are rejected until native element disassembly is verified.
+   */
   public static Packet encodeSyncBattleResult(List<BattleResultEntry> results) {
     Objects.requireNonNull(results, "results");
-    List<byte[]> encodedItems = new ArrayList<>(results.size());
-    for (BattleResultEntry entry : results) {
-      Objects.requireNonNull(entry, "battle result entry");
-      PacketWriter writer = new PacketWriter();
-      writer.u32(entry.roundNo());
-      writer.u32(entry.winnerTeamType());
-      writer.bytes(RoleListBuilder.wstr(entry.winnerPlayerId()));
-      writer.u32(entry.ownerScore());
-      writer.u32(entry.guestScore());
-      writer.u8(entry.isRoomOwnerWon() ? 1 : 0);
-      encodedItems.add(writer.toByteArray());
+    if (!results.isEmpty()) {
+      throw new UnsupportedOperationException(SYNC_BATTLE_RESULT_UNVERIFIED_MSG);
     }
-    ContainerPayload payload = ContainerPayload.arrayOf(encodedItems, BATTLE_RESULT_TYPE16);
-    return P12BinaryWireCodec.encodeS2c(OP_SYNC_BATTLE_RESULT, Map.of("result", payload));
+    ContainerPayload emptyPayload = ContainerPayload.arrayOf(List.of(), 0);
+    return P12BinaryWireCodec.encodeS2c(OP_SYNC_BATTLE_RESULT, Map.of("result", emptyPayload));
   }
 
+  /**
+   * Decodes 0x9D9F {@code SyncBattleResult}. Validates verified array header and trailing bytes;
+   * non-empty payloads are rejected until native element disassembly is verified.
+   */
   public static List<BattleResultEntry> decodeSyncBattleResult(byte[] body) {
+    if (body == null) {
+      throw new IllegalArgumentException("Null packet body");
+    }
     PacketReader reader = new PacketReader(body);
     int count = readArrayHeader(reader, RESULT_FIELD_TAG16);
-    List<BattleResultEntry> entries = new ArrayList<>(count);
-    for (int index = 0; index < count; index++) {
-      expectItemHeader(reader, index, BATTLE_RESULT_TYPE16);
-      int roundNo = (int) reader.u32();
-      int winnerTeamType = (int) reader.u32();
-      String winnerPlayerId = readWideString(reader);
-      int ownerScore = (int) reader.u32();
-      int guestScore = (int) reader.u32();
-      boolean isRoomOwnerWon = readStrictBool(reader);
-      entries.add(
-          new BattleResultEntry(
-              roundNo, winnerTeamType, winnerPlayerId, ownerScore, guestScore, isRoomOwnerWon));
+    if (count > 0) {
+      throw new UnsupportedOperationException(SYNC_BATTLE_RESULT_UNVERIFIED_MSG);
     }
     requireConsumed(reader, OP_SYNC_BATTLE_RESULT);
-    return List.copyOf(entries);
+    return List.of();
   }
 
   public static Packet encodeRemovePlayerFromRoom(String playerId) {
@@ -197,34 +192,6 @@ public final class L006AutoBattleBroadcastCodec {
       throw new IllegalArgumentException("Array count out of bounds: " + rawCount);
     }
     return (int) rawCount;
-  }
-
-  private static void expectItemHeader(PacketReader reader, int index, int expectedType16) {
-    int actualItemTag = reader.u16();
-    int actualType16 = reader.u16();
-    if (actualItemTag != P12BinaryWireCodec.itemTag16(index) || actualType16 != expectedType16) {
-      throw new IllegalArgumentException("Array item header mismatch at index " + index);
-    }
-  }
-
-  private static String readWideString(PacketReader reader) {
-    int codeUnits = reader.u16();
-    if (codeUnits < 1 || codeUnits * 2 > reader.remaining()) {
-      throw new IllegalArgumentException("Invalid wide string codeUnits: " + codeUnits);
-    }
-    byte[] raw = reader.bytes(codeUnits * 2);
-    if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
-      throw new IllegalArgumentException("Unterminated UTF-16LE wide string");
-    }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
-  }
-
-  private static boolean readStrictBool(PacketReader reader) {
-    int raw = reader.u8();
-    if (raw > 1) {
-      throw new IllegalArgumentException("Invalid bool wire byte: " + raw);
-    }
-    return raw == 1;
   }
 
   private static void requireConsumed(PacketReader reader, int opcode) {
