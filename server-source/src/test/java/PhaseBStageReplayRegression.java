@@ -69,7 +69,7 @@ public final class PhaseBStageReplayRegression {
       var role = ctx.characters().findById(1L);
       check(role != null, "seeded character exists");
       session.selectCharacter(role);
-      if (args.length == 1 && runTargeted(args[0], ctx, handler, session, channel, db)) {
+      if (args.length == 1 && PhaseBOrdinaryCases.runTargeted(args[0], ctx, handler, session, channel, db)) {
         return;
       }
       testDynamicFrames(ctx, handler, session, channel);
@@ -141,6 +141,10 @@ public final class PhaseBStageReplayRegression {
       return true;
     }
     return false;
+  }
+
+  static int checkCount() {
+    return checks;
   }
 
   private static String resolveResourceRoot() {
@@ -220,6 +224,7 @@ public final class PhaseBStageReplayRegression {
     db.applySchema();
     try (Connection c = db.open(); Statement s = c.createStatement()) {
       s.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+      s.execute("ALTER TABLE account ADD COLUMN daily_time TEXT");
       for (String col : List.of("revive_stone INTEGER NOT NULL DEFAULT 0", "revive_stone_daily INTEGER NOT NULL DEFAULT 0",
           "revive_daily_date TEXT", "revive_stone_pccafe INTEGER NOT NULL DEFAULT 0", "daily_time TEXT")) {
         s.execute("ALTER TABLE game_character ADD COLUMN " + col);
@@ -250,7 +255,7 @@ public final class PhaseBStageReplayRegression {
         "role_protocol_actor_status_default", "role_protocol_equipment_group", "role_protocol_scene_rule",
         "role_protocol_status_type", "guild_rule", "p3_guild_level", "p3_guild_rule",
         "stage_combat_power_setting", "stage_combat_power_critical_requirement", "InventoryExtendLevelInfo",
-        "vip_level_rule", "vip_fatigue_rule", "fatigue_rule", "ui_tutorial_notice_policy",
+        "vip_level_rule", "vip_fatigue_rule", "vip_scene_step_enum", "fatigue_rule", "ui_tutorial_notice_policy",
         "quest_equip_part_enum", "skill_level_growth_rule", "direct_purchase_product",
         "direct_purchase_catalog_entry", "direct_purchase_package", "direct_purchase_relation"), true);
     copyStaticTables(db, List.of(
@@ -259,11 +264,11 @@ public final class PhaseBStageReplayRegression {
         "character_dungeon_entry", "character_skill_growth_event", "character_progression",
         "character_exp_event", "account_item_package_fever", "account_secondary_password_state",
         "character_quest", "character_quest_history", "character_equipment", "character_inventory",
-        "stage_frame_segment", "sector_frame_segment", "p3_status_revision", "p3_worn",
+        "stage_frame_segment", "sector_frame_segment", "quest_frame_segment", "p3_status_revision", "p3_worn",
         "p3_dye", "AvatarDyePaletteInfo", "p4_avatar_visibility", "p4_hidden_equipment",
         "p4_daily_mission", "p4_daily_counter",
         "p4_daily_evidence", "account_protocol_option", "account_event_nominee",
-        "account_login_attendance", "account_login_card", "account_login_redraw_card",
+        "account_login_attendance", "account_login_card", "account_login_redraw_card", "character_vip_reward",
         "character_fatigue", "character_quest_title", "p4_selected_title", "account_vip",
         "vip_effect_status", "character_quest_permanent_stat", "character_tutorial_state",
         "tutorial_progress_marker", "character_protocol_identity", "character_protocol_customizing",
@@ -302,7 +307,7 @@ public final class PhaseBStageReplayRegression {
     }
   }
 
-  private static void copyStaticTables(Database target, List<String> tables, boolean copyRows) throws Exception {
+  static void copyStaticTables(Database target, List<String> tables, boolean copyRows) throws Exception {
     String explicit = System.getProperty("jfzr.test.staticDb");
     Path srcPath = Path.of(explicit == null ? "E:/疾风之刃/kritika_test/ser/data/jfzr.db" : explicit);
     if (!Files.isRegularFile(srcPath)) {
@@ -348,6 +353,7 @@ public final class PhaseBStageReplayRegression {
     s.execute("INSERT OR IGNORE INTO ChannelProperty VALUES(1,'cp1','(1,70)','', '1.0', 'Ep01Village01', '1')");
     s.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1,'test'),('CHALLENGE',2,'test')");
     s.execute("INSERT OR IGNORE INTO StageDifficultySettingInfo VALUES(1,'NORMAL','-0.49','0')");
+    s.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('promotion.skill_tab_index','0')");
     s.execute("INSERT OR IGNORE INTO SkillPointInfo VALUES(1,'WARRIOR')");
     s.execute("INSERT OR IGNORE INTO SkillPointPerLevelInfo VALUES(1,'SkillPointInfo','1','(1,70)','1')");
     s.execute("INSERT OR IGNORE INTO character_exp_curve VALUES(1,1000,'test'),(2,2000,'test')");
@@ -455,7 +461,7 @@ public final class PhaseBStageReplayRegression {
     check(dataSeg.length == 3 && actorSeg.length == 4, "dynamic synthesized stage segments returned");
   }
 
-  private static void testCrossMapWarpGate(
+  static void testCrossMapWarpGate(
       GameHandler handler, Session session, EmbeddedChannel channel, Database db) throws Exception {
     session.currentStage("Ep01Village01");
     session.combatSector("Sector01");
@@ -648,7 +654,7 @@ public final class PhaseBStageReplayRegression {
     handler.onPacket(session, new Packet(opcode, body));
   }
 
-  private static byte[] buildChangeSectorBody(String gateId) {
+  static byte[] buildChangeSectorBody(String gateId) {
     byte[] payload = RoleListBuilder.wstr(gateId);
     byte[] body = new byte[payload.length + 3];
     System.arraycopy(payload, 0, body, 0, payload.length);

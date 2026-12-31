@@ -94,17 +94,15 @@ public final class ProgressionSync {
         gameContext.characters().findByLoginAndName(string, currentString);
     if (character == null) {
       return packet;
-    } else {
-      int position = packetReader.position();
-      if (packet.body().length < position + 12) {
-        throw new IllegalArgumentException("Short DynamicPlayerInfo");
-      } else {
-        byte[] clone = (byte[]) packet.body().clone();
-        put32(clone, position + 4, (long) character.level());
-        put32(clone, position + 8, character.exp());
-        return new Packet(packet.opcode(), clone);
-      }
     }
+    int position = packetReader.position();
+    if (packet.body().length < position + 12) {
+      throw new IllegalArgumentException("Short DynamicPlayerInfo");
+    }
+    byte[] updated = packet.body().clone();
+    put32(updated, position + 4, character.level());
+    put32(updated, position + 8, character.exp());
+    return new Packet(packet.opcode(), updated);
   }
 
   private static Packet rewriteProgressionNotice(
@@ -112,36 +110,23 @@ public final class ProgressionSync {
     PacketReader currentPacketReader = new PacketReader(packet.body());
     String localString = QuestCodec.readString(currentPacketReader);
     int u32 = (int) currentPacketReader.u32();
-    if (u32 >= 0 && u32 <= 2) {
-      CharacterDao.Character currentCharacter =
-          gameContext.characters().findById((long) clientSession.characterId());
-      if (currentCharacter != null && currentCharacter.name().equals(localString)) {
-        QuestCodec.readString(currentPacketReader);
-        QuestCodec.readString(currentPacketReader);
-        int currentU32 = (int) currentPacketReader.u32();
-        CharacterProgressionDao.State state =
-            gameContext.progression().state(currentCharacter.id());
-        long identifier;
-        if (u32 == 0) {
-          identifier = (long) state.level();
-        } else {
-          if (u32 == 1) {
-            identifier = state.exp();
-          } else {
-            identifier = (long) state.skillPoints();
-          }
-        }
-
-        return u32 == 1
-            ? packet
-            : new Packet(
-                packet.opcode(), playerInfo(localString, u32, identifier, identifier, currentU32));
-      } else {
-        return packet;
-      }
-    } else {
+    if (u32 < LEVEL || u32 > SP) {
       return packet;
     }
+    CharacterDao.Character character =
+        gameContext.characters().findById(clientSession.characterId());
+    if (character == null || !character.name().equals(localString)) {
+      return packet;
+    }
+    QuestCodec.readString(currentPacketReader);
+    QuestCodec.readString(currentPacketReader);
+    int cause = (int) currentPacketReader.u32();
+    CharacterProgressionDao.State state = gameContext.progression().state(character.id());
+    if (u32 == XP) {
+      return packet;
+    }
+    long value = u32 == LEVEL ? state.level() : state.skillPoints();
+    return new Packet(packet.opcode(), playerInfo(localString, u32, value, value, cause));
   }
 
   public static void afterPacket(GameContext gameContext, Session clientSession, Packet packet) {

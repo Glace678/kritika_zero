@@ -227,36 +227,40 @@ final class TownServiceRouter {
   }
 
   static String returnVillageFor(GameHandler game, CharacterDao.Character currentCharacter) {
-    String village = null;
     if (currentCharacter != null) {
-      try {
-        village = game.ctx.stageLicenses().latestOriginVillage(currentCharacter.id());
-      } catch (RuntimeException runtimeException) {
-        log.warn(
-            "[Game]   \u8bfb\u53d6\u56de\u57ce\u6765\u6e90\u57ce\u9547\u5931\u8d25: {}",
-            runtimeException.getMessage());
+      String origin = latestOriginVillage(game, currentCharacter.id());
+      if (origin != null && !origin.isBlank()) {
+        return origin;
       }
-
-      if (village == null || village.isBlank()) {
-        try {
-          CharacterProgressDao.Progress progress = game.ctx.progress().find(currentCharacter.id());
-          if (progress != null
-              && progress.currentVillage() != null
-              && !progress.currentVillage().isBlank()) {
-            village = progress.currentVillage();
-          }
-        } catch (RuntimeException currentRuntimeException) {
-          log.warn(
-              "[Game]   \u8bfb\u53d6\u6700\u540e\u6240\u5728\u57ce\u9547\u5931\u8d25: {}",
-              currentRuntimeException.getMessage());
-        }
+      String progress = progressVillage(game, currentCharacter.id());
+      if (progress != null && !progress.isBlank()) {
+        return progress;
       }
     }
+    return game.ctx.stageInfos().setting("default_village");
+  }
 
-    if (village == null || village.isBlank()) {
-      village = game.ctx.stageInfos().setting("default_village");
+  private static String latestOriginVillage(GameHandler game, long characterId) {
+    try {
+      return game.ctx.stageLicenses().latestOriginVillage(characterId);
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[Game]   \u8bfb\u53d6\u56de\u57ce\u6765\u6e90\u57ce\u9547\u5931\u8d25: {}",
+          runtimeException.getMessage());
     }
-    return village;
+    return null;
+  }
+
+  private static String progressVillage(GameHandler game, long characterId) {
+    try {
+      CharacterProgressDao.Progress progress = game.ctx.progress().find(characterId);
+      return progress == null ? null : progress.currentVillage();
+    } catch (RuntimeException currentRuntimeException) {
+      log.warn(
+          "[Game]   \u8bfb\u53d6\u6700\u540e\u6240\u5728\u57ce\u9547\u5931\u8d25: {}",
+          currentRuntimeException.getMessage());
+    }
+    return null;
   }
 
   static byte[] joinVillageBody(String firstField, String secondField) {
@@ -348,42 +352,19 @@ final class TownServiceRouter {
   static void sendActualOtherPlayers(GameHandler game, Session clientSession) {
     RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
     List<Map<String, Object>> entries = new ArrayList<>();
-    for (Session currentClientSession :
+
+    for (Session actor :
         game.aoi == null
             ? game.ctx.sessions().byStage(Stage.GAME)
             : game.aoi.candidates(clientSession, game.ctx.sessions())) {
-      if (!isVisibleOtherPlayer(clientSession, currentClientSession)) {
+      if (!isVisibleOtherPlayer(clientSession, actor)) {
         continue;
       }
       try {
-        RoleBusinessFrames.Scene scene = currentClientSession.sceneIdentity();
-        float[] floatArray = currentClientSession.scenePosition();
-        float[] currentFloatArray = currentClientSession.sceneDirection();
-        if (scene == null
-            || floatArray == null
-            || currentFloatArray == null
-            || scene.actorSerial() != currentClientSession.playerSerial()) {
-          continue;
-        }
-        CharacterDao.Character currentCharacter =
-            game.ctx.characters().findById((long) currentClientSession.characterId());
-        if (currentCharacter == null) {
-          continue;
-        }
-        RoleBusinessFrames.Scene currentScene = sceneAt(scene, floatArray, currentFloatArray);
-        game.ctx.sendPacket(
-            clientSession,
-            roleBusinessFrames.otherPlayer(
-                roleBusinessFrames.snapshot(
-                    currentClientSession.account(), currentCharacter, currentClientSession.villageEntry()),
-                currentScene));
-        entries.add(VillagePositionStream.entry(scene.actorSerial(), floatArray, currentFloatArray));
-        subscribePosition(game, clientSession, currentClientSession, scene, floatArray, currentFloatArray);
+        addVisibleActor(game, clientSession, roleBusinessFrames, entries, actor);
       } catch (RuntimeException failure) {
-        log.warn(
-            "[Game] failed to sync other player viewer={} peer={} characterId={}: {}",
-            clientSession.id(), currentClientSession.id(), currentClientSession.characterId(),
-            failure.getMessage(), failure);
+        log.warn("[Game] failed to sync other player viewer={} peer={} characterId={}: {}",
+            clientSession.id(), actor.id(), actor.characterId(), failure.getMessage(), failure);
       }
     }
     if (!entries.isEmpty()) {
@@ -391,6 +372,28 @@ final class TownServiceRouter {
           clientSession,
           new Packet(3872, StageLifecycleNativeCodec.encode(3872, Map.of("Positions", entries))));
     }
+  }
+
+  private static void addVisibleActor(GameHandler game, Session clientSession, RoleBusinessFrames roleBusinessFrames,
+      List<Map<String, Object>> entries, Session actor) {
+    RoleBusinessFrames.Scene scene = actor.sceneIdentity();
+    float[] position = actor.scenePosition();
+    float[] direction = actor.sceneDirection();
+    if (scene == null || position == null || direction == null
+        || scene.actorSerial() != actor.playerSerial()) {
+      return;
+    }
+    CharacterDao.Character character = game.ctx.characters().findById((long) actor.characterId());
+    if (character == null) {
+      return;
+    }
+    game.ctx.sendPacket(
+        clientSession,
+        roleBusinessFrames.otherPlayer(
+            roleBusinessFrames.snapshot(actor.account(), character, actor.villageEntry()),
+            sceneAt(scene, position, direction)));
+    entries.add(VillagePositionStream.entry(scene.actorSerial(), position, direction));
+    subscribePosition(game, clientSession, actor, scene, position, direction);
   }
 
   static void subscribePosition(GameHandler game,

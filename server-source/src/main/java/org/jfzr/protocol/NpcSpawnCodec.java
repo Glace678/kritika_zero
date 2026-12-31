@@ -134,7 +134,7 @@ public final class NpcSpawnCodec {
     NpcSpawnCodec.Vec3 localVec3 = reader.vec3("Scale");
     NpcSpawnCodec.Flags currentFlags = readCreateNpcFlags(reader);
     reader.emptyStatus();
-    Map lookup = reader.bundle();
+    Map<Integer, Double> lookup = reader.bundle();
     NpcSpawnCodec.Buffs currentBuffs = reader.buffs();
     reader.end();
     return new NpcSpawnCodec.Decoded<>(
@@ -190,7 +190,7 @@ public final class NpcSpawnCodec {
     long localI64 = reader.i64("Hp");
     NpcSpawnCodec.Vec3 currentVec3 = u324 == -1 ? null : reader.vec3("Scale");
     NpcSpawnCodec.Buffs currentBuffs = reader.buffs();
-    Map lookup = reader.bundle();
+    Map<Integer, Double> lookup = reader.bundle();
     reader.end();
     return new NpcSpawnCodec.Decoded<>(
         new NpcSpawnCodec.CreatePopInfoNpc(
@@ -227,35 +227,15 @@ public final class NpcSpawnCodec {
       long endTimeMicrosSince1400,
       float duration,
       int randomSeed) {
-    public BuffInstance(
-        String buffId,
-        int level,
-        int serial,
-        int casterSerial,
-        int casterOwnerSerial,
-        int targetSerial,
-        long endTimeMicrosSince1400,
-        float duration,
-        int randomSeed) {
+    public BuffInstance {
       NpcSpawnFieldRules.validString(buffId);
       NpcSpawnFieldRules.finite(duration);
-      this.buffId = buffId;
-      this.level = level;
-      this.serial = serial;
-      this.casterSerial = casterSerial;
-      this.casterOwnerSerial = casterOwnerSerial;
-      this.targetSerial = targetSerial;
-      this.endTimeMicrosSince1400 = endTimeMicrosSince1400;
-      this.duration = duration;
-      this.randomSeed = randomSeed;
     }
   }
 
   public static record Buffs(List<NpcSpawnCodec.BuffInstance> list, int nextSerial) {
-    public Buffs(List<NpcSpawnCodec.BuffInstance> list, int nextSerial) {
+    public Buffs {
       list = List.copyOf(list);
-      this.list = list;
-      this.nextSerial = nextSerial;
     }
 
     public static NpcSpawnCodec.Buffs empty() {
@@ -285,28 +265,7 @@ public final class NpcSpawnCodec {
       NpcSpawnCodec.Flags flags,
       Map<Integer, Double> statusBundle,
       NpcSpawnCodec.Buffs buffs) {
-    public CreateNpc(
-        String npcId,
-        String teamId,
-        String defaultActionId,
-        String locationId,
-        int serial,
-        int masterSerial,
-        int requestSerial,
-        int ownerSerial,
-        long hp,
-        int mp,
-        long maxHp,
-        int maxMp,
-        int randomSeed,
-        int level,
-        int miscIndex,
-        NpcSpawnCodec.Vec2 position,
-        NpcSpawnCodec.Vec3 direction,
-        NpcSpawnCodec.Vec3 scale,
-        NpcSpawnCodec.Flags flags,
-        Map<Integer, Double> statusBundle,
-        NpcSpawnCodec.Buffs buffs) {
+    public CreateNpc {
       NpcSpawnFieldRules.validString(npcId);
       NpcSpawnFieldRules.validString(teamId);
       NpcSpawnFieldRules.validString(defaultActionId);
@@ -317,27 +276,6 @@ public final class NpcSpawnCodec {
       Objects.requireNonNull(flags);
       Objects.requireNonNull(buffs);
       statusBundle = NpcSpawnFieldRules.checkedValues(statusBundle);
-      this.npcId = npcId;
-      this.teamId = teamId;
-      this.defaultActionId = defaultActionId;
-      this.locationId = locationId;
-      this.serial = serial;
-      this.masterSerial = masterSerial;
-      this.requestSerial = requestSerial;
-      this.ownerSerial = ownerSerial;
-      this.hp = hp;
-      this.mp = mp;
-      this.maxHp = maxHp;
-      this.maxMp = maxMp;
-      this.randomSeed = randomSeed;
-      this.level = level;
-      this.miscIndex = miscIndex;
-      this.position = position;
-      this.direction = direction;
-      this.scale = scale;
-      this.flags = flags;
-      this.statusBundle = statusBundle;
-      this.buffs = buffs;
     }
   }
 
@@ -352,41 +290,18 @@ public final class NpcSpawnCodec {
       NpcSpawnCodec.Vec3 scale,
       NpcSpawnCodec.Buffs buffs,
       Map<Integer, Double> statusBundle) {
-    public CreatePopInfoNpc(
-        int index,
-        int serial,
-        int stageMasterSerial,
-        int randomSeed,
-        int miscIndex,
-        long maxHp,
-        long hp,
-        NpcSpawnCodec.Vec3 scale,
-        NpcSpawnCodec.Buffs buffs,
-        Map<Integer, Double> statusBundle) {
+    public CreatePopInfoNpc {
       if (miscIndex == -1 != (scale == null)) {
         throw new IllegalArgumentException("Scale condition does not match MiscIndex");
-      } else {
-        Objects.requireNonNull(buffs);
-        statusBundle = NpcSpawnFieldRules.checkedValues(statusBundle);
-        this.index = index;
-        this.serial = serial;
-        this.stageMasterSerial = stageMasterSerial;
-        this.randomSeed = randomSeed;
-        this.miscIndex = miscIndex;
-        this.maxHp = maxHp;
-        this.hp = hp;
-        this.scale = scale;
-        this.buffs = buffs;
-        this.statusBundle = statusBundle;
       }
+      Objects.requireNonNull(buffs);
+      statusBundle = NpcSpawnFieldRules.checkedValues(statusBundle);
     }
   }
 
   public static record Decoded<T>(T value, List<NpcSpawnCodec.Field> fields) {
-    public Decoded(T value, List<NpcSpawnCodec.Field> fields) {
+    public Decoded {
       fields = List.copyOf(fields);
-      this.value = (T) value;
-      this.fields = fields;
     }
   }
 
@@ -406,22 +321,17 @@ public final class NpcSpawnCodec {
       boolean createByClient) {}
 
   public static record Vec2(float x, float z) {
-    public Vec2(float x, float z) {
+    public Vec2 {
       NpcSpawnFieldRules.finite(x);
       NpcSpawnFieldRules.finite(z);
-      this.x = x;
-      this.z = z;
     }
   }
 
   public static record Vec3(float x, float y, float z) {
-    public Vec3(float x, float y, float z) {
+    public Vec3 {
       NpcSpawnFieldRules.finite(x);
       NpcSpawnFieldRules.finite(y);
       NpcSpawnFieldRules.finite(z);
-      this.x = x;
-      this.y = y;
-      this.z = z;
     }
   }
 

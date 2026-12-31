@@ -28,7 +28,7 @@ final class WaveCharacterState {
             statement.setString(2, prefKey);
             statement.setString(3, prefValue);
             statement.setLong(4, nowMillis);
-            statement.executeUpdate();
+            writeOne(statement);
           }
           return null;
         });
@@ -124,6 +124,12 @@ final class WaveCharacterState {
         });
   }
 
+  private static void writeOne(PreparedStatement statement) throws SQLException {
+    if (statement.executeUpdate() != 1) {
+      throw new SQLException("state change did not write one row");
+    }
+  }
+
   private static int updatedCount(PreparedStatement statement) throws SQLException {
     try (ResultSet changed = statement.executeQuery()) {
       if (!changed.next()) {
@@ -153,7 +159,7 @@ final class WaveCharacterState {
             statement.setString(3, stateValue == null ? "" : stateValue);
             statement.setInt(4, levelValue);
             statement.setLong(5, nowMillis);
-            statement.executeUpdate();
+            writeOne(statement);
           }
           return null;
         });
@@ -283,7 +289,7 @@ final class WaveCharacterState {
             statement.setString(3, status);
             statement.setInt(4, clearCount);
             statement.setLong(5, nowMillis);
-            statement.executeUpdate();
+            writeOne(statement);
           }
           return null;
         });

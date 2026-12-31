@@ -86,12 +86,16 @@ public final class EconomyTransaction {
       tx.execute("COMMIT");
       return result;
     } catch (Exception | Error original) {
-      try {
-        tx.execute("ROLLBACK");
-      } catch (SQLException rollback) {
-        original.addSuppressed(rollback);
-      }
+      rollback(tx, original);
       throw original;
+    }
+  }
+
+  private static void rollback(Statement tx, Throwable original) {
+    try {
+      tx.execute("ROLLBACK");
+    } catch (SQLException failure) {
+      original.addSuppressed(failure);
     }
   }
 
@@ -125,6 +129,9 @@ public final class EconomyTransaction {
       if (updateGameCharacter.executeUpdate() != 1) {
         throw new SQLException("Wallet not updated");
       }
+    }
+    if (wallet(connection, owner) != next) {
+      throw new SQLException("Gold wallet update did not persist exactly");
     }
     if (delta != 0L) {
       recordCurrencyChange(owner, EconomyAndProtocolValidator.Source.SHOP, old, delta, next);

@@ -36,12 +36,38 @@ public final class StageStartingPositionsRegression {
         require(reference.get(2).startsWith("Invalid configured stage spawn:"), "bad tuple rejected");
         require(reference.get(3).startsWith("Unknown stage spawn:"), "missing stage rejected");
         dao.preloadStartingPositions(connection);
+        verifyBossRankSnapshot(db);
       }
     }
     require(reference.equals(observe(dao)), "read-through reached the closed database");
     float[] returned = dao.startingPosition("point");
     returned[0] = -99;
     require(dao.startingPosition("point")[0] == 1f, "mutable result escaped the snapshot");
+  }
+
+  private static void verifyBossRankSnapshot(Database db) throws Exception {
+    var beforeImport = new StageInfoDao(db);
+    try {
+      beforeImport.bossNpc("ordinaryBoss");
+      throw new AssertionError("A missing source table was cached");
+    } catch (IllegalStateException expected) {
+      require(expected.getMessage().equals("Read NPC ranks failed"), "source error changed");
+    }
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE Npc(Id TEXT,Rank TEXT)");
+      sql.execute("INSERT INTO Npc VALUES('ordinaryBoss','boss'),('civilian','NORMAL'),(null,'BOSS')");
+    }
+    require(!beforeImport.bossNpc(null) && beforeImport.bossNpc("ordinaryBoss")
+        && !beforeImport.bossNpc("civilian"), "missing NamedNpc is a valid ordinary catalog");
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE NamedNpc(Id TEXT,Rank TEXT)");
+      sql.execute("INSERT INTO NamedNpc VALUES('specialBoss','BoSs'),('ordinaryBoss','BOSS')");
+    }
+    require(!beforeImport.bossNpc("specialBoss"), "existing immutable catalog view changed");
+    var refreshed = new StageInfoDao(db);
+    require(refreshed.bossNpc("specialBoss") && refreshed.bossNpc("ordinaryBoss")
+        && !refreshed.bossNpc("unknown"), "fresh catalog union or rank changed");
+    System.out.println("PASS static boss rank: retry, optional named source, case, immutable publication");
   }
 
   private static void populate(Statement sql) throws SQLException {

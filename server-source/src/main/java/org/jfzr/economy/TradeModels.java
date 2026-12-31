@@ -181,6 +181,7 @@ public final class TradeModels {
       stmt.execute(
           "INSERT OR IGNORE INTO economy_uid_seq(id,next_uid) VALUES(1," + SPLIT_UID_BASE + ")");
     }
+    long uid;
     try (PreparedStatement stmt =
             connection.prepareStatement(
                 "UPDATE economy_uid_seq SET next_uid=next_uid+1 WHERE id=1 RETURNING next_uid-1");
@@ -188,8 +189,10 @@ public final class TradeModels {
       if (!rows.next()) {
         throw new SQLException("Failed to allocate split UID");
       }
-      return rows.getLong(1);
+      uid = rows.getLong(1);
     }
+    EscrowInventoryReceipts.requireSequence(connection, Math.addExact(uid, 1L));
+    return uid;
   }
 
   public static int allocateFreeSlot(
@@ -223,15 +226,19 @@ public final class TradeModels {
       stmt.setLong(1, ownerId);
       stmt.setInt(2, tab);
       try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          int slot = rows.getInt(1);
-          if (slot >= 0 && slot < capacity) {
-            taken.set(slot);
-          }
-        }
+        collectOccupied(rows, taken, capacity);
       }
     }
     return taken;
+  }
+
+  private static void collectOccupied(ResultSet rows, BitSet taken, int capacity) throws SQLException {
+    while (rows.next()) {
+      int slot = rows.getInt(1);
+      if (slot >= 0 && slot < capacity) {
+        taken.set(slot);
+      }
+    }
   }
 
   public static boolean inventoryHasUid(Connection connection, long uid) throws SQLException {
@@ -460,6 +467,7 @@ public final class TradeModels {
       }
     }
     EscrowMetadataSnapshot.restore(connection, ownerId, newRowId, item.itemUid());
+    EscrowInventoryReceipts.requireRestored(connection, ownerId, slot, item);
   }
 
   public static void discardEscrowMetadata(Connection connection, long itemUid)
@@ -504,6 +512,11 @@ public final class TradeModels {
       EscrowMetadataSnapshot.capture(connection, ownerId, row.rowId(), escrowUid);
     }
     deductInventoryRow(connection, ownerId, row.rowId(), row.held(), count);
+    if (count == row.held()) {
+      EscrowInventoryReceipts.requireRemoved(connection, row.rowId(), uid);
+    } else if (!row.remaining(count).equals(querySingleInventoryRow(connection, sql, ownerId, tab, slotIndex))) {
+      throw new SQLException("Escrow deduction did not retain the exact remaining item");
+    }
     return new EscrowedItemSpec(
         escrowUid, uid, row.itemId(), row.itemRowId(), row.grade(),
         row.durability(), count, row.enhance(), row.opt(), row.tab(), row.slot());
@@ -512,7 +525,12 @@ public final class TradeModels {
   private record InventoryRow(
       long rowId, long serial, long serialHi, String itemId, long itemRowId, String grade,
       double durability, int held, int enhance, String opt, int tab, int slot,
-      String expireTime, String bindType, String inventoryTab, int isBound) {}
+      String expireTime, String bindType, String inventoryTab, int isBound) {
+    InventoryRow remaining(int taken) {
+      return new InventoryRow(rowId, serial, serialHi, itemId, itemRowId, grade, durability,
+          held - taken, enhance, opt, tab, slot, expireTime, bindType, inventoryTab, isBound);
+    }
+  }
 
   private static InventoryRow querySingleInventoryRow(
       Connection connection, String sql, long ownerId, int tab, int slotIndex) throws SQLException {
@@ -582,6 +600,9 @@ public final class TradeModels {
     if (updated != 1) {
       throw new IllegalStateException("Concurrent wallet update for " + column);
     }
+    if (readCharacterCurrency(connection, ownerId, column) != next) {
+      throw new SQLException("Wallet update did not persist exactly for " + column);
+    }
     EconomyTransaction.recordCurrencyChange(
         ownerId, org.jfzr.fairplay.EconomyAndProtocolValidator.Source.MARKET, current, delta, next);
     return next;
@@ -612,10 +633,7 @@ public final class TradeModels {
       try {
         return EconomyTransaction.write(db, work::run);
       } catch (SQLException busy) {
-        if (!isBusy(busy) || attempt >= BUSY_RETRY_LIMIT) {
-          throw busy;
-        }
-        pauseRetry(attempt);
+        retryAfter(busy, attempt);
       }
     }
   }
@@ -629,7 +647,10 @@ public final class TradeModels {
     return msg != null && (msg.contains("SQLITE_BUSY") || msg.contains("database is locked"));
   }
 
-  private static void pauseRetry(int attempt) {
+  private static void retryAfter(SQLException busy, int attempt) throws SQLException {
+    if (!isBusy(busy) || attempt >= BUSY_RETRY_LIMIT) {
+      throw busy;
+    }
     try {
       Thread.sleep(BUSY_RETRY_MS * Math.min(attempt, 5));
     } catch (InterruptedException interrupted) {

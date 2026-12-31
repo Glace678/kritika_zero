@@ -131,11 +131,12 @@ public final class SaveGuardianService implements AutoCloseable {
               DriverManager.getConnection("jdbc:sqlite:" + db.toUri() + "?mode=rw");
           Statement stmt = connection.createStatement()) {
         stmt.execute("PRAGMA busy_timeout=3000");
+        boolean incremental;
         try (ResultSet mode = stmt.executeQuery("PRAGMA auto_vacuum")) {
-          if (mode.next() && mode.getInt(1) == 2) {
-            mode.close();
-            stmt.execute("PRAGMA incremental_vacuum(64)");
-          }
+          incremental = mode.next() && mode.getInt(1) == 2;
+        }
+        if (incremental) {
+          stmt.execute("PRAGMA incremental_vacuum(64)");
         }
         int result =
             connection
@@ -195,7 +196,7 @@ public final class SaveGuardianService implements AutoCloseable {
     Path manifest =
         dir.resolve(String.format(java.util.Locale.ROOT, "%016d-%s.idx", next, hash(body)));
     store(manifest, body);
-    rotate();
+    rotate(manifest, index);
     return manifest;
   }
 
@@ -269,30 +270,27 @@ public final class SaveGuardianService implements AutoCloseable {
   }
 
   private List<String> verifyIndex(Path manifest) throws Exception {
-    if (Files.isSymbolicLink(manifest)
-        || Files.size(manifest) > 16_777_216
-        || !manifest.toString().endsWith(hash(Files.readAllBytes(manifest)) + ".idx")) {
+    byte[] index = checkedRead(manifest, 16_777_216);
+    if (!manifest.getFileName().toString().endsWith(hash(index) + ".idx")) {
       throw new java.io.IOException("Snapshot index mismatch");
     }
-
-    List<String> ids = Files.readAllLines(manifest);
-    if (ids.isEmpty()
-        || ids.stream().anyMatch(verifyIndexKey -> !verifyIndexKey.matches("[0-9a-f]{64}"))) {
+    String body = new String(index, java.nio.charset.StandardCharsets.US_ASCII);
+    List<String> ids = List.of(body.split("\n", -1));
+    if (ids.stream().anyMatch(id -> !id.matches("[0-9a-f]{64}"))) {
       throw new java.io.IOException("Bad snapshot index");
     }
-
     return ids;
   }
 
-  private void rotate() throws Exception {
+private void rotate(Path newest, List<String> sealed) throws Exception {
     var all = indexes();
     if (all.size() <= retain) {
       return;
     }
 
-    Set<String> keep = new HashSet<>();
-    for (Path currentPath : all.subList(0, retain)) {
-      keep.addAll(verifyIndex(currentPath));
+    Set<String> keep = retainedBlocks(all.subList(0, retain), newest, sealed);
+    if (keep == null) {
+      return;
     }
 
     for (Path localPath : all.subList(retain, all.size())) {
@@ -309,19 +307,34 @@ public final class SaveGuardianService implements AutoCloseable {
     }
   }
 
+  private Set<String> retainedBlocks(List<Path> snapshots, Path newest, List<String> sealed) throws Exception {
+    Set<String> keep = new HashSet<>(sealed);
+    try {
+      for (Path manifest : snapshots) {
+        if (manifest.equals(newest)) {
+          continue;
+        }
+        // A well-formed index is not proof that its blocks can restore a save.
+        inspect(db, manifest.getFileName().toString());
+        keep.addAll(verifyIndex(manifest));
+      }
+    } catch (java.io.IOException | IllegalArgumentException incomplete) {
+      LoggerFactory.getLogger(getClass())
+          .warn("Keeping older save snapshots until the retained set is complete", incomplete);
+      return null;
+    }
+    return keep;
+  }
+
   private boolean rebuild(Path manifest, Path candidate) throws Exception {
+    var ids = verifyIndex(manifest);
     try (var out = Files.newOutputStream(candidate)) {
-      for (String id : verifyIndex(manifest)) {
-        Path block = dir.resolve(id + ".blk");
-        if (Files.isSymbolicLink(block) || Files.size(block) > CHUNK) {
+      for (int position = 0; position < ids.size(); position++) {
+        String id = ids.get(position);
+        byte[] bytes = checkedRead(dir.resolve(id + ".blk"), CHUNK);
+        if ((position + 1 < ids.size() && bytes.length != CHUNK) || !id.equals(hash(bytes))) {
           return false;
         }
-
-        byte[] bytes = Files.readAllBytes(block);
-        if (!id.equals(hash(bytes))) {
-          return false;
-        }
-
         out.write(bytes);
       }
     }
@@ -347,22 +360,34 @@ public final class SaveGuardianService implements AutoCloseable {
     }
 
     for (Path manifest : snapshots) {
-      Path candidate = Files.createTempFile(dir, "recovered-", ".sqlite");
-      try {
-        try {
-          if (!rebuild(manifest, candidate)) {
-            continue;
-          }
-        } catch (java.io.IOException bad) {
-          continue;
-        }
-        install(candidate);
+      if (recoverSnapshot(manifest)) {
         return true;
-      } finally {
-        removeTemp(candidate);
       }
     }
     throw new IllegalStateException("No verified snapshot; original preserved");
+  }
+
+  private boolean recoverSnapshot(Path manifest) throws Exception {
+    Path candidate = Files.createTempFile(dir, "recovered-", ".sqlite");
+    try {
+      if (!validRecoveryCandidate(manifest, candidate)) {
+        return false;
+      }
+      install(candidate);
+      return true;
+    } finally {
+      removeTemp(candidate);
+    }
+  }
+
+  private boolean validRecoveryCandidate(Path manifest, Path candidate) throws Exception {
+    try {
+      return rebuild(manifest, candidate);
+    } catch (java.io.IOException | IllegalArgumentException invalid) {
+      LoggerFactory.getLogger(getClass())
+          .warn("Ignoring incomplete local snapshot: {}", manifest.getFileName(), invalid);
+      return false;
+    }
   }
 
   private void install(Path candidate) throws Exception {
@@ -393,7 +418,7 @@ public final class SaveGuardianService implements AutoCloseable {
   }
 
   @Override
-  public synchronized void close() throws Exception {
+  public synchronized void close() throws java.io.IOException {
     scheduler.shutdownNow();
     lock.release();
     channel.close();

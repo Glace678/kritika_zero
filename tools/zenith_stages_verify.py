@@ -54,7 +54,11 @@ def launch(args, output):
     classes.mkdir()
     libs = os.pathsep.join((str(args.jar), str(ROOT / "app/lib/*")))
     sources = sorted(JAVA_TEST.glob("*.java"))
-    compile_tests = ["javac", "--release", "21", "-encoding", "UTF-8", "-cp", libs, "-d", str(classes)]
+    # Stage tests also use helpers from sibling packages; compile the complete original list.
+    compile_tests = [
+        "javac", "--release", "21", "-encoding", "UTF-8", "-cp", libs,
+        "--source-path", str(ROOT / "server-source/src/test/java"), "-d", str(classes),
+    ]
     with (output / "tests-compile.log").open("wb") as log:
         subprocess.run([*compile_tests, *map(str, sources)], stdout=log, stderr=subprocess.STDOUT,
                        check=True, cwd=output)

@@ -215,12 +215,21 @@ public final class QuestRawXmlImportRegression {
 
   private static void rejectProgressionWrite(Database db, java.sql.Statement sql, Path resource, String fault)
       throws Exception {
-    String target = switch (fault) {
-      case "curve-ignore" -> "INSERT ON character_exp_curve WHEN NEW.level=2";
-      case "maximum-ignore" -> "INSERT ON gameplay_setting WHEN NEW.key='progression.max_level'";
+    String definition = switch (fault) {
+      case "curve-ignore" -> "BEFORE INSERT ON character_exp_curve WHEN NEW.level=2 BEGIN SELECT RAISE(IGNORE); END";
+      case "maximum-ignore" -> "BEFORE INSERT ON gameplay_setting WHEN NEW.key='progression.max_level' "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "curve-rewrite" -> "AFTER INSERT ON character_exp_curve WHEN NEW.level=2 "
+          + "BEGIN UPDATE character_exp_curve SET required_exp=9999999 WHERE level=NEW.level; END";
+      case "curve-source" -> "AFTER INSERT ON character_exp_curve WHEN NEW.level=2 "
+          + "BEGIN UPDATE character_exp_curve SET source='wrong' WHERE level=NEW.level; END";
+      case "maximum-rewrite" -> "AFTER INSERT ON gameplay_setting WHEN NEW.key='progression.max_level' "
+          + "BEGIN UPDATE gameplay_setting SET value='2' WHERE key=NEW.key; END";
+      case "maximum-source" -> "AFTER INSERT ON gameplay_setting WHEN NEW.key='progression.max_level' "
+          + "BEGIN UPDATE gameplay_setting SET source='wrong' WHERE key=NEW.key; END";
       default -> throw new IllegalArgumentException(fault);
     };
-    sql.execute("CREATE TRIGGER rejected_progression BEFORE " + target + " BEGIN SELECT RAISE(IGNORE); END");
+    sql.execute("CREATE TRIGGER rejected_progression " + definition);
     try {
       org.jfzr.data.ProgressionMigration.apply(db, resource.toString());
       throw new AssertionError("false successful ordinary progression " + fault + " rows="
@@ -251,6 +260,8 @@ public final class QuestRawXmlImportRegression {
         check(rows.next() && rows.getInt(1) == index + 1, "missing original level");
         long expected = index == 0 ? 123456 : values.get(index);
         check(rows.getLong(2) == expected, "source experience mismatch");
+        String source = index == 0 ? "administrator" : "ExpTable.xml#ExpTable[" + index + "]";
+        check(source.equals(rows.getString(3)), "curve source mismatch");
       }
       check(!rows.next(), "extra levels");
     }
@@ -297,13 +308,7 @@ public final class QuestRawXmlImportRegression {
         insert.setString(1, local);
         insert.executeUpdate();
       }
-      String trigger = switch (fault) {
-        case "title-ignore" -> "INSERT ON quest_title_definition WHEN NEW.title_id='"
-            + rejected.replace("'", "''") + "'";
-        case "marker-ignore" -> "INSERT ON gameplay_import_state WHEN NEW.source='quest-title-v1'";
-        default -> throw new IllegalArgumentException(fault);
-      };
-      sql.execute("CREATE TRIGGER ignored_title BEFORE " + trigger + " BEGIN SELECT RAISE(IGNORE); END");
+      sql.execute("CREATE TRIGGER ignored_title " + titleFaultTrigger(fault, rejected));
       try {
         org.jfzr.data.QuestAuxiliaryMigration.apply(db, resource.toString());
         throw new AssertionError("false successful title catalog " + fault + " rows=" + titleCount(sql));
@@ -323,6 +328,21 @@ public final class QuestRawXmlImportRegression {
       System.out.println("PASS actual title catalog " + expected.size()
           + " rows with write rollback, exact retry and replay");
     }
+  }
+
+  private static String titleFaultTrigger(String fault, String rejected) {
+    String key = rejected.replace("'", "''");
+    String match = " ON quest_title_definition WHEN NEW.title_id='" + key + "' ";
+    return switch (fault) {
+      case "title-ignore" -> "BEFORE INSERT" + match + "BEGIN SELECT RAISE(IGNORE); END";
+      case "marker-ignore" -> "BEFORE INSERT ON gameplay_import_state WHEN NEW.source='quest-title-v1' "
+          + "BEGIN SELECT RAISE(IGNORE); END";
+      case "title-rewrite" -> "AFTER INSERT" + match
+          + "BEGIN UPDATE quest_title_definition SET definition_xml='wrong' WHERE title_id=NEW.title_id; END";
+      case "title-source" -> "AFTER INSERT" + match
+          + "BEGIN UPDATE quest_title_definition SET source='wrong' WHERE title_id=NEW.title_id; END";
+      default -> throw new IllegalArgumentException(fault);
+    };
   }
 
   private static java.util.Set<String> titleIds(Path resource) throws Exception {

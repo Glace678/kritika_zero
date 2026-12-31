@@ -157,66 +157,71 @@ final class GameMessageDelivery {
         return;
       }
     }
-    if (!ProgressionSync.isCapturedExperience(context, clientSession, inputPacket)) {
-      inputPacket = NpcVitalSync.rewrite(context, clientSession, inputPacket);
-      inputPacket = ProgressionSync.rewrite(context, clientSession, inputPacket);
-      inputPacket = InventoryCapacitySync.rewrite(context, clientSession, inputPacket);
-      inputPacket = TownCombatPowerSync.rewrite(context, inputPacket);
-      inputPacket = QuestEquipUnlockSnapshot.rewrite(context, clientSession, inputPacket);
-      if (inputPacket.opcode() == 61256) {
-        inputPacket = this.rewriteCashInfo(clientSession, inputPacket);
-      }
+    if (ProgressionSync.isCapturedExperience(context, clientSession, inputPacket)) {
+      return;
+    }
+    inputPacket = rewriteGameplay(clientSession, inputPacket);
+    logInventoryDefinition(inputPacket);
+    if (!allowInventory) {
+      inputPacket = InventoryItemMetadataSync.rewrite(context, clientSession, inputPacket);
+    }
+    if (clientSession.gate() == null
+        || !clientSession.gate().intercept(inputPacket.opcode(), inputPacket.body())) {
+      context.sendRaw(clientSession, inputPacket);
+    }
+  }
 
-      inputPacket = EquipmentSync.rewrite(clientSession, inputPacket);
-      inputPacket = TutorialProgressSync.rewrite(context, clientSession, inputPacket);
-      inputPacket = StageLicenseSync.rewrite(context, clientSession, inputPacket);
-      inputPacket = QuestLoginSync.rewrite(context, clientSession, inputPacket);
-      if (inputPacket.opcode() == 16326) {
-        try {
-          inputPacket =
-              new Packet(
-                  inputPacket.opcode(),
-                  TutorialNoticeCodec.merge(
-                      inputPacket.body(), context.features().db().suppressedTutorialNotices()));
-        } catch (IllegalArgumentException illegalArgumentException) {
-          log.warn(
-              "[TutorialNotice] appearance layout not rewritten: {}",
-              illegalArgumentException.getMessage());
-        }
-      }
+  private Packet rewriteGameplay(Session clientSession, Packet packet) {
+    packet = NpcVitalSync.rewrite(context, clientSession, packet);
+    packet = ProgressionSync.rewrite(context, clientSession, packet);
+    packet = InventoryCapacitySync.rewrite(context, clientSession, packet);
+    packet = TownCombatPowerSync.rewrite(context, packet);
+    packet = QuestEquipUnlockSnapshot.rewrite(context, clientSession, packet);
+    if (packet.opcode() == 61256) {
+      packet = rewriteCashInfo(clientSession, packet);
+    }
+    packet = EquipmentSync.rewrite(clientSession, packet);
+    packet = TutorialProgressSync.rewrite(context, clientSession, packet);
+    packet = StageLicenseSync.rewrite(context, clientSession, packet);
+    packet = QuestLoginSync.rewrite(context, clientSession, packet);
+    return rewriteTutorialNotice(packet);
+  }
 
-      if (inputPacket.opcode() == 60812 && WireDiagnostics.frames()) {
-        byte[] currentBody = inputPacket.body();
-        long identifier = -1L;
-        if (currentBody != null && currentBody.length >= 279) {
-          identifier =
-              (long) currentBody[275] & 255L
-                  | ((long) currentBody[276] & 255L) << 8
-                  | ((long) currentBody[277] & 255L) << 16
-                  | ((long) currentBody[278] & 255L) << 24;
-        }
+  private Packet rewriteTutorialNotice(Packet packet) {
+    if (packet.opcode() != 16326) {
+      return packet;
+    }
+    try {
+      return new Packet(
+          packet.opcode(),
+          TutorialNoticeCodec.merge(
+              packet.body(), context.features().db().suppressedTutorialNotices()));
+    } catch (IllegalArgumentException failure) {
+      log.warn("[TutorialNotice] appearance layout not rewritten: {}", failure.getMessage());
+      return packet;
+    }
+  }
 
-        StringBuilder textBuilder = new StringBuilder();
-        if (currentBody != null) {
-          for (int index = 0; index < currentBody.length && index < 24; index++) {
-            textBuilder.append(String.format("%02x", currentBody[index] & 255));
-          }
-        }
-
-        log.info(
-            "[ed8c] len={} reason={} head={}",
-            new Object[] {currentBody == null ? -1 : currentBody.length, identifier, textBuilder});
-      }
-
-      if (!allowInventory) {
-        inputPacket = InventoryItemMetadataSync.rewrite(context, clientSession, inputPacket);
-      }
-
-      if (clientSession.gate() == null
-          || !clientSession.gate().intercept(inputPacket.opcode(), inputPacket.body())) {
-        context.sendRaw(clientSession, inputPacket);
+  private static void logInventoryDefinition(Packet packet) {
+    if (packet.opcode() != 60812 || !WireDiagnostics.frames()) {
+      return;
+    }
+    byte[] body = packet.body();
+    long identifier = -1L;
+    if (body != null && body.length >= 279) {
+      identifier =
+          (long) body[275] & 255L
+              | ((long) body[276] & 255L) << 8
+              | ((long) body[277] & 255L) << 16
+              | ((long) body[278] & 255L) << 24;
+    }
+    StringBuilder head = new StringBuilder();
+    if (body != null) {
+      for (int i = 0; i < body.length && i < 24; i++) {
+        head.append(String.format("%02x", body[i] & 255));
       }
     }
+    log.info("[ed8c] len={} reason={} head={}", body == null ? -1 : body.length, identifier, head);
   }
 
   void sendWorldStatus(Session clientSession) {

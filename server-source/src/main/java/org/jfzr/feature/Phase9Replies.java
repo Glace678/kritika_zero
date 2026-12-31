@@ -17,40 +17,37 @@ final class Phase9Replies {
 
   private static void selectionReply(
       Phase9Endgame phase9Endgame, PacketWriter packetWriter, int op, int actor) throws Exception {
-    int kind = 0, active = 0;
-    String id = "";
-    long exp = 0;
-    try (var currentConnection = phase9Endgame.db.open();
-        var findP =
-            currentConnection.prepareStatement(
-                "SELECT kind,active,id,expires FROM p9_selection WHERE owner=?")) {
-      findP.setLong(1, phase9Endgame.who);
-      try (var rs = findP.executeQuery()) {
-        if (rs.next()) {
-          kind = rs.getInt(1);
-          active = rs.getInt(2);
-          id = rs.getString(3);
-          long seconds = rs.getLong(4);
-          if (seconds != Long.MAX_VALUE) {
-            exp =
-                LoginProtocolCodec.appleMicroseconds(
-                    java.time.LocalDateTime.ofEpochSecond(seconds, 0, java.time.ZoneOffset.UTC));
-          }
-        }
-      }
-    }
-    packetWriter.u32(kind);
+    var selection = readSelection(phase9Endgame);
+    packetWriter.u32(selection.kind());
     if (op == 0xE292) {
-      packetWriter.u8(active).u32(actor);
+      packetWriter.u8(selection.active()).u32(actor);
     }
 
-    wide(packetWriter, id);
+    wide(packetWriter, selection.id());
     if (op == 0xE292 || op == 0x31E4) {
-      time(packetWriter, "ExpireTime", exp);
+      time(packetWriter, "ExpireTime", selection.expiration());
     }
 
     if (op != 0x9631) {
       time(packetWriter, "CoolDownEndTime", 0);
+    }
+  }
+
+  private record Selection(int kind, int active, String id, long expiration) {}
+
+  private static Selection readSelection(Phase9Endgame game) throws Exception {
+    try (var connection = game.db.open();
+        var query = connection.prepareStatement("SELECT kind,active,id,expires FROM p9_selection WHERE owner=?")) {
+      query.setLong(1, game.who);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return new Selection(0, 0, "", 0);
+        }
+        long seconds = rows.getLong(4);
+        long expiration = seconds == Long.MAX_VALUE ? 0 : LoginProtocolCodec.appleMicroseconds(
+            java.time.LocalDateTime.ofEpochSecond(seconds, 0, java.time.ZoneOffset.UTC));
+        return new Selection(rows.getInt(1), rows.getInt(2), rows.getString(3), expiration);
+      }
     }
   }
 

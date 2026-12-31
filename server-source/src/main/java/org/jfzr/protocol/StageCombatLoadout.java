@@ -5,7 +5,11 @@
 package org.jfzr.protocol;
 
 import java.nio.file.Path;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.HashMap;
 import org.jfzr.combat.DamageFormulaEngine;
+import org.jfzr.balance.SingleplayerBalanceProfile;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.data.Database;
@@ -57,26 +61,7 @@ final class StageCombatLoadout {
     room.modifiers.clear();
     room.geometry.reset();
     room.physics.clear();
-    var balanceProfile = org.jfzr.balance.SingleplayerBalanceProfile.resolve(db.solo());
-    room.toughness.configure(db, resources, room.towerSession.current != null ? "NORMAL" : difficulty, balanceProfile);
-    room.geometry.useVerticalTravel(room.toughness.enabled());
-    var data = FormulaTables.load(resources);
-    room.formulas =
-        new NpcCombatStatsResolver(
-            db,
-            data,
-            room.towerSession.current != null ? room.towerSession.current.level() : stageLevel,
-            room.towerSession.current != null ? "NORMAL" : difficulty,
-            room.towerSession.current != null,
-            balanceProfile);
-    room.damageEngine = new DamageFormulaEngine(data, balanceProfile, Boolean.getBoolean("jfzr.p14.zenithDamage"));
-    room.soloRaid =
-        db.solo().enabled()
-                && Boolean.getBoolean("jfzr.p9.raid")
-                && room.towerSession.current == null
-                && clientSession.currentStage() != null
-            ? org.jfzr.feature.SoloRaidDirector.catalog(resources).get(clientSession.currentStage())
-            : null;
+    configureBattle(room, db, resources, clientSession, stageLevel, difficulty);
     room.raidStarted = System.nanoTime();
     room.boundRun = clientSession.dungeonRunId();
     room.boundStage = clientSession.currentStage();
@@ -84,6 +69,25 @@ final class StageCombatLoadout {
     room.casts.bindPractice(db, resources, clientSession);
     room.roster.opponents.clear();
     room.roster.phaseStarted.clear();
+  }
+
+  private static void configureBattle(StageCombatState room, Database db, Path resources,
+      Session clientSession, int stageLevel, String difficulty) {
+    var balanceProfile = SingleplayerBalanceProfile.resolve(db.solo());
+    var tower = room.towerSession.current;
+    String battleDifficulty = tower != null ? "NORMAL" : difficulty;
+    int battleLevel = tower != null ? tower.level() : stageLevel;
+    room.toughness.configure(db, resources, battleDifficulty, balanceProfile);
+    room.geometry.useVerticalTravel(room.toughness.enabled());
+    var data = FormulaTables.load(resources);
+    room.formulas = new NpcCombatStatsResolver(
+        db, data, battleLevel, battleDifficulty, tower != null, balanceProfile);
+    room.damageEngine =
+        new DamageFormulaEngine(data, balanceProfile, Boolean.getBoolean("jfzr.p14.zenithDamage"));
+    room.soloRaid = db.solo().enabled() && Boolean.getBoolean("jfzr.p9.raid")
+            && tower == null && clientSession.currentStage() != null
+        ? org.jfzr.feature.SoloRaidDirector.catalog(resources).get(clientSession.currentStage())
+        : null;
   }
 
   static void bindSpawn(StageCombatState room,
@@ -112,37 +116,13 @@ final class StageCombatLoadout {
       room.sectors.alive.remove(serial);
     }
 
-    if (room.towerSession.current != null) {
-      var floor = room.towerSession.current.rule();
-      var actor = stats.actor();
-      var vals = new java.util.HashMap<>(actor.stats());
-      vals.computeIfPresent("AttackPower", (bindSpawnKey, v) -> v * floor.attack());
-      vals.put("DamageMinusRate", floor.reduction());
-      double hp = stats.maxHp() * floor.hp();
-      if (!Double.isFinite(hp) || hp > Long.MAX_VALUE) {
-        throw new IllegalArgumentException("Tower HP overflow");
-      }
-
-      stats =
-          new NpcCombatStatsResolver.Stats(
-              Math.max(1, (long) hp),
-              new DamageFormulaEngine.Actor(room.towerSession.current.level(), false, actor.rank(), vals));
-    }
-    if (room.soloRaid != null) {
-      var currentActor = stats.actor();
-      var tuned = new java.util.HashMap<>(currentActor.stats());
-      tuned.computeIfPresent("AttackPower", (ignoredStatusKey, v) -> v * room.soloRaid.attackScale());
-      stats =
-          new NpcCombatStatsResolver.Stats(
-              Math.max(1, Math.round(stats.maxHp() * room.soloRaid.hpScale())),
-              new DamageFormulaEngine.Actor(
-                  currentActor.level(), false, currentActor.rank(), tuned));
-    }
+    stats = towerStats(room, stats);
+    stats = raidStats(room, stats);
     room.roster.opponents.put(serial, new StageMonsterRoster.Opponent(npc, stats));
     room.toughness.register(serial, npc, stats);
     // ServerFrameCatalog explicitly excludes both spawn opcodes. sendRaw calls this on the
     // newly synthesized spawn body for THIS room, before encryption and delivery.
-    var buffer = java.nio.ByteBuffer.wrap(scene).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    var buffer = ByteBuffer.wrap(scene).order(ByteOrder.LITTLE_ENDIAN);
     double remaining = room.roster.monsterHp(serial);
     long shown =
         remaining < 0 ? stats.maxHp() : (long) Math.clamp(remaining, 0d, (double) stats.maxHp());
@@ -153,5 +133,37 @@ final class StageCombatLoadout {
     }
 
     room.monsterHealth.setMaximum(serial, (double) stats.maxHp());
+  }
+
+  private static NpcCombatStatsResolver.Stats towerStats(
+      StageCombatState room, NpcCombatStatsResolver.Stats stats) {
+    var tower = room.towerSession.current;
+    if (tower == null) {
+      return stats;
+    }
+    var floor = tower.rule();
+    var actor = stats.actor();
+    var values = new HashMap<>(actor.stats());
+    values.computeIfPresent("AttackPower", (name, value) -> value * floor.attack());
+    values.put("DamageMinusRate", floor.reduction());
+    double hp = stats.maxHp() * floor.hp();
+    if (!Double.isFinite(hp) || hp > Long.MAX_VALUE) {
+      throw new IllegalArgumentException("Tower HP overflow");
+    }
+    return new NpcCombatStatsResolver.Stats(Math.max(1, (long) hp),
+        new DamageFormulaEngine.Actor(tower.level(), false, actor.rank(), values));
+  }
+
+  private static NpcCombatStatsResolver.Stats raidStats(
+      StageCombatState room, NpcCombatStatsResolver.Stats stats) {
+    if (room.soloRaid == null) {
+      return stats;
+    }
+    var actor = stats.actor();
+    var values = new HashMap<>(actor.stats());
+    values.computeIfPresent("AttackPower", (name, value) -> value * room.soloRaid.attackScale());
+    return new NpcCombatStatsResolver.Stats(
+        Math.max(1, Math.round(stats.maxHp() * room.soloRaid.hpScale())),
+        new DamageFormulaEngine.Actor(actor.level(), false, actor.rank(), values));
   }
 }

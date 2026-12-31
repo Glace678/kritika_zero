@@ -5,6 +5,9 @@
 """Regression for interrupted publication and removed resources, independent of game data."""
 
 import importlib.util
+import hashlib
+import sqlite3
+from contextlib import closing
 import errno
 import os
 import subprocess
@@ -56,6 +59,62 @@ class Packaging(unittest.TestCase):
             with self.assertRaises(OSError):
                 build.publish_jar(cls, res, jar, None)
             self.assert_unchanged(root, jar, before)
+
+    def test_purchase_seed_key_index_is_generated_deterministically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cls, res, jar = root / "classes", root / "resources", root / "output.jar"
+            cls.mkdir()
+            res.mkdir()
+            (cls / "Unit.class").write_bytes(b"fixture-class")
+            seed = res / "direct_purchase_business_defaults.sql"
+            seed.write_text(
+                """
+                CREATE TEMP VIEW authored_direct_purchase_product AS SELECT 42 AS oid_product;
+                CREATE TEMP VIEW authored_direct_purchase_catalog_entry AS SELECT 0 AS ordinal;
+                CREATE TEMP VIEW authored_direct_purchase_relation AS SELECT '42' AS parent_oid_product, '0' AS ordinal;
+                CREATE TEMP VIEW authored_direct_purchase_seed_source AS
+                  SELECT 'owned-source' AS source_sha256,'owned-body' AS source_body_sha256,
+                         1 AS entry_count,1 AS product_count;
+                """, encoding="utf-8"
+            )
+            stamp = build.release_stamp("1735689600")
+            build.publish_jar(cls, res, jar, None, stamp)
+            before = jar.read_bytes()
+            with zipfile.ZipFile(jar) as archive:
+                index = archive.read("direct_purchase_seed_key_index.sql").decode("utf-8")
+                self.assertEqual(archive.read(seed.name), seed.read_bytes())
+            self.assertTrue(index.startswith("-- direct-purchase-source-sha256 "
+                                             + hashlib.sha256(seed.read_bytes()).hexdigest()))
+            self.check_key_query(index)
+            build.publish_jar(cls, res, jar, None, stamp)
+            self.assert_unchanged(root, jar, before)
+            # Invalid authored counts fail while staging, not after replacing the runnable old JAR.
+            text = seed.read_text("utf-8").replace("1 AS entry_count", "2 AS entry_count")
+            seed.write_text(text, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "key index"):
+                build.publish_jar(cls, res, jar, None, stamp)
+            self.assert_unchanged(root, jar, before)
+
+    def check_key_query(self, index):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY);
+                CREATE TABLE direct_purchase_catalog_entry(ordinal INTEGER PRIMARY KEY);
+                CREATE TABLE direct_purchase_relation(parent_oid_product INTEGER,ordinal INTEGER);
+                CREATE TABLE direct_purchase_seed_source(
+                    source_sha256 TEXT,source_body_sha256 TEXT,entry_count INTEGER,product_count INTEGER);
+                INSERT INTO direct_purchase_product VALUES(42),(999);
+                INSERT INTO direct_purchase_catalog_entry VALUES(0);
+                INSERT INTO direct_purchase_relation VALUES(42,0);
+                INSERT INTO direct_purchase_seed_source VALUES('owned-source','owned-body',1,1);
+            """)
+            self.assertEqual(db.execute(index).fetchone(), (1, 1, 1, 1))
+            db.execute("DELETE FROM direct_purchase_catalog_entry")
+            db.execute("INSERT INTO direct_purchase_catalog_entry VALUES(999)")
+            self.assertEqual(db.execute(index).fetchone(), (1, 1, 1, 0))
+            db.execute("UPDATE direct_purchase_seed_source SET source_sha256='owned-other'")
+            self.assertEqual(db.execute(index).fetchone()[:3], (1, 0, 0))
 
     def test_deep_output_can_publish_long_compiled_class_names(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -20,6 +20,7 @@ final class AiRoomDrainRegression {
     scheduledTicksAlignToMonotonicHighWaterMark();
     rollbackEventTimestampsPreserveHoldAndCounterWindows();
     terminalActorsDoNotPoll();
+    terminalReservationsRearm();
     var observed = new AtomicReference<CountDownLatch>();
     var existing = workers();
     try (var room = new MonsterAiScheduler(20, 1, () -> {
@@ -42,6 +43,10 @@ final class AiRoomDrainRegression {
   }
 
   public static void main(String[] args) {
+    if (args.length == 1 && "terminal-tokens".equals(args[0])) {
+      terminalReservationsRearm();
+      return;
+    }
     if (args.length != 1 || !(args[0].equals("same") || args[0].equals("replace"))) {
       throw new IllegalArgumentException("Expected same or replace ordinary actor membership");
     }
@@ -289,6 +294,45 @@ final class AiRoomDrainRegression {
       require(next.isAlive() && next != old, "new actor failed to rearm the ordinary timer");
     }
     System.out.println("AI_IDLE terminal state retained; no target sampled; new actor rearmed");
+  }
+
+  static void terminalReservationsRearm() {
+    for (var tier : MonsterAiBrain.Tier.values()) {
+      verifyTerminalReservationTier(tier);
+    }
+    System.out.println("AI_TERMINAL_RESERVATIONS normal/elite/boss four new windups immediately");
+  }
+
+  private static void verifyTerminalReservationTier(MonsterAiBrain.Tier tier) {
+    try (var room = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(7, 90, 0, true), null, null)) {
+      var oldActors = new MonsterAiBrain[4];
+      for (int i = 0; i < oldActors.length; i++) {
+        oldActors[i] = new MonsterAiBrain(100 + i, tier, 0, 0, 300, 1000);
+        room.register(oldActors[i]);
+      }
+      room.tickOnce(1000);
+      room.tickOnce(1300);
+      require(room.tickOnce(1400).stream().filter(e -> e.toState() == MonsterAiBrain.State.TELEGRAPH).count() == 4,
+          "precondition four reserved actors");
+      // Normal authoritative HP synchronization may close all actors without another scheduler tick.
+      for (var actor : oldActors) {
+        actor.setHp(0, 300, 1500);
+        require(actor.isDead(), "HP terminal setup");
+      }
+      require(room.tickOnce(1500).isEmpty(), "terminal room generated work");
+      for (int i = 0; i < 4; i++) {
+        var actor = new MonsterAiBrain(200 + i, tier, 0, 0, 300, 2000);
+        actor.tick(2000, 90, 0, true);
+        actor.tick(2300, 90, 0, true);
+        require(actor.state() == MonsterAiBrain.State.APPROACH, "new wave chase setup");
+        room.register(actor);
+      }
+      long ready = room.tickOnce(2400).stream().filter(e -> e.toState() == MonsterAiBrain.State.TELEGRAPH).count();
+      require(ready == 4, "terminal room stranded attack reservations: " + tier + " " + ready);
+      require(room.allBrains().stream().filter(b -> b.state() == MonsterAiBrain.State.TELEGRAPH).count() == 4,
+          "new reservation budget changed");
+    }
   }
 
   private static Thread register(MonsterAiScheduler room, int serial, AtomicReference<CountDownLatch> observed,

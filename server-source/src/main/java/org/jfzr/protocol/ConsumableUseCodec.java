@@ -132,27 +132,28 @@ public final class ConsumableUseCodec {
                 invRow.tab(),
                 ItemHash.of(invRow.itemId()))
         == null) {
-      try (Connection connection = gameContext.database().open();
-          PreparedStatement findItemInfo =
-              connection.prepareStatement("SELECT Grade FROM ItemInfo WHERE row_id=? AND Id=?"); ) {
-        findItemInfo.setLong(1, invRow.itemRowId());
-        findItemInfo.setString(2, invRow.itemId());
-
-        try (ResultSet rows = findItemInfo.executeQuery()) {
-          if (!rows.next()) {
-            throw new IllegalStateException("Consumed item definition missing");
-          }
-
-          currentDefinition =
-              EquipmentCodec.patchInventoryMetadata(
-                  currentDefinition, rows.getString(1), 0.0F, Map.of());
-        }
-      } catch (Exception failure) {
-        throw new IllegalStateException("Encode consumed source item failed", failure);
-      }
+      currentDefinition = withOriginalGrade(gameContext, invRow, currentDefinition);
     }
 
     return Arrays.copyOfRange(currentDefinition, 6, currentDefinition.length - 14);
+  }
+
+  private static byte[] withOriginalGrade(GameContext gameContext, FeatureDb.InvRow item,
+      byte[] definition) {
+    try (Connection connection = gameContext.database().open();
+        PreparedStatement query =
+            connection.prepareStatement("SELECT Grade FROM ItemInfo WHERE row_id=? AND Id=?")) {
+      query.setLong(1, item.itemRowId());
+      query.setString(2, item.itemId());
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException("Consumed item definition missing");
+        }
+        return EquipmentCodec.patchInventoryMetadata(definition, rows.getString(1), 0.0F, Map.of());
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Encode consumed source item failed", failure);
+    }
   }
 
   private static void put32(byte[] payload, int put32Index, int inputPut32Index) {

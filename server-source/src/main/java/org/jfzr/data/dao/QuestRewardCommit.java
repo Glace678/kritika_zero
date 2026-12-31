@@ -75,16 +75,23 @@ final class QuestRewardCommit {
     }
 
     currentStatement.execute("COMMIT");
+    return completedOutcome(entries, currentEntries, grant, currentRole.gold(),
+        !inputEnabled && currentNumber > 0);
+  }
+
+  private static QuestRuntimeDao.Outcome completedOutcome(List<FeatureDb.InventoryChange> entries,
+      List<RewardInventory.Removed> consumed, QuestRuntimeDao.QuestGrant grant,
+      long previousGold, boolean newlyCompleted) {
     return new QuestRuntimeDao.Outcome(
         "OK",
         true,
         List.copyOf(entries),
-        List.copyOf(currentEntries),
+        List.copyOf(consumed),
         grant.change(),
-        currentRole.gold(),
+        previousGold,
         grant.currentGold(),
         grant.currentChange(),
-        !inputEnabled && currentNumber > 0);
+        newlyCompleted);
   }
 
   static QuestRuntimeDao.Outcome commitSelectedQuestReward(QuestRuntimeDao owner,

@@ -78,24 +78,28 @@ record AutoBattleRules(
 
   private static Path catalogFile(Source source) {
     try {
-      String root = source.root();
-      if (root == null) {
-        var properties = new Properties();
-        try (var input = source.config() == null ? ServerConfig.class.getResourceAsStream("/config.properties")
-            : Files.newInputStream(Path.of(source.config()))) {
-          if (input == null) {
-            throw new IOException("Missing server configuration");
-          }
-          properties.load(new InputStreamReader(input, StandardCharsets.UTF_8));
-        }
-        root = properties.getProperty("resource.root", "../Resource").trim();
-      }
+      String root = resourceRoot(source);
       Path folder = Path.of(root.isBlank() ? "../Resource" : root);
       return folder.resolve("Common/Database/AutoBattleInfo.xml").toRealPath();
     } catch (IOException | InvalidPathException failure) {
       LOG.warn("Cannot resolve AutoBattleInfo.xml: {}", failure.getClass().getSimpleName());
       throw new BusinessRejectionException("bad auto battle catalog source");
     }
+  }
+
+  private static String resourceRoot(Source source) throws IOException {
+    if (source.root() != null) {
+      return source.root();
+    }
+    var properties = new Properties();
+    try (var input = source.config() == null ? ServerConfig.class.getResourceAsStream("/config.properties")
+        : Files.newInputStream(Path.of(source.config()))) {
+      if (input == null) {
+        throw new IOException("Missing server configuration");
+      }
+      properties.load(new InputStreamReader(input, StandardCharsets.UTF_8));
+    }
+    return properties.getProperty("resource.root", "../Resource").trim();
   }
 
   private static AutoBattleRules read(Path path) {

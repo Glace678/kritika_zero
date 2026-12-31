@@ -6,6 +6,9 @@
 
 package org.jfzr.data;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
@@ -19,6 +22,10 @@ import org.slf4j.LoggerFactory;
 
 final class QuestCatalogMigration {
   private static final Logger LOG = LoggerFactory.getLogger(QuestCatalogMigration.class);
+  private static final VarHandle WORD =
+      MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.nativeOrder());
+  private static final long BYTE_ONES = 0x0101010101010101L;
+  private static final long BYTE_HIGH_BITS = 0x8080808080808080L;
   private static final String KEY = "quest-enabled-catalog-v2";
   private static final String INSERT = """
       INSERT INTO quest_rule_definition(quest_id, category, level, definition_xml, source)
@@ -77,13 +84,19 @@ final class QuestCatalogMigration {
     try (var remove = connection.prepareStatement("DELETE FROM gameplay_import_state WHERE source=?")) {
       remove.setString(1, KEY);
       remove.executeUpdate();
+      if (stamp(connection, KEY) != null) {
+        throw new java.sql.SQLException("Obsolete quest import marker was not removed");
+      }
     }
   }
 
   private static int appendMissing(Connection connection, QuestXmlCorpus.Snapshot catalog, Set<String> existing)
       throws Exception {
     int count = 0;
-    try (var insert = connection.prepareStatement(INSERT)) {
+    try (var insert = connection.prepareStatement(INSERT);
+        var read = connection.prepareStatement("""
+            SELECT category,level,definition_xml,source FROM quest_rule_definition WHERE quest_id=?
+            """)) {
       for (var entry : catalog.enabled().values()) {
         var rule = entry.rule();
         if (existing.contains(rule.id())) {
@@ -94,10 +107,27 @@ final class QuestCatalogMigration {
         insert.setInt(3, rule.level());
         insert.setString(4, entry.xml());
         insert.setString(5, entry.source());
-        count += insert.executeUpdate();
+        if (insert.executeUpdate() != 1) {
+          throw new java.sql.SQLException("Quest rule was not saved: " + rule.id());
+        }
+        verifyInserted(read, entry);
+        count++;
       }
     }
     return count;
+  }
+
+  private static void verifyInserted(java.sql.PreparedStatement read, QuestXmlCorpus.Definition entry)
+      throws java.sql.SQLException {
+    var rule = entry.rule();
+    read.setString(1, rule.id());
+    try (var row = read.executeQuery()) {
+      if (!row.next() || !rule.category().equals(row.getString(1))
+          || rule.level() != row.getInt(2) || !entry.xml().equals(row.getString(3))
+          || !entry.source().equals(row.getString(4))) {
+        throw new java.sql.SQLException("Quest rule changed while writing: " + rule.id());
+      }
+    }
   }
 
   private static Set<SourceRow> sourceRows(Connection connection) throws Exception {
@@ -126,19 +156,86 @@ final class QuestCatalogMigration {
 
   private static String signature(Connection connection) throws Exception {
     var digest = MessageDigest.getInstance("SHA-256");
+    boolean utf8 = utf8Database(connection);
     String sql = """
         SELECT quest_id, category, level, source, definition_xml
         FROM quest_rule_definition ORDER BY quest_id
         """;
     try (var query = connection.createStatement(); var rows = query.executeQuery(sql)) {
       while (rows.next()) {
-        for (int column = 1; column <= 5; column++) {
+        for (int column = 1; column <= 4; column++) {
           digest.update(rows.getString(column).getBytes(StandardCharsets.UTF_8));
           digest.update((byte) 0);
         }
+        // Ordinary XML is already UTF-8 in SQLite; only malformed or NUL-containing legacy text
+        // needs the original JDBC string replacement semantics.
+        byte[] definition = utf8 ? rows.getBytes(5) : null;
+        if (definition == null || !directUtf8(definition)) {
+          definition = rows.getString(5).getBytes(StandardCharsets.UTF_8);
+        }
+        digest.update(definition);
+        digest.update((byte) 0);
       }
     }
     return HexFormat.of().formatHex(digest.digest());
+  }
+
+  private static boolean utf8Database(Connection connection) throws java.sql.SQLException {
+    try (var query = connection.createStatement();
+        var rows = query.executeQuery("PRAGMA encoding")) {
+      return rows.next() && "UTF-8".equalsIgnoreCase(rows.getString(1));
+    }
+  }
+
+  private static boolean directUtf8(byte[] bytes) {
+    int index = 0;
+    while (index < bytes.length) {
+      if (index + Long.BYTES <= bytes.length && asciiWord(bytes, index)) {
+        index += Long.BYTES;
+        continue;
+      }
+      int lead = bytes[index++] & 255;
+      if (lead > 0 && lead < 128) {
+        continue;
+      }
+      if (lead < 0xc2 || lead > 0xf4) {
+        return false;
+      }
+      int extra = 1;
+      if (lead >= 0xf0) {
+        extra = 3;
+      } else if (lead >= 0xe0) {
+        extra = 2;
+      }
+      if (index + extra > bytes.length || !validSecond(lead, bytes[index] & 255)) {
+        return false;
+      }
+      for (int offset = 1; offset < extra; offset++) {
+        if (!continuation(bytes[index + offset] & 255)) {
+          return false;
+        }
+      }
+      index += extra;
+    }
+    return true;
+  }
+
+  private static boolean asciiWord(byte[] bytes, int index) {
+    long word = (long) WORD.get(bytes, index);
+    // Each byte must be nonzero and seven-bit; subtracting one exposes any zero byte's high bit.
+    return ((word | (word - BYTE_ONES)) & BYTE_HIGH_BITS) == 0;
+  }
+
+  private static boolean continuation(int value) {
+    return value >= 0x80 && value <= 0xbf;
+  }
+
+  private static boolean validSecond(int lead, int value) {
+    return continuation(value)
+        && (lead != 0xe0 || value >= 0xa0)
+        && (lead != 0xed || value < 0xa0)
+        && (lead != 0xf0 || value >= 0x90)
+        && (lead != 0xf4 || value < 0x90);
   }
 
   static String stamp(Connection connection, String source) throws Exception {
@@ -158,7 +255,7 @@ final class QuestCatalogMigration {
     try (var insert = connection.prepareStatement(sql)) {
       insert.setString(1, source);
       insert.setString(2, stamp);
-      if (insert.executeUpdate() != 1) {
+      if (insert.executeUpdate() != 1 || !stamp.equals(stamp(connection, source))) {
         throw new java.sql.SQLException("Quest import marker was not saved: " + source);
       }
     }

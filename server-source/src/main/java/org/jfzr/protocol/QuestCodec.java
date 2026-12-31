@@ -60,7 +60,7 @@ public final class QuestCodec {
       if (u32 > 8L) {
         throw new IllegalArgumentException("Quest notice limit exceeded");
       }
-      ArrayList entries = new ArrayList();
+      var entries = new ArrayList<String>();
 
       for (int index = 0; (long) index < u32; index++) {
         String currentString = readString(packetReader);
@@ -81,8 +81,8 @@ public final class QuestCodec {
 
   public static QuestCodec.NoticeChange readNoticeChange(byte[] payload) {
     PacketReader packetReader = new PacketReader(payload);
-    List entries = readIds(packetReader, 23000);
-    List currentEntries = readIds(packetReader, 58321);
+    List<String> entries = readIds(packetReader, 23000);
+    List<String> currentEntries = readIds(packetReader, 58321);
     if (packetReader.remaining() != 0 && packetReader.remaining() != 3) {
       throw new IllegalArgumentException("Trailing notice change bytes");
     }
@@ -97,7 +97,7 @@ public final class QuestCodec {
       if (u32 > 8L) {
         throw new IllegalArgumentException("Quest notice limit exceeded");
       }
-      ArrayList entries = new ArrayList();
+      var entries = new ArrayList<String>();
 
       for (int index = 0; (long) index < u32; index++) {
         String currentString = readString(packetReader);
@@ -154,7 +154,7 @@ public final class QuestCodec {
             .u32((long) completedList.size());
 
     for (int index = 0; index < completedList.size(); index++) {
-      QuestDao.Completed currentCompleted = (QuestDao.Completed) completedList.get(index);
+      QuestDao.Completed currentCompleted = completedList.get(index);
       packetWriter.bytes(RoleListBuilder.wstr(currentCompleted.questId()));
       packetWriter.fieldTag("item_second_" + index);
       packetWriter.fieldTag("Apple::CompletedQuest").u16(1);
@@ -238,71 +238,50 @@ public final class QuestCodec {
   }
 
   public static byte[] genericNpcProgress(
-      String genericNpcProgressKey,
-      QuestDao.Active inputActive,
-      List<QuestDao.Objective> objectiveList) {
-    if (objectiveList.isEmpty()) {
+      String player, QuestDao.Active active, List<QuestDao.Objective> objectives) {
+    if (objectives.isEmpty()) {
       throw new IllegalArgumentException("Missing changed NPC condition");
     }
-    byte[] currentGenericActive =
-        genericActive(
-            genericNpcProgressKey,
-            new QuestDao.Active(
-                inputActive.questId(),
-                "ACCEPTED",
-                inputActive.objectives(),
-                inputActive.stages()),
-            false);
-    PacketReader packetReader = new PacketReader(currentGenericActive);
-    readString(packetReader);
-    packetReader.u32();
-    packetReader.u32();
-    packetReader.u16();
-    packetReader.u16();
-    readString(packetReader);
-    packetReader.u32();
-    put32(currentGenericActive, packetReader.position(), 512);
-    PacketReader currentPacketReader =
-        new PacketReader(currentGenericActive, currentGenericActive.length - 9);
-    if (currentPacketReader.u16() == OpcodeHash.hash16("Changes")
-        && currentPacketReader.u16() == OpcodeHash.hash16("array")
-        && currentPacketReader.u32() == 0L) {
-      PacketWriter packetWriter =
-          new PacketWriter()
-              .bytes(Arrays.copyOf(currentGenericActive, currentGenericActive.length - 9))
-              .fieldTag("Changes")
-              .fieldTag("array")
-              .u32((long) objectiveList.size());
-
-      for (int index = 0; index < objectiveList.size(); index++) {
-        QuestDao.Objective currentObjective = (QuestDao.Objective) objectiveList.get(index);
-        if (!inputActive.objectives().contains(currentObjective)
-            || currentObjective.remaining() < 0
-            || currentObjective.required() < currentObjective.remaining()) {
-          throw new IllegalArgumentException(
-              "Changed NPC objective does not match active snapshot");
-        }
-
-        packetWriter
-            .fieldTag("item_" + index)
-            .fieldTag("Apple::Protocol::FromServer::QuestSystem::ChangeType")
-            .bytes(RoleListBuilder.wstr("Value"))
-            .bytes(RoleListBuilder.wstr(""))
-            .bytes(RoleListBuilder.wstr(currentObjective.type()))
-            .bytes(RoleListBuilder.wstr(currentObjective.key()));
-
-        for (int currentIndex = 0; currentIndex < 5; currentIndex++) {
-          packetWriter.bytes(RoleListBuilder.wstr(""));
-        }
-
-        packetWriter
-            .u32((long) (currentObjective.required() - currentObjective.remaining()))
-            .u32((long) currentObjective.required());
-      }
-
-      return packetWriter.u8(0).toByteArray();
+    byte[] payload = genericActive(player,
+        new QuestDao.Active(active.questId(), "ACCEPTED", active.objectives(), active.stages()), false);
+    PacketReader reader = new PacketReader(payload);
+    readString(reader);
+    reader.u32();
+    reader.u32();
+    reader.u16();
+    reader.u16();
+    readString(reader);
+    reader.u32();
+    put32(payload, reader.position(), 512);
+    PacketReader tail = new PacketReader(payload, payload.length - 9);
+    if (tail.u16() != OpcodeHash.hash16("Changes")
+        || tail.u16() != OpcodeHash.hash16("array") || tail.u32() != 0L) {
+      throw new IllegalArgumentException("Unexpected native progress tail");
     }
-    throw new IllegalArgumentException("Unexpected native progress tail");
+    PacketWriter writer = new PacketWriter()
+        .bytes(Arrays.copyOf(payload, payload.length - 9))
+        .fieldTag("Changes").fieldTag("array").u32((long) objectives.size());
+    for (int index = 0; index < objectives.size(); index++) {
+      writeNpcProgress(writer, active, objectives.get(index), index);
+    }
+    return writer.u8(0).toByteArray();
+  }
+
+  private static void writeNpcProgress(PacketWriter writer, QuestDao.Active active,
+      QuestDao.Objective objective, int index) {
+    if (!active.objectives().contains(objective) || objective.remaining() < 0
+        || objective.required() < objective.remaining()) {
+      throw new IllegalArgumentException("Changed NPC objective does not match active snapshot");
+    }
+    writer.fieldTag("item_" + index)
+        .fieldTag("Apple::Protocol::FromServer::QuestSystem::ChangeType")
+        .bytes(RoleListBuilder.wstr("Value")).bytes(RoleListBuilder.wstr(""))
+        .bytes(RoleListBuilder.wstr(objective.type())).bytes(RoleListBuilder.wstr(objective.key()));
+    for (int empty = 0; empty < 5; empty++) {
+      writer.bytes(RoleListBuilder.wstr(""));
+    }
+    writer.u32((long) (objective.required() - objective.remaining()))
+        .u32((long) objective.required());
   }
 
   public static QuestCodec.CompletionRequest readCompletion(byte[] payload) {

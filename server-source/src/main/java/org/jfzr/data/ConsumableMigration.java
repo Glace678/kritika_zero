@@ -14,11 +14,15 @@ import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.HashSet;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -111,7 +115,7 @@ public final class ConsumableMigration {
 
         connection.commit();
       } catch (Exception failure) {
-        connection.rollback();
+        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
@@ -139,36 +143,55 @@ public final class ConsumableMigration {
       importConsumableKind(connection, statement, path, key);
     }
 
-    statement.execute(
-        "INSERT INTO gameplay_import_state VALUES('consumable-rules-v1','Canonical complete"
-            + " UsableInfo and ItemPackageInfo trees')");
+    QuestCatalogMigration.mark(connection, "consumable-rules-v1",
+        "Canonical complete UsableInfo and ItemPackageInfo trees");
   }
+
+  private record Definition(String xml, String source) {}
 
   private static void importConsumableKind(
       Connection connection, Statement statement, Path directory, String kind) throws Exception {
     boolean ordinaryItem = kind.equals("ItemInfo");
+    var sources = sourceFiles(statement, kind, ordinaryItem);
+    String destination = ordinaryItem ? "consumable_item_definition" : "consumable_package_definition";
+    String key = ordinaryItem ? "item_id" : "package_id";
+    Set<String> existing = existingDefinitions(statement, destination, key);
+    var pending = new LinkedHashMap<String, Definition>();
+    for (String file : new LinkedHashSet<>(sources.values())) {
+      collectConsumableSource(sources, directory, ordinaryItem, file, existing, pending);
+    }
+    if (!pending.isEmpty()) {
+      insertDefinitions(connection, destination, pending);
+      verifyDefinitions(statement, destination, key, pending);
+    }
+  }
+
+  private static Map<String, String> sourceFiles(Statement statement, String kind, boolean ordinary)
+      throws SQLException {
     var sources = new LinkedHashMap<String, String>();
-    String filter = ordinaryItem ? " AND UsableInfo_UseEffect IS NOT NULL" : "";
+    String filter = ordinary ? " AND UsableInfo_UseEffect IS NOT NULL" : "";
     try (ResultSet rows = statement.executeQuery(
         "SELECT Id,src_file FROM " + kind + " WHERE Id<>''" + filter + " ORDER BY row_id")) {
       while (rows.next()) {
         sources.putIfAbsent(rows.getString(1), rows.getString(2));
       }
     }
-
-    var files = new LinkedHashSet<>(sources.values());
-    String destination = ordinaryItem ? "consumable_item_definition" : "consumable_package_definition";
-    try (PreparedStatement insert = connection.prepareStatement(
-        "INSERT OR IGNORE INTO " + destination + " VALUES(?,?,?)")) {
-      for (String file : files) {
-        batchConsumableSource(insert, sources, directory, ordinaryItem, file);
-      }
-      insert.executeBatch();
-    }
+    return sources;
   }
 
-  private static void batchConsumableSource(PreparedStatement insert,
-      LinkedHashMap<String, String> sources, Path directory, boolean ordinaryItem, String file)
+  private static Set<String> existingDefinitions(Statement statement, String table, String key)
+      throws SQLException {
+    var ids = new HashSet<String>();
+    try (var rows = statement.executeQuery("SELECT " + key + " FROM " + table)) {
+      while (rows.next()) {
+        ids.add(rows.getString(1));
+      }
+    }
+    return ids;
+  }
+
+  private static void collectConsumableSource(Map<String, String> sources, Path directory,
+      boolean ordinaryItem, String file, Set<String> existing, Map<String, Definition> pending)
       throws Exception {
     NodeList items = sourceDocument(directory, file).getElementsByTagName("item");
     String type = ordinaryItem ? "Apple::ItemInfo" : "Apple::Sdb::ItemPackageInfo";
@@ -179,13 +202,43 @@ public final class ConsumableMigration {
       }
       Element idNode = child(item, "Id");
       String id = idNode == null ? "" : idNode.getAttribute("value");
-      if (!file.equals(sources.get(id)) || ordinaryItem && !hasUsableInfo(item)) {
+      if (!file.equals(sources.get(id)) || ordinaryItem && !hasUsableInfo(item)
+          || existing.contains(id) || pending.containsKey(id)) {
         continue;
       }
-      insert.setString(1, id);
-      insert.setString(2, QuestRulesDao.xml(item));
-      insert.setString(3, file);
-      insert.addBatch();
+      pending.put(id, new Definition(QuestRulesDao.xml(item), file));
+    }
+  }
+
+  private static void insertDefinitions(Connection connection, String table, Map<String, Definition> pending)
+      throws SQLException {
+    try (var insert = connection.prepareStatement("INSERT OR IGNORE INTO " + table + " VALUES(?,?,?)")) {
+      for (var entry : pending.entrySet()) {
+        insert.setString(1, entry.getKey());
+        insert.setString(2, entry.getValue().xml());
+        insert.setString(3, entry.getValue().source());
+        insert.addBatch();
+      }
+      insert.executeBatch();
+    }
+  }
+
+  private static void verifyDefinitions(Statement statement, String table, String key,
+      Map<String, Definition> pending) throws SQLException {
+    var remaining = new HashSet<>(pending.keySet());
+    try (var rows = statement.executeQuery("SELECT " + key + ",definition_xml,source FROM " + table)) {
+      while (rows.next()) {
+        String id = rows.getString(1);
+        Definition expected = pending.get(id);
+        if (expected != null && expected.xml().equals(rows.getString(2))
+            && expected.source().equals(rows.getString(3))) {
+          remaining.remove(id);
+        }
+      }
+    }
+    if (!remaining.isEmpty()) {
+      throw new SQLException("Missing or rewritten consumable definitions: " + table
+          + " (" + remaining.size() + ")");
     }
   }
 

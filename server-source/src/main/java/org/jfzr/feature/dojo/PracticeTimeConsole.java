@@ -1,3 +1,7 @@
+// 【模块职责】独立本机匿名双席练习，真实60Hz持有者与可重开的回放。
+// 【上下游】控制台命令进入原练习队列；只返回实际帧、快照或已保存的本地幽灵。
+// 【线程模型与不变量】单工作线程推进房间；无人查看时暂停，不推进原版或线上记录。
+// 【复核】真实默认控制台与自有时间房界面，退出不关闭其他进程。
 package org.jfzr.feature.dojo;
 
 import java.io.BufferedReader;
@@ -29,14 +33,26 @@ public final class PracticeTimeConsole implements AutoCloseable {
     gallery = new PracticeGhostStore(dir);
     clock.setRemoveOnCancelPolicy(true);
     clock.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
-    clock
-        .submit(
-            () -> {
-              newRoom();
-              expected = System.nanoTime() + STEP;
-              clock.schedule(this::pulse, STEP, TimeUnit.NANOSECONDS);
-            })
-        .get();
+    try {
+      clock.submit(this::startRoomClock).get();
+    } catch (Exception failure) {
+      closeFailedStart(failure);
+      throw failure;
+    }
+  }
+
+  private void startRoomClock() {
+    newRoom();
+    expected = System.nanoTime() + STEP;
+    clock.schedule(this::pulse, STEP, TimeUnit.NANOSECONDS);
+  }
+
+  private void closeFailedStart(Exception failure) {
+    try {
+      close();
+    } catch (Exception closing) {
+      failure.addSuppressed(closing);
+    }
   }
 
   private void newRoom() {
@@ -150,7 +166,7 @@ public final class PracticeTimeConsole implements AutoCloseable {
     throw new IllegalArgumentException("choose ghost save or play");
   }
 
-  Object call(String line) throws Exception {
+  Object call(String line) throws InterruptedException, SQLException, TimeoutException {
     if (line == null) {
       throw new IllegalArgumentException("unknown local dojo command");
     }
@@ -177,8 +193,11 @@ public final class PracticeTimeConsole implements AutoCloseable {
       f.cancel(false);
       throw e;
     } catch (ExecutionException e) {
-      if (e.getCause() instanceof Exception cause) {
-        throw cause;
+      if (e.getCause() instanceof SQLException failure) {
+        throw failure;
+      }
+      if (e.getCause() instanceof RuntimeException failure) {
+        throw failure;
       }
       throw new IllegalStateException("offline practice action failed", e);
     }
@@ -232,34 +251,44 @@ public final class PracticeTimeConsole implements AutoCloseable {
     }
     try (var svc = new PracticeTimeConsole(Path.of(args[0]));
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
-      while (true) {
-        try {
-          String line = readBoundedLine(in);
-          if (line == null) {
-            break;
-          }
-          if (line.isBlank()) {
-            continue;
-          }
-          System.out.println(AdminSupport.json(Map.of("ok", true, "value", svc.call(line))));
-        } catch (IllegalArgumentException
-            | IllegalStateException
-            | SQLException
-            | TimeoutException e) {
-          String message = e.getMessage();
-          if (message == null || message.isBlank()) {
-            message = e.getClass().getSimpleName();
-          }
-          System.out.println(errorJson(message));
-        }
+      while (respond(svc, in)) {
         System.out.flush();
       }
     }
   }
 
-  public void close() throws Exception {
+  private static boolean respond(PracticeTimeConsole service, BufferedReader input) throws IOException, InterruptedException {
+    try {
+      String line = readBoundedLine(input);
+      if (line == null) {
+        return false;
+      }
+      if (!line.isBlank()) {
+        System.out.println(AdminSupport.json(Map.of("ok", true, "value", service.call(line))));
+      }
+    } catch (IllegalArgumentException | IllegalStateException | SQLException | TimeoutException failure) {
+      String message = failure.getMessage();
+      if (message == null || message.isBlank()) {
+        message = failure.getClass().getSimpleName();
+      }
+      System.out.println(errorJson(message));
+    }
+    return true;
+  }
+
+  public void close() throws SQLException {
     clock.shutdownNow();
-    clock.awaitTermination(2, TimeUnit.SECONDS);
-    gallery.close();
+    try (gallery) {
+      awaitClockStop();
+    }
+  }
+
+  private void awaitClockStop() {
+    try {
+      clock.awaitTermination(2, TimeUnit.SECONDS);
+    } catch (InterruptedException failure) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("Interrupted waiting for practice clock", failure);
+    }
   }
 }

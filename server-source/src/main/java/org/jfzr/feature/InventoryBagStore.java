@@ -137,8 +137,16 @@ final class InventoryBagStore {
   }
 
   static List<FeatureDb.InvRow> inventory(FeatureDb owner, long character) {
+    try (var connection = owner.db.open()) {
+      return inventory(connection, character);
+    } catch (java.sql.SQLException failure) {
+      throw new IllegalStateException("读取背包失败", failure);
+    }
+  }
+
+  static List<FeatureDb.InvRow> inventory(Connection snapshot, long character) throws java.sql.SQLException {
     String sql = BAG_ROWS + " WHERE character_id=? ORDER BY slot_index";
-    try (var connection = owner.db.open(); var query = connection.prepareStatement(sql)) {
+    try (var query = snapshot.prepareStatement(sql)) {
       query.setLong(1, character);
       try (var rows = query.executeQuery()) {
         var items = new ArrayList<FeatureDb.InvRow>();
@@ -147,8 +155,6 @@ final class InventoryBagStore {
         }
         return items;
       }
-    } catch (java.sql.SQLException failure) {
-      throw new IllegalStateException("读取背包失败", failure);
     }
   }
 
@@ -182,17 +188,16 @@ final class InventoryBagStore {
   static int freeSlot(Connection db, long characterId, int tab) throws Exception {
     int capacity = InventoryCapacityDao.capacity(db, characterId, tab);
     var occupied = new java.util.BitSet(capacity);
+    // Only real in-range integer cells occupy a slot; JDBC must not truncate or wrap a malformed row.
     String sql = "SELECT slot_index FROM character_inventory WHERE character_id=? AND tab=?"
-        + " AND equipped=0 AND slot_index >= 0";
+        + " AND equipped=0 AND typeof(slot_index)='integer' AND slot_index>=0 AND slot_index<?";
     try (var query = db.prepareStatement(sql)) {
       query.setLong(1, characterId);
       query.setInt(2, tab);
+      query.setInt(3, capacity);
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          int slot = rows.getInt(1);
-          if (slot >= 0 && slot < capacity) {
-            occupied.set(slot);
-          }
+          occupied.set(rows.getInt(1));
         }
       }
     }

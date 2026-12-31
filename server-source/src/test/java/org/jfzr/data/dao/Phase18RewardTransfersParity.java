@@ -638,6 +638,7 @@ public final class Phase18RewardTransfersParity {
     }
     groundGoldCap(folder);
     groundPickupFailureFallback(folder);
+    StageLicenseRefreshRegression.run(folder.resolve("license-refresh"));
     System.out.println("ground: owner/run/sector scoped; late failure rolled back; 10->17 exactly once; other=20");
     System.out.println("cards: first receipt retained; replay same; other card/owner rejected; "
         + "weight and bounds intact");

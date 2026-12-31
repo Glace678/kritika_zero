@@ -14,33 +14,27 @@ public final class InventoryItemMetadataSync {
   private InventoryItemMetadataSync() {}
 
   public static Packet rewrite(GameContext gameContext, Session clientSession, Packet packet) {
-    if (packet.opcode() == 60812 && clientSession.characterId() > 0 && packet.body().length >= 26) {
-      PacketReader packetReader = new PacketReader(packet.body());
-      int u32 = (int) packetReader.u32();
-      if (packetReader.u16() == 36483 && packetReader.u16() == 24720) {
-        packetReader.u16();
-        int currentU32 = (int) packetReader.u32();
-        if (currentU32 == 0) {
-          return packet;
-        } else {
-          long u64 = packetReader.u64();
-          EquipmentDao.InventoryMetadata inventoryMetadata =
-              gameContext
-                  .equipment()
-                  .inventoryMetadata((long) clientSession.characterId(), u64, u32, currentU32);
-          if (inventoryMetadata == null) {
-            return packet;
-          } else {
-            byte[] updated = applyMetadata(packet.body(), inventoryMetadata);
-            return updated == null ? packet : new Packet(packet.opcode(), updated);
-          }
-        }
-      } else {
-        return packet;
-      }
-    } else {
+    if (packet.opcode() != 60812 || clientSession.characterId() <= 0 || packet.body().length < 26) {
       return packet;
     }
+    PacketReader reader = new PacketReader(packet.body());
+    int tab = (int) reader.u32();
+    if (reader.u16() != 36483 || reader.u16() != 24720) {
+      return packet;
+    }
+    reader.u16();
+    int itemHash = (int) reader.u32();
+    if (itemHash == 0) {
+      return packet;
+    }
+    long itemUid = reader.u64();
+    EquipmentDao.InventoryMetadata metadata =
+        gameContext.equipment().inventoryMetadata(clientSession.characterId(), itemUid, tab, itemHash);
+    if (metadata == null) {
+      return packet;
+    }
+    byte[] updated = applyMetadata(packet.body(), metadata);
+    return updated == null ? packet : new Packet(packet.opcode(), updated);
   }
 
   public static byte[] applyMetadata(byte[] body, EquipmentDao.InventoryMetadata metadata) {

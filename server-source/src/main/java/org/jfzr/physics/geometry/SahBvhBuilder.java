@@ -103,18 +103,44 @@ final class SahBvhBuilder {
      * Pending tiles contain one root (the scene root) or an original sibling pair.
      */
     private void flattenTiles(List<Node> built) {
-        int size = built.size();
-        if (size == 0) {
+        if (built.isEmpty()) {
             return;
         }
+        TileOrder order = new TileOrder(built.size());
+        order.pack(built);
+        for (int index = 0; index < built.size(); index++) {
+            Node node = built.get(order.packedToOriginal[index]);
+            storeBounds(nodeBounds, index, node.bounds);
+            int first = node.left < 0 ? ~node.start : order.originalToPacked[node.left];
+            int second = node.left < 0 ? node.end : order.originalToPacked[node.right];
+            nodeLinks[index] = (Integer.toUnsignedLong(second) << 32) | Integer.toUnsignedLong(first);
+        }
+    }
 
-        int[] packedToOriginal = new int[size];
-        int[] originalToPacked = new int[size];
-        int[] tileRoots = new int[size];
-        int[] local = new int[14];
-        int pending = 1;
-        int assigned = 0;
-        for (int tile = 0; tile < pending; tile++) {
+    private static final class TileOrder {
+        private final int[] packedToOriginal;
+        private final int[] originalToPacked;
+        private final int[] tileRoots;
+        private final int[] local = new int[14];
+        private int pending = 1;
+        private int assigned = 0;
+
+        TileOrder(int size) {
+            packedToOriginal = new int[size];
+            originalToPacked = new int[size];
+            tileRoots = new int[size];
+        }
+
+        void pack(List<Node> built) {
+            for (int tile = 0; tile < pending; tile++) {
+                packTile(built, tile);
+            }
+            if (assigned != built.size()) {
+                throw new IllegalStateException("incomplete tiled BVH");
+            }
+        }
+
+        private void packTile(List<Node> built, int tile) {
             int root = tileRoots[tile];
             local[0] = root;
             int end = 1;
@@ -125,10 +151,10 @@ final class SahBvhBuilder {
             for (int level = 0; level < 3; level++) {
                 int currentEnd = end;
                 for (int entry = begin; entry < currentEnd; entry++) {
-                    int old = local[entry];
-                    originalToPacked[old] = assigned;
-                    packedToOriginal[assigned++] = old;
-                    int child = built.get(old).left;
+                    int original = local[entry];
+                    originalToPacked[original] = assigned;
+                    packedToOriginal[assigned++] = original;
+                    int child = built.get(original).left;
                     if (child < 0) {
                         continue;
                     }
@@ -141,17 +167,6 @@ final class SahBvhBuilder {
                 }
                 begin = currentEnd;
             }
-        }
-        if (assigned != size) {
-            throw new IllegalStateException("incomplete tiled BVH");
-        }
-
-        for (int index = 0; index < size; index++) {
-            Node node = built.get(packedToOriginal[index]);
-            storeBounds(nodeBounds, index, node.bounds);
-            int first = node.left < 0 ? ~node.start : originalToPacked[node.left];
-            int second = node.left < 0 ? node.end : originalToPacked[node.right];
-            nodeLinks[index] = (Integer.toUnsignedLong(second) << 32) | Integer.toUnsignedLong(first);
         }
     }
 

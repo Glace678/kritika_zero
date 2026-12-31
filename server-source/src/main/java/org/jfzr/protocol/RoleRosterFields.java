@@ -22,78 +22,58 @@ final class RoleRosterFields {
     return buffer;
   }
 
-  static byte[] normalizeDeletedDateTime(
-      byte[] inputPayload, long normalizeDeletedDateTimeId) {
-    if (inputPayload == null) {
-      return inputPayload;
-    } else {
-      byte[] buffer = new byte[] {24, -92};
-      byte[] currentBuffer = new byte[] {-25, -29};
-      int number = -1;
-      long identifier = 0L;
-
-      for (int index = 0; index + 12 <= inputPayload.length; index++) {
-        if (inputPayload[index] == currentBuffer[0]
-            && inputPayload[index + 1] == currentBuffer[1]) {
-          int currentNumber = index + 4;
-
-          for (int currentIndex = 0; currentIndex < 8; currentIndex++) {
-            identifier |=
-                (long) (inputPayload[currentNumber + currentIndex] & 255) << currentIndex * 8;
-          }
-        }
-
-        if (inputPayload[index] == buffer[0] && inputPayload[index + 1] == buffer[1]) {
-          number = index;
-        }
+  static byte[] normalizeDeletedDateTime(byte[] payload, long deletedId) {
+    if (payload == null) {
+      return null;
+    }
+    int deletionTag = -1;
+    long identity = 0L;
+    for (int offset = 0; offset + 12 <= payload.length; offset++) {
+      if (payload[offset] == -25 && payload[offset + 1] == -29) {
+        identity |= readTime(payload, offset + 4);
       }
-
-      if (number >= 0 && identifier > 0L) {
-        long currentIdentifier =
-            normalizeDeletedDateTimeId > 0L ? identifier + 259200000000L : 18618595200000000L;
-        int localNumber = number + 4;
-
-        for (int localIndex = 0; localIndex < 8; localIndex++) {
-          inputPayload[localNumber + localIndex] =
-              (byte) ((int) (currentIdentifier >>> localIndex * 8 & 255L));
-        }
-
-        return inputPayload;
-      } else {
-        return inputPayload;
+      if (payload[offset] == 24 && payload[offset + 1] == -92) {
+        deletionTag = offset;
       }
+    }
+    if (deletionTag >= 0 && identity > 0L) {
+      long date = deletedId > 0L ? identity + 259200000000L : 18618595200000000L;
+      writeTime(payload, deletionTag + 4, date);
+    }
+    return payload;
+  }
+
+  private static long readTime(byte[] payload, int offset) {
+    long value = 0L;
+    for (int index = 0; index < 8; index++) {
+      value |= (long) (payload[offset + index] & 255) << index * 8;
+    }
+    return value;
+  }
+
+  private static void writeTime(byte[] payload, int offset, long value) {
+    for (int index = 0; index < 8; index++) {
+      payload[offset + index] = (byte) (value >>> index * 8);
     }
   }
 
-  static byte[] markDeletedOracle(byte[] inputPayload, long markDeletedOracleId) {
-    if (inputPayload == null) {
-      return inputPayload;
-    } else {
-      byte[] buffer = new byte[] {24, -92};
-      int number = -1;
-
-      for (int index = 0; index + 12 <= inputPayload.length; index++) {
-        if (inputPayload[index] == buffer[0] && inputPayload[index + 1] == buffer[1]) {
-          number = index;
-        }
-      }
-
-      if (number >= 0) {
-        long identifier = 19778166415000000L + markDeletedOracleId * 1000000L;
-        int currentNumber = number + 4;
-
-        for (int currentIndex = 0; currentIndex < 8; currentIndex++) {
-          inputPayload[currentNumber + currentIndex] =
-              (byte) ((int) (identifier >>> currentIndex * 8 & 255L));
-        }
-      }
-
-      if (inputPayload.length > 0) {
-        inputPayload[inputPayload.length - 1] = 1;
-      }
-
-      return inputPayload;
+  static byte[] markDeletedOracle(byte[] payload, long deletedId) {
+    if (payload == null) {
+      return null;
     }
+    int deletionTag = -1;
+    for (int offset = 0; offset + 12 <= payload.length; offset++) {
+      if (payload[offset] == 24 && payload[offset + 1] == -92) {
+        deletionTag = offset;
+      }
+    }
+    if (deletionTag >= 0) {
+      writeTime(payload, deletionTag + 4, 19778166415000000L + deletedId * 1000000L);
+    }
+    if (payload.length > 0) {
+      payload[payload.length - 1] = 1;
+    }
+    return payload;
   }
 
   static byte[] setLevelInDetail(
@@ -136,39 +116,25 @@ final class RoleRosterFields {
     }
   }
 
-  private static byte[] normalizeVillage(byte[] index, int normalizeVillageIndex) {
-    String text = normalizeVillageIndex >= 15 ? "Ep02Village01" : "Ep01Village01";
-    byte[] currentWstr = RoleTextFields.wstr(text);
-    byte[] localWstr = RoleTextFields.wstr("Ep02Village01");
-    byte[] wstr2 = RoleTextFields.wstr("Ep01Village01");
-
-    for (int currentIndex = 0; currentIndex + currentWstr.length <= index.length; currentIndex++) {
-      boolean enabled = true;
-      boolean currentEnabled = true;
-
-      for (int localIndex = 0; localIndex < localWstr.length; localIndex++) {
-        if (index[currentIndex + localIndex] != localWstr[localIndex]) {
-          enabled = false;
-          break;
-        }
-      }
-
-      if (enabled) {
-        System.arraycopy(currentWstr, 0, index, currentIndex, currentWstr.length);
-      } else {
-        for (int index2 = 0; index2 < wstr2.length; index2++) {
-          if (index[currentIndex + index2] != wstr2[index2]) {
-            currentEnabled = false;
-            break;
-          }
-        }
-
-        if (currentEnabled) {
-          System.arraycopy(currentWstr, 0, index, currentIndex, currentWstr.length);
-        }
+  private static byte[] normalizeVillage(byte[] payload, int level) {
+    String village = level >= 15 ? "Ep02Village01" : "Ep01Village01";
+    byte[] selected = RoleTextFields.wstr(village);
+    byte[] second = RoleTextFields.wstr("Ep02Village01");
+    byte[] first = RoleTextFields.wstr("Ep01Village01");
+    for (int offset = 0; offset + selected.length <= payload.length; offset++) {
+      if (matchesAt(payload, offset, second) || matchesAt(payload, offset, first)) {
+        System.arraycopy(selected, 0, payload, offset, selected.length);
       }
     }
+    return payload;
+  }
 
-    return index;
+  private static boolean matchesAt(byte[] payload, int offset, byte[] value) {
+    for (int index = 0; index < value.length; index++) {
+      if (payload[offset + index] != value[index]) {
+        return false;
+      }
+    }
+    return true;
   }
 }

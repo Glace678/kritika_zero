@@ -20,7 +20,7 @@ final class LobbyChannelViews {
   private LobbyChannelViews() {}
 
   static Packet channelList(Database db, IntSupplier onlinePlayers) {
-    ArrayList entries = new ArrayList();
+    var entries = new ArrayList<LoginProtocolCodec.Channel>();
     LinkedHashMap<String, LoginProtocolCodec.ChannelProperty> channelPropertyByKey =
         new LinkedHashMap<>();
 
@@ -59,58 +59,44 @@ final class LobbyChannelViews {
         32267, LoginProtocolCodec.channelList(entries, List.copyOf(channelPropertyByKey.values())));
   }
 
-  static LoginProtocolCodec.ChannelProperty channelProperty(Database db, String channelPropertyKey) {
-    try {
-      LoginProtocolCodec.ChannelProperty currentChannelProperty;
-      try (Connection currentConnection = db.open();
-          PreparedStatement findChannelProperty =
-              currentConnection.prepareStatement(
-                  "SELECT * FROM ChannelProperty WHERE Id=? ORDER BY row_id LIMIT 1"); ) {
-        findChannelProperty.setString(1, channelPropertyKey);
-
-        try (ResultSet currentRows = findChannelProperty.executeQuery()) {
-          if (!currentRows.next()) {
-            throw new IllegalStateException("Missing ChannelProperty " + channelPropertyKey);
-          }
-
-          List<LoginProtocolCodec.Int2> entries =
-              parseLevelRanges(text(currentRows.getString("LevelRanges")));
-          String regionIds = text(currentRows.getString("RegionIds"));
-          currentChannelProperty =
-              new LoginProtocolCodec.ChannelProperty(
-                  channelPropertyKey,
-                  entries,
-                  regionIds.isBlank() ? List.of() : List.of(regionIds.split("\\|")),
-                  Float.parseFloat(text(currentRows.getString("XpFactor"))),
-                  text(currentRows.getString("SwitchingVillageId")),
-                  number(currentRows.getString("EnterLevel")));
+  static LoginProtocolCodec.ChannelProperty channelProperty(Database db, String key) {
+    String sql = "SELECT * FROM ChannelProperty WHERE Id=? ORDER BY row_id LIMIT 1";
+    try (Connection connection = db.open();
+        PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, key);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalStateException("Missing ChannelProperty " + key);
         }
+        List<LoginProtocolCodec.Int2> ranges = parseLevelRanges(text(rows.getString("LevelRanges")));
+        String regionIds = text(rows.getString("RegionIds"));
+        return new LoginProtocolCodec.ChannelProperty(
+            key,
+            ranges,
+            regionIds.isBlank() ? List.of() : List.of(regionIds.split("\\|")),
+            Float.parseFloat(text(rows.getString("XpFactor"))),
+            text(rows.getString("SwitchingVillageId")),
+            number(rows.getString("EnterLevel")));
       }
-
-      return currentChannelProperty;
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Cannot read channel property", sqlFailure);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read channel property", failure);
     }
   }
 
   static List<LoginProtocolCodec.Int2> parseLevelRanges(String levelRanges) {
-    List<LoginProtocolCodec.Int2> entries = new ArrayList<>();
-
-    for (String currentText : levelRanges.split("\\|")) {
-      if (!currentText.isBlank()) {
-        String[] currentParts = currentText.replace("(", "").replace(")", "").split(",");
-        if (currentParts.length != 2) {
-          throw new IllegalArgumentException("Invalid channel level range " + currentText);
-        }
-
-        entries.add(
-            new LoginProtocolCodec.Int2(
-                Integer.parseInt(currentParts[0].trim()),
-                Integer.parseInt(currentParts[1].trim())));
+    var ranges = new ArrayList<LoginProtocolCodec.Int2>();
+    for (String value : levelRanges.split("\\|")) {
+      if (value.isBlank()) {
+        continue;
       }
+      String[] parts = value.replace("(", "").replace(")", "").split(",");
+      if (parts.length != 2) {
+        throw new IllegalArgumentException("Invalid channel level range " + value);
+      }
+      ranges.add(new LoginProtocolCodec.Int2(
+          Integer.parseInt(parts[0].trim()), Integer.parseInt(parts[1].trim())));
     }
-
-    return entries;
+    return ranges;
   }
 
   static String text(String textKey) {

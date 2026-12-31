@@ -92,11 +92,7 @@ public final class EquipmentActions {
       }
 
       if (Phase3Gear.supports(request.equipTab())) {
-        if (!WearSync.selected(ctx, clientSession)) {
-          throw new IllegalArgumentException("No selected owned role");
-        }
-
-        var result = Phase3Gear.change(ctx.database(), currentCharacter.id(), request, enabled);
+        var result = changeAppearance(clientSession, currentCharacter, request, enabled);
         committed = true;
         publishAppearanceChange(clientSession, result);
       } else {
@@ -111,15 +107,27 @@ public final class EquipmentActions {
         this.reply(clientSession, enabled, enabled ? 7 : 2);
         return true;
       }
-      log.warn("[equipment-use] change committed; refreshing the selected equipment snapshot", ex);
-      try {
-        WearSync.publish(ctx, clientSession);
-      } catch (RuntimeException unavailable) {
-        log.warn("[equipment-use] snapshot deferred until selection", unavailable);
-      }
+      refreshCommittedEquipment(clientSession, ex);
     }
     this.reply(clientSession, enabled, 0);
     return true;
+  }
+
+  private Phase3Gear.Change changeAppearance(Session session, CharacterDao.Character character,
+      EquipmentActionCodec.Request request, boolean enabled) {
+    if (!WearSync.selected(ctx, session)) {
+      throw new IllegalArgumentException("No selected owned role");
+    }
+    return Phase3Gear.change(ctx.database(), character.id(), request, enabled);
+  }
+
+  private void refreshCommittedEquipment(Session session, RuntimeException failure) {
+    log.warn("[equipment-use] change committed; refreshing the selected equipment snapshot", failure);
+    try {
+      WearSync.publish(ctx, session);
+    } catch (RuntimeException unavailable) {
+      log.warn("[equipment-use] snapshot deferred until selection", unavailable);
+    }
   }
 
   private void reply(Session clientSession, boolean enabled, int replyIndex) {

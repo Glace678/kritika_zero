@@ -24,57 +24,48 @@ final class StageBaseRoster {
   StageBaseRoster(GameContext context) { this.context = context; }
 
   List<Packet> packets(Session clientSession, String currentStage, String currentSector) {
-    var entries = new ArrayList<Packet>();
-    try {
-      List<Packet> currentEntries;
-      org.jfzr.world.stage.StageActionCatalog actions;
-      try (Connection connection = this.context.database().open()) {
-        actions = this.context.stageInfos().scriptedActions(connection, currentStage, currentSector);
-        List<SdbSectorReader.Pop> popList =
-            context.stageInfos().preparedInitial(connection, currentStage, currentSector);
-        clientSession.baseNpcIds(popList.stream().map(SdbSectorReader.Pop::npcId).toList());
-        clientSession.combatBossSector(
-            this.context.stageInfos().bossSector(currentStage, currentSector));
-        int playerSerial = clientSession.playerSerial();
-        if (playerSerial == 0) {
-          throw new IllegalStateException("Base NPCs require the current player serial");
-        }
-
-        QuestSceneDao questSceneDao = new QuestSceneDao(this.context.database());
-        CharacterPromotionDao characterPromotionDao =
-            new CharacterPromotionDao(this.context.database());
-
-        for (int index = 0; index < popList.size(); index++) {
-          var pop = popList.get(index);
-          if (pop.ordinal() != index) {
-            throw new IllegalStateException(
-                "Non-contiguous native PopInfo indices: " + currentStage + "/" + currentSector);
-          }
-
-          int baseSerial = clientSession.stageRoom().combat().baseSerial(index);
-          QuestSceneDao.Scenery scenery =
-              questSceneDao.scenery(
-                  (long) clientSession.characterId(),
-                  currentStage,
-                  currentSector,
-                  index,
-                  clientSession.dungeonDifficulty());
-          Packet packet = baseSpawnPacket(clientSession, index, baseSerial, playerSerial, scenery);
-          if (characterPromotionDao.mentor(currentStage, pop.npcId())) {
-            clientSession.trialMentor(baseSerial);
-          }
-
-          entries.add(NpcVitalSync.rewrite(this.context, clientSession, packet));
-        }
-
-        currentEntries = List.copyOf(entries);
+    List<Packet> entries;
+    org.jfzr.world.stage.StageActionCatalog actions;
+    try (Connection connection = context.database().open()) {
+      actions = context.stageInfos().scriptedActions(connection, currentStage, currentSector);
+      List<SdbSectorReader.Pop> popList =
+          context.stageInfos().preparedInitial(connection, currentStage, currentSector);
+      clientSession.baseNpcIds(popList.stream().map(SdbSectorReader.Pop::npcId).toList());
+      clientSession.combatBossSector(context.stageInfos().bossSector(currentStage, currentSector));
+      int playerSerial = clientSession.playerSerial();
+      if (playerSerial == 0) {
+        throw new IllegalStateException("Base NPCs require the current player serial");
       }
-      clientSession.stageRoom().waves().bind(clientSession, context.stageInfos().catalog(), System.nanoTime());
-      clientSession.stageRoom().waves().registerScripts(clientSession, actions, currentEntries);
-      return currentEntries;
+      var scene = new QuestSceneDao(context.database()).sceneryForSector(
+          clientSession.characterId(), currentStage, currentSector,
+          clientSession.dungeonDifficulty(), popList.size());
+      entries = preparedPackets(clientSession, currentStage, currentSector, popList, playerSerial, scene);
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Read stage base NPCs failed", sqlFailure);
     }
+    clientSession.stageRoom().waves().bind(clientSession, context.stageInfos().catalog(), System.nanoTime());
+    clientSession.stageRoom().waves().registerScripts(clientSession, actions, entries);
+    return entries;
+  }
+
+  private List<Packet> preparedPackets(Session session, String stage, String sector,
+      List<SdbSectorReader.Pop> popList, int playerSerial,
+      java.util.Map<Integer, QuestSceneDao.Scenery> scene) {
+    var entries = new ArrayList<Packet>(popList.size());
+    var promotion = new CharacterPromotionDao(context.database());
+    for (int index = 0; index < popList.size(); index++) {
+      var pop = popList.get(index);
+      if (pop.ordinal() != index) {
+        throw new IllegalStateException("Non-contiguous native PopInfo indices: " + stage + "/" + sector);
+      }
+      int baseSerial = session.stageRoom().combat().baseSerial(index);
+      Packet packet = baseSpawnPacket(session, index, baseSerial, playerSerial, scene.get(index));
+      if (promotion.mentor(stage, pop.npcId())) {
+        session.trialMentor(baseSerial);
+      }
+      entries.add(NpcVitalSync.rewrite(context, session, packet));
+    }
+    return List.copyOf(entries);
   }
 
   private static Packet baseSpawnPacket(

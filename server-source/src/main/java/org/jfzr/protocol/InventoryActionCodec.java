@@ -20,64 +20,52 @@ public final class InventoryActionCodec {
 
   private InventoryActionCodec() {}
 
-  public static InventoryActionCodec.Sort readSort(byte[] payload) {
-    PacketReader packetReader = new PacketReader(payload);
-    if (packetReader.remaining() < 13) {
+  public static Sort readSort(byte[] payload) {
+    PacketReader reader = new PacketReader(payload);
+    if (reader.remaining() < 13) {
       throw new IllegalArgumentException("Short RearrangeItem");
-    } else {
-      int u32 = (int) packetReader.u32();
-      int number = packetReader.u8();
-      if (number > 1) {
-        throw new IllegalArgumentException("Invalid Shuffle");
-      } else {
-        List entries = readSwaps(packetReader);
-        footer(packetReader);
-        return new InventoryActionCodec.Sort(u32, number != 0, entries);
-      }
     }
+    int tab = (int) reader.u32();
+    int shuffle = reader.u8();
+    if (shuffle > 1) {
+      throw new IllegalArgumentException("Invalid Shuffle");
+    }
+    List<Swap> swaps = readSwaps(reader);
+    footer(reader);
+    return new Sort(tab, shuffle != 0, swaps);
   }
 
-  private static List<InventoryActionCodec.Swap> readSwaps(PacketReader packetReader) {
-    if (packetReader.u16() == 51319 && packetReader.u16() == 14652) {
-      long u32 = packetReader.u32();
-      if (u32 * 8L > (long) packetReader.remaining()) {
-        throw new IllegalArgumentException("Invalid swap count");
-      } else {
-        ArrayList entries = new ArrayList();
-
-        for (int index = 0; (long) index < u32; index++) {
-          if (packetReader.u16() != OpcodeHash.hash16("item_" + index)
-              || packetReader.u16() != 45978) {
-            throw new IllegalArgumentException("Invalid swap pair");
-          }
-
-          int u16 = packetReader.u16();
-          int currentU16 = packetReader.u16();
-          entries.add(new InventoryActionCodec.Swap(u16, currentU16));
-        }
-
-        return List.copyOf(entries);
-      }
-    } else {
+  private static List<Swap> readSwaps(PacketReader reader) {
+    if (reader.u16() != 51319 || reader.u16() != 14652) {
       throw new IllegalArgumentException("Invalid ItemSwapInfo container");
     }
+    long count = reader.u32();
+    if (count * 8L > reader.remaining()) {
+      throw new IllegalArgumentException("Invalid swap count");
+    }
+    var swaps = new ArrayList<Swap>();
+    for (int index = 0; index < count; index++) {
+      if (reader.u16() != OpcodeHash.hash16("item_" + index) || reader.u16() != 45978) {
+        throw new IllegalArgumentException("Invalid swap pair");
+      }
+      swaps.add(new Swap(reader.u16(), reader.u16()));
+    }
+    return List.copyOf(swaps);
   }
 
-  public static InventoryActionCodec.Remove readRemove(byte[] payload) {
-    PacketReader packetReader = new PacketReader(payload);
-    String string = QuestCodec.readString(packetReader);
-    if (packetReader.remaining() < 4) {
+  public static Remove readRemove(byte[] payload) {
+    PacketReader reader = new PacketReader(payload);
+    String tab = QuestCodec.readString(reader);
+    if (reader.remaining() < 4) {
       throw new IllegalArgumentException("Short RemoveItem");
-    } else {
-      int u16 = packetReader.u16();
-      int currentU16 = packetReader.u16();
-      if (currentU16 == 0) {
-        throw new IllegalArgumentException("Invalid removal slot/count");
-      } else {
-        footer(packetReader);
-        return new InventoryActionCodec.Remove(string, u16, currentU16);
-      }
     }
+    int slot = reader.u16();
+    int count = reader.u16();
+    if (count == 0) {
+      throw new IllegalArgumentException("Invalid removal slot/count");
+    }
+    footer(reader);
+    return new Remove(tab, slot, count);
   }
 
   private static void footer(PacketReader packetReader) {
@@ -96,7 +84,7 @@ public final class InventoryActionCodec {
             .u32((long) swapList.size());
 
     for (int index = 0; index < swapList.size(); index++) {
-      InventoryActionCodec.Swap currentSwap = (InventoryActionCodec.Swap) swapList.get(index);
+      InventoryActionCodec.Swap currentSwap = swapList.get(index);
       packetWriter
           .fieldTag("item_" + index)
           .u16(45978)

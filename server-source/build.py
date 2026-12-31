@@ -14,6 +14,9 @@ Supports Windows and Linux:
 """
 
 import argparse
+from contextlib import closing
+import hashlib
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import os
@@ -127,6 +130,74 @@ def stable_jar(stage, candidate, stamp):
                 shutil.copyfileobj(source, output, length=1 << 20)
 
 
+def key_rows(connection, table, fields):
+    names = ",".join(fields)
+    quoted = ",".join(f"quote({name})" for name in fields)
+    rows = connection.execute(f"SELECT {quoted} FROM {table} ORDER BY {names}")
+    values = ",".join("(" + ",".join(row) + ")" for row in rows)
+    if values:
+        return "VALUES " + values
+    return "SELECT " + ",".join("NULL" for _ in fields) + " WHERE 0"
+
+
+def write_purchase_seed_key_index(directory):
+    """Derive a small exact key-only integrity query from the authored SQL, never from a player's DB."""
+    seed = directory / "direct_purchase_business_defaults.sql"
+    if not seed.is_file():
+        return
+    raw = seed.read_bytes()
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.executescript(raw.decode("utf-8"))
+        connection.executescript(
+            """
+            CREATE TABLE products(oid_product INTEGER PRIMARY KEY);
+            INSERT INTO products SELECT oid_product FROM authored_direct_purchase_product;
+            CREATE TABLE entries(ordinal INTEGER PRIMARY KEY);
+            INSERT INTO entries SELECT ordinal FROM authored_direct_purchase_catalog_entry;
+            CREATE TABLE relations(parent_oid_product INTEGER NOT NULL,ordinal INTEGER NOT NULL,
+                                   PRIMARY KEY(parent_oid_product,ordinal));
+            INSERT INTO relations SELECT parent_oid_product,ordinal FROM authored_direct_purchase_relation;
+            CREATE TABLE seed_source(source_sha256 TEXT PRIMARY KEY, source_body_sha256 TEXT,
+                                     entry_count INTEGER,product_count INTEGER);
+            INSERT INTO seed_source SELECT * FROM authored_direct_purchase_seed_source;
+            """
+        )
+        expected = connection.execute("""
+            SELECT entry_count,product_count FROM seed_source
+            WHERE entry_count=(SELECT count(*) FROM entries) AND product_count=(SELECT count(*) FROM products)
+            """).fetchall()
+        if len(expected) != 1 or connection.execute("SELECT count(*) FROM seed_source").fetchone() != (1,):
+            raise ValueError("Authored direct-purchase seed counts disagree with its key index")
+        products = key_rows(connection, "products", ("oid_product",))
+        entries = key_rows(connection, "entries", ("ordinal",))
+        relations = key_rows(connection, "relations", ("parent_oid_product", "ordinal"))
+        marker = key_rows(connection, "seed_source",
+                          ("source_sha256", "source_body_sha256", "entry_count", "product_count"))
+    index = purchase_seed_query(raw, products, entries, relations, marker)
+    (directory / "direct_purchase_seed_key_index.sql").write_bytes(index.encode("utf-8"))
+
+
+def purchase_seed_query(raw, products, entries, relations, marker):
+    return f"""-- direct-purchase-source-sha256 {hashlib.sha256(raw).hexdigest()}
+WITH expected_product(oid_product) AS ({products}),
+     expected_entry(ordinal) AS ({entries}),
+     expected_relation(parent_oid_product,ordinal) AS ({relations}),
+     expected_source(source_sha256,source_body_sha256,entry_count,product_count) AS ({marker})
+SELECT EXISTS(SELECT 1 FROM direct_purchase_seed_source),
+       EXISTS(SELECT 1 FROM expected_source authored JOIN direct_purchase_seed_source actual USING(source_sha256)),
+       EXISTS(SELECT 1 FROM expected_source authored JOIN direct_purchase_seed_source actual USING(source_sha256)
+              WHERE actual.source_body_sha256=authored.source_body_sha256
+                AND actual.entry_count=authored.entry_count AND actual.product_count=authored.product_count),
+       NOT EXISTS(SELECT 1 FROM expected_product authored WHERE NOT EXISTS(
+                    SELECT 1 FROM direct_purchase_product actual WHERE actual.oid_product=authored.oid_product))
+       AND NOT EXISTS(SELECT 1 FROM expected_entry authored WHERE NOT EXISTS(
+                    SELECT 1 FROM direct_purchase_catalog_entry actual WHERE actual.ordinal=authored.ordinal))
+       AND NOT EXISTS(SELECT 1 FROM expected_relation authored WHERE NOT EXISTS(
+                    SELECT 1 FROM direct_purchase_relation actual WHERE actual.parent_oid_product=authored.parent_oid_product
+                      AND actual.ordinal=authored.ordinal));
+"""
+
+
 def publish_jar(classes: Path, resources: Path, target: Path, jar_bin, stamp=None):
     """Package this compile and the current resource tree; leave the previous JAR intact on failure."""
     # Class paths can be long. Keep the staging tree short, but publish on the target disk.
@@ -136,6 +207,7 @@ def publish_jar(classes: Path, resources: Path, target: Path, jar_bin, stamp=Non
     ):
         stage = Path(work) / "e"
         shutil.copytree(resources, stage)
+        write_purchase_seed_key_index(stage)
         for cls in classes.rglob("*.class"):
             dest = stage / cls.relative_to(classes)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -257,6 +329,7 @@ def main():
     publish_jar(out, resources, target, find_jar(javac), stamp)
     # Keep the loose classpath for local tooling. It is not the source of packaged resources.
     shutil.copytree(resources, out, dirs_exist_ok=True)
+    write_purchase_seed_key_index(out)
 
     print(f"BUILD OK: {len(files)} sources, {len(list(out.rglob('*.class')))} classes")
     print(str(target))

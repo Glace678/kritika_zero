@@ -6,7 +6,10 @@
 
 package org.jfzr.protocol;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.sql.SQLException;
+import org.jfzr.feature.DailyMissionService;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -76,62 +79,43 @@ public final class RoleBusinessFrames {
                     List.of()))),
         new Packet(
             16326,
-            RolePartialNativeCodec.encode(16326, RoleAppearanceValues.withIdentity(inputSnapshot, inputSnapshot.etc))));
+            RolePartialNativeCodec.encode(16326,
+                RoleAppearanceValues.withIdentity(inputSnapshot, inputSnapshot.etc))));
   }
 
   public Packet byOpcode(RoleBusinessFrames.Snapshot inputSnapshot, int byOpcodeIndex) {
-    switch (byOpcodeIndex) {
-      case 15240:
-        return new Packet(byOpcodeIndex, this.staticBytes(inputSnapshot));
-      case 15724:
-        return new Packet(
-            byOpcodeIndex,
-            RoleDynamicNativeCodec.encode(
-                RoleAppearanceValues.identity(inputSnapshot, "DynamicInfo", inputSnapshot.dynamicInfo)));
-      case 16326:
-        return new Packet(
-            byOpcodeIndex,
-            RolePartialNativeCodec.encode(
-                byOpcodeIndex, RoleAppearanceValues.withIdentity(inputSnapshot, inputSnapshot.etc)));
-      case 48117:
-        return new Packet(
-            byOpcodeIndex,
-            RolePartialNativeCodec.encode(
-                byOpcodeIndex,
-                RoleAppearanceValues.identity(
-                    inputSnapshot,
-                    "EquipItems",
-                    inputSnapshot.equipmentGroups,
-                    "EquipmentSets",
-                    List.of())));
-      case 56648:
-        return new Packet(
-            byOpcodeIndex,
-            EquipmentBuilder.build(
-                inputSnapshot.account, inputSnapshot.character.name(), inputSnapshot.equipment));
-      default:
-        if (byOpcodeIndex == 2862) {
-          return new Packet(
+    return switch (byOpcodeIndex) {
+      case 15240 -> new Packet(byOpcodeIndex, this.staticBytes(inputSnapshot));
+      case 15724 -> new Packet(
+          byOpcodeIndex,
+          RoleDynamicNativeCodec.encode(
+              RoleAppearanceValues.identity(inputSnapshot, "DynamicInfo", inputSnapshot.dynamicInfo)));
+      case 16326 -> new Packet(
+          byOpcodeIndex,
+          RolePartialNativeCodec.encode(
+              byOpcodeIndex, RoleAppearanceValues.withIdentity(inputSnapshot, inputSnapshot.etc)));
+      case 48117 -> new Packet(
+          byOpcodeIndex,
+          RolePartialNativeCodec.encode(
               byOpcodeIndex,
-              QuestBusinessPackets.login(
-                  inputSnapshot.account,
-                  inputSnapshot.character.name(),
-                  this.ctx.quests().snapshot(inputSnapshot.character.id())));
-        } else if (byOpcodeIndex == 3064) {
-          return new Packet(
-              byOpcodeIndex,
-              StageLicenseCodec.partial(
-                  inputSnapshot.account,
-                  inputSnapshot.character.name(),
-                  this.ctx.stageLicenses().refresh(inputSnapshot.character.id())));
-        } else {
-          return new Packet(
-              byOpcodeIndex,
-              RolePartialNativeCodec.encode(
-                  byOpcodeIndex,
-                  RoleAppearanceValues.withIdentity(inputSnapshot, partialOpcodeFields(inputSnapshot, byOpcodeIndex))));
-        }
-    }
+              RoleAppearanceValues.identity(inputSnapshot, "EquipItems", inputSnapshot.equipmentGroups,
+                  "EquipmentSets", List.of())));
+      case 56648 -> new Packet(
+          byOpcodeIndex,
+          EquipmentBuilder.build(inputSnapshot.account, inputSnapshot.character.name(), inputSnapshot.equipment));
+      case 2862 -> new Packet(
+          byOpcodeIndex,
+          QuestBusinessPackets.login(inputSnapshot.account, inputSnapshot.character.name(),
+              this.ctx.quests().snapshot(inputSnapshot.character.id())));
+      case 3064 -> new Packet(
+          byOpcodeIndex,
+          StageLicenseCodec.partial(inputSnapshot.account, inputSnapshot.character.name(),
+              this.ctx.stageLicenses().refresh(inputSnapshot.character.id())));
+      default -> new Packet(
+          byOpcodeIndex,
+          RolePartialNativeCodec.encode(byOpcodeIndex, RoleAppearanceValues.withIdentity(inputSnapshot,
+              partialOpcodeFields(inputSnapshot, byOpcodeIndex))));
+    };
   }
 
   private Map<String, Object> partialOpcodeFields(
@@ -147,23 +131,12 @@ public final class RoleBusinessFrames {
               List.of(),
               "ToleranceMaterials",
               List.of());
-      case 16947 ->
-          RoleAppearanceValues.m(
-              "DailyTodoAchievement",
-              RoleAppearanceValues.m(
-                  "DayPoint",
-                  0L,
-                  "WeekPoint",
-                  0L,
-                  "WeekReward",
-                  0L,
-                  "UserResetCount",
-                  0L,
-                  "IsWeeklyRewardReceived",
-                  0L));
+      case 16947 -> RoleAppearanceValues.m("DailyTodoAchievement", dailyAchievement(inputSnapshot));
       case 31904 -> RoleAppearanceValues.m("Contracts", List.of(), "ItemEffectPeriods", List.of());
-      case 39371 -> RoleAppearanceValues.m("TitleActiveCondition", List.of(), "CurrentPage", 0L, "TotalPage", 0L);
-      case 53848 -> RoleAppearanceValues.m("Buffs", RoleAppearanceValues.m("List", List.of(), "NextSerial", 0L));
+      case 39371 -> RoleAppearanceValues.m("TitleActiveCondition", List.of(),
+          "CurrentPage", 0L, "TotalPage", 0L);
+      case 53848 -> RoleAppearanceValues.m("Buffs",
+          RoleAppearanceValues.m("List", List.of(), "NextSerial", 0L));
       case 53959 -> RoleAppearanceValues.m("Skills", inputSnapshot.skills);
       case 58553 ->
           RoleAppearanceValues.m(
@@ -196,8 +169,25 @@ public final class RoleBusinessFrames {
     };
   }
 
+  private Map<String, Object> dailyAchievement(Snapshot snapshot) {
+    Map<String, Integer> points = Map.of("DayPoint", 0, "WeekPoint", 0);
+    if (ctx.database().solo().enabled()) {
+      try {
+        points = DailyMissionService.pointsAt(ctx.database(), snapshot.character.id(), Instant.now());
+      } catch (SQLException failure) {
+        throw new IllegalStateException("Could not read role daily achievement", failure);
+      }
+    }
+    return RoleAppearanceValues.m(
+        "DayPoint", points.get("DayPoint").longValue(),
+        "WeekPoint", points.get("WeekPoint").longValue(),
+        "WeekReward", 0L,
+        "UserResetCount", 0L,
+        "IsWeeklyRewardReceived", 0L);
+  }
+
   private byte[] staticBytes(RoleBusinessFrames.Snapshot inputSnapshot) {
-    Map lookup = inputSnapshot.staticInfo;
+    Map<String, Object> lookup = inputSnapshot.staticInfo;
     return RoleStaticCodec.encode(
         new RoleStaticCodec.Partial(
             inputSnapshot.account,

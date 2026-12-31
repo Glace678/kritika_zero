@@ -23,7 +23,6 @@ import org.jfzr.data.dao.QuestRulesDao.Rule;
 
 public final class QuestDeadlockDoctor {
   private static final Set<String> CYCLIC = Set.of("DAILY", "LIMIT_DAILY", "WEEKLY", "REPEAT");
-  private static final Set<String> IN_PROGRESS = Set.of("ACCEPTED", "COMPLETABLE");
 
   public enum Code {
     UNKNOWN_RULE, UNKNOWN_HISTORY, BLOCKED_DEFINITION, MISSING_ALL, MISSING_ANY,
@@ -122,14 +121,15 @@ public final class QuestDeadlockDoctor {
 
   private static Map<String, String> active(Connection connection, long character) throws Exception {
     var active = new TreeMap<String, String>();
-    String sql = "SELECT quest_id,state FROM character_quest WHERE character_id=?";
+    String sql = """
+        SELECT quest_id,state FROM character_quest
+        WHERE character_id=? AND (state COLLATE BINARY IN ('ACCEPTED','COMPLETABLE') OR state IS NULL)
+        """;
     try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, character);
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          if (IN_PROGRESS.contains(rows.getString(2))) {
-            active.put(rows.getString(1), rows.getString(2));
-          }
+          active.put(rows.getString(1), java.util.Objects.requireNonNull(rows.getString(2)));
         }
       }
     }

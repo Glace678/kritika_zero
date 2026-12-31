@@ -251,29 +251,39 @@ public final class DisassembleService {
             ORDER BY CAST(_ordinal AS INTEGER),row_id""")) {
       findItemDisassemblyInfo.setLong(1, recipe);
       try (var rows = findItemDisassemblyInfo.executeQuery()) {
-        int n = 0;
-        while (rows.next()) {
-          var range = RANGE.matcher(rows.getString(2));
-          if (!range.matches()) {
-            throw new IllegalArgumentException("Unrecognized salvage quantity");
-          }
-
-          int lo = Integer.parseInt(range.group(1)), hi = Integer.parseInt(range.group(2));
-          if (lo < 0 || hi < lo || hi > 10000) {
-            throw new IllegalArgumentException("Invalid salvage range");
-          }
-
-          int qty = lo == hi ? lo : rng.nextInt(lo, hi + 1);
-          if (qty > 0) {
-            rewards.merge(rows.getString(1), qty, Math::addExact);
-          }
-          n++;
-        }
-        if (n == 0) {
-          throw new IllegalArgumentException("Unmapped salvage recipe");
-        }
+        readOutputQuantities(rows, rewards);
       }
     }
+  }
+
+  private void readOutputQuantities(ResultSet rows, Map<String, Integer> rewards) throws SQLException {
+    int rowCount = 0;
+    while (rows.next()) {
+      int quantity = salvageQuantity(rows.getString(2));
+      if (quantity > 0) {
+        rewards.merge(rows.getString(1), quantity, Math::addExact);
+      }
+      rowCount++;
+    }
+    if (rowCount == 0) {
+      throw new IllegalArgumentException("Unmapped salvage recipe");
+    }
+  }
+
+  private int salvageQuantity(String rangeText) {
+    if (rangeText == null) {
+      throw new IllegalArgumentException("Unrecognized salvage quantity");
+    }
+    var range = RANGE.matcher(rangeText);
+    if (!range.matches()) {
+      throw new IllegalArgumentException("Unrecognized salvage quantity");
+    }
+    int lo = Integer.parseInt(range.group(1));
+    int hi = Integer.parseInt(range.group(2));
+    if (lo < 0 || hi < lo || hi > 10000) {
+      throw new IllegalArgumentException("Invalid salvage range");
+    }
+    return lo == hi ? lo : rng.nextInt(lo, hi + 1);
   }
 
   private Input read(Connection connection, long owner, Slot slot, boolean pet) throws SQLException {
