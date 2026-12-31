@@ -13,6 +13,10 @@ import org.jfzr.session.*;
  * Per-instance identity is part of the key. Unknown or stale positions never create a new audience.
  */
 public final class SpatialAoiGrid<T> {
+  public static final int MAX_CELL_RADIUS = 16;
+  private static final double MAX_HYSTERESIS_MARGIN = 2.0;
+  private static final double HYSTERESIS_RATIO = 0.1;
+
   private record Space(String region, Object room) {}
 
   private record Loc(Space space, int x, int z, long cellKey) {}
@@ -20,6 +24,8 @@ public final class SpatialAoiGrid<T> {
   private final Map<Space, Map<Long, LinkedHashSet<T>>> spaces = new HashMap<>();
   private final Map<T, Loc> location = new HashMap<>();
   private final double width;
+  private final double hysteresisMargin;
+  private long cellChanges;
 
   public SpatialAoiGrid(double width) {
     if (!(width >= 1 && width <= 2048)) {
@@ -27,31 +33,55 @@ public final class SpatialAoiGrid<T> {
     }
 
     this.width = width;
+    this.hysteresisMargin = Math.min(MAX_HYSTERESIS_MARGIN, width * HYSTERESIS_RATIO);
+  }
+
+  public double hysteresisMargin() {
+    return hysteresisMargin;
+  }
+
+  public synchronized long cellChanges() {
+    return cellChanges;
   }
 
   private static long pack(int x, int z) {
     return ((long) x << 32) | Integer.toUnsignedLong(z);
   }
 
+  private boolean withinHysteresis(Loc cur, double x, double z) {
+    double minX = cur.x * width - hysteresisMargin;
+    double maxX = (cur.x + 1) * width + hysteresisMargin;
+    double minZ = cur.z * width - hysteresisMargin;
+    double maxZ = (cur.z + 1) * width + hysteresisMargin;
+    return x >= minX && x < maxX && z >= minZ && z < maxZ;
+  }
+
   public synchronized void put(T id, String region, Object room, double x, double z) {
-    if (region == null || !Double.isFinite(x + z) || Math.abs(x) > 1e7 || Math.abs(z) > 1e7) {
+    if (region == null
+        || !Double.isFinite(x)
+        || !Double.isFinite(z)
+        || Math.abs(x) > 1e7
+        || Math.abs(z) > 1e7) {
       remove(id);
       return;
     }
-    int cx = (int) Math.floor(x / width), cz = (int) Math.floor(z / width);
-    long ck = pack(cx, cz);
     Loc cur = location.get(id);
-    if (cur != null
-        && cur.cellKey == ck
-        && cur.space.region.equals(region)
-        && Objects.equals(cur.space.room, room)) {
+    boolean sameSpace =
+        cur != null && cur.space.region.equals(region) && Objects.equals(cur.space.room, room);
+    if (sameSpace && withinHysteresis(cur, x, z)) {
+      return;
+    }
+    int cx = (int) Math.floor(x / width);
+    int cz = (int) Math.floor(z / width);
+    long ck = pack(cx, cz);
+    if (sameSpace && cur.cellKey == ck) {
       return;
     }
 
-    Space sp =
-        (cur != null && cur.space.region.equals(region) && Objects.equals(cur.space.room, room))
-            ? cur.space
-            : new Space(region, room);
+    Space sp = sameSpace ? cur.space : new Space(region, room);
+    if (cur != null) {
+      cellChanges++;
+    }
     remove(id);
     spaces
         .computeIfAbsent(sp, inputSpace -> new HashMap<>())
@@ -99,9 +129,7 @@ public final class SpatialAoiGrid<T> {
   }
 
   public synchronized List<T> nearby(T id, int cellRadius) {
-    if (cellRadius < 1) {
-      throw new IllegalArgumentException("cell radius");
-    }
+    int clampedRadius = Math.max(0, Math.min(cellRadius, MAX_CELL_RADIUS));
     Loc loc = location.get(id);
     if (loc == null) {
       return List.of();
@@ -114,8 +142,8 @@ public final class SpatialAoiGrid<T> {
 
     ArrayList<T> neighbours = new ArrayList<>(8);
     // Visit cells and peers in insertion order; observers depend on stable snapshots.
-    for (int x = loc.x - cellRadius; x <= loc.x + cellRadius; x++) {
-      for (int z = loc.z - cellRadius; z <= loc.z + cellRadius; z++) {
+    for (int x = loc.x - clampedRadius; x <= loc.x + clampedRadius; x++) {
+      for (int z = loc.z - clampedRadius; z <= loc.z + clampedRadius; z++) {
         var cell = grid.get(pack(x, z));
         if (cell == null) {
           continue;
