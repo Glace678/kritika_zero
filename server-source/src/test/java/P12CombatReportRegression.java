@@ -1,4 +1,5 @@
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
@@ -7,6 +8,9 @@ import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -22,6 +26,7 @@ import org.jfzr.combat.SkillCast;
 import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.combat.ai.MonsterAiBrain;
 import org.jfzr.combat.ai.MonsterAiScheduler;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.CombatConsistencyValidator;
@@ -36,6 +41,8 @@ import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.fairplay.telemetry.SplitCalibration;
 import org.jfzr.feature.CombatReportValues;
 import org.jfzr.feature.P12CombatReports;
+import org.jfzr.game.GameContext;
+import org.jfzr.game.ReviveSync;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.handler.GameHandler;
@@ -235,6 +242,7 @@ public final class P12CombatReportRegression {
       check(FairPlayReportBridge.enforceReportsEnabled(), "enforceReports enabled");
 
       // OP_REBIRTH_POS warp resets baseline -> no false positive on subsequent valid sync
+      session.scenePosition(new float[] {400f, 0f, 400f});
       P12CombatReports.authorizeRebirth(session);
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(700, 500f, 0f, 500f)),
@@ -1211,6 +1219,7 @@ public final class P12CombatReportRegression {
     verifyEncounterGeometryRejectsInvalidAndRebirth();
     verifyEncounterGeometryLegitMovementAndTeleport();
     verifyRebirthGateFlightPhysicsAndClockJitter();
+    verifyReviveAuthRadiusAndTerminalGuards();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyProjectileHitDropAudit();
     verifyVerifiedHitDropAuditAndFairPlayEnforcement();
@@ -1574,6 +1583,280 @@ public final class P12CombatReportRegression {
     }
   }
 
+  private static byte[] reviveRequestBody(String targetName) {
+    return new PacketWriter()
+        .bytes(RoleListBuilder.wstr(targetName))
+        .u8(1)
+        .u8(0)
+        .u8(0)
+        .toByteArray();
+  }
+
+  private static int queryReviveHistoryCount(Database db, long characterId) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        ResultSet rs =
+            st.executeQuery(
+                "SELECT count(*) FROM solo_revive_history WHERE character_id=" + characterId)) {
+      return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static int[] queryReviveStoneBalances(Database db, long characterId) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        ResultSet rs =
+            st.executeQuery(
+                "SELECT revive_stone_daily, revive_stone FROM game_character WHERE id="
+                    + characterId)) {
+      return rs.next() ? new int[] {rs.getInt(1), rs.getInt(2)} : new int[] {-1, -1};
+    }
+  }
+
+  private static void verifyReviveAuthRadiusAndTerminalGuards() throws Exception {
+    Path dir = Files.createTempDirectory("p12-revive-sec-");
+    Path dbPath = dir.resolve("revive-sec.sqlite");
+    Path resourceRoot = Path.of("resource-minimal").toAbsolutePath();
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    String prevRoot = System.getProperty("jfzr.resourceRoot");
+    EmbeddedChannel ch = new EmbeddedChannel();
+    Session aliveCheater = new Session("p12-alive-cheater", ch, Stage.GAME);
+    Session legitPlayer = new Session("p12-legit-revive", ch, Stage.GAME);
+    Session failedStagePlayer = new Session("p12-failed-stage", ch, Stage.GAME);
+    Session settledStagePlayer = new Session("p12-settled-stage", ch, Stage.GAME);
+    try {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      System.setProperty("jfzr.resourceRoot", resourceRoot.toString());
+      try (Database db = new Database(dbPath.toString())) {
+        db.applySchema();
+        try (Connection conn = db.open();
+            Statement st = conn.createStatement()) {
+          st.executeUpdate(
+              "CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER, Key TEXT, StatusType TEXT, Range TEXT)");
+          st.executeUpdate(
+              "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER, ClassType INTEGER, Id TEXT, BaseStatusId TEXT)");
+          st.executeUpdate(
+              "CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER PRIMARY KEY, min_point INTEGER NOT NULL DEFAULT 0, tier TEXT NOT NULL DEFAULT 'BRONZE', sub INTEGER NOT NULL DEFAULT 1)");
+          st.executeUpdate(
+              "CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+          st.executeUpdate(
+              "CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0, membership_expire TEXT)");
+          st.executeUpdate(
+              "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER NOT NULL, status_key TEXT NOT NULL, value INTEGER NOT NULL DEFAULT 0)");
+          st.executeUpdate(
+              "CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
+          st.executeUpdate(
+              "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+          st.executeUpdate(
+              "INSERT OR REPLACE INTO stage_combat_power_setting(key, value) VALUES"
+                  + " ('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
+                  + "('primary_step_bonus',0.03),('attack_factor',1.0),('critical_BaseProbability',1.0),"
+                  + "('critical_DeltaPerValueDiff',1.0),('critical_Min',0.0),('critical_Max',6.0)");
+          st.executeUpdate(
+              "INSERT OR REPLACE INTO stage_combat_power_critical_requirement(level, required_rating) VALUES(20, 500.0)");
+          st.executeUpdate(
+              "INSERT INTO ClassInfo(row_id, ClassType, Id, BaseStatusId) VALUES(1, 1, 'WARRIOR', 'Strength')");
+          st.executeUpdate(
+              "ALTER TABLE game_character ADD COLUMN revive_stone INTEGER NOT NULL DEFAULT 0");
+          st.executeUpdate(
+              "ALTER TABLE game_character ADD COLUMN revive_stone_daily INTEGER NOT NULL DEFAULT 0");
+          st.executeUpdate(
+              "INSERT INTO account(id,login,password_hash,publisher) VALUES(1,'revive_acc','h','t')");
+          st.executeUpdate(
+              "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,revive_stone_daily,revive_stone)"
+                  + " VALUES(1,1,0,'ReviveHero',1,20,3,2)");
+        }
+        Constructor<GameContext> ctor =
+            GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+        ctor.setAccessible(true);
+        try (GameContext ctx = ctor.newInstance(ServerConfig.load(), db)) {
+          // 1. 存活满血态发送 OP_LOCAL_DEAD + OP_REBIRTH_POS(5000, 0, 5000) 100% 拒绝
+          aliveCheater.characterId(1);
+          aliveCheater.account("revive_acc");
+          aliveCheater.villageEntry(false);
+          aliveCheater.playerSerial(710);
+          aliveCheater.combatPlayerHp(1000.0);
+          aliveCheater.scenePosition(new float[] {100f, 0f, 100f});
+          P12CombatReports.handle(
+              db, aliveCheater, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), null, null);
+          check(!P12CombatReports.stateOf(aliveCheater).dead, "存活满血态 OP_LOCAL_DEAD 不得置位 dead");
+          check(
+              P12CombatReports.stateOf(aliveCheater).deathPosition == null,
+              "存活满血态 OP_LOCAL_DEAD 不得记录 deathPosition");
+          P12CombatReports.handle(
+              db,
+              aliveCheater,
+              new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(710, 5000f, 0f, 5000f)),
+              null,
+              null);
+          check(aliveCheater.scenePosition()[0] == 100f, "存活假死瞬移不得修改 scenePosition.x");
+          check(aliveCheater.scenePosition()[2] == 100f, "存活假死瞬移不得修改 scenePosition.z");
+          check(
+              FairPlayReportBridge.lastSignal(aliveCheater).kind() == Signal.Kind.DISCONTINUITY,
+              "存活假死瞬移触发 DISCONTINUITY");
+
+          // 城镇态 OP_LOCAL_DEAD 同样忽略
+          aliveCheater.villageEntry(true);
+          aliveCheater.combatPlayerHp(0.0);
+          P12CombatReports.handle(
+              db, aliveCheater, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), null, null);
+          check(!P12CombatReports.stateOf(aliveCheater).dead, "城镇态 OP_LOCAL_DEAD 不得置位 dead");
+
+          var emptyEquip = new org.jfzr.data.dao.EquipmentSnapshot(1L, List.of(), "revive-test");
+          // 2. 合法死亡经 ReviveSync.handle 复活 -> 错误 serial 拒绝、超距拒绝、合理半径放行且 0 误报
+          legitPlayer.characterId(1);
+          legitPlayer.account("revive_acc");
+          legitPlayer.villageEntry(false);
+          legitPlayer.dungeonRunId("run-revive-legit");
+          legitPlayer.playerSerial(711);
+          legitPlayer.equipmentSnapshot(emptyEquip);
+          legitPlayer.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+          legitPlayer.scenePosition(new float[] {100f, 0f, 100f});
+          legitPlayer.combatPlayerHp(0.0);
+          legitPlayer.stageRoom().metrics().hitTaken(true);
+          P12CombatReports.handle(
+              db, legitPlayer, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), null, null);
+          check(P12CombatReports.stateOf(legitPlayer).dead, "权威血量归零后 OP_LOCAL_DEAD 置位 dead");
+
+          ReviveSync.handle(ctx, legitPlayer, reviveRequestBody("ReviveHero"));
+          check(P12CombatReports.stateOf(legitPlayer).rebirthAuthorized, "ReviveSync 签发 rebirthAuthorized");
+          check(!P12CombatReports.stateOf(legitPlayer).dead, "ReviveSync 清理 state.dead 防止 OP_HEAL 误报");
+          check(legitPlayer.combatPlayerHp() > 0.0, "ReviveSync 恢复权威血量");
+
+          // 合理半径内且 serial 匹配 -> 放行且 FairPlay lastSignal 保持 OK
+          P12CombatReports.handle(
+              db,
+              legitPlayer,
+              new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(711, 250f, 20f, 200f)),
+              null,
+              null);
+          check(legitPlayer.scenePosition()[0] == 250f, "合法复活合理半径内更新 scenePosition.x");
+          check(legitPlayer.scenePosition()[1] == 20f, "合法复活合理半径内更新 scenePosition.y");
+          check(legitPlayer.scenePosition()[2] == 200f, "合法复活合理半径内更新 scenePosition.z");
+          check(!P12CombatReports.stateOf(legitPlayer).rebirthAuthorized, "合法复活消费一次性凭证");
+          check(
+              FairPlayReportBridge.lastSignal(legitPlayer) == Signal.OK,
+              "合法复活合理半径内上报 OP_REBIRTH_POS 无 FairPlay 误报");
+
+          // 再次授权后测试错误 serial 与超距坐标均被拒绝且不调用 recordWarp
+          P12CombatReports.authorizeRebirth(legitPlayer);
+          P12CombatReports.handle(
+              db,
+              legitPlayer,
+              new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(999, 260f, 20f, 200f)),
+              null,
+              null);
+          check(legitPlayer.scenePosition()[0] == 250f, "错误 serial 拒绝覆写 scenePosition");
+          check(
+              FairPlayReportBridge.lastSignal(legitPlayer).kind() == Signal.Kind.DISCONTINUITY,
+              "错误 serial 触发 DISCONTINUITY");
+          check(P12CombatReports.stateOf(legitPlayer).rebirthAuthorized, "错误 serial 拒绝不提前消耗凭证");
+
+          // 水平超距 (> 500) 拒绝
+          P12CombatReports.handle(
+              db,
+              legitPlayer,
+              new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(711, 5000f, 20f, 200f)),
+              null,
+              null);
+          check(legitPlayer.scenePosition()[0] == 250f, "水平超距复活拒绝覆写 scenePosition");
+          check(
+              FairPlayReportBridge.lastSignal(legitPlayer).kind() == Signal.Kind.DISCONTINUITY,
+              "水平超距复活触发 DISCONTINUITY");
+
+          // 垂直超距 (> 300) 拒绝
+          P12CombatReports.handle(
+              db,
+              legitPlayer,
+              new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(711, 260f, 400f, 200f)),
+              null,
+              null);
+          check(legitPlayer.scenePosition()[1] == 20f, "垂直超距复活拒绝覆写 scenePosition");
+          check(
+              FairPlayReportBridge.lastSignal(legitPlayer).kind() == Signal.Kind.DISCONTINUITY,
+              "垂直超距复活触发 DISCONTINUITY");
+
+          // 确认拒绝未调用 recordWarp：随后发远距 OP_POSITION_SYNC 仍因旧基线 (250,20,200) 触发 DISCONTINUITY
+          P12CombatReports.handle(
+              db,
+              legitPlayer,
+              new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(711, 5005f, 20f, 200f, 50)),
+              null,
+              null);
+          check(legitPlayer.scenePosition()[0] == 250f, "未调用 recordWarp 时远距同步仍被拦截");
+          check(
+              FairPlayReportBridge.lastSignal(legitPlayer).kind() == Signal.Kind.DISCONTINUITY,
+              "未调用 recordWarp 时远距同步仍触发 DISCONTINUITY");
+
+          // 3. 副本已失败 (stageFailed == true) 拒绝复活且不扣减次数/复活石
+          int historyBefore = queryReviveHistoryCount(db, 1);
+          int[] stonesBefore = queryReviveStoneBalances(db, 1);
+          failedStagePlayer.characterId(1);
+          failedStagePlayer.account("revive_acc");
+          failedStagePlayer.villageEntry(false);
+          failedStagePlayer.dungeonRunId("run-revive-failed");
+          failedStagePlayer.playerSerial(712);
+          failedStagePlayer.combatPlayerHp(0.0);
+          failedStagePlayer.stageRoom().metrics().hitTaken(true);
+          P12CombatReports.handle(
+              db, failedStagePlayer, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+          check(P12CombatReports.stateOf(failedStagePlayer).stageFailed, "OP_STAGE_FAIL 置位 stageFailed");
+          ReviveSync.handle(ctx, failedStagePlayer, reviveRequestBody("ReviveHero"));
+          check(failedStagePlayer.combatPlayerHp() == 0.0, "副本失败态拒绝复活恢复血量");
+          check(!P12CombatReports.stateOf(failedStagePlayer).rebirthAuthorized, "副本失败态不签发复活凭证");
+          check(queryReviveHistoryCount(db, 1) == historyBefore, "副本失败态不扣减复活次数");
+          int[] stonesAfterFail = queryReviveStoneBalances(db, 1);
+          check(
+              stonesAfterFail[0] == stonesBefore[0] && stonesAfterFail[1] == stonesBefore[1],
+              "副本失败态不扣减复活石");
+
+          // 4. 副本已结算 (settlementDone == true) 拒绝复活且不扣减次数/复活石
+          settledStagePlayer.characterId(1);
+          settledStagePlayer.account("revive_acc");
+          settledStagePlayer.villageEntry(false);
+          settledStagePlayer.dungeonRunId("run-revive-settled");
+          settledStagePlayer.playerSerial(713);
+          settledStagePlayer.combatPlayerHp(0.0);
+          settledStagePlayer.stageRoom().metrics().hitTaken(true);
+          Field settlementField = StageCombatState.class.getDeclaredField("settlement");
+          settlementField.setAccessible(true);
+          Object settlementState = settlementField.get(settledStagePlayer.stageRoom().combat());
+          Method publishMethod = settlementState.getClass().getDeclaredMethod("publish");
+          publishMethod.setAccessible(true);
+          publishMethod.invoke(settlementState);
+          check(settledStagePlayer.stageRoom().combat().settlementDone(), "settlementDone 已置位");
+          ReviveSync.handle(ctx, settledStagePlayer, reviveRequestBody("ReviveHero"));
+          check(settledStagePlayer.combatPlayerHp() == 0.0, "副本已结算态拒绝复活恢复血量");
+          check(!P12CombatReports.stateOf(settledStagePlayer).rebirthAuthorized, "副本已结算态不签发复活凭证");
+          check(queryReviveHistoryCount(db, 1) == historyBefore, "副本已结算态不扣减复活次数");
+          int[] stonesAfterSettle = queryReviveStoneBalances(db, 1);
+          check(
+              stonesAfterSettle[0] == stonesBefore[0] && stonesAfterSettle[1] == stonesBefore[1],
+              "副本已结算态不扣减复活石");
+        }
+      }
+    } finally {
+      ch.finishAndReleaseAll();
+      P12CombatReports.clearState(aliveCheater);
+      P12CombatReports.clearState(legitPlayer);
+      P12CombatReports.clearState(failedStagePlayer);
+      P12CombatReports.clearState(settledStagePlayer);
+      org.jfzr.protocol.NpcClassifier.bindDatabase(null);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+      if (prevRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevRoot);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
   private static void verifyHitRateLimitEvictionAndRangeFailClosed() throws Exception {
     // 1. HitFeedbackValidator.claimPair rejects non-positive & self-attack serials
     var validator = new HitFeedbackValidator();
@@ -1838,19 +2121,25 @@ public final class P12CombatReportRegression {
       check(P12CombatReports.stateOf(session).dead, "token-required mode blocks local radius rebirth");
       System.clearProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP);
 
-      // Default transitional mode allows local rebirth within 150 radius
+      // Unauthorized OP_REBIRTH_POS while dead is always rejected even without REBIRTH_REQUIRE_TOKEN_PROP
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 150f, 0f, 100f)),
           buffs, null);
-      check(!P12CombatReports.stateOf(session).dead, "in-place local rebirth clears dead");
-      check(session.scenePosition()[0] == 150.0F, "in-place local rebirth updates position");
+      check(P12CombatReports.stateOf(session).dead, "unauthorized local rebirth stays dead");
+      check(session.scenePosition()[0] == 100.0F, "unauthorized local rebirth keeps position");
 
-      // Server-authorized rebirth allows distant legal coordinates
+      // Server-authorized rebirth rejects out-of-radius teleport and allows within-radius coordinates
       P12CombatReports.authorizeRebirth(session);
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 3000f, 0f, 2000f)),
           buffs, null);
-      check(session.scenePosition()[0] == 3000.0F, "authorized rebirth allows distant legal coord");
+      check(session.scenePosition()[0] == 100.0F, "authorized rebirth rejects distant coord beyond radius");
+      check(P12CombatReports.stateOf(session).rebirthAuthorized, "rejected distant rebirth preserves token");
+
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1100, 350f, 0f, 300f)),
+          buffs, null);
+      check(session.scenePosition()[0] == 350.0F, "authorized rebirth allows legal coord within radius");
       check(!P12CombatReports.stateOf(session).rebirthAuthorized, "authorized rebirth consumes token");
     } finally {
       if (prevRequireToken == null) {
