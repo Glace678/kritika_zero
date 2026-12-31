@@ -30,94 +30,78 @@ public final class SkillSlotBuilder {
   }
 
   public static byte[] buildBySlotMap(
-      byte[] payload, Map<Integer, String> lookup, String bySlotMapKey, String inputBySlotMapKey) {
-    if (payload != null && lookup != null && !lookup.isEmpty()) {
-      int currentIndexOf = indexOf(payload, leBytes(960240040), 0);
-      if (currentIndexOf < 0) {
-        return null;
-      } else if (payload.length < currentIndexOf + 32) {
-        return null;
-      } else {
-        ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(payload.length + 256);
-
-        try {
-          int currentWriteHeader =
-              writeHeader(payloadStream, payload, bySlotMapKey, inputBySlotMapKey);
-          if (currentWriteHeader != currentIndexOf + 12) {
-            payloadStream.write(
-                payload, currentWriteHeader, currentIndexOf + 12 - currentWriteHeader);
-          }
-
-          writeU32(payloadStream, lookup.size());
-          int number = 0;
-
-          for (Entry entry : lookup.entrySet()) {
-            writeU32(payloadStream, (Integer) entry.getKey());
-            writeU32(payloadStream, 1418908786 + number);
-            writeWStr(payloadStream, "SKILL");
-            writeWStr(payloadStream, (String) entry.getValue());
-            number++;
-          }
-
-          int currentFindTail = findTail(payload, currentIndexOf);
-          if (currentFindTail < 0) {
-            currentFindTail = payload.length;
-          }
-
-          payloadStream.write(payload, currentFindTail, payload.length - currentFindTail);
-        } catch (IOException ioException) {
-          return null;
-        }
-
-        return payloadStream.toByteArray();
+      byte[] payload, Map<Integer, String> lookup, String firstName, String secondName) {
+    if (payload == null || lookup == null || lookup.isEmpty()) {
+      return null;
+    }
+    int tag = slotTag(payload);
+    if (tag < 0) {
+      return null;
+    }
+    try {
+      var output = startPayload(payload, tag, firstName, secondName, lookup.size());
+      int offset = 0;
+      for (Entry<Integer, String> entry : lookup.entrySet()) {
+        writeSlot(output, entry.getKey(), offset++, entry.getValue());
       }
-    } else {
+      return finishPayload(output, payload, tag);
+    } catch (IOException failure) {
       return null;
     }
   }
 
   public static byte[] build(
-      byte[] payload, List<String> entries, String buildKey, String inputBuildKey) {
-    if (payload != null && entries != null) {
-      int currentIndexOf = indexOf(payload, leBytes(960240040), 0);
-      if (currentIndexOf < 0) {
-        return null;
-      } else if (payload.length < currentIndexOf + 32) {
-        return null;
-      } else {
-        ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(payload.length + 256);
-
-        try {
-          int currentWriteHeader = writeHeader(payloadStream, payload, buildKey, inputBuildKey);
-          if (currentWriteHeader != currentIndexOf + 12) {
-            payloadStream.write(
-                payload, currentWriteHeader, currentIndexOf + 12 - currentWriteHeader);
-          }
-
-          writeU32(payloadStream, entries.size());
-
-          for (int index = 0; index < entries.size(); index++) {
-            writeU32(payloadStream, index + 1);
-            writeU32(payloadStream, 1418908786 + index);
-            writeWStr(payloadStream, "SKILL");
-            writeWStr(payloadStream, (String) entries.get(index));
-          }
-
-          int currentFindTail = findTail(payload, currentIndexOf);
-          if (currentFindTail < 0) {
-            currentFindTail = payload.length;
-          }
-
-          payloadStream.write(payload, currentFindTail, payload.length - currentFindTail);
-        } catch (IOException ioException) {
-          return null;
-        }
-
-        return payloadStream.toByteArray();
-      }
-    } else {
+      byte[] payload, List<String> entries, String firstName, String secondName) {
+    if (payload == null || entries == null) {
       return null;
     }
+    int tag = slotTag(payload);
+    if (tag < 0) {
+      return null;
+    }
+    try {
+      var output = startPayload(payload, tag, firstName, secondName, entries.size());
+      for (int index = 0; index < entries.size(); index++) {
+        writeSlot(output, FIRST_SLOT_INDEX + index, index, entries.get(index));
+      }
+      return finishPayload(output, payload, tag);
+    } catch (IOException failure) {
+      return null;
+    }
+  }
+
+  private static int slotTag(byte[] payload) {
+    int tag = indexOf(payload, leBytes(TAG_HEAD), 0);
+    return tag >= 0 && payload.length >= tag + 32 ? tag : -1;
+  }
+
+  private static ByteArrayOutputStream startPayload(
+      byte[] payload, int tag, String firstName, String secondName, int count) throws IOException {
+    var output = new ByteArrayOutputStream(payload.length + 256);
+    int written = writeHeader(output, payload, firstName, secondName);
+    int end = tag + OFF_SLOT_COUNT;
+    if (written != end) {
+      output.write(payload, written, end - written);
+    }
+    writeU32(output, count);
+    return output;
+  }
+
+  private static void writeSlot(ByteArrayOutputStream output, int slot, int offset, String skill)
+      throws IOException {
+    writeU32(output, slot);
+    writeU32(output, TAG_ENTRY + offset);
+    writeWStr(output, ENTRY_TYPE_SKILL);
+    writeWStr(output, skill);
+  }
+
+  private static byte[] finishPayload(ByteArrayOutputStream output, byte[] payload, int tag) {
+    int tail = findTail(payload, tag);
+    if (tail < 0) {
+      tail = payload.length;
+    }
+    output.write(payload, tail, payload.length - tail);
+    return output.toByteArray();
   }
 
   private static int writeHeader(

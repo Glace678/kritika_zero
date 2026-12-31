@@ -15,35 +15,36 @@ public final class VillageReturnSync {
   private VillageReturnSync() {}
 
   public static void notePosition(Session clientSession, Packet packet) {
-    if (clientSession != null
-        && clientSession.villageEntry()
-        && clientSession.identityFrameSent()
-        && clientSession.playerSerial() != 0
-        && clientSession.characterId() > 0
-        && clientSession.currentStage() != null
-        && clientSession.combatSector() != null
-        && LootPositionCodec.supports(packet.opcode())) {
-      try {
-        for (LootPositionCodec.Position position :
-            LootPositionCodec.read(packet.opcode(), packet.body())) {
-          if (position.serial() == clientSession.playerSerial()) {
-            clientSession.recordVillagePosition(
-                new StageLicenseDao.ReturnPoint(
-                    (long) clientSession.characterId(),
-                    clientSession.currentStage(),
-                    clientSession.combatSector(),
-                    position.x(),
-                    position.y(),
-                    position.z()));
-            clientSession.scenePosition(position.vector());
-          }
+    if (clientSession == null
+        || !clientSession.villageEntry()
+        || !clientSession.identityFrameSent()
+        || clientSession.playerSerial() == 0
+        || clientSession.characterId() <= 0
+        || clientSession.currentStage() == null
+        || clientSession.combatSector() == null
+        || !LootPositionCodec.supports(packet.opcode())) {
+      return;
+    }
+    try {
+      for (LootPositionCodec.Position position :
+          LootPositionCodec.read(packet.opcode(), packet.body())) {
+        if (position.serial() != clientSession.playerSerial()) {
+          continue;
         }
-      } catch (IllegalArgumentException illegalArgumentException) {
-        LoggerFactory.getLogger(VillageReturnSync.class)
-            .debug(
-                "[village-return] Rejected incomplete or invalid movement report: {}",
-                illegalArgumentException.getMessage());
+        clientSession.recordVillagePosition(
+            new StageLicenseDao.ReturnPoint(
+                (long) clientSession.characterId(),
+                clientSession.currentStage(),
+                clientSession.combatSector(),
+                position.x(),
+                position.y(),
+                position.z()));
+        clientSession.scenePosition(position.vector());
       }
+    } catch (IllegalArgumentException failure) {
+      LoggerFactory.getLogger(VillageReturnSync.class)
+          .debug("[village-return] Rejected incomplete or invalid movement report: {}",
+              failure.getMessage());
     }
   }
 

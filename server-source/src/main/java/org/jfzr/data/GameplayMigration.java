@@ -212,46 +212,61 @@ public final class GameplayMigration {
     }
   }
 
-  private static void registerSector01ReturnSegments(Connection connection) {
-    Object[][] objectArray =
-        new Object[][] {
-          {"Ep01Stage01", "Sector01", "pre", 213, 216},
-          {"Ep01Stage01", "Sector01", "change", 217, 217},
-          {"Ep01Stage01", "Sector01", "clock", 218, 218},
-          {"Ep01Stage01", "Sector01", "spawn", 178, 187},
-          {"Ep01Stage01", "Sector01", "tail", 165, 167},
-          {"Ep01Stage02", "Sector01", "pre", 448, 449},
-          {"Ep01Stage02", "Sector01", "change", 450, 450},
-          {"Ep01Stage02", "Sector01", "clock", 451, 451},
-          {"Ep01Stage02", "Sector01", "spawn", 374, 384},
-          {"Ep01Stage02", "Sector01", "tail", 346, 348}
-        };
-    int segmentCount = 0;
+  private record ReturnSegment(String stage, String kind, int first, int last) {}
 
-    for (Object[] arguments : objectArray) {
-      try (PreparedStatement insertSectorFrameSegment =
-          connection.prepareStatement(
-              ("INSERT OR REPLACE INTO sector_frame_segment(stage_id,sector_id,kind,fra"
-                  + "me_lo,frame_hi,source) VALUES(?,?,?,?,?,?)"))) {
-        insertSectorFrameSegment.setString(1, (String) arguments[0]);
-        insertSectorFrameSegment.setString(2, (String) arguments[1]);
-        insertSectorFrameSegment.setString(3, (String) arguments[2]);
-        insertSectorFrameSegment.setInt(4, (Integer) arguments[3]);
-        insertSectorFrameSegment.setInt(5, (Integer) arguments[4]);
-        insertSectorFrameSegment.setString(6, "derived-sector01-return");
-        insertSectorFrameSegment.executeUpdate();
-        segmentCount++;
-      } catch (Exception failure) {
-        log.warn(
-            "[Migrate] \u767b\u8bb0 Sector01 \u6bb5\u5931\u8d25 {}/{}: {}",
-            new Object[] {arguments[0], arguments[1], failure.toString()});
+  static void registerSector01ReturnSegments(Connection connection) throws SQLException {
+    var segments = java.util.List.of(
+        new ReturnSegment("Ep01Stage01", "pre", 213, 216),
+        new ReturnSegment("Ep01Stage01", "change", 217, 217),
+        new ReturnSegment("Ep01Stage01", "clock", 218, 218),
+        new ReturnSegment("Ep01Stage01", "spawn", 178, 187),
+        new ReturnSegment("Ep01Stage01", "tail", 165, 167),
+        new ReturnSegment("Ep01Stage02", "pre", 448, 449),
+        new ReturnSegment("Ep01Stage02", "change", 450, 450),
+        new ReturnSegment("Ep01Stage02", "clock", 451, 451),
+        new ReturnSegment("Ep01Stage02", "spawn", 374, 384),
+        new ReturnSegment("Ep01Stage02", "tail", 346, 348));
+    // Exact warm rows need no REPLACE, but differing/missing rows keep the original replacement rule.
+    String sql = """
+        INSERT OR REPLACE INTO sector_frame_segment(stage_id,sector_id,kind,frame_lo,frame_hi,source)
+        SELECT ?,?,?,?,?,? WHERE NOT EXISTS(
+          SELECT 1 FROM sector_frame_segment
+          WHERE stage_id=? AND sector_id=? AND kind=? AND frame_lo=? AND frame_hi=? AND source=?)
+        """;
+    String check = """
+        SELECT 1 FROM sector_frame_segment
+        WHERE stage_id=? AND sector_id=? AND kind=? AND frame_lo=? AND frame_hi=? AND source=?
+        """;
+    int changed = 0;
+    try (var write = connection.prepareStatement(sql);
+        var verify = connection.prepareStatement(check)) {
+      for (ReturnSegment segment : segments) {
+        bindReturnSegment(write, 1, segment);
+        bindReturnSegment(write, 7, segment);
+        changed += write.executeUpdate();
+        bindReturnSegment(verify, 1, segment);
+        if (!returnSegmentExists(verify)) {
+          throw new SQLException("Missing Sector01 return segment: " + segment.stage() + "/" + segment.kind());
+        }
       }
     }
+    log.info("[Migrate] Sector01 return segments verified={}, changed={}", segments.size(), changed);
+  }
 
-    log.info(
-        ("[Migrate] \u5df2\u767b\u8bb0 Sector01\uff08\u8fd4\u56de\u8d77\u59cb"
-            + "\u6247\u533a\uff09\u6bb5\u7ed1\u5b9a {} \u884c"),
-        segmentCount);
+  private static boolean returnSegmentExists(PreparedStatement verify) throws SQLException {
+    try (var rows = verify.executeQuery()) {
+      return rows.next();
+    }
+  }
+
+  private static void bindReturnSegment(PreparedStatement query, int offset, ReturnSegment segment)
+      throws SQLException {
+    query.setString(offset, segment.stage());
+    query.setString(offset + 1, "Sector01");
+    query.setString(offset + 2, segment.kind());
+    query.setInt(offset + 3, segment.first());
+    query.setInt(offset + 4, segment.last());
+    query.setString(offset + 5, "derived-sector01-return");
   }
 
   // Both identifiers are internal literals, never configuration or network data.
