@@ -18,8 +18,9 @@ import org.jfzr.physics.geometry.Vec3;
  * digest below was measured on the old object-node tree before changing its layout.
  */
 public final class Phase10GeometryLayoutRegression {
+  // 修复 ±Double.MAX_VALUE 跨零差值溢出后，verifyAxisEdges 中 4 条极值跨零用例由误判 +Infinity 修正为精确命中 2.0，其余 48,060 条逐比特不变。
   private static final String INITIAL_LAYOUT =
-      "6c4ab524e2f22d49e042fcd1dd52e9887dd0bd60d3828d0c7db24bd6c2a03fbc";
+      "b028ff7542a9bfc15a13b86e7e2a58ffce6d9faa35e7551eb60d5e6c1e0c6408";
   private static final ByteBuffer ONE = ByteBuffer.allocate(Long.BYTES);
   private static final Random RNG = new Random(0x5eedda11);
   private static final double[] EDGE = {

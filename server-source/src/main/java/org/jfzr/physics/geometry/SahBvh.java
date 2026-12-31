@@ -274,8 +274,12 @@ public final class SahBvh {
             if (bounds[s2] - stat2Half - stat2Origin > 0 || bounds[s2 + 1] + stat2Half - stat2Origin < 0) {
                 return Double.POSITIVE_INFINITY;
             }
-            double first = (bounds[offset + moveNearOffset] + moveNearHalf - moveOrigin) / moveVelocity;
-            double last = (bounds[offset + moveFarOffset] + moveFarHalf - moveOrigin) / moveVelocity;
+            double nearBound = bounds[offset + moveNearOffset];
+            double farBound = bounds[offset + moveFarOffset];
+            double first = Bounds3.slabTime(nearBound + moveNearHalf - moveOrigin,
+                    nearBound, moveNearHalf, moveOrigin, moveVelocity);
+            double last = Bounds3.slabTime(farBound + moveFarHalf - moveOrigin,
+                    farBound, moveFarHalf, moveOrigin, moveVelocity);
             double entry = first > 0 ? first : 0;
             double exit = last < limit ? last : limit;
             return entry > exit ? Double.POSITIVE_INFINITY : entry;
@@ -292,8 +296,8 @@ public final class SahBvh {
                     return Double.POSITIVE_INFINITY;
                 }
             } else {
-                double first = (velocityX > 0 ? xLow : xHigh) / velocityX;
-                double last = (velocityX > 0 ? xHigh : xLow) / velocityX;
+                double first = axisEntry(xLow, xHigh, bounds[offset], bounds[offset + 1], halfX, originX, velocityX);
+                double last = axisExit(xLow, xHigh, bounds[offset], bounds[offset + 1], halfX, originX, velocityX);
                 entry = first > entry ? first : entry;
                 exit = last < exit ? last : exit;
                 if (entry > exit) {
@@ -307,8 +311,8 @@ public final class SahBvh {
                     return Double.POSITIVE_INFINITY;
                 }
             } else {
-                double first = (velocityY > 0 ? yLow : yHigh) / velocityY;
-                double last = (velocityY > 0 ? yHigh : yLow) / velocityY;
+                double first = axisEntry(yLow, yHigh, bounds[offset + 2], bounds[offset + 3], halfY, originY, velocityY);
+                double last = axisExit(yLow, yHigh, bounds[offset + 2], bounds[offset + 3], halfY, originY, velocityY);
                 entry = first > entry ? first : entry;
                 exit = last < exit ? last : exit;
                 if (entry > exit) {
@@ -323,11 +327,27 @@ public final class SahBvh {
                 }
                 return entry;
             }
-            double first = (velocityZ > 0 ? zLow : zHigh) / velocityZ;
-            double last = (velocityZ > 0 ? zHigh : zLow) / velocityZ;
+            double first = axisEntry(zLow, zHigh, bounds[offset + 4], bounds[offset + 5], halfZ, originZ, velocityZ);
+            double last = axisExit(zLow, zHigh, bounds[offset + 4], bounds[offset + 5], halfZ, originZ, velocityZ);
             entry = first > entry ? first : entry;
             exit = last < exit ? last : exit;
             return entry > exit ? Double.POSITIVE_INFINITY : entry;
+        }
+
+        private static double axisEntry(double low, double high, double minBound, double maxBound,
+                                        double half, double origin, double speed) {
+            if (speed > 0) {
+                return Bounds3.slabTime(low, minBound, -half, origin, speed);
+            }
+            return Bounds3.slabTime(high, maxBound, half, origin, speed);
+        }
+
+        private static double axisExit(double low, double high, double minBound, double maxBound,
+                                       double half, double origin, double speed) {
+            if (speed > 0) {
+                return Bounds3.slabTime(high, maxBound, half, origin, speed);
+            }
+            return Bounds3.slabTime(low, minBound, -half, origin, speed);
         }
     }
 
