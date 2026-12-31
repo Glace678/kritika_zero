@@ -317,6 +317,108 @@ public final class L070_VehicleExpiryFuzzTest {
         "unmounted dungeon transfer emits no redundant dismount packet");
   }
 
+  private static void testTownTransferWithoutSerialSymmetry(Database db, MutableClock clock)
+      throws Exception {
+    int expiredHash = (int) OpcodeHash.hash("Vehicle_VA4_Expired");
+    int permHash = (int) OpcodeHash.hash("Vehicle_Perm_Account");
+
+    // Expired mount + targetTownScene=true + playerSerial=0 -> clears DB, no invalid packet
+    forcePersistMountedState(db, CHAR_EXPIRED_VA4, expiredHash, "Vehicle_VA4_Expired", 800L);
+    var expiredZeroSerial =
+        L070_VehicleExpiryGuard.reconcileTownRideOnTransfer(db, CHAR_EXPIRED_VA4, 0, true, clock);
+    check(expiredZeroSerial.dismounted(), "serial=0 town transfer dismounts expired mount");
+    check(expiredZeroSerial.vehicleHash() == 0, "serial=0 expired mount vehicleHash resets to 0");
+    check(
+        expiredZeroSerial.dismountPacket() == null,
+        "serial=0 expired mount emits no invalid 0x1089 packet");
+    check(
+        readPersistedMounted(db, CHAR_EXPIRED_VA4) == 0,
+        "serial=0 expired mount clears p14_vehicle_ride_state.mounted to 0");
+
+    // Expired mount + targetTownScene=true + negative playerSerial -> same symmetric cleanup
+    forcePersistMountedState(db, CHAR_EXPIRED_VA4, expiredHash, "Vehicle_VA4_Expired", 800L);
+    var expiredNegSerial =
+        L070_VehicleExpiryGuard.reconcileTownRideOnTransfer(db, CHAR_EXPIRED_VA4, -7, true, clock);
+    check(expiredNegSerial.dismounted(), "negative serial town transfer dismounts expired mount");
+    check(
+        expiredNegSerial.vehicleHash() == 0 && expiredNegSerial.dismountPacket() == null,
+        "negative serial expired mount resets hash and emits no packet");
+    check(
+        readPersistedMounted(db, CHAR_EXPIRED_VA4) == 0,
+        "negative serial expired mount clears DB mounted=0");
+
+    // Valid permanent mount + targetTownScene=true + playerSerial<=0 -> preserved, mounted=1
+    forcePersistMountedState(db, CHAR_PERM, permHash, "Vehicle_Perm_Account", 1000L);
+    var validZeroSerial =
+        L070_VehicleExpiryGuard.reconcileTownRideOnTransfer(db, CHAR_PERM, 0, true, clock);
+    check(!validZeroSerial.dismounted(), "serial=0 town transfer preserves valid mount");
+    check(
+        validZeroSerial.vehicleHash() == permHash && validZeroSerial.dismountPacket() == null,
+        "serial=0 valid mount keeps hash and emits no dismount packet");
+    check(
+        readPersistedMounted(db, CHAR_PERM) == 1,
+        "serial=0 valid mount preserves p14_vehicle_ride_state.mounted=1");
+
+    // Unmounted + playerSerial=0 -> NO_CHANGE
+    var unmountedZeroSerial =
+        L070_VehicleExpiryGuard.reconcileTownRideOnTransfer(db, CHAR_UNMOUNTED, 0, true, clock);
+    check(
+        !unmountedZeroSerial.dismounted()
+            && unmountedZeroSerial.vehicleHash() == 0
+            && unmountedZeroSerial.dismountPacket() == null,
+        "serial=0 unmounted town transfer returns NO_CHANGE");
+  }
+
+  private static void testPvpSiegeRestoreAndSpeedFallback(
+      Database db, MutableClock clock, Map<String, Float> speedMap) throws Exception {
+    int permHash = (int) OpcodeHash.hash("Vehicle_Perm_Account");
+    forcePersistMountedState(db, CHAR_PERM, permHash, "Vehicle_Perm_Account", 1000L);
+    try (Connection connection = db.open();
+        var st = connection.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS pvp_guild_siege_entry ("
+              + "character_id INTEGER NOT NULL, state TEXT NOT NULL)");
+      st.execute(
+          "INSERT INTO pvp_guild_siege_entry(character_id, state) VALUES ("
+              + CHAR_PERM
+              + ", 'JOINED')");
+    }
+
+    float siegeSpeed =
+        L070_VehicleExpiryGuard.effectiveTownMoveSpeedMultiplier(
+            db, CHAR_PERM, true, speedMap, clock);
+    check(
+        siegeSpeed == VehicleValidationService.DEFAULT_MOVE_SPEED_MULTIPLIER,
+        "active PVP/siege town move speed falls back to 1.0f");
+
+    var siegeRestore =
+        L070_VehicleExpiryGuard.restoreOnTownEntry(db, CHAR_PERM, SERIAL_PERM, clock);
+    check(
+        siegeRestore.allowed() && siegeRestore.vehicleHash() == 0,
+        "restoreOnTownEntry dismounts valid vehicle during active PVP/siege");
+    checkRidePacket(
+        siegeRestore.replyPacket(),
+        VehicleValidationService.RESULT_OK,
+        SERIAL_PERM,
+        0,
+        "active PVP/siege restore dismount packet");
+    check(
+        readPersistedMounted(db, CHAR_PERM) == 0,
+        "active PVP/siege restore clears p14_vehicle_ride_state.mounted=0");
+
+    try (Connection connection = db.open();
+        var st = connection.createStatement()) {
+      st.execute("DELETE FROM pvp_guild_siege_entry WHERE character_id=" + CHAR_PERM);
+    }
+    forcePersistMountedState(db, CHAR_PERM, permHash, "Vehicle_Perm_Account", 1000L);
+    float recoveredSpeed =
+        L070_VehicleExpiryGuard.effectiveTownMoveSpeedMultiplier(
+            db, CHAR_PERM, true, speedMap, clock);
+    check(
+        Math.abs(recoveredSpeed - 1.40f) < 1e-6f,
+        "town move speed restores to 1.40f after leaving PVP/siege");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tmpDir = Files.createTempDirectory("l070-vehicle-expiry-fuzz-");
     Path dbPath = tmpDir.resolve("l070-vehicle.db");
@@ -329,6 +431,8 @@ public final class L070_VehicleExpiryFuzzTest {
       testActiveTimedAndPermanentRegression(db, clock, speedMap);
       testClockFastForwardExpiry(db, clock, speedMap);
       testDungeonAndUnmountedBoundaries(db, clock, speedMap);
+      testTownTransferWithoutSerialSymmetry(db, clock);
+      testPvpSiegeRestoreAndSpeedFallback(db, clock, speedMap);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(tmpDir);

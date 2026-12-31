@@ -50,15 +50,18 @@ public final class L070_VehicleExpiryGuard {
     if (!targetTownScene) {
       return reconcileNonTownTransfer(db, characterId, playerSerial, effectiveClock);
     }
-    if (playerSerial <= 0 || !isCurrentlyMounted(db, characterId)) {
+    if (!isCurrentlyMounted(db, characterId)) {
       return NO_CHANGE;
     }
+    int effectiveSerial = playerSerial > 0 ? playerSerial : 1;
     VehicleValidationService.RideOutcome outcome =
-        VehicleValidationService.restoreRideState(db, characterId, playerSerial, effectiveClock);
+        VehicleValidationService.restoreRideState(
+            db, characterId, effectiveSerial, effectiveClock);
     if (outcome.allowed() && outcome.vehicleHash() != 0) {
       return new TransferReconcileResult(false, outcome.vehicleHash(), null);
     }
-    return new TransferReconcileResult(true, 0, outcome.replyPacket());
+    Packet dismountPacket = playerSerial > 0 ? outcome.replyPacket() : null;
+    return new TransferReconcileResult(true, 0, dismountPacket);
   }
 
   public static VehicleValidationService.RideOutcome restoreOnTownEntry(
