@@ -42,7 +42,8 @@ public final class L066_RebuyPreviewAndVaultGuard {
           new TableRef("p12_item_star_engrave", "item_row_id"),
           new TableRef("p12_item_star_engrave_pieces", "item_row_id"),
           new TableRef("p12_base_status_state", "instance_id"),
-          new TableRef("p12_dice_reforge_state", "instance_id"));
+          new TableRef("p12_dice_reforge_state", "instance_id"),
+          new TableRef("pending_reidentify_options", "instance_id"));
 
   public record PreviewRow(long ticket, byte[] preview, int price) {
     public PreviewRow {
@@ -110,13 +111,22 @@ public final class L066_RebuyPreviewAndVaultGuard {
     if (hasActiveEquipmentOrEscrowRef(connection, instanceId, candidate.uid())) {
       return false;
     }
-    if (hasDyeOrWearAttachment(connection, instanceId)) {
+    return !hasUnsupportedSnapshotState(connection, owner, instanceId);
+  }
+
+  /**
+   * Read-only pre-check for item attachments or extended progression rows that
+   * SalvageVaultSnapshot cannot snapshot yet (dye/wear, socketed jewels, or rows in
+   * UNSUPPORTED_EXTENSION_TABLES).
+   */
+  public static boolean hasUnsupportedSnapshotState(
+      Connection connection, long owner, long instanceId) throws SQLException {
+    if (connection == null || owner <= 0 || instanceId <= 0) {
       return false;
     }
-    if (hasUnsupportedJewelAttachment(connection, owner, instanceId)) {
-      return false;
-    }
-    return !hasUnsupportedExtensionState(connection, instanceId);
+    return hasDyeOrWearAttachment(connection, instanceId)
+        || hasUnsupportedJewelAttachment(connection, owner, instanceId)
+        || hasUnsupportedExtensionState(connection, instanceId);
   }
 
   private static SingletonCandidate loadSingletonCandidate(
