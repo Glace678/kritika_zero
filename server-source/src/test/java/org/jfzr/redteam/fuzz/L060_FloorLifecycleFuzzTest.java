@@ -1,6 +1,10 @@
 package org.jfzr.redteam.fuzz;
 
 import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.feature.P12CombatReports;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.redteam.guards.L060_FloorLifecycleGuard;
 import org.jfzr.redteam.guards.L060_FloorLifecycleGuard.Decision;
 import org.jfzr.redteam.guards.L060_FloorLifecycleGuard.FloorValidationResult;
@@ -23,7 +27,8 @@ public final class L060_FloorLifecycleFuzzTest {
     testC3WideStringAmplificationBlocked();
     testConcurrentMultiSessionAccountQuota();
     testNegativeControlsPreserved();
-    System.out.println("[L060] ALL 4 ASSERTION SUITES PASSED");
+    testP12HandleWireEndToEndFloorGuard();
+    System.out.println("[L060] ALL 5 ASSERTION SUITES PASSED");
   }
 
   private static void testC2OrphanFloorDosBlocked() {
@@ -220,6 +225,108 @@ public final class L060_FloorLifecycleFuzzTest {
     System.out.println(
         "[L060][PASS] Negative controls preserved: village=REJECTED_NON_COMBAT, "
             + "C8_LongMax=REJECTED, C8_NaN=REJECTED");
+  }
+
+  private static void testP12HandleWireEndToEndFloorGuard() {
+    BuffTickScheduler scheduler = new BuffTickScheduler(null, null);
+    SessionManager sessionManager = new SessionManager();
+    Session attacker = createCombatSession("l060-p12-e2e-1", 90001L, 9001, sessionManager);
+    Session reconnect = createCombatSession("l060-p12-e2e-2", 90001L, 9001, sessionManager);
+    Session villageSession = createCombatSession("l060-p12-village", 90002L, 9002, sessionManager);
+    villageSession.villageEntry(true);
+    P12CombatReports.bindDefaultBuffScheduler(scheduler);
+    try {
+      int ownerSerial = attacker.playerSerial();
+      Packet wide30kPkt =
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              buildAddFloorBody(ownerSerial, 1, "A".repeat(30_000), 600.0F));
+      P12CombatReports.handle(attacker, wide30kPkt, scheduler, null);
+      long nowMs = System.currentTimeMillis();
+      check(
+          scheduler.activeFloors(nowMs).isEmpty(),
+          "P12 handle C3 30,000-char OP_ADD_FLOOR must not enter BuffTickScheduler");
+      check(
+          P12CombatReports.stateOf(attacker).floorOpCount == 0,
+          "P12 handle C3 30,000-char OP_ADD_FLOOR must not increment floorOpCount");
+
+      Packet boundary129Pkt =
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              buildAddFloorBody(ownerSerial, 2, "B".repeat(129), 600.0F));
+      P12CombatReports.handle(attacker, boundary129Pkt, scheduler, null);
+      check(
+          scheduler.activeFloors(nowMs).isEmpty()
+              && P12CombatReports.stateOf(attacker).floorOpCount == 0,
+          "P12 handle 129-char OP_ADD_FLOOR must be rejected");
+
+      Packet villagePkt =
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              buildAddFloorBody(villageSession.playerSerial(), 1, "VILLAGE_WIRE_FLOOR", 30.0F));
+      P12CombatReports.handle(villageSession, villagePkt, scheduler, null);
+      check(
+          scheduler.activeFloors(nowMs).isEmpty()
+              && P12CombatReports.stateOf(villageSession).floorOpCount == 0,
+          "P12 handle village OP_ADD_FLOOR must be rejected");
+
+      Packet valid128Pkt =
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              buildAddFloorBody(ownerSerial, 3, "C".repeat(128), 30.0F));
+      P12CombatReports.handle(attacker, valid128Pkt, scheduler, null);
+      nowMs = System.currentTimeMillis();
+      check(
+          scheduler.activeFloors(nowMs).size() == 1
+              && P12CombatReports.stateOf(attacker).floorOpCount == 1,
+          "P12 handle 128-char combat OP_ADD_FLOOR must be accepted");
+
+      // clearState must clear both BuffTickScheduler floors and L060 account quota tracking
+      P12CombatReports.clearState(attacker);
+      check(
+          scheduler.activeFloors(System.currentTimeMillis()).isEmpty(),
+          "P12 clearState must remove owner floors from defaultBuffScheduler");
+
+      Packet reconnectPkt =
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              buildAddFloorBody(reconnect.playerSerial(), 1, "RECONNECT_FLOOR", 30.0F));
+      P12CombatReports.handle(reconnect, reconnectPkt, scheduler, null);
+      check(
+          scheduler.activeFloors(System.currentTimeMillis()).size() == 1
+              && P12CombatReports.stateOf(reconnect).floorOpCount == 1,
+          "P12 handle after clearState must allow reconnect session floor");
+      System.out.println(
+          "[L060][PASS] P12CombatReports.handle E2E: 30000_chars=REJECTED(stored=0), "
+              + "129_chars=REJECTED, village=REJECTED, 128_chars=ACCEPTED, clearState=CLEAN");
+    } finally {
+      P12CombatReports.clearState(attacker);
+      P12CombatReports.clearState(reconnect);
+      P12CombatReports.clearState(villageSession);
+      P12CombatReports.bindDefaultBuffScheduler(null);
+      scheduler.close();
+    }
+  }
+
+  private static byte[] buildAddFloorBody(
+      int creatorSerial, int floorSerial, String infoId, float durationSec) {
+    return new PacketWriter()
+        .u16(12769).u16(54659)
+        .u32(creatorSerial).u32(floorSerial)
+        .u16(54126).u16(28574)
+        .bytes(RoleListBuilder.wstr(infoId))
+        .u32(0)
+        .u16(29266).u16(14652).u32(0)
+        .f32(0.0F).f32(10.0F)
+        .f32(10.0F).f32(20.0F)
+        .f32(5.0F)
+        .u16(17938).u16(7199)
+        .f32(10.0F).f32(0.0F).f32(20.0F)
+        .f32(1.0F).f32(0.0F).f32(0.0F)
+        .f32(1.0F).f32(1.0F).f32(1.0F)
+        .u8(0)
+        .f32(durationSec)
+        .toByteArray();
   }
 
   private static Session createCombatSession(

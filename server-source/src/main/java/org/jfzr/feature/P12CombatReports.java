@@ -22,6 +22,7 @@ import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.pvp.RankingPersistenceService;
+import org.jfzr.redteam.guards.L060_FloorLifecycleGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -91,7 +92,8 @@ public final class P12CombatReports {
   private static final double MAX_REBIRTH_HORIZONTAL_RADIUS = 500.0;
   private static final double MAX_REBIRTH_VERTICAL_DELTA = 300.0;
   private static final float MAX_FLOOR_DURATION_SEC = 600.0F;
-  public static final int MAX_ACTIVE_FLOORS_PER_PLAYER = 8;
+  public static final int MAX_ACTIVE_FLOORS_PER_PLAYER =
+      L060_FloorLifecycleGuard.MAX_FLOORS_PER_ACCOUNT;
   private static final int ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS = 77;
   private static final float MAX_LOCAL_REBIRTH_RADIUS = 150.0F;
   private static final ConcurrentHashMap<String, ActorReportState> STATES = new ConcurrentHashMap<>();
@@ -180,7 +182,9 @@ public final class P12CombatReports {
     STATES.remove(sessionKey(session));
     FairPlayReportBridge.clear(session);
     if (session != null && session.playerSerial() > 0) {
-      defaultBuffScheduler.removeActor(session.playerSerial());
+      BuffTickScheduler scheduler = defaultBuffScheduler;
+      scheduler.removeActor(session.playerSerial());
+      L060_FloorLifecycleGuard.onSessionDetach(session, scheduler);
     }
   }
 
@@ -805,8 +809,12 @@ public final class P12CombatReports {
     float clampedDur = Math.min(dur, MAX_FLOOR_DURATION_SEC);
     long durMs = Math.max(1L, Math.round(clampedDur * 1000.0D));
     long endMs = nowMs > Long.MAX_VALUE - durMs ? Long.MAX_VALUE - 1L : nowMs + durMs;
-    if (buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
-        creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true))) {
+    BuffTickScheduler.FloorEffect candidate =
+        new BuffTickScheduler.FloorEffect(
+            creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true);
+    L060_FloorLifecycleGuard.FloorValidationResult result =
+        L060_FloorLifecycleGuard.validateAndRegisterFloor(session, buffs, candidate, nowMs);
+    if (result.decision() == L060_FloorLifecycleGuard.Decision.ACCEPTED) {
       state.floorOpCount++;
     }
   }
