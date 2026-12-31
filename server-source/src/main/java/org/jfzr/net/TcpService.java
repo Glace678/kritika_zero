@@ -38,6 +38,7 @@ public final class TcpService implements AutoCloseable {
   private final StageHandler handler;
   private final GameContext ctx;
   private final ConnectionQuota quota;
+  private final ConnectionRateLimiter rateLimiter;
   private final long readerIdleMillis;
   private final Supplier<ConnectionHandler> handlerFactory;
   private final LongSupplier nanoClock;
@@ -121,6 +122,7 @@ public final class TcpService implements AutoCloseable {
         sharedBoss,
         sharedWorker,
         inputQuota,
+        ConnectionRateLimiter.shared(),
         inputReaderIdleMillis,
         inputHandlerFactory,
         System::nanoTime,
@@ -136,6 +138,7 @@ public final class TcpService implements AutoCloseable {
       EventLoopGroup sharedBoss,
       EventLoopGroup sharedWorker,
       ConnectionQuota inputQuota,
+      ConnectionRateLimiter inputRateLimiter,
       long inputReaderIdleMillis,
       Supplier<ConnectionHandler> inputHandlerFactory,
       LongSupplier inputNanoClock,
@@ -147,6 +150,8 @@ public final class TcpService implements AutoCloseable {
     this.handler = inputHandler;
     this.ctx = inputCtx;
     this.quota = inputQuota == null ? ConnectionQuota.defaultFor(inputStage) : inputQuota;
+    this.rateLimiter =
+        inputRateLimiter == null ? ConnectionRateLimiter.shared() : inputRateLimiter;
     this.readerIdleMillis = inputReaderIdleMillis;
     this.handlerFactory = inputHandlerFactory;
     this.nanoClock = inputNanoClock == null ? System::nanoTime : inputNanoClock;
@@ -198,6 +203,23 @@ public final class TcpService implements AutoCloseable {
   }
 
   private void initializeClientChannel(SocketChannel socket) {
+    ConnectionRateLimiter.Decision rateDecision = rateLimiter.tryAcquire(stage, socket);
+    if (!rateDecision.allowed()) {
+      log.warn(
+          "[{}] 拒绝超速建连 stage={} remoteIp={} remote={} reason={} cps={} burst={}",
+          new Object[] {
+            stage.label(),
+            stage.label(),
+            rateDecision.remoteIp(),
+            socket.remoteAddress(),
+            rateDecision.reason(),
+            rateDecision.maxCps(),
+            rateDecision.maxBurst()
+          });
+      socket.close();
+      return;
+    }
+
     ConnectionQuota.AcquireResult acquired = quota.tryAcquire(socket);
     if (!acquired.allowed()) {
       logQuotaRejectionIfAllowed(socket, acquired);
