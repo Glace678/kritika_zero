@@ -653,7 +653,7 @@ public final class WorldBossService {
     String sql =
         "INSERT INTO wb_damage_log(instance_id,character_id,player_name,guild_id,class_type,total_damage,hit_count,updated_at)"
             + " VALUES(?,?,?,?,?,?,1,?) ON CONFLICT(instance_id,character_id) DO UPDATE SET"
-            + " player_name=excluded.player_name,guild_id=excluded.guild_id,class_type=excluded.class_type,"
+            + " player_name=excluded.player_name,class_type=excluded.class_type,"
             + " total_damage=total_damage+excluded.total_damage,hit_count=hit_count+1,"
             + " updated_at=excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
