@@ -104,13 +104,15 @@ public final class L009BlacklistSilentGate {
   }
 
   public static L009BlacklistSilentGate fromSystemProperties() {
-    boolean gateOn = Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
-    boolean auditOn = Boolean.parseBoolean(System.getProperty(AUDIT_PROPERTY, "true"));
+    boolean gateOn =
+        L009ExtensionRegistrar.isEnabled()
+            && Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true").trim());
+    boolean auditOn = Boolean.parseBoolean(System.getProperty(AUDIT_PROPERTY, "true").trim());
     return new L009BlacklistSilentGate(gateOn, auditOn);
   }
 
   public boolean isEnabled() {
-    return enabled;
+    return enabled && L009ExtensionRegistrar.isEnabled();
   }
 
   public boolean isAuditEnabled() {
@@ -152,7 +154,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateWhisper(
       Database db, long senderCharId, String targetName, boolean targetOnline) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return whisperWhenDisabled(targetOnline);
     }
     return withDatabase(db, Channel.WHISPER,
@@ -161,7 +163,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateWhisper(
       Connection conn, long senderCharId, String targetName, boolean targetOnline) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return whisperWhenDisabled(targetOnline);
     }
     if (conn == null || senderCharId <= 0L || targetName == null || targetName.isBlank()) {
@@ -206,7 +208,7 @@ public final class L009BlacklistSilentGate {
       long inviterCharId,
       Collection<Integer> partyMemberCharIds,
       String inviteeName) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.PARTY_INVITE);
     }
     if (conn == null || inviterCharId <= 0L) {
@@ -237,7 +239,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluatePartyJoin(
       Connection conn, long requesterCharId, Collection<Integer> partyMemberCharIds) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.PARTY_JOIN);
     }
     if (conn == null || requesterCharId <= 0L) {
@@ -264,7 +266,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateTradeRequest(
       Connection conn, long initiatorCharId, String targetName) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.TRADE_REQUEST);
     }
     if (conn == null || initiatorCharId <= 0L) {
@@ -297,7 +299,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateTradeRequestByIds(
       Connection conn, long initiatorCharId, long targetCharId) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.TRADE_REQUEST);
     }
     if (conn == null || initiatorCharId <= 0L || targetCharId <= 0L) {
@@ -323,7 +325,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateSocialApply(
       Connection conn, long requesterAccountId, long targetAccountId) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.SOCIAL_APPLY);
     }
     if (conn == null || requesterAccountId <= 0L || targetAccountId <= 0L) {
@@ -344,7 +346,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateSocialApplyByCharIds(
       Connection conn, long requesterCharId, long targetCharId) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.SOCIAL_APPLY);
     }
     if (conn == null || requesterCharId <= 0L || targetCharId <= 0L) {
@@ -365,7 +367,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateSocialApplyByCharName(
       Connection conn, long requesterCharId, String targetName) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.SOCIAL_APPLY);
     }
     if (conn == null || requesterCharId <= 0L || targetName == null || targetName.isBlank()) {
@@ -386,7 +388,7 @@ public final class L009BlacklistSilentGate {
 
   private GateDecision withDatabase(
       Database db, Channel channel, Function<Connection, GateDecision> evaluator) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(channel);
     }
     if (db == null) {
