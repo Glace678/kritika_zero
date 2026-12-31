@@ -25,7 +25,8 @@ public final class L008P12ReportGuard {
       Set.of(
           P12CombatReports.OP_ADD_FLOOR,
           P12CombatReports.OP_CHANGE_FLOOR,
-          P12CombatReports.OP_DEADLY_GAUGE);
+          P12CombatReports.OP_DEADLY_GAUGE,
+          P12CombatReports.OP_RENEW_SECTOR);
 
   public static final Set<Integer> DEAD_ALLOWED_PASSTHROUGH_OPCODES =
       Set.of(
@@ -39,6 +40,7 @@ public final class L008P12ReportGuard {
 
   private static final AtomicLong UNAUTHORIZED_REBIRTH_REJECTED = new AtomicLong();
   private static final AtomicLong DEAD_COMBAT_REPORT_REJECTED = new AtomicLong();
+  private static final AtomicLong INVALID_LOCAL_DEAD_REJECTED = new AtomicLong();
 
   private L008P12ReportGuard() {}
 
@@ -103,9 +105,14 @@ public final class L008P12ReportGuard {
     return DEAD_COMBAT_REPORT_REJECTED.get();
   }
 
+  public static long invalidLocalDeadRejectedCount() {
+    return INVALID_LOCAL_DEAD_REJECTED.get();
+  }
+
   public static void resetMetricsForTests() {
     UNAUTHORIZED_REBIRTH_REJECTED.set(0L);
     DEAD_COMBAT_REPORT_REJECTED.set(0L);
+    INVALID_LOCAL_DEAD_REJECTED.set(0L);
   }
 
   private static boolean evaluateAndPrepare(int opcode, Session session) {
@@ -116,8 +123,7 @@ public final class L008P12ReportGuard {
       return allowCombatMutationReport(opcode, session);
     }
     if (opcode == P12CombatReports.OP_LOCAL_DEAD) {
-      recordDeathTransitionIfAuthoritative(session);
-      return true;
+      return allowAuthoritativeLocalDead(session);
     }
     return true;
   }
@@ -143,14 +149,24 @@ public final class L008P12ReportGuard {
     return true;
   }
 
-  private static void recordDeathTransitionIfAuthoritative(Session session) {
-    if (session == null || session.characterId() <= 0) {
-      return;
+  private static boolean allowAuthoritativeLocalDead(Session session) {
+    if (session == null || session.characterId() <= 0 || session.villageEntry()) {
+      INVALID_LOCAL_DEAD_REJECTED.incrementAndGet();
+      int charId = session == null ? -1 : session.characterId();
+      log.warn("[l008] Rejected OP_LOCAL_DEAD for ineligible session char={}", charId);
+      return false;
     }
     double hp = session.combatPlayerHp();
-    if (Double.isFinite(hp) && hp <= 0.0) {
-      L008RebirthTokenRegistry.recordDeath(session);
+    if (!Double.isFinite(hp) || hp != 0.0) {
+      INVALID_LOCAL_DEAD_REJECTED.incrementAndGet();
+      log.warn(
+          "[l008] Rejected forged OP_LOCAL_DEAD with non-zero/sentinel HP={} char={}",
+          hp,
+          session.characterId());
+      return false;
     }
+    L008RebirthTokenRegistry.recordDeath(session);
+    return true;
   }
 
   private static void clearRebirthFlag(Session session) {
