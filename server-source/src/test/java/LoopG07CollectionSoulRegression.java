@@ -396,6 +396,7 @@ public final class LoopG07CollectionSoulRegression {
     testMultiCharacterAccountCacheSharing(db, root);
     testCardDeckStatusRevisionInvalidation(db, root);
     testDeckSummaryEqualSumSubstitution(db, root);
+    testZeroCountCardDeckFilteringAndSlotReclaim(db, root);
     testCacheSqlExceptionContract(root);
   }
 
@@ -560,6 +561,65 @@ public final class LoopG07CollectionSoulRegression {
 
     // Clean up synthetic deck summary rows so downstream tests see clean state
     execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+  }
+
+  private static void testZeroCountCardDeckFilteringAndSlotReclaim(Database db, String root)
+      throws Exception {
+    // 1. 装配 Card_Alpha 后验证槽位、汇总与被动属性均包含 AttackPower=12.0（宠物 25.0 + 卡片 12.0 = 37.0）
+    Phase9WireCardCollection.equipDeckSlot(db, 1L, 0, "Card_Alpha", root, 4000L);
+    check(
+        Phase9WireCardCollection.listDeckSlots(db, 1L).size() == 1
+            && "Card_Alpha".equals(Phase9WireCardCollection.listDeckSlots(db, 1L).get(0).cardId()),
+        "装配后 listDeckSlots 返回 Card_Alpha");
+    check(
+        Double.valueOf(37.0)
+            .equals(CollectionPassiveService.bonuses(db, root, 101L).get("AttackPower")),
+        "装配后被动汇总包含 Card_Alpha 静态属性 AttackPower=12.0");
+
+    // 2. 模拟外部或历史原因导致已装配卡片库存归零：只读 listDeckSlots 必须立即过滤且不写库
+    execSql(db, "UPDATE account_login_card SET count=0 WHERE account_id=1 AND card_id='Card_Alpha'");
+    check(
+        Phase9WireCardCollection.listDeckSlots(db, 1L).isEmpty(),
+        "零库存卡片在 listDeckSlots 只读查询中被立即过滤");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_card_deck_slot WHERE account_id=1 AND slot_index=0")
+            == 1,
+        "listDeckSlots 保持纯只读不修改 p9_card_deck_slot");
+
+    // 3. 触发任一卡组写刷新（如领取另一张卡 Card_Beta）：回收失效槽位、清空静态被动并递增修订号
+    long rev101BeforeRefresh = Phase3Gear.revision(db, 101L).sequence();
+    Phase9WireCardCollection.collectCards(db, 1L, "Card_Beta", 1, root);
+    check(
+        scalar(db, "SELECT count(*) FROM p9_card_deck_slot WHERE account_id=1") == 0,
+        "汇总刷新自动回收零库存失效卡组槽位");
+    var refreshedSummary = Phase9WireCardCollection.deckSummary(db, 1L);
+    check(
+        refreshedSummary.equippedCount() == 0 && refreshedSummary.staticPassiveStats().isEmpty(),
+        "全零库存清理后 p9_card_deck_summary 静态被动已清空");
+    check(
+        Phase3Gear.revision(db, 101L).sequence() > rev101BeforeRefresh,
+        "失效槽位清理刷新后 p3_status_revision 递增");
+    check(
+        Double.valueOf(25.0)
+            .equals(CollectionPassiveService.bonuses(db, root, 101L).get("AttackPower")),
+        "刷新后 CollectionPassiveService.bonuses 不再包含零库存卡片的静态被动属性");
+
+    // 4. 行缺失场景：装配 Card_Beta 后直接删除 account_login_card 行，同样在读取过滤并在刷新时回收
+    Phase9WireCardCollection.equipDeckSlot(db, 1L, 0, "Card_Beta", root, 4001L);
+    check(
+        Double.valueOf(5.5).equals(CollectionPassiveService.bonuses(db, root, 101L).get("CritRate")),
+        "装配 Card_Beta 后被动汇总包含 CritRate=3.0（宠物 2.5 + 卡片 3.0 = 5.5）");
+    execSql(db, "DELETE FROM account_login_card WHERE account_id=1 AND card_id='Card_Beta'");
+    check(
+        Phase9WireCardCollection.listDeckSlots(db, 1L).isEmpty(),
+        "卡片行缺失时 listDeckSlots 立即不再返回失效槽位");
+    Phase9WireCardCollection.collectCards(db, 1L, "Card_Alpha", 1, root);
+    check(
+        scalar(db, "SELECT count(*) FROM p9_card_deck_slot WHERE account_id=1") == 0,
+        "汇总刷新自动回收卡片行缺失的失效卡组槽位");
+    check(
+        Double.valueOf(2.5).equals(CollectionPassiveService.bonuses(db, root, 101L).get("CritRate")),
+        "刷新后不再残留已删除卡片的 CritRate 静态被动属性");
   }
 
   private static void testCacheSqlExceptionContract(String root) throws Exception {
