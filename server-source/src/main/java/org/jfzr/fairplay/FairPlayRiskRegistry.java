@@ -504,18 +504,22 @@ public final class FairPlayRiskRegistry {
 
   private static void evictExpiredAndOverflow(
       Bucket bucket, long nowMs, int maxEntries, long idleTtlMs) {
-    evictExpiredEntries(bucket, nowMs, idleTtlMs);
+    evictExpired(bucket, nowMs, idleTtlMs);
     if (bucket.entries.size() < maxEntries) {
       return;
     }
-    evictLowRiskOverflow(bucket, maxEntries);
+    evictLowRisk(bucket, nowMs, maxEntries, true);
     if (bucket.entries.size() < maxEntries) {
       return;
     }
-    evictOldestOverflow(bucket, maxEntries);
+    evictLowRisk(bucket, nowMs, maxEntries, false);
+    if (bucket.entries.size() < maxEntries) {
+      return;
+    }
+    evictLowestScore(bucket, nowMs, maxEntries);
   }
 
-  private static void evictExpiredEntries(Bucket bucket, long nowMs, long idleTtlMs) {
+  private static void evictExpired(Bucket bucket, long nowMs, long idleTtlMs) {
     var iterator = bucket.entries.entrySet().iterator();
     while (iterator.hasNext()) {
       Entry eldest = iterator.next().getValue();
@@ -527,21 +531,35 @@ public final class FairPlayRiskRegistry {
     }
   }
 
-  private static void evictLowRiskOverflow(Bucket bucket, int maxEntries) {
+  private static void evictLowRisk(
+      Bucket bucket, long nowMs, int maxEntries, boolean zeroScoreOnly) {
     var iterator = bucket.entries.entrySet().iterator();
     while (iterator.hasNext() && bucket.entries.size() >= maxEntries) {
       Entry candidate = iterator.next().getValue();
-      if (candidate.engine.isLowRisk()) {
+      if (candidate.engine.hasActiveViolations(nowMs)) {
+        continue;
+      }
+      if (!zeroScoreOnly || candidate.engine.currentScoreSnapshot(nowMs) <= 0.0) {
         iterator.remove();
       }
     }
   }
 
-  private static void evictOldestOverflow(Bucket bucket, int maxEntries) {
-    var iterator = bucket.entries.entrySet().iterator();
-    while (iterator.hasNext() && bucket.entries.size() >= maxEntries) {
-      iterator.next();
-      iterator.remove();
+  private static void evictLowestScore(Bucket bucket, long nowMs, int maxEntries) {
+    while (bucket.entries.size() >= maxEntries && !bucket.entries.isEmpty()) {
+      String victimKey = null;
+      double lowestScore = Double.POSITIVE_INFINITY;
+      for (var item : bucket.entries.entrySet()) {
+        double score = item.getValue().engine.currentScoreSnapshot(nowMs);
+        if (victimKey == null || score < lowestScore) {
+          victimKey = item.getKey();
+          lowestScore = score;
+        }
+      }
+      if (victimKey == null) {
+        break;
+      }
+      bucket.entries.remove(victimKey);
     }
   }
 }
