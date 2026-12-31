@@ -15,9 +15,15 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatReports;
@@ -28,6 +34,7 @@ import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.feature.StageGradedRewardStore;
 import org.jfzr.feature.StageLobbyStateStore;
 import org.jfzr.feature.StageRankingStore;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -54,6 +61,23 @@ public final class LoopG12StageRankingEventRegression {
     session.playerSerial(serial);
     session.account(accountName);
     return session;
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static Map<String, Object> dispatchAndDecode(
@@ -497,7 +521,8 @@ public final class LoopG12StageRankingEventRegression {
           && Integer.valueOf(2).equals(snapDay1.weeklyUsed().get("Event_GoldVault")),
           "account daily=2 weekly=2 persisted");
 
-      // Valid hunting end once, duplicate rejected
+      // Valid hunting end once after minimum clear duration, duplicate rejected
+      StageEventLimitStore.useClock(Clock.fixed(Instant.parse("2026-12-28T10:00:06Z"), ZoneOffset.UTC));
       Map<String, Object> goodEnd =
           dispatchAndDecode(db, altA, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
       check(asInt(goodEnd, "EndType") == 0 && dao.loadProgressionLevel(401, "npc_hunting_clears", 0) == 1,
@@ -615,9 +640,12 @@ public final class LoopG12StageRankingEventRegression {
           dispatchAndDecode(db, ghost, P12CombatStageService.OP_START_EVENT_STAGE, openLevelBody)
               .get("IsValidationPass")),
           "missing game_character row allowed for minLevel <= 1");
+      StageEventLimitStore.useClock(
+          Clock.fixed(fixedNow.plusMillis(StageEventLimitStore.MIN_NPC_HUNTING_CLEAR_MS), ZoneOffset.UTC));
       Map<String, Object> ghostEnd =
           dispatchAndDecode(db, ghost, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
       check(asInt(ghostEnd, "EndType") == 0, "ghost closes active session cleanly");
+      StageEventLimitStore.useClock(Clock.fixed(fixedNow, ZoneOffset.UTC));
 
       // 3. Duplicate 0x81A0 while ACTIVE hunting session exists must be rejected without consuming quota
       check(Boolean.FALSE.equals(
@@ -635,7 +663,7 @@ public final class LoopG12StageRankingEventRegression {
           && !afterDup.dailyUsed().containsKey("Event_OpenLevel"),
           "active-session rejection does not deduct daily/weekly quota");
 
-      // 4. 0xEB76 EndType validation & online (channel != null) explicit replies (no silent drop)
+      // 4. 0xEB76 EndType validation & online (channel != null) NativeRequestEnvelope + explicit replies
       EmbeddedChannel channel = new EmbeddedChannel();
       try {
         Session onlineOwner = new Session("g12-live-410", channel, null);
@@ -644,13 +672,27 @@ public final class LoopG12StageRankingEventRegression {
         onlineOwner.playerSerial(4100);
         onlineOwner.account("RealOwner");
 
+        // Bare unwrapped packets on live channel must be rejected
+        Map<String, Object> bareEnd = dispatchAndDecode(
+            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+        check(asInt(bareEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
+            "online bare 0xEB76 without NativeRequestEnvelope rejected");
+
         Map<String, Object> negEnd = dispatchAndDecode(
-            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(-1).toByteArray());
+            db,
+            onlineOwner,
+            P12CombatStageService.OP_NPC_HUNTING_END,
+            wrapNativeEnvelope(
+                P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(-1).toByteArray(), 1));
         check(asInt(negEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
             "online negative EndType rejected with explicit reply");
 
         Map<String, Object> hugeEnd = dispatchAndDecode(
-            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(99).toByteArray());
+            db,
+            onlineOwner,
+            P12CombatStageService.OP_NPC_HUNTING_END,
+            wrapNativeEnvelope(
+                P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(99).toByteArray(), 2));
         check(asInt(hugeEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
             "online out-of-range EndType rejected with explicit reply");
 
@@ -667,28 +709,50 @@ public final class LoopG12StageRankingEventRegression {
 
         // Instant online EndType=0 without combat stage / min duration must be rejected
         Map<String, Object> instantOnlineEnd = dispatchAndDecode(
-            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+            db,
+            onlineOwner,
+            P12CombatStageService.OP_NPC_HUNTING_END,
+            wrapNativeEnvelope(
+                P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 3));
         check(asInt(instantOnlineEnd, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 0,
             "online instant EndType=0 without combat stage/duration rejected");
 
         // Valid EndType=0 closes active session on online connection once in combat stage & >= min duration
         onlineOwner.currentStage("Event_Hardening");
         StageEventLimitStore.useClock(
-            Clock.fixed(fixedNow.plusMillis(StageEventLimitStore.MIN_ONLINE_CLEAR_DURATION_MS), ZoneOffset.UTC));
+            Clock.fixed(fixedNow.plusMillis(StageEventLimitStore.MIN_NPC_HUNTING_CLEAR_MS), ZoneOffset.UTC));
         Map<String, Object> validEnd = dispatchAndDecode(
-            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+            db,
+            onlineOwner,
+            P12CombatStageService.OP_NPC_HUNTING_END,
+            wrapNativeEnvelope(
+                P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 4));
         check(asInt(validEnd, "EndType") == 0 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
             "online valid EndType=0 closes active session and increments clears");
 
         // No active session on online connection must STILL emit explicit reply (EndType=1)
         Map<String, Object> noActiveOnline = dispatchAndDecode(
-            db, onlineOwner, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+            db,
+            onlineOwner,
+            P12CombatStageService.OP_NPC_HUNTING_END,
+            wrapNativeEnvelope(
+                P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 5));
         check(asInt(noActiveOnline, "EndType") == 1 && dao.loadProgressionLevel(410, "npc_hunting_clears", 0) == 1,
             "online 0xEB76 without active session emits explicit EndType=1 reply");
 
-        // After closing active session, char 410 can re-enter Event_Hardening (2/2)
-        check(Boolean.TRUE.equals(
+        // Bare 0x81A0 on live channel must be rejected without consuming quota
+        check(Boolean.FALSE.equals(
             dispatchAndDecode(db, onlineOwner, P12CombatStageService.OP_START_EVENT_STAGE, hardeningBody)
+                .get("IsValidationPass")),
+            "online bare 0x81A0 without NativeRequestEnvelope rejected");
+
+        // After closing active session, enveloped char 410 can re-enter Event_Hardening (2/2)
+        check(Boolean.TRUE.equals(
+            dispatchAndDecode(
+                    db,
+                    onlineOwner,
+                    P12CombatStageService.OP_START_EVENT_STAGE,
+                    wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, hardeningBody, 6))
                 .get("IsValidationPass")),
             "char 410 can re-enter after closing previous active session");
       } finally {
@@ -697,9 +761,202 @@ public final class LoopG12StageRankingEventRegression {
 
       // 1b & 1c. Isolated offline DB without game_character (negative namespace) + SQL error fail-closed
       verifyOfflineAndSqlFailureAccountIsolation(fixedNow);
+      verifyStageEventLimitStrictWhitelistDurationAndConcurrency(db, dao);
     } finally {
       StageEventLimitStore.resetClock();
     }
+  }
+
+  private static void verifyStageEventLimitStrictWhitelistDurationAndConcurrency(
+      Database db, P12WaveStateDao dao) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT OR REPLACE INTO game_character(id, account_id, level) VALUES "
+              + "(421, 9021, 50), (422, 9021, 50), (423, 9022, 50)");
+      for (int i = 0; i < 8; i++) {
+        st.execute(
+            "INSERT OR REPLACE INTO game_character(id, account_id, level) VALUES ("
+                + (430 + i) + ", 9031, 50)");
+      }
+    }
+    StageEventLimitStore.configureStageLimitRule(dao, "Event_CaseShare", 2, 5, true, 10);
+    StageEventLimitStore.configureStageLimitRule(dao, "Event_RaceSlot", 1, 1, true, 1);
+
+    Instant t0 = Instant.parse("2026-12-28T14:00:00Z");
+    StageEventLimitStore.useClock(Clock.fixed(t0, ZoneOffset.UTC));
+
+    Session char421 = makeSession(421, 9021L, 4210, "CaseAcct");
+    Session char422 = makeSession(422, 9021L, 4220, "CaseAcct");
+    Session char423 = makeSession(423, 9022L, 4230, "DurationAcct");
+
+    // 1. Unregistered stageKey variants must fail-closed and write zero usage rows
+    check(Boolean.FALSE.equals(
+        dispatchAndDecode(
+                db, char421, P12CombatStageService.OP_START_EVENT_STAGE, RoleListBuilder.wstr("Event_GoldVault_99"))
+            .get("IsValidationPass")),
+        "unregistered suffix stageKey rejected");
+    check(Boolean.FALSE.equals(
+        dispatchAndDecode(
+                db, char421, P12CombatStageService.OP_START_EVENT_STAGE, RoleListBuilder.wstr("FakeStage_ABC"))
+            .get("IsValidationPass")),
+        "unregistered arbitrary stageKey rejected");
+    check(Boolean.FALSE.equals(
+        dispatchAndDecode(
+                db, char421, P12CombatStageService.OP_START_EVENT_STAGE, new PacketWriter().u32(12345).toByteArray())
+            .get("IsValidationPass")),
+        "unregistered numeric EVENT_hash stageKey rejected");
+    check(StageEventLimitStore.listAccountLimits(dao, 9021L, t0).dailyUsed().isEmpty(),
+        "unregistered stageKeys do not write g12_account_stage_limit_usage");
+    check(dao.loadProgressionLevel(421, "event_stage_runs", 0) == 0,
+        "unregistered stageKeys do not increment event_stage_runs");
+
+    // 2. Case variants share the same canonical quota
+    check(Boolean.TRUE.equals(
+        dispatchAndDecode(
+                db, char421, P12CombatStageService.OP_START_EVENT_STAGE, RoleListBuilder.wstr("event_caseshare"))
+            .get("IsValidationPass")),
+        "lowercase variant matches canonical rule 1/2");
+    dispatchAndDecode(db, char421, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray());
+
+    check(Boolean.TRUE.equals(
+        dispatchAndDecode(
+                db, char422, P12CombatStageService.OP_START_EVENT_STAGE, RoleListBuilder.wstr("EVENT_CASESHARE"))
+            .get("IsValidationPass")),
+        "uppercase variant matches canonical rule 2/2");
+    dispatchAndDecode(db, char422, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray());
+
+    check(Boolean.FALSE.equals(
+        dispatchAndDecode(
+                db, char421, P12CombatStageService.OP_START_EVENT_STAGE, RoleListBuilder.wstr("Event_CaseShare"))
+            .get("IsValidationPass")),
+        "canonical key blocked after case variants exhausted daily limit 2/2");
+    StageEventLimitStore.AccountStageLimitSnapshot caseSnap =
+        StageEventLimitStore.listAccountLimits(dao, 9021L, t0);
+    check(caseSnap.dailyUsed().size() == 1
+        && Integer.valueOf(2).equals(caseSnap.dailyUsed().get("Event_CaseShare"))
+        && Integer.valueOf(2).equals(caseSnap.weeklyUsed().get("Event_CaseShare")),
+        "case variants consolidated under single canonical stage_key");
+    check(dao.loadProgressionLevel(421, "event_stage_runs", 0) == 1
+        && dao.loadProgressionLevel(422, "event_stage_runs", 0) == 1,
+        "event_stage_runs incremented atomically per accepted entry");
+
+    // 3. Zero-duration, sub-threshold, and empty-body NpcHuntingEnd(0) rejected; valid duration succeeds
+    check(Boolean.TRUE.equals(
+        dispatchAndDecode(
+                db, char423, P12CombatStageService.OP_START_EVENT_STAGE, RoleListBuilder.wstr("Event_CaseShare"))
+            .get("IsValidationPass")),
+        "char423 starts Event_CaseShare at t0");
+
+    Map<String, Object> instantClear = dispatchAndDecode(
+        db, char423, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+    check(asInt(instantClear, "EndType") == 1 && dao.loadProgressionLevel(423, "npc_hunting_clears", 0) == 0,
+        "zero-duration NpcHuntingEnd(0) rejected without incrementing clears");
+
+    StageEventLimitStore.useClock(
+        Clock.fixed(t0.plusMillis(StageEventLimitStore.MIN_NPC_HUNTING_CLEAR_MS - 1L), ZoneOffset.UTC));
+    Map<String, Object> tooFastClear = dispatchAndDecode(
+        db, char423, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+    check(asInt(tooFastClear, "EndType") == 1 && dao.loadProgressionLevel(423, "npc_hunting_clears", 0) == 0,
+        "sub-threshold (4999ms) NpcHuntingEnd(0) rejected without incrementing clears");
+
+    StageEventLimitStore.useClock(
+        Clock.fixed(t0.plusMillis(StageEventLimitStore.MIN_NPC_HUNTING_CLEAR_MS), ZoneOffset.UTC));
+    Map<String, Object> emptyBodyEnd =
+        dispatchAndDecode(db, char423, P12CombatStageService.OP_NPC_HUNTING_END, new byte[0]);
+    check(asInt(emptyBodyEnd, "EndType") == 1 && dao.loadProgressionLevel(423, "npc_hunting_clears", 0) == 0,
+        "empty-body NpcHuntingEnd no longer defaults to END_TYPE_CLEAR");
+
+    // 4. Cross-character and forged-account requests rejected without closing active session
+    Map<String, Object> crossStart = new LinkedHashMap<>();
+    P12CombatStageService.handleWave1(
+        dao,
+        423,
+        char422,
+        "StageSystem",
+        new Packet(P12CombatStageService.OP_START_EVENT_STAGE, RoleListBuilder.wstr("Event_CaseShare")),
+        crossStart);
+    check(Boolean.FALSE.equals(crossStart.get("IsValidationPass")),
+        "cross-character handleStartEventStage rejected");
+
+    Map<String, Object> crossEnd = new LinkedHashMap<>();
+    P12CombatStageService.handleWave1(
+        dao,
+        423,
+        char422,
+        "StageSystem",
+        new Packet(P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray()),
+        crossEnd);
+    check(Integer.valueOf(1).equals(crossEnd.get("EndType"))
+        && dao.loadProgressionLevel(423, "npc_hunting_clears", 0) == 0,
+        "cross-character handleNpcHuntingEnd rejected without closing session");
+
+    Session forgedAccount = makeSession(423, 9999L, 4230, "ForgedAcct");
+    check(Boolean.FALSE.equals(
+        dispatchAndDecode(
+                db, forgedAccount, P12CombatStageService.OP_START_EVENT_STAGE, RoleListBuilder.wstr("Event_CaseShare"))
+            .get("IsValidationPass")),
+        "forged session.accountId() mismatching game_character.account_id rejected on 0x81A0");
+    Map<String, Object> forgedList =
+        dispatchAndDecode(db, forgedAccount, P12CombatStageService.OP_LIST_ACCOUNT_STAGE_LIMIT, new byte[0]);
+    check(asLong(forgedList, "Index") == 0L,
+        "forged session.accountId() rejected on 0xD9DC");
+    Map<String, Object> forgedEnd = dispatchAndDecode(
+        db, forgedAccount, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+    check(asInt(forgedEnd, "EndType") == 1 && dao.loadProgressionLevel(423, "npc_hunting_clears", 0) == 0,
+        "forged session.accountId() rejected on 0xEB76 without closing active session");
+
+    // Legitimate owner after >= MIN_NPC_HUNTING_CLEAR_MS succeeds and increments npc_hunting_clears
+    Map<String, Object> validClear = dispatchAndDecode(
+        db, char423, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+    check(asInt(validClear, "EndType") == 0 && dao.loadProgressionLevel(423, "npc_hunting_clears", 0) == 1,
+        "NpcHuntingEnd(0) succeeds after minimum duration and atomically increments clears");
+
+    // 5. Multi-threaded race for last 1 quota slot across 8 characters on same account
+    int threads = 8;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    AtomicInteger passed = new AtomicInteger();
+    byte[] raceBody = RoleListBuilder.wstr("Event_RaceSlot");
+    try {
+      List<Future<?>> futures = new ArrayList<>(threads);
+      for (int i = 0; i < threads; i++) {
+        final int charId = 430 + i;
+        futures.add(pool.submit(() -> {
+          Session racer = makeSession(charId, 9031L, charId * 10, "RaceAcct");
+          ready.countDown();
+          try {
+            start.await();
+          } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return;
+          }
+          Map<String, Object> reply =
+              dispatchAndDecode(db, racer, P12CombatStageService.OP_START_EVENT_STAGE, raceBody);
+          if (Boolean.TRUE.equals(reply.get("IsValidationPass"))) {
+            passed.incrementAndGet();
+          }
+        }));
+      }
+      ready.await();
+      start.countDown();
+      for (Future<?> f : futures) {
+        f.get();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    check(passed.get() == 1, "concurrent 8-thread race for last 1 quota slot allows exactly 1 entry");
+    StageEventLimitStore.AccountStageLimitSnapshot raceSnap =
+        StageEventLimitStore.listAccountLimits(dao, 9031L, t0);
+    check(Integer.valueOf(1).equals(raceSnap.dailyUsed().get("Event_RaceSlot"))
+        && Integer.valueOf(1).equals(raceSnap.weeklyUsed().get("Event_RaceSlot")),
+        "concurrent race persists exact daily=1 weekly=1 usage");
+    int totalRaceRuns = 0;
+    for (int i = 0; i < threads; i++) {
+      totalRaceRuns += dao.loadProgressionLevel(430 + i, "event_stage_runs", 0);
+    }
+    check(totalRaceRuns == 1, "concurrent race increments event_stage_runs exactly once");
   }
 
   private static void verifyOfflineAndSqlFailureAccountIsolation(Instant fixedNow) throws Exception {
@@ -1364,7 +1621,11 @@ public final class LoopG12StageRankingEventRegression {
       // 1. Whitelist: unconfigured fabricated stageKey and StageInfo VILLAGE rejected; real StageInfo STAGE allowed
       byte[] fakeBody = RoleListBuilder.wstr("Event_Fabricated_999");
       check(Boolean.FALSE.equals(
-          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, fakeBody)
+          dispatchAndDecode(
+                  huntDb,
+                  onlineHero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, fakeBody, 1))
               .get("IsValidationPass")),
           "unconfigured fabricated stageKey rejected");
       check(StageEventLimitStore.listAccountLimits(huntDao, 9801L, baseTime).dailyUsed().isEmpty(),
@@ -1372,28 +1633,48 @@ public final class LoopG12StageRankingEventRegression {
 
       byte[] villageBody = RoleListBuilder.wstr("Ep01Village99");
       check(Boolean.FALSE.equals(
-          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, villageBody)
+          dispatchAndDecode(
+                  huntDb,
+                  onlineHero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, villageBody, 2))
               .get("IsValidationPass")),
           "StageInfo VILLAGE rejected for event stage admission");
 
       byte[] realStageBody = RoleListBuilder.wstr("Ep04Stage01");
       check(Boolean.TRUE.equals(
-          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, realStageBody)
+          dispatchAndDecode(
+                  huntDb,
+                  onlineHero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, realStageBody, 3))
               .get("IsValidationPass")),
           "real StageInfo STAGE admitted");
       dispatchAndDecode(
-          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray());
+          huntDb,
+          onlineHero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(2).toByteArray(), 4));
 
       // 2. Online instant 0xEB76(0) right after 0x81A0 and from town both rejected; legitimate clear grants real rewards
       byte[] rewardBody = RoleListBuilder.wstr("Event_RewardTrial");
       check(Boolean.TRUE.equals(
-          dispatchAndDecode(huntDb, onlineHero, P12CombatStageService.OP_START_EVENT_STAGE, rewardBody)
+          dispatchAndDecode(
+                  huntDb,
+                  onlineHero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, 5))
               .get("IsValidationPass")),
           "online hero starts Event_RewardTrial");
 
       onlineHero.currentStage("Event_RewardTrial");
       Map<String, Object> instantClear = dispatchAndDecode(
-          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+          huntDb,
+          onlineHero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 6));
       check(asInt(instantClear, "EndType") == 1
           && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 0,
           "online instant 0xEB76(0) at 0ms elapsed rejected");
@@ -1401,14 +1682,22 @@ public final class LoopG12StageRankingEventRegression {
       StageEventLimitStore.useClock(Clock.fixed(baseTime.plusSeconds(10), ZoneOffset.UTC));
       onlineHero.currentStage("Ep01Village01");
       Map<String, Object> townClear = dispatchAndDecode(
-          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+          huntDb,
+          onlineHero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 7));
       check(asInt(townClear, "EndType") == 1
           && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 0,
           "online 0xEB76(0) from town rejected");
 
       onlineHero.currentStage("Event_RewardTrial");
       Map<String, Object> validClear = dispatchAndDecode(
-          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+          huntDb,
+          onlineHero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 8));
       check(asInt(validClear, "EndType") == 0
           && huntDao.loadProgressionLevel(801, "npc_hunting_clears", 0) == 1,
           "legitimate online 0xEB76(0) succeeds");
@@ -1423,7 +1712,11 @@ public final class LoopG12StageRankingEventRegression {
           "legitimate hunting clear writes 1 idempotent ledger row");
 
       Map<String, Object> dupClear = dispatchAndDecode(
-          huntDb, onlineHero, P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray());
+          huntDb,
+          onlineHero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_NPC_HUNTING_END, new PacketWriter().u32(0).toByteArray(), 9));
       check(asInt(dupClear, "EndType") == 1
           && readCharacterLongColumn(huntDb, 801, "exp") == expectedExp
           && readCharacterLongColumn(huntDb, 801, "gold") == expectedGold

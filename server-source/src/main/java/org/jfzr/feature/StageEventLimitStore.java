@@ -19,11 +19,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.SocialBody;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,8 +34,9 @@ public final class StageEventLimitStore {
   public static final String DEFAULT_GRADED_STAGE = StageGradedRewardStore.DEFAULT_GRADED_STAGE;
   public static final int DEFAULT_EVENT_DAILY_LIMIT = 3;
   public static final int DEFAULT_EVENT_WEEKLY_LIMIT = 10;
+  public static final long MIN_NPC_HUNTING_CLEAR_MS = 5_000L;
   public static final long HUNTING_SESSION_TTL_MS = 30L * 60L * 1000L;
-  public static final long MIN_ONLINE_CLEAR_DURATION_MS = 5_000L;
+  public static final long MIN_ONLINE_CLEAR_DURATION_MS = MIN_NPC_HUNTING_CLEAR_MS;
   public static final long BASE_HUNTING_CLEAR_EXP = 2_000L;
   public static final long BASE_HUNTING_CLEAR_GOLD = 5_000L;
   private static final long UNRESOLVED_ACCOUNT_ID = 0L;
@@ -87,7 +90,8 @@ public final class StageEventLimitStore {
       Map<String, Integer> dailyUsed,
       Map<String, Integer> weeklyUsed) {}
 
-  private record LimitRule(int dailyLimit, int weeklyLimit, boolean enabled, int minLevel) {}
+  private record LimitRule(
+      String stageKey, int dailyLimit, int weeklyLimit, boolean enabled, int minLevel) {}
 
   private record ActiveHuntingSession(String stageKey, long startedAt) {}
 
@@ -199,7 +203,12 @@ public final class StageEventLimitStore {
       overrides.put("IsValidationPass", false);
       return;
     }
-    String stageKey = parseEventStageKey(packet, clientSession);
+    Packet business = unwrapRequestPacket(clientSession, characterId, packet);
+    if (business == null) {
+      overrides.put("IsValidationPass", false);
+      return;
+    }
+    String stageKey = parseEventStageKey(business, clientSession);
     if (stageKey.isEmpty()) {
       overrides.put("IsValidationPass", false);
       return;
@@ -210,26 +219,19 @@ public final class StageEventLimitStore {
     long nowMs = now.toEpochMilli();
     boolean allowed = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
-      long accountId;
-      try {
-        accountId = resolveAccountId(conn, clientSession, characterId);
-      } catch (SQLException failure) {
-        log.warn("[event-stage] account resolution failed char={}", characterId, failure);
-        return false;
-      }
+      long accountId = resolveAccountIdSafe(conn, clientSession, characterId);
       return accountId != UNRESOLVED_ACCOUNT_ID
           && tryConsumeEventEntryAtomic(
               conn, accountId, characterId, clientSession, stageKey, today, thisWeek, nowMs);
     });
     overrides.put("IsValidationPass", allowed);
-    if (allowed) {
-      dao.incrementProgressionLevel(characterId, "event_stage_runs", stageKey, 1);
-    }
   }
 
   static void handleListAccountStageLimit(
       P12WaveStateDao dao, int characterId, Session clientSession, Map<String, Object> overrides) {
-    if (dao == null || characterId <= 0) {
+    if (dao == null
+        || characterId <= 0
+        || (clientSession != null && clientSession.characterId() != characterId)) {
       overrides.put("Index", 0L);
       return;
     }
@@ -260,23 +262,49 @@ public final class StageEventLimitStore {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
-    int requestedEndType = body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : END_TYPE_CLEAR;
-    if (dao == null
-        || characterId <= 0
-        || requestedEndType < END_TYPE_CLEAR
-        || requestedEndType > END_TYPE_ABORT) {
+    if (dao == null || characterId <= 0) {
+      overrides.put("EndType", END_TYPE_FAIL);
+      return;
+    }
+    Packet business = unwrapRequestPacket(clientSession, characterId, packet);
+    if (business == null) {
+      overrides.put("EndType", END_TYPE_FAIL);
+      return;
+    }
+    byte[] body = business.body() == null ? new byte[0] : business.body();
+    if (body.length < 4) {
+      overrides.put("EndType", END_TYPE_FAIL);
+      return;
+    }
+    int requestedEndType = P12WireDecoders.readIntAt(body, 0);
+    if (requestedEndType < END_TYPE_CLEAR || requestedEndType > END_TYPE_ABORT) {
       overrides.put("EndType", END_TYPE_FAIL);
       return;
     }
     long nowMs = clock.millis();
     HuntingEndOutcome outcome = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
+      if (resolveAccountIdSafe(conn, clientSession, characterId) == UNRESOLVED_ACCOUNT_ID) {
+        return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
+      }
       return settleNpcHuntingEndAtomic(conn, characterId, clientSession, requestedEndType, nowMs);
     });
     overrides.put("EndType", outcome.endType());
-    if (outcome.closed() && outcome.endType() == END_TYPE_CLEAR) {
-      dao.incrementProgressionLevel(characterId, "npc_hunting_clears", "DONE", 1);
+  }
+
+  private static Packet unwrapRequestPacket(Session clientSession, int characterId, Packet packet) {
+    if (clientSession == null || clientSession.characterId() != characterId || packet == null) {
+      return null;
+    }
+    try {
+      return SocialBody.businessPacket(clientSession, packet);
+    } catch (BusinessRejectionException rejected) {
+      log.warn(
+          "[event-stage] rejected request char={} op=0x{}: {}",
+          characterId,
+          Integer.toHexString(packet.opcode()),
+          rejected.getMessage());
+      return null;
     }
   }
 
@@ -295,7 +323,7 @@ public final class StageEventLimitStore {
       return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
     }
     if (requestedEndType == END_TYPE_CLEAR
-        && !canAuthorizeOnlineHuntingClear(clientSession, active, nowMs)) {
+        && !canAuthorizeHuntingClear(clientSession, active, nowMs)) {
       return new HuntingEndOutcome(false, END_TYPE_FAIL, false);
     }
     if (!archiveHuntingSessionState(conn, characterId, STATE_ENDED, nowMs)) {
@@ -305,19 +333,20 @@ public final class StageEventLimitStore {
       return new HuntingEndOutcome(true, requestedEndType, false);
     }
     boolean rewardGranted = grantHuntingClearRewardAtomic(conn, characterId, active, nowMs);
+    incrementProgressionLevelAtomic(conn, characterId, "npc_hunting_clears", "DONE", 1, nowMs);
     return new HuntingEndOutcome(true, END_TYPE_CLEAR, rewardGranted);
   }
 
-  private static boolean canAuthorizeOnlineHuntingClear(
+  private static boolean canAuthorizeHuntingClear(
       Session clientSession, ActiveHuntingSession active, long nowMs) {
+    long elapsedMs = nowMs - active.startedAt();
+    if (elapsedMs < MIN_NPC_HUNTING_CLEAR_MS) {
+      return false;
+    }
     if (clientSession == null || clientSession.channel() == null) {
       return true;
     }
-    if (!isInCombatDungeon(clientSession)) {
-      return false;
-    }
-    long elapsedMs = nowMs - active.startedAt();
-    return elapsedMs >= MIN_ONLINE_CLEAR_DURATION_MS;
+    return isInCombatDungeon(clientSession);
   }
 
   private static boolean grantHuntingClearRewardAtomic(
@@ -399,52 +428,89 @@ public final class StageEventLimitStore {
         || hasActiveHuntingSession(conn, characterId, clientSession, nowMs)) {
       return false;
     }
-    int dailyUsed = loadUsageCount(conn, accountId, stageKey, PERIOD_DAILY, today);
+    String canonicalKey = rule.stageKey();
+    int dailyUsed = loadUsageCount(conn, accountId, canonicalKey, PERIOD_DAILY, today);
     if (rule.dailyLimit() > 0 && dailyUsed >= rule.dailyLimit()) {
       return false;
     }
-    int weeklyUsed = loadUsageCount(conn, accountId, stageKey, PERIOD_WEEKLY, thisWeek);
+    int weeklyUsed = loadUsageCount(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek);
     if (rule.weeklyLimit() > 0 && weeklyUsed >= rule.weeklyLimit()) {
       return false;
     }
-    incrementUsage(conn, accountId, stageKey, PERIOD_DAILY, today, nowMs);
-    incrementUsage(conn, accountId, stageKey, PERIOD_WEEKLY, thisWeek, nowMs);
-    openHuntingSession(conn, characterId, stageKey, nowMs);
+    incrementUsage(conn, accountId, canonicalKey, PERIOD_DAILY, today, nowMs);
+    incrementUsage(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek, nowMs);
+    openHuntingSession(conn, characterId, canonicalKey, nowMs);
+    incrementProgressionLevelAtomic(conn, characterId, "event_stage_runs", canonicalKey, 1, nowMs);
     return true;
   }
 
   private static LimitRule loadRule(Connection conn, String stageKey) throws SQLException {
     String sql =
-        "SELECT daily_limit, weekly_limit, enabled, min_level "
-            + "FROM g12_account_stage_limit_rule WHERE stage_key = ? LIMIT 1";
+        "SELECT stage_key, daily_limit, weekly_limit, enabled, min_level "
+            + "FROM g12_account_stage_limit_rule "
+            + "WHERE LOWER(stage_key) = LOWER(?) "
+            + "ORDER BY CASE WHEN stage_key = ? THEN 0 ELSE 1 END, stage_key ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, stageKey);
+      ps.setString(2, stageKey);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
-          return new LimitRule(rs.getInt(1), rs.getInt(2), rs.getInt(3) != 0, rs.getInt(4));
+          return new LimitRule(
+              rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getInt(4) != 0, rs.getInt(5));
         }
       }
     }
-    if (isRegisteredStageInStageInfo(conn, stageKey)) {
-      return new LimitRule(DEFAULT_EVENT_DAILY_LIMIT, DEFAULT_EVENT_WEEKLY_LIMIT, true, 1);
+    String stageInfoKey = lookupRegisteredStageInStageInfo(conn, stageKey);
+    if (stageInfoKey != null) {
+      return new LimitRule(
+          stageInfoKey, DEFAULT_EVENT_DAILY_LIMIT, DEFAULT_EVENT_WEEKLY_LIMIT, true, 1);
     }
     return null;
   }
 
-  private static boolean isRegisteredStageInStageInfo(Connection conn, String stageKey)
+  private static String lookupRegisteredStageInStageInfo(Connection conn, String stageKey)
       throws SQLException {
     if (isTownStageName(stageKey) || !tableExists(conn, "StageInfo")) {
-      return false;
+      return null;
     }
     boolean hasStageType = hasTableColumn(conn, "StageInfo", "StageType");
     String sql = hasStageType
-        ? "SELECT 1 FROM StageInfo WHERE Id = ? AND (StageType IS NULL OR UPPER(StageType) != 'VILLAGE') LIMIT 1"
-        : "SELECT 1 FROM StageInfo WHERE Id = ? LIMIT 1";
+        ? "SELECT Id FROM StageInfo WHERE LOWER(Id) = LOWER(?) "
+            + "AND (StageType IS NULL OR UPPER(StageType) != 'VILLAGE') "
+            + "ORDER BY CASE WHEN Id = ? THEN 0 ELSE 1 END, Id ASC LIMIT 1"
+        : "SELECT Id FROM StageInfo WHERE LOWER(Id) = LOWER(?) "
+            + "ORDER BY CASE WHEN Id = ? THEN 0 ELSE 1 END, Id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, stageKey);
+      ps.setString(2, stageKey);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
+        return rs.next() ? rs.getString(1) : null;
       }
+    }
+  }
+
+  private static void incrementProgressionLevelAtomic(
+      Connection conn,
+      int characterId,
+      String stateKey,
+      String stateValue,
+      int delta,
+      long nowMs) throws SQLException {
+    String sql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value = excluded.state_value, "
+            + "level_value = level_value + excluded.level_value, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, stateKey);
+      ps.setString(3, stateValue == null ? "" : stateValue);
+      ps.setInt(4, delta);
+      ps.setLong(5, nowMs);
+      ps.executeUpdate();
     }
   }
 
@@ -622,35 +688,43 @@ public final class StageEventLimitStore {
     return result;
   }
 
+  private static long resolveAccountIdSafe(Connection conn, Session session, int characterId) {
+    try {
+      return resolveAccountId(conn, session, characterId);
+    } catch (SQLException failure) {
+      log.warn("[event-stage] account resolution failed char={}", characterId, failure);
+      return UNRESOLVED_ACCOUNT_ID;
+    }
+  }
+
   private static long resolveAccountId(Connection conn, Session session, int characterId)
       throws SQLException {
-    if (session != null && session.accountId() > 0L) {
-      return session.accountId();
-    }
     if (characterId <= 0) {
       return UNRESOLVED_ACCOUNT_ID;
     }
+    long sessionAccountId =
+        session != null && session.accountId() > 0L ? session.accountId() : UNRESOLVED_ACCOUNT_ID;
     if (!tableExists(conn, "game_character")) {
-      return -Math.abs((long) characterId);
+      return sessionAccountId > 0L ? sessionAccountId : -Math.abs((long) characterId);
     }
     String sql = "SELECT account_id FROM game_character WHERE id = ? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
-          long accountId = rs.getLong(1);
-          return accountId > 0L ? accountId : UNRESOLVED_ACCOUNT_ID;
+          long dbAccountId = rs.getLong(1);
+          if (dbAccountId <= 0L || (sessionAccountId > 0L && sessionAccountId != dbAccountId)) {
+            return UNRESOLVED_ACCOUNT_ID;
+          }
+          return dbAccountId;
         }
       }
     }
-    return UNRESOLVED_ACCOUNT_ID;
+    return session != null && session.channel() != null ? UNRESOLVED_ACCOUNT_ID : sessionAccountId;
   }
 
   private static long resolveAccountIdReadOnly(
       P12WaveStateDao dao, Session session, int characterId) {
-    if (session != null && session.accountId() > 0L) {
-      return session.accountId();
-    }
     try (Connection conn = dao.database().open()) {
       return resolveAccountId(conn, session, characterId);
     } catch (SQLException failure) {
