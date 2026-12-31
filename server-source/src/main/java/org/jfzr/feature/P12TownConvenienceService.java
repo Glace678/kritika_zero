@@ -53,6 +53,9 @@ public final class P12TownConvenienceService {
   public static final String RENAME_TICKET_BIND = P12TownRenameGivenNameService.RENAME_TICKET_BIND;
   public static final String RENAME_TICKET_UNBIND = P12TownRenameGivenNameService.RENAME_TICKET_UNBIND;
   public static final String EQUIP_GIVEN_NAME_TABLE = P12TownRenameGivenNameService.EQUIP_GIVEN_NAME_TABLE;
+  public static final String EQUIP_GIVEN_NAME_COST_ITEM_ID_PROP = P12EquipGivenNamePolicy.COST_ITEM_ID_PROP;
+  public static final String EQUIP_GIVEN_NAME_COST_ITEM_COUNT_PROP = P12EquipGivenNamePolicy.COST_ITEM_COUNT_PROP;
+  public static final String EQUIP_GIVEN_NAME_COST_GOLD_PROP = P12EquipGivenNamePolicy.COST_GOLD_PROP;
   private static final int MAX_SELL_BATCH = 256;
 
   private P12TownConvenienceService() {}
