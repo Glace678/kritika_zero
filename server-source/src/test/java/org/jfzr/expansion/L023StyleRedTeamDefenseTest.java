@@ -6,7 +6,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.expansion.l023.L023StyleAntiCheatGuard;
 import org.jfzr.expansion.l023.L023StyleAntiCheatGuard.RiskAuditRecord;
 import org.jfzr.expansion.l023.L023StyleAntiCheatGuard.SettlementResult;
-import org.jfzr.expansion.l023.L023StyleAntiCheatGuard.StyleRank;
 import org.jfzr.expansion.l023.L023StyleAntiCheatGuard.StyleSnapshot;
 import org.jfzr.expansion.l023.L023StyleAntiCheatGuard.ViolationType;
 import org.jfzr.expansion.l023.L023StyleHitGate;
@@ -14,6 +13,7 @@ import org.jfzr.expansion.l023.L023StyleHitGate.HitAttempt;
 import org.jfzr.expansion.l023.L023StyleHitGate.RejectReason;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.feature.zenith.StyleDirectorEngine.StyleRank;
 
 /**
  * 确定性红队攻防回归套件：覆盖 4 类外挂攻击向量、跨图强清零、网络抖动容忍带与风控回调降级。

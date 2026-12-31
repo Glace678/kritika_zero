@@ -26,6 +26,7 @@ public final class L023HardenedStyleEvaluator {
   public static final double MAX_NO_DAMAGE_BONUS = 12.0;
   public static final double NO_DAMAGE_STEP = 2.0;
   public static final double CHAIN_LINK_BONUS = 2.5;
+  public static final double MAX_TACTICAL_BONUS = 12.0;
   public static final double DEFAULT_HEAVY_DAMAGE_PENALTY = 30.0;
   public static final double CLOCK_ANOMALY_DECAY_PENALTY = DECAY_POINTS_PER_SEC;
 
@@ -110,6 +111,15 @@ public final class L023HardenedStyleEvaluator {
 
   public StyleState recordHit(
       StyleState current, int skillId, ActionCategory category, long nowNanos) {
+    return recordHit(current, skillId, category, 0.0, nowNanos);
+  }
+
+  public StyleState recordHit(
+      StyleState current,
+      int skillId,
+      ActionCategory category,
+      double tacticalBonus,
+      long nowNanos) {
     StyleState safe = current == null ? initialState() : current;
     if (category == null) {
       throw new IllegalArgumentException("ActionCategory must not be null");
@@ -121,7 +131,7 @@ public final class L023HardenedStyleEvaluator {
       }
       safe = applyElapsedDecay(safe, delta.elapsedMs(), ClockRiskSignal.NONE);
     }
-    return applyValidHit(safe, skillId, category, nowNanos);
+    return applyValidHit(safe, skillId, category, tacticalBonus, nowNanos);
   }
 
   public StyleState applyDecay(StyleState current, long nowNanos) {
@@ -151,7 +161,7 @@ public final class L023HardenedStyleEvaluator {
   }
 
   private StyleState applyValidHit(
-      StyleState base, int skillId, ActionCategory category, long nowNanos) {
+      StyleState base, int skillId, ActionCategory category, double tacticalBonus, long nowNanos) {
     List<HitSample> nextWindow = appendWindow(base.recentHits(), new HitSample(skillId, category));
     HitSample previous = base.recentHits().isEmpty()
         ? null
@@ -162,7 +172,7 @@ public final class L023HardenedStyleEvaluator {
     WindowMetrics metrics = computeWindowMetrics(nextWindow);
     boolean singleSkillSpam = metrics.distinctOffensiveSkills() <= 1 && nextWindow.size() >= 3;
     double gain = computeHitGain(category, nextRepeat, previous, skillId, metrics,
-        singleSkillSpam, nextWindow.size());
+        singleSkillSpam, nextWindow.size(), tacticalBonus);
     double nextNoDamage = computeNextNoDamageBonus(
         base.noDamageBonus(), nextRepeat, metrics, singleSkillSpam);
     double bonusDelta = nextNoDamage - base.noDamageBonus();
@@ -182,7 +192,8 @@ public final class L023HardenedStyleEvaluator {
       int skillId,
       WindowMetrics metrics,
       boolean singleSkillSpam,
-      int windowSize) {
+      int windowSize,
+      double tacticalBonus) {
     int effectiveStreak = singleSkillSpam ? Math.max(repeatStreak, windowSize - 1) : repeatStreak;
     double repeatMultiplier = computeRepeatMultiplier(effectiveStreak);
     if (repeatMultiplier <= 0.0) {
@@ -191,13 +202,14 @@ public final class L023HardenedStyleEvaluator {
     if (singleSkillSpam || repeatStreak > 1) {
       return sanitizeNonNegative(category.baseGain() * repeatMultiplier);
     }
-    double diversityScale = 1.0 + 0.25 * metrics.entropyBits();
+    double diversityScale = 1.0 + 0.60 * metrics.entropyBits();
     boolean chained = previous != null
         && previous.category() != category
         && previous.skillId() != skillId
         && metrics.distinctSkills() >= 2;
     double chainBonus = chained ? CHAIN_LINK_BONUS : 0.0;
-    return sanitizeNonNegative(category.baseGain() * diversityScale + chainBonus);
+    double cleanTactical = sanitizeRange(tacticalBonus, 0.0, MAX_TACTICAL_BONUS);
+    return sanitizeNonNegative(category.baseGain() * diversityScale + chainBonus + cleanTactical);
   }
 
   private double computeNextNoDamageBonus(
