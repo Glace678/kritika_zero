@@ -498,6 +498,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     return !this.closed
         && this.session != null
         && !this.session.isRevoked()
+        && !this.session.shutdownRequested()
         && this.session.channel() != null
         && this.session.channel().isActive();
   }

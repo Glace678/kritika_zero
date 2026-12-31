@@ -58,6 +58,10 @@ final class GatewayBusinessRequests {
       case 58185:
         log.info("[Gateway] 客户端请求关闭（0xE349 ShutDown）—— 会话正常收尾");
         clientSession.shutdownRequested(true);
+        clientSession.revoke();
+        if (clientSession.channel() != null) {
+          clientSession.channel().close();
+        }
         break;
       case 63239:
         this.onRequestChannelList(clientSession, packet);

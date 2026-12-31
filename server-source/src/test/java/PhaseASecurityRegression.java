@@ -1958,7 +1958,9 @@ public final class PhaseASecurityRegression {
       check("alice".equals(ok.account()) && ok.accountId() == aliceId, "valid OP_LOGON binds account and id");
       check(ok.keepAliveStarted(), "valid OP_LOGON starts keepAlive");
       gateway.onPacket(ok, new Packet(58185, new byte[0]));
-      check(ok.shutdownRequested() && !ok.isRevoked(), "authenticated gateway session handles 58185 normally");
+      check(
+          ok.shutdownRequested() && ok.isRevoked() && !okCh.isOpen(),
+          "authenticated gateway session revokes and closes on 58185");
     } finally {
       okCh.finishAndReleaseAll();
     }
