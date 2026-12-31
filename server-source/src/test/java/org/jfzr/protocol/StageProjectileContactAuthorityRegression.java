@@ -42,6 +42,8 @@ public final class StageProjectileContactAuthorityRegression {
       testMovingProjectileMinFlightTime(resourceRoot, engine);
       testLegitimateMeleeAndMonsterCounterAttack(resourceRoot, engine);
       testLegacy22bProjectileHitGateDefaultOffAndOptIn(resourceRoot, engine);
+
+      testSectorGenerationResetsContactLedger(resourceRoot, engine);
       testCatalogAndNativeShotProfileContracts(resourceRoot);
       System.out.println("PASS StageProjectileContactAuthorityRegression cases=" + passed);
     } finally {
@@ -263,6 +265,38 @@ public final class StageProjectileContactAuthorityRegression {
         System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, prev);
       }
     }
+
+  private static void testSectorGenerationResetsContactLedger(Path root, DamageFormulaEngine engine)
+      throws Exception {
+    StageCombatState room = createRoom(root, engine);
+    Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+    registerMonster(room, session, 6001, new float[] {200.0f, 0.0f, 0.0f});
+    room.monsterHp(6001, 10_000.0);
+    long t0 = System.nanoTime();
+    List<Integer> opcodes = new ArrayList<>();
+
+    for (int i = 0; i < StageProjectileContact.MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW; i++) {
+      require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "melee hit " + (i + 1) + " allowed");
+    }
+    require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "4th melee hit in same window blocked");
+
+    installCastWindow(room.casts, "PIERCE_TWO", 303L, 4);
+    require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 1 allowed");
+    require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 2 allowed");
+    require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 3 blocked before reset");
+
+    room.sectors.entryGeneration++;
+    room.casts.clearWindow();
+    registerMonster(room, session, 6002, new float[] {200.0f, 0.0f, 0.0f});
+    require(
+        invokeValidatedHit(room, session, 6002, true, t0, opcodes),
+        "melee window resets after sector entryGeneration increment");
+
+    installCastWindow(room.casts, "PIERCE_TWO", 303L, 2);
+    require(
+        invokeValidatedHit(room, session, 6002, true, t0, opcodes),
+        "cast ledger resets after sector entryGeneration increment");
+    passed++;
   }
 
   private static void testCatalogAndNativeShotProfileContracts(Path root) throws Exception {

@@ -3308,6 +3308,9 @@ public final class P12CombatReportRegression {
     check(
         room.toughness().snapshot(npcSerial, now + 10_000_000L) == null,
         "toughness target removed after emitting lethal break frames");
+    check(
+        room.toughness().drain(now + 10_000_000L).isEmpty(),
+        "lethal break leaves no pending dirty toughness snapshot for outer flush");
   }
 
   private static void verifyTransientBreakThenRecoveryPreservesOrder() throws Exception {
@@ -3326,6 +3329,7 @@ public final class P12CombatReportRegression {
     room.toughness().drain(now);
 
     List<Packet> timeline = new ArrayList<>();
+    long breakTime = now + 1_000_000L;
     boolean applied =
         invokeFinishProjectileContact(
             room,
@@ -3337,9 +3341,22 @@ public final class P12CombatReportRegression {
             npcSerial,
             null,
             false,
-            now + 1_000_000L,
+            breakTime,
             500.0);
     check(applied, "non-lethal break hit applied");
+    long immediateToughnessFrames =
+        timeline.stream().filter(p -> p.opcode() == 8730 || p.opcode() == 27309).count();
+    check(
+        immediateToughnessFrames == 0,
+        "non-lethal break defers 0x221A/0x6AAD emission to outer CombatFeedbackSync.flush");
+
+    for (var snap : room.toughness().drain(breakTime)) {
+      timeline.addAll(org.jfzr.combat.CombatFeedbackSync.frames(snap));
+    }
+    long flushedGauge = timeline.stream().filter(p -> p.opcode() == 8730).count();
+    long flushedFlags = timeline.stream().filter(p -> p.opcode() == 27309).count();
+    check(flushedGauge == 1 && flushedFlags == 1, "outer flush emits exactly one 0x221A + 0x6AAD pair");
+    check(room.toughness().drain(breakTime).isEmpty(), "second immediate flush emits no duplicate frames");
 
     long afterRecovery = now + 30_000_000L;
     for (var snap : room.toughness().drain(afterRecovery)) {

@@ -16,11 +16,13 @@ public final class HitFeedbackValidator {
 
   public static final long BASIC_MIN_INTERVAL_NANOS = 100_000_000L;
 
-  private final LinkedHashMap<ContactId, Long> seen = new LinkedHashMap<>();
+  private final LinkedHashMap<ContactId, Long> seenSkill = new LinkedHashMap<>();
+  private final LinkedHashMap<ContactId, Long> seenBasic = new LinkedHashMap<>();
   private final LinkedHashMap<Integer, Long> lastBasicByTarget = new LinkedHashMap<>();
   private final LinkedHashMap<Long, Long> lastPairContact = new LinkedHashMap<>();
   private static final long RETENTION = 8_000_000_000L;
   private static final int LIMIT = 8192;
+  private static final int STREAM_LIMIT = LIMIT / 2;
 
   // IDs are minted by the room. Retire a cast monotonically per independent ID stream so eviction
   // cannot make an old contact new again. Timer comparisons use differences (nanoTime wrap-safe).
@@ -99,7 +101,8 @@ public final class HitFeedbackValidator {
       return false;
     }
 
-    var it = seen.entrySet().iterator();
+    LinkedHashMap<ContactId, Long> streamSeen = basic ? seenBasic : seenSkill;
+    var it = streamSeen.entrySet().iterator();
     while (it.hasNext()) {
       var entry = it.next();
       if (now - entry.getValue() < RETENTION) {
@@ -110,20 +113,20 @@ public final class HitFeedbackValidator {
       it.remove();
     }
     ContactId id = new ContactId(cast, segment, target, basic);
-    if (cast <= retired[stream] || seen.containsKey(id)) {
+    if (cast <= retired[stream] || streamSeen.containsKey(id)) {
       return false;
     }
 
-    if (seen.size() >= LIMIT) {
-      var oldest = seen.keySet().iterator().next();
-      if (oldest.basic() == basic && oldest.cast() >= cast) {
+    if (streamSeen.size() >= STREAM_LIMIT) {
+      var oldest = streamSeen.keySet().iterator().next();
+      if (oldest.cast() >= cast) {
         return false;
       }
 
       retire(oldest);
-      seen.remove(oldest);
+      streamSeen.remove(oldest);
     }
-    seen.put(id, now);
+    streamSeen.put(id, now);
     return true;
   }
 
@@ -133,14 +136,15 @@ public final class HitFeedbackValidator {
   }
 
   public synchronized void reset() {
-    seen.clear();
+    seenSkill.clear();
+    seenBasic.clear();
     lastBasicByTarget.clear();
     lastPairContact.clear();
     Arrays.fill(retired, 0);
   }
 
   public synchronized int size() {
-    return seen.size();
+    return seenSkill.size() + seenBasic.size();
   }
 
   /**

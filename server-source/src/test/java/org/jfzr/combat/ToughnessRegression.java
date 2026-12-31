@@ -309,8 +309,27 @@ public final class ToughnessRegression {
         "unmapped skill uses ordinary fallback");
     check(!hitFeedbackValidator.claim(0, 0, 1, 0), "no client zero token");
     check(!hitFeedbackValidator.claim(1, -1, 1, 0), "invalid segment");
+    crossStreamEvictionIsolation();
     basicBurstDedup();
     verifyFeedbackGeometry();
+  }
+
+  private static void crossStreamEvictionIsolation() {
+    var validator = new HitFeedbackValidator();
+    check(validator.claim(10, 0, 1, 100, false), "register active skill cast segment 0");
+    for (int i = 1; i <= 9000; i++) {
+      check(validator.claim(i, 0, 1, 100L + i, true), "basic stream fill " + i);
+    }
+    check(validator.size() <= 8192, "bounded total token memory across streams");
+    check(
+        validator.claim(10, 1, 1, 10000L, false),
+        "basic flood must not evict or starve active skill segment 1");
+    check(
+        validator.claim(10, 2, 1, 10001L, false),
+        "basic flood must not evict or starve active skill segment 2");
+    check(
+        !validator.claim(10, 0, 1, 10002L, false),
+        "duplicate skill segment 0 remains rejected");
   }
 
   private static void basicBurstDedup() {
@@ -618,6 +637,16 @@ public final class ToughnessRegression {
               + "; authenticated_skill_tags=99; offline_mode=true; "
               + "windows_visual_verified=false");
     }
+
+    if (args.length > 0) {
+      resources(Path.of(args[0]), Path.of(args[1]));
+      vectors(Path.of(args[2]));
+    }
+    System.out.println(
+        "toughness_checks="
+            + checks
+            + "; authenticated_skill_tags=99; native_wave_fixture=Ep05Stage05/Sector06; "
+            + "windows_visual_verified=false");
   }
 
   private static void verifyFeedbackGeometry() {
