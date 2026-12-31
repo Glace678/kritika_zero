@@ -17,6 +17,7 @@ import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.DungeonEntry;
+import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.VillageReturnSync;
@@ -27,6 +28,8 @@ import org.jfzr.world.stage.StageEntryResourceTxn;
 import static org.jfzr.handler.GameHandler.log;
 
 final class CrossStageTransfer {
+  private static final int NORMAL_DIFFICULTY_WIRE = 1;
+
   private CrossStageTransfer() {}
 
   private record CrossStageTarget(String stageType, float[] spawn) {}
@@ -140,12 +143,14 @@ final class CrossStageTransfer {
       return false;
     }
     boolean toVillage = "VILLAGE".equalsIgnoreCase(target.stageType());
-    String difficulty = game.ctx.stageLicenses().difficulty(session.dungeonDifficulty());
+    int difficultyWire = session.dungeonDifficulty();
+    String difficulty = game.ctx.stageLicenses().difficulty(difficultyWire);
     if (difficulty == null || difficulty.isBlank()) {
       difficulty = "NORMAL";
+      difficultyWire = NORMAL_DIFFICULTY_WIRE;
     }
     if (!DungeonEntry.allowCrossStage(
-        game.ctx, session, destination.stageId(), session.dungeonDifficulty(), difficulty, toVillage)) {
+        game.ctx, session, destination.stageId(), difficultyWire, difficulty, toVillage)) {
       return false;
     }
     if (!toVillage && !new StageBusinessFrames(game.ctx).supportsStageRoute(destination.stageId())) {
@@ -160,7 +165,7 @@ final class CrossStageTransfer {
     if (!persisted) {
       return false;
     }
-    applyCrossStageSessionState(game, session, destination, target, toVillage);
+    applyCrossStageSessionState(game, session, destination, target, toVillage, difficultyWire);
     return deliverCrossStageFrames(game, session, destination, target, toVillage);
   }
 
@@ -413,7 +418,7 @@ final class CrossStageTransfer {
 
   private static void applyCrossStageSessionState(
       GameHandler game, Session session, StageInfoDao.Destination dest,
-      CrossStageTarget target, boolean toVillage) {
+      CrossStageTarget target, boolean toVillage, int difficultyWire) {
     StageLifecycleRouter.cancelActiveTradeOnSceneChange(
         game, session, toVillage ? "cross-stage-village" : "cross-stage-dungeon");
     VehicleValidationService.dismountOnSceneChange(
@@ -422,10 +427,12 @@ final class CrossStageTransfer {
         toVillage,
         (sender, reply) -> Phase8GameplayRouter.broadcastToSameStage(game.ctx, sender, reply));
     StageWarpPresence.clearCharacter(game.ctx.database(), session);
+    MonsterExperienceSync.drain(game.ctx, session);
     String previousRunId = session.dungeonRunId();
     long previousCharacterId = session.characterId();
     String nextRunId = toVillage ? null : UUID.randomUUID().toString();
     StageLifecycleRouter.resetRunCombatState(session, toVillage, nextRunId);
+    session.dungeonDifficulty(difficultyWire);
     session.nextStageEntry(false);
     session.identityFrameSent(false);
     session.currentStage(dest.stageId());
