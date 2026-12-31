@@ -6,6 +6,7 @@
 
 package org.jfzr.expansion.l020;
 
+import io.netty.channel.Channel;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
@@ -13,6 +14,7 @@ import java.util.Optional;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l020.L020BroadcastDebouncer.DebounceKey;
+import org.jfzr.expansion.l020.L020FramePrivacyGuard_PR872.AudienceSubject;
 import org.jfzr.expansion.l020.L020ZeroTrustSocialPolicy.AuditSnapshot;
 import org.jfzr.expansion.l020.L020ZeroTrustSocialPolicy.Decision;
 import org.jfzr.feature.P12FriendMentorService;
@@ -34,18 +36,21 @@ public final class L020FriendMentorPushModule {
   private static final Logger log = LoggerFactory.getLogger(L020FriendMentorPushModule.class);
   private static final String DEFAULT_CHANNEL_ID = "CH-01";
   private static final String DEFAULT_CHANNEL_NAME = "Channel-01";
+  private static final Duration FRIEND_APPLY_COOLDOWN = Duration.ofSeconds(3);
 
   private final SessionManager sessions;
   private final BiConsumer<Session, Packet> packetSender;
   private final L020ZeroTrustSocialPolicy policy;
   private final L020BroadcastDebouncer debouncer;
+  private final L020FramePrivacyGuard_PR872 privacyGuard;
 
   private L020FriendMentorPushModule(
       Database db,
       SessionManager sessions,
       BiConsumer<Session, Packet> packetSender,
       Clock clock,
-      Duration cooldown) {
+      Duration cooldown,
+      L020FramePrivacyGuard_PR872 privacyGuard) {
     if (sessions == null || packetSender == null) {
       throw new IllegalArgumentException("SessionManager and packetSender must not be null");
     }
@@ -53,6 +58,7 @@ public final class L020FriendMentorPushModule {
     this.packetSender = packetSender;
     this.policy = new L020ZeroTrustSocialPolicy(db);
     this.debouncer = new L020BroadcastDebouncer(clock, cooldown, policy::recordDebounceSuppressed);
+    this.privacyGuard = privacyGuard == null ? new L020FramePrivacyGuard_PR872() : privacyGuard;
   }
 
   public static L020FriendMentorPushModule install(GameContext context) {
@@ -64,7 +70,8 @@ public final class L020FriendMentorPushModule {
         context.sessions(),
         context::sendPacket,
         Clock.systemUTC(),
-        L020BroadcastDebouncer.DEFAULT_COOLDOWN);
+        L020BroadcastDebouncer.DEFAULT_COOLDOWN,
+        new L020FramePrivacyGuard_PR872());
   }
 
   public static L020FriendMentorPushModule install(
@@ -73,8 +80,18 @@ public final class L020FriendMentorPushModule {
       BiConsumer<Session, Packet> packetSender,
       Clock clock,
       Duration cooldown) {
+    return install(db, sessions, packetSender, clock, cooldown, new L020FramePrivacyGuard_PR872());
+  }
+
+  public static L020FriendMentorPushModule install(
+      Database db,
+      SessionManager sessions,
+      BiConsumer<Session, Packet> packetSender,
+      Clock clock,
+      Duration cooldown,
+      L020FramePrivacyGuard_PR872 privacyGuard) {
     L020FriendMentorPushModule module =
-        new L020FriendMentorPushModule(db, sessions, packetSender, clock, cooldown);
+        new L020FriendMentorPushModule(db, sessions, packetSender, clock, cooldown, privacyGuard);
     module.mount();
     return module;
   }
@@ -108,13 +125,43 @@ public final class L020FriendMentorPushModule {
     return policy.auditSnapshot();
   }
 
-  public boolean pushMentoringInfoChange(long targetCharacterId, int type, String value) {
-    if (targetCharacterId <= 0L || targetCharacterId > Integer.MAX_VALUE) {
+  public L020FramePrivacyGuard_PR872 privacyGuard() {
+    return privacyGuard;
+  }
+
+  public Optional<AudienceSubject> bindSession(Session session) {
+    if (!isEligibleSession(session)) {
+      return Optional.empty();
+    }
+    return privacyGuard.tryBindSession(session);
+  }
+
+  public void unbindSession(Session session) {
+    privacyGuard.unbindSession(session);
+  }
+
+  public boolean pushMentoringInfoChange(
+      long actorCharacterId, long targetCharacterId, int type, String value) {
+    if (policy.authorizeNotBlockedByCharId(actorCharacterId, targetCharacterId) != Decision.ALLOW) {
       return false;
     }
-    byte[] payload = L020MentoringInfoChangeCodec.encodePayload(type, value);
+    byte[] payload;
+    try {
+      payload = L020MentoringInfoChangeCodec.encodePayload(type, value);
+    } catch (IllegalArgumentException failure) {
+      log.warn("[l020] invalid 0xEBEA payload actor={} target={}: {}",
+          actorCharacterId, targetCharacterId, failure.getMessage());
+      return false;
+    }
     return deliverToCharacter(
         (int) targetCharacterId, L020MentoringInfoChangeCodec.OP_S2C_MENTORING_INFO_CHANGE, payload);
+  }
+
+  @Deprecated
+  public boolean pushMentoringInfoChange(long targetCharacterId, int type, String value) {
+    log.warn("[l020] rejected 0xEBEA push without actor identity target={}", targetCharacterId);
+    policy.recordInvalidIdentity();
+    return false;
   }
 
   private SocialPresenceLookup createPresenceLookup() {
@@ -160,6 +207,7 @@ public final class L020FriendMentorPushModule {
 
   private void handleCharacterSocialPush(int targetCharId, int opcode, byte[] payload) {
     if (targetCharId <= 0 || payload == null) {
+      policy.recordInvalidIdentity();
       return;
     }
     if (opcode == L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_INFO) {
@@ -174,18 +222,31 @@ public final class L020FriendMentorPushModule {
       dispatchChangeFriendApplyInfo(targetCharId, payload);
       return;
     }
-    deliverToCharacter(targetCharId, opcode, payload);
+    if (opcode == L020MentoringInfoChangeCodec.OP_S2C_BEST_FRIEND_LIST) {
+      dispatchBestFriendList(targetCharId, payload);
+      return;
+    }
+    log.warn("[l020] blocked unregistered character social opcode=0x{} target={}",
+        Integer.toHexString(opcode), targetCharId);
+    policy.recordInvalidIdentity();
   }
 
   private void handleAccountSocialPush(long targetAccountId, int opcode, byte[] payload) {
     if (targetAccountId <= 0L || payload == null) {
+      policy.recordInvalidIdentity();
       return;
     }
     if (opcode == L020MentoringInfoChangeCodec.OP_S2C_UPDATE_BEST_FRIEND_ONLINE) {
       dispatchBestFriendOnline(targetAccountId, payload);
       return;
     }
-    deliverToAccount(targetAccountId, opcode, payload);
+    if (opcode == L020MentoringInfoChangeCodec.OP_S2C_UPDATE_BEST_FRIEND_GIFT_COUNT) {
+      dispatchBestFriendGiftCount(targetAccountId, payload);
+      return;
+    }
+    log.warn("[l020] blocked unregistered account social opcode=0x{} targetAcct={}",
+        Integer.toHexString(opcode), targetAccountId);
+    policy.recordInvalidIdentity();
   }
 
   private void dispatchChangeFriendInfo(int targetCharId, byte[] payload) {
@@ -196,8 +257,14 @@ public final class L020FriendMentorPushModule {
     }
     String friendName = stringField(fields, "FriendName");
     String changeType = stringField(fields, "ChangeType");
-    boolean checkStealth = !"Delete".equalsIgnoreCase(changeType);
-    if (policy.authorizeFriendCharacterPush(friendName, targetCharId, checkStealth) != Decision.ALLOW) {
+    if ("Delete".equalsIgnoreCase(changeType)) {
+      if (policy.authorizeFriendDeletePush(friendName, targetCharId) != Decision.ALLOW) {
+        return;
+      }
+      deliverToCharacter(targetCharId, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_INFO, payload);
+      return;
+    }
+    if (policy.authorizeFriendCharacterPush(friendName, targetCharId, true) != Decision.ALLOW) {
       return;
     }
     if ("OnLine".equalsIgnoreCase(changeType) || "Memo".equalsIgnoreCase(changeType)) {
@@ -206,7 +273,7 @@ public final class L020FriendMentorPushModule {
       debouncer.submit(
           key,
           signature,
-          () -> policy.authorizeFriendCharacterPush(friendName, targetCharId, checkStealth)
+          () -> policy.authorizeFriendCharacterPush(friendName, targetCharId, true)
               == Decision.ALLOW,
           () -> deliverToCharacter(
               targetCharId, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_INFO, payload));
@@ -235,12 +302,74 @@ public final class L020FriendMentorPushModule {
       return;
     }
     String senderName = stringField(fields, "Value1");
-    if (!senderName.isBlank()
-        && policy.authorizeNotBlockedByName(senderName, targetCharId) != Decision.ALLOW) {
+    if (policy.authorizeNotBlockedByName(senderName, targetCharId) != Decision.ALLOW) {
       return;
     }
-    deliverToCharacter(
-        targetCharId, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_APPLY_INFO, payload);
+    String signature = fields.get("OidFriend_Apply") + "|" + fields.get("ChangeType") + "|" + senderName;
+    DebounceKey key = new DebounceKey("apply:" + senderName, "char", targetCharId, "FriendApply");
+    debouncer.submitWithCooldown(
+        key,
+        FRIEND_APPLY_COOLDOWN,
+        signature,
+        () -> policy.authorizeNotBlockedByName(senderName, targetCharId) == Decision.ALLOW,
+        () -> deliverToCharacter(
+            targetCharId, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_APPLY_INFO, payload));
+  }
+
+  private void dispatchBestFriendList(int targetCharId, byte[] payload) {
+    Map<String, Object> fields = decodeOrNull(
+        L020MentoringInfoChangeCodec.OP_S2C_BEST_FRIEND_LIST, payload);
+    if (fields == null) {
+      policy.recordInvalidIdentity();
+      return;
+    }
+    long targetAccountId = policy.findAccountIdForCharacter(targetCharId);
+    if (targetAccountId <= 0L) {
+      policy.recordInvalidIdentity();
+      return;
+    }
+    long oidAccount = longField(fields, "OidAccount");
+    String bestFriendLogin = stringField(fields, "AccountId");
+    if (oidAccount < 0L) {
+      policy.recordInvalidIdentity();
+      return;
+    }
+    if (oidAccount > 0L || !bestFriendLogin.isBlank()) {
+      if (bestFriendLogin.isBlank()) {
+        policy.recordInvalidIdentity();
+        return;
+      }
+      if (oidAccount > 0L && policy.findAccountIdByLogin(bestFriendLogin) != oidAccount) {
+        policy.recordInvalidIdentity();
+        return;
+      }
+      if (policy.authorizeBestFriendAccountPush(bestFriendLogin, targetAccountId, false)
+          != Decision.ALLOW) {
+        return;
+      }
+    }
+    deliverToCharacter(targetCharId, L020MentoringInfoChangeCodec.OP_S2C_BEST_FRIEND_LIST, payload);
+  }
+
+  private void dispatchBestFriendGiftCount(long targetAccountId, byte[] payload) {
+    Map<String, Object> fields = decodeOrNull(
+        L020MentoringInfoChangeCodec.OP_S2C_UPDATE_BEST_FRIEND_GIFT_COUNT, payload);
+    if (fields == null) {
+      policy.recordInvalidIdentity();
+      return;
+    }
+    String requesterLogin = stringField(fields, "RequesterAccountId");
+    String targetLogin = stringField(fields, "TargetAccountId");
+    if (!targetLogin.isBlank() && policy.findAccountIdByLogin(targetLogin) != targetAccountId) {
+      policy.recordInvalidIdentity();
+      return;
+    }
+    if (policy.authorizeBestFriendAccountPush(requesterLogin, targetAccountId, false)
+        != Decision.ALLOW) {
+      return;
+    }
+    deliverToAccount(
+        targetAccountId, L020MentoringInfoChangeCodec.OP_S2C_UPDATE_BEST_FRIEND_GIFT_COUNT, payload);
   }
 
   private void dispatchBestFriendOnline(long targetAccountId, byte[] payload) {
@@ -264,17 +393,20 @@ public final class L020FriendMentorPushModule {
             targetAccountId, L020MentoringInfoChangeCodec.OP_S2C_UPDATE_BEST_FRIEND_ONLINE, payload));
   }
 
-  private void handleMentorPush(
+  public void handleMentorPush(
       long targetCharacterId, int s2cOpcode, Map<String, Object> fields) {
-    if (targetCharacterId <= 0L || targetCharacterId > Integer.MAX_VALUE) {
-      return;
-    }
     long opponentId = extractOpponentId(fields);
-    if (opponentId > 0L
-        && policy.authorizeNotBlockedByCharId(opponentId, targetCharacterId) != Decision.ALLOW) {
+    if (policy.authorizeNotBlockedByCharId(opponentId, targetCharacterId) != Decision.ALLOW) {
       return;
     }
-    byte[] payload = encodeMentorPayload(s2cOpcode, fields);
+    byte[] payload;
+    try {
+      payload = encodeMentorPayload(s2cOpcode, fields);
+    } catch (RuntimeException failure) {
+      log.warn("[l020] failed to encode mentor S2C opcode=0x{} target={}: {}",
+          Integer.toHexString(s2cOpcode), targetCharacterId, failure.getMessage());
+      return;
+    }
     if (payload == null) {
       return;
     }
@@ -297,9 +429,22 @@ public final class L020FriendMentorPushModule {
     if (session == null) {
       return false;
     }
-    packetSender.accept(session, new Packet(opcode, payload.clone()));
-    policy.recordDelivered();
-    return true;
+    long expectedAccountId = policy.findAccountIdForCharacter(targetCharId);
+    if (expectedAccountId <= 0L || session.accountId() != expectedAccountId) {
+      log.warn("[l020] blocked character push on account mismatch char={} sessionAcct={} dbAcct={}",
+          targetCharId, session.accountId(), expectedAccountId);
+      return false;
+    }
+    AudienceSubject subject = resolveAudienceSubject(session, expectedAccountId, targetCharId);
+    if (subject == null) {
+      return false;
+    }
+    boolean sent = privacyGuard.guardedSend(
+        session, subject, new Packet(opcode, payload.clone()), packetSender);
+    if (sent) {
+      policy.recordDelivered();
+    }
+    return sent;
   }
 
   private boolean deliverToAccount(long targetAccountId, int opcode, byte[] payload) {
@@ -307,9 +452,31 @@ public final class L020FriendMentorPushModule {
     if (session == null) {
       return false;
     }
-    packetSender.accept(session, new Packet(opcode, payload.clone()));
-    policy.recordDelivered();
-    return true;
+    int charId = session.characterId();
+    if (charId <= 0 || policy.findAccountIdForCharacter(charId) != targetAccountId) {
+      log.warn("[l020] blocked account push on character mismatch acct={} sessionChar={}",
+          targetAccountId, charId);
+      return false;
+    }
+    AudienceSubject subject = resolveAudienceSubject(session, targetAccountId, charId);
+    if (subject == null) {
+      return false;
+    }
+    boolean sent = privacyGuard.guardedSend(
+        session, subject, new Packet(opcode, payload.clone()), packetSender);
+    if (sent) {
+      policy.recordDelivered();
+    }
+    return sent;
+  }
+
+  private AudienceSubject resolveAudienceSubject(
+      Session session, long expectedAccountId, int expectedCharacterId) {
+    long boundEpoch = privacyGuard.currentEpoch(session);
+    if (boundEpoch > 0L) {
+      return new AudienceSubject(expectedAccountId, expectedCharacterId, boundEpoch);
+    }
+    return privacyGuard.tryBindSession(session).orElse(null);
   }
 
   private Session findActiveCharacterSession(int characterId) {
@@ -331,10 +498,11 @@ public final class L020FriendMentorPushModule {
   }
 
   private static boolean isEligibleSession(Session session) {
-    if (session == null || session.isRevoked()) {
+    if (session == null || session.isRevoked() || session.stage() != Stage.GAME) {
       return false;
     }
-    return session.stage() == null || session.stage() == Stage.GAME;
+    Channel channel = session.channel();
+    return channel != null && channel.isActive();
   }
 
   private static Map<String, Object> decodeOrNull(int opcode, byte[] payload) {
@@ -349,6 +517,21 @@ public final class L020FriendMentorPushModule {
   private static String stringField(Map<String, Object> fields, String key) {
     Object value = fields.get(key);
     return value == null ? "" : value.toString();
+  }
+
+  private static long longField(Map<String, Object> fields, String key) {
+    Object value = fields.get(key);
+    if (value instanceof Number number) {
+      return number.longValue();
+    }
+    if (value instanceof String text && !text.isBlank()) {
+      try {
+        return Long.parseLong(text.trim());
+      } catch (NumberFormatException ignored) {
+        return -1L;
+      }
+    }
+    return 0L;
   }
 
   private static long extractOpponentId(Map<String, Object> fields) {

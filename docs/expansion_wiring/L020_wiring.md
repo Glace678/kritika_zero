@@ -107,9 +107,11 @@ org.jfzr.expansion.l020.L020FriendMentorPushModule l020PushModule =
    org.jfzr.feature.P12SocialService.onCharacterOnline(
        new org.jfzr.data.dao.P12WaveStateDao(gameContext.database()), session);
    ```
-2. **定时刷新尾部合并态（可选，建议每 1 秒调度一次）**：
+2. **定时刷新尾部合并态（强制周期调度，建议每 1 秒执行一次）**：
+   - 承担冷却窗口到期尾部合并态刷盘与过期槽位回收职责（`L020BroadcastDebouncer` 默认容量上限 `16384`，配合周期 `flushDue()` 防止槽位积压）：
    ```java
-   l020PushModule.flushDue();
+   scheduler.scheduleAtFixedRate(
+       l020PushModule::flushDue, 1L, 1L, java.util.concurrent.TimeUnit.SECONDS);
    ```
 3. **优雅停机清理**：
    ```java
@@ -118,13 +120,18 @@ org.jfzr.expansion.l020.L020FriendMentorPushModule l020PushModule =
 
 ## 2. S2C 协议闭环与零信任策略矩阵
 
+> 所有出队帧在发送前均强制校验 `Stage.GAME` + 活跃 Netty 通道 + 数据库账号归属 + `L020FramePrivacyGuard_PR872.guardedSend` 受众 OID 门禁；未登记的社交 Opcode 一律 Fail-Closed 丢弃。
+
 | Opcode (Hex / Dec) | 协议名称 | 编解码来源 | 零信任过滤与消抖策略 |
 | :--- | :--- | :--- | :--- |
 | `0xFE6F` / `65135` | `FriendSystem::UpdateBestFriendOnLine` | `P12BinaryWireCodec` | 双向现存挚友 + 双向账号黑名单（`p12_social_block` + `p12_friend_relation`）+ 隐身拦截 + 每角色 10s 滑动冷却消抖 |
-| `0x11B4` / `4532` | `FriendSystem::ChangeFriendInfo` | `P12BinaryWireCodec` | 双向现存好友 + 双向账号黑名单 + 隐身拦截 + `OnLine`/`Memo` 每角色 10s 滑动冷却消抖 |
-| `0x6F0E` / `28430` | `FriendSystem::ChangeFriendApplyInfo` | `P12BinaryWireCodec` | 双向账号黑名单拦截 |
-| `0xEBEA` / `60394` | `FriendSystem::MentoringInfoChange` | `L020MentoringInfoChangeCodec` (`Type:i32` + `Value:wstring`) | 双向账号黑名单拦截 + 逐字节对齐 `p12_s2c_catalog.tsv` 第 370 行 |
+| `0x18E8` / `6376` | `FriendSystem::UpdateBestFriendGiftCount` | `P12BinaryWireCodec` | 双向现存挚友 + 双向账号黑名单 + 目标账号登录名一致性校验（Fail-Closed） |
+| `0x5538` / `21816` | `FriendSystem::BestFriendList` | `P12BinaryWireCodec` | 目标角色合法性校验 + 挚友条目双向现存挚友与双向账号黑名单校验（命中黑名单或无法解析一律拒绝） |
+| `0x11B4` / `4532` | `FriendSystem::ChangeFriendInfo` | `P12BinaryWireCodec` | `ChangeType="Delete"` 走删好友专用授权（有效身份 + 双向账号黑名单拦截，支持提交后删库通知必达）；其余类型校验双向现存好友 + 黑名单 + 隐身，`OnLine`/`Memo` 走 10s 滑动冷却消抖 |
+| `0x6F0E` / `28430` | `FriendSystem::ChangeFriendApplyInfo` | `P12BinaryWireCodec` | 强制校验非空 `Value1` 发起方身份 + 双向账号黑名单拦截 + 3s 短窗口申请/取消风暴限流 |
+| `0xEBEA` / `60394` | `FriendSystem::MentoringInfoChange` | `L020MentoringInfoChangeCodec` (`Type:i32` + `Value:wstring`，拒内嵌 `\0`) | 强制要求发起方角色 ID（`pushMentoringInfoChange(actorId, targetId, ...)`）+ 双向账号黑名单 Fail-Closed 拦截 + 已补入 `L020FramePrivacyGuard_PR872` 19 条敏感帧清单 |
 | `0x9E66` / `40550` | `FriendSystem::InitFriend` | `P12BinaryWireCodec` | 双向现存好友 + 双向账号黑名单 + 隐身拦截，严防泄露 `ChannelId`/`ChannelName`/`CurrentStageHash` |
+| `57063` / `48288` | 师徒推送（`P12FriendMentorService`） | `P12BinaryWireCodec` | 强制校验 `OidPlayer` 发起方身份 + 双向账号黑名单（`P12FriendMentorService.java:617` 传入空 `Map.of()` 将按 Fail-Closed 拦截，待集成阶段补传 `OidPlayer`） |
 
 ## 3. 验证入口
 
@@ -290,9 +297,11 @@ org.jfzr.expansion.l020.L020FriendMentorPushModule l020PushModule =
    org.jfzr.feature.P12SocialService.onCharacterOnline(
        new org.jfzr.data.dao.P12WaveStateDao(gameContext.database()), session);
    ```
-2. **定时刷新尾部合并态（可选，建议每 1 秒调度一次）**：
+2. **定时刷新尾部合并态（强制周期调度，建议每 1 秒执行一次）**：
+   - 承担冷却窗口到期尾部合并态刷盘与过期槽位回收职责（`L020BroadcastDebouncer` 默认容量上限 `16384`，配合周期 `flushDue()` 防止槽位积压）：
    ```java
-   l020PushModule.flushDue();
+   scheduler.scheduleAtFixedRate(
+       l020PushModule::flushDue, 1L, 1L, java.util.concurrent.TimeUnit.SECONDS);
    ```
 3. **优雅停机清理**：
    ```java
@@ -301,13 +310,18 @@ org.jfzr.expansion.l020.L020FriendMentorPushModule l020PushModule =
 
 ## 2. S2C 协议闭环与零信任策略矩阵
 
+> 所有出队帧在发送前均强制校验 `Stage.GAME` + 活跃 Netty 通道 + 数据库账号归属 + `L020FramePrivacyGuard_PR872.guardedSend` 受众 OID 门禁；未登记的社交 Opcode 一律 Fail-Closed 丢弃。
+
 | Opcode (Hex / Dec) | 协议名称 | 编解码来源 | 零信任过滤与消抖策略 |
 | :--- | :--- | :--- | :--- |
 | `0xFE6F` / `65135` | `FriendSystem::UpdateBestFriendOnLine` | `P12BinaryWireCodec` | 双向现存挚友 + 双向账号黑名单（`p12_social_block` + `p12_friend_relation`）+ 隐身拦截 + 每角色 10s 滑动冷却消抖 |
-| `0x11B4` / `4532` | `FriendSystem::ChangeFriendInfo` | `P12BinaryWireCodec` | 双向现存好友 + 双向账号黑名单 + 隐身拦截 + `OnLine`/`Memo` 每角色 10s 滑动冷却消抖 |
-| `0x6F0E` / `28430` | `FriendSystem::ChangeFriendApplyInfo` | `P12BinaryWireCodec` | 双向账号黑名单拦截 |
-| `0xEBEA` / `60394` | `FriendSystem::MentoringInfoChange` | `L020MentoringInfoChangeCodec` (`Type:i32` + `Value:wstring`) | 双向账号黑名单拦截 + 逐字节对齐 `p12_s2c_catalog.tsv` 第 370 行 |
+| `0x18E8` / `6376` | `FriendSystem::UpdateBestFriendGiftCount` | `P12BinaryWireCodec` | 双向现存挚友 + 双向账号黑名单 + 目标账号登录名一致性校验（Fail-Closed） |
+| `0x5538` / `21816` | `FriendSystem::BestFriendList` | `P12BinaryWireCodec` | 目标角色合法性校验 + 挚友条目双向现存挚友与双向账号黑名单校验（命中黑名单或无法解析一律拒绝） |
+| `0x11B4` / `4532` | `FriendSystem::ChangeFriendInfo` | `P12BinaryWireCodec` | `ChangeType="Delete"` 走删好友专用授权（有效身份 + 双向账号黑名单拦截，支持提交后删库通知必达）；其余类型校验双向现存好友 + 黑名单 + 隐身，`OnLine`/`Memo` 走 10s 滑动冷却消抖 |
+| `0x6F0E` / `28430` | `FriendSystem::ChangeFriendApplyInfo` | `P12BinaryWireCodec` | 强制校验非空 `Value1` 发起方身份 + 双向账号黑名单拦截 + 3s 短窗口申请/取消风暴限流 |
+| `0xEBEA` / `60394` | `FriendSystem::MentoringInfoChange` | `L020MentoringInfoChangeCodec` (`Type:i32` + `Value:wstring`，拒内嵌 `\0`) | 强制要求发起方角色 ID（`pushMentoringInfoChange(actorId, targetId, ...)`）+ 双向账号黑名单 Fail-Closed 拦截 + 已补入 `L020FramePrivacyGuard_PR872` 19 条敏感帧清单 |
 | `0x9E66` / `40550` | `FriendSystem::InitFriend` | `P12BinaryWireCodec` | 双向现存好友 + 双向账号黑名单 + 隐身拦截，严防泄露 `ChannelId`/`ChannelName`/`CurrentStageHash` |
+| `57063` / `48288` | 师徒推送（`P12FriendMentorService`） | `P12BinaryWireCodec` | 强制校验 `OidPlayer` 发起方身份 + 双向账号黑名单（`P12FriendMentorService.java:617` 传入空 `Map.of()` 将按 Fail-Closed 拦截，待集成阶段补传 `OidPlayer`） |
 
 ## 3. 验证入口
 
@@ -341,7 +355,7 @@ if (org.jfzr.expansion.l020.L020FramePrivacyGuard.isSensitive(op)) return true;
 ```
 
 接入后效果：
-- `GameContext.java:308`、`GameFrameJournal.java:46`、`SessionPreparation.java:41` 与 `ConnectionHandler.java:323/342` 均经由 `FramePrivacy.sensitive` / `FramePrivacy.preview` 自动覆盖全部 18 条 L020 敏感帧，在开启 `jfzr.diagnostics.frames` 后一律输出 `[redacted]`。
+- `GameContext.java:308`、`GameFrameJournal.java:46`、`SessionPreparation.java:41` 与 `ConnectionHandler.java:323/342` 均经由 `FramePrivacy.sensitive` / `FramePrivacy.preview` 自动覆盖全部 19 条 L020 敏感帧，在开启 `jfzr.diagnostics.frames` 后一律输出 `[redacted]`。
 - 原有 11 条登录/凭据敏感 opcode 保持不变。
 
 ## 3. 次日下发链与会话生命周期接线点（供集成阶段按需启用）
@@ -353,9 +367,9 @@ if (org.jfzr.expansion.l020.L020FramePrivacyGuard.isSensitive(op)) return true;
 3. **受众零信任下发（`GameMessageDelivery` 推帧入口）**：
    - 使用 `guard.guardedSend(targetSession, expectedSubject, packet, delivery::sendPacket)` 执行 fail-closed 拦截，并可通过 `guard.metrics()` 采集只读审计计数。
 
-## 4. L020 全部 18 条敏感 Opcode 清单
+## 4. L020 全部 19 条敏感 Opcode 清单
 
-全部 18 条 opcode 均核对自 `server-source/src/main/resources/p12_s2c_catalog.tsv` 与 `opcodes.csv`，与既有 `FramePrivacy.sensitive` 11 条鉴权协议交集为 0：
+全部 19 条 opcode 均核对自 `server-source/src/main/resources/p12_s2c_catalog.tsv` 与 `opcodes.csv`，与既有 `FramePrivacy.sensitive` 11 条鉴权协议交集为 0：
 
 | # | 分类 | Opcode (Dec) | Opcode (Hex) | 系统与消息名 | 主要敏感字段 |
 |---|------|--------------|--------------|--------------|--------------|
@@ -364,19 +378,20 @@ if (org.jfzr.expansion.l020.L020FramePrivacyGuard.isSensitive(op)) return true;
 | 3 | 社交/好友 | 21816 | `0x5538` | `FriendSystem::BestFriendList` | `OidAccount`, `AccountId`, `Memo` |
 | 4 | 社交/好友 | 28430 | `0x6F0E` | `FriendSystem::ChangeFriendApplyInfo` | `OidFriend_Apply`, `Value1` |
 | 5 | 社交/好友 | 40550 | `0x9E66` | `FriendSystem::InitFriend` | `CharacterName`, `ChannelId`, `ChannelName` |
-| 6 | 社交/好友 | 65135 | `0xFE6F` | `FriendSystem::UpdateBestFriendOnLine` | `TargetAccountId`, `IsOnLine` |
-| 7 | 公会 | 10534 | `0x2926` | `GuildSystem::MemberInfoChanged` | `GuildId`, `PlayerId`, `ChangeValue` |
-| 8 | 公会 | 15365 | `0x3C05` | `GuildSystem::MyGuildInfoChanged` | `StrValue`, `ChangeName` |
-| 9 | 公会 | 15682 | `0x3D42` | `GuildSystem::GuildMasterChanged` | `GuildId`, `CurrentMasterId`, `NewMasterId` |
-| 10 | 公会 | 48785 | `0xBE91` | `GuildSystem::NoticeGuildContribution` | `PlayerId`, `DeltaPoint` |
-| 11 | 公会 | 58171 | `0xE33B` | `GuildSystem::GuildNoticeChanged` | `guildId`, `playerId`, `title`, `content` |
-| 12 | 待办 | 3672 | `0x0E58` | `DailyTodoSystem::ActiveDailyTodoChanged` | `PlayerId`, `ChangeConditions` |
-| 13 | 待办 | 21892 | `0x5584` | `DailyTodoSystem::DailyTodoComplete` | `CompleteIds`, `CompletedTime` |
-| 14 | 待办 | 36658 | `0x8F32` | `DailyTodoSystem::AcceptedDailyTodo` | `AcceptedConditions` |
-| 15 | 成就 | 16947 | `0x4233` | `(Root)::PartialListPlayersDailyTodoAchievement` | `AccountId`, `PlayerId`, `DailyTodoAchievement` |
-| 16 | 成就/称号 | 58618 | `0xE4FA` | `TitleSystem::ChangeTitleSubGroupStepReward` | `SubGroupId`, `NewStep` |
-| 17 | 图鉴 | 40885 | `0x9FB5` | `CollectionSystem::SyncItemCollectionInfo` | `ItemCollectionList` |
-| 18 | 图鉴 | 43500 | `0xA9EC` | `CollectionSystem::SummonNpcCollectCountsChanged` | `NpcId`, `Count` |
+| 6 | 社交/师徒 | 60394 | `0xEBEA` | `FriendSystem::MentoringInfoChange` | `Type`, `Value` |
+| 7 | 社交/好友 | 65135 | `0xFE6F` | `FriendSystem::UpdateBestFriendOnLine` | `TargetAccountId`, `IsOnLine` |
+| 8 | 公会 | 10534 | `0x2926` | `GuildSystem::MemberInfoChanged` | `GuildId`, `PlayerId`, `ChangeValue` |
+| 9 | 公会 | 15365 | `0x3C05` | `GuildSystem::MyGuildInfoChanged` | `StrValue`, `ChangeName` |
+| 10 | 公会 | 15682 | `0x3D42` | `GuildSystem::GuildMasterChanged` | `GuildId`, `CurrentMasterId`, `NewMasterId` |
+| 11 | 公会 | 48785 | `0xBE91` | `GuildSystem::NoticeGuildContribution` | `PlayerId`, `DeltaPoint` |
+| 12 | 公会 | 58171 | `0xE33B` | `GuildSystem::GuildNoticeChanged` | `guildId`, `playerId`, `title`, `content` |
+| 13 | 待办 | 3672 | `0x0E58` | `DailyTodoSystem::ActiveDailyTodoChanged` | `PlayerId`, `ChangeConditions` |
+| 14 | 待办 | 21892 | `0x5584` | `DailyTodoSystem::DailyTodoComplete` | `CompleteIds`, `CompletedTime` |
+| 15 | 待办 | 36658 | `0x8F32` | `DailyTodoSystem::AcceptedDailyTodo` | `AcceptedConditions` |
+| 16 | 成就 | 16947 | `0x4233` | `(Root)::PartialListPlayersDailyTodoAchievement` | `AccountId`, `PlayerId`, `DailyTodoAchievement` |
+| 17 | 成就/称号 | 58618 | `0xE4FA` | `TitleSystem::ChangeTitleSubGroupStepReward` | `SubGroupId`, `NewStep` |
+| 18 | 图鉴 | 40885 | `0x9FB5` | `CollectionSystem::SyncItemCollectionInfo` | `ItemCollectionList` |
+| 19 | 图鉴 | 43500 | `0xA9EC` | `CollectionSystem::SummonNpcCollectCountsChanged` | `NpcId`, `Count` |
 
 ## 5. 回滚方案
 

@@ -13,6 +13,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l020.L020SocialRelationQueries.IdentityRow;
 import org.slf4j.Logger;
@@ -110,7 +111,7 @@ public final class L020ZeroTrustSocialPolicy {
 
   public boolean isCharacterInvisible(int characterId) {
     if (characterId <= 0) {
-      return false;
+      return true;
     }
     if (invisibleCharacters.contains(characterId)) {
       return true;
@@ -118,7 +119,7 @@ public final class L020ZeroTrustSocialPolicy {
     try (Connection conn = db.open()) {
       Optional<IdentityRow> actor = L020SocialRelationQueries.findCharacterById(conn, characterId);
       if (actor.isEmpty()) {
-        return false;
+        return true;
       }
       if (invisibleAccounts.contains(actor.get().accountId())) {
         return true;
@@ -133,12 +134,15 @@ public final class L020ZeroTrustSocialPolicy {
 
   public boolean isAccountInvisible(long accountId) {
     if (accountId <= 0L) {
-      return false;
+      return true;
     }
     if (invisibleAccounts.contains(accountId)) {
       return true;
     }
     try (Connection conn = db.open()) {
+      if (!L020SocialRelationQueries.accountExists(conn, accountId)) {
+        return true;
+      }
       return L020SocialRelationQueries.isAccountInvisibleInDb(conn, accountId);
     } catch (SQLException failure) {
       log.warn("[l020] stealth check failed acct={}: {}", accountId, failure.getMessage());
@@ -216,9 +220,62 @@ public final class L020ZeroTrustSocialPolicy {
     }
   }
 
-  public Decision authorizeNotBlockedByCharId(long actorCharacterId, long targetCharacterId) {
-    if (actorCharacterId <= 0L || targetCharacterId <= 0L) {
+  public Decision authorizeBestFriendAccountNotBlocked(String actorLogin, long targetAccountId) {
+    if (actorLogin == null || actorLogin.isBlank() || targetAccountId <= 0L) {
+      return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+    }
+    try (Connection conn = db.open()) {
+      long actorAccountId = L020SocialRelationQueries.findAccountIdByLogin(conn, actorLogin);
+      if (actorAccountId <= 0L || !L020SocialRelationQueries.accountExists(conn, targetAccountId)) {
+        return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+      }
+      if (L020SocialRelationQueries.isMutuallyBlockedAccount(conn, actorAccountId, targetAccountId)) {
+        return recordDecision(Decision.BLOCKED_BLACKLIST);
+      }
       return Decision.ALLOW;
+    } catch (SQLException failure) {
+      log.warn("[l020] best-friend block check failed targetAcct={}: {}", targetAccountId, failure.getMessage());
+      return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+    }
+  }
+
+  public Decision authorizeFriendDeletePush(String actorCharacterName, int targetCharacterId) {
+    return authorizeFriendDeletePush(actorCharacterName, targetCharacterId, null);
+  }
+
+  public Decision authorizeFriendDeletePush(
+      String actorCharacterName, int targetCharacterId, BooleanSupplier preCommitFriendSnapshot) {
+    if (actorCharacterName == null || actorCharacterName.isBlank() || targetCharacterId <= 0) {
+      return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+    }
+    try (Connection conn = db.open()) {
+      Optional<IdentityRow> actor =
+          L020SocialRelationQueries.findCharacterByName(conn, actorCharacterName);
+      Optional<IdentityRow> target =
+          L020SocialRelationQueries.findCharacterById(conn, targetCharacterId);
+      if (actor.isEmpty() || target.isEmpty()) {
+        return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+      }
+      if (L020SocialRelationQueries.isMutuallyBlockedAccount(
+          conn, actor.get().accountId(), target.get().accountId())) {
+        return recordDecision(Decision.BLOCKED_BLACKLIST);
+      }
+      if (preCommitFriendSnapshot != null && !preCommitFriendSnapshot.getAsBoolean()) {
+        return recordDecision(Decision.BLOCKED_NON_MUTUAL_FRIEND);
+      }
+      return Decision.ALLOW;
+    } catch (SQLException failure) {
+      log.warn("[l020] friend delete push auth failed target={}: {}", targetCharacterId, failure.getMessage());
+      return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+    }
+  }
+
+  public Decision authorizeNotBlockedByCharId(long actorCharacterId, long targetCharacterId) {
+    if (actorCharacterId <= 0L
+        || targetCharacterId <= 0L
+        || actorCharacterId > Integer.MAX_VALUE
+        || targetCharacterId > Integer.MAX_VALUE) {
+      return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
     }
     try (Connection conn = db.open()) {
       Optional<IdentityRow> actor =
@@ -226,7 +283,7 @@ public final class L020ZeroTrustSocialPolicy {
       Optional<IdentityRow> target =
           L020SocialRelationQueries.findCharacterById(conn, (int) targetCharacterId);
       if (actor.isEmpty() || target.isEmpty()) {
-        return Decision.ALLOW;
+        return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
       }
       if (L020SocialRelationQueries.isMutuallyBlockedAccount(
           conn, actor.get().accountId(), target.get().accountId())) {
@@ -237,6 +294,36 @@ public final class L020ZeroTrustSocialPolicy {
       log.warn("[l020] mentor block check failed target={}: {}", targetCharacterId, failure.getMessage());
       return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
     }
+  }
+
+  long findAccountIdForCharacter(int characterId) {
+    if (characterId <= 0) {
+      return -1L;
+    }
+    try (Connection conn = db.open()) {
+      return L020SocialRelationQueries.findCharacterById(conn, characterId)
+          .map(IdentityRow::accountId)
+          .orElse(-1L);
+    } catch (SQLException failure) {
+      log.warn("[l020] character account lookup failed char={}: {}", characterId, failure.getMessage());
+      return -1L;
+    }
+  }
+
+  long findAccountIdByLogin(String login) {
+    if (login == null || login.isBlank()) {
+      return -1L;
+    }
+    try (Connection conn = db.open()) {
+      return L020SocialRelationQueries.findAccountIdByLogin(conn, login);
+    } catch (SQLException failure) {
+      log.warn("[l020] account lookup failed login={}: {}", login, failure.getMessage());
+      return -1L;
+    }
+  }
+
+  Decision recordInvalidIdentity() {
+    return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
   }
 
   private Decision evaluateCharacterPair(
