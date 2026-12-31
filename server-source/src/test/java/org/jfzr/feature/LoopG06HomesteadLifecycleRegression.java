@@ -854,6 +854,140 @@ public final class LoopG06HomesteadLifecycleRegression {
     }
   }
 
+  private static void testSerialAllocationAndStackIsolation(Path dir) throws Exception {
+    Path subDir = Files.createDirectories(dir.resolve("serial-stack-cases"));
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    int matTab = InventoryTabIndex.of("MATERIAL_TAB");
+
+    // 1. C-2: InventorySerialAllocator.nextLowSerial avoids collision with in-flight escrow tables
+    try (Database db =
+        new Database(subDir.resolve("serial-c2.db").toString(), SoloBalance.from(props))) {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+                + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+                + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,"
+                + "item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',"
+                + "durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
+                + "equipped INTEGER DEFAULT 0,enhance_level INTEGER DEFAULT 0,"
+                + "option_choice TEXT,expire_time TEXT,tab INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE mail_attachments(item_uid INTEGER NOT NULL,state TEXT DEFAULT 'HELD')");
+        st.execute("CREATE TABLE auction_listings(item_uid INTEGER NOT NULL,status TEXT DEFAULT 'ACTIVE')");
+        st.execute("CREATE TABLE trade_escrow_items(item_uid INTEGER NOT NULL,state TEXT DEFAULT 'HELD')");
+        st.execute("INSERT INTO mail_attachments(item_uid,state) VALUES(500,'HELD')");
+
+        HomesteadInventoryBridge.grantItem(conn, 1, "Mat_C2_Mail", "MATERIAL_TAB", "LOW", 1);
+        long mailSerial =
+            scalar(db, "SELECT item_serial FROM character_inventory WHERE character_id=1 AND item_id='Mat_C2_Mail'");
+        check(mailSerial > 500L, "C-2: item_serial exceeds mail_attachments in-flight serial 500");
+
+        st.execute("INSERT INTO auction_listings(item_uid,status) VALUES(750,'ACTIVE')");
+        st.execute("INSERT INTO trade_escrow_items(item_uid,state) VALUES(900,'HELD')");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Mat_C2_Escrow", "MATERIAL_TAB", "LOW", 1);
+        long escrowSerial =
+            scalar(db, "SELECT item_serial FROM character_inventory WHERE character_id=1 AND item_id='Mat_C2_Escrow'");
+        check(escrowSerial > 900L, "C-2: item_serial exceeds auction_listings & trade_escrow_items high UID");
+
+        // 2. C-3: Expired & timed stacks are never merged into by permanent grants
+        st.execute(
+            "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,grade,stack_count,equipped,enhance_level,option_choice,expire_time,tab) "
+                + "VALUES(1," + SlotKey.of(5) + ",5,910,0,'Mat_Herb','LOW',4,0,0,NULL,'2020-01-01 00:00:00'," + matTab + ")");
+        st.execute(
+            "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,grade,stack_count,equipped,enhance_level,option_choice,expire_time,tab) "
+                + "VALUES(1," + SlotKey.of(6) + ",6,911,0,'Mat_Herb','LOW',3,0,0,NULL,'2099-01-01 00:00:00'," + matTab + ")");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Mat_Herb", "MATERIAL_TAB", "LOW", 2);
+        check(
+            scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=5", matTab)
+                == 4,
+            "C-3: expired slot 5 stack_count untouched");
+        check(
+            scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=6", matTab)
+                == 3,
+            "C-3: future timed slot 6 stack_count untouched");
+        check(
+            scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Mat_Herb' AND trim(coalesce(expire_time,''))=''")
+                == 1
+                && scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Mat_Herb' AND trim(coalesce(expire_time,''))=''")
+                    == 2,
+            "C-3: permanent grant lands in new slot with empty expire_time");
+
+        // 3. Different grade / enhance_level / option_choice never merge; matching permanent merges
+        st.execute(
+            "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,grade,stack_count,equipped,enhance_level,option_choice,expire_time,tab) "
+                + "VALUES"
+                + "(1," + SlotKey.of(10) + ",10,920,0,'Mat_Attr','RARE',3,0,0,NULL,NULL," + matTab + "),"
+                + "(1," + SlotKey.of(11) + ",11,921,0,'Mat_Attr','LOW',3,0,5,NULL,NULL," + matTab + "),"
+                + "(1," + SlotKey.of(12) + ",12,922,0,'Mat_Attr','LOW',3,0,0,'ATK+10',NULL," + matTab + ")");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Mat_Attr", "MATERIAL_TAB", "LOW", 2);
+        check(
+            scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=10", matTab)
+                == 3,
+            "different grade row untouched");
+        check(
+            scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=11", matTab)
+                == 3,
+            "non-zero enhance_level row untouched");
+        check(
+            scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=12", matTab)
+                == 3,
+            "non-empty option_choice row untouched");
+        check(
+            scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Mat_Attr'")
+                == 4,
+            "new permanent default-attribute row allocated in separate slot");
+        // Second identical grant merges into the permanent matching-attribute stack (no fragmentation)
+        HomesteadInventoryBridge.grantItem(conn, 1, "Mat_Attr", "MATERIAL_TAB", "LOW", 4);
+        check(
+            scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Mat_Attr'")
+                == 4
+                && scalar(
+                        db,
+                        "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Mat_Attr' "
+                            + "AND upper(grade)='LOW' AND coalesce(enhance_level,0)=0 AND trim(coalesce(option_choice,''))=''")
+                    == 6,
+            "identical permanent grant merges into existing matching-attribute stack");
+      }
+    }
+
+    // 4. grantMinimal filters expire_time, grade, enhance_level, option_choice when present
+    try (Database minDb =
+        new Database(subDir.resolve("minimal-filter.db").toString(), SoloBalance.from(props))) {
+      try (Connection conn = minDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory("
+                + "character_id INTEGER,item_id TEXT,stack_count INTEGER,equipped INTEGER DEFAULT 0,"
+                + "grade TEXT,enhance_level INTEGER DEFAULT 0,option_choice TEXT,expire_time TEXT)");
+        st.execute(
+            "INSERT INTO character_inventory VALUES"
+                + "(1,'Min_Mat',3,0,'LOW',0,NULL,'2020-01-01 00:00:00'),"
+                + "(1,'Min_Mat',3,0,'RARE',0,NULL,NULL),"
+                + "(1,'Min_Mat',3,0,'LOW',2,NULL,NULL),"
+                + "(1,'Min_Mat',3,0,'LOW',0,'CRIT+5',NULL)");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Min_Mat", "MATERIAL_TAB", "LOW", 2);
+        HomesteadInventoryBridge.grantItem(conn, 1, "Min_Mat", "MATERIAL_TAB", "LOW", 5);
+        check(
+            scalar(minDb, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Min_Mat'")
+                == 5,
+            "grantMinimal isolates expired/mismatched rows and merges second identical permanent grant");
+        check(
+            scalar(
+                    minDb,
+                    "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Min_Mat' "
+                        + "AND grade='LOW' AND enhance_level=0 AND trim(coalesce(option_choice,''))='' "
+                        + "AND trim(coalesce(expire_time,''))=''")
+                == 7,
+            "grantMinimal merged permanent LOW stack totals 7");
+      }
+    }
+  }
+
   private static void deleteTree(Path root) throws Exception {
     try (var walk = Files.walk(root)) {
       walk.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
@@ -872,6 +1006,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       testInventoryFullRollback(dir, db);
       testFishingHardening(dir, db);
       testBridgeCapacityTabAndMultiStack(dir);
+      testSerialAllocationAndStackIsolation(dir);
       testSlotUnlockAccelerationAndMultiSlot(dir, db);
       testOnlinePlantRouterLifecycle(dir, db);
     }

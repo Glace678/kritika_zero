@@ -29,7 +29,8 @@ final class HomesteadInventoryBridge {
   private static final String DEFAULT_MAIL_CONTENT = "背包空间不足，奖励已通过系统邮件发送，请及时查收。";
   private static final String SINGLE_SOURCE_SAVEPOINT = "p9_single_source_give";
 
-  private record ItemMeta(long rowId, int maxStack, double durability, String inventoryTab) {}
+  private record ItemMeta(
+      long rowId, int maxStack, double durability, String inventoryTab, String grade) {}
 
   private record RewardMailMeta(
       long rowId, int tab, String scope, int maxStack, String grade, double durability) {}
@@ -236,13 +237,16 @@ final class HomesteadInventoryBridge {
           "character_inventory missing required columns: character_id, item_id");
     }
     ItemMeta meta = resolveItemMeta(connection, itemId);
+    String effectiveGrade = resolveGrantGrade(meta.grade(), grade);
     int tab = resolveTabForCode(connection, meta.inventoryTab(), tabCode);
     int capacity = resolveCapacity(connection, owner, tab);
     if (!cols.contains("slot_index") || !cols.contains("tab")) {
-      grantMinimal(connection, cols, owner, itemId, tabCode, count, capacity, meta.maxStack());
+      grantMinimal(
+          connection, cols, owner, itemId, tabCode, effectiveGrade, count, capacity, meta.maxStack());
       return;
     }
-    grantSlotted(connection, cols, owner, itemId, tab, tabCode, grade, count, capacity, meta);
+    grantSlotted(
+        connection, cols, owner, itemId, tab, tabCode, effectiveGrade, count, capacity, meta);
   }
 
   static boolean consumeItemById(Connection connection, long owner, String itemId, int count)
@@ -460,17 +464,25 @@ final class HomesteadInventoryBridge {
       long owner,
       String itemId,
       String tabCode,
+      String grade,
       int count,
       int capacity,
       int maxStack)
       throws SQLException {
     int limit = Math.max(1, maxStack);
+    String normalizedGrade = normalizeGrantGrade(grade);
     String equipClause = cols.contains("equipped") ? " AND equipped=0" : "";
-    String findSql =
-        "SELECT rowid,stack_count FROM character_inventory WHERE character_id=? AND item_id=?"
-            + equipClause
-            + " AND stack_count<? ORDER BY rowid";
-    List<StackRow> stackable = queryStackRows(connection, findSql, owner, itemId, limit);
+    StringBuilder findSql =
+        new StringBuilder(
+            "SELECT rowid,stack_count FROM character_inventory WHERE character_id=? AND item_id=?"
+                + equipClause);
+    List<Object> params = new ArrayList<>(4);
+    params.add(owner);
+    params.add(itemId);
+    appendMergeFilter(cols, normalizedGrade, findSql, params);
+    findSql.append(" AND stack_count<? ORDER BY rowid");
+    params.add(limit);
+    List<StackRow> stackable = queryStackRows(connection, findSql.toString(), params.toArray());
     int neededRows = requiredNewSlots(stackable, count, limit);
     if (neededRows > 0) {
       long used =
@@ -483,13 +495,9 @@ final class HomesteadInventoryBridge {
       }
     }
     int remaining = topUpRows(connection, stackable, count, limit);
-    String insertSql =
-        cols.contains("equipped")
-            ? "INSERT INTO character_inventory(character_id,item_id,stack_count,equipped) VALUES(?,?,?,0)"
-            : "INSERT INTO character_inventory(character_id,item_id,stack_count) VALUES(?,?,?)";
     while (remaining > 0) {
       int put = Math.min(remaining, limit);
-      Phase9Endgame.require(Phase9Endgame.exec(connection, insertSql, owner, itemId, put) == 1);
+      insertMinimalRow(connection, cols, owner, itemId, normalizedGrade, put);
       remaining -= put;
     }
   }
@@ -507,13 +515,23 @@ final class HomesteadInventoryBridge {
       ItemMeta meta)
       throws SQLException {
     int limit = Math.max(1, meta.maxStack());
-    String equipClause = cols.contains("equipped") ? " AND equipped=0" : "";
-    String findSql =
-        "SELECT rowid,stack_count FROM character_inventory WHERE character_id=? AND item_id=? AND tab=?"
-            + equipClause
-            + " AND slot_index>=0 AND slot_index<? AND stack_count<? ORDER BY slot_index,rowid";
-    List<StackRow> stackable =
-        queryStackRows(connection, findSql, owner, itemId, tab, capacity, limit);
+    String normalizedGrade = normalizeGrantGrade(grade);
+    StringBuilder findSql =
+        new StringBuilder(
+            "SELECT rowid,stack_count FROM character_inventory "
+                + "WHERE character_id=? AND item_id=? AND tab=?");
+    List<Object> params = new ArrayList<>(6);
+    params.add(owner);
+    params.add(itemId);
+    params.add(tab);
+    if (cols.contains("equipped")) {
+      findSql.append(" AND equipped=0");
+    }
+    appendMergeFilter(cols, normalizedGrade, findSql, params);
+    findSql.append(" AND slot_index>=0 AND slot_index<? AND stack_count<? ORDER BY slot_index,rowid");
+    params.add(capacity);
+    params.add(limit);
+    List<StackRow> stackable = queryStackRows(connection, findSql.toString(), params.toArray());
     int neededSlots = requiredNewSlots(stackable, count, limit);
     List<Integer> freeSlots =
         neededSlots == 0
@@ -528,10 +546,64 @@ final class HomesteadInventoryBridge {
         break;
       }
       int put = Math.min(remaining, limit);
-      insertSlottedRow(connection, cols, owner, itemId, tab, slot, grade, put, meta);
+      insertSlottedRow(connection, cols, owner, itemId, tab, slot, normalizedGrade, put, meta);
       remaining -= put;
     }
     Phase9Endgame.require(remaining == 0);
+  }
+
+  private static String resolveGrantGrade(String itemGrade, String fallbackGrade) {
+    if (itemGrade != null && !itemGrade.isBlank()) {
+      return itemGrade.trim();
+    }
+    return normalizeGrantGrade(fallbackGrade);
+  }
+
+  private static String normalizeGrantGrade(String grade) {
+    return grade == null || grade.isBlank() ? "HIGH" : grade.trim();
+  }
+
+  private static void appendMergeFilter(
+      Set<String> cols, String normalizedGrade, StringBuilder sql, List<Object> params) {
+    if (cols.contains("expire_time")) {
+      sql.append(" AND trim(coalesce(expire_time,''))=''");
+    }
+    if (cols.contains("grade")) {
+      sql.append(" AND upper(trim(coalesce(grade,'')))=upper(?)");
+      params.add(normalizedGrade);
+    }
+    if (cols.contains("enhance_level")) {
+      sql.append(" AND coalesce(enhance_level,0)=0");
+    }
+    if (cols.contains("option_choice")) {
+      sql.append(" AND trim(coalesce(option_choice,''))=''");
+    }
+  }
+
+  private static void insertMinimalRow(
+      Connection connection,
+      Set<String> cols,
+      long owner,
+      String itemId,
+      String normalizedGrade,
+      int count)
+      throws SQLException {
+    List<String> names = new ArrayList<>();
+    List<Object> values = new ArrayList<>();
+    addColumn(names, values, "character_id", owner);
+    addColumn(names, values, "item_id", itemId);
+    addColumn(names, values, "stack_count", count);
+    addOptional(cols, names, values, "equipped", 0);
+    addOptional(cols, names, values, "grade", normalizedGrade);
+    addOptional(cols, names, values, "enhance_level", 0);
+    String placeholders = String.join(",", java.util.Collections.nCopies(names.size(), "?"));
+    String sql =
+        "INSERT INTO character_inventory("
+            + String.join(",", names)
+            + ") VALUES("
+            + placeholders
+            + ")";
+    Phase9Endgame.require(Phase9Endgame.exec(connection, sql, values.toArray()) == 1);
   }
 
   private static int requiredNewSlots(List<StackRow> rows, int count, int maxStack) {
@@ -627,13 +699,14 @@ final class HomesteadInventoryBridge {
     addOptional(cols, names, values, "slot_key", SlotKey.of(slot));
     addColumn(names, values, "slot_index", slot);
     if (cols.contains("item_serial")) {
-      long serial = InventorySerialAllocator.nextLowSerial(connection);
+      long serial = allocateSerial(connection, cols);
       addColumn(names, values, "item_serial", serial);
     }
     addOptional(cols, names, values, "item_serial_hi", 0);
     addColumn(names, values, "item_id", itemId);
     addOptional(cols, names, values, "item_row_id", meta.rowId());
-    addOptional(cols, names, values, "grade", grade == null || grade.isBlank() ? "HIGH" : grade);
+    addOptional(cols, names, values, "grade", normalizeGrantGrade(grade));
+    addOptional(cols, names, values, "enhance_level", 0);
     addOptional(cols, names, values, "durability", meta.durability());
     addColumn(names, values, "stack_count", count);
     addOptional(cols, names, values, "equipped", 0);
@@ -646,6 +719,14 @@ final class HomesteadInventoryBridge {
             + placeholders
             + ")";
     Phase9Endgame.require(Phase9Endgame.exec(connection, sql, values.toArray()) == 1);
+  }
+
+  private static long allocateSerial(Connection connection, Set<String> cols) throws SQLException {
+    if (cols.contains("item_serial_hi")) {
+      return InventorySerialAllocator.nextLowSerial(connection);
+    }
+    return Phase9Endgame.one(
+        connection, "SELECT coalesce(max(item_serial),0)+1 FROM character_inventory");
   }
 
   private static void addColumn(List<String> names, List<Object> values, String col, Object val) {
@@ -801,32 +882,50 @@ final class HomesteadInventoryBridge {
   private static ItemMeta resolveItemMeta(Connection connection, String itemId)
       throws SQLException {
     if (!hasTable(connection, "ItemInfo")) {
-      return new ItemMeta(0L, DEFAULT_MAX_STACK, 100.0, null);
+      return new ItemMeta(0L, DEFAULT_MAX_STACK, 100.0, null, null);
     }
     Set<String> cols = tableColumns(connection, "ItemInfo");
     if (!cols.contains("id")) {
-      return new ItemMeta(0L, DEFAULT_MAX_STACK, 100.0, null);
+      return new ItemMeta(0L, DEFAULT_MAX_STACK, 100.0, null, null);
     }
     String rowIdExpr = cols.contains("row_id") ? "coalesce(row_id,0)" : "0";
     String stackExpr = cols.contains("maxstackcount") ? "coalesce(MaxStackCount,9999)" : "9999";
     String durExpr =
         cols.contains("equipinfo_maxdurability") ? "coalesce(EquipInfo_MaxDurability,100)" : "100";
     String tabExpr = cols.contains("inventorytab") ? "InventoryTab" : "NULL";
+    String gradeExpr = cols.contains("grade") ? "Grade" : "NULL";
     String orderClause = cols.contains("row_id") ? " ORDER BY row_id" : "";
     String sql =
-        "SELECT " + rowIdExpr + "," + stackExpr + "," + durExpr + "," + tabExpr
-            + " FROM ItemInfo WHERE Id=?" + orderClause + " LIMIT 1";
+        "SELECT "
+            + rowIdExpr
+            + ","
+            + stackExpr
+            + ","
+            + durExpr
+            + ","
+            + tabExpr
+            + ","
+            + gradeExpr
+            + " FROM ItemInfo WHERE Id=?"
+            + orderClause
+            + " LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setString(1, itemId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
-          return new ItemMeta(0L, DEFAULT_MAX_STACK, 100.0, null);
+          return new ItemMeta(0L, DEFAULT_MAX_STACK, 100.0, null, null);
         }
         int stack = rs.getInt(2);
         String invTab = rs.getString(4);
         String cleanTab = invTab == null || invTab.isBlank() ? null : invTab.trim();
+        String itemGrade = rs.getString(5);
+        String cleanGrade = itemGrade == null || itemGrade.isBlank() ? null : itemGrade.trim();
         return new ItemMeta(
-            rs.getLong(1), stack > 0 ? stack : DEFAULT_MAX_STACK, rs.getDouble(3), cleanTab);
+            rs.getLong(1),
+            stack > 0 ? stack : DEFAULT_MAX_STACK,
+            rs.getDouble(3),
+            cleanTab,
+            cleanGrade);
       }
     }
   }
