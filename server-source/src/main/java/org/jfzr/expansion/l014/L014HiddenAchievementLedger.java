@@ -1,7 +1,7 @@
 // 【模块职责】管理 L014 隐藏成就与称号子组阶梯的 SQLite 唯一约束幂等账本、背包发奖与称号落库。
-// 【上游入口与下游输出】由 L014HiddenAchievementEvaluator 在 WriteTxn.withFiveSecondWait 内原子调用；发奖写入 RewardInventory 与 character_quest_title。
-// 【线程模型与不变量】所有写入依赖 PRIMARY KEY + INSERT OR IGNORE 抢占唯一发奖凭证；背包满抛出 RewardInventory.Full 时完整回滚不占位。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更表结构或事务顺序后必须运行 L014HiddenAchievementConcurrencyTest 验证 16 线程并发与满包回滚。
+// 【上游入口与下游输出】由 L014HiddenAchievementEvaluator 在 WriteTxn.withFiveSecondWait 内原子调用；发奖写入 RewardInventory、character_quest_title 与 character_quest_title_meta。
+// 【线程模型与不变量】固定 256 分段条带锁串行化同角色写事务，依赖 PRIMARY KEY 幂等凭证与严格 GM 审计唯一性；缺称号定义/非标准 PeriodOption/满包完整回滚。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更表结构或事务顺序后必须运行 L014HiddenAchievementConcurrencyTest 与 L014HiddenAchievementAndSubGroupTest。
 
 package org.jfzr.expansion.l014;
 
@@ -15,13 +15,19 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventorySerialAllocator;
+import org.jfzr.data.dao.QuestAuxiliaryDao;
+import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.feature.TitleSelection;
 import org.jfzr.feature.WriteTxn;
 
 public final class L014HiddenAchievementLedger {
   private static final String SOURCE_PREFIX = "L014:";
+  public static final int LOCK_STRIPE_COUNT = 256;
+  private static final ReentrantLock[] CHARACTER_LOCK_STRIPES = createLockStripes();
   private static final WeakHashMap<Database, SchemaGate> SCHEMA_GATES = new WeakHashMap<>();
 
   public record GmGrantAudit(String auditId, String gmOperator, String reason) {
@@ -74,6 +80,18 @@ public final class L014HiddenAchievementLedger {
 
   private L014HiddenAchievementLedger() {}
 
+  private static ReentrantLock[] createLockStripes() {
+    ReentrantLock[] stripes = new ReentrantLock[LOCK_STRIPE_COUNT];
+    for (int i = 0; i < LOCK_STRIPE_COUNT; i++) {
+      stripes[i] = new ReentrantLock();
+    }
+    return stripes;
+  }
+
+  public static ReentrantLock lockForCharacter(long characterId) {
+    return CHARACTER_LOCK_STRIPES[Long.hashCode(characterId) & (LOCK_STRIPE_COUNT - 1)];
+  }
+
   public static void ensureSchemaOnce(Database db) throws SQLException {
     if (db == null) {
       throw new IllegalArgumentException("Database must not be null");
@@ -120,6 +138,7 @@ public final class L014HiddenAchievementLedger {
           """);
     }
     InventorySerialAllocator.ensureSchema(conn);
+    QuestAuxiliaryDao.ensureExtSchema(conn);
   }
 
   public static ClaimCommitResult claimRulesAtomically(
@@ -134,6 +153,23 @@ public final class L014HiddenAchievementLedger {
       return ClaimCommitResult.noOp();
     }
     ensureSchemaOnce(db);
+    ReentrantLock characterLock = lockForCharacter(characterId);
+    characterLock.lock();
+    try {
+      return claimRulesInWriteTxn(db, catalog, characterId, matchedRules, nowEpochSec, gmAudit);
+    } finally {
+      characterLock.unlock();
+    }
+  }
+
+  private static ClaimCommitResult claimRulesInWriteTxn(
+      Database db,
+      L014HiddenAchievementCatalog catalog,
+      long characterId,
+      List<L014HiddenAchievementCatalog.HiddenAchievementRule> matchedRules,
+      long nowEpochSec,
+      GmGrantAudit gmAudit)
+      throws Exception {
     try (Connection conn = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       List<String> grantedTitles = new ArrayList<>();
@@ -149,7 +185,7 @@ public final class L014HiddenAchievementLedger {
         if (gmAudit != null && gmAudit.isValid()) {
           recordGmAudit(conn, characterId, rule.titleId(), gmAudit, nowEpochSec);
         }
-        if (grantTitleIfAbsent(conn, characterId, rule.titleId(), SOURCE_PREFIX + rule.achievementId())) {
+        if (grantTitleIfAbsent(conn, characterId, rule.titleId(), SOURCE_PREFIX + rule.achievementId(), nowEpochSec)) {
           grantedTitles.add(rule.titleId());
         }
         giveRewardIfPresent(conn, characterId, rule.directReward());
@@ -204,17 +240,50 @@ public final class L014HiddenAchievementLedger {
   }
 
   private static boolean grantTitleIfAbsent(
-      Connection conn, long characterId, String titleId, String sourceQuest) throws SQLException {
+      Connection conn, long characterId, String titleId, String sourceQuest, long nowEpochSec)
+      throws SQLException {
     if (titleId == null || titleId.isBlank()) {
       return false;
     }
+    QuestRulesDao.Value def = loadTitleDefinition(conn, titleId);
+    long expiresAt = L014TitleMetaGuard.parsePeriodExpiry(def.child("PeriodOption"), nowEpochSec);
+    if (expiresAt < 0L) {
+      throw new IllegalStateException("Unrecognized PeriodOption for title: " + titleId);
+    }
     String sql =
         "INSERT OR IGNORE INTO character_quest_title(character_id,title_id,source_quest) VALUES(?,?,?)";
+    boolean inserted;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setString(2, titleId);
       ps.setString(3, sourceQuest);
-      return ps.executeUpdate() == 1;
+      inserted = ps.executeUpdate() == 1;
+    }
+    List<String> events = def.child("EventOptionList").strings();
+    L014TitleMetaGuard.upsertTitleMeta(conn, characterId, titleId, events, expiresAt);
+    return inserted;
+  }
+
+  private static QuestRulesDao.Value loadTitleDefinition(Connection conn, String titleId)
+      throws SQLException {
+    String sql = "SELECT definition_xml FROM quest_title_definition WHERE title_id=?";
+    String definitionXml;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, titleId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalStateException("Missing quest_title_definition for title: " + titleId);
+        }
+        definitionXml = rs.getString(1);
+      }
+    }
+    if (definitionXml == null || definitionXml.isBlank()) {
+      throw new IllegalStateException("Empty quest_title_definition for title: " + titleId);
+    }
+    try {
+      return QuestRulesDao.parse(definitionXml);
+    } catch (Exception failure) {
+      throw new IllegalStateException("Invalid quest_title_definition for title: " + titleId, failure);
     }
   }
 
@@ -231,7 +300,9 @@ public final class L014HiddenAchievementLedger {
       ps.setString(4, audit.gmOperator());
       ps.setString(5, audit.reason());
       ps.setLong(6, grantedAt);
-      ps.executeUpdate();
+      if (ps.executeUpdate() != 1) {
+        throw new IllegalStateException("Duplicate GM audit_id: " + audit.auditId());
+      }
     }
   }
 
@@ -256,7 +327,7 @@ public final class L014HiddenAchievementLedger {
     if (sgRule == null || sgRule.steps().isEmpty()) {
       return;
     }
-    int ownedCount = countOwnedMemberTitles(conn, characterId, sgRule.memberTitleIds());
+    int ownedCount = countOwnedMemberTitles(conn, characterId, sgRule.memberTitleIds(), nowEpochSec);
     int completionThreshold = sgRule.completionThreshold();
     int maxStep = highestStepNumber(sgRule.steps());
 
@@ -287,23 +358,40 @@ public final class L014HiddenAchievementLedger {
   }
 
   private static int countOwnedMemberTitles(
-      Connection conn, long characterId, List<String> memberTitleIds) throws SQLException {
+      Connection conn, long characterId, List<String> memberTitleIds, long nowEpochSec)
+      throws SQLException {
     if (memberTitleIds.isEmpty()) {
       return 0;
     }
     Set<String> memberSet = new HashSet<>(memberTitleIds);
     int owned = 0;
-    String sql = "SELECT title_id FROM character_quest_title WHERE character_id=?";
+    String sql =
+        "SELECT t.title_id, d.definition_xml, m.expires_at "
+            + "FROM character_quest_title t "
+            + "JOIN quest_title_definition d ON d.title_id = t.title_id "
+            + "LEFT JOIN character_quest_title_meta m "
+            + "  ON m.character_id = t.character_id AND m.title_id = t.title_id "
+            + "WHERE t.character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          if (memberSet.contains(rs.getString(1))) {
+          if (isActiveMemberRow(rs, memberSet, nowEpochSec)) {
             owned++;
           }
         }
       }
     }
     return owned;
+  }
+
+  private static boolean isActiveMemberRow(
+      ResultSet rs, Set<String> memberSet, long nowEpochSec) throws SQLException {
+    if (!memberSet.contains(rs.getString(1))) {
+      return false;
+    }
+    long rawExpiry = rs.getLong(3);
+    Long metaExpiresAt = rs.wasNull() ? null : rawExpiry;
+    return TitleSelection.evaluateTitle(rs.getString(2), metaExpiresAt, nowEpochSec).active();
   }
 }

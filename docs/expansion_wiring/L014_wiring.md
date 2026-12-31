@@ -305,6 +305,10 @@ l014Outcome.postCommitFrames().forEach(session::sendPacket);
 
 - 若触发 `l014Outcome.inventoryFullRollback()`，事务已完整回滚且未占用幂等账本，提示客户端清理背包后重试即可。
 - 图鉴写入完成处与活动/GM 授予处分别调用 `onAuthoritativeCodexChange(...)` 与 `onAuthoritativeMemorialEvent(...)`。
+- **同事务称号定义与元数据守卫**：`L014HiddenAchievementLedger.grantTitleIfAbsent` 在同一写事务内强校验 `quest_title_definition`，缺失定义或无法识别的非空 `PeriodOption` 直接 fail-closed 抛错回滚；有效限时称号按 `L014TitleMetaGuard`（封顶 `TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC`）原子 `UPSERT` 写入 `character_quest_title_meta`，永久称号写入 `expires_at = 0`，确保 `TitleSelection.setAt`（`0x746B`）与 `0x23B5` 即时生效。
+- **子组统计与并发安全**：`countOwnedMemberTitles` 联表 `quest_title_definition` 与 `character_quest_title_meta` 并通过 `TitleSelection.evaluateTitle` 仅统计有效期内称号（已过期及缺失 meta 的限时称号按 fail-closed 排除）；`recordGmAudit` 严格校验 `executeUpdate() == 1`，重复 `audit_id` 立即抛异常回滚整笔事务；同角色写事务采用固定 256 分段 `ReentrantLock` 条带锁消除无界锁表内存泄漏。
+- **服务端权威时钟**：`L014HiddenAchievementEvaluator` 默认注入 `Clock.systemUTC()`（支持构造注入测试 `Clock`），纪念活动窗口与到期计算强制使用 `clock.instant().getEpochSecond()`，拒绝调用方伪造或重放 `occurredAtEpochSec`。
+- **回归验证入口**：编译并运行 `org.jfzr.expansion.L014HiddenAchievementAndSubGroupTest` 与 `org.jfzr.expansion.L014HiddenAchievementConcurrencyTest`。
 
 ## 2. 登录快照挂载（`RoleSnapshotProjector.java` / `RoleCreatedProjection.java`）
 
