@@ -22,13 +22,18 @@ import org.jfzr.physics.navigation.TerrainNavigation;
 public final class ServerPhysicsWorld {
   public record Response(Vec position, Vec velocity, int hit) {}
 
+  public static final double DEFAULT_MAX_WORLD_COORD = 1_000_000.0;
+  public static final double MAX_IMPULSE_SPEED = 64.0;
+
   private final List<Box> solids;
   private final LegacySweptScene indexedSolids;
   private final WaterZoneInteractionService.Grid waterGrid;
   private final WaterZoneInteractionService water;
   private final ArrayDeque<WaterZoneInteractionService.Event> recent = new ArrayDeque<>();
   private final Map<Integer, Vec> positions = new HashMap<>();
+  private final Map<Integer, Long> lastTimes = new HashMap<>();
   private final boolean enabled;
+  private final double maxWorldCoord;
   private static final Vec HULL = new Vec(.2, .35, .2);
 
   public ServerPhysicsWorld(
@@ -37,7 +42,29 @@ public final class ServerPhysicsWorld {
       List<WaterZoneInteractionService.Zone> zones,
       boolean drag,
       Consumer<WaterZoneInteractionService.Event> listener) {
-    this(enabled, obstacles, new WaterZoneInteractionService.Grid(zones), drag, listener);
+    this(
+        enabled,
+        obstacles,
+        new WaterZoneInteractionService.Grid(zones),
+        drag,
+        listener,
+        Double.POSITIVE_INFINITY);
+  }
+
+  public ServerPhysicsWorld(
+      boolean enabled,
+      List<Box> obstacles,
+      List<WaterZoneInteractionService.Zone> zones,
+      boolean drag,
+      Consumer<WaterZoneInteractionService.Event> listener,
+      double maxWorldCoord) {
+    this(
+        enabled,
+        obstacles,
+        new WaterZoneInteractionService.Grid(zones),
+        drag,
+        listener,
+        maxWorldCoord);
   }
 
   private ServerPhysicsWorld(
@@ -45,8 +72,13 @@ public final class ServerPhysicsWorld {
       List<Box> obstacles,
       WaterZoneInteractionService.Grid zones,
       boolean drag,
-      Consumer<WaterZoneInteractionService.Event> listener) {
+      Consumer<WaterZoneInteractionService.Event> listener,
+      double maxWorldCoord) {
+    if (!(maxWorldCoord > 0.0) || Double.isNaN(maxWorldCoord)) {
+      throw new IllegalArgumentException("invalid maxWorldCoord");
+    }
     this.enabled = enabled;
+    this.maxWorldCoord = maxWorldCoord;
     this.solids = List.copyOf(obstacles);
     this.waterGrid = zones;
     // Tiny rooms keep the original scalar query. Large immutable worlds amortize the BVH.
@@ -94,7 +126,8 @@ public final class ServerPhysicsWorld {
 
   public static ServerPhysicsWorld configured() {
     if (!Boolean.getBoolean("jfzr.p9.physics")) {
-      return new ServerPhysicsWorld(false, List.of(), List.of(), false, inputEvent -> {});
+      return new ServerPhysicsWorld(
+          false, List.of(), List.of(), false, inputEvent -> {}, DEFAULT_MAX_WORLD_COORD);
     }
 
     String path = System.getProperty("jfzr.p9.waterNav", "");
@@ -107,14 +140,68 @@ public final class ServerPhysicsWorld {
           zones,
           Boolean.getBoolean("jfzr.p9.drag"),
           event ->
-              org.slf4j.LoggerFactory.getLogger(ServerPhysicsWorld.class).debug("water {}", event));
+              org.slf4j.LoggerFactory.getLogger(ServerPhysicsWorld.class).debug("water {}", event),
+          DEFAULT_MAX_WORLD_COORD);
     } catch (Exception ex) {
       throw new IllegalArgumentException("invalid p9 water nav", ex);
     }
   }
 
+  public static Vec sanitizeVector(double x, double y, double z) {
+    if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
+      return Vec.ZERO;
+    }
+    return new Vec(x, y, z);
+  }
+
+  public static Vec clampImpulse(Vec impulse) {
+    requireVector(impulse);
+    double speed = impulse.length();
+    if (Double.isFinite(speed)) {
+      if (speed <= MAX_IMPULSE_SPEED) {
+        return impulse;
+      }
+      double scale = MAX_IMPULSE_SPEED / speed;
+      return new Vec(impulse.x() * scale, impulse.y() * scale, impulse.z() * scale);
+    }
+    double maxAbs =
+        Math.max(Math.abs(impulse.x()), Math.max(Math.abs(impulse.y()), Math.abs(impulse.z())));
+    double nx = impulse.x() / maxAbs;
+    double ny = impulse.y() / maxAbs;
+    double nz = impulse.z() / maxAbs;
+    double normLen = Math.hypot(Math.hypot(nx, ny), nz);
+    double scale = MAX_IMPULSE_SPEED / normLen;
+    return new Vec(nx * scale, ny * scale, nz * scale);
+  }
+
+  private static Vec requireVector(Vec value) {
+    if (value == null) {
+      throw new IllegalArgumentException("null vector");
+    }
+    return value;
+  }
+
+  private void requireWithinBounds(Vec value) {
+    if (!Double.isFinite(maxWorldCoord)) {
+      return;
+    }
+    if (Math.abs(value.x()) > maxWorldCoord
+        || Math.abs(value.y()) > maxWorldCoord
+        || Math.abs(value.z()) > maxWorldCoord) {
+      throw new IllegalArgumentException("coordinate out of world bounds");
+    }
+  }
+
+  public double maxWorldCoord() {
+    return maxWorldCoord;
+  }
+
   /** Collision query without moving a body or publishing a water interaction. */
   public boolean blocked(Vec origin, Vec target) {
+    requireVector(origin);
+    requireVector(target);
+    requireWithinBounds(origin);
+    requireWithinBounds(target);
     if (!enabled) {
       return false;
     }
@@ -174,6 +261,8 @@ public final class ServerPhysicsWorld {
   }
 
   public synchronized Response observe(int actor, String map, Vec target, long now) {
+    requireVector(target);
+    requireWithinBounds(target);
     if (!enabled) {
       return new Response(target, Vec.ZERO, -1);
     }
@@ -186,12 +275,19 @@ public final class ServerPhysicsWorld {
       }
       var sample = water.update(actor, map, target, now);
       positions.put(actor, sample.point());
+      lastTimes.put(actor, now);
       return new Response(sample.point(), sample.velocity(), -1);
+    }
+
+    Long lastTime = lastTimes.get(actor);
+    if (lastTime != null && now - lastTime <= 0L) {
+      return new Response(previous, Vec.ZERO, -1);
     }
 
     SweepOutcome outcome = sweep(previous, target);
     var sample = water.update(actor, map, outcome.point(), now);
     positions.put(actor, sample.point());
+    lastTimes.put(actor, now);
     return new Response(
         sample.point(), sample.velocity(), outcome.hit() == null ? -1 : outcome.hit().id());
   }
@@ -218,10 +314,11 @@ public final class ServerPhysicsWorld {
   /** Caller supplies an authorised, already resolved action, never a client impulse. */
   public synchronized Optional<LiveWaterPatches.ContactResult> areaContact(
       int actor, Vec impulseVelocity, long now) {
+    requireVector(impulseVelocity);
     if (!enabled) {
       return Optional.empty();
     }
-    return water.areaContact(actor, impulseVelocity, now);
+    return water.areaContact(actor, clampImpulse(impulseVelocity), now);
   }
 
   public synchronized boolean canFish(int actor, long now) {
@@ -230,11 +327,13 @@ public final class ServerPhysicsWorld {
 
   public synchronized void remove(int actor) {
     positions.remove(actor);
+    lastTimes.remove(actor);
     water.forget(actor);
   }
 
   public synchronized void clear() {
     positions.clear();
+    lastTimes.clear();
     water.clear();
     recent.clear();
   }
