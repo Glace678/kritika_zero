@@ -87,6 +87,7 @@ public final class DungeonEntryResourceLimitsRegression {
         testLoadingPeriodDuplicateD20FRejected(ctx);
         testBeforeCommitFailureRollsBackAllResources(ctx);
         testCommitPhaseFailurePreservesMemoryAndRollsBackAllResources(ctx);
+        testActiveDungeonBeforeCommitAndCommitFailurePreserveRunState(ctx);
       }
       testMissingFatigueTableFailsClosed(tempRoot, resRoot);
       System.out.println("DUNGEON_ENTRY_RESOURCE_LIMITS_REGRESSION OK");
@@ -330,7 +331,7 @@ public final class DungeonEntryResourceLimitsRegression {
 
   private static void seedCharacters(GameContext ctx) throws Exception {
     String today = DailyGrants.businessDay().toString();
-    for (int id = 1; id <= 11; id++) {
+    for (int id = 1; id <= 12; id++) {
       execSql(ctx,
           "INSERT INTO account(id, login, password_hash) VALUES(" + id + ", 'u" + id + "', 'h')",
           "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, gold)"
@@ -735,7 +736,7 @@ public final class DungeonEntryResourceLimitsRegression {
 
       // 1. Injected beforeCommit exception on ParallelMaze (fatigue + gold + ticket).
       var mazeRes = DungeonEntry.authorize(
-          ctx, session, stageReq(STAGE_MAZE, false, false, 1, 1), null,
+          ctx, session, stageReq(STAGE_MAZE, false, false, 1, 0), null,
           (conn, recorded) -> {
             throw new IllegalStateException("injected maze beforeCommit failure");
           },
@@ -780,7 +781,7 @@ public final class DungeonEntryResourceLimitsRegression {
               + "BEGIN SELECT RAISE(ABORT, 'injected_entry_fail'); END");
       GameHandler handler = new GameHandler(ctx);
       try {
-        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 1)));
+        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 0)));
         List<Integer> failOps = drainOpcodes(channel);
         check(failOps.contains(1293) && !failOps.contains(36249),
             "onStageEnterMid beforeCommit DB failure must emit 1293 and no 36249: " + failOps);
@@ -830,7 +831,7 @@ public final class DungeonEntryResourceLimitsRegression {
 
       try {
         // 1. Maze entry: recordEntryInTxn succeeds inside beforeCommit, then SQLite COMMIT fails.
-        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 1)));
+        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 0)));
         List<Integer> mazeOps = drainOpcodes(channel);
         check(mazeOps.contains(1293) && !mazeOps.contains(36249),
             "commit-phase maze failure must emit 1293 and no 36249: " + mazeOps);
@@ -893,6 +894,147 @@ public final class DungeonEntryResourceLimitsRegression {
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static void testActiveDungeonBeforeCommitAndCommitFailurePreserveRunState(GameContext ctx)
+      throws Exception {
+    execSql(ctx,
+        "UPDATE game_character SET gold=500 WHERE id=12",
+        "INSERT INTO character_inventory(character_id, tab, slot, item_id, stack_count, equipped)"
+            + " VALUES(12, 0, 0, '" + TICKET_ID + "', 2, 0)");
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(12, 12, STAGE_VILLAGE, true, channel);
+      session.account("u12");
+      ctx.sessions().claimAccountOwnership(session);
+      GameHandler handler = new GameHandler(ctx);
+
+      // Establish an active dungeon run with real StageRoom, dungeonRunId, RUN_START_NANOS, LOADED_MARKS.
+      handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_NORMAL, false, 0, 0)));
+      drainOpcodes(channel);
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
+      handler.onPacket(session, new Packet(0x9033, new byte[0]));
+      drainOpcodes(channel);
+
+      var previousRoom = session.stageRoom();
+      String previousRunId = session.dungeonRunId();
+      session.combatPlayerHp(777.5);
+      session.combatHits(13);
+      Long previousRunStartNanos = readRunStartNanos(session, previousRunId);
+      Object previousLoadedMark = readLoadedMark(session);
+      check(previousRoom != null && previousRunId != null && !previousRunId.isBlank()
+          && previousRunStartNanos != null && previousLoadedMark != null
+          && STAGE_NORMAL.equals(session.currentStage()) && !session.villageEntry()
+          && !isEntryInProgress(session),
+          "precondition: active dungeon session must have room, runId, runStartNanos, loadedMark, and released lock");
+
+      // Trigger 1: active-dungeon restart/re-entry fails inside beforeCommit (trigger on character_dungeon_entry).
+      execSql(ctx,
+          "CREATE TRIGGER trg_active_entry_fail BEFORE INSERT ON character_dungeon_entry "
+              + "BEGIN SELECT RAISE(ABORT, 'injected_active_entry_fail'); END");
+      try {
+        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, true, 1, 0)));
+        List<Integer> ops = drainOpcodes(channel);
+        check(ops.contains(1293) && !ops.contains(36249),
+            "active-dungeon beforeCommit failure must emit 1293 and no 36249: " + ops);
+        assertActiveDungeonUnchanged(
+            ctx, session, 12, previousRoom, previousRunId, previousRunStartNanos, previousLoadedMark,
+            "active-dungeon beforeCommit failure");
+      } finally {
+        execSql(ctx, "DROP TRIGGER IF EXISTS trg_active_entry_fail");
+      }
+
+      // Trigger 2: active-dungeon restart/re-entry fails at SQLite COMMIT after beforeCommit returns.
+      execSql(ctx,
+          "CREATE TABLE active_commit_fail_parent(id INTEGER PRIMARY KEY)",
+          "CREATE TABLE active_commit_fail_child("
+              + "parent_id INTEGER REFERENCES active_commit_fail_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+          "CREATE TRIGGER trg_active_commit_fail AFTER INSERT ON character_dungeon_entry "
+              + "BEGIN INSERT INTO active_commit_fail_child(parent_id) VALUES(999999); END");
+      try {
+        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, true, 1, 0)));
+        List<Integer> ops = drainOpcodes(channel);
+        check(ops.contains(1293) && !ops.contains(36249),
+            "active-dungeon commit failure must emit 1293 and no 36249: " + ops);
+        assertActiveDungeonUnchanged(
+            ctx, session, 12, previousRoom, previousRunId, previousRunStartNanos, previousLoadedMark,
+            "active-dungeon commit failure");
+        check(DungeonEntry.latestConsumption(session, STAGE_MAZE) == null,
+            "active-dungeon commit failure must not pollute DungeonEntry receipt");
+      } finally {
+        execSql(ctx,
+            "DROP TRIGGER IF EXISTS trg_active_commit_fail",
+            "DROP TABLE IF EXISTS active_commit_fail_child",
+            "DROP TABLE IF EXISTS active_commit_fail_parent");
+      }
+
+      // Subsequent valid re-entry must succeed after lock release.
+      handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_NORMAL, true, 0, 0)));
+      List<Integer> recoverOps = drainOpcodes(channel);
+      check(!recoverOps.contains(1293)
+          && STAGE_NORMAL.equals(session.currentStage()) && !session.villageEntry()
+          && session.stageRoom() != previousRoom
+          && session.dungeonRunId() != null && !previousRunId.equals(session.dungeonRunId()),
+          "subsequent valid re-entry after active-dungeon rollback must succeed with new room/runId: " + recoverOps);
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=12") == 2,
+          "subsequent valid re-entry must debit fatigue once more");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=12") == 2,
+          "subsequent valid re-entry must insert 2nd character_dungeon_entry row");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertActiveDungeonUnchanged(
+      GameContext ctx, Session session, int charId, Object previousRoom, String previousRunId,
+      Long previousRunStartNanos, Object previousLoadedMark, String label) throws Exception {
+    check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=" + charId) == 1,
+        label + " must roll back fatigue");
+    check(queryInt(ctx, "SELECT gold FROM game_character WHERE id=" + charId) == 500,
+        label + " must roll back gold");
+    check(queryInt(ctx,
+        "SELECT stack_count FROM character_inventory WHERE character_id=" + charId
+            + " AND item_id='" + TICKET_ID + "'") == 2,
+        label + " must roll back ticket");
+    check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=" + charId) == 1,
+        label + " must roll back character_dungeon_entry");
+    check(session.stageRoom() == previousRoom,
+        label + " must keep exact StageRoom instance");
+    check(STAGE_NORMAL.equals(session.currentStage()) && !session.villageEntry(),
+        label + " must keep currentStage and villageEntry");
+    check(previousRunId.equals(session.dungeonRunId()),
+        label + " must keep dungeonRunId");
+    check(session.combatPlayerHp() == 777.5 && session.combatHits() == 13,
+        label + " must keep combatPlayerHp and combatHits");
+    check(previousRunStartNanos.equals(readRunStartNanos(session, previousRunId)),
+        label + " must keep RUN_START_NANOS");
+    check(previousLoadedMark.equals(readLoadedMark(session)),
+        label + " must keep LOADED_MARKS");
+    check(!isEntryInProgress(session),
+        label + " must release ENTRY_IN_PROGRESS");
+  }
+
+  private static Long readRunStartNanos(Session session, String runId) throws Exception {
+    var router = Class.forName("org.jfzr.handler.StageLifecycleRouter");
+    var method = router.getDeclaredMethod("runStartNanos", Session.class, String.class);
+    method.setAccessible(true);
+    return (Long) method.invoke(null, session, runId);
+  }
+
+  private static boolean isEntryInProgress(Session session) throws Exception {
+    var router = Class.forName("org.jfzr.handler.StageLifecycleRouter");
+    var method = router.getDeclaredMethod("isEntryInProgress", Session.class);
+    method.setAccessible(true);
+    return (Boolean) method.invoke(null, session);
+  }
+
+  private static Object readLoadedMark(Session session) throws Exception {
+    var loadRouter = Class.forName("org.jfzr.handler.StageLoadRouter");
+    var field = loadRouter.getDeclaredField("LOADED_MARKS");
+    field.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    Map<Session, Object> marks = (Map<Session, Object>) field.get(null);
+    return marks.get(session);
   }
 
   private static void testMissingFatigueTableFailsClosed(Path tempRoot, Path resRoot) throws Exception {
