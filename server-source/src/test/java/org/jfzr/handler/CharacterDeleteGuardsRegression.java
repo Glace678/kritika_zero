@@ -61,8 +61,9 @@ public final class CharacterDeleteGuardsRegression {
       verifyLegacyCaseConflictMigrationSafety(workDir);
       verifyConcurrentCrossAccountCreationRace(ctx);
       verifySameAccountCooldownRejectionAndShadowingHandlers(ctx, game);
+      verifyDeleteEscrowGuardAndPurgeFlow(ctx, game);
       System.out.println(
-          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, create-gender-customizing-validation, create-name-validation, cross-account-unique-name, case-insensitive-unique-restore, legacy-case-conflict-migration, concurrent-create-race, same-account-cooldown-shadowing");
+          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, create-gender-customizing-validation, create-name-validation, cross-account-unique-name, case-insensitive-unique-restore, legacy-case-conflict-migration, concurrent-create-race, same-account-cooldown-shadowing, escrow-guard-and-mail-purge");
     } finally {
       restoreProp("jfzr.db.path", prevDb);
       restoreProp("jfzr.resource.root", prevRes);
@@ -1288,6 +1289,115 @@ public final class CharacterDeleteGuardsRegression {
       Files.deleteIfExists(legacyDbPath);
       Files.deleteIfExists(Path.of(legacyDbPath + "-wal"));
       Files.deleteIfExists(Path.of(legacyDbPath + "-shm"));
+    }
+  }
+
+  private static void verifyDeleteEscrowGuardAndPurgeFlow(GameContext ctx, GameHandler game)
+      throws Exception {
+    Database db = ctx.database();
+    CharacterDao dao = ctx.characters();
+    var mailSvc = new org.jfzr.economy.MailService(db);
+    var waveDao = new org.jfzr.data.dao.P12WaveStateDao(db);
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      waveDao.ensureSchema(conn);
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+              + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "source_key TEXT NOT NULL,"
+              + "mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+              + "PRIMARY KEY(owner,source_key))");
+    }
+
+    String aliceLogin = "escrow_alice";
+    String bobLogin = "escrow_bob";
+    String bobMultiLogin = "escrow_bob_multi";
+    long aliceAccId = ctx.accounts().findOrCreate(aliceLogin, "").id();
+    long bobAccId = ctx.accounts().findOrCreate(bobLogin, "").id();
+    long bobMultiAccId = ctx.accounts().findOrCreate(bobMultiLogin, "").id();
+    CharacterDao.Character alice = dao.create(aliceAccId, 0, "EscrowAlice", 1);
+    CharacterDao.Character bob = dao.create(bobAccId, 0, "EscrowBob", 1);
+    CharacterDao.Character bobMulti = dao.create(bobMultiAccId, 0, "EscrowBobMulti", 1);
+    CharacterDao.Character bobAlt = dao.create(bobMultiAccId, 1, "EscrowBobAlt", 1);
+    require(
+        alice != null && bob != null && bobMulti != null && bobAlt != null,
+        "seed escrow characters failed");
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.executeUpdate("UPDATE game_character SET gold = 1000 WHERE id = " + alice.id());
+    }
+    mailSvc.sendMail(alice.id(), "EscrowBob", "OneGoldDos", "1g", 1L, 0L, 0L, List.of());
+    mailSvc.sendMail(alice.id(), "EscrowBobMulti", "OneGoldDos2", "1g", 1L, 0L, 0L, List.of());
+
+    EmbeddedChannel bobChannel = new EmbeddedChannel();
+    try {
+      Session bobSession = new Session("escrow-bob-session", bobChannel, Stage.GAME);
+      bobSession.account(bobLogin);
+      bobSession.accountId(bobAccId);
+      ctx.sessions().add(bobSession);
+      ctx.sessions().claimAccountOwnership(bobSession);
+
+      // 1. DeletePlayer on character holding unclaimed 1-gold mail replies NG (result=1) and keeps delete_at NULL
+      drainPackets(bobChannel);
+      CharacterLifecycle.onDeletePlayer(game, bobSession, new Packet(0, wstrPacket("EscrowBob")));
+      List<Packet> replies = drainPackets(bobChannel);
+      require(
+          hasReplyCode(replies, OP_DELETE_REPLY, 1),
+          "DeletePlayer with unclaimed mail must reply NG (1)");
+      require(
+          replies.size() == 1,
+          "Rejected DeletePlayer must not push role list");
+      require(
+          rawDeleteAt(db, bobLogin, "EscrowBob") == null,
+          "Rejected DeletePlayer must keep delete_at NULL");
+
+      // 2. Expired Bob with 1-gold mail: pushRoleList must not throw, purges Bob, returns 1g to Alice
+      String past = LocalDateTime.now().minusHours(2).toString();
+      setDeleteAt(db, bobLogin, "EscrowBob", past);
+      drainPackets(bobChannel);
+      SessionGatewayRouter.pushRoleList(game, bobSession, bobLogin);
+      require(dao.findByName(bobLogin, "EscrowBob") == null, "pushRoleList must purge expired Bob after mail return");
+      require(dao.nextFreeSlot(bobLogin) == 0, "pushRoleList must free slot 0 after purging Bob");
+
+      // 2b. Multi-role account: expired BobMulti purged while surviving BobAlt stays intact
+      setDeleteAt(db, bobMultiLogin, "EscrowBobMulti", past);
+      require(dao.purgeExpiredByLogin(bobMultiLogin) == 1, "purgeExpiredByLogin must purge BobMulti");
+      require(dao.findByName(bobMultiLogin, "EscrowBobMulti") == null, "BobMulti must be physically deleted");
+      require(dao.findByName(bobMultiLogin, "EscrowBobAlt") != null, "surviving BobAlt must be retained");
+      var aliceReturn = mailSvc.listDetailed(alice.id());
+      require(
+          aliceReturn.size() == 2
+              && aliceReturn.stream().allMatch(m -> "MAIL_RETURN".equals(m.mailKind())),
+          "Alice must receive 2 MAIL_RETURN messages after Bob and BobMulti purge");
+
+      // 3. Expired role with active p12_trade_escrow: pushRoleList skips purge, hides role, selection rejects;
+      // once settled, next pushRoleList purges it and frees slot 0
+      CharacterDao.Character skipRole = dao.create(bobAccId, 0, "EscrowSkip", 1);
+      require(skipRole != null, "seed EscrowSkip failed");
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.executeUpdate(
+            "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,dia_a,dia_b,"
+                + "items_a,items_b,state,updated_at) VALUES('p12-handler-skip',"
+                + skipRole.id() + "," + alice.id() + ",50,0,0,0,'','','OPEN',1000)");
+      }
+      setDeleteAt(db, bobLogin, "EscrowSkip", past);
+      SessionGatewayRouter.pushRoleList(game, bobSession, bobLogin);
+      require(
+          dao.findByName(bobLogin, "EscrowSkip") != null,
+          "pushRoleList must skip purging expired character with active non-mail escrow");
+      RoleSelection.onSelectPlayer(game, bobSession, new Packet(0, wstrPacket("EscrowSkip")));
+      require(
+          bobSession.characterId() == -1,
+          "skipped expired character must still be rejected by SelectPlayer");
+
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.executeUpdate(
+            "UPDATE p12_trade_escrow SET state='COMMITTED' WHERE trade_id='p12-handler-skip'");
+      }
+      SessionGatewayRouter.pushRoleList(game, bobSession, bobLogin);
+      require(
+          dao.findByName(bobLogin, "EscrowSkip") == null && dao.nextFreeSlot(bobLogin) == 0,
+          "pushRoleList must purge expired character once non-mail escrow settles");
+    } finally {
+      bobChannel.finishAndReleaseAll();
     }
   }
 }

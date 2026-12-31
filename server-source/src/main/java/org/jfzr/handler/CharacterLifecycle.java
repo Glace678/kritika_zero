@@ -347,12 +347,19 @@ final class CharacterLifecycle {
         game.ctx.characters().isDeletePendingById(currentCharacter.id());
     boolean enabled =
         isDeletePending || game.ctx.characters().markDeletedById(currentCharacter.id());
-    log.info(
-        "[Game] \u2714 \u89d2\u8272 '{}' {}",
-        leadingWString,
-        isDeletePending
-            ? "已在删除冷静期内（幂等，不刷新截止时刻）"
-            : "\u8fdb\u5165\u5220\u9664\u51b7\u9759\u671f 72h");
+    if (enabled) {
+      log.info(
+          "[Game] \u2714 \u89d2\u8272 '{}' {}",
+          leadingWString,
+          isDeletePending
+              ? "已在删除冷静期内（幂等，不刷新截止时刻）"
+              : "\u8fdb\u5165\u5220\u9664\u51b7\u9759\u671f 72h");
+    } else {
+      log.warn(
+          "[Game]   删除被拒：角色 '{}'（账号={}）存在在途托管或未满足软删条件",
+          leadingWString,
+          currentAccount);
+    }
     replyDelete(game, clientSession, enabled, currentCharacter);
     if (enabled) {
       cleanupDeletedCharacterSessions(game, clientSession, currentAccount, currentCharacter.id());

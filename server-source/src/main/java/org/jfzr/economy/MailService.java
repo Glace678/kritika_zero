@@ -117,18 +117,34 @@ public final class MailService {
               + "character_id INTEGER NOT NULL, asset TEXT NOT NULL,"
               + "balance INTEGER NOT NULL CHECK(balance>=0), PRIMARY KEY(character_id,asset))");
       if (TradeModels.tableExists(conn, "track2_mail")) {
-        stmt.execute(
-            "CREATE TRIGGER IF NOT EXISTS tr_track2_mail_protect_unclaimed "
-                + "BEFORE DELETE ON track2_mail "
-                + "WHEN OLD.claimed = 0 AND OLD.deleted = 0 AND ("
-                + "OLD.gold > 0 "
-                + "OR EXISTS (SELECT 1 FROM mail_currency_meta m WHERE m.mail_id = OLD.id "
-                + "AND (m.dia > 0 OR m.quartz > 0)) "
-                + "OR EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id = OLD.id "
-                + "AND a.state = 'HELD')) "
-                + "BEGIN SELECT RAISE(ABORT, 'UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED'); END");
+        ensureUnclaimedMailDeleteTrigger(stmt);
       }
     }
+  }
+
+  private static void ensureUnclaimedMailDeleteTrigger(Statement stmt) throws SQLException {
+    String existingSql = null;
+    try (ResultSet rows = stmt.executeQuery(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' "
+            + "AND name='tr_track2_mail_protect_unclaimed'")) {
+      if (rows.next()) {
+        existingSql = rows.getString(1);
+      }
+    }
+    if (existingSql != null && existingSql.contains("OLD.quantity")) {
+      return;
+    }
+    stmt.execute("DROP TRIGGER IF EXISTS tr_track2_mail_protect_unclaimed");
+    stmt.execute(
+        "CREATE TRIGGER tr_track2_mail_protect_unclaimed "
+            + "BEFORE DELETE ON track2_mail "
+            + "WHEN OLD.claimed = 0 AND OLD.deleted = 0 AND ("
+            + "OLD.gold > 0 OR OLD.quantity > 0 "
+            + "OR EXISTS (SELECT 1 FROM mail_currency_meta m WHERE m.mail_id = OLD.id "
+            + "AND (m.dia > 0 OR m.quartz > 0)) "
+            + "OR EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id = OLD.id "
+            + "AND a.state = 'HELD')) "
+            + "BEGIN SELECT RAISE(ABORT, 'UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED'); END");
   }
 
   public int ensureMilestones(long owner) throws Exception {
