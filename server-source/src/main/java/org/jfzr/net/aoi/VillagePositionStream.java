@@ -15,6 +15,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
+import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.net.aoi.VillageMotionFields.MotionLimits;
 import org.jfzr.net.aoi.VillageMotionFields.MotionState;
@@ -478,6 +479,7 @@ public final class VillagePositionStream {
       return 0;
     }
     sender.scenePosition(pos);
+    recordVillageReturnPosition(sender, pos);
     indexMovementPeer(sender);
     changed(sender);
     return fanoutMovement(
@@ -491,6 +493,7 @@ public final class VillagePositionStream {
       return 0;
     }
     sender.scenePosition(pos);
+    recordVillageReturnPosition(sender, pos);
     float dx = dirX;
     float dz = dirY;
     float len = (float) Math.hypot(dx, dz);
@@ -516,10 +519,31 @@ public final class VillagePositionStream {
       return 0;
     }
     sender.scenePosition(pos);
+    recordVillageReturnPosition(sender, pos);
     indexMovementPeer(sender);
     changed(sender);
     return fanoutMovement(
         sender, OP_ACTION_SYNC, pos, encodeActionSync(sender.playerSerial(), action));
+  }
+
+  private static void recordVillageReturnPosition(Session sender, float[] pos) {
+    if (sender.villageEntry()
+        && sender.identityFrameSent()
+        && sender.playerSerial() != 0
+        && sender.characterId() > 0
+        && sender.currentStage() != null
+        && !sender.currentStage().isBlank()
+        && sender.combatSector() != null
+        && !sender.combatSector().isBlank()) {
+      sender.recordVillagePosition(
+          new StageLicenseDao.ReturnPoint(
+              (long) sender.characterId(),
+              sender.currentStage(),
+              sender.combatSector(),
+              pos[0],
+              pos[1],
+              pos[2]));
+    }
   }
 
   public synchronized void syncAuthoritativePosition(Session session, float[] pos) {

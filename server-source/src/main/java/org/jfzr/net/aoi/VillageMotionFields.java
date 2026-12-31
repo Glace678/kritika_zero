@@ -20,7 +20,7 @@ import static org.jfzr.net.aoi.VillagePositionStream.OP_ACTION_SYNC;
 import static org.jfzr.net.aoi.VillagePositionStream.OP_DIRECTION_SYNC;
 import static org.jfzr.net.aoi.VillagePositionStream.OP_POSITION_SYNC;
 
-final class VillageMotionFields {
+public final class VillageMotionFields {
   private VillageMotionFields() {}
 
   enum StampKind { NONE, POSITION, ACTION }
@@ -84,12 +84,21 @@ final class VillageMotionFields {
   private static final int ACTION_TAIL_BYTES = 37;
   private static final double DEFAULT_MAX_COORD_METRES = 10_000.0;
   private static final double MAX_SAFE_COORD_METRES = 1e7;
+  public static final double DEFAULT_UNITS_PER_METRE = 10.0;
+  public static final double DEFAULT_MAX_WORLD_COORD =
+      DEFAULT_MAX_COORD_METRES * DEFAULT_UNITS_PER_METRE;
   private static final double DEFAULT_BURST_METRES = 15.0;
   private static final double DEFAULT_MAX_SPEED_MPS = 35.0;
   private static final double DEFAULT_CLIMB_BURST_METRES = 6.0;
   private static final double DEFAULT_MAX_CLIMB_SPEED_MPS = 12.0;
   private static final double DEFAULT_FALL_BURST_METRES = 15.0;
   private static final double DEFAULT_MAX_FALL_SPEED_MPS = 45.0;
+  private static final double MAX_AUX_HORIZ_UNITS =
+      DEFAULT_BURST_METRES * DEFAULT_UNITS_PER_METRE;
+  private static final double MAX_AUX_CLIMB_UNITS =
+      DEFAULT_CLIMB_BURST_METRES * DEFAULT_UNITS_PER_METRE;
+  private static final double MAX_AUX_FALL_UNITS =
+      DEFAULT_FALL_BURST_METRES * DEFAULT_UNITS_PER_METRE;
   static final double MAX_BURST_SECONDS = 2.0;
 
   record MotionLimits(
@@ -140,6 +149,34 @@ final class VillageMotionFields {
     } catch (NumberFormatException badNumber) {
       return fallback;
     }
+  }
+
+  public static boolean isWithinWorldBounds(float x, float y, float z) {
+    return Float.isFinite(x)
+        && Float.isFinite(y)
+        && Float.isFinite(z)
+        && Math.abs(x) <= DEFAULT_MAX_WORLD_COORD
+        && Math.abs(y) <= DEFAULT_MAX_WORLD_COORD
+        && Math.abs(z) <= DEFAULT_MAX_WORLD_COORD;
+  }
+
+  public static boolean isWithinWorldBounds(float[] pos) {
+    return validPoint(pos, DEFAULT_MAX_WORLD_COORD);
+  }
+
+  public static boolean isWithinAuxiliaryDisplacement(float[] anchor, float x, float y, float z) {
+    if (!isWithinWorldBounds(anchor) || !isWithinWorldBounds(x, y, z)) {
+      return false;
+    }
+    double horiz = Math.hypot((double) x - anchor[0], (double) z - anchor[2]);
+    double dy = (double) y - anchor[1];
+    double climb = Math.max(0.0, dy);
+    double fall = Math.max(0.0, -dy);
+    return Double.isFinite(horiz)
+        && Double.isFinite(dy)
+        && horiz <= MAX_AUX_HORIZ_UNITS
+        && climb <= MAX_AUX_CLIMB_UNITS
+        && fall <= MAX_AUX_FALL_UNITS;
   }
 
   static boolean validPoint(float[] pos, double maxWorldCoord) {
