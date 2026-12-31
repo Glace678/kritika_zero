@@ -170,7 +170,7 @@ public final class GuildTextAndHierarchyAdversarialRegression {
             + "('novice_join_level','1','test'),"
             + "('MaxGuildIdLength','16','test'),"
             + "('MaxPromotion','80','test'),"
-            + "('MaxNoticeTitle','60','test'),"
+            + "('MaxNoticeTitle','64','test'),"
             + "('MaxNoticeContent','200','test'),"
             + "('GuildCreatableLevel','10','test'),"
             + "('CostToCreateGuild','1000','test'),"
