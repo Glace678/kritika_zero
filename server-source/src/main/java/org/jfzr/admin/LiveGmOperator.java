@@ -510,6 +510,12 @@ public final class LiveGmOperator {
             connection ->
                 persistBanOrDeny(connection, user, targetType, targetValue, duration, finalReason));
     if (outcome.banId() < 0) {
+      recordEnforcementDenial(
+          user,
+          "ban_denied",
+          targetType + ":" + targetValue,
+          Map.of("active", 0),
+          Map.of("denied", true, "reason", "protected_super_admin_target"));
       throw new AdminAuth.Denied(403);
     }
     int kicked =
@@ -539,14 +545,6 @@ public final class LiveGmOperator {
     if (nonSuperAdmin
         && GmEnforcementGuards.isProtectedTarget(
             connection, sessions, adminAuth, targetType, targetValue)) {
-      appendAudit(
-          connection,
-          user,
-          "ban_denied",
-          targetType + ":" + targetValue,
-          Map.of("active", 0),
-          Map.of("denied", true, "reason", "protected_super_admin_target"),
-          null);
       return new BanOutcome(-1L, Set.of());
     }
     Set<String> protectedAccounts =
@@ -916,29 +914,19 @@ public final class LiveGmOperator {
     }
   }
 
-  private Map<String, Object> recordAuditCooldownDenial(AdminAuth.Login login, long remainingNs)
-      throws Exception {
+  private Map<String, Object> recordAuditCooldownDenial(AdminAuth.Login login, long remainingNs) {
     long retryAfterMs = Math.max(1L, (remainingNs + 999_999L) / 1_000_000L);
-    long deniedAuditId =
-        sql.write(
-            true,
-            conn -> {
-              ensureSchema(conn);
-              return appendAudit(
-                  conn,
-                  login,
-                  "gm_audit_denied",
-                  "inventory_snapshot",
-                  Map.of(),
-                  Map.of("denied", true, "reason", "audit_cooldown", "retryAfterMs", retryAfterMs),
-                  null);
-            });
+    recordEnforcementDenial(
+        login,
+        "gm_audit_denied",
+        "inventory_snapshot",
+        Map.of(),
+        Map.of("denied", true, "reason", "audit_cooldown", "retryAfterMs", retryAfterMs));
     return Map.of(
         "ok", false,
         "action", "audit",
         "error", "audit_cooldown",
-        "retryAfterMs", retryAfterMs,
-        "auditId", deniedAuditId);
+        "retryAfterMs", retryAfterMs);
   }
 
   private long recordAuditStart(AdminAuth.Login login) throws Exception {
