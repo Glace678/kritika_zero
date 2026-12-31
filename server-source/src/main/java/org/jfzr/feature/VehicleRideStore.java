@@ -139,6 +139,111 @@ final class VehicleRideStore {
     }
   }
 
+  static boolean isVillageStage(Connection connection, String stageId) throws SQLException {
+    if (connection == null || stageId == null || stageId.isBlank()) {
+      return false;
+    }
+    if (!hasTable(connection, "StageInfo") || !hasStageInfoColumn(connection, "StageType")) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM StageInfo WHERE Id = ? AND UPPER(TRIM(COALESCE(StageType, ''))) = 'VILLAGE' LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, stageId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static boolean isInActivePvpOrSiege(Connection connection, long characterId) throws SQLException {
+    if (connection == null || characterId <= 0) {
+      return false;
+    }
+    return hasActivePvpRoom(connection, characterId)
+        || hasActiveGuildSiege(connection, characterId)
+        || hasActiveTournamentMatch(connection, characterId);
+  }
+
+  private static boolean hasStageInfoColumn(Connection connection, String columnName)
+      throws SQLException {
+    try (var st = connection.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info(StageInfo)")) {
+      while (rs.next()) {
+        String name = rs.getString("name");
+        if (name != null && name.equalsIgnoreCase(columnName)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasActivePvpRoom(Connection connection, long characterId)
+      throws SQLException {
+    if (!hasTable(connection, "pvp_room") || !hasTable(connection, "pvp_room_member")) {
+      return false;
+    }
+    String sql =
+        """
+        SELECT 1
+        FROM pvp_room_member m
+        JOIN pvp_room r ON r.room_serial = m.room_serial
+        WHERE m.character_id = ?
+          AND (r.is_playing <> 0 OR UPPER(COALESCE(r.state, '')) = 'PLAYING')
+        LIMIT 1
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasActiveGuildSiege(Connection connection, long characterId)
+      throws SQLException {
+    if (!hasTable(connection, "pvp_guild_siege_entry")) {
+      return false;
+    }
+    String sql =
+        """
+        SELECT 1
+        FROM pvp_guild_siege_entry
+        WHERE character_id = ?
+          AND UPPER(COALESCE(state, '')) = 'JOINED'
+        LIMIT 1
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasActiveTournamentMatch(Connection connection, long characterId)
+      throws SQLException {
+    if (!hasTable(connection, "pvp_tournament_match")) {
+      return false;
+    }
+    String sql =
+        """
+        SELECT 1
+        FROM pvp_tournament_match
+        WHERE (red_character_id = ? OR blue_character_id = ?)
+          AND UPPER(COALESCE(state, '')) IN ('PLAYING', 'IN_PROGRESS', 'ACTIVE')
+        LIMIT 1
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   private static long lookupAccountId(Connection connection, long characterId) throws SQLException {
     String sql = "SELECT account_id FROM game_character WHERE id=? AND delete_at IS NULL";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {

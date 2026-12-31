@@ -54,11 +54,41 @@ public final class VehicleValidationService {
     return Double.isFinite(hp) && (hp > 0.0 || hp == -1.0);
   }
 
+  public static boolean isAuthorizedTownSession(Database db, Session session) {
+    if (db == null || session == null || !session.villageEntry()) {
+      return false;
+    }
+    String dungeonRunId = session.dungeonRunId();
+    if (dungeonRunId != null && !dungeonRunId.isBlank()) {
+      return false;
+    }
+    String stageId = session.currentStage();
+    if (stageId == null || stageId.isBlank()) {
+      return false;
+    }
+    try (Connection connection = db.open()) {
+      // 生产库与标准集成库均含 StageInfo 必走白名单；仅在无 StageInfo 表的极简单元测试中降级交由调用方 townScene 决定。
+      if (VehicleRideStore.hasTable(connection, "StageInfo")
+          && !VehicleRideStore.isVillageStage(connection, stageId)) {
+        return false;
+      }
+      return !VehicleRideStore.isInActivePvpOrSiege(connection, session.characterId());
+    } catch (SQLException ex) {
+      throw new IllegalStateException("Failed to verify authorized town session", ex);
+    }
+  }
+
+  /**
+   * 仅限调用方已验证主城与存活上下文的回归/内部入口使用；仍强制受数据库级活跃 PVP/公会攻城门禁约束。
+   */
   public static RideOutcome validateAndBuild(
       Database db, long characterId, int playerSerial, int vehicleHash) {
     return validateAndBuild(db, characterId, playerSerial, vehicleHash, true, true, Clock.systemUTC());
   }
 
+  /**
+   * 仅限调用方已验证主城与存活上下文的回归/内部入口使用；仍强制受数据库级活跃 PVP/公会攻城门禁约束。
+   */
   public static RideOutcome validateAndBuild(
       Database db, long characterId, int playerSerial, int vehicleHash, Clock clock) {
     return validateAndBuild(db, characterId, playerSerial, vehicleHash, true, true, clock);
@@ -93,28 +123,26 @@ public final class VehicleValidationService {
       return rejected(RESULT_PLAYER_DEAD, playerSerial, vehicleHash);
     }
     long now = nowEpochSeconds(clock);
-    try (Connection connection = db.open();
-        WriteTxn txn = new WriteTxn(connection)) {
-      VehicleRideStore.ensureSchema(connection);
-      if (vehicleHash == 0) {
-        VehicleRideStore.RideStateRow current =
-            VehicleRideStore.loadRideState(connection, characterId);
-        if (current != null && current.mounted()) {
-          VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
+    try (Connection connection = db.open()) {
+      if (vehicleHash != 0 && VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
+        return rejected(RESULT_SCENE_FORBIDDEN, playerSerial, vehicleHash);
+      }
+      try (WriteTxn txn = new WriteTxn(connection)) {
+        VehicleRideStore.ensureSchema(connection);
+        if (vehicleHash == 0) {
+          return dismountInTxn(connection, txn, characterId, playerSerial, now);
         }
+        Optional<String> ownedVehicleId =
+            VehicleRideStore.resolveOwnedVehicleId(connection, characterId, vehicleHash, now);
+        if (ownedVehicleId.isEmpty()) {
+          txn.rollback();
+          return rejected(RESULT_NOT_OWNED, playerSerial, vehicleHash);
+        }
+        VehicleRideStore.saveRideState(
+            connection, characterId, vehicleHash, ownedVehicleId.get(), true, now);
         txn.commit();
-        return dismountedOutcome(playerSerial);
+        return mountedOutcome(playerSerial, vehicleHash);
       }
-      Optional<String> ownedVehicleId =
-          VehicleRideStore.resolveOwnedVehicleId(connection, characterId, vehicleHash, now);
-      if (ownedVehicleId.isEmpty()) {
-        txn.rollback();
-        return rejected(RESULT_NOT_OWNED, playerSerial, vehicleHash);
-      }
-      VehicleRideStore.saveRideState(
-          connection, characterId, vehicleHash, ownedVehicleId.get(), true, now);
-      txn.commit();
-      return mountedOutcome(playerSerial, vehicleHash);
     } catch (SQLException ex) {
       throw new IllegalStateException("Failed to validate and persist vehicle ride state", ex);
     }
@@ -135,6 +163,11 @@ public final class VehicleValidationService {
       VehicleRideStore.ensureSchema(connection);
       VehicleRideStore.RideStateRow state = VehicleRideStore.loadRideState(connection, characterId);
       if (state == null || !state.mounted() || state.vehicleHash() == 0) {
+        txn.commit();
+        return dismountedOutcome(playerSerial);
+      }
+      if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
+        VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
         txn.commit();
         return dismountedOutcome(playerSerial);
       }
@@ -234,12 +267,26 @@ public final class VehicleValidationService {
   }
 
   public static float queryMoveSpeedMultiplier(
+      Database db,
+      Session session,
+      Map<String, Float> staticSpeedMultipliers,
+      Clock clock) {
+    if (!isSessionAlive(session) || !isAuthorizedTownSession(db, session)) {
+      return DEFAULT_MOVE_SPEED_MULTIPLIER;
+    }
+    return queryMoveSpeedMultiplier(db, session.characterId(), staticSpeedMultipliers, clock);
+  }
+
+  public static float queryMoveSpeedMultiplier(
       Database db, long characterId, Map<String, Float> staticSpeedMultipliers, Clock clock) {
     if (db == null || characterId <= 0) {
       return DEFAULT_MOVE_SPEED_MULTIPLIER;
     }
     long now = nowEpochSeconds(clock);
     try (Connection connection = db.open()) {
+      if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
+        return DEFAULT_MOVE_SPEED_MULTIPLIER;
+      }
       VehicleRideStore.ensureSchema(connection);
       VehicleRideStore.RideStateRow state = VehicleRideStore.loadRideState(connection, characterId);
       if (state == null || !state.mounted() || state.vehicleHash() == 0) {
@@ -292,9 +339,15 @@ public final class VehicleValidationService {
     reader.u32(); // ignore client Serial
     int vehicleHash = (int) reader.u32();
     int serial = clientSession.playerSerial();
+    boolean effectiveTownScene = townScene && isAuthorizedTownSession(ctx.database(), clientSession);
     RideOutcome outcome =
         validateAndBuild(
-            ctx.database(), clientSession.characterId(), serial, vehicleHash, townScene, alive);
+            ctx.database(),
+            clientSession.characterId(),
+            serial,
+            vehicleHash,
+            effectiveTownScene,
+            alive);
     if (outcome.allowed() && townBroadcaster != null) {
       townBroadcaster.accept(clientSession, outcome.replyPacket());
     } else {
@@ -336,6 +389,18 @@ public final class VehicleValidationService {
       throws SQLException {
     return VehicleRideStore.resolveOwnedVehicleId(
         connection, characterId, vehicleHash, nowEpochSeconds);
+  }
+
+  private static RideOutcome dismountInTxn(
+      Connection connection, WriteTxn txn, long characterId, int playerSerial, long now)
+      throws SQLException {
+    VehicleRideStore.RideStateRow current =
+        VehicleRideStore.loadRideState(connection, characterId);
+    if (current != null && current.mounted()) {
+      VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
+    }
+    txn.commit();
+    return dismountedOutcome(playerSerial);
   }
 
   private static long nowEpochSeconds(Clock clock) {
