@@ -662,17 +662,48 @@ public final class PvpMatchService {
     return recordResult(conn, roomSerial, meta.ranked(), winnerId, loserId, draw, nowMs);
   }
 
+  private static boolean isManagedSettlementRoom(PvpMatchStore.RoomMeta roomMeta) {
+    if (roomMeta == null) {
+      return false;
+    }
+    return roomMeta.ranked()
+        || MODE_TOURN_PRELIM.equals(roomMeta.mode())
+        || MODE_TOURN_FINALS.equals(roomMeta.mode());
+  }
+
+  private static boolean isDuplicateSettlement(
+      Connection conn, int roomSerial, boolean ranked, PvpMatchStore.RoomMeta roomMeta)
+      throws SQLException {
+    if (roomMeta != null && "SETTLED".equals(roomMeta.state())) {
+      return true;
+    }
+    boolean managed = ranked || isManagedSettlementRoom(roomMeta);
+    return managed && PvpMatchStore.hasMatchHistoryForRoom(conn, roomSerial);
+  }
+
+  private static MatchSettlement rejectedSettlement(
+      Connection conn, int seasonId, int roomSerial, int winnerId, int loserId,
+      boolean draw, long now, PvpMatchStore.RoomMeta roomMeta) throws SQLException {
+    int wRating = PvpMatchStore.readRatingPoints(conn, seasonId, winnerId);
+    int lRating = PvpMatchStore.readRatingPoints(conn, seasonId, loserId);
+    if (roomMeta == null || !"SETTLED".equals(roomMeta.state())) {
+      PvpMatchStore.markRoomSettled(conn, roomSerial, now);
+    }
+    return new MatchSettlement(0L, roomSerial, winnerId, loserId, draw,
+        wRating, wRating, lRating, lRating, tierForRating(wRating), tierForRating(lRating));
+  }
+
   static MatchSettlement recordResult(
       Connection conn, int roomSerial, boolean ranked, int winnerId, int loserId,
       boolean draw, long now) throws SQLException {
     int seasonId = PvpMatchStore.activeSeasonId(conn);
+    PvpMatchStore.RoomMeta roomMeta = PvpMatchStore.loadRoomMeta(conn, roomSerial);
+    if (isDuplicateSettlement(conn, roomSerial, ranked, roomMeta)) {
+      return rejectedSettlement(conn, seasonId, roomSerial, winnerId, loserId, draw, now, roomMeta);
+    }
     boolean sameAccount = PvpMatchStore.sameAccount(conn, winnerId, loserId);
     if (ranked && sameAccount) {
-      int wRating = PvpMatchStore.readRatingPoints(conn, seasonId, winnerId);
-      int lRating = PvpMatchStore.readRatingPoints(conn, seasonId, loserId);
-      PvpMatchStore.markRoomSettled(conn, roomSerial, now);
-      return new MatchSettlement(0L, roomSerial, winnerId, loserId, draw,
-          wRating, wRating, lRating, lRating, tierForRating(wRating), tierForRating(lRating));
+      return rejectedSettlement(conn, seasonId, roomSerial, winnerId, loserId, draw, now, roomMeta);
     }
     int wBefore;
     int wAfter;
@@ -706,7 +737,6 @@ public final class PvpMatchService {
       PvpMatchStore.recordDailyMatchProgress(conn, day, winnerId, !draw, now);
       PvpMatchStore.recordDailyMatchProgress(conn, day, loserId, false, now);
     }
-    PvpMatchStore.RoomMeta roomMeta = PvpMatchStore.loadRoomMeta(conn, roomSerial);
     PvpMatchStore.markRoomSettled(conn, roomSerial, now);
     if (roomMeta != null && MODE_TOURN_PRELIM.equals(roomMeta.mode())) {
       applyPrelimSettlement(conn, DEFAULT_SEASON_ID, winnerId, loserId, draw, now);

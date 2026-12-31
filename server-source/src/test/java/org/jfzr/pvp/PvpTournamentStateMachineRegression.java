@@ -204,6 +204,18 @@ public final class PvpTournamentStateMachineRegression {
     check(Integer.valueOf(1).equals(send(dao, 1003, "Gamma", PvpMatchService.OP_JOIN_FINALS_ROOM).get("Result")),
         "eliminated player blocked from finals room");
 
+    // 4.1 锦标赛决赛房结算后禁止 OP_RETURN_ROOM 复活
+    int historyBeforeFinalsReturn = countMatchHistory(dao, finalsRoom);
+    check(Integer.valueOf(1).equals(send(dao, 1001, "Alpha", PvpMatchService.OP_RETURN_ROOM).get("Result")),
+        "finals winner return-room rejected");
+    check(Integer.valueOf(1).equals(send(dao, 1003, "Gamma", PvpMatchService.OP_RETURN_ROOM).get("Result")),
+        "finals loser return-room rejected");
+    check("SETTLED".equals(roomState(dao, finalsRoom)), "finals room stays SETTLED after return-room");
+    check("WINNER".equals(entryState(dao, 1001)) && "ELIMINATED".equals(entryState(dao, 1003)),
+        "finals entry states unchanged after return-room rejection");
+    check(countMatchHistory(dao, finalsRoom) == historyBeforeFinalsReturn,
+        "finals match history unchanged after return-room rejection");
+
     // 5. 校验全部 6 条已注册在线查询 + 2 条 S2C 目录查询
     verifyPopulatedQueries(dao, finalsRoom);
 
@@ -277,7 +289,7 @@ public final class PvpTournamentStateMachineRegression {
   }
 
   private static void playPrelimPair(
-      P12WaveStateDao dao, int winId, String winName, int loseId, String loseName) {
+      P12WaveStateDao dao, int winId, String winName, int loseId, String loseName) throws Exception {
     Map<String, Object> j1 = send(dao, winId, winName, PvpMatchService.OP_JOIN_PRELIM);
     check(Integer.valueOf(0).equals(j1.get("Result")), winName + " prelim join");
     Map<String, Object> j2 = send(dao, loseId, loseName, PvpMatchService.OP_JOIN_PRELIM);
@@ -287,6 +299,15 @@ public final class PvpTournamentStateMachineRegression {
     check(Integer.valueOf(1).equals(send(dao, winId, winName, PvpMatchService.OP_CANCEL_PRELIM).get("Result")),
         "cancel prelim blocked while in active prelim room");
     PvpMatchService.settleMatch(dao, roomSerial, winId, loseId, false);
+    // 用例 B：预赛房结算后禁止 OP_RETURN_ROOM 复活
+    int historyBefore = countMatchHistory(dao, roomSerial);
+    check(Integer.valueOf(1).equals(send(dao, winId, winName, PvpMatchService.OP_RETURN_ROOM).get("Result")),
+        "prelim winner return-room rejected");
+    check(Integer.valueOf(1).equals(send(dao, loseId, loseName, PvpMatchService.OP_RETURN_ROOM).get("Result")),
+        "prelim loser return-room rejected");
+    check("SETTLED".equals(roomState(dao, roomSerial)), "prelim room stays SETTLED after return-room");
+    check(countMatchHistory(dao, roomSerial) == historyBefore,
+        "prelim match history unchanged after return-room rejection");
   }
 
   private static void testLegacyTableCompatibility(Database db) throws Exception {
@@ -341,6 +362,28 @@ public final class PvpTournamentStateMachineRegression {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
+  private static String roomState(P12WaveStateDao dao, int roomSerial) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT state FROM pvp_room WHERE room_serial=?")) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
+  private static int countMatchHistory(P12WaveStateDao dao, int roomSerial) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?")) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
       }
     }
   }
