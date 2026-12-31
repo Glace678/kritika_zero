@@ -293,11 +293,13 @@ public final class Session {
   }
 
   public void accountId(long inputAccountId) {
-    if (this.accountId != inputAccountId) {
-      discardAccountMana();
-      this.secondPasswordAuthenticated = false;
+    synchronized (this.detachLock) {
+      if (this.accountId != inputAccountId) {
+        discardAccountMana();
+        this.secondPasswordAuthenticated = false;
+      }
+      this.accountId = inputAccountId;
     }
-    this.accountId = inputAccountId;
   }
 
   public String account() {
@@ -306,74 +308,87 @@ public final class Session {
 
   public void account(String accountName) {
     String next = accountName == null ? "" : accountName;
-    if (!this.account.equals(next)) {
-      discardAccountMana();
-      this.secondPasswordAuthenticated = false;
-      if (!this.account.isEmpty() || next.isEmpty()) {
-        this.accountId = -1L;
+    synchronized (this.detachLock) {
+      if (!this.account.equals(next)) {
+        discardAccountMana();
+        this.secondPasswordAuthenticated = false;
+        if (!this.account.isEmpty() || next.isEmpty()) {
+          this.accountId = -1L;
+        }
       }
+      this.account = next;
     }
-    this.account = next;
   }
 
   /** Called only after findByLoginAndName confirmed an owned character. */
   public void selectCharacter(CharacterDao.Character role) {
-    if (account.isBlank() || role == null || role.accountId() <= 0
-        || role.id() <= 0 || role.id() > Integer.MAX_VALUE
-        || role.slot() < 0 || role.slot() >= roleMana.length) {
-      throw new IllegalArgumentException("Invalid character seat");
-    }
-    if (this.accountId > 0L && role.accountId() != this.accountId) {
-      throw new IllegalStateException("Character account mismatch with bound session accountId");
-    }
-    if (manaOwnerId > 0 && role.accountId() != manaOwnerId) {
-      throw new IllegalStateException("Character account changed without a new login");
-    }
-    int id = Math.toIntExact(role.id());
-    if (selectedManaSlot >= 0 && characterId == id) {
-      if (role.slot() != selectedManaSlot) {
-        throw new IllegalStateException("Selected character changed slot");
+    synchronized (this.detachLock) {
+      if (this.revoked) {
+        throw new IllegalStateException("Session has been revoked");
       }
-      return;
-    }
-    for (int index = 0; index < roleMana.length; index++) {
-      ManaSeat old = roleMana[index];
-      if (old != null && old.character() == id && index != role.slot()) {
-        throw new IllegalStateException("Inconsistent character slot");
+      if (account.isBlank() || role == null || role.accountId() <= 0
+          || role.id() <= 0 || role.id() > Integer.MAX_VALUE
+          || role.slot() < 0 || role.slot() >= roleMana.length) {
+        throw new IllegalArgumentException("Invalid character seat");
       }
+      if (this.accountId > 0L && role.accountId() != this.accountId) {
+        throw new IllegalStateException("Character account mismatch with bound session accountId");
+      }
+      if (manaOwnerId > 0 && role.accountId() != manaOwnerId) {
+        throw new IllegalStateException("Character account changed without a new login");
+      }
+      int id = Math.toIntExact(role.id());
+      if (selectedManaSlot >= 0 && characterId == id) {
+        if (role.slot() != selectedManaSlot) {
+          throw new IllegalStateException("Selected character changed slot");
+        }
+        return;
+      }
+      for (int index = 0; index < roleMana.length; index++) {
+        ManaSeat old = roleMana[index];
+        if (old != null && old.character() == id && index != role.slot()) {
+          throw new IllegalStateException("Inconsistent character slot");
+        }
+      }
+      characterId(id);
+      this.accountId = role.accountId();
+      manaOwnerId = role.accountId();
+      selectedManaSlot = role.slot();
+      ManaSeat seat = roleMana[selectedManaSlot];
+      // A different character occupying a recycled slot must not inherit the previous balance.
+      combatPlayerMp = seat != null && seat.character() == id ? seat.balance() : -1.0;
     }
-    characterId(id);
-    this.accountId = role.accountId();
-    manaOwnerId = role.accountId();
-    selectedManaSlot = role.slot();
-    ManaSeat seat = roleMana[selectedManaSlot];
-    // A different character occupying a recycled slot must not inherit the previous balance.
-    combatPlayerMp = seat != null && seat.character() == id ? seat.balance() : -1.0;
   }
 
   /** Read-only projection: a newly registered actor has no combat balance until the first cast. */
   public double sceneMp(String login, CharacterDao.Character role, int serial) {
-    if (role == null || !account.equals(login) || selectedManaSlot < 0
-        || role.slot() != selectedManaSlot || role.id() != characterId
-        || role.accountId() != manaOwnerId || serial <= 0 || serial != village.playerSerial()) {
-      throw new IllegalArgumentException("Unbound scene actor");
+    synchronized (this.detachLock) {
+      if (role == null || !account.equals(login) || selectedManaSlot < 0
+          || role.slot() != selectedManaSlot || role.id() != characterId
+          || role.accountId() != manaOwnerId || serial <= 0 || serial != village.playerSerial()) {
+        throw new IllegalArgumentException("Unbound scene actor");
+      }
+      return combatPlayerMp;
     }
-    return combatPlayerMp;
   }
 
   private void rememberSelectedMana() {
-    if (selectedManaSlot >= 0 && characterId > 0) {
-      roleMana[selectedManaSlot] = new ManaSeat(characterId, combatPlayerMp);
+    synchronized (this.detachLock) {
+      if (selectedManaSlot >= 0 && characterId > 0) {
+        roleMana[selectedManaSlot] = new ManaSeat(characterId, combatPlayerMp);
+      }
+      selectedManaSlot = -1;
+      combatPlayerMp = -1.0;
     }
-    selectedManaSlot = -1;
-    combatPlayerMp = -1.0;
   }
 
   private void discardAccountMana() {
-    java.util.Arrays.fill(roleMana, null);
-    manaOwnerId = -1L;
-    selectedManaSlot = -1;
-    combatPlayerMp = -1.0;
+    synchronized (this.detachLock) {
+      java.util.Arrays.fill(roleMana, null);
+      manaOwnerId = -1L;
+      selectedManaSlot = -1;
+      combatPlayerMp = -1.0;
+    }
   }
 
   public int characterId() {
@@ -381,12 +396,17 @@ public final class Session {
   }
 
   public void characterId(int inputCharacterId) {
-    if (this.characterId != inputCharacterId) {
-      rememberSelectedMana();
-      leaveStageRoom();
-      resetCharacterRuntimeState();
-      this.characterId = inputCharacterId;
-      this.characterDetachClaimed.set(inputCharacterId <= 0);
+    synchronized (this.detachLock) {
+      if (this.revoked && inputCharacterId > 0) {
+        throw new IllegalStateException("Session has been revoked");
+      }
+      if (this.characterId != inputCharacterId) {
+        rememberSelectedMana();
+        leaveStageRoom();
+        resetCharacterRuntimeState();
+        this.characterId = inputCharacterId;
+        this.characterDetachClaimed.set(inputCharacterId <= 0);
+      }
     }
   }
 
@@ -440,8 +460,10 @@ public final class Session {
   }
 
   public void revoke() {
-    this.revoked = true;
-    this.secondPasswordAuthenticated = false;
+    synchronized (this.detachLock) {
+      this.revoked = true;
+      this.secondPasswordAuthenticated = false;
+    }
   }
 
   public boolean isRevoked() {
