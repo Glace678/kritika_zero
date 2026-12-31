@@ -89,6 +89,11 @@ public final class ZenithLedgerRegression {
       int nonSoloGuildChecks = nonSoloGuildCreationLedger();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
           fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloGuildChecks,
+
+      int liveTradeChecks = liveTradeZenithLedger();
+      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
+          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks
+              + cashStorageChecks + liveTradeChecks,
           fx.value(JOURNAL));
     }
   }
@@ -2583,5 +2588,234 @@ public final class ZenithLedgerRegression {
       }
     }
     return checks[0];
+
+  private static int liveTradeZenithLedger() throws Exception {
+    int total = 0;
+    try (var fx = new LedgerFixture()) {
+      fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      new P12WaveStateDao(fx.db).runAtomic(false, conn -> null);
+      liveTradeCurrencyAndFee(fx);
+      liveTradeItemsSplitAndUidCollision(fx);
+      liveTradeRollbackAndReplay(fx);
+      fx.audit();
+      total += fx.checks();
+    }
+    try (var fx = new LedgerFixture()) {
+      fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      liveTradeLegacyFallbackDisabled(fx);
+      total += fx.checks();
+    }
+    return total;
+  }
+
+  private static void liveTradeCurrencyAndFee(LedgerFixture fx) throws Exception {
+    fx.exec("UPDATE game_character SET gold=5000, dia=200 WHERE id=1");
+    fx.exec("UPDATE game_character SET gold=1000, dia=0 WHERE id=2");
+    var chA = new EmbeddedChannel();
+    var chB = new EmbeddedChannel();
+    try {
+      Session onlineAlice = new Session("live-ledger-a", chA, null);
+      onlineAlice.account("LedgerAlice");
+      onlineAlice.characterId(1);
+      Session onlineBob = new Session("live-ledger-b", chB, null);
+      onlineBob.account("LedgerBob");
+      onlineBob.characterId(2);
+      var dao = new P12WaveStateDao(fx.db);
+      var svc = new TradeTransactionService(fx.db);
+      var openRes = new HashMap<String, Object>();
+      P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+          LedgerFixture.signed(0xFDC8, RoleListBuilder.wstr("LedgerBob")), openRes);
+      fx.check("LedgerBob".equals(openRes.get("Target")), "live currency trade opened");
+      var ansRes = new HashMap<String, Object>();
+      P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+          LedgerFixture.signed(0xA631, ints(0)), ansRes);
+      fx.check(!Integer.valueOf(1).equals(ansRes.get("Result")), "live currency trade accepted");
+      var putRes = new HashMap<String, Object>();
+      P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+          LedgerFixture.signed(0x410E, ints(1000, 100)), putRes);
+      fx.check(Integer.valueOf(1000).equals(putRes.get("Gold"))
+          && Integer.valueOf(100).equals(putRes.get("Dia")), "live currency offer escrowed");
+      var active = svc.getActiveTradeForCharacter(1L);
+      String tradeId = active.tradeId();
+      int ver = active.version();
+      fx.exec("UPDATE trade_sessions SET offer_updated_ms = offer_updated_ms - 5000 WHERE trade_id=?", tradeId);
+      var firstRes = new HashMap<String, Object>();
+      P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem",
+          LedgerFixture.signed(0xD57C, ints(ver)), firstRes);
+      fx.check("LedgerAlice".equals(firstRes.get("Confirmer")), "live currency firstConfirm");
+      var secondRes = new HashMap<String, Object>();
+      P12SocialService.handleWave3(dao, 2, onlineBob, "TradeSystem",
+          LedgerFixture.signed(0x5005, ints(ver + 1)), secondRes);
+      fx.check(Integer.valueOf(0).equals(secondRes.get("Result")), "live currency secondConfirm settled");
+      fx.wallet(1, 4000, 100);
+      fx.wallet(2, 2000, 95);
+      String key = "trade:" + tradeId;
+      long txId = fx.value(
+          "SELECT tx_id FROM economy_ledger_tx WHERE reason_opcode=0x5005 AND request_key=?", key);
+      fx.check(fx.value(JOURNAL + " WHERE tx_id=?", txId) == 10L, "live trade 10 journal rows");
+      fx.check(fx.value(JOURNAL + " WHERE tx_id=? AND asset_type='GOLD'", txId) == 4L, "4 GOLD rows");
+      fx.check(fx.value(JOURNAL + " WHERE tx_id=? AND asset_type='DIA'", txId) == 6L, "6 DIA rows");
+      for (String asset : new String[] {"GOLD", "DIA"}) {
+        long escrowNet = fx.value("""
+            SELECT coalesce(sum(CASE
+              WHEN sink_account=? AND side=1 THEN delta_amount
+              WHEN source_account=? AND side=-1 THEN delta_amount
+              ELSE 0 END), 0)
+            FROM economy_double_entry_journal WHERE tx_id=? AND asset_type=?
+            """, key, key, txId, asset);
+        fx.check(escrowNet == 0L, "live trade escrow net zero for " + asset);
+      }
+      fx.check(fx.value(
+          "SELECT balance FROM economy_system_account WHERE account='system:trade_fee' AND asset='DIA'") == 5L,
+          "live trade DIA fee accumulated to 5");
+    } finally {
+      chA.finishAndReleaseAll();
+      chB.finishAndReleaseAll();
+    }
+  }
+
+  private static void liveTradeItemsSplitAndUidCollision(LedgerFixture fx) throws Exception {
+    fx.insert(1, 0, 0, 7101L, 3, 1);
+    fx.insert(1, 1, 0, 7102L, 2, 10);
+    fx.insert(2, 0, 0, 7201L, 3, 1);
+    var svc = new TradeTransactionService(fx.db);
+    String tradeId = svc.beginOpenTrade(1L, 2L, "LedgerBob").tradeId();
+    svc.putItem(1L, tradeId, 0, 0, 1, 7101L);
+    svc.putItem(1L, tradeId, 1, 0, 4, 7102L);
+    svc.putItem(2L, tradeId, 0, 0, 1, 7201L);
+    // Inject UID collision for 7201 while it is HELD in escrow so commit must reallocate its UID.
+    fx.insert(3, 0, 0, 7201L, 3, 1);
+    int ver = svc.getSession(tradeId).version();
+    fx.exec("UPDATE trade_sessions SET offer_updated_ms = offer_updated_ms - 5000 WHERE trade_id=?", tradeId);
+    svc.firstConfirm(1L, tradeId, ver);
+    var settled = svc.secondConfirmAndSettle(2L, tradeId, ver + 1);
+    fx.check("COMMITTED".equals(settled.status()), "item/split/collision trade committed");
+    long splitPotionUid = fx.value("""
+        SELECT COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)),0),id)
+        FROM character_inventory WHERE character_id=2 AND item_id='Potion' AND stack_count=4
+        """);
+    long reallocatedBladeUid = fx.value("""
+        SELECT COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)),0),id)
+        FROM character_inventory WHERE character_id=1 AND item_id='Blade'
+        """);
+    fx.check(splitPotionUid != 7102L, "split stack received distinct UID");
+    fx.check(reallocatedBladeUid != 7201L, "colliding blade UID was reallocated");
+    StockIdentity.assertStack(fx.observer, 2L, 7101L, "Blade", 1);
+    StockIdentity.assertStack(fx.observer, 2L, splitPotionUid, "Potion", 4);
+    StockIdentity.assertStack(fx.observer, 1L, 7102L, "Potion", 6);
+    StockIdentity.assertStack(fx.observer, 1L, reallocatedBladeUid, "Blade", 1);
+    long txId = fx.value(
+        "SELECT tx_id FROM economy_ledger_tx WHERE reason_opcode=0x5005 AND request_key=?",
+        "trade:" + tradeId);
+    fx.check(fx.value(JOURNAL + " WHERE tx_id=?", txId) == 6L, "3 transferred items = 6 journal rows");
+    fx.check(fx.value(JOURNAL
+        + " WHERE tx_id=? AND source_account='character:1' AND sink_account='character:2'"
+        + " AND asset_type='ITEM:Blade' AND item_uid=7101 AND side=1 AND delta_amount=1", txId) == 1L,
+        "full blade transfer recorded");
+    fx.check(fx.value(JOURNAL
+        + " WHERE tx_id=? AND source_account='character:1' AND sink_account='character:2'"
+        + " AND asset_type='ITEM:Potion' AND item_uid=? AND side=1 AND delta_amount=4",
+        txId, splitPotionUid) == 1L, "split potion transfer recorded with split UID");
+    fx.check(fx.value(JOURNAL
+        + " WHERE tx_id=? AND source_account='character:2' AND sink_account='character:1'"
+        + " AND asset_type='ITEM:Blade' AND item_uid=? AND side=1 AND delta_amount=1",
+        txId, reallocatedBladeUid) == 1L, "colliding blade transfer recorded with reallocated UID");
+    fx.check(fx.value(JOURNAL + " WHERE tx_id=? AND item_uid=7201", txId) == 0L,
+        "old collided UID absent from journal");
+  }
+
+  private static void liveTradeRollbackAndReplay(LedgerFixture fx) throws Exception {
+    fx.insert(1, 0, 5, 7301L, 3, 1);
+    var svc = new TradeTransactionService(fx.db);
+    String tradeId = svc.beginOpenTrade(1L, 2L, "LedgerBob").tradeId();
+    svc.putCurrencyOffer(1L, tradeId, 300L, 40L);
+    svc.putCurrencyOffer(2L, tradeId, 200L, 20L);
+    svc.putItem(1L, tradeId, 0, 5, 1, 7301L);
+    int ver = svc.getSession(tradeId).version();
+    fx.exec("UPDATE trade_sessions SET offer_updated_ms = offer_updated_ms - 5000 WHERE trade_id=?", tradeId);
+    svc.firstConfirm(1L, tradeId, ver);
+    long txCountBefore = fx.value("SELECT count(*) FROM economy_ledger_tx");
+    long journalBefore = fx.value(JOURNAL);
+    long aliceGoldBefore = fx.value("SELECT gold FROM game_character WHERE id=1");
+    long aliceDiaBefore = fx.value("SELECT dia FROM game_character WHERE id=1");
+    long bobGoldBefore = fx.value("SELECT gold FROM game_character WHERE id=2");
+    long bobDiaBefore = fx.value("SELECT dia FROM game_character WHERE id=2");
+    fx.exec("CREATE TRIGGER fail_live_trade_ledger BEFORE INSERT ON economy_double_entry_journal "
+        + "BEGIN SELECT RAISE(ABORT, 'injected live trade ledger failure'); END");
+    boolean failed = false;
+    try {
+      svc.secondConfirmAndSettle(2L, tradeId, ver + 1);
+    } catch (SQLException expected) {
+      failed = expected.getMessage().contains("injected live trade ledger failure");
+    } finally {
+      fx.exec("DROP TRIGGER fail_live_trade_ledger");
+    }
+    fx.check(failed, "ledger trigger aborted live trade settlement");
+    fx.check("FIRST_CONFIRMED".equals(svc.getSession(tradeId).status()),
+        "trade_sessions rolled back to FIRST_CONFIRMED");
+    fx.check(fx.value("SELECT count(*) FROM trade_escrow_items WHERE trade_id=? AND state='HELD'", tradeId) == 1L,
+        "trade_escrow_items remained HELD");
+    fx.check(fx.value("SELECT count(*) FROM trade_escrow_currency WHERE trade_id=? AND state='HELD'", tradeId) == 4L,
+        "trade_escrow_currency remained HELD");
+    fx.wallet(1, aliceGoldBefore, aliceDiaBefore);
+    fx.wallet(2, bobGoldBefore, bobDiaBefore);
+    fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE item_serial=7301") == 0L,
+        "escrowed item not partially restored");
+    fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx") == txCountBefore,
+        "no orphan economy_ledger_tx header");
+    fx.check(fx.value(JOURNAL) == journalBefore, "no partial journal rows");
+
+    var retry = svc.secondConfirmAndSettle(2L, tradeId, ver + 1);
+    fx.check("COMMITTED".equals(retry.status()), "retry after trigger removal succeeded");
+    fx.wallet(1, aliceGoldBefore + 200L, aliceDiaBefore + 19L);
+    fx.wallet(2, bobGoldBefore + 300L, bobDiaBefore + 38L);
+    StockIdentity.assertStack(fx.observer, 2L, 7301L, "Blade", 1);
+    fx.check(fx.value(
+        "SELECT balance FROM economy_system_account WHERE account='system:trade_fee' AND asset='DIA'") == 8L,
+        "bilateral live trade DIA fees accumulated (5 + 3 = 8)");
+
+    boolean duplicateRejected = false;
+    try (var tx = new WriteTxn(fx.observer)) {
+      try {
+        TradeJournal.recordLiveSettlement(fx.observer, tradeId, 1L, 2L,
+            new long[] {300L, 40L}, new long[] {200L, 20L},
+            new long[] {aliceGoldBefore + 300L, aliceDiaBefore + 40L},
+            new long[] {bobGoldBefore + 200L, bobDiaBefore + 20L},
+            new long[] {aliceGoldBefore + 200L, aliceDiaBefore + 19L},
+            new long[] {bobGoldBefore + 300L, bobDiaBefore + 38L},
+            List.of());
+      } catch (BusinessRejectionException expected) {
+        duplicateRejected = true;
+      }
+      tx.rollback();
+    }
+    fx.check(duplicateRejected, "duplicate trade request_key rejected");
+  }
+
+  private static void liveTradeLegacyFallbackDisabled(LedgerFixture fx) throws Exception {
+    fx.exec("UPDATE game_character SET gold=5000, dia=200 WHERE id=1");
+    fx.exec("UPDATE game_character SET gold=1000, dia=0 WHERE id=2");
+    fx.insert(1, 0, 0, 7401L, 3, 1);
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      fx.check(!UnifiedGameLedgerRepository.enabled(), "ledger disabled under legacyFallback=true");
+      var svc = new TradeTransactionService(fx.db);
+      String tradeId = svc.beginOpenTrade(1L, 2L, "LedgerBob").tradeId();
+      svc.putCurrencyOffer(1L, tradeId, 500L, 100L);
+      svc.putItem(1L, tradeId, 0, 0, 1, 7401L);
+      int ver = svc.getSession(tradeId).version();
+      fx.exec("UPDATE trade_sessions SET offer_updated_ms = offer_updated_ms - 5000 WHERE trade_id=?", tradeId);
+      svc.firstConfirm(1L, tradeId, ver);
+      var settled = svc.secondConfirmAndSettle(2L, tradeId, ver + 1);
+      fx.check("COMMITTED".equals(settled.status()), "legacyFallback live trade committed");
+      fx.wallet(1, 4500, 100);
+      fx.wallet(2, 1500, 95);
+      fx.check(fx.value("SELECT character_id FROM character_inventory WHERE item_serial=7401") == 2L,
+          "legacyFallback item transferred to Bob");
+      fx.check(!StockIdentity.table(fx.observer, "economy_double_entry_journal"),
+          "legacyFallback did not create or write ledger tables");
+    } finally {
+      System.clearProperty("jfzr.ledger.legacyFallback");
+    }
   }
 }
