@@ -97,7 +97,7 @@ final class GmCharacterOperations {
             connection -> {
               GmDataOperations.ensureSchema(connection);
               ServerTuning.validateSingleValue(key, value);
-              Map<String, Double> current = services.tuning().snapshot();
+              Map<String, Double> current = ServerTuning.snapshotInTx(connection);
               double before = current.getOrDefault(key, ServerTuning.DEFAULT.get(key));
               Map<String, Double> next = new LinkedHashMap<>(current);
               next.put(key, value);

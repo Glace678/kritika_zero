@@ -810,7 +810,7 @@ public final class LiveGmOperator {
     String rateKey = flat.get("key");
     double rateValue = Double.parseDouble(flat.get("value"));
     ServerTuning.validateSingleValue(rateKey, rateValue);
-    Map<String, Double> next = new LinkedHashMap<>(tuning.snapshot());
+    Map<String, Double> next = new LinkedHashMap<>(ServerTuning.snapshotInTx(connection));
     next.put(rateKey, rateValue);
     ServerTuning.validateSnapshot(next);
     update(

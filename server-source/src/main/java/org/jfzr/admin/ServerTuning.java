@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整默认值时验证两个相互隔离的合法配置实例。
 package org.jfzr.admin;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
 import org.jfzr.data.Database;
@@ -80,6 +82,37 @@ public final class ServerTuning {
 
   Map<String, Double> snapshot() {
     return values;
+  }
+
+  static Map<String, Double> snapshotInTx(Connection connection) throws SQLException {
+    Map<String, Double> merged = new LinkedHashMap<>(DEFAULT);
+    for (var row : AdminSupport.rows(connection, "SELECT key,value FROM p9_server_live_config")) {
+      String key = String.valueOf(row.get("key"));
+      if (!DEFAULT.containsKey(key)) {
+        continue;
+      }
+      if (!(row.get("value") instanceof Number number)) {
+        throw new SQLException("Persisted server setting must be numeric: " + key);
+      }
+      double value = number.doubleValue();
+      if (isValidSingleValue(key, value)) {
+        merged.put(key, value);
+      }
+    }
+    return Map.copyOf(merged);
+  }
+
+  private static boolean isValidSingleValue(String key, double value) {
+    if (!DEFAULT.containsKey(key) || !Double.isFinite(value)) {
+      return false;
+    }
+    if (TOGGLE_KEYS.contains(key)) {
+      return value == 0 || value == 1;
+    }
+    if (THRESHOLD_KEYS.contains(key)) {
+      return value > 0 && value <= 1000;
+    }
+    return value >= .1 && value <= 100;
   }
 
   void replaceSnapshot(Map<String, Double> candidate) {
