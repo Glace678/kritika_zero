@@ -330,19 +330,7 @@ final class ConsoleData {
         return List.copyOf(history);
       }
     }
-    List<Map<String, Object>> auditRows = gm.recentAudit();
-    if (role == AdminAuth.Role.SUPER_ADMIN) {
-      return auditRows;
-    }
-    List<Map<String, Object>> redacted = new ArrayList<>(auditRows.size());
-    for (Map<String, Object> row : auditRows) {
-      var copy = new LinkedHashMap<>(row);
-      if (copy.containsKey("rollback_token")) {
-        copy.put("rollback_token", "");
-      }
-      redacted.add(copy);
-    }
-    return redacted;
+    return gm.recentAudit(role);
   }
 
   private List<?> findCharacters(Map<String, String> query) throws Exception {

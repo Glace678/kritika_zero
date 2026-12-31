@@ -147,6 +147,7 @@ public final class LiveGmAndBanRegression {
         verifyGmRoleCaseNormalizationAndMigration(db, sessions, dir);
         verifyGmRoleCaseNormalizationAndRevocation(db, sessions, base);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
+        verifyRecentAuditRoleRedaction(adminClient, base, aCookie, csrf);
         verifyConsoleSessionAudit(db, adminClient, base, aCookie, csrf);
         verifySecurityDenialAndViewAudit(db, base);
       }
@@ -3236,6 +3237,97 @@ public final class LiveGmAndBanRegression {
       ok(
           Boolean.TRUE.equals(verifyMethod.invoke(null, connection3)),
           "persistent admin audit chain valid");
+    }
+  }
+
+  private static void verifyRecentAuditRoleRedaction(
+      HttpClient adminClient, String base, String aCookie, String csrf) throws Exception {
+    var rateRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rates", "key", "experience", "value", "2.25"));
+    ok(rateRes.statusCode() == 200 && rateRes.body().contains("\"ok\":true"), "rates update for redaction ok");
+    String rateRb = extractJsonString(rateRes.body(), "rollbackToken");
+    ok(rateRb != null && rateRb.startsWith("rb_rate_"), "rates rollback token issued for redaction check");
+
+    try {
+      LiveGmOperator gm = LiveGmOperator.activeInstance();
+      Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+      var recentAuditByRole = LiveGmOperator.class.getMethod("recentAudit", roleClass);
+      @SuppressWarnings({"unchecked", "rawtypes"})
+      Object gmOperatorRole = Enum.valueOf((Class<Enum>) roleClass, "GM_OPERATOR");
+      @SuppressWarnings({"unchecked", "rawtypes"})
+      Object viewerRole = Enum.valueOf((Class<Enum>) roleClass, "VIEWER");
+      @SuppressWarnings({"unchecked", "rawtypes"})
+      Object superAdminRole = Enum.valueOf((Class<Enum>) roleClass, "SUPER_ADMIN");
+
+      for (Object role : Arrays.asList(gmOperatorRole, viewerRole, null)) {
+        @SuppressWarnings("unchecked")
+        var rows = (List<Map<String, Object>>) recentAuditByRole.invoke(gm, role);
+        ok(!rows.isEmpty(), "recentAudit(" + role + ") returns rows");
+        ok(
+            rows.stream().anyMatch(r -> "rates".equals(String.valueOf(r.get("event")))),
+            "recentAudit(" + role + ") includes rates audit row");
+        ok(
+            rows.stream().allMatch(r -> "".equals(r.get("rollback_token"))),
+            "recentAudit(" + role + ") redacts all rollback_token values to empty string");
+      }
+
+      @SuppressWarnings("unchecked")
+      var superRows = (List<Map<String, Object>>) recentAuditByRole.invoke(gm, superAdminRole);
+      var defaultRows = gm.recentAudit();
+      ok(
+          superRows.stream().anyMatch(r -> rateRb.equals(r.get("rollback_token"))),
+          "recentAudit(SUPER_ADMIN) preserves rb_ rollback_token");
+      ok(
+          defaultRows.stream().anyMatch(r -> rateRb.equals(r.get("rollback_token"))),
+          "recentAudit() preserves rb_ rollback_token");
+
+      var adminAudit = get(adminClient, base + "/api/view?view=audit", aCookie);
+      ok(
+          adminAudit.statusCode() == 200 && adminAudit.body().contains(rateRb),
+          "HTTP /api/view?view=audit for SUPER_ADMIN includes rollback_token");
+
+      var opClient = HttpClient.newHttpClient();
+      var opLogin =
+          post(
+              opClient,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+      ok(opLogin.statusCode() == 200, "operator login 200 for audit view redaction check");
+      var opAudit = get(opClient, base + "/api/view?view=audit", extractCookie(opLogin));
+      ok(
+          opAudit.statusCode() == 200
+              && !opAudit.body().contains(rateRb)
+              && !opAudit.body().contains("\"rb_rate_")
+              && opAudit.body().contains("\"rollback_token\":\"\""),
+          "HTTP /api/view?view=audit for GM_OPERATOR redacts rollback_token");
+
+      var viewerClient = HttpClient.newHttpClient();
+      var viewerLogin =
+          post(
+              viewerClient,
+              base + "/api/login",
+              null,
+              null,
+              form("user", "viewer", "password", "View-Strong#2026!LiveGM"));
+      ok(viewerLogin.statusCode() == 200, "viewer login 200 for audit view RBAC check");
+      var viewerAudit = get(viewerClient, base + "/api/view?view=audit", extractCookie(viewerLogin));
+      ok(viewerAudit.statusCode() == 403, "HTTP /api/view?view=audit for VIEWER denied 403");
+    } finally {
+      var rbRes =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form("action", "rollback", "token", rateRb));
+      ok(rbRes.statusCode() == 200, "rates rollback after redaction check ok");
     }
   }
 
