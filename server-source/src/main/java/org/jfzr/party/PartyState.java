@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -164,10 +165,17 @@ final class PartyState {
   final StageReferences.Maze maze;
   final Function<Session, MemberProfile> profileResolver;
   final PartyDungeonSync dungeonSync;
+  private record CachedProfile(MemberProfile profile, long cachedAtNs) {}
+
+  private record CachedInvitePlayerList(List<MemberSnapshot> candidates, long cachedAtNs) {}
+
   final Map<Integer, MutableParty> parties = new LinkedHashMap<>();
   final Map<Integer, MutableParty> byMember = new LinkedHashMap<>();
   final Map<String, InviteRecord> pendingInvites = new LinkedHashMap<>();
   final Map<String, JoinRequestRecord> pendingJoins = new LinkedHashMap<>();
+  final ConcurrentHashMap<Integer, CachedProfile> profileCache = new ConcurrentHashMap<>();
+  final ConcurrentHashMap<Integer, CachedInvitePlayerList> invitePlayerListCache =
+      new ConcurrentHashMap<>();
   int nextPartySerial = 1;
 
   PartyState(
@@ -347,6 +355,7 @@ final class PartyState {
   }
 
   void bridgeLeaveRoom(int charId) {
+    invalidateCharacterCaches(charId);
     roomInvites.act(charId, "/room leave", knownStage, System.nanoTime());
   }
 
@@ -374,12 +383,75 @@ final class PartyState {
     }
   }
 
+  void invalidateProfileCache(int charId) {
+    if (charId > 0) {
+      profileCache.remove(charId);
+    }
+  }
+
+  void invalidatePlayerListCache(int charId) {
+    if (charId > 0) {
+      invitePlayerListCache.remove(charId);
+    }
+  }
+
+  void invalidateCharacterCaches(int charId) {
+    invalidateProfileCache(charId);
+    invalidatePlayerListCache(charId);
+  }
+
+  List<MemberSnapshot> cachedInvitePlayerList(int requesterCharId, long nowNs) {
+    if (requesterCharId <= 0) {
+      return null;
+    }
+    CachedInvitePlayerList cached = invitePlayerListCache.get(requesterCharId);
+    if (cached == null) {
+      return null;
+    }
+    if (isExpired(cached.cachedAtNs(), nowNs, PartyModels.PLAYER_LIST_COOLDOWN_NS)) {
+      invitePlayerListCache.remove(requesterCharId, cached);
+      return null;
+    }
+    return cached.candidates();
+  }
+
+  void cacheInvitePlayerList(int requesterCharId, List<MemberSnapshot> candidates, long nowNs) {
+    if (requesterCharId <= 0) {
+      return;
+    }
+    if (invitePlayerListCache.size() >= PartyModels.PLAYER_LIST_CACHE_MAX_ENTRIES) {
+      invitePlayerListCache.entrySet().removeIf(
+          e -> isExpired(e.getValue().cachedAtNs(), nowNs, PartyModels.PLAYER_LIST_COOLDOWN_NS));
+      if (invitePlayerListCache.size() >= PartyModels.PLAYER_LIST_CACHE_MAX_ENTRIES) {
+        invitePlayerListCache.clear();
+      }
+    }
+    invitePlayerListCache.put(requesterCharId, new CachedInvitePlayerList(candidates, nowNs));
+  }
+
   /** Must be called outside synchronized(state) because profileResolver may query CharacterDao. */
   MemberProfile resolveProfile(Session memberSession) {
     if (memberSession == null) {
       return null;
     }
-    MemberProfile resolved = profileResolver == null ? null : profileResolver.apply(memberSession);
+    if (profileResolver == null) {
+      return defaultProfile(memberSession);
+    }
+    int charId = memberSession.characterId();
+    long nowNs = nowNs();
+    if (charId > 0) {
+      CachedProfile cached = profileCache.get(charId);
+      if (cached != null && !isExpired(cached.cachedAtNs(), nowNs, PartyModels.PROFILE_CACHE_TTL_NS)) {
+        return cached.profile();
+      }
+    }
+    MemberProfile resolved = profileResolver.apply(memberSession);
+    MemberProfile normalized = normalizeProfile(memberSession, resolved);
+    cacheResolvedProfile(charId, normalized, nowNs);
+    return normalized;
+  }
+
+  private MemberProfile normalizeProfile(Session memberSession, MemberProfile resolved) {
     if (resolved == null) {
       return defaultProfile(memberSession);
     }
@@ -403,6 +475,20 @@ final class PartyState {
         Math.max(0, resolved.fatigue()),
         Math.max(0, resolved.benefitType()),
         resolved.isOvercome());
+  }
+
+  private void cacheResolvedProfile(int charId, MemberProfile profile, long nowNs) {
+    if (charId <= 0) {
+      return;
+    }
+    if (profileCache.size() >= PartyModels.PROFILE_CACHE_MAX_ENTRIES) {
+      profileCache.entrySet().removeIf(
+          e -> isExpired(e.getValue().cachedAtNs(), nowNs, PartyModels.PROFILE_CACHE_TTL_NS));
+      if (profileCache.size() >= PartyModels.PROFILE_CACHE_MAX_ENTRIES) {
+        profileCache.clear();
+      }
+    }
+    profileCache.put(charId, new CachedProfile(profile, nowNs));
   }
 
   static MemberProfile defaultProfile(Session memberSession) {
@@ -568,6 +654,7 @@ final class PartyState {
       Session active = findSessionByCharId(charId);
       if (charId != skipAutoReconcileCharId && active != null) {
         it.remove();
+        invalidateCharacterCaches(charId);
         dungeonSync.markMemberReconnected(p.serial, charId);
         MutableMember member = p.members.get(charId);
         if (member != null) {
