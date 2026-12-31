@@ -87,7 +87,9 @@ public final class ChaosTower {
         && db != null
         && plan != null
         && !plan.floors().isEmpty()) {
-      int resolved = resolveDifficulty(db, plan, ownerCharacterId, requestedDifficulty);
+      int resolved =
+          ChaosTowerPlanFiles.clampDifficultyToUnlocked(
+              db, plan, ownerCharacterId, requestedDifficulty);
       List<Floor> targetFloors = plan.floors().get(resolved);
       if (targetFloors != null && targetFloors.size() == itinerary.size()) {
         this.floors = targetFloors;
@@ -408,7 +410,7 @@ public final class ChaosTower {
     }
     int resolved = ChaosTowerPlanFiles.resolveAuthorizedDifficulty(db, plan, characterId, requested);
     if (resolved <= 0) {
-      throw new IllegalArgumentException("chaos tower difficulty locked or invalid");
+      throw new IllegalArgumentException("tower difficulty locked");
     }
     return resolved;
   }

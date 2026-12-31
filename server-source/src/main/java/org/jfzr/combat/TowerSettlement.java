@@ -16,12 +16,16 @@ import org.jfzr.data.dao.StageSettlementDao;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * StageInfo describes the tower as NO_REWARD. Its terminal award is instead named in the CN floor's
  * RewardId -> RewardTable; never roll an unrelated chapter reward rule.
  */
 final class TowerSettlement {
+  private static final Logger log = LoggerFactory.getLogger(TowerSettlement.class);
+
   record Reward(String item, int count) {}
 
   private TowerSettlement() {}
@@ -51,8 +55,14 @@ final class TowerSettlement {
     var db = ctx.database();
     Path resourceRoot = Path.of(ctx.config().effectiveResourceRoot());
     int clearedTier = difficultyTier > 0 ? difficultyTier : Math.max(1, clientSession.dungeonDifficulty());
-    int nextUnlockedDifficulty = nextUnlockedDifficulty(resourceRoot, clearedTier);
-    String difficulty = ctx.stageLicenses().difficulty(clientSession.dungeonDifficulty());
+    NavigableSet<Integer> configured = ChaosTowerPlanFiles.validDifficulties(resourceRoot);
+    int minDifficulty = configured.isEmpty() ? 1 : configured.first();
+    int nextUnlockedDifficulty = nextUnlockedDifficulty(configured, clearedTier);
+    String mappedDifficulty = ctx.stageLicenses().difficulty(clearedTier);
+    String difficulty =
+        mappedDifficulty != null
+            ? mappedDifficulty
+            : ctx.stageLicenses().difficulty(clientSession.dungeonDifficulty());
     long elapsed =
         clientSession.dungeonRunStartedAtMillis() > 0
             ? Math.max(0L, System.currentTimeMillis() - clientSession.dungeonRunStartedAtMillis())
@@ -72,11 +82,22 @@ final class TowerSettlement {
     String run = clientSession.dungeonRunId();
     final int cards = 4;
     prepareTransaction(
-        db, owner, run, difficulty, rank, id, level, items, cards, metrics, nextUnlockedDifficulty);
+        db,
+        owner,
+        run,
+        difficulty,
+        rank,
+        id,
+        level,
+        items,
+        cards,
+        metrics,
+        clearedTier,
+        minDifficulty,
+        nextUnlockedDifficulty);
   }
 
-  private static int nextUnlockedDifficulty(Path resourceRoot, int clearedTier) {
-    NavigableSet<Integer> configured = ChaosTowerPlanFiles.validDifficulties(resourceRoot);
+  private static int nextUnlockedDifficulty(NavigableSet<Integer> configured, int clearedTier) {
     if (!configured.isEmpty()) {
       Integer next = configured.higher(clearedTier);
       return next != null ? next : configured.last();
@@ -96,6 +117,8 @@ final class TowerSettlement {
       List<Reward> items,
       int cards,
       RunMetrics.Snapshot metrics,
+      int clearedTier,
+      int minDifficulty,
       int nextUnlockedDifficulty) {
     try (Connection connection = db.open();
         Statement tx = connection.createStatement()) {
@@ -114,6 +137,8 @@ final class TowerSettlement {
           items,
           cards,
           metrics,
+          clearedTier,
+          minDifficulty,
           nextUnlockedDifficulty);
     } catch (SQLException ex) {
       throw new IllegalStateException("Cannot prepare tower settlement", ex);
@@ -133,6 +158,8 @@ final class TowerSettlement {
       List<Reward> items,
       int cards,
       RunMetrics.Snapshot metrics,
+      int clearedTier,
+      int minDifficulty,
       int nextUnlockedDifficulty)
       throws SQLException {
     try {
@@ -145,7 +172,7 @@ final class TowerSettlement {
       recordPerformance(connection, owner, run, metrics);
       insertRewards(connection, owner, run, items, cards);
       requirePreparedRows(connection, owner, run, items.size() * cards, metrics != null);
-      advanceDifficultyUnlock(connection, owner, nextUnlockedDifficulty);
+      advanceDifficultyUnlock(connection, owner, clearedTier, minDifficulty, nextUnlockedDifficulty);
       tx.execute("COMMIT");
     } catch (SQLException | RuntimeException | Error ex) {
       rollback(tx, ex);
@@ -154,7 +181,12 @@ final class TowerSettlement {
   }
 
   private static void advanceDifficultyUnlock(
-      Connection connection, int owner, int nextUnlockedDifficulty) throws SQLException {
+      Connection connection,
+      int owner,
+      int clearedTier,
+      int minDifficulty,
+      int nextUnlockedDifficulty)
+      throws SQLException {
     if (owner <= 0 || nextUnlockedDifficulty <= 0) {
       return;
     }
@@ -167,6 +199,15 @@ final class TowerSettlement {
               + "level_value INTEGER NOT NULL DEFAULT 0,"
               + "updated_at INTEGER NOT NULL,"
               + "PRIMARY KEY (character_id, state_key))");
+    }
+    int currentMaxUnlocked = readCurrentMaxUnlocked(connection, owner, minDifficulty);
+    if (clearedTier > currentMaxUnlocked) {
+      log.warn(
+          "[chaos-tower] Skip unlock advancement on over-tier clear: char={} clearedTier={} currentMaxUnlocked={}",
+          owner,
+          clearedTier,
+          currentMaxUnlocked);
+      return;
     }
     String sql =
         "INSERT INTO p12_progression_state "
@@ -182,6 +223,21 @@ final class TowerSettlement {
       ps.setInt(3, nextUnlockedDifficulty);
       ps.setLong(4, System.currentTimeMillis());
       ps.executeUpdate();
+    }
+  }
+
+  private static int readCurrentMaxUnlocked(
+      Connection connection, int owner, int minDifficulty) throws SQLException {
+    int floor = Math.max(1, minDifficulty);
+    String sql =
+        "SELECT level_value FROM p12_progression_state "
+            + "WHERE character_id = ? AND state_key = 'chaos_tower_max_difficulty' LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setInt(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        int raw = rs.next() ? rs.getInt(1) : 0;
+        return raw > 0 ? raw : floor;
+      }
     }
   }
 
