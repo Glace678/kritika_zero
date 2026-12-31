@@ -1169,9 +1169,7 @@ public final class LoopG14ZenithPillarsRegression {
       negWeathers.add(first);
     }
     check(negWeathers.size() > 1, "Negative windows must produce varied weather instead of constant SUNNY");
-    var minBoundary = clock.weatherForWindow(Long.MIN_VALUE);
-    check(minBoundary != null && minBoundary == clock.weatherForWindow(Long.MIN_VALUE),
-        "Long.MIN_VALUE window must be deterministic without underflow");
+    verifyTownWeatherWindowBounds(clock);
 
     var portalBuff = clock.queryZoneBuff("portal_room", sampleMs);
     var supportBuff = clock.queryZoneBuff("support_camp", sampleMs);
@@ -1191,6 +1189,31 @@ public final class LoopG14ZenithPillarsRegression {
         () -> clock.dayPhaseAt(Double.POSITIVE_INFINITY), "dayPhaseAt(+Inf) must throw IllegalArgumentException");
     checkThrows(IllegalArgumentException.class,
         () -> clock.dayPhaseAt(Double.NEGATIVE_INFINITY), "dayPhaseAt(-Inf) must throw IllegalArgumentException");
+  }
+
+  private static void verifyTownWeatherWindowBounds(TownWeatherClockService clock) {
+    long[] boundaryWindows = {
+      Long.MIN_VALUE,
+      Long.MIN_VALUE + 5L,
+      Long.MIN_VALUE + 16L,
+      -1L,
+      0L,
+      15L,
+      16L,
+      100_000L,
+      Long.MAX_VALUE - 1L,
+      Long.MAX_VALUE
+    };
+    long startNanos = System.nanoTime();
+    for (long windowIndex : boundaryWindows) {
+      var first = clock.weatherForWindow(windowIndex);
+      var repeat = clock.weatherForWindow(windowIndex);
+      check(first != null && first == repeat,
+          "weatherForWindow(" + windowIndex + ") must return deterministic non-null Weather");
+    }
+    long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+    check(elapsedMs < 200L,
+        "weatherForWindow extreme boundary sweep must complete in milliseconds, took " + elapsedMs + "ms");
   }
 
   private static String createMiniBuildCatalog(Path file) throws Exception {

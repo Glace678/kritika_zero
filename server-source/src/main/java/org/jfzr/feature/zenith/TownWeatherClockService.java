@@ -229,7 +229,9 @@ public final class TownWeatherClockService {
     } else {
       base = windowIndex - 16L;
     }
-    for (long step = base; step <= windowIndex; step++) {
+    int span = (int) (windowIndex - base);
+    for (int offset = 0; offset <= span; offset++) {
+      long step = base + offset;
       double u = new SplittableRandom(step * 0x9E3779B97F4A7C15L ^ 0x517CC1B727220A95L).nextDouble();
       double acc = 0.0;
       int next = Weather.values().length - 1;
