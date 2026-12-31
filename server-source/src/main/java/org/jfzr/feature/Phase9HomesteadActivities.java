@@ -585,9 +585,10 @@ final class Phase9HomesteadActivities {
     synchronized (ownerLock(ctx.who)) {
       ctx.write(
           connection -> {
+            long now = ctx.now();
             validateSlotUnlocked(connection, ctx.who, slot);
             Phase9Endgame.require(
-                HomesteadInventoryBridge.consumeItemById(connection, ctx.who, seedItemId, 1));
+                HomesteadInventoryBridge.consumeItemById(connection, ctx.who, seedItemId, 1, now));
             Phase9Endgame.require(
                 exec(
                         connection,
@@ -595,7 +596,7 @@ final class Phase9HomesteadActivities {
                         ctx.who,
                         slot,
                         spec.id(),
-                        Math.addExact(ctx.now(), spec.growthSeconds()))
+                        Math.addExact(now, spec.growthSeconds()))
                     == 1);
             ctx.gold(connection, -spec.seedCost());
             return true;
@@ -625,7 +626,8 @@ final class Phase9HomesteadActivities {
                         now)
                     == 1);
             Phase9Endgame.require(
-                HomesteadInventoryBridge.consumeItemById(connection, ctx.who, foodItemId, count));
+                HomesteadInventoryBridge.consumeItemById(
+                    connection, ctx.who, foodItemId, count, now));
             return one(
                 connection,
                 "SELECT ready FROM p9_garden WHERE owner=? AND slot=?",
@@ -640,6 +642,7 @@ final class Phase9HomesteadActivities {
       throws Exception {
     Phase9Endgame.require(slot >= 0 && slot < MAX_GARDEN_SLOTS);
     Phase9Endgame.require(traces != null && !traces.isEmpty());
+    long now = ctx.now();
     int total = 0;
     for (Phase9Wire.Trace trace : traces) {
       Phase9Endgame.require(
@@ -651,9 +654,8 @@ final class Phase9HomesteadActivities {
               && trace.count() <= 9999);
       total = Math.addExact(total, trace.count());
       Phase9Endgame.require(total <= 100);
-      consumePlantFoodAtSlot(connection, ctx.who, trace.tab(), trace.slot(), trace.count());
+      consumePlantFoodAtSlot(connection, ctx.who, trace.tab(), trace.slot(), trace.count(), now);
     }
-    long now = ctx.now();
     long reductionSeconds = Math.multiplyExact((long) total, PLANT_FOOD_ACCELERATE_SECONDS);
     Phase9Endgame.require(
         exec(
@@ -669,10 +671,17 @@ final class Phase9HomesteadActivities {
   }
 
   private static void consumePlantFoodAtSlot(
-      Connection connection, long owner, int tab, int invSlot, int count) throws SQLException {
+      Connection connection, long owner, int tab, int invSlot, int count, long nowEpochSeconds)
+      throws SQLException {
+    Set<String> cols = HomesteadInventoryBridge.inventoryColumns(connection);
+    boolean hasEquipped = cols.contains("equipped");
+    boolean useNow = cols.contains("expire_time") && nowEpochSeconds > 0L;
     String sql =
         "SELECT rowid,item_id,stack_count FROM character_inventory"
-            + " WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0 AND stack_count>=?"
+            + " WHERE character_id=? AND tab=? AND slot_index=?"
+            + (hasEquipped ? " AND equipped=0" : "")
+            + " AND stack_count>=?"
+            + HomesteadInventoryBridge.expireClause(cols, useNow)
             + " ORDER BY rowid LIMIT 1";
     long rowId;
     String itemId;
@@ -682,6 +691,9 @@ final class Phase9HomesteadActivities {
       ps.setInt(2, tab);
       ps.setInt(3, invSlot);
       ps.setInt(4, count);
+      if (useNow) {
+        ps.setLong(5, nowEpochSeconds);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         Phase9Endgame.require(rs.next());
         rowId = rs.getLong(1);

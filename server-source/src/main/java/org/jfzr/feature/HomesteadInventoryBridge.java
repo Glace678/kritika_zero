@@ -259,11 +259,27 @@ final class HomesteadInventoryBridge {
       return false;
     }
     StackRow target = findConsumableRow(connection, cols, owner, itemId, count, -1, nowEpochSeconds);
-    if (target == null) {
+    if (target != null) {
+      deductRow(connection, target, count);
+      return true;
+    }
+    if (count == 1) {
       return false;
     }
-    deductRow(connection, target, count);
-    return true;
+    return consumeAcrossRows(connection, cols, owner, itemId, count, nowEpochSeconds);
+  }
+
+  static boolean hasValidItemById(
+      Connection connection, long owner, String itemId, long nowEpochSeconds)
+      throws SQLException {
+    if (owner <= 0 || itemId == null || itemId.isBlank() || !hasTable(connection, "character_inventory")) {
+      return false;
+    }
+    Set<String> cols = inventoryColumns(connection);
+    if (cols.isEmpty() || !cols.contains("character_id") || !cols.contains("item_id")) {
+      return false;
+    }
+    return findConsumableRow(connection, cols, owner, itemId, 1, -1, nowEpochSeconds) != null;
   }
 
   static boolean consumeBaitById(
@@ -672,7 +688,7 @@ final class HomesteadInventoryBridge {
         + ") THEN 1 ELSE 0 END";
   }
 
-  private static String expireClause(Set<String> cols, boolean useNow) {
+  static String expireClause(Set<String> cols, boolean useNow) {
     if (!cols.contains("expire_time")) {
       return "";
     }
@@ -689,10 +705,26 @@ final class HomesteadInventoryBridge {
       int tabFilter,
       long nowEpochSeconds)
       throws SQLException {
+    List<StackRow> rows =
+        findConsumableRows(connection, cols, owner, itemId, count, tabFilter, nowEpochSeconds, 1);
+    return rows.isEmpty() ? null : rows.getFirst();
+  }
+
+  private static List<StackRow> findConsumableRows(
+      Connection connection,
+      Set<String> cols,
+      long owner,
+      String itemId,
+      int minStack,
+      int tabFilter,
+      long nowEpochSeconds,
+      int limit)
+      throws SQLException {
     boolean useTab = tabFilter >= 0 && cols.contains("tab");
     boolean useNow = cols.contains("expire_time") && nowEpochSeconds > 0L;
     String equipClause = cols.contains("equipped") ? " AND equipped=0" : "";
     String orderClause = cols.contains("slot_index") ? " ORDER BY slot_index,rowid" : " ORDER BY rowid";
+    String limitClause = limit > 0 ? " LIMIT " + limit : "";
     String sql =
         "SELECT rowid,stack_count FROM character_inventory "
             + "WHERE character_id=? AND item_id=? AND stack_count>=?"
@@ -700,19 +732,48 @@ final class HomesteadInventoryBridge {
             + equipClause
             + expireClause(cols, useNow)
             + orderClause
-            + " LIMIT 1";
+            + limitClause;
     List<Object> params = new ArrayList<>(5);
     params.add(owner);
     params.add(itemId);
-    params.add(count);
+    params.add(minStack);
     if (useTab) {
       params.add(tabFilter);
     }
     if (useNow) {
       params.add(nowEpochSeconds);
     }
-    List<StackRow> rows = queryStackRows(connection, sql, params.toArray());
-    return rows.isEmpty() ? null : rows.getFirst();
+    return queryStackRows(connection, sql, params.toArray());
+  }
+
+  private static boolean consumeAcrossRows(
+      Connection connection,
+      Set<String> cols,
+      long owner,
+      String itemId,
+      int count,
+      long nowEpochSeconds)
+      throws SQLException {
+    List<StackRow> rows =
+        findConsumableRows(connection, cols, owner, itemId, 1, -1, nowEpochSeconds, 0);
+    long available = 0L;
+    for (StackRow row : rows) {
+      available += row.stackCount();
+    }
+    if (available < count) {
+      return false;
+    }
+    int remaining = count;
+    for (StackRow row : rows) {
+      if (remaining <= 0) {
+        break;
+      }
+      int take = Math.min(remaining, row.stackCount());
+      deductRow(connection, row, take);
+      remaining -= take;
+    }
+    Phase9Endgame.require(remaining == 0);
+    return true;
   }
 
   private static void deductRow(Connection connection, StackRow row, int count)
@@ -841,7 +902,7 @@ final class HomesteadInventoryBridge {
     }
   }
 
-  private static Set<String> inventoryColumns(Connection connection) throws SQLException {
+  static Set<String> inventoryColumns(Connection connection) throws SQLException {
     return tableColumns(connection, "character_inventory");
   }
 

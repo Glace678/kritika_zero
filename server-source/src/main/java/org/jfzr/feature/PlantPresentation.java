@@ -82,33 +82,18 @@ final class PlantPresentation {
 
   private static String resolveOwnedSeedItem(Phase9Endgame game, Phase9Plants.PlantSpec spec)
       throws Exception {
+    long now = game.now();
     return game.read(
         connection -> {
-          if (hasInventoryItem(connection, game.who, spec.seedItem())) {
+          if (HomesteadInventoryBridge.hasValidItemById(
+              connection, game.who, spec.seedItem(), now)) {
             return spec.seedItem();
           }
-          if (hasInventoryItem(connection, game.who, spec.id())) {
+          if (HomesteadInventoryBridge.hasValidItemById(connection, game.who, spec.id(), now)) {
             return spec.id();
           }
           return spec.seedItem();
         });
-  }
-
-  private static boolean hasInventoryItem(Connection connection, long owner, String itemId)
-      throws SQLException {
-    if (Phase9Endgame.one(
-            connection,
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='character_inventory'")
-        == 0) {
-      return false;
-    }
-    return Phase9Endgame.one(
-            connection,
-            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
-                + " AND stack_count>=1",
-            owner,
-            itemId)
-        > 0;
   }
 
   private static int showWithRules(

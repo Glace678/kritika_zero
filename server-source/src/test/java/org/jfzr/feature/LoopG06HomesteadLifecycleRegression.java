@@ -874,6 +874,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       testBridgeCapacityTabAndMultiStack(dir);
       testSlotUnlockAccelerationAndMultiSlot(dir, db);
       testOnlinePlantRouterLifecycle(dir, db);
+      testPlantItemExpiryClockAndMultiSlotDeduction(dir);
     }
     testOfflineMaturityReopen(dir, dbFile, props);
     try (Database _noop = null) {
@@ -1291,6 +1292,149 @@ public final class LoopG06HomesteadLifecycleRegression {
       clock.sec += 125;
       Phase9Offline.dispatch(game, new String[] {"1", "harvest", "0"});
       check(game.activeGardenSlots().isEmpty(), "Phase9Offline sow/harvest CLI compatibility preserved");
+    }
+  }
+
+  private static void insertInvWithExpire(
+      Database db, long charId, int tab, int slot, String itemId, int stack, String expireTime)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+                    + "item_id,grade,stack_count,equipped,tab,expire_time) "
+                    + "VALUES(?,?,?,(SELECT coalesce(max(item_serial),0)+1 FROM character_inventory),"
+                    + "?,'LOW',?,0,?,?)")) {
+      ps.setLong(1, charId);
+      ps.setInt(2, SlotKey.of(slot));
+      ps.setInt(3, slot);
+      ps.setString(4, itemId);
+      ps.setInt(5, stack);
+      ps.setInt(6, tab);
+      ps.setString(7, expireTime);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void testPlantItemExpiryClockAndMultiSlotDeduction(Path dir) throws Exception {
+    Path subDir = Files.createDirectories(dir.resolve("plant-expiry-multislot"));
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db =
+        new Database(subDir.resolve("homestead_expiry.db").toString(), SoloBalance.from(props))) {
+      seed(subDir, db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT DEFAULT ''");
+      }
+      TestClock clock = new TestClock();
+      PlantViewSession view = new PlantViewSession(1);
+      Phase9Endgame game = new Phase9Endgame(db, 1, subDir.toString(), clock, null, view);
+      int matTab = InventoryTabIndex.of("MATERIAL_TAB");
+      int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+      check(Phase9HomesteadActivities.initGardenSlots(game) == 1, "expiry test starts with 1 slot");
+
+      // 4) Expired primary seed + valid fallback seed -> summonOrSow consumes valid fallback seed
+      insertInvWithExpire(
+          db, 1, matTab, 0, "Plant_Seed_Plant_Low_Herb", 1, "2020-01-01 00:00:00");
+      insertInvWithExpire(db, 1, matTab, 1, "Plant_Low_Herb", 1, "2099-01-01 00:00:00");
+      int npcSerial = PlantPresentation.summonOrSow(game, "Plant_Low_Herb");
+      check(npcSerial > 0, "summonOrSow succeeds using valid fallback seed");
+      check(
+          scalar(
+                  db,
+                  "SELECT stack_count FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Plant_Seed_Plant_Low_Herb'")
+              == 1,
+          "expired primary seed remains untouched");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Plant_Low_Herb'")
+              == 0,
+          "valid fallback seed consumed by summonOrSow");
+
+      // 1) 0xB4D4 rejects expired plant food without modifying ready or inventory
+      long readyInitial = scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0");
+      insertInvWithExpire(
+          db, 1, consumeTab, 0, "Consume_Plant_Food_Expired", 2, "2020-01-01 00:00:00");
+      Packet expiredRes =
+          Phase9GameplayRouter.dispatch(
+              game,
+              wireEnvelope(0xB4D4, List.of(new Phase9Wire.Trace(consumeTab, 0, 1)), 0),
+              null,
+              1,
+              1L);
+      check(
+          expiredRes.opcode() == 0xAC03 && expiredRes.body()[0] == 1,
+          "0xB4D4 rejects expired plant food");
+      check(
+          scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0") == readyInitial,
+          "expired 0xB4D4 food leaves crop ready unchanged");
+      check(
+          scalar(
+                  db,
+                  "SELECT stack_count FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Consume_Plant_Food_Expired'")
+              == 2,
+          "expired 0xB4D4 food leaves inventory stack unchanged");
+
+      // 2) Split 2+1 plant food across two slots: insufficient count=4 rolls back, count=3 succeeds
+      insertInvWithExpire(db, 1, consumeTab, 1, "Consume_Plant_Food_Split", 2, "");
+      insertInvWithExpire(db, 1, consumeTab, 2, "Consume_Plant_Food_Split", 1, "");
+      rejects(
+          () -> Phase9HomesteadActivities.accelerateGrowth(game, 0, "Consume_Plant_Food_Split", 4),
+          "accelerateGrowth rejects count=4 when split total is 3");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Consume_Plant_Food_Split'")
+              == 3,
+          "insufficient multi-slot consume leaves all stacks untouched");
+      long readyAfterSplit =
+          Phase9HomesteadActivities.accelerateGrowth(game, 0, "Consume_Plant_Food_Split", 3);
+      check(
+          readyAfterSplit == readyInitial - 45L,
+          "split 2+1 plant food accelerates growth by 3 * 15s");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Consume_Plant_Food_Split'")
+              == 0,
+          "split 2+1 plant food rows fully consumed");
+
+      // 3) Clock skew: ctx.now() in 2020-06-01 accepts food expiring 2020-06-02 despite wall clock
+      game.uproot(0);
+      clock.sec = 1_590_969_600L; // 2020-06-01T00:00:00Z
+      insertInvWithExpire(
+          db, 1, matTab, 2, "Plant_Seed_Plant_Low_Herb", 1, "2020-06-02 00:00:00");
+      Phase9HomesteadActivities.sowWithSeed(
+          game, "Plant_Low_Herb", 0, "Plant_Seed_Plant_Low_Herb");
+      long readySkewStart = scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0");
+      insertInvWithExpire(
+          db, 1, consumeTab, 3, "Consume_Plant_Food_Skew", 2, "2020-06-02 00:00:00");
+      long readyAfterSkewApi =
+          Phase9HomesteadActivities.accelerateGrowth(game, 0, "Consume_Plant_Food_Skew", 1);
+      check(
+          readyAfterSkewApi == readySkewStart - 15L,
+          "accelerateGrowth honors ctx.now() when clock skewed behind wall clock");
+      Packet skewWireRes =
+          Phase9GameplayRouter.dispatch(
+              game,
+              wireEnvelope(0xB4D4, List.of(new Phase9Wire.Trace(consumeTab, 3, 1)), 0),
+              null,
+              1,
+              2L);
+      check(
+          skewWireRes.opcode() == 0xAC03 && skewWireRes.body()[0] == 0,
+          "0xB4D4 honors ctx.now() when clock skewed behind wall clock");
+      check(
+          scalar(db, "SELECT ready FROM p9_garden WHERE owner=1 AND slot=0")
+              == readySkewStart - 30L,
+          "0xB4D4 under clock skew accelerates growth by 15s");
     }
   }
 }
