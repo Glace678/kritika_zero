@@ -66,8 +66,8 @@ public final class VillagePositionStream {
   private final ArrayList<Session> pendingGameSessions = new ArrayList<>();
   private final ArrayList<Session> trackedNonGameSessions = new ArrayList<>();
   private long lastPendingCheckNanos = Long.MIN_VALUE;
-  private int lastSyncedSessionCount = -1;
   private int lastSyncedGameCount = -1;
+  private long lastSyncedGameHash;
   private boolean allGameSessionsIndexed;
   private int coldSyncCount;
   private long seatOverflowDrops;
@@ -802,12 +802,47 @@ public final class VillagePositionStream {
     return false;
   }
 
+  private static long gameSessionsHash(List<Session> gameSessions) {
+    long hash = 0L;
+    for (Session peer : gameSessions) {
+      long mixed = System.identityHashCode(peer) * 0x9E3779B97F4A7C15L;
+      hash += mixed ^ (mixed >>> 32);
+    }
+    return hash;
+  }
+
+  private void relocateDriftedMovementPeers(List<Session> gameSessions) {
+    for (Session peer : gameSessions) {
+      if (!movementGrid.contains(peer)) {
+        continue;
+      }
+      if (movementGrid.matchesSpace(peer, peer.currentStage(), movementRoomKey(peer))) {
+        continue;
+      }
+      indexMovementPeer(peer);
+      if (movementGrid.contains(peer)) {
+        continue;
+      }
+      if (!canBroadcast(peer) || !validPoint(peer.scenePosition())) {
+        pendingGameSessions.add(peer);
+      } else {
+        allGameSessionsIndexed = false;
+      }
+    }
+  }
+
   private synchronized void ensureMovementGridSynced() {
-    int currentCount = sessions.size();
-    if (canReuseMovementGridSync(currentCount)) {
+    List<Session> gameSessions = sessions.byStage(Stage.GAME);
+    int gameCount = gameSessions.size();
+    long gameHash = gameSessionsHash(gameSessions);
+    if (allGameSessionsIndexed
+        && movementGrid.size() > 0
+        && gameCount == lastSyncedGameCount
+        && gameHash == lastSyncedGameHash) {
       if (!pendingGameSessions.isEmpty()) {
         promoteReadyPendingSessions();
       }
+      relocateDriftedMovementPeers(gameSessions);
       return;
     }
     coldSyncCount++;
@@ -815,11 +850,9 @@ public final class VillagePositionStream {
     trackedNonGameSessions.clear();
     Collection<Session> snapshot = sessions.all();
     boolean allIndexed = true;
-    int gameCount = 0;
-    int indexedGameCount = 0;
-    for (Session peer : snapshot) {
-      if (peer.stage() != Stage.GAME) {
-        trackedNonGameSessions.add(peer);
+    for (Session peer : gameSessions) {
+      if (movementGrid.contains(peer)
+          && movementGrid.matchesSpace(peer, peer.currentStage(), movementRoomKey(peer))) {
         continue;
       }
       gameCount++;
@@ -845,8 +878,8 @@ public final class VillagePositionStream {
     }
     lastPendingCheckNanos = clock.getAsLong();
     allGameSessionsIndexed = allIndexed;
-    lastSyncedSessionCount = snapshot.size();
     lastSyncedGameCount = gameCount;
+    lastSyncedGameHash = gameHash;
   }
 
   private void promoteReadyPendingSessions() {

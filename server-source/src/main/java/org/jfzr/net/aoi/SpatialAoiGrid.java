@@ -237,6 +237,11 @@ public final class SpatialAoiGrid<T> {
           && grid.matchesSpace(session, session.currentStage(), session.combatSector());
     }
 
+    private static boolean sameVillageSpace(Session first, Session second) {
+      return Objects.equals(first.currentStage(), second.currentStage())
+          && Objects.equals(first.combatSector(), second.combatSector());
+    }
+
     public Collection<Session> candidates(Session clientSession, SessionManager manager) {
       if (!clientSession.villageEntry() || clientSession.scenePosition() == null) {
         return manager.byStage(Stage.GAME);
@@ -246,14 +251,19 @@ public final class SpatialAoiGrid<T> {
       List<Session> nearby = grid.nearby(clientSession);
       List<Session> live = new ArrayList<>(nearby.size());
       for (Session peer : nearby) {
-        if (isLiveVillageSession(peer, manager)) {
-          live.add(peer);
-        } else {
+        if (!isLiveVillageSession(peer, manager)) {
           grid.remove(peer);
+        } else if (!sameVillageSpace(peer, clientSession)) {
+          update(peer);
+        } else {
+          live.add(peer);
         }
       }
       if ((queryCount.incrementAndGet() & (SWEEP_INTERVAL - 1)) == 0) {
-        grid.removeIf(session -> !isLiveVillageSession(session, manager));
+        grid.removeIf(
+            session ->
+                !isLiveVillageSession(session, manager)
+                    || !grid.matchesSpace(session, session.currentStage(), session.combatSector()));
       }
       return live;
     }
