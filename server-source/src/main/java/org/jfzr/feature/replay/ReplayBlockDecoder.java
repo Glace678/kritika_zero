@@ -1,7 +1,7 @@
-// 【模块职责】严格解析并校验 KD2 v1 录像归档头、块索引、Zstd 有界解压、CRC32 与逐帧差分块。
-// 【上下游】接收 .kd2 归档路径与可信 Zstd 可执行路径，输出确定性的匿名整数帧三维数组。
-// 【不变量】无状态只读解析；单次调用独占临时目录并在结束时清理；拒绝超限块、篡改与尾部垃圾字节。
-// 【修改指南】修改通道数或头部布局须同步升级版本，并通过 L034ReplayCodecSecurityTest 验证往返与异常边界。
+// 【模块职责】严格解析并校验 KD2 v1 录像归档头、块索引、Zstd 有界解压、CRC32 与逐帧差分块，支持全量预算熔断与分块流式读取。
+// 【上下游】接收 .kd2 归档路径与可信 Zstd 可执行路径，按需输出全量或逐块匿名整数帧三维数组。
+// 【不变量】只读解析；全量物化受堆预算上限保护；单次会话独占临时目录并在关闭或异常时彻底清理；拒绝超限块、篡改与尾部垃圾字节。
+// 【修改指南】修改通道数或头部布局须同步升级版本，并通过 L034ReplayCodecSecurityTest 验证往返、堆预算与流式边界。
 package org.jfzr.feature.replay;
 
 import java.io.IOException;
@@ -23,6 +23,10 @@ public final class ReplayBlockDecoder {
   static final int MAX_FRAMES = 432000;
   static final int MAX_BLOCKS = 432000;
   static final long MAX_ARCHIVE_BYTES = 144L * 1024 * 1024;
+  public static final long MAX_MATERIALIZED_CELLS = 4_000_000L;
+  public static final long MAX_MATERIALIZED_HEAP_BYTES = 24L * 1024 * 1024;
+  private static final long ARRAY_HEADER_BYTES = 24L;
+  private static final long REF_BYTES = 8L;
 
   public record Header(
       MatchReplayArchiveService.Source source,
@@ -36,11 +40,119 @@ public final class ReplayBlockDecoder {
 
   public record DecodedReplay(Header header, int[][][] frames) {}
 
+  public record DecodedBlock(int blockIndex, int startFrame, int[][][] frames) {}
+
+  @FunctionalInterface
+  public interface BlockConsumer {
+    void accept(Header header, DecodedBlock block) throws IOException;
+  }
+
+  public static final class BlockStream implements AutoCloseable {
+    private final Header header;
+    private final List<BlockEntry> entries;
+    private final RandomAccessFile raf;
+    private final ReplayCompression zstd;
+    private final Path scratch;
+    private int nextIndex;
+    private int frameCursor;
+    private boolean closed;
+
+    private BlockStream(
+        Header header,
+        List<BlockEntry> entries,
+        RandomAccessFile raf,
+        ReplayCompression zstd,
+        Path scratch) {
+      this.header = header;
+      this.entries = entries;
+      this.raf = raf;
+      this.zstd = zstd;
+      this.scratch = scratch;
+    }
+
+    public Header header() {
+      return header;
+    }
+
+    public int blockCount() {
+      return entries.size();
+    }
+
+    public boolean hasNextBlock() {
+      return !closed && nextIndex < entries.size();
+    }
+
+    public DecodedBlock nextBlock() throws IOException {
+      if (closed) {
+        throw new IllegalStateException("kd2 block stream is closed");
+      }
+      if (nextIndex >= entries.size()) {
+        throw new IllegalStateException("no more kd2 blocks");
+      }
+      int blockIndex = nextIndex;
+      BlockEntry entry = entries.get(blockIndex);
+      int[][][] frames = readAndDecodeBlock(raf, zstd, header.tracks(), entry);
+      int startFrame = frameCursor;
+      nextIndex++;
+      frameCursor += frames.length;
+      return new DecodedBlock(blockIndex, startFrame, frames);
+    }
+
+    @Override
+    public void close() throws IOException {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      closeResources(raf, scratch);
+    }
+  }
+
   private record BlockEntry(long offset, int compressed, int raw, int crc, int frames) {}
 
   private ReplayBlockDecoder() {}
 
   public static DecodedReplay decode(Path archive, Path compressor) throws IOException {
+    try (BlockStream stream = openStreamInternal(archive, compressor, true)) {
+      Header header = stream.header();
+      int[][][] allFrames = new int[header.frames()][][];
+      int cursor = 0;
+      while (stream.hasNextBlock()) {
+        int[][][] blockFrames = stream.nextBlock().frames();
+        System.arraycopy(blockFrames, 0, allFrames, cursor, blockFrames.length);
+        cursor += blockFrames.length;
+      }
+      if (cursor != header.frames()) {
+        throw new IOException("kd2 decoded frame count mismatch");
+      }
+      return new DecodedReplay(header, allFrames);
+    }
+  }
+
+  public static BlockStream openStream(Path archive, Path compressor) throws IOException {
+    return openStreamInternal(archive, compressor, false);
+  }
+
+  public static Header decodeStreaming(Path archive, Path compressor, BlockConsumer consumer)
+      throws IOException {
+    Objects.requireNonNull(consumer, "block consumer required");
+    try (BlockStream stream = openStream(archive, compressor)) {
+      Header header = stream.header();
+      int totalFrames = 0;
+      while (stream.hasNextBlock()) {
+        DecodedBlock block = stream.nextBlock();
+        totalFrames += block.frames().length;
+        consumer.accept(header, block);
+      }
+      if (totalFrames != header.frames()) {
+        throw new IOException("kd2 decoded frame count mismatch");
+      }
+      return header;
+    }
+  }
+
+  private static BlockStream openStreamInternal(
+      Path archive, Path compressor, boolean enforceMaterializedBudget) throws IOException {
     Objects.requireNonNull(archive, "archive path required");
     Objects.requireNonNull(compressor, "compressor path required");
     if (!Files.isRegularFile(archive)) {
@@ -51,30 +163,39 @@ public final class ReplayBlockDecoder {
       throw new IOException("kd2 archive size out of bounds");
     }
     Path scratch = Files.createTempDirectory("p18-decode-");
+    RandomAccessFile raf = null;
     try {
       var zstd = new ReplayCompression(compressor, scratch);
-      return decodeWithCompression(archive, fileSize, zstd);
-    } finally {
-      cleanupScratch(scratch);
+      raf = new RandomAccessFile(archive.toFile(), "r");
+      Header header = parseHeader(raf, fileSize);
+      if (enforceMaterializedBudget) {
+        checkMaterializedBudget(header.frames(), header.tracks(), header.channels());
+      }
+      List<BlockEntry> entries = parseIndex(raf, header);
+      return new BlockStream(header, entries, raf, zstd, scratch);
+    } catch (IOException | RuntimeException e) {
+      abortOpen(e, raf, scratch);
+      throw e;
     }
   }
 
-  private static DecodedReplay decodeWithCompression(
-      Path archive, long fileSize, ReplayCompression zstd) throws IOException {
-    try (var raf = new RandomAccessFile(archive.toFile(), "r")) {
-      Header header = parseHeader(raf, fileSize);
-      List<BlockEntry> entries = parseIndex(raf, header);
-      int[][][] allFrames = new int[header.frames()][][];
-      int cursor = 0;
-      for (BlockEntry entry : entries) {
-        int[][][] blockFrames = readAndDecodeBlock(raf, zstd, header.tracks(), entry);
-        System.arraycopy(blockFrames, 0, allFrames, cursor, blockFrames.length);
-        cursor += blockFrames.length;
-      }
-      if (cursor != header.frames()) {
-        throw new IOException("kd2 decoded frame count mismatch");
-      }
-      return new DecodedReplay(header, allFrames);
+  static long estimateMaterializedHeapBytes(int frames, int tracks, int channels) {
+    long perTrackRow = (ARRAY_HEADER_BYTES + (long) channels * Integer.BYTES + 7L) & ~7L;
+    long perFrame = ARRAY_HEADER_BYTES + (long) tracks * (REF_BYTES + perTrackRow) + REF_BYTES;
+    return ARRAY_HEADER_BYTES + (long) frames * perFrame;
+  }
+
+  private static void checkMaterializedBudget(int frames, int tracks, int channels)
+      throws IOException {
+    long cells = (long) frames * tracks * channels;
+    long estimatedBytes = estimateMaterializedHeapBytes(frames, tracks, channels);
+    if (cells > MAX_MATERIALIZED_CELLS || estimatedBytes > MAX_MATERIALIZED_HEAP_BYTES) {
+      throw new IOException(
+          "kd2 materialized heap budget exceeded (cells="
+              + cells
+              + ", estimatedBytes="
+              + estimatedBytes
+              + "); use openStream or decodeStreaming");
     }
   }
 
@@ -212,6 +333,7 @@ public final class ReplayBlockDecoder {
     if (expectedFrames < 1 || expectedFrames > 0xFFFF) {
       throw new IOException("kd2 expected frame count out of range");
     }
+    checkMaterializedBudget(expectedFrames, tracks, ReplayBlockEncoder.CHANNELS);
     int[][] state = new int[tracks][ReplayBlockEncoder.CHANNELS];
     int[][][] result = new int[expectedFrames][][];
     int[] cursor = {0};
@@ -296,6 +418,37 @@ public final class ReplayBlockDecoder {
       copy[t] = state[t].clone();
     }
     return copy;
+  }
+
+  private static void abortOpen(Throwable primary, RandomAccessFile raf, Path scratch) {
+    try {
+      closeResources(raf, scratch);
+    } catch (IOException | RuntimeException secondary) {
+      primary.addSuppressed(secondary);
+    }
+  }
+
+  private static void closeResources(RandomAccessFile raf, Path scratch) throws IOException {
+    IOException first = null;
+    if (raf != null) {
+      try {
+        raf.close();
+      } catch (IOException e) {
+        first = e;
+      }
+    }
+    try {
+      cleanupScratch(scratch);
+    } catch (IOException e) {
+      if (first != null) {
+        first.addSuppressed(e);
+      } else {
+        first = e;
+      }
+    }
+    if (first != null) {
+      throw first;
+    }
   }
 
   private static void cleanupScratch(Path scratch) throws IOException {
