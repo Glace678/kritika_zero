@@ -61,6 +61,8 @@ public final class L025ChaosTowerDifficultyGateTest {
       P12WaveStateDao dao = new P12WaveStateDao(db);
 
       testMissingXmlWhitelistAndFailClosedEntry(db, dao, missingResDir, charId);
+      testNewCharacterDefaultEntryFallsBackToMinTier(db, dao, resDir, charId);
+      testDowngradedCharacterDefaultEntryFallsBackToMinTier(db, dao, resDir, charId);
       testLockedTierBlockedDespiteStageLicense(ctx, dao, resDir, charId);
       testPersistedSelectionConsumedOnDefaultEntry(db, dao, resDir, charId);
       testInvalidInputsRejectedWithoutDirtyState(db, dao, resDir, charId);
@@ -164,16 +166,18 @@ public final class L025ChaosTowerDifficultyGateTest {
         IllegalArgumentException.class,
         "locked tier 1009 must be rejected despite character_stage_license");
 
-    // Even if dirty persisted selection points to locked tier 1009, default entry 0/1 must reject
+    // 陈旧超限选档 1009 在 maxUnlocked=4 时发默认入塔 0/1 必须安全回退至最低合法档 4，绝不放行 1009
     dao.upsertProgressionState(charId, L025ChaosTowerDifficultyGate.STATE_KEY_SELECTED, "1009", 1009);
-    expectFailure(
-        () -> L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 0, new Random(12)),
-        IllegalArgumentException.class,
-        "locked persisted tier 1009 must be rejected on requested=0");
-    expectFailure(
-        () -> L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 1, new Random(13)),
-        IllegalArgumentException.class,
-        "locked persisted tier 1009 must be rejected on requested=1");
+    ChaosTower fallbackZero =
+        L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 0, new Random(12));
+    check(
+        fallbackZero.difficulty() == 4,
+        "stale locked persisted tier 1009 must fall back to min tier 4 on requested=0");
+    ChaosTower fallbackOne =
+        L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 1, new Random(13));
+    check(
+        fallbackOne.difficulty() == 4,
+        "stale locked persisted tier 1009 must fall back to min tier 4 on requested=1");
 
     // Reset persisted selection back to clean state
     dao.upsertProgressionState(charId, L025ChaosTowerDifficultyGate.STATE_KEY_SELECTED, "0", 0);
@@ -237,23 +241,72 @@ public final class L025ChaosTowerDifficultyGateTest {
           "resolveAndAuthorizeEntry must reject invalid tier " + bad);
     }
 
-    // Zero without persisted selection must also be rejected
-    dao.upsertProgressionState(charId, L025ChaosTowerDifficultyGate.STATE_KEY_SELECTED, "0", 0);
-    expectFailure(
-        () -> L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 0, new Random(31)),
-        IllegalArgumentException.class,
-        "requested=0 without persisted selection must be rejected");
-    expectFailure(
-        () -> L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 1, new Random(32)),
-        IllegalArgumentException.class,
-        "requested=1 without persisted selection must be rejected under stock {4, 109, 1009}");
-
-    // Restore prior selection and verify max unlocked was untouched
-    dao.upsertProgressionState(
-        charId, L025ChaosTowerDifficultyGate.STATE_KEY_SELECTED, Integer.toString(beforeSelected), beforeSelected);
+    // 非默认显式非法值绝不触发回退，且校验失败不得污染数据库状态
+    check(
+        dao.loadProgressionLevel(charId, L025ChaosTowerDifficultyGate.STATE_KEY_SELECTED, 0) == beforeSelected,
+        "invalid inputs must never mutate chaos_tower_difficulty");
     check(
         dao.loadProgressionLevel(charId, L025ChaosTowerDifficultyGate.STATE_KEY_MAX_UNLOCKED, 0) == beforeMax,
         "invalid inputs must never mutate chaos_tower_max_difficulty");
+  }
+
+  private static void testNewCharacterDefaultEntryFallsBackToMinTier(
+      Database db, P12WaveStateDao dao, Path resDir, int charId) {
+    // 新角色未选档（persistedSelection == 0）且默认上限为 4
+    dao.upsertProgressionState(charId, L025ChaosTowerDifficultyGate.STATE_KEY_SELECTED, "0", 0);
+    dao.upsertProgressionState(charId, L025ChaosTowerDifficultyGate.STATE_KEY_MAX_UNLOCKED, "4", 4);
+
+    ChaosTower fromZero =
+        L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 0, new Random(50));
+    check(
+        fromZero.difficulty() == 4,
+        "新角色发送 requested=0 必须回退并授权原版最低合法档 4，实际=" + fromZero.difficulty());
+    check(
+        Math.abs(fromZero.rule().attack() - 1.0) < 1e-6,
+        "新角色回退档位 4 必须应用 1.0 攻击倍率");
+
+    ChaosTower fromOne =
+        L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 1, new Random(51));
+    check(
+        fromOne.difficulty() == 4,
+        "新角色发送 requested=1 必须回退并授权原版最低合法档 4，实际=" + fromOne.difficulty());
+    check(
+        dao.loadProgressionLevel(charId, L025ChaosTowerDifficultyGate.STATE_KEY_MAX_UNLOCKED, 0) == 4,
+        "新角色默认入塔不得篡改 chaos_tower_max_difficulty");
+  }
+
+  private static void testDowngradedCharacterDefaultEntryFallsBackToMinTier(
+      Database db, P12WaveStateDao dao, Path resDir, int charId) {
+    // 降档角色：历史选档为 109，但当前最大解锁档已重置为 4
+    dao.upsertProgressionState(charId, L025ChaosTowerDifficultyGate.STATE_KEY_MAX_UNLOCKED, "4", 4);
+    dao.upsertProgressionState(charId, L025ChaosTowerDifficultyGate.STATE_KEY_SELECTED, "109", 109);
+
+    ChaosTower fromZero =
+        L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 0, new Random(60));
+    check(
+        fromZero.difficulty() == 4,
+        "降档角色发送默认请求 0 必须安全回退至 4，实际=" + fromZero.difficulty());
+
+    ChaosTower fromOne =
+        L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 1, new Random(61));
+    check(
+        fromOne.difficulty() == 4,
+        "降档角色发送默认请求 1 必须安全回退至 4，实际=" + fromOne.difficulty());
+
+    // 显式请求未解锁的 109 仍必须被拒绝且不污染数据库状态
+    expectFailure(
+        () -> L025ChaosTowerDifficultyGate.resolveAndAuthorizeEntry(db, resDir, charId, 109, new Random(62)),
+        IllegalArgumentException.class,
+        "降档角色显式请求未解锁档位 109 必须被拒绝");
+    check(
+        dao.loadProgressionLevel(charId, L025ChaosTowerDifficultyGate.STATE_KEY_SELECTED, 0) == 109,
+        "显式拒绝不得篡改原有 chaos_tower_difficulty");
+    check(
+        dao.loadProgressionLevel(charId, L025ChaosTowerDifficultyGate.STATE_KEY_MAX_UNLOCKED, 0) == 4,
+        "显式拒绝不得篡改原有 chaos_tower_max_difficulty");
+
+    // 清理选档恢复默认状态
+    dao.upsertProgressionState(charId, L025ChaosTowerDifficultyGate.STATE_KEY_SELECTED, "0", 0);
   }
 
   private static void testResolvedDifficultyConsistentWithSettlement(
