@@ -13,8 +13,10 @@ import org.jfzr.balance.SoloProgressionPolicy;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.NpcClassifier;
+import org.jfzr.protocol.SdbSectorReader;
 
 public final class MonsterExperienceDao {
+  private static final int MAX_STAGE_NPC_LEVEL_DELTA = 10;
   private final Database db;
 
   public MonsterExperienceDao(Database db) {
@@ -79,7 +81,7 @@ public final class MonsterExperienceDao {
     if (npcLevel <= 0) {
       npcLevel = Math.max(1, stage.level() + (int) npc.number("DeltaLevel", 0L));
     }
-    Eligibility eligible = eligibility(connection, kill.npc(), npc, stage,
+    Eligibility eligible = eligibility(connection, kill, npc, stage,
         playerLevel, npcLevel, bonus, playerDead);
     long amount = eligible.amount();
     if (db.solo().enabled() && amount > 0 && !playerDead) {
@@ -123,12 +125,12 @@ public final class MonsterExperienceDao {
     }
   }
 
-  private static Eligibility eligibility(Connection connection, String id, QuestRulesDao.Value npc, Stage stage,
+  private static Eligibility eligibility(Connection connection, Death kill, QuestRulesDao.Value npc, Stage stage,
       int playerLevel, int npcLevel, double bonus, boolean playerDead) throws SQLException {
     if (!stage.givesExperience()) {
       return new Eligibility(0, "STAGE_DISABLED");
     }
-    if (NpcClassifier.kindOf(id) != NpcClassifier.Kind.HOSTILE
+    if (NpcClassifier.kindOf(kill.npc()) != NpcClassifier.Kind.HOSTILE
         || npc.value("RaceId").equals("Destructibleobject")) {
       return new Eligibility(0, "NOT_HOSTILE");
     }
@@ -136,9 +138,30 @@ public final class MonsterExperienceDao {
     if (!MonsterXpConfiguration.flag(npc.value("GiveExpWhenDie"), fallback)) {
       return new Eligibility(0, "NPC_DISABLED");
     }
-    long amount = MonsterXpConfiguration.amount(connection, npc, npcLevel, stage.level() - playerLevel,
+    if (npcLevel > stage.level() + MAX_STAGE_NPC_LEVEL_DELTA
+        && !isNpcConfiguredForSector(connection, kill.stage(), kill.sector(), kill.npc())) {
+      return new Eligibility(0, "STAGE_NPC_MISMATCH");
+    }
+    int effectiveLevelDiff = Math.max(stage.level(), npcLevel) - playerLevel;
+    long amount = MonsterXpConfiguration.amount(connection, npc, npcLevel, effectiveLevelDiff,
         bonus, playerDead);
     return new Eligibility(amount, amount == 0L ? "ZERO_REWARD" : "GRANTED");
+  }
+
+  private static boolean isNpcConfiguredForSector(
+      Connection connection, String stageId, String sectorId, String npcId) {
+    long sectorRow = SdbSectorReader.sectorRowId(connection, stageId, sectorId);
+    if (sectorRow < 0L) {
+      return false;
+    }
+    boolean inPop = SdbSectorReader.popInfos(connection, sectorRow).stream()
+        .anyMatch(pop -> npcId.equals(pop.npcId()));
+    if (inPop) {
+      return true;
+    }
+    return SdbSectorReader.waveGroups(connection, stageId, sectorId).stream()
+        .flatMap(group -> group.entries().stream())
+        .anyMatch(entry -> npcId.equals(entry.npcId()));
   }
 
   private static void recordDeath(Connection connection, Death kill, int npcLevel, long amount, String reason)
