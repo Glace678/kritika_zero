@@ -129,6 +129,7 @@ public final class FairPlayReportBridge {
     long telemetrySeq;
     long telemetryLastEventNanos;
     long telemetryLastReceiptNanos;
+    long telemetryAnomalyCount;
     long protocolMessageSeq;
     long lastServerMs;
     long lastClientMs;
@@ -260,6 +261,32 @@ public final class FairPlayReportBridge {
         || kind == Signal.Kind.CLOCK;
   }
 
+  public static int telemetryObservations(Session session) {
+    if (session == null) {
+      return 0;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state == null) {
+      return 0;
+    }
+    synchronized (state) {
+      return state.telemetry == null ? 0 : state.telemetry.monitor().observations();
+    }
+  }
+
+  public static long telemetryAnomalyCount(Session session) {
+    if (session == null) {
+      return 0L;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state == null) {
+      return 0L;
+    }
+    synchronized (state) {
+      return state.telemetryAnomalyCount;
+    }
+  }
+
   public static boolean isWithinBounds(float[] pos) {
     if (!validPosition(pos)) {
       return false;
@@ -379,7 +406,11 @@ public final class FairPlayReportBridge {
           state.highRisk = true;
         }
         if (telemetrySamplingEnabled() || state.highRisk) {
-          samplePositionTelemetry(session, state, vec, nowMs);
+          Signal telemetrySignal = samplePositionTelemetry(session, state, vec, nowMs);
+          if (!telemetrySignal.allowedEvent() && signal.allowedEvent()) {
+            signal = telemetrySignal;
+            state.highRisk = true;
+          }
         }
         state.lastSignal = signal;
         state.lastMovementSignal = signal;
@@ -695,6 +726,8 @@ public final class FairPlayReportBridge {
     }
     try {
       SessionState state = stateOf(session);
+      Signal anomalySignal = null;
+      Optional<MotionFilter.Innovation> result = Optional.empty();
       synchronized (state) {
         long nowMs = System.currentTimeMillis();
         long epochNanos = Math.max(0L, frame.eventNanos() - 16_666_667L);
@@ -709,13 +742,24 @@ public final class FairPlayReportBridge {
                     defaultCalibration(), TELEMETRY_DYNAMICS, frame.measured(), Vec.ZERO, epochNanos);
           }
         } else if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
+          if (state.telemetry.monitor().review()) {
+            state.highRisk = true;
+          }
           archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
           state.telemetry =
               new ObservationStream(
                   defaultCalibration(), TELEMETRY_DYNAMICS, frame.measured(), Vec.ZERO, epochNanos);
         }
-        return state.telemetry.add(frame, sample);
+        try {
+          result = state.telemetry.add(frame, sample);
+        } catch (ArithmeticException ex) {
+          anomalySignal = recordTelemetryArithmeticAnomaly(state, ex);
+        }
       }
+      if (anomalySignal != null) {
+        recordSignal(null, session, state, anomalySignal);
+      }
+      return result;
     } catch (Exception ex) {
       log.debug("[fairplay] telemetry sample skipped: {}", ex.getMessage());
       return Optional.empty();
@@ -966,7 +1010,21 @@ public final class FairPlayReportBridge {
     }
   }
 
-  private static void samplePositionTelemetry(
+  private static Signal recordTelemetryArithmeticAnomaly(
+      SessionState state, ArithmeticException ex) {
+    state.telemetryAnomalyCount++;
+    state.highRisk = true;
+    Signal anomaly =
+        Signal.issue(Signal.Kind.DISCONTINUITY, 85, state.telemetryAnomalyCount, 0);
+    state.lastSignal = anomaly;
+    log.warn(
+        "[fairplay] position telemetry filter anomaly escalated to DISCONTINUITY (count={}): {}",
+        state.telemetryAnomalyCount,
+        ex.getMessage());
+    return anomaly;
+  }
+
+  private static Signal samplePositionTelemetry(
       Session session, SessionState state, Vec pos, long serverMs) {
     try {
       long nowMs = Math.max(1L, serverMs);
@@ -976,16 +1034,19 @@ public final class FairPlayReportBridge {
         if (retained != null) {
           state.telemetry = retained;
           resyncTelemetryState(state, pos, nowNanos);
-          return;
+          return Signal.OK;
         }
         startNewTelemetryEpoch(state, pos, nowNanos);
       } else if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
+        if (state.telemetry.monitor().review()) {
+          state.highRisk = true;
+        }
         archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
         startNewTelemetryEpoch(state, pos, nowNanos);
       } else if (state.telemetryLastEventNanos > 0
           && (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L) {
         resyncTelemetryState(state, pos, nowNanos);
-        return;
+        return Signal.OK;
       }
       long eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
       long receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
@@ -996,8 +1057,12 @@ public final class FairPlayReportBridge {
       state.telemetry.addMotion(frame, intervalSec);
       state.telemetryLastEventNanos = eventNanos;
       state.telemetryLastReceiptNanos = receiptNanos;
+      return Signal.OK;
+    } catch (ArithmeticException ex) {
+      return recordTelemetryArithmeticAnomaly(state, ex);
     } catch (Exception ex) {
       log.debug("[fairplay] position telemetry sampling skipped: {}", ex.getMessage());
+      return Signal.OK;
     }
   }
 

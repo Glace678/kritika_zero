@@ -80,6 +80,15 @@ public final class MovementConsistencyValidator {
   private static final int MAX_REORDERS_PER_WINDOW = 6;
   private static final int MAX_MID_ROLLBACKS_PER_WINDOW = 2;
   private static final long LONG_DRIFT_WINDOW_MS = 30_000L;
+  private static final long ROLLBACK_WINDOW_MS = 10_000L;
+  private static final int MAX_ROLLBACKS_IN_WINDOW = 4;
+  private static final long CLIENT_STALL_WINDOW_MS = 6_000L;
+  private static final double CLOCK_DEBT_RATIO = 1.03;
+  private static final double CLOCK_DEBT_DECAY_MS = 180.0;
+  private static final double CLOCK_DEBT_THRESHOLD_MS = 1200.0;
+  private static final long SPIKE_WINDOW_MS = 6_000L;
+  private static final double SPIKE_SPEED_MULTIPLIER = 1.8;
+  private static final double SPIKE_MIN_STEP_RATIO = 0.25;
   private static final long U32_WRAP_MOD = 1L << 32;
   private static final long U32_WRAP_MARGIN_MS = 60_000L;
 
@@ -88,7 +97,10 @@ public final class MovementConsistencyValidator {
   private Vec accepted;
   private long last = -1, lastClient = -1, start, clientStart, airStart = -1;
   private long longWindowDt, longWindowAdvanced;
-  private double airFloor, budget;
+  private long lastClientAdvanceAt = -1L;
+  private long rollbackT0 = -1L, rollbackT1 = -1L, rollbackT2 = -1L;
+  private long spikePrev1 = -1L, spikePrev2 = -1L;
+  private double airFloor, budget, clockDebtMs;
   private int drift, reorderCount, midRollbackCount;
 
   public MovementConsistencyValidator(ServerPhysicsWorld world, Bounds bounds) {
@@ -121,10 +133,19 @@ public final class MovementConsistencyValidator {
     return current - origin;
   }
 
-  private Signal checkClientRollback(long client) {
+  private Signal evaluateRollback(long at, long client) {
     long rollback = lastClient - client;
     if (rollback > MAX_CLOCK_ROLLBACK_MS) {
       return issue(CLOCK, 65, client - lastClient, 0);
+    }
+    if (rollbackT2 >= 0L && at - rollbackT2 <= ROLLBACK_WINDOW_MS) {
+      return issue(CLOCK, 65, MAX_ROLLBACKS_IN_WINDOW, MAX_ROLLBACKS_IN_WINDOW - 1);
+    }
+    rollbackT2 = rollbackT1;
+    rollbackT1 = rollbackT0;
+    rollbackT0 = at;
+    if (lastClientAdvanceAt >= 0L && at - lastClientAdvanceAt >= CLIENT_STALL_WINDOW_MS) {
+      return issue(CLOCK, 65, at - lastClientAdvanceAt, CLIENT_STALL_WINDOW_MS);
     }
     if (rollback <= MAX_CLIENT_REORDER_MS) {
       reorderCount++;
@@ -151,7 +172,7 @@ public final class MovementConsistencyValidator {
       if (isU32Wrap(lastClient, client)) {
         wrapped = true;
       } else {
-        Signal rollbackSignal = checkClientRollback(client);
+        Signal rollbackSignal = evaluateRollback(at, client);
         if (!rollbackSignal.allowedEvent()) {
           return rollbackSignal;
         }
@@ -175,7 +196,13 @@ public final class MovementConsistencyValidator {
     }
 
     drift = advanced > 1.06 * dt + 300 ? drift + 1 : Math.max(0, drift - 1);
-    if (drift >= 2) {
+    double excess = advanced - CLOCK_DEBT_RATIO * dt;
+    if (excess > 0.0) {
+      clockDebtMs += excess;
+    } else {
+      clockDebtMs = Math.max(0.0, clockDebtMs - CLOCK_DEBT_DECAY_MS);
+    }
+    if (drift >= 2 || clockDebtMs >= CLOCK_DEBT_THRESHOLD_MS) {
       return critical(CLOCK, (double) advanced / dt, 1.06);
     }
 
@@ -190,6 +217,20 @@ public final class MovementConsistencyValidator {
         return critical(CLOCK, (double) totalAdvanced / totalDt, 1.06);
       }
     }
+    return Signal.OK;
+  }
+
+  private Signal detectMicroTeleportSpike(long at, double dt, double d, double speed) {
+    double spikeCap = speed * Math.max(dt, 0.05) * SPIKE_SPEED_MULTIPLIER;
+    double minStep = speed * SPIKE_MIN_STEP_RATIO;
+    if (d <= spikeCap || d <= minStep) {
+      return Signal.OK;
+    }
+    if (spikePrev2 >= 0L && at - spikePrev2 <= SPIKE_WINDOW_MS) {
+      return issue(SPEED, 34, d, spikeCap);
+    }
+    spikePrev2 = spikePrev1;
+    spikePrev1 = at;
     return Signal.OK;
   }
 
@@ -244,9 +285,16 @@ public final class MovementConsistencyValidator {
         midRollbackCount = 0;
         longWindowDt = 0L;
         longWindowAdvanced = 0L;
+        clockDebtMs = 0.0;
+        rollbackT0 = -1L;
+        rollbackT1 = -1L;
+        rollbackT2 = -1L;
+        spikePrev1 = -1L;
+        spikePrev2 = -1L;
       }
       last = at;
       lastClient = client;
+      lastClientAdvanceAt = at;
       accepted = p;
       budget = bucket;
       airStart = -1;
@@ -267,6 +315,11 @@ public final class MovementConsistencyValidator {
       return issue(SPEED, 34, d, allowance);
     }
 
+    var spike = detectMicroTeleportSpike(at, dt, d, speed);
+    if (!spike.allowedEvent()) {
+      return spike;
+    }
+
     if (world.blocked(accepted, p)) {
       return issue(GEOMETRY, 85, d, 0);
     }
@@ -279,8 +332,9 @@ public final class MovementConsistencyValidator {
     budget = Math.min(bucket, Math.max(0, allowance - d));
     accepted = p;
     last = at;
-    if (client >= lastClient || isU32Wrap(lastClient, client)) {
+    if (client > lastClient || isU32Wrap(lastClient, client)) {
       lastClient = client;
+      lastClientAdvanceAt = at;
     }
     return Signal.OK;
   }
