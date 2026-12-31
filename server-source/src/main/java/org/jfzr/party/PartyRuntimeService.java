@@ -1371,7 +1371,7 @@ public final class PartyRuntimeService {
     ActionResult error = null;
     synchronized (state) {
       MutableParty p = state.byMember.get(leader.characterId());
-      if (p == null || (partySerial > 0 && p.serial != partySerial)) {
+      if (p == null || partySerial <= 0 || p.serial != partySerial) {
         error = new ActionResult(Status.PARTY_NOT_FOUND, 1, "PARTY_NOT_FOUND", null);
       } else {
         reconcile = reconcileLeaderIfOfflineLocked(p);
