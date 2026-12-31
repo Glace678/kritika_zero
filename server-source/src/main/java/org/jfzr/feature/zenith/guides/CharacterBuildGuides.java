@@ -224,8 +224,37 @@ public final class CharacterBuildGuides implements AutoCloseable {
     GuideDocument.require(gear != null && gear.characterId() == owner.id(), "当前角色装备快照尚未就绪");
   }
 
-  private static String chatLine(String text) {
-    String clean = text.replaceAll("[\\p{Cc}\\p{Cf}]+", " ");
+  public static String chatLine(String text) {
+    if (text == null || text.isEmpty()) {
+      return "";
+    }
+    StringBuilder out = new StringBuilder(text.length());
+    boolean lastWasReplaced = false;
+    for (int i = 0; i < text.length(); ) {
+      int cp = text.codePointAt(i);
+      i += Character.charCount(cp);
+      int type = Character.getType(cp);
+      if (Character.isISOControl(cp)
+          || type == Character.FORMAT
+          || type == Character.SURROGATE
+          || cp == 0x2028
+          || cp == 0x2029) {
+        if (!lastWasReplaced) {
+          out.append(' ');
+          lastWasReplaced = true;
+        }
+        continue;
+      }
+      lastWasReplaced = false;
+      if (cp == '<') {
+        out.append("&lt;");
+      } else if (cp == '>') {
+        out.append("&gt;");
+      } else {
+        out.appendCodePoint(cp);
+      }
+    }
+    String clean = out.toString();
     if (clean.codePointCount(0, clean.length()) <= 115) {
       return clean;
     }
