@@ -76,7 +76,8 @@ public final class RoleSnapshotProjector {
           detail.permanent()
               ? PERMANENT_TITLE_EXPIRATION_MICROS
               : appleMicrosFromEpochSec(detail.expiresAt());
-      long periodExpirationMicros = detail.permanent() ? 0L : expirationMicros;
+      long periodExpirationMicros =
+          detail.periodStatus() == null || detail.periodStatus().isEmpty() ? 0L : expirationMicros;
       var baseStatus = statusEntries(detail.baseStatus());
       var periodStatus = statusEntries(detail.periodStatus());
       data.set(
@@ -165,7 +166,8 @@ public final class RoleSnapshotProjector {
         title.permanent()
             ? PERMANENT_TITLE_EXPIRATION_MICROS
             : appleMicrosFromEpochSec(title.expiresAt());
-    long periodExpirationMicros = title.permanent() ? 0L : expirationMicros;
+    long periodExpirationMicros =
+        title.periodStatus() == null || title.periodStatus().isEmpty() ? 0L : expirationMicros;
     PacketWriter writer =
         new PacketWriter()
             .u32(0L)
