@@ -264,6 +264,28 @@ public final class P12MarketAudit {
     }
   }
 
+  public static void recordSameAccountBlocked(
+      Database db, SameAccountTradeException blocked, String detail) {
+    if (blocked == null) {
+      return;
+    }
+    recordAuditEvent(
+        db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
+        blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true, detail);
+  }
+
+  public static void recordAbnormalPriceBlocked(
+      Database db, AbnormalPriceBlockedException blocked) {
+    if (blocked == null) {
+      return;
+    }
+    recordAuditEvent(
+        db, "ABNORMAL_PRICE", blocked.channel(), blocked.refId(),
+        blocked.sellerId(), blocked.buyerId(), blocked.itemId(),
+        blocked.unitPrice(), blocked.referencePrice(), blocked.deviationRatio(), true,
+        "hard-blocked by price deviation threshold");
+  }
+
   public static void recordAuditEventInTx(
       Connection conn, String eventType, String channel, long refId, long sellerId, long buyerId,
       String itemId, long unitPrice, long referencePrice, double deviationRatio,
