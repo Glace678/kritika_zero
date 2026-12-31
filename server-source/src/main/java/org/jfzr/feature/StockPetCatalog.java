@@ -120,22 +120,35 @@ final class StockPetCatalog {
       long tierAttackPower,
       boolean online)
       throws SQLException {
-    PetOffer fromContent = findInContentShop(connection, itemHash);
+    if (hasCanonicalShopTables(connection)) {
+      PetOffer fromStock =
+          findInStockShop(
+              connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
+      if (fromStock != null) {
+        return fromStock;
+      }
+      if (online || allowedShopRowIds != null) {
+        throw new BusinessRejectionException("Unregistered pet catalog itemHash: " + itemHash);
+      }
+    }
+    PetOffer fromContent = findInContentShop(connection, itemHash, allowedShopRowIds);
     if (fromContent != null) {
       return fromContent;
-    }
-    PetOffer fromStock =
-        findInStockShop(
-            connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
-    if (fromStock != null) {
-      return fromStock;
     }
     throw new BusinessRejectionException("Unregistered pet catalog itemHash: " + itemHash);
   }
 
-  private static PetOffer findInContentShop(Connection connection, int itemHash)
+  private static boolean hasCanonicalShopTables(Connection connection) throws SQLException {
+    return TradeModels.tableExists(connection, "SellItem")
+        && TradeModels.tableExists(connection, "ItemInfo")
+        && TradeModels.tableExists(connection, "ShopInfo");
+  }
+
+  private static PetOffer findInContentShop(
+      Connection connection, int itemHash, List<Integer> allowedShopRowIds)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_content_shop_item")) {
+    if (allowedShopRowIds != null
+        || !TradeModels.tableExists(connection, "p12_content_shop_item")) {
       return null;
     }
     String sql =
@@ -168,9 +181,7 @@ final class StockPetCatalog {
       long tierAttackPower,
       boolean online)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "SellItem")
-        || !TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.tableExists(connection, "ShopInfo")) {
+    if (!hasCanonicalShopTables(connection)) {
       return null;
     }
     boolean hasTabMap = TradeModels.tableExists(connection, "inventory_tab_map");
