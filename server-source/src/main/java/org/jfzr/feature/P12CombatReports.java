@@ -22,6 +22,7 @@ import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.pvp.RankingPersistenceService;
+import org.jfzr.redteam.guards.L060_BuffDetachAndScopeGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -675,7 +676,10 @@ public final class P12CombatReports {
     int targetSerial = (int) reader.u32();
     boolean detachGlobal = reader.u8() != 0;
     if (isOwnedBySession(session, targetSerial)) {
-      state.buffDetachCount += buffs.detachAll(targetSerial, detachGlobal, nowMs);
+      state.buffDetachCount +=
+          L060_BuffDetachAndScopeGuard.guardedDetachAll(
+                  session, buffs, targetSerial, detachGlobal, nowMs)
+              .removedCount();
     } else {
       warnOwnershipMismatch(OP_DETACH_ALL, session.playerSerial(), targetSerial);
     }
@@ -700,7 +704,10 @@ public final class P12CombatReports {
       return;
     }
     int count = reader.remaining() >= 2 ? reader.u16() : 1;
-    state.buffDetachCount += buffs.detachById(targetSerial, buffId, Math.max(1, count), nowMs);
+    state.buffDetachCount +=
+        L060_BuffDetachAndScopeGuard.guardedDetachById(
+                session, buffs, targetSerial, buffId, Math.max(1, count), nowMs)
+            .removedCount();
   }
 
   private static void applyDetachBySerial(
@@ -714,9 +721,10 @@ public final class P12CombatReports {
       warnOwnershipMismatch(OP_DETACH, session.playerSerial(), targetSerial);
       return;
     }
-    if (buffs.detachBySerial(targetSerial, buffSerial, nowMs)) {
-      state.buffDetachCount++;
-    }
+    state.buffDetachCount +=
+        L060_BuffDetachAndScopeGuard.guardedDetachBySerial(
+                session, buffs, targetSerial, buffSerial, nowMs)
+            .removedCount();
   }
 
   private static void applyDetachByCategory(
@@ -731,7 +739,10 @@ public final class P12CombatReports {
     }
     String category = CombatReportValues.readWstrStrict(reader);
     if (category != null) {
-      state.buffDetachCount += buffs.detachByCategory(targetSerial, category, nowMs);
+      state.buffDetachCount +=
+          L060_BuffDetachAndScopeGuard.guardedDetachByCategory(
+                  session, buffs, targetSerial, category, nowMs)
+              .removedCount();
     }
   }
 

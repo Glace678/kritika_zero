@@ -5,14 +5,17 @@
 package org.jfzr.redteam.fuzz;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.redteam.guards.L060_BuffDetachAndScopeGuard;
 import org.jfzr.redteam.guards.L060_BuffDetachAndScopeGuard.DetachDecision;
 import org.jfzr.session.Session;
@@ -27,10 +30,11 @@ public final class BuffProjectileSpoofFuzzTest_PR1166 {
 
   public static void main(String[] args) {
     testC4BossCurseDetachAllBlocked();
+    testC4EndToEndP12CombatReportsHandleBlocked();
     testQuadrupleBypassAttemptsBlocked();
     testAuthorizedCleanseWhitelistAndCrossPlayerRejection();
     testScopedBuffPacketRoomIsolation();
-    System.out.println("[L060] ALL 4 REDTEAM ASSERTION SUITES PASS");
+    System.out.println("[L060] ALL 5 REDTEAM ASSERTION SUITES PASS");
   }
 
   private static void testC4BossCurseDetachAllBlocked() {
@@ -67,6 +71,77 @@ public final class BuffProjectileSpoofFuzzTest_PR1166 {
       channel.finishAndReleaseAll();
       L060_BuffDetachAndScopeGuard.resetStateForTests();
     }
+  }
+
+  private static void testC4EndToEndP12CombatReportsHandleBlocked() {
+    L060_BuffDetachAndScopeGuard.resetStateForTests();
+    AtomicInteger emittedCount = new AtomicInteger();
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = createOnlineGameSession("c4-e2e-attacker", channel, 105, PLAYER_SERIAL, "room-boss");
+    try (BuffTickScheduler scheduler =
+        new BuffTickScheduler(pkt -> emittedCount.incrementAndGet(), null)) {
+      P12CombatReports.clearState(session);
+      BuffTickScheduler.BuffSpec bossCurse = bossCurseSpec();
+      L060_BuffDetachAndScopeGuard.registerBuffSpec(bossCurse);
+      BuffTickScheduler.BuffSnapshot curseSnap =
+          scheduler.applyBuff(PLAYER_SERIAL, 9999, bossCurse, System.currentTimeMillis());
+      emittedCount.set(0);
+
+      byte[] detachAllGlobal = new PacketWriter().u32(PLAYER_SERIAL).u8(1).toByteArray();
+      sendQuadrupleCurseDetachAttempts(session, scheduler, detachAllGlobal, curseSnap.buffSerial());
+
+      require(
+          scheduler.activeBuffs(PLAYER_SERIAL, System.currentTimeMillis()).size() == 1,
+          "E2E C4 BOSS_CURSE_DOT must remain alive after P12CombatReports.handle");
+      require(emittedCount.get() == 0, "E2E C4 must emit 0 broadcasts when blocked");
+      require(P12CombatReports.stateOf(session).buffDetachCount == 0, "E2E C4 buffDetachCount must remain 0");
+
+      BuffTickScheduler.BuffSpec selfToggle =
+          new BuffTickScheduler.BuffSpec(
+              "SELF_SPEED_AURA", "BUFF_SELF_TOGGLE", 1, 1, 30_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      scheduler.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, selfToggle, System.currentTimeMillis());
+      emittedCount.set(0);
+      P12CombatReports.handle(
+          session, new Packet(P12CombatReports.OP_DETACH_ALL, detachAllGlobal), scheduler, null);
+      List<BuffTickScheduler.BuffSnapshot> remaining =
+          scheduler.activeBuffs(PLAYER_SERIAL, System.currentTimeMillis());
+      require(remaining.size() == 1 && "BOSS_CURSE_DOT".equals(remaining.get(0).buffId()),
+          "E2E C4 whitelist toggle detached while BOSS_CURSE_DOT survives");
+      require(P12CombatReports.stateOf(session).buffDetachCount == 1,
+          "E2E C4 buffDetachCount must reflect whitelist detach");
+      require(emittedCount.get() == 1, "E2E C4 whitelist detach must emit 1 change packet");
+      System.out.println(
+          "[L060][CASE5-C4-E2E] P12CombatReports.handle OP_DETACH_ALL(global=1) blocked: remaining="
+              + remaining.size()
+              + ", blocked_broadcasts=0, whitelist_removed=1 -> PASS");
+    } finally {
+      P12CombatReports.clearState(session);
+      channel.finishAndReleaseAll();
+      L060_BuffDetachAndScopeGuard.resetStateForTests();
+    }
+  }
+
+  private static void sendQuadrupleCurseDetachAttempts(
+      Session session, BuffTickScheduler scheduler, byte[] detachAllGlobal, int curseSerial) {
+    P12CombatReports.handle(
+        session, new Packet(P12CombatReports.OP_DETACH_ALL, detachAllGlobal), scheduler, null);
+    P12CombatReports.handle(
+        session,
+        new Packet(P12CombatReports.OP_DETACH_BY_ID, writeDetachByIdBody(PLAYER_SERIAL, "BOSS_CURSE_DOT", 1)),
+        scheduler,
+        null);
+    P12CombatReports.handle(
+        session,
+        new Packet(
+            P12CombatReports.OP_DETACH,
+            new PacketWriter().u32(PLAYER_SERIAL).u32(curseSerial).toByteArray()),
+        scheduler,
+        null);
+    P12CombatReports.handle(
+        session,
+        new Packet(P12CombatReports.OP_DETACH_BY_CAT, writeDetachByCatBody(PLAYER_SERIAL, "CURSE")),
+        scheduler,
+        null);
   }
 
   private static void testQuadrupleBypassAttemptsBlocked() {
@@ -241,6 +316,23 @@ public final class BuffProjectileSpoofFuzzTest_PR1166 {
     session.playerSerial(playerSerial);
     session.dungeonRunId(dungeonRunId);
     return session;
+  }
+
+  private static byte[] writeDetachByIdBody(int targetSerial, String buffId, int count) {
+    PacketWriter writer = new PacketWriter().u32(targetSerial);
+    writeWstr(writer, buffId);
+    return writer.u16(count).toByteArray();
+  }
+
+  private static byte[] writeDetachByCatBody(int targetSerial, String category) {
+    PacketWriter writer = new PacketWriter().u32(targetSerial);
+    writeWstr(writer, category);
+    return writer.toByteArray();
+  }
+
+  private static void writeWstr(PacketWriter writer, String text) {
+    byte[] utf16 = text.getBytes(StandardCharsets.UTF_16LE);
+    writer.u16(text.length()).bytes(utf16);
   }
 
   private static void require(boolean condition, String message) {
