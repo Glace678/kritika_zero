@@ -1,7 +1,7 @@
-// 【模块职责】为安全遥测报文提供有界、零未捕获异常的线协议安全解码与畸形信号生成。
-// 【上游入口与下游输出】接收 0x35DF/0xA14C/0xDCE6 原始负载，输出 DecodeOutcome 与 SEQUENCE 风控信号。
-// 【线程模型与不变量】实例不可变且无共享可变状态，可跨 Netty EventLoop 安全复用；单次解码使用独立栈上游标。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整路径或批次上限后同步运行 L001RedTeamDefenseTest 与 server-source/build.py。
+// 【模块职责】保留内部/历史批量线协议安全解码辅助与畸形信号生成（不接入生产主路由）。
+// 【上游入口与下游输出】仅服务于红队批量线格式单测，生产主路由统一使用 SecurityTelemetryCodec。
+// 【线程模型与不变量】实例不可变且无共享可变状态，可跨线程安全复用；单次解码使用独立栈上游标。
+// 【安全修改指南（供人类与轻量 AI 阅读）】勿直接挂入主路由以避免与 SecurityTelemetryCodec 线格式冲突；改动后运行 L001RedTeamDefenseTest。
 
 package org.jfzr.expansion.l001;
 
@@ -12,9 +12,10 @@ import java.util.List;
 import org.jfzr.fairplay.Signal;
 
 /**
- * Bounded, exception-safe wire decoder for L001 security telemetry packets. Never throws uncaught
- * decoding exceptions into the Netty EventLoop; every malformed input yields a {@link
- * DecodeOutcome} carrying a {@link Signal.Kind#SEQUENCE} risk signal (weight 45..65).
+ * Legacy/internal bounded batch wire reader retained for red-team malformed-payload verification.
+ *
+ * <p><strong>Not wired into the production {@link SecurityTelemetryRouter} path</strong>: the
+ * single production wire decoder is {@link SecurityTelemetryCodec}.
  */
 public final class SafeSecurityWireReader {
   public static final int MAX_BATCH_ENTRIES = 32;

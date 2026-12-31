@@ -100,14 +100,21 @@ public final class SecurityTelemetryAuditStore {
       }
       synchronized (writeLock(db)) {
         try (Connection conn = db.open();
-            WriteTxn txn = WriteTxn.withFiveSecondWait(conn);
-            Statement stmt = conn.createStatement()) {
-          stmt.execute(CREATE_TABLE_SQL);
-          stmt.execute(CREATE_INDEX_SQL);
+            WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
+          ensureSchema(conn);
           txn.commit();
         }
       }
       INITIALIZED.add(db);
+    }
+  }
+
+  /** Idempotently creates the canonical 16-column audit table and index on an open connection. */
+  public static void ensureSchema(Connection conn) throws SQLException {
+    Objects.requireNonNull(conn, "conn");
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute(CREATE_TABLE_SQL);
+      stmt.execute(CREATE_INDEX_SQL);
     }
   }
 
@@ -119,11 +126,18 @@ public final class SecurityTelemetryAuditStore {
     synchronized (writeLock(db)) {
       try (Connection conn = db.open();
           WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
-        long rowId = insertRow(conn, entry);
+        long rowId = record(conn, entry);
         txn.commit();
         return rowId;
       }
     }
+  }
+
+  /** Persists one 16-column audit row on an open connection and returns its generated row id. */
+  public static long record(Connection conn, AuditEntry entry) throws SQLException {
+    Objects.requireNonNull(conn, "conn");
+    Objects.requireNonNull(entry, "entry");
+    return insertRow(conn, entry);
   }
 
   /** Read-only query returning recent audit rows for an account (newest first). */

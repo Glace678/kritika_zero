@@ -6,8 +6,6 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.stream.Collectors;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l001.SecurityTelemetryAuditStore;
 import org.jfzr.expansion.l001.SecurityTelemetryAuditStore.AuditEntry;
@@ -39,6 +37,8 @@ public final class L001SecurityTelemetryEnforcementTest {
       "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
   private static final String VALID_SHA256_B =
       "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+  private static final String ZERO_MD5 = "0".repeat(32);
+  private static final String ZERO_SHA256 = "0".repeat(64);
 
   private static int assertions;
 
@@ -205,14 +205,12 @@ public final class L001SecurityTelemetryEnforcementTest {
       for (DispatchOutcome out : List.of(r1, r2, r3, r4, r5)) {
         check(out.handled() && out.decodeOk(), "clean report handled & decoded");
         check(out.decision().grade() == FairPlayEnforcementEngine.Grade.PASS, "clean grade PASS");
-        check(out.banId() == 0L && out.auditRowId() > 0L, "clean no ban & audited");
+        check(out.banId() == 0L && out.auditRowId() == 0L, "clean Signal.OK skips sync audit write");
       }
 
-      List<AuditEntry> rows = SecurityTelemetryAuditStore.listAll(db, 20);
-      Set<Integer> auditedOpcodes = rows.stream().map(AuditEntry::opcode).collect(Collectors.toSet());
-      for (int op : SecurityTelemetryOpcodes.allOpcodes()) {
-        check(auditedOpcodes.contains(op), "5/5 opcodes persisted in audit store: " + op);
-      }
+      check(
+          SecurityTelemetryAuditStore.count(db) == 0L,
+          "Signal.OK hot path writes zero rows to l001_security_telemetry_audit");
       check(!preChar.isRevoked() && !loading.isRevoked() && !inGame.isRevoked(), "clean sessions alive");
     }
   }
@@ -286,6 +284,27 @@ public final class L001SecurityTelemetryEnforcementTest {
           "0x35DF tamper hits QUARANTINE");
       check(resOut.banId() > 0L && resSession.isRevoked() && !resSession.channel().isOpen(),
           "0x35DF tamper bans and kicks");
+
+      // All-zero 32-char MD5 & 64-char SHA-256 hashes must be rejected even when reported == expected
+      Session zeroResSession = makeSession(sessions, "zero_md5_user", 4003L, 413);
+      Packet zeroResPkt =
+          SecurityTelemetryCodec.encode(
+              new ResourceHashReport("Data/Zero.pak", ZERO_MD5, ZERO_MD5, 512L, 0));
+      DispatchOutcome zeroResOut =
+          SecurityTelemetryRouter.dispatchDetailed(
+              db, sessions, zeroResSession, zeroResPkt, 1_700_000_202_000L, true);
+      check(!zeroResOut.signal().allowedEvent(), "all-zero 32-char hex rejected");
+      check(zeroResOut.banId() > 0L && zeroResSession.isRevoked(), "all-zero 32-char triggers ban");
+
+      Session zeroDllSession = makeSession(sessions, "zero_sha256_user", 4004L, 414);
+      Packet zeroDllPkt =
+          SecurityTelemetryCodec.encode(
+              new DllHashReport("Zero.dll", ZERO_SHA256, ZERO_SHA256, 1024L, 0));
+      DispatchOutcome zeroDllOut =
+          SecurityTelemetryRouter.dispatchDetailed(
+              db, sessions, zeroDllSession, zeroDllPkt, 1_700_000_203_000L, true);
+      check(!zeroDllOut.signal().allowedEvent(), "all-zero 64-char hex rejected");
+      check(zeroDllOut.banId() > 0L && zeroDllSession.isRevoked(), "all-zero 64-char triggers ban");
     }
 
     // Verify both bans survive restart
