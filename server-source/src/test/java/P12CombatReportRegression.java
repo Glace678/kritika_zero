@@ -3053,6 +3053,8 @@ public final class P12CombatReportRegression {
 
   @SuppressWarnings("unchecked")
   private static void verifyAuthoritativeCriticalAndLiveNpcBackAttack() throws Exception {
+    String prevAllowLegacy = System.getProperty("jfzr.combat.allowLegacy22bProjectileHit");
+    System.setProperty("jfzr.combat.allowLegacy22bProjectileHit", "true");
     Path resourceRoot = createMinimalFormulaResourceRoot();
     try {
       FormulaTables tables = FormulaTables.load(resourceRoot);
@@ -3215,6 +3217,11 @@ public final class P12CombatReportRegression {
       check(lethalHit.backAttack(), "lethal 0xCC65 HitInfoEntry.backAttack is true");
       check((lethalHit.hitFlags() & 1) == 1, "lethal hit preserves bit0=1");
     } finally {
+      if (prevAllowLegacy == null) {
+        System.clearProperty("jfzr.combat.allowLegacy22bProjectileHit");
+      } else {
+        System.setProperty("jfzr.combat.allowLegacy22bProjectileHit", prevAllowLegacy);
+      }
       deleteTree(resourceRoot);
     }
   }
@@ -3326,6 +3333,8 @@ public final class P12CombatReportRegression {
     check(!HitFeedbackValidator.airborneAboveGround(0, 100, 0, 20, -1), "negative reach rejected");
     check(HitFeedbackValidator.airborneAboveGround(0, 120, 0, 20, 400), "lifted target is airborne");
 
+    String prevAllowLegacy = System.getProperty("jfzr.combat.allowLegacy22bProjectileHit");
+    System.setProperty("jfzr.combat.allowLegacy22bProjectileHit", "true");
     Path formulaRoot = writeMinimalFormulaFixture();
     try {
       var tables = org.jfzr.combat.FormulaTables.load(formulaRoot);
@@ -3474,6 +3483,11 @@ public final class P12CombatReportRegression {
           org.jfzr.protocol.StageCombatCoordinator.comboSnapshot(room, System.nanoTime()).comboCount() == 0,
           "sector reset clears comboCount");
     } finally {
+      if (prevAllowLegacy == null) {
+        System.clearProperty("jfzr.combat.allowLegacy22bProjectileHit");
+      } else {
+        System.setProperty("jfzr.combat.allowLegacy22bProjectileHit", prevAllowLegacy);
+      }
       deleteTree(formulaRoot);
     }
   }
