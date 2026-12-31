@@ -1,5 +1,5 @@
 /* 【模块职责】验证 L018VillageTeleportGuard 的任务授权村庄白名单、过场锁定态互斥与重放限流四类确定性断言。
- * 【上游入口与下游输出】直接实例化隔离的 L018CutsceneLockManager_PR883、L018VillageTeleportGuard 与临时 SQLite Database，校验放行与拒绝原因。
+ * 【上游入口与下游输出】直接实例化隔离的 L018CutsceneLockManager、L018VillageTeleportGuard 与临时 SQLite Database，校验放行与拒绝原因。
  * 【线程模型与不变量】单测独立运行且清理临时库文件；拒绝路径绝不消耗传送额度，二次重放与冷却期内严格拒绝。
  * 【安全修改指南（供人类与轻量 AI 阅读）】先运行 python3 server-source/build.py，再编译并执行 org.jfzr.expansion.L018VillageTeleportGuardTest。
  */
@@ -13,7 +13,7 @@ import java.sql.Statement;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.QuestRulesDao;
-import org.jfzr.expansion.l018.L018CutsceneLockManager_PR883;
+import org.jfzr.expansion.l018.L018CutsceneLockManager;
 import org.jfzr.expansion.l018.L018VillageTeleportGuard;
 import org.jfzr.expansion.l018.L018VillageTeleportGuard.Decision;
 import org.jfzr.expansion.l018.L018VillageTeleportGuard.Policy;
@@ -34,7 +34,7 @@ public final class L018VillageTeleportGuardTest {
   }
 
   private void testAuthorizedDestinationPasses() throws Exception {
-    L018CutsceneLockManager_PR883 lockManager = new L018CutsceneLockManager_PR883();
+    L018CutsceneLockManager lockManager = new L018CutsceneLockManager();
     L018VillageTeleportGuard guard = new L018VillageTeleportGuard(lockManager, Policy.DEFAULT);
 
     QuestRulesDao.Rule singleVillageRule =
@@ -57,7 +57,7 @@ public final class L018VillageTeleportGuardTest {
   }
 
   private void testUnauthorizedAndUnconfiguredVillageRejected() throws Exception {
-    L018CutsceneLockManager_PR883 lockManager = new L018CutsceneLockManager_PR883();
+    L018CutsceneLockManager lockManager = new L018CutsceneLockManager();
     L018VillageTeleportGuard guard = new L018VillageTeleportGuard(lockManager, Policy.DEFAULT);
 
     QuestRulesDao.Rule authorizedRule =
@@ -99,13 +99,13 @@ public final class L018VillageTeleportGuardTest {
   }
 
   private void testCutsceneLockBlocksTeleportWithoutConsumingQuota() throws Exception {
-    L018CutsceneLockManager_PR883.shared().clear();
+    L018CutsceneLockManager.shared().clear();
     L018VillageTeleportGuard guard = new L018VillageTeleportGuard();
     QuestRulesDao.Rule rule =
         ruleOf("Q_CUTSCENE_GUARD", "<Quest><TargetVillage value=\"Village_Wind\"/></Quest>");
 
-    L018CutsceneLockManager_PR883.acquire(3001, 50_000L, 5_000L);
-    check(L018CutsceneLockManager_PR883.isLocked(3001, 52_000L), "cutscene lock active inside window");
+    L018CutsceneLockManager.shared().acquire(3001, 50_000L, 5_000L);
+    check(L018CutsceneLockManager.shared().isLocked(3001, 52_000L), "cutscene lock active inside window");
 
     Decision blocked = guard.verifyAndConsume(rule, 3001, "Village_Wind", 52_000L);
     check(!blocked.allowed(), "teleport during cutscene lock is rejected");
@@ -114,15 +114,15 @@ public final class L018VillageTeleportGuardTest {
         guard.currentUsedCount(3001, "Q_CUTSCENE_GUARD") == 0,
         "cutscene lock rejection does not consume teleport quota");
 
-    check(!L018CutsceneLockManager_PR883.isLocked(3001, 55_000L), "cutscene lock expires at boundary");
+    check(!L018CutsceneLockManager.shared().isLocked(3001, 55_000L), "cutscene lock expires at boundary");
     Decision afterExpiry = guard.verifyAndConsume(rule, 3001, "Village_Wind", 55_000L);
     check(afterExpiry.allowed(), "teleport succeeds after cutscene lock expires");
     check(afterExpiry.usedCount() == 1, "post-cutscene teleport consumes quota once");
-    L018CutsceneLockManager_PR883.shared().clear();
+    L018CutsceneLockManager.shared().clear();
   }
 
   private void testSecondReplayAndCooldownRejected() throws Exception {
-    L018CutsceneLockManager_PR883 lockManager = new L018CutsceneLockManager_PR883();
+    L018CutsceneLockManager lockManager = new L018CutsceneLockManager();
     L018VillageTeleportGuard defaultGuard =
         new L018VillageTeleportGuard(lockManager, Policy.DEFAULT);
     QuestRulesDao.Rule rule =
@@ -178,7 +178,7 @@ public final class L018VillageTeleportGuardTest {
                 + "'test')");
       }
 
-      L018CutsceneLockManager_PR883 lockManager = new L018CutsceneLockManager_PR883();
+      L018CutsceneLockManager lockManager = new L018CutsceneLockManager();
       L018VillageTeleportGuard guard = new L018VillageTeleportGuard(lockManager, Policy.DEFAULT);
       try (Connection conn = db.open()) {
         guard.requireAllowed(conn, 5001, "Q_DB_TELEPORT", "Ep01Village01", 300_000L);

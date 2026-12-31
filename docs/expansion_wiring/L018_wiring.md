@@ -8,8 +8,10 @@ private final org.jfzr.expansion.l018.L018PartyCutsceneCoordinator partyCutscene
 ```
 
 ```java
-// 在主循环定时 tick（如每 1s）中挂入硬超时兜底回收，并向相关队员下发过场解除帧：
-partyCutsceneCoordinator.pollAllTimeouts(System.currentTimeMillis()).forEach(this::broadcastCutsceneRelease);
+// 在主循环定时 tick（如每 1s）中挂入硬超时兜底回收，并按宿主广播机制向 releasedCharacterIds 下发过场解除帧：
+partyCutsceneCoordinator.pollAllTimeouts(System.currentTimeMillis()).forEach(result -> {
+  // TODO(host-wiring): 遍历 result.releasedCharacterIds()，通过宿主会话/房间广播过场解除帧
+});
 ```
 
 ## 生命周期对接点
@@ -126,7 +128,8 @@ org.jfzr.expansion.l018.L018CutsceneLockManager.shared().asCinematicSink().emit(
 ## 1. 挂载 `L018CueQueueManager` 到全局 `QuestCinematicDispatcher`（2 行注册）
 
 ```java
-L018CueQueueManager l018Queue = new L018CueQueueManager(new L018CutsceneLockManager(), cue -> {});
+org.jfzr.expansion.l018.L018CueQueueManager l018Queue =
+    new org.jfzr.expansion.l018.L018CueQueueManager(org.jfzr.expansion.l018.L018CutsceneLockManager.shared(), cue -> {});
 QuestCinematicDispatcher.installShared(QuestCinematicDispatcher.shared().withSink(l018Queue.asSink(ctx -> ctx.session() == null ? "" : ctx.session().currentStage(), QuestCinematicRecording.INSTANCE)));
 ```
 
@@ -166,5 +169,5 @@ L018VillageTeleportGuard.shared().requireAllowed(conn, characterId, parsed[0], p
 ## 联动说明
 
 1. **任务授权目的地白名单**：守卫通过只读 `QuestRulesDao.find(conn, questId)` 提取该任务声明的合法村庄集合，未配置或不在白名单内直接抛出 `BusinessRejectionException`。
-2. **过场锁定态互斥**：守卫默认联动 `L018CutsceneLockManager.shared()`（等价于 `L018CutsceneLockManager.isLocked(characterId, nowMs)`），处于过场锁定态期间拒绝村庄瞬移且不消耗传送额度。
+2. **过场锁定态互斥**：守卫默认联动 `L018CutsceneLockManager.shared()`（调用 `L018CutsceneLockManager.shared().isLocked(characterId, nowMs)`），处于过场锁定态期间拒绝村庄瞬移且不消耗传送额度。
 3. **重放与冷却限流**：按 `(characterId, questId)` 默认限制单次任务生命周期内最多 1 次传送；若任务配置了 `TeleportMaxCount` / `TeleportCooldownMs`，按配置生效。

@@ -1,4 +1,4 @@
-// 【模块职责】回归验证 L018CutsceneLockManager_PR869 与 L018CutsceneCombatGuard 的状态机、硬超时回收、畸形帧拒收与攻击包硬隔离。
+// 【模块职责】回归验证 L018CutsceneLockManager、L018CutsceneCombatGuard 与跨模块共享锁态的状态机、硬超时回收、畸形帧拒收与攻击包硬隔离。
 // 【上游入口与下游输出】独立测试主入口，零外部依赖，输出断言总数与 PASS/FAIL 退出码。
 // 【线程模型与不变量】采用可控模拟时钟确定性验证惰性与定时回收，不污染真实数据库或全局静态状态。
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改 org.jfzr.expansion.l018 后必须执行本测试并保证 0 失败。
@@ -9,27 +9,33 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.expansion.l018.L018CutsceneCombatGuard;
-import org.jfzr.expansion.l018.L018CutsceneLockManager_PR869;
-import org.jfzr.expansion.l018.L018CutsceneLockManager_PR869.CutsceneLock;
-import org.jfzr.expansion.l018.L018CutsceneLockManager_PR869.LockState;
+import org.jfzr.expansion.l018.L018CutsceneLockManager;
+import org.jfzr.expansion.l018.L018CutsceneLockManager.CutsceneLock;
+import org.jfzr.expansion.l018.L018CutsceneLockManager.LockState;
+import org.jfzr.expansion.l018.L018PartyCutsceneCoordinator;
+import org.jfzr.expansion.l018.L018VillageTeleportGuard;
+import org.jfzr.expansion.l018.L018VillageTeleportGuard.Decision;
+import org.jfzr.expansion.l018.L018VillageTeleportGuard.RejectReason;
 import org.jfzr.fairplay.Signal;
 
 public final class L018CutsceneLockTest {
   private static int assertions;
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws Exception {
     testNormalEnterAckReleaseRestoresCombat();
     testRedTeamDropEndFrameBlocksCombatAndHardTimeoutReclaims();
     testMalformedSkipFrameRejectedWithoutExtendingDeadline();
     testDisconnectAndSectorChangeImmediateRelease();
     testTimeoutCeilingDefaultAndPeriodicSweep();
+    testCrossModuleSharedLockVisibilityAndTimeoutRelease();
     System.out.println("PASS L018CutsceneLockTest (" + assertions + " assertions)");
   }
 
   private static void testNormalEnterAckReleaseRestoresCombat() {
     AtomicLong clock = new AtomicLong(10_000L);
-    L018CutsceneLockManager_PR869 manager = new L018CutsceneLockManager_PR869(clock::get);
+    L018CutsceneLockManager manager = new L018CutsceneLockManager(clock::get);
     L018CutsceneCombatGuard guard = new L018CutsceneCombatGuard(manager);
     long charId = 1001L;
     String runId = "run-normal-1";
@@ -44,7 +50,7 @@ public final class L018CutsceneLockTest {
     assertEquals(LockState.LOCKED_INVINCIBLE, manager.stateOf(charId, clock.get()), "locked state");
     assertTrue(lock.invincibleActive(), "invincible active on enter");
     assertEquals(
-        10_000L + 12_000L + L018CutsceneLockManager_PR869.GRACE_MS,
+        10_000L + 12_000L + L018CutsceneLockManager.GRACE_MS,
         lock.hardDeadlineMs(),
         "hard deadline matches authoredDuration + grace");
     assertTrue(manager.isInvincible(charId, clock.get()), "isInvincible true during cutscene");
@@ -53,7 +59,7 @@ public final class L018CutsceneLockTest {
         "skill blocked during cutscene");
 
     clock.set(15_000L);
-    byte[] validEnd = L018CutsceneLockManager_PR869.encodeAckPayload(scriptId, false);
+    byte[] validEnd = L018CutsceneLockManager.encodeAckPayload(scriptId, false);
     assertTrue(
         manager.acknowledgeEndOrSkip(charId, runId, scriptId, validEnd, clock.get()),
         "valid end frame accepted");
@@ -70,7 +76,7 @@ public final class L018CutsceneLockTest {
   private static void testRedTeamDropEndFrameBlocksCombatAndHardTimeoutReclaims() {
     AtomicLong clock = new AtomicLong(50_000L);
     List<Signal> alerts = new ArrayList<>();
-    L018CutsceneLockManager_PR869 manager = new L018CutsceneLockManager_PR869(clock::get);
+    L018CutsceneLockManager manager = new L018CutsceneLockManager(clock::get);
     L018CutsceneCombatGuard guard =
         new L018CutsceneCombatGuard(manager, (charId, signal) -> alerts.add(signal));
     long charId = 2002L;
@@ -122,7 +128,7 @@ public final class L018CutsceneLockTest {
 
   private static void testMalformedSkipFrameRejectedWithoutExtendingDeadline() {
     AtomicLong clock = new AtomicLong(100_000L);
-    L018CutsceneLockManager_PR869 manager = new L018CutsceneLockManager_PR869(clock::get);
+    L018CutsceneLockManager manager = new L018CutsceneLockManager(clock::get);
     long charId = 3003L;
     String runId = "run-malformed-1";
     String scriptId = "Q_303_SCENE";
@@ -131,13 +137,13 @@ public final class L018CutsceneLockTest {
     long originalDeadline = lock.hardDeadlineMs();
 
     clock.set(110_000L);
-    byte[] validForWrongScript = L018CutsceneLockManager_PR869.encodeAckPayload("OTHER_SCRIPT", true);
-    byte[] truncated = new byte[] {L018CutsceneLockManager_PR869.ACK_MAGIC, L018CutsceneLockManager_PR869.ACK_VERSION};
-    byte[] oversized = new byte[L018CutsceneLockManager_PR869.MAX_ACK_PAYLOAD_BYTES + 8];
-    byte[] badAction = L018CutsceneLockManager_PR869.encodeAckPayload(scriptId, true);
+    byte[] validForWrongScript = L018CutsceneLockManager.encodeAckPayload("OTHER_SCRIPT", true);
+    byte[] truncated = new byte[] {L018CutsceneLockManager.ACK_MAGIC, L018CutsceneLockManager.ACK_VERSION};
+    byte[] oversized = new byte[L018CutsceneLockManager.MAX_ACK_PAYLOAD_BYTES + 8];
+    byte[] badAction = L018CutsceneLockManager.encodeAckPayload(scriptId, true);
     badAction[2] = 0x7F;
-    byte[] trailingGarbage = new byte[L018CutsceneLockManager_PR869.encodeAckPayload(scriptId, true).length + 2];
-    byte[] valid = L018CutsceneLockManager_PR869.encodeAckPayload(scriptId, true);
+    byte[] trailingGarbage = new byte[L018CutsceneLockManager.encodeAckPayload(scriptId, true).length + 2];
+    byte[] valid = L018CutsceneLockManager.encodeAckPayload(scriptId, true);
     System.arraycopy(valid, 0, trailingGarbage, 0, valid.length);
 
     assertFalse(manager.acknowledgeEndOrSkip(charId, runId, scriptId, null, clock.get()), "null rejected");
@@ -166,7 +172,7 @@ public final class L018CutsceneLockTest {
 
   private static void testDisconnectAndSectorChangeImmediateRelease() {
     AtomicLong clock = new AtomicLong(200_000L);
-    L018CutsceneLockManager_PR869 manager = new L018CutsceneLockManager_PR869(clock::get);
+    L018CutsceneLockManager manager = new L018CutsceneLockManager(clock::get);
     L018CutsceneCombatGuard guard = new L018CutsceneCombatGuard(manager);
 
     // 1. Disconnect / stage exit immediately clears lock with no residual state.
@@ -198,13 +204,13 @@ public final class L018CutsceneLockTest {
 
   private static void testTimeoutCeilingDefaultAndPeriodicSweep() {
     AtomicLong clock = new AtomicLong(300_000L);
-    L018CutsceneLockManager_PR869 manager = new L018CutsceneLockManager_PR869(clock::get);
+    L018CutsceneLockManager manager = new L018CutsceneLockManager(clock::get);
 
     // Oversized authored duration must be capped at MAX_HARD_TIMEOUT_MS (120_000L).
     CutsceneLock capped =
         manager.enterCutscene(5001L, "run-cap", 1L, "Q_501", "SCRIPT_LONG", 999_999L, clock.get());
     assertEquals(
-        300_000L + L018CutsceneLockManager_PR869.MAX_HARD_TIMEOUT_MS,
+        300_000L + L018CutsceneLockManager.MAX_HARD_TIMEOUT_MS,
         capped.hardDeadlineMs(),
         "hard deadline capped at MAX_HARD_TIMEOUT_MS");
 
@@ -212,7 +218,7 @@ public final class L018CutsceneLockTest {
     CutsceneLock defaulted =
         manager.enterCutscene(5002L, "run-def", 1L, "Q_502", "SCRIPT_DEF", 0L, clock.get());
     assertEquals(
-        300_000L + L018CutsceneLockManager_PR869.DEFAULT_DURATION_MS + L018CutsceneLockManager_PR869.GRACE_MS,
+        300_000L + L018CutsceneLockManager.DEFAULT_DURATION_MS + L018CutsceneLockManager.GRACE_MS,
         defaulted.hardDeadlineMs(),
         "missing duration uses DEFAULT_DURATION_MS + GRACE_MS");
 
@@ -227,6 +233,63 @@ public final class L018CutsceneLockTest {
     assertEquals(1, manager.sweepExpired(clock.get()), "sweepExpired reclaimed capped lock");
     assertFalse(manager.isInvincible(5001L, clock.get()), "5001 invincible false after sweep");
     manager.close();
+  }
+
+  private static void testCrossModuleSharedLockVisibilityAndTimeoutRelease() throws Exception {
+    L018CutsceneLockManager.shared().clear();
+    int charId = 6001;
+    L018VillageTeleportGuard.shared().clearCharacter(charId);
+    try {
+      L018PartyCutsceneCoordinator coordinator = new L018PartyCutsceneCoordinator();
+      long startMs = 400_000L;
+      long timeoutMs = 15_000L;
+      long deadlineMs = startMs + timeoutMs;
+      coordinator.beginPartyCutscene(
+          "run-cross-module", 60, List.of(charId, 6002), "BOSS_SHARED_INTRO", startMs, timeoutMs);
+
+      QuestRulesDao.Rule rule =
+          new QuestRulesDao.Rule(
+              "Q_CROSS_TELEPORT",
+              "MAIN",
+              10,
+              QuestRulesDao.parse("<Quest><TeleportVillage value=\"Village_Wind\"/></Quest>"));
+
+      // Immediately after coordinator locks, combat guard and village teleport guard both block.
+      assertTrue(
+          L018CutsceneLockManager.shared().isLocked(charId, startMs + 1_000L),
+          "shared lock visible across modules");
+      assertFalse(
+          L018CutsceneCombatGuard.shared()
+              .allowCombatPacket(charId, L018CutsceneCombatGuard.OP_USE_SKILL, startMs + 1_000L),
+          "combat guard immediately blocks party-locked member");
+      Decision blockedTeleport =
+          L018VillageTeleportGuard.shared()
+              .verifyAndConsume(rule, charId, "Village_Wind", startMs + 1_000L);
+      assertFalse(blockedTeleport.allowed(), "village teleport guard blocks party-locked member");
+      assertEquals(
+          RejectReason.CUTSCENE_LOCKED,
+          blockedTeleport.reason(),
+          "village teleport rejection reason must be CUTSCENE_LOCKED");
+
+      // Advance past hardDeadlineMs -> lazy timeout releases lock; all three allow immediately.
+      assertFalse(
+          L018CutsceneLockManager.shared().isLocked(charId, deadlineMs),
+          "shared lock auto-reclaimed at hardDeadlineMs");
+      assertTrue(
+          L018CutsceneCombatGuard.shared()
+              .allowCombatPacket(charId, L018CutsceneCombatGuard.OP_USE_SKILL, deadlineMs),
+          "combat guard allows after timeout");
+      Decision allowedTeleport =
+          L018VillageTeleportGuard.shared()
+              .verifyAndConsume(rule, charId, "Village_Wind", deadlineMs);
+      assertTrue(allowedTeleport.allowed(), "village teleport guard allows after timeout");
+      assertTrue(
+          coordinator.pollTimeout("run-cross-module", deadlineMs).isReleased(),
+          "coordinator releases session at timeout");
+    } finally {
+      L018CutsceneLockManager.shared().clear();
+      L018VillageTeleportGuard.shared().clearCharacter(charId);
+    }
   }
 
   private static void assertTrue(boolean condition, String message) {

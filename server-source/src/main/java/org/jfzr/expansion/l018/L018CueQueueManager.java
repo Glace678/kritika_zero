@@ -97,20 +97,24 @@ public final class L018CueQueueManager {
     private boolean disconnected;
   }
 
-  private final L018CutsceneLockManager_PR874 lockManager;
+  private final L018CutsceneLockManager lockManager;
   private final Consumer<QueuedCue> dispatcher;
   private final Clock clock;
   private final long recoverableTtlMs;
   private final ConcurrentHashMap<Long, CharacterQueueState> states = new ConcurrentHashMap<>();
 
+  public L018CueQueueManager(Consumer<QueuedCue> dispatcher) {
+    this(L018CutsceneLockManager.shared(), dispatcher, Clock.systemUTC(), DEFAULT_RECOVERABLE_TTL_MS);
+  }
+
   public L018CueQueueManager(
-      L018CutsceneLockManager_PR874 lockManager,
+      L018CutsceneLockManager lockManager,
       Consumer<QueuedCue> dispatcher) {
     this(lockManager, dispatcher, Clock.systemUTC(), DEFAULT_RECOVERABLE_TTL_MS);
   }
 
   public L018CueQueueManager(
-      L018CutsceneLockManager_PR874 lockManager,
+      L018CutsceneLockManager lockManager,
       Consumer<QueuedCue> dispatcher,
       Clock clock,
       long recoverableTtlMs) {
@@ -193,7 +197,7 @@ public final class L018CueQueueManager {
   }
 
   public List<QueuedCue> onDisconnect(long characterId) {
-    lockManager.releaseOnDisconnect(characterId);
+    lockManager.onDisconnectOrStageExit(characterId);
     CharacterQueueState state = states.computeIfAbsent(characterId, ignored -> new CharacterQueueState());
     synchronized (state) {
       state.disconnected = true;
@@ -211,7 +215,7 @@ public final class L018CueQueueManager {
   }
 
   public ReconnectSummary onReconnect(long characterId) {
-    boolean lockReleased = lockManager.releaseOnDisconnect(characterId);
+    boolean lockReleased = lockManager.onDisconnectOrStageExit(characterId);
     CharacterQueueState state = states.computeIfAbsent(characterId, ignored -> new CharacterQueueState());
     long nowMs = clock.millis();
     int discarded = 0;
@@ -300,7 +304,7 @@ public final class L018CueQueueManager {
           key.questId(),
           key.phase(),
           key.scriptId(),
-          L018CutsceneLockManager_PR874.DEFAULT_LOCK_TIMEOUT_MS);
+          L018CutsceneLockManager.DEFAULT_LOCK_TIMEOUT_MS);
     }
     return dispatched;
   }

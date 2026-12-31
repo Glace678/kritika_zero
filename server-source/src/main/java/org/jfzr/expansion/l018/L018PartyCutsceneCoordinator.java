@@ -102,7 +102,7 @@ public final class L018PartyCutsceneCoordinator {
   private final Map<String, CutsceneSession> activeSessions = new LinkedHashMap<>();
 
   public L018PartyCutsceneCoordinator() {
-    this(new L018CutsceneLockManager());
+    this(L018CutsceneLockManager.shared());
   }
 
   public L018PartyCutsceneCoordinator(L018CutsceneLockManager lockManager) {
