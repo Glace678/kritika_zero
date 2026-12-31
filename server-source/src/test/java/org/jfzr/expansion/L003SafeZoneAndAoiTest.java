@@ -71,6 +71,7 @@ public final class L003SafeZoneAndAoiTest {
         verifySafeZoneSessionRejects(db);
         verifySafeZoneTradeMutexAndToctou(db);
         verifySafeZoneAllCrossSystemTables(db);
+        verifySafeZoneCoreTableFailClosed(tempDir);
         verifyPostCommitCombatCleanupSelfSyncAndTownAoi(ctx);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
@@ -126,11 +127,23 @@ public final class L003SafeZoneAndAoiTest {
       assertRejectedZeroDirtyWrite(db, gate, s, cid, "HeroOne", RejectReason.LOADING_GATE_OPEN);
       s.gate().discard("test-clear");
 
-      // 7. Dead / non-positive HP
+      // 7. Dead / non-positive / non-finite HP rejected; town sentinel -1.0 allowed
       s.combatPlayerHp(0.0);
       assertRejectedZeroDirtyWrite(db, gate, s, cid, "HeroOne", RejectReason.PLAYER_DEAD);
       s.combatPlayerHp(-10.0);
       assertRejectedZeroDirtyWrite(db, gate, s, cid, "HeroOne", RejectReason.PLAYER_DEAD);
+      s.combatPlayerHp(Double.NaN);
+      assertRejectedZeroDirtyWrite(db, gate, s, cid, "HeroOne", RejectReason.PLAYER_DEAD);
+      s.combatPlayerHp(Double.POSITIVE_INFINITY);
+      assertRejectedZeroDirtyWrite(db, gate, s, cid, "HeroOne", RejectReason.PLAYER_DEAD);
+      s.combatPlayerHp(Double.NEGATIVE_INFINITY);
+      assertRejectedZeroDirtyWrite(db, gate, s, cid, "HeroOne", RejectReason.PLAYER_DEAD);
+
+      s.combatPlayerHp(-1.0);
+      check(gate.checkSession(s, cid).allowed(), "主城默认 combatPlayerHp == -1.0 必须放行");
+      GuardedOutcome<String> sentinelOk =
+          gate.executeGuarded(db, s, cid, "HeroOne", conn -> "TOWN_SENTINEL_OK");
+      check(sentinelOk.committed(), "主城默认 -1.0 HP 经 executeGuarded 必须放行");
     } finally {
       ch.finishAndReleaseAll();
     }
@@ -162,13 +175,31 @@ public final class L003SafeZoneAndAoiTest {
         charToTrade.remove(cid, "trade-active-1");
       }
 
-      // Real TradeEscrowBook: PENDING_BY_TARGET
+      // Real TradeEscrowBook: PENDING_BY_TARGET (explicit name + blank/null name DB lookup)
       pendingByTarget.put("HeroOne", "trade-pending-2");
       try {
         assertRejectedZeroDirtyWrite(
             db, defaultGate, s, cid, "HeroOne", RejectReason.TRADE_ACTIVE_OR_PENDING);
+        assertRejectedZeroDirtyWrite(
+            db, defaultGate, s, cid, null, RejectReason.TRADE_ACTIVE_OR_PENDING);
+        assertRejectedZeroDirtyWrite(
+            db, defaultGate, s, cid, "   ", RejectReason.TRADE_ACTIVE_OR_PENDING);
       } finally {
         pendingByTarget.remove("HeroOne", "trade-pending-2");
+      }
+
+      // Persistent trade_sessions PENDING target_name lookup when characterName is null/blank
+      execSql(
+          db,
+          "INSERT INTO trade_sessions(trade_id,initiator_id,partner_id,target_name,status,created_at,updated_at) "
+              + "VALUES ('p2p-1',202,0,'HeroOne','PENDING',1,1)");
+      try {
+        assertRejectedZeroDirtyWrite(
+            db, defaultGate, s, cid, null, RejectReason.TRADE_ACTIVE_OR_PENDING);
+        assertRejectedZeroDirtyWrite(
+            db, defaultGate, s, cid, "", RejectReason.TRADE_ACTIVE_OR_PENDING);
+      } finally {
+        execSql(db, "DELETE FROM trade_sessions WHERE trade_id='p2p-1'");
       }
 
       // TOCTOU double-check: passes pre-check (call 1 = false), blocked inside BEGIN IMMEDIATE (call 2 = true)
@@ -254,21 +285,87 @@ public final class L003SafeZoneAndAoiTest {
                   "INSERT INTO p12_special_attack_session(character_id,state,updated_at) "
                       + "VALUES (101,'STARTED',1)",
                   "DELETE FROM p12_special_attack_session WHERE character_id=101",
-                  RejectReason.SPECIAL_ATTACK_ACTIVE));
+                  RejectReason.SPECIAL_ATTACK_ACTIVE),
+              new TableCase(
+                  "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,state,updated_at) "
+                      + "VALUES ('escrow-1',101,202,100,0,'OPEN',1)",
+                  "DELETE FROM p12_trade_escrow WHERE trade_id='escrow-1'",
+                  RejectReason.TRADE_ACTIVE_OR_PENDING),
+              new TableCase(
+                  "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,state,updated_at) "
+                      + "VALUES ('escrow-2',202,101,0,50,'LOCKED',1)",
+                  "DELETE FROM p12_trade_escrow WHERE trade_id='escrow-2'",
+                  RejectReason.TRADE_ACTIVE_OR_PENDING),
+              new TableCase(
+                  "INSERT INTO economy_auction_escrow(oid,seller,item_uid,item_id,qty,price,expires,item_row_id,grade,durability,origin_uid,tab,origin_slot) "
+                      + "VALUES (1,101,88001,'SWORD',1,500,999999,1,'RARE',100.0,88001,0,0)",
+                  "DELETE FROM economy_auction_escrow WHERE oid=1",
+                  RejectReason.AUCTION_ESCROW_ACTIVE),
+              new TableCase(
+                  "INSERT INTO p12_party_roster(party_id,leader_id,members_csv,mode,minigame_score,state,updated_at) "
+                      + "VALUES ('party-1',101,'101,202','PARTY',0,'OPEN',1)",
+                  "DELETE FROM p12_party_roster WHERE party_id='party-1'",
+                  RejectReason.PARTY_ROSTER_ACTIVE),
+              new TableCase(
+                  "INSERT INTO p12_party_roster(party_id,leader_id,members_csv,mode,minigame_score,state,updated_at) "
+                      + "VALUES ('party-2',202,'202, 101, 303','PARTY',0,'OPEN',1)",
+                  "DELETE FROM p12_party_roster WHERE party_id='party-2'",
+                  RejectReason.PARTY_ROSTER_ACTIVE),
+              new TableCase(
+                  "INSERT INTO l025_party_maze_run_lock(run_id,party_serial,stage_id,maze_step,branch_stage_id,boss_sector_id,initial_sector_id,affix_buffs,member_ids,status) "
+                      + "VALUES ('maze-1',10,'STG_MAZE',1,'STG_MAZE','BOSS','S1','AFFIX','202,101','ACTIVE')",
+                  "DELETE FROM l025_party_maze_run_lock WHERE run_id='maze-1'",
+                  RejectReason.PARTY_MAZE_LOCK_ACTIVE),
+              new TableCase(
+                  "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity,is_read,claimed,deleted) "
+                      + "VALUES (501,101,1,'t','m',1,0,'',0,0,0,0);"
+                      + "INSERT INTO mail_attachments(attach_id,mail_id,item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,tab,origin_slot,state) "
+                      + "VALUES (601,501,99001,99001,'RING',1,'RARE',100.0,1,0,0,'HELD')",
+                  "DELETE FROM mail_attachments WHERE attach_id=601; DELETE FROM track2_mail WHERE id=501",
+                  RejectReason.MAIL_ATTACHMENT_HELD));
 
-      for (TableCase tc : cases) {
-        execSql(db, tc.insertSql());
-        try {
-          assertRejectedZeroDirtyWrite(db, gate, s, cid, "HeroOne", tc.reason());
-        } finally {
-          execSql(db, tc.cleanupSql());
+      // Active parent-state rows for minigame_match & raid_instance must reject
+      execSql(db, "INSERT INTO minigame_match(match_id,party_id,mode_type,board_index,state) VALUES (1,'p1',1,0,'PLAYING')");
+      execSql(db, "INSERT INTO raid_instance(raid_serial,title,region_id,leader_id,leader_account_id,state,created_at,updated_at) VALUES (1,'R','R1',101,1,'IN_PROGRESS',1,1)");
+      try {
+        for (TableCase tc : cases) {
+          execSqlStatements(db, tc.insertSql());
+          try {
+            assertRejectedZeroDirtyWrite(db, gate, s, cid, "HeroOne", tc.reason());
+          } finally {
+            execSqlStatements(db, tc.cleanupSql());
+          }
         }
+      } finally {
+        execSql(db, "DELETE FROM minigame_match WHERE match_id=1");
+        execSql(db, "DELETE FROM raid_instance WHERE raid_serial=1");
       }
 
-      // Non-blocking historical rows (SOLD / OUTBID / IDLE) must be allowed
+      // Non-blocking historical / terminal rows must be allowed
       execSql(db, "INSERT INTO auction_listings(listing_id,seller_id,status) VALUES (2,101,'SOLD')");
       execSql(db, "INSERT INTO auction_bids(bid_id,listing_id,bidder_id,status) VALUES (2,2,101,'OUTBID')");
       execSql(db, "INSERT INTO p12_special_attack_session(character_id,state,updated_at) VALUES (101,'IDLE',1)");
+      execSql(db, "INSERT INTO pvp_tournament_entry(season_id,character_id,player_name,state,updated_at) VALUES (10,101,'HeroOne','CANCELLED',1)");
+      execSql(db, "INSERT INTO pvp_tournament_entry(season_id,character_id,player_name,state,updated_at) VALUES (11,101,'HeroOne','ELIMINATED',1)");
+      execSql(db, "INSERT INTO pvp_tournament_entry(season_id,character_id,player_name,state,updated_at) VALUES (12,101,'HeroOne','WINNER',1)");
+      execSql(db, "INSERT INTO pvp_guild_siege_entry(zone_index,guild_id,character_id,player_name,state,updated_at) VALUES (10,9,101,'HeroOne','LEFT',1)");
+      execSql(db, "INSERT INTO pvp_guild_siege_entry(zone_index,guild_id,character_id,player_name,state,updated_at) VALUES (11,9,101,'HeroOne','KICKED',1)");
+      execSql(db, "INSERT INTO minigame_match(match_id,party_id,mode_type,board_index,state) VALUES (20,'p20',1,0,'ENDED')");
+      execSql(db, "INSERT INTO minigame_player(match_id,character_id,player_name,updated_at) VALUES (20,101,'HeroOne',1)");
+      execSql(db, "INSERT INTO raid_instance(raid_serial,title,region_id,leader_id,leader_account_id,state,created_at,updated_at) VALUES (20,'R20','R1',101,1,'CLEARED',1,1)");
+      execSql(db, "INSERT INTO raid_instance(raid_serial,title,region_id,leader_id,leader_account_id,state,created_at,updated_at) VALUES (21,'R21','R1',101,1,'FAILED',1,1)");
+      execSql(db, "INSERT INTO raid_instance(raid_serial,title,region_id,leader_id,leader_account_id,state,created_at,updated_at) VALUES (22,'R22','R1',101,1,'DISBANDED',1,1)");
+      execSql(db, "INSERT INTO raid_member(raid_serial,character_id,account_id,player_name,class_type,level,joined_at) VALUES (20,101,1,'HeroOne',1,60,1)");
+      execSql(db, "INSERT INTO raid_member(raid_serial,character_id,account_id,player_name,class_type,level,joined_at) VALUES (21,101,1,'HeroOne',1,60,1)");
+      execSql(db, "INSERT INTO raid_member(raid_serial,character_id,account_id,player_name,class_type,level,joined_at) VALUES (22,101,1,'HeroOne',1,60,1)");
+      execSql(db, "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,state,updated_at) VALUES ('escrow-done',101,202,100,0,'COMMITTED',1)");
+      execSql(db, "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,state,updated_at) VALUES ('escrow-rb',202,101,0,50,'ROLLED_BACK',1)");
+      execSql(db, "INSERT INTO p12_party_roster(party_id,leader_id,members_csv,mode,minigame_score,state,updated_at) VALUES ('party-done',101,'101','PARTY',0,'DISBANDED',1)");
+      execSql(db, "INSERT INTO p12_party_roster(party_id,leader_id,members_csv,mode,minigame_score,state,updated_at) VALUES ('party-other',202,'1010,202','PARTY',0,'OPEN',1)");
+      execSql(db, "INSERT INTO l025_party_maze_run_lock(run_id,party_serial,stage_id,maze_step,branch_stage_id,boss_sector_id,initial_sector_id,affix_buffs,member_ids,status) VALUES ('maze-done',11,'STG',1,'STG','B','S1','','101','COMPLETED')");
+      execSql(db, "INSERT INTO l025_party_maze_run_lock(run_id,party_serial,stage_id,maze_step,branch_stage_id,boss_sector_id,initial_sector_id,affix_buffs,member_ids,status) VALUES ('maze-other',12,'STG',1,'STG','B','S1','','1010,2101','ACTIVE')");
+      execSql(db, "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity,is_read,claimed,deleted) VALUES (502,101,1,'t','m',1,0,'',0,0,0,0)");
+      execSql(db, "INSERT INTO mail_attachments(attach_id,mail_id,item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,tab,origin_slot,state) VALUES (602,502,99002,99002,'RING',1,'RARE',100.0,1,0,0,'CLAIMED')");
 
       GuardedOutcome<String> ok =
           gate.executeGuarded(
@@ -284,11 +381,29 @@ public final class L003SafeZoneAndAoiTest {
                 }
                 return "COMMITTED";
               });
-      check(ok.committed() && ok.decision().errorCode() == 0, "安全区合规状态必须放行提交");
+      check(ok.committed() && ok.decision().errorCode() == 0, "安全区合规状态与历史终态必须放行提交");
       check("COMMITTED".equals(ok.value()), "放行后写事务回调应返回提交值");
       check(readInt(db, "SELECT level FROM game_character WHERE id=101") == 61, "合法提交应持久化生效");
     } finally {
       ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifySafeZoneCoreTableFailClosed(Path tempDir) throws Exception {
+    Path emptyDbPath = tempDir.resolve("empty-core.sqlite");
+    L003SafeZoneGate gate = new L003SafeZoneGate((c, name) -> false);
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try (Database emptyDb = new Database(emptyDbPath.toString())) {
+      Session s = new SafeFixtureBuilder(ch, 101).build();
+      GuardedOutcome<String> outcome =
+          gate.executeGuarded(emptyDb, s, 101, "HeroOne", conn -> "SHOULD_NOT_RUN");
+      check(!outcome.committed(), "缺失核心表 game_character 时必须 fail-closed 拒单");
+      check(
+          outcome.decision().reason() == RejectReason.CORE_SCHEMA_MISSING,
+          "缺失 game_character 预期返回 CORE_SCHEMA_MISSING，实际=" + outcome.decision().reason());
+    } finally {
+      ch.finishAndReleaseAll();
+      Files.deleteIfExists(emptyDbPath);
     }
   }
 
@@ -991,6 +1106,55 @@ public final class L003SafeZoneAndAoiTest {
               + "activated_at_ms INTEGER NOT NULL DEFAULT 0,expires_at_ms INTEGER NOT NULL DEFAULT 0,"
               + "cooldown_until_ms INTEGER NOT NULL DEFAULT 0,trigger_count INTEGER NOT NULL DEFAULT 0,"
               + "updated_at INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS minigame_match("
+              + "match_id INTEGER PRIMARY KEY,party_id TEXT NOT NULL,mode_type INTEGER NOT NULL,"
+              + "board_index INTEGER NOT NULL,state TEXT NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS raid_instance("
+              + "raid_serial INTEGER PRIMARY KEY,title TEXT NOT NULL,region_id TEXT NOT NULL,"
+              + "leader_id INTEGER NOT NULL,leader_account_id INTEGER NOT NULL,"
+              + "state TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p12_trade_escrow("
+              + "trade_id TEXT PRIMARY KEY,initiator_id INTEGER NOT NULL,partner_id INTEGER NOT NULL,"
+              + "gold_a INTEGER NOT NULL DEFAULT 0,gold_b INTEGER NOT NULL DEFAULT 0,"
+              + "state TEXT NOT NULL,updated_at INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS economy_auction_escrow("
+              + "oid INTEGER PRIMARY KEY,seller INTEGER NOT NULL,item_uid INTEGER NOT NULL UNIQUE,"
+              + "item_id TEXT NOT NULL,qty INTEGER NOT NULL,price INTEGER NOT NULL,"
+              + "expires INTEGER NOT NULL,item_row_id INTEGER NOT NULL,grade TEXT NOT NULL,"
+              + "durability REAL NOT NULL,origin_uid INTEGER NOT NULL,tab INTEGER NOT NULL,"
+              + "origin_slot INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p12_party_roster("
+              + "party_id TEXT PRIMARY KEY,leader_id INTEGER NOT NULL,members_csv TEXT NOT NULL DEFAULT '',"
+              + "mode TEXT NOT NULL DEFAULT 'PARTY',minigame_score INTEGER NOT NULL DEFAULT 0,"
+              + "state TEXT NOT NULL DEFAULT 'OPEN',updated_at INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS l025_party_maze_run_lock("
+              + "run_id TEXT PRIMARY KEY,party_serial INTEGER NOT NULL,stage_id TEXT NOT NULL,"
+              + "maze_step INTEGER NOT NULL,branch_stage_id TEXT NOT NULL,boss_sector_id TEXT NOT NULL,"
+              + "initial_sector_id TEXT NOT NULL,affix_buffs TEXT NOT NULL,member_ids TEXT NOT NULL,"
+              + "status TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS track2_mail("
+              + "id INTEGER PRIMARY KEY,owner INTEGER NOT NULL,milestone INTEGER NOT NULL,"
+              + "title TEXT NOT NULL,message TEXT NOT NULL,sent_at INTEGER NOT NULL,"
+              + "gold INTEGER NOT NULL DEFAULT 0,item TEXT NOT NULL DEFAULT '',"
+              + "quantity INTEGER NOT NULL DEFAULT 0,is_read INTEGER NOT NULL DEFAULT 0,"
+              + "claimed INTEGER NOT NULL DEFAULT 0,deleted INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS mail_attachments("
+              + "attach_id INTEGER PRIMARY KEY,mail_id INTEGER NOT NULL,item_uid INTEGER NOT NULL,"
+              + "origin_uid INTEGER NOT NULL,item_id TEXT NOT NULL,item_row_id INTEGER NOT NULL,"
+              + "grade TEXT NOT NULL,durability REAL NOT NULL,stack_count INTEGER NOT NULL,"
+              + "tab INTEGER NOT NULL,origin_slot INTEGER NOT NULL,state TEXT NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS trade_sessions("
+              + "trade_id TEXT PRIMARY KEY,initiator_id INTEGER NOT NULL,partner_id INTEGER NOT NULL DEFAULT 0,"
+              + "target_name TEXT NOT NULL,status TEXT NOT NULL,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL)");
     }
   }
 
@@ -1053,6 +1217,18 @@ public final class L003SafeZoneAndAoiTest {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
       st.execute(sql);
+    }
+  }
+
+  private static void execSqlStatements(Database db, String multiSql) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      for (String part : multiSql.split(";")) {
+        String trimmed = part.trim();
+        if (!trimmed.isEmpty()) {
+          st.execute(trimmed);
+        }
+      }
     }
   }
 
