@@ -32,13 +32,28 @@ public final class MonsterExperienceSync {
     }
     MonsterExperienceDao experience = new MonsterExperienceDao(gameContext.database());
     for (int actorSerial : deaths) {
-      String questNpcId = clientSession.questNpcId(actorSerial);
+      String questNpcId = resolveExperienceNpcId(clientSession, actorSerial);
       if (questNpcId != null
           && NpcClassifier.kindOf(questNpcId) == NpcClassifier.Kind.HOSTILE
           && !clientSession.isTrialMentor(actorSerial)) {
         publishDeath(gameContext, clientSession, experience, actorSerial, questNpcId);
       }
     }
+  }
+
+  private static String resolveExperienceNpcId(Session clientSession, int actorSerial) {
+    String authoritative = MonsterLootSync.authoritativeNpcId(clientSession, actorSerial);
+    String sessionNpc = clientSession.questNpcId(actorSerial);
+    if (authoritative != null && !authoritative.isBlank()) {
+      if (sessionNpc != null && !sessionNpc.isBlank() && !authoritative.equals(sessionNpc)) {
+        log.warn(
+            "[monster-xp] Spawn identity mismatch serial={} authoritative={} sessionNpc={} char={} stage={}/{}",
+            actorSerial, authoritative, sessionNpc, clientSession.characterId(),
+            clientSession.currentStage(), clientSession.combatSector());
+      }
+      return authoritative;
+    }
+    return sessionNpc;
   }
 
   private static void publishDeath(

@@ -56,6 +56,7 @@ public final class MonsterLootSync {
     String runId;
     String sectorId;
     final Map<Integer, float[]> spawnAnchors = new HashMap<>();
+    final Map<Integer, String> spawnNpcIds = new HashMap<>();
     float[] lastPlayerPos;
     long lastPlayerMs;
     double horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
@@ -106,6 +107,16 @@ public final class MonsterLootSync {
     }
   }
 
+  static String authoritativeNpcId(Session session, int serial) {
+    if (session == null || serial == 0) {
+      return null;
+    }
+    SessionGuard guard = guardFor(session);
+    synchronized (guard) {
+      return guard.spawnNpcIds.get(serial);
+    }
+  }
+
   public static void drain(GameContext gameContext, Session clientSession) {
     List<Integer> deaths = clientSession.takeLootDeaths();
     if (deaths.isEmpty() || clientSession.villageEntry()
@@ -114,7 +125,7 @@ public final class MonsterLootSync {
     }
     MonsterLootDao loot = new MonsterLootDao(gameContext.database());
     for (int serial : deaths) {
-      String npc = clientSession.questNpcId(serial);
+      String npc = resolveLootNpcId(clientSession, serial);
       if (NpcClassifier.kindOf(npc) != NpcClassifier.Kind.HOSTILE
           || clientSession.isTrialMentor(serial)) {
         continue;
@@ -128,15 +139,36 @@ public final class MonsterLootSync {
     }
   }
 
+  private static String resolveLootNpcId(Session clientSession, int serial) {
+    String authoritative = authoritativeNpcId(clientSession, serial);
+    String sessionNpc = clientSession.questNpcId(serial);
+    if (authoritative != null && !authoritative.isBlank()) {
+      if (sessionNpc != null && !sessionNpc.isBlank() && !authoritative.equals(sessionNpc)) {
+        log.warn(
+            "[loot] Spawn identity mismatch serial={} authoritative={} sessionNpc={} char={} stage={}/{}",
+            serial, authoritative, sessionNpc, clientSession.characterId(),
+            clientSession.currentStage(), clientSession.combatSector());
+      }
+      return authoritative;
+    }
+    return sessionNpc;
+  }
+
   private static void noteWaveLootPosition(
       GameContext gameContext, Session clientSession, Packet packet) throws Exception {
     PacketReader packetReader = new PacketReader(packet.body());
+    String npcId = null;
     for (int index = 0; index < 4; index++) {
-      QuestCodec.readString(packetReader);
+      String value = QuestCodec.readString(packetReader);
+      if (index == 0) {
+        npcId = value;
+      }
     }
     int pos = packetReader.position();
     ByteBuffer buffer = ByteBuffer.wrap(packet.body()).order(ByteOrder.LITTLE_ENDIAN);
-    recordSpawnAnchor(clientSession, buffer.getInt(pos),
+    int serial = buffer.getInt(pos);
+    recordSpawnIdentity(clientSession, serial, npcId);
+    recordSpawnAnchor(clientSession, serial,
         new float[] {buffer.getFloat(pos + 52), height(gameContext, clientSession), buffer.getFloat(pos + 56)});
   }
 
@@ -151,17 +183,21 @@ public final class MonsterLootSync {
       SdbSectorReader.Pop pop = SdbSectorReader.popInfos(connection, sectorRow).stream()
           .filter(inputPop -> inputPop.ordinal() == ordinal).findFirst().orElse(null);
       String text = pop == null ? null : pop.position();
+      String npcId = pop == null ? null : pop.npcId();
       if (text == null) {
         SdbSectorReader.WaveEntry waveEntry = SdbSectorReader
             .waveGroups(connection, clientSession.currentStage(), clientSession.combatSector())
             .stream().flatMap(group -> group.entries().stream())
             .filter(entry -> entry.registryIndex() == ordinal).findFirst().orElse(null);
         if (waveEntry == null) {
+          recordSpawnIdentity(clientSession, serial, npcId);
           return;
         }
         text = waveEntry.position();
+        npcId = waveEntry.npcId();
         clientSession.questNpc(serial, waveEntry.npcId());
       }
+      recordSpawnIdentity(clientSession, serial, npcId);
       double[] amounts = SdbSectorReader.parseVec(text);
       if (amounts != null && amounts.length == 2) {
         recordSpawnAnchor(clientSession, serial,
@@ -339,6 +375,7 @@ public final class MonsterLootSync {
         guard.runId = runId;
         guard.sectorId = sectorId;
         guard.spawnAnchors.clear();
+        guard.spawnNpcIds.clear();
         guard.lastPlayerPos = null;
         guard.lastPlayerMs = 0L;
         guard.horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
@@ -346,6 +383,16 @@ public final class MonsterLootSync {
       }
     }
     return guard;
+  }
+
+  private static void recordSpawnIdentity(Session session, int serial, String npcId) {
+    if (session == null || serial == 0 || npcId == null || npcId.isBlank()) {
+      return;
+    }
+    SessionGuard guard = guardFor(session);
+    synchronized (guard) {
+      guard.spawnNpcIds.putIfAbsent(serial, npcId);
+    }
   }
 
   private static void recordSpawnAnchor(Session session, int serial, float[] position) {
