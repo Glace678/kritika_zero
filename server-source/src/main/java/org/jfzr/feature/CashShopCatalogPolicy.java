@@ -391,6 +391,9 @@ final class CashShopCatalogPolicy {
     if (roleLimit == 0 && accountLimit == 0) {
       return true;
     }
+    if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
+      return false;
+    }
     String sql =
         "SELECT (SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=? AND product_id=?"
             + " AND result='OK') AS role_count,(SELECT COUNT(*) FROM cash_purchase_log WHERE"

@@ -168,7 +168,14 @@ final class P12CashShop {
     if (overrides == null || purchased == null) {
       return;
     }
-    if (purchased.cashCurrency()) {
+    markWalletSync(overrides, purchased.cashCurrency());
+  }
+
+  private static void markWalletSync(Map<String, Object> overrides, boolean cashCurrency) {
+    if (overrides == null) {
+      return;
+    }
+    if (cashCurrency) {
       overrides.put(P12StockSaveBridge.STOCK_CASH_SYNC_KEY, Boolean.TRUE);
     } else {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
@@ -583,8 +590,11 @@ final class P12CashShop {
       }
       boolean consumed =
           P12EntitlementTransactions.useDiscountCouponAtomic(
-              stateDao, characterId, couponId, targetOid);
+              stateDao, characterId, couponId, targetOid, expectedAccount);
       overrides.put("Result", consumed ? 0 : 1);
+      if (consumed) {
+        markWalletSync(overrides, true);
+      }
       return true;
     }
     if (opcode == OP_CASHSHOP_BUY_CUSTOM) {
