@@ -39,6 +39,7 @@ public final class AbilityLedger {
   public static final int EQUIP_ABILITY_INFO_TYPE_TAG =
       OpcodeHash.hash16("Apple::Protocol::FromServer::ActorSystem::EquipAbilities::EquipAbilityInfo");
   private static final String EFFECT_POINTS_PREFIX = "ability_points:";
+  private static final String EFFECT_POINTS_LIKE = "ability\\_points:%";
   private static final String CLAIM_KEY_PREFIX = "ability_point_claim:";
   private static final String EQUIP_SLOT_PREFIX = "ability_equip_slot:";
   private static final String EQUIP_SLOT_LIKE = "ability\\_equip\\_slot:%";
@@ -80,12 +81,13 @@ public final class AbilityLedger {
     require(normalizedKey.length() <= MAX_CLAIM_KEY_LENGTH, "claim key too long");
     verifyActiveCharacter(conn, characterId);
 
+    int currentPool = readPoolPoints(conn, characterId);
     long nowMillis = System.currentTimeMillis();
     if (!recordPointClaim(conn, characterId, normalizedKey, delta, nowMillis)) {
-      return readPoolPoints(conn, characterId);
+      return currentPool;
     }
-    int currentPool = readPoolPoints(conn, characterId);
-    long totalEarned = (long) currentPool + readTotalAbilityLevels(conn, characterId);
+    long totalEarned = saturatingAdd(
+        readTotalSpendablePoints(conn, characterId), readTotalAbilityLevels(conn, characterId));
     long headroom = Math.max(0L, (long) maxPointsCap - totalEarned);
     int granted = (int) Math.min(delta, headroom);
     if (granted <= 0) {
@@ -154,6 +156,7 @@ public final class AbilityLedger {
     for (int index = 0; index < count; index++) {
       int slotIndex = body.number();
       String effectId = body.id();
+      requireValidEffectId(effectId);
       require(slotIndex >= 0 && slotIndex < MAX_EQUIP_SLOTS, "slot index out of bounds");
       require(requested.put(slotIndex, effectId) == null, "duplicate equip slot");
       require(seenEffects.add(effectId), "duplicate ability effect");
@@ -446,16 +449,44 @@ public final class AbilityLedger {
   }
 
   private static int readPoolPoints(Connection conn, int characterId) throws SQLException {
-    String sql = "SELECT level_value FROM p12_progression_state WHERE character_id=? "
-        + "AND state_key=? AND state_value=? AND typeof(level_value)='integer' AND level_value>0";
+    String sql = "SELECT state_value, typeof(level_value), level_value FROM p12_progression_state "
+        + "WHERE character_id=? AND state_key=?";
     try (PreparedStatement statement = conn.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, POINTS_POOL_KEY);
-      statement.setString(3, POINTS_POOL_VALUE);
       try (ResultSet rows = statement.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : 0;
+        if (!rows.next()) {
+          return 0;
+        }
+        String stateValue = rows.getString(1);
+        require("integer".equals(rows.getString(2)), "corrupted ability point pool");
+        long value = rows.getLong(3);
+        require(value >= 0L && value <= Integer.MAX_VALUE, "corrupted ability point pool");
+        return POINTS_POOL_VALUE.equals(stateValue) ? (int) value : 0;
       }
     }
+  }
+
+  private static long readTotalSpendablePoints(Connection conn, int characterId)
+      throws SQLException {
+    String sql = "SELECT COALESCE(SUM(level_value), 0) FROM p12_progression_state "
+        + "WHERE character_id=? AND (state_key=? OR state_key LIKE ? ESCAPE '\\') "
+        + "AND typeof(level_value)='integer' AND level_value>0";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, POINTS_POOL_KEY);
+      statement.setString(3, EFFECT_POINTS_LIKE);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long saturatingAdd(long left, long right) {
+    if (right > 0L && left > Long.MAX_VALUE - right) {
+      return Long.MAX_VALUE;
+    }
+    return left + right;
   }
 
   private static long readTotalAbilityLevels(Connection conn, int characterId) throws SQLException {
@@ -472,11 +503,16 @@ public final class AbilityLedger {
 
   private static int creditPoolPoints(
       Connection conn, int characterId, int granted, long nowMillis) throws SQLException {
+    require(granted > 0, "invalid ability point grant");
+    int currentPool = readPoolPoints(conn, characterId);
+    require((long) currentPool + granted <= Integer.MAX_VALUE, "ability point pool overflow");
     String sql = "INSERT INTO p12_progression_state"
         + "(character_id,state_key,state_value,level_value,updated_at) VALUES(?,?,?,?,?) "
         + "ON CONFLICT(character_id,state_key) DO UPDATE SET state_value=excluded.state_value,"
         + "level_value=CASE WHEN state_value=? THEN level_value+excluded.level_value "
-        + "ELSE excluded.level_value END, updated_at=excluded.updated_at RETURNING level_value";
+        + "ELSE excluded.level_value END, updated_at=excluded.updated_at "
+        + "WHERE typeof(level_value)='integer' AND level_value>=0 "
+        + "AND level_value<=2147483647-excluded.level_value RETURNING level_value";
     try (PreparedStatement statement = conn.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, POINTS_POOL_KEY);
