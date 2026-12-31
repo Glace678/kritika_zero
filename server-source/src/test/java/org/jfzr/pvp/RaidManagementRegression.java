@@ -36,7 +36,9 @@ public final class RaidManagementRegression {
     verifyDelayRejoinAndTimeoutRemoval(dao);
     verifySimpleInfoAndMemberProfileSync(dao);
     verifyCombatCallbacksXmlMetadataAndEvents(dao, tempDir);
-    System.out.println("PASS: RaidManagementRegression (all 7 suites passed)");
+    verifyApprovalHardeningAndEntryGates(tempDir);
+    verifyKickVoteHardeningAndCleanup(tempDir);
+    System.out.println("PASS: RaidManagementRegression (all 9 suites passed)");
   }
 
   private static void verifyEmptyDbJoinListReadOnly(Path tempDir) throws Exception {
@@ -430,6 +432,227 @@ public final class RaidManagementRegression {
       Files.deleteIfExists(xmlPath.getParent());
       Files.deleteIfExists(xmlPath.getParent().getParent());
       Files.deleteIfExists(resRoot);
+    }
+  }
+
+  private static void verifyApprovalHardeningAndEntryGates(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("raid_approval_hardening.db");
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao testDao = new P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL, "
+            + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE rank_combat_power("
+            + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL, "
+            + "class_type INTEGER NOT NULL, level INTEGER NOT NULL, "
+            + "guild_name TEXT NOT NULL, combat_power INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+        st.execute("INSERT INTO game_character(id, level) VALUES"
+            + "(8101,70),(8102,70),(8103,70),(8104,45),(8105,70),(8106,70)");
+        st.execute("INSERT INTO rank_combat_power VALUES"
+            + "(8101,'LeadA',1,70,'G',25000,1),"
+            + "(8102,'LeadB',1,70,'G',25000,1),"
+            + "(8103,'QualA',2,70,'G',25000,1),"
+            + "(8104,'LowLvl',2,45,'G',25000,1),"
+            + "(8105,'LowCp',2,70,'G',5000,1),"
+            + "(8106,'QualInv',3,70,'G',25000,1)");
+      }
+      RaidInstanceService.configureEntryRequirement(testDao, "Region_A", 60, 15000L);
+      RaidInstanceService.configureEntryRequirement(testDao, "Region_B", 60, 15000L);
+
+      int raidA = RaidInstanceService.createRaid(testDao, 8101, 81010L, "LeadA", "RaidA", "Region_A", 2);
+      int raidB = RaidInstanceService.createRaid(testDao, 8102, 81020L, "LeadB", "RaidB", "Region_B", 2);
+      check(raidA > 0 && raidB > 0, "Region_A and Region_B raids created");
+
+      // Player 8103 registers in Region_A global pool (raid_serial=0)
+      Map<String, Object> regA = dispatch(
+          testDao, 8103, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("Region_A", 2));
+      check(Integer.valueOf(0).equals(regA.get("Result")), "8103 registered in Region_A global pool");
+
+      // Both Region_B leader and Region_A leader cannot directly pull global-pool seeker via AnswerJoinRaid
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8102, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8103L, 1)).get("Result")),
+          "Region_B leader cannot cross-region pull global pool player via AnswerJoinRaid");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8103L, 1)).get("Result")),
+          "Region_A leader cannot pull global pool player via AnswerJoinRaid");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE character_id=8103") == 0L,
+          "8103 not pulled into any raid");
+
+      // Explicit RequestJoinRaid to Region_B succeeds and leader B can approve
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8103, RaidInstanceService.OP_REQ_JOIN_RAID, twoInts(raidB, 2)).get("Result")),
+          "8103 explicitly applied to raidB");
+      Map<String, Object> approveB = dispatch(
+          testDao, 8102, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8103L, 1));
+      check(Integer.valueOf(0).equals(approveB.get("Result"))
+          && Long.valueOf(70L).equals(approveB.get("Level")),
+          "leader B approved explicit applicant 8103");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raidB
+          + " AND character_id=8103") == 1L, "8103 joined raidB");
+
+      // Low level & low OverPower rejected on OP_REG_REQUESTER & OP_INVITE_REQUESTER
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8104, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("Region_A", 2)).get("Result")),
+          "low-level 8104 rejected on OP_REG_REQUESTER");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8105, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("Region_A", 2)).get("Result")),
+          "low-OverPower 8105 rejected on OP_REG_REQUESTER");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8104L)).get("Result")),
+          "low-level 8104 rejected on OP_INVITE_REQUESTER");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8105L)).get("Result")),
+          "low-OverPower 8105 rejected on OP_INVITE_REQUESTER");
+
+      // Even if stale requester/invite rows exist, EntryPolicy.STRICT rejects low-level/low-cp on AnswerJoinRaid & AnswerJoinRaidRequester
+      long now = System.currentTimeMillis();
+      try (Connection conn = db.open()) {
+        RaidInstanceStore.upsertJoinRequester(conn, raidA, 8104, 81040L, "LowLvl", "Region_A", 45, 2, now);
+        RaidInstanceStore.upsertJoinRequester(conn, raidA, 8105, 81050L, "LowCp", "Region_A", 70, 2, now);
+        RaidInstanceStore.upsertJoinInvite(conn, raidA, 8104, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
+        RaidInstanceStore.upsertJoinInvite(conn, raidA, 8105, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
+      }
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8104L, 1)).get("Result")),
+          "AnswerJoinRaid rejects low-level 8104 via EntryPolicy.STRICT");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8105L, 1)).get("Result")),
+          "AnswerJoinRaid rejects low-OverPower 8105 via EntryPolicy.STRICT");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8104, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1)).get("Result")),
+          "AnswerJoinRaidRequester rejects low-level 8104 via EntryPolicy.STRICT");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8105, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1)).get("Result")),
+          "AnswerJoinRaidRequester rejects low-OverPower 8105 via EntryPolicy.STRICT");
+
+      // Qualified 8106 registers, gets invited, and accepts via single-tx AnswerJoinRaidRequester with real Level > 0
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8106, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("Region_A", 3)).get("Result")),
+          "qualified 8106 registered in Region_A");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8106L)).get("Result")),
+          "leader A invited qualified 8106");
+      Map<String, Object> accept8106 = dispatch(
+          testDao, 8106, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1));
+      check(Integer.valueOf(0).equals(accept8106.get("Result"))
+          && Integer.valueOf(1).equals(accept8106.get("AnswerType"))
+          && Long.valueOf(70L).equals(accept8106.get("Level")),
+          "AnswerJoinRaidRequester succeeded with real Level=70");
+      encodeReplyMustSucceed(RaidInstanceService.OP_ANSWER_REQUESTER, accept8106);
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raidA
+          + " AND character_id=8106") == 1L, "8106 inserted into raid_member");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8106") == 0L,
+          "8106 requester row cleared in same tx");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_invite WHERE target_character_id=8106") == 0L,
+          "8106 invite row cleared in same tx");
+
+      RaidInstanceService.onDisconnect(testDao, 8101);
+      RaidInstanceService.onDisconnect(testDao, 8102);
+      RaidInstanceService.onDisconnect(testDao, 8103);
+      RaidInstanceService.onDisconnect(testDao, 8106);
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void verifyKickVoteHardeningAndCleanup(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("raid_kick_hardening.db");
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao testDao = new P12WaveStateDao(db);
+      String wk = RaidInstanceService.weekKey(Instant.now());
+
+      // 1) 2-member raid in IN_PROGRESS rejects kick
+      int twoRaid = RaidInstanceService.createRaid(testDao, 8201, 82010L, "TwoLead", "TwoRaid", "RgRd01", 2);
+      check(RaidInstanceService.joinRaid(testDao, twoRaid, 8202, 82020L, "TwoMate", 2, wk), "8202 joined");
+      check(RaidInstanceService.startRaid(testDao, twoRaid, 8201, wk), "2-member raid started");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8201, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8202L)).get("Result")),
+          "2-member IN_PROGRESS kick rejected");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + twoRaid
+          + " AND character_id=8202") == 1L, "teammate remains in 2-member raid");
+      RaidInstanceService.onDisconnect(testDao, 8201);
+      RaidInstanceService.onDisconnect(testDao, 8202);
+
+      // 2) 5-member raid: yes-voter leaves -> pruned from yes_voters, no false kick on recount; target leaves -> vote deleted
+      int fiveRaid = RaidInstanceService.createRaid(testDao, 8301, 83010L, "A", "FiveRaid", "RgRd01", 2);
+      check(RaidInstanceService.joinRaid(testDao, fiveRaid, 8302, 83020L, "B", 2, wk), "B joined");
+      check(RaidInstanceService.joinRaid(testDao, fiveRaid, 8303, 83030L, "C", 3, wk), "C joined");
+      check(RaidInstanceService.joinRaid(testDao, fiveRaid, 8304, 83040L, "D", 4, wk), "D joined");
+      check(RaidInstanceService.joinRaid(testDao, fiveRaid, 8305, 83050L, "E", 5, wk), "E joined");
+      check(RaidInstanceService.startRaid(testDao, fiveRaid, 8301, wk), "5-member raid started");
+
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8305L)).get("Result")),
+          "A initiated kick vote against E");
+      Map<String, Object> bYes = dispatch(testDao, 8302, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1});
+      check(Integer.valueOf(0).equals(bYes.get("Result")) && Integer.valueOf(0).equals(bYes.get("VoteResult")),
+          "B yes vote pending (2/4)");
+      // B leaves -> yes_voters must no longer contain 8302
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8302, RaidInstanceService.OP_LEAVE_RAID, new byte[0]).get("Result")),
+          "B left raid");
+      String yesAfterBLeave = scalarString(testDao, "SELECT yes_voters FROM raid_kick_vote WHERE raid_serial=" + fiveRaid);
+      check(!yesAfterBLeave.contains("8302") && yesAfterBLeave.contains("8301"),
+          "yes_voters pruned departed voter B: " + yesAfterBLeave);
+
+      // C votes no -> yes={8301}, no={8303}, eligible=3 -> must stay pending, NOT kick E via zombie vote
+      Map<String, Object> cNo = dispatch(testDao, 8303, RaidInstanceService.OP_ANSWER_KICK, new byte[] {0});
+      check(Integer.valueOf(0).equals(cNo.get("Result")) && Integer.valueOf(0).equals(cNo.get("VoteResult")),
+          "C no vote keeps vote pending without zombie-vote false kick");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + fiveRaid
+          + " AND character_id=8305") == 1L, "target E still in raid");
+
+      // Target E leaves -> raid_kick_vote auto-cleared, subsequent vote by D fails
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8305, RaidInstanceService.OP_LEAVE_RAID, new byte[0]).get("Result")),
+          "target E left raid");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + fiveRaid) == 0L,
+          "raid_kick_vote cleared when target E left");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8304, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}).get("Result")),
+          "subsequent vote after target left returns Result=1");
+
+      // 3) Expired cancel rejected & raid fail clears active kick vote
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8304L)).get("Result")),
+          "A initiated vote against D");
+      try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(
+          "UPDATE raid_kick_vote SET expires_at=? WHERE raid_serial=?")) {
+        ps.setLong(1, System.currentTimeMillis() - 1_000L);
+        ps.setInt(2, fiveRaid);
+        ps.executeUpdate();
+      }
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_CANCEL_KICK, new byte[0]).get("Result")),
+          "expired cancel kick returns Result=1");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + fiveRaid) == 0L,
+          "expired vote cleaned on cancel attempt");
+
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8304L)).get("Result")),
+          "A re-initiated vote against D before raid fail");
+      check(Boolean.TRUE.equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_RAID_FAIL, new byte[0]).get("IsSuccess")),
+          "leader triggered raid fail");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + fiveRaid) == 0L,
+          "raid_kick_vote cleared on raid fail");
+
+      RaidInstanceService.onDisconnect(testDao, 8301);
+      RaidInstanceService.onDisconnect(testDao, 8303);
+      RaidInstanceService.onDisconnect(testDao, 8304);
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static String scalarString(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      check(rs.next(), "scalar string missing for " + sql);
+      String val = rs.getString(1);
+      return val == null ? "" : val;
     }
   }
 

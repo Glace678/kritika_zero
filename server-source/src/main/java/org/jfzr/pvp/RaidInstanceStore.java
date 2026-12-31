@@ -517,6 +517,9 @@ final class RaidInstanceStore {
       ps.setInt(1, raidSerial);
       ps.executeUpdate();
     }
+    if (PvpMatchService.hasTable(conn, "raid_kick_vote")) {
+      deleteKickVote(conn, raidSerial);
+    }
   }
 
   static boolean retryFailedRaid(Connection conn, int raidSerial, int leaderId, long now)
@@ -667,6 +670,7 @@ final class RaidInstanceStore {
     if (removed == 0 || info == null) {
       return;
     }
+    pruneKickVoteOnMemberExit(conn, raidSerial, characterId);
     NextLeader next = findNextMember(conn, raidSerial);
     if (next == null) {
       if ("IN_PROGRESS".equals(info.state())) {
@@ -890,14 +894,15 @@ final class RaidInstanceStore {
   static RequesterRow loadRequester(Connection conn, int raidSerial, int characterId) throws SQLException {
     String sql = raidSerial > 0
         ? "SELECT raid_serial,character_id,account_id,player_name,region_id,level,class_type,requested_at "
-            + "FROM raid_join_requester WHERE character_id=? AND (raid_serial=? OR raid_serial=0) "
-            + "ORDER BY raid_serial DESC LIMIT 1"
+            + "FROM raid_join_requester WHERE raid_serial=? AND character_id=? LIMIT 1"
         : "SELECT raid_serial,character_id,account_id,player_name,region_id,level,class_type,requested_at "
             + "FROM raid_join_requester WHERE character_id=? ORDER BY requested_at DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, characterId);
       if (raidSerial > 0) {
-        ps.setInt(2, raidSerial);
+        ps.setInt(1, raidSerial);
+        ps.setInt(2, characterId);
+      } else {
+        ps.setInt(1, characterId);
       }
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? readRequesterRow(rs) : null;
@@ -1194,6 +1199,7 @@ final class RaidInstanceStore {
     if (removed == 0) {
       return new LeaveOutcome(false, 0L);
     }
+    pruneKickVoteOnMemberExit(conn, raidSerial, characterId);
     NextLeader next = findNextMember(conn, raidSerial);
     if (next != null) {
       if (wasLeader) {
@@ -1521,6 +1527,47 @@ final class RaidInstanceStore {
       ps.setInt(1, raidSerial);
       ps.executeUpdate();
     }
+  }
+
+  static void pruneKickVoteOnMemberExit(Connection conn, int raidSerial, int characterId)
+      throws SQLException {
+    if (raidSerial <= 0 || characterId <= 0 || !PvpMatchService.hasTable(conn, "raid_kick_vote")) {
+      return;
+    }
+    KickVoteRecord vote = loadKickVote(conn, raidSerial);
+    if (vote == null) {
+      return;
+    }
+    if (vote.targetId() == characterId) {
+      deleteKickVote(conn, raidSerial);
+      return;
+    }
+    String nextYes = removeVoterId(vote.yesVoters(), characterId);
+    String nextNo = removeVoterId(vote.noVoters(), characterId);
+    if (!nextYes.equals(vote.yesVoters()) || !nextNo.equals(vote.noVoters())) {
+      upsertKickVote(
+          conn, raidSerial, vote.initiatorId(), vote.targetId(),
+          nextYes, nextNo, vote.startedAt(), vote.expiresAt());
+    }
+  }
+
+  private static String removeVoterId(String raw, int characterId) {
+    if (raw == null || raw.isBlank()) {
+      return "";
+    }
+    String target = String.valueOf(characterId);
+    StringBuilder sb = new StringBuilder();
+    for (String part : raw.split(",")) {
+      String trimmed = part.trim();
+      if (trimmed.isEmpty() || target.equals(trimmed)) {
+        continue;
+      }
+      if (sb.length() > 0) {
+        sb.append(',');
+      }
+      sb.append(trimmed);
+    }
+    return sb.toString();
   }
 
   static boolean markMemberDelayed(

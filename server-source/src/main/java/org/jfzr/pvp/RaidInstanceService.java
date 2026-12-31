@@ -92,8 +92,11 @@ public final class RaidInstanceService {
   public static final int COND_MEMBER_NOT_IN_WAITING = 5;
   public static final int COND_INVALID_STATE = 6;
   public static final int S2C_SET_RAID_INFO = 1074;
+  public static final int S2C_ANSWER_KICK_MEMBER = 5834;
   public static final int S2C_RAID_FAIL = 10862;
+  public static final int S2C_KICK_MEMBER = 12843;
   public static final int S2C_INVITE_JOIN_RAID_REQUESTER = 13710;
+  public static final int S2C_CANCEL_KICK_MEMBER = 21388;
   public static final int S2C_CHANGE_RAID_READY_STATE = 21479;
   public static final int S2C_START_RAID = 27799;
   public static final int S2C_UPDATE_ALL_RAID_STAGE_STATE = 64411;
@@ -277,6 +280,29 @@ public final class RaidInstanceService {
 
   private static Packet encodeRaidFail() {
     return P12BinaryWireCodec.encodeS2c(S2C_RAID_FAIL, Map.of("IsSuccess", true));
+  }
+
+  private static Packet encodeKickMember(int targetId) {
+    return P12BinaryWireCodec.encodeS2c(S2C_KICK_MEMBER, Map.of(
+        "Result", 0, "OidPlayer", (long) targetId));
+  }
+
+  private static Packet encodeAnswerKick(int voteResult, int targetId) {
+    return P12BinaryWireCodec.encodeS2c(S2C_ANSWER_KICK_MEMBER, Map.of(
+        "Result", 0, "VoteResult", voteResult, "OidPlayer", (long) targetId));
+  }
+
+  private static Packet encodeCancelKick(int targetId) {
+    return P12BinaryWireCodec.encodeS2c(S2C_CANCEL_KICK_MEMBER, Map.of(
+        "Result", 0, "OidPlayer", (long) targetId));
+  }
+
+  private static List<Integer> withTargetRecipient(List<Integer> memberIds, int targetId) {
+    List<Integer> recipients = new ArrayList<>(memberIds == null ? List.of() : memberIds);
+    if (targetId > 0 && !recipients.contains(targetId)) {
+      recipients.add(targetId);
+    }
+    return recipients;
   }
 
   private static Packet encodeUpdateAllRaidStageState(long now) {
@@ -1017,8 +1043,8 @@ public final class RaidInstanceService {
   private static void handleRegisterRequester(
       P12WaveStateDao dao, int characterId, long accountId, String account,
       byte[] body, Map<String, Object> overrides) {
-    String regionId = PvpPacketHandler.tryReadWideString(body, 0);
-    if (characterId <= 0 || regionId.isEmpty()) {
+    String regionId = SoloRaidDirector.normalizeRegionId(PvpPacketHandler.tryReadWideString(body, 0));
+    if (characterId <= 0 || regionId == null) {
       overrides.put("Result", 1);
       overrides.put("RegionId", "");
       return;
@@ -1029,6 +1055,10 @@ public final class RaidInstanceService {
       RaidInstanceStore.ensureSchema(conn);
       if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0
           || RaidInstanceStore.isLockedOut(conn, characterId, regionId, wk)) {
+        return false;
+      }
+      if (!RaidInstanceStore.validateEntryRequirements(
+          conn, characterId, regionId, EntryPolicy.STRICT).success()) {
         return false;
       }
       int lvl = RaidInstanceStore.loadMemberLevel(conn, characterId);
@@ -1230,8 +1260,11 @@ public final class RaidInstanceService {
     }
     boolean accept = answerType != 0;
     long now = System.currentTimeMillis();
-    int[] classHolder = {1};
-    RaidInstanceStore.InviteRecord invite = dao.runAtomic(true, conn -> {
+    String wk = weekKey(Instant.now());
+    int[] statusOut = {0}; // 0=fail, 1=declined, 2=accepted
+    RaidInstanceStore.MemberRow[] addedOut = new RaidInstanceStore.MemberRow[1];
+    RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
+    dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       RaidInstanceStore.InviteRecord found = RaidInstanceStore.loadJoinInvite(conn, raidSerial, characterId);
       if (found == null || !"PENDING".equals(found.status())) {
@@ -1241,39 +1274,54 @@ public final class RaidInstanceService {
         RaidInstanceStore.deleteJoinInvite(conn, raidSerial, characterId);
         return null;
       }
-      RaidInstanceStore.RequesterRecord seeker = RaidInstanceStore.loadJoinRequester(conn, 0, characterId);
-      if (seeker != null) {
-        classHolder[0] = seeker.classType();
-      }
       if (!accept) {
         RaidInstanceStore.deleteJoinInvite(conn, raidSerial, characterId);
+        statusOut[0] = 1;
+        return null;
       }
-      return found;
+      RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, raidSerial);
+      String region = detail != null ? SoloRaidDirector.normalizeRegionId(detail.regionId()) : null;
+      if (detail == null || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || region == null) {
+        return null;
+      }
+      if (RaidInstanceStore.isLockedOut(conn, characterId, region, wk)
+          || RaidInstanceStore.findActiveRaid(conn, characterId) > 0
+          || RaidInstanceStore.countMembers(conn, raidSerial) >= resolveMaxMembers(region)) {
+        return null;
+      }
+      if (!RaidInstanceStore.validateEntryRequirements(
+          conn, characterId, region, EntryPolicy.STRICT).success()) {
+        return null;
+      }
+      RaidInstanceStore.RequesterRecord seeker = RaidInstanceStore.loadJoinRequester(conn, 0, characterId);
+      int classType = seeker != null ? seeker.classType() : 1;
+      int level = RaidInstanceStore.loadMemberLevel(conn, characterId);
+      RaidInstanceStore.insertMember(
+          conn, raidSerial, characterId, accountId, account, classType, level, now);
+      RaidInstanceStore.deleteJoinRequester(conn, characterId);
+      RaidInstanceStore.deleteAllInvitesForCharacter(conn, characterId);
+      addedOut[0] = RaidInstanceStore.loadMember(conn, raidSerial, characterId);
+      snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);
+      statusOut[0] = 2;
+      return null;
     });
-    if (invite == null) {
+    if (statusOut[0] == 0) {
       overrides.put("Result", 1);
       overrides.put("RaidSerial", raidSerial);
       return;
     }
-    if (!accept) {
+    if (statusOut[0] == 1) {
       overrides.put("Result", 0);
       overrides.put("AnswerType", 0);
       overrides.put("RaidSerial", raidSerial);
       overrides.put("AnswerPlayerId", account);
       return;
     }
-    String wk = weekKey(Instant.now());
-    boolean joined = joinRaid(dao, raidSerial, characterId, accountId, account, classHolder[0], wk);
-    if (!joined) {
-      overrides.put("Result", 1);
-      overrides.put("RaidSerial", raidSerial);
-      return;
+    RaidInstanceStore.MemberRow added = addedOut[0];
+    if (snapOut[0] != null) {
+      broadcastToMembers(snapOut[0].memberIds(), 0, encodeSetRaidInfo(snapOut[0]));
+      emitEvent(RaidEventType.JOINED, raidSerial, characterId, characterId, account);
     }
-    dao.runAtomic(true, conn -> {
-      RaidInstanceStore.deleteJoinRequester(conn, characterId);
-      RaidInstanceStore.deleteAllInvitesForCharacter(conn, characterId);
-      return null;
-    });
     overrides.put("Result", 0);
     overrides.put("AnswerType", 1);
     overrides.put("RaidSerial", raidSerial);
@@ -1282,8 +1330,9 @@ public final class RaidInstanceService {
     overrides.put("OidAccount", accountId);
     overrides.put("PlayerId", account);
     overrides.put("AnswerPlayerId", account);
-    overrides.put("ClassType", classHolder[0]);
-    overrides.put("MemberState", 1);
+    overrides.put("ClassType", added != null ? added.classType() : 1);
+    overrides.put("Level", added != null ? (long) added.level() : 1L);
+    overrides.put("MemberState", added != null ? added.wireMemberState() : 1);
   }
 
   private static boolean handleManagementPackets(
@@ -1436,6 +1485,8 @@ public final class RaidInstanceService {
       return;
     }
     int[] outcome = {0, 0}; // [raidSerial, kickedDirectly(1)/voteStarted(2)]
+    String[] targetAccountOut = {""};
+    RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
     dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       int active = RaidInstanceStore.findActiveRaid(conn, actorId);
@@ -1451,7 +1502,12 @@ public final class RaidInstanceService {
         if (detail.leaderId() != actorId) {
           return null;
         }
+        RaidInstanceStore.MemberProfile targetProfile =
+            RaidInstanceStore.loadMemberProfile(conn, active, targetId);
+        targetAccountOut[0] = targetProfile != null && targetProfile.playerName() != null
+            ? targetProfile.playerName() : "";
         RaidInstanceStore.removeMember(conn, active, targetId);
+        snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
         outcome[0] = active;
         outcome[1] = 1;
         return null;
@@ -1467,21 +1523,25 @@ public final class RaidInstanceService {
       if (existing != null) {
         RaidInstanceStore.deleteKickVote(conn, active);
       }
-      int eligibleVoters = Math.max(1, RaidInstanceStore.countMembers(conn, active) - 1);
-      if (2 > eligibleVoters) {
-        RaidInstanceStore.removeMember(conn, active, targetId);
-        outcome[0] = active;
-        outcome[1] = 1;
+      if (RaidInstanceStore.countMembers(conn, active) < 3) {
         return null;
       }
       RaidInstanceStore.upsertKickVote(
           conn, active, actorId, targetId, String.valueOf(actorId), "", now, now + KICK_VOTE_TTL_MS);
+      snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
       outcome[0] = active;
       outcome[1] = 2;
       return null;
     });
-    if (outcome[1] == 1) {
+    if (outcome[1] == 1 && snapOut[0] != null) {
       emitEvent(RaidEventType.KICKED, outcome[0], actorId, targetId, "direct");
+      Packet leavePkt = encodeLeaveRaid(outcome[0], targetId, targetAccountOut[0], 0L, false, 0L);
+      broadcastToMembers(
+          withTargetRecipient(snapOut[0].memberIds(), targetId),
+          actorId, leavePkt, encodeSetRaidInfo(snapOut[0]));
+    } else if (outcome[1] == 2 && snapOut[0] != null) {
+      broadcastToMembers(
+          snapOut[0].memberIds(), actorId, encodeKickMember(targetId), encodeSetRaidInfo(snapOut[0]));
     }
     overrides.put("Result", outcome[0] > 0 ? 0 : 1);
     overrides.put("OidPlayer", outcome[0] > 0 ? (long) targetId : 0L);
@@ -1498,26 +1558,38 @@ public final class RaidInstanceService {
     boolean approve = body[0] != 0;
     int[] res = {0, 0, 0}; // [ok, voteResult(0=pending,1=passed,2=rejected), targetId]
     int[] raidHolder = {0};
+    String[] targetAccountOut = {""};
+    RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
     dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       int active = RaidInstanceStore.findActiveRaid(conn, voterId);
       if (active <= 0) {
         return null;
       }
+      RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
       RaidInstanceStore.KickVoteRecord vote = RaidInstanceStore.loadKickVote(conn, active);
       long now = System.currentTimeMillis();
       if (vote == null) {
         return null;
       }
-      if (vote.expiresAt() <= now) {
+      if (vote.expiresAt() <= now
+          || detail == null || !"IN_PROGRESS".equals(detail.state())
+          || !RaidInstanceStore.isMember(conn, active, vote.targetId())) {
         RaidInstanceStore.deleteKickVote(conn, active);
         return null;
       }
       if (voterId == vote.targetId()) {
         return null;
       }
+      Set<Integer> eligibleSet = new LinkedHashSet<>(RaidInstanceStore.loadMemberIds(conn, active));
+      eligibleSet.remove(vote.targetId());
+      if (!eligibleSet.contains(voterId)) {
+        return null;
+      }
       Set<Integer> yes = parseVoterIds(vote.yesVoters());
       Set<Integer> no = parseVoterIds(vote.noVoters());
+      yes.retainAll(eligibleSet);
+      no.retainAll(eligibleSet);
       if (yes.contains(voterId) || no.contains(voterId)) {
         return null;
       }
@@ -1526,11 +1598,15 @@ public final class RaidInstanceService {
       } else {
         no.add(voterId);
       }
-      int eligible = Math.max(1, RaidInstanceStore.countMembers(conn, active) - 1);
+      int eligible = Math.max(1, eligibleSet.size());
       raidHolder[0] = active;
       res[0] = 1;
       res[2] = vote.targetId();
       if (yes.size() * 2 > eligible) {
+        RaidInstanceStore.MemberProfile targetProfile =
+            RaidInstanceStore.loadMemberProfile(conn, active, vote.targetId());
+        targetAccountOut[0] = targetProfile != null && targetProfile.playerName() != null
+            ? targetProfile.playerName() : "";
         RaidInstanceStore.removeMember(conn, active, vote.targetId());
         RaidInstanceStore.deleteKickVote(conn, active);
         res[1] = 1;
@@ -1543,10 +1619,19 @@ public final class RaidInstanceService {
             joinVoterIds(yes), joinVoterIds(no), vote.startedAt(), vote.expiresAt());
         res[1] = 0;
       }
+      snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
       return null;
     });
-    if (res[0] == 1 && res[1] == 1) {
-      emitEvent(RaidEventType.KICKED, raidHolder[0], voterId, res[2], "vote");
+    if (res[0] == 1 && snapOut[0] != null) {
+      if (res[1] == 1) {
+        emitEvent(RaidEventType.KICKED, raidHolder[0], voterId, res[2], "vote");
+        Packet leavePkt = encodeLeaveRaid(raidHolder[0], res[2], targetAccountOut[0], 0L, false, 0L);
+        broadcastToMembers(
+            withTargetRecipient(snapOut[0].memberIds(), res[2]),
+            voterId, encodeAnswerKick(1, res[2]), leavePkt, encodeSetRaidInfo(snapOut[0]));
+      } else {
+        broadcastToMembers(snapOut[0].memberIds(), voterId, encodeAnswerKick(res[1], res[2]));
+      }
     }
     overrides.put("Result", res[0] == 1 ? 0 : 1);
     overrides.put("VoteResult", res[1]);
@@ -1560,6 +1645,7 @@ public final class RaidInstanceService {
       overrides.put("OidPlayer", 0L);
       return;
     }
+    RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
     int targetId = dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       int active = RaidInstanceStore.findActiveRaid(conn, actorId);
@@ -1571,12 +1657,21 @@ public final class RaidInstanceService {
       if (detail == null || vote == null) {
         return 0;
       }
+      long now = System.currentTimeMillis();
+      if (vote.expiresAt() <= now) {
+        RaidInstanceStore.deleteKickVote(conn, active);
+        return 0;
+      }
       if (vote.initiatorId() != actorId && detail.leaderId() != actorId) {
         return 0;
       }
       RaidInstanceStore.deleteKickVote(conn, active);
+      snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
       return vote.targetId();
     });
+    if (targetId > 0 && snapOut[0] != null) {
+      broadcastToMembers(snapOut[0].memberIds(), actorId, encodeCancelKick(targetId));
+    }
     overrides.put("Result", targetId > 0 ? 0 : 1);
     overrides.put("OidPlayer", (long) targetId);
   }
@@ -2456,21 +2551,27 @@ public final class RaidInstanceService {
       }
       int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
       RaidInstanceStore.RaidDetail detail = active > 0 ? RaidInstanceStore.loadRaidDetail(conn, active) : null;
-      if (detail == null || detail.leaderId() != characterId || !"RECRUITING".equals(detail.state())) {
+      String regionId = detail != null ? SoloRaidDirector.normalizeRegionId(detail.regionId()) : null;
+      if (detail == null || detail.leaderId() != characterId
+          || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || regionId == null) {
         return false;
       }
       int targetId = (int) req.oidPlayer();
       if (targetId <= 0 || targetId == characterId
           || RaidInstanceStore.findActiveRaid(conn, targetId) > 0
-          || RaidInstanceStore.isLockedOut(conn, targetId, detail.regionId(), weekKey(Instant.now()))
-          || RaidInstanceStore.countMembers(conn, active) >= resolveMaxMembers(detail.regionId())) {
+          || RaidInstanceStore.isLockedOut(conn, targetId, regionId, weekKey(Instant.now()))
+          || RaidInstanceStore.countMembers(conn, active) >= resolveMaxMembers(regionId)) {
+        return false;
+      }
+      if (!RaidInstanceStore.validateEntryRequirements(
+          conn, targetId, regionId, EntryPolicy.STRICT).success()) {
         return false;
       }
       RaidInstanceStore.ensureSchema(conn);
       long now = System.currentTimeMillis();
       RaidInstanceStore.upsertJoinInvite(
           conn, active, targetId, characterId, accountId, account,
-          detail.regionId(), now, now + INVITE_TTL_MS);
+          regionId, now, now + INVITE_TTL_MS);
       lvlOut[0] = RaidInstanceStore.loadMemberLevel(conn, characterId);
       detailOut[0] = detail;
       snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
@@ -2539,37 +2640,43 @@ public final class RaidInstanceService {
         return false;
       }
       RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, raidSerial);
-      if (detail == null || detail.leaderId() != characterId || !"RECRUITING".equals(detail.state())) {
+      String detailRegion = detail != null ? SoloRaidDirector.normalizeRegionId(detail.regionId()) : null;
+      if (detail == null || detail.leaderId() != characterId
+          || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || detailRegion == null) {
         return false;
       }
       int targetId = (int) req.oidPlayer();
       RaidInstanceStore.RequesterRow requester = RaidInstanceStore.loadRequester(conn, raidSerial, targetId);
-      if (requester == null) {
+      String reqRegion = requester != null ? SoloRaidDirector.normalizeRegionId(requester.regionId()) : null;
+      if (requester == null || !detailRegion.equals(reqRegion)) {
         return false;
       }
       serialOut[0] = raidSerial;
       if (req.answerType() == 1) {
         if (RaidInstanceStore.findActiveRaid(conn, targetId) > 0
-            || RaidInstanceStore.countMembers(conn, raidSerial) >= resolveMaxMembers(detail.regionId())
-            || RaidInstanceStore.isLockedOut(conn, targetId, detail.regionId(), weekKey(Instant.now()))) {
+            || RaidInstanceStore.countMembers(conn, raidSerial) >= resolveMaxMembers(detailRegion)
+            || RaidInstanceStore.isLockedOut(conn, targetId, detailRegion, weekKey(Instant.now()))
+            || !RaidInstanceStore.validateEntryRequirements(
+                conn, targetId, detailRegion, EntryPolicy.STRICT).success()) {
           return false;
         }
         long now = System.currentTimeMillis();
+        int level = RaidInstanceStore.loadMemberLevel(conn, targetId);
         RaidInstanceStore.insertMember(
             conn, raidSerial, targetId, requester.accountId(), requester.playerName(),
-            requester.classType(), requester.level(), now);
+            requester.classType(), level, now);
         addedOut[0] = RaidInstanceStore.loadMember(conn, raidSerial, targetId);
         snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);
-      }
-      RaidInstanceStore.deleteJoinRequester(conn, targetId, raidSerial, detail.regionId());
-      if (req.answerType() == 1) {
+        RaidInstanceStore.deleteJoinRequester(conn, targetId);
         RaidInstanceStore.deleteAllInvitesForCharacter(conn, targetId);
+      } else {
+        RaidInstanceStore.deleteJoinRequester(conn, targetId, raidSerial, detailRegion);
       }
       return true;
     });
     RaidInstanceStore.MemberRow m = addedOut[0];
     if (ok && m != null && snapOut[0] != null) {
-      broadcastToMembers(snapOut[0].memberIds(), m.characterId(), encodeSetRaidInfo(snapOut[0]));
+      broadcastToMembers(snapOut[0].memberIds(), 0, encodeSetRaidInfo(snapOut[0]));
       emitEvent(RaidEventType.JOINED, serialOut[0], m.characterId(), m.characterId(), m.playerName());
     }
     overrides.put("Result", ok ? 0 : 1);
@@ -3039,6 +3146,7 @@ public final class RaidInstanceService {
         RaidInstanceStore.loadMemberProfile(conn, raidSerial, characterId);
     String leavingAccount = leaving != null && leaving.playerName() != null ? leaving.playerName() : "";
     RaidInstanceStore.removeMember(conn, raidSerial, characterId);
+    RaidInstanceStore.pruneKickVoteOnMemberExit(conn, raidSerial, characterId);
     RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextMember(conn, raidSerial);
     long newLeaderAccountId = 0L;
     if (next == null) {

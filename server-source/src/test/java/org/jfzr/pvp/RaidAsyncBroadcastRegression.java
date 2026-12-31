@@ -53,11 +53,12 @@ public final class RaidAsyncBroadcastRegression {
       testInviteOnlineAndColdSession(dao);
       testDisconnectAndLazyEviction(dao);
       testSessionlessAndFaultIsolation(dao);
+      testKickVoteAndInviteBroadcasts(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: RaidAsyncBroadcastRegression (all 5 suites passed)");
+    System.out.println("PASS: RaidAsyncBroadcastRegression (all 6 suites passed)");
   }
 
   private static void testMultiSessionLifecycleBroadcasts(P12WaveStateDao dao) {
@@ -92,7 +93,9 @@ public final class RaidAsyncBroadcastRegression {
           RaidInstanceService.S2C_SET_RAID_INFO, leadPkts.get(0).body());
       check(Long.valueOf(raid).equals(infoA.get("Serial"))
           && Long.valueOf(0L).equals(infoA.get("RaidState")), "SetRaidInfo serial & recruiting state");
-      check(drainFrames(chA, null).isEmpty(), "joining actor excluded from self-broadcast");
+      List<Packet> aJoinPkts = drainFrames(chA, null);
+      check(aJoinPkts.size() == 1 && aJoinPkts.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+          "newly approved member A also received SetRaidInfo broadcast");
 
       // Member B registers via list query then joins via service call
       ov.clear();
@@ -497,6 +500,151 @@ public final class RaidAsyncBroadcastRegression {
       RaidInstanceService.onDisconnect(dao, 4003);
       chHealthy.finishAndReleaseAll();
       chRevoked.finishAndReleaseAll();
+    }
+  }
+
+  private static void testKickVoteAndInviteBroadcasts(P12WaveStateDao dao) {
+    EmbeddedChannel ch1 = new EmbeddedChannel();
+    EmbeddedChannel ch2 = new EmbeddedChannel();
+    EmbeddedChannel ch3 = new EmbeddedChannel();
+    EmbeddedChannel ch4 = new EmbeddedChannel();
+    EmbeddedChannel ch5 = new EmbeddedChannel();
+    Session s1 = boundSession("k-5001", ch1, 5001, 50010L, "K5001");
+    Session s2 = boundSession("k-5002", ch2, 5002, 50020L, "K5002");
+    Session s3 = boundSession("k-5003", ch3, 5003, 50030L, "K5003");
+    Session s4 = boundSession("k-5004", ch4, 5004, 50040L, "K5004");
+    Session s5 = boundSession("k-5005", ch5, 5005, 50050L, "K5005");
+    try {
+      Map<String, Object> ov = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(
+          dao, 5001, s1, new Packet(RaidInstanceService.OP_CREATE_RAID, new byte[0]), ov);
+      int raid = ((Number) ov.get("Serial")).intValue();
+      check(raid > 0, "kick broadcast raid created");
+
+      // Register sessions for 5002..5005
+      for (Object[] pair : new Object[][] {{5002, s2}, {5003, s3}, {5004, s4}, {5005, s5}}) {
+        RaidInstanceService.handlePacket(
+            dao, (int) pair[0], (Session) pair[1],
+            new Packet(RaidInstanceService.OP_REQ_RAID_LIST, new byte[0]), new LinkedHashMap<>());
+      }
+
+      // Invite 5002 and accept via OP_ANSWER_REQUESTER -> SetRaidInfo broadcast to leader and 5002
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 5001, s1,
+          new Packet(RaidInstanceService.OP_INVITE_REQUESTER, new PacketWriter().u64(5002L).toByteArray()),
+          ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "invited 5002");
+      drainFrames(ch2, null);
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 5002, s2,
+          new Packet(RaidInstanceService.OP_ANSWER_REQUESTER, new PacketWriter().u32(raid).u32(1).toByteArray()),
+          ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "5002 accepted invite");
+      List<Packet> leadInvPkts = drainFrames(ch1, null);
+      List<Packet> mateInvPkts = drainFrames(ch2, null);
+      check(leadInvPkts.size() == 1 && leadInvPkts.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+          "leader received SetRaidInfo on AnswerJoinRaidRequester");
+      check(mateInvPkts.size() == 1 && mateInvPkts.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+          "accepted player received SetRaidInfo on AnswerJoinRaidRequester");
+
+      String wk = RaidInstanceService.weekKey(Instant.now());
+      check(RaidInstanceService.joinRaid(dao, raid, 5003, 50030L, "K5003", 2, wk), "5003 joined");
+      check(RaidInstanceService.joinRaid(dao, raid, 5004, 50040L, "K5004", 3, wk), "5004 joined");
+      check(RaidInstanceService.joinRaid(dao, raid, 5005, 50050L, "K5005", 4, wk), "5005 joined");
+      drainFrames(ch1, null);
+      drainFrames(ch2, null);
+      drainFrames(ch3, null);
+      drainFrames(ch4, null);
+      drainFrames(ch5, null);
+
+      // Direct kick 5005 in RECRUITING -> LeaveRaid + SetRaidInfo to remaining members AND kicked target 5005
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 5001, s1,
+          new Packet(RaidInstanceService.OP_KICK_MEMBER, new PacketWriter().u64(5005L).toByteArray()),
+          ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "direct kick 5005 succeeded");
+      for (EmbeddedChannel ch : List.of(ch2, ch3, ch4, ch5)) {
+        List<Packet> pkts = drainFrames(ch, null);
+        check(pkts.size() == 2
+            && pkts.get(0).opcode() == RaidInstanceService.S2C_LEAVE_RAID
+            && pkts.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "direct kick broadcast LeaveRaid + SetRaidInfo");
+      }
+      check(drainFrames(ch1, null).isEmpty(), "kicking leader excluded from direct kick broadcast");
+
+      // Start 4-member raid -> initiate kick vote against 5004 -> broadcast KickMember + SetRaidInfo
+      check(RaidInstanceService.startRaid(dao, raid, 5001, wk), "started 4-member raid");
+      drainFrames(ch1, null);
+      drainFrames(ch2, null);
+      drainFrames(ch3, null);
+      drainFrames(ch4, null);
+
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 5002, s2,
+          new Packet(RaidInstanceService.OP_KICK_MEMBER, new PacketWriter().u64(5004L).toByteArray()),
+          ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "5002 started kick vote against 5004");
+      for (EmbeddedChannel ch : List.of(ch1, ch3, ch4)) {
+        List<Packet> pkts = drainFrames(ch, null);
+        check(pkts.size() == 2
+            && pkts.get(0).opcode() == RaidInstanceService.S2C_KICK_MEMBER
+            && pkts.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "kick vote start broadcast KickMember + SetRaidInfo");
+      }
+
+      // Cancel kick vote -> broadcast CancelKickMember
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 5002, s2, new Packet(RaidInstanceService.OP_CANCEL_KICK, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "5002 cancelled kick vote");
+      for (EmbeddedChannel ch : List.of(ch1, ch3, ch4)) {
+        List<Packet> pkts = drainFrames(ch, null);
+        check(pkts.size() == 1
+            && pkts.get(0).opcode() == RaidInstanceService.S2C_CANCEL_KICK_MEMBER,
+            "cancel kick broadcast CancelKickMember");
+      }
+
+      // Re-initiate kick vote -> 5001 votes yes (2/3 majority passes) -> broadcast AnswerKick + LeaveRaid + SetRaidInfo
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 5002, s2,
+          new Packet(RaidInstanceService.OP_KICK_MEMBER, new PacketWriter().u64(5004L).toByteArray()),
+          ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "re-started kick vote");
+      drainFrames(ch1, null);
+      drainFrames(ch2, null);
+      drainFrames(ch3, null);
+      drainFrames(ch4, null);
+
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 5001, s1, new Packet(RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")) && Integer.valueOf(1).equals(ov.get("VoteResult")),
+          "kick vote passed");
+      for (EmbeddedChannel ch : List.of(ch2, ch3, ch4)) {
+        List<Packet> pkts = drainFrames(ch, null);
+        check(pkts.size() == 3
+            && pkts.get(0).opcode() == RaidInstanceService.S2C_ANSWER_KICK_MEMBER
+            && pkts.get(1).opcode() == RaidInstanceService.S2C_LEAVE_RAID
+            && pkts.get(2).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "kick vote pass broadcast AnswerKick + LeaveRaid + SetRaidInfo");
+      }
+      check(drainFrames(ch1, null).isEmpty(), "deciding voter excluded from own broadcast");
+    } finally {
+      RaidInstanceService.onDisconnect(dao, 5001);
+      RaidInstanceService.onDisconnect(dao, 5002);
+      RaidInstanceService.onDisconnect(dao, 5003);
+      RaidInstanceService.onDisconnect(dao, 5004);
+      RaidInstanceService.onDisconnect(dao, 5005);
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+      ch3.finishAndReleaseAll();
+      ch4.finishAndReleaseAll();
+      ch5.finishAndReleaseAll();
     }
   }
 
