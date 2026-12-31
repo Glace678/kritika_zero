@@ -181,8 +181,8 @@ public final class PetExpeditionMutexRegression {
         "expedition pet cannot be mounted with real serial");
     expectLifecycleError(
         () -> lifecycle.mountServant(CHAR_ID, "Pet_Concrete", FORGED_SERIAL),
-        Reason.PET_ON_EXPEDITION,
-        "expedition pet cannot be mounted with forged serial");
+        Reason.SERVANT_NOT_AUTHORIZED,
+        "forged serial rejected by authorizer even when sibling serial is on expedition");
 
     // Claim & unbind -> summon and mount succeed again
     clock.sec += 601;
