@@ -36,6 +36,7 @@ import org.jfzr.expansion.l013.L013CrestCurveTable.GrowthCost;
 import org.jfzr.expansion.l013.L013CrestPassiveAggregator;
 import org.jfzr.expansion.l013.L013CrestPassiveAggregator.PassiveBreakdown;
 import org.jfzr.expansion.l013.L013CrestPassiveAggregator.ProjectedStatus;
+import org.jfzr.expansion.l013.L013ScopedPassiveCache;
 import org.jfzr.expansion.l013.L013StatusRevisionHook;
 import org.jfzr.expansion.l013.L013StatusRevisionHook.SyncSignal;
 import org.jfzr.feature.CollectionPassiveService;
@@ -73,6 +74,7 @@ public final class L013CrestAdvancementTest {
         testEnhanceProgressionAndCap(db, root);
         testPerSlotGrowthAndPaidResetZeroDrift(db, root);
         testConcurrentReplayEnhanceAndGrowth(db, root);
+        testIdempotentAntiDoubleAggregation(db, root);
       }
       System.out.println("PASS L013CrestAdvancementTest assertions=" + assertions);
     } finally {
@@ -443,6 +445,106 @@ public final class L013CrestAdvancementTest {
         scalar(db, "SELECT count(*) FROM l013_crest_audit_log WHERE request_key='same-replay-key'")
             == 1,
         "audit log recorded replay key exactly once");
+  }
+
+  private static void testIdempotentAntiDoubleAggregation(Database db, String root)
+      throws Exception {
+    PlayerStatusCalculator statusCalc = new PlayerStatusCalculator(db, root);
+    EquipmentSnapshot snap = new EquipmentSnapshot(1L, List.of(), "unarmed", Map.of());
+
+    // 1. Consecutive / nested mergeInto must strictly produce 1x crest passives
+    Map<String, Double> rawBase = CollectionPassiveService.bonuses(db, root, 1L);
+    Map<String, Double> mergedOnce = L013CrestPassiveAggregator.mergeInto(db, 1L, rawBase);
+    Map<String, Double> mergedTwice = L013CrestPassiveAggregator.mergeInto(db, 1L, mergedOnce);
+    Map<String, Double> mergedThrice = L013CrestPassiveAggregator.mergeInto(db, 1L, mergedTwice);
+    Map<String, Double> totalExpected = L013CrestPassiveAggregator.totalBonuses(db, root, 1L);
+    check(mergedOnce.equals(totalExpected), "mergeInto 1x equals aggregate totalBonuses");
+    check(mergedTwice.equals(mergedOnce), "consecutive mergeInto(mergeInto(...)) stays 1x");
+    check(mergedThrice.equals(mergedOnce), "triple nested mergeInto stays 1x");
+
+    // 2. Shared L013ScopedPassiveCache epoch bumped by previous handlers & 0-drift 1x output
+    L013ScopedPassiveCache shared = L013ScopedPassiveCache.shared();
+    check(shared.accountEpoch(10L) > 0, "L013StatusRevisionHook bumped shared accountEpoch");
+    Map<String, Double> scopedMerged = shared.resolveMergedBonuses(db, root, 1L);
+    check(scopedMerged.equals(totalExpected), "scoped cache resolveMergedBonuses equals 1x total");
+    check(
+        !scopedMerged.containsKey("L013_CrestEnhancePower")
+            && !scopedMerged.containsKey("L013_CrestGrowthPower"),
+        "scoped cache emits zero synthetic keys");
+
+    // 3. projectPlayerStatus stays strictly 1x under both unwired and simulated wired modes
+    ProjectedStatus unwired =
+        L013CrestPassiveAggregator.projectPlayerStatus(db, root, statusCalc, "WARRIOR", 60, snap);
+    PlayerStatusCalculator.Result rawCalc = statusCalc.calculate("WARRIOR", 60, snap);
+    Map<String, Double> crestDelta = L013CrestPassiveAggregator.crestAdvancementBonuses(db, 1L);
+
+    // Simulate wired CollectionPassiveService.bonuses calling mergeInto inside calculate(...)
+    ProjectedStatus wiredViaMergeInto =
+        L013CrestPassiveAggregator.projectPlayerStatus(
+            db,
+            "WARRIOR",
+            60,
+            1L,
+            () -> {
+              L013CrestPassiveAggregator.mergeInto(db, 1L, rawBase);
+              TreeMap<String, Double> withCrest = new TreeMap<>(rawCalc.values());
+              crestDelta.forEach((k, v) -> withCrest.merge(k, v, Double::sum));
+              return new PlayerStatusCalculator.Result(withCrest, rawCalc.revision());
+            });
+    check(
+        wiredViaMergeInto.values().equals(unwired.values()),
+        "simulated wired mergeInto projectPlayerStatus produces strictly 1x stats");
+    check(
+        Float.compare(wiredViaMergeInto.combatPower(), unwired.combatPower()) == 0,
+        "simulated wired mergeInto projectPlayerStatus produces strictly 1x combat power");
+
+    // Simulate wired PlayerStatusCalculator calling L013ScopedPassiveCache.resolveMergedBonuses
+    ProjectedStatus wiredViaScopedCache =
+        L013CrestPassiveAggregator.projectPlayerStatus(
+            db,
+            "WARRIOR",
+            60,
+            1L,
+            () -> {
+              shared.resolveMergedBonuses(db, root, 1L);
+              TreeMap<String, Double> withCrest = new TreeMap<>(rawCalc.values());
+              crestDelta.forEach((k, v) -> withCrest.merge(k, v, Double::sum));
+              return new PlayerStatusCalculator.Result(withCrest, rawCalc.revision());
+            });
+    check(
+        wiredViaScopedCache.values().equals(unwired.values()),
+        "simulated wired scopedCache projectPlayerStatus produces strictly 1x stats");
+    check(
+        Float.compare(wiredViaScopedCache.combatPower(), unwired.combatPower()) == 0,
+        "simulated wired scopedCache projectPlayerStatus produces strictly 1x combat power");
+
+    // Explicit crestAlreadyApplied=true skips re-adding crestDelta
+    ProjectedStatus explicitAlreadyApplied =
+        L013CrestPassiveAggregator.projectPlayerStatus(
+            db, root, statusCalc, "WARRIOR", 60, snap, true);
+    check(
+        explicitAlreadyApplied.values().equals(rawCalc.values()),
+        "explicit crestAlreadyApplied=true does not add crestDelta again");
+
+    // 4. Reset Crest_Star2 growth (slot0=15 -> 0) and verify growth delta returns to 0 across all paths
+    long epochBeforeReset = shared.accountEpoch(10L);
+    DispatchResult resetStar2 =
+        L013CrestAdvancementHandler.dispatch(
+            db, root, 1L, buildResetPacket("Crest_Star2"), FIXED_CLOCK, "reset-star2-1x");
+    check(resetStar2.succeeded(), "Crest_Star2 paid reset succeeded");
+    check(
+        shared.accountEpoch(10L) > epochBeforeReset,
+        "Crest_Star2 reset incremented shared accountEpoch");
+    Map<String, Double> expectedPostReset = new TreeMap<>(L013CrestCurveTable.enhanceBonuses(1, 5));
+    L013CrestCurveTable.enhanceBonuses(2, 7)
+        .forEach((k, v) -> expectedPostReset.merge(k, v, Double::sum));
+    Map<String, Double> postResetCrest = L013CrestPassiveAggregator.crestAdvancementBonuses(db, 1L);
+    check(
+        postResetCrest.equals(expectedPostReset),
+        "post-reset crest bonuses contain only enhance (growth strictly 0)");
+    Map<String, Double> postResetScoped = shared.resolveMergedBonuses(db, root, 1L);
+    Map<String, Double> postResetTotal = L013CrestPassiveAggregator.totalBonuses(db, root, 1L);
+    check(postResetScoped.equals(postResetTotal), "post-reset scoped cache matches 1x total");
   }
 
   private static void verifyZeroDrift(

@@ -8,11 +8,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.LinkedHashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
 import org.jfzr.data.Database;
 
-final class L013PassiveFingerprints {
+public final class L013PassiveFingerprints {
   private static final long FNV_OFFSET_BASIS = 0xcbf29ce484222325L;
   private static final long FNV_PRIME = 0x100000001b3L;
 
@@ -25,30 +27,65 @@ final class L013PassiveFingerprints {
     try (Connection connection = db.open()) {
       Map<String, L013CrestOwnershipResolver.CharacterCrestProgress> progress =
           L013CrestOwnershipResolver.readCharacterProgression(connection, accountId, characterId);
+      Set<String> structuredCrests = readStructuredCrestIds(connection, accountId);
       long hash = FNV_OFFSET_BASIS;
-      double enhanceTotal = 0.0;
-      double growthTotal = 0.0;
+      TreeMap<String, Double> stats = new TreeMap<>();
       for (L013CrestOwnershipResolver.CharacterCrestProgress item : progress.values()) {
         hash = fnvMixString(hash, item.crestId());
         hash = fnvMixLong(hash, item.enhanceLevel());
         hash = fnvMixLong(hash, item.growthLevel());
-        enhanceTotal =
-            finiteSum(enhanceTotal, item.enhanceLevel() * L013ScopedPassiveCache.ENHANCE_LEVEL_WEIGHT);
-        growthTotal =
-            finiteSum(growthTotal, item.growthLevel() * L013ScopedPassiveCache.GROWTH_LEVEL_WEIGHT);
-      }
-      Map<String, Double> stats = new LinkedHashMap<>();
-      if (enhanceTotal != 0.0) {
-        stats.put(L013ScopedPassiveCache.STAT_CREST_ENHANCE_POWER, enhanceTotal);
-      }
-      if (growthTotal != 0.0) {
-        stats.put(L013ScopedPassiveCache.STAT_CREST_GROWTH_POWER, growthTotal);
+        if (!structuredCrests.contains(item.crestId())) {
+          accumulateLegacyTraitBonuses(stats, item);
+        }
       }
       return new CharacterSnapshotData(hash, Map.copyOf(stats));
     } catch (SQLException ex) {
       throw new IllegalStateException(
           "Failed reading character crest passive layer for character=" + characterId, ex);
     }
+  }
+
+  private static void accumulateLegacyTraitBonuses(
+      Map<String, Double> stats, L013CrestOwnershipResolver.CharacterCrestProgress item) {
+    int starTier = L013CrestCurveTable.MIN_STAR;
+    mergeStats(stats, L013CrestCurveTable.enhanceBonuses(starTier, item.enhanceLevel()));
+    int growthLevel = Math.min(item.growthLevel(), L013CrestCurveTable.maxSlotGrowth(starTier));
+    if (growthLevel > 0) {
+      mergeStats(
+          stats,
+          L013CrestCurveTable.growthBonuses(starTier, new int[] {growthLevel, 0, 0, 0}));
+    }
+  }
+
+  private static void mergeStats(Map<String, Double> target, Map<String, Double> delta) {
+    for (Map.Entry<String, Double> entry : delta.entrySet()) {
+      double value = entry.getValue();
+      if (Double.isFinite(value) && value != 0.0) {
+        target.merge(entry.getKey(), value, L013PassiveFingerprints::finiteSum);
+      }
+    }
+  }
+
+  private static Set<String> readStructuredCrestIds(Connection connection, long accountId)
+      throws SQLException {
+    if (accountId <= 0
+        || !L013CrestOwnershipResolver.tableExists(connection, "l013_crest_advancement")) {
+      return Set.of();
+    }
+    Set<String> ids = new HashSet<>();
+    String sql = "SELECT crest_id FROM l013_crest_advancement WHERE account_id=?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String crestId = rs.getString(1);
+          if (crestId != null && !crestId.isBlank()) {
+            ids.add(crestId);
+          }
+        }
+      }
+    }
+    return ids;
   }
 
   static long resolveAccountId(Database db, long characterId) {
@@ -60,16 +97,44 @@ final class L013PassiveFingerprints {
     }
   }
 
-  static long readAccountFingerprint(Database db, long accountId) {
+  public static long readAccountFingerprint(Database db, long accountId) {
     try (Connection connection = db.open()) {
       long hash = FNV_OFFSET_BASIS;
       hash = mixCollectionFingerprint(connection, accountId, hash);
       hash = mixDeckFingerprint(connection, accountId, hash);
+      hash = mixCrestAdvancementFingerprint(connection, accountId, hash);
       return hash;
     } catch (SQLException ex) {
       throw new IllegalStateException(
           "Failed reading account passive fingerprint for account=" + accountId, ex);
     }
+  }
+
+  private static long mixCrestAdvancementFingerprint(
+      Connection connection, long accountId, long seed) throws SQLException {
+    if (!L013CrestOwnershipResolver.tableExists(connection, "l013_crest_advancement")) {
+      return seed;
+    }
+    long hash = seed;
+    String sql =
+        "SELECT crest_id, star_tier, enhance_level,"
+            + " slot0_growth, slot1_growth, slot2_growth, slot3_growth"
+            + " FROM l013_crest_advancement WHERE account_id=? ORDER BY crest_id";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          hash = fnvMixString(hash, rs.getString(1));
+          hash = fnvMixLong(hash, rs.getInt(2));
+          hash = fnvMixLong(hash, rs.getInt(3));
+          hash = fnvMixLong(hash, rs.getInt(4));
+          hash = fnvMixLong(hash, rs.getInt(5));
+          hash = fnvMixLong(hash, rs.getInt(6));
+          hash = fnvMixLong(hash, rs.getInt(7));
+        }
+      }
+    }
+    return hash;
   }
 
   static double finiteSum(double current, double next) {
