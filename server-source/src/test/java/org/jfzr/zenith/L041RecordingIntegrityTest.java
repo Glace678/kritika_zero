@@ -219,56 +219,99 @@ public final class L041RecordingIntegrityTest {
         "R1: reject extra unhashed top-level field");
   }
 
+  private static void expectRejectGeometryJson(String rawJson, String validJson, String label) {
+    check(!rawJson.equals(validJson), label + ": mutation must alter JSON payload");
+    assertions++;
+    try {
+      PracticeSceneRecording.verifyPayload(9L, rawJson);
+    } catch (IllegalArgumentException | IllegalStateException expected) {
+      String msg = expected.getMessage();
+      check(msg == null || !msg.contains("payloadSha256"),
+          label + ": expected geometry/value check before hash check, got: " + msg);
+      return;
+    } catch (RuntimeException other) {
+      throw new AssertionError("Unexpected runtime exception for " + label + ": " + other, other);
+    }
+    throw new AssertionError("Expected rejection but succeeded: " + label);
+  }
+
   private static void testNonFiniteValuesRejected() {
     List<Shard> shards = List.of(validShard(0.0));
-    Contact nanContact = new Contact(1, Kind.PROP, -1, 1, 0.5, vec(0, 0, 0), vec(0, 0, 0),
-        vec(Double.NaN, 0, 0), vec(0, 0, 0), vec(0, 0, 0));
-    expectReject(() -> PracticeSceneRecording.payload(1L, new Outcome(List.of(nanContact), shards)),
-        "R2: reject NaN in contact anchor");
+    expectReject(() -> {
+      Contact nanContact = new Contact(1, Kind.PROP, -1, 1, 0.5, vec(0, 0, 0), vec(0, 0, 0),
+          vec(Double.NaN, 0, 0), vec(0, 0, 0), vec(0, 0, 0));
+      PracticeSceneRecording.payload(1L, new Outcome(List.of(nanContact), shards));
+    }, "R2: reject NaN in contact anchor");
 
-    Contact infContact = new Contact(1, Kind.PROP, -1, 1, 0.5, vec(0, 0, 0), vec(0, 0, 0),
-        vec(0, 0, 0), vec(0, 0, 0), vec(0, Double.POSITIVE_INFINITY, 0));
-    expectReject(() -> PracticeSceneRecording.payload(1L, new Outcome(List.of(infContact), shards)),
-        "R2: reject Infinity in contact angularDelta");
+    expectReject(() -> {
+      Contact infContact = new Contact(1, Kind.PROP, -1, 1, 0.5, vec(0, 0, 0), vec(0, 0, 0),
+          vec(0, 0, 0), vec(0, 0, 0), vec(0, Double.POSITIVE_INFINITY, 0));
+      PracticeSceneRecording.payload(1L, new Outcome(List.of(infContact), shards));
+    }, "R2: reject Infinity in contact angularDelta");
 
-    Shard nanShard = new Shard(
-        List.of(vec(Double.NaN, 0, 0), vec(1, 0, 0), vec(0, 1, 0)),
-        List.of(new Face(0, 1, 2)));
     Contact ok = new Contact(1, Kind.PROP, -1, 1, 0.5, vec(0, 0, 0), vec(0, 0, 0),
         vec(0, 0, 0), vec(0, 0, 0), vec(0, 0, 0));
-    expectReject(() -> PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(nanShard))),
-        "R2: reject NaN in shard vertex");
+    expectReject(() -> {
+      Shard nanShard = new Shard(
+          List.of(vec(Double.NaN, 0, 0), vec(1, 0, 0), vec(0, 1, 0)),
+          List.of(new Face(0, 1, 2)));
+      PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(nanShard)));
+    }, "R2: reject NaN in shard vertex");
 
-    Shard negInfShard = new Shard(
-        List.of(vec(Double.NEGATIVE_INFINITY, 0, 0), vec(1, 0, 0), vec(0, 1, 0)),
-        List.of(new Face(0, 1, 2)));
-    expectReject(() -> PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(negInfShard))),
-        "R2: reject -Infinity in shard vertex");
+    expectReject(() -> {
+      Shard negInfShard = new Shard(
+          List.of(vec(Double.NEGATIVE_INFINITY, 0, 0), vec(1, 0, 0), vec(0, 1, 0)),
+          List.of(new Face(0, 1, 2)));
+      PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(negInfShard)));
+    }, "R2: reject -Infinity in shard vertex");
   }
 
   private static void testEmptyAndInvalidShardsRejected() {
     Contact ok = new Contact(1, Kind.PROP, -1, 1, 0.5, vec(0, 0, 0), vec(0, 0, 0),
         vec(0, 0, 0), vec(0, 0, 0), vec(0, 0, 0));
 
-    Shard emptyPoints = new Shard(List.of(), List.of(new Face(0, 1, 2)));
-    expectReject(() -> PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(emptyPoints))),
-        "R3: reject empty shard vertices");
+    expectReject(() -> {
+      Shard emptyPoints = new Shard(List.of(), List.of(new Face(0, 1, 2)));
+      PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(emptyPoints)));
+    }, "R3: reject empty shard vertices");
 
-    Shard emptyFaces = new Shard(List.of(vec(0, 0, 0), vec(1, 0, 0), vec(0, 1, 0)), List.of());
-    expectReject(() -> PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(emptyFaces))),
-        "R3: reject empty shard faces");
+    expectReject(() -> {
+      Shard emptyFaces = new Shard(List.of(vec(0, 0, 0), vec(1, 0, 0), vec(0, 1, 0)), List.of());
+      PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(emptyFaces)));
+    }, "R3: reject empty shard faces");
 
-    Shard oobFace = new Shard(
-        List.of(vec(0, 0, 0), vec(1, 0, 0), vec(0, 1, 0)),
-        List.of(new Face(0, 1, 5)));
-    expectReject(() -> PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(oobFace))),
-        "R3: reject out-of-bounds face index");
+    expectReject(() -> {
+      Shard oobFace = new Shard(
+          List.of(vec(0, 0, 0), vec(1, 0, 0), vec(0, 1, 0)),
+          List.of(new Face(0, 1, 5)));
+      PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(oobFace)));
+    }, "R3: reject out-of-bounds face index");
 
-    Shard dupFace = new Shard(
-        List.of(vec(0, 0, 0), vec(1, 0, 0), vec(0, 1, 0)),
-        List.of(new Face(0, 1, 1)));
-    expectReject(() -> PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(dupFace))),
-        "R3: reject duplicate vertex index in face");
+    expectReject(() -> {
+      Shard dupFace = new Shard(
+          List.of(vec(0, 0, 0), vec(1, 0, 0), vec(0, 1, 0)),
+          List.of(new Face(0, 1, 1)));
+      PracticeSceneRecording.payload(1L, new Outcome(List.of(ok), List.of(dupFace)));
+    }, "R3: reject duplicate vertex index in face");
+  }
+
+  private static void testMalformedJsonShardGeometryRejected() {
+    String valid = PracticeSceneRecording.payload(9L, validOutcome());
+
+    String emptyPositions = valid.replaceFirst("\"positions\":\\[\\[.*?\\]\\]", "\"positions\":[]");
+    expectRejectGeometryJson(emptyPositions, valid, "R3 JSON: reject empty shard positions");
+
+    String emptyTriangles = valid.replaceFirst("\"triangles\":\\[\\[.*?\\]\\]", "\"triangles\":[]");
+    expectRejectGeometryJson(emptyTriangles, valid, "R3 JSON: reject empty shard triangles");
+
+    String oobTriangle = valid.replace("[0,1,2]", "[0,1,5]");
+    expectRejectGeometryJson(oobTriangle, valid, "R3 JSON: reject out-of-bounds triangle index");
+
+    String dupTriangle = valid.replace("[0,1,2]", "[0,1,1]");
+    expectRejectGeometryJson(dupTriangle, valid, "R3 JSON: reject duplicate vertex index in triangle");
+
+    String overflowFloat = valid.replace("0.12,-0.04,0.01", "1e999,-0.04,0.01");
+    expectRejectGeometryJson(overflowFloat, valid, "R2 JSON: reject non-finite overflow float");
   }
 
   private static void testTickOrderingAndBoundsRejected() {
@@ -312,6 +355,7 @@ public final class L041RecordingIntegrityTest {
     testForgedAndTamperedJfrRejected();
     testNonFiniteValuesRejected();
     testEmptyAndInvalidShardsRejected();
+    testMalformedJsonShardGeometryRejected();
     testTickOrderingAndBoundsRejected();
     System.out.println("L041RecordingIntegrityTest PASS assertions=" + assertions + " recording=5/5");
   }

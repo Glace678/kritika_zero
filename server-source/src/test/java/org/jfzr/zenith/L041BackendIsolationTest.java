@@ -227,15 +227,49 @@ public final class L041BackendIsolationTest {
 
   private static Outcome validOutcome() {
     Vector zero = new Vector(0, 0, 0);
+    Vector anchor = new Vector(3.2, 1.65, 2.8);
+    Vector point = new Vector(3.2, 0.96, 2.84);
+    Vector impulse = new Vector(9.0, 0.0, 0.0);
+    double ax = point.x() - anchor.x();
+    double ay = point.y() - anchor.y();
+    double az = point.z() - anchor.z();
+    double tx = ay * impulse.z() - az * impulse.y();
+    double ty = az * impulse.x() - ax * impulse.z();
+    double tz = ax * impulse.y() - ay * impulse.x();
+    Vector torque = new Vector(tx, ty, tz);
+    Vector angular = new Vector(tx * 1.65, ty * 1.65, tz * 1.65);
+
     List<Contact> contacts = List.of(
         new Contact(1, Kind.PROP, -1, 0, 0.25, zero, zero, zero, zero, zero),
-        new Contact(2, Kind.PROP, -1, 1, 0.50, zero, zero, zero, zero, zero),
-        new Contact(3, Kind.MISS, -1, 1, 1.00, zero, zero, zero, zero, zero),
-        new Contact(4, Kind.RIG, 1, 1, 0.75, zero, zero, zero, zero, zero));
-    Shard shard = new Shard(
-        List.of(new Vector(0, 0, 0), new Vector(1, 0, 0), new Vector(0, 1, 0)),
-        List.of(new Face(0, 1, 2)));
-    return new Outcome(contacts, List.of(shard));
+        new Contact(2, Kind.PROP, -1, 20, 0.50, zero, zero, zero, zero, zero),
+        new Contact(3, Kind.MISS, -1, 20, 1.00, zero, zero, zero, zero, zero),
+        new Contact(4, Kind.RIG, 1, 20, 0.60, point, impulse, anchor, torque, angular));
+
+    double width = 2.0 * 0.37;
+    double height = 2.0 * 0.71;
+    double depth = 2.0 * 0.31;
+    double slice = width / 20.0;
+    List<Shard> shards = new ArrayList<>(20);
+    for (int i = 0; i < 20; i++) {
+      shards.add(boxShard(i * slice, (i + 1) * slice, 0.0, height, 0.0, depth));
+    }
+    return new Outcome(contacts, shards);
+  }
+
+  private static Shard boxShard(double x0, double x1, double y0, double y1, double z0, double z1) {
+    List<Vector> points = List.of(
+        new Vector(x0, y0, z0), new Vector(x1, y0, z0),
+        new Vector(x1, y1, z0), new Vector(x0, y1, z0),
+        new Vector(x0, y0, z1), new Vector(x1, y0, z1),
+        new Vector(x1, y1, z1), new Vector(x0, y1, z1));
+    List<Face> faces = List.of(
+        new Face(0, 2, 1), new Face(0, 3, 2),
+        new Face(4, 5, 6), new Face(4, 6, 7),
+        new Face(0, 1, 5), new Face(0, 5, 4),
+        new Face(2, 3, 7), new Face(2, 7, 6),
+        new Face(0, 4, 7), new Face(0, 7, 3),
+        new Face(1, 2, 6), new Face(1, 6, 5));
+    return new Shard(points, faces);
   }
 
   private static void awaitLatch(CountDownLatch latch, long seconds) {
