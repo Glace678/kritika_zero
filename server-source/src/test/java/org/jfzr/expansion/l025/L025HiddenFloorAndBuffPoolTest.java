@@ -14,15 +14,19 @@ import java.util.Set;
 import org.jfzr.combat.ChaosTower;
 import org.jfzr.combat.CombatModifiers;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 /**
- * 校验 L025 隐藏楼层判定与秘境掉落幂等落盘、按层锁定 Buff 池与 0x73D2 (SYNC_CLEAR) 去重守卫。
+ * 校验 L025 隐藏楼层判定与秘境掉落幂等落盘、按层锁定 Buff 池原版契约/重连恢复/复合键与 0x73D2 (SYNC_CLEAR) 去重守卫。
  */
 public final class L025HiddenFloorAndBuffPoolTest {
+  private static final long SEC_NANOS = 1_000_000_000L;
+
   public static void main(String[] args) throws Exception {
     Path work = Files.createTempDirectory("l025-hidden-buff-sync-");
     Path resDir = work.resolve("resources");
@@ -31,13 +35,17 @@ public final class L025HiddenFloorAndBuffPoolTest {
 
     Database db = new Database(dbPath.toString());
     try {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
       L025TowerBuffPoolStore buffStore = new L025TowerBuffPoolStore();
       L025ChaosHiddenFloorEngine hiddenEngine = new L025ChaosHiddenFloorEngine();
-      buffStore.ensureSchema(db);
+      buffStore.ensureSchema(dao);
       hiddenEngine.ensureSchema(db);
 
-      testBuffCatalogScriptAndDelayedMapping(resDir);
-      testBuffPoolPersistenceAndSingleClaim(db, resDir, buffStore);
+      testBuffCatalogScriptDelayedAndCompositeKey(resDir);
+      testBuffPoolPersistenceAndSingleClaim(dao, db, resDir, buffStore);
+      testDelayedAndScriptBuffContractEnforcement(dao, resDir, buffStore);
+      testActiveRunAndFloorAuthorityValidator(dao, db, resDir, buffStore);
+      testReconnectRestoreClaimedBuffs(dao, resDir, buffStore);
       testHiddenFloorTriggerAndIdempotentSettlement(db, hiddenEngine);
       testFloor20SyncClearDeduplicationAndRealFields(hiddenEngine);
 
@@ -48,7 +56,7 @@ public final class L025HiddenFloorAndBuffPoolTest {
     }
   }
 
-  private static void testBuffCatalogScriptAndDelayedMapping(Path resDir) {
+  private static void testBuffCatalogScriptDelayedAndCompositeKey(Path resDir) {
     L025TowerBuffPoolStore.BuffCatalog catalog = L025TowerBuffPoolStore.loadCatalog(resDir);
     var immediate = catalog.entries().get("BUFF_ATK_INSTANT");
     var script = catalog.entries().get("BUFF_ONHIT_CRIT");
@@ -69,30 +77,56 @@ public final class L025HiddenFloorAndBuffPoolTest {
             && unknown.kind() == L025TowerBuffPoolStore.BuffKind.RECORDED_UNSUPPORTED
             && catalog.recordedUnsupported().stream().anyMatch(e -> "BUFF_UNKNOWN_SCRIPT".equals(e.buffId())),
         "未在白名单内的脚本 Buff 必须结构化记录至 recordedUnsupported");
+
+    // 校验同 BuffId 不同 Level 共存不覆盖且确定性排序
+    var multiList = catalog.findByBuffId("BUFF_MULTI_LV");
+    check(multiList.size() == 3, "同 BuffId 三个不同 Level 必须共存，实际=" + multiList.size());
+    check("1".equals(multiList.get(0).level())
+            && "2".equals(multiList.get(1).level())
+            && "10".equals(multiList.get(2).level()),
+        "同 BuffId 多等级条目必须按等级确定性升序排列");
+    var lv1 = catalog.findEntry("BUFF_MULTI_LV", "1");
+    var lv2 = catalog.findEntry("BUFF_MULTI_LV", "2");
+    var lv10 = catalog.findEntry("BUFF_MULTI_LV", "10");
+    check(lv1 != null && Math.abs(lv1.statusDeltas().get("AttackPower") - 100.0) < 1e-6,
+        "Level 1 数值必须独立保留为 100");
+    check(lv2 != null && Math.abs(lv2.statusDeltas().get("AttackPower") - 200.0) < 1e-6,
+        "Level 2 数值必须独立保留为 200");
+    check(lv10 != null && Math.abs(lv10.statusDeltas().get("AttackPower") - 1000.0) < 1e-6,
+        "Level 10 数值必须独立保留为 1000");
+    check(catalog.entries().get("BUFF_MULTI_LV").equals(lv1),
+        "按 BuffId 精确查找主条目必须确定性返回最低等级");
+    check(catalog.duplicateConflicts().size() == 1
+            && "BUFF_MULTI_LV".equals(catalog.duplicateConflicts().get(0).key().buffId())
+            && "1".equals(catalog.duplicateConflicts().get(0).key().level()),
+        "重复 (BuffId, Level) 必须显式记录到 duplicateConflicts 而不静默覆盖");
   }
 
   private static void testBuffPoolPersistenceAndSingleClaim(
-      Database db, Path resDir, L025TowerBuffPoolStore store) throws Exception {
+      P12WaveStateDao dao, Database db, Path resDir, L025TowerBuffPoolStore store) throws Exception {
     L025TowerBuffPoolStore.BuffCatalog catalog = L025TowerBuffPoolStore.loadCatalog(resDir);
     int charId = 10086;
     String runId = "run-l025-buff-01";
     int floor = 5;
+    L025TowerBuffPoolStore.ActiveRunFloorValidator validator =
+        (cid, rid, fl) -> cid == charId && runId.equals(rid) && fl == floor;
 
     // 首次抽取并落盘锁定候选池
-    var firstDraw = store.drawOrLoadPool(db, charId, runId, floor, 2, catalog);
+    var firstDraw = store.drawOrLoadPool(dao, charId, runId, floor, 3, catalog, validator);
     check(!firstDraw.loadedFromPersistence(), "首次抽取应为新生成候选池");
-    check(firstDraw.candidateBuffIds().size() == 2, "候选池应锁定 2 个合法 Buff");
+    check(firstDraw.candidateBuffIds().size() == 3, "候选池应锁定 3 个合法 Buff");
     check(firstDraw.claimedBuffId() == null, "首次抽取时尚未选择 Buff");
 
     // 重发 0x82C2 返回完全相同的候选池
-    var resendDraw = store.drawOrLoadPool(db, charId, runId, floor, 2, catalog);
+    var resendDraw = store.drawOrLoadPool(dao, charId, runId, floor, 3, catalog, validator);
     check(resendDraw.loadedFromPersistence(), "重发应命中持久化锁定池");
     check(firstDraw.candidateBuffIds().equals(resendDraw.candidateBuffIds()),
         "重发返回的候选池必须与首次完全一致");
 
     // 模拟断线重连（全新 Store 实例读取同一 SQLite 数据库）
     L025TowerBuffPoolStore reconnectedStore = new L025TowerBuffPoolStore();
-    var reconnectDraw = reconnectedStore.drawOrLoadPool(db, charId, runId, floor, 2, catalog);
+    var reconnectDraw =
+        reconnectedStore.drawOrLoadPool(dao, charId, runId, floor, 3, catalog, validator);
     check(reconnectDraw.loadedFromPersistence(), "断线重连后必须读取已持久化候选池");
     check(firstDraw.candidateBuffIds().equals(reconnectDraw.candidateBuffIds()),
         "断线重连后候选池顺序与内容必须完全不变");
@@ -100,47 +134,240 @@ public final class L025HiddenFloorAndBuffPoolTest {
     // 伪造不在候选池内的 Buff ID 必须拒绝
     CombatModifiers mods = new CombatModifiers();
     var forged = reconnectedStore.claimBuff(
-        db, charId, runId, floor, "BUFF_FORGED_GODMODE", catalog, mods, 1_000L);
+        dao, charId, runId, floor, "BUFF_FORGED_GODMODE", catalog, mods, 1_000L, validator);
     check(!forged.accepted() && "BUFF_NOT_IN_CANDIDATE_POOL".equals(forged.reason()),
         "不在候选池内的伪造 Buff ID 必须被拒绝");
 
-    // 合法选择候选池中的第 1 个 Buff
-    String selectedId = firstDraw.candidateBuffIds().get(0);
+    // 合法选择候选池中的即时静态 Buff
+    String selectedId = "BUFF_ATK_INSTANT";
     var claimOk = reconnectedStore.claimBuff(
-        db, charId, runId, floor, selectedId, catalog, mods, 1_000L);
+        dao, charId, runId, floor, selectedId, catalog, mods, 1_000L, validator);
     check(claimOk.accepted() && selectedId.equals(claimOk.claimedBuffId()),
         "合法选择候选 Buff 必须成功并回传真实 Buff ID");
+    check(L025TowerBuffPoolStore.EFFECT_APPLIED_IMMEDIATE.equals(claimOk.effectStatus()),
+        "即时静态 Buff 必须标记为 APPLIED_IMMEDIATE");
     check(claimOk.buffEntry() != null && !claimOk.buffEntry().statusDeltas().isEmpty(),
         "选定 Buff 必须附带真实属性增量结构");
 
     // 校验 CombatModifiers 已实际生效
     Map<String, Double> applied = mods.apply(Map.of("AttackPower", 100.0, "CriticalRate", 10.0), 2_000L);
-    check(applied.get("AttackPower") > 100.0 || applied.get("CriticalRate") > 10.0,
-        "选定 Buff 必须写入 CombatModifiers 并生效");
+    check(Math.abs(applied.get("AttackPower") - 400.0) < 1e-6,
+        "即时静态 Buff 必须写入 CombatModifiers 并生效，实际=" + applied.get("AttackPower"));
 
-    // 同一层二次选择（无论选哪个 Buff）必须严格拒绝
-    String secondCandidate = firstDraw.candidateBuffIds().get(1);
+    // 同一层二次选择必须严格拒绝
     var secondClaim = reconnectedStore.claimBuff(
-        db, charId, runId, floor, secondCandidate, catalog, mods, 3_000L);
+        dao, charId, runId, floor, "BUFF_ONHIT_CRIT", catalog, mods, 3_000L, validator);
     check(!secondClaim.accepted() && "ALREADY_CLAIMED".equals(secondClaim.reason()),
         "同一层二次选 Buff 必须返回 ALREADY_CLAIMED 拒绝");
     check(selectedId.equals(secondClaim.claimedBuffId()),
         "拒绝回执应保留已锁定的 claimed_buff_id");
 
-    // 校验 SQLite 表确实持久化了 claimed_buff_id
+    // 校验 SQLite 表确实持久化了 claimed_buff_id 与 claimed_at
     try (Connection conn = db.open();
         PreparedStatement ps =
             conn.prepareStatement(
-                "SELECT claimed_buff_id FROM l025_tower_buff_pool "
+                "SELECT claimed_buff_id, claimed_at FROM l025_tower_buff_pool "
                     + "WHERE character_id = ? AND run_id = ? AND floor = ?")) {
       ps.setInt(1, charId);
       ps.setString(2, runId);
       ps.setInt(3, floor);
       try (ResultSet rs = ps.executeQuery()) {
-        check(rs.next() && selectedId.equals(rs.getString(1)),
-            "l025_tower_buff_pool 必须持久化 claimed_buff_id");
+        check(rs.next() && selectedId.equals(rs.getString(1)) && rs.getLong(2) == 1_000L,
+            "l025_tower_buff_pool 必须持久化 claimed_buff_id 与 claimed_at");
       }
     }
+  }
+
+  private static void testDelayedAndScriptBuffContractEnforcement(
+      P12WaveStateDao dao, Path resDir, L025TowerBuffPoolStore store) {
+    L025TowerBuffPoolStore.BuffCatalog catalog = L025TowerBuffPoolStore.loadCatalog(resDir);
+    int charId = 10087;
+    String runId = "run-l025-contract-01";
+    long t0 = 10L * SEC_NANOS;
+
+    // 1. 延迟 Buff：领取当下及 now < startsAtNanos 时静态增量为 0.0
+    L025TowerBuffPoolStore.ActiveRunFloorValidator floor5Validator =
+        (cid, rid, fl) -> cid == charId && runId.equals(rid) && fl == 5;
+    store.drawOrLoadPool(dao, charId, runId, 5, 3, catalog, floor5Validator);
+    CombatModifiers delayedMods = new CombatModifiers();
+    var delayedClaim = store.claimBuff(
+        dao, charId, runId, 5, "BUFF_DELAYED_HASTE", catalog, delayedMods, t0, floor5Validator);
+    check(delayedClaim.accepted()
+            && L025TowerBuffPoolStore.EFFECT_DEFERRED_DELAYED.equals(delayedClaim.effectStatus())
+            && delayedClaim.scheduledActivation() != null,
+        "延迟 Buff 领取后必须记录待激活态 DEFERRED_DELAYED");
+    long expectedStartsAt = t0 + 15L * SEC_NANOS;
+    check(delayedClaim.scheduledActivation().startsAtNanos() == expectedStartsAt,
+        "延迟 Buff startsAtNanos 必须等于 nowNanos + delayNanos");
+
+    Map<String, Double> beforeStart = delayedMods.apply(Map.of("AttackPower", 100.0), t0);
+    check(Math.abs(beforeStart.get("AttackPower") - 100.0) < 1e-6,
+        "延迟 Buff 领取瞬间静态加成必须为 0.0，实际=" + (beforeStart.get("AttackPower") - 100.0));
+    check(!L025TowerBuffPoolStore.activateScheduledIfDue(
+            delayedClaim.scheduledActivation(), delayedMods, expectedStartsAt - 1L),
+        "未到 startsAtNanos 时严禁激活延迟 Buff");
+    Map<String, Double> justBeforeStart =
+        delayedMods.apply(Map.of("AttackPower", 100.0), expectedStartsAt - 1L);
+    check(Math.abs(justBeforeStart.get("AttackPower") - 100.0) < 1e-6,
+        "now < startsAt 时刻延迟 Buff 加成必须为 0.0");
+
+    check(L025TowerBuffPoolStore.activateScheduledIfDue(
+            delayedClaim.scheduledActivation(), delayedMods, expectedStartsAt),
+        "到达 startsAtNanos 后应允许激活延迟 Buff");
+    Map<String, Double> afterStart = delayedMods.apply(Map.of("AttackPower", 100.0), expectedStartsAt);
+    check(Math.abs(afterStart.get("AttackPower") - 280.0) < 1e-6,
+        "到达 startsAtNanos 后延迟 Buff 应提供 +180 AttackPower");
+    Map<String, Double> afterExpire =
+        delayedMods.apply(Map.of("AttackPower", 100.0), expectedStartsAt + 120L * SEC_NANOS);
+    check(Math.abs(afterExpire.get("AttackPower") - 100.0) < 1e-6,
+        "延迟 Buff 到期后必须失效，不得拉长持续时间");
+
+    // 2. 无宿主脚本 Buff：严禁写入静态 CombatModifiers
+    String scriptRunId = "run-l025-contract-02";
+    L025TowerBuffPoolStore.ActiveRunFloorValidator scriptValidator =
+        (cid, rid, fl) -> cid == charId && scriptRunId.equals(rid) && fl == 5;
+    store.drawOrLoadPool(dao, charId, scriptRunId, 5, 3, catalog, scriptValidator);
+    CombatModifiers scriptMods = new CombatModifiers();
+    var scriptClaim = store.claimBuff(
+        dao, charId, scriptRunId, 5, "BUFF_ONHIT_CRIT", catalog, scriptMods, t0, scriptValidator);
+    check(scriptClaim.accepted()
+            && L025TowerBuffPoolStore.EFFECT_SKIPPED_SCRIPT_NO_HOST.equals(scriptClaim.effectStatus()),
+        "无宿主脚本 Buff 必须标记为 SKIPPED_SCRIPT_NO_HOST");
+    Map<String, Double> scriptApplied = scriptMods.apply(Map.of("CriticalRate", 10.0), t0 + SEC_NANOS);
+    check(Math.abs(scriptApplied.get("CriticalRate") - 10.0) < 1e-6,
+        "无宿主脚本 Buff 静态增量为 0.0，实际=" + (scriptApplied.get("CriticalRate") - 10.0));
+  }
+
+  private static void testActiveRunAndFloorAuthorityValidator(
+      P12WaveStateDao dao, Database db, Path resDir, L025TowerBuffPoolStore store) throws Exception {
+    L025TowerBuffPoolStore.BuffCatalog catalog = L025TowerBuffPoolStore.loadCatalog(resDir);
+    int charId = 10088;
+    String activeRunId = "run-l025-active-01";
+    int currentFloor = 1;
+    L025TowerBuffPoolStore.ActiveRunFloorValidator validator =
+        (cid, rid, fl) -> cid == charId && activeRunId.equals(rid) && fl == currentFloor;
+
+    // 伪造不存在的 runId 抽取必须被拒绝且不落库
+    boolean rejectedForgedRun = false;
+    try {
+      store.drawOrLoadPool(dao, charId, "run-forged-999", 1, 1, catalog, validator);
+    } catch (BusinessRejectionException ex) {
+      rejectedForgedRun = "INACTIVE_RUN_OR_FLOOR_MISMATCH".equals(ex.getMessage());
+    }
+    check(rejectedForgedRun, "跨 runId 抽取必须被 ActiveRunFloorValidator 拒绝");
+    check(countRows(db, "l025_tower_buff_pool", charId, "run-forged-999") == 0,
+        "被拒绝的跨 runId 抽取不得写入任何脏数据");
+
+    // 越层（floor=5 != currentFloor=1）抽取与领取必须被拒绝
+    boolean rejectedOverFloor = false;
+    try {
+      store.drawOrLoadPool(dao, charId, activeRunId, 5, 1, catalog, validator);
+    } catch (BusinessRejectionException ex) {
+      rejectedOverFloor = "INACTIVE_RUN_OR_FLOOR_MISMATCH".equals(ex.getMessage());
+    }
+    check(rejectedOverFloor, "越层抽取必须被 ActiveRunFloorValidator 拒绝");
+
+    CombatModifiers mods = new CombatModifiers();
+    var claimRejected = store.claimBuff(
+        dao, charId, activeRunId, 5, "BUFF_ATK_INSTANT", catalog, mods, 1_000L, validator);
+    check(!claimRejected.accepted() && "INACTIVE_RUN_OR_FLOOR_MISMATCH".equals(claimRejected.reason()),
+        "越层领取必须返回 INACTIVE_RUN_OR_FLOOR_MISMATCH 拒绝");
+    check(countRows(db, "l025_tower_buff_pool", charId, activeRunId) == 0,
+        "越层请求被拒后不得落库");
+  }
+
+  private static void testReconnectRestoreClaimedBuffs(
+      P12WaveStateDao dao, Path resDir, L025TowerBuffPoolStore store) {
+    L025TowerBuffPoolStore.BuffCatalog catalog = L025TowerBuffPoolStore.loadCatalog(resDir);
+    int charId = 10089;
+    String runId = "run-l025-reconnect-01";
+    long claimAt = 10L * SEC_NANOS;
+
+    // 第 1 层领取永久静态攻击祝福 (+300 AttackPower)
+    L025TowerBuffPoolStore.ActiveRunFloorValidator f1Val =
+        (cid, rid, fl) -> cid == charId && runId.equals(rid) && fl == 1;
+    store.drawOrLoadPool(dao, charId, runId, 1, 1, catalog, f1Val);
+    check(store.claimBuff(dao, charId, runId, 1, "BUFF_ATK_INSTANT", catalog,
+            new CombatModifiers(), claimAt, f1Val).accepted(),
+        "第 1 层永久静态 Buff 领取应成功");
+
+    // 第 2 层领取限时静态防御祝福 (60s, +120 Defense)
+    L025TowerBuffPoolStore.ActiveRunFloorValidator f2Val =
+        (cid, rid, fl) -> cid == charId && runId.equals(rid) && fl == 2;
+    store.drawOrLoadPool(dao, charId, runId, 2, 1, catalog, f2Val);
+    check(store.claimBuff(dao, charId, runId, 2, "BUFF_TIMED_DEF", catalog,
+            new CombatModifiers(), claimAt, f2Val).accepted(),
+        "第 2 层限时静态 Buff 领取应成功");
+
+    // 第 3 层领取延迟 Buff (StartTime=15s, Duration=120s, +180 AttackPower)
+    L025TowerBuffPoolStore.ActiveRunFloorValidator f3Val =
+        (cid, rid, fl) -> cid == charId && runId.equals(rid) && fl == 3;
+    store.drawOrLoadPool(dao, charId, runId, 3, 1, catalog, f3Val);
+    check(store.claimBuff(dao, charId, runId, 3, "BUFF_DELAYED_HASTE", catalog,
+            new CombatModifiers(), claimAt, f3Val).accepted(),
+        "第 3 层延迟 Buff 领取应成功");
+
+    // 第 4 层领取白名单脚本 Buff (无宿主，不应写入静态 CombatModifiers)
+    L025TowerBuffPoolStore.ActiveRunFloorValidator f4Val =
+        (cid, rid, fl) -> cid == charId && runId.equals(rid) && fl == 4;
+    store.drawOrLoadPool(dao, charId, runId, 4, 1, catalog, f4Val);
+    check(store.claimBuff(dao, charId, runId, 4, "BUFF_ONHIT_CRIT", catalog,
+            new CombatModifiers(), claimAt, f4Val).accepted(),
+        "第 4 层脚本 Buff 领取记录应成功");
+
+    // 场景 A：断线 10 秒后重连 (t = 20s)
+    long reconnectAt20s = 20L * SEC_NANOS;
+    CombatModifiers reconnectedModsA = new CombatModifiers();
+    var restoreA = store.restoreClaimedBuffs(
+        dao, charId, runId, catalog, reconnectedModsA, reconnectAt20s);
+    check(restoreA.restoredCount() == 2
+            && restoreA.expiredCount() == 0
+            && restoreA.skippedScriptCount() == 1
+            && restoreA.pendingDelayedBuffs().size() == 1,
+        "重连 t=20s 应恢复 2 个静态 Buff、跳过 1 个脚本 Buff、保留 1 个待激活延迟 Buff");
+    check(restoreA.pendingDelayedBuffs().get(0).startsAtNanos() == 25L * SEC_NANOS,
+        "待激活延迟 Buff 的 startsAtNanos 应精确为 25s");
+
+    Map<String, Double> statsAt20s = reconnectedModsA.apply(
+        Map.of("AttackPower", 100.0, "Defense", 50.0, "CriticalRate", 10.0), reconnectAt20s);
+    check(Math.abs(statsAt20s.get("AttackPower") - 400.0) < 1e-6,
+        "重连 t=20s 仅永久攻击祝福生效 (+300)，未到期延迟 Buff 不得提前生效");
+    check(Math.abs(statsAt20s.get("Defense") - 170.0) < 1e-6,
+        "重连 t=20s 限时防御祝福应生效 (+120)");
+    check(Math.abs(statsAt20s.get("CriticalRate") - 10.0) < 1e-6,
+        "重连后无宿主脚本 Buff 不得写入静态属性");
+
+    // 限时防御祝福应精确在 t=70s (10s + 60s) 过期，而非重置完整 60s
+    Map<String, Double> statsAt69s = reconnectedModsA.apply(
+        Map.of("AttackPower", 100.0, "Defense", 50.0), 69L * SEC_NANOS);
+    check(Math.abs(statsAt69s.get("Defense") - 170.0) < 1e-6, "t=69s 限时防御祝福仍应有效");
+    Map<String, Double> statsAt70s = reconnectedModsA.apply(
+        Map.of("AttackPower", 100.0, "Defense", 50.0), 70L * SEC_NANOS);
+    check(Math.abs(statsAt70s.get("Defense") - 50.0) < 1e-6, "t=70s 限时防御祝福必须精确过期");
+    check(Math.abs(statsAt70s.get("AttackPower") - 400.0) < 1e-6, "永久攻击祝福仍应持续生效");
+
+    // 重连恢复后再次尝试领取第 1 层仍返回 ALREADY_CLAIMED
+    var replayClaim = store.claimBuff(
+        dao, charId, runId, 1, "BUFF_ATK_INSTANT", catalog, reconnectedModsA, reconnectAt20s, f1Val);
+    check(!replayClaim.accepted() && "ALREADY_CLAIMED".equals(replayClaim.reason()),
+        "断线重连恢复后已领楼层仍必须返回 ALREADY_CLAIMED");
+
+    // 场景 B：断线 70 秒后重连 (t = 80s)：限时防御已过期，延迟 Buff 已进入有效期
+    long reconnectAt80s = 80L * SEC_NANOS;
+    CombatModifiers reconnectedModsB = new CombatModifiers();
+    var restoreB = store.restoreClaimedBuffs(
+        dao, charId, runId, catalog, reconnectedModsB, reconnectAt80s);
+    check(restoreB.restoredCount() == 2
+            && restoreB.expiredCount() == 1
+            && restoreB.skippedScriptCount() == 1
+            && restoreB.pendingDelayedBuffs().isEmpty(),
+        "重连 t=80s 应恢复永久攻击+已到期延迟 Buff、记 1 个过期、跳过 1 个脚本 Buff");
+    Map<String, Double> statsAt80s = reconnectedModsB.apply(
+        Map.of("AttackPower", 100.0, "Defense", 50.0), reconnectAt80s);
+    check(Math.abs(statsAt80s.get("AttackPower") - 580.0) < 1e-6,
+        "t=80s 永久 (+300) 与延迟生效 (+180) 合计应为 580");
+    check(Math.abs(statsAt80s.get("Defense") - 50.0) < 1e-6,
+        "t=80s 已过期的限时防御祝福不得被恢复");
   }
 
   private static void testHiddenFloorTriggerAndIdempotentSettlement(
@@ -319,6 +546,11 @@ public final class L025HiddenFloorAndBuffPoolTest {
             + "<item><key value=\"StatusId\"/><value value=\"AttackPower\"/></item>"
             + "<item><key value=\"StatusDeltaValue\"/><value value=\"300\"/></item>"
             + "</Params></item></Levels></item>"
+            + "<item><Id value=\"BUFF_TIMED_DEF\"/><StateId value=\"Buff_SetStatusDelta\"/>"
+            + "<StatusDeltaInfoId value=\"\"/><Levels><item><Level value=\"1\"/><Params>"
+            + "<item><key value=\"StatusId\"/><value value=\"Defense\"/></item>"
+            + "<item><key value=\"StatusDeltaValue\"/><value value=\"120\"/></item>"
+            + "</Params></item></Levels></item>"
             + "<item><Id value=\"BUFF_ONHIT_CRIT\"/><StateId value=\"Buff_SetStatusDelta\"/>"
             + "<StatusDeltaInfoId value=\"\"/><Levels><item><Level value=\"1\"/><Params>"
             + "<item><key value=\"StatusId\"/><value value=\"CriticalRate\"/></item>"
@@ -334,6 +566,21 @@ public final class L025HiddenFloorAndBuffPoolTest {
             + "<item><key value=\"StatusId\"/><value value=\"AttackPower\"/></item>"
             + "<item><key value=\"StatusDeltaValue\"/><value value=\"50\"/></item>"
             + "</Params></item></Levels></item>"
+            + "<item><Id value=\"BUFF_MULTI_LV\"/><StateId value=\"Buff_SetStatusDelta\"/>"
+            + "<StatusDeltaInfoId value=\"\"/><Levels>"
+            + "<item><Level value=\"1\"/><Params>"
+            + "<item><key value=\"StatusId\"/><value value=\"AttackPower\"/></item>"
+            + "<item><key value=\"StatusDeltaValue\"/><value value=\"100\"/></item>"
+            + "</Params></item>"
+            + "<item><Level value=\"2\"/><Params>"
+            + "<item><key value=\"StatusId\"/><value value=\"AttackPower\"/></item>"
+            + "<item><key value=\"StatusDeltaValue\"/><value value=\"200\"/></item>"
+            + "</Params></item>"
+            + "<item><Level value=\"10\"/><Params>"
+            + "<item><key value=\"StatusId\"/><value value=\"AttackPower\"/></item>"
+            + "<item><key value=\"StatusDeltaValue\"/><value value=\"1000\"/></item>"
+            + "</Params></item>"
+            + "</Levels></item>"
             + "</StageBuff></Root>");
     Files.writeString(dbDir.resolve("StatusDeltaInfo.xml"), "<Root><StatusDeltaInfo/></Root>");
     Files.writeString(
@@ -341,6 +588,10 @@ public final class L025HiddenFloorAndBuffPoolTest {
         "<Root><ChaosTowerInfo>"
             + "<StageId value=\"" + ChaosTower.ID + "\"/><Enable value=\"true\"/><NpcLevel value=\"60\"/>"
             + "<SelectBuffListOnFloor>"
+            + "<item><key value=\"1\"/><value><item value=\"BUFF_ATK_INSTANT\"/></value></item>"
+            + "<item><key value=\"2\"/><value><item value=\"BUFF_TIMED_DEF\"/></value></item>"
+            + "<item><key value=\"3\"/><value><item value=\"BUFF_DELAYED_HASTE\"/></value></item>"
+            + "<item><key value=\"4\"/><value><item value=\"BUFF_ONHIT_CRIT\"/></value></item>"
             + "<item><key value=\"5\"/><value>"
             + "<item value=\"BUFF_ATK_INSTANT\"/>"
             + "<item value=\"BUFF_ONHIT_CRIT\"/>"
@@ -351,12 +602,22 @@ public final class L025HiddenFloorAndBuffPoolTest {
             + "<BuffTable>"
             + "<item><BuffId value=\"BUFF_ATK_INSTANT\"/><Level value=\"1\"/>"
             + "<ConditionFunc value=\"\"/><StartTime value=\"0\"/><Duration value=\"-1\"/></item>"
+            + "<item><BuffId value=\"BUFF_TIMED_DEF\"/><Level value=\"1\"/>"
+            + "<ConditionFunc value=\"\"/><StartTime value=\"0\"/><Duration value=\"60\"/></item>"
             + "<item><BuffId value=\"BUFF_ONHIT_CRIT\"/><Level value=\"1\"/>"
             + "<ConditionFunc value=\"OnHit\"/><StartTime value=\"0\"/><Duration value=\"60\"/></item>"
             + "<item><BuffId value=\"BUFF_DELAYED_HASTE\"/><Level value=\"1\"/>"
             + "<ConditionFunc value=\"\"/><StartTime value=\"15\"/><Duration value=\"120\"/></item>"
             + "<item><BuffId value=\"BUFF_UNKNOWN_SCRIPT\"/><Level value=\"1\"/>"
             + "<ConditionFunc value=\"CustomLegacyHook\"/><StartTime value=\"0\"/><Duration value=\"60\"/></item>"
+            + "<item><BuffId value=\"BUFF_MULTI_LV\"/><Level value=\"10\"/>"
+            + "<ConditionFunc value=\"\"/><StartTime value=\"0\"/><Duration value=\"-1\"/></item>"
+            + "<item><BuffId value=\"BUFF_MULTI_LV\"/><Level value=\"2\"/>"
+            + "<ConditionFunc value=\"\"/><StartTime value=\"0\"/><Duration value=\"-1\"/></item>"
+            + "<item><BuffId value=\"BUFF_MULTI_LV\"/><Level value=\"1\"/>"
+            + "<ConditionFunc value=\"\"/><StartTime value=\"0\"/><Duration value=\"-1\"/></item>"
+            + "<item><BuffId value=\"BUFF_MULTI_LV\"/><Level value=\"1\"/>"
+            + "<ConditionFunc value=\"\"/><StartTime value=\"0\"/><Duration value=\"30\"/></item>"
             + "</BuffTable>"
             + "</ChaosTowerInfo></Root>");
   }
