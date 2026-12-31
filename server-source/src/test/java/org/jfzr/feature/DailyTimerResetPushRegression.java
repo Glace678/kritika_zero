@@ -104,6 +104,10 @@ public final class DailyTimerResetPushRegression {
       expect(weekdayOk == 1, "expected exactly 1 healthy session refreshed on weekday cut, got " + weekdayOk);
 
       List<Packet> friPackets = drainPackets(healthyChannel);
+      expect(
+          countByOpcode(friPackets, 0x0069) == 1,
+          "weekday cut must send exactly 1 0x0069 packet, got "
+              + countByOpcode(friPackets, 0x0069));
       Packet friReset = findLastByOpcode(friPackets, 0xBB7E);
       expect(friReset != null, "healthy session missing 0xBB7E on weekday cut");
       Map<String, Object> friResetFields = NativeScalarCodec.decode(friReset);
@@ -115,12 +119,25 @@ public final class DailyTimerResetPushRegression {
       int[] friPoints = decodeAchievementPoints(friAch);
       expect(friPoints[0] == 0 && friPoints[1] == 2,
           "weekday 0x0069 should have dayPoint=0 weekPoint=2, got " + Arrays.toString(friPoints));
+      expect(
+          "2026-12-25".equals(queryReviveDailyDate(ctx.database(), healthyCharId)),
+          "weekday cut revive_daily_date must be 2026-12-25, got "
+              + queryReviveDailyDate(ctx.database(), healthyCharId));
+      List<String> friPeriods = queryMissionPeriods(ctx.database(), healthyCharId, "Daily_Stage_A");
+      expect(
+          List.of("2026-12-24", "2026-12-25").equals(friPeriods),
+          "weekday cut p4_daily_mission periods must be [2026-12-24, 2026-12-25], got "
+              + friPeriods);
 
       // 2) Thursday 06:00 (weekly reset): ResetAccountMissionList=true, AccountResetType=2, both points=0.
       int thuOk = DailyTimer.fire(ctx, ctx.features(), NEXT_THU_AT_CUT);
       expect(thuOk == 1, "expected exactly 1 healthy session refreshed on Thursday cut, got " + thuOk);
 
       List<Packet> thuPackets = drainPackets(healthyChannel);
+      expect(
+          countByOpcode(thuPackets, 0x0069) == 1,
+          "Thursday cut must send exactly 1 0x0069 packet, got "
+              + countByOpcode(thuPackets, 0x0069));
       Packet thuReset = findLastByOpcode(thuPackets, 0xBB7E);
       expect(thuReset != null, "healthy session missing 0xBB7E on Thursday cut");
       Map<String, Object> thuResetFields = NativeScalarCodec.decode(thuReset);
@@ -132,6 +149,15 @@ public final class DailyTimerResetPushRegression {
       int[] thuPoints = decodeAchievementPoints(thuAch);
       expect(thuPoints[0] == 0 && thuPoints[1] == 0,
           "Thursday 0x0069 should have dayPoint=0 weekPoint=0, got " + Arrays.toString(thuPoints));
+      expect(
+          "2026-12-31".equals(queryReviveDailyDate(ctx.database(), healthyCharId)),
+          "Thursday cut revive_daily_date must be 2026-12-31, got "
+              + queryReviveDailyDate(ctx.database(), healthyCharId));
+      List<String> thuPeriods = queryMissionPeriods(ctx.database(), healthyCharId, "Daily_Stage_A");
+      expect(
+          List.of("2026-12-24", "2026-12-25", "2026-12-31").equals(thuPeriods),
+          "Thursday cut p4_daily_mission periods must be [2026-12-24, 2026-12-25, 2026-12-31], got "
+              + thuPeriods);
 
       ctx.sessions().remove(broken);
       ctx.sessions().remove(healthy);
@@ -162,12 +188,33 @@ public final class DailyTimerResetPushRegression {
       expect(revived >= 0L, "DailyGrants.onLogin returned negative revival");
 
       List<Packet> loginPackets = drainPackets(loginChannel);
+      expect(
+          countByOpcode(loginPackets, 0x0069) == 1,
+          "DailyGrants.onLogin must push exactly 1 0x0069 packet, got "
+              + countByOpcode(loginPackets, 0x0069));
       Packet loginAch = findLastByOpcode(loginPackets, 0x0069);
       expect(loginAch != null, "DailyGrants.onLogin did not push 0x0069");
       int[] pts = decodeAchievementPoints(loginAch);
       expect(pts[0] == 2 && pts[1] == 2,
           "DailyGrants.onLogin 0x0069 should push non-zero dayPoint=2 weekPoint=2, got "
               + Arrays.toString(pts));
+
+      // Verify null clock fallback in package-private overload behaves cleanly.
+      long nullClockRevived =
+          DailyGrants.onLogin(
+              ctx,
+              session,
+              ctx.features().service(),
+              ctx.features().db(),
+              session.accountId(),
+              roleId,
+              null,
+              true);
+      expect(nullClockRevived >= 0L, "DailyGrants.onLogin with null clock returned negative revival");
+      List<Packet> nullClockPackets = drainPackets(loginChannel);
+      expect(
+          countByOpcode(nullClockPackets, 0x0069) == 1,
+          "DailyGrants.onLogin with null clock must push exactly 1 0x0069 packet");
 
       // Verify push failure during onLogin is isolated and does not block login.
       Session faulty = registerSession(ctx, faultyLoginChannel, "login-faulty", "异常登录");
@@ -503,6 +550,44 @@ public final class DailyTimerResetPushRegression {
       }
     }
     return packets;
+  }
+
+  private static int countByOpcode(List<Packet> packets, int opcode) {
+    int count = 0;
+    for (Packet packet : packets) {
+      if (packet.opcode() == opcode) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private static String queryReviveDailyDate(Database db, long characterId) throws Exception {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement("SELECT revive_daily_date FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static List<String> queryMissionPeriods(Database db, long owner, String mission)
+      throws Exception {
+    var periods = new ArrayList<String>();
+    try (Connection conn = db.open();
+        var ps =
+            conn.prepareStatement(
+                "SELECT period FROM p4_daily_mission WHERE owner=? AND mission=? ORDER BY period")) {
+      ps.setLong(1, owner);
+      ps.setString(2, mission);
+      try (var rs = ps.executeQuery()) {
+        while (rs.next()) {
+          periods.add(rs.getString(1));
+        }
+      }
+    }
+    return periods;
   }
 
   private static Packet findLastByOpcode(List<Packet> packets, int opcode) {

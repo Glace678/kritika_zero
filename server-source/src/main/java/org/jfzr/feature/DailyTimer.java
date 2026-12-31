@@ -162,7 +162,9 @@ public final class DailyTimer {
         featureHandler.service(),
         featureHandler.db(),
         clientSession.accountId(),
-        characterId);
+        characterId,
+        clock,
+        false);
     GoldSender.sendField(
         gameContext, clientSession, 7, featureHandler.db().reviveStone(characterId));
     GoldSender.sendField(

@@ -50,19 +50,24 @@ public final class DailyMissionSync {
 
   private static DailyMissionService service(GameContext gameContext, Clock clock)
       throws IOException {
+    Clock effectiveClock = clock == null ? Clock.systemUTC() : clock;
     return new DailyMissionService(
         gameContext.database(),
         rules(Path.of(gameContext.config().effectiveResourceRoot()).toAbsolutePath().normalize()),
-        clock);
+        effectiveClock);
   }
 
   /** No optional catalog means no known daily rule. A later SQL write failure must not be hidden. */
   public static DailyMissionService forStageSettlement(GameContext context) {
+    return forStageSettlement(context, Clock.systemUTC());
+  }
+
+  static DailyMissionService forStageSettlement(GameContext context, Clock clock) {
     if (!context.database().solo().enabled()) {
       return null;
     }
     try {
-      return service(context);
+      return service(context, clock);
     } catch (IOException missingCatalog) {
       LOG.warn("Daily mission rules unavailable; no daily counter can be derived for this clear", missingCatalog);
       return null;
