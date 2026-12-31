@@ -9,6 +9,11 @@ import io.netty.channel.DefaultEventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.net.ServerSocket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -25,9 +30,12 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
+import org.jfzr.launcher.LauncherAccounts;
+import org.jfzr.launcher.LauncherApi;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import java.sql.PreparedStatement;
@@ -61,6 +69,9 @@ public final class GameSessionUniquenessRegression {
       testMultiEventLoopConcurrentSwitchRace(ctx, handler);
       testTakeoverCleansPvpQueueAndSharedState(ctx, handler);
       testDispatchTargetOwnershipGate(ctx, handler);
+      testMixedCaseAccountTakeoverEvictsOldOwner(ctx, handler);
+      testAccountRegistryMixedCaseQuotaEnforcement();
+      testMixedCaseCharacterDaoAndLauncherTicket(ctx, dir);
       System.out.println("PASS GameSessionUniquenessRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -555,6 +566,172 @@ public final class GameSessionUniquenessRegression {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getString(1) : "";
       }
+    }
+  }
+
+  private static void testMixedCaseAccountTakeoverEvictsOldOwner(
+      GameContext ctx, GameHandler handler) {
+    ctx.accounts().findOrCreate("Alice", "");
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    try {
+      Session s1 = registerGameSession(ctx, "case-s1", ch1);
+      handler.onPacket(s1, issueSwitchPacket(ctx, "alice"));
+      check(!s1.isRevoked() && ch1.isOpen(), "alice session active after initial switch");
+      check("Alice".equals(s1.account()), "claimSwitch backfills canonical DB login 'Alice' for 'alice'");
+      check(ctx.sessions().isActiveAccountOwner(s1), "s1 is active owner");
+
+      Session s2 = registerGameSession(ctx, "case-s2", ch2);
+      handler.onPacket(s2, issueSwitchPacket(ctx, "Alice"));
+      check(s1.isRevoked() && !ch1.isOpen(), "old 'alice' session evicted by 'Alice' login");
+      check(!s2.isRevoked() && ch2.isOpen(), "new 'Alice' session remains active");
+      check("Alice".equals(s2.account()), "s2 bound to canonical DB login 'Alice'");
+      check(handler.activeGameSession("alice") == s2, "activeGameSession('alice') resolves to s2");
+      check(handler.activeGameSession("ALICE") == s2, "activeGameSession('ALICE') resolves to s2");
+      check(ctx.sessions().isActiveAccountOwner(s2), "SessionManager owner is s2");
+      check(!ctx.sessions().isActiveAccountOwner(s1), "SessionManager no longer owned by s1");
+
+      ctx.sessions().remove(s1);
+      ctx.sessions().remove(s2);
+      handler.onDisconnect(s2);
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testAccountRegistryMixedCaseQuotaEnforcement() throws Exception {
+    AccountRegistry registry = new AccountRegistry();
+    String t1 = registry.issue("local-game", "alice");
+    String t2 = registry.issue("local-game", "Alice");
+    String t3 = registry.issue("local-game", "ALICE");
+
+    Field awaitingField = AccountRegistry.class.getDeclaredField("awaiting");
+    awaitingField.setAccessible(true);
+    Map<String, ?> awaiting = (Map<String, ?>) awaitingField.get(registry);
+    Field outstandingField = AccountRegistry.class.getDeclaredField("outstanding");
+    outstandingField.setAccessible(true);
+    Map<String, Integer> outstanding = (Map<String, Integer>) outstandingField.get(registry);
+
+    check(awaiting.size() == 1, "AccountRegistry awaiting pool stays bounded at 1 across case variants");
+    check(outstanding.size() == 1, "AccountRegistry outstanding has single normalized key");
+    check(outstanding.getOrDefault("alice", 0) == 1, "AccountRegistry outstanding count <= perAccount (1)");
+    check(!registry.claim("local-game", "alice", t1), "evicted t1 cannot be claimed");
+    check(!registry.claim("local-game", "Alice", t2), "evicted t2 cannot be claimed");
+    check(registry.claim("local-game", "alice", t3), "latest t3 can be claimed case-insensitively");
+    check(awaiting.isEmpty() && outstanding.isEmpty(), "AccountRegistry empty after claiming t3");
+  }
+
+  private static void testMixedCaseCharacterDaoAndLauncherTicket(GameContext ctx, Path tempDir)
+      throws Exception {
+    String canonical = "AliceCaseTest";
+    String lower = "alicecasetest";
+    LauncherAccounts accounts = new LauncherAccounts(ctx.database());
+    accounts.register(canonical, "StrongPass1!");
+
+    GatewayHandler gatewayHandler = new GatewayHandler(ctx);
+    var gwChannel = new EmbeddedChannel();
+    try {
+      Session gwSession = new Session("gw-case", gwChannel, Stage.GATEWAY);
+      gatewayHandler.onPacket(gwSession, buildLogonPacket(lower, "StrongPass1!"));
+      check(!gwSession.isRevoked() && gwChannel.isOpen(), "GatewayHandler accepts lowercase login for mixed-case account");
+      check(canonical.equals(gwSession.account()), "GatewayHandler backfills canonical DB login 'AliceCaseTest'");
+    } finally {
+      gwChannel.finishAndReleaseAll();
+    }
+
+    CharacterDao.Character created =
+        ctx.characters().create(lower, 0, "AliceCaseHero", 1, 1, null, null);
+    check(created != null, "CharacterDao.create('alicecasetest', ...) matches canonical 'AliceCaseTest'");
+    check(
+        ctx.characters().listByLogin(lower).size() == 1,
+        "CharacterDao.listByLogin('alicecasetest') returns created character");
+    check(
+        ctx.characters().countVisible(lower) == 1,
+        "CharacterDao.countVisible('alicecasetest') returns 1");
+    check(
+        ctx.characters().findByName(lower, "AliceCaseHero") != null,
+        "CharacterDao.findByName('alicecasetest', ...) finds character");
+
+    Path keyFile = tempDir.resolve("launcher.key");
+    String controlSecret = "test-launcher-control-key-0123456789abcdef0123456789";
+    Files.writeString(keyFile, controlSecret, StandardCharsets.UTF_8);
+    int port;
+    try (ServerSocket socket = new ServerSocket(0)) {
+      port = socket.getLocalPort();
+    }
+    String prevKey = System.getProperty("jfzr.launcher.key");
+    String prevPort = System.getProperty("jfzr.launcher.port");
+    System.setProperty("jfzr.launcher.key", keyFile.toString());
+    System.setProperty("jfzr.launcher.port", Integer.toString(port));
+    try (LauncherApi ignored = new LauncherApi(ctx)) {
+      HttpClient client = HttpClient.newHttpClient();
+      HttpRequest loginReq =
+          HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/login"))
+              .header("X-JFZR-Control", controlSecret)
+              .POST(HttpRequest.BodyPublishers.ofString("account=" + lower + "&password=StrongPass1!"))
+              .build();
+      HttpResponse<String> loginRes = client.send(loginReq, HttpResponse.BodyHandlers.ofString());
+      check(loginRes.statusCode() == 200, "LauncherApi /api/login with lowercase returns 200");
+      check(
+          loginRes.body().contains("\"account\":\"" + canonical + "\""),
+          "LauncherApi /api/login returns canonical DB login");
+      String sessionToken = extractJsonString(loginRes.body(), "session");
+      check(!sessionToken.isEmpty(), "LauncherApi /api/login returned session token");
+
+      HttpRequest ticketReq =
+          HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/ticket"))
+              .header("X-JFZR-Control", controlSecret)
+              .POST(HttpRequest.BodyPublishers.ofString("session=" + sessionToken))
+              .build();
+      HttpResponse<String> ticketRes = client.send(ticketReq, HttpResponse.BodyHandlers.ofString());
+      check(ticketRes.statusCode() == 200, "LauncherApi /api/ticket returns 200 instead of 401");
+      String ticket = extractJsonString(ticketRes.body(), "ticket");
+      check(!ticket.isEmpty(), "LauncherApi /api/ticket returned ticket");
+      check(
+          LauncherApi.acceptNativeLogon(lower, ticket, false),
+          "LauncherApi.acceptNativeLogon accepts lowercase account for canonical ticket");
+    } finally {
+      restoreProperty("jfzr.launcher.key", prevKey);
+      restoreProperty("jfzr.launcher.port", prevPort);
+      Files.deleteIfExists(keyFile);
+    }
+  }
+
+  private static Packet buildLogonPacket(String account, String loginKey) {
+    PacketWriter w = new PacketWriter();
+    writeWide(w, account);
+    w.u16(1);
+    w.u16(0);
+    byte[] keyBytes = loginKey.getBytes(StandardCharsets.ISO_8859_1);
+    w.u16(keyBytes.length + 1);
+    w.bytes(keyBytes);
+    w.u8(0);
+    w.u8(0);
+    w.u8(0);
+    w.u16(4);
+    w.bytes("sig".getBytes(StandardCharsets.ISO_8859_1));
+    w.u8(0);
+    return new Packet(28971, w.toByteArray());
+  }
+
+  private static String extractJsonString(String json, String key) {
+    String prefix = "\"" + key + "\":\"";
+    int start = json.indexOf(prefix);
+    if (start < 0) {
+      return "";
+    }
+    int from = start + prefix.length();
+    int end = json.indexOf('"', from);
+    return end > from ? json.substring(from, end) : "";
+  }
+
+  private static void restoreProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
     }
   }
 }

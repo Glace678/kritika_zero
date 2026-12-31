@@ -28,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.game.GameContext;
+import org.jfzr.session.SessionManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -115,7 +116,7 @@ public final class LauncherApi implements AutoCloseable {
         || !launcherApi.tickets.remove(key, credential)) {
       return false;
     }
-    launcherApi.localLaunches.remove(credential.account().toLowerCase(Locale.ROOT), key);
+    launcherApi.localLaunches.remove(SessionManager.accountKey(credential.account()), key);
     try {
       return launcherApi.accountsEnabled(credential.account());
     } catch (Exception failure) {

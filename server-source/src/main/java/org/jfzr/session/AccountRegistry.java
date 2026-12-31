@@ -100,7 +100,8 @@ public final class AccountRegistry {
   }
 
   public synchronized boolean claim(String channel, String account, String token) {
-    if (token == null || token.length() != 36) {
+    String accountKey = SessionManager.accountKey(account);
+    if (token == null || token.length() != 36 || accountKey.isEmpty()) {
       return false;
     }
 

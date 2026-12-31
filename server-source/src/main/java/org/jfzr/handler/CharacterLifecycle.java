@@ -15,6 +15,7 @@ import org.jfzr.protocol.PlayerManagement;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.util.Hex;
 import org.jfzr.util.TextSanitizer;
 import static org.jfzr.handler.GameHandler.log;
@@ -307,10 +308,11 @@ final class CharacterLifecycle {
     if (clientSession.characterId() == deletedCharacterId) {
       SessionGatewayRouter.unbindActiveCharacter(game, clientSession);
     }
+    String accountKey = SessionManager.accountKey(currentAccount);
     for (Session other : game.ctx.sessions().all()) {
       if (other != clientSession
-          && currentAccount != null
-          && currentAccount.equalsIgnoreCase(other.account())
+          && !accountKey.isEmpty()
+          && accountKey.equals(SessionManager.accountKey(other.account()))
           && other.characterId() == deletedCharacterId) {
         evictDeletedCharacterSession(game, other, deletedCharacterId);
       }

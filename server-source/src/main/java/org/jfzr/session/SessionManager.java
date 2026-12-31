@@ -30,6 +30,13 @@ public final class SessionManager {
     this(499_999);
   }
 
+  public static String accountKey(String account) {
+    if (account == null) {
+      return "";
+    }
+    return account.trim().toLowerCase(Locale.ROOT);
+  }
+
   SessionManager(int maxSceneSerial) {
     if (maxSceneSerial < 1 || maxSceneSerial >= 500_000) {
       throw new IllegalArgumentException("invalid scene serial limit");
