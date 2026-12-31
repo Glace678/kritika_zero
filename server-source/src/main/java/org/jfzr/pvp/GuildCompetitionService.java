@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -67,8 +68,7 @@ final class GuildCompetitionService {
     if (actor.novice()) {
       return RESULT_NOVICE_GUILD;
     }
-    boolean officer = "MASTER".equals(actor.grade()) || "MANAGER".equals(actor.grade());
-    if (!officer) {
+    if (!GuildDao.hasAuthority(conn, actor.guildId(), actor.grade(), GuildDao.AUTH_KEY_SIEGE)) {
       return RESULT_NO_AUTHORITY;
     }
     int minLevel = GuildCompetitionStore.readRuleInt(

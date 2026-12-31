@@ -618,44 +618,6 @@ final class GuildGovernance {
       String authorityKey,
       boolean defaultManagerAllowed)
       throws SQLException {
-    if ("MASTER".equals(grade)) {
-      return true;
-    }
-    if (!hasAuthorityTable(connection)) {
-      return defaultManagerAllowed && "MANAGER".equals(grade);
-    }
-    String sql =
-        "SELECT granted_mask FROM guild_management_authority WHERE guild_id=? AND authority_key=?";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setLong(1, guildId);
-      query.setString(2, authorityKey);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          return defaultManagerAllowed && "MANAGER".equals(grade);
-        }
-        int mask = rows.getInt(1);
-        int bit = gradeBit(grade);
-        return bit != 0 && (mask & bit) != 0;
-      }
-    }
-  }
-
-  private static boolean hasAuthorityTable(Connection connection) throws SQLException {
-    String sql =
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_management_authority'";
-    try (PreparedStatement query = connection.prepareStatement(sql);
-        ResultSet rows = query.executeQuery()) {
-      return rows.next();
-    }
-  }
-
-  private static int gradeBit(String grade) {
-    if ("MANAGER".equals(grade)) {
-      return 2;
-    }
-    if ("NORMAL".equals(grade)) {
-      return 4;
-    }
-    return 0;
+    return GuildDao.hasAuthority(connection, guildId, grade, authorityKey, defaultManagerAllowed);
   }
 }
