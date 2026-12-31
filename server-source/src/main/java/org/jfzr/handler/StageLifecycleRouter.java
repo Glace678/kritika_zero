@@ -196,7 +196,7 @@ final class StageLifecycleRouter {
       EntryTxnState state = new EntryTxnState();
       StageEntryResourceTxn.BeforeCommitHook beforeCommit =
           (conn, entryRecorded) ->
-              prepareStageEntryInTxn(game, clientSession, request, preparedTower[0], conn, entryRecorded, state);
+              persistStageEntryInTxn(game, clientSession, request, preparedTower[0], conn, entryRecorded);
       StageLicenseDao.Stage authorized = DungeonEntry.authorize(
           game.ctx, clientSession, request, beforeDebit, beforeCommit,
           accepted -> deliverCommittedEntry(game, clientSession, request, accepted, preparedTower[0], state));
@@ -227,9 +227,9 @@ final class StageLifecycleRouter {
                 ThreadLocalRandom.current());
   }
 
-  private static void prepareStageEntryInTxn(
+  private static void persistStageEntryInTxn(
       GameHandler game, Session clientSession, StartStagePacket.Result request,
-      org.jfzr.combat.ChaosTower route, Connection conn, boolean entryRecorded, EntryTxnState state)
+      org.jfzr.combat.ChaosTower route, Connection conn, boolean entryRecorded)
       throws SQLException {
     if (!isSessionChannelActive(clientSession)) {
       throw new IllegalStateException("Session channel inactive before commit");
@@ -246,11 +246,6 @@ final class StageLifecycleRouter {
     if ("STAGE".equals(currentStage.type()) && route == null) {
       game.ctx.stageInfos().startingSector(currentStage.id());
     }
-    state.previousRunId = clientSession.dungeonRunId();
-    state.previousCharacterId = clientSession.characterId();
-    state.previousVillage = previousVillage;
-    state.previousStage = previousStage;
-    state.targetVillage = targetVillage;
     boolean dungeonReentry = !targetVillage && (!previousVillage || clientSession.dungeonDifficulty() != request.difficulty());
     if (!entryRecorded && !targetVillage
         && (leavingVillage || request.firstEntry() || request.restart()
@@ -271,7 +266,7 @@ final class StageLifecycleRouter {
       state.previousVillage = clientSession.villageEntry();
       state.previousStage = clientSession.currentStage();
       state.targetVillage = "VILLAGE".equals(accepted.stage().type());
-      boolean reset = prepareStageEntry(game, clientSession, accepted.stage(), request, route, true);
+      boolean reset = prepareStageEntry(game, clientSession, accepted.stage(), request, route);
       if (reset) {
         resetRunState(clientSession);
       }
@@ -447,8 +442,7 @@ final class StageLifecycleRouter {
       Session clientSession,
       StageLicenseDao.Stage currentStage,
       StartStagePacket.Result request,
-      org.jfzr.combat.ChaosTower route,
-      boolean entryRecorded) {
+      org.jfzr.combat.ChaosTower route) {
     boolean firstEntry = request.firstEntry();
     boolean tutorialASent = clientSession.tutorialASent();
     boolean previousVillage = clientSession.villageEntry();
@@ -456,9 +450,6 @@ final class StageLifecycleRouter {
     int previousDifficulty = clientSession.dungeonDifficulty();
     boolean leavingVillage = previousVillage && "STAGE".equals(currentStage.type());
     String previousStage = clientSession.currentStage();
-    String departureStage = previousVillage ? previousStage : null;
-    StageLicenseDao.ReturnPoint returnPoint =
-        leavingVillage ? VillageReturnSync.departure(clientSession) : null;
     boolean targetVillage = "VILLAGE".equals(currentStage.type());
     resetEntryFlags(clientSession, currentStage, targetVillage);
 
@@ -467,20 +458,6 @@ final class StageLifecycleRouter {
         tutorialASent && !previousVillage && !Objects.equals(previousStage, currentStage.id()));
     boolean dungeonReentry =
         !targetVillage && (wasInDungeon || previousDifficulty != request.difficulty());
-    if (!entryRecorded
-        && !targetVillage
-        && (leavingVillage
-            || firstEntry
-            || request.restart()
-            || dungeonReentry
-            || !Objects.equals(previousStage, currentStage.id()))) {
-      game.ctx.stageLicenses().recordEntry(
-          (long) clientSession.characterId(),
-          currentStage.id(),
-          game.ctx.stageLicenses().difficulty(request.difficulty()),
-          departureStage,
-          returnPoint);
-    }
 
     log.info(
         "[dungeon-entry] selected stage={} difficulty={} first={} fromVillage={} gate={} previous={}",
