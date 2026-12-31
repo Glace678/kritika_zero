@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import org.jfzr.admin.ServerTuning;
+import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.telemetry.MotionFilter;
 import org.jfzr.fairplay.telemetry.ObservationStream;
@@ -732,7 +733,7 @@ public final class FairPlayReportBridge {
         }
       }
       if (!signal.allowedEvent()) {
-        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+        recordRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal, true);
       }
       return signal;
     } catch (Exception ex) {
@@ -743,8 +744,8 @@ public final class FairPlayReportBridge {
 
   /**
    * Read-only protocol PHASE/SEQUENCE/RATE observation hook using a caller/client-supplied
-   * monotonic {@code serial}. Non-OK signals are routed to {@link FairPlayRiskRegistry} without
-   * blocking or mutating business state.
+   * monotonic {@code serial}. Non-OK signals are routed to {@link FairPlayRiskRegistry} and obey
+   * the unified FairPlay enforcement switch when enabled.
    */
   public static Signal checkProtocolMessage(
       Database db,
@@ -769,7 +770,7 @@ public final class FairPlayReportBridge {
         }
       }
       if (!signal.allowedEvent()) {
-        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+        recordRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal, true);
       }
       return signal;
     } catch (Exception ex) {
@@ -822,7 +823,7 @@ public final class FairPlayReportBridge {
         }
       }
       if (!signal.allowedEvent()) {
-        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+        recordRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal, true);
       }
       return signal;
     } catch (Exception ex) {
@@ -939,7 +940,7 @@ public final class FairPlayReportBridge {
       Signal signal = collision.signal();
       state.lastSignal = signal;
       state.highRisk = true;
-      recordReadOnlyRiskSignal(db, session, state, targetCharId, account, signal);
+      recordRiskSignal(db, session, state, targetCharId, account, signal, true);
       matched.add(collision);
     }
     return List.copyOf(matched);
@@ -963,6 +964,60 @@ public final class FairPlayReportBridge {
       }
     }
     return collisions;
+  }
+
+  /**
+   * Read-only combat damage consistency observation hook backed by
+   * {@link CombatConsistencyValidator#ceiling} and {@link CombatConsistencyValidator#damage}.
+   * Never modifies combat damage, critical rolls, or settlement results, and never enforces bans.
+   */
+  public static Signal observeCombatDamage(
+      Database db,
+      Session session,
+      DamageFormulaEngine engine,
+      DamageFormulaEngine.Actor attacker,
+      DamageFormulaEngine.Actor defender,
+      DamageFormulaEngine.Attack attack,
+      double externalMultiplier,
+      double settledDamage) {
+    if (session == null || engine == null || attacker == null || defender == null || attack == null) {
+      return Signal.OK;
+    }
+    try {
+      double ceiling =
+          CombatConsistencyValidator.ceiling(
+              engine, attacker, defender, attack, externalMultiplier);
+      return observeCombatDamage(db, session, settledDamage, ceiling);
+    } catch (Exception ex) {
+      log.warn("[fairplay] combat damage ceiling observation failed: {}", ex.getMessage());
+      return Signal.OK;
+    }
+  }
+
+  /**
+   * Read-only combat damage consistency observation hook backed by
+   * {@link CombatConsistencyValidator#damage}. Always records observation-only ({@code enforceActive=false}).
+   */
+  public static Signal observeCombatDamage(
+      Database db, Session session, double settledDamage, double maxDamage) {
+    if (session == null) {
+      return Signal.OK;
+    }
+    try {
+      Signal signal = CombatConsistencyValidator.damage(settledDamage, maxDamage);
+      if (!signal.allowedEvent()) {
+        SessionState state = stateOf(session);
+        synchronized (state) {
+          state.lastSignal = signal;
+          state.highRisk = true;
+        }
+        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+      }
+      return signal;
+    } catch (Exception ex) {
+      log.warn("[fairplay] combat damage observation failed: {}", ex.getMessage());
+      return Signal.OK;
+    }
   }
 
   public record TelemetryAuditSnapshot(
@@ -1311,9 +1366,7 @@ public final class FairPlayReportBridge {
       var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
       FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
       FairPlayRiskRegistry.persist(db, session.account(), owner, engine);
-      boolean enforceBan =
-          Boolean.getBoolean("jfzr.p9.fairplayEnforce")
-              && ServerTuning.factor(db, "enforce") >= 0.5;
+      boolean enforceBan = isEnforceEnabled(db);
       String remoteIp = extractRemoteIp(session);
       enforceOrFallback(db, session, owner, decision, remoteIp, enforceBan);
     } catch (Exception ex) {
@@ -1395,6 +1448,11 @@ public final class FairPlayReportBridge {
     return "";
   }
 
+  private static boolean isEnforceEnabled(Database db) {
+    return Boolean.getBoolean("jfzr.p9.fairplayEnforce")
+        && ServerTuning.factor(db, "enforce") >= 0.5;
+  }
+
   private static void recordReadOnlyRiskSignal(
       Database db,
       Session session,
@@ -1402,6 +1460,17 @@ public final class FairPlayReportBridge {
       long owner,
       String account,
       Signal signal) {
+    recordRiskSignal(db, session, state, owner, account, signal, false);
+  }
+
+  private static void recordRiskSignal(
+      Database db,
+      Session session,
+      SessionState state,
+      long owner,
+      String account,
+      Signal signal,
+      boolean allowEnforce) {
     if (signal == null || signal.allowedEvent()) {
       return;
     }
@@ -1414,17 +1483,9 @@ public final class FairPlayReportBridge {
             FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
         decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
         FairPlayRiskRegistry.persist(db, safeAccount, safeOwner, engine);
-        try {
-          FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
-        } catch (Exception failure) {
-          long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
-          log.warn(
-              "[fairplay] read-only evidence fallback to observation (count={}): {}",
-              count,
-              failure.getMessage());
-          SessionObservations.add(db, decision);
-        }
-        maybeIssueCaptcha(db, session, decision);
+        boolean enforceActive = allowEnforce && session != null && isEnforceEnabled(db);
+        String remoteIp = session != null ? extractRemoteIp(session) : "";
+        enforceRiskDecision(db, session, safeOwner, safeAccount, decision, remoteIp, enforceActive);
         return;
       }
       if (state != null) {
@@ -1440,7 +1501,45 @@ public final class FairPlayReportBridge {
     } catch (Exception ex) {
       long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
       log.warn(
-          "[fairplay] read-only signal recording error (count={}): {}", count, ex.getMessage());
+          "[fairplay] risk signal recording error (count={}): {}", count, ex.getMessage());
+    }
+  }
+
+  private static void enforceRiskDecision(
+      Database db,
+      Session session,
+      long owner,
+      String account,
+      FairPlayEnforcementEngine.Decision decision,
+      String remoteIp,
+      boolean enforceActive) {
+    try {
+      long banId =
+          FairPlayBanStore.enforceDecision(db, null, decision, account, remoteIp, enforceActive);
+      if (enforceActive && (banId > 0L || isKickGrade(decision.grade()))) {
+        kickSession(session);
+      } else {
+        maybeIssueCaptcha(db, session, decision);
+      }
+    } catch (Exception failure) {
+      long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
+      if (enforceActive && isKickGrade(decision.grade())) {
+        log.error(
+            "[fairplay] ban store write failed during {} enforcement (account={}, owner={}, count={}); enforcing fail-closed disconnect: {}",
+            decision.grade(),
+            account,
+            owner,
+            count,
+            failure.getMessage(),
+            failure);
+        kickSession(session);
+      } else {
+        log.warn(
+            "[fairplay] risk evidence fallback to observation (count={}): {}",
+            count,
+            failure.getMessage());
+      }
+      SessionObservations.add(db, decision);
     }
   }
 
