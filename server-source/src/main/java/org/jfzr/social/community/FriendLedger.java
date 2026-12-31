@@ -147,9 +147,27 @@ public final class FriendLedger {
     }
   }
 
+  record FriendApplication(long id, boolean created) {}
+
+  FriendApplication applyForFriend(String name) throws SQLException {
+    ensureBestFriendSchema();
+    String sql = "SELECT rowid FROM p12_friend_relation WHERE character_id=? AND target_name=? AND relation_type=?";
+    try (var statement = prepare(sql, actor.characterId(), name, FRIEND);
+        var rows = statement.executeQuery()) {
+      if (rows.next()) {
+        return new FriendApplication(rows.getLong(1), false);
+      }
+    }
+    return new FriendApplication(insertNew(name, FRIEND), true);
+  }
+
   long insertOnce(String name, String kind) throws SQLException {
     ensureBestFriendSchema();
     require(!hasOwnRelation(kind, name), "relationship already exists");
+    return insertNew(name, kind);
+  }
+
+  private long insertNew(String name, String kind) throws SQLException {
     int limit = quotaLimit(kind);
     require(countByKind(kind) < limit, "relation_limit_reached");
     long now = System.currentTimeMillis();

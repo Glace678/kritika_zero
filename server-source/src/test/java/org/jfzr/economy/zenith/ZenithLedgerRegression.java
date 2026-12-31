@@ -650,8 +650,9 @@ public final class ZenithLedgerRegression {
     fx.check(fx.market(fx.marketA, 0x7373, "ignored", 3, 8, 75L, 0, 3) == 0, "whole listing");
     long entire = fx.value("SELECT oid FROM p9_trades");
     fx.check(fx.market(fx.marketB, 0x3356, -entire, 3) == 0, "whole sale");
-    fx.check(fx.value("SELECT balance FROM economy_system_account WHERE account='system:auction_fee' AND asset='GOLD'") == 20,
-        "cumulative material auction 5% fee booked");
+    // Fees round up for each sale: 180 x 5% = 9; 225 x 5% = 11.25, charged as 12.
+    fx.check(fx.value("SELECT balance FROM economy_system_account WHERE account='system:auction_fee' AND asset='GOLD'") == 21,
+        "both independently rounded material auction fees booked");
     StockIdentity.assertStack(fx.observer, 2, 1042, LedgerFixture.MATERIAL, 3);
     fx.check(fx.value("SELECT sum(stack_count) FROM character_inventory WHERE item_row_id=1") == 8,
         "conserved units");

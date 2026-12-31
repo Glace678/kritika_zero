@@ -334,6 +334,7 @@ public final class AuctionEscrow {
         conn, lot.seller(), "auction:material-expire:" + lot.oid(), "拍卖到期退回",
         "您的拍卖材料已到期未售出，请及时领取。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION",
         stock.toSpec(stock.uid(), stock.qty()));
+    StockIdentity.verify(conn, stock.uid(), 1);
     var ledger = new UnifiedGameLedgerRepository(
         conn, 0x9E6C, "auction:expire:" + lot.oid() + ":" + stock.qty());
     ledger.transfer(
@@ -427,7 +428,8 @@ public final class AuctionEscrow {
         "背包已满，已将取消挂牌的材料退回至邮件。",
         0, 0L, 0L, AUCTION_SENDER, "AUCTION", stock.toSpec(uid, units));
     require(mailId > 0);
-    StockIdentity.verify(connection, uid, 0);
+    // A held mail attachment now owns the UID; the temporary no-custody window ended.
+    StockIdentity.verify(connection, uid, 1);
     return "escrow:mail:" + owner + ":" + mailId;
   }
 

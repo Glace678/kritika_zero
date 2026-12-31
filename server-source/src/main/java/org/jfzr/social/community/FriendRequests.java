@@ -489,10 +489,12 @@ public final class FriendRequests {
     switch (opcode) {
       case OP_ADD_FRIEND -> {
         ledger.requireInvitationsAllowed(target.accountId(), targetCharId);
-        long oidApply = ledger.insertOnce(name, FRIEND);
-        fields.put("OidFriend_Apply", oidApply);
-        postCommitPushes.add(
-            () -> FriendPushBridge.pushChangeFriendApplyInfo(targetCharId, oidApply, 1, actorName));
+        FriendLedger.FriendApplication application = ledger.applyForFriend(name);
+        fields.put("OidFriend_Apply", application.id());
+        if (application.created()) {
+          postCommitPushes.add(() -> FriendPushBridge.pushChangeFriendApplyInfo(
+              targetCharId, application.id(), 1, actorName));
+        }
       }
       case OP_RESPONSE_ADD_FRIEND -> {
         if (response == 0) {

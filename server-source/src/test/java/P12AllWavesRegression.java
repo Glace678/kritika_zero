@@ -928,6 +928,20 @@ public final class P12AllWavesRegression {
     return res instanceof Boolean b ? (b ? 0 : 1) : ((Number) res).intValue();
   }
 
+  private static String existingFriendReceipt(Database db, int owner, String target) {
+    String sql = "SELECT rowid,updated_at FROM p12_friend_relation WHERE character_id=? AND target_name=? AND relation_type='FRIEND'";
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setInt(1, owner);
+      query.setString(2, target);
+      try (var rows = query.executeQuery()) {
+        check(rows.next(), "original application persisted");
+        return rows.getLong(1) + ":" + rows.getLong(2);
+      }
+    } catch (java.sql.SQLException failure) {
+      throw new AssertionError("read original application", failure);
+    }
+  }
+
   private static void verifyFriendAndBlockedQuotas(Database db, Session actor) {
     for (int i = 1; i <= 100; i++) {
       byte[] body = new PacketWriter()
@@ -945,7 +959,10 @@ public final class P12AllWavesRegression {
         .bytes(RoleListBuilder.wstr("Peer1"))
         .bytes(RoleListBuilder.wstr("QuotaActor"))
         .toByteArray();
+    String beforeRetry = existingFriendReceipt(db, actor.characterId(), "Peer1");
     check(dispatchResultCode(db, actor, P12SocialService.OP_ADD_FRIEND, friend1Repeat) == 0, "existing friend idempotent");
+    check(beforeRetry.equals(existingFriendReceipt(db, actor.characterId(), "Peer1")),
+        "repeating an application at capacity leaves its original row and timestamp untouched");
     check(dispatchResultCode(db, actor, P12FriendMentorService.OP_DELETE_FRIEND, friend1Repeat) == 0, "delete 1 friend");
     check(dispatchResultCode(db, actor, P12SocialService.OP_ADD_FRIEND, friend101) == 0, "101st friend allowed after delete");
 

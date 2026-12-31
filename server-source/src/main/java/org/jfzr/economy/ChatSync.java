@@ -308,18 +308,6 @@ public final class ChatSync {
         return new Result(Status.MUTED, 0, senderName, "");
       }
       observeProtocolMessage(db, sender, rawLength);
-      // Chat is allowed in all scenes (Scene.ANY checks length/rate only; scene-restricted routes check PHASE in GameHandler).
-      org.jfzr.fairplay.EconomyAndProtocolValidator.Scene scene =
-          (!sender.villageEntry() && sender.stageRoom() != null)
-              ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE
-              : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
-      org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
-          db,
-          sender,
-          scene,
-          org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.ANY,
-          message.length(),
-          MAX_RAW_LENGTH);
       if (!ChatMessagePolicy.allow(sessions, rateAccount(sender, owner), req.channel(), System.nanoTime())) {
         return new Result(Status.RATE_LIMITED, 0, "", message);
       }
@@ -331,7 +319,7 @@ public final class ChatSync {
   }
 
   private static void observeProtocolMessage(Database db, Session sender, int rawLength) {
-    Scene scene = sender.stageRoom() != null ? Scene.STAGE : Scene.TOWN;
+    Scene scene = !sender.villageEntry() && sender.stageRoom() != null ? Scene.STAGE : Scene.TOWN;
     FairPlayReportBridge.checkProtocolMessage(
         db, sender, scene, Scene.ANY, rawLength, MAX_RAW_LENGTH);
   }

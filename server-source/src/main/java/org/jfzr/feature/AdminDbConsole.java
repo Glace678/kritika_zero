@@ -448,11 +448,8 @@ public final class AdminDbConsole {
       }
     } catch (SQLException failure) {
       log.info(
-          "[admin-audit] source={} operator={} status=ERROR table={} error={}",
-          source,
-          operator,
-          query.table(),
-          failure.getClass().getSimpleName());
+          "[admin-audit] source={} operator={} status=ERROR table={} error_code={}",
+          source, operator, query.table(), mapFailureToErrorCode(failure));
       throw failure;
     }
     return out.toString();

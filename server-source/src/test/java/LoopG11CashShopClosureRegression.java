@@ -2768,11 +2768,11 @@ public final class LoopG11CashShopClosureRegression {
       Map<String, Object> cancel1 = dispatch(db, sRefund, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
           new PacketWriter().u64(storage1).toByteArray());
       check(((Number) cancel1.get("Result")).intValue() == 0, "0x5706 cancel succeeds before rebate claim");
-      check("VOIDED".equals(queryString(db,
+      check("REVOKED".equals(queryString(db,
               "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", log1)),
-          "0x5706 atomically transitions PENDING rebate to VOIDED");
+          "0x5706 atomically transitions PENDING rebate to REVOKED");
       check(queryLong(db, "SELECT updated_at FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", log1) > 0L,
-          "0x5706 records updated_at timestamp on VOIDED rebate");
+          "0x5706 records updated_at timestamp on REVOKED rebate");
       DecodedPointRefundReply claimAfterVoid = decodePointRefundReply(
           dispatchRaw(db, sRefund, P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
               new PacketWriter().u32(1).toByteArray()));
@@ -2789,7 +2789,7 @@ public final class LoopG11CashShopClosureRegression {
               P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE) == 2L,
           "CashPointJournal recorded refund credit pair for account:11");
 
-      // 2. 买 1000 -> 先 0x1BAD(action=1) 领返点 -> 再 0x5706 撤单被拒(Result=1)
+      // 2. 买 1000 -> 先 0x1BAD(action=1) 领返点 -> 再 0x5706 净退已付点数减去已领返点
       FeatureService.Result buy2 = featureDb.soloPurchase(12L, 1201L, "solo_potion_1000");
       check(buy2.ok() && buy2.cashAfter() == 4000, "claim-first buy 1000 succeeds");
       long storage2 = queryLong(db, "SELECT id FROM character_cash_storage WHERE character_id=1201");
@@ -2803,14 +2803,17 @@ public final class LoopG11CashShopClosureRegression {
               + " AND asset_type='CASH' AND reason_opcode=?",
               P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 2L,
           "CashPointJournal recorded 0x1BAD rebate payout pair for account:12");
-      Map<String, Object> cancelBlocked = dispatch(db, sClaimFirst, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+      Map<String, Object> netCancel = dispatch(db, sClaimFirst, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
           new PacketWriter().u64(storage2).toByteArray());
-      check(((Number) cancelBlocked.get("Result")).intValue() == 1,
-          "0x5706 rejects cancel with Result=1 once rebate is CLAIMED");
-      check("STORED".equals(queryString(db, "SELECT status FROM character_cash_storage WHERE id=?", storage2)),
-          "blocked cancel keeps storage status STORED");
-      check(queryLong(db, "SELECT cash_point FROM account WHERE id=12") == 4050L,
-          "blocked cancel does not refund cash_point");
+      check(((Number) netCancel.get("Result")).intValue() == 0, "0x5706 refunds the purchase net of the paid rebate");
+      check("REFUNDED".equals(queryString(db, "SELECT status FROM character_cash_storage WHERE id=?", storage2)),
+          "claimed-first storage closes once");
+      check("CLAWBACK".equals(queryString(db, "SELECT status FROM p12_cashshop_point_ledger WHERE account_id=12")),
+          "the claimed rebate cannot be claimed again");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=12") == 5000L,
+          "4050 after claim plus 950 net refund restores the original 5000");
+      check(queryLong(db, "SELECT rebate_settled_points FROM cash_purchase_order_meta WHERE storage_id=?", storage2) == 50L,
+          "the original order records the exact 50-point clawback");
 
       // 3. 绑点购买(108)与混合支付(绑点 48 + 真点 60)撤单严格原路退回，以及 bound_cash_point=500 精确退回
       FeatureService.Result buyBound = featureDb.soloPurchase(13L, 1301L, "solo_bound_pkg_108");
@@ -2838,7 +2841,7 @@ public final class LoopG11CashShopClosureRegression {
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=14") == 2000L
               && queryLong(db, "SELECT bound_cash_point FROM account WHERE id=14") == 48L,
           "mixed payment cancel restores exact 60 cash_point and 48 bound_cash_point");
-      check("VOIDED".equals(queryString(db,
+      check("REVOKED".equals(queryString(db,
               "SELECT status FROM p12_cashshop_point_ledger WHERE account_id=14")),
           "mixed payment cancel voids the 3-point rebate earned on the 60 cash leg");
 
@@ -2871,14 +2874,14 @@ public final class LoopG11CashShopClosureRegression {
       check(((Number) cancelLow.get("Result")).intValue() == 0, "cancel low-price order succeeds");
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=15") == 4000L,
           "canceling 500 order refunds exact 500 (not 1000 from latest order)");
-      check("VOIDED".equals(queryString(db,
+      check("REVOKED".equals(queryString(db,
               "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", lowLogId)),
-          "low-price order rebate is VOIDED");
+          "low-price order rebate is REVOKED");
       check("PENDING".equals(queryString(db,
               "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", highLogId)),
           "high-price order rebate remains PENDING");
 
-      // 5. 历史无 purchase_log_id 旧数据：有待领返点时阻断；无待领返点时保守退 MIN(price_point)
+      // 5. 历史缺少单号：存在多个同类订单时不得猜，恢复确切单号后才允许退款
       exec(db, "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
           + "cash_point_after,result) VALUES"
           + "(16,1601,'solo_refundable_flex',500,4500,'OK'),"
@@ -2892,13 +2895,20 @@ public final class LoopG11CashShopClosureRegression {
           new PacketWriter().u64(9601L).toByteArray());
       check(((Number) legacyBlocked.get("Result")).intValue() == 1,
           "legacy unlinked cancel rejected while account has PENDING rebate");
-      exec(db, "UPDATE p12_cashshop_point_ledger SET status='VOIDED' WHERE purchase_log_id=999991");
-      Map<String, Object> legacyOk = dispatch(db, sLegacy, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+      exec(db, "UPDATE p12_cashshop_point_ledger SET status='REVOKED' WHERE purchase_log_id=999991");
+      Map<String, Object> ambiguous = dispatch(db, sLegacy, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
           new PacketWriter().u64(9601L).toByteArray());
-      check(((Number) legacyOk.get("Result")).intValue() == 0,
-          "legacy unlinked cancel succeeds when no PENDING rebate exists");
-      check(queryLong(db, "SELECT cash_point FROM account WHERE id=16") == 5500L,
-          "legacy unlinked cancel conservatively refunds MIN(price_point)=500");
+      check(((Number) ambiguous.get("Result")).intValue() != 0
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=16") == 5000L,
+          "settling an unrelated rebate cannot identify which of two orders to refund");
+      exec(db, "UPDATE character_cash_storage SET purchase_log_id=(SELECT id FROM cash_purchase_log"
+          + " WHERE account_id=16 AND character_id=1601 AND product_id='solo_refundable_flex' AND price_point=500)"
+          + " WHERE id=9601");
+      Map<String, Object> linked = dispatch(db, sLegacy, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          new PacketWriter().u64(9601L).toByteArray());
+      check(((Number) linked.get("Result")).intValue() == 0
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=16") == 5500L,
+          "restoring the original order link returns exactly its 500 points, not the later order's 1000");
 
       // 全库复式账本配平审计
       check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"

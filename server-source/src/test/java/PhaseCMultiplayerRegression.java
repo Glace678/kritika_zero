@@ -97,12 +97,12 @@ public final class PhaseCMultiplayerRegression {
       st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE, password_hash TEXT, publisher TEXT, banned INTEGER DEFAULT 0, cash_point INTEGER DEFAULT 0)");
       st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, slot_index INTEGER, name TEXT, class_id INTEGER, level INTEGER, exp INTEGER, gold INTEGER, dia INTEGER,"
           + "part_head INTEGER, part_upper INTEGER, part_lower INTEGER, part_hand INTEGER, part_foot INTEGER, part_face INTEGER, part_eye INTEGER,"
-          + "color_head INTEGER, color_upper INTEGER, color_lower INTEGER, color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER)");
+          + "color_head INTEGER, color_upper INTEGER, color_lower INTEGER, color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER, delete_at TEXT)");
       st.execute("CREATE TABLE guild_member(guild_id INTEGER, character_id INTEGER)");
       for (int i = 1; i <= 4; i++) {
         String name = List.of("Alice", "Bob", "Carol", "Dave").get(i - 1);
         st.executeUpdate("INSERT INTO account(id,login,password_hash,publisher) VALUES(" + i + ",'" + name + "','h','t')");
-        st.executeUpdate("INSERT INTO game_character VALUES(" + i + "," + i + ",0,'" + name + "',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)");
+        st.executeUpdate("INSERT INTO game_character VALUES(" + i + "," + i + ",0,'" + name + "',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)");
       }
       st.executeUpdate("INSERT INTO guild_member VALUES(99,1),(99,3)");
       initMegaphoneFixtureTables(st);
@@ -467,7 +467,7 @@ public final class PhaseCMultiplayerRegression {
               + "updated_by TEXT NOT NULL)");
       st.executeUpdate(
           "INSERT OR IGNORE INTO game_character VALUES("
-              + "104,1,2,'AliceAlt2',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)");
+              + "104,1,2,'AliceAlt2',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)");
       st.executeUpdate(
           "INSERT OR REPLACE INTO p9_character_mutes(character_id,mute_until,updated_at,updated_by) "
               + "VALUES(1," + muteUntil + "," + AdminSupport.now() + ",'gm')");
@@ -622,37 +622,26 @@ public final class PhaseCMultiplayerRegression {
       ChatSync.ChannelDelivery sink) {
     FairPlayReportBridge.clear(dave);
     try {
-      var amp97 = ChatSync.sendChat(db, sm, dave,
-          new ChatRequest(Channel.GLOBAL, "", "&".repeat(97), ""), sink);
+      var exact = ChatSync.sendChat(db, sm, dave,
+          new ChatRequest(Channel.GLOBAL, "", "&".repeat(96), ""), sink);
       drain(alice, bob, carol, dave);
-      check(amp97.status() == Status.OK
-          && amp97.safeText().equals("&amp;".repeat(97))
-          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
-          "97 ampersands escaped to 485 chars must succeed with Signal.OK");
-
-      var amp120 = ChatSync.sendChat(db, sm, dave,
-          new ChatRequest(Channel.GLOBAL, "", "&".repeat(120), ""), sink);
-      drain(alice, bob, carol, dave);
-      check(amp120.status() == Status.OK
-          && amp120.safeText().equals("&amp;".repeat(120))
-          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
-          "120 ampersands escaped to 600 chars must succeed with Signal.OK");
+      check(exact.status() == Status.OK && exact.safeText().equals("&amp;".repeat(96))
+              && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "a 480-byte escaped display payload is delivered without a false protocol penalty");
+      for (String raw : List.of("&".repeat(97), "&".repeat(120), "&<>".repeat(40))) {
+        var oversizedDisplay = ChatSync.sendChat(db, sm, dave, new ChatRequest(Channel.GLOBAL, "", raw, ""), sink);
+        drain(alice, bob, carol, dave);
+        check(oversizedDisplay.status() == Status.INVALID_TEXT && oversizedDisplay.delivered() == 0
+                && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+            "oversized escaped output must be rejected by the display limit, not by the raw protocol limit");
+      }
 
       var angles = ChatSync.sendChat(db, sm, dave,
           new ChatRequest(Channel.GLOBAL, "", "<>".repeat(60), ""), sink);
       drain(alice, bob, carol, dave);
-      check(angles.status() == Status.OK
-          && angles.safeText().equals("&lt;&gt;".repeat(60))
-          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
-          "120 angle brackets escaped to 480 chars must succeed with Signal.OK");
-
-      var mixed = ChatSync.sendChat(db, sm, dave,
-          new ChatRequest(Channel.GLOBAL, "", "&<>".repeat(40), ""), sink);
-      drain(alice, bob, carol, dave);
-      check(mixed.status() == Status.OK
-          && mixed.safeText().equals("&amp;&lt;&gt;".repeat(40))
-          && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
-          "mixed markup escaped to 520 chars must succeed with Signal.OK");
+      check(angles.status() == Status.OK && angles.safeText().equals("&lt;&gt;".repeat(60))
+              && FairPlayReportBridge.lastSignal(dave).equals(Signal.OK),
+          "120 angle brackets escaped to exactly 480 bytes must succeed");
 
       // Non-overlong invalid inputs must be rejected without triggering PHASE.
       check(ChatSync.sendChat(db, sm, dave, new ChatRequest(Channel.GLOBAL, "", "", ""), sink)
@@ -1047,7 +1036,7 @@ public final class PhaseCMultiplayerRegression {
 
   private static void testSameAccountCharacterSwitchQuota(Database db) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.executeUpdate("INSERT INTO game_character VALUES(101,1,1,'AliceAlt',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)");
+      st.executeUpdate("INSERT INTO game_character VALUES(101,1,1,'AliceAlt',1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)");
     }
     SessionManager sm = new SessionManager();
     Session aliceA = makeSession(sm, 1, "Alice", "TownA", "S1", 0f, 0f);

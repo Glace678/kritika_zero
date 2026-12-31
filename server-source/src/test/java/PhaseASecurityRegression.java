@@ -109,6 +109,17 @@ public final class PhaseASecurityRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && "--closed-db-audit".equals(args[0])) {
+      Path dir = Files.createTempDirectory("phase-a-closed-db-");
+      try {
+        verifyClosedDatabaseAudit(dir);
+      } finally {
+        Files.deleteIfExists(dir.resolve("closed.db"));
+        Files.deleteIfExists(dir);
+      }
+      System.out.println("PASS: closed database audit contract");
+      return;
+    }
     Path dir = Files.createTempDirectory("phase-a-security-");
     Path dbPath = dir.resolve("sec.db");
     try (Database db = new Database(dbPath.toString())) {
@@ -1412,7 +1423,17 @@ public final class PhaseASecurityRegression {
           "truncated UTF-8 output preserves OK rows=" + emittedLines + " truncated=true footer");
     }
 
-    // 4. SQL exception audit logging.
+    verifyClosedDatabaseAudit(workDir);
+
+    try (Stream<Path> walk = Files.walk(workDir)) {
+      List<Path> paths = walk.sorted((a, b) -> b.compareTo(a)).toList();
+      for (Path p : paths) {
+        Files.deleteIfExists(p);
+      }
+    }
+  }
+
+  private static void verifyClosedDatabaseAudit(Path workDir) throws Exception {
     Path closedDbPath = workDir.resolve("closed.db");
     Database closedDb = new Database(closedDbPath.toString());
     closedDb.close();
@@ -1429,27 +1450,11 @@ public final class PhaseASecurityRegression {
         threwSql = true;
       }
       check(threwSql, "closed DB query still propagates SQLException");
-      boolean foundErrorAudit =
-          appender.list.stream()
-              .map(ILoggingEvent::getFormattedMessage)
-              .anyMatch(
-                  msg ->
-                      msg.contains("[admin-audit]")
-                          && msg.contains("source=direct")
-                          && msg.contains("status=ERROR")
-                          && msg.contains("table=game_character")
-                          && msg.contains("error=SQLException"));
-      check(foundErrorAudit, "SQLException emits [admin-audit] status=ERROR log");
+      check(hasAdminAuditError(appender.list, "direct", "game_character", "query_failed"),
+          "closed DB records the same stable error code as the command-file API");
     } finally {
       consoleLogger.detachAppender(appender);
       appender.stop();
-    }
-
-    try (Stream<Path> walk = Files.walk(workDir)) {
-      List<Path> paths = walk.sorted((a, b) -> b.compareTo(a)).toList();
-      for (Path p : paths) {
-        Files.deleteIfExists(p);
-      }
     }
   }
 
@@ -1463,7 +1468,7 @@ public final class PhaseASecurityRegression {
           && msg.contains("operator=")
           && msg.contains("status=ERROR")
           && msg.contains("table=" + table)
-          && msg.contains("code=" + code)) {
+          && msg.contains("error_code=" + code)) {
         return true;
       }
     }

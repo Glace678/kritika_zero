@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.EnchantService;
@@ -250,11 +251,22 @@ public final class PhaseDEconomyRegression {
     void run() throws Exception;
   }
 
+  private static void installRoleTabMap(Statement st) throws Exception {
+    st.execute("CREATE TABLE inventory_tab_map (tab_value INTEGER PRIMARY KEY, code TEXT, scope TEXT NOT NULL)");
+    st.execute("INSERT INTO inventory_tab_map VALUES (0,'EQUIPMENT_TAB','ROLE'),(1,'CONSUME_TAB','ROLE'),"
+        + "(2,'QUEST_TAB','ROLE'),(3,'MATERIAL_TAB','ROLE'),(4,'AVATAR_TAB','AVATAR')");
+    st.execute("CREATE TABLE character_inventory_expansion (character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+    st.execute("CREATE TABLE InventoryExtendLevelInfo (src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+    // All six tiers in the installed GeneralInfo_CN.xml static table. NULL distinguishes a paid tier.
+    st.execute("INSERT INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml',0,24,NULL),"
+        + "('GeneralInfo_CN.xml',5,32,NULL),('GeneralInfo_CN.xml',10,40,NULL),('GeneralInfo_CN.xml',15,48,NULL),"
+        + "('GeneralInfo_CN.xml',NULL,56,1),('GeneralInfo_CN.xml',NULL,64,2)");
+  }
+
   private static void initSchema(Database db) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY, name TEXT, gold INTEGER, dia INTEGER, level INTEGER DEFAULT 1, delete_at TEXT)");
-      st.execute("CREATE TABLE inventory_tab_map (tab_value INTEGER PRIMARY KEY, code TEXT)");
-      st.execute("INSERT INTO inventory_tab_map VALUES (0,'EQUIPMENT_TAB'),(1,'CONSUME_TAB'),(2,'QUEST_TAB'),(3,'MATERIAL_TAB'),(4,'AVATAR_TAB')");
+      installRoleTabMap(st);
       st.execute("CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, slot_key INTEGER, slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, item_id TEXT, item_row_id INTEGER, grade TEXT, durability REAL, stack_count INTEGER, equipped INTEGER DEFAULT 0, tab INTEGER, enhance_level INTEGER DEFAULT 0, option_choice TEXT, expire_time TEXT)");
       st.execute("CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, BindType TEXT, InventoryTab TEXT, MarketCategory TEXT, ItemLevel INTEGER DEFAULT 10, Grade TEXT DEFAULT 'RARE', MaxStackCount INTEGER DEFAULT 1, MaxPossessionLimit INTEGER DEFAULT 0, EquipInfo_MaxDurability REAL DEFAULT 100)");
       st.execute("CREATE TABLE track2_mail (id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE, milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL, sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0), item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0), is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone))");
@@ -469,8 +481,9 @@ public final class PhaseDEconomyRegression {
     check(!MailInboxSync.onPacket(null, null, new Packet(0x1234, new byte[0])), "wrong opcode ignored");
     var mailId = bobInbox.getFirst().message().id();
     expectFail(() -> mail.remove(2L, mailId), "delete unclaimed rejected");
-    // Fill Bob's remaining EQUIPMENT_TAB slots (1..31; slot 0 holds 1001) to trigger full-bag rollback.
-    for (int slot = 1; slot < 32; slot++) {
+    // Fill Bob's remaining configured equipment slots (slot zero holds 1001) to trigger full-bag rollback.
+    int capacity = new InventoryCapacityDao(db).capacity(2, 0);
+    for (int slot = 1; slot < capacity; slot++) {
       exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
           + "VALUES(2," + (900 + slot) + "," + slot + "," + (9000 + slot)
           + ",0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
@@ -842,7 +855,8 @@ public final class PhaseDEconomyRegression {
     var sent = mail.sendMail(1L, "Bob", "EnchantedBlade", "With enchant & pity", 0L, 0L, 0L,
         List.of(new AttachmentSpec(0, aliceSlot, 1)));
     assertSnapshotHeld(db, uid, "mail escrow");
-    for (int slot = 0; slot < 32; slot++) {
+    int capacity = new InventoryCapacityDao(db).capacity(2, 0);
+    for (int slot = 0; slot < capacity; slot++) {
       if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=2 AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
         exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
@@ -923,7 +937,8 @@ public final class PhaseDEconomyRegression {
   }
 
   private static int freeEquipSlot(Database db, long characterId) throws Exception {
-    for (int slot = 0; slot < 32; slot++) {
+    int capacity = new InventoryCapacityDao(db).capacity(characterId, 0);
+    for (int slot = 0; slot < capacity; slot++) {
       if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=" + characterId
           + " AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
         return slot;
@@ -1965,8 +1980,7 @@ public final class PhaseDEconomyRegression {
           + "color_face INTEGER DEFAULT 0, color_eye INTEGER DEFAULT 0, delete_at TEXT)");
       st.execute("INSERT INTO game_character(id,account_id,name,gold,dia) VALUES "
           + "(1,1,'Alice',5000,1000),(2,2,'Bob',5000,1000),(3,3,'Carol',5000,1000)");
-      st.execute("CREATE TABLE inventory_tab_map (tab_value INTEGER PRIMARY KEY, code TEXT)");
-      st.execute("INSERT INTO inventory_tab_map VALUES (0,'EQUIPMENT_TAB'),(1,'CONSUME_TAB'),(2,'QUEST_TAB'),(3,'MATERIAL_TAB'),(4,'AVATAR_TAB')");
+      installRoleTabMap(st);
       st.execute("CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, slot_key INTEGER, slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, item_id TEXT, item_row_id INTEGER, grade TEXT, durability REAL, stack_count INTEGER, equipped INTEGER DEFAULT 0, tab INTEGER, enhance_level INTEGER DEFAULT 0, option_choice TEXT, expire_time TEXT)");
       st.execute("CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, BindType TEXT, InventoryTab TEXT, MarketCategory TEXT, ItemLevel INTEGER DEFAULT 10, Grade TEXT DEFAULT 'RARE', MaxStackCount INTEGER DEFAULT 1, MaxPossessionLimit INTEGER DEFAULT 0, EquipInfo_MaxDurability REAL DEFAULT 100, EquipInfo_EquipPart TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT)");
       st.execute("CREATE TABLE item_detail (equip_id INTEGER PRIMARY KEY, attack_power REAL)");
@@ -2131,7 +2145,8 @@ public final class PhaseDEconomyRegression {
     exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=1");
     exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
         + "VALUES(1,100,0,5000,0,'Consume_Potion_01',12,'MIDDLE',0.0,10,0,1,0,NULL)");
-    for (int slot = 1; slot < 32; slot++) {
+    int capacity = new InventoryCapacityDao(db).capacity(1, 1);
+    for (int slot = 1; slot < capacity; slot++) {
       exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
           + "VALUES(1," + (100 + slot) + "," + slot + "," + (5000 + slot)
           + ",0,'Consume_Potion_01',12,'MIDDLE',0.0,99,0,1,0,NULL)");
@@ -2215,7 +2230,8 @@ public final class PhaseDEconomyRegression {
     svc.putCurrencyOffer(1L, s1.tradeId(), 200L, 50L);
     checkConserved(db, beforeFill, "equip escrow before bag fill");
     int filled = 0;
-    for (int slot = 0; slot < 32; slot++) {
+    int capacity = new InventoryCapacityDao(db).capacity(1, 0);
+    for (int slot = 0; slot < capacity; slot++) {
       if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
         exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
             + "VALUES(1," + (700 + slot) + "," + slot + "," + (7000 + slot)
@@ -2456,7 +2472,8 @@ public final class PhaseDEconomyRegression {
   }
 
   private static void fillEquipTab(Database db, long ownerId, int serialBase) throws Exception {
-    for (int slot = 0; slot < 32; slot++) {
+    int capacity = new InventoryCapacityDao(db).capacity(ownerId, 0);
+    for (int slot = 0; slot < capacity; slot++) {
       if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=" + ownerId
           + " AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
         exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
@@ -2740,7 +2757,8 @@ public final class PhaseDEconomyRegression {
       svc.putItem(1L, tradeId, 0, 0, 1, 1001L);
       svc.putItem(2L, tradeId, 0, 0, 1, 2001L);
       svc.putCurrency(2L, tradeId, "GOLD", 1_500L);
-      for (int slot = 0; slot < 32; slot++) {
+      int capacity = new InventoryCapacityDao(db).capacity(1, 0);
+      for (int slot = 0; slot < capacity; slot++) {
         if (scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 "
             + "AND tab=0 AND equipped=0 AND slot_index=" + slot) == 0L) {
           exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
@@ -2780,7 +2798,8 @@ public final class PhaseDEconomyRegression {
       exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
           + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
           + "VALUES(1,100,0,5000,0,'Consume_Potion_01',12,'MIDDLE',0.0,99,0,1)");
-      for (int slot = 1; slot < 32; slot++) {
+      int capacity = new InventoryCapacityDao(db).capacity(1, 1);
+      for (int slot = 1; slot < capacity; slot++) {
         exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
             + "VALUES(1," + (100 + slot) + "," + slot + "," + (5000 + slot)
@@ -3846,7 +3865,7 @@ public final class PhaseDEconomyRegression {
         st.execute("ALTER TABLE game_character ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0");
         st.execute("ALTER TABLE game_character ADD COLUMN slot_index INTEGER NOT NULL DEFAULT 0");
         st.execute("ALTER TABLE game_character ADD COLUMN updated_at TEXT");
-        st.execute("ALTER TABLE inventory_tab_map ADD COLUMN scope TEXT NOT NULL DEFAULT 'ACCOUNT'");
+        st.execute("UPDATE inventory_tab_map SET scope='ACCOUNT'");
         st.execute("CREATE TABLE IF NOT EXISTS p9_trades("
             + "oid INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL,"
             + " item TEXT NOT NULL, qty INTEGER NOT NULL, price INTEGER NOT NULL, expires INTEGER NOT NULL)");
