@@ -13,7 +13,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
@@ -29,6 +32,9 @@ public final class L026AffixAndSlAnticheatTest {
   private static final long CHAR_B = 102L;
   private static final long CHAR_C = 103L;
   private static final long GHOST_CHAR = 999999L;
+  private static final int GRID = 6;
+  private static final int[] DIR_DR = {-1, 0, 1, 0};
+  private static final int[] DIR_DC = {0, 1, 0, -1};
 
   private static void check(boolean ok, String msg) {
     if (!ok) {
@@ -84,6 +90,7 @@ public final class L026AffixAndSlAnticheatTest {
 
     // 推进至第 11 层（通关 10 次）模拟红队 PoC 局中 SL 场景
     for (int i = 0; i < 10; i++) {
+      moveToBossCell(rift, db, CHAR_A);
       Packet prog = rift.handlePacket(db, CHAR_A,
           new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS,
               new PacketWriter().u32(i % 3).u8(1).toByteArray()));
@@ -147,6 +154,7 @@ public final class L026AffixAndSlAnticheatTest {
     }
 
     // 通关第 1 层后再 EXIT -> ENTER，应允许开启新局并生成新的权威随机种子
+    moveToBossCell(rift, db, CHAR_B);
     Packet clear1 = rift.handlePacket(db, CHAR_B,
         new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(0).u8(1).toByteArray()));
     check(readStatus(clear1) == 0L, "通关第 1 层应成功");
@@ -199,6 +207,60 @@ public final class L026AffixAndSlAnticheatTest {
     check(rift.resumeRun(db, CHAR_C).orElseThrow().seed() == 777777L, "跨周后应解除未通关种子锁定");
     check(queryLong(db, "SELECT week_id FROM rift_sessions WHERE character_id=?", CHAR_C) == week2,
         "跨周后持久化 week_id 应更新为新周次");
+  }
+
+  private static void moveToBossCell(
+      EndlessRiftSessionService rift, Database db, long characterId) {
+    RiftFloorState state = rift.resumeRun(db, characterId).orElseThrow();
+    List<Integer> path = findShortestDoorPath(state.doorMasks(), state.currentCell(), state.bossCell());
+    check(!path.isEmpty(), "BFS 必须找到抵达 bossCell 的合法连通路径");
+    for (int dir : path) {
+      Packet step = rift.handlePacket(db, characterId,
+          new Packet(EndlessRiftSessionService.OP_RIFT_MOVE, new PacketWriter().u32(dir).toByteArray()));
+      check(readStatus(step) == 0L, "合法门方向移动必须成功: dir=" + dir);
+    }
+  }
+
+  private static List<Integer> findShortestDoorPath(byte[] doorMasks, int start, int target) {
+    int total = GRID * GRID;
+    int[] prevCell = new int[total];
+    int[] prevDir = new int[total];
+    Arrays.fill(prevCell, -1);
+    Arrays.fill(prevDir, -1);
+
+    ArrayDeque<Integer> queue = new ArrayDeque<>();
+    queue.add(start);
+    prevCell[start] = start;
+
+    while (!queue.isEmpty()) {
+      int cur = queue.removeFirst();
+      if (cur == target) {
+        break;
+      }
+      int r = cur / GRID;
+      int c = cur % GRID;
+      for (int dir = 0; dir < 4; dir++) {
+        if ((doorMasks[cur] & (1 << dir)) == 0) {
+          continue;
+        }
+        int next = (r + DIR_DR[dir]) * GRID + (c + DIR_DC[dir]);
+        if (prevCell[next] == -1) {
+          prevCell[next] = cur;
+          prevDir[next] = dir;
+          queue.add(next);
+        }
+      }
+    }
+
+    if (prevCell[target] == -1) {
+      return List.of();
+    }
+    List<Integer> dirs = new ArrayList<>();
+    for (int cur = target; cur != start; cur = prevCell[cur]) {
+      dirs.add(prevDir[cur]);
+    }
+    Collections.reverse(dirs);
+    return dirs;
   }
 
   private static Packet sendEnter(
