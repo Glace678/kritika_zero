@@ -32,6 +32,8 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
     total += testFullBagCancelItemMailFallback();
     total += testExpiredItemMailSettlementAndLiquidation();
     total += testConcurrentBuyAndCancelMutex();
+    total += testOneGoldFloorFeeZeroNetSettlement();
+    total += testOneGoldSoftDeletedSellerRejected();
     System.out.printf("PASS AuctionEscrowTaxAndMailFallbackRegression checks=%d%n", total);
   }
 
@@ -310,6 +312,73 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
         }
         fx.check(fx.value("SELECT count(*) FROM p9_trades") == 0L, "每轮结束后无残留挂单");
       }
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static int testOneGoldFloorFeeZeroNetSettlement() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      long sellerBefore = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long buyerBefore = fx.value("SELECT gold FROM game_character WHERE id=2");
+      fx.insert(1, 3, 0, 78001L, 1, 3);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 1L, 0, 3) == 0, "上架单价 1 金币数量 3 成功");
+      long oid = fx.value("SELECT oid FROM p9_trades");
+
+      // (a) 首次购买 1 件：cost=1, fee=1, net=0
+      fx.check(fx.market(fx.marketB, 0x3356, -oid, 1) == 0, "1 金币单件零净额成交应成功");
+      fx.wallet(1, sellerBefore, 10_000L);
+      fx.wallet(2, buyerBefore - 1L, 10_000L);
+      fx.check(fx.value(FEE_SQL) == 1L, "1 金币单件成交手续费账本应增加 1");
+      fx.check(fx.value("SELECT count(*) FROM track2_mail") == 0L, "零净额成交不得生成 0 金币邮件");
+      fx.check(fx.value("SELECT qty FROM p9_trades WHERE oid=?", oid) == 2L, "首购后挂单应剩余 2 件");
+      fx.check(fx.value("SELECT qty FROM economy_auction_escrow WHERE oid=?", oid) == 2L, "托管应剩余 2 件");
+
+      // (b) 续购 1 件及最后 1 件尾单均成功，挂单清空且资产与 UID 严格守恒
+      fx.check(fx.market(fx.marketB, 0x3356, -oid, 1) == 0, "续购第 2 件 1 金币材料应成功");
+      fx.check(fx.market(fx.marketB, 0x3356, -oid, 1) == 0, "购买最后 1 件 1 金币尾单应成功");
+      fx.check(fx.value("SELECT count(*) FROM p9_trades") == 0L, "买空后 p9_trades 应清空");
+      fx.check(fx.value("SELECT count(*) FROM economy_auction_escrow") == 0L, "买空后托管表应清空");
+      long sellerAfter = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long buyerAfter = fx.value("SELECT gold FROM game_character WHERE id=2");
+      long totalFee = fx.value(FEE_SQL);
+      fx.check(sellerAfter == sellerBefore && buyerAfter == buyerBefore - 3L && totalFee == 3L,
+          "三笔 1 金币成交后买家 -3、卖家 +0、手续费 +3");
+      fx.check(buyerBefore + sellerBefore == buyerAfter + sellerAfter + totalFee, "全额金币严格守恒");
+      fx.check(fx.value("SELECT count(*) FROM track2_mail") == 0L, "全程不得生成 0 金币邮件");
+      fx.check(fx.value("""
+          SELECT count(*) FROM economy_double_entry_journal
+          WHERE asset_type='GOLD' AND sink_account='character:1'
+          """) == 0L, "零净额成交不得向卖家写入零金额分录");
+      fx.check(fx.value("""
+          SELECT coalesce(sum(stack_count),0) FROM character_inventory
+          WHERE character_id=2 AND item_id=?
+          """, LedgerFixture.MATERIAL) == 3L, "买家应持有全部 3 个材料");
+      StockIdentity.assertStack(fx.observer, 2L, 78001L, LedgerFixture.MATERIAL, 1);
+      assertBalancedJournal(fx);
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static int testOneGoldSoftDeletedSellerRejected() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      fx.insert(1, 3, 0, 78002L, 1, 1);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 1L, 0, 1) == 0, "上架 1 金币待软删卖家挂单成功");
+      long oid = fx.value("SELECT oid FROM p9_trades");
+      fx.exec("UPDATE game_character SET delete_at='2026-12-30T00:00:00Z' WHERE id=1");
+
+      fx.check(fx.market(fx.marketB, 0x3356, -oid, 1) != 0, "购买软删除卖家 1 金币挂单仍应被拒绝");
+      fx.wallet(1, 1_000_000L, 10_000L);
+      fx.wallet(2, 1_000_000L, 10_000L);
+      fx.check(fx.value(FEE_SQL) == 0L, "拒单回滚后手续费账本应为 0");
+      fx.check(fx.value("SELECT count(*) FROM track2_mail") == 0L, "拒单回滚后不得生成邮件");
+      fx.check(fx.value("SELECT qty FROM p9_trades WHERE oid=?", oid) == 1L, "拒单回滚后 p9_trades 保留");
+      fx.check(fx.value("SELECT qty FROM economy_auction_escrow WHERE oid=?", oid) == 1L, "拒单回滚后托管保留");
+      assertBalancedJournal(fx);
       fx.audit();
       return fx.checks();
     }
