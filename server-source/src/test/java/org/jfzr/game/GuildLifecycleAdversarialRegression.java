@@ -197,7 +197,7 @@ public final class GuildLifecycleAdversarialRegression {
     exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
         + "(321,3003,'MASTER',1),(322,3003,'MANAGER',2)");
     exec(db, "DELETE FROM game_character WHERE id=321");
-    GuildDao.Change brk = dao.breakup(322, "C3Guild");
+    GuildDao.Dissolution brk = dao.breakup(322, "C3Guild");
     require(brk.result() == 0 && brk.changed() && rawCount(db, "game_guild", 3003) == 0,
         "Case C3: manager breakup after master delete must heal and dissolve guild");
 

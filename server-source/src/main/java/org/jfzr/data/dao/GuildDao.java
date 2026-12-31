@@ -371,7 +371,7 @@ public final class GuildDao {
     return GuildGovernance.leave(this, leaveId, leaveKey);
   }
 
-  public GuildDao.Change breakup(long breakupId, String breakupKey) {
+  public GuildDao.Dissolution breakup(long breakupId, String breakupKey) {
     return GuildGovernance.breakup(this, breakupId, breakupKey);
   }
 
@@ -645,6 +645,12 @@ public final class GuildDao {
       long character, String name, String classCode, int level, String memo, long oidPlayer) {}
 
   public static record Change(int result, GuildDao.Guild guild, long target, boolean changed) {}
+
+  public static record DissolvedMember(long character, String name) {}
+
+  public static record Dissolution(
+      int result, GuildDao.Guild guild, long target, boolean changed,
+      List<DissolvedMember> members) {}
 
   public static record Guild(long oid, String id, String promotion, long master, int level,
       int capacity, boolean novice, boolean hidden, String noticeTitle, String noticeContent,
