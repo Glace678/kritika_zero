@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Locale;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.expansion.l018.L018ActivationResult.ErrorCode;
@@ -108,14 +109,41 @@ final class L018QuestTopologyChecker {
 
   private static L018ActivationResult checkCompletionState(
       Connection conn, int characterId, QuestRulesDao.Rule rule) throws SQLException {
-    String inacceptableWhenDone = rule.accept().value("InacceptableWhenCompleted");
+    if (hasActiveQuest(conn, characterId, rule.id())) {
+      return L018ActivationResult.reject(
+          ErrorCode.REPLAY_ALREADY_CONSUMED, "quest already active: " + rule.id());
+    }
     boolean blockCompleted =
-        "true".equalsIgnoreCase(inacceptableWhenDone) || "1".equals(inacceptableWhenDone);
+        isOnceCycle(rule)
+            || safeRepeatCount(rule) <= 0
+            || isExplicitInacceptableWhenCompleted(rule);
     if (blockCompleted && hasCompletedHistory(conn, characterId, rule.id())) {
       return L018ActivationResult.reject(
           ErrorCode.QUEST_ALREADY_COMPLETED, "quest already completed: " + rule.id());
     }
     return null;
+  }
+
+  private static boolean isOnceCycle(QuestRulesDao.Rule rule) {
+    String category =
+        rule.category() == null ? "" : rule.category().trim().toUpperCase(Locale.ROOT);
+    return !"DAILY".equals(category)
+        && !"LIMIT_DAILY".equals(category)
+        && !"WEEKLY".equals(category)
+        && !"REPEAT".equals(category);
+  }
+
+  private static int safeRepeatCount(QuestRulesDao.Rule rule) {
+    try {
+      return rule.repeatCount();
+    } catch (NumberFormatException invalid) {
+      return 0;
+    }
+  }
+
+  private static boolean isExplicitInacceptableWhenCompleted(QuestRulesDao.Rule rule) {
+    String raw = rule.accept().value("InacceptableWhenCompleted");
+    return raw != null && ("true".equalsIgnoreCase(raw.trim()) || "1".equals(raw.trim()));
   }
 
   private static L018ActivationResult checkPrerequisitesAndExclusions(
@@ -154,12 +182,21 @@ final class L018QuestTopologyChecker {
 
   private static boolean hasCompletedHistory(Connection conn, int characterId, String questId)
       throws SQLException {
-    if (!TradeModels.tableExists(conn, "character_quest_history")) {
-      return false;
+    if (TradeModels.tableExists(conn, "character_quest_history")
+        && exists(
+            conn,
+            "SELECT 1 FROM character_quest_history WHERE character_id = ? AND quest_id = ? LIMIT 1",
+            characterId,
+            questId)) {
+      return true;
     }
-    String sql =
-        "SELECT 1 FROM character_quest_history WHERE character_id = ? AND quest_id = ? LIMIT 1";
-    return exists(conn, sql, characterId, questId);
+    return TradeModels.tableExists(conn, "character_quest")
+        && exists(
+            conn,
+            "SELECT 1 FROM character_quest WHERE character_id = ? AND quest_id = ? "
+                + "AND state = 'COMPLETED' LIMIT 1",
+            characterId,
+            questId);
   }
 
   private static boolean hasActiveQuest(Connection conn, int characterId, String questId)

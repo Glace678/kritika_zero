@@ -31,7 +31,8 @@ public record L018ActivationResult(
     LOCATION_OUT_OF_RANGE(11),
     NPC_NOT_IN_SCENE(12),
     NPC_OUT_OF_RANGE(13),
-    REPLAY_ALREADY_CONSUMED(14);
+    REPLAY_ALREADY_CONSUMED(14),
+    CUTSCENE_LOCKED(15);
 
     private final int code;
 
