@@ -14,31 +14,28 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Pattern;
+import org.jfzr.economy.NativeEquipmentOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 final class MonsterLootEquipment {
   private static final Logger log = LoggerFactory.getLogger(MonsterLootEquipment.class);
-  private static final Pattern SDB_PAIR =
-      Pattern.compile("\\(\\s*(-?[\\d.]+)\\s*,\\s*(-?[\\d.]+)\\s*\\)");
-  private static final ConcurrentHashMap<Path, CachedPools> OPTION_CACHE =
+  private static final ConcurrentHashMap<Path, CachedOptions> OPTION_CACHE =
       new ConcurrentHashMap<>();
 
-  private record EquipmentMeta(boolean identified, String equipPart, int itemLevel) {}
+  private record EquipmentMeta(
+      boolean identified,
+      String equipPart,
+      int itemLevel,
+      String equipCategory,
+      String specificTableId) {}
 
-  private record OptionStat(String id, double lo, double hi, double weight) {}
-
-  private record OptionPool(
-      int minLevel, int maxLevel, int minSlots, int maxSlots, List<OptionStat> stats, boolean special) {}
-
-  private record CachedPools(String stamp, Map<String, List<OptionPool>> pools) {}
+  private record CachedOptions(String stamp, List<Path> files, NativeEquipmentOptions options) {}
   static MonsterLootDao.Item gold(
       MonsterLootDao owner,
       Connection connection,
@@ -335,16 +332,23 @@ final class MonsterLootEquipment {
       Connection connection, String itemId, String fallbackPart, int fallbackLevel)
       throws SQLException {
     if (!hasItemInfoColumn(connection, "EquipInfo_Identified")) {
-      return new EquipmentMeta(false, fallbackPart, fallbackLevel);
+      return new EquipmentMeta(false, fallbackPart, fallbackLevel, "", "");
     }
+    String categoryCol = hasItemInfoColumn(connection, "EquipInfo_EquipCategory")
+        ? "EquipInfo_EquipCategory"
+        : "''";
+    String specificCol = hasItemInfoColumn(connection, "EquipInfo_SpecificIdentifyTableId")
+        ? "EquipInfo_SpecificIdentifyTableId"
+        : "''";
     String sql =
-        "SELECT EquipInfo_Identified,EquipInfo_EquipPart,CAST(ItemLevel AS INTEGER)"
+        "SELECT EquipInfo_Identified,EquipInfo_EquipPart,CAST(ItemLevel AS INTEGER),"
+            + categoryCol + "," + specificCol
             + " FROM ItemInfo WHERE Id=? AND src_file='Item/Equipment_Random.xml' ORDER BY row_id LIMIT 1";
     try (var stmt = connection.prepareStatement(sql)) {
       stmt.setString(1, itemId);
       try (var rows = stmt.executeQuery()) {
         if (!rows.next()) {
-          return new EquipmentMeta(false, fallbackPart, fallbackLevel);
+          return new EquipmentMeta(false, fallbackPart, fallbackLevel, "", "");
         }
         String flag = Objects.requireNonNullElse(rows.getString(1), "").trim();
         boolean identified = "true".equalsIgnoreCase(flag) || "1".equals(flag);
@@ -352,7 +356,10 @@ final class MonsterLootEquipment {
         String resolvedPart = part.isEmpty() ? fallbackPart : part;
         int level = rows.getInt(3);
         int resolvedLevel = rows.wasNull() ? fallbackLevel : level;
-        return new EquipmentMeta(identified, resolvedPart, resolvedLevel);
+        String equipCategory = Objects.requireNonNullElse(rows.getString(4), "").trim();
+        String specificTableId = Objects.requireNonNullElse(rows.getString(5), "").trim();
+        return new EquipmentMeta(
+            identified, resolvedPart, resolvedLevel, equipCategory, specificTableId);
       }
     }
   }
@@ -366,49 +373,67 @@ final class MonsterLootEquipment {
           owner.db.file());
       return;
     }
-    OptionPool pool = matchUniquePool(loadOptionPoolsCached(sdbRoot), meta.equipPart(), grade, meta.itemLevel());
-    if (pool == null) {
-      log.debug("[monster-loot] No unique SDB OptionDetails pool for {}/{}/lv{}",
-          meta.equipPart(), grade, meta.itemLevel());
+    NativeEquipmentOptions nativeOptions = loadOptionPoolsCached(sdbRoot);
+    if (nativeOptions == null) {
       return;
     }
-    rollPoolAffixes(owner, connection, meta.itemLevel(), pool, statuses);
+    List<NativeEquipmentOptions.RolledOption> rolled;
+    try {
+      rolled = nativeOptions.roll(
+          meta.equipPart(),
+          grade,
+          meta.itemLevel(),
+          meta.equipCategory(),
+          meta.specificTableId(),
+          false,
+          owner.random.nextLong());
+    } catch (IllegalArgumentException ex) {
+      log.warn(
+          "[monster-loot] No matching SDB OptionDetails pool for {}/{}/lv{} (cat={}, table={}): {}",
+          meta.equipPart(),
+          grade,
+          meta.itemLevel(),
+          meta.equipCategory(),
+          meta.specificTableId(),
+          ex.getMessage());
+      return;
+    }
+    for (var option : rolled) {
+      applyRolledOption(connection, meta.itemLevel(), option, statuses);
+    }
   }
 
-  private static OptionPool matchUniquePool(
-      Map<String, List<OptionPool>> pools, String part, String grade, int level) {
-    OptionPool matched = null;
-    for (var pool : pools.getOrDefault(part + "|" + grade, List.of())) {
-      if (level < pool.minLevel || level > pool.maxLevel) {
-        continue;
+  private static void applyRolledOption(
+      Connection connection,
+      int itemLevel,
+      NativeEquipmentOptions.RolledOption option,
+      TreeMap<String, Double> statuses)
+      throws Exception {
+    double factor = statusFactor(connection, itemLevel, option.id());
+    String type = option.increaseType();
+    if ("ADD".equals(type) || "PLUS".equals(type)) {
+      double delta = option.value() * factor;
+      if (Double.isFinite(delta)) {
+        statuses.merge(option.id(), delta, Double::sum);
       }
-      if (matched != null) {
-        return null;
-      }
-      matched = pool;
+      return;
     }
-    if (matched == null || matched.special || matched.maxSlots <= 0
-        || matched.maxSlots > matched.stats.size()) {
-      return null;
+    double baseVal = statuses.getOrDefault(option.id(), 0d);
+    double resolved = resolveNonAddValue(type, baseVal, option.value(), factor);
+    if (Double.isFinite(resolved)) {
+      statuses.put(option.id(), resolved);
     }
-    return matched;
   }
 
-  private static void rollPoolAffixes(
-      MonsterLootDao owner, Connection connection, int itemLevel, OptionPool pool,
-      TreeMap<String, Double> statuses) throws Exception {
-    int slots = pool.minSlots == pool.maxSlots
-        ? pool.minSlots : owner.random.nextInt(pool.minSlots, pool.maxSlots + 1);
-    var remaining = new ArrayList<>(pool.stats);
-    for (int slot = 0; slot < slots && !remaining.isEmpty(); slot++) {
-      var weights = remaining.stream().map(OptionStat::weight).toList();
-      OptionStat stat = remaining.remove(owner.choose(weights));
-      double raw = stat.lo == stat.hi ? stat.lo : owner.random.nextDouble(stat.lo, stat.hi);
-      double scaled = raw * statusFactor(connection, itemLevel, stat.id);
-      if (Double.isFinite(scaled)) {
-        statuses.merge(stat.id, scaled, Double::sum);
-      }
+  private static double resolveNonAddValue(
+      String type, double baseVal, double value, double factor) {
+    if (baseVal == 0d) {
+      return value;
     }
+    if ("MULTIPLY".equals(type) || "MULT".equals(type)) {
+      return baseVal * value * factor;
+    }
+    return baseVal * (1.0 + value) * factor;
   }
 
   private static double statusFactor(Connection connection, int level, String key) throws Exception {
@@ -469,113 +494,41 @@ final class MonsterLootEquipment {
     return null;
   }
 
-  private static Map<String, List<OptionPool>> loadOptionPoolsCached(Path sdbRoot) {
+  private static NativeEquipmentOptions loadOptionPoolsCached(Path sdbRoot) {
     try {
       Path realRoot = sdbRoot.toRealPath();
-      Path indexFile = realRoot.resolve("IdentifyOptionList.xml");
-      String stamp = Files.getLastModifiedTime(indexFile).toMillis() + ":" + Files.size(indexFile);
-      CachedPools cached = OPTION_CACHE.get(realRoot);
-      if (cached != null && cached.stamp.equals(stamp)) {
-        return cached.pools;
+      CachedOptions cached = OPTION_CACHE.get(realRoot);
+      if (cached != null && matchesStamp(cached)) {
+        return cached.options();
       }
-      Map<String, List<OptionPool>> parsed = parseOptionPools(realRoot);
-      OPTION_CACHE.put(realRoot, new CachedPools(stamp, parsed));
-      return parsed;
+      NativeEquipmentOptions loaded = NativeEquipmentOptions.loadOptionPoolsOnly(realRoot);
+      List<Path> files = loaded.optionSourceFiles();
+      OPTION_CACHE.put(realRoot, new CachedOptions(stampOf(files), files, loaded));
+      return loaded;
     } catch (Exception ex) {
-      log.debug("[monster-loot] Failed loading SDB IdentifyOptionList.xml from {}: {}",
-          sdbRoot, ex.getMessage());
-      return Map.of();
+      log.warn("[monster-loot] Failed loading SDB IdentifyOptionList.xml from {}: {}",
+          sdbRoot, ex.getMessage(), ex);
+      return null;
     }
   }
 
-  private static Map<String, List<OptionPool>> parseOptionPools(Path realRoot) throws Exception {
-    var pools = new HashMap<String, List<OptionPool>>();
-    for (var entry : readSdbList(realRoot, "IdentifyOptionList.xml").children()) {
-      String attr = entry.text().trim();
-      if (!"item".equals(entry.name()) || !attr.startsWith("/Database/")) {
-        throw new IllegalArgumentException("Invalid SDB resource reference: " + attr);
-      }
-      for (var part : readSdbList(realRoot, attr.substring(10)).children()) {
-        if ("item".equals(part.name())) {
-          addPartOptionPools(part, pools);
-        }
-      }
-    }
-    return Map.copyOf(pools);
-  }
-
-  private static QuestRulesDao.Value readSdbList(Path realRoot, String relative) throws Exception {
-    Path resolved = realRoot.resolve(relative).normalize().toRealPath();
-    if (!resolved.startsWith(realRoot)) {
-      throw new IllegalArgumentException("SDB path escapes Database root");
-    }
-    QuestRulesDao.Value root = QuestRulesDao.read(QuestRulesDao.document(resolved).getDocumentElement());
-    if (root.children().size() != 1) {
-      throw new IllegalArgumentException("Invalid SDB root: " + relative);
-    }
-    return root.children().get(0);
-  }
-
-  private static void addPartOptionPools(
-      QuestRulesDao.Value part, Map<String, List<OptionPool>> pools) {
-    if (!part.value("EquipCategory").trim().isBlank() || !part.value("Id").trim().isBlank()) {
-      return;
-    }
-    String key = part.value("EquipPart").trim() + "|" + part.value("Grade").trim();
-    for (var detail : part.child("OptionDetails").children()) {
-      if ("item".equals(detail.name())) {
-        pools.computeIfAbsent(key, unused -> new ArrayList<>()).add(parseOptionPool(detail));
-      }
-    }
-  }
-
-  private static OptionPool parseOptionPool(QuestRulesDao.Value detail) {
-    var stats = new ArrayList<OptionStat>();
-    var seenKeys = new HashSet<String>();
-    String eventRange = detail.value("EventOptionCountRange").trim();
-    String masteryRange = detail.value("MasteryStatusCountRange").trim();
-    boolean special = (!eventRange.isBlank() && MonsterLootDao.range(eventRange)[1] > 0)
-        || (!masteryRange.isBlank() && MonsterLootDao.range(masteryRange)[1] > 0);
-    for (var statElem : detail.child("Statuses").children()) {
-      if ("item".equals(statElem.name()) && !parseStatusEntry(statElem, seenKeys, stats)) {
-        special = true;
-      }
-    }
-    int[] levels = MonsterLootDao.range(detail.value("LevelRange").trim());
-    int[] slots = MonsterLootDao.range(detail.value("StatusCountRange").trim());
-    return new OptionPool(levels[0], levels[1], slots[0], slots[1], List.copyOf(stats), special);
-  }
-
-  private static boolean parseStatusEntry(
-      QuestRulesDao.Value statElem, HashSet<String> seenKeys, List<OptionStat> stats) {
-    if (!"ADD".equals(statElem.value("IncreaseType").trim())) {
+  private static boolean matchesStamp(CachedOptions cached) {
+    try {
+      return stampOf(cached.files()).equals(cached.stamp());
+    } catch (Exception ex) {
       return false;
     }
-    String id = statElem.value("Id").trim();
-    if (id.isBlank() || !seenKeys.add(id)) {
-      return false;
-    }
-    double[] range = parseDoublePair(statElem.value("ValueRange").trim());
-    double weight = Double.parseDouble(statElem.value("Probability").trim());
-    if (weight > 0 && Double.isFinite(weight)) {
-      stats.add(new OptionStat(id, range[0], range[1], weight));
-    } else if (weight != 0) {
-      throw new IllegalArgumentException("Invalid SDB option weight: " + weight);
-    }
-    return true;
   }
 
-  private static double[] parseDoublePair(String raw) {
-    var matcher = SDB_PAIR.matcher(raw);
-    if (!matcher.matches()) {
-      throw new IllegalArgumentException("Invalid SDB range: " + raw);
+  private static String stampOf(List<Path> files) throws Exception {
+    var sb = new StringBuilder();
+    for (Path file : files) {
+      sb.append(Files.getLastModifiedTime(file).toMillis())
+          .append(':')
+          .append(Files.size(file))
+          .append(';');
     }
-    double lo = Double.parseDouble(matcher.group(1));
-    double hi = Double.parseDouble(matcher.group(2));
-    if (lo > hi || !Double.isFinite(lo) || !Double.isFinite(hi)) {
-      throw new IllegalArgumentException("Invalid SDB bounds: " + raw);
-    }
-    return new double[] {lo, hi};
+    return sb.toString();
   }
 
   static MonsterLootDao.Item enhance(

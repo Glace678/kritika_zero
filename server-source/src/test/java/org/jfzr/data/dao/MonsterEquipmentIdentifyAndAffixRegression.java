@@ -4,6 +4,10 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅使用合成测试数据，不访问真实存档或静态库。
 package org.jfzr.data.dao;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -13,7 +17,9 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.economy.NativeEquipmentOptions;
 import org.jfzr.protocol.NpcClassifier;
+import org.slf4j.LoggerFactory;
 
 public final class MonsterEquipmentIdentifyAndAffixRegression {
   private static final String GRADE = "LEGEND";
@@ -34,6 +40,11 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       verifyUnidentifiedDropHasZeroConflictOnIdentify(tempDir.resolve("case1_unidentified"));
       verifyMissingIdentifiedColumnDefaultsToSafeUnidentified(tempDir.resolve("case1b_no_col"));
       verifyIdentifiedHighGradeDropRollsSdbAffixes(tempDir.resolve("case2_sdb_affix"));
+      verifyCase2aUnrelatedEmptyLevelRangeDoesNotZeroDrops(tempDir.resolve("case2a_empty_level"));
+      verifyCase2bWildcardZeroLevelRangeMatchesAnyLevel(tempDir.resolve("case2b_wildcard_level"));
+      verifyCase2cMixedAddAndMultiplyPoolResolvesAccurately(tempDir.resolve("case2c_mixed_multiply"));
+      verifyCase2dEquipCategoryAndSpecificTablePriority(tempDir.resolve("case2d_cat_specific"));
+      verifyCase2ePoolsOnlyCompatAndCorruptXmlWarns(tempDir.resolve("case2e_compat_warn"));
       verifyIdentifiedWithoutPoolKeepsBaseStatusesOnly(tempDir.resolve("case3_no_pool"));
       System.out.println("PASS: MonsterEquipmentIdentifyAndAffixRegression all checks passed");
     } finally {
@@ -116,6 +127,199 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
               + signatures.size());
       System.out.println("  [OK] Case 2: 10 identified legendary drops produced "
           + signatures.size() + " distinct SDB-bounded stat combos");
+    }
+  }
+
+  private static void verifyCase2aUnrelatedEmptyLevelRangeDoesNotZeroDrops(Path dir)
+      throws Exception {
+    Path sdbDir = writeSdbFiles(dir,
+        "<item><EquipPart value=\"RING\"/><Grade value=\"RARE\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(3, 3)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails></item>"
+            + "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"LEGEND\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(12, 12)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails></item>");
+    var nativeOpts = NativeEquipmentOptions.loadOptionPoolsOnly(sdbDir);
+    var nativeRoll = nativeOpts.roll(PART, GRADE, ITEM_LEVEL, "", "", false, 42L);
+    check(nativeRoll.size() == 1 && "Critical".equals(nativeRoll.get(0).id()),
+        "NativeEquipmentOptions must roll Critical despite unrelated empty LevelRange");
+
+    Map<String, Double> stats = dropIdentifiedWeapon(dir.resolve("case2a.db"), "", "");
+    double expectedCrit = 12.0 * AFFIX_CRIT_FACTOR;
+    check(stats.containsKey("Critical") && Math.abs(stats.get("Critical") - expectedCrit) < 1e-6,
+        "Case 2A: expected Critical=" + expectedCrit + ", got " + stats);
+    System.out.println("  [OK] Case 2A: unrelated empty LevelRange does not zero drops");
+  }
+
+  private static void verifyCase2bWildcardZeroLevelRangeMatchesAnyLevel(Path dir) throws Exception {
+    Path sdbDir = writeSdbFiles(dir,
+        "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"LEGEND\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(0, 0)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"AttackSpeed\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(4, 4)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails></item>");
+    var nativeOpts = NativeEquipmentOptions.loadOptionPoolsOnly(sdbDir);
+    var nativeRoll = nativeOpts.roll(PART, GRADE, ITEM_LEVEL, "", "", false, 43L);
+    check(nativeRoll.size() == 1 && "AttackSpeed".equals(nativeRoll.get(0).id()),
+        "NativeEquipmentOptions must match (0, 0) wildcard pool");
+
+    Map<String, Double> stats = dropIdentifiedWeapon(dir.resolve("case2b.db"), "", "");
+    double expectedSpeed = 4.0 * AFFIX_SPEED_FACTOR;
+    check(stats.containsKey("AttackSpeed") && Math.abs(stats.get("AttackSpeed") - expectedSpeed) < 1e-6,
+        "Case 2B: expected AttackSpeed=" + expectedSpeed + ", got " + stats);
+    System.out.println("  [OK] Case 2B: (0, 0) wildcard LevelRange matches Lv60 equipment");
+  }
+
+  private static void verifyCase2cMixedAddAndMultiplyPoolResolvesAccurately(Path dir)
+      throws Exception {
+    Path sdbDir = writeSdbFiles(dir,
+        "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"LEGEND\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>"
+            + "<StatusCountRange value=\"(3, 3)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"AttackPower\"/><IncreaseType value=\"MULTIPLY\"/>"
+            + "<ValueRange value=\"(1.5, 1.5)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><Id value=\"BossDamageRate\"/><IncreaseType value=\"MULTIPLY\"/>"
+            + "<ValueRange value=\"(0.2, 0.2)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(10, 10)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails></item>");
+    var nativeOpts = NativeEquipmentOptions.loadOptionPoolsOnly(sdbDir);
+    var nativeRoll = nativeOpts.roll(PART, GRADE, ITEM_LEVEL, "", "", false, 44L);
+    check(nativeRoll.size() == 3, "NativeEquipmentOptions must retain mixed ADD/MULTIPLY pool");
+
+    Map<String, Double> stats = dropIdentifiedWeapon(dir.resolve("case2c.db"), "", "");
+    double expectedBaseAtk = BASE_WEIGHT * BASE_ATTACK_FACTOR;
+    double expectedAtk = expectedBaseAtk * 1.5 * AFFIX_ATTACK_FACTOR;
+    double expectedCrit = 10.0 * AFFIX_CRIT_FACTOR;
+    check(Math.abs(stats.getOrDefault("AttackPower", 0d) - expectedAtk) < 1e-6,
+        "Case 2C: expected MULTIPLY AttackPower=" + expectedAtk + ", got " + stats);
+    check(Math.abs(stats.getOrDefault("BossDamageRate", 0d) - 0.2) < 1e-6,
+        "Case 2C: expected raw MULTIPLY BossDamageRate=0.2, got " + stats);
+    check(Math.abs(stats.getOrDefault("Critical", 0d) - expectedCrit) < 1e-6,
+        "Case 2C: expected ADD Critical=" + expectedCrit + ", got " + stats);
+    System.out.println("  [OK] Case 2C: mixed ADD + MULTIPLY pool resolved accurately");
+  }
+
+  private static void verifyCase2dEquipCategoryAndSpecificTablePriority(Path dir) throws Exception {
+    Path sdbDir = writeSdbFiles(dir,
+        "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"LEGEND\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(5, 5)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails></item>"
+            + "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"LEGEND\"/>"
+            + "<EquipCategory value=\"GREAT_SWORD\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"AttackSpeed\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(8, 8)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails></item>"
+            + "<item><EquipPart value=\"\"/><Grade value=\"\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"SpecBossSword60\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(0, 0)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"BossDamageRate\"/><IncreaseType value=\"MULTIPLY\"/>"
+            + "<ValueRange value=\"(0.35, 0.35)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails></item>");
+    var nativeOpts = NativeEquipmentOptions.loadOptionPoolsOnly(sdbDir);
+    check("AttackSpeed".equals(
+            nativeOpts.roll(PART, GRADE, ITEM_LEVEL, "GREAT_SWORD", "", false, 45L).get(0).id()),
+        "NativeEquipmentOptions must prioritize GREAT_SWORD category pool");
+    check("BossDamageRate".equals(
+            nativeOpts.roll(PART, GRADE, ITEM_LEVEL, "GREAT_SWORD", "SpecBossSword60", false, 46L)
+                .get(0).id()),
+        "NativeEquipmentOptions must prioritize SpecificIdentifyTableId pool");
+
+    Map<String, Double> catStats = dropIdentifiedWeapon(dir.resolve("cat.db"), "GREAT_SWORD", "");
+    check(Math.abs(catStats.getOrDefault("AttackSpeed", 0d) - 8.0 * AFFIX_SPEED_FACTOR) < 1e-6
+            && !catStats.containsKey("Critical"),
+        "Case 2D: GREAT_SWORD must hit category pool only, got " + catStats);
+
+    Map<String, Double> specStats =
+        dropIdentifiedWeapon(dir.resolve("spec.db"), "GREAT_SWORD", "SpecBossSword60");
+    check(Math.abs(specStats.getOrDefault("BossDamageRate", 0d) - 0.35) < 1e-6
+            && !specStats.containsKey("AttackSpeed"),
+        "Case 2D: SpecificIdentifyTableId must take highest priority, got " + specStats);
+
+    Map<String, Double> genericStats = dropIdentifiedWeapon(dir.resolve("generic.db"), "", "");
+    check(Math.abs(genericStats.getOrDefault("Critical", 0d) - 5.0 * AFFIX_CRIT_FACTOR) < 1e-6
+            && !genericStats.containsKey("AttackSpeed")
+            && !genericStats.containsKey("BossDamageRate"),
+        "Case 2D: uncategorized item must hit generic pool only, got " + genericStats);
+    System.out.println("  [OK] Case 2D: EquipCategory & SpecificIdentifyTableId priority matches NativeEquipmentOptions");
+  }
+
+  private static void verifyCase2ePoolsOnlyCompatAndCorruptXmlWarns(Path dir) throws Exception {
+    Path okDir = dir.resolve("pools_only");
+    Path okSdb = writeSdbFiles(okDir,
+        "<item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"LEGEND\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(7, 7)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails></item>");
+    check(!Files.exists(okSdb.resolve("Item/IdentifyUnsealCostInfo.xml")),
+        "IdentifyUnsealCostInfo.xml must be absent in pools-only fixture");
+    Map<String, Double> okStats = dropIdentifiedWeapon(okDir.resolve("ok.db"), "", "");
+    check(Math.abs(okStats.getOrDefault("Critical", 0d) - 7.0 * AFFIX_CRIT_FACTOR) < 1e-6,
+        "Case 2E: pools-only directory without IdentifyUnsealCostInfo.xml must succeed, got " + okStats);
+
+    Path badDir = dir.resolve("corrupt_xml");
+    Path badSdb = Files.createDirectories(badDir.resolve("Resource/Common/Database"));
+    Files.writeString(badSdb.resolve("IdentifyOptionList.xml"),
+        "<root><list><item value=\"/Database/MissingOptionFile.xml\"/></list></root>");
+    Logger lootLogger = (Logger) LoggerFactory.getLogger(MonsterLootEquipment.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    lootLogger.addAppender(appender);
+    try {
+      Map<String, Double> badStats = dropIdentifiedWeapon(badDir.resolve("bad.db"), "", "");
+      double expectedBaseAtk = BASE_WEIGHT * BASE_ATTACK_FACTOR;
+      check(badStats.size() == 1 && Math.abs(badStats.get("AttackPower") - expectedBaseAtk) < 1e-6,
+          "Case 2E: corrupt/missing SDB XML must safely keep base stats only, got " + badStats);
+      boolean sawWarn = appender.list.stream()
+          .anyMatch(ev -> ev.getLevel() == Level.WARN
+              && ev.getFormattedMessage().contains("IdentifyOptionList.xml"));
+      check(sawWarn, "Case 2E: expected WARN log when IdentifyOptionList.xml fails to load");
+    } finally {
+      lootLogger.detachAppender(appender);
+      appender.stop();
+    }
+    System.out.println("  [OK] Case 2E: pools-only loading works & corrupt XML emits WARN with safe fallback");
+  }
+
+  private static Path writeSdbFiles(Path dir, String partItemsXml) throws Exception {
+    Path sdbDir = Files.createDirectories(dir.resolve("Resource/Common/Database"));
+    Files.writeString(sdbDir.resolve("IdentifyOptionList.xml"),
+        "<root><list><item value=\"/Database/IdentifyOptionLegend.xml\"/></list></root>");
+    Files.writeString(sdbDir.resolve("IdentifyOptionLegend.xml"),
+        "<root><list>" + partItemsXml + "</list></root>");
+    return sdbDir;
+  }
+
+  private static Map<String, Double> dropIdentifiedWeapon(
+      Path dbPath, String equipCategory, String specificTableId) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedBaseSchema(db, true, "true", true, equipCategory, specificTableId);
+      NpcClassifier.bindDatabase(db);
+      var dao = new MonsterLootDao(db, new Random(2026));
+      var drops = dao.death(11L, "run-parity", "St60", "NORMAL", "sec1", 801, "Boss60", 10f, 0f, 10f);
+      check(drops.size() == 1, "expected 1 weapon drop, got " + drops.size());
+      return drops.get(0).item().status();
     }
   }
 
@@ -218,6 +422,17 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
   private static void seedBaseSchema(
       Database db, boolean withIdentifiedColumn, String identifiedValue, boolean seedAttackInEquipLevel)
       throws Exception {
+    seedBaseSchema(db, withIdentifiedColumn, identifiedValue, seedAttackInEquipLevel, null, null);
+  }
+
+  private static void seedBaseSchema(
+      Database db,
+      boolean withIdentifiedColumn,
+      String identifiedValue,
+      boolean seedAttackInEquipLevel,
+      String equipCategory,
+      String specificTableId)
+      throws Exception {
     String npcXml = "<item><Rank value=\"BOSS\"/><ClassType value=\"WARRIOR\"/><Level value=\"60\"/>"
         + "<DropItemWhenDie value=\"true\"/><ItemDropInfo><DropByType value=\"BY_DROP_RULE\"/>"
         + "</ItemDropInfo></item>";
@@ -229,20 +444,29 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
         + "<LevelRange value=\"(60,60)\"/></Equipable>"
         + "<Specific><DropCount value=\"(0,0)\"/><DropInfos/></Specific></SurelyDropInfo>"
         + "<RandomDropInfo><DropCount value=\"0\"/><DropNothingProbability value=\"100\"/></RandomDropInfo></item>";
+    String extraCols = "";
+    String extraVals = "";
+    if (equipCategory != null || specificTableId != null) {
+      String catVal = equipCategory == null ? "" : equipCategory;
+      String specVal = specificTableId == null ? "" : specificTableId;
+      extraCols = ",EquipInfo_EquipCategory TEXT,EquipInfo_SpecificIdentifyTableId TEXT";
+      extraVals = ",'" + catVal + "','" + specVal + "'";
+    }
     String itemTable = withIdentifiedColumn
         ? "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,"
             + "EquipInfo_EquipPart TEXT,ItemLevel INTEGER,EquipInfo_Identified TEXT,"
             + "MaxStackCount INTEGER,MaxPossessionLimit INTEGER,Grade TEXT,"
-            + "InventoryTab TEXT,EquipInfo_MaxDurability INTEGER)"
+            + "InventoryTab TEXT,EquipInfo_MaxDurability INTEGER" + extraCols + ")"
         : "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,src_file TEXT,"
             + "EquipInfo_EquipPart TEXT,ItemLevel INTEGER,"
             + "MaxStackCount INTEGER,MaxPossessionLimit INTEGER,Grade TEXT,"
-            + "InventoryTab TEXT,EquipInfo_MaxDurability INTEGER)";
+            + "InventoryTab TEXT,EquipInfo_MaxDurability INTEGER" + extraCols + ")";
     String itemInsert = withIdentifiedColumn
         ? "INSERT INTO ItemInfo VALUES(1,'" + ITEM_ID + "','Item/Equipment_Random.xml','"
-            + PART + "'," + ITEM_LEVEL + ",'" + identifiedValue + "',1,0,'" + GRADE + "','BAG',100)"
+            + PART + "'," + ITEM_LEVEL + ",'" + identifiedValue + "',1,0,'" + GRADE + "','BAG',100"
+            + extraVals + ")"
         : "INSERT INTO ItemInfo VALUES(1,'" + ITEM_ID + "','Item/Equipment_Random.xml','"
-            + PART + "'," + ITEM_LEVEL + ",1,0,'" + GRADE + "','BAG',100)";
+            + PART + "'," + ITEM_LEVEL + ",1,0,'" + GRADE + "','BAG',100" + extraVals + ")";
 
     exec(db,
         "CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER)",
