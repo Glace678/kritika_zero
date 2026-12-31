@@ -160,11 +160,24 @@ final class PackageRewards {
     if (pools.isEmpty()) {
       return PackagePlan.unsupported("No matching package reward candidates");
     }
+    if (totalWeight > 0.0) {
+      pruneZeroWeightCandidates(pools, weights);
+    }
     if (!Double.isFinite(totalWeight) || totalWeight <= 0.0) {
       totalWeight = equalizeWeights(weights);
     }
     rewardRandomPackageDraws(openCount, pending, pools, weights, totalWeight);
     return PackagePlan.ok(requiredGold, requiredKeys);
+  }
+
+  private static void pruneZeroWeightCandidates(
+      List<Map<String, Integer>> pools, List<Double> weights) {
+    for (int i = weights.size() - 1; i >= 0; i--) {
+      if (weights.get(i) <= 0.0) {
+        weights.remove(i);
+        pools.remove(i);
+      }
+    }
   }
 
   static Map<String, Integer> readRequiredKeys(QuestRulesDao.Value branch) {
@@ -213,11 +226,8 @@ final class PackageRewards {
   static QuestRulesDao.Value resolveCandidateItems(
       QuestRulesDao.Value candidate, String infoType, String charClass) {
     QuestRulesDao.Value classBranch = candidate.child("ItemIdForClass");
-    if ("DEFAULT".equals(infoType) && classBranch.empty()) {
-      return candidate.child("ItemList");
-    }
     if (classBranch.empty()) {
-      return candidate.child("ItemList");
+      return "DEFAULT".equals(infoType) ? candidate.child("ItemList") : null;
     }
     for (QuestRulesDao.Value branch : classBranch.children()) {
       boolean match = branch.child("ClassList").strings().stream()
@@ -249,15 +259,20 @@ final class PackageRewards {
         return -1.0;
       }
       entryMap.merge(id, count, Math::addExact);
-      if (isSelection) {
-        Integer existing = selectMap.putIfAbsent(id, count);
-        if (existing != null && existing != count) {
-          return -1.0;
-        }
-      }
     }
     if (entryMap.isEmpty()) {
       return 0.0;
+    }
+    if (isSelection) {
+      if (prob == 0.0) {
+        return 0.0;
+      }
+      for (Entry<String, Integer> entry : entryMap.entrySet()) {
+        Integer existing = selectMap.putIfAbsent(entry.getKey(), entry.getValue());
+        if (existing != null && !existing.equals(entry.getValue())) {
+          return -1.0;
+        }
+      }
     }
     pools.add(Map.copyOf(entryMap));
     weights.add(prob);
@@ -298,8 +313,11 @@ final class PackageRewards {
           break;
         }
       }
+      if (number < 0 && lastPositive < 0) {
+        throw new IllegalStateException("No positive-weight package candidate available");
+      }
       if (number < 0) {
-        number = lastPositive >= 0 ? lastPositive : localEntries.size() - 1;
+        number = lastPositive;
       }
       for (Entry<String, Integer> entry : currentEntries.get(number).entrySet()) {
         inputLookup.merge(entry.getKey(), entry.getValue(), Math::addExact);
