@@ -177,6 +177,52 @@ public record ParallelMazeRules(
     return new EntryCheck(true, "ok", step, requestedStep, 0, false);
   }
 
+  /** 根据迷宫规则推导角色初始默认解锁阶层上限（夹紧至合法配置阶层）。 */
+  public static int initialUnlockedStep(StageReferences.Maze maze) {
+    if (maze == null || maze.steps().isEmpty()) {
+      return 0;
+    }
+    int minStep = Integer.MAX_VALUE;
+    for (int step : maze.steps()) {
+      if (step < minStep) {
+        minStep = step;
+      }
+    }
+    int base = maze.rules() == null ? 0 : maze.rules().baseClearStep();
+    if (base <= 0) {
+      return minStep;
+    }
+    return floorConfiguredStep(maze.steps(), base, minStep);
+  }
+
+  /** 通关指定阶层后按规则计算下一解锁阶层上限（向下取最大合法配置阶层）。 */
+  public static int nextUnlockedStep(
+      StageReferences.Maze maze, int clearedStep, boolean withinTimeLimit) {
+    if (maze == null || maze.steps().isEmpty()) {
+      return 0;
+    }
+    int minStep = Integer.MAX_VALUE;
+    for (int step : maze.steps()) {
+      if (step < minStep) {
+        minStep = step;
+      }
+    }
+    int bonus = withinTimeLimit && maze.rules() != null ? maze.rules().bonusSteps() : 0;
+    long target = (long) Math.max(0, clearedStep) + 1L + bonus;
+    int clampedTarget = target > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) target;
+    return floorConfiguredStep(maze.steps(), clampedTarget, minStep);
+  }
+
+  private static int floorConfiguredStep(java.util.Set<Integer> steps, int target, int minStep) {
+    int best = minStep;
+    for (int step : steps) {
+      if (step <= target && step > best) {
+        best = step;
+      }
+    }
+    return best;
+  }
+
   public record Route(
       StageReferences.Maze maze, int step, String stage,
       List<StageGraph.Sector> choices, StageGraph.Sector boss) {
