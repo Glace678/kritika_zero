@@ -19,7 +19,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.Locale;
-import org.jfzr.data.dao.TransactionRollback;
+import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -86,16 +86,10 @@ public final class LocalizeImporter {
   private record TableResult(int columns, long rows) {}
 
   private TableResult localizeAndCommit(String table, Map<String, String> translations) {
-    try (var connection = db.open()) {
-      connection.setAutoCommit(false);
-      try {
-        var result = localizeTable(connection, table, translations);
-        connection.commit();
-        return result;
-      } catch (SQLException | RuntimeException failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+    try (var connection = db.open(); var tx = new WriteTxn(connection)) {
+      var result = localizeTable(connection, table, translations);
+      tx.commit();
+      return result;
     } catch (SQLException failure) {
       throw new IllegalStateException("Localization transaction failed for table " + table, failure);
     }
@@ -244,19 +238,16 @@ public final class LocalizeImporter {
         log.warn("跳过 character_status_def 本地化：缺少 status_key 或 cn_name 列");
         return 0;
       }
-      connection.setAutoCommit(false);
-      try {
-        int number = updateStatusDefsDirect(connection);
+      int number;
+      try (var tx = new WriteTxn(connection)) {
+        number = updateStatusDefsDirect(connection);
         number += this.localizeStatusDefsSnake(connection, translations);
-        connection.commit();
-        if (number > 0) {
-          log.info("  character_status_def.cn_name : {} \u884c", number);
-        }
-        return number;
-      } catch (SQLException | RuntimeException failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
+        tx.commit();
       }
+      if (number > 0) {
+        log.info("  character_status_def.cn_name : {} \u884c", number);
+      }
+      return number;
     } catch (SQLException failure) {
       throw new IllegalStateException(
           "Localization transaction failed for table character_status_def", failure);
