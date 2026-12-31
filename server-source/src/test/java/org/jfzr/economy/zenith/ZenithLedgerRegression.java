@@ -83,17 +83,11 @@ public final class ZenithLedgerRegression {
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
       int cashStorageChecks = cashShopAndStorageLedger();
       int nonSoloChecks = nonSoloFourModulesAndLedgerGaps();
-      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloChecks,
-
       int nonSoloGuildChecks = nonSoloGuildCreationLedger();
-      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloGuildChecks,
-
       int liveTradeChecks = liveTradeZenithLedger();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
           fx.checks() + metadataChecks + exchangeChecks + hardeningChecks
-              + cashStorageChecks + liveTradeChecks,
+              + cashStorageChecks + nonSoloChecks + nonSoloGuildChecks + liveTradeChecks,
           fx.value(JOURNAL));
     }
   }
@@ -2340,6 +2334,7 @@ public final class ZenithLedgerRegression {
       }
     }
     return checks;
+  }
 
   private static void verifyCashCreditCapAndShortWindowIdempotency(int[] checks) throws Exception {
     Path dir = Files.createTempDirectory("zenith-cash-credit-cap-");
@@ -2491,6 +2486,7 @@ public final class ZenithLedgerRegression {
             "超过 3 秒窗口后 0xE036 可再次正常购买");
       }
     }
+  }
 
   private static int nonSoloGuildCreationLedger() throws Exception {
     int[] checks = {0};
@@ -2588,6 +2584,7 @@ public final class ZenithLedgerRegression {
       }
     }
     return checks[0];
+  }
 
   private static int liveTradeZenithLedger() throws Exception {
     int total = 0;

@@ -82,6 +82,13 @@ public final class EnhanceService {
   public record Outcome(
       int nextLevel, int blessing, int legacyBlessing, boolean downgraded, boolean protectedApplied) {}
 
+  public record EnhanceTarget(
+      long item, int enhancement, int itemLevel, String grade, long gold, String wornSlot, String equipPart) {}
+
+  public static int reportedBlessing(Outcome outcome, boolean hasJournal) {
+    return hasJournal ? outcome.blessing() : outcome.legacyBlessing();
+  }
+
   public record RollResult(boolean improved, int chanceBps) {}
 
   private static EnhancementPrd.Profile[] buildHighTierProfiles() {
@@ -454,9 +461,9 @@ public final class EnhanceService {
         readMaterial(connection, id, materialTab, stoneSlot, stoneId, target);
     int misses = misses(connection, target.item(), id);
     int fee = soloEnabled
-        ? SoloEconomy.enhanceFee(target.level(), target.enhancement())
+        ? SoloEconomy.enhanceFee(target.itemLevel(), target.enhancement())
         : vanillaEnhanceFee(
-            target.level(), target.grade(), target.enhancement(), equipPartCode(target.equipPart()));
+            target.itemLevel(), target.grade(), target.enhancement(), equipPartCode(target.equipPart()));
     if (target.gold() < fee) {
       throw new IllegalArgumentException("Insufficient gold");
     }
@@ -483,10 +490,6 @@ public final class EnhanceService {
     saveBlessing(connection, id, target.item(), outcome.legacyBlessing());
     if (journal != null) {
       journal.apply(outcome.nextLevel(), outcome.blessing(), fee, target.gold() - fee);
-    }
-    EnhancementPrd.Forecast forecast = null;
-    if (soloEnabled && journal != null && !improved && outcome.nextLevel() < SoloEconomy.MAX_ENHANCE_LEVEL) {
-      forecast = soloPrdProfile(outcome.nextLevel()).forecast(outcome.blessing());
     }
     EnhancementPrd.Forecast forecast =
         resolveSoloForecast(

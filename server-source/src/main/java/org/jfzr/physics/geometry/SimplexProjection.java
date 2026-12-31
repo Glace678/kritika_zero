@@ -191,10 +191,11 @@ final class SimplexProjection {
             return Double.NEGATIVE_INFINITY;
         }
         if (scale < SAFE_SCALE_MIN || scale > SAFE_SCALE_MAX) {
-            anchor = scaleDown(anchor, scale);
-            second = scaleDown(second, scale);
-            third = scaleDown(third, scale);
-            fourth = scaleDown(fourth, scale);
+            int shift = -Math.getExponent(scale);
+            anchor = new Vec3(Math.scalb(anchor.x(), shift), Math.scalb(anchor.y(), shift), Math.scalb(anchor.z(), shift));
+            second = new Vec3(Math.scalb(second.x(), shift), Math.scalb(second.y(), shift), Math.scalb(second.z(), shift));
+            third = new Vec3(Math.scalb(third.x(), shift), Math.scalb(third.y(), shift), Math.scalb(third.z(), shift));
+            fourth = new Vec3(Math.scalb(fourth.x(), shift), Math.scalb(fourth.y(), shift), Math.scalb(fourth.z(), shift));
         }
         Vec3 edgeOne = second.minus(anchor);
         Vec3 edgeTwo = third.minus(anchor);

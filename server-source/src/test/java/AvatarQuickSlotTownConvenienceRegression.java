@@ -732,6 +732,8 @@ public final class AvatarQuickSlotTownConvenienceRegression {
     } finally {
       P12WaveRouter.shutdownBatchEngine(missingDb);
       missingDb.close();
+    }
+  }
 
   private static Path resolveResourceRoot() {
     for (Path candidate :

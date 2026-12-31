@@ -693,6 +693,7 @@ final class BankItemTransfers {
             characterId, toSlot, resolvedItemRowId, src.itemId(), toTab, count,
             src.enhanceLevel(), grade, src.durability(), src.optionChoice()),
         1);
+    return 0L;
   }
 
   record Address(long owner, int category, int page, int slot) {

@@ -159,7 +159,7 @@ public final class BossAvatarEncounterService {
           session.sessionId(), session.encounterId(), session.avatarPlayerId(),
           session.challengerCount(), session.maxHp(), 0.0, 0.0, false, false, Map.of(),
           finalPhase, PhaseMechanic.TERMINATED);
-      return new AuthoritativeSession(
+      return new TrackedSession(
           closed, startedAtMs, expiresAtMs, version + 1L, endedMs,
           firstCastNowMs, lastCastNowMs, reason);
     }
@@ -413,6 +413,32 @@ public final class BossAvatarEncounterService {
         null, sessionId, sceneId, encounterId, avatarPlayerId, challengerCount, baseBossHp, cycleKey);
   }
 
+  public AvatarSession startAuthorizedEncounter(
+      Database db, String sessionId, String sceneId, String encounterId, long avatarPlayerId,
+      int challengerCount, double baseBossHp, String cycleKey) {
+    if (sceneId == null || sceneId.isBlank() || cycleKey == null || cycleKey.isBlank()) {
+      throw new IllegalArgumentException("Scene id and cycle key must not be blank");
+    }
+    AvatarSession session =
+        createInitialSession(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
+    if (!isAllowedScene(sceneId)) {
+      throw new IllegalStateException("Scene is not allowed for boss avatar encounter: " + sceneId);
+    }
+    synchronized (playerLock(avatarPlayerId)) {
+      String cKey = chargeKey(avatarPlayerId, sceneId);
+      double charge = avatarCharges.getOrDefault(cKey, 0.0);
+      if (charge < MAX_CHARGE) {
+        throw new IllegalStateException("Insufficient boss avatar charge: " + charge);
+      }
+      if (activeSessions.containsKey(sessionId)) {
+        throw new IllegalStateException("Boss avatar session already active: " + sessionId);
+      }
+      consumeQuota(db, avatarPlayerId, encounterId, cycleKey);
+      avatarCharges.remove(cKey);
+      activeSessions.put(sessionId, session);
+      registerAuthoritativeSession(session);
+      return session;
+    }
   }
 
   private AvatarSession createInitialSession(
@@ -626,21 +652,23 @@ public final class BossAvatarEncounterService {
     if (session == null || targetMechanic == null) {
       throw new IllegalArgumentException("Session and target mechanic are required");
     }
-    synchronized (playerLock(session.avatarPlayerId())) {
-      AuthoritativeSession auth = requireActiveAuthoritative(session, clockMs.getAsLong(), false);
-      AvatarSession current = auth.session();
-      if (!isMechanicAllowed(current.phase(), targetMechanic)) {
-        throw new IllegalStateException(
-            "Mechanic " + targetMechanic + " is invalid in phase " + current.phase());
+    if (sessionsById.containsKey(session.sessionId())) {
+      synchronized (stripeLock(session.avatarPlayerId())) {
+        TrackedSession auth = requireActiveAuthoritative(session, clockMs.getAsLong(), false);
+        AvatarSession current = auth.session();
+        if (!isMechanicAllowed(current.phase(), targetMechanic)) {
+          throw new IllegalStateException(
+              "Mechanic " + targetMechanic + " is invalid in phase " + current.phase());
+        }
+        AvatarSession next = new AvatarSession(
+            current.sessionId(), current.encounterId(), current.avatarPlayerId(),
+            current.challengerCount(), current.maxHp(), current.currentHp(),
+            current.superArmor(), current.enraged(), true, current.skillReadyAtMs(),
+            current.phase(), targetMechanic);
+        sessionsById.put(
+            next.sessionId(), auth.withSession(next, auth.firstCastNowMs(), auth.lastCastNowMs()));
+        return next;
       }
-      AvatarSession next = new AvatarSession(
-          current.sessionId(), current.encounterId(), current.avatarPlayerId(),
-          current.challengerCount(), current.maxHp(), current.currentHp(),
-          current.superArmor(), current.enraged(), true, current.skillReadyAtMs(),
-          current.phase(), targetMechanic);
-      sessionsById.put(
-          next.sessionId(), auth.withSession(next, auth.firstCastNowMs(), auth.lastCastNowMs()));
-      return next;
     }
     if (!isMechanicAllowed(session.phase(), targetMechanic)) {
       throw new IllegalStateException(
@@ -680,7 +708,7 @@ public final class BossAvatarEncounterService {
         finalPhase, PhaseMechanic.TERMINATED);
   }
 
-long playerId, String reason) {
+  public Optional<AvatarSession> revokeActiveAvatar(long playerId, String reason) {
     if (playerId <= 0L) {
       return Optional.empty();
     }
@@ -772,7 +800,7 @@ long playerId, String reason) {
       String sid = session == null || session.sessionId() == null ? "" : session.sessionId();
       return new EncounterReward(false, false, sid, playerId, 0, 0);
     }
-    AuthoritativeSession auth = sessionsById.get(session.sessionId());
+    TrackedSession auth = sessionsById.get(session.sessionId());
     if (auth != null
         && (auth.session().active() || auth.session().phase() != BossPhase.DEFEATED)) {
       return new EncounterReward(false, false, session.sessionId(), playerId, 0, 0);
@@ -806,15 +834,15 @@ long playerId, String reason) {
     long playerId = initial.avatarPlayerId();
     long now = clockMs.getAsLong();
     long expiresAt = Math.addExact(now, maxTransformDurationMs);
-    AuthoritativeSession record =
-        new AuthoritativeSession(initial, now, expiresAt, 1L, 0L, -1L, -1L, null);
+    TrackedSession record =
+        new TrackedSession(initial, now, expiresAt, 1L, 0L, -1L, -1L, null);
     synchronized (playerLock(playerId)) {
       if (sessionsById.putIfAbsent(initial.sessionId(), record) != null) {
         throw new IllegalArgumentException("Duplicate boss avatar sessionId: " + initial.sessionId());
       }
       String prevId = activeSessionByPlayer.put(playerId, initial.sessionId());
       if (prevId != null && !prevId.equals(initial.sessionId())) {
-        AuthoritativeSession prev = sessionsById.get(prevId);
+        TrackedSession prev = sessionsById.get(prevId);
         if (prev != null && prev.session().active()) {
           sessionsById.put(prevId, prev.terminated(BossPhase.ABANDONED, now, "SUPERSEDED"));
         }
@@ -824,9 +852,9 @@ long playerId, String reason) {
     return initial;
   }
 
-  private AuthoritativeSession requireActiveAuthoritative(
+  private TrackedSession requireActiveAuthoritative(
       AvatarSession incoming, long actionNowMs, boolean checkCastClock) {
-    AuthoritativeSession auth = sessionsById.get(incoming.sessionId());
+    TrackedSession auth = sessionsById.get(incoming.sessionId());
     if (auth == null) {
       throw new IllegalStateException("Unknown boss avatar session: " + incoming.sessionId());
     }
@@ -857,7 +885,7 @@ long playerId, String reason) {
   }
 
   private boolean isExpired(
-      AuthoritativeSession auth, long clockNow, long actionNowMs, boolean checkCastClock) {
+      TrackedSession auth, long clockNow, long actionNowMs, boolean checkCastClock) {
     if (clockNow >= auth.expiresAtMs()) {
       return true;
     }
@@ -871,7 +899,7 @@ long playerId, String reason) {
         && actionNowMs - auth.firstCastNowMs() >= maxTransformDurationMs;
   }
 
-  private void expireSessionLocked(AuthoritativeSession auth, long endedMs) {
+  private void expireSessionLocked(TrackedSession auth, long endedMs) {
     String sessionId = auth.session().sessionId();
     sessionsById.put(sessionId, auth.terminated(BossPhase.ABANDONED, endedMs, "TTL_EXPIRED"));
     activeSessionByPlayer.remove(auth.session().avatarPlayerId(), sessionId);
@@ -881,19 +909,19 @@ long playerId, String reason) {
     if (sessionsById.size() <= MAX_TRACKED_SESSIONS) {
       return;
     }
-    List<AuthoritativeSession> terminated = sessionsById.values().stream()
+    List<TrackedSession> terminated = sessionsById.values().stream()
         .filter(s -> !s.session().active())
-        .sorted(Comparator.comparingLong(AuthoritativeSession::endedAtMs))
+        .sorted(Comparator.comparingLong(TrackedSession::endedAtMs))
         .toList();
     int toRemove = sessionsById.size() - MAX_TRACKED_SESSIONS;
     for (int i = 0; i < Math.min(toRemove, terminated.size()); i++) {
-      AuthoritativeSession candidate = terminated.get(i);
+      TrackedSession candidate = terminated.get(i);
       sessionsById.remove(candidate.session().sessionId(), candidate);
     }
   }
 
-  private Object playerLock(long playerId) {
-    return playerLocks[Math.floorMod(Long.hashCode(playerId), PLAYER_LOCK_STRIPES)];
+  private Object stripeLock(long playerId) {
+    return stripeLocks[Math.floorMod(Long.hashCode(playerId), PLAYER_LOCK_STRIPES)];
   }
 
   private static Object[] initPlayerLocks() {

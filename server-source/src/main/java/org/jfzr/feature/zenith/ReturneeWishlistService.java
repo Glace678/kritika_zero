@@ -63,6 +63,9 @@ public final class ReturneeWishlistService {
     public boolean matchesCharacter(int classType, int level) {
       boolean classOk = allowedClasses.isEmpty() || allowedClasses.contains(classType);
       return classOk && level >= minLevel && level <= maxLevel;
+    }
+  }
+
   public record ReturneeAccountWindow(
       long accountId, int gradeId, long lastOfflineAtMs, long activatedAtMs, long expiresAtMs) {
     public boolean isActiveAt(long nowMs) {

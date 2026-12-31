@@ -661,20 +661,6 @@ final class CashShopStore {
         return (int) after;
       }
     }
-    if (cashAfter < 0L || cashAfter > Integer.MAX_VALUE) {
-      throw new BusinessRejectionException("Refund balance exceeds Integer.MAX_VALUE");
-    }
-    org.jfzr.economy.zenith.CashPointJournal.credit(
-        connection,
-        0x5706,
-        "cashshop-refund:" + storageId,
-        accountId,
-        "cash_shop_refund",
-        refundAmount,
-        0L,
-        cashAfter,
-        0L);
-    return (int) cashAfter;
   }
 
   private static void decrementSoldCount(Connection connection, String productId)

@@ -192,7 +192,7 @@ final class StatusItemProjection {
     }
     for (var bonus : collectItemP12Bonuses(item, p12).entrySet()) {
       String key = bonus.getKey();
-      if (usable(key, bonus.getValue(), fields, types)) {
+      if (usable(characterId, item, "P12", key, bonus.getValue(), fields, types)) {
         stats.merge(key, bonus.getValue().doubleValue(), Double::sum);
       }
     }

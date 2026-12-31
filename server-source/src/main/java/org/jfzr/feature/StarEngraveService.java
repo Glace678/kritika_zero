@@ -258,6 +258,17 @@ public final class StarEngraveService {
     return new LevelUpOutcome(0, goldDeducted, syncedSlots);
   }
 
+  private static void resetPiecesInTx(Connection conn, int characterId, long itemRowId)
+      throws SQLException {
+    String sql =
+        "DELETE FROM p12_item_star_engrave_pieces WHERE character_id = ? AND item_row_id = ?";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setLong(2, itemRowId);
+      statement.executeUpdate();
+    }
+  }
+
   private static StarEngraveRuleCatalog.RuleSet requireRuleSet() {
     Optional<StarEngraveRuleCatalog.RuleSet> catalogOpt = StarEngraveRuleCatalog.current();
     if (catalogOpt.isEmpty()) {

@@ -608,7 +608,6 @@ public final class Phase9PetExpeditionRegression {
               db,
               "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
                   + " WHERE character_id=1 AND item_id='Reward_A1'");
-      ExploreReply d1 = decodeExploreReply(send(game, 0xCCEF, 1, 0, 0));
       check(d1.status == 0, "area 1 dispatch succeeds at charm 0");
       clock.sec += 7201L;
       ExploreReply c1 = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 1)));
@@ -630,7 +629,7 @@ public final class Phase9PetExpeditionRegression {
                       + " WHERE character_id=1 AND item_id='Reward_A1'")
               == a1InvBefore + 2,
           "Reward_A1 x2 persisted in character_inventory");
-      check(game.count("Reward_A1") == 0L, "Reward_A1 not double-written to p9_goods");
+      check(stockGame.count("Reward_A1") == 0L, "Reward_A1 not double-written to p9_goods");
 
       // Area 2 (NeedCharm=50) rejects below charm 50 and accepts at charm 50.
       rejectsDispatch(db, stockGame, 0xCCEF, "area 2 rejected with charm below 50", 2, 0, 0);
@@ -694,7 +693,7 @@ public final class Phase9PetExpeditionRegression {
       check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
       check(stockGame.count("Reward_A2") == 1L, "Reward_A2 x1 persisted in p9_goods");
 
-      check(game.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
+      check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
       check(
           scalar(
                   db,
@@ -702,7 +701,7 @@ public final class Phase9PetExpeditionRegression {
                       + " WHERE character_id=1 AND item_id='Reward_A2'")
               == 1L,
           "Reward_A2 x1 persisted in character_inventory");
-      check(game.count("Reward_A2") == 0L, "Reward_A2 not double-written to p9_goods");
+      check(stockGame.count("Reward_A2") == 0L, "Reward_A2 not double-written to p9_goods");
     } finally {
       System.clearProperty(StockPetExpeditions.CLOCK);
     }
@@ -762,6 +761,7 @@ public final class Phase9PetExpeditionRegression {
         "area 1 prefers lowest qualifying charm pet Pet_A over Pet_B");
     clock.sec += 7201L;
     send(stockGame, 0x54C1, 1, Map.of(0, 1));
+  }
 
   private static void seedFullSchema(Database db, int roleSlotCap) throws Exception {
     db.applySchema();

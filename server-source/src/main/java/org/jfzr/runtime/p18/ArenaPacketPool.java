@@ -6,6 +6,7 @@ package org.jfzr.runtime.p18;
 
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
@@ -126,6 +127,46 @@ public final class ArenaPacketPool {
     completeRelease(idx, ownedSlots[idx]);
   }
 
+  public int[][] bufferOf(long token) {
+    if (token < 0L) {
+      throw new IllegalArgumentException("invalid arena lease token");
+    }
+    int idx = slotIndexOf(token);
+    if (idx < 0 || idx >= ownedSlots.length) {
+      throw new IllegalArgumentException("invalid arena lease token");
+    }
+    long expectedState = (generationOf(token) << 1) | 1L;
+    if (slotStates[idx].get() != expectedState) {
+      throw new IllegalStateException("arena lease token expired or released");
+    }
+    return ownedSlots[idx];
+  }
+
+  public boolean releaseToken(long token) {
+    if (token < 0L) {
+      recordRejectedDoubleRelease();
+      return false;
+    }
+    int idx = slotIndexOf(token);
+    if (idx < 0 || idx >= ownedSlots.length) {
+      recordRejectedDoubleRelease();
+      return false;
+    }
+    long generation = generationOf(token);
+    long expectedState = (generation << 1) | 1L;
+    if (!slotStates[idx].compareAndSet(expectedState, nextFreeState(generation))) {
+      recordRejectedDoubleRelease();
+      return false;
+    }
+    completeRelease(idx, ownedSlots[idx]);
+    return true;
+  }
+
+  public int[][] tryBorrow() {
+    long token = tryBorrowToken();
+    return token < 0L ? null : ownedSlots[slotIndexOf(token)];
+  }
+
   public Lease tryBorrowLease() {
     int idx = pollSlotIndex();
     if (idx < 0) return null;
@@ -217,13 +258,13 @@ public final class ArenaPacketPool {
     }
     long now = nanoClock.getAsLong();
     int expired = 0;
-    for (int i = 0; i < slotState.length; i++) {
-      long state = slotState[i].get();
+    for (int i = 0; i < slotStates.length; i++) {
+      long state = slotStates[i].get();
       if ((state & 1L) == 0L) {
         continue;
       }
       long start = leaseStartNanos[i];
-      if (slotState[i].get() != state || now - start <= timeoutNanos) {
+      if (slotStates[i].get() != state || now - start <= timeoutNanos) {
         continue;
       }
       expired++;

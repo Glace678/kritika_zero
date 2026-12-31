@@ -84,6 +84,10 @@ public final class Epa {
         return hull.refine(support, tolerance);
     }
 
+    private static Result noInteriorSeed() {
+        return new Result(State.NO_INTERIOR_SEED, 0, Double.POSITIVE_INFINITY, Vec3.ZERO, 0, 0, 0, 0);
+    }
+
     private static List<Vec3> seed(Gjk.Support support, List<Vec3> gjkSimplex) {
         List<Vec3> vertices = new ArrayList<>(gjkSimplex);
         List<Vec3> found = tetraWithNewTip(vertices);
@@ -455,19 +459,19 @@ public final class Epa {
         }
         vertices.add(from);
         return true;
+    }
 
-        private static double maxComponentAbs(Vec3 v) {
-            return Math.max(Math.abs(v.x()), Math.max(Math.abs(v.y()), Math.abs(v.z())));
-        }
-        private static Vec3 scaleVector(Vec3 v, int shift) {
-            return new Vec3(Math.scalb(v.x(), shift), Math.scalb(v.y(), shift), Math.scalb(v.z(), shift));
-        }
-        private static Vec3 normalizeScaled(Vec3 v) {
-            double m = maxComponentAbs(v);
-            if (!(m > 0)) return null;
-            Vec3 s = scaleVector(v, -Math.getExponent(m));
-            double len = s.norm();
-            return (len > 0 && Double.isFinite(len)) ? s.times(1.0 / len) : null;
-        }
+    private static double maxComponentAbs(Vec3 v) {
+        return Math.max(Math.abs(v.x()), Math.max(Math.abs(v.y()), Math.abs(v.z())));
+    }
+    private static Vec3 scaleVector(Vec3 v, int shift) {
+        return new Vec3(Math.scalb(v.x(), shift), Math.scalb(v.y(), shift), Math.scalb(v.z(), shift));
+    }
+    private static Vec3 normalizeScaled(Vec3 v) {
+        double m = maxComponentAbs(v);
+        if (!(m > 0)) return null;
+        Vec3 s = scaleVector(v, -Math.getExponent(m));
+        double len = s.norm();
+        return (len > 0 && Double.isFinite(len)) ? s.times(1.0 / len) : null;
     }
 }

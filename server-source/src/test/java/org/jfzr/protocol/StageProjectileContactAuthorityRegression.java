@@ -154,7 +154,7 @@ public final class StageProjectileContactAuthorityRegression {
     String prev = System.getProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
     try {
       StageCombatState room = createRoom(root, engine);
-      Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+      Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
       int npcSerial = 6001;
       registerMonster(room, session, npcSerial, new float[] {200.0f, 0.0f, 0.0f});
       long now = System.nanoTime();
@@ -265,11 +265,12 @@ public final class StageProjectileContactAuthorityRegression {
         System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, prev);
       }
     }
+  }
 
   private static void testSectorGenerationResetsContactLedger(Path root, DamageFormulaEngine engine)
       throws Exception {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+    Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
     registerMonster(room, session, 6001, new float[] {200.0f, 0.0f, 0.0f});
     room.monsterHp(6001, 10_000.0);
     long t0 = System.nanoTime();

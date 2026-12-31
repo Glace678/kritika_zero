@@ -78,7 +78,7 @@ final class RuneEnhancement {
     int misses = useJournal
         ? readPriorMisses(conn, owner, target.item(), curEnh, legacyMisses)
         : legacyMisses;
-    Roll roll = rollOutcome(conn, soloEnabled, useJournal, curEnh, misses, selection.bonusBps(), rng);
+    var roll = EnhanceService.rollEnhanceOutcome(conn, soloEnabled, useJournal, curEnh, misses, selection.bonusBps(), rng);
     var outcome = EnhanceService.settleOutcome(
         soloEnabled, curEnh, misses, roll.improved(), selection.hasProtection());
     // Protection scrolls are only consumed when a vanilla >= +10 failure actually triggers anti-downgrade.
@@ -112,7 +112,6 @@ final class RuneEnhancement {
   }
 
   private record Stone(long id, int count, int tab) {}
-    EnhanceService.assertNoActiveTradeEscrow(conn, owner);
   private record Roll(boolean improved, int chanceBps) {}
   private record ResolvedRune(ConsumedRune consumed, int bonusBps, boolean protection) {}
 

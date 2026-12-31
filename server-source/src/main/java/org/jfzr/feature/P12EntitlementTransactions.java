@@ -2629,7 +2629,8 @@ final class P12EntitlementTransactions {
         characterId,
         P12EconomyService.OP_CASHSHOP_USE_COUPON,
         debitOffer,
-        balanceAfter);
+        balanceAfter,
+        null);
     markCouponUsedInTx(connection, characterId, couponId, effectiveOid, now);
     String rewardItemId =
         product.itemId() != null && !product.itemId().isBlank()
@@ -2719,7 +2720,8 @@ final class P12EntitlementTransactions {
         characterId,
         P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         offer.base(),
-        cashAfter);
+        cashAfter,
+        null);
     logCashPurchaseInTx(
         connection,
         buyer.accountId(),

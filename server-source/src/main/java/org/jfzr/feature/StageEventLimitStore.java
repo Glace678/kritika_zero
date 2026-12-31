@@ -360,6 +360,8 @@ public final class StageEventLimitStore {
           Integer.toHexString(packet.opcode()),
           rejected.getMessage());
       return null;
+    }
+  }
 
   private static OnlineClearSnapshot captureOnlineClearSnapshot(Session clientSession) {
     if (clientSession == null || clientSession.channel() == null) {
@@ -537,7 +539,8 @@ public final class StageEventLimitStore {
 
   private static boolean applyCharacterGoldDelta(
       Connection conn, int characterId, long goldDelta) throws SQLException {
-    if (goldDelta <= 0L || !tableExists(conn, "game_character") || !hasTableColumn(conn, "game_character", "gold")) return false;
+    if (goldDelta <= 0L || !tableExists(conn, "game_character") || !hasTableColumn(conn, "game_character", "gold")) {
+      return false;
     }
     return updateCharacterColumn(
             conn, "UPDATE game_character SET gold = gold + ? WHERE id = ? AND gold + ? <= 2147483647", goldDelta, characterId)

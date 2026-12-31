@@ -1304,6 +1304,8 @@ public final class AdminControlPlaneRegression {
               + active.size());
     } finally {
       base = savedBase;
+    }
+  }
 
   private static String runChildProcess(String flag, List<String> extraJvmArgs) throws Exception {
     String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();

@@ -4521,11 +4521,6 @@ public final class P12CombatReportRegression {
           org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(room, System.nanoTime()) == null,
           "切换扇区后不应残留旧扇区连击脏状态");
     } finally {
-      if (prevAllowLegacy == null) {
-        System.clearProperty("jfzr.combat.allowLegacy22bProjectileHit");
-      } else {
-        System.setProperty("jfzr.combat.allowLegacy22bProjectileHit", prevAllowLegacy);
-      }
       deleteTree(formulaRoot);
     }
   }

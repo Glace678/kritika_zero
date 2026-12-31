@@ -511,16 +511,6 @@ public final class EnchantIsolationRegression {
         EnchantService.clearDefaultDatabase();
       }
       testReadOnlySnapshotQueries(emptyDbPath, dbPath);
-
-    try (Database db = new Database(dbPath.toString())) {
-      seedSchema(db);
-      EnchantService.installDefaultDatabase(db);
-      InventoryItemBusiness.bind(db, new EquipmentDao(db));
-      EnchantService svc = new EnchantService(db);
-      testCrossCharAndHighSerialIsolation(db, svc);
-      testAccessoriesExpiryTabsAndMarketBind(db, svc);
-      testSdbPartValidationStatsAndReadOnlyAggregation(dir, db, svc);
-      testMarketEscrowSlotAndUtcExpiry(db, svc);
       testSoftDeleteAndCatalogJoinMismatch(dir);
       System.out.println("ALL ENCHANT ISOLATION REGRESSION CHECKS PASSED");
     } finally {

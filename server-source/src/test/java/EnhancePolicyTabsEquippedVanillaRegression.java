@@ -508,6 +508,8 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
           "minimal schema without p12_trade_escrow must allow bare and rune enhancement");
     }
     System.out.println("PASS [7/7]: minimal schema without p12_trade_escrow table remains compatible");
+  }
+
   private static void testIllegalEnhanceEmits18AEWithoutMutation(Path tempDir) throws Exception {
     Path dbPath = tempDir.resolve("illegal-reject-18ae.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {

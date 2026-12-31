@@ -343,6 +343,9 @@ public final class CharacterAppearanceRegression {
           "5 valid permanent/unexpired items charged 5 * 7 = 35");
       for (long id : new long[] {610L, 611L, 612L, 613L, 614L}) {
         require(AvatarDyes.palette(db, id).equals(Map.of(0, 1)), "valid item " + id + " persisted in p3_dye");
+      }
+    }
+  }
 
   private static void verifyNullMetadataDyeSafety(Database db) throws Exception {
     sql(db,

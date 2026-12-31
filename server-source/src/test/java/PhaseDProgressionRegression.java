@@ -1579,45 +1579,6 @@ public final class PhaseDProgressionRegression {
           + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, EquipInfo_MaxDurability REAL, "
           + "EquipInfo_Identified TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
           + "EquipInfo_SpecificIdentifyTableId TEXT, UsableInfo_UseEffect TEXT, "
-
-  private static void testSoftDeletedCharacterProgressionBlocked(Path tempDir) throws Exception {
-    Path dbPath = tempDir.resolve("soft-delete-progression.db");
-    Path res = writeReforgeFixtureResources(tempDir.resolve("soft-delete-res"));
-    Path dbDir = res.resolve("Common/Database");
-    Files.writeString(dbDir.resolve("GeneralInfo_CN.xml"),
-        "<root><item><MaxCraftAndBuyCount value=\"10\"/>"
-            + "<RepairFeeRateOfEquipmentPrice value=\"0.1\"/>"
-            + "<WeaponDurabilityDecreasePerHit value=\"0.1\"/>"
-            + "<ArmorDurabilityDecreasePerHit value=\"0.1\"/>"
-            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
-    Files.writeString(dbDir.resolve("ShopInfoList.xml"),
-        "<root><list><item value=\"/Database/ShopSoftDelete.xml\"/></list></root>");
-    Files.writeString(dbDir.resolve("ShopSoftDelete.xml"),
-        "<root><list><item><Id type=\"wstring\" value=\"SHOP_SD\"/><CraftItems type=\"array\">"
-            + "<item><key type=\"int\" value=\"1\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
-            + "<OutputItemId value=\"Event_Bind_EnhanceStone\"/><OutputItemStackCount value=\"1\"/>"
-            + "<RequiredGold value=\"500\"/><RequiredLevelRange value=\"(0, 100)\"/>"
-            + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
-            + "<RequiredItems type=\"associative_array\"><item><key value=\"Material_Ore\"/><value value=\"1\"/></item></RequiredItems>"
-            + "</value></item></CraftItems></item></list></root>");
-    Files.writeString(dbDir.resolve("Item/IdentifyUnsealCostInfo.xml"),
-        "<root><item><IdentifyCost type=\"array\"><item><CostType value=\"IDENTIFY\"/>"
-            + "<Grade value=\"RARE\"/><LevelRange value=\"(1, 100)\"/><Gold value=\"100\"/>"
-            + "<Materials type=\"associative_array\"><item><key value=\"Material_Ore\"/><value value=\"1\"/></item></Materials>"
-            + "</item></IdentifyCost></item></root>");
-    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
-      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, gold INT, delete_at TEXT)");
-      exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
-      exec(db, "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
-      exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
-      exec(db, "CREATE TABLE FixedNpcInfo(Id TEXT, Shop_table TEXT, Shop_row_id INT)");
-      exec(db, "CREATE TABLE ShopInfo(row_id INT, Id TEXT, IsCanonical INT)");
-      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
-          + "MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL, "
-          + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, UsableInfo_UseEffect TEXT, "
-          + "EquipInfo_InitialEnhanceLevel TEXT, EnhanceInfo_InitialEnhanceLevel TEXT, "
-          + "EnhanceInfo_Enable TEXT, EquipInfo_Identified TEXT, EquipInfo_Status_key TEXT, "
-          + "EquipInfo_Status_value TEXT, EquipInfo_SpecificIdentifyTableId TEXT, "
           + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT, "
           + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
       exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
@@ -1723,7 +1684,97 @@ public final class PhaseDProgressionRegression {
           && queryLong(db, "SELECT count(*) FROM economy_ledger_tx") == txBeforeRejects,
           "移位/穿戴拒绝后必须完整回滚，催化剂与装备词条不变");
       System.out.println("PASS reforge bag atomic tx, worn/moved target rejection, expired skip & consume-tab guards");
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
 
+  public static void main(String[] args) throws Exception {
+    Path tempDir = Files.createTempDirectory("phase-d-reg-");
+    if (runStorageCase(args, tempDir)) {
+      return;
+    }
+    Path dbPath = tempDir.resolve("test.db");
+    Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()));
+    try {
+      if (args.length == 1 && args[0].equals("--enchant-ordinary")) {
+        seedBaseSchema(db);
+        seedItemsAndInventory(db);
+        testEnchantAndCodec(db);
+        return;
+      }
+      org.jfzr.admin.SqliteBatchCloseRegression.check(tempDir);
+      EnchantWriteReceiptCases.check(tempDir, false);
+      EnchantWriteReceiptCases.check(tempDir, true);
+      verifyWaveStorage(tempDir, true);
+      verifyWaveStorage(tempDir, false);
+      seedBaseSchema(db);
+      seedItemsAndInventory(db);
+      org.jfzr.feature.ProgressionReaderRegression.emptyReads(db);
+      testEnchantAndCodec(db);
+      testEnhanceRunes(db);
+      testAlternatingEnhanceAndLedger(tempDir);
+      testCrafting(db, tempDir);
+      ProgressionGiftBoxesRegression.verify(db);
+      testQuestExtensions(db);
+      testTitleGroupSnapshot(db);
+      testRewardsAndBattlePass(db);
+      testReforgeCatalystJournal(tempDir);
+      testProgressionExpiryAndDisassembleHardening(tempDir);
+      testReforgeBagTxAndConsumeTabGuards(tempDir);
+      org.jfzr.feature.ProgressionReaderRegression.verifyImprintingExpiryGuards(tempDir);
+      org.jfzr.feature.ProgressionReaderRegression.walletFailureAndRetry(db);
+      System.out.println("ALL PHASE D1 REGRESSION CHECKS PASSED");
+    } finally {
+      db.close();
+      EnchantService.clearDefaultDatabase();
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void testSoftDeletedCharacterProgressionBlocked(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("soft-delete-progression.db");
+    Path res = writeReforgeFixtureResources(tempDir.resolve("soft-delete-res"));
+    Path dbDir = res.resolve("Common/Database");
+    Files.writeString(dbDir.resolve("GeneralInfo_CN.xml"),
+        "<root><item><MaxCraftAndBuyCount value=\"10\"/>"
+            + "<RepairFeeRateOfEquipmentPrice value=\"0.1\"/>"
+            + "<WeaponDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<ArmorDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
+    Files.writeString(dbDir.resolve("ShopInfoList.xml"),
+        "<root><list><item value=\"/Database/ShopSoftDelete.xml\"/></list></root>");
+    Files.writeString(dbDir.resolve("ShopSoftDelete.xml"),
+        "<root><list><item><Id type=\"wstring\" value=\"SHOP_SD\"/><CraftItems type=\"array\">"
+            + "<item><key type=\"int\" value=\"1\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
+            + "<OutputItemId value=\"Event_Bind_EnhanceStone\"/><OutputItemStackCount value=\"1\"/>"
+            + "<RequiredGold value=\"500\"/><RequiredLevelRange value=\"(0, 100)\"/>"
+            + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
+            + "<RequiredItems type=\"associative_array\"><item><key value=\"Material_Ore\"/><value value=\"1\"/></item></RequiredItems>"
+            + "</value></item></CraftItems></item></list></root>");
+    Files.writeString(dbDir.resolve("Item/IdentifyUnsealCostInfo.xml"),
+        "<root><item><IdentifyCost type=\"array\"><item><CostType value=\"IDENTIFY\"/>"
+            + "<Grade value=\"RARE\"/><LevelRange value=\"(1, 100)\"/><Gold value=\"100\"/>"
+            + "<Materials type=\"associative_array\"><item><key value=\"Material_Ore\"/><value value=\"1\"/></item></Materials>"
+            + "</item></IdentifyCost></item></root>");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, gold INT, delete_at TEXT)");
+      exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
+      exec(db, "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+      exec(db, "CREATE TABLE FixedNpcInfo(Id TEXT, Shop_table TEXT, Shop_row_id INT)");
+      exec(db, "CREATE TABLE ShopInfo(row_id INT, Id TEXT, IsCanonical INT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+          + "MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL, "
+          + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, UsableInfo_UseEffect TEXT, "
+          + "EquipInfo_InitialEnhanceLevel TEXT, EnhanceInfo_InitialEnhanceLevel TEXT, "
+          + "EnhanceInfo_Enable TEXT, EquipInfo_Identified TEXT, EquipInfo_Status_key TEXT, "
+          + "EquipInfo_Status_value TEXT, EquipInfo_SpecificIdentifyTableId TEXT, "
+          + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT, "
+          + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+          + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
+          + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
           + "enhance_level INT DEFAULT 0, option_choice TEXT)");
       exec(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
       exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
@@ -1871,51 +1922,6 @@ public final class PhaseDProgressionRegression {
         channel.finishAndReleaseAll();
       }
     } finally {
-      Files.deleteIfExists(dbPath);
-    }
-  }
-
-  public static void main(String[] args) throws Exception {
-    Path tempDir = Files.createTempDirectory("phase-d-reg-");
-    if (runStorageCase(args, tempDir)) {
-      return;
-    }
-    Path dbPath = tempDir.resolve("test.db");
-    Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()));
-    try {
-      if (args.length == 1 && args[0].equals("--enchant-ordinary")) {
-        seedBaseSchema(db);
-        seedItemsAndInventory(db);
-        testEnchantAndCodec(db);
-        return;
-      }
-      org.jfzr.admin.SqliteBatchCloseRegression.check(tempDir);
-      EnchantWriteReceiptCases.check(tempDir, false);
-      EnchantWriteReceiptCases.check(tempDir, true);
-      verifyWaveStorage(tempDir, true);
-      verifyWaveStorage(tempDir, false);
-      seedBaseSchema(db);
-      seedItemsAndInventory(db);
-      org.jfzr.feature.ProgressionReaderRegression.emptyReads(db);
-      testEnchantAndCodec(db);
-      testEnhanceRunes(db);
-      testAlternatingEnhanceAndLedger(tempDir);
-      testCrafting(db, tempDir);
-      ProgressionGiftBoxesRegression.verify(db);
-      testQuestExtensions(db);
-      testTitleGroupSnapshot(db);
-      testRewardsAndBattlePass(db);
-      testReforgeCatalystJournal(tempDir);
-      testProgressionExpiryAndDisassembleHardening(tempDir);
-      testReforgeBagTxAndConsumeTabGuards(tempDir);
-
-      testSoftDeletedCharacterProgressionBlocked(tempDir);
-      org.jfzr.feature.ProgressionReaderRegression.verifyImprintingExpiryGuards(tempDir);
-      org.jfzr.feature.ProgressionReaderRegression.walletFailureAndRetry(db);
-      System.out.println("ALL PHASE D1 REGRESSION CHECKS PASSED");
-    } finally {
-      db.close();
-      EnchantService.clearDefaultDatabase();
       Files.deleteIfExists(dbPath);
     }
   }

@@ -115,7 +115,7 @@ final class Phase9WirePetGarden {
         }
       }
     }
-    return pets;
+    return pets.isEmpty() ? null : pets.getFirst();
   }
 
   private static PetCandidate selectPetForArea(
