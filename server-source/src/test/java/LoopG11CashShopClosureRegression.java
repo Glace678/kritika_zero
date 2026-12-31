@@ -1489,10 +1489,10 @@ public final class LoopG11CashShopClosureRegression {
               && dupApi.cashPointAfter() == 8575L,
           "direct API repeat claim returns rejected with 0 points credited");
       check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
-              + " WHERE source_account='system:p12_cashshop_rebate' AND sink_account='account:3'"
+              + " WHERE source_account='system:cash_shop_rebate' AND sink_account='account:3'"
               + " AND asset_type='CASH' AND reason_opcode=?",
               P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 2L,
-          "0x1BAD rebate claim wrote 2 double-entry journal rows from system:p12_cashshop_rebate");
+          "0x1BAD rebate claim wrote 2 double-entry journal rows from system:cash_shop_rebate");
       check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
               + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
           "rebate DB cash double-entry journal pairs strictly balanced");
@@ -2784,7 +2784,7 @@ public final class LoopG11CashShopClosureRegression {
               + " AND asset_type='CASH' AND reason_opcode=0xC30D") == 2L,
           "CashPointJournal recorded purchase debit pair for account:11");
       check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
-              + " WHERE source_account='system:cash_shop' AND sink_account='account:11'"
+              + " WHERE source_account='system:cash_shop_refund' AND sink_account='account:11'"
               + " AND asset_type='CASH' AND reason_opcode=?",
               P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE) == 2L,
           "CashPointJournal recorded refund credit pair for account:11");
@@ -2799,7 +2799,7 @@ public final class LoopG11CashShopClosureRegression {
       check(claim2.result() == 0 && queryLong(db, "SELECT cash_point FROM account WHERE id=12") == 4050L,
           "0x1BAD(action=1) claims 50 rebate points before cancel");
       check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
-              + " WHERE source_account='system:p12_cashshop_rebate' AND sink_account='account:12'"
+              + " WHERE source_account='system:cash_shop_rebate' AND sink_account='account:12'"
               + " AND asset_type='CASH' AND reason_opcode=?",
               P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 2L,
           "CashPointJournal recorded 0x1BAD rebate payout pair for account:12");

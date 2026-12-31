@@ -22,51 +22,13 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
-import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.economy.zenith.CashPointJournal;
 
 final class CashShopStore {
   private static final DateTimeFormatter LOG_TS_FORMAT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
   private static final Map<Database, Boolean> ORDER_BINDING_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
-  private static final String CREATE_CASH_TX =
-      "CREATE TABLE IF NOT EXISTS economy_cash_ledger_tx ("
-          + "tx_id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL,"
-          + " reason_opcode INTEGER NOT NULL CHECK(reason_opcode BETWEEN 1 AND 65535),"
-          + " request_key TEXT UNIQUE, UNIQUE(tx_id, timestamp_ms, reason_opcode)"
-          + ") STRICT";
-  private static final String CREATE_CASH_JOURNAL =
-      "CREATE TABLE IF NOT EXISTS economy_cash_double_entry_journal ("
-          + "tx_id INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL,"
-          + " source_account TEXT NOT NULL, sink_account TEXT NOT NULL,"
-          + " asset_type TEXT NOT NULL,"
-          + " delta_amount INTEGER NOT NULL CHECK(delta_amount BETWEEN -2147483647 AND 2147483647),"
-          + " reason_opcode INTEGER NOT NULL, balance_after INTEGER NOT NULL,"
-          + " pair_no INTEGER NOT NULL CHECK(pair_no > 0),"
-          + " side INTEGER NOT NULL CHECK(side IN (-1,1) AND side * delta_amount > 0),"
-          + " opposite INTEGER GENERATED ALWAYS AS (-delta_amount) STORED,"
-          + " PRIMARY KEY(tx_id,pair_no,side),"
-          + " CHECK(source_account <> sink_account),"
-          + " CHECK(asset_type IN ('CASH','BOUND_CASH')),"
-          + " CHECK((source_account GLOB 'account:[1-9]*' OR source_account GLOB 'system:?*')"
-          + "   AND (sink_account GLOB 'account:[1-9]*' OR sink_account GLOB 'system:?*')),"
-          + " CHECK(balance_after>=0 OR (side<0 AND source_account GLOB 'system:*')"
-          + "   OR (side>0 AND sink_account GLOB 'system:*')),"
-          + " FOREIGN KEY(tx_id,timestamp_ms,reason_opcode)"
-          + "   REFERENCES economy_cash_ledger_tx(tx_id,timestamp_ms,reason_opcode),"
-          + " UNIQUE(tx_id,pair_no,source_account,sink_account,asset_type,delta_amount),"
-          + " FOREIGN KEY(tx_id,pair_no,source_account,sink_account,asset_type,opposite)"
-          + "   REFERENCES economy_cash_double_entry_journal("
-          + "     tx_id,pair_no,source_account,sink_account,asset_type,delta_amount)"
-          + "   DEFERRABLE INITIALLY DEFERRED"
-          + ") STRICT, WITHOUT ROWID";
-  private static final String CREATE_CASH_SYSTEM_ACCOUNT =
-      "CREATE TABLE IF NOT EXISTS economy_cash_system_account ("
-          + "account TEXT NOT NULL,"
-          + " asset TEXT NOT NULL CHECK(asset IN ('CASH','BOUND_CASH')),"
-          + " balance INTEGER NOT NULL,"
-          + " PRIMARY KEY(account,asset)"
-          + ") STRICT, WITHOUT ROWID";
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one
   // lock.
   record PurchaseOwner(int cash, int roleClass, int bound, int level) {}
@@ -563,12 +525,12 @@ final class CashShopStore {
     }
     insertRefundLog(connection, resolvedAccount, characterId, row.productId(), split, after.cashAfter());
     if (split.cashAmount() > 0 || split.boundAmount() > 0) {
-      recordCashCreditJournalInTx(
+      CashPointJournal.credit(
           connection,
           P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
           null,
           resolvedAccount,
-          "cash_shop",
+          "cash_shop_refund",
           split.cashAmount(),
           split.boundAmount(),
           after.cashAfter(),
@@ -1311,214 +1273,6 @@ final class CashShopStore {
         "REFUND",
         -split.cashAmount(),
         -split.boundAmount());
-  }
-
-  static void recordCashCreditJournalInTx(
-      Connection connection,
-      int opcode,
-      String requestKey,
-      long accountId,
-      String source,
-      long cashAmount,
-      long boundAmount,
-      long cashAfter,
-      long boundAfter)
-      throws SQLException {
-    if (!UnifiedGameLedgerRepository.enabled()) {
-      return;
-    }
-    validateCreditJournalArgs(opcode, accountId, source, cashAmount, boundAmount, cashAfter, boundAfter);
-    assertAccountCreditBalances(connection, accountId, cashAmount, boundAmount, cashAfter, boundAfter);
-    installCashJournalTables(connection);
-    long timestamp = System.currentTimeMillis();
-    long txId = openCashJournalTx(connection, timestamp, opcode, requestKey);
-    String sourceAccount = "system:" + source;
-    String sinkAccount = "account:" + accountId;
-    int pair = 0;
-    if (cashAmount > 0L) {
-      postCashCreditLeg(
-          connection, txId, timestamp, opcode, sourceAccount, sinkAccount, "CASH", cashAmount, cashAfter, ++pair);
-    }
-    if (boundAmount > 0L) {
-      postCashCreditLeg(
-          connection, txId, timestamp, opcode, sourceAccount, sinkAccount, "BOUND_CASH", boundAmount, boundAfter, ++pair);
-    }
-  }
-
-  private static void validateCreditJournalArgs(
-      int opcode,
-      long accountId,
-      String source,
-      long cashAmount,
-      long boundAmount,
-      long cashAfter,
-      long boundAfter) {
-    if (opcode < 1 || opcode > 65535 || accountId <= 0L || source == null || source.isBlank()) {
-      throw new BusinessRejectionException("Invalid cash credit journal metadata");
-    }
-    if (cashAmount < 0L
-        || boundAmount < 0L
-        || (cashAmount == 0L && boundAmount == 0L)
-        || cashAmount > Integer.MAX_VALUE
-        || boundAmount > Integer.MAX_VALUE) {
-      throw new BusinessRejectionException("Invalid cash credit journal amount");
-    }
-    if ((cashAmount > 0L && cashAfter < 0L) || (boundAmount > 0L && boundAfter < 0L)) {
-      throw new BusinessRejectionException("Negative cash balance after credit");
-    }
-  }
-
-  private static void assertAccountCreditBalances(
-      Connection connection,
-      long accountId,
-      long cashAmount,
-      long boundAmount,
-      long cashAfter,
-      long boundAfter)
-      throws SQLException {
-    if (cashAmount > 0L) {
-      long matched =
-          queryScalar(
-              connection,
-              "SELECT count(*) FROM account WHERE id=? AND typeof(cash_point)='integer' AND cash_point=?",
-              accountId,
-              cashAfter);
-      if (matched != 1L) {
-        throw new BusinessRejectionException("Cash point credit postcondition failed");
-      }
-    }
-    if (boundAmount > 0L) {
-      long matched =
-          queryScalar(
-              connection,
-              "SELECT count(*) FROM account WHERE id=? AND typeof(bound_cash_point)='integer'"
-                  + " AND bound_cash_point=?",
-              accountId,
-              boundAfter);
-      if (matched != 1L) {
-        throw new BusinessRejectionException("Bound cash point credit postcondition failed");
-      }
-    }
-  }
-
-  private static void installCashJournalTables(Connection connection) throws SQLException {
-    try (Statement statement = connection.createStatement()) {
-      try (ResultSet rows = statement.executeQuery("PRAGMA foreign_keys")) {
-        if (!rows.next() || rows.getInt(1) != 1) {
-          throw new SQLException("Cash ledger requires SQLite foreign keys");
-        }
-      }
-      if (TradeModels.tableExists(connection, "economy_cash_double_entry_journal")) {
-        return;
-      }
-      statement.execute(CREATE_CASH_TX);
-      statement.execute(CREATE_CASH_JOURNAL);
-      statement.execute(CREATE_CASH_SYSTEM_ACCOUNT);
-      installImmutableTriggers(
-          statement,
-          "economy_cash_double_entry_journal",
-          "tx_id=NEW.tx_id AND pair_no=NEW.pair_no AND side=NEW.side");
-      installImmutableTriggers(
-          statement, "economy_cash_ledger_tx", "tx_id=NEW.tx_id OR request_key=NEW.request_key");
-    }
-  }
-
-  private static void installImmutableTriggers(
-      Statement statement, String table, String duplicate) throws SQLException {
-    for (String action : new String[] {"UPDATE", "DELETE", "INSERT"}) {
-      String guard =
-          "INSERT".equals(action)
-              ? " WHEN EXISTS(SELECT 1 FROM " + table + " WHERE " + duplicate + ")"
-              : "";
-      String name = table + "_immutable_" + action;
-      statement.execute(
-          "CREATE TRIGGER IF NOT EXISTS "
-              + name
-              + " BEFORE "
-              + action
-              + " ON "
-              + table
-              + guard
-              + " BEGIN SELECT RAISE(ABORT,'Immutable economy record'); END");
-    }
-  }
-
-  private static long openCashJournalTx(
-      Connection connection, long timestamp, int opcode, String requestKey) throws SQLException {
-    if (requestKey != null
-        && queryScalar(
-                connection,
-                "SELECT count(*) FROM economy_cash_ledger_tx WHERE request_key=?",
-                requestKey)
-            != 0L) {
-      throw new BusinessRejectionException("Duplicate cash credit settlement");
-    }
-    return queryScalar(
-        connection,
-        "INSERT INTO economy_cash_ledger_tx(timestamp_ms,reason_opcode,request_key)"
-            + " VALUES(?,?,?) ON CONFLICT(request_key) DO NOTHING RETURNING tx_id",
-        timestamp,
-        opcode,
-        requestKey);
-  }
-
-  private static void postCashCreditLeg(
-      Connection connection,
-      long txId,
-      long timestamp,
-      int opcode,
-      String sourceAccount,
-      String sinkAccount,
-      String asset,
-      long amount,
-      long sinkAfter,
-      int pair)
-      throws SQLException {
-    long sourceAfter =
-        queryScalar(
-            connection,
-            "INSERT INTO economy_cash_system_account(account,asset,balance) VALUES(?,?,?)"
-                + " ON CONFLICT(account,asset) DO UPDATE SET balance=balance+excluded.balance"
-                + " RETURNING balance",
-            sourceAccount,
-            asset,
-            -amount);
-    String insertPair =
-        "INSERT INTO economy_cash_double_entry_journal"
-            + " (tx_id,timestamp_ms,source_account,sink_account,asset_type,"
-            + "  delta_amount,reason_opcode,balance_after,pair_no,side)"
-            + " VALUES (?1,?2,?3,?4,?5,-?6,?7,?8,?9,-1),"
-            + "        (?1,?2,?3,?4,?5, ?6,?7,?10,?9,1)";
-    try (PreparedStatement stmt = connection.prepareStatement(insertPair)) {
-      stmt.setLong(1, txId);
-      stmt.setLong(2, timestamp);
-      stmt.setString(3, sourceAccount);
-      stmt.setString(4, sinkAccount);
-      stmt.setString(5, asset);
-      stmt.setLong(6, amount);
-      stmt.setInt(7, opcode);
-      stmt.setLong(8, sourceAfter);
-      stmt.setInt(9, pair);
-      stmt.setLong(10, sinkAfter);
-      if (stmt.executeUpdate() != 2) {
-        throw new SQLException("Incomplete cash credit/debit pair");
-      }
-    }
-  }
-
-  private static long queryScalar(Connection connection, String sql, Object... args)
-      throws SQLException {
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        stmt.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Expected scalar cash journal row");
-        }
-        return rows.getLong(1);
-      }
-    }
   }
 
   private static Set<String> loadTableColumns(Connection connection, String table)
