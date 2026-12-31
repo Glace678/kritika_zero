@@ -1,0 +1,255 @@
+// 【模块职责】验证 PracticeSceneBackend 物理求解与录屏观测分道隔离、优雅排空关闭与全运行时异常回调保底。
+// 【上游入口与下游输出】通过反射构造受控 ScenePhysics 桩对象，直接驱动 queue、observe 与 close 验证 I1-I3。
+// 【线程模型与不变量】并发压测观测队列与关闭时序，不触碰真实原生库、数据库或游戏房间状态。
+// 【安全修改指南】验证入口：javac + java org.jfzr.zenith.L041BackendIsolationTest。
+package org.jfzr.zenith;
+
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import jdk.jfr.Recording;
+import org.jfzr.physics.authored.PracticeSceneBackend;
+import org.jfzr.physics.authored.PracticeSceneRecording;
+import org.jfzr.physics.authored.ScenePhysics;
+import org.jfzr.physics.authored.ScenePhysics.Contact;
+import org.jfzr.physics.authored.ScenePhysics.Control;
+import org.jfzr.physics.authored.ScenePhysics.Face;
+import org.jfzr.physics.authored.ScenePhysics.Geometry;
+import org.jfzr.physics.authored.ScenePhysics.Joint;
+import org.jfzr.physics.authored.ScenePhysics.Kind;
+import org.jfzr.physics.authored.ScenePhysics.Outcome;
+import org.jfzr.physics.authored.ScenePhysics.Shard;
+import org.jfzr.physics.authored.ScenePhysics.Vector;
+
+public final class L041BackendIsolationTest {
+  private static final String CAPTURE_PROP = "jfzr.p14.capturePaidPractice";
+  private static int assertions;
+
+  private L041BackendIsolationTest() {}
+
+  public static void main(String[] args) throws Exception {
+    String previousCapture = System.getProperty(CAPTURE_PROP);
+    try {
+      verifyObserveDoesNotStarveQueue();
+      verifyCloseDrainsInFlightEvaluateAndIsIdempotent();
+      verifyRuntimeExceptionStillInvokesCallbackWithNull();
+      System.out.println("L041BackendIsolationTest PASS isolation=3/3 assertions=" + assertions);
+    } finally {
+      if (previousCapture == null) {
+        System.clearProperty(CAPTURE_PROP);
+      } else {
+        System.setProperty(CAPTURE_PROP, previousCapture);
+      }
+    }
+  }
+
+  private static void verifyObserveDoesNotStarveQueue() throws Exception {
+    System.setProperty(CAPTURE_PROP, "true");
+    Outcome validOutcome = validOutcome();
+    AtomicInteger evaluateCalls = new AtomicInteger();
+    ScenePhysics provider = new ScenePhysics() {
+      @Override
+      public Outcome evaluate(Geometry geometry, List<Joint> joints, List<Control> controls) {
+        evaluateCalls.incrementAndGet();
+        return validOutcome;
+      }
+
+      @Override
+      public void close() {}
+    };
+
+    PracticeSceneBackend backend = newBackend(provider);
+    ThreadPoolExecutor nativeLane = readLane(backend, "nativeLane");
+    ThreadPoolExecutor recordLane = readLane(backend, "recordLane");
+    check(nativeLane != recordLane, "I1: nativeLane 与 recordLane 必须为独立执行器");
+
+    CountDownLatch recordBlocked = new CountDownLatch(1);
+    CountDownLatch releaseRecord = new CountDownLatch(1);
+    try (Recording jfr = new Recording()) {
+      jfr.enable(PracticeSceneRecording.EVENT);
+      jfr.start();
+
+      // 占住 recordLane 工作线程，随后从多房间并发灌满其有界队列，验证背压不挤占 nativeLane。
+      recordLane.execute(() -> {
+        recordBlocked.countDown();
+        awaitLatch(releaseRecord, 5);
+      });
+      check(recordBlocked.await(5, TimeUnit.SECONDS), "I1: recordLane 应进入阻塞态");
+
+      List<Thread> rooms = new ArrayList<>();
+      for (int r = 0; r < 6; r++) {
+        final int roomId = r;
+        Thread t = new Thread(() -> {
+          for (int i = 0; i < 8; i++) {
+            backend.observe(roomId * 100L + i, validOutcome);
+          }
+        }, "l041-room-observe-" + r);
+        t.start();
+        rooms.add(t);
+      }
+      for (Thread t : rooms) {
+        t.join(5_000);
+      }
+      check(recordLane.getQueue().remainingCapacity() == 0, "I1: recordLane 队列应已打满");
+
+      // 在 recordLane 完全饱和期间，queue() 仍必须正常入队并交付有效求解结果。
+      CountDownLatch solveDone = new CountDownLatch(1);
+      AtomicReference<Outcome> received = new AtomicReference<>();
+      boolean queued = backend.queue(outcome -> {
+        received.set(outcome);
+        solveDone.countDown();
+      });
+      check(queued, "I1: 录屏队列占满时 queue() 仍必须入队成功");
+      check(solveDone.await(5, TimeUnit.SECONDS), "I1: 录屏队列占满时 queue() 必须按时回调");
+      check(received.get() == validOutcome, "I1: queue() 回调必须收到有效求解结果");
+      check(evaluateCalls.get() == 1, "I1: observe() 不得触发 provider.evaluate()");
+    } finally {
+      releaseRecord.countDown();
+      backend.close();
+    }
+  }
+
+  private static void verifyCloseDrainsInFlightEvaluateAndIsIdempotent() throws Exception {
+    Outcome validOutcome = validOutcome();
+    CountDownLatch evaluateStarted = new CountDownLatch(1);
+    CountDownLatch allowEvaluateFinish = new CountDownLatch(1);
+    AtomicBoolean evaluateFinished = new AtomicBoolean();
+    AtomicBoolean closedWhileEvaluating = new AtomicBoolean();
+    AtomicBoolean providerClosed = new AtomicBoolean();
+    AtomicInteger providerCloseCount = new AtomicInteger();
+
+    ScenePhysics provider = new ScenePhysics() {
+      @Override
+      public Outcome evaluate(Geometry geometry, List<Joint> joints, List<Control> controls) {
+        evaluateStarted.countDown();
+        awaitLatch(allowEvaluateFinish, 5);
+        if (providerClosed.get()) {
+          closedWhileEvaluating.set(true);
+        }
+        evaluateFinished.set(true);
+        return validOutcome;
+      }
+
+      @Override
+      public void close() {
+        if (!evaluateFinished.get()) {
+          closedWhileEvaluating.set(true);
+        }
+        providerClosed.set(true);
+        providerCloseCount.incrementAndGet();
+      }
+    };
+
+    PracticeSceneBackend backend = newBackend(provider);
+    AtomicBoolean callbackInvoked = new AtomicBoolean();
+    boolean queued = backend.queue(outcome -> callbackInvoked.set(true));
+    check(queued, "I2: 在途求解任务应成功入队");
+    check(evaluateStarted.await(5, TimeUnit.SECONDS), "I2: evaluate() 应已开始执行");
+
+    Thread closer = new Thread(backend::close, "l041-closer");
+    closer.start();
+
+    // 等待短暂时间确认 close() 阻塞等待在途求解，且立即拒收新提交。
+    Thread.sleep(150);
+    check(!providerClosed.get(), "I2: evaluate() 尚未结束时不得提前调用 provider.close()");
+    check(closer.isAlive(), "I2: close() 应等待在途 evaluate() 排空");
+    check(!backend.queue(outcome -> {}), "I2: close() 发起后必须立即拒收新任务");
+
+    allowEvaluateFinish.countDown();
+    closer.join(5_000);
+    check(!closer.isAlive(), "I2: 在途 evaluate() 结束后 close() 应按时退出");
+    check(evaluateFinished.get(), "I2: 在途 evaluate() 应已完整结束");
+    check(providerClosed.get(), "I2: 排空后必须调用 provider.close()");
+    check(!closedWhileEvaluating.get(), "I2: provider.close() 必须严格晚于 evaluate() 返回");
+    check(!callbackInvoked.get(), "I2: 关闭后不得向房间发布结果");
+    check(providerCloseCount.get() == 1, "I2: 首次 close() 应仅释放一次 provider");
+
+    // 重复调用 close() 必须幂等。
+    backend.close();
+    backend.close();
+    check(providerCloseCount.get() == 1, "I2: 重复调用 close() 必须幂等，不得重复关闭 provider");
+  }
+
+  private static void verifyRuntimeExceptionStillInvokesCallbackWithNull() throws Exception {
+    assertRuntimeExceptionCallback(new ArrayIndexOutOfBoundsException("simulated native bounds error"));
+    assertRuntimeExceptionCallback(new NullPointerException("simulated unexpected npe"));
+  }
+
+  private static void assertRuntimeExceptionCallback(RuntimeException toThrow) throws Exception {
+    ScenePhysics provider = new ScenePhysics() {
+      @Override
+      public Outcome evaluate(Geometry geometry, List<Joint> joints, List<Control> controls) {
+        throw toThrow;
+      }
+
+      @Override
+      public void close() {}
+    };
+
+    PracticeSceneBackend backend = newBackend(provider);
+    try {
+      CountDownLatch callbackLatch = new CountDownLatch(1);
+      AtomicReference<Outcome> received = new AtomicReference<>(validOutcome());
+      boolean queued = backend.queue(outcome -> {
+        received.set(outcome);
+        callbackLatch.countDown();
+      });
+      check(queued, "I3: 异常求解任务应成功入队");
+      check(callbackLatch.await(5, TimeUnit.SECONDS),
+          "I3: 抛出 " + toThrow.getClass().getSimpleName() + " 时仍必须触发回调");
+      check(received.get() == null,
+          "I3: 抛出 " + toThrow.getClass().getSimpleName() + " 时回调必须收到 null");
+    } finally {
+      backend.close();
+    }
+  }
+
+  private static PracticeSceneBackend newBackend(ScenePhysics provider) throws Exception {
+    Constructor<PracticeSceneBackend> ctor =
+        PracticeSceneBackend.class.getDeclaredConstructor(ScenePhysics.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(provider);
+  }
+
+  private static ThreadPoolExecutor readLane(PracticeSceneBackend backend, String fieldName)
+      throws Exception {
+    Field field = PracticeSceneBackend.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return (ThreadPoolExecutor) field.get(backend);
+  }
+
+  private static Outcome validOutcome() {
+    Vector zero = new Vector(0, 0, 0);
+    List<Contact> contacts = List.of(
+        new Contact(1, Kind.PROP, -1, 0, 0.25, zero, zero, zero, zero, zero),
+        new Contact(2, Kind.PROP, -1, 1, 0.50, zero, zero, zero, zero, zero),
+        new Contact(3, Kind.MISS, -1, 1, 1.00, zero, zero, zero, zero, zero),
+        new Contact(4, Kind.RIG, 1, 1, 0.75, zero, zero, zero, zero, zero));
+    Shard shard = new Shard(
+        List.of(new Vector(0, 0, 0), new Vector(1, 0, 0), new Vector(0, 1, 0)),
+        List.of(new Face(0, 1, 2)));
+    return new Outcome(contacts, List.of(shard));
+  }
+
+  private static void awaitLatch(CountDownLatch latch, long seconds) {
+    try {
+      latch.await(seconds, TimeUnit.SECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private static void check(boolean condition, String message) {
+    assertions++;
+    if (!condition) {
+      throw new AssertionError(message);
+    }
+  }
+}
