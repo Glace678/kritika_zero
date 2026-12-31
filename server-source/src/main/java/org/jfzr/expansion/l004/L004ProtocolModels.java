@@ -1,5 +1,5 @@
 /* 【模块职责】定义 L004 6+1 协议双哈希编解码的请求、响应、错误码与解码结果不可变模型。
- * 【上游入口与下游输出】L004WireCodec_PR984、L004RankS2cCodec、L004KirenosKnightsPush 与 L004RankRouter_PR984 共用本模型。
+ * 【上游入口与下游输出】L004WireCodec、L004RankS2cCodec、L004KirenosKnightsPush 与 L004RankRouter 共用本模型。
  * 【线程模型与不变量】全部为不可变 record/enum，跨 Netty 事件循环与测试线程安全共享；列表字段一律防拷贝冻结。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整字段类型或顺序须同步核对 p12_wire_schemas.tsv 并运行 L004ProtocolWireTest。
  */

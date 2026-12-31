@@ -1,5 +1,5 @@
 // 【模块职责】实现世界 Boss 个人榜(0x1018)与贡献/公会榜(0x385F)的只读 SQL LIMIT/OFFSET 下推分页查询。
-// 【上游入口与下游输出】供 L004RankingRouter 或榜单服务调用；读取 wb_instances/wb_damage_log/guild_member/game_guild，输出有界页数据与线协议覆写。
+// 【上游入口与下游输出】供 L004RankRouter 或榜单服务调用；读取 wb_instances/wb_damage_log/guild_member/game_guild，输出有界页数据与线协议覆写。
 // 【线程模型与不变量】所有查询严格只读并检查表存在性；单次查询返回行数<=MAX_PAGE_SIZE，零全表堆加载与整数溢出。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更排序或列投影后运行 L004PaginationDosDefenseTest 核验翻页与边界钳制。
 package org.jfzr.expansion.l004;

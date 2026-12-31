@@ -1,5 +1,5 @@
 /* 【模块职责】编码与触发 ActorSystem::SyncKirenosKnightsInfo (0x08EA) 奇雷诺斯骑士团等级推送包与帧。
- * 【上游入口与下游输出】L004RankRouter_PR984 在 0x2359/0x9914 领奖成功后调用；输出 0x08EA Packet 或 NetStream 帧字节。
+ * 【上游入口与下游输出】L004RankRouter 与 L004KirenosRewardService 在 0x2359/0x9914 领奖成功后使用；输出 0x08EA Packet 或 NetStream 帧字节。
  * 【线程模型与不变量】纯无状态编解码与只读库查询，不建表不修改表结构；KirenosKnightsLevel 严格按小端 u32 编码。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更字段或帧头后运行 L004ProtocolWireTest 核验 0x08EA 逐字节闭环。
  */
