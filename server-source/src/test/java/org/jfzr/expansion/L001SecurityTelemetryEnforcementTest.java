@@ -23,6 +23,7 @@ import org.jfzr.expansion.l001.SecurityTelemetryRouter;
 import org.jfzr.expansion.l001.SecurityTelemetryRouter.DispatchOutcome;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
@@ -71,6 +72,7 @@ public final class L001SecurityTelemetryEnforcementTest {
     verifyBeingDebuggedAutoSuspendAndRestartBan(dbPath);
     verifyTamperedDllAndResourceHashEnforcement(dbPath);
     verifyProgressiveEscalationForStatsAndDiscards(dbPath);
+    verifyUnsignedU64TelemetryThresholds(dbPath);
 
     System.out.println("L001SecurityTelemetryEnforcementTest PASS (" + assertions + " assertions)");
   }
@@ -338,6 +340,52 @@ public final class L001SecurityTelemetryEnforcementTest {
       check(
           FairPlayBanStore.activeBan(reopened, account, 501L, "") != null,
           "progressive escalation activeBan survives restart");
+    }
+  }
+
+  private static void verifyUnsignedU64TelemetryThresholds(Path dbPath) throws Exception {
+    long highBitU64 = 0x8000_0000_0000_0001L;
+    try (Database db = new Database(dbPath.toString())) {
+      SessionManager sessions = new SessionManager();
+      Session statsSession = makeSession(sessions, "u64_stats_user", 6001L, 601);
+      Session discardSession = makeSession(sessions, "u64_discard_user", 6002L, 602);
+      Session wideWindowSession = makeSession(sessions, "u64_window_user", 6003L, 603);
+      long t = 1_700_000_400_000L;
+
+      // 1) 0x38F0: windowMs=1000, totalSentPackets=0x8000_0000_0000_0001L -> severe RATE
+      Packet u64Stats =
+          SecurityTelemetryCodec.encode(
+              new PacketSendStatsReport(1_000L, highBitU64, 1_024L, 10L, 0));
+      DispatchOutcome statsOut =
+          SecurityTelemetryRouter.dispatchDetailed(db, sessions, statsSession, u64Stats, t, true);
+      check(statsOut.handled() && statsOut.decodeOk(), "u64 0x38F0 handled & decoded");
+      check(!statsOut.signal().allowedEvent(), "u64 0x38F0 high-bit totalSentPackets must not pass");
+      check(statsOut.signal().kind() == Signal.Kind.RATE, "u64 0x38F0 hits Signal.Kind.RATE");
+      check(statsOut.signal().weight() >= 60, "u64 0x38F0 triggers severe weight >= 60");
+
+      // 2) 0xD9D9: discardedCount=0x8000_0000_0000_0001L -> severe SEQUENCE
+      Packet u64Discard =
+          SecurityTelemetryCodec.encode(new DiscardedPacketsReport(1_000L, highBitU64, 0x3300, 1));
+      DispatchOutcome discardOut =
+          SecurityTelemetryRouter.dispatchDetailed(
+              db, sessions, discardSession, u64Discard, t + 100L, true);
+      check(discardOut.handled() && discardOut.decodeOk(), "u64 0xD9D9 handled & decoded");
+      check(!discardOut.signal().allowedEvent(), "u64 0xD9D9 high-bit discardedCount must not pass");
+      check(
+          discardOut.signal().kind() == Signal.Kind.SEQUENCE,
+          "u64 0xD9D9 hits Signal.Kind.SEQUENCE");
+      check(discardOut.signal().weight() >= 65, "u64 0xD9D9 triggers severe weight >= 65");
+      check(discardOut.signal().observed() > 0.0, "u64 0xD9D9 observed value is positive");
+
+      // 3) 0x38F0: windowMs=0x8000_0000_0000_0001L with small packet count -> OK (no negative wrap)
+      Packet u64Window =
+          SecurityTelemetryCodec.encode(
+              new PacketSendStatsReport(highBitU64, 100L, 1_024L, 10L, 0));
+      DispatchOutcome windowOut =
+          SecurityTelemetryRouter.dispatchDetailed(
+              db, sessions, wideWindowSession, u64Window, t + 200L, true);
+      check(windowOut.handled() && windowOut.decodeOk(), "u64 windowMs handled & decoded");
+      check(windowOut.signal() == Signal.OK, "huge unsigned windowMs with 100 packets returns OK");
     }
   }
 
