@@ -366,9 +366,6 @@ public final class VillagePositionStream {
       forget(seat.session);
       return false;
     }
-    if (!validPoint(position)) {
-      return false;
-    }
     double x = position[0] / unitsPerMetre;
     double z = position[2] / unitsPerMetre;
     if (!TieredInterestGrid.usable(x, z)) {
@@ -552,8 +549,6 @@ public final class VillagePositionStream {
     }
     sender.scenePosition(pos);
     recordVillageReturnPosition(sender, pos);
-    indexMovementPeer(sender);
-    changed(sender);
     int budget = prepareMovementFanout(sender, OP_POSITION_SYNC);
     if (budget <= 0) {
       return 0;
@@ -612,8 +607,6 @@ public final class VillagePositionStream {
     }
     sender.scenePosition(pos);
     recordVillageReturnPosition(sender, pos);
-    indexMovementPeer(sender);
-    changed(sender);
     int budget = prepareMovementFanout(sender, OP_ACTION_SYNC);
     if (budget <= 0) {
       return 0;
@@ -650,6 +643,7 @@ public final class VillagePositionStream {
     Seat actor = existing(session);
     if (actor != null && refresh(actor)) {
       grid.evictFarForActor(actor.slot);
+      wakeFollowingViewers(actor);
     }
   }
 
