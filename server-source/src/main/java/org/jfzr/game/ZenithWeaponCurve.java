@@ -37,6 +37,9 @@ final class ZenithWeaponCurve {
   }
 
   private static boolean contributes(EquipmentSnapshot.Item weapon) {
+    if (weapon.maxDurability() > 0.0F && weapon.durability() <= 0.0F) {
+      return false;
+    }
     if (weapon.baseStatus().getOrDefault("AttackPower", 0f) > 0) {
       return true;
     }
