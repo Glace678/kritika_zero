@@ -114,6 +114,9 @@ public final class WaterZoneInteractionService {
   public record Sample(Vec point, Vec velocity, long time, long emitted, Zone zone) {}
 
   public static final class Grid {
+    static final long MAX_TOTAL_BUCKET_ENTRIES = 2_000_000L;
+    static final int MAX_ZONES_PER_BUCKET = 64;
+
     private final Map<String, Map<Long, List<Zone>>> buckets = new HashMap<>();
 
     private final List<Zone> source;
@@ -133,8 +136,26 @@ public final class WaterZoneInteractionService {
 
     public Grid(List<Zone> zones) {
       source = List.copyOf(zones);
-      for (Zone currentZone : zones) {
+      int[] bounds = computeValidatedBounds(source);
+      for (int i = 0; i < source.size(); i++) {
+        Zone currentZone = source.get(i);
         var map = buckets.computeIfAbsent(currentZone.map(), inputText -> new HashMap<>());
+        int offset = i * 4;
+        indexZone(
+            map,
+            currentZone,
+            bounds[offset],
+            bounds[offset + 1],
+            bounds[offset + 2],
+            bounds[offset + 3]);
+      }
+    }
+
+    private static int[] computeValidatedBounds(List<Zone> zones) {
+      int[] bounds = new int[zones.size() * 4];
+      long totalBucketEntries = 0L;
+      for (int i = 0; i < zones.size(); i++) {
+        Zone currentZone = zones.get(i);
         int x0 = Integer.MAX_VALUE,
             x1 = Integer.MIN_VALUE,
             z0 = Integer.MAX_VALUE,
@@ -146,14 +167,32 @@ public final class WaterZoneInteractionService {
           z0 = Math.min(z0, y);
           z1 = Math.max(z1, y);
         }
-        if ((1L + x1 - x0) * (1L + z1 - z0) > 16384) {
+        long span = (1L + x1 - x0) * (1L + z1 - z0);
+        if (span > 16384) {
           throw new IllegalArgumentException("navigation area too large");
         }
+        totalBucketEntries += span;
+        if (totalBucketEntries > MAX_TOTAL_BUCKET_ENTRIES) {
+          throw new IllegalArgumentException("navigation grid bucket budget exceeded");
+        }
+        int offset = i * 4;
+        bounds[offset] = x0;
+        bounds[offset + 1] = x1;
+        bounds[offset + 2] = z0;
+        bounds[offset + 3] = z1;
+      }
+      return bounds;
+    }
 
-        for (int x = x0; x <= x1; x++) {
-          for (int y = z0; y <= z1; y++) {
-            map.computeIfAbsent(key(x, y), k -> new ArrayList<>(2)).add(currentZone);
+    private static void indexZone(
+        Map<Long, List<Zone>> map, Zone currentZone, int x0, int x1, int z0, int z1) {
+      for (int x = x0; x <= x1; x++) {
+        for (int y = z0; y <= z1; y++) {
+          List<Zone> bucket = map.computeIfAbsent(key(x, y), k -> new ArrayList<>(2));
+          if (bucket.size() >= MAX_ZONES_PER_BUCKET) {
+            throw new IllegalArgumentException("navigation bucket overlap limit exceeded");
           }
+          bucket.add(currentZone);
         }
       }
     }
