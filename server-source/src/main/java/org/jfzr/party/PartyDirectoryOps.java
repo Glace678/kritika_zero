@@ -189,14 +189,13 @@ final class PartyDirectoryOps {
       MemberProfile candidateProfile) {
     MutableParty p = state.byMember.get(leader.characterId());
     if (p == null) {
-      var rej = new ActionResult(Status.NOT_IN_PARTY, 3, "DENIED", null);
+      var rej = new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       return new AcceptAttempt(rej, null, null, null, null, null, null, LeaderReconcile.NONE);
     }
     LeaderReconcile reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
-    if (!p.members.containsKey(leader.characterId()) || p.leaderCharId != leader.characterId()) {
-      Status st = p.members.containsKey(leader.characterId()) ? Status.LEADER_ONLY : Status.NOT_IN_PARTY;
-      var rej = new ActionResult(st, 3, "DENIED", null);
-      return new AcceptAttempt(rej, null, null, null, null, null, null, reconcile);
+    ActionResult error = PartyRuntimeService.requireLeaderLocked(p, leader.characterId());
+    if (error != null) {
+      return new AcceptAttempt(error, null, null, null, null, null, null, reconcile);
     }
     long nowNs = state.nowNs();
     PartySnapshot timedOut = PartyRuntimeService.reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
@@ -396,11 +395,8 @@ final class PartyDirectoryOps {
         return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       }
       reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
-      if (!p.members.containsKey(leader.characterId())) {
-        error = new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
-      } else if (p.leaderCharId != leader.characterId()) {
-        error = new ActionResult(Status.LEADER_ONLY, 3, "LEADER_ONLY", p.snapshot());
-      } else {
+      error = PartyRuntimeService.requireLeaderLocked(p, leader.characterId());
+      if (error == null) {
         p.lootRule = rule;
         snap = p.snapshot();
         state.dungeonSync.syncPartyState(p.serial, snap);

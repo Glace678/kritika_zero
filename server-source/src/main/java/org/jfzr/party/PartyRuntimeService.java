@@ -524,16 +524,20 @@ public final class PartyRuntimeService {
     synchronized (state) {
       inv = state.pendingInvites.remove(key);
       if (inv != null) {
-        MutableParty invParty = state.parties.get(inv.partySerial());
-        reconcile = state.purgeExpiredDisconnectedLocked(invParty, state.nowMs());
+        long nowNs = state.nowNs();
         if (result != 0) {
           MutableParty p = state.parties.get(inv.partySerial());
-          snap = p == null ? null : p.snapshot();
+          reconcile = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+          MutableParty after = state.parties.get(inv.partySerial());
+          snap = after == null ? null : after.snapshot();
+        } else if (PartyState.isExpired(inv.createdAtNs(), nowNs, PartyModels.INVITE_TTL_NS)) {
+          failure = new ActionResult(Status.NO_PENDING_INVITE, 1, "INVITE_EXPIRED", null);
         } else {
-          long nowNs = state.nowNs();
+          MutableParty p = state.parties.get(inv.partySerial());
+          reconcile = reconcileLeaderIfOfflineLocked(p);
           failure = state.validateInviteAcceptLocked(inv, invitee.characterId(), nowNs);
           if (failure == null) {
-            MutableParty p = state.parties.get(inv.partySerial());
+            p = state.parties.get(inv.partySerial());
             staleRun = reconcileActiveRunLocked(p, nowNs);
             if (state.dungeonSync.hasActiveRun(p.serial)) {
               failure = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
@@ -542,7 +546,7 @@ public final class PartyRuntimeService {
             }
           }
           if (failure == null) {
-            MutableParty p = state.parties.get(inv.partySerial());
+            p = state.parties.get(inv.partySerial());
             MutableMember m = state.memberFromProfile(invitee, inviteeProfile);
             p.members.put(m.charId, m);
             state.byMember.put(m.charId, p);
@@ -1018,7 +1022,7 @@ public final class PartyRuntimeService {
         && (launchVillage.isEmpty() || !currentStage.equals(launchVillage));
   }
 
-  private ActionResult requireLeaderLocked(MutableParty p, int actorCharId) {
+  static ActionResult requireLeaderLocked(MutableParty p, int actorCharId) {
     if (!p.members.containsKey(actorCharId)) {
       return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
     }
