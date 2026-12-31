@@ -18,6 +18,8 @@ import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.redteam.guards.L061_StageSettlementModeGuard;
+import org.jfzr.redteam.guards.L061_StageSettlementModeGuard_PR1215;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -265,7 +267,10 @@ public final class StageG12LifecycleBridge {
     if (stageId.isEmpty()) {
       return claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
     }
-    int clearedSectors = deriveClearedSectors(row.difficulty());
+    int resolvedSectors = resolveClearedSectors(row, session, stageId);
+    var classification =
+        L061_StageSettlementModeGuard_PR1215.classify(stageId, row.difficulty(), resolvedSectors);
+    int clearedSectors = classification.cappedClearedSectors();
     long clearTimeMs = row.clearTimeSec() > 0.0 ? Math.max(1L, Math.round(row.clearTimeSec() * 1000.0)) : 0L;
     int scorePoint = deriveScorePoint(clearedSectors, row.clearExp(), row.clearGold());
     long dps = clearTimeMs > 0L ? Math.max(1L, (scorePoint * 1000L) / Math.max(1000L, clearTimeMs)) : scorePoint;
@@ -274,44 +279,80 @@ public final class StageG12LifecycleBridge {
     int classType = Math.max(0, row.classType());
     int level = Math.max(1, row.level());
 
-    boolean isMonsterWave = isMonsterWaveStage(stageId);
-    boolean isChaosTower = !isMonsterWave && isChaosTowerStage(stageId);
-    boolean isArena = !isMonsterWave && !isChaosTower && isArenaStage(stageId);
-    if (isMonsterWave) {
-      StageRankingStore.recordMonsterWaveClear(
-          dao, row.characterId(), playerName, classType, level,
-          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
-    } else if (isChaosTower) {
-      if (Boolean.parseBoolean(System.getProperty(CHAOS_TOWER_RANK_PROP, "true"))) {
-        try {
-          StageRankingStore.recordChaosTowerClear(
-              dao, row.characterId(), playerName, classType, level,
-              clearedSectors, scorePoint, clearTimeMs, dps, overcome);
-        } catch (RuntimeException failure) {
-          log.warn(
-              "[g12] chaos tower ranking write failed char={} stage={}: {}",
-              row.characterId(),
-              stageId,
-              failure.getMessage());
-        }
-      }
-    } else if (isArena) {
-      StageRankingStore.recordArenaClear(
-          dao, row.characterId(), playerName, classType, level,
-          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
+    recordModeRanking(
+        dao, classification.mode(), row.characterId(), stageId, playerName, classType, level,
+        clearedSectors, scorePoint, clearTimeMs, dps, overcome);
+    if (L061_StageSettlementModeGuard_PR1215.canRecordGradedTrack(
+        stageId, StageGradedRewardStore.DEFAULT_GRADED_STAGE)) {
       StageGradedRewardStore.recordGradedClear(
           dao, row.characterId(), StageGradedRewardStore.DEFAULT_GRADED_STAGE,
           clearedSectors, Math.max(1, classType), clearTimeMs);
     }
-    if (!StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(stageId)) {
+    if (!StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(stageId)
+        && L061_StageSettlementModeGuard_PR1215.canRecordGradedTrack(stageId, stageId)) {
       StageGradedRewardStore.recordGradedClear(
           dao, row.characterId(), stageId, clearedSectors, Math.max(1, classType), clearTimeMs);
     }
     boolean claimed = claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
-    if (claimed && isArena) {
+    if (claimed && classification.allowArenaClearCount()) {
       dao.incrementProgressionLevel(row.characterId(), "arena_clear_count", stageId, 1);
     }
     return claimed;
+  }
+
+  private static void recordModeRanking(
+      P12WaveStateDao dao,
+      L061_StageSettlementModeGuard_PR1215.Mode mode,
+      int characterId,
+      String stageId,
+      String playerName,
+      int classType,
+      int level,
+      int clearedSectors,
+      int scorePoint,
+      long clearTimeMs,
+      long dps,
+      boolean overcome) {
+    switch (mode) {
+      case MONSTER_WAVE -> StageRankingStore.recordMonsterWaveClear(
+          dao, characterId, playerName, classType, level,
+          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
+      case CHAOS_TOWER -> recordChaosTowerRanking(
+          dao, characterId, stageId, playerName, classType, level,
+          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
+      case ARENA -> StageRankingStore.recordArenaClear(
+          dao, characterId, playerName, classType, level,
+          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
+      case NORMAL_STAGE -> {}
+    }
+  }
+
+  private static void recordChaosTowerRanking(
+      P12WaveStateDao dao,
+      int characterId,
+      String stageId,
+      String playerName,
+      int classType,
+      int level,
+      int clearedSectors,
+      int scorePoint,
+      long clearTimeMs,
+      long dps,
+      boolean overcome) {
+    if (!Boolean.parseBoolean(System.getProperty(CHAOS_TOWER_RANK_PROP, "true"))) {
+      return;
+    }
+    try {
+      StageRankingStore.recordChaosTowerClear(
+          dao, characterId, playerName, classType, level,
+          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[g12] chaos tower ranking write failed char={} stage={}: {}",
+          characterId,
+          stageId,
+          failure.getMessage());
+    }
   }
 
   private static boolean claimSyncCursor(
@@ -351,29 +392,35 @@ public final class StageG12LifecycleBridge {
     }
   }
 
-  private static boolean isMonsterWaveStage(String stageId) {
-    String upper = stageId.toUpperCase(Locale.ROOT);
-    return upper.contains("MONSTERWAVE")
-        || upper.contains("MONSTER_WAVE")
-        || upper.startsWith("WAVE")
-        || upper.contains("_WAVE");
-  }
-
-  private static boolean isChaosTowerStage(String stageId) {
-    String upper = stageId.toUpperCase(Locale.ROOT);
-    return upper.contains("CHAOS") || upper.contains("TOWER");
-  }
-
-  private static boolean isArenaStage(String stageId) {
-    String upper = stageId.toUpperCase(Locale.ROOT);
-    return upper.contains("ARENA")
-        || upper.contains("GRADED")
-        || upper.contains("INFINITE");
-  }
-
   private static boolean isTownStage(String stageId) {
     String lower = stageId.toLowerCase(Locale.ROOT);
     return lower.contains("village") || lower.contains("town");
+  }
+
+  private static int resolveClearedSectors(PendingClearRow row, Session session, String stageId) {
+    if (hasClearedSectorsForStage(session, row.characterId(), stageId)) {
+      return L061_StageSettlementModeGuard.resolveAuthoritativeClearedSectors(
+          session.clearedSectors(), stageId);
+    }
+    return deriveClearedSectors(row.difficulty());
+  }
+
+  private static boolean hasClearedSectorsForStage(
+      Session session, int characterId, String stageId) {
+    if (session == null || session.characterId() != characterId) {
+      return false;
+    }
+    Set<String> cleared = session.clearedSectors();
+    if (cleared == null || cleared.isEmpty()) {
+      return false;
+    }
+    String prefix = stageId.trim().toUpperCase(Locale.ROOT) + "/";
+    for (String entry : cleared) {
+      if (entry != null && entry.trim().toUpperCase(Locale.ROOT).startsWith(prefix)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static int deriveClearedSectors(String difficulty) {
@@ -383,19 +430,9 @@ public final class StageG12LifecycleBridge {
     String upper = difficulty.trim().toUpperCase(Locale.ROOT);
     int trailing = parseTrailingPositiveInt(upper);
     if (trailing > 0) {
-      return trailing;
+      return Math.min(trailing, StageRankingStore.MAX_CLEAR_SECTORS);
     }
-    return switch (upper) {
-      case "CHALLENGE" -> 2;
-      case "MASTER" -> 3;
-      case "HELL" -> 4;
-      case "UBERNORMAL" -> 5;
-      case "UBERCHALLENGE" -> 6;
-      case "UBERMASTER" -> 7;
-      case "UBERHELL" -> 8;
-      case "HERO" -> 9;
-      default -> 1;
-    };
+    return 1;
   }
 
   private static int parseTrailingPositiveInt(String text) {
