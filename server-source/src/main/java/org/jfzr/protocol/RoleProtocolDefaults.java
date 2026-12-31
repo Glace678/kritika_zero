@@ -12,8 +12,10 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EventSessionService;
+import org.jfzr.feature.P12TownConvenienceService;
 
 public final class RoleProtocolDefaults {
   private RoleProtocolDefaults() {}
@@ -80,9 +82,16 @@ public final class RoleProtocolDefaults {
     return P12EventSessionService.loadAllowDisplayPlayerInfo(stateDao, characterId) ? 1L : 0L;
   }
 
+  public static long avatarQuickSlotPremiumCount(Database database, long characterId) {
+    return P12TownConvenienceService.loadAvatarQuickSlotPremiumCount(database, characterId);
+  }
+
   public static Map<String, Object> dynamic(P12WaveStateDao stateDao, int characterId) {
     Map<String, Object> lookup = dynamic();
     lookup.put("IsAllowDisplayPlayerInfo", allowDisplayPlayerInfo(stateDao, characterId));
+    lookup.put(
+        "AvatarQuickSlotPremiumCount",
+        avatarQuickSlotPremiumCount(stateDao == null ? null : stateDao.database(), characterId));
     return lookup;
   }
 

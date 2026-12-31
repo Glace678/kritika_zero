@@ -340,7 +340,7 @@ public final class RolePlayerInfoNativeCodec {
 
     wire.object(
         "MentorInfo", "MentorInfo", hash("Apple::MentorInfo"), RolePlayerInfoNativeCodec::mentor);
-    empty(wire, "AvatarQuickSlots", 52878);
+    avatarQuickSlots(wire);
     empty(wire, "DamageFontInfo", 52878);
     empty(wire, "PetStorageInfos", 14652);
   }
@@ -393,6 +393,23 @@ public final class RolePlayerInfoNativeCodec {
           wire2.date("ExpireDate");
         });
     wire.date("GraduateDateTime");
+  }
+
+  static void avatarQuickSlots(NativeWireCodec.Wire wire) {
+    wire.list(
+        "AvatarQuickSlots",
+        52878,
+        inputWire -> {
+          inputWire.u32("Key");
+          inputWire.list(
+              "Value",
+              "item_second_" + inputWire.index,
+              52878,
+              localWire -> {
+                localWire.u32("Key");
+                localWire.u64("Value");
+              });
+        });
   }
 
   static void customHudOffsets(NativeWireCodec.Wire wire) {
