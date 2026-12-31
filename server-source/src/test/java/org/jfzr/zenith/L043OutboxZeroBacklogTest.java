@@ -6,6 +6,7 @@ package org.jfzr.zenith;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,6 +35,7 @@ public final class L043OutboxZeroBacklogTest {
     verifyOverflowEvictsNonDeadAndPreservesDead();
     verifyThousandMonsterDispatchZeroBacklog();
     verifyConcurrentClearDuringDrain();
+    verifyConcurrentClearAndCapturePreservesSingleDrainer();
     System.out.println("PASS L043OutboxZeroBacklogTest assertions=" + assertions);
   }
 
@@ -111,6 +113,7 @@ public final class L043OutboxZeroBacklogTest {
     List<MonsterAiBrain.AiEvent> received = new ArrayList<>();
 
     try (var scheduler = new MonsterAiScheduler(
+        100L, 1, totalBurst + 1, 0L,
         () -> new MonsterAiScheduler.TargetSnapshot(1, 80, 0, true),
         event -> {
           received.add(event);
@@ -154,6 +157,7 @@ public final class L043OutboxZeroBacklogTest {
   private static void verifyThousandMonsterDispatchZeroBacklog() {
     var delivered = new AtomicInteger(0);
     try (var scheduler = new MonsterAiScheduler(
+        100L, 1, THOUSAND_MONSTERS, 0L,
         () -> new MonsterAiScheduler.TargetSnapshot(7, 80, 0, true),
         event -> delivered.incrementAndGet(),
         null)) {
@@ -211,6 +215,92 @@ public final class L043OutboxZeroBacklogTest {
       check(scheduler.outboxPendingCount() == 0,
           "并发退出后队列应保持归零，实际=" + scheduler.outboxPendingCount());
     }
+  }
+
+  private static void verifyConcurrentClearAndCapturePreservesSingleDrainer() throws Exception {
+    var schedulerRef = new AtomicReference<MonsterAiScheduler>();
+    var enteredDrain = new CountDownLatch(1);
+    var allowResume = new CountDownLatch(1);
+    var firstCallback = new AtomicBoolean(false);
+    var activeDrainers = new AtomicInteger(0);
+    var maxConcurrentDrainers = new AtomicInteger(0);
+    var postClearSerials = new CopyOnWriteArrayList<Integer>();
+    var drainError = new AtomicReference<Throwable>();
+
+    try (var scheduler = new MonsterAiScheduler(
+        () -> new MonsterAiScheduler.TargetSnapshot(7, 80, 0, true),
+        event -> observeConcurrentDrain(
+            event, schedulerRef, firstCallback, enteredDrain, allowResume,
+            activeDrainers, maxConcurrentDrainers, postClearSerials),
+        null)) {
+      schedulerRef.set(scheduler);
+      registerNormalMonsters(scheduler, 1, 21);
+
+      Thread worker = startDamageWorker(scheduler, 1, 1000L, drainError);
+      check(enteredDrain.await(3L, TimeUnit.SECONDS), "工作线程应在限时内进入 drain");
+
+      scheduler.clear();
+      check(scheduler.outboxPendingCount() == 0,
+          "并发 clear() 后队列应立即归零，实际=" + scheduler.outboxPendingCount());
+
+      registerNormalMonsters(scheduler, 2001, 3);
+      enqueuePendingDamage(scheduler, 2001, 3, 1010L);
+      allowResume.countDown();
+      worker.join(3000L);
+
+      check(!worker.isAlive(), "工作线程应在并发 clear+capture 后正常退出");
+      check(drainError.get() == null, "并发 clear+capture 不应引发异常: " + drainError.get());
+      check(maxConcurrentDrainers.get() == 1,
+          "并发 clear+capture 期间最大在途 drain 线程数应保持为 1，实际=" + maxConcurrentDrainers.get());
+      check(postClearSerials.equals(List.of(2001, 2002, 2003)),
+          "clear() 后新事件应按 FIFO 完整投递无丢失，实际=" + postClearSerials);
+      check(scheduler.outboxPendingCount() == 0,
+          "并发 clear+capture 排空后队列应归零，实际=" + scheduler.outboxPendingCount());
+
+      scheduler.register(new MonsterAiBrain(2004, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0L));
+      scheduler.applyDamage(2004, 10.0, 1020L);
+      check(postClearSerials.equals(List.of(2001, 2002, 2003, 2004)),
+          "drain 退出复位后后续事件应正常投递，实际=" + postClearSerials);
+      check(scheduler.outboxPendingCount() == 0,
+          "后续事件投递完成后队列应归零，实际=" + scheduler.outboxPendingCount());
+    }
+  }
+
+  private static void observeConcurrentDrain(
+      MonsterAiBrain.AiEvent event,
+      AtomicReference<MonsterAiScheduler> schedulerRef,
+      AtomicBoolean firstCallback,
+      CountDownLatch enteredDrain,
+      CountDownLatch allowResume,
+      AtomicInteger activeDrainers,
+      AtomicInteger maxConcurrentDrainers,
+      List<Integer> postClearSerials) {
+    int active = activeDrainers.incrementAndGet();
+    maxConcurrentDrainers.accumulateAndGet(active, Math::max);
+    try {
+      if (firstCallback.compareAndSet(false, true)) {
+        enqueuePendingDamage(schedulerRef.get(), 2, 20, 1005L);
+        enteredDrain.countDown();
+        awaitQuietly(allowResume);
+      } else {
+        postClearSerials.add(event.serial());
+      }
+    } finally {
+      activeDrainers.decrementAndGet();
+    }
+  }
+
+  private static Thread startDamageWorker(
+      MonsterAiScheduler scheduler, int serial, long nowMs, AtomicReference<Throwable> drainError) {
+    Thread worker = new Thread(() -> {
+      try {
+        scheduler.applyDamage(serial, 10.0, nowMs);
+      } catch (Throwable failure) {
+        drainError.set(failure);
+      }
+    }, "l043-concurrent-single-drainer-worker");
+    worker.start();
+    return worker;
   }
 
   private static void registerNormalMonsters(

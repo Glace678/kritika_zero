@@ -146,7 +146,6 @@ final class MonsterAiOutbox {
 
   synchronized void clear() {
     pending.clear();
-    draining = false;
   }
 
   synchronized int pendingSize() {
