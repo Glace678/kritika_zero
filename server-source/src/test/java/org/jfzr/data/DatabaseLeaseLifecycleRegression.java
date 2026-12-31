@@ -20,7 +20,10 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,6 +50,9 @@ public final class DatabaseLeaseLifecycleRegression {
       verifyClosedDatabaseCollectibleOnLiveEventLoop(root);
       verifyReadOnlySnapshotPragmasAndWriteTxnGuard(root.resolve("readonly-snapshot.db"));
       verifyPrepareStatementNullRetiresLease(root.resolve("null-sql.db"));
+      verifyApplySchemaWaitsForConcurrentWriteLock(root.resolve("apply-schema-lock.db"));
+      verifyApplySchemaRollbackAndLeaseCleanupOnFailure(root.resolve("apply-schema-rollback.db"));
+      verifyApplySchemaRejectedOnReadOnlySnapshot(root.resolve("apply-schema-ro.db"));
       System.out.println("DatabaseLeaseLifecycleRegression passed");
     } finally {
       deleteTree(root);
@@ -521,6 +527,151 @@ public final class DatabaseLeaseLifecycleRegression {
       expectCounts(db, 0, 0, 0, "prepareStatement(null) must retire dirty lease without reusing it");
     } finally {
       loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static void verifyApplySchemaWaitsForConcurrentWriteLock(Path dbFile) throws Exception {
+    try (Database db = new Database(dbFile.toString())) {
+      prepareLegacyCharacterSchema(db);
+      CountDownLatch lockAcquired = new CountDownLatch(1);
+      ExecutorService holderPool = Executors.newSingleThreadExecutor();
+      try {
+        Future<Throwable> holder = holderPool.submit(() -> holdWriteLock(db, lockAcquired, 300L));
+        expect(lockAcquired.await(5, TimeUnit.SECONDS), "并发写锁未按期获取");
+        long startedNs = System.nanoTime();
+        db.applySchema();
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs);
+        Throwable holderFailure = holder.get(5, TimeUnit.SECONDS);
+        expect(holderFailure == null, "并发写锁持有线程异常: " + holderFailure);
+        expect(elapsedMs >= 200L, "applySchema 应等待并发写锁释放而非立即返回，实际耗时(ms)=" + elapsedMs);
+        expect(hasColumn(db, "game_character", "delete_at"), "applySchema 后缺少 game_character.delete_at 列");
+        expect(hasIndex(db, "idx_character_active_name"), "applySchema 后缺少 idx_character_active_name 索引");
+        expectCounts(db, 0, 0, 0, "applySchema 成功后租约计数必须归零");
+      } finally {
+        holderPool.shutdownNow();
+      }
+    }
+  }
+
+  private static void prepareLegacyCharacterSchema(Database db) throws SQLException {
+    db.applySchema();
+    try (Connection conn = db.open();
+        WriteTxn txn = new WriteTxn(conn);
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("PRAGMA foreign_keys=OFF");
+      stmt.execute("DROP INDEX IF EXISTS idx_character_active_name");
+      stmt.execute("DROP TABLE game_character");
+      stmt.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+              + "account_id INTEGER NOT NULL, "
+              + "slot_index INTEGER NOT NULL, "
+              + "name TEXT NOT NULL)");
+      txn.commit();
+    }
+    expect(!hasColumn(db, "game_character", "delete_at"), "前置旧表不应包含 delete_at 列");
+    expect(!hasIndex(db, "idx_character_active_name"), "前置旧表不应包含 idx_character_active_name 索引");
+  }
+
+  private static Throwable holdWriteLock(Database db, CountDownLatch lockAcquired, long holdMs) {
+    try (Connection conn = db.open();
+        WriteTxn txn = new WriteTxn(conn);
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE IF NOT EXISTS lock_probe(id INTEGER PRIMARY KEY)");
+      stmt.execute("INSERT OR REPLACE INTO lock_probe(id) VALUES (1)");
+      lockAcquired.countDown();
+      Thread.sleep(holdMs);
+      txn.commit();
+      return null;
+    } catch (Throwable failure) {
+      lockAcquired.countDown();
+      return failure;
+    }
+  }
+
+  private static void verifyApplySchemaRollbackAndLeaseCleanupOnFailure(Path dbFile)
+      throws Exception {
+    EventExecutor loop = new DefaultEventExecutor();
+    try (Database db = new Database(dbFile.toString())) {
+      runOnLoop(loop, () -> runSelectQuery(db));
+      expectCounts(db, 0, 1, 1, "注入迁移异常前应存在预热空闲读租约");
+      String brokenScript =
+          "CREATE TABLE schema_rollback_probe(id INTEGER PRIMARY KEY);\n"
+              + "THIS IS NOT VALID SQL;\n";
+      runOnLoop(
+          loop,
+          () -> {
+            IllegalStateException failure =
+                expectThrows(IllegalStateException.class, () -> db.applySchemaSql(brokenScript));
+            expect(
+                failure.getCause() instanceof SQLException,
+                "applySchemaSql 失败原因必须包装 SQLException: " + failure.getCause());
+          });
+      expectCounts(db, 0, 0, 0, "applySchemaSql 异常回滚后必须退役脏连接且计数归零");
+      expect(!hasTable(db, "schema_rollback_probe"), "迁移异常后新建表必须完整回滚");
+      try (Connection fresh = db.open()) {
+        expect(fresh.getAutoCommit(), "回滚后新租约必须保持 autoCommit=true");
+      }
+      runOnLoop(loop, () -> runSelectQuery(db));
+      expectCounts(db, 0, 1, 1, "回滚后事件循环后续读租约必须恢复正常复用");
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static void verifyApplySchemaRejectedOnReadOnlySnapshot(Path dbFile) throws Exception {
+    try (Database writer = new Database(dbFile.toString())) {
+      writer.applySchema();
+    }
+    try (Database snapshot = Database.readOnlySnapshot(dbFile, SoloBalance.VANILLA)) {
+      IllegalStateException failure = expectThrows(IllegalStateException.class, snapshot::applySchema);
+      Throwable cause = failure.getCause();
+      expect(
+          cause instanceof SQLException
+              && cause.getMessage() != null
+              && cause.getMessage().contains("Read-only snapshot does not allow write transactions"),
+          "只读快照调用 applySchema 应返回写事务拒绝错误: " + cause);
+      expect(
+          cause.getSuppressed().length == 0,
+          "未开启事务即失败时不应执行额外 ROLLBACK 产生 suppressed 异常");
+      expectCounts(snapshot, 0, 0, 0, "只读快照 applySchema 失败后租约计数必须归零");
+    }
+  }
+
+  private static boolean hasTable(Database db, String tableName) throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasIndex(Database db, String indexName) throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?")) {
+      ps.setString(1, indexName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasColumn(Database db, String tableName, String columnName)
+      throws SQLException {
+    String sql =
+        "SELECT 1 FROM sqlite_schema s, pragma_table_info(s.name) p "
+            + "WHERE s.type='table' AND s.name=? COLLATE NOCASE AND lower(p.name)=?";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, tableName);
+      ps.setString(2, columnName.toLowerCase(java.util.Locale.ROOT));
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 
