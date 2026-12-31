@@ -99,12 +99,26 @@ public final class P12MinigameEventService {
         character_id INTEGER NOT NULL,
         game_type TEXT NOT NULL,
         business_day TEXT NOT NULL,
+        claim_seq INTEGER NOT NULL DEFAULT 1 CHECK(claim_seq >= 1),
         milestone_value INTEGER NOT NULL DEFAULT 0,
         reward_item_id TEXT NOT NULL,
         reward_count INTEGER NOT NULL CHECK(reward_count > 0),
         gold_granted INTEGER NOT NULL DEFAULT 0 CHECK(gold_granted >= 0),
         claimed_at INTEGER NOT NULL,
-        PRIMARY KEY (character_id, game_type, business_day))""";
+        PRIMARY KEY (character_id, game_type, business_day, claim_seq))""";
+
+  private static final String REWARD_CLAIM_V2_DDL = """
+      CREATE TABLE p12_minigame_reward_claim_v2 (
+        character_id INTEGER NOT NULL,
+        game_type TEXT NOT NULL,
+        business_day TEXT NOT NULL,
+        claim_seq INTEGER NOT NULL DEFAULT 1 CHECK(claim_seq >= 1),
+        milestone_value INTEGER NOT NULL DEFAULT 0,
+        reward_item_id TEXT NOT NULL,
+        reward_count INTEGER NOT NULL CHECK(reward_count > 0),
+        gold_granted INTEGER NOT NULL DEFAULT 0 CHECK(gold_granted >= 0),
+        claimed_at INTEGER NOT NULL,
+        PRIMARY KEY (character_id, game_type, business_day, claim_seq))""";
 
   private static final String DAILY_PARTICIPATION_DDL = """
       CREATE TABLE IF NOT EXISTS p12_event_daily_participation(
@@ -173,8 +187,26 @@ public final class P12MinigameEventService {
       statement.execute(SCHEMA_DDL);
       statement.execute(DAILY_PARTICIPATION_DDL);
       statement.execute(REWARD_CLAIM_DDL);
+      if (!TradeModels.columnExists(connection, "p12_minigame_reward_claim", "claim_seq")) {
+        migrateRewardClaimSchema(statement);
+      }
       P12KeypushChallenge.ensureColumns(statement);
     }
+  }
+
+  private static void migrateRewardClaimSchema(Statement statement) throws SQLException {
+    statement.execute("DROP TABLE IF EXISTS p12_minigame_reward_claim_v2");
+    statement.execute(REWARD_CLAIM_V2_DDL);
+    statement.execute(
+        "INSERT INTO p12_minigame_reward_claim_v2 "
+            + "(character_id, game_type, business_day, claim_seq, milestone_value, "
+            + "reward_item_id, reward_count, gold_granted, claimed_at) "
+            + "SELECT character_id, game_type, business_day, 1, milestone_value, "
+            + "reward_item_id, reward_count, gold_granted, claimed_at "
+            + "FROM p12_minigame_reward_claim");
+    statement.execute("DROP TABLE p12_minigame_reward_claim");
+    statement.execute(
+        "ALTER TABLE p12_minigame_reward_claim_v2 RENAME TO p12_minigame_reward_claim");
   }
 
   private static void ensureSchemaCommitted(P12WaveStateDao stateDao) {
@@ -532,8 +564,13 @@ public final class P12MinigameEventService {
     String effectiveDay = claimDailyQuota(
         connection, characterId, EVENT_KEY_GENERIC_MINIGAME, businessDay,
         GENERIC_DAILY_LIMIT, nowMillis);
+    int dailySeq =
+        currentDailyCount(connection, characterId, EVENT_KEY_GENERIC_MINIGAME, effectiveDay);
+    if (dailySeq < 1 || dailySeq > GENERIC_DAILY_LIMIT) {
+      throw new BusinessRejectionException("daily minigame limit reached");
+    }
     insertRewardClaimInTx(
-        connection, characterId, GAME_GENERIC, effectiveDay, score,
+        connection, characterId, GAME_GENERIC, effectiveDay, dailySeq, score,
         REWARD_ITEM_GENERIC, 1, GENERIC_GOLD_REWARD, nowMillis);
     int bestScore = Math.max(prev.bestScore(), score);
     String settleSql = "UPDATE p12_minigame_state "
@@ -567,8 +604,12 @@ public final class P12MinigameEventService {
     }
     String effectiveDay =
         resolveEffectiveDay(connection, characterId, EVENT_KEY_BUILDING, businessDay);
+    if (!effectiveDay.equals(building.lastPlayDate())
+        || currentDailyCount(connection, characterId, EVENT_KEY_BUILDING, effectiveDay) <= 0) {
+      throw new BusinessRejectionException("no building participation today");
+    }
     insertRewardClaimInTx(
-        connection, characterId, GAME_BUILDING, effectiveDay, building.currentValue(),
+        connection, characterId, GAME_BUILDING, effectiveDay, 1, building.currentValue(),
         REWARD_ITEM_BUILDING, 1, BUILDING_EVENT_BONUS_GOLD, nowMillis);
     grantProgressAndGold(
         connection, characterId, REWARD_BUILDING, BUILDING_EVENT_BONUS_GOLD, 1, nowMillis);
@@ -582,6 +623,7 @@ public final class P12MinigameEventService {
       int characterId,
       String gameType,
       String businessDay,
+      int claimSeq,
       int milestone,
       String itemId,
       int count,
@@ -590,17 +632,19 @@ public final class P12MinigameEventService {
       throws SQLException {
     String sql =
         "INSERT OR IGNORE INTO p12_minigame_reward_claim "
-            + "(character_id, game_type, business_day, milestone_value, reward_item_id, "
-            + "reward_count, gold_granted, claimed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+            + "(character_id, game_type, business_day, claim_seq, milestone_value, "
+            + "reward_item_id, reward_count, gold_granted, claimed_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
       stmt.setString(2, gameType);
       stmt.setString(3, businessDay);
-      stmt.setInt(4, milestone);
-      stmt.setString(5, itemId);
-      stmt.setInt(6, count);
-      stmt.setLong(7, goldReward);
-      stmt.setLong(8, nowMillis);
+      stmt.setInt(4, claimSeq);
+      stmt.setInt(5, milestone);
+      stmt.setString(6, itemId);
+      stmt.setInt(7, count);
+      stmt.setLong(8, goldReward);
+      stmt.setLong(9, nowMillis);
       if (stmt.executeUpdate() != 1) {
         throw new BusinessRejectionException("minigame reward already claimed today: " + gameType);
       }
