@@ -60,16 +60,17 @@ final class BattlePassRoyalAndReturnService {
   static void handleExpireReturn(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
+    if (clientSession == null || characterId <= 0 || characterId != clientSession.characterId()) {
+      rejectExpireReturn(packet, overrides);
+      return;
+    }
     String requestedType;
     try {
       requestedType = parseOptionalBenefitType(packet);
     } catch (BusinessRejectionException rejected) {
-      rejectExpireReturn(packet, overrides);
-      return;
-    }
-    if (characterId <= 0) {
       rejectExpireReturn(packet, overrides);
       return;
     }
@@ -149,12 +150,11 @@ final class BattlePassRoyalAndReturnService {
   }
 
   private static String expireReturnAtomic(
-      Connection conn,
-      int characterId,
-      String requestedType,
-      long nowEpochSeconds,
-      long nowMillis)
+      Connection conn, int characterId, String requestedType, long nowEpochSeconds, long nowMillis)
       throws SQLException {
+    if (!hasCharacterRow(conn, characterId)) {
+      return null;
+    }
     String selectSql =
         "SELECT state_value, level_value FROM p12_progression_state "
             + "WHERE character_id = ? AND state_key = ?";
@@ -181,8 +181,7 @@ final class BattlePassRoyalAndReturnService {
       return null;
     }
     String updateSql =
-        "UPDATE p12_progression_state "
-            + "SET state_value = ?, level_value = 0, updated_at = ? "
+        "UPDATE p12_progression_state SET state_value = ?, level_value = 0, updated_at = ? "
             + "WHERE character_id = ? AND state_key = ? "
             + "AND state_value = ? AND level_value > 0 AND level_value <= ?";
     try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
@@ -192,11 +191,8 @@ final class BattlePassRoyalAndReturnService {
       ps.setString(4, STATE_RETURN_BENEFIT);
       ps.setString(5, currentType);
       ps.setLong(6, nowEpochSeconds);
-      if (ps.executeUpdate() != 1) {
-        return null;
-      }
+      return ps.executeUpdate() == 1 ? currentType : null;
     }
-    return currentType;
   }
 
   private static boolean hasCharacterRow(Connection conn, int characterId) throws SQLException {
@@ -208,7 +204,11 @@ final class BattlePassRoyalAndReturnService {
         return false;
       }
     }
-    try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM game_character WHERE id=?")) {
+    String sql =
+        TradeModels.columnExists(conn, "game_character", "delete_at")
+            ? "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL"
+            : "SELECT 1 FROM game_character WHERE id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();

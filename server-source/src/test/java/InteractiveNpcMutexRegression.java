@@ -470,6 +470,61 @@ public final class InteractiveNpcMutexRegression {
     }
   }
 
+  private static void verifySessionCharacterMismatchRejected(
+      Database database, P12WaveStateDao stateDao) throws Exception {
+    Session ownerSession = makeSession(1060, 2060, "Owner1060");
+    bindRoomPlayer(ownerSession, 2060);
+    AtomicLong clockMs = new AtomicLong(300_000L);
+    int npcSerial = 9601;
+
+    Map<String, Object> mismatchPress = new LinkedHashMap<>();
+    InteractiveNpcService.handle(
+        stateDao, 1061, ownerSession, OP_PRESS, pressPacket(npcSerial), mismatchPress, clockMs::get);
+    check(intField(mismatchPress, "Result") == 1, "错位 characterId 直接调用 0x29DD 必须返回 Result=1");
+    check(intField(mismatchPress, "NpcSerial") == npcSerial, "错位 0x29DD 保留 NpcSerial");
+    check(intField(mismatchPress, "ActivateOwner") == 0, "错位 0x29DD ActivateOwner=0");
+    check(intField(mismatchPress, "JustTimeResult") == 0, "错位 0x29DD JustTimeResult=0");
+
+    Map<String, Object> ownerPress = new LinkedHashMap<>();
+    InteractiveNpcService.handle(
+        stateDao, 1060, ownerSession, OP_PRESS, pressPacket(npcSerial), ownerPress, clockMs::get);
+    check(intField(ownerPress, "Result") == 0, "错位拒绝后原会话角色仍可正常按压获锁");
+    check(intField(ownerPress, "ActivateOwner") == 2060, "原会话角色获锁 ActivateOwner=2060");
+
+    clockMs.addAndGet(InteractiveNpcService.DEFAULT_JUST_TIME_MIN_MS + 100L);
+    Map<String, Object> mismatchRelease = new LinkedHashMap<>();
+    InteractiveNpcService.handle(
+        stateDao,
+        1061,
+        ownerSession,
+        OP_RELEASE,
+        releasePacket(npcSerial),
+        mismatchRelease,
+        clockMs::get);
+    check(intField(mismatchRelease, "Result") == 1, "错位 characterId 直接调用 0x3366 必须返回 Result=1");
+    check(intField(mismatchRelease, "NpcSerial") == npcSerial, "错位 0x3366 保留 NpcSerial");
+    check(intField(mismatchRelease, "ActivateOwner") == 0, "错位 0x3366 ActivateOwner=0");
+    check(intField(mismatchRelease, "JustTimeResult") == 0, "错位 0x3366 JustTimeResult=0");
+    check(queryInteractiveNpcState(database, 1061) == null, "错位 0x3366 不得写入目标角色状态");
+    check(queryInteractiveNpcState(database, 1060) == null, "错位 0x3366 不得写入会话角色状态");
+
+    Map<String, Object> ownerRelease = new LinkedHashMap<>();
+    InteractiveNpcService.handle(
+        stateDao,
+        1060,
+        ownerSession,
+        OP_RELEASE,
+        releasePacket(npcSerial),
+        ownerRelease,
+        clockMs::get);
+    check(intField(ownerRelease, "Result") == 0, "错位释放被拒后原会话角色仍可正常释放锁");
+    check(intField(ownerRelease, "JustTimeResult") == 1, "原会话角色精准窗口释放 JustTimeResult=1");
+    check(
+        "USED:9601".equals(queryInteractiveNpcState(database, 1060)),
+        "原会话角色正常释放后落库 interactive_npc=USED:9601");
+    InteractiveNpcService.releaseRoom(ownerSession.stageRoom());
+  }
+
   public static void main(String[] args) throws Exception {
     Path dbPath = Files.createTempFile("interactive-npc-mutex-", ".db");
     try (Database database = new Database(dbPath.toString())) {
@@ -481,6 +536,7 @@ public final class InteractiveNpcMutexRegression {
         verifyServerAuthoritativeTiming(database, stateDao);
         verifyTtlExpiryAndRoomIsolation(stateDao);
         verifyNativeEnvelopeAndInactiveReclaim(database, stateDao);
+        verifySessionCharacterMismatchRejected(database, stateDao);
         System.out.println(
             "{\"interactiveNpcMutexAssertions\":" + ASSERTIONS.get() + ",\"status\":\"PASS\"}");
       } finally {
