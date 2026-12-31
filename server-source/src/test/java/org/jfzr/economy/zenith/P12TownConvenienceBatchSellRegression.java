@@ -95,7 +95,9 @@ public final class P12TownConvenienceBatchSellRegression {
         fx.check(fx.value("SELECT count(*) FROM p12_item_star_engrave_pieces WHERE character_id=1 AND item_row_id=?", bladeId) == 0, "star engrave pieces cleaned");
         fx.check(fx.value("SELECT count(*) FROM p12_base_status_state WHERE character_id=1 AND instance_id=?", bladeId) == 0, "base status cleaned");
         fx.check(fx.value("SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=1 AND instance_id=?", bladeId) == 0, "dice reforge cleaned");
-        fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xFA1F") == 6, "exact 6 JOURNAL rows for 2-slot sale");
+        fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xFA1F") == 8, "exact 8 JOURNAL rows for 2-slot buyback sale");
+        fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key LIKE 'town-full:sell:%'") == 1, "full-stack batch sale ticket key recorded");
+        fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key LIKE 'town-partial:sell:%'") == 1, "partial-stack batch sale ticket key recorded");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_sale WHERE owner=1 AND vendor=?", VENDOR) == 2, "2 buyback rows saved");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_dye") == 2, "2 buyback dye rows saved");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_pity") == 1, "1 buyback pity row saved");
@@ -134,8 +136,20 @@ public final class P12TownConvenienceBatchSellRegression {
 
         BuyBackService.Restored restoredPotion = buyBack.restore(1L, VENDOR, potionOffer.ticket());
         fx.check(restoredPotion.instance() > 0L, "partial potion stack restored");
+        long restoredPotionUid =
+            UnifiedGameLedgerRepository.scalar(
+                conn,
+                "SELECT (coalesce(item_serial_hi,0)<<32)|(item_serial&4294967295) FROM character_inventory WHERE id=?",
+                restoredPotion.instance());
+        fx.check(restoredPotionUid != 0L && restoredPotionUid != 8102L, "partial potion restore allocates new UID");
         fx.check(UnifiedGameLedgerRepository.scalar(conn, "SELECT gold FROM game_character WHERE id=1") == 1_000_000L, "wallet restored to 1000000 after 1:1 buyback");
         fx.check(buyBack.list(1L, VENDOR).isEmpty(), "buyback list empty after restoring both offers");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xBF00 AND request_key=?", "town-full:restore:" + bladeOffer.ticket() + ":1:" + VENDOR) == 1, "full-stack buyback restore tx recorded");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xBF00 AND request_key=?", "town-partial:restore:" + potionOffer.ticket() + ":1:" + VENDOR) == 1, "partial-stack buyback restore tx recorded");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn, JOURNAL + " WHERE reason_opcode=0xBF00") == 8, "exact 8 JOURNAL rows for 2 buyback restores");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn, "SELECT coalesce(sum(CASE WHEN side=-1 AND source_account='character:1' THEN delta_amount WHEN side=1 AND sink_account='character:1' THEN delta_amount ELSE 0 END),0) FROM economy_double_entry_journal WHERE asset_type='GOLD'") == 0L, "net GOLD journal delta is 0 after roundtrip");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn, "SELECT coalesce(sum(CASE WHEN side=-1 AND source_account='character:1' THEN delta_amount WHEN side=1 AND sink_account='character:1' THEN delta_amount ELSE 0 END),0) FROM economy_double_entry_journal WHERE asset_type='ITEM:Blade'") == 0L, "net Blade journal delta is 0 after roundtrip");
+        fx.check(UnifiedGameLedgerRepository.scalar(conn, "SELECT coalesce(sum(CASE WHEN side=-1 AND source_account='character:1' THEN delta_amount WHEN side=1 AND sink_account='character:1' THEN delta_amount ELSE 0 END),0) FROM economy_double_entry_journal WHERE asset_type='ITEM:Potion'") == 0L, "net Potion journal delta is 0 after roundtrip");
         fx.check(UnifiedGameLedgerRepository.scalar(conn, "SELECT count(*) FROM pragma_foreign_key_check") == 0, "foreign keys clean after buyback");
       } finally {
         reloginCh.finishAndReleaseAll();

@@ -25,12 +25,14 @@ import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.FeaturePackets;
+import org.jfzr.economy.BuyBackService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12InventoryTransformService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.TownShopSync;
 import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
@@ -66,6 +68,7 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioGMultiSourceArbitrageAndHotReload();
     total += verifyScenarioGUnimplementedCashShopFailClosed();
     total += verifyScenarioHCashShopEntitlementsAndWalletSync();
+    total += verifyScenarioHBatchSaleBuyBackJournalRoundTrip();
     return total;
   }
 
@@ -988,6 +991,162 @@ public final class P12ShopHardeningRegression {
             Integer.valueOf(0).equals(nonCashOverrides.get("Result")),
             "non-CashShopSystem Wave 2 dispatch must not be forced to Result=1 by P12CashShop");
 
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
+  }
+
+  private static int verifyScenarioHBatchSaleBuyBackJournalRoundTrip() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      fx.exec("ALTER TABLE character_inventory ADD COLUMN created_at TEXT DEFAULT '2026-01-01'");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN PriceCategory TEXT DEFAULT ''");
+      fx.exec("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      fx.exec("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      fx.exec("INSERT INTO InventoryExtendLevelInfo(ExpandLevel,SlotSize,CashInventoryNumber,src_file) VALUES (1,32,0,'GeneralInfo_CN.xml')");
+      fx.exec("UPDATE ItemInfo SET SellPrice=250, CanSellTotheShop='true' WHERE row_id=2");
+      fx.exec("UPDATE ItemInfo SET SellPrice=1200, CanSellTotheShop='true' WHERE row_id=3");
+      fx.exec("UPDATE ItemInfo SET SellPrice=0, CanSellTotheShop='false' WHERE row_id=4");
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      long bladeId = fx.insert(1, 0, 0, 9101L, 3, 1);
+      long potionId = fx.insert(1, 1, 0, 9102L, 2, 5);
+      long singleBladeId = fx.insert(1, 0, 1, 9103L, 3, 1);
+      fx.insert(1, 1, 2, 9104L, 4, 1); // unsellable for rollback check
+      int vendorHash = ItemHash.of(VENDOR);
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = onlineVillageSession(ch, "online-h-buyback");
+
+        // 1. Atomic rollback when one slot in a buyback-enabled batch is invalid
+        assertOnlineRejected(
+            fx,
+            ctx,
+            ch,
+            online,
+            P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+            buildBatchSell(vendorHash, new int[][] {{0, 0, 1}, {1, 2, 1}}));
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM track2_merchant_sale") == 0, "rolled-back batch leaves 0 tickets");
+        fx.check(fx.value(JOURNAL) == 0, "rolled-back batch leaves 0 journal rows");
+
+        // 2. Single-slot 0xFA1F -> 0xBF00 roundtrip
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(
+                    P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+                    buildBatchSell(vendorHash, new int[][] {{0, 1, 1}}))),
+            "single-slot 0xFA1F buyback batch handled");
+        drainPackets(ch);
+        fx.wallet(1, 1_001_200L, 10_000L);
+        var buyBack = new BuyBackService(fx.db);
+        List<BuyBackService.Offer> singleOffers = buyBack.list(1L, VENDOR);
+        fx.check(singleOffers.size() == 1, "single-slot batch creates 1 buyback ticket");
+        long singleTicket = singleOffers.getFirst().ticket();
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key=?",
+                    "town-full:sell:" + singleTicket + ":1:" + VENDOR)
+                == 1,
+            "single-slot 0xFA1F sell key recorded");
+        BuyBackService.Restored restoredSingle = buyBack.restore(1L, VENDOR, singleTicket);
+        fx.check(restoredSingle.instance() == singleBladeId, "single-slot blade restored");
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xBF00 AND request_key=?",
+                    "town-full:restore:" + singleTicket + ":1:" + VENDOR)
+                == 1,
+            "single-slot 0xBF00 restore key recorded");
+
+        // 3. Multi-slot (full Blade + partial Potion 2/5) 0xFA1F -> 0xBF00 roundtrip
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(
+                    P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+                    buildBatchSell(vendorHash, new int[][] {{0, 0, 1}, {1, 0, 2}}))),
+            "multi-slot 0xFA1F buyback batch handled");
+        drainPackets(ch);
+        fx.wallet(1, 1_001_700L, 10_000L);
+        List<BuyBackService.Offer> offers = buyBack.list(1L, VENDOR);
+        fx.check(offers.size() == 2, "multi-slot batch creates 2 buyback tickets");
+        BuyBackService.Offer bladeOffer =
+            offers.stream().filter(o -> "Blade".equals(o.item())).findFirst().orElseThrow();
+        BuyBackService.Offer potionOffer =
+            offers.stream().filter(o -> "Potion".equals(o.item())).findFirst().orElseThrow();
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key=?",
+                    "town-full:sell:" + bladeOffer.ticket() + ":1:" + VENDOR)
+                == 1,
+            "multi-slot full sell key recorded");
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key=?",
+                    "town-partial:sell:" + potionOffer.ticket() + ":1:" + VENDOR)
+                == 1,
+            "multi-slot partial sell key recorded");
+
+        BuyBackService.Restored restoredBlade = buyBack.restore(1L, VENDOR, bladeOffer.ticket());
+        BuyBackService.Restored restoredPotion = buyBack.restore(1L, VENDOR, potionOffer.ticket());
+        fx.check(restoredBlade.instance() == bladeId, "multi-slot blade restored to original row");
+        long partialRestoredUid =
+            fx.value(
+                "SELECT (coalesce(item_serial_hi,0)<<32)|(item_serial&4294967295) FROM character_inventory WHERE id=?",
+                restoredPotion.instance());
+        fx.check(
+            partialRestoredUid != 0L && partialRestoredUid != 9102L,
+            "partial-stack buyback allocates new UID");
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xBF00 AND request_key=?",
+                    "town-partial:restore:" + potionOffer.ticket() + ":1:" + VENDOR)
+                == 1,
+            "multi-slot partial restore key recorded");
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value("SELECT sum(stack_count) FROM character_inventory WHERE character_id=1 AND item_id='Potion'")
+                == 5,
+            "potion total stack conserved at 5");
+        fx.check(
+            fx.value("SELECT count(*) FROM character_inventory WHERE id=?", potionId) == 1,
+            "original partial potion row still present");
+
+        // 4. Existing single-item 0xBE87 -> 0xBF00 zero-regression check
+        TownShopSync.sell(fx.db, 1L, VENDOR, 1, 0, 1);
+        fx.wallet(1, 1_000_250L, 10_000L);
+        BuyBackService.Offer legacySingle = buyBack.list(1L, VENDOR).getFirst();
+        buyBack.restore(1L, VENDOR, legacySingle.ticket());
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xBE87 AND request_key=?",
+                    "town-partial:sell:" + legacySingle.ticket() + ":1:" + VENDOR)
+                == 1,
+            "0xBE87 single sell key preserved");
+
+        // 5. Net double-entry ledger reconciliation for character:1 == 0 for GOLD, Blade, Potion
+        String netSql =
+            "SELECT coalesce(sum(CASE WHEN side=-1 AND source_account='character:1' THEN delta_amount "
+                + "WHEN side=1 AND sink_account='character:1' THEN delta_amount ELSE 0 END),0) "
+                + "FROM economy_double_entry_journal WHERE asset_type=?";
+        fx.check(fx.value(netSql, "GOLD") == 0L, "net GOLD journal delta == 0 after all roundtrips");
+        fx.check(fx.value(netSql, "ITEM:Blade") == 0L, "net Blade journal delta == 0 after all roundtrips");
+        fx.check(fx.value(netSql, "ITEM:Potion") == 0L, "net Potion journal delta == 0 after all roundtrips");
+        fx.audit();
         P12WaveRouter.shutdownBatchEngine(fx.db);
       } finally {
         P12WaveRouter.shutdownBatchEngine(fx.db);

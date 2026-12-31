@@ -48,6 +48,15 @@ public final class TownStackSaleJournal {
 
     public void record(Connection db, long ticket, String vendor, long beforeGold, long afterGold, long dia)
         throws SQLException {
+      record(db, ticket, vendor, beforeGold, afterGold, dia, SELL);
+    }
+
+    public void record(
+        Connection db, long ticket, String vendor, long beforeGold, long afterGold, long dia, int opcode)
+        throws SQLException {
+      if (opcode != SELL && opcode != BATCH_SELL) {
+        throw new SQLException("Unsupported merchant sale opcode: 0x" + Integer.toHexString(opcode));
+      }
       int remaining = before.count() - units;
       long proceeds = Math.multiplyExact(unitGold, units);
       boolean stockOk = full
@@ -63,7 +72,7 @@ public final class TownStackSaleJournal {
       String asset = UnifiedGameLedgerRepository.item(before.item());
       var lot = new Lot(owner, vendor, ticket, before.uid(), before.item(), units, proceeds, full);
       verifyTicket(db, lot, row);
-      var journal = new UnifiedGameLedgerRepository(db, SELL, lot.key("sell"));
+      var journal = new UnifiedGameLedgerRepository(db, opcode, lot.key("sell"));
       journal.consume(owner, SHOP, asset, before.uid(), units, remaining);
       journal.grant(owner, SHOP, "GOLD", 0, proceeds, afterGold);
     }
@@ -131,7 +140,7 @@ public final class TownStackSaleJournal {
       return null;
     }
     long tx = scalar(connection, "SELECT coalesce((SELECT tx_id FROM economy_ledger_tx"
-        + " WHERE request_key=? AND reason_opcode=?),0)", lot.key("sell"), SELL);
+        + " WHERE request_key=? AND reason_opcode IN (?,?)),0)", lot.key("sell"), SELL, BATCH_SELL);
     if (tx != 0) {
       verifySale(connection, lot, tx);
     } else {
