@@ -58,10 +58,16 @@ public final class WorldBossCatalogFailClosedRegression {
       Map<String, Object> ov1 = invokeDamageReward(dao, 101);
       check(Integer.valueOf(0).equals(ov1.get("Result")),
           "jfzr.resource.root 应成功加载目录并返回 Result=0, got " + ov1);
-      check(inventoryTotalStack(db, 101L, "Item_WB_Potion") > 0, "角色 101 背包应收到世界领主奖励物品");
+      int stack101 = inventoryTotalStack(db, 101L, "Item_WB_Potion");
+      check(stack101 > 0, "角色 101 背包应收到世界领主奖励物品");
       String receipt1 = queryRewardItems(db, instanceId, 101L);
       check(receipt1 != null && receipt1.contains("Item_WB_Potion:"),
           "wb_reward_claims.reward_items 不应为空, got " + receipt1);
+      Map<String, Object> dup1 = invokeDamageReward(dao, 101);
+      check(Integer.valueOf(WorldBossQueries.ERR_ALREADY_CLAIMED).equals(dup1.get("Result")),
+          "角色 101 二次请求 0x7C2B 应返回 ERR_ALREADY_CLAIMED, got " + dup1);
+      check(inventoryTotalStack(db, 101L, "Item_WB_Potion") == stack101,
+          "角色 101 重复领取不得重复发放道具");
 
       // 1b) 同时清除 jfzr.resourceRoot 与 jfzr.resource.root，回退 config.properties
       System.clearProperty("jfzr.resource.root");
@@ -69,10 +75,16 @@ public final class WorldBossCatalogFailClosedRegression {
       Map<String, Object> ov2 = invokeDamageReward(dao, 102);
       check(Integer.valueOf(0).equals(ov2.get("Result")),
           "config.properties resource.root 回退应返回 Result=0, got " + ov2);
-      check(inventoryTotalStack(db, 102L, "Item_WB_Potion") > 0, "角色 102 背包应收到世界领主奖励物品");
+      int stack102 = inventoryTotalStack(db, 102L, "Item_WB_Potion");
+      check(stack102 > 0, "角色 102 背包应收到世界领主奖励物品");
       String receipt2 = queryRewardItems(db, instanceId, 102L);
       check(receipt2 != null && receipt2.contains("Item_WB_Potion:"),
           "回退 config.properties 后 reward_items 不应为空, got " + receipt2);
+      Map<String, Object> dup2 = invokeDamageReward(dao, 102);
+      check(Integer.valueOf(WorldBossQueries.ERR_ALREADY_CLAIMED).equals(dup2.get("Result")),
+          "角色 102 二次请求 0x7C2B 应返回 ERR_ALREADY_CLAIMED, got " + dup2);
+      check(inventoryTotalStack(db, 102L, "Item_WB_Potion") == stack102,
+          "角色 102 重复领取不得重复发放道具");
       System.out.println("Case 1 (jfzr.resource.root & config.properties fallback): PASS");
     } finally {
       restoreProperty("jfzr.resourceRoot", prevLegacy);
@@ -118,17 +130,35 @@ public final class WorldBossCatalogFailClosedRegression {
       check(Integer.valueOf(WorldBossQueries.ERR_CATALOG_UNAVAILABLE).equals(disabledOv.get("Result")),
           "Enable=false 应返回 Result=8, got " + disabledOv);
       check(claimCount(db, instanceId) == 0, "Enable=false 时 wb_reward_claims 应为 0 行");
+      check(inventoryTotalStack(db, 201L, "Item_WB_Potion") == 0, "目录不可用期间背包不应发生变更");
 
-      // 3) 同一路径恢复有效 XML 后，同一角色重试 0x7C2B 应成功发奖
+      // 2d) 有效启用目录但缺失当前实例 bossLevel(1) 档位 -> Result=8，零写入
+      Path missingTierDir = tmpDir.resolve("res-missing-tier");
+      writeCatalogXmlForLevel(missingTierDir, true, 99, "Item_WB_Potion", 2);
+      System.setProperty("jfzr.resource.root", missingTierDir.toString());
+      Map<String, Object> missingTierOv = invokeDamageReward(dao, 201);
+      check(Integer.valueOf(WorldBossQueries.ERR_CATALOG_UNAVAILABLE).equals(missingTierOv.get("Result")),
+          "缺失 bossLevel 档位应返回 Result=8, got " + missingTierOv);
+      check(claimCount(db, instanceId) == 0, "缺失档位时 wb_reward_claims 应为 0 行");
+      check(inventoryTotalStack(db, 201L, "Item_WB_Potion") == 0, "缺失档位期间背包不应发生变更");
+
+      // 3) 切回原路径并恢复有效 XML 后，同一角色重试 0x7C2B 应成功发奖且仅可领一次
+      System.setProperty("jfzr.resource.root", resDir.toString());
       writeCatalogXml(resDir, true, "Item_WB_Potion", 2);
       Map<String, Object> recoveredOv = invokeDamageReward(dao, 201);
       check(Integer.valueOf(0).equals(recoveredOv.get("Result")),
           "目录恢复后同一角色重试 0x7C2B 应返回 Result=0, got " + recoveredOv);
       check(claimCount(db, instanceId) == 1, "恢复后 wb_reward_claims 应写入 1 行");
-      check(inventoryTotalStack(db, 201L, "Item_WB_Potion") > 0, "恢复后角色 201 应成功收到物品");
+      int recoveredStack = inventoryTotalStack(db, 201L, "Item_WB_Potion");
+      check(recoveredStack > 0, "恢复后角色 201 应成功收到物品");
       String receipt = queryRewardItems(db, instanceId, 201L);
       check(receipt != null && receipt.contains("Item_WB_Potion:"),
           "恢复后 reward_items 不应为空, got " + receipt);
+      Map<String, Object> recoveredDup = invokeDamageReward(dao, 201);
+      check(Integer.valueOf(WorldBossQueries.ERR_ALREADY_CLAIMED).equals(recoveredDup.get("Result")),
+          "恢复补领后再次请求 0x7C2B 应返回 ERR_ALREADY_CLAIMED, got " + recoveredDup);
+      check(inventoryTotalStack(db, 201L, "Item_WB_Potion") == recoveredStack,
+          "恢复补领后重复请求不得再次发放道具");
       System.out.println("Case 2 & 3 (missing/corrupt/disabled fail-closed & recovery): PASS");
     } finally {
       restoreProperty("jfzr.resourceRoot", prevLegacy);
@@ -255,12 +285,23 @@ public final class WorldBossCatalogFailClosedRegression {
 
   private static void writeCatalogXml(Path resourceRoot, boolean enabled, String itemId, int qty)
       throws Exception {
+    writeCatalogXmlForLevel(resourceRoot, enabled, 1, itemId, qty);
+  }
+
+  private static void writeCatalogXmlForLevel(
+      Path resourceRoot, boolean enabled, int level, String itemId, int qty)
+      throws Exception {
     Path xmlPath = resourceRoot.resolve(CATALOG_REL_PATH);
     Files.createDirectories(xmlPath.getParent());
-    Files.writeString(xmlPath, catalogXml(enabled, itemId, qty), StandardCharsets.UTF_8);
+    Files.writeString(
+        xmlPath, catalogXml(enabled, level, itemId, qty), StandardCharsets.UTF_8);
   }
 
   private static String catalogXml(boolean enabled, String itemId, int qty) {
+    return catalogXml(enabled, 1, itemId, qty);
+  }
+
+  private static String catalogXml(boolean enabled, int level, String itemId, int qty) {
     return """
         <allm><WorldBossInfo>
           <Enable value='%s'/>
@@ -275,11 +316,11 @@ public final class WorldBossCatalogFailClosedRegression {
             <Name value='s'/><Cautions value='s'/><StageId value='S'/><NpcId value='N'/>
             <BackImagePath value=''/><BossImagePath value=''/>
           </value></item></BossList>
-          <HpPerLevel><item><key value='1'/><value value='1000'/></item></HpPerLevel>
+          <HpPerLevel><item><key value='%d'/><value value='1000'/></item></HpPerLevel>
           <DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>
           <UpdateInterval value='1'/>
           <RewardPerLevel><item>
-            <Range value='(1,1)'/><FinishRewardId value='FinishR'/>
+            <Range value='(%d,%d)'/><FinishRewardId value='FinishR'/>
             <DamageRewards><item><key value='0'/><value value='NoneR'/></item></DamageRewards>
             <GuildRankRewards><item><key value='1'/><value value='FinishR'/></item></GuildRankRewards>
             <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='NoneR'/></item></PlayerRankRewards>
@@ -290,7 +331,7 @@ public final class WorldBossCatalogFailClosedRegression {
             <item><key value='NoneR'/><value><key value='%s'/><value value='%d'/></value></item>
           </RewardItems>
         </WorldBossInfo></allm>
-        """.formatted(enabled, itemId, qty, itemId, qty);
+        """.formatted(enabled, level, level, level, itemId, qty, itemId, qty);
   }
 
   private static void restoreProperty(String key, String prev) {
