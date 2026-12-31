@@ -17,9 +17,12 @@ import java.util.Set;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.StageSettlementDao;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.StageSettlementSync;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
@@ -71,6 +74,7 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
       testDifficultySelectionAndUnlockProgression(ctx, dao, resDir, charId);
       testCreateConsumesPersistedDifficulty(ctx.database(), dao, resDir, charId);
       testFullEntryPacketGate(ctx, dao, resDir);
+      testOverTierSettlementDoesNotLaunderUnlock(ctx, dao, resDir);
       testSessionBindDifficultyClampingAndStartPacket(ctx, dao, resDir);
       testAtomicTowerBuffClaim(resDir);
       testSyncChaosTowerWirePayloads(ctx, resDir, charId);
@@ -207,19 +211,27 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
     }
     check(rejectedLocked, "上限为 1 时直接创建 3 层混沌之塔必须抛出 IllegalArgumentException");
 
-    // Stale persisted tier 3 must not bypass max unlocked = 1
+    // Stale persisted tier 3 must clamp safely to max unlocked = 1 for both requested = 1 and 0
     ChaosTower fallbackTier1 = ChaosTower.create(db, resDir, charId, 1, new Random(106));
     check(
         fallbackTier1.difficulty() == 1,
         "历史残留超限选层 3 不得在上限为 1 时借默认请求越级，应回落至 1 层");
 
-    boolean rejectedZeroStale = false;
-    try {
-      ChaosTower.create(db, resDir, charId, 0, new Random(107));
-    } catch (IllegalArgumentException expected) {
-      rejectedZeroStale = true;
-    }
-    check(rejectedZeroStale, "历史残留超限选层 3 且请求难度 0 时必须拒绝建塔");
+    ChaosTower fallbackZeroStale = ChaosTower.create(db, resDir, charId, 0, new Random(107));
+    check(
+        fallbackZeroStale.difficulty() == 1,
+        "历史残留超限选层 3 且请求难度 0 时必须安全裁剪至上限 1 层，不令玩家卡死");
+
+    // 3-arg loadMaxUnlockedDifficulty fallback checks
+    check(
+        ChaosTowerPlanFiles.loadMaxUnlockedDifficulty(null, charId, 1) == 1,
+        "db 为空时 loadMaxUnlockedDifficulty 必须回退至 minDifficulty=1");
+    check(
+        ChaosTowerPlanFiles.loadMaxUnlockedDifficulty(db, 0, 1) == 1,
+        "characterId<=0 时 loadMaxUnlockedDifficulty 必须回退至 minDifficulty=1");
+    check(
+        ChaosTowerPlanFiles.loadMaxUnlockedDifficulty(db, 999_999, 1) == 1,
+        "缺失记录时 loadMaxUnlockedDifficulty 必须回退至 minDifficulty=1");
 
     // Restore unlocked cap for subsequent wire payload tests
     dao.upsertProgressionState(charId, "chaos_tower_max_difficulty", "3", 3);
@@ -246,7 +258,7 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
       session.dungeonDifficulty(1);
       ctx.sessions().claimAccountOwnership(session);
 
-      // 1) 上限为 1 时通过 0xD20F 请求 3 层：必须扣费前拒绝并返回 1293 错误码 9
+      // 用例 B：上限为 1 时通过 0xD20F 请求 3 层，必须在扣费前拒绝并返回 1293 错误码 9
       handler.onPacket(session, new Packet(53775, encodeStartStageBody(ChaosTower.ID, 3)));
       List<WireFrame> lockedFrames = drainAllFrames(channel);
       byte[] expectedReject = StageLicenseCodec.failure("TowerGateTester", 9);
@@ -255,6 +267,9 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
               .anyMatch(f -> f.opcode() == StageLicenseCodec.FAILED && Arrays.equals(f.body(), expectedReject));
       check(sawCode9, "未解锁 3 层通过 0xD20F 进本必须下发 1293 错误码 9 拒绝包");
       check(!session.stageRoom().combat().hasTower(), "被拒绝进本后不得创建混沌之塔实例");
+      check(
+          !DungeonEntry.allowCrossStage(ctx, session, ChaosTower.ID, 3, "VERY_HARD", false),
+          "未解锁 3 层时 allowCrossStage 也必须拒绝跨图进入混沌之塔");
       check(
           queryInt(ctx.database(), "SELECT COUNT(*) FROM character_fatigue WHERE character_id=" + gateCharId) == 0,
           "未解锁高层被拒时疲劳必须零变更");
@@ -265,9 +280,11 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
           dao.loadProgressionLevel(gateCharId, "chaos_tower_max_difficulty", 0) == 1,
           "未解锁高层被拒时 chaos_tower_max_difficulty 必须保持 1");
 
-      // 2) 解锁 2 层并通过 0x2438 选定 2 层后，发送默认难度 1 的 0xD20F：成功建塔且难度为 2
+      // 用例 A：解锁 2 层并选定 2 层后，发送默认难度 1 的 0xD20F，验证全链路难度同步与终层翻牌解锁
       dao.upsertProgressionState(gateCharId, "chaos_tower_max_difficulty", "2", 2);
+      session.villageEntry(false);
       sendSelectDifficulty(ctx.database(), session, 2);
+      session.villageEntry(true);
       check(
           dao.loadProgressionLevel(gateCharId, "chaos_tower_difficulty", 0) == 2,
           "0x2438 选定已解锁 2 层必须持久化成功");
@@ -279,11 +296,58 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
       check(session.stageRoom().combat().hasTower(), "成功进入混沌之塔后必须绑定塔实例");
       ChaosTower activeTower = session.stageRoom().combat().tower();
       check(activeTower != null && activeTower.difficulty() == 2, "默认 0xD20F 必须生效已选的 2 层难度");
+      check(session.dungeonDifficulty() == 2, "会话 dungeonDifficulty 必须同步为有效塔难度 2");
       check(
           Math.abs(activeTower.rule().attack() - 2.0) < 1e-6,
           "2 层混沌之塔怪物倍率必须与 2 层配置一致");
 
-      // 3) 工厂层纵深校验：上限恢复为 1 时直接调五参数 ChaosTower.create 请求 3 层抛出 IllegalArgumentException
+      // 验证 StartStage(36249) 与 SyncChaosTower(0x73D2) 下发的难度均为 2
+      WireFrame startFrame =
+          enterFrames.stream().filter(f -> f.opcode() == 36249).findFirst().orElse(null);
+      check(startFrame != null, "进入混沌之塔必须下发 StartStage(36249)");
+      NativeWireCodec.Decoded startDecoded =
+          StageLifecycleNativeCodec.decode(36249, startFrame.body());
+      check(asLong(startDecoded.values(), "Difficulty") == 2L, "StartStage(36249) 难度必须为 2");
+
+      WireFrame syncFrame =
+          enterFrames.stream()
+              .filter(f -> f.opcode() == ChaosTower.OP_SYNC_CHAOS_TOWER)
+              .findFirst()
+              .orElse(null);
+      check(syncFrame != null, "进入混沌之塔必须下发 SyncChaosTower(0x73D2)");
+      Map<String, Object> syncInfo =
+          asMap(
+              NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, syncFrame.body())
+                  .values(),
+              "Info");
+      check(asLong(syncInfo, "Difficulty") == 2L, "SyncChaosTower(0x73D2) 难度必须为 2");
+
+      // 通关第 20 层 -> stage_settlement_run.difficulty 为 HARD -> StageSettlementSync.claim 翻牌成功 -> 解锁 3 层
+      advanceToLastFloor(activeTower);
+      var combat = session.stageRoom().combat();
+      var settlementField = combat.getClass().getDeclaredField("settlement");
+      settlementField.setAccessible(true);
+      Object settlement = settlementField.get(combat);
+      var publish = settlement.getClass().getDeclaredMethod("publish");
+      publish.setAccessible(true);
+      publish.invoke(settlement);
+      activeTower.prepareSettlement(ctx, session);
+
+      StageSettlementDao settlementDao = new StageSettlementDao(ctx.database());
+      StageSettlementDao.Run run = settlementDao.find(gateCharId, session.dungeonRunId());
+      check(run != null && "HARD".equals(run.difficulty()), "2 层终层结算 stage_settlement_run.difficulty 必须为 HARD");
+
+      activeTower.reserveServiceSlot(session);
+      new StageSettlementSync(ctx).claim(session, new PacketWriter().u32(0).toByteArray());
+      StageSettlementDao.Run claimedRun = settlementDao.find(gateCharId, session.dungeonRunId());
+      check(
+          claimedRun != null && Integer.valueOf(0).equals(claimedRun.chosenIndex()),
+          "会话难度与结算难度一致时 StageSettlementSync.claim 必须成功翻牌领奖");
+      check(
+          dao.loadProgressionLevel(gateCharId, "chaos_tower_max_difficulty", 0) == 3,
+          "2 层通关结算后 chaos_tower_max_difficulty 必须推进为 3");
+
+      // 工厂层纵深校验：上限恢复为 1 时直接调五参数 ChaosTower.create 请求 3 层抛出 IllegalArgumentException
       dao.upsertProgressionState(gateCharId, "chaos_tower_max_difficulty", "1", 1);
       boolean factoryRejected = false;
       try {
@@ -292,6 +356,46 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
         factoryRejected = true;
       }
       check(factoryRejected, "工厂层 ChaosTower.create 在上限为 1 时请求 3 层必须抛出 IllegalArgumentException");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testOverTierSettlementDoesNotLaunderUnlock(
+      GameContext ctx, P12WaveStateDao dao, Path resDir) throws Exception {
+    ctx.accounts().findOrCreate("tower_launder_user", "");
+    var role = ctx.characters().create("tower_launder_user", 0, "TowerLaunderGuard", 1, 60, null, null);
+    int charId = (int) role.id();
+    dao.upsertProgressionState(charId, "chaos_tower_max_difficulty", "1", 1);
+
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("tower-launder", channel, Stage.GAME);
+      session.characterId(charId);
+      session.playerSerial(3009);
+      session.currentStage(ChaosTower.ID);
+      session.dungeonDifficulty(1);
+      session.dungeonRunId("over-tier-run-1");
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 5_000L);
+
+      var combat = session.stageRoom().combat();
+      var settlementField = combat.getClass().getDeclaredField("settlement");
+      settlementField.setAccessible(true);
+      Object settlement = settlementField.get(combat);
+      var publish = settlement.getClass().getDeclaredMethod("publish");
+      publish.setAccessible(true);
+      publish.invoke(settlement);
+
+      // 用例 D：角色上限为 1，强制以 clearedTier=3 调用 TowerSettlement.prepare，严禁洗白推进解锁上限
+      List<TowerSettlement.Reward> rewards = ChaosTower.plan(resDir).rewards().get("R1");
+      TowerSettlement.prepare(ctx, session, "R1", rewards, 60, 3);
+      check(
+          dao.loadProgressionLevel(charId, "chaos_tower_max_difficulty", 0) == 1,
+          "越级结算 clearedTier=3 时 chaos_tower_max_difficulty 必须保持 1，绝不得洗白升至 3 或 4");
+      StageSettlementDao.Run run = new StageSettlementDao(ctx.database()).find(charId, "over-tier-run-1");
+      check(
+          run != null && "VERY_HARD".equals(run.difficulty()),
+          "TowerSettlement.prepare 必须使用 clearedTier 映射结算难度名 VERY_HARD");
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -604,6 +708,9 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
       st.execute(
+          "INSERT OR REPLACE INTO character_progression(character_id, skill_points) VALUES ("
+              + characterId + ", 10)");
+      st.execute(
           "INSERT OR REPLACE INTO character_stage_license"
               + "(character_id, stage_id, difficulty, oid, license_type, source) VALUES "
               + "(" + characterId + ", 'TestVillage', 'NORMAL', " + (10_000 + characterId) + ", 'OPEN', 'test'),"
@@ -732,11 +839,21 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
           "CREATE TABLE IF NOT EXISTS StageInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Type TEXT, "
               + "StageType TEXT, Enable TEXT, EnterLevels TEXT, EnterLevelRange TEXT, "
               + "MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT, Level TEXT, "
-              + "IsStageLevelByPlayer TEXT, MaxDailyPlayCount TEXT, RandomSector_Enable TEXT, src_file TEXT)");
+              + "IsStageLevelByPlayer TEXT, MaxDailyPlayCount TEXT, RandomSector_Enable TEXT, "
+              + "ClearExp INTEGER DEFAULT 0, ClearGold INTEGER DEFAULT 0, RecommandLevel TEXT DEFAULT '60', "
+              + "QuickServiceNpcPosition TEXT DEFAULT '', src_file TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS StageDifficultySettingInfo (row_id INTEGER PRIMARY KEY, "
+              + "Id TEXT, StageClearBonus_ExpBonusRate TEXT, StageClearBonus_GoldBonusRate TEXT)");
+      st.execute(
+          "INSERT OR REPLACE INTO StageDifficultySettingInfo(row_id, Id, "
+              + "StageClearBonus_ExpBonusRate, StageClearBonus_GoldBonusRate) VALUES "
+              + "(1,'NORMAL','0','0'),(2,'HARD','0.2','0.2'),(3,'VERY_HARD','0.5','0.5')");
       st.execute(
           "CREATE TABLE IF NOT EXISTS ClassInfo (row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT)");
       st.execute("INSERT OR IGNORE INTO ClassInfo(row_id, ClassType, Id) VALUES (1, 1, 'Warrior')");
       st.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+      st.execute("INSERT OR IGNORE INTO gameplay_setting(key, value) VALUES ('progression.max_level', '70')");
       st.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT, PRIMARY KEY(stage_id, difficulty))");
       st.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
       st.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(quest_id TEXT, event TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
@@ -778,7 +895,36 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
           "CREATE TABLE IF NOT EXISTS npc_vital_race (race_id TEXT PRIMARY KEY, hp_rate REAL)");
       st.execute(
           "CREATE TABLE IF NOT EXISTS ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT, "
-              + "ItemLevel TEXT)");
+              + "ItemLevel TEXT, InventoryTab TEXT, MaxStackCount INTEGER, "
+              + "MaxPossessionLimit INTEGER, EquipInfo_MaxDurability REAL, "
+              + "EquipInfo_EquipPart TEXT DEFAULT '', src_file TEXT DEFAULT '', "
+              + "EquipInfo_Status_key TEXT DEFAULT '', EquipInfo_Status_value TEXT DEFAULT '', "
+              + "EquipInfo_BaseStatusId TEXT DEFAULT '')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_tab_map(tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL, name_cn TEXT NOT NULL, evidence TEXT)");
+      st.execute(
+          "INSERT OR IGNORE INTO inventory_tab_map(tab_value, scope, code, name_cn, evidence) VALUES (2, 'ROLE', 'CONSUME', '消耗', 'test')");
+      st.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_progression(character_id INTEGER PRIMARY KEY, skill_points INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_exp_event(character_id INTEGER NOT NULL, event_key TEXT NOT NULL, source TEXT NOT NULL, amount INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(character_id, event_key, source))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_exp_curve(level INTEGER PRIMARY KEY, required_exp INTEGER NOT NULL)");
+      st.execute(
+          "INSERT OR IGNORE INTO character_exp_curve(level, required_exp) VALUES (60, 100000), (70, 1000000)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS item_detail (equip_id INTEGER PRIMARY KEY,item_def_id TEXT NOT NULL,name_key TEXT,name_cn TEXT,icon_path TEXT,mesh_path TEXT,item_level INTEGER,grade TEXT,equip_category TEXT,equip_part TEXT,base_status_id TEXT,drop_model_category TEXT,attack_power REAL,uid_lo INTEGER,uid_mid INTEGER,uid_hi INTEGER,src_file TEXT,note TEXT,updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')),status_key TEXT NOT NULL,value REAL NOT NULL,source TEXT NOT NULL,PRIMARY KEY(instance_id,kind,status_key))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,created_at TEXT DEFAULT CURRENT_TIMESTAMP,option_choice TEXT,expire_time TEXT,tab INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute(
+          "INSERT OR IGNORE INTO InventoryExtendLevelInfo(ExpandLevel, SlotSize, CashInventoryNumber, src_file) VALUES (1, 32, 0, 'GeneralInfo_CN.xml')");
       st.execute(
           "CREATE TABLE IF NOT EXISTS account_vip (account_id INTEGER PRIMARY KEY, "
               + "vip_point INTEGER NOT NULL DEFAULT 0, membership_expire TEXT)");
@@ -831,6 +977,20 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
               + "grade TEXT NOT NULL,item_level INTEGER NOT NULL,inventory_id INTEGER,"
               + "PRIMARY KEY(character_id,run_id,card_index,reward_index))");
       st.execute(
+          "CREATE TABLE IF NOT EXISTS stage_settlement_reward_status(character_id INTEGER NOT NULL,"
+              + "run_id TEXT NOT NULL,card_index INTEGER NOT NULL,reward_index INTEGER NOT NULL,"
+              + "status_key TEXT NOT NULL,value REAL NOT NULL,"
+              + "PRIMARY KEY(character_id,run_id,card_index,reward_index,status_key))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS stage_settlement_receipt(character_id INTEGER NOT NULL,"
+              + "run_id TEXT NOT NULL,card_index INTEGER NOT NULL,body BLOB NOT NULL,"
+              + "PRIMARY KEY(character_id,run_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS stage_settlement_policy(key TEXT PRIMARY KEY,"
+              + "value TEXT NOT NULL,source TEXT NOT NULL)");
+      st.execute(
+          "INSERT OR IGNORE INTO stage_settlement_policy VALUES('default_clear_rank','SS','test')");
+      st.execute(
           "CREATE TABLE IF NOT EXISTS solo_run_performance(character_id INTEGER NOT NULL,"
               + "run_id TEXT NOT NULL,kills INTEGER NOT NULL,hits INTEGER NOT NULL,"
               + "deaths INTEGER NOT NULL,score INTEGER NOT NULL,tier TEXT NOT NULL,"
@@ -841,8 +1001,10 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
           "INSERT OR REPLACE INTO stage_difficulty_enum(wire_value,name) VALUES "
               + "(1,'NORMAL'),(2,'HARD'),(3,'VERY_HARD')");
       st.execute(
-          "INSERT OR REPLACE INTO ItemInfo(row_id,Id,Grade,ItemLevel) "
-              + "VALUES (1,'TowerRewardItem','RARE','60')");
+          "INSERT OR REPLACE INTO ItemInfo(row_id,Id,Grade,ItemLevel,InventoryTab,"
+              + "MaxStackCount,MaxPossessionLimit,EquipInfo_MaxDurability) VALUES "
+              + "(1,'TowerRewardItem','RARE','60','CONSUME',99,0,0.0),"
+              + "(2,'Event_Bind_EnhanceStone','RARE','60','CONSUME',999,0,0.0)");
     }
   }
 

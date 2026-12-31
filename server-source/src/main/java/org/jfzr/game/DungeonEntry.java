@@ -119,9 +119,19 @@ public final class DungeonEntry {
     if (!licenses.allowed(character.id(), stage.id(), difficulty)) {
       return reject(gameContext, clientSession, character, 9, "stage difficulty not unlocked");
     }
-    if (org.jfzr.combat.ChaosTower.ID.equals(stage.id())
-        && resolveChaosTowerDifficulty(gameContext, (int) character.id(), inputResult.difficulty()) <= 0) {
-      return reject(gameContext, clientSession, character, 9, "chaos tower difficulty not unlocked");
+    int resolvedDifficultyWire = inputResult.difficulty();
+    String effectiveDifficulty = difficulty;
+    if (org.jfzr.combat.ChaosTower.ID.equals(stage.id())) {
+      int resolved =
+          resolveChaosTowerDifficulty(gameContext, (int) character.id(), inputResult.difficulty());
+      if (resolved <= 0) {
+        return reject(gameContext, clientSession, character, 9, "chaos tower difficulty not unlocked");
+      }
+      resolvedDifficultyWire = resolved;
+      String mapped = licenses.difficulty(resolved);
+      if (mapped != null) {
+        effectiveDifficulty = mapped;
+      }
     }
     if (!inRange(stage.enterLevels(), character.level())) {
       return reject(gameContext, clientSession, character, 15, "outside configured entry level range");
@@ -131,7 +141,7 @@ public final class DungeonEntry {
       return reject(gameContext, clientSession, character, StageLicenseCodec.BLOCK_STAGE,
           "random-sector stage requires persisted route plan");
     }
-    var pose = practiceEntry(gameContext, clientSession, inputResult, character, stage.id(), difficulty);
+    var pose = practiceEntry(gameContext, clientSession, inputResult, character, stage.id(), effectiveDifficulty);
     if (pose == null && !hasEntry(gameContext, stage.id(), (int) character.id(), inputResult.difficulty())) {
       return reject(gameContext, clientSession, character, 15,
           "no frame binding and content not synthesizable");
@@ -148,14 +158,15 @@ public final class DungeonEntry {
     StageLicenseDao.ReturnPoint returnPoint =
         clientSession.villageEntry() ? VillageReturnSync.departure(clientSession) : null;
     Consumption consumption = consumeResources(
-        gameContext, clientSession, character, stage.id(), difficulty, originVillage, returnPoint, mazeCheck,
+        gameContext, clientSession, character, stage.id(), effectiveDifficulty, originVillage, returnPoint, mazeCheck,
         beforeCommit);
     if (consumption == null) {
       return reject(gameContext, clientSession, character, 15, "insufficient entry resources");
     }
-    logAuthorization(character, inputResult, stage, difficulty);
+    logAuthorization(character, inputResult, stage, effectiveDifficulty);
     return deliver(
-        gameContext, clientSession, inputResult, accepted, character, stage, difficulty, pose, mazeCheck, consumption);
+        gameContext, clientSession, inputResult, accepted, character, stage, resolvedDifficultyWire,
+        effectiveDifficulty, pose, mazeCheck, consumption);
   }
 
   public static Consumption authorizeCrossStage(
@@ -231,7 +242,9 @@ public final class DungeonEntry {
       return null;
     }
     var nonMaze = new ParallelMazeRules.EntryCheck(true, "village", null, 0, 0, false);
-    return deliver(game, player, request, accepted, character, stage, difficulty, null, nonMaze, Consumption.NONE);
+    return deliver(
+        game, player, request, accepted, character, stage, request.difficulty(), difficulty, null, nonMaze,
+        Consumption.NONE);
   }
 
   public static boolean allowCrossStage(
@@ -325,6 +338,7 @@ public final class DungeonEntry {
       Consumer<FrameInput> accepted,
       CharacterDao.Character character,
       StageLicenseDao.Stage stage,
+      int difficultyWire,
       String difficulty,
       VerifiedPracticeEntry.Pose pose,
       ParallelMazeRules.EntryCheck mazeCheck,
@@ -333,7 +347,7 @@ public final class DungeonEntry {
       return stage;
     }
     var frame = new FrameInput(
-        context, session, request, character, stage, difficulty, pose, mazeCheck, consumption);
+        context, session, request, character, stage, difficultyWire, difficulty, pose, mazeCheck, consumption);
     try {
       accepted.accept(frame);
     } finally {
@@ -352,6 +366,7 @@ public final class DungeonEntry {
     private final long account;
     private final long role;
     private final int level;
+    private final int difficultyWire;
     private final String difficulty;
     private final VerifiedPracticeEntry.Pose practicePose;
     private final int verifiedMazeStep;
@@ -362,7 +377,7 @@ public final class DungeonEntry {
 
     private FrameInput(
         GameContext context, Session owner, StartStagePacket.Result request,
-        CharacterDao.Character character, StageLicenseDao.Stage destination, String difficulty,
+        CharacterDao.Character character, StageLicenseDao.Stage destination, int difficultyWire, String difficulty,
         VerifiedPracticeEntry.Pose pose, ParallelMazeRules.EntryCheck mazeCheck, Consumption consumption) {
       this.context = context;
       this.owner = owner;
@@ -372,6 +387,7 @@ public final class DungeonEntry {
       this.account = owner.accountId();
       this.role = character.id();
       this.level = character.level();
+      this.difficultyWire = difficultyWire;
       this.difficulty = difficulty;
       this.practicePose = pose;
       this.verifiedMazeStep = mazeCheck.verifiedStep();
@@ -401,7 +417,7 @@ public final class DungeonEntry {
       }
       if (role != player.characterId() || account != player.accountId()
           || !destination.id().equals(player.currentStage())
-          || request.difficulty() != player.dungeonDifficulty()) {
+          || difficultyWire != player.dungeonDifficulty()) {
         throw new IllegalStateException("Entry frame no longer matches the selected stage or role");
       }
     }
@@ -537,11 +553,7 @@ public final class DungeonEntry {
     if (!org.jfzr.combat.ChaosTower.ID.equals(stage)) {
       return hasUsableEntry(gameContext, stage);
     }
-    var resources = java.nio.file.Path.of(gameContext.config().effectiveResourceRoot());
-    var plan = org.jfzr.combat.ChaosTower.plan(resources);
-    int resolved = org.jfzr.combat.ChaosTowerPlanFiles.resolveAuthorizedDifficulty(
-        gameContext.database(), plan, characterId, difficulty);
-    return resolved > 0 && plan.floors().containsKey(resolved);
+    return resolveChaosTowerDifficulty(gameContext, characterId, difficulty) > 0;
   }
 
   private static boolean hasUsableEntry(GameContext game, String stage) {

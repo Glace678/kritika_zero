@@ -235,7 +235,9 @@ final class StageLifecycleRouter {
       throw new IllegalStateException("Session channel inactive before commit");
     }
     StageLicenseDao.Stage currentStage = game.ctx.stageLicenses().stageByHash(request.handle());
-    String difficulty = game.ctx.stageLicenses().difficulty(request.difficulty());
+    int effectiveDifficulty =
+        route != null && route.difficulty() > 0 ? route.difficulty() : request.difficulty();
+    String difficulty = game.ctx.stageLicenses().difficulty(effectiveDifficulty);
     if (currentStage == null || difficulty == null) {
       throw new IllegalStateException("Unknown stage or difficulty during commit preparation");
     }
@@ -251,7 +253,8 @@ final class StageLifecycleRouter {
     state.previousVillage = previousVillage;
     state.previousStage = previousStage;
     state.targetVillage = targetVillage;
-    boolean dungeonReentry = !targetVillage && (!previousVillage || clientSession.dungeonDifficulty() != request.difficulty());
+    boolean dungeonReentry =
+        !targetVillage && (!previousVillage || clientSession.dungeonDifficulty() != effectiveDifficulty);
     if (!entryRecorded && !targetVillage
         && (leavingVillage || request.firstEntry() || request.restart()
             || dungeonReentry || !Objects.equals(previousStage, currentStage.id()))) {
@@ -462,11 +465,13 @@ final class StageLifecycleRouter {
     boolean targetVillage = "VILLAGE".equals(currentStage.type());
     resetEntryFlags(clientSession, currentStage, targetVillage);
 
-    clientSession.dungeonDifficulty(request.difficulty());
+    int effectiveDifficulty =
+        route != null && route.difficulty() > 0 ? route.difficulty() : request.difficulty();
+    clientSession.dungeonDifficulty(effectiveDifficulty);
     clientSession.nextStageEntry(
         tutorialASent && !previousVillage && !Objects.equals(previousStage, currentStage.id()));
     boolean dungeonReentry =
-        !targetVillage && (wasInDungeon || previousDifficulty != request.difficulty());
+        !targetVillage && (wasInDungeon || previousDifficulty != effectiveDifficulty);
     if (!entryRecorded
         && !targetVillage
         && (leavingVillage
@@ -477,14 +482,14 @@ final class StageLifecycleRouter {
       game.ctx.stageLicenses().recordEntry(
           (long) clientSession.characterId(),
           currentStage.id(),
-          game.ctx.stageLicenses().difficulty(request.difficulty()),
+          game.ctx.stageLicenses().difficulty(effectiveDifficulty),
           departureStage,
           returnPoint);
     }
 
     log.info(
         "[dungeon-entry] selected stage={} difficulty={} first={} fromVillage={} gate={} previous={}",
-        currentStage.id(), request.difficulty(), firstEntry, previousVillage,
+        currentStage.id(), effectiveDifficulty, firstEntry, previousVillage,
         request.gateName(), previousStage);
     return route != null
         || leavingVillage

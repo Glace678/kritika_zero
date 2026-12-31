@@ -131,6 +131,12 @@ public final class ChaosTowerPlanFiles {
     }
   }
 
+  public static int loadMaxUnlockedDifficulty(Database db, int characterId, int minDifficulty) {
+    int floor = Math.max(1, minDifficulty);
+    int raw = loadProgressionLevel(db, characterId, "chaos_tower_max_difficulty");
+    return raw > 0 ? raw : floor;
+  }
+
   public static int loadMaxUnlockedDifficulty(
       Database db, int characterId, int minDifficulty, int maxDifficulty) {
     if (db == null || characterId <= 0 || minDifficulty > maxDifficulty) {
@@ -167,21 +173,48 @@ public final class ChaosTowerPlanFiles {
     if (characterId <= 0) {
       return plan.floors().containsKey(requested) ? requested : -1;
     }
-    int minDifficulty = Collections.min(plan.floors().keySet());
-    int maxDifficulty = Collections.max(plan.floors().keySet());
-    int maxUnlocked = loadMaxUnlockedDifficulty(db, characterId, minDifficulty, maxDifficulty);
-    int persisted = loadSelectedDifficulty(db, characterId);
-    int resolved = requested;
-    if ((requested <= 0 || requested == 1)
-        && persisted > 0
-        && persisted <= maxUnlocked
-        && plan.floors().containsKey(persisted)) {
-      resolved = persisted;
+    TreeSet<Integer> tiers = new TreeSet<>(plan.floors().keySet());
+    int minDifficulty = tiers.first();
+    int maxDifficulty = tiers.last();
+    int maxUnlocked =
+        Math.clamp(
+            loadMaxUnlockedDifficulty(db, characterId, minDifficulty), minDifficulty, maxDifficulty);
+    if (requested <= 0 || requested == minDifficulty) {
+      return resolveDefaultDifficulty(db, tiers, characterId, minDifficulty, maxUnlocked);
     }
-    if (!plan.floors().containsKey(resolved) || resolved > maxUnlocked) {
+    if (!plan.floors().containsKey(requested) || requested > maxUnlocked) {
       return -1;
     }
-    return resolved;
+    return requested;
+  }
+
+  static int clampDifficultyToUnlocked(
+      Database db, Plan plan, int characterId, int requested) {
+    if (plan == null || plan.floors().isEmpty() || characterId <= 0) {
+      return requested;
+    }
+    TreeSet<Integer> tiers = new TreeSet<>(plan.floors().keySet());
+    int minDifficulty = tiers.first();
+    int maxDifficulty = tiers.last();
+    int maxUnlocked =
+        Math.clamp(
+            loadMaxUnlockedDifficulty(db, characterId, minDifficulty), minDifficulty, maxDifficulty);
+    if (requested <= 0 || requested == minDifficulty) {
+      return resolveDefaultDifficulty(db, tiers, characterId, minDifficulty, maxUnlocked);
+    }
+    Integer clamped = tiers.floor(Math.min(requested, maxUnlocked));
+    return clamped != null ? clamped : minDifficulty;
+  }
+
+  private static int resolveDefaultDifficulty(
+      Database db, TreeSet<Integer> tiers, int characterId, int minDifficulty, int maxUnlocked) {
+    int persisted = loadSelectedDifficulty(db, characterId);
+    if (persisted <= 0) {
+      return minDifficulty;
+    }
+    int capped = Math.min(persisted, maxUnlocked);
+    Integer floor = tiers.floor(capped);
+    return floor != null ? floor : minDifficulty;
   }
 
   static Packet buildSyncPacket(
