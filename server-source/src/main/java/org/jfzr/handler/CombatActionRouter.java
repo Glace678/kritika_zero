@@ -10,6 +10,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.data.Database;
@@ -21,6 +23,7 @@ import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.QuestSceneSync;
 import org.jfzr.game.ReviveSync;
+import org.jfzr.game.StageSettlementSync;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.Packet;
@@ -605,15 +608,27 @@ public final class CombatActionRouter {
     room.runOnOwner(() -> settleOnOwner(game, clientSession, combat, epoch));
   }
 
+  static final int MAX_SETTLEMENT_OPEN_RETRIES = 3;
+  private static final long[] SETTLEMENT_OPEN_RETRY_DELAYS_MS = {100L, 250L, 500L};
+
   static void settleOnOwner(
       GameHandler game, Session clientSession, org.jfzr.protocol.StageCombatState state, long epoch) {
+    settleOnOwner(game, clientSession, state, epoch, 0);
+  }
+
+  private static void settleOnOwner(
+      GameHandler game,
+      Session clientSession,
+      org.jfzr.protocol.StageCombatState state,
+      long epoch,
+      int retryAttempt) {
     long claim = state.reserveSettlement(epoch);
     if (claim < 0) {
       return;
     }
 
     var tower = state.tower();
-    if (tower != null) {
+    if (tower != null && retryAttempt == 0) {
       try {
         tower.prepareSettlement(game.ctx, clientSession);
       } catch (RuntimeException ex) {
@@ -622,8 +637,51 @@ public final class CombatActionRouter {
         return;
       }
     }
-    game.questSync.stageEvent(clientSession, true, allSectorsCleared(game, clientSession));
-    game.stageSettlement.open(clientSession);
+    if (retryAttempt == 0) {
+      game.questSync.stageEvent(clientSession, true, allSectorsCleared(game, clientSession));
+    }
+    StageSettlementSync.OpenOutcome outcome = game.stageSettlement.open(clientSession);
+    if (outcome == StageSettlementSync.OpenOutcome.TRANSIENT_FAILURE) {
+      scheduleSettlementRetry(game, clientSession, state, claim, retryAttempt);
+    }
+  }
+
+  private static void scheduleSettlementRetry(
+      GameHandler game,
+      Session clientSession,
+      org.jfzr.protocol.StageCombatState state,
+      long claim,
+      int retryAttempt) {
+    if (retryAttempt >= MAX_SETTLEMENT_OPEN_RETRIES) {
+      log.error(
+          "[settlement] transient open retries exhausted character={} run={} stage={} attempts={}",
+          clientSession.characterId(), clientSession.dungeonRunId(),
+          clientSession.currentStage(), retryAttempt);
+      return;
+    }
+    var room = clientSession.stageRoom();
+    var channel = clientSession.channel();
+    if (room == null || room.combat() != state || channel == null
+        || !channel.isActive() || clientSession.shutdownRequested()) {
+      log.warn("[settlement] transient open retry aborted due to inactive session character={} run={}",
+          clientSession.characterId(), clientSession.dungeonRunId());
+      return;
+    }
+    state.retrySettlement(claim);
+    int nextAttempt = retryAttempt + 1;
+    long delayMillis = SETTLEMENT_OPEN_RETRY_DELAYS_MS[
+        Math.min(retryAttempt, SETTLEMENT_OPEN_RETRY_DELAYS_MS.length - 1)];
+    log.warn("[settlement] scheduling transient open retry {}/{} in {}ms character={} run={} stage={}",
+        nextAttempt, MAX_SETTLEMENT_OPEN_RETRIES, delayMillis,
+        clientSession.characterId(), clientSession.dungeonRunId(), clientSession.currentStage());
+    try {
+      channel.eventLoop().schedule(
+          () -> room.runOnOwner(() -> settleOnOwner(game, clientSession, state, claim, nextAttempt)),
+          delayMillis, TimeUnit.MILLISECONDS);
+    } catch (RejectedExecutionException closing) {
+      log.warn("[settlement] retry scheduling skipped because event loop is closing character={} run={}",
+          clientSession.characterId(), clientSession.dungeonRunId());
+    }
   }
 
   private static boolean allSectorsCleared(GameHandler game, Session clientSession) {
