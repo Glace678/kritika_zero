@@ -171,27 +171,21 @@ final class StockPetCatalog {
         || !TradeModels.tableExists(connection, "p12_content_shop_item")) {
       return null;
     }
-    if (allowedShopRowIds != null && allowedShopRowIds.isEmpty()) {
-      return null;
-    }
-    boolean filterByShop = allowedShopRowIds != null;
-    if (!canQueryContentShop(connection, filterByShop, online)) {
+    if (!canQueryContentShop(connection, false, online)) {
       return null;
     }
     if (online && !TradeModels.tableExists(connection, "inventory_tab_map")) {
       throw new BusinessRejectionException("Missing inventory_tab_map for online pet shop");
     }
-    ActorProfile actor = (online || filterByShop) ? readActorProfile(connection, characterId, online) : null;
-    String sql = buildContentShopSql(filterByShop, allowedShopRowIds);
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      bindAllowedShopRowIds(query, allowedShopRowIds);
-      try (ResultSet rows = query.executeQuery()) {
-        while (rows.next()) {
-          PetOffer matched =
-              matchContentOfferRow(connection, rows, itemHash, actor, tierAttackPower, online);
-          if (matched != null) {
-            return matched;
-          }
+    ActorProfile actor = online ? readActorProfile(connection, characterId, online) : null;
+    String sql = buildContentShopSql(false, null);
+    try (PreparedStatement query = connection.prepareStatement(sql);
+        ResultSet rows = query.executeQuery()) {
+      while (rows.next()) {
+        PetOffer matched =
+            matchContentOfferRow(connection, rows, itemHash, actor, tierAttackPower, online);
+        if (matched != null) {
+          return matched;
         }
       }
     }
@@ -392,13 +386,16 @@ final class StockPetCatalog {
   }
 
   private static String buildShopFilterClause(String column, List<Integer> allowedShopRowIds) {
+    if (!"si.Shop_row_id".equals(column) && !"s.row_id".equals(column)) {
+      throw new IllegalArgumentException("Unsupported shop filter column: " + column);
+    }
     if (allowedShopRowIds == null) {
       return "";
     }
     if (allowedShopRowIds.isEmpty()) {
       return "AND 1 = 0 ";
     }
-    StringBuilder clause = new StringBuilder("AND si.Shop_row_id IN (");
+    StringBuilder clause = new StringBuilder("AND ").append(column).append(" IN (");
     for (int index = 0; index < allowedShopRowIds.size(); index++) {
       if (index > 0) {
         clause.append(", ");
@@ -407,16 +404,6 @@ final class StockPetCatalog {
     }
     clause.append(") ");
     return clause.toString();
-  }
-
-  private static void bindAllowedShopRowIds(
-      PreparedStatement query, List<Integer> allowedShopRowIds) throws SQLException {
-    if (allowedShopRowIds == null) {
-      return;
-    }
-    for (int index = 0; index < allowedShopRowIds.size(); index++) {
-      query.setInt(index + 1, allowedShopRowIds.get(index));
-    }
   }
 
   private static ActorProfile readActorProfile(

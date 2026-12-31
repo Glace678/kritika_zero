@@ -11,6 +11,7 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -34,6 +35,7 @@ public final class L147StockPetCatalogHardeningTest {
     verifyOnlineRejectsContentShopOnlyPet();
     verifyOnlineValidStockPetAdoptionSucceeds();
     verifyEmptyAndNullAllowedShopFiltersAreRejectedWithoutSqlException();
+    verifyBuildShopFilterClauseColumnWhitelistAndContentShopSql();
     verifyOfflineContentShopFallbackAndExplicitShopWhitelist();
     System.out.println("L147StockPetCatalogHardeningTest PASS: 全部在线宠物目录权威与空过滤集合加固断言通过");
   }
@@ -124,10 +126,60 @@ public final class L147StockPetCatalogHardeningTest {
           () -> invokeResolvePetOffer(db, CHAR_ID, petHash, null, 2000L, true),
           "online=true 且 allowedShopRowIds 为 null 时必须抛出 BusinessRejectionException");
 
-      String emptyClause = invokeBuildShopFilterClause(List.of());
-      require("AND 1 = 0 ".equals(emptyClause), "buildShopFilterClause(List.of()) 必须返回 AND 1 = 0 防呆子句");
+      String emptyClause = invokeBuildShopFilterClause("si.Shop_row_id", List.of());
+      require(
+          "AND 1 = 0 ".equals(emptyClause),
+          "buildShopFilterClause(\"si.Shop_row_id\", List.of()) 必须返回 AND 1 = 0 防呆子句");
+      String emptyContentClause = invokeBuildShopFilterClause("s.row_id", List.of());
+      require(
+          "AND 1 = 0 ".equals(emptyContentClause),
+          "buildShopFilterClause(\"s.row_id\", List.of()) 必须返回 AND 1 = 0 防呆子句");
       Object stockResult = invokeFindInStockShop(db, CHAR_ID, petHash, List.of(), 2000L, true);
       require(stockResult == null, "findInStockShop 收到空列表时必须短路返回 null");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyBuildShopFilterClauseColumnWhitelistAndContentShopSql() throws Exception {
+    require("".equals(invokeBuildShopFilterClause("si.Shop_row_id", null)), "null 过滤集合应返回空串");
+    require("".equals(invokeBuildShopFilterClause("s.row_id", null)), "s.row_id + null 过滤集合应返回空串");
+    require(
+        "AND si.Shop_row_id IN (?, ?) ".equals(invokeBuildShopFilterClause("si.Shop_row_id", List.of(10, 20))),
+        "si.Shop_row_id 列参应拼接对应 IN 子句");
+    require(
+        "AND s.row_id IN (?) ".equals(invokeBuildShopFilterClause("s.row_id", List.of(10))),
+        "s.row_id 列参应拼接对应 IN 子句");
+
+    assertIllegalArgument(
+        () -> invokeBuildShopFilterClause(null, List.of(10)), "null 列名必须抛出 IllegalArgumentException");
+    assertIllegalArgument(
+        () -> invokeBuildShopFilterClause("", List.of(10)), "空列名必须抛出 IllegalArgumentException");
+    assertIllegalArgument(
+        () -> invokeBuildShopFilterClause("si.Shop_row_id; DROP TABLE SellItem", List.of(10)),
+        "非白名单注入列名必须抛出 IllegalArgumentException");
+    assertIllegalArgument(
+        () -> invokeBuildShopFilterClause("other.row_id", null),
+        "即使 allowedShopRowIds 为 null，非白名单列名也必须抛出 IllegalArgumentException");
+
+    String contentSql = invokeBuildContentShopSql(true, List.of(10));
+    require(contentSql.contains("AND s.row_id IN (?) "), "buildContentShopSql(true, [10]) 必须包含 AND s.row_id IN (?)");
+    require(!contentSql.contains("si.Shop_row_id"), "buildContentShopSql 不得引用不存在的别名 si.Shop_row_id");
+
+    Path dbPath = Files.createTempFile("l147-content-sql-", ".db");
+    try (Database db = openStockShopDatabase(dbPath, 65, 1)) {
+      exec(
+          db,
+          "INSERT INTO p12_content_shop_item(shop_entry_id, shop_id, output_item_id, category, price, stack_count, source_xml) "
+              + "VALUES ('pet:canon', 'CanonPetShop', 'Pet_Canon', 'PET', 500, 1, 'test.xml')");
+      try (Connection conn = db.open();
+          PreparedStatement stmt = conn.prepareStatement(contentSql)) {
+        stmt.setInt(1, 10);
+        try (ResultSet rs = stmt.executeQuery()) {
+          require(rs.next(), "buildContentShopSql(true, [10]) 应在 SQLite 中成功预编译并命中规范商店记录");
+          require("Pet_Canon".equals(rs.getString(2)) && rs.getInt(4) == 10, "返回记录应匹配 s.row_id = 10");
+        }
+      }
     } finally {
       deleteDbFiles(dbPath);
     }
@@ -224,11 +276,36 @@ public final class L147StockPetCatalogHardeningTest {
     }
   }
 
-  private static String invokeBuildShopFilterClause(List<Integer> allowedShopRowIds) throws Exception {
+  private static String invokeBuildShopFilterClause(
+      String column, List<Integer> allowedShopRowIds) throws Exception {
     Class<?> catalog = Class.forName("org.jfzr.feature.StockPetCatalog");
-    Method method = catalog.getDeclaredMethod("buildShopFilterClause", List.class);
+    Method method = catalog.getDeclaredMethod("buildShopFilterClause", String.class, List.class);
     method.setAccessible(true);
-    return (String) method.invoke(null, allowedShopRowIds);
+    try {
+      return (String) method.invoke(null, column, allowedShopRowIds);
+    } catch (InvocationTargetException ex) {
+      Throwable cause = ex.getCause();
+      if (cause instanceof Exception e) {
+        throw e;
+      }
+      throw ex;
+    }
+  }
+
+  private static String invokeBuildContentShopSql(
+      boolean filterByShop, List<Integer> allowedShopRowIds) throws Exception {
+    Class<?> catalog = Class.forName("org.jfzr.feature.StockPetCatalog");
+    Method method = catalog.getDeclaredMethod("buildContentShopSql", boolean.class, List.class);
+    method.setAccessible(true);
+    try {
+      return (String) method.invoke(null, filterByShop, allowedShopRowIds);
+    } catch (InvocationTargetException ex) {
+      Throwable cause = ex.getCause();
+      if (cause instanceof Exception e) {
+        throw e;
+      }
+      throw ex;
+    }
   }
 
   private static StockActionResult invokeAdoptPet(
@@ -395,6 +472,19 @@ public final class L147StockPetCatalogHardeningTest {
   @FunctionalInterface
   private interface ThrowingSupplier {
     Object get() throws Exception;
+  }
+
+  private static void assertIllegalArgument(ThrowingSupplier action, String message) {
+    try {
+      action.get();
+    } catch (IllegalArgumentException expected) {
+      return;
+    } catch (Exception other) {
+      throw new AssertionError(
+          "预期抛出 IllegalArgumentException 却抛出 " + other.getClass().getName() + ": " + message,
+          other);
+    }
+    throw new AssertionError("预期抛出 IllegalArgumentException 但未抛出: " + message);
   }
 
   private static void assertBusinessRejection(ThrowingSupplier action, String message) {
