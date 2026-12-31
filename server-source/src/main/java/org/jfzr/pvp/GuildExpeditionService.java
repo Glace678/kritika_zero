@@ -115,13 +115,12 @@ public final class GuildExpeditionService {
 
   public static final int DEFAULT_MIN_SIEGE_GUILD_LEVEL = 3;
   public static final long SIEGE_REWARD_COINS = 100L;
-  public static final long DEFAULT_DONATE_GOLD_PER_POINT = 100L;
-  public static final int DEFAULT_MAX_WEEKLY_DONATE_POINT = 100_000;
+  public static final long SIEGE_DONATE_GOLD_PER_POINT = 100L;
+  public static final long DEFAULT_DONATE_GOLD_PER_POINT = SIEGE_DONATE_GOLD_PER_POINT;
+  public static final int MAX_WEEKLY_DONATE_POINT = 10_000;
+  public static final int DEFAULT_MAX_WEEKLY_DONATE_POINT = MAX_WEEKLY_DONATE_POINT;
   public static final int DEFAULT_MAX_SIEGE_ZONE_ID = 1_000;
   public static final int DEFAULT_MAX_SIEGE_BID_POINT = 10_000_000;
-  private static final int MAX_SINGLE_DONATE_POINT = DEFAULT_MAX_WEEKLY_DONATE_POINT;
-  public static final long SIEGE_DONATE_GOLD_PER_POINT = 100L;
-  public static final int MAX_WEEKLY_DONATE_POINT = 10_000;
   private static final int MAX_BANNED_SKILLS = 10;
   private static final int SIEGE_AUTHORITY_BIT = 1;
   private static final int NATIVE_TRAILER_BYTES = 3;
@@ -358,18 +357,6 @@ public final class GuildExpeditionService {
     }
     try (Statement stmt = conn.createStatement()) {
       stmt.execute("ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + columnDef);
-    }
-    ensureColumn(conn, "guild_siege_stats", "weekly_donate_week_key", "TEXT NOT NULL DEFAULT ''");
-    ensureColumn(conn, "guild_siege_member_progress", "weekly_week_key", "TEXT NOT NULL DEFAULT ''");
-  }
-
-  private static void ensureColumn(
-      Connection conn, String table, String column, String definition) throws SQLException {
-    if (hasColumn(conn, table, column)) {
-      return;
-    }
-    try (Statement stmt = conn.createStatement()) {
-      stmt.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
     }
   }
 
@@ -2490,7 +2477,7 @@ public final class GuildExpeditionService {
       return;
     }
     int amount = readLeInt(body, 0);
-    if (amount <= 0 || amount > MAX_SINGLE_DONATE_POINT) {
+    if (amount <= 0) {
       overrides.put("Result", 1);
       return;
     }
@@ -2507,7 +2494,7 @@ public final class GuildExpeditionService {
             conn, DEFAULT_MAX_WEEKLY_DONATE_POINT, Integer.MAX_VALUE,
             "SiegeMaxWeeklyDonatePoint", "MaxWeeklyDonateSiegePoint");
         long currentWeekly = readMemberWeeklyDonate(conn, ctx.guildId(), characterId, cycleKey);
-        if (currentWeekly + amount > maxWeeklyDonate) {
+        if (currentWeekly + (long) amount > maxWeeklyDonate) {
           throw new BusinessRejectionException("DONATE_LIMIT_EXCEEDED");
         }
         long goldPerPoint = readGuildRulePositiveLong(
@@ -2685,7 +2672,7 @@ public final class GuildExpeditionService {
         ensureSchema(conn);
         overrides.put("OidGuild", (long) ctx.guildId());
         if (!isZoneOccupiedByGuild(conn, zoneId, ctx.guildId())) {
-          throw new BusinessRejectionException("NOT_OCCUPIED");
+          throw new BusinessRejectionException("NOT_ATTENDED");
         }
         String attended = loadAttendedZones(conn, ctx.guildId(), characterId);
         if (!hasAttendedZone(attended, zoneId, cycleKey)) {
@@ -2726,8 +2713,6 @@ public final class GuildExpeditionService {
         overrides.put("Result", 4);
       } else if ("NOT_ATTENDED".equals(reason)) {
         overrides.put("Result", 3);
-      } else if ("ZONE_NOT_OCCUPIED".equals(reason)) {
-        overrides.put("Result", 5);
       } else {
         overrides.put("Result", 2);
       }
