@@ -613,7 +613,27 @@ public final class AdminControlPlaneRegression {
       int port = plain.port();
       base = URI.create("http://127.0.0.1:" + port);
       try {
-        var res = post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, 200);
+        int plainPort = plain.port();
+        String host = "127.0.0.1:" + plainPort;
+        String httpGet = rawHttpGet(plainPort, host, "http://" + host);
+        check(httpGet.startsWith("HTTP/1.1 200"), "default secureCookie=false allows http origin GET");
+        String httpsGet = rawHttpGet(plainPort, host, "https://" + host);
+        check(
+            httpsGet.startsWith("HTTP/1.1 403") && httpsGet.contains("access_denied"),
+            "default secureCookie=false rejects https origin GET");
+
+        String loginBody = "user=admin&password=" + TEST_PASSWORD;
+        String httpLogin = rawHttpPost(plainPort, "/api/login", host, "http://" + host, loginBody);
+        check(
+            httpLogin.startsWith("HTTP/1.1 200") && !httpLogin.contains("; Secure"),
+            "default secureCookie=false allows http origin login without Secure cookie");
+        String httpsLogin =
+            rawHttpPost(plainPort, "/api/login", host, "https://" + host, loginBody);
+        check(
+            httpsLogin.startsWith("HTTP/1.1 403") && httpsLogin.contains("access_denied"),
+            "default secureCookie=false rejects https origin login");
+
+        var res = post("/api/login", null, loginBody, 200);
         String cookie = res.headers().firstValue("Set-Cookie").orElseThrow();
         check(!cookie.contains("Secure"), "default login cookie omits Secure");
 
@@ -633,8 +653,6 @@ public final class AdminControlPlaneRegression {
             200);
 
         post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, httpsOrigin, 403);
-        String httpsGet = rawHttpGet(port, "127.0.0.1:" + port, httpsOrigin);
-        check(httpsGet.startsWith("HTTP/1.1 403"), "default secureCookie=false rejects https origin");
       } finally {
         base = savedBase;
       }
@@ -777,19 +795,29 @@ public final class AdminControlPlaneRegression {
 
   private static String rawHttpPost(int port, String hostHeader, String path, String body)
       throws Exception {
+    return rawHttpPost(port, path, hostHeader, null, body);
+  }
+
+  private static String rawHttpPost(
+      int port, String path, String hostHeader, String originHeader, String body) throws Exception {
     byte[] payload = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
     try (var sock = new Socket("127.0.0.1", port)) {
       sock.setSoTimeout(3000);
       var req = new StringBuilder();
       req.append("POST ").append(path).append(" HTTP/1.1\r\n");
       req.append("Host: ").append(hostHeader).append("\r\n");
+      if (originHeader != null) {
+        req.append("Origin: ").append(originHeader).append("\r\n");
+      }
       req.append("Content-Type: application/x-www-form-urlencoded\r\n");
       req.append("Content-Length: ").append(payload.length).append("\r\n");
       req.append("Connection: close\r\n\r\n");
-      sock.getOutputStream().write(req.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
-      sock.getOutputStream().write(payload);
-      sock.getOutputStream().flush();
-      return new String(sock.getInputStream().readAllBytes());
+      var out = sock.getOutputStream();
+      out.write(req.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      out.write(payload);
+      out.flush();
+      return new String(
+          sock.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
     }
   }
 
@@ -1042,27 +1070,48 @@ public final class AdminControlPlaneRegression {
         var api = AdminControlPlane.configured(db, new SessionManager())) {
       check(api != null, "configured non-loopback started");
       int boundPort = api.port();
+      String host = "127.0.0.1:" + boundPort;
       String spoofed = rawHttpGet(boundPort, "evil.attacker.example:" + boundPort, null);
       check(spoofed.startsWith("HTTP/1.1 403") && spoofed.contains("access_denied"), "spoofed host 403");
       String badOrigin =
-          rawHttpGet(
-              boundPort, "127.0.0.1:" + boundPort, "http://evil.attacker.example:" + boundPort);
+          rawHttpGet(boundPort, host, "http://evil.attacker.example:" + boundPort);
       check(badOrigin.startsWith("HTTP/1.1 403"), "spoofed origin 403");
-      String httpsOrigin = "https://127.0.0.1:" + boundPort;
-      String httpOrigin = "http://127.0.0.1:" + boundPort;
+      String httpsOrigin = "https://" + host;
+      String httpOrigin = "http://" + host;
       String evilHttpsOrigin = "https://evil.attacker.example:" + boundPort;
-      String badHttpOrigin = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, httpOrigin);
-      check(badHttpOrigin.startsWith("HTTP/1.1 403"), "secureCookie rejects http origin GET");
-      String badEvilHttpsOrigin = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, evilHttpsOrigin);
-      check(badEvilHttpsOrigin.startsWith("HTTP/1.1 403"), "secureCookie rejects evil https origin");
-      String valid = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, null);
+      String badHttpsOrigin = rawHttpGet(boundPort, host, evilHttpsOrigin);
+      check(
+          badHttpsOrigin.startsWith("HTTP/1.1 403") && badHttpsOrigin.contains("access_denied"),
+          "cross-site https origin 403");
+      String httpOriginGet = rawHttpGet(boundPort, host, httpOrigin);
+      check(
+          httpOriginGet.startsWith("HTTP/1.1 403") && httpOriginGet.contains("access_denied"),
+          "secureCookie=true rejects http origin GET");
+      String httpsOriginGet = rawHttpGet(boundPort, host, httpsOrigin);
+      check(httpsOriginGet.startsWith("HTTP/1.1 200"), "secureCookie=true allows https origin GET");
+      String valid = rawHttpGet(boundPort, host, null);
       check(valid.startsWith("HTTP/1.1 200"), "valid host 200");
 
+      String loginBody = "user=admin&password=" + password;
+      String httpsOriginLogin = rawHttpPost(boundPort, "/api/login", host, httpsOrigin, loginBody);
+      check(
+          httpsOriginLogin.startsWith("HTTP/1.1 200") && httpsOriginLogin.contains("; Secure"),
+          "secureCookie=true allows https origin login with Secure cookie");
+      String httpOriginLogin = rawHttpPost(boundPort, "/api/login", host, httpOrigin, loginBody);
+      check(
+          httpOriginLogin.startsWith("HTTP/1.1 403") && httpOriginLogin.contains("access_denied"),
+          "secureCookie=true rejects http origin login");
+      String evilHttpsOriginLogin =
+          rawHttpPost(boundPort, "/api/login", host, evilHttpsOrigin, loginBody);
+      check(
+          evilHttpsOriginLogin.startsWith("HTTP/1.1 403")
+              && evilHttpsOriginLogin.contains("access_denied"),
+          "secureCookie=true rejects cross-site https origin login");
+
       base = URI.create("http://127.0.0.1:" + boundPort);
-      post("/api/login", null, "user=admin&password=" + password, httpOrigin, 403);
-      post("/api/login", null, "user=admin&password=" + password, evilHttpsOrigin, 403);
-      var httpsLoginResp =
-          post("/api/login", null, "user=admin&password=" + password, httpsOrigin, 200);
+      post("/api/login", null, loginBody, httpOrigin, 403);
+      post("/api/login", null, loginBody, evilHttpsOrigin, 403);
+      var httpsLoginResp = post("/api/login", null, loginBody, httpsOrigin, 200);
       String httpsLoginCookie = httpsLoginResp.headers().firstValue("Set-Cookie").orElseThrow();
       check(httpsLoginCookie.contains("; Secure"), "secure cookie on https origin login");
       Matcher httpsCsrf = Pattern.compile("\"csrf\":\"([^\"]+)\"").matcher(httpsLoginResp.body());
@@ -1077,7 +1126,7 @@ public final class AdminControlPlaneRegression {
       String httpsLogoutCookie = httpsLogoutResp.headers().firstValue("Set-Cookie").orElseThrow();
       check(httpsLogoutCookie.contains("; Secure"), "secure cookie on https origin logout");
 
-      var loginResp = post("/api/login", null, "user=admin&password=" + password, 200);
+      var loginResp = post("/api/login", null, loginBody, 200);
       String loginCookie = loginResp.headers().firstValue("Set-Cookie").orElseThrow();
       check(loginCookie.contains("; Secure"), "secure cookie on login");
       Matcher csrf = Pattern.compile("\"csrf\":\"([^\"]+)\"").matcher(loginResp.body());
