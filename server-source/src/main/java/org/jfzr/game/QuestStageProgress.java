@@ -112,9 +112,12 @@ final class QuestStageProgress {
     List<String> entries = clientSession.takeQuestDeaths();
     List<String> summonedStages = clientSession.stageRoom().combat().takeSummonedDeaths();
     CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
+    String runId = clientSession.dungeonRunId();
     if (currentCharacter == null
         || (entries.isEmpty() && summonedStages.isEmpty())
-        || clientSession.villageEntry()) {
+        || clientSession.villageEntry()
+        || runId == null
+        || runId.isBlank()) {
       return;
     }
     Set<String> members = new LinkedHashSet<>();
