@@ -27,6 +27,7 @@ public final class L135StockIdentityCustodyTest {
     testDuplicateCustodyRejectedAcrossAllSixExternalTables();
     testSingleCustodyInExternalTableAndAbsentZeroCheck();
     testReleasedRecordsDoNotTriggerFalsePositive();
+    testAssertSoldToBuyBackCustodySemantics();
     System.out.println("PASS L135StockIdentityCustodyTest checks=" + checks);
   }
 
@@ -152,6 +153,59 @@ public final class L135StockIdentityCustodyTest {
     }
   }
 
+  private static void testAssertSoldToBuyBackCustodySemantics() throws Exception {
+    long serialHi = BASE_UID >>> 32;
+    long serialLo = BASE_UID & 0xFFFFFFFFL;
+
+    try (Connection conn = openMemoryDb()) {
+      createCharacterInventory(conn);
+      createAllOptionalCustodyTables(conn);
+      exec(conn, "INSERT INTO track2_merchant_sale(id, owner, item_id, was_full, serial_lo, serial_hi) VALUES"
+          + "(42, " + OWNER_ID + ", 'Blade_Sold', 1, " + serialLo + ", " + serialHi + ")");
+
+      // Valid: empty bag, total active custody == 1, uniquely owned by ticket 42.
+      StockIdentity.assertSoldToBuyBack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 42L);
+      checks++;
+
+      // Ticket / owner / item / invalid arg mismatches must be rejected.
+      expectRejected(() -> StockIdentity.assertSoldToBuyBack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 99L),
+          "不匹配 ticket 必须被拒绝");
+      expectRejected(() -> StockIdentity.assertSoldToBuyBack(conn, OWNER_ID + 1, BASE_UID, "Blade_Sold", 42L),
+          "不匹配 owner 必须被拒绝");
+      expectRejected(() -> StockIdentity.assertSoldToBuyBack(conn, OWNER_ID, BASE_UID, "Other_Item", 42L),
+          "不匹配 item_id 必须被拒绝");
+      expectRejected(() -> StockIdentity.assertSoldToBuyBack(conn, OWNER_ID, 0L, "Blade_Sold", 42L),
+          "UID=0 必须被拒绝");
+      expectRejected(() -> StockIdentity.assertSoldToBuyBack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 0L),
+          "ticket<=0 必须被拒绝");
+
+      // Concurrent bag row with same UID must be rejected.
+      insertInventoryRow(conn, 50L, OWNER_ID, serialLo, serialHi, "Blade_Sold", 1);
+      expectRejected(() -> StockIdentity.assertSoldToBuyBack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 42L),
+          "背包仍存在同 UID 时必须被拒绝");
+      exec(conn, "DELETE FROM character_inventory WHERE id = 50");
+
+      // Active custody in mail_attachments alongside buyback must be rejected.
+      exec(conn, "INSERT INTO mail_attachments(attach_id, state, item_uid) VALUES(7, 'HELD', " + BASE_UID + ")");
+      expectRejected(() -> StockIdentity.assertSoldToBuyBack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 42L),
+          "邮件托管并存同 UID 时必须被拒绝");
+      exec(conn, "DELETE FROM mail_attachments WHERE attach_id = 7");
+
+      // Active custody ONLY in mail_attachments (no matching buyback ticket) must be rejected.
+      exec(conn, "DELETE FROM track2_merchant_sale WHERE id = 42");
+      exec(conn, "INSERT INTO mail_attachments(attach_id, state, item_uid) VALUES(8, 'HELD', " + BASE_UID + ")");
+      expectRejected(() -> StockIdentity.assertSoldToBuyBack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 42L),
+          "唯一活跃托管归属邮件而非本次回购票据时必须被拒绝");
+      exec(conn, "DELETE FROM mail_attachments WHERE attach_id = 8");
+
+      // was_full=0 row does not satisfy full-stack buyback custody.
+      exec(conn, "INSERT INTO track2_merchant_sale(id, owner, item_id, was_full, serial_lo, serial_hi) VALUES"
+          + "(43, " + OWNER_ID + ", 'Blade_Sold', 0, " + serialLo + ", " + serialHi + ")");
+      expectRejected(() -> StockIdentity.assertSoldToBuyBack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 43L),
+          "was_full=0 不得通过整格出售回购校验");
+    }
+  }
+
   private static Connection openMemoryDb() throws SQLException {
     return DriverManager.getConnection("jdbc:sqlite::memory:");
   }
@@ -177,7 +231,7 @@ public final class L135StockIdentityCustodyTest {
     exec(conn, "CREATE TABLE mail_attachments(attach_id INTEGER PRIMARY KEY, state TEXT NOT NULL, item_uid INTEGER NOT NULL)");
     exec(conn, "CREATE TABLE trade_escrow_items(escrow_id INTEGER PRIMARY KEY, state TEXT NOT NULL, item_uid INTEGER NOT NULL)");
     exec(conn, "CREATE TABLE p14_salvage_recovery(ticket INTEGER PRIMARY KEY, item_serial INTEGER NOT NULL, item_serial_hi INTEGER)");
-    exec(conn, "CREATE TABLE track2_merchant_sale(id INTEGER PRIMARY KEY, was_full INTEGER NOT NULL, serial_lo INTEGER NOT NULL, serial_hi INTEGER NOT NULL)");
+    exec(conn, "CREATE TABLE track2_merchant_sale(id INTEGER PRIMARY KEY, owner INTEGER NOT NULL DEFAULT 101, item_id TEXT NOT NULL DEFAULT 'Blade_Clean', was_full INTEGER NOT NULL, serial_lo INTEGER NOT NULL, serial_hi INTEGER NOT NULL)");
   }
 
   private static void insertInventoryRow(
