@@ -765,3 +765,8 @@ CP340历史正式控制器23步22 exit0，W07失败和消费孤缺保留。CP341
 
  原01–10、30、G01–G60/W01–W10四级证据保持，未达硬门照实留，原版W10未运行，无最终结项。
 原CP340正式23步22 exit0，W07失败。本轮真正自有普通NPC生命展示Bug：新隔离库从完整已验证静态种子复制（113玩家表零、原SHA与0字节WAL和SHM保持，不复制附属文件），原生产GameContext普通创建与真SQLite NpcVitalDao权威1000008，F704索引及6D54显式满血两者 old=1000007（真exit1）→new=1000008（真exit0），中间血量保留原精确旧公式，空、零、未知、短帧、城镇等原行为和源回包不改。现役类拆平，原JDK21 -Xlint:all -Werror实际编译，原W03 12/12同、所有未改JAR成员字节同。无网络绑定、无原版游戏体验。固定AST 长函数1→0、深度0→0。
+
+### CP345 原完整Windows阶段矩阵与精确冻结证据
+
+ 原01–10、30、G01–G60/W01–W10四级证据保持，未达硬门照实留，原版W10未运行，无最终结项。
+正式冻结CP344（dd8fd4008788 / 4b2dc313ad5c），原WIN11_ONECLICK_VERIFY quick=false完整23步骤22 exit0，总exit2；同目录environment/verification实际绑定，W10未运行，逐文件D持久SHA已验证。原W状态W01=partial, W02=passed, W03=partial, W04=partial, W05=not_run, W06=partial, W07=failed, W08=partial, W09=failed, W10=not_run。 同P21原固定AST服务端569→555（另历史缺件1）、生产Java 937物理>450=0；剩余AST未清零。CP344真实普通满血SQLite两布局修复已发布；热启此前合格7.015→6.511s但RSS上升4.39%，<2.5s及更低稳态仍不达，原游戏/全18系统50–100负载未冒称通过。
