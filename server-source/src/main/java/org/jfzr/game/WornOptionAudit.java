@@ -20,6 +20,7 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.PlayerStatusCalculator.Metadata;
 
 public final class WornOptionAudit {
+  private static final String P12_BASE_STATUS_SOURCE = "P12_BASE_STATUS";
   private static final String QUERY = """
       SELECT s.kind, COALESCE(s.source, ''), s.status_key, s.value
         FROM equipment_instance_status AS s
@@ -120,16 +121,18 @@ public final class WornOptionAudit {
         String source = rows.getString(2);
         String key = rows.getString(3);
         double rawValue = readRawDouble(rows, 4);
-        auditedKeys.add(kind + "|" + key);
-        auditDbRow(db, characterId, item, rank, kind, source, key, rawValue, published,
-            metadata, formulaTypes, entries, anomalies);
+        String channel = snapshotChannel(kind, source);
+        if (auditDbRow(db, characterId, item, rank, kind, channel, source, key, rawValue,
+            published, metadata, formulaTypes, entries, anomalies)) {
+          auditedKeys.add(channel + "|" + key);
+        }
       }
     }
     auditSnapshotOnly(db, characterId, item, rank, auditedKeys, metadata, formulaTypes, anomalies);
   }
 
-  private static void auditDbRow(Database db, long characterId, EquipmentSnapshot.Item item,
-      int rank, String kind, String source, String key, double rawValue,
+  private static boolean auditDbRow(Database db, long characterId, EquipmentSnapshot.Item item,
+      int rank, String kind, String channel, String source, String key, double rawValue,
       PlayerStatusCalculator.Result published, Map<String, Metadata> metadata,
       Map<String, String> formulaTypes, List<Entry> entries, List<Anomaly> anomalies) {
     StatusStatBounds.CheckResult check = StatusStatBounds.checkItemValue(
@@ -138,28 +141,44 @@ public final class WornOptionAudit {
       Status status = mapStatus(check.disposition());
       anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, source,
           key, rawValue, status, check.disposition().name()));
-      return;
+      return false;
     }
     float input = (float) rawValue;
-    Float snapshot = "ENHANCE".equals(kind) ? item.enhanceFactors().get(key) : item.status().get(key);
+    Float snapshot = snapshotValue(item, channel, key);
     if (snapshot == null || !Float.isFinite(snapshot)
         || Float.floatToRawIntBits(input) != Float.floatToRawIntBits(snapshot)) {
       anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, source,
           key, rawValue, Status.SNAPSHOT_MISMATCH, "SNAPSHOT_MISMATCH"));
-      return;
+      return false;
     }
-    double contribution = resolveContribution(db, item, rank, kind, key, input);
+    double contribution = resolveContribution(db, item, rank, channel, key, input);
     StatusStatBounds.CheckResult effCheck = StatusStatBounds.checkItemValue(
         key, contribution, metadata.get(key), formulaTypes.get(key), false);
     if (!effCheck.ok()) {
       anomalies.add(new Anomaly(characterId, item.inventoryId(), item.slot(), kind, source,
           key, contribution, mapStatus(effCheck.disposition()), "REJECTED_EFFECTIVE_" + effCheck.disposition().name()));
-      return;
+      return false;
     }
     double panelVal = published != null && published.values().containsKey(key)
         ? published.values().get(key) : 0.0;
     entries.add(new Entry(characterId, item.inventoryId(), item.slot(), kind, source,
         key, input, contribution, panelVal, Status.OK));
+    return true;
+  }
+
+  private static String snapshotChannel(String kind, String source) {
+    if ("STATUS".equals(kind) && P12_BASE_STATUS_SOURCE.equals(source)) {
+      return "BASE";
+    }
+    return kind;
+  }
+
+  private static Float snapshotValue(EquipmentSnapshot.Item item, String channel, String key) {
+    return switch (channel) {
+      case "ENHANCE" -> item.enhanceFactors().get(key);
+      case "BASE" -> item.baseStatus().get(key);
+      default -> item.status().get(key);
+    };
   }
 
   private static void auditSnapshotOnly(Database db, long characterId, EquipmentSnapshot.Item item,
