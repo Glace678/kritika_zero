@@ -36,11 +36,19 @@ public final class GuildDao {
       "CREATE TABLE IF NOT EXISTS guild_rename_cooldown("
           + "guild_id INTEGER PRIMARY KEY, last_renamed_at INTEGER NOT NULL, "
           + "block_expiration_ms INTEGER NOT NULL)";
+  private static final String DDL_INDEX_APPLICATION_CHARACTER =
+      "CREATE INDEX IF NOT EXISTS idx_guild_application_character"
+          + " ON guild_application(character_id)";
+  private static final String DDL_INDEX_INVITATION_CHARACTER =
+      "CREATE INDEX IF NOT EXISTS idx_guild_invitation_character"
+          + " ON guild_invitation(character_id)";
 
   final Database db;
+  private final PendingIndexState pendingIndexes;
 
   public GuildDao(Database inputDb) {
     this.db = inputDb;
+    this.pendingIndexes = inputDb == null ? null : PendingIndexState.forDatabase(inputDb);
   }
 
   static String alivePredicate(Connection connection, String alias) throws SQLException {
@@ -157,6 +165,9 @@ public final class GuildDao {
   <T> T transaction(GuildDao.Work<T> work) {
     Database previous = ACTIVE_DATABASE.get();
     ACTIVE_DATABASE.set(db);
+    if (pendingIndexes != null) {
+      pendingIndexes.ensure(db);
+    }
     try (Connection connection = db.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
       T value = work.run(connection);
       tx.commit();
@@ -168,6 +179,54 @@ public final class GuildDao {
         ACTIVE_DATABASE.remove();
       } else {
         ACTIVE_DATABASE.set(previous);
+      }
+    }
+  }
+
+  private static boolean createPendingIndexes(Connection connection) throws SQLException {
+    boolean hasApplication = hasTable(connection, "guild_application");
+    boolean hasInvitation = hasTable(connection, "guild_invitation");
+    if (!hasApplication && !hasInvitation) {
+      return false;
+    }
+    try (Statement statement = connection.createStatement()) {
+      if (hasApplication) {
+        statement.execute(DDL_INDEX_APPLICATION_CHARACTER);
+      }
+      if (hasInvitation) {
+        statement.execute(DDL_INDEX_INVITATION_CHARACTER);
+      }
+    }
+    return hasApplication && hasInvitation;
+  }
+
+  private static final class PendingIndexState {
+    private static final WeakHashMap<Database, PendingIndexState> DATABASES = new WeakHashMap<>();
+    private volatile boolean committed;
+
+    static synchronized PendingIndexState forDatabase(Database database) {
+      return DATABASES.computeIfAbsent(database, ignored -> new PendingIndexState());
+    }
+
+    void ensure(Database database) {
+      if (!committed) {
+        ensureOnce(database);
+      }
+    }
+
+    private synchronized void ensureOnce(Database database) {
+      if (committed) {
+        return;
+      }
+      try (Connection connection = database.open();
+          var tx = new org.jfzr.feature.WriteTxn(connection)) {
+        boolean ready = createPendingIndexes(connection);
+        tx.commit();
+        if (ready) {
+          committed = true;
+        }
+      } catch (Exception failure) {
+        throw new IllegalStateException("Guild pending index initialization failed", failure);
       }
     }
   }
