@@ -95,6 +95,7 @@ public final class PhaseDEconomyRegression {
       testFallbackTradeTradabilityAndEscrowDia();
       testFallbackAuthCooldownLockAndDisconnect();
       testFallbackTradeStateMachineHardening();
+      testFallbackHardeningAuthVersionCooldownAndConcurrentCommit();
       AuctionExpiryAndPriceRegression.wireStackAndUnifiedLimit();
       testTradeDisconnectAutoCancel(db);
       testTradeConcurrentInviteAntiOverwrite(db);
@@ -1011,8 +1012,11 @@ public final class PhaseDEconomyRegression {
           dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, item[0], item[1], 1));
           check(P12SocialService.currentTrade(1).itemsA().isEmpty(),
               "fallback router rejects prohibited uid=" + item[2]);
-          dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
-          check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) != 0,
+          String blockedTid = P12SocialService.currentTrade(1).tradeId();
+          int blockedVer = fallbackOfferVersion(blockedTid);
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(blockedVer));
+          int blockedLockedVer = fallbackOfferVersion(blockedTid);
+          check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(blockedLockedVer)) != 0,
               "fallback commit rejected after blocked uid=" + item[2]);
           String tid = "phase-d-blocked-" + item[2];
           var before = new P12SocialService.TradeEscrowState(
@@ -1040,16 +1044,15 @@ public final class PhaseDEconomyRegression {
             && P12SocialService.currentTrade(1).itemsB().contains(2001L), "legal items escrowed");
         dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(300, 200));
         dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 40));
-        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-        try {
-          dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
-        } finally {
-          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-        }
         String tradeId = P12SocialService.currentTrade(1).tradeId();
+        int legalVer = fallbackOfferVersion(tradeId);
+        rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(legalVer));
+        int legalLockedVer = fallbackOfferVersion(tradeId);
         check(scalar(db, "SELECT count(*) FROM p12_trade_escrow WHERE trade_id='" + tradeId
             + "' AND state='LOCKED' AND dia_a=200 AND dia_b=40") == 1L, "locked dia persisted");
-        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) == 0, "legal fallback commit");
+        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(legalLockedVer)) == 0,
+            "legal fallback commit");
         check(scalar(db, "SELECT count(*) FROM p12_trade_escrow WHERE trade_id='" + tradeId
             + "' AND state='COMMITTED' AND dia_a=40 AND dia_b=200") == 1L, "committed dia persisted");
         long gA2 = gold(db, 1L);
@@ -1103,12 +1106,14 @@ public final class PhaseDEconomyRegression {
 
         Class<?> settlementsClass = Class.forName("org.jfzr.feature.TradeSettlements");
         Method confirmOrCancel = settlementsClass.getDeclaredMethod("handleTradeConfirmOrCancel",
-            P12WaveStateDao.class, String.class, String.class, int.class, int.class, boolean.class, Map.class);
+            P12WaveStateDao.class, String.class, String.class, int.class, int.class, boolean.class,
+            byte[].class, Map.class);
         confirmOrCancel.setAccessible(true);
 
+        int initVer = fallbackOfferVersion(tradeId);
         Map<String, Object> evilConfirm = new HashMap<>();
         confirmOrCancel.invoke(null, dao, "Carol", tradeId,
-            P12SocialService.OP_TRADE_FIRST_CONFIRM, 3, true, evilConfirm);
+            P12SocialService.OP_TRADE_FIRST_CONFIRM, 3, true, u32s(initVer), evilConfirm);
         check(Integer.valueOf(1).equals(evilConfirm.get("Result")),
             "third-party OP_TRADE_FIRST_CONFIRM rejected");
         check("ESCROW".equals(P12SocialService.currentTrade(1).status()),
@@ -1116,22 +1121,23 @@ public final class PhaseDEconomyRegression {
 
         Map<String, Object> evilCancel = new HashMap<>();
         confirmOrCancel.invoke(null, dao, "Carol", tradeId,
-            P12SocialService.OP_TRADE_CANCEL, 3, true, evilCancel);
+            P12SocialService.OP_TRADE_CANCEL, 3, true, new byte[0], evilCancel);
         check(Integer.valueOf(1).equals(evilCancel.get("Result")),
             "third-party OP_TRADE_CANCEL rejected");
         check(P12SocialService.currentTrade(1) != null
             && "ESCROW".equals(P12SocialService.currentTrade(1).status()),
             "third-party cancel did not roll back trade");
 
-        // 2. Offer modification cooldown blocks immediate confirm, then allows confirm after cooldown.
+        // 2. Offer modification cooldown blocks immediate confirm, then allows confirm after 1000ms floor.
         System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "150");
         try {
           dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(120, 0));
-          int earlyConfirm = dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+          int curVer = fallbackOfferVersion(tradeId);
+          int earlyConfirm = dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(curVer));
           check(earlyConfirm == 1 && "ESCROW".equals(P12SocialService.currentTrade(1).status()),
               "first confirm blocked during offer cooldown");
-          Thread.sleep(200L);
-          dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+          rewindFallbackOfferUpdatedMs(tradeId, 1100L);
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(curVer));
           check("LOCKED".equals(P12SocialService.currentTrade(1).status()),
               "first confirm succeeds after cooldown");
         } finally {
@@ -1144,7 +1150,9 @@ public final class PhaseDEconomyRegression {
         check("LOCKED".equals(P12SocialService.currentTrade(1).status())
             && P12SocialService.currentTrade(1).partnerGold() == 50L,
             "LOCKED trade state and partnerGold unchanged");
-        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) == 0,
+        int lockedVer = fallbackOfferVersion(tradeId);
+        rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+        check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(lockedVer)) == 0,
             "trade commits after cooldown and lock check");
         check(gold(db, 1L) == goldA0 - 70L && gold(db, 2L) == goldB0 + 70L,
             "fallback trade gold conserved");
@@ -1242,11 +1250,12 @@ public final class PhaseDEconomyRegression {
         // Non-strict mode (strict=false) must reject solo first confirm when partnerId == 0.
         Class<?> settlementsClass = Class.forName("org.jfzr.feature.TradeSettlements");
         Method confirmOrCancel = settlementsClass.getDeclaredMethod("handleTradeConfirmOrCancel",
-            P12WaveStateDao.class, String.class, String.class, int.class, int.class, boolean.class, Map.class);
+            P12WaveStateDao.class, String.class, String.class, int.class, int.class, boolean.class,
+            byte[].class, Map.class);
         confirmOrCancel.setAccessible(true);
         Map<String, Object> nonStrictSoloFirst = new HashMap<>();
         confirmOrCancel.invoke(null, dao, "Alice", pendingTid,
-            P12SocialService.OP_TRADE_FIRST_CONFIRM, 1, false, nonStrictSoloFirst);
+            P12SocialService.OP_TRADE_FIRST_CONFIRM, 1, false, u32s(0), nonStrictSoloFirst);
         check(Integer.valueOf(1).equals(nonStrictSoloFirst.get("Result"))
             && "PENDING".equals(P12SocialService.currentTrade(1).status()),
             "非严格模式 partnerId=0 时拒绝单人一确");
@@ -1261,23 +1270,21 @@ public final class PhaseDEconomyRegression {
             "ESCROW 状态收到 OP_TRADE_ANSWER(0) 不会回退为 OPEN");
 
         // Non-strict mode (strict=false) must reject same-party second confirm and LOCKED re-begin.
-        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-        try {
-          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 0
-              && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
-              "Alice 完成一确进入 LOCKED");
-        } finally {
-          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-        }
+        int preLockVer = fallbackOfferVersion(pendingTid);
+        rewindFallbackOfferUpdatedMs(pendingTid, 5000L);
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(preLockVer)) == 0
+            && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
+            "Alice 完成一确进入 LOCKED");
         Map<String, Object> lockedRebeginOut = new HashMap<>();
         P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
             new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Carol")), lockedRebeginOut);
         check(Integer.valueOf(1).equals(lockedRebeginOut.get("Result"))
             && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
             "LOCKED 状态下重发 OP_TRADE_BEGIN 被拒绝且原会话保持 LOCKED");
+        int lockedPendingVer = fallbackOfferVersion(pendingTid);
         Map<String, Object> nonStrictSoloSecond = new HashMap<>();
         confirmOrCancel.invoke(null, dao, "Alice", pendingTid,
-            P12SocialService.OP_TRADE_SECOND_CONFIRM, 1, false, nonStrictSoloSecond);
+            P12SocialService.OP_TRADE_SECOND_CONFIRM, 1, false, u32s(lockedPendingVer), nonStrictSoloSecond);
         check(Integer.valueOf(1).equals(nonStrictSoloSecond.get("Result"))
             && "LOCKED".equals(P12SocialService.currentTrade(1).status())
             && "LOCKED".equals(dao.loadTradeEscrowState(pendingTid)),
@@ -1297,6 +1304,7 @@ public final class PhaseDEconomyRegression {
             dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
             dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
             String raceTid = P12SocialService.currentTrade(1).tradeId();
+            int raceVer = fallbackOfferVersion(raceTid);
             long targetGold = 200L + round;
             byte[] goldBody = u32s((int) targetGold, 0);
             CountDownLatch ready = new CountDownLatch(2);
@@ -1312,7 +1320,7 @@ public final class PhaseDEconomyRegression {
               go.await();
               Map<String, Object> out = new HashMap<>();
               confirmOrCancel.invoke(null, dao, "Alice", raceTid,
-                  P12SocialService.OP_TRADE_FIRST_CONFIRM, 1, true, out);
+                  P12SocialService.OP_TRADE_FIRST_CONFIRM, 1, true, u32s(raceVer), out);
               return out;
             });
             ready.await();
@@ -1343,15 +1351,14 @@ public final class PhaseDEconomyRegression {
             "Alice 放入 200 钻石");
         check(dispatchResult(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(0, 40)) == 0,
             "Bob 放入 40 钻石");
-        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-        try {
-          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 0,
-              "双边放钻后 Alice 一确成功");
-        } finally {
-          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-        }
+        String diaTid = P12SocialService.currentTrade(1).tradeId();
+        int diaVer = fallbackOfferVersion(diaTid);
+        rewindFallbackOfferUpdatedMs(diaTid, 5000L);
+        check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(diaVer)) == 0,
+            "双边放钻后 Alice 一确成功");
+        int diaLockedVer = fallbackOfferVersion(diaTid);
         Map<String, Object> commitReply = dispatchFallback(
-            db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+            db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(diaLockedVer));
         check(((Number) commitReply.get("Result")).intValue() == 0, "双边放钻二确结算成功");
         check(((Number) commitReply.get("DiaFee")).intValue() == 12,
             "双边放钻回显 DiaFee == 12 (200/20 + 40/20)");
@@ -1362,6 +1369,218 @@ public final class PhaseDEconomyRegression {
         check(dA1 == dA0 - 200L + 38L && dB1 == dB0 - 40L + 190L
             && (dA0 + dB0) - (dA1 + dB1) == 12L,
             "回显 DiaFee 与 StockTradeSettlement 数据库实际双边扣税完全一致");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void rewindFallbackOfferUpdatedMs(String tradeId, long ageMs) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_UPDATED_MS");
+    field.setAccessible(true);
+    ((Map<String, Long>) field.get(null)).put(tradeId, System.currentTimeMillis() - ageMs);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int fallbackOfferVersion(String tradeId) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_VERSION");
+    field.setAccessible(true);
+    return ((Map<String, Integer>) field.get(null)).getOrDefault(tradeId, 0);
+  }
+
+  private static void testFallbackHardeningAuthVersionCooldownAndConcurrentCommit() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-phase-d-fallback-sec09-");
+    try (Database db = new Database(dir.resolve("sec09.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+
+        // Group 1 & 2: PENDING OP_TRADE_PUT_ITEM guard + OP_TRADE_ANSWER auth after partnerId binding.
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        String tid1 = P12SocialService.currentTrade(1).tradeId();
+        Map<String, Object> pendingPutAlice = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1)), pendingPutAlice);
+        check(Integer.valueOf(1).equals(pendingPutAlice.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status())
+            && P12SocialService.currentTrade(1).itemsA().isEmpty(),
+            "PENDING 态发起方 OP_TRADE_PUT_ITEM 返回 Result=1 且不切入 ESCROW");
+        Map<String, Object> pendingPutBob = new HashMap<>();
+        P12SocialService.handleWave3(dao, 2, bob, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1)), pendingPutBob);
+        check(Integer.valueOf(1).equals(pendingPutBob.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status())
+            && P12SocialService.currentTrade(1).partnerId() == 2
+            && P12SocialService.currentTrade(1).itemsB().isEmpty(),
+            "PENDING 态受邀方未应答前 OP_TRADE_PUT_ITEM 返回 Result=1 且不切入 ESCROW");
+
+        // Now partnerId == 2 is bound while status is still PENDING.
+        Map<String, Object> aliceAns0 = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_ANSWER, u32s(0)), aliceAns0);
+        check(Integer.valueOf(1).equals(aliceAns0.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "partnerId 绑定后发起方 OP_TRADE_ANSWER(0) 返回 Result=1 且保持 PENDING");
+        Map<String, Object> aliceAns1 = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_ANSWER, u32s(1)), aliceAns1);
+        check(Integer.valueOf(1).equals(aliceAns1.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "partnerId 绑定后发起方 OP_TRADE_ANSWER(1) 返回 Result=1 且保持 PENDING");
+        Method answerMethod = Class.forName("org.jfzr.feature.TradeOfferEdits").getDeclaredMethod(
+            "handleTradeAnswer", P12WaveStateDao.class, int.class, String.class, byte[].class, Map.class);
+        answerMethod.setAccessible(true);
+        Map<String, Object> carolAnswerOut = new HashMap<>();
+        answerMethod.invoke(null, dao, 3, tid1, u32s(0), carolAnswerOut);
+        check(Integer.valueOf(1).equals(carolAnswerOut.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "partnerId 绑定后第三方 OP_TRADE_ANSWER 返回 Result=1 且保持 PENDING");
+
+        // Legitimate invited partner accepts -> OPEN, then test non-participant handleTradePutItem.
+        Map<String, Object> bobAns0 = new HashMap<>();
+        P12SocialService.handleWave3(dao, 2, bob, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_ANSWER, u32s(0)), bobAns0);
+        check(bobAns0.get("Result") == null
+            && "OPEN".equals(P12SocialService.currentTrade(1).status())
+            && fallbackOfferVersion(tid1) == 1,
+            "受邀方 Bob 应答成功进入 OPEN 且版本递增为 1");
+        Method putItemMethod = P12SocialService.class.getDeclaredMethod("handleTradePutItem",
+            P12WaveStateDao.class, int.class, String.class, byte[].class, boolean.class, Map.class);
+        putItemMethod.setAccessible(true);
+        Map<String, Object> carolPutOut = new HashMap<>();
+        putItemMethod.invoke(null, dao, 3, tid1, u32s(0, 0, 0, 1), false, carolPutOut);
+        check(Integer.valueOf(1).equals(carolPutOut.get("Result"))
+            && "OPEN".equals(P12SocialService.currentTrade(1).status())
+            && P12SocialService.currentTrade(1).itemsA().isEmpty()
+            && P12SocialService.currentTrade(1).itemsB().isEmpty(),
+            "非参与者调用 OP_TRADE_PUT_ITEM 返回 Result=1 且不改 itemsA/itemsB");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+
+        // Group 3: 1000ms cooldown floor, expectedVersion optimistic lock, and legacy 0-byte toggle (3000ms).
+        Method resolveCooldown = Class.forName("org.jfzr.feature.TradeSettlements")
+            .getDeclaredMethod("resolveConfirmCooldownMs");
+        resolveCooldown.setAccessible(true);
+        System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
+        try {
+          check(((Number) resolveCooldown.invoke(null)).longValue() == 1000L,
+              "-Djfzr.trade.confirmCooldownMs=0 下回退冷却下限恒为 1000ms");
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+          dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 0));
+          String tid3 = P12SocialService.currentTrade(1).tradeId();
+          int ver3 = fallbackOfferVersion(tid3);
+          rewindFallbackOfferUpdatedMs(tid3, 500L);
+          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(ver3)) == 1
+              && "ESCROW".equals(P12SocialService.currentTrade(1).status()),
+              "500ms < 1000ms 冷却下限时回退一确被拒绝");
+          rewindFallbackOfferUpdatedMs(tid3, 1100L);
+          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 1,
+              "默认关闭旧 0 字节确认时一确被拒绝");
+          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[2]) == 1,
+              "非法长度 2 字节确认包被拒绝");
+          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(ver3 - 1)) == 1,
+              "错版本号一确被拒绝");
+          check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(ver3)) == 0
+              && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
+              "匹配版本号且满 1000ms 后一确成功");
+          int lockedVer3 = fallbackOfferVersion(tid3);
+          check(lockedVer3 == ver3 + 1, "一确成功后版本号递增");
+          check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) == 1,
+              "默认关闭旧 0 字节确认时二确被拒绝");
+          check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(ver3)) == 1,
+              "错版本号二确被拒绝");
+          check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(lockedVer3)) == 0,
+              "匹配版本号二确成功结算");
+
+          // Legacy zero-byte confirm toggle enforces 3000ms cooldown.
+          System.setProperty(TradeTransactionService.ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP, "true");
+          try {
+            dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+            dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+            dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(50, 0));
+            String legacyTid = P12SocialService.currentTrade(1).tradeId();
+            rewindFallbackOfferUpdatedMs(legacyTid, 1500L);
+            check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 1
+                && "ESCROW".equals(P12SocialService.currentTrade(1).status()),
+                "开启 allowLegacyZeroByteConfirm=true 时 1500ms < 3000ms 冷却拒绝 0 字节一确");
+            rewindFallbackOfferUpdatedMs(legacyTid, 3100L);
+            check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]) == 0
+                && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
+                "满 3000ms 后允许 0 字节一确");
+            check(dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]) == 0,
+                "满 3000ms 后允许 0 字节二确结算");
+          } finally {
+            System.clearProperty(TradeTransactionService.ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP);
+          }
+        } finally {
+          System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+        }
+
+        // Group 4: Concurrent OP_TRADE_FIRST_CONFIRM & OP_TRADE_SECOND_CONFIRM (>= 30 rounds), zero false rollbacks.
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+          for (int round = 0; round < 32; round++) {
+            long gA0 = gold(db, 1L);
+            long gB0 = gold(db, 2L);
+            long dA0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+            long dB0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+            long owner1001Before = scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001");
+            long owner2001Before = scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001");
+            dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+            dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+            dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+            dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+            dispatchFallback(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 40));
+            dispatchFallback(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(50, 20));
+            String raceTid = P12SocialService.currentTrade(1).tradeId();
+            int ver = fallbackOfferVersion(raceTid);
+            rewindFallbackOfferUpdatedMs(raceTid, 5000L);
+
+            CountDownLatch ready = new CountDownLatch(2);
+            CountDownLatch go = new CountDownLatch(1);
+            var fFirst = pool.submit(() -> {
+              ready.countDown();
+              go.await();
+              return dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(ver));
+            });
+            var fSecond = pool.submit(() -> {
+              ready.countDown();
+              go.await();
+              return dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(ver + 1));
+            });
+            ready.await();
+            go.countDown();
+            int firstRes = fFirst.get();
+            int secondRes = fSecond.get();
+            check(firstRes == 0, "并发一确必须成功 round=" + round);
+            if (secondRes != 0) {
+              // Second confirm arrived before first confirm entered lock; trade must still be LOCKED (not ROLLED_BACK).
+              check("LOCKED".equals(dao.loadTradeEscrowState(raceTid)),
+                  "先到二确不得触发 Offer not locked or changed 误回滚 round=" + round);
+              secondRes = dispatchResult(db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(ver + 1));
+            }
+            check(secondRes == 0 && "COMMITTED".equals(dao.loadTradeEscrowState(raceTid)),
+                "并发二确零误回滚并成功 COMMITTED round=" + round);
+            long gA1 = gold(db, 1L);
+            long gB1 = gold(db, 2L);
+            long dA1 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+            long dB1 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+            long fee = (40L / 20L) + (20L / 20L);
+            check(gA1 == gA0 - 50L && gB1 == gB0 + 50L && gA1 + gB1 == gA0 + gB0,
+                "并发成交金币守恒 round=" + round);
+            check(dA1 == dA0 - 40L + 19L && dB1 == dB0 - 20L + 38L && dA1 + dB1 + fee == dA0 + dB0,
+                "并发成交钻石扣 5% 税守恒 round=" + round);
+            check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == owner2001Before
+                && scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == owner1001Before,
+                "并发成交物品 UID 守恒互换 round=" + round);
+          }
+        } finally {
+          pool.shutdownNow();
+        }
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }

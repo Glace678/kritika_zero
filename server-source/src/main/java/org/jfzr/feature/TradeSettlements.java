@@ -20,16 +20,20 @@ import static org.jfzr.feature.P12SocialService.OP_TRADE_SECOND_CONFIRM;
 import static org.jfzr.feature.P12SocialService.TradeEscrowState;
 
 final class TradeSettlements {
+  private static final int VERSION_INVALID = -1;
+  private static final int VERSION_LEGACY = -2;
+
   private TradeSettlements() {}
 
   static void handleTradeConfirmOrCancel(P12WaveStateDao stateDao, String actorName,
-      String tradeId, int opcode, int partyId, boolean strict, Map<String, Object> overrides) {
+      String tradeId, int opcode, int partyId, boolean strict, byte[] body,
+      Map<String, Object> overrides) {
     if (opcode == OP_TRADE_FIRST_CONFIRM) {
-      handleFirstConfirm(stateDao, actorName, tradeId, partyId, strict, overrides);
+      handleFirstConfirm(stateDao, actorName, tradeId, partyId, strict, body, overrides);
       return;
     }
     if (opcode == OP_TRADE_SECOND_CONFIRM) {
-      commitAtomicTrade(stateDao, actorName, tradeId, partyId, strict, overrides);
+      commitAtomicTrade(stateDao, actorName, tradeId, partyId, strict, body, overrides);
       return;
     }
     if (opcode == OP_TRADE_CANCEL) {
@@ -37,38 +41,61 @@ final class TradeSettlements {
     }
   }
 
+  private static int resolveExpectedVersion(byte[] body) {
+    Integer parsed;
+    try {
+      parsed = P12SocialService.parseOptionalExpectedVersion(body);
+    } catch (IllegalArgumentException invalid) {
+      return VERSION_INVALID;
+    }
+    if (parsed == null) {
+      return TradeTransactionService.allowLegacyZeroByteConfirm()
+          ? VERSION_LEGACY
+          : VERSION_INVALID;
+    }
+    return parsed;
+  }
+
   private static void handleFirstConfirm(P12WaveStateDao stateDao, String actorName,
-      String tradeId, int partyId, boolean strict, Map<String, Object> overrides) {
+      String tradeId, int partyId, boolean strict, byte[] body, Map<String, Object> overrides) {
     if (tradeId == null || tradeId.isEmpty()) {
       overrides.put("Result", 1);
       return;
     }
+    int expectedVersion = resolveExpectedVersion(body);
+    if (expectedVersion == VERSION_INVALID) {
+      overrides.put("Result", 1);
+      return;
+    }
+    boolean legacyUnversioned = expectedVersion == VERSION_LEGACY;
     TradeEscrowState[] locked = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
-      if (!isParticipant(existing, partyId)) {
-        overrides.put("Result", 1);
-        return existing;
-      }
       boolean confirmable = "OPEN".equals(existing.status()) || "ESCROW".equals(existing.status());
-      if (!confirmable || existing.partnerId() < 1) {
+      if (!isParticipant(existing, partyId) || !confirmable || existing.partnerId() < 1) {
         overrides.put("Result", 1);
         return existing;
       }
-      long remainingMs = remainingCooldownMs(id);
+      if (!legacyUnversioned && TradeEscrowBook.currentVersion(id) != expectedVersion) {
+        overrides.put("Result", 1);
+        return existing;
+      }
+      long remainingMs = remainingCooldownMs(id, legacyUnversioned);
       if (remainingMs > 0L) {
         overrides.put("Result", 1);
         overrides.put("CooldownMs", remainingMs);
         return existing;
       }
+      TradeEscrowState nextLocked = TradeEscrowBook.withStatus(existing, "LOCKED");
+      TradeEscrowBook.persistEscrow(stateDao, nextLocked);
       FIRST_APPROVER.put(id, partyId);
-      locked[0] = TradeEscrowBook.withStatus(existing, "LOCKED");
-      return locked[0];
+      TradeEscrowBook.bumpVersion(id);
+      locked[0] = nextLocked;
+      return nextLocked;
     });
     if (locked[0] == null) {
       overrides.putIfAbsent("Result", 1);
       return;
     }
-    TradeEscrowBook.persistEscrow(stateDao, locked[0]);
     overrides.put("Confirmer", actorName);
   }
 
@@ -104,8 +131,11 @@ final class TradeSettlements {
         || (existing.partnerId() > 0 && partyId == existing.partnerId());
   }
 
-  private static long remainingCooldownMs(String tradeId) {
-    long cooldownMs = resolveConfirmCooldownMs();
+  private static long remainingCooldownMs(String tradeId, boolean legacyUnversioned) {
+    long baseCooldownMs = resolveConfirmCooldownMs();
+    long cooldownMs = legacyUnversioned
+        ? Math.max(baseCooldownMs, TradeTransactionService.DEFAULT_CONFIRM_COOLDOWN_MS)
+        : baseCooldownMs;
     if (cooldownMs <= 0L) {
       return 0L;
     }
@@ -123,19 +153,25 @@ final class TradeSettlements {
       return TradeTransactionService.DEFAULT_CONFIRM_COOLDOWN_MS;
     }
     try {
-      return Math.max(0L, Long.parseLong(raw.trim()));
+      return Math.max(TradeTransactionService.MIN_CONFIRM_COOLDOWN_MS, Long.parseLong(raw.trim()));
     } catch (NumberFormatException ignored) {
       return TradeTransactionService.DEFAULT_CONFIRM_COOLDOWN_MS;
     }
   }
 
   private static void commitAtomicTrade(P12WaveStateDao stateDao, String actorName, String tradeId,
-      int partyId, boolean strict, Map<String, Object> overrides) {
+      int partyId, boolean strict, byte[] body, Map<String, Object> overrides) {
     overrides.put("Confirmer", actorName);
     if (tradeId == null || tradeId.isEmpty()) {
       overrides.put("Result", 1);
       return;
     }
+    int expectedVersion = resolveExpectedVersion(body);
+    if (expectedVersion == VERSION_INVALID) {
+      overrides.put("Result", 1);
+      return;
+    }
+    boolean legacyUnversioned = expectedVersion == VERSION_LEGACY;
     Map<Long, Integer> quantities = QUANTITIES.get(tradeId);
     TradeEscrowState[] beforeSnap = new TradeEscrowState[1];
     TradeEscrowState[] outcome = new TradeEscrowState[1];
@@ -143,6 +179,14 @@ final class TradeSettlements {
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
       Integer first = FIRST_APPROVER.get(id);
       if (first == null || first == partyId || !isParticipant(existing, partyId)) {
+        return existing;
+      }
+      if (!legacyUnversioned && TradeEscrowBook.currentVersion(id) != expectedVersion) {
+        return existing;
+      }
+      long remainingMs = remainingCooldownMs(id, legacyUnversioned);
+      if (remainingMs > 0L) {
+        overrides.put("CooldownMs", remainingMs);
         return existing;
       }
       return evaluateTradeCommit(existing, beforeSnap, outcome, resultCode);

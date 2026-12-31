@@ -20,6 +20,7 @@ final class TradeEscrowBook {
       new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, Integer> FIRST_APPROVER = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, Long> OFFER_UPDATED_MS = new ConcurrentHashMap<>();
+  static final ConcurrentHashMap<String, Integer> OFFER_VERSION = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, ConcurrentHashMap<Long, Integer>> QUANTITIES =
       new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, P12WaveStateDao> TRADE_DAOS = new ConcurrentHashMap<>();
@@ -50,6 +51,7 @@ final class TradeEscrowBook {
       }
       FIRST_APPROVER.remove(id);
       OFFER_UPDATED_MS.put(id, System.currentTimeMillis());
+      bumpVersion(id);
       TradeEscrowState updated = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
           partnerId, existing.targetName(), existing.gold(), existing.dia(), partnerGold,
           existing.partnerDia(), existing.itemsA(), copyB, "ESCROW");
@@ -66,8 +68,17 @@ final class TradeEscrowBook {
     return true;
   }
 
+  static int currentVersion(String tradeId) {
+    return OFFER_VERSION.getOrDefault(tradeId, 0);
+  }
+
+  static int bumpVersion(String tradeId) {
+    return OFFER_VERSION.merge(tradeId, 1, Integer::sum);
+  }
+
   static void storeTrade(TradeEscrowState escrow) {
     TRADES_BY_ID.put(escrow.tradeId(), escrow);
+    OFFER_VERSION.put(escrow.tradeId(), 0);
     if (escrow.initiatorId() > 0) {
       CHAR_TO_TRADE.put(escrow.initiatorId(), escrow.tradeId());
     }
@@ -79,6 +90,7 @@ final class TradeEscrowBook {
   static void removeTradeIndex(TradeEscrowState escrow) {
     FIRST_APPROVER.remove(escrow.tradeId());
     OFFER_UPDATED_MS.remove(escrow.tradeId());
+    OFFER_VERSION.remove(escrow.tradeId());
     QUANTITIES.remove(escrow.tradeId());
     TRADE_DAOS.remove(escrow.tradeId());
     if (escrow.initiatorId() > 0) {
