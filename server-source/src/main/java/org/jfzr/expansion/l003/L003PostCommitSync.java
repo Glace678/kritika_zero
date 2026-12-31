@@ -8,6 +8,8 @@ package org.jfzr.expansion.l003;
 
 import java.lang.reflect.Field;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -65,6 +67,7 @@ public final class L003PostCommitSync {
       int newSp,
       List<String> removedSkills,
       List<String> grantedSkills,
+      Map<String, Integer> grantedSkillLevels,
       List<Integer> clearedQuickSlots,
       Map<Integer, String> newQuickSlots,
       int skillTabIndex,
@@ -80,11 +83,25 @@ public final class L003PostCommitSync {
       Objects.requireNonNull(newClass, "newClass");
       removedSkills = removedSkills == null ? List.of() : List.copyOf(removedSkills);
       grantedSkills = grantedSkills == null ? List.of() : List.copyOf(grantedSkills);
+      grantedSkillLevels = normalizeGrantedSkillLevels(grantedSkills, grantedSkillLevels);
       clearedQuickSlots = clearedQuickSlots == null ? List.of() : List.copyOf(clearedQuickSlots);
       newQuickSlots = newQuickSlots == null ? Map.of() : Map.copyOf(newQuickSlots);
       consumedItemFrame = consumedItemFrame == null ? null : consumedItemFrame.clone();
       actorPayload = actorPayload == null ? null : actorPayload.clone();
       nowMs = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    }
+
+    public SyncRequest(
+        String oldClass, String newClass, int oldSp, int newSp,
+        List<String> removedSkills, List<String> grantedSkills,
+        List<Integer> clearedQuickSlots, Map<Integer, String> newQuickSlots,
+        int skillTabIndex, byte[] consumedItemFrame, boolean unequippedEquipment,
+        byte[] actorPayload, BuffTickScheduler buffScheduler,
+        SpatialAoiGrid.Scenes aoi, VillagePositionStream villagePositions, long nowMs) {
+      this(
+          oldClass, newClass, oldSp, newSp, removedSkills, grantedSkills, null,
+          clearedQuickSlots, newQuickSlots, skillTabIndex, consumedItemFrame,
+          unequippedEquipment, actorPayload, buffScheduler, aoi, villagePositions, nowMs);
     }
   }
 
@@ -252,10 +269,15 @@ public final class L003PostCommitSync {
                 ctx.database(), cid, removed, 0, playerSerial, request.skillTabIndex());
         ctx.sendPacket(clientSession, new Packet(OP_SKILL_LEVEL, body));
       }
-      for (String granted : request.grantedSkills()) {
+      for (Map.Entry<String, Integer> granted : request.grantedSkillLevels().entrySet()) {
         byte[] body =
             ClassPromotionSync.skillLevel(
-                ctx.database(), cid, granted, 1, playerSerial, request.skillTabIndex());
+                ctx.database(),
+                cid,
+                granted.getKey(),
+                granted.getValue(),
+                playerSerial,
+                request.skillTabIndex());
         ctx.sendPacket(clientSession, new Packet(OP_SKILL_LEVEL, body));
       }
     }
@@ -400,6 +422,27 @@ public final class L003PostCommitSync {
         scene.randomSeed(),
         scene.stageMaster(),
         scene.village());
+  }
+
+  private static Map<String, Integer> normalizeGrantedSkillLevels(
+      List<String> grantedSkills, Map<String, Integer> explicitLevels) {
+    var normalized = new LinkedHashMap<String, Integer>();
+    if (explicitLevels != null) {
+      for (Map.Entry<String, Integer> entry : explicitLevels.entrySet()) {
+        String skillId = entry.getKey();
+        Integer level = entry.getValue();
+        if (skillId == null || skillId.isBlank() || level == null || level <= 0) {
+          throw new IllegalArgumentException("Invalid granted skill level entry: " + skillId);
+        }
+        normalized.put(skillId, level);
+      }
+    }
+    for (String skillId : grantedSkills) {
+      if (skillId != null && !skillId.isBlank()) {
+        normalized.putIfAbsent(skillId, 1);
+      }
+    }
+    return Collections.unmodifiableMap(normalized);
   }
 
   private static Field declaredCombatField(String name) {
