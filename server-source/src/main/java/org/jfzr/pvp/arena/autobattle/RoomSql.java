@@ -449,6 +449,22 @@ final class RoomSql {
     return rows.getFirst();
   }
 
+  int consumePendingReceipt(int characterId, int battleId) throws SQLException {
+    return update(
+        "DELETE FROM p14_auto_pending_receipt WHERE character_id=? AND battle_id=?",
+        characterId, battleId);
+  }
+
+  static int consumePendingReceipt(Connection conn, int characterId, int battleId)
+      throws SQLException {
+    String sql = "DELETE FROM p14_auto_pending_receipt WHERE character_id=? AND battle_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, battleId);
+      return ps.executeUpdate();
+    }
+  }
+
   String characterName(int characterId) throws SQLException {
     List<String> names = read("SELECT name FROM game_character WHERE id=?",
         rs -> rs.getString(1), characterId);
