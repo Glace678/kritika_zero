@@ -11,6 +11,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.Locale;
+import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 
@@ -41,13 +43,86 @@ public final class L014PetitionGuardService {
 
   private record ReportRateState(long lastReportAt, long dailyWindowStart, int dailyCount) {}
 
+  private static final WeakHashMap<Database, DatabaseSchemaGate> DB_SCHEMA_GATES =
+      new WeakHashMap<>();
+  private static final WeakHashMap<Connection, ConnectionSchemaGate> CONN_SCHEMA_GATES =
+      new WeakHashMap<>();
+
+  private static final class DatabaseSchemaGate {
+    private volatile boolean initialized;
+
+    void ensure(Database db) throws SQLException {
+      if (initialized || db.isReadOnlySnapshot()) {
+        return;
+      }
+      synchronized (this) {
+        if (initialized) {
+          return;
+        }
+        try (Connection conn = db.open();
+            WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+          executeSchemaDdl(conn);
+          tx.commit();
+        }
+        initialized = true;
+      }
+    }
+  }
+
+  private static final class ConnectionSchemaGate {
+    private volatile boolean initialized;
+
+    void ensure(Connection conn) throws SQLException {
+      if (initialized) {
+        return;
+      }
+      synchronized (this) {
+        if (initialized) {
+          return;
+        }
+        executeSchemaDdl(conn);
+        initialized = true;
+      }
+    }
+
+    void markInitialized() {
+      initialized = true;
+    }
+  }
+
   private L014PetitionGuardService() {}
 
-  /** Idempotently creates petition status, indexes, and account-level quota guard tables. */
+  /** Idempotently initializes schema once per Database instance using SchemaGate. */
+  public static void ensureSchemaOnce(Database db) throws SQLException {
+    requireDb(db);
+    DatabaseSchemaGate gate;
+    synchronized (DB_SCHEMA_GATES) {
+      gate = DB_SCHEMA_GATES.computeIfAbsent(db, ignored -> new DatabaseSchemaGate());
+    }
+    gate.ensure(db);
+  }
+
+  /** Idempotently creates petition status, indexes, and account-level quota guard tables (cached per Connection). */
   public static void ensureSchema(Connection conn) throws SQLException {
     if (conn == null) {
       throw new IllegalArgumentException("Connection must not be null");
     }
+    ConnectionSchemaGate gate;
+    synchronized (CONN_SCHEMA_GATES) {
+      gate = CONN_SCHEMA_GATES.computeIfAbsent(conn, ignored -> new ConnectionSchemaGate());
+    }
+    gate.ensure(conn);
+  }
+
+  private static void markConnectionSchemaReady(Connection conn) {
+    ConnectionSchemaGate gate;
+    synchronized (CONN_SCHEMA_GATES) {
+      gate = CONN_SCHEMA_GATES.computeIfAbsent(conn, ignored -> new ConnectionSchemaGate());
+    }
+    gate.markInitialized();
+  }
+
+  private static void executeSchemaDdl(Connection conn) throws SQLException {
     try (Statement st = conn.createStatement()) {
       st.execute(
           "CREATE TABLE IF NOT EXISTS p9_tickets ("
@@ -94,9 +169,10 @@ public final class L014PetitionGuardService {
   public static PetitionRecord submitPetition(
       Database db, long ownerCharacterId, String title, String content, int category, long now)
       throws SQLException {
-    requireDb(db);
+    ensureSchemaOnce(db);
     try (Connection conn = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      markConnectionSchemaReady(conn);
       PetitionRecord record =
           submitPetitionInTxn(conn, ownerCharacterId, title, content, category, now);
       tx.commit();
@@ -112,8 +188,8 @@ public final class L014PetitionGuardService {
         || category < PETITION_MIN_CATEGORY || category > PETITION_MAX_CATEGORY) {
       throw new IllegalArgumentException("Invalid petition arguments");
     }
-    String cleanTitle = L014InputSanitizer_PR986.sanitizeTitle(title);
-    String cleanContent = L014InputSanitizer_PR986.sanitizeContent(content);
+    String cleanTitle = L014InputSanitizer.sanitizeTitle(title);
+    String cleanContent = L014InputSanitizer.sanitizeContent(content);
     ensureSchema(conn);
 
     long accountId = resolveAccountId(conn, ownerCharacterId);
@@ -135,9 +211,10 @@ public final class L014PetitionGuardService {
   public static PetitionRecord closePetition(
       Database db, long requesterId, long ticketId, String resolution, boolean isGm, long now)
       throws SQLException {
-    requireDb(db);
+    ensureSchemaOnce(db);
     try (Connection conn = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      markConnectionSchemaReady(conn);
       PetitionRecord closed =
           closePetitionInTxn(conn, requesterId, ticketId, resolution, isGm, now);
       tx.commit();
@@ -145,15 +222,24 @@ public final class L014PetitionGuardService {
     }
   }
 
-  /** Closes a petition inside an existing write transaction and decrements account open count. */
+  /**
+   * Closes a petition inside an existing write transaction and decrements account open count.
+   *
+   * <p>When {@code isGm} is {@code true}, {@code requesterId} is verified against real GM
+   * privileges via {@link L014PetitionStoreSupport#verifyGmAuthority(Connection, long)} instead of
+   * trusting the boolean flag alone.
+   */
   public static PetitionRecord closePetitionInTxn(
       Connection conn, long requesterId, long ticketId, String resolution, boolean isGm, long now)
       throws SQLException {
-    if (conn == null || ticketId <= 0 || (!isGm && requesterId <= 0) || now < 0) {
+    if (conn == null || ticketId <= 0 || requesterId <= 0 || now < 0) {
       throw new IllegalArgumentException("Invalid petition close arguments");
     }
-    String cleanResolution = L014InputSanitizer_PR986.sanitizeOptionalResolution(resolution);
+    String cleanResolution = L014InputSanitizer.sanitizeOptionalResolution(resolution);
     ensureSchema(conn);
+    if (isGm) {
+      L014PetitionStoreSupport.verifyGmAuthority(conn, requesterId);
+    }
 
     PetitionRecord existing = loadAuthorizedTicket(conn, requesterId, ticketId, isGm);
     if ("CLOSED".equals(existing.status())) {
@@ -178,9 +264,10 @@ public final class L014PetitionGuardService {
   public static ReportRecord submitReport(
       Database db, long reporterCharacterId, String targetName, int category, String reason,
       long now) throws SQLException {
-    requireDb(db);
+    ensureSchemaOnce(db);
     try (Connection conn = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      markConnectionSchemaReady(conn);
       ReportRecord record =
           submitReportInTxn(conn, reporterCharacterId, targetName, category, reason, now);
       tx.commit();
@@ -188,7 +275,7 @@ public final class L014PetitionGuardService {
     }
   }
 
-  /** Submits a player report inside an existing write transaction with account-level rate guard. */
+  /** Submits a player report inside an existing write transaction with account-level rate guard and NFKC dedup. */
   public static ReportRecord submitReportInTxn(
       Connection conn, long reporterCharacterId, String targetName, int category, String reason,
       long now) throws SQLException {
@@ -196,13 +283,14 @@ public final class L014PetitionGuardService {
         || category < REPORT_MIN_CATEGORY || category > REPORT_MAX_CATEGORY) {
       throw new IllegalArgumentException("Invalid report arguments");
     }
-    String cleanTarget = L014InputSanitizer_PR986.sanitizeTargetName(targetName);
-    String cleanReason = L014InputSanitizer_PR986.sanitizeReason(reason);
+    String cleanTarget = L014InputSanitizer.normalizeReportTargetName(targetName);
+    String cleanReason = L014InputSanitizer.sanitizeReason(reason);
     ensureSchema(conn);
 
     long accountId = resolveAccountId(conn, reporterCharacterId);
     ReportRateState nextRate = checkAndAdvanceReportRate(conn, accountId, now);
-    long reportId = insertReport(conn, reporterCharacterId, cleanTarget, category, cleanReason, now);
+    long reportId =
+        insertReport(conn, accountId, reporterCharacterId, cleanTarget, category, cleanReason, now);
     upsertReportRate(conn, accountId, nextRate);
     return new ReportRecord(
         reportId, reporterCharacterId, accountId, cleanTarget, category, cleanReason, "OPEN", now);
@@ -373,18 +461,48 @@ public final class L014PetitionGuardService {
   }
 
   private static long insertReport(
-      Connection conn, long reporter, String target, int category, String reason, long now)
+      Connection conn,
+      long accountId,
+      long reporter,
+      String target,
+      int category,
+      String reason,
+      long now)
       throws SQLException {
+    String normalizedTarget = L014InputSanitizer.normalizeReportTargetName(target);
+    String lowerTarget = normalizedTarget.toLowerCase(Locale.ROOT);
+    if (hasDuplicateAccountReport(conn, accountId, reporter, lowerTarget, category)) {
+      throw new IllegalStateException("Duplicate report for target " + normalizedTarget);
+    }
     int inserted =
         execUpdate(
             conn,
             "INSERT OR IGNORE INTO e2_user_reports"
                 + "(reporter_id,target_name,category,reason,status,created_at) VALUES(?,?,?,?,'OPEN',?)",
-            reporter, target, category, reason, now);
+            reporter, normalizedTarget, category, reason, now);
     if (inserted == 0) {
-      throw new IllegalStateException("Duplicate report for target " + target);
+      throw new IllegalStateException("Duplicate report for target " + normalizedTarget);
     }
     return queryLong(conn, "SELECT last_insert_rowid()");
+  }
+
+  private static boolean hasDuplicateAccountReport(
+      Connection conn, long accountId, long reporter, String lowerTarget, int category)
+      throws SQLException {
+    String sql =
+        "SELECT 1 FROM e2_user_reports r "
+            + "LEFT JOIN game_character c ON c.id=r.reporter_id "
+            + "WHERE (r.reporter_id=? OR c.account_id=?) AND LOWER(r.target_name)=? AND r.category=? "
+            + "LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, reporter);
+      ps.setLong(2, accountId);
+      ps.setString(3, lowerTarget);
+      ps.setInt(4, category);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static void upsertReportRate(Connection conn, long accountId, ReportRateState state)
