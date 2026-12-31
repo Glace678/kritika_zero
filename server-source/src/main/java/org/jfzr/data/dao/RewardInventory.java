@@ -74,13 +74,21 @@ public final class RewardInventory {
     int capacity = InventoryCapacityDao.capacity(connection, owner, reward.tab());
     var target = new RewardStackTarget(
         normalizeGrade(grade, reward.grade()), enhanceLevel, allowMerge);
+    List<StackCandidate> mergeCandidates = target.allowMerge()
+        ? topUpCandidates(connection, owner, item, reward, target, capacity)
+        : List.of();
+    var occupied = occupiedSlots(connection, owner, reward.tab());
+    if (!hasAvailableCapacity(mergeCandidates, occupied, reward.maxStack(), capacity, quantity)) {
+      throw new Full();
+    }
     var all = new ArrayList<FeatureDb.InventoryChange>();
     var created = new ArrayList<FeatureDb.InventoryChange>();
     int remaining = target.allowMerge()
-        ? fillRewardStacks(connection, owner, item, quantity, reward, target, capacity, all)
+        ? fillRewardStacks(connection, item, quantity, reward, mergeCandidates, all)
         : quantity;
     if (remaining > 0) {
-      allocateRewardStacks(connection, owner, item, remaining, reward, target, capacity, created);
+      allocateRewardStacks(
+          connection, owner, item, remaining, reward, target, capacity, occupied, created);
       all.addAll(created);
     }
     return new GiveOutcome(all, created);
@@ -353,15 +361,50 @@ public final class RewardInventory {
     return entries;
   }
 
-  private static int fillRewardStacks(Connection connection, long owner, String item, int remaining,
-      RewardDefinition reward, RewardStackTarget target, int capacity,
-      List<FeatureDb.InventoryChange> changes) throws Exception {
+  private static List<StackCandidate> topUpCandidates(Connection connection, long owner,
+      String item, RewardDefinition reward, RewardStackTarget target, int capacity)
+      throws Exception {
+    var filtered = new ArrayList<StackCandidate>();
     for (var candidate : stackCandidates(connection, owner, item, expiryFilter(connection, false))) {
+      if (canTopUp(candidate, reward, target, capacity)) {
+        filtered.add(candidate);
+      }
+    }
+    return filtered;
+  }
+
+  private static boolean hasAvailableCapacity(List<StackCandidate> mergeCandidates,
+      HashSet<Integer> occupied, int maxStack, int capacity, int quantity) {
+    long topUpCapacity = 0L;
+    for (var candidate : mergeCandidates) {
+      topUpCapacity += (long) (maxStack - candidate.row().count());
+    }
+    long neededAfterTopUp = (long) quantity - topUpCapacity;
+    if (neededAfterTopUp <= 0L) {
+      return true;
+    }
+    return countFreeSlots(capacity, occupied) * (long) maxStack >= neededAfterTopUp;
+  }
+
+  static long countFreeSlots(int capacity, HashSet<Integer> occupied) {
+    if (capacity <= 0) {
+      return 0L;
+    }
+    long occupiedInRange = 0L;
+    for (int slot : occupied) {
+      if (slot >= 0 && slot < capacity) {
+        occupiedInRange++;
+      }
+    }
+    return (long) capacity - occupiedInRange;
+  }
+
+  private static int fillRewardStacks(Connection connection, String item, int remaining,
+      RewardDefinition reward, List<StackCandidate> mergeCandidates,
+      List<FeatureDb.InventoryChange> changes) throws Exception {
+    for (var candidate : mergeCandidates) {
       if (remaining == 0) {
         break;
-      }
-      if (!canTopUp(candidate, reward, target, capacity)) {
-        continue;
       }
       var row = candidate.row();
       int added = Math.min(remaining, reward.maxStack() - row.count());
@@ -424,8 +467,7 @@ public final class RewardInventory {
 
   private static void allocateRewardStacks(Connection connection, long owner, String item, int remaining,
       RewardDefinition reward, RewardStackTarget target, int capacity,
-      List<FeatureDb.InventoryChange> changes) throws Exception {
-    var occupied = occupiedSlots(connection, owner, reward.tab());
+      HashSet<Integer> occupied, List<FeatureDb.InventoryChange> changes) throws Exception {
     InventorySerialAllocator.ensureSchema(connection);
     boolean hasEnhanceLevel = TradeModels.columnExists(
         connection, "character_inventory", "enhance_level");
