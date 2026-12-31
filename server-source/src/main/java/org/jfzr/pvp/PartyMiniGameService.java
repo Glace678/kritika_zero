@@ -257,12 +257,8 @@ public final class PartyMiniGameService {
     if (grant == null || !P12BinaryWireCodec.supportsS2c(S2C_TILE_REWARD)) {
       return null;
     }
-    Map<String, Object> fields = new LinkedHashMap<>();
-    fields.put("ActorSerial", grant.actorSerial());
-    fields.put("ItemId", grant.itemId());
-    fields.put("Count", (long) grant.count());
-    fields.put("TilePosition", (long) grant.tilePosition());
-    return P12BinaryWireCodec.encodeS2c(S2C_TILE_REWARD, fields);
+    return PartyMiniGameBroadcaster.encodeTileReward(
+        grant.actorSerial(), grant.itemId(), grant.count(), grant.tilePosition());
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {

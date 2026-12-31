@@ -73,8 +73,7 @@ public final class PartyAndRankActivity {
     }
     int safeLimit = Math.min(200, limit);
     String normalizedActivity = activityId.trim();
-    return stateDao.runAtomic(
-        false,
+    return stateDao.runRead(
         conn -> {
           if (!tableExists(conn, "p12_activity_rank")) {
             return List.of();
@@ -109,8 +108,7 @@ public final class PartyAndRankActivity {
       return null;
     }
     String normalizedActivity = activityId.trim();
-    return stateDao.runAtomic(
-        false,
+    return stateDao.runRead(
         conn -> {
           if (!tableExists(conn, "p12_activity_rank")) {
             return null;
