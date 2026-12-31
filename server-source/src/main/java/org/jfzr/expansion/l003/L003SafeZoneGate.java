@@ -11,12 +11,12 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiPredicate;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.LoadingGate;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -253,22 +253,16 @@ public final class L003SafeZoneGate {
       String characterName,
       SqlWork<T> work)
       throws SQLException {
-    try (Connection conn = database.open()) {
-      execTxSql(conn, "BEGIN IMMEDIATE");
-      try {
-        GateDecision txCheck =
-            checkInImmediateTransaction(conn, session, characterId, characterName);
-        if (!txCheck.allowed()) {
-          execTxSql(conn, "ROLLBACK");
-          return new GuardedOutcome<>(txCheck, null);
-        }
-        T result = work.apply(conn);
-        execTxSql(conn, "COMMIT");
-        return new GuardedOutcome<>(GateDecision.allow(), result);
-      } catch (SQLException | RuntimeException ex) {
-        rollbackQuietly(conn, ex);
-        throw ex;
+    try (Connection conn = database.open();
+        WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      GateDecision txCheck =
+          checkInImmediateTransaction(conn, session, characterId, characterName);
+      if (!txCheck.allowed()) {
+        return new GuardedOutcome<>(txCheck, null);
       }
+      T result = work.apply(conn);
+      tx.commit();
+      return new GuardedOutcome<>(GateDecision.allow(), result);
     }
   }
 
@@ -313,20 +307,6 @@ public final class L003SafeZoneGate {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
-    }
-  }
-
-  private static void execTxSql(Connection conn, String sql) throws SQLException {
-    try (Statement stmt = conn.createStatement()) {
-      stmt.execute(sql);
-    }
-  }
-
-  private static void rollbackQuietly(Connection conn, Throwable primary) {
-    try {
-      execTxSql(conn, "ROLLBACK");
-    } catch (SQLException rollbackError) {
-      primary.addSuppressed(rollbackError);
     }
   }
 

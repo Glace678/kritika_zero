@@ -344,3 +344,45 @@ L003PostCommitSync.SyncResult sync =
 1. **战斗态清零**：清理 `StageCombatState`（`blessings.clear()`、`casts.reset()`、`skillCooldownReadyMs.clear()`、`modifiers.clear()`）、`BuffTickScheduler.detachAll(playerSerial, true, nowMs)` 及自有 `FloorEffect`、`Phase8GameplayRouter.clearAwakeningState(cid)`、`SpecialAttackStateService.resetActiveSession(...)`。
 2. **本机职业/技能/快捷栏/扣券/换装与面板重推**：`ActorClassCodec.promotedClass` → `0x2465`（职业与 SP）→ `0xFE35`/`0x1AA5` → `0x187B` → `0xED8C` → `WearSync.publish`（若卸装）→ 强制 `equipmentSnapshot(ctx.equipment().snapshot(cid))` → `actorStatusPublishedRevision(null)` → `ActorEquipmentStatusSync.publish(ctx, clientSession)`（发送 `0x221A`）。
 3. **城镇 AOI 广播**：通过 `SpatialAoiGrid.Scenes.candidates(clientSession, ctx.sessions())` 筛选同村同分线可见活跃会话，对每个 `peer` 在独立 `try/catch` 中顺序发送 `0xF7C0` 销毁帧 → 新职业/新装备实体重建帧（`RoleBusinessFrames.otherPlayer`，实际协议号 `0x5EEB`，与 `TownServiceRouter` 原生城镇入场广播一致）→ `0x0F20` 位置帧，并调用 `VillagePositionStream.introduced(...)` 更新位置流订阅；单个异常断线 `peer` 失败不阻断其他 `peer` 或主玩家。
+
+---
+
+# L003 单事务总编排器与 V1/V2 券寻址接线说明
+
+## 1. 默认总编排器绑定（`L003DefaultClassChangeService`）
+
+- `L003ClassChangeEndpoint` 已默认绑定 `L003DefaultClassChangeService.shared()`，调用 `L003ClassChangeEndpoint.defaultEndpoint()` / `handle(...)` / `tryHandleFromWaveRouter(...)` 即可直接进入单事务 ACID 闭环，不再返回 `ERR_SERVICE_UNAVAILABLE`。
+- 若主干启动时希望注入自定义 `BuffTickScheduler`、`SpatialAoiGrid.Scenes`、`VillagePositionStream` 或 `P12SocialService::isCharacterInTradeOrPending`，可调用 `L003ClassChangeEndpoint.bindDefaultService(new L003DefaultClassChangeService(...))`。
+
+## 2. 次日一键挂载的 2 行注册代码（与 `L003ClassChangeEndpoint` 签名完全匹配）
+
+```java
+// 1) GameHandler.buildRoutes()（index.freeze(...) 之前）：
+index.game("l003.classChange", (h, s, p) -> org.jfzr.expansion.l003.L003ClassChangeEndpoint.handle(h.ctx, s, p), org.jfzr.expansion.l003.L003ClassChangeCodec.OP_C2S_FORMULA, org.jfzr.expansion.l003.L003ClassChangeCodec.OP_C2S_BINARY);
+
+// 2) P12WaveRouter.dispatchInternal()（P12WaveHandlers.applyBusinessLogic(...) 之前）：
+if (org.jfzr.expansion.l003.L003ClassChangeEndpoint.tryHandleFromWaveRouter(context, clientSession, packet, replySink)) { return true; }
+```
+
+## 3. 单笔 `BEGIN IMMEDIATE` 事务闭环与 V1/V2 寻址契约
+
+1. **角色级并发串行化**：先获取 `L003CharacterLockTable` 租约，并发重放立即拒单（`ERR_LOCK_BUSY = 4201`）。
+2. **单笔 `WriteTxn.withFiveSecondWait`（`BEGIN IMMEDIATE`）**：由 `L003SafeZoneGate.executeGuarded(...)` 统一持有单一 `Connection` 与事务边界，内部依次执行：
+   - **安全区双检**：写锁内复检会话态、内存交易互斥与 12 张跨系统表。
+   - **唯一扣券职责（`L003ClassChangeAuthenticator.authenticateAndConsumeInTx`）**：
+     - **V1（`tab >= 0, slotIndex >= 0`）**：按 `(character_id, tab, slot_index)` 核验并调用 `InventoryActionDao.consumeInventoryStackInTx`。
+     - **V2（`itemInstanceUid > 0`）**：在同事务内按 `(character_id, item_serial)`（兼容 64 位 `item_serial_hi` 与主键 `id` 回退）反查真实 `(tab, slot_index)`，核验归属/未装备/有效槽位后再调用 `InventoryActionDao.consumeInventoryStackInTx` 扣券一次。
+   - **同事务技能与职业迁移（`L003SkillMigrationEngine.executeInTxWithSync`）**：复用调用方 `txConn`，零嵌套 `WriteTxn`、零二次扣券。
+   - **同事务不兼容装备/时装退包（`L003EquipmentCompatibilityService.unequipIncompatibleInTxn`）**：满包立即抛 `InsufficientInventorySpaceException` 整笔回滚。
+   - **状态版本递增**：同事务递增 `p3_status_revision`。
+3. **仅提交后推送（`L003PostCommitSync.afterCommit`）**：仅当 `tx.commit()` 成功返回后推送本机 `0x2465`/`0xFE35`/`0x1AA5`/`0x187B`/`0xED8C`/`0x221A` 与城镇 AOI 广播；任何拒单或回滚严禁触发提交后推送。
+
+## 4. 端到端验证命令
+
+```bash
+JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+CP="server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' ':')"
+javac --release 21 -encoding UTF-8 -sourcepath server-source/src/test/java -cp "$CP" -d /tmp/l003-tc \
+  server-source/src/test/java/org/jfzr/expansion/L003SingleTxOrchestratorTest.java
+LC_ALL=C.UTF-8 java -ea -Xmx512m -cp "/tmp/l003-tc:$CP" org.jfzr.expansion.L003SingleTxOrchestratorTest
+```

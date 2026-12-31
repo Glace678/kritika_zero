@@ -18,9 +18,28 @@ public final class L003ClassChangeAuthenticator {
       int tab,
       int slotIndex,
       long expectedInventoryRowId,
+      long itemInstanceUid,
       String targetClassId) {
     public Request(long characterId, int tab, int slotIndex, String targetClassId) {
-      this(characterId, tab, slotIndex, 0L, targetClassId);
+      this(characterId, tab, slotIndex, 0L, 0L, targetClassId);
+    }
+
+    public Request(
+        long characterId,
+        int tab,
+        int slotIndex,
+        long expectedInventoryRowId,
+        String targetClassId) {
+      this(characterId, tab, slotIndex, expectedInventoryRowId, 0L, targetClassId);
+    }
+
+    public static Request forItemUid(
+        long characterId, long itemInstanceUid, String targetClassId) {
+      return new Request(characterId, -1, -1, 0L, itemInstanceUid, targetClassId);
+    }
+
+    public boolean isItemUidAddressed() {
+      return itemInstanceUid > 0L;
     }
   }
 
@@ -50,16 +69,19 @@ public final class L003ClassChangeAuthenticator {
     L003ClassLineagePolicy.LineageDecision lineage =
         L003ClassLineagePolicy.verifyInTx(conn, request.characterId(), request.targetClassId());
     L003VoucherCatalog.VerifiedVoucher voucher =
-        L003VoucherCatalog.verifyInTx(
-            conn,
-            request.characterId(),
-            request.tab(),
-            request.slotIndex(),
-            request.expectedInventoryRowId(),
-            lineage);
+        request.isItemUidAddressed()
+            ? L003VoucherCatalog.verifyByItemUidInTx(
+                conn, request.characterId(), request.itemInstanceUid(), lineage)
+            : L003VoucherCatalog.verifyInTx(
+                conn,
+                request.characterId(),
+                request.tab(),
+                request.slotIndex(),
+                request.expectedInventoryRowId(),
+                lineage);
     InventoryActionDao.ConsumedItem consumed =
         InventoryActionDao.consumeInventoryStackInTx(
-            conn, (int) request.characterId(), request.tab(), request.slotIndex(), 1);
+            conn, (int) request.characterId(), voucher.tab(), voucher.slotIndex(), 1);
     return new AuthorizationReceipt(lineage, voucher, consumed);
   }
 
@@ -72,7 +94,7 @@ public final class L003ClassChangeAuthenticator {
       throw new L003RejectionException(
           L003ErrorCode.INVALID_REQUEST, "Character ID out of supported range");
     }
-    if (request.tab() < 0 || request.slotIndex() < 0) {
+    if (!request.isItemUidAddressed() && (request.tab() < 0 || request.slotIndex() < 0)) {
       throw new L003RejectionException(
           L003ErrorCode.INVALID_REQUEST, "Negative inventory tab or slot");
     }

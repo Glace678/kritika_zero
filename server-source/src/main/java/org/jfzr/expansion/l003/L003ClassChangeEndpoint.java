@@ -29,7 +29,7 @@ public final class L003ClassChangeEndpoint {
   private static final Logger log = LoggerFactory.getLogger(L003ClassChangeEndpoint.class);
 
   private static final AtomicReference<L003ClassChangeService> DEFAULT_SERVICE =
-      new AtomicReference<>();
+      new AtomicReference<>(L003DefaultClassChangeService.shared());
   private static final AtomicReference<L003ClassChangeCodec.WireSchemaVersion> DEFAULT_VERSION =
       new AtomicReference<>(L003ClassChangeCodec.WireSchemaVersion.V1_TAB_SLOT_TARGET_CLASS);
 
@@ -40,6 +40,19 @@ public final class L003ClassChangeEndpoint {
       L003ClassChangeService service, L003ClassChangeCodec.WireSchemaVersion schemaVersion) {
     this.service = service;
     this.schemaVersion = Objects.requireNonNull(schemaVersion, "schemaVersion");
+  }
+
+  public static L003ClassChangeEndpoint defaultEndpoint() {
+    return new L003ClassChangeEndpoint(DEFAULT_SERVICE.get(), DEFAULT_VERSION.get());
+  }
+
+  public static L003ClassChangeEndpoint defaultEndpoint(
+      L003ClassChangeCodec.WireSchemaVersion version) {
+    return new L003ClassChangeEndpoint(DEFAULT_SERVICE.get(), version);
+  }
+
+  public static L003ClassChangeService defaultService() {
+    return DEFAULT_SERVICE.get();
   }
 
   public static L003ClassChangeEndpoint withService(L003ClassChangeService service) {
@@ -64,10 +77,8 @@ public final class L003ClassChangeEndpoint {
     if (context == null || packet == null || !handles(packet.opcode())) {
       return;
     }
-    L003ClassChangeEndpoint endpoint =
-        new L003ClassChangeEndpoint(DEFAULT_SERVICE.get(), DEFAULT_VERSION.get());
-    endpoint.dispatch(
-        context, session, packet, reply -> sendReplySafely(context, session, reply));
+    defaultEndpoint()
+        .dispatch(context, session, packet, reply -> sendReplySafely(context, session, reply));
   }
 
   /** Static takeover entry point for {@code P12WaveRouter} before P12InventoryTransformService fallback. */
@@ -76,11 +87,9 @@ public final class L003ClassChangeEndpoint {
     if (packet == null || !handles(packet.opcode())) {
       return false;
     }
-    L003ClassChangeEndpoint endpoint =
-        new L003ClassChangeEndpoint(DEFAULT_SERVICE.get(), DEFAULT_VERSION.get());
     Consumer<Packet> targetSink =
         replySink != null ? replySink : reply -> sendReplySafely(context, session, reply);
-    return endpoint.dispatch(context, session, packet, targetSink);
+    return defaultEndpoint().dispatch(context, session, packet, targetSink);
   }
 
   /** Processes a request packet and emits the 4-byte LE S2C reply to {@code replySink}. */
