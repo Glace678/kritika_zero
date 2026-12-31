@@ -127,6 +127,18 @@ public final class StageRankingStore {
     }
   }
 
+  public static void ensureSchemaCommitted(P12WaveStateDao dao) {
+    if (dao == null) {
+      return;
+    }
+    dao.runAtomic(
+        true,
+        conn -> {
+          ensureSchema(conn);
+          return null;
+        });
+  }
+
   public static boolean recordArenaClear(
       P12WaveStateDao dao, int characterId, String playerName, int classType, int level,
       int clearSectorCount, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
@@ -179,10 +191,50 @@ public final class StageRankingStore {
         .toByteArray();
   }
 
+  public static RecordOutcome recordClearInTx(
+      Connection conn, String boardType, int characterId, String playerName, int classType,
+      int level, int clearSectorCount, int scorePoint, long clearTimeMs, long dps,
+      boolean overcome, long now) throws SQLException {
+    String safeName = validateRecordInput(
+        boardType, characterId, playerName, classType, level,
+        clearSectorCount, scorePoint, clearTimeMs, dps);
+    if (conn == null || safeName == null) {
+      return RecordOutcome.SKIPPED_INVALID;
+    }
+    StageRankEntry current = loadSingleRow(conn, boardType, characterId);
+    if (current != null
+        && !isBetterRecord(clearSectorCount, scorePoint, clearTimeMs, dps, current)) {
+      return RecordOutcome.SKIPPED_NOT_BETTER;
+    }
+    int updated = upsertRow(
+        conn, boardType, characterId, safeName, classType, level,
+        clearSectorCount, scorePoint, clearTimeMs, dps, overcome, now);
+    return updated > 0 ? RecordOutcome.RECORDED : RecordOutcome.WRITE_FAILED;
+  }
+
   private static RecordOutcome recordClearOutcome(
       P12WaveStateDao dao, String boardType, int characterId, String playerName, int classType,
       int level, int clearSectorCount, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
-    if (dao == null || characterId <= 0
+    String safeName = validateRecordInput(
+        boardType, characterId, playerName, classType, level,
+        clearSectorCount, scorePoint, clearTimeMs, dps);
+    if (dao == null || safeName == null) {
+      return RecordOutcome.SKIPPED_INVALID;
+    }
+    long now = System.currentTimeMillis();
+    ensureSchemaCommitted(dao);
+    return dao.runAtomic(
+        true,
+        conn ->
+            recordClearInTx(
+                conn, boardType, characterId, safeName, classType, level,
+                clearSectorCount, scorePoint, clearTimeMs, dps, overcome, now));
+  }
+
+  private static String validateRecordInput(
+      String boardType, int characterId, String playerName, int classType, int level,
+      int clearSectorCount, int scorePoint, long clearTimeMs, long dps) {
+    if (boardType == null || boardType.isBlank() || characterId <= 0
         || clearSectorCount < 0 || clearSectorCount > MAX_CLEAR_SECTORS
         || scorePoint < 0 || scorePoint > MAX_SCORE_POINT
         || clearTimeMs < 0L
@@ -191,28 +243,13 @@ public final class StageRankingStore {
         || dps < 0L || dps > MAX_DPS
         || level < 1 || level > MAX_LEVEL
         || classType < 0 || classType > MAX_CLASS_TYPE) {
-      return RecordOutcome.SKIPPED_INVALID;
+      return null;
     }
     if (clearSectorCount == 0 && scorePoint == 0) {
-      return RecordOutcome.SKIPPED_INVALID;
+      return null;
     }
     String safeName = playerName == null ? "" : playerName.trim();
-    if (safeName.length() > MAX_PLAYER_NAME_LEN) {
-      return RecordOutcome.SKIPPED_INVALID;
-    }
-    long now = System.currentTimeMillis();
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      StageRankEntry current = loadSingleRow(conn, boardType, characterId);
-      if (current != null
-          && !isBetterRecord(clearSectorCount, scorePoint, clearTimeMs, dps, current)) {
-        return RecordOutcome.SKIPPED_NOT_BETTER;
-      }
-      int updated = upsertRow(
-          conn, boardType, characterId, safeName, classType, level,
-          clearSectorCount, scorePoint, clearTimeMs, dps, overcome, now);
-      return updated > 0 ? RecordOutcome.RECORDED : RecordOutcome.WRITE_FAILED;
-    });
+    return safeName.length() > MAX_PLAYER_NAME_LEN ? null : safeName;
   }
 
   private static boolean isBetterRecord(

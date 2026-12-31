@@ -97,7 +97,10 @@ public final class StageGradedRewardStore {
     }
   }
 
-  private static void ensureSchemaCommitted(P12WaveStateDao dao) {
+  public static void ensureSchemaCommitted(P12WaveStateDao dao) {
+    if (dao == null) {
+      return;
+    }
     dao.runAtomic(
         true,
         conn -> {
@@ -180,26 +183,50 @@ public final class StageGradedRewardStore {
     dao.runAtomic(
         true,
         conn -> {
-          String sql =
-              "INSERT INTO g12_graded_stage_progress "
-                  + "(character_id, stage_id, cleared_sectors, mvp_class_type, last_clear_time_ms, updated_at) "
-                  + "VALUES (?, ?, ?, ?, ?, ?) "
-                  + "ON CONFLICT(character_id, stage_id) DO UPDATE SET "
-                  + "cleared_sectors = MAX(g12_graded_stage_progress.cleared_sectors, excluded.cleared_sectors), "
-                  + "mvp_class_type = excluded.mvp_class_type, "
-                  + "last_clear_time_ms = excluded.last_clear_time_ms, "
-                  + "updated_at = excluded.updated_at";
-          try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setInt(1, characterId);
-            ps.setString(2, safeStage);
-            ps.setInt(3, clearedSectors);
-            ps.setInt(4, safeClass);
-            ps.setLong(5, clearTimeMs);
-            ps.setLong(6, now);
-            ps.executeUpdate();
-          }
+          recordGradedClearInTx(conn, characterId, safeStage, clearedSectors, safeClass, clearTimeMs, now);
           return null;
         });
+  }
+
+  public static void recordGradedClearInTx(
+      Connection conn,
+      int characterId,
+      String stageId,
+      int clearedSectors,
+      int mvpClassType,
+      long clearTimeMs,
+      long now)
+      throws SQLException {
+    if (conn == null
+        || characterId <= 0
+        || clearedSectors <= 0
+        || clearedSectors > StageRankingStore.MAX_CLEAR_SECTORS
+        || clearTimeMs < 0L) {
+      return;
+    }
+    String safeStage = canonicalizeGradedStageId(stageId);
+    if (safeStage == null) {
+      return;
+    }
+    int safeClass = Math.max(1, mvpClassType);
+    String sql =
+        "INSERT INTO g12_graded_stage_progress "
+            + "(character_id, stage_id, cleared_sectors, mvp_class_type, last_clear_time_ms, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, stage_id) DO UPDATE SET "
+            + "cleared_sectors = MAX(g12_graded_stage_progress.cleared_sectors, excluded.cleared_sectors), "
+            + "mvp_class_type = excluded.mvp_class_type, "
+            + "last_clear_time_ms = excluded.last_clear_time_ms, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, safeStage);
+      ps.setInt(3, clearedSectors);
+      ps.setInt(4, safeClass);
+      ps.setLong(5, clearTimeMs);
+      ps.setLong(6, now);
+      ps.executeUpdate();
+    }
   }
 
   public static int maxClaimedGradedTier(P12WaveStateDao dao, int characterId, String stageId) {

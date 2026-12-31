@@ -9,7 +9,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -18,6 +17,9 @@ import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.redteam.guards.L061_StageSettlementModeGuard;
+import org.jfzr.redteam.guards.L061_StageSettlementModeGuard_PR1189;
+import org.jfzr.redteam.guards.L084_G12AtomicProgressGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,12 +29,9 @@ public final class StageG12LifecycleBridge {
   public static final String CHAOS_TOWER_RANK_PROP = "jfzr.ranking.chaosTowerWrite";
   private static final int SYNC_BATCH_LIMIT = 128;
 
-  private static final String CREATE_CURSOR_TABLE_SQL =
-      "CREATE TABLE IF NOT EXISTS g12_clear_sync_cursor ("
-          + "character_id INTEGER NOT NULL, "
-          + "run_id TEXT NOT NULL, "
-          + "synced_at INTEGER NOT NULL, "
-          + "PRIMARY KEY (character_id, run_id))";
+  private static final String CLAIM_CURSOR_SQL =
+      "INSERT OR IGNORE INTO g12_clear_sync_cursor (character_id, run_id, synced_at) "
+          + "VALUES (?, ?, ?)";
 
   private record DefaultEventRule(
       String stageKey, int dailyLimit, int weeklyLimit, boolean enabled, int minLevel) {}
@@ -45,9 +44,16 @@ public final class StageG12LifecycleBridge {
       double clearTimeSec,
       long clearExp,
       long clearGold,
+      int clearedSectors,
+      long baseClearExp,
+      long baseClearGold,
+      long combatScore,
       String playerName,
       int classType,
       int level) {}
+
+  private record CommitColumns(
+      boolean hasClearedSectors, boolean hasBaseClearExp, boolean hasBaseClearGold) {}
 
   private record CharacterColumns(boolean hasName, boolean hasClassId, boolean hasLevel) {}
 
@@ -153,6 +159,7 @@ public final class StageG12LifecycleBridge {
     if (pending.isEmpty()) {
       return 0;
     }
+    ensureSyncSchemasCommitted(dao);
     int synced = 0;
     long nowMs = System.currentTimeMillis();
     for (PendingClearRow row : pending) {
@@ -163,6 +170,12 @@ public final class StageG12LifecycleBridge {
     return synced;
   }
 
+  private static void ensureSyncSchemasCommitted(P12WaveStateDao dao) {
+    L084_G12AtomicProgressGuard.ensureSchemaCommitted(dao);
+    StageRankingStore.ensureSchemaCommitted(dao);
+    StageGradedRewardStore.ensureSchemaCommitted(dao);
+  }
+
   private static List<PendingClearRow> loadPendingClears(
       P12WaveStateDao dao, int filterCharacterId) {
     try (Connection conn = dao.database().open()) {
@@ -170,8 +183,11 @@ public final class StageG12LifecycleBridge {
         return List.of();
       }
       boolean hasCursor = StageEventLimitStore.tableExists(conn, "g12_clear_sync_cursor");
+      CommitColumns commitCols = inspectCommitColumns(conn);
+      boolean hasSoloPerfScore = hasSoloPerformanceScoreColumn(conn);
       CharacterColumns charCols = inspectCharacterColumns(conn);
-      String sql = buildPendingQuerySql(hasCursor, charCols, filterCharacterId > 0);
+      String sql =
+          buildPendingQuerySql(hasCursor, commitCols, hasSoloPerfScore, charCols, filterCharacterId > 0);
       return executePendingQuery(conn, sql, filterCharacterId);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to scan stage_clear_commit for G12 sync", failure);
@@ -179,18 +195,32 @@ public final class StageG12LifecycleBridge {
   }
 
   private static String buildPendingQuerySql(
-      boolean hasCursor, CharacterColumns cols, boolean filterByCharacter) {
+      boolean hasCursor,
+      CommitColumns commitCols,
+      boolean hasSoloPerfScore,
+      CharacterColumns cols,
+      boolean filterByCharacter) {
+    String sectorsExpr = commitCols.hasClearedSectors() ? "COALESCE(c.cleared_sectors, 0)" : "0";
+    String baseExpExpr = commitCols.hasBaseClearExp() ? "COALESCE(c.base_clear_exp, 0)" : "0";
+    String baseGoldExpr = commitCols.hasBaseClearGold() ? "COALESCE(c.base_clear_gold, 0)" : "0";
+    String combatScoreExpr = hasSoloPerfScore ? "COALESCE(sp.score, 0)" : "0";
     String nameExpr = cols.hasName() ? "COALESCE(ch.name, '')" : "''";
     String classExpr = cols.hasClassId() ? "COALESCE(ch.class_id, 0)" : "0";
     String levelExpr = cols.hasLevel() ? "COALESCE(ch.level, 1)" : "1";
     StringBuilder sql = new StringBuilder();
     sql.append("SELECT c.character_id, c.run_id, c.stage_id, c.difficulty, ")
         .append("c.clear_time_sec, c.clear_exp, c.clear_gold, ")
+        .append(sectorsExpr).append(", ").append(baseExpExpr).append(", ")
+        .append(baseGoldExpr).append(", ").append(combatScoreExpr).append(", ")
         .append(nameExpr).append(", ").append(classExpr).append(", ").append(levelExpr)
         .append(" FROM stage_clear_commit c ");
     if (hasCursor) {
       sql.append("LEFT JOIN g12_clear_sync_cursor cur ")
           .append("ON cur.character_id = c.character_id AND cur.run_id = c.run_id ");
+    }
+    if (hasSoloPerfScore) {
+      sql.append("LEFT JOIN solo_run_performance sp ")
+          .append("ON sp.character_id = c.character_id AND sp.run_id = c.run_id ");
     }
     if (cols.hasName() || cols.hasClassId() || cols.hasLevel()) {
       sql.append("LEFT JOIN game_character ch ON ch.id = c.character_id ");
@@ -224,13 +254,52 @@ public final class StageG12LifecycleBridge {
                   rs.getDouble(5),
                   rs.getLong(6),
                   rs.getLong(7),
-                  rs.getString(8),
-                  rs.getInt(9),
-                  rs.getInt(10)));
+                  rs.getInt(8),
+                  rs.getLong(9),
+                  rs.getLong(10),
+                  rs.getLong(11),
+                  rs.getString(12),
+                  rs.getInt(13),
+                  rs.getInt(14)));
         }
       }
     }
     return rows;
+  }
+
+  private static CommitColumns inspectCommitColumns(Connection conn) throws SQLException {
+    boolean hasClearedSectors = false;
+    boolean hasBaseClearExp = false;
+    boolean hasBaseClearGold = false;
+    try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(stage_clear_commit)");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        String col = rs.getString(2);
+        if ("cleared_sectors".equalsIgnoreCase(col)) {
+          hasClearedSectors = true;
+        } else if ("base_clear_exp".equalsIgnoreCase(col)) {
+          hasBaseClearExp = true;
+        } else if ("base_clear_gold".equalsIgnoreCase(col)) {
+          hasBaseClearGold = true;
+        }
+      }
+    }
+    return new CommitColumns(hasClearedSectors, hasBaseClearExp, hasBaseClearGold);
+  }
+
+  private static boolean hasSoloPerformanceScoreColumn(Connection conn) throws SQLException {
+    if (!StageEventLimitStore.tableExists(conn, "solo_run_performance")) {
+      return false;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(solo_run_performance)");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if ("score".equalsIgnoreCase(rs.getString(2))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   private static CharacterColumns inspectCharacterColumns(Connection conn) throws SQLException {
@@ -263,12 +332,17 @@ public final class StageG12LifecycleBridge {
     }
     String stageId = row.stageId() == null ? "" : row.stageId().trim();
     if (stageId.isEmpty()) {
-      return claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
+      return dao.runAtomic(true, conn -> insertSyncCursorInTx(conn, row.characterId(), row.runId(), nowMs));
     }
-    int clearedSectors = deriveClearedSectors(row.difficulty());
+    int clearedSectors = resolveClearedSectors(row, stageId, session);
     long clearTimeMs = row.clearTimeSec() > 0.0 ? Math.max(1L, Math.round(row.clearTimeSec() * 1000.0)) : 0L;
-    int scorePoint = deriveScorePoint(clearedSectors, row.clearExp(), row.clearGold());
-    long dps = clearTimeMs > 0L ? Math.max(1L, (scorePoint * 1000L) / Math.max(1000L, clearTimeMs)) : scorePoint;
+    long effectiveBaseExp = row.baseClearExp() > 0L ? row.baseClearExp() : row.clearExp();
+    long effectiveBaseGold = row.baseClearGold() > 0L ? row.baseClearGold() : row.clearGold();
+    int combatScore = (int) Math.min(StageRankingStore.MAX_SCORE_POINT, Math.max(0L, row.combatScore()));
+    int scorePoint =
+        L061_StageSettlementModeGuard_PR1189.computeAuthoritativeRankScore(
+            combatScore, clearedSectors, effectiveBaseExp, effectiveBaseGold);
+    long dps = L061_StageSettlementModeGuard_PR1189.computeDps(scorePoint, clearTimeMs);
     boolean overcome = isOvercomeDifficulty(row.difficulty(), clearedSectors);
     String playerName = resolvePlayerName(row, session);
     int classType = Math.max(0, row.classType());
@@ -277,59 +351,88 @@ public final class StageG12LifecycleBridge {
     boolean isMonsterWave = isMonsterWaveStage(stageId);
     boolean isChaosTower = !isMonsterWave && isChaosTowerStage(stageId);
     boolean isArena = !isMonsterWave && !isChaosTower && isArenaStage(stageId);
-    if (isMonsterWave) {
-      StageRankingStore.recordMonsterWaveClear(
-          dao, row.characterId(), playerName, classType, level,
-          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
-    } else if (isChaosTower) {
-      if (Boolean.parseBoolean(System.getProperty(CHAOS_TOWER_RANK_PROP, "true"))) {
-        try {
-          StageRankingStore.recordChaosTowerClear(
-              dao, row.characterId(), playerName, classType, level,
-              clearedSectors, scorePoint, clearTimeMs, dps, overcome);
-        } catch (RuntimeException failure) {
-          log.warn(
-              "[g12] chaos tower ranking write failed char={} stage={}: {}",
-              row.characterId(),
-              stageId,
-              failure.getMessage());
-        }
-      }
-    } else if (isArena) {
-      StageRankingStore.recordArenaClear(
-          dao, row.characterId(), playerName, classType, level,
-          clearedSectors, scorePoint, clearTimeMs, dps, overcome);
-      StageGradedRewardStore.recordGradedClear(
-          dao, row.characterId(), StageGradedRewardStore.DEFAULT_GRADED_STAGE,
-          clearedSectors, Math.max(1, classType), clearTimeMs);
-    }
-    if (!StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(stageId)) {
-      StageGradedRewardStore.recordGradedClear(
-          dao, row.characterId(), stageId, clearedSectors, Math.max(1, classType), clearTimeMs);
-    }
-    boolean claimed = claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
-    if (claimed && isArena) {
-      dao.incrementProgressionLevel(row.characterId(), "arena_clear_count", stageId, 1);
-    }
-    return claimed;
+    return dao.runAtomic(
+        true,
+        conn -> {
+          boolean claimed =
+              isArena
+                  ? L084_G12AtomicProgressGuard.claimCursorAndIncrementInTx(
+                      conn, row.characterId(), row.runId(), stageId, nowMs)
+                  : insertSyncCursorInTx(conn, row.characterId(), row.runId(), nowMs);
+          if (!claimed) {
+            return false;
+          }
+          writeRankingAndGradedInTx(
+              conn, row.characterId(), stageId, playerName, classType, level,
+              clearedSectors, scorePoint, clearTimeMs, dps, overcome,
+              isMonsterWave, isChaosTower, isArena, nowMs);
+          return true;
+        });
   }
 
-  private static boolean claimSyncCursor(
-      P12WaveStateDao dao, int characterId, String runId, long nowMs) {
-    return dao.runAtomic(true, conn -> {
-      try (Statement stmt = conn.createStatement()) {
-        stmt.execute(CREATE_CURSOR_TABLE_SQL);
+  private static void writeRankingAndGradedInTx(
+      Connection conn,
+      int characterId,
+      String stageId,
+      String playerName,
+      int classType,
+      int level,
+      int clearedSectors,
+      int scorePoint,
+      long clearTimeMs,
+      long dps,
+      boolean overcome,
+      boolean isMonsterWave,
+      boolean isChaosTower,
+      boolean isArena,
+      long nowMs)
+      throws SQLException {
+    if (isMonsterWave) {
+      StageRankingStore.recordClearInTx(
+          conn, StageRankingStore.BOARD_MONSTER_WAVE, characterId, playerName, classType, level,
+          clearedSectors, scorePoint, clearTimeMs, dps, overcome, nowMs);
+    } else if (isChaosTower) {
+      if (Boolean.parseBoolean(System.getProperty(CHAOS_TOWER_RANK_PROP, "true"))) {
+        StageRankingStore.recordClearInTx(
+            conn, StageRankingStore.BOARD_CHAOS_TOWER, characterId, playerName, classType, level,
+            clearedSectors, scorePoint, clearTimeMs, dps, overcome, nowMs);
       }
-      String sql =
-          "INSERT OR IGNORE INTO g12_clear_sync_cursor (character_id, run_id, synced_at) "
-              + "VALUES (?, ?, ?)";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        ps.setString(2, runId);
-        ps.setLong(3, nowMs);
-        return ps.executeUpdate() == 1;
-      }
-    });
+    } else if (isArena) {
+      StageRankingStore.recordClearInTx(
+          conn, StageRankingStore.BOARD_ARENA, characterId, playerName, classType, level,
+          clearedSectors, scorePoint, clearTimeMs, dps, overcome, nowMs);
+      StageGradedRewardStore.recordGradedClearInTx(
+          conn, characterId, StageGradedRewardStore.DEFAULT_GRADED_STAGE,
+          clearedSectors, Math.max(1, classType), clearTimeMs, nowMs);
+    }
+    if (!StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(stageId)) {
+      StageGradedRewardStore.recordGradedClearInTx(
+          conn, characterId, stageId, clearedSectors, Math.max(1, classType), clearTimeMs, nowMs);
+    }
+  }
+
+  private static boolean insertSyncCursorInTx(
+      Connection conn, int characterId, String runId, long nowMs) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(CLAIM_CURSOR_SQL)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, runId);
+      ps.setLong(3, nowMs);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  private static int resolveClearedSectors(PendingClearRow row, String stageId, Session session) {
+    if (row.clearedSectors() > 0) {
+      return L061_StageSettlementModeGuard.resolveAuthoritativeClearedSectors(row.clearedSectors());
+    }
+    if (session != null
+        && session.characterId() == row.characterId()
+        && session.clearedSectors() != null
+        && !session.clearedSectors().isEmpty()) {
+      return L061_StageSettlementModeGuard.resolveAuthoritativeClearedSectors(
+          session.clearedSectors(), stageId);
+    }
+    return L061_StageSettlementModeGuard.MIN_CLEARED_SECTORS;
   }
 
   private static Set<String> loadExistingEventRuleKeys(P12WaveStateDao dao) {
@@ -374,51 +477,6 @@ public final class StageG12LifecycleBridge {
   private static boolean isTownStage(String stageId) {
     String lower = stageId.toLowerCase(Locale.ROOT);
     return lower.contains("village") || lower.contains("town");
-  }
-
-  private static int deriveClearedSectors(String difficulty) {
-    if (difficulty == null || difficulty.isBlank()) {
-      return 1;
-    }
-    String upper = difficulty.trim().toUpperCase(Locale.ROOT);
-    int trailing = parseTrailingPositiveInt(upper);
-    if (trailing > 0) {
-      return trailing;
-    }
-    return switch (upper) {
-      case "CHALLENGE" -> 2;
-      case "MASTER" -> 3;
-      case "HELL" -> 4;
-      case "UBERNORMAL" -> 5;
-      case "UBERCHALLENGE" -> 6;
-      case "UBERMASTER" -> 7;
-      case "UBERHELL" -> 8;
-      case "HERO" -> 9;
-      default -> 1;
-    };
-  }
-
-  private static int parseTrailingPositiveInt(String text) {
-    int end = text.length();
-    int start = end;
-    while (start > 0 && Character.isDigit(text.charAt(start - 1))) {
-      start--;
-    }
-    if (start == end) {
-      return 0;
-    }
-    try {
-      int value = Integer.parseInt(text.substring(start, end));
-      return Math.max(0, value);
-    } catch (NumberFormatException overflow) {
-      return 0;
-    }
-  }
-
-  private static int deriveScorePoint(int clearedSectors, long clearExp, long clearGold) {
-    long rewardSum = Math.max(0L, clearExp) + Math.max(0L, clearGold);
-    long base = Math.max(1L, clearedSectors) * 1000L;
-    return (int) Math.min(Integer.MAX_VALUE, Math.max(base, rewardSum));
   }
 
   private static boolean isOvercomeDifficulty(String difficulty, int clearedSectors) {
