@@ -1,21 +1,16 @@
-/* 【模块职责】校验到校、活动标识和限时挑战状态；不执行支付、抽取、发物品或修改凭据。
- * 【上游入口与下游输出】0x8E56/0xD634、0x6008、0x1E9B 等经 P12 DAO 操作出勤与活动计数。
- * 【线程模型与不变量】每次申请先完整解码；同服自然日同帐号同活动只签到一次，计数不允许整型回绕。
- * 【安全修改指南（供人类与轻量 AI 阅读）】修改日期分界或事件键请运行 ZenithSocialRegression。
+/* 【模块职责】校验角色教学完成标记（0x136A）；仅核验已有报告记录，不执行增删或发奖。
+ * 【上游入口与下游输出】P12EventSessionService 将 TutorialSystem 0x136A 委托至本类，经 P12WaveStateDao 查询 character_tutorial_state。
+ * 【线程模型与不变量】每次请求先完整解码并核对角色归属，仅确认当前角色已报告的同名教学标记。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改教学校验后运行 P12AllWavesRegression 与 P12SessionPrefsAndMiscEventRegression。
  */
 
 package org.jfzr.progression.social;
 
-import static org.jfzr.feature.P12EventSessionService.*;
 import static org.jfzr.social.community.SocialBody.require;
 
-import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.Map;
-import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.DailyGrants;
@@ -26,40 +21,6 @@ import org.jfzr.social.community.FriendLedger;
 import org.jfzr.social.community.SocialBody;
 
 public final class EventRequests {
-  private static final Set<String> ACTIVE_SCHOOL_EVENTS =
-      Set.of("Campus", "P12_SCHOOL_ATTENDANCE_DEFAULT");
-  private static final Set<String> ACTIVE_LUCKY_DRAW_EVENTS =
-      Set.of("record", "P12_LUCKY_DRAW_DEFAULT");
-  private static final int MAX_CLIENT_REQUEST_COUNT = 5;
-  private static final int FIXED_PROGRESS_STEP = 1;
-  private static final int DEFAULT_DAILY_LIMIT = 1;
-  private static final String DAILY_PARTICIPATION_DDL = """
-      CREATE TABLE IF NOT EXISTS p12_event_daily_participation(
-        character_id INTEGER NOT NULL,
-        event_key TEXT NOT NULL,
-        business_day TEXT NOT NULL,
-        play_count INTEGER NOT NULL DEFAULT 0 CHECK(play_count >= 0),
-        updated_at INTEGER NOT NULL,
-        PRIMARY KEY(character_id,event_key,business_day)
-      ) WITHOUT ROWID
-      """;
-  private static final String DAILY_PARTICIPATION_UPSERT = """
-      INSERT INTO p12_event_daily_participation(
-        character_id,event_key,business_day,play_count,updated_at)
-      VALUES(?,?,?,1,?)
-      ON CONFLICT(character_id,event_key,business_day) DO UPDATE SET
-        play_count=play_count+1,
-        updated_at=excluded.updated_at
-      WHERE play_count < ?
-      """;
-  private static final String PROGRESS_UPSERT = """
-      INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) VALUES(?,?,?,?)
-      ON CONFLICT(character_id,event_key) DO UPDATE SET
-        progress_value=progress_value+excluded.progress_value,updated_at=excluded.updated_at
-      WHERE typeof(progress_value)='integer' AND progress_value BETWEEN 0 AND 2147483647-excluded.progress_value
-      RETURNING progress_value
-      """;
-
   private EventRequests() {}
 
   // 0xD04F 已明确由 CharacterTutorialDao.report 写入。0x136A 含义不足以增删报告；

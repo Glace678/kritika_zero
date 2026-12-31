@@ -132,10 +132,8 @@ public final class P12BingoEventService {
       P12WaveStateDao stateDao, int characterId, byte[] body, Map<String, Object> overrides) {
     boolean emptyProbe = body == null || body.length == 0;
     String eventId = emptyProbe ? DEFAULT_EVENT_ID : parseSingleEventId(body);
-    if (!emptyProbe) {
-      P12BingoBoardStore.requireActiveEvent(
-          stateDao, eventId, P12BingoBoardStore.currentEffectiveMillis());
-    }
+    P12BingoBoardStore.requireActiveEvent(
+        stateDao, eventId, P12BingoBoardStore.currentEffectiveMillis());
     BoardState board = P12BingoBoardStore.loadBoardReadOnly(stateDao.database(), characterId, eventId);
     overrides.put("Result", 0);
     overrides.put("EventId", board.eventId());

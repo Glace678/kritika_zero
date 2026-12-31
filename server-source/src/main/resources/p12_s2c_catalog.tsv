@@ -263,7 +263,7 @@
 59090	5	DevEnvSystem	ResetNpcSummonChallengeCountByCheat	timer_or_system_push	0x020DAF50	0x01c905c0	RemainingChallengeCount|u32|0|0
 4	5	EventSystem	BuildingRewardResult	server_state_push	0x0158E790	0x01b1c7a0	Result|i32|0|0;FloorCount|u32|0|0
 533	5	EventSystem	LevelReserveUserInfoChange	c2s_direct_reply	0x01590CB0	0x01b3a6f0	ReserveInfos|array|57257|14652
-615	5	EventSystem	RegistOnTimeEvent	c2s_direct_reply	0x0158DD60	0x01af2500	EMPTY
+615	5	EventSystem	RegistOnTimeEvent	c2s_direct_reply	0x0158DD60	0x01af2500	Result|i32|0|0;RegistOnTimeEvent|array|52503|14652
 4539	5	EventSystem	AttendCountResult	c2s_direct_reply	0x0158DAC0	0x01b18390	AttendCount|u32|0|0
 4907	5	EventSystem	BuildingResult	c2s_direct_reply	0x0158E6F0	0x01b1c600	Result|i32|0|0;BuildingFloorCount|u32|0|0
 7675	5	EventSystem	NotifyIntrusion	aoi_broadcast	0x0158DFA0	0x01b1c030	IntrusionIdHash|i32|0|0

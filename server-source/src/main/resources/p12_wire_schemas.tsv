@@ -103,7 +103,7 @@
 24584	58170	5	EventSystem	ChooseLuckyDraw	ChooseLuckyDraw	reply	0x01590F90	0x01b3acd0	Result|i32|0|0;EventId|wstring|0|0;RewardIndexes|array|43666|14652
 25382	31396	5	EventSystem	RequestCreateRecommendFriend	CreateRecommendFriendResult	reply	0x0158E0B0	0x01b18e60	Result|i32|0|0
 27049	533	5	EventSystem	RequestLevelReserve	LevelReserveUserInfoChange	reply	0x01590CB0	0x01b3a6f0	ReserveInfos|array|57257|14652
-30890	615	5	EventSystem	RequestOnTimeEvent	RegistOnTimeEvent	reply	0x0158DD60	0x01af2500	EMPTY
+30890	615	5	EventSystem	RequestOnTimeEvent	RegistOnTimeEvent	reply	0x0158DD60	0x01af2500	Result|i32|0|0;RegistOnTimeEvent|array|52503|14652
 32769	56111	5	EventSystem	PickGachaBoard	PickGachaBoard	reply	0x0158FA10	0x01b3cc30	Result|i32|0|0;OpenedCell|struct_hdr|21933|59843;Index|u32|0|0;RewardLevel|u32|0|0;IsOpened|bool|0|0;ItemId|wstring|0|0;ItemStackCount|u32|0|0
 36438	44047	5	EventSystem	RequestCheckSchoolAttendanceV2	RequestCheckSchoolAttendanceV2Result	reply	0x0158E4D0	0x01b4cdc0	Result|i32|0|0;AccountAttendCount|u32|0|0;EventId|wstring|0|0
 37386	43994	5	EventSystem	RemoveEffectiveEvent	RemoveEffectiveEvent	reply	0x0158DCC0	0x01b19cc0	EventId|wstring|0|0
