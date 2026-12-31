@@ -313,6 +313,7 @@ public final class TitleSelection {
         connection.prepareStatement(
             """
             SELECT s.slot,t.title_id,t.oid,d.definition_xml FROM p4_selected_title s
+              JOIN game_character c ON c.id=s.character_id AND c.delete_at IS NULL
               JOIN character_quest_title t ON t.oid=s.oid AND t.character_id=s.character_id
               JOIN quest_title_definition d ON d.title_id=t.title_id
               WHERE s.character_id=? ORDER BY s.slot
