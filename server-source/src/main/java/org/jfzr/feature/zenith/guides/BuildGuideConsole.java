@@ -24,12 +24,13 @@ public final class BuildGuideConsole {
   }
 
   public Object command(String line) throws SQLException, IOException {
-    GuideDocument.require(line.length() < 24500, "command too long");
-    if (line.startsWith("/coach ")) {
+    GuideDocument.require(line != null && line.length() < 24500, "command too long");
+    String trimmed = line.strip();
+    if (trimmed.startsWith("/coach ")) {
       GuideDocument.require(coach != null, "supply verified ordinary formula resources for /coach");
-      return coach.evaluate(role, line);
+      return coach.evaluate(role, trimmed);
     }
-    String[] w = line.strip().split(" +", 3);
+    String[] w = trimmed.split(" +", 3);
     GuideDocument.require(w.length >= 2 && w[0].equals("/build"), "expected /build command");
     String arg = w.length == 3 ? w[2] : "";
     return switch (w[1]) {
