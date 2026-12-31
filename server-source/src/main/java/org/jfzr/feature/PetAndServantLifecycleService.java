@@ -42,6 +42,7 @@ public final class PetAndServantLifecycleService {
    * Repository {@code resource-minimal/} lacks static XML for this threshold.
    */
   public static final int DEFAULT_AUTO_FEED_SATIETY_PERCENT = 50;
+  public static final int MAX_SHAPE_ID_LENGTH = 128;
 
   private static final String TABLE_PET_INSTANCE = "p19_pet_instance";
   private static final String TABLE_PET_TRANSFORM_STATE = "p19_pet_transform_state";
@@ -51,8 +52,28 @@ public final class PetAndServantLifecycleService {
   private static final String TABLE_CHARACTER_VEHICLE = "p14_character_vehicle";
   private static final Pattern SAFE_ITEM_ID_PATTERN =
       Pattern.compile("^[A-Z0-9](?:[A-Z0-9_-]*[A-Z0-9])?$");
+  private static final Pattern SAFE_SHAPE_ID_PATTERN =
+      Pattern.compile(SAFE_ITEM_ID_PATTERN.pattern(), Pattern.CASE_INSENSITIVE);
   private static final Pattern ALLOWED_PET_FOOD_PATTERN =
       Pattern.compile("^[A-Z0-9_-]*PET[A-Z0-9_-]*FOOD[A-Z0-9_-]*$");
+
+  public static boolean isValidShapeId(String shapeId) {
+    return shapeId != null
+        && !shapeId.isEmpty()
+        && shapeId.length() <= MAX_SHAPE_ID_LENGTH
+        && SAFE_SHAPE_ID_PATTERN.matcher(shapeId).matches();
+  }
+
+  private static void requireValidShapeId(String shapeId, TransformRules transformRules) {
+    if (!isValidShapeId(shapeId)) {
+      throw new LifecycleException(
+          Reason.INVALID_ARGUMENT, "Invalid pet shape ID format: " + shapeId);
+    }
+    if (transformRules != null && !transformRules.isShapeAllowed(shapeId)) {
+      throw new LifecycleException(
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET, "Pet shape ID is not in allowed set: " + shapeId);
+    }
+  }
 
   private final Database db;
   private final LifecycleRules rules;
@@ -228,7 +249,9 @@ public final class PetAndServantLifecycleService {
       long talentTransferGoldCost,
       long changeShapeGoldCost,
       long restoreShapeGoldCost,
-      long rerollStatGoldCost) {
+      long rerollStatGoldCost,
+      boolean zeroCostAllowed,
+      Set<String> allowedShapeIds) {
     public static final int DEFAULT_MIN_STATUS_PERCENTAGE = 1;
     public static final int DEFAULT_MAX_STATUS_PERCENTAGE = 100;
     public static final int DEFAULT_STATUS_PERCENTAGE = 100;
@@ -243,11 +266,32 @@ public final class PetAndServantLifecycleService {
         Optional<MaterialCost> restoreShapeCost,
         Optional<MaterialCost> transferTalentCost,
         Optional<MaterialCost> reidentifyCost,
+        Optional<MaterialCost> changeStatusPercentageCost,
+        long talentTransferGoldCost,
+        long changeShapeGoldCost,
+        long restoreShapeGoldCost,
+        long rerollStatGoldCost) {
+      this(
+          minStatusPercentage, maxStatusPercentage, defaultStatusPercentage, maxTalentDataLength,
+          changeShapeCost, restoreShapeCost, transferTalentCost, reidentifyCost,
+          changeStatusPercentageCost, talentTransferGoldCost, changeShapeGoldCost,
+          restoreShapeGoldCost, rerollStatGoldCost, false, Set.of());
+    }
+
+    public TransformRules(
+        int minStatusPercentage,
+        int maxStatusPercentage,
+        int defaultStatusPercentage,
+        int maxTalentDataLength,
+        Optional<MaterialCost> changeShapeCost,
+        Optional<MaterialCost> restoreShapeCost,
+        Optional<MaterialCost> transferTalentCost,
+        Optional<MaterialCost> reidentifyCost,
         Optional<MaterialCost> changeStatusPercentageCost) {
       this(
           minStatusPercentage, maxStatusPercentage, defaultStatusPercentage, maxTalentDataLength,
           changeShapeCost, restoreShapeCost, transferTalentCost, reidentifyCost,
-          changeStatusPercentageCost, 0L, 0L, 0L, 0L);
+          changeStatusPercentageCost, 0L, 0L, 0L, 0L, false, Set.of());
     }
 
     public TransformRules(
@@ -278,7 +322,9 @@ public final class PetAndServantLifecycleService {
           talentTransferGoldCost,
           changeShapeGoldCost,
           restoreShapeGoldCost,
-          rerollStatGoldCost);
+          rerollStatGoldCost,
+          false,
+          Set.of());
     }
 
     private static Optional<MaterialCost> optionalCost(
@@ -312,12 +358,21 @@ public final class PetAndServantLifecycleService {
       Objects.requireNonNull(transferTalentCost, "transferTalentCost");
       Objects.requireNonNull(reidentifyCost, "reidentifyCost");
       Objects.requireNonNull(changeStatusPercentageCost, "changeStatusPercentageCost");
+      Objects.requireNonNull(allowedShapeIds, "allowedShapeIds");
       if (talentTransferGoldCost < 0L
           || changeShapeGoldCost < 0L
           || restoreShapeGoldCost < 0L
           || rerollStatGoldCost < 0L) {
         throw new IllegalArgumentException("Transform gold costs must be non-negative");
       }
+      Set<String> validatedShapes = new LinkedHashSet<>();
+      for (String shape : allowedShapeIds) {
+        if (!isValidShapeId(shape)) {
+          throw new IllegalArgumentException("Invalid allowedShapeId: " + shape);
+        }
+        validatedShapes.add(shape);
+      }
+      allowedShapeIds = Set.copyOf(validatedShapes);
     }
 
     public String talentTransferMaterialItemId() {
@@ -352,7 +407,34 @@ public final class PetAndServantLifecycleService {
       return changeStatusPercentageCost.map(MaterialCost::count).orElse(0);
     }
 
-    public static TransformRules defaultRules() {
+    public boolean isCostAuthorized(long goldCost, int materialCount) {
+      return zeroCostAllowed || goldCost > 0L || materialCount > 0;
+    }
+
+    public boolean isShapeAllowed(String shapeId) {
+      if (!isValidShapeId(shapeId)) {
+        return false;
+      }
+      return allowedShapeIds.isEmpty() || allowedShapeIds.contains(shapeId);
+    }
+
+    public TransformRules withZeroCostAllowed(boolean allowed) {
+      return new TransformRules(
+          minStatusPercentage, maxStatusPercentage, defaultStatusPercentage, maxTalentDataLength,
+          changeShapeCost, restoreShapeCost, transferTalentCost, reidentifyCost,
+          changeStatusPercentageCost, talentTransferGoldCost, changeShapeGoldCost,
+          restoreShapeGoldCost, rerollStatGoldCost, allowed, allowedShapeIds);
+    }
+
+    public TransformRules withAllowedShapeIds(Set<String> shapes) {
+      return new TransformRules(
+          minStatusPercentage, maxStatusPercentage, defaultStatusPercentage, maxTalentDataLength,
+          changeShapeCost, restoreShapeCost, transferTalentCost, reidentifyCost,
+          changeStatusPercentageCost, talentTransferGoldCost, changeShapeGoldCost,
+          restoreShapeGoldCost, rerollStatGoldCost, zeroCostAllowed, shapes);
+    }
+
+    public static TransformRules unconfiguredFailClosed() {
       return new TransformRules(
           DEFAULT_MIN_STATUS_PERCENTAGE,
           DEFAULT_MAX_STATUS_PERCENTAGE,
@@ -362,7 +444,18 @@ public final class PetAndServantLifecycleService {
           Optional.empty(),
           Optional.empty(),
           Optional.empty(),
-          Optional.empty());
+          Optional.empty(),
+          0L, 0L, 0L, 0L,
+          false,
+          Set.of());
+    }
+
+    public static TransformRules zeroCostAllowedForTest() {
+      return unconfiguredFailClosed().withZeroCostAllowed(true);
+    }
+
+    public static TransformRules defaultRules() {
+      return unconfiguredFailClosed();
     }
   }
 
@@ -1201,8 +1294,11 @@ public final class PetAndServantLifecycleService {
           Reason.EVOLVE_REQUIREMENT_NOT_MET,
           "Pet level " + current.level() + " below required level " + rule.requiredLevel());
     }
+    if (newShapeId != null && !newShapeId.isEmpty()) {
+      requireValidShapeId(newShapeId, rules.transformRules());
+    }
     deductInventoryItemInTx(connection, characterId, rule.materialItemId(), rule.materialCount());
-    String effectiveShape = newShapeId == null ? current.shapeId() : newShapeId;
+    String effectiveShape = (newShapeId == null || newShapeId.isEmpty()) ? current.shapeId() : newShapeId;
     boolean updateBaseShape =
         newShapeId != null
             && (current.baseShapeId().isEmpty() || current.baseShapeId().equals(current.shapeId()));
@@ -1261,7 +1357,7 @@ public final class PetAndServantLifecycleService {
     Objects.requireNonNull(connection, "connection");
     requirePositive(characterId, "characterId");
     requirePositive(petSerial, "petSerial");
-    requireNonBlank(newShapeId, "newShapeId");
+    requireValidShapeId(newShapeId, rules.transformRules());
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
     requireNotInExpedition(connection, petSerial);
@@ -1270,7 +1366,9 @@ public final class PetAndServantLifecycleService {
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
           "Pet already has shape_id: " + newShapeId);
     }
-    deductOptionalMaterialInTx(connection, characterId, rules.transformRules().changeShapeCost());
+    deductOptionalMaterialInTx(
+        connection, characterId, rules.transformRules().changeShapeCost(),
+        rules.transformRules().zeroCostAllowed(), "changePetShape");
     updatePetShapeInTx(connection, characterId, petSerial, newShapeId, now);
     upsertTransformStateInTx(
         connection,
@@ -1313,7 +1411,9 @@ public final class PetAndServantLifecycleService {
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
           "Pet shape already matches base_shape_id for pet_serial: " + petSerial);
     }
-    deductOptionalMaterialInTx(connection, characterId, rules.transformRules().restoreShapeCost());
+    deductOptionalMaterialInTx(
+        connection, characterId, rules.transformRules().restoreShapeCost(),
+        rules.transformRules().zeroCostAllowed(), "restorePetShape");
     updatePetShapeInTx(connection, characterId, petSerial, current.baseShapeId(), now);
     upsertTransformStateInTx(
         connection,
@@ -1368,7 +1468,8 @@ public final class PetAndServantLifecycleService {
           "Source pet has no talent_data to transfer: " + sourcePetSerial);
     }
     deductOptionalMaterialInTx(
-        connection, characterId, rules.transformRules().transferTalentCost());
+        connection, characterId, rules.transformRules().transferTalentCost(),
+        rules.transformRules().zeroCostAllowed(), "transferPetTalent");
     String transferredTalent = source.talentData();
     touchPetUpdatedAtInTx(connection, characterId, sourcePetSerial, now);
     touchPetUpdatedAtInTx(connection, characterId, targetPetSerial, now);
@@ -1423,7 +1524,9 @@ public final class PetAndServantLifecycleService {
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
     requireNotInExpedition(connection, petSerial);
-    deductOptionalMaterialInTx(connection, characterId, rules.transformRules().reidentifyCost());
+    deductOptionalMaterialInTx(
+        connection, characterId, rules.transformRules().reidentifyCost(),
+        rules.transformRules().zeroCostAllowed(), "reidentifyPet");
     touchPetUpdatedAtInTx(connection, characterId, petSerial, now);
     upsertTransformStateInTx(
         connection,
@@ -1475,7 +1578,9 @@ public final class PetAndServantLifecycleService {
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
     requireNotInExpedition(connection, petSerial);
-    deductOptionalMaterialInTx(connection, characterId, tr.changeStatusPercentageCost());
+    deductOptionalMaterialInTx(
+        connection, characterId, tr.changeStatusPercentageCost(),
+        tr.zeroCostAllowed(), "changePetStatusPercentage");
     touchPetUpdatedAtInTx(connection, characterId, petSerial, now);
     upsertTransformStateInTx(
         connection,
@@ -1646,8 +1751,11 @@ public final class PetAndServantLifecycleService {
           Reason.EVOLVE_REQUIREMENT_NOT_MET,
           "Pet level " + current.level() + " below required level " + rule.requiredLevel());
     }
+    if (newShapeId != null && !newShapeId.isEmpty()) {
+      requireValidShapeId(newShapeId, activeRules.transformRules());
+    }
     String effectiveShape =
-        newShapeId == null || newShapeId.isBlank() ? current.shapeId() : newShapeId.trim();
+        newShapeId == null || newShapeId.isEmpty() ? current.shapeId() : newShapeId;
     String sql =
         """
         UPDATE p19_pet_instance
@@ -1745,8 +1853,8 @@ public final class PetAndServantLifecycleService {
       throws SQLException {
     requirePositive(characterId, "characterId");
     requirePositive(petSerial, "petSerial");
-    requireNonBlank(newShapeId, "newShapeId");
-    String normalized = newShapeId.trim();
+    requireValidShapeId(newShapeId, null);
+    String normalized = newShapeId;
     PetInstance current = loadOwnedPetOrThrow(
         connection, characterId, petSerial, TransformRules.DEFAULT_STATUS_PERCENTAGE);
     requireNotInExpedition(connection, petSerial);
@@ -2714,10 +2822,21 @@ public final class PetAndServantLifecycleService {
   }
 
   private static void deductOptionalMaterialInTx(
-      Connection connection, long characterId, Optional<MaterialCost> cost) throws SQLException {
+      Connection connection,
+      long characterId,
+      Optional<MaterialCost> cost,
+      boolean zeroCostAllowed,
+      String actionName)
+      throws SQLException {
     if (cost.isPresent()) {
       MaterialCost material = cost.get();
       deductInventoryItemInTx(connection, characterId, material.itemId(), material.count());
+      return;
+    }
+    if (!zeroCostAllowed) {
+      throw new LifecycleException(
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "Transform cost not configured (fail-closed) for " + actionName);
     }
   }
 
