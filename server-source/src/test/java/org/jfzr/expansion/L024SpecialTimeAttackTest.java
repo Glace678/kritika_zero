@@ -25,11 +25,16 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.combat.CombatModifiers;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l024.L024ExplorationBuffGate;
 import org.jfzr.expansion.l024.L024ExplorationBuffGate.AppliedBuff;
 import org.jfzr.expansion.l024.L024ExplorationBuffGate.BuffPolicy;
+import org.jfzr.expansion.l024.L024ExplorationBuffGate.GateDecision;
+import org.jfzr.expansion.l024.L024ExplorationBuffPolicy;
+import org.jfzr.expansion.l024.L024ExplorationEffectGuard_PR1064;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackConditionEvaluator.MissionEvent;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackService;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackService.ClaimOutcome;
@@ -511,6 +516,95 @@ public final class L024SpecialTimeAttackTest {
     }
   }
 
+  private static void verifyPersistenceHydrationAndRollbackIsolation(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("l024-hydrate-sync.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, 3, 6001, 6002);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long t0 = 1_700_000_000_000L;
+
+      Map<String, Rule> rules = new LinkedHashMap<>();
+      rules.put(
+          "TA_HYDRATE_OK",
+          new Rule(
+              "TA_HYDRATE_OK", "Hydrate OK", "Valid real buff", "GRP_HYDRATE", List.of(),
+              new Condition(Mission.CLEAR_STAGE, List.of("STG_02"), List.of("MASTER"), 0, 1, 1, 1, 70),
+              List.of(new Award("BUFF_STAGE_CLEAR", 2)),
+              List.of(new Award(ITEM_STONE, 2))));
+      rules.put(
+          "TA_HYDRATE_ROLLBACK",
+          new Rule(
+              "TA_HYDRATE_ROLLBACK", "Hydrate Rollback", "Inventory full rollback", "GRP_HYDRATE", List.of(),
+              new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 1, 1, 70),
+              List.of(new Award("BUFF_STAGE_CLEAR", 1)),
+              List.of(new Award(ITEM_STONE, 5))));
+
+      Map<String, Map<String, Double>> statDeltas = Map.of(
+          "BUFF_STAGE_CLEAR", Map.of("AttackSpeed", 0.05, "CriticalDamageRatePlusToMonster", 0.12));
+      L024ExplorationBuffPolicy policy = L024ExplorationBuffPolicy.fromSpecialTimeAttackRules(
+          rules, statDeltas, L024ExplorationBuffPolicy.DEFAULT_GLOBAL_STAT_CAPS);
+      L024ExplorationBuffGate gate = new L024ExplorationBuffGate(
+          policy, new L024ExplorationEffectGuard_PR1064(), 1, 4);
+      L024SpecialTimeAttackService service = new L024SpecialTimeAttackService(rules, gate);
+
+      // 1. Successful 0x15A9 claim persists buff; hydrateActiveBuffs replays into fresh dual-path engines.
+      service.activateMission(dao, 6001, 50, "TA_HYDRATE_OK", t0);
+      service.recordMissionEvent(
+          dao, 6001, "TA_HYDRATE_OK", MissionEvent.clearStage(50, "STG_02", "MASTER", 5, t0 + 1_000L));
+      long claimMs = t0 + 2_000L;
+      ClaimOutcome claimed = service.claimReward(dao, 6001, "TA_HYDRATE_OK", claimMs);
+      check(claimed.succeeded() && claimed.appliedBuffs().size() == 1, "claim persists 1 real buff");
+
+      CombatModifiers freshMods = new CombatModifiers();
+      BuffTickScheduler freshSched = new BuffTickScheduler(null, null);
+      long replayMs = claimMs + 5_000L;
+      long replayNanos = System.nanoTime();
+      try (Connection conn = db.open()) {
+        List<GateDecision> hydrated = gate.hydrateActiveBuffs(
+            conn, 6001, "char:6001:room:reenter", 6001,
+            freshMods, freshSched, replayMs, replayNanos, TimeUnit.NANOSECONDS);
+        check(hydrated.size() == 1 && hydrated.get(0).allowed(), "hydrateActiveBuffs replays active buff");
+        check(hydrated.get(0).appliedStacks() == 2, "hydrated stacks match persisted buff_level=2");
+      }
+      double modSpeed = freshMods.apply(Map.of("AttackSpeed", 1.0), replayNanos).get("AttackSpeed");
+      check(Math.abs(modSpeed - 1.10) < 1e-9, "hydrated CombatModifiers AttackSpeed == 1.10");
+      double schedSpeed = freshSched.activeStatDeltas(6001, replayMs).getOrDefault("AttackSpeed", 0.0);
+      check(Math.abs(schedSpeed - 0.10) < 1e-9, "hydrated BuffTickScheduler AttackSpeed == 0.10");
+
+      // 2. Expired persisted record is NOT replayed into fresh engines.
+      CombatModifiers expiredMods = new CombatModifiers();
+      BuffTickScheduler expiredSched = new BuffTickScheduler(null, null);
+      long afterExpiryMs = claimMs + TimeUnit.HOURS.toMillis(2);
+      try (Connection conn = db.open()) {
+        List<GateDecision> expiredHydrate = gate.hydrateActiveBuffs(
+            conn, 6001, "char:6001:room:late", 6001,
+            expiredMods, expiredSched, afterExpiryMs, replayNanos, TimeUnit.NANOSECONDS);
+        check(expiredHydrate.isEmpty(), "expired persisted buff must not be replayed");
+      }
+      check(expiredMods.apply(Map.of("AttackSpeed", 1.0), replayNanos).get("AttackSpeed") == 1.0,
+          "expired hydration leaves CombatModifiers unchanged");
+      check(expiredSched.activeBuffs(6001, afterExpiryMs).isEmpty(),
+          "expired hydration leaves BuffTickScheduler empty");
+
+      // 3. Transaction rollback (inventory full) via claimRewardAndSync leaves DB and dual-path engines untouched.
+      service.activateMission(dao, 6002, 50, "TA_HYDRATE_ROLLBACK", t0);
+      service.recordMissionEvent(dao, 6002, "TA_HYDRATE_ROLLBACK", MissionEvent.enhance(50, t0 + 1_000L));
+      CombatModifiers rollbackMods = new CombatModifiers();
+      BuffTickScheduler rollbackSched = new BuffTickScheduler(null, null);
+      ClaimOutcome rolledBack = service.claimRewardAndSync(
+          dao, 6002, "TA_HYDRATE_ROLLBACK", "char:6002:room:rb", 6002,
+          rollbackMods, rollbackSched, claimMs, replayNanos, TimeUnit.NANOSECONDS);
+      check(!rolledBack.succeeded(), "inventory full claimRewardAndSync must reject");
+      check(queryActiveBuffs(db, gate, 6002, claimMs).isEmpty(), "rollback leaves DB buffs empty");
+      check(rollbackMods.apply(Map.of("AttackSpeed", 1.0), replayNanos).get("AttackSpeed") == 1.0,
+          "rollback leaves CombatModifiers untouched");
+      check(rollbackSched.activeBuffs(6002, claimMs).isEmpty(),
+          "rollback leaves BuffTickScheduler untouched");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
   private static void deleteDbFiles(Path dbPath) throws Exception {
     Files.deleteIfExists(dbPath);
     Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -525,6 +619,7 @@ public final class L024SpecialTimeAttackTest {
       verifyExpirationBoundaries(tempDir);
       verifyConcurrentEightThreadClaim(tempDir);
       verifyBuffGuardrailAndRollback(tempDir);
+      verifyPersistenceHydrationAndRollbackIsolation(tempDir);
       System.out.println("{\"l024SpecialTimeAttackAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(tempDir);
