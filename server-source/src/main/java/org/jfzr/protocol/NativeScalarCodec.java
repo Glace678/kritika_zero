@@ -60,67 +60,42 @@ public final class NativeScalarCodec {
     return new Packet(encodeIndex, packetWriter.toByteArray());
   }
 
-  private static void writeField(
-      PacketWriter packetWriter, Field currentField, Object currentValue) {
-    String currentType = currentField.type();
-    switch (currentType) {
-      case "wstring":
-        if (currentValue instanceof String text && text.indexOf(0) < 0 && text.length() <= 32766) {
-          packetWriter.bytes(RoleListBuilder.wstr(text));
-          break;
-        }
-
-        throw new IllegalArgumentException("Invalid native wstring");
-      case "bool":
-        if (!(currentValue instanceof Boolean booleanValue)) {
-          throw new IllegalArgumentException("Native bool requires Boolean");
-        }
-
-        packetWriter.u8(booleanValue ? 1 : 0);
-        break;
-      case "u8":
-        packetWriter.u8((int) integer(currentValue, 0L, 255L));
-        break;
-      case "i8":
-        packetWriter.u8((int) integer(currentValue, -128L, 127L));
-        break;
-      case "u16":
-        packetWriter.u16((int) integer(currentValue, 0L, 65535L));
-        break;
-      case "i16":
-        packetWriter.u16((int) integer(currentValue, -32768L, 32767L));
-        break;
-      case "u32":
-        packetWriter.u32(integer(currentValue, 0L, 4294967295L));
-        break;
-      case "i32":
-        packetWriter.u32(integer(currentValue, -2147483648L, 2147483647L));
-        break;
-      case "u64":
-      case "i64":
-        packetWriter.u64(longBits(currentValue));
-        break;
-      case "f32":
-        packetWriter.f32(f32(currentValue));
-        break;
-      case "f64":
-        packetWriter.f64(f64(currentValue));
-        break;
-      case "vec2f":
-      case "vec3f":
-        writeVector(packetWriter, currentField, currentValue);
-        break;
-      case "date_time":
-        packetWriter.fieldTag(currentField.name()).u16(30425).u64(longBits(currentValue));
-        break;
-      default:
-        throw new IllegalArgumentException("Unsupported native field type: " + currentField.type());
+  private static void writeField(PacketWriter writer, Field field, Object value) {
+    switch (field.type()) {
+      case "wstring" -> writeString(writer, value);
+      case "bool" -> writeBoolean(writer, value);
+      case "u8" -> writer.u8((int) integer(value, 0L, 255L));
+      case "i8" -> writer.u8((int) integer(value, -128L, 127L));
+      case "u16" -> writer.u16((int) integer(value, 0L, 65535L));
+      case "i16" -> writer.u16((int) integer(value, -32768L, 32767L));
+      case "u32" -> writer.u32(integer(value, 0L, 4294967295L));
+      case "i32" -> writer.u32(integer(value, -2147483648L, 2147483647L));
+      case "u64", "i64" -> writer.u64(longBits(value));
+      case "f32" -> writer.f32(f32(value));
+      case "f64" -> writer.f64(f64(value));
+      case "vec2f", "vec3f" -> writeVector(writer, field, value);
+      case "date_time" -> writer.fieldTag(field.name()).u16(30425).u64(longBits(value));
+      default -> throw new IllegalArgumentException("Unsupported native field type: " + field.type());
     }
+  }
+
+  private static void writeString(PacketWriter writer, Object value) {
+    if (!(value instanceof String text) || text.indexOf(0) >= 0 || text.length() > 32766) {
+      throw new IllegalArgumentException("Invalid native wstring");
+    }
+    writer.bytes(RoleListBuilder.wstr(text));
+  }
+
+  private static void writeBoolean(PacketWriter writer, Object value) {
+    if (!(value instanceof Boolean enabled)) {
+      throw new IllegalArgumentException("Native bool requires Boolean");
+    }
+    writer.u8(enabled ? 1 : 0);
   }
 
   private static void writeVector(
       PacketWriter packetWriter, Field currentField, Object currentValue) {
-    if (currentValue instanceof List entries
+    if (currentValue instanceof List<?> entries
         && entries.size() == (currentField.type().equals("vec2f") ? 2 : 3)) {
       for (Object localValue : entries) {
         packetWriter.f32(f32(localValue));
@@ -134,7 +109,7 @@ public final class NativeScalarCodec {
   public static Map<String, Object> decode(Packet packet) {
     NativeScalarCodec.Schema currentSchema = schema(packet.opcode());
     PacketReader packetReader = new PacketReader(packet.body());
-    LinkedHashMap orderedLookup = new LinkedHashMap();
+    var orderedLookup = new LinkedHashMap<String, Object>();
 
     try {
       for (NativeScalarCodec.Field currentField : currentSchema.fields()) {
@@ -275,33 +250,39 @@ public final class NativeScalarCodec {
         throw new IllegalStateException("Missing native scalar field definitions");
       }
 
-      String text;
-      try (BufferedReader bufferedReader =
+      try (BufferedReader reader =
           new BufferedReader(new InputStreamReader(input, StandardCharsets.UTF_8))) {
-        while ((text = bufferedReader.readLine()) != null) {
-          if (!text.isBlank() && !text.startsWith("#")) {
-            addSchemaRow(text, fieldByKey, orderedLookup);
-          }
-        }
+        readSchemaRows(reader, fieldByKey, orderedLookup);
       }
     } catch (IOException ioException) {
       throw new IllegalStateException("Read independent native schema failed", ioException);
     }
 
-    LinkedHashMap currentOrderedLookup = new LinkedHashMap();
+    var currentOrderedLookup = new LinkedHashMap<Integer, Schema>();
     fieldByKey.forEach(
         (localNumber, fieldList) -> {
-          String[] parts = (String[]) orderedLookup.get(localNumber);
+          String[] parts = orderedLookup.get(localNumber);
           currentOrderedLookup.put(
               localNumber,
               new NativeScalarCodec.Schema(
                   localNumber,
                   parts[1],
-                  (List<NativeScalarCodec.Field>) fieldList,
+                  fieldList,
                   parts[5],
                   parts[6]));
         });
     return Collections.unmodifiableMap(currentOrderedLookup);
+  }
+
+  private static void readSchemaRows(BufferedReader reader,
+      Map<Integer, List<Field>> fields, Map<Integer, String[]> sources) throws IOException {
+    String line;
+    while ((line = reader.readLine()) != null) {
+      if (line.isBlank() || line.startsWith("#")) {
+        continue;
+      }
+      addSchemaRow(line, fields, sources);
+    }
   }
 
   private static void addSchemaRow(
@@ -314,7 +295,7 @@ public final class NativeScalarCodec {
     int number = Integer.parseInt(split[0]);
     int currentNumber = Integer.parseInt(split[2]);
     List<Field> entries =
-        fieldByKey.computeIfAbsent(Integer.valueOf(number), inputNumber -> new ArrayList());
+        fieldByKey.computeIfAbsent(Integer.valueOf(number), inputNumber -> new ArrayList<>());
     orderedLookup.putIfAbsent(Integer.valueOf(number), split);
     if (currentNumber >= 0) {
       if (currentNumber != entries.size()) {

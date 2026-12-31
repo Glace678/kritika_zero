@@ -29,20 +29,16 @@ public final class NativeStructuredCodec {
     return SCHEMAS.keySet();
   }
 
-  public static Map<String, Object> absentState(int absentStateIndex) {
-    List entries = SCHEMAS.get(absentStateIndex);
-    if (entries == null) {
+  public static Map<String, Object> absentState(int opcode) {
+    List<SchemaNode> fields = SCHEMAS.get(opcode);
+    if (fields == null) {
       throw new IllegalArgumentException("Missing independent structured schema");
-    } else {
-      LinkedHashMap orderedLookup = new LinkedHashMap();
-
-      for (SchemaNode schemaNode :
-          (java.lang.Iterable<SchemaNode>) (java.lang.Iterable<?>) (entries)) {
-        orderedLookup.put(schemaNode.getAttribute("name"), absent(schemaNode));
-      }
-
-      return orderedLookup;
     }
+    var values = new LinkedHashMap<String, Object>();
+    for (SchemaNode field : fields) {
+      values.put(field.name(), absent(field));
+    }
+    return values;
   }
 
   private static Object absent(SchemaNode schemaNode) {
@@ -70,7 +66,7 @@ public final class NativeStructuredCodec {
       case "date" -> 0L;
       case "list", "map" -> List.of();
       case "object" -> {
-        LinkedHashMap orderedLookup = new LinkedHashMap();
+        var orderedLookup = new LinkedHashMap<String, Object>();
 
         for (SchemaNode currentSchemaNode : schemaNode.fields()) {
           orderedLookup.put(currentSchemaNode.getAttribute("name"), absent(currentSchemaNode));
@@ -96,15 +92,13 @@ public final class NativeStructuredCodec {
     return wire.out.toByteArray();
   }
 
-  private static void visit(int visitIndex, NativeWireCodec.Wire wire) {
-    List entries = SCHEMAS.get(visitIndex);
-    if (entries == null) {
+  private static void visit(int opcode, NativeWireCodec.Wire wire) {
+    List<SchemaNode> fields = SCHEMAS.get(opcode);
+    if (fields == null) {
       throw new IllegalArgumentException("Missing independent structured schema");
-    } else {
-      for (SchemaNode schemaNode :
-          (java.lang.Iterable<SchemaNode>) (java.lang.Iterable<?>) (entries)) {
-        visit(schemaNode, schemaNode.getAttribute("name"), schemaNode.getAttribute("name"), wire);
-      }
+    }
+    for (SchemaNode field : fields) {
+      visit(field, field.name(), field.name(), wire);
     }
   }
 
@@ -160,61 +154,31 @@ public final class NativeStructuredCodec {
     }
   }
 
-  private static void scalar(String inputKey, String scalarKey, NativeWireCodec.Wire wire) {
-    switch (inputKey) {
-      case "wstring":
-        wire.string(scalarKey);
-        break;
-      case "string":
-        narrow(scalarKey, wire);
-        break;
-      case "u8":
-        wire.integer(scalarKey, 1, false);
-        break;
-      case "i8":
-        wire.integer(scalarKey, 1, true);
-        break;
-      case "u16":
-        wire.u16(scalarKey);
-        break;
-      case "i16":
-        wire.i16(scalarKey);
-        break;
-      case "u32":
-        wire.u32(scalarKey);
-        break;
-      case "i32":
-        wire.i32(scalarKey);
-        break;
-      case "u64":
-        wire.u64(scalarKey);
-        break;
-      case "i64":
-        wire.i64(scalarKey);
-        break;
-      case "bool8":
-        wire.bool8(scalarKey);
-        break;
-      case "f32":
-        wire.f32(scalarKey);
-        break;
-      case "f64":
-        wire.f64(scalarKey);
-        break;
-      case "vec2f":
-      case "vec3f":
-        wire.node(
-            scalarKey,
-            inputWire -> {
-              inputWire.f32("x");
-              inputWire.f32("y");
-              if (inputKey.equals("vec3f")) {
-                inputWire.f32("z");
-              }
-            });
-        break;
-      default:
-        throw wire.error("Unsupported structured scalar " + inputKey);
+  private static void scalar(String type, String key, NativeWireCodec.Wire wire) {
+    switch (type) {
+      case "wstring" -> wire.string(key);
+      case "string" -> narrow(key, wire);
+      case "u8" -> wire.integer(key, 1, false);
+      case "i8" -> wire.integer(key, 1, true);
+      case "u16" -> wire.u16(key);
+      case "i16" -> wire.i16(key);
+      case "u32" -> wire.u32(key);
+      case "i32" -> wire.i32(key);
+      case "u64" -> wire.u64(key);
+      case "i64" -> wire.i64(key);
+      case "bool8" -> wire.bool8(key);
+      case "f32" -> wire.f32(key);
+      case "f64" -> wire.f64(key);
+      case "vec2f", "vec3f" -> wire.node(key, node -> vector(type, node));
+      default -> throw wire.error("Unsupported structured scalar " + type);
+    }
+  }
+
+  private static void vector(String type, NativeWireCodec.Wire node) {
+    node.f32("x");
+    node.f32("y");
+    if (type.equals("vec3f")) {
+      node.f32("z");
     }
   }
 
@@ -287,23 +251,24 @@ public final class NativeStructuredCodec {
       List<SchemaNode> fields = new ArrayList<>();
       SchemaNode key = null, value = null;
       for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
-        if (node instanceof Element child) {
-          switch (child.getTagName()) {
-            case "field" -> fields.add(of(child));
-            case "key" -> {
-              if (key != null) {
-                throw new IllegalArgumentException("Duplicate key");
-              }
-              key = of(child);
+        if (!(node instanceof Element child)) {
+          continue;
+        }
+        switch (child.getTagName()) {
+          case "field" -> fields.add(of(child));
+          case "key" -> {
+            if (key != null) {
+              throw new IllegalArgumentException("Duplicate key");
             }
-            case "value" -> {
-              if (value != null) {
-                throw new IllegalArgumentException("Duplicate value");
-              }
-              value = of(child);
-            }
-            default -> throw new IllegalArgumentException("Unknown native-schema child");
+            key = of(child);
           }
+          case "value" -> {
+            if (value != null) {
+              throw new IllegalArgumentException("Duplicate value");
+            }
+            value = of(child);
+          }
+          default -> throw new IllegalArgumentException("Unknown native-schema child");
         }
       }
 
@@ -337,40 +302,31 @@ public final class NativeStructuredCodec {
   }
 
   private static Map<Integer, List<SchemaNode>> load() {
-    try {
-      Map lookup;
-      try (InputStream input =
-          NativeStructuredCodec.class.getResourceAsStream("/native_structured_schema.xml")) {
-        if (input == null) {
-          throw new IllegalStateException("Missing native structured field definitions");
-        }
-
-        DocumentBuilderFactory documentBuilderFactory = DocumentBuilderFactory.newInstance();
-        documentBuilderFactory.setFeature(
-            "http://apache.org/xml/features/disallow-doctype-decl", true);
-        documentBuilderFactory.setFeature(
-            "http://xml.org/sax/features/external-general-entities", false);
-        documentBuilderFactory.setFeature(
-            "http://xml.org/sax/features/external-parameter-entities", false);
-        Element element =
-            documentBuilderFactory.newDocumentBuilder().parse(input).getDocumentElement();
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-
-        for (Element currentElement : children(element, "protocol")) {
-          if (orderedLookup.put(
-                  Integer.valueOf(Integer.parseInt(currentElement.getAttribute("opcode"))),
-                  children(currentElement, "field").stream().map(SchemaNode::of).toList())
-              != null) {
-            throw new IllegalStateException("Duplicate native structured opcode");
-          }
-        }
-
-        lookup = Collections.unmodifiableMap(orderedLookup);
+    try (InputStream input =
+        NativeStructuredCodec.class.getResourceAsStream("/native_structured_schema.xml")) {
+      if (input == null) {
+        throw new IllegalStateException("Missing native structured field definitions");
       }
-
-      return lookup;
+      DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+      factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+      factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+      factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+      Element root = factory.newDocumentBuilder().parse(input).getDocumentElement();
+      return readSchemas(root);
     } catch (Exception failure) {
       throw new IllegalStateException("Cannot load native structured schema", failure);
     }
+  }
+
+  private static Map<Integer, List<SchemaNode>> readSchemas(Element root) {
+    var schemas = new LinkedHashMap<Integer, List<SchemaNode>>();
+    for (Element protocol : children(root, "protocol")) {
+      int opcode = Integer.parseInt(protocol.getAttribute("opcode"));
+      var fields = children(protocol, "field").stream().map(SchemaNode::of).toList();
+      if (schemas.put(opcode, fields) != null) {
+        throw new IllegalStateException("Duplicate native structured opcode");
+      }
+    }
+    return Collections.unmodifiableMap(schemas);
   }
 }
