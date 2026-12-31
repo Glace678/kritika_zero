@@ -1,8 +1,10 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <functional>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 namespace phase10::geometry {
@@ -25,6 +27,10 @@ struct Vec {
 
 inline constexpr Vec axisX{1, 0, 0};
 inline constexpr double infinity = std::numeric_limits<double>::infinity();
+
+inline bool isFinite(Vec value) {
+    return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+}
 
 struct Shape {
     enum class Kind { box, capsule, hull };
@@ -130,6 +136,20 @@ struct Hit {
     int nodeTests;
     int primitiveTests;
 };
+
+static_assert(std::numeric_limits<double>::is_iec559, "IEEE-754 binary64 required");
+static_assert(sizeof(double) == 8, "64-bit double required");
+static_assert(sizeof(Vec) == 24 && alignof(Vec) == 8, "Vec ABI layout mismatch");
+static_assert(std::is_standard_layout_v<Vec> && std::is_trivially_copyable_v<Vec>,
+              "Vec must be standard-layout and trivially copyable");
+static_assert(sizeof(Bounds) == 48 && alignof(Bounds) == 8, "Bounds ABI layout mismatch");
+static_assert(std::is_standard_layout_v<Bounds> && std::is_trivially_copyable_v<Bounds>,
+              "Bounds must be standard-layout and trivially copyable");
+static_assert(sizeof(Sweep) == 80 && alignof(Sweep) == 8, "Sweep ABI layout mismatch");
+static_assert(std::is_standard_layout_v<Sweep> && std::is_trivially_copyable_v<Sweep>,
+              "Sweep must be standard-layout and trivially copyable");
+static_assert(std::is_standard_layout_v<Hit> && std::is_trivially_copyable_v<Hit>,
+              "Hit must be standard-layout and trivially copyable");
 
 class SahBvh {
 public:
