@@ -49,6 +49,7 @@ public final class GmAuditIpProtectionAndTuningRegression {
     Path dir = Files.createTempDirectory("p9-gm-audit-ip-tuning-");
     try {
       verifyInGameAuditAndControlCharSanitization(dir);
+      verifyRecentAuditRoleRedaction(dir);
       verifyMultiSourceSuperAdminIpProtectionAndKickGuards(dir);
       verifyBatchDrainTuningMonotonicityAndMultiKeyConsistency(dir);
     } finally {
@@ -99,7 +100,7 @@ public final class GmAuditIpProtectionAndTuningRegression {
           ok("audit_gm".equals(row.get("actor")), "gm_audit actor recorded");
           ok("GM_OPERATOR".equals(row.get("role")), "gm_audit role recorded");
           ok("gm_audit".equals(row.get("action")), "gm_audit action recorded");
-          ok("inventory_telemetry".equals(row.get("target")), "gm_audit target recorded");
+          ok("inventory_snapshot".equals(row.get("target")), "gm_audit target recorded");
           String afterJson = String.valueOf(row.get("after_json"));
           ok(
               afterJson.contains("duplicateOids")
@@ -186,6 +187,78 @@ public final class GmAuditIpProtectionAndTuningRegression {
               "dirty actor stripped of ISO control chars, got=" + priorActor);
           ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after denied actor sanitization");
         }
+      }
+    }
+  }
+
+  private static void verifyRecentAuditRoleRedaction(Path dir) throws Exception {
+    Path dbFile = dir.resolve("recent-audit-redaction.db");
+    try (Database db = new Database(dbFile.toString());
+        SqliteWriteBatchEngine sql = new SqliteWriteBatchEngine(db, 8, 2)) {
+      db.applySchema();
+      LiveGmOperator gm = new LiveGmOperator(db, new SessionManager(), sql);
+      try {
+        Object adminLogin = newLogin("admin", "SUPER_ADMIN", "127.0.0.1");
+        Method exec =
+            LiveGmOperator.class.getDeclaredMethod("execute", adminLogin.getClass(), Map.class);
+        exec.setAccessible(true);
+        Map<String, Object> rateRes =
+            invokeExec(exec, gm, adminLogin, Map.of("action", "rates", "key", "gold", "value", "2.0"));
+        String expectedToken = String.valueOf(rateRes.get("rollbackToken"));
+        ok(expectedToken != null && !expectedToken.isEmpty(), "rates update issued rollbackToken");
+
+        // Also seed a *_denied audit row with a non-empty rollback_token to cover the deniedOps SQL branch
+        try (var conn = db.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO p9_admin_audit_log"
+                  + "(at,actor,role,action,target,before_json,after_json,rollback_token,digest,previous) "
+                  + "VALUES(?,?,?,?,?,?,?,?,?,?)",
+              AdminSupport.now(),
+              "op",
+              "GM_OPERATOR",
+              "kick_denied",
+              "ip:127.0.0.1",
+              "{}",
+              "{}",
+              "denied_secret_token_24ch",
+              "d",
+              "p");
+        }
+
+        Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object superRole = Enum.valueOf((Class<Enum>) roleClass, "SUPER_ADMIN");
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object operatorRole = Enum.valueOf((Class<Enum>) roleClass, "GM_OPERATOR");
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        Object viewerRole = Enum.valueOf((Class<Enum>) roleClass, "VIEWER");
+        Method recentAuditByRole = LiveGmOperator.class.getMethod("recentAudit", roleClass);
+
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> superRows =
+            (List<Map<String, Object>>) recentAuditByRole.invoke(gm, superRole);
+        ok(superRows.size() >= 2, "SUPER_ADMIN recentAudit returns both real and denied audit rows");
+        ok(
+            superRows.stream().anyMatch(r -> expectedToken.equals(r.get("rollback_token"))),
+            "SUPER_ADMIN recentAudit retains plaintext rollback_token for real op");
+        ok(
+            superRows.stream().anyMatch(r -> "denied_secret_token_24ch".equals(r.get("rollback_token"))),
+            "SUPER_ADMIN recentAudit retains plaintext rollback_token for denied op");
+
+        for (Object nonSuperRole : List.of(operatorRole, viewerRole)) {
+          @SuppressWarnings("unchecked")
+          List<Map<String, Object>> rows =
+              (List<Map<String, Object>>) recentAuditByRole.invoke(gm, nonSuperRole);
+          ok(rows.size() >= 2, nonSuperRole + " recentAudit returns both real and denied audit rows");
+          for (Map<String, Object> row : rows) {
+            ok(
+                row.containsKey("rollback_token") && "".equals(row.get("rollback_token")),
+                nonSuperRole + " recentAudit must redact rollback_token to empty string");
+          }
+        }
+      } finally {
+        gm.close();
       }
     }
   }
