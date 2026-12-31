@@ -7,11 +7,13 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import org.jfzr.feature.room.RoomInviteLobbyService;
@@ -22,6 +24,8 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageReferences;
 
 public final class PartyEnterWaitingAndDedupRegression {
   private static void check(boolean cond, String msg) {
@@ -297,11 +301,130 @@ public final class PartyEnterWaitingAndDedupRegression {
         "TTL 过期惰性清理后单队队列应释放并允许新申请，实际: " + afterPrune);
   }
 
+  private static StageReferences.Maze makeMazeConfig() {
+    Map<Integer, ParallelMazeRules.Step> levels = new LinkedHashMap<>();
+    levels.put(1, new ParallelMazeRules.Step(70, 1000, "Boss_1", 5_000L, 0L, Map.of(), Map.of()));
+    levels.put(2, new ParallelMazeRules.Step(70, 2000, "Boss_2", 10_000L, 0L, Map.of(), Map.of()));
+    Map<Integer, ParallelMazeRules.Kind> kinds = Map.of(
+        1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 2), 101));
+    Map<String, ParallelMazeRules.Rank> ranks = Map.of(
+        "NORMAL", new ParallelMazeRules.Rank(
+            "NORMAL", 10, 100, new ParallelMazeRules.Range(1, 1), 1.0, "Bundle_N", null, Map.of()));
+    ParallelMazeRules rules = new ParallelMazeRules(
+        levels, kinds, ranks,
+        new ParallelMazeRules.Range(20, 30), new ParallelMazeRules.Range(1, 2),
+        5.0, List.of("BUFF_ATK_UP"), 0.5, 1, 1, 50, 20, 500);
+    StageReferences.Branch branch = new StageReferences.Branch(
+        "MazeCandidate_A", "BossSector", List.of("Sector_A1"), Set.of());
+    return new StageReferences.Maze("MazeStage01", 600, 100, List.of(branch), Set.of(1, 2), rules);
+  }
+
+  private static PartyRuntimeService makeMazePartyService(
+      SessionManager sessions,
+      Map<Integer, List<Packet>> rx,
+      AtomicLong clockNs,
+      Function<Session, PartyRuntimeService.MemberMazeEligibility> eligibility) {
+    Map<Integer, String> stageMap = Map.of(10001, "NormalStage01", 20001, "MazeStage01");
+    return new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null, stageMap, makeMazeConfig(), null, eligibility,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS, clockNs::get, System::currentTimeMillis);
+  }
+
+  private static void testChangePartyInfoMidWaitBypassBlockedAndCancelFlow() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(30_000_000_000L);
+    PartyRuntimeService parties = makeMazePartyService(sessions, rx, clock,
+        s -> s.characterId() == 601
+            ? new PartyRuntimeService.MemberMazeEligibility(20_000L, 2)
+            : new PartyRuntimeService.MemberMazeEligibility(1_000L, 1));
+    Session alice = makeSession(sessions, 601, "Alice");
+    Session bob = makeSession(sessions, 602, "Bob");
+    int serial = parties.createParty(alice, "NormalRun", "TownA", 10001, "NormalStage01", 1, 4, "", true)
+        .party().partySerial();
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK, "Bob 加入普通队伍");
+    check(parties.setReady(alice, true).status() == PartyModels.Status.OK, "Alice 就绪");
+    check(parties.startEnterWaiting(alice, 0).status() == PartyModels.Status.NOT_READY, "进入普通关卡等待态");
+    rx.values().forEach(List::clear);
+
+    var bypass = parties.changePartyInfo(alice, serial, "MazeSwap", "TownA", 20001, 4, 4, "", true);
+    check(bypass.status() == PartyModels.Status.INVALID_STATE
+        && bypass.code() == 9 && "ENTER_WAITING".equals(bypass.message()),
+        "等待期中途改图必须返回 ENTER_WAITING(9)，实际: " + bypass);
+    var snap = parties.getPartyInfo(serial);
+    check("NormalStage01".equals(snap.stageId()) && snap.stageHash() == 10001 && snap.difficulty() == 1,
+        "中途改图被拒后 stageId/stageHash/difficulty 应保持不变");
+    check(decodeIntResults(rx.getOrDefault(601, List.of()), PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT)
+        .equals(List.of(9)), "队长应收到 OP_S2C_CHANGE_PARTY_INFO_RESULT(9) 阻断帧");
+
+    check(parties.setReady(bob, true).status() == PartyModels.Status.OK, "Bob 准备完成启动原关卡");
+    var run = parties.dungeonSync().snapshot(serial);
+    check(run != null && "NormalStage01".equals(run.stageId()) && run.difficulty() == 1
+        && run.parallelMazeStep() == 0, "只能启动原合法普通关卡，实际: " + run);
+    parties.completePartyRun(serial);
+
+    check(parties.setReady(alice, true).status() == PartyModels.Status.OK, "Alice 再次就绪");
+    check(parties.startEnterWaiting(alice, 0).status() == PartyModels.Status.NOT_READY, "再次进入等待态");
+    check(parties.cancelEnterWaiting(alice).status() == PartyModels.Status.OK, "队长先取消等待态");
+    var changed = parties.changePartyInfo(alice, serial, "MazeValid", "TownA", 20001, 4, 4, "", true);
+    check(changed.status() == PartyModels.Status.OK && "MazeStage01".equals(changed.party().stageId()),
+        "取消等待后改图应成功，实际: " + changed);
+    var denied = parties.startEnterWaiting(alice, 1);
+    check(denied.status() == PartyModels.Status.INVALID_STATE
+        && denied.message() != null && denied.message().startsWith("MAZE_ENTRY_DENIED"),
+        "低战力 Bob 发起迷宫等待必须被 MAZE_ENTRY_DENIED 拒绝，实际: " + denied);
+  }
+
+  private static void testMidWaitPowerDropReCheckAndTimeoutRecovery() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(40_000_000_000L);
+    AtomicLong bobPower = new AtomicLong(10_000L);
+    PartyRuntimeService parties = makeMazePartyService(sessions, rx, clock,
+        s -> new PartyRuntimeService.MemberMazeEligibility(
+            s.characterId() == 702 ? bobPower.get() : 20_000L, 2));
+    Session alice = makeSession(sessions, 701, "Alice");
+    Session bob = makeSession(sessions, 702, "Bob");
+    int serial = parties.createParty(alice, "MazeRun", "TownA", 20001, "MazeStage01", 1, 4, "", true)
+        .party().partySerial();
+    check(parties.requestJoinParty(bob, "Alice", "").status() == PartyModels.Status.OK, "Bob 加入迷宫队伍");
+    check(parties.setReady(alice, true).status() == PartyModels.Status.OK, "Alice 就绪");
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.NOT_READY, "迷宫进入等待态");
+
+    bobPower.set(1_000L);
+    rx.values().forEach(List::clear);
+    check(parties.setReady(bob, true).status() == PartyModels.Status.OK, "Bob 战力下降后触发准备");
+    check(!parties.dungeonSync().hasActiveRun(serial), "等待期内战力下降必须阻断 registerRunIfAbsent");
+    var afterDrop = parties.getPartyInfo(serial);
+    check(!afterDrop.enterWaiting() && afterDrop.members().stream().noneMatch(m -> m.ready()),
+        "复检不通过必须自动退出 enterWaiting 并重置全员 ready");
+    check(countOpcode(rx.getOrDefault(701, List.of()), PartyModels.OP_S2C_CANCEL_ENTER_WAITING) == 1
+        && countOpcode(rx.getOrDefault(702, List.of()), PartyModels.OP_S2C_CANCEL_ENTER_WAITING) == 1,
+        "全员应收到 OP_S2C_CANCEL_ENTER_WAITING 广播");
+
+    bobPower.set(10_000L);
+    check(parties.setReady(alice, true).status() == PartyModels.Status.OK, "恢复战力后 Alice 就绪");
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.NOT_READY, "重新进入等待态");
+    rx.values().forEach(List::clear);
+    clock.addAndGet(PartyModels.ENTER_WAITING_TTL_NS + 1L);
+    var afterTimeout = parties.changePartyInfo(alice, serial, "TimeoutSwap", "TownA", 10001, 2, 4, "", true);
+    check(afterTimeout.status() == PartyModels.Status.OK
+        && "NormalStage01".equals(afterTimeout.party().stageId())
+        && !afterTimeout.party().enterWaiting(), "超时后无需手动取消即可改图成功");
+    check(countOpcode(rx.getOrDefault(701, List.of()), PartyModels.OP_S2C_CANCEL_ENTER_WAITING) == 1
+        && countOpcode(rx.getOrDefault(702, List.of()), PartyModels.OP_S2C_CANCEL_ENTER_WAITING) == 1,
+        "超时改图应触发 OP_S2C_CANCEL_ENTER_WAITING 广播");
+  }
+
   public static void main(String[] args) {
     testAutoAcceptEnterWaitingBlocksOutsiderAndAllowsLaunch();
     testManualEnterWaitingBlocksAllPathsAllowsDeclineAndCancelRecovery();
     testDuplicateJoinAndSamePartyInviteDedupAndTtlExpiry();
     testPendingJoinCapacityLimitsAndLazyPrune();
+    testChangePartyInfoMidWaitBypassBlockedAndCancelFlow();
+    testMidWaitPowerDropReCheckAndTimeoutRecovery();
     System.out.println("PASS: PartyEnterWaitingAndDedupRegression");
   }
 }
