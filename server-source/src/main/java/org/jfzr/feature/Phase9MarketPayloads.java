@@ -6,7 +6,6 @@
 package org.jfzr.feature;
 
 import java.util.Map;
-import org.jfzr.economy.EnchantService;
 import org.jfzr.protocol.*;
 import static org.jfzr.protocol.Phase9Wire.wide;
 import static org.jfzr.feature.Phase9Payloads.*;
@@ -104,10 +103,7 @@ final class Phase9MarketPayloads {
     wide(packetWriter, options[0]);
     wide(packetWriter, options[1]);
     wide(packetWriter, options[2]);
-    Map<Integer, String> enchants =
-        inputProduct.enchants().isEmpty()
-            ? EnchantService.loadMarketEnchantIds(inputProduct.id())
-            : inputProduct.enchants();
+    Map<Integer, String> enchants = inputProduct.enchants();
     if (enchants == null || enchants.isEmpty()) {
       group(packetWriter, "EnchantIds", true, 0);
     } else {
