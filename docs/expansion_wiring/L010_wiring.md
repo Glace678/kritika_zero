@@ -97,119 +97,107 @@ java -ea -cp "/tmp/l010-test-classes:server-source/build/classes:server-source/s
 
 ---
 
-<!-- Merged from PR #972 -->
+# L010 每日待办统一扩展接线说明（`0x4719` 与 `0xD3DA`）
 
-# L010 扩展模块次日一键挂载清单（0x4719 路由与同号方向隔离）
-
-## 1. 背景与根因摘要
+## 1. 背景与模块清单（零冲突文件锁范围）
 
 - `server-source/src/main/resources/opcodes.csv:L474-L475` 证实 `0x4719` 同时对应：
   - **S2C**: `Apple::Protocol::FromServer::ActorSystem::DpsStageInfosChange`（`p12_s2c_catalog.tsv:L72`，线格式 `StageId|wstring;DpsPoint|u64`，当前源码 0 处发送）
   - **C2S**: `Apple::Protocol::ToServer::DailyTodoSystem::RequestResetDailyTodo`（空载荷）
-- 全表不存在 `0x27E2`。存量 `P4FeatureRouter.java:L37-L38` 与 `DailyMissionSync.java:L209,L229` 误绑幽灵号 `0x27E2`，导致真实客户端发送的 C2S `0x4719` 落入 `unregistered` 通道被丢弃。
-- 本次变更在独占包 `org.jfzr.expansion.l010` 下实现完整 `0x4719` 上行闭环，零修改任何存量共享文件。
+- 全表不存在 `0x27E2`。存量 `P4FeatureRouter.java` 与 `DailyMissionSync.java` 误绑幽灵号 `0x27E2`，且存量 `DailyMissionService.resetDaily` 缺乏扣费、确定性重抽与 `0x0E58` 推送。
+- 本扩展在独占包 `org.jfzr.expansion.l010` 下提供单一权威入口 `L010ExpansionRouter`，按 `resourceRoot` 有界缓存规则与策略并统一委派 `L010DailyTodoResetService` 承接 `0x4719` 与 `0xD3DA`：
+  - `server-source/src/main/java/org/jfzr/expansion/l010/L010ExpansionRouter.java`：唯一静态路由门面，暴露 `p4Opcodes()`（`{0x4719, 0xD3DA}`）、`tryHandle(...)` 与 `serviceFor(...)`，保持 C2S/S2C `0x4719` 严格方向隔离。
+  - `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoConfig.java`：有界加载 `Common/Database/DailyTodo/DailyTodoSupportInfo.xml` 的 `MaxUserResetCount`、金币/重置券扣费与每日槽位配置，缺表或 `MaxUserResetCount <= 0` 时 fail-closed 拒绝重置。
+  - `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoWireCodec.java`：实现 S2C `0x0E58 (ActiveDailyTodoChanged)` 原生编解码器（对齐 `p12_s2c_catalog.tsv:L245`：`PlayerId|wstring;ChangeConditions|array|12906|14652`）及 `0x8671`、`0x0069` 辅助编码。
+  - `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoStore.java`：事务内 SQLite 读写辅助（复用既有 `p4_daily_mission`、`p4_daily_counter`、`p4_daily_evidence` 与 `game_character`，零新增迁移）。
+  - `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoPool.java`：规则资格判定、进度匹配与基于 `(owner, period, resetIndex)` 的确定性候选池重抽算法。
+  - `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoResetService.java`：原子扣费重抽（重置券优先、金币兜底）、`0xD3DA` 双向通道强过滤批量领奖与统一 `0x0E58` 推送。
+  - `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoResetHandler.java`：仅保留协议常量、`06:00 CST` 业务日辅助与 `0x8671`/`0x0069` 封包辅助契约（废弃的 `handle` 统一转发至 `L010ExpansionRouter`）。
 
-## 2. 次日一键挂载步骤
+## 2. 次日一键挂载步骤（唯一权威入口）
 
-### 2.1 在 `P4FeatureRouter.register` 末尾挂载 L010 路由器
+### 2.1 在 `P4FeatureRouter.register` 中挂载 `L010ExpansionRouter`
 
-在 `server-source/src/main/java/org/jfzr/feature/P4FeatureRouter.java` 中导入 `org.jfzr.expansion.l010.L010ExpansionRouter`，并在 `register(RequestGroup.Registrar target)` 方法末尾追加 **1 行注册代码**：
+在 `server-source/src/main/java/org/jfzr/feature/P4FeatureRouter.java` 中导入 `org.jfzr.expansion.l010.L010ExpansionRouter`：
 
-```java
-target.bind("progression.daily.l010", Scope.SOLO, guarded(L010ExpansionRouter::tryHandle), L010ExpansionRouter.p4Opcodes());
-```
+1. 将存量 `DailyMissionSync` 的 `progression.daily` 绑定收窄为仅保留 `0xFF4C`（接受一次性任务）与 `0x1537`（领取周奖励），移除幽灵号 `0x27E2` 并将 `0xD3DA` 移交 `L010ExpansionRouter`：
+   ```java
+   target.bind("progression.daily", Scope.SOLO, guarded(DailyMissionSync::tryHandle), 0xff4c, 0x1537);
+   target.bind("progression.daily", Scope.SOLO, guarded(L010ExpansionRouter::tryHandle), L010ExpansionRouter.p4Opcodes());
+   ```
+   > 说明：`RequestGroup` 仅对白名单域名 `"progression.daily"` 放行 `ScenePolicy.ANY`；两条绑定共用 `"progression.daily"` 且 opcode 集合严格互斥（`{0xFF4C, 0x1537}` vs `{0x4719, 0xD3DA}`）。
 
-### 2.2 替换幽灵号 `0x27E2` 的核对要点
+| 方向 | Opcode | 原生消息名 | 唯一挂载调用 | 下发包序列 |
+| --- | --- | --- | --- | --- |
+| C2S | `0x4719` | `RequestResetDailyTodo` | `L010ExpansionRouter::tryHandle` | 成功：`0x8671(0)` -> `0x0069` -> `0x0E58`；业务拒绝：`0x8671(1)` -> `0x0069`；畸形包：`0x8671(1)` |
+| C2S | `0xD3DA` | `RequestDailyTodoComplete` | `L010ExpansionRouter::tryHandle` | 奖励包 -> `0x5584` -> `0x0069` -> `0x0E58` |
 
-1. **`server-source/src/main/java/org/jfzr/feature/P4FeatureRouter.java:L37-L38`**
-   - 将 `progression.daily` 的绑定列表从 `0xff4c, 0xd3da, 0x1537, 0x27e2` 精简为 `0xff4c, 0xd3da, 0x1537`，避免继续暴露不存在的幽灵号 `0x27e2`。
-   - 保持既有 `0xFF4C`（接受一次性任务）、`0xD3DA`（领取任务/日宝箱）、`0x1537`（领取周奖励）行为完全不变。
-2. **`server-source/src/main/java/org/jfzr/feature/DailyMissionSync.java:L209,L229-L233`**
-   - 同步移除 `tryHandle` 中的 `0x27e2` 判定与分支（以及不再被引用的私有 `handleResetDailyTodo`），由 `L010ExpansionRouter` + `L010DailyTodoResetHandler` 独占承接 `0x4719`。
-3. **`server-source/src/test/java/org/jfzr/handler/ZenithDispatchRegression.java:L34`**
+> 说明：`L010DailyTodoResetService` 的 `0xD3DA` 处理在单写事务与单次 `DailyGrants.businessDay`（`06:00 CST`）快照内执行，严格强制 `missionType == 1` 仅允许 `ONCE`、`missionType == 2` 严禁 `ONCE`。
+
+### 2.2 存量清理与同号方向隔离核对要点
+
+1. **`server-source/src/main/java/org/jfzr/feature/DailyMissionSync.java`**
+   - 移除 `tryHandle` 中的 `0x27e2` 与 `0xd3da` 分支（以及不再被引用的私有 `handleResetDailyTodo`），由 `L010ExpansionRouter` 独占承接 `0x4719` 与 `0xD3DA`。
+2. **`server-source/src/test/java/org/jfzr/handler/ZenithDispatchRegression.java:L34`**
    - 将冻结的 `SOLO` 集合中的 `0x27e2` 替换为 `0x4719`，确保 65536 全空间分派断言与真实路由表一致。
-4. **C2S / S2C 同号方向隔离核对**
+3. **C2S / S2C 同号方向隔离核对**
    - 确认 `0x4719` **仅**出现在 C2S 上行路由器 `L010ExpansionRouter` 中。
    - 确认 `server-source/src/main/resources/native_scalar_schema.tsv` 与任何 S2C 解码器中均未错误注册 `0x4719`，保证未来若启用 S2C `ActorSystem::DpsStageInfosChange (0x4719)` 出站推送时与 C2S 上行通道零串台。
 
-## 3. 挂载后验证清单
+## 3. 强化 / 继承与副本进度事件生产者钩子
 
-挂载完成后按顺序执行以下构建与回归命令：
+无需修改存量强化模块即可按需接入进度上报。在强化/继承或副本通关结算成功且拥有服务端权威事件 ID（`eventId`）后，通过 `L010ExpansionRouter.serviceFor(gameContext)` 获取复用规则缓存的服务实例并上报进度：
+
+```java
+L010DailyTodoResetService l010Service = L010ExpansionRouter.serviceFor(gameContext);
+if (l010Service != null) {
+  // 1) 尝试强化成功后（对应 DailyTodoInfo.xml 的 AttemptEnhanceCount）：
+  l010Service.recordProgressAndPush(
+      gameContext,
+      clientSession,
+      characterId,
+      "enhance:" + enhanceReceiptId,
+      DailyMissionRules.Event.ATTEMPT_ENHANCE,
+      "*");
+
+  // 2) 强化继承成功后（对应 DailyTodoInfo.xml 的 InheritEnhanceCount）：
+  l010Service.recordProgressAndPush(
+      gameContext,
+      clientSession,
+      characterId,
+      "inherit:" + inheritReceiptId,
+      DailyMissionRules.Event.INHERIT_ENHANCE,
+      "*");
+
+  // 3) 副本通关结算成功后（对应 StageClearCount）：
+  l010Service.recordProgressAndPush(
+      gameContext,
+      clientSession,
+      characterId,
+      "clear:" + dungeonRunId,
+      DailyMissionRules.Event.STAGE_CLEAR,
+      stageId);
+}
+```
+
+## 4. 挂载后验证清单
 
 ```bash
 JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
 ```
 
-编译并运行核心分派与日常任务回归（确保 classpath 包含 `server-source/build/classes` 及 `app/lib/*`）：
+编译并运行每日待办与核心分派回归（确保 classpath 包含 `server-source/build/classes` 及 `app/lib/*`）：
 
-- `org.jfzr.handler.ZenithDispatchRegression`
 - `org.jfzr.expansion.L010DailyTodoResetTest`
+- `org.jfzr.expansion.L010DailyTodoWorkflowTest`
+- `org.jfzr.handler.ZenithDispatchRegression`
 - `org.jfzr.feature.DailyWeeklyMissionRewardsRegression`
 - `org.jfzr.feature.DailyTimerResetPushRegression`
 
-## 4. 回滚方案
+## 5. 回滚方案
 
-- 若挂载后需要立即回滚，仅需删除 `P4FeatureRouter.register` 中新增的 1 行 `progression.daily.l010` 绑定（并恢复 `0x27e2` 或移除独占目录 `server-source/src/main/java/org/jfzr/expansion/l010/`）。
-- 本扩展模块不引入任何新数据库表或结构变更，回滚零数据副作用。
-
----
-
-<!-- Merged from PR #1011 -->
-
-# L010 每日待办扩展接线说明（`org.jfzr.expansion.l010`）
-
-## 1. 模块清单（零冲突文件锁范围）
-- `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoConfig.java`：有界加载 `Common/Database/DailyTodo/DailyTodoSupportInfo.xml` 的 `MaxUserResetCount`、金币/重置券扣费与每日槽位配置，缺表时安全降级为拒绝重置。
-- `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoWireCodec.java`：实现 S2C `0x0E58 (ActiveDailyTodoChanged)` 原生编解码器（对齐 `p12_s2c_catalog.tsv:L245`：`PlayerId|wstring;ChangeConditions|array|12906|14652`）及 `0x8671`、`0x0069` 辅助编码。
-- `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoStore.java`：事务内 SQLite 读写辅助（操作既有 `p4_daily_mission`、`p4_daily_counter`、`p4_daily_evidence` 与 `game_character`，零新增迁移）。
-- `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoPool.java`：规则资格判定、进度匹配与基于 `(owner, period, resetIndex)` 的确定性候选池重抽算法。
-- `server-source/src/main/java/org/jfzr/expansion/l010/L010DailyTodoResetService.java`：原子扣费重抽、`0xD3DA` 双向通道强过滤批量领奖与统一 `0x0E58` 推送。
-
-## 2. 协议与路由挂载点（集成阶段接线）
-在集成路由（如 `P4FeatureRouter` / `DailyMissionSync`）中挂载以下入口：
-
-| 方向 | Opcode | 原生消息名 | 挂载调用 | 下发包序列 |
-| --- | --- | --- | --- | --- |
-| C2S | `0x4719` | `RequestResetDailyTodo` | `l010Service.tryHandle(ctx, session, packet)` | `0x8671` -> `0x0069` -> `0x0E58`（成功时） |
-| C2S | `0xD3DA` | `RequestDailyTodoComplete` | `l010Service.tryHandle(ctx, session, packet)` | 奖励包 -> `0x5584` -> `0x0069` -> `0x0E58` |
-
-> 说明：`L010DailyTodoResetService` 的 `0xD3DA` 处理在单写事务与单次 `DailyGrants.businessDay` 快照内执行，严格强制 `missionType == 1` 仅允许 `ONCE`、`missionType == 2` 严禁 `ONCE`。
-
-## 3. 强化 / 继承与副本进度事件生产者钩子
-无需修改存量强化模块即可按需接入进度上报，在强化/继承结算成功且拥有服务端权威事件 ID（`eventId`）后调用：
-
-```java
-// 1) 尝试强化成功后（对应 DailyTodoInfo.xml 的 AttemptEnhanceCount）：
-l010Service.recordProgressAndPush(
-    gameContext,
-    clientSession,
-    characterId,
-    "enhance:" + enhanceReceiptId,
-    DailyMissionRules.Event.ATTEMPT_ENHANCE,
-    "*");
-
-// 2) 强化继承成功后（对应 DailyTodoInfo.xml 的 InheritEnhanceCount）：
-l010Service.recordProgressAndPush(
-    gameContext,
-    clientSession,
-    characterId,
-    "inherit:" + inheritReceiptId,
-    DailyMissionRules.Event.INHERIT_ENHANCE,
-    "*");
-
-// 3) 副本通关结算成功后（对应 StageClearCount）：
-l010Service.recordProgressAndPush(
-    gameContext,
-    clientSession,
-    characterId,
-    "clear:" + dungeonRunId,
-    DailyMissionRules.Event.STAGE_CLEAR,
-    stageId);
-```
-
-## 4. 回滚路径
-- 移除路由层与强化/副本生产者对 `L010DailyTodoResetService` 的调用行即可完全恢复旧链路。
-- 本扩展完全复用既有 `p4_daily_mission`、`p4_daily_counter`、`p4_daily_evidence` 表结构，不产生任何不可逆数据库迁移。
+- 移除 `P4FeatureRouter.register` 中对 `L010ExpansionRouter::tryHandle` 的绑定（并恢复 `DailyMissionSync` 原绑定列表）以及强化/副本生产者对 `L010ExpansionRouter.serviceFor(...)` 的调用行即可完全恢复旧链路。
+- 本扩展完全复用既有 `p4_daily_mission`、`p4_daily_counter`、`p4_daily_evidence` 表结构，不引入任何不可逆数据库迁移。
 
 ---
 
