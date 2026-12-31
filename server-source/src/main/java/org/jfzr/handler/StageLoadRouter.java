@@ -308,6 +308,7 @@ final class StageLoadRouter {
       log.info("[Game]   \u8f6e1 \u5c3e\u6bb5\u5df2\u53d1\u8fc7\uff0c\u8df3\u8fc7");
     }
 
+    StageSectorRouter.attachScriptedExpiryClearProbe(game, clientSession);
     clientSession.stageRoom().transfers().deferAllLoaded(clientSession, 50L, () -> {
       byte[] allLoadEndBody = buildAllLoadEndBody();
       game.ctx.sendPacket(clientSession, new Packet(0x15F7, allLoadEndBody));

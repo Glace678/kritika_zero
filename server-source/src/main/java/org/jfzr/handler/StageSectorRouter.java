@@ -397,6 +397,7 @@ public final class StageSectorRouter {
     clientSession.combatBossSector(transferPlan.boss());
     // A sector generation changes even when it has no initial spawn frames.
     clientSession.stageRoom().waves().bind(clientSession, game.ctx.stageInfos().catalog(), System.nanoTime());
+    attachScriptedExpiryClearProbe(game, clientSession);
     clientSession.baseNpcIds(game.ctx.stageInfos().baseNpcs(currentStage, destination.sectorId()));
     clientSession.clearWaveAckCounts();
     StagePresentationFrames.sendSectorFrames(game, clientSession, "pre");
@@ -424,6 +425,22 @@ public final class StageSectorRouter {
       game.questSync.dispatchSectorCinematic(clientSession, false);
     }
     logTransfer(currentStage, combatSector, gateName, destination, wasCleared);
+  }
+
+  static void attachScriptedExpiryClearProbe(GameHandler game, Session clientSession) {
+    if (game == null || clientSession == null || clientSession.villageEntry()) {
+      return;
+    }
+    clientSession.stageRoom().waves().onWaitingCleared(session -> {
+      if (!CombatHandler.sendSectorClearProbe(session, "scripted-object-expiry")) {
+        return;
+      }
+      if (session.stageRoom().combat().isBossSector(session)) {
+        CombatActionRouter.sendStageClearSettlement(game, session);
+      } else {
+        CombatActionRouter.sendWarpGateOpen(game, session, "scripted-object-expiry");
+      }
+    });
   }
 
   static void logTransfer(

@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import org.jfzr.data.dao.QuestDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.GameContext;
@@ -27,6 +28,7 @@ import org.jfzr.world.stage.StageWaveView.ClearSnapshot;
 
 public final class StageWaveRuntime {
   private volatile ClearSnapshot snapshot;
+  private volatile Consumer<Session> waitingClearedCallback;
   private final Map<Key, ScheduledFuture<?>> pending = new HashMap<>();
   private final Map<String, Long> events = new HashMap<>();
   private final HashSet<String> emittedLocations = new HashSet<>();
@@ -164,7 +166,13 @@ public final class StageWaveRuntime {
     return timeline != null && objects == timeline;
   }
 
-  private void refresh(Binding bound) {
+  public void onWaitingCleared(Consumer<Session> callback) {
+    waitingClearedCallback = callback;
+  }
+
+  private boolean refresh(Binding bound) {
+    var previous = snapshot;
+    boolean wasWaiting = previous != null && previous.binding() == bound && previous.waiting();
     Set<String> retired = objects == null ? Set.of() : objects.scripted();
     var fronts = engine.fronts();
     int remaining = 0;
@@ -173,7 +181,21 @@ public final class StageWaveRuntime {
         remaining++;
       }
     }
-    snapshot = new ClearSnapshot(bound, fronts, retired, objects != null && objects.waiting(fronts), remaining);
+    boolean nowWaiting = objects != null && objects.waiting(fronts);
+    snapshot = new ClearSnapshot(bound, fronts, retired, nowWaiting, remaining);
+    return wasWaiting && !nowWaiting;
+  }
+
+  private void onTimelineChanged(Binding bound) {
+    if (!refresh(bound) || !current(bound) || waitingClearedCallback == null) {
+      return;
+    }
+    bound.owner().channel().eventLoop().execute(() -> {
+      var callback = waitingClearedCallback;
+      if (callback != null && current(bound)) {
+        callback.accept(bound.owner());
+      }
+    });
   }
 
   /** 只登记实际生成的原生对象，按索引生成后又被任务场景替代的对象不获得许可。 */
@@ -184,7 +206,7 @@ public final class StageWaveRuntime {
       return;
     }
     var bound = state.binding();
-    objects = new StageObjectTimeline(owner, scripts, () -> current(bound), () -> refresh(bound));
+    objects = new StageObjectTimeline(owner, scripts, () -> current(bound), () -> onTimelineChanged(bound));
     objects.register(bound.definition().sectors().get(bound.sector()), packets);
     refresh(bound);
   }
