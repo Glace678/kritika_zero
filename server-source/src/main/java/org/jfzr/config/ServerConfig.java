@@ -13,6 +13,7 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -65,11 +66,18 @@ public record ServerConfig(
     requireRange("worldstatus.reply.op", worldStatusReplyOp, 0, 0xFFFF);
     validateHostToken("bind.address", bindAddress);
     validateHostToken("gateway.advertise.host", advertiseHost);
+    validatePathSetting("db.path", databasePath);
+    validatePathSetting("resource.root", resourceRoot);
+    validateDisplayText("world.name", worldName, 64);
+    validateDisplayText("world.status.text", worldStatusText, 64);
     logLevel = validateLogLevel(logLevel);
     validateReplyIndices(loginBatchReplyIndices);
     validateHexPayload("worldstatus.push.hex", worldStatusPushHex);
     if (frameMode == null) {
       throw new IllegalArgumentException("frame.mode must not be null");
+    }
+    if (soloBalance == null) {
+      throw new IllegalArgumentException("soloBalance must not be null");
     }
     validateNonLoopbackPolicy(
         bindAddress,
@@ -83,7 +91,11 @@ public record ServerConfig(
   // Both legacy and newer call sites must resolve one runtime tree.
   public String resourceRoot() {
     String legacy = System.getProperty("jfzr.resourceRoot");
-    return legacy == null || legacy.isBlank() ? this.resourceRoot : legacy;
+    if (legacy == null || legacy.isBlank()) {
+      return this.resourceRoot;
+    }
+    validatePathSetting("jfzr.resourceRoot", legacy);
+    return legacy;
   }
 
   public String effectiveResourceRoot() {
@@ -416,6 +428,36 @@ public record ServerConfig(
     }
   }
 
+  private static void validatePathSetting(String name, String value) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException(name + " must not be blank");
+    }
+    for (int i = 0; i < value.length(); i++) {
+      if (Character.isISOControl(value.charAt(i))) {
+        throw new IllegalArgumentException(name + " is invalid (<redacted>)");
+      }
+    }
+    try {
+      Path.of(value);
+    } catch (InvalidPathException ex) {
+      throw new IllegalArgumentException(name + " is invalid (<redacted>)");
+    }
+  }
+
+  private static void validateDisplayText(String name, String value, int maxLength) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException(name + " must not be blank");
+    }
+    if (value.length() > maxLength) {
+      throw new IllegalArgumentException(name + " exceeds max length " + maxLength);
+    }
+    for (int i = 0; i < value.length(); i++) {
+      if (Character.isISOControl(value.charAt(i))) {
+        throw new IllegalArgumentException(name + " must not contain control characters");
+      }
+    }
+  }
+
   private static String validateLogLevel(String value) {
     if (value == null || value.isBlank()) {
       throw new IllegalArgumentException("log.level must not be blank");
@@ -531,8 +573,13 @@ public record ServerConfig(
 
   /** Check the configured resource root and temporarily reserve each local port before boot. */
   public void checkLocalEnvironment() throws java.io.IOException {
-    if (!java.nio.file.Files.isRegularFile(
-        java.nio.file.Path.of(resourceRoot(), "Common", "Database", "DBList.xml"))) {
+    Path dbListPath;
+    try {
+      dbListPath = Path.of(resourceRoot(), "Common", "Database", "DBList.xml");
+    } catch (InvalidPathException ex) {
+      throw new IllegalArgumentException("Configured resourceRoot (<redacted>) is invalid");
+    }
+    if (!Files.isRegularFile(dbListPath)) {
       throw new IllegalArgumentException(
           "Configured resourceRoot (<redacted>) does not contain Common/Database/DBList.xml");
     }
