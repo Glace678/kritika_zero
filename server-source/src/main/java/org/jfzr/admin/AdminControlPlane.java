@@ -369,7 +369,7 @@ public final class AdminControlPlane implements AutoCloseable {
       return QuotaBucket.NONE;
     }
     String path = httpExchange.getRequestURI().getRawPath();
-    if ("GET".equals(httpExchange.getRequestMethod()) && CONTENT.containsKey(path)) {
+    if ("GET".equals(httpExchange.getRequestMethod()) && path != null && CONTENT.containsKey(path)) {
       return QuotaBucket.STATIC;
     }
     return QuotaBucket.UNAUTH;

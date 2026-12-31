@@ -307,6 +307,8 @@ public final class AdminControlPlaneRegression {
           verifyEntryCidrRejectionChildProcess();
           verifyStaticQuotaIsolationAndCache(db, sessions);
           verifyLoginAuditFailureDoesNotLeakCookieOrSession(sessions);
+          verifyCidrEarlyRejectWithoutSlotConsumption(db, sessions);
+          verifyStaticUnauthPerIpAndTotalQuotas(db, sessions);
         }
         try (var currentConnection = db.open()) {
           check(
@@ -1206,6 +1208,139 @@ public final class AdminControlPlaneRegression {
           // Best-effort cleanup of test sockets.
         }
       }
+    }
+  }
+
+  private static Semaphore reflectSemaphore(AdminControlPlane plane, String fieldName)
+      throws Exception {
+    Field field = AdminControlPlane.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return (Semaphore) field.get(plane);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ConcurrentHashMap<String, Integer> reflectIpMap(
+      AdminControlPlane plane, String fieldName) throws Exception {
+    Field field = AdminControlPlane.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return (ConcurrentHashMap<String, Integer>) field.get(plane);
+  }
+
+  private static AdminControlPlane newPlaneWithAllowCidr(
+      Database db, SessionManager sessions, String allowCidr) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    Class<?> rehearsalType = Class.forName("org.jfzr.admin.AdminControlPlane$Rehearsal");
+    Constructor<AdminControlPlane> ctor =
+        AdminControlPlane.class.getDeclaredConstructor(
+            Database.class,
+            SessionManager.class,
+            int.class,
+            Map.class,
+            rehearsalType,
+            SqliteWriteBatchEngine.class,
+            boolean.class,
+            String.class,
+            String.class,
+            String.class,
+            boolean.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(
+        db, sessions, 0, secrets, null, null, false, "127.0.0.1", allowCidr, null, false);
+  }
+
+  private static void verifyCidrEarlyRejectWithoutSlotConsumption(
+      Database db, SessionManager sessions) throws Exception {
+    try (var plane = newPlaneWithAllowCidr(db, sessions, "198.51.100.1/32")) {
+      int boundPort = plane.port();
+      Semaphore inFlight = reflectSemaphore(plane, "inFlight");
+      Semaphore unauthInFlight = reflectSemaphore(plane, "unauthInFlight");
+      Semaphore staticInFlight = reflectSemaphore(plane, "staticInFlight");
+
+      String getResp = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, null);
+      check(
+          getResp.startsWith("HTTP/1.1 403")
+              && getResp.contains("access_denied")
+              && getResp.toLowerCase(Locale.ROOT).contains("content-security-policy"),
+          "non-CIDR GET / rejected 403 with security headers");
+      String postResp =
+          rawHttpPost(boundPort, "127.0.0.1:" + boundPort, "/api/login", "user=admin&password=x");
+      check(
+          postResp.startsWith("HTTP/1.1 403") && postResp.contains("access_denied"),
+          "non-CIDR POST /api/login rejected 403");
+      check(
+          inFlight.availablePermits() == 48
+              && unauthInFlight.availablePermits() == 12
+              && staticInFlight.availablePermits() == 8,
+          "non-CIDR rejection leaves all concurrency slots untouched");
+
+      inFlight.acquire(48);
+      unauthInFlight.acquire(12);
+      staticInFlight.acquire(8);
+      try {
+        String getWhenFull = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, null);
+        check(
+            getWhenFull.startsWith("HTTP/1.1 403") && getWhenFull.contains("access_denied"),
+            "non-CIDR GET / still returns 403 when all buckets saturated");
+        String postWhenFull =
+            rawHttpPost(
+                boundPort, "127.0.0.1:" + boundPort, "/api/login", "user=admin&password=x");
+        check(
+            postWhenFull.startsWith("HTTP/1.1 403") && postWhenFull.contains("access_denied"),
+            "non-CIDR POST /api/login still returns 403 when all buckets saturated");
+      } finally {
+        staticInFlight.release(8);
+        unauthInFlight.release(12);
+        inFlight.release(48);
+      }
+    }
+  }
+
+  private static void verifyStaticUnauthPerIpAndTotalQuotas(
+      Database db, SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, secrets)) {
+      base = URI.create("http://127.0.0.1:" + plane.port());
+      var admin = login("admin", "SUPER_ADMIN");
+      Semaphore inFlight = reflectSemaphore(plane, "inFlight");
+      Semaphore unauthInFlight = reflectSemaphore(plane, "unauthInFlight");
+      Semaphore staticInFlight = reflectSemaphore(plane, "staticInFlight");
+      ConcurrentHashMap<String, Integer> staticByIp = reflectIpMap(plane, "staticByIp");
+
+      // 1. Per-IP static unauth quota (4/IP): 5th unauthenticated GET /app.js gets 429 busy.
+      staticInFlight.acquire(4);
+      staticByIp.put("127.0.0.1", 4);
+      try {
+        var blocked = get("/app.js", null, 429);
+        check(blocked.body().contains("busy"), "5th unauth GET /app.js returns busy");
+        check(inFlight.availablePermits() == 48, "429 static rejection consumes no inFlight slot");
+        get("/app.js", admin, 200);
+      } finally {
+        staticByIp.remove("127.0.0.1");
+        staticInFlight.release(4);
+      }
+      get("/app.js", null, 200);
+
+      // 2. All 8 static + 12 unauth slots full: unauth gets 429, admin still gets 200.
+      staticInFlight.acquire(8);
+      unauthInFlight.acquire(12);
+      inFlight.acquire(20);
+      try {
+        var unauthStatic = get("/", null, 429);
+        check(unauthStatic.body().contains("busy"), "unauth GET / busy when static bucket full");
+        var unauthApi = post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, 429);
+        check(unauthApi.body().contains("busy"), "unauth POST /api/login busy when api bucket full");
+        get("/api/session", admin, 200);
+        get("/", admin, 200);
+      } finally {
+        inFlight.release(20);
+        unauthInFlight.release(12);
+        staticInFlight.release(8);
+      }
+    } finally {
+      base = savedBase;
     }
   }
 
