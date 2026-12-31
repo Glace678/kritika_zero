@@ -32,6 +32,7 @@ import org.jfzr.feature.P12StockSaveBridge.Outcome;
 import org.jfzr.feature.P12StockSaveBridge.SellItemRequest;
 import org.jfzr.feature.P12StockSaveBridge.StockActionResult;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L066_NpcSellEligibilityGuard;
 import org.jfzr.session.Session;
 
 /**
@@ -517,7 +518,10 @@ public final class P12TownConvenienceService {
         query.setInt(2, req.slotIndex());
       }
       try (ResultSet rows = query.executeQuery()) {
-        return readSingleSlotRow(rows, req.slotIndex(), touched);
+        SlotRow slot = readSingleSlotRow(rows, req.slotIndex(), touched);
+        L066_NpcSellEligibilityGuard.assertSellableSlotInTx(
+            connection, ctx.characterId(), slot.resolvedTab(), req.slotIndex(), slot.itemRowId(), false);
+        return slot;
       }
     }
   }

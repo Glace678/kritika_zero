@@ -154,9 +154,9 @@ public final class L066_NpcSellEligibilityGuard {
     boolean hasTab = TradeModels.columnExists(connection, "character_inventory", "tab");
     boolean hasRowId = TradeModels.columnExists(connection, "character_inventory", "item_row_id");
     boolean hasExpire = TradeModels.columnExists(connection, "character_inventory", "expire_time");
-    String lockColumn = detectLockColumn(connection);
+    List<String> lockColumns = detectLockColumns(connection);
     boolean filterTab = hasTab && tab >= 0;
-    String sql = buildSlotQuery(hasTab, hasRowId, hasExpire, lockColumn, filterTab);
+    String sql = buildSlotQuery(hasTab, hasRowId, hasExpire, lockColumns, filterTab);
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, characterId);
       if (filterTab) {
@@ -170,7 +170,11 @@ public final class L066_NpcSellEligibilityGuard {
   }
 
   private static String buildSlotQuery(
-      boolean hasTab, boolean hasRowId, boolean hasExpire, String lockColumn, boolean filterTab) {
+      boolean hasTab,
+      boolean hasRowId,
+      boolean hasExpire,
+      List<String> lockColumns,
+      boolean filterTab) {
     String tabExpr = hasTab ? "tab" : "0";
     String rowIdExpr = hasRowId ? "COALESCE(item_row_id, 0)" : "0";
     String expiredExpr =
@@ -178,7 +182,7 @@ public final class L066_NpcSellEligibilityGuard {
             ? "CASE WHEN COALESCE(expire_time, '') = '' THEN 0 "
                 + "WHEN julianday(expire_time) > julianday('now') THEN 0 ELSE 1 END"
             : "0";
-    String lockExpr = lockColumn != null ? "COALESCE(CAST(" + lockColumn + " AS TEXT), '')" : "''";
+    String lockExpr = buildLockExpr(lockColumns);
     String whereTab = filterTab ? " AND tab = ?" : "";
     return "SELECT id, "
         + rowIdExpr
@@ -191,6 +195,20 @@ public final class L066_NpcSellEligibilityGuard {
         + " FROM character_inventory WHERE character_id = ?"
         + whereTab
         + " AND slot_index = ? LIMIT 2";
+  }
+
+  private static String buildLockExpr(List<String> lockColumns) {
+    if (lockColumns.isEmpty()) {
+      return "''";
+    }
+    var expr = new StringBuilder("CASE ");
+    for (String col : lockColumns) {
+      expr.append("WHEN LOWER(TRIM(COALESCE(CAST(")
+          .append(col)
+          .append(" AS TEXT), ''))) NOT IN ('','0','false','no','n','unlocked') THEN 'LOCKED' ");
+    }
+    expr.append("ELSE '' END");
+    return expr.toString();
   }
 
   private static SlotSnapshot readUniqueSlot(PreparedStatement query, int slotIndex)
@@ -216,13 +234,14 @@ public final class L066_NpcSellEligibilityGuard {
     }
   }
 
-  private static String detectLockColumn(Connection connection) throws SQLException {
+  private static List<String> detectLockColumns(Connection connection) throws SQLException {
+    var found = new java.util.ArrayList<String>(LOCK_COLUMNS.size());
     for (String column : LOCK_COLUMNS) {
       if (TradeModels.columnExists(connection, "character_inventory", column)) {
-        return column;
+        found.add(column);
       }
     }
-    return null;
+    return found;
   }
 
   private static void assertSlotStateSellable(
