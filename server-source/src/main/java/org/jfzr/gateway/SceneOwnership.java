@@ -6,6 +6,7 @@ package org.jfzr.gateway;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import org.jfzr.session.Session;
 
 public final class SceneOwnership {
   private SceneOwnership() {
@@ -18,5 +19,39 @@ public final class SceneOwnership {
     }
     int actual = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN).getInt(4);
     return expectedSerial == actual;
+  }
+
+  public static SceneTransitionGate.TransitionDecision verifyWithEpoch(
+      SceneTransitionGate gate,
+      Session session,
+      int expectedSerial,
+      byte[] body,
+      long packetEpoch,
+      SceneTransitionGate.ScenePolicy policy) {
+    SceneTransitionGate activeGate = gate != null ? gate : SceneTransitionGate.DEFAULT;
+    SceneTransitionGate.TransitionDecision epochDecision =
+        activeGate.validateInFlight(session, packetEpoch, policy);
+    if (!epochDecision.allowed()) {
+      return epochDecision;
+    }
+    if (!matches(expectedSerial, body)) {
+      return SceneTransitionGate.TransitionDecision.deny(
+          SceneTransitionGate.DenyReason.OWNERSHIP_MISMATCH,
+          epochDecision.currentEpoch(),
+          packetEpoch,
+          epochDecision.phase(),
+          epochDecision.transitioning());
+    }
+    return epochDecision;
+  }
+
+  public static boolean matchesSessionEpoch(
+      SceneTransitionGate gate,
+      Session session,
+      int expectedSerial,
+      byte[] body,
+      long packetEpoch,
+      SceneTransitionGate.ScenePolicy policy) {
+    return verifyWithEpoch(gate, session, expectedSerial, body, packetEpoch, policy).allowed();
   }
 }
