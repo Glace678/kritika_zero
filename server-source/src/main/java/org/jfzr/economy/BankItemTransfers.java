@@ -554,6 +554,47 @@ final class BankItemTransfers {
         destBag.optionChoice());
   }
 
+  static String normalizeGrade(
+      Connection connection, long itemRowId, String itemId, String rawGrade) throws SQLException {
+    if (rawGrade != null && !rawGrade.isBlank()) {
+      return rawGrade.trim();
+    }
+    if (StockIdentity.table(connection, "ItemInfo")
+        && hasTableColumn(connection, "ItemInfo", "Grade")) {
+      if (itemRowId > 0) {
+        String byRowId =
+            queryItemGrade(
+                connection, "SELECT Grade FROM ItemInfo WHERE row_id=? LIMIT 1", itemRowId);
+        if (byRowId != null) {
+          return byRowId;
+        }
+      }
+      if (hasTableColumn(connection, "ItemInfo", "Id") && itemId != null && !itemId.isBlank()) {
+        String byId =
+            queryItemGrade(
+                connection, "SELECT Grade FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1", itemId);
+        if (byId != null) {
+          return byId;
+        }
+      }
+    }
+    return "LOW";
+  }
+
+  private static String queryItemGrade(Connection connection, String sql, Object key)
+      throws SQLException {
+    try (var query = connection.prepareStatement(sql)) {
+      query.setObject(1, key);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        String grade = rows.getString(1);
+        return grade != null && !grade.isBlank() ? grade.trim() : null;
+      }
+    }
+  }
+
   static FeatureDb.InvRow insertWithdrawnItem(
       Connection connection,
       long characterId,
@@ -563,12 +604,13 @@ final class BankItemTransfers {
       int toSlot,
       int count)
       throws SQLException {
+    String grade = normalizeGrade(connection, resolvedItemRowId, src.itemId(), src.grade());
     boolean hasSerialCols =
         TradeModels.columnExists(connection, "character_inventory", "item_serial")
             && TradeModels.columnExists(connection, "character_inventory", "slot_key");
     boolean hasIsBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
     insertWithdrawnRow(
-        connection, characterId, src, resolvedItemRowId, toTab, toSlot, count, hasSerialCols, hasIsBound);
+        connection, characterId, src, resolvedItemRowId, toTab, toSlot, count, grade, hasSerialCols, hasIsBound);
     long insertedId = EconomyTransaction.lastId(connection);
     restoreBankStatusToEquipment(connection, src.id(), insertedId);
     restoreBankExtAttrsToEquipment(connection, src.id(), characterId, insertedId);
@@ -591,6 +633,7 @@ final class BankItemTransfers {
       int toTab,
       int toSlot,
       int count,
+      String grade,
       boolean hasSerialCols,
       boolean hasIsBound)
       throws SQLException {
@@ -604,7 +647,7 @@ final class BankItemTransfers {
                     + "item_serial_hi,item_row_id,item_id,tab,stack_count,equipped,enhance_level,"
                     + "grade,durability,option_choice,is_bound) VALUES(?,?,?,?,0,?,?,?,?,0,?,?,?,?,?)",
                 characterId, SlotKey.of(toSlot), toSlot, serial, resolvedItemRowId, src.itemId(),
-                toTab, count, src.enhanceLevel(), src.grade(), src.durability(), src.optionChoice(),
+                toTab, count, src.enhanceLevel(), grade, src.durability(), src.optionChoice(),
                 src.isBound()),
             1);
       } else {
@@ -615,7 +658,7 @@ final class BankItemTransfers {
                     + "item_serial_hi,item_row_id,item_id,tab,stack_count,equipped,enhance_level,"
                     + "grade,durability,option_choice) VALUES(?,?,?,?,0,?,?,?,?,0,?,?,?,?)",
                 characterId, SlotKey.of(toSlot), toSlot, serial, resolvedItemRowId, src.itemId(),
-                toTab, count, src.enhanceLevel(), src.grade(), src.durability(), src.optionChoice()),
+                toTab, count, src.enhanceLevel(), grade, src.durability(), src.optionChoice()),
             1);
       }
       return;
@@ -628,7 +671,7 @@ final class BankItemTransfers {
                   + "stack_count,equipped,enhance_level,grade,durability,option_choice,is_bound) "
                   + "VALUES(?,?,?,?,?,?,0,?,?,?,?,?)",
               characterId, toSlot, resolvedItemRowId, src.itemId(), toTab, count,
-              src.enhanceLevel(), src.grade(), src.durability(), src.optionChoice(), src.isBound()),
+              src.enhanceLevel(), grade, src.durability(), src.optionChoice(), src.isBound()),
           1);
       return;
     }
@@ -639,7 +682,7 @@ final class BankItemTransfers {
                 + "stack_count,equipped,enhance_level,grade,durability,option_choice) "
                 + "VALUES(?,?,?,?,?,?,0,?,?,?,?)",
             characterId, toSlot, resolvedItemRowId, src.itemId(), toTab, count,
-            src.enhanceLevel(), src.grade(), src.durability(), src.optionChoice()),
+            src.enhanceLevel(), grade, src.durability(), src.optionChoice()),
         1);
   }
 
