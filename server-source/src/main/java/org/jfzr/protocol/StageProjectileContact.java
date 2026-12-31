@@ -17,6 +17,7 @@ import org.jfzr.combat.SkillCast;
 import org.jfzr.fairplay.CombatConsistencyValidator;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
@@ -216,7 +217,9 @@ final class StageProjectileContact {
       BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
       boolean fromPlayer, int npcSerial, NpcCombatStatsResolver.Stats npc,
       DamageFormulaEngine.Actor player, boolean airborne, ThreadLocalRandom rng, long now) {
+    long exBefore = room.casts.exContactsTaken();
     var skill = fromPlayer ? room.casts.take(now) : null;
+    boolean exHit = fromPlayer && room.casts.exContactsTaken() > exBefore;
     boolean back = fromPlayer && room.geometry.behind(npcSerial, now);
     var attack = projectileAttack(room, npcSerial, npc, skill, back, now);
     DamageFormulaEngine.Damage rolled =
@@ -256,7 +259,8 @@ final class StageProjectileContact {
       return false;
     }
     return finishProjectileContact(room, clientSession, sendPacket, targetSerial, attackerSerial,
-        fromPlayer, npcSerial, skill, critical, back, counter, airborne, now, authoritativeDamage);
+        fromPlayer, exHit, npcSerial, skill, critical, back, counter, airborne, now,
+        authoritativeDamage);
   }
 
   static DamageFormulaEngine.Attack projectileAttack(StageCombatState room, int npcSerial,
@@ -645,6 +649,16 @@ final class StageProjectileContact {
       boolean fromPlayer, int npcSerial, org.jfzr.combat.SkillCast.Contact skill,
       boolean critical, boolean back, boolean counter, boolean airborne,
       long now, double authoritativeDamage) {
+    return finishProjectileContact(room, clientSession, sendPacket, targetSerial, attackerSerial,
+        fromPlayer, false, npcSerial, skill, critical, back, counter, airborne, now,
+        authoritativeDamage);
+  }
+
+  static boolean finishProjectileContact(StageCombatState room, Session clientSession,
+      BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
+      boolean fromPlayer, boolean exHit, int npcSerial, org.jfzr.combat.SkillCast.Contact skill,
+      boolean critical, boolean back, boolean counter, boolean airborne,
+      long now, double authoritativeDamage) {
     double hpBefore = clientSession.combatPlayerHp();
     boolean applyToughness =
         fromPlayer
@@ -671,6 +685,10 @@ final class StageProjectileContact {
       StageCombatCoordinator.recordPlayerHit(room, now);
       if (remainingHealth == 0.0) {
         StageCombatCoordinator.updateNpcCounterWindow(room, npcSerial, false, 0L);
+      }
+      if (!exHit && clientSession.characterId() > 0) {
+        room.casts.recordAuthoritativeHits(clientSession.characterId(), 1);
+        Phase8GameplayRouter.chargeServerAwakeningGauge(clientSession.characterId(), 10L);
       }
     } else if (targetSerial == clientSession.playerSerial()
         && (hpBefore < 0.0 || remainingHealth < hpBefore)) {

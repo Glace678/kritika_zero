@@ -9,7 +9,6 @@ package org.jfzr.protocol;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
-import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.session.Session;
 
 /**
@@ -72,6 +71,8 @@ public final class CombatHandler {
   public static int onHitReport(
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> emit) {
     StageCombatState combat = state(clientSession);
+    int appliedHits;
+    synchronized (combat) {
     int playerSerial = clientSession != null ? clientSession.playerSerial() : 0;
     long exBefore = combat.casts.exContactsTaken();
     int[] playerAttackHits = new int[1];
@@ -84,7 +85,7 @@ public final class CombatHandler {
             emit.accept(opcode, body);
           }
         };
-    int appliedHits = combat.onHitReport(clientSession, payload, trackingEmit);
+    appliedHits = combat.onHitReport(clientSession, payload, trackingEmit);
     if (appliedHits > 0 && clientSession != null && clientSession.characterId() > 0) {
       int settledPlayerHits = Math.min(appliedHits, playerAttackHits[0]);
       long exHits = Math.max(0L, combat.casts.exContactsTaken() - exBefore);
@@ -94,8 +95,19 @@ public final class CombatHandler {
         Phase8GameplayRouter.chargeServerAwakeningGauge(
             clientSession.characterId(), nonExHits * 10L);
       }
+      }
     }
     return appliedHits;
+  }
+
+  public static double exGauge(Session clientSession) {
+    if (clientSession == null || clientSession.characterId() <= 0) {
+      return 0.0;
+    }
+    StageCombatState combat = state(clientSession);
+    synchronized (combat) {
+      return combat.casts.exGauge(clientSession.characterId());
+    }
   }
 
   static boolean isPlayerAttackHpFrame(int playerSerial, Integer opcode, byte[] body) {
