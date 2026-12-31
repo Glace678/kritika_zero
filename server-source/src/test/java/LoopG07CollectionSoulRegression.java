@@ -112,6 +112,7 @@ public final class LoopG07CollectionSoulRegression {
         testSoulInventoryCapacitySlotsAndRollback(db, resRoot.toString());
       }
       testFallbackCrestSyncValidationAndAppearanceBounds(tmpDir);
+      testCrestMakeFullBagSameSecondMailFallback(tmpDir);
       System.out.println("PASS LoopG07CollectionSoulRegression assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmpDir)) {
@@ -948,5 +949,176 @@ public final class LoopG07CollectionSoulRegression {
         "257th soul rejected after backfilling 256 historical souls");
     check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=104") == 256,
         "historical soul count remains 256 after capacity rejection");
+  }
+
+  private static void seedCrestMakeMailFallbackSchema(Database db, int roleSlotCap)
+      throws Exception {
+    db.applySchema();
+    Phase9Endgame.install(db);
+    execSql(db, "INSERT INTO account(id,login,password_hash) VALUES(1,'alice','')");
+    execSql(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
+            + " VALUES(101,1,0,'HeroCrest',1,60,50000)");
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+            + "tab_value INTEGER PRIMARY KEY,scope TEXT NOT NULL,code TEXT NOT NULL,"
+            + "name_cn TEXT NOT NULL,evidence TEXT)");
+    execSql(
+        db,
+        "INSERT OR REPLACE INTO inventory_tab_map VALUES"
+            + "(1,'ROLE','CONSUME_TAB','消耗','test'),"
+            + "(3,'ROLE','MATERIAL_TAB','材料','test')");
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_inventory("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+            + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,"
+            + "item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,"
+            + "item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+            + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,"
+            + "stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,"
+            + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+            + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,option_choice TEXT,"
+            + "expire_time TEXT,tab INTEGER NOT NULL DEFAULT 0)");
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+            + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0,"
+            + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+            + "src_file TEXT,ExpandLevel INTEGER,SlotSize INTEGER,CashInventoryNumber INTEGER)");
+    execSql(
+        db,
+        "INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml',1,"
+            + roleSlotCap
+            + ",0)");
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY,Id TEXT,InventoryTab TEXT,MaxStackCount INTEGER,"
+            + "MaxPossessionLimit INTEGER,Grade TEXT,EquipInfo_MaxDurability REAL,"
+            + "UsableInfo_Params_key TEXT,UsableInfo_Params_value TEXT)");
+    execSql(
+        db,
+        "INSERT INTO ItemInfo VALUES"
+            + "(101,'CrestMaker_Test_Bind','CONSUME_TAB',10,0,'HIGH',100.0,'CrestId','Crest_Test'),"
+            + "(102,'Material_Crest_NormalGrowth_A','MATERIAL_TAB',99,0,'HIGH',100.0,NULL,NULL),"
+            + "(103,'Material_Crest_AdvancedGrowth_A','MATERIAL_TAB',99,0,'HIGH',100.0,NULL,NULL),"
+            + "(104,'Filler_Consume','CONSUME_TAB',1,0,'LOW',100.0,NULL,NULL)");
+  }
+
+  private static void testCrestMakeFullBagSameSecondMailFallback(Path tmpDir) throws Exception {
+    Path crestRes = Files.createDirectories(tmpDir.resolve("res-crest-mail"));
+    String dbPath = tmpDir.resolve("g07-crest-mail.db").toString();
+    try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedCrestMakeMailFallbackSchema(db, 2);
+      // 填满 CONSUME_TAB(tab=1) 全部 2 格，并准备 2 组纹章成长材料
+      execSql(
+          db,
+          "INSERT INTO character_inventory"
+              + "(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+              + "grade,durability,stack_count,equipped,tab) VALUES"
+              + "(101,1,0,8101,0,'Filler_Consume',104,'LOW',100.0,1,0,1),"
+              + "(101,2,1,8102,0,'Filler_Consume',104,'LOW',100.0,1,0,1),"
+              + "(101,100,4,8103,0,'Material_Crest_NormalGrowth_A',102,'HIGH',100.0,2,0,3),"
+              + "(101,101,5,8104,0,'Material_Crest_AdvancedGrowth_A',103,'HIGH',100.0,2,0,3)");
+
+      var fixedClock = Clock.fixed(Instant.ofEpochSecond(1_720_000_000L), ZoneOffset.UTC);
+      var game = new Phase9Endgame(db, 101L, crestRes.toString(), fixedClock);
+
+      // 同一秒内连续两次 0xB7E4 合成：均返回 status=0，各扣 1 份材料，并生成 2 封独立纹章邮件
+      Packet first =
+          Phase9GameplayRouter.dispatch(
+              game, wirePacket(0xB7E4, "MATERIAL_TAB", 4, "MATERIAL_TAB", 5), null, 1, 20L);
+      check(first.body()[0] == 0, "first same-second full-bag 0xB7E4 returns status=0");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=101 AND item_id='Material_Crest_NormalGrowth_A'")
+              == 1L
+              && scalar(
+                      db,
+                      "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                          + " WHERE character_id=101 AND item_id='Material_Crest_AdvancedGrowth_A'")
+                  == 1L,
+          "first 0xB7E4 deducts 1 normal and 1 advanced growth material");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM track2_mail"
+                      + " WHERE owner=101 AND item='CrestMaker_Test_Bind' AND quantity=1")
+              == 1L
+              && scalar(db, "SELECT count(*) FROM p4_mail_delivery WHERE owner=101") == 1L,
+          "first full-bag 0xB7E4 delivers 1 crest mail");
+
+      Packet second =
+          Phase9GameplayRouter.dispatch(
+              game, wirePacket(0xB7E4, "MATERIAL_TAB", 4, "MATERIAL_TAB", 5), null, 1, 21L);
+      check(second.body()[0] == 0, "second same-second full-bag 0xB7E4 returns status=0");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=101 AND item_id='Material_Crest_NormalGrowth_A'")
+              == 0L
+              && scalar(
+                      db,
+                      "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                          + " WHERE character_id=101 AND item_id='Material_Crest_AdvancedGrowth_A'")
+                  == 0L,
+          "second 0xB7E4 deducts remaining 1 normal and 1 advanced growth material");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM track2_mail"
+                      + " WHERE owner=101 AND item='CrestMaker_Test_Bind' AND quantity=1")
+              == 2L
+              && scalar(
+                      db,
+                      "SELECT count(DISTINCT source_key) FROM p4_mail_delivery"
+                          + " WHERE owner=101"
+                          + " AND source_key LIKE 'crest_make:101:1720000000:CrestMaker_Test_Bind:%'")
+                  == 2L,
+          "same-second second full-bag 0xB7E4 delivers second independent crest mail");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=101 AND item_id='CrestMaker_Test_Bind'")
+              == 0L,
+          "full-bag 0xB7E4 does not overflow CONSUME_TAB");
+
+      // 背包未满时直接入包且不发送新邮件
+      execSql(
+          db,
+          "DELETE FROM character_inventory WHERE character_id=101 AND tab=1 AND slot_index=1");
+      execSql(
+          db,
+          "INSERT INTO character_inventory"
+              + "(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
+              + "grade,durability,stack_count,equipped,tab) VALUES"
+              + "(101,100,4,8105,0,'Material_Crest_NormalGrowth_A',102,'HIGH',100.0,1,0,3),"
+              + "(101,101,5,8106,0,'Material_Crest_AdvancedGrowth_A',103,'HIGH',100.0,1,0,3)");
+      Packet direct =
+          Phase9GameplayRouter.dispatch(
+              game, wirePacket(0xB7E4, "MATERIAL_TAB", 4, "MATERIAL_TAB", 5), null, 1, 22L);
+      check(direct.body()[0] == 0, "non-full bag 0xB7E4 returns status=0");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=101 AND item_id='CrestMaker_Test_Bind'")
+              == 1L,
+          "non-full bag 0xB7E4 grants crest directly into character_inventory");
+      check(
+          scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=101") == 2L
+              && scalar(db, "SELECT count(*) FROM p4_mail_delivery WHERE owner=101") == 2L,
+          "non-full bag 0xB7E4 sends no extra mail");
+    }
   }
 }

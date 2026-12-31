@@ -137,7 +137,7 @@ public final class Phase9WireEquipmentCollections {
           1,
           "CONSUME_TAB",
           "HIGH",
-          "crest_make:" + ctx.owner + ":" + ctx.now + ":" + ctx.data.crest,
+          "crest_make:" + ctx.owner + ":" + ctx.now + ":" + ctx.data.crest + ":" + UUID.randomUUID(),
           "纹章合成结果",
           "背包空间不足，合成的纹章已通过系统邮件发送。");
       return 1;
