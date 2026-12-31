@@ -150,10 +150,7 @@ public final class InventoryActionDao {
         return new Removal("INVALID_QUANTITY", row, row.count());
       }
       int remaining = row.count() - quantity;
-      if (remaining == 0) {
-        deleteItemAuxRowsInTx(connection, characterId, row.id());
-      }
-      updateDiscardedStack(connection, remaining, row.id(), characterId, tab.number());
+      updateDiscardedStack(connection, remaining, row.count(), row.id(), characterId, tab.number());
       tx.commit();
       return new Removal("SUCCESS", row, remaining);
     } catch (Exception failure) {
@@ -173,13 +170,13 @@ public final class InventoryActionDao {
     }
   }
 
-  private static void updateDiscardedStack(Connection connection, int remaining, long rowId,
-      long characterId, int tab) throws SQLException {
+  private static void updateDiscardedStack(Connection connection, int remaining, int expectedCount,
+      long rowId, long characterId, int tab) throws SQLException {
     if (remaining == 0) {
       cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
     }
     String sql = remaining == 0
-        ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=? AND equipped=0"
+        ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=? AND equipped=0 AND stack_count=?"
         : "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=? AND tab=? AND equipped=0";
     try (var update = connection.prepareStatement(sql)) {
       int field = 1;
@@ -188,7 +185,10 @@ public final class InventoryActionDao {
       }
       update.setLong(field++, rowId);
       update.setLong(field++, characterId);
-      update.setInt(field, tab);
+      update.setInt(field++, tab);
+      if (remaining == 0) {
+        update.setInt(field, expectedCount);
+      }
       if (update.executeUpdate() != 1) {
         throw new IllegalStateException("Removal row changed");
       }
@@ -225,7 +225,6 @@ public final class InventoryActionDao {
   public static void deleteItemAuxRowsInTx(Connection connection, long characterId, long rowId)
       throws SQLException {
     cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
-    deleteEquipGivenNameRow(connection, characterId, rowId);
   }
 
   private static void deleteEquipGivenNameRow(
@@ -257,30 +256,6 @@ public final class InventoryActionDao {
     try (PreparedStatement clean = connection.prepareStatement(deleteSql)) {
       clean.setLong(1, characterId);
       clean.setLong(2, fullSerial);
-      clean.executeUpdate();
-    }
-  }
-
-  private static void deleteAuxRowByKey(
-      Connection connection, String table, String sql, long rowId) throws SQLException {
-    if (!TradeModels.tableExists(connection, table)) {
-      return;
-    }
-    try (var clean = connection.prepareStatement(sql)) {
-      clean.setLong(1, rowId);
-      clean.executeUpdate();
-    }
-  }
-
-  private static void deleteBlessingRow(Connection connection, long characterId, long rowId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "solo_enhance_blessing")) {
-      return;
-    }
-    String sql = "DELETE FROM solo_enhance_blessing WHERE instance_id = ? AND character_id = ?";
-    try (var clean = connection.prepareStatement(sql)) {
-      clean.setLong(1, rowId);
-      clean.setLong(2, characterId);
       clean.executeUpdate();
     }
   }
