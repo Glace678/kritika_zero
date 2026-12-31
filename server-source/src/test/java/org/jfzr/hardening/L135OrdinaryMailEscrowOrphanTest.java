@@ -98,14 +98,13 @@ public final class L135OrdinaryMailEscrowOrphanTest {
     String sink = "escrow:mail:" + owner + ":" + mailId;
     var ledger = new UnifiedGameLedgerRepository(conn, 0xCB21, "settle:cash-escrow:99");
     ledger.transfer("escrow:cash:99", sink, "GOLD", 0L, 800L, 0L, 800L);
-    ledger.transfer("escrow:cash:99", sink, "DIA", 0L, 120L, 0L, 120L);
 
     Message mail = mailRow(mailId, 800, "", 0);
-    BookedEscrow booked = OrdinaryMailJournal.bookedEscrow(conn, owner, mail, 120L, List.of());
-    check(booked != null && booked.gold() == 800 && booked.dia() == 120L && booked.items().isEmpty(),
-        "0xCB21 escrow:cash:* 转入的 GOLD/DIA 均应识别");
+    BookedEscrow booked = OrdinaryMailJournal.bookedEscrow(conn, owner, mail, 0L, List.of());
+    check(booked != null && booked.gold() == 800 && booked.dia() == 0L && booked.items().isEmpty(),
+        "0xCB21 escrow:cash:* 转入的 GOLD 应识别");
 
-    OrdinaryMailJournal.claimed(conn, owner, mail, booked, 800L, 120L);
+    OrdinaryMailJournal.claimed(conn, owner, mail, booked, 800L, 0L);
     check(netEscrowBalance(conn, sink) == 0L, "escrow:cash:* 领取后净余额严格归 0");
   }
 
@@ -171,6 +170,20 @@ public final class L135OrdinaryMailEscrowOrphanTest {
         .transfer(UnifiedGameLedgerRepository.player(owner), selfCbSink, "DIA", 0L, 50L, 10L, 50L);
     expectReject(() -> OrdinaryMailJournal.bookedEscrow(
         conn, owner, mailRow(5004L, 0, "", 0), 50L, List.of()), "0xCB21 收件人自转应拒绝");
+
+    String badCbCharGoldSink = "escrow:mail:" + owner + ":5006";
+    new UnifiedGameLedgerRepository(conn, 0xCB21, "bad:cb21:char-gold")
+        .transfer("character:502", badCbCharGoldSink, "GOLD", 0L, 400L, 0L, 400L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(5006L, 400, "", 0), 0L, List.of()),
+        "0xCB21 character:* 写 GOLD 跨资产伪造应拒绝");
+
+    String badCbEscrowDiaSink = "escrow:mail:" + owner + ":5007";
+    new UnifiedGameLedgerRepository(conn, 0xCB21, "bad:cb21:escrow-dia")
+        .transfer("escrow:cash:99", badCbEscrowDiaSink, "DIA", 0L, 120L, 0L, 120L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(5007L, 0, "", 0), 120L, List.of()),
+        "0xCB21 escrow:cash:* 写 DIA 跨资产伪造应拒绝");
 
     // 3) 邮件附件与账本不严格一致（多附件或数量不符）应拒绝
     String mismatchSink = "escrow:mail:" + owner + ":5005";

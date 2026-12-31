@@ -990,6 +990,8 @@ public final class LoopG11CashExchangeClosureRegression {
           0x9E6C, "auction:999", "GOLD", 400, "0x9E6C 写 GOLD 跨资产伪造被拦截");
       assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-gold", 400, 0L,
           0xCB21, "character:202", "GOLD", 400, "0xCB21 写 GOLD 跨资产伪造被拦截");
+      assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-escrow-dia", 0, 120L,
+          0xCB21, "escrow:cash:99", "DIA", 120, "0xCB21 escrow:cash 写 DIA 跨资产伪造被拦截");
       assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-self", 0, 250L,
           0xCB21, "character:201", "DIA", 250, "0xCB21 自买自卖伪造被拦截");
 
