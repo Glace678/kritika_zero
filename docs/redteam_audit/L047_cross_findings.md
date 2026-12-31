@@ -134,3 +134,17 @@
 3. `ZenithIdentityRegression` 30 项断言通过；
 4. `org.jfzr.zenith.L047SceneSmugglingMatrixTest` 全矩阵通过；
 5. 新增/复跑 `GameHandler.dispatchTarget()` 实机跨场景拒包单测，验证 `scenePolicyBlockedHits()` 递增且目标 `Action` 未被调用。
+
+---
+
+# L047 补充记录：123 条 P12 binary 策略细化与 RequestGroup 场景裁决统一
+
+## 1. 网关层已焊死的策略闭环（不改动跨模块共享类）
+
+- **`SceneOwnership.defaultPolicyForOpcode(...)` + `UnifiedOpcodeDispatcher.Builder.freeze()`**：在冻结期对 `"binary"` 路由只读查询 `P12BinaryWireCodec.route(opcode)`，将 39 条 Wave-1 战斗路由固化为 `DUNGEON_ONLY`、84 条 Wave-2 城镇经济路由（`BankSystem`、`BettingSystem`、`CashExchangeSystem`、`CashShopSystem`、`ItemTransformSystem`、`LuckyNumbersSystem`、`ShopSystem`）固化为 `TOWN_ONLY`，其余 342 条共享与 6 条选角前二次密码（`ANY_AUTHENTICATED`）路由保持原策略；运行时 65536 槽位仍为 O(1) 零分配查询。
+- **`RequestGroup` 统一裁决**：将 `character.mail` 收紧为 `TOWN_ONLY`（与 `SceneOwnership` 一致）；`RequestGroup.ScenePolicy.allows(Session)` 改为委托 `SceneOwnership.resolvePhase(session)`，消除 `PRE_AUTH`/`LOBBY` 被误判为 `DUNGEON_ONLY` 的缺陷；`Compatibility.passesSecurityGates()` 新增空账号拦截（审计原因 `account_required`），阻断 `PRE_AUTH` 绕过 `0x80EA`。
+
+## 2. 上游 `GameHandler.dispatchTarget()` 接入状态提醒
+
+- 当前 `GameHandler.dispatchTarget()` 仍调用 `OpcodeCatalog.scenePolicyFor()`，尚未接入 `SceneOwnership.allows(session, target)`；待跨模块整合窗口按上文第 3 节建议补丁合入后，上述 123 条冻结期固化的 P12 binary 策略即可在主分发链路上零分配生效，且与 `OpcodeCatalog.scenePolicyForP12Binary()` 100% 保持一致。
+
