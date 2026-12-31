@@ -31,22 +31,25 @@ public final class CharacterDeletionDeadlineRegression {
     Path lifecycleFixture = workDir.resolve("character-deletion-lifecycle.fixture.db");
     Path boundaryFixture = workDir.resolve("character-deletion-boundary.fixture.db");
     Path shadowingFixture = workDir.resolve("character-deletion-shadowing.fixture.db");
+    Path zeroRowRollbackFixture = workDir.resolve("character-deletion-zero-row-rollback.fixture.db");
     try {
       checkDeadlineStates(fixture);
       checkMissingTableFault(missingTableFixture);
       checkLifecycleTransitionsAndPurge(lifecycleFixture);
       checkBoundaryAndConcurrentRace(boundaryFixture);
       checkSameAccountCooldownAndShadowingDisambiguation(shadowingFixture);
+      checkZeroRowDeleteRollsBackSavepoint(zeroRowRollbackFixture);
       System.out.println(
           "CHARACTER_DELETION_DEADLINE_OK: null, blank, missing, future, past, malformed, "
               + "missing-table, lifecycle, purge, 8-slot-reclaim, boundary, concurrent-race, "
-              + "same-account-cooldown, shadowing-disambiguation");
+              + "same-account-cooldown, shadowing-disambiguation, zero-row-savepoint-rollback");
     } finally {
       deleteDbFiles(fixture);
       deleteDbFiles(missingTableFixture);
       deleteDbFiles(lifecycleFixture);
       deleteDbFiles(boundaryFixture);
       deleteDbFiles(shadowingFixture);
+      deleteDbFiles(zeroRowRollbackFixture);
       if (ownDir) {
         Files.deleteIfExists(workDir);
       }
@@ -431,6 +434,71 @@ public final class CharacterDeletionDeadlineRegression {
         require(rs.next(), "insertRawActiveRow failed");
         return rs.getLong(1);
       }
+    }
+  }
+
+  private static void checkZeroRowDeleteRollsBackSavepoint(Path fixture) throws Exception {
+    try (var db = new Database(fixture.toString())) {
+      db.applySchema();
+      var mailSvc = new org.jfzr.economy.MailService(db);
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+                + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+                + "source_key TEXT NOT NULL,"
+                + "mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+                + "PRIMARY KEY(owner,source_key))");
+      }
+      var accounts = new AccountDao(db);
+      long senderAccId = accounts.findOrCreate("rollback_sender", "").id();
+      long victimAccId = accounts.findOrCreate("rollback_victim", "").id();
+      CharacterDao dao = new CharacterDao(db);
+      CharacterDao.Character sender = dao.create(senderAccId, 0, "RollbackSender", 1);
+      CharacterDao.Character victim = dao.create(victimAccId, 0, "RollbackVictim", 1);
+      require(sender != null && victim != null, "seed rollback characters failed");
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.executeUpdate("UPDATE game_character SET gold = 500 WHERE id = " + sender.id());
+      }
+      mailSvc.sendMail(sender.id(), "RollbackVictim", "EscrowMail", "100g", 100L, 0L, 0L, java.util.List.of());
+      String past = LocalDateTime.now().minusHours(2).toString();
+      setDeleteAt(db, victim.id(), past);
+
+      // Simulate delete_at changing before DELETE executes so executeUpdate() returns 0
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute(
+            "CREATE TRIGGER trg_simulate_delete_at_mismatch "
+                + "AFTER UPDATE OF deleted ON track2_mail "
+                + "WHEN NEW.owner = " + victim.id() + " AND NEW.deleted = 1 "
+                + "BEGIN "
+                + "  UPDATE game_character SET delete_at = NULL WHERE id = NEW.owner; "
+                + "END");
+      }
+
+      int zeroPurged = dao.purgeExpiredByLogin("rollback_victim");
+      require(zeroPurged == 0, "mismatched delete_at must return 0 purged rows, got " + zeroPurged);
+      require(dao.findByName("rollback_victim", "RollbackVictim") != null, "victim row must remain");
+      require(past.equals(rawDeleteAt(db, victim.id())), "savepoint rollback must restore delete_at");
+      require(
+          mailSvc.listDetailed(sender.id()).isEmpty(),
+          "zero-row delete must roll back MAIL_RETURN side effect for sender");
+      require(
+          mailSvc.listDetailed(victim.id()).size() == 1,
+          "zero-row delete must keep victim's unclaimed mail intact");
+
+      // Once mismatch trigger is removed, normal purge deletes the row, reclaims slot/name, and returns mail
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("DROP TRIGGER trg_simulate_delete_at_mismatch");
+      }
+      int purged = dao.purgeExpiredByLogin("rollback_victim");
+      require(purged == 1, "normal expired purge must delete 1 row, got " + purged);
+      require(dao.findByName("rollback_victim", "RollbackVictim") == null, "victim must be purged");
+      require(dao.nextFreeSlot("rollback_victim") == 0, "slot 0 must be reclaimed after purge");
+      CharacterDao.Character recreated = dao.create(victimAccId, 0, "RollbackVictim", 1);
+      require(recreated != null, "reusing purged character name and slot must succeed");
+      var returns = mailSvc.listDetailed(sender.id());
+      require(
+          returns.size() == 1 && "MAIL_RETURN".equals(returns.get(0).mailKind()),
+          "sender must receive exactly 1 MAIL_RETURN after successful purge");
     }
   }
 

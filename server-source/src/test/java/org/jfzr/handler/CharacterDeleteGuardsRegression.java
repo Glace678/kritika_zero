@@ -986,9 +986,9 @@ public final class CharacterDeleteGuardsRegression {
     String login = "same_acc_shadow";
     long accountId = ctx.accounts().findOrCreate(login, "").id();
     CharacterDao dao = ctx.characters();
-    CharacterDao.Character oldHero = dao.create(accountId, 0, "Hero", 1);
-    require(oldHero != null, "seed Hero failed");
-    require(dao.markDeleted(login, "Hero"), "markDeleted Hero must succeed");
+    CharacterDao.Character oldHero = dao.create(accountId, 0, "ShadowHero", 1);
+    require(oldHero != null, "seed ShadowHero failed");
+    require(dao.markDeleted(login, "ShadowHero"), "markDeleted ShadowHero must succeed");
 
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
@@ -1000,23 +1000,23 @@ public final class CharacterDeleteGuardsRegression {
 
       // 1. 同一账号在冷静期内重建同名角色必须被 CharacterLifecycle 明确拒绝
       drainPackets(channel);
-      int slot = CharacterLifecycle.availableCreationSlot(game, session, login, "Hero", 1);
-      require(slot == -1, "同账号软删冷静期内 availableCreationSlot 必须拒绝重名 Hero");
+      int slot = CharacterLifecycle.availableCreationSlot(game, session, login, "ShadowHero", 1);
+      require(slot == -1, "同账号软删冷静期内 availableCreationSlot 必须拒绝重名 ShadowHero");
       require(
           hasExactPayload(drainPackets(channel), OP_CREATE_REPLY, CreateReplyBuilder.buildNg(6)),
           "同账号软删冷静期重名建角必须返回 buildNg(6)");
       require(dao.listByLogin(login).size() == 1, "拒绝重名建角后不得产生第二行记录");
 
-      // 2. 手工构造历史同账号同名（slot=0 软删 Hero + slot=1 活跃 Hero），验证选角/恢复/pushRoleList 消歧
-      long activeId = insertRawActiveCharacter(ctx.database(), accountId, 1, "Hero");
-      game.onPacket(session, new Packet(OpcodeCatalog.OP_SELECT_PLAYER, wstrPacket("Hero")));
+      // 2. 手工构造历史同账号同名（slot=0 软删 ShadowHero + slot=1 活跃 ShadowHero），验证选角/恢复/pushRoleList 消歧
+      long activeId = insertRawActiveCharacter(ctx.database(), accountId, 1, "ShadowHero");
+      game.onPacket(session, new Packet(OpcodeCatalog.OP_SELECT_PLAYER, wstrPacket("ShadowHero")));
       require(
           session.characterId() == activeId,
           "历史同名数据下 SelectPlayer 必须选中活跃角色 id=" + activeId + "，实际=" + session.characterId());
 
       // 恢复请求在活跃同名存在时必须针对待删行校验并拒绝，避免破坏活跃行
       drainPackets(channel);
-      CharacterLifecycle.onRestorePlayer(game, session, new Packet(0, wstrPacket("Hero")));
+      CharacterLifecycle.onRestorePlayer(game, session, new Packet(0, wstrPacket("ShadowHero")));
       List<Packet> restoreReplies = drainPackets(channel);
       require(
           hasReplyCode(restoreReplies, OP_RESTORE_REPLY, 1),
@@ -1032,7 +1032,7 @@ public final class CharacterDeleteGuardsRegression {
       require(dao.findById(oldHero.id()) == null, "旧软删行到期后应被 pushRoleList 清理");
       CharacterDao.Character remainingActive = dao.findById(activeId);
       require(
-          remainingActive != null && "Hero".equals(remainingActive.name()),
+          remainingActive != null && "ShadowHero".equals(remainingActive.name()),
           "旧软删行到期后新活跃角色必须完整保留");
       require(
           !dao.isDeletePendingById(activeId) && !dao.isDeleteExpiredById(activeId),
