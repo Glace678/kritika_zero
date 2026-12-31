@@ -39,6 +39,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
       verifyOrdinaryClearUnaffected(db);
       verifyLegacyClearCompatibility(db);
       verifyRepeatLimitEnforcement(db);
+      verifyRootRepeatLimitIndexEnforcement(db);
       verifyUnlimitedRepeatCompatibility(db);
       verifyExpiryAndTimedItemFiltering(db);
       verifyPermanentStackIsolationAndFullBagRollback(db);
@@ -132,6 +133,8 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     insertRule(conn, "Q_LEGACY_ACTIVE", "SIDE", stageXml(STAGE, 0, true));
     insertRule(conn, "Q_LEGACY_DONE", "SIDE", stageXml(STAGE, 0, true));
     insertRule(conn, "Q_REP_TWO", "REPEAT", repeatXml(2));
+    insertRule(conn, "Q_REP_ROOT_ONE", "REPEAT", rootRepeatXml(1));
+    insertRule(conn, "Q_REP_OVERRIDE", "REPEAT", overrideRepeatXml(1, 3));
     insertRule(conn, "Q_REP_ZERO", "REPEAT", repeatXml(0));
     insertRule(conn, "Q_REP_OMIT", "REPEAT", "<Quest><AcceptCondition/><CompleteCondition/></Quest>");
     insertRule(conn, "Q_EXP_DISALLOW", "SIDE", collectXml("ITEM_COLLECT", 2, "false", "ITEM_REWARD", 5));
@@ -183,6 +186,16 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
 
   private static String repeatXml(int repeatCount) {
     return "<Quest><AcceptCondition><RepeatCount value=\"" + repeatCount + "\"/></AcceptCondition>"
+        + "<CompleteCondition/></Quest>";
+  }
+
+  private static String rootRepeatXml(int repeatCount) {
+    return "<Quest><RepeatCount value=\"" + repeatCount + "\"/><AcceptCondition/><CompleteCondition/></Quest>";
+  }
+
+  private static String overrideRepeatXml(int acceptRepeatCount, int rootRepeatCount) {
+    return "<Quest><RepeatCount value=\"" + rootRepeatCount + "\"/>"
+        + "<AcceptCondition><RepeatCount value=\"" + acceptRepeatCount + "\"/></AcceptCondition>"
         + "<CompleteCondition/></Quest>";
   }
 
@@ -291,6 +304,31 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     checkCount(db, "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id='Q_REP_TWO'", 0);
     var third = plain.accept(OWNER, "Q_REP_TWO");
     check(!third.ok() && "QUEST_REPEAT_LIMIT".equals(third.code()), "expected QUEST_REPEAT_LIMIT, got " + third.code());
+  }
+
+  private static void verifyRootRepeatLimitIndexEnforcement(Database db) throws Exception {
+    var rules = new QuestRulesDao(db);
+    check(rules.find("Q_REP_ROOT_ONE").repeatCount() == 1, "root-level RepeatCount must expose 1");
+    check(rules.find("Q_REP_OVERRIDE").repeatCount() == 1, "AcceptCondition RepeatCount must override root RepeatCount");
+    var plain = new QuestRuntimeDao(db, false);
+    var indexed = new QuestRuntimeDao(db, true);
+    check(indexed.hasStageIndex(), "indexed runtime expected");
+    for (String questId : List.of("Q_REP_ROOT_ONE", "Q_REP_OVERRIDE")) {
+      deleteActive(db, questId);
+      check(indexed.registerStageAvailable(OWNER, List.of(questId), false) == 1,
+          "initial indexed registration must allow " + questId);
+      completeRepeatCycle(plain, questId);
+      checkCount(db, "SELECT COUNT(*) FROM character_quest_reward_event WHERE character_id=? AND quest_id='"
+          + questId + "' AND event='COMPLETE'", 1);
+      check(indexed.registerStageAvailable(OWNER, List.of(questId), false) == 0,
+          "indexed targeted registration must exclude exhausted " + questId);
+      check(indexed.registerStageAvailable(OWNER, List.of(), true) >= 0,
+          "indexed whole-stage scan must succeed after " + questId);
+      checkCount(db, "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id='" + questId + "'", 0);
+      var denied = plain.accept(OWNER, questId);
+      check(!denied.ok() && "QUEST_REPEAT_LIMIT".equals(denied.code()),
+          "expected QUEST_REPEAT_LIMIT for " + questId + ", got " + denied.code());
+    }
   }
 
   private static void verifyUnlimitedRepeatCompatibility(Database db) throws Exception {
