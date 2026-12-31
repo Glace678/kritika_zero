@@ -1430,5 +1430,37 @@
       "cp017-sbf4-packed-scalars/run.json": "90320551a0136b5c33ad99c96a728daa488dc8801622b7fdb845656aac0e438c",
       "cp017-formula-consolidation/final/run.json": "1a06206998e8215ad0595421fe371f353ffd954e4465bff0e694b3b12aadd288"
     }
+  },
+  "cp018_owned_components": {
+    "static_catalog": {
+      "production_lines_two_files": [
+        853,
+        816
+      ],
+      "layout_fix": "Partial Quest reward schema preserves available gold or title independently. Missing role/row is not an SQL failure. Public stock task regression fails on lost 125 gold; fixed ordinary full-build passes.",
+      "public_full_db": "166 offers; 36 price minima; 24 ordinary task rewards. Six ordered results equal bytes, SHA-256 9beff9c68d428628f0efb1f070e01b42c56029705a68c28d03c78b84ff27061c.",
+      "real_readonly_static_db_bytes": 916750336,
+      "jdk_classes": 5653,
+      "full_build_sha256": "c81560955d6c3fe36f7ff0a6d432d7a6674fbdc4ecdf4a5f6502b8ad85784b74",
+      "gate": "functional/provenance only, not build-speed/M14 closure"
+    },
+    "formula_vectors": {
+      "old_false_pass": "Mutated growth returning constants previously reported 160/160; fixed runner catches all 160. Numeric effect mutation now changes 440/466 to 220/466 (unchanged 440/466), never copied from reference.",
+      "unchanged_failures": "Official assets unchanged. Actual primary no-5.1-CLI lane now executes source via owned runtime; growth 160/160, impact 440/466 with 16 drift and 10 execution errors. Lua 5.4 corroborates growth independently; this does not certify Lua 5.1 native exhaustive parity.",
+      "tests": "5 existing and extended unit cases passed."
+    },
+    "entrypoints": "Both owned AGENTS and 1-page source maps now name current Phase23 refs and genuine paths, previous notes byte-preserved separately. Server tools/kritika_ctl.py --help old exit 1 (unregistered feature), candidate 0 and byte-identical to direct owned client --help. Existing pairing and identity checks unchanged.",
+    "startup_attribution": "CP014 frozen cmd warm medians 9.382/10.653s; JVM warm 9.096/10.369s. CP014 B=1b13e9d6. Same initial bytes do not imply B is already migrated: seed lacks indices present after B first opened it. SQLite-ready to schema warm 0.090/1.464s; quest index to ready stages 1.128/0.321s. Nonexclusive wall times.",
+    "ongoing": "CP016 candidate vs compatible baseline formal zero-session 5min idle and same-version already-migrated restart are separate experiments; 10-session working set not measured here. No gate flipped by partial samples.",
+    "evidence": {
+      "cp018-catalog-contract/targeted.json": "992a14ebedf66b06915e7f67e8be2be1c10431501a769ba1bc2b510c34550db1",
+      "cp018-catalog-contract/full-static.json": "0ccf0c9a5c7c0e3857842757f156f67f6f275d7f8a7d12ca4be551a159a59060",
+      "cp018-catalog-contract/build-result.json": "daf0730d07522bff31b103cfd4a71ee5302e0073fc90c59d5ad1f0d157d280f7",
+      "cp018-formula-execution/run.json": "86a9ca7b6ccba2a3946b8a9b657c67c0c1d67c88dc6252ca873ecae9e9014a42",
+      "cp018-navigation/receipts.json": "8a6f9f2feb18e58d5631f114d09eecc8ea3c21dfac0f47daa994ec2349713b9b",
+      "cp018-navigation/paired-controller.json": "78704248c70ac730f563e18cd96183717fb005c17a95ca967a35a68a2b543b1a",
+      "cp018-startup-attribution/frozen-cp014-windows.json": "44309fcfb1b338d501b3045ca249d6c873cadc66ddee7a438482096ad855808f",
+      "cp018-startup-attribution/schema-provenance.json": "1e82d392e82ac126f5d353ab36935d12d0f7d1387f8f61fb44fa9a5aa7bd2284"
+    }
   }
 }

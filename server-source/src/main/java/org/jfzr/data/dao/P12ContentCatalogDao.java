@@ -1,5 +1,5 @@
 /* 【模块职责】向 P12 供应静态道具价格、商店、经验、任务奖励和职业数据。
- * 【上游入口与下游输出】P12EconomyService 与 P12StockSaveBridge 消费目录记录或原目录查询。
+ * 【上游入口与下游输出】P12EconomyService 与 P12StockSaveBridge 经本入口取商店、道具、经验、职业与任务目录。
  * 【线程模型与不变量】读方法租借连接或接收外层连接，可选结果明确区分不存在。
  * 【安全修改指南（供人类与轻量 AI 阅读）】验证 P12 投影缺失与原目录回落，不把价格查询当作经济变更。
  */
@@ -14,11 +14,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import org.jfzr.data.Database;
@@ -96,14 +93,7 @@ public final class P12ContentCatalogDao {
    */
   public List<ShopOfferPrice> loadRuntimeNpcShopOffers() {
     try (Connection connection = this.database.open()) {
-      Map<String, Long> maxSellByItem = loadMaxSellPrices(connection);
-      if (maxSellByItem.isEmpty()) {
-        return List.of();
-      }
-      List<ShopOfferPrice> merged = new ArrayList<>();
-      appendContentShopOffers(connection, maxSellByItem, merged);
-      appendStockShopOffers(connection, maxSellByItem, merged);
-      return List.copyOf(merged);
+      return ContentOfferQueries.runtimeOffers(connection);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to load runtime NPC shop offers", failure);
     }
@@ -119,30 +109,13 @@ public final class P12ContentCatalogDao {
     if (connection == null || itemId == null || itemId.isBlank()) {
       return OptionalLong.empty();
     }
-    long minBuy = Long.MAX_VALUE;
-    boolean found = false;
-    OptionalLong stockMin = queryMinStockUnitBuyGold(connection, itemId);
-    if (stockMin.isPresent()) {
-      minBuy = Math.min(minBuy, stockMin.getAsLong());
-      found = true;
-    }
-    OptionalLong contentMin = queryMinContentUnitBuyGold(connection, itemId);
-    if (contentMin.isPresent()) {
-      minBuy = Math.min(minBuy, contentMin.getAsLong());
-      found = true;
-    }
-    return found ? OptionalLong.of(minBuy) : OptionalLong.empty();
+    return ContentOfferQueries.minUnitBuyGold(connection, itemId);
   }
 
   /** Computes a lightweight version fingerprint across all runtime shop/item price tables. */
   public String computeShopCatalogFingerprint() {
     try (Connection connection = this.database.open()) {
-      StringBuilder fp = new StringBuilder(96);
-      appendContentShopFingerprint(connection, fp);
-      appendContentPriceFingerprint(connection, fp);
-      appendStockShopFingerprint(connection, fp);
-      appendStockItemFingerprint(connection, fp);
-      return fp.toString();
+      return ContentOfferQueries.shopFingerprint(connection);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to compute shop catalog fingerprint", failure);
     }
@@ -305,244 +278,6 @@ public final class P12ContentCatalogDao {
     return Math.max(0L, parseLongSafe(first));
   }
 
-  private static Map<String, Long> loadMaxSellPrices(Connection connection) throws SQLException {
-    Map<String, Long> maxSellByItem = new HashMap<>();
-    if (tableExists(connection, "p12_content_item_price")) {
-      String sql =
-          "SELECT item_id, sell_price FROM p12_content_item_price "
-              + "WHERE can_sell = 1 AND sell_price > 0";
-      try (PreparedStatement stmt = connection.prepareStatement(sql);
-          ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          String itemId = rows.getString(1);
-          long sellPrice = rows.getLong(2);
-          if (itemId != null && !itemId.isBlank() && sellPrice > 0L) {
-            maxSellByItem.merge(itemId, sellPrice, Math::max);
-          }
-        }
-      }
-    }
-    if (tableExists(connection, "ItemInfo")
-        && hasColumn(connection, "ItemInfo", "Id")
-        && hasColumn(connection, "ItemInfo", "SellPrice")) {
-      boolean hasCanSell = hasColumn(connection, "ItemInfo", "CanSellTotheShop");
-      String sql =
-          hasCanSell
-              ? "SELECT Id, SellPrice, CanSellTotheShop FROM ItemInfo WHERE Id IS NOT NULL"
-              : "SELECT Id, SellPrice, 'true' FROM ItemInfo WHERE Id IS NOT NULL";
-      try (PreparedStatement stmt = connection.prepareStatement(sql);
-          ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          String itemId = rows.getString(1);
-          long sellPrice = parseLongSafe(rows.getString(2));
-          if (itemId != null && !itemId.isBlank() && sellPrice > 0L && parseCanSell(rows.getString(3))) {
-            maxSellByItem.merge(itemId, sellPrice, Math::max);
-          }
-        }
-      }
-    }
-    return maxSellByItem;
-  }
-
-  private static void appendContentShopOffers(
-      Connection connection, Map<String, Long> maxSellByItem, List<ShopOfferPrice> out)
-      throws SQLException {
-    if (!tableExists(connection, "p12_content_shop_item")) {
-      return;
-    }
-    String sql =
-        "SELECT shop_entry_id, output_item_id, price, stack_count "
-            + "FROM p12_content_shop_item WHERE price > 0";
-    try (PreparedStatement stmt = connection.prepareStatement(sql);
-        ResultSet rows = stmt.executeQuery()) {
-      while (rows.next()) {
-        String itemId = rows.getString(2);
-        Long maxSell = maxSellByItem.get(itemId);
-        if (maxSell != null && maxSell > 0L) {
-          out.add(
-              new ShopOfferPrice(
-                  rows.getString(1), itemId, rows.getLong(3), Math.max(1, rows.getInt(4)), maxSell, true));
-        }
-      }
-    }
-  }
-
-  private static void appendStockShopOffers(
-      Connection connection, Map<String, Long> maxSellByItem, List<ShopOfferPrice> out)
-      throws SQLException {
-    if (!tableExists(connection, "SellItem")
-        || !hasColumn(connection, "SellItem", "OutputItemId")
-        || !hasColumn(connection, "SellItem", "Price_Gold")) {
-      return;
-    }
-    String idExpr =
-        hasColumn(connection, "SellItem", "Id")
-            ? "COALESCE(Id, CAST(row_id AS TEXT))"
-            : "CAST(row_id AS TEXT)";
-    String stackExpr =
-        hasColumn(connection, "SellItem", "OutputItemStackCount")
-            ? "COALESCE(NULLIF(CAST(OutputItemStackCount AS INTEGER), 0), 1)"
-            : "1";
-    String kindFilter =
-        hasColumn(connection, "SellItem", "RowKind")
-            ? " AND (RowKind IS NULL OR RowKind = 'GOODS')"
-            : "";
-    String sql =
-        "SELECT "
-            + idExpr
-            + ", OutputItemId, CAST(Price_Gold AS INTEGER), "
-            + stackExpr
-            + " FROM SellItem WHERE CAST(Price_Gold AS INTEGER) > 0"
-            + kindFilter;
-    try (PreparedStatement stmt = connection.prepareStatement(sql);
-        ResultSet rows = stmt.executeQuery()) {
-      while (rows.next()) {
-        String itemId = rows.getString(2);
-        long buyGold = rows.getLong(3);
-        Long maxSell = maxSellByItem.get(itemId);
-        if (buyGold > 0L && maxSell != null && maxSell > 0L) {
-          out.add(
-              new ShopOfferPrice(
-                  rows.getString(1), itemId, buyGold, Math.max(1, rows.getInt(4)), maxSell, true));
-        }
-      }
-    }
-  }
-
-  private static OptionalLong queryMinStockUnitBuyGold(Connection connection, String itemId)
-      throws SQLException {
-    if (!tableExists(connection, "SellItem")
-        || !hasColumn(connection, "SellItem", "OutputItemId")
-        || !hasColumn(connection, "SellItem", "Price_Gold")) {
-      return OptionalLong.empty();
-    }
-    String stackExpr =
-        hasColumn(connection, "SellItem", "OutputItemStackCount")
-            ? "CASE WHEN CAST(OutputItemStackCount AS INTEGER) > 0 "
-                + "THEN CAST(OutputItemStackCount AS INTEGER) ELSE 1 END"
-            : "1";
-    String kindFilter =
-        hasColumn(connection, "SellItem", "RowKind")
-            ? " AND (RowKind IS NULL OR RowKind = 'GOODS')"
-            : "";
-    String sql =
-        "SELECT MIN(CAST(Price_Gold AS INTEGER) / "
-            + stackExpr
-            + ") FROM SellItem WHERE OutputItemId = ? AND CAST(Price_Gold AS INTEGER) > 0"
-            + kindFilter;
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setString(1, itemId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          long val = rows.getLong(1);
-          if (!rows.wasNull()) {
-            return OptionalLong.of(val);
-          }
-        }
-      }
-    }
-    return OptionalLong.empty();
-  }
-
-  private static OptionalLong queryMinContentUnitBuyGold(Connection connection, String itemId)
-      throws SQLException {
-    if (!tableExists(connection, "p12_content_shop_item")) {
-      return OptionalLong.empty();
-    }
-    String sql =
-        "SELECT MIN(price / CASE WHEN stack_count > 0 THEN stack_count ELSE 1 END) "
-            + "FROM p12_content_shop_item WHERE output_item_id = ? AND price > 0";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setString(1, itemId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          long val = rows.getLong(1);
-          if (!rows.wasNull()) {
-            return OptionalLong.of(val);
-          }
-        }
-      }
-    }
-    return OptionalLong.empty();
-  }
-
-  private static void appendContentShopFingerprint(Connection connection, StringBuilder fp)
-      throws SQLException {
-    if (!tableExists(connection, "p12_content_shop_item")) {
-      fp.append("cs:0;");
-      return;
-    }
-    appendTripleSummary(
-        connection,
-        "SELECT COUNT(*), COALESCE(SUM(price), 0), COALESCE(SUM(stack_count), 0) "
-            + "FROM p12_content_shop_item",
-        "cs:",
-        fp);
-  }
-
-  private static void appendContentPriceFingerprint(Connection connection, StringBuilder fp)
-      throws SQLException {
-    if (!tableExists(connection, "p12_content_item_price")) {
-      fp.append("cp:0;");
-      return;
-    }
-    appendTripleSummary(
-        connection,
-        "SELECT COUNT(*), COALESCE(SUM(sell_price), 0), COALESCE(SUM(can_sell), 0) "
-            + "FROM p12_content_item_price",
-        "cp:",
-        fp);
-  }
-
-  private static void appendStockShopFingerprint(Connection connection, StringBuilder fp)
-      throws SQLException {
-    if (!tableExists(connection, "SellItem") || !hasColumn(connection, "SellItem", "Price_Gold")) {
-      fp.append("ss:0;");
-      return;
-    }
-    String stackSum =
-        hasColumn(connection, "SellItem", "OutputItemStackCount")
-            ? "COALESCE(SUM(CAST(OutputItemStackCount AS INTEGER)), 0)"
-            : "0";
-    appendTripleSummary(
-        connection,
-        "SELECT COUNT(*), COALESCE(SUM(CAST(Price_Gold AS INTEGER)), 0), " + stackSum + " FROM SellItem",
-        "ss:",
-        fp);
-  }
-
-  private static void appendStockItemFingerprint(Connection connection, StringBuilder fp)
-      throws SQLException {
-    if (!tableExists(connection, "ItemInfo") || !hasColumn(connection, "ItemInfo", "SellPrice")) {
-      fp.append("si:0;");
-      return;
-    }
-    String sellableExpr =
-        hasColumn(connection, "ItemInfo", "CanSellTotheShop")
-            ? "COALESCE(SUM(CASE WHEN LOWER(COALESCE(CanSellTotheShop,'')) "
-                + "IN ('false','no','0') THEN 0 ELSE 1 END), 0)"
-            : "COUNT(*)";
-    appendTripleSummary(
-        connection,
-        "SELECT COUNT(*), COALESCE(SUM(CAST(SellPrice AS INTEGER)), 0), "
-            + sellableExpr
-            + " FROM ItemInfo",
-        "si:",
-        fp);
-  }
-
-  private static void appendTripleSummary(
-      Connection connection, String sql, String prefix, StringBuilder fp) throws SQLException {
-    try (PreparedStatement stmt = connection.prepareStatement(sql);
-        ResultSet rows = stmt.executeQuery()) {
-      fp.append(prefix);
-      if (rows.next()) {
-        fp.append(rows.getLong(1)).append(',').append(rows.getLong(2)).append(',').append(rows.getLong(3));
-      }
-      fp.append(';');
-    }
-  }
-
   static boolean hasColumn(Connection connection, String tableName, String columnName)
       throws SQLException {
     String sql =
@@ -648,7 +383,7 @@ public final class P12ContentCatalogDao {
     }
   }
 
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+  static boolean tableExists(Connection connection, String tableName) throws SQLException {
     String sql = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setString(1, tableName);

@@ -14,6 +14,7 @@ PAIR = {
     "feat/p18-aether-immersion-server": "feat/p18-aether-immersion-client",
     "feat/p21-wincloud-server": "feat/p21-wincloud-client",
     "feat/p22-wincloud-server": "feat/p22-wincloud-client",
+    "feat/p23-astra-ultimate-perf": "feat/p23-astra-ultimate-client",
 }
 CLIENT_ORIGINS = {
     "https://github.com/Glace678/kritika123",

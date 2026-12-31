@@ -19,6 +19,7 @@ public final class QuestSelectableRewardRegression {
     Path dir = Files.createTempDirectory("quest-selectable-reward-");
     Path file = dir.resolve("fixture.db");
     try (var db = new Database(file.toString())) {
+      verifyIndependentCatalogRewards(db);
       seedDatabase(db);
       verifyHelperRules(db);
       var runtime = new QuestRuntimeDao(db);
@@ -33,6 +34,29 @@ public final class QuestSelectableRewardRegression {
       Files.deleteIfExists(dir.resolve("fixture.db-shm"));
       Files.deleteIfExists(dir);
     }
+  }
+
+  static void verifyIndependentCatalogRewards(Database db) throws Exception {
+    var catalog = new P12ContentCatalogDao(db);
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE Quest(Id TEXT PRIMARY KEY, Level INTEGER)");
+      sql.execute("INSERT INTO Quest VALUES('catalog-quest',7)");
+      checkCatalogReward(catalog, 0L, "");
+      sql.execute("ALTER TABLE Quest ADD COLUMN CompleteReward_Gold INTEGER DEFAULT 125");
+      checkCatalogReward(catalog, 125L, "");
+      sql.execute("ALTER TABLE Quest ADD COLUMN CompleteReward_Title TEXT DEFAULT 'Scholar'");
+      checkCatalogReward(catalog, 125L, "Scholar");
+      sql.execute("ALTER TABLE Quest DROP COLUMN CompleteReward_Gold");
+      checkCatalogReward(catalog, 0L, "Scholar");
+      check(catalog.findQuestReward("missing-quest").isEmpty(), "absent quest remains absent");
+      sql.execute("DROP TABLE Quest");
+    }
+  }
+
+  private static void checkCatalogReward(P12ContentCatalogDao catalog, long gold, String title) {
+    var expected = new P12ContentCatalogDao.QuestRewardRecord("catalog-quest", 7, gold, title);
+    check(expected.equals(catalog.findQuestReward("catalog-quest").orElseThrow()),
+        "independent quest rewards: gold=" + gold + ", title=" + title);
   }
 
   private static void seedDatabase(Database db) throws Exception {
