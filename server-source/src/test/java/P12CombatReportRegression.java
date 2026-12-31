@@ -169,6 +169,12 @@ public final class P12CombatReportRegression {
   static byte[] nativeUseSkillBody(int opcode, int skillHash) {
     byte[] body = new byte[18 + 3];
     put32(body, 0, skillHash);
+    int paramTag = org.jfzr.protocol.OpcodeHash.hash16("Param");
+    int mapTag = org.jfzr.protocol.OpcodeHash.hash16("associative_array");
+    body[4] = (byte) (paramTag & 0xFF);
+    body[5] = (byte) ((paramTag >>> 8) & 0xFF);
+    body[6] = (byte) (mapTag & 0xFF);
+    body[7] = (byte) ((mapTag >>> 8) & 0xFF);
     int total = org.jfzr.protocol.FrameCodec.HEADER_LEN + body.length;
     int stream = org.jfzr.protocol.FrameCodec.HASH_NETSTREAM;
     int crc = 0;
@@ -1597,43 +1603,153 @@ public final class P12CombatReportRegression {
   private static void verifyCombatActionRouterPreCastGate() throws Exception {
     Path dir = Files.createTempDirectory("p12-inv4-cast-gate-");
     Path dbPath = dir.resolve("cast.sqlite");
+    Path resRoot = dir.resolve("res");
+    Path skillDir = Files.createDirectories(resRoot.resolve("Common/Database/Skill"));
+    Files.writeString(
+        skillDir.resolveSibling("SkillList.xml"),
+        "<allm><SkillList type='array'><item type='resource' value='/Database/Skill/Use.xml'/>"
+            + "</SkillList></allm>");
+    Files.writeString(
+        skillDir.resolve("Use.xml"),
+        "<allm><Skills><item><Id value='PostFairPlayRatioSkill'/><SkillType value='ACTIVE'/>"
+            + "<SkillDetailInfo><AttackNum value='1'/><MaxLevel value='3'/>"
+            + "<AttackPowerRate value='100'/><AttackPowerRatePerLevel value='10'/>"
+            + "<ConsumeMp value='0.06'/><Cooldown value='10.0'/></SkillDetailInfo></item>"
+            + "</Skills></allm>");
+    Path projDir = Files.createDirectories(resRoot.resolve("Common/Database/Projectile"));
+    Files.writeString(
+        projDir.resolveSibling("ProjectileList.xml"),
+        "<allm><ProjectileList type='array'><item type='resource' value='/Database/Projectile/Use.xml'/>"
+            + "</ProjectileList></allm>");
+    Files.writeString(
+        projDir.resolve("Use.xml"),
+        "<allm><item type='Example::Projectile'><Id value='PostFairPlayRatioHit'/>"
+            + "<SkillIds value='PostFairPlayRatioSkill'/><AttackPowerRate value='100'/></item></allm>");
+    Path formulaDir = Files.createDirectories(resRoot.resolve("Common/Script/Formula"));
+    Files.copy(
+        Path.of("resource-minimal/Common/Script/Formula/ScoreFomula.lua"),
+        formulaDir.resolve("ScoreFomula.lua"));
+
     String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
-    Session session = new Session("p12-inv4-cast-gate", null, Stage.GAME);
+    String prevConfig = System.getProperty("jfzr.config");
+    io.netty.channel.embedded.EmbeddedChannel channel = new io.netty.channel.embedded.EmbeddedChannel();
+    Session session = new Session("p12-inv4-cast-gate", channel, Stage.GAME);
+    session.accountId(1L);
     session.characterId(305);
     session.account("inv4_cast_tester");
     session.playerSerial(704);
+    session.currentStage("Ep01Stage01");
     session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
     session.combatPlayerHp(500.0);
-    session.combatPlayerMp(300.0);
-    try (Database db = new Database(dbPath.toString())) {
-      int skillHash = 0x6001;
-      Signal prime = FairPlayReportBridge.checkSkillCast(db, session, skillHash, 60_000L, 20L);
-      check(prime.allowedEvent(), "primed skill cast allowed");
+    session.combatPlayerMp(10.0);
+    try {
+      Path cfgFile = dir.resolve("test-config.properties");
+      Files.writeString(
+          cfgFile,
+          "db.path=" + dbPath.toString().replace("\\", "/") + "\n"
+              + "resource.root=" + resRoot.toString().replace("\\", "/") + "\n");
+      System.setProperty("jfzr.config", cfgFile.toString());
+      org.jfzr.config.ServerConfig testConfig = org.jfzr.config.ServerConfig.load();
+      Database db = new Database(dbPath.toString(), testConfig.soloBalance());
+      db.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(db, resRoot.toString());
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, Id TEXT,"
+            + " _parent_table TEXT, _parent_row_id TEXT, _ordinal INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS ClassInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseStatusId TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT, value REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement("
+            + "level INTEGER, required_rating REAL)");
+        st.execute("INSERT OR IGNORE INTO StageInfo(row_id, Id) VALUES(1, 'S1')");
+        st.execute("INSERT OR IGNORE INTO Sector(row_id, Id, _parent_table, _parent_row_id, _ordinal)"
+            + " VALUES(1, 'Sec1', 'StageInfo', '1', 0)");
+        st.execute("INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, BaseStatusId)"
+            + " VALUES(1, 'F_WARRIOR', '1', 'WARRIOR')");
+        st.execute("INSERT INTO stage_combat_power_setting(key, value) VALUES"
+            + "('attack_factor', 1.0), ('critical_BaseProbability', 0.05),"
+            + "('critical_DeltaPerValueDiff', 0.05), ('critical_Max', 1.0), ('critical_Min', 0.0),"
+            + "('percent', 100.0), ('primary_linear', 1.0), ('primary_step', 10.0), ('primary_step_bonus', 1.0)");
+        st.execute("INSERT INTO stage_combat_power_critical_requirement(level, required_rating) VALUES(20, 100.0)");
+        st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+        st.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+        st.execute("INSERT OR IGNORE INTO account(id, login, password_hash) VALUES (1, 'inv4_cast_tester', 'x')");
+        st.execute("INSERT OR IGNORE INTO game_character(id, account_id, slot_index, name, class_id, level, gold)"
+            + " VALUES (305, 1, 0, 'tester', 1, 20, 0)");
+        st.execute("INSERT INTO character_skill(character_id, skill_id, level)"
+            + " VALUES (305, 'PostFairPlayRatioSkill', 1)");
+      }
+      var ctxCtor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, Database.class);
+      ctxCtor.setAccessible(true);
+      try (org.jfzr.game.GameContext ctx = ctxCtor.newInstance(testConfig, db)) {
+        GameHandler handler = new GameHandler(ctx);
+        org.jfzr.protocol.StageCombatState combat = session.stageRoom().combat();
+        java.lang.reflect.Field combatDbField =
+            org.jfzr.protocol.StageCombatState.class.getDeclaredField("combatDb");
+        combatDbField.setAccessible(true);
+        combatDbField.set(combat, db);
+        java.lang.reflect.Field combatResourcesField =
+            org.jfzr.protocol.StageCombatState.class.getDeclaredField("combatResources");
+        combatResourcesField.setAccessible(true);
+        combatResourcesField.set(combat, resRoot);
 
-      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
-      Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
-      buildRoutes.setAccessible(true);
-      UnifiedOpcodeDispatcher<GameHandler> routes =
-          (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
-      var castTarget = routes.resolve(43422, false, false);
-      check(castTarget != null && "combat.cast".equals(castTarget.name()), "OP_USE_SKILL routes to combat.cast");
+        int skillHash = org.jfzr.protocol.ItemHash.of("PostFairPlayRatioSkill");
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+        Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
+        buildRoutes.setAccessible(true);
+        UnifiedOpcodeDispatcher<GameHandler> routes =
+            (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
+        var castTarget = routes.resolve(43422, false, false);
+        check(castTarget != null && "combat.cast".equals(castTarget.name()), "OP_USE_SKILL routes to combat.cast");
 
-      Packet castPacket = new Packet(43422, nativeUseSkillBody(43422, skillHash));
-      // Passing null GameHandler proves pre-gate returns BEFORE touching useSkill or 8730 mana sync.
-      castTarget.action().run(null, session, castPacket);
-      check(
-          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.COOLDOWN,
-          "enforced combat.cast pre-gate flags COOLDOWN");
-      check(session.combatPlayerMp() == 300.0, "enforced combat.cast pre-gate does not debit MP");
+        Packet castPacket = new Packet(43422, nativeUseSkillBody(43422, skillHash));
+        // 1) 蓝量不足 (10 < 0.06 * 500 = 30) 被 SkillCast 拒绝时，不得写入 FairPlay 冷却窗口
+        castTarget.action().run(handler, session, castPacket);
+        check(session.combatPlayerMp() == 10.0, "蓝量不足被拒施法不得扣蓝");
+        check(
+            FairPlayReportBridge.lastSignal(session) == Signal.OK,
+            "被 SkillCast 拒绝的施法不得触发 FairPlay 告警");
+
+        // 2) 补满蓝量后立即合法施法，应正常扣蓝 30 (500 -> 470) 且 FairPlay 首次放行无误报
+        session.combatPlayerMp(500.0);
+        castTarget.action().run(handler, session, castPacket);
+        check(session.combatPlayerMp() == 470.0, "比例蓝耗 0.06 * 500 应准确扣除 30 MP");
+        check(
+            FairPlayReportBridge.lastSignal(session).allowedEvent(),
+            "前一次被拒施法未污染冷却窗口，本次合法施法应被 FairPlay 放行");
+
+        // 3) 冷却期间重复按键被 SkillCast 拒绝时，不得再次上报 FairPlay 制造冷却误报
+        castTarget.action().run(handler, session, castPacket);
+        check(session.combatPlayerMp() == 470.0, "冷却期内被拒施法不得扣蓝");
+        check(
+            FairPlayReportBridge.lastSignal(session).allowedEvent(),
+            "冷却期内被 SkillCast 拦截的误触不得触发 FairPlay 误报");
+
+        // 4) 验证合法施法已向 FairPlay 写入真实冷却窗口（直接二次上报应命中 COOLDOWN）
+        Signal directReplay = FairPlayReportBridge.checkSkillCast(db, session, skillHash, 10_000L, 30L);
+        check(
+            directReplay.kind() == Signal.Kind.COOLDOWN,
+            "权威施法放行后已记录真实 FairPlay 冷却窗口");
+      }
     } finally {
+      org.jfzr.protocol.NpcClassifier.bindDatabase(null);
+      channel.finishAndReleaseAll();
       FairPlayReportBridge.clear(session);
       if (prevEnforce == null) {
         System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
       } else {
         System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
       }
-      Files.deleteIfExists(dbPath);
-      Files.deleteIfExists(dir);
+      if (prevConfig == null) {
+        System.clearProperty("jfzr.config");
+      } else {
+        System.setProperty("jfzr.config", prevConfig);
+      }
+      try (var walk = Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
     }
   }
 

@@ -86,20 +86,19 @@ public final class CombatActionRouter {
     } catch (IllegalArgumentException malformedFrame) {
       return;
     }
-    int skillHash = StageCombatState.readU32Static(payload, 0);
     GameContext ctx = game == null ? null : game.ctx;
-    long cooldownMs = resolveSkillCooldownMs(ctx, skillHash);
-    long mpCost = resolveSkillMpCost(ctx, skillHash);
-    org.jfzr.fairplay.Signal castSignal =
-        org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
-            ctx == null ? null : ctx.database(), clientSession, skillHash, cooldownMs, mpCost);
-    if (!castSignal.allowedEvent() && org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()) {
+    if (ctx == null || clientSession == null) {
       return;
     }
     double hpBefore = clientSession.combatPlayerHp();
     if (clientSession.stageRoom().combat().useSkill(
         clientSession, payload, ctx.nativeLaunches(), ctx.skillBlessings(),
         change -> ctx.sendPacket(clientSession, change))) {
+      int skillHash = StageCombatState.readU32Static(payload, 0);
+      long cooldownMs = resolveSkillCooldownMs(ctx, skillHash);
+      long mpCost = resolveSkillMpCost(ctx, clientSession, skillHash);
+      org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
+          ctx.database(), clientSession, skillHash, cooldownMs, mpCost);
       double mpAfter = clientSession.combatPlayerMp();
       double hpAfter = clientSession.combatPlayerHp();
       Map<String, Double> resourceSync;
@@ -132,7 +131,7 @@ public final class CombatActionRouter {
     return org.jfzr.combat.SkillCast.cooldownMillis(java.nio.file.Path.of(root), skillHash);
   }
 
-  static long resolveSkillMpCost(GameContext ctx, int skillHash) {
+  static long resolveSkillMpCost(GameContext ctx, Session clientSession, int skillHash) {
     if (ctx == null || ctx.config() == null) {
       return 0L;
     }
@@ -140,7 +139,10 @@ public final class CombatActionRouter {
     if (root == null || root.isBlank()) {
       return 0L;
     }
-    return org.jfzr.combat.SkillCast.mpCost(java.nio.file.Path.of(root), skillHash);
+    double maxMp = clientSession == null
+        ? 0d
+        : clientSession.actorStatusValues().getOrDefault("MaxMp", 0d);
+    return org.jfzr.combat.SkillCast.mpCost(java.nio.file.Path.of(root), skillHash, maxMp);
   }
 
   static void onStageReward(GameHandler game, Session clientSession, Packet packet) {
