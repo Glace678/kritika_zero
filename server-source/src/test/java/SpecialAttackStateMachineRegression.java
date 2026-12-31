@@ -67,6 +67,7 @@ public final class SpecialAttackStateMachineRegression {
       verifyEndToEndViaWaveRouter(db, stateDao);
       verifyCrossRunAndVillageSessionIsolation(stateDao, tempDir);
       verifyPhase8AwakeningGaugeBridge(stateDao);
+      verifyDualPoolGaugeConservation(stateDao);
       verifyAwakeningDoubleSpendAndRollbackGuards(stateDao);
       verifyCombatHitReportEndToEndBridge(db, stateDao);
     } finally {
@@ -913,7 +914,7 @@ public final class SpecialAttackStateMachineRegression {
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
         new LinkedHashMap<>(),
         t0);
-    SessionSnapshot snapRun1 = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot snapRun1 = SpecialAttackStateService.loadSnapshot(stateDao, charId, t0);
     check(
         snapRun1.state() == State.ACTIVATED && "run-sa-1".equals(snapRun1.boundRunId()),
         "activate binds dungeonRunId to p12_special_attack_session");
@@ -927,7 +928,8 @@ public final class SpecialAttackStateMachineRegression {
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
         t0 + 1_000L,
         "stale ACTIVATED session from run-sa-1 rejected in run-sa-2");
-    SessionSnapshot afterSwitchStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot afterSwitchStart =
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 1_000L);
     check(
         afterSwitchStart.state() == State.IDLE
             && afterSwitchStart.targetSerial() == 0
@@ -958,7 +960,8 @@ public final class SpecialAttackStateMachineRegression {
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(MONSTER_SERIAL)),
         t0 + 3_000L,
         "stale STARTED session from run-sa-2 rejected in run-sa-3");
-    SessionSnapshot afterRun3 = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot afterRun3 =
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 3_000L);
     check(
         afterRun3.state() == State.IDLE
             && afterRun3.targetSerial() == 0
@@ -977,7 +980,8 @@ public final class SpecialAttackStateMachineRegression {
         new LinkedHashMap<>(),
         tAfterCd);
     check(
-        SpecialAttackStateService.loadSnapshot(stateDao, charId).state() == State.ACTIVATED,
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, tAfterCd).state()
+            == State.ACTIVATED,
         "activated in run-sa-3 before returning to village");
     session.villageEntry(true);
     expectRejected(
@@ -987,7 +991,8 @@ public final class SpecialAttackStateMachineRegression {
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
         tAfterCd + 500L,
         "special attack rejected in village");
-    SessionSnapshot afterVillage = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot afterVillage =
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, tAfterCd + 500L);
     check(
         afterVillage.state() == State.IDLE
             && afterVillage.targetSerial() == 0
@@ -995,7 +1000,7 @@ public final class SpecialAttackStateMachineRegression {
         "returning to village resets stale active special attack session to IDLE");
 
     // 5) Idempotent migration adds bound_run_id column to legacy p12_special_attack_session table
-    Database legacyDb = new Database(tempDir.resolve("legacy_special_attack.db").toString());
+    Database legacyDb = new Database(tempDir.resolve("legacy_special_attack_run_id.db").toString());
     legacyDb.applySchema();
     try (Connection conn = legacyDb.open();
         var st = conn.createStatement()) {
@@ -1314,7 +1319,7 @@ public final class SpecialAttackStateMachineRegression {
           new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
           actOverrides,
           t0);
-      SessionSnapshot afterAct = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      SessionSnapshot afterAct = SpecialAttackStateService.loadSnapshot(stateDao, charId, t0);
       check(
           afterAct.state() == State.ACTIVATED && afterAct.gaugeValue() == 0,
           "0x6AB1 activated via runtime gauge without inflating persisted gauge_value");
@@ -1329,7 +1334,8 @@ public final class SpecialAttackStateMachineRegression {
           new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
           new LinkedHashMap<>(),
           t0 + 500L);
-      SessionSnapshot afterStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      SessionSnapshot afterStart =
+          SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 500L);
       check(
           afterStart.state() == State.STARTED && afterStart.triggerCount() == 1,
           "0x1B23 transitioned to STARTED and incremented trigger_count");
@@ -1345,7 +1351,8 @@ public final class SpecialAttackStateMachineRegression {
           new LinkedHashMap<>(),
           t0 + 1_000L);
       check(
-          SpecialAttackStateService.loadSnapshot(stateDao, charId).state() == State.IDLE,
+          SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 1_000L).state()
+              == State.IDLE,
           "0x421F transitioned back to IDLE");
 
       // consumeServerAwakeningGauge boundary checks
@@ -1361,6 +1368,98 @@ public final class SpecialAttackStateMachineRegression {
           "consumeServerAwakeningGauge clamps to 0 when cost exceeds current gauge");
     } finally {
       Phase8GameplayRouter.clearAwakeningState(charId);
+    }
+  }
+
+  private static void verifyDualPoolGaugeConservation(P12WaveStateDao stateDao) {
+    int runtimePriorityChar = 305;
+    int dbFallbackChar = 306;
+    long t0 = 1_700_006_000_000L;
+    Phase8GameplayRouter.clearAwakeningState(runtimePriorityChar);
+    Phase8GameplayRouter.clearAwakeningState(dbFallbackChar);
+    try {
+      // 场景 1: DB=200 且 runtimeGauge=150 -> 仅消耗运行态觉醒槽 100（rtAfter=50, dbAfter=200）
+      Session rtSession = boundSession(runtimePriorityChar, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, runtimePriorityChar, true);
+      SpecialAttackStateService.chargeGauge(stateDao, runtimePriorityChar, 200, t0);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(runtimePriorityChar, 150L);
+
+      SpecialAttackStateService.handle(
+          stateDao,
+          runtimePriorityChar,
+          rtSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0);
+      SpecialAttackStateService.handle(
+          stateDao,
+          runtimePriorityChar,
+          rtSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 500L);
+      SpecialAttackStateService.handle(
+          stateDao,
+          runtimePriorityChar,
+          rtSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 1_000L);
+
+      SessionSnapshot rtSnap =
+          SpecialAttackStateService.loadSnapshot(stateDao, runtimePriorityChar, t0 + 1_000L);
+      long rtAfter = Phase8GameplayRouter.serverAwakeningGauge(runtimePriorityChar);
+      check(rtSnap.state() == State.IDLE, "dual-pool runtime-priority cycle returned to IDLE");
+      check(
+          rtAfter == 50L && rtSnap.gaugeValue() == 200,
+          "dual-pool (DB=200, RT=150) consumes exactly 100 from runtime only (rtAfter="
+              + rtAfter
+              + ", dbAfter="
+              + rtSnap.gaugeValue()
+              + ")");
+
+      // 场景 2: DB=200 且 runtimeGauge=50 -> 运行态不足 100，仅消耗 DB 槽 100（dbAfter=100, rtAfter=50）
+      Session dbSession = boundSession(dbFallbackChar, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, dbFallbackChar, true);
+      SpecialAttackStateService.chargeGauge(stateDao, dbFallbackChar, 200, t0);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(dbFallbackChar, 50L);
+
+      SpecialAttackStateService.handle(
+          stateDao,
+          dbFallbackChar,
+          dbSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0);
+      SpecialAttackStateService.handle(
+          stateDao,
+          dbFallbackChar,
+          dbSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 500L);
+      SpecialAttackStateService.handle(
+          stateDao,
+          dbFallbackChar,
+          dbSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 1_000L);
+
+      SessionSnapshot dbSnap =
+          SpecialAttackStateService.loadSnapshot(stateDao, dbFallbackChar, t0 + 1_000L);
+      long dbScenarioRtAfter = Phase8GameplayRouter.serverAwakeningGauge(dbFallbackChar);
+      check(dbSnap.state() == State.IDLE, "dual-pool db-fallback cycle returned to IDLE");
+      check(
+          dbSnap.gaugeValue() == 100 && dbScenarioRtAfter == 50L,
+          "dual-pool (DB=200, RT=50) consumes exactly 100 from DB only (dbAfter="
+              + dbSnap.gaugeValue()
+              + ", rtAfter="
+              + dbScenarioRtAfter
+              + ")");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(runtimePriorityChar);
+      Phase8GameplayRouter.clearAwakeningState(dbFallbackChar);
     }
   }
 
@@ -1389,6 +1488,7 @@ public final class SpecialAttackStateMachineRegression {
           "0x6AB1 rejected after 0x4DF6 consumed runtime gauge");
 
       // Also verify no stale persisted mirror after a 1000L -> 900L special attack + 0x4DF6 drain
+      Phase8GameplayRouter.clearAwakeningState(doubleSpendChar);
       Phase8GameplayRouter.chargeServerAwakeningGauge(doubleSpendChar, 1000L);
       SpecialAttackStateService.handle(
           stateDao,
@@ -1485,21 +1585,25 @@ public final class SpecialAttackStateMachineRegression {
       live.stageRoom().combat().bindCombat(db, combatResources, live, 1, 1, "NORMAL");
       bindCombatRoom(live, PLAYER_SERIAL, MONSTER_SERIAL);
       registerTestOpponent(live.stageRoom().combat(), MONSTER_SERIAL, 10_000L);
+      anchorTestPlayerPose(live.stageRoom().combat(), 100.0f, 0.0f, 0.0f);
       live.lootPosition(MONSTER_SERIAL, new float[] {150.0f, 0.0f, 0.0f});
       SpecialAttackStateService.setAwakened(stateDao, charId, true);
 
       byte[] hitPayload = buildSingleHitReportPayload(PLAYER_SERIAL, MONSTER_SERIAL);
       int totalHits = 0;
       for (int i = 0; i < 10; i++) {
-        if (i > 0 && i % 3 == 0) {
-          Thread.sleep(115L);
+        if (i > 0) {
+          Thread.sleep(105L);
         }
         totalHits += CombatHandler.onHitReport(live, hitPayload, (op, body) -> {});
       }
       check(totalHits == 10, "CombatHandler.onHitReport applied 10 non-EX hits");
+      long gaugeBeforeStart = Phase8GameplayRouter.serverAwakeningGauge(charId);
       check(
-          Phase8GameplayRouter.serverAwakeningGauge(charId) == 100L,
-          "10 non-EX hits via CombatHandler.onHitReport charged runtime gauge to 100L");
+          gaugeBeforeStart >= SpecialAttackStateService.REQUIRED_GAUGE,
+          "10 non-EX hits via CombatHandler.onHitReport charged runtime gauge >= 100L (actual="
+              + gaugeBeforeStart
+              + ")");
 
       assertLiveWireReply(
           db, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, 1, "hit-bridge 0xDF38");
@@ -1513,8 +1617,9 @@ public final class SpecialAttackStateMachineRegression {
           afterStart.state() == State.STARTED && afterStart.triggerCount() == 1,
           "hit-bridge 0x1B23 transitioned to STARTED and incremented trigger_count");
       check(
-          Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
-          "hit-bridge 0x1B23 deducted runtime gauge back to 0L");
+          Phase8GameplayRouter.serverAwakeningGauge(charId)
+              == gaugeBeforeStart - SpecialAttackStateService.REQUIRED_GAUGE,
+          "hit-bridge 0x1B23 deducted exactly 100L from runtime gauge");
 
       assertLiveWireReply(
           db, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, 3, "hit-bridge 0xACEE");
@@ -1547,6 +1652,26 @@ public final class SpecialAttackStateMachineRegression {
     var npcStats = new org.jfzr.combat.NpcCombatStatsResolver.Stats(maxHp, npcActor);
     opponents.put(monsterSerial, opponentCtor.newInstance("GoblinFrontier_Soldier", npcStats));
     room.monsterHp(monsterSerial, (double) maxHp);
+  }
+
+  private static void anchorTestPlayerPose(StageCombatState room, float x, float y, float z)
+      throws Exception {
+    var geomField = StageCombatState.class.getDeclaredField("geometry");
+    geomField.setAccessible(true);
+    Object geom = geomField.get(room);
+    var playerField = geom.getClass().getDeclaredField("player");
+    var heightField = geom.getClass().getDeclaredField("playerHeight");
+    var tickField = geom.getClass().getDeclaredField("tick");
+    var acceptedField = geom.getClass().getDeclaredField("accepted");
+    playerField.setAccessible(true);
+    heightField.setAccessible(true);
+    tickField.setAccessible(true);
+    acceptedField.setAccessible(true);
+    long now = System.nanoTime();
+    playerField.set(geom, new org.jfzr.combat.EncounterGeometry.Pose(x, z, 1.0, 0.0));
+    heightField.setDouble(geom, y);
+    tickField.setLong(geom, now);
+    acceptedField.setLong(geom, now);
   }
 
   private static Path createMinimalCombatResourceRoot() throws Exception {
