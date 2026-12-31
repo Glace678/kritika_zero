@@ -217,43 +217,7 @@ public final class InventoryActionDao {
    */
   public static void deleteItemAuxRowsInTx(Connection connection, long characterId, long rowId)
       throws SQLException {
-    deleteAuxRowByKey(
-        connection,
-        "equipment_instance_status",
-        "DELETE FROM equipment_instance_status WHERE instance_id = ?",
-        rowId);
-    deleteBlessingRow(connection, characterId, rowId);
-    deleteAuxRowByKey(
-        connection,
-        "economy_enhance_pity",
-        "DELETE FROM economy_enhance_pity WHERE instance_id = ?",
-        rowId);
-    deleteAuxRowByKey(
-        connection, "p3_dye", "DELETE FROM p3_dye WHERE instance = ?", rowId);
-  }
-
-  private static void deleteAuxRowByKey(
-      Connection connection, String table, String sql, long rowId) throws SQLException {
-    if (!TradeModels.tableExists(connection, table)) {
-      return;
-    }
-    try (var clean = connection.prepareStatement(sql)) {
-      clean.setLong(1, rowId);
-      clean.executeUpdate();
-    }
-  }
-
-  private static void deleteBlessingRow(Connection connection, long characterId, long rowId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "solo_enhance_blessing")) {
-      return;
-    }
-    String sql = "DELETE FROM solo_enhance_blessing WHERE instance_id = ? AND character_id = ?";
-    try (var clean = connection.prepareStatement(sql)) {
-      clean.setLong(1, rowId);
-      clean.setLong(2, characterId);
-      clean.executeUpdate();
-    }
+    cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
   }
 
   private record DiscardableSlot(FeatureDb.InvRow row, String discardable, String inventoryTab) {
@@ -406,7 +370,7 @@ public final class InventoryActionDao {
   }
 
   private static void cleanupInventoryAuxTablesInTx(
-      Connection connection, int characterId, long rowId) throws SQLException {
+      Connection connection, long characterId, long rowId) throws SQLException {
     for (String[] spec : AUX_BY_ID) {
       if (TradeModels.tableExists(connection, spec[0])) {
         execUpdate(connection, spec[1], rowId);
@@ -417,6 +381,23 @@ public final class InventoryActionDao {
         execUpdate(connection, spec[1], characterId, rowId);
       }
     }
+    deleteEquipmentGivenNameInTx(connection, characterId, rowId);
+  }
+
+  private static void deleteEquipmentGivenNameInTx(
+      Connection connection, long characterId, long rowId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_equipment_given_name")
+        || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
+      return;
+    }
+    String sql =
+        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi")
+            ? "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND item_serial IN ("
+                + "SELECT item_serial FROM character_inventory "
+                + "WHERE id = ? AND character_id = ? AND COALESCE(item_serial_hi, 0) = 0)"
+            : "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND item_serial IN ("
+                + "SELECT item_serial FROM character_inventory WHERE id = ? AND character_id = ?)";
+    execUpdate(connection, sql, characterId, rowId, characterId);
   }
 
   public static CashOptionTarget applyCashOptionStatusInTx(

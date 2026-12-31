@@ -200,6 +200,9 @@ public final class P12InventoryTransformService {
     if (stock.applied()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, stock.syncedSlots());
+      if (visibleNpc != null && !visibleNpc.isBlank()) {
+        overrides.put(P12StockSaveBridge.STOCK_REBUY_VENDOR_SYNC_KEY, visibleNpc);
+      }
     } else if (stock.outcome() == P12StockSaveBridge.Outcome.NOT_APPLICABLE) {
       stateDao.incrementProgressionLevel(characterId, "shop_batch_sells", "SOLD", 1);
     }

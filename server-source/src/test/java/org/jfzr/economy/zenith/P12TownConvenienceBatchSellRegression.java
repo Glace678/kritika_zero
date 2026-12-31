@@ -23,6 +23,8 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.BuyBackService;
+import org.jfzr.economy.RebuyWire;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12InventoryTransformService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12TownConvenienceService;
@@ -56,12 +58,13 @@ public final class P12TownConvenienceBatchSellRegression {
   private static int verifyCase1RealDeductionBuyBackAndReloginRestore() throws Exception {
     try (var fx = new LedgerFixture()) {
       prepareFullBuyBackSchema(fx);
+      fx.check(fx.db.solo().enabled(), "solo mode enabled for rebuy preview & 0x1561");
       fx.exec("UPDATE ItemInfo SET SellPrice=1200, CanSellTotheShop='true' WHERE row_id=3");
       long bladeId = fx.insert(1, 0, 0, 8101L, 3, 1);
-      fx.exec("INSERT INTO p3_dye(instance,channel,color) VALUES (?,0,1122867),(?,1,4478310)", bladeId, bladeId);
-      fx.exec("INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES (?,'OPTION','ATK',55.0,'ROLL')", bladeId);
-      fx.exec("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES (?,1,3)", bladeId);
-      fx.exec("INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES (?,8101,7,4)", bladeId);
+      fx.insert(1, 0, 2, 8199L, 3, 1); // sibling blade to verify given_name isolation
+      seedAllElevenAuxTables(fx, 1, bladeId, 8101L);
+      fx.exec(
+          "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) VALUES (1,8199,'SiblingBlade',1000)");
       fx.insert(1, 1, 1, 8102L, 2, 5);
 
       byte[] batchBody = buildBatchSell(ItemHash.of(VENDOR), new int[][] {{0, 0, 1}, {1, 1, 2}});
@@ -76,15 +79,17 @@ public final class P12TownConvenienceBatchSellRegression {
         List<Packet> frames = drainPackets(ch);
         fx.check(frames.stream().anyMatch(p -> p.opcode() == 9317), "gold sync 9317 emitted");
         fx.check(frames.stream().filter(p -> p.opcode() == 60812).count() == 2, "two 60812 slot updates emitted");
+        fx.check(frames.stream().filter(p -> p.opcode() == 0x1561).count() == 1, "one 0x1561 rebuy list push emitted");
         fx.wallet(1, 1_001_700L, 10_000L);
         fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE id=?", bladeId) == 0, "blade row deleted");
         fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=1") == 3, "potion stack reduced to 3");
-        fx.check(fx.value("SELECT count(*) FROM p3_dye WHERE instance=?", bladeId) == 0, "p3_dye cleaned");
-        fx.check(fx.value("SELECT count(*) FROM equipment_instance_status WHERE instance_id=?", bladeId) == 0, "status cleaned");
-        fx.check(fx.value("SELECT count(*) FROM solo_enhance_blessing WHERE instance_id=?", bladeId) == 0, "blessing cleaned");
-        fx.check(fx.value("SELECT count(*) FROM economy_enhance_pity WHERE instance_id=?", bladeId) == 0, "pity cleaned");
+        assertAllElevenAuxTablesCount(fx, 1, bladeId, 8101L, 0L, "cleaned");
+        fx.check(
+            fx.value("SELECT count(*) FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=8199") == 1,
+            "sibling equipment given_name preserved");
         fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xFA1F") == 6, "exact 6 JOURNAL rows for 2-slot sale");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_sale WHERE owner=1 AND vendor=?", VENDOR) == 2, "2 buyback rows saved");
+        fx.check(fx.value("SELECT count(*) FROM track2_merchant_preview") == 2, "2 buyback preview rows saved");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_dye") == 2, "2 buyback dye rows saved");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_pity") == 1, "1 buyback pity row saved");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_status") == 1, "1 buyback status row saved");
@@ -99,9 +104,19 @@ public final class P12TownConvenienceBatchSellRegression {
       try (var reopenedDb =
           new Database(
               fx.directory.resolve("fixture.db").toString(), SoloBalance.from(new Properties()));
+          var reloginCtx = openGameContext(fx.directory, reopenedDb);
           Connection conn = reopenedDb.open()) {
         Session relogin = makeOnlineSession("case1-relogin", reloginCh, 1);
         fx.check(relogin.characterId() == 1, "relogin session bound to character 1");
+        drainPackets(reloginCh);
+        RebuyWire.publish(reloginCtx, relogin, VENDOR);
+        List<Packet> reloginFrames = drainPackets(reloginCh);
+        fx.check(
+            reloginFrames.stream().filter(p -> p.opcode() == 0x1561).count() == 1,
+            "relogin RebuyWire.publish emits 0x1561");
+        fx.check(
+            UnifiedGameLedgerRepository.scalar(conn, "SELECT count(*) FROM track2_merchant_preview") == 2,
+            "relogin track2_merchant_preview has 2 rows");
         var buyBack = new BuyBackService(reopenedDb);
         List<BuyBackService.Offer> offers = buyBack.list(1L, VENDOR);
         fx.check(offers.size() == 2, "relogin buyback list has 2 offers");
@@ -170,16 +185,20 @@ public final class P12TownConvenienceBatchSellRegression {
   private static int verifyCase3InvalidInputsAndInsufficientStackAtomicRollback() throws Exception {
     try (var fx = new LedgerFixture()) {
       prepareFullBuyBackSchema(fx);
+      fx.exec("UPDATE ItemInfo SET SellPrice=1200, CanSellTotheShop='true' WHERE row_id=3");
       fx.exec("UPDATE ItemInfo SET SellPrice=0, CanSellTotheShop='false' WHERE row_id=4");
       fx.insert(1, 1, 0, 8301L, 2, 5); // valid slot 1: Potion x5 (250 each)
       fx.insert(1, 1, 1, 8302L, 2, 2); // slot 2 for insufficient stack
       long equippedId = fx.insert(1, 0, 0, 8303L, 3, 1);
       fx.exec("UPDATE character_inventory SET equipped=1 WHERE id=?", equippedId);
+      long rollbackBladeId = fx.insert(1, 0, 1, 8306L, 3, 1); // full-stack blade to verify aux rollback
+      seedAllElevenAuxTables(fx, 1, rollbackBladeId, 8306L);
       fx.insert(1, 1, 2, 8304L, 4, 1); // unsellable item
       fx.insert(1, 1, 3, 8305L, 1, 1); // no SellPrice in ItemInfo or p12_content_item_price
 
       int vendorHash = ItemHash.of(VENDOR);
       List<int[][]> invalidBatches = List.of(
+          new int[][] {{0, 1, 1}, {1, 1, 9}}, // full-stack blade + insufficient stack -> rollback aux & preview
           new int[][] {{1, 0, 1}, {1, 1, 9}}, // insufficient stack
           new int[][] {{1, 0, 1}, {1, 0, 1}}, // duplicate slot
           new int[][] {{1, 0, 1}, {0, 0, 1}}, // equipped item
@@ -190,13 +209,20 @@ public final class P12TownConvenienceBatchSellRegression {
       try (var ctx = openGameContext(fx.directory, fx.db)) {
         Session online = makeOnlineSession("case3", ch, 1);
         for (int[][] batch : invalidBatches) {
-          assertRejectedNoMutation(fx, ctx, ch, online, buildBatchSell(vendorHash, batch), 1_000_000L);
+          assertRejectedNoMutation(
+              fx, ctx, ch, online, buildBatchSell(vendorHash, batch), 1_000_000L, rollbackBladeId);
         }
         // Gold overflow case: gold = Integer.MAX_VALUE - 100, selling 1x Potion (250) overflows int32 cap.
         long nearMax = Integer.MAX_VALUE - 100L;
         fx.exec("UPDATE game_character SET gold=? WHERE id=1", nearMax);
         assertRejectedNoMutation(
-            fx, ctx, ch, online, buildBatchSell(vendorHash, new int[][] {{1, 0, 1}}), nearMax);
+            fx,
+            ctx,
+            ch,
+            online,
+            buildBatchSell(vendorHash, new int[][] {{1, 0, 1}}),
+            nearMax,
+            rollbackBladeId);
         P12WaveRouter.shutdownBatchEngine(fx.db);
       } finally {
         P12WaveRouter.shutdownBatchEngine(fx.db);
@@ -249,17 +275,81 @@ public final class P12TownConvenienceBatchSellRegression {
   }
 
   private static void assertRejectedNoMutation(
-      LedgerFixture fx, GameContext ctx, EmbeddedChannel ch, Session online, byte[] body, long expectedGold)
+      LedgerFixture fx,
+      GameContext ctx,
+      EmbeddedChannel ch,
+      Session online,
+      byte[] body,
+      long expectedGold,
+      long rollbackBladeId)
       throws Exception {
     drainPackets(ch);
     P12WaveRouter.tryHandle(
         ctx, online, LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, body));
-    fx.check(drainPackets(ch).isEmpty(), "rejected batch emits no sync packets");
+    List<Packet> rejectedFrames = drainPackets(ch);
+    fx.check(rejectedFrames.isEmpty(), "rejected batch emits no sync packets");
+    fx.check(
+        rejectedFrames.stream().noneMatch(p -> p.opcode() == 0x1561),
+        "rejected batch emits no 0x1561 frame");
     fx.wallet(1, expectedGold, 10_000L);
     fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 5, "slot 1 untouched after rollback");
+    fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE id=?", rollbackBladeId) == 1, "rollback blade untouched");
     fx.check(fx.value("SELECT count(*) FROM track2_merchant_sale") == 0, "0 buyback rows after rollback");
+    boolean previewEmpty =
+        !TradeModels.tableExists(fx.observer, "track2_merchant_preview")
+            || fx.value("SELECT count(*) FROM track2_merchant_preview") == 0;
+    fx.check(previewEmpty, "0 track2_merchant_preview rows after rollback");
+    assertAllElevenAuxTablesCount(fx, 1, rollbackBladeId, 8306L, 1L, "preserved after rollback");
     fx.check(fx.value(JOURNAL) == 0, "0 journal rows after rollback");
     fx.check(fx.value("SELECT count(*) FROM p12_progression_state WHERE state_key='shop_batch_sells'") == 0, "0 progression rows after rollback");
+  }
+
+  private static void seedAllElevenAuxTables(
+      LedgerFixture fx, int characterId, long rowId, long itemSerial) throws Exception {
+    fx.exec("INSERT INTO p3_dye(instance,channel,color) VALUES (?,0,1122867),(?,1,4478310)", rowId, rowId);
+    fx.exec("INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES (?,'OPTION','ATK',55.0,'ROLL')", rowId);
+    fx.exec("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES (?,?,3)", rowId, characterId);
+    fx.exec("INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES (?,?,7,4)", rowId, itemSerial);
+    fx.exec(
+        "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,stat_key,stat_value,applied_at) "
+            + "VALUES (?,?,0,'ENCH_ATK','Scroll_Atk','AttackPower',25.0,1000)",
+        characterId, rowId);
+    fx.exec(
+        "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,primary_socket_shape_id,updated_at) "
+            + "VALUES (?,?,1,'CIRCLE',1000)",
+        characterId, rowId);
+    fx.exec(
+        "INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) VALUES (?,?,2,1000)",
+        characterId, rowId);
+    fx.exec(
+        "INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,attempt_count,updated_at) VALUES (?,?,0,1,1,1000)",
+        characterId, rowId);
+    fx.exec(
+        "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,current_value,updated_at) VALUES (?,?,'ATK',120.0,1000)",
+        characterId, rowId);
+    fx.exec(
+        "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,event_option_id,reforge_count,updated_at) VALUES (?,?,0,'OPT_CRIT',1,1000)",
+        characterId, rowId);
+    fx.exec(
+        "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) VALUES (?,?,'Excalibur',1000)",
+        characterId, itemSerial);
+  }
+
+  private static void assertAllElevenAuxTablesCount(
+      LedgerFixture fx, int characterId, long rowId, long itemSerial, long expected, String label)
+      throws Exception {
+    long expectedDye = expected == 0L ? 0L : 2L;
+    fx.check(fx.value("SELECT count(*) FROM p3_dye WHERE instance=?", rowId) == expectedDye, "p3_dye " + label);
+    fx.check(fx.value("SELECT count(*) FROM equipment_instance_status WHERE instance_id=?", rowId) == expected, "status " + label);
+    fx.check(fx.value("SELECT count(*) FROM solo_enhance_blessing WHERE character_id=? AND instance_id=?", characterId, rowId) == expected, "blessing " + label);
+    fx.check(fx.value("SELECT count(*) FROM economy_enhance_pity WHERE instance_id=?", rowId) == expected, "pity " + label);
+    fx.check(fx.value("SELECT count(*) FROM character_item_enchants WHERE inventory_id=?", rowId) == expected, "enchants " + label);
+    fx.check(fx.value("SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?", characterId, rowId) == expected, "jewel_sockets " + label);
+    fx.check(fx.value("SELECT count(*) FROM p12_item_star_engrave WHERE character_id=? AND item_row_id=?", characterId, rowId) == expected, "star_engrave " + label);
+    fx.check(fx.value("SELECT count(*) FROM p12_item_star_engrave_pieces WHERE character_id=? AND item_row_id=?", characterId, rowId) == expected, "star_engrave_pieces " + label);
+    fx.check(fx.value("SELECT count(*) FROM p12_base_status_state WHERE character_id=? AND instance_id=?", characterId, rowId) == expected, "base_status_state " + label);
+    fx.check(fx.value("SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=? AND instance_id=?", characterId, rowId) == expected, "dice_reforge_state " + label);
+    fx.check(fx.value("SELECT count(*) FROM p12_equipment_given_name WHERE character_id=? AND item_serial=?", characterId, itemSerial) == expected, "given_name " + label);
   }
 
   private static void prepareFullBuyBackSchema(LedgerFixture fx) throws Exception {
@@ -275,6 +365,7 @@ public final class P12TownConvenienceBatchSellRegression {
         "color_head", "color_upper", "color_lower", "color_hand", "color_foot", "color_face", "color_eye")) {
       fx.exec("ALTER TABLE game_character ADD COLUMN " + col + " INTEGER DEFAULT 0");
     }
+    fx.exec("INSERT OR IGNORE INTO account(id, login) VALUES (101, 'LedgerAlice')");
     fx.exec("UPDATE game_character SET level=60, class_id=1 WHERE id=1");
     fx.exec("ALTER TABLE character_inventory ADD COLUMN created_at TEXT DEFAULT '2026-01-01'");
     fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability REAL DEFAULT 100.0");
@@ -282,9 +373,18 @@ public final class P12TownConvenienceBatchSellRegression {
     fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_key TEXT");
     fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value TEXT");
     fx.exec("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
+    fx.exec("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
+    fx.exec("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER PRIMARY KEY, attack_power REAL)");
     fx.exec("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
     fx.exec("CREATE TABLE IF NOT EXISTS p3_dye(instance INTEGER NOT NULL REFERENCES character_inventory(id) ON DELETE CASCADE, channel INTEGER NOT NULL, color INTEGER NOT NULL, PRIMARY KEY(instance,channel))");
     fx.exec("CREATE TABLE IF NOT EXISTS economy_enhance_pity(instance_id INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL, level INTEGER NOT NULL, misses INTEGER NOT NULL)");
+    fx.exec("CREATE TABLE IF NOT EXISTS character_item_enchants(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, inventory_id INTEGER NOT NULL, slot_index INTEGER NOT NULL, enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL, grade TEXT NOT NULL DEFAULT '', stat_key TEXT NOT NULL DEFAULT '', increase_type TEXT NOT NULL DEFAULT 'PLUS', stat_value REAL NOT NULL DEFAULT 0.0, relative_rate REAL NOT NULL DEFAULT 0.0, market_product_id INTEGER NOT NULL DEFAULT 0, applied_at INTEGER NOT NULL, UNIQUE(inventory_id, slot_index))");
+    fx.exec("CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets(character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, socket_count INTEGER NOT NULL DEFAULT 0, primary_socket_shape_id TEXT NOT NULL DEFAULT '', secondary_socket_shape_id TEXT NOT NULL DEFAULT '', primary_jewel_id TEXT NOT NULL DEFAULT '', secondary_jewel_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))");
+    fx.exec("CREATE TABLE IF NOT EXISTS p12_item_star_engrave(character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, star_level INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))");
+    fx.exec("CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces(character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, piece_slot INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 0, attempt_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id, piece_slot))");
+    fx.exec("CREATE TABLE IF NOT EXISTS p12_base_status_state(character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, base_status_id TEXT NOT NULL, current_value REAL NOT NULL DEFAULT 0, increase_steps INTEGER NOT NULL DEFAULT 0, override_count INTEGER NOT NULL DEFAULT 0, block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id))");
+    fx.exec("CREATE TABLE IF NOT EXISTS p12_dice_reforge_state(character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL, reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id, option_slot))");
+    fx.exec("CREATE TABLE IF NOT EXISTS p12_equipment_given_name(character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, given_name TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_serial))");
     fx.exec("CREATE TABLE IF NOT EXISTS FixedNpcInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, Shop_table TEXT, Shop_row_id INTEGER)");
     fx.exec("CREATE TABLE IF NOT EXISTS ShopInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, IsCanonical INTEGER NOT NULL DEFAULT 1)");
     fx.exec("CREATE TABLE IF NOT EXISTS inventory_tab_map(tab_value INTEGER PRIMARY KEY, code TEXT NOT NULL, scope TEXT NOT NULL)");
