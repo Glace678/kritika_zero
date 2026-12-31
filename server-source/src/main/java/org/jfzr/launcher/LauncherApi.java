@@ -79,6 +79,12 @@ public final class LauncherApi implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(LauncherApi.class);
   private static final SecureRandom RANDOM = new SecureRandom();
   private static volatile LauncherApi active;
+
+  static {
+    if (System.getProperty("sun.net.httpserver.drainAmount") == null) {
+      System.setProperty("sun.net.httpserver.drainAmount", "0");
+    }
+  }
   private final HttpServer server;
   private final ExecutorService executor = Executors.newFixedThreadPool(4);
   private final ScheduledExecutorService readWatchdog =
@@ -355,7 +361,6 @@ public final class LauncherApi implements AutoCloseable {
       } catch (ReadTimeoutException timeout) {
         log.debug("Launcher API request body read timed out");
       } catch (HttpError error) {
-        httpExchange.getResponseHeaders().set("Connection", "close");
         safeReply(httpExchange, error.status, error.clientMessage);
       } catch (IllegalArgumentException illegalArgumentException) {
         safeReply(httpExchange, 400, maskBadRequestMessage(illegalArgumentException));
@@ -384,6 +389,10 @@ public final class LauncherApi implements AutoCloseable {
 
     String path = httpExchange.getRequestURI().getPath();
     String method = httpExchange.getRequestMethod();
+    boolean acceptsBody = method.equals("POST") && FORM_POST_PATHS.contains(path);
+    if (!acceptsBody && declaredLength > 0) {
+      throw new HttpError(400, GENERIC_BAD_REQUEST);
+    }
     if (path.equals("/api/status") && method.equals("GET")) {
       replyStatus(httpExchange);
       return;
@@ -414,7 +423,7 @@ public final class LauncherApi implements AutoCloseable {
   }
 
   private void replyStatus(HttpExchange httpExchange) throws Exception {
-    try (Connection connection = this.ctx.database().open()) {
+    try (Connection connection = this.db.open()) {
       reply(
           httpExchange,
           200,
@@ -592,6 +601,7 @@ public final class LauncherApi implements AutoCloseable {
 
   private static void applySecurityHeaders(HttpExchange httpExchange) {
     Headers responseHeaders = httpExchange.getResponseHeaders();
+    responseHeaders.set("Connection", "close");
     responseHeaders.set("X-Content-Type-Options", "nosniff");
     responseHeaders.set("X-Frame-Options", "DENY");
     responseHeaders.set("Referrer-Policy", "no-referrer");

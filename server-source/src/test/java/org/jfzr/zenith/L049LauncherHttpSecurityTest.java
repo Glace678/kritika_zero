@@ -21,9 +21,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
@@ -65,13 +67,16 @@ public final class L049LauncherHttpSecurityTest {
       try (GameContext ctx = ctor.newInstance(ServerConfig.load(), db);
           LauncherApi api = new LauncherApi(ctx)) {
         int port = api.port();
-        testLegitimateRequestsAndSecurityHeaders(port, db);
+        String adminToken = api.adminToken();
+        testLegitimateRequestsAndSecurityHeaders(port, db, adminToken);
         testHostWhitelist(port);
         testChunkedTransferEncodingRejected(port, db);
         testContentLengthAndHeaderLimits(port);
         testContentTypeEnforcement(port);
         testDuplicateFormKeyHppRejected(port, db);
-        testGenericErrorMasking(port);
+        testGenericErrorMasking(port, adminToken);
+        testUnauthSlowlorisPostDoesNotBlockStatus(port);
+        testNonBodyEndpointsRejectDeclaredBodyWithoutBlocking(port);
         testSlowlorisBodyReadTimeoutWatchdog(port);
       }
     } finally {
@@ -84,8 +89,8 @@ public final class L049LauncherHttpSecurityTest {
     System.out.println("L049_LAUNCHER_HTTP_SECURITY_TEST PASS assertions=" + assertions);
   }
 
-  private static void testLegitimateRequestsAndSecurityHeaders(int port, Database db)
-      throws Exception {
+  private static void testLegitimateRequestsAndSecurityHeaders(
+      int port, Database db, String adminToken) throws Exception {
     for (String host :
         List.of("127.0.0.1:" + port, "localhost:" + port, "127.0.0.1", "[::1]:" + port)) {
       HttpResponse status =
@@ -115,6 +120,10 @@ public final class L049LauncherHttpSecurityTest {
                 + "X-JFZR-Control: "
                 + SECRET
                 + "\r\n"
+                + LauncherApi.ADMIN_TOKEN_HEADER
+                + ": "
+                + adminToken
+                + "\r\n"
                 + "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
                 + "Content-Length: "
                 + form.length()
@@ -125,6 +134,57 @@ public final class L049LauncherHttpSecurityTest {
     check(update.body.contains("\"multiplier\":5"), "valid POST /api/experience returns 5");
     assertSecurityHeaders(update, "POST /api/experience");
     check(readMultiplier(db) == 5, "ExperiencePolicy persisted multiplier 5");
+
+    testLegitimateAuthAndTicketHeaders(port);
+  }
+
+  private static void testLegitimateAuthAndTicketHeaders(int port) throws Exception {
+    String creds = "account=sec_player&password=StrongPass123";
+    HttpResponse register = sendFormPost(port, "/api/register", creds);
+    check(register.status == 200, "valid POST /api/register returns 200, got " + register.status);
+    assertSecurityHeaders(register, "POST /api/register");
+
+    HttpResponse login = sendFormPost(port, "/api/login", creds);
+    check(login.status == 200, "valid POST /api/login returns 200, got " + login.status);
+    assertSecurityHeaders(login, "POST /api/login");
+    String session = extractJsonString(login.body, "session");
+    check(!session.isEmpty(), "POST /api/login returns non-empty session");
+
+    HttpResponse ticket = sendFormPost(port, "/api/ticket", "session=" + session);
+    check(ticket.status == 200, "valid POST /api/ticket returns 200, got " + ticket.status);
+    assertSecurityHeaders(ticket, "POST /api/ticket");
+    check(!extractJsonString(ticket.body, "ticket").isEmpty(), "POST /api/ticket returns ticket");
+  }
+
+  private static HttpResponse sendFormPost(int port, String path, String body) throws Exception {
+    return sendRaw(
+        port,
+        "POST "
+            + path
+            + " HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:"
+            + port
+            + "\r\n"
+            + "X-JFZR-Control: "
+            + SECRET
+            + "\r\n"
+            + "Content-Type: application/x-www-form-urlencoded\r\n"
+            + "Content-Length: "
+            + body.length()
+            + "\r\n"
+            + "Connection: close\r\n\r\n"
+            + body);
+  }
+
+  private static String extractJsonString(String json, String key) {
+    String needle = "\"" + key + "\":\"";
+    int start = json.indexOf(needle);
+    if (start < 0) {
+      return "";
+    }
+    int valueStart = start + needle.length();
+    int end = json.indexOf('"', valueStart);
+    return end > valueStart ? json.substring(valueStart, end) : "";
   }
 
   private static void testHostWhitelist(int port) throws Exception {
@@ -367,7 +427,7 @@ public final class L049LauncherHttpSecurityTest {
     check(readMultiplier(db) == 5, "HPP request must not overwrite ExperiencePolicy");
   }
 
-  private static void testGenericErrorMasking(int port) throws Exception {
+  private static void testGenericErrorMasking(int port, String adminToken) throws Exception {
     for (String payload : List.of("multiplier=abc", "multiplier=%ZZ")) {
       HttpResponse response =
           sendRaw(
@@ -378,6 +438,10 @@ public final class L049LauncherHttpSecurityTest {
                   + "\r\n"
                   + "X-JFZR-Control: "
                   + SECRET
+                  + "\r\n"
+                  + LauncherApi.ADMIN_TOKEN_HEADER
+                  + ": "
+                  + adminToken
                   + "\r\n"
                   + "Content-Type: application/x-www-form-urlencoded\r\n"
                   + "Content-Length: "
@@ -396,6 +460,146 @@ public final class L049LauncherHttpSecurityTest {
       check(
           !response.body.contains("Exception"),
           "body must not leak Java exception names: " + response.body);
+    }
+  }
+
+  private static void testUnauthSlowlorisPostDoesNotBlockStatus(int port) throws Exception {
+    String unauthPost =
+        "POST /api/login HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:"
+            + port
+            + "\r\n"
+            + "Content-Type: application/x-www-form-urlencoded\r\n"
+            + "Content-Length: 100\r\n"
+            + "Connection: keep-alive\r\n\r\n";
+    verifyConcurrentTrickleDoesNotBlockStatus(
+        port, unauthPost, 403, "unauth POST /api/login with Content-Length: 100");
+  }
+
+  private static void testNonBodyEndpointsRejectDeclaredBodyWithoutBlocking(int port)
+      throws Exception {
+    String getStatusWithBody =
+        "GET /api/status HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:"
+            + port
+            + "\r\n"
+            + "X-JFZR-Control: "
+            + SECRET
+            + "\r\n"
+            + "Content-Length: 100\r\n"
+            + "Connection: keep-alive\r\n\r\n";
+    verifyConcurrentTrickleDoesNotBlockStatus(
+        port, getStatusWithBody, 400, "GET /api/status with Content-Length: 100");
+
+    String shutdownWithBody =
+        "POST /api/shutdown HTTP/1.1\r\n"
+            + "Host: 127.0.0.1:"
+            + port
+            + "\r\n"
+            + "X-JFZR-Control: "
+            + SECRET
+            + "\r\n"
+            + "Content-Length: 100\r\n"
+            + "Connection: keep-alive\r\n\r\n";
+    verifyConcurrentTrickleDoesNotBlockStatus(
+        port, shutdownWithBody, 400, "POST /api/shutdown with Content-Length: 100");
+
+    for (String req :
+        List.of(
+            "DELETE /api/login HTTP/1.1\r\nHost: 127.0.0.1:"
+                + port
+                + "\r\nX-JFZR-Control: "
+                + SECRET
+                + "\r\nContent-Length: 100\r\nConnection: keep-alive\r\n\r\n",
+            "POST /api/unknown HTTP/1.1\r\nHost: 127.0.0.1:"
+                + port
+                + "\r\nX-JFZR-Control: "
+                + SECRET
+                + "\r\nContent-Length: 100\r\nConnection: keep-alive\r\n\r\n")) {
+      HttpResponse resp = sendTricklingRequest(port, req, null);
+      check(resp.status == 400, "non-body endpoint with Content-Length: 100 returns 400");
+      assertSecurityHeaders(resp, "non-body endpoint with Content-Length: 100");
+    }
+  }
+
+  private static void verifyConcurrentTrickleDoesNotBlockStatus(
+      int port, String rawHeaders, int expectedStatus, String label) throws Exception {
+    ExecutorService attackers = Executors.newFixedThreadPool(4);
+    CountDownLatch headersSent = new CountDownLatch(4);
+    try {
+      List<Future<HttpResponse>> futures = new ArrayList<>();
+      long attackStartNs = System.nanoTime();
+      for (int i = 0; i < 4; i++) {
+        futures.add(attackers.submit(() -> sendTricklingRequest(port, rawHeaders, headersSent)));
+      }
+      check(
+          headersSent.await(2L, TimeUnit.SECONDS),
+          "all 4 slowloris clients sent headers for " + label);
+      long probeStartNs = System.nanoTime();
+      HttpResponse probe =
+          sendRaw(
+              port,
+              "GET /api/status HTTP/1.1\r\n"
+                  + "Host: 127.0.0.1:"
+                  + port
+                  + "\r\n"
+                  + "X-JFZR-Control: "
+                  + SECRET
+                  + "\r\n"
+                  + "Connection: close\r\n\r\n");
+      long probeMs = (System.nanoTime() - probeStartNs) / 1_000_000L;
+      check(probe.status == 200, "healthy GET /api/status returns 200 during " + label);
+      check(
+          probeMs < 1_000L,
+          "GET /api/status responds in <1000ms during " + label + ", elapsedMs=" + probeMs);
+      assertSecurityHeaders(probe, "concurrent GET /api/status during " + label);
+
+      for (int i = 0; i < futures.size(); i++) {
+        HttpResponse response = futures.get(i).get(2L, TimeUnit.SECONDS);
+        check(
+            response.status == expectedStatus,
+            label + " client " + i + " returns " + expectedStatus + ", got " + response.status);
+        assertSecurityHeaders(response, label + " client " + i);
+      }
+      long totalAttackMs = (System.nanoTime() - attackStartNs) / 1_000_000L;
+      check(
+          totalAttackMs < 1_000L,
+          "all 4 slowloris clients closed without drain blocking for "
+              + label
+              + ", totalMs="
+              + totalAttackMs);
+    } finally {
+      attackers.shutdownNow();
+    }
+  }
+
+  private static HttpResponse sendTricklingRequest(
+      int port, String rawHeaders, CountDownLatch headersSent) throws Exception {
+    try (Socket socket = new Socket()) {
+      socket.connect(new InetSocketAddress("127.0.0.1", port), 2_000);
+      socket.setSoTimeout(2_000);
+      OutputStream out = socket.getOutputStream();
+      out.write(rawHeaders.getBytes(StandardCharsets.ISO_8859_1));
+      out.write('a');
+      out.flush();
+      if (headersSent != null) {
+        headersSent.countDown();
+      }
+
+      ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+      InputStream in = socket.getInputStream();
+      byte[] chunk = new byte[4096];
+      int read;
+      try {
+        while ((read = in.read(chunk)) != -1) {
+          buffer.write(chunk, 0, read);
+        }
+      } catch (IOException ignoredAfterBody) {
+        if (buffer.size() == 0) {
+          throw ignoredAfterBody;
+        }
+      }
+      return parseResponse(buffer.toString(StandardCharsets.UTF_8));
     }
   }
 
@@ -475,6 +679,9 @@ public final class L049LauncherHttpSecurityTest {
   }
 
   private static void assertSecurityHeaders(HttpResponse response, String label) {
+    check(
+        "close".equalsIgnoreCase(response.headers.get("connection")),
+        label + " has Connection: close, got " + response.headers.get("connection"));
     check(
         "nosniff".equalsIgnoreCase(response.headers.get("x-content-type-options")),
         label + " has X-Content-Type-Options: nosniff");
