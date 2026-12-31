@@ -443,6 +443,7 @@ public final class InventoryActionDao {
         connection,
         "DELETE FROM equipment_instance_status WHERE instance_id = ? AND kind = 'STATUS' AND source = ?",
         targetInstanceId, CASH_OPTION_STATUS_SOURCE);
+    ensureCashOptionStatusKeyUnoccupied(connection, targetInstanceId, statusKey);
     execSingleUpdate(
         connection,
         "INSERT INTO equipment_instance_status(instance_id, kind, status_key, value, source) "
@@ -450,6 +451,23 @@ public final class InventoryActionDao {
         "Cash option status failed to persist",
         targetInstanceId, statusKey, statusValue, CASH_OPTION_STATUS_SOURCE);
     return target;
+  }
+
+  private static void ensureCashOptionStatusKeyUnoccupied(
+      Connection connection, long instanceId, String statusKey) throws SQLException {
+    String sql =
+        "SELECT source FROM equipment_instance_status "
+            + "WHERE instance_id = ? AND kind = 'STATUS' AND status_key = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, instanceId);
+      query.setString(2, statusKey);
+      try (ResultSet rows = query.executeQuery()) {
+        if (rows.next()) {
+          throw new BusinessRejectionException(
+              "Cash option status key occupied by another subsystem: " + rows.getString(1));
+        }
+      }
+    }
   }
 
   private static CashOptionTarget loadOwnedInventoryTarget(
