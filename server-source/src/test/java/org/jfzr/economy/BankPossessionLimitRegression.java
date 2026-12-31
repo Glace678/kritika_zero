@@ -36,6 +36,8 @@ public final class BankPossessionLimitRegression {
       verifyConcurrentSharedMoveAndMove(tmpDir.resolve("case8a_concurrent_move_move.sqlite"));
       verifyConcurrentSharedMoveAndTake(tmpDir.resolve("case8b_concurrent_move_take.sqlite"));
       verifyConcurrentSharedMoveAndGive(tmpDir.resolve("case8c_concurrent_move_give.sqlite"));
+      verifyReversePersonalToSharedSwap(tmpDir.resolve("case9_reverse_swap.sqlite"));
+      verifyConcurrentReverseSwapConservation(tmpDir.resolve("case10_concurrent_reverse_swap.sqlite"));
       System.out.println("PASS BankPossessionLimitRegression all checks passed");
     } finally {
       deleteRecursively(tmpDir);
@@ -495,6 +497,116 @@ public final class BankPossessionLimitRegression {
       require(scalar(db, "SELECT gold FROM game_character WHERE id=101") == goldBefore,
           "gold must remain unchanged after concurrent move+give");
       System.out.println("  [OK] Case 8c: concurrent shared moveItem + RewardInventory.give conserves limit <= 1");
+    }
+  }
+
+  static void verifyReversePersonalToSharedSwap(Path dbFile) throws Exception {
+    try (Database db = openDb(dbFile)) {
+      seedBase(db);
+      var bank = new BankService(db);
+      bank.initialize(101, 0);
+      bank.initialize(101, 1);
+      bank.initialize(102, 0);
+
+      giveInTxn(db, 101, "LimitedRelic", 1);
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,"
+              + "enhance_level,grade,durability,option_choice) VALUES"
+              + "(101,0,0,0,200,'LimitedRelic',1,0,'EPIC',100,''),"
+              + "(101,0,0,1,203,'UnlimitedGem',2,0,'RARE',100,''),"
+              + "(101,0,0,2,201,'UniqueCrest',1,3,'LEGEND',80,'OPT_A'),"
+              + "(102,0,0,0,200,'LimitedRelic',2,0,'EPIC',100,''),"
+              + "(1,1,0,0,200,'LimitedRelic',1,0,'EPIC',100,''),"
+              + "(1,1,0,1,201,'UniqueCrest',1,5,'MYTHIC',95,'OPT_B'),"
+              + "(1,1,0,2,201,'UniqueCrest',2,0,'EPIC',100,'')");
+
+      // Reverse different-item swap (0->1) at cap=2 must reject cleanly.
+      List<String> beforeDiff = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 0, 0, 1, 2, 1, 0, 0),
+          "Bank move exceeds max possession limit",
+          "reverse different-item swap exceeding cap=2 must reject");
+      // Reverse partial swap (0->1) must reject before possession deduction.
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 0, 0, 1, 1, 1, 0, 0),
+          "Partial swap unsupported",
+          "reverse partial swap must reject");
+      require(snapshot(db).equals(beforeDiff), "rejected reverse swaps must not mutate state");
+
+      // Reverse same-item equal swap (1 - 1 + 1 <= 1) must succeed and preserve attributes.
+      var equalSwap = bank.moveItem(101, 0, 0, 2, 1, 1, 0, 1);
+      require(
+          equalSwap.fromAfter().enhanceLevel() == 5
+              && "MYTHIC".equals(equalSwap.fromAfter().grade())
+              && "OPT_B".equals(equalSwap.fromAfter().optionChoice()),
+          "reverse equal swap must preserve incoming attributes in personal bank");
+      require(
+          equalSwap.toAfter().enhanceLevel() == 3
+              && "LEGEND".equals(equalSwap.toAfter().grade())
+              && "OPT_A".equals(equalSwap.toAfter().optionChoice()),
+          "reverse equal swap must preserve outgoing attributes in shared bank");
+
+      // Reverse same-item reducing swap (2 - 2 + 1 = 1 <= 2) must succeed.
+      var reduceSwap = bank.moveItem(102, 0, 0, 0, 2, 1, 0, 0);
+      require(
+          reduceSwap.fromAfter().stackCount() == 1 && reduceSwap.toAfter().stackCount() == 2,
+          "reverse reducing same-item swap must succeed");
+
+      // Reverse same-item increasing swap (1 - 1 + 2 = 2 > 1) must reject.
+      List<String> beforeInc = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 0, 0, 2, 1, 1, 0, 2),
+          "Bank move exceeds max possession limit",
+          "reverse increasing same-item swap exceeding limit=1 must reject");
+      require(snapshot(db).equals(beforeInc), "rejected reverse increasing swap must not mutate");
+      System.out.println("  [OK] Case 9: reverse personal->shared swaps (diff/partial/equal/reduce/increase) pass");
+    }
+  }
+
+  static void verifyConcurrentReverseSwapConservation(Path dbFile) throws Exception {
+    try (Database db = openDb(dbFile)) {
+      seedBase(db);
+      var bank = new BankService(db);
+      bank.initialize(101, 0);
+      bank.initialize(101, 1);
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count)"
+              + " VALUES"
+              + "(101,0,0,0,203,'UnlimitedGem',1),(101,0,0,1,203,'UnlimitedGem',1),"
+              + "(1,1,0,0,201,'UniqueCrest',1),(1,1,0,1,201,'UniqueCrest',1)");
+
+      List<String> outcomes =
+          runTwoConcurrent(
+              (ready, go) -> runConcurrentReverseSwap(bank, 101, 0, 0, ready, go),
+              (ready, go) -> runConcurrentReverseSwap(bank, 101, 1, 1, ready, go));
+      require(
+          countOutcome(outcomes, "OK") == 1 && countOutcome(outcomes, "LIMIT") == 1,
+          "expected 1 OK + 1 LIMIT for concurrent reverse swap, got " + outcomes);
+      require(
+          totalHeld(db, 101, "UniqueCrest") == 1L,
+          "concurrent reverse swap must conserve totalHeld == 1");
+      long sharedCrest = scalar(db,
+          "SELECT COALESCE(SUM(stack_count),0) FROM p8_bank_item WHERE owner_id=1 AND category=1 AND item_id='UniqueCrest'");
+      require(sharedCrest == 1L, "concurrent reverse swap must leave 1 UniqueCrest in shared bank");
+      System.out.println("  [OK] Case 10: concurrent reverse personal->shared swap conserves limit <= 1");
+    }
+  }
+
+  private static String runConcurrentReverseSwap(
+      BankService bank, long charId, int fromSlot, int toSlot,
+      CountDownLatch ready, CountDownLatch go) throws Exception {
+    ready.countDown();
+    go.await();
+    try {
+      bank.moveItem(charId, 0, 0, fromSlot, 1, 1, 0, toSlot);
+      return "OK";
+    } catch (IllegalArgumentException ex) {
+      if ("Bank move exceeds max possession limit".equals(ex.getMessage())) {
+        return "LIMIT";
+      }
+      throw ex;
     }
   }
 
