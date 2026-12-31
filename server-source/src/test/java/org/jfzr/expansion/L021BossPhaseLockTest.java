@@ -45,7 +45,9 @@ public final class L021BossPhaseLockTest {
   }
 
   private static void verifySingleBurstLocksAt70AndEmitsOrderedFrames() {
-    BossPhaseStateMachine machine = new BossPhaseStateMachine(1001L);
+    long wallMs = 1_760_000_000_000L;
+    BossPhaseStateMachine machine =
+        new BossPhaseStateMachine(1001L, PhaseConfig.defaults(), () -> wallMs);
     long now = 10L * SEC;
     DamageDecision decision = machine.evaluateIncomingDamage(7001, 10_000.0D, 10_000.0D, 999_999.0D, now);
 
@@ -71,7 +73,10 @@ public final class L021BossPhaseLockTest {
     assertEquals(7001, buffs.get(0).actorSerial(), "0x7E6B actorSerial must match boss");
     RaidStageStateData stageState = StageDynamicEventPushCodec.decodeUpdateRaidStageState(frames.get(2).body());
     assertEquals(BossPhaseStateMachine.STAGE_STATE_PHASE_INVINCIBLE, stageState.changeStageState(), "0x3105 state");
-    assertEquals(now, stageState.stageStateStartTime(), "0x3105 startTime");
+    assertEquals(
+        StageDynamicEventPushCodec.toAppleDateTimeMicros(wallMs),
+        stageState.stageStateStartTime(),
+        "0x3105 startTime");
     StepLevelStageData step = StageDynamicEventPushCodec.decodeOnSetStepLevelStage(frames.get(3).body());
     assertEquals("BOSS_PHASE_1", step.id(), "0x6009 step level id");
   }
@@ -167,7 +172,9 @@ public final class L021BossPhaseLockTest {
   }
 
   private static void verifyToughnessBreakWindowEmitsBuffAndStageState() {
-    BossPhaseStateMachine machine = new BossPhaseStateMachine(1005L);
+    long wallMs = 1_760_000_012_345L;
+    BossPhaseStateMachine machine =
+        new BossPhaseStateMachine(1005L, PhaseConfig.defaults(), () -> wallMs);
     long now = 100L * SEC;
     BreakWindowDecision decision = machine.onToughnessBroken(7005, 4L * SEC, now);
 
@@ -186,7 +193,10 @@ public final class L021BossPhaseLockTest {
     RaidStageStateData stageData =
         StageDynamicEventPushCodec.decodeUpdateRaidStageState(decision.frames().get(1).body());
     assertEquals(BossPhaseStateMachine.STAGE_STATE_TOUGHNESS_BROKEN, stageData.changeStageState(), "0x3105 break");
-    assertEquals(now, stageData.stageStateStartTime(), "0x3105 break start time");
+    assertEquals(
+        StageDynamicEventPushCodec.toAppleDateTimeMicros(wallMs),
+        stageData.stageStateStartTime(),
+        "0x3105 break start time");
 
     BossPhaseSnapshot snap = machine.snapshot(7005, now + SEC);
     assertTrue(snap.toughnessBroken(), "snapshot must report toughnessBroken inside window");

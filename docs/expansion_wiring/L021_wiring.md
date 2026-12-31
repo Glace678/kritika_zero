@@ -1,9 +1,9 @@
 # L021 Boss 阶段原子锁血状态机接入指南
 
 ## 1. 模块位置与隔离说明
-- 状态机：`server-source/src/main/java/org/jfzr/expansion/l021/BossPhaseStateMachine.java`
-- 7 项 S2C 推帧编解码器：`server-source/src/main/java/org/jfzr/expansion/l021/StageDynamicEventPushCodec.java`
-- 回归测试：`server-source/src/test/java/org/jfzr/expansion/L021BossPhaseLockTest.java`
+- 状态机：`server-source/src/main/java/org/jfzr/expansion/l021/BossPhaseStateMachine.java`（默认注入墙钟 `System::currentTimeMillis`，输出 `0x3105.StageStateStartTime` 时统一经 `toAppleDateTimeMicros` 换算；单调 `nowNanos` 仅用于无敌/破防持续时长判断）
+- 全部 18 项 S2C 唯一权威编解码器：`server-source/src/main/java/org/jfzr/expansion/l021/StageDynamicEventPushCodec.java`（已合并原 PR858/PR861 全部方法与 `toAppleDateTimeMicros`，旧类保留为 `@Deprecated` 薄转发代理）
+- 回归测试：`server-source/src/test/java/org/jfzr/expansion/L021BossPhaseLockTest.java`、`L021CodecWireParityTest.java`
 
 本扩展遵循 200 路并发零冲突写锁，不直接修改 `StageProjectileContact.java`、`StageTargetDamage.java`、`ToughnessEngine.java` 或 `DamageFormulaEngine`。在主干合流窗口期按以下两处 2 行注册代码接入即可。
 
@@ -95,7 +95,7 @@ roomPushBus.broadcastGuarded(sourceRoomId, capturedRoomGeneration, packet);
 
 ## 3. 队员断线重连进房（原子快照补推）
 
-在队员重连恢复至原副本房间时调用（2 行），在房间派发锁内原子捕获并按 `0x3105 -> 0x7E6B -> 0x2EB7 -> 0x7E42 -> 0x08F3` 顺序补发，绝不与实时事件交错乱序：
+在队员重连恢复至原副本房间时调用（2 行），在房间派发锁内原子捕获并按 `0x3105 -> 0x7E6B -> 0x2EB7 -> 0x7E42 -> 0x08F3` 顺序经由 `StageDynamicEventPushCodec` 统一补发，绝不与实时事件交错乱序；其中 `0x7E6B` 统一使用 `List<StageDynamicEventPushCodec.RaidPatternBuffEntry>`，`0x3105`/`0x2EB7`/`0x08F3` 所有 `Apple::DateTime` 字段均统一经 `toAppleDateTimeMicros` 转换，未完成竞速 `CompletedTime` 恒为 `0L`：
 
 ```java
 RoomReconnectSnapshot.StateProvider provider = rid -> new RoomReconnectSnapshot(rid, bossPhaseStateMachine.snapshotView(rid), timeAttackController.snapshotView(rid), buffBridge.collectActiveBuffFrames(buffScheduler, rid, nowMs), hiddenWaveWarningScheduler.snapshotView(rid));
@@ -168,7 +168,7 @@ timeAttack.completeClear();
 ## 1. 模块边界（200 路并发零冲突写锁）
 
 - 独占业务包：`server-source/src/main/java/org/jfzr/expansion/l021/`
-  - `StageDynamicEventPushCodec.java`：严格对表 `p12_s2c_catalog.tsv` 的 6 项 S2C 编解码（`0x08F3`、`0x6D54`、`0x761C`、`0x7EAE`、`0xD66C`、`0x1DFB`）。
+  - `StageDynamicEventPushCodec.java`：严格对表 `p12_s2c_catalog.tsv` 的全部 18 项 L021 S2C 唯一权威编解码器（含隐藏波次 6 项 `0x08F3`、`0x6D54`、`0x761C`、`0x7EAE`、`0xD66C`、`0x1DFB`）。
   - `HiddenWaveWarningScheduler.java`：基于服务端单调时钟（`System.nanoTime`）的提前 3 秒（`3_000_000_000L` ns）预警调度状态机与 `(roomInstanceId, sectorEpoch, waveSlotKey)` 一次性幂等槽位门控。
 - 独占回归测试：`server-source/src/test/java/org/jfzr/expansion/L021HiddenWavePushTest.java`
 - 本次提交零修改 `StageWaveRuntime.java`、`StageWaveEngine.java`、`StageRoom.java`、`P12WaveRouter.java` 等任何存量共享文件。
