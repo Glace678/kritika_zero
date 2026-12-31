@@ -6,7 +6,7 @@ package org.jfzr.handler;
 
 import org.jfzr.protocol.P12BinaryWireCodec;
 
-final class OpcodeCatalog {
+public final class OpcodeCatalog {
   enum ScenePolicy {
     ANY,
     TOWN_ONLY,
@@ -131,6 +131,7 @@ final class OpcodeCatalog {
   static final int OP_CHANGE_SECOND_PWD = 0x85BE;
   static final int OP_AUTH_SECOND_PWD = 0x9E2C;
   static final int OP_DELETE_SECOND_PWD = 0xD30B;
+  static final int OP_CREATE_SECURITY_KB = 0x841D;
   static final int OP_SWAP_SELECT_SLOT = 0x3E07;
   static final int OP_SORT_SELECT_SLOT = 0xE411;
 
@@ -141,7 +142,8 @@ final class OpcodeCatalog {
           OP_RESET_SECOND_PWD,
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
-          OP_DELETE_SECOND_PWD -> true;
+          OP_DELETE_SECOND_PWD,
+          OP_CREATE_SECURITY_KB -> true;
       default -> false;
     };
   }
@@ -154,7 +156,7 @@ final class OpcodeCatalog {
     return isPreCharacterBinaryAllowed(opcode);
   }
 
-  static boolean isPreCharacterBinaryAllowed(int opcode) {
+  public static boolean isPreCharacterBinaryAllowed(int opcode) {
     return isPreCharacterSecondPassword(opcode) || isPreCharacterSelectSlot(opcode);
   }
 
@@ -173,6 +175,7 @@ final class OpcodeCatalog {
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD,
+          OP_CREATE_SECURITY_KB,
           OP_GATEWAY_COMMAND,
           OP_LOGOFF,
           OP_CASH_PRODUCT_LIST,
@@ -200,6 +203,7 @@ final class OpcodeCatalog {
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD,
+          OP_CREATE_SECURITY_KB,
           OP_SWAP_SELECT_SLOT,
           OP_SORT_SELECT_SLOT,
           OP_GATEWAY_COMMAND,
