@@ -380,9 +380,21 @@ public final class PartyRuntimeService {
     if (!PartyState.isActiveGameSession(sender)) {
       return true;
     }
+    if (packet.opcode() != PartyModels.OP_C2S_LEAVE && needsActiveRunRejoin(sender.characterId())) {
+      tryRejoinActiveRun(sender);
+    }
     PartyWireDispatcher.dispatch(this, sender, packet.opcode(), new PacketReader(packet.body()),
         state.sink);
     return true;
+  }
+
+  private boolean needsActiveRunRejoin(int charId) {
+    synchronized (state) {
+      MutableParty p = state.byMember.get(charId);
+      return p != null
+          && p.disconnectedMembers.containsKey(charId)
+          && state.dungeonSync.hasActiveRun(p.serial);
+    }
   }
 
   public ActionResult createParty(
@@ -674,7 +686,9 @@ public final class PartyRuntimeService {
         before = null;
       } else if (disconnectGuard && state.dungeonSync.hasActiveRun(p.serial)) {
         before = null;
-        graceSnap = handleActiveRunDisconnectLocked(p, charId);
+        ActiveRunDisconnectResult disconnectResult = handleActiveRunDisconnectLocked(p, charId);
+        graceSnap = disconnectResult.graceSnap();
+        runTermination = disconnectResult.runTermination();
       } else {
         state.byMember.remove(charId, p);
         p.disconnectedMembers.remove(charId);
@@ -685,10 +699,19 @@ public final class PartyRuntimeService {
         if (p.leaderCharId == charId || state.findSessionByCharId(p.leaderCharId) == null) {
           pruned = state.pruneInactiveMembers(p, -1);
         }
-        if (p.members.isEmpty()) {
+        boolean allDisconnected = !p.members.isEmpty()
+            && p.members.keySet().stream().allMatch(p.disconnectedMembers::containsKey);
+        if (p.members.isEmpty() || allDisconnected) {
+          for (MutableMember rem : p.members.values()) {
+            state.byMember.remove(rem.charId, p);
+            state.bridgeLeaveRoom(rem.charId);
+          }
+          p.members.clear();
+          p.disconnectedMembers.clear();
           state.parties.remove(p.serial);
           state.clearPendingForParty(p.serial);
-          runTermination = state.dungeonSync.abortRunLocked(p.serial, "PARTY_EMPTY");
+          runTermination = state.dungeonSync.abortRunLocked(
+              p.serial, allDisconnected ? "ALL_MEMBERS_DISCONNECTED" : "PARTY_EMPTY");
         } else {
           if (p.leaderCharId == charId || !p.members.containsKey(p.leaderCharId)) {
             int oldLeaderCharId = p.leaderCharId;
@@ -730,7 +753,10 @@ public final class PartyRuntimeService {
     return new ActionResult(Status.OK, 0, "LEFT", after);
   }
 
-  private PartySnapshot handleActiveRunDisconnectLocked(MutableParty p, int charId) {
+  private record ActiveRunDisconnectResult(
+      PartySnapshot graceSnap, PartyDungeonSync.RunTermination runTermination) {}
+
+  private ActiveRunDisconnectResult handleActiveRunDisconnectLocked(MutableParty p, int charId) {
     long deadlineMs = state.nowMs() + state.disconnectGraceMs;
     p.disconnectedMembers.put(charId, deadlineMs);
     state.dungeonSync.markMemberDisconnected(p.serial, charId, deadlineMs);
@@ -744,10 +770,11 @@ public final class PartyRuntimeService {
       p.disconnectedMembers.clear();
       state.parties.remove(p.serial);
       state.clearPendingForParty(p.serial);
-      state.dungeonSync.endRun(p.serial);
-      return null;
+      PartyDungeonSync.RunTermination aborted =
+          state.dungeonSync.abortRunLocked(p.serial, "ALL_MEMBERS_DISCONNECTED");
+      return new ActiveRunDisconnectResult(null, aborted);
     }
-    return p.snapshot();
+    return new ActiveRunDisconnectResult(p.snapshot(), null);
   }
 
   public RejoinResult tryRejoinActiveRun(Session session) {
@@ -764,15 +791,24 @@ public final class PartyRuntimeService {
       if (p == null) {
         return new RejoinResult(Status.PARTY_NOT_FOUND, "NO_ACTIVE_RUN_SLOT", null, null, null);
       }
-      expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+      long nowMs = state.nowMs();
+      expired = state.purgeExpiredDisconnectedLocked(p, nowMs, charId);
+      Long deadline = p.disconnectedMembers.get(charId);
+      boolean runActive = state.dungeonSync.hasActiveRun(p.serial);
       if (!state.parties.containsKey(p.serial)
           || !p.members.containsKey(charId)
-          || !p.disconnectedMembers.containsKey(charId)
-          || !state.dungeonSync.hasActiveRun(p.serial)) {
+          || deadline == null
+          || !runActive
+          || nowMs >= deadline) {
+        if (deadline != null && (!runActive || nowMs >= deadline)) {
+          p.disconnectedMembers.remove(charId);
+          state.dungeonSync.removeDisconnectedMember(p.serial, charId);
+        }
         partySnap = null;
       } else {
         p.disconnectedMembers.remove(charId);
         MutableMember m = p.members.get(charId);
+        m.actorSerial = session.playerSerial();
         if (session.currentStage() != null && !session.currentStage().isBlank()) {
           m.villageId = session.currentStage();
         }
@@ -991,11 +1027,15 @@ public final class PartyRuntimeService {
     }
     String launchVillage = state.dungeonSync.launchVillage(p.serial);
     int onlineCount = 0;
+    int offlineGraceCount = 0;
     boolean anyInDungeon = false;
     boolean anyHasRunId = false;
     for (MutableMember m : p.members.values()) {
       Session session = state.findSessionByCharId(m.charId);
       if (session == null) {
+        if (p.disconnectedMembers.containsKey(m.charId)) {
+          offlineGraceCount++;
+        }
         continue;
       }
       onlineCount++;
@@ -1007,7 +1047,7 @@ public final class PartyRuntimeService {
         anyInDungeon = true;
       }
     }
-    int activeMembers = onlineCount + p.disconnectedMembers.size();
+    int activeMembers = onlineCount + offlineGraceCount;
     return state.dungeonSync.reconcileActiveRun(
         p.serial, activeMembers, anyInDungeon, anyHasRunId, nowNs, PartyModels.RUN_MAX_IDLE_TTL_NS);
   }
@@ -1044,10 +1084,19 @@ public final class PartyRuntimeService {
       return expired;
     }
     List<MemberSnapshot> pruned = state.pruneInactiveMembers(p, -1);
-    if (p.members.isEmpty()) {
+    boolean allDisconnected = !p.members.isEmpty()
+        && p.members.keySet().stream().allMatch(p.disconnectedMembers::containsKey);
+    if (p.members.isEmpty() || allDisconnected) {
+      for (MutableMember rem : p.members.values()) {
+        state.byMember.remove(rem.charId, p);
+        state.bridgeLeaveRoom(rem.charId);
+      }
+      p.members.clear();
+      p.disconnectedMembers.clear();
       state.parties.remove(p.serial);
       state.clearPendingForParty(p.serial);
-      var aborted = state.dungeonSync.abortRunLocked(p.serial, "PARTY_EMPTY");
+      var aborted = state.dungeonSync.abortRunLocked(
+          p.serial, allDisconnected ? "ALL_MEMBERS_DISCONNECTED" : "PARTY_EMPTY");
       return PartyState.mergeReconcile(expired, new LeaderReconcile(null, pruned, false, aborted));
     }
     int oldLeaderId = p.leaderCharId;
@@ -1111,6 +1160,8 @@ public final class PartyRuntimeService {
     if (p == null) {
       return;
     }
+    p.disconnectedMembers.remove(charId);
+    state.dungeonSync.markMemberReconnected(p.serial, charId);
     MutableMember m = p.members.get(charId);
     if (m != null) {
       m.syncFromSession(replacement);

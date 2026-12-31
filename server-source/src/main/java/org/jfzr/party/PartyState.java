@@ -544,6 +544,11 @@ final class PartyState {
   }
 
   LeaderReconcile purgeExpiredDisconnectedLocked(MutableParty p, long nowMs) {
+    return purgeExpiredDisconnectedLocked(p, nowMs, -1);
+  }
+
+  LeaderReconcile purgeExpiredDisconnectedLocked(
+      MutableParty p, long nowMs, int skipAutoReconcileCharId) {
     if (p == null || p.disconnectedMembers.isEmpty()) {
       return LeaderReconcile.NONE;
     }
@@ -552,10 +557,23 @@ final class PartyState {
     var it = p.disconnectedMembers.entrySet().iterator();
     while (it.hasNext()) {
       var entry = it.next();
-      if (!runEnded && nowMs < entry.getValue()) {
+      int charId = entry.getKey();
+      Session active = findSessionByCharId(charId);
+      if (charId != skipAutoReconcileCharId && active != null) {
+        it.remove();
+        dungeonSync.markMemberReconnected(p.serial, charId);
+        MutableMember member = p.members.get(charId);
+        if (member != null) {
+          member.actorSerial = active.playerSerial();
+          if (active.currentStage() != null && !active.currentStage().isBlank()) {
+            member.villageId = active.currentStage();
+          }
+        }
         continue;
       }
-      int charId = entry.getKey();
+      if (active != null || (!runEnded && nowMs < entry.getValue())) {
+        continue;
+      }
       it.remove();
       dungeonSync.removeDisconnectedMember(p.serial, charId);
       MutableMember removed = p.members.remove(charId);
