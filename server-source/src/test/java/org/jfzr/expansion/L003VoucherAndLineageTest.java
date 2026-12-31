@@ -21,6 +21,7 @@ import org.jfzr.expansion.l003.L003ClassChangeAuthenticator.AuthorizationReceipt
 import org.jfzr.expansion.l003.L003ClassChangeAuthenticator.Request;
 import org.jfzr.expansion.l003.L003ErrorCode;
 import org.jfzr.expansion.l003.L003RejectionException;
+import org.jfzr.expansion.l003.L003VanillaLineageCatalog;
 import org.jfzr.expansion.l003.L003VoucherCatalog;
 
 public final class L003VoucherAndLineageTest {
@@ -129,7 +130,9 @@ public final class L003VoucherAndLineageTest {
     try {
       testAllSevenFamiliesPairwiseMatrix(workDir.resolve("matrix.db"));
       testExTierAndAwakeningParity(workDir.resolve("awakening.db"));
+      testActivePromotionQuestAndNumericCreateable(workDir.resolve("quest-createable.db"));
       testSdbClassChangeItemInfoPriority(workDir.resolve("sdb.db"));
+      testSdbMissingVoucherTypeGroupAndZeroBounds(workDir.resolve("sdb-group-zero.db"));
       testAdversarialSideAndBaseAndLineage(workDir.resolve("adversarial-lineage.db"));
       testAdversarialVouchersAndOwnership(workDir.resolve("adversarial-voucher.db"));
       System.out.println("L003VoucherAndLineageTest: ALL PASSED");
@@ -191,15 +194,23 @@ public final class L003VoucherAndLineageTest {
           classTypeOf("GLADIBERSERKER"));
 
       insertCharacter(db, 202L, classTypeOf("GLADIBERSERKER_EX"), 70);
-      long row2 = insertInventory(db, 202L, 2, 0, "CN_Ticket_ClassChange_Group_WA_01_Bind", 2, 0, null);
+      long row2 = insertInventory(db, 202L, 2, 0, "CN_Ticket_ClassChange_Group_WA_01_Bind", 3, 0, null);
       assertRejectedZeroMutation(
           db,
-          new Request(202L, 2, 0, row2, "DOOMBLADE_EX"),
-          L003ErrorCode.AWAKENING_STATE_MISMATCH,
+          new Request(202L, 2, 0, row2, "DOOMBLADE"),
+          L003ErrorCode.TIER_MISMATCH_FORBIDDEN,
           row2,
-          2,
+          3,
           202L,
           classTypeOf("GLADIBERSERKER_EX"));
+
+      AuthorizationReceipt unawakenedExReceipt =
+          L003ClassChangeAuthenticator.authenticateAndConsume(
+              db, new Request(202L, 2, 0, row2, "DOOMBLADE_EX"));
+      check(unawakenedExReceipt.lineage().promotionTier() == 2, "Expected tier 2 for unawakened EX");
+      check(!unawakenedExReceipt.lineage().awakened(), "Unawakened EX must keep awakened=false");
+      check(!AwakeningProgressionDao.read(db, 202L).awakened(), "DB awakening state must stay false");
+      check(readStackCount(db, row2) == 2, "Unawakened EX voucher should decrement from 3 to 2");
 
       try (Connection conn = db.open()) {
         AwakeningProgressionDao.setAwakened(conn, 202L, true);
@@ -219,6 +230,109 @@ public final class L003VoucherAndLineageTest {
       check(exReceipt.lineage().promotionTier() == 2, "Expected tier 2");
       check(exReceipt.lineage().awakened(), "Expected awakened state");
       check(readStackCount(db, row2) == 1, "EX voucher should decrement from 2 to 1");
+    }
+  }
+
+  private static void testActivePromotionQuestAndNumericCreateable(Path dbPath) throws Exception {
+    try (Database db = openInitializedDb(dbPath)) {
+      exec(
+          db,
+          "CREATE TABLE character_quest("
+              + "character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, state TEXT NOT NULL, "
+              + "quest_type TEXT)");
+      exec(
+          db,
+          "CREATE TABLE quest_rule_definition("
+              + "quest_id TEXT PRIMARY KEY, category TEXT, level INTEGER, definition_xml TEXT)");
+
+      exec(
+          db,
+          "INSERT INTO quest_rule_definition VALUES("
+              + "'Q_WARRIOR_TRIAL_01', 'MAIN', 65, "
+              + "'<item><CompleteReward><ChangeClass value=\"GLADIBERSERKER_EX\"/></CompleteReward></item>')");
+      exec(
+          db,
+          "INSERT INTO quest_rule_definition VALUES("
+              + "'Q_DAILY_CLEAR_01', 'DAILY', 65, '<item><CompleteReward><Exp value=\"100\"/></CompleteReward></item>')");
+
+      insertCharacter(db, 250L, classTypeOf("GLADIBERSERKER"), 65);
+      long row250 = insertInventory(db, 250L, 2, 0, "CN_Ticket_ClassChange_Group_WA_01_Bind", 3, 0, null);
+      exec(
+          db,
+          "INSERT INTO character_quest(character_id, quest_id, state, quest_type) "
+              + "VALUES(250, 'Q_WARRIOR_TRIAL_01', 'ACCEPTED', '主线')");
+      assertRejectedZeroMutation(
+          db,
+          new Request(250L, 2, 0, row250, "DOOMBLADE"),
+          L003ErrorCode.ACTIVE_PROMOTION_QUEST_FORBIDDEN,
+          row250,
+          3,
+          250L,
+          classTypeOf("GLADIBERSERKER"));
+
+      exec(
+          db,
+          "UPDATE character_quest SET state = 'COMPLETABLE' "
+              + "WHERE character_id = 250 AND quest_id = 'Q_WARRIOR_TRIAL_01'");
+      assertRejectedZeroMutation(
+          db,
+          new Request(250L, 2, 0, row250, "DOOMBLADE"),
+          L003ErrorCode.ACTIVE_PROMOTION_QUEST_FORBIDDEN,
+          row250,
+          3,
+          250L,
+          classTypeOf("GLADIBERSERKER"));
+
+      exec(
+          db,
+          "UPDATE character_quest SET state = 'COMPLETED' "
+              + "WHERE character_id = 250 AND quest_id = 'Q_WARRIOR_TRIAL_01'");
+      exec(
+          db,
+          "INSERT INTO character_quest(character_id, quest_id, state, quest_type) "
+              + "VALUES(250, 'Q_AWAKENING_TRIAL', 'ACCEPTED', NULL)");
+      assertRejectedZeroMutation(
+          db,
+          new Request(250L, 2, 0, row250, "DOOMBLADE"),
+          L003ErrorCode.ACTIVE_PROMOTION_QUEST_FORBIDDEN,
+          row250,
+          3,
+          250L,
+          classTypeOf("GLADIBERSERKER"));
+
+      exec(
+          db,
+          "UPDATE character_quest SET state = 'AVAILABLE' "
+              + "WHERE character_id = 250 AND quest_id = 'Q_AWAKENING_TRIAL'");
+      exec(
+          db,
+          "INSERT INTO character_quest(character_id, quest_id, state, quest_type) "
+              + "VALUES(250, 'Q_DAILY_CLEAR_01', 'ACCEPTED', '每日')");
+      AuthorizationReceipt okAfterQuests =
+          L003ClassChangeAuthenticator.authenticateAndConsume(
+              db, new Request(250L, 2, 0, row250, "DOOMBLADE"));
+      check(okAfterQuests.lineage().nextClassId().equals("DOOMBLADE"), "Unrelated quest should pass");
+      check(readStackCount(db, row250) == 2, "Voucher should decrement after clearing promo quests");
+
+      exec(db, "UPDATE ClassInfo SET IsCreateableClass = '1' WHERE Id = 'WARRIOR'");
+      insertCharacter(db, 251L, classTypeOf("WARRIOR"), 20);
+      long row251 = insertInventory(db, 251L, 2, 0, "CN_Ticket_ClassChange_Group_WA_01_Bind", 2, 0, null);
+      assertRejectedZeroMutation(
+          db,
+          new Request(251L, 2, 0, row251, "DOOMBLADE"),
+          L003ErrorCode.UNPROMOTED_BASE_CLASS,
+          row251,
+          2,
+          251L,
+          classTypeOf("WARRIOR"));
+      assertRejectedZeroMutation(
+          db,
+          new Request(250L, 2, 0, row250, "WARRIOR"),
+          L003ErrorCode.TARGET_IS_BASE_CLASS,
+          row250,
+          2,
+          250L,
+          classTypeOf("GLADIBERSERKER"));
     }
   }
 
@@ -256,16 +370,64 @@ public final class L003VoucherAndLineageTest {
           "Expected SDB rule source");
       check(readStackCount(db, rowOk) == 1, "SDB voucher should decrement to 1");
 
-      long unlistedRow =
+      long unlistedVanillaRow =
           insertInventory(db, 302L, 2, 1, "CN_Ticket_ClassChange_Group_WA_01_Bind", 2, 0, null);
+      AuthorizationReceipt fallbackReceipt =
+          L003ClassChangeAuthenticator.authenticateAndConsume(
+              db, new Request(302L, 2, 1, unlistedVanillaRow, "DOOMBLADE"));
+      check(
+          fallbackReceipt.voucher().ruleSource() == L003VoucherCatalog.RuleSource.VANILLA_WHITELIST,
+          "Partial SDB table must fall back to vanilla 72-voucher catalog");
+      check(readStackCount(db, unlistedVanillaRow) == 1, "Fallback vanilla voucher should decrement");
+
+      long nonVoucherRow = insertInventory(db, 302L, 2, 2, "HP_Potion_Small", 5, 0, null);
       assertRejectedZeroMutation(
           db,
-          new Request(302L, 2, 1, unlistedRow, "DOOMBLADE"),
+          new Request(302L, 2, 2, nonVoucherRow, "DOOMBLADE"),
           L003ErrorCode.NOT_A_CLASS_CHANGE_VOUCHER,
-          unlistedRow,
-          2,
+          nonVoucherRow,
+          5,
           302L,
           classTypeOf("GLADIBERSERKER"));
+    }
+  }
+
+  private static void testSdbMissingVoucherTypeGroupAndZeroBounds(Path dbPath) throws Exception {
+    try (Database db = openInitializedDb(dbPath)) {
+      exec(
+          db,
+          "CREATE TABLE ClassChangeItemInfo("
+              + "ItemId TEXT PRIMARY KEY, AllowedClasses TEXT, "
+              + "LimitMinLevel INTEGER, LimitMaxLevel INTEGER)");
+      exec(
+          db,
+          "INSERT INTO ClassChangeItemInfo VALUES("
+              + "'SDB_GROUP_ZERO_BOUNDS', 'GLADIBERSERKER,DOOMBLADE,GIGONGSA', 0, 0)");
+      insertItemInfo(db, 9002L, "SDB_GROUP_ZERO_BOUNDS");
+
+      insertCharacter(db, 310L, classTypeOf("GLADIBERSERKER"), 70);
+      long rowHigh = insertInventory(db, 310L, 2, 0, "SDB_GROUP_ZERO_BOUNDS", 2, 0, null);
+      AuthorizationReceipt highReceipt =
+          L003ClassChangeAuthenticator.authenticateAndConsume(
+              db, new Request(310L, 2, 0, rowHigh, "DOOMBLADE"));
+      check(
+          highReceipt.voucher().ruleSource()
+              == L003VoucherCatalog.RuleSource.SDB_CLASS_CHANGE_ITEM_INFO,
+          "Expected SDB rule source for multi-target voucher without VoucherType");
+      check(
+          highReceipt.voucher().voucherKind() == L003VanillaLineageCatalog.VoucherKind.GROUP,
+          "Multi-target AllowedClasses without VoucherType must infer GROUP");
+      check(readStackCount(db, rowHigh) == 1, "Zero-bound GROUP voucher should decrement for Lv70");
+
+      insertCharacter(db, 311L, classTypeOf("GLADIBERSERKER"), 10);
+      long rowLow = insertInventory(db, 311L, 2, 0, "SDB_GROUP_ZERO_BOUNDS", 1, 0, null);
+      AuthorizationReceipt lowReceipt =
+          L003ClassChangeAuthenticator.authenticateAndConsume(
+              db, new Request(311L, 2, 0, rowLow, "GIGONGSA"));
+      check(
+          lowReceipt.voucher().voucherKind() == L003VanillaLineageCatalog.VoucherKind.GROUP,
+          "Zero LimitMinLevel should allow low-level promoted character");
+      check(readStackCount(db, rowLow) == -1, "Depleted zero-bound voucher should be deleted");
     }
   }
 
