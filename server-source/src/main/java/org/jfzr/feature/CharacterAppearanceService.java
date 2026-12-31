@@ -714,6 +714,7 @@ public final class CharacterAppearanceService {
   private static List<Phase3Gear.Worn> readWorn(Connection connection, long characterId)
       throws SQLException {
     var wornList = new ArrayList<Phase3Gear.Worn>();
+    String expireCondition = WardrobeStatusBonuses.activeExpireCondition(connection, "v");
     String sql =
         """
         SELECT f.tab,f.slot,v.id,i.row_id,i.Id,v.grade,v.durability,v.item_serial,
@@ -727,8 +728,9 @@ public final class CharacterAppearanceService {
         LEFT JOIN p4_avatar_visibility p
           ON p.character_id=f.character_id AND p.tab=f.tab AND p.slot=f.slot
         WHERE f.character_id=?
-        ORDER BY f.tab,f.slot
-        """;
+        """
+            + expireCondition
+            + "\nORDER BY f.tab,f.slot\n";
     try (var ps = connection.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (var rows = ps.executeQuery()) {
