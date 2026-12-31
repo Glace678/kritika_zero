@@ -12,6 +12,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import org.jfzr.fairplay.CombatConsistencyValidator;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.feature.P12CombatReports;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -24,6 +25,12 @@ public final class L018CutsceneCombatGuard {
   public static final int OP_COMBAT_REPORT_2F74 = 0x2F74;
   public static final int OP_COMBAT_REPORT_493E = 0x493E;
   public static final int OP_COMBAT_REPORT_8FBC = 0x8FBC;
+  public static final int OP_STAGE_DESTROY = 0x8C56;
+  public static final int OP_CHANGE_STATUS = 2522;
+  public static final int OP_START_STATUS_DELTA = 29041;
+  public static final int OP_COMBAT_PRESENTATION_BF6A = 0xBF6A;
+  public static final int OP_SKILL_ACTION_SYNC = 16108;
+  public static final int OP_COMBAT_REVIVE = 0xBF61;
   public static final int CUTSCENE_COMBAT_ALERT_WEIGHT = 85;
 
   private static final L018CutsceneCombatGuard SHARED =
@@ -56,7 +63,37 @@ public final class L018CutsceneCombatGuard {
           OP_COMBAT_REPORT_04B1,
           OP_COMBAT_REPORT_2F74,
           OP_COMBAT_REPORT_493E,
-          OP_COMBAT_REPORT_8FBC -> true;
+          OP_COMBAT_REPORT_8FBC,
+          OP_STAGE_DESTROY,
+          OP_CHANGE_STATUS,
+          OP_START_STATUS_DELTA,
+          OP_COMBAT_PRESENTATION_BF6A,
+          OP_SKILL_ACTION_SYNC,
+          OP_COMBAT_REVIVE,
+          P12CombatReports.OP_REBIRTH_POS,
+          P12CombatReports.OP_START_AIR,
+          P12CombatReports.OP_RESERVE_AIR,
+          P12CombatReports.OP_CANCEL_AIR,
+          P12CombatReports.OP_VILLAGE_ACTION,
+          P12CombatReports.OP_HIT_EVENT_OPT,
+          P12CombatReports.OP_EVENT_OPT,
+          P12CombatReports.OP_FALLING_ACTORS,
+          P12CombatReports.OP_PROJ_BOUND,
+          P12CombatReports.OP_DESTROY_PROJ,
+          P12CombatReports.OP_LOCAL_DEAD,
+          P12CombatReports.OP_RENEW_SECTOR,
+          P12CombatReports.OP_STAGE_FAIL,
+          P12CombatReports.OP_UPDATE_DPS,
+          P12CombatReports.OP_STOP_POPUP_SCORE,
+          P12CombatReports.OP_SWITCH_POPUP,
+          P12CombatReports.OP_DETACH_ALL,
+          P12CombatReports.OP_DETACH_BY_ID,
+          P12CombatReports.OP_DETACH,
+          P12CombatReports.OP_DETACH_BY_CAT,
+          P12CombatReports.OP_REMOVE_FLOOR,
+          P12CombatReports.OP_ADD_FLOOR,
+          P12CombatReports.OP_CHANGE_FLOOR,
+          P12CombatReports.OP_DEADLY_GAUGE -> true;
       default -> false;
     };
   }
@@ -76,15 +113,48 @@ public final class L018CutsceneCombatGuard {
     return false;
   }
 
+  /**
+   * 仅校验无敌时间窗是否仍在硬超时上限内，不校验血量/护盾/伤害；
+   * 拥有真实战斗生命数据时请调用 {@link #verifyInvincibilityWindow(long, long, long, long, long, long)}。
+   */
   public Signal verifyInvincibilityWindow(long characterId, long nowMs) {
+    if (nowMs < 0L) {
+      return new Signal(Signal.Kind.HP, CUTSCENE_COMBAT_ALERT_WEIGHT, -1.0, 0.0, false);
+    }
     Optional<L018CutsceneLockManager_PR869.CutsceneLock> active =
         lockManager.activeLock(characterId, nowMs);
     if (active.isEmpty()) {
       return Signal.OK;
     }
-    long deadline = active.get().hardDeadlineMs();
+    long remain = active.get().hardDeadlineMs() - nowMs;
+    if (remain > L018CutsceneLockManager_PR869.MAX_HARD_TIMEOUT_MS) {
+      return new Signal(
+          Signal.Kind.HP,
+          CUTSCENE_COMBAT_ALERT_WEIGHT,
+          remain,
+          L018CutsceneLockManager_PR869.MAX_HARD_TIMEOUT_MS,
+          false);
+    }
+    return Signal.OK;
+  }
+
+  public Signal verifyInvincibilityWindow(
+      long characterId, long nowMs, long currentHp, long maxHp, long shield, long damage) {
+    if (maxHp < 0L || (currentHp >= 0L && currentHp > maxHp)) {
+      return new Signal(Signal.Kind.HP, CUTSCENE_COMBAT_ALERT_WEIGHT, currentHp, maxHp, false);
+    }
+    Optional<L018CutsceneLockManager_PR869.CutsceneLock> active =
+        lockManager.activeLock(characterId, nowMs);
+    long deadline =
+        active.map(L018CutsceneLockManager_PR869.CutsceneLock::hardDeadlineMs).orElse(0L);
     return CombatConsistencyValidator.health(
-        100L, 100L, 0L, 0L, deadline, nowMs, L018CutsceneLockManager_PR869.MAX_HARD_TIMEOUT_MS);
+        currentHp,
+        currentHp,
+        damage,
+        shield,
+        deadline,
+        nowMs,
+        L018CutsceneLockManager_PR869.MAX_HARD_TIMEOUT_MS);
   }
 
   public long blockedCount(long characterId) {

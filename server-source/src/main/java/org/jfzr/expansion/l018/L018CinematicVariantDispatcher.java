@@ -138,6 +138,10 @@ public final class L018CinematicVariantDispatcher {
     return QuestSceneIndex.status(xml, binary) == Status.MATCHED;
   }
 
+  public Optional<List<Line>> verifiedLines(String scriptId) {
+    return isBlank(scriptId) ? Optional.empty() : Optional.ofNullable(verifiedScripts.get(scriptId));
+  }
+
   public Optional<L018ResolvedCue> resolve(
       QuestRulesDao.Rule rule, Event event, String classCode) {
     String baseClassCode = resolveBaseClassCode(classCode);

@@ -89,16 +89,33 @@ return org.jfzr.expansion.l018.L018CinematicVariantDispatcher.moviePathForSector
 
 本文件提供次日人工合并时将 `org.jfzr.expansion.l018` 一键挂载到主干路由的最小 2 行注册代码片段。当前 PR 遵循 200 路零冲突写锁，未修改任何存量共享 `.java` 文件。
 
-## 1. 战斗入口拦截挂载（`CombatActionRouter.applySkillAndPublishMana`）
+## 1. 战斗入口统一前置守卫挂载（`CombatActionRouter` 与 `P12CombatReports`）
+
+`L018CutsceneCombatGuard.isGuardedCombatOpcode(int)` 已覆盖主干全量 36 条战斗写路径操作码（技能释放 `OP_USE_SKILL`、弹道命中 `OP_REQUEST_PROJECTILE_HIT`、清怪开传送门 `OP_STAGE_DESTROY (0x8C56)`、4 条 `OP_COMBAT_REPORT_*`、4 条 `combat.presentation`、复活 `OP_COMBAT_REVIVE (0xBF61)` 及 `P12CombatReports` 全部 24 条战斗状态/地面技/弹道/死亡/DPS 上报），且明确放行心跳、位置同步与过场确认帧。
+
+### 1.1 `CombatActionRouter` 统一前置守卫（含 `onDestroyActors`）
 
 文件：`server-source/src/main/java/org/jfzr/handler/CombatActionRouter.java`  
-位置：`applySkillAndPublishMana` 方法入口解析完 `payload` 之后、`StageCombatState.useSkill` 之前：
+位置：以下战斗写路径入口解析完基本会话后、执行状态写操作之前插入同一前置守卫：
+- `applySkillAndPublishMana`（`OP_USE_SKILL`）
+- `onProjectileHit`（`OP_REQUEST_PROJECTILE_HIT`）
+- `onCombatReport`（`OP_COMBAT_REPORT_04B1` / `2F74` / `493E` / `8FBC`）
+- `onDestroyActors`（`OP_STAGE_DESTROY` / `0x8C56`，阻断过场锁态下清怪结算与 `sendWarpGateOpen`）
+- `onCombatRecordOnly`（`combat.presentation`：`OP_CHANGE_STATUS` / `OP_START_STATUS_DELTA` / `OP_COMBAT_PRESENTATION_BF6A` / `OP_SKILL_ACTION_SYNC`）
+- `combat.revive` 路由处理器（`OP_COMBAT_REVIVE` / `0xBF61`，在 `ReviveSync.handle(...)` 之前）
 
 ```java
 if (!org.jfzr.expansion.l018.L018CutsceneCombatGuard.shared().allowCombatPacket(clientSession.characterId(), packet.opcode(), System.currentTimeMillis())) return;
 ```
 
-> 可选扩展：如需同步拦截弹道命中与伤害上报入口，可在 `onProjectileHit` 与 `onCombatReport` 入口复用同一行校验。
+### 1.2 `P12CombatReports` 统一前置守卫（覆盖 24 条 `combat.statusBuffAction` 上报）
+
+文件：`server-source/src/main/java/org/jfzr/feature/P12CombatReports.java`  
+位置：`P12CombatReports.handle(GameContext ctx, Session session, Packet packet)` 入口（或 `GameHandler` 中 `combat.statusBuffAction` 路由 lambda 入口），统一前置拦截全部 24 条地面技/弹道/Buff 剥离/觉醒槽/死亡/DPS 上报包：
+
+```java
+if (session != null && packet != null && !org.jfzr.expansion.l018.L018CutsceneCombatGuard.shared().allowCombatPacket(session.characterId(), packet.opcode(), System.currentTimeMillis())) return;
+```
 
 ## 2. 过场触发状态登记挂载（`QuestCinematicDispatcher`）
 
@@ -106,14 +123,16 @@ if (!org.jfzr.expansion.l018.L018CutsceneCombatGuard.shared().allowCombatPacket(
 位置：`emitSafely(QuestCinematicSink.Context ctx, DispatchCue cue)` 方法内 `sink.emit(ctx, cue)` 旁：
 
 ```java
-org.jfzr.expansion.l018.L018CutsceneLockManager.shared().asCinematicSink().emit(ctx, cue);
+org.jfzr.expansion.l018.L018CutsceneLockManager_PR869.shared().asCinematicSink().emit(ctx, cue);
 ```
+
+> 单人副本与时长估算说明：当 `session.dungeonRunId()` 为空且 `L018CutsceneLockManager_PR869.isCombatScene(session, cue)` 为真时，自动使用确定性回退键 `solo:<stageId>:<sectorId>` 上锁（城镇非战斗阶段跳过）；并依据已核验剧本台词时长估算 `authoredDurationMs`（受 `MAX_HARD_TIMEOUT_MS` 上限约束）。无敌血量一致性校验请调用 6 参重载 `verifyInvincibilityWindow(charId, nowMs, currentHp, maxHp, shield, damage)`，2 参重载仅作纯时间窗校验。
 
 ## 3. 生命周期清理与定时巡检建议（可选）
 
-- **断线 / 离房 / 切扇区清理**：在会话断线或退房回调处调用 `L018CutsceneLockManager.shared().onDisconnectOrStageExit(session.characterId())`，切扇区时调用 `onSectorChange(session.characterId(), session.dungeonRunId(), nextGeneration)`。
-- **周期巡检**：服务端启动时可调用 `L018CutsceneLockManager.shared().startPeriodicSweep(5_000L)`，停服时调用 `close()`；即使未启动定时线程，`isInvincible(...)` 与 `allowCombatPacket(...)` 也会执行惰性硬超时回收。
-- **回滚方式**：移除上述 2 行挂载代码即可完全恢复原路径，无数据库或协议结构变更。
+- **断线 / 离房 / 切扇区清理**：在会话断线或退房回调处调用 `L018CutsceneLockManager_PR869.shared().onDisconnectOrStageExit(session.characterId())`，切扇区时调用 `onSectorChange(session.characterId(), L018CutsceneLockManager_PR869.resolveRunKey(session), nextGeneration)`。
+- **周期巡检**：服务端启动时可调用 `L018CutsceneLockManager_PR869.shared().startPeriodicSweep(5_000L)`，停服时调用 `close()`；即使未启动定时线程，`isInvincible(...)` 与 `allowCombatPacket(...)` 也会执行惰性硬超时回收。
+- **回滚方式**：移除上述挂载代码即可完全恢复原路径，无数据库或协议结构变更。
 
 ---
 
