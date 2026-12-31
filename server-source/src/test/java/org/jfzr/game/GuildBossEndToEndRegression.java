@@ -51,6 +51,13 @@ public final class GuildBossEndToEndRegression {
           P12WaveRouter.shutdownBatchEngine(db);
         }
       }
+      try (Database db = new Database(dbPath.toString())) {
+        try {
+          verifyCrossGuildWeeklyLockAndZeroContribution(db);
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(db);
+        }
+      }
       System.out.println("PASS: GuildBossEndToEndRegression");
     } finally {
       Files.deleteIfExists(dbPath);
@@ -124,18 +131,22 @@ public final class GuildBossEndToEndRegression {
       st.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER,status_key TEXT,value INTEGER)");
       st.execute("CREATE TABLE IF NOT EXISTS character_novice_guild(character_id INTEGER PRIMARY KEY,state TEXT NOT NULL,updated_at INTEGER NOT NULL)");
       st.execute("CREATE TABLE IF NOT EXISTS character_protocol_identity(character_id INTEGER PRIMARY KEY, player_serial INTEGER NOT NULL)");
-      st.execute("INSERT INTO account(id,login) VALUES(1,'acc_master'),(2,'acc_member'),(3,'acc_novice'),(4,'acc_outsider')");
+      st.execute("INSERT INTO account(id,login) VALUES(1,'acc_master'),(2,'acc_member'),(3,'acc_novice'),(4,'acc_outsider'),(5,'acc_zero'),(6,'acc_guildb')");
       st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold,dia) VALUES"
           + "(101,1,0,'GuildMasterA',1,70,0,500000,10),"
           + "(102,2,0,'GuildMemberB',1,70,0,500000,10),"
           + "(103,3,0,'NoviceLeader',1,20,0,500000,10),"
-          + "(104,4,0,'OutsiderD',1,70,0,500000,10)");
-      st.execute("INSERT INTO character_protocol_identity VALUES(101,10001),(102,10002),(103,10003),(104,10004)");
+          + "(104,4,0,'OutsiderD',1,70,0,500000,10),"
+          + "(105,5,0,'ZeroContribC',1,70,0,500000,10),"
+          + "(106,6,0,'GuildMasterB',1,70,0,1000000,10)");
+      st.execute("INSERT INTO character_protocol_identity VALUES(101,10001),(102,10002),(103,10003),(104,10004),(105,10005),(106,10006)");
       st.execute("INSERT INTO game_guild(id,guild_id,master_character_id,level,capacity,novice) VALUES"
           + "(777,'AetherVanguard',101,1,30,0),"
-          + "(778,'NoviceGuild',103,5,100,1)");
+          + "(778,'NoviceGuild',103,5,100,1),"
+          + "(779,'CrimsonOrder',106,4,30,0)");
       st.execute("INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
-          + "(101,777,'MASTER',1000),(102,777,'NORMAL',1001),(103,778,'MASTER',1002)");
+          + "(101,777,'MASTER',1000),(102,777,'NORMAL',1001),(105,777,'NORMAL',1001),"
+          + "(103,778,'MASTER',1002),(106,779,'MASTER',1003)");
     }
   }
 
@@ -311,10 +322,10 @@ public final class GuildBossEndToEndRegression {
     try (GameContext ctx = new GameContext(
         config, db, org.jfzr.protocol.WaveSpawner.prepareResourceRoot(resRoot))) {
       List<GuildDao.Member> members = guildDao.members(777L);
-      check(members.size() == 2, "two guild members loaded");
+      check(members.size() == 3, "three guild members loaded");
       for (GuildDao.Member m : members) {
         Map<String, Object> projected = GuildSync.member(ctx, m);
-        long expected = m.character() == 101L ? 150L : 50L;
+        long expected = m.character() == 101L ? 150L : (m.character() == 102L ? 50L : 0L);
         check(Long.valueOf(expected).equals(projected.get("BossPoint")),
             "GuildSync.member projects real BossPoint=" + expected + " for char " + m.character());
       }
@@ -327,16 +338,73 @@ public final class GuildBossEndToEndRegression {
       Map<String, Object> myGuild = (Map<String, Object>) decoded.get("MyGuild");
       @SuppressWarnings("unchecked")
       List<Map<String, Object>> memberList = (List<Map<String, Object>>) myGuild.get("MemberList");
-      check(memberList.size() == 2, "GuildSync.info MemberList has 2 members");
+      check(memberList.size() == 3, "GuildSync.info MemberList has 3 members");
       for (Map<String, Object> entry : memberList) {
         @SuppressWarnings("unchecked")
         Map<String, Object> val = (Map<String, Object>) entry.get("Value");
         String playerId = (String) val.get("PlayerId");
         long bossPoint = ((Number) val.get("BossPoint")).longValue();
-        long expected = "GuildMasterA".equals(playerId) ? 150L : 50L;
+        long expected = "GuildMasterA".equals(playerId) ? 150L
+            : ("GuildMemberB".equals(playerId) ? 50L : 0L);
         check(bossPoint == expected, "GuildSync.info wire BossPoint matches DB for " + playerId);
       }
     }
+  }
+
+  private static void verifyCrossGuildWeeklyLockAndZeroContribution(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    Session zeroMember = session(105, "acc_zero");
+    Session hopper = session(101, "acc_master");
+    Session masterB = session(106, "acc_guildb");
+    long now = System.currentTimeMillis();
+
+    // 1. Zero-contribution member (105) in guild 777 did not inherit stage 1 clear and cannot claim reward
+    Map<String, Object> zeroInfo =
+        dispatchDecode(db, zeroMember, GuildExpeditionService.OP_GET_GUILD_BOSS_REWARD_INFO, new byte[0]);
+    check(Long.valueOf(0L).equals(zeroInfo.get("BossPoint")), "zero-contrib member BossPoint == 0");
+    check(Long.valueOf(0L).equals(zeroInfo.get("HighestClearedStageLevel")),
+        "zero-contrib member does not inherit HighestClearedStageLevel");
+    long zeroGoldBefore = gold(db, 105);
+    dispatchNoReply(db, zeroMember, GuildExpeditionService.OP_REWARD_GUILD_BOSS, new byte[0]);
+    check(gold(db, 105) == zeroGoldBefore, "zero-contrib member cannot claim guild boss reward");
+
+    // 2. Player 101 (already claimed stage 1 in guild 777) hops to guild 779
+    exec(db, "UPDATE guild_member SET guild_id=779, grade='NORMAL' WHERE character_id=101");
+
+    // Guild 779 summons and clears stage 1 with Player 101 participating
+    Map<String, Object> bSummon1 =
+        dispatchDecode(db, masterB, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new byte[0]);
+    check(((Number) bSummon1.get("Result")).intValue() == 0, "Guild 779 summons stage 1");
+    var bKill1 = GuildExpeditionService.recordGuildBossBattleResult(dao, 779, 101, 1_000_000L, now + 2000L);
+    check(bKill1.defeated(), "Guild 779 stage 1 cleared by hopper");
+
+    // Hopper sees RewardedLevel == 1 from character-level weekly lock and cannot re-claim stage 1
+    Map<String, Object> hopperInfo1 =
+        dispatchDecode(db, hopper, GuildExpeditionService.OP_GET_GUILD_BOSS_REWARD_INFO, new byte[0]);
+    check(Long.valueOf(1L).equals(hopperInfo1.get("RewardedLevel")),
+        "hopper RewardedLevel reflects cross-guild weekly lock == 1");
+    long hopperGoldBefore = gold(db, 101);
+    dispatchNoReply(db, hopper, GuildExpeditionService.OP_REWARD_GUILD_BOSS, new byte[0]);
+    dispatchNoReply(db, hopper, GuildExpeditionService.OP_REWARD_GUILD_BOSS,
+        new PacketWriter().u32(1).toByteArray());
+    check(gold(db, 101) == hopperGoldBefore,
+        "hopper cannot re-claim stage 1 reward in Guild 779 within same week");
+
+    // 3. Guild 779 summons and clears stage 2 -> hopper can claim ONLY stage 2 delta reward (+40,000 gold)
+    Map<String, Object> bSummon2 =
+        dispatchDecode(db, masterB, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new byte[0]);
+    check(((Number) bSummon2.get("Result")).intValue() == 0, "Guild 779 summons stage 2");
+    var bKill2 = GuildExpeditionService.recordGuildBossBattleResult(dao, 779, 101, 2_500_000L, now + 3000L);
+    check(bKill2.defeated(), "Guild 779 stage 2 cleared by hopper");
+
+    dispatchNoReply(db, hopper, GuildExpeditionService.OP_REWARD_GUILD_BOSS, new byte[0]);
+    check(gold(db, 101) == hopperGoldBefore + 40_000L,
+        "hopper claims only higher stage 2 reward (+40,000 gold)");
+
+    // Re-claiming stage 2 is blocked
+    dispatchNoReply(db, hopper, GuildExpeditionService.OP_REWARD_GUILD_BOSS, new byte[0]);
+    check(gold(db, 101) == hopperGoldBefore + 40_000L,
+        "hopper cannot re-claim stage 2 reward");
   }
 
   private record DecodedBossInfos(
