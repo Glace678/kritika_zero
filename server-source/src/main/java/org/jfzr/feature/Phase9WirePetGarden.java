@@ -68,12 +68,8 @@ final class Phase9WirePetGarden {
     return Math.max(0L, accountId);
   }
 
-  private static List<String> listAvailablePets(Connection connection, long owner) throws SQLException {
-    String one = pickAvailablePet(connection, owner);
-    return one == null || one.isBlank() ? List.of() : List.of(one);
-  }
-
-  private static String pickAvailablePet(Connection connection, long owner) throws SQLException {
+  private static List<String> listAvailablePets(Connection connection, long owner)
+      throws SQLException {
     StringBuilder sql =
         new StringBuilder(
             "SELECT c.collection_id FROM p4_account_collection c"
@@ -115,7 +111,7 @@ final class Phase9WirePetGarden {
         }
       }
     }
-    return pets.isEmpty() ? null : pets.getFirst();
+    return pets;
   }
 
   private static PetCandidate selectPetForArea(

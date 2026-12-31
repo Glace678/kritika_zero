@@ -389,3 +389,30 @@ javac --release 21 -encoding UTF-8 \
 java -Xmx256m -cp "build/test-classes:build/server.jar:../app/lib/*" \
   org.jfzr.expansion.L014PetitionFloodAndInjectionTest
 ```
+
+---
+
+## 解禁窗口基线回归一键修复清单
+
+为守护 R4 批量合并后暴露的三处基线回归断点，L014 独占路径已沉淀镜像守护测试 `server-source/src/test/java/org/jfzr/expansion/L014BaselineGuardTest.java`，并在解禁窗口按以下精确行号完成 3 项存量补丁：
+
+| 序号 | 存量文件与精确行号 | 根因说明 | 修复动作 |
+| --- | --- | --- | --- |
+| 1 | `server-source/src/test/java/LoopG09TitleSnapshotCombatPowerRegression.java:223,821` | PR #1734（`bbf8edf52`）将 `TitleLifecycle.stackedExpiry` 饱和上限改为 `TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC`，第 223 行与第 821 行仍断言旧上限 `Long.MAX_VALUE` | 导入 `TitleLifecycle`，将 `clamped == Long.MAX_VALUE` 与 `saturated == Long.MAX_VALUE` 更新为 `TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC` |
+| 2 | `server-source/src/main/java/org/jfzr/data/dao/InventorySerialAllocator.java:210,225-233` 与 `server-source/src/test/java/org/jfzr/feature/Phase9PetExpeditionRegression.java:226-229,620-632,694-704` | `computeLiveNext` / `isUidOccupied` 未探测 `character_inventory.item_serial_hi` 列存在性，在精简表上抛 `SQLITE_ERROR: no such column: item_serial_hi`；合并提交 `cbb5a7693` 在 `Phase9PetExpeditionRegression` 残留已被 `80c2520e6` 取代的旧 `p9_goods` 断言 | `InventorySerialAllocator` 先以 `PRAGMA table_info(character_inventory)` 探测 `item_serial_hi`，缺列时降级为 `SELECT COALESCE(MAX(item_serial), 0) FROM character_inventory`（不改生产库 64 位高位逻辑）；同步为 `seedDatabase` 补齐 `item_serial_hi` 列并清理 `:620`/`:694` 矛盾断言 |
+| 3 | `server-source/src/main/java/org/jfzr/feature/Phase9WirePetGarden.java:71-74` | 合并提交 `4d99c496c` 将 `listAvailablePets` 截断为仅返回单元素 `pickAvailablePet`，导致 `selectPetForArea` 丧失多宠魅力择优能力 | 恢复 `listAvailablePets` 返回全部未被占用（未远征/未召唤/未骑乘）的可用宠物列表，并保持 `ORDER BY c.collection_id`（`pet_id ASC`）确定性排序 |
+
+### 基线守护与回归验证命令
+
+```bash
+JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+javac --release 21 -encoding UTF-8 -sourcepath server-source/src/test/java \
+  -cp "server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)" \
+  -d /tmp/l014-guard \
+  server-source/src/test/java/org/jfzr/expansion/L014BaselineGuardTest.java \
+  server-source/src/test/java/LoopG09TitleSnapshotCombatPowerRegression.java \
+  server-source/src/test/java/org/jfzr/feature/Phase9PetExpeditionRegression.java
+LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/l014-guard:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)" org.jfzr.expansion.L014BaselineGuardTest
+LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/l014-guard:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)" LoopG09TitleSnapshotCombatPowerRegression
+LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/l014-guard:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)" org.jfzr.feature.Phase9PetExpeditionRegression
+```
