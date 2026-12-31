@@ -40,9 +40,11 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.SocialBody;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
 import org.jfzr.world.stage.StageReferences;
@@ -173,6 +175,8 @@ public final class StageLobbyStateStore {
       String npcId, String sourceTable, String baseNpcId, String rank, int level, double maxHp) {}
 
   private record StaticNpcLookup(boolean catalogPresent, NpcTransformProfile profile) {}
+
+  private record ResolvedTransformTarget(int targetSerial, boolean identityChanged) {}
 
   public static void ensureSchema(Connection conn) throws SQLException {
     try (Statement stmt = conn.createStatement()) {
@@ -405,20 +409,30 @@ public final class StageLobbyStateStore {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
-    String npcId = P12WireDecoders.tryReadWideStringAt(body, 0).trim();
-    int moveOffset = P12WireDecoders.nextWideStringOffset(body, 0);
-    boolean movePos = moveOffset > 0 && moveOffset < body.length && (body[moveOffset] & 0xFF) != 0;
     if (dao == null
         || dao.database() == null
         || characterId <= 0
+        || clientSession == null
+        || clientSession.isRevoked()
+        || clientSession.characterId() != characterId
         || !isInCombatDungeon(clientSession)
-        || !isValidStageId(npcId)) {
+        || packet == null) {
       rejectTransformMonster(overrides);
       return;
     }
-    StaticNpcLookup staticLookup = lookupStaticNpcProfile(dao, npcId);
+    Packet businessPacket = unwrapTransformBusinessPacket(clientSession, packet);
+    if (businessPacket == null) {
+      rejectTransformMonster(overrides);
+      return;
+    }
     boolean liveSession = clientSession.channel() != null;
+    TransformRequest request = parseTransformRequest(businessPacket.body(), liveSession);
+    if (request == null) {
+      rejectTransformMonster(overrides);
+      return;
+    }
+    String npcId = request.npcId();
+    StaticNpcLookup staticLookup = lookupStaticNpcProfile(dao, npcId);
     if (staticLookup.catalogPresent() && staticLookup.profile() == null) {
       rejectTransformMonster(overrides);
       return;
@@ -427,16 +441,57 @@ public final class StageLobbyStateStore {
       rejectTransformMonster(overrides);
       return;
     }
-    int targetSerial =
-        resolveTransformTargetSerial(dao, clientSession, npcId, staticLookup, liveSession);
-    if (targetSerial < 0) {
+    ResolvedTransformTarget resolved =
+        resolveTransformTarget(dao, clientSession, npcId, staticLookup, liveSession);
+    if (resolved.targetSerial() < 0) {
       rejectTransformMonster(overrides);
       return;
     }
-    applyTransformMonster(dao, characterId, clientSession, targetSerial, npcId, staticLookup.profile(), movePos);
+    applyTransformMonster(
+        dao,
+        characterId,
+        clientSession,
+        resolved,
+        npcId,
+        staticLookup.profile(),
+        request.movePosition());
     overrides.put("IsValiationPass", true);
-    overrides.put("IsMovePosition", movePos);
+    overrides.put("IsMovePosition", request.movePosition());
     overrides.put("NpcId", npcId);
+  }
+
+  private record TransformRequest(String npcId, boolean movePosition) {}
+
+  private static Packet unwrapTransformBusinessPacket(Session clientSession, Packet packet) {
+    try {
+      return SocialBody.businessPacket(clientSession, packet);
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      return null;
+    }
+  }
+
+  private static TransformRequest parseTransformRequest(byte[] body, boolean liveSession) {
+    int moveOffset = P12WireDecoders.nextWideStringOffset(body, 0);
+    if (moveOffset <= 0) {
+      return null;
+    }
+    int remaining = body.length - moveOffset;
+    if (remaining != 0 && remaining != 1) {
+      return null;
+    }
+    boolean movePos = false;
+    if (remaining == 1) {
+      int flag = body[moveOffset] & 0xFF;
+      if (liveSession && flag != 0 && flag != 1) {
+        return null;
+      }
+      movePos = flag != 0;
+    }
+    String npcId = P12WireDecoders.tryReadWideStringAt(body, 0).trim();
+    if (!isValidStageId(npcId)) {
+      return null;
+    }
+    return new TransformRequest(npcId, movePos);
   }
 
   public static String resolveCombatTransformNpcId(
@@ -1604,7 +1659,7 @@ public final class StageLobbyStateStore {
     }
   }
 
-  private static int resolveTransformTargetSerial(
+  private static ResolvedTransformTarget resolveTransformTarget(
       P12WaveStateDao dao,
       Session clientSession,
       String npcId,
@@ -1612,46 +1667,202 @@ public final class StageLobbyStateStore {
       boolean liveSession) {
     List<Integer> alive = collectAliveCombatSerials(clientSession);
     if (!alive.isEmpty()) {
-      try (Connection conn = dao.database().open()) {
-        for (int serial : alive) {
-          String sourceNpcId = clientSession.questNpcId(serial);
-          if (isAllowedTransformMapping(conn, sourceNpcId, npcId, staticLookup.profile())) {
-            return serial;
-          }
+      for (int serial : alive) {
+        String sourceNpcId = clientSession.questNpcId(serial);
+        if (npcId.equals(sourceNpcId)) {
+          return new ResolvedTransformTarget(serial, false);
         }
-        return -1;
-      } catch (SQLException failure) {
-        throw new IllegalStateException("Failed to verify monster transform mapping", failure);
       }
+      if (staticLookup.profile() == null) {
+        return new ResolvedTransformTarget(-1, false);
+      }
+      return matchRuleBTransformTarget(dao, clientSession, alive, npcId, staticLookup.profile());
     }
     boolean roomHasTrackedMonsters = hasTrackedCombatMonsters(clientSession);
-    if (liveSession || staticLookup.catalogPresent() || roomHasTrackedMonsters) {
-      return -1;
+    if (!liveSession && !staticLookup.catalogPresent() && !roomHasTrackedMonsters) {
+      return new ResolvedTransformTarget(0, false);
     }
-    return 0;
+    return new ResolvedTransformTarget(-1, false);
   }
 
-  private static boolean isAllowedTransformMapping(
+  private static ResolvedTransformTarget matchRuleBTransformTarget(
+      P12WaveStateDao dao,
+      Session clientSession,
+      List<Integer> alive,
+      String targetNpcId,
+      NpcTransformProfile targetProfile) {
+    try (Connection conn = dao.database().open()) {
+      if (!isAllowedInCurrentStagePool(conn, clientSession, targetNpcId, targetProfile)) {
+        return new ResolvedTransformTarget(-1, false);
+      }
+      for (int serial : alive) {
+        String sourceNpcId = clientSession.questNpcId(serial);
+        if (isAllowedRuleBMapping(conn, sourceNpcId, targetNpcId, targetProfile)) {
+          return new ResolvedTransformTarget(serial, true);
+        }
+      }
+      return new ResolvedTransformTarget(-1, false);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to verify monster transform mapping", failure);
+    }
+  }
+
+  private static boolean isAllowedRuleBMapping(
       Connection conn, String sourceNpcId, String targetNpcId, NpcTransformProfile targetProfile)
       throws SQLException {
     if (sourceNpcId == null || sourceNpcId.isBlank() || targetNpcId == null || targetNpcId.isBlank()) {
       return false;
     }
-    if (sourceNpcId.equals(targetNpcId)) {
-      return true;
-    }
-    String targetBase = targetProfile == null ? "" : targetProfile.baseNpcId();
-    if (!targetBase.isBlank() && sourceNpcId.equals(targetBase)) {
-      return true;
-    }
     NpcTransformProfile sourceProfile = lookupStaticNpcProfileOnConn(conn, sourceNpcId);
-    if (sourceProfile != null && !sourceProfile.baseNpcId().isBlank()) {
-      if (targetNpcId.equals(sourceProfile.baseNpcId())
-          || (!targetBase.isBlank() && sourceProfile.baseNpcId().equals(targetBase))) {
-        return true;
-      }
+    if (isSameLineageNonEscalating(sourceProfile, sourceNpcId, targetProfile)) {
+      return true;
     }
     return hasExplicitTransformWhitelist(conn, sourceNpcId, targetNpcId);
+  }
+
+  private static boolean isSameLineageNonEscalating(
+      NpcTransformProfile sourceProfile, String sourceNpcId, NpcTransformProfile targetProfile) {
+    if (sourceProfile == null || targetProfile == null) {
+      return false;
+    }
+    String targetBase = targetProfile.baseNpcId() == null ? "" : targetProfile.baseNpcId().trim();
+    String sourceBase = sourceProfile.baseNpcId() == null ? "" : sourceProfile.baseNpcId().trim();
+    boolean sameLineage =
+        targetBase.equals(sourceNpcId)
+            || sourceBase.equals(targetProfile.npcId())
+            || (!sourceBase.isBlank() && sourceBase.equals(targetBase));
+    if (!sameLineage) {
+      return false;
+    }
+    if (!isNonEscalatingRank(sourceProfile.rank(), targetProfile.rank())) {
+      return false;
+    }
+    if (sourceProfile.level() > 0 && targetProfile.level() > 0) {
+      return targetProfile.level() <= sourceProfile.level();
+    }
+    return true;
+  }
+
+  private static boolean isNonEscalatingRank(String sourceRank, String targetRank) {
+    int sourceTier = rankTier(sourceRank);
+    int targetTier = rankTier(targetRank);
+    if (sourceTier < 0 || targetTier < 0) {
+      String normSource = sourceRank == null ? "" : sourceRank.trim().toUpperCase(Locale.ROOT);
+      String normTarget = targetRank == null ? "" : targetRank.trim().toUpperCase(Locale.ROOT);
+      return normSource.equals(normTarget);
+    }
+    return targetTier <= sourceTier;
+  }
+
+  private static int rankTier(String rank) {
+    if (rank == null || rank.isBlank()) {
+      return 0;
+    }
+    String normalized = rank.trim().toUpperCase(Locale.ROOT);
+    return switch (normalized) {
+      case "NORMAL" -> 0;
+      case "ELITE", "CHAMPION" -> 1;
+      case "NAMED" -> 2;
+      case "BOSS" -> 3;
+      default -> -1;
+    };
+  }
+
+  private static boolean isAllowedInCurrentStagePool(
+      Connection conn, Session clientSession, String targetNpcId, NpcTransformProfile targetProfile)
+      throws SQLException {
+    boolean hasStagePoolTables =
+        tableExists(conn, "StageInfo")
+            && tableExists(conn, "Sector")
+            && tableExists(conn, "PopInfo");
+    if (!hasStagePoolTables) {
+      return true;
+    }
+    Set<String> pool = collectCurrentStageMonsterPool(conn, clientSession);
+    if (pool.contains(targetNpcId)) {
+      return true;
+    }
+    String targetBase = targetProfile.baseNpcId() == null ? "" : targetProfile.baseNpcId().trim();
+    return !targetBase.isBlank() && pool.contains(targetBase);
+  }
+
+  private static Set<String> collectCurrentStageMonsterPool(Connection conn, Session clientSession)
+      throws SQLException {
+    Set<String> pool = new LinkedHashSet<>();
+    for (String baseId : clientSession.baseNpcIds()) {
+      if (baseId != null && !baseId.isBlank()) {
+        pool.add(baseId.trim());
+      }
+    }
+    String stageId = clientSession.currentStage() == null ? "" : clientSession.currentStage().trim();
+    if (stageId.isEmpty()) {
+      return pool;
+    }
+    List<String> sectorIds = resolveCandidateSectorIds(conn, clientSession, stageId);
+    boolean hasWaveTables =
+        tableExists(conn, "AdditionalNpcPopInfo")
+            && tableExists(conn, "AdditionalNpcPopInfosType")
+            && tableExists(conn, "PopGroupInfo");
+    for (String sectorId : sectorIds) {
+      addSectorMonstersToPool(conn, stageId, sectorId, hasWaveTables, pool);
+    }
+    return pool;
+  }
+
+  private static List<String> resolveCandidateSectorIds(
+      Connection conn, Session clientSession, String stageId) throws SQLException {
+    String combatSector = clientSession.combatSector();
+    if (combatSector != null && !combatSector.isBlank()) {
+      return List.of(combatSector.trim());
+    }
+    String entrySector = clientSession.entrySector();
+    if (entrySector != null && !entrySector.isBlank()) {
+      return List.of(entrySector.trim());
+    }
+    List<String> sectors = new ArrayList<>();
+    String sql =
+        "SELECT s.Id FROM StageInfo t JOIN Sector s "
+            + "ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(t.row_id AS TEXT) "
+            + "WHERE t.Id=? ORDER BY t.row_id, s.row_id";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, stageId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String sectorId = rs.getString(1);
+          if (sectorId != null && !sectorId.isBlank()) {
+            sectors.add(sectorId.trim());
+          }
+        }
+      }
+    }
+    return sectors;
+  }
+
+  private static void addSectorMonstersToPool(
+      Connection conn,
+      String stageId,
+      String sectorId,
+      boolean hasWaveTables,
+      Set<String> pool) {
+    long sectorRowId = SdbSectorReader.sectorRowId(conn, stageId, sectorId);
+    if (sectorRowId < 0L) {
+      return;
+    }
+    for (SdbSectorReader.Pop pop : SdbSectorReader.popInfos(conn, sectorRowId)) {
+      if (pop.npcId() != null && !pop.npcId().isBlank()) {
+        pool.add(pop.npcId().trim());
+      }
+    }
+    if (!hasWaveTables) {
+      return;
+    }
+    for (SdbSectorReader.WaveGroup group : SdbSectorReader.waveGroups(conn, stageId, sectorId)) {
+      for (SdbSectorReader.WaveEntry entry : group.entries()) {
+        if (entry.npcId() != null && !entry.npcId().isBlank()) {
+          pool.add(entry.npcId().trim());
+        }
+      }
+    }
   }
 
   private static NpcTransformProfile lookupStaticNpcProfileOnConn(Connection conn, String npcId)
@@ -1708,52 +1919,109 @@ public final class StageLobbyStateStore {
       P12WaveStateDao dao,
       int characterId,
       Session clientSession,
-      int targetSerial,
+      ResolvedTransformTarget resolved,
       String npcId,
       NpcTransformProfile profile,
       boolean movePos) {
+    int targetSerial = resolved.targetSerial();
     double profileMaxHp = profile == null ? 0.0 : profile.maxHp();
     int npcLevel = profile == null ? 0 : profile.level();
-    if (targetSerial > 0 && isCombatReadable(clientSession)) {
-      clientSession.stageRoom().combat().applyMonsterTransform(targetSerial, npcId, profileMaxHp, npcLevel);
-    }
     String stageId = clientSession.currentStage().trim();
     String runKey = resolveStageRunKey(clientSession);
     String sourceTable = profile == null ? "" : profile.sourceTable();
     String baseNpcId = profile == null ? "" : profile.baseNpcId();
     String npcRank = profile == null ? "" : profile.rank();
     long now = System.currentTimeMillis();
+    int moveFlag = movePos ? 1 : 0;
     dao.runAtomic(
         true,
         conn -> {
           ensureSchema(conn);
-          String sql =
-              "INSERT INTO g12_stage_transform_state "
-                  + "(character_id, run_key, stage_id, target_serial, npc_id, source_table, "
-                  + "base_npc_id, npc_rank, npc_level, move_position, updated_at) "
-                  + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                  + "ON CONFLICT(character_id, run_key) DO UPDATE SET stage_id = excluded.stage_id, "
-                  + "target_serial = excluded.target_serial, npc_id = excluded.npc_id, "
-                  + "source_table = excluded.source_table, base_npc_id = excluded.base_npc_id, "
-                  + "npc_rank = excluded.npc_rank, npc_level = excluded.npc_level, "
-                  + "move_position = excluded.move_position, updated_at = excluded.updated_at";
-          try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setInt(1, characterId);
-            ps.setString(2, runKey);
-            ps.setString(3, stageId);
-            ps.setInt(4, targetSerial);
-            ps.setString(5, npcId);
-            ps.setString(6, sourceTable);
-            ps.setString(7, baseNpcId);
-            ps.setString(8, npcRank);
-            ps.setInt(9, npcLevel);
-            ps.setInt(10, movePos ? 1 : 0);
-            ps.setLong(11, now);
-            ps.executeUpdate();
-          }
+          upsertStageTransformStateOnConn(
+              conn,
+              characterId,
+              runKey,
+              stageId,
+              targetSerial,
+              npcId,
+              sourceTable,
+              baseNpcId,
+              npcRank,
+              npcLevel,
+              moveFlag,
+              now);
+          upsertProgressionStateOnConn(
+              conn, characterId, "active_transform_monster", npcId, moveFlag, now);
           return null;
         });
-    dao.upsertProgressionState(characterId, "active_transform_monster", npcId, movePos ? 1 : 0);
+    if (targetSerial > 0 && resolved.identityChanged() && isCombatReadable(clientSession)) {
+      clientSession.stageRoom().combat().applyMonsterTransform(targetSerial, npcId, profileMaxHp, npcLevel);
+    }
+  }
+
+  private static void upsertStageTransformStateOnConn(
+      Connection conn,
+      int characterId,
+      String runKey,
+      String stageId,
+      int targetSerial,
+      String npcId,
+      String sourceTable,
+      String baseNpcId,
+      String npcRank,
+      int npcLevel,
+      int moveFlag,
+      long now)
+      throws SQLException {
+    String sql =
+        "INSERT INTO g12_stage_transform_state "
+            + "(character_id, run_key, stage_id, target_serial, npc_id, source_table, "
+            + "base_npc_id, npc_rank, npc_level, move_position, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, run_key) DO UPDATE SET stage_id = excluded.stage_id, "
+            + "target_serial = excluded.target_serial, npc_id = excluded.npc_id, "
+            + "source_table = excluded.source_table, base_npc_id = excluded.base_npc_id, "
+            + "npc_rank = excluded.npc_rank, npc_level = excluded.npc_level, "
+            + "move_position = excluded.move_position, updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, runKey);
+      ps.setString(3, stageId);
+      ps.setInt(4, targetSerial);
+      ps.setString(5, npcId);
+      ps.setString(6, sourceTable);
+      ps.setString(7, baseNpcId);
+      ps.setString(8, npcRank);
+      ps.setInt(9, npcLevel);
+      ps.setInt(10, moveFlag);
+      ps.setLong(11, now);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void upsertProgressionStateOnConn(
+      Connection conn,
+      int characterId,
+      String stateKey,
+      String stateValue,
+      int levelValue,
+      long now)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value = excluded.state_value, level_value = excluded.level_value, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, stateKey);
+      ps.setString(3, stateValue == null ? "" : stateValue);
+      ps.setInt(4, levelValue);
+      ps.setLong(5, now);
+      ps.executeUpdate();
+    }
   }
 
   static boolean isCombatReadable(Session session) {

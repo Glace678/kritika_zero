@@ -466,7 +466,11 @@ public final class StageIntrusionSummonTransformRegression {
       byte[] spoofBody =
           new PacketWriter().bytes(RoleListBuilder.wstr("QuestBoss_999")).u8(1).toByteArray();
       Map<String, Object> spoofReply =
-          dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, spoofBody);
+          dispatchAndDecode(
+              db,
+              liveHero,
+              P12CombatStageService.OP_TRANSFORM_MONSTER,
+              wrapNativeEnvelope(P12CombatStageService.OP_TRANSFORM_MONSTER, spoofBody));
       check(
           Boolean.FALSE.equals(spoofReply.get("IsValiationPass"))
               && "Mob_Slime01".equals(liveHero.questNpcId(900301)),
@@ -474,16 +478,58 @@ public final class StageIntrusionSummonTransformRegression {
 
       byte[] validBody =
           new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(0).toByteArray();
-      Map<String, Object> validReply =
+      Map<String, Object> bareLiveReply =
           dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, validBody);
+      check(
+          Boolean.FALSE.equals(bareLiveReply.get("IsValiationPass"))
+              && "Mob_Slime01".equals(liveHero.questNpcId(900301)),
+          "online 0xD509 rejects bare payload without NativeRequestEnvelope");
+
+      Map<String, Object> validReply =
+          dispatchAndDecode(
+              db,
+              liveHero,
+              P12CombatStageService.OP_TRANSFORM_MONSTER,
+              wrapNativeEnvelope(P12CombatStageService.OP_TRANSFORM_MONSTER, validBody));
       check(
           Boolean.TRUE.equals(validReply.get("IsValiationPass"))
               && "Mob_Slime01".equals(liveHero.questNpcId(900301))
               && Math.abs(liveHero.stageRoom().combat().monsterMaxHp(900301) - 3000.0) < 0.01,
-          "online 0xD509 accepts whitelisted transform without overwriting questNpc");
+          "online 0xD509 accepts enveloped whitelisted transform without overwriting questNpc");
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload) {
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    body[payload.length] = 0;
+    int total = 6 + body.length;
+    int stream = 21984;
+    int crc = 0;
+    int[] header = {
+      total & 0xFF, (total >>> 8) & 0xFF,
+      stream & 0xFF, (stream >>> 8) & 0xFF,
+      opcode & 0xFF, (opcode >>> 8) & 0xFF
+    };
+    for (int b : header) {
+      crc = crcStep(crc, b);
+    }
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crcStep(crc, body[i] & 0xFF);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return body;
+  }
+
+  private static int crcStep(int crc, int input) {
+    int val = ((crc >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      val = ((val << 1) ^ ((val & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((crc << 8) & 0xFFFF) ^ val;
   }
 
   private static void verifyLiveSessionFailClosedWithoutNpcTable(Path liveDbPath) throws Exception {
