@@ -25,6 +25,13 @@ import org.jfzr.session.Session;
 import org.slf4j.LoggerFactory;
 
 public final class StageSettlementSync {
+  public enum OpenResult {
+    OPENED,
+    SKIPPED,
+    REJECTED,
+    RETRYABLE_FAILURE
+  }
+
   private final GameContext context;
   private final StageSettlementDao rewards;
   private final org.jfzr.balance.RunMetrics.Weights scoreWeights;
@@ -39,57 +46,84 @@ public final class StageSettlementSync {
     this.rewards = new StageSettlementDao(inputContext.database());
   }
 
-  public void open(Session session) {
-    if (!scene(session) || !session.stageRoom().combat().isBossSector(session)
+  public OpenResult open(Session session) {
+    if (!session.stageRoom().combat().isBossSector(session)
         || !session.stageRoom().combat().settlementDone()) {
-      return;
+      return OpenResult.SKIPPED;
     }
-    String runId = session.dungeonRunId();
-    if (runId == null || runId.isBlank()) {
-      LoggerFactory.getLogger(StageSettlementSync.class).warn(
-          "[settlement] open rejected due to missing dungeonRunId character={} stage={} sector={}",
-          session.characterId(), session.currentStage(), session.combatSector());
-      return;
-    }
-    long role = session.characterId();
-    var prior = rewards.find(role, runId);
-    var metrics = settlementMetrics(session, rewards.findPerformance(role, runId));
-    String rank = displayRank(prior, metrics);
-    StageSettlementDao.PreparedOpen opened = prepareAtomicOpen(session, role, runId, rank, metrics);
-    if (opened == null) {
-      return;
-    }
-    var committed = rewards.findPerformance(role, runId);
-    if (committed != null) {
-      metrics = committed;
-    }
-    var character = context.characters().findById(role);
-    if (opened.licenseRecorded()) {
-      StageLicenseSync.publish(context, session);
-    }
-    long score = metrics == null ? 0 : metrics.score();
-    publishClear(session, character, opened.run(), metrics, score, Collections.nCopies(17, 0L), rank);
-  }
-
-  private StageSettlementDao.PreparedOpen prepareAtomicOpen(Session session, long role,
-      String runId, String rank, org.jfzr.balance.RunMetrics.Snapshot metrics) {
     try {
-      String difficulty = context.stageLicenses().difficulty(session.dungeonDifficulty());
-      return rewards.prepareOpen(role, runId, session.currentStage(), difficulty, rank, 4, metrics,
-          DailyMissionSync.forStageSettlement(context));
+      if (!scene(session)) {
+        return OpenResult.SKIPPED;
+      }
+      String runId = session.dungeonRunId();
+      if (runId == null || runId.isBlank()) {
+        LoggerFactory.getLogger(StageSettlementSync.class).warn(
+            "[settlement] open rejected due to missing dungeonRunId character={} stage={} sector={}",
+            session.characterId(), session.currentStage(), session.combatSector());
+        return OpenResult.REJECTED;
+      }
+      return openForRun(session, runId);
     } catch (StageSettlementDao.RewardConfigurationException missingConfiguration) {
       LoggerFactory.getLogger(StageSettlementSync.class).warn(
           "[settlement] configured rewards unavailable for stage={} difficulty={}: {}",
           session.currentStage(), session.dungeonDifficulty(), missingConfiguration.getMessage());
       context.sendPacket(session, new Packet(3695, RoleListBuilder.wstr("当前副本奖励配置不完整，请联系管理员核对奖励表")));
-      return null;
+      return OpenResult.REJECTED;
     } catch (RuntimeException failure) {
-      LoggerFactory.getLogger(StageSettlementSync.class).warn(
-          "[settlement] atomic open failed character={} run={} stage={} difficulty={}: {}",
-          role, runId, session.currentStage(), session.dungeonDifficulty(), failure.getMessage(),
-          failure);
-      return null;
+      return classifyOpenFailure(session, failure);
     }
+  }
+
+  private OpenResult openForRun(Session session, String runId) {
+    long role = session.characterId();
+    var prior = rewards.find(role, runId);
+    var metrics = settlementMetrics(session, rewards.findPerformance(role, runId));
+    String rank = displayRank(prior, metrics);
+    String difficulty = context.stageLicenses().difficulty(session.dungeonDifficulty());
+    StageSettlementDao.PreparedOpen opened =
+        rewards.prepareOpen(
+            role,
+            runId,
+            session.currentStage(),
+            difficulty,
+            rank,
+            4,
+            metrics,
+            DailyMissionSync.forStageSettlement(context));
+    var committed = rewards.findPerformance(role, runId);
+    if (committed != null) {
+      metrics = committed;
+    }
+    var character = context.characters().findById(role);
+    if (character == null) {
+      return OpenResult.SKIPPED;
+    }
+    if (opened.licenseRecorded()) {
+      StageLicenseSync.publish(context, session);
+    }
+    long score = metrics == null ? 0 : metrics.score();
+    publishClear(session, character, opened.run(), metrics, score, Collections.nCopies(17, 0L), rank);
+    return OpenResult.OPENED;
+  }
+
+  private OpenResult classifyOpenFailure(Session session, RuntimeException failure) {
+    if (isDeterministicRejection(failure)) {
+      LoggerFactory.getLogger(StageSettlementSync.class).warn(
+          "[settlement] atomic open rejected character={} run={} stage={} difficulty={}: {}",
+          session.characterId(), session.dungeonRunId(), session.currentStage(),
+          session.dungeonDifficulty(), failure.getMessage(), failure);
+      return OpenResult.REJECTED;
+    }
+    LoggerFactory.getLogger(StageSettlementSync.class).warn(
+        "[settlement] atomic open failed character={} run={} stage={} difficulty={}: {}",
+        session.characterId(), session.dungeonRunId(), session.currentStage(),
+        session.dungeonDifficulty(), failure.getMessage(), failure);
+    return OpenResult.RETRYABLE_FAILURE;
+  }
+
+  private static boolean isDeterministicRejection(RuntimeException failure) {
+    return failure instanceof IllegalArgumentException
+        || failure.getCause() instanceof IllegalArgumentException;
   }
 
   private String displayRank(

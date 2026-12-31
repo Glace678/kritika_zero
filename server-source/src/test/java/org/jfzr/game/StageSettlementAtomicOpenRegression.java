@@ -8,11 +8,13 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -25,6 +27,8 @@ import org.jfzr.data.Database;
 import org.jfzr.data.StageSettlementMigration;
 import org.jfzr.data.dao.StageSettlementDao;
 import org.jfzr.feature.DailyMissionSync;
+import org.jfzr.handler.CombatActionRouter;
+import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.StageCombatState;
@@ -64,7 +68,8 @@ public final class StageSettlementAtomicOpenRegression {
       verifyScenarioAMissingRunIdFailClosed(sync, session, channel, db);
       verifyScenarioBAtomicRollbackAndErrorSeparation(ctx, sync, dao, session, channel, db);
       verifyScenarioCReplayConcurrencyAndCrossProtocolMutex(sync, dao, session, channel, db);
-      System.out.println("PASS StageSettlementAtomicOpenRegression all scenarios (A/B/C) verified");
+      verifyScenarioDRouterTransientRollbackAndRejectionSeparation();
+      System.out.println("PASS StageSettlementAtomicOpenRegression all scenarios (A/B/C/D) verified");
     } finally {
       channel.finishAndReleaseAll();
       if (ctx != null) {
@@ -86,7 +91,9 @@ public final class StageSettlementAtomicOpenRegression {
       long hitsBefore = session.stageRoom().metrics().questEvidence().hits();
       require(hitsBefore == 1L, "precondition: RunMetrics hits must be 1");
 
-      sync.open(session);
+      var openResult = sync.open(session);
+      require(openResult == StageSettlementSync.OpenResult.REJECTED,
+          "missing/blank dungeonRunId must return REJECTED, got " + openResult);
 
       require(java.util.Objects.equals(badRunId, session.dungeonRunId()),
           "missing/blank dungeonRunId must remain unchanged");
@@ -121,7 +128,9 @@ public final class StageSettlementAtomicOpenRegression {
     // B4: 奖励表配置缺失 -> 仅此类配置异常下发 3695 提示文本，且不下发 CLEAR、不残留行。
     session.currentStage(STAGE_NO_RULE);
     session.dungeonRunId("run-b4-missing-rule");
-    sync.open(session);
+    var configResult = sync.open(session);
+    require(configResult == StageSettlementSync.OpenResult.REJECTED,
+        "missing reward config must return REJECTED, got " + configResult);
     List<Integer> configOps = drainOpcodes(channel);
     require(configOps.contains(3695) && !configOps.contains(StageSettlementCodec.CLEAR),
         "missing reward config must send 3695 notice only, got " + configOps);
@@ -141,7 +150,9 @@ public final class StageSettlementAtomicOpenRegression {
       assertZeroSettlementRows(db, runPrefix + " dao");
       session.dungeonRunId(runPrefix + "-sync");
       session.stageRoom().metrics().kill(2000L);
-      sync.open(session);
+      var openResult = sync.open(session);
+      require(openResult == StageSettlementSync.OpenResult.RETRYABLE_FAILURE,
+          runPrefix + " DB failure must return RETRYABLE_FAILURE, got " + openResult);
       assertZeroSettlementRows(db, runPrefix + " sync");
       require(drainOpcodes(channel).isEmpty(), runPrefix + " DB failure must not emit 3695 or CLEAR");
     } finally {
@@ -157,7 +168,9 @@ public final class StageSettlementAtomicOpenRegression {
     session.stageRoom().metrics().kill(4000L);
 
     // 首次 open：单事务原子提交盘面、表现分、执照与日常。
-    sync.open(session);
+    var firstResult = sync.open(session);
+    require(firstResult == StageSettlementSync.OpenResult.OPENED,
+        "first open must return OPENED, got " + firstResult);
     List<Integer> firstOps = drainOpcodes(channel);
     require(firstOps.contains(StageSettlementCodec.CLEAR), "first open must emit CLEAR packet");
     require(!firstOps.contains(3695), "first open must not emit error 3695");
@@ -172,7 +185,9 @@ public final class StageSettlementAtomicOpenRegression {
         "first open must increment daily counter once");
 
     // 第二次 open（同 runId 重放）：全部幂等且不重复下发执照变更包。
-    sync.open(session);
+    var replayResult = sync.open(session);
+    require(replayResult == StageSettlementSync.OpenResult.OPENED,
+        "replay open must return OPENED, got " + replayResult);
     List<Integer> replayOps = drainOpcodes(channel);
     require(replayOps.equals(List.of(StageSettlementCodec.CLEAR)),
         "replay open must only re-emit CLEAR packet without re-publishing license, got " + replayOps);
@@ -199,6 +214,162 @@ public final class StageSettlementAtomicOpenRegression {
     require(countWhere(db, "stage_settlement_run",
         "character_id=1 AND run_id='" + runId + "' AND claimed_at IS NOT NULL") == 1,
         "claimed_at must be committed for 0x3BBF cross-protocol mutual exclusion");
+  }
+
+  private static void verifyScenarioDRouterTransientRollbackAndRejectionSeparation()
+      throws Exception {
+    Path root = Files.createTempDirectory("settlement-router-retry-");
+    Path resources = root.resolve("res");
+    Path dbPath = root.resolve("test.db");
+    EmbeddedChannel channel = new EmbeddedChannel();
+    SoloBalance solo = new SoloBalance(true, 0, 0, 0, 1, 150, 0);
+    GameContext ctx = null;
+    Database db = null;
+    try {
+      writeMinimalResources(resources);
+      db = new Database(dbPath.toString(), solo);
+      seedMinimalDb(db);
+      ServerConfig config = buildConfig(dbPath, resources.toString(), solo);
+      NpcClassifier.bindSources(resources.toString(), db);
+      WaveSpawner.bindResourceRoot(resources.toString());
+      ctx = constructContext(config, db);
+      GameHandler handler = new GameHandler(ctx);
+      Session session = createBossClearedSession(ctx, channel);
+      StageCombatState combat = session.stageRoom().combat();
+
+      verifyRouterTransientRollbackThenRecover(handler, session, combat, channel, db);
+      verifyRouterRejectionsDoNotRollback(handler, session, combat, channel, db);
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else if (db != null) {
+        db.close();
+      }
+      deleteRecursively(root);
+    }
+  }
+
+  private static void verifyRouterTransientRollbackThenRecover(
+      GameHandler handler, Session session, StageCombatState combat,
+      EmbeddedChannel channel, Database db) throws Exception {
+    session.currentStage(STAGE);
+    session.dungeonDifficulty(1);
+    session.dungeonRunId("run-d1-transient-retry");
+    session.stageRoom().metrics().kill(3000L);
+
+    execSql(db, "CREATE TRIGGER abort_router_clear BEFORE INSERT ON character_stage_clear "
+        + "BEGIN SELECT RAISE(ABORT,'injected transient write failure'); END");
+    try {
+      invokeSettleOnOwner(handler, session, combat, channel);
+      require(isSettlementPending(combat),
+          "D1: transient DB failure must restore pending via retrySettlement");
+      List<Integer> failedOps = drainOpcodes(channel);
+      require(!failedOps.contains(StageSettlementCodec.CLEAR) && !failedOps.contains(3695),
+          "D1: transient failure must not emit CLEAR or 3695, got " + failedOps);
+      assertZeroSettlementRows(db, "D1 transient failure");
+    } finally {
+      execSql(db, "DROP TRIGGER abort_router_clear");
+    }
+
+    invokeSettleOnOwner(handler, session, combat, channel);
+    require(!isSettlementPending(combat), "D1: successful retry must consume pending");
+    List<Integer> retryOps = drainOpcodes(channel);
+    require(Collections.frequency(retryOps, StageSettlementCodec.CLEAR) == 1
+        && !retryOps.contains(3695),
+        "D1: retry after fault clears must emit CLEAR exactly once, got " + retryOps);
+    require(countRows(db, "stage_settlement_run") == 1,
+        "D1: stage_settlement_run must have exactly 1 row after retry");
+    require(countRows(db, "character_stage_clear") == 1,
+        "D1: character_stage_clear must have exactly 1 row after retry");
+    require(scalar(db, "SELECT sum(count) FROM p4_daily_counter") == 1,
+        "D1: p4_daily_counter must be exactly 1 after retry");
+
+    invokeSettleOnOwner(handler, session, combat, channel);
+    List<Integer> thirdOps = drainOpcodes(channel);
+    require(!thirdOps.contains(StageSettlementCodec.CLEAR),
+        "D1: third trigger after consumed settlement must not re-emit CLEAR, got " + thirdOps);
+  }
+
+  private static void verifyRouterRejectionsDoNotRollback(
+      GameHandler handler, Session session, StageCombatState combat,
+      EmbeddedChannel channel, Database db) throws Exception {
+    // D2: 缺失 dungeonRunId -> REJECTED，不回滚 pending。
+    resetAndMarkBossSettlementDone(combat, channel);
+    session.currentStage(STAGE);
+    session.dungeonDifficulty(1);
+    session.dungeonRunId(null);
+    invokeSettleOnOwner(handler, session, combat, channel);
+    require(!isSettlementPending(combat), "D2: missing dungeonRunId must not rollback pending");
+    List<Integer> missingRunOps = drainOpcodes(channel);
+    require(!missingRunOps.contains(StageSettlementCodec.CLEAR) && !missingRunOps.contains(3695),
+        "D2: missing dungeonRunId must not emit CLEAR or 3695, got " + missingRunOps);
+
+    // D3: RewardConfigurationException -> REJECTED，不回滚 pending 且不重复发 3695。
+    resetAndMarkBossSettlementDone(combat, channel);
+    session.currentStage(STAGE_NO_RULE);
+    session.dungeonDifficulty(1);
+    session.dungeonRunId("run-d3-missing-rule");
+    invokeSettleOnOwner(handler, session, combat, channel);
+    require(!isSettlementPending(combat), "D3: RewardConfigurationException must not rollback pending");
+    List<Integer> firstConfigOps = drainOpcodes(channel);
+    require(Collections.frequency(firstConfigOps, 3695) == 1
+        && !firstConfigOps.contains(StageSettlementCodec.CLEAR),
+        "D3: RewardConfigurationException must emit 3695 once without CLEAR, got " + firstConfigOps);
+    invokeSettleOnOwner(handler, session, combat, channel);
+    List<Integer> secondConfigOps = drainOpcodes(channel);
+    require(!secondConfigOps.contains(3695) && !secondConfigOps.contains(StageSettlementCodec.CLEAR),
+        "D3: subsequent trigger must not duplicate 3695, got " + secondConfigOps);
+
+    // D4: 未配置难度（IllegalArgumentException cause）-> REJECTED，不回滚 pending。
+    resetAndMarkBossSettlementDone(combat, channel);
+    session.currentStage(STAGE);
+    session.dungeonDifficulty(3);
+    session.dungeonRunId("run-d4-unconfigured-diff");
+    invokeSettleOnOwner(handler, session, combat, channel);
+    require(!isSettlementPending(combat),
+        "D4: unconfigured difficulty must not rollback pending");
+    List<Integer> unconfiguredOps = drainOpcodes(channel);
+    require(!unconfiguredOps.contains(StageSettlementCodec.CLEAR) && !unconfiguredOps.contains(3695),
+        "D4: unconfigured difficulty must not emit CLEAR or 3695, got " + unconfiguredOps);
+    require(countWhere(db, "stage_settlement_run", "run_id='run-d4-unconfigured-diff'") == 0,
+        "D4: unconfigured difficulty must leave no settlement row");
+  }
+
+  private static void invokeSettleOnOwner(
+      GameHandler handler, Session session, StageCombatState combat, EmbeddedChannel channel)
+      throws Exception {
+    Method settleOnOwner = CombatActionRouter.class.getDeclaredMethod(
+        "settleOnOwner", GameHandler.class, Session.class, StageCombatState.class, long.class);
+    settleOnOwner.setAccessible(true);
+    long epoch = combat.settlementEpoch();
+    channel.eventLoop().execute(() -> {
+      try {
+        settleOnOwner.invoke(null, handler, session, combat, epoch);
+      } catch (Exception failure) {
+        throw new AssertionError("Unable to invoke CombatActionRouter.settleOnOwner", failure);
+      }
+    });
+    channel.runPendingTasks();
+  }
+
+  private static boolean isSettlementPending(StageCombatState combat) throws Exception {
+    Field settlementField = StageCombatState.class.getDeclaredField("settlement");
+    settlementField.setAccessible(true);
+    Object settlement = settlementField.get(combat);
+    Method read = settlement.getClass().getDeclaredMethod("read");
+    read.setAccessible(true);
+    Object snapshot = read.invoke(settlement);
+    Method pending = snapshot.getClass().getDeclaredMethod("pending");
+    pending.setAccessible(true);
+    return (boolean) pending.invoke(snapshot);
+  }
+
+  private static void resetAndMarkBossSettlementDone(
+      StageCombatState combat, EmbeddedChannel channel) {
+    channel.eventLoop().execute(combat::resetSectorClear);
+    channel.runPendingTasks();
+    markBossSettlementDone(combat, channel);
   }
 
   private static void runConcurrentClaims(StageSettlementDao dao, String runId, int threads)
@@ -366,11 +537,23 @@ public final class StageSettlementAtomicOpenRegression {
         "CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER, evidence TEXT)",
         "CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT, PRIMARY KEY(stage_id, difficulty))",
         "CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER, stage_id TEXT, difficulty TEXT, oid INTEGER, license_type INTEGER, source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))",
-        "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)",
+        "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, DefaultQuest TEXT DEFAULT '')",
         "CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)",
         "CREATE TABLE IF NOT EXISTS quest_stage_license_reward(stage_id TEXT, difficulty TEXT, quest_id TEXT, event TEXT)",
-        "CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER, quest_id TEXT)",
-        "CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER, quest_id TEXT, state TEXT, PRIMARY KEY(character_id, quest_id))",
+        "CREATE TABLE IF NOT EXISTS Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, src_file TEXT)",
+        "CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT PRIMARY KEY, category TEXT)",
+        "CREATE TABLE IF NOT EXISTS PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, NpcId TEXT)",
+        "CREATE TABLE IF NOT EXISTS AdditionalNpcPopInfosType(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT)",
+        "CREATE TABLE IF NOT EXISTS AdditionalNpcPopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT)",
+        "CREATE TABLE IF NOT EXISTS PopGroupInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT)",
+        "CREATE TABLE IF NOT EXISTS FixedNpc(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, Id TEXT)",
+        "CREATE TABLE IF NOT EXISTS FixedNpcByQuest(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, Visible TEXT)",
+        "CREATE TABLE IF NOT EXISTS character_quest_title(oid INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, title_id TEXT, source_quest TEXT)",
+        "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER, status_key TEXT, value INTEGER)",
+        "CREATE TABLE IF NOT EXISTS character_quest_equip_unlock(character_id INTEGER, equip_part TEXT)",
+        "CREATE TABLE IF NOT EXISTS quest_equip_part_enum(name TEXT PRIMARY KEY, wire_value INTEGER)",
+        "CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER, quest_id TEXT, completed_at TEXT, submitted_at TEXT, archived_at TEXT)",
+        "CREATE TABLE IF NOT EXISTS character_quest(character_id INTEGER, quest_id TEXT, state TEXT, on_notice INTEGER DEFAULT 0, notice_order INTEGER, PRIMARY KEY(character_id, quest_id))",
         "CREATE TABLE IF NOT EXISTS character_stage_clear(character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, next_difficulty TEXT, cleared_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(character_id, run_id))",
         "CREATE TABLE IF NOT EXISTS p4_daily_mission(owner INTEGER NOT NULL, mission TEXT NOT NULL, period TEXT NOT NULL, accepted_at INTEGER NOT NULL, claimed_at INTEGER, points INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(owner, mission, period))",
         "CREATE TABLE IF NOT EXISTS p4_daily_counter(owner INTEGER NOT NULL, mission TEXT NOT NULL, period TEXT NOT NULL, target TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(owner, mission, period, target))",
@@ -409,7 +592,7 @@ public final class StageSettlementAtomicOpenRegression {
             + rank + "','" + goldRuleXml + "','test')");
       }
     }
-    s.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1')");
+    s.execute("INSERT OR IGNORE INTO ClassInfo(row_id,Id,ClassType) VALUES(1,'WARRIOR','1')");
     s.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES('MATERIAL',2,'SHARED')");
     s.execute("INSERT OR IGNORE INTO ItemInfo VALUES(1,'" + org.jfzr.balance.EnhanceService.MATERIAL + "','MATERIAL',999,0,'COMMON',0.0)");
     s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES(1,'atomicUser','x',0,0)");
