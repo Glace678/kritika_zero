@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import org.jfzr.redteam.guards.L060_DestroyActorsWireGuard;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageCombatWire {
@@ -156,21 +157,20 @@ final class StageCombatWire {
       long declaredCount = Integer.toUnsignedLong(readU32(payload, 4));
       int serialCount = (payload.length - 8 - 8 - 3) / 4;
       int maxSerials = Math.max(0, serialCount);
-      int destroyedCount = (int) Math.min(declaredCount, (long) maxSerials);
+      int destroyedCount = L060_DestroyActorsWireGuard.clampDestroyedCount(declaredCount, maxSerials);
       PacketWriter packetWriter = new PacketWriter();
       packetWriter.u16(9281);
       packetWriter.u16(14652);
       packetWriter.u32((long) destroyedCount);
-      StringBuilder destroyedSerials = new StringBuilder();
+      int[] loggedSerials =
+          new int[Math.min(destroyedCount, L060_DestroyActorsWireGuard.MAX_LOGGED_SERIALS)];
 
       for (int actorIndex = 0; actorIndex < destroyedCount; actorIndex++) {
         int destroyedSerial = readU32(payload, 8 + actorIndex * 4);
         packetWriter.u32((long) destroyedSerial & 4294967295L);
-        if (actorIndex > 0) {
-          destroyedSerials.append(',');
+        if (actorIndex < loggedSerials.length) {
+          loggedSerials[actorIndex] = destroyedSerial;
         }
-
-        destroyedSerials.append(destroyedSerial);
       }
 
       packetWriter.u16(25058);
@@ -179,7 +179,7 @@ final class StageCombatWire {
       log.info(
           "[combat] ★0x8C56 DestroyActors count={} serials=[{}] ⇒ 回 0xF7C0 确认（带字段标签）",
           destroyedCount,
-          destroyedSerials);
+          L060_DestroyActorsWireGuard.formatBoundedSerialSummary(loggedSerials, destroyedCount));
       return packetWriter.toByteArray();
     } else {
       return null;
@@ -209,18 +209,22 @@ final class StageCombatWire {
     writer.u16(9281);
     writer.u16(14652);
     writer.u32(members.size());
-    StringBuilder names = new StringBuilder();
+    int[] mergedPreview =
+        new int[Math.min(members.size(), L060_DestroyActorsWireGuard.MAX_LOGGED_SERIALS)];
+    int previewIndex = 0;
     for (int actor : members) {
       writer.u32(Integer.toUnsignedLong(actor));
-      if (names.length() > 0) {
-        names.append(',');
+      if (previewIndex < mergedPreview.length) {
+        mergedPreview[previewIndex++] = actor;
       }
-      names.append(actor);
     }
     writer.u16(25058);
     writer.u16(14652);
     writer.u32(0L);
-    log.info("[combat] ★0xF7C0 应答并入剩余小怪 ⇒ 合计销毁 {} 只：[{}]", members.size(), names);
+    log.info(
+        "[combat] ★0xF7C0 应答并入剩余小怪 ⇒ 合计销毁 {} 只：[{}]",
+        members.size(),
+        L060_DestroyActorsWireGuard.formatBoundedSerialSummary(mergedPreview, members.size()));
     return writer.toByteArray();
   }
 
