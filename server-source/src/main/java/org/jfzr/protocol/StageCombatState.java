@@ -415,6 +415,23 @@ public final class StageCombatState {
   public void resetWaveSerials() { waveSerials.clearSector(); }
   public void registerSummonedNpc(int serial, String stageId) { roster.registerSummonedNpc(serial, stageId); }
   public boolean isSummonedNpc(int serial) { return roster.isSummonedNpc(serial); }
+  public void noteSummonedDeath(int serial) { roster.recordSummonedDeath(serial); }
+  public List<Integer> deadSummonedSerials() { return roster.deadSummonedSerials(); }
+  public List<Integer> reviveDeadSummonedNpcs(String stageId) {
+    return roster.reviveDeadSummonedNpcs(stageId, StageMonsterRoster.DEFAULT_MAX_SUMMON_REVIVES);
+  }
+  public List<Integer> reviveDeadSummonedNpcs(String stageId, int maxRevivesPerActor) {
+    return roster.reviveDeadSummonedNpcs(stageId, maxRevivesPerActor);
+  }
+  public int registerIntrusionNpc(Session clientSession, String npcId) {
+    return roster.registerIntrusionNpc(clientSession, npcId);
+  }
+  public Map<Integer, String> intrusionNpcs() { return roster.intrusionNpcs(); }
+  public boolean applyMonsterTransform(
+      int serial, String targetNpcId, double profileMaxHp, int profileLevel) {
+    return roster.applyMonsterTransform(serial, targetNpcId, profileMaxHp, profileLevel);
+  }
+  public String transformedForm(int serial) { return roster.transformedForm(serial); }
   public List<String> takeSummonedDeaths() { return roster.takeSummonedDeaths(); }
 
   public synchronized Map<Integer, byte[]> takeWaveBodies() {
@@ -431,6 +448,14 @@ public final class StageCombatState {
 
   public synchronized int wavePlayerSerial() {
     return StageWaveSession.wavePlayerSerial(this);
+  }
+
+  public synchronized boolean hasAnyKnownCombatEntity() {
+    return !roster.opponents.isEmpty() || !roster.namesBySerial.isEmpty() || !sectors.alive.isEmpty();
+  }
+
+  public synchronized boolean hasKnownCombatEntity(int serial) {
+    return serial > 0 && (roster.opponents.containsKey(serial) || roster.namesBySerial.containsKey(serial) || sectors.alive.containsKey(serial));
   }
 
   public static byte[] buildCreatePopInfoNpc(int spawnIndex, int actorSerial, int stageMasterSerial, long currentHealth, long maximumHealth) {

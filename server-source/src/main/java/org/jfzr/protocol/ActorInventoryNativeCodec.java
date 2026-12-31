@@ -13,33 +13,76 @@ import java.util.Set;
 
 public final class ActorInventoryNativeCodec {
   public static final Set<Integer> OPCODES = Set.of(2300, 25271, 30112, 60812, 19427, 43787, 6821);
+  private static final int MIN_TAB_ENTRY_BYTES = 8;
+  private static final int MIN_BUFF_BYTES = 34;
+  private static final int MIN_SKILL_BYTES = 42;
+  private static final int MIN_EQUIP_INFO_BYTES = 18;
+  private static final int MIN_SUB_AVATAR_BYTES = 16;
+  private static final int MIN_DROPPED_ACTOR_BYTES = 127;
+  private static final int MIN_ACTOR_BUFF_BYTES = 48;
 
   private ActorInventoryNativeCodec() {}
 
   public static NativeWireCodec.Decoded decode(int decodeIndex, byte[] payload) {
     if (!OPCODES.contains(decodeIndex)) {
       throw new IllegalArgumentException("Unsupported actor/inventory opcode");
-    } else {
-      NativeWireCodec.Wire wire = new NativeWireCodec.Wire(payload, null);
-      schema(decodeIndex, wire);
-      wire.finish();
-      return new NativeWireCodec.Decoded(decodeIndex, wire.values, wire.fields);
     }
+    if (payload == null) {
+      throw new IllegalArgumentException("Actor/inventory payload must not be null");
+    }
+    NativeWireCodec.Wire wire = NativeWireCodec.Wire.reader(payload);
+    schema(decodeIndex, wire);
+    wire.finish();
+    return new NativeWireCodec.Decoded(decodeIndex, wire.values, wire.fields);
   }
 
   public static byte[] encode(int encodeIndex, Map<String, Object> lookup) {
     if (!OPCODES.contains(encodeIndex)) {
       throw new IllegalArgumentException("Unsupported actor/inventory opcode");
-    } else {
-      NativeWireCodec.Wire wire = new NativeWireCodec.Wire(null, lookup);
-      schema(encodeIndex, wire);
-      wire.finish();
-      return wire.out.toByteArray();
     }
+    if (lookup == null) {
+      throw new IllegalArgumentException("Actor/inventory lookup must not be null");
+    }
+    NativeWireCodec.Wire wire = NativeWireCodec.Wire.writer(lookup);
+    schema(encodeIndex, wire);
+    wire.finish();
+    return wire.out.toByteArray();
   }
 
   private static int hash(String hashKey) {
     return NativeItemCodec.hash(hashKey);
+  }
+
+  private static float nonNegativeF32(NativeWireCodec.Wire wire, String key) {
+    float value = wire.f32(key);
+    if (value < 0.0f) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
+  private static long nonNegativeI16(NativeWireCodec.Wire wire, String key) {
+    long value = wire.i16(key);
+    if (value < 0L) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
+  private static long nonNegativeI32(NativeWireCodec.Wire wire, String key) {
+    long value = wire.i32(key);
+    if (value < 0L) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
+  private static long nonNegativeI64(NativeWireCodec.Wire wire, String key) {
+    long value = wire.i64(key);
+    if (value < 0L) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
   }
 
   public static byte[] skillLevel(
@@ -85,7 +128,7 @@ public final class ActorInventoryNativeCodec {
       case 2300:
         wire.string("EquipTab");
         wire.u32("EquipSlot");
-        wire.f32("Durability");
+        nonNegativeF32(wire, "Durability");
         break;
       case 6821:
         visitSkillAndRemovedOptions(wire);
@@ -100,6 +143,7 @@ public final class ActorInventoryNativeCodec {
           wire.list(
               text,
               52878,
+              MIN_TAB_ENTRY_BYTES,
               wire2 -> {
                 wire2.i32("Key");
                 wire2.f32("Value");
@@ -130,6 +174,7 @@ public final class ActorInventoryNativeCodec {
     wire.objects(
         "Skills",
         "Apple::Skill",
+        MIN_SKILL_BYTES,
         inputWire -> {
           inputWire.string("Id");
           inputWire.u32("Level");
@@ -137,10 +182,10 @@ public final class ActorInventoryNativeCodec {
           inputWire.u32("BonusPoint");
           inputWire.u64("OidSkill");
           inputWire.f32("BonusCooldown");
-          inputWire.i32("CatalapisConsumeCount");
-          inputWire.i16("UseOverClockPoint");
+          nonNegativeI32(inputWire, "CatalapisConsumeCount");
+          nonNegativeI16(inputWire, "UseOverClockPoint");
         });
-    wire.list("RemovedEventOptionSerials", 14652, localWire -> localWire.u32("Value"));
+    wire.list("RemovedEventOptionSerials", 14652, 4, localWire -> localWire.u32("Value"));
     wire.bool8("IsLearnSkill");
     wire.u16("SkillTabIndex");
   }
@@ -149,6 +194,7 @@ public final class ActorInventoryNativeCodec {
     wire.objects(
         "Items",
         "Apple::Logic::Actor",
+        MIN_DROPPED_ACTOR_BYTES,
         wire3 -> {
           actor(wire3);
           long bool8 = wire3.bool8("ItemExists");
@@ -164,6 +210,7 @@ public final class ActorInventoryNativeCodec {
     wire.list(
         "Buffs",
         14652,
+        MIN_BUFF_BYTES,
         wire4 ->
             wire4.object(
                 "Value",
@@ -177,7 +224,7 @@ public final class ActorInventoryNativeCodec {
                   }
 
                   wire5.u16("Level");
-                  wire5.f32("Duration");
+                  nonNegativeF32(wire5, "Duration");
                   wire5.u32("RandomSeed");
                 }));
   }
@@ -205,6 +252,7 @@ public final class ActorInventoryNativeCodec {
     wire.list(
         "EquipInfo",
         52878,
+        MIN_EQUIP_INFO_BYTES,
         inputWire -> {
           pair(inputWire, "Key", "item_first_" + inputWire.index);
           inputWire.constant("Value.$fieldTag", 2, (long) hash("item_second_" + inputWire.index));
@@ -215,10 +263,11 @@ public final class ActorInventoryNativeCodec {
       wire.list(
           text,
           52878,
+          MIN_SUB_AVATAR_BYTES,
           localWire -> {
             pair(localWire, "Key", "item_first_" + localWire.index);
             localWire.list(
-                "Value", "item_second_" + localWire.index, 14652, wire2 -> wire2.u16("Value"));
+                "Value", "item_second_" + localWire.index, 14652, 2, wire2 -> wire2.u16("Value"));
           });
     }
 
@@ -250,6 +299,7 @@ public final class ActorInventoryNativeCodec {
           localWire.objects(
               "List",
               "Apple::BuffInstance",
+              MIN_ACTOR_BUFF_BYTES,
               wire2 -> {
                 wire2.string("BuffId");
 
@@ -272,10 +322,10 @@ public final class ActorInventoryNativeCodec {
     wire.constant("CollisionGroup.$fieldTag", 2, (long) hash("CollisionGroup"));
     wire.u32("CollisionGroup");
     wire.bool8("IsControllable");
-    wire.i64("Hp");
-    wire.i64("MaxHp");
+    nonNegativeI64(wire, "Hp");
+    nonNegativeI64(wire, "MaxHp");
     wire.bool8("IsDead");
-    wire.i32("Mp");
-    wire.i32("MaxMp");
+    nonNegativeI32(wire, "Mp");
+    nonNegativeI32(wire, "MaxMp");
   }
 }

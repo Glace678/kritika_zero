@@ -33,11 +33,12 @@ public final class LiveWaterPatches {
     private static final double PATCH_DENSITY = 1000.0;
     private static final double ESTIMATED_ACTOR_MASS = 80.0;
     private static final double MAX_CONTACT_SPEED = 12.0;
+    private static final double MAX_REACTION_DELTA_SPEED = 6.0;
     private static final double CONTACT_DRY_DEPTH = 1e-8;
     private final NavTerrain terrain;
     private final int capacity;
     private final long minResidencyNanos;
-    private final Map<NavTerrain.Window, Resident> residents = new LinkedHashMap<>(MAX_PATCHES, 0.75f, true);
+    private final Map<NavTerrain.Window, Resident> residents = new LinkedHashMap<>(MAX_PATCHES, 0.75f, false);
     private boolean clockInitialized;
     private long lastAdvance;
     private long totalSubsteps;
@@ -120,7 +121,13 @@ public final class LiveWaterPatches {
         double remaining = Math.min(elapsed, MAX_ELAPSED_SECONDS);
         discardedSeconds += elapsed - remaining;
         for (int step = 0; step < MAX_CFL_SUBSTEPS && remaining > 1e-9; step++) {
-            double dt = water.step(Math.min(remaining, 1.0 / 60.0));
+            double dt;
+            try {
+                dt = water.step(Math.min(remaining, 1.0 / 60.0));
+            } catch (ArithmeticException ex) {
+                water.dissipate(1e6, 1.0);
+                break;
+            }
             water.dissipate(resident.drag, dt);
             remaining -= dt;
             totalSubsteps++;
@@ -130,9 +137,47 @@ public final class LiveWaterPatches {
 
     /** A single, opposite SI impulse is applied to the observed actor velocity, never to a packet. */
     public static Vec reactedVelocity(Vec velocity, ContactResult contact) {
+        if (velocity == null || contact == null || contact.exchange() == null) {
+            return velocity;
+        }
         WaterInteraction.Exchange impulse = contact.exchange();
-        return velocity.add(new Vec(impulse.reactionX() / ESTIMATED_ACTOR_MASS, 0,
-                impulse.reactionY() / ESTIMATED_ACTOR_MASS));
+        double dvx = impulse.reactionX() / ESTIMATED_ACTOR_MASS;
+        double dvz = impulse.reactionY() / ESTIMATED_ACTOR_MASS;
+        if (!Double.isFinite(dvx) || !Double.isFinite(dvz)) {
+            return velocity;
+        }
+        double deltaSpeed = Math.hypot(dvx, dvz);
+        if (!Double.isFinite(deltaSpeed)) {
+            return velocity;
+        }
+        if (deltaSpeed > MAX_REACTION_DELTA_SPEED) {
+            double scale = MAX_REACTION_DELTA_SPEED / deltaSpeed;
+            dvx *= scale;
+            dvz *= scale;
+        }
+        double nextX = velocity.x() + dvx;
+        double nextZ = velocity.z() + dvz;
+        if (!Double.isFinite(nextX) || !Double.isFinite(nextZ)) {
+            return velocity;
+        }
+        double inputPlanar = velocity.planar();
+        double candidatePlanar = Math.hypot(nextX, nextZ);
+        if (!Double.isFinite(candidatePlanar)) {
+            return velocity;
+        }
+        if (candidatePlanar > inputPlanar) {
+            if (inputPlanar == 0.0) {
+                return new Vec(0.0, velocity.y(), 0.0);
+            }
+            double scale = inputPlanar / candidatePlanar;
+            nextX *= scale;
+            nextZ *= scale;
+            if (Math.hypot(nextX, nextZ) > inputPlanar) {
+                nextX = Math.nextAfter(nextX, 0.0);
+                nextZ = Math.nextAfter(nextZ, 0.0);
+            }
+        }
+        return new Vec(nextX, velocity.y(), nextZ);
     }
 
     /** Produces an optional reaction/splash; the caller chooses whether to consume the reaction. */
@@ -150,49 +195,113 @@ public final class LiveWaterPatches {
         if (zone == null || point == null || velocity == null || action == null || !zone.wade(point)) {
             return Optional.empty();
         }
+        double speed = Math.hypot(velocity.x(), velocity.z());
+        if (speed == 0.0) {
+            return Optional.empty();
+        }
         Optional<NavTerrain.LocatedCell> located = terrain.locateZone(zone, WINDOW_SIZE, WINDOW_SIZE);
         if (located.isEmpty()) {
             return Optional.empty();
         }
         NavTerrain.Window window = located.get().window();
-        Resident resident = residents.get(window);
-        if (resident == null) {
-            if (isEvictionProtected(nowNanos)) {
-                return Optional.empty();
-            }
-            resident = new Resident(terrain.open(window), zone.drag(), nowNanos);
-            admit(window, resident);
-        }
-        resident.lastContact = nowNanos;
-        CellAddress address = new CellAddress(located.get().localX(), located.get().localY());
-        double speed = Math.hypot(velocity.x(), velocity.z());
-        if (speed == 0.0 || !wet(resident.patch.water(), address)) {
+        double[] clampedVelocity = clampHorizontalVelocity(velocity.x(), velocity.z());
+        if (clampedVelocity == null) {
             return Optional.empty();
         }
-        double motionScale = Math.min(1.0, MAX_CONTACT_SPEED / speed);
+        CellAddress address = new CellAddress(located.get().localX(), located.get().localY());
+        Resident resident = resolveWetResident(window, address, zone.drag(), nowNanos);
+        if (resident == null) {
+            return Optional.empty();
+        }
         WaterInteraction.Exchange exchange = WaterInteraction.contact(resident.patch.water(), address.x(),
-                address.y(), action, ESTIMATED_ACTOR_MASS, velocity.x() * motionScale,
-                velocity.z() * motionScale, PATCH_DENSITY);
+                address.y(), action, ESTIMATED_ACTOR_MASS, clampedVelocity[0],
+                clampedVelocity[1], PATCH_DENSITY);
         WaterInteraction.Splash translated = translate(exchange.splash(), resident.patch);
         WaterInteraction.Exchange worldExchange = new WaterInteraction.Exchange(
                 exchange.reactionX(), exchange.reactionY(), exchange.fluidWorkJoules(), translated);
         return Optional.of(new ContactResult(worldExchange, normalSample(resident.patch, address)));
     }
 
+    private long effectiveNow(long nowNanos) {
+        if (clockInitialized && lastAdvance - nowNanos > 0L) {
+            return lastAdvance;
+        }
+        return nowNanos;
+    }
+
+    private static long monotonicMax(long current, long candidate) {
+        return candidate - current > 0L ? candidate : current;
+    }
+
+    private static double[] clampHorizontalVelocity(double vx, double vz) {
+        if (!Double.isFinite(vx) || !Double.isFinite(vz)) {
+            throw new IllegalArgumentException("Invalid contact velocity");
+        }
+        double maxAbs = Math.max(Math.abs(vx), Math.abs(vz));
+        if (maxAbs == 0.0) {
+            return null;
+        }
+        if (maxAbs > MAX_CONTACT_SPEED) {
+            double nx = vx / maxAbs;
+            double nz = vz / maxAbs;
+            double norm = Math.hypot(nx, nz);
+            return new double[] {(nx / norm) * MAX_CONTACT_SPEED, (nz / norm) * MAX_CONTACT_SPEED};
+        }
+        double speed = Math.hypot(vx, vz);
+        if (speed > MAX_CONTACT_SPEED) {
+            double scale = MAX_CONTACT_SPEED / speed;
+            return new double[] {vx * scale, vz * scale};
+        }
+        return new double[] {vx, vz};
+    }
+
+    private Map.Entry<NavTerrain.Window, Resident> oldestEntry() {
+        Map.Entry<NavTerrain.Window, Resident> oldest = null;
+        for (Map.Entry<NavTerrain.Window, Resident> entry : residents.entrySet()) {
+            if (oldest == null || entry.getValue().lastContact - oldest.getValue().lastContact < 0L) {
+                oldest = entry;
+            }
+        }
+        return oldest;
+    }
+
+    private Resident resolveWetResident(NavTerrain.Window window, CellAddress address, double drag, long nowNanos) {
+        long contactTime = effectiveNow(nowNanos);
+        Resident resident = residents.get(window);
+        if (resident != null) {
+            if (!wet(resident.patch.water(), address)) {
+                return null;
+            }
+            resident.lastContact = monotonicMax(resident.lastContact, contactTime);
+            return resident;
+        }
+        if (isEvictionProtected(nowNanos)) {
+            return null;
+        }
+        NavTerrain.Patch candidate = terrain.open(window);
+        if (!wet(candidate.water(), address)) {
+            return null;
+        }
+        Resident admitted = new Resident(candidate, drag, contactTime);
+        admit(window, admitted);
+        return admitted;
+    }
+
     private boolean isEvictionProtected(long nowNanos) {
         if (minResidencyNanos <= 0L || residents.size() < capacity) {
             return false;
         }
-        Resident oldest = residents.values().iterator().next();
-        return nowNanos - oldest.lastContact < minResidencyNanos;
+        Resident oldest = oldestEntry().getValue();
+        return effectiveNow(nowNanos) - oldest.lastContact < minResidencyNanos;
     }
 
     private void admit(NavTerrain.Window window, Resident resident) {
         if (residents.size() == capacity) {
-            Iterator<NavTerrain.Window> leastRecentlyUsed = residents.keySet().iterator();
-            leastRecentlyUsed.next();
-            leastRecentlyUsed.remove();
-            evictions++;
+            Map.Entry<NavTerrain.Window, Resident> oldest = oldestEntry();
+            if (oldest != null) {
+                residents.remove(oldest.getKey());
+                evictions++;
+            }
         }
         residents.put(window, resident);
     }
@@ -263,6 +372,7 @@ public final class LiveWaterPatches {
     public void clear() {
         residents.clear();
         clockInitialized = false;
+        lastAdvance = 0L;
         totalSubsteps = 0;
         evictions = 0;
         discardedSeconds = 0.0;

@@ -141,17 +141,6 @@ final class AuctionListingStore {
     }
   }
 
-  private static final String[] ESCROW_METADATA_TABLES = {
-      "economy_escrow_enchants",
-      "economy_escrow_pity",
-      "economy_escrow_dye",
-      "economy_escrow_instance_status",
-      "economy_escrow_jewel_sockets",
-      "economy_escrow_star_engrave",
-      "economy_escrow_star_engrave_pieces",
-      "economy_escrow_base_status"
-  };
-
   /** Returns true only when the character row exists and is not soft-deleted. */
   static boolean isCharacterActive(Connection conn, long characterId) throws SQLException {
     if (characterId <= 0L) {
@@ -180,19 +169,7 @@ final class AuctionListingStore {
   }
 
   static void discardEscrowMetadata(Connection conn, long itemUid) throws SQLException {
-    if (itemUid <= 0L) {
-      return;
-    }
-    for (String table : ESCROW_METADATA_TABLES) {
-      if (!TradeModels.tableExists(conn, table)) {
-        continue;
-      }
-      try (PreparedStatement stmt =
-          conn.prepareStatement("DELETE FROM " + table + " WHERE item_uid=?")) {
-        stmt.setLong(1, itemUid);
-        stmt.executeUpdate();
-      }
-    }
+    TradeModels.discardEscrowMetadata(conn, itemUid);
   }
 
   static boolean isSameAccount(Connection conn, long sellerId, long buyerId) throws SQLException {

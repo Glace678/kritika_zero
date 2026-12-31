@@ -10,6 +10,7 @@ import static org.jfzr.economy.TradeEscrowStore.loadEscrowedItems;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -19,9 +20,13 @@ import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.economy.TradeModels.SettlementResult;
 import org.jfzr.economy.TradeModels.TradeSession;
 import org.jfzr.economy.TradeModels.TradeCurrency;
+import org.jfzr.economy.zenith.TradeJournal;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 
 /** Moves or returns escrow exclusively on the session owner's existing SQLite transaction. */
 final class TradeSettlement {
+  private static final String TRADE_REFUND_MAIL_KIND = "TRADE";
+
   private TradeSettlement() {}
 
   private record Wallet(long gold, long diamonds) {
@@ -78,6 +83,7 @@ final class TradeSettlement {
       }
     }
     Set<Long> expectedUids = new HashSet<>();
+    List<TradeJournal.TransferredItem> transferred = new ArrayList<>(items.size());
     int toPartner = 0;
     for (var item : items) {
       EscrowedItemSpec resolved =
@@ -88,6 +94,8 @@ final class TradeSettlement {
       boolean fromInitiator = item.ownerId() == session.initiatorId();
       long target = fromInitiator ? session.partnerId() : session.initiatorId();
       TradeModels.insertRestoredItem(conn, target, resolved);
+      transferred.add(new TradeJournal.TransferredItem(
+          item.ownerId(), target, resolved.itemId(), resolved.itemUid(), resolved.stackCount()));
       if (target == session.partnerId()) {
         toPartner++;
       }
@@ -104,11 +112,12 @@ final class TradeSettlement {
     EconomyTransaction.change(conn,
         "UPDATE trade_escrow_items SET state='SETTLED' WHERE trade_id=? AND state='HELD'",
         session.tradeId());
-    return settleCurrency(conn, session, offers, items.size() - toPartner, toPartner);
+    return settleCurrency(conn, session, offers, items.size() - toPartner, toPartner, transferred);
   }
 
   private static SettlementResult settleCurrency(Connection conn, TradeSession session, Offers offers,
-      int toInitiator, int toPartner) throws SQLException {
+      int toInitiator, int toPartner, List<TradeJournal.TransferredItem> transferred)
+      throws SQLException {
     long initiator = session.initiatorId();
     long partner = session.partnerId();
     Wallet initBefore = Wallet.read(conn, initiator);
@@ -128,6 +137,17 @@ final class TradeSettlement {
     EconomyTransaction.change(conn,
         "UPDATE trade_escrow_currency SET state='SETTLED' WHERE trade_id=? AND state='HELD'",
         session.tradeId());
+    if (UnifiedGameLedgerRepository.enabled()) {
+      long[] offerInit = {offers.initiator().gold(), offers.initiator().diamonds()};
+      long[] offerPartner = {offers.partner().gold(), offers.partner().diamonds()};
+      long[] startInit = {initBefore.gold() + offerInit[0], initBefore.diamonds() + offerInit[1]};
+      long[] startPartner = {
+          partnerBefore.gold() + offerPartner[0], partnerBefore.diamonds() + offerPartner[1]};
+      long[] endInit = {initAfter.gold(), initAfter.diamonds()};
+      long[] endPartner = {partnerAfter.gold(), partnerAfter.diamonds()};
+      TradeJournal.recordLiveSettlement(conn, session.tradeId(), initiator, partner,
+          offerInit, offerPartner, startInit, startPartner, endInit, endPartner, transferred);
+    }
     return new SettlementResult(session.tradeId(), "COMMITTED", initAfter.gold(), partnerAfter.gold(),
         initAfter.diamonds(), partnerAfter.diamonds(), initFee + partnerFee, toInitiator, toPartner);
   }
@@ -153,9 +173,9 @@ final class TradeSettlement {
         refundCurrencyOrMail(conn, tradeId, row.ownerId(), row.asset(), row.amount());
       }
       if (isGold) {
-        gold += row.amount();
+        gold = Math.addExact(gold, row.amount());
       } else {
-        diamonds += row.amount();
+        diamonds = Math.addExact(diamonds, row.amount());
       }
     }
     EconomyTransaction.change(conn,
@@ -187,7 +207,7 @@ final class TradeSettlement {
     MailService.deliverCurrencyMail(
         conn, ownerId, sourceKey, "交易取消退回",
         "钱包已达上限，已将交易托管货币退回至系统邮件。",
-        goldMail, diaMail, 0L, MailService.DEFAULT_SENDER, "SYSTEM");
+        goldMail, diaMail, 0L, MailService.DEFAULT_SENDER, TRADE_REFUND_MAIL_KIND);
   }
 
   private static void restoreEscrowedItem(Connection conn, String tradeId, EscrowedItem item)
@@ -210,7 +230,7 @@ final class TradeSettlement {
       MailService.deliverEscrowedItem(
           conn, item.ownerId(), sourceKey, "交易取消退回",
           "背包已满，已将交易托管物品退回至系统邮件。", 0, 0L, 0L,
-          MailService.DEFAULT_SENDER, "SYSTEM", mailSafe);
+          MailService.DEFAULT_SENDER, TRADE_REFUND_MAIL_KIND, mailSafe);
     }
   }
 

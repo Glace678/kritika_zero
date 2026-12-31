@@ -157,12 +157,13 @@ final class StageSettlementClaims {
       if (reward.kind().equals("NONE") || (reward.kind().equals("ITEM") && reward.count() == 0)) {
         continue;
       }
-      var items = RewardInventory.give(db, role, reward.itemId(), reward.count());
-      entries.addAll(items);
-      for (var item : items) {
+      var outcome = RewardInventory.giveWithOutcome(
+          db, role, reward.itemId(), reward.count(), reward.grade(), 0, reward.statuses().isEmpty());
+      entries.addAll(outcome.all());
+      for (var item : outcome.created()) {
         applyRewardMetadata(db, role, item.item().id(), reward);
       }
-      markCardRewardItem(db, role, run, selected, index, items.getFirst().item().id());
+      markCardRewardItem(db, role, run, selected, index, outcome.all().getFirst().item().id());
     }
     if (owner.db.solo().enabled()) {
       entries.addAll(RewardInventory.give(db, role, org.jfzr.balance.EnhanceService.MATERIAL, 2));
@@ -172,7 +173,7 @@ final class StageSettlementClaims {
 
   private static void applyRewardMetadata(
       Connection db, long role, long item, StageSettlementDao.Reward reward) throws SQLException {
-    if (!reward.grade().isBlank()) {
+    if (reward.grade() != null && !reward.grade().isBlank()) {
       String sql = "UPDATE character_inventory SET grade=? WHERE id=? AND character_id=?";
       try (var grade = db.prepareStatement(sql)) {
         grade.setString(1, reward.grade());
@@ -238,14 +239,52 @@ final class StageSettlementClaims {
     var walletAfter = StageLedger.wallet(db, role);
     StageLedger.write(db, role, run, walletBefore, walletAfter, effectiveStage, cardGold,
         solo.gold(), solo.cash(), solo.bound(), bridge);
-    if (UnifiedGameLedgerRepository.enabled() && credited > 0) {
-      StageGoldJournal.record(db, role, run, walletBefore.gold(), walletAfter.gold(), credited);
+    if (UnifiedGameLedgerRepository.enabled()) {
+      recordUnifiedSettlementLedger(db, role, run, walletBefore, walletAfter, credited, solo);
     }
     var xpAfter = CharacterProgressionDao.state(db, role);
     var xp = new CharacterProgressionDao.Change(
         true, xpBefore, xpAfter, walletAfter.xp() - walletBefore.xp());
     transaction.execute("COMMIT");
     return new StageSettlementDao.Claim("OK", false, savedBoard, List.copyOf(items), oldGold, savedGold, xp);
+  }
+
+  private static void recordUnifiedSettlementLedger(
+      Connection db,
+      long role,
+      String run,
+      StageLedger.Wallet walletBefore,
+      StageLedger.Wallet walletAfter,
+      long creditedGold,
+      SoloBalance.Bonus solo)
+      throws SQLException {
+    if (creditedGold > 0) {
+      StageGoldJournal.record(db, role, run, walletBefore.gold(), walletAfter.gold(), creditedGold);
+    }
+    if (solo.cash() <= 0 && solo.bound() <= 0) {
+      return;
+    }
+    long accountId = accountId(db, role);
+    if (solo.cash() > 0) {
+      StageGoldJournal.recordSoloCash(
+          db, accountId, role, run, walletBefore.cash(), walletAfter.cash(), solo.cash());
+    }
+    if (solo.bound() > 0) {
+      StageGoldJournal.recordSoloBoundCash(
+          db, accountId, role, run, walletBefore.bound(), walletAfter.bound(), solo.bound());
+    }
+  }
+
+  private static long accountId(Connection db, long role) throws SQLException {
+    try (var query = db.prepareStatement("SELECT account_id FROM game_character WHERE id=?")) {
+      query.setLong(1, role);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          throw new SQLException("Unknown settlement character");
+        }
+        return rows.getLong(1);
+      }
+    }
   }
 
   private static boolean alreadySettledByClearCommit(Connection db, long role, String run)

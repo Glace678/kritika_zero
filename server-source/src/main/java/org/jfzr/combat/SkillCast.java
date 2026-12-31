@@ -86,9 +86,47 @@ public final class SkillCast {
   public static final double MAX_EX_GAUGE = 1000.0;
   public static final double EX_GAUGE_PER_HIT = 10.0;
   public static final double MIN_REMAINING_HP = 1.0;
+  private static final double DEFAULT_MP_REGEN_FULL_SECONDS = 60.0;
+  private static final long MAX_HYDRATED_COOLDOWN_MS = 365L * 24L * 60L * 60L * 1000L;
+  private static final String MP_REGEN_SECONDS_PROP = "jfzr.skill.mpRegenFullSeconds";
+  private static final Set<Database> INITIALIZED_DATABASES =
+      Collections.newSetFromMap(new WeakHashMap<>());
+
+  private static final String CREATE_COOLDOWN_TABLE_SQL = """
+      CREATE TABLE IF NOT EXISTS character_skill_cooldown (
+          character_id INTEGER NOT NULL,
+          skill_id TEXT NOT NULL,
+          expires_ms INTEGER NOT NULL,
+          PRIMARY KEY (character_id, skill_id)
+      )
+      """;
+
+  private static final String CREATE_MP_TABLE_SQL = """
+      CREATE TABLE IF NOT EXISTS character_combat_mp (
+          character_id INTEGER PRIMARY KEY,
+          mp REAL NOT NULL,
+          max_mp REAL NOT NULL,
+          updated_ms INTEGER NOT NULL
+      )
+      """;
+
+  private static final String SELECT_ACTIVE_COOLDOWNS_SQL =
+      "SELECT skill_id, expires_ms FROM character_skill_cooldown WHERE character_id=? AND expires_ms > ?";
+  private static final String UPSERT_COOLDOWN_SQL =
+      "INSERT INTO character_skill_cooldown(character_id, skill_id, expires_ms) VALUES(?,?,?) "
+          + "ON CONFLICT(character_id, skill_id) DO UPDATE SET expires_ms=excluded.expires_ms";
+  private static final String DELETE_EXPIRED_COOLDOWNS_SQL =
+      "DELETE FROM character_skill_cooldown WHERE character_id=? AND expires_ms <= ?";
+  private static final String SELECT_COMBAT_MP_SQL =
+      "SELECT mp, max_mp, updated_ms FROM character_combat_mp WHERE character_id=?";
+  private static final String UPSERT_COMBAT_MP_SQL =
+      "INSERT INTO character_combat_mp(character_id, mp, max_mp, updated_ms) VALUES(?,?,?,?) "
+          + "ON CONFLICT(character_id) DO UPDATE SET mp=excluded.mp, max_mp=excluded.max_mp, "
+          + "updated_ms=excluded.updated_ms";
 
   private long castSequence;
   private final Map<String, Long> ready = new HashMap<>();
+  private int hydratedCooldownOwner;
   private long globalReadyUntil;
   private double lastMp = Double.NaN;
   private int manaOwner;
@@ -148,6 +186,9 @@ public final class SkillCast {
     castingSerial = 0;
     lastCooldownMs = 0L;
     globalReadyUntil = 0L;
+    hydratedCooldownOwner = 0;
+    lastMp = Double.NaN;
+    manaOwner = 0;
     exGauge = 0.0;
     exGaugeOwner = 0;
     exContactsTaken = 0L;
@@ -196,6 +237,10 @@ public final class SkillCast {
 
   public static long mpCost(Path root, int skillHash) {
     return RegisteredSkillCatalog.mpCost(root, skillHash);
+  }
+
+  public static long mpCost(Path root, int skillHash, double maxMp) {
+    return RegisteredSkillCatalog.mpCost(root, skillHash, maxMp);
   }
 
   public void bindPractice(Database database, Path root, Session owner) {
@@ -386,6 +431,10 @@ public final class SkillCast {
     if (globalCoolingDown(now)) {
       return reject("global cooldown");
     }
+    boolean practiceRoom = isPracticeRoom(db, clientSession);
+    if (!practiceRoom) {
+      hydratePersistedCooldowns(db, clientSession.characterId(), now);
+    }
     if (coolingDown(definition, now)) {
       return reject("cooldown");
     }
@@ -397,8 +446,8 @@ public final class SkillCast {
       return false;
     }
     return openCastWindow(
-        clientSession, definition, projectile, learned,
-        (untrusted || learned.untrustedLegacy()) && !learned.baseLaunch(), now);
+        db, clientSession, definition, projectile, learned,
+        (untrusted || learned.untrustedLegacy()) && !learned.baseLaunch(), !practiceRoom, now);
   }
 
   private boolean globalCoolingDown(long now) {
@@ -407,7 +456,168 @@ public final class SkillCast {
 
   private boolean coolingDown(Definition definition, long now) {
     Long release = ready.get(definition.id);
-    return release != null && now - release < 0;
+    if (release == null) {
+      return false;
+    }
+    long remNanos = release - now;
+    if (remNanos <= 0L) {
+      return false;
+    }
+    long maxNanos = definition.ordinaryCooldownNanos();
+    if (remNanos > maxNanos) {
+      ready.put(definition.id, now + maxNanos);
+      return maxNanos > 0L;
+    }
+    return true;
+  }
+
+  private boolean isPracticeRoom(Database db, Session actor) {
+    return practice != null && actor != null && practice.permits(db, actor);
+  }
+
+  private static void ensureSchema(Database db, Connection connection) throws SQLException {
+    if (db == null || db.isReadOnlySnapshot()) {
+      return;
+    }
+    synchronized (INITIALIZED_DATABASES) {
+      if (INITIALIZED_DATABASES.contains(db)) {
+        return;
+      }
+    }
+    try (Statement st = connection.createStatement()) {
+      st.execute(CREATE_COOLDOWN_TABLE_SQL);
+      st.execute(CREATE_MP_TABLE_SQL);
+    }
+    synchronized (INITIALIZED_DATABASES) {
+      INITIALIZED_DATABASES.add(db);
+    }
+  }
+
+  private void hydratePersistedCooldowns(Database db, int characterId, long now) {
+    if (hydratedCooldownOwner == characterId) {
+      return;
+    }
+    ready.clear();
+    hydratedCooldownOwner = characterId;
+    if (db == null) {
+      return;
+    }
+    long nowWallMs = System.currentTimeMillis();
+    try (Connection connection = db.open()) {
+      ensureSchema(db, connection);
+      try (PreparedStatement query = connection.prepareStatement(SELECT_ACTIVE_COOLDOWNS_SQL)) {
+        query.setInt(1, characterId);
+        query.setLong(2, nowWallMs);
+        try (ResultSet rows = query.executeQuery()) {
+          while (rows.next()) {
+            long remMs = Math.min(rows.getLong(2) - nowWallMs, MAX_HYDRATED_COOLDOWN_MS);
+            if (remMs > 0L) {
+              ready.put(rows.getString(1), now + remMs * 1_000_000L);
+            }
+          }
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot hydrate persisted skill cooldowns", failure);
+    }
+  }
+
+  private static double mpRegenFullSeconds() {
+    String raw = System.getProperty(MP_REGEN_SECONDS_PROP);
+    if (raw == null || raw.isBlank()) {
+      return DEFAULT_MP_REGEN_FULL_SECONDS;
+    }
+    try {
+      double parsed = Double.parseDouble(raw.trim());
+      return Double.isFinite(parsed) && parsed > 0.0 ? parsed : DEFAULT_MP_REGEN_FULL_SECONDS;
+    } catch (NumberFormatException ignored) {
+      return DEFAULT_MP_REGEN_FULL_SECONDS;
+    }
+  }
+
+  private static double restorePersistedMp(Database db, int characterId, double maximum) {
+    if (db == null) {
+      return maximum;
+    }
+    long nowWallMs = System.currentTimeMillis();
+    try (Connection connection = db.open()) {
+      ensureSchema(db, connection);
+      try (PreparedStatement query = connection.prepareStatement(SELECT_COMBAT_MP_SQL)) {
+        query.setInt(1, characterId);
+        try (ResultSet rows = query.executeQuery()) {
+          if (!rows.next()) {
+            return maximum;
+          }
+          double savedMp = rows.getDouble(1);
+          long updatedMs = rows.getLong(3);
+          double baseMp = Double.isFinite(savedMp) ? Math.max(0.0, savedMp) : 0.0;
+          double elapsedSec = Math.max(0.0, (nowWallMs - updatedMs) / 1000.0);
+          double ratePerSec = Math.max(1.0, maximum / mpRegenFullSeconds());
+          return Math.clamp(baseMp + elapsedSec * ratePerSec, 0.0, maximum);
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot restore persisted combat MP", failure);
+    }
+  }
+
+  private static void persistCastState(
+      Database db, int characterId, Definition definition, double mpAfter, double maxMp) {
+    if (db == null || db.isReadOnlySnapshot()) {
+      return;
+    }
+    long nowWallMs = System.currentTimeMillis();
+    long cooldownMs = definition.cooldownMillis();
+    try (Connection connection = db.open()) {
+      ensureSchema(db, connection);
+      commitPersistedState(connection, characterId, definition.id, cooldownMs, mpAfter, maxMp, nowWallMs);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot persist skill cooldown and MP snapshot", failure);
+    }
+  }
+
+  private static void commitPersistedState(
+      Connection connection, int characterId, String skillId, long cooldownMs,
+      double mpAfter, double maxMp, long nowWallMs) throws SQLException {
+    try (Statement tx = connection.createStatement()) {
+      tx.execute("BEGIN IMMEDIATE");
+      try {
+        writePersistedRows(connection, characterId, skillId, cooldownMs, mpAfter, maxMp, nowWallMs);
+        tx.execute("COMMIT");
+      } catch (SQLException | RuntimeException failure) {
+        try {
+          tx.execute("ROLLBACK");
+        } catch (SQLException rollback) {
+          failure.addSuppressed(rollback);
+        }
+        throw failure;
+      }
+    }
+  }
+
+  private static void writePersistedRows(
+      Connection connection, int characterId, String skillId, long cooldownMs,
+      double mpAfter, double maxMp, long nowWallMs) throws SQLException {
+    try (PreparedStatement purge = connection.prepareStatement(DELETE_EXPIRED_COOLDOWNS_SQL)) {
+      purge.setInt(1, characterId);
+      purge.setLong(2, nowWallMs);
+      purge.executeUpdate();
+    }
+    if (cooldownMs > 0L) {
+      try (PreparedStatement upsertCd = connection.prepareStatement(UPSERT_COOLDOWN_SQL)) {
+        upsertCd.setInt(1, characterId);
+        upsertCd.setString(2, skillId);
+        upsertCd.setLong(3, Math.addExact(nowWallMs, cooldownMs));
+        upsertCd.executeUpdate();
+      }
+    }
+    try (PreparedStatement upsertMp = connection.prepareStatement(UPSERT_COMBAT_MP_SQL)) {
+      upsertMp.setInt(1, characterId);
+      upsertMp.setDouble(2, mpAfter);
+      upsertMp.setDouble(3, maxMp);
+      upsertMp.setLong(4, nowWallMs);
+      upsertMp.executeUpdate();
+    }
   }
 
   private boolean startPractice(
@@ -427,7 +637,8 @@ public final class SkillCast {
     }
     var plan = source.plan();
     return openCastWindow(
-        actor, source.definition(), plan.rates(), new Learned(1, null, plan, false, false), false, now);
+        db, actor, source.definition(), plan.rates(),
+        new Learned(1, null, plan, false, false), false, false, now);
   }
 
   private static boolean readPracticeSkill(Database db, Session actor) {
@@ -582,22 +793,23 @@ public final class SkillCast {
       return 0.0;
     }
     double maxHp = clientSession.actorStatusValues().getOrDefault("MaxHp", 0d);
-    if (definition.consumeHp <= 1.0 && (!Double.isFinite(maxHp) || maxHp <= 0.0)) {
+    if ((definition.consumeHp <= 1.0 || hpBefore == -1.0) && (!Double.isFinite(maxHp) || maxHp <= 0.0)) {
       reject("missing authoritative MaxHp");
       return Double.NaN;
     }
+    double effectiveHp = hpBefore == -1.0 ? maxHp : hpBefore;
     double hpCost = Math.ceil(
         definition.consumeHp <= 1.0 ? definition.consumeHp * maxHp : definition.consumeHp);
-    if (!Double.isFinite(hpBefore) || hpBefore <= 0.0 || hpBefore - hpCost < MIN_REMAINING_HP) {
-      reject("insufficient HP " + hpBefore + " - " + hpCost);
+    if (!Double.isFinite(effectiveHp) || effectiveHp <= 0.0 || effectiveHp - hpCost < MIN_REMAINING_HP) {
+      reject("insufficient HP " + effectiveHp + " - " + hpCost);
       return Double.NaN;
     }
     return hpCost;
   }
 
   private boolean openCastWindow(
-      Session clientSession, Definition definition, List<Double> projectile,
-      Learned learned, boolean untrustedFallback, long now) {
+      Database db, Session clientSession, Definition definition, List<Double> projectile,
+      Learned learned, boolean untrustedFallback, boolean persistState, long now) {
     int lv = learned.level();
     double total = definition.rateAt(lv),
         mp = clientSession.combatPlayerMp(),
@@ -613,7 +825,13 @@ public final class SkillCast {
       manaOwner = clientSession.characterId();
     }
     if (mp < 0) {
-      mp = Double.isNaN(lastMp) ? maximum : lastMp;
+      if (Double.isNaN(lastMp)) {
+        mp = persistState ? restorePersistedMp(db, clientSession.characterId(), maximum) : maximum;
+        lastMp = mp;
+        clientSession.combatPlayerMp(mp);
+      } else {
+        mp = lastMp;
+      }
     }
 
     mp = Math.clamp(mp, 0d, maximum);
@@ -662,7 +880,10 @@ public final class SkillCast {
       exGauge = Math.max(0.0, exGauge - exCost);
     }
     if (hpCost > 0.0) {
-      clientSession.combatPlayerHp(hpBefore - hpCost);
+      double effectiveHp = hpBefore == -1.0
+          ? clientSession.actorStatusValues().getOrDefault("MaxHp", 0d)
+          : hpBefore;
+      clientSession.combatPlayerHp(effectiveHp - hpCost);
     }
     activeCastConsumedEx = exCost > 0.0;
     contacts = List.copyOf(parts);
@@ -670,6 +891,9 @@ public final class SkillCast {
     long cd = definition.ordinaryCooldownNanos();
     lastCooldownMs = definition.cooldownMillis();
     ready.put(definition.id, now + cd);
+    if (persistState && learned.practice() == null) {
+      persistCastState(db, clientSession.characterId(), definition, lastMp, maximum);
+    }
     setAcceptedTiming(clientSession, now, definition, learned);
     globalReadyUntil = now + globalLockNanos(learned);
     org.jfzr.practice.zenith.PracticeContacts.opened(

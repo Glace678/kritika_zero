@@ -68,6 +68,8 @@ final class P12CashExchange {
 
   private record FailureState(int failures, long retryAfterMillis) {}
 
+  private static final int MAX_BUY_INFO_BODY_BYTES = 8;
+
   private P12CashExchange() {}
 
   static void ensureMetaSchema(P12WaveStateDao stateDao) {
@@ -129,7 +131,7 @@ final class P12CashExchange {
       return handleCashExchangeUnregister(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_CASH_EXCHANGE_BUY_INFO) {
-      return handleBuyInfoQuery(stateDao, characterId, overrides);
+      return handleBuyInfoQuery(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_CASH_EXCHANGE_BUY_GOLD) {
       return handleCashExchangeBuyGold(stateDao, characterId, clientSession, packet, overrides);
@@ -166,7 +168,15 @@ final class P12CashExchange {
   }
 
   private static boolean handleBuyInfoQuery(
-      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (!isValidBuyInfoPayload(clientSession, packet)) {
+      overrides.put("Result", 1);
+      return true;
+    }
     expireStaleOrders(stateDao, System.currentTimeMillis());
     double[] stats = stateDao.loadCashExchangeSummary(characterId, true);
     int orderCount = Math.max(0, (int) stats[0]);
@@ -178,6 +188,16 @@ final class P12CashExchange {
     overrides.put("Rate", bestRate);
     overrides.put("AverageRate", avgRate);
     return true;
+  }
+
+  private static boolean isValidBuyInfoPayload(Session clientSession, Packet packet) {
+    if (packet == null || packet.bodyLength() == 0) {
+      return true;
+    }
+    if (clientSession != null && clientSession.channel() == null) {
+      return packet.bodyLength() <= MAX_BUY_INFO_BODY_BYTES;
+    }
+    return EconomyEnvelope.body(clientSession, packet, 0, MAX_BUY_INFO_BODY_BYTES) != null;
   }
 
   private static int readRequestedPage(Session clientSession, Packet packet) {
@@ -1054,11 +1074,27 @@ final class P12CashExchange {
       return;
     }
     long refundGold = escrow[1];
-    if (!hasActiveStockCharacter(connection, sellerId)) {
+    if (!StockLedgerRows.hasStockCharacter(connection, sellerId)) {
       CashEscrow.forfeitOrphan(connection, orderId, sellerId, refundGold);
       return;
     }
     var quote = CashEscrow.withdraw(connection, orderId, sellerId, refundGold);
+    if (!hasActiveStockCharacter(connection, sellerId)) {
+      long mailId =
+          MailService.deliverCurrencyMail(
+              connection,
+              sellerId,
+              "cash_exchange:expire:" + orderId,
+              "点券挂单到期退回",
+              "您的点券交易所挂单已到期，剩余托管金币已随信退回，请恢复角色后及时查收。",
+              Math.toIntExact(refundGold),
+              0L,
+              0L,
+              "点券交易所",
+              "CASH_EXCHANGE");
+      quote.cancelToMail(connection, mailId);
+      return;
+    }
     refundEscrowedGoldInTx(
         connection,
         quote,

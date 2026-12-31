@@ -7,6 +7,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -19,11 +20,16 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
+import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.StageLicenseCodec;
+import org.jfzr.protocol.StageLifecycleNativeCodec;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -64,8 +70,11 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
       testPlanFilesDifficultyCatalog(work, resDir);
       testDifficultySelectionAndUnlockProgression(ctx, dao, resDir, charId);
       testCreateConsumesPersistedDifficulty(ctx.database(), dao, resDir, charId);
+      testFullEntryPacketGate(ctx, dao, resDir);
+      testSessionBindDifficultyClampingAndStartPacket(ctx, dao, resDir);
       testAtomicTowerBuffClaim(resDir);
       testSyncChaosTowerWirePayloads(ctx, resDir, charId);
+      testFinalFloorClearEmitsSingleSyncClear(ctx, resDir, charId);
 
       System.out.println("CHAOS_TOWER_DIFFICULTY_BUFF_SYNC_REGRESSION OK");
     } finally {
@@ -163,6 +172,7 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
 
   private static void testCreateConsumesPersistedDifficulty(
       Database db, P12WaveStateDao dao, Path resDir, int charId) {
+    dao.upsertProgressionState(charId, "chaos_tower_max_difficulty", "3", 3);
     dao.upsertProgressionState(charId, "chaos_tower_difficulty", "2", 2);
 
     // Default/empty difficulty (0 or 1) consumes persisted tier 2
@@ -185,6 +195,224 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
     // Legacy 4-arg create remains compatible
     ChaosTower legacy = ChaosTower.create(db, resDir, 2, new Random(104));
     check(legacy.difficulty() == 2, "legacy 4-arg create must preserve explicit tier 2");
+
+    // Locked tier must throw IllegalArgumentException when max unlocked is 1
+    dao.upsertProgressionState(charId, "chaos_tower_max_difficulty", "1", 1);
+    dao.upsertProgressionState(charId, "chaos_tower_difficulty", "3", 3);
+    boolean rejectedLocked = false;
+    try {
+      ChaosTower.create(db, resDir, charId, 3, new Random(105));
+    } catch (IllegalArgumentException expected) {
+      rejectedLocked = true;
+    }
+    check(rejectedLocked, "上限为 1 时直接创建 3 层混沌之塔必须抛出 IllegalArgumentException");
+
+    // Stale persisted tier 3 must not bypass max unlocked = 1
+    ChaosTower fallbackTier1 = ChaosTower.create(db, resDir, charId, 1, new Random(106));
+    check(
+        fallbackTier1.difficulty() == 1,
+        "历史残留超限选层 3 不得在上限为 1 时借默认请求越级，应回落至 1 层");
+
+    boolean rejectedZeroStale = false;
+    try {
+      ChaosTower.create(db, resDir, charId, 0, new Random(107));
+    } catch (IllegalArgumentException expected) {
+      rejectedZeroStale = true;
+    }
+    check(rejectedZeroStale, "历史残留超限选层 3 且请求难度 0 时必须拒绝建塔");
+
+    // Restore unlocked cap for subsequent wire payload tests
+    dao.upsertProgressionState(charId, "chaos_tower_max_difficulty", "3", 3);
+    dao.upsertProgressionState(charId, "chaos_tower_difficulty", "2", 2);
+  }
+
+  private static void testFullEntryPacketGate(
+      GameContext ctx, P12WaveStateDao dao, Path resDir) throws Exception {
+    ctx.accounts().findOrCreate("tower_gate_user", "");
+    var role = ctx.characters().create("tower_gate_user", 0, "TowerGateTester", 1, 60, null, null);
+    int gateCharId = (int) role.id();
+    seedGateCharacterLicenses(ctx.database(), gateCharId);
+    dao.upsertProgressionState(gateCharId, "chaos_tower_max_difficulty", "1", 1);
+
+    GameHandler handler = new GameHandler(ctx);
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("tower-entry-gate", channel, Stage.GAME);
+      session.account("tower_gate_user");
+      session.characterId(gateCharId);
+      session.playerSerial(3003);
+      session.currentStage("TestVillage");
+      session.villageEntry(true);
+      session.dungeonDifficulty(1);
+      ctx.sessions().claimAccountOwnership(session);
+
+      // 1) 上限为 1 时通过 0xD20F 请求 3 层：必须扣费前拒绝并返回 1293 错误码 9
+      handler.onPacket(session, new Packet(53775, encodeStartStageBody(ChaosTower.ID, 3)));
+      List<WireFrame> lockedFrames = drainAllFrames(channel);
+      byte[] expectedReject = StageLicenseCodec.failure("TowerGateTester", 9);
+      boolean sawCode9 =
+          lockedFrames.stream()
+              .anyMatch(f -> f.opcode() == StageLicenseCodec.FAILED && Arrays.equals(f.body(), expectedReject));
+      check(sawCode9, "未解锁 3 层通过 0xD20F 进本必须下发 1293 错误码 9 拒绝包");
+      check(!session.stageRoom().combat().hasTower(), "被拒绝进本后不得创建混沌之塔实例");
+      check(
+          queryInt(ctx.database(), "SELECT COUNT(*) FROM character_fatigue WHERE character_id=" + gateCharId) == 0,
+          "未解锁高层被拒时疲劳必须零变更");
+      check(
+          queryInt(ctx.database(), "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=" + gateCharId) == 0,
+          "未解锁高层被拒时每日进本次数必须零变更");
+      check(
+          dao.loadProgressionLevel(gateCharId, "chaos_tower_max_difficulty", 0) == 1,
+          "未解锁高层被拒时 chaos_tower_max_difficulty 必须保持 1");
+
+      // 2) 解锁 2 层并通过 0x2438 选定 2 层后，发送默认难度 1 的 0xD20F：成功建塔且难度为 2
+      dao.upsertProgressionState(gateCharId, "chaos_tower_max_difficulty", "2", 2);
+      sendSelectDifficulty(ctx.database(), session, 2);
+      check(
+          dao.loadProgressionLevel(gateCharId, "chaos_tower_difficulty", 0) == 2,
+          "0x2438 选定已解锁 2 层必须持久化成功");
+
+      handler.onPacket(session, new Packet(53775, encodeStartStageBody(ChaosTower.ID, 1)));
+      List<WireFrame> enterFrames = drainAllFrames(channel);
+      boolean sawFailure = enterFrames.stream().anyMatch(f -> f.opcode() == StageLicenseCodec.FAILED);
+      check(!sawFailure, "已解锁并选定 2 层后发送默认 0xD20F 不得收到 1293 拒绝包");
+      check(session.stageRoom().combat().hasTower(), "成功进入混沌之塔后必须绑定塔实例");
+      ChaosTower activeTower = session.stageRoom().combat().tower();
+      check(activeTower != null && activeTower.difficulty() == 2, "默认 0xD20F 必须生效已选的 2 层难度");
+      check(
+          Math.abs(activeTower.rule().attack() - 2.0) < 1e-6,
+          "2 层混沌之塔怪物倍率必须与 2 层配置一致");
+
+      // 3) 工厂层纵深校验：上限恢复为 1 时直接调五参数 ChaosTower.create 请求 3 层抛出 IllegalArgumentException
+      dao.upsertProgressionState(gateCharId, "chaos_tower_max_difficulty", "1", 1);
+      boolean factoryRejected = false;
+      try {
+        ChaosTower.create(ctx.database(), resDir, gateCharId, 3, new Random(205));
+      } catch (IllegalArgumentException expected) {
+        factoryRejected = true;
+      }
+      check(factoryRejected, "工厂层 ChaosTower.create 在上限为 1 时请求 3 层必须抛出 IllegalArgumentException");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testSessionBindDifficultyClampingAndStartPacket(
+      GameContext ctx, P12WaveStateDao dao, Path resDir) throws Exception {
+    var role = ctx.characters().create("tower_user", 1, "TowerBindTester", 1, 60, null, null);
+    int bindCharId = (int) role.id();
+    dao.upsertProgressionState(bindCharId, "chaos_tower_max_difficulty", "3", 3);
+    dao.upsertProgressionState(bindCharId, "chaos_tower_difficulty", "3", 3);
+
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("tower-bind", channel, Stage.GAME);
+      session.characterId(bindCharId);
+      session.playerSerial(3001);
+      session.currentStage(ChaosTower.ID);
+      session.dungeonDifficulty(1);
+
+      // 1) 4-arg create (characterId=0) resolves persisted tier 3 during configureEntryTower
+      ChaosTower fromPrebuilder = ChaosTower.create(ctx.database(), resDir, 1, new Random(201));
+      check(fromPrebuilder.difficulty() == 1, "4-arg create initially holds requested tier 1");
+      session.stageRoom().combat().configureEntryTower(session, fromPrebuilder);
+      check(
+          fromPrebuilder.difficulty() == 3,
+          "configureEntryTower must bind persisted chaos_tower_difficulty=3");
+      check(
+          Math.abs(fromPrebuilder.rule().attack() - 3.0) < 1e-6,
+          "bound tower must switch to tier 3 floor rules");
+      check(
+          session.dungeonDifficulty() == 3,
+          "configureEntryTower must write resolved difficulty back to session");
+
+      // 2) StartStage (36249) uses tower difficulty even if session.dungeonDifficulty() is stale
+      session.dungeonDifficulty(1);
+      Packet startPkt = fromPrebuilder.start(session, null);
+      NativeWireCodec.Decoded startDecoded =
+          StageLifecycleNativeCodec.decode(36249, startPkt.body());
+      check(
+          asLong(startDecoded.values(), "Difficulty") == 3L,
+          "ChaosTower.start must emit resolved tower difficulty=3 instead of stale session tier");
+
+      // 3) Requested difficulty exceeding chaos_tower_max_difficulty is clamped to unlocked cap
+      dao.upsertProgressionState(bindCharId, "chaos_tower_max_difficulty", "2", 2);
+      dao.upsertProgressionState(bindCharId, "chaos_tower_difficulty", "2", 2);
+      ChaosTower overRequested = ChaosTower.create(ctx.database(), resDir, 3, new Random(202));
+      session.stageRoom().combat().configureEntryTower(session, overRequested);
+      check(
+          overRequested.difficulty() == 2,
+          "requested tier 3 must clamp to chaos_tower_max_difficulty=2 on bind");
+      check(
+          Math.abs(overRequested.rule().attack() - 2.0) < 1e-6,
+          "clamped tower must apply tier 2 floor rules");
+      check(session.dungeonDifficulty() == 2, "session difficulty must reflect clamped tier 2");
+
+      // 4) Persisted difficulty exceeding chaos_tower_max_difficulty is also clamped to unlocked cap
+      dao.upsertProgressionState(bindCharId, "chaos_tower_difficulty", "3", 3);
+      ChaosTower overPersisted = ChaosTower.create(ctx.database(), resDir, 1, new Random(203));
+      session.stageRoom().combat().configureEntryTower(session, overPersisted);
+      check(
+          overPersisted.difficulty() == 2,
+          "persisted tier 3 must clamp to chaos_tower_max_difficulty=2");
+      ChaosTower directOverPersisted =
+          ChaosTower.create(ctx.database(), resDir, bindCharId, 1, new Random(204));
+      check(
+          directOverPersisted.difficulty() == 2,
+          "5-arg create must also clamp persisted tier 3 to max unlocked tier 2");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testFinalFloorClearEmitsSingleSyncClear(
+      GameContext ctx, Path resDir, int charId) throws Exception {
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("tower-final-clear", channel, Stage.GAME);
+      session.characterId(charId);
+      session.playerSerial(4001);
+      session.currentStage(ChaosTower.ID);
+      session.dungeonDifficulty(2);
+      session.dungeonRunId("final-clear-run-1");
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 8_000L);
+
+      ChaosTower tower = ChaosTower.create(ctx.database(), resDir, charId, 2, new Random(301));
+      var combat = session.stageRoom().combat();
+      combat.configureEntryTower(session, tower);
+      advanceToLastFloor(tower);
+
+      combat.enterSectorAfterGate(session, tower.source().sector());
+      for (Packet spawn : tower.spawn(session, false)) {
+        combat.noteFrame(session, 0, spawn.opcode(), spawn.body());
+      }
+      combat.markDestroyed(combat.aliveSerials());
+
+      // Full final-floor flow: checkTowerClear (via sendSectorClearProbe) -> prepareSettlement
+      check(combat.sendSectorClearProbe(session, "final-floor-clear"), "floor 20 must clear");
+      tower.prepareSettlement(ctx, session);
+
+      List<WireFrame> clearFrames = drainSyncFrames(channel);
+      check(
+          clearFrames.size() == 1,
+          "final floor clear + prepareSettlement must emit strictly 1 SYNC_CLEAR, got "
+              + clearFrames.size());
+      NativeWireCodec.Decoded decoded =
+          NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, clearFrames.get(0).body());
+      check(asLong(decoded.values(), "ChangeType") == ChaosTower.SYNC_CLEAR, "ChangeType=CLEAR");
+      Map<String, Object> info = asMap(decoded.values(), "Info");
+      check(asLong(info, "Floor") == 20L, "final clear sync must report Floor=20");
+      check(asLong(info, "BossHp") == 0L, "final clear sync must report BossHp=0");
+
+      // Replaying syncSnapshot(SYNC_CLEAR) or prepareSettlement on same floor must not emit again
+      tower.syncSnapshot(session, ChaosTower.SYNC_CLEAR);
+      tower.prepareSettlement(ctx, session);
+      check(
+          drainSyncFrames(channel).isEmpty(),
+          "duplicate SYNC_CLEAR on same floor must be suppressed");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
   }
 
   private static void testAtomicTowerBuffClaim(Path resDir) {
@@ -325,6 +553,16 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
   private record WireFrame(int opcode, byte[] body) {}
 
   private static List<WireFrame> drainSyncFrames(EmbeddedChannel channel) {
+    List<WireFrame> out = new ArrayList<>();
+    for (WireFrame frame : drainAllFrames(channel)) {
+      if (frame.opcode() == ChaosTower.OP_SYNC_CHAOS_TOWER) {
+        out.add(frame);
+      }
+    }
+    return out;
+  }
+
+  private static List<WireFrame> drainAllFrames(EmbeddedChannel channel) {
     channel.runPendingTasks();
     List<WireFrame> out = new ArrayList<>();
     Object msg;
@@ -335,11 +573,9 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
           buf.readBytes(raw);
           if (raw.length >= 6) {
             int opcode = (raw[4] & 0xFF) | ((raw[5] & 0xFF) << 8);
-            if (opcode == ChaosTower.OP_SYNC_CHAOS_TOWER) {
-              byte[] body = new byte[raw.length - 6];
-              System.arraycopy(raw, 6, body, 0, body.length);
-              out.add(new WireFrame(opcode, body));
-            }
+            byte[] body = new byte[raw.length - 6];
+            System.arraycopy(raw, 6, body, 0, body.length);
+            out.add(new WireFrame(opcode, body));
           }
         } finally {
           buf.release();
@@ -349,6 +585,40 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
     return out;
   }
 
+  private static byte[] encodeStartStageBody(String stageId, int difficulty) {
+    return new PacketWriter()
+        .u32(ItemHash.of(stageId))
+        .u32(difficulty)
+        .u8(1)
+        .bytes(RoleListBuilder.wstr(""))
+        .u8(0)
+        .u8(0)
+        .u8(1)
+        .u8(0)
+        .u32(0)
+        .u32(0)
+        .toByteArray();
+  }
+
+  private static void seedGateCharacterLicenses(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT OR REPLACE INTO character_stage_license"
+              + "(character_id, stage_id, difficulty, oid, license_type, source) VALUES "
+              + "(" + characterId + ", 'TestVillage', 'NORMAL', " + (10_000 + characterId) + ", 'OPEN', 'test'),"
+              + "(" + characterId + ", '" + ChaosTower.ID + "', 'VERY_HARD', " + (20_000 + characterId) + ", 'OPEN', 'test')");
+    }
+  }
+
+  private static int queryInt(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
   private static void seedResources(Path resDir) throws Exception {
     Path formulaDir = Files.createDirectories(resDir.resolve("Common/Script/Formula"));
     Path stageDir = Files.createDirectories(resDir.resolve("Common/Database/Stage"));
@@ -356,6 +626,20 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
     Path buffDir = Files.createDirectories(dbDir.resolve("Buff"));
 
     Files.writeString(dbDir.resolve("FontConfig_zh-Hans.txt"), "TEST_KEY\t测试\n");
+    Files.writeString(
+        dbDir.resolve("GeneralInfo.xml"),
+        "<allm><GeneralInfo><DefaultLicenses/></GeneralInfo></allm>");
+    Files.writeString(
+        dbDir.resolve("NpcGaugeUnitValueByLevelInfo.xml"),
+        "<allm><Levels><item><key value=\"60\"/><value value=\"100\"/></item></Levels></allm>");
+    Files.writeString(
+        dbDir.resolve("ArmorGaugeInfo.xml"),
+        "<allm><Armor><item><Id value=\"SUPER_ARMOR\"/></item></Armor></allm>");
+    Files.writeString(
+        dbDir.resolve("ToughnessGaugeInfo.xml"),
+        "<allm><ToughnessGaugeInfo><item><Id value=\"DEFAULT\"/>"
+            + "<ArmorIcons><item><MaxToughnessGaugeValue value=\"100\"/></item></ArmorIcons>"
+            + "</item></ToughnessGaugeInfo></allm>");
     Files.writeString(dbDir.resolve("Npc.xml"), "<Root/>");
     Path repoMinimal = Path.of("../resource-minimal").toAbsolutePath().normalize();
     if (!Files.isDirectory(repoMinimal)) {
@@ -446,7 +730,26 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
         Statement st = conn.createStatement()) {
       st.execute(
           "CREATE TABLE IF NOT EXISTS StageInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Type TEXT, "
-              + "Enable TEXT, EnterLevels TEXT)");
+              + "StageType TEXT, Enable TEXT, EnterLevels TEXT, EnterLevelRange TEXT, "
+              + "MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT, Level TEXT, "
+              + "IsStageLevelByPlayer TEXT, MaxDailyPlayCount TEXT, RandomSector_Enable TEXT, src_file TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ClassInfo (row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT)");
+      st.execute("INSERT OR IGNORE INTO ClassInfo(row_id, ClassType, Id) VALUES (1, 1, 'Warrior')");
+      st.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS stage_difficulty_rule(stage_id TEXT, difficulty TEXT, PRIMARY KEY(stage_id, difficulty))");
+      st.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(quest_id TEXT, event TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER, stage_id TEXT, difficulty TEXT, oid INTEGER UNIQUE, license_type TEXT, source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))");
+      st.execute("CREATE TABLE IF NOT EXISTS character_dungeon_entry(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, origin_village TEXT, return_x REAL, return_y REAL, return_z REAL, return_dir_x REAL, return_dir_z REAL, entered_at TEXT NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY, base_max INTEGER NOT NULL)");
+      st.execute("INSERT OR IGNORE INTO fatigue_rule(id, base_max) VALUES(1, 70)");
+      st.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER PRIMARY KEY, min_point INTEGER NOT NULL DEFAULT 0, tier TEXT NOT NULL DEFAULT 'BRONZE', sub INTEGER NOT NULL DEFAULT 1)");
+      st.execute("INSERT OR IGNORE INTO vip_level_rule(level, min_point, tier, sub) VALUES(1, 0, 'BRONZE', 1)");
+      st.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+      st.execute("CREATE TABLE IF NOT EXISTS vip_fatigue_rule(vip_step TEXT, step_level INTEGER, bonus INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR IGNORE INTO vip_fatigue_rule(vip_step, step_level, bonus) VALUES('BRONZE', 1, 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
       st.execute(
           "CREATE TABLE IF NOT EXISTS Sector (row_id INTEGER PRIMARY KEY, _parent_table TEXT, "
               + "_parent_row_id TEXT, Id TEXT, SectorCenterPosition TEXT, SectorRebirthPosition TEXT, "
@@ -478,12 +781,21 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
               + "ItemLevel TEXT)");
       st.execute(
           "CREATE TABLE IF NOT EXISTS account_vip (account_id INTEGER PRIMARY KEY, "
-              + "membership_expire TEXT)");
+              + "vip_point INTEGER NOT NULL DEFAULT 0, membership_expire TEXT)");
 
       st.execute(
-          "INSERT OR REPLACE INTO StageInfo(row_id,Id,Type,Enable,EnterLevels) VALUES "
-              + "(1,'" + TEMPLATE_STAGE + "','STAGE','true','(1,70)'),"
-              + "(2,'" + ChaosTower.ID + "','STAGE','true','(1,70)')");
+          "INSERT OR REPLACE INTO StageInfo(row_id,Id,Type,StageType,Enable,EnterLevels,"
+              + "EnterLevelRange,MinimumLevelToGetLicense,OpenAllDifficultiesByLevelUp,Level,"
+              + "IsStageLevelByPlayer,MaxDailyPlayCount,RandomSector_Enable,src_file) VALUES "
+              + "(1,'" + TEMPLATE_STAGE + "','STAGE','STAGE','true','(1,70)','(1,70)','1','true','60','false','0','false','s1.xml'),"
+              + "(2,'" + ChaosTower.ID + "','STAGE','STAGE','true','(1,70)','(1,70)','1','true','60','false','5','false','tower.xml'),"
+              + "(3,'TestVillage','VILLAGE','VILLAGE','true','(1,70)','(1,70)','1','true','1','false','0','false','v.xml')");
+      st.execute(
+          "INSERT OR REPLACE INTO stage_difficulty_rule(stage_id, difficulty) VALUES "
+              + "('TestVillage','NORMAL'),"
+              + "('" + ChaosTower.ID + "','NORMAL'),"
+              + "('" + ChaosTower.ID + "','HARD'),"
+              + "('" + ChaosTower.ID + "','VERY_HARD')");
       st.execute(
           "INSERT OR REPLACE INTO Sector(row_id,_parent_table,_parent_row_id,Id,"
               + "SectorCenterPosition,SectorRebirthPosition) VALUES "

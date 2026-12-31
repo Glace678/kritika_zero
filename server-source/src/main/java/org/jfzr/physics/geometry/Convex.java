@@ -5,6 +5,7 @@
 
 package org.jfzr.physics.geometry;
 
+import java.math.BigDecimal;
 import java.util.List;
 
 /**
@@ -58,7 +59,7 @@ public interface Convex {
             if (end.minus(start).dot(direction) > 0) {
                 endpoint = end;
             }
-            if (thickness == 0 || direction.normSquared() == 0) {
+            if (thickness == 0 || direction.maxAbsComponent() == 0) {
                 return endpoint;
             }
             return endpoint.plus(direction.normalized().times(thickness));
@@ -110,6 +111,9 @@ public interface Convex {
     /** Constant linear velocity and a constant world rotation axis; time is in seconds. */
     record Motion(Convex shape, Vec3 origin, Vec3 velocity, Vec3 axis,
                   double initialAngle, double angularSpeed) {
+        private static final BigDecimal TWO_PI_BD = new BigDecimal(
+                "6.2831853071795864769252867665590057683943387987502116419498891846");
+
         public Motion {
             if (!Double.isFinite(initialAngle) || !Double.isFinite(angularSpeed)) {
                 throw new IllegalArgumentException("invalid rotation");
@@ -127,7 +131,16 @@ public interface Convex {
         }
 
         Vec3 offsetSupport(Vec3 worldDirection, double time) {
+            if (!Double.isFinite(time)) {
+                throw new IllegalArgumentException("non-finite time");
+            }
             double angle = initialAngle + angularSpeed * time;
+            if (!Double.isFinite(angle)) {
+                angle = BigDecimal.valueOf(initialAngle)
+                        .add(BigDecimal.valueOf(angularSpeed).multiply(BigDecimal.valueOf(time)))
+                        .remainder(TWO_PI_BD)
+                        .doubleValue();
+            }
             if (angle == 0) {
                 return shape.support(worldDirection);
             }

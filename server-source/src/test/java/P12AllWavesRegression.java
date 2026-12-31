@@ -26,7 +26,9 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
+import org.jfzr.feature.P12ConfiguredEventService;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12EventConfigStore;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12InventoryTransformService;
@@ -573,8 +575,9 @@ public final class P12AllWavesRegression {
     for (int op : allMentorOps) {
       byte[] payload = op == P12FriendMentorService.OP_APPLY_MENTOR ? applyChar1
           : (op == P12FriendMentorService.OP_REPLY_MENTOR ? new PacketWriter().u64(char1ApplyId).toByteArray() : new byte[0]);
-      Map<String, Object> denied = dispatchAndDecode(database, unselected, op, payload);
-      check(((Number) denied.get("Result")).intValue() != 0, "unselected session rejected for 0x" + Integer.toHexString(op));
+      List<Packet> deniedSink = new ArrayList<>();
+      boolean handled = P12WaveRouter.dispatch(database, unselected, new Packet(op, payload), deniedSink::add);
+      check(!handled && deniedSink.isEmpty(), "unselected session rejected by router for 0x" + Integer.toHexString(op));
     }
     Session wrongOwner = makeSession(1, 99998, "AetherTester");
     check(((Number) dispatchAndDecode(database, wrongOwner, P12FriendMentorService.OP_DELETE_MENTOR, new byte[0]).get("Result")).intValue() != 0,
@@ -748,6 +751,17 @@ public final class P12AllWavesRegression {
         "blocked user cannot send best present");
     check(!isAccepted(dispatchAndDecode(database, blocked, P12FriendMentorService.OP_APPLY_MENTOR, applyMentorBody)),
         "blocked user cannot apply mentor");
+    byte[] hostAddFriendBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr("BlockChar"))
+            .bytes(RoleListBuilder.wstr("HostChar"))
+            .toByteArray();
+    byte[] hostAddBestBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("BlockLogin")).u64(998881L).toByteArray();
+    check(!isAccepted(dispatchAndDecode(database, host, P12FriendMentorService.OP_ADD_FRIEND, hostAddFriendBody)),
+        "blocker cannot add blocked user as friend");
+    check(!isAccepted(dispatchAndDecode(database, host, P12FriendMentorService.OP_ADD_BEST_FRIEND, hostAddBestBody)),
+        "blocker cannot add blocked user as best friend");
     check(P12FriendMentorService.listBindings(stateDao, 7007).isEmpty(),
         "blocked mentor apply created no binding");
 
@@ -981,6 +995,9 @@ public final class P12AllWavesRegression {
     check(P12FriendMentorService.replyMentor(dao, 7001L, b1, true), "accept first mentor binding");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "duplicate active pair");
     P12FriendMentorService.recordMilestone(dao, b1, P12FriendMentorService.GRADUATION_POINTS);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE game_character SET level=60 WHERE id=8001");
+    }
     check(P12FriendMentorService.claimGraduation(dao, b1), "graduate pair once");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "rebind graduated pair");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 0L, 8001L, 7001L), "reverse graduated pair");
@@ -1035,11 +1052,17 @@ public final class P12AllWavesRegression {
   private static void verifyAll482Routes(Database database, Session clientSession) {
     int replyCount = 0;
     int statefulCount = 0;
+    int overlapRejectedCount = 0;
     for (P12BinaryWireCodec.RouteSchema routeSchema : P12BinaryWireCodec.allRoutes().values()) {
       List<Packet> emitted = new ArrayList<>();
       boolean handled =
           P12WaveRouter.dispatch(
               database, clientSession, new Packet(routeSchema.c2sOpcode(), new byte[0]), emitted::add);
+      if (P12WaveRouter.isDirectOwnedOverlap(routeSchema.c2sOpcode())) {
+        overlapRejectedCount++;
+        check(!handled && emitted.isEmpty(), "direct-owned overlap rejected op=" + routeSchema.c2sOpcode());
+        continue;
+      }
       check(handled, "route handled op=" + routeSchema.c2sOpcode());
       if (routeSchema.emitsReply()) {
         replyCount++;
@@ -1066,8 +1089,9 @@ public final class P12AllWavesRegression {
         check(emitted.isEmpty(), "no reply emitted for stateful op=" + routeSchema.c2sOpcode());
       }
     }
-    check(replyCount == 369, "expected 369 reply routes, got " + replyCount);
-    check(statefulCount == 113, "expected 113 stateful ack routes, got " + statefulCount);
+    check(overlapRejectedCount == 20, "expected 20 direct-owned overlap routes rejected, got " + overlapRejectedCount);
+    check(replyCount == 372, "expected 372 reply routes, got " + replyCount);
+    check(statefulCount == 114, "expected 114 stateful ack routes, got " + statefulCount);
     SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(database);
     check(shared != null, "P12WaveRouter wired live shared SqliteWriteBatchEngine");
     check(shared.commits() >= 1L && shared.errors() == 0L, "shared batch engine 0 errors");
@@ -1460,10 +1484,16 @@ public final class P12AllWavesRegression {
     int characterId = clientSession.characterId();
     List<Packet> sink = new ArrayList<>();
 
+    Session partnerSession = makeSession(8001, 48001, "PartnerB");
     P12WaveRouter.dispatch(
         database,
         clientSession,
         new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("PartnerB")),
+        sink::add);
+    P12WaveRouter.dispatch(
+        database,
+        partnerSession,
+        new Packet(P12SocialService.OP_TRADE_ANSWER, new PacketWriter().u32(0).toByteArray()),
         sink::add);
     P12WaveRouter.dispatch(
         database,
@@ -1484,43 +1514,40 @@ public final class P12AllWavesRegression {
         P12SocialService.registerPartnerEscrow(stateDao, characterId, 8001, 2000L, Set.of(20001L)),
         "Disjoint partner UID accepted");
     String tradeId = P12SocialService.currentTrade(characterId).tradeId();
+    int ver = fallbackOfferVersion(tradeId);
     sink.clear();
     P12WaveRouter.dispatch(
         database,
         clientSession,
-        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(ver).toByteArray()),
         sink::add);
     Map<String, Object> earlyConfirm =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
     check(((Number) earlyConfirm.get("Result")).intValue() == 1, "Unlocked SecondConfirm blocked");
 
-    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-    try {
-      P12WaveRouter.dispatch(
-          database,
-          clientSession,
-          new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]),
-          sink::add);
-    } finally {
-      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-    }
+    rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+    P12WaveRouter.dispatch(
+        database,
+        clientSession,
+        new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new PacketWriter().u32(ver).toByteArray()),
+        sink::add);
+    int lockedVer = fallbackOfferVersion(tradeId);
     sink.clear();
     P12WaveRouter.dispatch(
         database,
         clientSession,
-        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(lockedVer).toByteArray()),
         sink::add);
     Map<String, Object> selfSecondReply =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
     check(((Number) selfSecondReply.get("Result")).intValue() == 1, "Same-party SecondConfirm rejected");
     sink.clear();
-    Session partnerSession = makeSession(8001, 48001, "PartnerB");
     P12WaveRouter.dispatch(
         database,
         partnerSession,
-        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]),
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(lockedVer).toByteArray()),
         sink::add);
     Map<String, Object> commitReply =
         P12BinaryWireCodec.decodeReply(
@@ -1572,16 +1599,20 @@ public final class P12AllWavesRegression {
         "Bilateral 16B PutItem non-colliding UIDs");
     check(sharedA.gold() == 5000L && sharedA.partnerGold() == 2500L, "Bilateral gold escrow tracked");
     String sharedId = sharedA.tradeId();
-    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-    try {
-      P12WaveRouter.dispatch(
-          database, peerA, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
-    } finally {
-      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-    }
+    int sharedVer = fallbackOfferVersion(sharedId);
+    rewindFallbackOfferUpdatedMs(sharedId, 5000L);
+    P12WaveRouter.dispatch(
+        database,
+        peerA,
+        new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new PacketWriter().u32(sharedVer).toByteArray()),
+        sink::add);
+    int sharedLockedVer = fallbackOfferVersion(sharedId);
     sink.clear();
     P12WaveRouter.dispatch(
-        database, peerB, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
+        database,
+        peerB,
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(sharedLockedVer).toByteArray()),
+        sink::add);
     Map<String, Object> commit =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
@@ -1592,6 +1623,20 @@ public final class P12AllWavesRegression {
         P12SocialService.currentTrade(7101) == null && P12SocialService.currentTrade(7102) == null,
         "Both peers cleared");
     verifyAtomicProgressionIncrements(stateDao);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void rewindFallbackOfferUpdatedMs(String tradeId, long ageMs) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_UPDATED_MS");
+    field.setAccessible(true);
+    ((Map<String, Long>) field.get(null)).put(tradeId, System.currentTimeMillis() - ageMs);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int fallbackOfferVersion(String tradeId) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_VERSION");
+    field.setAccessible(true);
+    return ((Map<String, Integer>) field.get(null)).getOrDefault(tradeId, 0);
   }
 
   private static void verifyAtomicProgressionIncrements(P12WaveStateDao stateDao) throws Exception {
@@ -1635,7 +1680,9 @@ public final class P12AllWavesRegression {
         clientSession,
         new Packet(P12SocialService.OP_PARTY_MINIGAME_START, new byte[0]),
         sink::add);
-    check(stateDao.countTableRows("p12_party_roster", characterId) >= 1, "Wave 3 party roster persisted");
+    check(
+        stateDao.countTableRows("p12_party_roster", characterId) == 0,
+        "Wave 3 direct-owned party overlap must not persist via P12WaveRouter");
     check(
         stateDao.countTableRows("p12_cashshop_entitlement", characterId) == 0,
         "Wave 2 zero free entitlements persisted without payment");
@@ -1726,6 +1773,9 @@ public final class P12AllWavesRegression {
 
   private static void verifyBinaryC2sWireDecodersWave3To5(
       Database database, Session clientSession, P12WaveStateDao stateDao) {
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(
+        stateDao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
     List<Packet> sink = new ArrayList<>();
     byte[] presentBody = new PacketWriter().u64(556677L).u32(3).toByteArray();
     P12WaveRouter.dispatch(
@@ -1742,8 +1792,13 @@ public final class P12AllWavesRegression {
         "0x1E9B EventPresentReady i64+u32 decoded");
 
     byte[] stageBody = new PacketWriter().u32(101).bytes(RoleListBuilder.wstr("Sector02")).u32(2).toByteArray();
-    P12WaveRouter.dispatch(
-        database, clientSession, new Packet(P12CombatStageService.OP_JOIN_TEST_STAGE, stageBody), p -> {});
+    System.setProperty("jfzr.stage.allowTestCommands", "true");
+    try {
+      P12WaveRouter.dispatch(
+          database, clientSession, new Packet(P12CombatStageService.OP_JOIN_TEST_STAGE, stageBody), p -> {});
+    } finally {
+      System.clearProperty("jfzr.stage.allowTestCommands");
+    }
     check(
         "Sector02".equals(stateDao.loadProgressionValue(clientSession.characterId(), "last_test_stage", "")),
         "0xACDF JoinTestStage offset-4 SectorId decoded");
@@ -1928,7 +1983,7 @@ public final class P12AllWavesRegression {
       totalDispatched += future.get();
     }
     pool.shutdown();
-    check(totalDispatched == 482 * 4, "all 1928 concurrent fuzz cases passed cleanly");
+    check(totalDispatched == 486 * 4, "all 1944 concurrent fuzz cases passed cleanly");
     SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(database);
     check(shared != null && shared.errors() == 0L, "shared WAL engine 0 errors under 8-thread fuzz");
   }
@@ -1942,7 +1997,8 @@ public final class P12AllWavesRegression {
       for (byte[] badBody : malformed) {
         boolean handled =
             P12WaveRouter.dispatch(database, workerSession, new Packet(c2sOpcode, badBody), p -> {});
-        check(handled, "fuzz payload handled op=" + c2sOpcode);
+        boolean expectedHandled = !P12WaveRouter.isDirectOwnedOverlap(c2sOpcode);
+        check(handled == expectedHandled, "fuzz payload handled expectation op=" + c2sOpcode);
         dispatched++;
       }
     }

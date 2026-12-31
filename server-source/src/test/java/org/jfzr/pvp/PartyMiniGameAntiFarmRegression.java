@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -42,6 +43,14 @@ public final class PartyMiniGameAntiFarmRegression {
       testCooldownAndRecovery(dao);
       testSameAccountAltSharesCooldownAndDailyCap(dao);
       testIdempotencyAfkTimeoutAndRandomRoll(dao);
+      testTileRewardEarlyDisconnectZeroGrant(dao);
+      testTileRewardBlockedByAntiFarmCaps(dao);
+      testTileRewardNormalSettlementCapSyncAndIdempotency(dao);
+      testFullAfkTimeoutAndBroadcastCleanup(dao);
+      testFullAfkMaxRoundsZeroReward(dao);
+      testMixedManualAndAfkMatch(dao);
+      testLobbyReadyTimeoutBroadcastAndCleanup(dao);
+      testLegacyRoundLogSchemaUpgrade(tempDir);
       System.out.println(
           "PASS: PartyMiniGameAntiFarmRegression (" + assertions + " assertions passed)");
     } finally {
@@ -61,7 +70,29 @@ public final class PartyMiniGameAntiFarmRegression {
           + "(201, 2001, 0, 0), (202, 2002, 0, 0), "
           + "(301, 3001, 0, 0), (302, 3002, 0, 0), "
           + "(401, 4001, 0, 0), (402, 4001, 0, 0), (403, 4002, 0, 0), "
-          + "(501, 5001, 0, 0), (502, 5002, 0, 0), (503, 5003, 0, 0), (504, 5004, 0, 0)");
+          + "(501, 5001, 0, 0), (502, 5002, 0, 0), (503, 5003, 0, 0), (504, 5004, 0, 0), "
+          + "(601, 6001, 0, 0), (602, 6002, 0, 0), (603, 6003, 0, 0), (604, 6004, 0, 0), "
+          + "(605, 6005, 0, 0), (606, 6005, 0, 0), (607, 6007, 0, 0), (608, 6008, 0, 0), "
+          + "(609, 6009, 0, 0), (610, 6010, 0, 0), "
+          + "(701, 7001, 0, 0), (702, 7002, 0, 0), (703, 7003, 0, 0), (704, 7004, 0, 0)");
+      st.execute("CREATE TABLE ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+          + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+          + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      st.execute("CREATE TABLE inventory_tab_map("
+          + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'ACCOUNT')");
+      st.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+          + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+          + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER NOT NULL, "
+          + "item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL, "
+          + "grade TEXT NOT NULL, durability REAL NOT NULL, "
+          + "stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL, tab INTEGER NOT NULL, "
+          + "option_choice TEXT NOT NULL DEFAULT '')");
+      st.execute("INSERT INTO inventory_tab_map(code, tab_value, scope) VALUES('CONSUME', 2, 'ACCOUNT')");
+      st.execute("INSERT INTO ItemInfo(row_id, Id, InventoryTab, MaxStackCount, "
+          + "MaxPossessionLimit, Grade, EquipInfo_MaxDurability) "
+          + "VALUES(7001, 'Event_Bind_EnhanceStone', 'CONSUME', 999, 999, 'COMMON', 0.0)");
     }
   }
 
@@ -263,6 +294,145 @@ public final class PartyMiniGameAntiFarmRegression {
     check(goldOf(dao, 503) == 0L && goldOf(dao, 504) == 0L, "zero-action timeout credits 0 gold");
   }
 
+  private static void testTileRewardEarlyDisconnectZeroGrant(P12WaveStateDao dao) throws Exception {
+    long matchId = PartyMiniGameService.autoMatch(dao, 601, "DC1", 6);
+    check(PartyMiniGameService.autoMatch(dao, 602, "DC2", 6) == matchId, "601/602 matched");
+    check(PartyMiniGameService.setReady(dao, matchId, 601, true), "601 ready");
+    check(PartyMiniGameService.setReady(dao, matchId, 602, true), "602 ready");
+    long startMs = UTC_DAY_BASE + 6_000_000L;
+    check(PartyMiniGameService.startMatch(dao, matchId, 601, startMs), "disconnect match started");
+
+    var action = PartyMiniGameService.performAction(dao, matchId, 601, 6, startMs + 500L);
+    check(action.newPos() == 6 && action.syncedSlots().isEmpty(),
+        "landing on tile 6 does not immediately sync inventory slots");
+    check(stoneCountOf(dao, 601) == 0L,
+        "early roll on tile 6 persists 0 Event_Bind_EnhanceStone in character_inventory");
+    check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=601") == 1L,
+        "pending_tile_stones recorded as 1 before disconnect");
+
+    PartyMiniGameService.onDisconnect(dao, 602);
+    check("ENDED".equals(matchState(dao, matchId)), "disconnect closes match as ENDED");
+    check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=601") == 0L,
+        "disconnect clears remaining player pending_tile_stones");
+    check(stoneCountOf(dao, 601) == 0L && stoneCountOf(dao, 602) == 0L,
+        "early disconnect yields 0 Event_Bind_EnhanceStone for both players");
+  }
+
+  private static void testTileRewardBlockedByAntiFarmCaps(P12WaveStateDao dao) throws Exception {
+    long base = UTC_DAY_BASE + 7_000_000L;
+
+    // 1) Short duration (< 10s) with tile 6 landing -> 0 stones
+    var shortEnd = playAndSettleMatch(dao, 603, 604, 7, base, base + 5_000L);
+    check(shortEnd.newlySettled() && "ENDED".equals(matchState(dao, shortEnd.matchId())),
+        "short tile match settled as ENDED");
+    check(stoneCountOf(dao, 603) == 0L && stoneCountOf(dao, 604) == 0L,
+        "short duration (<10s) blocks Event_Bind_EnhanceStone grant");
+
+    // 2) Same-account injection with tile 6 landing -> 0 stones
+    long sameAccMatch = PartyMiniGameService.autoMatch(dao, 605, "SA1", 11);
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO minigame_player(match_id,character_id,player_name,is_ready,updated_at) "
+              + "VALUES(?,606,'SA2',1,?)")) {
+        ps.setLong(1, sameAccMatch);
+        ps.setLong(2, base);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+    check(PartyMiniGameService.setReady(dao, sameAccMatch, 605, true), "605 ready");
+    check(PartyMiniGameService.startMatch(dao, sameAccMatch, 605, base), "same-acc tile match started");
+    playToLapGoal(dao, sameAccMatch, 605, 606, base + 1_000L);
+    var sameAccEnd = PartyMiniGameService.endEventStage(dao, sameAccMatch, 605, base + 20_000L);
+    check(sameAccEnd.newlySettled() && "ENDED".equals(matchState(dao, sameAccMatch)),
+        "same-account tile match settled as ENDED");
+    check(stoneCountOf(dao, 605) == 0L && stoneCountOf(dao, 606) == 0L,
+        "same-account injection blocks Event_Bind_EnhanceStone grant");
+
+    // 3) Cooldown window (< 60s) and 11th UTC daily match -> 0 stones
+    long cursor = base + 200_000L;
+    var first = playAndSettleMatch(dao, 607, 608, 12, cursor, cursor + 15_000L);
+    check(first.newlySettled(), "tile cap match 1 settled");
+    long stonesAfter1 = stoneCountOf(dao, 607);
+    check(stonesAfter1 == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "normal match 1 grants capped Event_Bind_EnhanceStone (" + stonesAfter1 + ")");
+
+    long firstEnd = cursor + 15_000L;
+    var cooldownRes = playAndSettleMatch(dao, 607, 608, 12, firstEnd + 5_000L, firstEnd + 25_000L);
+    check(cooldownRes.newlySettled() && "ENDED".equals(matchState(dao, cooldownRes.matchId())),
+        "cooldown tile match settled as ENDED");
+    check(stoneCountOf(dao, 607) == stonesAfter1,
+        "60s cooldown blocks Event_Bind_EnhanceStone grant");
+
+    cursor = firstEnd + 120_000L;
+    for (int i = 2; i <= PartyMiniGameService.DAILY_REWARD_MATCH_LIMIT; i++) {
+      long prevStones = stoneCountOf(dao, 607);
+      var res = playAndSettleMatch(dao, 607, 608, 12, cursor, cursor + 15_000L);
+      check(res.newlySettled() && stoneCountOf(dao, 607) > prevStones,
+          "daily tile match " + i + " grants stones");
+      cursor += 120_000L;
+    }
+
+    long stonesBefore11 = stoneCountOf(dao, 607);
+    var match11 = playAndSettleMatch(dao, 607, 608, 12, cursor, cursor + 15_000L);
+    check(match11.newlySettled() && "ENDED".equals(matchState(dao, match11.matchId())),
+        "11th daily tile match settled as ENDED");
+    check(stoneCountOf(dao, 607) == stonesBefore11,
+        "11th UTC daily match blocks Event_Bind_EnhanceStone grant");
+  }
+
+  private static void testTileRewardNormalSettlementCapSyncAndIdempotency(P12WaveStateDao dao)
+      throws Exception {
+    long startMs = UTC_DAY_BASE + 12_000_000L;
+    long endMs = startMs + 20_000L;
+    long matchId = PartyMiniGameService.autoMatch(dao, 609, "OK1", 13);
+    check(PartyMiniGameService.autoMatch(dao, 610, "OK2", 13) == matchId, "609/610 matched");
+    check(PartyMiniGameService.setReady(dao, matchId, 609, true), "609 ready");
+    check(PartyMiniGameService.setReady(dao, matchId, 610, true), "610 ready");
+    check(PartyMiniGameService.startMatch(dao, matchId, 609, startMs), "normal tile match started");
+
+    // 609 lands on tiles 6, 12, 18, 0 (4 reward tiles) -> staged count capped at MAX_TILE_STONES_PER_MATCH (2)
+    playToLapGoal(dao, matchId, 609, 610, startMs + 1_000L);
+    check(stoneCountOf(dao, 609) == 0L,
+        "normal match keeps 0 Event_Bind_EnhanceStone in inventory before OP_END_EVENT_STAGE");
+    check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=609")
+            == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "pending_tile_stones capped at MAX_TILE_STONES_PER_MATCH");
+
+    Session s609 = makeSession(609, 6009L, "acc6009");
+    Map<String, Object> ov = new LinkedHashMap<>();
+    PartyMiniGameService.setClock(() -> endMs);
+    try {
+      PartyMiniGameService.handlePacket(dao, 609, s609,
+          new Packet(PartyMiniGameService.OP_END_EVENT_STAGE, new byte[0]), ov);
+    } finally {
+      PartyMiniGameService.resetClock();
+    }
+    check(Integer.valueOf(0).equals(ov.get("Result")),
+        "normal OP_END_EVENT_STAGE returns Result=0");
+    Object syncObj = ov.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
+    check(syncObj instanceof List<?> list && !list.isEmpty(),
+        "normal OP_END_EVENT_STAGE populates STOCK_INVENTORY_SYNC_KEY");
+    check(stoneCountOf(dao, 609) == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "normal settlement grants exact capped Event_Bind_EnhanceStone count");
+    check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=609") == 0L,
+        "normal settlement clears pending_tile_stones");
+    check(queryLong(dao, "SELECT granted_tile_stones FROM minigame_player "
+        + "WHERE match_id=" + matchId + " AND character_id=609")
+            == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "normal settlement records granted_tile_stones");
+
+    // Duplicate OP_END_EVENT_STAGE must be idempotent and grant 0 extra stones
+    var dupEnd = PartyMiniGameService.endEventStage(dao, matchId, 609, endMs + 1_000L);
+    check(!dupEnd.newlySettled()
+        && stoneCountOf(dao, 609) == PartyMiniGameService.MAX_TILE_STONES_PER_MATCH,
+        "duplicate endEventStage does not grant additional Event_Bind_EnhanceStone");
+  }
+
   private static PartyMiniGameService.EndStageResult playAndSettleMatch(
       P12WaveStateDao dao, int charA, int charB, int modeType, long startMs, long endMs) {
     long matchId = PartyMiniGameService.autoMatch(dao, charA, "P" + charA, modeType);
@@ -351,6 +521,11 @@ public final class PartyMiniGameAntiFarmRegression {
     return queryLong(dao, "SELECT gold FROM game_character WHERE id=" + characterId);
   }
 
+  private static long stoneCountOf(P12WaveStateDao dao, int characterId) throws Exception {
+    return queryLong(dao, "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+        + "WHERE character_id=" + characterId + " AND item_id='Event_Bind_EnhanceStone'");
+  }
+
   private static String matchState(P12WaveStateDao dao, long matchId) throws Exception {
     try (Connection conn = dao.database().open();
         Statement st = conn.createStatement();
@@ -387,5 +562,324 @@ public final class PartyMiniGameAntiFarmRegression {
         }
       });
     }
+  }
+
+  private static void testFullAfkTimeoutAndBroadcastCleanup(P12WaveStateDao dao) throws Exception {
+    long baseMs = UTC_DAY_BASE + 10_000_000L;
+    Session s1 = makeSessionWithSerial(601, 6001L, 9601, "AFK601");
+    Session s2 = makeSessionWithSerial(602, 6002L, 9602, "AFK602");
+    Map<String, List<Packet>> inbox = new LinkedHashMap<>();
+    PartyMiniGameService.setClock(() -> baseMs);
+    PartyMiniGameService.setPacketSender(
+        (sess, pkt) -> inbox.computeIfAbsent(sess.id(), ignored -> new ArrayList<>()).add(pkt));
+    try {
+      long matchId = startPacketMatch(dao, s1, s2);
+      setBoardPosition(dao, matchId, 601, 23);
+      inbox.clear();
+
+      long turn1Ms = baseMs + (PartyMiniGameService.DEFAULT_TURN_TIMEOUT_SEC + 1) * 1000L;
+      var sweep1 = PartyMiniGameService.processTimeouts(dao, turn1Ms);
+      check(sweep1.turnsAdvanced() == 1 && sweep1.matchesSettled() == 0, "turn 1 timeout advanced");
+      verifyActionBroadcast(inbox, s1, s2, 9601, 9602, 1, 1);
+      check(queryLong(dao, "SELECT laps_completed FROM minigame_player WHERE match_id=" + matchId
+          + " AND character_id=601") == 0L, "auto-timeout wrap does not increment laps_completed");
+      inbox.clear();
+
+      long turn2Ms = turn1Ms + (PartyMiniGameService.DEFAULT_TURN_TIMEOUT_SEC + 1) * 1000L;
+      var sweep2 = PartyMiniGameService.processTimeouts(dao, turn2Ms);
+      check(sweep2.turnsAdvanced() == 1 && sweep2.matchesSettled() == 0, "turn 2 timeout advanced");
+      verifyActionBroadcast(inbox, s1, s2, 9602, 9601, 2, 1);
+      check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
+          + " AND is_auto_timeout=1") == 2L, "auto-timeout rows marked is_auto_timeout=1");
+      inbox.clear();
+
+      long endMs = baseMs + (PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC + 5) * 1000L;
+      var endSweep = PartyMiniGameService.processTimeouts(dao, endMs);
+      check(endSweep.matchesSettled() == 1, "full-AFK match settled on time_limit_sec");
+      verifyTimeoutEndBroadcastAndCleanup(dao, matchId, inbox, s1, s2, 9601, 9602);
+    } finally {
+      PartyMiniGameService.resetPacketSender();
+      PartyMiniGameService.resetClock();
+    }
+  }
+
+  private static void testFullAfkMaxRoundsZeroReward(P12WaveStateDao dao) throws Exception {
+    long baseMs = UTC_DAY_BASE + 12_000_000L;
+    Session s1 = makeSessionWithSerial(603, 6003L, 9603, "MR603");
+    Session s2 = makeSessionWithSerial(604, 6004L, 9604, "MR604");
+    Map<String, List<Packet>> inbox = new LinkedHashMap<>();
+    PartyMiniGameService.setClock(() -> baseMs);
+    PartyMiniGameService.setPacketSender(
+        (sess, pkt) -> inbox.computeIfAbsent(sess.id(), ignored -> new ArrayList<>()).add(pkt));
+    try {
+      long matchId = startPacketMatch(dao, s1, s2);
+      dao.runAtomic(true, conn -> {
+        try (PreparedStatement ps = conn.prepareStatement(
+            "UPDATE minigame_match SET max_rounds=2 WHERE match_id=?")) {
+          ps.setLong(1, matchId);
+          ps.executeUpdate();
+        }
+        return null;
+      });
+      long t1 = baseMs + (PartyMiniGameService.DEFAULT_TURN_TIMEOUT_SEC + 1) * 1000L;
+      long t2 = t1 + (PartyMiniGameService.DEFAULT_TURN_TIMEOUT_SEC + 1) * 1000L;
+      check(PartyMiniGameService.processTimeouts(dao, t1).turnsAdvanced() == 1, "max_rounds turn 1");
+      check(PartyMiniGameService.processTimeouts(dao, t2).turnsAdvanced() == 1, "max_rounds turn 2");
+      inbox.clear();
+
+      var settled = PartyMiniGameService.processTimeouts(dao, t2 + 1_000L);
+      check(settled.matchesSettled() == 1, "full-AFK match settled on max_rounds");
+      verifyTimeoutEndBroadcastAndCleanup(dao, matchId, inbox, s1, s2, 9603, 9604);
+    } finally {
+      PartyMiniGameService.resetPacketSender();
+      PartyMiniGameService.resetClock();
+    }
+  }
+
+  private static void testMixedManualAndAfkMatch(P12WaveStateDao dao) throws Exception {
+    long baseMs = UTC_DAY_BASE + 14_000_000L;
+    Session sA = makeSessionWithSerial(605, 6005L, 9605, "MIX605");
+    Session sB = makeSessionWithSerial(606, 6006L, 9606, "MIX606");
+    PartyMiniGameService.setClock(() -> baseMs);
+    try {
+      long matchId = startPacketMatch(dao, sA, sB);
+      PartyMiniGameService.performAction(dao, matchId, 605, 4, baseMs + 1_000L);
+      setBoardPosition(dao, matchId, 606, 23);
+
+      long bTimeoutMs = baseMs + 1_000L + (PartyMiniGameService.DEFAULT_TURN_TIMEOUT_SEC + 1) * 1000L;
+      check(PartyMiniGameService.processTimeouts(dao, bTimeoutMs).turnsAdvanced() == 1,
+          "mixed match B turn auto-advanced");
+      check(queryLong(dao, "SELECT laps_completed FROM minigame_player WHERE match_id=" + matchId
+          + " AND character_id=606") == 0L, "mixed match AFK B laps_completed stays 0");
+
+      long endMs = baseMs + (PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC + 5) * 1000L;
+      check(PartyMiniGameService.processTimeouts(dao, endMs).matchesSettled() == 1,
+          "mixed match settled on timeout");
+      check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
+          + " AND character_id=605 AND is_auto_timeout=0") == 1L, "manual A has is_auto_timeout=0");
+      check(queryLong(dao, "SELECT COUNT(*) FROM minigame_round_log WHERE match_id=" + matchId
+          + " AND character_id=606 AND is_auto_timeout=0") == 0L, "AFK B has 0 manual actions");
+      check(queryLong(dao, "SELECT reward_gold FROM minigame_player WHERE match_id=" + matchId
+          + " AND character_id=605") > 0L && goldOf(dao, 605) > 0L, "manual A rewarded normally");
+      check(queryLong(dao, "SELECT reward_gold FROM minigame_player WHERE match_id=" + matchId
+          + " AND character_id=606") == 0L && goldOf(dao, 606) == 0L, "AFK B receives 0 gold");
+      check(countActivityRankRows(dao, 605) > 0L && countActivityRankRows(dao, 606) == 0L,
+          "activity rank written for A and skipped for AFK B");
+    } finally {
+      PartyMiniGameService.resetClock();
+    }
+  }
+
+  private static void testLobbyReadyTimeoutBroadcastAndCleanup(P12WaveStateDao dao)
+      throws Exception {
+    long baseMs = UTC_DAY_BASE + 16_000_000L;
+    Session sReady = makeSessionWithSerial(701, 7001L, 9701, "LOB701");
+    Session sUnready = makeSessionWithSerial(702, 7002L, 9702, "LOB702");
+    Map<String, List<Packet>> inbox = new LinkedHashMap<>();
+    PartyMiniGameService.setClock(() -> baseMs);
+    PartyMiniGameService.setPacketSender(
+        (sess, pkt) -> inbox.computeIfAbsent(sess.id(), ignored -> new ArrayList<>()).add(pkt));
+    try {
+      handleOk(dao, sReady, PartyMiniGameService.OP_AUTO_MATCHING);
+      handleOk(dao, sUnready, PartyMiniGameService.OP_AUTO_MATCHING);
+      long partialLobby = queryLong(dao,
+          "SELECT match_id FROM minigame_player WHERE character_id=701 ORDER BY match_id DESC LIMIT 1");
+      handleOk(dao, sReady, PartyMiniGameService.OP_READY);
+      inbox.clear();
+
+      long expireMs = baseMs + (PartyMiniGameService.DEFAULT_LOBBY_READY_TIMEOUT_SEC + 1) * 1000L;
+      var partialSweep = PartyMiniGameService.processTimeouts(dao, expireMs);
+      check(partialSweep.lobbiesCleaned() == 1, "partial unready lobby cleaned");
+      verifySingleOpcode(inbox, sUnready.id(), PartyMiniGameBroadcaster.S2C_KICK, "evicted kick");
+      Packet leavePkt = verifySingleOpcode(
+          inbox, sReady.id(), PartyMiniGameBroadcaster.S2C_LEAVE, "remaining ready leave");
+      var leaveDec = P12BinaryWireCodec.decodeS2c(PartyMiniGameBroadcaster.S2C_LEAVE, leavePkt.body());
+      check(((Number) leaveDec.get("ActorSerial")).intValue() == 9702
+          && ((Number) leaveDec.get("NextActorSerial")).intValue() == 0,
+          "lobby timeout Leave carries kicked player's real serial");
+      check(PartyMiniGameService.roomSessionCount(partialLobby) == 1
+          && PartyMiniGameService.resolvePlayerSerial(partialLobby, 702) == 702
+          && PartyMiniGameService.resolvePlayerSerial(partialLobby, 701) == 9701,
+          "partial lobby evicted session and serial cleaned while ready member retained");
+      PartyMiniGameService.onDisconnect(dao, 701);
+
+      // All-unready lobby closes completely
+      inbox.clear();
+      Session sU3 = makeSessionWithSerial(703, 7003L, 9703, "LOB703");
+      Session sU4 = makeSessionWithSerial(704, 7004L, 9704, "LOB704");
+      handleOk(dao, sU3, PartyMiniGameService.OP_AUTO_MATCHING);
+      handleOk(dao, sU4, PartyMiniGameService.OP_AUTO_MATCHING);
+      long emptyLobby = queryLong(dao,
+          "SELECT match_id FROM minigame_player WHERE character_id=703 ORDER BY match_id DESC LIMIT 1");
+      inbox.clear();
+
+      var allSweep = PartyMiniGameService.processTimeouts(dao, expireMs);
+      check(allSweep.lobbiesCleaned() == 1 && "ENDED".equals(matchState(dao, emptyLobby)),
+          "all-unready lobby marked ENDED");
+      verifySingleOpcode(inbox, sU3.id(), PartyMiniGameBroadcaster.S2C_KICK, "703 kick");
+      verifySingleOpcode(inbox, sU4.id(), PartyMiniGameBroadcaster.S2C_KICK, "704 kick");
+      check(!PartyMiniGameService.hasRoom(emptyLobby)
+          && PartyMiniGameService.roomSessionCount(emptyLobby) == 0
+          && PartyMiniGameService.resolvePlayerSerial(emptyLobby, 703) == 703
+          && PartyMiniGameService.resolvePlayerSerial(emptyLobby, 704) == 704,
+          "closed lobby clears room sessions and MATCH_PLAYER_SERIALS");
+    } finally {
+      PartyMiniGameService.resetPacketSender();
+      PartyMiniGameService.resetClock();
+    }
+  }
+
+  private static void testLegacyRoundLogSchemaUpgrade(Path tempDir) throws Exception {
+    Path legacyDbPath = tempDir.resolve("legacy_minigame.db");
+    Database legacyDb = new Database(legacyDbPath.toString());
+    try (Connection conn = legacyDb.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE minigame_round_log (log_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + "match_id INTEGER NOT NULL,round_number INTEGER NOT NULL,character_id INTEGER NOT NULL,"
+          + "dice_roll INTEGER NOT NULL,prev_position INTEGER NOT NULL,new_position INTEGER NOT NULL,"
+          + "delta_score INTEGER NOT NULL,created_at INTEGER NOT NULL)");
+      st.execute("INSERT INTO minigame_round_log(match_id,round_number,character_id,dice_roll,"
+          + "prev_position,new_position,delta_score,created_at) VALUES(77,1,801,4,0,4,45,1000)");
+      PartyMiniGameService.ensureSchema(conn);
+      try (ResultSet rs = st.executeQuery(
+          "SELECT is_auto_timeout FROM minigame_round_log WHERE match_id=77 AND character_id=801")) {
+        check(rs.next() && rs.getInt(1) == 0,
+            "legacy minigame_round_log upgraded with is_auto_timeout defaulting to 0");
+      }
+    } finally {
+      legacyDb.close();
+    }
+  }
+
+  private static long startPacketMatch(P12WaveStateDao dao, Session s1, Session s2)
+      throws Exception {
+    handleOk(dao, s1, PartyMiniGameService.OP_AUTO_MATCHING);
+    handleOk(dao, s2, PartyMiniGameService.OP_AUTO_MATCHING);
+    handleOk(dao, s1, PartyMiniGameService.OP_READY);
+    handleOk(dao, s2, PartyMiniGameService.OP_READY);
+    handleOk(dao, s1, PartyMiniGameService.OP_START);
+    return queryLong(dao,
+        "SELECT match_id FROM minigame_player WHERE character_id=" + s1.characterId()
+            + " ORDER BY match_id DESC LIMIT 1");
+  }
+
+  private static void handleOk(P12WaveStateDao dao, Session session, int opcode) {
+    Map<String, Object> ov = new LinkedHashMap<>();
+    PartyMiniGameService.handlePacket(
+        dao, session.characterId(), session, new Packet(opcode, new byte[0]), ov);
+    check(Integer.valueOf(0).equals(ov.get("Result")),
+        "handlePacket ok for char=" + session.characterId() + " op=0x" + Integer.toHexString(opcode));
+  }
+
+  private static void setBoardPosition(P12WaveStateDao dao, long matchId, int charId, int pos) {
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE minigame_player SET board_position=? WHERE match_id=? AND character_id=?")) {
+        ps.setInt(1, pos);
+        ps.setLong(2, matchId);
+        ps.setInt(3, charId);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+  }
+
+  private static void verifyActionBroadcast(
+      Map<String, List<Packet>> inbox, Session s1, Session s2,
+      int expectedActorSerial, int expectedNextSerial, int expectedTurn, int expectedTimeOver) {
+    for (Session peer : List.of(s1, s2)) {
+      Packet pkt = verifySingleOpcode(
+          inbox, peer.id(), PartyMiniGameBroadcaster.S2C_ACTION, "timeout action push");
+      var dec = P12BinaryWireCodec.decodeS2c(PartyMiniGameBroadcaster.S2C_ACTION, pkt.body());
+      check(((Number) dec.get("Result")).intValue() == 0
+          && ((Number) dec.get("ActorSerial")).intValue() == expectedActorSerial
+          && ((Number) dec.get("NextActorSerial")).intValue() == expectedNextSerial
+          && ((Number) dec.get("TotalTurnCount")).intValue() == expectedTurn
+          && ((Number) dec.get("TimeOverCount")).intValue() == expectedTimeOver,
+          "S2C_ACTION fields match DB and real playerSerials");
+    }
+  }
+
+  private static void verifyTimeoutEndBroadcastAndCleanup(
+      P12WaveStateDao dao, long matchId, Map<String, List<Packet>> inbox,
+      Session s1, Session s2, int serial1, int serial2) throws Exception {
+    check("ENDED".equals(matchState(dao, matchId)), "timeout match marked ENDED");
+    check(queryLong(dao, "SELECT SUM(reward_gold) FROM minigame_player WHERE match_id=" + matchId)
+        == 0L, "full-AFK timeout reward_gold=0");
+    check(goldOf(dao, s1.characterId()) == 0L && goldOf(dao, s2.characterId()) == 0L,
+        "full-AFK timeout game_character.gold=0");
+    check(countActivityRankRows(dao, s1.characterId()) == 0L
+        && countActivityRankRows(dao, s2.characterId()) == 0L,
+        "full-AFK timeout writes 0 p12_activity_rank rows");
+    for (Session peer : List.of(s1, s2)) {
+      List<Packet> pkts = inbox.getOrDefault(peer.id(), List.of());
+      check(pkts.size() == 2
+          && pkts.get(0).opcode() == PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE
+          && pkts.get(1).opcode() == PartyMiniGameBroadcaster.S2C_END,
+          "timeout settlement sends S2C_END_EVENT_STAGE then S2C_END");
+      List<Integer> rankSerials = decodeEndStageRankSerials(pkts.get(0).body());
+      check(rankSerials.contains(serial1) && rankSerials.contains(serial2),
+          "S2C_END_EVENT_STAGE Rank carries real playerSerials");
+      var endDec = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_END, pkts.get(1).body());
+      check(((Number) endDec.get("EndType")).intValue() == PartyMiniGameBroadcaster.END_TYPE_NORMAL,
+          "S2C_END carries END_TYPE_NORMAL");
+    }
+    check(!PartyMiniGameService.hasRoom(matchId)
+        && PartyMiniGameService.roomSessionCount(matchId) == 0
+        && PartyMiniGameService.resolvePlayerSerial(matchId, s1.characterId()) == s1.characterId()
+        && PartyMiniGameService.resolvePlayerSerial(matchId, s2.characterId()) == s2.characterId(),
+        "timeout settlement clears ROOM_SESSIONS and MATCH_PLAYER_SERIALS");
+  }
+
+  private static List<Integer> decodeEndStageRankSerials(byte[] body) {
+    P12BinaryWireCodec.RouteSchema schema =
+        P12BinaryWireCodec.route(PartyMiniGameService.OP_END_EVENT_STAGE);
+    PacketReader reader = new PacketReader(body);
+    P12BinaryWireCodec.FieldSpec rankSpec = schema.fields().getFirst();
+    check(reader.u16() == rankSpec.tag16()
+        && reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "EndEventStage Rank header");
+    int count = (int) reader.u32();
+    List<Integer> serials = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      check(reader.u16() == P12BinaryWireCodec.itemTag16(i)
+          && reader.u16() == PartyMiniGameService.RANK_ENTRY_TYPE16, "Rank item header");
+      reader.u32();
+      serials.add((int) reader.u32());
+      int units = reader.u16();
+      reader.bytes(units * 2);
+      reader.u32();
+      reader.u64();
+      check(reader.u64() == 0L, "AFK Rank item rewardGold == 0");
+    }
+    check(reader.u8() == 1 && reader.remaining() == 0, "EndEventStage IsFinalSector == true");
+    return serials;
+  }
+
+  private static Packet verifySingleOpcode(
+      Map<String, List<Packet>> inbox, String sessionId, int expectedOpcode, String label) {
+    List<Packet> pkts = inbox.getOrDefault(sessionId, List.of());
+    check(pkts.size() == 1 && pkts.getFirst().opcode() == expectedOpcode, label);
+    return pkts.getFirst();
+  }
+
+  private static long countActivityRankRows(P12WaveStateDao dao, int characterId) throws Exception {
+    try (Connection conn = dao.database().open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p12_activity_rank'")) {
+      if (!rs.next()) {
+        return 0L;
+      }
+    }
+    return queryLong(dao,
+        "SELECT COUNT(*) FROM p12_activity_rank WHERE activity_id='"
+            + PartyMiniGameService.ACTIVITY_RANK_ID + "' AND character_id=" + characterId);
+  }
+
+  private static Session makeSessionWithSerial(
+      int charId, long accountId, int playerSerial, String accountName) {
+    Session session = makeSession(charId, accountId, accountName);
+    session.playerSerial(playerSerial);
+    return session;
   }
 }

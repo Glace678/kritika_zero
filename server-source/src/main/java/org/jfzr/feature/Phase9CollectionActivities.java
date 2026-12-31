@@ -69,6 +69,17 @@ public final class Phase9CollectionActivities {
 
   /** The existing P4 status pipeline reads this same table. Do not award on a bookmark alone. */
   static boolean collect(Phase9Endgame ctx, String id) throws Exception {
+    return collectInternal(ctx, id, false, 0, 0);
+  }
+
+  /** Online 0xE990 entry: validates both collection eligibility and the requested (tab, slot). */
+  static boolean collect(Phase9Endgame ctx, String id, int tab, int slot) throws Exception {
+    Phase9Endgame.require(tab >= 0 && slot >= 0);
+    return collectInternal(ctx, id, true, tab, slot);
+  }
+
+  private static boolean collectInternal(
+      Phase9Endgame ctx, String id, boolean validateSlot, int tab, int slot) throws Exception {
     var currentEntry = entry(ctx, id);
     Phase9Endgame.require(!currentEntry.targetItems().isEmpty());
     return ctx.write(
@@ -76,23 +87,23 @@ public final class Phase9CollectionActivities {
           long account =
               Phase9Endgame.one(
                   connection, "SELECT account_id FROM game_character WHERE id=?", ctx.who);
-          for (String item : currentEntry.targetItems()) {
-            if (!hasEligibleCollectionItem(connection, ctx.who, item)) {
-              String reason = diagnoseIneligibleItem(connection, ctx.who, item);
-              LOG.debug(
-                  "Rejected collection={} character={} item={} reason={}",
-                  id,
-                  ctx.who,
-                  item,
-                  reason);
-              throw new IllegalArgumentException(
-                  "Ineligible collection item: collection="
-                      + id
-                      + ", item="
-                      + item
-                      + ", reason="
-                      + reason);
-            }
+          validateTargetItems(connection, ctx.who, id, currentEntry.targetItems());
+          if (validateSlot
+              && !hasEligibleSlotItem(connection, ctx.who, currentEntry.targetItems(), tab, slot)) {
+            LOG.debug(
+                "Rejected collection={} character={} tab={} slot={} reason=slot_mismatch",
+                id,
+                ctx.who,
+                tab,
+                slot);
+            throw new IllegalArgumentException(
+                "Ineligible collection slot: collection="
+                    + id
+                    + ", tab="
+                    + tab
+                    + ", slot="
+                    + slot
+                    + ", reason=slot_mismatch");
           }
           return exec(
                   connection,
@@ -103,6 +114,74 @@ public final class Phase9CollectionActivities {
                   id)
               > 0;
         });
+  }
+
+  private static void validateTargetItems(
+      Connection connection, long characterId, String collectionId, Set<String> targetItems)
+      throws SQLException {
+    for (String item : targetItems) {
+      if (!hasEligibleCollectionItem(connection, characterId, item)) {
+        String reason = diagnoseIneligibleItem(connection, characterId, item);
+        LOG.debug(
+            "Rejected collection={} character={} item={} reason={}",
+            collectionId,
+            characterId,
+            item,
+            reason);
+        throw new IllegalArgumentException(
+            "Ineligible collection item: collection="
+                + collectionId
+                + ", item="
+                + item
+                + ", reason="
+                + reason);
+      }
+    }
+  }
+
+  private static boolean hasEligibleSlotItem(
+      Connection connection, long characterId, Set<String> targetItems, int tab, int slot)
+      throws SQLException {
+    Set<String> cols = inventoryColumns(connection);
+    for (String item : targetItems) {
+      if (countSlotMatches(connection, characterId, item, tab, slot, cols) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static long countSlotMatches(
+      Connection connection,
+      long characterId,
+      String itemId,
+      int tab,
+      int slot,
+      Set<String> cols)
+      throws SQLException {
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
+                + " AND stack_count>0");
+    List<Object> params = new ArrayList<>(4);
+    params.add(characterId);
+    params.add(itemId);
+    if (cols.contains("equipped")) {
+      sql.append(" AND coalesce(equipped,0)=0");
+    }
+    if (cols.contains("tab")) {
+      sql.append(" AND coalesce(tab,0)=?");
+      params.add(tab);
+    }
+    if (cols.contains("slot_index")) {
+      sql.append(" AND coalesce(slot_index,0)=?");
+      params.add(slot);
+    }
+    if (cols.contains("expire_time")) {
+      sql.append(
+          " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))");
+    }
+    return one(connection, sql.toString(), params.toArray());
   }
 
   static boolean hasEligibleCollectionItem(
@@ -190,7 +269,7 @@ public final class Phase9CollectionActivities {
       return request.i(1);
     }
     if (op == 0xE990) {
-      return collect(ctx, request.text(0)) ? 1 : 0;
+      return collect(ctx, request.text(0), request.i(4), request.i(5)) ? 1 : 0;
     }
     return new Phase9Expansion(ctx).execute(request, null, 0, System.nanoTime());
   }

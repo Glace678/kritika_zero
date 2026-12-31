@@ -7,11 +7,20 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Map;
+import java.util.Optional;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.protocol.P12ItemWireHelper;
 
 final class StarEngraveSchema {
   private static final WeakHashMap<Database, SchemaGuard> GUARDS = new WeakHashMap<>();
@@ -70,6 +79,149 @@ final class StarEngraveSchema {
       for (String ddl : statements) {
         statement.execute(ddl);
       }
+    }
+  }
+
+  static int loadStarLevel(Connection conn, int characterId, long itemRowId) throws SQLException {
+    String sql =
+        "SELECT star_level FROM p12_item_star_engrave WHERE character_id = ? AND item_row_id = ?";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      query.setLong(2, itemRowId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 0;
+      }
+    }
+  }
+
+  static Map<Integer, P12ItemWireHelper.PieceInfo> loadAllPieces(
+      Connection conn, int characterId, long itemRowId) throws SQLException {
+    String sql =
+        "SELECT piece_slot, active, attempt_count FROM p12_item_star_engrave_pieces "
+            + "WHERE character_id = ? AND item_row_id = ? ORDER BY piece_slot ASC";
+    Map<Integer, P12ItemWireHelper.PieceInfo> pieces = new LinkedHashMap<>();
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      query.setLong(2, itemRowId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          pieces.put(rows.getInt(1), new P12ItemWireHelper.PieceInfo(rows.getInt(2) == 1, rows.getInt(3)));
+        }
+      }
+    }
+    return Map.copyOf(pieces);
+  }
+
+  static Map<Long, P12ItemWireHelper.StarEngraveData> loadAllStarEngraveData(
+      Connection conn, int characterId) throws SQLException {
+    if (conn == null || characterId <= 0) {
+      return Map.of();
+    }
+    boolean hasLevelTable = TradeModels.tableExists(conn, "p12_item_star_engrave");
+    boolean hasPieceTable = TradeModels.tableExists(conn, "p12_item_star_engrave_pieces");
+    if (!hasLevelTable && !hasPieceTable) {
+      return Map.of();
+    }
+    LinkedHashMap<Long, Integer> levels = hasLevelTable ? readLevelsByCharacter(conn, characterId) : new LinkedHashMap<>();
+    LinkedHashMap<Long, LinkedHashMap<Integer, P12ItemWireHelper.PieceInfo>> piecesByItem =
+        hasPieceTable ? readPiecesByCharacter(conn, characterId) : new LinkedHashMap<>();
+    LinkedHashSet<Long> allItemIds = new LinkedHashSet<>(levels.keySet());
+    allItemIds.addAll(piecesByItem.keySet());
+    if (allItemIds.isEmpty()) {
+      return Map.of();
+    }
+    LinkedHashMap<Long, P12ItemWireHelper.StarEngraveData> result = new LinkedHashMap<>(allItemIds.size() * 2);
+    for (Long itemId : allItemIds) {
+      int level = levels.getOrDefault(itemId, 0);
+      Map<Integer, P12ItemWireHelper.PieceInfo> pieces =
+          piecesByItem.containsKey(itemId) ? Collections.unmodifiableMap(piecesByItem.get(itemId)) : Map.of();
+      result.put(itemId, new P12ItemWireHelper.StarEngraveData(level, pieces));
+    }
+    return Collections.unmodifiableMap(result);
+  }
+
+  static Optional<P12ItemWireHelper.StarEngraveData> loadStarEngraveDataByRowId(
+      Connection conn, long itemRowId) throws SQLException {
+    if (conn == null || itemRowId <= 0L) {
+      return Optional.empty();
+    }
+    boolean hasLevelTable = TradeModels.tableExists(conn, "p12_item_star_engrave");
+    boolean hasPieceTable = TradeModels.tableExists(conn, "p12_item_star_engrave_pieces");
+    if (!hasLevelTable && !hasPieceTable) {
+      return Optional.empty();
+    }
+    boolean foundLevel = false;
+    int level = 0;
+    if (hasLevelTable) {
+      try (PreparedStatement q = conn.prepareStatement(
+          "SELECT star_level FROM p12_item_star_engrave WHERE item_row_id = ? LIMIT 1")) {
+        q.setLong(1, itemRowId);
+        try (ResultSet rows = q.executeQuery()) {
+          if (rows.next()) {
+            foundLevel = true;
+            level = rows.getInt(1);
+          }
+        }
+      }
+    }
+    LinkedHashMap<Integer, P12ItemWireHelper.PieceInfo> pieces = new LinkedHashMap<>();
+    if (hasPieceTable) {
+      try (PreparedStatement q = conn.prepareStatement(
+          "SELECT piece_slot, active, attempt_count FROM p12_item_star_engrave_pieces "
+              + "WHERE item_row_id = ? ORDER BY piece_slot ASC")) {
+        q.setLong(1, itemRowId);
+        try (ResultSet rows = q.executeQuery()) {
+          while (rows.next()) {
+            pieces.put(rows.getInt(1), new P12ItemWireHelper.PieceInfo(rows.getInt(2) == 1, rows.getInt(3)));
+          }
+        }
+      }
+    }
+    if (!foundLevel && pieces.isEmpty()) {
+      return Optional.empty();
+    }
+    return Optional.of(new P12ItemWireHelper.StarEngraveData(level, Collections.unmodifiableMap(pieces)));
+  }
+
+  private static LinkedHashMap<Long, Integer> readLevelsByCharacter(Connection conn, int characterId)
+      throws SQLException {
+    LinkedHashMap<Long, Integer> levels = new LinkedHashMap<>();
+    String sql = "SELECT item_row_id, star_level FROM p12_item_star_engrave WHERE character_id = ? ORDER BY item_row_id ASC";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          levels.put(rows.getLong(1), rows.getInt(2));
+        }
+      }
+    }
+    return levels;
+  }
+
+  private static LinkedHashMap<Long, LinkedHashMap<Integer, P12ItemWireHelper.PieceInfo>> readPiecesByCharacter(
+      Connection conn, int characterId) throws SQLException {
+    LinkedHashMap<Long, LinkedHashMap<Integer, P12ItemWireHelper.PieceInfo>> map = new LinkedHashMap<>();
+    String sql =
+        "SELECT item_row_id, piece_slot, active, attempt_count FROM p12_item_star_engrave_pieces "
+            + "WHERE character_id = ? ORDER BY item_row_id ASC, piece_slot ASC";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          map.computeIfAbsent(rows.getLong(1), ignored -> new LinkedHashMap<>())
+              .put(rows.getInt(2), new P12ItemWireHelper.PieceInfo(rows.getInt(3) == 1, rows.getInt(4)));
+        }
+      }
+    }
+    return map;
+  }
+
+  static void resetPieces(Connection conn, int characterId, long itemRowId) throws SQLException {
+    String sql = "DELETE FROM p12_item_star_engrave_pieces WHERE character_id = ? AND item_row_id = ?";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setLong(2, itemRowId);
+      statement.executeUpdate();
     }
   }
 }

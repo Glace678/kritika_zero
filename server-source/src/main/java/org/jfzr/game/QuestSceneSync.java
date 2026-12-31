@@ -11,8 +11,13 @@ import org.jfzr.data.dao.QuestSceneDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.QuestSceneCodec;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class QuestSceneSync {
+  private static final Logger log = LoggerFactory.getLogger(QuestSceneSync.class);
+  private static final int MAX_SECTOR_MOVIE_PATH_LENGTH = 65534;
+
   private QuestSceneSync() {}
 
   public static boolean sendConfiguredScenery(
@@ -67,6 +72,49 @@ public final class QuestSceneSync {
         gameContext.sendPacket(
             clientSession, new Packet(54262, QuestSceneCodec.marks(character.name(), entries)));
       }
+    }
+  }
+
+  public static String sectorClearMoviePath(
+      GameContext gameContext, Session clientSession, boolean freshClear) {
+    if (!freshClear || gameContext == null || clientSession == null || clientSession.villageEntry()) {
+      return "";
+    }
+    long characterId = clientSession.characterId();
+    String stageId = clientSession.currentStage();
+    String sectorId = clientSession.combatSector();
+    if (characterId <= 0L
+        || stageId == null
+        || stageId.isBlank()
+        || sectorId == null
+        || sectorId.isBlank()) {
+      return "";
+    }
+    try {
+      String moviePath =
+          moviePathForSectorClear(
+              gameContext, characterId, stageId, sectorId, clientSession.dungeonDifficulty());
+      if (moviePath == null || moviePath.isBlank()) {
+        return "";
+      }
+      if (moviePath.indexOf('\0') >= 0 || moviePath.length() > MAX_SECTOR_MOVIE_PATH_LENGTH) {
+        log.warn(
+            "[quest] Rejected invalid sector clear movie path character={} stage={} sector={} len={}",
+            characterId,
+            stageId,
+            sectorId,
+            moviePath.length());
+        return "";
+      }
+      return moviePath;
+    } catch (RuntimeException ex) {
+      log.warn(
+          "[quest] Failed to resolve sector clear movie path character={} stage={} sector={}",
+          characterId,
+          stageId,
+          sectorId,
+          ex);
+      return "";
     }
   }
 

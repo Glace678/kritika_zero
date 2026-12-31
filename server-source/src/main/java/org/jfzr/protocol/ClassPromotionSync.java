@@ -6,6 +6,7 @@
 
 package org.jfzr.protocol;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
@@ -16,94 +17,212 @@ import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 
 public final class ClassPromotionSync {
+  private static final long CLASS_CHANGED_MARKER = 8L;
+  private static final long CLASS_CHANGED_TRAILER = 0L;
+  private static final int MAX_WIRE_UTF16_CHARS = 32766;
+  public static final int MAX_CHARACTER_NAME_CHARS = 128;
+  public static final int MAX_CLASS_ID_CHARS = 128;
+  private static final int MAX_SKILL_TAB_INDEX = 65535;
+
+  public record ClassChangedPayload(String characterName, String oldClass, String newClass) {}
+
   private ClassPromotionSync() {}
 
-  public static byte[] classChanged(
-      String classChangedKey, String inputClassChangedKey, String localClassChangedKey) {
+  public static byte[] classChanged(String characterName, String oldClass, String newClass) {
+    requireWireToken(characterName, "characterName", MAX_CHARACTER_NAME_CHARS);
+    requireClassCode(oldClass, "oldClass");
+    requireClassCode(newClass, "newClass");
+    if (oldClass.equals(newClass)) {
+      throw new IllegalArgumentException("oldClass and newClass must differ: " + oldClass);
+    }
     return new PacketWriter()
-        .bytes(RoleListBuilder.wstr(classChangedKey))
-        .u32(8L)
-        .bytes(RoleListBuilder.wstr(localClassChangedKey))
-        .bytes(RoleListBuilder.wstr(inputClassChangedKey))
-        .u32(0L)
+        .bytes(RoleListBuilder.wstr(characterName))
+        .u32(CLASS_CHANGED_MARKER)
+        .bytes(RoleListBuilder.wstr(newClass))
+        .bytes(RoleListBuilder.wstr(oldClass))
+        .u32(CLASS_CHANGED_TRAILER)
         .toByteArray();
+  }
+
+  public static ClassChangedPayload decodeClassChanged(byte[] payload) {
+    if (payload == null) {
+      throw new IllegalArgumentException("0x2465 payload must not be null");
+    }
+    PacketReader reader = new PacketReader(payload);
+    String characterName = readStrictWstr(reader, "characterName", MAX_CHARACTER_NAME_CHARS, false);
+    long marker = reader.u32();
+    if (marker != CLASS_CHANGED_MARKER) {
+      throw new IllegalArgumentException("Unexpected 0x2465 marker: " + marker);
+    }
+    String newClass = readStrictWstr(reader, "newClass", MAX_CLASS_ID_CHARS, true);
+    String oldClass = readStrictWstr(reader, "oldClass", MAX_CLASS_ID_CHARS, true);
+    long trailer = reader.u32();
+    if (trailer != CLASS_CHANGED_TRAILER) {
+      throw new IllegalArgumentException("Unexpected 0x2465 trailer: " + trailer);
+    }
+    if (reader.remaining() != 0) {
+      throw new IllegalArgumentException(
+          "Unexpected trailing bytes in 0x2465 payload: " + reader.remaining());
+    }
+    if (oldClass.equals(newClass)) {
+      throw new IllegalArgumentException("oldClass and newClass must differ: " + oldClass);
+    }
+    return new ClassChangedPayload(characterName, oldClass, newClass);
   }
 
   public static void publish(
       GameContext gameContext, Session clientSession, CharacterPromotionDao.Change change) {
-    if (change != null) {
-      CharacterDao.Character character =
-          gameContext.characters().findById((long) clientSession.characterId());
-      if (character != null) {
-        int number =
-            Integer.parseInt(gameContext.stageInfos().setting("promotion.skill_tab_index"));
+    if (change == null) {
+      return;
+    }
+    validatePromotionChange(change);
+    if (gameContext == null || clientSession == null) {
+      throw new IllegalArgumentException("gameContext and clientSession must not be null");
+    }
+    CharacterDao.Character character =
+        gameContext.characters().findById((long) clientSession.characterId());
+    if (character == null) {
+      return;
+    }
+    int skillTabIndex = SkillGrowthSync.resolveSkillTabIndex(gameContext, (int) character.id());
+    byte[] classChangedPayload =
+        classChanged(character.name(), change.oldClass(), change.newClass());
+    publishSkillLevels(
+        gameContext, clientSession, character.id(), change.removedSkills(), 0, skillTabIndex);
+    gameContext.sendRaw(clientSession, new Packet(9317, classChangedPayload));
+    publishSkillLevels(
+        gameContext, clientSession, character.id(), change.grantedSkills(), 1, skillTabIndex);
+    publishQuickSlots(gameContext, clientSession, character.id(), change.oldSlots());
+    gameContext.sendRaw(
+        clientSession,
+        new Packet(
+            9317,
+            ProgressionSync.playerInfo(
+                character.name(), 2, (long) change.newSp(), (long) change.oldSp(), 0)));
+    clientSession.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(gameContext, clientSession);
+  }
 
-        for (String text : change.removedSkills()) {
-          if (clientSession.playerSerial() != 0) {
-            gameContext.sendPacket(
-                clientSession,
-                new Packet(
-                    6821,
-                    skillLevel(
-                        gameContext.database(),
-                        character.id(),
-                        text,
-                        0,
-                        clientSession.playerSerial(),
-                        number)));
-          }
-        }
+  public static int parseSkillTabIndex(String rawValue) {
+    if (rawValue == null || rawValue.isBlank()) {
+      throw new IllegalArgumentException("promotion.skill_tab_index must not be blank");
+    }
+    int skillTabIndex = Integer.parseInt(rawValue.trim());
+    if (skillTabIndex < 0 || skillTabIndex > MAX_SKILL_TAB_INDEX) {
+      throw new IllegalArgumentException("skillTabIndex out of range: " + skillTabIndex);
+    }
+    return skillTabIndex;
+  }
 
-        gameContext.sendRaw(
-            clientSession,
-            new Packet(9317, classChanged(character.name(), change.oldClass(), change.newClass())));
+  private static void validatePromotionChange(CharacterPromotionDao.Change change) {
+    if (change.oldSp() < 0 || change.newSp() < 0) {
+      throw new IllegalArgumentException(
+          "Promotion SP must be non-negative: oldSp="
+              + change.oldSp()
+              + ", newSp="
+              + change.newSp());
+    }
+    if (change.oldType() == change.newType()) {
+      throw new IllegalArgumentException(
+          "Promotion class type must change: " + change.oldType());
+    }
+    requireClassCode(change.oldClass(), "oldClass");
+    requireClassCode(change.newClass(), "newClass");
+    if (change.oldClass().equals(change.newClass())) {
+      throw new IllegalArgumentException(
+          "oldClass and newClass must differ: " + change.oldClass());
+    }
+  }
 
-        for (String currentText :
-            (java.lang.Iterable<String>)
-                (java.lang.Iterable<?>)
-                    (clientSession.playerSerial() == 0 ? List.of() : change.grantedSkills())) {
-          byte[] currentSkillLevel =
-              skillLevel(
-                  gameContext.database(),
-                  character.id(),
-                  currentText,
-                  1,
-                  clientSession.playerSerial(),
-                  number);
-          gameContext.sendPacket(clientSession, new Packet(6821, currentSkillLevel));
-        }
+  private static void publishSkillLevels(
+      GameContext gameContext,
+      Session clientSession,
+      long characterId,
+      List<String> skills,
+      int level,
+      int skillTabIndex) {
+    if (clientSession.playerSerial() == 0 || skills == null) {
+      return;
+    }
+    for (String skillId : skills) {
+      byte[] payload =
+          skillLevel(
+              gameContext.database(),
+              characterId,
+              skillId,
+              level,
+              clientSession.playerSerial(),
+              skillTabIndex);
+      gameContext.sendPacket(clientSession, new Packet(6821, payload));
+    }
+  }
 
-        for (int currentNumber : change.oldSlots()) {
-          gameContext.sendPacket(
-              clientSession,
-              new Packet(6267, QuickSlotBuilder.build(currentNumber, "SKILL", null)));
-        }
+  private static void publishQuickSlots(
+      GameContext gameContext, Session clientSession, long characterId, List<Integer> oldSlots) {
+    if (oldSlots != null) {
+      for (int slot : oldSlots) {
+        gameContext.sendPacket(
+            clientSession, new Packet(6267, QuickSlotBuilder.build(slot, "SKILL", null)));
+      }
+    }
+    SkillGrowthSync.publish(gameContext, clientSession);
+    gameContext
+        .classSkills()
+        .slotOrderMap(characterId)
+        .forEach(
+            (slot, skillId) ->
+                gameContext.sendPacket(
+                    clientSession,
+                    new Packet(6267, QuickSlotBuilder.build(slot, "SKILL", skillId))));
+  }
 
-        SkillGrowthSync.publish(gameContext, clientSession);
-        gameContext
-            .classSkills()
-            .slotOrderMap(character.id())
-            .forEach(
-                (inputNumber, publishKey) ->
-                    gameContext.sendPacket(
-                        clientSession,
-                        new Packet(
-                            6267, QuickSlotBuilder.build(inputNumber, "SKILL", publishKey))));
-        gameContext.sendRaw(
-            clientSession,
-            new Packet(
-                9317,
-                ProgressionSync.playerInfo(
-                    character.name(), 2, (long) change.newSp(), (long) change.oldSp(), 0)));
-        clientSession.actorStatusPublishedRevision(null);
-        ActorEquipmentStatusSync.publish(gameContext, clientSession);
+  private static void requireWireToken(String value, String label, int maxChars) {
+    int limit = Math.min(maxChars, MAX_WIRE_UTF16_CHARS);
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException(label + " must not be null or blank");
+    }
+    if (value.indexOf('\u0000') >= 0) {
+      throw new IllegalArgumentException(label + " must not contain NUL");
+    }
+    if (value.length() > limit) {
+      throw new IllegalArgumentException(
+          label + " exceeds max UTF-16 code units (" + limit + "): " + value.length());
+    }
+  }
+
+  private static void requireClassCode(String value, String label) {
+    requireWireToken(value, label, MAX_CLASS_ID_CHARS);
+    for (int i = 0; i < value.length(); i++) {
+      if (Character.isWhitespace(value.charAt(i))) {
+        throw new IllegalArgumentException(label + " must not contain whitespace");
       }
     }
   }
 
+  private static String readStrictWstr(
+      PacketReader reader, String label, int maxChars, boolean classCode) {
+    int limit = Math.min(maxChars, MAX_WIRE_UTF16_CHARS);
+    int codeUnits = reader.u16();
+    if (codeUnits < 2 || codeUnits > limit + 1) {
+      throw new IllegalArgumentException(label + " UTF-16 length out of range: " + codeUnits);
+    }
+    byte[] raw = reader.bytes(codeUnits * 2);
+    String decoded = new String(raw, StandardCharsets.UTF_16LE);
+    if (decoded.charAt(codeUnits - 1) != '\u0000') {
+      throw new IllegalArgumentException(label + " missing trailing NUL");
+    }
+    String text = decoded.substring(0, codeUnits - 1);
+    if (classCode) {
+      requireClassCode(text, label);
+    } else {
+      requireWireToken(text, label, limit);
+    }
+    return text;
+  }
+
   public static byte[] skillLevel(
       Map<String, Object> skillInstance, int actorSerial, int skillTabIndex) {
-    if (skillInstance == null || skillTabIndex < 0 || skillTabIndex > 65535) {
+    if (skillInstance == null || skillTabIndex < 0 || skillTabIndex > MAX_SKILL_TAB_INDEX) {
       throw new IllegalArgumentException("Invalid skill state");
     }
     return ActorInventoryNativeCodec.encode(
@@ -140,15 +259,6 @@ public final class ClassPromotionSync {
       }
     }
     return skillLevel(skillId, level, actorSerial, skillTabIndex);
-  }
-
-  public static byte[] skillLevel(
-      byte[] payload,
-      String skillLevelKey,
-      int skillLevelIndex,
-      int inputSkillLevelIndex,
-      int localSkillLevelIndex) {
-    return skillLevel(skillLevelKey, skillLevelIndex, inputSkillLevelIndex, localSkillLevelIndex);
   }
 
   public static byte[] skillLevel(

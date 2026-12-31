@@ -84,33 +84,54 @@ final class GroundLootPersistence {
     }
   }
 
+  static boolean hasStatusSourceColumn(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("PRAGMA table_info(monster_ground_status)")) {
+      while (rows.next()) {
+        if ("source".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   static void persistGroundItemStatuses(
       Connection connection, long id, MonsterLootDao.Item item) throws Exception {
     if (item.status().isEmpty()) {
       return;
     }
-    try (var insert = connection.prepareStatement("INSERT INTO monster_ground_status VALUES(?,?,?)")) {
+    boolean withSource = hasStatusSourceColumn(connection);
+    String sql = withSource
+        ? "INSERT INTO monster_ground_status(loot_id,status_key,value,source) VALUES(?,?,?,?)"
+        : "INSERT INTO monster_ground_status(loot_id,status_key,value) VALUES(?,?,?)";
+    try (var insert = connection.prepareStatement(sql)) {
       insert.setLong(1, id);
       for (var entry : item.status().entrySet()) {
         insert.setString(2, entry.getKey());
         insert.setDouble(3, entry.getValue());
+        if (withSource) {
+          insert.setString(4, item.statusSource(entry.getKey()));
+        }
         if (insert.executeUpdate() != 1) {
           throw new SQLException("Ground loot status was not persisted");
         }
       }
     }
-    verifyGroundStatuses(connection, id, item);
+    verifyGroundStatuses(connection, id, item, withSource);
   }
 
   // A single readback binds all rolled attributes to this generated ground identity.
-  private static void verifyGroundStatuses(Connection db, long id, MonsterLootDao.Item item)
-      throws SQLException {
+  private static void verifyGroundStatuses(
+      Connection db, long id, MonsterLootDao.Item item, boolean withSource) throws SQLException {
     var remaining = new HashMap<>(item.status());
-    try (var query = db.prepareStatement(
-        "SELECT status_key,value FROM monster_ground_status WHERE loot_id=?")) {
+    String sql = withSource
+        ? "SELECT status_key,value,source FROM monster_ground_status WHERE loot_id=?"
+        : "SELECT status_key,value FROM monster_ground_status WHERE loot_id=?";
+    try (var query = db.prepareStatement(sql)) {
       query.setLong(1, id);
       try (var rows = query.executeQuery()) {
-        verifyGroundStatusRows(rows, remaining);
+        verifyGroundStatusRows(rows, remaining, item, withSource);
       }
     }
     if (!remaining.isEmpty()) {
@@ -118,13 +139,18 @@ final class GroundLootPersistence {
     }
   }
 
-  private static void verifyGroundStatusRows(ResultSet rows, Map<String, Double> remaining)
+  private static void verifyGroundStatusRows(
+      ResultSet rows, Map<String, Double> remaining, MonsterLootDao.Item item, boolean withSource)
       throws SQLException {
     while (rows.next()) {
-      Double expected = remaining.remove(rows.getString(1));
+      String key = rows.getString(1);
+      Double expected = remaining.remove(key);
       double value = rows.getDouble(2);
       if (rows.wasNull() || expected == null || value != expected) {
         throw new SQLException("Ground loot status was not persisted");
+      }
+      if (withSource && !item.statusSource(key).equals(rows.getString(3))) {
+        throw new SQLException("Ground loot status source was not persisted");
       }
     }
   }

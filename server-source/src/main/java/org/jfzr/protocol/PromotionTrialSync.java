@@ -14,6 +14,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class PromotionTrialSync {
+  private static final String SAFE_TEAM = "NPC";
+  private static final int MAX_ACTION_LENGTH = 64;
+
   private PromotionTrialSync() {}
 
   public static PromotionTrialSync.Request read(byte[] payload) {
@@ -64,39 +67,51 @@ public final class PromotionTrialSync {
 
     try {
       PromotionTrialSync.Request currentRequest = read(payload);
+      String stage = clientSession.currentStage();
       String questNpcId = clientSession.questNpcId(currentRequest.master());
       if (clientSession.villageEntry()
+          || clientSession.characterId() <= 0
+          || !clientSession.isTrialMentor(currentRequest.master())
           || !new CharacterPromotionDao(gameContext.database())
-              .summonAllowed(clientSession.currentStage(), questNpcId, currentRequest.npc())) {
+              .summonAllowed(stage, questNpcId, currentRequest.npc())
+          || !new CharacterPromotionDao(gameContext.database())
+              .canSummonTrialTrainer(
+                  clientSession.characterId(),
+                  clientSession.currentStage(),
+                  questNpcId,
+                  currentRequest.npc())) {
         logger.warn(
-            "[promotion] Reject scripted NPC stage={} master={} npc={}",
-            new Object[] {clientSession.currentStage(), questNpcId, currentRequest.npc()});
+            "[promotion] Reject scripted NPC characterId={} stage={} master={} mentor={} npc={}",
+            new Object[] {
+              clientSession.characterId(),
+              clientSession.currentStage(),
+              currentRequest.master(),
+              questNpcId,
+              currentRequest.npc()
+            });
         return;
       }
 
-      String currentMaster =
-          currentRequest.master() + ":" + currentRequest.request() + ":" + currentRequest.npc();
-      if (clientSession.trialSummon(currentMaster) != null) {
+      String dedupKey = stage + ":" + currentRequest.master() + ":" + currentRequest.npc();
+      if (clientSession.trialSummon(dedupKey) != null) {
         return;
       }
 
       int nextWaveSerial = clientSession.stageRoom().combat().nextWaveSerial();
       byte[] currentBuild = build(currentRequest, nextWaveSerial, clientSession.playerSerial());
+      clientSession.trialMentor(nextWaveSerial);
       gameContext.sendPacket(clientSession, new Packet(27988, currentBuild));
       // This normal CreateNpc (unlike CreatePopInfoNpc) has no source PopInfo row.
       // Register this trainer only after the stage/mentor allow-list succeeds, so ordinary
       // quest acceptance and delivery can both resolve the actor actually sent to this role.
       clientSession.questNpc(nextWaveSerial, currentRequest.npc());
       if (NpcClassifier.kindOf(currentRequest.npc()) == NpcClassifier.Kind.HOSTILE) {
-        clientSession.stageRoom().combat()
-            .registerSummonedNpc(nextWaveSerial, clientSession.currentStage());
+        clientSession.stageRoom().combat().registerSummonedNpc(nextWaveSerial, stage);
       }
-      clientSession.trialSummon(currentMaster, nextWaveSerial);
+      clientSession.trialSummon(dedupKey, nextWaveSerial);
       logger.info(
           "[promotion] Phase2 trainer created stage={} mentor={} npc={} serial={}",
-          new Object[] {
-            clientSession.currentStage(), questNpcId, currentRequest.npc(), nextWaveSerial
-          });
+          new Object[] {stage, questNpcId, currentRequest.npc(), nextWaveSerial});
     } catch (RuntimeException runtimeException) {
       logger.warn("[promotion] Invalid scripted NPC request: {}", runtimeException.getMessage());
     }
@@ -104,10 +119,11 @@ public final class PromotionTrialSync {
 
   public static byte[] build(
       PromotionTrialSync.Request inputRequest, int buildIndex, int inputBuildIndex) {
+    String safeAction = sanitizeAction(inputRequest.action());
     byte[] currentCreateNpc =
         WaveSpawner.buildCreateNpc(
             inputRequest.npc(),
-            inputRequest.action(),
+            safeAction,
             buildIndex,
             inputBuildIndex,
             inputRequest.x(),
@@ -129,21 +145,40 @@ public final class PromotionTrialSync {
     byte[] copyOfRange = Arrays.copyOfRange(currentCreateNpc, position, currentCreateNpc.length);
     put32(copyOfRange, 4, inputRequest.master());
     put32(copyOfRange, 8, inputRequest.request());
-    copyOfRange[84] = (byte) inputRequest.drop();
-    copyOfRange[85] = (byte) inputRequest.exp();
+    copyOfRange[84] = 0;
+    copyOfRange[85] = 0;
     copyOfRange[86] = 1;
     copyOfRange[87] = 0;
-    copyOfRange[89] = (byte) inputRequest.controllable();
-    copyOfRange[90] = (byte) inputRequest.object();
-    copyOfRange[92] = (byte) inputRequest.unaffected();
+    copyOfRange[89] = 0;
+    copyOfRange[90] = 0;
+    copyOfRange[92] = 1;
     copyOfRange[94] = 1;
     return new PacketWriter()
         .bytes(RoleListBuilder.wstr(inputRequest.npc()))
-        .bytes(RoleListBuilder.wstr(inputRequest.team()))
-        .bytes(RoleListBuilder.wstr(inputRequest.action()))
+        .bytes(RoleListBuilder.wstr(SAFE_TEAM))
+        .bytes(RoleListBuilder.wstr(safeAction))
         .bytes(RoleListBuilder.wstr(""))
         .bytes(copyOfRange)
         .toByteArray();
+  }
+
+  private static String sanitizeAction(String action) {
+    if (action == null || action.isEmpty() || action.length() > MAX_ACTION_LENGTH) {
+      return "";
+    }
+    for (int index = 0; index < action.length(); index++) {
+      if (!isSafeActionChar(action.charAt(index))) {
+        return "";
+      }
+    }
+    return action;
+  }
+
+  private static boolean isSafeActionChar(char ch) {
+    return (ch >= 'a' && ch <= 'z')
+        || (ch >= 'A' && ch <= 'Z')
+        || (ch >= '0' && ch <= '9')
+        || ch == '_';
   }
 
   private static float f32(PacketReader packetReader) {

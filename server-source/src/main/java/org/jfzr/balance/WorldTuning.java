@@ -17,6 +17,10 @@ public record WorldTuning(
     int pityLimit,
     int mainPercent,
     int sidePercent) {
+  public static final int MIN_SMART_PERCENT = 50;
+  public static final int MAX_SMART_PERCENT = 95;
+  public static final int MIN_PITY_LIMIT = 3;
+  public static final int MAX_PITY_LIMIT = 100;
   public static final WorldTuning DEFAULT = new WorldTuning(60, 48, 44, 48, 75, 12, 15, 6);
 
   public WorldTuning {
@@ -26,15 +30,33 @@ public record WorldTuning(
       }
     }
 
-    if (smartPercent < 50
-        || smartPercent > 95
-        || pityLimit < 3
-        || pityLimit > 100
-        || mainPercent < 0
+    validateLootTuning(smartPercent, pityLimit);
+    if (mainPercent < 0
         || mainPercent > 40
         || sidePercent < 0
         || sidePercent > 30) {
       throw new IllegalArgumentException("Invalid solo world tuning");
+    }
+  }
+
+  public static void validateLootTuning(int smartPercent, int pityLimit) {
+    if (smartPercent < MIN_SMART_PERCENT || smartPercent > MAX_SMART_PERCENT) {
+      throw new IllegalArgumentException(
+          "loot.smart-percent must be in ["
+              + MIN_SMART_PERCENT
+              + ", "
+              + MAX_SMART_PERCENT
+              + "], got "
+              + smartPercent);
+    }
+    if (pityLimit < MIN_PITY_LIMIT || pityLimit > MAX_PITY_LIMIT) {
+      throw new IllegalArgumentException(
+          "loot.pity-limit must be in ["
+              + MIN_PITY_LIMIT
+              + ", "
+              + MAX_PITY_LIMIT
+              + "], got "
+              + pityLimit);
     }
   }
 

@@ -17,6 +17,8 @@ import java.util.List;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -59,10 +61,42 @@ public final class Phase9CollectionEligibilityRegression {
     return new Packet(op, framed);
   }
 
-  private static int statusOf0x39E2(Packet reply) {
+  private static int statusOf0x39E2(Packet reply, String expectedCollectionId) {
     check(reply != null && reply.opcode() == 0x39E2, "0xE990 reply opcode 0x39E2");
     PacketReader reader = new PacketReader(reply.body());
-    return (int) reader.u32();
+    int status = (int) reader.u32();
+    reader.u32(); // Category
+    long hash = reader.u32();
+    check(reader.remaining() == 0, "0x39E2 body fully consumed");
+    assertCollectionIdHash(hash, expectedCollectionId, "0x39E2");
+    return status;
+  }
+
+  private static int statusOf0x16D2(Packet reply, int expectedEnabled, String expectedCollectionId) {
+    check(reply != null && reply.opcode() == 0x16D2, "0x12A6 reply opcode 0x16D2");
+    PacketReader reader = new PacketReader(reply.body());
+    int status = (int) reader.u32();
+    int enabled = reader.u8();
+    long hash = reader.u32();
+    check(reader.remaining() == 0, "0x16D2 body fully consumed");
+    check(enabled == expectedEnabled, "0x16D2 enabled flag matches request");
+    assertCollectionIdHash(hash, expectedCollectionId, "0x16D2");
+    return status;
+  }
+
+  private static void assertCollectionIdHash(long actualHash, String collectionId, String label) {
+    if (collectionId == null || collectionId.isEmpty()) {
+      check(actualHash == 0L, label + " 空 collectionId 回落为 CollectionIdHash=0");
+      return;
+    }
+    long expected = Integer.toUnsignedLong(ItemHash.of(collectionId));
+    long wrongOpcodeHash = OpcodeHash.hash(collectionId);
+    check(
+        actualHash == expected,
+        label + " CollectionIdHash 必须等于 ItemHash.of(" + collectionId + ")");
+    check(
+        actualHash != wrongOpcodeHash,
+        label + " CollectionIdHash 不得等于 OpcodeHash.hash(" + collectionId + ")");
   }
 
   private static long scalar(Database db, String sql, Object... args) throws Exception {
@@ -306,7 +340,9 @@ public final class Phase9CollectionEligibilityRegression {
             null,
             1,
             100L);
-    check(statusOf0x39E2(equippedReply) == 1, "0xE990 equipped returns status=1");
+    check(
+        statusOf0x39E2(equippedReply, "Col_Equipped") == 1,
+        "0xE990 equipped returns status=1");
 
     Packet negSlotReply =
         Phase9GameplayRouter.dispatch(
@@ -315,7 +351,9 @@ public final class Phase9CollectionEligibilityRegression {
             null,
             1,
             101L);
-    check(statusOf0x39E2(negSlotReply) == 1, "0xE990 slot_index=-1 returns status=1");
+    check(
+        statusOf0x39E2(negSlotReply, "Col_NegSlot") == 1,
+        "0xE990 slot_index=-1 returns status=1");
 
     Packet expiredReply =
         Phase9GameplayRouter.dispatch(
@@ -324,7 +362,9 @@ public final class Phase9CollectionEligibilityRegression {
             null,
             1,
             102L);
-    check(statusOf0x39E2(expiredReply) == 1, "0xE990 expired returns status=1");
+    check(
+        statusOf0x39E2(expiredReply, "Col_Expired") == 1,
+        "0xE990 expired returns status=1");
 
     Packet malformedReply =
         Phase9GameplayRouter.dispatch(
@@ -333,11 +373,38 @@ public final class Phase9CollectionEligibilityRegression {
             null,
             1,
             103L);
-    check(statusOf0x39E2(malformedReply) == 1, "0xE990 malformed expire_time returns status=1");
+    check(
+        statusOf0x39E2(malformedReply, "Col_Malformed") == 1,
+        "0xE990 malformed expire_time returns status=1");
+
+    Packet emptyCollectReply =
+        Phase9GameplayRouter.dispatch(
+            game, wirePacket(0xE990, "", "Item_WireValid", "", "Item_WireValid", 0, 8), null, 1, 104L);
+    check(
+        statusOf0x39E2(emptyCollectReply, "") == 1,
+        "0xE990 空 collectionId 被拒返回 status=1 且 CollectionIdHash=0");
+
+    // 槽位失配：合法物品在 tab=0, slot=8，但请求传入不存在物品的 slot=99。
+    Packet wrongSlotReply =
+        Phase9GameplayRouter.dispatch(
+            game,
+            wirePacket(0xE990, "Col_WireValid", "Item_WireValid", "", "Item_WireValid", 0, 99),
+            null,
+            1,
+            105L);
+    check(
+        statusOf0x39E2(wrongSlotReply, "Col_WireValid") == 1,
+        "0xE990 槽位失配返回 status=1");
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM p4_account_collection WHERE collection_id='Col_WireValid'")
+            == 0,
+        "0xE990 槽位失配不得脏写 p4_account_collection");
 
     check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 4,
-        "0xE990 denied counter incremented 4 times");
+        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 6,
+        "0xE990 denied counter incremented 6 times");
     check(
         scalar(
                 db,
@@ -352,8 +419,10 @@ public final class Phase9CollectionEligibilityRegression {
             wirePacket(0xE990, "Col_WireValid", "Item_WireValid", "", "Item_WireValid", 0, 8),
             null,
             1,
-            104L);
-    check(statusOf0x39E2(validReply) == 0, "0xE990 valid item returns status=0");
+            106L);
+    check(
+        statusOf0x39E2(validReply, "Col_WireValid") == 0,
+        "0xE990 valid item returns status=0");
     check(
         scalar(db, "SELECT accepted FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 1,
         "0xE990 accepted counter incremented");
@@ -371,6 +440,18 @@ public final class Phase9CollectionEligibilityRegression {
                     + " item_id='Item_WireValid'")
             == 1,
         "0xE990 valid item preserved in character_inventory");
+
+    // 0x12A6 -> 0x16D2 图鉴收藏标记：正常与空串拒绝分支均使用 ItemHash（空串回落 0）。
+    Packet bookmarkOk =
+        Phase9GameplayRouter.dispatch(game, wirePacket(0x12A6, "Col_WireValid", 1), null, 1, 107L);
+    check(
+        statusOf0x16D2(bookmarkOk, 1, "Col_WireValid") == 0,
+        "0x12A6 合法图鉴收藏返回 status=0 且 CollectionIdHash=ItemHash");
+    Packet bookmarkEmpty =
+        Phase9GameplayRouter.dispatch(game, wirePacket(0x12A6, "", 1), null, 1, 108L);
+    check(
+        statusOf0x16D2(bookmarkEmpty, 1, "") == 1,
+        "0x12A6 空 collectionId 被拒返回 status=1 且 CollectionIdHash=0");
   }
 
   public static void main(String[] args) throws Exception {

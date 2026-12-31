@@ -46,8 +46,23 @@ final class MentorReadModel {
       boolean overCome,
       long expiredTime) {}
 
+  record MentorApplyRow(
+      long applyId,
+      long registId,
+      long playerId,
+      String classType,
+      String characterName,
+      String title,
+      String message,
+      int level,
+      int timeType,
+      long villageDps,
+      boolean overCome,
+      long expiredTime) {}
+
   record MentorBoardRow(
       long postId,
+      long parentId,
       long authorId,
       String authorName,
       String title,
@@ -526,7 +541,7 @@ final class MentorReadModel {
         MentorReadModel::readRegistrationsPage);
   }
 
-  static PageResult<MentorEnrollmentRow> listAppliesPage(
+  static PageResult<MentorApplyRow> listAppliesPage(
       P12WaveStateDao stateDao, long actorId, int page, int pageSize) {
     if (stateDao == null || actorId <= 0) {
       throw new BusinessRejectionException("invalid_mentor_actor");
@@ -535,7 +550,7 @@ final class MentorReadModel {
         stateDao,
         page,
         pageSize,
-        "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id=? OR apprentice_id=?",
+        "SELECT COUNT(*) FROM p12_mentor_binding WHERE status='PENDING' AND (mentor_id=? OR apprentice_id=?)",
         new Object[] {actorId, actorId},
         (conn, limit, offset) -> readAppliesPage(conn, actorId, limit, offset));
   }
@@ -546,7 +561,7 @@ final class MentorReadModel {
         stateDao,
         page,
         pageSize,
-        "SELECT COUNT(*) FROM p12_mentor_board WHERE parent_id=0",
+        "SELECT COUNT(*) FROM p12_mentor_board",
         new Object[0],
         MentorReadModel::readBoardPage);
   }
@@ -581,8 +596,27 @@ final class MentorReadModel {
     return encodeEnrollmentList(rows);
   }
 
-  static ContainerPayload encodeApplyList(List<MentorEnrollmentRow> rows) {
-    return encodeEnrollmentList(rows);
+  static ContainerPayload encodeApplyList(List<MentorApplyRow> rows) {
+    if (rows == null || rows.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), ENROLLMENT_INFO_TYPE16);
+    }
+    List<byte[]> items = new ArrayList<>(rows.size());
+    for (MentorApplyRow row : rows) {
+      items.add(
+          encodeEnrollmentEntry(
+              row.applyId(),
+              row.playerId(),
+              row.classType(),
+              row.characterName(),
+              row.title(),
+              row.message(),
+              row.level(),
+              row.timeType(),
+              row.villageDps(),
+              row.overCome(),
+              row.expiredTime()));
+    }
+    return ContainerPayload.arrayOf(items, ENROLLMENT_INFO_TYPE16);
   }
 
   static ContainerPayload encodeBoardList(List<MentorBoardRow> rows) {
@@ -600,7 +634,7 @@ final class MentorReadModel {
               .bytes(RoleListBuilder.wstr(safeText(row.content())))
               .u16(BOARD_CREATED_TIME_TAG16)
               .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
-              .u64(row.createdAt())
+              .u64(P12FriendMentorService.toAppleMicros(row.createdAt()))
               .toByteArray());
     }
     return ContainerPayload.arrayOf(items, MENTOR_BOARD_ENTRY_TYPE16);
@@ -613,23 +647,49 @@ final class MentorReadModel {
     List<byte[]> items = new ArrayList<>(rows.size());
     for (MentorEnrollmentRow row : rows) {
       items.add(
-          new PacketWriter()
-              .u64(row.registId())
-              .u64(row.playerId())
-              .bytes(RoleListBuilder.wstr(safeText(row.classType())))
-              .bytes(RoleListBuilder.wstr(safeText(row.characterName())))
-              .bytes(RoleListBuilder.wstr(safeText(row.title())))
-              .bytes(RoleListBuilder.wstr(safeText(row.message())))
-              .u32(row.level())
-              .u16(row.timeType())
-              .u64(row.villageDps())
-              .u8(row.overCome() ? 1 : 0)
-              .u16(EXPIRED_TIME_TAG16)
-              .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
-              .u64(row.expiredTime())
-              .toByteArray());
+          encodeEnrollmentEntry(
+              row.registId(),
+              row.playerId(),
+              row.classType(),
+              row.characterName(),
+              row.title(),
+              row.message(),
+              row.level(),
+              row.timeType(),
+              row.villageDps(),
+              row.overCome(),
+              row.expiredTime()));
     }
     return ContainerPayload.arrayOf(items, ENROLLMENT_INFO_TYPE16);
+  }
+
+  private static byte[] encodeEnrollmentEntry(
+      long primaryId,
+      long playerId,
+      String classType,
+      String characterName,
+      String title,
+      String message,
+      int level,
+      int timeType,
+      long villageDps,
+      boolean overCome,
+      long expiredTime) {
+    return new PacketWriter()
+        .u64(primaryId)
+        .u64(playerId)
+        .bytes(RoleListBuilder.wstr(safeText(classType)))
+        .bytes(RoleListBuilder.wstr(safeText(characterName)))
+        .bytes(RoleListBuilder.wstr(safeText(title)))
+        .bytes(RoleListBuilder.wstr(safeText(message)))
+        .u32(level)
+        .u16(timeType)
+        .u64(villageDps)
+        .u8(overCome ? 1 : 0)
+        .u16(EXPIRED_TIME_TAG16)
+        .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+        .u64(expiredTime)
+        .toByteArray();
   }
 
   private static List<MentorEnrollmentRow> readRegistrationsPage(
@@ -648,7 +708,7 @@ final class MentorReadModel {
     return queryEnrollments(conn, sql, pageSize, offset);
   }
 
-  private static List<MentorEnrollmentRow> readAppliesPage(
+  private static List<MentorApplyRow> readAppliesPage(
       Connection conn, long actorId, int pageSize, int offset) throws SQLException {
     boolean hasClassInfo = hasClassInfoTable(conn);
     String classCol = hasClassInfo ? "COALESCE(ci.Id,'')" : "''";
@@ -656,15 +716,30 @@ final class MentorReadModel {
         hasClassInfo ? "LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id " : "";
     String groupBy = hasClassInfo ? "GROUP BY b.id " : "";
     String sql =
-        "SELECT b.regist_id,b.apprentice_id," + classCol + ",COALESCE(ch.name,''),"
-            + "COALESCE(r.title,''),COALESCE(r.message,''),COALESCE(ch.level,1),"
-            + "COALESCE(r.time_type,0),b.updated_at "
+        "SELECT b.id,b.regist_id,b.apprentice_id," + classCol + ",COALESCE(ch.name,''),"
+            + "CASE WHEN b.title<>'' THEN b.title ELSE COALESCE(r.title,'') END,"
+            + "CASE WHEN b.message<>'' THEN b.message ELSE COALESCE(r.message,'') END,"
+            + "COALESCE(ch.level,1),"
+            + "CASE WHEN b.time_type<>0 OR b.title<>'' OR b.message<>'' "
+            + "THEN b.time_type ELSE COALESCE(r.time_type,0) END,b.updated_at "
             + "FROM p12_mentor_binding b "
             + "LEFT JOIN p12_mentor_registration r ON r.id=b.regist_id "
             + "LEFT JOIN game_character ch ON ch.id=b.apprentice_id AND ch.delete_at IS NULL "
-            + classJoin + "WHERE b.mentor_id=? OR b.apprentice_id=? "
+            + classJoin + "WHERE b.status='PENDING' AND (b.mentor_id=? OR b.apprentice_id=?) "
             + groupBy + "ORDER BY b.id DESC LIMIT ? OFFSET ?";
-    return queryEnrollments(conn, sql, actorId, actorId, pageSize, offset);
+    List<MentorApplyRow> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, actorId);
+      ps.setLong(2, actorId);
+      ps.setInt(3, pageSize);
+      ps.setInt(4, offset);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(readApplyRow(rs));
+        }
+      }
+    }
+    return out;
   }
 
   private static List<MentorEnrollmentRow> queryEnrollments(
@@ -686,10 +761,11 @@ final class MentorReadModel {
   private static List<MentorBoardRow> readBoardPage(
       Connection conn, int pageSize, int offset) throws SQLException {
     String sql =
-        "SELECT b.id,b.author_id,COALESCE(ch.name,''),b.title,b.content,b.created_at "
+        "SELECT b.id,b.parent_id,b.author_id,COALESCE(ch.name,''),b.title,b.content,b.created_at "
             + "FROM p12_mentor_board b "
             + "LEFT JOIN game_character ch ON ch.id=b.author_id AND ch.delete_at IS NULL "
-            + "WHERE b.parent_id=0 ORDER BY b.id DESC LIMIT ? OFFSET ?";
+            + "ORDER BY CASE WHEN b.parent_id=0 THEN b.id ELSE b.parent_id END DESC, "
+            + "CASE WHEN b.parent_id=0 THEN 0 ELSE 1 END ASC, b.id ASC LIMIT ? OFFSET ?";
     List<MentorBoardRow> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, pageSize);
@@ -698,8 +774,8 @@ final class MentorReadModel {
         while (rs.next()) {
           out.add(
               new MentorBoardRow(
-                  rs.getLong(1), rs.getLong(2), rs.getString(3),
-                  rs.getString(4), rs.getString(5), rs.getLong(6)));
+                  rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
+                  rs.getString(5), rs.getString(6), rs.getLong(7)));
         }
       }
     }
@@ -718,7 +794,30 @@ final class MentorReadModel {
         rs.getInt(8),
         0L,
         false,
-        rs.getLong(9));
+        toExpireAppleMicros(rs.getLong(9), P12FriendMentorService.MENTOR_REGIST_EXPIRE_SECONDS));
+  }
+
+  private static MentorApplyRow readApplyRow(ResultSet rs) throws SQLException {
+    return new MentorApplyRow(
+        rs.getLong(1),
+        rs.getLong(2),
+        rs.getLong(3),
+        rs.getString(4),
+        rs.getString(5),
+        rs.getString(6),
+        rs.getString(7),
+        rs.getInt(8),
+        rs.getInt(9),
+        0L,
+        false,
+        toExpireAppleMicros(rs.getLong(10), P12FriendMentorService.MENTOR_APPLY_EXPIRE_SECONDS));
+  }
+
+  private static long toExpireAppleMicros(long updatedAtEpochSeconds, long durationSeconds) {
+    if (updatedAtEpochSeconds <= 0L) {
+      return 0L;
+    }
+    return P12FriendMentorService.toAppleMicros(updatedAtEpochSeconds + durationSeconds);
   }
 
   private static boolean hasClassInfoTable(Connection conn) throws SQLException {

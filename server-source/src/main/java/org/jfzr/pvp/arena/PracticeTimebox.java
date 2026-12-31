@@ -40,6 +40,7 @@ public final class PracticeTimebox {
   }
 
   public long oldest() {
+    owner();
     return Math.max(0, high - CAPACITY + 1);
   }
 

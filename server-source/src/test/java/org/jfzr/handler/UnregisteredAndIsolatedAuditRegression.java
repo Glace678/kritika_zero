@@ -69,6 +69,8 @@ public final class UnregisteredAndIsolatedAuditRegression {
     try {
       var session = new Session("audit-session", channel, Stage.GAME);
       session.account("audit_fixture");
+      game.sessions().add(session);
+      game.sessions().claimAccountOwnership(session);
       verifyUnregistered(handler, session, channel, unregisteredOp, uplinkDump, appender.list);
       verifyIsolated(handler, session, channel, appender.list);
       verifyFloodBounded(handler, routes, session, unregisteredOp, uplinkDump);

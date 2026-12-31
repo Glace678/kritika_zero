@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -25,6 +26,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
@@ -96,6 +98,42 @@ public final class P12LoopC11EventRegression {
 
   private static int intVal(Map<String, Object> map, String key) {
     return ((Number) map.get(key)).intValue();
+  }
+
+  private static String readWideString(PacketReader reader) {
+    int units = reader.u16();
+    byte[] raw = reader.bytes(units * 2);
+    check(raw.length >= 2 && raw[raw.length - 2] == 0 && raw[raw.length - 1] == 0, "wstring NUL terminated");
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static List<String> decodeWstrPayload(Object value) {
+    check(value instanceof P12BinaryWireCodec.ContainerPayload, "RegistOnTimeEvent is ContainerPayload");
+    P12BinaryWireCodec.ContainerPayload payload = (P12BinaryWireCodec.ContainerPayload) value;
+    check(payload.elemType16() == 0, "RegistOnTimeEvent elemType16 == 0");
+    List<String> result = new ArrayList<>(payload.arrayItems().size());
+    for (byte[] item : payload.arrayItems()) {
+      PacketReader reader = new PacketReader(item);
+      result.add(readWideString(reader));
+      check(reader.remaining() == 0, "wstr item 0 unread bytes");
+    }
+    return result;
+  }
+
+  private static List<String> decodeRegistOnTimeWire(byte[] body, int expectedResult) {
+    check(body != null && body.length > 0, "0x0267 wire body non-empty");
+    PacketReader reader = new PacketReader(body);
+    int result = (int) reader.u32();
+    check(result == expectedResult, "0x0267 wire Result == " + expectedResult);
+    check(reader.u16() == 52503, "0x0267 wire RegistOnTimeEvent tag16 == 52503");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x0267 wire ARRAY_TYPE_TAG == 14652");
+    int count = (int) reader.u32();
+    List<String> keys = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      keys.add(readWideString(reader));
+    }
+    check(reader.remaining() == 0, "0x0267 wire 0 unread trailing bytes");
+    return keys;
   }
 
   private static long queryGold(Database db, int actorId) throws SQLException {
@@ -192,7 +230,7 @@ public final class P12LoopC11EventRegression {
       Map<String, Object> initialQuery =
           call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_ONTIME_EVENT, new byte[0]);
       check(intVal(initialQuery, "Result") == 0, "initial 0x78AA Result=0");
-      check(((List<?>) initialQuery.get("RegistOnTimeEvent")).isEmpty(), "initial 0x78AA empty");
+      check(decodeWstrPayload(initialQuery.get("RegistOnTimeEvent")).isEmpty(), "initial 0x78AA empty");
 
       // 2. Unconfigured event requests must be rejected with Result=1.
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT,
@@ -224,7 +262,7 @@ public final class P12LoopC11EventRegression {
       Map<String, Object> queryAfterAdd =
           call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_ONTIME_EVENT, new byte[0]);
       check(intVal(queryAfterAdd, "Result") == 0, "0x78AA after add Result=0");
-      List<?> regList = (List<?>) queryAfterAdd.get("RegistOnTimeEvent");
+      List<String> regList = decodeWstrPayload(queryAfterAdd.get("RegistOnTimeEvent"));
       check(regList.size() == 1 && "EVT_ONTIME_1".equals(regList.get(0)), "0x78AA returns EVT_ONTIME_1");
 
       // 5. 0x3243 start keep-connection -> advance 120s -> 0xD55C accumulates & grants tier 0 reward.
@@ -288,7 +326,7 @@ public final class P12LoopC11EventRegression {
           wstrBody("EVT_ONTIME_1")), "Result") == 0, "0x0ABE removed EVT_ONTIME_1");
       Map<String, Object> queryAfterRemove =
           call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_ONTIME_EVENT, new byte[0]);
-      check(((List<?>) queryAfterRemove.get("RegistOnTimeEvent")).isEmpty(), "0x78AA empty after 0x0ABE");
+      check(decodeWstrPayload(queryAfterRemove.get("RegistOnTimeEvent")).isEmpty(), "0x78AA empty after 0x0ABE");
 
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_EFFECTIVE_EVENT,
           wstrBody("EVT_EFFECTIVE_1")), "Result") == 0, "0x58BC added EVT_EFFECTIVE_1");
@@ -332,13 +370,25 @@ public final class P12LoopC11EventRegression {
             "router handled 0x486D");
         check(sink.isEmpty(), "0x486D stateful_ack emits no S2C");
 
-        // 0x78AA via P12WaveRouter -> 0x0267 RegistOnTimeEvent (never suppressed)
+        // 0x78AA via P12WaveRouter -> 0x0267 RegistOnTimeEvent (never suppressed, real wire payload)
         check(P12WaveRouter.dispatch(db, session,
             new Packet(P12OnTimeAndPeriodEventService.OP_REQUEST_ONTIME_EVENT, new byte[0]), sink::add),
             "router handled 0x78AA");
         check(sink.size() == 1 && sink.get(0).opcode() == 0x0267, "0x78AA emitted 0x0267 RegistOnTimeEvent");
-        check(P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(0x78AA), sink.get(0).body()) != null,
-            "0x0267 decoded cleanly");
+        List<String> wireKeys = decodeRegistOnTimeWire(sink.get(0).body(), 0);
+        check(wireKeys.size() == 1 && "WIRE_EVT".equals(wireKeys.get(0)),
+            "0x0267 wire RegistOnTimeEvent == [WIRE_EVT]");
+
+        // 0x78AA malformed body via P12WaveRouter -> Result=1 with empty RegistOnTimeEvent array
+        sink.clear();
+        check(P12WaveRouter.dispatch(db, session,
+            new Packet(P12OnTimeAndPeriodEventService.OP_REQUEST_ONTIME_EVENT, new byte[] {0x01, 0x02}),
+            sink::add),
+            "router handled malformed 0x78AA");
+        check(sink.size() == 1 && sink.get(0).opcode() == 0x0267,
+            "malformed 0x78AA emitted 0x0267 RegistOnTimeEvent");
+        List<String> rejectKeys = decodeRegistOnTimeWire(sink.get(0).body(), 1);
+        check(rejectKeys.isEmpty(), "malformed 0x78AA wire RegistOnTimeEvent empty");
 
         // 0x58BC + 0x920A via P12WaveRouter -> 0xABDA RemoveEffectiveEvent with EventId wstring
         sink.clear();

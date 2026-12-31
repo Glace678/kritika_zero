@@ -47,17 +47,15 @@ final class P12TownRenameGivenNameService {
   private static final int ERR_NO_TICKET = 4;
   private static final int ERR_PENDING_TRADE = 5;
   private static final int ERR_SAME_NPC_NAME = 6;
+  private static final int ERR_COST_UNVERIFIED = 7;
+
+  private static final String EQUIP_GIVEN_NAME_DELETE_TRIGGER =
+      "trg_character_inventory_delete_given_name";
 
   private static final Set<String> BAD_WORDS =
       Set.of("gm", "admin", "administrator", "system", "官方", "客服", "管理员", "系统");
 
-  private static final String[][] RANK_NAME_TABLES = {
-    {"guild_expedition_contrib", "player_name"},
-    {"rank_dps_record", "player_name"},
-    {"rank_combat_power", "player_name"},
-    {"g12_stage_wave_rank", "player_name"},
-    {"p12_activity_rank", "actor_name"}
-  };
+  private static final int SQLITE_CONSTRAINT_UNIQUE_CODE = 2067;
 
   private static final String CREATE_EQUIP_GIVEN_NAME_SQL =
       "CREATE TABLE IF NOT EXISTS p12_equipment_given_name ("
@@ -107,6 +105,12 @@ final class P12TownRenameGivenNameService {
       }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", mapRejectionCode(rejected.getMessage()));
+    } catch (RuntimeException failure) {
+      if (isDuplicateCharacterNameConstraint(failure)) {
+        overrides.put("Result", ERR_DUPLICATE_NAME);
+        return;
+      }
+      throw failure;
     }
   }
 
@@ -127,18 +131,30 @@ final class P12TownRenameGivenNameService {
       rejectEquipGivenName(overrides, ERR_INVALID_NAME);
       return;
     }
+    P12EquipGivenNamePolicy.CostRule costRule =
+        P12EquipGivenNamePolicy.resolveVerifiedCost(stateDao, characterId, req.serial());
+    if (costRule == null) {
+      rejectEquipGivenName(overrides, ERR_COST_UNVERIFIED);
+      return;
+    }
     ensureEquipGivenNameSchema(stateDao);
     long nowMillis = System.currentTimeMillis();
     try {
-      stateDao.runAtomic(
-          true,
-          conn -> {
-            executeEquipGivenNameTx(conn, characterId, req.serial(), req.givenName(), nowMillis);
-            return null;
-          });
+      P12EquipGivenNamePolicy.DeductionSync sync =
+          stateDao.runAtomic(
+              true,
+              conn ->
+                  executeEquipGivenNameTx(
+                      conn, characterId, req.serial(), req.givenName(), costRule, nowMillis));
       overrides.put("Result", 0);
       overrides.put("Serial", req.serial());
       overrides.put("GivenName", req.givenName());
+      if (!sync.syncedSlots().isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, sync.syncedSlots());
+      }
+      if (sync.goldSynced()) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
     } catch (BusinessRejectionException rejected) {
       rejectEquipGivenName(overrides, ERR_GENERAL);
     }
@@ -173,15 +189,43 @@ final class P12TownRenameGivenNameService {
     if (Boolean.TRUE.equals(GIVEN_NAME_SCHEMA_READY.get(db))) {
       return;
     }
-    stateDao.runAtomic(
-        true,
-        conn -> {
-          try (Statement st = conn.createStatement()) {
-            st.execute(CREATE_EQUIP_GIVEN_NAME_SQL);
-          }
-          return null;
-        });
-    GIVEN_NAME_SCHEMA_READY.put(db, Boolean.TRUE);
+    boolean triggerReady =
+        stateDao.runAtomic(
+            true,
+            conn -> {
+              try (Statement st = conn.createStatement()) {
+                st.execute(CREATE_EQUIP_GIVEN_NAME_SQL);
+              }
+              return ensureInventoryDeleteTrigger(conn);
+            });
+    if (triggerReady) {
+      GIVEN_NAME_SCHEMA_READY.put(db, Boolean.TRUE);
+    }
+  }
+
+  private static boolean ensureInventoryDeleteTrigger(Connection conn) throws SQLException {
+    if (!TradeModels.tableExists(conn, "character_inventory")
+        || !TradeModels.tableExists(conn, EQUIP_GIVEN_NAME_TABLE)
+        || !TradeModels.columnExists(conn, "character_inventory", "item_serial")) {
+      return false;
+    }
+    boolean hasSerialHi = TradeModels.columnExists(conn, "character_inventory", "item_serial_hi");
+    String serialExpr =
+        hasSerialHi
+            ? "((OLD.item_serial & 4294967295) | (COALESCE(OLD.item_serial_hi, 0) << 32))"
+            : "(OLD.item_serial & 4294967295)";
+    String triggerSql =
+        "CREATE TRIGGER IF NOT EXISTS "
+            + EQUIP_GIVEN_NAME_DELETE_TRIGGER
+            + " AFTER DELETE ON character_inventory BEGIN "
+            + "DELETE FROM p12_equipment_given_name "
+            + "WHERE character_id = OLD.character_id AND item_serial = "
+            + serialExpr
+            + "; END";
+    try (Statement st = conn.createStatement()) {
+      st.execute(triggerSql);
+    }
+    return true;
   }
 
   private static InventorySlotSync executeRenameTx(
@@ -303,67 +347,78 @@ final class P12TownRenameGivenNameService {
 
   private static void updateCharacterName(Connection conn, int characterId, String newName)
       throws SQLException {
-    int updated =
-        TradeModels.columnExists(conn, "game_character", "updated_at")
-            ? execUpdate(
-                conn,
-                "UPDATE game_character SET name = ?, updated_at = ? WHERE id = ? AND delete_at IS NULL",
-                newName,
-                LocalDateTime.now().toString(),
-                characterId)
-            : execUpdate(
-                conn,
-                "UPDATE game_character SET name = ? WHERE id = ? AND delete_at IS NULL",
-                newName,
-                characterId);
+    int updated;
+    try {
+      updated =
+          TradeModels.columnExists(conn, "game_character", "updated_at")
+              ? execUpdate(
+                  conn,
+                  "UPDATE game_character SET name = ?, updated_at = ? WHERE id = ? AND delete_at IS NULL",
+                  newName,
+                  LocalDateTime.now().toString(),
+                  characterId)
+              : execUpdate(
+                  conn,
+                  "UPDATE game_character SET name = ? WHERE id = ? AND delete_at IS NULL",
+                  newName,
+                  characterId);
+    } catch (SQLException sqlEx) {
+      if (isDuplicateCharacterNameConstraint(sqlEx)) {
+        throw new BusinessRejectionException("EXIST_PLAYER_NAME");
+      }
+      throw sqlEx;
+    }
     if (updated != 1) {
       throw new BusinessRejectionException("CHARACTER_NOT_FOUND");
     }
   }
 
+  private static boolean isDuplicateCharacterNameConstraint(Throwable failure) {
+    Throwable cur = failure;
+    for (int depth = 0; cur != null && depth < 16; depth++) {
+      if (cur instanceof SQLException sqlEx && matchesUniqueNameConstraint(sqlEx)) {
+        return true;
+      }
+      Throwable next = cur.getCause();
+      if (next == cur) {
+        break;
+      }
+      cur = next;
+    }
+    return false;
+  }
+
+  private static boolean matchesUniqueNameConstraint(SQLException sqlEx) {
+    if (sqlEx.getErrorCode() == SQLITE_CONSTRAINT_UNIQUE_CODE) {
+      return true;
+    }
+    String message = sqlEx.getMessage();
+    if (message == null) {
+      return false;
+    }
+    return message.contains("SQLITE_CONSTRAINT_UNIQUE")
+        || message.contains("idx_character_active_name")
+        || message.contains("UNIQUE constraint failed: game_character.name");
+  }
+
   private static void syncNameReferencedTables(
       Connection conn, int characterId, String oldName, String newName, long nowMillis)
       throws SQLException {
-    if (TradeModels.tableExists(conn, "p12_friend_relation")) {
-      execUpdate(
-          conn,
-          "DELETE FROM p12_friend_relation WHERE target_name = ? AND EXISTS ("
-              + "SELECT 1 FROM p12_friend_relation dup "
-              + "WHERE dup.character_id = p12_friend_relation.character_id AND dup.target_name = ?)",
-          oldName,
-          newName);
-      execUpdate(
-          conn,
-          "UPDATE p12_friend_relation SET target_name = ?, updated_at = ? WHERE target_name = ?",
-          newName,
-          nowMillis,
-          oldName);
-    }
-    if (TradeModels.tableExists(conn, "p12_mentor_registration")) {
-      execUpdate(
-          conn,
-          "UPDATE p12_mentor_registration SET actor_name = ?, updated_at = ? WHERE character_id = ?",
-          newName,
-          nowMillis,
-          characterId);
-    }
-    for (String[] pair : RANK_NAME_TABLES) {
-      if (TradeModels.tableExists(conn, pair[0])) {
-        execUpdate(
-            conn,
-            "UPDATE " + pair[0] + " SET " + pair[1] + " = ? WHERE character_id = ?",
-            newName,
-            characterId);
-      }
-    }
+    P12CharacterRenameTableSync.syncAll(conn, characterId, oldName, newName, nowMillis);
   }
 
-  private static void executeEquipGivenNameTx(
-      Connection conn, int characterId, int serial, String givenName, long nowMillis)
+  private static P12EquipGivenNamePolicy.DeductionSync executeEquipGivenNameTx(
+      Connection conn,
+      int characterId,
+      int serial,
+      String givenName,
+      P12EquipGivenNamePolicy.CostRule costRule,
+      long nowMillis)
       throws SQLException {
-    if (!ownsEquipmentSerial(conn, characterId, serial)) {
-      throw new BusinessRejectionException("EQUIP_NOT_OWNED");
-    }
+    P12EquipGivenNamePolicy.TargetEquipment target =
+        P12EquipGivenNamePolicy.validateAndLoadTarget(conn, characterId, serial);
+    P12EquipGivenNamePolicy.DeductionSync sync =
+        P12EquipGivenNamePolicy.deductCostInTx(conn, characterId, target.rowId(), costRule);
     execUpdate(
         conn,
         "INSERT INTO p12_equipment_given_name (character_id, item_serial, given_name, updated_at) "
@@ -371,22 +426,10 @@ final class P12TownRenameGivenNameService {
             + "ON CONFLICT(character_id, item_serial) DO UPDATE SET "
             + "given_name = excluded.given_name, updated_at = excluded.updated_at",
         characterId,
-        Integer.toUnsignedLong(serial),
+        target.fullSerial(),
         givenName,
         nowMillis);
-  }
-
-  private static boolean ownsEquipmentSerial(Connection conn, int characterId, int serial)
-      throws SQLException {
-    if (!TradeModels.tableExists(conn, "character_inventory")) {
-      return false;
-    }
-    String sql =
-        TradeModels.columnExists(conn, "character_inventory", "item_serial_hi")
-            ? "SELECT 1 FROM character_inventory WHERE character_id = ? AND item_serial = ? "
-                + "AND COALESCE(item_serial_hi, 0) = 0 LIMIT 1"
-            : "SELECT 1 FROM character_inventory WHERE character_id = ? AND item_serial = ? LIMIT 1";
-    return existsQuery(conn, sql, characterId, Integer.toUnsignedLong(serial));
+    return sync;
   }
 
   private static EquipGivenNameRequest decodeEquipGivenNameRequest(Packet packet) {

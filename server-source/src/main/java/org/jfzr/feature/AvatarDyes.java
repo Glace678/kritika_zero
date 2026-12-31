@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 
 /**
  * Dye charges and all selected channels commit together. Replaying a chosen color costs nothing.
@@ -119,10 +120,11 @@ public final class AvatarDyes {
     long id;
     try (var localRows = findP.executeQuery()) {
       if (!localRows.next()
-          || !"true".equals(localRows.getString(4))
-          || rules.items.contains(localRows.getString(2))
-          || rules.grades.contains(localRows.getString(3))
-          || rules.parts.contains(localRows.getString(5))) {
+          || !rules.isDyeable(
+              localRows.getString(2),
+              localRows.getString(3),
+              localRows.getString(5),
+              "true".equals(localRows.getString(4)))) {
         throw new IllegalArgumentException("Item cannot be dyed");
       }
       id = localRows.getLong(1);
@@ -166,6 +168,22 @@ public final class AvatarDyes {
     return cost;
   }
 
+  private static final String EXPIRE_FILTER_CLAUSE =
+      " AND (trim(coalesce(v.expire_time,''), ' ' || char(9) || char(10) || char(13))=''"
+          + " OR julianday(v.expire_time) > julianday('now'))";
+
+  private static boolean hasInventoryExpireTimeColumn(Connection connection) throws SQLException {
+    try (var statement = connection.prepareStatement("PRAGMA table_info(character_inventory)");
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private static int applyDyeRows(
       java.sql.Connection connection,
       long cid,
@@ -175,11 +193,18 @@ public final class AvatarDyes {
       throws SQLException {
     int cost = 0;
     var touched = new HashSet<String>();
+    String expireClause =
+        StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time")
+            ? " AND (trim(coalesce(v.expire_time,''), ' ' || char(9) || char(10) || char(13))=''"
+                + " OR julianday(v.expire_time) > julianday('now'))"
+            : "";
     try (var findP =
             connection.prepareStatement(
                 "SELECT v.id,i.Id,i.Grade,i.Dyeable,i.EquipInfo_EquipPart FROM p3_worn w JOIN"
                     + " character_inventory v ON v.id=w.instance AND v.character_id=w.character_id"
-                    + " AND v.equipped=1 JOIN ItemInfo i ON i.row_id=v.item_row_id AND"
+                    + " AND v.equipped=1"
+                    + expireClause
+                    + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND"
                     + " i.Id=v.item_id WHERE w.character_id=? AND w.tab=? AND w.slot=?");
         var old =
             connection.prepareStatement("SELECT color FROM p3_dye WHERE instance=? AND channel=?");
@@ -226,7 +251,7 @@ public final class AvatarDyes {
 
   private static DyeAccount walletOwner(Connection connection, long character) throws SQLException {
     String query = "SELECT ch.account_id,coalesce(a.points,0) FROM game_character ch LEFT JOIN"
-        + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=?";
+        + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=? AND ch.delete_at IS NULL";
     try (var owner = connection.prepareStatement(query)) {
       owner.setLong(1, character);
       try (var row = owner.executeQuery()) {

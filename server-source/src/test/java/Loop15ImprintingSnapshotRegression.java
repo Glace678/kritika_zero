@@ -24,6 +24,8 @@ public final class Loop15ImprintingSnapshotRegression {
       verifyImprintingPreservedAcrossSnapshots(tempDir.resolve("imprinting-snapshot.db"));
       verifyOrphanEquippedStillCleared(tempDir.resolve("orphan-cleanup.db"));
       verifyMinimalDbWithoutImprintingTable(tempDir.resolve("minimal-no-p8.db"));
+      verifyClearStaleEquippedPreservesImprinting(tempDir.resolve("clear-stale-equipped.db"));
+      verifyImprintingInventoryGuardrails(tempDir.resolve("imprinting-guardrails.db"));
       System.out.println("PASS: Loop15ImprintingSnapshotRegression (all scenarios passed)");
     } finally {
       deleteRecursively(tempDir);
@@ -160,6 +162,189 @@ public final class Loop15ImprintingSnapshotRegression {
       require(
           queryInt(db, "SELECT equipped FROM character_inventory WHERE id=601") == 0,
           "未建 p8_imprinting_slot 表的精简库调用 snapshot() 应正常跳过并清理孤立行");
+    }
+  }
+
+  private static void verifyClearStaleEquippedPreservesImprinting(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      seedBaseSchema(db);
+      seedEquipmentNormalizationSchema(db);
+      execSql(
+          db,
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+              + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
+              + "enhance_level) VALUES"
+              + "(101,0,0,4001,0,'Imp_Small_A',0,'LOW',100.0,1,0,3,0),"
+              + "(101,1,1,4002,0,'Imp_Small_B',0,'LOW',100.0,1,0,3,0)");
+      int slot = Phase8GameplayRouter.equipImprinting(db, CHAR_ID, 0, "Imp_Small_A", 0);
+      require(slot == 0, "场景 A：穿戴 Imp_Small_A 应落入 0 号槽位");
+      long boundInstanceId =
+          queryLong(
+              db,
+              "SELECT instance_id FROM p8_imprinting_slot WHERE character_id=101 AND slot_type=0");
+
+      // 同时存在待归一化的普通装备槽位（instance_id IS NULL）与真正的孤立 equipped=1 行，
+      // 强制 snapshot() 进入 prepareInstances() -> clearStaleEquipped()。
+      execSql(
+          db,
+          "INSERT INTO character_equipment(character_id,slot,equip_id,instance_id,source)"
+              + " VALUES(101,'MAIN_WEAPON',10,NULL,'test-unnormalized')");
+      execSql(
+          db,
+          "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+              + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
+              + "enhance_level) VALUES"
+              + "(701,101,0,-1,4003,0,'Orphan_Snapshot',0,'LOW',100.0,1,1,0,0)");
+
+      EquipmentDao dao = new EquipmentDao(db, "");
+      dao.snapshot(CHAR_ID);
+      require(
+          queryInt(db, "SELECT equipped FROM character_inventory WHERE id=" + boundInstanceId) == 1,
+          "场景 A：snapshot() 进入 clearStaleEquipped 后已穿戴印记 equipped 必须保持为 1");
+      require(
+          queryInt(db, "SELECT equipped FROM character_inventory WHERE id=701") == 0,
+          "场景 A：snapshot() 进入 clearStaleEquipped 后真正孤立行 701 应被清为 0");
+      require(
+          queryLong(
+                  db,
+                  "SELECT COALESCE(instance_id,0) FROM character_equipment"
+                      + " WHERE character_id=101 AND slot='MAIN_WEAPON'")
+              > 0L,
+          "场景 A：普通装备槽位 MAIN_WEAPON 应已完成归一化");
+
+      verifyEnsureDefaultsPreservesImprinting(db, dao, boundInstanceId);
+      verifyEquippedCannotBeConsumed(db);
+      verifyReplaceAndUnequipAfterSnapshot(db, dao, boundInstanceId);
+    }
+  }
+
+  private static void verifyEnsureDefaultsPreservesImprinting(
+      Database db, EquipmentDao dao, long boundInstanceId) throws Exception {
+    // 验证 EquipmentSlots.ensureDefaults -> prepareInstances -> clearStaleEquipped 路径。
+    execSql(
+        db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
+            + "enhance_level) VALUES"
+            + "(802,101,0,-1,4004,0,'Orphan_EnsureDefaults',0,'LOW',100.0,1,1,0,0)");
+    dao.ensureDefaults(CHAR_ID, 1);
+    require(
+        queryInt(db, "SELECT equipped FROM character_inventory WHERE id=" + boundInstanceId) == 1,
+        "场景 A：ensureDefaults() 执行 clearStaleEquipped 后已穿戴印记 equipped 必须保持为 1");
+    require(
+        queryInt(db, "SELECT equipped FROM character_inventory WHERE id=802") == 0,
+        "场景 A：ensureDefaults() 执行 clearStaleEquipped 后孤立行 802 应被清为 0");
+  }
+
+  private static void verifyImprintingInventoryGuardrails(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      seedBaseSchema(db);
+      execSql(
+          db,
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+              + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
+              + "enhance_level) VALUES"
+              + "(101,0,0,5001,0,'Imp_Small_A',0,'LOW',100.0,1,0,3,0)");
+      int slot = Phase8GameplayRouter.equipImprinting(db, CHAR_ID, 0, "Imp_Small_A", 0);
+      require(slot == 0, "场景 B：穿戴 Imp_Small_A 应落入 0 号槽位");
+      long boundInstanceId =
+          queryLong(
+              db,
+              "SELECT instance_id FROM p8_imprinting_slot WHERE character_id=101 AND slot_type=0");
+      Phase8GameplayRouter.updateImprintingCoins(db, CHAR_ID, 100);
+
+      // 模拟异常漂移：已绑定 p8_imprinting_slot 的库存行被改写为 equipped=0, slot_index=-1。
+      execSql(
+          db,
+          "UPDATE character_inventory SET equipped=0, slot_index=-1 WHERE id=" + boundInstanceId);
+      assertDriftedBoundRowRejected(db, boundInstanceId, "equipped=0, slot_index=-1");
+
+      // 纵深验证：即便 slot_index 被漂移为非负，只要仍被 p8_imprinting_slot 引用也必须被拦截。
+      execSql(
+          db,
+          "UPDATE character_inventory SET equipped=0, slot_index=0 WHERE id=" + boundInstanceId);
+      assertDriftedBoundRowRejected(db, boundInstanceId, "equipped=0, slot_index=0");
+    }
+  }
+
+  private static void assertDriftedBoundRowRejected(
+      Database db, long boundInstanceId, String label) throws Exception {
+    expectIllegalArgument(
+        () -> Phase8GameplayRouter.disassembleImprinting(db, CHAR_ID, "Imp_Small_A", 0, 1),
+        "场景 B(" + label + ")：已绑定槽位的漂移印记行不得被分解");
+    expectIllegalArgument(
+        () -> Phase8GameplayRouter.composeImprinting(db, CHAR_ID, "Imp_Small_A", 1, 1),
+        "场景 B(" + label + ")：已绑定槽位的漂移印记行不得被合成");
+    expectIllegalArgument(
+        () -> Phase8GameplayRouter.equipImprinting(db, CHAR_ID, 2, "Imp_Small_A", 0),
+        "场景 B(" + label + ")：已绑定槽位的漂移印记行不得被二次穿戴");
+    require(
+        queryInt(db, "SELECT COUNT(*) FROM character_inventory WHERE id=" + boundInstanceId) == 1,
+        "场景 B(" + label + ")：被拦截后库存行不得被删除");
+    require(
+        queryInt(db, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=101") == 100,
+        "场景 B(" + label + ")：被拦截后印记硬币不得增加");
+  }
+
+  private static void seedEquipmentNormalizationSchema(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("ALTER TABLE game_character ADD COLUMN class_id INTEGER NOT NULL DEFAULT 1");
+      st.execute("ALTER TABLE game_character ADD COLUMN level INTEGER NOT NULL DEFAULT 1");
+      st.execute("ALTER TABLE character_equipment ADD COLUMN source TEXT");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS item_detail("
+              + "equip_id INTEGER PRIMARY KEY,"
+              + "item_def_id TEXT NOT NULL,"
+              + "item_level INTEGER NOT NULL DEFAULT 1,"
+              + "grade TEXT,"
+              + "attack_power REAL,"
+              + "src_file TEXT)");
+      st.execute(
+          "INSERT INTO item_detail(equip_id,item_def_id,item_level,grade,attack_power,src_file)"
+              + " VALUES(10,'Weapon_Starter',1,'LOW',10.0,'')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY,"
+              + "Id TEXT NOT NULL,"
+              + "MaxStackCount INTEGER NOT NULL DEFAULT 999,"
+              + "Grade TEXT,"
+              + "src_file TEXT,"
+              + "EquipInfo_Status_key TEXT,"
+              + "EquipInfo_Status_value TEXT,"
+              + "EquipInfo_BaseStatusId TEXT,"
+              + "EquipInfo_MaxDurability TEXT,"
+              + "EquipInfo_EquipPart TEXT,"
+              + "EquipInfo_LimitLevel TEXT)");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id,Id,src_file,EquipInfo_MaxDurability,"
+              + "EquipInfo_EquipPart,EquipInfo_LimitLevel)"
+              + " VALUES(10,'Weapon_Starter','','100.0','MAIN_WEAPON','(1,99)')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS weapon_display_config("
+              + "equip_id INTEGER PRIMARY KEY, panel_attack_power REAL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS equipment_level_status("
+              + "level INTEGER NOT NULL, status_key TEXT NOT NULL, factor REAL NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS item_status_by_level("
+              + "level INTEGER PRIMARY KEY, attack_power REAL NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS equipment_instance_status("
+              + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL,"
+              + " status_key TEXT NOT NULL, value REAL NOT NULL, source TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ClassInfo("
+              + "Id TEXT PRIMARY KEY,"
+              + "ClassType INTEGER NOT NULL,"
+              + "ActionListId TEXT,"
+              + "DefaultEquipment_key TEXT,"
+              + "DefaultEquipment_value_key TEXT,"
+              + "EquipCategories TEXT)");
+      st.execute(
+          "INSERT INTO ClassInfo(Id,ClassType,ActionListId,DefaultEquipment_key,"
+              + "DefaultEquipment_value_key,EquipCategories)"
+              + " VALUES('WARRIOR',1,'WARRIOR','MAIN_WEAPON','Weapon_Starter','')");
     }
   }
 

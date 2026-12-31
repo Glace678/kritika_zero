@@ -1,7 +1,7 @@
-/* 【模块职责】解析原库存高低位序列并核查背包及拍卖托管中的单一有效身份。
- * 【上游入口与下游输出】由交易、挂牌、强化与出售在同一连接内校验 character_inventory 和 economy_auction_escrow。
- * 【线程模型与不变量】先获得写锁再查；不将行号和非零物品序列混用，重复、缺失或歧义均拒绝。
- * 【安全修改指南（供人类与轻量 AI 阅读）】改变序列布局时同步 SQL 与 Java 两种拼接方式，复测高位相同低位的多页签用例。
+/* 【模块职责】解析原库存高低位序列并核查背包及 6 张外部活跃托管表中的单一有效身份。
+ * 【上游入口与下游输出】由交易、挂牌、强化、分解与出售在同一连接内动态校验现存托管表中的活跃 UID 持有数。
+ * 【线程模型与不变量】先获得写锁再查；不将行号和非零物品序列混用，重复、缺失或歧义均拒绝，缺必需表抛错。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】托管表清单与 InventorySerialAllocator 对齐，改动后复测 L135StockIdentityCustodyTest。
  */
 
 package org.jfzr.economy.zenith;
@@ -9,17 +9,37 @@ package org.jfzr.economy.zenith;
 import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 
 public final class StockIdentity {
+  private record CustodyTable(String name, String predicate) {}
+
   private static final String SERIAL = """
       COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295)),0),id)
       """;
-  private static final String OWNER_COUNT = """
-      SELECT (SELECT count(*) FROM character_inventory WHERE %s = ?1)
-        + (SELECT count(*) FROM economy_auction_escrow WHERE item_uid=?1)
-      """.formatted(SERIAL);
+  private static final String REQUIRED_TABLE = "character_inventory";
+  private static final List<CustodyTable> CUSTODY_TABLES = List.of(
+      new CustodyTable(REQUIRED_TABLE, SERIAL + " = ?1"),
+      new CustodyTable("economy_auction_escrow", "item_uid = ?1"),
+      new CustodyTable("auction_listings", "status = 'ACTIVE' AND item_uid = ?1"),
+      new CustodyTable("mail_attachments", "state = 'HELD' AND item_uid = ?1"),
+      new CustodyTable("trade_escrow_items", "state = 'HELD' AND item_uid = ?1"),
+      new CustodyTable("p14_salvage_recovery",
+          "((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295)) = ?1"),
+      new CustodyTable("track2_merchant_sale",
+          "was_full = 1 AND ((COALESCE(serial_hi,0)<<32) | (serial_lo & 4294967295)) = ?1"));
+  private static final String EXISTING_TABLES_SQL = """
+      SELECT name FROM sqlite_master WHERE type='table' AND name IN (
+        'character_inventory','economy_auction_escrow','auction_listings',
+        'mail_attachments','trade_escrow_items','p14_salvage_recovery','track2_merchant_sale'
+      )
+      """;
   private static final String BY_ROW = "SELECT " + SERIAL
       + " FROM character_inventory WHERE id=? AND character_id=?";
   private static final String CHECK_ROW = "SELECT count(*) FROM character_inventory "
@@ -33,10 +53,42 @@ public final class StockIdentity {
     return uid;
   }
 
+  public static long countActiveCustody(Connection connection, long uid) throws SQLException {
+    Set<String> existing = existingCustodyTables(connection);
+    if (!existing.contains(REQUIRED_TABLE)) {
+      throw new SQLException("Missing required table: " + REQUIRED_TABLE);
+    }
+    var sql = new StringBuilder("SELECT ");
+    boolean first = true;
+    for (CustodyTable entry : CUSTODY_TABLES) {
+      if (!existing.contains(entry.name())) {
+        continue;
+      }
+      if (!first) {
+        sql.append(" + ");
+      }
+      sql.append("(SELECT count(*) FROM ").append(entry.name())
+          .append(" WHERE ").append(entry.predicate()).append(')');
+      first = false;
+    }
+    return scalar(connection, sql.toString(), uid);
+  }
+
   public static void verify(Connection connection, long uid, int expected) throws SQLException {
-    if (uid == 0 || scalar(connection, OWNER_COUNT, uid) != expected) {
+    if (uid == 0 || countActiveCustody(connection, uid) != expected) {
       throw new BusinessRejectionException("Non-unique or absent stock identity");
     }
+  }
+
+  private static Set<String> existingCustodyTables(Connection connection) throws SQLException {
+    var existing = new HashSet<String>(CUSTODY_TABLES.size());
+    try (PreparedStatement statement = connection.prepareStatement(EXISTING_TABLES_SQL);
+        ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        existing.add(rows.getString(1));
+      }
+    }
+    return existing;
   }
 
   public static void assertStack(

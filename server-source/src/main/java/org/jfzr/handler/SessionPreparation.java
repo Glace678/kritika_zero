@@ -16,6 +16,13 @@ import static org.jfzr.handler.GameHandler.log;
 
 final class SessionPreparation {
   static void prepareSession(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession.isRevoked()) {
+      return;
+    }
+    var gate = clientSession.gate();
+    if (gate != null && (gate.expired() || gate.overflowed())) {
+      return;
+    }
     if (!clientSession.keepAliveStarted()) {
       clientSession.keepAliveStarted(true);
       game.ctx.startKeepAlive(clientSession);

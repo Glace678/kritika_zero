@@ -52,6 +52,7 @@ final class GmCharacterEditQuota {
   }
 
   String checkRejection(AdminAuth.Login user, long goldDelta, long cashDelta, long nowNs) {
+    requireNonNegativeDeltas(goldDelta, cashDelta);
     Limits limits = limitsFor(user.role());
     String key = actorKey(user);
     synchronized (lock) {
@@ -75,14 +76,26 @@ final class GmCharacterEditQuota {
   }
 
   void record(AdminAuth.Login user, long goldDelta, long cashDelta, long nowNs) {
+    requireNonNegativeDeltas(goldDelta, cashDelta);
     String key = actorKey(user);
     synchronized (lock) {
       OperatorWindow window = byOperator.computeIfAbsent(key, ignored -> new OperatorWindow());
       pruneExpired(window, nowNs);
       window.entries.addLast(new Entry(nowNs, goldDelta, cashDelta));
-      window.totalGoldDelta += goldDelta;
-      window.totalCashDelta += cashDelta;
+      window.totalGoldDelta = saturatingAdd(window.totalGoldDelta, goldDelta);
+      window.totalCashDelta = saturatingAdd(window.totalCashDelta, cashDelta);
     }
+  }
+
+  private static void requireNonNegativeDeltas(long goldDelta, long cashDelta) {
+    if (goldDelta < 0L || cashDelta < 0L) {
+      throw new IllegalArgumentException("invalid_quota_delta");
+    }
+  }
+
+  private static long saturatingAdd(long current, long delta) {
+    long sum = current + delta;
+    return sum < current ? Long.MAX_VALUE : sum;
   }
 
   private static String checkAgainstLimits(
@@ -92,6 +105,13 @@ final class GmCharacterEditQuota {
       long addGoldDelta,
       long addCashDelta,
       Limits limits) {
+    if (usedRequests < 0
+        || usedGoldDelta < 0L
+        || usedCashDelta < 0L
+        || addGoldDelta < 0L
+        || addCashDelta < 0L) {
+      throw new IllegalArgumentException("invalid_quota_delta");
+    }
     if (usedRequests >= limits.maxRequests()) {
       return "requests";
     }
@@ -107,8 +127,12 @@ final class GmCharacterEditQuota {
   private void pruneExpired(OperatorWindow window, long nowNs) {
     while (!window.entries.isEmpty() && nowNs - window.entries.peekFirst().atNs() >= windowNs) {
       Entry expired = window.entries.removeFirst();
-      window.totalGoldDelta -= expired.goldDelta();
-      window.totalCashDelta -= expired.cashDelta();
+      window.totalGoldDelta = Math.max(0L, window.totalGoldDelta - expired.goldDelta());
+      window.totalCashDelta = Math.max(0L, window.totalCashDelta - expired.cashDelta());
+    }
+    if (window.entries.isEmpty()) {
+      window.totalGoldDelta = 0L;
+      window.totalCashDelta = 0L;
     }
   }
 

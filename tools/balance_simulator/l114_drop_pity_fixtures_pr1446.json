@@ -1,0 +1,79 @@
+{
+  "chi2_reference_points": [
+    {"df": 1, "x": 0.454936423119572, "expected_sf": 0.5},
+    {"df": 1, "x": 3.841458820694124, "expected_sf": 0.05},
+    {"df": 1, "x": 6.634896601021215, "expected_sf": 0.01},
+    {"df": 1, "x": 10.827566170662733, "expected_sf": 0.001},
+    {"df": 2, "x": 1.3862943611198906, "expected_sf": 0.5},
+    {"df": 2, "x": 5.991464547107979, "expected_sf": 0.05},
+    {"df": 2, "x": 9.210340371976184, "expected_sf": 0.01},
+    {"df": 2, "x": 13.815510557964274, "expected_sf": 0.001},
+    {"df": 5, "x": 4.351460191095526, "expected_sf": 0.5},
+    {"df": 5, "x": 11.070497693516351, "expected_sf": 0.05},
+    {"df": 5, "x": 15.08627246938899, "expected_sf": 0.01},
+    {"df": 5, "x": 20.515005652432894, "expected_sf": 0.001},
+    {"df": 10, "x": 9.34181776559197, "expected_sf": 0.5},
+    {"df": 10, "x": 18.307038053275146, "expected_sf": 0.05},
+    {"df": 10, "x": 23.209251158954356, "expected_sf": 0.01},
+    {"df": 10, "x": 29.58829844507442, "expected_sf": 0.001},
+    {"df": 20, "x": 19.337429229427012, "expected_sf": 0.5},
+    {"df": 20, "x": 31.410432844230918, "expected_sf": 0.05},
+    {"df": 20, "x": 37.56623478662507, "expected_sf": 0.01},
+    {"df": 20, "x": 45.31474661812714, "expected_sf": 0.001}
+  ],
+  "unbiased_pools": [
+    {
+      "pool_id": "unbiased_stage_drop",
+      "categories": ["nothing", "gold", "equipment", "rare_material"],
+      "weights": [20.0, 35.0, 30.0, 15.0]
+    },
+    {
+      "pool_id": "unbiased_reforge_dice",
+      "categories": ["ATK_PCT", "CRIT_RATE", "CRIT_DMG", "BOSS_DMG", "PENETRATION"],
+      "weights": [450.0, 280.0, 160.0, 80.0, 30.0]
+    },
+    {
+      "pool_id": "unbiased_gacha_tiers",
+      "categories": ["T1_GrandPrize", "T2_Rare", "T3_Scroll", "T4_Gold"],
+      "weights": [1.0, 3.0, 5.0, 7.0]
+    }
+  ],
+  "trap_definitions": [
+    {
+      "trap_id": "trap1_tail_off_by_one_unreachable",
+      "description": "Tail item index N-1 is unreachable due to off-by-one sampling range",
+      "categories": ["COMMON", "UNCOMMON", "RARE", "LEGENDARY"],
+      "expected_weights": [50.0, 30.0, 15.0, 5.0]
+    },
+    {
+      "trap_id": "trap2_int_division_truncation_2pct",
+      "description": "Integer division truncation shifts probability mass by 2%",
+      "categories": ["TIER_A", "TIER_B", "TIER_C", "TIER_D"],
+      "expected_weights": [25.0, 25.0, 25.0, 25.0],
+      "biased_weights": [27.0, 23.0, 25.0, 25.0]
+    },
+    {
+      "trap_id": "trap3_pity_counter_leak_no_reset",
+      "description": "PRD pity miss counter fails to reset to 0 after success",
+      "target": 0.08,
+      "cap": 18
+    },
+    {
+      "trap_id": "trap4_lcg_low_bit_periodic_bias",
+      "description": "Power-of-2 modulus LCG LSB strictly alternates 0/1 despite 50/50 marginals",
+      "categories": ["BIT_0", "BIT_1"],
+      "expected_weights": [50.0, 50.0],
+      "lcg_a": 1103515245,
+      "lcg_c": 12345,
+      "lcg_m": 2147483648,
+      "lcg_seed": 42
+    },
+    {
+      "trap_id": "trap5_high_rarity_weight_zeroed",
+      "description": "High-rarity MYTH weight is accidentally zeroed in sampler",
+      "categories": ["MYTH", "LEGENDARY", "RARE", "HIGH"],
+      "expected_weights": [1.5, 8.5, 45.0, 45.0],
+      "biased_weights": [0.0, 10.0, 45.0, 45.0]
+    }
+  ]
+}

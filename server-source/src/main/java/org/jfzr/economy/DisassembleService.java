@@ -182,7 +182,7 @@ public final class DisassembleService {
     }
   }
 
-  private static void cleanupExtendedAttributes(Connection connection, long owner, long instanceId)
+  static void cleanupExtendedAttributes(Connection connection, long owner, long instanceId)
       throws SQLException {
     if (TradeModels.tableExists(connection, "character_item_enchants")) {
       EconomyTransaction.change(
@@ -194,6 +194,7 @@ public final class DisassembleService {
         connection, "p12_item_star_engrave_pieces", "item_row_id", owner, instanceId);
     deleteOwnedIfPresent(connection, "p12_base_status_state", "instance_id", owner, instanceId);
     deleteOwnedIfPresent(connection, "p12_dice_reforge_state", "instance_id", owner, instanceId);
+    deleteOwnedIfPresent(connection, "pending_reidentify_options", "instance_id", owner, instanceId);
   }
 
   private static void deleteOwnedIfPresent(

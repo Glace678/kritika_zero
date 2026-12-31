@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -49,9 +50,13 @@ final class BaseStatusPersistence {
       Connection conn, int characterId, int tab, int slot) throws SQLException {
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
     boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
+    boolean hasBaseStatusId = hasItemInfoBaseStatusColumn(conn);
+    String selectCols = hasBaseStatusId ? "v.id, i.EquipInfo_BaseStatusId" : "v.id, NULL";
     StringBuilder sql =
         new StringBuilder(
-            "SELECT v.id, i.EquipInfo_BaseStatusId FROM character_inventory v "
+            "SELECT "
+                + selectCols
+                + " FROM character_inventory v "
                 + "JOIN ItemInfo i ON i.row_id = v.item_row_id AND i.Id = v.item_id "
                 + "WHERE v.character_id = ? ");
     if (hasTab) {
@@ -91,6 +96,18 @@ final class BaseStatusPersistence {
         return new OwnedEquipment(instanceId, baseStatusGroupId.trim());
       }
     }
+  }
+
+  private static boolean hasItemInfoBaseStatusColumn(Connection conn) throws SQLException {
+    try (Statement statement = conn.createStatement();
+        ResultSet rows = statement.executeQuery("PRAGMA table_info(ItemInfo)")) {
+      while (rows.next()) {
+        if ("EquipInfo_BaseStatusId".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   static String resolveStoneItemIdAtSlot(

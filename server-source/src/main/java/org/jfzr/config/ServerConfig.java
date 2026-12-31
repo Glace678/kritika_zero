@@ -4,14 +4,23 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改配置字段先核对旧配置加载与有效资源路径。
 package org.jfzr.config;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
+import java.util.Set;
 
 public record ServerConfig(
     String bindAddress,
@@ -39,6 +48,14 @@ public record ServerConfig(
     boolean keepAliveEnabled,
     String worldStatusPushHex,
     org.jfzr.balance.SoloBalance soloBalance) {
+  private static final Set<String> VALID_LOG_LEVELS =
+      Set.of("TRACE", "DEBUG", "INFO", "WARN", "ERROR", "OFF");
+  private static final ThreadLocal<Boolean> LOAD_ALLOW_NON_LOOPBACK = new ThreadLocal<>();
+  private static final long MAX_CONFIG_BYTES = 1_048_576L;
+  private static final String ALLOW_NON_LOOPBACK_PROP = "jfzr.allowNonLoopbackBind";
+  private static final Set<String> ALLOWED_LOG_LEVELS = VALID_LOG_LEVELS;
+  private static final int MAX_HEX_PAYLOAD_CHARS = 8192;
+
   public ServerConfig {
     validatePorts(worldStatusPort, gatewayPort, gamePort);
     requireRange("frame.dump.limit", frameDumpLimit, 0, 16_777_216);
@@ -48,7 +65,19 @@ public record ServerConfig(
     requireRange("worldstatus.reply.op", worldStatusReplyOp, 0, 0xFFFF);
     validateHostToken("bind.address", bindAddress);
     validateHostToken("gateway.advertise.host", advertiseHost);
+    logLevel = validateLogLevel(logLevel);
+    validateReplyIndices(loginBatchReplyIndices);
     validateHexPayload("worldstatus.push.hex", worldStatusPushHex);
+    if (frameMode == null) {
+      throw new IllegalArgumentException("frame.mode must not be null");
+    }
+    validateNonLoopbackPolicy(
+        bindAddress,
+        frameMode,
+        worldStatusPushHex,
+        autoAdvanceEnabled,
+        handshakeReplyEnabled,
+        worldStatusReplyEnabled);
   }
 
   // Both legacy and newer call sites must resolve one runtime tree.
@@ -61,17 +90,44 @@ public record ServerConfig(
     return resourceRoot();
   }
 
+  public static final String PROP_HTTP_MAX_REQ_TIME = "sun.net.httpserver.maxReqTime";
+  public static final String PROP_HTTP_MAX_RSP_TIME = "sun.net.httpserver.maxRspTime";
+  public static final String PROP_HTTP_MAX_CONNECTIONS = "jdk.httpserver.maxConnections";
+  public static final String DEFAULT_HTTP_MAX_REQ_TIME = "5";
+  public static final String DEFAULT_HTTP_MAX_RSP_TIME = "600";
+  public static final String DEFAULT_HTTP_MAX_CONNECTIONS = "128";
+  private static volatile boolean httpServerDefaultsApplied;
+
+  static {
+    ensureHttpServerDefaults();
+  }
+
+  public static void ensureHttpServerDefaults() {
+    setPropertyIfBlank(PROP_HTTP_MAX_REQ_TIME, DEFAULT_HTTP_MAX_REQ_TIME);
+    setPropertyIfBlank(PROP_HTTP_MAX_RSP_TIME, DEFAULT_HTTP_MAX_RSP_TIME);
+    setPropertyIfBlank(PROP_HTTP_MAX_CONNECTIONS, DEFAULT_HTTP_MAX_CONNECTIONS);
+    httpServerDefaultsApplied = true;
+  }
+
+  public static boolean isHttpServerDefaultsApplied() {
+    return httpServerDefaultsApplied;
+  }
+
+  private static void setPropertyIfBlank(String key, String defaultValue) {
+    String current = System.getProperty(key);
+    if (current == null || current.isBlank()) {
+      System.setProperty(key, defaultValue);
+    }
+  }
+
   public static ServerConfig load() {
+    ensureHttpServerDefaults();
     Properties properties = new Properties();
     String property = System.getProperty("jfzr.config");
 
     try {
       if (property != null && !property.isBlank()) {
-        try (InputStream input = Files.newInputStream(Path.of(property));
-            InputStreamReader inputStreamReader =
-                new InputStreamReader(input, StandardCharsets.UTF_8); ) {
-          properties.load(inputStreamReader);
-        }
+        loadExternalProperties(Path.of(property), properties);
       } else {
         try (InputStream currentInput =
             ServerConfig.class.getResourceAsStream("/config.properties")) {
@@ -90,42 +146,54 @@ public record ServerConfig(
           "\u52a0\u8f7d\u914d\u7f6e\u5931\u8d25: " + failure.getClass().getSimpleName(), failure);
     }
 
-    return new ServerConfig(
-        str(properties, "bind.address", "jfzr.bind.address", "127.0.0.1"),
-        integer(properties, "port.worldstatus", "jfzr.port.worldstatus", 39038),
-        integer(properties, "port.gateway", "jfzr.port.gateway", 39036),
-        integer(properties, "port.game", "jfzr.port.game", 39035),
-        str(properties, "db.path", "jfzr.db.path", "data/jfzr.db"),
-        str(properties, "resource.root", "jfzr.resource.root", "../Resource"),
-        ServerConfig.FrameMode.valueOf(
-            str(properties, "frame.mode", "jfzr.frame.mode", "dump").toUpperCase()),
-        integer(properties, "frame.dump.limit", "jfzr.frame.dump.limit", 4096),
-        str(properties, "world.name", "jfzr.world.name", "\u4e00\u533a"),
-        str(properties, "world.status.text", "jfzr.world.status.text", "COMFORTABLE"),
-        str(properties, "gateway.advertise.host", "jfzr.gateway.advertise.host", "127.0.0.1"),
-        str(properties, "log.level", "jfzr.log.level", "INFO"),
-        bool(properties, "worldstatus.reply.enabled", "jfzr.worldstatus.reply.enabled", false),
-        hexOrInt(properties, "worldstatus.reply.op", "jfzr.worldstatus.reply.op", 65389),
-        bool(properties, "handshake.reply.enabled", "jfzr.handshake.reply.enabled", false),
-        bool(properties, "loginbatch.replay.enabled", "jfzr.loginbatch.replay.enabled", false),
-        str(properties, "loginbatch.reply.indices", "jfzr.loginbatch.reply.indices", "13"),
-        bool(properties, "gateway.auto.advance", "jfzr.gateway.auto.advance", false),
-        integer(properties, "gateway.auto.advance.sec", "jfzr.gateway.auto.advance.sec", 6),
-        integer(properties, "game.rolelist.from", "jfzr.game.rolelist.from", 8),
-        integer(properties, "game.rolelist.to", "jfzr.game.rolelist.to", 30),
-        integer(properties, "keepalive.sec", "jfzr.keepalive.sec", 15),
-        bool(properties, "keepalive.enabled", "jfzr.keepalive.enabled", true),
-        str(properties, "worldstatus.push.hex", "jfzr.worldstatus.push.hex", ""),
-        org.jfzr.balance.SoloBalance.from(properties));
+    boolean allowNonLoopback =
+        bool(properties, "bind.allow.nonloopback", "jfzr.allowNonLoopbackBind", false);
+    LOAD_ALLOW_NON_LOOPBACK.set(allowNonLoopback);
+    try {
+      return new ServerConfig(
+          str(properties, "bind.address", "jfzr.bind.address", "127.0.0.1"),
+          integer(properties, "port.worldstatus", "jfzr.port.worldstatus", 39038),
+          integer(properties, "port.gateway", "jfzr.port.gateway", 39036),
+          integer(properties, "port.game", "jfzr.port.game", 39035),
+          str(properties, "db.path", "jfzr.db.path", "data/jfzr.db"),
+          str(properties, "resource.root", "jfzr.resource.root", "../Resource"),
+          ServerConfig.FrameMode.valueOf(
+              str(properties, "frame.mode", "jfzr.frame.mode", "framed")
+                  .toUpperCase(Locale.ROOT)),
+          integer(properties, "frame.dump.limit", "jfzr.frame.dump.limit", 4096),
+          str(properties, "world.name", "jfzr.world.name", "\u4e00\u533a"),
+          str(properties, "world.status.text", "jfzr.world.status.text", "COMFORTABLE"),
+          str(properties, "gateway.advertise.host", "jfzr.gateway.advertise.host", "127.0.0.1"),
+          str(properties, "log.level", "jfzr.log.level", "INFO"),
+          bool(properties, "worldstatus.reply.enabled", "jfzr.worldstatus.reply.enabled", false),
+          hexOrInt(properties, "worldstatus.reply.op", "jfzr.worldstatus.reply.op", 65389),
+          bool(properties, "handshake.reply.enabled", "jfzr.handshake.reply.enabled", false),
+          bool(properties, "loginbatch.replay.enabled", "jfzr.loginbatch.replay.enabled", false),
+          str(properties, "loginbatch.reply.indices", "jfzr.loginbatch.reply.indices", "13"),
+          bool(properties, "gateway.auto.advance", "jfzr.gateway.auto.advance", false),
+          integer(properties, "gateway.auto.advance.sec", "jfzr.gateway.auto.advance.sec", 6),
+          integer(properties, "game.rolelist.from", "jfzr.game.rolelist.from", 8),
+          integer(properties, "game.rolelist.to", "jfzr.game.rolelist.to", 30),
+          integer(properties, "keepalive.sec", "jfzr.keepalive.sec", 15),
+          bool(properties, "keepalive.enabled", "jfzr.keepalive.enabled", true),
+          str(properties, "worldstatus.push.hex", "jfzr.worldstatus.push.hex", ""),
+          org.jfzr.balance.SoloBalance.from(properties));
+    } finally {
+      LOAD_ALLOW_NON_LOOPBACK.remove();
+    }
   }
 
   public List<Integer> replyIndices() {
+    return parseReplyIndices(loginBatchReplyIndices);
+  }
+
+  private static List<Integer> parseReplyIndices(String rawIndices) {
     ArrayList<Integer> indices = new ArrayList<>();
-    if (loginBatchReplyIndices == null || loginBatchReplyIndices.isBlank()) {
+    if (rawIndices == null || rawIndices.isBlank()) {
       return indices;
     }
 
-    for (String entry : loginBatchReplyIndices.split(",")) {
+    for (String entry : rawIndices.split(",")) {
       if (entry.isBlank()) {
         continue;
       }
@@ -145,10 +213,51 @@ public record ServerConfig(
     return indices;
   }
 
+  private static void loadExternalProperties(Path configPath, Properties properties)
+      throws IOException {
+    BasicFileAttributes attrs =
+        Files.readAttributes(configPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+      throw new IllegalArgumentException("config_file_must_be_regular_file");
+    }
+    if (attrs.size() > MAX_CONFIG_BYTES) {
+      throw new IllegalArgumentException("config_file_too_large");
+    }
+    byte[] rawBytes;
+    try (InputStream input = Files.newInputStream(configPath, LinkOption.NOFOLLOW_LINKS)) {
+      rawBytes = readBoundedConfigBytes(input);
+    }
+    try (InputStreamReader reader =
+        new InputStreamReader(new ByteArrayInputStream(rawBytes), StandardCharsets.UTF_8)) {
+      properties.load(reader);
+    }
+  }
+
+  private static byte[] readBoundedConfigBytes(InputStream input) throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
+    byte[] buffer = new byte[4096];
+    long total = 0L;
+    while (true) {
+      int read = input.read(buffer);
+      if (read < 0) {
+        return out.toByteArray();
+      }
+      total += read;
+      if (total > MAX_CONFIG_BYTES) {
+        throw new IllegalArgumentException("config_file_too_large");
+      }
+      out.write(buffer, 0, read);
+    }
+  }
+
   public static int sectorClearRemain(String sectorKey) {
-    int fallback = Integer.getInteger("jfzr.sectorClearRemainDefault", 0);
+    int fallback =
+        parseNonNegativeInt(
+            System.getProperty("jfzr.sectorClearRemainDefault"),
+            0,
+            "jfzr.sectorClearRemainDefault");
     String overrides = System.getProperty("jfzr.sectorClearRemain", "");
-    if (sectorKey == null || sectorKey.isBlank() || overrides == null) {
+    if (sectorKey == null || sectorKey.isBlank() || overrides == null || overrides.isBlank()) {
       return fallback;
     }
 
@@ -158,14 +267,29 @@ public record ServerConfig(
           || !entry.substring(0, separator).trim().equalsIgnoreCase(sectorKey.trim())) {
         continue;
       }
-      // The first matching override wins, even if malformed.
-      try {
-        return Integer.parseInt(entry.substring(separator + 1).trim());
-      } catch (NumberFormatException malformed) {
-        return fallback;
-      }
+      return parseNonNegativeInt(
+          entry.substring(separator + 1), -1, "jfzr.sectorClearRemain");
     }
     return fallback;
+  }
+
+  private static int parseNonNegativeInt(String raw, int defaultValue, String keyName) {
+    if (raw == null || raw.isBlank()) {
+      if (defaultValue >= 0) {
+        return defaultValue;
+      }
+      throw new IllegalArgumentException(keyName + " must be a non-negative integer");
+    }
+    int parsed;
+    try {
+      parsed = Integer.parseInt(raw.trim());
+    } catch (NumberFormatException ex) {
+      throw new IllegalArgumentException(keyName + " must be a non-negative integer", ex);
+    }
+    if (parsed < 0) {
+      throw new IllegalArgumentException(keyName + " must be >= 0, got " + parsed);
+    }
+    return parsed;
   }
 
   private static String str(
@@ -292,9 +416,35 @@ public record ServerConfig(
     }
   }
 
+  private static String validateLogLevel(String value) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException("log.level must not be blank");
+    }
+    for (int i = 0; i < value.length(); i++) {
+      char ch = value.charAt(i);
+      if (Character.isWhitespace(ch) || Character.isISOControl(ch)) {
+        throw new IllegalArgumentException(
+            "log.level must not contain whitespace or control characters");
+      }
+    }
+    String normalized = value.toUpperCase(Locale.ROOT);
+    if (!ALLOWED_LOG_LEVELS.contains(normalized)) {
+      throw new IllegalArgumentException("Unsupported log.level: " + normalized);
+    }
+    return normalized;
+  }
+
+  private static void validateReplyIndices(String rawIndices) {
+    parseReplyIndices(rawIndices);
+  }
+
   private static void validateHexPayload(String name, String hex) {
     if (hex == null || hex.isEmpty()) {
       return;
+    }
+    if (hex.length() > MAX_HEX_PAYLOAD_CHARS) {
+      throw new IllegalArgumentException(
+          name + " exceeds max length " + MAX_HEX_PAYLOAD_CHARS);
     }
     if ((hex.length() % 2) != 0) {
       throw new IllegalArgumentException(name + " must have even length");
@@ -312,12 +462,79 @@ public record ServerConfig(
         || (ch >= 'A' && ch <= 'F');
   }
 
+  public static boolean isLoopbackHost(String host) {
+    if (host == null || host.isBlank()) {
+      return false;
+    }
+    String normalized = host.trim();
+    if (normalized.startsWith("[") && normalized.endsWith("]") && normalized.length() > 2) {
+      normalized = normalized.substring(1, normalized.length() - 1).trim();
+    }
+    if ("127.0.0.1".equals(normalized)
+        || "::1".equals(normalized)
+        || "localhost".equalsIgnoreCase(normalized)) {
+      return true;
+    }
+    if ("0.0.0.0".equals(normalized)
+        || "::".equals(normalized)
+        || "0:0:0:0:0:0:0:0".equals(normalized)
+        || "*".equals(normalized)) {
+      return false;
+    }
+    try {
+      InetAddress address = InetAddress.getByName(normalized);
+      return !address.isAnyLocalAddress() && address.isLoopbackAddress();
+    } catch (UnknownHostException ex) {
+      return false;
+    }
+  }
+
+  private static void validateNonLoopbackPolicy(
+      String bindAddress,
+      FrameMode frameMode,
+      String worldStatusPushHex,
+      boolean autoAdvanceEnabled,
+      boolean handshakeReplyEnabled,
+      boolean worldStatusReplyEnabled) {
+    if (isLoopbackHost(bindAddress)) {
+      return;
+    }
+    if (!isNonLoopbackBindAllowed()) {
+      throw new IllegalArgumentException(
+          "Non-loopback bind.address ("
+              + bindAddress
+              + ") requires -Djfzr.allowNonLoopbackBind=true or bind.allow.nonloopback=true");
+    }
+    if (frameMode != FrameMode.FRAMED) {
+      throw new IllegalArgumentException(
+          "Non-loopback bind requires frame.mode=FRAMED, got " + frameMode);
+    }
+    if ((worldStatusPushHex != null && !worldStatusPushHex.isEmpty())
+        || autoAdvanceEnabled
+        || handshakeReplyEnabled
+        || worldStatusReplyEnabled) {
+      throw new IllegalArgumentException(
+          "Non-loopback bind requires debug switches disabled (worldstatus.push.hex empty, "
+              + "gateway.auto.advance=false, handshake.reply.enabled=false, "
+              + "worldstatus.reply.enabled=false)");
+    }
+  }
+
+  private static boolean isNonLoopbackBindAllowed() {
+    Boolean fromLoad = LOAD_ALLOW_NON_LOOPBACK.get();
+    if (fromLoad != null) {
+      return fromLoad;
+    }
+    String raw = System.getProperty("jfzr.allowNonLoopbackBind");
+    return raw != null && "true".equalsIgnoreCase(raw.trim());
+  }
+
   /** Check the configured resource root and temporarily reserve each local port before boot. */
   public void checkLocalEnvironment() throws java.io.IOException {
     if (!java.nio.file.Files.isRegularFile(
         java.nio.file.Path.of(resourceRoot(), "Common", "Database", "DBList.xml"))) {
       throw new IllegalArgumentException(
-          "Resource root does not contain Common/Database/DBList.xml: " + resourceRoot());
+          "Configured resourceRoot (<redacted>) does not contain Common/Database/DBList.xml");
     }
     for (int port : servicePorts()) {
       try (java.net.ServerSocket socket = new java.net.ServerSocket()) {

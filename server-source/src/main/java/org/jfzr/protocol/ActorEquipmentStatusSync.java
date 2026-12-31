@@ -14,6 +14,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.game.PlayerStatusCalculator;
 import org.jfzr.game.WornOptionAudit;
 import org.jfzr.session.Session;
+import org.jfzr.session.StageRoom;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -24,6 +25,9 @@ public final class ActorEquipmentStatusSync {
   private ActorEquipmentStatusSync() {}
 
   public static void afterPacket(GameContext gameContext, Session clientSession, Packet packet) {
+    requireArg(gameContext, "gameContext");
+    requireArg(clientSession, "clientSession");
+    requireArg(packet, "packet");
     if (packet.opcode() == 7641) {
       clientSession.actorStatusPublishedRevision(null);
       clientSession.actorStatusValues(Map.of());
@@ -42,6 +46,8 @@ public final class ActorEquipmentStatusSync {
   }
 
   private static void publish(GameContext gameContext, Session clientSession, boolean enabled) {
+    requireArg(gameContext, "gameContext");
+    requireArg(clientSession, "clientSession");
     if (clientSession.characterId() <= 0
         || clientSession.playerSerial() == 0
         || clientSession.equipmentSnapshot() == null) {
@@ -63,70 +69,121 @@ public final class ActorEquipmentStatusSync {
     if (!enabled && result.revision().equals(clientSession.actorStatusPublishedRevision())) {
       return;
     }
-    TreeMap sortedLookup = new TreeMap<>(result.values());
-
-    for (String text : clientSession.actorStatusValues().keySet()) {
-      sortedLookup.putIfAbsent(text, 0.0);
-    }
+    TreeMap<String, Double> sortedLookup =
+        buildValidatedSortedLookup(result.values(), clientSession.actorStatusValues());
 
     auditWornOptionsBeforePublish(gameContext, clientSession, result);
 
-    Map lookup = clientSession.actorStatusValues();
+    Map<String, Double> previous = clientSession.actorStatusValues();
     clientSession.actorStatusValues(Map.copyOf(sortedLookup));
+    sendStatusBundle(gameContext, clientSession, sortedLookup, previous);
 
+    clientSession.actorStatusPublishedRevision(result.revision());
+    updateCombatPlayerHp(clientSession, sortedLookup);
+    log.info(
+        "[ActorStatus] character={} serial={} AttackPower={} AttackSpeed={} revision={}",
+        currentCharacter.id(),
+        clientSession.playerSerial(),
+        sortedLookup.get("AttackPower"),
+        sortedLookup.get("AttackSpeed"),
+        result.revision());
+  }
+
+  private static void sendStatusBundle(
+      GameContext gameContext,
+      Session clientSession,
+      Map<String, Double> sortedLookup,
+      Map<String, Double> previous) {
     try {
       gameContext.sendRaw(
           clientSession,
-          new Packet(8730, StatusBundleCodec.build(clientSession.playerSerial(), sortedLookup)));
+          new Packet(
+              StatusBundleCodec.OPCODE,
+              StatusBundleCodec.build(clientSession.playerSerial(), sortedLookup)));
     } catch (RuntimeException runtimeException) {
-      clientSession.actorStatusValues(lookup);
+      clientSession.actorStatusValues(previous);
       throw runtimeException;
     }
-
-    clientSession.actorStatusPublishedRevision(result.revision());
-    Double maxHp = (Double) sortedLookup.get("MaxHp");
-    if (maxHp != null && Double.isFinite(maxHp) && maxHp > 0.0) {
-      boolean refillMaxHp =
-          clientSession.combatPlayerHp() < 0.0
-              || (clientSession.villageEntry() && clientSession.combatPlayerHp() <= 0.0);
-      clientSession.combatPlayerHp(
-          refillMaxHp ? maxHp : Math.min(clientSession.combatPlayerHp(), maxHp));
-    }
-
-    log.info(
-        "[ActorStatus] character={} serial={} AttackPower={} AttackSpeed={} revision={}",
-        new Object[] {
-          currentCharacter.id(),
-          clientSession.playerSerial(),
-          sortedLookup.get("AttackPower"),
-          sortedLookup.get("AttackSpeed"),
-          result.revision()
-        });
   }
 
   public static Packet rewriteCapturedStatus(Session clientSession, Packet packet) {
-    if (packet.opcode() == 8730 && !clientSession.actorStatusValues().isEmpty()) {
-      StatusBundleCodec.Bundle bundle = StatusBundleCodec.parse(packet.body());
-      if (bundle.serial() != clientSession.playerSerial()) {
-        return packet;
-      } else {
-        LinkedHashMap orderedLookup = new LinkedHashMap();
-        clientSession.stageRoom().combat().panel(clientSession)
-            .forEach(
-                (rewriteCapturedStatusKey, doubleValue) ->
-                    orderedLookup.put(
-                        StatusBundleCodec.statusKey(rewriteCapturedStatusKey), doubleValue));
-        LinkedHashMap currentOrderedLookup = new LinkedHashMap<>(bundle.values());
-        currentOrderedLookup.replaceAll(
-            (value, inputValue) -> (Double) orderedLookup.getOrDefault(value, inputValue));
-        return new Packet(
-            packet.opcode(),
-            StatusBundleCodec.encode(
-                new StatusBundleCodec.Bundle(bundle.serial(), currentOrderedLookup)));
-      }
-    } else {
+    requireArg(clientSession, "clientSession");
+    requireArg(packet, "packet");
+    if (packet.opcode() != StatusBundleCodec.OPCODE
+        || clientSession.actorStatusValues().isEmpty()) {
       return packet;
     }
+    StatusBundleCodec.Bundle bundle = StatusBundleCodec.parse(packet.body());
+    if (bundle.serial() != clientSession.playerSerial()) {
+      return packet;
+    }
+    StageRoom stageRoom = clientSession.stageRoom();
+    if (stageRoom == null || stageRoom.combat() == null) {
+      return packet;
+    }
+    Map<String, Double> panel = stageRoom.combat().panel(clientSession);
+    if (panel == null) {
+      return packet;
+    }
+    Map<Integer, Double> orderedLookup = new LinkedHashMap<>();
+    for (Map.Entry<String, Double> entry : panel.entrySet()) {
+      String key = entry.getKey();
+      Double value = entry.getValue();
+      if (value == null || !Double.isFinite(value)) {
+        throw new IllegalArgumentException("Non-finite status value: " + key);
+      }
+      orderedLookup.put(StatusBundleCodec.statusKey(key), value);
+    }
+    Map<Integer, Double> currentOrderedLookup = new LinkedHashMap<>(bundle.values());
+    currentOrderedLookup.replaceAll(
+        (key, existingValue) -> orderedLookup.getOrDefault(key, existingValue));
+    return new Packet(
+        packet.opcode(),
+        StatusBundleCodec.encode(
+            new StatusBundleCodec.Bundle(bundle.serial(), currentOrderedLookup)));
+  }
+
+  private static void requireArg(Object value, String name) {
+    if (value == null) {
+      throw new IllegalArgumentException("Missing " + name);
+    }
+  }
+
+  private static TreeMap<String, Double> buildValidatedSortedLookup(
+      Map<String, Double> calculatedValues, Map<String, Double> existingValues) {
+    validateFiniteStatusValues(calculatedValues);
+    TreeMap<String, Double> sortedLookup = new TreeMap<>(calculatedValues);
+    for (String text : existingValues.keySet()) {
+      sortedLookup.putIfAbsent(text, 0.0);
+    }
+    validateFiniteStatusValues(sortedLookup);
+    return sortedLookup;
+  }
+
+  private static void validateFiniteStatusValues(Map<String, Double> values) {
+    if (values == null) {
+      throw new IllegalArgumentException("Missing status values");
+    }
+    for (Map.Entry<String, Double> entry : values.entrySet()) {
+      String key = entry.getKey();
+      Double value = entry.getValue();
+      if (key == null || value == null || !Double.isFinite(value)) {
+        throw new IllegalArgumentException("Non-finite status value: " + key);
+      }
+    }
+  }
+
+  private static void updateCombatPlayerHp(
+      Session clientSession, Map<String, Double> sortedLookup) {
+    Double maxHp = sortedLookup.get("MaxHp");
+    if (maxHp == null || !Double.isFinite(maxHp) || maxHp <= 0.0) {
+      return;
+    }
+    boolean refillMaxHp =
+        clientSession.combatPlayerHp() < 0.0
+            || (clientSession.villageEntry() && clientSession.combatPlayerHp() <= 0.0);
+    clientSession.combatPlayerHp(
+        refillMaxHp ? maxHp : Math.min(clientSession.combatPlayerHp(), maxHp));
   }
 
   public static boolean wornOptionAuditEnabled() {

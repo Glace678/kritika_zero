@@ -6,6 +6,7 @@
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -63,6 +64,8 @@ public final class EnchantRouterWireRegression {
       try (GameContext ctx = ctor.newInstance(ServerConfig.load(), db)) {
         runWireScenarios(db, ctx);
       }
+      testVanillaModeRealEnchant(dir);
+      testCustomResourceRootXmlEnchant(dir);
       System.out.println("ALL 0x9F50 ENCHANT ROUTER WIRE REGRESSION CHECKS PASSED");
     } finally {
       EnchantService.clearDefaultDatabase();
@@ -80,15 +83,20 @@ public final class EnchantRouterWireRegression {
     m.setAccessible(true);
     @SuppressWarnings("unchecked")
     var routes = (org.jfzr.gateway.UnifiedOpcodeDispatcher<GameHandler>) m.invoke(null);
+    var vanillaTarget = routes.resolve(OP_ENCHANT, false, false);
     var soloTarget = routes.resolve(OP_ENCHANT, true, false);
     var endgameTarget = routes.resolve(OP_ENCHANT, true, true);
+    check(
+        vanillaTarget != null && "economy.order".equals(vanillaTarget.name()),
+        "0x9F50 in VANILLA (solo=false) must route to economy.order, got: "
+            + (vanillaTarget == null ? "null" : vanillaTarget.name()));
     check(
         soloTarget != null && "economy.order".equals(soloTarget.name()),
         "0x9F50 in SOLO must route to economy.order, got: " + (soloTarget == null ? "null" : soloTarget.name()));
     check(
         endgameTarget != null && "economy.order".equals(endgameTarget.name()),
         "0x9F50 in ENDGAME must route to economy.order, got: " + (endgameTarget == null ? "null" : endgameTarget.name()));
-    System.out.println("PASS [1/6]: 0x9F50 routes to economy.order instead of P12 binary stub");
+    System.out.println("PASS [1/10]: 0x9F50 routes to economy.order across VANILLA/SOLO/ENDGAME");
   }
 
   private static void runWireScenarios(Database db, GameContext ctx) throws Exception {
@@ -99,7 +107,9 @@ public final class EnchantRouterWireRegression {
       Session sessionB = createSession(ctx, channelB, "ench_bob", 11L, 102);
 
       testBagEnchantAndOverwrite(db, ctx, sessionA, channelA);
+      testNonZeroEnchantSlotRejected(db, ctx, sessionA, channelA);
       testWornEnchantAndExhaustedReplay(db, ctx, sessionA, channelA);
+      testWornAvatarEnchant(db, ctx, sessionA, channelA);
       testExpiredAndIncompatibleRejections(db, ctx, sessionA, channelA);
       testCrossCharacterIsolation(db, ctx, sessionB, channelB);
       testMalformedFramesRejected(db, ctx, sessionA, channelA);
@@ -141,7 +151,31 @@ public final class EnchantRouterWireRegression {
         "character_item_enchants must overwrite slot 0 with Enchant_Crit_High");
     check(hasEncodedBagEnchant(replaceReplies, 0, 0, "Enchant_Crit_High"),
         "0xED8C target frame must carry overwritten Enchant_Crit_High");
-    System.out.println("PASS [2/6]: bag first enchant + overwrite replace + 0xED8C/0x48DF");
+    System.out.println("PASS [2/10]: bag first enchant + overwrite replace + 0xED8C/0x48DF");
+  }
+
+  private static void testNonZeroEnchantSlotRejected(
+      Database db, GameContext ctx, Session session, EmbeddedChannel channel) throws Exception {
+    long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101");
+    long rowsBefore =
+        queryLong(db, "SELECT COUNT(*) FROM character_item_enchants WHERE inventory_id=5001");
+    check(rowsBefore == 1, "bag sword 5001 must have exactly 1 enchant row before slot=1 test");
+    for (int badSlot = 1; badSlot <= 3; badSlot++) {
+      List<Packet> replies =
+          dispatchAndDrain(
+              ctx, session, channel, nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 0, badSlot)));
+      check(findEnchantResult(replies) == 1, "enchantSlot=" + badSlot + " must return 0x48DF Result=1");
+      check(
+          countOpcode(replies, OP_SET_ITEM) == 0 && countOpcode(replies, OP_SET_EQUIPMENT_SLOTS) == 0,
+          "rejected enchantSlot=" + badSlot + " must not push 0xED8C or 0x4BE3");
+    }
+    check(
+        queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101") == scrollBefore,
+        "rejected non-zero enchantSlot must not consume scroll");
+    check(
+        queryLong(db, "SELECT COUNT(*) FROM character_item_enchants WHERE inventory_id=5001") == 1,
+        "character_item_enchants must remain single-slot (1 row) on weapon 5001");
+    System.out.println("PASS [3/10]: non-zero enchantSlot (1..3) rejected with 0x48DF Result=1 and zero mutation");
   }
 
   private static void testWornEnchantAndExhaustedReplay(
@@ -168,7 +202,29 @@ public final class EnchantRouterWireRegression {
         "rejected replay must not push 0xED8C or 0x4BE3");
     check(queryLong(db, "SELECT COUNT(*) FROM character_item_enchants") == beforeEnchants,
         "rejected replay must not mutate character_item_enchants");
-    System.out.println("PASS [3/6]: worn enchant (0x4BE3 + empty scroll 0xED8C) & exhausted replay rejection");
+    System.out.println("PASS [4/10]: worn enchant (0x4BE3 + empty scroll 0xED8C) & exhausted replay rejection");
+  }
+
+  private static void testWornAvatarEnchant(
+      Database db, GameContext ctx, Session session, EmbeddedChannel channel) throws Exception {
+    long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104");
+    // Worn AVATAR_WEAPON at (tab=1, slot=0, id=5004) with ENCHANT_AVATAR scroll at (tab=1, slot=3, id=5104)
+    Packet avatarReq = nativePacket(OP_ENCHANT, buildEnchantPayload(1, 0, true, 1, 3, 0));
+    List<Packet> replies = dispatchAndDrain(ctx, session, channel, avatarReq);
+    check(findEnchantResult(replies) == 0, "worn avatar enchant must return 0x48DF Result=0");
+    check(countOpcode(replies, OP_SET_ITEM) == 1, "worn avatar enchant must emit 1 0xED8C for scroll");
+    check(countOpcode(replies, OP_SET_EQUIPMENT_SLOTS) == 1, "worn avatar enchant must emit 1 0x4BE3");
+    check(
+        queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104") == scrollBefore - 1,
+        "avatar enchant scroll stack must decrement by 1");
+    check(
+        "Enchant_Avatar_Wing".equals(queryString(db,
+            "SELECT enchant_id FROM character_item_enchants WHERE character_id=101 AND inventory_id=5004 AND slot_index=0")),
+        "character_item_enchants must persist worn avatar enchant");
+    check(
+        hasEncodedWornEnchant(replies, "Enchant_Avatar_Wing"),
+        "0x4BE3 frame must carry Enchant_Avatar_Wing on worn avatar");
+    System.out.println("PASS [5/10]: worn AVATAR enchant with ENCHANT_AVATAR scroll & 0x4BE3 sync");
   }
 
   private static void testExpiredAndIncompatibleRejections(
@@ -195,11 +251,11 @@ public final class EnchantRouterWireRegression {
 
     // Incompatible avatar scroll (tab=1, slot=3, id=5104) on MAIN_WEAPON
     List<Packet> incompatReplies = dispatchAndDrain(
-        ctx, session, channel, nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 3, 1)));
+        ctx, session, channel, nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 3, 0)));
     check(findEnchantResult(incompatReplies) == 1, "incompatible avatar scroll must return 0x48DF Result=1");
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5104") == avatarScrollBefore,
         "incompatible scroll must not be consumed");
-    System.out.println("PASS [4/6]: expired scroll, expired target, and incompatible part rejections");
+    System.out.println("PASS [6/10]: expired scroll, expired target, and incompatible part rejections");
   }
 
   private static void testCrossCharacterIsolation(
@@ -213,7 +269,7 @@ public final class EnchantRouterWireRegression {
         "Alice's scroll must remain untouched");
     check(queryLong(db, "SELECT COUNT(*) FROM character_item_enchants WHERE character_id=102") == 0,
         "Bob must have zero enchant rows");
-    System.out.println("PASS [5/6]: cross-character isolation enforced");
+    System.out.println("PASS [7/10]: cross-character isolation enforced");
   }
 
   private static void testMalformedFramesRejected(
@@ -221,14 +277,14 @@ public final class EnchantRouterWireRegression {
     long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101");
 
     // 1. Trailing redundant byte (15B payload + 3B trailer -> exceeds 14B max)
-    byte[] valid14 = buildEnchantPayload(0, 0, false, 1, 0, 1);
+    byte[] valid14 = buildEnchantPayload(0, 0, false, 1, 0, 0);
     byte[] redundant15 = new byte[valid14.length + 1];
     System.arraycopy(valid14, 0, redundant15, 0, valid14.length);
     List<Packet> redundantReplies = dispatchAndDrain(ctx, session, channel, nativePacket(OP_ENCHANT, redundant15));
     check(findEnchantResult(redundantReplies) == 1, "redundant trailing byte must return 0x48DF Result=1");
 
     // 2. Corrupted CRC-16 checksum
-    Packet good = nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 0, 1));
+    Packet good = nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 0, 0));
     byte[] badBody = good.body();
     badBody[badBody.length - 1] ^= 0xFF;
     List<Packet> badCrcReplies = dispatchAndDrain(ctx, session, channel, new Packet(OP_ENCHANT, badBody));
@@ -242,7 +298,101 @@ public final class EnchantRouterWireRegression {
 
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101") == scrollBefore,
         "malformed frames must not consume scroll");
-    System.out.println("PASS [6/6]: malformed frames (redundant tail, bad CRC, invalid flag) rejected");
+    System.out.println("PASS [8/10]: malformed frames (redundant tail, bad CRC, invalid flag) rejected");
+  }
+
+  private static void testVanillaModeRealEnchant(Path dir) throws Exception {
+    Path vanillaDbPath = dir.resolve("vanilla.db");
+    try (Database db = new Database(vanillaDbPath.toString(), SoloBalance.VANILLA)) {
+      check(!db.solo().enabled(), "vanilla DB must have solo=false");
+      db.applySchema();
+      EquipmentMigration.apply(db);
+      EquipmentActionMigration.apply(db);
+      seedDatabase(db);
+      EnchantService.installDefaultDatabase(db);
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      var channel = new EmbeddedChannel();
+      try (GameContext ctx = ctor.newInstance(ServerConfig.load(), db)) {
+        Session session = createSession(ctx, channel, "ench_alice", 10L, 101);
+        Packet req = nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 0, 0));
+        List<Packet> replies = dispatchAndDrain(ctx, session, channel, req);
+        check(findEnchantResult(replies) == 0, "vanilla mode 0x9F50 must return 0x48DF Result=0");
+        check(countOpcode(replies, OP_SET_ITEM) == 2, "vanilla mode enchant must emit 2 0xED8C frames");
+        check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101") == 2,
+            "vanilla mode enchant must decrement scroll stack 3 -> 2");
+        check("Enchant_Attack_Rare".equals(queryString(db,
+            "SELECT enchant_id FROM character_item_enchants WHERE character_id=101 AND inventory_id=5001 AND slot_index=0")),
+            "vanilla mode enchant must persist row in character_item_enchants");
+      } finally {
+        channel.finishAndReleaseAll();
+        EnchantService.clearDefaultDatabase();
+      }
+    }
+    System.out.println("PASS [9/10]: vanilla mode (solo=false) 0x9F50 consumes scroll and persists enchant");
+  }
+
+  private static void testCustomResourceRootXmlEnchant(Path dir) throws Exception {
+    Path xmlRoot = dir.resolve("custom-xml-res");
+    Path itemDir = xmlRoot.resolve("Common/Database/Item");
+    Files.createDirectories(itemDir);
+    Files.writeString(
+        xmlRoot.resolve("Common/Database/EnchantInfoList.xml"),
+        "<allm><EnchantInfoList><item type=\"resource\" value=\"/Database/Item/EnchantInfo.xml\"/></EnchantInfoList></allm>",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        itemDir.resolve("EnchantInfo.xml"),
+        "<allm><EnchantInfo><item type=\"Apple::Sdb::EnchantInfo\"><Id value=\"XmlCustom_Attack\"/>"
+            + "<Statuses><item type=\"Apple::IncreaseStatus\"><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/><Value value=\"77\"/></item></Statuses>"
+            + "<AvailableEquipPartInfos><item type=\"array\"><item type=\"wstring\" value=\"MAIN_WEAPON\"/></item></AvailableEquipPartInfos>"
+            + "</item></EnchantInfo></allm>",
+        StandardCharsets.UTF_8);
+
+    Path xmlDbPath = dir.resolve("custom-xml.db");
+    String prevRoot = System.getProperty("jfzr.resourceRoot");
+    System.setProperty("jfzr.resourceRoot", xmlRoot.toAbsolutePath().toString());
+    try (Database db = new Database(xmlDbPath.toString(), SoloBalance.VANILLA)) {
+      db.applySchema();
+      EquipmentMigration.apply(db);
+      EquipmentActionMigration.apply(db);
+      seedDatabase(db);
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,Grade,"
+                + "EquipInfo_MaxDurability,EquipInfo_EquipPart,ItemLevel,UsableInfo_UseEffect,"
+                + "UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+                + "(6,'Orb_XmlCustom','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT','EnchantId','XmlCustom_Attack')");
+        st.execute(
+            "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
+                + "(5105,101,4,4,9105,0,'Orb_XmlCustom',6,'RARE',0.0,2,0,1,0,'')");
+      }
+      EnchantService.installDefaultDatabase(db);
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      var channel = new EmbeddedChannel();
+      try (GameContext ctx = ctor.newInstance(ServerConfig.load(), db)) {
+        Session session = createSession(ctx, channel, "ench_alice", 10L, 101);
+        Packet req = nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 4, 0));
+        List<Packet> replies = dispatchAndDrain(ctx, session, channel, req);
+        check(findEnchantResult(replies) == 0, "custom resourceRoot XML enchant must return 0x48DF Result=0");
+        check("XmlCustom_Attack".equals(queryString(db,
+            "SELECT enchant_id FROM character_item_enchants WHERE character_id=101 AND inventory_id=5001 AND slot_index=0")),
+            "custom resourceRoot XML enchant must persist XmlCustom_Attack");
+        check(queryLong(db, "SELECT CAST(stat_value AS INTEGER) FROM character_item_enchants WHERE inventory_id=5001 AND slot_index=0") == 77,
+            "custom resourceRoot XML enchant must persist stat_value=77");
+      } finally {
+        channel.finishAndReleaseAll();
+        EnchantService.clearDefaultDatabase();
+      }
+    } finally {
+      if (prevRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevRoot);
+      }
+    }
+    System.out.println("PASS [10/10]: custom resourceRoot propagates to EnchantService XML catalog");
   }
 
   private static Session createSession(
@@ -374,14 +524,15 @@ public final class EnchantRouterWireRegression {
       st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
       st.execute("DELETE FROM inventory_tab_map");
       st.execute(
-          "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE')");
+          "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('AVATAR_TAB',6,'ROLE')");
       st.execute("DROP TABLE IF EXISTS ItemInfo");
       st.execute(
           "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
               + "MaxStackCount INT, Grade TEXT, EquipInfo_MaxDurability REAL, "
               + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, UsableInfo_UseEffect TEXT, "
               + "src_file TEXT DEFAULT '', EquipInfo_Status_key TEXT, "
-              + "EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT DEFAULT '')");
+              + "EquipInfo_Status_value TEXT, EquipInfo_BaseStatusId TEXT DEFAULT '', "
+              + "UsableInfo_Params_key TEXT DEFAULT '', UsableInfo_Params_value TEXT DEFAULT '')");
       st.execute(
           "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, item_def_id TEXT, "
               + "name_key TEXT DEFAULT '', name_cn TEXT DEFAULT '', icon_path TEXT DEFAULT '', "
@@ -437,7 +588,8 @@ public final class EnchantRouterWireRegression {
               + "(1,'Sword_Enchant_Test','EQUIPMENT_TAB',1,'RARE',100.0,'MAIN_WEAPON','40',''),"
               + "(2,'Enchant_Attack_Rare','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT'),"
               + "(3,'Enchant_Crit_High','CONSUME_TAB',10,'HIGH',0.0,'','40','ENCHANT'),"
-              + "(4,'Enchant_Avatar_Wing','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT_AVATAR')");
+              + "(4,'Enchant_Avatar_Wing','CONSUME_TAB',10,'RARE',0.0,'','40','ENCHANT_AVATAR'),"
+              + "(5,'Avatar_Weapon_Test','AVATAR_TAB',1,'RARE',100.0,'AVATAR_WEAPON','40','')");
       st.execute(
           "CREATE TABLE IF NOT EXISTS EnchantInfo(row_id INTEGER PRIMARY KEY, Id TEXT, "
               + "AvailableEquipPartInfos TEXT, StatKey TEXT, IncreaseType TEXT, "
@@ -448,14 +600,19 @@ public final class EnchantRouterWireRegression {
               + "(2,'Enchant_Crit_High','MAIN_WEAPON','Critical','ADD','30','0'),"
               + "(3,'Enchant_Avatar_Wing','AVATAR_WEAPON','AttackPower','ADD','20','0')");
       st.execute(
-          "INSERT INTO item_detail(equip_id,item_def_id,item_level,grade,equip_part,attack_power) "
-              + "VALUES(1,'Sword_Enchant_Test',40,'RARE','MAIN_WEAPON',120.0)");
+          "INSERT INTO item_detail(equip_id,item_def_id,item_level,grade,equip_part,attack_power) VALUES"
+              + "(1,'Sword_Enchant_Test',40,'RARE','MAIN_WEAPON',120.0),"
+              + "(5,'Avatar_Weapon_Test',40,'RARE','AVATAR_WEAPON',0.0)");
+      st.execute(
+          "INSERT OR IGNORE INTO equipment_slot_map(slot,equip_tab,tab_index,slot_index,inventory_tab,enabled,required_unlock) VALUES"
+              + "('AVATAR_WEAPON','AVATAR',1,0,'AVATAR_TAB',1,NULL)");
       st.execute(
           "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
               + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) VALUES"
               + "(5001,101,0,0,9001,0,'Sword_Enchant_Test',1,'RARE',100.0,1,0,0,5,''),"
               + "(5002,101,0,-1,9002,1,'Sword_Enchant_Test',1,'RARE',100.0,1,1,0,7,''),"
               + "(5003,101,1,1,9003,0,'Sword_Enchant_Test',1,'RARE',100.0,1,0,0,0,'2020-01-01 00:00:00'),"
+              + "(5004,101,0,-1,9004,1,'Avatar_Weapon_Test',5,'RARE',100.0,1,1,6,0,''),"
               + "(5101,101,0,0,9101,0,'Enchant_Attack_Rare',2,'RARE',0.0,3,0,1,0,''),"
               + "(5102,101,1,1,9102,0,'Enchant_Crit_High',3,'HIGH',0.0,2,0,1,0,''),"
               + "(5103,101,2,2,9103,0,'Enchant_Attack_Rare',2,'RARE',0.0,2,0,1,0,'2020-01-01 00:00:00'),"
@@ -463,7 +620,8 @@ public final class EnchantRouterWireRegression {
               + "(6001,102,0,0,9201,0,'Sword_Enchant_Test',1,'RARE',100.0,1,0,0,0,'')");
       st.execute(
           "INSERT INTO character_equipment(character_id,slot,equip_id,instance_id) VALUES"
-              + "(101,'MAIN_WEAPON',1,5002)");
+              + "(101,'MAIN_WEAPON',1,5002),"
+              + "(101,'AVATAR_WEAPON',5,5004)");
     }
   }
 

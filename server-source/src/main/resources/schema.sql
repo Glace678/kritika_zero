@@ -71,6 +71,17 @@ CREATE TABLE IF NOT EXISTS character_skill (
     PRIMARY KEY (character_id,skill_id)
 );
 
+CREATE TABLE IF NOT EXISTS p12_character_skill_tab_snapshot (
+    character_id INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,
+    skill_tab_index INTEGER NOT NULL CHECK(skill_tab_index IN (0, 1)),
+    skill_id TEXT NOT NULL,
+    level INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    slot_order INTEGER,
+    updated_at TEXT,
+    PRIMARY KEY (character_id, skill_tab_index, skill_id)
+);
+
 -- 观测到的上行/下行帧，用于回放与差分（可选功能，默认不写入）
 CREATE TABLE IF NOT EXISTS observed_frame (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,

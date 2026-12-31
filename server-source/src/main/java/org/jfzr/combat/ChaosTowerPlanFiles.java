@@ -100,25 +100,88 @@ public final class ChaosTowerPlanFiles {
   }
 
   static int loadSelectedDifficulty(Database db, int characterId) {
-    if (db == null || characterId <= 0) {
+    return loadProgressionLevel(db, characterId, "chaos_tower_difficulty");
+  }
+
+  static int loadMaxUnlockedDifficulty(Database db, int characterId) {
+    return loadProgressionLevel(db, characterId, "chaos_tower_max_difficulty");
+  }
+
+  private static int loadProgressionLevel(Database db, int characterId, String stateKey) {
+    if (db == null || characterId <= 0 || stateKey == null || stateKey.isBlank()) {
       return 0;
     }
     String sql =
         "SELECT level_value FROM p12_progression_state "
-            + "WHERE character_id = ? AND state_key = 'chaos_tower_difficulty' LIMIT 1";
+            + "WHERE character_id = ? AND state_key = ? LIMIT 1";
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
+      ps.setString(2, stateKey);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
     } catch (SQLException failure) {
       log.warn(
-          "[chaos-tower] Could not read persisted chaos_tower_difficulty for character {}: {}",
+          "[chaos-tower] Could not read persisted {} for character {}: {}",
+          stateKey,
           characterId,
           failure.getMessage());
       return 0;
     }
+  }
+
+  public static int loadMaxUnlockedDifficulty(
+      Database db, int characterId, int minDifficulty, int maxDifficulty) {
+    if (db == null || characterId <= 0 || minDifficulty > maxDifficulty) {
+      return 0;
+    }
+    String sql =
+        "SELECT level_value FROM p12_progression_state "
+            + "WHERE character_id = ? AND state_key = 'chaos_tower_max_difficulty' LIMIT 1";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        int raw = rs.next() ? rs.getInt(1) : minDifficulty;
+        return Math.clamp(raw <= 0 ? minDifficulty : raw, minDifficulty, maxDifficulty);
+      }
+    } catch (SQLException failure) {
+      String message = failure.getMessage();
+      if (message != null && message.contains("no such table")) {
+        return minDifficulty;
+      }
+      log.warn(
+          "[chaos-tower] Could not read chaos_tower_max_difficulty for character {}: {}",
+          characterId,
+          message);
+      return 0;
+    }
+  }
+
+  public static int resolveAuthorizedDifficulty(
+      Database db, Plan plan, int characterId, int requested) {
+    if (plan == null || plan.floors().isEmpty()) {
+      throw new IllegalArgumentException("empty chaos tower plan");
+    }
+    if (characterId <= 0) {
+      return plan.floors().containsKey(requested) ? requested : -1;
+    }
+    int minDifficulty = Collections.min(plan.floors().keySet());
+    int maxDifficulty = Collections.max(plan.floors().keySet());
+    int maxUnlocked = loadMaxUnlockedDifficulty(db, characterId, minDifficulty, maxDifficulty);
+    int persisted = loadSelectedDifficulty(db, characterId);
+    int resolved = requested;
+    if ((requested <= 0 || requested == 1)
+        && persisted > 0
+        && persisted <= maxUnlocked
+        && plan.floors().containsKey(persisted)) {
+      resolved = persisted;
+    }
+    if (!plan.floors().containsKey(resolved) || resolved > maxUnlocked) {
+      return -1;
+    }
+    return resolved;
   }
 
   static Packet buildSyncPacket(

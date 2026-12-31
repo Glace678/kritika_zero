@@ -11,6 +11,8 @@ import java.util.Map.Entry;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.ToIntFunction;
+import java.util.random.RandomGenerator;
 import org.jfzr.data.dao.ConsumableUseDao.SelectionIssue;
 
 final class PackageRewards {
@@ -35,6 +37,14 @@ final class PackageRewards {
   static PackagePlan packageItems(
       QuestRulesDao.Value inputValue, String charClass, int charLevel, int openCount,
       Map<String, Integer> picks, boolean viaPackageRoute, Map<String, Integer> pending) {
+    return packageItems(
+        inputValue, charClass, charLevel, openCount, picks, viaPackageRoute, pending, null);
+  }
+
+  static PackagePlan packageItems(
+      QuestRulesDao.Value inputValue, String charClass, int charLevel, int openCount,
+      Map<String, Integer> picks, boolean viaPackageRoute, Map<String, Integer> pending,
+      ToIntFunction<String> keyInventoryCounter) {
     String pkgType = inputValue.value("ItemPackageType").trim().toUpperCase(java.util.Locale.ROOT);
     String openType = inputValue.value("ItemPackageOpenType").trim().toUpperCase(java.util.Locale.ROOT);
     if (!Set.of("", "NORMAL", "SELECTION", "FIREWORK", "FEVER").contains(pkgType)
@@ -47,12 +57,41 @@ final class PackageRewards {
     if (branch.isEmpty()) {
       return PackagePlan.unsupported("No eligible package branch for level " + charLevel);
     }
-    QuestRulesDao.Value chosen = branch.getFirst();
+    QuestRulesDao.Value chosen = chooseBranchByKeys(branch, openCount, keyInventoryCounter);
     if (!chosen.child("RemainLockExpirationRange").empty()) {
       return PackagePlan.unsupported("Package has unverified lock-expiration modifier");
     }
     return evaluatePackageBranch(
         chosen, charClass, openCount, picks, viaPackageRoute, isSelection, pending);
+  }
+
+  private static QuestRulesDao.Value chooseBranchByKeys(
+      List<QuestRulesDao.Value> branches, int openCount, ToIntFunction<String> keyInventoryCounter) {
+    if (branches.size() <= 1 || keyInventoryCounter == null) {
+      return branches.getFirst();
+    }
+    for (QuestRulesDao.Value candidate : branches) {
+      if (hasRequiredKeys(candidate, openCount, keyInventoryCounter)) {
+        return candidate;
+      }
+    }
+    return branches.getFirst();
+  }
+
+  private static boolean hasRequiredKeys(
+      QuestRulesDao.Value candidate, int openCount, ToIntFunction<String> keyInventoryCounter) {
+    for (Entry<String, Integer> req : readRequiredKeys(candidate).entrySet()) {
+      int need;
+      try {
+        need = Math.multiplyExact(req.getValue(), openCount);
+      } catch (ArithmeticException overflow) {
+        return false;
+      }
+      if (keyInventoryCounter.applyAsInt(req.getKey()) < need) {
+        return false;
+      }
+    }
+    return true;
   }
 
   static List<QuestRulesDao.Value> selectEligibleBranch(
@@ -231,13 +270,28 @@ final class PackageRewards {
       List<Map<String, Integer>> currentEntries,
       List<Double> localEntries,
       double amount) {
+    rewardRandomPackageDraws(
+        index, inputLookup, currentEntries, localEntries, amount, ThreadLocalRandom.current());
+  }
+
+  static void rewardRandomPackageDraws(
+      int index,
+      Map<String, Integer> inputLookup,
+      List<Map<String, Integer>> currentEntries,
+      List<Double> localEntries,
+      double amount,
+      RandomGenerator random) {
     for (int currentIndex = 0; currentIndex < index; currentIndex++) {
-      double nextDouble = ThreadLocalRandom.current().nextDouble(amount);
+      double nextDouble = random.nextDouble(amount);
       double currentAmount = 0.0;
       int number = -1;
+      int lastPositive = -1;
 
       for (int localIndex = 0; localIndex < localEntries.size(); localIndex++) {
         double weight = localEntries.get(localIndex);
+        if (weight > 0.0) {
+          lastPositive = localIndex;
+        }
         currentAmount += weight;
         if (weight > 0.0 && nextDouble < currentAmount) {
           number = localIndex;
@@ -245,7 +299,7 @@ final class PackageRewards {
         }
       }
       if (number < 0) {
-        number = localEntries.size() - 1;
+        number = lastPositive >= 0 ? lastPositive : localEntries.size() - 1;
       }
       for (Entry<String, Integer> entry : currentEntries.get(number).entrySet()) {
         inputLookup.merge(entry.getKey(), entry.getValue(), Math::addExact);

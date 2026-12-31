@@ -92,7 +92,7 @@ public final class PvpScoreBoardQueries {
     String sql = "SELECT h.mvp_id, h.winner_id, h.loser_id, h.winner_rating_before, "
         + "h.winner_rating_after, h.loser_rating_before, h.loser_rating_after, r.is_ranked "
         + "FROM pvp_match_history h JOIN pvp_room r ON r.room_serial=h.room_serial "
-        + "WHERE h.room_serial=? ORDER BY h.match_id DESC LIMIT 1";
+        + "WHERE h.room_serial=? AND r.state='SETTLED' ORDER BY h.match_id DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
@@ -187,9 +187,11 @@ public final class PvpScoreBoardQueries {
     if (!PvpMatchService.hasTable(conn, "pvp_player_rating")) {
       return new int[] {0, 0};
     }
+    int seasonId = PvpMatchService.activeSeasonId(conn);
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT streak, wins FROM pvp_player_rating WHERE character_id=?")) {
-      ps.setInt(1, characterId);
+        "SELECT streak, wins FROM pvp_player_rating WHERE season_id=? AND character_id=?")) {
+      ps.setInt(1, seasonId);
+      ps.setInt(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? new int[] {Math.max(0, rs.getInt(1)), Math.max(0, rs.getInt(2))}
             : new int[] {0, 0};

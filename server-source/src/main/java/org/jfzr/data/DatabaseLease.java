@@ -43,8 +43,9 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
     }
   }
 
-  private static final String READ_ONLY_TXN_ERROR =
-      "Read-only snapshot does not allow write transactions";
+  private static final java.util.Set<String> READ_ONLY_BLOCKED_CONN_METHODS =
+      java.util.Set.of(
+          "setSavepoint", "releaseSavepoint", "commit", "rollback", "prepareCall", "unwrap");
 
   private static boolean readOnly(String sql) {
     if (sql == null) {
@@ -57,27 +58,34 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
         && stripLeading.indexOf(';') < 0;
   }
 
-  private static boolean isWriteTransactionSql(String sql) {
-    if (sql == null) {
-      return false;
-    }
-    String trimmed = sql.stripLeading();
-    return startsWithKeyword(trimmed, "BEGIN") || startsWithKeyword(trimmed, "SAVEPOINT");
-  }
-
-  private static boolean startsWithKeyword(String text, String keyword) {
-    int len = keyword.length();
-    if (text.length() < len || !text.regionMatches(true, 0, keyword, 0, len)) {
-      return false;
-    }
-    return text.length() == len
-        || Character.isWhitespace(text.charAt(len))
-        || text.charAt(len) == ';';
+  private SQLException rejectReadOnlySql(String message) {
+    reusable = false;
+    return new SQLException(message);
   }
 
   private SQLException rejectReadOnlyWriteTxn() {
-    reusable = false;
-    return new SQLException(READ_ONLY_TXN_ERROR);
+    return rejectReadOnlySql(ReadOnlySqlGuard.READ_ONLY_TXN_ERROR);
+  }
+
+  private void enforceReadOnlySnapshotSql(String sql) throws SQLException {
+    String violation = ReadOnlySqlGuard.violationReason(sql);
+    if (violation != null) {
+      throw rejectReadOnlySql(violation);
+    }
+  }
+
+  private void enforceReadOnlySnapshotMethod(String currentName, Object[] args)
+      throws SQLException {
+    boolean falseArg = args != null && args.length == 1 && Boolean.FALSE.equals(args[0]);
+    if (currentName.equals("setAutoCommit") && falseArg) {
+      throw rejectReadOnlyWriteTxn();
+    }
+    if (currentName.equals("setReadOnly") && falseArg) {
+      throw rejectReadOnlySql("Read-only snapshot does not allow disabling read-only mode");
+    }
+    if (READ_ONLY_BLOCKED_CONN_METHODS.contains(currentName)) {
+      throw rejectReadOnlySql("Read-only snapshot does not allow Connection." + currentName);
+    }
   }
 
   private void live() throws SQLException {
@@ -100,8 +108,8 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       reusable = false;
       throw new SQLException("SQL statement cannot be null");
     }
-    if (owner.isReadOnlySnapshot() && isWriteTransactionSql(sql)) {
-      throw rejectReadOnlyWriteTxn();
+    if (owner.isReadOnlySnapshot()) {
+      enforceReadOnlySnapshotSql(sql);
     }
     if (!readOnly(sql)) {
       reusable = false;
@@ -124,12 +132,8 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       return null;
     }
     live();
-    if (owner.isReadOnlySnapshot()
-        && currentName.equals("setAutoCommit")
-        && args != null
-        && args.length == 1
-        && Boolean.FALSE.equals(args[0])) {
-      throw rejectReadOnlyWriteTxn();
+    if (owner.isReadOnlySnapshot()) {
+      enforceReadOnlySnapshotMethod(currentName, args);
     }
     if (currentName.equals("prepareStatement") || currentName.equals("createStatement")) {
       boolean prep = currentName.equals("prepareStatement");
@@ -336,8 +340,8 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
         return;
       }
       clean = false;
-      if (owner.isReadOnlySnapshot() && isWriteTransactionSql(sql)) {
-        throw rejectReadOnlyWriteTxn();
+      if (owner.isReadOnlySnapshot()) {
+        enforceReadOnlySnapshotSql(sql);
       }
       if (!readOnly(sql)) {
         reusable = false;

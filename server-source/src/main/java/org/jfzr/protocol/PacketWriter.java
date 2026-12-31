@@ -79,6 +79,9 @@ public final class PacketWriter {
   }
 
   public PacketWriter fixedBytes(byte[] payload, int byteCount) {
+    if (byteCount < 0) {
+      throw new IllegalArgumentException("fixedBytes byteCount must be >= 0: " + byteCount);
+    }
     for (int byteOffset = 0; byteOffset < byteCount; byteOffset++) {
       this.out.write(
           payload != null && byteOffset < payload.length ? payload[byteOffset] & 255 : 0);
@@ -88,15 +91,25 @@ public final class PacketWriter {
   }
 
   public PacketWriter lenPrefixedUtf8(String text) {
+    if (text != null && text.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("lenPrefixedUtf8 text must not contain NUL");
+    }
     byte[] payload =
         text == null
             ? new byte[0]
             : text.getBytes(StandardCharsets.UTF_8);
+    if (payload.length > 0xFFFF) {
+      throw new IllegalArgumentException(
+          "lenPrefixedUtf8 payload exceeds 65535 bytes: " + payload.length);
+    }
     this.u16(payload.length);
     return this.bytes(payload);
   }
 
   public PacketWriter fixedUtf16(String text, int codeUnits) {
+    if (codeUnits < 0 || codeUnits > Integer.MAX_VALUE / 2) {
+      throw new IllegalArgumentException("fixedUtf16 codeUnits out of bounds: " + codeUnits);
+    }
     Charset charset = StandardCharsets.UTF_16LE;
     byte[] payload = text == null ? new byte[0] : text.getBytes(charset);
     return this.fixedBytes(payload, codeUnits * 2);

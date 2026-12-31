@@ -15,6 +15,7 @@ import java.util.Arrays;
  */
 public final class RevisedSimplex {
     private static final double TOLERANCE = 1e-12;
+    private static final double RELATIVE_TOLERANCE = 1e-9;
     private static final int ITERATION_LIMIT = 20_000;
 
     public enum Status {
@@ -24,6 +25,18 @@ public final class RevisedSimplex {
     public record Solution(Status status, double[] primal, double[] dual, double objective,
                            double primalResidual, double dualResidual, double complementarity,
                            double dualityGap, int phaseOnePivots, int phaseTwoPivots) {
+        public Solution {
+            if (status == null || primal == null || dual == null) {
+                throw new IllegalArgumentException("LP solution status and vectors must not be null");
+            }
+            // 非最优终态强制保证所有诊断标量与向量有限；OPTIMAL 由 certify 严格校验有限性，
+            // 同时保留外部测试构造合成非有限 OPTIMAL 样本以验证 EconomyPlan 验收门禁。
+            if (status != Status.OPTIMAL) {
+                requireFiniteSolutionFields(primal, dual, objective, primalResidual, dualResidual,
+                    complementarity, dualityGap);
+            }
+        }
+
         public double kkt() {
             return Math.max(Math.max(primalResidual, dualResidual), Math.max(complementarity, dualityGap));
         }
@@ -51,7 +64,8 @@ public final class RevisedSimplex {
         if (phaseOne.status() != Status.OPTIMAL) {
             throw new ArithmeticException("Phase I auxiliary objective unexpectedly unbounded");
         }
-        if (artificialMass(form, phaseOne.state()) > TOLERANCE) {
+        double feasibilityTolerance = scaledTolerance(maxAbs(form.rhs()));
+        if (artificialMass(form, phaseOne.state()) > feasibilityTolerance) {
             return terminal(Status.INFEASIBLE, phaseOne.pivots(), 0);
         }
         int cleanupPivots = clearArtificialBasis(form, phaseOneCost);
@@ -65,6 +79,9 @@ public final class RevisedSimplex {
     }
 
     private static StandardForm standardForm(double[][] matrix, double[] rhs, double[] objective) {
+        if (matrix == null || rhs == null || objective == null) {
+            throw new IllegalArgumentException("LP input must not be null");
+        }
         if (matrix.length == 0 || matrix.length != rhs.length || objective.length == 0) {
             throw new IllegalArgumentException("Wrong linear program dimensions");
         }
@@ -85,7 +102,7 @@ public final class RevisedSimplex {
         int[] basis = new int[rows];
         int nextArtificialColumn = ordinaryColumns;
         for (int row = 0; row < rows; row++) {
-            if (matrix[row].length != originalColumns) {
+            if (matrix[row] == null || matrix[row].length != originalColumns) {
                 throw new IllegalArgumentException("Wrong matrix row width");
             }
             requireFinite(matrix[row]);
@@ -132,8 +149,16 @@ public final class RevisedSimplex {
         }
         DenseLu factor = new DenseLu(matrix);
         double[] values = factor.solve(form.rhs());
+        double valuesScale = maxAbs(form.rhs());
+        for (double value : values) {
+            if (!Double.isFinite(value)) {
+                throw new ArithmeticException("Basis lost numerical primal feasibility");
+            }
+            valuesScale = Math.max(valuesScale, Math.abs(value));
+        }
+        double primalTolerance = scaledTolerance(valuesScale);
         for (int row = 0; row < values.length; row++) {
-            if (!Double.isFinite(values[row]) || values[row] < -64 * TOLERANCE) {
+            if (values[row] < -64 * primalTolerance) {
                 throw new ArithmeticException("Basis lost numerical primal feasibility");
             }
             values[row] = Math.max(0.0, values[row]);
@@ -161,11 +186,13 @@ public final class RevisedSimplex {
             if (basic[column]) {
                 continue;
             }
-            double reducedCost = cost[column] - dot(dual, column(form.matrix(), column));
+            double[] columnValues = column(form.matrix(), column);
+            double reducedCost = cost[column] - dot(dual, columnValues);
             if (!Double.isFinite(reducedCost)) {
                 throw new ArithmeticException("Non-finite reduced cost");
             }
-            if (reducedCost > TOLERANCE) {
+            double reducedCostScale = Math.max(Math.abs(cost[column]), absDot(dual, columnValues));
+            if (reducedCost > scaledTolerance(reducedCostScale)) {
                 return column;
             }
         }
@@ -175,19 +202,30 @@ public final class RevisedSimplex {
     private static int leaving(int[] basis, double[] values, double[] direction) {
         int selected = -1;
         double smallestRatio = Double.POSITIVE_INFINITY;
-        for (int row = 0; row < basis.length; row++) {
-            if (!Double.isFinite(direction[row])) {
+        double directionScale = 0.0;
+        for (double component : direction) {
+            if (!Double.isFinite(component)) {
                 throw new ArithmeticException("Non-finite pivot direction");
             }
-            if (direction[row] <= TOLERANCE) {
+            directionScale = Math.max(directionScale, Math.abs(component));
+        }
+        double directionTolerance = scaledTolerance(directionScale);
+        for (int row = 0; row < basis.length; row++) {
+            if (direction[row] <= directionTolerance) {
                 continue;
             }
             double ratio = values[row] / direction[row];
             if (!Double.isFinite(ratio)) {
                 throw new ArithmeticException("Non-finite ratio test");
             }
-            boolean tied = Math.abs(ratio - smallestRatio) <= TOLERANCE;
-            if (selected < 0 || ratio < smallestRatio - TOLERANCE || (tied && basis[row] < basis[selected])) {
+            if (selected < 0) {
+                smallestRatio = ratio;
+                selected = row;
+                continue;
+            }
+            double ratioTolerance = scaledTolerance(Math.max(ratio, smallestRatio));
+            boolean tied = Math.abs(ratio - smallestRatio) <= ratioTolerance;
+            if (ratio < smallestRatio - ratioTolerance || (tied && basis[row] < basis[selected])) {
                 smallestRatio = ratio;
                 selected = row;
             }
@@ -252,7 +290,7 @@ public final class RevisedSimplex {
             if (!Double.isFinite(direction[row])) {
                 throw new ArithmeticException("Non-finite redundant row replacement direction");
             }
-            if (Math.abs(direction[row]) > TOLERANCE) {
+            if (Math.abs(direction[row]) > scaledTolerance(maxAbs(direction))) {
                 return column;
             }
         }
@@ -311,9 +349,45 @@ public final class RevisedSimplex {
         }
     }
 
+    private static void requireFiniteSolutionFields(double[] primal, double[] dual, double value,
+                                                    double primalResidual, double dualResidual,
+                                                    double complementarity, double dualityGap) {
+        if (!Double.isFinite(value) || !Double.isFinite(primalResidual) || !Double.isFinite(dualResidual)
+            || !Double.isFinite(complementarity) || !Double.isFinite(dualityGap)) {
+            throw new IllegalArgumentException("LP solution scalars must be finite");
+        }
+        requireFinite(primal);
+        requireFinite(dual);
+    }
+
     private static Solution terminal(Status status, int phaseOnePivots, int phaseTwoPivots) {
-        return new Solution(status, new double[0], new double[0], Double.NaN, Double.NaN, Double.NaN,
-            Double.NaN, Double.NaN, phaseOnePivots, phaseTwoPivots);
+        return new Solution(status, new double[0], new double[0], 0.0, 0.0, 0.0,
+            0.0, 0.0, phaseOnePivots, phaseTwoPivots);
+    }
+
+    private static double scaledTolerance(double scale) {
+        if (!Double.isFinite(scale) || scale <= 0.0) {
+            return TOLERANCE;
+        }
+        return Math.min(TOLERANCE, Math.max(Double.MIN_NORMAL, scale * RELATIVE_TOLERANCE));
+    }
+
+    private static double maxAbs(double[] values) {
+        double max = 0.0;
+        for (double value : values) {
+            if (Double.isFinite(value)) {
+                max = Math.max(max, Math.abs(value));
+            }
+        }
+        return max;
+    }
+
+    private static double absDot(double[] lhs, double[] rhs) {
+        double sum = 0.0;
+        for (int index = 0; index < lhs.length; index++) {
+            sum += Math.abs(lhs[index] * rhs[index]);
+        }
+        return sum;
     }
 
     private static double[] column(double[][] matrix, int column) {

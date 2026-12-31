@@ -26,6 +26,10 @@ public final class WardrobeCommitRegression {
       attendanceWrites(Path.of(args[0]), Path.of(args[2]), args[1].endsWith("update"));
       return;
     }
+    if ("dye-expired".equals(args[1])) {
+      expiredDyeRegression(Path.of(args[0]));
+      return;
+    }
     boolean swap = "swap".equals(args[1]);
     var folder = java.nio.file.Files.createDirectory(Path.of(args[0]));
     try (var db = new Database(folder.resolve("ordinary-gear.db").toString())) {
@@ -294,6 +298,19 @@ public final class WardrobeCommitRegression {
     require(AvatarDyes.palette(db, 5841).equals(Map.of(1, colors.get(0), 2, colors.get(1)))
         && scalar(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 82,
         "retry/replay must set both channels and charge exactly 18");
+    boolean hasExpireTime;
+    try (var connection = db.open()) {
+      hasExpireTime = StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
+    }
+    if (hasExpireTime) {
+      sql(db, "UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE id=5841");
+      var expiredAction = new Packet(0xB566, dyeBody(colors.get(2), colors.get(1)));
+      require(submit(context, session, channel, expiredAction).equals(List.of(1)),
+          "expired worn item must return 0xE237 Result=1");
+      require(AvatarDyes.palette(db, 5841).equals(Map.of(1, colors.get(0), 2, colors.get(1)))
+          && scalar(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 82,
+          "expired worn item dye must not mutate p3_dye or deduct dye points");
+    }
     System.out.println("PASS original owned dye entry rollback and one charge 100->82");
   }
 
@@ -352,6 +369,89 @@ public final class WardrobeCommitRegression {
         statement.execute(sql);
       }
     }
+  }
+
+  private static void expiredDyeRegression(Path output) throws Exception {
+    java.nio.file.Files.createDirectory(output);
+    var rules = seedMinimalCatalog(output.resolve("res"));
+    try (var db = new Database(output.resolve("dye-expired.db").toString())) {
+      seedExpiredDyeDb(db, rules, true);
+      var expired = new AvatarDyes.Change(1, 1, Map.of(1, 1));
+      var permNull = new AvatarDyes.Change(1, 2, Map.of(1, 1));
+      assertDyeRejected(db, List.of(expired));
+      assertDyeRejected(db, List.of(permNull, expired));
+      var wallet = AvatarDyes.dye(db, 1L, List.of(
+          permNull, new AvatarDyes.Change(1, 3, Map.of(1, 1)), new AvatarDyes.Change(1, 4, Map.of(1, 1))));
+      require(wallet.oldPoints() == 100 && wallet.newPoints() == 55
+          && scalar(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 55
+          && scalar(db, "SELECT COUNT(*) FROM p3_dye") == 3 && AvatarDyes.palette(db, 6001).isEmpty(),
+          "unexpired and permanent avatars must dye cleanly without touching expired item");
+    }
+    try (var legacyDb = new Database(output.resolve("dye-legacy.db").toString())) {
+      seedExpiredDyeDb(legacyDb, rules, false);
+      var wallet = AvatarDyes.dye(legacyDb, 1L, List.of(new AvatarDyes.Change(1, 2, Map.of(1, 1))));
+      require(wallet.oldPoints() == 100 && wallet.newPoints() == 85
+          && scalar(legacyDb, "SELECT COUNT(*) FROM p3_dye WHERE instance=6002") == 1,
+          "legacy schema without expire_time must still allow dyeing");
+    }
+    System.out.println("PASS expired worn avatar dye rejection, atomic rollback and legacy schema");
+  }
+
+  private static void assertDyeRejected(Database db, List<AvatarDyes.Change> changes) throws Exception {
+    boolean rejected = false;
+    try {
+      AvatarDyes.dye(db, 1L, changes);
+    } catch (IllegalArgumentException expected) {
+      rejected = true;
+    }
+    require(rejected && scalar(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 100
+        && scalar(db, "SELECT COUNT(*) FROM p3_dye") == 0,
+        "expired worn avatar dye must fail atomically without charging or writing p3_dye");
+  }
+
+  private static AppearanceCatalog seedMinimalCatalog(Path root) throws Exception {
+    var itemDir = root.resolve("Common/Database/Item");
+    java.nio.file.Files.createDirectories(itemDir);
+    java.nio.file.Files.writeString(itemDir.resolve("AvatarDyeColorInfo.xml"),
+        "<Root><AvatarDyeColorInfo><ColorInfoList>"
+            + "<item><key value=\"0\"/><value value=\"(1,1,1,1)\"/></item>"
+            + "<item><key value=\"1\"/><value value=\"(1,0,0,1)\"/></item>"
+            + "</ColorInfoList></AvatarDyeColorInfo></Root>");
+    java.nio.file.Files.writeString(root.resolve("Common/Database/GuildInfo.xml"),
+        "<Root><GuildInfo><MaxLevel value=\"1\"/><XpTable><item value=\"0\"/></XpTable>"
+            + "<ConnectionGainGuildXp value=\"0\"/><SpentFatigueGainGuildXp value=\"0\"/>"
+            + "<SpGainPerLevelUp value=\"0\"/><Skills><item><Id value=\"Solo\"/></item></Skills></GuildInfo></Root>");
+    return AppearanceCatalog.load(root);
+  }
+
+  private static void seedExpiredDyeDb(Database db, AppearanceCatalog rules, boolean withExpire) throws Exception {
+    String expireCol = withExpire ? ",expire_time TEXT" : "";
+    sql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER)",
+        "CREATE TABLE game_guild(id INTEGER PRIMARY KEY,novice INTEGER,level INTEGER)",
+        "CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER)",
+        "CREATE TABLE character_fatigue(character_id INTEGER,business_day TEXT,base_spent INTEGER,membership_spent INTEGER)",
+        "CREATE TABLE account_dye_point(account_id INTEGER PRIMARY KEY,points INTEGER)",
+        "CREATE TABLE AvatarDyePaletteInfo(IsNormal TEXT,PaletteColorTable TEXT,RequiredDyePoint INTEGER)",
+        "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Grade TEXT,Dyeable TEXT,EquipInfo_EquipPart TEXT)",
+        "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY,character_id INTEGER,item_row_id INTEGER,item_id TEXT,equipped INTEGER" + expireCol + ")",
+        "CREATE TABLE p3_worn(character_id INTEGER,tab INTEGER,slot INTEGER,instance INTEGER,PRIMARY KEY(character_id,tab,slot))",
+        "CREATE TABLE p3_dye(instance INTEGER,channel INTEGER,color INTEGER,PRIMARY KEY(instance,channel))",
+        "INSERT INTO game_character VALUES(1,1)", "INSERT INTO account_dye_point VALUES(1,100)",
+        "INSERT INTO AvatarDyePaletteInfo VALUES('true','1',15)",
+        "INSERT INTO ItemInfo VALUES(6000,'TimedAvatar','NORMAL','true','HEAD')");
+    if (withExpire) {
+      sql(db, "INSERT INTO character_inventory VALUES(6001,1,6000,'TimedAvatar',1,'2000-01-01 00:00:00'),"
+              + "(6002,1,6000,'TimedAvatar',1,NULL),(6003,1,6000,'TimedAvatar',1,''),"
+              + "(6004,1,6000,'TimedAvatar',1,'2099-12-31 23:59:59')",
+          "INSERT INTO p3_worn VALUES(1,1,1,6001),(1,1,2,6002),(1,1,3,6003),(1,1,4,6004)");
+    } else {
+      sql(db, "INSERT INTO character_inventory VALUES(6002,1,6000,'TimedAvatar',1)",
+          "INSERT INTO p3_worn VALUES(1,1,2,6002)");
+    }
+    try (var connection = db.open()) {
+      SoloGuildProgress.schema(connection);
+    }
+    SoloGuildProgress.configure(db, rules);
   }
 
   private static void require(boolean passed, String reason) {

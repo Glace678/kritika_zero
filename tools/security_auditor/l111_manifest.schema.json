@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kritika-zero.local/schemas/l111_manifest.schema.json",
+  "title": "L111 Read-Only Cross-Source Asset Integrity Manifest Report",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "mode",
+    "dblist_path",
+    "dblist_sha256",
+    "summary",
+    "entries",
+    "alerts"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "l111.v1"
+    },
+    "mode": {
+      "type": "string",
+      "enum": [
+        "minimal_repo",
+        "external_resource",
+        "stock_archive"
+      ]
+    },
+    "dblist_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "dblist_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "total_registrations",
+        "unique_paths",
+        "in_repo",
+        "in_external_resource",
+        "expected_external_snapshot",
+        "missing_required_asset",
+        "unexpected_drift",
+        "critical_alerts",
+        "info_notices",
+        "status"
+      ],
+      "properties": {
+        "total_registrations": { "type": "integer", "minimum": 0 },
+        "unique_paths": { "type": "integer", "minimum": 0 },
+        "in_repo": { "type": "integer", "minimum": 0 },
+        "in_external_resource": { "type": "integer", "minimum": 0 },
+        "expected_external_snapshot": { "type": "integer", "minimum": 0 },
+        "missing_required_asset": { "type": "integer", "minimum": 0 },
+        "unexpected_drift": { "type": "integer", "minimum": 0 },
+        "critical_alerts": { "type": "integer", "minimum": 0 },
+        "info_notices": { "type": "integer", "minimum": 0 },
+        "status": {
+          "type": "string",
+          "enum": ["PASS", "FAIL"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "stock_catalog_coverage": {
+      "type": ["object", "null"],
+      "required": [
+        "source_module",
+        "target_count",
+        "registered_count",
+        "missing_from_dblist",
+        "targets"
+      ],
+      "properties": {
+        "source_module": { "type": "string" },
+        "target_count": { "type": "integer", "minimum": 0 },
+        "registered_count": { "type": "integer", "minimum": 0 },
+        "missing_from_dblist": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "targets": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["tag", "registered_path", "source_file", "classification"],
+            "properties": {
+              "tag": { "type": "string" },
+              "registered_path": { "type": "string" },
+              "source_file": { "type": "string" },
+              "classification": {
+                "type": "string",
+                "enum": [
+                  "IN_REPO",
+                  "IN_EXTERNAL_RESOURCE",
+                  "EXPECTED_EXTERNAL_SNAPSHOT",
+                  "MISSING_REQUIRED_ASSET"
+                ]
+              },
+              "sha256": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "sqlite_import_audit": {
+      "type": ["object", "null"],
+      "required": [
+        "sqlite_path",
+        "read_only_uri",
+        "imported_rows",
+        "verified_matches",
+        "hash_mismatches",
+        "unregistered_tables",
+        "missing_imported_tables"
+      ],
+      "properties": {
+        "sqlite_path": { "type": "string" },
+        "read_only_uri": { "type": "string" },
+        "imported_rows": { "type": "integer", "minimum": 0 },
+        "verified_matches": { "type": "integer", "minimum": 0 },
+        "hash_mismatches": { "type": "integer", "minimum": 0 },
+        "unregistered_tables": { "type": "integer", "minimum": 0 },
+        "missing_imported_tables": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "tag",
+          "registered_path",
+          "source_file",
+          "classification",
+          "severity",
+          "sha256"
+        ],
+        "properties": {
+          "tag": { "type": "string" },
+          "registered_path": { "type": "string" },
+          "source_file": { "type": "string" },
+          "classification": {
+            "type": "string",
+            "enum": [
+              "IN_REPO",
+              "IN_EXTERNAL_RESOURCE",
+              "EXPECTED_EXTERNAL_SNAPSHOT",
+              "MISSING_REQUIRED_ASSET"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["OK", "INFO", "CRITICAL"]
+          },
+          "sha256": { "type": ["string", "null"] },
+          "match_mode": {
+            "type": ["string", "null"],
+            "enum": ["exact", "case_only", null]
+          }
+        }
+      }
+    },
+    "alerts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "source_file",
+          "expected_sha256",
+          "actual_sha256",
+          "imported_sha256",
+          "drift_type",
+          "severity",
+          "reason",
+          "message"
+        ],
+        "properties": {
+          "source_file": { "type": "string", "minLength": 1 },
+          "expected_sha256": { "type": ["string", "null"] },
+          "actual_sha256": { "type": ["string", "null"] },
+          "imported_sha256": { "type": ["string", "null"] },
+          "drift_type": {
+            "type": "string",
+            "enum": [
+              "UNEXPECTED_IMPORT_DRIFT",
+              "MISSING_REQUIRED_ASSET",
+              "STOCK_CATALOG_COVERAGE_GAP"
+            ]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["INFO", "WARNING", "CRITICAL"]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "HASH_MISMATCH",
+              "UNREGISTERED_IMPORT_TABLE",
+              "MISSING_IMPORTED_TABLE",
+              "MISSING_IMPORT_STATE_TABLE",
+              "MISSING_REQUIRED_ASSET",
+              "REPO_EXTERNAL_MISMATCH",
+              "MISSING_STOCK_TARGET"
+            ]
+          },
+          "message": { "type": "string", "minLength": 1 }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

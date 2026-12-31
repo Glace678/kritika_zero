@@ -18,6 +18,7 @@ import java.util.Optional;
 public final class SdbScalarOverrides {
   public static final String TIER_A = "A";
   public static final String TIER_B = "B";
+  private static final long SMALL_XML_NEG_INT_MIN = -1_000_000L;
 
   public static final FieldOverride OVERRIDE_SKILL_EXTRA0 =
       new FieldOverride(
@@ -251,7 +252,11 @@ public final class SdbScalarOverrides {
 
   private static float parseFloatOrBits(String raw, boolean keepSmallXmlInt) {
     String trimmed = raw.trim();
-    if (trimmed.indexOf('.') >= 0 || trimmed.endsWith("f") || trimmed.endsWith("F")) {
+    if (trimmed.indexOf('.') >= 0
+        || trimmed.indexOf('e') >= 0
+        || trimmed.indexOf('E') >= 0
+        || trimmed.endsWith("f")
+        || trimmed.endsWith("F")) {
       String numeric = trimmed.replaceAll("[fF]$", "");
       return requireFiniteF32(Float.parseFloat(numeric), raw);
     }
@@ -264,8 +269,10 @@ public final class SdbScalarOverrides {
       return 0.0f;
     }
     int exponent = (bits >>> 23) & 0xFF;
-    if (keepSmallXmlInt && exponent == 0) {
-      return (float) bits;
+    boolean positiveSmallXmlInt = parsed > 0L && parsed <= Integer.MAX_VALUE && exponent == 0;
+    boolean negativeSmallXmlInt = parsed < 0L && parsed >= SMALL_XML_NEG_INT_MIN;
+    if (keepSmallXmlInt && (positiveSmallXmlInt || negativeSmallXmlInt)) {
+      return (float) parsed;
     }
     return intBitsToF32(bits);
   }

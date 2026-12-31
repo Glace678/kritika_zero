@@ -22,7 +22,9 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
       "economy_escrow_jewel_sockets",
       "economy_escrow_star_engrave",
       "economy_escrow_star_engrave_pieces",
-      "economy_escrow_base_status"
+      "economy_escrow_base_status",
+      "economy_escrow_dice_reforge",
+      "economy_escrow_given_name"
   };
 
   private static int checks;
@@ -54,10 +56,13 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
       long restoredRow = scalar(db,
           "SELECT id FROM character_inventory WHERE character_id=1 AND id<>" + colliderRow);
       long restoredUid = scalar(db,
-          "SELECT item_serial FROM character_inventory WHERE id=" + restoredRow);
+          "SELECT ((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)) "
+              + "FROM character_inventory WHERE id=" + restoredRow);
       check(restoredRow > 0L && restoredRow != origRow, "cancel: restored row assigned");
       check(restoredUid != origUid, "cancel: reallocated non-colliding UID=" + restoredUid);
-      assertFullMetadataRestored(db, 1L, restoredRow, "cancel");
+      assertFullMetadataRestored(db, 1L, restoredRow, restoredUid, "cancel");
+      check(scalar(db, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id=1 "
+          + "AND item_serial=" + origUid) == 0L, "cancel: zero old-uid given_name row");
       assertZeroSnapshotsForUid(db, origUid, "cancel oldUid");
       assertZeroSnapshotsForUid(db, restoredUid, "cancel newUid");
 
@@ -77,6 +82,8 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
       initTradeSchema(db);
       long origUid = 6001L;
       long origRow = seedFullItem(db, 1L, 0, origUid);
+      exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,"
+          + "updated_at) VALUES(2," + origUid + ",'BobExistingBlade',1700001099)");
       var trade = new TradeTransactionService(db, Clock.systemUTC(), 0L);
       var sess = trade.beginOpenTrade(1L, 2L, "Bob");
       trade.putItem(1L, sess.tradeId(), 0, 0, 1, origUid);
@@ -88,10 +95,16 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
       long settledRow = scalar(db,
           "SELECT id FROM character_inventory WHERE character_id=2 AND id<>" + colliderRow);
       long settledUid = scalar(db,
-          "SELECT item_serial FROM character_inventory WHERE id=" + settledRow);
+          "SELECT ((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)) "
+              + "FROM character_inventory WHERE id=" + settledRow);
       check(settledRow > 0L && settledRow != origRow, "settle: transferred row assigned");
       check(settledUid != origUid, "settle: reallocated non-colliding UID=" + settledUid);
-      assertFullMetadataRestored(db, 2L, settledRow, "settle");
+      assertFullMetadataRestored(db, 2L, settledRow, settledUid, "settle");
+      check(scalar(db, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id=1 "
+          + "AND item_serial=" + origUid) == 0L, "settle: seller orphan given_name zero");
+      check(scalar(db, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id=2 "
+          + "AND item_serial=" + origUid + " AND given_name='BobExistingBlade'") == 1L,
+          "settle: partner colliding given_name untouched");
       assertZeroSnapshotsForUid(db, origUid, "settle oldUid");
       assertZeroSnapshotsForUid(db, settledUid, "settle newUid");
 
@@ -144,11 +157,11 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
         EscrowMetadataSnapshot.ensureTables(conn);
         seedAllSnapshotRows(conn, 8001L);
         check(EscrowMetadataSnapshot.hasSnapshot(conn, 8001L), "discard: snapshot present before");
-        EscrowMetadataSnapshot.discard(conn, 8001L);
+        TradeModels.discardEscrowMetadata(conn, 8001L);
         check(!EscrowMetadataSnapshot.hasSnapshot(conn, 8001L), "discard: hasSnapshot false after");
       }
       assertZeroSnapshotsForUid(db, 8001L, "discard");
-      System.out.println("OK discard: all 8 snapshot tables cleared for uid=8001");
+      System.out.println("OK discard: all 10 snapshot tables cleared for uid=8001");
     }
   }
 
@@ -238,10 +251,18 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
         + "current_value REAL NOT NULL, increase_steps INTEGER NOT NULL, "
         + "override_count INTEGER NOT NULL, block_expiration_ms INTEGER NOT NULL, "
         + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id,instance_id))");
+    st.execute("CREATE TABLE p12_dice_reforge_state(character_id INTEGER NOT NULL, "
+        + "instance_id INTEGER NOT NULL, option_slot INTEGER NOT NULL, "
+        + "event_option_id TEXT NOT NULL, reforge_count INTEGER NOT NULL, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id,instance_id,option_slot))");
+    st.execute("CREATE TABLE p12_equipment_given_name(character_id INTEGER NOT NULL, "
+        + "item_serial INTEGER NOT NULL, given_name TEXT NOT NULL, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id,item_serial))");
   }
 
   private static long seedFullItem(Database db, long ownerId, int slot, long uid) throws Exception {
     long rowId = insertPlainItem(db, ownerId, slot, uid);
+    check(rowId != uid, "seedFullItem requires item_serial != rowId");
     exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
         + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,"
         + "applied_at) VALUES(" + ownerId + "," + rowId
@@ -263,6 +284,12 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
     exec(db, "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,"
         + "current_value,increase_steps,override_count,block_expiration_ms,updated_at) VALUES("
         + ownerId + "," + rowId + ",'BASE_ATK_TIER1',210.75,4,2,1700099999000,1700001005)");
+    exec(db, "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,"
+        + "event_option_id,reforge_count,updated_at) VALUES("
+        + ownerId + "," + rowId + ",0,'EVT_OPT_CRIT_DMG',3,1700001006),("
+        + ownerId + "," + rowId + ",1,'EVT_OPT_ATK_SPEED',5,1700001007)");
+    exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,"
+        + "updated_at) VALUES(" + ownerId + "," + uid + ",'Starbreaker',1700001008)");
     return rowId;
   }
 
@@ -302,10 +329,17 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
         "INSERT INTO economy_escrow_base_status(item_uid,base_status_id,current_value,"
             + "increase_steps,override_count,block_expiration_ms,updated_at) "
             + "VALUES(?,?,?,?,?,?,?)", uid, "BS1", 180.0, 2, 1, 1700099999000L, 1700000005L);
+    EconomyTransaction.change(conn,
+        "INSERT INTO economy_escrow_dice_reforge(item_uid,option_slot,event_option_id,"
+            + "reforge_count,updated_at) VALUES(?,?,?,?,?)",
+        uid, 0, "EVT_OPT_1", 3, 1700000006L);
+    EconomyTransaction.change(conn,
+        "INSERT INTO economy_escrow_given_name(item_uid,given_name,updated_at) VALUES(?,?,?)",
+        uid, "Starbreaker", 1700000007L);
   }
 
   private static void assertFullMetadataRestored(
-      Database db, long ownerId, long rowId, String phase) throws Exception {
+      Database db, long ownerId, long rowId, long itemUid, String phase) throws Exception {
     check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE character_id=" + ownerId
         + " AND inventory_id=" + rowId) == 1L, phase + ": enchant restored");
     check(scalar(db, "SELECT count(*) FROM p3_dye WHERE instance=" + rowId) == 2L,
@@ -321,6 +355,11 @@ public final class TradeEscrowExtendedMetadataRekeyRegression {
         phase + ": p12_item_star_engrave_pieces restored");
     check(scalar(db, "SELECT count(*) FROM p12_base_status_state WHERE character_id=" + ownerId
         + " AND instance_id=" + rowId) == 1L, phase + ": p12_base_status_state restored");
+    check(scalar(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=" + ownerId
+        + " AND instance_id=" + rowId) == 2L, phase + ": p12_dice_reforge_state restored");
+    check(scalar(db, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id=" + ownerId
+        + " AND item_serial=" + itemUid + " AND given_name='Starbreaker' AND updated_at=1700001008")
+        == 1L, phase + ": p12_equipment_given_name restored");
   }
 
   private static void assertZeroSnapshotsForUid(Database db, long uid, String phase)

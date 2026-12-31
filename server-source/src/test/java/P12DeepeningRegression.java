@@ -535,16 +535,21 @@ public final class P12DeepeningRegression {
         database, alice, new Packet(P12SocialService.OP_TRADE_PUT_GOLD, aliceGold), sink::add);
     P12WaveRouter.dispatch(
         database, bob, new Packet(P12SocialService.OP_TRADE_PUT_GOLD, bobGold), sink::add);
-    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-    try {
-      P12WaveRouter.dispatch(
-          database, alice, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
-    } finally {
-      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-    }
+    String tradeId = P12SocialService.currentTrade(101).tradeId();
+    int ver = fallbackOfferVersion(tradeId);
+    rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+    P12WaveRouter.dispatch(
+        database,
+        alice,
+        new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new PacketWriter().u32(ver).toByteArray()),
+        sink::add);
+    int lockedVer = fallbackOfferVersion(tradeId);
     sink.clear();
     P12WaveRouter.dispatch(
-        database, bob, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
+        database,
+        bob,
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(lockedVer).toByteArray()),
+        sink::add);
     Map<String, Object> dec =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
@@ -572,16 +577,21 @@ public final class P12DeepeningRegression {
     byte[] tooMuchGold = new PacketWriter().u32(999999).u32(0).toByteArray();
     P12WaveRouter.dispatch(
         database, alice, new Packet(P12SocialService.OP_TRADE_PUT_GOLD, tooMuchGold), sink::add);
-    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-    try {
-      P12WaveRouter.dispatch(
-          database, alice, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), sink::add);
-    } finally {
-      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-    }
+    String badTradeId = P12SocialService.currentTrade(101).tradeId();
+    int badVer = fallbackOfferVersion(badTradeId);
+    rewindFallbackOfferUpdatedMs(badTradeId, 5000L);
+    P12WaveRouter.dispatch(
+        database,
+        alice,
+        new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new PacketWriter().u32(badVer).toByteArray()),
+        sink::add);
+    int badLockedVer = fallbackOfferVersion(badTradeId);
     sink.clear();
     P12WaveRouter.dispatch(
-        database, bob, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
+        database,
+        bob,
+        new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(badLockedVer).toByteArray()),
+        sink::add);
     Map<String, Object> bad =
         P12BinaryWireCodec.decodeReply(
             P12BinaryWireCodec.route(P12SocialService.OP_TRADE_SECOND_CONFIRM), sink.get(0).body());
@@ -825,15 +835,20 @@ public final class P12DeepeningRegression {
           fullDb, fullA, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, tab0Slot0), p -> {});
       P12WaveRouter.dispatch(
           fullDb, fullB, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, tab0Slot0), p -> {});
-      System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-      try {
-        P12WaveRouter.dispatch(
-            fullDb, fullA, new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]), p -> {});
-      } finally {
-        System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-      }
+      String fullTradeId = P12SocialService.currentTrade(10).tradeId();
+      int fullVer = fallbackOfferVersion(fullTradeId);
+      rewindFallbackOfferUpdatedMs(fullTradeId, 5000L);
       P12WaveRouter.dispatch(
-          fullDb, fullB, new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]), sink::add);
+          fullDb,
+          fullA,
+          new Packet(P12SocialService.OP_TRADE_FIRST_CONFIRM, new PacketWriter().u32(fullVer).toByteArray()),
+          p -> {});
+      int fullLockedVer = fallbackOfferVersion(fullTradeId);
+      P12WaveRouter.dispatch(
+          fullDb,
+          fullB,
+          new Packet(P12SocialService.OP_TRADE_SECOND_CONFIRM, new PacketWriter().u32(fullLockedVer).toByteArray()),
+          sink::add);
       int commitRes =
           ((Number)
                   P12BinaryWireCodec.decodeReply(
@@ -845,7 +860,7 @@ public final class P12DeepeningRegression {
       check(
           queryUids(fullDb, 10).contains(2000L) && queryUids(fullDb, 20).contains(1000L),
           "Full-bag swap conserved all 65 UIDs");
-      verifyMultiTabPutItemAndBinarySellItems(fullDb, fullA);
+      verifyMultiTabPutItemAndBinarySellItems(fullDb, fullA, fullB);
     } finally {
       P12WaveRouter.shutdownBatchEngine(fullDb);
       P12EconomyService.clearArbitrageCache(fullDb);
@@ -855,6 +870,20 @@ public final class P12DeepeningRegression {
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(tempDir);
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void rewindFallbackOfferUpdatedMs(String tradeId, long ageMs) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_UPDATED_MS");
+    field.setAccessible(true);
+    ((Map<String, Long>) field.get(null)).put(tradeId, System.currentTimeMillis() - ageMs);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int fallbackOfferVersion(String tradeId) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_VERSION");
+    field.setAccessible(true);
+    return ((Map<String, Integer>) field.get(null)).getOrDefault(tradeId, 0);
   }
 
   private static void seedFullBagAndMultiTabDb(Database fullDb) throws Exception {
@@ -909,10 +938,16 @@ public final class P12DeepeningRegression {
     }
   }
 
-  private static void verifyMultiTabPutItemAndBinarySellItems(Database fullDb, Session fullA)
+  private static void verifyMultiTabPutItemAndBinarySellItems(
+      Database fullDb, Session fullA, Session fullB)
       throws Exception {
     P12WaveRouter.dispatch(
         fullDb, fullA, new Packet(P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("FullB")), p -> {});
+    P12WaveRouter.dispatch(
+        fullDb,
+        fullB,
+        new Packet(P12SocialService.OP_TRADE_ANSWER, new PacketWriter().u32(0).toByteArray()),
+        p -> {});
     byte[] tab1Slot0 = new PacketWriter().u32(0).u32(1).u32(0).u32(1).toByteArray();
     P12WaveRouter.dispatch(
         fullDb, fullA, new Packet(P12SocialService.OP_TRADE_PUT_ITEM, tab1Slot0), p -> {});

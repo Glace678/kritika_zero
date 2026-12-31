@@ -27,6 +27,7 @@ public final class Phase9GameplayRouter {
       Set.of(
           0x12A6, 0xE990, 0x1259, 0xE6AA, 0x389B, 0x5A69, 0x1893, 0x402B, 0xCB98, 0x848B, 0x4C03,
           0xC84E);
+  private static final boolean[] TOWN_ONLY_OPCODES = buildTownOnlyTable();
   private static final Set<Integer> STATUS_SYNC_OPCODES =
       Set.of(0x5B01, 0xE990, 0x1259, 0xD652, 0x1192, 0xE6AA, 0x389B, 0x0BA8, 0x4C4B, 0x9D6A);
   private static final boolean SAMPLE = Boolean.getBoolean("jfzr.p9.dispatchTiming");
@@ -34,7 +35,8 @@ public final class Phase9GameplayRouter {
       org.slf4j.LoggerFactory.getLogger(Phase9GameplayRouter.class);
   private static final Map<Session, SessionOfflineState> SESSION_SETTLEMENT = new WeakHashMap<>();
 
-  private record SessionOfflineState(long owner, Phase9Offline.SessionActiveSummary summary) {}
+  private record SessionOfflineState(
+      long owner, Phase9Offline.SessionActiveSummary summary, boolean settledOrSkipped) {}
 
   private record DispatchOutcome(List<Packet> replies, boolean succeeded) {
     Packet reply() {
@@ -66,6 +68,31 @@ public final class Phase9GameplayRouter {
         .collect(Collectors.toUnmodifiableSet());
   }
 
+  public static void onSessionActivated(GameContext ctx, Session clientSession) {
+    onSessionActivated(ctx, clientSession, null, Clock.systemUTC());
+  }
+
+  public static void onSessionActivated(
+      GameContext ctx, Session clientSession, org.jfzr.admin.SqliteWriteBatchEngine lane) {
+    onSessionActivated(ctx, clientSession, lane, Clock.systemUTC());
+  }
+
+  public static void onSessionActivated(
+      GameContext ctx,
+      Session clientSession,
+      org.jfzr.admin.SqliteWriteBatchEngine lane,
+      Clock clock) {
+    if (ctx == null
+        || clientSession == null
+        || !isEnabled()
+        || !ctx.database().solo().enabled()
+        || !WearSync.selected(ctx, clientSession)) {
+      return;
+    }
+    var game = newEndgame(ctx, clientSession, lane, clock);
+    settleSessionIfNeeded(ctx, clientSession, game);
+  }
+
   public static boolean handle(GameContext ctx, Session clientSession, Packet inputPacket) {
     return handle(ctx, clientSession, inputPacket, null, Clock.systemUTC());
   }
@@ -87,6 +114,10 @@ public final class Phase9GameplayRouter {
     if (ctx == null
         || clientSession == null
         || inputPacket == null
+        || clientSession.isRevoked()
+        || !ctx.sessions().isActiveAccountOwner(clientSession)
+        || (clientSession.gate() != null && clientSession.gate().isOpen())
+        || clientSession.characterId() <= 0
         || !isEnabled()
         || !Phase9Wire.supports(inputPacket.opcode())
         || !ctx.database().solo().enabled()) {
@@ -96,17 +127,17 @@ public final class Phase9GameplayRouter {
     if (!WearSync.selected(ctx, clientSession)) {
       return true;
     }
+    if (isTownOnlyOpcode(inputPacket.opcode()) && !clientSession.villageEntry()) {
+      LOG.warn(
+          "[Phase9] blocked wrong-scene opcode=0x{} inTown=false char={}",
+          Integer.toHexString(inputPacket.opcode()).toUpperCase(),
+          clientSession.characterId());
+      return true;
+    }
 
     try {
-      var game =
-          new Phase9Endgame(
-              ctx.database(),
-              clientSession.characterId(),
-              ctx.config().resourceRoot(),
-              clock == null ? Clock.systemUTC() : clock,
-              lane,
-              PlantViewSession.forSession(clientSession, clientSession.characterId()));
-      settleSessionIfNeeded(clientSession, game);
+      var game = newEndgame(ctx, clientSession, lane, clock);
+      settleSessionIfNeeded(ctx, clientSession, game);
       var world =
           clientSession.stageRoom() == null ? null : clientSession.stageRoom().combat().physics();
       long started = System.nanoTime();
@@ -134,28 +165,102 @@ public final class Phase9GameplayRouter {
         | P12WaveStateDao.BusinessRejectionException malformed) {
       LOG.debug("Rejected P9 opcode 0x{}: {}", Integer.toHexString(inputPacket.opcode()), malformed.getMessage());
     } catch (Exception internal) {
-      LOG.error("P9 transaction failed for opcode 0x{}", Integer.toHexString(inputPacket.opcode()), internal);
+      throw new IllegalStateException(
+          "Phase 9 gameplay operation failed op=0x" + Integer.toHexString(inputPacket.opcode()),
+          internal);
     }
     return true;
   }
 
-  private static void settleSessionIfNeeded(Session clientSession, Phase9Endgame game) {
+  private static boolean[] buildTownOnlyTable() {
+    boolean[] table = new boolean[1 << 16];
+    for (Phase9Wire.Shape shape : Phase9Wire.shapes()) {
+      if (isTownOnlySystem(shape.system())) {
+        table[shape.opcode()] = true;
+      }
+    }
+    return table;
+  }
+
+  private static boolean isTownOnlySystem(String system) {
+    return switch (system) {
+      case "Market", "Fishing", "Plant", "Collection", "Force" -> true;
+      default -> false;
+    };
+  }
+
+  private static boolean isTownOnlyOpcode(int opcode) {
+    return opcode >= 0 && opcode < TOWN_ONLY_OPCODES.length && TOWN_ONLY_OPCODES[opcode];
+  }
+
+  private static Phase9Endgame newEndgame(
+      GameContext ctx,
+      Session clientSession,
+      org.jfzr.admin.SqliteWriteBatchEngine lane,
+      Clock clock) {
+    return new Phase9Endgame(
+        ctx.database(),
+        clientSession.characterId(),
+        ctx.config().resourceRoot(),
+        clock == null ? Clock.systemUTC() : clock,
+        lane,
+        PlantViewSession.forSession(clientSession, clientSession.characterId()));
+  }
+
+  private static void settleSessionIfNeeded(
+      GameContext ctx, Session clientSession, Phase9Endgame game) {
     synchronized (SESSION_SETTLEMENT) {
       SessionOfflineState existing = SESSION_SETTLEMENT.get(clientSession);
-      if (existing != null && existing.owner() == game.who) {
+      if (existing != null && existing.owner() == game.who && existing.settledOrSkipped()) {
         return;
       }
     }
+    Phase9Offline.OnlineSessionSettlement result;
     try {
-      Phase9Offline.SessionActiveSummary summary =
-          Phase9Offline.touchAndSettleOnSessionActive(game);
+      result = Phase9Offline.touchAndSettleForOnlineSession(game);
       synchronized (SESSION_SETTLEMENT) {
-        SESSION_SETTLEMENT.put(clientSession, new SessionOfflineState(game.who, summary));
+        SESSION_SETTLEMENT.put(
+            clientSession, new SessionOfflineState(game.who, result.summary(), true));
       }
     } catch (IllegalArgumentException | ArithmeticException rejected) {
-      LOG.debug("Skipped P9 session offline settlement for owner={}: {}", game.who, rejected.getMessage());
+      synchronized (SESSION_SETTLEMENT) {
+        SESSION_SETTLEMENT.put(clientSession, new SessionOfflineState(game.who, null, true));
+      }
+      LOG.debug(
+          "Skipped P9 session offline settlement for owner={}: {}",
+          game.who,
+          rejected.getMessage());
+      return;
     } catch (Exception internal) {
       LOG.error("P9 session offline settlement failed for owner={}", game.who, internal);
+      return;
+    }
+    pushOfflineSettlementSync(ctx, clientSession, game.who, result);
+  }
+
+  private static void pushOfflineSettlementSync(
+      GameContext ctx,
+      Session clientSession,
+      long owner,
+      Phase9Offline.OnlineSessionSettlement result) {
+    if (ctx == null
+        || clientSession == null
+        || clientSession.characterId() != owner
+        || !WearSync.selected(ctx, clientSession)) {
+      return;
+    }
+    try {
+      if (result.summary().settlement().goldGranted() > 0L) {
+        GoldSender.send(ctx, clientSession, result.goldAfter());
+      }
+      for (FeatureDb.InventoryChange change : result.inventoryChanges()) {
+        ctx.sendInventoryDefinition(clientSession, BackpackSender.buildAcquired(change));
+      }
+    } catch (RuntimeException syncFailure) {
+      LOG.warn(
+          "P9 session offline settlement sync failed for owner={}: {}",
+          owner,
+          syncFailure.getMessage());
     }
   }
 
@@ -298,16 +403,16 @@ public final class Phase9GameplayRouter {
           QuestCodec.readString(packetReader);
           int tab = (int) packetReader.u32(), slot = (int) packetReader.u32();
           Phase9Endgame.require(packetReader.remaining() == 0);
-          // Server checks the complete collection independently of the proposed replacement and
-          // slot.
+          // Validate the complete collection and verify the requested (tab, slot) holds an
+          // eligible target item without consuming inventory items.
           try {
             Phase9Endgame.require(tab >= 0 && slot >= 0);
-            boolean registered = game.collect(name);
-            return result(0x39E2, registered ? 0 : 1, 0, OpcodeHash.hash(name));
+            boolean registered = game.collect(name, tab, slot);
+            return result(0x39E2, registered ? 0 : 1, 0, collectionIdHash(name));
           } catch (IllegalArgumentException
               | ArithmeticException
               | P12WaveStateDao.BusinessRejectionException rejected) {
-            return result(0x39E2, 1, 0, OpcodeHash.hash(name));
+            return result(0x39E2, 1, 0, collectionIdHash(name));
           }
         }
       case 0x1259:
@@ -341,9 +446,17 @@ public final class Phase9GameplayRouter {
     }
   }
 
+  private static long collectionIdHash(String id) {
+    if (id == null || id.isEmpty()) {
+      return 0L;
+    }
+    return Integer.toUnsignedLong(ItemHash.of(id));
+  }
+
   private static Packet bookmark(int status, int enabled, String id) {
     return new Packet(
-        0x16D2, new PacketWriter().u32(status).u8(enabled).u32(OpcodeHash.hash(id)).toByteArray());
+        0x16D2,
+        new PacketWriter().u32(status).u8(enabled).u32(collectionIdHash(id)).toByteArray());
   }
 
   private static Packet number(Phase9Endgame game, int opcode, int v) throws Exception {
