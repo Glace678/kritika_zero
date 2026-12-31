@@ -161,10 +161,10 @@ public final class L014PetitionCodecTest {
           return SubmissionOutcome.accepted(1001L, 60);
         };
 
-    // 128 码元标题 + 2000 码元正文：边界合法，必须通过
-    String title128 = "标".repeat(128);
+    // 120 码点（360 UTF-8 字节）标题 + 2000 码点正文：边界合法，必须通过
+    String title120 = "标".repeat(120);
     String content2000 = "正".repeat(2000);
-    byte[] validMax = L014PetitionWireCodec.encodeRequestPayload(title128, content2000, 100);
+    byte[] validMax = L014PetitionWireCodec.encodeRequestPayload(title120, content2000, 100);
     Packet okReply =
         L014PetitionPacketHandler.handleRawPayload(
             L014PetitionWireCodec.C2S_REQUEST_SEND_PETITION, validMax, 42L, stub, id -> 0);
@@ -188,8 +188,8 @@ public final class L014PetitionCodecTest {
     check(overDecoded.remainSeconds() == 19, "error reply preserves real remaining cooldown");
     check(delegateCalls.get() == 1, "delegate not invoked for 2001-char body");
 
-    // 129 码元标题：返回 RESULT_TITLE_TOO_LONG
-    byte[] overlongTitle = L014PetitionWireCodec.encodeRequestPayload("A".repeat(129), "ok", 1);
+    // 121 码点标题：返回 RESULT_TITLE_TOO_LONG
+    byte[] overlongTitle = L014PetitionWireCodec.encodeRequestPayload("A".repeat(121), "ok", 1);
     DecodedReply titleErr =
         L014PetitionWireCodec.decodeReply(
             L014PetitionPacketHandler.handleRawPayload(
@@ -201,7 +201,7 @@ public final class L014PetitionCodecTest {
     check(titleErr.replyOpcode() == 0x48CE, "legacy 0xC50F error replies 0x48CE");
     check(
         titleErr.resultCode() == L014PetitionPacketHandler.RESULT_TITLE_TOO_LONG,
-        "129-char title returns RESULT_TITLE_TOO_LONG");
+        "121-char title returns RESULT_TITLE_TOO_LONG");
 
     // 空标题、空正文、非法分类
     DecodedReply emptyTitle =

@@ -96,10 +96,11 @@ if (L014PetitionPacketHandler.tryHandle(ctx, clientSession, inputPacket)) {
 
 ### 4.2 C2S 净荷布局（上限 16384 字节）
 
-1. `title`：UTF-16LE 宽字符串（`u16` 码元数含 NUL，内容上限 128 码元，强制 `\0` 终止、禁止内嵌 `\0`）
-2. `content`：UTF-16LE 宽字符串（`u16` 码元数含 NUL，内容上限 2000 码元，强制 `\0` 终止、禁止内嵌 `\0`）
+1. `title`：UTF-16LE 宽字符串（`u16` 码元数含 NUL，统一上限 120 码点 / 360 UTF-8 字节，强制 `\0` 终止、禁止内嵌 `\0`）
+2. `content`：UTF-16LE 宽字符串（`u16` 码元数含 NUL，上限 2000 码点 / 6000 UTF-8 字节，强制 `\0` 终止、禁止内嵌 `\0`）
 3. `category`：小端 `i32`（合法区间 `[0, 100]`）
 4. 尾字节校验：`remaining() == 0`
+5. 默认委托：`L014PetitionPacketHandler.defaultDatabaseDelegate` 统一委托 `L014PetitionGuardService.submitPetition`；`queryRemainingCooldown` 联查 `l014_petition_account_quota.last_submit_at`；`ownerId <= 0` 时返回显式 S2C 错误回包不再静默吞包。
 
 ### 4.3 S2C 回包布局（固定 8 字节）
 
@@ -344,8 +345,9 @@ sgBonuses.forEach((stat, val) -> totalStats.merge(stat, val.doubleValue(), Doubl
 
 `org.jfzr.expansion.l014` 提供了账号 + 角色双维度防洪与严格白名单输入净化服务：
 
-- `L014InputSanitizer`：拒绝 `\0`、Unicode 双向控制符（`U+202A`–`U+202E`、`U+2066`–`U+2069`、`U+200E`、`U+200F`、`U+061C`）及非换行 ISO 控制字符；禁止 `title`/`targetName` 出现 `\r`/`\n` 并限制长度（`title<=128`、`targetName<=64`）；对 `content`/`reason` 归一化 `\r\n` 为 `\n`、限制连续换行、限制长度（`content<=2000`、`reason<=512`）并执行纯文本 HTML 实体转义，杜绝日志伪造与存储型 XSS。
-- `L014PetitionGuardService`：在 `WriteTxn.withFiveSecondWait(conn)` 原子事务中只读关联 `game_character(id -> account_id)`，通过持久化限流表防止同账号换角、并发竞争及删角重建绕过。
+- `L014InputSanitizer`：底层统一只读委托 `org.jfzr.util.TextSanitizer`，拦截 `\0`、非法 ISO 控制字符、`Character.FORMAT`（含全部 Unicode 双向控制符与零宽字符）、孤立代理对、行段分隔符与非字符；禁止 `title`/`targetName` 出现换行并统一限长（`title <= 120 码点 / 360 UTF-8 字节`、`targetName <= 64 码点 / 192 UTF-8 字节`）；对 `content`/`reason` 归一化 `\r\n` 为 `\n`、限制连续换行、限长（`content <= 2000 码点 / 6000 UTF-8 字节`、`reason <= 512 码点 / 1536 UTF-8 字节`）。**入库前严禁 HTML 实体转义**（`L014InputSanitizer_PR986` 保留为 `@Deprecated` 转发壳），仅在 CSV/JSON 输出层执行转义。
+- `L014PetitionGuardService`：在 `WriteTxn.withFiveSecondWait(conn)` 原子事务中只读关联 `game_character(id -> account_id)`，通过持久化限流表防止同账号换角、并发竞争及删角重建绕过；`ensureSchema` 使用 `SchemaGate` 缓存消除每次写事务冗余 DDL；`insertReport` 执行 NFKC 规范化与 `LOWER(target_name)` 账号级去重；`closePetitionInTxn` 强制调用 `L014PetitionStoreSupport.verifyGmAuthority` 校验真实 GM 权限。
+- `L014GmPetitionService.PagedResult`：按需延迟生成并缓存 CSV/JSON 导出视图，避免每次分页全量拼接。
 
 ## 2. 幂等表结构与索引（`L014PetitionGuardService.ensureSchema`）
 
@@ -375,7 +377,7 @@ return 1;
 | 未结工单上限 | 单账号 `<= 20` 条 | 不适用（`UNIQUE(reporter_id, target_name, category)` 去重） |
 | 24 小时配额 | 单账号 `<= 50` 条 | 单账号 `<= 30` 条 |
 | 分类范围 | `[0, 100]` | `[1, 8]` |
-| 字段上限 | `title <= 128`, `content <= 2000` | `targetName <= 64`, `reason <= 512` |
+| 字段上限 | `title <= 120 码点 / 360 UTF-8 字节`, `content <= 2000 码点 / 6000 UTF-8 字节` | `targetName <= 64 码点 / 192 UTF-8 字节`, `reason <= 512 码点 / 1536 UTF-8 字节` |
 
 ## 5. 本地验证入口
 

@@ -62,8 +62,12 @@ public final class L014PetitionFloodAndInjectionTest {
         Statement st = conn.createStatement()) {
       st.execute(
           "INSERT INTO account(id,login,password_hash) VALUES"
-              + "(10,'acc10',''),(11,'acc11',''),(12,'acc12',''),"
+              + "(1,'gm1',''),(10,'acc10',''),(11,'acc11',''),(12,'acc12',''),"
               + "(13,'acc13',''),(14,'acc14',''),(15,'acc15','')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS account_login_profile ("
+              + "account_id INTEGER PRIMARY KEY, is_gm INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR REPLACE INTO account_login_profile(account_id,is_gm) VALUES(1,1)");
       st.execute(
           "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES"
               + "(101,10,0,'Acc10CharA',1,60,1000),"
@@ -172,9 +176,9 @@ public final class L014PetitionFloodAndInjectionTest {
         IllegalArgumentException.class,
         "5000-char targetName rejected");
     rejects(
-        () -> L014InputSanitizer_PR986.sanitizeTitle("T".repeat(129)),
+        () -> L014InputSanitizer_PR986.sanitizeTitle("T".repeat(121)),
         IllegalArgumentException.class,
-        "129-char title rejected");
+        "121-char title rejected");
     rejects(
         () -> L014InputSanitizer_PR986.sanitizeContent("C".repeat(2001)),
         IllegalArgumentException.class,
@@ -183,12 +187,12 @@ public final class L014PetitionFloodAndInjectionTest {
         () -> L014InputSanitizer_PR986.sanitizeReason("R".repeat(513)),
         IllegalArgumentException.class,
         "513-char reason rejected");
-    check(L014InputSanitizer_PR986.sanitizeTitle("T".repeat(128)).length() == 128, "128-char title ok");
+    check(L014InputSanitizer_PR986.sanitizeTitle("T".repeat(120)).length() == 120, "120-char title ok");
     check(
         L014InputSanitizer_PR986.sanitizeTargetName("N".repeat(64)).length() == 64,
         "64-char targetName ok");
 
-    // XSS & SQL injection payloads safely escaped and parameterized
+    // Raw text persisted without write-time HTML entity corruption; SQLi parameterized safely
     long t0 = 1_700_000_000L;
     PetitionRecord xssTicket =
         L014PetitionGuardService.submitPetition(
@@ -199,11 +203,13 @@ public final class L014PetitionFloodAndInjectionTest {
             1,
             t0);
     check(
-        !xssTicket.title().contains("<script>") && xssTicket.title().contains("&lt;script&gt;"),
-        "XSS escaped in ticket title");
+        "<script>alert('xss')</script>".equals(xssTicket.title())
+            && !xssTicket.title().contains("&lt;"),
+        "ticket title persisted raw without HTML entity pollution");
     check(
-        !xssTicket.content().contains("<img") && xssTicket.content().contains("&lt;img"),
-        "XSS escaped in ticket content");
+        xssTicket.content().contains("<img src=x onerror=alert(1)>")
+            && !xssTicket.content().contains("&lt;"),
+        "ticket content persisted raw without HTML entity pollution");
     check(
         queryLong(db, "SELECT COUNT(*) FROM p9_tickets WHERE id=?", xssTicket.ticketId()) == 1,
         "SQL injection fragment did not drop p9_tickets");
@@ -217,11 +223,14 @@ public final class L014PetitionFloodAndInjectionTest {
             "<script>steal()</script>\r\n\r\n\r\nmore",
             t0);
     check(
-        !xssReport.targetName().contains("<b") && xssReport.targetName().contains("&lt;b"),
-        "XSS escaped in report targetName");
+        "<b onmouseover=x>'; DROP TABLE e2_user_reports;--".equals(xssReport.targetName())
+            && !xssReport.targetName().contains("&lt;"),
+        "report targetName persisted raw without HTML entity pollution");
     check(
-        !xssReport.reason().contains("<script>") && !xssReport.reason().contains("\r"),
-        "XSS escaped and CRLF normalized in report reason");
+        "<script>steal()</script>\n\nmore".equals(xssReport.reason())
+            && !xssReport.reason().contains("\r")
+            && !xssReport.reason().contains("&lt;"),
+        "report reason persisted raw with CRLF normalized and no HTML entities");
     check(
         queryLong(db, "SELECT COUNT(*) FROM e2_user_reports WHERE report_id=?", xssReport.reportId())
             == 1,

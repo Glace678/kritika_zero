@@ -14,7 +14,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
+import java.util.function.Supplier;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
 
@@ -46,8 +48,124 @@ public final class L014GmPetitionService {
       String status,
       long createdAt) {}
 
-  public record PagedResult<T>(
-      List<T> items, int totalCount, int limit, int offset, String csvExport, String jsonExport) {}
+  /**
+   * Paginated query result with lazy on-demand CSV/JSON export view generation so pagination calls
+   * do not eagerly serialize both formats on every page fetch.
+   */
+  public static final class PagedResult<T> {
+    private final List<T> items;
+    private final int totalCount;
+    private final int limit;
+    private final int offset;
+    private final Supplier<String> csvSupplier;
+    private final Supplier<String> jsonSupplier;
+    private volatile String cachedCsv;
+    private volatile String cachedJson;
+
+    public PagedResult(
+        List<T> items, int totalCount, int limit, int offset, String csvExport, String jsonExport) {
+      this.items = items == null ? List.of() : List.copyOf(items);
+      this.totalCount = totalCount;
+      this.limit = limit;
+      this.offset = offset;
+      this.csvSupplier = null;
+      this.jsonSupplier = null;
+      this.cachedCsv = csvExport;
+      this.cachedJson = jsonExport;
+    }
+
+    PagedResult(
+        List<T> items,
+        int totalCount,
+        int limit,
+        int offset,
+        Supplier<String> csvSupplier,
+        Supplier<String> jsonSupplier) {
+      this.items = items == null ? List.of() : List.copyOf(items);
+      this.totalCount = totalCount;
+      this.limit = limit;
+      this.offset = offset;
+      this.csvSupplier = csvSupplier;
+      this.jsonSupplier = jsonSupplier;
+    }
+
+    public List<T> items() {
+      return items;
+    }
+
+    public int totalCount() {
+      return totalCount;
+    }
+
+    public int limit() {
+      return limit;
+    }
+
+    public int offset() {
+      return offset;
+    }
+
+    public String csvExport() {
+      String value = cachedCsv;
+      if (value == null && csvSupplier != null) {
+        synchronized (this) {
+          value = cachedCsv;
+          if (value == null) {
+            value = csvSupplier.get();
+            cachedCsv = value;
+          }
+        }
+      }
+      return value;
+    }
+
+    public String jsonExport() {
+      String value = cachedJson;
+      if (value == null && jsonSupplier != null) {
+        synchronized (this) {
+          value = cachedJson;
+          if (value == null) {
+            value = jsonSupplier.get();
+            cachedJson = value;
+          }
+        }
+      }
+      return value;
+    }
+
+    public boolean isCsvMaterialized() {
+      return cachedCsv != null;
+    }
+
+    public boolean isJsonMaterialized() {
+      return cachedJson != null;
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      if (this == obj) {
+        return true;
+      }
+      if (!(obj instanceof PagedResult<?> other)) {
+        return false;
+      }
+      return totalCount == other.totalCount
+          && limit == other.limit
+          && offset == other.offset
+          && Objects.equals(items, other.items);
+    }
+
+    @Override
+    public int hashCode() {
+      return Objects.hash(items, totalCount, limit, offset);
+    }
+
+    @Override
+    public String toString() {
+      return "PagedResult[items=" + items.size() + ", totalCount=" + totalCount
+          + ", limit=" + limit + ", offset=" + offset + "]";
+    }
+  }
 
   public record ResolutionResult(
       long ticketId,
@@ -179,7 +297,12 @@ public final class L014GmPetitionService {
             + " FROM p9_tickets t" + joins + where + " ORDER BY t.id DESC LIMIT ? OFFSET ?";
     List<PetitionDto> items = fetchPetitionRows(conn, sql, params, limit, offset);
     return new PagedResult<>(
-        items, total, limit, offset, exportPetitionsCsv(items), exportPetitionsJson(items, total, limit, offset));
+        items,
+        total,
+        limit,
+        offset,
+        () -> exportPetitionsCsv(items),
+        () -> exportPetitionsJson(items, total, limit, offset));
   }
 
   private static String buildPetitionWhere(
@@ -250,7 +373,12 @@ public final class L014GmPetitionService {
             + "FROM e2_user_reports" + where + " ORDER BY report_id DESC LIMIT ? OFFSET ?";
     List<ReportDto> items = fetchReportRows(conn, sql, params, limit, offset);
     return new PagedResult<>(
-        items, total, limit, offset, exportReportsCsv(items), exportReportsJson(items, total, limit, offset));
+        items,
+        total,
+        limit,
+        offset,
+        () -> exportReportsCsv(items),
+        () -> exportReportsJson(items, total, limit, offset));
   }
 
   private static List<ReportDto> fetchReportRows(
@@ -368,12 +496,22 @@ public final class L014GmPetitionService {
 
   private static PagedResult<PetitionDto> emptyPetitionPage(int limit, int offset) {
     return new PagedResult<>(
-        List.of(), 0, limit, offset, exportPetitionsCsv(List.of()), exportPetitionsJson(List.of(), 0, limit, offset));
+        List.of(),
+        0,
+        limit,
+        offset,
+        () -> exportPetitionsCsv(List.of()),
+        () -> exportPetitionsJson(List.of(), 0, limit, offset));
   }
 
   private static PagedResult<ReportDto> emptyReportPage(int limit, int offset) {
     return new PagedResult<>(
-        List.of(), 0, limit, offset, exportReportsCsv(List.of()), exportReportsJson(List.of(), 0, limit, offset));
+        List.of(),
+        0,
+        limit,
+        offset,
+        () -> exportReportsCsv(List.of()),
+        () -> exportReportsJson(List.of(), 0, limit, offset));
   }
 
   private static void validatePagination(Database db, int limit, int offset) {

@@ -9,6 +9,7 @@ import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.util.TextSanitizer;
 
 /**
  * Dual-opcode wire codec for PetitionSystem::RequestSendPetition.
@@ -27,10 +28,18 @@ public final class L014PetitionWireCodec {
   /** 现网兼容别名 S2C Opcode（p12_s2c_catalog.tsv:598）。 */
   public static final int S2C_REQUEST_SEND_PETITION_LEGACY = 0x48CE;
 
-  /** 标题最大 UTF-16 码元数（不含末尾 NUL 终止符）。 */
-  public static final int MAX_TITLE_CODE_UNITS = 128;
-  /** 正文最大 UTF-16 码元数（不含末尾 NUL 终止符）。 */
-  public static final int MAX_CONTENT_CODE_UNITS = 2000;
+  /** 标题最大 Unicode 码点数（与 L014InputSanitizer / TextSanitizer 对齐）。 */
+  public static final int MAX_TITLE_CODE_POINTS = L014InputSanitizer.MAX_TITLE_CODE_POINTS;
+  /** 标题最大 UTF-8 字节数（与 L014InputSanitizer / TextSanitizer 对齐）。 */
+  public static final int MAX_TITLE_UTF8_BYTES = L014InputSanitizer.MAX_TITLE_UTF8_BYTES;
+  /** 标题最大码元数别名（兼容旧常量引用，统一收敛为 120）。 */
+  public static final int MAX_TITLE_CODE_UNITS = MAX_TITLE_CODE_POINTS;
+  /** 正文最大 Unicode 码点数。 */
+  public static final int MAX_CONTENT_CODE_POINTS = L014InputSanitizer.MAX_CONTENT_CODE_POINTS;
+  /** 正文最大 UTF-8 字节数。 */
+  public static final int MAX_CONTENT_UTF8_BYTES = L014InputSanitizer.MAX_CONTENT_UTF8_BYTES;
+  /** 正文最大 UTF-16 码元数别名（不含末尾 NUL 终止符）。 */
+  public static final int MAX_CONTENT_CODE_UNITS = MAX_CONTENT_CODE_POINTS;
   /** 单包净荷最大字节数。 */
   public static final int MAX_PACKET_BYTES = 16384;
   /** S2C 回包固定字节数：Result(i32) + RemainTime(i32)。 */
@@ -142,9 +151,20 @@ public final class L014PetitionWireCodec {
     }
 
     PacketReader reader = new PacketReader(payload);
-    String title = readWideString(reader, MAX_TITLE_CODE_UNITS, DecodeError.TITLE_TOO_LONG, "title");
+    String title =
+        readWideString(
+            reader,
+            MAX_TITLE_CODE_POINTS,
+            MAX_TITLE_UTF8_BYTES,
+            DecodeError.TITLE_TOO_LONG,
+            "title");
     String content =
-        readWideString(reader, MAX_CONTENT_CODE_UNITS, DecodeError.CONTENT_TOO_LONG, "content");
+        readWideString(
+            reader,
+            MAX_CONTENT_CODE_POINTS,
+            MAX_CONTENT_UTF8_BYTES,
+            DecodeError.CONTENT_TOO_LONG,
+            "content");
     if (reader.remaining() < 4) {
       throw new DecodeException(
           DecodeError.TRUNCATED_PAYLOAD, "Missing 4-byte petition category field");
@@ -218,7 +238,11 @@ public final class L014PetitionWireCodec {
   }
 
   private static String readWideString(
-      PacketReader reader, int maxCodeUnits, DecodeError tooLongError, String fieldName) {
+      PacketReader reader,
+      int maxCodePoints,
+      int maxUtf8Bytes,
+      DecodeError tooLongError,
+      String fieldName) {
     if (reader.remaining() < 2) {
       throw new DecodeException(
           DecodeError.TRUNCATED_PAYLOAD, "Missing UTF-16LE length prefix for " + fieldName);
@@ -229,10 +253,11 @@ public final class L014PetitionWireCodec {
           DecodeError.INVALID_STRING_LENGTH,
           "Invalid UTF-16LE length 0 for " + fieldName + " (NUL terminator required)");
     }
-    if (codeUnitsWithNul > maxCodeUnits + 1) {
+    int maxWireCodeUnits = maxCodePoints * 2;
+    if (codeUnitsWithNul > maxWireCodeUnits + 1) {
       throw new DecodeException(
           tooLongError,
-          fieldName + " exceeds max " + maxCodeUnits + " code units: " + (codeUnitsWithNul - 1));
+          fieldName + " exceeds max " + maxCodePoints + " code points: " + (codeUnitsWithNul - 1));
     }
     int byteLen = codeUnitsWithNul * 2;
     if (byteLen > reader.remaining()) {
@@ -249,6 +274,16 @@ public final class L014PetitionWireCodec {
     if (text.indexOf('\0') >= 0) {
       throw new DecodeException(
           DecodeError.EMBEDDED_NUL, "Embedded NUL character in " + fieldName);
+    }
+    int codePoints = text.codePointCount(0, text.length());
+    if (codePoints > maxCodePoints) {
+      throw new DecodeException(
+          tooLongError, fieldName + " exceeds max " + maxCodePoints + " code points: " + codePoints);
+    }
+    int utf8Bytes = TextSanitizer.utf8Length(text);
+    if (utf8Bytes > maxUtf8Bytes) {
+      throw new DecodeException(
+          tooLongError, fieldName + " exceeds max " + maxUtf8Bytes + " UTF-8 bytes: " + utf8Bytes);
     }
     return text;
   }
