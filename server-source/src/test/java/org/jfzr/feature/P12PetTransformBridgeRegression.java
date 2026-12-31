@@ -1001,7 +1001,7 @@ public final class P12PetTransformBridgeRegression {
               + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1,"
               + "equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 8,"
               + "slot_index INTEGER NOT NULL DEFAULT 0, item_serial INTEGER DEFAULT 0,"
-              + "item_serial_hi INTEGER DEFAULT 0)");
+              + "item_serial_hi INTEGER DEFAULT 0, expire_time TEXT)");
       st.execute(
           "CREATE TABLE p9_explore_pet_binding ("
               + "id INTEGER PRIMARY KEY AUTOINCREMENT,"

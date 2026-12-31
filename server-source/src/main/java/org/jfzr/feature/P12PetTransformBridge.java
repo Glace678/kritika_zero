@@ -6,6 +6,9 @@
 
 package org.jfzr.feature;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -14,6 +17,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
@@ -60,6 +64,8 @@ public final class P12PetTransformBridge {
   private static final int MIN_CHANGE_SHAPE_BYTES = 12;
   private static final int MAX_CHANGE_SHAPE_BYTES = 8 + 4 + MAX_SHAPE_ID_CHARS * 2;
   public static final String STOCK_PET_PROJECTION_SYNC_KEY = "_p12StockPetProjectionSync";
+  public static final String RULES_PATH_PROPERTY = "jfzr.pet.lifecycle.rules.path";
+  public static final String DEFAULT_RULES_FILENAME = "pet_lifecycle_rules.properties";
   private static final Logger LOG = LoggerFactory.getLogger(P12PetTransformBridge.class);
   private static final String PET_TRANSFORM_LEDGER_SINK = "pet_transform";
   private static final int MIN_AUTO_PET_FOOD_BYTES = 4;
@@ -69,7 +75,7 @@ public final class P12PetTransformBridge {
   private static final IntBinaryOperator DEFAULT_ROLLER =
       (min, max) -> ThreadLocalRandom.current().nextInt(min, max + 1);
 
-  private static volatile LifecycleRules activeRules = LifecycleRules.defaultRules();
+  private static volatile LifecycleRules activeRules = loadInitialRules();
   private static volatile IntBinaryOperator percentageRoller = DEFAULT_ROLLER;
 
   private P12PetTransformBridge() {}
@@ -83,10 +89,100 @@ public final class P12PetTransformBridge {
   private record TxOutcome<T>(T value, CostReceipt receipt) {}
 
   public static LifecycleRules rules() { return activeRules; }
+
+  public static void configureRules(LifecycleRules rules) {
+    LifecycleRules validated = Objects.requireNonNull(rules, "rules");
+    activeRules = validated;
+    LOG.info(
+        "Configured pet lifecycle rules via production API ({})",
+        summarizeTransformRules(validated.transformRules()));
+  }
+
+  public static boolean loadRulesFromPath(Path path) {
+    if (path == null) {
+      activeRules = LifecycleRules.defaultRules();
+      LOG.warn(
+          "Pet lifecycle rules path is null; keeping unconfiguredFailClosed() for 0xF92D/0x27CF/0x0EC0/0xB1D5");
+      return false;
+    }
+    LifecycleRules loaded = tryLoadRules(path, "explicit path");
+    if (loaded == null) {
+      activeRules = LifecycleRules.defaultRules();
+      return false;
+    }
+    activeRules = loaded;
+    return true;
+  }
+
+  public static boolean loadConfiguredRules() {
+    LifecycleRules loaded = resolveConfiguredRules();
+    if (loaded == null) {
+      activeRules = LifecycleRules.defaultRules();
+      return false;
+    }
+    activeRules = loaded;
+    return true;
+  }
+
   public static void setRulesForTest(LifecycleRules r) { activeRules = r != null ? r : LifecycleRules.defaultRules(); }
   public static void resetRulesForTest() { activeRules = LifecycleRules.defaultRules(); }
   public static void setPercentageRollerForTest(IntBinaryOperator r) { percentageRoller = r != null ? r : DEFAULT_ROLLER; }
   public static void resetPercentageRollerForTest() { percentageRoller = DEFAULT_ROLLER; }
+
+  private static LifecycleRules loadInitialRules() {
+    LifecycleRules loaded = resolveConfiguredRules();
+    return loaded != null ? loaded : LifecycleRules.defaultRules();
+  }
+
+  private static LifecycleRules resolveConfiguredRules() {
+    String configuredPath = System.getProperty(RULES_PATH_PROPERTY, "").trim();
+    if (!configuredPath.isEmpty()) {
+      return tryLoadRules(Path.of(configuredPath), "-D" + RULES_PATH_PROPERTY);
+    }
+    Path defaultPath = Path.of(DEFAULT_RULES_FILENAME);
+    if (Files.exists(defaultPath)) {
+      return tryLoadRules(defaultPath, "default " + DEFAULT_RULES_FILENAME);
+    }
+    LOG.warn(
+        "No external pet lifecycle rules configured (-D{} unset and {} absent; resource-minimal/ has no static XML transform costs). "
+            + "Protocols 0xF92D/0x27CF/0x0EC0/0xB1D5 remain unconfiguredFailClosed() (Result=1).",
+        RULES_PATH_PROPERTY,
+        defaultPath.toAbsolutePath());
+    return null;
+  }
+
+  private static LifecycleRules tryLoadRules(Path path, String sourceLabel) {
+    try {
+      LifecycleRules loaded = LifecycleRules.loadFromPath(path);
+      LOG.info(
+          "Loaded pet lifecycle rules from {} ({}): {}",
+          sourceLabel,
+          path.toAbsolutePath(),
+          summarizeTransformRules(loaded.transformRules()));
+      return loaded;
+    } catch (IOException | IllegalArgumentException ex) {
+      LOG.warn(
+          "Failed to load pet lifecycle rules from {} ({}): {}. "
+              + "Falling back to unconfiguredFailClosed() (Result=1 for 0xF92D/0x27CF/0x0EC0/0xB1D5).",
+          sourceLabel,
+          path.toAbsolutePath(),
+          ex.getMessage());
+      return null;
+    }
+  }
+
+  private static String summarizeTransformRules(TransformRules tr) {
+    return "zeroCostAllowed=" + tr.zeroCostAllowed()
+        + ", talentTransfer(gold=" + tr.talentTransferGoldCost()
+        + ",mat=" + tr.talentTransferMaterialItemId() + "x" + tr.talentTransferMaterialCount() + ")"
+        + ", changeShape(gold=" + tr.changeShapeGoldCost()
+        + ",mat=" + tr.changeShapeMaterialItemId() + "x" + tr.changeShapeMaterialCount() + ")"
+        + ", restoreShape(gold=" + tr.restoreShapeGoldCost()
+        + ",mat=" + tr.restoreShapeMaterialItemId() + "x" + tr.restoreShapeMaterialCount() + ")"
+        + ", resetOptions(gold=" + tr.rerollStatGoldCost()
+        + ",mat=" + tr.rerollStatMaterialItemId() + "x" + tr.rerollStatMaterialCount() + ")"
+        + ", pctRange=[" + tr.minStatusPercentage() + ".." + tr.maxStatusPercentage() + "]";
+  }
 
   public static byte[] encodeEvolvePetRequest(long petSerial) {
     return new PacketWriter().u64(petSerial).toByteArray();

@@ -5,6 +5,11 @@
 
 package org.jfzr.feature;
 
+import java.io.IOException;
+import java.io.Reader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -19,6 +24,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
@@ -460,6 +466,187 @@ public final class PetAndServantLifecycleService {
     public static TransformRules defaultRules() {
       return unconfiguredFailClosed();
     }
+
+    private static final Set<String> KNOWN_PROPERTY_KEYS =
+        Set.of(
+            "transform.talentTransfer.goldCost",
+            "transform.talentTransfer.materialItemId",
+            "transform.talentTransfer.materialCount",
+            "transform.changeShape.goldCost",
+            "transform.changeShape.materialItemId",
+            "transform.changeShape.materialCount",
+            "transform.restoreShape.goldCost",
+            "transform.restoreShape.materialItemId",
+            "transform.restoreShape.materialCount",
+            "transform.resetOptions.goldCost",
+            "transform.resetOptions.materialItemId",
+            "transform.resetOptions.materialCount",
+            "transform.zeroCostAllowed",
+            "transform.minStatusPercentage",
+            "transform.maxStatusPercentage",
+            "transform.defaultStatusPercentage",
+            "transform.maxTalentDataLength",
+            "transform.allowedShapeIds");
+
+    private record ParsedOpCost(long goldCost, Optional<MaterialCost> materialCost) {}
+
+    /**
+     * Parses and strictly validates external {@link TransformRules} properties.
+     *
+     * <p>Because {@code resource-minimal/} lacks static XML cost tables for pet transforms,
+     * operators must explicitly configure costs (or explicitly set {@code transform.zeroCostAllowed=true})
+     * via external properties. Unknown keys, negative values, mismatched material fields, or
+     * unconfigured zero-cost operations are rejected atomically.
+     */
+    public static TransformRules fromProperties(Properties properties) {
+      if (properties == null) {
+        throw new IllegalArgumentException("Transform rules properties must not be null");
+      }
+      validatePropertyKeys(properties);
+      boolean zeroCostAllowed = parseStrictBoolean(properties, "transform.zeroCostAllowed", false);
+      ParsedOpCost talent = parseOpCost(properties, "talentTransfer", zeroCostAllowed);
+      ParsedOpCost changeShape = parseOpCost(properties, "changeShape", zeroCostAllowed);
+      ParsedOpCost restoreShape = parseOpCost(properties, "restoreShape", zeroCostAllowed);
+      ParsedOpCost resetOptions = parseOpCost(properties, "resetOptions", zeroCostAllowed);
+      int minPct =
+          parseNonNegativeInt(
+              properties, "transform.minStatusPercentage", DEFAULT_MIN_STATUS_PERCENTAGE);
+      int maxPct =
+          parseNonNegativeInt(
+              properties, "transform.maxStatusPercentage", DEFAULT_MAX_STATUS_PERCENTAGE);
+      int fallbackDefaultPct =
+          minPct <= maxPct ? Math.clamp(DEFAULT_STATUS_PERCENTAGE, minPct, maxPct) : minPct;
+      int defaultPct =
+          parseNonNegativeInt(properties, "transform.defaultStatusPercentage", fallbackDefaultPct);
+      int maxTalentLen =
+          parseNonNegativeInt(
+              properties, "transform.maxTalentDataLength", DEFAULT_MAX_TALENT_DATA_LENGTH);
+      Set<String> allowedShapes = parseAllowedShapes(properties.getProperty("transform.allowedShapeIds"));
+      return new TransformRules(
+          minPct,
+          maxPct,
+          defaultPct,
+          maxTalentLen,
+          changeShape.materialCost(),
+          restoreShape.materialCost(),
+          talent.materialCost(),
+          Optional.empty(),
+          resetOptions.materialCost(),
+          talent.goldCost(),
+          changeShape.goldCost(),
+          restoreShape.goldCost(),
+          resetOptions.goldCost(),
+          zeroCostAllowed,
+          allowedShapes);
+    }
+
+    private static void validatePropertyKeys(Properties properties) {
+      if (properties.size() != properties.stringPropertyNames().size()) {
+        throw new IllegalArgumentException("Transform rules properties contain non-string keys");
+      }
+      for (String key : properties.stringPropertyNames()) {
+        if (!KNOWN_PROPERTY_KEYS.contains(key)) {
+          throw new IllegalArgumentException("Unknown pet transform rules key: " + key);
+        }
+      }
+    }
+
+    private static ParsedOpCost parseOpCost(
+        Properties properties, String opName, boolean zeroCostAllowed) {
+      String prefix = "transform." + opName + ".";
+      long goldCost = parseNonNegativeLong(properties, prefix + "goldCost", 0L);
+      int materialCount = parseNonNegativeInt(properties, prefix + "materialCount", 0);
+      String rawItemId = properties.getProperty(prefix + "materialItemId");
+      String itemId = rawItemId == null ? "" : rawItemId.trim();
+      if (materialCount > 0 && itemId.isEmpty()) {
+        throw new IllegalArgumentException(
+            prefix + "materialItemId must not be blank when materialCount > 0");
+      }
+      if (materialCount == 0 && !itemId.isEmpty()) {
+        throw new IllegalArgumentException(
+            prefix + "materialCount must be positive when materialItemId is configured");
+      }
+      if (!zeroCostAllowed && goldCost == 0L && materialCount == 0) {
+        throw new IllegalArgumentException(
+            "Zero-cost pet transform operation requires transform.zeroCostAllowed=true: " + opName);
+      }
+      Optional<MaterialCost> material =
+          materialCount > 0 ? Optional.of(new MaterialCost(itemId, materialCount)) : Optional.empty();
+      return new ParsedOpCost(goldCost, material);
+    }
+
+    private static long parseNonNegativeLong(Properties properties, String key, long defaultValue) {
+      String raw = properties.getProperty(key);
+      if (raw == null) {
+        return defaultValue;
+      }
+      String trimmed = raw.trim();
+      if (trimmed.isEmpty()) {
+        throw new IllegalArgumentException("Empty numeric value for key: " + key);
+      }
+      long value;
+      try {
+        value = Long.parseLong(trimmed);
+      } catch (NumberFormatException ex) {
+        throw new IllegalArgumentException("Invalid long value for key " + key + ": " + trimmed, ex);
+      }
+      if (value < 0L) {
+        throw new IllegalArgumentException("Negative value not allowed for key " + key + ": " + value);
+      }
+      return value;
+    }
+
+    private static int parseNonNegativeInt(Properties properties, String key, int defaultValue) {
+      String raw = properties.getProperty(key);
+      if (raw == null) {
+        return defaultValue;
+      }
+      String trimmed = raw.trim();
+      if (trimmed.isEmpty()) {
+        throw new IllegalArgumentException("Empty integer value for key: " + key);
+      }
+      int value;
+      try {
+        value = Integer.parseInt(trimmed);
+      } catch (NumberFormatException ex) {
+        throw new IllegalArgumentException("Invalid integer value for key " + key + ": " + trimmed, ex);
+      }
+      if (value < 0) {
+        throw new IllegalArgumentException("Negative value not allowed for key " + key + ": " + value);
+      }
+      return value;
+    }
+
+    private static boolean parseStrictBoolean(
+        Properties properties, String key, boolean defaultValue) {
+      String raw = properties.getProperty(key);
+      if (raw == null) {
+        return defaultValue;
+      }
+      String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+      if ("true".equals(trimmed)) {
+        return true;
+      }
+      if ("false".equals(trimmed)) {
+        return false;
+      }
+      throw new IllegalArgumentException("Invalid boolean value for key " + key + ": " + raw);
+    }
+
+    private static Set<String> parseAllowedShapes(String raw) {
+      if (raw == null || raw.isBlank()) {
+        return Set.of();
+      }
+      Set<String> shapes = new LinkedHashSet<>();
+      for (String token : raw.split(",", -1)) {
+        String shape = token.trim();
+        if (!isValidShapeId(shape)) {
+          throw new IllegalArgumentException("Invalid allowedShapeIds entry: " + token);
+        }
+        shapes.add(shape);
+      }
+      return Set.copyOf(shapes);
+    }
   }
 
   public record ServantRideState(
@@ -703,6 +890,45 @@ public final class PetAndServantLifecycleService {
      * satiety caps, evolution costs, or pet shop jackpot grades; {@code jackpotGrades} therefore
      * defaults to an empty set ({@code IsJackpot = false}) until explicitly configured.
      */
+    public LifecycleRules withTransformRules(TransformRules newTransformRules) {
+      return new LifecycleRules(
+          maxLevel,
+          levelExpThresholds,
+          defaultMaxSatiety,
+          defaultInitialSatiety,
+          maxEvolveStage,
+          evolveRules,
+          autoFeedSatietyPercent,
+          Objects.requireNonNull(newTransformRules, "transformRules"),
+          jackpotGrades);
+    }
+
+    /**
+     * Loads external {@link TransformRules} properties while preserving built-in evolution rules
+     * from {@link #defaultRules()}.
+     */
+    public static LifecycleRules fromProperties(Properties properties) {
+      return defaultRules().withTransformRules(TransformRules.fromProperties(properties));
+    }
+
+    /**
+     * Loads and validates external {@link TransformRules} from a UTF-8 {@code .properties} file
+     * while preserving built-in {@code 0xF6D6} evolution stage rules.
+     */
+    public static LifecycleRules loadFromPath(Path path) throws IOException {
+      if (path == null) {
+        throw new IllegalArgumentException("Pet lifecycle rules path must not be null");
+      }
+      if (!Files.isRegularFile(path)) {
+        throw new IOException("Pet lifecycle rules file does not exist or is not a regular file: " + path);
+      }
+      Properties props = new Properties();
+      try (Reader reader = Files.newBufferedReader(path, StandardCharsets.UTF_8)) {
+        props.load(reader);
+      }
+      return fromProperties(props);
+    }
+
     public static LifecycleRules defaultRules() {
       List<Long> thresholds = List.of(100L, 250L, 500L, 900L, 1400L, 2000L, 2700L, 3500L, 4500L);
       Map<Integer, EvolveRule> stages = new LinkedHashMap<>();
