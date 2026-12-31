@@ -4,6 +4,9 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整阶段阈值或前摇时长后须重跑 PhaseCCombatAiRegression。
 package org.jfzr.combat.ai;
 
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.function.Predicate;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 
@@ -86,6 +89,8 @@ public final class MonsterAiBrain {
   private static final long LEASH_DISENGAGE_COOLDOWN_MS = 1500L;
   private static final double PATROL_RADIUS = 120.0;
   private static final double ATTACK_HIT_WINDOW_FACTOR = 1.15;
+  public static final int MAX_THREAT_ENTRIES = 64;
+  private static final double DISENGAGE_RANGE_FACTOR = 1.4;
   private static final double MAX_HOME_LEASH_FACTOR = 1.6;
   private static final double HOME_ARRIVAL_RADIUS = 10.0;
 
@@ -116,6 +121,8 @@ public final class MonsterAiBrain {
   private boolean counterWindow;
   private boolean lastAttackInHitWindow;
   private String currentSkillId = "";
+  private final LinkedHashMap<Integer, Double> threatTable = new LinkedHashMap<>();
+  private int currentTargetSerial;
 
   public MonsterAiBrain(
       int serial, Tier tier, double startX, double startZ, double maxHp, long nowMs) {
@@ -218,6 +225,235 @@ public final class MonsterAiBrain {
     return Math.max(nowMs, Math.max(lastTickMs, stateEnteredMs));
   }
 
+  public AiEvent applyDamage(int attackerSerial, double amount, long nowMs) {
+    if (state != State.DEAD && Double.isFinite(amount) && amount > 0.0) {
+      addThreat(attackerSerial, amount);
+    }
+    return applyDamage(amount, nowMs);
+  }
+
+  public void addThreat(int targetSerial, double amount) {
+    if (state == State.DEAD || targetSerial <= 0 || !Double.isFinite(amount) || amount <= 0.0) {
+      return;
+    }
+    Double existing = threatTable.get(targetSerial);
+    if (existing != null) {
+      double updated = existing + amount;
+      threatTable.put(targetSerial, Double.isFinite(updated) ? updated : Double.MAX_VALUE);
+      return;
+    }
+    if (threatTable.size() >= MAX_THREAT_ENTRIES && !evictLowestThreatIfBelow(amount)) {
+      return;
+    }
+    threatTable.put(targetSerial, amount);
+  }
+
+  public void removeThreat(int targetSerial) {
+    if (targetSerial <= 0) {
+      return;
+    }
+    threatTable.remove(targetSerial);
+    if (currentTargetSerial == targetSerial) {
+      currentTargetSerial = 0;
+    }
+  }
+
+  public void clearThreat() {
+    threatTable.clear();
+    currentTargetSerial = 0;
+  }
+
+  public double threatOf(int targetSerial) {
+    if (targetSerial <= 0) {
+      return 0.0;
+    }
+    return threatTable.getOrDefault(targetSerial, 0.0);
+  }
+
+  public int threatTableSize() {
+    return threatTable.size();
+  }
+
+  public int currentTargetSerial() {
+    return currentTargetSerial;
+  }
+
+  public MonsterAiScheduler.TargetSnapshot selectTarget(
+      Collection<MonsterAiScheduler.TargetSnapshot> candidates) {
+    return selectTargetInternal(candidates, false);
+  }
+
+  private MonsterAiScheduler.TargetSnapshot selectTargetInternal(
+      Collection<MonsterAiScheduler.TargetSnapshot> candidates, boolean allowDamagedFallback) {
+    if (state == State.DEAD || candidates == null || candidates.isEmpty()) {
+      clearThreat();
+      return MonsterAiScheduler.TargetSnapshot.NONE;
+    }
+    Map<Integer, MonsterAiScheduler.TargetSnapshot> valid = collectValidCandidates(candidates);
+    double maxRange = activeTargetRange();
+    pruneInvalidThreats(valid, maxRange);
+    MonsterAiScheduler.TargetSnapshot best = pickBestInRange(valid, maxRange);
+    if (best == null && allowDamagedFallback) {
+      best = pickClosestValid(valid);
+    }
+    if (best == null) {
+      currentTargetSerial = 0;
+      return MonsterAiScheduler.TargetSnapshot.NONE;
+    }
+    currentTargetSerial = best.serial();
+    return best;
+  }
+
+  private boolean evictLowestThreatIfBelow(double incomingAmount) {
+    int lowestSerial = 0;
+    double lowestScore = Double.POSITIVE_INFINITY;
+    for (Map.Entry<Integer, Double> entry : threatTable.entrySet()) {
+      if (entry.getValue() < lowestScore) {
+        lowestScore = entry.getValue();
+        lowestSerial = entry.getKey();
+      }
+    }
+    if (lowestSerial <= 0 || incomingAmount <= lowestScore) {
+      return false;
+    }
+    threatTable.remove(lowestSerial);
+    return true;
+  }
+
+  private Map<Integer, MonsterAiScheduler.TargetSnapshot> collectValidCandidates(
+      Collection<MonsterAiScheduler.TargetSnapshot> candidates) {
+    Map<Integer, MonsterAiScheduler.TargetSnapshot> valid = new LinkedHashMap<>();
+    for (MonsterAiScheduler.TargetSnapshot candidate : candidates) {
+      if (MonsterAiScheduler.TargetSnapshot.isValid(candidate)) {
+        valid.put(candidate.serial(), candidate);
+      }
+    }
+    return valid;
+  }
+
+  private double activeTargetRange() {
+    boolean passive = state == State.IDLE || state == State.PATROL;
+    return passive ? profile.aggroRange() : profile.aggroRange() * DISENGAGE_RANGE_FACTOR;
+  }
+
+  private void pruneInvalidThreats(
+      Map<Integer, MonsterAiScheduler.TargetSnapshot> valid, double maxRange) {
+    var iterator = threatTable.entrySet().iterator();
+    while (iterator.hasNext()) {
+      int candidateSerial = iterator.next().getKey();
+      MonsterAiScheduler.TargetSnapshot snapshot = valid.get(candidateSerial);
+      if (snapshot == null || distanceTo(snapshot) > maxRange) {
+        iterator.remove();
+      }
+    }
+  }
+
+  private MonsterAiScheduler.TargetSnapshot pickBestInRange(
+      Map<Integer, MonsterAiScheduler.TargetSnapshot> valid, double maxRange) {
+    MonsterAiScheduler.TargetSnapshot bestThreat = null;
+    double bestScore = -1.0;
+    double bestThreatDist = Double.POSITIVE_INFINITY;
+    MonsterAiScheduler.TargetSnapshot closest = null;
+    double closestDist = Double.POSITIVE_INFINITY;
+    for (MonsterAiScheduler.TargetSnapshot candidate : valid.values()) {
+      double dist = distanceTo(candidate);
+      if (dist > maxRange) {
+        continue;
+      }
+      Double score = threatTable.get(candidate.serial());
+      if (score != null && isBetterThreatCandidate(score, dist, candidate.serial(),
+          bestThreat, bestScore, bestThreatDist)) {
+        bestThreat = candidate;
+        bestScore = score;
+        bestThreatDist = dist;
+      }
+      if (isCloserCandidate(dist, candidate.serial(), closest, closestDist)) {
+        closest = candidate;
+        closestDist = dist;
+      }
+    }
+    return bestThreat != null ? bestThreat : closest;
+  }
+
+  private MonsterAiScheduler.TargetSnapshot pickClosestValid(
+      Map<Integer, MonsterAiScheduler.TargetSnapshot> valid) {
+    MonsterAiScheduler.TargetSnapshot closest = null;
+    double closestDist = Double.POSITIVE_INFINITY;
+    for (MonsterAiScheduler.TargetSnapshot candidate : valid.values()) {
+      double dist = distanceTo(candidate);
+      if (isCloserCandidate(dist, candidate.serial(), closest, closestDist)) {
+        closest = candidate;
+        closestDist = dist;
+      }
+    }
+    return closest;
+  }
+
+  private static boolean isBetterThreatCandidate(
+      double score, double dist, int candidateSerial,
+      MonsterAiScheduler.TargetSnapshot currentBest, double bestScore, double bestDist) {
+    if (currentBest == null) {
+      return true;
+    }
+    int scoreCmp = Double.compare(score, bestScore);
+    if (scoreCmp != 0) {
+      return scoreCmp > 0;
+    }
+    return isCloserCandidate(dist, candidateSerial, currentBest, bestDist);
+  }
+
+  private static boolean isCloserCandidate(
+      double dist, int candidateSerial,
+      MonsterAiScheduler.TargetSnapshot currentBest, double bestDist) {
+    if (currentBest == null) {
+      return true;
+    }
+    int distCmp = Double.compare(dist, bestDist);
+    return distCmp < 0 || (distCmp == 0 && candidateSerial < currentBest.serial());
+  }
+
+  private double distanceTo(MonsterAiScheduler.TargetSnapshot target) {
+    return Math.hypot(target.x() - posX, target.z() - posZ);
+  }
+
+  private boolean isInDamagedPursuit(long nowMs) {
+    double homeDist = Math.hypot(posX - homeX, posZ - homeZ);
+    return lastDamagedMs > NO_TIMESTAMP_MS
+        && (nowMs - lastDamagedMs) <= DAMAGED_PURSUIT_GRACE_MS
+        && homeDist <= profile.aggroRange() * MAX_HOME_LEASH_FACTOR;
+  }
+
+  public AiEvent tick(long nowMs, MonsterAiScheduler.TargetSnapshot target) {
+    if (state == State.DEAD || nowMs < lastTickMs || nowMs < stateEnteredMs) {
+      return null;
+    }
+    if (!MonsterAiScheduler.TargetSnapshot.isValid(target)) {
+      if (target != null && target.serial() > 0) {
+        removeThreat(target.serial());
+      }
+      currentTargetSerial = 0;
+      return tick(nowMs, 0.0, 0.0, false, actor -> true);
+    }
+    currentTargetSerial = target.serial();
+    return tick(nowMs, target.x(), target.z(), true, actor -> true);
+  }
+
+  public AiEvent tick(long nowMs, Collection<MonsterAiScheduler.TargetSnapshot> candidates) {
+    return tick(nowMs, candidates, actor -> true);
+  }
+
+  AiEvent tick(long nowMs, Collection<MonsterAiScheduler.TargetSnapshot> candidates,
+      Predicate<MonsterAiBrain> reserveWindup) {
+    if (state == State.DEAD || nowMs < lastTickMs || nowMs < stateEnteredMs) {
+      return null;
+    }
+    boolean allowDamagedFallback =
+        state != State.IDLE && state != State.PATROL && isInDamagedPursuit(nowMs);
+    MonsterAiScheduler.TargetSnapshot selected =
+        selectTargetInternal(candidates, allowDamagedFallback);
+    return tick(nowMs, selected.x(), selected.z(), selected.alive(), reserveWindup);
+  }
+
   public AiEvent tick(long nowMs, double targetX, double targetZ, boolean targetAlive) {
     return tick(nowMs, targetX, targetZ, targetAlive, actor -> true);
   }
@@ -304,7 +540,7 @@ public final class MonsterAiBrain {
       return disengageToIdle(nowMs, false);
     }
     double maxHomeLeash = profile.aggroRange() * MAX_HOME_LEASH_FACTOR;
-    if (!isTargetInEngageRange(nowMs, dist)) {
+    if (homeDist > maxHomeLeash || !isTargetInEngageRange(nowMs, dist)) {
       return disengageToIdle(nowMs, true);
     }
     face(dx, dz);
@@ -328,6 +564,10 @@ public final class MonsterAiBrain {
   private AiEvent tickTelegraph(
       long nowMs, long elapsed, double dx, double dz, double dist, boolean hasTarget) {
     if (!hasTarget) {
+      aoeTelegraph = false;
+      interruptWindow = false;
+      currentSkillId = "";
+      comboStep = 0;
       return disengageToIdle(nowMs, false);
     }
     face(dx, dz);
@@ -461,6 +701,7 @@ public final class MonsterAiBrain {
       lastLeashDisengageMs = NO_TIMESTAMP_MS;
       currentSkillId = "";
       comboStep = 0;
+      clearThreat();
     }
     return new AiEvent(
         serial, profile.tier(), prev, next, phase, comboStep,
@@ -516,6 +757,7 @@ public final class MonsterAiBrain {
     counterWindow = false;
     currentSkillId = "";
     comboStep = 0;
+    clearThreat();
     returningHome = Math.hypot(posX - homeX, posZ - homeZ) > HOME_ARRIVAL_RADIUS;
     if (leashBreak) {
       lastLeashDisengageMs = nowMs;
