@@ -16,10 +16,12 @@ import java.util.Objects;
 import java.util.WeakHashMap;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.MonsterLootDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.StageLobbyStateStore;
 import org.jfzr.protocol.GroundLootCodec;
 import org.jfzr.protocol.LootPositionCodec;
 import org.jfzr.protocol.NpcClassifier;
@@ -162,18 +164,30 @@ public final class MonsterLootSync {
     }
   }
 
+  public static String resolveAndConsumeIntrusionDrop(
+      org.jfzr.data.Database database, Session clientSession, String defeatedNpcId) {
+    if (database == null || clientSession == null || clientSession.characterId() <= 0) {
+      return "";
+    }
+    P12WaveStateDao stateDao = new P12WaveStateDao(database);
+    return StageLobbyStateStore.consumeRunIntrusionDrop(
+        stateDao, clientSession.characterId(), clientSession, defeatedNpcId);
+  }
+
   private static void publishLootDeath(GameContext gameContext, Session clientSession,
       MonsterLootDao monsterLootDao, int number, String questNpcId, float[] floatArray) {
     try {
+      String intrusionDropId =
+          resolveAndConsumeIntrusionDrop(gameContext.database(), clientSession, questNpcId);
       List currentEntries = monsterLootDao.death((long) clientSession.characterId(),
           clientSession.dungeonRunId(), clientSession.currentStage(),
           gameContext.stageLicenses().difficulty(clientSession.dungeonDifficulty()),
           clientSession.combatSector(), number, questNpcId,
           floatArray[0], floatArray[1], floatArray[2]);
       emit(gameContext, clientSession, currentEntries);
-      log.info("[loot] CN death run={} sector={} npc={} serial={} drops={}",
+      log.info("[loot] CN death run={} sector={} npc={} serial={} drops={} intrusionDrop={}",
           clientSession.dungeonRunId(), clientSession.combatSector(),
-          questNpcId, number, currentEntries.size());
+          questNpcId, number, currentEntries.size(), intrusionDropId);
     } catch (Exception failure) {
       log.error("[loot] CN drop configuration failed stage={} npc={}",
           clientSession.currentStage(), questNpcId, failure);
