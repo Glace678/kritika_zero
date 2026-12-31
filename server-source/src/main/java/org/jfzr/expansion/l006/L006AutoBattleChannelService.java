@@ -1,5 +1,5 @@
 /* 【模块职责】只读实时聚合自动对战公开频道在线人数与活跃房间数，并执行 0xF9C3->0xDB71 防探测查询。
- * 【上游入口与下游输出】供 0xF9C3 路由接线调用；只读查询 p14_auto_room/p14_auto_seat/game_character 并输出 0xDB71 帧。
+ * 【上游入口与下游输出】供 0xF9C3 路由接线调用；只读查询 p14_auto_room/p14_auto_seat/game_character 并通过 L006WireCodec 输出原生 pair 0xDB71 帧。
  * 【线程模型与不变量】全程零 DDL/零 DML，支持 SQLite 只读连接与 WAL 并发读；私密/测试/隐藏/幽灵房 100% 剔除。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改聚合 SQL 或过滤规则后，运行 L006AutoBattleChannelTest 回归。
  */
@@ -20,6 +20,7 @@ import org.jfzr.expansion.l006.L006AutoBattleBroadcastCodec.ChannelEntry;
 import org.jfzr.expansion.l006.L006ChannelCatalog.ChannelDefinition;
 import org.jfzr.expansion.l006.L006ChannelRequestGuard.ChannelListRequest;
 import org.jfzr.expansion.l006.L006ChannelRequestGuard.GuardResult;
+import org.jfzr.expansion.l006.L006WireCodec.AutoBattleChannel;
 import org.jfzr.protocol.Packet;
 
 /** Read-only real-time auto-battle channel aggregator with anti-probing and rate-limit guards. */
@@ -68,6 +69,10 @@ public final class L006AutoBattleChannelService {
     public ChannelEntry toWireEntry() {
       return new ChannelEntry(
           channelId, channelName, minCombatPower, activePlayers, activeRooms, maxRooms);
+    }
+
+    public AutoBattleChannel toWireChannel() {
+      return L006AutoBattleBroadcastCodec.toWireChannel(toWireEntry());
     }
   }
 
