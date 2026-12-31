@@ -44,6 +44,11 @@ public final class StockIdentity {
       + " FROM character_inventory WHERE id=? AND character_id=?";
   private static final String CHECK_ROW = "SELECT count(*) FROM character_inventory "
       + "WHERE character_id=? AND " + SERIAL + "=? AND stack_count=? AND item_id=?";
+  private static final String COUNT_INVENTORY_BY_UID =
+      "SELECT count(*) FROM character_inventory WHERE " + SERIAL + "=?";
+  private static final String CHECK_BUYBACK_ROW = "SELECT count(*) FROM track2_merchant_sale "
+      + "WHERE id=? AND owner=? AND was_full=1 AND item_id=? "
+      + "AND ((COALESCE(serial_hi,0)<<32) | (serial_lo & 4294967295))=?";
 
   private StockIdentity() {}
 
@@ -97,6 +102,24 @@ public final class StockIdentity {
     verify(connection, uid, expected);
     if (remaining < 0 || scalar(connection, CHECK_ROW, owner, uid, remaining, item) != expected) {
       throw new BusinessRejectionException("Stock count or owner diverged");
+    }
+  }
+
+  public static void assertSoldToBuyBack(
+      Connection connection, long owner, long uid, String item, long ticket) throws SQLException {
+    if (uid == 0 || ticket <= 0 || item == null) {
+      throw new BusinessRejectionException("Non-unique or absent stock identity");
+    }
+    if (owner <= 0) {
+      throw new BusinessRejectionException("Stock count or owner diverged");
+    }
+    verify(connection, uid, 1);
+    if (scalar(connection, COUNT_INVENTORY_BY_UID, uid) != 0) {
+      throw new BusinessRejectionException("Stock count or owner diverged");
+    }
+    if (!table(connection, "track2_merchant_sale")
+        || scalar(connection, CHECK_BUYBACK_ROW, ticket, owner, item, uid) != 1) {
+      throw new BusinessRejectionException("Non-unique or absent stock identity");
     }
   }
 
