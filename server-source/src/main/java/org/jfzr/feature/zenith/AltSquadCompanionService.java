@@ -126,8 +126,8 @@ public final class AltSquadCompanionService {
       Connection conn, long accountId, long leaderId, List<Long> companionIds, List<TacticalRole> roles)
       throws SQLException {
     validateSaveInputs(accountId, leaderId, companionIds, roles);
-    ensureSchema(conn);
     return inWriteTxn(conn, () -> {
+      ensureSchema(conn);
       CharacterSchema schema = inspectCharacterSchema(conn);
       requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
       List<CompanionMember> resolved = new ArrayList<>(companionIds.size());
@@ -141,8 +141,8 @@ public final class AltSquadCompanionService {
 
   public void clearSquad(Connection conn, long accountId, long leaderId) throws SQLException {
     validateAccountAndLeader(accountId, leaderId);
-    ensureSchema(conn);
     inWriteTxn(conn, () -> {
+      ensureSchema(conn);
       requireOwnedCharacter(conn, inspectCharacterSchema(conn), accountId, leaderId, "Leader");
       try (var del = conn.prepareStatement("DELETE FROM p14_alt_squad_preset WHERE leader_character_id = ?")) {
         del.setLong(1, leaderId);
@@ -183,15 +183,14 @@ public final class AltSquadCompanionService {
       throw new IllegalArgumentException("Connection required");
     }
     validateAccountAndLeader(accountId, leaderId);
-    if (!tableExists(conn, "p14_alt_squad_preset")) {
+    if (!tableExists(conn, "game_character")) {
       return List.of();
     }
     CharacterSchema schema = inspectCharacterSchema(conn);
     requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
-    if (isAccountBanned(conn, accountId)) {
+    if (!tableExists(conn, "p14_alt_squad_preset")) {
       return List.of();
     }
-    List<CompanionMember> out = new ArrayList<>();
     try (var ps = conn.prepareStatement(
         "SELECT companion_character_id, tactical_role FROM p14_alt_squad_preset "
             + "WHERE leader_character_id = ? ORDER BY slot ASC")) {
@@ -279,13 +278,10 @@ public final class AltSquadCompanionService {
       throw new IllegalArgumentException("Invalid assist trigger parameters");
     }
     long readyAtMs = Math.addExact(nowMs, cooldownMs);
-    if (!tableExists(conn, "p14_alt_squad_preset")
-        || !tableExists(conn, "p14_alt_squad_cooldown")
-        || (requestId != null && !tableExists(conn, "p14_alt_squad_assist_ledger"))) {
+    return inWriteTxn(conn, () -> {
       ensureSchema(conn);
-    }
-    return inWriteTxn(conn, () ->
-        executeAssistTrigger(conn, accountId, leaderId, companionId, decision, nowMs, readyAtMs, requestId));
+      return executeAssistTrigger(conn, accountId, leaderId, companionId, decision, nowMs, readyAtMs, requestId);
+    });
   }
 
   private AssistTriggerResult executeAssistTrigger(
@@ -809,10 +805,10 @@ public final class AltSquadCompanionService {
    * Computes mount banking lean angle theta = atan(v^2 * kappa / g), clamped to [-38, +38] deg.
    */
   public double computeMountLeanRadians(double speedMps, double curvatureInvM, double gravityMps2) {
-    if (!Double.isFinite(speedMps) || !Double.isFinite(curvatureInvM)) {
-      return 0.0;
+    if (!Double.isFinite(speedMps) || !Double.isFinite(curvatureInvM) || !Double.isFinite(gravityMps2)) {
+      throw new IllegalArgumentException("Mount lean parameters must be finite");
     }
-    double g = Double.isFinite(gravityMps2) && gravityMps2 > 0.1 ? gravityMps2 : 9.80665;
+    double g = gravityMps2 > 0.1 ? gravityMps2 : 9.80665;
     double raw = Math.atan((speedMps * speedMps * curvatureInvM) / g);
     if (!Double.isFinite(raw)) {
       return 0.0;
