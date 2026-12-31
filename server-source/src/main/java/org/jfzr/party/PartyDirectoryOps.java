@@ -294,11 +294,19 @@ final class PartyDirectoryOps {
     int safePageIndex = Math.max(0, pageIndex);
     long skip = (long) safePageIndex * (long) limit;
     var page = new ArrayList<PartySnapshot>();
+    var reconciles = new ArrayList<LeaderReconcile>();
     synchronized (state) {
       if (skip >= state.parties.size()) {
         return List.of();
       }
-      for (MutableParty party : state.parties.values()) {
+      for (MutableParty party : List.copyOf(state.parties.values())) {
+        LeaderReconcile reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, party);
+        if (reconcile.hasChanges()) {
+          reconciles.add(reconcile);
+        }
+        if (state.parties.get(party.serial) != party || party.members.isEmpty()) {
+          continue;
+        }
         if (!matches(state, party, region, stageHash, onlyUnlocked, keyword, difficulty)) {
           continue;
         }
@@ -312,6 +320,9 @@ final class PartyDirectoryOps {
         }
       }
     }
+    for (LeaderReconcile reconcile : reconciles) {
+      state.broadcastLeaderReconcile(reconcile);
+    }
     return List.copyOf(page);
   }
 
@@ -323,12 +334,23 @@ final class PartyDirectoryOps {
       PartyState state, String region, int stageHash, boolean onlyUnlocked,
       String keyword, int difficulty) {
     int count = 0;
+    var reconciles = new ArrayList<LeaderReconcile>();
     synchronized (state) {
-      for (MutableParty p : state.parties.values()) {
+      for (MutableParty p : List.copyOf(state.parties.values())) {
+        LeaderReconcile reconcile = PartyRuntimeService.reconcileLeaderIfOfflineLocked(state, p);
+        if (reconcile.hasChanges()) {
+          reconciles.add(reconcile);
+        }
+        if (state.parties.get(p.serial) != p || p.members.isEmpty()) {
+          continue;
+        }
         if (matches(state, p, region, stageHash, onlyUnlocked, keyword, difficulty)) {
           count++;
         }
       }
+    }
+    for (LeaderReconcile reconcile : reconciles) {
+      state.broadcastLeaderReconcile(reconcile);
     }
     return count;
   }
