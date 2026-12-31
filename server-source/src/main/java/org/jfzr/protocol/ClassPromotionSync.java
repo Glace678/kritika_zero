@@ -84,8 +84,7 @@ public final class ClassPromotionSync {
     if (character == null) {
       return;
     }
-    int skillTabIndex =
-        parseSkillTabIndex(gameContext.stageInfos().setting("promotion.skill_tab_index"));
+    int skillTabIndex = SkillGrowthSync.resolveSkillTabIndex(gameContext, (int) character.id());
     byte[] classChangedPayload =
         classChanged(character.name(), change.oldClass(), change.newClass());
     publishSkillLevels(

@@ -59,6 +59,7 @@ final class P12EntitlementTransactions {
   static final int STATUS_PENDING = 0;
   static final int STATUS_CLAIMED = 1;
   static final int STATUS_CLAIM_PAYOUT = 2;
+  static final int STATUS_VOIDED = 3;
   private static final Map<Database, Boolean> QUOTA_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final Map<Database, Boolean> POINT_LEDGER_SCHEMA_READY =
@@ -850,13 +851,52 @@ final class P12EntitlementTransactions {
       return new PrecheckResult(
           row.oidProduct(), false, CONSTRAINT_ALREADY_OWNED, quotaRemainDays, 0);
     }
+    int stepUpFailure = checkVipStepUpTransition(session, row, entitlement);
+    if (stepUpFailure != CONSTRAINT_OK) {
+      return new PrecheckResult(row.oidProduct(), false, stepUpFailure, quotaRemainDays, 0);
+    }
     return evaluateStockAndLimitsInSession(
         session, characterId, row, entitlement, quotaState, quotaRemainDays);
   }
 
+  private static int checkVipStepUpTransition(
+      PrecheckSession session, CatalogProductRow row, BuyableTarget entitlement)
+      throws SQLException {
+    if (entitlement == null
+        || entitlement.opcode() != P12EconomyService.OP_CASHSHOP_VIP_STEP_UP) {
+      return CONSTRAINT_OK;
+    }
+    var spec = P12EntitlementCatalogGuard.directSpecFor(entitlement.opcode(), row.oidProduct());
+    if (spec == null || spec.targetVipStep() <= 0) {
+      return CONSTRAINT_NOT_FOUND;
+    }
+    if (!TradeModels.tableExists(session.connection, "account_vip")) {
+      return CONSTRAINT_VIP_REQUIRED;
+    }
+    int currentStep = readAccountVipStep(session.connection, session.buyer.accountId());
+    if (currentStep >= spec.targetVipStep()) {
+      return CONSTRAINT_ALREADY_OWNED;
+    }
+    return currentStep == spec.targetVipStep() - 1 ? CONSTRAINT_OK : CONSTRAINT_VIP_REQUIRED;
+  }
+
+  private static int readAccountVipStep(Connection connection, long accountId) throws SQLException {
+    try (PreparedStatement stmt =
+        connection.prepareStatement("SELECT vip_step FROM account_vip WHERE account_id = ?")) {
+      stmt.setLong(1, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 1;
+      }
+    }
+  }
+
   private static int checkBasicAvailability(PrecheckSession session, CatalogProductRow row)
       throws SQLException {
-    if (!row.onShelf() || row.effectivePrice() <= 0L || (!row.cashUsable() && !row.goldUsable())) {
+    boolean priceAllowed =
+        row.effectivePrice() > 0L
+            || P12EntitlementCatalogGuard.isOfficialFreeDirectOffer(
+                row.sourceTable(), row.oidProduct(), row.effectivePrice());
+    if (!row.onShelf() || !priceAllowed || (!row.cashUsable() && !row.goldUsable())) {
       return CONSTRAINT_OFF_SHELF;
     }
     if (row.usableClass() != 0
@@ -923,9 +963,20 @@ final class P12EntitlementTransactions {
     }
     QuotaRule rule = entitlement != null ? entitlement.quotaRule() : null;
     if (rule != null) {
+      boolean isIntrusion = opcode == P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
+      int effectiveUsed =
+          isIntrusion && quotaState.expiresAt() > 0L && quotaState.expiresAt() <= session.nowMillis
+              ? 0
+              : quotaState.usedCount();
+      if (isIntrusion
+          && row.oidProduct() == P12EntitlementCatalogGuard.INTRUSION_RENEW_FREE_OID
+          && effectiveUsed > 0) {
+        return new PrecheckResult(
+            row.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, quotaRemainDays, 0);
+      }
       int maxCount = effectiveMaxCount(rule.defaultMaxCount(), row.purchaseLimit());
       if (maxCount > 0) {
-        int quotaRemain = maxCount - quotaState.usedCount();
+        int quotaRemain = maxCount - effectiveUsed;
         if (quotaRemain <= 0) {
           return new PrecheckResult(
               row.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, quotaRemainDays, 0);
@@ -1367,7 +1418,9 @@ final class P12EntitlementTransactions {
 
   private static long resolveEffectiveExpiresAt(
       Connection connection,
+      long accountId,
       int characterId,
+      int opcode,
       String entitlementKey,
       QuotaRule quotaRule,
       long expiresAt,
@@ -1381,6 +1434,10 @@ final class P12EntitlementTransactions {
     if (quotaRule != null) {
       QuotaState quotaState = readQuotaRow(connection, characterId, quotaRule.quotaKey());
       existing = Math.max(existing, quotaState.expiresAt());
+    }
+    if (opcode == P12EconomyService.OP_CASHSHOP_VIP_BOOST) {
+      long accountVipBoostExpMs = P12CashShop.readAccountVipBoostExpireMs(connection, accountId);
+      existing = Math.max(existing, accountVipBoostExpMs);
     }
     return Math.max(existing, now) + durationMs;
   }
@@ -1467,7 +1524,15 @@ final class P12EntitlementTransactions {
     recordGoldLedgerInTx(connection, buyer.accountId(), characterId, opcode, offer.base(), balanceAfter);
     long effectiveExpiresAt =
         resolveEffectiveExpiresAt(
-            connection, characterId, entitlementKey, quotaRule, expiresAt, durationMs, now);
+            connection,
+            buyer.accountId(),
+            characterId,
+            opcode,
+            entitlementKey,
+            quotaRule,
+            expiresAt,
+            durationMs,
+            now);
     int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, effectiveExpiresAt);
     if (quotaRule != null) {
       int effectiveMax = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
@@ -1960,7 +2025,13 @@ final class P12EntitlementTransactions {
               + "rebate_points INTEGER NOT NULL,"
               + "status TEXT NOT NULL DEFAULT 'PENDING',"
               + "created_at INTEGER NOT NULL,"
-              + "claimed_at INTEGER NOT NULL DEFAULT 0)");
+              + "claimed_at INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at INTEGER NOT NULL DEFAULT 0)");
+      if (!hasTableColumn(connection, "p12_cashshop_point_ledger", "updated_at")) {
+        st.execute(
+            "ALTER TABLE p12_cashshop_point_ledger"
+                + " ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0");
+      }
       st.execute(
           "CREATE INDEX IF NOT EXISTS idx_p12_point_ledger_acct_status"
               + " ON p12_cashshop_point_ledger(account_id, status, created_at DESC, ledger_id DESC)");
@@ -2110,7 +2181,7 @@ final class P12EntitlementTransactions {
             + " COALESCE(SUM(CASE WHEN status = 'PENDING' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(MAX(created_at), 0)"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ?";
+            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status <> 'VOIDED'";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2144,7 +2215,7 @@ final class P12EntitlementTransactions {
       stmt.setInt(2, limit);
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next()) {
-          int statusCode = "CLAIMED".equalsIgnoreCase(rows.getString(6)) ? STATUS_CLAIMED : STATUS_PENDING;
+          int statusCode = pointLedgerStatusCode(rows.getString(6));
           rowsOut.add(
               new PointRefundRow(
                   rows.getLong(1),
@@ -2237,20 +2308,30 @@ final class P12EntitlementTransactions {
       stmt.setInt(2, limit);
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next()) {
-          boolean claimed = "CLAIMED".equalsIgnoreCase(rows.getString(5));
-          long ts = claimed && rows.getLong(7) > 0L ? rows.getLong(7) : rows.getLong(6);
+          int statusCode = pointLedgerStatusCode(rows.getString(5));
+          long ts = statusCode == STATUS_CLAIMED && rows.getLong(7) > 0L ? rows.getLong(7) : rows.getLong(6);
           target.add(
               new PointListRow(
                   rows.getLong(1),
                   rows.getLong(2),
                   rows.getLong(3),
                   rows.getLong(4),
-                  claimed ? STATUS_CLAIMED : STATUS_PENDING,
+                  statusCode,
                   ts,
                   0L));
         }
       }
     }
+  }
+
+  private static int pointLedgerStatusCode(String status) {
+    if ("CLAIMED".equalsIgnoreCase(status)) {
+      return STATUS_CLAIMED;
+    }
+    if ("VOIDED".equalsIgnoreCase(status)) {
+      return STATUS_VOIDED;
+    }
+    return STATUS_PENDING;
   }
 
   static P12EconomyService.RebateClaimResult claimPendingRebatesAtomic(
@@ -2291,6 +2372,16 @@ final class P12EntitlementTransactions {
     }
     long balanceAfter = creditAccountCashPointInTx(connection, accountId, claimedPoints);
     insertClaimHistoryInTx(connection, accountId, characterId, claimedPoints, balanceAfter, claimedCount, now);
+    CashShopStore.recordCashCreditJournalInTx(
+        connection,
+        P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+        null,
+        accountId,
+        "p12_cashshop_rebate",
+        claimedPoints,
+        0L,
+        balanceAfter,
+        0L);
     return new P12EconomyService.RebateClaimResult(true, 0, claimedCount, claimedPoints, balanceAfter);
   }
 
@@ -2326,14 +2417,22 @@ final class P12EntitlementTransactions {
       throws SQLException {
     int count = 0;
     long totalPoints = 0L;
+    boolean hasUpdatedAt = hasTableColumn(connection, "p12_cashshop_point_ledger", "updated_at");
     String sql =
-        "UPDATE p12_cashshop_point_ledger SET status = 'CLAIMED', claimed_at = ?"
-            + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'";
+        hasUpdatedAt
+            ? "UPDATE p12_cashshop_point_ledger SET status = 'CLAIMED', claimed_at = ?, updated_at = ?"
+                + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'"
+            : "UPDATE p12_cashshop_point_ledger SET status = 'CLAIMED', claimed_at = ?"
+                + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       for (PendingLedgerTarget target : targets) {
-        stmt.setLong(1, now);
-        stmt.setLong(2, target.ledgerId());
-        stmt.setLong(3, accountId);
+        int idx = 1;
+        stmt.setLong(idx++, now);
+        if (hasUpdatedAt) {
+          stmt.setLong(idx++, now);
+        }
+        stmt.setLong(idx++, target.ledgerId());
+        stmt.setLong(idx, accountId);
         if (stmt.executeUpdate() == 1) {
           count++;
           totalPoints = Math.addExact(totalPoints, target.rebatePoints());

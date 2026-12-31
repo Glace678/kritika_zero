@@ -85,6 +85,7 @@ public final class SkillActions {
         SkillActionCodec.Request request = SkillActionCodec.read(packet.opcode(), packet.body());
         number = request.tab();
         request.targets().forEach(target -> entries.add(target.hash()));
+        requireLearnAllowed(clientSession);
         CharacterDao.Character currentCharacter =
             this.ctx.characters().findById((long) clientSession.characterId());
         if (currentCharacter == null) {
@@ -125,6 +126,18 @@ public final class SkillActions {
       }
 
       return true;
+    }
+  }
+
+  private void requireLearnAllowed(Session clientSession) {
+    if (!WearSync.selected(this.ctx, clientSession)) {
+      throw new IllegalArgumentException("No owned character");
+    }
+    if (!clientSession.villageEntry()) {
+      throw new IllegalArgumentException("Skill learning requires village state");
+    }
+    if (!SkillResetSync.hasLivingHp(clientSession.combatPlayerHp())) {
+      throw new IllegalArgumentException("Skill learning requires living state");
     }
   }
 

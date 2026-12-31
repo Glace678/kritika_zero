@@ -163,11 +163,35 @@ public final class FairPlayRiskRegistry {
     var iterator = bucket.entries.entrySet().iterator();
     while (iterator.hasNext()) {
       Entry eldest = iterator.next().getValue();
-      if (nowMs - eldest.lastActiveMs > idleTtlMs || bucket.entries.size() >= maxEntries) {
+      if (nowMs - eldest.lastActiveMs > idleTtlMs) {
         iterator.remove();
       } else {
         break;
       }
     }
+    while (bucket.entries.size() >= maxEntries) {
+      String victimKey = selectOverflowVictim(bucket, nowMs);
+      if (victimKey == null) {
+        break;
+      }
+      bucket.entries.remove(victimKey);
+    }
+  }
+
+  private static String selectOverflowVictim(Bucket bucket, long nowMs) {
+    String victimKey = null;
+    double lowestScore = Double.POSITIVE_INFINITY;
+    for (var item : bucket.entries.entrySet()) {
+      FairPlayEnforcementEngine engine = item.getValue().engine;
+      if (!engine.hasActiveRisk(nowMs)) {
+        return item.getKey();
+      }
+      double riskScore = engine.currentRiskScore(nowMs);
+      if (riskScore < lowestScore) {
+        lowestScore = riskScore;
+        victimKey = item.getKey();
+      }
+    }
+    return victimKey;
   }
 }

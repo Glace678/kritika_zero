@@ -292,7 +292,8 @@ public final class EnchantIsolationRegression {
         + "(401,1,11,11,8002,0,'Orb_WeaponFire',21,'RARE',0.0,3,0,1,0,NULL),"
         + "(402,1,12,12,8003,0,'Orb_MissingSdb',22,'RARE',0.0,2,0,1,0,NULL),"
         + "(403,1,13,13,8004,0,'Orb_BootSpeedRate',23,'RARE',0.0,2,0,1,0,NULL),"
-        + "(404,1,14,14,8005,0,'Orb_XmlTailFire',24,'RARE',0.0,2,0,1,0,NULL)");
+        + "(404,1,14,14,8005,0,'Orb_XmlTailFire',24,'RARE',0.0,2,0,1,0,NULL),"
+        + "(405,1,15,15,8006,0,'Sword_A',1,'RARE',100.0,1,0,0,0,NULL)");
 
     // Weapon-only fire orb must be strictly rejected on FOOT without consuming scroll.
     assertApplyRejected(db, svc, 1L, 400L, 401L,
@@ -303,14 +304,26 @@ public final class EnchantIsolationRegression {
     assertApplyRejected(db, svc, 1L, 100L, 402L,
         "scroll missing SDB enchant definition must be rejected without AttackPower fallback");
 
-    // Weapon-only fire orb succeeds on MAIN_WEAPON with exact SDB fields.
-    var fireRes = svc.applyEnchant(1L, 100L, 401L, 1, new Random(77));
+    // Weapon-only fire orb succeeds on MAIN_WEAPON at slot 0 with exact SDB fields.
+    var fireRes = svc.applyEnchant(1L, 405L, 401L, 0, new Random(77));
     check("Elemental_SoulFire".equals(fireRes.entry().enchantId())
         && "WeaponElemental_Fire".equals(fireRes.entry().statKey())
         && "ADD".equals(fireRes.entry().increaseType())
         && fireRes.entry().statValue() == 1.0f
         && fireRes.entry().relativeRate() == 0.0f,
         "weapon fire orb must persist exact SDB WeaponElemental_Fire/ADD/1.0");
+
+    // Non-zero slotIndex must be rejected without consuming scroll (single-slot enforcement).
+    long orbBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=401");
+    boolean nonZeroRejected = false;
+    try {
+      svc.applyEnchant(1L, 405L, 401L, 1, new Random(78));
+    } catch (IllegalArgumentException expected) {
+      nonZeroRejected = true;
+    }
+    check(nonZeroRejected
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=401") == orbBefore,
+        "non-zero slotIndex=1 must be rejected without consuming scroll");
 
     // RATE + (min, max) range + RelativeRate on FOOT.
     var bootRes = svc.applyEnchant(1L, 400L, 403L, 0, new Random(88));
@@ -340,12 +353,20 @@ public final class EnchantIsolationRegression {
     EnchantService xmlSvc = new EnchantService(db, xmlRoot);
     assertApplyRejected(db, xmlSvc, 1L, 400L, 404L,
         "XML weapon-only fire orb must be rejected on FOOT");
-    var xmlRes = xmlSvc.applyEnchant(1L, 100L, 404L, 2, new Random(99));
+    var xmlRes = xmlSvc.applyEnchant(1L, 405L, 404L, 0, new Random(99));
     check("XmlTail_Fire".equals(xmlRes.entry().enchantId())
         && "ElementalEnchantFire".equals(xmlRes.entry().statKey())
         && "ADD".equals(xmlRes.entry().increaseType())
         && xmlRes.entry().statValue() == 18.0f,
         "XML trailing-fragment EnchantInfo must resolve exact SDB stat");
+
+    // Legacy multi-slot rows remain readable via queryEnchantsByInstanceIds for backward compatibility.
+    exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,applied_at) "
+        + "VALUES(1,405,1,'Legacy_Slot1','Orb_WeaponFire','RARE','AttackPower','ADD',10.0,0.0,1)");
+    var legacyBatch = svc.queryEnchantsByInstanceIds(1L, List.of(405L));
+    check(legacyBatch.containsKey(405L) && legacyBatch.get(405L).size() == 2,
+        "queryEnchantsByInstanceIds must remain compatible with historical multi-slot rows");
 
     // Read-only connection on empty DB without character_item_enchants must not write DDL.
     Path roDbPath = dir.resolve("ro-empty.db");
@@ -403,8 +424,8 @@ public final class EnchantIsolationRegression {
 
     // 2. Unequipped negative slot_index=-1 must be rejected, while equipped=1, slot_index=-1 still works.
     assertApplyRejected(db, svc, 1L, 307L, 200L, "unequipped slot_index=-1 must be rejected");
-    var equippedExtra = svc.applyEnchant(1L, 101L, 200L, 1, new Random(68));
-    check(equippedExtra.entry().inventoryId() == 101L && equippedExtra.entry().slotIndex() == 1,
+    var equippedExtra = svc.applyEnchant(1L, 101L, 200L, 0, new Random(68));
+    check(equippedExtra.entry().inventoryId() == 101L && equippedExtra.entry().slotIndex() == 0,
         "equipped item with slot_index=-1 must remain enchantable");
 
     // 3. Expiration check must compare against UTC regardless of non-UTC JVM default timezone.

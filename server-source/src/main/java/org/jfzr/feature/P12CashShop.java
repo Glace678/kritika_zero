@@ -196,7 +196,7 @@ final class P12CashShop {
       return;
     }
     if (opcode == OP_CASHSHOP_CANCEL_PURCHASE) {
-      handleCancelPurchase(stateDao, characterId, packet, overrides);
+      handleCancelPurchase(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_CASHSHOP_DELETE_EXPIRED_EVENT) {
@@ -338,14 +338,19 @@ final class P12CashShop {
   }
 
   private static void handleCancelPurchase(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     long storageId = 0L;
     if (packet.bodyLength() >= 8) {
       storageId = new PacketReader(packet.body()).u64();
     } else if (packet.bodyLength() >= 4) {
       storageId = new PacketReader(packet.body()).u32();
     }
-    boolean refunded = CashShopStore.cancelPurchase(stateDao, 0L, characterId, storageId);
+    long accountId = clientSession != null ? clientSession.accountId() : 0L;
+    boolean refunded = CashShopStore.cancelPurchase(stateDao, accountId, characterId, storageId);
     overrides.put("Result", refunded ? 0 : 1);
   }
 
@@ -786,6 +791,27 @@ final class P12CashShop {
       stmt.setString(2, candidate.format(VIP_EXPIRE_FMT));
       stmt.executeUpdate();
     }
+  }
+
+  static long readAccountVipBoostExpireMs(Connection conn, long accountId) throws SQLException {
+    if (accountId <= 0L || !TradeModels.tableExists(conn, "account_vip")) {
+      return 0L;
+    }
+    Set<String> cols = P12EntitlementCatalogGuard.loadColumns(conn, "account_vip");
+    String targetCol = null;
+    if (cols.contains("noble_ticket_expire")) {
+      targetCol = "noble_ticket_expire";
+    } else if (cols.contains("membership_expire")) {
+      targetCol = "membership_expire";
+    }
+    if (targetCol == null) {
+      return 0L;
+    }
+    LocalDateTime existing = readAccountVipExpire(conn, accountId, targetCol);
+    if (existing == null) {
+      return 0L;
+    }
+    return existing.atZone(DailyGrants.ZONE).toInstant().toEpochMilli();
   }
 
   private static LocalDateTime readAccountVipExpire(

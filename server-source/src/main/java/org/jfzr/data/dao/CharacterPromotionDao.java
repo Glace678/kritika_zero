@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import org.jfzr.data.Database;
+import org.jfzr.feature.SkillTabSnapshotStore;
 import org.jfzr.protocol.SdbSectorReader;
 
 public final class CharacterPromotionDao {
@@ -357,6 +358,7 @@ public final class CharacterPromotionDao {
     }
 
     SkillGrowthDao.synchronize(connection, grantId);
+    SkillTabSnapshotStore.clearSnapshots(connection, grantId);
 
     try (PreparedStatement insertCharacterClassChange =
         connection.prepareStatement(

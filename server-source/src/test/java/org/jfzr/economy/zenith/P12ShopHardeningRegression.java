@@ -10,15 +10,20 @@ import static org.jfzr.economy.zenith.LedgerFixture.ints;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
@@ -63,6 +68,7 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioGExpiredBatchSaleRejection();
     total += verifyScenarioGMultiSourceArbitrageAndHotReload();
     total += verifyScenarioGUnimplementedCashShopFailClosed();
+    total += verifyScenarioHBatchSellFailClosedWhenStockNotApplicable();
     return total;
   }
 
@@ -992,6 +998,136 @@ public final class P12ShopHardeningRegression {
       }
       return fx.checks();
     }
+  }
+
+  private static int verifyScenarioHBatchSellFailClosedWhenStockNotApplicable() throws Exception {
+    int total = 0;
+    total += verifyBatchSellFailClosedWhenStockSyncDisabled();
+    total += verifyBatchSellFailClosedWhenGameCharacterMissing();
+    return total;
+  }
+
+  private static int verifyBatchSellFailClosedWhenStockSyncDisabled() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      var stateDao = new P12WaveStateDao(fx.db);
+      stateDao.ensureSchema(fx.observer);
+      fx.insert(1, 1, 0, 9101L, 2, 4);
+
+      int vendorHash = ItemHash.of(VENDOR);
+      byte[] validSell = buildBatchSell(vendorHash, new int[][] {{1, 0, 2}});
+      byte[] emptySell = buildBatchSell(vendorHash, new int[0][]);
+      var ch = new EmbeddedChannel();
+      String prev = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = onlineVillageSession(ch, "online-h-disabled");
+        System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
+        for (byte[] body : List.of(validSell, emptySell)) {
+          assertDirectHandleFailClosed(
+              fx, stateDao, fx.alice, new Packet(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, body));
+          assertOfflineDispatchNoSyncFrames(fx, fx.alice, body);
+          assertDirectHandleFailClosed(
+              fx, stateDao, online, LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, body));
+          assertOnlineRejected(fx, ctx, ch, online, P12InventoryTransformService.OP_SHOP_SELL_ITEMS, body);
+        }
+        fx.check(
+            fx.value("SELECT count(*) FROM p12_progression_state WHERE state_key='shop_batch_sells'") == 0,
+            "stockSync=false must not increment shop_batch_sells");
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 4,
+            "stockSync=false must not mutate inventory");
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        if (prev == null) {
+          System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+        } else {
+          System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prev);
+        }
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
+  }
+
+  private static int verifyBatchSellFailClosedWhenGameCharacterMissing() throws Exception {
+    Path dir = Files.createTempDirectory("p12-no-game-char-");
+    int checks = 0;
+    try (Database db = new Database(dir.resolve("missing_char.db").toString(), SoloBalance.from(new Properties()))) {
+      var stateDao = new P12WaveStateDao(db);
+      try (Connection conn = db.open()) {
+        stateDao.ensureSchema(conn);
+      }
+      Session offline = new Session("offline-missing-char", null, null);
+      offline.account("MissingChar");
+      offline.characterId(1);
+      offline.playerSerial(501);
+      byte[] validSell = buildBatchSell(ItemHash.of(VENDOR), new int[][] {{1, 0, 1}});
+      Map<String, Object> overrides = new HashMap<>();
+      P12InventoryTransformService.handle(
+          stateDao,
+          1,
+          offline,
+          "ShopSystem",
+          new Packet(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, validSell),
+          overrides);
+      if (!Integer.valueOf(1).equals(overrides.get("Result"))) {
+        throw new AssertionError("missing game_character must return Result=1, got " + overrides.get("Result"));
+      }
+      checks++;
+      if (overrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)
+          || overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)) {
+        throw new AssertionError("missing game_character must not schedule gold/inventory sync");
+      }
+      checks++;
+      List<Packet> dispatched = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          db, offline, new Packet(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, validSell), dispatched::add);
+      if (dispatched.stream().anyMatch(p -> p.opcode() == 9317 || p.opcode() == 60812)) {
+        throw new AssertionError("missing game_character must not emit 9317/60812 sync packets");
+      }
+      checks++;
+      try (Connection conn = db.open()) {
+        long fakeSells =
+            UnifiedGameLedgerRepository.scalar(
+                conn, "SELECT count(*) FROM p12_progression_state WHERE state_key='shop_batch_sells'");
+        if (fakeSells != 0L) {
+          throw new AssertionError("missing game_character must not increment shop_batch_sells, got " + fakeSells);
+        }
+        checks++;
+      }
+      P12WaveRouter.shutdownBatchEngine(db);
+    } finally {
+      Files.deleteIfExists(dir.resolve("missing_char.db"));
+      Files.deleteIfExists(dir.resolve("missing_char.db-wal"));
+      Files.deleteIfExists(dir.resolve("missing_char.db-shm"));
+      Files.deleteIfExists(dir);
+    }
+    return checks;
+  }
+
+  private static void assertDirectHandleFailClosed(
+      LedgerFixture fx, P12WaveStateDao stateDao, Session session, Packet packet) {
+    Map<String, Object> overrides = new HashMap<>();
+    P12InventoryTransformService.handle(stateDao, 1, session, "ShopSystem", packet, overrides);
+    fx.check(Integer.valueOf(1).equals(overrides.get("Result")), "fail-closed 0xFA1F must set Result=1");
+    fx.check(
+        !overrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        "fail-closed 0xFA1F must not mark gold sync");
+    fx.check(
+        !overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "fail-closed 0xFA1F must not mark inventory sync");
+  }
+
+  private static void assertOfflineDispatchNoSyncFrames(LedgerFixture fx, Session offline, byte[] body) {
+    List<Packet> frames = new ArrayList<>();
+    P12WaveRouter.dispatch(
+        fx.db, offline, new Packet(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, body), frames::add);
+    fx.check(
+        frames.stream().noneMatch(p -> p.opcode() == 9317 || p.opcode() == 60812),
+        "fail-closed offline 0xFA1F must not emit 9317/60812 sync packets");
   }
 
   private static Session onlineVillageSession(EmbeddedChannel ch, String sessionId) {

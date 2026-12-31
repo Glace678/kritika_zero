@@ -14,6 +14,7 @@ import org.jfzr.feature.FeatureDb.InvRow;
 public final class ReforgeCatalystJournal {
   private static final int REASSIGN = 0xCA0C;
   private static final int REIDENTIFY = 0xDAFF;
+  private static final int REIDENTIFY_ALL_IN_ONE = 0xD73C;
   private static final String ASSIGNED = """
       SELECT (COALESCE(v.item_serial_hi,0)<<32)|(v.item_serial&4294967295)
         FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
@@ -63,7 +64,7 @@ public final class ReforgeCatalystJournal {
 
   public static ReforgeCatalystJournal begin(Connection db, long owner, InvRow row, int opcode)
       throws SQLException {
-    if (opcode != REASSIGN && opcode != REIDENTIFY) {
+    if (opcode != REASSIGN && opcode != REIDENTIFY && opcode != REIDENTIFY_ALL_IN_ONE) {
       throw new IllegalArgumentException("Unsupported reforge catalyst opcode: " + opcode);
     }
     if (!StockIdentity.hasIdentityColumns(db)) {

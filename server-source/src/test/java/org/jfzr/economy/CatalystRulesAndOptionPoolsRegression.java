@@ -31,6 +31,7 @@ public final class CatalystRulesAndOptionPoolsRegression {
     testCatalystLimitsAndTargetTypes(tmp.resolve("limits.db"), res);
     testSpecializedCategoryAndNonAddPools(tmp.resolve("pools.db"), res);
     testRouterSkipsExpiredCatalystStack(tmp.resolve("router.db"), res);
+    testModifierReidentifyPoolsAndSegmentedLimits(tmp.resolve("modifiers.db"), res);
     System.out.println("ALL CATALYST SDB RULES & OPTION POOLS REGRESSION CHECKS PASSED!");
   }
 
@@ -152,7 +153,64 @@ public final class CatalystRulesAndOptionPoolsRegression {
     } finally {
       restoreProperty("jfzr.resourceRoot", prevRoot);
     }
-    System.out.println("PASS [3/3]: EconomyPacketRouter 0xDAFF 自动跳过前置过期催化剂并记账");
+    System.out.println("PASS [3/4]: EconomyPacketRouter 0xDAFF 自动跳过前置过期催化剂并记账");
+  }
+
+  private static void testModifierReidentifyPoolsAndSegmentedLimits(Path dbPath, Path res)
+      throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      createSchema(db);
+      seedBaseLimitRows(db);
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(13,'Cat_NormalSingle','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
+          + "(14,'Cat_GoodSingle','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_GOOD','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)'),"
+          + "(15,'Prot_Limited','CONSUME_TAB','','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(204,1,3,3,2004,1,'Cat_NormalSingle',13,'RARE',0.0,3,0,1,NULL,'2099-01-01 00:00:00'),"
+          + "(205,1,4,4,2005,1,'Cat_GoodSingle',14,'RARE',0.0,3,0,1,NULL,'2099-01-01 00:00:00'),"
+          + "(206,1,5,5,2006,1,'Prot_Limited',15,'RARE',0.0,3,0,1,NULL,'2099-01-01 00:00:00')");
+      var svc = new RepairAndOptionService(db, res);
+
+      // REIDENTIFY_ALL via reidentifyWithModifiers without protector -> OptionDetails only, direct apply, no pending.
+      var normalDirect = svc.reidentifyWithModifiers(
+          1L, 0, 0, "Cat_Normal", new RepairAndOptionService.ReidentifyModifiers("", "", java.util.Map.of()), 31L, 0xD73C);
+      req(!normalDirect.pending(), "no protector must not stage pending");
+      req(queryStats(db, 101L).contains("NormalOpt=12.0") && !queryStats(db, 101L).contains("GoodOpt="),
+          "REIDENTIFY_ALL via reidentifyWithModifiers must roll OptionDetails");
+      req(queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xD73C) == 1,
+          "reidentifyWithModifiers with 0xD73C must record opcode 0xD73C in ReforgeCatalystJournal");
+
+      // REIDENTIFY (segmented) with segmented protector -> OptionDetails only, staged pending.
+      var normalStaged = svc.reidentifyWithModifiers(
+          1L, 0, 0, "Cat_NormalSingle",
+          new RepairAndOptionService.ReidentifyModifiers("Prot_Limited", "", java.util.Map.of()), 32L, 0xDAFF);
+      req(normalStaged.pending() && normalStaged.candidateOptions().containsKey("NormalOpt")
+          && !normalStaged.candidateOptions().containsKey("GoodOpt"),
+          "REIDENTIFY with segmented protector must stage OptionDetails only");
+
+      // REIDENTIFY_GOOD (segmented) without protector -> GoodOptionDetails, direct apply, clears pending.
+      var goodDirect = svc.reidentifyWithModifiers(
+          1L, 0, 0, "Cat_GoodSingle",
+          new RepairAndOptionService.ReidentifyModifiers("", "", java.util.Map.of()), 33L, 0xDAFF);
+      req(!goodDirect.pending() && queryStats(db, 101L).contains("GoodOpt=50.0"),
+          "REIDENTIFY_GOOD must roll GoodOptionDetails directly without protector");
+      req(queryLong(db, "SELECT count(*) FROM pending_reidentify_options WHERE character_id=1 AND instance_id=101") == 0,
+          "direct reidentify without protector must clear stale pending row");
+
+      // Segmented protector on RING (slot 4) with unlimited Cat_Normal -> reject & roll back both.
+      long catBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=203");
+      long protBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=206");
+      expectReject(
+          () -> svc.reidentifyWithModifiers(
+              1L, 0, 4, "Cat_Normal",
+              new RepairAndOptionService.ReidentifyModifiers("Prot_Limited", "", java.util.Map.of()), 34L, 0xD73C),
+          "WEAPON-only segmented protector on RING must reject");
+      req(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=203") == catBefore
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=206") == protBefore,
+          "rejected modifier reidentify must atomically roll back catalyst and protector");
+    }
+    System.out.println("PASS [4/4]: 修饰重鉴定真实池模式、无保护石直落、分段保护石与 0xD73C 记账");
   }
 
   private static void seedBaseLimitRows(Database db) throws Exception {

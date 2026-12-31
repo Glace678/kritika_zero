@@ -28,6 +28,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 public final class BattlePassRoyalAndReturnRegression {
   private static final byte[] EMPTY = new byte[0];
@@ -123,6 +124,8 @@ public final class BattlePassRoyalAndReturnRegression {
     testExpiredOrDepletedEntitlementBlocksPaidClaim();
     testExpiredEntitlementBlocksPreferenceFallback();
     testRoyalNotUnlockedBlocksPaidClaim();
+    testOnlineChannelEmitsSyncPushAndDowngradesOnExpiry();
+    testPutSyncBattlePassOverridesAppendsPushPackets();
     testRoyalActivationBindsActiveSeasonAndRejectsNoActiveSeason();
     testCrossSeasonEntitlementIsolationRepurchaseAndInactiveSeasonPurchaseReject();
   }
@@ -919,6 +922,70 @@ public final class BattlePassRoyalAndReturnRegression {
                     + "WHERE character_id=121 AND reward_key='S1_g2_s5'")
             == 0,
         "royal_unlocked=0 writes no progression_reward_claim row");
+  }
+
+  private void testOnlineChannelEmitsSyncPushAndDowngradesOnExpiry() throws Exception {
+    ensureDailyMissionTable();
+    long now = System.currentTimeMillis();
+    insertDailyMission(124L, "daily_online_1", "2026-12-29", 1_700_000_000L, 1_700_000_500L, 520);
+    dao.grantEntitlement(124, "battle_pass:6001", 1, now + 3_600_000L);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session onlineUser = onlineSession(124, 1024, channel);
+      List<Packet> royalFrames = dispatch(onlineUser, OP_ROYAL, EMPTY);
+      check(royalFrames.size() == 2, "online 0xF250 emits 2 frames [0x16BB, 0xF95E]");
+      check(royalFrames.get(0).opcode() == 0x16BB, "online 0xF250 frame[0] is 0x16BB");
+      check(royalFrames.get(1).opcode() == 0xF95E, "online 0xF250 frame[1] is 0xF95E");
+      Map<String, Object> royalReply =
+          P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(OP_ROYAL), royalFrames.get(0).body());
+      check(intVal(royalReply, "Result") == 0, "online 0xF250 Result=0");
+      check(longVal(royalReply, "RoyalPlayerSerial") == 1024L, "online 0xF250 RoyalPlayerSerial=1024");
+      verifySyncBattlePassWire(royalFrames.get(1).body(), 520L, 2L, Map.of(), 124L);
+
+      byte[] paidStep5 = new PacketWriter().u32(2).u32(5).toByteArray();
+      List<Packet> claimFrames = dispatch(onlineUser, OP_REWARD, paidStep5);
+      check(claimFrames.size() == 2, "online 0x9ECF emits 2 frames [0x28B5, 0xF95E]");
+      check(claimFrames.get(0).opcode() == 0x28B5, "online 0x9ECF frame[0] is 0x28B5");
+      check(claimFrames.get(1).opcode() == 0xF95E, "online 0x9ECF frame[1] is 0xF95E");
+      Map<String, Object> claimReply =
+          P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(OP_REWARD), claimFrames.get(0).body());
+      check(intVal(claimReply, "Result") == BattlePassRewardService.RESULT_OK, "online 0x9ECF Result=0");
+      verifySyncBattlePassWire(claimFrames.get(1).body(), 520L, 2L, Map.of(2, 5), 124L);
+
+      execUpdate(
+          "UPDATE p12_cashshop_entitlement SET expires_at=? "
+              + "WHERE character_id=124 AND product_key='battle_pass:6001'",
+          now - 60_000L);
+      byte[] paidStep4 = new PacketWriter().u32(2).u32(4).toByteArray();
+      List<Packet> expiredFrames = dispatch(onlineUser, OP_REWARD, paidStep4);
+      check(expiredFrames.size() == 2, "expired online 0x9ECF emits 2 frames [0x28B5, 0xF95E]");
+      check(expiredFrames.get(0).opcode() == 0x28B5, "expired online 0x9ECF frame[0] is 0x28B5");
+      check(expiredFrames.get(1).opcode() == 0xF95E, "expired online 0x9ECF frame[1] is 0xF95E");
+      Map<String, Object> expiredReply =
+          P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(OP_REWARD), expiredFrames.get(0).body());
+      check(
+          intVal(expiredReply, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED,
+          "expired online 0x9ECF returns Result=4 (RESULT_GRADE_LOCKED)");
+      verifySyncBattlePassWire(expiredFrames.get(1).body(), 520L, 1L, Map.of(2, 5), 0L);
+
+      Packet standalonePush = P12ProgressionMiscService.buildSyncBattlePassPush(dao, 124L);
+      check(standalonePush.opcode() == 0xF95E, "expired standalone buildSyncBattlePassPush opcode=0xF95E");
+      verifySyncBattlePassWire(standalonePush.body(), 520L, 1L, Map.of(2, 5), 0L);
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private void testPutSyncBattlePassOverridesAppendsPushPackets() {
+    Packet prior = new Packet(0x1234, new byte[] {1, 2});
+    Packet sync = new Packet(BattlePassRewardService.S2C_SYNC_BATTLE_PASS, new byte[] {3, 4});
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(prior));
+    BattlePassRewardService.putSyncBattlePassOverrides(overrides, 100, 1, sync);
+    Object raw = overrides.get(WorldBossQueries.PUSH_PACKETS_KEY);
+    check(raw instanceof List<?> list && list.size() == 2, "existing immutable PUSH_PACKETS_KEY preserved");
+    List<?> list = (List<?>) raw;
+    check(list.get(0) == prior && list.get(1) == sync, "sync push appended after prior packet");
   }
 
   private void testRoyalActivationBindsActiveSeasonAndRejectsNoActiveSeason() throws Exception {

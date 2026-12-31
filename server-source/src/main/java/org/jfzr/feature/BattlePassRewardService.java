@@ -24,6 +24,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 /** Server-authoritative battle-pass progress, tier entitlement, and 0x9ECF reward claim service. */
 public final class BattlePassRewardService {
@@ -240,18 +241,33 @@ public final class BattlePassRewardService {
 
   public static Packet buildSyncBattlePassPush(
       Connection conn, long characterId, SeasonConfig season, int bpPoints) throws SQLException {
+    return buildSyncBattlePassPush(conn, characterId, season, bpPoints, System.currentTimeMillis());
+  }
+
+  public static Packet buildSyncBattlePassPush(
+      Connection conn, long characterId, SeasonConfig season, int bpPoints, long nowMillis)
+      throws SQLException {
     SeasonConfig active = season == null ? resolveActiveSeason(conn) : season;
     String seasonId = active == null ? DEFAULT_SEASON : active.seasonId();
     ProgressRow progress =
         characterId > 0L && characterId <= Integer.MAX_VALUE
             ? readProgress(conn, (int) characterId, seasonId)
             : new ProgressRow(0, FREE_GRADE, false);
-    long royalOid = progress.royalUnlocked() && characterId > 0L ? characterId : 0L;
+    boolean paidEntitlementActive =
+        characterId > 0L && hasActivePaidEntitlement(conn, characterId, seasonId, nowMillis);
+    int effectiveGrade =
+        (paidEntitlementActive && progress.royalUnlocked())
+            ? Math.max(FREE_GRADE, progress.maxUnlockedGrade())
+            : FREE_GRADE;
+    long royalOid =
+        (paidEntitlementActive && progress.royalUnlocked() && characterId > 0L)
+            ? characterId
+            : 0L;
     long expiryMicros = Phase9Payloads.micros(resolveSeasonExpiryEpochSeconds(conn, seasonId));
     Map<String, Object> fields = new LinkedHashMap<>();
     fields.put("Info", "16655:17110");
     fields.put("Bp", Integer.toUnsignedLong(Math.max(0, bpPoints)));
-    fields.put("Grade", (long) progress.maxUnlockedGrade());
+    fields.put("Grade", (long) effectiveGrade);
     fields.put("RewardedLevel", buildRewardedLevelMap(conn, characterId, seasonId));
     fields.put("RoyalOidPlayer", royalOid);
     fields.put("SeasonExpiry", expiryMicros);
@@ -260,13 +276,30 @@ public final class BattlePassRewardService {
 
   static void putSyncBattlePassOverrides(
       Map<String, Object> overrides, int bpPoints, int unlockedStep, Packet syncPush) {
-    if (syncPush == null) {
+    if (overrides == null || syncPush == null) {
       return;
     }
     overrides.put(OVERRIDE_SYNC_BP_OPCODE, S2C_SYNC_BATTLE_PASS);
     overrides.put(OVERRIDE_SYNC_BP_POINTS, Math.max(0, bpPoints));
     overrides.put(OVERRIDE_SYNC_BP_STEP, Math.max(0, unlockedStep));
     overrides.put(OVERRIDE_SYNC_BP_PUSH_HEX, HexFormat.of().formatHex(syncPush.body()));
+    appendPushPacket(overrides, syncPush);
+  }
+
+  private static void appendPushPacket(Map<String, Object> overrides, Packet pushPacket) {
+    Object existing = overrides.get(WorldBossQueries.PUSH_PACKETS_KEY);
+    if (existing instanceof List<?> current) {
+      List<Packet> combined = new ArrayList<>(current.size() + 1);
+      for (Object item : current) {
+        if (item instanceof Packet packet) {
+          combined.add(packet);
+        }
+      }
+      combined.add(pushPacket);
+      overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, combined);
+      return;
+    }
+    overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(pushPacket));
   }
   static void handleRewardRequest(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
@@ -330,7 +363,7 @@ public final class BattlePassRewardService {
         code = grant.newlyClaimed() ? RESULT_OK : RESULT_ALREADY_CLAIMED;
       }
     }
-    Packet push = buildSyncBattlePassPush(conn, characterId, season, synced.bpPoints());
+    Packet push = buildSyncBattlePassPush(conn, characterId, season, synced.bpPoints(), nowMillis);
     return new ClaimOutcome(code, grant, synced.bpPoints(), progress.unlockedStep(), push);
   }
 

@@ -37,6 +37,8 @@ public final class EconomyPacketRouter {
   private static final String TRANSIENT_FAILURE = "本地交易暂时失败，请稍后重试。";
   private static final String REIDENTIFY_CANCEL_REJECT =
       "当前版本无待确认的重鉴定暂存记录，无法取消或回滚原属性。";
+  private static final String REIDENTIFY_STALE_CLEARED =
+      "原装备已不在背包或属性已变更，已自动清除失效的重鉴定暂存记录。";
   private static final Map<GameContext, RepairAndOptionService> OPTION_SERVICES =
       new WeakHashMap<>();
 
@@ -64,8 +66,9 @@ public final class EconomyPacketRouter {
     target.bind("character.mail", Scope.ALL, EconomyPacketRouter::transaction, CLAIM, DELETE);
     target.bind("character.bank", Scope.SOLO, BankSync::handle,
         0xe8df, 0xa1f5, 0xbd4d, 0x8d61, 0x6258, 0x61e5, 0xc9d5, 0xe2a8, 0xe060, 0x1996);
+    target.bind("economy.order", Scope.ALL, EconomyPacketRouter::transaction, ENCHANT);
     target.bind("economy.order", Scope.SOLO, EconomyPacketRouter::transaction,
-        CRAFT, REPAIR, ENCHANT, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0xd73c, 0x9f4c, 0x328c);
+        CRAFT, REPAIR, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0xd73c, 0x9f4c, 0x328c);
   }
 
   public static void beforeStage(Session session) {
@@ -87,8 +90,9 @@ public final class EconomyPacketRouter {
     }
 
     boolean mailOp = op == CLAIM || op == DELETE;
+    boolean requireSolo = !mailOp && op != ENCHANT;
     try {
-      int owner = EconomySession.owner(ctx, clientSession, !mailOp, !mailOp);
+      int owner = EconomySession.owner(ctx, clientSession, !mailOp, requireSolo);
       dispatch(ctx, clientSession, op, owner, packet);
     } catch (IndexOutOfBoundsException
         | IllegalArgumentException
@@ -130,8 +134,10 @@ public final class EconomyPacketRouter {
               1, java.util.List.of(), java.util.List.of(), 0, java.util.List.of()));
     } else if (op == 0xCA0C) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(1));
-    } else if (op == 0xDAFF || op == 0xD73C) {
+    } else if (op == 0xDAFF) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(1, 0, null, 0));
+    } else if (op == 0xD73C) {
+      ctx.sendPacket(clientSession, reidentifyAllInOneReply(1, null));
     } else if (op == 0x2845) {
       ctx.sendPacket(clientSession, identifyResultPacket(1));
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
@@ -203,10 +209,7 @@ public final class EconomyPacketRouter {
           handleMailMutation(ctx, clientSession, op, owner, envelopeReader(packet, 9, 9));
       case CRAFT -> handleCraft(ctx, clientSession, envelopeReader(packet, 12, 4093));
       case 0x2845 -> handleIdentify(ctx, clientSession, owner, envelopeReader(packet, 7, 7));
-      case 0x6F6B -> {
-        var req = Phase8EconomyCodec.readDisassembly(packet);
-        DisassembleSync.applyNative(ctx, clientSession, req);
-      }
+      case 0x6F6B -> handleDisassembly(ctx, clientSession, owner, packet);
       case 0xCA0C -> handleReassign(ctx, clientSession, owner, packet);
       case 0xDAFF, 0xD73C -> handleReidentify(ctx, clientSession, owner, packet);
       case 0x9F4C, 0x328C -> handleReidentifyConfirm(ctx, clientSession, owner, packet);
@@ -289,6 +292,33 @@ public final class EconomyPacketRouter {
     }
   }
 
+  private static void handleDisassembly(
+      GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
+    var req = Phase8EconomyCodec.readDisassembly(packet);
+    var targetIds = collectDisassemblyInstanceIds(ctx, owner, req);
+    DisassembleSync.applyNative(ctx, clientSession, req);
+    if (!targetIds.isEmpty()) {
+      RepairAndOptionService.clearPendingIfExists(ctx.database(), owner, targetIds);
+    }
+  }
+
+  private static List<Long> collectDisassemblyInstanceIds(
+      GameContext ctx, int owner, Phase8EconomyCodec.DisassemblyRequest req) {
+    var inventory = new FeatureDb(ctx.database()).inventory(owner);
+    var ids = new ArrayList<Long>(req.items().size());
+    for (var entry : req.items()) {
+      inventory.stream()
+          .filter(
+              row ->
+                  !row.equipped()
+                      && row.tab() == entry.tabCategory()
+                      && row.slot() == entry.slotIndex())
+          .findFirst()
+          .ifPresent(row -> ids.add(row.id()));
+    }
+    return ids;
+  }
+
   private static void handleReassign(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
     var req = Phase8EconomyCodec.readReassignOption(packet);
@@ -316,7 +346,6 @@ public final class EconomyPacketRouter {
                   req.inventorySlotIndex(),
                   req.reidentifyItemId(),
                   ThreadLocalRandom.current().nextLong());
-      optionService(ctx).clearPendingIfExists(owner, result.instance());
       if (EconomySession.same(clientSession, owner)) {
         publishReidentifyResult(
             ctx, clientSession, owner, result.instance(), result.wallet(), result.consumed());
@@ -330,21 +359,52 @@ public final class EconomyPacketRouter {
         optionService(ctx)
             .reidentifyWithModifiers(
                 owner, req.inventoryTabIndex(), req.inventorySlotIndex(),
-                req.reidentifyItemId(), modifiers, ThreadLocalRandom.current().nextLong());
+                req.reidentifyItemId(), modifiers, ThreadLocalRandom.current().nextLong(),
+                packet.opcode());
     if (EconomySession.same(clientSession, owner)) {
-      if (staged.staged()) {
+      if (staged.pending()) {
         publishConsumedRows(ctx, clientSession, staged.consumed());
         GoldSender.send(ctx, clientSession, staged.wallet());
         var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
-        ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+        Packet reply =
+            packet.opcode() == 0xD73C
+                ? reidentifyAllInOneReply(0, itemMap)
+                : Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0);
+        ctx.sendPacket(clientSession, reply);
+      } else if (packet.opcode() == 0xD73C) {
+        publishConsumedRows(ctx, clientSession, staged.consumed());
+        GoldSender.send(ctx, clientSession, staged.wallet());
+        var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
+        ctx.sendPacket(clientSession, reidentifyAllInOneReply(0, itemMap));
       } else {
-        publishReidentifyResult(
+        publishAppliedReidentify(
             ctx, clientSession, owner, staged.instance(), staged.wallet(), staged.consumed());
       }
     }
   }
 
+  private static Packet reidentifyAllInOneReply(int result, Map<String, Object> itemMap) {
+    var itemData =
+        itemMap == null
+            ? P12ItemWireHelper.ItemData.empty()
+            : P12ItemWireHelper.readItemBody(new PacketReader(NativeItemCodec.encode(itemMap)));
+    return P12ConditionalS2cCodec.encodeItemResult(
+        P12ConditionalS2cCodec.OP_REIDENTIFY_ALL_IN_ONE,
+        new P12ConditionalS2cCodec.ItemResultData(result, itemData, 0L, 0));
+  }
+
   private static void publishReidentifyResult(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      long instanceId,
+      long wallet,
+      List<RewardInventory.Removed> consumed)
+      throws Exception {
+    publishAppliedReidentify(ctx, clientSession, owner, instanceId, wallet, consumed);
+  }
+
+  private static void publishAppliedReidentify(
       GameContext ctx,
       Session clientSession,
       int owner,
@@ -410,6 +470,13 @@ public final class EconomyPacketRouter {
         return;
       }
       throw new IllegalArgumentException("No pending reidentify record");
+    }
+    if (result.status() == RepairAndOptionService.PendingConfirmStatus.STALE_CLEARED) {
+      if (EconomySession.same(clientSession, owner)) {
+        ctx.sendPacket(
+            clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_STALE_CLEARED)));
+      }
+      return;
     }
     if (EconomySession.same(clientSession, owner)) {
       publishEquipmentChange(ctx, clientSession, owner, result.instance(), result.worn());
@@ -511,11 +578,11 @@ public final class EconomyPacketRouter {
         || targetTab > Integer.MAX_VALUE
         || scrollTab > Integer.MAX_VALUE
         || wornFlag > 1
-        || enchantSlot >= EnchantService.MAX_ENCHANT_SLOTS) {
+        || enchantSlot != 0) {
       throw new IllegalArgumentException("Invalid enchant request payload");
     }
     var result =
-        new EnchantService(ctx.database())
+        enchantService(ctx)
             .applyEnchantAtSlot(
                 owner,
                 (int) targetTab,
@@ -525,21 +592,34 @@ public final class EconomyPacketRouter {
                 scrollSlot,
                 enchantSlot);
     if (EconomySession.same(clientSession, owner)) {
-      publishEnchantUpdates(ctx, clientSession, owner, result);
+      publishEnchantUpdates(ctx, clientSession, owner, (int) targetTab, targetSlot, result);
       ctx.sendPacket(
           clientSession, new Packet(ENCHANT_RESULT, new PacketWriter().u32(0).toByteArray()));
     }
   }
 
+  private static EnchantService enchantService(GameContext ctx) {
+    String root = ctx.config() != null ? ctx.config().effectiveResourceRoot() : null;
+    if (root == null || root.isBlank()) {
+      return new EnchantService(ctx.database());
+    }
+    return new EnchantService(ctx.database(), Path.of(root));
+  }
+
   private static void publishEnchantUpdates(
-      GameContext ctx, Session clientSession, int owner, EnchantService.SlotApplyResult result) {
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      int targetTab,
+      int targetSlot,
+      EnchantService.SlotApplyResult result) {
     int remaining = result.applyResult().remainingScrolls();
     List<FeatureDb.InvRow> inv =
         remaining > 0 || result.wornSlot() == null
             ? new FeatureDb(ctx.database()).inventory(owner)
             : List.of();
     publishEnchantScroll(ctx, clientSession, inv, result);
-    publishEnchantTarget(ctx, clientSession, owner, inv, result);
+    publishEnchantTarget(ctx, clientSession, owner, targetTab, targetSlot, inv, result);
   }
 
   private static void publishEnchantScroll(
@@ -568,6 +648,8 @@ public final class EconomyPacketRouter {
       GameContext ctx,
       Session clientSession,
       int owner,
+      int targetTab,
+      int targetSlot,
       List<FeatureDb.InvRow> inv,
       EnchantService.SlotApplyResult result) {
     if (result.wornSlot() == null) {
@@ -588,10 +670,42 @@ public final class EconomyPacketRouter {
       return;
     }
     clientSession.equipmentSnapshot(snap);
-    ctx.sendPacket(
-        clientSession,
-        EquipmentSync.delta(snap, role.name(), clientSession.playerSerial(), result.wornSlot(), true));
+    Packet delta =
+        snap.slotIndices().containsKey(result.wornSlot())
+            ? EquipmentSync.delta(
+                snap, role.name(), clientSession.playerSerial(), result.wornSlot(), true)
+            : buildWornSlotDelta(
+                role.name(), clientSession.playerSerial(), targetTab, targetSlot, current);
+    ctx.sendPacket(clientSession, delta);
     clientSession.equipmentPublishedRevision(snap.revision());
+  }
+
+  private static Packet buildWornSlotDelta(
+      String playerName,
+      int playerSerial,
+      int targetTab,
+      int targetSlot,
+      org.jfzr.data.dao.EquipmentSnapshot.Item item) {
+    Map<String, Object> entry =
+        Map.of(
+            "Key",
+            Map.of(
+                "Tab", Integer.toUnsignedLong(targetTab),
+                "Slot", Integer.toUnsignedLong(targetSlot)),
+            "Value",
+            InventoryItemBusiness.equipped(item));
+    return new Packet(
+        19427,
+        ActorInventoryNativeCodec.encode(
+            19427,
+            Map.of(
+                "PlayerId", playerName,
+                "Serial", Integer.toUnsignedLong(playerSerial),
+                "EquipmentChangeType", "EQUIP",
+                "EquipInfo", List.of(entry),
+                "OldSubAvatarSlots", List.of(),
+                "NewSubAvatarSlots", List.of(),
+                "AvatarSetVisualEffectInfos", List.of())));
   }
 
   private EconomyPacketRouter() {}

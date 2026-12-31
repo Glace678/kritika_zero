@@ -271,6 +271,80 @@ public final class ActorMiscRoutesRegression {
     assertZeroFakeCounters("read-only queries");
   }
 
+  private void verifyDualTabOldSkillsIsolation() throws Exception {
+    Session alice = makeSession(101, ACCOUNT_A, "Alice", null);
+    var dao = new org.jfzr.data.dao.P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    dao.runAtomic(
+        true,
+        conn -> {
+          P12ProgressionMiscService.grantExtendSkillTab(conn, 101, System.currentTimeMillis());
+          return null;
+        });
+
+    // 切至页签 1，配置独立技能集 B 与快捷栏 B
+    dispatch(alice, P12ProgressionMiscService.OP_CHANGE_SKILL_TAB,
+        new PacketWriter().u16(1).toByteArray());
+    dao.flush();
+    dao.runAtomic(
+        true,
+        conn -> {
+          try (Statement st = conn.createStatement()) {
+            st.execute("DELETE FROM character_skill WHERE character_id=101");
+            st.execute(
+                "INSERT INTO character_skill(character_id,skill_id,level,source,slot_order) VALUES"
+                    + "(101,'Skill_Arena_Dash',9,'learned',3),"
+                    + "(101,'Skill_Arena_Burst',6,'learned',1)");
+          }
+          return null;
+        });
+
+    // 切回页签 0 -> 停留在页签 0 时，0x4009(0) 返回配置 A，0x4009(1) 返回配置 B
+    dispatch(alice, P12ProgressionMiscService.OP_CHANGE_SKILL_TAB,
+        new PacketWriter().u16(0).toByteArray());
+    dao.flush();
+
+    List<Packet> tab0Reply = dispatch(
+        alice, P12ProgressionMiscService.OP_OLD_SKILLS_AND_QUICK_SLOTS,
+        new PacketWriter().u32(0).toByteArray());
+    check(tab0Reply.size() == 1, "0x4009(tab=0) must emit 1 reply");
+    Map<String, Integer> tab0Skills = decodeOldSkillsMap(tab0Reply.getFirst().body(), 2);
+    check(tab0Skills.equals(Map.of("Skill_Slash", 5, "Skill_Whirl", 3, "Skill_Passive", 2)),
+        "0x4009(tab=0) must return config A, got " + tab0Skills);
+
+    List<Packet> tab1Reply = dispatch(
+        alice, P12ProgressionMiscService.OP_OLD_SKILLS_AND_QUICK_SLOTS,
+        new PacketWriter().u32(1).toByteArray());
+    check(tab1Reply.size() == 1, "0x4009(tab=1) must emit 1 reply");
+    Map<String, Integer> tab1Skills = decodeOldSkillsMap(tab1Reply.getFirst().body(), 2);
+    check(tab1Skills.equals(Map.of("Skill_Arena_Burst", 6, "Skill_Arena_Dash", 9)),
+        "0x4009(tab=1) must return config B, got " + tab1Skills);
+    assertZeroFakeCounters("dual-tab 0x4009 isolation");
+  }
+
+  private Map<String, Integer> decodeOldSkillsMap(byte[] body, int expectedSlots) {
+    SocialBody r = new SocialBody(new Packet(0, body));
+    check(r.number() == 0, "OldSkillsAndQuickSlots Result must be 0");
+    check(r.u16() == OpcodeHash.hash16("OldSkills"), "OldSkills tag mismatch");
+    check(r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "OldSkills array type mismatch");
+    int skillCount = r.number();
+    Map<String, Integer> skills = new java.util.LinkedHashMap<>();
+    for (int i = 0; i < skillCount; i++) {
+      check(r.u16() == P12BinaryWireCodec.itemTag16(i), "OldSkills item tag mismatch");
+      check(r.u16() == ActorQueryRoutesService.SKILL_LEVEL_DATA_TYPE16, "SkillLevelData type mismatch");
+      skills.put(r.id(), r.positive());
+    }
+    check(r.u16() == OpcodeHash.hash16("OldSkillQuickSlots"), "OldSkillQuickSlots tag mismatch");
+    check(r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "OldSkillQuickSlots map type mismatch");
+    int slotCount = r.number();
+    check(slotCount == expectedSlots, "expected " + expectedSlots + " quick slots, got " + slotCount);
+    for (int i = 0; i < slotCount; i++) {
+      check(r.positive() > 0, "quick slot key must be positive");
+      r.id();
+    }
+    r.done();
+    return skills;
+  }
+
   private void verifyPracticeAndCombatRoutes() throws Exception {
     Session alice = makeSession(101, ACCOUNT_A, "Alice", null);
     bindCombatPlayer(alice);
@@ -435,6 +509,7 @@ public final class ActorMiscRoutesRegression {
       test.verifyEmptyAndQuestRejections();
       test.verifySwapAndSortSelectSlots();
       test.verifyReadOnlyQueryRoutes();
+      test.verifyDualTabOldSkillsIsolation();
       test.verifyPracticeAndCombatRoutes();
       System.out.println("{\"actorMiscRoutesAssertions\":" + test.checks.get() + ",\"status\":\"PASS\"}");
     } finally {

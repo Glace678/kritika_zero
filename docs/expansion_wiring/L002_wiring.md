@@ -57,3 +57,173 @@ LC_ALL=C.UTF-8 java -Xmx512m \
   -cp "/tmp/l002-test:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' ':')" \
   org.jfzr.expansion.L002MemoryProfileGuardTest
 ```
+
+---
+
+# L002 DevEnvGuardRouter 接线说明
+
+## 1. 模块范围
+
+本模块严格收敛于独占扩展包 `org.jfzr.expansion.l002`，负责统一收口 `DevEnvSystem` 三条高危上行协议：
+
+| C2S Opcode (Hex / Dec) | 协议名称 | 默认处置 |
+| --- | --- | --- |
+| `0x0C98` / `3224` | `ToServer::DevEnvSystem::Cheat` | 非 GM 零容忍硬拒 + `hard=true` FairPlay 取证与按策略封禁断连；GM 默认关闭 |
+| `0x88D2` / `35026` | `ToServer::DevEnvSystem::CheatOptionList` | 非 GM 硬拒 + FairPlay 取证与按策略封禁断连；GM 仅在显式调试开关开启时返回只读 `0x39E5` |
+| `0xB0DA` / `45274` | `ToServer::DevEnvSystem::CheatCommandList` | 非 GM 硬拒 + FairPlay 取证与按策略封禁断连；GM 仅在显式调试开关开启时返回只读 `0x82C5` |
+
+## 2. 次日一键接线（2 行挂载）
+
+### 方式 A：挂载到 `GameHandler.buildRoutes()`（推荐，1-2 行）
+
+在 `server-source/src/main/java/org/jfzr/handler/GameHandler.java` 的 `buildRoutes()` 中新增：
+
+```java
+import org.jfzr.expansion.l002.DevEnvGuardRouter;
+// 在 GameHandler.buildRoutes() 中 index.freeze(...) 之前追加 1 行：
+DevEnvGuardRouter.register(index, h -> h.ctx);
+```
+
+### 方式 B：挂载到 `FeatureCommandRouter.bindFeatures(index)`（复用 `RequestGroup.Registrar` 风格）
+
+在 `server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java` 的 `bindFeatures(index)` 中新增：
+
+```java
+org.jfzr.expansion.l002.DevEnvGuardRouter.register((name, scope, request, codes) ->
+    index.register(scope, name, Preparation.IMMEDIATE,
+        (h, s, p) -> requireDispatch(h, s, request.handle(h.ctx, s, p), p), codes));
+```
+
+## 3. 运行时 JVM 开关
+
+| JVM 属性 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-Djfzr.l002.devEnvDebugEnabled` | `false` | 生产默认关闭；关闭时即便 `SUPER_ADMIN`/`GM_OPERATOR` 亦硬拒并记录脱敏审计日志。仅受控测试环境可设为 `true` 返回只读诊断回执（`0xB7C5`/`0x39E5`/`0x82C5`），绝不下发 `0x3BCE`。 |
+| `-Djfzr.p9.fairplayEnforce` | `false` | 开启后且 `ServerTuning.factor(db, "enforce") >= 0.5` 时，非 GM 触碰立即写入封禁并触发 `session.revoke()` 与 `channel.close()`；关闭时仍写入 append-only `p9_fairplay_evidence` 证据链。 |
+| `-Djfzr.l002.probeHard` | `true` | 控制 `0x88D2`/`0xB0DA` 是否上报 `hard=true`（`AUTO_SUSPEND`）；设为 `false` 时上报 `weight=90, hard=false`（`QUARANTINE`）。`0x0C98` 恒定 `hard=true`。 |
+
+## 4. 构建与回归验证
+
+```bash
+# 1. 全仓编译
+JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+
+# 2. 编译并运行 L002 确定性单测
+mkdir -p /tmp/l002-test-classes
+javac --release 21 -encoding UTF-8 \
+  -cp "server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' ':')" \
+  -d /tmp/l002-test-classes \
+  server-source/src/test/java/org/jfzr/expansion/L002DevEnvCheatGuardTest.java
+LC_ALL=C.UTF-8 java -Xmx512m \
+  -cp "/tmp/l002-test-classes:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' ':')" \
+  org.jfzr.expansion.L002DevEnvCheatGuardTest
+```
+
+## 5. 回滚方案
+
+移除上述 2 行注册代码并重新运行 `JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py` 即可完整回滚；本模块未改动任何数据库迁移或存量共享类。
+
+---
+
+# L002 只读观战闭环、写隔离闸门与断线清理 — 次日最小挂载指南
+
+本模块严格位于独占包 `org.jfzr.expansion.l002`，当前阶段未修改任何存量共享 `.java` 文件。次日合入共享主干时，仅需以下最小挂载点即可完成全链路接线。
+
+## 1. 路由注册（收口 9 条 `DevEnvSystem` 上行路由）
+
+在 `server-source/src/main/java/org/jfzr/handler/GameHandler.java` 的 `buildRoutes()` 中（`bindPhaseCEAndCombatRoutes(index)` 之后）追加一行：
+
+```java
+org.jfzr.expansion.l002.DevEnvGuardRouter.register(index, h -> h.ctx);
+```
+
+或先在 `GameHandler` 构造器中绑定上下文后直接调用单参重载：
+
+```java
+// GameHandler(GameContext inputCtx, SqliteWriteBatchEngine lane)
+org.jfzr.expansion.l002.DevEnvGuardRouter.bindContext(this, inputCtx);
+
+// GameHandler.buildRoutes()
+org.jfzr.expansion.l002.DevEnvGuardRouter.register(index);
+```
+
+纳入收口的 9 条 `DevEnvSystem` 路由：
+- `0x55C3` (`21955`): `ToServer::DevEnvSystem::RequestWatchMode`（只读观战进入/退出闭环，回发 `0xE34F` 与真实线协议 `0x6B10` / `27408`）
+- `0x0C98` (`3224`): `Cheat`
+- `0x88D2` (`35026`): `CheatOptionList`
+- `0xB0DA` (`45274`): `CheatCommandList`
+- `0x084B` (`2123`): `UiMemoryProfile`
+- `0x0BE1` (`3041`): `TotalMemoryProfile`
+- `0x1659` (`5721`): `LuaAndSoundMemoryProfile`
+- `0x1CDE` (`7390`): `FileBufferMemoryProfile`
+- `0xC323` (`49955`): `CacheMemoryProfile`
+
+## 2. 前置写隔离钩子（观战态 100% 拦截 8 类写操作）
+
+在 `server-source/src/main/java/org/jfzr/handler/GameHandler.java` 的 `handlePacket(Session clientSession, Packet packet)` 分派前最顶部加入：
+
+```java
+if (!org.jfzr.expansion.l002.L002SpectatorWriteGuard.beforeDispatch(
+    clientSession, packet, this.ctx == null ? null : this.ctx.database())) {
+  return;
+}
+```
+
+拦截范围覆盖全部 8 类写操作：
+1. 攻击/命中/战斗上报（`0xA6B8`/`42680`、`0x04B1`、`0x2F74`、`0x493E`、`0x8FBC`、`0xBF6A`、`16108`、`2522`、`29041` 及 P12 战斗回报码）
+2. 施法（`43422`、`0xFEDA`、`0xF8F0`、`0xF395`）
+3. 拾取掉落（`0x825B`）
+4. 开箱/礼包/奖励/道具与背包变更（`0xB11E`、`0x1B1D`、`0xBBC1`、`0x0C66`、`0xC89D`、`0xE4DA`）
+5. 移动与 AOI 同步（`0x66DC`、`0xA8B2`、`0x1379`）
+6. 传送门/切扇区/刷波/进图（`0x65D5`、`0x75AA`、`0xD753`、`0x59CB`、`0x8C56`、`0x82C2`、`26606`、`53775`）
+7. 复活（`0xBF61`）
+8. 通关与结算（`15295`）
+
+## 3. 房间登记与频道绑定
+
+1. **频道绑定**：在 `GameHandler.onPacket` 完成 `OP_SWITCH_CHANNEL` 后，绑定当前连接频道：
+   ```java
+   org.jfzr.expansion.l002.L002WatchModeRegistry.shared()
+       .bindSessionChannel(clientSession, currentChannelId);
+   ```
+2. **存活副本房登记**：在 `StageLifecycleRouter.onStageEnter` 成功进入非城镇副本后登记房主房间策略（含频道、私密标记、密码、允许观战开关）：
+   ```java
+   org.jfzr.expansion.l002.L002WatchModeRegistry.shared()
+       .registerHostRoom(clientSession, channelId, isSecret, roomPassword, allowWatch);
+   ```
+
+## 4. 全路径退出/断线/通关清理钩子（防内存泄漏与 NPE）
+
+1. **连接断开与顶号踢旧**（`GameHandler.cleanupOnlineModesOnDisconnect(Session session)`）：
+   ```java
+   org.jfzr.expansion.l002.DevEnvGuardRouter.onSessionDisconnect(
+       org.jfzr.expansion.l002.L002WatchModeRegistry.shared(),
+       session,
+       this.ctx::sendPacket);
+   ```
+2. **退回选角 / 切换角色**（`SessionGatewayRouter.unbindActiveCharacter(GameHandler game, Session session)`）：
+   ```java
+   org.jfzr.expansion.l002.DevEnvGuardRouter.onSessionDisconnect(
+       org.jfzr.expansion.l002.L002WatchModeRegistry.shared(),
+       session,
+       game.ctx::sendPacket);
+   ```
+3. **副本通关结算**（`StageClearRewards.handle(GameHandler game, Session clientSession, Packet packet)`）：
+   ```java
+   org.jfzr.expansion.l002.DevEnvGuardRouter.onHostStageClosed(
+       org.jfzr.expansion.l002.L002WatchModeRegistry.shared(),
+       clientSession,
+       game.ctx::sendPacket);
+   ```
+4. **回城 / 切图**（`StageLifecycleRouter.onReturnVillage` 与 `CrossStageTransfer` 离房前）：
+   ```java
+   org.jfzr.expansion.l002.DevEnvGuardRouter.onHostStageClosed(
+       org.jfzr.expansion.l002.L002WatchModeRegistry.shared(),
+       clientSession,
+       game.ctx::sendPacket);
+   ```
+
+## 5. 验证入口
+
+- 编译：`JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py`
+- 回归测试：`org.jfzr.expansion.L002WatchModeIsolationTest`
