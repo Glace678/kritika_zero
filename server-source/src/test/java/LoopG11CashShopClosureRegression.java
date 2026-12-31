@@ -1979,6 +1979,160 @@ public final class LoopG11CashShopClosureRegression {
     }
   }
 
+  private static Map<String, Object> dispatchCashShopOverrides(
+      P12WaveStateDao dao, Session actor, int opcode, byte[] body) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(
+        dao, actor.characterId(), actor, "CashShopSystem", new Packet(opcode, body), overrides);
+    return overrides;
+  }
+
+  private static void verifyDirectPurchaseGuardParityAndAccountBoostStacking(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("direct_guard_and_boost_stack.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
+          + " vip_step INTEGER NOT NULL DEFAULT 1, membership_expire TEXT DEFAULT '',"
+          + " noble_ticket_expire TEXT DEFAULT '')");
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 1,"
+          + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+          + " delete_at TEXT, updated_at TEXT)");
+      exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+          + " price_point INTEGER, cash_point_after INTEGER, result TEXT,"
+          + " at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      exec(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+          + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, item_count INTEGER NOT NULL DEFAULT 1,"
+          + " price INTEGER NOT NULL, discount_price INTEGER NOT NULL DEFAULT 0,"
+          + " category INTEGER NOT NULL DEFAULT 0, expire_product INTEGER NOT NULL DEFAULT 0,"
+          + " usable_class INTEGER NOT NULL DEFAULT 0, min_level INTEGER NOT NULL DEFAULT 0,"
+          + " max_level INTEGER NOT NULL DEFAULT 0, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+          + " is_gold_usable INTEGER NOT NULL DEFAULT 0, is_buyable_vip INTEGER NOT NULL DEFAULT 0,"
+          + " purchase_limit INTEGER NOT NULL DEFAULT 0, account_max_quantity INTEGER NOT NULL DEFAULT 0,"
+          + " purchase_interval INTEGER NOT NULL DEFAULT 0, limit_week TEXT NOT NULL DEFAULT '',"
+          + " limit_time TEXT NOT NULL DEFAULT '', sale_period_start TEXT NOT NULL DEFAULT '',"
+          + " sale_period_end TEXT NOT NULL DEFAULT '', sale_period_micros INTEGER NOT NULL DEFAULT 0,"
+          + " limit_product_count INTEGER NOT NULL DEFAULT 0, sold_count INTEGER NOT NULL DEFAULT 0,"
+          + " enabled INTEGER NOT NULL DEFAULT 1)");
+      exec(db, "CREATE TABLE direct_purchase_relation(parent_oid_product INTEGER NOT NULL,"
+          + " ordinal INTEGER NOT NULL, oid_product INTEGER NOT NULL, product_id TEXT NOT NULL,"
+          + " product_name TEXT NOT NULL, expire_product INTEGER NOT NULL DEFAULT 0,"
+          + " item_count INTEGER NOT NULL DEFAULT 1, price INTEGER NOT NULL,"
+          + " discount_price INTEGER NOT NULL DEFAULT 0, discount_rate INTEGER NOT NULL DEFAULT 0,"
+          + " PRIMARY KEY(parent_oid_product, ordinal))");
+
+      exec(db, "INSERT INTO account VALUES(10,'GuardAcct',100000,0),(20,'StackAcct',100000,0)");
+      exec(db, "INSERT INTO game_character VALUES"
+          + "(501,10,'LowChar',1,10,10000,0,NULL,'now'),"
+          + "(502,10,'HighChar',1,60,10000,0,NULL,'now'),"
+          + "(101,20,'StackCharA',1,60,10000,0,NULL,'now'),"
+          + "(102,20,'StackCharB',1,60,10000,0,NULL,'now')");
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+          + "discount_price,min_level,max_level,sale_period_end,purchase_limit,limit_product_count,sold_count)"
+          + " VALUES"
+          + "(105000023,'CN_Membership30days_01_Bind','疾风贵族（30天）',1500,1500,50,0,'',0,0,0),"
+          + "(104100501,'#direct#','疾风贵族白银座升级券',5800,5800,50,0,'',0,0,0),"
+          + "(104100401,'#direct#','疾风贵族加速秘药（3天）',450,450,50,0,'',0,0,0)");
+      exec(db, "INSERT INTO direct_purchase_relation(parent_oid_product,ordinal,oid_product,"
+          + "product_id,product_name,price,discount_price) VALUES"
+          + "(104100401,0,104100403,'#direct#','疾风贵族加速秘药（14天）',2100,2100)");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session low = makeSession(501, 10L, "LowChar");
+      Session high = makeSession(502, 10L, "HighChar");
+      byte[] nobleBody = new PacketWriter().u32(105000023).toByteArray();
+      byte[] step2Body = new PacketWriter().u32(104100501).toByteArray();
+      byte[] boost3dBody = new PacketWriter().u32(104100401).toByteArray();
+      byte[] boost14dBody = new PacketWriter().u32(104100403).toByteArray();
+
+      // 1. min_level=50 blocks Lv.10 across 0x0353, 0x2263, 0xA2CB, 0x4977 (direct & relation) with 0 debit
+      check(((Number) dispatch(db, low, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, nobleBody).get("Result")).intValue() == 1,
+          "0x0353 rejects 105000023 for Lv.10 when min_level=50");
+      check(((Number) dispatchCashShopOverrides(dao, low, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, nobleBody).get("Result")).intValue() == 1,
+          "0x2263 rejects 105000023 for Lv.10 when min_level=50");
+      check(((Number) dispatch(db, low, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, step2Body).get("Result")).intValue() == 1,
+          "0x0353 rejects 104100501 for Lv.10 when min_level=50");
+      check(((Number) dispatchCashShopOverrides(dao, low, P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, step2Body).get("Result")).intValue() == 1,
+          "0xA2CB rejects 104100501 for Lv.10 when min_level=50");
+      check(((Number) dispatch(db, low, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, boost14dBody).get("Result")).intValue() == 1,
+          "0x0353 rejects relation 104100403 for Lv.10 when parent min_level=50");
+      check(((Number) dispatch(db, low, P12EconomyService.OP_CASHSHOP_VIP_BOOST, boost14dBody).get("Result")).intValue() == 1,
+          "0x4977 rejects relation 104100403 for Lv.10 when parent min_level=50");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=10") == 100000L,
+          "min_level rejections deduct zero cash");
+
+      // 2. Expired sale_period_end blocks Lv.60 across 0x0353 and 0x2263 with 0 debit
+      exec(db, "UPDATE direct_purchase_product SET sale_period_end='2020-01-01 00:00:00' WHERE oid_product=105000023");
+      check(((Number) dispatch(db, high, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, nobleBody).get("Result")).intValue() == 1,
+          "0x0353 rejects 105000023 when sale_period_end expired");
+      check(((Number) dispatchCashShopOverrides(dao, high, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, nobleBody).get("Result")).intValue() == 1,
+          "0x2263 rejects 105000023 when sale_period_end expired");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=10") == 100000L,
+          "expired sale_period_end rejection deducts zero cash");
+
+      // 3. Global stock & purchase_limit enforced on 0x2263 and 0x4977 relation
+      exec(db, "UPDATE direct_purchase_product SET sale_period_end='', purchase_limit=1 WHERE oid_product=105000023");
+      check(((Number) dispatchCashShopOverrides(dao, high, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, nobleBody).get("Result")).intValue() == 0,
+          "0x2263 succeeds for Lv.60 within purchase_limit=1");
+      check(((Number) dispatch(db, high, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, nobleBody).get("Result")).intValue() == 1,
+          "0x0353 rejects 105000023 after purchase_limit=1 reached");
+      check(((Number) dispatchCashShopOverrides(dao, high, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, nobleBody).get("Result")).intValue() == 1,
+          "0x2263 rejects 105000023 after purchase_limit=1 reached");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=10") == 98500L,
+          "purchase_limit rejection deducts zero cash");
+
+      exec(db, "UPDATE direct_purchase_product SET limit_product_count=1, sold_count=1 WHERE oid_product=104100401");
+      check(((Number) dispatch(db, high, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, boost14dBody).get("Result")).intValue() == 1,
+          "0x0353 rejects relation 104100403 when parent global stock is sold out");
+      check(((Number) dispatch(db, high, P12EconomyService.OP_CASHSHOP_VIP_BOOST, boost14dBody).get("Result")).intValue() == 1,
+          "0x4977 rejects relation 104100403 when parent global stock is sold out");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=10") == 98500L,
+          "relation sold-out rejection deducts zero cash");
+
+      // 4. Cross-character same-account 0x4977 stacking: Char 101 buys 14d, Char 102 buys 3d -> +17d total
+      exec(db, "UPDATE direct_purchase_product SET min_level=0, limit_product_count=0, sold_count=0 WHERE oid_product=104100401");
+      Session charA = makeSession(101, 20L, "StackCharA");
+      Session charB = makeSession(102, 20L, "StackCharB");
+      DateTimeFormatter vipFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+      long beforeStackMs = System.currentTimeMillis();
+
+      Map<String, Object> buy14d = dispatch(db, charA, P12EconomyService.OP_CASHSHOP_VIP_BOOST, boost14dBody);
+      check(((Number) buy14d.get("Result")).intValue() == 0, "Char 101 0x4977 14d boost succeeds");
+      String expAfter14dStr = queryString(db, "SELECT noble_ticket_expire FROM account_vip WHERE account_id=20");
+      long expAfter14dMs = LocalDateTime.parse(expAfter14dStr, vipFmt).atZone(SERVER_ZONE).toInstant().toEpochMilli();
+      long dayMs = 86_400_000L;
+      check(expAfter14dMs >= beforeStackMs + 14L * dayMs - 5_000L,
+          "account_vip.noble_ticket_expire is ~14d ahead after Char 101 purchase");
+
+      Map<String, Object> buy3d = dispatch(db, charB, P12EconomyService.OP_CASHSHOP_VIP_BOOST, boost3dBody);
+      check(((Number) buy3d.get("Result")).intValue() == 0, "Char 102 0x4977 3d boost succeeds");
+      String expAfter17dStr = queryString(db, "SELECT noble_ticket_expire FROM account_vip WHERE account_id=20");
+      long expAfter17dMs = LocalDateTime.parse(expAfter17dStr, vipFmt).atZone(SERVER_ZONE).toInstant().toEpochMilli();
+      long stackedDeltaMs = expAfter17dMs - expAfter14dMs;
+      check(stackedDeltaMs >= 3L * dayMs - 5_000L && stackedDeltaMs <= 3L * dayMs + 5_000L,
+          "Char 102 3d boost extends account_vip.noble_ticket_expire by +3d (deltaMs=" + stackedDeltaMs + ")");
+      check(expAfter17dMs >= beforeStackMs + 17L * dayMs - 5_000L,
+          "account_vip.noble_ticket_expire reaches ~17d total after cross-character stacking");
+      long charBEntExp = queryLong(db,
+          "SELECT expires_at FROM p12_cashshop_entitlement WHERE character_id=102 AND product_key='entitlement_4977'");
+      check(Math.abs(charBEntExp - expAfter17dMs) < 2_000L,
+          "Char 102 entitlement expires_at matches stacked account_vip.noble_ticket_expire");
+      check(((Number) buy3d.get("BoostExpiredTime")).longValue() == expectedAppleMicros(charBEntExp),
+          "Char 102 0x4977 reply BoostExpiredTime reflects stacked ~17d expiry");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-cashshop-closure-");
     Path dbPath = dir.resolve("closure.db");
@@ -2002,6 +2156,7 @@ public final class LoopG11CashShopClosureRegression {
       verifyDirectCatalogClosure(dir);
       verifyStockDiscountAndWindowGuards(dir);
       verifyPointRebateLedgerClosure(dir);
+      verifyDirectPurchaseGuardParityAndAccountBoostStacking(dir);
 
       seedUnifiedPrecheckSchema(unifiedDb);
       verifyUnifiedPrecheckAndBatchConstraints(unifiedDb);
