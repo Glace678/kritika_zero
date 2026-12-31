@@ -25,6 +25,9 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.economy.zenith.PetFoodSelection;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedResult;
+import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedStatus;
+import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedTickResult;
 import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleException;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
@@ -52,6 +55,7 @@ public final class P12PetTransformBridge {
   private static final int SINGLE_SERIAL_BYTES = 8;
   private static final int MIN_CHANGE_SHAPE_BYTES = 12;
   private static final int MAX_CHANGE_SHAPE_BYTES = 8 + 4 + MAX_SHAPE_ID_CHARS * 2;
+  public static final String STOCK_PET_PROJECTION_SYNC_KEY = "_p12StockPetProjectionSync";
   private static final int MIN_AUTO_PET_FOOD_BYTES = 4;
   private static final int MAX_AUTO_PET_FOOD_BYTES = 516;
   private static final Map<Database, Boolean> SCHEMA_READY =
@@ -111,6 +115,32 @@ public final class P12PetTransformBridge {
     return svc == null ? Optional.empty() : svc.getPetProjection(characterId, petSerial);
   }
 
+  public static AutoFeedTickResult tickSummonedPetSatietyAndAutoFeed(
+      P12WaveStateDao dao, int characterId, int satietyLoss) {
+    return tickSummonedPetSatietyAndAutoFeed(
+        dao,
+        characterId,
+        satietyLoss,
+        PetAndServantLifecycleService.DEFAULT_AUTO_FEED_SATIETY_GAIN,
+        0L);
+  }
+
+  public static AutoFeedTickResult tickSummonedPetSatietyAndAutoFeed(
+      P12WaveStateDao dao, int characterId, int satietyLoss, int satietyGain, long expGain) {
+    if (dao == null || dao.database() == null || characterId <= 0 || satietyLoss < 0) {
+      return new AutoFeedTickResult(
+          new AutoFeedResult(AutoFeedStatus.NO_ACTIVE_PET, Optional.empty(), Optional.empty()),
+          List.of());
+    }
+    ensurePetSchemaCommitted(dao);
+    PetAndServantLifecycleService svc = new PetAndServantLifecycleService(dao.database(), activeRules);
+    return dao.runAtomic(
+        true,
+        conn ->
+            svc.tickSummonedPetSatietyAndAutoFeedInTx(
+                conn, characterId, satietyLoss, satietyGain, expGain));
+  }
+
   public static void handleEvolvePet(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> overrides) {
     byte[] payload = unwrapBody(session, packet, MIN_EVOLVE_BYTES, MAX_EVOLVE_BYTES);
@@ -127,7 +157,7 @@ public final class P12PetTransformBridge {
     overrides.put("Result", 0);
     overrides.put("EvolveType", out.value().evolveStage());
     overrides.put("RdbSerial", out.value().petSerial());
-    publishSyncKeys(overrides, out.receipt());
+    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()));
   }
 
   public static void handleTransferPetTalent(
@@ -192,7 +222,7 @@ public final class P12PetTransformBridge {
     }
     overrides.put("Result", 0);
     overrides.put("NewPercentage", out.value().statusPercentage());
-    publishSyncKeys(overrides, out.receipt());
+    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()));
   }
 
   private static TxOutcome<PetInstance> evolveTx(
@@ -342,7 +372,8 @@ public final class P12PetTransformBridge {
       throws SQLException {
     PetInstance pet = PetAndServantLifecycleService.getPetInTx(conn, characterId, petSerial)
         .orElseThrow(() -> new BusinessRejectionException("Pet not owned by character"));
-    if (PetAndServantLifecycleService.isPetInExpeditionInTx(conn, petSerial)) {
+    if (PetAndServantLifecycleService.isPetInExpeditionInTx(
+        conn, characterId, pet.petId(), petSerial)) {
       throw new BusinessRejectionException("Pet is bound to an active expedition");
     }
     return pet;
@@ -499,21 +530,29 @@ public final class P12PetTransformBridge {
     return serial > 0L ? serial : -1L;
   }
 
-  private static void finishSimple(TxOutcome<?> out, Map<String, Object> overrides) {
+  private static void finishSimple(TxOutcome<PetInstance> out, Map<String, Object> overrides) {
     if (out == null) {
       overrides.put("Result", 1);
       return;
     }
     overrides.put("Result", 0);
-    publishSyncKeys(overrides, out.receipt());
+    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()));
   }
 
   private static void publishSyncKeys(Map<String, Object> overrides, CostReceipt receipt) {
+    publishSyncKeys(overrides, receipt, null);
+  }
+
+  private static void publishSyncKeys(
+      Map<String, Object> overrides, CostReceipt receipt, PetProjection projection) {
     if (receipt.goldSpent()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
     if (!receipt.syncedSlots().isEmpty()) {
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, receipt.syncedSlots());
+    }
+    if (projection != null) {
+      overrides.put(STOCK_PET_PROJECTION_SYNC_KEY, projection);
     }
   }
 

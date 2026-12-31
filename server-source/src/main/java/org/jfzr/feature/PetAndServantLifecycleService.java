@@ -42,6 +42,7 @@ public final class PetAndServantLifecycleService {
    * Repository {@code resource-minimal/} lacks static XML for this threshold.
    */
   public static final int DEFAULT_AUTO_FEED_SATIETY_PERCENT = 50;
+  public static final int DEFAULT_AUTO_FEED_SATIETY_GAIN = 30;
 
   private static final String TABLE_PET_INSTANCE = "p19_pet_instance";
   private static final String TABLE_PET_TRANSFORM_STATE = "p19_pet_transform_state";
@@ -380,6 +381,9 @@ public final class PetAndServantLifecycleService {
 
   public record AutoFeedResult(
       AutoFeedStatus status, Optional<String> foodItemId, Optional<PetInstance> pet) {}
+
+  public record AutoFeedTickResult(
+      AutoFeedResult autoFeed, List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
 
   public record MountStatus(
       Optional<ServantRideState> servantRide, boolean ridingServant, boolean townVehicleOwned) {}
@@ -947,6 +951,12 @@ public final class PetAndServantLifecycleService {
     }
     validatePetFoodItemInTx(connection, foodItemId);
     deductInventoryItemInTx(connection, characterId, foodItemId, foodCount);
+    return applyFeedStatsInTx(connection, current, satietyGain, expGain, now);
+  }
+
+  private PetInstance applyFeedStatsInTx(
+      Connection connection, PetInstance current, int satietyGain, long expGain, long now)
+      throws SQLException {
     long nextSatietyLong = (long) current.satiety() + (long) satietyGain;
     int nextSatiety = (int) Math.min((long) current.maxSatiety(), nextSatietyLong);
     LevelProgress progress = applyExperience(current.level(), current.exp(), expGain);
@@ -961,11 +971,11 @@ public final class PetAndServantLifecycleService {
       ps.setLong(2, progress.exp());
       ps.setInt(3, nextSatiety);
       ps.setLong(4, now);
-      ps.setLong(5, petSerial);
-      ps.setLong(6, characterId);
+      ps.setLong(5, current.petSerial());
+      ps.setLong(6, current.characterId());
       if (ps.executeUpdate() != 1) {
         throw new LifecycleException(
-            Reason.DATABASE_ERROR, "Failed to update fed pet: " + petSerial);
+            Reason.DATABASE_ERROR, "Failed to update fed pet: " + current.petSerial());
       }
     }
     return new PetInstance(
@@ -1081,6 +1091,82 @@ public final class PetAndServantLifecycleService {
     PetInstance fed =
         feedPetInTx(connection, characterId, active.petSerial(), foodItemId, 1, satietyGain, expGain);
     return new AutoFeedResult(AutoFeedStatus.FED, Optional.of(foodItemId), Optional.of(fed));
+  }
+
+  public AutoFeedTickResult tickSummonedPetSatietyAndAutoFeed(
+      long characterId, int satietyLoss, int satietyGain, long expGain) {
+    requirePositive(characterId, "characterId");
+    if (satietyLoss < 0) {
+      throw new LifecycleException(Reason.INVALID_ARGUMENT, "satietyLoss must be non-negative");
+    }
+    validateGainArgs(satietyGain, expGain);
+    return inWriteTxn(
+        connection ->
+            tickSummonedPetSatietyAndAutoFeedInTx(
+                connection, characterId, satietyLoss, satietyGain, expGain));
+  }
+
+  public AutoFeedTickResult tickSummonedPetSatietyAndAutoFeedInTx(
+      Connection connection, long characterId, int satietyLoss, int satietyGain, long expGain)
+      throws SQLException {
+    Objects.requireNonNull(connection, "connection");
+    requirePositive(characterId, "characterId");
+    if (satietyLoss < 0) {
+      throw new LifecycleException(Reason.INVALID_ARGUMENT, "satietyLoss must be non-negative");
+    }
+    validateGainArgs(satietyGain, expGain);
+    Optional<PetInstance> activePet =
+        tableExists(connection, TABLE_PET_INSTANCE)
+            ? findActivePet(connection, characterId)
+            : Optional.empty();
+    if (activePet.isEmpty()) {
+      return new AutoFeedTickResult(
+          new AutoFeedResult(AutoFeedStatus.NO_ACTIVE_PET, Optional.empty(), Optional.empty()),
+          List.of());
+    }
+    PetInstance current = activePet.get();
+    if (satietyLoss > 0 && current.satiety() > 0) {
+      current = consumeSatietyInTx(connection, characterId, current.petSerial(), satietyLoss);
+    }
+    return tryAutoFeedActivePetWithSyncInTx(connection, characterId, current, satietyGain, expGain);
+  }
+
+  private AutoFeedTickResult tryAutoFeedActivePetWithSyncInTx(
+      Connection connection, long characterId, PetInstance current, int satietyGain, long expGain)
+      throws SQLException {
+    Optional<String> configuredFood = resolveAutoFeedItemInTx(connection, characterId, null);
+    if (configuredFood.isEmpty()) {
+      return new AutoFeedTickResult(
+          new AutoFeedResult(AutoFeedStatus.NOT_CONFIGURED, Optional.empty(), Optional.of(current)),
+          List.of());
+    }
+    String foodItemId = configuredFood.get();
+    if (!isBelowAutoFeedThreshold(current)) {
+      return new AutoFeedTickResult(
+          new AutoFeedResult(
+              AutoFeedStatus.ABOVE_THRESHOLD, Optional.of(foodItemId), Optional.of(current)),
+          List.of());
+    }
+    if (!tableExists(connection, "character_inventory")
+        || countAvailableInventoryInTx(connection, characterId, foodItemId) < 1L) {
+      return new AutoFeedTickResult(
+          new AutoFeedResult(
+              AutoFeedStatus.INSUFFICIENT_FOOD, Optional.of(foodItemId), Optional.of(current)),
+          List.of());
+    }
+    if (isPetInExpedition(connection, characterId, current.petId(), current.petSerial())) {
+      throw new LifecycleException(
+          Reason.PET_ON_EXPEDITION,
+          "Pet is currently bound to an active expedition: " + current.petSerial());
+    }
+    validatePetFoodItemInTx(connection, foodItemId);
+    List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
+        deductInventoryItemInTx(connection, characterId, foodItemId, 1);
+    PetInstance fed =
+        applyFeedStatsInTx(connection, current, satietyGain, expGain, nowEpochSeconds());
+    return new AutoFeedTickResult(
+        new AutoFeedResult(AutoFeedStatus.FED, Optional.of(foodItemId), Optional.of(fed)),
+        syncedSlots);
   }
 
   private Optional<String> resolveAutoFeedItemInTx(
@@ -1711,6 +1797,15 @@ public final class PetAndServantLifecycleService {
   public static boolean isPetInExpeditionInTx(Connection connection, long petSerial)
       throws SQLException {
     return petSerial > 0L && isPetInExpedition(connection, petSerial);
+  }
+
+  public static boolean isPetInExpeditionInTx(
+      Connection connection, long characterId, String petId, long petSerial) throws SQLException {
+    Objects.requireNonNull(connection, "connection");
+    if (characterId <= 0L && petSerial <= 0L) {
+      return false;
+    }
+    return isPetInExpedition(connection, characterId, petId, petSerial);
   }
 
   public static PetInstance evolvePetInTx(
@@ -2410,7 +2505,7 @@ public final class PetAndServantLifecycleService {
     return new LevelProgress(level, exp);
   }
 
-  private record InventoryStack(long rowId, int stackCount) {}
+  private record InventoryStack(long rowId, int tab, int slotIndex, int stackCount) {}
 
   private static long countAvailableInventoryInTx(
       Connection connection, long characterId, String itemId) throws SQLException {
@@ -2482,14 +2577,16 @@ public final class PetAndServantLifecycleService {
     }
   }
 
-  private static void deductInventoryItemInTx(
+  private static List<P12StockSaveBridge.InventorySlotSync> deductInventoryItemInTx(
       Connection connection, long characterId, String itemId, int requiredCount) throws SQLException {
     String expireClause =
         TradeModels.columnExists(connection, "character_inventory", "expire_time")
             ? " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))"
             : "";
+    String tabExpr =
+        hasColumn(connection, "character_inventory", "tab") ? "tab" : "0";
     String querySql =
-        "SELECT id, stack_count FROM character_inventory"
+        "SELECT id, " + tabExpr + ", slot_index, stack_count FROM character_inventory"
             + " WHERE character_id = ? AND item_id = ? AND equipped = 0 AND slot_index >= 0"
             + " AND stack_count > 0"
             + expireClause
@@ -2501,8 +2598,8 @@ public final class PetAndServantLifecycleService {
       ps.setString(2, itemId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          int count = rs.getInt(2);
-          stacks.add(new InventoryStack(rs.getLong(1), count));
+          int count = rs.getInt(4);
+          stacks.add(new InventoryStack(rs.getLong(1), rs.getInt(2), rs.getInt(3), count));
           totalAvailable += count;
         }
       }
@@ -2512,6 +2609,7 @@ public final class PetAndServantLifecycleService {
           Reason.INSUFFICIENT_ITEM,
           "Insufficient item " + itemId + ": required=" + requiredCount + ", available=" + totalAvailable);
     }
+    List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
     int remaining = requiredCount;
     for (InventoryStack stack : stacks) {
       if (remaining == 0) {
@@ -2533,6 +2631,7 @@ public final class PetAndServantLifecycleService {
                 "Concurrent inventory modification while deleting stack " + stack.rowId());
           }
         }
+        syncedSlots.add(new P12StockSaveBridge.InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
         remaining -= stack.stackCount();
       } else {
         String updateSql =
@@ -2551,9 +2650,11 @@ public final class PetAndServantLifecycleService {
                 "Concurrent inventory modification while deducting stack " + stack.rowId());
           }
         }
+        syncedSlots.add(new P12StockSaveBridge.InventorySlotSync(stack.tab(), stack.slotIndex(), 0));
         remaining = 0;
       }
     }
+    return List.copyOf(syncedSlots);
   }
 
   private static boolean defaultServantAuthorizer(
@@ -2778,33 +2879,56 @@ public final class PetAndServantLifecycleService {
     if (!tableExists(connection, TABLE_EXPLORE_PET_BINDING)) {
       return false;
     }
-    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "owner")
-        && hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "pet_id")) {
-      String sql =
-          """
-          SELECT 1
-            FROM p9_explore_pet_binding
-           WHERE owner = ?
-             AND (pet_id = ? OR (pet_serial > 0 AND pet_serial = ?))
-           LIMIT 1
-          """;
-      try (PreparedStatement ps = connection.prepareStatement(sql)) {
-        ps.setLong(1, characterId);
-        ps.setString(2, petId);
-        ps.setLong(3, petSerial);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next();
-        }
-      }
+    String activeClause =
+        hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "state")
+            ? " AND UPPER(COALESCE(state, '')) = 'ACTIVE'"
+            : "";
+    boolean hasPetId =
+        hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "pet_id")
+            && petId != null
+            && !petId.isBlank();
+    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "owner_character_id") && hasPetId) {
+      return queryExpeditionMatch(
+          connection,
+          "SELECT 1 FROM p9_explore_pet_binding"
+              + " WHERE ((pet_serial > 0 AND pet_serial = ?)"
+              + " OR (pet_serial = 0 AND owner_character_id = ? AND pet_id = ?))"
+              + activeClause
+              + " LIMIT 1",
+          petSerial,
+          characterId,
+          petId);
+    }
+    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "owner") && hasPetId) {
+      return queryExpeditionMatch(
+          connection,
+          "SELECT 1 FROM p9_explore_pet_binding"
+              + " WHERE ((pet_serial > 0 AND pet_serial = ?)"
+              + " OR (owner = ? AND pet_id = ?))"
+              + activeClause
+              + " LIMIT 1",
+          petSerial,
+          characterId,
+          petId);
+    }
+    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "character_id") && hasPetId) {
+      return queryExpeditionMatch(
+          connection,
+          "SELECT 1 FROM p9_explore_pet_binding"
+              + " WHERE ((pet_serial > 0 AND pet_serial = ?)"
+              + " OR (pet_serial = 0 AND character_id = ? AND pet_id = ?))"
+              + activeClause
+              + " LIMIT 1",
+          petSerial,
+          characterId,
+          petId);
     }
     if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "character_id")) {
       String legacySql =
-          """
-          SELECT 1
-            FROM p9_explore_pet_binding
-           WHERE character_id = ? AND pet_serial > 0 AND pet_serial = ?
-           LIMIT 1
-          """;
+          "SELECT 1 FROM p9_explore_pet_binding"
+              + " WHERE character_id = ? AND pet_serial > 0 AND pet_serial = ?"
+              + activeClause
+              + " LIMIT 1";
       try (PreparedStatement ps = connection.prepareStatement(legacySql)) {
         ps.setLong(1, characterId);
         ps.setLong(2, petSerial);
@@ -2814,9 +2938,24 @@ public final class PetAndServantLifecycleService {
       }
     }
     String fallbackSql =
-        "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial > 0 AND pet_serial = ? LIMIT 1";
+        "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial > 0 AND pet_serial = ?"
+            + activeClause
+            + " LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(fallbackSql)) {
       ps.setLong(1, petSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean queryExpeditionMatch(
+      Connection connection, String sql, long petSerial, long characterId, String petId)
+      throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, petSerial);
+      ps.setLong(2, characterId);
+      ps.setString(3, petId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
