@@ -166,6 +166,22 @@ public final class AvatarDyes {
     return cost;
   }
 
+  private static final String EXPIRE_FILTER_CLAUSE =
+      " AND (trim(coalesce(v.expire_time,''), ' ' || char(9) || char(10) || char(13))=''"
+          + " OR julianday(v.expire_time) > julianday('now'))";
+
+  private static boolean hasInventoryExpireTimeColumn(Connection connection) throws SQLException {
+    try (var statement = connection.prepareStatement("PRAGMA table_info(character_inventory)");
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   private static int applyDyeRows(
       java.sql.Connection connection,
       long cid,
@@ -175,12 +191,13 @@ public final class AvatarDyes {
       throws SQLException {
     int cost = 0;
     var touched = new HashSet<String>();
-    try (var findP =
-            connection.prepareStatement(
-                "SELECT v.id,i.Id,i.Grade,i.Dyeable,i.EquipInfo_EquipPart FROM p3_worn w JOIN"
-                    + " character_inventory v ON v.id=w.instance AND v.character_id=w.character_id"
-                    + " AND v.equipped=1 JOIN ItemInfo i ON i.row_id=v.item_row_id AND"
-                    + " i.Id=v.item_id WHERE w.character_id=? AND w.tab=? AND w.slot=?");
+    String findSql =
+        "SELECT v.id,i.Id,i.Grade,i.Dyeable,i.EquipInfo_EquipPart FROM p3_worn w JOIN"
+            + " character_inventory v ON v.id=w.instance AND v.character_id=w.character_id"
+            + " AND v.equipped=1 JOIN ItemInfo i ON i.row_id=v.item_row_id AND"
+            + " i.Id=v.item_id WHERE w.character_id=? AND w.tab=? AND w.slot=?"
+            + (hasInventoryExpireTimeColumn(connection) ? EXPIRE_FILTER_CLAUSE : "");
+    try (var findP = connection.prepareStatement(findSql);
         var old =
             connection.prepareStatement("SELECT color FROM p3_dye WHERE instance=? AND channel=?");
         var put =
