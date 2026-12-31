@@ -1,5 +1,5 @@
 /* 【模块职责】在世界领主击杀或超时瞬间一次性冻结个人与公会排位快照并提供只读查询。
- * 【上游入口与下游输出】读取 wb_instances/wb_damage_log 并结合 L017EffectiveContributionFilter_PR901 写入 l017_wb_rank_snapshots。
+ * 【上游入口与下游输出】读取 wb_instances/wb_damage_log 并复用 L017EffectiveContributionFilter + L017AntiLeechEligibilityGate 写入 l017_wb_rank_snapshots。
  * 【线程模型与不变量】WriteTxn.withFiveSecondWait + meta 主键保证单次不可变冻结；空库只读查询零建表。
  * 【安全修改指南（供人类与轻量 AI 阅读）】冻结后禁止覆盖快照行；修改后运行 L017ConcurrencyAndIdempotencyTest。
  */
@@ -12,14 +12,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import org.jfzr.data.Database;
-import org.jfzr.expansion.l017.L017EffectiveContributionFilter_PR901.GuildContribution;
-import org.jfzr.expansion.l017.L017EffectiveContributionFilter_PR901.PlayerContribution;
+import org.jfzr.expansion.l017.L017EffectiveContributionFilter.EffectiveContributor;
+import org.jfzr.expansion.l017.L017EffectiveContributionFilter.EffectiveGuildRank;
+import org.jfzr.expansion.l017.L017EffectiveContributionFilter.EffectiveSnapshot;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.world.zenithboss.WorldBossService;
 
@@ -55,21 +53,21 @@ public final class L017RankSnapshotStore {
       String reason,
       Optional<SnapshotMeta> meta) {}
 
-  private static final Comparator<GuildContribution> GUILD_ORDER =
-      Comparator.comparingLong(GuildContribution::totalDamage).reversed()
-          .thenComparingLong(GuildContribution::lastUpdatedAt)
-          .thenComparingLong(GuildContribution::guildId);
-
   private L017RankSnapshotStore() {}
 
+  public static FreezeResult freezeSnapshot(Database db, long instanceId, Instant now)
+      throws SQLException {
+    return freezeSnapshot(db, instanceId, L017AntiLeechEligibilityGate.DEFAULT, now);
+  }
+
   public static FreezeResult freezeSnapshot(
-      Database db, long instanceId, L017EffectiveContributionFilter_PR901 filter, Instant now)
+      Database db, long instanceId, L017AntiLeechEligibilityGate gate, Instant now)
       throws SQLException {
     Instant clock = now == null ? Instant.now() : now;
-    L017EffectiveContributionFilter_PR901 effectiveFilter =
-        filter == null ? L017EffectiveContributionFilter_PR901.defaultFilter() : filter;
+    L017AntiLeechEligibilityGate activeGate =
+        gate == null ? L017AntiLeechEligibilityGate.DEFAULT : gate;
     try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
-      FreezeResult result = freezeSnapshotTx(conn, instanceId, effectiveFilter, clock);
+      FreezeResult result = freezeSnapshotTx(conn, instanceId, activeGate, clock);
       tx.commit();
       return result;
     }
@@ -78,7 +76,7 @@ public final class L017RankSnapshotStore {
   static FreezeResult freezeSnapshotTx(
       Connection conn,
       long instanceId,
-      L017EffectiveContributionFilter_PR901 filter,
+      L017AntiLeechEligibilityGate gate,
       Instant now)
       throws SQLException {
     Optional<WorldBossService.BossInstance> opt = WorldBossService.findById(conn, instanceId);
@@ -96,10 +94,16 @@ public final class L017RankSnapshotStore {
       return new FreezeResult(
           false, true, "already_frozen", snapshotSummary(conn, instanceId));
     }
-    List<PlayerContribution> players = loadEffectivePlayers(conn, instanceId, filter);
-    long totalDamage = sumPlayerDamage(players);
+    L017AntiLeechEligibilityGate activeGate =
+        gate == null ? L017AntiLeechEligibilityGate.DEFAULT : gate;
+    Optional<EffectiveSnapshot> cleanedOpt =
+        L017EffectiveContributionFilter.snapshot(conn, instanceId, activeGate);
+    List<EffectiveContributor> players =
+        cleanedOpt.map(EffectiveSnapshot::contributors).orElse(List.of());
+    List<EffectiveGuildRank> guilds =
+        cleanedOpt.map(EffectiveSnapshot::guilds).orElse(List.of());
+    long totalDamage = cleanedOpt.map(EffectiveSnapshot::effectiveTotalDamage).orElse(0L);
     insertIndividualSnapshots(conn, instanceId, players, totalDamage, frozenAt);
-    List<GuildContribution> guilds = aggregateEffectiveGuilds(players, filter);
     long totalGuildDamage = sumGuildDamage(guilds);
     insertGuildSnapshots(conn, instanceId, guilds, totalGuildDamage, frozenAt);
     updateSealCounts(conn, instanceId, players.size(), guilds.size(), totalDamage);
@@ -228,58 +232,10 @@ public final class L017RankSnapshotStore {
     }
   }
 
-  private static List<PlayerContribution> loadEffectivePlayers(
-      Connection conn, long instanceId, L017EffectiveContributionFilter_PR901 filter) throws SQLException {
-    String sql =
-        "SELECT character_id, player_name, guild_id, class_type, total_damage, hit_count, updated_at"
-            + " FROM wb_damage_log WHERE instance_id=?"
-            + " ORDER BY total_damage DESC, updated_at ASC, character_id ASC";
-    List<PlayerContribution> out = new ArrayList<>();
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          PlayerContribution candidate = new PlayerContribution(
-              rs.getLong(1), rs.getString(2), rs.getLong(3),
-              rs.getInt(4), rs.getLong(5), rs.getInt(6), rs.getLong(7));
-          if (filter.isEffectivePlayer(candidate)) {
-            out.add(candidate);
-          }
-        }
-      }
-    }
-    return out;
-  }
-
-  private static List<GuildContribution> aggregateEffectiveGuilds(
-      List<PlayerContribution> players, L017EffectiveContributionFilter_PR901 filter) {
-    Map<Long, long[]> acc = new LinkedHashMap<>();
-    for (PlayerContribution p : players) {
-      if (p.guildId() <= 0L) {
-        continue;
-      }
-      long[] stats = acc.computeIfAbsent(p.guildId(), unused -> new long[] {0L, 0L, 0L});
-      stats[0] += p.totalDamage();
-      stats[1] += 1L;
-      stats[2] = Math.max(stats[2], p.updatedAt());
-    }
-    List<GuildContribution> out = new ArrayList<>();
-    for (Map.Entry<Long, long[]> entry : acc.entrySet()) {
-      long[] s = entry.getValue();
-      GuildContribution candidate =
-          new GuildContribution(entry.getKey(), s[0], (int) s[1], s[2]);
-      if (filter.isEffectiveGuild(candidate)) {
-        out.add(candidate);
-      }
-    }
-    out.sort(GUILD_ORDER);
-    return out;
-  }
-
   private static void insertIndividualSnapshots(
       Connection conn,
       long instanceId,
-      List<PlayerContribution> players,
+      List<EffectiveContributor> players,
       long totalDamage,
       long frozenAt)
       throws SQLException {
@@ -290,11 +246,10 @@ public final class L017RankSnapshotStore {
             + " VALUES(?,?,?,?,?,?,?,?,1,?,?,?)";
     int total = players.size();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < total; i++) {
-        PlayerContribution p = players.get(i);
+      for (EffectiveContributor p : players) {
         ps.setLong(1, instanceId);
         ps.setString(2, SCOPE_INDIVIDUAL);
-        ps.setInt(3, i + 1);
+        ps.setInt(3, p.rank());
         ps.setLong(4, p.characterId());
         ps.setString(5, p.playerName() == null ? "" : p.playerName());
         ps.setLong(6, p.guildId());
@@ -312,7 +267,7 @@ public final class L017RankSnapshotStore {
   private static void insertGuildSnapshots(
       Connection conn,
       long instanceId,
-      List<GuildContribution> guilds,
+      List<EffectiveGuildRank> guilds,
       long totalGuildDamage,
       long frozenAt)
       throws SQLException {
@@ -323,15 +278,14 @@ public final class L017RankSnapshotStore {
             + " VALUES(?,?,?,?,'',?,0,?,?,?,?,?)";
     int total = guilds.size();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < total; i++) {
-        GuildContribution g = guilds.get(i);
+      for (EffectiveGuildRank g : guilds) {
         ps.setLong(1, instanceId);
         ps.setString(2, SCOPE_GUILD);
-        ps.setInt(3, i + 1);
+        ps.setInt(3, g.rank());
         ps.setLong(4, g.guildId());
         ps.setLong(5, g.guildId());
         ps.setLong(6, g.totalDamage());
-        ps.setInt(7, g.memberCount());
+        ps.setInt(7, g.effectiveMemberCount());
         ps.setInt(8, total);
         ps.setInt(9, computeShareBps(g.totalDamage(), totalGuildDamage));
         ps.setLong(10, frozenAt);
@@ -396,17 +350,9 @@ public final class L017RankSnapshotStore {
         rs.getInt(9), rs.getInt(10), rs.getInt(11), rs.getLong(12));
   }
 
-  private static long sumPlayerDamage(List<PlayerContribution> players) {
+  private static long sumGuildDamage(List<EffectiveGuildRank> guilds) {
     long total = 0L;
-    for (PlayerContribution p : players) {
-      total += p.totalDamage();
-    }
-    return total;
-  }
-
-  private static long sumGuildDamage(List<GuildContribution> guilds) {
-    long total = 0L;
-    for (GuildContribution g : guilds) {
+    for (EffectiveGuildRank g : guilds) {
       total += g.totalDamage();
     }
     return total;

@@ -54,7 +54,7 @@ public final class L017IdempotentRewardLedger {
       String rejectReason) {}
 
   private static final int DEFAULT_BASE_POINTS = 100;
-  private static final int DEFAULT_FINISH_POINTS = 500;
+  static final int DEFAULT_FINISH_POINTS = 500;
 
   private L017IdempotentRewardLedger() {}
 
@@ -68,7 +68,7 @@ public final class L017IdempotentRewardLedger {
       throws SQLException {
     return claimReward(
         db, instanceId, characterId, channel, catalog,
-        L017EffectiveContributionFilter_PR901.defaultFilter(), now);
+        L017AntiLeechEligibilityGate.DEFAULT, now);
   }
 
   public static ClaimResult claimReward(
@@ -77,7 +77,7 @@ public final class L017IdempotentRewardLedger {
       long characterId,
       RewardChannel channel,
       WorldBossCatalog catalog,
-      L017EffectiveContributionFilter_PR901 filter,
+      L017AntiLeechEligibilityGate gate,
       Instant now)
       throws SQLException {
     if (characterId <= 0L || channel == null) {
@@ -87,11 +87,11 @@ public final class L017IdempotentRewardLedger {
       return rejected(channel, "catalog_unavailable", false);
     }
     Instant clock = now == null ? Instant.now() : now;
-    L017EffectiveContributionFilter_PR901 effectiveFilter =
-        filter == null ? L017EffectiveContributionFilter_PR901.defaultFilter() : filter;
+    L017AntiLeechEligibilityGate activeGate =
+        gate == null ? L017AntiLeechEligibilityGate.DEFAULT : gate;
     try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
       ClaimResult result = claimInTxn(
-          conn, instanceId, characterId, channel, catalog, effectiveFilter, clock);
+          conn, instanceId, characterId, channel, catalog, activeGate, clock);
       tx.commit();
       return result;
     } catch (RewardInventory.Full full) {
@@ -159,7 +159,7 @@ public final class L017IdempotentRewardLedger {
       long characterId,
       RewardChannel channel,
       WorldBossCatalog catalog,
-      L017EffectiveContributionFilter_PR901 filter,
+      L017AntiLeechEligibilityGate gate,
       Instant now)
       throws SQLException, RewardInventory.Full {
     Optional<WorldBossService.BossInstance> opt = WorldBossService.findById(conn, instanceId);
@@ -175,9 +175,9 @@ public final class L017IdempotentRewardLedger {
       return rejected(channel, "already_claimed", true);
     }
     if (!L017RankSnapshotStore.isFrozen(conn, instanceId)) {
-      L017RankSnapshotStore.freezeSnapshotTx(conn, instanceId, filter, now);
+      L017RankSnapshotStore.freezeSnapshotTx(conn, instanceId, gate, now);
     }
-    ResolvedGrant grant = resolveGrant(conn, inst, characterId, channel, catalog);
+    ResolvedGrant grant = resolveGrant(conn, inst, characterId, channel, catalog, gate);
     if (grant.rejectReason() != null) {
       return rejected(channel, grant.rejectReason(), false);
     }
@@ -195,7 +195,8 @@ public final class L017IdempotentRewardLedger {
       WorldBossService.BossInstance inst,
       long characterId,
       RewardChannel channel,
-      WorldBossCatalog catalog)
+      WorldBossCatalog catalog,
+      L017AntiLeechEligibilityGate gate)
       throws SQLException {
     WorldBossCatalog.Rewards tier = catalog.tiers().get(inst.bossLevel());
     if (tier == null) {
@@ -207,7 +208,12 @@ public final class L017IdempotentRewardLedger {
     Optional<SnapshotEntry> playerSnap =
         L017RankSnapshotStore.individualRank(conn, inst.instanceId(), characterId);
     if (playerSnap.isEmpty()) {
-      return new ResolvedGrant(0, 0, 0, List.of(), "no_contribution");
+      var decision = L017EffectiveContributionFilter.evaluateCharacter(
+          conn, inst.instanceId(), characterId, gate);
+      String reason = decision.eligible()
+          ? L017AntiLeechEligibilityGate.REASON_NO_CONTRIBUTION
+          : decision.reason();
+      return new ResolvedGrant(0, 0, 0, List.of(), reason);
     }
     SnapshotEntry snap = playerSnap.get();
     if (channel == RewardChannel.DAMAGE_TIER) {
@@ -273,12 +279,34 @@ public final class L017IdempotentRewardLedger {
     return List.copyOf(out);
   }
 
+  static List<WorldBossCatalog.Item> resolveCombinedItems(
+      WorldBossCatalog catalog,
+      int bossLevel,
+      int rank,
+      int guildRank,
+      boolean isFinisher,
+      long playerDamage,
+      long maxHp,
+      long totalParticipants) {
+    WorldBossCatalog.Rewards tier = catalog == null ? null : catalog.tiers().get(bossLevel);
+    if (tier == null) {
+      return List.of();
+    }
+    List<WorldBossCatalog.Item> out = new ArrayList<>();
+    if (isFinisher) {
+      addRewardItem(out, catalog, tier.finish());
+    }
+    out.addAll(resolveRankSettlementItems(catalog, tier, rank, guildRank, totalParticipants));
+    out.addAll(resolveDamageTierItems(catalog, tier, playerDamage, maxHp));
+    return List.copyOf(out);
+  }
+
   private static List<WorldBossCatalog.Item> resolveRankSettlementItems(
       WorldBossCatalog catalog,
       WorldBossCatalog.Rewards tier,
       int rank,
       int guildRank,
-      int totalParticipants) {
+      long totalParticipants) {
     List<WorldBossCatalog.Item> out = new ArrayList<>();
     for (WorldBossCatalog.RankBand band : tier.rank()) {
       if (rank >= band.range().first() && rank <= band.range().last()) {
@@ -288,8 +316,8 @@ public final class L017IdempotentRewardLedger {
     if (guildRank >= 1) {
       addRewardItem(out, catalog, tier.guild().get(guildRank));
     }
-    if (rank >= 1 && totalParticipants > 0) {
-      int percentile = (int) Math.min(100L, ((rank - 1L) * 100L) / totalParticipants + 1L);
+    int percentile = L017EffectiveContributionFilter.computePercentile(rank, totalParticipants);
+    if (percentile > 0) {
       for (WorldBossCatalog.RankBand band : tier.percentile()) {
         if (percentile >= band.range().first() && percentile <= band.range().last()) {
           addRewardItem(out, catalog, band.reward());
@@ -310,7 +338,7 @@ public final class L017IdempotentRewardLedger {
     }
   }
 
-  private static int computeRankPoints(int rank) {
+  static int computeRankPoints(int rank) {
     if (rank <= 0) {
       return 0;
     }
@@ -343,7 +371,7 @@ public final class L017IdempotentRewardLedger {
     }
   }
 
-  private static void grantInventoryItems(
+  static void grantInventoryItems(
       Connection conn, long characterId, List<WorldBossCatalog.Item> items)
       throws SQLException, RewardInventory.Full {
     for (WorldBossCatalog.Item item : items) {
@@ -360,7 +388,7 @@ public final class L017IdempotentRewardLedger {
     }
   }
 
-  private static String encodeItems(List<WorldBossCatalog.Item> items) {
+  static String encodeItems(List<WorldBossCatalog.Item> items) {
     StringBuilder sb = new StringBuilder();
     for (int i = 0; i < items.size(); i++) {
       if (i > 0) {
