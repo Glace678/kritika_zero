@@ -81,6 +81,7 @@ final class StockPetCatalog {
             1,
             offer.inventoryTab(),
             offer.maxPossessionLimit());
+    long adoptNowSeconds = Math.max(0L, nowMillis / 1000L);
     PetAndServantLifecycleService.ensureSchemaInTx(connection);
     PetAndServantLifecycleService.hatchOrAdoptPetInTx(
         connection,
@@ -88,7 +89,9 @@ final class StockPetCatalog {
         granted.uid(),
         offer.itemId(),
         lifecycleRules,
-        Math.max(0L, nowMillis / 1000L));
+        adoptNowSeconds);
+    PetAndServantLifecycleService.registerPetInventoryLinkInTx(
+        connection, characterId, granted.uid(), adoptNowSeconds);
     if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(connection)) {
       var journal =
           new UnifiedGameLedgerRepository(
