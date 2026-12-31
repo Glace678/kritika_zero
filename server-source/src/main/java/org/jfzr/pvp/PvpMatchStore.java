@@ -877,11 +877,10 @@ final class PvpMatchStore {
     return new CountdownTally(roundNumber, doneCount, activeCount, allDone);
   }
 
-  static boolean recomputeCountdownAfterMemberLeave(
-      Connection conn, int roomSerial, int characterId, long now) throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "pvp_room_round_state")
-        || !PvpMatchService.hasTable(conn, "pvp_room_countdown")) {
-      return false;
+  static void deleteCountdownMember(
+      Connection conn, int roomSerial, int characterId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "pvp_room_countdown")) {
+      return;
     }
     try (PreparedStatement del = conn.prepareStatement(
         "DELETE FROM pvp_room_countdown WHERE room_serial=? AND character_id=?")) {
@@ -889,6 +888,15 @@ final class PvpMatchStore {
       del.setInt(2, characterId);
       del.executeUpdate();
     }
+  }
+
+  static boolean recomputeCountdownAfterMemberLeave(
+      Connection conn, int roomSerial, int characterId, long now) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "pvp_room_round_state")
+        || !PvpMatchService.hasTable(conn, "pvp_room_countdown")) {
+      return false;
+    }
+    deleteCountdownMember(conn, roomSerial, characterId);
     RoundState state = loadRoundState(conn, roomSerial);
     if (state != null && !state.countdownCompleted()) {
       return evaluateCountdownCompletion(conn, roomSerial, state.roundNumber(), now).allCompleted();
