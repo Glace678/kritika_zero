@@ -958,6 +958,140 @@ public final class P12CombatReportRegression {
     } finally {
       FairPlayReportBridge.clear(session);
     }
+
+    testInventoryAuditScopingAndDirtyRows();
+  }
+
+  private static void testInventoryAuditScopingAndDirtyRows() throws Exception {
+    Path dir = Files.createTempDirectory("p12-fairplay-inv-scope-");
+    Path dbPath = dir.resolve("inv-scope.sqlite");
+    Session guiltySession = new Session("p12-inv-guilty", null, Stage.GAME);
+    guiltySession.characterId(101);
+    guiltySession.account("guilty_acc");
+    Session innocentSession = new Session("p12-inv-innocent", null, Stage.GAME);
+    innocentSession.characterId(202);
+    innocentSession.account("innocent_acc");
+    Session unboundSession = new Session("p12-inv-unbound", null, Stage.GAME);
+    unboundSession.characterId(0);
+    unboundSession.account("unbound_acc");
+    String prevFairplayEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    try (Database db = new Database(dbPath.toString())) {
+      FairPlayReportBridge.clear(guiltySession);
+      FairPlayReportBridge.clear(innocentSession);
+      FairPlayReportBridge.clear(unboundSession);
+      try (var conn = db.open();
+          var st = conn.createStatement()) {
+        FairPlayBanStore.ensureSchema(conn);
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "character_id INTEGER NOT NULL, "
+                + "item_serial INTEGER NOT NULL, "
+                + "item_serial_hi INTEGER NOT NULL)");
+        st.execute(
+            "INSERT INTO character_inventory(character_id, item_serial, item_serial_hi) VALUES "
+                + "(101, 99999, 0), (101, 99999, 0), (202, 11111, 0)");
+      }
+
+      // 场景 A：跨账号隔离与防误封
+      var innocentCollisions = FairPlayReportBridge.auditInventorySnapshot(db, innocentSession);
+      check(innocentCollisions.isEmpty(), "无辜角色 202 选角审计应返回 0 碰撞");
+      check(
+          FairPlayReportBridge.lastSignal(innocentSession) == Signal.OK,
+          "无辜角色 202 的 lastSignal 保持 Signal.OK");
+      check(
+          evidenceCount(db, "WHERE owner = 202") == 0,
+          "无辜角色 202 在 p9_fairplay_evidence 中应无记录");
+
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      Signal baseline =
+          FairPlayReportBridge.checkPosition(db, innocentSession, new float[] {0f, 0f, 0f}, 1000L);
+      check(baseline == Signal.OK, "无辜角色 202 移动基线应为 OK");
+      Signal speedSig =
+          FairPlayReportBridge.checkPosition(
+              db, innocentSession, new float[] {1200f, 0f, 0f}, 1050L);
+      check(speedSig.kind() == Signal.Kind.SPEED, "无辜角色 202 单次轻度超速应触发 SPEED");
+      check(
+          FairPlayBanStore.activeBan(db, "innocent_acc", 202L, "") == null,
+          "开启 fairplayEnforce 时单次 SPEED 不应误封无辜账号");
+      check(!innocentSession.isRevoked(), "无辜角色 202 会话未被吊销");
+
+      // 场景 B：角色内重复与跨角色复制均检出
+      var guiltyCollisions = FairPlayReportBridge.auditInventorySnapshot(db, guiltySession);
+      check(guiltyCollisions.size() == 1, "涉事角色 101 选角应检出 1 条角色内 DUPLICATE_OID");
+      check(
+          guiltyCollisions.getFirst().signal().kind() == Signal.Kind.DUPLICATE_OID,
+          "涉事角色 101 碰撞信号类型应为 DUPLICATE_OID");
+      check(
+          evidenceCount(db, "WHERE owner = 101 AND category = 'DUPLICATE_OID'") >= 1,
+          "涉事角色 101 应写入 DUPLICATE_OID 证据");
+      check(
+          evidenceCount(db, "WHERE owner = 202 AND category = 'DUPLICATE_OID'") == 0,
+          "无辜角色 202 不应被归因 DUPLICATE_OID");
+
+      try (var conn = db.open();
+          var st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory(character_id, item_serial, item_serial_hi) VALUES "
+                + "(101, 88888, 0), (202, 88888, 0)");
+      }
+      var crossCollisions = FairPlayReportBridge.auditInventorySnapshot(db, innocentSession);
+      check(crossCollisions.size() == 1, "跨角色共享非零 OID 88888 时角色 202 应检出 1 条碰撞");
+      check(
+          crossCollisions.getFirst().signal().kind() == Signal.Kind.DUPLICATE_OID,
+          "跨角色共享 OID 碰撞信号应为 DUPLICATE_OID");
+      check(inventoryRowCount(db) == 5, "跨角色库存审计保持严格只读且行数不变");
+
+      // 场景 C：脏行隔离不失明
+      try (var conn = db.open();
+          var st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory(character_id, item_serial, item_serial_hi) VALUES "
+                + "(0, 77777, 0), (-1, 88888, 0)");
+      }
+      var scopedWithDirty = FairPlayReportBridge.auditInventorySnapshot(db, guiltySession);
+      check(scopedWithDirty.size() >= 1, "存在 character_id<=0 脏行时角色 101 定点审计仍检出合法重复 OID");
+      var globalWithDirty = FairPlayReportBridge.auditInventorySnapshot(db);
+      check(globalWithDirty.size() >= 1, "存在 character_id<=0 脏行时全局审计仍检出合法重复 OID");
+
+      // 场景 D：session.characterId() <= 0 守卫
+      long evidenceBeforeUnbound = evidenceCount(db, "");
+      var unboundCollisions = FairPlayReportBridge.auditInventorySnapshot(db, unboundSession);
+      check(unboundCollisions.isEmpty(), "未选角会话 characterId=0 审计应直接返回空列表");
+      check(
+          FairPlayReportBridge.lastSignal(unboundSession) == Signal.OK,
+          "未选角会话 lastSignal 保持 Signal.OK");
+      check(
+          evidenceCount(db, "") == evidenceBeforeUnbound,
+          "未选角会话审计不应写入任何误归因证据");
+    } finally {
+      if (prevFairplayEnforce == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevFairplayEnforce);
+      }
+      FairPlayReportBridge.clear(guiltySession);
+      FairPlayReportBridge.clear(innocentSession);
+      FairPlayReportBridge.clear(unboundSession);
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static long evidenceCount(Database db, String whereClause) throws Exception {
+    try (var conn = db.open();
+        var st = conn.createStatement();
+        var rs = st.executeQuery("SELECT COUNT(*) FROM p9_fairplay_evidence " + whereClause)) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  private static long inventoryRowCount(Database db) throws Exception {
+    try (var conn = db.open();
+        var st = conn.createStatement();
+        var rs = st.executeQuery("SELECT COUNT(*) FROM character_inventory")) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
   }
 
   private static void verifyMotionOnlyTelemetryLifecycleAndArchive() throws Exception {
