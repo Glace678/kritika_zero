@@ -19,12 +19,6 @@ public final class SceneTransitionGate {
   private static final int OP_STAGE_ENTER_MID = 53775;
   private static final int OP_RETURN_VILLAGE = 37951;
   private static final int OP_REQUEST_SERVER_TIME = 43611;
-  private static final int OP_REQUEST_SWITCH_CHANNEL = 4761;
-  private static final int OP_GATEWAY_SELECTION_D102 = 0xD102;
-  private static final int OP_GATEWAY_SELECTION_F707 = 0xF707;
-  private static final int OP_SWITCH_CHANNEL = 46725;
-  private static final int OP_LIST_PLAYERS = 58300;
-  private static final int OP_GATEWAY_COMMAND = 0x97DB;
   private static final int OP_LOGOFF = 0x7B9C;
 
   public enum ScenePhase {
@@ -169,12 +163,6 @@ public final class SceneTransitionGate {
           OP_STAGE_ENTER_MID,
           OP_RETURN_VILLAGE,
           OP_REQUEST_SERVER_TIME,
-          OP_REQUEST_SWITCH_CHANNEL,
-          OP_GATEWAY_SELECTION_D102,
-          OP_GATEWAY_SELECTION_F707,
-          OP_SWITCH_CHANNEL,
-          OP_LIST_PLAYERS,
-          OP_GATEWAY_COMMAND,
           OP_LOGOFF -> true;
       default -> false;
     };
@@ -318,7 +306,7 @@ public final class SceneTransitionGate {
     if (!current.equals(state.lastFingerprint)) {
       state.epoch = nextEpoch();
       state.lastFingerprint = current;
-      if (!state.transitioning && !current.gateOpen() && state.phase == ScenePhase.LOADING) {
+      if (!state.transitioning) {
         state.phase = inferPhase(current);
       }
     }
