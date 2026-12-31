@@ -88,7 +88,14 @@ final class AuctionMarket {
     }
     // Require an exact full-stack match so a single-unit click is never silently expanded.
     require(request.i(1) == listing.stackCount());
-    executeBuyout(connection, owner, id, now);
+    try {
+      executeBuyout(connection, owner, id, now);
+    } catch (P12MarketAudit.SameAccountTradeException
+        | P12MarketAudit.AbnormalPriceBlockedException
+        | BusinessRejectionException blocked) {
+      registerHardBlockAuditIfPresent(blocked);
+      throw blocked;
+    }
     return listing.stackCount();
   }
 
@@ -103,7 +110,12 @@ final class AuctionMarket {
       require(oid < 0 && oid != Long.MIN_VALUE && (opcode == 0x9E6C || opcode == 0x3356));
       boolean cancel = opcode == 0x9E6C;
       return AuctionEscrow.settle(connection, owner, -oid, cancel ? 0 : request.i(1), now, cancel);
+    } catch (P12MarketAudit.SameAccountTradeException
+        | P12MarketAudit.AbnormalPriceBlockedException blocked) {
+      registerHardBlockAuditIfPresent(blocked);
+      throw blocked;
     } catch (BusinessRejectionException rejected) {
+      registerHardBlockAuditIfPresent(rejected);
       throw new IllegalArgumentException("Auction settlement refused", rejected);
     }
   }
@@ -146,6 +158,19 @@ final class AuctionMarket {
     long unitPrice = one(connection, "SELECT price FROM p9_trades WHERE oid=?", oid);
     require(unitPrice > 0 && unitPrice <= Integer.MAX_VALUE / n);
     long cost = Math.multiplyExact(unitPrice, (long) n);
+    try {
+      if (P12MarketAudit.isSameAccount(connection, seller, owner)) {
+        P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY", seller, owner, oid);
+        throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY", oid, seller, owner);
+      }
+      P12MarketAudit.auditAuctionDealPrice(
+          connection, "AUCTION_LEGACY", oid, seller, owner, item, cost, n, now, true);
+    } catch (P12MarketAudit.SameAccountTradeException
+        | P12MarketAudit.AbnormalPriceBlockedException
+        | BusinessRejectionException blocked) {
+      registerHardBlockAuditIfPresent(blocked);
+      throw blocked;
+    }
     int beforeQty = (int) one(connection, "SELECT qty FROM p9_trades WHERE oid=?", oid);
     require(
         exec(
@@ -175,6 +200,57 @@ final class AuctionMarket {
         "拍卖购买到货",
         "背包已满，您在拍卖行购买的物品已通过系统邮件寄出，请及时查收。");
     return n;
+  }
+
+  private void registerHardBlockAuditIfPresent(Throwable failure) {
+    Throwable root = unwrapAuditBlock(failure);
+    if (root instanceof P12MarketAudit.SameAccountTradeException blocked) {
+      WriteTxn.onRollback(
+          conn ->
+              P12MarketAudit.recordAuditEventInTx(
+                  conn,
+                  "SAME_ACCOUNT_BLOCK",
+                  blocked.channel(),
+                  blocked.refId(),
+                  blocked.sellerId(),
+                  blocked.buyerId(),
+                  "",
+                  0L,
+                  0L,
+                  0.0,
+                  true,
+                  "same-account online auction blocked",
+                  System.currentTimeMillis()));
+    } else if (root instanceof P12MarketAudit.AbnormalPriceBlockedException blocked) {
+      WriteTxn.onRollback(
+          conn ->
+              P12MarketAudit.recordAuditEventInTx(
+                  conn,
+                  "ABNORMAL_PRICE",
+                  blocked.channel(),
+                  blocked.refId(),
+                  blocked.sellerId(),
+                  blocked.buyerId(),
+                  blocked.itemId(),
+                  blocked.unitPrice(),
+                  blocked.referencePrice(),
+                  blocked.deviationRatio(),
+                  true,
+                  "hard-blocked by price deviation threshold",
+                  now));
+    }
+  }
+
+  private static Throwable unwrapAuditBlock(Throwable failure) {
+    Throwable cursor = failure;
+    for (int depth = 0; cursor != null && depth < 8; depth++) {
+      if (cursor instanceof P12MarketAudit.SameAccountTradeException
+          || cursor instanceof P12MarketAudit.AbnormalPriceBlockedException) {
+        return cursor;
+      }
+      cursor = cursor.getCause();
+    }
+    return null;
   }
 
   int register(Connection connection, Request request) throws Exception {
