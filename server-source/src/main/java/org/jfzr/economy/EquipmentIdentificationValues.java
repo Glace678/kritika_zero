@@ -324,6 +324,7 @@ final class EquipmentIdentificationValues {
   record PendingRecord(
       long instanceId,
       Map<String, Double> candidateOptions,
+      Map<String, Double> baselineOptions,
       List<Integer> lockedIndices,
       String protectorItemId,
       String evaluationItemId,
@@ -407,12 +408,21 @@ final class EquipmentIdentificationValues {
               + "character_id INTEGER NOT NULL,"
               + "instance_id INTEGER NOT NULL,"
               + "candidate_options_json TEXT NOT NULL,"
+              + "baseline_options_json TEXT NOT NULL DEFAULT '',"
               + "locked_indices_json TEXT NOT NULL,"
               + "protector_item_id TEXT NOT NULL DEFAULT '',"
               + "evaluation_item_id TEXT NOT NULL DEFAULT '',"
               + "catalyst_item_id TEXT NOT NULL DEFAULT '',"
               + "created_at_ms INTEGER NOT NULL,"
               + "PRIMARY KEY(character_id, instance_id))");
+    }
+    if (!TradeModels.columnExists(
+        connection, "pending_reidentify_options", "baseline_options_json")) {
+      try (var st = connection.createStatement()) {
+        st.execute(
+            "ALTER TABLE pending_reidentify_options "
+                + "ADD COLUMN baseline_options_json TEXT NOT NULL DEFAULT ''");
+      }
     }
   }
 
@@ -421,11 +431,13 @@ final class EquipmentIdentificationValues {
     ensurePendingTable(connection);
     String sql =
         "INSERT INTO pending_reidentify_options("
-            + "character_id,instance_id,candidate_options_json,locked_indices_json,"
-            + "protector_item_id,evaluation_item_id,catalyst_item_id,created_at_ms) "
-            + "VALUES(?,?,?,?,?,?,?,?) "
+            + "character_id,instance_id,candidate_options_json,baseline_options_json,"
+            + "locked_indices_json,protector_item_id,evaluation_item_id,catalyst_item_id,"
+            + "created_at_ms) "
+            + "VALUES(?,?,?,?,?,?,?,?,?) "
             + "ON CONFLICT(character_id,instance_id) DO UPDATE SET "
             + "candidate_options_json=excluded.candidate_options_json,"
+            + "baseline_options_json=excluded.baseline_options_json,"
             + "locked_indices_json=excluded.locked_indices_json,"
             + "protector_item_id=excluded.protector_item_id,"
             + "evaluation_item_id=excluded.evaluation_item_id,"
@@ -437,6 +449,7 @@ final class EquipmentIdentificationValues {
             owner,
             record.instanceId(),
             encodeOptionsJson(record.candidateOptions()),
+            encodeBaselineOptionsJson(record.baselineOptions()),
             encodeIndicesJson(record.lockedIndices()),
             record.protectorItemId(),
             record.evaluationItemId(),
@@ -451,10 +464,10 @@ final class EquipmentIdentificationValues {
     ensurePendingTable(connection);
     String sql =
         instanceId != null
-            ? "SELECT instance_id,candidate_options_json,locked_indices_json,"
+            ? "SELECT instance_id,candidate_options_json,baseline_options_json,locked_indices_json,"
                 + "protector_item_id,evaluation_item_id,catalyst_item_id,created_at_ms "
                 + "FROM pending_reidentify_options WHERE character_id=? AND instance_id=?"
-            : "SELECT instance_id,candidate_options_json,locked_indices_json,"
+            : "SELECT instance_id,candidate_options_json,baseline_options_json,locked_indices_json,"
                 + "protector_item_id,evaluation_item_id,catalyst_item_id,created_at_ms "
                 + "FROM pending_reidentify_options WHERE character_id=? "
                 + "ORDER BY created_at_ms DESC, instance_id DESC LIMIT 1";
@@ -470,11 +483,12 @@ final class EquipmentIdentificationValues {
         return new PendingRecord(
             rows.getLong(1),
             decodeOptionsJson(rows.getString(2)),
-            decodeIndicesJson(rows.getString(3)),
-            rows.getString(4),
+            decodeBaselineOptionsJson(rows.getString(3)),
+            decodeIndicesJson(rows.getString(4)),
             rows.getString(5),
             rows.getString(6),
-            rows.getLong(7));
+            rows.getString(7),
+            rows.getLong(8));
       }
     }
   }
@@ -507,6 +521,20 @@ final class EquipmentIdentificationValues {
         "DELETE FROM pending_reidentify_options WHERE character_id=? AND instance_id=?",
         owner,
         instanceId);
+  }
+
+  private static String encodeBaselineOptionsJson(Map<String, Double> baselineOptions) {
+    if (baselineOptions == null || baselineOptions.isEmpty()) {
+      return "";
+    }
+    return encodeOptionsJson(baselineOptions);
+  }
+
+  private static Map<String, Double> decodeBaselineOptionsJson(String json) {
+    if (json == null || json.isBlank()) {
+      return Map.of();
+    }
+    return decodeOptionsJson(json);
   }
 
   static String encodeOptionsJson(Map<String, Double> options) {

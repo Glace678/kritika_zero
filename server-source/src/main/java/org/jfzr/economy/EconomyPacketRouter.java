@@ -37,6 +37,8 @@ public final class EconomyPacketRouter {
   private static final String TRANSIENT_FAILURE = "本地交易暂时失败，请稍后重试。";
   private static final String REIDENTIFY_CANCEL_REJECT =
       "当前版本无待确认的重鉴定暂存记录，无法取消或回滚原属性。";
+  private static final String REIDENTIFY_STALE_CLEARED =
+      "原装备已不在背包或属性已变更，已自动清除失效的重鉴定暂存记录。";
   private static final Map<GameContext, RepairAndOptionService> OPTION_SERVICES =
       new WeakHashMap<>();
 
@@ -469,6 +471,13 @@ public final class EconomyPacketRouter {
         return;
       }
       throw new IllegalArgumentException("No pending reidentify record");
+    }
+    if (result.status() == RepairAndOptionService.PendingConfirmStatus.STALE_CLEARED) {
+      if (EconomySession.same(clientSession, owner)) {
+        ctx.sendPacket(
+            clientSession, new Packet(3695, RoleListBuilder.wstr(REIDENTIFY_STALE_CLEARED)));
+      }
+      return;
     }
     if (EconomySession.same(clientSession, owner)) {
       publishEquipmentChange(ctx, clientSession, owner, result.instance(), result.worn());
