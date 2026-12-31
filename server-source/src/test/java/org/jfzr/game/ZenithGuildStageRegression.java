@@ -896,16 +896,6 @@ public final class ZenithGuildStageRegression {
     }
   }
 
-          "CREATE TABLE game_character(id INTEGER PRIMARY KEY,name,level,class_id,delete_at TEXT)",
-          "INSERT INTO game_character(id,name,level,class_id) VALUES(10,'Owner',99,1),(11,'Member',99,1),(20,'Other',99,1)",
-    commandSql(db, "INSERT INTO game_character(id,name,level,class_id) VALUES(50,'Newbie',10,1)");
-    commandSql(db, "INSERT INTO game_character(id,name,level,class_id) VALUES(14,'ManagerB',99,1),(15,'Successor',99,1),"
-    answerInvite(handler, session, guild, oid, inviter, 10L, invitee, result);
-  }
-
-  private static void answerInvite(GuildHandler handler, Session session, String guild, long oid,
-      String inviter, long oidInviter, String invitee, long result) {
-        "OidGuild", oid, "InviterId", inviter, "OidInviter", oidInviter, "InviteeId", invitee, "Result", result));
   private static org.jfzr.data.dao.GuildDao.Member findMember(
       org.jfzr.data.dao.GuildDao store, long guildOid, long characterId) {
     return store.members(guildOid).stream()

@@ -20,6 +20,7 @@ import org.jfzr.economy.CraftingService;
 import org.jfzr.economy.DisassembleService;
 import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.economy.RepairAndOptionService;
+import org.jfzr.economy.SalvageFormulas;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;

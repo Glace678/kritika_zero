@@ -909,7 +909,7 @@ public final class CashShopCatalogPolicyRegression {
       sql.execute("INSERT INTO cash_product(product_id,sold_count) VALUES('entitlement_legacy',NULL)");
       var offer = new P12EntitlementCatalogGuard.CatalogOffer(
           new P12EntitlementTransactions.EntitlementOffer("entitlement_legacy", 100L, true),
-          "CONSUME", 0, 0, "", "", "", "", 0, 0, 0, true, false);
+          "CONSUME", 0, 0, 0, 0, "", "", 0L, "", "", 0, 0, 0, 0, true, false, false, 0L);
       P12EntitlementCatalogGuard.consumeGlobalStockInTx(c, offer);
     }
     require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='entitlement_legacy'") == 1,

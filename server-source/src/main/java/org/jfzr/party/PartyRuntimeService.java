@@ -249,6 +249,41 @@ public final class PartyRuntimeService implements AutoCloseable {
         false);
   }
 
+  PartyRuntimeService(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      BiPredicate<Session, String> warpGateValidator,
+      Map<Integer, String> stageHashToId,
+      StageReferences.Maze maze,
+      Function<String, StageGraph> stageGraphLookup,
+      Function<Session, MemberMazeEligibility> memberEligibility,
+      long disconnectGraceMs,
+      LongSupplier clockNs,
+      LongSupplier clockMs,
+      Function<Session, MemberProfile> profileResolver,
+      PartyMazeProgressStore mazeProgressStore,
+      boolean startObserver) {
+    this(
+        sessions,
+        roomInvites,
+        knownStage,
+        sink,
+        warpGateValidator,
+        stageHashToId,
+        maze,
+        stageGraphLookup,
+        memberEligibility,
+        null,
+        disconnectGraceMs,
+        clockNs,
+        clockMs,
+        profileResolver,
+        mazeProgressStore,
+        startObserver);
+  }
+
   public PartyRuntimeService(
       SessionManager sessions,
       RoomInviteLobbyService roomInvites,
