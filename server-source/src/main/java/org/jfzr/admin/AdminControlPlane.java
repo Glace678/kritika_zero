@@ -68,6 +68,7 @@ public final class AdminControlPlane implements AutoCloseable {
   private final String bindHost;
   private final String adminHost;
   private final boolean secureCookie;
+  private final PublicOrigin publicOrigin;
   private static final int MAX_USER_STREAMS = 2;
   private final Semaphore inFlight = new Semaphore(48);
   private final Semaphore unauthInFlight = new Semaphore(MAX_UNAUTH_TOTAL);
@@ -132,6 +133,7 @@ public final class AdminControlPlane implements AutoCloseable {
     check(isValidIpv4(bind), "bind_host");
     String allowCidr = resolveAllowCidr(bind);
     String adminHost = resolveAdminHost(bind);
+    PublicOrigin publicOrigin = resolvePublicOrigin(bind, adminHost, secureCookie);
     var secrets = new HashMap<String, char[]>();
     for (String name : List.of("admin", "operator", "viewer")) {
       var value = System.getenv("P9_" + name.toUpperCase(Locale.ROOT) + "_PASSWORD");
@@ -149,7 +151,7 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     return new AdminControlPlane(
         db, sessions, port, secrets, null, observed, writes, bind, allowCidr, adminHost,
-        secureCookie);
+        secureCookie, publicOrigin);
   }
 
   private static String resolveAllowCidr(String bind) {
@@ -175,6 +177,19 @@ public final class AdminControlPlane implements AutoCloseable {
     return host;
   }
 
+  private static PublicOrigin resolvePublicOrigin(
+      String bind, String adminHost, boolean secureCookie) {
+    String rawOrigin = System.getProperty("jfzr.p9.adminPublicOrigin");
+    if (rawOrigin == null || rawOrigin.isBlank()) {
+      return null;
+    }
+    PublicOrigin origin = parsePublicOrigin(rawOrigin.strip(), secureCookie);
+    if ("0.0.0.0".equals(bind) && adminHost != null) {
+      check(origin.host().equals(adminHost.toLowerCase(Locale.ROOT)), "admin_public_origin");
+    }
+    return origin;
+  }
+
   public AdminControlPlane(
       Database db, SessionManager sessions, int port, Map<String, char[]> secrets)
       throws Exception {
@@ -186,7 +201,7 @@ public final class AdminControlPlane implements AutoCloseable {
       throws Exception {
     this(
         db, sessions, port, secrets, null, null, writes, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"));
+        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null);
   }
 
   AdminControlPlane(
@@ -194,7 +209,7 @@ public final class AdminControlPlane implements AutoCloseable {
       throws Exception {
     this(
         db, sessions, port, secrets, lab, null, false, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"));
+        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null);
   }
 
   private AdminControlPlane(
@@ -208,7 +223,8 @@ public final class AdminControlPlane implements AutoCloseable {
       String bind,
       String allowCidr,
       String adminHost,
-      boolean secureCookie)
+      boolean secureCookie,
+      PublicOrigin publicOrigin)
       throws Exception {
     check(lab == null || port == 0, "ephemeral_only");
     check(lab == null || !writes, "lab_or_live_only");
@@ -216,6 +232,7 @@ public final class AdminControlPlane implements AutoCloseable {
     bindHost = bind;
     this.adminHost = adminHost;
     this.secureCookie = secureCookie;
+    this.publicOrigin = publicOrigin;
     allowed = Cidr.parse(allowCidr);
     auth = new AdminAuth(secrets);
     engine = new SqliteWriteBatchEngine(db, 8, 3);
@@ -465,29 +482,72 @@ public final class AdminControlPlane implements AutoCloseable {
     httpExchange.getResponseBody().write(bytes);
   }
 
-  private boolean isAllowedHost(String host) {
-    if (host == null) {
-      return false;
-    }
-    String suffix = ":" + port();
+  private boolean isAllowedDirectHostName(String normalizedHost) {
     if ("127.0.0.1".equals(bindHost)) {
-      return host.equals("127.0.0.1" + suffix) || host.equals("localhost" + suffix);
+      return "127.0.0.1".equals(normalizedHost) || "localhost".equals(normalizedHost);
     }
     if ("0.0.0.0".equals(bindHost)) {
-      return host.equals(adminHost + suffix) || host.equals("127.0.0.1" + suffix);
+      return (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)))
+          || "127.0.0.1".equals(normalizedHost);
     }
-    return host.equals(bindHost + suffix);
+    return normalizedHost.equals(bindHost.toLowerCase(Locale.ROOT));
+  }
+
+  private boolean matchesPublicOriginHost(HostPort parsed) {
+    if (publicOrigin == null || !parsed.host().equals(publicOrigin.host())) {
+      return false;
+    }
+    if (publicOrigin.isDefaultPort()) {
+      return parsed.port() == -1 || parsed.port() == publicOrigin.port();
+    }
+    return parsed.port() == publicOrigin.port();
+  }
+
+  private boolean isAllowedHost(String host) {
+    HostPort parsed = parseHostPort(host);
+    if (parsed == null) {
+      return false;
+    }
+    if (parsed.port() == port()) {
+      if (isAllowedDirectHostName(parsed.host())) {
+        return true;
+      }
+      if (publicOrigin != null && parsed.host().equals(publicOrigin.host())) {
+        return true;
+      }
+    }
+    if (matchesPublicOriginHost(parsed)) {
+      return true;
+    }
+    if (publicOrigin == null && secureCookie && isAllowedDirectHostName(parsed.host())) {
+      return parsed.port() == -1 || parsed.port() == 443;
+    }
+    return false;
   }
 
   private boolean isAllowedOrigin(String origin, String host) {
     if (origin == null) {
       return true;
     }
-    if (host == null) {
+    PublicOrigin parsedOrigin = parseOriginOrNull(origin);
+    if (parsedOrigin == null) {
       return false;
     }
-    String expectedScheme = secureCookie ? "https://" : "http://";
-    return origin.equals(expectedScheme + host);
+    if (publicOrigin != null) {
+      return parsedOrigin.canonicalOrigin().equals(publicOrigin.canonicalOrigin());
+    }
+    HostPort parsedHost = parseHostPort(host);
+    if (parsedHost == null || !parsedOrigin.host().equals(parsedHost.host())) {
+      return false;
+    }
+    if (secureCookie) {
+      return "https".equals(parsedOrigin.scheme())
+          && (parsedOrigin.port() == 443
+              || (parsedHost.port() != -1 && parsedOrigin.port() == parsedHost.port()));
+    }
+    return "http".equals(parsedOrigin.scheme())
+        && parsedHost.port() != -1
+        && parsedOrigin.port() == parsedHost.port();
   }
 
   private String sessionCookie(String value, int maxAge) {
