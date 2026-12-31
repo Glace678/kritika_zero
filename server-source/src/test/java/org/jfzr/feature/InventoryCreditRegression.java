@@ -87,6 +87,7 @@ public final class InventoryCreditRegression {
     checkDirectPurchaseHardening(root);
     checkMembershipSameDayPrecision(root.resolve("membership-precision.sqlite"));
     checkSoloMembershipPurchasePush(root.resolve("solo-membership-push.sqlite"));
+    checkShopPurchaseRuntimeExceptionReceipt(root.resolve("shop-purchase-exc"));
     System.out.println("PASS actual inventory credit snapshot, stable slots, storage transfer and rollback");
   }
 
@@ -1180,6 +1181,150 @@ public final class InventoryCreditRegression {
       }
     }
     System.out.println("PASS solo-mode 0xC30D membership purchase pushes 0x0591, 0xEF48, and 0x4637");
+  }
+
+  private static void checkShopPurchaseRuntimeExceptionReceipt(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    checkStandardPurchaseExceptionReceipt(dir.resolve("standard.sqlite"));
+    checkSoloPurchaseExceptionReceipt(dir.resolve("solo.sqlite"));
+    System.out.println("PASS 0xC30D and 0x16C3 send 0x0591 Result=1 receipt on purchase RuntimeException");
+  }
+
+  private static void checkStandardPurchaseExceptionReceipt(Path dbPath) throws Exception {
+    ServerConfig config = loadIsolatedConfig(dbPath, false);
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      db.applySchema();
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        initMembershipSchema(conn);
+        sql.execute("INSERT OR REPLACE INTO account(id,login,password_hash,cash_point) VALUES(7,'buyer','',500)");
+        sql.execute("INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level)"
+            + " VALUES(1,7,0,'Hero1',1,5)");
+        sql.execute("INSERT OR REPLACE INTO cash_product(id,product_id,item_row_id,item_id,category,"
+            + "price_point,on_shelf,memo,oid_product,product_name,item_count,discount_price,product_type,"
+            + "is_cash_usable) VALUES(901,'JFZR_Membership_30D',0,'','MEMBERSHIP',100,1,'30',9001,"
+            + "'30D Membership',1,0,2,1)");
+        sql.execute("CREATE TRIGGER abort_purchase_log BEFORE INSERT ON cash_purchase_log "
+            + "BEGIN SELECT RAISE(ABORT, 'simulated purchase ledger failure'); END");
+      }
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      GameContext ctx = ctor.newInstance(config, db);
+      FeatureHandler handler = ctx.features();
+      FeatureDb featureDb = handler.db();
+      FeatureService service = new FeatureService(featureDb);
+      FeatureCatalogRequests catalog = new FeatureCatalogRequests(ctx, featureDb, handler);
+      FeatureShopPurchases purchases = new FeatureShopPurchases(ctx, featureDb, service, handler, catalog);
+      byte[] buyBody =
+          new PacketWriter()
+              .u32(9001L)
+              .bytes(RoleListBuilder.wstr(""))
+              .u32(2L)
+              .u64(0L)
+              .u32(100L)
+              .toByteArray();
+      EmbeddedChannel channel = new EmbeddedChannel();
+      try {
+        Session session = new Session("std-exc-1", channel, Stage.GAME);
+        session.account("buyer");
+        session.accountId(7L);
+        session.characterId(1);
+        session.playerSerial(54321);
+
+        // 0xC30D standard path: FeatureLedger.purchase throws IllegalStateException -> 0x0591 Result=1, ProductType=2.
+        purchases.onPurchase(session, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT, buyBody));
+        List<Packet> sentBuy = drainOutboundPackets(channel);
+        assertFailureReceipt(sentBuy, 2L, "0xC30D standard purchase exception");
+        require(sentBuy.stream().noneMatch(p -> p.opcode() == FeaturePackets.OP_CASH_INFO
+            || p.opcode() == FeaturePackets.OP_MEMBERSHIP),
+            "0xC30D exception must not emit cash or membership refresh");
+
+        // 0x16C3 membership path: FeatureLedger.purchase throws IllegalStateException -> 0x0591 Result=1, ProductType=0.
+        purchases.onMembershipPurchase(session, new Packet(0x16C3, new byte[] {87}));
+        List<Packet> sentVip = drainOutboundPackets(channel);
+        assertFailureReceipt(sentVip, 0L, "0x16C3 membership purchase exception");
+        require(sentVip.stream().noneMatch(p -> p.opcode() == FeaturePackets.OP_CASH_INFO
+            || p.opcode() == FeaturePackets.OP_MEMBERSHIP),
+            "0x16C3 exception must not emit cash or membership refresh");
+
+        try (var conn = db.open()) {
+          require(scalarInt(conn, "SELECT cash_point FROM account WHERE id=7") == 500,
+              "cash_point mutated despite rolled back purchase");
+        }
+      } finally {
+        channel.finishAndReleaseAll();
+        ctx.close();
+      }
+    }
+  }
+
+  private static void checkSoloPurchaseExceptionReceipt(Path dbPath) throws Exception {
+    ServerConfig config = loadIsolatedConfig(dbPath, true);
+    SoloBalance solo = new SoloBalance(true, 12, 8, 12, 2, 12, 300);
+    try (Database db = new Database(dbPath.toString(), solo)) {
+      db.applySchema();
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        initMembershipSchema(conn);
+        sql.execute("INSERT OR REPLACE INTO account(id,login,password_hash,cash_point) VALUES(7,'buyer','',500)");
+        sql.execute("INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level)"
+            + " VALUES(1,7,0,'Hero1',1,5)");
+        sql.execute("INSERT OR REPLACE INTO cash_product(id,product_id,item_row_id,item_id,category,"
+            + "price_point,on_shelf,memo,oid_product,product_name,item_count,discount_price,product_type,"
+            + "is_cash_usable) VALUES(902,'Solo_Item_Test',1,'Ore','CONSUMABLE',100,1,'',9002,"
+            + "'Solo Item',1,0,3,1)");
+        sql.execute("CREATE TRIGGER abort_solo_purchase_log BEFORE INSERT ON cash_purchase_log "
+            + "BEGIN SELECT RAISE(ABORT, 'simulated solo checkout failure'); END");
+      }
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      GameContext ctx = ctor.newInstance(config, db);
+      FeatureHandler handler = ctx.features();
+      FeatureDb featureDb = handler.db();
+      FeatureService service = new FeatureService(featureDb);
+      FeatureCatalogRequests catalog = new FeatureCatalogRequests(ctx, featureDb, handler);
+      FeatureShopPurchases purchases = new FeatureShopPurchases(ctx, featureDb, service, handler, catalog);
+      byte[] buyBody =
+          new PacketWriter()
+              .u32(9002L)
+              .bytes(RoleListBuilder.wstr(""))
+              .u32(3L)
+              .u64(0L)
+              .u32(100L)
+              .toByteArray();
+      EmbeddedChannel channel = new EmbeddedChannel();
+      try {
+        Session session = new Session("solo-exc-1", channel, Stage.GAME);
+        session.account("missing-owner");
+        session.accountId(999L);
+        session.characterId(1);
+        session.playerSerial(54321);
+
+        // 0xC30D solo path: CashShopStore.soloPurchase throws IllegalStateException -> 0x0591 Result=1, ProductType=3.
+        purchases.onPurchase(session, new Packet(FeatureHandler.OP_PURCHASE_PRODUCT, buyBody));
+        List<Packet> sentSolo = drainOutboundPackets(channel);
+        assertFailureReceipt(sentSolo, 3L, "0xC30D solo purchase exception");
+        require(sentSolo.stream().noneMatch(p -> p.opcode() == FeaturePackets.OP_CASH_INFO),
+            "0xC30D solo exception must not emit cash refresh");
+        try (var conn = db.open()) {
+          require(scalarInt(conn, "SELECT cash_point FROM account WHERE id=7") == 500,
+              "solo cash_point mutated despite rolled back purchase");
+        }
+      } finally {
+        channel.finishAndReleaseAll();
+        ctx.close();
+      }
+    }
+  }
+
+  private static void assertFailureReceipt(List<Packet> sent, long expectedProductType, String label) {
+    Packet resultPkt = sent.stream()
+        .filter(p -> p.opcode() == FeaturePackets.OP_PURCHASE_RESULT)
+        .findFirst()
+        .orElse(null);
+    require(resultPkt != null, label + " did not emit 0x0591");
+    PacketReader rd = new PacketReader(resultPkt.body());
+    require(rd.u32() == 1L, label + " 0x0591 Result != 1");
+    require(rd.u32() == expectedProductType, label + " 0x0591 ProductType mismatch");
+    require(rd.u8() == 0, label + " 0x0591 IsPresent != false");
   }
 
   private static int scalarInt(Connection conn, String sql) throws SQLException {

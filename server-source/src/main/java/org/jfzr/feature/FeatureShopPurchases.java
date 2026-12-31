@@ -112,8 +112,16 @@ final class FeatureShopPurchases {
     }
     String text = validated.product().productId();
     String requestKey = resolveShopRequestKey("shop-c30d", clientSession, currentBody);
-    FeatureService.Result currentResult =
-        purchaseWithRequestKey(accountId, characterId, text, 0xC30D, requestKey);
+    FeatureService.Result currentResult;
+    try {
+      currentResult = purchaseWithRequestKey(accountId, characterId, text, 0xC30D, requestKey);
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[shop] 0xC30D \u8d2d\u4e70\u5f02\u5e38 char={} product={}: {}",
+          characterId, text, runtimeException.getMessage());
+      this.sendPurchaseResult(clientSession, 1, validated.type(), false);
+      return;
+    }
     log.info(
         "[shop] 0xC30D \u8d2d\u4e70 product={} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
         new Object[] {
@@ -123,13 +131,19 @@ final class FeatureShopPurchases {
     if (!currentResult.ok()) {
       return;
     }
+    notifyPurchaseSuccess(
+        clientSession, "MEMBERSHIP".equalsIgnoreCase(validated.product().category()));
+  }
+
+  private void notifyPurchaseSuccess(Session clientSession, boolean membership) {
     catalog.onRequestCashInfo(clientSession);
-    if ("MEMBERSHIP".equalsIgnoreCase(validated.product().category())) {
-      if (clientSession.playerSerial() != 0) {
-        handler.pushMembership(clientSession);
-      } else {
-        handler.pushMembershipAccount(clientSession);
-      }
+    if (!membership) {
+      return;
+    }
+    if (clientSession.playerSerial() != 0) {
+      handler.pushMembership(clientSession);
+    } else {
+      handler.pushMembershipAccount(clientSession);
     }
   }
 
@@ -365,22 +379,25 @@ final class FeatureShopPurchases {
         "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u8bf7\u6c42 tier={} pid={} body={}",
         new Object[] {number, text, Hex.toHex(currentBody, 0, Math.min(currentBody.length, 32))});
     long accountId = handler.resolveAccountId(clientSession);
+    long characterId = (long) clientSession.characterId();
     String requestKey = resolveShopRequestKey("shop-16c3", clientSession, currentBody);
-    FeatureService.Result currentResult =
-        purchaseWithRequestKey(
-            accountId, (long) clientSession.characterId(), text, 0x16C3, requestKey);
+    FeatureService.Result currentResult;
+    try {
+      currentResult = purchaseWithRequestKey(accountId, characterId, text, 0x16C3, requestKey);
+    } catch (RuntimeException runtimeException) {
+      log.warn(
+          "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u5f02\u5e38 char={} product={}: {}",
+          characterId, text, runtimeException.getMessage());
+      this.sendPurchaseResult(clientSession, 1, 0, false);
+      return;
+    }
     log.info(
         "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70 {} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
         new Object[] {
           text, currentResult.ok(), currentResult.message(), currentResult.cashAfter()
         });
     if (currentResult.ok()) {
-      catalog.onRequestCashInfo(clientSession);
-      if (clientSession.playerSerial() != 0) {
-        handler.pushMembership(clientSession);
-      } else {
-        handler.pushMembershipAccount(clientSession);
-      }
+      notifyPurchaseSuccess(clientSession, true);
     } else {
       this.sendPurchaseResult(clientSession, 1, 0, false);
     }
