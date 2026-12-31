@@ -18,9 +18,11 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l008.L008AntiKickPolicyEngine;
 import org.jfzr.expansion.l008.L008KickWireAdapter;
 import org.jfzr.expansion.l008.L008KickWireAdapter.KickVotePayload;
 import org.jfzr.expansion.l008.L008RaidExpansionModule;
+import org.jfzr.expansion.l008.L008RaidGuardStore;
 import org.jfzr.expansion.l008.L008RaidS2cBroadcaster;
 import org.jfzr.expansion.l008.L008SimpleInfoAuthGuard;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
@@ -31,6 +33,8 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.RaidInstanceService;
+import org.jfzr.pvp.RaidInstanceService.RaidEvent;
+import org.jfzr.pvp.RaidInstanceService.RaidEventType;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -49,16 +53,19 @@ public final class L008KickOpcodeAndBroadcastTest {
 
       testDispatcherRegistration();
       testStrict12ByteDecoderAndInvalidPayloads();
+      testBroadcastsOnExplicitInitBeforeAnyKick(dao);
       testDualTrackNoVoteDefenseAndMajorityKick(dao);
+      testUnifiedAntiKickLocksTwoPlayerAndVoteGuardsViaWireAdapter(dao);
       testBroadcastsOnKickCancelStageAdvanceAndClear(dao);
-      testSimpleInfoAuthGuardAndEmptyDbReadOnly(dao, emptyDao);
+      testSimpleInfoAndJoinListAuthGuardEmptyDbReadOnly(dao, emptyDao);
 
-      System.out.println("PASS: L008KickOpcodeAndBroadcastTest (all 5 suites passed)");
+      System.out.println("PASS: L008KickOpcodeAndBroadcastTest (all 7 suites passed)");
     } finally {
       L008RaidS2cBroadcaster.detachListener();
       L008RaidS2cBroadcaster.clearSessions();
       System.clearProperty(L008KickWireAdapter.ALLOW_LEGACY_1BYTE_PROP);
       System.clearProperty(L008RaidExpansionModule.ENABLED_PROP);
+      System.clearProperty(L008AntiKickPolicyEngine.FLAG_ENABLED);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(emptyDbPath);
       Files.deleteIfExists(dir);
@@ -74,7 +81,11 @@ public final class L008KickOpcodeAndBroadcastTest {
           + "(201,70,0,0),(202,70,0,0),(203,70,0,0),(204,70,0,0),"
           + "(301,70,0,0),(302,70,0,0),(303,70,0,0),(304,70,0,0),"
           + "(401,70,0,0),(402,70,0,0),(403,70,0,0),"
-          + "(501,70,0,0),(502,70,0,0),(599,70,0,0)");
+          + "(501,70,0,0),(502,70,0,0),(599,70,0,0),"
+          + "(601,70,0,0),(602,70,0,0),(603,70,0,0),(604,70,0,0),"
+          + "(701,70,0,0),(702,70,0,0),(703,70,0,0),(704,70,0,0),"
+          + "(711,70,0,0),(712,70,0,0),(713,70,0,0),(714,70,0,0),"
+          + "(721,70,0,0),(722,70,0,0),(723,70,0,0),(724,70,0,0),(725,70,0,0)");
     }
   }
 
@@ -96,6 +107,12 @@ public final class L008KickOpcodeAndBroadcastTest {
     var simpleTarget = dispatcher.resolve(0xF20B, false, false);
     check(simpleTarget != null && "l008.raid.simpleInfo".equals(simpleTarget.name()),
         "0xF20B routed to l008.raid.simpleInfo");
+    var joinListTarget = dispatcher.resolve(0x5785, false, false);
+    check(joinListTarget != null && "l008.raid.joinList".equals(joinListTarget.name()),
+        "0x5785 routed to l008.raid.joinList");
+    var removeTimeoutTarget = dispatcher.resolve(0xD9CF, false, false);
+    check(removeTimeoutTarget != null && "l008.raid.removeTimeout".equals(removeTimeoutTarget.name()),
+        "0xD9CF routed to l008.raid.removeTimeout");
   }
 
   private static void testStrict12ByteDecoderAndInvalidPayloads() {
@@ -113,6 +130,7 @@ public final class L008KickOpcodeAndBroadcastTest {
     checkInvalid(new byte[8], "8-byte payload rejected");
     checkInvalid(votePayload12(202L, 2), "voteResult=2 rejected");
     checkInvalid(votePayload12(0L, 1), "oidPlayer=0 rejected");
+    checkInvalid(votePayload12(1L << 33, 1), "oidPlayer > Integer.MAX_VALUE rejected");
 
     System.setProperty(L008KickWireAdapter.ALLOW_LEGACY_1BYTE_PROP, "true");
     KickVotePayload legacyNo = L008KickWireAdapter.decodeKickVoteStrict(new byte[] {0});
@@ -225,14 +243,199 @@ public final class L008KickOpcodeAndBroadcastTest {
     closeSessions(s201, s202, s203, s301, s302, s303, s304);
   }
 
+  private static void testBroadcastsOnExplicitInitBeforeAnyKick(P12WaveStateDao dao)
+      throws Exception {
+    L008RaidS2cBroadcaster.detachListener();
+    L008RaidS2cBroadcaster.clearSessions();
+    L008RaidS2cBroadcaster.bindDao(null);
+    L008RaidS2cBroadcaster.init(dao);
+
+    String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-21T12:00:00Z"));
+    int raid = RaidInstanceService.createRaid(dao, 601, 601L, "Lead601", "ExplicitInitRaid", "SKY_RAID", 3);
+    check(RaidInstanceService.joinRaid(dao, raid, 602, 602L, "Mate602", 2, wk), "602 joined");
+    check(RaidInstanceService.joinRaid(dao, raid, 603, 603L, "Mate603", 3, wk), "603 joined");
+    check(RaidInstanceService.startRaid(dao, raid, 601, wk), "explicit init raid started");
+
+    Session s601 = mockSession(601, "Lead601");
+    Session s602 = mockSession(602, "Mate602");
+    Session s603 = mockSession(603, "Mate603");
+    L008RaidS2cBroadcaster.registerSession(s601);
+    L008RaidS2cBroadcaster.registerSession(s602);
+    L008RaidS2cBroadcaster.registerSession(s603);
+
+    // Without ever sending a kick packet, stage advance and clear must broadcast 0x3105/0x0474/0x0432.
+    check(RaidInstanceService.recordCombatDamage(dao, raid, 601, 50000L), "601 damage recorded");
+    check(RaidInstanceService.completeCurrentStage(dao, raid, "INIT_STAGE_1", 50) != null,
+        "explicit init stage 1 done");
+    List<Packet> adv602 = drainPackets((EmbeddedChannel) s602.channel());
+    check(hasOpcode(adv602, 0x3105), "602 received 0x3105 before any kick packet");
+    Packet advInfo = findOpcode(adv602, 0x0432);
+    check(advInfo != null, "602 received 0x0432 on stage advance before any kick packet");
+    verifySetRaidInfoHasMembersAndStages(advInfo.body(), 3, 3);
+
+    check(RaidInstanceService.completeCurrentStage(dao, raid, "INIT_STAGE_2", 50) != null,
+        "explicit init stage 2 done");
+    drainPackets((EmbeddedChannel) s602.channel());
+    RaidInstanceService.settleCombatClear(dao, raid, wk, 1000L, 10L, "");
+    List<Packet> clr602 = drainPackets((EmbeddedChannel) s602.channel());
+    check(hasOpcode(clr602, 0x0474), "602 received 0x0474 on clear before any kick packet");
+    check(hasOpcode(clr602, 0x0432), "602 received 0x0432 on clear before any kick packet");
+
+    closeSessions(s601, s602, s603);
+    L008RaidS2cBroadcaster.detachListener();
+    L008RaidS2cBroadcaster.clearSessions();
+  }
+
+  private static void testUnifiedAntiKickLocksTwoPlayerAndVoteGuardsViaWireAdapter(P12WaveStateDao dao)
+      throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-22T15:00:00Z"));
+    long now = System.currentTimeMillis();
+
+    // 1) 2-player raid: both 0x7227 and 0x4701 must be rejected and target preserved.
+    int raid2 = RaidInstanceService.createRaid(dao, 701, 701L, "Lead701", "TwoPlayerRaid", "SKY_RAID", 3);
+    check(RaidInstanceService.joinRaid(dao, raid2, 702, 702L, "Mate702", 2, wk), "702 joined");
+    check(RaidInstanceService.startRaid(dao, raid2, 701, wk), "raid2 started");
+    L008RaidGuardStore.updateBossHpRatio(dao, raid2, 9_000, now);
+    Session s701 = mockSession(701, "Lead701");
+    Session s702 = mockSession(702, "Mate702");
+    L008RaidS2cBroadcaster.registerSession(s701);
+    L008RaidS2cBroadcaster.registerSession(s702);
+
+    Packet std2 = L008KickWireAdapter.handlePacket(dao, s701, new Packet(0x7227, u64Bytes(702L)), null);
+    check(std2 != null && new PacketReader(std2.body()).u32() == RaidInstanceService.COND_INVALID_STATE,
+        "2-player 0x7227 rejected with COND_INVALID_STATE");
+    Packet leg2 = L008KickWireAdapter.handlePacket(dao, s701, new Packet(0x4701, u64Bytes(702L)), null);
+    check(leg2 != null
+        && Long.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(
+            P12BinaryWireCodec.decodeS2c(0x322B, leg2.body()).get("Result")),
+        "2-player 0x4701 rejected with COND_INVALID_STATE");
+    check(countMembers(dao, raid2) == 2, "2-player target 702 retained");
+
+    // 2) Boss HP <= 30%, final phase fallback, and settlement lock via handlePacket on all 4 opcodes.
+    int raidLock = RaidInstanceService.createRaid(dao, 711, 711L, "Lead711", "LockRaid", "SKY_RAID", 3);
+    check(RaidInstanceService.joinRaid(dao, raidLock, 712, 712L, "Mate712", 2, wk), "712 joined");
+    check(RaidInstanceService.joinRaid(dao, raidLock, 713, 713L, "Mate713", 3, wk), "713 joined");
+    check(RaidInstanceService.joinRaid(dao, raidLock, 714, 714L, "Carry714", 4, wk), "714 joined");
+    check(RaidInstanceService.startRaid(dao, raidLock, 711, wk), "raidLock started");
+    RaidInstanceService.recordMemberDamage(dao, raidLock, 714, 8_880_000L);
+    L008RaidGuardStore.updateBossHpRatio(dao, raidLock, 5_000, now);
+
+    Session s711 = mockSession(711, "Lead711");
+    Session s712 = mockSession(712, "Mate712");
+    Session s713 = mockSession(713, "Mate713");
+    L008RaidS2cBroadcaster.registerSession(s711);
+    L008RaidS2cBroadcaster.registerSession(s712);
+    L008RaidS2cBroadcaster.registerSession(s713);
+
+    // Start vote at 50% HP, then drop Boss HP to 30%.
+    Packet startOk = L008KickWireAdapter.handlePacket(dao, s711, new Packet(0x7227, u64Bytes(714L)), null);
+    check(startOk != null && new PacketReader(startOk.body()).u32() == 0L, "vote started at 50% HP");
+    L008RaidGuardStore.updateBossHpRatio(dao, raidLock, 3_000, now + 100);
+    drainPackets((EmbeddedChannel) s711.channel());
+    drainPackets((EmbeddedChannel) s712.channel());
+    drainPackets((EmbeddedChannel) s713.channel());
+
+    Packet blk7227 = L008KickWireAdapter.handlePacket(dao, s711, new Packet(0x7227, u64Bytes(714L)), null);
+    check(new PacketReader(blk7227.body()).u32() == RaidInstanceService.COND_INVALID_STATE,
+        "0x7227 blocked at 30% HP");
+    check(hasOpcode(drainPackets((EmbeddedChannel) s711.channel()), 0xCD99),
+        "0xCD99 protection notice pushed on blocked 0x7227");
+
+    Packet blk4701 = L008KickWireAdapter.handlePacket(dao, s711, new Packet(0x4701, u64Bytes(714L)), null);
+    check(Long.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(
+        P12BinaryWireCodec.decodeS2c(0x322B, blk4701.body()).get("Result")),
+        "0x4701 blocked at 30% HP");
+
+    Packet blk7CF9 = L008KickWireAdapter.handlePacket(
+        dao, s712, new Packet(0x7CF9, votePayload12(714L, 1)), null);
+    check(new PacketReader(blk7CF9.body()).u32() == RaidInstanceService.COND_INVALID_STATE,
+        "0x7CF9 blocked at 30% HP");
+    check(hasOpcode(drainPackets((EmbeddedChannel) s712.channel()), 0xCD99),
+        "0xCD99 protection notice pushed on blocked 0x7CF9");
+
+    Packet blk97F0 = L008KickWireAdapter.handlePacket(
+        dao, s713, new Packet(0x97F0, votePayload12(714L, 1)), null);
+    check(Long.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(
+        P12BinaryWireCodec.decodeS2c(0x16CA, blk97F0.body()).get("Result")),
+        "0x97F0 blocked at 30% HP");
+    check(hasOpcode(drainPackets((EmbeddedChannel) s713.channel()), 0xCD99),
+        "0xCD99 protection notice pushed on blocked 0x97F0");
+
+    var escrow = L008RaidGuardStore.loadEscrow(dao, raidLock, 714);
+    check(escrow != null && escrow.peakDamageDealt() == 8_880_000L,
+        "target contribution escrowed in l008_raid_contrib_escrow");
+    check(countMembers(dao, raidLock) == 4, "all 4 members retained under low-HP lock");
+
+    // Settlement lock check after resetOnRaidRetry.
+    L008RaidGuardStore.resetOnRaidRetry(dao, raidLock, now + 200);
+    L008RaidGuardStore.engageSettlementLock(dao, raidLock, 60_000L, now + 300);
+    Packet blkSettle = L008KickWireAdapter.handlePacket(
+        dao, s712, new Packet(0x7CF9, votePayload12(714L, 1)), null);
+    check(new PacketReader(blkSettle.body()).u32() == RaidInstanceService.COND_INVALID_STATE,
+        "0x7CF9 blocked under settlement lock");
+
+    // 3) Delayed member excluded from denominator, forged oidPlayer, overflow, same-account, KICKED event.
+    int raidVote = RaidInstanceService.createRaid(dao, 721, 721L, "Lead721", "VoteGuardRaid", "SKY_RAID", 3);
+    check(RaidInstanceService.joinRaid(dao, raidVote, 722, 722L, "Mate722", 2, wk), "722 joined");
+    check(RaidInstanceService.joinRaid(dao, raidVote, 723, 723L, "Target723", 3, wk), "723 joined");
+    check(RaidInstanceService.joinRaid(dao, raidVote, 724, 724L, "Delay724", 4, wk), "724 joined");
+    check(RaidInstanceService.joinRaid(dao, raidVote, 725, 725L, "Delay725", 1, wk), "725 joined");
+    check(RaidInstanceService.startRaid(dao, raidVote, 721, wk), "raidVote started");
+    L008RaidGuardStore.updateBossHpRatio(dao, raidVote, 9_000, now);
+    check(RaidInstanceService.markMemberDelayed(dao, raidVote, 724, now - 5_000L), "724 delayed");
+    check(RaidInstanceService.markMemberDelayed(dao, raidVote, 725, now - 5_000L), "725 delayed");
+
+    Session s721 = mockSession(721, "Lead721");
+    Session s722 = mockSession(722, "Mate722");
+    L008RaidS2cBroadcaster.registerSession(s721);
+    L008RaidS2cBroadcaster.registerSession(s722);
+
+    check(new PacketReader(L008KickWireAdapter.handlePacket(
+        dao, s721, new Packet(0x7227, u64Bytes(723L)), null).body()).u32() == 0L,
+        "vote started against 723");
+
+    // Forged oidPlayer != 723 and u64 overflow rejected without mutating DB.
+    check(new PacketReader(L008KickWireAdapter.handlePacket(
+        dao, s722, new Packet(0x7CF9, votePayload12(724L, 1)), null).body()).u32() == 1L,
+        "forged oidPlayer rejected via handlePacket");
+    check(new PacketReader(L008KickWireAdapter.handlePacket(
+        dao, s722, new Packet(0x7CF9, votePayload12(1L << 33, 1)), null).body()).u32() == 1L,
+        "overflow oidPlayer rejected via handlePacket");
+    check(countMembers(dao, raidVote) == 5, "forged/overflow vote did not mutate members");
+
+    // Valid YES from 722 -> 2/2 online voters pass despite 2 delayed members, emits KICKED event.
+    List<RaidEvent> kickedEvents = new ArrayList<>();
+    RaidInstanceService.RaidEventListener prev = RaidInstanceService.eventListener();
+    RaidInstanceService.setEventListener(ev -> {
+      kickedEvents.add(ev);
+      if (prev != null) {
+        prev.onEvent(ev);
+      }
+    });
+    try {
+      Packet pass722 = L008KickWireAdapter.handlePacket(
+          dao, s722, new Packet(0x7CF9, votePayload12(723L, 1)), null);
+      PacketReader pr = new PacketReader(pass722.body());
+      check(pr.u32() == 0L && pr.u32() == 1L && pr.u64() == 723L,
+          "online 2/2 majority passed vote despite 2 delayed members");
+      check(countMembers(dao, raidVote) == 4, "723 kicked");
+      check(kickedEvents.stream().anyMatch(
+          e -> e.type() == RaidEventType.KICKED && e.raidSerial() == raidVote && e.targetId() == 723),
+          "RaidEventType.KICKED emitted via handlePacket");
+    } finally {
+      RaidInstanceService.setEventListener(prev);
+    }
+
+    closeSessions(s701, s702, s711, s712, s713, s721, s722);
+  }
+
   private static void testBroadcastsOnKickCancelStageAdvanceAndClear(P12WaveStateDao dao)
       throws Exception {
     L008RaidS2cBroadcaster.clearSessions();
-    L008RaidS2cBroadcaster.bindDao(dao);
-    L008RaidS2cBroadcaster.attachListener();
+    L008RaidS2cBroadcaster.init(dao);
 
     String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-23T12:00:00Z"));
-    int raid = RaidInstanceService.createRaid(dao, 401, 401L, "Lead401", "BroadcastRaid", "SKY_RAID", 2);
+    int raid = RaidInstanceService.createRaid(dao, 401, 401L, "Lead401", "BroadcastRaid", "SKY_RAID", 3);
     check(RaidInstanceService.joinRaid(dao, raid, 402, 402L, "Mate402", 2, wk), "402 joined");
     check(RaidInstanceService.joinRaid(dao, raid, 403, 403L, "Mate403", 3, wk), "403 joined");
     check(RaidInstanceService.startRaid(dao, raid, 401, wk), "broadcast raid started");
@@ -267,10 +470,18 @@ public final class L008KickOpcodeAndBroadcastTest {
     check(hasOpcode(adv402, 0x3105), "402 received 0x3105 UpdateRaidStageState");
     Packet advInfo = findOpcode(adv402, 0x0432);
     check(advInfo != null, "402 received 0x0432 on stage advance");
-    verifySetRaidInfoHasMembersAndStages(advInfo.body(), 3, 2);
+    verifySetRaidInfoHasMembersAndStages(advInfo.body(), 3, 3);
     check(drainPackets((EmbeddedChannel) s403.channel()).isEmpty(), "revoked 403 received no broadcast");
 
-    // Complete stage 2 and settle clear -> triggers 0x0474 RaidStageClear + 0x0432.
+    // At phase 2 of 3 with no Boss HP reported, final-phase fallback lock blocks 0x7227 via handlePacket.
+    drainPackets((EmbeddedChannel) s401.channel());
+    Packet finalPhaseBlk = L008KickWireAdapter.handlePacket(dao, s401, new Packet(0x7227, u64Bytes(402L)), null);
+    check(new PacketReader(finalPhaseBlk.body()).u32() == RaidInstanceService.COND_INVALID_STATE,
+        "final-phase fallback blocks 0x7227 via handlePacket");
+    check(hasOpcode(drainPackets((EmbeddedChannel) s401.channel()), 0xCD99),
+        "final-phase fallback pushes 0xCD99 notice via handlePacket");
+
+    // Complete stage 2 (phase 2 -> 3) and settle clear -> triggers 0x0474 RaidStageClear + 0x0432.
     check(RaidInstanceService.completeCurrentStage(dao, raid, "STAGE_2", 50) != null, "stage 2 done");
     drainPackets((EmbeddedChannel) s402.channel());
     RaidInstanceService.settleCombatClear(dao, raid, wk, 1000L, 10L, "");
@@ -282,7 +493,7 @@ public final class L008KickOpcodeAndBroadcastTest {
     L008RaidS2cBroadcaster.detachListener();
   }
 
-  private static void testSimpleInfoAuthGuardAndEmptyDbReadOnly(
+  private static void testSimpleInfoAndJoinListAuthGuardEmptyDbReadOnly(
       P12WaveStateDao dao, P12WaveStateDao emptyDao) throws Exception {
     String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-24T12:00:00Z"));
     int recruitingRaid =
@@ -318,11 +529,31 @@ public final class L008KickOpcodeAndBroadcastTest {
     Packet emptyReply = L008SimpleInfoAuthGuard.handleSimpleInfo(
         emptyDao, outsider, new Packet(0xF20B, u32Bytes(1)), null);
     check(readLeadingResult(emptyReply.body()) == 1L, "empty DB returns Result=1");
+
+    // 0x5785 (OP_REQ_JOIN_LIST): outsider querying another raid's join list denied.
+    Packet joinDenied = L008SimpleInfoAuthGuard.handleJoinRequesterList(
+        dao, outsider, new Packet(0x5785, u32Bytes(recruitingRaid)), null);
+    check(joinDenied != null && joinDenied.opcode() == L008SimpleInfoAuthGuard.S2C_REQ_JOIN_LIST,
+        "0x5785 denied replies with S2C_REQ_JOIN_LIST (1334)");
+    check(readLeadingResult(joinDenied.body()) == 1L, "outsider 0x5785 denied Result=1");
+
+    // 0x5785: leader/member querying own raid allowed.
+    Session leader501 = mockSession(501, "Lead501");
+    Packet joinAllowed = L008SimpleInfoAuthGuard.handleJoinRequesterList(
+        dao, leader501, new Packet(0x5785, u32Bytes(recruitingRaid)), null);
+    check(joinAllowed != null && joinAllowed.opcode() == L008SimpleInfoAuthGuard.S2C_REQ_JOIN_LIST,
+        "0x5785 allowed replies with S2C_REQ_JOIN_LIST (1334)");
+    check(readLeadingResult(joinAllowed.body()) == 0L, "leader 0x5785 allowed Result=0");
+
+    // 0x5785 on empty DB denied and creates zero raid tables.
+    Packet emptyJoin = L008SimpleInfoAuthGuard.handleJoinRequesterList(
+        emptyDao, outsider, new Packet(0x5785, u32Bytes(1)), null);
+    check(readLeadingResult(emptyJoin.body()) == 1L, "empty DB 0x5785 returns Result=1");
     try (Connection conn = emptyDao.database().open()) {
       check(!RaidInstanceService.hasRaidTable(conn), "empty DB created zero raid tables");
     }
 
-    closeSessions(outsider, member);
+    closeSessions(outsider, member, leader501);
   }
 
   private static void verifySetRaidInfoHasMembersAndStages(
