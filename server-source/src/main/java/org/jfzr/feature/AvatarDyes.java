@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 
 /**
  * Dye charges and all selected channels commit together. Replaying a chosen color costs nothing.
