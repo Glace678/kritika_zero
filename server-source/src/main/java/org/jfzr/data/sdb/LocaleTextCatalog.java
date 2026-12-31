@@ -59,12 +59,79 @@ public final class LocaleTextCatalog {
     if (!exists) {
       return false;
     }
-    var columns = SdbRelationSql.columnsOf(connection, "locale_text");
-    if (!SdbRelationSql.hasColumn(columns, "key") || !SdbRelationSql.hasColumn(columns, "zh")) {
+    validateExistingCatalogSchema(connection);
+    return true;
+  }
+
+  private static void validateExistingCatalogSchema(Connection connection) throws SQLException {
+    boolean hasKey = false;
+    boolean hasZh = false;
+    boolean keyIsPk = false;
+    int pkCount = 0;
+    try (var stmt = connection.createStatement();
+        var rows = stmt.executeQuery("PRAGMA table_info(locale_text)")) {
+      while (rows.next()) {
+        String name = rows.getString("name");
+        int pk = rows.getInt("pk");
+        if ("key".equalsIgnoreCase(name)) {
+          hasKey = true;
+          keyIsPk = pk == 1;
+        } else if ("zh".equalsIgnoreCase(name)) {
+          hasZh = true;
+        }
+        if (pk > 0) {
+          pkCount++;
+        }
+      }
+    }
+    if (!hasKey || !hasZh) {
       throw new IllegalStateException(
           "Corrupted locale_text schema: missing required columns key/zh");
     }
-    return true;
+    if (pkCount == 1 && keyIsPk) {
+      return;
+    }
+    if (!hasSingleColumnUniqueIndexOnKey(connection)) {
+      throw new IllegalStateException(
+          "Corrupted locale_text schema: missing PRIMARY KEY or single-column UNIQUE constraint on key; "
+              + "recreate locale_text(key TEXT PRIMARY KEY, zh TEXT) or add a UNIQUE index on (key)");
+    }
+  }
+
+  private static boolean hasSingleColumnUniqueIndexOnKey(Connection connection)
+      throws SQLException {
+    try (var stmt = connection.createStatement();
+        var indexes = stmt.executeQuery("PRAGMA index_list(locale_text)")) {
+      while (indexes.next()) {
+        if (indexes.getInt("unique") == 1
+            && indexes.getInt("partial") == 0
+            && isSingleKeyIndex(connection, indexes.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static boolean isSingleKeyIndex(Connection connection, String indexName)
+      throws SQLException {
+    if (indexName == null || indexName.isEmpty()) {
+      return false;
+    }
+    int columnCount = 0;
+    boolean keyMatched = false;
+    String sql = "PRAGMA index_info(" + SdbRelationSql.quote(indexName) + ")";
+    try (var stmt = connection.createStatement(); var columns = stmt.executeQuery(sql)) {
+      while (columns.next()) {
+        columnCount++;
+        int cid = columns.getInt("cid");
+        String name = columns.getString("name");
+        if (cid >= 0 && "key".equalsIgnoreCase(name)) {
+          keyMatched = true;
+        }
+      }
+    }
+    return columnCount == 1 && keyMatched;
   }
 
   static void write(Connection connection, Map<String, String> translations) throws SQLException {
@@ -75,6 +142,7 @@ public final class LocaleTextCatalog {
   }
 
   private static void writeRows(Connection connection, Map<String, String> translations) throws SQLException {
+    hasCatalog(connection);
     try (var schema = connection.createStatement()) {
       schema.executeUpdate(CREATE);
     }

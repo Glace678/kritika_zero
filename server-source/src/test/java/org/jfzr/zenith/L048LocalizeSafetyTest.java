@@ -28,8 +28,13 @@ public final class L048LocalizeSafetyTest {
     verifyMissingStatusDefKeyColumn(workspace.resolve("missing-status-key.db"));
     verifyCorruptedLocaleTextMissingZh(workspace.resolve("corrupted-missing-zh.db"), resourceRoot);
     verifyCorruptedLocaleTextMissingKey(workspace.resolve("corrupted-missing-key.db"), resourceRoot);
+    verifyCorruptedLocaleTextNoPk(workspace.resolve("corrupted-no-pk.db"), resourceRoot);
+    verifyCorruptedLocaleTextCompositePk(workspace.resolve("corrupted-composite-pk.db"), resourceRoot);
+    verifyValidUniqueKeyLocaleTextAccepted(workspace.resolve("valid-unique-key.db"), resourceRoot);
     verifyValidEmptyLocaleTextPreserved(workspace.resolve("valid-empty-locale.db"), resourceRoot);
     verifyEnsurePresentInvalidArgs(workspace.resolve("invalid-args.db"), resourceRoot);
+    verifyPurePipeNotMisclassified(workspace.resolve("pure-pipe.db"));
+    verifyPartialPipedKeysStillTranslated(workspace.resolve("partial-pipe.db"));
 
     System.out.println("PASS L048LocalizeSafetyTest");
   }
@@ -135,6 +140,114 @@ public final class L048LocalizeSafetyTest {
     }
   }
 
+  private static void verifyCorruptedLocaleTextNoPk(Path dbPath, Path resourceRoot) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE locale_text (key TEXT, zh TEXT)");
+      }
+      assertMissingKeyConstraintRejected(db, resourceRoot.toString(), "无主键 locale_text");
+    }
+  }
+
+  private static void verifyCorruptedLocaleTextCompositePk(Path dbPath, Path resourceRoot)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE locale_text (key TEXT, zh TEXT, PRIMARY KEY (key, zh))");
+      }
+      assertMissingKeyConstraintRejected(db, resourceRoot.toString(), "复合主键 locale_text");
+    }
+  }
+
+  private static void assertMissingKeyConstraintRejected(
+      Database db, String resourceRoot, String label) {
+    IllegalStateException ensureCaught = null;
+    try {
+      LocaleTextCatalog.ensurePresent(db, resourceRoot);
+    } catch (IllegalStateException expected) {
+      ensureCaught = expected;
+    }
+    require(ensureCaught != null, label + " 在 ensurePresent 必须触发 IllegalStateException");
+    require(
+        ensureCaught.getMessage() != null
+            && ensureCaught.getMessage().contains("PRIMARY KEY")
+            && ensureCaught.getMessage().contains("UNIQUE"),
+        label + " ensurePresent 异常信息缺少修复提示: " + ensureCaught.getMessage());
+
+    IllegalStateException importCaught = null;
+    try {
+      new LocalizeImporter(db).localizeAll();
+    } catch (IllegalStateException expected) {
+      importCaught = expected;
+    }
+    require(importCaught != null, label + " 在 localizeAll 必须触发 IllegalStateException");
+    require(
+        importCaught.getMessage() != null
+            && importCaught.getMessage().contains("PRIMARY KEY")
+            && importCaught.getMessage().contains("UNIQUE"),
+        label + " localizeAll 异常信息缺少修复提示: " + importCaught.getMessage());
+  }
+
+  private static void verifyValidUniqueKeyLocaleTextAccepted(Path dbPath, Path resourceRoot)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE locale_text (id INTEGER PRIMARY KEY, key TEXT UNIQUE, zh TEXT)");
+        stmt.execute("CREATE TABLE item_demo (Name TEXT)");
+        stmt.execute("INSERT INTO item_demo VALUES ('Probe.ItemName')");
+      }
+      LocaleTextCatalog.ensurePresent(db, resourceRoot.toString());
+      require(queryLong(db, "SELECT COUNT(*) FROM locale_text") == 0L, "单列 UNIQUE 空表在 ensurePresent 应原样保留");
+      var report = new LocalizeImporter(db).localizeAll();
+      require(
+          report.tables() == 1 && report.columns() == 1 && report.rowsFilled() == 1,
+          "单列 UNIQUE(key) 表应被 localizeAll 正常接受，实际: " + report);
+      require(
+          "测试道具".equals(queryString(db, "SELECT Name_cn FROM item_demo LIMIT 1")),
+          "单列 UNIQUE(key) 表应正常完成本地化");
+    }
+  }
+
+  private static void verifyPurePipeNotMisclassified(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE pipe_only (Name TEXT)");
+        stmt.execute("INSERT INTO pipe_only VALUES ('|')");
+        stmt.execute("INSERT INTO pipe_only VALUES ('||')");
+        stmt.execute("INSERT INTO pipe_only VALUES ('|||')");
+      }
+      var report = new LocalizeImporter(db).localizeAll();
+      require(
+          report.tables() == 0 && report.columns() == 0 && report.rowsFilled() == 0,
+          "纯分隔符表不应命中本地化，实际: " + report);
+      require(!hasColumn(db, "pipe_only", "Name_cn"), "纯分隔符表不应新增 Name_cn 列");
+    }
+  }
+
+  private static void verifyPartialPipedKeysStillTranslated(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE partial_pipe (id INTEGER PRIMARY KEY, Name TEXT)");
+        stmt.execute("INSERT INTO partial_pipe VALUES (1, 'Probe.ItemName|')");
+        stmt.execute("INSERT INTO partial_pipe VALUES (2, '|Probe.ItemName')");
+        stmt.execute("INSERT INTO partial_pipe VALUES (3, '|')");
+      }
+      var report = new LocalizeImporter(db).localizeAll();
+      require(
+          report.tables() == 1 && report.columns() == 1 && report.rowsFilled() == 2,
+          "含真实键的拼接串应正常翻译且忽略纯分隔符行，实际: " + report);
+      require(
+          "测试道具|".equals(queryString(db, "SELECT Name_cn FROM partial_pipe WHERE id = 1")),
+          "Probe.ItemName| 应翻译为 测试道具|");
+      require(
+          "|测试道具".equals(queryString(db, "SELECT Name_cn FROM partial_pipe WHERE id = 2")),
+          "|Probe.ItemName 应翻译为 |测试道具");
+      require(
+          queryString(db, "SELECT Name_cn FROM partial_pipe WHERE id = 3") == null,
+          "同表中的纯分隔符行不应被翻译");
+    }
+  }
+
   private static void assertCorruptedSchemaRejected(Database db, String resourceRoot, String label) {
     IllegalStateException caught = null;
     try {
@@ -191,6 +304,19 @@ public final class L048LocalizeSafetyTest {
         var stmt = conn.createStatement();
         var rows = stmt.executeQuery(sql)) {
       return rows.next() ? rows.getLong(1) : -1L;
+    }
+  }
+
+  private static boolean hasColumn(Database db, String table, String column) throws Exception {
+    try (Connection conn = db.open();
+        var stmt = conn.createStatement();
+        var rows = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rows.next()) {
+        if (column.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 

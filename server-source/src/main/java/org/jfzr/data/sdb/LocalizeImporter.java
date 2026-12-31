@@ -99,7 +99,7 @@ public final class LocalizeImporter {
       throws SQLException {
     var columns = new ArrayList<String>();
     try (var schema = connection.createStatement();
-        var rows = schema.executeQuery("PRAGMA table_info(" + quote(table) + ")")) {
+        var rows = schema.executeQuery("PRAGMA table_info(" + SdbRelationSql.quote(table) + ")")) {
       while (rows.next()) {
         columns.add(rows.getString("name"));
       }
@@ -129,8 +129,8 @@ public final class LocalizeImporter {
   private static Plan findTranslationPlan(
       Connection connection, String table, String column, Map<String, String> translations)
       throws SQLException {
-    String source = quote(column);
-    String sql = "SELECT DISTINCT " + source + " FROM " + quote(table)
+    String source = SdbRelationSql.quote(column);
+    String sql = "SELECT DISTINCT " + source + " FROM " + SdbRelationSql.quote(table)
         + " WHERE " + source + " IS NOT NULL AND " + source + " <> ''";
     boolean matched = false;
     boolean hasPipedValues = false;
@@ -151,10 +151,10 @@ public final class LocalizeImporter {
   private long applyPlan(
       Connection connection, Plan plan, List<String> columns, Map<String, String> translations)
       throws SQLException {
-    String table = quote(plan.table());
-    String source = quote(plan.column());
+    String table = SdbRelationSql.quote(plan.table());
+    String source = SdbRelationSql.quote(plan.column());
     String name = plan.column() + "_cn";
-    String translated = quote(name);
+    String translated = SdbRelationSql.quote(name);
     try (var query = connection.createStatement()) {
       if (!SdbRelationSql.hasColumn(columns, name)) {
         query.executeUpdate("ALTER TABLE " + table + " ADD COLUMN " + translated + " TEXT");
@@ -185,7 +185,7 @@ public final class LocalizeImporter {
     try (PreparedStatement statement =
             connection.prepareStatement(
                 "UPDATE "
-                    + quote(plan.table())
+                    + SdbRelationSql.quote(plan.table())
                     + " SET "
                     + fillPipedKey
                     + " = ? WHERE "
@@ -197,7 +197,7 @@ public final class LocalizeImporter {
                 "SELECT "
                     + inputFillPipedKey
                     + " FROM "
-                    + quote(plan.table())
+                    + SdbRelationSql.quote(plan.table())
                     + " WHERE "
                     + inputFillPipedKey
                     + " LIKE '%|%' AND "
@@ -341,18 +341,20 @@ public final class LocalizeImporter {
       return direct;
     }
     var translated = new java.util.StringJoiner("|");
+    boolean matchedAny = false;
     for (String part : key.split("\\|", -1)) {
-      String value = part.isEmpty() ? "" : translations.get(part);
+      if (part.isEmpty()) {
+        translated.add("");
+        continue;
+      }
+      String value = translations.get(part);
       if (value == null) {
         return null;
       }
+      matchedAny = true;
       translated.add(value);
     }
-    return translated.toString();
-  }
-
-  private static String quote(String quoteKey) {
-    return "\"" + quoteKey.replace("\"", "\"\"") + "\"";
+    return matchedAny ? translated.toString() : null;
   }
 
   private record Plan(String table, String column, boolean hasPipedValues) {}
