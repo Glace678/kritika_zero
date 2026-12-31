@@ -145,8 +145,10 @@ public final class EconomyPacketRouter {
               1, java.util.List.of(), java.util.List.of(), 0, java.util.List.of()));
     } else if (op == 0xCA0C) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reassignOptionResult(1));
-    } else if (op == 0xDAFF || op == 0xD73C) {
+    } else if (op == 0xDAFF) {
       ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(1, 0, null, 0));
+    } else if (op == 0xD73C) {
+      ctx.sendPacket(clientSession, reidentifyAllInOneReply(1, null));
     } else if (op == 0x2845) {
       ctx.sendPacket(clientSession, identifyResultPacket(1));
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr(fallbackMessage)));
@@ -340,8 +342,22 @@ public final class EconomyPacketRouter {
       publishConsumedRows(ctx, clientSession, staged.consumed());
       GoldSender.send(ctx, clientSession, staged.wallet());
       var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
-      ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+      Packet reply =
+          packet.opcode() == 0xD73C
+              ? reidentifyAllInOneReply(0, itemMap)
+              : Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0);
+      ctx.sendPacket(clientSession, reply);
     }
+  }
+
+  private static Packet reidentifyAllInOneReply(int result, Map<String, Object> itemMap) {
+    var itemData =
+        itemMap == null
+            ? P12ItemWireHelper.ItemData.empty()
+            : P12ItemWireHelper.readItemBody(new PacketReader(NativeItemCodec.encode(itemMap)));
+    return P12ConditionalS2cCodec.encodeItemResult(
+        P12ConditionalS2cCodec.OP_REIDENTIFY_ALL_IN_ONE,
+        new P12ConditionalS2cCodec.ItemResultData(result, itemData, 0L, 0));
   }
 
   private static void publishReidentifyResult(

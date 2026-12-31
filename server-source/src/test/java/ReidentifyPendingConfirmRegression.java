@@ -164,10 +164,11 @@ public final class ReidentifyPendingConfirmRegression {
         req(stackCount(db, 5102L) == 5, "catalyst must roll back on missing eval");
         req(stackCount(db, 5103L) == 4, "lock stone must roll back on missing eval");
         req(stackCount(db, 5104L) == 3, "protector must roll back on missing eval");
+        req(stackCount(db, 5105L) == 3, "evaluation scroll must stay untouched on missing eval");
         req(pendingCount(db, 101L, 5101L) == 0, "no pending row on rollback");
 
-        // 2. Full modifier 0xDAFF (lock slot 0 AttackPower + protector + evaluation scroll).
-        var stagedReplies =
+        // 1b. Existing evaluation scroll without SDB rule must fail closed and roll back all stacks.
+        var unsupportedEvalReplies =
             dispatchAndDrain(
                 ctx,
                 session,
@@ -181,11 +182,57 @@ public final class ReidentifyPendingConfirmRegression {
                         0,
                         "Reidentify_Eval_01",
                         List.of(Map.entry(0L, "AttackPower")))));
+        req(
+            findReidentifyResult(unsupportedEvalReplies) == 1,
+            "unsupported eval scroll on 0xDAFF must return 0x3234 result=1");
+        req(stackCount(db, 5102L) == 5, "catalyst must roll back on unsupported eval scroll");
+        req(stackCount(db, 5103L) == 4, "lock stone must roll back on unsupported eval scroll");
+        req(stackCount(db, 5104L) == 3, "protector must roll back on unsupported eval scroll");
+        req(stackCount(db, 5105L) == 3, "evaluation scroll must not be consumed without SDB rule");
+        req(pendingCount(db, 101L, 5101L) == 0, "no pending row on unsupported eval rollback");
+        var service =
+            new org.jfzr.economy.RepairAndOptionService(
+                db, Path.of(ctx.config().effectiveResourceRoot()));
+        String evalErr = null;
+        try {
+          service.reidentifyWithModifiers(
+              101L,
+              0,
+              0,
+              "Reidentify_AllGood_01",
+              new org.jfzr.economy.RepairAndOptionService.ReidentifyModifiers(
+                  "Reidentify_Protect_01", "Reidentify_Eval_01", Map.of(0, "AttackPower")),
+              42L);
+        } catch (IllegalArgumentException expected) {
+          evalErr = expected.getMessage();
+        }
+        req(
+            "Evaluation scroll effect unsupported without SDB rule".equals(evalErr),
+            "expected exact unsupported SDB rule error, got: " + evalErr);
+        req(stackCount(db, 5102L) == 5 && stackCount(db, 5103L) == 4
+            && stackCount(db, 5104L) == 3 && stackCount(db, 5105L) == 3,
+            "direct service call must roll back all material stacks");
+
+        // 2. Full modifier 0xDAFF (lock slot 0 AttackPower + protector, empty evaluationItemId).
+        var stagedReplies =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01",
+                        "Reidentify_Protect_01",
+                        0L,
+                        0,
+                        "",
+                        List.of(Map.entry(0L, "AttackPower")))));
         req(findReidentifyResult(stagedReplies) == 0, "modifier 0xDAFF must return 0x3234 result=0");
         req(stackCount(db, 5102L) == 4, "catalyst decremented by 1");
         req(stackCount(db, 5103L) == 3, "lock stone decremented by 1");
         req(stackCount(db, 5104L) == 2, "protector decremented by 1");
-        req(stackCount(db, 5105L) == 2, "evaluation scroll decremented by 1");
+        req(stackCount(db, 5105L) == 3, "evaluation scroll remains unconsumed");
         req(pendingCount(db, 101L, 5101L) == 1, "pending_reidentify_options row persisted");
         req(originalStats.equals(queryStats(db, 5101L)),
             "equipment_instance_status must remain unchanged before confirm");
@@ -246,7 +293,7 @@ public final class ReidentifyPendingConfirmRegression {
                         "",
                         0L,
                         0,
-                        "Reidentify_Eval_01",
+                        "",
                         List.of(Map.entry(0L, "AttackPower")))));
         req(findReidentifyResult(second) == 0, "repeated 0xDAFF while pending must overwrite cleanly");
         req(pendingCount(db, 101L, 5101L) == 1, "still exactly 1 pending row after overwrite");
@@ -286,6 +333,39 @@ public final class ReidentifyPendingConfirmRegression {
       var channel = new EmbeddedChannel();
       try {
         Session session = loginSession(ctx, channel);
+        long catBefore = stackCount(db, 5102L);
+        long lockBefore = stackCount(db, 5103L);
+        long protBefore = stackCount(db, 5104L);
+        long evalBefore = stackCount(db, 5105L);
+
+        // 1. 0xD73C with non-empty evaluationItemId must fail closed with 0xE45E (Result != 0) and zero deduction.
+        var failReplies =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xD73C,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01",
+                        "Reidentify_Protect_01",
+                        0L,
+                        0,
+                        "Reidentify_Eval_01",
+                        List.of(Map.entry(0L, "AttackPower")))));
+        req(findReidentifyResult(failReplies) == -1, "0xD73C failure must NOT emit 0x3234");
+        var failDecoded = findReidentifyAllInOneResult(failReplies);
+        req(failDecoded != null && failDecoded.result() != 0,
+            "0xD73C failure must emit 0xE45E with non-zero Result");
+        req(failDecoded.item().itemHash() == 0,
+            "0xD73C failure 0xE45E must carry empty RequestedItem");
+        req(stackCount(db, 5102L) == catBefore, "0xD73C fail must roll back catalyst");
+        req(stackCount(db, 5103L) == lockBefore, "0xD73C fail must roll back lock stone");
+        req(stackCount(db, 5104L) == protBefore, "0xD73C fail must roll back protector");
+        req(stackCount(db, 5105L) == evalBefore, "0xD73C fail must keep evaluation scroll untouched");
+        req(pendingCount(db, 101L, 5101L) == 0, "0xD73C fail must not create pending row");
+
+        // 2. 0xD73C without evaluationItemId must succeed with native 0xE45E (Result == 0) + preview item.
         var replies =
             dispatchAndDrain(
                 ctx,
@@ -295,7 +375,14 @@ public final class ReidentifyPendingConfirmRegression {
                     0xD73C,
                     buildReidentifyPayload(
                         "Reidentify_AllGood_01", "", 0L, 0, "", List.of())));
-        req(findReidentifyResult(replies) == 0, "0xD73C ReidentifyAllInOne must succeed with result=0");
+        req(findReidentifyResult(replies) == -1, "0xD73C success must NOT emit 0x3234");
+        var okDecoded = findReidentifyAllInOneResult(replies);
+        req(okDecoded != null && okDecoded.result() == 0,
+            "0xD73C ReidentifyAllInOne must succeed with 0xE45E result=0");
+        req(okDecoded.item().serial() == 5101L,
+            "0xD73C 0xE45E RequestedItem must carry reidentified weapon serial 5101");
+        req(!okDecoded.item().status().isEmpty(),
+            "0xD73C 0xE45E RequestedItem must carry candidate preview options");
         req(pendingCount(db, 101L, 5101L) == 1, "0xD73C must stage pending row");
         var confirmReplies =
             dispatchAndDrain(ctx, session, channel, nativePacket(0x328C, new byte[] {1}));
@@ -306,7 +393,7 @@ public final class ReidentifyPendingConfirmRegression {
         channel.finishAndReleaseAll();
       }
     }
-    System.out.println("PASS [4/4]: 0xD73C ReidentifyAllInOne + 0x328C confirm compatibility");
+    System.out.println("PASS [4/4]: 0xD73C -> 0xE45E (ok/fail) + eval fail-closed + 0x328C confirm");
   }
 
   private static GameContext newContext(Database db) throws Exception {
@@ -353,6 +440,17 @@ public final class ReidentifyPendingConfirmRegression {
       }
     }
     return -1;
+  }
+
+  private static P12ConditionalS2cCodec.ItemResultData findReidentifyAllInOneResult(
+      List<Packet> packets) {
+    for (Packet p : packets) {
+      if (p.opcode() == P12ConditionalS2cCodec.OP_REIDENTIFY_ALL_IN_ONE) {
+        return P12ConditionalS2cCodec.decodeItemResult(
+            P12ConditionalS2cCodec.OP_REIDENTIFY_ALL_IN_ONE, p.body());
+      }
+    }
+    return null;
   }
 
   private static long stackCount(Database db, long id) throws Exception {
