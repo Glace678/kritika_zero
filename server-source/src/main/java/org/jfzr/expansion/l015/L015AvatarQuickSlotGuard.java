@@ -114,9 +114,16 @@ public final class L015AvatarQuickSlotGuard {
       }
       boolean hasSerialHi =
           TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
+      boolean hasExpireTime =
+          TradeModels.columnExists(connection, "character_inventory", "expire_time");
       for (Map.Entry<Integer, Long> entry : partSerials.entrySet()) {
         if (!verifyWearableAvatar(
-            connection, characterId, entry.getKey(), entry.getValue(), hasSerialHi)) {
+            connection,
+            characterId,
+            entry.getKey(),
+            entry.getValue(),
+            hasSerialHi,
+            hasExpireTime)) {
           return rejectRegist(overrides);
         }
       }
@@ -165,7 +172,7 @@ public final class L015AvatarQuickSlotGuard {
     if (!verifyRegisteredSlotWearable(db, characterId, slotIndex)) {
       return rejectEquip(overrides);
     }
-    if (cooldownStore.tryAcquire(characterId) > 0L) {
+    if (cooldownStore.tryReserve(characterId) > 0L) {
       return rejectEquip(overrides);
     }
     return true;
@@ -194,14 +201,20 @@ public final class L015AvatarQuickSlotGuard {
       int characterId,
       Map<String, Object> overrides,
       L015AvatarQuickSlotCooldownStore cooldownStore) {
-    if (overrides == null || cooldownStore == null || characterId <= 0) {
+    if (cooldownStore == null || characterId <= 0) {
+      return;
+    }
+    if (overrides == null) {
+      cooldownStore.releaseReservation(characterId);
       return;
     }
     Object result = overrides.get("Result");
     if (result instanceof Number code && code.intValue() == 0) {
-      cooldownStore.recordSuccess(characterId);
+      cooldownStore.commitSuccess(characterId);
       overrides.put(WEAR_SYNC_REQUIRED_KEY, Boolean.TRUE);
+      return;
     }
+    cooldownStore.releaseReservation(characterId);
   }
 
   private static boolean verifyRegisteredSlotWearable(Database db, int characterId, int slotIndex) {
@@ -216,9 +229,16 @@ public final class L015AvatarQuickSlotGuard {
       }
       boolean hasSerialHi =
           TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
+      boolean hasExpireTime =
+          TradeModels.columnExists(connection, "character_inventory", "expire_time");
       for (Map.Entry<Integer, Long> entry : saved.entrySet()) {
         if (!verifyWearableAvatar(
-            connection, characterId, entry.getKey(), entry.getValue(), hasSerialHi)) {
+            connection,
+            characterId,
+            entry.getKey(),
+            entry.getValue(),
+            hasSerialHi,
+            hasExpireTime)) {
           return false;
         }
       }
@@ -248,7 +268,12 @@ public final class L015AvatarQuickSlotGuard {
   }
 
   private static boolean verifyWearableAvatar(
-      Connection connection, int characterId, int partSlot, long itemSerial, boolean hasSerialHi)
+      Connection connection,
+      int characterId,
+      int partSlot,
+      long itemSerial,
+      boolean hasSerialHi,
+      boolean hasExpireTime)
       throws SQLException {
     String expectedPart = avatarPart(partSlot);
     if (expectedPart == null || itemSerial == 0L) {
@@ -258,6 +283,12 @@ public final class L015AvatarQuickSlotGuard {
         hasSerialHi
             ? "((COALESCE(v.item_serial_hi, 0) << 32) | (v.item_serial & 4294967295))"
             : "v.item_serial";
+    String expireClause =
+        hasExpireTime
+            ? " AND (trim(coalesce(v.expire_time, ''), ' ' || char(9) || char(10) || char(13)) = ''"
+                + " OR julianday(trim(v.expire_time, ' ' || char(9) || char(10) || char(13)))"
+                + " > julianday('now'))"
+            : "";
     String sql =
         "SELECT i.InventoryTab, i.EquipInfo_EquipPart, i.EquipInfo_EquipCategory,"
             + " i.EquipInfo_LimitLevel, i.StatusCondition_key, ch.level, cl.EquipCategories"
@@ -268,7 +299,7 @@ public final class L015AvatarQuickSlotGuard {
             + " JOIN ClassInfo cl ON CAST(cl.ClassType AS INTEGER) = ch.class_id"
             + " WHERE v.character_id = ? AND " + serialExpr + " = ?"
             + " AND v.stack_count = 1"
-            + " AND (COALESCE(v.expire_time, '') = '' OR julianday(v.expire_time) > julianday('now'))"
+            + expireClause
             + " ORDER BY cl.row_id LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, characterId);

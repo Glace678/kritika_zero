@@ -14,6 +14,11 @@ import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l015.L015AvatarQuickSlotCooldownStore;
@@ -35,6 +40,8 @@ public final class L015AvatarQuickSlotGuardTest {
   private static final long STATUS_COND_FACE_SERIAL = 0x0001_0000_0000_2004L;
   private static final long EXPIRED_FACE_SERIAL = 0x0001_0000_0000_2005L;
   private static final long NON_AVATAR_SERIAL = 0x0001_0000_0000_2006L;
+  private static final long BLANK_EXPIRE_FACE_SERIAL = 0x0001_0000_0000_2007L;
+  private static final long TAB_EXPIRE_HEAD_SERIAL = 0x0001_0000_0000_2008L;
 
   private static int assertions;
 
@@ -117,6 +124,8 @@ public final class L015AvatarQuickSlotGuardTest {
     insertInv(db, WARRIOR_CHAR_ID, 5, STATUS_COND_FACE_SERIAL, "AVATAR_COND_FACE", 6, null);
     insertInv(db, WARRIOR_CHAR_ID, 6, EXPIRED_FACE_SERIAL, "AVATAR_WARRIOR_FACE", 1, "2000-01-01 00:00:00");
     insertInv(db, WARRIOR_CHAR_ID, 7, NON_AVATAR_SERIAL, "SWORD_BASIC", 7, null);
+    insertInv(db, WARRIOR_CHAR_ID, 8, BLANK_EXPIRE_FACE_SERIAL, "AVATAR_WARRIOR_FACE", 1, "   ");
+    insertInv(db, WARRIOR_CHAR_ID, 9, TAB_EXPIRE_HEAD_SERIAL, "AVATAR_WARRIOR_HEAD", 2, " \t\r\n ");
   }
 
   private static void insertInv(
@@ -375,6 +384,161 @@ public final class L015AvatarQuickSlotGuardTest {
         "guardEquipPacket rejects malformed 0x951F payload");
   }
 
+  private static void testConcurrentReserveAndLeaseEdgeCases(Database db, Session townAlive)
+      throws Exception {
+    int validSlot = 6;
+    seedQuickSlot(db, WARRIOR_CHAR_ID, validSlot, Map.of(0, VALID_FACE_SERIAL));
+    AtomicLong clock = new AtomicLong(2_000_000L);
+    long coolMs = L015AvatarQuickSlotCooldownStore.DEFAULT_COOLDOWN_MS;
+    long leaseMs = L015AvatarQuickSlotCooldownStore.DEFAULT_IN_FLIGHT_LEASE_MS;
+    L015AvatarQuickSlotCooldownStore store =
+        new L015AvatarQuickSlotCooldownStore(coolMs, leaseMs, 16, clock::get);
+
+    // Sequential double tryReserve: first succeeds, second is blocked with positive remaining ms
+    check(store.tryReserve(WARRIOR_CHAR_ID) == 0L, "first tryReserve acquires in-flight lease");
+    long secondRemaining = store.tryReserve(WARRIOR_CHAR_ID);
+    check(secondRemaining == leaseMs, "second concurrent tryReserve is blocked by lease");
+
+    // releaseReservation allows immediate retry
+    store.releaseReservation(WARRIOR_CHAR_ID);
+    check(store.tryReserve(WARRIOR_CHAR_ID) == 0L, "releaseReservation allows immediate retry");
+
+    // commitSuccess locks full 3s cooldown, and subsequent releaseReservation does NOT clear it
+    store.commitSuccess(WARRIOR_CHAR_ID);
+    store.releaseReservation(WARRIOR_CHAR_ID);
+    check(store.tryReserve(WARRIOR_CHAR_ID) == coolMs, "releaseReservation does not clear committed cooldown");
+    clock.addAndGet(coolMs - 1L);
+    check(store.tryReserve(WARRIOR_CHAR_ID) == 1L, "committed cooldown remains active until full 3s");
+    clock.addAndGet(1L);
+
+    // Multi-threaded concurrent guardEquip race: exactly 1 passes, all others get Result=1
+    int workers = 8;
+    CountDownLatch startGate = new CountDownLatch(1);
+    AtomicInteger passed = new AtomicInteger(0);
+    AtomicInteger rejected = new AtomicInteger(0);
+    ExecutorService pool = Executors.newFixedThreadPool(workers);
+    try {
+      Future<?>[] futures = new Future<?>[workers];
+      for (int i = 0; i < workers; i++) {
+        futures[i] =
+            pool.submit(
+                () -> {
+                  try {
+                    startGate.await();
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    return;
+                  }
+                  Map<String, Object> out = new LinkedHashMap<>();
+                  boolean ok =
+                      L015AvatarQuickSlotGuard.guardEquip(
+                          db, WARRIOR_CHAR_ID, townAlive, validSlot, out, store);
+                  if (ok) {
+                    passed.incrementAndGet();
+                  } else if (Integer.valueOf(1).equals(out.get("Result"))) {
+                    rejected.incrementAndGet();
+                  }
+                });
+      }
+      startGate.countDown();
+      for (Future<?> future : futures) {
+        future.get();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    check(passed.get() == 1, "exactly one concurrent 0x951F guardEquip passes");
+    check(rejected.get() == workers - 1, "all competing concurrent 0x951F calls fail with Result=1");
+
+    // Leaked reservation without onEquipCompleted auto-expires after lease timeout (5s)
+    clock.addAndGet(leaseMs - 1L);
+    check(store.tryReserve(WARRIOR_CHAR_ID) == 1L, "unreleased lease still blocks before timeout");
+    clock.addAndGet(1L);
+    check(store.tryReserve(WARRIOR_CHAR_ID) == 0L, "unreleased lease auto-expires after 5s timeout");
+    store.releaseReservation(WARRIOR_CHAR_ID);
+  }
+
+  private static void testWhitespaceAndMissingExpireTime(Database db, Session townAlive, Path dir)
+      throws Exception {
+    int blankSlot = 8;
+    Map<Integer, Long> blankSet = Map.of(0, BLANK_EXPIRE_FACE_SERIAL, 1, TAB_EXPIRE_HEAD_SERIAL);
+    Map<String, Object> regOut = new LinkedHashMap<>();
+    check(
+        L015AvatarQuickSlotGuard.guardRegist(db, WARRIOR_CHAR_ID, townAlive, blankSet, regOut),
+        "whitespace expire_time ('   ' / tabs) treated as permanent in guardRegist");
+
+    seedQuickSlot(db, WARRIOR_CHAR_ID, blankSlot, blankSet);
+    AtomicLong clock = new AtomicLong(3_000_000L);
+    L015AvatarQuickSlotCooldownStore store =
+        new L015AvatarQuickSlotCooldownStore(3_000L, clock::get);
+    Map<String, Object> equipOut = new LinkedHashMap<>();
+    check(
+        L015AvatarQuickSlotGuard.guardEquip(
+            db, WARRIOR_CHAR_ID, townAlive, blankSlot, equipOut, store),
+        "whitespace expire_time ('   ' / tabs) treated as permanent in guardEquip");
+
+    // Legacy schema without expire_time column
+    Database legacyDb = new Database(dir.resolve("l015-legacy-no-expire.db").toString());
+    try {
+      exec(
+          legacyDb,
+          "CREATE TABLE game_character ("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL,"
+              + " level INTEGER NOT NULL, class_id INTEGER NOT NULL)");
+      exec(
+          legacyDb,
+          "CREATE TABLE ClassInfo ("
+              + "row_id INTEGER PRIMARY KEY, ClassType TEXT NOT NULL, EquipCategories TEXT NOT NULL)");
+      exec(
+          legacyDb,
+          "CREATE TABLE ItemInfo ("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL UNIQUE,"
+              + " InventoryTab TEXT NOT NULL, EquipInfo_EquipPart TEXT NOT NULL,"
+              + " EquipInfo_EquipCategory TEXT NOT NULL, EquipInfo_LimitLevel TEXT NOT NULL,"
+              + " StatusCondition_key TEXT DEFAULT '')");
+      exec(
+          legacyDb,
+          "CREATE TABLE character_inventory ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+              + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+              + " item_serial INTEGER NOT NULL, item_id TEXT NOT NULL,"
+              + " item_row_id INTEGER DEFAULT 0, stack_count INTEGER DEFAULT 1)");
+      exec(
+          legacyDb,
+          "CREATE TABLE p12_avatar_quickslot ("
+              + "character_id INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+              + " part_slot INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+              + " updated_at INTEGER NOT NULL,"
+              + " PRIMARY KEY (character_id, slot_index, part_slot))");
+      exec(legacyDb, "INSERT INTO ClassInfo VALUES (1, '1', 'WARRIOR_AVATAR')");
+      exec(legacyDb, "INSERT INTO game_character VALUES (1001, 1, 'LegacyWarrior', 10, 1)");
+      exec(
+          legacyDb,
+          "INSERT INTO ItemInfo VALUES "
+              + "(1, 'AVATAR_WARRIOR_FACE', 'AVATAR_TAB', 'FACE', 'WARRIOR_AVATAR', '(1, 70)', '')");
+      exec(
+          legacyDb,
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial,"
+              + " item_id, item_row_id, stack_count) VALUES (1001, 0, 0, 7777, 'AVATAR_WARRIOR_FACE', 1, 1)");
+      seedQuickSlot(legacyDb, WARRIOR_CHAR_ID, 0, Map.of(0, 7777L));
+
+      Map<String, Object> legacyRegOut = new LinkedHashMap<>();
+      check(
+          L015AvatarQuickSlotGuard.guardRegist(
+              legacyDb, WARRIOR_CHAR_ID, townAlive, Map.of(0, 7777L), legacyRegOut),
+          "legacy schema without expire_time column passes guardRegist");
+      Map<String, Object> legacyEquipOut = new LinkedHashMap<>();
+      L015AvatarQuickSlotCooldownStore legacyStore =
+          new L015AvatarQuickSlotCooldownStore(3_000L, clock::get);
+      check(
+          L015AvatarQuickSlotGuard.guardEquip(
+              legacyDb, WARRIOR_CHAR_ID, townAlive, 0, legacyEquipOut, legacyStore),
+          "legacy schema without expire_time column passes guardEquip");
+    } finally {
+      legacyDb.close();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-l015-avatar-qs-guard-");
     Database db = new Database(dir.resolve("l015-guard.db").toString());
@@ -385,6 +549,8 @@ public final class L015AvatarQuickSlotGuardTest {
       testTownAliveGate(db);
       testCompliantPassAndCooldownLifecycle(db, townAlive);
       testPacketHelpers(db, townAlive);
+      testConcurrentReserveAndLeaseEdgeCases(db, townAlive);
+      testWhitespaceAndMissingExpireTime(db, townAlive, dir);
       System.out.println("{\"l015AvatarQuickSlotGuardAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       db.close();
