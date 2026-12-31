@@ -24,7 +24,7 @@ import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.feature.P12EconomyService;
+import org.jfzr.expansion.l007.L007BettingConservationEngine.SettlementSnapshot;
 import org.jfzr.protocol.Packet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -311,38 +311,29 @@ public final class L007BettingLifecycleEngine implements AutoCloseable {
       throw new BusinessRejectionException(
           "Cannot settle betting round in state " + round.state() + ": " + roundId);
     }
-    long[] pools = L007BettingLedgerSupport.readPendingPoolsInTx(conn, roundId, winningOption);
-    verifySettlementConservation(pools[0], pools[1], round.feeBps());
-    try (PreparedStatement ps =
-        conn.prepareStatement(
-            "UPDATE p12_betting_round SET state = 'SETTLED', winning_option = ?,"
-                + " win_player_name = ?, settled_total_pool = ?, settled_win_pool = ?,"
-                + " updated_at = ? WHERE round_id = ? AND state IN ('OPEN','CLOSED')")) {
-      ps.setInt(1, winningOption);
-      ps.setString(2, winPlayer == null ? "" : winPlayer);
-      ps.setLong(3, pools[0]);
-      ps.setLong(4, pools[1]);
-      ps.setLong(5, nowMillis);
-      ps.setInt(6, roundId);
-      if (ps.executeUpdate() != 1) {
-        return new SettlementOutcome(roundId, false, pools[0], pools[1], List.of());
-      }
+    if (round.closeAtMillis() <= 0L || nowMillis < round.closeAtMillis()) {
+      throw new BusinessRejectionException(
+          "Cannot settle betting round before close_at: " + roundId);
     }
-    int optionFilter = pools[1] > 0L ? winningOption : -1;
+    if (STATE_OPEN.equals(round.state())) {
+      L007BettingLedgerStore.closeOpenRoundIfDue(conn, roundId, nowMillis);
+    }
+    SettlementSnapshot snapshot =
+        L007BettingConservationEngine.settleClosedRoundInTx(
+            conn,
+            roundId,
+            winningOption,
+            winPlayer,
+            round.feeBps(),
+            L007BettingOddsAndOptionGuard.DEFAULT_MAX_ODDS_BPS,
+            nowMillis);
+    int optionFilter = snapshot.winningPool() > 0L ? winningOption : -1;
     List<Integer> affected =
-        pools[0] > 0L
+        snapshot.totalPool() > 0L
             ? L007BettingLedgerSupport.listPendingBettorsInTx(conn, roundId, optionFilter)
             : List.of();
-    return new SettlementOutcome(roundId, true, pools[0], pools[1], affected);
-  }
-
-  private static void verifySettlementConservation(long totalPool, long winPool, int feeBps) {
-    long distributable = P12EconomyService.computeDistributablePool(totalPool, feeBps);
-    long plannedPayout = winPool == 0L ? totalPool : distributable;
-    long feeCollected = winPool == 0L ? 0L : Math.subtractExact(totalPool, distributable);
-    if (!P12EconomyService.verifyBettingPoolConservation(totalPool, plannedPayout, feeCollected)) {
-      throw new BusinessRejectionException("Betting pool conservation check failed on settlement");
-    }
+    return new SettlementOutcome(
+        roundId, true, snapshot.totalPool(), snapshot.winningPool(), affected);
   }
 
   private static VoidOutcome voidRoundInTx(
@@ -381,7 +372,8 @@ public final class L007BettingLifecycleEngine implements AutoCloseable {
   private static long claimVoidRefundInTx(
       Connection conn, int roundId, int characterId, long nowMillis) throws SQLException {
     RoundStateSnapshot round = L007BettingLedgerSupport.loadRoundInTx(conn, roundId);
-    if (round == null || !STATE_VOID_REFUNDING.equals(round.state())) {
+    if (round == null
+        || (!STATE_VOID_REFUNDING.equals(round.state()) && !STATE_VOID.equals(round.state()))) {
       return 0L;
     }
     long totalRefund =

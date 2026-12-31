@@ -7,16 +7,15 @@
 package org.jfzr.expansion.l007;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.economy.MailService;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.expansion.l007.L007BettingLedgerStore.PlannedTicket;
+import org.jfzr.expansion.l007.L007BettingLedgerStore.RoundSettleRow;
 import org.jfzr.expansion.l007.L007BettingLedgerStore.TicketRow;
 import org.jfzr.expansion.l007.L007BettingOddsAndOptionGuard.CappedPayoutQuote;
 import org.jfzr.feature.P12EconomyService;
@@ -78,28 +77,32 @@ public final class L007BettingConservationEngine {
       int feeBps,
       long maxOddsBps,
       Collection<Integer> allowedOptions) {
-    if (roundId <= 0) {
-      throw new BusinessRejectionException("Invalid betting roundId: " + roundId);
+    openRound(stateDao, roundId, -1L, closeAtMillis, feeBps, maxOddsBps, allowedOptions);
+  }
+
+  public static void openRound(
+      P12WaveStateDao stateDao,
+      int roundId,
+      long openAtMillis,
+      long closeAtMillis,
+      int feeBps,
+      long maxOddsBps,
+      Collection<Integer> allowedOptions) {
+    if (stateDao == null || roundId <= 0 || closeAtMillis <= 0L) {
+      throw new BusinessRejectionException("Invalid betting round open parameters");
     }
     int safeFee = Math.max(0, Math.min(L007BettingOddsAndOptionGuard.MAX_FEE_BPS, feeBps));
     L007BettingOddsAndOptionGuard.normalizeMaxOddsBps(maxOddsBps);
-    long now = System.currentTimeMillis();
     stateDao.runAtomic(
         true,
         conn -> {
+          long effectiveOpenAt = openAtMillis >= 0L ? openAtMillis : System.currentTimeMillis();
+          if (closeAtMillis <= effectiveOpenAt) {
+            throw new BusinessRejectionException("closeAt must be strictly greater than openAt");
+          }
           L007BettingLedgerStore.ensureSchemaInTx(conn);
           L007BettingOddsAndOptionGuard.registerRoundOptionsInTx(conn, roundId, allowedOptions);
-          String sql =
-              "INSERT INTO p12_betting_round("
-                  + "round_id, state, winning_option, win_player_name, fee_bps, close_at, updated_at)"
-                  + " VALUES (?, 'OPEN', -1, '', ?, ?, ?)";
-          try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setInt(1, roundId);
-            ps.setInt(2, safeFee);
-            ps.setLong(3, Math.max(0L, closeAtMillis));
-            ps.setLong(4, now);
-            ps.executeUpdate();
-          }
+          L007BettingLedgerStore.insertOpenRound(conn, roundId, safeFee, closeAtMillis, effectiveOpenAt);
           return null;
         });
   }
@@ -116,11 +119,21 @@ public final class L007BettingConservationEngine {
 
   public static SettlementSnapshot settleRound(
       P12WaveStateDao stateDao, int roundId, int winningOption, String winPlayer, long maxOddsBps) {
+    return settleRound(
+        stateDao, roundId, winningOption, winPlayer, maxOddsBps, System.currentTimeMillis());
+  }
+
+  public static SettlementSnapshot settleRound(
+      P12WaveStateDao stateDao,
+      int roundId,
+      int winningOption,
+      String winPlayer,
+      long maxOddsBps,
+      long nowMillis) {
     long safeMaxOdds = L007BettingOddsAndOptionGuard.normalizeMaxOddsBps(maxOddsBps);
-    long now = System.currentTimeMillis();
     return stateDao.runAtomic(
         true,
-        conn -> settleRoundInTx(conn, roundId, winningOption, winPlayer, safeMaxOdds, now));
+        conn -> settleRoundInTx(conn, roundId, winningOption, winPlayer, safeMaxOdds, nowMillis));
   }
 
   public static SettlementSnapshot voidRound(P12WaveStateDao stateDao, int roundId) {
@@ -180,7 +193,30 @@ public final class L007BettingConservationEngine {
       throws SQLException {
     L007BettingLedgerStore.ensureSchemaInTx(conn);
     L007BettingOddsAndOptionGuard.requireAllowedOption(conn, roundId, winningOption);
-    int feeBps = L007BettingLedgerStore.loadOpenOrClosedFeeBps(conn, roundId);
+    RoundSettleRow round = L007BettingLedgerStore.loadRoundForSettle(conn, roundId);
+    if (round.closeAt() <= 0L || now < round.closeAt()) {
+      throw new BusinessRejectionException("Cannot settle betting round before close_at: " + roundId);
+    }
+    if ("OPEN".equals(round.state())) {
+      L007BettingLedgerStore.closeOpenRoundIfDue(conn, roundId, now);
+    } else if (!"CLOSED".equals(round.state())) {
+      throw new BusinessRejectionException("Round already finalized: " + roundId);
+    }
+    return settleClosedRoundInTx(
+        conn, roundId, winningOption, winPlayer, round.feeBps(), maxOddsBps, now);
+  }
+
+  static SettlementSnapshot settleClosedRoundInTx(
+      Connection conn,
+      int roundId,
+      int winningOption,
+      String winPlayer,
+      int feeBps,
+      long maxOddsBps,
+      long now)
+      throws SQLException {
+    L007BettingLedgerStore.ensureSchemaInTx(conn);
+    long safeMaxOdds = L007BettingOddsAndOptionGuard.normalizeMaxOddsBps(maxOddsBps);
     List<TicketRow> tickets = L007BettingLedgerStore.loadPlacedTickets(conn, roundId);
     long totalPool = 0L;
     long winningPool = 0L;
@@ -192,10 +228,10 @@ public final class L007BettingConservationEngine {
     }
     if (winningPool == 0L) {
       return persistRefundSettlement(
-          conn, roundId, "SETTLED", winningOption, winPlayer, feeBps, maxOddsBps, tickets, totalPool, now);
+          conn, roundId, "SETTLED", winningOption, winPlayer, feeBps, safeMaxOdds, tickets, totalPool, now);
     }
     return persistWinningSettlement(
-        conn, roundId, winningOption, winPlayer, feeBps, maxOddsBps, tickets, totalPool, winningPool, now);
+        conn, roundId, winningOption, winPlayer, feeBps, safeMaxOdds, tickets, totalPool, winningPool, now);
   }
 
   private static SettlementSnapshot voidRoundInTx(Connection conn, int roundId, long now)
@@ -299,51 +335,25 @@ public final class L007BettingConservationEngine {
             conn, P12EconomyService.OP_BETTING_REWARD, "l007:bet:settle:" + snapshot.roundId());
     long poolBalance = L007BettingLedgerStore.queryAccountBalance(conn, poolAccount);
     poolBalance =
-        transferPoolToSystem(
+        L007BettingLedgerSupport.transferPoolToSystem(
             conn, ledger, poolAccount, SYSTEM_BETTING_FEE_ACCOUNT, snapshot.feeCollected(), poolBalance);
     poolBalance =
-        transferPoolToSystem(
+        L007BettingLedgerSupport.transferPoolToSystem(
             conn, ledger, poolAccount, SYSTEM_BETTING_DUST_ACCOUNT, snapshot.roundingDust(), poolBalance);
-    transferPoolToSystem(
+    L007BettingLedgerSupport.transferPoolToSystem(
         conn, ledger, poolAccount, SYSTEM_BETTING_RESERVE_ACCOUNT, snapshot.oddsCapReserve(), poolBalance);
-  }
-
-  private static long transferPoolToSystem(
-      Connection conn,
-      UnifiedGameLedgerRepository ledger,
-      String poolAccount,
-      String systemAccount,
-      long amount,
-      long poolBalance)
-      throws SQLException {
-    if (amount <= 0L) {
-      return poolBalance;
-    }
-    if (poolBalance < amount) {
-      throw new BusinessRejectionException(
-          "Insufficient betting pool balance for " + systemAccount + ": " + poolBalance + " < " + amount);
-    }
-    long remaining = amount;
-    long currentPool = poolBalance;
-    while (remaining > 0L) {
-      long chunk = Math.min(remaining, Integer.MAX_VALUE);
-      currentPool = Math.subtractExact(currentPool, chunk);
-      long sysAfter = L007BettingLedgerStore.creditSystemAccount(conn, systemAccount, chunk);
-      ledger.transfer(poolAccount, systemAccount, "GOLD", 0L, chunk, currentPool, sysAfter);
-      remaining -= chunk;
-    }
-    return currentPool;
   }
 
   private static ClaimOutcome claimRoundOutcomeInTx(
       Connection conn, int roundId, int characterId, long now) throws SQLException {
     String state = L007BettingLedgerStore.loadRoundState(conn, roundId);
-    if (!"SETTLED".equals(state) && !"VOID".equals(state)) {
+    boolean isVoid = "VOID".equals(state) || "VOID_REFUNDING".equals(state);
+    if (!"SETTLED".equals(state) && !isVoid) {
       throw new BusinessRejectionException(
           "Round is not claimable: roundId=" + roundId + ", state=" + state);
     }
     List<PlannedTicket> pending =
-        L007BettingLedgerStore.loadPendingCharacterPlans(conn, roundId, characterId);
+        L007BettingLedgerStore.loadPendingCharacterPlans(conn, roundId, characterId, isVoid);
     if (pending.isEmpty()) {
       return new ClaimOutcome(roundId, characterId, 0, 0L, false);
     }
@@ -356,6 +366,9 @@ public final class L007BettingConservationEngine {
     boolean usedMail = false;
     if (totalDisburse > 0L) {
       usedMail = disburseToCharacterOrMail(conn, roundId, characterId, totalDisburse);
+    }
+    if ("VOID_REFUNDING".equals(state)) {
+      L007BettingLedgerStore.finalizeVoidRefundingIfEmpty(conn, roundId, now);
     }
     return new ClaimOutcome(roundId, characterId, pending.size(), totalDisburse, usedMail);
   }
@@ -385,34 +398,8 @@ public final class L007BettingConservationEngine {
           nextGold);
       return false;
     }
-    return disburseViaMailFallback(conn, ledger, poolAccount, roundId, characterId, amount, poolBalance);
-  }
-
-  private static boolean disburseViaMailFallback(
-      Connection conn,
-      UnifiedGameLedgerRepository ledger,
-      String poolAccount,
-      int roundId,
-      int characterId,
-      long amount,
-      long poolBalance)
-      throws SQLException {
-    long remaining = amount;
-    long currentPool = poolBalance;
-    int part = 0;
-    while (remaining > 0L) {
-      int chunk = (int) Math.min(remaining, Integer.MAX_VALUE);
-      part++;
-      String sourceKey = "l007:betting:payout:" + roundId + ":" + characterId + ":" + part;
-      long mailId =
-          MailService.deliverCurrencyMail(
-              conn, characterId, sourceKey, "竞猜奖金发放", "钱包满额邮件回退发放。", chunk, 0L, 0L, "竞猜系统", "BETTING");
-      currentPool = Math.subtractExact(currentPool, chunk);
-      ledger.transfer(
-          poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, currentPool, chunk);
-      remaining -= chunk;
-    }
-    return true;
+    return L007BettingLedgerSupport.disbursePayoutViaMailFallback(
+        conn, ledger, poolAccount, roundId, characterId, amount, poolBalance);
   }
 
   private static void verifyExactEquation(
@@ -441,7 +428,7 @@ public final class L007BettingConservationEngine {
   }
 
   private static String resolveClaimedTicketStatus(String roundState, PlannedTicket item) {
-    if ("VOID".equals(roundState) || item.refund() > 0L) {
+    if ("VOID".equals(roundState) || "VOID_REFUNDING".equals(roundState) || item.refund() > 0L) {
       return "REFUNDED";
     }
     return item.payout() > 0L ? "CLAIMED" : "LOST";

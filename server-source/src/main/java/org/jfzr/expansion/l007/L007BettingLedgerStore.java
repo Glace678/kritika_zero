@@ -27,6 +27,8 @@ final class L007BettingLedgerStore {
 
   record PlannedTicket(long ticketId, int characterId, long payout, long refund) {}
 
+  record RoundSettleRow(String state, int feeBps, long closeAt) {}
+
   private L007BettingLedgerStore() {}
 
   static void ensureSchemaInTx(Connection conn) throws SQLException {
@@ -58,6 +60,71 @@ final class L007BettingLedgerStore {
     }
   }
 
+  static void insertOpenRound(
+      Connection conn, int roundId, int feeBps, long closeAtMillis, long openAtMillis)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p12_betting_round("
+            + "round_id, state, winning_option, win_player_name, fee_bps, close_at, updated_at)"
+            + " VALUES (?, 'OPEN', -1, '', ?, ?, ?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roundId);
+      ps.setInt(2, feeBps);
+      ps.setLong(3, closeAtMillis);
+      ps.setLong(4, openAtMillis);
+      ps.executeUpdate();
+    }
+  }
+
+  static RoundSettleRow loadRoundForSettle(Connection conn, int roundId) throws SQLException {
+    String sql = "SELECT state, fee_bps, close_at FROM p12_betting_round WHERE round_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("Unknown betting round: " + roundId);
+        }
+        return new RoundSettleRow(rs.getString(1), rs.getInt(2), rs.getLong(3));
+      }
+    }
+  }
+
+  static void closeOpenRoundIfDue(Connection conn, int roundId, long now) throws SQLException {
+    String sql =
+        "UPDATE p12_betting_round SET state = 'CLOSED', updated_at = ?"
+            + " WHERE round_id = ? AND state = 'OPEN' AND close_at > 0 AND close_at <= ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, now);
+      ps.setInt(2, roundId);
+      ps.setLong(3, now);
+      if (ps.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Cannot close round before close_at: " + roundId);
+      }
+    }
+  }
+
+  static void finalizeVoidRefundingIfEmpty(Connection conn, int roundId, long now)
+      throws SQLException {
+    String countSql =
+        "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = ? AND status = 'PLACED'";
+    try (PreparedStatement ps = conn.prepareStatement(countSql)) {
+      ps.setInt(1, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next() && rs.getInt(1) > 0) {
+          return;
+        }
+      }
+    }
+    String updateSql =
+        "UPDATE p12_betting_round SET state = 'VOID', updated_at = ?"
+            + " WHERE round_id = ? AND state = 'VOID_REFUNDING'";
+    try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+      ps.setLong(1, now);
+      ps.setInt(2, roundId);
+      ps.executeUpdate();
+    }
+  }
+
   static void writeSettlementRecords(
       Connection conn,
       SettlementSnapshot s,
@@ -65,10 +132,15 @@ final class L007BettingLedgerStore {
       List<PlannedTicket> plan,
       long now)
       throws SQLException {
+    boolean isSettled = "SETTLED".equals(s.mode());
     String updateRound =
-        "UPDATE p12_betting_round SET state = ?, winning_option = ?, win_player_name = ?,"
-            + " settled_total_pool = ?, settled_win_pool = ?, updated_at = ?"
-            + " WHERE round_id = ? AND state IN ('OPEN','CLOSED')";
+        isSettled
+            ? "UPDATE p12_betting_round SET state = ?, winning_option = ?, win_player_name = ?,"
+                + " settled_total_pool = ?, settled_win_pool = ?, updated_at = ?"
+                + " WHERE round_id = ? AND state = 'CLOSED' AND close_at > 0 AND close_at <= ?"
+            : "UPDATE p12_betting_round SET state = ?, winning_option = ?, win_player_name = ?,"
+                + " settled_total_pool = ?, settled_win_pool = ?, updated_at = ?"
+                + " WHERE round_id = ? AND state IN ('OPEN','CLOSED')";
     try (PreparedStatement ps = conn.prepareStatement(updateRound)) {
       ps.setString(1, s.mode());
       ps.setInt(2, s.winningOption());
@@ -77,6 +149,9 @@ final class L007BettingLedgerStore {
       ps.setLong(5, s.winningPool());
       ps.setLong(6, now);
       ps.setInt(7, s.roundId());
+      if (isSettled) {
+        ps.setLong(8, now);
+      }
       if (ps.executeUpdate() != 1) {
         throw new BusinessRejectionException("Round cannot be settled: " + s.roundId());
       }
@@ -101,6 +176,19 @@ final class L007BettingLedgerStore {
   }
 
   static List<PlannedTicket> loadPendingCharacterPlans(
+      Connection conn, int roundId, int characterId, boolean isVoid) throws SQLException {
+    if (TradeModels.tableExists(conn, "l007_betting_ticket_payout")) {
+      List<PlannedTicket> planned = queryPlannedTickets(conn, roundId, characterId);
+      if (!planned.isEmpty() || !isVoid) {
+        return planned;
+      }
+    } else if (!isVoid) {
+      return List.of();
+    }
+    return queryFallbackVoidTickets(conn, roundId, characterId);
+  }
+
+  private static List<PlannedTicket> queryPlannedTickets(
       Connection conn, int roundId, int characterId) throws SQLException {
     String sql =
         "SELECT t.ticket_id, t.character_id, p.planned_payout, p.planned_refund"
@@ -115,6 +203,25 @@ final class L007BettingLedgerStore {
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           out.add(new PlannedTicket(rs.getLong(1), rs.getInt(2), rs.getLong(3), rs.getLong(4)));
+        }
+      }
+    }
+    return out;
+  }
+
+  private static List<PlannedTicket> queryFallbackVoidTickets(
+      Connection conn, int roundId, int characterId) throws SQLException {
+    String sql =
+        "SELECT ticket_id, character_id, stake FROM p12_betting_ticket"
+            + " WHERE round_id = ? AND character_id = ? AND status = 'PLACED' AND stake > 0"
+            + " ORDER BY ticket_id ASC";
+    List<PlannedTicket> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roundId);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(new PlannedTicket(rs.getLong(1), rs.getInt(2), 0L, rs.getLong(3)));
         }
       }
     }
@@ -147,7 +254,7 @@ final class L007BettingLedgerStore {
         }
         String state = rs.getString(1);
         long closeAt = rs.getLong(2);
-        if (!"OPEN".equals(state) || (closeAt > 0L && now >= closeAt)) {
+        if (!"OPEN".equals(state) || closeAt <= 0L || now >= closeAt) {
           throw new BusinessRejectionException("Betting round is not open: " + roundId);
         }
       }

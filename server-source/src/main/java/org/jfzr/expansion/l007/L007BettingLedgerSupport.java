@@ -285,6 +285,60 @@ final class L007BettingLedgerSupport {
     return nextGold;
   }
 
+  static long transferPoolToSystem(
+      Connection conn,
+      UnifiedGameLedgerRepository ledger,
+      String poolAccount,
+      String systemAccount,
+      long amount,
+      long poolBalance)
+      throws SQLException {
+    if (amount <= 0L) {
+      return poolBalance;
+    }
+    if (poolBalance < amount) {
+      throw new BusinessRejectionException(
+          "Insufficient betting pool balance for " + systemAccount + ": " + poolBalance + " < " + amount);
+    }
+    long remaining = amount;
+    long currentPool = poolBalance;
+    while (remaining > 0L) {
+      long chunk = Math.min(remaining, Integer.MAX_VALUE);
+      currentPool = Math.subtractExact(currentPool, chunk);
+      long sysAfter = L007BettingLedgerStore.creditSystemAccount(conn, systemAccount, chunk);
+      ledger.transfer(poolAccount, systemAccount, "GOLD", 0L, chunk, currentPool, sysAfter);
+      remaining -= chunk;
+    }
+    return currentPool;
+  }
+
+  static boolean disbursePayoutViaMailFallback(
+      Connection conn,
+      UnifiedGameLedgerRepository ledger,
+      String poolAccount,
+      int roundId,
+      int characterId,
+      long amount,
+      long poolBalance)
+      throws SQLException {
+    long remaining = amount;
+    long currentPool = poolBalance;
+    int part = 0;
+    while (remaining > 0L) {
+      int chunk = (int) Math.min(remaining, Integer.MAX_VALUE);
+      part++;
+      String sourceKey = "l007:betting:payout:" + roundId + ":" + characterId + ":" + part;
+      long mailId =
+          MailService.deliverCurrencyMail(
+              conn, characterId, sourceKey, "竞猜奖金发放", "钱包满额邮件回退发放。", chunk, 0L, 0L, "竞猜系统", "BETTING");
+      currentPool = Math.subtractExact(currentPool, chunk);
+      ledger.transfer(
+          poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, currentPool, chunk);
+      remaining -= chunk;
+    }
+    return true;
+  }
+
   private static long queryBettingPoolBalanceInTx(Connection conn, String poolAccount)
       throws SQLException {
     if (!TradeModels.tableExists(conn, "economy_double_entry_journal")) {

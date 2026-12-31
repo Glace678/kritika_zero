@@ -142,16 +142,21 @@ public final class L007BettingProtocolHandler {
         OP_S2C_NOTICE_REWARD_STATUS, Map.of("IsAcquireable", acquireable));
   }
 
-  /** Computes real-time dynamic pari-mutuel odds for a single option. */
+  /** Computes real-time dynamic pari-mutuel odds for a single option, capped at 100.0x. */
   public static double computeOptionOdds(long totalPoolStake, int feeBps, long optionStake) {
     if (totalPoolStake <= 0L || optionStake <= 0L) {
       return 0.0;
     }
-    long distributable = P12EconomyService.computeDistributablePool(totalPoolStake, feeBps);
+    long distributable =
+        L007BettingOddsAndOptionGuard.computeDistributablePool(totalPoolStake, feeBps);
     if (distributable <= 0L) {
       return 0.0;
     }
-    return (double) distributable / (double) optionStake;
+    double maxMultiplier =
+        (double) L007BettingOddsAndOptionGuard.DEFAULT_MAX_ODDS_BPS
+            / (double) L007BettingOddsAndOptionGuard.ODDS_BPS_SCALE;
+    double rawOdds = (double) distributable / (double) optionStake;
+    return Math.min(rawOdds, maxMultiplier);
   }
 
   /** Computes real-time dynamic odds for every option in a round. */
@@ -310,7 +315,7 @@ public final class L007BettingProtocolHandler {
             + " JOIN p12_betting_round r ON r.round_id = t.round_id"
             + " WHERE t.character_id = ? AND t.status = 'PLACED' AND t.stake > 0"
             + " AND ("
-            + "   r.state = 'VOID_REFUNDING'"
+            + "   r.state IN ('VOID', 'VOID_REFUNDING')"
             + "   OR (r.state = 'SETTLED' AND ("
             + "       t.option_id = r.winning_option"
             + "       OR (r.settled_win_pool = 0 AND r.settled_total_pool > 0)"

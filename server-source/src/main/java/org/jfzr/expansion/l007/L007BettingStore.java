@@ -114,8 +114,10 @@ final class L007BettingStore {
     String sql =
         "SELECT t.round_id FROM p12_betting_ticket t"
             + " JOIN p12_betting_round r ON r.round_id = t.round_id"
-            + " WHERE t.character_id = ? AND t.status = 'PLACED' AND r.state IN ('SETTLED','VOID')"
-            + " ORDER BY CASE WHEN r.state = 'VOID' OR t.option_id = r.winning_option THEN 0 ELSE 1 END ASC,"
+            + " WHERE t.character_id = ? AND t.status = 'PLACED'"
+            + " AND r.state IN ('SETTLED','VOID','VOID_REFUNDING')"
+            + " ORDER BY CASE WHEN r.state IN ('VOID','VOID_REFUNDING')"
+            + " OR t.option_id = r.winning_option THEN 0 ELSE 1 END ASC,"
             + " t.ticket_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
@@ -318,7 +320,9 @@ final class L007BettingStore {
     }
     String sql =
         "SELECT COALESCE(SUM(delta_amount), 0) FROM economy_double_entry_journal"
-            + " WHERE source_account = ? AND side = 1 AND asset_type = 'GOLD'";
+            + " WHERE source_account = ? AND side = 1 AND asset_type = 'GOLD'"
+            + " AND (sink_account LIKE 'character:%'"
+            + " OR sink_account LIKE 'mail:%' OR sink_account LIKE 'escrow:mail:%')";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, bettingPoolAccount(roundId));
       try (ResultSet rs = ps.executeQuery()) {
@@ -360,33 +364,6 @@ final class L007BettingStore {
     }
   }
 
-  static void settleClosedRoundInTx(
-      Connection conn,
-      int roundId,
-      int winningOption,
-      String winPlayer,
-      long totalPool,
-      long winPool,
-      long txNow)
-      throws SQLException {
-    String sql =
-        "UPDATE p12_betting_round SET state = 'SETTLED', winning_option = ?, win_player_name = ?,"
-            + " settled_total_pool = ?, settled_win_pool = ?, updated_at = ?"
-            + " WHERE round_id = ? AND state = 'CLOSED' AND close_at > 0 AND close_at <= ?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, winningOption);
-      ps.setString(2, winPlayer == null ? "" : winPlayer);
-      ps.setLong(3, totalPool);
-      ps.setLong(4, winPool);
-      ps.setLong(5, txNow);
-      ps.setInt(6, roundId);
-      ps.setLong(7, txNow);
-      if (ps.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Strict settlement transition rejected: " + roundId);
-      }
-    }
-  }
-
   static void voidRoundInTx(
       Connection conn, int roundId, String reason, long frozenTotalPool, long txNow)
       throws SQLException {
@@ -403,6 +380,42 @@ final class L007BettingStore {
         throw new BusinessRejectionException(
             "Round cannot be voided from current state: " + roundId);
       }
+    }
+  }
+
+  static long loadRoundMaxOddsBps(Connection conn, int roundId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "l007_betting_settlement_snapshot")) {
+      return L007BettingOddsAndOptionGuard.DEFAULT_MAX_ODDS_BPS;
+    }
+    String sql = "SELECT max_odds_bps FROM l007_betting_settlement_snapshot WHERE round_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        long raw = rs.next() ? rs.getLong(1) : 0L;
+        return L007BettingOddsAndOptionGuard.normalizeMaxOddsBps(raw);
+      }
+    }
+  }
+
+  static void finalizeVoidRefundingIfEmpty(Connection conn, int roundId, long txNow)
+      throws SQLException {
+    String countSql =
+        "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = ? AND status = 'PLACED'";
+    try (PreparedStatement ps = conn.prepareStatement(countSql)) {
+      ps.setInt(1, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next() && rs.getInt(1) > 0) {
+          return;
+        }
+      }
+    }
+    String updateSql =
+        "UPDATE p12_betting_round SET state = 'VOID', updated_at = ?"
+            + " WHERE round_id = ? AND state = 'VOID_REFUNDING'";
+    try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+      ps.setLong(1, txNow);
+      ps.setInt(2, roundId);
+      ps.executeUpdate();
     }
   }
 

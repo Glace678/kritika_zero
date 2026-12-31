@@ -128,7 +128,9 @@ public final class L007BettingAuditPatrol {
         "SELECT t.ticket_id, t.updated_at, t.character_id, t.stake, r.round_id, r.state"
             + " FROM p12_betting_ticket t"
             + " JOIN p12_betting_round r ON r.round_id = t.round_id"
-            + " WHERE r.state NOT IN ('SETTLED', 'VOID') AND t.status IN ('CLAIMED', 'REFUNDED')"
+            + " WHERE (r.state NOT IN ('SETTLED', 'VOID', 'VOID_REFUNDING')"
+            + "   AND t.status IN ('CLAIMED', 'REFUNDED'))"
+            + "   OR (r.state = 'VOID_REFUNDING' AND t.status = 'CLAIMED')"
             + " ORDER BY t.ticket_id ASC";
     List<LegacyBypassAlert> alerts = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql);
@@ -167,7 +169,10 @@ public final class L007BettingAuditPatrol {
     long[] validPools = queryValidTicketPools(conn, round.roundId(), round.winningOption());
     long totalStake = validPools[0];
     long winningPool = validPools[1];
-    boolean refundRound = "VOID".equals(round.state()) || winningPool == 0L;
+    boolean refundRound =
+        "VOID".equals(round.state())
+            || "VOID_REFUNDING".equals(round.state())
+            || winningPool == 0L;
     JournalOutflows outflows = queryRoundJournalOutflows(conn, round.roundId());
     long claimed = refundRound ? 0L : outflows.playerDisbursed();
     long refunded = refundRound ? outflows.playerDisbursed() : 0L;
@@ -205,7 +210,7 @@ public final class L007BettingAuditPatrol {
   private static List<RoundMeta> loadFinalizedRounds(Connection conn) throws SQLException {
     String sql =
         "SELECT round_id, state, winning_option, fee_bps FROM p12_betting_round"
-            + " WHERE state IN ('SETTLED', 'VOID') ORDER BY round_id ASC";
+            + " WHERE state IN ('SETTLED', 'VOID', 'VOID_REFUNDING') ORDER BY round_id ASC";
     List<RoundMeta> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql);
         ResultSet rs = ps.executeQuery()) {
@@ -257,9 +262,12 @@ public final class L007BettingAuditPatrol {
             feeTransferred = Math.addExact(feeTransferred, amount);
           } else if (L007BettingConservationEngine.SYSTEM_BETTING_DUST_ACCOUNT.equals(sink)) {
             dustTransferred = Math.addExact(dustTransferred, amount);
-          } else if (L007BettingConservationEngine.SYSTEM_BETTING_RESERVE_ACCOUNT.equals(sink)) {
+          } else if (L007BettingConservationEngine.SYSTEM_BETTING_RESERVE_ACCOUNT.equals(sink)
+              || "system:betting_odds_cap_reserve".equals(sink)) {
             reserveTransferred = Math.addExact(reserveTransferred, amount);
-          } else if (sink.startsWith("character:") || sink.startsWith("escrow:mail:")) {
+          } else if (sink.startsWith("character:")
+              || sink.startsWith("escrow:mail:")
+              || sink.startsWith("mail:")) {
             playerDisbursed = Math.addExact(playerDisbursed, amount);
           }
         }
