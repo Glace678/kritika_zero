@@ -2182,6 +2182,13 @@ public final class PhaseASecurityRegression {
     check(valid.villageEntry() && "Ep01Village01".equals(valid.currentStage())
             && "Sector01".equals(valid.entrySector()) && enterOps.contains(42021),
         "valid character OP_STAGE_ENTER enters village and emits 0xA425: " + enterOps);
+    valid.villageEntry(false);
+    valid.currentStage("Ep01Stage01");
+    valid.combatSector("Sector01");
+    valid.dungeonRunId("sec-valid-run");
+    if (valid.gate() != null) {
+      valid.gate().discard("test-enter-dungeon");
+    }
     handler.onPacket(valid, new Packet(37951, new byte[0]));
     List<Integer> returnOps = drainOpcodes(channel);
     check(valid.villageEntry() && "Ep01Village01".equals(valid.currentStage())

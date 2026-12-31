@@ -102,7 +102,7 @@ public final class SceneExclusionDispatchRegression {
 
   private static void verifyEdgeCasePolicies(UnifiedOpcodeDispatcher<GameHandler> routes) {
     assertPolicy(routes, OpcodeCatalog.OP_STAGE_ENTER_MID, ScenePolicy.ANY, "0xD20F restart");
-    assertPolicy(routes, OpcodeCatalog.OP_RETURN_VILLAGE, ScenePolicy.ANY, "37951 return village");
+    assertPolicy(routes, OpcodeCatalog.OP_RETURN_VILLAGE, ScenePolicy.DUNGEON_ONLY, "37951 return village");
     assertPolicy(routes, OpcodeCatalog.OP_TOWN_SERVICE, ScenePolicy.ANY, "0xC660 dungeon service NPC");
     assertPolicy(routes, OpcodeCatalog.OP_CHARACTER_CONSUMABLE, ScenePolicy.ANY, "0xBBC1 consumable");
     assertPolicy(routes, OpcodeCatalog.OP_INVENTORY_MOVE, ScenePolicy.ANY, "0x0C66 inventory move");
@@ -182,7 +182,6 @@ public final class SceneExclusionDispatchRegression {
     try {
       Session session = createSession(ctx, channel, actor, true);
       assertAllowedInAllScenesAndLoading(handler, session, OpcodeCatalog.OP_STAGE_ENTER_MID, "stage.restart");
-      assertAllowedInAllScenesAndLoading(handler, session, OpcodeCatalog.OP_RETURN_VILLAGE, "stage.return");
     } finally {
       channel.finishAndReleaseAll();
     }

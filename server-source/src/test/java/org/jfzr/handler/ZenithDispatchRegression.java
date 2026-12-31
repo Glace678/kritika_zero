@@ -64,7 +64,7 @@ public final class ZenithDispatchRegression {
       0x3E07, 0xE411,
       0x97DB, 0x7B9C, 30099, 0x80EA);
   private static final BitSet LOADING_ALLOWED = codes(
-      65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C);
+      65175, 36188, 36915, 2828, 53775, 43611, 0x7B9C);
   private static final int SPACE = 65536;
   private static final UnifiedOpcodeDispatcher<GameHandler> INDEX = GameHandler.buildRoutes();
   private static volatile int digest;
@@ -511,14 +511,14 @@ public final class ZenithDispatchRegression {
   }
 
   private static void checkAllowlistTable() {
-    int[] loadingBlocked = {0x97DB, 0x1299, 0xB685, 0xD102, 0xF707, 0xE3BC};
+    int[] loadingBlocked = {0x97DB, 0x1299, 0xB685, 0xD102, 0xF707, 0xE3BC, 37951};
     for (int op : loadingBlocked) {
       if (OpcodeCatalog.isAllowedDuringLoading(op)
           || INDEX.resolve(op, true, false).allowDuringLoading()) {
         throw new AssertionError("loading gate must block op=0x" + Integer.toHexString(op));
       }
     }
-    int[] loadingAllowed = {0xFE97, 0x8D5C, 0x9033, 0x0B0C, 0xAA5B, 0xD20F, 37951};
+    int[] loadingAllowed = {0xFE97, 0x8D5C, 0x9033, 0x0B0C, 0xAA5B, 0xD20F};
     for (int op : loadingAllowed) {
       if (!OpcodeCatalog.isAllowedDuringLoading(op)
           || !INDEX.resolve(op, true, false).allowDuringLoading()) {

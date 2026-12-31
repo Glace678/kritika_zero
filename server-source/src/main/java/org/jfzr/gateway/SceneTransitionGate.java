@@ -17,7 +17,6 @@ public final class SceneTransitionGate {
   private static final int OP_ACTORS_LOADED = 36915;
   private static final int OP_SYNC_PROGRESS = 2828;
   private static final int OP_STAGE_ENTER_MID = 53775;
-  private static final int OP_RETURN_VILLAGE = 37951;
   private static final int OP_REQUEST_SERVER_TIME = 43611;
   private static final int OP_REQUEST_SWITCH_CHANNEL = 4761;
   private static final int OP_GATEWAY_SELECTION_D102 = 0xD102;
@@ -167,7 +166,6 @@ public final class SceneTransitionGate {
           OP_ACTORS_LOADED,
           OP_SYNC_PROGRESS,
           OP_STAGE_ENTER_MID,
-          OP_RETURN_VILLAGE,
           OP_REQUEST_SERVER_TIME,
           OP_REQUEST_SWITCH_CHANNEL,
           OP_GATEWAY_SELECTION_D102,

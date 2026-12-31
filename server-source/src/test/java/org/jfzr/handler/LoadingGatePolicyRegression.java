@@ -174,8 +174,7 @@ public final class LoadingGatePolicyRegression {
         new AllowedOpcodeCase[] {
           new AllowedOpcodeCase("0xFE97-StageLoadRequest", OpcodeCatalog.OP_STAGE_LOAD_REQUEST),
           new AllowedOpcodeCase("0x9033-ActorsLoaded", OpcodeCatalog.OP_ACTORS_LOADED),
-          new AllowedOpcodeCase("0xD20F-StageEnterMid", OpcodeCatalog.OP_STAGE_ENTER_MID),
-          new AllowedOpcodeCase("37951-ReturnVillage", OpcodeCatalog.OP_RETURN_VILLAGE)
+          new AllowedOpcodeCase("0xD20F-StageEnterMid", OpcodeCatalog.OP_STAGE_ENTER_MID)
         };
     var routes = GameHandler.buildRoutes();
     for (AllowedOpcodeCase item : allowedCases) {

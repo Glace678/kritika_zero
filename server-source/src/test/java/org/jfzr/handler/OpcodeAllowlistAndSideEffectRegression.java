@@ -115,10 +115,10 @@ public final class OpcodeAllowlistAndSideEffectRegression {
       }
       handler.onPacket(session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
       check(
-          handler.loadingGateBlockedHits() == hitsBeforeAllowed,
-          "37951 ReturnVillage must pass LoadingGate during loading");
-      check(!session.gate().isOpen(), "37951 ReturnVillage must discard open LoadingGate");
-      check(!drainOutbound(channel).isEmpty(), "37951 ReturnVillage must emit village frames");
+          handler.loadingGateBlockedHits() == hitsBeforeAllowed + 1L,
+          "37951 ReturnVillage must be blocked by LoadingGate during loading");
+      check(session.gate().isOpen(), "blocked 37951 ReturnVillage must keep LoadingGate open");
+      check(drainOutbound(channel).isEmpty(), "blocked 37951 ReturnVillage must emit 0 frames");
     } finally {
       channel.finishAndReleaseAll();
     }

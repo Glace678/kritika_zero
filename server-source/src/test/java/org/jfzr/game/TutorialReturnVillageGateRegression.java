@@ -229,8 +229,8 @@ public final class TutorialReturnVillageGateRegression {
           TutorialProgressSync.evaluateReturnVillage(
               ctx, villageSession, sampleCharacter(villageCharId, 1));
       check(
-          villageGate.allowed() && "already-in-village".equals(villageGate.reason()),
-          "已在主城会话应返回 already-in-village");
+          !villageGate.allowed() && "already-in-village".equals(villageGate.reason()),
+          "已在主城会话应拒绝回城并返回 already-in-village");
     } finally {
       channel.finishAndReleaseAll();
     }
