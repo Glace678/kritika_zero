@@ -284,6 +284,98 @@ public final class PvpRankedIntegrityRegression {
     }
   }
 
+  private static void testSpectatorFilterAndLeaveIsolation(Path dir) throws Exception {
+    Path dbFile = dir.resolve("spectator_filter_leave.db");
+    try (Database db = new Database(dbFile.toString())) {
+      seedCharactersWithAccounts(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // 用例 C + B + A（OP_LEAVE_ROOM 对照）：Alice(1001) 与 Bob(2001) 排位开局 + SpectatorEve(3001)
+      int room1 = startRankedMatchWithSpectator(db, dao, 1001, "Alice", 2001, "Bob", 3001, "SpectatorEve");
+      var cd1 = PvpMatchService.completeCountdown(dao, 1001);
+      var cd2 = PvpMatchService.completeCountdown(dao, 2001);
+      check(cd1.accepted() && !cd1.allCompleted() && cd1.activeCount() == 2 && cd1.completedCount() == 1,
+          "Alice countdown recorded with activeCount=2: " + cd1);
+      check(cd2.accepted() && cd2.allCompleted() && cd2.activeCount() == 2 && cd2.completedCount() == 2,
+          "Bob countdown completes match despite spectator: " + cd2);
+      check(queryInt(db, "SELECT countdown_completed FROM pvp_room_round_state WHERE room_serial=?", room1) == 1,
+          "countdown_completed=1 with spectator present");
+
+      // 用例 B：SpectatorEve 离房不影响 PLAYING 状态、评分与战绩，并清理其倒计时记录
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "INSERT OR IGNORE INTO pvp_room_countdown(room_serial,round_number,character_id,completed_at) "
+                  + "VALUES(?,1,?,?)")) {
+        ps.setInt(1, room1);
+        ps.setInt(2, 3001);
+        ps.setLong(3, System.currentTimeMillis());
+        ps.executeUpdate();
+      }
+      sendDirect(dao, 3001, "SpectatorEve", PvpMatchService.OP_LEAVE_ROOM, EMPTY);
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=3001", room1) == 0,
+          "SpectatorEve member row removed on leave");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_countdown WHERE room_serial=? AND character_id=3001", room1) == 0,
+          "SpectatorEve countdown row cleaned on leave");
+      check("PLAYING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room1))
+          && queryInt(db, "SELECT is_playing FROM pvp_room WHERE room_serial=?", room1) == 1,
+          "room remains PLAYING after spectator leave");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room1) == 0,
+          "no match history written on spectator leave");
+
+      // 重新写入观战者后由 Bob 发送 OP_LEAVE_ROOM -> 必须立即判负结算
+      insertSpectator(db, room1, 3001, "SpectatorEve");
+      sendDirect(dao, 2001, "Bob", PvpMatchService.OP_LEAVE_ROOM, EMPTY);
+      assertRankedForfeitSettled(db, room1, 1001, 2001, 1, 1);
+
+      // 用例 A（onDisconnect 对照）：有观战者在场时 Bob 断线同样立即判负扣分
+      int room2 = startRankedMatchWithSpectator(db, dao, 1001, "Alice", 2001, "Bob", 3001, "SpectatorEve");
+      PvpMatchService.onDisconnect(dao, 2001);
+      assertRankedForfeitSettled(db, room2, 1001, 2001, 2, 2);
+    } finally {
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static int startRankedMatchWithSpectator(
+      Database db, P12WaveStateDao dao, int p1, String n1, int p2, String n2, int spec, String sName)
+      throws Exception {
+    var q1 = PvpMatchService.enqueue(dao, p1, n1, "RANKED_1V1");
+    var q2 = PvpMatchService.enqueue(dao, p2, n2, "RANKED_1V1");
+    check(!q1.matched() && q2.matched() && q2.roomSerial() > 0, "RANKED_1V1 matched");
+    insertSpectator(db, q2.roomSerial(), spec, sName);
+    return q2.roomSerial();
+  }
+
+  private static void insertSpectator(Database db, int roomSerial, int charId, String name) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO pvp_room_member(room_serial,character_id,player_name,team,slot_index,"
+                + "is_ready,list_type,joined_at) VALUES(?,?,?,0,-1,0,1,?)")) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, charId);
+      ps.setString(3, name);
+      ps.setLong(4, System.currentTimeMillis());
+      ps.executeUpdate();
+    }
+  }
+
+  private static void assertRankedForfeitSettled(
+      Database db, int roomSerial, int winnerId, int loserId, int expectedWins, int expectedLosses)
+      throws Exception {
+    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+        "ranked room settled on forfeit");
+    check(queryInt(db, "SELECT is_playing FROM pvp_room WHERE room_serial=?", roomSerial) == 0,
+        "ranked room is_playing=0 after forfeit");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=? AND winner_id=? AND loser_id=?",
+        roomSerial, winnerId, loserId) == 1, "ranked forfeit history written");
+    check(queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", winnerId) > 1500
+        && queryInt(db, "SELECT wins FROM pvp_player_rating WHERE character_id=?", winnerId) == expectedWins,
+        "winner rating > 1500 and wins=" + expectedWins);
+    check(queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", loserId) < 1500
+        && queryInt(db, "SELECT losses FROM pvp_player_rating WHERE character_id=?", loserId) == expectedLosses,
+        "loser rating < 1500 and losses=" + expectedLosses);
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("pvp-ranked-integrity-");
     try {
@@ -291,7 +383,8 @@ public final class PvpRankedIntegrityRegression {
       testSameAccountQueueGuard(dir);
       testSameAccountJoinRoomGuard(dir);
       testSameAccountRankedSettlementDefense(dir);
-      System.out.println("PASS: PvpRankedIntegrityRegression (all 4 suites passed)");
+      testSpectatorFilterAndLeaveIsolation(dir);
+      System.out.println("PASS: PvpRankedIntegrityRegression (all 5 suites passed)");
     } finally {
       Files.deleteIfExists(dir);
     }
