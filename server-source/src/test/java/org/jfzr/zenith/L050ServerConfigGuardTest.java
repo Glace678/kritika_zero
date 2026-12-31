@@ -5,6 +5,7 @@
 package org.jfzr.zenith;
 
 import java.io.IOException;
+import java.net.InetAddress;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -53,17 +54,59 @@ public final class L050ServerConfigGuardTest {
         });
   }
 
-  private static void verifyLoopbackHostDetection() {
+  private static void verifyLoopbackHostDetection() throws Exception {
     check(ServerConfig.isLoopbackHost("127.0.0.1"), "127.0.0.1 应识别为环回");
+    check(ServerConfig.isLoopbackHost("127.0.0.2"), "127.0.0.2 应经全量解析识别为环回");
     check(ServerConfig.isLoopbackHost("::1"), "::1 应识别为环回");
     check(ServerConfig.isLoopbackHost("[::1]"), "[::1] 应识别为环回");
     check(ServerConfig.isLoopbackHost("localhost"), "localhost 应识别为环回");
     check(ServerConfig.isLoopbackHost("LOCALHOST"), "LOCALHOST 应识别为环回");
     check(!ServerConfig.isLoopbackHost("0.0.0.0"), "0.0.0.0 禁止视为环回");
     check(!ServerConfig.isLoopbackHost("::"), ":: 禁止视为环回");
+    check(!ServerConfig.isLoopbackHost("[::]"), "[::] 禁止视为环回");
     check(!ServerConfig.isLoopbackHost("0:0:0:0:0:0:0:0"), "0:0:0:0:0:0:0:0 禁止视为环回");
+    check(!ServerConfig.isLoopbackHost("*"), "* 通配符禁止视为环回");
     check(!ServerConfig.isLoopbackHost("192.168.1.10"), "局域网地址 192.168.1.10 禁止视为环回");
     check(!ServerConfig.isLoopbackHost(""), "空地址禁止视为环回");
+    check(!ServerConfig.isLoopbackHost("   "), "纯空白地址禁止视为环回");
+    check(!ServerConfig.isLoopbackHost("[   ]"), "空方括号地址禁止视为环回");
+    check(!ServerConfig.isLoopbackHost(null), "null 地址禁止视为环回");
+    check(
+        !ServerConfig.isLoopbackHost("nonexistent.invalid.local.jfzr"),
+        "不可解析主机名必须 fail-closed 视为非环回");
+
+    InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+    InetAddress ipv4LoopbackAlt = InetAddress.getByAddress(new byte[] {127, 0, 0, 2});
+    InetAddress ipv6Loopback =
+        InetAddress.getByAddress(
+            new byte[] {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
+    InetAddress lanIpv4 = InetAddress.getByAddress(new byte[] {(byte) 192, (byte) 168, 1, 10});
+    InetAddress wildcardIpv4 = InetAddress.getByAddress(new byte[] {0, 0, 0, 0});
+    InetAddress wildcardIpv6 = InetAddress.getByAddress(new byte[16]);
+
+    check(
+        ServerConfig.areAllLoopbackAddresses(new InetAddress[] {ipv4Loopback, ipv6Loopback}),
+        "多地址全为环回（127.0.0.1 + ::1）应判定为环回");
+    check(
+        ServerConfig.areAllLoopbackAddresses(new InetAddress[] {ipv4Loopback, ipv4LoopbackAlt}),
+        "多地址全为 IPv4 环回（127.0.0.1 + 127.0.0.2）应判定为环回");
+    check(
+        !ServerConfig.areAllLoopbackAddresses(new InetAddress[] {ipv4Loopback, lanIpv4}),
+        "首条环回叠加局域网 IP 必须 fail-closed 拒绝视为环回");
+    check(
+        !ServerConfig.areAllLoopbackAddresses(new InetAddress[] {lanIpv4, ipv4Loopback}),
+        "局域网 IP 叠加环回地址禁止视为环回");
+    check(
+        !ServerConfig.areAllLoopbackAddresses(new InetAddress[] {ipv4Loopback, wildcardIpv4}),
+        "环回叠加 0.0.0.0 通配地址禁止视为环回");
+    check(
+        !ServerConfig.areAllLoopbackAddresses(new InetAddress[] {ipv4Loopback, wildcardIpv6}),
+        "环回叠加 :: 通配地址禁止视为环回");
+    check(!ServerConfig.areAllLoopbackAddresses(new InetAddress[0]), "空地址数组禁止视为环回");
+    check(!ServerConfig.areAllLoopbackAddresses(null), "null 地址数组禁止视为环回");
+    check(
+        !ServerConfig.areAllLoopbackAddresses(new InetAddress[] {ipv4Loopback, null}),
+        "含 null 元素的地址数组禁止视为环回");
   }
 
   private static void verifyNonLoopbackBindAuthorization(Path tempDir) throws Exception {
@@ -154,7 +197,15 @@ public final class L050ServerConfigGuardTest {
         baseProps,
         () -> {
           ServerConfig loaded = ServerConfig.load();
-          check("debug".equals(loaded.logLevel()), "合法大小写 log.level=debug 应放行");
+          check("DEBUG".equals(loaded.logLevel()), "合法小写 log.level=debug 应规范化为大写 DEBUG");
+        });
+
+    Files.writeString(cfg, "log.level=WaRn\n");
+    withProperties(
+        baseProps,
+        () -> {
+          ServerConfig loaded = ServerConfig.load();
+          check("WARN".equals(loaded.logLevel()), "合法混合大小写 log.level=WaRn 应规范化为大写 WARN");
         });
 
     for (String badIndices : new String[] {"abc", "0", "18", "13,99"}) {
