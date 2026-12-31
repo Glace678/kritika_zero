@@ -1111,10 +1111,14 @@ public final class PvpMatchService {
     if (dao == null || characterId <= 0) {
       return new DailyPvpRewardResult(false, day, 0, 0, false, false, 0L, 0, 0L, 0);
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      return PvpMatchStore.claimDailyPvpReward(conn, day, characterId, nowMs);
-    });
+    try {
+      return dao.runAtomic(true, conn -> {
+        ensureSchema(conn);
+        return PvpMatchStore.claimDailyPvpReward(conn, day, characterId, nowMs);
+      });
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      return new DailyPvpRewardResult(false, day, 0, 0, false, false, 0L, 0, 0L, 0);
+    }
   }
 
   public static String playerChannel(P12WaveStateDao dao, int characterId) {
@@ -1148,39 +1152,43 @@ public final class PvpMatchService {
     if (dao == null || characterId <= 0) {
       return new SeasonRewardResult(false, "UNRANKED", 0L, 0L);
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      String tier = "UNRANKED";
-      int claimed = 1;
-      int totalMatches = 0;
-      try (PreparedStatement ps = conn.prepareStatement(
-          "SELECT tier, season_reward_claimed, wins + losses + draws "
-              + "FROM pvp_player_rating WHERE character_id=? AND season_id=?")) {
-        ps.setInt(1, characterId);
-        ps.setInt(2, seasonId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (!rs.next()) {
-            return new SeasonRewardResult(false, "UNRANKED", 0L, 0L);
+    try {
+      return dao.runAtomic(true, conn -> {
+        ensureSchema(conn);
+        String tier = "UNRANKED";
+        int claimed = 1;
+        int totalMatches = 0;
+        try (PreparedStatement ps = conn.prepareStatement(
+            "SELECT tier, season_reward_claimed, wins + losses + draws "
+                + "FROM pvp_player_rating WHERE character_id=? AND season_id=?")) {
+          ps.setInt(1, characterId);
+          ps.setInt(2, seasonId);
+          try (ResultSet rs = ps.executeQuery()) {
+            if (!rs.next()) {
+              return new SeasonRewardResult(false, "UNRANKED", 0L, 0L);
+            }
+            tier = rs.getString(1);
+            claimed = rs.getInt(2);
+            totalMatches = rs.getInt(3);
           }
-          tier = rs.getString(1);
-          claimed = rs.getInt(2);
-          totalMatches = rs.getInt(3);
         }
-      }
-      if (!PvpMatchStore.isSeasonEnded(conn, seasonId) || totalMatches <= 0 || claimed != 0) {
-        return new SeasonRewardResult(false, tier, 0L, 0L);
-      }
-      long[] reward = seasonRewardForTier(tier);
-      try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE pvp_player_rating SET season_reward_claimed=1, updated_at=? WHERE character_id=? AND season_id=?")) {
-        up.setLong(1, System.currentTimeMillis());
-        up.setInt(2, characterId);
-        up.setInt(3, seasonId);
-        up.executeUpdate();
-      }
-      PvpMatchStore.creditWalletIfPresent(conn, characterId, reward[0], reward[1]);
-      return new SeasonRewardResult(true, tier, reward[0], reward[1]);
-    });
+        if (!PvpMatchStore.isSeasonEnded(conn, seasonId) || totalMatches <= 0 || claimed != 0) {
+          return new SeasonRewardResult(false, tier, 0L, 0L);
+        }
+        long[] reward = seasonRewardForTier(tier);
+        try (PreparedStatement up = conn.prepareStatement(
+            "UPDATE pvp_player_rating SET season_reward_claimed=1, updated_at=? WHERE character_id=? AND season_id=?")) {
+          up.setLong(1, System.currentTimeMillis());
+          up.setInt(2, characterId);
+          up.setInt(3, seasonId);
+          up.executeUpdate();
+        }
+        PvpMatchStore.creditWalletIfPresent(conn, characterId, reward[0], reward[1]);
+        return new SeasonRewardResult(true, tier, reward[0], reward[1]);
+      });
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      return new SeasonRewardResult(false, "OVERFLOW", 0L, 0L);
+    }
   }
 
   public static long[] seasonRewardForTier(String tier) {
@@ -1598,7 +1606,11 @@ public final class PvpMatchService {
     if (dao == null || seasonId <= 0 || characterId <= 0) {
       return new SeasonRewardResult(false, TOURN_NONE, 0L, 0L);
     }
-    return dao.runAtomic(true, conn -> claimTournamentRewardAtomic(conn, seasonId, characterId));
+    try {
+      return dao.runAtomic(true, conn -> claimTournamentRewardAtomic(conn, seasonId, characterId));
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      return new SeasonRewardResult(false, TOURN_NONE, 0L, 0L);
+    }
   }
 
   private static SeasonRewardResult claimTournamentRewardAtomic(

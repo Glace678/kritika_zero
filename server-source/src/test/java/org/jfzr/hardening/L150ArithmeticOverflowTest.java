@@ -201,7 +201,9 @@ public final class L150ArithmeticOverflowTest {
         expectReflectionThrows(ArithmeticException.class,
             () -> claimMethod.invoke(null, conn, "2026-12-30", 1, 1000L),
             "PvpMatchStore totalPoints overflow");
-        creditMethod.invoke(null, conn, 1, 100L, 100L);
+        expectReflectionThrows(P12WaveStateDao.BusinessRejectionException.class,
+            () -> creditMethod.invoke(null, conn, 1, 100L, 100L),
+            "creditWalletIfPresent rejects overflow");
         checkEq((long) Integer.MAX_VALUE, fx.scalar("SELECT gold FROM game_character WHERE id=1"),
             "creditWalletIfPresent gold upper bound");
         checkEq((long) Integer.MAX_VALUE, fx.scalar("SELECT dia FROM game_character WHERE id=1"),

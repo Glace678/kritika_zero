@@ -874,10 +874,11 @@ public final class RaidInstanceService {
       int id = eligible.get(i);
       long gold = (goldPool / count) + (i < (goldPool % count) ? 1L : 0L);
       long dia = (diaPool / count) + (i < (diaPool % count) ? 1L : 0L);
-      if (grantMemberLootWithSavepoint(
-          conn, raidSerial, region, weekKey, id, gold, dia, bossItemId, bossItemQty, now)) {
+      MemberLootGrantStatus status = grantMemberLootWithSavepoint(
+          conn, raidSerial, region, weekKey, id, gold, dia, bossItemId, bossItemQty, now);
+      if (status == MemberLootGrantStatus.GRANTED) {
         grants.add(new RaidLootGrant(id, gold, dia, bossItemId));
-      } else {
+      } else if (status == MemberLootGrantStatus.INVENTORY_FULL) {
         inventoryFullMembers.add(id);
       }
     }
@@ -896,7 +897,13 @@ public final class RaidInstanceService {
     return new RaidClearOutcome(raidSerial, region, weekKey, grants, locked, inventoryFullMembers);
   }
 
-  private static boolean grantMemberLootWithSavepoint(
+  private enum MemberLootGrantStatus {
+    GRANTED,
+    INVENTORY_FULL,
+    WALLET_REJECTED
+  }
+
+  private static MemberLootGrantStatus grantMemberLootWithSavepoint(
       Connection conn, int raidSerial, String region, String weekKey,
       int characterId, long gold, long dia, String bossItemId, int bossItemQty, long now)
       throws SQLException {
@@ -909,10 +916,15 @@ public final class RaidInstanceService {
         RewardInventory.give(conn, characterId, bossItemId, bossItemQty);
       }
       execSavepointSql(conn, "RELEASE SAVEPOINT " + MEMBER_LOOT_SAVEPOINT);
-      return true;
+      return MemberLootGrantStatus.GRANTED;
     } catch (RewardInventory.Full full) {
       rollbackAndReleaseSavepoint(conn);
-      return false;
+      return MemberLootGrantStatus.INVENTORY_FULL;
+    } catch (BusinessRejectionException rejected) {
+      rollbackAndReleaseSavepoint(conn);
+      log.warn("[raid] member wallet credit rejected, savepoint rolled back: raidSerial={} characterId={} reason={}",
+          raidSerial, characterId, rejected.getMessage());
+      return MemberLootGrantStatus.WALLET_REJECTED;
     } catch (SQLException | RuntimeException failure) {
       cleanupSavepointOnError(conn, failure);
       throw failure;

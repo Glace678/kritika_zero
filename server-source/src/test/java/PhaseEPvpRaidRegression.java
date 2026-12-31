@@ -339,6 +339,37 @@ public final class PhaseEPvpRaidRegression {
         && queryInt(dao, "SELECT COUNT(*) FROM character_inventory WHERE character_id=686") == 0
         && "".equals(queryStr(dao, "SELECT item_id FROM raid_loot_log WHERE raid_serial=" + unknownRaid)),
         "blank bossItemId grants gold/dia only with empty item_id log");
+
+    // 6. Single member wallet overflow rolls back only that member's savepoint; teammate and CLEARED succeed
+    long mate682GoldBefore = queryLong(dao, "SELECT gold FROM game_character WHERE id=682");
+    long mate682DiaBefore = queryLong(dao, "SELECT dia FROM game_character WHERE id=682");
+    long lead681ItemBefore = countInventoryItem(dao, 681, "BossCore");
+    long mate682ItemBefore = countInventoryItem(dao, 682, "BossCore");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET gold=2147483600 WHERE id=681");
+    }
+    int walletOverflowRaid = prepareTwoMemberRaid(dao, 681, 682, "WALLET_OVERFLOW_RAID", wk);
+    var overflowClear = RaidInstanceService.completeRaidClear(
+        dao, walletOverflowRaid, wk, 400L, 40L, "BossCore", 1);
+    check(overflowClear.grants().size() == 1 && overflowClear.grants().get(0).characterId() == 682
+        && overflowClear.inventoryFullMembers().isEmpty(),
+        "wallet overflow isolates overflowing member 681 while granting teammate 682");
+    verifyRaidPhaseAndProgress(dao, walletOverflowRaid, "CLEARED", 2, 100);
+    check(!RaidInstanceService.isLockedOut(dao, 681, "WALLET_OVERFLOW_RAID", wk)
+        && RaidInstanceService.isLockedOut(dao, 682, "WALLET_OVERFLOW_RAID", wk)
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial="
+            + walletOverflowRaid + " AND character_id=681") == 0
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial="
+            + walletOverflowRaid + " AND character_id=682") == 1
+        && queryLong(dao, "SELECT gold FROM game_character WHERE id=681") == 2147483600L
+        && countInventoryItem(dao, 681, "BossCore") == lead681ItemBefore
+        && queryLong(dao, "SELECT gold FROM game_character WHERE id=682") == mate682GoldBefore + 200L
+        && queryLong(dao, "SELECT dia FROM game_character WHERE id=682") == mate682DiaBefore + 20L
+        && countInventoryItem(dao, 682, "BossCore") == mate682ItemBefore + 1L,
+        "overflowing raid member savepoint rolled back cleanly while teammate received full rewards");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET gold=0 WHERE id=681");
+    }
   }
 
   private static int prepareTwoMemberRaid(
@@ -818,6 +849,8 @@ public final class PhaseEPvpRaidRegression {
 
   private static void testGuildExpeditionDiamondConservation(P12WaveStateDao dao) throws Exception {
     try (Connection connection = dao.database().open(); Statement statement = connection.createStatement()) {
+      statement.execute("INSERT OR IGNORE INTO game_character(id, level, gold, dia) VALUES"
+          + "(401,60,0,0),(402,60,0,0),(403,60,0,0)");
       statement.execute("INSERT OR REPLACE INTO guild_member VALUES(401,1),(402,1),(403,1)");
     }
     Map<String, Object> qOv = new LinkedHashMap<>();

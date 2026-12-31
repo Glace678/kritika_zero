@@ -464,6 +464,72 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
         "Season 2 prelim winner promoted to QUALIFIED_FINALS with wins=2 and room_serial=0");
   }
 
+  private static void verifyWalletOverflowRollbackAndRetry(Path dir) throws Exception {
+    Path dbFile = dir.resolve("wallet_overflow_rollback.sqlite");
+    try (Database db = new Database(dbFile.toString())) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, "
+            + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+        st.execute("INSERT INTO game_character VALUES(401, 4001, 2147483500, 0), (402, 4002, 0, 0)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long day = Instant.parse("2026-12-30T10:00:00Z").toEpochMilli();
+      int room = matchPair(dao, 401, "CapHero", 402, "CapFoe");
+      PvpMatchService.settleMatch(dao, room, 401, 402, false, day);
+      check(PvpMatchService.closeSeason(dao, PvpMatchService.DEFAULT_SEASON_ID),
+          "close season 1 for overflow test");
+
+      // Daily reward claim overflows gold -> rolls back flags and keeps wallet unchanged
+      var dailyOverflow = PvpMatchService.claimDailyPvpReward(dao, 401, day);
+      check(!dailyOverflow.claimed() && dailyOverflow.grantedGold() == 0L,
+          "daily reward rejected on wallet overflow: " + dailyOverflow);
+      check(queryInt(db, "SELECT participation_claimed FROM pvp_daily_reward_progress "
+          + "WHERE day_key=? AND character_id=401", PvpMatchService.dayKey(day)) == 0,
+          "participation_claimed rolled back to 0");
+      check(queryInt(db, "SELECT first_win_claimed FROM pvp_daily_reward_progress "
+          + "WHERE day_key=? AND character_id=401", PvpMatchService.dayKey(day)) == 0,
+          "first_win_claimed rolled back to 0");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=401") == 2147483500L,
+          "gold unchanged after daily overflow rollback");
+
+      // Season reward claim overflows gold -> rolls back season_reward_claimed and keeps wallet unchanged
+      var seasonOverflow = PvpMatchService.claimSeasonReward(dao, 401, PvpMatchService.DEFAULT_SEASON_ID);
+      check(!seasonOverflow.claimed() && seasonOverflow.goldReward() == 0L && seasonOverflow.diaReward() == 0L,
+          "season reward rejected on wallet overflow: " + seasonOverflow);
+      check(queryInt(db, "SELECT season_reward_claimed FROM pvp_player_rating "
+          + "WHERE season_id=1 AND character_id=401") == 0,
+          "season_reward_claimed rolled back to 0");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=401") == 2147483500L
+          && queryLong(db, "SELECT dia FROM game_character WHERE id=401") == 0L,
+          "wallet unchanged after season overflow rollback");
+
+      // Reduce gold to 1000 -> both claims now succeed once and block replay
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET gold=1000 WHERE id=401");
+      }
+      long expectedDailyGold = PvpMatchService.DAILY_PARTICIPATION_GOLD + PvpMatchService.DAILY_FIRST_WIN_GOLD;
+      var dailyOk = PvpMatchService.claimDailyPvpReward(dao, 401, day);
+      var dailyDup = PvpMatchService.claimDailyPvpReward(dao, 401, day);
+      check(dailyOk.claimed() && dailyOk.grantedGold() == expectedDailyGold && !dailyDup.claimed(),
+          "daily reward succeeds after freeing wallet space: " + dailyOk);
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=401") == 1000L + expectedDailyGold,
+          "daily gold credited accurately after retry");
+
+      var seasonOk = PvpMatchService.claimSeasonReward(dao, 401, PvpMatchService.DEFAULT_SEASON_ID);
+      var seasonDup = PvpMatchService.claimSeasonReward(dao, 401, PvpMatchService.DEFAULT_SEASON_ID);
+      check(seasonOk.claimed() && seasonOk.goldReward() > 0L && seasonOk.diaReward() > 0L && !seasonDup.claimed(),
+          "season reward succeeds after freeing wallet space: " + seasonOk);
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=401")
+          == 1000L + expectedDailyGold + seasonOk.goldReward(),
+          "season gold credited accurately after retry");
+      check(queryLong(db, "SELECT dia FROM game_character WHERE id=401") == seasonOk.diaReward(),
+          "season dia credited accurately after retry");
+    } finally {
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("pvp-multi-season-daily-");
     try {
@@ -471,7 +537,8 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       verifyLegacySinglePkMigrationAndSeasonRotation(dir);
       verifyDailyPvpRewardsIdempotencyAndRollover(dir);
       verifyCrossSeasonRankInviteScoreBoardAndPrelim(dir);
-      System.out.println("PASS: PvpMultiSeasonAndDailyRewardRegression (migration, rotation, soft-reset, daily rewards, cross-season context)");
+      verifyWalletOverflowRollbackAndRetry(dir);
+      System.out.println("PASS: PvpMultiSeasonAndDailyRewardRegression (migration, rotation, soft-reset, daily rewards, cross-season context, overflow rollback)");
     } finally {
       Files.deleteIfExists(dir);
     }
