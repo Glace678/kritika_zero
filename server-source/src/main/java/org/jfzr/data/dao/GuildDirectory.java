@@ -194,6 +194,7 @@ final class GuildDirectory {
 
   private static void readLabels(Connection connection, PreparedStatement query,
       List<GuildDao.FloatingLabel> labels) throws Exception {
+    int maxTitle = GuildTextPolicy.maxMemberTitle(connection);
     String noviceName = null;
     try (var rows = query.executeQuery()) {
       while (rows.next()) {
@@ -209,7 +210,9 @@ final class GuildDirectory {
           }
           guild = noviceName;
         }
-        labels.add(new GuildDao.FloatingLabel(player, guild, rows.getString(5)));
+        labels.add(
+            new GuildDao.FloatingLabel(
+                player, guild, GuildTextPolicy.clampForWire(rows.getString(5), maxTitle)));
       }
     }
   }
@@ -219,6 +222,8 @@ final class GuildDirectory {
         PreparedStatement findGuildMember =
             connection.prepareStatement(
                 "SELECT m.*,ch.name,ch.level,ci.Id AS class_code,COALESCE(ri.player_serial,ch.id) AS oid_player FROM guild_member m JOIN game_character ch ON ch.id=m.character_id LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id WHERE m.guild_id=? GROUP BY ch.id ORDER BY CASE m.grade WHEN 'MASTER' THEN 0 WHEN 'MANAGER' THEN 1 ELSE 2 END,ch.id"); ) {
+      int maxTitle = GuildTextPolicy.maxMemberTitle(connection);
+      int maxMemo = GuildTextPolicy.maxMemberMemo(connection);
       findGuildMember.setLong(1, membersId);
       var matches = new ArrayList<GuildDao.Member>();
 
@@ -232,8 +237,8 @@ final class GuildDirectory {
                   rows.getInt("level"),
                   rows.getString("class_code"),
                   rows.getString("grade"),
-                  rows.getString("title"),
-                  rows.getString("memo"),
+                  GuildTextPolicy.clampForWire(rows.getString("title"), maxTitle),
+                  GuildTextPolicy.clampForWire(rows.getString("memo"), maxMemo),
                   rows.getLong("joined_at"),
                   rows.getLong("contribution"),
                   rows.getLong("coin"),
@@ -251,6 +256,7 @@ final class GuildDirectory {
         PreparedStatement findGuildApplication =
             connection.prepareStatement(
                 "SELECT a.character_id,ch.name,ch.level,ci.Id AS class_code,a.memo,COALESCE(ri.player_serial,ch.id) AS oid_player FROM guild_application a JOIN game_character ch ON ch.id=a.character_id LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id WHERE a.guild_id=? GROUP BY ch.id ORDER BY a.created_at,ch.id"); ) {
+      int maxMemo = GuildTextPolicy.maxApplicationMemo(connection);
       findGuildApplication.setLong(1, applicantsId);
       var matches = new ArrayList<GuildDao.Applicant>();
 
@@ -262,7 +268,7 @@ final class GuildDirectory {
                   rows.getString(2),
                   rows.getString(4),
                   rows.getInt(3),
-                  rows.getString(5),
+                  GuildTextPolicy.clampForWire(rows.getString(5), maxMemo),
                   rows.getLong(6)));
         }
       }

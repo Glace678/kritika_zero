@@ -824,6 +824,321 @@ public final class ZenithGuildStageRegression {
     var dir = java.nio.file.Files.createTempDirectory("guild-disband-concurrent-");
     var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 39138, 39136, 39135,
         dir.resolve("disband.db").toString(), dir.toString(),
+
+  private static void sendGuildRequest(GuildHandler handler, Session session, int opcode,
+      java.util.Map<String, Object> fields) {
+    byte[] encoded = org.jfzr.protocol.GuildCodec.encode(opcode, fields);
+    require(handler.handle(session, opcode, java.util.Arrays.copyOf(encoded, encoded.length + 3)),
+        "handled guild opcode " + opcode);
+  }
+
+  private static String querySingleString(org.jfzr.data.Database db, String sql, long key)
+      throws Exception {
+    try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
+      query.setLong(1, key);
+      try (var rows = query.executeQuery()) {
+        require(rows.next(), "missing row for " + key);
+        return rows.getString(1);
+      }
+    }
+  }
+
+  private static void assertNoSplitSurrogates(String text, int maxUnits, String label) {
+    require(text != null && text.length() <= maxUnits, label + " length exceeded " + maxUnits);
+    for (int i = 0; i < text.length(); i++) {
+      char ch = text.charAt(i);
+      if (Character.isHighSurrogate(ch)) {
+        require(i + 1 < text.length() && Character.isLowSurrogate(text.charAt(i + 1)),
+            label + " split high surrogate");
+        i++;
+      } else {
+        require(!Character.isLowSurrogate(ch), label + " stray low surrogate");
+      }
+    }
+  }
+
+  private static void assertFramesWithinBudget(java.util.List<org.jfzr.protocol.Packet> frames,
+      String label) {
+    require(!frames.isEmpty(), label + " emitted no frames");
+    for (var frame : frames) {
+      require(frame.body().length < 65529, label + " frame body exceeded 65529: " + frame.opcode());
+    }
+  }
+
+  private static void verifyMemberMemoValidation(GuildHandler handler, org.jfzr.data.Database db,
+      Session master, Session normal) throws Exception {
+    var dao = new org.jfzr.data.dao.GuildDao(db);
+    commandSql(db, "UPDATE guild_member SET memo='OriginalMemo' WHERE character_id=14");
+    var wireInvalidMemos = java.util.List.of(
+        "m".repeat(101),
+        "ctrl\u0001char",
+        "line1\nline2",
+        "zero\u200Bwidth",
+        "sep\u2028char",
+        "x".repeat(40000));
+    for (String bad : wireInvalidMemos) {
+      sendGuildRequest(handler, normal, 16180,
+          GuildSync.m("GuildId", "InviteDemo", "TargetPlayerID", "NormalMember", "Memo", bad));
+      var replies = drainFrames(normal);
+      assertFramesWithinBudget(replies, "16180 reject");
+      require(replies.size() == 1 && replies.getFirst().opcode() == 38447,
+          "rejected 16180 must send only 38447");
+      var decoded = org.jfzr.protocol.GuildCodec.decode(38447, replies.getFirst().body()).values();
+      require(((Number) decoded.get("Result")).longValue() == 3L, "16180 reject Result=3");
+      require("".equals(decoded.get("Memo")),
+          "38447 must not echo invalid Memo");
+      require(drainFrames(master).isEmpty(), "rejected 16180 must not refresh guild");
+      require("OriginalMemo".equals(
+          querySingleString(db, "SELECT memo FROM guild_member WHERE character_id=?", 14)),
+          "rejected 16180 must preserve DB memo");
+    }
+    for (String daoBad : java.util.List.of("bad\u0000null", "lone\uD83Dhigh", "lone\uDE00low")) {
+      var rejected = dao.edit(14, "InviteDemo", "NormalMember", "memo", daoBad, "");
+      require(rejected.result() == 3 && !rejected.changed(), "DAO memo must reject " + daoBad);
+      require("OriginalMemo".equals(
+          querySingleString(db, "SELECT memo FROM guild_member WHERE character_id=?", 14)),
+          "DAO rejected memo must preserve DB memo");
+    }
+    String maxMemo = "备".repeat(100);
+    sendGuildRequest(handler, normal, 16180,
+        GuildSync.m("GuildId", "InviteDemo", "TargetPlayerID", "NormalMember", "Memo", maxMemo));
+    var okReplies = drainFrames(normal);
+    assertFramesWithinBudget(okReplies, "16180 max");
+    var ok38447 = okReplies.stream().filter(p -> p.opcode() == 38447).findFirst().orElseThrow();
+    var okDecoded = org.jfzr.protocol.GuildCodec.decode(38447, ok38447.body()).values();
+    require(((Number) okDecoded.get("Result")).longValue() == 0L
+        && maxMemo.equals(okDecoded.get("Memo")), "100-unit memo must succeed and echo");
+    require(!drainFrames(master).isEmpty(), "valid 16180 must refresh online guild members");
+    require(maxMemo.equals(
+        querySingleString(db, "SELECT memo FROM guild_member WHERE character_id=?", 14)),
+        "100-unit memo persisted");
+
+    sendGuildRequest(handler, normal, 16180,
+        GuildSync.m("GuildId", "InviteDemo", "TargetPlayerID", "NormalMember", "Memo", ""));
+    drainFrames(normal);
+    drainFrames(master);
+    require("".equals(
+        querySingleString(db, "SELECT memo FROM guild_member WHERE character_id=?", 14)),
+        "empty memo clears DB value");
+  }
+
+  private static void verifyMemberTitleValidation(GuildHandler handler, org.jfzr.data.Database db,
+      Session master, Session normal) throws Exception {
+    var dao = new org.jfzr.data.dao.GuildDao(db);
+    commandSql(db, "UPDATE guild_member SET grade='NORMAL',title='InitTitle' WHERE character_id=14");
+    for (String bad : java.util.List.of(
+        "t".repeat(33), "ctrl\u0001x", "nl\nx", "fmt\u200Bx")) {
+      sendGuildRequest(handler, master, 17947,
+          GuildSync.m("GuildId", "InviteDemo", "TargetPlayerId", "NormalMember",
+              "Title", bad, "Grade", 2L));
+      var replies = drainFrames(master);
+      require(replies.size() == 1 && replies.getFirst().opcode() == 41093,
+          "rejected 17947 must send only 41093");
+      var decoded = org.jfzr.protocol.GuildCodec.decode(41093, replies.getFirst().body()).values();
+      require(((Number) decoded.get("Result")).longValue() == 3L, "17947 reject Result=3");
+      require(drainFrames(normal).isEmpty(), "rejected 17947 must not refresh guild");
+      require("NORMAL".equals(
+          querySingleString(db, "SELECT grade FROM guild_member WHERE character_id=?", 14))
+          && "InitTitle".equals(
+              querySingleString(db, "SELECT title FROM guild_member WHERE character_id=?", 14)),
+          "rejected 17947 must keep grade and title unchanged");
+    }
+    for (String daoBad : java.util.List.of("ctrl\u0000x", "bad\uD83D", "bad\uDE00")) {
+      var rejected = dao.edit(10, "InviteDemo", "NormalMember", "grade", "MANAGER", daoBad);
+      require(rejected.result() == 3 && !rejected.changed(), "DAO title must reject");
+      require("NORMAL".equals(
+          querySingleString(db, "SELECT grade FROM guild_member WHERE character_id=?", 14))
+          && "InitTitle".equals(
+              querySingleString(db, "SELECT title FROM guild_member WHERE character_id=?", 14)),
+          "DAO rejected title must keep grade and title unchanged");
+    }
+    String maxTitle = "称".repeat(32);
+    sendGuildRequest(handler, master, 17947,
+        GuildSync.m("GuildId", "InviteDemo", "TargetPlayerId", "NormalMember",
+            "Title", maxTitle, "Grade", 2L));
+    var okReplies = drainFrames(master);
+    var ok41093 = okReplies.stream().filter(p -> p.opcode() == 41093).findFirst().orElseThrow();
+    require(((Number) org.jfzr.protocol.GuildCodec.decode(41093, ok41093.body())
+        .values().get("Result")).longValue() == 0L, "32-unit title must succeed");
+    drainFrames(normal);
+    require("MANAGER".equals(
+        querySingleString(db, "SELECT grade FROM guild_member WHERE character_id=?", 14))
+        && maxTitle.equals(
+            querySingleString(db, "SELECT title FROM guild_member WHERE character_id=?", 14)),
+        "32-unit title persisted");
+
+    sendGuildRequest(handler, master, 17947,
+        GuildSync.m("GuildId", "InviteDemo", "TargetPlayerId", "NormalMember",
+            "Title", "", "Grade", 3L));
+    drainFrames(master);
+    drainFrames(normal);
+    require("NORMAL".equals(
+        querySingleString(db, "SELECT grade FROM guild_member WHERE character_id=?", 14))
+        && "".equals(
+            querySingleString(db, "SELECT title FROM guild_member WHERE character_id=?", 14)),
+        "empty title clears DB value");
+
+    // Optional guild_rule override: invalid falls back to default, oversized clamps to hard cap 64.
+    commandSql(db, "INSERT OR REPLACE INTO guild_rule VALUES('MaxMemberTitle','invalid','test')");
+    sendGuildRequest(handler, master, 17947,
+        GuildSync.m("GuildId", "InviteDemo", "TargetPlayerId", "NormalMember",
+            "Title", "t".repeat(33), "Grade", 3L));
+    var fallbackReply = drainFrames(master).getFirst();
+    require(((Number) org.jfzr.protocol.GuildCodec.decode(41093, fallbackReply.body())
+        .values().get("Result")).longValue() == 3L, "invalid rule must fall back to default 32");
+
+    commandSql(db, "INSERT OR REPLACE INTO guild_rule VALUES('MaxMemberTitle','999','test')");
+    sendGuildRequest(handler, master, 17947,
+        GuildSync.m("GuildId", "InviteDemo", "TargetPlayerId", "NormalMember",
+            "Title", "t".repeat(65), "Grade", 3L));
+    var capReject = drainFrames(master).getFirst();
+    require(((Number) org.jfzr.protocol.GuildCodec.decode(41093, capReject.body())
+        .values().get("Result")).longValue() == 3L, "rule above hard cap 64 must be clamped");
+    sendGuildRequest(handler, master, 17947,
+        GuildSync.m("GuildId", "InviteDemo", "TargetPlayerId", "NormalMember",
+            "Title", "t".repeat(64), "Grade", 3L));
+    var capAccept = drainFrames(master).stream()
+        .filter(p -> p.opcode() == 41093).findFirst().orElseThrow();
+    require(((Number) org.jfzr.protocol.GuildCodec.decode(41093, capAccept.body())
+        .values().get("Result")).longValue() == 0L, "64-unit title within hard cap must succeed");
+    drainFrames(normal);
+    commandSql(db, "DELETE FROM guild_rule WHERE key='MaxMemberTitle'");
+  }
+
+  private static void verifyApplicationMemoValidation(GuildHandler handler,
+      org.jfzr.data.Database db, Session master, Session applicant) throws Exception {
+    var dao = new org.jfzr.data.dao.GuildDao(db);
+    for (String bad : java.util.List.of(
+        "a".repeat(101), "bad\u0001app", "nl\napp", "fmt\u200Bapp")) {
+      sendGuildRequest(handler, applicant, 38596,
+          GuildSync.m("TargetGuildID", "InviteDemo", "Memo", bad, "OidGuild", 701L));
+      var replies = drainFrames(applicant);
+      require(replies.size() == 1 && replies.getFirst().opcode() == 59755,
+          "rejected 38596 must send only 59755");
+      var decoded = org.jfzr.protocol.GuildCodec.decode(59755, replies.getFirst().body()).values();
+      require(((Number) decoded.get("Result")).longValue() == 1L, "38596 reject Result=1");
+      require(guildCount(db, "guild_application", 701) == 0, "rejected 38596 must not insert row");
+      require(drainFrames(master).isEmpty(), "rejected 38596 must not push 48053");
+    }
+    for (String daoBad : java.util.List.of("bad\u0000app", "bad\uD83D", "bad\uDE00")) {
+      var rejected = dao.apply(12, 701L, "InviteDemo", daoBad);
+      require(rejected.result() == 1 && !rejected.changed()
+          && guildCount(db, "guild_application", 701) == 0, "DAO apply must reject invalid memo");
+    }
+    String maxAppMemo = "申".repeat(100);
+    sendGuildRequest(handler, applicant, 38596,
+        GuildSync.m("TargetGuildID", "InviteDemo", "Memo", maxAppMemo, "OidGuild", 701L));
+    var okReplies = drainFrames(applicant);
+    require(((Number) org.jfzr.protocol.GuildCodec.decode(59755, okReplies.getFirst().body())
+        .values().get("Result")).longValue() == 0L, "100-unit application memo must succeed");
+    var masterNotify = drainFrames(master);
+    require(masterNotify.size() == 1 && masterNotify.getFirst().opcode() == 48053,
+        "valid 38596 must notify manager with 48053");
+    require(maxAppMemo.equals(
+        querySingleString(db, "SELECT memo FROM guild_application WHERE character_id=?", 12)),
+        "100-unit application memo persisted");
+
+    // Re-applying with invalid memo must not overwrite existing application row.
+    sendGuildRequest(handler, applicant, 38596,
+        GuildSync.m("TargetGuildID", "InviteDemo", "Memo", "a".repeat(101), "OidGuild", 701L));
+    require(((Number) org.jfzr.protocol.GuildCodec.decode(59755, drainFrames(applicant).getFirst().body())
+        .values().get("Result")).longValue() == 1L, "invalid re-apply must fail");
+    require(drainFrames(master).isEmpty() && maxAppMemo.equals(
+        querySingleString(db, "SELECT memo FROM guild_application WHERE character_id=?", 12)),
+        "invalid re-apply must preserve existing application memo");
+
+    sendGuildRequest(handler, applicant, 38596,
+        GuildSync.m("TargetGuildID", "InviteDemo", "Memo", "", "OidGuild", 701L));
+    drainFrames(applicant);
+    drainFrames(master);
+    require("".equals(
+        querySingleString(db, "SELECT memo FROM guild_application WHERE character_id=?", 12)),
+        "empty application memo must succeed");
+  }
+
+  private static void verifyLegacyDirtyReadSelfHealing(GameContext ctx, GuildHandler handler,
+      org.jfzr.data.Database db, Session master, Session normal) throws Exception {
+    String dirtyMemo = "M".repeat(99) + "\uD83D\uDE00<font>\u0000\u200B" + "x".repeat(35000);
+    String dirtyTitle = "T".repeat(31) + "\uD83D\uDE00<b>\n" + "y".repeat(35000);
+    String dirtyApp = "A".repeat(99) + "\uD83D\uDE00<tag>\u2028" + "z".repeat(35000);
+    try (var connection = db.open()) {
+      try (var ps = connection.prepareStatement(
+          "UPDATE guild_member SET memo=?,title=? WHERE character_id=14")) {
+        ps.setString(1, dirtyMemo);
+        ps.setString(2, dirtyTitle);
+        ps.executeUpdate();
+      }
+      try (var ps = connection.prepareStatement(
+          "UPDATE guild_application SET memo=? WHERE character_id=12")) {
+        ps.setString(1, dirtyApp);
+        ps.executeUpdate();
+      }
+    }
+
+    GuildSync.snapshot(ctx, master, false);
+    var snapFrames = drainFrames(master);
+    assertFramesWithinBudget(snapFrames, "snapshot legacy");
+    require(snapFrames.stream().anyMatch(p -> p.opcode() == 21060)
+        && snapFrames.stream().anyMatch(p -> p.opcode() == 34327), "snapshot emitted 21060/34327");
+
+    sendGuildRequest(handler, master, 20947, GuildSync.m());
+    var memoFrames = drainFrames(master);
+    assertFramesWithinBudget(memoFrames, "20878 legacy");
+    var memoStep1 = memoFrames.stream().filter(p -> p.opcode() == 20878)
+        .map(p -> org.jfzr.protocol.GuildCodec.decode(20878, p.body()).values())
+        .filter(v -> ((Number) v.get("Step")).longValue() == 1L).findFirst().orElseThrow();
+    @SuppressWarnings("unchecked")
+    var memoList = (java.util.List<java.util.Map<String, Object>>) memoStep1.get("MemoList");
+    var normalMemoEntry = memoList.stream()
+        .filter(e -> ((Number) e.get("Key")).longValue() == 14L).findFirst().orElseThrow();
+    String clampedMemo = (String) normalMemoEntry.get("Value");
+    assertNoSplitSurrogates(clampedMemo, 100, "20878 memo");
+    require("M".repeat(99).equals(clampedMemo), "20878 memo clamped at surrogate boundary");
+
+    sendGuildRequest(handler, master, 41007, GuildSync.m("GuildId", "InviteDemo"));
+    var appFrames = drainFrames(master);
+    assertFramesWithinBudget(appFrames, "48053 legacy");
+    var appDecoded = org.jfzr.protocol.GuildCodec.decode(48053, appFrames.getFirst().body()).values();
+    @SuppressWarnings("unchecked")
+    var appList = (java.util.List<java.util.Map<String, Object>>) appDecoded.get("ApplicantList");
+    @SuppressWarnings("unchecked")
+    var appValue = (java.util.Map<String, Object>) appList.getFirst().get("Value");
+    String clampedApp = (String) appValue.get("Message");
+    assertNoSplitSurrogates(clampedApp, 100, "48053 message");
+    require("A".repeat(99).equals(clampedApp), "48053 message clamped at surrogate boundary");
+
+    GuildSync.floating(ctx, master, java.util.List.of("NormalMember"));
+    var floatFrames = drainFrames(master);
+    assertFramesWithinBudget(floatFrames, "32185 legacy");
+    var floatDecoded = org.jfzr.protocol.GuildCodec.decode(32185, floatFrames.getFirst().body()).values();
+    @SuppressWarnings("unchecked")
+    var playerList = (java.util.List<java.util.Map<String, Object>>) floatDecoded.get("PlayerList");
+    @SuppressWarnings("unchecked")
+    var playerValue = (java.util.Map<String, Object>) playerList.getFirst().get("Value");
+    String clampedTitle = (String) playerValue.get("MemberNickName");
+    assertNoSplitSurrogates(clampedTitle, 32, "32185 title");
+    require("T".repeat(31).equals(clampedTitle), "32185 title clamped at surrogate boundary");
+
+    // Failed 16180 against legacy dirty row must still return safe clamped memo in 38447.
+    sendGuildRequest(handler, normal, 16180,
+        GuildSync.m("GuildId", "InviteDemo", "TargetPlayerID", "NormalMember",
+            "Memo", "Z".repeat(40000)));
+    var fail38447 = drainFrames(normal);
+    assertFramesWithinBudget(fail38447, "38447 legacy reject");
+    var failDecoded = org.jfzr.protocol.GuildCodec.decode(38447, fail38447.getFirst().body()).values();
+    require(((Number) failDecoded.get("Result")).longValue() == 3L
+        && "".equals(failDecoded.get("Memo")),
+        "38447 reject against legacy dirty row must not echo invalid memo");
+
+    // Read paths must not silently UPDATE SQLite rows.
+    require(querySingleString(db, "SELECT memo FROM guild_member WHERE character_id=?", 14)
+        .length() > 35000, "read clamping must not mutate SQLite row");
+  }
+
+  private static void verifyGuildTextValidationAndReadClamping() throws Exception {
+    var dir = java.nio.file.Files.createTempDirectory("guild-text-policy-");
+    var cfg = new org.jfzr.config.ServerConfig("127.0.0.1", 39138, 39136, 39135,
+        dir.resolve("text.db").toString(), dir.toString(),
         org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096, "TestWorld", "OK",
         "127.0.0.1", "INFO", false, 0, false, false, "", false, 6, 8, 30, 15, false, "",
         org.jfzr.balance.SoloBalance.VANILLA);
@@ -887,6 +1202,26 @@ public final class ZenithGuildStageRegression {
         require(dao.current(11) != null && dao.current(11).oid() == 702L,
             "transferred member A must remain in OtherGuild");
         System.out.println("PASS guild disband 40135 concurrent WriteTxn authoritative member snapshot");
+
+      commandSql(db, "DROP TABLE guild_application");
+      commandSql(db, "CREATE TABLE guild_application("
+          + "guild_id INTEGER,character_id INTEGER,memo TEXT,created_at INTEGER,"
+          + "PRIMARY KEY(guild_id,character_id))");
+      commandSql(db, "INSERT OR REPLACE INTO guild_rule VALUES('MaxApplicantCount','50','test')");
+      commandSql(db, "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold)"
+          + " VALUES(14,1,4,'NormalMember',1,99,0,100)");
+      commandSql(db, "INSERT INTO guild_member VALUES(14,701,'NORMAL','','',0,0,0)");
+      try (var ctx = new GameContext(cfg, db,
+          org.jfzr.protocol.WaveSpawner.prepareResourceRoot(dir.toString()))) {
+        var handler = new GuildHandler(ctx);
+        Session master = onlineSession(ctx, "master", 10);
+        Session applicant = onlineSession(ctx, "applicant", 12);
+        Session normal = onlineSession(ctx, "normal", 14);
+        verifyMemberMemoValidation(handler, db, master, normal);
+        verifyMemberTitleValidation(handler, db, master, normal);
+        verifyApplicationMemoValidation(handler, db, master, applicant);
+        verifyLegacyDirtyReadSelfHealing(ctx, handler, db, master, normal);
+        System.out.println("PASS guild text write validation, 38447 non-echo and legacy read self-healing");
       }
     }
   }
@@ -907,6 +1242,8 @@ public final class ZenithGuildStageRegression {
     verifyCancelApplicationValidationAndNotify();
     verifyAttendanceBusinessDay();
     verifyConcurrentDisbandSnapshot();
+
+    verifyGuildTextValidationAndReadClamping();
     System.out.println("PASS ZenithGuildStageRegression: absent, selecting, 200 ordered transitions");
   }
 }
