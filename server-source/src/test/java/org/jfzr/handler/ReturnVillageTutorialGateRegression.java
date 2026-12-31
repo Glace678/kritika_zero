@@ -176,9 +176,27 @@ public final class ReturnVillageTutorialGateRegression {
 
       // Record authoritative tutorial stage clear in DB, then 0x943F must succeed and set tutorial_done=1.
       recordClear(ctx, newbie.id(), "run-tutorial-1", TUTORIAL_STAGE);
+      try (var conn = ctx.database().open(); var sql = conn.createStatement()) {
+        sql.execute("CREATE TRIGGER skip_visit BEFORE UPDATE ON character_progress BEGIN SELECT RAISE(IGNORE); END");
+        TownServiceRouter.onReturnVillage(handler, session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
+        var failed = drain(channel);
+        need(hasOpcode(failed, OP_POPUP_NOTICE) && !hasOpcode(failed, VillageReturnCodec.RESULT)
+            && !hasOpcode(failed, OP_TUTORIAL_COMPLETE), "failed visit must not announce arrival or completion");
+        need(!session.villageEntry() && TUTORIAL_STAGE.equals(session.currentStage())
+            && !ctx.progress().find(newbie.id()).tutorialDone(), "failed visit must leave role and room unchanged");
+        sql.execute("DROP TRIGGER skip_visit");
+      }
+      long beganMillis = System.currentTimeMillis();
       TownServiceRouter.onReturnVillage(handler, session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
       List<Packet> accepted = drain(channel);
       need(hasOpcode(accepted, VillageReturnCodec.RESULT), "cleared tutorial must allow 0x2B67 return");
+      Packet reply = accepted.stream().filter(p -> p.opcode() == VillageReturnCodec.RESULT).findFirst().orElseThrow();
+      var reader = new org.jfzr.protocol.PacketReader(reply.body());
+      need(org.jfzr.protocol.QuestCodec.readString(reader).equals(DEFAULT_VILLAGE), "return destination");
+      need(!org.jfzr.protocol.QuestCodec.readString(reader).isBlank(), "return sector");
+      long elapsed = (reader.u32() - beganMillis) & VillageReturnCodec.MAX_TIMESTAMP_U32;
+      need(elapsed <= System.currentTimeMillis() - beganMillis && reader.remaining() == 0,
+          "return timestamp must use the original millisecond low word");
       need(hasOpcode(accepted, OP_TUTORIAL_COMPLETE), "cleared tutorial must publish completion marker");
       CharacterProgressDao.Progress completed = ctx.progress().find(newbie.id());
       need(completed.tutorialDone() && completed.tutorialEndAt() != null,

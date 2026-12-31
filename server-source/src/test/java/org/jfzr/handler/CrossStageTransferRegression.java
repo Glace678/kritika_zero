@@ -196,8 +196,9 @@ public final class CrossStageTransferRegression {
       session.combatHits(7);
       session.nextStageEntry(true);
       session.monsterDeathOpenedDoor(true);
-      session.pendingSpawnBodies(List.of(new byte[] {1, 2, 3}));
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
+      session.pendingSpawnBodies(List.of(new byte[] {1, 2, 3}));
       drainOpcodes(ch);
       check(loadedMarksMap().containsKey(session), "pre-condition: LOADED_MARKS must contain stale mark");
 
@@ -231,7 +232,8 @@ public final class CrossStageTransferRegression {
       check(session.pendingLoadEndBody() != null,
           "pendingLoadEndBody must remain scheduled for 0x9033");
 
-      // Send 0x9033 (StageLoadRouter.onStageLoaded) and verify recordEntry + lock release.
+      // Acknowledge the new loading gate before reporting the stage loaded.
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       check(session.round1TailSent(), "0x9033 after cross-stage dungeon entry must set round1TailSent=true");
@@ -259,6 +261,7 @@ public final class CrossStageTransferRegression {
       CrossStageTransfer.useCrossStageLink(
           handler, session, VILLAGE, SECTOR, "WarpToB",
           new StageInfoDao.Destination(STAGE_B, SECTOR, "WarpFromVillage"));
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(ch);
       String dungeonRunId = session.dungeonRunId();
@@ -355,7 +358,7 @@ public final class CrossStageTransferRegression {
   private static void prepareCatalogSchema(Path dbPath) throws Exception {
     try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
         Statement st = conn.createStatement()) {
-      st.execute("CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT, DefaultQuest TEXT DEFAULT '')");
+      st.execute("CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT, Scale TEXT DEFAULT '(1,1,1)', DefaultQuest TEXT DEFAULT '')");
       st.execute(
           "CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT,"
               + " MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT,"
@@ -366,7 +369,7 @@ public final class CrossStageTransferRegression {
       st.execute(
           "CREATE TABLE Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
               + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorPath TEXT,"
-              + " IsBossSector TEXT DEFAULT 'false')");
+              + " SectorCenterPosition TEXT DEFAULT '(0,0,0)', IsBossSector TEXT DEFAULT 'false')");
       st.execute(
           "CREATE TABLE PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
               + " _parent_type TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT,"
@@ -376,13 +379,40 @@ public final class CrossStageTransferRegression {
               + " _parent_row_id TEXT, Id TEXT)");
       st.execute(
           "CREATE TABLE WarpGate(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
-              + " StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
+              + " Id TEXT, Position TEXT, Direction TEXT, StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
       st.execute(
           "CREATE TABLE Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT,"
               + " AcceptNpc TEXT, CompleteNpc TEXT, StageIds TEXT, src_file TEXT)");
       st.execute("CREATE TABLE NpcInfo(row_id INTEGER PRIMARY KEY, Id TEXT, Type TEXT)");
       st.execute("CREATE TABLE locale_text(key TEXT PRIMARY KEY, zh TEXT)");
     }
+  }
+
+  static void installArrivalFixture(Statement sql) throws Exception {
+    sql.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER,"
+        + "slot TEXT,equip_id INTEGER,instance_id INTEGER,PRIMARY KEY(character_id,slot))");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY,character_id INTEGER,"
+        + "equipped INTEGER,item_row_id INTEGER,item_serial INTEGER,item_serial_hi INTEGER)");
+    sql.execute("CREATE TABLE IF NOT EXISTS equipment_slot_map(slot TEXT PRIMARY KEY,slot_index INTEGER,"
+        + "tab_index INTEGER,equip_tab TEXT,enabled INTEGER)");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_quest_title(oid INTEGER PRIMARY KEY,character_id INTEGER,"
+        + "title_id TEXT,source_quest TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER,status_key TEXT,value INTEGER)");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_quest_equip_unlock(character_id INTEGER,equip_part TEXT,source_quest TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS quest_equip_part_enum(name TEXT PRIMARY KEY,wire_value INTEGER)");
+    sql.execute("CREATE TABLE IF NOT EXISTS role_protocol_scene_rule(key TEXT PRIMARY KEY,value TEXT)");
+    sql.execute("INSERT OR IGNORE INTO role_protocol_scene_rule(key,value) VALUES"
+        + "('object_type','0'),('collision_group','12906'),('team','PLAYER'),"
+        + "('scale_x','1'),('scale_y','1'),('scale_z','1'),"
+        + "('direction_x','0'),('direction_y','0'),('direction_z','1')");
+    for (String table : List.of("AdditionalNpcPopInfosType", "AdditionalNpcPopInfo", "PopGroupInfo")) {
+      sql.execute("CREATE TABLE IF NOT EXISTS " + table
+          + "(row_id INTEGER PRIMARY KEY,_parent_table TEXT,_parent_row_id TEXT,_ordinal TEXT)");
+    }
+    sql.execute("CREATE TABLE IF NOT EXISTS FixedNpc(row_id INTEGER PRIMARY KEY,"
+        + "_parent_table TEXT,_parent_row_id TEXT,_ordinal TEXT,Id TEXT,Position TEXT,Direction TEXT,Scale TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS FixedNpcByQuest(row_id INTEGER PRIMARY KEY,"
+        + "_parent_table TEXT,_parent_row_id TEXT,_ordinal TEXT,Visible TEXT,QuestId TEXT,QuestType TEXT,MinimumDifficulty TEXT)");
   }
 
   private static void prepareRuntimeTables(Database db) throws Exception {
@@ -406,6 +436,7 @@ public final class CrossStageTransferRegression {
       st.execute("CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT PRIMARY KEY, category TEXT NOT NULL, level INTEGER NOT NULL, definition_xml TEXT NOT NULL, source TEXT NOT NULL)");
       st.execute("CREATE TABLE IF NOT EXISTS character_quest_counter(character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, required_count INTEGER NOT NULL, remaining_count INTEGER NOT NULL, PRIMARY KEY(character_id, quest_id, kind, target))");
       st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+      installArrivalFixture(st);
     }
   }
 
@@ -413,7 +444,7 @@ public final class CrossStageTransferRegression {
     String today = DailyGrants.businessDay().toString();
     execSql(ctx,
         "INSERT OR REPLACE INTO gameplay_setting(key, value) VALUES"
-            + " ('stage_license.level_unlock','true'),"
+            + " ('warp_spawn_margin','1.0'),('stage_license.level_unlock','true'),"
             + " ('dungeon_entry.enforce_fatigue_in_solo','true'),"
             + " ('dungeon_entry.default_fatigue_cost','1')",
         "INSERT OR IGNORE INTO stage_difficulty_enum(name, wire_value) VALUES('NORMAL', 1)",
@@ -429,6 +460,10 @@ public final class CrossStageTransferRegression {
             + " (1, 'StageInfo', '1', '0', '" + SECTOR + "', '0,0,0', 'v.sec'),"
             + " (2, 'StageInfo', '2', '0', '" + SECTOR + "', '0,0,0', 'a.sec'),"
             + " (3, 'StageInfo', '3', '0', '" + SECTOR + "', '0,0,0', 'b.sec')",
+        "INSERT INTO WarpGate(row_id, _parent_table, _parent_row_id, Id, Position, Direction)"
+            + " VALUES (1,'Sector','3','WarpFromA','(1,2)','(0,0,1)'),"
+            + " (2,'Sector','3','WarpFromVillage','(2,3)','(0,0,1)'),"
+            + " (3,'Sector','1','WarpFromB','(3,4)','(0,0,1)')",
         "INSERT INTO PopInfo(row_id, _parent_table, _parent_row_id, _parent_type, _ordinal, NpcId,"
             + " Position, Direction, LocationId, TeamId)"
             + " VALUES"

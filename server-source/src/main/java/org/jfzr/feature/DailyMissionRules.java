@@ -146,86 +146,41 @@ public final class DailyMissionRules {
     return maxUserResetCount;
   }
 
-  private static Rule parseCompleteCondition(
-      String id,
-      Period period,
-      int min,
-      String previous,
-      Set<DayOfWeek> days,
-      Reward reward,
-      Element complete) {
-    var conditions =
-        P4Sdb.elements(complete).stream()
-            .map(Element::getTagName)
-            .collect(java.util.stream.Collectors.toSet());
+  private record Completion(int level, int maxLevel, Event event, Map<String, Integer> targets) {}
+
+  private static Rule parseCompleteCondition(String id, Period period, int min, String previous,
+      Set<DayOfWeek> days, Reward reward, Element complete) {
+    Completion condition = readCompletion(period, complete);
+    if (condition == null) {
+      return null;
+    }
+    return new Rule(P4Sdb.id(id), period, min, 150, condition.level(), condition.maxLevel(),
+        previous, days, condition.event(), condition.targets(), reward);
+  }
+
+  private static Completion readCompletion(Period period, Element complete) {
+    var conditions = P4Sdb.elements(complete).stream()
+        .map(Element::getTagName)
+        .collect(java.util.stream.Collectors.toSet());
     if (conditions.equals(Set.of("Level"))) {
       int[] range = P4Sdb.range(P4Sdb.value(complete, "Level"));
-      return new Rule(
-          P4Sdb.id(id),
-          period,
-          min,
-          150,
-          range[0],
-          range[1],
-          previous,
-          days,
-          null,
-          Map.of(),
-          reward);
+      return new Completion(range[0], range[1], null, Map.of());
     }
-    if (conditions.equals(
-            Set.of("DetailConditionCompleteType", "StageClearCount", "StageConditions"))
+    if (conditions.equals(Set.of("DetailConditionCompleteType", "StageClearCount", "StageConditions"))
         && "OR".equals(P4Sdb.value(complete, "DetailConditionCompleteType"))) {
-      return new Rule(
-          P4Sdb.id(id),
-          period,
-          min,
-          150,
-          0,
-          0,
-          previous,
-          days,
-          Event.STAGE_CLEAR,
-          stages(complete),
-          reward);
+      return new Completion(0, 0, Event.STAGE_CLEAR, stages(complete));
     }
     if (conditions.equals(Set.of("InheritEnhanceCount"))
         || conditions.equals(Set.of("AttemptEnhanceCount"))) {
       String condition = conditions.iterator().next();
       Event event = condition.startsWith("Inherit") ? Event.INHERIT_ENHANCE : Event.ATTEMPT_ENHANCE;
-      return new Rule(
-          P4Sdb.id(id),
-          period,
-          min,
-          150,
-          0,
-          0,
-          previous,
-          days,
-          event,
-          Map.of("*", count(P4Sdb.integer(complete, condition, 0))),
-          reward);
+      return new Completion(0, 0, event, Map.of("*", count(P4Sdb.integer(complete, condition, 0))));
     }
-    if (conditions.equals(Set.of("DayPoint"))
-        || conditions.equals(Set.of("WeekPoint"))
+    if (conditions.equals(Set.of("DayPoint")) || conditions.equals(Set.of("WeekPoint"))
         || conditions.equals(Set.of("DailyTodoAchievementPoint"))) {
-      String condition = conditions.iterator().next();
-      Event event =
-          "WeekPoint".equals(condition) || period == Period.WEEK
-              ? Event.WEEK_POINT
-              : Event.DAY_POINT;
-      return new Rule(
-          P4Sdb.id(id),
-          period,
-          min,
-          150,
-          0,
-          0,
-          previous,
-          days,
-          event,
-          Map.of("*", count(P4Sdb.integer(complete, condition, 0))),
-          reward);
+      String name = conditions.iterator().next();
+      Event point = name.equals("WeekPoint") || period == Period.WEEK ? Event.WEEK_POINT : Event.DAY_POINT;
+      return new Completion(0, 0, point, Map.of("*", count(P4Sdb.integer(complete, name, 0))));
     }
     return null;
   }

@@ -25,6 +25,7 @@ import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
+import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -201,6 +202,10 @@ public final class P12WaveRouter {
             pendingReplies::add,
             postSync,
             opponentPush);
+    if (packet.opcode() == PartyMiniGameService.OP_END_EVENT_STAGE) {
+      // Prepare the wallet read before any reply; the minigame UI expects it after both end events.
+      postSync.appendWalletReceipt(context, clientSession, pendingReplies);
+    }
     postSync.flush(context, clientSession);
     for (Packet reply : pendingReplies) {
       context.sendPacket(clientSession, reply);

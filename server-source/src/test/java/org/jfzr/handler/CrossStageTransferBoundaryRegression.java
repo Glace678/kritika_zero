@@ -163,7 +163,8 @@ public final class CrossStageTransferBoundaryRegression {
     StageRoom newRoom = session.stageRoom();
     StageCombatState newCombat = newRoom.combat();
     check(newRoom != oldRoom, "cross-stage dungeon transfer rebuilds StageRoom");
-    check(!session.gate().isOpen(), "cross-stage dungeon transfer discards LoadingGate");
+    check(session.gate().isOpen() && session.gate().bufferedFrames() == 0,
+        "new dungeon load gate opens without replaying the prior room buffer");
     check("StageB".equals(session.currentStage()), "transitioned to StageB");
     check("Sector01".equals(session.combatSector()), "entered same-named Sector01");
     check("StageB".equals(session.sectorResetStage()), "sectorResetStage updated to StageB");
@@ -186,6 +187,7 @@ public final class CrossStageTransferBoundaryRegression {
     channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0xFE97, new byte[0])));
     channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0x9033, new byte[0])));
     List<Integer> postLoadOps = drainOpcodes(channel);
+    check(!session.gate().isOpen(), "new dungeon load acknowledgment closes only the new gate");
     check(session.round1TailSent(), "first 0x9033 sets round1TailSent=true without changedSector misdetection");
     check(session.postEnterSent(), "first 0x9033 sets postEnterSent=true");
     check(!postLoadOps.contains(0xF704), "cross-stage dungeon load does not replay gated 0xF704: " + postLoadOps);
@@ -227,7 +229,8 @@ public final class CrossStageTransferBoundaryRegression {
     check(session.pendingVillageReturn() == null, "pendingVillageReturn cleared on return village");
     check(!session.nextStageEntry(), "nextStageEntry cleared on return village");
     check(session.stageRoom() != oldRoom, "old dungeon StageRoom retired via leaveStageRoom");
-    check(!session.gate().isOpen(), "cross-stage village transfer discards LoadingGate");
+    check(session.gate().isOpen() && session.gate().bufferedFrames() == 0,
+        "new village load gate opens without replaying the prior room buffer");
     check(session.pendingSectorName() == null, "pendingSectorName cleared on return village");
     check(session.pendingSectorTail() == null, "pendingSectorTail cleared on return village");
     check(warpOps.contains(42021) && warpOps.contains(60229), "emitted JoinVillage and clock: " + warpOps);
@@ -238,7 +241,9 @@ public final class CrossStageTransferBoundaryRegression {
     check(queryInt(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == enterCountBefore + 1,
         "village enter_count incremented by 1");
 
-    StageLoadRouter.onStageLoaded(handler, session, new Packet(0x9033, new byte[0]));
+    handler.onPacket(session, new Packet(0xFE97, new byte[0]));
+    check(!session.gate().isOpen(), "new village gate closes on its own acknowledgement");
+    handler.onPacket(session, new Packet(0x9033, new byte[0]));
     List<Integer> loadedOps = drainOpcodes(channel);
     check(session.pendingSectorName() == null, "pendingSectorName remains null after StageLoaded");
     check(loadedOps.contains(12378), "VillageLoadEnd emitted on village StageLoaded: " + loadedOps);
@@ -471,6 +476,7 @@ public final class CrossStageTransferBoundaryRegression {
     db.applySchema();
     try (Connection c = db.open(); Statement s = c.createStatement()) {
       createStaticTables(s);
+      CrossStageTransferRegression.installArrivalFixture(s);
       seedWorldRows(s);
     }
   }
@@ -484,7 +490,7 @@ public final class CrossStageTransferBoundaryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS FixedNpcByQuest(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Visible TEXT, QuestId TEXT, QuestType TEXT, MinimumDifficulty TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS WarpGate(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, Position TEXT, Direction TEXT, StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS WarpGateLinkInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT)");
-    s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, DefaultQuest TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, DefaultQuest TEXT, Scale TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, CompleteNpc TEXT, AcceptNpc TEXT, StageIds TEXT, src_file TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT PRIMARY KEY, category TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
@@ -503,7 +509,6 @@ public final class CrossStageTransferBoundaryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS sector_frame_segment(stage_id TEXT, sector_id TEXT, phase TEXT, start_frame INTEGER, end_frame INTEGER)");
     s.execute("CREATE TABLE IF NOT EXISTS stage_frame_segment(stage_id TEXT, phase TEXT, start_frame INTEGER, end_frame INTEGER)");
     s.execute("CREATE TABLE IF NOT EXISTS role_protocol_scene_rule(key TEXT PRIMARY KEY, value TEXT)");
-    s.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER, slot TEXT, item_id TEXT, enhance INTEGER DEFAULT 0, PRIMARY KEY(character_id, slot))");
     s.execute("CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY, base_max INTEGER NOT NULL)");
     s.execute("INSERT OR IGNORE INTO fatigue_rule(id, base_max) VALUES(1, 70)");
     s.execute("CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL, base_spent INTEGER NOT NULL DEFAULT 0, membership_spent INTEGER NOT NULL DEFAULT 0)");
@@ -512,7 +517,7 @@ public final class CrossStageTransferBoundaryRegression {
   private static void seedWorldRows(Statement s) throws Exception {
     s.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('default_village','VillageUnlocked'),('warp_spawn_margin','1.0'),('stage_license.level_unlock','false')");
     s.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1,'test'),('CHALLENGE',2,'test')");
-    s.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1','')");
+    s.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1','','(1,1,1)')");
     s.execute("INSERT OR IGNORE INTO StageInfo VALUES(1,'StageA','STAGE','Sector01','(0,0)','(0,0,4,4)','100','100','5','false','false','0','1','false','(1,60)','','')");
     s.execute("INSERT OR IGNORE INTO StageInfo VALUES(2,'StageB','STAGE','Sector01','(1,2)','(0,0,4,4)','100','100','5','false','false','0','1','false','(1,60)','','')");
     s.execute("INSERT OR IGNORE INTO StageInfo VALUES(3,'StageHighLevel','STAGE','Sector01','(0,0)','(0,0,4,4)','100','100','25','false','false','0','1','false','(20,30)','','')");

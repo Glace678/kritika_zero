@@ -28,11 +28,18 @@ public final class TutorialReportLimitRegression {
   private TutorialReportLimitRegression() {}
 
   public static void main(String[] args) throws Exception {
-    verifyKeyValidationAndWire();
+    boolean receiptOnly = args.length == 1 && args[0].startsWith("--ordinary-marker-");
+    if (!receiptOnly) {
+      verifyKeyValidationAndWire();
+    }
     Path tempDir = Files.createTempDirectory("tutorial-limit-reg-");
     Path dbFile = tempDir.resolve("test.db");
     try (Database db = new Database(dbFile.toString())) {
       initSchema(db);
+      if (receiptOnly) {
+        verifyMarkerReceipt(db, args[0].substring("--ordinary-marker-".length()));
+        return;
+      }
       verifyDaoLimitsAndIdempotency(db);
       verifySyncAndMergeWithValidAndDirtyHistory(db);
       verifyConcurrentReportsNearLimit(db);
@@ -42,6 +49,35 @@ public final class TutorialReportLimitRegression {
       Files.deleteIfExists(tempDir);
     }
     System.out.println("TutorialReportLimitRegression OK");
+  }
+
+  private static void verifyMarkerReceipt(Database db, String mode) throws Exception {
+    var dao = new CharacterTutorialDao(db, 3);
+    String trigger = switch (mode) {
+      case "ignore" -> "BEFORE INSERT ON character_tutorial_state BEGIN SELECT RAISE(IGNORE); END";
+      case "redirect" -> "AFTER INSERT ON character_tutorial_state BEGIN UPDATE character_tutorial_state "
+          + "SET tutorial_id='Later' WHERE rowid=NEW.rowid; END";
+      case "normal" -> "";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      if (!trigger.isEmpty()) {
+        sql.execute("CREATE TRIGGER ordinary_marker " + trigger);
+        boolean refused = false;
+        try {
+          dao.report(47, "First");
+        } catch (IllegalStateException failure) {
+          if (!(failure.getCause() instanceof java.sql.SQLException)) {
+            throw failure;
+          }
+          refused = true;
+        }
+        check(refused && rowCount(db, 47) == 0, "missing or redirected marker must roll back");
+        sql.execute("DROP TRIGGER ordinary_marker");
+      }
+    }
+    check(dao.report(47, "First") && dao.report(47, "First"), "ordinary marker retry and duplicate");
+    check(dao.state(47).markers().equals(Set.of("First")), "exact marked state after retry");
   }
 
   private static void verifyKeyValidationAndWire() {

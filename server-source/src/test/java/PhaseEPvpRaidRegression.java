@@ -2814,13 +2814,17 @@ public final class PhaseEPvpRaidRegression {
           Session ctxActor = new Session("ctx-actor-971", ctxActorCh, Stage.GAME);
           ctxActor.characterId(971);
           ctxActor.playerSerial(9701);
-          ctxActor.account("GoldActor");
+          ctxActor.account("Acc971");
+          ctxActor.accountId(9701L);
           ctx.sessions().add(ctxActor);
+          ctx.sessions().claimAccountOwnership(ctxActor);
           Session ctxMate = new Session("ctx-mate-972", ctxMateCh, Stage.GAME);
           ctxMate.characterId(972);
           ctxMate.playerSerial(9702);
-          ctxMate.account("GoldMate");
+          ctxMate.account("Acc972");
+          ctxMate.accountId(9702L);
           ctx.sessions().add(ctxMate);
+          ctx.sessions().claimAccountOwnership(ctxMate);
 
           P12WaveStateDao ctxDao = new P12WaveStateDao(ctxDb);
           check(P12WaveRouter.tryHandle(ctx, ctxActor,

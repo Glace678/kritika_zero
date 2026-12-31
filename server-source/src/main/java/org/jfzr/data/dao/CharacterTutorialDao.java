@@ -1,6 +1,6 @@
 /* 【模块职责】合成教程完成状态、管理项和已报告标记。
  * 【上游入口与下游输出】TutorialProgressSync 经 GameContext 读 character_progress 与 tutorial_progress_marker、character_tutorial_state。
- * 【线程模型与不变量】只读状态在默认自动提交连接上复用查询，报告重复插入不产生第二条。
+ * 【线程模型与不变量】三类状态共读一个快照；写事务在限额检查后提交一次，重复报告不占新名额。
  * 【安全修改指南（供人类与轻量 AI 阅读）】验证非法标记及初次/重复报告，不等同于完成教程。
  */
 
@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import org.jfzr.data.Database;
@@ -38,63 +39,58 @@ public final class CharacterTutorialDao {
     this.maxMarkersPerCharacter = maxMarkersPerCharacter;
   }
 
-  public CharacterTutorialDao.State state(long stateId) {
-    try (Connection connection = this.database.open()) {
-      CharacterTutorialDao.State currentState = initializeAndReadTutorialState(connection, stateId);
-
-      return currentState;
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("Read character tutorial state failed", currentFailure);
+  public State state(long characterId) {
+    try (Connection connection = database.open()) {
+      connection.setAutoCommit(false);
+      boolean done = readTutorialDone(connection, characterId);
+      Set<String> managed = new LinkedHashSet<>();
+      Set<String> reported = new LinkedHashSet<>();
+      readManagedMarkers(connection, done, managed, reported);
+      readReportedMarkers(connection, characterId, reported);
+      connection.commit();
+      return new State(done, Set.copyOf(managed), Set.copyOf(reported));
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read character tutorial state failed", failure);
     }
   }
 
-  private CharacterTutorialDao.State initializeAndReadTutorialState(
-      Connection connection, long stateId) throws SQLException {
-    boolean currentEnabled = false;
+  private static boolean readTutorialDone(Connection connection, long stateId)
+      throws SQLException {
+    try (PreparedStatement find = connection.prepareStatement(
+        "SELECT tutorial_done FROM character_progress WHERE character_id=?")) {
+      find.setLong(1, stateId);
+      try (ResultSet rows = find.executeQuery()) {
+        return rows.next() && rows.getInt(1) != 0;
+      }
+    }
+  }
 
-    try (PreparedStatement findCharacterProgress =
-        connection.prepareStatement(
-            "SELECT tutorial_done FROM character_progress WHERE character_id=?")) {
-      findCharacterProgress.setLong(1, stateId);
-
-      try (ResultSet rows = findCharacterProgress.executeQuery()) {
-        if (rows.next()) {
-          currentEnabled = rows.getInt(1) != 0;
+  private static void readManagedMarkers(Connection connection, boolean tutorialDone,
+      Set<String> managed, Set<String> reported) throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery(
+            "SELECT tutorial_id,enabled FROM tutorial_progress_marker ORDER BY tutorial_id")) {
+      while (rows.next()) {
+        managed.add(rows.getString(1));
+        if (tutorialDone && rows.getInt(2) != 0) {
+          reported.add(rows.getString(1));
         }
       }
     }
+  }
 
-    LinkedHashSet<String> members = new LinkedHashSet<>();
-    LinkedHashSet<String> currentMembers = new LinkedHashSet<>();
-
-    try (PreparedStatement findMarkers =
-            connection.prepareStatement(
-                "SELECT tutorial_id,enabled FROM tutorial_progress_marker ORDER BY tutorial_id");
-        ResultSet currentRows = findMarkers.executeQuery()) {
-      while (currentRows.next()) {
-        String tutorialId = currentRows.getString(1);
-        members.add(tutorialId);
-        if (currentEnabled && currentRows.getInt(2) != 0) {
-          currentMembers.add(tutorialId);
+  private static void readReportedMarkers(Connection connection, long stateId,
+      Set<String> reported) throws SQLException {
+    try (PreparedStatement find = connection.prepareStatement(
+        "SELECT tutorial_id FROM character_tutorial_state WHERE character_id=? ORDER BY"
+            + " tutorial_id")) {
+      find.setLong(1, stateId);
+      try (ResultSet rows = find.executeQuery()) {
+        while (rows.next()) {
+          reported.add(rows.getString(1));
         }
       }
     }
-
-    try (PreparedStatement findCharacterTutorialState =
-        connection.prepareStatement(
-            "SELECT tutorial_id FROM character_tutorial_state WHERE character_id=? ORDER BY"
-                + " tutorial_id")) {
-      findCharacterTutorialState.setLong(1, stateId);
-
-      try (ResultSet localRows = findCharacterTutorialState.executeQuery()) {
-        while (localRows.next()) {
-          currentMembers.add(localRows.getString(1));
-        }
-      }
-    }
-
-    return new CharacterTutorialDao.State(
-        currentEnabled, Set.copyOf(members), Set.copyOf(currentMembers));
   }
 
   public boolean report(long reportId, String reportKey) {
@@ -160,11 +156,13 @@ public final class CharacterTutorialDao {
       throws SQLException {
     try (PreparedStatement insert =
         connection.prepareStatement(
-            "INSERT OR IGNORE INTO character_tutorial_state(character_id,tutorial_id)"
+            "INSERT INTO character_tutorial_state(character_id,tutorial_id)"
                 + " VALUES(?,?)")) {
       insert.setLong(1, reportId);
       insert.setString(2, reportKey);
-      insert.executeUpdate();
+      if (insert.executeUpdate() != 1 || !markerExists(connection, reportId, reportKey)) {
+        throw new SQLException("Tutorial marker was not recorded: " + reportKey);
+      }
     }
   }
 

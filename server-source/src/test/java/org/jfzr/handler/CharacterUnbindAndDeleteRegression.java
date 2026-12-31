@@ -740,6 +740,22 @@ public final class CharacterUnbindAndDeleteRegression {
       check(session.stageRoom() == roomA && runIdA.equals(session.dungeonRunId()),
           mode + ": duplicate 0xD20F preserves charA StageRoom and dungeonRunId");
 
+      // Selection routes are blocked while an ordinary stage load is outstanding. Only
+      // the registered load acknowledgment may release the old role's entry lock.
+      Packet earlySelection = switch (mode) {
+        case "return-to-select" -> new Packet(OpcodeCatalog.OP_GATEWAY_SELECTION_D102, new byte[0]);
+        case "list-players" -> new Packet(OpcodeCatalog.OP_LIST_PLAYERS, new byte[0]);
+        default -> new Packet(OpcodeCatalog.OP_SELECT_PLAYER, RoleListBuilder.wstr(charB.name()));
+      };
+      game.onPacket(session, earlySelection);
+      drainOpcodes(ch);
+      check(isEntryInProgress(session) && session.characterId() == charA.id()
+          && session.stageRoom() == roomA && runIdA.equals(session.dungeonRunId()),
+          mode + ": frozen loading allowlist must preserve the first role");
+      game.onPacket(session, new Packet(OpcodeCatalog.OP_STAGE_LOAD_REQUEST, new byte[0]));
+      drainOpcodes(ch);
+      check(!isEntryInProgress(session) && !session.gate().isOpen(),
+          mode + ": the ordinary 0xFE97 acknowledgment must release the pending entrance");
       if ("return-to-select".equals(mode)) {
         game.onPacket(session, new Packet(OpcodeCatalog.OP_GATEWAY_SELECTION_D102, new byte[0]));
         drainOpcodes(ch);

@@ -32,6 +32,7 @@ import org.jfzr.data.dao.QuestRuntimeDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.data.dao.WeaponUidDao;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.FeatureHandler;
 import org.jfzr.net.WireDiagnostics;
 import org.jfzr.net.WriteBatchScope;
@@ -454,6 +455,7 @@ public final class GameContext implements AutoCloseable {
       runCleanupStep(zenithPillars::detachIfActive, primaryFailure);
     }
     if (database != null) {
+      runCleanupStep(() -> P12WaveRouter.shutdownBatchEngine(database), primaryFailure);
       runCleanupStep(database::close, primaryFailure);
     }
   }

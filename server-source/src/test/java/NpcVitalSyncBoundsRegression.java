@@ -40,7 +40,7 @@ public final class NpcVitalSyncBoundsRegression {
       db.applySchema();
       seedVitalTables(db);
       try (GameContext context = createGameContext(config, db)) {
-        runAllCases(context);
+        runAllCases(context, args.length == 1 && "--ordinary-life".equals(args[0]));
       }
     } finally {
       Files.deleteIfExists(dbPath);
@@ -90,18 +90,21 @@ public final class NpcVitalSyncBoundsRegression {
     }
   }
 
-  private static void runAllCases(GameContext context) {
+  private static void runAllCases(GameContext context, boolean ordinaryOnly) {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = new Session("vital-bounds-session", channel, Stage.GAME);
       session.currentStage("TestStage");
       session.baseNpcIds(List.of("TestBaseMob", "MissingMob"));
 
-      verifyNullAndGuardCases(context, session);
-      verifyTruncatedHeaderAndStrings(context, session);
-      verifyTruncatedNamedNpcTail(context, session);
+      if (!ordinaryOnly) {
+        verifyNullAndGuardCases(context, session);
+        verifyTruncatedHeaderAndStrings(context, session);
+        verifyTruncatedNamedNpcTail(context, session);
+      }
       verifyValidNamedNpcPaths(context, session);
       verifyValidBaseSpawnPaths(context, session);
+      verifyExactFullHp(context, session);
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -230,6 +233,31 @@ public final class NpcVitalSyncBoundsRegression {
     ByteBuffer buf = ByteBuffer.wrap(rewritten.body()).order(ByteOrder.LITTLE_ENDIAN);
     require(buf.getLong(20) == 2000L, "0xF704 max HP must equal configured maximum");
     require(buf.getLong(28) == 1000L, "0xF704 current HP must scale proportionally");
+  }
+
+  private static void verifyExactFullHp(GameContext context, Session session) {
+    long maximum = 1_000_008L;
+    long previousMax = 1_000_017_000_136L;
+    try (var connection = context.database().open(); var sql = connection.createStatement()) {
+      sql.executeUpdate("UPDATE npc_vital_default SET absolute_hp=" + maximum);
+    } catch (java.sql.SQLException failure) {
+      throw new AssertionError("Could not set the two fixture maxima", failure);
+    }
+    for (long current : new long[]{0, previousMax / 2, previousMax}) {
+      long expected = current == previousMax ? maximum : (long) ((double) maximum * current / previousMax);
+      byte[] indexed = buildBaseSpawnPayload(0, current, previousMax);
+      byte[] named = buildNamedNpcPayload("TestBoss", current, previousMax, 36);
+      for (int opcode : new int[]{OP_BASE_SPAWN, OP_NAMED_NPC}) {
+        boolean byIndex = opcode == OP_BASE_SPAWN;
+        byte[] wire = byIndex ? indexed : named;
+        byte[] original = wire.clone();
+        var rewritten = NpcVitalSync.rewrite(context, session, new Packet(opcode, wire));
+        int offset = byIndex ? 28 : fourWstrLength("TestBoss") + 16;
+        long actual = ByteBuffer.wrap(rewritten.body()).order(ByteOrder.LITTLE_ENDIAN).getLong(offset);
+        require(actual == expected && Arrays.equals(original, wire),
+            "Ordinary spawn current HP: expected=" + expected + " actual=" + actual + " opcode=" + opcode);
+      }
+    }
   }
 
   private static byte[] buildNamedNpcPrefix(String npcId, int tailLength) {

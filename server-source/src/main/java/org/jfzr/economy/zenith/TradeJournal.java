@@ -145,16 +145,20 @@ public final class TradeJournal {
     String partner = player(partnerId);
     long netA = "DIA".equals(asset) ? a - a / 20 : a;
     long netB = "DIA".equals(asset) ? b - b / 20 : b;
-    if (startA - a + netB != endA || startB - b + netA != endB) {
+    if (a < 0 || b < 0 || a > startA || b > startB) {
+      throw new BusinessRejectionException("Trade offer exceeds the available balance");
+    }
+    long pooled = addBalance(a, b);
+    if (addBalance(startA - a, netB) != endA || addBalance(startB - b, netA) != endB) {
       throw new BusinessRejectionException("Unbalanced trade");
     }
     if (a > 0) {
       ledger.transfer(source, escrow, asset, 0, a, startA - a, a);
     }
     if (b > 0) {
-      ledger.transfer(partner, escrow, asset, 0, b, startB - b, a + b);
+      ledger.transfer(partner, escrow, asset, 0, b, startB - b, pooled);
     }
-    long fees = a + b - netA - netB;
+    long fees = pooled - netA - netB;
     if (netA > 0) {
       ledger.transfer(escrow, partner, asset, 0, netA, netB + fees, endB);
     }
@@ -163,6 +167,14 @@ public final class TradeJournal {
     }
     if (fees > 0) {
       ledger.fee(escrow, fees);
+    }
+  }
+
+  private static long addBalance(long held, long incoming) {
+    try {
+      return Math.addExact(held, incoming);
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException("Trade balance exceeds the ledger range");
     }
   }
 
