@@ -805,12 +805,19 @@ public final class P12CombatReports {
       return;
     }
     PacketReader r = new PacketReader(body);
-    r.u32();
+    int serial = (int) r.u32();
+    if (session != null && session.playerSerial() > 0 && serial != session.playerSerial()) {
+      return;
+    }
     float[] pos = new float[] {
         CombatReportValues.readF32(r), CombatReportValues.readF32(r), CombatReportValues.readF32(r)};
     long clientTs = r.u32();
+    if (!CombatReportValues.isFiniteVec3(pos) || !FairPlayReportBridge.isWithinBounds(pos)) {
+      FairPlayReportBridge.recordGeometryViolation(db, session);
+      return;
+    }
     Signal signal = FairPlayReportBridge.checkPosition(db, session, pos, clientTs);
-    if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
+    if (!signal.allowedEvent()) {
       return;
     }
     state.lastPosition = pos;
