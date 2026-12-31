@@ -31,8 +31,8 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
   public static final int STRIPE_COUNT = 64;
   public static final long TEMP_BLOCK_TTL_MS = 30L * 60L * 1000L;
   public static final int TEMP_BLOCK_MAX_ENTRIES = 10_000;
-  private static final int PRE_LOGIN_MAX_ENTRIES = 10_000;
-  private static final long PRE_LOGIN_IDLE_TTL_MS = 60L * 60L * 1000L;
+  public static final int PRE_LOGIN_MAX_ENTRIES = 10_000;
+  public static final long PRE_LOGIN_IDLE_TTL_MS = 60L * 60L * 1000L;
   private static final int MAX_PRE_LOGIN_SIGNALS = 32;
   private static final int MAX_PENDING_RETRIES = 1_024;
   private static final int MAX_RETRY_ATTEMPTS = 4;
@@ -43,6 +43,8 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
   private record StampedSignal(long atMs, Signal signal) {}
 
   private record Identity(String canonical, String account, long characterId, String ip, String sessionId) {}
+
+  private record PreLoginSessionLink(String canonicalKey, long lastActiveMs) {}
 
   private static final class PreLoginBucket {
     final FairPlayEnforcementEngine engine;
@@ -65,7 +67,8 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
   private final Object[] stripes;
   private final LinkedHashMap<String, PreLoginBucket> preLoginBuckets =
       new LinkedHashMap<>(64, 0.75f, true);
-  private final ConcurrentHashMap<String, String> sessionPreLoginKeys = new ConcurrentHashMap<>();
+  private final LinkedHashMap<String, PreLoginSessionLink> sessionPreLoginKeys =
+      new LinkedHashMap<>(64, 0.75f, true);
   private final LinkedHashMap<String, Long> tempBlocklist = new LinkedHashMap<>(64, 0.75f, false);
   private final ScheduledExecutorService retryExecutor;
   private final AtomicInteger pendingRetries = new AtomicInteger();
@@ -193,20 +196,49 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     }
   }
 
+  public void clearSession(Session session) {
+    if (session != null) {
+      clearSession(session.id());
+    }
+  }
+
+  public void clearSession(String sessionId) {
+    if (sessionId == null || sessionId.isBlank()) {
+      return;
+    }
+    String trimmed = sessionId.trim();
+    synchronized (preLoginBuckets) {
+      sessionPreLoginKeys.remove(trimmed);
+      preLoginBuckets.remove("session:" + trimmed);
+    }
+  }
+
+  public int trackedPreLoginSessionCount() {
+    synchronized (preLoginBuckets) {
+      return sessionPreLoginKeys.size();
+    }
+  }
+
+  public int trackedPreLoginBucketCount() {
+    synchronized (preLoginBuckets) {
+      return preLoginBuckets.size();
+    }
+  }
+
   private void mergePreLoginRisk(Identity id) {
     Set<String> keys = new LinkedHashSet<>();
     if (!id.ip().isEmpty()) {
       keys.add("ip:" + id.ip());
     }
-    if (!id.sessionId().isEmpty()) {
-      String mapped = sessionPreLoginKeys.remove(id.sessionId());
-      if (mapped != null) {
-        keys.add(mapped);
-      }
-      keys.add("session:" + id.sessionId());
-    }
     List<StampedSignal> pending = new ArrayList<>();
     synchronized (preLoginBuckets) {
+      if (!id.sessionId().isEmpty()) {
+        PreLoginSessionLink mapped = sessionPreLoginKeys.remove(id.sessionId());
+        if (mapped != null) {
+          keys.add(mapped.canonicalKey());
+        }
+        keys.add("session:" + id.sessionId());
+      }
       for (String key : keys) {
         PreLoginBucket bucket = preLoginBuckets.remove(key);
         if (bucket != null) {
@@ -231,10 +263,7 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
       return FairPlayRiskRegistry.engineFor(db, id.account(), id.characterId(), policy)
           .assessMonotonic(owner, nowMs, signal);
     }
-    if (!id.sessionId().isEmpty()) {
-      sessionPreLoginKeys.put(id.sessionId(), id.canonical());
-    }
-    PreLoginBucket bucket = preLoginBucketFor(id.canonical(), nowMs);
+    PreLoginBucket bucket = preLoginBucketFor(id.canonical(), id.sessionId(), nowMs);
     synchronized (bucket) {
       if (!signal.allowedEvent()) {
         if (bucket.signals.size() >= MAX_PRE_LOGIN_SIGNALS) {
@@ -246,27 +275,49 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     }
   }
 
-  private PreLoginBucket preLoginBucketFor(String key, long nowMs) {
+  private PreLoginBucket preLoginBucketFor(String key, String sessionId, long nowMs) {
     synchronized (preLoginBuckets) {
+      if (!sessionId.isEmpty()) {
+        trackPreLoginSessionLocked(sessionId, key, nowMs);
+      }
       PreLoginBucket existing = preLoginBuckets.get(key);
       if (existing != null && nowMs - existing.lastActiveMs <= PRE_LOGIN_IDLE_TTL_MS) {
         existing.lastActiveMs = nowMs;
         return existing;
       }
       preLoginBuckets.remove(key);
-      var it = preLoginBuckets.entrySet().iterator();
-      while (it.hasNext()) {
-        PreLoginBucket eldest = it.next().getValue();
-        if (nowMs - eldest.lastActiveMs > PRE_LOGIN_IDLE_TTL_MS
-            || preLoginBuckets.size() >= PRE_LOGIN_MAX_ENTRIES) {
-          it.remove();
-        } else {
-          break;
-        }
-      }
+      evictPreLoginBucketsLocked(nowMs);
       PreLoginBucket created = new PreLoginBucket(new FairPlayEnforcementEngine(policy), nowMs);
       preLoginBuckets.put(key, created);
       return created;
+    }
+  }
+
+  private void trackPreLoginSessionLocked(String sessionId, String canonicalKey, long nowMs) {
+    sessionPreLoginKeys.remove(sessionId);
+    var it = sessionPreLoginKeys.entrySet().iterator();
+    while (it.hasNext()) {
+      PreLoginSessionLink eldest = it.next().getValue();
+      if (nowMs - eldest.lastActiveMs() > PRE_LOGIN_IDLE_TTL_MS
+          || sessionPreLoginKeys.size() >= PRE_LOGIN_MAX_ENTRIES) {
+        it.remove();
+      } else {
+        break;
+      }
+    }
+    sessionPreLoginKeys.put(sessionId, new PreLoginSessionLink(canonicalKey, nowMs));
+  }
+
+  private void evictPreLoginBucketsLocked(long nowMs) {
+    var it = preLoginBuckets.entrySet().iterator();
+    while (it.hasNext()) {
+      PreLoginBucket eldest = it.next().getValue();
+      if (nowMs - eldest.lastActiveMs > PRE_LOGIN_IDLE_TTL_MS
+          || preLoginBuckets.size() >= PRE_LOGIN_MAX_ENTRIES) {
+        it.remove();
+      } else {
+        break;
+      }
     }
   }
 

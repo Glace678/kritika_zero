@@ -1,7 +1,7 @@
 // 【模块职责】维护每会话/账号 64 槽 SHA-256 重放窗口、单调序号校验与 0xDCE6 不可逆调试器锁存状态机。
 // 【上游入口与下游输出】接收 0xDCE6 与 0x35DF/0xA14C 遥测事件，输出 ReplayVerdict、hard 信号与强断指令。
-// 【线程模型与不变量】按账号/会话状态对象加锁；debuggerLatched 一旦置位不可逆，锁存态重放立即触发强断。
-// 【安全修改指南（供人类与轻量 AI 阅读）】禁止添加清零 debuggerLatched 的路径；修改后运行 L001RedTeamDefenseTest。
+// 【线程模型与不变量】活跃窗口与已锁存身份分桶受 BoundedLruTtlMap 硬上限与 TTL 保护；锁存置位后回收 64 槽窗口且不可清零。
+// 【安全修改指南（供人类与轻量 AI 阅读）】禁止添加清零已锁存身份的路径或 O(N) 全表遍历；修改后运行 L001RedTeamDefenseTest 与 L001StateBoundednessTest。
 
 package org.jfzr.expansion.l001;
 
@@ -10,22 +10,23 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.HashSet;
 import java.util.HexFormat;
-import java.util.Iterator;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.Signal;
 
 /**
  * Sticky {@code 0xDCE6 BeingDebugged} latch and bounded SHA-256 replay detector. Once a non-zero
- * debug flag latches an identity, replaying historical valid {@code 0x35DF}/{@code 0xA14C} packets
- * cannot clear the latch or dilute enforcement risk and immediately triggers forced disconnect.
+ * debug flag latches an identity, its latch record is promoted to an independent bounded TTL table
+ * and its heavyweight 64-slot replay window is reclaimed, preventing OOM and O(N^2) lock storms.
  */
 public final class DebuggerLatchAndReplayGuard {
   public static final int DEFAULT_FINGERPRINT_CAPACITY = 64;
   public static final int REPLAY_SIGNAL_WEIGHT = 65;
   public static final int LATCHED_HARD_WEIGHT = 100;
-  private static final int MAX_IDENTITIES = 16_384;
+  public static final int MAX_IDENTITIES = 16_384;
+  public static final int MAX_LATCHED_IDENTITIES = 16_384;
+  public static final long DEFAULT_ACTIVE_IDLE_TTL_MS = 30L * 60L * 1000L;
+  public static final long DEFAULT_LATCHED_TTL_MS = 24L * 60L * 60L * 1000L;
   private static final HexFormat HEX = HexFormat.of();
 
   public record ReplayVerdict(
@@ -41,44 +42,71 @@ public final class DebuggerLatchAndReplayGuard {
     final HashSet<String> fingerprintSet = new HashSet<>();
     boolean hasSequence;
     long lastAcceptedSequence;
-    boolean debuggerLatched;
-    long latchedAtMs = -1L;
-    int latchedFlags;
   }
 
+  private record LatchedRecord(
+      long latchedAtMs, int latchedFlags, boolean hasSequence, long lastAcceptedSequence) {}
+
   private final int fingerprintCapacity;
-  private final ConcurrentHashMap<String, IdentityState> states = new ConcurrentHashMap<>();
+  private final BoundedLruTtlMap<String, IdentityState> activeStates;
+  private final BoundedLruTtlMap<String, LatchedRecord> latchedIdentities;
 
   public DebuggerLatchAndReplayGuard() {
     this(DEFAULT_FINGERPRINT_CAPACITY);
   }
 
   public DebuggerLatchAndReplayGuard(int fingerprintCapacity) {
+    this(
+        fingerprintCapacity,
+        MAX_IDENTITIES,
+        DEFAULT_ACTIVE_IDLE_TTL_MS,
+        MAX_LATCHED_IDENTITIES,
+        DEFAULT_LATCHED_TTL_MS);
+  }
+
+  public DebuggerLatchAndReplayGuard(
+      int fingerprintCapacity,
+      int maxActiveIdentities,
+      long activeIdleTtlMs,
+      int maxLatchedIdentities,
+      long latchedTtlMs) {
     if (fingerprintCapacity <= 0) {
       throw new IllegalArgumentException("fingerprintCapacity must be positive");
     }
     this.fingerprintCapacity = fingerprintCapacity;
+    this.activeStates = new BoundedLruTtlMap<>(maxActiveIdentities, activeIdleTtlMs);
+    this.latchedIdentities = new BoundedLruTtlMap<>(maxLatchedIdentities, latchedTtlMs);
   }
 
   public int fingerprintCapacity() {
     return fingerprintCapacity;
   }
 
+  public int activeIdentityCount() {
+    return activeStates.size();
+  }
+
+  public int latchedIdentityCount() {
+    return latchedIdentities.size();
+  }
+
+  public long latchedOverflowEvictionCount() {
+    return latchedIdentities.capacityEvictionCount();
+  }
+
   public ReplayVerdict recordDebuggerReport(
       String identityKey, int debugFlags, long sequence, long nowMs) {
     validateIdentity(identityKey);
-    IdentityState state = stateFor(identityKey);
+    LatchedRecord existingLatch = latchedIdentities.getIfFresh(identityKey, nowMs);
+    if (existingLatch != null) {
+      return latchedVerdict(false, existingLatch, "");
+    }
+    if (debugFlags != 0) {
+      LatchedRecord created = promoteToLatched(identityKey, debugFlags, nowMs);
+      return latchedVerdict(false, created, "");
+    }
+    IdentityState state = activeStates.getOrCreate(identityKey, nowMs, IdentityState::new);
     synchronized (state) {
-      if (debugFlags != 0) {
-        latchDebugger(state, debugFlags, nowMs);
-        Signal hardSignal = new Signal(Signal.Kind.SEQUENCE, LATCHED_HARD_WEIGHT, debugFlags, 0, true);
-        return new ReplayVerdict(false, true, state.latchedAtMs, true, "", hardSignal);
-      }
-      if (state.debuggerLatched) {
-        Signal hardSignal =
-            new Signal(Signal.Kind.SEQUENCE, LATCHED_HARD_WEIGHT, state.latchedFlags, 0, true);
-        return new ReplayVerdict(false, true, state.latchedAtMs, true, "", hardSignal);
-      }
       if (state.hasSequence && sequence <= state.lastAcceptedSequence) {
         Signal replaySignal = new Signal(Signal.Kind.SEQUENCE, REPLAY_SIGNAL_WEIGHT, 1, 0, false);
         return new ReplayVerdict(true, false, -1L, false, "", replaySignal);
@@ -93,22 +121,19 @@ public final class DebuggerLatchAndReplayGuard {
       String identityKey, int opcode, long sequence, byte[] payloadBytes, long nowMs) {
     validateIdentity(identityKey);
     String digest = sha256Hex(opcode, payloadBytes);
-    IdentityState state = stateFor(identityKey);
+    LatchedRecord latched = latchedIdentities.getIfFresh(identityKey, nowMs);
+    if (latched != null) {
+      boolean seqReplay = latched.hasSequence() && sequence <= latched.lastAcceptedSequence();
+      return latchedVerdict(seqReplay, latched, digest);
+    }
+    IdentityState state = activeStates.getOrCreate(identityKey, nowMs, IdentityState::new);
     synchronized (state) {
       boolean seqReplay = state.hasSequence && sequence <= state.lastAcceptedSequence;
       boolean digestReplay = state.fingerprintSet.contains(digest);
-      boolean replayed = seqReplay || digestReplay;
-
-      if (state.debuggerLatched) {
-        Signal hardSignal =
-            new Signal(Signal.Kind.SEQUENCE, LATCHED_HARD_WEIGHT, state.latchedFlags, 0, true);
-        return new ReplayVerdict(replayed, true, state.latchedAtMs, true, digest, hardSignal);
-      }
-      if (replayed) {
+      if (seqReplay || digestReplay) {
         Signal replaySignal = new Signal(Signal.Kind.SEQUENCE, REPLAY_SIGNAL_WEIGHT, 1, 0, false);
         return new ReplayVerdict(true, false, -1L, false, digest, replaySignal);
       }
-
       recordAcceptedPacket(state, sequence, digest);
       return new ReplayVerdict(false, false, -1L, false, digest, Signal.OK);
     }
@@ -122,27 +147,16 @@ public final class DebuggerLatchAndReplayGuard {
   }
 
   public boolean isDebuggerLatched(String identityKey) {
-    IdentityState state = states.get(identityKey);
-    if (state == null) {
-      return false;
-    }
-    synchronized (state) {
-      return state.debuggerLatched;
-    }
+    return latchedIdentities.peek(identityKey) != null;
   }
 
   public long latchedAtMs(String identityKey) {
-    IdentityState state = states.get(identityKey);
-    if (state == null) {
-      return -1L;
-    }
-    synchronized (state) {
-      return state.latchedAtMs;
-    }
+    LatchedRecord latched = latchedIdentities.peek(identityKey);
+    return latched == null ? -1L : latched.latchedAtMs();
   }
 
   public int trackedFingerprintCount(String identityKey) {
-    IdentityState state = states.get(identityKey);
+    IdentityState state = activeStates.peek(identityKey);
     if (state == null) {
       return 0;
     }
@@ -151,12 +165,26 @@ public final class DebuggerLatchAndReplayGuard {
     }
   }
 
-  private void latchDebugger(IdentityState state, int debugFlags, long nowMs) {
-    if (!state.debuggerLatched) {
-      state.debuggerLatched = true;
-      state.latchedAtMs = nowMs;
-      state.latchedFlags = debugFlags;
+  private LatchedRecord promoteToLatched(String identityKey, int debugFlags, long nowMs) {
+    boolean hasSeq = false;
+    long lastSeq = 0L;
+    IdentityState removed = activeStates.remove(identityKey);
+    if (removed != null) {
+      synchronized (removed) {
+        hasSeq = removed.hasSequence;
+        lastSeq = removed.lastAcceptedSequence;
+      }
     }
+    LatchedRecord record = new LatchedRecord(nowMs, debugFlags, hasSeq, lastSeq);
+    latchedIdentities.put(identityKey, record, nowMs);
+    return record;
+  }
+
+  private static ReplayVerdict latchedVerdict(
+      boolean replayed, LatchedRecord latched, String digest) {
+    Signal hardSignal =
+        new Signal(Signal.Kind.SEQUENCE, LATCHED_HARD_WEIGHT, latched.latchedFlags(), 0, true);
+    return new ReplayVerdict(replayed, true, latched.latchedAtMs(), true, digest, hardSignal);
   }
 
   private void recordAcceptedPacket(IdentityState state, long sequence, String digest) {
@@ -168,34 +196,6 @@ public final class DebuggerLatchAndReplayGuard {
     }
     state.fingerprintOrder.addLast(digest);
     state.fingerprintSet.add(digest);
-  }
-
-  private IdentityState stateFor(String identityKey) {
-    IdentityState existing = states.get(identityKey);
-    if (existing != null) {
-      return existing;
-    }
-    if (states.size() >= MAX_IDENTITIES) {
-      evictOneUnlatched();
-    }
-    return states.computeIfAbsent(identityKey, unused -> new IdentityState());
-  }
-
-  private void evictOneUnlatched() {
-    Iterator<String> it = states.keySet().iterator();
-    while (it.hasNext()) {
-      String candidateKey = it.next();
-      IdentityState candidate = states.get(candidateKey);
-      if (candidate == null) {
-        continue;
-      }
-      synchronized (candidate) {
-        if (!candidate.debuggerLatched) {
-          states.remove(candidateKey, candidate);
-          return;
-        }
-      }
-    }
   }
 
   private static void validateIdentity(String identityKey) {

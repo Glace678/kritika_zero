@@ -7,7 +7,6 @@ package org.jfzr.expansion.l001;
 
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.fairplay.Signal.Kind;
 import org.jfzr.session.Session;
@@ -19,6 +18,8 @@ import org.jfzr.session.Session;
 public final class PacketDriftCrossValidator {
   public static final int OPCODE_PACKET_SEND_STATISTICS = 0x38F0;
   public static final int OPCODE_DISCARDED_PACKETS = 0xD9D9;
+  public static final int DEFAULT_MAX_SESSIONS = 16_384;
+  public static final long DEFAULT_IDLE_TTL_MS = 30L * 60L * 1000L;
 
   public record Config(
       long warmupMs,
@@ -114,14 +115,19 @@ public final class PacketDriftCrossValidator {
   }
 
   private final Config config;
-  private final ConcurrentHashMap<String, SessionState> states = new ConcurrentHashMap<>();
+  private final BoundedLruTtlMap<String, SessionState> states;
 
   public PacketDriftCrossValidator() {
     this(Config.standard());
   }
 
   public PacketDriftCrossValidator(Config config) {
+    this(config, DEFAULT_MAX_SESSIONS, DEFAULT_IDLE_TTL_MS);
+  }
+
+  public PacketDriftCrossValidator(Config config, int maxSessions, long idleTtlMs) {
     this.config = Objects.requireNonNull(config, "config");
+    this.states = new BoundedLruTtlMap<>(maxSessions, idleTtlMs);
   }
 
   public Config config() {
@@ -153,7 +159,7 @@ public final class PacketDriftCrossValidator {
     long connectedMs = session.connectedAt().toEpochMilli();
     long rxFrames = session.receivedFrames();
     long rxBytes = session.receivedBytes();
-    SessionState state = states.computeIfAbsent(sessionId, unused -> new SessionState(connectedMs));
+    SessionState state = states.getOrCreate(sessionId, nowServerMs, () -> new SessionState(connectedMs));
 
     synchronized (state) {
       return evaluateStatistics(
@@ -172,7 +178,7 @@ public final class PacketDriftCrossValidator {
 
     long connectedMs = session.connectedAt().toEpochMilli();
     long rxFrames = session.receivedFrames();
-    SessionState state = states.computeIfAbsent(sessionId, unused -> new SessionState(connectedMs));
+    SessionState state = states.getOrCreate(sessionId, nowServerMs, () -> new SessionState(connectedMs));
 
     synchronized (state) {
       if (isConnectionReset(state, connectedMs, rxFrames)) {
@@ -199,11 +205,19 @@ public final class PacketDriftCrossValidator {
     }
   }
 
+  public int trackedSessionCount() {
+    return states.size();
+  }
+
+  public int evictExpired(long nowServerMs) {
+    return states.evictExpired(nowServerMs);
+  }
+
   public Optional<SampleSnapshot> snapshot(String sessionId) {
     if (sessionId == null) {
       return Optional.empty();
     }
-    SessionState state = states.get(sessionId);
+    SessionState state = states.peek(sessionId);
     if (state == null) {
       return Optional.empty();
     }

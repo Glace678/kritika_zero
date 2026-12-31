@@ -15,16 +15,15 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.Signal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Per-session flood and deduplication guard for security telemetry opcodes ({@code 0x35DF}, {@code
- * 0xA14C}). Classifies all-zero or empty hashes as high-risk spoofing (weight 85) and strictly caps
- * SQLite persistence using a fixed-window token bucket plus a 60-second dedup suppression table.
+ * Per-session and cross-connection flood/deduplication guard for security telemetry opcodes ({@code
+ * 0x35DF}, {@code 0xA14C}). Classifies non-16/32-byte or all-zero hashes as high-risk spoofing
+ * (weight 85) and caps SQLite persistence using bounded LRU+TTL session and dimension token buckets.
  */
 public final class TelemetryFloodGuard {
   private static final Logger log = LoggerFactory.getLogger(TelemetryFloodGuard.class);
@@ -32,11 +31,13 @@ public final class TelemetryFloodGuard {
 
   public static final int SPOOFED_HASH_WEIGHT = 85;
   public static final int DEFAULT_MAX_WRITES_PER_WINDOW = 5;
+  public static final int DEFAULT_MAX_DIMENSION_WRITES_PER_WINDOW = 20;
   public static final long DEFAULT_BUCKET_WINDOW_MS = 10_000L;
   public static final long DEFAULT_DEDUP_WINDOW_MS = 60_000L;
   public static final long DEFAULT_LOG_SUMMARY_INTERVAL_MS = 10_000L;
+  public static final int MAX_SESSIONS = 16_384;
+  public static final long DEFAULT_SESSION_IDLE_TTL_MS = 15L * 60L * 1000L;
   private static final int MAX_DEDUP_ENTRIES_PER_SESSION = 512;
-  private static final int MAX_SESSIONS = 16_384;
 
   public enum SuppressionReason {
     NONE,
@@ -77,13 +78,23 @@ public final class TelemetryFloodGuard {
     final LinkedHashMap<String, DedupEntry> dedupMap = new LinkedHashMap<>(32, 0.75f, true);
     long totalSuppressed;
     long lastSummaryLogMs = Long.MIN_VALUE;
+    boolean promotedToSuppressed;
+  }
+
+  private static final class DimensionState {
+    final Map<Integer, BucketWindow> opcodeBuckets = new LinkedHashMap<>();
   }
 
   private final int maxWritesPerWindow;
+  private final int maxDimensionWritesPerWindow;
   private final long bucketWindowMs;
   private final long dedupWindowMs;
   private final long logSummaryIntervalMs;
-  private final ConcurrentHashMap<String, SessionState> sessions = new ConcurrentHashMap<>();
+  private final int maxSessions;
+  private final Object sessionLock = new Object();
+  private final BoundedLruTtlMap<String, SessionState> normalSessions;
+  private final BoundedLruTtlMap<String, SessionState> suppressedSessions;
+  private final BoundedLruTtlMap<String, DimensionState> dimensionBuckets;
 
   public TelemetryFloodGuard() {
     this(
@@ -98,20 +109,46 @@ public final class TelemetryFloodGuard {
       long bucketWindowMs,
       long dedupWindowMs,
       long logSummaryIntervalMs) {
+    this(
+        maxWritesPerWindow,
+        Math.max(maxWritesPerWindow, DEFAULT_MAX_DIMENSION_WRITES_PER_WINDOW),
+        bucketWindowMs,
+        dedupWindowMs,
+        logSummaryIntervalMs,
+        MAX_SESSIONS,
+        DEFAULT_SESSION_IDLE_TTL_MS);
+  }
+
+  public TelemetryFloodGuard(
+      int maxWritesPerWindow,
+      int maxDimensionWritesPerWindow,
+      long bucketWindowMs,
+      long dedupWindowMs,
+      long logSummaryIntervalMs,
+      int maxSessions,
+      long sessionIdleTtlMs) {
     if (maxWritesPerWindow <= 0
+        || maxDimensionWritesPerWindow <= 0
         || bucketWindowMs <= 0
         || dedupWindowMs <= 0
-        || logSummaryIntervalMs <= 0) {
+        || logSummaryIntervalMs <= 0
+        || maxSessions <= 0
+        || sessionIdleTtlMs <= 0) {
       throw new IllegalArgumentException("invalid flood guard parameters");
     }
     this.maxWritesPerWindow = maxWritesPerWindow;
+    this.maxDimensionWritesPerWindow = maxDimensionWritesPerWindow;
     this.bucketWindowMs = bucketWindowMs;
     this.dedupWindowMs = dedupWindowMs;
     this.logSummaryIntervalMs = logSummaryIntervalMs;
+    this.maxSessions = maxSessions;
+    this.normalSessions = new BoundedLruTtlMap<>(maxSessions, sessionIdleTtlMs);
+    this.suppressedSessions = new BoundedLruTtlMap<>(maxSessions, sessionIdleTtlMs);
+    this.dimensionBuckets = new BoundedLruTtlMap<>(maxSessions, sessionIdleTtlMs);
   }
 
   public static boolean isSpoofedHash(byte[] hashBytes) {
-    if (hashBytes == null || hashBytes.length == 0) {
+    if (hashBytes == null || (hashBytes.length != 16 && hashBytes.length != 32)) {
       return true;
     }
     for (byte b : hashBytes) {
@@ -155,6 +192,16 @@ public final class TelemetryFloodGuard {
 
   public GuardVerdict evaluate(
       String sessionId, int opcode, String targetPath, byte[] hashBytes, long nowMs) {
+    return evaluate(sessionId, null, opcode, targetPath, hashBytes, nowMs);
+  }
+
+  public GuardVerdict evaluate(
+      String sessionId,
+      String dimensionKey,
+      int opcode,
+      String targetPath,
+      byte[] hashBytes,
+      long nowMs) {
     if (sessionId == null || sessionId.isBlank()) {
       throw new IllegalArgumentException("sessionId");
     }
@@ -163,51 +210,47 @@ public final class TelemetryFloodGuard {
     String hashHex = toHashHex(hashBytes);
     String dedupKey = opcode + "|" + normalizedTarget + "|" + hashHex;
 
-    SessionState state = sessionStateFor(sessionId);
+    SessionState state = sessionStateFor(sessionId, nowMs);
+    boolean shouldPromote = false;
+    GuardVerdict verdict;
     synchronized (state) {
       pruneExpiredDedup(state, nowMs);
       DedupEntry existing = state.dedupMap.get(dedupKey);
       if (existing != null && nowMs - existing.firstSeenMs < dedupWindowMs) {
         existing.suppressedCount++;
         state.totalSuppressed++;
+        shouldPromote = markSuppressedLocked(state);
         maybeLogSummary(sessionId, opcode, state, nowMs);
-        return new GuardVerdict(
-            spoofed,
-            true,
-            false,
-            SuppressionReason.DEDUP_WINDOW,
-            state.totalSuppressed,
-            normalizedTarget,
-            hashHex,
-            Signal.OK);
-      }
-
-      if (!consumeBucketToken(state, opcode, nowMs)) {
+        verdict =
+            suppressedVerdict(
+                spoofed, SuppressionReason.DEDUP_WINDOW, state.totalSuppressed, normalizedTarget, hashHex);
+      } else if (!hasBucketToken(state.opcodeBuckets, opcode, nowMs, maxWritesPerWindow)
+          || !consumeDimensionToken(dimensionKey, opcode, nowMs)) {
         state.totalSuppressed++;
+        shouldPromote = markSuppressedLocked(state);
         maybeLogSummary(sessionId, opcode, state, nowMs);
-        return new GuardVerdict(
-            spoofed,
-            true,
-            false,
-            SuppressionReason.RATE_BUCKET,
-            state.totalSuppressed,
-            normalizedTarget,
-            hashHex,
-            Signal.OK);
+        verdict =
+            suppressedVerdict(
+                spoofed, SuppressionReason.RATE_BUCKET, state.totalSuppressed, normalizedTarget, hashHex);
+      } else {
+        consumeBucketToken(state.opcodeBuckets, opcode, nowMs);
+        recordDedupEntry(state, dedupKey, nowMs);
+        verdict =
+            new GuardVerdict(
+                spoofed,
+                false,
+                true,
+                SuppressionReason.NONE,
+                state.totalSuppressed,
+                normalizedTarget,
+                hashHex,
+                buildSignal(spoofed));
       }
-
-      recordDedupEntry(state, dedupKey, nowMs);
-      Signal signal = buildSignal(spoofed);
-      return new GuardVerdict(
-          spoofed,
-          false,
-          true,
-          SuppressionReason.NONE,
-          state.totalSuppressed,
-          normalizedTarget,
-          hashHex,
-          signal);
     }
+    if (shouldPromote) {
+      promoteToSuppressed(sessionId, nowMs);
+    }
+    return verdict;
   }
 
   public FairPlayEnforcementEngine.Decision recordIfPermitted(
@@ -235,7 +278,13 @@ public final class TelemetryFloodGuard {
   }
 
   public long suppressedCount(String sessionId) {
-    SessionState state = sessions.get(sessionId);
+    SessionState state;
+    synchronized (sessionLock) {
+      state = suppressedSessions.peek(sessionId);
+      if (state == null) {
+        state = normalSessions.peek(sessionId);
+      }
+    }
     if (state == null) {
       return 0L;
     }
@@ -244,32 +293,99 @@ public final class TelemetryFloodGuard {
     }
   }
 
-  private SessionState sessionStateFor(String sessionId) {
-    SessionState existing = sessions.get(sessionId);
-    if (existing != null) {
-      return existing;
+  public int trackedSessionCount() {
+    synchronized (sessionLock) {
+      return normalSessions.size() + suppressedSessions.size();
     }
-    if (sessions.size() >= MAX_SESSIONS) {
-      Iterator<String> it = sessions.keySet().iterator();
-      if (it.hasNext()) {
-        it.next();
-        it.remove();
-      }
-    }
-    return sessions.computeIfAbsent(sessionId, unused -> new SessionState());
   }
 
-  private boolean consumeBucketToken(SessionState state, int opcode, long nowMs) {
-    BucketWindow bucket = state.opcodeBuckets.get(opcode);
-    if (bucket == null || nowMs - bucket.windowStartMs >= bucketWindowMs) {
-      bucket = new BucketWindow(nowMs);
-      state.opcodeBuckets.put(opcode, bucket);
+  public int suppressedSessionCount() {
+    synchronized (sessionLock) {
+      return suppressedSessions.size();
     }
-    if (bucket.used >= maxWritesPerWindow) {
+  }
+
+  private SessionState sessionStateFor(String sessionId, long nowMs) {
+    synchronized (sessionLock) {
+      SessionState suppressed = suppressedSessions.getIfFresh(sessionId, nowMs);
+      if (suppressed != null) {
+        return suppressed;
+      }
+      SessionState normal = normalSessions.getIfFresh(sessionId, nowMs);
+      if (normal != null) {
+        return normal;
+      }
+      normalSessions.evictExpired(nowMs);
+      suppressedSessions.evictExpired(nowMs);
+      while (normalSessions.size() + suppressedSessions.size() >= maxSessions) {
+        if (!normalSessions.evictEldest()) {
+          suppressedSessions.evictEldest();
+        }
+      }
+      SessionState created = new SessionState();
+      normalSessions.put(sessionId, created, nowMs);
+      return created;
+    }
+  }
+
+  private void promoteToSuppressed(String sessionId, long nowMs) {
+    synchronized (sessionLock) {
+      SessionState moved = normalSessions.remove(sessionId);
+      if (moved != null) {
+        suppressedSessions.put(sessionId, moved, nowMs);
+      }
+    }
+  }
+
+  private static boolean markSuppressedLocked(SessionState state) {
+    if (state.promotedToSuppressed) {
       return false;
     }
-    bucket.used++;
+    state.promotedToSuppressed = true;
     return true;
+  }
+
+  private boolean consumeDimensionToken(String dimensionKey, int opcode, long nowMs) {
+    if (dimensionKey == null || dimensionKey.isBlank()) {
+      return true;
+    }
+    String normalized = dimensionKey.trim().toLowerCase(Locale.ROOT);
+    DimensionState dimState = dimensionBuckets.getOrCreate(normalized, nowMs, DimensionState::new);
+    synchronized (dimState) {
+      if (!hasBucketToken(dimState.opcodeBuckets, opcode, nowMs, maxDimensionWritesPerWindow)) {
+        return false;
+      }
+      consumeBucketToken(dimState.opcodeBuckets, opcode, nowMs);
+      return true;
+    }
+  }
+
+  private boolean hasBucketToken(
+      Map<Integer, BucketWindow> buckets, int opcode, long nowMs, int limit) {
+    BucketWindow bucket = buckets.get(opcode);
+    if (bucket == null || nowMs - bucket.windowStartMs >= bucketWindowMs) {
+      return true;
+    }
+    return bucket.used < limit;
+  }
+
+  private void consumeBucketToken(Map<Integer, BucketWindow> buckets, int opcode, long nowMs) {
+    BucketWindow bucket = buckets.get(opcode);
+    if (bucket == null || nowMs - bucket.windowStartMs >= bucketWindowMs) {
+      bucket = new BucketWindow(nowMs);
+      buckets.put(opcode, bucket);
+    }
+    bucket.used++;
+  }
+
+  private static GuardVerdict suppressedVerdict(
+      boolean spoofed,
+      SuppressionReason reason,
+      long totalSuppressed,
+      String normalizedTarget,
+      String hashHex) {
+    return new GuardVerdict(
+        spoofed, true, false, reason, totalSuppressed, normalizedTarget, hashHex, Signal.OK);
   }
 
   private void recordDedupEntry(SessionState state, String dedupKey, long nowMs) {
