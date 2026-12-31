@@ -73,9 +73,21 @@ public final class SkillCast {
   }
 
   public record Contact(
-      double rate, String element, String physical, String skillId, long castId, int segment) {
+      double rate,
+      String element,
+      String physical,
+      String skillId,
+      long castId,
+      int segment,
+      long castStartNanos,
+      org.jfzr.physics.Vec castOrigin) {
     public Contact(double rate, String element, String physical) {
-      this(rate, element, physical, "", 0, 0);
+      this(rate, element, physical, "", 0, 0, 0L, null);
+    }
+
+    public Contact(
+        double rate, String element, String physical, String skillId, long castId, int segment) {
+      this(rate, element, physical, skillId, castId, segment, 0L, null);
     }
   }
 
@@ -860,6 +872,7 @@ public final class SkillCast {
             && projectile.size() == definition.hits
             && projectile.stream().allMatch(RegisteredProjectileCatalog::isValidRate);
     double fallbackScale = mapped ? 1d : fallbackRateScale(definition, projectile, untrustedFallback);
+    org.jfzr.physics.Vec castOrigin = snapshotCastOrigin(clientSession);
     // Skill rates are per segment in SDB; 75% and 125% projectiles retain their native relative
     // power.
     for (int i = 0; i < definition.hits; i++) {
@@ -871,7 +884,9 @@ public final class SkillCast {
               named(definition.physical),
               definition.id,
               acceptedCast,
-              i));
+              i,
+              now,
+              castOrigin));
     }
 
     lastMp = mp - cost;
@@ -899,6 +914,22 @@ public final class SkillCast {
     org.jfzr.practice.zenith.PracticeContacts.opened(
         clientSession, contacts, lv, now, until, cd, mp, cost, lastMp, mapped);
     return true;
+  }
+
+  private static org.jfzr.physics.Vec snapshotCastOrigin(Session clientSession) {
+    if (clientSession == null) {
+      return null;
+    }
+    float[] pos = clientSession.scenePosition();
+    if (pos == null
+        || pos.length < 3
+        || !Float.isFinite(pos[0])
+        || !Float.isFinite(pos[1])
+        || !Float.isFinite(pos[2])
+        || (pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f)) {
+      return null;
+    }
+    return new org.jfzr.physics.Vec(pos[0], pos[1], pos[2]);
   }
 
   private static long globalLockNanos(Learned learned) {
