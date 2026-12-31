@@ -97,37 +97,26 @@ public final class FriendLedger {
 
   public static boolean isAccountBlockedBy(
       Connection connection, long blockerAccountId, long blockedAccountId) throws SQLException {
-    return isBlocked(connection, blockerAccountId, 0, blockedAccountId, 0);
+    String sql = """
+        SELECT 1 FROM game_character blocker
+        JOIN p12_friend_relation rel ON rel.character_id=blocker.id AND rel.relation_type='BLOCKED'
+        JOIN game_character blocked ON blocked.account_id=? AND rel.target_name=blocked.name
+        WHERE blocker.account_id=?
+        LIMIT 1
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, blockedAccountId);
+      statement.setLong(2, blockerAccountId);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   public static boolean isBlockedBetweenAccounts(
       Connection connection, long accountA, long accountB) throws SQLException {
     return isAccountBlockedBy(connection, accountA, accountB)
         || isAccountBlockedBy(connection, accountB, accountA);
-  }
-
-  private static boolean isBlocked(
-      Connection connection,
-      long blockerAccountId,
-      int blockerCharacterId,
-      long blockedAccountId,
-      int blockedCharacterId)
-      throws SQLException {
-    String sql = """
-        SELECT 1 FROM game_character blocker
-        JOIN p12_friend_relation rel ON rel.character_id=blocker.id AND rel.relation_type='BLOCKED'
-        JOIN game_character blocked ON blocked.account_id=? AND blocked.delete_at IS NULL
-          AND (?=0 OR blocked.id=?)
-        WHERE blocker.account_id=? AND blocker.delete_at IS NULL AND (?=0 OR blocker.id=?)
-          AND rel.target_name=blocked.name
-        LIMIT 1
-        """;
-    try (PreparedStatement statement = prepare(
-            connection, sql, blockedAccountId, blockedCharacterId, blockedCharacterId,
-            blockerAccountId, blockerCharacterId, blockerCharacterId);
-        ResultSet rows = statement.executeQuery()) {
-      return rows.next();
-    }
   }
 
   long save(String name, String kind) throws SQLException {
@@ -232,7 +221,8 @@ public final class FriendLedger {
     ensureBestFriendSchema();
     removeAccountRelations(actor.accountId(), target.login());
     removeAccountRelations(target.accountId(), actor.login());
-    removeCharacterRelationIfPresent(target.characterId(), actor.name(), FRIEND);
+    removeAccountFriends(actor.accountId(), target.accountId());
+    removeAccountFriends(target.accountId(), actor.accountId());
   }
 
   void requireIncomingInvite(String kind, long senderAccountId, int senderCharacterId)
@@ -326,11 +316,20 @@ public final class FriendLedger {
         DELETE FROM p12_best_friend_relation
         WHERE target_login=?
           AND character_id IN (
-            SELECT ch.id FROM game_character ch
-            WHERE ch.account_id=? AND ch.delete_at IS NULL
+            SELECT ch.id FROM game_character ch WHERE ch.account_id=?
           )
         """;
     return executeUpdate(sql, targetLogin, accountId);
+  }
+
+  private void removeAccountFriends(long ownerAccountId, long targetAccountId) throws SQLException {
+    String sql = """
+        DELETE FROM p12_friend_relation
+        WHERE relation_type='FRIEND'
+          AND character_id IN (SELECT id FROM game_character WHERE account_id=?)
+          AND target_name IN (SELECT name FROM game_character WHERE account_id=?)
+        """;
+    executeUpdate(sql, ownerAccountId, targetAccountId);
   }
 
   void breakMentorBindings(long targetAccountId) throws SQLException {

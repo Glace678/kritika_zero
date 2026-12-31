@@ -814,6 +814,94 @@ public final class ZenithSocialRegression {
     }
   }
 
+  private void accountBlocklistAltAndSoftDeleteGuards() throws Exception {
+    Session aliceAlt = actor(104, FIRST, "Alice");
+    Session bobAlt = actor(105, SECOND, "Bob");
+
+    // 1. Establish mutual FRIEND between alts (104/Breeze <-> 105/Frost) and cross-char (101/Wind <-> 105/Frost)
+    expect(aliceAlt, 0x0E4C, pair("Frost", "Breeze"), true);
+    expect(bobAlt, 0xED55, friendResp(1, "Breeze", "Frost"), true);
+    expect(alice, 0x0E4C, pair("Frost", "Wind"), true);
+    expect(bobAlt, 0xED55, friendResp(1, "Wind", "Frost"), true);
+    expect(aliceAlt, P12FriendMentorService.OP_SEND_PRESENT, pair("Frost", "Breeze"), true);
+
+    // Alice(101/Wind) blocks Bob(102/Snow) -> clears ALL FRIEND rows across both accounts, keeps BLOCKED
+    expect(alice, 0xF391, wide("Snow"), true);
+    check("0".equals(scalar("SELECT count(*) FROM p12_friend_relation "
+        + "WHERE character_id IN (101,104) AND target_name IN ('Snow','Frost') AND relation_type='FRIEND'")),
+        "alice account FRIEND rows not cleared on block");
+    check("0".equals(scalar("SELECT count(*) FROM p12_friend_relation "
+        + "WHERE character_id IN (102,105) AND target_name IN ('Wind','Breeze') AND relation_type='FRIEND'")),
+        "bob account FRIEND rows not cleared on block");
+    check("BLOCKED".equals(dao.loadFriendRelations(101).get("Snow")), "alice BLOCKED row preserved");
+
+    // 2. Blocked account alt (bobAlt) cannot add friend, accept residual invite, or send/receive gifts
+    expect(bobAlt, 0x0E4C, pair("Wind", "Frost"), false);
+    expect(bobAlt, 0x0E4C, pair("Breeze", "Frost"), false);
+    expect(bobAlt, P12FriendMentorService.OP_SEND_PRESENT, pair("Breeze", "Frost"), false);
+    expect(bobAlt, P12FriendMentorService.OP_RECEIVE_PRESENT, pair("Breeze", "Frost"), false);
+
+    // Even if residual FRIEND rows exist, accept and gift operations must be rejected at account level
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+          + "VALUES(104,'Frost','FRIEND','',1)");
+    }
+    try {
+      expect(bobAlt, 0xED55, friendResp(1, "Breeze", "Frost"), false);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+            + "VALUES(105,'Breeze','FRIEND','',1)");
+      }
+      expect(bobAlt, P12FriendMentorService.OP_SEND_PRESENT, pair("Breeze", "Frost"), false);
+      expect(bobAlt, P12FriendMentorService.OP_RECEIVE_PRESENT, pair("Breeze", "Frost"), false);
+      expect(aliceAlt, P12FriendMentorService.OP_SEND_PRESENT, pair("Frost", "Breeze"), false);
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("DELETE FROM p12_friend_relation WHERE character_id IN (104,105) "
+            + "AND target_name IN ('Frost','Breeze') AND relation_type='FRIEND'");
+      }
+    }
+
+    // 3. Blocker account (alice & aliceAlt) cannot send friend or best-friend requests to blocked account
+    expect(alice, 0x0E4C, pair("Frost", "Wind"), false);
+    expect(aliceAlt, 0x0E4C, pair("Frost", "Breeze"), false);
+    expect(alice, 0xD2A3, target("Bob", SECOND), false);
+    expect(aliceAlt, 0xD2A3, target("Bob", SECOND), false);
+
+    // 4. Bidirectional soft-delete of blocked(102) and blocker(101) keeps friend & best-friend blocked
+    for (int deletedId : new int[] {102, 101}) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=" + deletedId);
+        st.executeUpdate("INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+            + "VALUES(104,'Frost','FRIEND','',1)");
+        st.executeUpdate("INSERT INTO p12_best_friend_relation(character_id,target_login,memo,updated_at) "
+            + "VALUES(104,'Bob','',1)");
+      }
+      try {
+        expect(bobAlt, 0x0E4C, pair("Breeze", "Frost"), false);
+        expect(bobAlt, 0xED55, friendResp(1, "Breeze", "Frost"), false);
+        expect(bobAlt, 0xD2A3, target("Alice", FIRST), false);
+        expect(bobAlt, 0xA682, bestResp(1, FIRST, "Alice"), false);
+        expect(aliceAlt, 0x0E4C, pair("Frost", "Breeze"), false);
+        expect(aliceAlt, 0xD2A3, target("Bob", SECOND), false);
+      } finally {
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.executeUpdate("UPDATE game_character SET delete_at=NULL WHERE id=" + deletedId);
+          st.executeUpdate("DELETE FROM p12_friend_relation WHERE character_id=104 "
+              + "AND target_name='Frost' AND relation_type='FRIEND'");
+          st.executeUpdate("DELETE FROM p12_best_friend_relation WHERE character_id=104 AND target_login='Bob'");
+        }
+      }
+    }
+
+    // 5. Positive control: unblocking restores friend and best-friend requests cleanly
+    expect(alice, 0x2A79, wide("Snow"), true);
+    expect(aliceAlt, 0x0E4C, pair("Frost", "Breeze"), true);
+    expect(aliceAlt, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Frost", "Breeze"), true);
+    expect(aliceAlt, 0xD2A3, target("Bob", SECOND), true);
+    expect(aliceAlt, 0x65EF, EMPTY, true);
+  }
+
   private List<Packet> embeddedTutorial(Session online, byte[] body) {
     List<Packet> frames = new ArrayList<>();
     check(P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
@@ -1344,6 +1432,7 @@ public final class ZenithSocialRegression {
 
     blockedSocialAndBestCleanup();
     mentorAccountBlocklistFlow();
+    accountBlocklistAltAndSoftDeleteGuards();
     accountMutualBlockAndActiveMentorBreak();
     tutorial();
     events();
