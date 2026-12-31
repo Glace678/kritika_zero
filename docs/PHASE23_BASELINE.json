@@ -1462,5 +1462,355 @@
       "cp018-startup-attribution/frozen-cp014-windows.json": "44309fcfb1b338d501b3045ca249d6c873cadc66ddee7a438482096ad855808f",
       "cp018-startup-attribution/schema-provenance.json": "1e82d392e82ac126f5d353ab36935d12d0f7d1387f8f61fb44fa9a5aa7bd2284"
     }
+  },
+  "cp019_owned_components": {
+    "equipment": {
+      "physical_lines_old_and_new": [
+        1005,
+        416,
+        388,
+        240
+      ],
+      "net_physical_lines_for_three_types": 39,
+      "not_a_net_SLOC_saving": true,
+      "business_repair": "Reopening a pending option with comma, quote, backslash, colon or control characters preserves the ordered keys and finite values instead of losing/rejecting valid affixes. Unrelated owners remain independent and malformed persisted JSON is rejected. Authoritative SQLite built-in parser; no external dependency.",
+      "old_new_ordinary": [
+        {
+          "rc": 1,
+          "result": "Exception in thread \"main\" java.lang.IllegalArgumentException: Corrupt pending option key"
+        },
+        {
+          "rc": 0,
+          "result": "ALL CATALYST SDB RULES & OPTION POOLS REGRESSION CHECKS PASSED!"
+        }
+      ],
+      "canonical_jdk21": {
+        "production_sources": 1873,
+        "classes": 5655,
+        "jar": "5ac684cf87370cd1447654ba49a3dfb43d8ce27210043bcac57194e4cb46bead",
+        "integrated_catalyst_exit": 0
+      },
+      "three_paired_real_sqlite_runs": {
+        "lookups": 96,
+        "stats_per_lookup": 24,
+        "counters_per_stock_feature_pair": {
+          "ItemInfo_PRAGMA": [
+            384,
+            96
+          ],
+          "all_schema_queries": [
+            480,
+            192
+          ],
+          "factor_prepare": [
+            2304,
+            96
+          ],
+          "factor_execution": [
+            2304,
+            2304
+          ]
+        },
+        "equal_result_sha256": "22e821f2554f634ac62b8f9f761d4250653ecefa606dfe9f201da6d1bfa0a8c2",
+        "median_ms": {
+          "stock": 181.995,
+          "feature": 133.775
+        },
+        "not_M14_or_end_to_end": true
+      }
+    },
+    "impact_and_salvage": {
+      "ownership": "ZenithImpact.lua is the separate Phase14 authored overlay preview, not part of the restored 1944 original Lua files. Normal raw-attack<=0 rejection in the existing authoritative server settlement is untouched.",
+      "native_runtime": "MinGW-built actual Lua 5.1.5 in the isolated validation folder; no system install. Full RequiredValueTable hash is attested.",
+      "three_independent_inputs": {
+        "total_projections": 30072,
+        "real_room_settlements": 30048,
+        "preview_recorded_server_rejections": 24,
+        "levels": 70,
+        "crit_input_masks": 64,
+        "maximum_absolute_intermediate_drift": 4.440892098500626e-16,
+        "integer_damage_and_crit_exact": true
+      },
+      "broad_impact": {
+        "cases": 2500,
+        "before": [
+          1800,
+          550,
+          150
+        ],
+        "after": [
+          2500,
+          0,
+          0
+        ],
+        "columns": [
+          "matched",
+          "drift",
+          "crash"
+        ]
+      },
+      "native_growth_and_impact_checked": [
+        160,
+        466
+      ],
+      "fractional_disassemble": {
+        "case_count": 240,
+        "real_Lua51_JDK_equal": true,
+        "reference_mismatches_before_after": [
+          29,
+          0
+        ],
+        "price_file_sha256_equals_full_resource": "fe3cd7a6988a113712a52d263cbc1c94d23d965fbf95bc612b8248285c4f5f33",
+        "fee_script": "owned mirror, not the original commercial fee file"
+      },
+      "formal_vectors": {
+        "cases": 16151,
+        "in_lock_mismatches_before_after": [
+          463,
+          454
+        ],
+        "by_formula": {
+          "GetPrice.lua": {
+            "vectors": 9394,
+            "passed": 9394,
+            "mismatches": 0,
+            "errors": 0
+          },
+          "Enhance.lua": {
+            "vectors": 4149,
+            "passed": 3695,
+            "mismatches": 454,
+            "errors": 0
+          },
+          "GetDisassembleFee.lua": {
+            "vectors": 1982,
+            "passed": 1982,
+            "mismatches": 0,
+            "errors": 0
+          },
+          "ZenithGrowth.lua": {
+            "vectors": 160,
+            "passed": 160,
+            "mismatches": 0,
+            "errors": 0
+          },
+          "ZenithImpact.lua": {
+            "vectors": 466,
+            "passed": 466,
+            "mismatches": 0,
+            "errors": 0
+          }
+        },
+        "all_passed": false,
+        "reason": "454 Enhance disagreements preserved; no modification to original gameplay or authoritative PRD rates."
+      },
+      "existing_functional_regressions": 7
+    },
+    "compatible_ready_not_frozen_main": {
+      "A": "c76e293b7 + Stage compatibility prerequisite only; raw frozen main fails original Stage inputs",
+      "B": "f5dbc20bb26d6c4ef7a72d7184e7dbd31ccac990",
+      "resource": "4653 XML, 1944 Lua, 137 installed SDB, identical original database and config, then per-version naturally migrated databases.",
+      "migrated_restart": {
+        "cmd_to_ports_seconds": {
+          "baseline": 3.864277,
+          "candidate": 3.676437
+        },
+        "jvm_to_ports_seconds": {
+          "baseline": 3.430787,
+          "candidate": 3.212117
+        },
+        "measurement": "Three alternating normal Windows start-server.cmd/stop-server.cmd runs per version after each side previously ran 330s and stopped. All endpoints same new JVM, every stop exited 0, zero remaining listeners. All samples retained; no session payload. Not <1.8s. Do not substitute for CP014 common-seed measurements.",
+        "stable_corpus": {
+          "ItemInfo": 98796,
+          "SellItem": 5588,
+          "Quest": 3247,
+          "Npc": 4976,
+          "game_character": 6,
+          "account": 0,
+          "character_inventory": 0
+        },
+        "new_candidate_indexes": 6
+      },
+      "idle_rss_mib": {
+        "per_session": {
+          "baseline": [
+            195.59765625,
+            170.71484375,
+            172.9453125
+          ],
+          "candidate": [
+            66.5859375,
+            162.8828125,
+            162.73046875
+          ]
+        },
+        "medians": {
+          "baseline": 172.9453125,
+          "candidate": 162.73046875
+        },
+        "window_s": [
+          300,
+          330
+        ],
+        "connections": 0,
+        "M12_full": false,
+        "missing": "10-session steady-state + long-duration leak check."
+      }
+    },
+    "captions": {
+      "frozen_native_frames": 288,
+      "labels_per_room": 64,
+      "round_pairs": 8,
+      "summary": {
+        "primary": {
+          "stock": {
+            "spikes": [
+              3,
+              3,
+              2
+            ],
+            "median_p95_us": 5.6,
+            "median_p50_us": 3.5
+          },
+          "candidate": {
+            "spikes": [
+              1,
+              1,
+              0
+            ],
+            "median_p95_us": 5.1,
+            "median_p50_us": 3.45
+          }
+        },
+        "confirmation": {
+          "stock": {
+            "spikes": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "median_p95_us": 5.5,
+            "median_p50_us": 3.5
+          },
+          "candidate": {
+            "spikes": [
+              1,
+              2,
+              4,
+              1,
+              2
+            ],
+            "median_p95_us": 5.5,
+            "median_p50_us": 3.5
+          }
+        }
+      },
+      "diff_non_timing_fields": 0,
+      "all_overlap_and_outside_zero": true,
+      "selection": "Rejected, not deployed. Better primary, equal confirmation central timings but worse confirmation spikes. A single candidate 0/288 is not reproducible M19."
+    },
+    "real_edge": {
+      "ordinary_owner": "Local owned dojo+Java20Hz, fresh ordinary HUD+console interactions. No original game or real accounts.",
+      "browser": "Installed Edge 159.0.4402.78; headless software renderer; physical input/display not tested.",
+      "inputs": {
+        "npc_db": "6d75bb91c7877b32944af29c3d1a1606d33e2a6b50047ad79977ba9f4fa905a3",
+        "jar": "c81560955d6c3fe36f7ff0a6d432d7a6674fbdc4ecdf4a5f6502b8ad85784b74",
+        "witness_source": "27a679fafec94dc90c91380d5b09be6286e3cb6ff5b64adac802725f5b1c861d",
+        "Edge": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe"
+      },
+      "harness_revs": {
+        "baseline": "170e164b8e590ed1affe6875a4d270fb99d1547d",
+        "feature": "3347fa72884bd17189289345a75792502df73fe8"
+      },
+      "formal_run_seconds": 20,
+      "threshold_ms": 0.08,
+      "completed_paired_gate": true,
+      "all_6_at_or_below_threshold": false,
+      "results": [
+        {
+          "round": 1,
+          "version": "baseline",
+          "samples": 92,
+          "p95_ms": 0.14000000059604645,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "347ef4eaf4dcd9fd432732832cd1e2c98d3a7ee5a2d18b594e3319c4ad6bf65a"
+        },
+        {
+          "round": 1,
+          "version": "feature",
+          "samples": 91,
+          "p95_ms": 0.125,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "5e075b16aca818dbc815d7b75be124e0de28907087c41328f744af4897f8cb2e"
+        },
+        {
+          "round": 2,
+          "version": "feature",
+          "samples": 91,
+          "p95_ms": 0.10999999940395355,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "a42834117cc28a8327a47bb3e5a62c97d397a71209c803c2c8b9bff8516ba08b"
+        },
+        {
+          "round": 2,
+          "version": "baseline",
+          "samples": 92,
+          "p95_ms": 0.14000000059604645,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "83ceaa7d0ce2f2ead251b0cb2a59e1b832ffee4f6c7953bd5ee943f7a72c8399"
+        },
+        {
+          "round": 3,
+          "version": "baseline",
+          "samples": 92,
+          "p95_ms": 0.15000000223517418,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "d66766406f275ce6f2a3239d52adf68a6fc4c79d42c07db9da56bc287c5f4836"
+        },
+        {
+          "round": 3,
+          "version": "feature",
+          "samples": 92,
+          "p95_ms": 0.10999999940395355,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "2f477f29733aa39abf157b95d09bb843ae588e5b9ea961b19c82313cb11c905e"
+        }
+      ],
+      "scope": "Per-version exactly three real Edge runs when complete. Baseline/feature are client versions with same CP018 Java owner, not full systems. No instrumented/probed measurements."
+    },
+    "evidence": {
+      "cp019-equipment-options/evidence.json": "3bdf4151fd7466021ae48c71de9d306226b7263c62f4fe6e7abd6b095f88e496",
+      "cp019-equipment-options/normal-full-jdk.log": "b21a636bb8dae6b0a08eae37b2e963b3db8b28c9350e2d65c2b7570709d510a5",
+      "cp019-equipment-options/integrated-test-java.log": "7339f9237fad6a51f3dbff6ea0fb16bb1ca97444007d3b6d0c734aecf07a7a0a",
+      "cp019-independent-impact/lua51/toolchain.json": "dc2d023d307de43329f4c612bc185712788b279f9f0186e8e05b90503e50835c",
+      "cp019-independent-impact/rerun/run.json": "979040b8d4bcd8e0bb500b5cd3267ba988c8bb4f18a9070af960898256786ea8",
+      "cp019-independent-impact/rerun/java-lua51-python/result.json": "420ddbe37d300380c1e542a9643fedc70613577de79adf285c5bea014457023a",
+      "cp019-independent-impact/salvage/before.json": "750a3e43ba614ec172aaeb67d32c37fe113cdc77cea1d628971e8d4c22746588",
+      "cp019-independent-impact/salvage/after.json": "6e98e869f2ac4f17ed53e8f3127fe792522181068746cfd6e0b934f3ec57bbcd",
+      "cp019-independent-impact/salvage/full-vectors.json": "03e7b52672e94e74630697360d0d1daad0b8793fede9ca672470f149c2d6784e",
+      "cp019-independent-impact/salvage/unit7.log": "98bed9215a297fc92281b916baa7783075b70f2c52bdb7dfff4bc56e51bc2c6d",
+      "cp018-idle-steady/run.json": "a79a9798b5026a063b1fcbcb8442ecda7ac893bd99389f98d0692cc4735124f7",
+      "cp018-already-migrated-restart/initial-preflight.json": "40158fd8eed7fa550514ac133bcbb99103de81641b0c5c2e702a6fced43c0c60",
+      "cp018-already-migrated-restart/run.json": "42e25f0e3b672365a27531853c8f3c6dc29babdfecba50ec110bb4e978fc7325",
+      "cp018-caption-identity/build.json": "f10255ecef6d516460bb5dcf05b7c1d5c46e7812ecc9f0010ef3b6e5ccd9053b",
+      "cp018-caption-identity/pairs.json": "d3e9ab2fc7019f31e951507150aaa0571da0bc81c4565f09fce12cea49347855",
+      "cp019-edge-hud/edge-run.json": "246f0669448206e1537c8bcd7955f7ed882edc57588afffc2b2785585db790cb",
+      "cp019-edge-hud-retry1/edge-run.json": "83184e4b2c3305da40c41e6a2b9e102f60c602c01a2474a69a18907cfa0dc3fb",
+      "cp019-edge-hud-retry2/edge-run.json": "6f5a23902974d16670d9e164546bd1c38597319e9141f664620604766a5d4d95",
+      "cp019-edge-hud-retry2/1-baseline/browser.json": "eea0c84c09afb586d4fefd544b7616ceae4a74f5cccd297055175118c0af2325",
+      "cp019-edge-hud-retry2/1-baseline/telemetry-hud.png": "347ef4eaf4dcd9fd432732832cd1e2c98d3a7ee5a2d18b594e3319c4ad6bf65a",
+      "cp019-edge-hud-retry2/1-feature/browser.json": "85d172198512389046531106dbc7b6751fd8f75045ade981f432457596b0154c",
+      "cp019-edge-hud-retry2/1-feature/telemetry-hud.png": "5e075b16aca818dbc815d7b75be124e0de28907087c41328f744af4897f8cb2e",
+      "cp019-edge-hud-retry2/2-feature/browser.json": "e3c5eae3025874ed3657145470affd1751e0f13937b0a59f2077be789b6ef313",
+      "cp019-edge-hud-retry2/2-feature/telemetry-hud.png": "a42834117cc28a8327a47bb3e5a62c97d397a71209c803c2c8b9bff8516ba08b",
+      "cp019-edge-hud-retry2/2-baseline/browser.json": "0e30c43ddd58af267105f73ba6d17e703483a82a225aa567210481a4c6d4a2b3",
+      "cp019-edge-hud-retry2/2-baseline/telemetry-hud.png": "83ceaa7d0ce2f2ead251b0cb2a59e1b832ffee4f6c7953bd5ee943f7a72c8399",
+      "cp019-edge-hud-retry2/3-baseline/browser.json": "97471f0c93d73e26f10ae5aebb80ff11d4719fc5093a4a134dbcee895eb6d8d9",
+      "cp019-edge-hud-retry2/3-baseline/telemetry-hud.png": "d66766406f275ce6f2a3239d52adf68a6fc4c79d42c07db9da56bc287c5f4836",
+      "cp019-edge-hud-retry2/3-feature/browser.json": "c4af0cf2744726d1e27f23c41c151a195971a9a174f9211f504dabdf9163b0ee",
+      "cp019-edge-hud-retry2/3-feature/telemetry-hud.png": "2f477f29733aa39abf157b95d09bb843ae588e5b9ea961b19c82313cb11c905e"
+    }
   }
 }

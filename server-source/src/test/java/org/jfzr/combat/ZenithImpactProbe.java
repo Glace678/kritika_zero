@@ -54,11 +54,11 @@ public final class ZenithImpactProbe {
     return new Actor((int) fields[1], true, "PLAYER", map);
   }
 
-  private static Actor target(double[] fields) {
+  private static Actor target(double[] fields, double minusRate) {
     var stats = Map.of(
         "Armor", fields[11], "EvadeCriticalRating", fields[14],
         "Resist_Fire", fields[19], "Resist_Ice", fields[24],
-        "Airborne", (double) ((int) fields[20] & 4));
+        "Airborne", (double) ((int) fields[20] & 4), "DamageMinusRate", minusRate);
     return new Actor((int) fields[2], false, "BOSS", stats);
   }
 
@@ -76,27 +76,49 @@ public final class ZenithImpactProbe {
 
   private void evaluate(String line, BufferedWriter output) throws Exception {
     String[] tokens = line.split("\t", -1);
-    require(tokens.length == 36, "input field count");
+    require(tokens.length == 36 || tokens.length == 37, "input field count");
     double[] fields = new double[25];
     for (int index = 0; index < fields.length; index++) {
       fields[index] = Double.parseDouble(tokens[index]);
       require(Double.isFinite(fields[index]), "finite sample");
     }
     var source = attacker(fields);
-    var target = target(fields);
+    double minusRate = tokens.length == 37 ? Double.parseDouble(tokens[36]) : 0;
+    require(Double.isFinite(minusRate), "finite target reduction");
+    var target = target(fields, minusRate);
     var flags = flags(fields);
     var details = ZenithImpact.evaluate(tables, source, target, flags, fields[21]);
-    var low = engine.roll(source, target, flags, 0, fields[21]);
-    var high = engine.roll(source, target, flags, 1, fields[21]);
-    require(low.equals(high) && low.amount() == details.amount(), "actual settlement mismatch");
-    require(low.backAttack() == flags.backAttack() && low.critical() == details.critical(), "flags");
+    String admission = verifySettlement(source, target, flags, fields[21], details);
     output.write(tokens[0]);
     for (double value : new double[]{details.power(), details.skill(), details.defense(), details.criticalScale(),
         details.element(), details.tactical(), details.chance(), details.criticalLimit()}) {
       require(Double.isFinite(value), "non-finite calculation");
       output.write("\t" + value);
     }
-    output.write("\t" + Boolean.compare(low.critical(), false) + "\t" + low.amount() + "\n");
+    output.write("\t" + Boolean.compare(details.critical(), false) + "\t" + details.amount());
+    if (tokens.length == 37) {
+      output.write("\t" + admission);
+    }
+    output.write("\n");
+  }
+
+  private String verifySettlement(
+      Actor source, Actor target, Attack flags, double draw, ZenithImpact.Result details) {
+    if (source.get("AttackPower", 0) <= 0) {
+      // The panel can project a positive physical/magical pair. Actual combat still rejects a missing base.
+      try {
+        engine.roll(source, target, flags, 0, draw);
+      } catch (IllegalArgumentException expected) {
+        require("Missing authoritative attack power".equals(expected.getMessage()), "unexpected rejection");
+        return "projection_only";
+      }
+      throw new AssertionError("missing attack power reached actual settlement");
+    }
+    var low = engine.roll(source, target, flags, 0, draw);
+    var high = engine.roll(source, target, flags, 1, draw);
+    require(low.equals(high) && low.amount() == details.amount(), "actual settlement mismatch");
+    require(low.backAttack() == flags.backAttack() && low.critical() == details.critical(), "flags");
+    return "settled";
   }
 
   private void reject(Actor source, Actor target, Attack action, double draw) {

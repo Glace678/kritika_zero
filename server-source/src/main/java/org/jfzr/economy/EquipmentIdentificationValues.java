@@ -14,22 +14,8 @@ final class EquipmentIdentificationValues {
   static final String SOURCE = "p3:SDB-identify";
   private static final String MONSTER_LOOT_SOURCE = "monster-loot";
   private static final String RANDOM_EQUIPMENT_SRC = "Item/Equipment_Random.xml";
-  private static final Set<String> WEAPON_PARTS = Set.of("MAIN_WEAPON", "SUB_WEAPON");
-  private static final Set<String> ARMOR_PARTS =
-      Set.of("HEAD", "UPPER", "LOWER", "HAND", "FOOT", "BACK", "WAIST", "SHOULDER");
-  private static final Set<String> ACCESSORY_PARTS =
-      Set.of("NECKLACE", "EARRING", "RING", "BRACELET", "BELT");
-  private static final Set<String> AVATAR_EXTRA_PARTS =
-      Set.of("WING", "BADGE", "WAPPEN", "EYE", "FACE", "HAIR");
-  static final String CATALYST_EFFECTS =
-      "('REIDENTIFY_ALL_GOOD','REIDENTIFY_GOOD','REIDENTIFY_ALL','REIDENTIFY','REIDENTIFY_ALL_IN_ONE')";
-  static final String PROTECTOR_EFFECTS =
-      "('REIDENTIFY_PROTECT','REIDENTIFY_PROTECTOR','PROTECT_REIDENTIFY','REIDENTIFY_KEEP_OPTION','REIDENTIFY_SELECT_OPTION')";
-  static final String LOCK_EFFECTS =
-      "('REIDENTIFY_LOCK','REIDENTIFY_OPTION_LOCK','LOCK_IDENTIFY_OPTION','REIDENTIFY_SELECT_LOCK')";
-  static final String EVALUATION_EFFECTS =
-      "('REIDENTIFY_EVALUATION','REIDENTIFY_EVALUATE','REIDENTIFY_GRADE_UP','EVALUATE_REIDENTIFY','REIDENTIFY_QUALITY')";
-
+  private static final String LEVEL_FACTOR_SQL =
+      "SELECT factor FROM equipment_level_status WHERE level=? AND status_key=?";
   record Base(
       String flag,
       String known,
@@ -37,26 +23,19 @@ final class EquipmentIdentificationValues {
       String specificTableId,
       String equipCategory) {}
 
-  record CatalystSpec(
-      String useEffect,
-      String paramKeys,
-      String paramValues,
-      String targetLimitGrade,
-      String targetLimitItemLevel,
-      String limitLevel) {}
-
   private EquipmentIdentificationValues() {}
 
   static Base read(Connection connection, long owner, long instance) throws SQLException {
-    String categoryCol = TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipCategory")
+    var itemColumns = readItemColumns(connection);
+    String categoryCol = itemColumns.contains("EquipInfo_EquipCategory")
         ? ",i.EquipInfo_EquipCategory" : ",''";
-    String srcFileCol = TradeModels.columnExists(connection, "ItemInfo", "src_file")
+    String srcFileCol = itemColumns.contains("src_file")
         ? ",i.src_file" : ",''";
-    String itemLevelCol = TradeModels.columnExists(connection, "ItemInfo", "ItemLevel")
+    String itemLevelCol = itemColumns.contains("ItemLevel")
         ? ",CAST(i.ItemLevel AS INTEGER)" : ",0";
     String invGradeCol = TradeModels.columnExists(connection, "character_inventory", "grade")
         ? ",v.grade" : ",''";
-    String itemGradeCol = TradeModels.columnExists(connection, "ItemInfo", "Grade")
+    String itemGradeCol = itemColumns.contains("Grade")
         ? ",i.Grade" : ",''";
     String sql =
         "SELECT i.EquipInfo_Identified,v.option_choice,i.EquipInfo_Status_key,"
@@ -101,232 +80,8 @@ final class EquipmentIdentificationValues {
     return first.isEmpty() ? trimOrEmpty(fallback) : first;
   }
 
-  private static String trimOrEmpty(String text) {
+  static String trimOrEmpty(String text) {
     return text == null ? "" : text.trim();
-  }
-
-  record CatalystSelection(
-      org.jfzr.feature.FeatureDb.InvRow before, boolean goodPool) {}
-
-  record ReidentifyBundle(
-      LinkedHashMap<String, Double> locked, boolean goodPool) {}
-
-  static CatalystSelection findCatalyst(
-      Connection connection,
-      long owner,
-      RepairAndOptionService.Gear gear,
-      Base details,
-      Long catalyst,
-      Integer catalystSlot,
-      String catalystItemId)
-      throws SQLException {
-    try (var find = prepareCatalystFind(connection, owner, catalyst, catalystSlot, catalystItemId);
-        var rows = find.executeQuery()) {
-      if (!rows.next()) {
-        throw new IllegalArgumentException("Missing eligible reforge catalyst");
-      }
-      var spec = new CatalystSpec(
-          rows.getString(8), rows.getString(9), rows.getString(10),
-          rows.getString(11), rows.getString(12), rows.getString(13));
-      boolean goodPool = validateCatalyst(connection, owner, gear, details, spec);
-      var before = new org.jfzr.feature.FeatureDb.InvRow(
-          rows.getLong(1), rows.getInt(4), rows.getInt(5), rows.getLong(6),
-          rows.getString(3), rows.getInt(2), false, rows.getString(7));
-      return new CatalystSelection(before, goodPool);
-    }
-  }
-
-  private static PreparedStatement prepareCatalystFind(
-      Connection connection, long owner, Long catalyst, Integer catalystSlot, String catalystItemId)
-      throws SQLException {
-    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
-        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
-        : "";
-    String baseSql =
-        "SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice,"
-            + "i.UsableInfo_UseEffect,i.UsableInfo_Params_key,i.UsableInfo_Params_value,"
-            + "i.UsableInfo_TargetLimitGrade,i.UsableInfo_TargetLimitItemLevel,i.UsableInfo_LimitLevel"
-            + " FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
-            + " WHERE v.character_id=? AND v.equipped=0 AND v.tab=1 AND v.slot_index>=0"
-            + " AND v.stack_count>0 AND i.InventoryTab='CONSUME_TAB'"
-            + expireFilter;
-    if (catalyst != null) {
-      var stmt = connection.prepareStatement(baseSql + " AND v.id=?");
-      stmt.setLong(1, owner);
-      stmt.setLong(2, catalyst);
-      return stmt;
-    }
-    if (catalystSlot != null) {
-      String itemClause = catalystItemId != null ? " AND v.item_id=?" : "";
-      var stmt = connection.prepareStatement(
-          baseSql + " AND v.slot_index=?" + itemClause + " ORDER BY v.id ASC LIMIT 1");
-      stmt.setLong(1, owner);
-      stmt.setInt(2, catalystSlot);
-      if (catalystItemId != null) {
-        stmt.setString(3, catalystItemId);
-      }
-      return stmt;
-    }
-    var stmt = connection.prepareStatement(
-        baseSql + " AND v.item_id=? ORDER BY v.slot_index ASC, v.id ASC LIMIT 1");
-    stmt.setLong(1, owner);
-    stmt.setString(2, catalystItemId);
-    return stmt;
-  }
-
-  static boolean validateCatalyst(
-      Connection connection,
-      long owner,
-      RepairAndOptionService.Gear gear,
-      Base details,
-      CatalystSpec spec)
-      throws SQLException {
-    boolean goodPool = parseCatalystPoolMode(spec.useEffect());
-    if (!matchesTargetItemType(spec.paramKeys(), spec.paramValues(), gear.part(), details.equipCategory())) {
-      throw new IllegalArgumentException("Catalyst target item type mismatch");
-    }
-    var gradeRange = parseLimitRange(spec.targetLimitGrade());
-    if (!isUnlimited(gradeRange) && !gradeRange.has(gradeRank(gear.grade()))) {
-      throw new IllegalArgumentException("Catalyst target grade out of range");
-    }
-    var itemLevelRange = parseLimitRange(spec.targetLimitItemLevel());
-    if (!isUnlimited(itemLevelRange) && !itemLevelRange.has(gear.level())) {
-      throw new IllegalArgumentException("Catalyst target item level out of range");
-    }
-    var charLevelRange = parseLimitRange(spec.limitLevel());
-    if (!isUnlimited(charLevelRange) && !charLevelRange.has(readCharacterLevel(connection, owner))) {
-      throw new IllegalArgumentException("Character level out of catalyst limit");
-    }
-    return goodPool;
-  }
-
-  private static boolean matchesItemLimits(
-      Connection connection,
-      long owner,
-      RepairAndOptionService.Gear gear,
-      Base details,
-      CatalystSpec spec)
-      throws SQLException {
-    if (!matchesTargetItemType(spec.paramKeys(), spec.paramValues(), gear.part(), details.equipCategory())) {
-      return false;
-    }
-    var gradeRange = parseLimitRange(spec.targetLimitGrade());
-    if (!isUnlimited(gradeRange) && !gradeRange.has(gradeRank(gear.grade()))) {
-      return false;
-    }
-    var itemLevelRange = parseLimitRange(spec.targetLimitItemLevel());
-    if (!isUnlimited(itemLevelRange) && !itemLevelRange.has(gear.level())) {
-      return false;
-    }
-    var charLevelRange = parseLimitRange(spec.limitLevel());
-    return isUnlimited(charLevelRange) || charLevelRange.has(readCharacterLevel(connection, owner));
-  }
-
-  private static boolean parseCatalystPoolMode(String useEffect) {
-    return switch (trimOrEmpty(useEffect).toUpperCase(Locale.ROOT)) {
-      case "REIDENTIFY_ALL_GOOD", "REIDENTIFY_GOOD", "REIDENTIFY_ALL_IN_ONE" -> true;
-      case "REIDENTIFY_ALL", "REIDENTIFY" -> false;
-      default -> throw new IllegalArgumentException("Missing eligible reforge catalyst");
-    };
-  }
-
-  static SdbEconomyXml.Range parseLimitRange(String text) {
-    String trimmed = trimOrEmpty(text);
-    if (trimmed.isEmpty()) {
-      return new SdbEconomyXml.Range(0, 0);
-    }
-    return SdbEconomyXml.ints(trimmed);
-  }
-
-  static boolean isUnlimited(SdbEconomyXml.Range range) {
-    return range.lo() == 0 && range.hi() == 0;
-  }
-
-  static int gradeRank(String grade) {
-    String norm = trimOrEmpty(grade).toUpperCase(Locale.ROOT);
-    return switch (norm) {
-      case "LOW" -> 1;
-      case "MIDDLE" -> 2;
-      case "HIGH" -> 3;
-      case "RARE", "RARE1", "RARE2", "RARE3" -> 4;
-      case "LEGENDARY", "LEGEND" -> 5;
-      case "MYTH", "MYTHIC" -> 6;
-      case "HEAVEN" -> 7;
-      default -> parsePositiveIntOrInvalid(norm);
-    };
-  }
-
-  private static int parsePositiveIntOrInvalid(String text) {
-    if (text.matches("[1-9][0-9]*")) {
-      return Integer.parseInt(text);
-    }
-    return -1;
-  }
-
-  private static boolean matchesTargetItemType(
-      String keyList, String valueList, String part, String equipCategory) {
-    String keysText = trimOrEmpty(keyList);
-    String valsText = trimOrEmpty(valueList);
-    if (keysText.isEmpty() && valsText.isEmpty()) {
-      return true;
-    }
-    if (keysText.isEmpty() || valsText.isEmpty()) {
-      return false;
-    }
-    String[] keys = keysText.split("\\|", -1);
-    String[] vals = valsText.split("\\|", -1);
-    if (keys.length != vals.length) {
-      return false;
-    }
-    for (int index = 0; index < keys.length; index++) {
-      if ("TargetItemType".equalsIgnoreCase(keys[index].trim())) {
-        return matchesTypeTokens(vals[index], part, equipCategory);
-      }
-    }
-    return true;
-  }
-
-  private static boolean matchesTypeTokens(String rawValue, String part, String equipCategory) {
-    String normPart = trimOrEmpty(part).toUpperCase(Locale.ROOT);
-    String normCat = trimOrEmpty(equipCategory).toUpperCase(Locale.ROOT);
-    for (String token : rawValue.split(",")) {
-      String type = token.trim().toUpperCase(Locale.ROOT);
-      if (matchesSingleType(type, normPart, normCat)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static boolean matchesSingleType(String type, String normPart, String normCat) {
-    if (type.isEmpty()) {
-      return false;
-    }
-    if ("ALL".equals(type) || type.equals(normPart) || (!normCat.isEmpty() && type.equals(normCat))) {
-      return true;
-    }
-    return switch (type) {
-      case "WEAPON" -> WEAPON_PARTS.contains(normPart);
-      case "ARMOR" -> ARMOR_PARTS.contains(normPart);
-      case "ACCESSORY" -> ACCESSORY_PARTS.contains(normPart);
-      case "AVATAR" -> normPart.startsWith("AVATAR_") || AVATAR_EXTRA_PARTS.contains(normPart);
-      default -> false;
-    };
-  }
-
-  private static int readCharacterLevel(Connection connection, long owner) throws SQLException {
-    if (!TradeModels.columnExists(connection, "game_character", "level")) {
-      throw new IllegalArgumentException("Character level unavailable for catalyst limit");
-    }
-    try (var find = connection.prepareStatement("SELECT level FROM game_character WHERE id=?")) {
-      find.setLong(1, owner);
-      try (var rows = find.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Character not found for catalyst limit");
-        }
-        return rows.getInt(1);
-      }
-    }
   }
 
   private static Map<String, Double> baseStats(String keyList, String valueList) {
@@ -348,16 +103,6 @@ final class EquipmentIdentificationValues {
     }
     return stats;
   }
-
-  record PendingRecord(
-      long instanceId,
-      Map<String, Double> candidateOptions,
-      Map<String, Double> baselineOptions,
-      List<Integer> lockedIndices,
-      String protectorItemId,
-      String evaluationItemId,
-      String catalystItemId,
-      long createdAtMs) {}
 
   static LinkedHashMap<String, Double> readIdentifiedOptions(Connection connection, long instance)
       throws SQLException {
@@ -381,14 +126,19 @@ final class EquipmentIdentificationValues {
       List<NativeEquipmentOptions.RolledOption> rolled, Map<String, Double> base)
       throws SQLException {
     var resolved = new LinkedHashMap<String, Double>();
-    for (var option : rolled) {
-      double factor = statusFactor(connection, currentGear.level(), option.id());
-      double baseVal = base.getOrDefault(option.id(), 0d);
-      double finalValue = resolveFinalValue(baseVal, option, factor);
-      if (!Double.isFinite(finalValue)) {
-        throw new IllegalArgumentException("Invalid resolved status");
+    if (rolled.isEmpty()) {
+      return resolved;
+    }
+    try (var factors = connection.prepareStatement(LEVEL_FACTOR_SQL)) {
+      factors.setInt(1, currentGear.level());
+      for (var option : rolled) {
+        double factor = statusFactor(connection, factors, currentGear.level(), option.id());
+        double value = resolveFinalValue(base.getOrDefault(option.id(), 0d), option, factor);
+        if (!Double.isFinite(value)) {
+          throw new IllegalArgumentException("Invalid resolved status");
+        }
+        resolved.put(option.id(), value);
       }
-      resolved.put(option.id(), finalValue);
     }
     return resolved;
   }
@@ -441,30 +191,37 @@ final class EquipmentIdentificationValues {
       Connection connection, String itemId, String grade, int itemLevel, Map<String, Double> stats)
       throws SQLException {
     var resolvedBase = loadRandomTemplateStatuses(connection, itemId, grade);
-    for (var entry : resolvedBase.entrySet()) {
-      if (stats.containsKey(entry.getKey())) {
-        continue;
-      }
-      double factor = statusFactor(connection, itemLevel, entry.getKey());
-      double unscaled = factor > 0.0 && Double.isFinite(factor)
-          ? entry.getValue() / factor : entry.getValue();
-      if (Double.isFinite(unscaled)) {
-        stats.put(entry.getKey(), unscaled);
+    if (resolvedBase.isEmpty() || stats.keySet().containsAll(resolvedBase.keySet())) {
+      return;
+    }
+    try (var factors = connection.prepareStatement(LEVEL_FACTOR_SQL)) {
+      factors.setInt(1, itemLevel);
+      for (var entry : resolvedBase.entrySet()) {
+        if (stats.containsKey(entry.getKey())) {
+          continue;
+        }
+        double factor = statusFactor(connection, factors, itemLevel, entry.getKey());
+        double unscaled = factor > 0.0 && Double.isFinite(factor)
+            ? entry.getValue() / factor : entry.getValue();
+        if (Double.isFinite(unscaled)) {
+          stats.put(entry.getKey(), unscaled);
+        }
       }
     }
   }
 
   private static Map<String, Double> loadRandomTemplateBaseForInstance(
       Connection connection, long instanceId) throws SQLException {
-    if (!TradeModels.columnExists(connection, "ItemInfo", "src_file")
-        || !tableExists(connection, "stage_settlement_template_status")) {
+    var itemColumns = readItemColumns(connection);
+    if (!itemColumns.contains("src_file")
+        || !TradeModels.tableExists(connection, "stage_settlement_template_status")) {
       return Map.of();
     }
     String invGradeCol = TradeModels.columnExists(connection, "character_inventory", "grade")
         ? "v.grade" : "''";
-    String itemGradeCol = TradeModels.columnExists(connection, "ItemInfo", "Grade")
+    String itemGradeCol = itemColumns.contains("Grade")
         ? "i.Grade" : "''";
-    String statusKeyCol = TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_Status_key")
+    String statusKeyCol = itemColumns.contains("EquipInfo_Status_key")
         ? "i.EquipInfo_Status_key" : "''";
     String sql =
         "SELECT v.item_id," + invGradeCol + "," + itemGradeCol + ",i.src_file," + statusKeyCol
@@ -490,9 +247,9 @@ final class EquipmentIdentificationValues {
   private static Map<String, Double> loadRandomTemplateStatuses(
       Connection connection, String itemId, String grade) throws SQLException {
     if (itemId.isEmpty() || grade.isEmpty()
-        || !tableExists(connection, "stage_settlement_template_status")
-        || !tableExists(connection, "ItemGrade")
-        || !tableExists(connection, "equipment_level_status")) {
+        || !TradeModels.tableExists(connection, "stage_settlement_template_status")
+        || !TradeModels.tableExists(connection, "ItemGrade")
+        || !TradeModels.tableExists(connection, "equipment_level_status")) {
       return Map.of();
     }
     String sql =
@@ -537,7 +294,7 @@ final class EquipmentIdentificationValues {
 
   private static Double resolveTemplateFactorFallback(
       Connection connection, String statusKey, int effectiveLevel) throws SQLException {
-    if ("AttackPower".equals(statusKey) && tableExists(connection, "item_status_by_level")) {
+    if ("AttackPower".equals(statusKey) && TradeModels.tableExists(connection, "item_status_by_level")) {
       Double attack = querySingleFiniteDouble(
           connection,
           "SELECT attack_power FROM item_status_by_level WHERE level<=? ORDER BY level DESC LIMIT 1",
@@ -571,14 +328,14 @@ final class EquipmentIdentificationValues {
     }
   }
 
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (var query = connection.prepareStatement(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")) {
-      query.setString(1, tableName);
-      try (var rows = query.executeQuery()) {
-        return rows.next();
+  private static Set<String> readItemColumns(Connection connection) throws SQLException {
+    Set<String> names = new HashSet<>();
+    try (var columns = connection.createStatement(); var rows = columns.executeQuery("PRAGMA table_info(ItemInfo)")) {
+      while (rows.next()) {
+        names.add(rows.getString("name"));
       }
     }
+    return names;
   }
 
   private static double resolveFinalValue(
@@ -595,263 +352,6 @@ final class EquipmentIdentificationValues {
       List<NativeEquipmentOptions.RolledOption> rolled, Map<String, Double> base)
       throws SQLException {
     writeResolved(connection, currentGear.id(), resolveValues(connection, currentGear, rolled, base));
-  }
-
-  static void ensurePendingTable(Connection connection) throws SQLException {
-    try (var st = connection.createStatement()) {
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS pending_reidentify_options("
-              + "character_id INTEGER NOT NULL,"
-              + "instance_id INTEGER NOT NULL,"
-              + "candidate_options_json TEXT NOT NULL,"
-              + "baseline_options_json TEXT NOT NULL DEFAULT '',"
-              + "locked_indices_json TEXT NOT NULL,"
-              + "protector_item_id TEXT NOT NULL DEFAULT '',"
-              + "evaluation_item_id TEXT NOT NULL DEFAULT '',"
-              + "catalyst_item_id TEXT NOT NULL DEFAULT '',"
-              + "created_at_ms INTEGER NOT NULL,"
-              + "PRIMARY KEY(character_id, instance_id))");
-    }
-    if (!TradeModels.columnExists(
-        connection, "pending_reidentify_options", "baseline_options_json")) {
-      try (var st = connection.createStatement()) {
-        st.execute(
-            "ALTER TABLE pending_reidentify_options "
-                + "ADD COLUMN baseline_options_json TEXT NOT NULL DEFAULT ''");
-      }
-    }
-  }
-
-  static void savePending(Connection connection, long owner, PendingRecord record)
-      throws SQLException {
-    ensurePendingTable(connection);
-    String sql =
-        "INSERT INTO pending_reidentify_options("
-            + "character_id,instance_id,candidate_options_json,baseline_options_json,"
-            + "locked_indices_json,protector_item_id,evaluation_item_id,catalyst_item_id,"
-            + "created_at_ms) "
-            + "VALUES(?,?,?,?,?,?,?,?,?) "
-            + "ON CONFLICT(character_id,instance_id) DO UPDATE SET "
-            + "candidate_options_json=excluded.candidate_options_json,"
-            + "baseline_options_json=excluded.baseline_options_json,"
-            + "locked_indices_json=excluded.locked_indices_json,"
-            + "protector_item_id=excluded.protector_item_id,"
-            + "evaluation_item_id=excluded.evaluation_item_id,"
-            + "catalyst_item_id=excluded.catalyst_item_id,"
-            + "created_at_ms=excluded.created_at_ms";
-    if (EconomyTransaction.change(
-            connection,
-            sql,
-            owner,
-            record.instanceId(),
-            encodeOptionsJson(record.candidateOptions()),
-            encodeBaselineOptionsJson(record.baselineOptions()),
-            encodeIndicesJson(record.lockedIndices()),
-            record.protectorItemId(),
-            record.evaluationItemId(),
-            record.catalystItemId(),
-            record.createdAtMs()) != 1) {
-      throw new SQLException("Pending reidentify record not persisted");
-    }
-  }
-
-  static PendingRecord loadPending(Connection connection, long owner, Long instanceId)
-      throws SQLException {
-    ensurePendingTable(connection);
-    String sql =
-        instanceId != null
-            ? "SELECT instance_id,candidate_options_json,baseline_options_json,locked_indices_json,"
-                + "protector_item_id,evaluation_item_id,catalyst_item_id,created_at_ms "
-                + "FROM pending_reidentify_options WHERE character_id=? AND instance_id=?"
-            : "SELECT instance_id,candidate_options_json,baseline_options_json,locked_indices_json,"
-                + "protector_item_id,evaluation_item_id,catalyst_item_id,created_at_ms "
-                + "FROM pending_reidentify_options WHERE character_id=? "
-                + "ORDER BY created_at_ms DESC, instance_id DESC LIMIT 1";
-    try (var statement = connection.prepareStatement(sql)) {
-      statement.setLong(1, owner);
-      if (instanceId != null) {
-        statement.setLong(2, instanceId);
-      }
-      try (var rows = statement.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        return new PendingRecord(
-            rows.getLong(1),
-            decodeOptionsJson(rows.getString(2)),
-            decodeBaselineOptionsJson(rows.getString(3)),
-            decodeIndicesJson(rows.getString(4)),
-            rows.getString(5),
-            rows.getString(6),
-            rows.getString(7),
-            rows.getLong(8));
-      }
-    }
-  }
-
-  static List<Long> listPendingInstanceIds(Connection connection, long owner) throws SQLException {
-    if (!TradeModels.tableExists(connection, "pending_reidentify_options")) {
-      return List.of();
-    }
-    var ids = new ArrayList<Long>();
-    String sql =
-        "SELECT instance_id FROM pending_reidentify_options "
-            + "WHERE character_id=? ORDER BY created_at_ms DESC, instance_id DESC";
-    try (var statement = connection.prepareStatement(sql)) {
-      statement.setLong(1, owner);
-      try (var rows = statement.executeQuery()) {
-        while (rows.next()) {
-          ids.add(rows.getLong(1));
-        }
-      }
-    }
-    return ids;
-  }
-
-  static int deletePending(Connection connection, long owner, long instanceId) throws SQLException {
-    if (!TradeModels.tableExists(connection, "pending_reidentify_options")) {
-      return 0;
-    }
-    return EconomyTransaction.change(
-        connection,
-        "DELETE FROM pending_reidentify_options WHERE character_id=? AND instance_id=?",
-        owner,
-        instanceId);
-  }
-
-  private static String encodeBaselineOptionsJson(Map<String, Double> baselineOptions) {
-    if (baselineOptions == null || baselineOptions.isEmpty()) {
-      return "";
-    }
-    return encodeOptionsJson(baselineOptions);
-  }
-
-  private static Map<String, Double> decodeBaselineOptionsJson(String json) {
-    if (json == null || json.isBlank()) {
-      return Map.of();
-    }
-    return decodeOptionsJson(json);
-  }
-
-  static String encodeOptionsJson(Map<String, Double> options) {
-    var sb = new StringBuilder("{");
-    boolean first = true;
-    for (var entry : options.entrySet()) {
-      if (!first) {
-        sb.append(',');
-      }
-      first = false;
-      sb.append('"').append(escapeJson(entry.getKey())).append("\":").append(entry.getValue());
-    }
-    return sb.append('}').toString();
-  }
-
-  static LinkedHashMap<String, Double> decodeOptionsJson(String json) {
-    var map = new LinkedHashMap<String, Double>();
-    String trimmed = json == null ? "" : json.trim();
-    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
-      throw new IllegalArgumentException("Corrupt pending candidate_options_json");
-    }
-    String inner = trimmed.substring(1, trimmed.length() - 1).trim();
-    if (inner.isEmpty()) {
-      return map;
-    }
-    for (String pair : inner.split(",")) {
-      int colon = pair.indexOf(':');
-      if (colon <= 0) {
-        throw new IllegalArgumentException("Corrupt pending option entry");
-      }
-      String rawKey = pair.substring(0, colon).trim();
-      String rawVal = pair.substring(colon + 1).trim();
-      if (!rawKey.startsWith("\"") || !rawKey.endsWith("\"") || rawKey.length() < 2) {
-        throw new IllegalArgumentException("Corrupt pending option key");
-      }
-      double parsed = Double.parseDouble(rawVal);
-      if (!Double.isFinite(parsed)) {
-        throw new IllegalArgumentException("Non-finite pending option value");
-      }
-      map.put(rawKey.substring(1, rawKey.length() - 1), parsed);
-    }
-    return map;
-  }
-
-  private static String encodeIndicesJson(List<Integer> indices) {
-    var sb = new StringBuilder("[");
-    for (int i = 0; i < indices.size(); i++) {
-      if (i > 0) {
-        sb.append(',');
-      }
-      sb.append(indices.get(i));
-    }
-    return sb.append(']').toString();
-  }
-
-  private static List<Integer> decodeIndicesJson(String json) {
-    String trimmed = json == null ? "" : json.trim();
-    if (!trimmed.startsWith("[") || !trimmed.endsWith("]")) {
-      throw new IllegalArgumentException("Corrupt pending locked_indices_json");
-    }
-    String inner = trimmed.substring(1, trimmed.length() - 1).trim();
-    if (inner.isEmpty()) {
-      return List.of();
-    }
-    var list = new ArrayList<Integer>();
-    for (String token : inner.split(",")) {
-      list.add(Integer.parseInt(token.trim()));
-    }
-    return List.copyOf(list);
-  }
-
-  private static String escapeJson(String key) {
-    return key.replace("\\", "\\\\").replace("\"", "\\\"");
-  }
-
-  static RewardInventory.Removed consumeEligibleItem(
-      Connection connection,
-      long owner,
-      RepairAndOptionService.Gear gear,
-      Base details,
-      String itemId,
-      String effectsSql,
-      boolean journal,
-      int opcode,
-      String errorMsg)
-      throws SQLException {
-    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
-        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
-        : "";
-    String itemFilter = itemId != null ? " AND v.item_id=?" : "";
-    String sql =
-        "SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice,"
-            + "i.UsableInfo_UseEffect,i.UsableInfo_Params_key,i.UsableInfo_Params_value,"
-            + "i.UsableInfo_TargetLimitGrade,i.UsableInfo_TargetLimitItemLevel,i.UsableInfo_LimitLevel "
-            + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
-            + "WHERE v.character_id=? AND v.equipped=0 AND v.tab=1 AND v.slot_index>=0"
-            + " AND v.stack_count>0 AND i.InventoryTab='CONSUME_TAB'"
-            + itemFilter
-            + " AND i.UsableInfo_UseEffect IN " + effectsSql
-            + expireFilter + " ORDER BY v.tab, v.slot_index, v.id";
-    try (var find = connection.prepareStatement(sql)) {
-      find.setLong(1, owner);
-      if (itemId != null) {
-        find.setString(2, itemId);
-      }
-      try (var rows = find.executeQuery()) {
-        while (rows.next()) {
-          var spec = new CatalystSpec(
-              rows.getString(8), rows.getString(9), rows.getString(10),
-              rows.getString(11), rows.getString(12), rows.getString(13));
-          if (!matchesItemLimits(connection, owner, gear, details, spec)) {
-            continue;
-          }
-          var before = new FeatureDb.InvRow(
-              rows.getLong(1), rows.getInt(4), rows.getInt(5), rows.getLong(6),
-              rows.getString(3), rows.getInt(2), false, rows.getString(7));
-          return decrementRow(connection, owner, before, journal, opcode);
-        }
-        throw new IllegalArgumentException(errorMsg);
-      }
-    }
   }
 
   static RewardInventory.Removed decrementRow(
@@ -873,87 +373,6 @@ final class EquipmentIdentificationValues {
     return new RewardInventory.Removed(before, after);
   }
 
-  static ReidentifyBundle consumeReidentifyBundle(
-      Connection connection, long owner, RepairAndOptionService.Gear gear, Base details,
-      String catalystItemId, String protectorId, String evaluationId,
-      Map<String, Double> existing, Map<Integer, String> changeOptions,
-      boolean journal, int opcode, List<Integer> lockedIndicesOut,
-      List<RewardInventory.Removed> consumedOut)
-      throws SQLException {
-    if (!evaluationId.isBlank()) {
-      rejectUnsupportedEvaluationScroll(connection, owner, evaluationId);
-    }
-    var catalyst = findCatalyst(connection, owner, gear, details, null, null, catalystItemId);
-    consumedOut.add(decrementRow(connection, owner, catalyst.before(), journal, opcode));
-    var locked = lockOptionsAndConsume(
-        connection, owner, gear, details, existing, changeOptions, lockedIndicesOut, consumedOut);
-    if (!protectorId.isBlank()) {
-      consumedOut.add(consumeEligibleItem(
-          connection, owner, gear, details, protectorId, PROTECTOR_EFFECTS, false, 0,
-          "Missing eligible reidentify protector"));
-    }
-    if (!evaluationId.isBlank()) {
-      rejectUnsupportedEvaluationScroll(connection, owner, evaluationId);
-    }
-    return new ReidentifyBundle(locked, catalyst.goodPool());
-  }
-
-  private static void rejectUnsupportedEvaluationScroll(
-      Connection connection, long owner, String evaluationId) throws SQLException {
-    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
-        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
-        : "";
-    String sql =
-        "SELECT i.UsableInfo_Params_key,i.UsableInfo_Params_value "
-            + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
-            + "WHERE v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0 "
-            + "AND v.item_id=? AND i.UsableInfo_UseEffect IN " + EVALUATION_EFFECTS
-            + expireFilter + " ORDER BY v.tab, v.slot_index, v.id LIMIT 1";
-    try (var find = connection.prepareStatement(sql)) {
-      find.setLong(1, owner);
-      find.setString(2, evaluationId);
-      try (var rows = find.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Missing eligible reidentify evaluation item");
-        }
-        // Fail-closed: no verified native SDB evaluation scroll rule is defined yet.
-        throw new IllegalArgumentException("Evaluation scroll effect unsupported without SDB rule");
-      }
-    }
-  }
-
-  static LinkedHashMap<String, Double> lockOptionsAndConsume(
-      Connection connection,
-      long owner,
-      RepairAndOptionService.Gear gear,
-      Base details,
-      Map<String, Double> existing,
-      Map<Integer, String> changeOptions,
-      List<Integer> lockedIndicesOut,
-      List<RewardInventory.Removed> consumedOut)
-      throws SQLException {
-    var locked = new LinkedHashMap<String, Double>();
-    if (changeOptions == null || changeOptions.isEmpty()) {
-      return locked;
-    }
-    var ordered = new ArrayList<>(existing.entrySet());
-    for (var entry : changeOptions.entrySet()) {
-      int idx = entry.getKey();
-      if (idx < 0 || idx >= ordered.size()) {
-        throw new IllegalArgumentException("Locked option index out of range");
-      }
-      var target = ordered.get(idx);
-      String rawVal = entry.getValue();
-      String lockItemId = target.getKey().equals(rawVal) ? null : rawVal;
-      consumedOut.add(consumeEligibleItem(
-          connection, owner, gear, details, lockItemId, LOCK_EFFECTS, false, 0,
-          "Missing eligible reidentify lock stone"));
-      locked.put(target.getKey(), target.getValue());
-      lockedIndicesOut.add(idx);
-    }
-    return locked;
-  }
-
   private static void clearOldValues(Connection connection, long instance) throws SQLException {
     String scope = " WHERE instance_id=? AND kind='STATUS' AND source=?";
     EconomyTransaction.change(connection, "DELETE FROM equipment_instance_status" + scope, instance, SOURCE);
@@ -969,23 +388,15 @@ final class EquipmentIdentificationValues {
     }
   }
 
-  private static double statusFactor(Connection connection, int level, String key)
-      throws SQLException {
-    double factor = 1;
-    try (var findEquipmentLevelStatus =
-        connection.prepareStatement(
-            "SELECT factor FROM equipment_level_status WHERE level=? AND status_key=?")) {
-      findEquipmentLevelStatus.setInt(1, level);
-      findEquipmentLevelStatus.setString(2, key);
-      try (var row = findEquipmentLevelStatus.executeQuery()) {
-        if (row.next()) {
-          factor = row.getDouble(1);
-        } else if (key.equals("AttackPower")) {
-          factor = nativeAttackPowerFactor(connection, level);
-        }
+  private static double statusFactor(Connection connection, PreparedStatement factors, int level,
+      String key) throws SQLException {
+    factors.setString(2, key);
+    try (var row = factors.executeQuery()) {
+      if (row.next()) {
+        return row.getDouble(1);
       }
     }
-    return factor;
+    return "AttackPower".equals(key) ? nativeAttackPowerFactor(connection, level) : 1.0;
   }
 
   private static double nativeAttackPowerFactor(Connection connection, int level)

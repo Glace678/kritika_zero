@@ -27,12 +27,41 @@ import org.jfzr.session.Stage;
 public final class CatalystRulesAndOptionPoolsRegression {
   public static void main(String[] args) throws Exception {
     Path tmp = Files.createTempDirectory("catalyst-sdb-reg-");
+    testSavedOptionKeysAfterReopen(tmp.resolve("pending-names.db"));
     Path res = seedResources(tmp.resolve("res"));
     testCatalystLimitsAndTargetTypes(tmp.resolve("limits.db"), res);
     testSpecializedCategoryAndNonAddPools(tmp.resolve("pools.db"), res);
     testRouterSkipsExpiredCatalystStack(tmp.resolve("router.db"), res);
     testModifierReidentifyPoolsAndSegmentedLimits(tmp.resolve("modifiers.db"), res);
     System.out.println("ALL CATALYST SDB RULES & OPTION POOLS REGRESSION CHECKS PASSED!");
+  }
+
+  private static void testSavedOptionKeysAfterReopen(Path file) throws Exception {
+    var stats = new java.util.LinkedHashMap<String, Double>();
+    stats.put("AttackPower", 120.5);
+    stats.put("火属性:加成,基础", -2.75);
+    stats.put("part\\set\"A\"\tbonus", 3.125);
+    var draft = new ReidentifyDrafts.PendingRecord(
+        81, stats, stats, java.util.List.of(0, 2), "", "", "owned-catalyst", 1234);
+    try (var db = new Database(file.toString()); var connection = db.open()) {
+      ReidentifyDrafts.savePending(connection, 7, draft);
+    }
+    try (var db = new Database(file.toString()); var connection = db.open()) {
+      var saved = ReidentifyDrafts.loadPending(connection, 7, 81L);
+      req(draft.equals(saved), "persisted option names or values changed after reopen");
+      req(java.util.List.copyOf(saved.candidateOptions().keySet()).equals(java.util.List.copyOf(stats.keySet())),
+          "persisted candidate option order");
+      req(ReidentifyDrafts.loadPending(connection, 8, 81L) == null, "other role has no saved candidate");
+      try (var update = connection.createStatement()) {
+        update.executeUpdate("UPDATE pending_reidentify_options SET candidate_options_json='{\"x\":1,}'");
+      }
+      try {
+        ReidentifyDrafts.loadPending(connection, 7, 81L);
+        throw new AssertionError("nonstandard pending JSON accepted");
+      } catch (IllegalArgumentException expected) {
+        req(expected.getMessage().contains("JSON"), "nonstandard JSON is reported");
+      }
+    }
   }
 
   private static void testCatalystLimitsAndTargetTypes(Path dbPath, Path res) throws Exception {

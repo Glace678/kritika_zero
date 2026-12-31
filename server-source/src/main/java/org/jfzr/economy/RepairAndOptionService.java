@@ -362,7 +362,7 @@ public final class RepairAndOptionService {
     var lockedIndices = new ArrayList<Integer>();
     boolean journal = UnifiedGameLedgerRepository.enabled();
     try {
-      var bundle = EquipmentIdentificationValues.consumeReidentifyBundle(
+      var bundle = ReidentifyMaterials.consumeReidentifyBundle(
           connection, owner, gear, details, catalystItemId, protectorId, evaluationId,
           existing, changeOptions, journal, opcode, lockedIndices, consumed);
       var rolledUnlocked = options.rollWithLocks(
@@ -373,9 +373,9 @@ public final class RepairAndOptionService {
       long wallet = EconomyTransaction.gold(connection, owner, 0L);
       boolean hasProtector = !protectorId.isBlank();
       if (hasProtector) {
-        EquipmentIdentificationValues.savePending(
+        ReidentifyDrafts.savePending(
             connection, owner,
-            new EquipmentIdentificationValues.PendingRecord(
+            new ReidentifyDrafts.PendingRecord(
                 gear.id,
                 candidate,
                 existing,
@@ -387,7 +387,7 @@ public final class RepairAndOptionService {
       } else {
         EquipmentIdentificationValues.writeResolved(connection, gear.id, candidate);
         persistIdentifyFlag(connection, owner, gear.id);
-        EquipmentIdentificationValues.deletePending(connection, owner, gear.id);
+        ReidentifyDrafts.deletePending(connection, owner, gear.id);
       }
       return new PendingReidentify(
           wallet, gear.id, gear.worn, Collections.unmodifiableMap(candidate),
@@ -399,12 +399,12 @@ public final class RepairAndOptionService {
 
   private static void ensureSingleActivePending(Connection connection, long owner, long targetGearId)
       throws SQLException {
-    for (long pendingId : EquipmentIdentificationValues.listPendingInstanceIds(connection, owner)) {
+    for (long pendingId : ReidentifyDrafts.listPendingInstanceIds(connection, owner)) {
       if (pendingId == targetGearId) {
         continue;
       }
       if (findOwnedGear(connection, owner, pendingId) == null) {
-        EquipmentIdentificationValues.deletePending(connection, owner, pendingId);
+        ReidentifyDrafts.deletePending(connection, owner, pendingId);
         continue;
       }
       throw new IllegalArgumentException(
@@ -420,7 +420,7 @@ public final class RepairAndOptionService {
 
   private PendingConfirm confirmPendingReidentifyTx(
       Connection connection, long owner, Long instanceId, boolean confirm) throws SQLException {
-    var pending = EquipmentIdentificationValues.loadPending(connection, owner, instanceId);
+    var pending = ReidentifyDrafts.loadPending(connection, owner, instanceId);
     if (pending == null) {
       return null;
     }
@@ -463,7 +463,7 @@ public final class RepairAndOptionService {
 
   private static void deletePendingStrictly(Connection connection, long owner, long instanceId)
       throws SQLException {
-    if (EquipmentIdentificationValues.deletePending(connection, owner, instanceId) != 1) {
+    if (ReidentifyDrafts.deletePending(connection, owner, instanceId) != 1) {
       throw new SQLException("Pending reidentify record not removed");
     }
   }
@@ -481,7 +481,7 @@ public final class RepairAndOptionService {
         db,
         connection -> {
           for (long instanceId : instanceIds) {
-            EquipmentIdentificationValues.deletePending(connection, owner, instanceId);
+            ReidentifyDrafts.deletePending(connection, owner, instanceId);
           }
           return null;
         });
@@ -531,7 +531,7 @@ public final class RepairAndOptionService {
           var details = EquipmentIdentificationValues.read(connection, owner, currentGear.id);
           checkIdentifyState(details, reforge);
           var selected = reforge
-              ? EquipmentIdentificationValues.findCatalyst(
+              ? ReidentifyMaterials.findCatalyst(
                   connection, owner, currentGear, details,
                   catalyst.id(), catalyst.slot(), catalyst.itemId())
               : null;
@@ -546,7 +546,7 @@ public final class RepairAndOptionService {
           long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
           EquipmentIdentificationValues.replace(connection, currentGear, rolled, details.stats());
           persistIdentifyFlag(connection, owner, currentGear.id);
-          EquipmentIdentificationValues.deletePending(connection, owner, currentGear.id);
+          ReidentifyDrafts.deletePending(connection, owner, currentGear.id);
           if (!reforge) {
             recordIdentifyGold(connection, owner, fee, wallet);
           }
