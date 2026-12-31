@@ -145,10 +145,16 @@ final class OpcodeCatalog {
     };
   }
 
+  static boolean isPreCharacterSelectSlot(int opcode) {
+    return opcode == OP_SWAP_SELECT_SLOT || opcode == OP_SORT_SELECT_SLOT;
+  }
+
+  static boolean isPreCharacterBinary(int opcode) {
+    return isPreCharacterBinaryAllowed(opcode);
+  }
+
   static boolean isPreCharacterBinaryAllowed(int opcode) {
-    return isPreCharacterSecondPassword(opcode)
-        || opcode == OP_SWAP_SELECT_SLOT
-        || opcode == OP_SORT_SELECT_SLOT;
+    return isPreCharacterSecondPassword(opcode) || isPreCharacterSelectSlot(opcode);
   }
 
   static boolean isPreCharacterAllowed(int opcode) {
