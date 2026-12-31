@@ -66,6 +66,12 @@ public final class ZenithLedgerRegression {
         System.out.println("PASS ordinary market router and SQLite checks=" + fx.checks());
         return;
       }
+      if (args.length == 1 && "--cash-point-reconciliation".equals(args[0])) {
+        int[] cashChecks = {0};
+        verifyCashPointCreditAndFullReconciliation(cashChecks);
+        System.out.println("PASS cash-point-reconciliation checks=" + cashChecks[0]);
+        return;
+      }
       fx.check(P12StockSaveBridge.isEnabled(), "stock bridge disabled by default");
       firstRollback(fx);
       trade(fx);
@@ -1761,6 +1767,7 @@ public final class ZenithLedgerRegression {
     int[] checks = {0};
     verifySoloCashShopAndStorageLedger(checks);
     verifyVanillaCashShopDirectPurchasesAndImmutability(checks);
+    verifyCashPointCreditAndFullReconciliation(checks);
     return checks[0];
   }
 
@@ -2084,6 +2091,227 @@ public final class ZenithLedgerRegression {
         assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
             "SELECT count(*) FROM pragma_foreign_key_check") == 0L,
             "clean foreign keys after cash journal checks");
+      }
+    }
+  }
+
+  private static void verifyCashPointCreditAndFullReconciliation(int[] checks) throws Exception {
+    Path dir = Files.createTempDirectory("zenith-cash-reconcile-");
+    Path dbPath = dir.resolve("reconcile.db");
+    try (var db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      seedCashAndStorageSchema(db);
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("ALTER TABLE direct_purchase_product ADD COLUMN product_id TEXT NOT NULL DEFAULT '#direct#'");
+        st.execute("ALTER TABLE direct_purchase_product ADD COLUMN product_name TEXT NOT NULL DEFAULT ''");
+        st.execute("UPDATE account SET cash_point=1000, bound_cash_point=48 WHERE id=1");
+        st.execute("INSERT INTO account(id,login,password_hash,cash_point,bound_cash_point) "
+            + "VALUES (2, 'OverflowBob', 'h', " + (Integer.MAX_VALUE - 5) + ", 0)");
+        st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,dia) "
+            + "VALUES (102, 2, 0, 'OverflowBob', 1, 60, 0, 0)");
+        st.execute("""
+            INSERT OR REPLACE INTO cash_product(product_id,oid_product,product_name,category,price_point,on_shelf,
+              product_type,is_cash_usable,is_kpoint_usable,is_refundable,item_row_id,item_id,item_count)
+            VALUES ('prod_refund_mix_108', 2101, 'RefundMix108', 'PACKAGE', 300, 0, 1, 1, 1, 1, 10, 'Cash_Potion', 1),
+                   ('prod_rebate_cash_500', 2102, 'RebateCash500', 'CONSUME', 500, 1, 1, 1, 0, 1, 10, 'Cash_Potion', 1)
+            """);
+        st.execute("""
+            INSERT OR REPLACE INTO direct_purchase_product
+              (oid_product,product_id,product_name,price,discount_price,product_type,enabled,is_cash_usable)
+            VALUES (104100901, '#direct#', 'GachaReset300', 300, 300, 5, 1, 1)
+            """);
+      }
+
+      var featureDb = new org.jfzr.feature.FeatureDb(db);
+      var service = new org.jfzr.feature.FeatureService(featureDb);
+      var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      var alice = new Session("cash-reconcile-1", null, null);
+      alice.account("ShopAlice");
+      alice.accountId(1L);
+      alice.characterId(101);
+      alice.playerSerial(101);
+
+      // Scenario 1: Gacha board reset (0x8A88) 1000 -> 700 (-300 CASH)
+      List<Packet> gachaReplies = new ArrayList<>();
+      assertCashCheck(checks,
+          P12WaveRouter.dispatch(
+              db,
+              alice,
+              new Packet(P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, new PacketWriter().u32(104100901).toByteArray()),
+              gachaReplies::add),
+          "0x8A88 gacha reset dispatched");
+      try (var conn = db.open()) {
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, "SELECT cash_point FROM account WHERE id=1") == 700L,
+            "0x8A88 deducted 300 cash_point (1000 -> 700)");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, """
+                SELECT count(*) FROM economy_cash_double_entry_journal
+                WHERE reason_opcode=? AND source_account='account:1' AND sink_account='system:p12_cashshop'
+                  AND asset_type='CASH' AND delta_amount IN (-300, 300)
+                """, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD) == 2L,
+            "0x8A88 wrote balanced 2-row pair (-300/+300)");
+      }
+
+      // Scenario 2: Mixed purchase (60 CASH + 48 BOUND_CASH) -> Cancel/Refund (0x5706) -> 4 new rows
+      var buyMix = service.purchase(1L, 101L, "prod_refund_mix_108");
+      assertCashCheck(checks, buyMix.ok() && buyMix.cashAfter() == 640,
+          "mixed 108 purchase ok (60 CASH + 48 BOUND)");
+      long mixStorageId;
+      long rowsBeforeRefund;
+      try (var conn = db.open()) {
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, "SELECT bound_cash_point FROM account WHERE id=1") == 0L,
+            "mixed 108 purchase spent 48 bound_cash_point");
+        mixStorageId = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT MAX(id) FROM character_cash_storage WHERE character_id=101 AND status='STORED'");
+        rowsBeforeRefund = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_cash_double_entry_journal");
+      }
+      List<Packet> cancelReplies = new ArrayList<>();
+      assertCashCheck(checks,
+          P12WaveRouter.dispatch(
+              db,
+              alice,
+              new Packet(P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE, new PacketWriter().u64(mixStorageId).toByteArray()),
+              cancelReplies::add),
+          "0x5706 cancel dispatched");
+      try (var conn = db.open()) {
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, "SELECT cash_point FROM account WHERE id=1") == 700L
+                && UnifiedGameLedgerRepository.scalar(conn, "SELECT bound_cash_point FROM account WHERE id=1") == 48L,
+            "0x5706 restored exact 60 CASH and 48 BOUND_CASH");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, "SELECT count(*) FROM economy_cash_double_entry_journal")
+                == rowsBeforeRefund + 4L,
+            "0x5706 dual-currency refund added 4 journal rows");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, """
+                SELECT count(*) FROM economy_cash_double_entry_journal
+                WHERE reason_opcode=? AND source_account='system:cash_shop_refund' AND sink_account='account:1'
+                  AND asset_type='CASH' AND side=1 AND delta_amount=60 AND balance_after=700
+                """, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE) == 1L,
+            "0x5706 CASH credit leg matches balance_after=700");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, """
+                SELECT count(*) FROM economy_cash_double_entry_journal
+                WHERE reason_opcode=? AND source_account='system:cash_shop_refund' AND sink_account='account:1'
+                  AND asset_type='BOUND_CASH' AND side=1 AND delta_amount=48 AND balance_after=48
+                """, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE) == 1L,
+            "0x5706 BOUND_CASH credit leg matches balance_after=48");
+      }
+
+      // Scenario 3: Pure CASH purchase 500 -> earns 25 rebate -> Claim via 0x1BAD -> 2 new rows
+      var buyCash = service.purchase(1L, 101L, "prod_rebate_cash_500");
+      assertCashCheck(checks, buyCash.ok() && buyCash.cashAfter() == 200, "pure CASH 500 purchase ok (700 -> 200)");
+      long rowsBeforeRebate;
+      try (var conn = db.open()) {
+        rowsBeforeRebate = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_cash_double_entry_journal");
+      }
+      var rebateResult = P12EconomyService.claimCashShopPointRebates(dao, 101);
+      assertCashCheck(checks,
+          rebateResult.claimed() && rebateResult.claimedPoints() == 25L && rebateResult.cashPointAfter() == 225L,
+          "0x1BAD claimed 25 rebate points (200 -> 225)");
+      try (var conn = db.open()) {
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, "SELECT count(*) FROM economy_cash_double_entry_journal")
+                == rowsBeforeRebate + 2L,
+            "0x1BAD rebate claim added 2 journal rows");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, """
+                SELECT count(*) FROM economy_cash_double_entry_journal
+                WHERE reason_opcode=? AND source_account='system:cash_shop_rebate' AND sink_account='account:1'
+                  AND asset_type='CASH' AND delta_amount IN (-25, 25)
+                """, P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 2L,
+            "0x1BAD rebate pair recorded (-25/+25) from system:cash_shop_rebate");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, """
+                SELECT count(*) FROM economy_cash_double_entry_journal
+                WHERE reason_opcode=? AND source_account='system:cash_shop_rebate' AND sink_account='account:1'
+                  AND asset_type='CASH' AND side=1 AND delta_amount=25 AND balance_after=225
+                """, P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 1L,
+            "0x1BAD rebate credit leg balance_after=225");
+
+        // Overflow protection near Integer.MAX_VALUE on account:2
+        try (var st = conn.createStatement()) {
+          st.execute("""
+              INSERT INTO p12_cashshop_point_ledger
+                (purchase_log_id, account_id, character_id, oid_product, spent_points, rebate_points,
+                 status, created_at, claimed_at, updated_at)
+              VALUES (99001, 2, 102, 2102, 500, 25, 'PENDING', 1000, 0, 0)
+              """);
+        }
+        long rowsBeforeOverflow = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_cash_double_entry_journal");
+        var overflowResult = P12EconomyService.claimCashShopPointRebates(dao, 102);
+        assertCashCheck(checks, !overflowResult.claimed(), "rebate near Integer.MAX_VALUE rejected");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, "SELECT cash_point FROM account WHERE id=2")
+                == (long) Integer.MAX_VALUE - 5L,
+            "overflow rejection kept account:2 cash_point unchanged");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, "SELECT count(*) FROM economy_cash_double_entry_journal")
+                == rowsBeforeOverflow,
+            "overflow rejection wrote 0 journal rows");
+
+        // Scenario 4: Full-chain conservation & negative rollback control
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn,
+                "SELECT coalesce(sum(delta_amount), 0) FROM economy_cash_double_entry_journal") == 0L,
+            "full-table SUM(delta_amount) == 0");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn,
+                "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+                    + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+            "all cash journal pairs strictly balanced");
+        long cashNet = UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT coalesce(sum(CASE WHEN sink_account='account:1' AND side=1 THEN delta_amount
+              WHEN source_account='account:1' AND side=-1 THEN delta_amount ELSE 0 END), 0)
+            FROM economy_cash_double_entry_journal WHERE asset_type='CASH'
+            """);
+        long boundNet = UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT coalesce(sum(CASE WHEN sink_account='account:1' AND side=1 THEN delta_amount
+              WHEN source_account='account:1' AND side=-1 THEN delta_amount ELSE 0 END), 0)
+            FROM economy_cash_double_entry_journal WHERE asset_type='BOUND_CASH'
+            """);
+        assertCashCheck(checks, cashNet == 225L - 1000L,
+            "account:1 CASH journal net (" + cashNet + ") == final(225) - initial(1000)");
+        assertCashCheck(checks, boundNet == 48L - 48L,
+            "account:1 BOUND_CASH journal net (" + boundNet + ") == final(48) - initial(48)");
+
+        // Negative control: forged cashAfter throws BusinessRejectionException and rolls back with 0 rows
+        long rowsBeforeForged = UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_cash_double_entry_journal");
+        boolean rejectedForged = false;
+        try (var tx = new WriteTxn(conn)) {
+          CashPointJournal.credit(
+              conn,
+              P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+              null,
+              1L,
+              "cash_shop_refund",
+              50L,
+              0L,
+              999_999L,
+              0L);
+          tx.commit();
+        } catch (BusinessRejectionException expected) {
+          rejectedForged = true;
+        }
+        assertCashCheck(checks, rejectedForged, "forged cashAfter rejected by CashPointJournal.credit");
+        assertCashCheck(checks,
+            UnifiedGameLedgerRepository.scalar(conn, "SELECT count(*) FROM economy_cash_double_entry_journal")
+                == rowsBeforeForged,
+            "forged cashAfter wrote 0 cash journal rows");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+        P12EconomyService.clearArbitrageCache(db);
+      }
+    } finally {
+      try (var stream = Files.walk(dir)) {
+        for (Path p : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
+          Files.deleteIfExists(p);
+        }
       }
     }
   }

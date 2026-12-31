@@ -2586,16 +2586,6 @@ final class P12EntitlementTransactions {
     }
     long balanceAfter = creditAccountCashPointInTx(connection, accountId, claimedPoints);
     insertClaimHistoryInTx(connection, accountId, characterId, claimedPoints, balanceAfter, claimedCount, now);
-    CashShopStore.recordCashCreditJournalInTx(
-        connection,
-        P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
-        null,
-        accountId,
-        "p12_cashshop_rebate",
-        claimedPoints,
-        0L,
-        balanceAfter,
-        0L);
     return new P12EconomyService.RebateClaimResult(true, 0, claimedCount, claimedPoints, balanceAfter);
   }
 
@@ -2658,15 +2648,49 @@ final class P12EntitlementTransactions {
 
   private static long creditAccountCashPointInTx(
       Connection connection, long accountId, long deltaPoints) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("UPDATE account SET cash_point = cash_point + ? WHERE id = ?")) {
-      stmt.setLong(1, deltaPoints);
-      stmt.setLong(2, accountId);
-      if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Account not found for rebate credit");
+    if (deltaPoints <= 0L || deltaPoints > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Invalid rebate credit amount");
+    }
+    long currentBalance;
+    try (PreparedStatement read =
+        connection.prepareStatement("SELECT cash_point FROM account WHERE id = ?")) {
+      read.setLong(1, accountId);
+      try (ResultSet rows = read.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Account not found for rebate credit");
+        }
+        currentBalance = rows.getLong(1);
       }
     }
-    return readAccountCashPoint(connection, accountId);
+    if (currentBalance < 0L || currentBalance + deltaPoints > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Account cash balance would overflow");
+    }
+    try (PreparedStatement stmt =
+        connection.prepareStatement(
+            "UPDATE account SET cash_point = cash_point + ?"
+                + " WHERE id = ? AND cash_point >= 0 AND cash_point <= ?")) {
+      stmt.setLong(1, deltaPoints);
+      stmt.setLong(2, accountId);
+      stmt.setLong(3, Integer.MAX_VALUE - deltaPoints);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Account cash balance would overflow");
+      }
+    }
+    long balanceAfter = readAccountCashPoint(connection, accountId);
+    if (balanceAfter < 0L || balanceAfter > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Account cash balance would overflow");
+    }
+    org.jfzr.economy.zenith.CashPointJournal.credit(
+        connection,
+        P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
+        null,
+        accountId,
+        "cash_shop_rebate",
+        deltaPoints,
+        0L,
+        balanceAfter,
+        0L);
+    return balanceAfter;
   }
 
   private static void insertClaimHistoryInTx(
