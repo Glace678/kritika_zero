@@ -55,4 +55,20 @@ public enum CelestialEvent {
   public double wetnessOffset() {
     return wetnessOffset;
   }
+
+  public static CelestialEvent fromId(int id) {
+    CelestialEvent[] all = values();
+    if (id < 0 || id >= all.length) {
+      return NONE;
+    }
+    return all[id];
+  }
+
+  public static CelestialEvent fromLegacy(L022CelestialEvent legacy) {
+    return legacy == null ? NONE : legacy.toCanonical();
+  }
+
+  public L022CelestialEvent toLegacy() {
+    return L022CelestialEvent.fromCanonical(this);
+  }
 }

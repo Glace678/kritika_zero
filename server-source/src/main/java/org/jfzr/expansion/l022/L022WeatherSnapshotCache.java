@@ -22,15 +22,22 @@ public final class L022WeatherSnapshotCache {
   public static final long TRANSITION_BUCKET_MS = 1_000L;
   public static final long DEFAULT_TRANSITION_DURATION_MS = 15_000L;
   public static final int FRAME_MAGIC = 0x4C303232; // "L022"
-  public static final int FRAME_PROTOCOL_VERSION = 1;
+  public static final int FRAME_PROTOCOL_VERSION = 2;
+  public static final int FRAME_V2_PAYLOAD_LENGTH = 95;
   public static final long NO_PREVIEW_VERSION = 0L;
 
-  public record PreviewOverride(long previewVersion, Weather weather, long expiresAtEpochMs) {
+  public record PreviewOverride(
+      long previewVersion, Weather weather, CelestialEvent celestialEvent, long expiresAtEpochMs) {
     public PreviewOverride {
       Objects.requireNonNull(weather, "weather required");
+      celestialEvent = celestialEvent == null ? CelestialEvent.NONE : celestialEvent;
       if (previewVersion <= 0L) {
         throw new IllegalArgumentException("previewVersion must be positive");
       }
+    }
+
+    public PreviewOverride(long previewVersion, Weather weather, long expiresAtEpochMs) {
+      this(previewVersion, weather, CelestialEvent.NONE, expiresAtEpochMs);
     }
 
     public boolean isActiveAt(long epochMillis) {
@@ -46,6 +53,7 @@ public final class L022WeatherSnapshotCache {
     private final long snapshotVersion;
     private final long canonicalEpochMs;
     private final TownAtmosphere atmosphere;
+    private final L022ClampedAtmosphere clampedAtmosphere;
     private final Weather previousWeather;
     private final DayPhase dayPhase;
     private final float transitionProgress;
@@ -58,7 +66,7 @@ public final class L022WeatherSnapshotCache {
         long previewVersion,
         long snapshotVersion,
         long canonicalEpochMs,
-        TownAtmosphere atmosphere,
+        L022ClampedAtmosphere clampedAtmosphere,
         Weather previousWeather,
         DayPhase dayPhase,
         float transitionProgress,
@@ -69,7 +77,9 @@ public final class L022WeatherSnapshotCache {
       this.previewVersion = previewVersion;
       this.snapshotVersion = snapshotVersion;
       this.canonicalEpochMs = canonicalEpochMs;
-      this.atmosphere = Objects.requireNonNull(atmosphere, "atmosphere required");
+      this.clampedAtmosphere =
+          Objects.requireNonNull(clampedAtmosphere, "clampedAtmosphere required");
+      this.atmosphere = toTownAtmosphere(clampedAtmosphere);
       this.previousWeather = Objects.requireNonNull(previousWeather, "previousWeather required");
       this.dayPhase = Objects.requireNonNull(dayPhase, "dayPhase required");
       this.transitionProgress = transitionProgress;
@@ -102,6 +112,14 @@ public final class L022WeatherSnapshotCache {
 
     public TownAtmosphere atmosphere() {
       return atmosphere;
+    }
+
+    public L022ClampedAtmosphere clampedAtmosphere() {
+      return clampedAtmosphere;
+    }
+
+    public CelestialEvent celestialEvent() {
+      return clampedAtmosphere.celestialEvent();
     }
 
     public Weather previousWeather() {
@@ -156,6 +174,8 @@ public final class L022WeatherSnapshotCache {
   }
 
   private final TownWeatherClockService clockService;
+  private final L022CelestialAlmanacEngine almanacEngine;
+  private final L022SmoothAtmosphereBlender atmosphereBlender;
   private final long transitionDurationMs;
   private final LongFunction<PreviewOverride> previewProvider;
   private final AtomicReference<CachedWindowSnapshot> slot = new AtomicReference<>();
@@ -170,11 +190,33 @@ public final class L022WeatherSnapshotCache {
       TownWeatherClockService clockService,
       long transitionDurationMs,
       LongFunction<PreviewOverride> previewProvider) {
+    this(
+        clockService,
+        new L022CelestialAlmanacEngine(Objects.requireNonNull(clockService, "clockService required")),
+        null,
+        transitionDurationMs,
+        previewProvider);
+  }
+
+  public L022WeatherSnapshotCache(
+      TownWeatherClockService clockService,
+      L022CelestialAlmanacEngine almanacEngine,
+      L022SmoothAtmosphereBlender atmosphereBlender,
+      long transitionDurationMs,
+      LongFunction<PreviewOverride> previewProvider) {
     this.clockService = Objects.requireNonNull(clockService, "clockService required");
+    this.almanacEngine = Objects.requireNonNull(almanacEngine, "almanacEngine required");
     if (transitionDurationMs < 0L || transitionDurationMs > WEATHER_WINDOW_MS) {
       throw new IllegalArgumentException("transitionDurationMs must be in [0, WEATHER_WINDOW_MS]");
     }
     this.transitionDurationMs = transitionDurationMs;
+    if (atmosphereBlender != null) {
+      this.atmosphereBlender = atmosphereBlender;
+    } else if (transitionDurationMs > 0L) {
+      this.atmosphereBlender = new L022SmoothAtmosphereBlender(almanacEngine, transitionDurationMs);
+    } else {
+      this.atmosphereBlender = null;
+    }
     this.previewProvider = previewProvider;
   }
 
@@ -249,10 +291,12 @@ public final class L022WeatherSnapshotCache {
     long canonicalEpochMs = inTransition
         ? cacheBucket * TRANSITION_BUCKET_MS
         : windowIndex * WEATHER_WINDOW_MS + transitionDurationMs;
-    TownAtmosphere baseAtmo = clockService.sampleAt(canonicalEpochMs);
-    TownAtmosphere effectiveAtmo = applyPreviewIfPresent(baseAtmo, activePreview);
-    Weather prevWeather = clockService.weatherForWindow(windowIndex - 1L);
-    DayPhase dayPhase = clockService.dayPhaseAt(effectiveAtmo.gameHour());
+    L022ClampedAtmosphere baseClamped = sampleAuthoritativeAt(canonicalEpochMs);
+    L022ClampedAtmosphere effectiveClamped = applyPreviewIfPresent(baseClamped, activePreview);
+    Weather rawPrevWeather = clockService.weatherForWindow(windowIndex - 1L);
+    Weather prevWeather =
+        almanacEngine.gateWeather(rawPrevWeather, windowIndex - 1L, baseClamped.solarElevationDeg());
+    DayPhase dayPhase = clockService.dayPhaseAt(effectiveClamped.gameHour());
     float progress = computeTransitionProgress(canonicalEpochMs, inTransition);
     long previewVersion = activePreview == null ? NO_PREVIEW_VERSION : activePreview.previewVersion();
     long snapshotVersion = computeSnapshotVersion(windowIndex, cacheBucket, inTransition, previewVersion);
@@ -262,7 +306,7 @@ public final class L022WeatherSnapshotCache {
         inTransition,
         previewVersion,
         snapshotVersion,
-        effectiveAtmo,
+        effectiveClamped,
         prevWeather,
         dayPhase,
         progress);
@@ -273,28 +317,45 @@ public final class L022WeatherSnapshotCache {
         previewVersion,
         snapshotVersion,
         canonicalEpochMs,
-        effectiveAtmo,
+        effectiveClamped,
         prevWeather,
         dayPhase,
         progress,
         payload);
   }
 
-  private TownAtmosphere applyPreviewIfPresent(TownAtmosphere base, PreviewOverride preview) {
+  private L022ClampedAtmosphere sampleAuthoritativeAt(long canonicalEpochMs) {
+    if (atmosphereBlender != null) {
+      return atmosphereBlender.sampleAt(canonicalEpochMs);
+    }
+    return almanacEngine.sampleAt(canonicalEpochMs);
+  }
+
+  private static L022ClampedAtmosphere applyPreviewIfPresent(
+      L022ClampedAtmosphere base, PreviewOverride preview) {
     if (preview == null) {
       return base;
     }
-    Weather override = preview.weather();
-    double solarRad = ((base.gameHour() - 6.0) / 24.0) * 2.0 * Math.PI;
-    double daylight = 0.25 + 0.75 * Math.max(0.0, Math.sin(solarRad));
+    return L022CelestialAlmanacEngine.computeAtmosphere(
+        base.gameHour(), base.solarElevationDeg(), preview.weather(), preview.celestialEvent());
+  }
+
+  private static TownAtmosphere toTownAtmosphere(L022ClampedAtmosphere clamped) {
     return new TownAtmosphere(
-        base.gameHour(),
-        base.solarElevationDeg(),
-        override,
-        override.wetness,
-        daylight * override.tintR,
-        daylight * override.tintG,
-        daylight * override.tintB);
+        clamped.gameHour(),
+        clamped.solarElevationDeg(),
+        clamped.weather(),
+        clamped.surfaceWetness(),
+        clamped.ambientR(),
+        clamped.ambientG(),
+        clamped.ambientB());
+  }
+
+  public static CelestialEvent decodeCelestialEvent(byte[] payload) {
+    if (payload == null || payload.length < FRAME_V2_PAYLOAD_LENGTH) {
+      return CelestialEvent.NONE;
+    }
+    return CelestialEvent.fromId(payload[FRAME_V2_PAYLOAD_LENGTH - 1] & 0xFF);
   }
 
   private float computeTransitionProgress(long canonicalEpochMs, boolean inTransition) {
@@ -328,7 +389,7 @@ public final class L022WeatherSnapshotCache {
       boolean inTransition,
       long previewVersion,
       long snapshotVersion,
-      TownAtmosphere atmosphere,
+      L022ClampedAtmosphere atmosphere,
       Weather previousWeather,
       DayPhase dayPhase,
       float transitionProgress) {
@@ -357,6 +418,7 @@ public final class L022WeatherSnapshotCache {
     writer.f64(atmosphere.ambientG());
     writer.f64(atmosphere.ambientB());
     writer.f32(transitionProgress);
+    writer.u8(atmosphere.celestialEvent().ordinal());
     return writer.toByteArray();
   }
 }
