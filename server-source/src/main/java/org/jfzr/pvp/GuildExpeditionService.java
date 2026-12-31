@@ -24,6 +24,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -115,9 +116,10 @@ public final class GuildExpeditionService {
   private static final int MAX_BANNED_SKILLS = 10;
   private static final int SIEGE_AUTHORITY_BIT = 1;
 
-  public static final int AUTH_MASK_MASTER = 1;
-  public static final int AUTH_MASK_MANAGER = 2;
-  public static final int AUTH_MASK_NORMAL = 4;
+  public static final int AUTH_MASK_MASTER = GuildDao.AUTH_MASK_MASTER;
+  public static final int AUTH_MASK_MANAGER = GuildDao.AUTH_MASK_MANAGER;
+  public static final int AUTH_MASK_NORMAL = GuildDao.AUTH_MASK_NORMAL;
+  public static final int AUTH_MASK_ALL = GuildDao.AUTH_MASK_ALL;
 
   public static final int AUTH_KEY_KICK = 1;
   public static final int AUTH_KEY_NOTICE = 2;
@@ -126,6 +128,15 @@ public final class GuildExpeditionService {
   public static final int AUTH_KEY_SIEGE = 5;
   public static final int AUTH_KEY_DISTRIBUTE_DIA = 6;
   public static final int AUTH_KEY_MEMO = 7;
+
+  private static final int[] ORDERED_AUTH_KEYS = {
+    AUTH_KEY_KICK, AUTH_KEY_NOTICE, AUTH_KEY_PROMOTION, AUTH_KEY_RECRUIT,
+    AUTH_KEY_SIEGE, AUTH_KEY_DISTRIBUTE_DIA, AUTH_KEY_MEMO
+  };
+  private static final Set<Integer> VALID_AUTH_KEYS = Set.of(
+      AUTH_KEY_KICK, AUTH_KEY_NOTICE, AUTH_KEY_PROMOTION, AUTH_KEY_RECRUIT,
+      AUTH_KEY_SIEGE, AUTH_KEY_DISTRIBUTE_DIA, AUTH_KEY_MEMO);
+  private static final Set<Long> PENDING_AUTHORITY_REFRESH = ConcurrentHashMap.newKeySet();
 
   private static final int AUTH_MAP_FIELD_TAG = 53856;
   private static final int MAX_AUTH_ENTRIES = 64;
@@ -617,13 +628,12 @@ public final class GuildExpeditionService {
     if (!PvpMatchService.hasTable(conn, "guild_member") || !hasGuildMemberGradeColumn(conn)) {
       throw new BusinessRejectionException("Guild officer authority metadata unavailable");
     }
-    String sql = "SELECT 1 FROM guild_member "
-        + "WHERE character_id=? AND guild_id=? AND grade IN ('MASTER', 'MANAGER')";
+    String sql = "SELECT grade FROM guild_member WHERE character_id=? AND guild_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, actorCharacterId);
       ps.setInt(2, guildId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
+        if (!rs.next() || !hasAuthority(conn, guildId, rs.getString(1), AUTH_KEY_SIEGE)) {
           throw new BusinessRejectionException(
               "Character " + actorCharacterId + " lacks officer authority for guild " + guildId);
         }
@@ -1417,18 +1427,49 @@ public final class GuildExpeditionService {
     }
   }
 
+  public static boolean isValidAuthorityKey(int keyId) {
+    return VALID_AUTH_KEYS.contains(keyId);
+  }
+
+  public static boolean isValidAuthorityMask(int mask) {
+    return mask >= 0 && (mask & ~AUTH_MASK_ALL) == 0;
+  }
+
+  public static int defaultAuthorityMask(int keyId) {
+    if (keyId == AUTH_KEY_DISTRIBUTE_DIA) {
+      return AUTH_MASK_MASTER;
+    }
+    return AUTH_MASK_MASTER | AUTH_MASK_MANAGER;
+  }
+
+  public static Map<Integer, Integer> defaultAuthorityMatrix() {
+    TreeMap<Integer, Integer> defaults = new TreeMap<>();
+    for (int keyId : ORDERED_AUTH_KEYS) {
+      defaults.put(keyId, defaultAuthorityMask(keyId));
+    }
+    return defaults;
+  }
+
+  public static boolean hasAuthority(Connection conn, long guildId, String grade, int keyId)
+      throws SQLException {
+    boolean defaultManagerAllowed = (defaultAuthorityMask(keyId) & AUTH_MASK_MANAGER) != 0;
+    return GuildDao.hasAuthority(
+        conn, guildId, grade, authorityKeyName(keyId), defaultManagerAllowed);
+  }
+
+  public static boolean consumePendingAuthorityRefresh(long guildId) {
+    return guildId > 0L && PENDING_AUTHORITY_REFRESH.remove(guildId);
+  }
+
   public static List<Map<String, Object>> readGuildManagementAuthorityWire(
       Database db, long guildId) {
     if (db == null || guildId <= 0L) {
       return List.of();
     }
     try (Connection conn = db.open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
-        return List.of();
-      }
-      Map<Integer, Integer> persisted = loadAuthorityMap(conn, guildId);
-      List<Map<String, Object>> wire = new ArrayList<>(persisted.size());
-      for (Map.Entry<Integer, Integer> entry : persisted.entrySet()) {
+      Map<Integer, Integer> effective = readEffectiveAuthorityMap(conn, guildId);
+      List<Map<String, Object>> wire = new ArrayList<>(effective.size());
+      for (Map.Entry<Integer, Integer> entry : effective.entrySet()) {
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("Key", (long) entry.getKey());
         item.put("Value", (long) entry.getValue());
@@ -1438,6 +1479,18 @@ public final class GuildExpeditionService {
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read guild management authority", failure);
     }
+  }
+
+  private static Map<Integer, Integer> readEffectiveAuthorityMap(Connection conn, long guildId)
+      throws SQLException {
+    if (guildId <= 0L) {
+      return Map.of();
+    }
+    if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
+      return defaultAuthorityMatrix();
+    }
+    Map<Integer, Integer> persisted = loadAuthorityMap(conn, guildId);
+    return persisted.isEmpty() ? defaultAuthorityMatrix() : persisted;
   }
 
   private record DistributeDiaRequest(int targetCharacterId, long amount, String requestKey) {}
@@ -1578,20 +1631,7 @@ public final class GuildExpeditionService {
   }
 
   private static boolean canDistributeDia(Connection conn, ActorGuild actor) throws SQLException {
-    if ("MASTER".equals(actor.grade())) {
-      return true;
-    }
-    if (!"MANAGER".equals(actor.grade())) {
-      return false;
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT granted_mask FROM guild_management_authority WHERE guild_id=? AND authority_key=?")) {
-      ps.setInt(1, actor.guildId());
-      ps.setString(2, authorityKeyName(AUTH_KEY_DISTRIBUTE_DIA));
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() && (rs.getInt(1) & AUTH_MASK_MANAGER) != 0;
-      }
-    }
+    return hasAuthority(conn, actor.guildId(), actor.grade(), AUTH_KEY_DISTRIBUTE_DIA);
   }
 
   private static boolean isGuildMember(Connection conn, int guildId, int targetCharacterId)
@@ -1687,27 +1727,51 @@ public final class GuildExpeditionService {
       P12WaveStateDao dao, int actorCharacterId, byte[] body, Map<String, Object> overrides) {
     Map<Integer, Integer> requested = parseUpdateAuthorityRequest(body);
     if (requested == null || requested.isEmpty() || actorCharacterId <= 0) {
-      rejectAuthorityUpdate(overrides);
+      rejectAuthorityUpdate(dao, actorCharacterId, overrides);
       return;
     }
     try {
+      long[] updatedGuildId = new long[1];
       Map<Integer, Integer> persisted = dao.runAtomic(true, conn -> {
         ensureSchema(conn);
         ActorGuild actor = loadAuthorizedActor(conn, actorCharacterId, true);
         upsertAuthorityEntries(conn, actor.guildId(), requested, System.currentTimeMillis());
+        updatedGuildId[0] = actor.guildId();
         return loadAuthorityMap(conn, actor.guildId());
       });
+      if (updatedGuildId[0] > 0L) {
+        PENDING_AUTHORITY_REFRESH.add(updatedGuildId[0]);
+      }
       overrides.put("Result", 0);
       overrides.put("ManagementAuthorityList", toAuthorityContainerPayload(persisted));
       overrides.remove("zenith.suppressUnresolvedReply");
     } catch (BusinessRejectionException rejected) {
-      rejectAuthorityUpdate(overrides);
+      rejectAuthorityUpdate(dao, actorCharacterId, overrides);
     }
   }
 
-  private static void rejectAuthorityUpdate(Map<String, Object> overrides) {
+  private static void rejectAuthorityUpdate(
+      P12WaveStateDao dao, int actorCharacterId, Map<String, Object> overrides) {
+    Map<Integer, Integer> current = readCurrentAuthorityMapReadOnly(dao, actorCharacterId);
     overrides.put("Result", 1);
-    overrides.put("zenith.suppressUnresolvedReply", true);
+    overrides.put("ManagementAuthorityList", toAuthorityContainerPayload(current));
+    overrides.remove("zenith.suppressUnresolvedReply");
+  }
+
+  private static Map<Integer, Integer> readCurrentAuthorityMapReadOnly(
+      P12WaveStateDao dao, int actorCharacterId) {
+    if (dao == null || actorCharacterId <= 0) {
+      return Map.of();
+    }
+    try (Connection conn = dao.database().open()) {
+      long guildId = lookupReadOnlyGuildId(conn, actorCharacterId);
+      if (guildId <= 0L) {
+        return Map.of();
+      }
+      return readEffectiveAuthorityMap(conn, guildId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read current guild management authority", failure);
+    }
   }
 
   private static Map<Integer, Integer> parseUpdateAuthorityRequest(byte[] body) {
@@ -1731,7 +1795,7 @@ public final class GuildExpeditionService {
     for (int i = 0; i < count; i++) {
       int keyId = (int) reader.u32();
       int mask = (int) reader.u32();
-      if (keyId <= 0 || mask < 0) {
+      if (!isValidAuthorityKey(keyId) || !isValidAuthorityMask(mask)) {
         return null;
       }
       result.put(keyId, mask);
@@ -2151,12 +2215,7 @@ public final class GuildExpeditionService {
   private static GuildMemberContext requireSiegeOfficer(Connection conn, int characterId)
       throws SQLException {
     GuildMemberContext ctx = requireSiegeMember(conn, characterId);
-    boolean isMaster = "MASTER".equalsIgnoreCase(ctx.grade());
-    boolean isManager = "MANAGER".equalsIgnoreCase(ctx.grade());
-    if (!isMaster && !isManager) {
-      throw new BusinessRejectionException("UNAUTHORIZED");
-    }
-    if (isManager && !hasManagerSiegeAuthority(conn, ctx.guildId())) {
+    if (!hasAuthority(conn, ctx.guildId(), ctx.grade(), AUTH_KEY_SIEGE)) {
       throw new BusinessRejectionException("UNAUTHORIZED");
     }
     return ctx;
@@ -2199,21 +2258,6 @@ public final class GuildExpeditionService {
       }
     }
     return DEFAULT_MIN_SIEGE_GUILD_LEVEL;
-  }
-
-  private static boolean hasManagerSiegeAuthority(Connection conn, int guildId)
-      throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
-      return true;
-    }
-    String sql = "SELECT granted_mask FROM guild_management_authority "
-        + "WHERE guild_id=? AND authority_key='SIEGE' LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, guildId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return !rs.next() || (rs.getInt(1) & AUTH_MASK_MANAGER) != 0;
-      }
-    }
   }
 
   private static long lookupReadOnlyGuildId(Connection conn, int characterId) throws SQLException {
@@ -2621,7 +2665,7 @@ public final class GuildExpeditionService {
       if (actor.novice()) {
         return 2;
       }
-      if (!"MASTER".equals(actor.grade()) && !"MANAGER".equals(actor.grade())) {
+      if (!hasAuthority(conn, actor.guildId(), actor.grade(), AUTH_KEY_SIEGE)) {
         return 5;
       }
       ensureGuildBossSchema(conn);

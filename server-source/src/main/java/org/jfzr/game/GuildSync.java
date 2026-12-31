@@ -138,7 +138,7 @@ public final class GuildSync {
         "Siege",
         siege.stats(),
         "GuildManagementAuthorityList",
-        inputGuild == null
+        inputGuild == null || inputGuild.novice()
             ? List.of()
             : org.jfzr.pvp.GuildExpeditionService.readGuildManagementAuthorityWire(
                 gameContext.database(), inputGuild.oid()),
@@ -278,6 +278,14 @@ public final class GuildSync {
         QuestCodec.readString(reader);
         if (reader.u32() == 0L) {
           publish(context, session);
+        }
+      }
+      case 0x976E -> {
+        GuildDao.Guild guild = new GuildDao(context.database()).current(session.characterId());
+        if (guild != null
+            && !guild.novice()
+            && org.jfzr.pvp.GuildExpeditionService.consumePendingAuthorityRefresh(guild.oid())) {
+          refreshGuild(context, guild.oid());
         }
       }
     }
