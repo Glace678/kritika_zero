@@ -250,7 +250,7 @@ final class QuestAvailabilityIndex {
                   && QuestRuntimeDao.meaningful(field))
           && !QuestNpcScope.hasUnsupportedType(complete)
           && !QuestCollectionProgress.hasUnsupportedHitCondition(complete);
-      return new AcceptRule(id, category, QuestRulesDao.repeatCount(accept),
+      return new AcceptRule(id, category, QuestRulesDao.repeatCount(accept, root),
           Set.copyOf(accept.child("Classes").strings()),
           bounds == null || !validLevel ? Double.NEGATIVE_INFINITY : bounds[0],
           bounds == null || !validLevel ? Double.POSITIVE_INFINITY : bounds[1],
