@@ -54,9 +54,19 @@ public final class BattlePassRewardService {
   public record SeasonConfig(
       String seasonId, int maxStep, int maxGrade, long startEpochSeconds, long endEpochSeconds) {
     public SeasonConfig(String seasonId, int maxStep, int maxGrade) {
-      this(seasonId, maxStep, maxGrade, 1L, Long.MAX_VALUE);
+      this(seasonId, maxStep, maxGrade, 0L, 0L);
+    }
+
+    public long startedAt() {
+      return startEpochSeconds;
+    }
+
+    public long endedAt() {
+      return endEpochSeconds;
     }
   }
+
+  private record EntitlementMatch(String productKey, boolean alreadyBound) {}
 
   record SeasonPurchaseTarget(String seasonId, long expiresAtMillis) {}
 
@@ -75,10 +85,20 @@ public final class BattlePassRewardService {
 
   public static void configureSeason(
       P12WaveStateDao stateDao, String seasonId, boolean active, int maxStep, int maxGrade) {
+    configureSeason(stateDao, seasonId, active, maxStep, maxGrade, null);
+  }
+
+  public static void configureSeason(
+      P12WaveStateDao stateDao,
+      String seasonId,
+      boolean active,
+      int maxStep,
+      int maxGrade,
+      Long startedAtEpochSeconds) {
     stateDao.runAtomic(
         true,
         conn -> {
-          configureSeason(conn, seasonId, active, maxStep, maxGrade);
+          configureSeason(conn, seasonId, active, maxStep, maxGrade, startedAtEpochSeconds);
           return null;
         });
   }
@@ -86,44 +106,82 @@ public final class BattlePassRewardService {
   public static void configureSeason(
       Connection conn, String seasonId, boolean active, int maxStep, int maxGrade)
       throws SQLException {
+    configureSeason(conn, seasonId, active, maxStep, maxGrade, null);
+  }
+
+  public static void configureSeason(
+      Connection conn,
+      String seasonId,
+      boolean active,
+      int maxStep,
+      int maxGrade,
+      Long startedAtEpochSeconds)
+      throws SQLException {
     String cleanSeason = requireSeason(seasonId);
     if (maxStep < 1 || maxStep > MAX_STEP || maxGrade < FREE_GRADE || maxGrade > MAX_GRADE) {
       throw new IllegalArgumentException("Invalid battle pass season limits");
     }
-    if (hasSeasonWindowColumns(conn)) {
+    if (startedAtEpochSeconds != null && startedAtEpochSeconds < 0L) {
+      throw new IllegalArgumentException("startedAtEpochSeconds must be non-negative");
+    }
+    ensureSeasonWindowColumns(conn);
+    long nowSec = System.currentTimeMillis() / 1000L;
+    long insertStartedAt = startedAtEpochSeconds != null ? startedAtEpochSeconds : nowSec;
+    long insertEndedAt = active ? 0L : nowSec;
+    boolean hasEndsAt = TradeModels.columnExists(conn, "battle_pass_season", "ends_at");
+    String startedAtUpdate =
+        startedAtEpochSeconds != null
+            ? "started_at=excluded.started_at,"
+            : "started_at=CASE WHEN battle_pass_season.started_at IS NOT NULL "
+                + "AND battle_pass_season.started_at > 0 "
+                + "THEN battle_pass_season.started_at ELSE excluded.started_at END,";
+    String endedAtUpdate =
+        "ended_at=CASE WHEN excluded.active = 1 THEN 0 "
+            + "WHEN battle_pass_season.ended_at IS NOT NULL AND battle_pass_season.ended_at > 0 "
+            + "THEN battle_pass_season.ended_at ELSE excluded.updated_at END,";
+    if (hasEndsAt) {
+      long anchorStart = insertStartedAt > 0L ? insertStartedAt : nowSec;
+      long insertEndsAt = anchorStart + DEFAULT_SEASON_DURATION_SECONDS;
       String sql =
           "INSERT INTO battle_pass_season"
-              + "(season_id,active,max_step,max_grade,started_at,ends_at,updated_at) "
-              + "VALUES(?,?,?,?,unixepoch(),unixepoch() + ?,unixepoch()) "
+              + "(season_id,active,max_step,max_grade,started_at,ended_at,ends_at,updated_at) "
+              + "VALUES(?,?,?,?,?,?,?,?) "
               + "ON CONFLICT(season_id) DO UPDATE SET "
               + "active=excluded.active,max_step=excluded.max_step,max_grade=excluded.max_grade,"
-              + "started_at=COALESCE(battle_pass_season.started_at,battle_pass_season.updated_at,"
-              + "excluded.started_at),"
-              + "ends_at=COALESCE(battle_pass_season.ends_at,"
-              + "COALESCE(battle_pass_season.started_at,battle_pass_season.updated_at,"
-              + "excluded.started_at) + ?,excluded.ends_at),"
+              + startedAtUpdate
+              + endedAtUpdate
+              + "ends_at=COALESCE(battle_pass_season.ends_at,excluded.ends_at),"
               + "updated_at=excluded.updated_at";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setString(1, cleanSeason);
         ps.setInt(2, active ? 1 : 0);
         ps.setInt(3, maxStep);
         ps.setInt(4, maxGrade);
-        ps.setLong(5, DEFAULT_SEASON_DURATION_SECONDS);
-        ps.setLong(6, DEFAULT_SEASON_DURATION_SECONDS);
+        ps.setLong(5, insertStartedAt);
+        ps.setLong(6, insertEndedAt);
+        ps.setLong(7, insertEndsAt);
+        ps.setLong(8, nowSec);
         ps.executeUpdate();
       }
       return;
     }
     String sql =
-        "INSERT INTO battle_pass_season(season_id,active,max_step,max_grade,updated_at) "
-            + "VALUES(?,?,?,?,unixepoch()) ON CONFLICT(season_id) DO UPDATE SET "
+        "INSERT INTO battle_pass_season"
+            + "(season_id,active,max_step,max_grade,started_at,ended_at,updated_at) "
+            + "VALUES(?,?,?,?,?,?,?) "
+            + "ON CONFLICT(season_id) DO UPDATE SET "
             + "active=excluded.active,max_step=excluded.max_step,max_grade=excluded.max_grade,"
+            + startedAtUpdate
+            + endedAtUpdate
             + "updated_at=excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, cleanSeason);
       ps.setInt(2, active ? 1 : 0);
       ps.setInt(3, maxStep);
       ps.setInt(4, maxGrade);
+      ps.setLong(5, insertStartedAt);
+      ps.setLong(6, insertEndedAt);
+      ps.setLong(7, nowSec);
       ps.executeUpdate();
     }
   }
@@ -179,6 +237,9 @@ public final class BattlePassRewardService {
       throw new IllegalArgumentException("Invalid battle pass grade unlock");
     }
     String targetSeason = resolveUnlockTargetSeason(conn, cleanSeason);
+    if (maxGrade > FREE_GRADE || royalUnlocked) {
+      bindActivePaidEntitlement(conn, characterId, targetSeason, System.currentTimeMillis());
+    }
     String sql =
         "INSERT INTO battle_pass_progress"
             + "(character_id,season_id,unlocked_step,max_unlocked_grade,royal_unlocked,updated_at) "
@@ -210,32 +271,148 @@ public final class BattlePassRewardService {
 
   static boolean hasActivePaidEntitlement(
       Connection conn, long characterId, String seasonId, long nowMillis) throws SQLException {
+    return findEligiblePaidEntitlement(conn, characterId, seasonId, nowMillis) != null;
+  }
+
+  static boolean bindActivePaidEntitlement(
+      Connection conn, long characterId, String seasonId, long nowMillis) throws SQLException {
     if (characterId <= 0L
         || seasonId == null
         || seasonId.isBlank()
         || !TradeModels.tableExists(conn, "p12_cashshop_entitlement")) {
       return false;
     }
-    String escapedSeason = escapeLikeLiteral(seasonId.trim());
+    ensureEntitlementBindingTable(conn);
     String cleanSeason = seasonId.trim();
-    String sql =
-        "SELECT 1 FROM p12_cashshop_entitlement "
-            + "WHERE character_id = ? "
-            + "AND (product_key LIKE ? ESCAPE '\\' OR product_key = 'battle_pass:' || ?) "
-            + "AND quantity > 0 AND (expires_at = 0 OR expires_at > ?) LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+    EntitlementMatch match = findEligiblePaidEntitlement(conn, characterId, cleanSeason, nowMillis);
+    if (match == null) {
+      return false;
+    }
+    if (match.alreadyBound()) {
+      return true;
+    }
+    String insertSql =
+        "INSERT OR IGNORE INTO battle_pass_entitlement_binding"
+            + "(character_id,product_key,season_id,bound_at) VALUES(?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
       ps.setLong(1, characterId);
-      ps.setString(2, "battle_pass:" + escapedSeason + ":%");
+      ps.setString(2, match.productKey());
       ps.setString(3, cleanSeason);
       ps.setLong(4, nowMillis);
+      ps.executeUpdate();
+    }
+    return isBoundToSeason(conn, characterId, match.productKey(), cleanSeason);
+  }
+
+  private static EntitlementMatch findEligiblePaidEntitlement(
+      Connection conn, long characterId, String seasonId, long nowMillis) throws SQLException {
+    if (characterId <= 0L
+        || seasonId == null
+        || seasonId.isBlank()
+        || !TradeModels.tableExists(conn, "p12_cashshop_entitlement")) {
+      return null;
+    }
+    String cleanSeason = seasonId.trim();
+    boolean hasBindingTable = TradeModels.tableExists(conn, "battle_pass_entitlement_binding");
+    String sql =
+        hasBindingTable
+            ? "SELECT e.product_key, b.season_id FROM p12_cashshop_entitlement e "
+                + "LEFT JOIN battle_pass_entitlement_binding b "
+                + "ON b.character_id = e.character_id AND b.product_key = e.product_key "
+                + "WHERE e.character_id = ? AND e.product_key LIKE 'battle_pass:%' "
+                + "AND e.quantity > 0 AND (e.expires_at = 0 OR e.expires_at > ?) "
+                + "ORDER BY e.product_key ASC"
+            : "SELECT product_key, NULL FROM p12_cashshop_entitlement "
+                + "WHERE character_id = ? AND product_key LIKE 'battle_pass:%' "
+                + "AND quantity > 0 AND (expires_at = 0 OR expires_at > ?) "
+                + "ORDER BY product_key ASC";
+    EntitlementMatch scopedUnbound = null;
+    EntitlementMatch unscopedUnbound = null;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, nowMillis);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
+        while (rs.next()) {
+          String productKey = rs.getString(1);
+          String boundSeason = rs.getString(2);
+          if (boundSeason != null && !boundSeason.equals(cleanSeason)) {
+            continue;
+          }
+          String embeddedSeason = extractEmbeddedSeason(productKey);
+          if (embeddedSeason != null && !embeddedSeason.equals(cleanSeason)) {
+            continue;
+          }
+          if (cleanSeason.equals(boundSeason)) {
+            return new EntitlementMatch(productKey, true);
+          }
+          if (embeddedSeason != null && scopedUnbound == null) {
+            scopedUnbound = new EntitlementMatch(productKey, false);
+          } else if (embeddedSeason == null && unscopedUnbound == null) {
+            unscopedUnbound = new EntitlementMatch(productKey, false);
+          }
+        }
+      }
+    }
+    return scopedUnbound != null ? scopedUnbound : unscopedUnbound;
+  }
+
+  private static String extractEmbeddedSeason(String productKey) {
+    if (productKey == null || !productKey.startsWith("battle_pass:")) {
+      return null;
+    }
+    String suffix = productKey.substring("battle_pass:".length());
+    int sep = suffix.indexOf(':');
+    if (sep <= 0) {
+      return null;
+    }
+    return suffix.substring(0, sep).trim();
+  }
+
+  private static boolean isBoundToSeason(
+      Connection conn, long characterId, String productKey, String seasonId) throws SQLException {
+    String sql =
+        "SELECT season_id FROM battle_pass_entitlement_binding "
+            + "WHERE character_id = ? AND product_key = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, productKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && seasonId.equals(rs.getString(1));
       }
     }
   }
 
-  private static String escapeLikeLiteral(String raw) {
-    return raw.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+  private static void ensureSeasonWindowColumns(Connection conn) throws SQLException {
+    if (!TradeModels.tableExists(conn, "battle_pass_season")) {
+      return;
+    }
+    if (!TradeModels.columnExists(conn, "battle_pass_season", "started_at")) {
+      try (PreparedStatement ps =
+          conn.prepareStatement(
+              "ALTER TABLE battle_pass_season ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0")) {
+        ps.executeUpdate();
+      }
+    }
+    if (!TradeModels.columnExists(conn, "battle_pass_season", "ended_at")) {
+      try (PreparedStatement ps =
+          conn.prepareStatement(
+              "ALTER TABLE battle_pass_season ADD COLUMN ended_at INTEGER NOT NULL DEFAULT 0")) {
+        ps.executeUpdate();
+      }
+    }
+  }
+
+  private static void ensureEntitlementBindingTable(Connection conn) throws SQLException {
+    String ddl =
+        "CREATE TABLE IF NOT EXISTS battle_pass_entitlement_binding ("
+            + "character_id INTEGER NOT NULL,"
+            + "product_key TEXT NOT NULL,"
+            + "season_id TEXT NOT NULL,"
+            + "bound_at INTEGER NOT NULL,"
+            + "PRIMARY KEY (character_id, product_key))";
+    try (PreparedStatement ps = conn.prepareStatement(ddl)) {
+      ps.executeUpdate();
+    }
   }
 
   public static DailySyncResult syncProgressFromDailyTodo(
@@ -290,7 +467,9 @@ public final class BattlePassRewardService {
             ? readProgress(conn, (int) characterId, seasonId)
             : new ProgressRow(0, FREE_GRADE, false);
     boolean paidEntitlementActive =
-        characterId > 0L && hasActivePaidEntitlement(conn, characterId, seasonId, nowMillis);
+        active != null
+            && characterId > 0L
+            && hasActivePaidEntitlement(conn, characterId, seasonId, nowMillis);
     int effectiveGrade =
         (paidEntitlementActive && progress.royalUnlocked())
             ? Math.max(FREE_GRADE, progress.maxUnlockedGrade())
@@ -386,7 +565,7 @@ public final class BattlePassRewardService {
       code = RESULT_GRADE_LOCKED;
     } else if (grade > FREE_GRADE
         && (!progress.royalUnlocked()
-            || !hasActivePaidEntitlement(conn, characterId, season.seasonId(), nowMillis))) {
+            || !bindActivePaidEntitlement(conn, characterId, season.seasonId(), nowMillis))) {
       code = RESULT_GRADE_LOCKED;
     } else if (step > season.maxStep() || step > progress.unlockedStep()) {
       code = RESULT_STEP_LOCKED;
@@ -530,8 +709,58 @@ public final class BattlePassRewardService {
   }
 
   static SeasonConfig resolveActiveSeason(Connection conn) throws SQLException {
-    return org.jfzr.redteam.guards.L069_BattlePassGuard.resolveActiveUnexpiredSeason(
-        conn, System.currentTimeMillis() / 1000L);
+    SeasonConfig active =
+        L069_BattlePassGuard.resolveActiveUnexpiredSeason(
+            conn, System.currentTimeMillis() / 1000L);
+    if (active == null) {
+      return null;
+    }
+    return enrichSeasonWindow(conn, active);
+  }
+
+  private static SeasonConfig enrichSeasonWindow(Connection conn, SeasonConfig season)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "battle_pass_season")) {
+      return season;
+    }
+    boolean hasStarted = TradeModels.columnExists(conn, "battle_pass_season", "started_at");
+    boolean hasEnded = TradeModels.columnExists(conn, "battle_pass_season", "ended_at");
+    boolean hasEnds = TradeModels.columnExists(conn, "battle_pass_season", "ends_at");
+    if (!hasStarted && !hasEnded && !hasEnds) {
+      return season;
+    }
+    String startExpr = hasStarted ? "COALESCE(started_at, 0)" : "0";
+    String endedExpr = hasEnded ? "COALESCE(ended_at, 0)" : "0";
+    String endsExpr = hasEnds ? "COALESCE(ends_at, 0)" : "0";
+    String sql =
+        "SELECT "
+            + startExpr
+            + ", "
+            + endedExpr
+            + ", "
+            + endsExpr
+            + " FROM battle_pass_season WHERE season_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, season.seasonId());
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return season;
+        }
+        long startedAt = Math.max(0L, rs.getLong(1));
+        long endedAt = Math.max(0L, rs.getLong(2));
+        long endsAt = Math.max(0L, rs.getLong(3));
+        long effectiveEnd = resolveEffectiveEnd(endedAt, endsAt);
+        return new SeasonConfig(
+            season.seasonId(), season.maxStep(), season.maxGrade(), startedAt, effectiveEnd);
+      }
+    }
+  }
+
+  private static long resolveEffectiveEnd(long endedAt, long endsAt) {
+    if (endedAt > 0L && endsAt > 0L) {
+      return Math.min(endedAt, endsAt);
+    }
+    return endedAt > 0L ? endedAt : endsAt;
   }
 
   private static int readClaimedDailyPoints(
@@ -539,18 +768,23 @@ public final class BattlePassRewardService {
     if (characterId <= 0L || season == null || !TradeModels.tableExists(conn, "p4_daily_mission")) {
       return 0;
     }
-    long windowStart = Math.max(1L, season.startEpochSeconds());
-    long windowEnd = season.endEpochSeconds();
-    if (windowEnd <= windowStart) {
+    long windowStart = Math.max(1L, season.startedAt());
+    long windowEnd = season.endedAt();
+    if (windowEnd > 0L && windowEnd < windowStart) {
       return 0;
     }
     String sql =
-        "SELECT COALESCE(SUM(points), 0) FROM p4_daily_mission "
-            + "WHERE owner = ? AND claimed_at >= ? AND claimed_at < ?";
+        windowEnd > 0L
+            ? "SELECT COALESCE(SUM(points), 0) FROM p4_daily_mission "
+                + "WHERE owner = ? AND claimed_at >= ? AND claimed_at <= ?"
+            : "SELECT COALESCE(SUM(points), 0) FROM p4_daily_mission "
+                + "WHERE owner = ? AND claimed_at >= ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, windowStart);
-      ps.setLong(3, windowEnd);
+      if (windowEnd > 0L) {
+        ps.setLong(3, windowEnd);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         long total = rs.next() ? rs.getLong(1) : 0L;
         return (int) Math.max(0L, Math.min(Integer.MAX_VALUE, total));

@@ -71,7 +71,7 @@ public final class BattlePassRoyalAndReturnRegression {
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
               + "1,'Event_Bind_EnhanceStone','MATERIAL_TAB',999,999,'NORMAL',0,'','1','','','')");
-      for (int id = 101; id <= 125; id++) {
+      for (int id = 101; id <= 126; id++) {
         st.execute(
             "INSERT INTO account(id,login,cash_point) VALUES(" + id + ",'bp_user_" + id + "',2000)");
         st.execute(
@@ -145,19 +145,24 @@ public final class BattlePassRoyalAndReturnRegression {
   }
 
   private void testActiveEntitlementRoyalAccepted() throws Exception {
-    Session legacyEternal = offlineSession(102, 1002);
+    Session permanent = offlineSession(102, 1002);
     dao.grantEntitlement(102, "battle_pass:1001", 1, 0L);
-    dao.grantEntitlement(102, "battle_pass:S1:1001", 1, 0L);
-    Map<String, Object> legacyReply = decodeSingleReply(legacyEternal, OP_ROYAL, EMPTY);
+    Map<String, Object> permReply = decodeSingleReply(permanent, OP_ROYAL, EMPTY);
     check(
-        intVal(legacyReply, "Result") == 1,
-        "legacy unscoped or zero-expiry battle_pass entitlement must be rejected");
+        intVal(permReply, "Result") == 0,
+        "unbound permanent battle_pass entitlement activates first season S1");
+    check(
+        longVal(permReply, "RoyalPlayerSerial") == 1002L,
+        "permanent entitlement 0xF250 RoyalPlayerSerial=1002");
+    check(
+        "SELECTED".equals(dao.loadProgressionValue(102, "battle_pass_royal", "")),
+        "permanent entitlement writes battle_pass_royal=SELECTED");
     check(
         countRows(
-                "SELECT count(*) FROM p12_progression_state "
-                    + "WHERE character_id=102 AND state_key='battle_pass_royal'")
-            == 0,
-        "rejected zero-expiry entitlement must not write battle_pass_royal");
+                "SELECT count(*) FROM battle_pass_entitlement_binding "
+                    + "WHERE character_id=102 AND product_key='battle_pass:1001' AND season_id='S1'")
+            == 1,
+        "permanent entitlement is atomically bound to first season S1");
 
     Session future = offlineSession(103, 1003);
     dao.grantEntitlement(103, "battle_pass:S1:2002", 1, System.currentTimeMillis() + 3_600_000L);
@@ -716,7 +721,8 @@ public final class BattlePassRoyalAndReturnRegression {
 
   private void testRoyalSelectSyncsDailyPointsAndPush() throws Exception {
     ensureDailyMissionTable();
-    insertDailyMission(116L, "daily_r1", "2026-12-29", 1_700_000_000L, 1_700_000_300L, 520);
+    long nowSec = System.currentTimeMillis() / 1000L;
+    insertDailyMission(116L, "daily_r1", "2026-12-29", nowSec, nowSec + 10L, 520);
     dao.grantEntitlement(116, "battle_pass:S1:4001", 1, System.currentTimeMillis() + 3_600_000L);
     Session royalUser = offlineSession(116, 1016);
 
@@ -930,7 +936,8 @@ public final class BattlePassRoyalAndReturnRegression {
   private void testOnlineChannelEmitsSyncPushAndDowngradesOnExpiry() throws Exception {
     ensureDailyMissionTable();
     long now = System.currentTimeMillis();
-    insertDailyMission(124L, "daily_online_1", "2026-12-29", 1_700_000_000L, 1_700_000_500L, 520);
+    long nowSec = now / 1000L;
+    insertDailyMission(124L, "daily_online_1", "2026-12-29", nowSec, nowSec + 10L, 520);
     dao.grantEntitlement(124, "battle_pass:6001", 1, now + 3_600_000L);
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
@@ -1157,50 +1164,62 @@ public final class BattlePassRoyalAndReturnRegression {
     long nowSec = System.currentTimeMillis() / 1000L;
     long nowMillis = nowSec * 1000L;
 
-    BattlePassRewardService.configureSeason(dao, "S1", true, 50, 2);
+    BattlePassRewardService.configureSeason(dao, "S1", true, 50, 2, nowSec - 7_200L);
     BattlePassRewardService.configureSeason(dao, "S2", false, 50, 2);
-    execUpdate(
-        "UPDATE battle_pass_season SET started_at=?, ends_at=" + (nowSec + 86_400L)
-            + " WHERE season_id='S1'",
-        nowSec - 7_200L);
 
-    Session veteran = offlineSession(124, 1024);
-    dao.grantEntitlement(124, "battle_pass:S1:8001", 1, nowMillis + 86_400_000L);
-    dao.grantEntitlement(124, "battle_pass:8002", 1, 0L);
-    insertDailyMission(124L, "s1_daily_hist", "2026-12-28", nowSec - 3_700L, nowSec - 3_600L, 5000);
+    Session veteran = offlineSession(126, 1026);
+    dao.grantEntitlement(126, "battle_pass:4001", 1, 0L);
+    insertDailyMission(126L, "s1_daily_hist", "2026-12-28", nowSec - 3_700L, nowSec - 3_600L, 5000);
+
+    Map<String, Object> s1Royal = decodeSingleReply(veteran, OP_ROYAL, EMPTY);
+    check(intVal(s1Royal, "Result") == 0, "permanent battle_pass:4001 activates S1 royal");
+    check(
+        countRows(
+                "SELECT count(*) FROM battle_pass_entitlement_binding "
+                    + "WHERE character_id=126 AND product_key='battle_pass:4001' AND season_id='S1'")
+            == 1,
+        "battle_pass:4001 bound to S1 on first activation");
 
     BattlePassRewardService.configureSeason(dao, "S1", false, 50, 2);
-    BattlePassRewardService.configureSeason(dao, "S2", true, 50, 2);
-    execUpdate(
-        "UPDATE battle_pass_season SET started_at=?, ends_at=" + (nowSec + 86_400L)
-            + " WHERE season_id='S2'",
-        nowSec - 60L);
+    check(
+        queryLong("SELECT ended_at FROM battle_pass_season WHERE season_id='S1'") > 0L,
+        "deactivating S1 records ended_at epoch seconds");
+    BattlePassRewardService.configureSeason(dao, "S2", true, 50, 2, nowSec - 60L);
+    check(
+        queryLong("SELECT ended_at FROM battle_pass_season WHERE season_id='S2'") == 0L,
+        "activating S2 resets ended_at to 0");
 
-    long goldBefore = queryGold(124);
+    long goldBefore = queryGold(126);
     long stonesBefore =
         countRows(
             "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
-                + "WHERE character_id=124 AND item_id='Event_Bind_EnhanceStone'");
+                + "WHERE character_id=126 AND item_id='Event_Bind_EnhanceStone'");
+
+    BattlePassRewardService.DailySyncResult s2InitialSync =
+        BattlePassRewardService.syncProgressFromDailyTodo(dao, 126L, null);
+    check(
+        s2InitialSync.bpPoints() == 0 && s2InitialSync.unlockedStep() == 0,
+        "S2 initial sync ignores S1 daily points and reports bp=0, unlockedStep=0");
 
     Map<String, Object> crossRoyal = decodeSingleReply(veteran, OP_ROYAL, EMPTY);
-    check(intVal(crossRoyal, "Result") == 1, "S1/unscoped entitlement must not unlock S2 0xF250");
+    check(intVal(crossRoyal, "Result") == 1, "S1-bound permanent entitlement must not unlock S2 0xF250");
     check(longVal(crossRoyal, "RoyalPlayerSerial") == 0L, "cross-season 0xF250 RoyalPlayerSerial=0");
     check(
         countRows(
                 "SELECT count(*) FROM battle_pass_progress "
-                    + "WHERE character_id=124 AND season_id='S2' AND royal_unlocked=1")
+                    + "WHERE character_id=126 AND season_id='S2' AND royal_unlocked=1")
             == 0,
         "cross-season 0xF250 must not unlock S2 paid grade");
 
-    byte[] paidStep50 = new PacketWriter().u32(2).u32(50).toByteArray();
-    Map<String, Object> crossPaid = invokeDirect(veteran, 124, OP_REWARD, paidStep50);
+    byte[] paidStep1 = new PacketWriter().u32(2).u32(1).toByteArray();
+    Map<String, Object> crossPaid = invokeDirect(veteran, 126, OP_REWARD, paidStep1);
     check(
         intVal(crossPaid, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
             && Boolean.FALSE.equals(crossPaid.get("RewardGranted")),
-        "S1 entitlement must return RESULT_GRADE_LOCKED on S2 grade=2 step=50");
+        "S1-bound permanent entitlement must return RESULT_GRADE_LOCKED on S2 grade=2 step=1");
 
     byte[] freeStep1 = new PacketWriter().u32(1).u32(1).toByteArray();
-    Map<String, Object> crossFree = invokeDirect(veteran, 124, OP_REWARD, freeStep1);
+    Map<String, Object> crossFree = invokeDirect(veteran, 126, OP_REWARD, freeStep1);
     check(
         intVal(crossFree, "Result") == BattlePassRewardService.RESULT_STEP_LOCKED
             && Boolean.FALSE.equals(crossFree.get("RewardGranted")),
@@ -1208,55 +1227,62 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows(
                 "SELECT COALESCE(MAX(unlocked_step),0) FROM battle_pass_progress "
-                    + "WHERE character_id=124 AND season_id='S2'")
+                    + "WHERE character_id=126 AND season_id='S2'")
             == 0,
         "S2 unlocked_step must remain 0 after cross-season sync");
-    check(queryGold(124) == goldBefore, "cross-season rejections leave gold unchanged");
+    check(queryGold(126) == goldBefore, "cross-season rejections leave gold unchanged");
     check(
         countRows(
                 "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
-                    + "WHERE character_id=124 AND item_id='Event_Bind_EnhanceStone'")
+                    + "WHERE character_id=126 AND item_id='Event_Bind_EnhanceStone'")
             == stonesBefore,
         "cross-season rejections leave enhance stones unchanged");
 
-    byte[] buyBody = new PacketWriter().u32(9099).toByteArray();
-    Map<String, Object> buyOut = new LinkedHashMap<>();
-    P12EconomyService.handleWave2(
-        dao,
-        124,
-        veteran,
-        "CashShopSystem",
-        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody),
-        buyOut);
-    check(Integer.valueOf(9099).equals(buyOut.get("OidProduct")), "S2 0xE58D purchase succeeds");
-    check(
-        countRows(
-                "SELECT count(*) FROM p12_cashshop_entitlement "
-                    + "WHERE character_id=124 AND product_key='battle_pass:S2:9099' "
-                    + "AND expires_at > " + nowMillis)
-            == 1,
-        "S2 0xE58D writes battle_pass:S2:9099 with future expires_at");
-
-    insertDailyMission(124L, "s2_daily_new", "2026-12-30", nowSec, nowSec + 10L, 100);
+    // S2 repeat configureSeason without explicit startedAt preserves existing started_at
     BattlePassRewardService.configureSeason(dao, "S2", true, 50, 2);
     check(
-        countRows("SELECT started_at FROM battle_pass_season WHERE season_id='S2'")
+        queryLong("SELECT started_at FROM battle_pass_season WHERE season_id='S2'")
             == nowSec - 60L,
         "configureSeason ON CONFLICT preserves existing started_at");
 
+    // Complete new S2 daily mission (>= S2.started_at) and grant new unbound timed entitlement
+    insertDailyMission(126L, "s2_daily_new", "2026-12-30", nowSec, nowSec + 10L, 100);
+    Map<String, Object> s2Free = invokeDirect(veteran, 126, OP_REWARD, freeStep1);
+    check(
+        intVal(s2Free, "Result") == BattlePassRewardService.RESULT_OK
+            && Boolean.TRUE.equals(s2Free.get("RewardGranted")),
+        "S2 daily mission advances unlocked_step to 1 and allows free track claim");
+
+    dao.grantEntitlement(126, "battle_pass:7001", 1, nowMillis + 3_600_000L);
     Map<String, Object> s2Royal = decodeSingleReply(veteran, OP_ROYAL, EMPTY);
-    check(intVal(s2Royal, "Result") == 0, "0xF250 succeeds after S2 purchase");
-    byte[] paidStep1 = new PacketWriter().u32(2).u32(1).toByteArray();
-    Map<String, Object> s2Paid = invokeDirect(veteran, 124, OP_REWARD, paidStep1);
+    check(intVal(s2Royal, "Result") == 0, "0xF250 succeeds in S2 with new unbound entitlement");
+    check(
+        countRows(
+                "SELECT count(*) FROM battle_pass_entitlement_binding "
+                    + "WHERE character_id=126 AND product_key='battle_pass:7001' AND season_id='S2'")
+            == 1,
+        "new unbound entitlement battle_pass:7001 is bound to S2");
+
+    Map<String, Object> s2Paid = invokeDirect(veteran, 126, OP_REWARD, paidStep1);
     check(
         intVal(s2Paid, "Result") == BattlePassRewardService.RESULT_OK
             && Boolean.TRUE.equals(s2Paid.get("RewardGranted")),
-        "0x9ECF(grade=2, step=1) succeeds after S2 purchase and S2 daily mission");
-    check(queryGold(124) > goldBefore, "S2 legitimate paid claim credits gold");
+        "0x9ECF(grade=2, step=1) succeeds after S2 binding and S2 daily mission");
+    check(queryGold(126) > goldBefore, "S2 legitimate claims credit gold");
+
+    // Expire S2 timed entitlement -> 0xF95E push must downgrade to Grade=1, RoyalOidPlayer=0
+    execUpdate(
+        "UPDATE p12_cashshop_entitlement SET expires_at=? "
+            + "WHERE character_id=126 AND product_key='battle_pass:7001'",
+        nowMillis - 60_000L);
+    Packet expiredPush = BattlePassRewardService.buildSyncBattlePassPush(dao, 126L);
+    check(expiredPush.opcode() == 0xF95E, "expired S2 buildSyncBattlePassPush opcode=0xF95E");
+    verifySyncBattlePassWire(expiredPush.body(), 100L, 1L, Map.of(1, 1, 2, 1), 0L);
 
     BattlePassRewardService.configureSeason(dao, "S2", false, 50, 2);
     Session noSeasonBuyer = offlineSession(125, 1025);
     long cashBefore = countRows("SELECT cash_point FROM account WHERE id=125");
+    byte[] buyBody = new PacketWriter().u32(9099).toByteArray();
     Map<String, Object> inactiveBuyOut = new LinkedHashMap<>();
     P12EconomyService.handleWave2(
         dao,
