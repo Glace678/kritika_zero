@@ -3,6 +3,7 @@
 // 【线程模型与不变量】独立临时 SQLite 库单线程执行，退出时关闭批写引擎、清理 DB 缓存并删除临时文件。
 // 【安全修改指南（供人类与轻量 AI 阅读）】只读前置依赖（本边界内不越界修改）：StageG12LifecycleBridge 的 SYNC_BATCH_LIMIT=128 懒同步截断与启发式造数、p12_wire_schemas.tsv 中 0xE252 S2C 映射。
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -11,17 +12,23 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageLobbyStateStore;
 import org.jfzr.feature.StageRankingStore;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.session.Session;
 
 public final class VillageDpsAndMonsterWaveRegression {
@@ -360,6 +367,61 @@ public final class VillageDpsAndMonsterWaveRegression {
         "0xE252 搜索未上榜玩家返回 Result=1 RankNumber=0 且列表为空");
   }
 
+  private static Map<String, Object> readChannelVillageDpsReply(EmbeddedChannel channel) {
+    Object msg = channel.readOutbound();
+    check(msg != null, "在线 0x140C 必须下发合法 S2C 回包");
+    byte[] body;
+    if (msg instanceof Packet direct) {
+      body = direct.body();
+    } else {
+      ByteBuf buf = (ByteBuf) msg;
+      try {
+        int totalLen = buf.readUnsignedShortLE();
+        buf.skipBytes(4);
+        body = new byte[Math.max(0, Math.min(buf.readableBytes(), totalLen - 6))];
+        buf.readBytes(body);
+      } finally {
+        buf.release();
+      }
+    }
+    var schema = P12BinaryWireCodec.route(P12CombatStageService.OP_CHANGE_VILLAGE_DPS);
+    return P12BinaryWireCodec.decodeReply(schema, body);
+  }
+
+  private static void verifyOnlineAuthoritativeUnavailableFallback(
+      Database db, Path dbPath, P12WaveStateDao dao) throws Exception {
+    Path resPath = Files.isDirectory(Path.of("resource-minimal"))
+        ? Path.of("resource-minimal") : Path.of("../resource-minimal");
+    ServerConfig cfg = new ServerConfig(
+        "127.0.0.1", 39138, 39136, 39135, dbPath.toString(), resPath.toAbsolutePath().normalize().toString(),
+        ServerConfig.FrameMode.DUMP, 4096, "TestWorld", "OK", "127.0.0.1", "WARN",
+        false, 0, false, false, "", false, 1, 1, 1, 30, false, "", new SoloBalance(true, 0, 0, 0, 1, 1, 0));
+    var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (GameContext ctx = ctor.newInstance(cfg, db)) {
+      Session online = makeOnlineSession(channel, 802, "TownDummyHero");
+      online.currentStage("Ep01Village01");
+      long existingPeak = P12CombatStageService.peakVillageDps(dao, 802);
+      check(existingPeak > 0L, "在线降级测试前已有有效历史峰值");
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("DELETE FROM stage_combat_power_critical_requirement");
+      }
+      CharacterDao.Character ch = ctx.characters().findById(802L);
+      check(TownCombatPowerSync.computeAuthoritativeCombatPower(ctx, online, ch).isEmpty(),
+          "在线权威战力表缺失触发 IllegalStateException 时应降级返回 empty");
+      Packet req = new Packet(P12CombatStageService.OP_CHANGE_VILLAGE_DPS, new PacketWriter().u64(999999L).toByteArray());
+      check(P12WaveRouter.tryHandle(ctx, online, req), "在线 0x140C 在权威计算异常时不得抛出未捕获异常");
+      P12WaveRouter.flushBatchEngine(db);
+      Map<String, Object> reply = readChannelVillageDpsReply(channel);
+      check(asLong(reply, "Value") == existingPeak, "在线 authoritative_unavailable 降级回包保留历史峰值");
+      check(P12CombatStageService.peakVillageDps(dao, 802) == existingPeak, "在线降级后峰值不被客户端伪造值污染");
+    } finally {
+      channel.finishAndReleaseAll();
+      NpcClassifier.bindDatabase(null);
+    }
+  }
+
   private static void cleanupDb(Database db, Path dbPath) throws Exception {
     P12CombatStageService.resetVillageDpsPeak(db);
     P12WaveRouter.shutdownBatchEngine(db);
@@ -378,6 +440,7 @@ public final class VillageDpsAndMonsterWaveRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       verifyVillageDpsResetAndOnlineGuards(db, dao);
       verifyMonsterWavePaginationAndSearch(db, dao);
+      verifyOnlineAuthoritativeUnavailableFallback(db, dbPath, dao);
       System.out.println("{\"villageDpsAndMonsterWaveAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       cleanupDb(db, dbPath);
