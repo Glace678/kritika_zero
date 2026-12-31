@@ -576,25 +576,35 @@ public final class PartyDungeonSync {
     run.roundRobinCursor = Math.floorMod(run.roundRobinCursor, run.memberOrder.size());
   }
 
-  synchronized boolean removeMemberFromActiveRun(int partySerial, int charId) {
+  synchronized RunTermination removeMemberFromActiveRun(int partySerial, int charId) {
     MutableRun run = runs.get(partySerial);
     if (run == null || run.completed) {
-      return false;
+      return null;
     }
-    boolean removed = run.memberOrder.remove(Integer.valueOf(charId));
+    boolean removedOrder = run.memberOrder.remove(Integer.valueOf(charId));
     run.vitals.remove(charId);
-    if (!removed) {
-      return false;
+    boolean removedInDungeon = run.inDungeonCharIds.remove(charId);
+    boolean removedDisconnected = run.disconnectedMembers.remove(charId) != null;
+    if (!removedOrder && !removedInDungeon && !removedDisconnected) {
+      return null;
+    }
+    run.lastActivityAtNs = nowNs();
+    if (run.inDungeonCharIds.isEmpty()) {
+      run.completed = true;
+      runs.remove(partySerial);
+      return new RunTermination(run.snapshot(), false, "");
     }
     if (run.memberOrder.isEmpty()) {
+      run.completed = true;
+      run.inDungeonCharIds.clear();
       runs.remove(partySerial);
-      return true;
+      return new RunTermination(run.snapshot(), true, "NO_ACTIVE_MEMBERS");
     }
     if (run.leaderCharId == charId) {
       run.leaderCharId = run.memberOrder.get(0);
     }
     run.roundRobinCursor = Math.floorMod(run.roundRobinCursor, run.memberOrder.size());
-    return true;
+    return null;
   }
 
   public RunSnapshot advanceWave(
