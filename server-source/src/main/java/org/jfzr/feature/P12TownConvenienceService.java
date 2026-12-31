@@ -23,6 +23,7 @@ import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
+import org.jfzr.economy.RebuyWire;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
@@ -254,11 +255,13 @@ public final class P12TownConvenienceService {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
     long nowMillis = System.currentTimeMillis();
+    boolean soloEnabled = stateDao.database().solo().enabled();
     try {
       return stateDao.runAtomic(
           true,
           connection ->
-              executeBatchSaleInTx(connection, characterId, items, visibleNpcId, online, nowMillis));
+              executeBatchSaleInTx(
+                  connection, characterId, items, visibleNpcId, online, soloEnabled, nowMillis));
     } catch (BusinessRejectionException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
@@ -270,6 +273,7 @@ public final class P12TownConvenienceService {
       List<SellItemRequest> items,
       String visibleNpcId,
       boolean online,
+      boolean soloEnabled,
       long nowMillis)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "game_character")) {
@@ -291,7 +295,8 @@ public final class P12TownConvenienceService {
         canBuyBack
             && UnifiedGameLedgerRepository.enabled()
             && StockIdentity.hasIdentityColumns(connection);
-    SlotContext slot = new SlotContext(characterId, visibleNpcId, hasTab, hasItemRowId, canBuyBack);
+    SlotContext slot =
+        new SlotContext(characterId, visibleNpcId, hasTab, hasItemRowId, canBuyBack, soloEnabled);
     Set<Long> touched = new HashSet<>();
     List<InventorySlotSync> syncedSlots = new ArrayList<>(items.size());
     long totalGold;
@@ -363,7 +368,13 @@ public final class P12TownConvenienceService {
     }
     long ticket =
         rememberBuyBackOrReject(
-            connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+            connection,
+            ctx.characterId(),
+            ctx.visibleNpcId(),
+            slotRow.rowId(),
+            sellCount,
+            unitPrice,
+            ctx.soloEnabled());
     applyInventoryDeductionInTx(
         connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
     long[] after = StockLedgerRows.adjustCharacterWallet(connection, ctx.characterId(), slotGold, 0L);
@@ -394,7 +405,12 @@ public final class P12TownConvenienceService {
   }
 
   private record SlotContext(
-      int characterId, String visibleNpcId, boolean hasTab, boolean hasItemRowId, boolean canBuyBack) {}
+      int characterId,
+      String visibleNpcId,
+      boolean hasTab,
+      boolean hasItemRowId,
+      boolean canBuyBack,
+      boolean soloEnabled) {}
 
   private record SlotRow(
       long rowId, String itemId, int stackCount, int resolvedTab, long itemRowId) {}
@@ -461,7 +477,13 @@ public final class P12TownConvenienceService {
     long uid = StockIdentity.owned(connection, ctx.characterId(), slotRow.rowId());
     if (ctx.canBuyBack()) {
       rememberBuyBackOrReject(
-          connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+          connection,
+          ctx.characterId(),
+          ctx.visibleNpcId(),
+          slotRow.rowId(),
+          sellCount,
+          unitPrice,
+          ctx.soloEnabled());
     }
     applyInventoryDeductionInTx(
         connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
@@ -627,11 +649,17 @@ public final class P12TownConvenienceService {
       String visibleNpcId,
       long rowId,
       int sellCount,
-      long unitPrice)
+      long unitPrice,
+      boolean soloEnabled)
       throws SQLException {
     try {
-      return BuyBackService.remember(
-          connection, characterId, visibleNpcId, rowId, sellCount, unitPrice);
+      long sale =
+          BuyBackService.remember(
+              connection, characterId, visibleNpcId, rowId, sellCount, unitPrice);
+      if (soloEnabled) {
+        RebuyWire.capture(connection, sale, characterId, rowId, sellCount);
+      }
+      return sale;
     } catch (IllegalArgumentException rejected) {
       throw new BusinessRejectionException("BuyBack snapshot rejected: " + rejected.getMessage());
     }
