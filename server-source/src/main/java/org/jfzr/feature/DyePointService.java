@@ -11,7 +11,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
+import org.jfzr.economy.zenith.CashPointJournal;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.DyePointCodec;
 import org.jfzr.protocol.Packet;
@@ -20,6 +22,8 @@ import org.jfzr.session.Session;
 public final class DyePointService {
   private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DyePointService.class);
   private static final int MAX_DYE_TARGETS = 30;
+  private static final CashPointJournal.ReplayKeyWindow DEFAULT_REPLAY_WINDOW =
+      new CashPointJournal.ReplayKeyWindow();
 
   private DyePointService() {}
 
@@ -167,14 +171,32 @@ public final class DyePointService {
   }
 
   public static void purchase(GameContext gameContext, Session clientSession, Packet packet) {
+    purchase(gameContext, clientSession, packet, DEFAULT_REPLAY_WINDOW);
+  }
+
+  public static void purchase(
+      GameContext gameContext,
+      Session clientSession,
+      Packet packet,
+      CashPointJournal.ReplayKeyWindow replayWindow) {
     SessionValuesDao.DyePurchase dyePurchase;
     long accountId;
     try {
       long product = DyePointCodec.product(packet.body());
       accountId = gameContext.features().resolveAccountId(clientSession);
+      String requestKey =
+          SessionValuesDao.resolveDyeRequestKey(
+              replayWindow, accountId, (long) clientSession.characterId(), clientSession.id(), product);
       dyePurchase =
           new SessionValuesDao(gameContext.database())
-              .buyDye(accountId, (long) clientSession.characterId(), product);
+              .buyDye(accountId, (long) clientSession.characterId(), product, requestKey);
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      LOG.warn(
+          "Rejected duplicate or invalid dye point purchase for account {}: {}",
+          clientSession.account(),
+          rejected.getMessage());
+      gameContext.sendRaw(clientSession, DyePointCodec.result(false));
+      return;
     } catch (IllegalArgumentException rejected) {
       gameContext.sendRaw(clientSession, DyePointCodec.result(false));
       return;

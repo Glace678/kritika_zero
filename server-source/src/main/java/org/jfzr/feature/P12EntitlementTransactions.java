@@ -519,9 +519,21 @@ final class P12EntitlementTransactions {
       throw new BusinessRejectionException("No intrusion shop candidates available");
     }
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
-    long balanceAfter = settleIntrusionRenewPayment(connection, buyer, characterId, offer);
     long cycleExpiresAt =
         !expired && current.expiresAt() > now ? current.expiresAt() : nextMidnightEpochMs(now);
+    String requestKey =
+        "p12-entitlement:"
+            + P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION
+            + ":"
+            + buyer.accountId()
+            + ":"
+            + characterId
+            + ":"
+            + cycleExpiresAt
+            + ":"
+            + nextRenewalIndex;
+    long balanceAfter =
+        settleIntrusionRenewPayment(connection, buyer, characterId, offer, requestKey);
     int quantity = upsertEntitlementInTx(connection, characterId, "entitlement_2184", 0L);
     upsertDailyQuotaInTx(
         connection, characterId, quotaRule.quotaKey(), nextRenewalIndex, maxCount, cycleExpiresAt, now);
@@ -543,7 +555,11 @@ final class P12EntitlementTransactions {
   }
 
   private static long settleIntrusionRenewPayment(
-      Connection connection, BuyerIdentity buyer, int characterId, CatalogOffer offer)
+      Connection connection,
+      BuyerIdentity buyer,
+      int characterId,
+      CatalogOffer offer,
+      String requestKey)
       throws SQLException {
     if (offer.base().price() <= 0L) {
       return readAccountCashPoint(connection, buyer.accountId());
@@ -555,7 +571,8 @@ final class P12EntitlementTransactions {
         characterId,
         P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION,
         offer.base(),
-        balanceAfter);
+        balanceAfter,
+        requestKey);
     return balanceAfter;
   }
 
@@ -1677,7 +1694,6 @@ final class P12EntitlementTransactions {
         requireCustomPackageItemsInTx(connection, opcode, offer, customPackageOid);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long balanceAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
-    recordGoldLedgerInTx(connection, buyer.accountId(), characterId, opcode, offer.base(), balanceAfter);
     long effectiveExpiresAt =
         resolveEffectiveExpiresAt(
             connection,
@@ -1690,6 +1706,19 @@ final class P12EntitlementTransactions {
             durationMs,
             now);
     int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, effectiveExpiresAt);
+    String requestKey =
+        "p12-entitlement:"
+            + opcode
+            + ":"
+            + buyer.accountId()
+            + ":"
+            + characterId
+            + ":"
+            + entitlementKey
+            + ":"
+            + quantity;
+    recordGoldLedgerInTx(
+        connection, buyer.accountId(), characterId, opcode, offer.base(), balanceAfter, requestKey);
     if (quotaRule != null) {
       int effectiveMax = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
       upsertQuotaInTx(
@@ -1817,15 +1846,25 @@ final class P12EntitlementTransactions {
       int characterId,
       int opcode,
       EntitlementOffer offer,
-      long balanceAfter)
+      long balanceAfter,
+      String requestKey)
       throws SQLException {
     if (!UnifiedGameLedgerRepository.enabled()) {
       return;
     }
-    UnifiedGameLedgerRepository ledger = new UnifiedGameLedgerRepository(connection, opcode, null);
+    UnifiedGameLedgerRepository ledger =
+        new UnifiedGameLedgerRepository(connection, opcode, requestKey);
     if (offer.cashCurrency()) {
       org.jfzr.economy.zenith.CashPointJournal.consume(
-          connection, opcode, null, accountId, "p12_cashshop", offer.price(), 0L, balanceAfter, 0L);
+          connection,
+          opcode,
+          requestKey,
+          accountId,
+          "p12_cashshop",
+          offer.price(),
+          0L,
+          balanceAfter,
+          0L);
       ledger.consumeAccount(accountId, "p12_cashshop", "CASH_POINT", offer.price(), balanceAfter);
       return;
     }
@@ -2586,10 +2625,21 @@ final class P12EntitlementTransactions {
     }
     long balanceAfter = creditAccountCashPointInTx(connection, accountId, claimedPoints);
     insertClaimHistoryInTx(connection, accountId, characterId, claimedPoints, balanceAfter, claimedCount, now);
+    long firstLedgerId = pending.get(0).ledgerId();
+    long lastLedgerId = pending.get(pending.size() - 1).ledgerId();
+    String requestKey =
+        "p12-rebate-claim:"
+            + accountId
+            + ":"
+            + firstLedgerId
+            + ":"
+            + lastLedgerId
+            + ":"
+            + claimedCount;
     CashShopStore.recordCashCreditJournalInTx(
         connection,
         P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
-        null,
+        requestKey,
         accountId,
         "p12_cashshop_rebate",
         claimedPoints,
@@ -2817,13 +2867,23 @@ final class P12EntitlementTransactions {
       throws SQLException {
     EntitlementOffer debitOffer = new EntitlementOffer(product.productId(), discountedPrice, true);
     long balanceAfter = deductCurrency(connection, accountId, characterId, debitOffer);
+    String requestKey =
+        "p12-entitlement:"
+            + P12EconomyService.OP_CASHSHOP_USE_COUPON
+            + ":"
+            + accountId
+            + ":"
+            + characterId
+            + ":coupon:"
+            + couponId;
     recordGoldLedgerInTx(
         connection,
         accountId,
         characterId,
         P12EconomyService.OP_CASHSHOP_USE_COUPON,
         debitOffer,
-        balanceAfter);
+        balanceAfter,
+        requestKey);
     markCouponUsedInTx(connection, characterId, couponId, effectiveOid, now);
     String rewardItemId =
         product.itemId() != null && !product.itemId().isBlank()
@@ -2923,13 +2983,26 @@ final class P12EntitlementTransactions {
         offer);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long cashAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
+    int resetSeq = incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
+    String requestKey =
+        "p12-entitlement:"
+            + P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD
+            + ":"
+            + buyer.accountId()
+            + ":"
+            + characterId
+            + ":"
+            + eventId
+            + ":"
+            + resetSeq;
     recordGoldLedgerInTx(
         connection,
         buyer.accountId(),
         characterId,
         P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         offer.base(),
-        cashAfter);
+        cashAfter,
+        requestKey);
     logCashPurchaseInTx(
         connection,
         buyer.accountId(),
@@ -2937,7 +3010,6 @@ final class P12EntitlementTransactions {
         offer.base().productId(),
         offer.base().price(),
         cashAfter);
-    incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
     refreshGachaBoardRowInTx(connection, characterId, eventId, now);
     return true;
   }

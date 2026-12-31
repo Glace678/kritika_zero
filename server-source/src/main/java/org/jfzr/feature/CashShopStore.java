@@ -563,10 +563,11 @@ final class CashShopStore {
     }
     insertRefundLog(connection, resolvedAccount, characterId, row.productId(), split, after.cashAfter());
     if (split.cashAmount() > 0 || split.boundAmount() > 0) {
+      String requestKey = "cash-refund:" + resolvedAccount + ":" + row.storageId();
       recordCashCreditJournalInTx(
           connection,
           P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
-          null,
+          requestKey,
           resolvedAccount,
           "cash_shop",
           split.cashAmount(),

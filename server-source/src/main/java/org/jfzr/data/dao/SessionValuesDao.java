@@ -1025,11 +1025,21 @@ public final class SessionValuesDao {
       long account,
       long characterId,
       long product) {
+    return resolveDyeRequestKey(window, account, characterId, Long.toString(account), product);
+  }
+
+  public static String resolveDyeRequestKey(
+      org.jfzr.economy.zenith.CashPointJournal.ReplayKeyWindow window,
+      long account,
+      long characterId,
+      String scope,
+      long product) {
     if (window == null) {
       return null;
     }
     String actorKey = account + ":" + characterId;
-    return window.resolve("dye-e036", actorKey, Long.toString(account), Long.toString(product));
+    String safeScope = (scope == null || scope.isBlank()) ? Long.toString(account) : scope;
+    return window.resolve("dye-e036", actorKey, safeScope, Long.toString(product));
   }
 
   public DyePurchase buyDye(long account, long characterId, long product, String requestKey) {
