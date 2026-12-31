@@ -14,7 +14,6 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.DayOfWeek;
 import java.time.Instant;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
@@ -2067,7 +2066,7 @@ public final class LoopG11CashShopClosureRegression {
           "invalid discount rejections leave cash untouched");
 
       // 星期/时段/档期/纯日期截止边界校验
-      LocalDateTime now = LocalDateTime.now();
+      LocalDateTime now = LocalDateTime.now(SERVER_ZONE);
       DayOfWeek otherDay = now.getDayOfWeek().plus(1);
       LocalTime offStart = now.toLocalTime().plusHours(2);
       LocalTime offEnd = offStart.plusMinutes(10);
@@ -2088,7 +2087,7 @@ public final class LoopG11CashShopClosureRegression {
       check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PLANT_SLOT, new byte[0])
               .get("Result")).intValue() == 1,
           "expired sale_period_micros rejected");
-      String todayDateOnly = LocalDate.now().toString();
+      String todayDateOnly = now.toLocalDate().toString();
       exec(db, "UPDATE direct_purchase_product SET sale_period_micros=0, sale_period_end='"
           + todayDateOnly + "' WHERE oid_product=121002365");
       check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PLANT_SLOT, new byte[0])
