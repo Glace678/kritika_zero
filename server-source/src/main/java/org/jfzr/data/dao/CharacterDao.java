@@ -9,6 +9,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -17,6 +18,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import org.jfzr.data.Database;
 import org.jfzr.economy.EscrowGuard;
 import org.jfzr.economy.MailService;
@@ -240,8 +242,9 @@ public final class CharacterDao {
         PreparedStatement currentStatement =
             currentConnection.prepareStatement(
                 "SELECT 1 FROM game_character ch JOIN account a ON a.id = ch.account_id"
-                    + " WHERE a.login = ? AND ch.id = ? AND ch.delete_at IS NULL LIMIT 1")) {
-      currentStatement.setString(1, login);
+                    + " WHERE LOWER(a.login) = LOWER(?) AND ch.id = ?"
+                    + " AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') LIMIT 1")) {
+      currentStatement.setString(1, normalizeLogin(login));
       currentStatement.setLong(2, characterId);
       try (ResultSet currentRows = currentStatement.executeQuery()) {
         return currentRows.next();
@@ -282,12 +285,12 @@ public final class CharacterDao {
         "SELECT "
             + CHARACTER_SELECT_COLUMNS
             + " FROM game_character ch JOIN account a ON a.id = ch.account_id"
-            + " WHERE a.login = ? AND ch.name = ?"
+            + " WHERE LOWER(a.login) = LOWER(?) AND LOWER(ch.name) = LOWER(?)"
             + " AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != ''"
             + " ORDER BY ch.slot_index ASC, ch.id ASC LIMIT 1";
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement = currentConnection.prepareStatement(sql)) {
-      currentStatement.setString(1, login);
+      currentStatement.setString(1, normalizeLogin(login));
       currentStatement.setString(2, name);
       try (ResultSet currentRows = currentStatement.executeQuery()) {
         return currentRows.next() ? read(currentRows) : null;
@@ -434,10 +437,11 @@ public final class CharacterDao {
       Connection conn, String login, String characterName) throws java.sql.SQLException {
     String sql =
         "SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id "
-            + "WHERE a.login = ? AND ch.name = ? "
-            + "AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') LIMIT 1";
+            + "WHERE LOWER(a.login) = LOWER(?) AND LOWER(ch.name) = LOWER(?) "
+            + "AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') "
+            + "ORDER BY ch.slot_index ASC, ch.id ASC LIMIT 1";
     try (PreparedStatement query = conn.prepareStatement(sql)) {
-      query.setString(1, login);
+      query.setString(1, normalizeLogin(login));
       query.setString(2, characterName);
       try (ResultSet rows = query.executeQuery()) {
         return rows.next() ? rows.getLong(1) : -1L;
@@ -541,10 +545,11 @@ public final class CharacterDao {
     String sql =
         "SELECT ch.id, ch.delete_at FROM game_character ch "
             + "JOIN account a ON a.id = ch.account_id "
-            + "WHERE a.login = ? AND ch.name = ? "
-            + "AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != '' LIMIT 1";
+            + "WHERE LOWER(a.login) = LOWER(?) AND LOWER(ch.name) = LOWER(?) "
+            + "AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != '' "
+            + "ORDER BY ch.slot_index ASC, ch.id ASC LIMIT 1";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setString(1, restoreKey);
+      query.setString(1, normalizeLogin(restoreKey));
       query.setString(2, inputRestoreKey);
       try (ResultSet rows = query.executeQuery()) {
         return rows.next() ? new RestoreTarget(rows.getLong(1), rows.getString(2)) : null;
@@ -567,7 +572,8 @@ public final class CharacterDao {
         "UPDATE game_character SET delete_at = NULL, updated_at = ? "
             + "WHERE id = ? AND delete_at = ? "
             + "AND NOT EXISTS (SELECT 1 FROM game_character active "
-            + "WHERE active.name = ? AND active.delete_at IS NULL)";
+            + "WHERE LOWER(active.name) = LOWER(?) "
+            + "AND (active.delete_at IS NULL OR trim(active.delete_at) = ''))";
     try (PreparedStatement update = connection.prepareStatement(sql)) {
       update.setString(1, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now));
       update.setLong(2, target.id());
@@ -714,9 +720,9 @@ public final class CharacterDao {
           "SELECT COALESCE(SUM(e.quantity), 0) FROM p12_cashshop_entitlement e "
               + "JOIN game_character ch ON ch.id = e.character_id "
               + "JOIN account a ON a.id = ch.account_id "
-              + "WHERE a.login = ? AND e.product_key = 'premium_player_slot'";
+              + "WHERE LOWER(a.login) = LOWER(?) AND e.product_key = 'premium_player_slot'";
       try (PreparedStatement query = connection.prepareStatement(sql)) {
-        query.setString(1, loginName);
+        query.setString(1, normalizeLogin(loginName));
         try (ResultSet rows = query.executeQuery()) {
           int extraSlots = rows.next() ? Math.max(0, rows.getInt(1)) : 0;
           return MAX_ROLE_PER_ACCOUNT + Math.min(MAX_EXTRA_ROLE_SLOTS, extraSlots);
@@ -818,8 +824,8 @@ public final class CharacterDao {
     }
     String sql =
         "SELECT 1 FROM game_character "
-            + "WHERE (name = ? AND (delete_at IS NULL OR trim(delete_at) = '')) "
-            + "OR (account_id = ? AND name = ?) LIMIT 1";
+            + "WHERE (LOWER(name) = LOWER(?) AND (delete_at IS NULL OR trim(delete_at) = '')) "
+            + "OR (account_id = ? AND LOWER(name) = LOWER(?)) LIMIT 1";
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement = currentConnection.prepareStatement(sql)) {
       currentStatement.setString(1, name);
@@ -842,19 +848,42 @@ public final class CharacterDao {
     }
     String sql =
         "SELECT 1 FROM game_character ch "
-            + "WHERE (ch.name = ? AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '')) "
-            + "OR (ch.name = ? AND ch.account_id = (SELECT id FROM account WHERE login = ?)) "
+            + "WHERE (LOWER(ch.name) = LOWER(?) AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '')) "
+            + "OR (LOWER(ch.name) = LOWER(?) AND ch.account_id IN (SELECT id FROM account WHERE LOWER(login) = LOWER(?))) "
             + "LIMIT 1";
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement = currentConnection.prepareStatement(sql)) {
       currentStatement.setString(1, name);
       currentStatement.setString(2, name);
-      currentStatement.setString(3, login);
+      currentStatement.setString(3, normalizeLogin(login));
       try (ResultSet currentRows = currentStatement.executeQuery()) {
         return currentRows.next();
       }
     } catch (Exception currentFailure) {
       throw new IllegalStateException("按登录名与角色名查重失败: " + login + "/" + name, currentFailure);
+    }
+  }
+
+  public static boolean hasRenameNameConflict(
+      Connection conn, long accountId, long excludeCharacterId, String newName)
+      throws SQLException {
+    Objects.requireNonNull(conn, "conn");
+    if (newName == null || newName.isBlank()) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM game_character "
+            + "WHERE id <> ? "
+            + "AND ((LOWER(name) = LOWER(?) AND (delete_at IS NULL OR trim(delete_at) = '')) "
+            + "OR (account_id = ? AND LOWER(name) = LOWER(?))) LIMIT 1";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setLong(1, excludeCharacterId);
+      query.setString(2, newName);
+      query.setLong(3, accountId);
+      query.setString(4, newName);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
     }
   }
 
