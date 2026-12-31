@@ -496,6 +496,10 @@ public final class TradeModels {
     if (row.expireTime() != null || !isTradable(row.bindType(), row.inventoryTab(), instanceBound)) {
       throw new IllegalArgumentException("Bound or non-tradable item");
     }
+    if (hasPendingReidentify(connection, ownerId, row.rowId())) {
+      throw new IllegalArgumentException(
+          "Item has pending reidentify options; confirm or cancel before escrow");
+    }
     if (count > row.held()) {
       throw new IllegalArgumentException("Insufficient stack count");
     }
@@ -507,6 +511,22 @@ public final class TradeModels {
     return new EscrowedItemSpec(
         escrowUid, uid, row.itemId(), row.itemRowId(), row.grade(),
         row.durability(), count, row.enhance(), row.opt(), row.tab(), row.slot());
+  }
+
+  static boolean hasPendingReidentify(Connection connection, long ownerId, long rowId)
+      throws SQLException {
+    if (!tableExists(connection, "pending_reidentify_options")) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM pending_reidentify_options WHERE character_id=? AND instance_id=? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, ownerId);
+      stmt.setLong(2, rowId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   private record InventoryRow(

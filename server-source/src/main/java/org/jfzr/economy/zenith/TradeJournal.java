@@ -187,6 +187,13 @@ public final class TradeJournal {
   };
 
   public void move(Connection connection, long from, long to, long row, long uid) throws SQLException {
+    if (StockIdentity.table(connection, "pending_reidentify_options")
+        && scalar(
+            connection,
+            "SELECT count(*) FROM pending_reidentify_options WHERE character_id=? AND instance_id=?",
+            from, row) > 0) {
+      throw new BusinessRejectionException("Item has pending reidentify options");
+    }
     String sql = "SELECT item_id,stack_count FROM character_inventory WHERE id=? AND character_id=?";
     try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, row);
