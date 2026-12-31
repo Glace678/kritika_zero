@@ -13,6 +13,7 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -34,6 +35,7 @@ import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -60,6 +62,7 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioGCanonicalPriorityAndContentShopBypassBlocked();
     total += verifyScenarioGExpiredBatchSaleRejection();
     total += verifyScenarioGMultiSourceArbitrageAndHotReload();
+    total += verifyScenarioGUnimplementedCashShopFailClosed();
     return total;
   }
 
@@ -821,6 +824,104 @@ public final class P12ShopHardeningRegression {
       total += fx.checks();
     }
     return total;
+  }
+
+  private static int verifyScenarioGUnimplementedCashShopFailClosed() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      fx.exec("INSERT OR IGNORE INTO account(id, login, cash_point) VALUES (101, 'LedgerAlice', 5000)");
+      fx.exec(
+          "CREATE TABLE IF NOT EXISTS cash_product("
+              + "product_id TEXT PRIMARY KEY, oid_product INTEGER, price_point INTEGER,"
+              + " discount_price INTEGER DEFAULT 0, on_shelf INTEGER,"
+              + " is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0)");
+      fx.exec(
+          "INSERT OR REPLACE INTO cash_product"
+              + "(product_id, oid_product, price_point, discount_price, on_shelf, is_cash_usable, is_gold_usable)"
+              + " VALUES ('entitlement_40', 4001, 200, 0, 1, 1, 0)");
+      int[] failClosedOps = {
+        P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+        P12EconomyService.OP_CASHSHOP_CHECK_CONSTRAINT,
+        P12EconomyService.OP_CASHSHOP_PRODUCT_INFO,
+        P12EconomyService.OP_CASHSHOP_COMBO_PACKAGE_LIST,
+      };
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = new Session("online-g-cashshop", ch, Stage.GAME);
+        online.account("LedgerAlice");
+        online.accountId(101L);
+        online.characterId(1);
+        online.playerSerial(501);
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+
+        for (int op : failClosedOps) {
+          assertOnlineRejected(fx, ctx, ch, online, op, new byte[0]);
+        }
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value("SELECT cash_point FROM account WHERE id=101") == 5000L,
+            "fail-closed CashShop opcodes must not mutate cash_point");
+        fx.check(
+            fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1") == 0,
+            "fail-closed CashShop opcodes must not mutate inventory");
+        fx.check(
+            new P12WaveStateDao(fx.db).countTableRows("p12_cashshop_entitlement", 1) == 0,
+            "fail-closed CashShop opcodes must not grant entitlements");
+
+        // Implemented CashShop opcodes continue returning Result=0 normally
+        for (int op : new int[] {
+          P12EconomyService.OP_CASHSHOP_HOT_LIST,
+          P12EconomyService.OP_CASHSHOP_MAIN_HOT_LIST,
+          P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE
+        }) {
+          drainPackets(ch);
+          fx.check(
+              P12WaveRouter.tryHandle(ctx, online, LedgerFixture.signed(op, new byte[0])),
+              "implemented CashShop op handled 0x" + Integer.toHexString(op));
+          List<Packet> frames = drainPackets(ch);
+          fx.check(frames.size() == 1, "implemented CashShop op sends 1 reply 0x" + Integer.toHexString(op));
+          int result;
+          if (op == P12EconomyService.OP_CASHSHOP_HOT_LIST
+              || op == P12EconomyService.OP_CASHSHOP_MAIN_HOT_LIST) {
+            PacketReader reader = new PacketReader(frames.getFirst().body());
+            reader.u32(); // OnPageProductCount
+            result = (int) reader.u32(); // Result
+          } else {
+            Map<String, Object> decoded =
+                P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(op), frames.getFirst().body());
+            result = ((Number) decoded.get("Result")).intValue();
+          }
+          fx.check(
+              result == 0,
+              "implemented CashShop op returns Result=0 for 0x" + Integer.toHexString(op));
+        }
+
+        // Unimplemented CashShopSystem opcode fails closed with Result=1
+        Map<String, Object> unimplOverrides = new LinkedHashMap<>();
+        unimplOverrides.put("Result", 0);
+        P12EconomyService.handleWave2(
+            new P12WaveStateDao(fx.db), 1, online, "CashShopSystem", new Packet(0xFFFF, new byte[0]), unimplOverrides);
+        fx.check(
+            Integer.valueOf(1).equals(unimplOverrides.get("Result")),
+            "unimplemented CashShopSystem opcode must fail closed with Result=1");
+
+        // Non-CashShopSystem Wave 2 route must not fall into P12CashShop fallback
+        Map<String, Object> nonCashOverrides = new LinkedHashMap<>();
+        nonCashOverrides.put("Result", 0);
+        P12EconomyService.handleWave2(
+            new P12WaveStateDao(fx.db), 1, online, "FutureWave2System", new Packet(0x5706, new byte[0]), nonCashOverrides);
+        fx.check(
+            Integer.valueOf(0).equals(nonCashOverrides.get("Result")),
+            "non-CashShopSystem Wave 2 dispatch must not be forced to Result=1 by P12CashShop");
+
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
   }
 
   private static Session onlineVillageSession(EmbeddedChannel ch, String sessionId) {
