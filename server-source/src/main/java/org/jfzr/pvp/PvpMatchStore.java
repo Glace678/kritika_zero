@@ -1095,6 +1095,8 @@ final class PvpMatchStore {
         + (grantWin ? PvpMatchService.DAILY_FIRST_WIN_GOLD : 0L);
     int addPoints = (grantPart ? PvpMatchService.DAILY_PARTICIPATION_POINTS : 0)
         + (grantWin ? PvpMatchService.DAILY_FIRST_WIN_POINTS : 0);
+    long nextTotalGold = Math.addExact(totalGold, addGold);
+    int nextTotalPoints = Math.addExact(totalPoints, addPoints);
     int nextPart = grantPart ? 1 : partClaimed;
     int nextWin = grantWin ? 1 : winClaimed;
     try (PreparedStatement up = conn.prepareStatement(
@@ -1118,7 +1120,7 @@ final class PvpMatchStore {
     creditWalletIfPresent(conn, characterId, addGold, 0L);
     return new PvpMatchService.DailyPvpRewardResult(
         true, dayKey, matches, wins, nextPart != 0, nextWin != 0,
-        addGold, addPoints, totalGold + addGold, totalPoints + addPoints);
+        addGold, addPoints, nextTotalGold, nextTotalPoints);
   }
 
   static void markRoomSettled(Connection conn, int roomSerial, long now) throws SQLException {
@@ -1135,11 +1137,16 @@ final class PvpMatchStore {
     if (!PvpMatchService.hasTable(conn, "game_character")) {
       return;
     }
+    long safeGold = Math.max(0L, gold);
+    long safeDia = Math.max(0L, dia);
     try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE game_character SET gold=gold+?, dia=dia+? WHERE id=?")) {
-      ps.setLong(1, Math.max(0L, gold));
-      ps.setLong(2, Math.max(0L, dia));
+        "UPDATE game_character SET gold=gold+?, dia=dia+? "
+            + "WHERE id=? AND gold+?<=2147483647 AND dia+?<=2147483647")) {
+      ps.setLong(1, safeGold);
+      ps.setLong(2, safeDia);
       ps.setInt(3, characterId);
+      ps.setLong(4, safeGold);
+      ps.setLong(5, safeDia);
       ps.executeUpdate();
     }
   }

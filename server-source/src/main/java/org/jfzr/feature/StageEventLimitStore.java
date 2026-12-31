@@ -367,10 +367,18 @@ public final class StageEventLimitStore {
     boolean hasExp = hasTableColumn(conn, "game_character", "exp");
     boolean hasGold = hasTableColumn(conn, "game_character", "gold");
     if (hasExp && expDelta > 0L) {
-      updateCharacterColumn(conn, "UPDATE game_character SET exp = exp + ? WHERE id = ?", expDelta, characterId);
+      updateCharacterColumn(
+          conn,
+          "UPDATE game_character SET exp = exp + ? WHERE id = ? AND exp + ? <= 2147483647",
+          expDelta,
+          characterId);
     }
     if (hasGold && goldDelta > 0L) {
-      updateCharacterColumn(conn, "UPDATE game_character SET gold = gold + ? WHERE id = ?", goldDelta, characterId);
+      updateCharacterColumn(
+          conn,
+          "UPDATE game_character SET gold = gold + ? WHERE id = ? AND gold + ? <= 2147483647",
+          goldDelta,
+          characterId);
     }
   }
 
@@ -379,6 +387,7 @@ public final class StageEventLimitStore {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, delta);
       ps.setInt(2, characterId);
+      ps.setLong(3, delta);
       ps.executeUpdate();
     }
   }

@@ -529,7 +529,7 @@ public final class PartyMiniGameService {
     boolean passedLap = rawNext >= BOARD_TILES;
     int newPos = rawNext % BOARD_TILES;
     int deltaScore = timedOut ? 0 : computeTileScore(dice, passedLap, newPos);
-    int totalScore = player.prevScore() + deltaScore;
+    int totalScore = Math.addExact(player.prevScore(), deltaScore);
     int nextActorId = findNextActorId(conn, matchId, characterId);
     recordActionRows(conn, matchId, turn, characterId, nextActorId, dice,
         player.prevPos(), newPos, passedLap, deltaScore, totalScore, player.timeOvers(), nowMillis);
