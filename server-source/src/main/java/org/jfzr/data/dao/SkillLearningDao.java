@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.data.SkillActionsMigration;
 import org.jfzr.protocol.SdbSectorReader;
 import org.jfzr.protocol.SkillActionCodec;
 
@@ -60,6 +61,7 @@ public final class SkillLearningDao {
     var awakening = AwakeningProgressionDao.read(db, characterId);
     var requested = new LinkedHashMap<String, Integer>();
     var costs = new LinkedHashMap<String, Integer>();
+    var awakeningCosts = new LinkedHashMap<String, Integer>();
     var result = new HashMap<>(known);
     int spentAwakening =
         planSkillTargets(
@@ -73,7 +75,8 @@ public final class SkillLearningDao {
             known,
             result,
             requested,
-            costs);
+            costs,
+            awakeningCosts);
     validateSkillDependencies(db, request, definitions, result);
     int spent = 0;
     for (int cost : costs.values()) {
@@ -85,7 +88,7 @@ public final class SkillLearningDao {
     if (spentAwakening > awakening.awakeningPoints()) {
       throw new Rejected("Not enough awakening points", 1);
     }
-    persistLearnedSkillChanges(db, characterId, requested, costs, known);
+    persistLearnedSkillChanges(db, characterId, requested, costs, awakeningCosts, known);
     int remaining = state.skillPoints() - spent;
     try (var write = db.prepareStatement(
         "INSERT INTO character_progression(character_id,skill_points) VALUES(?,?) ON CONFLICT(character_id)"
@@ -252,7 +255,8 @@ public final class SkillLearningDao {
       Map<String, Integer> lookup,
       Map<String, Integer> currentLookup,
       Map<String, Integer> orderedLookup,
-      Map<String, Integer> currentOrderedLookup)
+      Map<String, Integer> currentOrderedLookup,
+      Map<String, Integer> awakeningCosts)
       throws Exception {
     int totalAwakeningPoints = 0;
     Set<Integer> seenHashes = new HashSet<>();
@@ -296,16 +300,19 @@ public final class SkillLearningDao {
       validateSpecialSkillRequirements(localDefinition, tierAttackPower, awakening);
 
       int localNumber = 0;
+      int localAwakeningCost = 0;
       for (int currentIndex = currentNumber + 1; currentIndex <= currentLevel; currentIndex++) {
         localNumber = Math.addExact(localNumber, cost(connection, localDefinition, currentIndex));
-        totalAwakeningPoints =
-            Math.addExact(totalAwakeningPoints, awakeningPointCost(localDefinition));
+        int stepAwakeningCost = awakeningPointCost(localDefinition);
+        localAwakeningCost = Math.addExact(localAwakeningCost, stepAwakeningCost);
+        totalAwakeningPoints = Math.addExact(totalAwakeningPoints, stepAwakeningCost);
       }
 
       currentLookup.put(localDefinition.id(), currentLevel);
       if (currentLevel != currentNumber) {
         orderedLookup.put(localDefinition.id(), Integer.valueOf(currentLevel));
         currentOrderedLookup.put(localDefinition.id(), Integer.valueOf(localNumber));
+        awakeningCosts.put(localDefinition.id(), Integer.valueOf(localAwakeningCost));
       }
     }
     return totalAwakeningPoints;
@@ -353,17 +360,25 @@ public final class SkillLearningDao {
     }
   }
 
-  private static void persistLearnedSkillChanges(Connection db, long characterId,
-      Map<String, Integer> requested, Map<String, Integer> costs, Map<String, Integer> known) throws Exception {
+  private static void persistLearnedSkillChanges(
+      Connection db,
+      long characterId,
+      Map<String, Integer> requested,
+      Map<String, Integer> costs,
+      Map<String, Integer> awakeningCosts,
+      Map<String, Integer> known)
+      throws Exception {
     if (requested.isEmpty()) {
       return;
     }
+    SkillActionsMigration.ensureAwakeningPointCostColumn(db);
     try (var skill = db.prepareStatement(
         "INSERT INTO character_skill(character_id,skill_id,level,source,created_at,updated_at)"
             + " VALUES(?,?,?,'skill-learn',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP) ON CONFLICT(character_id,skill_id)"
             + " DO UPDATE SET level=excluded.level,updated_at=CURRENT_TIMESTAMP");
         var receipt = db.prepareStatement(
-            "INSERT INTO character_skill_spending(character_id,skill_id,old_level,new_level,sp_cost) VALUES(?,?,?,?,?)")) {
+            "INSERT INTO character_skill_spending(character_id,skill_id,old_level,new_level,sp_cost,awakening_point_cost)"
+                + " VALUES(?,?,?,?,?,?)")) {
       for (var target : requested.entrySet()) {
         String id = target.getKey();
         int level = target.getValue();
@@ -377,6 +392,7 @@ public final class SkillLearningDao {
         receipt.setInt(3, known.getOrDefault(id, 0));
         receipt.setInt(4, level);
         receipt.setInt(5, costs.get(id));
+        receipt.setInt(6, awakeningCosts.getOrDefault(id, 0));
         receipt.executeUpdate();
       }
     }

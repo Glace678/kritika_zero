@@ -7,6 +7,8 @@
 package org.jfzr.data;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 
 public final class SkillActionsMigration {
@@ -26,7 +28,8 @@ public final class SkillActionsMigration {
           statement.execute(
               "CREATE TABLE IF NOT EXISTS character_skill_event(serial INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,skill_id TEXT NOT NULL,event_id TEXT NOT NULL,UNIQUE(character_id,skill_id,event_id))");
           statement.execute(
-              "CREATE TABLE IF NOT EXISTS character_skill_spending(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,skill_id TEXT NOT NULL,old_level INTEGER NOT NULL,new_level INTEGER NOT NULL,sp_cost INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+              "CREATE TABLE IF NOT EXISTS character_skill_spending(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,skill_id TEXT NOT NULL,old_level INTEGER NOT NULL,new_level INTEGER NOT NULL,sp_cost INTEGER NOT NULL,awakening_point_cost INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+          ensureAwakeningPointCostColumn(connection);
           statement.execute(
               "CREATE TABLE IF NOT EXISTS character_skill_reset_mark(character_id INTEGER PRIMARY KEY,last_id INTEGER NOT NULL)");
           statement.execute(
@@ -41,6 +44,29 @@ public final class SkillActionsMigration {
       }
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Migrate skill actions failed", currentFailure);
+    }
+  }
+
+  public static boolean hasSpendingColumn(Connection connection, String columnName)
+      throws SQLException {
+    try (Statement statement = connection.createStatement();
+        ResultSet columns = statement.executeQuery("PRAGMA table_info(character_skill_spending)")) {
+      while (columns.next()) {
+        if (columnName.equalsIgnoreCase(columns.getString(2))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  public static void ensureAwakeningPointCostColumn(Connection connection) throws SQLException {
+    if (hasSpendingColumn(connection, "awakening_point_cost")) {
+      return;
+    }
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(
+          "ALTER TABLE character_skill_spending ADD COLUMN awakening_point_cost INTEGER NOT NULL DEFAULT 0");
     }
   }
 }

@@ -16,6 +16,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import org.jfzr.data.Database;
+import org.jfzr.data.SkillActionsMigration;
 import org.jfzr.feature.SkillTabSnapshotStore;
 import org.jfzr.protocol.SdbSectorReader;
 
@@ -34,13 +35,14 @@ public final class CharacterPromotionDao {
     var transition = readPromotionTransition(db, characterId, nextClass, rule);
     var state = CharacterProgressionDao.state(db, characterId);
     int skillPoints = computePromotionSp(db, characterId, transition.previousId(), nextClass, state);
+    int refundedAwakeningPoints = refundedSpentAwakeningPoints(db, characterId);
     var removedSkills = new ArrayList<String>();
     var oldSlots = new ArrayList<Integer>();
     capturePromotionSkillBackup(db, characterId, rule, state, skillPoints, removedSkills, oldSlots);
     var grantedSkills = new ArrayList<String>();
     insertConfiguredPromotionSkills(db, characterId, rule, transition.defaultSkills(), grantedSkills);
     commitPromotionState(db, characterId, rule, nextClass, transition.previousId(),
-        transition.previousType(), transition.nextType(), skillPoints);
+        transition.previousType(), transition.nextType(), skillPoints, refundedAwakeningPoints);
     removeOldClassOffers(db, characterId, transition.previousId(), nextClass);
     return new Change(transition.previousId(), nextClass, transition.previousType(), transition.nextType(),
         List.copyOf(grantedSkills), List.copyOf(removedSkills), List.copyOf(oldSlots),
@@ -436,7 +438,8 @@ public final class CharacterPromotionDao {
       String text,
       int number,
       int currentNumber,
-      int localNumber)
+      int localNumber,
+      int refundedAwakeningPoints)
       throws Exception {
     try (PreparedStatement updateCharacterSkill =
         connection.prepareStatement(
@@ -454,6 +457,9 @@ public final class CharacterPromotionDao {
       insertCharacterProgression.setLong(1, grantId);
       insertCharacterProgression.setInt(2, localNumber);
       insertCharacterProgression.executeUpdate();
+    }
+    if (refundedAwakeningPoints > 0) {
+      AwakeningProgressionDao.addAwakeningPoints(connection, grantId, refundedAwakeningPoints);
     }
 
     try (PreparedStatement updateGameCharacter =
@@ -560,13 +566,27 @@ public final class CharacterPromotionDao {
     if (!tableExists(db, "character_skill_spending")) {
       return 0;
     }
+    return sumSpendingColumn(db, characterId, "sp_cost");
+  }
+
+  private static int refundedSpentAwakeningPoints(Connection db, long characterId)
+      throws SQLException {
+    if (!tableExists(db, "character_skill_spending")
+        || !SkillActionsMigration.hasSpendingColumn(db, "awakening_point_cost")) {
+      return 0;
+    }
+    return sumSpendingColumn(db, characterId, "awakening_point_cost");
+  }
+
+  private static int sumSpendingColumn(Connection db, long characterId, String columnName)
+      throws SQLException {
     boolean withCursor = tableExists(db, "character_skill_reset_mark")
-        && hasSpendingIdColumn(db);
+        && SkillActionsMigration.hasSpendingColumn(db, "id");
     String sql = withCursor
-        ? "SELECT COALESCE(SUM(sp_cost),0) FROM character_skill_spending"
+        ? "SELECT COALESCE(SUM(" + columnName + "),0) FROM character_skill_spending"
             + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'"
             + " AND id>COALESCE((SELECT last_id FROM character_skill_reset_mark WHERE character_id=?),0)"
-        : "SELECT COALESCE(SUM(sp_cost),0) FROM character_skill_spending"
+        : "SELECT COALESCE(SUM(" + columnName + "),0) FROM character_skill_spending"
             + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'";
     try (var query = db.prepareStatement(sql)) {
       query.setLong(1, characterId);
@@ -586,18 +606,6 @@ public final class CharacterPromotionDao {
       try (var rows = query.executeQuery()) {
         return rows.next();
       }
-    }
-  }
-
-  private static boolean hasSpendingIdColumn(Connection db) throws SQLException {
-    try (var query = db.prepareStatement("PRAGMA table_info(character_skill_spending)");
-        var rows = query.executeQuery()) {
-      while (rows.next()) {
-        if ("id".equalsIgnoreCase(rows.getString(2))) {
-          return true;
-        }
-      }
-      return false;
     }
   }
 
