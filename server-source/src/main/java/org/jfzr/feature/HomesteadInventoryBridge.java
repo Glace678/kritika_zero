@@ -469,6 +469,7 @@ final class HomesteadInventoryBridge {
     String findSql =
         "SELECT rowid,stack_count FROM character_inventory WHERE character_id=? AND item_id=?"
             + equipClause
+            + permanentOnlyClause(cols)
             + " AND stack_count<? ORDER BY rowid";
     List<StackRow> stackable = queryStackRows(connection, findSql, owner, itemId, limit);
     int neededRows = requiredNewSlots(stackable, count, limit);
@@ -511,6 +512,7 @@ final class HomesteadInventoryBridge {
     String findSql =
         "SELECT rowid,stack_count FROM character_inventory WHERE character_id=? AND item_id=? AND tab=?"
             + equipClause
+            + permanentOnlyClause(cols)
             + " AND slot_index>=0 AND slot_index<? AND stack_count<? ORDER BY slot_index,rowid";
     List<StackRow> stackable =
         queryStackRows(connection, findSql, owner, itemId, tab, capacity, limit);
@@ -670,6 +672,10 @@ final class HomesteadInventoryBridge {
         + "(julianday(expire_time) IS NULL OR julianday(expire_time)<="
         + nowExpr
         + ") THEN 1 ELSE 0 END";
+  }
+
+  private static String permanentOnlyClause(Set<String> cols) {
+    return cols.contains("expire_time") ? " AND trim(coalesce(expire_time,''))=''" : "";
   }
 
   private static String expireClause(Set<String> cols, boolean useNow) {
