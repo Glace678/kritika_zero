@@ -1586,15 +1586,16 @@ public final class RaidInstanceService {
     if (actorId <= 0) {
       overrides.put("Result", 1);
       overrides.put("RaidSerial", 0);
+      overrides.put("RemovedCount", 0);
       return;
     }
-    long thresholdMs = DEFAULT_DISCONNECT_GRACE_MS;
+    long requestedMs = DEFAULT_DISCONNECT_GRACE_MS;
     if (body.length >= 8) {
-      thresholdMs = Math.max(1L, new PacketReader(body).u64());
+      requestedMs = new PacketReader(body).u64();
     } else if (body.length >= 4) {
-      thresholdMs = Math.max(1L, new PacketReader(body).u32());
+      requestedMs = new PacketReader(body).u32();
     }
-    long cutoffMs = System.currentTimeMillis() - thresholdMs;
+    long thresholdMs = Math.max(DEFAULT_DISCONNECT_GRACE_MS, requestedMs);
     int[] raidHolder = {0};
     List<Integer> removed = dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
@@ -1603,9 +1604,18 @@ public final class RaidInstanceService {
         return null;
       }
       raidHolder[0] = active;
+      long now = System.currentTimeMillis();
+      long cutoffMs = now - thresholdMs;
       RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
+      if (detail == null) {
+        return null;
+      }
       List<Integer> timedOut = RaidInstanceStore.loadTimedOutMemberIds(conn, active, cutoffMs);
-      if (detail == null || timedOut.isEmpty()) {
+      boolean isLeader = detail.leaderId() == actorId;
+      if (!isLeader && (timedOut.contains(actorId) || !timedOut.contains(detail.leaderId()))) {
+        return null;
+      }
+      if (timedOut.isEmpty()) {
         return List.of();
       }
       boolean leaderRemoved = false;
@@ -1616,7 +1626,6 @@ public final class RaidInstanceService {
         }
       }
       if (leaderRemoved) {
-        long now = System.currentTimeMillis();
         RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextMember(conn, active);
         if (next != null) {
           RaidInstanceStore.transferLeader(conn, active, next, now);
@@ -1630,7 +1639,7 @@ public final class RaidInstanceService {
     });
     if (removed == null) {
       overrides.put("Result", 1);
-      overrides.put("RaidSerial", 0);
+      overrides.put("RaidSerial", raidHolder[0]);
       overrides.put("RemovedCount", 0);
       return;
     }
