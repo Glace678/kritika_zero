@@ -28,6 +28,15 @@ GIT_SAFE_FLAGS = (
 )
 
 
+ISOLATED_ENV_STRIP = frozenset({
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PYTHONINSPECT",
+    "PYTHONUSERBASE",
+})
+
+
 def git(root, *args):
     return subprocess.check_output(
         ["git", *GIT_SAFE_FLAGS, "-C", str(root), *args], text=True
@@ -42,6 +51,25 @@ def check_path_trust(path, label):
         raise ValueError(f"{label} must be owned by the current user")
     if meta.st_mode & 0o022:
         raise ValueError(f"{label} must not be group- or world-writable")
+
+
+def _canonical_no_symlink(path, label):
+    candidate = Path(os.path.abspath(path))
+    if candidate.is_symlink():
+        raise ValueError(f"{label} must not contain symlink components")
+    resolved = candidate.resolve(strict=True)
+    if candidate != resolved:
+        raise ValueError(f"{label} must not contain symlink components")
+    return resolved
+
+
+def child_env(base_env=None):
+    source = os.environ if base_env is None else base_env
+    return {
+        key: value
+        for key, value in source.items()
+        if key.upper() not in ISOLATED_ENV_STRIP
+    }
 
 
 def checked_entry(root, expected):
@@ -60,7 +88,11 @@ def checked_entry(root, expected):
         raise ValueError("paired client is not on " + expected)
     if git(root, "remote", "get-url", "origin").removesuffix(".git") not in CLIENT_ORIGINS:
         raise ValueError("the configured client origin is not the registered Kritika repository")
-    entry = root / "tools" / "kritika_ctl.py"
+    tools_dir = root / "tools"
+    if not tools_dir.exists() or tools_dir.is_symlink() or not tools_dir.is_dir() or tools_dir.resolve(strict=True) != tools_dir:
+        raise ValueError("client tools directory must be a canonical directory without symlinks")
+    check_path_trust(tools_dir, "client tools directory")
+    entry = tools_dir / "kritika_ctl.py"
     if not entry.exists() or entry.is_symlink() or entry.resolve(strict=True) != entry or not entry.is_file():
         raise ValueError("canonical client controller is unavailable")
     check_path_trust(entry, "client controller")
@@ -68,17 +100,14 @@ def checked_entry(root, expected):
 
 
 def paired_root(server):
+    server = Path(server)
     override = os.environ.get("KRITIKA_CLIENT_ROOT") or os.environ.get("P18_CLIENT_ROOT")
     if override:
-        candidate = Path(os.path.abspath(override))
-        resolved = candidate.resolve(strict=True)
-        if candidate != resolved:
-            raise ValueError("client root override must not contain symlink components")
-        return resolved
+        return _canonical_no_symlink(override, "client root override")
     modern = server.parent / "kritika123"
-    if modern.is_dir():
-        return modern.resolve(strict=True)
-    return (server.parent / "client").resolve(strict=True)
+    if modern.is_symlink() or modern.is_dir():
+        return _canonical_no_symlink(modern, "paired client root")
+    return _canonical_no_symlink(server.parent / "client", "paired client root")
 
 
 def main():
@@ -92,7 +121,13 @@ def main():
         print(str(problem), file=sys.stderr)
         return 1
     # On Windows execv starts another process and exits before its output/status arrives.
-    return subprocess.run([sys.executable, str(entry), *sys.argv[1:]], check=False).returncode
+    # Use -sE + stripped PYTHON* hijack vars so sibling imports under the verified root/tools
+    # directory keep working while PYTHONPATH, PYTHONSTARTUP and user-site are blocked.
+    return subprocess.run(
+        [sys.executable, "-sE", str(entry), *sys.argv[1:]],
+        env=child_env(),
+        check=False,
+    ).returncode
 
 if __name__ == "__main__":
     raise SystemExit(main())
