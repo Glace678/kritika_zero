@@ -172,4 +172,18 @@ final class SessionVillagePose {
   void identityFrameSent(boolean inputIdentityFrameSent) {
     this.identityFrameSent = inputIdentityFrameSent;
   }
+
+  void resetForCharacterSwitch() {
+    this.playerSerial = 0;
+    this.sceneIdentity = null;
+    this.scenePosition = null;
+    this.sceneDirection = null;
+    this.identityFrameSent = false;
+    this.enter151Pending = false;
+    this.villageEntry = false;
+    this.villageASent = false;
+    this.villageCSent = false;
+    this.pendingVillageReturn = null;
+    this.clearVillagePositionReports();
+  }
 }
