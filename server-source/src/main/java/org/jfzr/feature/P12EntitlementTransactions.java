@@ -28,6 +28,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.CashPointJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.CashCatalogQueries.CatalogProductRow;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
@@ -2395,7 +2396,8 @@ final class P12EntitlementTransactions {
             + " COALESCE(SUM(CASE WHEN status = 'PENDING' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(MAX(created_at), 0)"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status <> 'VOIDED'";
+            + " FROM p12_cashshop_point_ledger WHERE account_id = ?"
+            + " AND status NOT IN ('VOIDED', 'REVOKED')";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2542,10 +2544,65 @@ final class P12EntitlementTransactions {
     if ("CLAIMED".equalsIgnoreCase(status)) {
       return STATUS_CLAIMED;
     }
-    if ("VOIDED".equalsIgnoreCase(status)) {
+    if ("VOIDED".equalsIgnoreCase(status) || "REVOKED".equalsIgnoreCase(status)) {
       return STATUS_VOIDED;
     }
     return STATUS_PENDING;
+  }
+
+  static void revokeOrderRebateOnCancelInTx(
+      Connection connection, long accountId, long purchaseLogId, long now) throws SQLException {
+    if (purchaseLogId <= 0L || !TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
+      return;
+    }
+    long ledgerId = 0L;
+    long rowAccountId = 0L;
+    String status = null;
+    String readSql =
+        "SELECT ledger_id, account_id, status FROM p12_cashshop_point_ledger"
+            + " WHERE purchase_log_id = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(readSql)) {
+      stmt.setLong(1, purchaseLogId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          ledgerId = rows.getLong(1);
+          rowAccountId = rows.getLong(2);
+          status = rows.getString(3);
+        }
+      }
+    }
+    if (status == null) {
+      return;
+    }
+    if (rowAccountId != accountId) {
+      throw new BusinessRejectionException("Rebate ledger account mismatch");
+    }
+    String normalized = status.trim().toUpperCase(Locale.ROOT);
+    if ("REVOKED".equals(normalized)) {
+      return;
+    }
+    if (!"PENDING".equals(normalized)) {
+      throw new BusinessRejectionException("Order rebate already claimed or settled: " + normalized);
+    }
+    boolean hasUpdatedAt = hasTableColumn(connection, "p12_cashshop_point_ledger", "updated_at");
+    String revokeSql =
+        hasUpdatedAt
+            ? "UPDATE p12_cashshop_point_ledger SET status = 'REVOKED', claimed_at = ?, updated_at = ?"
+                + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'"
+            : "UPDATE p12_cashshop_point_ledger SET status = 'REVOKED', claimed_at = ?"
+                + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'";
+    try (PreparedStatement stmt = connection.prepareStatement(revokeSql)) {
+      int idx = 1;
+      stmt.setLong(idx++, now);
+      if (hasUpdatedAt) {
+        stmt.setLong(idx++, now);
+      }
+      stmt.setLong(idx++, ledgerId);
+      stmt.setLong(idx, accountId);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Pending rebate ledger status changed concurrently");
+      }
+    }
   }
 
   static P12EconomyService.RebateClaimResult claimPendingRebatesAtomic(
@@ -2586,7 +2643,7 @@ final class P12EntitlementTransactions {
     }
     long balanceAfter = creditAccountCashPointInTx(connection, accountId, claimedPoints);
     insertClaimHistoryInTx(connection, accountId, characterId, claimedPoints, balanceAfter, claimedCount, now);
-    CashShopStore.recordCashCreditJournalInTx(
+    CashPointJournal.credit(
         connection,
         P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
         null,
@@ -2601,13 +2658,29 @@ final class P12EntitlementTransactions {
 
   private static List<PendingLedgerTarget> loadPendingLedgerTargets(
       Connection connection, long accountId, long targetLedgerId) throws SQLException {
-    String sql =
-        targetLedgerId > 0L
-            ? "SELECT ledger_id, rebate_points FROM p12_cashshop_point_ledger"
-                + " WHERE account_id = ? AND status = 'PENDING' AND ledger_id = ?"
-                + " ORDER BY ledger_id ASC"
-            : "SELECT ledger_id, rebate_points FROM p12_cashshop_point_ledger"
-                + " WHERE account_id = ? AND status = 'PENDING' ORDER BY ledger_id ASC";
+    boolean hasLogTable = TradeModels.tableExists(connection, "cash_purchase_log");
+    boolean hasRefundedAt =
+        hasLogTable && hasTableColumn(connection, "cash_purchase_log", "refunded_at");
+    String sql;
+    if (hasLogTable) {
+      String refundedGuard = hasRefundedAt ? " AND COALESCE(p.refunded_at, 0) = 0" : "";
+      sql =
+          "SELECT l.ledger_id, l.rebate_points FROM p12_cashshop_point_ledger l"
+              + " INNER JOIN cash_purchase_log p ON p.id = l.purchase_log_id"
+              + " WHERE l.account_id = ? AND l.status = 'PENDING'"
+              + " AND p.result = 'OK'"
+              + refundedGuard
+              + (targetLedgerId > 0L ? " AND l.ledger_id = ?" : "")
+              + " ORDER BY l.ledger_id ASC";
+    } else {
+      sql =
+          targetLedgerId > 0L
+              ? "SELECT ledger_id, rebate_points FROM p12_cashshop_point_ledger"
+                  + " WHERE account_id = ? AND status = 'PENDING' AND ledger_id = ?"
+                  + " ORDER BY ledger_id ASC"
+              : "SELECT ledger_id, rebate_points FROM p12_cashshop_point_ledger"
+                  + " WHERE account_id = ? AND status = 'PENDING' ORDER BY ledger_id ASC";
+    }
     List<PendingLedgerTarget> out = new ArrayList<>();
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
