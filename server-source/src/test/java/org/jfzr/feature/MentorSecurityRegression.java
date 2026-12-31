@@ -28,6 +28,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.SocialBody;
 
 public final class MentorSecurityRegression {
   private static int assertions;
@@ -102,6 +103,18 @@ public final class MentorSecurityRegression {
       }
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static String scalarString(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
       }
     }
   }
@@ -742,6 +755,197 @@ public final class MentorSecurityRegression {
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
   }
 
+  private static String[] readFirstEnrollmentTexts(byte[] raw) {
+    PacketReader r = new PacketReader(raw);
+    check(r.u32() == 0L, "enrollment list Result == 0");
+    r.u16();
+    r.u16();
+    check(r.u32() >= 1L, "enrollment list non-empty");
+    r.u16();
+    r.u16();
+    r.u64();
+    r.u64();
+    readWireWstring(r);
+    readWireWstring(r);
+    return new String[] {readWireWstring(r), readWireWstring(r)};
+  }
+
+  private static List<String[]> readBoardTexts(byte[] raw, int expectedCount) {
+    PacketReader r = new PacketReader(raw);
+    check(r.u32() == 0L, "board list Result == 0");
+    r.u16();
+    r.u16();
+    long count = r.u32();
+    check(count >= expectedCount, "board list has at least " + expectedCount + " entries");
+    List<String[]> out = new ArrayList<>();
+    for (int i = 0; i < expectedCount; i++) {
+      r.u16();
+      r.u16();
+      r.u64();
+      r.u64();
+      readWireWstring(r);
+      out.add(new String[] {readWireWstring(r), readWireWstring(r)});
+      r.u16();
+      r.u16();
+      r.u64();
+    }
+    return out;
+  }
+
+  private static void testMentorTextSanitization(Database db) throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(30,'san_mentor_acc','',0),(31,'san_pupil_acc','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(30,30,0,'SanMentor',1,70,10000,NULL),(31,31,0,'SanPupil',2,30,5000,NULL)");
+    Session mentor = makeSession(30, 30L, "san_mentor_acc");
+    Session pupil = makeSession(31, 31L, "san_pupil_acc");
+    String rawTag = "<font color=\"#ff0000\">X</font>";
+    String escTag = "&lt;font color=\"#ff0000\"&gt;X&lt;/font&gt;";
+    String rawAmp = "A&B \uD83C\uDF19";
+    String escAmp = "A&amp;B \uD83C\uDF19";
+
+    // 1. 4 条入口转义 <、>、& 且列表下发不二次转义
+    byte[] regBody =
+        new PacketWriter()
+            .u16(1)
+            .bytes(RoleListBuilder.wstr(rawTag))
+            .bytes(RoleListBuilder.wstr(rawAmp))
+            .toByteArray();
+    Map<String, Object> regResp = dispatch(db, mentor, P12FriendMentorService.OP_REGIST_MENTOR, regBody);
+    check(accepted(regResp), "markup OP_REGIST_MENTOR accepted");
+    check(escTag.equals(regResp.get("Title")) && escAmp.equals(regResp.get("Message")),
+        "OP_REGIST_MENTOR reply escaped markup and preserved emoji");
+    long regId = ((Number) regResp.get("OidRegist")).longValue();
+    check(
+        escTag.equals(scalarString(db, "SELECT title FROM p12_mentor_registration WHERE id=?", regId))
+            && escAmp.equals(scalarString(db, "SELECT message FROM p12_mentor_registration WHERE id=?", regId)),
+        "p12_mentor_registration persisted escaped text");
+    byte[] page1 = new PacketWriter().u16(1).u16(10).toByteArray();
+    String[] regListTexts = readFirstEnrollmentTexts(
+        dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_REGIST_LIST, page1));
+    check(escTag.equals(regListTexts[0]) && escAmp.equals(regListTexts[1]),
+        "OP_MENTOR_REGIST_LIST does not double-escape");
+
+    byte[] applyBody =
+        new PacketWriter()
+            .u64(regId)
+            .u64(30L)
+            .u16(2)
+            .bytes(RoleListBuilder.wstr(rawTag))
+            .bytes(RoleListBuilder.wstr("A&B"))
+            .toByteArray();
+    Map<String, Object> applyResp = dispatch(db, pupil, P12FriendMentorService.OP_APPLY_MENTOR, applyBody);
+    check(accepted(applyResp), "markup OP_APPLY_MENTOR accepted");
+    check(escTag.equals(applyResp.get("Title")) && "A&amp;B".equals(applyResp.get("Message")),
+        "OP_APPLY_MENTOR reply escaped markup");
+    long applyId = ((Number) applyResp.get("OidApply")).longValue();
+    check(
+        escTag.equals(scalarString(db, "SELECT title FROM p12_mentor_binding WHERE id=?", applyId))
+            && "A&amp;B".equals(scalarString(db, "SELECT message FROM p12_mentor_binding WHERE id=?", applyId)),
+        "p12_mentor_binding persisted escaped text");
+    String[] applyListTexts = readFirstEnrollmentTexts(
+        dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_APPLY_LIST, page1));
+    check(escTag.equals(applyListTexts[0]) && "A&amp;B".equals(applyListTexts[1]),
+        "OP_MENTOR_APPLY_LIST does not double-escape");
+
+    testMentorBoardAndDisallowedText(db, mentor, pupil, regId, rawTag, escTag, page1);
+    testLegacyUnescapedMentorRows(db, mentor, pupil, regId, page1);
+  }
+
+  private static void testMentorBoardAndDisallowedText(
+      Database db, Session mentor, Session pupil, long regId, String rawTag, String escTag, byte[] page1)
+      throws Exception {
+    byte[] postBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr(rawTag))
+            .bytes(RoleListBuilder.wstr("A&B"))
+            .toByteArray();
+    check(accepted(dispatch(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_POST, postBody)),
+        "markup OP_MENTOR_BOARD_POST accepted");
+    long postId = scalar(db, "SELECT id FROM p12_mentor_board WHERE author_id=30 AND parent_id=0 ORDER BY id DESC LIMIT 1");
+    byte[] replyBody =
+        new PacketWriter().u64(postId).bytes(RoleListBuilder.wstr(rawTag + " A&B")).toByteArray();
+    check(accepted(dispatch(db, pupil, P12FriendMentorService.OP_MENTOR_BOARD_REPLY, replyBody)),
+        "markup OP_MENTOR_BOARD_REPLY accepted");
+    long replyId = scalar(db, "SELECT id FROM p12_mentor_board WHERE parent_id=? ORDER BY id DESC LIMIT 1", postId);
+    check(
+        escTag.equals(scalarString(db, "SELECT title FROM p12_mentor_board WHERE id=?", postId))
+            && "A&amp;B".equals(scalarString(db, "SELECT content FROM p12_mentor_board WHERE id=?", postId))
+            && (escTag + " A&amp;B").equals(scalarString(db, "SELECT content FROM p12_mentor_board WHERE id=?", replyId)),
+        "p12_mentor_board persisted escaped text");
+    List<String[]> boardTexts = readBoardTexts(
+        dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_LIST, page1), 2);
+    check(escTag.equals(boardTexts.get(0)[0]) && "A&amp;B".equals(boardTexts.get(0)[1]),
+        "OP_MENTOR_BOARD_LIST post does not double-escape");
+    check(boardTexts.get(1)[0].isEmpty() && (escTag + " A&amp;B").equals(boardTexts.get(1)[1]),
+        "OP_MENTOR_BOARD_LIST reply does not double-escape");
+
+    // 2. 双向格式符 U+202E、零宽符 U+200B、行分隔符 U+2028 与 ISO 控制字符均被拒绝
+    String[] badInputs = {"Bad\u202EText", "Bad\u200BText", "Bad\u2028Text", "Bad\u0007Text"};
+    for (String bad : badInputs) {
+      check(!accepted(dispatch(db, mentor, P12FriendMentorService.OP_REGIST_MENTOR,
+          new PacketWriter().u16(1).bytes(RoleListBuilder.wstr(bad)).bytes(RoleListBuilder.wstr("ok")).toByteArray())),
+          "OP_REGIST_MENTOR rejects bad title");
+      check(!accepted(dispatch(db, pupil, P12FriendMentorService.OP_APPLY_MENTOR,
+          new PacketWriter().u64(regId).u64(30L).u16(1).bytes(RoleListBuilder.wstr("ok"))
+              .bytes(RoleListBuilder.wstr(bad)).toByteArray())),
+          "OP_APPLY_MENTOR rejects bad message");
+      check(!accepted(dispatch(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_POST,
+          new PacketWriter().bytes(RoleListBuilder.wstr(bad)).bytes(RoleListBuilder.wstr("ok")).toByteArray())),
+          "OP_MENTOR_BOARD_POST rejects bad title");
+      check(!accepted(dispatch(db, pupil, P12FriendMentorService.OP_MENTOR_BOARD_REPLY,
+          new PacketWriter().u64(postId).bytes(RoleListBuilder.wstr(bad)).toByteArray())),
+          "OP_MENTOR_BOARD_REPLY rejects bad content");
+    }
+    expectRejectCode(
+        () -> SocialBody.sanitizeText("Lone\uD800Surrogate", 64, false, "invalid_mentor_title"),
+        "invalid_mentor_title",
+        "sanitizeText rejects lone surrogate with caller reason");
+    check("\uD83C\uDF19".equals(SocialBody.sanitizeText("\uD83C\uDF19", 1, true, "invalid_mentor_title")),
+        "sanitizeText counts emoji surrogate pair as 1 code point");
+  }
+
+  private static void testLegacyUnescapedMentorRows(
+      Database db, Session mentor, Session pupil, long regId, byte[] page1) throws Exception {
+    exec(
+        db,
+        "INSERT INTO p12_mentor_registration(character_id,actor_name,time_type,title,message,active,updated_at) "
+            + "VALUES(30,'SanMentor',1,'<font color=\"#00ff00\">LegacyReg</font>','<b>R1&R2</b>',1,1760000100)");
+    exec(
+        db,
+        "UPDATE p12_mentor_binding SET title='<font>LegacyApply</font>',message='<b>A1&A2</b>' "
+            + "WHERE mentor_id=30 AND apprentice_id=31 AND status='PENDING'");
+    exec(
+        db,
+        "INSERT INTO p12_mentor_board(author_id,parent_id,title,content,created_at) "
+            + "VALUES(30,0,'<font>LegacyBoard</font>','<b>B1&B2</b>',1760000100)");
+
+    String[] regTexts = readFirstEnrollmentTexts(
+        dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_REGIST_LIST, page1));
+    check(
+        "&lt;font color=\"#00ff00\"&gt;LegacyReg&lt;/font&gt;".equals(regTexts[0])
+            && "&lt;b&gt;R1&amp;R2&lt;/b&gt;".equals(regTexts[1]),
+        "OP_MENTOR_REGIST_LIST escapes legacy unescaped row");
+
+    String[] applyTexts = readFirstEnrollmentTexts(
+        dispatchRaw(db, pupil, P12FriendMentorService.OP_MENTOR_APPLY_LIST, page1));
+    check(
+        "&lt;font&gt;LegacyApply&lt;/font&gt;".equals(applyTexts[0])
+            && "&lt;b&gt;A1&amp;A2&lt;/b&gt;".equals(applyTexts[1]),
+        "OP_MENTOR_APPLY_LIST escapes legacy unescaped row");
+
+    List<String[]> boardTexts = readBoardTexts(
+        dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_LIST, page1), 1);
+    check(
+        "&lt;font&gt;LegacyBoard&lt;/font&gt;".equals(boardTexts.get(0)[0])
+            && "&lt;b&gt;B1&amp;B2&lt;/b&gt;".equals(boardTexts.get(0)[1]),
+        "OP_MENTOR_BOARD_LIST escapes legacy unescaped row");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -756,6 +960,7 @@ public final class MentorSecurityRegression {
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
         testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
+        testMentorTextSanitization(db);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
