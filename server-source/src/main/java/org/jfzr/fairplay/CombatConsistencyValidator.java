@@ -13,14 +13,38 @@ import static org.jfzr.fairplay.Signal.Kind.*;
 
 /** No client-provided modifiers. Roll both extrema to preserve critical/back/guard semantics. */
 public final class CombatConsistencyValidator {
+  public static final long DEFAULT_JITTER_GRACE_MS = 120L;
+  public static final long DEFAULT_DEBT_LIMIT_MS = 1_000L;
+  public static final long DEFAULT_DEBT_WINDOW_MS = 10_000L;
+  private static final double MAX_GRACE_COOLDOWN_RATIO = 0.4;
+
+  private record DebtEntry(long at, long debt) {}
+
   private final Map<Integer, Long> ready = new HashMap<>();
+  private final Map<Integer, DebtEntry> activeDebts = new HashMap<>();
+  private final long maxJitterGraceMs;
+  private final long maxEarlyDebtMs;
+  private final long debtWindowMs;
   private long energy;
 
   public CombatConsistencyValidator(long initial) {
-    if (initial < 0) {
+    this(initial, 0L, 0L, 0L);
+  }
+
+  public CombatConsistencyValidator(
+      long initial, long maxJitterGraceMs, long maxEarlyDebtMs, long debtWindowMs) {
+    if (initial < 0 || maxJitterGraceMs < 0 || maxEarlyDebtMs < 0 || debtWindowMs < 0) {
       throw new IllegalArgumentException("energy");
     }
-    energy = initial;
+    this.energy = initial;
+    this.maxJitterGraceMs = maxJitterGraceMs;
+    this.maxEarlyDebtMs = maxEarlyDebtMs;
+    this.debtWindowMs = debtWindowMs;
+  }
+
+  public static CombatConsistencyValidator withJitterBudget(long initial) {
+    return new CombatConsistencyValidator(
+        initial, DEFAULT_JITTER_GRACE_MS, DEFAULT_DEBT_LIMIT_MS, DEFAULT_DEBT_WINDOW_MS);
   }
 
   public long energy() {
@@ -86,10 +110,21 @@ public final class CombatConsistencyValidator {
     }
 
     long expected = ready.getOrDefault(skill, 0L);
-    long effectiveAt =
-        at > Long.MAX_VALUE - jitterToleranceMs ? Long.MAX_VALUE : at + jitterToleranceMs;
-    if (effectiveAt < expected) {
-      return issue(COOLDOWN, 60, expected - at, 0);
+    long early = expected > at ? expected - at : 0L;
+    if (early > 0L) {
+      long baseGrace =
+          maxJitterGraceMs > 0L
+              ? Math.min(maxJitterGraceMs, (long) (cooldown * MAX_GRACE_COOLDOWN_RATIO))
+              : 0L;
+      long effectiveGrace = Math.max(baseGrace, jitterToleranceMs);
+      if (early > effectiveGrace || (maxEarlyDebtMs > 0L && exceedsDebtBudget(skill, at, early))) {
+        return issue(COOLDOWN, 60, early, effectiveGrace);
+      }
+    }
+
+    long anchor = Math.max(expected, at);
+    if (anchor > Long.MAX_VALUE - cooldown) {
+      return issue(RESOURCE, 65, cost, energy);
     }
 
     ready.values().removeIf(end -> end <= at);
@@ -97,13 +132,44 @@ public final class CombatConsistencyValidator {
       return issue(RESOURCE, 60, ready.size(), 255);
     }
 
-    long anchor = Math.max(at, expected);
-    if (anchor > Long.MAX_VALUE - cooldown) {
-      return issue(RESOURCE, 65, cost, energy);
-    }
     ready.put(skill, anchor + cooldown);
+    recordDebt(skill, at, early);
     energy -= cost;
     return Signal.OK;
+  }
+
+  private boolean exceedsDebtBudget(int skill, long at, long early) {
+    if (maxEarlyDebtMs <= 0L) {
+      return false;
+    }
+    pruneExpiredDebts(at);
+    long total = early;
+    for (Map.Entry<Integer, DebtEntry> entry : activeDebts.entrySet()) {
+      if (entry.getKey() != skill) {
+        total += entry.getValue().debt();
+      }
+    }
+    return total > maxEarlyDebtMs;
+  }
+
+  private void recordDebt(int skill, long at, long early) {
+    if (maxEarlyDebtMs <= 0L) {
+      return;
+    }
+    pruneExpiredDebts(at);
+    if (early > 0L) {
+      activeDebts.put(skill, new DebtEntry(at, early));
+    } else {
+      activeDebts.remove(skill);
+    }
+  }
+
+  private void pruneExpiredDebts(long at) {
+    if (debtWindowMs <= 0L) {
+      activeDebts.clear();
+      return;
+    }
+    activeDebts.values().removeIf(entry -> at - entry.at() > debtWindowMs);
   }
 
   public static Signal range(

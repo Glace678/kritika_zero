@@ -79,6 +79,22 @@ public final class ObservationStream {
     return update;
   }
 
+  public Optional<Innovation> observeMotionOnly(Frame frame) {
+    if (monitor.observations() == SequentialMonitor.HORIZON) {
+      throw new IllegalStateException("Exhausted error budget");
+    }
+    if (frame == null) {
+      throw new IllegalArgumentException("Missing motion frame");
+    }
+    Optional<Innovation> update = filter.observe(frame);
+    if (update.isPresent()) {
+      monitor.addMotionOnly(profession, update.get().squaredDistance());
+    } else {
+      droppedFrames++;
+    }
+    return update;
+  }
+
   public void resyncFilter(Vec origin, Vec velocity, long epochNanos) {
     filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
   }

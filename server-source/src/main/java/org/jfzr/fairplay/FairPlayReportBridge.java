@@ -44,8 +44,11 @@ public final class FairPlayReportBridge {
   public static final String TELEMETRY_SAMPLING_PROP = "jfzr.p9.telemetrySampling";
   public static final String COOLDOWN_JITTER_PROP = "jfzr.p9.cooldownJitterMs";
   private static final long DEFAULT_COOLDOWN_JITTER_MS = 80L;
+  public static final String TELEMETRY_SAMPLING_ALIAS_PROP = "jfzr.fairplay.telemetrySampling";
+  public static final long MAX_MOBILITY_WINDOW_MS = 5_000L;
+  private static final double TELEMETRY_POSITION_SCALE = 0.01;
   private static final MotionFilter.Dynamics TELEMETRY_DYNAMICS =
-      new MotionFilter.Dynamics(32.0, 0.002, 1.0);
+      new MotionFilter.Dynamics(32.0, 0.0, 10.0);
   private static volatile SplitCalibration defaultTelemetryCalibration;
   private static final double MAX_SINGLE_HEAL_RATIO = 0.50;
   private static final double MAX_SINGLE_MP_RATIO = 0.50;
@@ -60,6 +63,16 @@ public final class FairPlayReportBridge {
           new Vec(-100_000.0, -10_000.0, -100_000.0), new Vec(100_000.0, 10_000.0, 100_000.0));
   private static final MovementConsistencyValidator.Authority DEFAULT_AUTHORITY =
       new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
+  private static final MovementConsistencyValidator.Authority DASH_AUTHORITY =
+      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 600.0, 1000L);
+  private static final MovementConsistencyValidator.Authority KNOCKBACK_AUTHORITY =
+      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 1800.0, 3000L);
+
+  public enum MobilityKind {
+    DASH,
+    BLINK,
+    KNOCKBACK
+  }
   private static final ServerPhysicsWorld FALLBACK_WORLD =
       new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
   public static final int MAX_STATES = 10_000;
@@ -119,7 +132,8 @@ public final class FairPlayReportBridge {
   private static final class SessionState {
     MovementConsistencyValidator movement;
     ServerPhysicsWorld physicsWorld;
-    CombatConsistencyValidator combat = new CombatConsistencyValidator(INITIAL_CAST_ENERGY);
+    CombatConsistencyValidator combat =
+        CombatConsistencyValidator.withJitterBudget(INITIAL_CAST_ENERGY);
     final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
@@ -135,6 +149,10 @@ public final class FairPlayReportBridge {
     long lastClientMs;
     long lastDecisionMs;
     volatile long lastAccessMs;
+    MovementConsistencyValidator.Transition mobilityTransition =
+        MovementConsistencyValidator.Transition.NONE;
+    MovementConsistencyValidator.Authority mobilityAuthority;
+    long mobilityExpiresAtMs;
     volatile boolean highRisk;
     double lastGroundedY = Double.NaN;
     volatile Signal lastSignal = Signal.OK;
@@ -163,7 +181,69 @@ public final class FairPlayReportBridge {
   }
 
   public static boolean telemetrySamplingEnabled() {
-    return Boolean.getBoolean(TELEMETRY_SAMPLING_PROP);
+    return Boolean.getBoolean(TELEMETRY_SAMPLING_PROP)
+        || Boolean.getBoolean(TELEMETRY_SAMPLING_ALIAS_PROP);
+  }
+
+  public static void grantMobilityWindow(Session session, MobilityKind kind, long durationMs) {
+    if (session == null || kind == null || durationMs <= 0L) {
+      return;
+    }
+    switch (kind) {
+      case DASH ->
+          grantMobilityWindow(
+              session, MovementConsistencyValidator.Transition.NONE, DASH_AUTHORITY, durationMs);
+      case BLINK ->
+          grantMobilityWindow(
+              session,
+              MovementConsistencyValidator.Transition.BLINK,
+              DEFAULT_AUTHORITY,
+              durationMs);
+      case KNOCKBACK ->
+          grantMobilityWindow(
+              session,
+              MovementConsistencyValidator.Transition.NONE,
+              KNOCKBACK_AUTHORITY,
+              durationMs);
+    }
+  }
+
+  public static void grantMobilityWindow(
+      Session session,
+      MovementConsistencyValidator.Transition transition,
+      MovementConsistencyValidator.Authority authority,
+      long durationMs) {
+    if (session == null || durationMs <= 0L) {
+      return;
+    }
+    long boundedMs = Math.min(durationMs, MAX_MOBILITY_WINDOW_MS);
+    SessionState state = stateOf(session);
+    synchronized (state) {
+      long nowMs = nextServerMs(state);
+      state.mobilityTransition =
+          transition == null ? MovementConsistencyValidator.Transition.NONE : transition;
+      state.mobilityAuthority = authority == null ? DEFAULT_AUTHORITY : authority;
+      state.mobilityExpiresAtMs = nowMs + boundedMs;
+    }
+  }
+
+  public static void clearMobilityWindow(Session session) {
+    if (session == null) {
+      return;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state == null) {
+      return;
+    }
+    synchronized (state) {
+      clearMobilityState(state);
+    }
+  }
+
+  private static void clearMobilityState(SessionState state) {
+    state.mobilityTransition = MovementConsistencyValidator.Transition.NONE;
+    state.mobilityAuthority = null;
+    state.mobilityExpiresAtMs = 0L;
   }
 
   public static void clear(Session session) {
@@ -388,20 +468,19 @@ public final class FairPlayReportBridge {
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
         Vec prevAccepted = validator.lastAccepted();
         double ground = Double.isNaN(state.lastGroundedY) ? vec.y() : state.lastGroundedY;
-        signal =
-            validator.observe(
-                nowMs,
-                clientMs,
-                vec,
-                ground,
-                DEFAULT_AUTHORITY,
-                MovementConsistencyValidator.Transition.NONE);
+        MovementConsistencyValidator.Authority authority = resolveAuthority(state, nowMs);
+        MovementConsistencyValidator.Transition transition = resolveTransition(state, nowMs);
+        signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
         if (signal.allowedEvent()) {
           if (clientMs >= state.lastClientMs
               || MovementConsistencyValidator.isU32Wrap(state.lastClientMs, clientMs)) {
             state.lastClientMs = clientMs;
           }
-          updateGroundedY(state, prevAccepted, vec, ground);
+          if (transition == MovementConsistencyValidator.Transition.BLINK) {
+            state.lastGroundedY = vec.y();
+          } else {
+            updateGroundedY(state, prevAccepted, vec, ground);
+          }
         } else {
           state.highRisk = true;
         }
@@ -1027,34 +1106,34 @@ public final class FairPlayReportBridge {
   private static Signal samplePositionTelemetry(
       Session session, SessionState state, Vec pos, long serverMs) {
     try {
+      Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
       long nowMs = Math.max(1L, serverMs);
       long nowNanos = nowMs * 1_000_000L;
       if (state.telemetry == null) {
         ObservationStream retained = takeAccountTelemetry(session, nowMs);
         if (retained != null) {
           state.telemetry = retained;
-          resyncTelemetryState(state, pos, nowNanos);
+          resyncTelemetryState(state, scaledPos, nowNanos);
           return Signal.OK;
         }
-        startNewTelemetryEpoch(state, pos, nowNanos);
+        startNewTelemetryEpoch(state, scaledPos, nowNanos);
       } else if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
         if (state.telemetry.monitor().review()) {
           state.highRisk = true;
         }
         archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
-        startNewTelemetryEpoch(state, pos, nowNanos);
+        startNewTelemetryEpoch(state, scaledPos, nowNanos);
       } else if (state.telemetryLastEventNanos > 0
           && (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L) {
-        resyncTelemetryState(state, pos, nowNanos);
+        resyncTelemetryState(state, scaledPos, nowNanos);
         return Signal.OK;
       }
       long eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
       long receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
       long seq = ++state.telemetrySeq;
       MotionFilter.Frame frame =
-          new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, pos, Vec.ZERO);
-      double intervalSec = Math.max(0.016, (eventNanos - state.telemetryLastEventNanos) * 1e-9);
-      state.telemetry.addMotion(frame, intervalSec);
+          new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, scaledPos, Vec.ZERO);
+      state.telemetry.observeMotionOnly(frame);
       state.telemetryLastEventNanos = eventNanos;
       state.telemetryLastReceiptNanos = receiptNanos;
       return Signal.OK;
@@ -1205,6 +1284,32 @@ public final class FairPlayReportBridge {
     }
   }
 
+  private static MovementConsistencyValidator.Authority resolveAuthority(
+      SessionState state, long nowMs) {
+    if (state.mobilityExpiresAtMs <= 0L) {
+      return DEFAULT_AUTHORITY;
+    }
+    if (nowMs > state.mobilityExpiresAtMs) {
+      clearMobilityState(state);
+      return DEFAULT_AUTHORITY;
+    }
+    return state.mobilityAuthority == null ? DEFAULT_AUTHORITY : state.mobilityAuthority;
+  }
+
+  private static MovementConsistencyValidator.Transition resolveTransition(
+      SessionState state, long nowMs) {
+    if (state.mobilityExpiresAtMs <= 0L) {
+      return MovementConsistencyValidator.Transition.NONE;
+    }
+    if (nowMs > state.mobilityExpiresAtMs) {
+      clearMobilityState(state);
+      return MovementConsistencyValidator.Transition.NONE;
+    }
+    return state.mobilityTransition == null
+        ? MovementConsistencyValidator.Transition.NONE
+        : state.mobilityTransition;
+  }
+
   private static SplitCalibration defaultCalibration() {
     SplitCalibration cached = defaultTelemetryCalibration;
     if (cached != null) {
@@ -1215,7 +1320,7 @@ public final class FairPlayReportBridge {
         SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("default");
         for (int i = 0; i < SplitCalibration.SIZE; i++) {
           double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
-          double motion = i < SplitCalibration.TAIL_RANK ? 0.0 : u * 10.0;
+          double motion = i < SplitCalibration.TAIL_RANK ? 0.0 : u * 25.0;
           double interval = i < SplitCalibration.TAIL_RANK ? 0.004 : 0.016 + u * 2.0;
           trainer.add(new SplitCalibration.Reading(motion, interval, u * 5000.0, u * 1000.0));
         }
