@@ -347,9 +347,11 @@ public final class P12SocialService {
     if (opcode == OP_TRADE_PUT_GOLD) {
       long gold = body != null && body.length >= 4 ? new PacketReader(body).u32() : 0L;
       long dia = readSecondU32(body);
-      service.putCurrencyOffer(characterId, tradeId, gold, dia);
-      overrides.put("Gold", (int) gold);
-      overrides.put("Dia", (int) dia);
+      int safeGold = Math.toIntExact(gold);
+      int safeDia = Math.toIntExact(dia);
+      service.putCurrencyOffer(characterId, tradeId, safeGold, safeDia);
+      overrides.put("Gold", safeGold);
+      overrides.put("Dia", safeDia);
       return;
     }
     handleLiveTradeFinalize(service, characterId, actorName, tradeId, opcode, body, overrides);
@@ -374,7 +376,7 @@ public final class P12SocialService {
           ? service.secondConfirmAndSettle(characterId, tradeId, expectedVersion)
           : service.secondConfirmAndSettle(characterId, tradeId);
       overrides.put("Confirmer", actorName);
-      overrides.put("DiaFee", (int) settled.diaFee());
+      overrides.put("DiaFee", Math.toIntExact(settled.diaFee()));
       overrides.put("Result", 0);
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       return;
