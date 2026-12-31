@@ -181,11 +181,31 @@ public final class L030CollectionBoundsDoSTest {
   private static void verifyExactMaxBoundariesPass(BuildcraftSynergyService synergy) {
     Set<String> maxItems = buildIdSet("Item_", BuildcraftSynergyService.MAX_EQUIPPED_ITEMS);
     Set<String> maxSkills = buildIdSet("Skill_", BuildcraftSynergyService.MAX_EQUIPPED_SKILLS);
-    List<ArchetypeRule> maxRules = buildRuleList(BuildcraftSynergyService.MAX_RULES);
+    List<ArchetypeRule> maxRules = new ArrayList<>(BuildcraftSynergyService.MAX_RULES);
+    for (int i = 0; i < BuildcraftSynergyService.MAX_RULES; i++) {
+      String requiredItem = (i == 0) ? "Item_0" : "UnequippedItem_" + i;
+      maxRules.add(
+          new ArchetypeRule(
+              "ARCH_" + i,
+              "Archetype " + i,
+              Set.of(requiredItem),
+              1,
+              Set.of("Skill_" + i),
+              1,
+              SAMPLE_BONUS));
+    }
     List<ArchetypeActivation> acts = synergy.evaluateArchetypes(maxItems, maxSkills, maxRules);
-    check(acts.size() == BuildcraftSynergyService.MAX_RULES, "恰好达到最大规则数与装备技能数时应当正常返回");
+    check(
+        acts.size() == BuildcraftSynergyService.MAX_RULES
+            && acts.size() == BuildcraftSynergyService.MAX_ACTIVATIONS,
+        "恰好达到最大规则数与装备技能数时应当正常返回");
+    long activeCount = acts.stream().filter(ArchetypeActivation::activated).count();
+    check(activeCount == BuildcraftSynergyService.MAX_ACTIVE_ARCHETYPES,
+        "满上限规则中仅应激活单个流派以满足单流派互斥契约，实际激活数: " + activeCount);
     var snap = synergy.evaluateWithArchetypes(Map.of(), null, acts);
-    check(snap.totalAttackPower() > 0.0, "恰好达到 MAX_ACTIVATIONS 时应当正常汇总属性");
+    check(
+        snap.totalAttackPower() > 0.0 && snap.totalAttackPower() == SAMPLE_BONUS.attackPower(),
+        "恰好达到 MAX_ACTIVATIONS 且满足单流派互斥时应当正常汇总属性");
   }
 
   private static void verifyCoachBounds(Path tempDir) throws Exception {

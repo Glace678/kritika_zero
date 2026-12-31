@@ -84,15 +84,17 @@ public final class L030StatBoundsTest {
     double huge = Double.MAX_VALUE / 1.5;
     StatDelta hugeDelta = new StatDelta(huge, huge, huge, huge);
 
-    ArchetypeActivation act1 = new ArchetypeActivation(
+    ArchetypeActivation actA = new ArchetypeActivation(
         "ARCH_A", "Arch A", true, 1, 1, 0, 0, hugeDelta);
-    ArchetypeActivation act2 = new ArchetypeActivation(
-        "ARCH_B", "Arch B", true, 1, 1, 0, 0, hugeDelta);
+    ArchetypeActivation actADup = new ArchetypeActivation(
+        "arch_a", "Arch A Dup", true, 1, 1, 0, 0, hugeDelta);
+    ArchetypeActivation actBInactive = new ArchetypeActivation(
+        "ARCH_B", "Arch B Inactive", false, 0, 1, 0, 0, hugeDelta);
 
     BuildSnapshot snap = svc.evaluateWithArchetypes(
         Map.of(Dimension.GEM, hugeDelta),
         null,
-        List.of(act1, act2));
+        List.of(actA, actADup, actBInactive));
 
     check(Double.isFinite(snap.totalAttackPower())
         && snap.totalAttackPower() == BuildcraftSynergyService.MAX_TOTAL_ATTACK_POWER,
@@ -106,6 +108,15 @@ public final class L030StatBoundsTest {
     check(Double.isFinite(snap.totalHp())
         && snap.totalHp() == BuildcraftSynergyService.MAX_TOTAL_HP,
         "Combined dimension + archetype hp must clamp to cap");
+
+    ArchetypeActivation actBActive = new ArchetypeActivation(
+        "ARCH_B", "Arch B", true, 1, 1, 0, 0, hugeDelta);
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.evaluateWithArchetypes(
+            Map.of(Dimension.GEM, hugeDelta),
+            null,
+            List.of(actA, actBActive)),
+        "Two distinct active archetypes must throw IllegalArgumentException");
   }
 
   private static void verifyArchetypeRuleActivationBonusValidation() {
