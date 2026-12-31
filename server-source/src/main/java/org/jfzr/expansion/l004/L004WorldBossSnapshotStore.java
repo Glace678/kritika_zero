@@ -15,7 +15,10 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l004.L004PageGuard.L004PageRequest;
+import org.jfzr.expansion.l004.L004PageGuard.PageWindow;
 import org.jfzr.expansion.l004.L004WorldBossModels.GuildSnapshotEntry;
+import org.jfzr.expansion.l004.L004WorldBossModels.GuildSnapshotPage;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.world.zenithboss.WorldBossService;
 
@@ -70,6 +73,70 @@ public final class L004WorldBossSnapshotStore {
       }
     }
     return readOrFreezeSettledSnapshot(db, instance.instanceId(), clock);
+  }
+
+  public static GuildSnapshotPage readGuildRankingsPage(
+      Database db, WorldBossService.BossInstance instance, L004PageRequest request, Instant now)
+      throws SQLException {
+    int safeSize = request == null
+        ? L004PageGuard.DEFAULT_PAGE_SIZE
+        : L004PageGuard.clampPageSize(request.requestedPageSize());
+    if (db == null || instance == null) {
+      return GuildSnapshotPage.empty(safeSize);
+    }
+    Instant clock = now == null ? Instant.now() : now;
+    if (!instance.claimableAt(clock)) {
+      return readLiveGuildPage(db, instance.instanceId(), request, safeSize);
+    }
+    return readSettledGuildPage(db, instance.instanceId(), request, safeSize, clock);
+  }
+
+  private static GuildSnapshotPage readLiveGuildPage(
+      Database db, long instanceId, L004PageRequest request, int safeSize) throws SQLException {
+    try (Connection conn = db.open()) {
+      if (instanceId <= 0L || !hasTable(conn, "wb_damage_log")) {
+        return GuildSnapshotPage.empty(safeSize);
+      }
+      long total = countLiveGuilds(conn, instanceId);
+      if (total <= 0L) {
+        return GuildSnapshotPage.empty(safeSize);
+      }
+      PageWindow window = L004PageGuard.resolve(request, total);
+      long totalPages = L004PageGuard.computeTotalPages(total, window.pageSize());
+      List<GuildSnapshotEntry> rows = aggregateLiveGuildPage(conn, instanceId, window);
+      return new GuildSnapshotPage(rows, window, total, totalPages);
+    }
+  }
+
+  private static GuildSnapshotPage readSettledGuildPage(
+      Database db, long instanceId, L004PageRequest request, int safeSize, Instant clock)
+      throws SQLException {
+    if (instanceId <= 0L) {
+      return GuildSnapshotPage.empty(safeSize);
+    }
+    boolean needsFreeze;
+    try (Connection conn = db.open()) {
+      needsFreeze = !hasFrozenSnapshot(conn, instanceId);
+      if (needsFreeze && !hasTable(conn, "wb_damage_log")) {
+        return GuildSnapshotPage.empty(safeSize);
+      }
+    }
+    if (needsFreeze) {
+      freezeSettledSnapshot(db, instanceId, clock);
+    }
+    try (Connection conn = db.open()) {
+      if (!hasFrozenSnapshot(conn, instanceId)) {
+        return GuildSnapshotPage.empty(safeSize);
+      }
+      long total = countFrozenRows(conn, instanceId);
+      if (total <= 0L) {
+        return GuildSnapshotPage.empty(safeSize);
+      }
+      PageWindow window = L004PageGuard.resolve(request, total);
+      long totalPages = L004PageGuard.computeTotalPages(total, window.pageSize());
+      List<GuildSnapshotEntry> rows = readFrozenPage(conn, instanceId, window);
+      return new GuildSnapshotPage(rows, window, total, totalPages);
+    }
   }
 
   public static List<GuildSnapshotEntry> readOrFreezeSettledSnapshot(
@@ -211,6 +278,81 @@ public final class L004WorldBossSnapshotStore {
         + " WHERE d.instance_id=? AND d.guild_id>0 AND d.total_damage>0"
         + " GROUP BY d.guild_id, g.guild_id, g.level"
         + " ORDER BY total_damage DESC, first_achieved_at ASC, d.guild_id ASC";
+  }
+
+  private static long countFrozenRows(Connection conn, long instanceId) throws SQLException {
+    String sql = "SELECT COUNT(*) FROM " + SNAPSHOT_TABLE + " WHERE instance_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static List<GuildSnapshotEntry> readFrozenPage(
+      Connection conn, long instanceId, PageWindow window) throws SQLException {
+    String sql = "SELECT rank_pos, guild_id, guild_name, guild_level,"
+        + " total_damage, member_count, first_achieved_at"
+        + " FROM " + SNAPSHOT_TABLE
+        + " WHERE instance_id=?"
+        + " ORDER BY total_damage DESC, first_achieved_at ASC, guild_id ASC LIMIT ? OFFSET ?";
+    List<GuildSnapshotEntry> out = new ArrayList<>(window.pageSize());
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setInt(2, window.pageSize());
+      ps.setLong(3, window.offset());
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(new GuildSnapshotEntry(
+              rs.getInt(1),
+              rs.getLong(2),
+              rs.getString(3),
+              rs.getInt(4),
+              rs.getLong(5),
+              rs.getInt(6),
+              rs.getLong(7)));
+        }
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  private static long countLiveGuilds(Connection conn, long instanceId) throws SQLException {
+    String sql = "SELECT COUNT(DISTINCT d.guild_id) FROM wb_damage_log d"
+        + " WHERE d.instance_id=? AND d.guild_id>0 AND d.total_damage>0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static List<GuildSnapshotEntry> aggregateLiveGuildPage(
+      Connection conn, long instanceId, PageWindow window) throws SQLException {
+    boolean hasGuildTable = hasTable(conn, "game_guild");
+    String sql = buildAggregateSql(hasGuildTable) + " LIMIT ? OFFSET ?";
+    List<GuildSnapshotEntry> out = new ArrayList<>(window.pageSize());
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setInt(2, window.pageSize());
+      ps.setLong(3, window.offset());
+      try (ResultSet rs = ps.executeQuery()) {
+        int rank = window.rankStart();
+        while (rs.next()) {
+          out.add(new GuildSnapshotEntry(
+              rank++,
+              rs.getLong(1),
+              rs.getString(2),
+              rs.getInt(3),
+              rs.getLong(4),
+              rs.getInt(5),
+              rs.getLong(6)));
+        }
+      }
+    }
+    return List.copyOf(out);
   }
 
   static boolean hasTable(Connection conn, String tableName) throws SQLException {

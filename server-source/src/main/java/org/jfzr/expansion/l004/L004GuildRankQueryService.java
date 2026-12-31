@@ -10,8 +10,11 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l004.L004GuildScoreAttributionStore.ScoreSourcePlan;
+import org.jfzr.expansion.l004.L004PageGuard.L004PageRequest;
+import org.jfzr.expansion.l004.L004PageGuard.PageWindow;
 
 public final class L004GuildRankQueryService {
   private static final int MAX_LIMIT = 100;
@@ -35,6 +38,159 @@ public final class L004GuildRankQueryService {
       long score,
       int stageCleared,
       long achievedAt) {}
+
+  public record GuildBossPageResult(
+      List<GuildRankRow> guildEntries,
+      GuildRankRow selfGuild,
+      List<GuildMemberRankRow> memberEntries,
+      PageWindow window,
+      long totalCount,
+      long totalPages) {
+    public GuildBossPageResult {
+      guildEntries = guildEntries == null ? List.of() : List.copyOf(guildEntries);
+      memberEntries = memberEntries == null ? List.of() : List.copyOf(memberEntries);
+    }
+
+    public static GuildBossPageResult empty(int pageSize) {
+      return new GuildBossPageResult(
+          List.of(), null, List.of(), L004PageGuard.clampWindow(1, pageSize, 0L), 0L, 0L);
+    }
+  }
+
+  public record GuildCompetitionPageResult(
+      List<GuildRankRow> entries,
+      GuildRankRow selfGuild,
+      Map<Integer, Long> warPoints,
+      PageWindow window,
+      long totalCount,
+      long totalPages) {
+    public GuildCompetitionPageResult {
+      entries = entries == null ? List.of() : List.copyOf(entries);
+      warPoints = warPoints == null ? Map.of() : Map.copyOf(warPoints);
+    }
+
+    public static GuildCompetitionPageResult empty(int pageSize) {
+      return new GuildCompetitionPageResult(
+          List.of(), null, Map.of(), L004PageGuard.clampWindow(1, pageSize, 0L), 0L, 0L);
+    }
+  }
+
+  /** 0x6CDA：带 L004PageGuard 分页下推的公会 Boss 榜只读查询。 */
+  public static GuildBossPageResult queryGuildBossPage(
+      P12WaveStateDao dao, int characterId, L004PageRequest request) {
+    return queryGuildBossPage(
+        dao, characterId, L004GuildScoreAttributionStore.DEFAULT_SEASON_KEY, request);
+  }
+
+  public static GuildBossPageResult queryGuildBossPage(
+      P12WaveStateDao dao, int characterId, String seasonKey, L004PageRequest request) {
+    int safeSize = safePageSize(request);
+    if (dao == null) {
+      return GuildBossPageResult.empty(safeSize);
+    }
+    String safeSeason = L004GuildScoreAttributionStore.normalizeSeason(seasonKey);
+    try (Connection conn = dao.database().open()) {
+      if (!L004GuildScoreAttributionStore.hasTable(conn, "game_guild")) {
+        return GuildBossPageResult.empty(safeSize);
+      }
+      long totalCount = queryGuildTotal(conn);
+      if (totalCount <= 0L) {
+        return GuildBossPageResult.empty(safeSize);
+      }
+      PageWindow window = L004PageGuard.resolve(request, totalCount);
+      long totalPages = L004PageGuard.computeTotalPages(totalCount, window.pageSize());
+      List<GuildRankRow> guilds = executeGuildLeaderboardPage(
+          conn, L004GuildScoreAttributionStore.MODE_GUILD_BOSS, safeSeason, window);
+      GuildRankRow selfGuild = querySelfGuildOnConn(
+          conn, characterId, L004GuildScoreAttributionStore.MODE_GUILD_BOSS, safeSeason);
+      List<GuildMemberRankRow> members = querySelfGuildBossMembers(conn, selfGuild, safeSeason);
+      return new GuildBossPageResult(guilds, selfGuild, members, window, totalCount, totalPages);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query L004 guild boss page", failure);
+    }
+  }
+
+  /** 0x73E9：带 L004PageGuard 分页下推与当前页战积分批量补齐的公会争霸榜只读查询。 */
+  public static GuildCompetitionPageResult queryGuildCompetitionPage(
+      P12WaveStateDao dao, int characterId, L004PageRequest request) {
+    return queryGuildCompetitionPage(
+        dao, characterId, L004GuildScoreAttributionStore.DEFAULT_SEASON_KEY, request);
+  }
+
+  public static GuildCompetitionPageResult queryGuildCompetitionPage(
+      P12WaveStateDao dao, int characterId, String seasonKey, L004PageRequest request) {
+    int safeSize = safePageSize(request);
+    if (dao == null) {
+      return GuildCompetitionPageResult.empty(safeSize);
+    }
+    String safeSeason = L004GuildScoreAttributionStore.normalizeSeason(seasonKey);
+    try (Connection conn = dao.database().open()) {
+      if (!L004GuildScoreAttributionStore.hasTable(conn, "game_guild")) {
+        return GuildCompetitionPageResult.empty(safeSize);
+      }
+      long totalCount = queryGuildTotal(conn);
+      if (totalCount <= 0L) {
+        return GuildCompetitionPageResult.empty(safeSize);
+      }
+      PageWindow window = L004PageGuard.resolve(request, totalCount);
+      long totalPages = L004PageGuard.computeTotalPages(totalCount, window.pageSize());
+      List<GuildRankRow> guilds = executeGuildLeaderboardPage(
+          conn, L004GuildScoreAttributionStore.MODE_GUILD_COMPETITION, safeSeason, window);
+      GuildRankRow selfGuild = querySelfGuildOnConn(
+          conn, characterId, L004GuildScoreAttributionStore.MODE_GUILD_COMPETITION, safeSeason);
+      Map<Integer, Long> warPoints = L004GuildRankSqlHelper.queryScopedGuildWarPoints(
+          conn, safeSeason, L004GuildRankSqlHelper.collectScopedGuildIds(guilds, selfGuild));
+      return new GuildCompetitionPageResult(
+          guilds, selfGuild, warPoints, window, totalCount, totalPages);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query L004 guild competition page", failure);
+    }
+  }
+
+  /** 0x6CDA：解析分页体并填充线协议 overrides。 */
+  public static void fillGuildBossOverrides(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    if (overrides == null) {
+      return;
+    }
+    L004PageRequest req = L004PageRequest.fromPacketBody(body, 0, 4);
+    GuildBossPageResult page = queryGuildBossPage(dao, characterId, req);
+    GuildRankRow self = page.selfGuild();
+    overrides.put("Result", 0);
+    overrides.put("GuildRanks", L004RankPayloadEncoder.encodeGuildBossGuilds(page.guildEntries()));
+    overrides.put("MemberRanks", L004RankPayloadEncoder.encodeGuildBossMembers(page.memberEntries()));
+    overrides.put("RankListCount", (long) page.guildEntries().size());
+    overrides.put("TotalCount", page.totalCount());
+    overrides.put("PageIndex", page.totalCount() <= 0L ? 0L : (long) page.window().pageIndex());
+    overrides.put("PageCount", page.totalPages());
+    overrides.put("Rank", self == null ? 0L : (long) self.rank());
+    overrides.put("RatingPoint", self == null ? 0L : self.totalScore());
+  }
+
+  /** 0x73E9：解析分页体并填充线协议 overrides。 */
+  public static void fillGuildCompetitionOverrides(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    if (overrides == null) {
+      return;
+    }
+    L004PageRequest req = L004PageRequest.fromPacketBody(body, 0, 4);
+    GuildCompetitionPageResult page = queryGuildCompetitionPage(dao, characterId, req);
+    GuildRankRow self = page.selfGuild();
+    long selfWarPoint = self == null ? 0L : page.warPoints().getOrDefault(self.guildId(), 0L);
+    overrides.put("Result", 0);
+    overrides.put("Infos", L004RankPayloadEncoder.encodeGuildCompetitionInfos(
+        page.entries(), page.warPoints()));
+    overrides.put("RankListCount", (long) page.entries().size());
+    overrides.put("TotalCount", page.totalCount());
+    overrides.put("PageIndex", page.totalCount() <= 0L ? 0L : (long) page.window().pageIndex());
+    overrides.put("PageCount", page.totalPages());
+    overrides.put("Rank", self == null ? 0L : (long) self.rank());
+    overrides.put("GuildLevel", self == null ? 0L : (long) self.guildLevel());
+    overrides.put("GuildName", self == null ? "" : self.guildName());
+    overrides.put("GuildMasterName", self == null ? "" : self.masterName());
+    overrides.put("RatingPoint", self == null ? 0L : self.totalScore());
+    overrides.put("WarPoint", selfWarPoint);
+  }
 
   /** 0x6CDA：公会 Boss 总榜只读查询。 */
   public static List<GuildRankRow> queryGuildBossLeaderboard(
@@ -110,10 +266,67 @@ public final class L004GuildRankQueryService {
     }
   }
 
+  private static int safePageSize(L004PageRequest request) {
+    return request == null
+        ? L004PageGuard.DEFAULT_PAGE_SIZE
+        : L004PageGuard.clampPageSize(request.requestedPageSize());
+  }
+
+  private static long queryGuildTotal(Connection conn) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM game_guild");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  private static GuildRankRow querySelfGuildOnConn(
+      Connection conn, int characterId, String mode, String seasonKey) throws SQLException {
+    if (characterId <= 0 || !L004GuildScoreAttributionStore.hasTable(conn, "guild_member")) {
+      return null;
+    }
+    int guildId = findCharacterGuildId(conn, characterId);
+    return guildId <= 0 ? null : executeSelfGuildRank(conn, guildId, mode, seasonKey);
+  }
+
+  private static List<GuildMemberRankRow> querySelfGuildBossMembers(
+      Connection conn, GuildRankRow selfGuild, String seasonKey) throws SQLException {
+    if (selfGuild == null) {
+      return List.of();
+    }
+    ScoreSourcePlan plan = L004GuildScoreAttributionStore.buildReadOnlyScoreSource(conn);
+    if (!plan.hasAnySource()) {
+      return List.of();
+    }
+    return executeMemberRanks(
+        conn, plan, selfGuild.guildId(), seasonKey, L004PageGuard.MAX_PAGE_SIZE);
+  }
+
+  private static List<GuildRankRow> executeGuildLeaderboardPage(
+      Connection conn, String mode, String seasonKey, PageWindow window) throws SQLException {
+    ScoreSourcePlan plan = L004GuildScoreAttributionStore.buildReadOnlyScoreSource(conn);
+    String sql = L004GuildRankSqlHelper.buildGuildBaseSql(conn, plan)
+        + " ORDER BY total_score DESC, first_achieved_at ASC, g.id ASC LIMIT ? OFFSET ?";
+    List<GuildRankRow> rows = new ArrayList<>(window.pageSize());
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = plan.hasAnySource()
+          ? L004GuildScoreAttributionStore.bindScoreSourceParams(ps, 1, plan, mode, seasonKey)
+          : 1;
+      ps.setInt(idx++, window.pageSize());
+      ps.setLong(idx, window.offset());
+      try (ResultSet rs = ps.executeQuery()) {
+        int rank = window.rankStart();
+        while (rs.next()) {
+          rows.add(readGuildRankRow(rs, rank++));
+        }
+      }
+    }
+    return List.copyOf(rows);
+  }
+
   private static List<GuildRankRow> executeGuildLeaderboard(
       Connection conn, String mode, String seasonKey, int limit) throws SQLException {
     ScoreSourcePlan plan = L004GuildScoreAttributionStore.buildReadOnlyScoreSource(conn);
-    String baseSql = buildGuildBaseSql(conn, plan);
+    String baseSql = L004GuildRankSqlHelper.buildGuildBaseSql(conn, plan);
     String sql = baseSql + " ORDER BY total_score DESC, first_achieved_at ASC, g.id ASC LIMIT ?";
     List<GuildRankRow> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -135,7 +348,7 @@ public final class L004GuildRankQueryService {
   private static GuildRankRow executeSelfGuildRank(
       Connection conn, int guildId, String mode, String seasonKey) throws SQLException {
     ScoreSourcePlan plan = L004GuildScoreAttributionStore.buildReadOnlyScoreSource(conn);
-    String baseSql = buildGuildBaseSql(conn, plan);
+    String baseSql = L004GuildRankSqlHelper.buildGuildBaseSql(conn, plan);
     String sql =
         "SELECT rank_num, id, guild_id, level, notice_writer, total_score, first_achieved_at, member_cnt "
             + "FROM ("
@@ -171,7 +384,8 @@ public final class L004GuildRankQueryService {
       throws SQLException {
     boolean hasChars = L004GuildScoreAttributionStore.hasTable(conn, "game_character");
     boolean hasAccounts = L004GuildScoreAttributionStore.hasTable(conn, "account");
-    String activeJoin = buildActiveCharacterFilterJoin("src", hasChars, hasAccounts);
+    String activeJoin =
+        L004GuildRankSqlHelper.buildActiveCharacterFilterJoin("src", hasChars, hasAccounts);
     String nameExpr = hasChars ? "COALESCE(ch.name, '')" : "''";
     String sql =
         "SELECT src.character_id, " + nameExpr + " AS character_name, "
@@ -180,7 +394,7 @@ public final class L004GuildRankQueryService {
             + "FROM (" + plan.sql() + ") src"
             + activeJoin
             + " WHERE src.guild_id = ?"
-            + buildActiveCharacterWhereClause(hasChars, hasAccounts)
+            + L004GuildRankSqlHelper.buildActiveCharacterWhereClause(hasChars, hasAccounts)
             + " GROUP BY src.character_id, character_name "
             + "ORDER BY score DESC, achieved_at ASC, src.character_id ASC LIMIT ?";
     List<GuildMemberRankRow> rows = new ArrayList<>();
@@ -203,64 +417,6 @@ public final class L004GuildRankQueryService {
       }
     }
     return List.copyOf(rows);
-  }
-
-  private static String buildGuildBaseSql(Connection conn, ScoreSourcePlan plan) throws SQLException {
-    boolean hasMembers = L004GuildScoreAttributionStore.hasTable(conn, "guild_member");
-    boolean hasChars = L004GuildScoreAttributionStore.hasTable(conn, "game_character");
-    boolean hasAccounts = L004GuildScoreAttributionStore.hasTable(conn, "account");
-    String scoreJoin = "";
-    String scoreCol = "0";
-    String achievedCol = "0";
-    if (plan.hasAnySource()) {
-      String activeJoin = buildActiveCharacterFilterJoin("src", hasChars, hasAccounts);
-      String activeWhere = buildActiveCharacterWhereClause(hasChars, hasAccounts);
-      String wherePart = activeWhere.isEmpty() ? "" : " WHERE 1=1" + activeWhere;
-      scoreJoin =
-          " LEFT JOIN ("
-              + "SELECT src.guild_id, SUM(src.score) AS total_score, "
-              + "MAX(src.achieved_at) AS first_achieved_at "
-              + "FROM (" + plan.sql() + ") src"
-              + activeJoin
-              + wherePart
-              + " GROUP BY src.guild_id"
-              + ") s ON s.guild_id = g.id";
-      scoreCol = "COALESCE(s.total_score, 0)";
-      achievedCol = "COALESCE(s.first_achieved_at, 0)";
-    }
-    String countJoin = hasMembers
-        ? " LEFT JOIN (SELECT guild_id, COUNT(*) AS member_cnt FROM guild_member GROUP BY guild_id) m "
-            + "ON m.guild_id = g.id"
-        : "";
-    String countCol = hasMembers ? "COALESCE(m.member_cnt, 0)" : "0";
-    return "SELECT g.id, g.guild_id, g.level, COALESCE(g.notice_writer, '') AS notice_writer, "
-        + scoreCol + " AS total_score, "
-        + achievedCol + " AS first_achieved_at, "
-        + countCol + " AS member_cnt "
-        + "FROM game_guild g" + scoreJoin + countJoin;
-  }
-
-  private static String buildActiveCharacterFilterJoin(
-      String sourceAlias, boolean hasChars, boolean hasAccounts) {
-    if (!hasChars) {
-      return "";
-    }
-    StringBuilder join = new StringBuilder(
-        " INNER JOIN game_character ch ON ch.id = " + sourceAlias + ".character_id");
-    if (hasAccounts) {
-      join.append(" INNER JOIN account acc ON acc.id = ch.account_id");
-    }
-    return join.toString();
-  }
-
-  private static String buildActiveCharacterWhereClause(boolean hasChars, boolean hasAccounts) {
-    if (!hasChars) {
-      return "";
-    }
-    if (hasAccounts) {
-      return " AND ch.delete_at IS NULL AND acc.banned = 0";
-    }
-    return " AND ch.delete_at IS NULL";
   }
 
   private static int findCharacterGuildId(Connection conn, int characterId) throws SQLException {

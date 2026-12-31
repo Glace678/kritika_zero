@@ -10,7 +10,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l004.L004PageGuard.L004PageRequest;
+import org.jfzr.expansion.l004.L004PageGuard.PageWindow;
 
 public final class L004MentorRankQueryService {
   private static final int MAX_LIMIT = 100;
@@ -27,6 +30,77 @@ public final class L004MentorRankQueryService {
       int graduatedCount,
       int activeCount,
       long achievedAt) {}
+
+  public record MentorRankPageResult(
+      List<MentorRankRow> entries,
+      MentorRankRow selfRank,
+      PageWindow window,
+      long totalCount,
+      long totalPages) {
+    public MentorRankPageResult {
+      entries = entries == null ? List.of() : List.copyOf(entries);
+    }
+
+    public static MentorRankPageResult empty(int pageSize) {
+      return new MentorRankPageResult(
+          List.of(), null, L004PageGuard.clampWindow(1, pageSize, 0L), 0L, 0L);
+    }
+  }
+
+  /** 0x1E48：带 L004PageGuard 防 DoS 分页下推的师徒榜只读查询，保留封禁/删角过滤与达成时间排序。 */
+  public static MentorRankPageResult queryMentorRankPage(
+      P12WaveStateDao dao, long characterId, L004PageRequest request) {
+    int safeSize = request == null
+        ? L004PageGuard.DEFAULT_PAGE_SIZE
+        : L004PageGuard.clampPageSize(request.requestedPageSize());
+    if (dao == null) {
+      return MentorRankPageResult.empty(safeSize);
+    }
+    try (Connection conn = dao.database().open()) {
+      String mentorTable = resolveMentorTable(conn);
+      if (mentorTable == null || !hasIdentityTables(conn)) {
+        return MentorRankPageResult.empty(safeSize);
+      }
+      long totalCount = countEligibleMentors(conn, mentorTable);
+      if (totalCount <= 0L) {
+        return MentorRankPageResult.empty(safeSize);
+      }
+      PageWindow window = L004PageGuard.resolve(request, totalCount);
+      long totalPages = L004PageGuard.computeTotalPages(totalCount, window.pageSize());
+      boolean hasPoints = L004GuildScoreAttributionStore.hasColumn(conn, mentorTable, "milestone_points");
+      String sql = buildMentorAggregateSql(mentorTable, hasPoints)
+          + " ORDER BY graduated_count DESC, active_count DESC, achieved_at ASC, b.mentor_id ASC"
+          + " LIMIT ? OFFSET ?";
+      List<MentorRankRow> entries = executePageQuery(conn, sql, window);
+      MentorRankRow selfRank = characterId > 0L
+          ? executeSelfQuery(conn, buildSelfRankSql(mentorTable, hasPoints), characterId)
+          : null;
+      return new MentorRankPageResult(entries, selfRank, window, totalCount, totalPages);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query L004 mentor rank page", failure);
+    }
+  }
+
+  /** 0x1E48：解析分页请求体并填充线协议 overrides。 */
+  public static void fillMentorRankOverrides(
+      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
+    if (overrides == null) {
+      return;
+    }
+    L004PageRequest req = L004PageRequest.fromPacketBody(body, 0, 4);
+    MentorRankPageResult page = queryMentorRankPage(dao, characterId, req);
+    overrides.put("Result", 0);
+    overrides.put("Rank", L004RankPayloadEncoder.encodeMentorRanks(page.entries()));
+    overrides.put("RankListCount", (long) page.entries().size());
+    overrides.put("PageIndex", page.totalCount() <= 0L ? 0L : (long) page.window().pageIndex());
+    overrides.put("PageCount", page.totalPages());
+    overrides.put("TotalCount", page.totalCount());
+    MentorRankRow mine = page.selfRank();
+    overrides.put("MyRank", mine == null ? 0L : (long) mine.rank());
+    overrides.put("MyPoints", mine == null ? 0L : mine.totalPoints());
+    overrides.put("MyGraduatedCount", mine == null ? 0L : (long) mine.graduatedCount());
+    overrides.put("MyActiveApprenticeCount", mine == null ? 0L : (long) mine.activeCount());
+  }
 
   /** 0x1E48：查询前 N 名有效导师，按 graduated_count DESC, active_count DESC, MIN(b.updated_at) ASC, b.mentor_id ASC 排序。 */
   public static List<MentorRankRow> topMentorRanks(P12WaveStateDao dao, int limit) {
@@ -59,15 +133,7 @@ public final class L004MentorRankQueryService {
         return null;
       }
       boolean hasPoints = L004GuildScoreAttributionStore.hasColumn(conn, mentorTable, "milestone_points");
-      String innerSql = buildMentorAggregateSql(mentorTable, hasPoints);
-      String sql =
-          "SELECT rank_num, mentor_id, mentor_name, total_points, graduated_count, active_count, achieved_at "
-              + "FROM ("
-              + "SELECT ROW_NUMBER() OVER ("
-              + "ORDER BY graduated_count DESC, active_count DESC, achieved_at ASC, mentor_id ASC) AS rank_num, "
-              + "mentor_id, mentor_name, total_points, graduated_count, active_count, achieved_at "
-              + "FROM (" + innerSql + ")) WHERE mentor_id = ?";
-      return executeSelfQuery(conn, sql, mentorId);
+      return executeSelfQuery(conn, buildSelfRankSql(mentorTable, hasPoints), mentorId);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query L004 self mentor rank", failure);
     }
@@ -102,6 +168,53 @@ public final class L004MentorRankQueryService {
         + "AND c.delete_at IS NULL "
         + "AND a.banned = 0 "
         + "GROUP BY b.mentor_id, c.name";
+  }
+
+  private static String buildSelfRankSql(String mentorTable, boolean hasPoints) {
+    String innerSql = buildMentorAggregateSql(mentorTable, hasPoints);
+    return "SELECT rank_num, mentor_id, mentor_name, total_points, graduated_count, active_count, achieved_at "
+        + "FROM ("
+        + "SELECT ROW_NUMBER() OVER ("
+        + "ORDER BY graduated_count DESC, active_count DESC, achieved_at ASC, mentor_id ASC) AS rank_num, "
+        + "mentor_id, mentor_name, total_points, graduated_count, active_count, achieved_at "
+        + "FROM (" + innerSql + ")) WHERE mentor_id = ?";
+  }
+
+  private static long countEligibleMentors(Connection conn, String mentorTable) throws SQLException {
+    String sql = "SELECT COUNT(DISTINCT b.mentor_id) "
+        + "FROM " + mentorTable + " b "
+        + "INNER JOIN game_character c ON c.id = b.mentor_id "
+        + "INNER JOIN account a ON a.id = c.account_id "
+        + "WHERE b.status IN ('ACTIVE', 'GRADUATED') "
+        + "AND c.delete_at IS NULL "
+        + "AND a.banned = 0";
+    try (PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  private static List<MentorRankRow> executePageQuery(
+      Connection conn, String sql, PageWindow window) throws SQLException {
+    List<MentorRankRow> rows = new ArrayList<>(window.pageSize());
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, window.pageSize());
+      ps.setLong(2, window.offset());
+      try (ResultSet rs = ps.executeQuery()) {
+        int rank = window.rankStart();
+        while (rs.next()) {
+          rows.add(new MentorRankRow(
+              rank++,
+              rs.getLong(1),
+              nonNull(rs.getString(2)),
+              rs.getLong(3),
+              rs.getInt(4),
+              rs.getInt(5),
+              rs.getLong(6)));
+        }
+      }
+    }
+    return List.copyOf(rows);
   }
 
   private static List<MentorRankRow> executeTopQuery(Connection conn, String sql, int limit)
