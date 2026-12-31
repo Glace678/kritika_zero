@@ -303,10 +303,6 @@ public final class StageG12LifecycleBridge {
           dao, row.characterId(), StageGradedRewardStore.DEFAULT_GRADED_STAGE,
           clearedSectors, Math.max(1, classType), clearTimeMs);
     }
-    if (!StageGradedRewardStore.DEFAULT_GRADED_STAGE.equals(stageId)) {
-      StageGradedRewardStore.recordGradedClear(
-          dao, row.characterId(), stageId, clearedSectors, Math.max(1, classType), clearTimeMs);
-    }
     boolean claimed = claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
     if (claimed && isArena) {
       dao.incrementProgressionLevel(row.characterId(), "arena_clear_count", stageId, 1);

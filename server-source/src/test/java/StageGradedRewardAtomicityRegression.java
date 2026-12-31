@@ -3,6 +3,7 @@
 // 【线程模型与不变量】隔离临时 SQLite 数据库执行，退出前关闭 P12WaveRouter 批引擎与数据库连接。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 StageGradedRewardStore/Catalog/Exp 或 P12StockSyncSender 后运行本测试。
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -21,7 +22,9 @@ import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveHandlers;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.feature.StageGradedRewardStore;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -370,6 +373,285 @@ public final class StageGradedRewardAtomicityRegression {
         "checkpoint[2] records ListAccountStageLimit 0x70C4 vs 0x6040");
   }
 
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int seq) {
+    byte[] framed = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, framed, 0, payload.length);
+    framed[payload.length] = (byte) (seq & 0xFF);
+    int total = FrameCodec.HEADER_LEN + framed.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    int[] header = {
+      total & 0xFF,
+      (total >>> 8) & 0xFF,
+      stream & 0xFF,
+      (stream >>> 8) & 0xFF,
+      opcode & 0xFF,
+      (opcode >>> 8) & 0xFF
+    };
+    for (int b : header) {
+      crc = crc16Step(crc, b);
+    }
+    for (int i = 0; i < framed.length - 2; i++) {
+      crc = crc16Step(crc, framed[i] & 0xFF);
+    }
+    framed[framed.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    framed[framed.length - 1] = (byte) (crc & 0xFF);
+    return framed;
+  }
+
+  private static int crc16Step(int crc, int input) {
+    int value = crc ^ ((input & 0xFF) << 8);
+    for (int bit = 0; bit < 8; bit++) {
+      value = ((value << 1) ^ ((value & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return value;
+  }
+
+  private static void verifyChaosTowerDoesNotUnlockArenaGradedReward(
+      Database db, P12WaveStateDao dao) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS stage_clear_commit("
+              + "character_id INTEGER NOT NULL, "
+              + "run_id TEXT NOT NULL, "
+              + "stage_id TEXT NOT NULL, "
+              + "difficulty TEXT NOT NULL, "
+              + "clear_time_sec REAL NOT NULL, "
+              + "clear_exp INTEGER NOT NULL, "
+              + "clear_gold INTEGER NOT NULL, "
+              + "body_hash TEXT NOT NULL DEFAULT '', "
+              + "PRIMARY KEY(character_id, run_id))");
+      st.execute("INSERT INTO game_character VALUES(502, 502, 10, 0)");
+      st.execute(
+          "INSERT INTO stage_clear_commit "
+              + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) "
+              + "VALUES (502, 'chaos-hero-1', 'CHAOS_TOWER_HERO', 'HERO', 25.0, 5000, 3000, 'cth1')");
+    }
+    Session chaosHero = makeSession(502, "ChaosTowerHero");
+    int synced = StageG12LifecycleBridge.syncPendingClearsForCharacter(dao, 502, chaosHero);
+    check(synced == 1, "ChaosTower clear synced to cursor");
+    check(
+        queryLong(db, "SELECT COUNT(*) FROM g12_graded_stage_progress WHERE character_id=?", 502)
+            == 0L,
+        "ChaosTower clear does not populate g12_graded_stage_progress");
+    StageGradedRewardStore.recordGradedClear(dao, 502, "CHAOS_TOWER_HERO", 9, 2, 25000L);
+    StageGradedRewardStore.recordGradedClear(dao, 502, "ChaosTower_Infinite", 9, 2, 25000L);
+    check(
+        queryLong(db, "SELECT COUNT(*) FROM g12_graded_stage_progress WHERE character_id=?", 502)
+            == 0L,
+        "direct recordGradedClear rejects CHAOS/TOWER stageIds");
+    Map<String, Object> rejected =
+        dispatchAndDecode(
+            db,
+            chaosHero,
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().u32(1).toByteArray());
+    check(
+        asLong(rejected, "ClearedSectorCount") == 0L,
+        "ChaosTower clear cannot claim ARENA_GRADED tier 1");
+  }
+
+  private static void verifyNativeEnvelopeUnwrapAndSessionOwnership(
+      Database db, P12WaveStateDao dao, Session hero501) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character VALUES(503, 503, 10, 0)");
+    }
+    StageGradedRewardStore.recordGradedClear(
+        dao, 503, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 6, 2, 20000L);
+    StageGradedRewardStore.configureTierReward(
+        dao, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 4, "Consume_GradedPotion", 1, 300L);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session netHero = new Session("graded-net-503", channel, null);
+      netHero.accountId(503);
+      netHero.account("NetHero");
+      netHero.characterId(503);
+      netHero.playerSerial(5030);
+
+      byte[] envelopedTier4 =
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+              new PacketWriter().u32(4).toByteArray(),
+              7);
+      check(envelopedTier4.length == 7, "native 0x7408 request has 4-byte tier + 3-byte CRC16 trailer");
+      Map<String, Object> granted =
+          dispatchAndDecode(
+              db, netHero, P12CombatStageService.OP_REQUEST_GRADED_REWARD, envelopedTier4);
+      check(asLong(granted, "ClearedSectorCount") == 4L, "7-byte enveloped 0x7408 grants tier 4");
+      check(
+          Long.valueOf(300L).equals(asLongMap(granted, "Exps").get("NetHero")),
+          "7-byte enveloped 0x7408 grants 300 exp");
+
+      byte[] badCrcTier3 =
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+              new PacketWriter().u32(3).toByteArray(),
+              8);
+      badCrcTier3[badCrcTier3.length - 1] ^= 0x5A;
+      List<Packet> badCrcReplies = new ArrayList<>();
+      boolean badCrcHandled =
+          P12WaveRouter.dispatch(
+              db,
+              netHero,
+              new Packet(P12CombatStageService.OP_REQUEST_GRADED_REWARD, badCrcTier3),
+              badCrcReplies::add);
+      check(
+          badCrcHandled && badCrcReplies.isEmpty(),
+          "corrupted CRC16 trailer rejected and suppressed on network channel");
+      check(
+          queryLong(
+                  db,
+                  "SELECT COUNT(*) FROM g12_graded_reward_claim WHERE character_id=? AND reward_tier=?",
+                  503,
+                  3)
+              == 0L,
+          "corrupted CRC16 writes no claim row");
+
+      Map<String, Object> spoofOverrides = new LinkedHashMap<>();
+      P12CombatStageService.handleWave1(
+          dao,
+          503,
+          hero501,
+          "StageSystem",
+          new Packet(
+              P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+              new PacketWriter().u32(3).toByteArray()),
+          spoofOverrides);
+      check(
+          Long.valueOf(0L).equals(spoofOverrides.get("ClearedSectorCount"))
+              && Boolean.TRUE.equals(spoofOverrides.get("zenith.suppressUnresolvedReply")),
+          "session.characterId() != characterId rejected");
+      check(
+          queryLong(
+                  db,
+                  "SELECT COUNT(*) FROM g12_graded_reward_claim WHERE character_id=? AND reward_tier=?",
+                  503,
+                  3)
+              == 0L,
+          "spoofed session writes no claim row");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyMonotonicLastTierInTransactionAndRollback(
+      Database db, P12WaveStateDao dao) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character VALUES(504, 504, 10, 0)");
+    }
+    Session monoHero = makeSession(504, "MonoHero");
+    StageGradedRewardStore.recordGradedClear(
+        dao, 504, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 6, 2, 19000L);
+
+    Map<String, Object> tier5 =
+        dispatchAndDecode(
+            db,
+            monoHero,
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().u32(5).toByteArray());
+    check(asLong(tier5, "ClearedSectorCount") == 5L, "out-of-order tier 5 claimed first");
+    check(
+        queryLong(
+                db,
+                "SELECT level_value FROM p12_progression_state WHERE character_id=? AND state_key='graded_reward_last_tier'",
+                504)
+            == 5L,
+        "graded_reward_last_tier recorded as 5");
+
+    Map<String, Object> tier3 =
+        dispatchAndDecode(
+            db,
+            monoHero,
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().u32(3).toByteArray());
+    check(asLong(tier3, "ClearedSectorCount") == 3L, "out-of-order lower tier 3 claimed second");
+    check(
+        queryLong(
+                db,
+                "SELECT level_value FROM p12_progression_state WHERE character_id=? AND state_key='graded_reward_last_tier'",
+                504)
+            == 5L,
+        "graded_reward_last_tier remains monotonically at 5 after claiming tier 3");
+
+    StageGradedRewardStore.configureTierReward(
+        dao, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 6, "Missing_Rollback_Item", 1, 500L);
+    Map<String, Object> tier6Rollback =
+        dispatchAndDecode(
+            db,
+            monoHero,
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().u32(6).toByteArray());
+    check(asLong(tier6Rollback, "ClearedSectorCount") == 0L, "invalid tier 6 rejected and rolled back");
+    check(
+        queryLong(
+                db,
+                "SELECT level_value FROM p12_progression_state WHERE character_id=? AND state_key='graded_reward_last_tier'",
+                504)
+            == 5L,
+        "rolled-back tier 6 leaves graded_reward_last_tier unchanged at 5");
+  }
+
+  private static void verifyUnappliedExpRecordsZeroInLedgerAndReply(
+      Database db, P12WaveStateDao dao) throws Exception {
+    Session ghostHero = makeSession(505, "GhostHero");
+    StageGradedRewardStore.recordGradedClear(
+        dao, 505, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 7, 2, 18000L);
+    StageGradedRewardStore.configureTierReward(
+        dao, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 7, "", 0, 750L);
+
+    Map<String, Object> reply =
+        dispatchAndDecode(
+            db,
+            ghostHero,
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().u32(7).toByteArray());
+    check(asLong(reply, "ClearedSectorCount") == 7L, "tier 7 claim completes without game_character row");
+    check(
+        asLongMap(reply, "Exps").isEmpty(),
+        "unapplied exp omits phantom Exps entry from 0x33B0 reply");
+    check(
+        queryLong(
+                db,
+                "SELECT exp_granted FROM g12_graded_reward_ledger WHERE character_id=? AND reward_tier=?",
+                505,
+                7)
+            == 0L,
+        "unapplied exp records exp_granted=0 in ledger");
+  }
+
+  private static void verifyEncodeSingleMapClampsU32Saturation(
+      Database db, P12WaveStateDao dao) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character VALUES(506, 506, 10, 0)");
+    }
+    Session overflowHero = makeSession(506, "OverflowHero");
+    long overU32 = 0x1_0000_0005L;
+    StageGradedRewardStore.recordGradedClear(
+        dao, 506, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 8, 2, 15000L);
+    StageGradedRewardStore.configureTierReward(
+        dao, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 8, "Consume_GradedPotion", 1, overU32);
+
+    Map<String, Object> reply =
+        dispatchAndDecode(
+            db,
+            overflowHero,
+            P12CombatStageService.OP_REQUEST_GRADED_REWARD,
+            new PacketWriter().u32(8).toByteArray());
+    check(asLong(reply, "ClearedSectorCount") == 8L, "tier 8 with >u32 exp granted");
+    check(
+        Long.valueOf(0xFFFFFFFFL).equals(asLongMap(reply, "Exps").get("OverflowHero")),
+        "encodeSingleMap saturates >0xFFFFFFFFL value to 0xFFFFFFFFL instead of wrapping");
+    check(
+        queryLong(
+                db,
+                "SELECT exp_granted FROM g12_graded_reward_ledger WHERE character_id=? AND reward_tier=?",
+                506,
+                8)
+            == overU32,
+        "ledger preserves full 64-bit exp_granted");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-graded-atomic-");
     Path dbPath = tempDir.resolve("graded.db");
@@ -387,6 +669,11 @@ public final class StageGradedRewardAtomicityRegression {
       verifyUnconfiguredTierHasNoFakeItem(db, hero);
       verifyLevelUpAndOnlineSyncOverrides(db, dao, hero);
       verifyOpcodeDivergenceCheckpoints();
+      verifyChaosTowerDoesNotUnlockArenaGradedReward(db, dao);
+      verifyNativeEnvelopeUnwrapAndSessionOwnership(db, dao, hero);
+      verifyMonotonicLastTierInTransactionAndRollback(db, dao);
+      verifyUnappliedExpRecordsZeroInLedgerAndReply(db, dao);
+      verifyEncodeSingleMapClampsU32Saturation(db, dao);
       System.out.println("{\"stageGradedRewardAtomicityAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
