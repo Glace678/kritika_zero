@@ -151,8 +151,8 @@ final class WorldBossRankRoutes {
       return;
     }
     WorldBossService.BossInstance inst = opt.get();
-    long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
-    overrides.put("Hp", clampedHp);
+    long encodedHp = WorldBossQueries.encodeBossHpU32(inst.currentHp(), inst.maxHp());
+    overrides.put("Hp", encodedHp);
     try {
       WorldBossCatalog catalog = loadConfiguredCatalog().orElse(null);
       WorldBossService.RewardClaimResult res =
@@ -206,7 +206,7 @@ final class WorldBossRankRoutes {
       long hpPercent = inst.maxHp() > 0L
           ? Math.min(100L, Math.max(0L, (inst.currentHp() * 100L) / inst.maxHp()))
           : 0L;
-      long updateEpoch = inst.killedAtEpoch() > 0L ? inst.killedAtEpoch() : now.getEpochSecond();
+      long updateEpoch = inst.killedAtEpoch() > 0L ? inst.killedAtEpoch() : inst.windowEndEpoch();
       overrides.put("Index", (long) inst.bossIndex());
       overrides.put("Level", (long) inst.bossLevel());
       overrides.put("HpPercent", hpPercent);

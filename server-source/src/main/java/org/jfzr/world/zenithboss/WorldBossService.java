@@ -49,8 +49,14 @@ public final class WorldBossService {
     }
 
     public String effectiveStatus(Instant now) {
-      if ("ACTIVE".equals(status) && now.getEpochSecond() >= windowEndEpoch) {
-        return "EXPIRED";
+      if ("ACTIVE".equals(status)) {
+        long sec = now.getEpochSecond();
+        if (sec < windowStartEpoch) {
+          return "SCHEDULED";
+        }
+        if (sec >= windowEndEpoch) {
+          return "EXPIRED";
+        }
       }
       return status;
     }
@@ -362,13 +368,20 @@ public final class WorldBossService {
         SELECT_INST
             + "ORDER BY CASE"
             + " WHEN status='ACTIVE' AND window_start <= ? AND window_end > ? THEN 0"
-            + " WHEN status='ACTIVE' AND window_end > ? THEN 1"
-            + " ELSE 2 END,"
-            + " instance_id DESC LIMIT 1";
+            + " WHEN status IN ('KILLED','EXPIRED') OR (status='ACTIVE' AND window_end <= ?) THEN 1"
+            + " ELSE 2 END ASC,"
+            + " CASE WHEN status='ACTIVE' AND window_start > ? AND window_end > ?"
+            + " THEN window_start ELSE -window_start END ASC,"
+            + " CASE WHEN status='ACTIVE' AND window_start > ? AND window_end > ?"
+            + " THEN instance_id ELSE -instance_id END ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, nowSec);
       ps.setLong(2, nowSec);
       ps.setLong(3, nowSec);
+      ps.setLong(4, nowSec);
+      ps.setLong(5, nowSec);
+      ps.setLong(6, nowSec);
+      ps.setLong(7, nowSec);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? Optional.of(mapInstance(rs)) : Optional.empty();
       }
