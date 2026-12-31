@@ -118,16 +118,18 @@ public final class L126AdminHardeningTest_PR1526 {
             scalar(
                     db,
                     "SELECT COUNT(*) FROM p9_admin_audit_log "
-                        + "WHERE actor='gmop' AND role='GM_OPERATOR' AND action='gm_audit_start'")
+                        + "WHERE actor='gmop' AND role='GM_OPERATOR' "
+                        + "AND action='gm_audit_start' AND target='inventory_telemetry'")
                 == 1L,
-            "gm_audit_start attributed to actor=gmop role=GM_OPERATOR");
+            "gm_audit_start attributed to actor=gmop role=GM_OPERATOR target=inventory_telemetry");
         check(
             scalar(
                     db,
                     "SELECT COUNT(*) FROM p9_admin_audit_log "
-                        + "WHERE actor='gmop' AND role='GM_OPERATOR' AND action='gm_audit'")
+                        + "WHERE actor='gmop' AND role='GM_OPERATOR' "
+                        + "AND action='gm_audit' AND target='inventory_telemetry'")
                 == 1L,
-            "gm_audit attributed to actor=gmop role=GM_OPERATOR");
+            "gm_audit attributed to actor=gmop role=GM_OPERATOR target=inventory_telemetry");
         long evidenceAfterFirst = evidenceCount(db);
         check(
             evidenceAfterFirst > evidenceBefore,
@@ -144,9 +146,10 @@ public final class L126AdminHardeningTest_PR1526 {
             scalar(
                     db,
                     "SELECT COUNT(*) FROM p9_admin_audit_log "
-                        + "WHERE actor='gmop' AND action='gm_audit_denied'")
+                        + "WHERE actor='gmop' AND action='gm_audit_denied' "
+                        + "AND target='inventory_telemetry'")
                 == 1L,
-            "cooldown replay persisted gm_audit_denied audit row");
+            "cooldown replay persisted gm_audit_denied audit row with target=inventory_telemetry");
         check(
             evidenceCount(db) == evidenceAfterFirst,
             "cooldown replay did NOT trigger duplicate inventory scan");

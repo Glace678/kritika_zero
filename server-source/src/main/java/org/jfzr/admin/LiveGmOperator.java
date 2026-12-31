@@ -30,6 +30,7 @@ import org.jfzr.session.SessionManager;
 public final class LiveGmOperator {
   public static final String AUDIT_COOLDOWN_MS_PROP = "jfzr.p9.gmAuditCooldownMs";
   private static final long DEFAULT_AUDIT_COOLDOWN_NS = TimeUnit.SECONDS.toNanos(30L);
+  private static final String GM_AUDIT_TARGET = "inventory_telemetry";
   private static final String AUDIT_SELECT =
       "SELECT id,at,actor,role,action,target,before_json,after_json,rollback_token,previous,digest "
           + "FROM p9_admin_audit_log";
@@ -928,7 +929,7 @@ public final class LiveGmOperator {
                   conn,
                   login,
                   "gm_audit_denied",
-                  "inventory_snapshot",
+                  GM_AUDIT_TARGET,
                   Map.of(),
                   Map.of("denied", true, "reason", "audit_cooldown", "retryAfterMs", retryAfterMs),
                   null);
@@ -950,7 +951,7 @@ public final class LiveGmOperator {
               conn,
               login,
               "gm_audit_start",
-              "inventory_snapshot",
+              GM_AUDIT_TARGET,
               Map.of(),
               Map.of("phase", "start"),
               null);
@@ -981,7 +982,7 @@ public final class LiveGmOperator {
                   conn,
                   login,
                   "gm_audit",
-                  "inventory_snapshot",
+                  GM_AUDIT_TARGET,
                   Map.of("startAuditId", startAuditId),
                   Map.of(
                       "startAuditId", startAuditId,
