@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.RewardInventory;
@@ -291,11 +292,7 @@ final class StockInventoryTransactions {
       }
       return;
     }
-    cleanupEquipmentAuxTablesInTx(connection, characterId, rowId);
-    try (var clear = connection.prepareStatement("DELETE FROM economy_enhance_pity WHERE instance_id=?")) {
-      clear.setLong(1, rowId);
-      clear.executeUpdate();
-    }
+    InventoryActionDao.deleteItemAuxRowsInTx(connection, characterId, rowId);
     String deleteSql =
         "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0";
     try (PreparedStatement delete = connection.prepareStatement(deleteSql)) {
@@ -303,26 +300,6 @@ final class StockInventoryTransactions {
       delete.setInt(2, characterId);
       if (delete.executeUpdate() != 1) {
         throw new BusinessRejectionException("Item already sold or moved");
-      }
-    }
-  }
-
-  private static void cleanupEquipmentAuxTablesInTx(
-      Connection connection, int characterId, long rowId) throws SQLException {
-    if (TradeModels.tableExists(connection, "equipment_instance_status")) {
-      try (PreparedStatement clean =
-          connection.prepareStatement("DELETE FROM equipment_instance_status WHERE instance_id = ?")) {
-        clean.setLong(1, rowId);
-        clean.executeUpdate();
-      }
-    }
-    if (TradeModels.tableExists(connection, "solo_enhance_blessing")) {
-      try (PreparedStatement clean =
-          connection.prepareStatement(
-              "DELETE FROM solo_enhance_blessing WHERE instance_id = ? AND character_id = ?")) {
-        clean.setLong(1, rowId);
-        clean.setInt(2, characterId);
-        clean.executeUpdate();
       }
     }
   }

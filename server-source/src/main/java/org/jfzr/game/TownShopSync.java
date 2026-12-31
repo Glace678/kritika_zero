@@ -9,6 +9,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -251,21 +252,26 @@ public final class TownShopSync {
     try (var findCharacterInventory =
         connection.prepareStatement(
             "SELECT v.id,v.stack_count,i.SellPrice,i.PriceCategory,i.Grade,CAST(i.ItemLevel"
-                + " AS INTEGER),i.CanSellTotheShop,i.Id FROM character_inventory v JOIN ItemInfo i"
-                + " ON i.row_id=v.item_row_id WHERE v.character_id=? AND v.tab=? AND"
-                + " v.slot_index=? AND v.equipped=0"
+                + " AS INTEGER),i.CanSellTotheShop,i.Id,v.item_row_id FROM character_inventory v"
+                + " JOIN ItemInfo i ON i.row_id=v.item_row_id WHERE v.character_id=? AND v.tab=?"
+                + " AND v.slot_index=? AND v.equipped=0"
                 + expireGuard)) {
       findCharacterInventory.setLong(1, id);
       findCharacterInventory.setInt(2, a);
       findCharacterInventory.setInt(3, b);
       try (var rows2 = findCharacterInventory.executeQuery()) {
-        if (!rows2.next() || rows2.getInt(2) < n || isUnsellableFlag(rows2.getString(7))) {
+        if (!rows2.next() || rows2.getInt(2) < n) {
+          throw new IllegalArgumentException("Item cannot be sold");
+        }
+        long instance = rows2.getLong(1);
+        int count = rows2.getInt(2);
+        InventoryActionDao.assertNpcSellEligibleInTx(
+            connection, id, instance, a, rows2.getLong(9), rows2.getString(8));
+        if (isUnsellableFlag(rows2.getString(7))) {
           throw new IllegalArgumentException("Item cannot be sold");
         }
 
         long price = sellingPrice(connection, db, rows2);
-        long instance = rows2.getLong(1);
-        int count = rows2.getInt(2);
         long proceeds = Math.multiplyExact(price, n);
         wallet = Math.addExact(wallet, proceeds);
         if (wallet > Integer.MAX_VALUE) {
@@ -322,19 +328,7 @@ public final class TownShopSync {
   private static void updateSoldInventory(
       Connection connection, long id, int n, long instance, int count) throws SQLException {
     if (count == n) {
-      try (var clean =
-          connection.prepareStatement(
-              "DELETE FROM equipment_instance_status WHERE instance_id=?")) {
-        clean.setLong(1, instance);
-        clean.executeUpdate();
-      }
-      try (var clean =
-          connection.prepareStatement(
-              "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND" + " character_id=?")) {
-        clean.setLong(1, instance);
-        clean.setLong(2, id);
-        clean.executeUpdate();
-      }
+      InventoryActionDao.deleteItemAuxRowsInTx(connection, id, instance);
     }
     try (var deleteCharacterInventory =
         connection.prepareStatement(

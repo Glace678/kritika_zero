@@ -517,7 +517,15 @@ public final class P12TownConvenienceService {
         query.setInt(2, req.slotIndex());
       }
       try (ResultSet rows = query.executeQuery()) {
-        return readSingleSlotRow(rows, req.slotIndex(), touched);
+        SlotRow slotRow = readSingleSlotRow(rows, req.slotIndex(), touched);
+        InventoryActionDao.assertNpcSellEligibleInTx(
+            connection,
+            ctx.characterId(),
+            slotRow.rowId(),
+            slotRow.resolvedTab(),
+            slotRow.itemRowId(),
+            slotRow.itemId());
+        return slotRow;
       }
     }
   }
