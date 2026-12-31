@@ -1,5 +1,5 @@
 /* 【模块职责】基于服务端权威时钟执行 0xE2DB 幂等过期清算、定时扫描、0x2EB7 推送与 5 级后继轮转。
- * 【上游入口与下游输出】接收 0xE2DB/进度/领奖与定时心跳，更新 L024SpecialTimeAttackStore_PR1065 并下发 0x2EB7 包。
+ * 【上游入口与下游输出】接收 0xE2DB/进度/领奖与定时心跳，更新 L024SpecialTimeAttackStore 并下发 0x2EB7 包。
  * 【线程模型与不变量】支持注入确定性 Clock；按角色原子提交后在锁外推包；最多 5 级防环，close 优雅停线程。
  * 【安全修改指南（供人类与轻量 AI 阅读）】调整日切或轮转策略后运行 L024TimeAttackLifecycleTest 验证全链路。
  */
@@ -23,8 +23,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
-import org.jfzr.expansion.l024.L024SpecialTimeAttackStore_PR1065.MissionRecord;
-import org.jfzr.expansion.l024.L024SpecialTimeAttackStore_PR1065.Status;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.MissionRecord;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.Status;
 import org.jfzr.protocol.Packet;
 import org.jfzr.world.stage.SpecialTimeAttackCatalog;
 import org.jfzr.world.stage.SpecialTimeAttackCatalog.Rule;
@@ -53,7 +53,7 @@ public final class L024TimeAttackExpiryScheduler implements AutoCloseable {
   /** Summary counters produced by one authoritative clock sweep over online characters. */
   public record SweepSummary(int scanned, int expired, int rotated, int dailyReset) {}
 
-  private final L024SpecialTimeAttackStore_PR1065 store;
+  private final L024SpecialTimeAttackStore store;
   private final L024TimeAttackRuleRotator rotator;
   private final Clock clock;
   private final BiConsumer<Integer, Packet> packetPusher;
@@ -63,7 +63,7 @@ public final class L024TimeAttackExpiryScheduler implements AutoCloseable {
   private volatile ScheduledExecutorService executor;
 
   public L024TimeAttackExpiryScheduler(
-      L024SpecialTimeAttackStore_PR1065 store,
+      L024SpecialTimeAttackStore store,
       SpecialTimeAttackCatalog catalog,
       Clock clock,
       BiConsumer<Integer, Packet> packetPusher,
@@ -79,7 +79,7 @@ public final class L024TimeAttackExpiryScheduler implements AutoCloseable {
   }
 
   public L024TimeAttackExpiryScheduler(
-      L024SpecialTimeAttackStore_PR1065 store,
+      L024SpecialTimeAttackStore store,
       Map<String, Rule> rules,
       Clock clock,
       BiConsumer<Integer, Packet> packetPusher,
@@ -364,6 +364,12 @@ public final class L024TimeAttackExpiryScheduler implements AutoCloseable {
       long nowMillis,
       TransitionState state) {
     if (current == null || current.status() != Status.COMPLETED || current.rewarded()) {
+      return current;
+    }
+    if (!today.equals(current.businessDayCst())) {
+      return current;
+    }
+    if (current.endTimeMs() > 0L && nowMillis >= current.endTimeMs()) {
       return current;
     }
     state.changed = true;

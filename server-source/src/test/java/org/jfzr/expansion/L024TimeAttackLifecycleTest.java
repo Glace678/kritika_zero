@@ -23,14 +23,18 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l024.L024RoleMissionSnapshotBuilder;
 import org.jfzr.expansion.l024.L024RoleMissionSnapshotBuilder.MissionSnapshot;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackCodec;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackCodec.ChangeEvent;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackCodec.RewardResult;
-import org.jfzr.expansion.l024.L024SpecialTimeAttackStore_PR1065;
-import org.jfzr.expansion.l024.L024SpecialTimeAttackStore_PR1065.MissionRecord;
-import org.jfzr.expansion.l024.L024SpecialTimeAttackStore_PR1065.Status;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackConditionEvaluator.MissionEvent;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackService;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.MissionRecord;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.Status;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.TimeAttackRow;
 import org.jfzr.expansion.l024.L024TimeAttackExpiryScheduler;
 import org.jfzr.expansion.l024.L024TimeAttackExpiryScheduler.SweepSummary;
 import org.jfzr.expansion.l024.L024TimeAttackExpiryScheduler.TransitionOutcome;
@@ -165,7 +169,7 @@ public final class L024TimeAttackLifecycleTest {
 
   @SuppressWarnings("unchecked")
   private static void verifyLoginSnapshotAndRoleDynamicCodec() {
-    L024SpecialTimeAttackStore_PR1065 store = L024SpecialTimeAttackStore_PR1065.inMemory();
+    L024SpecialTimeAttackStore store = L024SpecialTimeAttackStore.inMemory();
     long nowMs = cstMillis(2026, 12, 30, 10, 0, 0);
     long endMs = nowMs + TimeUnit.HOURS.toMillis(2);
     long completedMs = nowMs + TimeUnit.MINUTES.toMillis(25);
@@ -231,7 +235,7 @@ public final class L024TimeAttackLifecycleTest {
     rules.put("TA_1", makeRule("TA_1", 1, 1, 20, 1, 70, List.of("TA_2")));
     rules.put("TA_2", makeRule("TA_2", 2, 2, 30, 1, 70, List.of()));
 
-    L024SpecialTimeAttackStore_PR1065 store = L024SpecialTimeAttackStore_PR1065.inMemory();
+    L024SpecialTimeAttackStore store = L024SpecialTimeAttackStore.inMemory();
     MutableClock clock = new MutableClock(cstMillis(2026, 12, 30, 10, 0, 0));
     List<Packet> pushed = new ArrayList<>();
 
@@ -292,7 +296,7 @@ public final class L024TimeAttackLifecycleTest {
     rules.put("CYC_1", makeRule("CYC_1", 1, 1, 10, 1, 70, List.of("CYC_2")));
     rules.put("CYC_2", makeRule("CYC_2", 2, 1, 10, 1, 70, List.of("CYC_1")));
 
-    L024SpecialTimeAttackStore_PR1065 store = L024SpecialTimeAttackStore_PR1065.inMemory();
+    L024SpecialTimeAttackStore store = L024SpecialTimeAttackStore.inMemory();
     MutableClock clock = new MutableClock(cstMillis(2026, 12, 30, 8, 0, 0));
     List<Packet> pushed = new ArrayList<>();
 
@@ -357,7 +361,7 @@ public final class L024TimeAttackLifecycleTest {
     Map<String, Rule> rules = new LinkedHashMap<>();
     rules.put("ROOT_1", makeRule("ROOT_1", 1, 1, 10, 1, 70, List.of()));
 
-    L024SpecialTimeAttackStore_PR1065 store = L024SpecialTimeAttackStore_PR1065.inMemory();
+    L024SpecialTimeAttackStore store = L024SpecialTimeAttackStore.inMemory();
     MutableClock clock = new MutableClock(cstMillis(2026, 12, 30, 4, 30, 0));
     List<Packet> pushed = new ArrayList<>();
 
@@ -394,7 +398,7 @@ public final class L024TimeAttackLifecycleTest {
     rules.put("BG_1", makeRule("BG_1", 1, 1, 10, 1, 70, List.of("BG_2")));
     rules.put("BG_2", makeRule("BG_2", 2, 1, 10, 1, 70, List.of()));
 
-    L024SpecialTimeAttackStore_PR1065 store = L024SpecialTimeAttackStore_PR1065.inMemory();
+    L024SpecialTimeAttackStore store = L024SpecialTimeAttackStore.inMemory();
     MutableClock clock = new MutableClock(cstMillis(2026, 12, 30, 12, 0, 0));
     CopyOnWriteArrayList<Packet> pushed = new CopyOnWriteArrayList<>();
     CountDownLatch rotatedLatch = new CountDownLatch(1);
@@ -435,7 +439,7 @@ public final class L024TimeAttackLifecycleTest {
     Path tempDir = Files.createTempDirectory("l024-ta-store-");
     Path dbFile = tempDir.resolve("l024.db");
     try (Database db = new Database(dbFile.toString())) {
-      L024SpecialTimeAttackStore_PR1065 writer = L024SpecialTimeAttackStore_PR1065.sqlite(db);
+      L024SpecialTimeAttackStore writer = L024SpecialTimeAttackStore.sqlite(db);
       long nowMs = cstMillis(2026, 12, 30, 15, 0, 0);
       MissionRecord original =
           new MissionRecord(
@@ -454,7 +458,7 @@ public final class L024TimeAttackLifecycleTest {
       writer.save(original);
 
       // Fresh store instance (cold cache) must reload identical record from SQLite
-      L024SpecialTimeAttackStore_PR1065 reader = L024SpecialTimeAttackStore_PR1065.sqlite(db);
+      L024SpecialTimeAttackStore reader = L024SpecialTimeAttackStore.sqlite(db);
       MissionRecord reloaded = reader.find(6001).orElseThrow();
       check(original.equals(reloaded), "SQLite store cold-cache reload matches original record");
     } finally {
@@ -462,6 +466,129 @@ public final class L024TimeAttackLifecycleTest {
       Files.deleteIfExists(Path.of(dbFile + "-wal"));
       Files.deleteIfExists(Path.of(dbFile + "-shm"));
       Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void verifyOfflineExpirySnapshotAndRewardGuards() {
+    L024SpecialTimeAttackStore store = L024SpecialTimeAttackStore.inMemory();
+    long t0 = cstMillis(2026, 12, 30, 10, 0, 0);
+    long endMs = t0 + TimeUnit.HOURS.toMillis(1);
+
+    // 1. Offline expired unrewarded mission -> MissionSnapshot.empty()
+    store.save(new MissionRecord(
+        7001, "2026-12-30", "TA_OFFLINE", 5, false, false, Status.ACTIVE, t0, endMs, 0L, 1, List.of("TA_OFFLINE")));
+    check(
+        L024RoleMissionSnapshotBuilder.buildSnapshot(store, 7001, endMs).equals(MissionSnapshot.empty()),
+        "offline expired at nowMillis == endTimeMs returns empty snapshot");
+    check(
+        L024RoleMissionSnapshotBuilder.buildSnapshot(store, 7001, endMs + 60_000L).equals(MissionSnapshot.empty()),
+        "offline expired at nowMillis > endTimeMs returns empty snapshot");
+
+    // 2. EXPIRED status -> MissionSnapshot.empty()
+    store.save(new MissionRecord(
+        7002, "2026-12-30", "TA_EXP", 5, false, false, Status.EXPIRED, t0, endMs + 3_600_000L, 0L, 1, List.of("TA_EXP")));
+    check(
+        L024RoleMissionSnapshotBuilder.buildSnapshot(store, 7002, t0 + 1_000L).equals(MissionSnapshot.empty()),
+        "Status.EXPIRED returns empty snapshot");
+
+    // 3. REWARDED on same business day -> snapshot still visible
+    store.save(new MissionRecord(
+        7003, "2026-12-30", "TA_REW", 20, true, true, Status.REWARDED, t0, endMs, t0 + 60_000L, 1, List.of("TA_REW")));
+    MissionSnapshot rewSnap = L024RoleMissionSnapshotBuilder.buildSnapshot(store, 7003, endMs + 60_000L);
+    check("TA_REW".equals(rewSnap.timeAttackId()) && rewSnap.isReward(), "rewarded snapshot retained same day");
+
+    // 4. applyRewardAndRotate rejects expired or cross-day COMPLETED record
+    Map<String, Rule> rules = new LinkedHashMap<>();
+    rules.put("TA_GUARD_1", makeRule("TA_GUARD_1", 1, 1, 10, 1, 70, List.of("TA_GUARD_2")));
+    rules.put("TA_GUARD_2", makeRule("TA_GUARD_2", 2, 1, 10, 1, 70, List.of()));
+    MutableClock clock = new MutableClock(t0);
+    List<Packet> pushed = new ArrayList<>();
+    try (L024TimeAttackExpiryScheduler scheduler =
+        new L024TimeAttackExpiryScheduler(
+            store, rules, clock, (cid, pkt) -> pushed.add(pkt), cid -> 50, () -> Set.of(7004, 7005))) {
+      store.save(new MissionRecord(
+          7004, "2026-12-30", "TA_GUARD_1", 10, true, false, Status.COMPLETED, t0, endMs, t0 + 10_000L, 1, List.of("TA_GUARD_1")));
+      clock.setMillis(endMs);
+      TransitionOutcome expiredReward = scheduler.markRewardClaimedAndRotate(7004);
+      check(!expiredReward.changed() && !expiredReward.rotatedNext() && pushed.isEmpty(),
+          "applyRewardAndRotate rejects expired completed mission");
+
+      store.save(new MissionRecord(
+          7005, "2026-12-30", "TA_GUARD_1", 10, true, false, Status.COMPLETED, t0, endMs + TimeUnit.HOURS.toMillis(30), t0 + 10_000L, 1, List.of("TA_GUARD_1")));
+      clock.setMillis(cstMillis(2026, 12, 31, 6, 0, 1));
+      TransitionOutcome crossDayReward = scheduler.markRewardClaimedAndRotate(7005);
+      check(!crossDayReward.changed() && !crossDayReward.rotatedNext() && pushed.isEmpty(),
+          "applyRewardAndRotate rejects cross-day completed mission");
+    }
+  }
+
+  private static void verifySharedSqliteDatabaseCoexistence() throws Exception {
+    Map<String, Rule> rules = new LinkedHashMap<>();
+    rules.put("COEX_1", makeRule("COEX_1", 1, 1, 10, 1, 70, List.of("COEX_2")));
+    rules.put("COEX_2", makeRule("COEX_2", 2, 1, 10, 1, 70, List.of()));
+    long t0 = cstMillis(2026, 12, 30, 10, 0, 0);
+
+    // Order A (forward): Service first, then sqlite Store + SnapshotBuilder + ExpiryScheduler
+    Path dirA = Files.createTempDirectory("l024-coex-a-");
+    Path dbFileA = dirA.resolve("coex-a.db");
+    try (Database db = new Database(dbFileA.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      L024SpecialTimeAttackService service = new L024SpecialTimeAttackService(rules, null);
+      service.activateMission(dao, 8001, 50, "COEX_1", t0);
+      service.recordMissionEvent(dao, 8001, "COEX_1", MissionEvent.fatigue(50, 6, t0 + 5_000L));
+
+      L024SpecialTimeAttackStore store = L024SpecialTimeAttackStore.sqlite(db);
+      MissionRecord rec = store.find(8001).orElseThrow();
+      check("2026-12-30".equals(rec.businessDayCst()) && rec.spentFatigue() == 6
+          && rec.startedAtMs() == t0 && rec.tierDepth() == 1
+          && List.of("COEX_1").equals(rec.visitedRuleIds()),
+          "forward coexistence reads all unified columns without SQLiteException");
+      MissionSnapshot snap = L024RoleMissionSnapshotBuilder.buildSnapshot(store, 8001, t0 + 10_000L);
+      check("COEX_1".equals(snap.timeAttackId()) && snap.spentFatigue() == 6,
+          "forward coexistence snapshot matches service state");
+
+      MutableClock clock = new MutableClock(t0 + TimeUnit.HOURS.toMillis(1));
+      try (L024TimeAttackExpiryScheduler scheduler =
+          new L024TimeAttackExpiryScheduler(store, rules, clock, (cid, pkt) -> {}, cid -> 50, () -> Set.of(8001))) {
+        TransitionOutcome out = scheduler.handleClientExpire(8001);
+        check(out.expiredCurrent() && out.rotatedNext() && "COEX_2".equals(out.currentRecord().timeAttackId()),
+            "forward coexistence scheduler rotates on same SQLite table");
+      }
+      TimeAttackRow row2 = service.loadRow(dao, 8001, "COEX_2");
+      check(row2 != null && row2.tierDepth() == 2 && !row2.isExpired()
+          && List.of("COEX_1", "COEX_2").equals(row2.visitedRuleIds()),
+          "forward coexistence service reads rotated row written by scheduler");
+    } finally {
+      Files.deleteIfExists(dbFileA);
+      Files.deleteIfExists(Path.of(dbFileA + "-wal"));
+      Files.deleteIfExists(Path.of(dbFileA + "-shm"));
+      Files.deleteIfExists(dirA);
+    }
+
+    // Order B (reverse): sqlite Store + ExpiryScheduler first, then Service
+    Path dirB = Files.createTempDirectory("l024-coex-b-");
+    Path dbFileB = dirB.resolve("coex-b.db");
+    try (Database db = new Database(dbFileB.toString())) {
+      L024SpecialTimeAttackStore store = L024SpecialTimeAttackStore.sqlite(db);
+      MutableClock clock = new MutableClock(t0);
+      try (L024TimeAttackExpiryScheduler scheduler =
+          new L024TimeAttackExpiryScheduler(store, rules, clock, (cid, pkt) -> {}, cid -> 50, () -> Set.of(8002))) {
+        scheduler.startMission(8002, "COEX_1");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      L024SpecialTimeAttackService service = new L024SpecialTimeAttackService(rules, null);
+      TimeAttackRow updated = service.recordMissionEvent(dao, 8002, "COEX_1", MissionEvent.fatigue(50, 10, t0 + 2_000L));
+      check(updated != null && updated.isComplete() && updated.version() >= 1L
+          && "2026-12-30".equals(updated.businessDayCst()),
+          "reverse coexistence service updates row created by scheduler without SQLiteException");
+      MissionRecord reloaded = store.find(8002).orElseThrow();
+      check(reloaded.complete() && reloaded.spentFatigue() == 10 && reloaded.status() == Status.COMPLETED,
+          "reverse coexistence store immediately sees service commit");
+    } finally {
+      Files.deleteIfExists(dbFileB);
+      Files.deleteIfExists(Path.of(dbFileB + "-wal"));
+      Files.deleteIfExists(Path.of(dbFileB + "-shm"));
+      Files.deleteIfExists(dirB);
     }
   }
 
@@ -473,6 +600,8 @@ public final class L024TimeAttackLifecycleTest {
     verifyDailyResetAt0600Cst();
     verifyBackgroundSchedulerAndShutdown();
     verifySqliteStorePersistence();
+    verifyOfflineExpirySnapshotAndRewardGuards();
+    verifySharedSqliteDatabaseCoexistence();
     System.out.println(
         "L024TimeAttackLifecycleTest PASS (assertions=" + assertions + ")");
   }

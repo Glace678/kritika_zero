@@ -1,10 +1,15 @@
-/* 【模块职责】基于 SpecialTimeAttackCatalog 驱动 7 类条件状态机与 0x15A9 零信任单事务领奖闭环，返回 0x2B70 精确线格式。
- * 【上游入口与下游输出】接收 0x15A9/0xE2DB 及游戏事件；读写 L024SpecialTimeAttackStore、RewardInventory 与 L024ExplorationBuffGate。
- * 【线程模型与不变量】所有状态推进、条件 CAS 领奖、物品与词缀发放均在 runAtomic(true) 单事务内完成，任何异常整单回滚。
+/* 【模块职责】基于 SpecialTimeAttackCatalog 驱动 7 类条件状态机、0x15A9 领奖、0xE2DB 权威过期与 5 级轮转闭环。
+ * 【上游入口与下游输出】接收 0x15A9/0xE2DB 及游戏事件；读写 L024SpecialTimeAttackStore、RewardInventory、BuffGate 并推 0x2EB7。
+ * 【线程模型与不变量】所有状态推进、CAS 领奖、发奖、词缀与后继建行均在 runAtomic(true) 单事务内完成，0x2EB7 于提交后锁外推送。
  * 【安全修改指南（供人类与轻量 AI 阅读）】严禁引入在线时长免条件领奖捷径；变更后运行 L024SpecialTimeAttackTest 全量回归。
  */
 
 package org.jfzr.expansion.l024;
+
+import static org.jfzr.expansion.l024.L024TimeAttackRuleRotator.appendVisited;
+import static org.jfzr.expansion.l024.L024TimeAttackRuleRotator.buildActiveRecord;
+import static org.jfzr.expansion.l024.L024TimeAttackRuleRotator.businessDayCst;
+import static org.jfzr.expansion.l024.L024TimeAttackRuleRotator.encodeChange;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -14,12 +19,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
+import java.util.function.IntUnaryOperator;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.expansion.l024.L024ExplorationBuffGate.AppliedBuff;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackConditionEvaluator.EvaluationResult;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackConditionEvaluator.MissionEvent;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.MissionRecord;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.Status;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.TimeAttackRow;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.P12EventSessionService;
@@ -32,9 +41,7 @@ import org.jfzr.world.stage.SpecialTimeAttackCatalog;
 import org.jfzr.world.stage.SpecialTimeAttackCatalog.Award;
 import org.jfzr.world.stage.SpecialTimeAttackCatalog.Rule;
 
-/**
- * Zero-trust special time-attack rule engine and {@code 0x15A9 -> 0x2B70} reward service.
- */
+/** Zero-trust special time-attack rule engine and {@code 0x15A9 -> 0x2B70 / 0x2EB7} lifecycle service. */
 public final class L024SpecialTimeAttackService {
   public static final int OP_REQUEST_SPECIAL_TIME_ATTACK_REWARD =
       P12EventSessionService.OP_PREVENT_LEAVING_REWARD; // 0x15A9
@@ -48,6 +55,9 @@ public final class L024SpecialTimeAttackService {
   public static final int RESULT_EXPIRED = 3;
   public static final int RESULT_NOT_COMPLETE = 4;
   public static final int RESULT_REWARD_FAILED = 5;
+
+  private static final BiConsumer<Integer, Packet> NOOP_PUSHER = (characterId, packet) -> {};
+  private static final IntUnaryOperator NOOP_LEVEL_LOOKUP = characterId -> 0;
 
   /** Structured result of one {@code 0x15A9} claim attempt, including exact {@code 0x2B70} packet. */
   public record ClaimOutcome(
@@ -65,26 +75,51 @@ public final class L024SpecialTimeAttackService {
       int resultCode,
       List<P12StockSaveBridge.InventorySlotSync> syncedSlots,
       List<AppliedBuff> appliedBuffs,
-      String reason) {}
+      String reason,
+      List<Packet> pushPackets) {}
+
+  private record TxExpireResult(boolean changed, List<Packet> pushPackets) {}
 
   private final Map<String, Rule> rules;
   private final L024ExplorationBuffGate buffGate;
+  private final L024TimeAttackRuleRotator rotator;
+  private final BiConsumer<Integer, Packet> packetPusher;
+  private final IntUnaryOperator roleLevelLookup;
 
   public L024SpecialTimeAttackService(SpecialTimeAttackCatalog catalog) {
-    this(catalog == null ? Map.of() : catalog.rules(), null);
+    this(catalog == null ? Map.of() : catalog.rules(), null, null, null);
   }
 
   public L024SpecialTimeAttackService(
       SpecialTimeAttackCatalog catalog, L024ExplorationBuffGate buffGate) {
-    this(catalog == null ? Map.of() : catalog.rules(), buffGate);
+    this(catalog == null ? Map.of() : catalog.rules(), buffGate, null, null);
+  }
+
+  public L024SpecialTimeAttackService(
+      SpecialTimeAttackCatalog catalog,
+      L024ExplorationBuffGate buffGate,
+      BiConsumer<Integer, Packet> packetPusher,
+      IntUnaryOperator roleLevelLookup) {
+    this(catalog == null ? Map.of() : catalog.rules(), buffGate, packetPusher, roleLevelLookup);
   }
 
   public L024SpecialTimeAttackService(Map<String, Rule> rules, L024ExplorationBuffGate buffGate) {
+    this(rules, buffGate, null, null);
+  }
+
+  public L024SpecialTimeAttackService(
+      Map<String, Rule> rules,
+      L024ExplorationBuffGate buffGate,
+      BiConsumer<Integer, Packet> packetPusher,
+      IntUnaryOperator roleLevelLookup) {
     if (rules == null || rules.isEmpty()) {
       throw new IllegalArgumentException("SpecialTimeAttack rules are required");
     }
     this.rules = Collections.unmodifiableMap(new LinkedHashMap<>(rules));
     this.buffGate = buffGate != null ? buffGate : L024ExplorationBuffGate.fromRules(this.rules);
+    this.rotator = new L024TimeAttackRuleRotator(this.rules);
+    this.packetPusher = packetPusher != null ? packetPusher : NOOP_PUSHER;
+    this.roleLevelLookup = roleLevelLookup != null ? roleLevelLookup : NOOP_LEVEL_LOOKUP;
   }
 
   public L024ExplorationBuffGate buffGate() {
@@ -94,28 +129,25 @@ public final class L024SpecialTimeAttackService {
   /** Activates a catalog mission for a character after verifying level eligibility. */
   public TimeAttackRow activateMission(
       P12WaveStateDao stateDao, int characterId, int roleLevel, String timeAttackId, long nowMs) {
-    SocialBody.require(characterId > 0 && timeAttackId != null && !timeAttackId.isBlank(),
+    SocialBody.require(
+        characterId > 0 && timeAttackId != null && !timeAttackId.isBlank(),
         "invalid mission activation args");
     Rule rule = requireRule(timeAttackId);
     SocialBody.require(rule.condition().eligible(roleLevel), "role level not eligible for rule");
     L024SpecialTimeAttackStore.ensureSchemaCommitted(stateDao);
-    long durationMs = TimeUnit.HOURS.toMillis(rule.condition().hours());
-    long endTimeMs = Math.addExact(nowMs, durationMs);
+    long endTimeMs = Math.addExact(nowMs, TimeUnit.HOURS.toMillis(rule.condition().hours()));
     return stateDao.runAtomic(
-        true,
-        connection -> activateInTx(connection, characterId, rule, nowMs, endTimeMs));
+        true, connection -> activateInTx(connection, characterId, rule, nowMs, endTimeMs));
   }
 
   /** Evaluates a server-authoritative gameplay event and advances or completes the mission row. */
   public TimeAttackRow recordMissionEvent(
       P12WaveStateDao stateDao, int characterId, String timeAttackId, MissionEvent event) {
-    SocialBody.require(characterId > 0 && timeAttackId != null && event != null,
-        "invalid mission event args");
+    SocialBody.require(
+        characterId > 0 && timeAttackId != null && event != null, "invalid mission event args");
     Rule rule = requireRule(timeAttackId);
     L024SpecialTimeAttackStore.ensureSchemaCommitted(stateDao);
-    return stateDao.runAtomic(
-        true,
-        connection -> recordEventInTx(connection, characterId, rule, event));
+    return stateDao.runAtomic(true, connection -> recordEventInTx(connection, characterId, rule, event));
   }
 
   /** Loads the current persisted state for a specific mission row. */
@@ -125,10 +157,7 @@ public final class L024SpecialTimeAttackService {
         connection -> L024SpecialTimeAttackStore.selectRow(connection, characterId, timeAttackId));
   }
 
-  /**
-   * Drop-in Wave 5 handler compatible with {@link P12EventSessionService#handleWave5}.
-   * Never uses {@code clientSession.connectedAt()} to bypass mission completion.
-   */
+  /** Drop-in Wave 5 handler compatible with {@link P12EventSessionService#handleWave5}. */
   public void handle(
       P12WaveStateDao stateDao,
       int characterId,
@@ -167,11 +196,7 @@ public final class L024SpecialTimeAttackService {
     return claimReward(stateDao, characterId, null, nowMs);
   }
 
-  /**
-   * Executes zero-trust {@code 0x15A9} reward claim inside a single atomic SQLite transaction.
-   * Expired rows are liquidated in-transaction and rejected with zero rewards; any item or buff
-   * failure rolls back the entire transaction.
-   */
+  /** Executes zero-trust {@code 0x15A9} reward claim and post-commit {@code 0x2EB7} push. */
   public ClaimOutcome claimReward(
       P12WaveStateDao stateDao, int characterId, String explicitTimeAttackId, long nowMs) {
     SocialBody.require(characterId > 0, "invalid characterId");
@@ -181,40 +206,44 @@ public final class L024SpecialTimeAttackService {
           stateDao.runAtomic(
               true,
               connection -> claimRewardInTx(connection, characterId, explicitTimeAttackId, nowMs));
+      if (txResult.resultCode() == RESULT_OK) {
+        pushAll(characterId, txResult.pushPackets());
+      }
       return toClaimOutcome(txResult);
     } catch (BusinessRejectionException rejected) {
       return toClaimOutcome(
-          new TxClaimResult(RESULT_REWARD_FAILED, List.of(), List.of(), rejected.getMessage()));
+          new TxClaimResult(
+              RESULT_REWARD_FAILED, List.of(), List.of(), rejected.getMessage(), List.of()));
     }
   }
 
-  /** Explicitly expires the character's latest unrewarded mission (0xE2DB). */
+  /** Expires the character's latest unrewarded mission (0xE2DB) only when clock proves expiry/reset. */
   public boolean expireLatestMission(P12WaveStateDao stateDao, int characterId, long nowMs) {
     SocialBody.require(characterId > 0, "invalid characterId");
     L024SpecialTimeAttackStore.ensureSchemaCommitted(stateDao);
-    return stateDao.runAtomic(
-        true,
-        connection -> {
-          TimeAttackRow row =
-              L024SpecialTimeAttackStore.selectLatestForCharacter(connection, characterId);
-          if (row == null || row.isReward() || row.isExpired()) {
-            return false;
-          }
-          return L024SpecialTimeAttackStore.markExpiredCas(
-              connection, characterId, row.timeAttackId(), row.version());
-        });
+    TxExpireResult txResult =
+        stateDao.runAtomic(true, connection -> expireLatestInTx(connection, characterId, nowMs));
+    if (txResult.changed()) {
+      pushAll(characterId, txResult.pushPackets());
+    }
+    return txResult.changed();
   }
 
   private TimeAttackRow activateInTx(
       Connection connection, int characterId, Rule rule, long nowMs, long endTimeMs)
       throws SQLException {
-    TimeAttackRow existing =
-        L024SpecialTimeAttackStore.selectRow(connection, characterId, rule.id());
-    if (existing != null) {
+    String today = businessDayCst(nowMs);
+    TimeAttackRow existing = L024SpecialTimeAttackStore.selectRow(connection, characterId, rule.id());
+    if (existing != null && today.equals(existing.businessDayCst())) {
       throw new BusinessRejectionException("time attack mission already initialized: " + rule.id());
     }
+    if (existing != null) {
+      MissionRecord reset = buildActiveRecord(characterId, today, rule, nowMs, 1, List.of(rule.id()));
+      L024SpecialTimeAttackStore.upsertMission(connection, reset);
+      return L024SpecialTimeAttackStore.selectRow(connection, characterId, rule.id());
+    }
     return L024SpecialTimeAttackStore.insertMission(
-        connection, characterId, rule.id(), nowMs, endTimeMs, rule.condition().tier());
+        connection, characterId, today, rule.id(), nowMs, endTimeMs, 1, List.of(rule.id()));
   }
 
   private TimeAttackRow recordEventInTx(
@@ -235,13 +264,7 @@ public final class L024SpecialTimeAttackService {
     }
     long completedAt = eval.completed() ? event.eventTimeMs() : 0L;
     L024SpecialTimeAttackStore.updateProgressCas(
-        connection,
-        characterId,
-        rule.id(),
-        eval.nextSpentFatigue(),
-        eval.completed(),
-        completedAt,
-        row.version());
+        connection, characterId, rule.id(), eval.nextSpentFatigue(), eval.completed(), completedAt, row.version());
     return L024SpecialTimeAttackStore.selectRow(connection, characterId, rule.id());
   }
 
@@ -249,37 +272,134 @@ public final class L024SpecialTimeAttackService {
       Connection connection, int characterId, String explicitTimeAttackId, long nowMs)
       throws SQLException {
     TimeAttackRow row = selectTargetRow(connection, characterId, explicitTimeAttackId);
-    if (row == null) {
-      return new TxClaimResult(RESULT_NOT_FOUND, List.of(), List.of(), "mission not found");
-    }
-    if (row.isReward()) {
-      return new TxClaimResult(RESULT_ALREADY_CLAIMED, List.of(), List.of(), "already rewarded");
-    }
-    if (row.isExpired() || nowMs >= row.endTimeMs()) {
-      if (!row.isExpired()) {
-        L024SpecialTimeAttackStore.markExpiredCas(
-            connection, characterId, row.timeAttackId(), row.version());
-      }
-      return new TxClaimResult(RESULT_EXPIRED, List.of(), List.of(), "mission expired");
-    }
-    if (!row.isComplete()) {
-      return new TxClaimResult(RESULT_NOT_COMPLETE, List.of(), List.of(), "mission not complete");
+    TxClaimResult validation = validateClaimRow(connection, characterId, row, nowMs);
+    if (validation != null) {
+      return validation;
     }
     Rule rule = rules.get(row.timeAttackId());
-    if (rule == null) {
-      return new TxClaimResult(RESULT_NOT_FOUND, List.of(), List.of(), "rule not in catalog");
-    }
     boolean claimed =
         L024SpecialTimeAttackStore.markRewardClaimedCas(
             connection, characterId, row.timeAttackId(), nowMs, row.version());
     if (!claimed) {
-      return new TxClaimResult(RESULT_ALREADY_CLAIMED, List.of(), List.of(), "claim race rejected");
+      return claimReject(RESULT_ALREADY_CLAIMED, "claim race rejected");
     }
     List<P12StockSaveBridge.InventorySlotSync> syncedSlots =
         grantRuleItemsInTx(connection, characterId, rule.items());
     List<AppliedBuff> appliedBuffs =
         buffGate.applyAwardsInTx(connection, characterId, rule.id(), rule.buffs(), nowMs);
-    return new TxClaimResult(RESULT_OK, syncedSlots, appliedBuffs, "");
+    List<Packet> pushes = rotateAfterRewardInTx(connection, row, nowMs);
+    return new TxClaimResult(RESULT_OK, syncedSlots, appliedBuffs, "", pushes);
+  }
+
+  private TxClaimResult validateClaimRow(
+      Connection connection, int characterId, TimeAttackRow row, long nowMs) throws SQLException {
+    if (row == null) {
+      return claimReject(RESULT_NOT_FOUND, "mission not found");
+    }
+    if (row.isReward()) {
+      return claimReject(RESULT_ALREADY_CLAIMED, "already rewarded");
+    }
+    String today = businessDayCst(nowMs);
+    boolean crossDay = !row.businessDayCst().isEmpty() && !today.equals(row.businessDayCst());
+    if (row.isExpired() || nowMs >= row.endTimeMs() || crossDay) {
+      if (!row.isExpired()) {
+        L024SpecialTimeAttackStore.markExpiredCas(connection, characterId, row.timeAttackId(), row.version());
+      }
+      return claimReject(RESULT_EXPIRED, "mission expired");
+    }
+    if (!row.isComplete()) {
+      return claimReject(RESULT_NOT_COMPLETE, "mission not complete");
+    }
+    if (!rules.containsKey(row.timeAttackId())) {
+      return claimReject(RESULT_NOT_FOUND, "rule not in catalog");
+    }
+    return null;
+  }
+
+  private List<Packet> rotateAfterRewardInTx(Connection connection, TimeAttackRow row, long nowMs)
+      throws SQLException {
+    String today = businessDayCst(nowMs);
+    String day = row.businessDayCst().isEmpty() ? today : row.businessDayCst();
+    long completedAt = row.completedTimeMs() > 0L ? row.completedTimeMs() : nowMs;
+    List<String> visited = row.visitedRuleIds().isEmpty() ? List.of(row.timeAttackId()) : row.visitedRuleIds();
+    MissionRecord rewarded =
+        new MissionRecord(
+            row.characterId(), day, row.timeAttackId(), row.spentFatigue(), true, true,
+            Status.REWARDED, row.startedTimeMs(), row.endTimeMs(), completedAt, row.tierDepth(), visited);
+    List<Packet> pushes = new ArrayList<>(2);
+    pushes.add(encodeChange(rewarded, L024SpecialTimeAttackCodec.CHANGE_REWARD));
+    if (!today.equals(day)) {
+      return pushes;
+    }
+    Rule nextRule = rotator.findEligibleSuccessor(rewarded, roleLevelLookup.applyAsInt(row.characterId()));
+    if (nextRule == null) {
+      return pushes;
+    }
+    List<String> nextVisited = appendVisited(visited, nextRule.id());
+    MissionRecord next =
+        buildActiveRecord(row.characterId(), today, nextRule, nowMs, row.tierDepth() + 1, nextVisited);
+    L024SpecialTimeAttackStore.upsertMission(connection, next);
+    pushes.add(encodeChange(next, L024SpecialTimeAttackCodec.CHANGE_START));
+    return pushes;
+  }
+
+  private TxExpireResult expireLatestInTx(Connection connection, int characterId, long nowMs)
+      throws SQLException {
+    TimeAttackRow row = L024SpecialTimeAttackStore.selectLatestForCharacter(connection, characterId);
+    if (row == null) {
+      return new TxExpireResult(false, List.of());
+    }
+    String today = businessDayCst(nowMs);
+    if (!row.businessDayCst().isEmpty() && !today.equals(row.businessDayCst())) {
+      return dailyResetInTx(connection, characterId, row, today, nowMs);
+    }
+    if (row.isReward() || row.isExpired() || row.status() == Status.IDLE) {
+      return new TxExpireResult(false, List.of());
+    }
+    if (row.endTimeMs() > 0L && nowMs < row.endTimeMs()) {
+      return new TxExpireResult(false, List.of());
+    }
+    if (!L024SpecialTimeAttackStore.markExpiredCas(
+        connection, characterId, row.timeAttackId(), row.version())) {
+      return new TxExpireResult(false, List.of());
+    }
+    return rotateAfterExpireInTx(connection, row, today, nowMs);
+  }
+
+  private TxExpireResult dailyResetInTx(
+      Connection connection, int characterId, TimeAttackRow row, String today, long nowMs)
+      throws SQLException {
+    if (!row.isReward() && !row.isExpired()) {
+      L024SpecialTimeAttackStore.markExpiredCas(connection, characterId, row.timeAttackId(), row.version());
+    }
+    Rule firstRoot = rotator.findEligibleRoot(roleLevelLookup.applyAsInt(characterId));
+    MissionRecord resetRecord =
+        firstRoot == null
+            ? new MissionRecord(characterId, today, "", 0, false, false, Status.IDLE, nowMs, 0L, 0L, 0, List.of())
+            : buildActiveRecord(characterId, today, firstRoot, nowMs, 1, List.of(firstRoot.id()));
+    L024SpecialTimeAttackStore.upsertMission(connection, resetRecord);
+    return new TxExpireResult(
+        true, List.of(encodeChange(resetRecord, L024SpecialTimeAttackCodec.CHANGE_DAILY_RESET)));
+  }
+
+  private TxExpireResult rotateAfterExpireInTx(
+      Connection connection, TimeAttackRow row, String today, long nowMs) throws SQLException {
+    List<String> visited = row.visitedRuleIds().isEmpty() ? List.of(row.timeAttackId()) : row.visitedRuleIds();
+    MissionRecord expired =
+        new MissionRecord(
+            row.characterId(), today, row.timeAttackId(), row.spentFatigue(), row.isComplete(), false,
+            Status.EXPIRED, row.startedTimeMs(), row.endTimeMs(), row.completedTimeMs(), row.tierDepth(), visited);
+    List<Packet> pushes = new ArrayList<>(2);
+    pushes.add(encodeChange(expired, L024SpecialTimeAttackCodec.CHANGE_EXPIRE));
+    Rule nextRule = rotator.findEligibleSuccessor(expired, roleLevelLookup.applyAsInt(row.characterId()));
+    if (nextRule != null) {
+      MissionRecord next =
+          buildActiveRecord(
+              row.characterId(), today, nextRule, nowMs, row.tierDepth() + 1, appendVisited(visited, nextRule.id()));
+      L024SpecialTimeAttackStore.upsertMission(connection, next);
+      pushes.add(encodeChange(next, L024SpecialTimeAttackCodec.CHANGE_START));
+    }
+    return new TxExpireResult(true, pushes);
   }
 
   private static TimeAttackRow selectTargetRow(
@@ -325,6 +445,16 @@ public final class L024SpecialTimeAttackService {
       throw new BusinessRejectionException(
           "special time attack item grant failed: " + failure.getMessage());
     }
+  }
+
+  private void pushAll(int characterId, List<Packet> packets) {
+    for (Packet packet : packets) {
+      packetPusher.accept(characterId, packet);
+    }
+  }
+
+  private static TxClaimResult claimReject(int code, String reason) {
+    return new TxClaimResult(code, List.of(), List.of(), reason, List.of());
   }
 
   private static ClaimOutcome toClaimOutcome(TxClaimResult txResult) {

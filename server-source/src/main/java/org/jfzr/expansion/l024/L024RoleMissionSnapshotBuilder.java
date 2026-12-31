@@ -1,6 +1,6 @@
-/* 【模块职责】将 L024SpecialTimeAttackStore_PR1065 角色状态组装为 RoleDynamicNativeCodec 的 6 字段登录快照。
+/* 【模块职责】将 L024SpecialTimeAttackStore 角色状态组装为 RoleDynamicNativeCodec 的 6 字段登录快照。
  * 【上游入口与下游输出】登录构建 DynamicInfo 时调用，输出与 SpecialTimeAttackMission 线格式完全对齐的映射。
- * 【线程模型与不变量】只读无副作用；跨 06:00 CST 业务日或空态回落默认全空值，布尔字段严格输出 0L/1L。
+ * 【线程模型与不变量】只读无副作用；跨 06:00 CST 业务日、已过期或空态回落默认全空值，布尔字段严格输出 0L/1L。
  * 【安全修改指南（供人类与轻量 AI 阅读）】核对 RoleDynamicNativeCodec.java:305-314 后运行 L024TimeAttackLifecycleTest。
  */
 
@@ -11,8 +11,8 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import org.jfzr.expansion.l024.L024SpecialTimeAttackStore_PR1065.MissionRecord;
-import org.jfzr.expansion.l024.L024SpecialTimeAttackStore_PR1065.Status;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.MissionRecord;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.Status;
 import org.jfzr.feature.DailyGrants;
 
 /** Builds RoleDynamicNativeCodec-aligned 6-field SpecialTimeAttackMission login snapshots. */
@@ -53,7 +53,7 @@ public final class L024RoleMissionSnapshotBuilder {
 
   /** Builds a login snapshot from persisted L024 store state at the given authoritative clock time. */
   public static MissionSnapshot buildSnapshot(
-      L024SpecialTimeAttackStore_PR1065 store, int characterId, long nowMillis) {
+      L024SpecialTimeAttackStore store, int characterId, long nowMillis) {
     Objects.requireNonNull(store, "store must not be null");
     Optional<MissionRecord> optional = store.find(characterId);
     if (optional.isEmpty()) {
@@ -64,7 +64,12 @@ public final class L024RoleMissionSnapshotBuilder {
     if (!currentBusinessDay.equals(record.businessDayCst())) {
       return MissionSnapshot.empty();
     }
-    if (record.status() == Status.IDLE || record.timeAttackId().isEmpty()) {
+    if (record.status() == Status.IDLE
+        || record.status() == Status.EXPIRED
+        || record.timeAttackId().isEmpty()) {
+      return MissionSnapshot.empty();
+    }
+    if (!record.rewarded() && record.endTimeMs() > 0L && nowMillis >= record.endTimeMs()) {
       return MissionSnapshot.empty();
     }
     return new MissionSnapshot(
@@ -92,7 +97,7 @@ public final class L024RoleMissionSnapshotBuilder {
   /** Writes the 6-field SpecialTimeAttackMission snapshot directly into a DynamicInfo map. */
   public static MissionSnapshot applyToDynamicInfo(
       Map<String, Object> dynamicInfo,
-      L024SpecialTimeAttackStore_PR1065 store,
+      L024SpecialTimeAttackStore store,
       int characterId,
       long nowMillis) {
     Objects.requireNonNull(dynamicInfo, "dynamicInfo must not be null");
