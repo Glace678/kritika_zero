@@ -16,6 +16,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import org.jfzr.crypto.CryptorFactory;
@@ -43,18 +44,20 @@ public final class Session {
   private volatile boolean handshakeDone;
   private volatile boolean cryptEnabled;
   private volatile boolean loginBatchSent;
+  private volatile boolean secondPasswordRequired;
   private volatile boolean secondPasswordAuthenticated;
   private volatile boolean revoked;
+  private final Object ownershipLock = new Object();
+  private SessionManager ownedManager;
+  private String ownedAccountKey;
   private final AtomicBoolean sharedStateCleaned = new AtomicBoolean(false);
   private final Object detachLock = new Object();
   private final AtomicBoolean characterDetachClaimed = new AtomicBoolean(true);
   private volatile double combatPlayerMp = -1.0;
-  // One authenticated selection per connection. Slots come from CharacterDao, not client payloads.
-  private record ManaSeat(int character, double balance) {}
-
-  private final ManaSeat[] roleMana = new ManaSeat[CharacterDao.MAX_ROLE_PER_ACCOUNT];
-  private long manaOwnerId = -1L;
-  private int selectedManaSlot = -1;
+  // One authenticated selection per connection. Mana cache is keyed by immutable characterId.
+  private final Map<Long, Double> roleMana = new ConcurrentHashMap<>();
+  private volatile long manaOwnerId = -1L;
+  private volatile long selectedManaCharacterId = -1L;
 
   public double combatPlayerMp() {
     return combatPlayerMp;
@@ -119,6 +122,12 @@ public final class Session {
   public boolean identityFrameSent() { return village.identityFrameSent(); }
   public void identityFrameSent(boolean inputIdentityFrameSent) {
     village.identityFrameSent(inputIdentityFrameSent);
+  }
+  public boolean hasTownTravelStamp() { return village.hasTownTravelStamp(); }
+  public long lastTownTravelNanos() { return village.lastTownTravelNanos(); }
+  public void recordTownTravelNanos(long nowNanos) { village.recordTownTravelNanos(nowNanos); }
+  public boolean shouldLogInvalidTownTravel(long nowNanos, long minIntervalNanos) {
+    return village.shouldLogInvalidTownTravel(nowNanos, minIntervalNanos);
   }
 
   // Room-scoped actors, combat health, drop positions and award queues.
@@ -238,6 +247,10 @@ public final class Session {
   public void switchChannelRequested(boolean inputSwitchChannelRequested) {
     activity.switchChannelRequested(inputSwitchChannelRequested);
   }
+  public boolean switchPending() { return activity.switchPending(); }
+  public void switchPending(boolean inputSwitchPending) {
+    activity.switchPending(inputSwitchPending);
+  }
   public boolean accountOptionSent() { return activity.accountOptionSent(); }
   public void accountOptionSent(boolean inputAccountOptionSent) {
     activity.accountOptionSent(inputAccountOptionSent);
@@ -314,6 +327,7 @@ public final class Session {
     synchronized (this.detachLock) {
       if (this.accountId != inputAccountId) {
         discardAccountMana();
+        this.secondPasswordRequired = false;
         this.secondPasswordAuthenticated = false;
       }
       this.accountId = inputAccountId;
@@ -326,15 +340,28 @@ public final class Session {
 
   public void account(String accountName) {
     String next = accountName == null ? "" : accountName;
-    synchronized (this.detachLock) {
-      if (!this.account.equals(next)) {
-        discardAccountMana();
-        this.secondPasswordAuthenticated = false;
-        if (!this.account.isEmpty() || next.isEmpty()) {
-          this.accountId = -1L;
+    SessionManager managerToRelease = null;
+    String keyToRelease = null;
+    synchronized (this.ownershipLock) {
+      synchronized (this.detachLock) {
+        if (!this.account.equals(next)) {
+          discardAccountMana();
+          this.secondPasswordRequired = false;
+          this.secondPasswordAuthenticated = false;
+          activity.switchPending(false);
+          if (!this.account.isEmpty() || next.isEmpty()) {
+            this.accountId = -1L;
+          }
+          managerToRelease = this.ownedManager;
+          keyToRelease = this.ownedAccountKey;
+          this.ownedManager = null;
+          this.ownedAccountKey = null;
         }
+        this.account = next;
       }
-      this.account = next;
+    }
+    if (managerToRelease != null && keyToRelease != null) {
+      managerToRelease.releaseAccountOwnershipKey(keyToRelease, this);
     }
   }
 
@@ -346,7 +373,7 @@ public final class Session {
       }
       if (account.isBlank() || role == null || role.accountId() <= 0
           || role.id() <= 0 || role.id() > Integer.MAX_VALUE
-          || role.slot() < 0 || role.slot() >= roleMana.length) {
+          || role.slot() < 0 || role.slot() >= CharacterDao.MAX_ROLE_PER_ACCOUNT) {
         throw new IllegalArgumentException("Invalid character seat");
       }
       if (this.accountId > 0L && role.accountId() != this.accountId) {
@@ -356,33 +383,22 @@ public final class Session {
         throw new IllegalStateException("Character account changed without a new login");
       }
       int id = Math.toIntExact(role.id());
-      if (selectedManaSlot >= 0 && characterId == id) {
-        if (role.slot() != selectedManaSlot) {
-          throw new IllegalStateException("Selected character changed slot");
-        }
+      if (selectedManaCharacterId == role.id() && characterId == id) {
         return;
-      }
-      for (int index = 0; index < roleMana.length; index++) {
-        ManaSeat old = roleMana[index];
-        if (old != null && old.character() == id && index != role.slot()) {
-          throw new IllegalStateException("Inconsistent character slot");
-        }
       }
       characterId(id);
       this.accountId = role.accountId();
       manaOwnerId = role.accountId();
-      selectedManaSlot = role.slot();
-      ManaSeat seat = roleMana[selectedManaSlot];
-      // A different character occupying a recycled slot must not inherit the previous balance.
-      combatPlayerMp = seat != null && seat.character() == id ? seat.balance() : -1.0;
+      selectedManaCharacterId = role.id();
+      combatPlayerMp = roleMana.getOrDefault(selectedManaCharacterId, -1.0);
     }
   }
 
   /** Read-only projection: a newly registered actor has no combat balance until the first cast. */
   public double sceneMp(String login, CharacterDao.Character role, int serial) {
     synchronized (this.detachLock) {
-      if (role == null || !account.equals(login) || selectedManaSlot < 0
-          || role.slot() != selectedManaSlot || role.id() != characterId
+      if (role == null || !account.equals(login) || selectedManaCharacterId <= 0L
+          || role.id() != selectedManaCharacterId || role.id() != characterId
           || role.accountId() != manaOwnerId || serial <= 0 || serial != village.playerSerial()) {
         throw new IllegalArgumentException("Unbound scene actor");
       }
@@ -392,19 +408,19 @@ public final class Session {
 
   private void rememberSelectedMana() {
     synchronized (this.detachLock) {
-      if (selectedManaSlot >= 0 && characterId > 0) {
-        roleMana[selectedManaSlot] = new ManaSeat(characterId, combatPlayerMp);
+      if (selectedManaCharacterId > 0L && characterId > 0) {
+        roleMana.put(selectedManaCharacterId, combatPlayerMp);
       }
-      selectedManaSlot = -1;
+      selectedManaCharacterId = -1L;
       combatPlayerMp = -1.0;
     }
   }
 
   private void discardAccountMana() {
     synchronized (this.detachLock) {
-      java.util.Arrays.fill(roleMana, null);
+      roleMana.clear();
       manaOwnerId = -1L;
-      selectedManaSlot = -1;
+      selectedManaCharacterId = -1L;
       combatPlayerMp = -1.0;
     }
   }
@@ -465,6 +481,14 @@ public final class Session {
     this.loginBatchSent = inputLoginBatchSent;
   }
 
+  public boolean secondPasswordRequired() {
+    return this.secondPasswordRequired;
+  }
+
+  public void secondPasswordRequired(boolean required) {
+    this.secondPasswordRequired = required;
+  }
+
   public boolean secondPasswordAuthenticated() {
     return this.secondPasswordAuthenticated;
   }
@@ -474,9 +498,23 @@ public final class Session {
   }
 
   public void revoke() {
-    synchronized (this.detachLock) {
-      this.revoked = true;
-      this.secondPasswordAuthenticated = false;
+    SessionManager managerToRelease;
+    String keyToRelease;
+    synchronized (this.ownershipLock) {
+      synchronized (this.detachLock) {
+        this.revoked = true;
+        this.secondPasswordRequired = false;
+        this.secondPasswordAuthenticated = false;
+        activity.switchPending(false);
+        discardAccountMana();
+        managerToRelease = this.ownedManager;
+        keyToRelease = this.ownedAccountKey;
+        this.ownedManager = null;
+        this.ownedAccountKey = null;
+      }
+    }
+    if (managerToRelease != null && keyToRelease != null) {
+      managerToRelease.releaseAccountOwnershipKey(keyToRelease, this);
     }
   }
 
@@ -486,6 +524,43 @@ public final class Session {
 
   public boolean isLive() {
     return !this.revoked && (this.channel == null || this.channel.isActive());
+  }
+
+  record OwnershipBinding(SessionManager manager, String accountKey) {}
+
+  Object ownershipLock() {
+    return this.ownershipLock;
+  }
+
+  OwnershipBinding bindOwnership(SessionManager manager, String normalizedKey) {
+    OwnershipBinding previous =
+        this.ownedManager != null && this.ownedAccountKey != null
+            ? new OwnershipBinding(this.ownedManager, this.ownedAccountKey)
+            : null;
+    this.ownedManager = manager;
+    this.ownedAccountKey = normalizedKey;
+    return previous;
+  }
+
+  void clearOwnership(SessionManager manager, String normalizedKey) {
+    synchronized (this.ownershipLock) {
+      if (this.ownedManager == manager && normalizedKey.equals(this.ownedAccountKey)) {
+        this.ownedManager = null;
+        this.ownedAccountKey = null;
+      }
+    }
+  }
+
+  String detachOwnedKey(SessionManager manager) {
+    synchronized (this.ownershipLock) {
+      if (this.ownedManager != manager) {
+        return null;
+      }
+      String key = this.ownedAccountKey;
+      this.ownedManager = null;
+      this.ownedAccountKey = null;
+      return key;
+    }
   }
 
   public boolean tryMarkSharedStateCleaned() {

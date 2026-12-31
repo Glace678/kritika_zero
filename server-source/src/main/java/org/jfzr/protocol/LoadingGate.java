@@ -1,7 +1,7 @@
-/* 【模块职责】在场景载入期间暂存按配置门控的出站包。
- * 【上游入口与下游输出】Session 持有实例；GameHandler 开关窗口，GameContext 的 intercept 决定是否延后发送。
- * 【线程模型与不变量】队列属于当前会话；开关、刷新、丢弃必须保持顺序，不跨角色保留。
- * 【安全修改指南（供人类与轻量 AI 阅读）】改时序后跑 StageRoomIntegrationRegression 与 zenith_native_journey.py 的切区回读。
+/* 【模块职责】在场景载入期间暂存按配置门控的出站包，并强制执行有界缓冲与超时状态机。
+ * 【上游入口与下游输出】Session 持有实例；GameHandler 开关窗口与超限断连，GameContext 的 intercept 决定是否延后发送。
+ * 【线程模型与不变量】队列属于当前会话并通过 synchronized 保护；开关、刷新、丢弃保持顺序，超限或超时必须标记异常态并清空缓冲。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改时序后跑 LoadingGatePolicyRegression、RouteExceptionIsolationRegression 与 ZenithDispatchRegression。
  */
 
 package org.jfzr.protocol;
@@ -21,37 +21,54 @@ public final class LoadingGate {
   public static final LoadingGate.Mode MODE =
       parseMode(System.getProperty("jfzr.loadingGate", "suspend"));
   public static final long TIMEOUT_MS = Long.getLong("jfzr.loadingGateTimeoutMs", 20000L);
+  public static final int MAX_BUFFERED_FRAMES =
+      Math.max(1, Integer.getInteger("jfzr.loadingGateMaxFrames", 512));
+  public static final long MAX_BUFFERED_BYTES =
+      Math.max(1L, Long.getLong("jfzr.loadingGateMaxBytes", 2L * 1024L * 1024L));
   public static final Set<Integer> GATED_OPS =
       parseOps(
           System.getProperty(
               "jfzr.loadingGateOps",
               "0xF704,0x4BE3,0x1A66,0xAB0B,0x221A,0x2465,0x9F65,0x97F7,0xDB4F,0x150D,0x6AAD,0xBB4E"));
+
+  private final long timeoutMs;
+  private final int maxBufferedFrames;
+  private final long maxBufferedBytes;
   private boolean windowOpen;
   private long openedAt;
   private boolean flushing;
   private String reason = "";
-  private final List<int[]> order = new ArrayList<>();
+  private boolean expired;
+  private boolean overflowed;
+  private long bufferedBytes;
   private final List<byte[]> bodies = new ArrayList<>();
   private final List<Integer> ops = new ArrayList<>();
 
-  public LoadingGate() {}
+  public LoadingGate() {
+    this(TIMEOUT_MS, MAX_BUFFERED_FRAMES, MAX_BUFFERED_BYTES);
+  }
+
+  public LoadingGate(long timeoutMs, int maxBufferedFrames, long maxBufferedBytes) {
+    this.timeoutMs = timeoutMs;
+    this.maxBufferedFrames = Math.max(1, maxBufferedFrames);
+    this.maxBufferedBytes = Math.max(1L, maxBufferedBytes);
+  }
 
   private static LoadingGate.Mode parseMode(String modeKey) {
     if (modeKey == null) {
       return LoadingGate.Mode.SUSPEND;
-    } else {
-      String text = modeKey.trim().toLowerCase(Locale.ROOT);
-      switch (text) {
-        case "off":
-        case "false":
-        case "none":
-        case "0":
-          return LoadingGate.Mode.OFF;
-        case "drop":
-          return LoadingGate.Mode.DROP;
-        default:
-          return LoadingGate.Mode.SUSPEND;
-      }
+    }
+    String text = modeKey.trim().toLowerCase(Locale.ROOT);
+    switch (text) {
+      case "off":
+      case "false":
+      case "none":
+      case "0":
+        return LoadingGate.Mode.OFF;
+      case "drop":
+        return LoadingGate.Mode.DROP;
+      default:
+        return LoadingGate.Mode.SUSPEND;
     }
   }
 
@@ -67,138 +84,185 @@ public final class LoadingGate {
       }
       try {
         members.add(
-            currentText.toLowerCase().startsWith("0x")
+            currentText.toLowerCase(Locale.ROOT).startsWith("0x")
                 ? Integer.parseInt(currentText.substring(2), 16)
                 : Integer.parseInt(currentText, 16));
       } catch (NumberFormatException numberFormatException) {
-        log.warn(
-            "[loading-gate] opcode \u65e0\u6cd5\u89e3\u6790\uff0c\u5df2\u5ffd\u7565: {}", text);
+        log.warn("[loading-gate] opcode 无法解析，已忽略: {}", text);
       }
     }
-
     return members;
   }
 
-  public boolean open(String inputReason) {
-    if (MODE == LoadingGate.Mode.OFF) {
+  public synchronized boolean open(String inputReason) {
+    if (MODE == LoadingGate.Mode.OFF || this.overflowed) {
       return false;
-    } else if (this.isOpen()) {
-      log.info(
-          "[loading-gate]"
-              + " \u00b7\u5df2\u5728\u7a97\u53e3\u5185\uff08{}\uff09\uff0c\u4e0d\u91cd\u7f6e\u8d77\u70b9",
-          inputReason);
-      return false;
-    } else {
-      this.windowOpen = true;
-      this.openedAt = System.currentTimeMillis();
-      this.reason = inputReason;
-      log.info(
-          "[loading-gate] \u25bc\u8fdb\u5165\u52a0\u8f7d\u7a97\u53e3\uff08{}\uff09\u7b56\u7565={}",
-          inputReason,
-          MODE);
-      return true;
     }
+    if (this.isOpenLocked()) {
+      log.info("[loading-gate] ·已在窗口内（{}），不重置起点", inputReason);
+      return false;
+    }
+    this.windowOpen = true;
+    this.openedAt = System.currentTimeMillis();
+    this.reason = inputReason == null ? "" : inputReason;
+    log.info("[loading-gate] ▼进入加载窗口（{}）策略={}", this.reason, MODE);
+    return true;
   }
 
-  public int close(Session clientSession, LoadingGate.Sender sender, String closeKey) {
-    if (MODE != LoadingGate.Mode.OFF && this.isOpen()) {
-      long startMillis = System.currentTimeMillis() - this.openedAt;
-      int number = this.bodies.size();
-      this.windowOpen = false;
-      if (MODE == LoadingGate.Mode.SUSPEND
-          && number > 0
-          && clientSession != null
-          && sender != null) {
-        this.flushing = true;
-
-        try {
-          for (int index = 0; index < number; index++) {
-            int currentNumber = this.ops.get(index);
-            byte[] payload = this.bodies.get(index);
-            sender.sendRaw(clientSession, currentNumber, payload);
-            log.info(
-                "[loading-gate] \u2016\u56de\u53d1 0x{} ({}B) \u2014\u2014"
-                    + " \u5ba2\u6237\u7aef\u5df2\u5c31\u7eea",
-                Integer.toHexString(currentNumber).toUpperCase(),
-                payload == null ? 0 : payload.length);
-          }
-        } finally {
-          this.flushing = false;
-          this.ops.clear();
-          this.bodies.clear();
-          this.order.clear();
-        }
-      }
-
-      this.ops.clear();
-      this.bodies.clear();
-      this.order.clear();
-      log.info(
-          "[loading-gate] \u25b2\u79bb\u5f00\u52a0\u8f7d\u7a97\u53e3\uff08{}\uff09\u5386\u65f6={}ms"
-              + " {} {} \u5e27",
-          new Object[] {
-            closeKey,
-            startMillis,
-            MODE == LoadingGate.Mode.SUSPEND ? "\u8865\u53d1" : "\u4e22\u5f03",
-            number
-          });
-      return MODE == LoadingGate.Mode.SUSPEND ? number : 0;
-    } else {
+  public synchronized int close(Session clientSession, LoadingGate.Sender sender, String closeKey) {
+    if (MODE == LoadingGate.Mode.OFF || !this.isOpenLocked()) {
       return 0;
     }
+    long elapsedMillis = System.currentTimeMillis() - this.openedAt;
+    int number = this.bodies.size();
+    this.windowOpen = false;
+    if (MODE == LoadingGate.Mode.SUSPEND
+        && number > 0
+        && clientSession != null
+        && sender != null) {
+      flushBufferedLocked(clientSession, sender, number);
+    }
+    clearBuffersLocked();
+    this.openedAt = 0L;
+    this.reason = "";
+    String actionLabel = MODE == LoadingGate.Mode.SUSPEND ? "补发" : "丢弃";
+    log.info("[loading-gate] ▲离开加载窗口（{}）历时={}ms {} {} 帧", closeKey, elapsedMillis, actionLabel, number);
+    return MODE == LoadingGate.Mode.SUSPEND ? number : 0;
   }
 
-  public void discard(String discardKey) {
+  private void flushBufferedLocked(Session clientSession, LoadingGate.Sender sender, int count) {
+    this.flushing = true;
+    try {
+      for (int index = 0; index < count; index++) {
+        int currentNumber = this.ops.get(index);
+        byte[] payload = this.bodies.get(index);
+        sender.sendRaw(clientSession, currentNumber, payload);
+        log.info(
+            "[loading-gate] ‖回发 0x{} ({}B) —— 客户端已就绪",
+            Integer.toHexString(currentNumber).toUpperCase(Locale.ROOT),
+            payload == null ? 0 : payload.length);
+      }
+    } finally {
+      this.flushing = false;
+      clearBuffersLocked();
+    }
+  }
+
+  public synchronized void discard(String discardKey) {
     int number = this.bodies.size();
+    clearWindowStateLocked();
+    log.info("[loading-gate] Discarded {} old-role packets: {}", number, discardKey);
+  }
+
+  public synchronized boolean isOpen() {
+    return isOpenLocked();
+  }
+
+  public synchronized boolean expired() {
+    checkExpirationLocked();
+    return this.expired;
+  }
+
+  public synchronized boolean overflowed() {
+    return this.overflowed;
+  }
+
+  public synchronized int bufferedFrames() {
+    return this.bodies.size();
+  }
+
+  public synchronized long bufferedBytes() {
+    return this.bufferedBytes;
+  }
+
+  private boolean isOpenLocked() {
+    if (!this.windowOpen) {
+      return false;
+    }
+    if (checkExpirationLocked()) {
+      return false;
+    }
+    return true;
+  }
+
+  private boolean checkExpirationLocked() {
+    if (!this.windowOpen) {
+      return false;
+    }
+    if (this.timeoutMs > 0L && System.currentTimeMillis() - this.openedAt > this.timeoutMs) {
+      int droppedFrames = this.bodies.size();
+      long droppedBytes = this.bufferedBytes;
+      this.expired = true;
+      clearWindowStateLocked();
+      log.warn(
+          "[loading-gate] ⚠ 窗口超时（>{}ms）未收到客户端就绪上报，标记超时并清空 {} 帧（{}B）",
+          this.timeoutMs,
+          droppedFrames,
+          droppedBytes);
+      return true;
+    }
+    return false;
+  }
+
+  private void clearWindowStateLocked() {
     this.windowOpen = false;
     this.flushing = false;
     this.openedAt = 0L;
     this.reason = "";
+    clearBuffersLocked();
+  }
+
+  private void clearBuffersLocked() {
     this.ops.clear();
     this.bodies.clear();
-    this.order.clear();
-    log.info("[loading-gate] Discarded {} old-role packets: {}", number, discardKey);
+    this.bufferedBytes = 0L;
   }
 
-  public boolean isOpen() {
-    if (!this.windowOpen) {
+  public synchronized boolean intercept(int interceptIndex, byte[] payload) {
+    if (MODE == LoadingGate.Mode.OFF || GATED_OPS.isEmpty() || this.flushing) {
       return false;
-    } else if (TIMEOUT_MS > 0L && System.currentTimeMillis() - this.openedAt > TIMEOUT_MS) {
-      log.info("[loading-gate] ⚠ 窗口超时（>{}ms）未收到客户端就绪上报，视为结束", TIMEOUT_MS);
-      this.discard("load window expired");
-      return false;
-    } else {
-      return true;
     }
-  }
-
-  public boolean intercept(int interceptIndex, byte[] payload) {
-    if (MODE == LoadingGate.Mode.OFF || GATED_OPS.isEmpty()) {
+    if (!this.isOpenLocked() || !GATED_OPS.contains(interceptIndex)) {
       return false;
-    } else if (this.flushing) {
-      return false;
-    } else if (!this.isOpen()) {
-      return false;
-    } else if (!GATED_OPS.contains(interceptIndex)) {
-      return false;
-    } else if (MODE == LoadingGate.Mode.DROP) {
+    }
+    int payloadBytes = payload == null ? 0 : payload.length;
+    if (MODE == LoadingGate.Mode.DROP) {
       log.info(
           "[loading-gate] ✘丢弃 0x{} ({}B) —— 窗口内，本机 Actor/扇区尚未就绪",
-          Integer.toHexString(interceptIndex).toUpperCase(),
-          payload == null ? 0 : payload.length);
-      return true;
-    } else {
-      this.ops.add(interceptIndex);
-      this.bodies.add(payload);
-      log.info(
-          "[loading-gate] \u2016\u6302\u8d77 0x{} ({}B) \u961f\u5217={}",
-          new Object[] {
-            Integer.toHexString(interceptIndex).toUpperCase(),
-            payload == null ? 0 : payload.length,
-            this.bodies.size()
-          });
+          Integer.toHexString(interceptIndex).toUpperCase(Locale.ROOT),
+          payloadBytes);
       return true;
     }
+    return bufferOrOverflowLocked(interceptIndex, payload, payloadBytes);
+  }
+
+  private boolean bufferOrOverflowLocked(int opcode, byte[] payload, int payloadBytes) {
+    int nextFrames = this.bodies.size() + 1;
+    long nextBytes = this.bufferedBytes + payloadBytes;
+    if (nextFrames > this.maxBufferedFrames || nextBytes > this.maxBufferedBytes) {
+      int droppedFrames = this.bodies.size();
+      long droppedBytes = this.bufferedBytes;
+      this.overflowed = true;
+      clearWindowStateLocked();
+      log.warn(
+          "[loading-gate] ⚠ 缓冲溢出（frames={}/{}, bytes={}/{}），已清空 {} 帧（{}B）并标记异常",
+          nextFrames,
+          this.maxBufferedFrames,
+          nextBytes,
+          this.maxBufferedBytes,
+          droppedFrames,
+          droppedBytes);
+      return true;
+    }
+    this.ops.add(opcode);
+    this.bodies.add(payload);
+    this.bufferedBytes = nextBytes;
+    log.info(
+        "[loading-gate] ‖挂起 0x{} ({}B) 队列={}",
+        Integer.toHexString(opcode).toUpperCase(Locale.ROOT),
+        payloadBytes,
+        this.bodies.size());
+    return true;
   }
 
   public static enum Mode {

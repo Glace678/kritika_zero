@@ -131,6 +131,10 @@ final class RoleSelection {
   }
 
   static void onSelectPlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_SELECT_PLAYER, packet)) {
+      return;
+    }
     String currentFirstWString = firstWString(packet.body());
     log.info(
         "[Game] \u2605SelectPlayer \u6536\u5230 len={} \u89d2\u8272\u540d='{}' body={}",
@@ -159,18 +163,14 @@ final class RoleSelection {
       return;
     }
 
-    if (clientSession.characterId() > 0) {
-      SessionGatewayRouter.unbindActiveCharacter(game, clientSession);
-    }
-
     if (rejectDeletedCharacter(game, clientSession, currentCharacter)) {
       return;
     }
 
-    if (clientSession.characterId() > 0 && clientSession.characterId() != currentCharacter.id()) {
-      org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
-          game.ctx, clientSession.characterId(), clientSession.dungeonRunId(), null);
+    if (clientSession.characterId() > 0) {
+      SessionGatewayRouter.unbindActiveCharacter(game, clientSession);
     }
+
     clientSession.selectCharacter(currentCharacter);
     long observedOwner = currentCharacter.accountId();
     game.ctx
@@ -236,17 +236,17 @@ final class RoleSelection {
 
   private static boolean rejectDeletedCharacter(
       GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
-    String account = clientSession.account();
-    String name = currentCharacter.name();
-    boolean pending = game.ctx.characters().isDeletePending(account, name);
-    boolean expired = !pending && game.ctx.characters().isDeleteExpired(account, name);
+    long characterId = currentCharacter.id();
+    boolean pending = game.ctx.characters().isDeletePendingById(characterId);
+    boolean expired = !pending && game.ctx.characters().isDeleteExpiredById(characterId);
     if (!pending && !expired) {
       return false;
     }
     log.warn(
-        "[Game] 拒绝选角：角色 '{}'（账号={}）处于{}",
-        name,
-        account,
+        "[Game] 拒绝选角：角色 '{}'（账号={}，id={}）处于{}",
+        currentCharacter.name(),
+        clientSession.account(),
+        characterId,
         expired ? "已到期删除状态" : "删除冷静期");
     return true;
   }

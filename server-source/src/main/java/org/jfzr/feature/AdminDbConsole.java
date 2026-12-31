@@ -2,8 +2,6 @@
 // 【上游入口与下游输出】FeatureHandler 按 FeatureConfig 开关启动独立工作线程，使用固定诊断表。
 // 【线程模型与不变量】启用状态通过原子标记约束，不接入原生游戏请求。
 // 【安全修改指南（供人类与轻量 AI 阅读）】只用本地合成库验证，勿扩展读取范围或触碰线上处分。
-// 【OS 级防 TOCTOU 边界】启用 -Djfzr.admin.console=on 时，必须确保 data/ 目录归属服务端运行用户且权限为 0700，
-// 防止具备本地目录写权限的非授权主体在路径校验与文件打开/原子替换之间实施目录切换攻击。
 
 package org.jfzr.feature;
 
@@ -54,7 +52,6 @@ public final class AdminDbConsole {
   public static final int MAX_OUTPUT_CHARS = 262_144;
   public static final int MAX_OUTPUT_BYTES = 262_144;
   public static final int QUERY_TIMEOUT_SECONDS = 5;
-  private static final int SQLITE_BUSY_ERROR_CODE = 5;
   private static final String BINARY_PLACEHOLDER = "<binary omitted>";
   private static final int TRUNCATED_FOOTER_RESERVE = 32;
   private static final Set<PosixFilePermission> OWNER_READ_WRITE =
@@ -140,11 +137,11 @@ public final class AdminDbConsole {
       return null;
     }
     if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
-      log.warn("[admin] 拒绝读取非法命令文件(非常规文件或符号链接): {}", cmdPath);
+      auditDenied("unsafe_command_file");
       return null;
     }
     if (attrs.size() > MAX_CMD_BYTES) {
-      log.warn("[admin] 拒绝读取超大命令文件({} > {} 字节): {}", attrs.size(), MAX_CMD_BYTES, cmdPath);
+      auditDenied("command_too_large");
       safeDeleteCommandFile(cmdPath);
       return null;
     }
@@ -154,7 +151,7 @@ public final class AdminDbConsole {
     }
     safeDeleteCommandFile(cmdPath);
     if (rawBytes == null) {
-      log.warn("[admin] 拒绝读取超过 {} 字节上限的命令文件: {}", MAX_CMD_BYTES, cmdPath);
+      auditDenied("command_too_large");
       return null;
     }
     return new String(rawBytes, StandardCharsets.UTF_8);
@@ -238,61 +235,39 @@ public final class AdminDbConsole {
   }
 
   private static boolean isSafeParentDirectory(Path path) throws IOException {
-    if (path == null) {
+    Path parent = path.getParent() == null ? Paths.get(".") : path.getParent();
+    Path normalized = parent.toAbsolutePath().normalize();
+    Path cursor = normalized.getRoot();
+    if (cursor == null || !isSafeDirectoryNode(cursor)) {
+      auditDenied("unsafe_parent_directory");
       return false;
     }
-    Path absParent = path.toAbsolutePath().getParent();
-    if (absParent == null) {
-      return false;
-    }
-    Path startPrefix = trustedAncestorPrefix(absParent);
-    Path current = startPrefix == null ? absParent.getRoot() : startPrefix;
-    if (current == null) {
-      return false;
-    }
-    Path remainder = startPrefix == null ? absParent : startPrefix.relativize(absParent);
-    if (remainder.getNameCount() == 0 || remainder.toString().isEmpty()) {
-      return isRegularDirectoryNoFollow(absParent);
-    }
-    for (Path segment : remainder) {
-      current = current.resolve(segment);
-      if (!isRegularDirectoryNoFollow(current)) {
+    for (Path part : normalized) {
+      cursor = cursor.resolve(part);
+      if (!isSafeDirectoryNode(cursor)) {
+        auditDenied("unsafe_parent_directory");
         return false;
       }
     }
     return true;
   }
 
-  private static Path trustedAncestorPrefix(Path absParent) {
-    Path cwd = Paths.get("").toAbsolutePath().normalize();
-    Path best = absParent.startsWith(cwd) ? cwd : null;
-    String tmpProp = System.getProperty("java.io.tmpdir");
-    if (tmpProp != null && !tmpProp.isBlank()) {
-      Path tmpRoot = Paths.get(tmpProp).toAbsolutePath().normalize();
-      if (absParent.startsWith(tmpRoot)
-          && (best == null || tmpRoot.getNameCount() > best.getNameCount())) {
-        best = tmpRoot;
-      }
-    }
-    return best;
-  }
-
-  private static boolean isRegularDirectoryNoFollow(Path dir) throws IOException {
-    BasicFileAttributes attrs = readNoFollowAttributes(dir);
-    if (attrs == null || attrs.isSymbolicLink() || !attrs.isDirectory()) {
-      log.warn("[admin] 拒绝访问非法父目录(不存在、非常规目录或符号链接): {}", dir);
-      return false;
-    }
-    return true;
+  private static boolean isSafeDirectoryNode(Path node) throws IOException {
+    BasicFileAttributes attrs = readNoFollowAttributes(node);
+    return attrs != null && !attrs.isSymbolicLink() && attrs.isDirectory();
   }
 
   private static boolean isSafeOutputTarget(Path outPath) throws IOException {
     BasicFileAttributes attrs = readNoFollowAttributes(outPath);
     if (attrs != null && (attrs.isSymbolicLink() || !attrs.isRegularFile())) {
-      log.warn("[admin] 拒绝覆盖非法输出路径(非常规文件或符号链接): {}", outPath);
+      auditDenied("unsafe_output_target");
       return false;
     }
     return true;
+  }
+
+  private static void auditDenied(String reason) {
+    log.warn("[admin-audit] source=local-file status=DENIED reason={}", reason);
   }
 
   private static void recordFailedCommand(Exception failure) {
@@ -301,50 +276,31 @@ public final class AdminDbConsole {
 
   public static void recordFailedCommand(Path outPath, Exception failure) {
     String errorCode = mapFailureToErrorCode(failure);
+    String exceptionType = failure == null ? "none" : failure.getClass().getSimpleName();
     try {
       writeOutputSafely(outPath, "ERROR " + errorCode + "\n");
     } catch (IOException ioException) {
-      log.warn("[admin] 写入错误结果失败: {}", ioException.toString());
+      log.warn(
+          "[admin-audit] source=local-file status=ERROR error_code=write_failed exception={}",
+          ioException.getClass().getSimpleName());
     }
-    log.warn("[admin] \u6267\u884c\u5931\u8d25 ({}): {}", errorCode, failure == null ? "null" : failure.toString());
+    log.warn(
+        "[admin-audit] source=local-file status=ERROR error_code={} exception={}",
+        errorCode,
+        exceptionType);
   }
 
   private static String mapFailureToErrorCode(Exception failure) {
     if (failure instanceof SQLTimeoutException) {
       return "query_timeout";
     }
-    if (failure instanceof SQLException sqlException) {
-      return isSqliteBusyTimeout(sqlException) ? "query_timeout" : "query_failed";
+    if (failure instanceof SQLException) {
+      return "query_failed";
     }
     if (failure instanceof IOException) {
       return "io_failed";
     }
     return "command_failed";
-  }
-
-  private static boolean isSqliteBusyTimeout(SQLException ex) {
-    for (Throwable current = ex; current != null; current = current.getCause()) {
-      if (current instanceof SQLTimeoutException) {
-        return true;
-      }
-      if (current instanceof SQLException sqlEx && isBusySqlException(sqlEx)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static boolean isBusySqlException(SQLException sqlEx) {
-    int code = sqlEx.getErrorCode();
-    if (code > 0 && (code & 0xFF) == SQLITE_BUSY_ERROR_CODE) {
-      return true;
-    }
-    String message = sqlEx.getMessage();
-    if (message == null) {
-      return false;
-    }
-    String lower = message.toLowerCase(Locale.ROOT);
-    return lower.contains("sqlite_busy") || lower.contains("database is locked");
   }
 
   private static void loop(Database database) {
@@ -490,15 +446,14 @@ public final class AdminDbConsole {
         log.info("[admin-audit] source={} operator={} status=OK table={} columns=[{}] rows={}",
             source, operator, query.table(), formatColumnSummary(query, validColumns), rowCount);
       }
-    } catch (SQLException ex) {
-      log.warn(
-          "[admin-audit] source={} operator={} status=ERROR table={} error={} code={}",
+    } catch (SQLException failure) {
+      log.info(
+          "[admin-audit] source={} operator={} status=ERROR table={} error={}",
           source,
           operator,
           query.table(),
-          ex.getClass().getSimpleName(),
-          mapFailureToErrorCode(ex));
-      throw ex;
+          failure.getClass().getSimpleName());
+      throw failure;
     }
     return out.toString();
   }

@@ -28,8 +28,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -91,6 +93,7 @@ public final class CharacterUnbindAndDeleteRegression {
       testDirectCharacterSwitch(ctx, game, charA, charB);
       testDeleteCleanupAndConcurrentEviction(ctx, game, charA);
       testCrossEventLoopDeleteRetiresWaves(ctx, game, charC);
+      testConcurrentD102AndUnbindActiveCharacter(ctx, game, charA);
       testDisconnectCleanupAndIdempotence(ctx, game, charB);
       testSameConnectionSwitchDuringLoadingClearsEntryInProgress();
     } finally {
@@ -334,6 +337,72 @@ public final class CharacterUnbindAndDeleteRegression {
     } finally {
       ctx.sessions().remove(session);
       ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void testConcurrentD102AndUnbindActiveCharacter(
+      GameContext ctx, GameHandler game, CharacterDao.Character charA) throws Exception {
+    for (int round = 0; round < 40; round++) {
+      EmbeddedChannel ch = new EmbeddedChannel();
+      Session session = newBoundSession(ctx, "s-d102-race-" + round, ch);
+      try {
+        session.selectCharacter(charA);
+        session.currentStage("Village_Concurrent_" + round);
+        session.combatSector("Sec1");
+        session.dungeonRunId("run-concurrent-" + round);
+        session.villageEntry(true);
+        session.playerSelected(true);
+        session.combatPlayerMp(25.0);
+        session.equipmentListRevisions().put(charA.id(), "rev-" + round);
+        session.equipmentListRevisions().put(charA.id() + 100L, "rev-other-" + round);
+        P12CombatReports.stateOf(session).dead = true;
+
+        var barrier = new CyclicBarrier(2);
+        var failure = new AtomicReference<Throwable>();
+        Packet d102 = new Packet(OpcodeCatalog.OP_GATEWAY_SELECTION_D102, new byte[0]);
+        Thread t1 =
+            new Thread(
+                () -> {
+                  try {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    org.jfzr.game.SessionSelectionSync.onPacket(
+                        ctx,
+                        session,
+                        d102,
+                        () -> SessionGatewayRouter.detachCharacterRuntime(game, session));
+                  } catch (Throwable ex) {
+                    failure.compareAndSet(null, ex);
+                  }
+                });
+        Thread t2 =
+            new Thread(
+                () -> {
+                  try {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    SessionGatewayRouter.unbindActiveCharacter(game, session);
+                  } catch (Throwable ex) {
+                    failure.compareAndSet(null, ex);
+                  }
+                });
+        t1.start();
+        t2.start();
+        t1.join(5000L);
+        t2.join(5000L);
+        check(!t1.isAlive() && !t2.isAlive(), "concurrent 0xD102/unbind threads finished round=" + round);
+        if (failure.get() != null) {
+          throw new AssertionError("concurrent 0xD102/unbind threw exception round=" + round, failure.get());
+        }
+        check(session.characterId() == -1, "concurrent 0xD102/unbind resets characterId");
+        check(!session.playerSelected(), "concurrent 0xD102/unbind resets playerSelected");
+        check(session.currentStage() == null, "concurrent 0xD102/unbind resets currentStage");
+        check(session.dungeonRunId() == null, "concurrent 0xD102/unbind resets dungeonRunId");
+        check(session.equipmentListRevisions().isEmpty(),
+            "concurrent 0xD102/unbind clears equipmentListRevisions without tearing");
+        P12CombatReports.clearState(session);
+      } finally {
+        ctx.sessions().remove(session);
+        ch.finishAndReleaseAll();
+      }
     }
   }
 

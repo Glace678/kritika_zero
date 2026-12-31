@@ -13,6 +13,7 @@ final class GmCharacterOperations {
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(GmCharacterOperations.class);
   private final GmOperationServices services;
+  private final GmCharacterEditQuota editQuota = new GmCharacterEditQuota();
 
   GmCharacterOperations(GmOperationServices services) { this.services = services; }
 
@@ -21,7 +22,23 @@ final class GmCharacterOperations {
 
   private record CharacterFields(long level, long exp, long gold, long cash, long vip) {}
 
-  private record EditOutcome(Map<String, Object> response, int deniedStatus, String errorCode) {}
+  private record EditOutcome(
+      Map<String, Object> response,
+      int deniedStatus,
+      String errorCode,
+      boolean recordQuota,
+      long goldDelta,
+      long cashDelta,
+      long quotaNowNs) {
+    static EditOutcome denied(int status, String errorCode) {
+      return new EditOutcome(null, status, errorCode, false, 0L, 0L, 0L);
+    }
+
+    static EditOutcome committed(
+        Map<String, Object> response, long goldDelta, long cashDelta, long quotaNowNs) {
+      return new EditOutcome(response, 0, null, true, goldDelta, cashDelta, quotaNowNs);
+    }
+  }
 
   List<Map<String, Object>> searchCatalog(String query) throws Exception {
     String currentText = query == null ? "" : query.strip();
@@ -57,7 +74,7 @@ final class GmCharacterOperations {
         });
   }
 
-  private record RateUpdateResult(double before, Map<String, Double> snapshot, long auditId) {}
+  private record RateUpdateResult(double before, long auditId) {}
 
   Map<String, Object> updateRate(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
@@ -96,7 +113,8 @@ final class GmCharacterOperations {
             connection -> {
               GmDataOperations.ensureSchema(connection);
               ServerTuning.validateSingleValue(key, value);
-              Map<String, Double> current = ServerTuning.snapshotInTx(connection);
+              Map<String, Double> current =
+                  GmDataOperations.loadConfigSnapshot(connection).snapshot();
               double before = current.getOrDefault(key, ServerTuning.DEFAULT.get(key));
               Map<String, Double> next = new LinkedHashMap<>(current);
               next.put(key, value);
@@ -119,9 +137,9 @@ final class GmCharacterOperations {
                       Map.of("key", key, "value", before),
                       Map.of("key", key, "value", value),
                       tok);
-              return new RateUpdateResult(before, Map.copyOf(next), auditId);
+              return new RateUpdateResult(before, auditId);
             },
-            updated -> services.tuning().replaceSnapshot(updated.snapshot()));
+            updated -> services.tuning().applyCommittedKey(key, value));
     return Map.of(
         "ok",
         true,
@@ -146,12 +164,15 @@ final class GmCharacterOperations {
         rows(
             connection,
             "SELECT g.id,g.account_id,g.name,g.level,g.exp,g.gold,"
+                + "a.id AS resolved_account_id,"
                 + "COALESCE(a.cash_point,0) AS cash_point "
                 + "FROM game_character g LEFT JOIN account a ON a.id=g.account_id "
                 + "WHERE g.id=? AND g.delete_at IS NULL",
             charId);
     check(!existing.isEmpty(), "character_not_found");
+    check(existing.getFirst().get("resolved_account_id") != null, "account_not_found");
     var before = new LinkedHashMap<>(existing.getFirst());
+    before.remove("resolved_account_id");
     boolean hasVipTable =
         scalar(
                 connection,
@@ -265,8 +286,7 @@ final class GmCharacterOperations {
             == 1,
         "character_update_failed");
     check(
-        update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId)
-            == 1,
+        update(connection, "UPDATE account SET cash_point=? WHERE id=?", values.cash(), accId) == 1,
         "account_not_found");
     if (hasVipTable && args.containsKey("vip_step") && !args.get("vip_step").isBlank()) {
       int updatedVip =
@@ -296,6 +316,13 @@ final class GmCharacterOperations {
     return after;
   }
 
+  private static long nonNegativeDelta(long a, long b) {
+    long high = Math.max(a, b);
+    long low = Math.min(a, b);
+    long diff = high - low;
+    return diff < 0L ? Long.MAX_VALUE : diff;
+  }
+
   private EditOutcome denyEditCharacter(
       Connection connection,
       AdminAuth.Login user,
@@ -306,60 +333,7 @@ final class GmCharacterOperations {
       throws Exception {
     services.audit().append(
         connection, user, "edit_character_denied", "char:" + charId, Map.of(), after, null);
-    return new EditOutcome(null, status, errorCode);
-  }
-
-  private static String checkEditQuota(
-      Connection connection,
-      AdminAuth.Login user,
-      long addGoldDelta,
-      long addCashDelta,
-      long nowSec)
-      throws SQLException {
-    long windowStartSec = nowSec - GmCharacterEditQuota.WINDOW_SECONDS;
-    String actorKey = GmCharacterEditQuota.actorKey(user);
-    var usageRows =
-        rows(
-            connection,
-            "SELECT COUNT(*) AS used_requests,"
-                + " COALESCE(SUM(gold_delta), 0) AS used_gold_delta,"
-                + " COALESCE(SUM(cash_delta), 0) AS used_cash_delta"
-                + " FROM p9_gm_character_edit_quota"
-                + " WHERE actor = ? AND at_sec >= ?",
-            actorKey,
-            windowStartSec);
-    if (usageRows.isEmpty()) {
-      return GmCharacterEditQuota.checkRejection(user, 0L, 0L, 0L, addGoldDelta, addCashDelta);
-    }
-    var row = usageRows.getFirst();
-    long usedRequests = ((Number) row.get("used_requests")).longValue();
-    long usedGoldDelta = ((Number) row.get("used_gold_delta")).longValue();
-    long usedCashDelta = ((Number) row.get("used_cash_delta")).longValue();
-    return GmCharacterEditQuota.checkRejection(
-        user, usedRequests, usedGoldDelta, usedCashDelta, addGoldDelta, addCashDelta);
-  }
-
-  private static void recordEditQuota(
-      Connection connection,
-      AdminAuth.Login user,
-      long goldDelta,
-      long cashDelta,
-      long nowSec)
-      throws SQLException {
-    long windowStartSec = nowSec - GmCharacterEditQuota.WINDOW_SECONDS;
-    String actorKey = GmCharacterEditQuota.actorKey(user);
-    update(
-        connection,
-        "DELETE FROM p9_gm_character_edit_quota WHERE at_sec < ?",
-        windowStartSec);
-    update(
-        connection,
-        "INSERT INTO p9_gm_character_edit_quota(actor, at_sec, gold_delta, cash_delta)"
-            + " VALUES(?,?,?,?)",
-        actorKey,
-        nowSec,
-        goldDelta,
-        cashDelta);
+    return EditOutcome.denied(status, errorCode);
   }
 
   private EditOutcome commitEditCharacter(
@@ -386,10 +360,11 @@ final class GmCharacterOperations {
     if (args.get("level") != null && !args.get("level").isBlank()) {
       validateRequestedLevel(connection, values.level());
     }
-    long goldDelta = Math.abs(values.gold() - ((Number) before.get("gold")).longValue());
-    long cashDelta = Math.abs(values.cash() - ((Number) before.get("cash_point")).longValue());
-    long nowSec = now();
-    String quotaReason = checkEditQuota(connection, user, goldDelta, cashDelta, nowSec);
+    long goldDelta = nonNegativeDelta(values.gold(), ((Number) before.get("gold")).longValue());
+    long cashDelta =
+        nonNegativeDelta(values.cash(), ((Number) before.get("cash_point")).longValue());
+    long nowNs = System.nanoTime();
+    String quotaReason = editQuota.checkRejection(user, goldDelta, cashDelta, nowNs);
     if (quotaReason != null) {
       return denyEditCharacter(
           connection,
@@ -411,8 +386,8 @@ final class GmCharacterOperations {
     long auditId =
         services.audit().append(
             connection, user, "edit_character", "char:" + charId, before, after, tok);
-    recordEditQuota(connection, user, goldDelta, cashDelta, nowSec);
-    return new EditOutcome(characterResponse(after, auditId, tok), 0, null);
+    return EditOutcome.committed(
+        characterResponse(after, auditId, tok), goldDelta, cashDelta, nowNs);
   }
 
   Map<String, Object> editCharacter(AdminAuth.Login user, Map<String, String> args)
@@ -421,7 +396,14 @@ final class GmCharacterOperations {
     String tok = "rb_char_" + AdminAuth.random(12);
     EditOutcome outcome =
         services.sql().write(
-            true, connection -> commitEditCharacter(connection, user, args, charId, tok));
+            true,
+            connection -> commitEditCharacter(connection, user, args, charId, tok),
+            committed -> {
+              if (committed.recordQuota()) {
+                editQuota.record(
+                    user, committed.goldDelta(), committed.cashDelta(), committed.quotaNowNs());
+              }
+            });
     if (outcome.deniedStatus() == 403) {
       throw new AdminAuth.Denied(403);
     }

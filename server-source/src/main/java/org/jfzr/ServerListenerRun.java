@@ -16,11 +16,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import org.jfzr.admin.AdminControlPlane;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.feature.Phase9Auction;
 import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.game.GameContext;
@@ -46,6 +48,7 @@ public final class ServerListenerRun implements AutoCloseable {
   private final CountDownLatch shutdownSignal = new CountDownLatch(1);
   private final AtomicBoolean closing = new AtomicBoolean();
   private final AtomicBoolean shutdownHookRegistered = new AtomicBoolean();
+  private final Object controlLifecycleLock = new Object();
   private volatile Consumer<String> closeStepListener;
   private volatile EventLoopGroup boss, worker;
   private volatile SqliteWriteBatchEngine lane;
@@ -57,6 +60,7 @@ public final class ServerListenerRun implements AutoCloseable {
   private volatile org.jfzr.admin.AdminControlPlane console;
   private volatile LocalControl control;
   private volatile AutoCloseable guardian;
+  private final SaveGuardianService sharedGuardian;
   private volatile Thread shutdownHook;
 
   @FunctionalInterface
@@ -65,9 +69,18 @@ public final class ServerListenerRun implements AutoCloseable {
   }
 
   ServerListenerRun(ServerConfig config, GameContext context, AutoCloseable guardian) {
+    this(config, context, guardian, null);
+  }
+
+  ServerListenerRun(
+      ServerConfig config,
+      GameContext context,
+      AutoCloseable guardian,
+      SaveGuardianService sharedGuardian) {
     this.config = config;
     this.context = context;
     this.guardian = guardian;
+    this.sharedGuardian = sharedGuardian;
   }
 
   public static boolean isAuctionExpirySchedulerEnabled() {
@@ -96,7 +109,13 @@ public final class ServerListenerRun implements AutoCloseable {
   static void run(ServerConfig config, GameContext context, boolean endgame,
       boolean buff, boolean ai, boolean auctionExpiry, long auctionExpiryIntervalSec,
       AutoCloseable guardian) throws Exception {
-    try (var runtime = new ServerListenerRun(config, context, guardian)) {
+    run(config, context, endgame, buff, ai, auctionExpiry, auctionExpiryIntervalSec, guardian, null);
+  }
+
+  static void run(ServerConfig config, GameContext context, boolean endgame,
+      boolean buff, boolean ai, boolean auctionExpiry, long auctionExpiryIntervalSec,
+      AutoCloseable guardian, SaveGuardianService sharedGuardian) throws Exception {
+    try (var runtime = new ServerListenerRun(config, context, guardian, sharedGuardian)) {
       runtime.start(endgame, buff, ai, auctionExpiry, auctionExpiryIntervalSec);
       runtime.awaitShutdown();
     }
@@ -108,7 +127,8 @@ public final class ServerListenerRun implements AutoCloseable {
 
   void start(boolean endgame, boolean buff, boolean ai,
       boolean auctionExpiry, long auctionExpiryIntervalSec) throws Exception {
-    registerShutdownHookIfNeeded();
+    registerShutdownHookOnce();
+    AdminControlPlane.ensureHttpTimeoutsConfigured();
     context.preloadStages();
     if (closing.get()) {
       return;
@@ -133,6 +153,7 @@ public final class ServerListenerRun implements AutoCloseable {
     if (closing.get()) {
       return;
     }
+    org.jfzr.runtime.p18.RuntimeTelemetry.startIfRequested();
     startSchedulers(buff, ai, auctionExpiry, auctionExpiryIntervalSec);
     if (Boolean.getBoolean("jfzr.launcher.enabled")) {
       launcher = new LauncherApi(context);
@@ -192,23 +213,51 @@ public final class ServerListenerRun implements AutoCloseable {
     }
   }
 
-  private void registerShutdownHookIfNeeded() {
-    if (!shutdownHookRegistered.compareAndSet(false, true)) {
-      return;
-    }
-    Thread hook = new Thread(this::close, "server-shutdown");
-    shutdownHook = hook;
-    try {
-      Runtime.getRuntime().addShutdownHook(hook);
-    } catch (IllegalStateException shuttingDown) {
-      shutdownHook = null;
-      shutdownHookRegistered.set(false);
-      log.debug("JVM 正在退出，跳过注册 server-shutdown 钩子");
+  private void registerShutdownHookOnce() {
+    synchronized (controlLifecycleLock) {
+      if (shutdownHook != null || closing.get()) {
+        return;
+      }
+      Thread hook = new Thread(this::close, "server-shutdown");
+      try {
+        Runtime.getRuntime().addShutdownHook(hook);
+        shutdownHook = hook;
+      } catch (IllegalStateException shuttingDown) {
+        log.debug("JVM 正在退出，跳过注册 server-shutdown 钩子");
+      }
     }
   }
 
+  private boolean publishConsole(org.jfzr.admin.AdminControlPlane created) {
+    boolean accepted;
+    synchronized (controlLifecycleLock) {
+      accepted = !closing.get();
+      if (accepted) {
+        console = created;
+      }
+    }
+    if (!accepted) {
+      closeStep("admin-console-late", () -> closeIfPresent(created));
+    }
+    return accepted;
+  }
+
+  private boolean publishControl(LocalControl created) {
+    boolean accepted;
+    synchronized (controlLifecycleLock) {
+      accepted = !closing.get();
+      if (accepted) {
+        control = created;
+      }
+    }
+    if (!accepted) {
+      closeStep("local-control-late", () -> closeIfPresent(created));
+    }
+    return accepted;
+  }
+
   void awaitShutdown() throws Exception {
-    registerShutdownHookIfNeeded();
+    registerShutdownHookOnce();
     log.info("服务端就绪。客户端 systemconfig 请指向 gateway={}:{}",
         config.advertiseHost(), config.gatewayPort());
     log.info("当前 opcode 待实现清单: {}", context.unhandledOpcodes());
@@ -216,14 +265,17 @@ public final class ServerListenerRun implements AutoCloseable {
     if (closing.get()) {
       return;
     }
-    console = org.jfzr.admin.AdminControlPlane.configured(
-        context.database(), context.sessions(), lane);
-    if (closing.get()) {
+    var createdConsole = org.jfzr.admin.AdminControlPlane.configured(
+        context.database(), context.sessions(), lane, sharedGuardian);
+    if (!publishConsole(createdConsole)) {
       return;
     }
     String controlFile = System.getProperty("jfzr.control.file", "");
     if (!controlFile.isBlank()) {
-      control = new LocalControl(controlFile, shutdownSignal::countDown);
+      LocalControl createdControl = new LocalControl(controlFile, shutdownSignal::countDown);
+      if (!publishControl(createdControl)) {
+        return;
+      }
     }
     shutdownSignal.await();
   }
@@ -242,14 +294,22 @@ public final class ServerListenerRun implements AutoCloseable {
 
   @Override
   public void close() {
-    if (!closing.compareAndSet(false, true)) {
-      return;
+    LocalControl activeControl;
+    org.jfzr.admin.AdminControlPlane activeConsole;
+    synchronized (controlLifecycleLock) {
+      if (!closing.compareAndSet(false, true)) {
+        return;
+      }
+      activeControl = control;
+      control = null;
+      activeConsole = console;
+      console = null;
     }
     log.info("收到退出信号，正在关闭 ...");
     try {
       // 阶段 1（先停入流）：关闭本地控制、管理面、启动器 HTTP 与 TCP 监听及 Netty 事件循环。
-      closeStep("local-control", () -> closeIfPresent(control));
-      closeStep("admin-console", () -> closeIfPresent(console));
+      closeStep("local-control", () -> closeIfPresent(activeControl));
+      closeStep("admin-console", () -> closeIfPresent(activeConsole));
       closeStep("launcher-api", () -> closeIfPresent(launcher));
       closeListenersAndGroups();
       // 阶段 2（排空业务与停止调度器）：入流已停，安全卸载静态回调与后台调度器。

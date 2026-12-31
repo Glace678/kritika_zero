@@ -161,6 +161,7 @@ public final class Phase18GuideProof {
     session.villageEntry(true);
     session.equipmentSnapshot(game.equipment().snapshot(id));
     game.sessions().add(session);
+    game.sessions().claimAccountOwnership(session);
     return session;
   }
 

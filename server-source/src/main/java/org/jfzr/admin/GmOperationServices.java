@@ -10,6 +10,7 @@ import java.sql.*;
 import java.util.*;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
@@ -18,7 +19,7 @@ import java.util.function.Supplier;
 record GmOperationServices(Database db, SessionManager sessions, SqliteWriteBatchEngine sql,
     ServerTuning tuning, java.util.concurrent.atomic.AtomicLong mailSeq,
     Supplier<BiConsumer<Session, Packet>> localNotice, Supplier<BiConsumer<Session, Packet>> globalNotice,
-    String auditSelect, AuditWriter audit, DeniedAuditWriter deniedAudit) {
+    String auditSelect, AuditWriter audit, DeniedAuditWriter deniedAudit, SaveGuardianService sharedGuardian) {
   @FunctionalInterface
   interface AuditWriter {
     long append(Connection connection, AdminAuth.Login operator, String action, String target,

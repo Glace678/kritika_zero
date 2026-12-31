@@ -113,6 +113,7 @@ public final class PhaseDEconomyRegression {
       testEscrowGuardCoverage(db);
       testMailReturnEscrowRolloverConservation();
       testOrdinaryMailMultiAssetDiaAndItemLedger();
+      testCharacterDeleteEscrowGuardMailPurgeAndAuctionSkip();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -2348,6 +2349,7 @@ public final class PhaseDEconomyRegression {
       exec(db, "DELETE FROM economy_escrow_pity WHERE item_uid=" + (seqBase + 2L));
       exec(db, "DELETE FROM auction_listings WHERE listing_id=9002");
       exec(db, "DELETE FROM mail_attachments WHERE mail_id=9001");
+      exec(db, "UPDATE track2_mail SET deleted=1 WHERE id=9001");
       exec(db, "DELETE FROM track2_mail WHERE id=9001");
 
       // 2. Trade cancel full-bag mail fallback with UID collision, then mail claim.
@@ -3389,6 +3391,34 @@ public final class PhaseDEconomyRegression {
           "EscrowGuard clears after trade_escrow_currency marked RETURNED");
     }
 
+    // 3e. Bilateral trade escrow table p12_trade_escrow (OPEN/LOCKED active vs terminal states)
+    exec(db, "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,dia_a,dia_b,"
+        + "items_a,items_b,state,updated_at) VALUES('p12-tr-guard-1',27,28,100,0,0,0,'','','OPEN',1000)");
+    try (Connection conn = db.open()) {
+      check(EscrowGuard.hasActiveNonMailEscrow(conn, 27L)
+          && EscrowGuard.listActiveNonMailEscrowSources(conn, 27L).contains("p12_trade_escrow")
+          && EscrowGuard.listActiveEscrowSources(conn, 27L).contains("p12_trade_escrow"),
+          "EscrowGuard detects OPEN p12_trade_escrow for initiator");
+      check(EscrowGuard.hasActiveNonMailEscrow(conn, 28L)
+          && EscrowGuard.listActiveNonMailEscrowSources(conn, 28L).contains("p12_trade_escrow"),
+          "EscrowGuard detects OPEN p12_trade_escrow for partner");
+    }
+    exec(db, "UPDATE p12_trade_escrow SET state='LOCKED' WHERE trade_id='p12-tr-guard-1'");
+    try (Connection conn = db.open()) {
+      check(EscrowGuard.hasActiveNonMailEscrow(conn, 27L)
+          && EscrowGuard.listActiveNonMailEscrowSources(conn, 27L).contains("p12_trade_escrow"),
+          "EscrowGuard detects LOCKED p12_trade_escrow");
+    }
+    for (String terminal : List.of("COMMITTED", "ROLLED_BACK", "CONSERVATION_ERROR")) {
+      exec(db, "UPDATE p12_trade_escrow SET state='" + terminal + "' WHERE trade_id='p12-tr-guard-1'");
+      try (Connection conn = db.open()) {
+        check(!EscrowGuard.hasActiveNonMailEscrow(conn, 27L)
+            && !EscrowGuard.hasActiveEscrow(conn, 27L)
+            && !EscrowGuard.hasActiveEscrow(conn, 28L),
+            "EscrowGuard clears p12_trade_escrow in terminal state " + terminal);
+      }
+    }
+
     // 4. Unclaimed asset mail
     var mailSvc = new MailService(db);
     mailSvc.sendMail(28L, "Guard27", "GuardMail", "gold", 100L, 0L, 0L, List.of());
@@ -3396,6 +3426,9 @@ public final class PhaseDEconomyRegression {
       check(EscrowGuard.hasActiveEscrow(conn, 27L)
           && EscrowGuard.listActiveEscrowSources(conn, 27L).contains("track2_mail"),
           "EscrowGuard detects unclaimed asset mail");
+      check(!EscrowGuard.hasActiveNonMailEscrow(conn, 27L)
+          && EscrowGuard.listActiveNonMailEscrowSources(conn, 27L).isEmpty(),
+          "hasActiveNonMailEscrow ignores unclaimed asset mail");
     }
     TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 27L));
     try (Connection conn = db.open()) {
@@ -3788,6 +3821,211 @@ public final class PhaseDEconomyRegression {
       } finally {
         System.clearProperty("jfzr.ledger.legacyFallback");
       }
+    }
+  }
+
+  private static void testCharacterDeleteEscrowGuardMailPurgeAndAuctionSkip() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-char-delete-escrow-guard-");
+    try (Database db = new Database(dir.resolve("char-delete-escrow.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      try (Connection conn = db.open()) {
+        EnchantService.ensureSchema(conn);
+        MailService.ensureSchema(conn);
+      }
+      Phase9Auction.installSchema(db);
+      TradeTransactionService.installSchema(db);
+      new org.jfzr.data.dao.P12WaveStateDao(db);
+      var charDao = new org.jfzr.data.dao.CharacterDao(db);
+      var mailSvc = new MailService(db);
+      var tradeSvc = new TradeTransactionService(db);
+      var waveDao = new org.jfzr.data.dao.P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        waveDao.ensureSchema(conn);
+        st.execute("CREATE TABLE IF NOT EXISTS account("
+            + "id INTEGER PRIMARY KEY, login TEXT NOT NULL UNIQUE, password TEXT NOT NULL DEFAULT '')");
+        st.execute("ALTER TABLE game_character ADD COLUMN account_id INTEGER NOT NULL DEFAULT 0");
+        st.execute("ALTER TABLE game_character ADD COLUMN slot_index INTEGER NOT NULL DEFAULT 0");
+        st.execute("ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        st.execute("ALTER TABLE inventory_tab_map ADD COLUMN scope TEXT NOT NULL DEFAULT 'ACCOUNT'");
+        st.execute("CREATE TABLE IF NOT EXISTS p9_trades("
+            + "oid INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL,"
+            + " item TEXT NOT NULL, qty INTEGER NOT NULL, price INTEGER NOT NULL, expires INTEGER NOT NULL)");
+      }
+
+      // Seed accounts and characters for scenarios A, B, C, D
+      exec(db, "INSERT OR IGNORE INTO account(id,login,password) VALUES "
+          + "(201,'acc_alice',''),(202,'acc_bob',''),(203,'acc_seller',''),"
+          + "(204,'acc_bidder',''),(205,'acc_buyer',''),(206,'acc_guard','')");
+      exec(db, "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,gold,dia,level) VALUES "
+          + "(201,201,0,'DelAlice',10000,500,60),"
+          + "(202,202,0,'DelBob',5000,100,60),"
+          + "(203,202,1,'DelBobAlt',5000,100,60),"
+          + "(204,203,0,'DelSeller',10000,500,60),"
+          + "(205,204,0,'DelBidder',20000,500,60),"
+          + "(206,205,0,'DelBuyer',50000,500,60),"
+          + "(207,206,0,'DelGuard',10000,500,60)");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
+          + "(201,20101,0,201001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,7,'CRIT+5'),"
+          + "(204,20401,0,204001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,5,NULL),"
+          + "(204,20402,0,204002,0,'Material_Ore_01',13,'LOW',100.0,6,0,3,0,NULL),"
+          + "(207,20701,0,207001,0,'Equip_Blade_01',10,'RARE',95.0,1,0,0,3,NULL),"
+          + "(207,20702,0,207002,0,'Material_Ore_01',13,'LOW',100.0,4,0,3,0,NULL)");
+      long aliceEquipInvId = scalar(db,
+          "SELECT id FROM character_inventory WHERE character_id=201 AND item_serial=201001");
+      exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+          + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) "
+          + "VALUES(201," + aliceEquipInvId + ",0,'ENCH_DEL_B','SCROLL_DEL_B','RARE','ATK','PLUS',88.0,0.15,88,1700000999)");
+      mailSvc.creditQuartz(201L, 300L);
+
+      // Scenario A: markDeleted rejects every active escrow source and leaves delete_at NULL
+      var guardListing = Phase9Auction.listItem(db, 207L, 0, 0, 1, 2000L, 100L, 1, 100_000L);
+      check(!charDao.markDeleted("acc_guard", "DelGuard")
+          && scalar(db, "SELECT count(*) FROM game_character WHERE id=207 AND delete_at IS NULL") == 1L,
+          "Scenario A: markDeleted blocks active auction_listings");
+      Phase9Auction.placeBid(db, 205L, guardListing.listingId(), 500L, 100_010L);
+      check(!charDao.markDeleted("acc_bidder", "DelBidder")
+          && scalar(db, "SELECT count(*) FROM game_character WHERE id=205 AND delete_at IS NULL") == 1L,
+          "Scenario A: markDeleted blocks active auction_bids");
+      Phase9Auction.buyout(db, 206L, guardListing.listingId(), 100_020L);
+      TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 205L));
+      TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 207L));
+
+      long matRowId = scalar(db,
+          "SELECT id FROM character_inventory WHERE character_id=207 AND item_id='Material_Ore_01'");
+      TradeModels.runImmediate(db, conn ->
+          org.jfzr.economy.zenith.AuctionEscrow.register(conn, 207L, matRowId, 2, 100L, 999_999_999L));
+      long matOid = scalar(db, "SELECT oid FROM p9_trades WHERE owner=207 LIMIT 1");
+      check(!charDao.markDeleted("acc_guard", "DelGuard")
+          && scalar(db, "SELECT count(*) FROM game_character WHERE id=207 AND delete_at IS NULL") == 1L,
+          "Scenario A: markDeleted blocks p9_trades/economy_auction_escrow");
+      TradeModels.runImmediate(db, conn ->
+          org.jfzr.economy.zenith.AuctionEscrow.settle(conn, 207L, matOid, 2, 100_030L, true));
+
+      long cashOrderId = waveDao.insertCashExchangeOrder(207, 500L, 10.0f, "LISTED");
+      exec(db, "INSERT INTO economy_cash_escrow(order_id,seller,gold,dia) VALUES(" + cashOrderId + ",207,500,50)");
+      check(!charDao.markDeleted("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted blocks p12_cash_exchange_order/economy_cash_escrow");
+      exec(db, "DELETE FROM economy_cash_escrow WHERE order_id=" + cashOrderId);
+      exec(db, "UPDATE p12_cash_exchange_order SET status='CANCELLED' WHERE order_id=" + cashOrderId);
+
+      var trSession = tradeSvc.beginOpenTrade(207L, 206L, "DelBuyer");
+      check(!charDao.markDeleted("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted blocks active trade_sessions");
+      tradeSvc.cancelTrade(207L, trSession.tradeId());
+
+      exec(db, "INSERT INTO p12_trade_escrow(trade_id,initiator_id,partner_id,gold_a,gold_b,dia_a,dia_b,"
+          + "items_a,items_b,state,updated_at) VALUES('p12-del-guard',207,206,100,0,0,0,'','','OPEN',1000)");
+      check(!charDao.markDeleted("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted blocks OPEN p12_trade_escrow");
+      exec(db, "UPDATE p12_trade_escrow SET state='LOCKED' WHERE trade_id='p12-del-guard'");
+      check(!charDao.markDeleted("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted blocks LOCKED p12_trade_escrow");
+      exec(db, "UPDATE p12_trade_escrow SET state='ROLLED_BACK' WHERE trade_id='p12-del-guard'");
+
+      mailSvc.sendMail(206L, "DelGuard", "BlockMail", "1g", 1L, 0L, 0L, List.of());
+      check(!charDao.markDeleted("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted blocks unclaimed track2_mail");
+      TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 207L));
+      check(charDao.markDeleted("acc_guard", "DelGuard")
+          && charDao.isDeletePending("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted succeeds once all escrows cleared");
+
+      // Scenario B: 1g + multi-asset enchanted mail to expired Bob -> purgeExpiredByLogin returns 1,
+      // BobAlt stays intact, Alice recovers 100% of gold/dia/quartz/enchanted item with zero orphan delta
+      long orphanBeforeB = orphanEscrowGold(db);
+      var sent1g = mailSvc.sendMail(201L, "DelBob", "OneGold", "1g", 1L, 0L, 0L, List.of());
+      var sentMulti = mailSvc.sendMail(
+          201L, "DelBob", "MultiAsset", "all", 250L, 40L, 75L,
+          List.of(new MailService.AttachmentSpec(0, 0, 1)));
+      String past = java.time.LocalDateTime.now().minusHours(2).toString();
+      exec(db, "UPDATE game_character SET delete_at='" + past + "' WHERE id=202");
+      int purgedB = charDao.purgeExpiredByLogin("acc_bob");
+      check(purgedB == 1, "Scenario B: purgeExpiredByLogin deleted expired Bob despite unclaimed mail");
+      check(scalar(db, "SELECT count(*) FROM game_character WHERE id=202") == 0L,
+          "Scenario B: Bob physically deleted");
+      check(scalar(db, "SELECT count(*) FROM game_character WHERE id=203") == 1L,
+          "Scenario B: surviving BobAlt retained");
+      var aliceInbox = mailSvc.listDetailed(201L);
+      check(aliceInbox.size() == 2
+          && aliceInbox.stream().allMatch(m -> "MAIL_RETURN".equals(m.mailKind())),
+          "Scenario B: Alice received 2 MAIL_RETURN messages");
+      check(ledgerAccountNet(db, "escrow:mail:202:" + sent1g.mailId()) == 0L
+          && ledgerAccountNet(db, "escrow:mail:202:" + sentMulti.mailId()) == 0L,
+          "Scenario B: Bob mail escrow ledger nets zeroed");
+      check(orphanEscrowGold(db) - orphanBeforeB == 0L,
+          "Scenario B: orphan escrow delta is 0");
+      for (var ret : aliceInbox) {
+        mailSvc.claimDetailed(201L, ret.message().id());
+      }
+      check(gold(db, 201L) == 10000L
+          && scalar(db, "SELECT dia FROM game_character WHERE id=201") == 500L
+          && mailSvc.getQuartz(201L) == 300L,
+          "Scenario B: Alice recovered 100% gold/dia/quartz");
+      check(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE character_id=201 AND stat_key='ATK' AND stat_value=88") == 1L,
+          "Scenario B: Alice recovered enchanted item attachment");
+
+      // Scenario C: Expired seller (204) with 168h (7d) equip listing + bidder (205) + material listing
+      // purgeExpiredByLogin skips both, buyer completes buyout & settle cleanly, then purge deletes both
+      var equipListing = Phase9Auction.listItem(db, 204L, 0, 0, 1, 3000L, 500L, 7, 200_000L);
+      Phase9Auction.placeBid(db, 205L, equipListing.listingId(), 800L, 200_010L);
+      long sellerMatRow = scalar(db,
+          "SELECT id FROM character_inventory WHERE character_id=204 AND item_id='Material_Ore_01'");
+      TradeModels.runImmediate(db, conn ->
+          org.jfzr.economy.zenith.AuctionEscrow.register(conn, 204L, sellerMatRow, 3, 200L, 999_999_999L));
+      long sellerMatOid = scalar(db, "SELECT oid FROM p9_trades WHERE owner=204 LIMIT 1");
+      exec(db, "UPDATE game_character SET delete_at='" + past + "' WHERE id IN (204,205)");
+
+      check(charDao.purgeExpiredByLogin("acc_seller") == 0,
+          "Scenario C: purgeExpiredByLogin skips expired seller with active auctions");
+      check(charDao.purgeExpiredByLogin("acc_bidder") == 0,
+          "Scenario C: purgeExpiredByLogin skips expired active bidder");
+      check(scalar(db, "SELECT count(*) FROM game_character WHERE id IN (204,205)") == 2L,
+          "Scenario C: seller and bidder retained while auctions active");
+
+      var buyoutRes = Phase9Auction.buyout(db, 206L, equipListing.listingId(), 200_020L);
+      check("SOLD".equals(buyoutRes.status()), "Scenario C: buyer buyout succeeds without Unknown character");
+      TradeModels.runImmediate(db, conn ->
+          org.jfzr.economy.zenith.AuctionEscrow.settle(conn, 206L, sellerMatOid, 3, 200_030L, false));
+      check(scalar(db, "SELECT count(*) FROM p9_trades WHERE oid=" + sellerMatOid) == 0L,
+          "Scenario C: buyer material settle succeeds without Invalid or expired player listing");
+
+      check(charDao.purgeExpiredByLogin("acc_seller") == 1
+          && scalar(db, "SELECT count(*) FROM game_character WHERE id=204") == 0L,
+          "Scenario C: seller purged after all auctions settled");
+      check(charDao.purgeExpiredByLogin("acc_bidder") == 1
+          && scalar(db, "SELECT count(*) FROM game_character WHERE id=205") == 0L,
+          "Scenario C: bidder purged after outbid and mail liquidation");
+
+      // Scenario D: Legacy trigger migration adds OLD.quantity > 0 protection
+      exec(db, "DROP TRIGGER IF EXISTS tr_track2_mail_protect_unclaimed");
+      exec(db, "CREATE TRIGGER tr_track2_mail_protect_unclaimed "
+          + "BEFORE DELETE ON track2_mail "
+          + "WHEN OLD.claimed = 0 AND OLD.deleted = 0 AND ("
+          + "OLD.gold > 0 "
+          + "OR EXISTS (SELECT 1 FROM mail_currency_meta m WHERE m.mail_id = OLD.id "
+          + "AND (m.dia > 0 OR m.quartz > 0)) "
+          + "OR EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id = OLD.id "
+          + "AND a.state = 'HELD')) "
+          + "BEGIN SELECT RAISE(ABORT, 'UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED'); END");
+      try (Connection conn = db.open()) {
+        MailService.ensureSchema(conn);
+      }
+      exec(db, "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity,claimed,deleted) "
+          + "VALUES(99001,201,-99001,'LegacyItem','5 potions',1,0,'Potion_01',5,0,0)");
+      boolean triggerBlocked = false;
+      try {
+        exec(db, "DELETE FROM track2_mail WHERE id=99001");
+      } catch (java.sql.SQLException expected) {
+        triggerBlocked = expected.getMessage() != null
+            && expected.getMessage().contains("UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED");
+      }
+      check(triggerBlocked,
+          "Scenario D: migrated tr_track2_mail_protect_unclaimed blocks OLD.quantity > 0 delete");
+      TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 201L));
+      exec(db, "DELETE FROM track2_mail WHERE id=99001");
+      check(scalar(db, "SELECT count(*) FROM track2_mail WHERE id=99001") == 0L,
+          "Scenario D: delete succeeds after returnUnclaimedPlayerMailForCharacter liquidation");
     }
   }
 }

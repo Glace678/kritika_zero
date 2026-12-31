@@ -14,6 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -22,7 +23,9 @@ import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -54,6 +57,7 @@ public final class PreCharacterGateRegression {
           verifyDefenseInDepth(ctx, handler, db, account.id());
           verifyPreCharacterWhitelist(ctx, handler, account.id(), actor);
           verifyPostCharacterAllowed(ctx, handler, db, account.id(), actor);
+          verifySelectSlotStageAndSecondPasswordGate(ctx, handler, db);
         } finally {
           P12WaveRouter.shutdownBatchEngine(db);
         }
@@ -205,6 +209,118 @@ public final class PreCharacterGateRegression {
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static void verifySelectSlotStageAndSecondPasswordGate(
+      GameContext ctx, GameHandler handler, Database db) throws Exception {
+    check(
+        OpcodeCatalog.isPreCharacterAllowed(OP_SWAP_SELECT_SLOT),
+        "0x3E07 必须在选角前白名单中");
+    check(
+        OpcodeCatalog.isPreCharacterAllowed(OP_SORT_SELECT_SLOT),
+        "0xE411 必须在选角前白名单中");
+
+    var slotAcc = new AccountDao(db).findOrCreate("gate_slot_acc", "");
+    CharacterDao charDao = new CharacterDao(db);
+    CharacterDao.Character charA = charDao.create(slotAcc.id(), 0, "SlotHeroA", 11);
+    CharacterDao.Character charB = charDao.create(slotAcc.id(), 2, "SlotHeroB", 11);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("pre-slot-gate", channel, Stage.GAME);
+      session.account("gate_slot_acc");
+      session.accountId(slotAcc.id());
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
+
+      // 选角前阶段：0x3E07 交换槽位 0 <-> 2 正常放行
+      byte[] swap02 = wrapNative(OP_SWAP_SELECT_SLOT, new PacketWriter().u32(0).u32(2).toByteArray());
+      handler.onPacket(session, new Packet(OP_SWAP_SELECT_SLOT, swap02));
+      check(!drainOutbound(channel).isEmpty(), "选角前 0x3E07 必须返回回包");
+      check(charDao.findById(charA.id()).slot() == 2, "选角前 0x3E07 应将角色 A 移至槽位 2");
+      check(charDao.findById(charB.id()).slot() == 0, "选角前 0x3E07 应将角色 B 移至槽位 0");
+
+      // 选角前阶段：0xE411 按角色 ID 升序重排正常放行
+      byte[] sortById = wrapNative(OP_SORT_SELECT_SLOT, new PacketWriter().u32(4).toByteArray());
+      handler.onPacket(session, new Packet(OP_SORT_SELECT_SLOT, sortById));
+      check(!drainOutbound(channel).isEmpty(), "选角前 0xE411 必须返回回包");
+      check(charDao.findById(charA.id()).slot() == 0, "选角前 0xE411 应将角色 A 重排至槽位 0");
+      check(charDao.findById(charB.id()).slot() == 1, "选角前 0xE411 应将角色 B 重排至槽位 1");
+
+      // 开启二次密码但未认证时：0x3E07 应被拒绝且槽位不变
+      setSecondPasswordConfigured(db, slotAcc.id(), true);
+      byte[] swap01 = wrapNative(OP_SWAP_SELECT_SLOT, new PacketWriter().u32(0).u32(1).toByteArray());
+      handler.onPacket(session, new Packet(OP_SWAP_SELECT_SLOT, swap01));
+      drainOutbound(channel);
+      check(charDao.findById(charA.id()).slot() == 0, "未通过二次密码认证时 0x3E07 不得修改槽位");
+      check(charDao.findById(charB.id()).slot() == 1, "未通过二次密码认证时角色 B 槽位应保持不变");
+
+      // 通过二次密码认证后：0x3E07 放行
+      session.secondPasswordAuthenticated(true);
+      handler.onPacket(session, new Packet(OP_SWAP_SELECT_SLOT, swap01));
+      drainOutbound(channel);
+      check(charDao.findById(charA.id()).slot() == 1, "二次密码认证后 0x3E07 应将角色 A 移至槽位 1");
+      check(charDao.findById(charB.id()).slot() == 0, "二次密码认证后 0x3E07 应将角色 B 移至槽位 0");
+
+      // 已选角进服态（characterId > 0）：0x3E07 与 0xE411 必须被拒绝且不改数据库槽位
+      session.selectCharacter(charDao.findById(charA.id()));
+      handler.onPacket(session, new Packet(OP_SWAP_SELECT_SLOT, swap01));
+      handler.onPacket(session, new Packet(OP_SORT_SELECT_SLOT, sortById));
+      drainOutbound(channel);
+      check(charDao.findById(charA.id()).slot() == 1, "已选角进服态 0x3E07/0xE411 不得修改角色 A 槽位");
+      check(charDao.findById(charB.id()).slot() == 0, "已选角进服态 0x3E07/0xE411 不得修改角色 B 槽位");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void setSecondPasswordConfigured(Database db, long accountId, boolean configured)
+      throws Exception {
+    try (var conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS account_secondary_password_state("
+              + "account_id INTEGER PRIMARY KEY, is_configured INTEGER NOT NULL DEFAULT 0)");
+      try (var upsert = conn.prepareStatement(
+          "INSERT INTO account_secondary_password_state(account_id, is_configured) VALUES(?, ?) "
+              + "ON CONFLICT(account_id) DO UPDATE SET is_configured = excluded.is_configured")) {
+        upsert.setLong(1, accountId);
+        upsert.setInt(2, configured ? 1 : 0);
+        upsert.executeUpdate();
+      }
+    }
+  }
+
+  private static byte[] wrapNative(int opcode, byte[] payload) {
+    byte[] framed = Arrays.copyOf(payload, payload.length + 3);
+    framed[payload.length] = 0;
+    int checksum = computeNativeChecksum(opcode, framed);
+    framed[payload.length + 1] = (byte) ((checksum >>> 8) & 0xFF);
+    framed[payload.length + 2] = (byte) (checksum & 0xFF);
+    return framed;
+  }
+
+  private static int computeNativeChecksum(int opcode, byte[] body) {
+    int[] table = new int[256];
+    for (int i = 0; i < 256; i++) {
+      int v = i << 8;
+      for (int b = 0; b < 8; b++) {
+        v = ((v << 1) ^ ((v & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+      table[i] = v;
+    }
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int value = crcStep(table, crcStep(table, crcStep(table, crcStep(table,
+        crcStep(table, crcStep(table, 0, total), total >>> 8), stream), stream >>> 8), opcode),
+        opcode >>> 8);
+    for (int i = 0; i < body.length - 2; i++) {
+      value = crcStep(table, value, body[i]);
+    }
+    return value;
+  }
+
+  private static int crcStep(int[] table, int value, int input) {
+    return ((value << 8) & 0xFFFF) ^ table[(value >>> 8) ^ (input & 0xFF)];
   }
 
   private static Session newPreCharacterSession(

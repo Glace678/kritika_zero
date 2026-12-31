@@ -284,26 +284,26 @@ public final class P12CombatReportRegression {
           "enforced teleport triggers DISCONTINUITY");
       check(session.scenePosition()[0] == 550f, "enforced teleport rejects scenePosition overwrite");
 
-      // Normal heal and MP recovery -> OK
+      // Normal heal and MP recovery -> OK (read-only audit contract: authoritative HP/MP unchanged)
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_HEAL, healBody(700, 200L)), null, null);
       check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "normal heal ok");
-      check(session.combatPlayerHp() == 500.0, "normal heal updated HP");
+      check(session.combatPlayerHp() == 300.0, "normal heal preserves authoritative HP");
 
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, mpBatchBody(700, 100)),
           null, null);
       check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "normal mp recovery ok");
-      check(session.combatPlayerMp() == 200.0, "normal mp recovery updated MP");
+      check(session.combatPlayerMp() == 100.0, "normal mp recovery preserves authoritative MP");
 
-      // Excessive heal -> HP signal & blocked under enforceReports=true
+      // Excessive heal -> HP signal & authoritative HP unchanged
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_HEAL, healBody(700, 900L)), null, null);
       check(FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.HP, "excessive heal triggers HP");
       check(hasCategory(db, Signal.Kind.HP), "HP recorded in SessionObservations");
-      check(session.combatPlayerHp() == 500.0, "enforced excessive heal blocked");
+      check(session.combatPlayerHp() == 300.0, "enforced excessive heal preserves authoritative HP");
 
-      // Excessive MP -> RESOURCE signal & blocked under enforceReports=true
+      // Excessive MP -> RESOURCE signal & authoritative MP unchanged
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, mpBatchBody(700, 450)),
           null, null);
@@ -311,7 +311,7 @@ public final class P12CombatReportRegression {
           FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.RESOURCE,
           "excessive mp triggers RESOURCE");
       check(hasCategory(db, Signal.Kind.RESOURCE), "RESOURCE recorded in SessionObservations");
-      check(session.combatPlayerMp() == 200.0, "enforced excessive mp blocked");
+      check(session.combatPlayerMp() == 100.0, "enforced excessive mp preserves authoritative MP");
     } finally {
       P12CombatReports.clearState(session);
       check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "clearState cleared FairPlay state");
@@ -1182,6 +1182,162 @@ public final class P12CombatReportRegression {
     }
   }
 
+  private static void verifyTelemetryMotionChannelPauseAndConcurrency() throws Exception {
+    // 1. 纯运动通道只更新 MOTION 与 INTERVAL，不污染 DPS 与 YIELD
+    SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("motion-only");
+    for (int i = 0; i < SplitCalibration.SIZE; i++) {
+      double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
+      trainer.add(new SplitCalibration.Reading(u * 10.0, 0.016 + u * 2.0, 50.0 + u * 500.0, 10.0 + u * 100.0));
+    }
+    SplitCalibration cal = trainer.freeze();
+    ObservationStream motionStream =
+        new ObservationStream(cal, new MotionFilter.Dynamics(32.0, 0.002, 1.0), Vec.ZERO, Vec.ZERO, 0L);
+    for (int step = 1; step <= 15; step++) {
+      long ts = step * 50_000_000L;
+      var update =
+          motionStream.addMotion(new MotionFilter.Frame(step, ts, ts, 20.0, Vec.ZERO, Vec.ZERO));
+      check(update.isPresent(), "纯运动样本应被 ObservationStream.addMotion 接受");
+    }
+    check(motionStream.monitor().observations() == 15, "纯运动样本应累计 15 次观测");
+    for (var trace : motionStream.monitor().traces()) {
+      if (trace.metric() == SplitCalibration.Metric.DPS
+          || trace.metric() == SplitCalibration.Metric.YIELD) {
+        check(
+            trace.wald() == 0 && trace.page() == 0 && !trace.review(),
+            "纯运动样本不得修改 DPS/YIELD 通道状态: " + trace);
+      }
+    }
+
+    // 2. CASE 2：开启遥测采样后合法玩家慢走 12~100 帧，reviewStreams 必须为 0
+    String prevSampling = System.getProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+    Session walkSession = new Session("p12-telemetry-walk", null, Stage.GAME);
+    Session cheatSession = new Session("p12-telemetry-pause-cheat", null, Stage.GAME);
+    Session raceSession = new Session("p12-telemetry-concurrent", null, Stage.GAME);
+    try {
+      System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, "true");
+      FairPlayReportBridge.clear(walkSession);
+      for (int frame = 0; frame < 100; frame++) {
+        float x = frame * 0.1f;
+        Signal sig =
+            FairPlayReportBridge.checkPosition(
+                null, walkSession, new float[] {x, 0f, 0f}, 1000L + frame * 50L);
+        check(sig.allowedEvent(), "合法慢走位置包应放行: frame=" + frame);
+        if (frame == 11 || frame == 99) {
+          ReviewFamily.Report rep = FairPlayReportBridge.reviewActiveTelemetry();
+          check(rep.streams() >= 1, "遥测复核应覆盖活跃走路会话");
+          check(
+              rep.reviewStreams() == 0 && rep.observed() == 0,
+              "合法慢走 " + (frame + 1) + " 帧不得产生遥测误报: " + rep);
+        }
+      }
+      FairPlayReportBridge.clear(walkSession);
+
+      // 3. 异常移动触发遥测复核后停顿 2.1s 再发正常包，历史观测与 review 状态必须保留不归零
+      FairPlayReportBridge.clear(cheatSession);
+      for (int step = 0; step < 20; step++) {
+        float jumpX = (step % 2 == 0) ? 0f : 5000f;
+        FairPlayReportBridge.checkPosition(
+            null, cheatSession, new float[] {jumpX, 0f, 0f}, 5000L + step * 50L);
+      }
+      ReviewFamily.Report beforePause = FairPlayReportBridge.reviewActiveTelemetry();
+      check(beforePause.reviewStreams() >= 1, "异常移动后应触发遥测复核: " + beforePause);
+      ObservationStream cheatTelemetry = extractTelemetryStream(cheatSession);
+      int obsBeforePause = cheatTelemetry.monitor().observations();
+      check(obsBeforePause >= 10 && cheatTelemetry.monitor().review(), "停顿前监视器应已进入 review=true");
+
+      Thread.sleep(2100L);
+      FairPlayReportBridge.checkPosition(
+          null, cheatSession, new float[] {5000.1f, 0f, 0f}, 9000L);
+      ObservationStream afterPauseStream = extractTelemetryStream(cheatSession);
+      check(afterPauseStream == cheatTelemetry, "停顿超过 1.9s 后应复用既有 ObservationStream 实例");
+      check(
+          afterPauseStream.monitor().observations() == obsBeforePause + 1,
+          "停顿 2.1s 后应保留并递增既有观测计数: before="
+              + obsBeforePause
+              + " after="
+              + afterPauseStream.monitor().observations());
+      check(afterPauseStream.monitor().review(), "停顿 2.1s 后 review 状态不得被清零");
+      ReviewFamily.Report afterPause = FairPlayReportBridge.reviewActiveTelemetry();
+      check(afterPause.reviewStreams() >= 1, "停顿 2.1s 后 reviewActiveTelemetry 仍应保留 reviewStreams>=1");
+
+      // 4. MotionFilter 抛出超速/数值异常时递增 telemetryAnomalyCount 且不阻断后续正常采样
+      long anomalyBefore = FairPlayReportBridge.telemetryAnomalyCount(cheatSession);
+      FairPlayReportBridge.checkPosition(
+          null, cheatSession, new float[] {1.0e12f, 0f, 0f}, 9050L);
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(cheatSession) == anomalyBefore + 1,
+          "极端超速坐标应递增 telemetryAnomalyCount");
+      int obsAfterAnomaly = afterPauseStream.monitor().observations();
+      FairPlayReportBridge.checkPosition(
+          null, cheatSession, new float[] {5000.2f, 0f, 0f}, 9100L);
+      check(
+          afterPauseStream.monitor().observations() == obsAfterAnomaly + 1,
+          "数值异常后后续正常位置采样应继续生效");
+      FairPlayReportBridge.clear(cheatSession);
+
+      // 5. 多线程并发压测：同时执行 checkPosition 与 reviewActiveTelemetry() 各 1000 次无异常与撕裂
+      FairPlayReportBridge.clear(raceSession);
+      var failure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+      Thread writer =
+          new Thread(
+              () -> {
+                try {
+                  for (int i = 0; i < 1000; i++) {
+                    FairPlayReportBridge.checkPosition(
+                        null, raceSession, new float[] {i * 0.1f, 0f, 0f}, 10000L + i * 20L);
+                  }
+                } catch (Throwable t) {
+                  failure.compareAndSet(null, t);
+                }
+              },
+              "telemetry-writer");
+      Thread reader =
+          new Thread(
+              () -> {
+                try {
+                  for (int i = 0; i < 1000; i++) {
+                    ReviewFamily.Report rep = FairPlayReportBridge.reviewActiveTelemetry();
+                    if (rep.tested() != rep.streams() * 8
+                        || rep.reviewStreams() < 0
+                        || rep.reviewStreams() > rep.streams()) {
+                      throw new AssertionError("检测到并发遥测报告撕裂: " + rep);
+                    }
+                  }
+                } catch (Throwable t) {
+                  failure.compareAndSet(null, t);
+                }
+              },
+              "telemetry-reader");
+      writer.start();
+      reader.start();
+      writer.join(10_000L);
+      reader.join(10_000L);
+      check(!writer.isAlive() && !reader.isAlive(), "并发压测线程应在超时前完成");
+      check(failure.get() == null, "并发采样与 reviewActiveTelemetry 不得抛异常或撕裂: " + failure.get());
+    } finally {
+      FairPlayReportBridge.clear(walkSession);
+      FairPlayReportBridge.clear(cheatSession);
+      FairPlayReportBridge.clear(raceSession);
+      if (prevSampling == null) {
+        System.clearProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, prevSampling);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ObservationStream extractTelemetryStream(Session session) throws Exception {
+    Field statesField = FairPlayReportBridge.class.getDeclaredField("STATES");
+    statesField.setAccessible(true);
+    Map<String, Object> states = (Map<String, Object>) statesField.get(null);
+    Object state = states.get(session.id());
+    check(state != null, "SessionState 应存在");
+    Field telemetryField = state.getClass().getDeclaredField("telemetry");
+    telemetryField.setAccessible(true);
+    return (ObservationStream) telemetryField.get(state);
+  }
+
   private static byte[] projectileHitEntriesBody(int[][] targetAttackerPairs) {
     byte[] body = projectileHitBody(targetAttackerPairs.length, targetAttackerPairs.length);
     for (int i = 0; i < targetAttackerPairs.length; i++) {
@@ -1457,8 +1613,10 @@ public final class P12CombatReportRegression {
     verifyEncounterGeometryLegitMovementAndTeleport();
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyReviveAuthRadiusAndTerminalGuards();
+    verifySec01ClockSlopeAndResourceWindowHardening();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyMotionOnlyTelemetryLifecycleAndArchive();
+    verifyTelemetryMotionChannelPauseAndConcurrency();
     verifyProjectileHitDropAudit();
     verifyVerifiedHitDropAuditAndFairPlayEnforcement();
     verifyBuffFloorLifecycleCleanup();
@@ -1483,6 +1641,7 @@ public final class P12CombatReportRegression {
     verifyAuthoritativeCriticalAndLiveNpcBackAttack();
     verifyCombatFeedbackCritPoseAirborneCombo();
     verifyNpcFacingStabilityAndFeedbackContracts();
+    verifyReadOnlyAuditContractAndFloorLifecycleHardening();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -1546,6 +1705,7 @@ public final class P12CombatReportRegression {
           FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.RESOURCE,
           "count=2 second entry +9999 triggers RESOURCE");
       check(session.combatPlayerMp() == 100.0, "count=2 spoofed batch leaves MP unchanged");
+      check(P12CombatReports.stateOf(session).mpBatchCount == 0, "enforced rejected batch2 does not increment mpBatchCount");
       check(hasCategory(db, Signal.Kind.RESOURCE), "count=2 RESOURCE recorded");
 
       // count=3 with anomalous middle entry (+1, +9999, +1)
@@ -1556,13 +1716,15 @@ public final class P12CombatReportRegression {
           FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.RESOURCE,
           "count=3 middle anomaly triggers RESOURCE");
       check(session.combatPlayerMp() == 100.0, "count=3 anomalous batch rejected atomically");
+      check(P12CombatReports.stateOf(session).mpBatchCount == 0, "enforced rejected batch3Bad does not increment mpBatchCount");
 
-      // count=3 all valid entries (+20, +30, +50) -> +100 MP
+      // count=3 all valid entries (+20, +30, +50) -> audited OK, read-only MP unchanged
       byte[] batch3Ok = mpBatchBody(new int[] {703, 703, 703}, new int[] {20, 30, 50});
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, batch3Ok), null, null);
       check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "count=3 valid batch ok");
-      check(session.combatPlayerMp() == 200.0, "count=3 valid batch applies all entries");
+      check(session.combatPlayerMp() == 100.0, "count=3 valid batch preserves authoritative MP");
+      check(P12CombatReports.stateOf(session).mpBatchCount == 3, "count=3 valid batch increments mpBatchCount");
 
       int countBeforeMalformed = P12CombatReports.stateOf(session).mpBatchCount;
 
@@ -1574,7 +1736,7 @@ public final class P12CombatReportRegression {
       put32(hugeCount, 12, 9999);
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, hugeCount), null, null);
-      check(session.combatPlayerMp() == 200.0, "count=100000 malformed batch rejected");
+      check(session.combatPlayerMp() == 100.0, "count=100000 malformed batch rejected");
       check(
           P12CombatReports.stateOf(session).mpBatchCount == countBeforeMalformed,
           "count=100000 does not inflate mpBatchCount");
@@ -1590,7 +1752,7 @@ public final class P12CombatReportRegression {
       put32(truncated, 4, 3);
       P12CombatReports.handle(
           db, session, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, truncated), null, null);
-      check(session.combatPlayerMp() == 200.0, "negative and truncated batches rejected safely");
+      check(session.combatPlayerMp() == 100.0, "negative and truncated batches rejected safely");
     } finally {
       P12CombatReports.clearState(session);
       if (prevEnforce == null) {
@@ -2535,6 +2697,94 @@ public final class P12CombatReportRegression {
       return false;
     } catch (NullPointerException expected) {
       return true;
+
+  private static void verifySec01ClockSlopeAndResourceWindowHardening() throws Exception {
+    // 1. CASE 3A: 20x clock acceleration + 1ms rollback triggers CLOCK in first 6s window
+    var world = new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
+    var bounds =
+        new MovementConsistencyValidator.Bounds(
+            new Vec(-10_000, -1_000, -10_000), new Vec(10_000, 1_000, 10_000));
+    var auth = new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 120.0, 1000L);
+    var clockValidator = new MovementConsistencyValidator(world, bounds);
+    check(
+        clockValidator.observe(
+                0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+            == Signal.OK,
+        "SEC-01 3A anchor");
+    check(
+        clockValidator.observe(
+                5000L, 100_000L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        "SEC-01 3A 20x advance inside window");
+    Signal clockSig =
+        clockValidator.observe(
+            6000L, 99_999L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE);
+    check(clockSig.kind() == Signal.Kind.CLOCK, "SEC-01 3A 1ms rollback cannot bypass 6s drift");
+
+    // 2. CASE 3B & 3C via FairPlayReportBridge and P12CombatReports under enforceReports=true
+    Path dir = Files.createTempDirectory("p12-sec01-3bc-");
+    Path dbPath = dir.resolve("sec01_3bc.sqlite");
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    Session session = new Session("p12-sec01-3bc", null, Stage.GAME);
+    session.characterId(601);
+    session.account("sec01_3bc_tester");
+    session.playerSerial(1601);
+    session.actorStatusValues(Map.of("MaxHp", 10_000.0, "MaxMp", 10_000.0));
+    session.combatPlayerHp(1_000.0);
+    session.combatPlayerMp(0.0);
+    try (Database db = new Database(dbPath.toString())) {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+
+      check(
+          FairPlayReportBridge.checkPosition(db, session, new float[] {0f, 0f, 0f}, 1000L)
+              == Signal.OK,
+          "SEC-01 3B ground anchor");
+      int flightCount = 0;
+      for (int step = 1; step <= 50; step++) {
+        Signal s =
+            FairPlayReportBridge.checkPosition(
+                db, session, new float[] {step * 4.5f, step * 2.0f, 0f}, 1000L + step * 50L);
+        if (s.kind() == Signal.Kind.FLIGHT) {
+          flightCount++;
+        }
+      }
+      check(flightCount > 0, "SEC-01 3B air-slope 50 steps triggers FLIGHT");
+
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_HEAL, healBody(1601, 5_000L)), null, null);
+      check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "SEC-01 3C first 50% heal ok");
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_HEAL, healBody(1601, 5_000L)), null, null);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.HP,
+          "SEC-01 3C second 50% heal within 2s triggers HP");
+      check(session.combatPlayerHp() == 6_000.0, "SEC-01 3C second 50% heal blocked");
+
+      int[] serials = new int[20];
+      int[] deltas = new int[20];
+      for (int i = 0; i < 20; i++) {
+        serials[i] = 1601;
+        deltas[i] = 500;
+      }
+      P12CombatReports.handle(
+          db,
+          session,
+          new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, mpBatchBody(serials, deltas)),
+          null,
+          null);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.RESOURCE,
+          "SEC-01 3C single packet 20x +500 MP triggers RESOURCE");
+      check(session.combatPlayerMp() == 0.0, "SEC-01 3C spoofed MP batch rejected atomically");
+    } finally {
+      P12CombatReports.clearState(session);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
 
     }
   }
@@ -4980,6 +5230,7 @@ public final class P12CombatReportRegression {
 
   private static void verifyNpcFacingStabilityAndFeedbackContracts() throws Exception {
     Path formulaRoot = writeMinimalFormulaFixture();
+    String prevAllowLegacy = System.getProperty("jfzr.combat.allowLegacy22bProjectileHit");
     try {
       var tables = org.jfzr.combat.FormulaTables.load(formulaRoot);
       var engine = new org.jfzr.combat.DamageFormulaEngine(tables);
@@ -5240,5 +5491,196 @@ public final class P12CombatReportRegression {
     check(
         CombatActionRouter.filterProjectileHitRate(roomSession, hitKnownMob2, withinWindow) == hitKnownMob2,
         "knownMob2 still passes because unknown-peer noise consumed 0 validator slots");
+  }
+
+  private static void verifyReadOnlyAuditContractAndFloorLifecycleHardening() throws Exception {
+    Path dir = Files.createTempDirectory("p12-c15-hardening-");
+    Path dbPath = dir.resolve("c15.sqlite");
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    Session playerA = new Session("p12-c15-playerA", null, Stage.GAME);
+    playerA.characterId(8101);
+    playerA.account("c15_tester_a");
+    playerA.playerSerial(8101);
+    playerA.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+    playerA.combatPlayerHp(300.0);
+    playerA.combatPlayerMp(100.0);
+
+    Session playerB = new Session("p12-c15-playerB", null, Stage.GAME);
+    playerB.characterId(8102);
+    playerB.account("c15_tester_b");
+    playerB.playerSerial(8102);
+
+    try (Database db = new Database(dbPath.toString());
+        BuffTickScheduler scheduler = new BuffTickScheduler(null, null)) {
+      // 1. Split MP batch (3 x 49% MaxMp = 3 x 245 = 735 > 250 threshold) caught by aggregate audit
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      byte[] splitMpBatch = mpBatchBody(new int[] {8101, 8101, 8101}, new int[] {245, 245, 245});
+      P12CombatReports.handle(
+          db, playerA, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, splitMpBatch), scheduler, null);
+      check(
+          FairPlayReportBridge.lastSignal(playerA).kind() == Signal.Kind.RESOURCE,
+          "split 3x49% MP batch triggers RESOURCE aggregate audit");
+      check(hasCategory(db, Signal.Kind.RESOURCE), "split MP batch RESOURCE recorded in SessionObservations");
+      check(playerA.combatPlayerMp() == 100.0, "split MP batch does not mutate authoritative MP");
+      check(
+          P12CombatReports.stateOf(playerA).mpBatchCount == 0,
+          "enforced rejected split MP batch does not increment mpBatchCount");
+
+      // Saturating overflow test (2 x Integer.MAX_VALUE) under observe-only mode
+      System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      byte[] overflowMpBatch =
+          mpBatchBody(new int[] {8101, 8101}, new int[] {Integer.MAX_VALUE, Integer.MAX_VALUE});
+      P12CombatReports.handle(
+          db, playerA, new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, overflowMpBatch), scheduler, null);
+      check(
+          FairPlayReportBridge.lastSignal(playerA).kind() == Signal.Kind.RESOURCE,
+          "saturating MP batch overflow triggers RESOURCE");
+      check(playerA.combatPlayerMp() == 100.0, "observe-only MP batch still does not mutate authoritative MP");
+
+      // 2. OP_HEAL with u64 >= 2^63 (Long.MIN_VALUE) audited while alive and while dead, never mutates HP
+      P12CombatReports.handle(
+          db, playerA, new Packet(P12CombatReports.OP_HEAL, healBody(8101, 0L)), scheduler, null);
+      check(P12CombatReports.stateOf(playerA).healReportCount == 0, "zero deltaHp heal ignored");
+
+      P12CombatReports.handle(
+          db, playerA, new Packet(P12CombatReports.OP_HEAL, healBody(8101, Long.MIN_VALUE)), scheduler, null);
+      check(
+          FairPlayReportBridge.lastSignal(playerA).kind() == Signal.Kind.HP,
+          "alive u64 overflow heal (Long.MIN_VALUE) triggers HP audit");
+      check(hasCategory(db, Signal.Kind.HP), "u64 overflow heal HP recorded in SessionObservations");
+      check(playerA.combatPlayerHp() == 300.0, "alive u64 overflow heal preserves authoritative HP");
+      check(P12CombatReports.stateOf(playerA).healReportCount == 0, "u64 overflow heal rejected before count");
+
+      // Mark playerA dead and send u64 overflow heal
+      playerA.combatPlayerHp(0.0);
+      P12CombatReports.handle(
+          db, playerA, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), scheduler, null);
+      check(P12CombatReports.stateOf(playerA).dead, "playerA marked dead");
+      FairPlayReportBridge.clear(playerA);
+      P12CombatReports.handle(
+          db, playerA, new Packet(P12CombatReports.OP_HEAL, healBody(8101, Long.MIN_VALUE)), scheduler, null);
+      check(
+          FairPlayReportBridge.lastSignal(playerA).kind() == Signal.Kind.HP,
+          "dead u64 overflow heal triggers HP audit");
+      check(playerA.combatPlayerHp() == 0.0, "dead u64 overflow heal preserves authoritative HP");
+
+      // 3. OP_STAGE_FAIL clears owner floors and activeProjectiles without affecting other players
+      P12CombatReports.stateOf(playerA).activeProjectiles.add(9001);
+      P12CombatReports.handle(
+          playerA,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(8101, 1, "Floor_StageFail_A", 0, 10f, 0f, 20f, 0f, 0f, 1f, 600f)),
+          scheduler,
+          null);
+      P12CombatReports.handle(
+          playerB,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(8102, 1, "Floor_StageFail_B", 0, 30f, 0f, 40f, 0f, 0f, 1f, 600f)),
+          scheduler,
+          null);
+      long nowMs = System.currentTimeMillis();
+      check(
+          scheduler.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 8101).count() == 1,
+          "playerA floor active before OP_STAGE_FAIL");
+      P12CombatReports.handle(
+          db, playerA, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), scheduler, null);
+      check(
+          scheduler.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 8101).count() == 0,
+          "OP_STAGE_FAIL clears playerA floors");
+      check(
+          scheduler.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 8102).count() == 1,
+          "OP_STAGE_FAIL preserves playerB floors");
+      check(
+          P12CombatReports.stateOf(playerA).activeProjectiles.isEmpty(),
+          "OP_STAGE_FAIL clears playerA activeProjectiles");
+
+      // 4. Per-player active floor cap (MAX_ACTIVE_FLOORS_PER_PLAYER = 8) & same-serial overwrite
+      int cap = P12CombatReports.MAX_ACTIVE_FLOORS_PER_PLAYER;
+      int opsBeforeCap = P12CombatReports.stateOf(playerA).floorOpCount;
+      for (int i = 1; i <= cap; i++) {
+        P12CombatReports.handle(
+            playerA,
+            new Packet(
+                P12CombatReports.OP_ADD_FLOOR,
+                addFloorNativeBody(8101, 100 + i, "Floor_Cap_" + i, 0, i, 0f, 0f, 0f, 0f, 1f, 600f)),
+            scheduler,
+            null);
+      }
+      nowMs = System.currentTimeMillis();
+      check(
+          scheduler.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 8101).count() == cap,
+          "playerA accepts up to MAX_ACTIVE_FLOORS_PER_PLAYER floors");
+      check(
+          P12CombatReports.stateOf(playerA).floorOpCount == opsBeforeCap + cap,
+          "floorOpCount tracks accepted floors up to cap");
+
+      // Attempt (cap + 1)-th distinct serial -> rejected
+      P12CombatReports.handle(
+          playerA,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(8101, 100 + cap + 1, "Floor_Overflow", 0, 99f, 0f, 0f, 0f, 0f, 1f, 600f)),
+          scheduler,
+          null);
+      check(
+          scheduler.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 8101).count() == cap,
+          "distinct serial beyond MAX_ACTIVE_FLOORS_PER_PLAYER rejected");
+      check(
+          P12CombatReports.stateOf(playerA).floorOpCount == opsBeforeCap + cap,
+          "rejected floor does not increment floorOpCount");
+
+      // Same-serial overwrite at cap -> allowed
+      P12CombatReports.handle(
+          playerA,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(8101, 101, "Floor_Cap_1_Updated", 0, 777f, 0f, 0f, 0f, 0f, 1f, 600f)),
+          scheduler,
+          null);
+      check(
+          scheduler.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 8101).count() == cap,
+          "same-serial overwrite preserves cap count");
+      check(
+          scheduler.activeFloors(nowMs).stream()
+              .anyMatch(f -> f.ownerSerial() == 8101 && f.floorSerial() == 101 && f.posX() == 777f),
+          "same-serial overwrite updates floor position at cap");
+      check(
+          P12CombatReports.stateOf(playerA).floorOpCount == opsBeforeCap + cap + 1,
+          "same-serial overwrite increments floorOpCount");
+
+      // 5. clearState clears defaultBuffScheduler floors and non-global buffs for disconnecting player
+      P12CombatReports.bindDefaultBuffScheduler(scheduler);
+      BuffTickScheduler.BuffSpec localBuff =
+          new BuffTickScheduler.BuffSpec("B_Local", "ATK", 1, 1, 60_000L, 0L, 0, 0, Map.of(), true, false);
+      scheduler.applyBuff(8101, 8101, localBuff, System.currentTimeMillis());
+      check(
+          scheduler.activeBuffs(8101, System.currentTimeMillis()).size() == 1,
+          "playerA non-global buff active before clearState");
+
+      P12CombatReports.clearState(playerA);
+      nowMs = System.currentTimeMillis();
+      check(
+          scheduler.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 8101).count() == 0,
+          "clearState clears all playerA floors from defaultBuffScheduler");
+      check(
+          scheduler.activeBuffs(8101, nowMs).isEmpty(),
+          "clearState detaches playerA non-global buffs from defaultBuffScheduler");
+      check(
+          scheduler.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 8102).count() == 1,
+          "clearState preserves playerB floors in defaultBuffScheduler");
+    } finally {
+      P12CombatReports.bindDefaultBuffScheduler(null);
+      P12CombatReports.clearState(playerA);
+      P12CombatReports.clearState(playerB);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
   }
 }

@@ -48,6 +48,7 @@ final class OpcodeCatalog {
   static final int F_DELETE_PLAYER = 43570;
   static final int F_RESTORE_PLAYER = 11629;
   static final int OP_SELECT_PLAYER = 36015;
+  static final int F_SELECT_PLAYER = 5564;
   static final int OP_RETURN_VILLAGE = 37951;
   static final int F_RETURN_VILLAGE = 41973;
   static final int OP_STAGE_CLEAR = 15295;
@@ -130,6 +131,8 @@ final class OpcodeCatalog {
   static final int OP_CHANGE_SECOND_PWD = 0x85BE;
   static final int OP_AUTH_SECOND_PWD = 0x9E2C;
   static final int OP_DELETE_SECOND_PWD = 0xD30B;
+  static final int OP_SWAP_SELECT_SLOT = 0x3E07;
+  static final int OP_SORT_SELECT_SLOT = 0xE411;
 
   static boolean isPreCharacterSecondPassword(int opcode) {
     return switch (opcode) {
@@ -139,6 +142,41 @@ final class OpcodeCatalog {
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD -> true;
+      default -> false;
+    };
+  }
+
+  static boolean isPreCharacterSelectSlot(int opcode) {
+    return opcode == OP_SWAP_SELECT_SLOT || opcode == OP_SORT_SELECT_SLOT;
+  }
+
+  static boolean isPreCharacterBinary(int opcode) {
+    return isPreCharacterBinaryAllowed(opcode);
+  }
+
+  static boolean isPreCharacterBinaryAllowed(int opcode) {
+    return isPreCharacterSecondPassword(opcode) || isPreCharacterSelectSlot(opcode);
+  }
+
+  static boolean isAllowedBeforeSecondPassword(int opcode) {
+    return switch (opcode) {
+      case OP_REQUEST_SWITCH_CHANNEL,
+          OP_GATEWAY_SELECTION_D102,
+          OP_GATEWAY_SELECTION_F707,
+          OP_SWITCH_CHANNEL,
+          OP_LIST_PLAYERS,
+          OP_REQUEST_SERVER_TIME,
+          OP_SECOND_PASSWORD,
+          OP_CREATE_SECOND_PWD,
+          OP_DELETE_SECOND_PWD_RESET,
+          OP_RESET_SECOND_PWD,
+          OP_CHANGE_SECOND_PWD,
+          OP_AUTH_SECOND_PWD,
+          OP_DELETE_SECOND_PWD,
+          OP_GATEWAY_COMMAND,
+          OP_LOGOFF,
+          OP_CASH_PRODUCT_LIST,
+          0x80EA -> true;
       default -> false;
     };
   }
@@ -162,6 +200,9 @@ final class OpcodeCatalog {
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD,
+          OP_SWAP_SELECT_SLOT,
+          OP_SORT_SELECT_SLOT,
+          OP_GATEWAY_COMMAND,
           OP_LOGOFF,
           0x80EA -> true;
       default -> false;

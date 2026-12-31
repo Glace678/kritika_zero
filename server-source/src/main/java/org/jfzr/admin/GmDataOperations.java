@@ -14,6 +14,7 @@ import org.jfzr.fairplay.FairPlayBanStore;
 final class GmDataOperations {
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(GmDataOperations.class);
   private final GmOperationServices services;
+  private final Object backupMutex = new Object();
 
   GmDataOperations(GmOperationServices services) { this.services = services; }
 
@@ -206,6 +207,11 @@ final class GmDataOperations {
         connection,
         "CREATE INDEX IF NOT EXISTS idx_p9_gm_mail_dispatches_actor_sent "
             + "ON p9_gm_mail_dispatches(lower(actor), sent_at)");
+    normalizeLegacyMailDispatchActors(connection);
+    update(
+        connection,
+        "CREATE INDEX IF NOT EXISTS idx_p9_gm_mail_dispatches_actor_sent_exact "
+            + "ON p9_gm_mail_dispatches(actor, sent_at)");
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_character_mutes("
@@ -233,20 +239,125 @@ final class GmDataOperations {
             + "created_at INTEGER NOT NULL)");
     update(
         connection,
-        "CREATE TABLE IF NOT EXISTS p9_gm_character_edit_quota("
-            + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
-            + "actor TEXT NOT NULL, "
-            + "at_sec INTEGER NOT NULL, "
-            + "gold_delta INTEGER NOT NULL, "
-            + "cash_delta INTEGER NOT NULL)");
+        "CREATE TABLE IF NOT EXISTS p9_super_admin_ips("
+            + "ip TEXT PRIMARY KEY, "
+            + "account TEXT NOT NULL, "
+            + "last_seen_at INTEGER NOT NULL)");
+  }
+
+  static void recordSuperAdminIp(Connection connection, String ip, String account)
+      throws SQLException {
+    String canonicalIp = GmEnforcementGuards.canonicalIpLiteral(ip);
+    if (canonicalIp == null) {
+      return;
+    }
+    String safeAccount =
+        (account == null || account.isBlank()) ? "admin" : account.trim().toLowerCase(Locale.ROOT);
     update(
         connection,
-        "CREATE INDEX IF NOT EXISTS idx_p9_gm_char_edit_quota_actor_at "
-            + "ON p9_gm_character_edit_quota(actor, at_sec)");
+        "INSERT INTO p9_super_admin_ips(ip,account,last_seen_at) VALUES(?,?,?) "
+            + "ON CONFLICT(ip) DO UPDATE SET account=excluded.account,"
+            + "last_seen_at=excluded.last_seen_at",
+        canonicalIp,
+        safeAccount,
+        now());
+  }
+
+  private static int legacyRoleOrder(String role) {
+    return switch (role) {
+      case "VIEWER" -> 0;
+      case "GM_OPERATOR" -> 1;
+      case "SUPER_ADMIN" -> 2;
+      default -> 3;
+    };
+  }
+
+  private static int compareLegacyRoleRow(Map<String, Object> left, Map<String, Object> right) {
+    int grantedCmp =
+        Long.compare(
+            ((Number) right.get("granted_at")).longValue(),
+            ((Number) left.get("granted_at")).longValue());
+    if (grantedCmp != 0) {
+      return grantedCmp;
+    }
+    int roleCmp =
+        Integer.compare(
+            legacyRoleOrder(String.valueOf(left.get("role"))),
+            legacyRoleOrder(String.valueOf(right.get("role"))));
+    if (roleCmp != 0) {
+      return roleCmp;
+    }
+    return Long.compare(
+        ((Number) right.get("rowid")).longValue(),
+        ((Number) left.get("rowid")).longValue());
+  }
+
+  private static void normalizeLegacyGmRoles(Connection connection) throws SQLException {
+    var allRows =
+        rows(connection, "SELECT rowid, account, role, granted_at, granted_by FROM p9_gm_roles");
+    if (allRows.isEmpty()) {
+      return;
+    }
+    Map<String, List<Map<String, Object>>> grouped = new LinkedHashMap<>();
+    for (var row : allRows) {
+      Object rawAccount = row.get("account");
+      String key = rawAccount == null ? "" : normalizeAccountKey(String.valueOf(rawAccount));
+      if (!key.isEmpty()) {
+        grouped.computeIfAbsent(key, ignored -> new ArrayList<>()).add(row);
+      }
+    }
+    for (var entry : grouped.entrySet()) {
+      String normalizedAccount = entry.getKey();
+      List<Map<String, Object>> group = entry.getValue();
+      if (group.size() == 1 && normalizedAccount.equals(String.valueOf(group.getFirst().get("account")))) {
+        continue;
+      }
+      group.sort(GmDataOperations::compareLegacyRoleRow);
+      var winner = group.getFirst();
+      for (var row : group) {
+        String rawAccount = String.valueOf(row.get("account"));
+        if (!normalizedAccount.equals(rawAccount)) {
+          update(connection, "DELETE FROM p9_gm_roles WHERE account = ?", rawAccount);
+        }
+      }
+      update(
+          connection,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
+              + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,"
+              + "granted_at=excluded.granted_at,granted_by=excluded.granted_by",
+          normalizedAccount,
+          String.valueOf(winner.get("role")),
+          ((Number) winner.get("granted_at")).longValue(),
+          String.valueOf(winner.get("granted_by")));
+    }
+  }
+
+  private static void normalizeLegacyMailDispatchActors(Connection connection) throws SQLException {
+    for (var row : rows(connection, "SELECT DISTINCT actor FROM p9_gm_mail_dispatches")) {
+      Object raw = row.get("actor");
+      if (raw == null) {
+        continue;
+      }
+      String actor = String.valueOf(raw);
+      String normalized = normalizeAccountKey(actor);
+      if (normalized.isEmpty()) {
+        normalized = "unknown";
+      }
+      if (!actor.equals(normalized)) {
+        update(
+            connection,
+            "UPDATE p9_gm_mail_dispatches SET actor = ? WHERE actor = ?",
+            normalized,
+            actor);
+      }
+    }
   }
 
   private static final String RECENT_AUDIT_COLUMNS =
       "SELECT id,at AS time,actor,role,action AS event,target,rollback_token,digest,previous "
+          + "FROM p9_admin_audit_log ";
+  private static final String RECENT_AUDIT_COLUMNS_REDACTED =
+      "SELECT id,at AS time,actor,role,action AS event,target,'' AS rollback_token,digest,previous "
           + "FROM p9_admin_audit_log ";
   private static final int RECENT_AUDIT_REAL_QUOTA = 180;
   private static final int RECENT_AUDIT_DENIED_QUOTA = 20;
@@ -336,81 +447,85 @@ final class GmDataOperations {
     }
   }
 
+  enum DenialTier {
+    UNAUTH,
+    AUTH_RBAC
+  }
+
+  static String unauthCategory(String safeAction) {
+    if (safeAction == null) {
+      return "unauth_path";
+    }
+    return switch (safeAction) {
+      case "cidr_denied", "origin_or_host", "login" -> safeAction;
+      default -> "unauth_path";
+    };
+  }
+
+  static String denialThrottleKey(
+      DenialTier tier, String safeIp, String safeActor, String safeAction, int status) {
+    if (tier == DenialTier.AUTH_RBAC) {
+      return safeActor + ":" + safeAction + ":" + status;
+    }
+    return safeIp + ":" + unauthCategory(safeAction) + ":" + status;
+  }
+
   static final class DeniedAuditThrottle {
-    static final long WINDOW_NS = 60_000_000_000L;
-    static final int UNAUTH_PER_KEY_LIMIT = 3;
-    static final int UNAUTH_GLOBAL_LIMIT = 30;
-    static final int AUTH_PER_KEY_LIMIT = 10;
-    static final int AUTH_GLOBAL_LIMIT = 60;
+    private static final long WINDOW_NS = 60_000_000_000L;
+    private static final int DEFAULT_PER_KEY_LIMIT = 3;
+    private static final int DEFAULT_GLOBAL_LIMIT = 30;
     private static final int MAX_KEYS = 4096;
 
     private static final class SubjectWindow {
       final ArrayDeque<Long> times;
       long suppressed;
 
-      SubjectWindow(int perKeyLimit) {
-        this.times = new ArrayDeque<>(perKeyLimit);
+      SubjectWindow(int capacity) {
+        this.times = new ArrayDeque<>(capacity);
       }
     }
 
-    private static final class Bucket {
-      private final int perKeyLimit;
-      private final int globalLimit;
-      private final Object lock = new Object();
-      private final ArrayDeque<Long> globalTimes;
-      private final Map<String, SubjectWindow> bySubject =
-          new LinkedHashMap<>(64, 0.75f, true) {
-            @Override
-            protected boolean removeEldestEntry(Map.Entry<String, SubjectWindow> eldest) {
-              return size() > MAX_KEYS;
-            }
-          };
-
-      Bucket(int perKeyLimit, int globalLimit) {
-        this.perKeyLimit = perKeyLimit;
-        this.globalLimit = globalLimit;
-        this.globalTimes = new ArrayDeque<>(globalLimit);
-      }
-
-      long acquire(String subjectKey, long nowNs) {
-        synchronized (lock) {
-          pruneExpired(globalTimes, nowNs);
-          SubjectWindow window =
-              bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow(perKeyLimit));
-          pruneExpired(window.times, nowNs);
-          if (window.times.size() >= perKeyLimit || globalTimes.size() >= globalLimit) {
-            window.suppressed++;
-            return -1L;
+    private final int perKeyLimit;
+    private final int globalLimit;
+    private final Object lock = new Object();
+    private final ArrayDeque<Long> globalTimes;
+    private final Map<String, SubjectWindow> bySubject =
+        new LinkedHashMap<>(64, 0.75f, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<String, SubjectWindow> eldest) {
+            return size() > MAX_KEYS;
           }
-          window.times.addLast(nowNs);
-          globalTimes.addLast(nowNs);
-          long suppressed = window.suppressed;
-          window.suppressed = 0L;
-          return suppressed;
-        }
-      }
-    }
-
-    private final Bucket unauthenticatedBucket;
-    private final Bucket authenticatedBucket;
+        };
 
     DeniedAuditThrottle() {
-      this(UNAUTH_PER_KEY_LIMIT, UNAUTH_GLOBAL_LIMIT, AUTH_PER_KEY_LIMIT, AUTH_GLOBAL_LIMIT);
+      this(DEFAULT_PER_KEY_LIMIT, DEFAULT_GLOBAL_LIMIT);
     }
 
-    DeniedAuditThrottle(
-        int unauthPerKeyLimit, int unauthGlobalLimit, int authPerKeyLimit, int authGlobalLimit) {
-      this.unauthenticatedBucket = new Bucket(unauthPerKeyLimit, unauthGlobalLimit);
-      this.authenticatedBucket = new Bucket(authPerKeyLimit, authGlobalLimit);
+    DeniedAuditThrottle(int perKeyLimit, int globalLimit) {
+      if (perKeyLimit <= 0 || globalLimit <= 0) {
+        throw new IllegalArgumentException("throttle_limits_must_be_positive");
+      }
+      this.perKeyLimit = perKeyLimit;
+      this.globalLimit = globalLimit;
+      this.globalTimes = new ArrayDeque<>(globalLimit);
     }
 
     long acquire(String subjectKey, long nowNs) {
-      return acquire(subjectKey, nowNs, false);
-    }
-
-    long acquire(String subjectKey, long nowNs, boolean authenticated) {
-      Bucket bucket = authenticated ? authenticatedBucket : unauthenticatedBucket;
-      return bucket.acquire(subjectKey, nowNs);
+      synchronized (lock) {
+        pruneExpired(globalTimes, nowNs);
+        SubjectWindow window =
+            bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow(perKeyLimit));
+        pruneExpired(window.times, nowNs);
+        if (window.times.size() >= perKeyLimit || globalTimes.size() >= globalLimit) {
+          window.suppressed++;
+          return -1L;
+        }
+        window.times.addLast(nowNs);
+        globalTimes.addLast(nowNs);
+        long suppressed = window.suppressed;
+        window.suppressed = 0L;
+        return suppressed;
+      }
     }
 
     private static void pruneExpired(ArrayDeque<Long> timestamps, long nowNs) {
@@ -421,6 +536,11 @@ final class GmDataOperations {
   }
 
   List<Map<String, Object>> recentAudit() throws Exception {
+    return recentAudit(false);
+  }
+
+  List<Map<String, Object>> recentAudit(boolean includeRollbackToken) throws Exception {
+    String columns = includeRollbackToken ? RECENT_AUDIT_COLUMNS : RECENT_AUDIT_COLUMNS_REDACTED;
     return services.sql().read(
         connection -> {
           if (scalar(
@@ -500,8 +620,10 @@ final class GmDataOperations {
   }
 
   Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {
-    long startedAt = now();
-    String intentId = "backup:" + startedAt + ":" + UUID.randomUUID().toString().substring(0, 8);
+    int keep = Integer.getInteger("jfzr.p9.keep", 5);
+    SaveGuardianService shared = services.sharedGuardian();
+    String mode = shared != null ? "shared" : "ephemeral";
+    String requestId = UUID.randomUUID().toString();
     long startAuditId =
         services.sql().write(
             true,
@@ -510,19 +632,26 @@ final class GmDataOperations {
               return services.audit().append(
                   connection,
                   user,
-                  "backup_start",
-                  intentId,
+                  "backup_requested",
+                  "guardian:" + mode,
                   Map.of(),
-                  Map.of("intent", intentId, "operator", user.user(), "at", startedAt),
+                  Map.of("requestId", requestId, "mode", mode, "keep", keep),
                   null);
             });
     String manifest;
-    try (var guard =
-        new SaveGuardianService(services.db().file(), Integer.getInteger("jfzr.p9.keep", 5))) {
-      manifest = guard.snapshot().getFileName().toString();
-    } catch (Exception snapshotFailure) {
-      recordBackupFailure(user, intentId, startAuditId, snapshotFailure);
-      throw snapshotFailure;
+    String channel;
+    try {
+      if (shared != null) {
+        manifest = shared.snapshot().getFileName().toString();
+        channel = "shared";
+      } else {
+        var result = GmManualBackupStore.runBackup(services.db().file());
+        manifest = result.manifest();
+        channel = result.channel();
+      }
+    } catch (Exception err) {
+      recordBackupFailedAudit(user, mode, requestId, startAuditId, err);
+      throw err;
     }
     long auditId =
         services.sql().write(
@@ -535,14 +664,35 @@ final class GmDataOperations {
                   "backup",
                   manifest,
                   Map.of(),
-                  Map.of("manifest", manifest, "intent", intentId, "startAuditId", startAuditId),
+                  Map.of(
+                      "manifest", manifest,
+                      "channel", channel,
+                      "requestId", requestId,
+                      "startAuditId", startAuditId),
                   null);
             });
     return Map.of("ok", true, "action", "backup", "manifest", manifest, "auditId", auditId);
   }
 
-  private void recordBackupFailure(
-      AdminAuth.Login user, String intentId, long startAuditId, Exception failure) {
+  private String executeBackupSnapshot(SaveGuardianService shared, int keep) throws Exception {
+    if (shared != null) {
+      return shared.snapshot().getFileName().toString();
+    }
+    synchronized (backupMutex) {
+      try (var guard = new SaveGuardianService(services.db().file(), keep)) {
+        return guard.snapshot().getFileName().toString();
+      }
+    }
+  }
+
+  private void recordBackupFailedAudit(
+      AdminAuth.Login user, String mode, String requestId, long startAuditId, Exception err) {
+    String rawType = err.getClass().getSimpleName();
+    String errorType = sanitizeLabel(rawType, 64);
+    if (errorType.isEmpty()) {
+      errorType = "Exception";
+    }
+    String finalErrorType = errorType;
     try {
       services.sql().write(
           true,
@@ -552,17 +702,16 @@ final class GmDataOperations {
                 connection,
                 user,
                 "backup_failed",
-                intentId,
-                Map.of("startAuditId", startAuditId),
+                "guardian:" + mode,
+                Map.of(),
                 Map.of(
-                    "intent", intentId,
+                    "requestId", requestId,
                     "startAuditId", startAuditId,
-                    "error", failure.getClass().getName()),
+                    "errorType", finalErrorType),
                 null);
           });
-    } catch (Exception auditFailure) {
-      failure.addSuppressed(auditFailure);
-      log.warn("Best-effort backup_failed audit write failed for intent={}", intentId, auditFailure);
+    } catch (Exception auditErr) {
+      log.warn("Failed to persist backup_failed audit requestId={}", requestId, auditErr);
     }
   }
 

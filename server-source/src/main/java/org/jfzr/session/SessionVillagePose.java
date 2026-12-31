@@ -27,6 +27,10 @@ final class SessionVillagePose {
   private volatile boolean villageEntry;
   private volatile boolean villageASent;
   private volatile boolean villageCSent;
+  private volatile boolean hasTownTravelStamp;
+  private volatile long lastTownTravelNanos;
+  private volatile boolean hasInvalidTownWarnStamp;
+  private volatile long lastInvalidTownWarnNanos;
 
   StageLicenseDao.ReturnPoint pendingVillageReturn() {
     return this.pendingVillageReturn;
@@ -188,6 +192,39 @@ final class SessionVillagePose {
     this.villageASent = false;
     this.villageCSent = false;
     this.pendingVillageReturn = null;
+    this.clearTownTravelState();
     this.clearVillagePositionReports();
+  }
+
+  boolean hasTownTravelStamp() {
+    return this.hasTownTravelStamp;
+  }
+
+  long lastTownTravelNanos() {
+    return this.lastTownTravelNanos;
+  }
+
+  void recordTownTravelNanos(long nowNanos) {
+    this.lastTownTravelNanos = nowNanos;
+    this.hasTownTravelStamp = true;
+  }
+
+  boolean shouldLogInvalidTownTravel(long nowNanos, long minIntervalNanos) {
+    if (this.hasInvalidTownWarnStamp) {
+      long elapsed = nowNanos - this.lastInvalidTownWarnNanos;
+      if (elapsed >= 0L && elapsed < minIntervalNanos) {
+        return false;
+      }
+    }
+    this.lastInvalidTownWarnNanos = nowNanos;
+    this.hasInvalidTownWarnStamp = true;
+    return true;
+  }
+
+  void clearTownTravelState() {
+    this.hasTownTravelStamp = false;
+    this.lastTownTravelNanos = 0L;
+    this.hasInvalidTownWarnStamp = false;
+    this.lastInvalidTownWarnNanos = 0L;
   }
 }

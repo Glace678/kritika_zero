@@ -11,32 +11,33 @@ import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.*;
 import org.jfzr.data.Database;
-import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.session.*;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /** This surface reads bounded projections only. No selectable SQL, secrets, or raw packet data. */
 final class ConsoleData {
-  private static final Logger log = LoggerFactory.getLogger(ConsoleData.class);
   private static final long BACKUPS_TTL_NANOS = 5_000_000_000L;
-  private static final long INTEGRITY_TTL_NANOS = 30_000_000_000L;
+  private static final long PATCH_TTL_NANOS = 5_000_000_000L;
+  private static final long MAX_HASH_BYTES = 16_777_216L;
 
   private record BackupsSnapshot(long atNanos, List<Map<String, Object>> rows) {}
 
-  private record IntegritySnapshot(long atNanos, boolean evidenceChainOk, boolean auditChainOk) {}
+  private record PatchSnapshot(String ref, long atNanos, List<Map<String, Object>> rows) {}
+
+  private record HashedFile(String sha256, long bytes) {}
 
   private final Database db;
   private final SessionManager sessions;
   private final SqliteWriteBatchEngine sql, observed;
   private final LiveGmOperator gm;
-  private final GmDataOperations.DeniedAuditThrottle readOnlyDeniedThrottle =
-      new GmDataOperations.DeniedAuditThrottle();
+  private final GmDataOperations.DeniedAuditThrottle readOnlyUnauthThrottle =
+      new GmDataOperations.DeniedAuditThrottle(3, 20);
+  private final GmDataOperations.DeniedAuditThrottle readOnlyAuthRbacThrottle =
+      new GmDataOperations.DeniedAuditThrottle(10, 60);
   private final Semaphore verifying = new Semaphore(1);
   private final Object backupsLock = new Object();
   private volatile BackupsSnapshot backupsCache;
-  private final Object integrityLock = new Object();
-  private volatile IntegritySnapshot integrityCache;
+  private final Object patchLock = new Object();
+  private volatile PatchSnapshot patchCache;
   private final Deque<Map<String, Object>> history = new ArrayDeque<>();
   private final Map<Session, long[]> prior = new IdentityHashMap<>();
   private long sequence, lastTime;
@@ -70,25 +71,27 @@ final class ConsoleData {
       gm.recordConsoleEvent(actor, role, action, safeTarget);
       return;
     }
-    appendHistory(actor, action, safeTarget, null, 0);
+    appendHistory(actor, action, safeTarget, null, 0, 0L);
   }
 
   void recordSecurityDenial(
       String ip, String actor, AdminAuth.Role role, String actionName, int status)
       throws Exception {
-    recordSecurityDenial(ip, actor, role, actionName, status, false);
+    recordSecurityDenial(GmDataOperations.DenialTier.UNAUTH, ip, actor, role, actionName, status);
   }
 
   void recordSecurityDenial(
+      GmDataOperations.DenialTier tier,
       String ip,
       String actor,
       AdminAuth.Role role,
       String actionName,
-      int status,
-      boolean authenticated)
+      int status)
       throws Exception {
+    GmDataOperations.DenialTier effectiveTier =
+        tier == null ? GmDataOperations.DenialTier.UNAUTH : tier;
     if (gm != null) {
-      gm.recordSecurityDenial(ip, actor, role, actionName, status, authenticated);
+      gm.recordSecurityDenial(effectiveTier, ip, actor, role, actionName, status);
       return;
     }
     String safeIp = GmDataOperations.sanitizeLabel(ip, 45);
@@ -97,16 +100,23 @@ final class ConsoleData {
     if (safeAction.isEmpty()) {
       safeAction = "unknown";
     }
-    String key = safeIp + ":" + safeActor + ":" + safeAction + ":" + status;
-    if (readOnlyDeniedThrottle.acquire(key, System.nanoTime(), authenticated) < 0L) {
+    String key =
+        GmDataOperations.denialThrottleKey(effectiveTier, safeIp, safeActor, safeAction, status);
+    GmDataOperations.DeniedAuditThrottle throttle =
+        effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
+            ? readOnlyAuthRbacThrottle
+            : readOnlyUnauthThrottle;
+    long suppressed = throttle.acquire(key, System.nanoTime());
+    if (suppressed < 0L) {
       return;
     }
     String event = status == 403 ? "access_denied" : "auth_denied";
-    appendHistory(safeActor, event, safeAction + ":" + status, safeIp, status);
+    appendHistory(safeActor, event, safeAction + ":" + status, safeIp, status, suppressed);
   }
 
   private synchronized void appendHistory(
-      String actor, String action, String target, String ip, int status) throws Exception {
+      String actor, String action, String target, String ip, int status, long suppressed)
+      throws Exception {
     var row = new LinkedHashMap<String, Object>();
     row.put("id", ++sequence);
     row.put("time", now());
@@ -118,6 +128,9 @@ final class ConsoleData {
     }
     if (status > 0) {
       row.put("status", status);
+    }
+    if (suppressed > 0L) {
+      row.put("suppressed", suppressed);
     }
     row.put("previous", previous);
     previous = sha(json(row));
@@ -195,47 +208,9 @@ final class ConsoleData {
     var payload = new LinkedHashMap<>(sample());
     if (role != AdminAuth.Role.VIEWER) {
       payload.put("signalRevision", org.jfzr.fairplay.SessionObservations.revision(db));
-      if (gm != null) {
-        payload.put("evidenceChainOk", gm.lastEvidenceChainOk());
-        payload.put("auditChainOk", gm.lastAuditChainOk());
-      } else {
-        IntegritySnapshot snap = readOnlyIntegrity();
-        payload.put("evidenceChainOk", snap.evidenceChainOk());
-        payload.put("auditChainOk", snap.auditChainOk());
-      }
     }
 
     return payload;
-  }
-
-  private IntegritySnapshot readOnlyIntegrity() {
-    long now = System.nanoTime();
-    IntegritySnapshot cached = integrityCache;
-    if (cached != null && now - cached.atNanos() < INTEGRITY_TTL_NANOS) {
-      return cached;
-    }
-    synchronized (integrityLock) {
-      now = System.nanoTime();
-      cached = integrityCache;
-      if (cached != null && now - cached.atNanos() < INTEGRITY_TTL_NANOS) {
-        return cached;
-      }
-      IntegritySnapshot fresh;
-      try {
-        fresh =
-            sql.read(
-                conn ->
-                    new IntegritySnapshot(
-                        System.nanoTime(),
-                        FairPlayEnforcementEngine.verifyJournal(conn),
-                        LiveGmOperator.verifyAuditChain(conn)));
-      } catch (Exception err) {
-        log.error("[Console] read-only integrity check failed", err);
-        fresh = new IntegritySnapshot(System.nanoTime(), false, false);
-      }
-      integrityCache = fresh;
-      return fresh;
-    }
   }
 
   private List<Map<String, Object>> online(boolean world) throws Exception {
@@ -289,59 +264,14 @@ final class ConsoleData {
     }
   }
 
+  void invalidateBackupsCache() {
+    synchronized (backupsLock) {
+      backupsCache = null;
+    }
+  }
+
   private List<Map<String, Object>> scanBackups() throws Exception {
-    var dir = db.file().resolveSibling(db.file().getFileName() + ".guard");
-    if (!Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
-      return List.of();
-    }
-
-    List<Path> candidates;
-    try (var files = Files.list(dir)) {
-      candidates =
-          files
-              .filter(inputPath -> inputPath.toString().endsWith(".idx"))
-              .sorted(Comparator.reverseOrder())
-              .limit(256)
-              .toList();
-    } catch (NoSuchFileException ignored) {
-      return List.of();
-    }
-
-    var out = new ArrayList<Map<String, Object>>();
-    for (var path : candidates) {
-      if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-        continue;
-      }
-
-      var name = path.getFileName().toString();
-      if (!name.matches("\\d{16}-[0-9a-f]{64}\\.idx")) {
-        continue;
-      }
-
-      byte[] bytes;
-      try {
-        if (Files.size(path) > 16_777_216) {
-          continue;
-        }
-        bytes = Files.readAllBytes(path);
-      } catch (NoSuchFileException ignored) {
-        continue;
-      }
-      if (bytes.length > 16_777_216) {
-        continue;
-      }
-
-      String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-      out.add(
-          Map.of(
-              "manifest",
-              name,
-              "indexVerified",
-              name.endsWith(hash + ".idx"),
-              "size",
-              (long) bytes.length));
-    }
-    return out;
+    return GmManualBackupStore.scanAllBackups(db.file());
   }
 
   List<?> view(String key, Map<String, String> query, AdminAuth.Role role) throws Exception {
@@ -352,10 +282,7 @@ final class ConsoleData {
 
     return switch (key) {
       case "live" -> List.of(sample());
-      case "telemetry" -> {
-        org.jfzr.runtime.p18.RuntimeTelemetry.startIfRequested();
-        yield List.of(org.jfzr.runtime.p18.RuntimeTelemetry.snapshot());
-      }
+      case "telemetry" -> List.of(org.jfzr.runtime.p18.RuntimeTelemetry.snapshot());
       case "world", "players" -> online(key.equals("world"));
       case "characters" -> findCharacters(query);
       case "inventory" -> inventoryView(query);
@@ -366,9 +293,8 @@ final class ConsoleData {
               .toList();
       case "audit" -> auditView(role);
       case "bans" -> {
-        boolean activeOnly = "true".equalsIgnoreCase(query.getOrDefault("active", "false"));
         if (gm != null) {
-          yield gm.bans(activeOnly);
+          yield gm.bans("true".equalsIgnoreCase(query.getOrDefault("active", "false")));
         } else {
           yield sql.read(
               localConnection ->
@@ -377,7 +303,7 @@ final class ConsoleData {
                               "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'")
                           == 0
                       ? List.of()
-                      : org.jfzr.fairplay.FairPlayBanStore.list(localConnection, activeOnly));
+                      : org.jfzr.fairplay.FairPlayBanStore.list(localConnection, false));
         }
       }
       case "catalog" -> gm != null ? gm.searchCatalog(query.getOrDefault("q", "")) : List.of();
@@ -456,7 +382,7 @@ final class ConsoleData {
 
     try {
       String name = text(query, "manifest", 96);
-      var pass = org.jfzr.data.SaveGuardianService.inspect(db.file(), name);
+      var pass = inspectAcrossChannels(name);
       return List.of(
           Map.of(
               "sha256",
@@ -474,6 +400,19 @@ final class ConsoleData {
     }
   }
 
+  private org.jfzr.data.SaveGuardianService.Inspection inspectAcrossChannels(String name)
+      throws Exception {
+    try {
+      return org.jfzr.data.SaveGuardianService.inspect(db.file(), name);
+    } catch (IllegalArgumentException ex) {
+      String reason = ex.getMessage();
+      if ("snapshot_root".equals(reason) || "missing_chunk".equals(reason)) {
+        return GmManualBackupStore.inspect(db.file(), name);
+      }
+      throw ex;
+    }
+  }
+
   private List<?> fairPlayView() throws Exception {
     var live = org.jfzr.fairplay.SessionObservations.list(db);
     if (!live.isEmpty()) {
@@ -481,51 +420,83 @@ final class ConsoleData {
     }
 
     return sql.read(
-        connection2 -> {
-          if (scalar(
-                  connection2,
-                  "SELECT COUNT(*) FROM sqlite_master "
-                      + "WHERE type='table' AND name='p9_fairplay_evidence'")
-              == 0) {
-            return List.of();
-          }
-          Set<String> cols = new HashSet<>();
-          for (var col : rows(connection2, "PRAGMA table_info(p9_fairplay_evidence)")) {
-            Object name = col.get("name");
-            if (name != null) {
-              cols.add(String.valueOf(name).toLowerCase(Locale.ROOT));
-            }
-          }
-          boolean hasV2 =
-              cols.contains("account") && cols.contains("ip") && cols.contains("ban_id");
-          String query =
-              hasV2
-                  ? "SELECT id,at,owner,account,ip,ban_id,category,score,verdict,detail,digest "
-                      + "FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 100"
-                  : "SELECT id,at,owner,category,score,verdict,detail,digest "
-                      + "FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 100";
-          return rows(connection2, query);
-        });
+        connection2 ->
+            scalar(
+                        connection2,
+                        "SELECT COUNT(*) FROM sqlite_master "
+                            + "WHERE type='table' AND name='p9_fairplay_evidence'")
+                    == 0
+                ? List.of()
+                : rows(
+                    connection2,
+                    "SELECT id,at,owner,category,score,verdict,detail,digest FROM p9_fairplay_evidence "
+                        + "ORDER BY id DESC LIMIT 100"));
+  }
+
+  private static HashedFile hashBoundedRegularFile(Path file, long maxBytes) throws Exception {
+    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IllegalArgumentException("file_unavailable");
+    }
+    MessageDigest digest = MessageDigest.getInstance("SHA-256");
+    byte[] buffer = new byte[8192];
+    long totalBytes = 0L;
+    try (var in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+      int read;
+      while ((read = in.read(buffer)) != -1) {
+        totalBytes += read;
+        if (totalBytes > maxBytes) {
+          throw new IllegalArgumentException("file_too_large");
+        }
+        digest.update(buffer, 0, read);
+      }
+    }
+    return new HashedFile(HexFormat.of().formatHex(digest.digest()), totalBytes);
   }
 
   private List<?> patchSummary() throws Exception {
     String ref = System.getProperty("jfzr.p9.patchManifest", "");
     if (ref.isEmpty()) {
+      patchCache = null;
       return List.of();
     }
+    long now = System.nanoTime();
+    PatchSnapshot cached = patchCache;
+    if (cached != null && cached.ref().equals(ref) && now - cached.atNanos() < PATCH_TTL_NANOS) {
+      return cached.rows();
+    }
+    synchronized (patchLock) {
+      now = System.nanoTime();
+      cached = patchCache;
+      if (cached != null && cached.ref().equals(ref) && now - cached.atNanos() < PATCH_TTL_NANOS) {
+        return cached.rows();
+      }
+      Path file = Path.of(ref);
+      HashedFile hashed = hashPatchManifest(file);
+      Path fileName = file.getFileName();
+      check(fileName != null, "manifest_unavailable");
+      List<Map<String, Object>> rows =
+          List.of(
+              Map.of(
+                  "manifest",
+                  fileName.toString(),
+                  "bytes",
+                  hashed.bytes(),
+                  "sha256",
+                  hashed.sha256()));
+      patchCache = new PatchSnapshot(ref, System.nanoTime(), rows);
+      return rows;
+    }
+  }
 
-    var file = Path.of(ref);
-    check(
-        Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && Files.size(file) <= 16_777_216,
-        "manifest_unavailable");
-    var hash = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file));
-    return List.of(
-        Map.of(
-            "manifest",
-            file.getFileName().toString(),
-            "bytes",
-            Files.size(file),
-            "sha256",
-            HexFormat.of().formatHex(hash)));
+  private HashedFile hashPatchManifest(Path file) throws Exception {
+    try {
+      return hashBoundedRegularFile(file, MAX_HASH_BYTES);
+    } catch (java.io.IOException unavailable) {
+      patchCache = null;
+      throw new IllegalArgumentException("manifest_unavailable", unavailable);
+    } catch (IllegalArgumentException invalid) {
+      patchCache = null;
+      throw invalid;
+    }
   }
 }
