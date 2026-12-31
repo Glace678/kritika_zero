@@ -5,11 +5,27 @@
 
 package org.jfzr.feature;
 
-import java.util.concurrent.ConcurrentHashMap;
-
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.TradeModels;
 import static org.jfzr.feature.P12SocialService.TradeEscrowState;
 
 final class TradeEscrowBook {
@@ -20,9 +36,35 @@ final class TradeEscrowBook {
       new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, Integer> FIRST_APPROVER = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, Long> OFFER_UPDATED_MS = new ConcurrentHashMap<>();
+  static final ConcurrentHashMap<String, String> LOCKED_SNAPSHOT_HASH = new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, ConcurrentHashMap<Long, Integer>> QUANTITIES =
       new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, P12WaveStateDao> TRADE_DAOS = new ConcurrentHashMap<>();
+  private static final ThreadLocal<ResolvedSessionActor> RESOLVED_ACTOR = new ThreadLocal<>();
+
+  private static final String[][] EXT_META_QUERIES = {
+      {"character_item_enchants",
+          "SELECT slot_index,enchant_id,scroll_item_id FROM character_item_enchants WHERE inventory_id=? AND character_id=? ORDER BY slot_index,enchant_id,scroll_item_id"},
+      {"p12_item_jewel_sockets",
+          "SELECT socket_count,primary_socket_shape_id,secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id FROM p12_item_jewel_sockets WHERE item_row_id=? AND character_id=?"},
+      {"p12_item_star_engrave",
+          "SELECT star_level FROM p12_item_star_engrave WHERE item_row_id=? AND character_id=?"},
+      {"p12_item_star_engrave_pieces",
+          "SELECT piece_slot,active,attempt_count FROM p12_item_star_engrave_pieces WHERE item_row_id=? AND character_id=? ORDER BY piece_slot"},
+      {"p12_base_status_state",
+          "SELECT base_status_id,current_value,increase_steps,override_count,block_expiration_ms FROM p12_base_status_state WHERE instance_id=? AND character_id=? ORDER BY base_status_id"},
+      {"p12_dice_reforge_state",
+          "SELECT option_slot,event_option_id,reforge_count FROM p12_dice_reforge_state WHERE instance_id=? AND character_id=? ORDER BY option_slot"},
+      {"solo_enhance_blessing",
+          "SELECT misses FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?"},
+  };
+
+  private record ResolvedSessionActor(String tradeId, int partyId) {}
+
+  private record ItemDigestRow(
+      long rowId, long canonicalUid, String itemId, long itemRowId, String grade, int stackCount,
+      int enhanceLevel, String optionChoice, String durabilityToken, int isBound,
+      String expireTime, int equipped) {}
 
   private TradeEscrowBook() {}
 
@@ -48,8 +90,7 @@ final class TradeEscrowBook {
           return existing;
         }
       }
-      FIRST_APPROVER.remove(id);
-      OFFER_UPDATED_MS.put(id, System.currentTimeMillis());
+      invalidateOfferLock(id);
       TradeEscrowState updated = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
           partnerId, existing.targetName(), existing.gold(), existing.dia(), partnerGold,
           existing.partnerDia(), existing.itemsA(), copyB, "ESCROW");
@@ -76,9 +117,19 @@ final class TradeEscrowBook {
     }
   }
 
+  static void invalidateOfferLock(String tradeId) {
+    if (tradeId == null || tradeId.isEmpty()) {
+      return;
+    }
+    FIRST_APPROVER.remove(tradeId);
+    LOCKED_SNAPSHOT_HASH.remove(tradeId);
+    OFFER_UPDATED_MS.put(tradeId, System.currentTimeMillis());
+  }
+
   static void removeTradeIndex(TradeEscrowState escrow) {
     FIRST_APPROVER.remove(escrow.tradeId());
     OFFER_UPDATED_MS.remove(escrow.tradeId());
+    LOCKED_SNAPSHOT_HASH.remove(escrow.tradeId());
     QUANTITIES.remove(escrow.tradeId());
     TRADE_DAOS.remove(escrow.tradeId());
     if (escrow.initiatorId() > 0) {
@@ -146,6 +197,7 @@ final class TradeEscrowBook {
       P12WaveStateDao stateDao, int partyId, String actorName) {
     String directId = CHAR_TO_TRADE.get(partyId);
     if (directId != null && TRADES_BY_ID.containsKey(directId)) {
+      RESOLVED_ACTOR.set(new ResolvedSessionActor(directId, partyId));
       return directId;
     }
     String matchedKey = findPendingTargetKey(stateDao, partyId, actorName);
@@ -166,10 +218,25 @@ final class TradeEscrowBook {
       if (joinedHolder[0] != null) {
         PENDING_BY_TARGET.remove(matchedKey, pendingId);
         CHAR_TO_TRADE.put(partyId, pendingId);
+        RESOLVED_ACTOR.set(new ResolvedSessionActor(pendingId, partyId));
         return pendingId;
       }
     }
+    RESOLVED_ACTOR.remove();
     return "";
+  }
+
+  static int consumeResolvedPartyId(String tradeId) {
+    ResolvedSessionActor actor = RESOLVED_ACTOR.get();
+    RESOLVED_ACTOR.remove();
+    if (actor == null || tradeId == null || !tradeId.equals(actor.tradeId())) {
+      return 0;
+    }
+    return actor.partyId();
+  }
+
+  static void clearResolvedActor() {
+    RESOLVED_ACTOR.remove();
   }
 
   private static String findPendingTargetKey(
@@ -209,5 +276,213 @@ final class TradeEscrowBook {
       return "";
     }
     return uids.stream().sorted().map(String::valueOf).collect(Collectors.joining(","));
+  }
+
+  static boolean constantTimeEquals(String expectedHex, String actualHex) {
+    if (expectedHex == null || actualHex == null) {
+      return false;
+    }
+    return MessageDigest.isEqual(
+        expectedHex.getBytes(StandardCharsets.UTF_8),
+        actualHex.getBytes(StandardCharsets.UTF_8));
+  }
+
+  static String computeSnapshotHash(
+      Connection connection, TradeEscrowState state, Map<Long, Integer> quantities)
+      throws SQLException {
+    MessageDigest md = sha256();
+    updateString(md, "JFZR-TRADE-SNAPSHOT-V1");
+    updateString(md, state.tradeId());
+    updateInt(md, state.initiatorId());
+    updateInt(md, state.partnerId());
+    updateLong(md, state.gold());
+    updateLong(md, state.dia());
+    updateLong(md, state.partnerGold());
+    updateLong(md, state.partnerDia());
+    boolean stockBacked = isStockBacked(connection, state.initiatorId(), state.partnerId());
+    updateInt(md, stockBacked ? 1 : 0);
+    hashSideItems(md, connection, "A", state.initiatorId(), state.itemsA(), quantities, stockBacked);
+    hashSideItems(md, connection, "B", state.partnerId(), state.itemsB(), quantities, stockBacked);
+    return HexFormat.of().formatHex(md.digest());
+  }
+
+  private static boolean isStockBacked(Connection connection, int partyA, int partyB)
+      throws SQLException {
+    if (connection == null || !TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.tableExists(connection, "character_inventory")) {
+      return false;
+    }
+    return StockLedgerRows.hasStockCharacter(connection, partyA)
+        && StockLedgerRows.hasStockCharacter(connection, partyB);
+  }
+
+  private static void hashSideItems(
+      MessageDigest md, Connection conn, String sideTag, int ownerId, Set<Long> uids,
+      Map<Long, Integer> quantities, boolean stockBacked) throws SQLException {
+    updateString(md, sideTag);
+    List<Long> sorted = new ArrayList<>(uids == null ? Set.of() : uids);
+    Collections.sort(sorted);
+    updateInt(md, sorted.size());
+    if (sorted.isEmpty()) {
+      return;
+    }
+    Map<Long, ItemDigestRow> rows = stockBacked ? loadOwnerItemRows(conn, ownerId) : Map.of();
+    for (long uid : sorted) {
+      int quotedQty = quantities == null ? -1 : quantities.getOrDefault(uid, -1);
+      updateLong(md, uid);
+      updateInt(md, quotedQty);
+      if (!stockBacked) {
+        continue;
+      }
+      ItemDigestRow row = rows.get(uid);
+      if (row == null) {
+        throw new BusinessRejectionException("Escrowed item UID missing in snapshot: " + uid);
+      }
+      hashItemRow(md, conn, ownerId, row);
+    }
+  }
+
+  private static Map<Long, ItemDigestRow> loadOwnerItemRows(Connection conn, int ownerId)
+      throws SQLException {
+    String sql = buildInventorySnapshotQuery(conn);
+    Map<Long, ItemDigestRow> result = new HashMap<>();
+    Set<Long> seen = new HashSet<>();
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setInt(1, ownerId);
+      try (ResultSet rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          ItemDigestRow row = readItemDigestRow(rs, seen);
+          if (row.equipped() == 0) {
+            result.put(row.canonicalUid(), row);
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  private static String buildInventorySnapshotQuery(Connection conn) throws SQLException {
+    String hiCol = colOr(conn, "item_serial_hi", "COALESCE(item_serial_hi, 0)", "0");
+    String itemIdCol = colOr(conn, "item_id", "COALESCE(item_id, '')", "''");
+    String itemRowCol = colOr(conn, "item_row_id", "COALESCE(item_row_id, 0)", "0");
+    String gradeCol = colOr(conn, "grade", "COALESCE(grade, '')", "''");
+    String stackCol = colOr(conn, "stack_count", "COALESCE(stack_count, 1)", "1");
+    String enhanceCol = colOr(conn, "enhance_level", "COALESCE(enhance_level, 0)", "0");
+    String optCol = colOr(conn, "option_choice", "COALESCE(option_choice, '')", "''");
+    String durCol = colOr(conn, "durability", "durability", "NULL");
+    String boundCol = colOr(conn, "is_bound", "COALESCE(is_bound, 0)", "0");
+    String expireCol = colOr(conn, "expire_time", "COALESCE(expire_time, '')", "''");
+    String eqCol = colOr(conn, "equipped", "COALESCE(equipped, 0)", "0");
+    return "SELECT id, item_serial, " + hiCol + ", " + itemIdCol + ", " + itemRowCol + ", "
+        + gradeCol + ", " + stackCol + ", " + enhanceCol + ", " + optCol + ", " + durCol + ", "
+        + boundCol + ", " + expireCol + ", " + eqCol
+        + " FROM character_inventory WHERE character_id = ?";
+  }
+
+  private static String colOr(Connection conn, String col, String expr, String fallback)
+      throws SQLException {
+    return TradeModels.columnExists(conn, "character_inventory", col) ? expr : fallback;
+  }
+
+  private static ItemDigestRow readItemDigestRow(ResultSet rs, Set<Long> seen) throws SQLException {
+    long rowId = rs.getLong(1);
+    long serial = (rs.getLong(3) << 32) | (rs.getLong(2) & 0xffffffffL);
+    long uid = serial == 0L ? rowId : serial;
+    if (!seen.add(uid)) {
+      throw new BusinessRejectionException("Duplicate stock item identity");
+    }
+    return new ItemDigestRow(rowId, uid, rs.getString(4), rs.getLong(5), rs.getString(6),
+        rs.getInt(7), rs.getInt(8), rs.getString(9),
+        rs.getObject(10) == null ? null : canonicalValue(rs.getDouble(10)),
+        rs.getInt(11), rs.getString(12), rs.getInt(13));
+  }
+
+  private static void hashItemRow(
+      MessageDigest md, Connection conn, int ownerId, ItemDigestRow row) throws SQLException {
+    updateLong(md, row.rowId());
+    updateString(md, row.itemId());
+    updateLong(md, row.itemRowId());
+    updateString(md, row.grade());
+    updateInt(md, row.stackCount());
+    updateInt(md, row.enhanceLevel());
+    updateString(md, row.optionChoice());
+    updateString(md, row.durabilityToken());
+    updateInt(md, row.isBound());
+    updateString(md, row.expireTime());
+    updateInt(md, row.equipped());
+    hashExtensionMetadata(md, conn, ownerId, row.rowId());
+  }
+
+  private static void hashExtensionMetadata(
+      MessageDigest md, Connection conn, int ownerId, long rowId) throws SQLException {
+    for (String[] entry : EXT_META_QUERIES) {
+      if (!TradeModels.tableExists(conn, entry[0])) {
+        continue;
+      }
+      updateString(md, entry[0]);
+      try (PreparedStatement stmt = conn.prepareStatement(entry[1])) {
+        stmt.setLong(1, rowId);
+        stmt.setInt(2, ownerId);
+        hashResultRows(md, stmt);
+      }
+    }
+    if (TradeModels.tableExists(conn, "equipment_instance_status")) {
+      updateString(md, "equipment_instance_status");
+      String sql = "SELECT kind,status_key,value,source FROM equipment_instance_status "
+          + "WHERE instance_id=? ORDER BY kind,status_key";
+      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+        stmt.setLong(1, rowId);
+        hashResultRows(md, stmt);
+      }
+    }
+  }
+
+  private static void hashResultRows(MessageDigest md, PreparedStatement stmt) throws SQLException {
+    try (ResultSet rs = stmt.executeQuery()) {
+      int cols = rs.getMetaData().getColumnCount();
+      while (rs.next()) {
+        updateInt(md, cols);
+        for (int i = 1; i <= cols; i++) {
+          updateString(md, canonicalValue(rs.getObject(i)));
+        }
+      }
+    }
+  }
+
+  private static String canonicalValue(Object val) {
+    if (val == null) {
+      return null;
+    }
+    if (val instanceof Number num && (val instanceof Double || val instanceof Float)) {
+      double d = num.doubleValue();
+      return Long.toHexString(Double.doubleToLongBits(d == 0.0d ? 0.0d : d));
+    }
+    return String.valueOf(val);
+  }
+
+  private static MessageDigest sha256() {
+    try {
+      return MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException impossible) {
+      throw new IllegalStateException("SHA-256 unavailable", impossible);
+    }
+  }
+
+  private static void updateInt(MessageDigest md, int value) {
+    md.update(ByteBuffer.allocate(4).putInt(value).array());
+  }
+
+  private static void updateLong(MessageDigest md, long value) {
+    md.update(ByteBuffer.allocate(8).putLong(value).array());
+  }
+
+  private static void updateString(MessageDigest md, String value) {
+    if (value == null) {
+      updateInt(md, -1);
+      return;
+    }
+    byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+    updateInt(md, bytes.length);
+    md.update(bytes);
   }
 }

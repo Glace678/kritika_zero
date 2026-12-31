@@ -65,14 +65,22 @@ final class TradeOfferEdits {
   }
 
   static void handleTradeAnswer(P12WaveStateDao stateDao, String tradeId, byte[] body) {
-    if (tradeId == null || tradeId.isEmpty()) {
+    int partyId = TradeEscrowBook.consumeResolvedPartyId(tradeId);
+    handleTradeAnswer(stateDao, partyId, tradeId, body);
+  }
+
+  static void handleTradeAnswer(
+      P12WaveStateDao stateDao, int partyId, String tradeId, byte[] body) {
+    TradeEscrowBook.clearResolvedActor();
+    if (tradeId == null || tradeId.isEmpty() || partyId <= 0) {
       return;
     }
     int answerResult =
         body != null && body.length >= 4 ? P12WireDecoders.readIntAt(body, 0) : 0;
     TradeEscrowState[] snapshot = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
-      if (!"PENDING".equals(existing.status()) || existing.partnerId() <= 0) {
+      if (!"PENDING".equals(existing.status()) || existing.partnerId() <= 0
+          || partyId != existing.partnerId()) {
         return existing;
       }
       if (answerResult != 0) {
@@ -91,6 +99,10 @@ final class TradeOfferEdits {
 
   static TradeEscrowState appendEscrowItem(
       TradeEscrowState existing, boolean isPartner, long itemUid) {
+    TradeEscrowBook.clearResolvedActor();
+    if (existing == null || !isEditableStatus(existing.status())) {
+      return existing;
+    }
     Set<Long> nextA = existing.itemsA();
     Set<Long> nextB = existing.itemsB();
     if (isPartner) {
@@ -102,14 +114,19 @@ final class TradeOfferEdits {
       updatedA.add(itemUid);
       nextA = Set.copyOf(updatedA);
     }
-    TradeEscrowBook.OFFER_UPDATED_MS.put(existing.tradeId(), System.currentTimeMillis());
+    TradeEscrowBook.invalidateOfferLock(existing.tradeId());
     return new TradeEscrowState(existing.tradeId(), existing.initiatorId(), existing.partnerId(),
         existing.targetName(), existing.gold(), existing.dia(), existing.partnerGold(),
         existing.partnerDia(), nextA, nextB, "ESCROW");
   }
 
+  private static boolean isEditableStatus(String status) {
+    return "OPEN".equals(status) || "ESCROW".equals(status);
+  }
+
   static void handleTradePutGold(P12WaveStateDao stateDao, int partyId, String tradeId,
       byte[] body, Map<String, Object> overrides) {
+    TradeEscrowBook.clearResolvedActor();
     int rawGold = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 0;
     int rawDia = 0;
     if (body != null && body.length >= 8) {
@@ -139,7 +156,7 @@ final class TradeOfferEdits {
       long nextGoldB = isPartner ? safeGold : existing.partnerGold();
       long nextDiaA = isPartner ? existing.dia() : safeDia;
       long nextDiaB = isPartner ? safeDia : existing.partnerDia();
-      TradeEscrowBook.OFFER_UPDATED_MS.put(id, System.currentTimeMillis());
+      TradeEscrowBook.invalidateOfferLock(id);
       snapshot[0] = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
           existing.partnerId(), existing.targetName(), nextGoldA, nextDiaA, nextGoldB, nextDiaB,
           existing.itemsA(), existing.itemsB(), "ESCROW");
