@@ -35,6 +35,7 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.Database;
 import org.jfzr.data.sdb.SdbImportRows.Row;
+import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -112,25 +113,30 @@ public final class SdbImporter {
   // The staging database is private to this import. Keep one session, but commit each source.
   private void importFiles(Path realRoot, List<Path> files) {
     String sourceName = realRoot.relativize(files.getFirst()).toString().replace('\\', '/');
+    SdbImportRows committedRows = rows.snapshot();
     try (var connection = db.open()) {
-      connection.setAutoCommit(false);
-      SdbImportRows committedRows = rows.snapshot();
-      try {
+      try (var tx = new WriteTxn(connection)) {
         createImportMetadataTables(connection);
-        var factory = sourceFactory();
-        for (Path file : files) {
-          sourceName = realRoot.relativize(file).toString().replace('\\', '/');
-          importFile(connection, realRoot, file, sourceName, factory);
-          connection.commit();
-          committedRows = rows.snapshot();
-        }
-      } catch (Exception failure) {
-        rows = committedRows;
-        rollbackImport(connection, failure);
-        throw failure;
+        tx.commit();
+      }
+      var factory = sourceFactory();
+      for (Path file : files) {
+        sourceName = realRoot.relativize(file).toString().replace('\\', '/');
+        committedRows = importSingleFile(connection, realRoot, file, sourceName, factory);
       }
     } catch (Exception failure) {
+      rows = committedRows;
       throw new IllegalStateException("SDB import stopped at " + sourceName, failure);
+    }
+  }
+
+  private SdbImportRows importSingleFile(
+      Connection connection, Path realRoot, Path file, String sourceName, XMLInputFactory factory)
+      throws Exception {
+    try (var tx = new WriteTxn(connection)) {
+      importFile(connection, realRoot, file, sourceName, factory);
+      tx.commit();
+      return rows.snapshot();
     }
   }
 
@@ -253,14 +259,6 @@ public final class SdbImporter {
       stamp.setString(1, text);
       stamp.setString(2, digest);
       stamp.executeUpdate();
-    }
-  }
-
-  private static void rollbackImport(Connection connection, Exception failure) {
-    try {
-      connection.rollback();
-    } catch (Exception rollbackEx) {
-      failure.addSuppressed(rollbackEx);
     }
   }
 

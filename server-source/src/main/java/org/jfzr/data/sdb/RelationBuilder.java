@@ -21,7 +21,7 @@ import org.jfzr.data.sdb.SdbRelationLayout.ViewSpec;
 import java.util.LinkedHashSet;
 import java.util.List;
 import org.jfzr.data.Database;
-import org.jfzr.data.dao.TransactionRollback;
+import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -177,7 +177,7 @@ public final class RelationBuilder {
 
   private static void replaceView(Connection connection, String name, String definition)
       throws SQLException {
-    try (var tx = new org.jfzr.feature.WriteTxn(connection);
+    try (var tx = new WriteTxn(connection);
         Statement statement = connection.createStatement()) {
       statement.executeUpdate("DROP VIEW IF EXISTS " + quote(name));
       statement.executeUpdate(definition);
@@ -190,7 +190,7 @@ public final class RelationBuilder {
   }
 
   private ParentCounts rebuildParents() {
-    try (Connection connection = db.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
+    try (Connection connection = db.open(); var tx = new WriteTxn(connection)) {
       try (var ddl = connection.createStatement()) {
         ddl.executeUpdate("CREATE TABLE IF NOT EXISTS sdb_type_map (parent_type TEXT PRIMARY KEY, table_name TEXT)");
       }
@@ -265,20 +265,14 @@ public final class RelationBuilder {
   }
 
   private void buildDerived() throws Exception {
-    try (var connection = db.open()) {
-      connection.setAutoCommit(false);
-      try {
-        if (tableExists(connection, "ShopInfo")) {
-          classifyShops(connection);
-        }
-        if (tableExists(connection, "SellItem")) {
-          updateSellItemRowKind(connection);
-        }
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
+    try (var connection = db.open(); var tx = new WriteTxn(connection)) {
+      if (tableExists(connection, "ShopInfo")) {
+        classifyShops(connection);
       }
+      if (tableExists(connection, "SellItem")) {
+        updateSellItemRowKind(connection);
+      }
+      tx.commit();
     }
   }
 
@@ -331,26 +325,25 @@ public final class RelationBuilder {
         return 0L;
       }
 
-      connection.setAutoCommit(false);
-      try {
+      long currentScalar;
+      long localScalar;
+      long scalar2;
+      try (var tx = new WriteTxn(connection)) {
         populateContextualSellItem(connection);
-        long currentScalar =
+        currentScalar =
             scalar(connection, "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'GOODS'");
-        long localScalar =
+        localScalar =
             scalar(connection, "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'LIMIT'");
-        long scalar2 =
+        scalar2 =
             scalar(
                 connection,
                 "SELECT COUNT(*) FROM SellItem WHERE RowKind = 'LIMIT' AND SellItemRef_row_id IS NOT NULL");
-        connection.commit();
-        log.info(
-            "  SellItem: \u5546\u54c1={} \u9650\u8d2d={}\uff08\u540c\u5e97\u89e3\u6790 {}\uff09",
-            new Object[] {currentScalar, localScalar, scalar2});
-        return scalar2;
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
+        tx.commit();
       }
+      log.info(
+          "  SellItem: \u5546\u54c1={} \u9650\u8d2d={}\uff08\u540c\u5e97\u89e3\u6790 {}\uff09",
+          new Object[] {currentScalar, localScalar, scalar2});
+      return scalar2;
     }
   }
 
