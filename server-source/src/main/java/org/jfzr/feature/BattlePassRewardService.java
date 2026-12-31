@@ -84,47 +84,108 @@ public final class BattlePassRewardService {
   }
 
   public static void configureSeason(
+      P12WaveStateDao stateDao,
+      String seasonId,
+      boolean active,
+      int maxStep,
+      int maxGrade,
+      long startedAtEpochSeconds) {
+    stateDao.runAtomic(
+        true,
+        conn -> {
+          configureSeason(conn, seasonId, active, maxStep, maxGrade, startedAtEpochSeconds);
+          return null;
+        });
+  }
+
+  public static void configureSeason(
       Connection conn, String seasonId, boolean active, int maxStep, int maxGrade)
       throws SQLException {
     String cleanSeason = requireSeason(seasonId);
     if (maxStep < 1 || maxStep > MAX_STEP || maxGrade < FREE_GRADE || maxGrade > MAX_GRADE) {
       throw new IllegalArgumentException("Invalid battle pass season limits");
     }
-    if (hasSeasonWindowColumns(conn)) {
-      String sql =
-          "INSERT INTO battle_pass_season"
-              + "(season_id,active,max_step,max_grade,started_at,ends_at,updated_at) "
-              + "VALUES(?,?,?,?,unixepoch(),unixepoch() + ?,unixepoch()) "
-              + "ON CONFLICT(season_id) DO UPDATE SET "
-              + "active=excluded.active,max_step=excluded.max_step,max_grade=excluded.max_grade,"
-              + "started_at=COALESCE(battle_pass_season.started_at,battle_pass_season.updated_at,"
-              + "excluded.started_at),"
-              + "ends_at=COALESCE(battle_pass_season.ends_at,"
-              + "COALESCE(battle_pass_season.started_at,battle_pass_season.updated_at,"
-              + "excluded.started_at) + ?,excluded.ends_at),"
-              + "updated_at=excluded.updated_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, cleanSeason);
-        ps.setInt(2, active ? 1 : 0);
-        ps.setInt(3, maxStep);
-        ps.setInt(4, maxGrade);
-        ps.setLong(5, DEFAULT_SEASON_DURATION_SECONDS);
-        ps.setLong(6, DEFAULT_SEASON_DURATION_SECONDS);
-        ps.executeUpdate();
-      }
-      return;
-    }
+    ensureSeasonWindowColumns(conn);
     String sql =
-        "INSERT INTO battle_pass_season(season_id,active,max_step,max_grade,updated_at) "
-            + "VALUES(?,?,?,?,unixepoch()) ON CONFLICT(season_id) DO UPDATE SET "
+        "INSERT INTO battle_pass_season"
+            + "(season_id,active,max_step,max_grade,started_at,ends_at,updated_at) "
+            + "VALUES(?,?,?,?,unixepoch(),unixepoch() + ?,unixepoch()) "
+            + "ON CONFLICT(season_id) DO UPDATE SET "
             + "active=excluded.active,max_step=excluded.max_step,max_grade=excluded.max_grade,"
+            + "started_at=CASE "
+            + "WHEN excluded.active = 1 AND battle_pass_season.active = 0 THEN excluded.started_at "
+            + "WHEN COALESCE(battle_pass_season.started_at, 0) > 0 THEN battle_pass_season.started_at "
+            + "ELSE excluded.started_at END,"
+            + "ends_at=CASE "
+            + "WHEN excluded.active = 1 AND battle_pass_season.active = 0 THEN excluded.ends_at "
+            + "WHEN COALESCE(battle_pass_season.ends_at, 0) > 0 THEN battle_pass_season.ends_at "
+            + "WHEN COALESCE(battle_pass_season.started_at, 0) > 0 THEN battle_pass_season.started_at + ? "
+            + "ELSE excluded.ends_at END,"
             + "updated_at=excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, cleanSeason);
       ps.setInt(2, active ? 1 : 0);
       ps.setInt(3, maxStep);
       ps.setInt(4, maxGrade);
+      ps.setLong(5, DEFAULT_SEASON_DURATION_SECONDS);
+      ps.setLong(6, DEFAULT_SEASON_DURATION_SECONDS);
       ps.executeUpdate();
+    }
+  }
+
+  public static void configureSeason(
+      Connection conn,
+      String seasonId,
+      boolean active,
+      int maxStep,
+      int maxGrade,
+      long startedAtEpochSeconds)
+      throws SQLException {
+    String cleanSeason = requireSeason(seasonId);
+    if (maxStep < 1
+        || maxStep > MAX_STEP
+        || maxGrade < FREE_GRADE
+        || maxGrade > MAX_GRADE
+        || startedAtEpochSeconds < 0L) {
+      throw new IllegalArgumentException("Invalid battle pass season configuration");
+    }
+    ensureSeasonWindowColumns(conn);
+    String sql =
+        "INSERT INTO battle_pass_season"
+            + "(season_id,active,max_step,max_grade,started_at,ends_at,updated_at) "
+            + "VALUES(?,?,?,?,?,?,unixepoch()) "
+            + "ON CONFLICT(season_id) DO UPDATE SET "
+            + "active=excluded.active,max_step=excluded.max_step,max_grade=excluded.max_grade,"
+            + "started_at=excluded.started_at,ends_at=excluded.ends_at,"
+            + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, cleanSeason);
+      ps.setInt(2, active ? 1 : 0);
+      ps.setInt(3, maxStep);
+      ps.setInt(4, maxGrade);
+      ps.setLong(5, startedAtEpochSeconds);
+      if (startedAtEpochSeconds > 0L) {
+        ps.setLong(6, startedAtEpochSeconds + DEFAULT_SEASON_DURATION_SECONDS);
+      } else {
+        ps.setNull(6, java.sql.Types.INTEGER);
+      }
+      ps.executeUpdate();
+    }
+  }
+
+  private static void ensureSeasonWindowColumns(Connection conn) throws SQLException {
+    if (!TradeModels.tableExists(conn, "battle_pass_season")) {
+      return;
+    }
+    if (!TradeModels.columnExists(conn, "battle_pass_season", "started_at")) {
+      try (var st = conn.createStatement()) {
+        st.execute("ALTER TABLE battle_pass_season ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0");
+      }
+    }
+    if (!TradeModels.columnExists(conn, "battle_pass_season", "ends_at")) {
+      try (var st = conn.createStatement()) {
+        st.execute("ALTER TABLE battle_pass_season ADD COLUMN ends_at INTEGER");
+      }
     }
   }
 
@@ -216,13 +277,19 @@ public final class BattlePassRewardService {
         || !TradeModels.tableExists(conn, "p12_cashshop_entitlement")) {
       return false;
     }
-    String escapedSeason = escapeLikeLiteral(seasonId.trim());
     String cleanSeason = seasonId.trim();
+    String escapedSeason = escapeLikeLiteral(cleanSeason);
+    boolean allowLegacyUnscoped = DEFAULT_SEASON.equals(cleanSeason);
+    String keyCondition =
+        allowLegacyUnscoped
+            ? "(product_key LIKE ? ESCAPE '\\' OR product_key = 'battle_pass:' || ? "
+                + "OR (product_key LIKE 'battle_pass:%' AND product_key NOT LIKE 'battle_pass:%:%'))"
+            : "(product_key LIKE ? ESCAPE '\\' OR product_key = 'battle_pass:' || ?)";
     String sql =
         "SELECT 1 FROM p12_cashshop_entitlement "
             + "WHERE character_id = ? "
-            + "AND (product_key LIKE ? ESCAPE '\\' OR product_key = 'battle_pass:' || ?) "
-            + "AND quantity > 0 AND (expires_at = 0 OR expires_at > ?) LIMIT 1";
+            + "AND " + keyCondition + " "
+            + "AND quantity > 0 AND expires_at > ? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setString(2, "battle_pass:" + escapedSeason + ":%");

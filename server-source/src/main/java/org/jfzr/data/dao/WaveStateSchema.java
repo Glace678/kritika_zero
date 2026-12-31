@@ -216,7 +216,7 @@ final class WaveStateSchema {
         + "active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),"
         + "max_step INTEGER NOT NULL DEFAULT 1000 CHECK(max_step >= 1),"
         + "max_grade INTEGER NOT NULL DEFAULT 10 CHECK(max_grade >= 1),"
-        + "started_at INTEGER,"
+        + "started_at INTEGER NOT NULL DEFAULT 0,"
         + "ends_at INTEGER,"
         + "updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS battle_pass_progress ("

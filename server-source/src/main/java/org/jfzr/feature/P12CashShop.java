@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
@@ -123,8 +124,6 @@ final class P12CashShop {
   static P12EntitlementTransactions.QuotaRule periodPackageQuotaRule(long oidProduct) {
     return new P12EntitlementTransactions.QuotaRule("period_package:" + oidProduct, 0, true);
   }
-
-  private record BattlePassSeasonWindow(String seasonId, long expiryMillis) {}
 
   static String entitlementKeyForOpcode(int opcode, long oidProduct) {
     return entitlementKeyForOpcode(opcode, oidProduct, BattlePassRewardService.DEFAULT_SEASON);
@@ -1057,7 +1056,10 @@ final class P12CashShop {
       overrides.put("OidProduct", 0);
       return true;
     }
+    long nowMillis = System.currentTimeMillis();
     String entitlementKey = BattlePassRewardService.entitlementKey(target.seasonId(), productId);
+    AtomicReference<BattlePassRewardService.DailySyncResult> syncResultRef = new AtomicReference<>();
+    AtomicReference<Packet> syncPushRef = new AtomicReference<>();
     P12EntitlementTransactions.EntitlementPurchase purchased =
         P12EntitlementTransactions.purchaseEntitlementAtomic(
             stateDao,
@@ -1073,7 +1075,7 @@ final class P12CashShop {
             connection -> {
               BattlePassRewardService.SeasonConfig activeSeason =
                   L069_BattlePassGuard.requireActiveUnexpiredSeason(
-                      connection, System.currentTimeMillis() / 1000L);
+                      connection, nowMillis / 1000L);
               if (!target.seasonId().equals(activeSeason.seasonId())) {
                 throw new P12WaveStateDao.BusinessRejectionException(
                     "Active battle pass season unavailable or changed");
@@ -1084,6 +1086,14 @@ final class P12CashShop {
                   activeSeason.seasonId(),
                   BattlePassRewardService.PAID_GRADE,
                   true);
+              BattlePassRewardService.DailySyncResult synced =
+                  BattlePassRewardService.syncProgressFromDailyTodo(
+                      connection, characterId, activeSeason);
+              Packet syncPush =
+                  BattlePassRewardService.buildSyncBattlePassPush(
+                      connection, characterId, activeSeason, synced.bpPoints(), nowMillis);
+              syncResultRef.set(synced);
+              syncPushRef.set(syncPush);
               return null;
             },
             expectedAccount);
@@ -1094,24 +1104,13 @@ final class P12CashShop {
     }
     overrides.put("OidProduct", (int) productId);
     markWalletSync(overrides, purchased);
+    BattlePassRewardService.DailySyncResult synced = syncResultRef.get();
+    Packet syncPush = syncPushRef.get();
+    if (synced != null && syncPush != null) {
+      BattlePassRewardService.putSyncBattlePassOverrides(
+          overrides, synced.bpPoints(), synced.unlockedStep(), syncPush);
+    }
     return true;
-  }
-
-  private static BattlePassSeasonWindow resolveActiveBattlePassWindow(P12WaveStateDao stateDao) {
-    return stateDao.runAtomic(
-        false,
-        connection -> {
-          BattlePassRewardService.SeasonConfig active =
-              BattlePassRewardService.resolveActiveSeason(connection);
-          if (active == null) {
-            return null;
-          }
-          long expiryMillis =
-              BattlePassRewardService.resolveSeasonExpiryEpochSeconds(
-                      connection, active.seasonId())
-                  * 1000L;
-          return new BattlePassSeasonWindow(active.seasonId(), expiryMillis);
-        });
   }
 
   private static long currentBlockExpiration() {
