@@ -41,12 +41,21 @@ public final class TownTravelSync {
     String sector = gameContext.stageInfos().startingSector(village);
     // 落盘成功后才离开旧房间；失败时角色仍可在原处重试。
     gameContext.progress().recordVillageEnter(character.id(), village);
-    resetVillageTravelState(gameContext, clientSession, village, sector);
     if (opcode == 59232) {
+      resetVillageTravelState(gameContext, clientSession, village, sector);
       gameContext.sendPacket(clientSession, new Packet(58399, new PacketWriter().u32(0L).toByteArray()));
+      gameContext.sendPacket(clientSession, new Packet(18557, reply(0, village, sector)));
+    } else {
+      completeVillageTravel(gameContext, clientSession, village, sector);
     }
-    gameContext.sendPacket(clientSession, new Packet(18557, reply(0, village, sector)));
     return true;
+  }
+
+  public static void completeVillageTravel(
+      GameContext gameContext, Session clientSession, String targetVillage, String startingSector) {
+    resetVillageTravelState(gameContext, clientSession, targetVillage, startingSector);
+    gameContext.sendPacket(
+        clientSession, new Packet(18557, reply(0, targetVillage, startingSector)));
   }
 
   private static String readRequestedVillage(Packet packet) {
