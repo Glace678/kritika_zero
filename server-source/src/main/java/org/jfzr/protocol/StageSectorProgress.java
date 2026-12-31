@@ -106,6 +106,9 @@ final class StageSectorProgress {
     } else {
       clientSession.combatSector(inputSector);
     }
+    if ((newInstance || changed) && room.physics.enabled()) {
+      refreshPhysicsForSector(clientSession, sectorOf(clientSession));
+    }
 
     if (inputSector == null || inputSector.isBlank()) {
       return;
@@ -121,6 +124,27 @@ final class StageSectorProgress {
     log.info("[combat] 已预加载基础 PopInfos：{} 共 {} 条（敌对怪 {} 只）",
         inputSector, entries.size(), hostileCount);
     room.roster.flushPendingAlive(clientSession);
+  }
+
+  void refreshPhysicsForSector(Session clientSession, String sectorId) {
+    if (!room.physics.enabled()) {
+      return;
+    }
+    String stage = clientSession == null ? room.boundStage : clientSession.currentStage();
+    if ((stage == null || stage.isBlank()) && room.boundStage != null) {
+      stage = room.boundStage;
+    }
+    var preload = room.activePreload;
+    var sector = preload == null ? null : preload.get(stage, sectorId);
+    if (sector == null) {
+      log.debug(
+          "[combat] 扇区物理障碍物未命中预加载映射：stage={}, sector={}，刷新为空障碍物世界",
+          stage,
+          sectorId);
+      room.refreshPhysicsForMap(null);
+      return;
+    }
+    room.refreshPhysicsForMap(sector.map());
   }
 
   void setCurrentSectorQuiet(Session clientSession, String inputSector) {

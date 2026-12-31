@@ -35,7 +35,7 @@ public final class StageCombatState {
   org.jfzr.combat.SkillBlessings blessings;
   org.jfzr.physics.StagePreloadCache activePreload;
   Path combatResources;
-  final org.jfzr.physics.ServerPhysicsWorld physics =
+  volatile org.jfzr.physics.ServerPhysicsWorld physics =
       org.jfzr.physics.ServerPhysicsWorld.configured();
   final org.jfzr.combat.ToughnessEngine toughness = new org.jfzr.combat.ToughnessEngine();
   NpcCombatStatsResolver formulas;
@@ -114,6 +114,10 @@ public final class StageCombatState {
 
   public org.jfzr.physics.ServerPhysicsWorld physics() {
     return physics;
+  }
+
+  void refreshPhysicsForMap(String mapName) {
+    this.physics = org.jfzr.physics.ServerPhysicsWorld.configuredForMap(mapName);
   }
 
   public org.jfzr.physics.Vec observeMotion(Session clientSession, Packet packet) {

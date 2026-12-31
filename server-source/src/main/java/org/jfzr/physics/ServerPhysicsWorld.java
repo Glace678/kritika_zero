@@ -77,6 +77,17 @@ public final class ServerPhysicsWorld {
       boolean drag,
       Consumer<WaterZoneInteractionService.Event> listener,
       double maxWorldCoord) {
+    this(enabled, obstacles, null, zones, drag, listener, maxWorldCoord);
+  }
+
+  private ServerPhysicsWorld(
+      boolean enabled,
+      List<Box> obstacles,
+      LegacySweptScene prebuiltIndex,
+      WaterZoneInteractionService.Grid zones,
+      boolean drag,
+      Consumer<WaterZoneInteractionService.Event> listener,
+      double maxWorldCoord) {
     if (!(maxWorldCoord > 0.0) || Double.isNaN(maxWorldCoord)) {
       throw new IllegalArgumentException("invalid maxWorldCoord");
     }
@@ -85,7 +96,15 @@ public final class ServerPhysicsWorld {
     this.solids = List.copyOf(obstacles);
     this.waterGrid = zones;
     // Tiny rooms keep the original scalar query. Large immutable worlds amortize the BVH.
-    this.indexedSolids = enabled && solids.size() >= 16 ? new LegacySweptScene(solids) : null;
+    if (!enabled) {
+      this.indexedSolids = null;
+    } else if (prebuiltIndex != null) {
+      this.indexedSolids = prebuiltIndex;
+    } else {
+      this.indexedSolids = solids.size() >= StaticObstacleCatalog.BVH_THRESHOLD
+          ? new LegacySweptScene(solids)
+          : null;
+    }
     this.water =
         new WaterZoneInteractionService(
             zones,
@@ -128,18 +147,26 @@ public final class ServerPhysicsWorld {
   }
 
   public static ServerPhysicsWorld configured() {
-    if (!Boolean.getBoolean("jfzr.p9.physics")) {
+    return configuredForMap(null);
+  }
+
+  public static ServerPhysicsWorld configuredForMap(String mapName) {
+    if (!StaticObstacleCatalog.isPhysicsEnabled()) {
       return new ServerPhysicsWorld(
-          false, List.of(), List.of(), false, inputEvent -> {}, DEFAULT_MAX_WORLD_COORD);
+          false, List.of(), null, new WaterZoneInteractionService.Grid(List.of()),
+          false, inputEvent -> {}, DEFAULT_MAX_WORLD_COORD);
     }
 
+    StaticObstacleCatalog.MapObstacles obstacles =
+        StaticObstacleCatalog.resolveConfigured(mapName);
     String path = System.getProperty("jfzr.p9.waterNav", "");
     try {
       var zones =
           path.isBlank() ? new WaterZoneInteractionService.Grid(List.of()) : lookup(Path.of(path));
       return new ServerPhysicsWorld(
           true,
-          List.of(),
+          obstacles.boxes(),
+          obstacles.index(),
           zones,
           Boolean.getBoolean("jfzr.p9.drag"),
           event ->

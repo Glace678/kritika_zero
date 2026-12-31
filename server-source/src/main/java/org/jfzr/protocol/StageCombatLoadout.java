@@ -57,6 +57,9 @@ final class StageCombatLoadout {
     room.modifiers.clear();
     room.geometry.reset();
     room.physics.clear();
+    if (room.physics.enabled()) {
+      room.sectors.refreshPhysicsForSector(clientSession, room.sectors.sectorOf(clientSession));
+    }
     var balanceProfile = org.jfzr.balance.SingleplayerBalanceProfile.resolve(db.solo());
     room.toughness.configure(db, resources, room.towerSession.current != null ? "NORMAL" : difficulty, balanceProfile);
     room.geometry.useVerticalTravel(room.toughness.enabled());
