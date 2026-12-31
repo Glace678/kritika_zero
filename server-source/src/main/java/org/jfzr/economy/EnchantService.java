@@ -25,7 +25,7 @@ import org.jfzr.util.InventoryTabIndex;
 
 /** Persistent enchant service backed by SQLite character_item_enchants. */
 public final class EnchantService {
-  public static final int MAX_ENCHANT_SLOTS = 4;
+  public static final int MAX_ENCHANT_SLOTS = 1;
 
   private static final Set<String> AVATAR_ONLY_PARTS =
       Set.of("AVATAR", "COSTUME", "AVATAR_WEAPON", "AVATAR_HEAD", "AVATAR_UPPER",
@@ -230,7 +230,7 @@ public final class EnchantService {
     String sql =
         "SELECT v.id, m.slot FROM character_inventory v "
             + "JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id "
-            + "JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab='BASIC' "
+            + "JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab IN ('BASIC', 'AVATAR') "
             + "WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);

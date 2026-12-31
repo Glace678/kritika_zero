@@ -74,8 +74,9 @@ public final class EconomyPacketRouter {
     target.bind("character.mail", Scope.ALL, EconomyPacketRouter::transaction, CLAIM, DELETE);
     target.bind("character.bank", Scope.SOLO, BankSync::handle,
         0xe8df, 0xa1f5, 0xbd4d, 0x8d61, 0x6258, 0x61e5, 0xc9d5, 0xe2a8, 0xe060, 0x1996);
+    target.bind("economy.order", Scope.ALL, EconomyPacketRouter::transaction, ENCHANT);
     target.bind("economy.order", Scope.SOLO, EconomyPacketRouter::transaction,
-        CRAFT, REPAIR, ENCHANT, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0xd73c, 0x9f4c, 0x328c);
+        CRAFT, REPAIR, 0xbf00, 0x6f6b, 0x2845, 0xca0c, 0xdaff, 0xd73c, 0x9f4c, 0x328c);
   }
 
   public static void beforeStage(Session session) {
@@ -97,8 +98,9 @@ public final class EconomyPacketRouter {
     }
 
     boolean mailOp = op == CLAIM || op == DELETE;
+    boolean requireSolo = !mailOp && op != ENCHANT;
     try {
-      int owner = EconomySession.owner(ctx, clientSession, !mailOp, !mailOp);
+      int owner = EconomySession.owner(ctx, clientSession, !mailOp, requireSolo);
       var packetReader =
           new PacketReader(
               mailOp
@@ -507,11 +509,11 @@ public final class EconomyPacketRouter {
         || targetTab > Integer.MAX_VALUE
         || scrollTab > Integer.MAX_VALUE
         || wornFlag > 1
-        || enchantSlot >= EnchantService.MAX_ENCHANT_SLOTS) {
+        || enchantSlot != 0) {
       throw new IllegalArgumentException("Invalid enchant request payload");
     }
     var result =
-        new EnchantService(ctx.database())
+        enchantService(ctx)
             .applyEnchantAtSlot(
                 owner,
                 (int) targetTab,
@@ -521,21 +523,34 @@ public final class EconomyPacketRouter {
                 scrollSlot,
                 enchantSlot);
     if (EconomySession.same(clientSession, owner)) {
-      publishEnchantUpdates(ctx, clientSession, owner, result);
+      publishEnchantUpdates(ctx, clientSession, owner, (int) targetTab, targetSlot, result);
       ctx.sendPacket(
           clientSession, new Packet(ENCHANT_RESULT, new PacketWriter().u32(0).toByteArray()));
     }
   }
 
+  private static EnchantService enchantService(GameContext ctx) {
+    String root = ctx.config() != null ? ctx.config().effectiveResourceRoot() : null;
+    if (root == null || root.isBlank()) {
+      return new EnchantService(ctx.database());
+    }
+    return new EnchantService(ctx.database(), Path.of(root));
+  }
+
   private static void publishEnchantUpdates(
-      GameContext ctx, Session clientSession, int owner, EnchantService.SlotApplyResult result) {
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      int targetTab,
+      int targetSlot,
+      EnchantService.SlotApplyResult result) {
     int remaining = result.applyResult().remainingScrolls();
     List<FeatureDb.InvRow> inv =
         remaining > 0 || result.wornSlot() == null
             ? new FeatureDb(ctx.database()).inventory(owner)
             : List.of();
     publishEnchantScroll(ctx, clientSession, inv, result);
-    publishEnchantTarget(ctx, clientSession, owner, inv, result);
+    publishEnchantTarget(ctx, clientSession, owner, targetTab, targetSlot, inv, result);
   }
 
   private static void publishEnchantScroll(
@@ -564,6 +579,8 @@ public final class EconomyPacketRouter {
       GameContext ctx,
       Session clientSession,
       int owner,
+      int targetTab,
+      int targetSlot,
       List<FeatureDb.InvRow> inv,
       EnchantService.SlotApplyResult result) {
     if (result.wornSlot() == null) {
@@ -584,10 +601,42 @@ public final class EconomyPacketRouter {
       return;
     }
     clientSession.equipmentSnapshot(snap);
-    ctx.sendPacket(
-        clientSession,
-        EquipmentSync.delta(snap, role.name(), clientSession.playerSerial(), result.wornSlot(), true));
+    Packet delta =
+        snap.slotIndices().containsKey(result.wornSlot())
+            ? EquipmentSync.delta(
+                snap, role.name(), clientSession.playerSerial(), result.wornSlot(), true)
+            : buildWornSlotDelta(
+                role.name(), clientSession.playerSerial(), targetTab, targetSlot, current);
+    ctx.sendPacket(clientSession, delta);
     clientSession.equipmentPublishedRevision(snap.revision());
+  }
+
+  private static Packet buildWornSlotDelta(
+      String playerName,
+      int playerSerial,
+      int targetTab,
+      int targetSlot,
+      org.jfzr.data.dao.EquipmentSnapshot.Item item) {
+    Map<String, Object> entry =
+        Map.of(
+            "Key",
+            Map.of(
+                "Tab", Integer.toUnsignedLong(targetTab),
+                "Slot", Integer.toUnsignedLong(targetSlot)),
+            "Value",
+            InventoryItemBusiness.equipped(item));
+    return new Packet(
+        19427,
+        ActorInventoryNativeCodec.encode(
+            19427,
+            Map.of(
+                "PlayerId", playerName,
+                "Serial", Integer.toUnsignedLong(playerSerial),
+                "EquipmentChangeType", "EQUIP",
+                "EquipInfo", List.of(entry),
+                "OldSubAvatarSlots", List.of(),
+                "NewSubAvatarSlots", List.of(),
+                "AvatarSetVisualEffectInfos", List.of())));
   }
 
   private EconomyPacketRouter() {}
