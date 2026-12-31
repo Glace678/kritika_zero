@@ -15,6 +15,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
@@ -23,6 +24,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.social.community.SocialBody;
 
@@ -101,7 +103,16 @@ public final class P12AttendanceRouletteService {
       long updatedAt) {}
 
   /** Result of a single reward delivery inside the roulette write transaction. */
-  public record GrantOutcome(String deliveryMode, boolean stockGoldUpdated) {}
+  public record GrantOutcome(
+      String deliveryMode, boolean stockGoldUpdated, List<InventorySlotSync> syncedSlots) {
+    public GrantOutcome {
+      syncedSlots = syncedSlots == null ? List.of() : List.copyOf(syncedSlots);
+    }
+
+    public GrantOutcome(String deliveryMode, boolean stockGoldUpdated) {
+      this(deliveryMode, stockGoldUpdated, List.of());
+    }
+  }
 
   /** Atomic reward delivery callback executed inside {@link P12WaveStateDao#runAtomic}. */
   @FunctionalInterface
@@ -117,11 +128,14 @@ public final class P12AttendanceRouletteService {
         throws SQLException;
   }
 
+  private record ItemDelivery(String deliveryMode, List<InventorySlotSync> syncedSlots) {}
+
   private record SpinOutcome(
       boolean duplicate,
       int roulettePosition,
       RouletteReward reward,
-      boolean stockGoldUpdated) {}
+      boolean stockGoldUpdated,
+      List<InventorySlotSync> syncedSlots) {}
 
   public P12AttendanceRouletteService() {
     this(Clock.systemUTC(), P12AttendanceRouletteService::grantRewardDefault);
@@ -231,6 +245,7 @@ public final class P12AttendanceRouletteService {
     if (outcome.stockGoldUpdated()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
+    P12EventRewardBridge.markInventorySync(overrides, outcome.syncedSlots());
   }
 
   private static String parseAttendanceEventId(Packet packet) {
@@ -269,6 +284,7 @@ public final class P12AttendanceRouletteService {
     if (outcome.stockGoldUpdated()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
+    P12EventRewardBridge.markInventorySync(overrides, outcome.syncedSlots());
   }
 
   public void queryContinuousAttendInfo(
@@ -315,7 +331,7 @@ public final class P12AttendanceRouletteService {
     if (existing != null) {
       LocalDate lastAttendDate = parseAttendDateStrict(existing.lastAttendDate());
       if (!today.isAfter(lastAttendDate)) {
-        return new SpinOutcome(true, existing.roulettePosition(), null, false);
+        return new SpinOutcome(true, existing.roulettePosition(), null, false, List.of());
       }
     }
     String todayKey = today.toString();
@@ -337,7 +353,8 @@ public final class P12AttendanceRouletteService {
     RouletteReward reward = rewardForPosition(nextPosition);
     GrantOutcome grant =
         rewardGrantor.grant(connection, characterId, eventId, todayKey, nextPosition, reward, nowMillis);
-    return new SpinOutcome(false, nextPosition, reward, grant.stockGoldUpdated());
+    return new SpinOutcome(
+        false, nextPosition, reward, grant.stockGoldUpdated(), grant.syncedSlots());
   }
 
   private static LocalDate parseAttendDateStrict(String rawDate) {
@@ -450,16 +467,19 @@ public final class P12AttendanceRouletteService {
       throws SQLException {
     boolean stockGoldUpdated = false;
     String deliveryMode = "LEDGER_ONLY";
+    List<InventorySlotSync> syncedSlots = List.of();
     if (hasStockCharacter(connection, characterId)) {
       if (reward.gold() > 0L) {
         StockLedgerRows.adjustCharacterWallet(connection, characterId, reward.gold(), 0L);
         stockGoldUpdated = true;
       }
-      deliveryMode = deliverStockItemIfAvailable(connection, characterId, reward);
+      ItemDelivery delivery = deliverStockItemIfAvailable(connection, characterId, reward);
+      deliveryMode = delivery.deliveryMode();
+      syncedSlots = delivery.syncedSlots();
     }
     insertRewardLedger(
         connection, characterId, eventId, attendDate, roulettePosition, reward, deliveryMode, nowMillis);
-    return new GrantOutcome(deliveryMode, stockGoldUpdated);
+    return new GrantOutcome(deliveryMode, stockGoldUpdated, syncedSlots);
   }
 
   private static boolean hasStockCharacter(Connection connection, int characterId) throws SQLException {
@@ -469,14 +489,16 @@ public final class P12AttendanceRouletteService {
         && StockLedgerRows.hasStockCharacter(connection, characterId);
   }
 
-  private static String deliverStockItemIfAvailable(
+  private static ItemDelivery deliverStockItemIfAvailable(
       Connection connection, int characterId, RouletteReward reward) throws SQLException {
     if (!canGrantStockItem(connection, reward.itemId())) {
-      return "STOCK_WALLET";
+      return new ItemDelivery("STOCK_WALLET", List.of());
     }
     try {
-      RewardInventory.give(connection, characterId, reward.itemId(), reward.count());
-      return "STOCK_INVENTORY_AND_WALLET";
+      List<InventorySlotSync> syncedSlots =
+          P12EventRewardBridge.toAcquiredSlots(
+              RewardInventory.give(connection, characterId, reward.itemId(), reward.count()));
+      return new ItemDelivery("STOCK_INVENTORY_AND_WALLET", syncedSlots);
     } catch (RewardInventory.Full full) {
       throw new BusinessRejectionException("inventory full for attendance reward");
     } catch (SQLException sqlFailure) {

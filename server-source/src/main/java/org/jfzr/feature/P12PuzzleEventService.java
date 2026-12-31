@@ -216,16 +216,16 @@ public final class P12PuzzleEventService {
         "inactive puzzle attendance event: " + eventId);
     ensureSchema(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
-    stateDao.runAtomic(
-        true,
-        connection -> {
-          claimPuzzleAttendanceInTx(connection, characterId, eventId, businessDay, nowMillis);
-          return Boolean.TRUE;
-        });
+    List<InventorySlotSync> syncedSlots =
+        stateDao.runAtomic(
+            true,
+            connection ->
+                claimPuzzleAttendanceInTx(connection, characterId, eventId, businessDay, nowMillis));
     overrides.put("Result", 0);
+    P12EventRewardBridge.markInventorySync(overrides, syncedSlots);
   }
 
-  private static void claimPuzzleAttendanceInTx(
+  private static List<InventorySlotSync> claimPuzzleAttendanceInTx(
       Connection connection, int characterId, String eventId, String businessDay, long nowMillis)
       throws SQLException {
     String sql =
@@ -243,8 +243,9 @@ public final class P12PuzzleEventService {
       }
     }
     if (TradeModels.tableExists(connection, "character_inventory")) {
-      grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
+      return grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
     }
+    return List.of();
   }
 
   private static String parseInfoEventId(Packet packet) {
