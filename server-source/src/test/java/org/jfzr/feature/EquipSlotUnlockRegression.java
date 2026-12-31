@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -16,6 +17,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,11 +28,16 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.admin.SqliteWriteBatchEngine;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentActionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.EquipmentActionCodec;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -38,6 +45,7 @@ import org.jfzr.protocol.QuestEquipUnlockSnapshot;
 import org.jfzr.protocol.RoleDynamicNativeCodec;
 import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class EquipSlotUnlockRegression {
   private static final int CHAR_ID = 8101;
@@ -50,31 +58,43 @@ public final class EquipSlotUnlockRegression {
 
   public static void main(String[] args) throws Exception {
     String previousDir = System.getProperty(EquipSlotUnlockService.RESOURCE_DIR_PROP);
+    String previousCamelRoot =
+        System.getProperty(EquipSlotUnlockService.RESOURCE_ROOT_CAMEL_PROP);
+    String previousDotRoot = System.getProperty(EquipSlotUnlockService.RESOURCE_ROOT_DOT_PROP);
     Path tempDir = Files.createTempDirectory("jfzr-equip-slot-unlock-");
     Path resourceDir = tempDir.resolve("resources");
+    Path emptyResourceDir = tempDir.resolve("empty-resources");
     Files.createDirectories(resourceDir);
+    Files.createDirectories(emptyResourceDir);
     Path dbPath = tempDir.resolve("stock-unlock.db");
     Path isolatedDbPath = tempDir.resolve("isolated-live.db");
     try {
-      verifyStockUnlockLifecycle(dbPath, resourceDir);
+      verifyStockUnlockLifecycle(dbPath, resourceDir, emptyResourceDir);
+      verifyProductionResourceRootFallbacks(tempDir, emptyResourceDir);
+      verifyLiveSessionEnvelopeEnforcement(tempDir, resourceDir);
       verifyLiveSessionMissingTablesFailClosed(isolatedDbPath);
+      verifyInventorySlotSyncAndWire60812(tempDir.resolve("sync-unlock.db"), resourceDir);
       System.out.println(
           "{\"equipSlotUnlockAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       restoreProperty(EquipSlotUnlockService.RESOURCE_DIR_PROP, previousDir);
+      restoreProperty(EquipSlotUnlockService.RESOURCE_ROOT_CAMEL_PROP, previousCamelRoot);
+      restoreProperty(EquipSlotUnlockService.RESOURCE_ROOT_DOT_PROP, previousDotRoot);
       deleteRecursively(tempDir);
     }
   }
 
-  private static void verifyStockUnlockLifecycle(Path dbPath, Path resourceDir) throws Exception {
+  private static void verifyStockUnlockLifecycle(
+      Path dbPath, Path resourceDir, Path emptyResourceDir) throws Exception {
     try (Database db = new Database(dbPath.toString());
         SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 2)) {
       try {
         seedStockDatabase(db);
         Session session = makeSession(CHAR_ID, null);
 
-        verifyMissingConfigFailClosed(db, engine, session);
+        verifyMissingConfigFailClosed(db, engine, session, emptyResourceDir);
         writeExternalCostConfig(resourceDir);
+        clearResourceProperties();
         System.setProperty(EquipSlotUnlockService.RESOURCE_DIR_PROP, resourceDir.toString());
 
         verifyInsufficientResourcesRollbackAndDdlSurvival(db, engine, session);
@@ -92,8 +112,11 @@ public final class EquipSlotUnlockRegression {
   }
 
   private static void verifyMissingConfigFailClosed(
-      Database db, SqliteWriteBatchEngine engine, Session session) throws Exception {
-    System.clearProperty(EquipSlotUnlockService.RESOURCE_DIR_PROP);
+      Database db, SqliteWriteBatchEngine engine, Session session, Path emptyResourceDir)
+      throws Exception {
+    clearResourceProperties();
+    System.setProperty(
+        EquipSlotUnlockService.RESOURCE_ROOT_CAMEL_PROP, emptyResourceDir.toString());
     Map<String, Object> reply = sendUnlock(db, engine, session, 0, 20);
     check(intField(reply, "Result") != 0, "Missing external config must fail closed");
     check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 10000L,
@@ -199,9 +222,13 @@ public final class EquipSlotUnlockRegression {
     check(intField(sendUnlock(db, engine, session, 3, 7), "Result") != 0,
         "Out-of-bounds slot (3,7) must be rejected in stock DB");
 
-    // Short malformed payload & negative indices.
+    // Short malformed payload, trailing garbage bytes, & negative indices.
     Map<String, Object> shortReply = sendRawUnlock(db, engine, session, new byte[] {0, 0, 0, 0});
     check(intField(shortReply, "Result") != 0, "Short payload must be rejected in stock DB");
+    byte[] trailingOffline = Arrays.copyOf(encodeUnlockBody(0, 21), 16);
+    trailingOffline[12] = 0x5A;
+    Map<String, Object> trailingReply = sendRawUnlock(db, engine, session, trailingOffline);
+    check(intField(trailingReply, "Result") != 0, "Offline trailing bytes must be rejected");
     check(intField(sendUnlock(db, engine, session, -1, 20), "Result") != 0,
         "Negative tabIndex must be rejected");
 
@@ -284,9 +311,292 @@ public final class EquipSlotUnlockRegression {
     check(Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
         "Gold spend must set STOCK_GOLD_SYNC_KEY for client sync");
     check(!overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
-        "Gold-only unlock must not set STOCK_INVENTORY_SYNC_KEY");
+        "Gold-only unlock (ticketCount=0) must not write STOCK_INVENTORY_SYNC_KEY");
     check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 74000L,
         "Gold-only unlock deducted 1000 gold");
+  }
+
+  private static void verifyProductionResourceRootFallbacks(Path tempDir, Path emptyResourceDir)
+      throws Exception {
+    Path camelRoot = tempDir.resolve("prod-camel-root");
+    Path dotRoot = tempDir.resolve("prod-dot-root");
+    writeNestedExternalCostConfig(camelRoot);
+    writeNestedExternalCostConfig(dotRoot);
+
+    verifyUnlockWithSingleProperty(
+        tempDir.resolve("prod-camel.db"),
+        EquipSlotUnlockService.RESOURCE_ROOT_CAMEL_PROP,
+        camelRoot);
+    verifyUnlockWithSingleProperty(
+        tempDir.resolve("prod-dot.db"),
+        EquipSlotUnlockService.RESOURCE_ROOT_DOT_PROP,
+        dotRoot);
+    verifyFailClosedWithEmptyProperty(
+        tempDir.resolve("prod-empty.db"),
+        EquipSlotUnlockService.RESOURCE_ROOT_DOT_PROP,
+        emptyResourceDir);
+
+    String envRoot = System.getenv(EquipSlotUnlockService.RESOURCE_ROOT_ENV);
+    if (envRoot == null || envRoot.isBlank()) {
+      Path layoutRoot = tempDir.resolve("db-relative-layout");
+      Path dbDir = layoutRoot.resolve("app/data");
+      Files.createDirectories(dbDir);
+      writeNestedExternalCostConfig(layoutRoot.resolve("Resource"));
+      verifyUnlockWithDbRelativeResource(dbDir.resolve("relative.db"));
+    }
+  }
+
+  private static void verifyUnlockWithSingleProperty(Path dbPath, String propKey, Path rootDir)
+      throws Exception {
+    clearResourceProperties();
+    System.setProperty(propKey, rootDir.toString());
+    try (Database db = new Database(dbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      try {
+        seedStockDatabase(db);
+        execSql(db, "UPDATE game_character SET gold = 200000 WHERE id = " + CHAR_ID);
+        Session session = makeSession(CHAR_ID, null);
+        Map<String, Object> reply = sendUnlock(db, engine, session, 0, 20);
+        check(intField(reply, "Result") == 0, propKey + " must load Common/Database TSV and unlock");
+        check(countUnlocks(db, CHAR_ID, "BELT") == 1, propKey + " must persist BELT unlock");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyFailClosedWithEmptyProperty(
+      Path dbPath, String propKey, Path emptyDir) throws Exception {
+    clearResourceProperties();
+    System.setProperty(propKey, emptyDir.toString());
+    try (Database db = new Database(dbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      try {
+        seedStockDatabase(db);
+        execSql(db, "UPDATE game_character SET gold = 200000 WHERE id = " + CHAR_ID);
+        Session session = makeSession(CHAR_ID, null);
+        Map<String, Object> reply = sendUnlock(db, engine, session, 0, 20);
+        check(intField(reply, "Result") != 0, propKey + " empty dir must fail closed");
+        check(
+            queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 200000L,
+            propKey + " fail-closed must keep gold intact");
+        check(countUnlocks(db, CHAR_ID, "BELT") == 0, propKey + " fail-closed must not unlock");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyUnlockWithDbRelativeResource(Path dbPath) throws Exception {
+    clearResourceProperties();
+    try (Database db = new Database(dbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      try {
+        seedStockDatabase(db);
+        execSql(db, "UPDATE game_character SET gold = 200000 WHERE id = " + CHAR_ID);
+        Session session = makeSession(CHAR_ID, null);
+        Map<String, Object> reply = sendUnlock(db, engine, session, 0, 20);
+        check(intField(reply, "Result") == 0, "DB-relative ../../Resource must unlock BELT");
+        check(countUnlocks(db, CHAR_ID, "BELT") == 1, "DB-relative unlock must persist BELT");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyLiveSessionEnvelopeEnforcement(Path tempDir, Path resourceDir)
+      throws Exception {
+    clearResourceProperties();
+    System.setProperty(EquipSlotUnlockService.RESOURCE_ROOT_CAMEL_PROP, resourceDir.toString());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Path liveDbPath = tempDir.resolve("live-envelope.db");
+    try (Database db = new Database(liveDbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      try {
+        seedStockDatabase(db);
+        execSql(db, "UPDATE game_character SET gold = 200000 WHERE id = " + CHAR_ID);
+        Session liveSession = makeSession(CHAR_ID, channel);
+
+        byte[] rawPayload = encodeUnlockBody(0, 20);
+        Map<String, Object> bareReply = sendRawUnlock(db, engine, liveSession, rawPayload);
+        check(intField(bareReply, "Result") != 0, "Online 12B bare packet must be rejected");
+
+        byte[] tampered =
+            wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, rawPayload, 1);
+        tampered[tampered.length - 1] ^= 0x01;
+        Map<String, Object> badCrcReply = sendRawUnlock(db, engine, liveSession, tampered);
+        check(intField(badCrcReply, "Result") != 0, "Online tampered CRC16 packet must be rejected");
+
+        byte[] extra16 =
+            wrapNativeEnvelope(
+                P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                Arrays.copyOf(rawPayload, 13),
+                2);
+        Map<String, Object> extra16Reply = sendRawUnlock(db, engine, liveSession, extra16);
+        check(intField(extra16Reply, "Result") != 0, "Online 16B trailing packet must be rejected");
+
+        byte[] extra20 =
+            wrapNativeEnvelope(
+                P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                Arrays.copyOf(rawPayload, 17),
+                3);
+        Map<String, Object> extra20Reply = sendRawUnlock(db, engine, liveSession, extra20);
+        check(intField(extra20Reply, "Result") != 0, "Online 20B trailing packet must be rejected");
+
+        check(
+            queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 200000L,
+            "Invalid online packets must not deduct gold");
+        check(
+            countTickets(db, CHAR_ID, BELT_TICKET) == 2,
+            "Invalid online packets must not deduct tickets");
+        check(
+            countUnlocks(db, CHAR_ID, "BELT") == 0,
+            "Invalid online packets must not insert unlock");
+
+        byte[] validEnvelope =
+            wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, rawPayload, 4);
+        check(validEnvelope.length == 15, "Valid online 0x5722 packet must be 15 bytes");
+        Map<String, Object> okReply = sendRawUnlock(db, engine, liveSession, validEnvelope);
+        check(intField(okReply, "Result") == 0, "Valid 15B online envelope must unlock BELT");
+        check(
+            intField(okReply, "TabIndex") == 0 && intField(okReply, "SlotIndex") == 20,
+            "Valid online unlock must echo TabIndex=0 and SlotIndex=20");
+        check(
+            queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 150000L,
+            "Valid online unlock must deduct 50000 gold");
+        check(
+            countTickets(db, CHAR_ID, BELT_TICKET) == 0,
+            "Valid online unlock must deduct 2 BELT tickets");
+        check(
+            countUnlocks(db, CHAR_ID, "BELT") == 1,
+            "Valid online unlock must persist BELT in character_quest_equip_unlock");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyInventorySlotSyncAndWire60812(Path dbPath, Path resourceDir)
+      throws Exception {
+    writeExternalCostConfig(resourceDir);
+    System.setProperty(EquipSlotUnlockService.RESOURCE_DIR_PROP, resourceDir.toString());
+    Files.setLastModifiedTime(
+        resourceDir.resolve(EquipSlotUnlockService.COST_TABLE_FILE),
+        java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 4000L));
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockDatabase(db);
+      execSql(db,
+          "UPDATE game_character SET gold = 500000 WHERE id = " + CHAR_ID,
+          "ALTER TABLE ItemInfo ADD COLUMN ItemLevel INTEGER",
+          "ALTER TABLE ItemInfo ADD COLUMN src_file TEXT",
+          "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_key TEXT",
+          "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value TEXT",
+          "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability TEXT",
+          "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)",
+          "CREATE TABLE IF NOT EXISTS equipment_instance_status("
+              + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
+              + "value REAL NOT NULL, source TEXT NOT NULL)");
+      try (GameContext ctx = openGameContext(dbPath, db)) {
+        Session online = new Session("unlock-online-" + CHAR_ID, channel, Stage.GAME);
+        online.characterId(CHAR_ID);
+        online.account("unlock_tester");
+
+        // 1. BELT consumes 2 tickets across 2 stacks (slot 10 & slot 11, both depleted -> 2 empty 60812)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 20))),
+            "online BELT unlock tryHandle succeeds");
+        List<Packet> beltInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(beltInv.size() == 2, "BELT cross-slot unlock emits 2 60812 empty frames");
+        assertSlotSync60812(beltInv.get(0), 0, 10, 0);
+        assertSlotSync60812(beltInv.get(1), 0, 11, 0);
+
+        // 2. BELTACC consumes 1 of 2 tickets at slot 12 (partial deduction -> 1 60812 remaining=1)
+        drainPackets(channel);
+        check(P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21))),
+            "online BELTACC unlock tryHandle succeeds");
+        List<Packet> accInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+        check(accInv.size() == 1, "BELTACC partial unlock emits 1 60812 frame");
+        assertSlotSync60812(accInv.get(0), 0, 12, 1);
+
+        // 3. Duplicate unlock rejection omits STOCK_INVENTORY_SYNC_KEY and emits 0 60812 frames
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        Map<String, Object> failOverrides = new LinkedHashMap<>();
+        EquipSlotUnlockService.handleUnlockEquipSlot(
+            dao, CHAR_ID, online,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21)),
+            failOverrides);
+        check(Integer.valueOf(1).equals(failOverrides.get("Result")), "duplicate unlock fails");
+        check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "failed unlock must omit STOCK_INVENTORY_SYNC_KEY");
+        drainPackets(channel);
+        P12WaveRouter.tryHandle(ctx, online,
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21)));
+        check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
+            "failed unlock must emit zero 60812 frames");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static GameContext openGameContext(Path dbPath, Database db) throws Exception {
+    String prevDb = System.getProperty("jfzr.db.path");
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    try {
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(ServerConfig.load(), db);
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
+    }
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int len = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            out.add(new Packet(op, Arrays.copyOfRange(raw, pos + FrameCodec.HEADER_LEN, pos + len)));
+            pos += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertSlotSync60812(Packet packet, int expectedTab, int expectedSlot, int expectedStack) {
+    Map<String, Object> decoded = ActorInventoryNativeCodec.decode(60812, packet.body()).values();
+    check(((Number) decoded.get("TabIndex")).intValue() == expectedTab, "60812 TabIndex=" + expectedTab);
+    check(((Number) decoded.get("SlotIndex")).intValue() == expectedSlot, "60812 SlotIndex=" + expectedSlot);
+    Map<String, Object> itemInfo = (Map<String, Object>) decoded.get("ItemInfo");
+    if (expectedStack == 0) {
+      check(((Number) itemInfo.get("ItemHash")).longValue() == 0L, "60812 empty slot ItemHash=0");
+    } else {
+      check(((Number) itemInfo.get("StackCount")).intValue() == expectedStack, "60812 StackCount=" + expectedStack);
+    }
   }
 
   private static void verifyExpiredNegativeSlotAndInventorySync(
@@ -472,6 +782,35 @@ public final class EquipSlotUnlockRegression {
         resourceDir.resolve(EquipSlotUnlockService.COST_TABLE_FILE),
         content,
         StandardCharsets.UTF_8);
+  }
+
+  private static void writeNestedExternalCostConfig(Path resourceRoot) throws Exception {
+    Path nestedDir = resourceRoot.resolve("Common/Database");
+    Files.createDirectories(nestedDir);
+    writeExternalCostConfig(nestedDir);
+  }
+
+  private static void clearResourceProperties() {
+    System.clearProperty(EquipSlotUnlockService.RESOURCE_DIR_PROP);
+    System.clearProperty(EquipSlotUnlockService.RESOURCE_ROOT_CAMEL_PROP);
+    System.clearProperty(EquipSlotUnlockService.RESOURCE_ROOT_DOT_PROP);
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
   }
 
   private static Map<String, Object> sendUnlock(

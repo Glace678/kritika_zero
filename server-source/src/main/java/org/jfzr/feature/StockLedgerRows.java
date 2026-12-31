@@ -228,10 +228,11 @@ final class StockLedgerRows {
   static long[] claimPlacedTicketInTx(
       Connection connection, int characterId, long nowMillis) throws SQLException {
     String selectSql =
-        "SELECT ticket_id, stake FROM p12_betting_ticket "
+        "SELECT ticket_id, stake, round_id FROM p12_betting_ticket "
             + "WHERE character_id = ? AND status = 'PLACED' ORDER BY ticket_id ASC LIMIT 1";
     long ticketId;
     long stake;
+    int roundId;
     try (PreparedStatement query = connection.prepareStatement(selectSql)) {
       query.setInt(1, characterId);
       try (ResultSet rows = query.executeQuery()) {
@@ -240,6 +241,7 @@ final class StockLedgerRows {
         }
         ticketId = rows.getLong(1);
         stake = rows.getLong(2);
+        roundId = rows.getInt(3);
       }
     }
     String updateSql =
@@ -248,7 +250,7 @@ final class StockLedgerRows {
     try (PreparedStatement update = connection.prepareStatement(updateSql)) {
       update.setLong(1, nowMillis);
       update.setLong(2, ticketId);
-      return update.executeUpdate() == 1 ? new long[] {ticketId, stake} : null;
+      return update.executeUpdate() == 1 ? new long[] {ticketId, stake, roundId} : null;
     }
   }
 

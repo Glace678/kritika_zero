@@ -23,7 +23,9 @@ import java.util.Set;
 import java.util.TreeSet;
 
 final class SdbImportRows {
+  static final int MAX_CACHED_STATEMENTS = 128;
   private static final List<String> PARENT_COLUMNS = List.of("_parent_type", "_parent_row_id", "_ordinal");
+  private static final Set<String> RESERVED_TABLES = Set.of("locale_text", "character_status_def");
   private final Map<String, LinkedHashSet<String>> schema = new LinkedHashMap<>();
   private final Map<String, Integer> rowCount = new LinkedHashMap<>();
   private final Map<String, String> sourceOf = new LinkedHashMap<>();
@@ -31,6 +33,7 @@ final class SdbImportRows {
   private final Map<String, Set<String>> occupiedColumns = new HashMap<>();
   private final Map<String, String> canonicalTables = new HashMap<>();
   private final Set<String> createdTables = new LinkedHashSet<>();
+  private final Set<String> checkedLegacySources = new LinkedHashSet<>();
 
   List<SdbImporter.TableResult> report() {
     var results = new ArrayList<SdbImporter.TableResult>();
@@ -75,7 +78,26 @@ final class SdbImportRows {
         (table, cols) -> copy.occupiedColumns.put(table, new java.util.HashSet<>(cols)));
     copy.canonicalTables.putAll(canonicalTables);
     copy.createdTables.addAll(createdTables);
+    copy.checkedLegacySources.addAll(checkedLegacySources);
     return copy;
+  }
+
+  static void validateTargetTableName(String table) {
+    if (table == null || table.isEmpty()) {
+      throw new IllegalArgumentException("SDB target table name must not be empty");
+    }
+    if (table.charAt(0) >= '0' && table.charAt(0) <= '9') {
+      throw new IllegalArgumentException("SDB target table name must not start with digit: " + table);
+    }
+    for (int i = 0; i < table.length(); i++) {
+      if (!SdbImporter.isAsciiIdentChar(table.charAt(i))) {
+        throw new IllegalArgumentException("SDB target table name contains non-ASCII identifier char: " + table);
+      }
+    }
+    String key = asciiKey(table);
+    if (key.startsWith("sqlite_") || key.startsWith("sdb_") || RESERVED_TABLES.contains(key)) {
+      throw new IllegalArgumentException("Reserved SDB target table name is forbidden: " + table);
+    }
   }
 
   private static String asciiKey(String name) {
@@ -159,6 +181,7 @@ final class SdbImportRows {
       int ordinal)
       throws SQLException {
     String proposed = tableNameOf(row.type, "record");
+    validateTargetTableName(proposed);
     // SQLite treats ASCII case variants as one physical table. All state for
     // both spellings must therefore share one key, including the source stamp check.
     String table = canonicalTables.computeIfAbsent(asciiKey(proposed), ignored -> proposed);
@@ -190,7 +213,7 @@ final class SdbImportRows {
 
     ensureRowTableShape(connection, table, firstVisit, columns, added);
 
-    checkLegacyCatalogRows(connection, statements, table, sourceFile);
+    checkLegacyCatalogRows(connection, table, sourceFile);
     return insertCatalogRow(connection, statements, row, sourceFile, parentType,
         parentId, ordinal, table, fieldColumns);
   }
@@ -204,6 +227,7 @@ final class SdbImportRows {
     String signature = table + "|" + String.join(",", columns);
     var insert = statements.get(signature);
     if (insert == null) {
+      evictOldestStatements(statements);
       String sql = "INSERT INTO " + quote(table) + " ("
           + String.join(",", columns.stream().map(SdbImportRows::quote).toList())
           + ") VALUES (" + String.join(",", Collections.nCopies(columns.size(), "?"))
@@ -265,17 +289,46 @@ final class SdbImportRows {
     }
   }
 
-  private static void checkLegacyCatalogRows(
+  private static void evictOldestStatements(Map<String, PreparedStatement> statements)
+      throws SQLException {
+    SQLException closeFailure = null;
+    var iterator = statements.entrySet().iterator();
+    while (statements.size() >= MAX_CACHED_STATEMENTS && iterator.hasNext()) {
+      var oldest = iterator.next();
+      iterator.remove();
+      closeFailure = closeEvictedStatement(oldest.getValue(), closeFailure);
+    }
+    if (closeFailure != null) {
+      throw closeFailure;
+    }
+  }
+
+  private static SQLException closeEvictedStatement(
+      PreparedStatement statement, SQLException previous) {
+    try {
+      statement.close();
+    } catch (SQLException ex) {
+      if (previous == null) {
+        return ex;
+      }
+      if (previous != ex) {
+        previous.addSuppressed(ex);
+      }
+    }
+    return previous;
+  }
+
+  private void checkLegacyCatalogRows(
       Connection connection,
-      Map<String, PreparedStatement> statements,
       String table,
       String source)
       throws SQLException {
     String legacyKey = table + "|legacy-file-check|" + source;
-    if (!statements.containsKey(legacyKey)) {
-      PreparedStatement prior =
-          connection.prepareStatement("SELECT 1 FROM " + quote(table) + " WHERE src_file=? LIMIT 1");
-      statements.put(legacyKey, prior);
+    if (checkedLegacySources.contains(legacyKey)) {
+      return;
+    }
+    try (PreparedStatement prior =
+        connection.prepareStatement("SELECT 1 FROM " + quote(table) + " WHERE src_file=? LIMIT 1")) {
       prior.setString(1, source);
       try (ResultSet rows = prior.executeQuery()) {
         if (rows.next()) {
@@ -284,5 +337,6 @@ final class SdbImportRows {
         }
       }
     }
+    checkedLegacySources.add(legacyKey);
   }
 }

@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; form-action 'none'; base-uri 'none';">
+  <title>Kritika · 黑金应急只读演练隔离台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23141e22'/%3E%3Cpath d='M16 4l10 5v7c0 6-4.2 10.6-10 12-5.8-1.4-10-6-10-12V9l10-5z' fill='%23ffb86c'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="./quarantine.css">
+  <script type="module" src="./quarantine.js"></script>
+</head>
+<body>
+  <div class="dry-run-banner" role="status" aria-live="polite">
+    <span class="badge-mode" id="modeBadge">DRY-RUN REHEARSAL</span>
+    <span class="banner-text">离线只读演练模式已强制锁定 · 严禁直连生产库或执行写接口 · 仅生成可审计签核策略包 JSON</span>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <b>Kritika</b>
+      <span class="sub">黑金应急隔离演练台</span>
+    </div>
+    <div class="grow"></div>
+    <span class="meta-pill" id="snapshotStatus">未加载快照</span>
+    <span class="meta-pill ok" id="auditStatus">审计链：0 条 (完好)</span>
+  </header>
+
+  <main class="layout">
+    <div id="errorBanner" class="alert-error" role="alert" hidden></div>
+
+    <section class="panel" aria-labelledby="snapshotHeading">
+      <div class="panel-head">
+        <div>
+          <div class="caps">STEP 01 / OFFLINE SNAPSHOT</div>
+          <h1 id="snapshotHeading">离线账本快照与污点图导入</h1>
+        </div>
+        <div class="actions">
+          <button type="button" id="btnLoadSample" class="btn-primary">加载黑金爆发样例快照</button>
+          <label class="btn-secondary file-label">
+            上传快照 JSON
+            <input type="file" id="fileSnapshot" accept=".json,application/json" hidden>
+          </label>
+          <button type="button" id="btnParsePaste" class="btn-secondary">解析下方粘贴 JSON</button>
+        </div>
+      </div>
+      <textarea id="snapshotInput" rows="4" placeholder="粘贴离线导出的账本快照或 L116 污点图 JSON，或点击右上角加载内置样例快照..."></textarea>
+      <div class="kpi-grid" id="snapshotKpis"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="rehearsalHeading">
+      <div class="panel-head">
+        <div>
+          <div class="caps">STEP 02 / SURGICAL REHEARSAL</div>
+          <h2 id="rehearsalHeading">三类应急预案离线预演</h2>
+        </div>
+        <div class="tabs" role="tablist" aria-label="预案类型">
+          <button type="button" role="tab" id="tabBreaker" data-plan="CIRCUIT_BREAKER" aria-selected="true">① 局部紧急熔断</button>
+          <button type="button" role="tab" id="tabQuarantine" data-plan="ASSET_QUARANTINE" aria-selected="false">② 黑金隔离与赔付</button>
+          <button type="button" role="tab" id="tabRollback" data-plan="POINT_IN_TIME_ROLLBACK" aria-selected="false">③ 时间点回滚评估</button>
+        </div>
+      </div>
+
+      <div id="panelBreaker" class="plan-controls">
+        <div class="control-row">
+          <label class="chk"><input type="checkbox" name="channel" value="AUCTION_HOUSE" checked> 拍卖行 (AUCTION_HOUSE)</label>
+          <label class="chk"><input type="checkbox" name="channel" value="P2P_TRADE" checked> 点对点交易 (P2P_TRADE)</label>
+          <label class="chk"><input type="checkbox" name="channel" value="GUILD_STORAGE" checked> 公会仓库 (GUILD_STORAGE)</label>
+        </div>
+        <div class="control-row">
+          <label>生效范围 <input type="text" id="breakerScope" value="全服经济节点 (Realm-01)"></label>
+          <label>熔断时长 (分钟) <input type="number" id="breakerDuration" value="60" min="5" max="1440"></label>
+          <button type="button" id="btnRunBreaker" class="btn-primary">预演局部熔断清单</button>
+        </div>
+      </div>
+
+      <div id="panelQuarantine" class="plan-controls" hidden>
+        <div class="control-row">
+          <label>污点追踪最大跳数 <input type="number" id="quarantineHops" value="3" min="1" max="8"></label>
+          <button type="button" id="btnRunQuarantine" class="btn-primary">预演隔离与善意第三方赔付</button>
+        </div>
+      </div>
+
+      <div id="panelRollback" class="plan-controls" hidden>
+        <div class="control-row">
+          <label>回滚目标时间点 (ISO-8601)
+            <input type="text" id="rollbackTargetTs" value="2026-12-30T10:02:00.000Z">
+          </label>
+          <button type="button" id="btnRunRollback" class="btn-primary">评估时间点回滚影响面</button>
+        </div>
+      </div>
+
+      <div class="kpi-grid" id="planKpis"></div>
+      <div id="planResultTables" class="tables-wrap"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="makerCheckerHeading">
+      <div class="panel-head">
+        <div>
+          <div class="caps">STEP 03 / MAKER-CHECKER DUAL CONTROL</div>
+          <h2 id="makerCheckerHeading">双人复核签核与离线策略包导出</h2>
+        </div>
+        <span class="meta-pill" id="ticketStatusPill">暂无工单</span>
+      </div>
+
+      <div class="split-grid">
+        <div class="subcard">
+          <h3>发起人 (Maker) 生成锁定工单</h3>
+          <label>发起人 GM 身份 <input type="text" id="makerId" value="GM-Alpha"></label>
+          <label>应急处置说明 <input type="text" id="makerReason" value="拍卖行扫货黑金应急预演，申请冻结污点批次并赔付善意卖家"></label>
+          <button type="button" id="btnCreateTicket" class="btn-primary">生成 SHA-256 锁定工单</button>
+          <div class="fingerprint-box">
+            <span class="muted">工单编号：</span><code id="ticketIdView">-</code><br>
+            <span class="muted">SHA-256 指纹：</span><code id="ticketFpView">-</code>
+          </div>
+        </div>
+
+        <div class="subcard">
+          <h3>复核人 (Checker) 二次签核</h3>
+          <label>复核人 GM 身份 (不可与发起人相同) <input type="text" id="checkerId" value="GM-Bravo"></label>
+          <label>复核意见 <input type="text" id="checkerReason" value="已核对影响面与善意第三方赔付清单，同意导出离线执行包"></label>
+          <label>手动确认工单 SHA-256 指纹 <input type="text" id="confirmFp" placeholder="粘贴左侧工单 SHA-256 指纹"></label>
+          <div class="actions">
+            <button type="button" id="btnApproveTicket" class="btn-primary">通过复核 (APPROVE)</button>
+            <button type="button" id="btnRejectTicket" class="btn-danger">驳回工单 (REJECT)</button>
+            <button type="button" id="btnExportPackage" class="btn-secondary" disabled>导出签核执行包 JSON</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="auditHeading">
+      <div class="panel-head">
+        <div>
+          <div class="caps">STEP 04 / TAMPER-EVIDENT AUDIT CHAIN</div>
+          <h2 id="auditHeading">本地 SHA-256 防篡改审计链</h2>
+        </div>
+        <button type="button" id="btnVerifyAudit" class="btn-secondary">立即校验哈希链完整性</button>
+      </div>
+      <div id="auditVerifyMessage" class="audit-note">等待操作记录...</div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>#</th><th>时间</th><th>操作人</th><th>动作</th><th>工单号</th><th>前驱哈希</th><th>条目哈希</th></tr>
+          </thead>
+          <tbody id="auditTableBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

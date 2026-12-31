@@ -112,9 +112,12 @@ final class QuestStageProgress {
     List<String> entries = clientSession.takeQuestDeaths();
     List<String> summonedStages = clientSession.stageRoom().combat().takeSummonedDeaths();
     CharacterDao.Character currentCharacter = QuestSync.currentCharacter(context, clientSession);
+    String runId = clientSession.dungeonRunId();
     if (currentCharacter == null
         || (entries.isEmpty() && summonedStages.isEmpty())
-        || clientSession.villageEntry()) {
+        || clientSession.villageEntry()
+        || runId == null
+        || runId.isBlank()) {
       return;
     }
     Set<String> members = new LinkedHashSet<>();
@@ -289,20 +292,26 @@ final class QuestStageProgress {
     dispatchSectorCinematic(clientSession, enabled);
   }
 
-  private void dispatchSectorCinematic(Session clientSession, boolean cleared) {
-    CharacterDao.Character role = QuestSync.currentCharacter(context, clientSession);
-    if (role == null) {
+  void dispatchSectorCinematic(Session clientSession, boolean cleared) {
+    if (clientSession == null || clientSession.characterId() <= 0 || clientSession.villageEntry()) {
       return;
     }
     String stage = clientSession.currentStage();
     String sector = clientSession.combatSector();
+    if (stage == null || stage.isBlank() || sector == null || sector.isBlank()) {
+      return;
+    }
     int difficulty = clientSession.dungeonDifficulty();
     var phase = cleared
         ? org.jfzr.world.quest.QuestSceneIndex.When.CLEAR_SECTOR
         : org.jfzr.world.quest.QuestSceneIndex.When.ENTER_SECTOR;
-    String label = stage == null ? "" : stage;
-    QuestSync.afterCommit(label, "sector cinematic cue", () ->
-        org.jfzr.world.quest.QuestCinematicDispatcher.shared().dispatchSectorEvent(
-            context, clientSession, role, phase, stage, sector, difficulty));
+    QuestSync.afterCommit(stage, "sector cinematic cue", () -> {
+      CharacterDao.Character role = QuestSync.currentCharacter(context, clientSession);
+      if (role == null) {
+        return;
+      }
+      org.jfzr.world.quest.QuestCinematicDispatcher.shared().dispatchSectorEvent(
+          context, clientSession, role, phase, stage, sector, difficulty);
+    });
   }
 }

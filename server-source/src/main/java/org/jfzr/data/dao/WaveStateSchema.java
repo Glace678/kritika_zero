@@ -59,6 +59,17 @@ final class WaveStateSchema {
       }
       ensureEscrowDiaColumns(connection, statement);
       ensureGuildCompetitionColumns(connection, statement);
+      ensureBattlePassSeasonColumns(connection, statement);
+    }
+  }
+
+  private static void ensureBattlePassSeasonColumns(Connection connection, Statement statement)
+      throws SQLException {
+    if (!TradeModels.columnExists(connection, "battle_pass_season", "started_at")) {
+      statement.execute("ALTER TABLE battle_pass_season ADD COLUMN started_at INTEGER");
+    }
+    if (!TradeModels.columnExists(connection, "battle_pass_season", "ends_at")) {
+      statement.execute("ALTER TABLE battle_pass_season ADD COLUMN ends_at INTEGER");
     }
   }
 
@@ -205,6 +216,8 @@ final class WaveStateSchema {
         + "active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),"
         + "max_step INTEGER NOT NULL DEFAULT 1000 CHECK(max_step >= 1),"
         + "max_grade INTEGER NOT NULL DEFAULT 10 CHECK(max_grade >= 1),"
+        + "started_at INTEGER,"
+        + "ends_at INTEGER,"
         + "updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS battle_pass_progress ("
         + "character_id INTEGER NOT NULL,"
@@ -221,6 +234,31 @@ final class WaveStateSchema {
         + "items_summary TEXT NOT NULL DEFAULT '',"
         + "gold_granted INTEGER NOT NULL DEFAULT 0,"
         + "claimed_at INTEGER NOT NULL,"
-        + "PRIMARY KEY (character_id, reward_scope, reward_key))"
+        + "PRIMARY KEY (character_id, reward_scope, reward_key))",
+    "CREATE INDEX IF NOT EXISTS idx_p12_cash_exchange_status_order"
+        + " ON p12_cash_exchange_order (status, order_id)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_cash_exchange_char_status"
+        + " ON p12_cash_exchange_order (character_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_betting_ticket_round_status"
+        + " ON p12_betting_ticket (round_id, status, character_id)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_betting_ticket_char_status"
+        + " ON p12_betting_ticket (character_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_lucky_numbers_char_round"
+        + " ON p12_lucky_numbers (character_id, round_id)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_trade_escrow_initiator_state"
+        + " ON p12_trade_escrow (initiator_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_trade_escrow_partner_state"
+        + " ON p12_trade_escrow (partner_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_party_roster_leader"
+        + " ON p12_party_roster (leader_id)",
+    "CREATE TABLE IF NOT EXISTS p12_character_skill_tab_snapshot ("
+        + "character_id INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+        + "skill_tab_index INTEGER NOT NULL CHECK(skill_tab_index IN (0, 1)),"
+        + "skill_id TEXT NOT NULL,"
+        + "level INTEGER NOT NULL,"
+        + "source TEXT NOT NULL,"
+        + "slot_order INTEGER,"
+        + "updated_at TEXT,"
+        + "PRIMARY KEY (character_id, skill_tab_index, skill_id))"
   };
 }

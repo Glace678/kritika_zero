@@ -4,8 +4,14 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整索引后验证正常多会话登记、分流和删除。
 package org.jfzr.session;
 
+import io.netty.channel.Channel;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -25,6 +31,13 @@ public final class SessionManager {
     this(499_999);
   }
 
+  public static String accountKey(String account) {
+    if (account == null) {
+      return "";
+    }
+    return account.trim().toLowerCase(Locale.ROOT);
+  }
+
   SessionManager(int maxSceneSerial) {
     if (maxSceneSerial < 1 || maxSceneSerial >= 500_000) {
       throw new IllegalArgumentException("invalid scene serial limit");
@@ -40,8 +53,12 @@ public final class SessionManager {
       return assigned;
     }
 
-    var live = new java.util.HashSet<Integer>();
+    var live = new HashSet<Integer>();
     for (Session session : sessions.values()) {
+      if (!session.isLive()) {
+        evictDeadSession(session);
+        continue;
+      }
       int serial = session.playerSerial();
       if (serial > 0) {
         live.add(serial);
@@ -70,43 +87,162 @@ public final class SessionManager {
         this.sessions.size());
   }
 
+  static String normalizeAccount(String account) {
+    return account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+  }
+
+  private static boolean isChannelClosed(Session session) {
+    Channel channel = session.channel();
+    return channel != null && !channel.isOpen();
+  }
+
   public Session claimAccountOwnership(Session incoming) {
     if (incoming == null
-        || incoming.isRevoked()
+        || !incoming.isLive()
         || incoming.stage() != Stage.GAME
-        || incoming.account().isBlank()) {
+        || isChannelClosed(incoming)) {
       return null;
     }
-    Session previous = this.activeGameByAccount.put(incoming.account(), incoming);
-    return previous != null && previous != incoming ? previous : null;
+    String key = normalizeAccount(incoming.account());
+    if (key.isEmpty()) {
+      return null;
+    }
+    Session[] previousRef = new Session[1];
+    Session.OwnershipBinding[] oldBindingRef = new Session.OwnershipBinding[1];
+    boolean[] claimedRef = new boolean[1];
+    this.activeGameByAccount.compute(
+        key,
+        (normalizedKey, existing) -> {
+          synchronized (incoming.ownershipLock()) {
+            if (incoming.isRevoked()
+                || isChannelClosed(incoming)
+                || !normalizedKey.equals(normalizeAccount(incoming.account()))) {
+              return existing;
+            }
+            previousRef[0] = existing;
+            oldBindingRef[0] = incoming.bindOwnership(this, normalizedKey);
+            claimedRef[0] = true;
+            return incoming;
+          }
+        });
+    if (!claimedRef[0]) {
+      return null;
+    }
+    Session.OwnershipBinding oldBinding = oldBindingRef[0];
+    if (oldBinding != null
+        && (oldBinding.manager() != this || !oldBinding.accountKey().equals(key))) {
+      oldBinding.manager().releaseAccountOwnershipKey(oldBinding.accountKey(), incoming);
+    }
+    Session previous = previousRef[0];
+    if (previous != null && previous != incoming) {
+      previous.clearOwnership(this, key);
+      return previous;
+    }
+    return null;
   }
 
   public Session activeAccountOwner(String account) {
-    if (account == null || account.isBlank()) {
+    String key = normalizeAccount(account);
+    if (key.isEmpty()) {
       return null;
     }
-    return this.activeGameByAccount.get(account);
+    Session owner = this.activeGameByAccount.get(key);
+    if (owner == null) {
+      return null;
+    }
+    if (!owner.isLive()) {
+      boolean removed = this.activeGameByAccount.remove(key, owner);
+      this.sessions.remove(owner.id(), owner);
+      if (removed) {
+        return null;
+      }
+      Session current = this.activeGameByAccount.get(key);
+      return current != null && current.isLive() ? current : null;
+    }
+    return owner;
   }
 
   public boolean isActiveAccountOwner(Session session) {
-    if (session == null || session.account().isBlank()) {
+    if (session == null || session.isRevoked()) {
       return false;
     }
-    return this.activeGameByAccount.get(session.account()) == session;
+    String key = normalizeAccount(session.account());
+    if (key.isEmpty()) {
+      return false;
+    }
+    Session owner = this.activeGameByAccount.get(key);
+    if (owner == null) {
+      return false;
+    }
+    if (!owner.isLive()) {
+      this.activeGameByAccount.remove(key, owner);
+      this.sessions.remove(owner.id(), owner);
+      return false;
+    }
+    return owner == session;
   }
 
   public boolean releaseAccountOwnership(Session closing) {
-    if (closing == null || closing.account().isBlank()) {
+    if (closing == null) {
       return false;
     }
-    return this.activeGameByAccount.remove(closing.account(), closing);
+    boolean removed = false;
+    String boundKey = closing.detachOwnedKey(this);
+    if (boundKey != null && !boundKey.isEmpty()) {
+      removed = this.activeGameByAccount.remove(boundKey, closing);
+    }
+    String currentKey = normalizeAccount(closing.account());
+    if (!currentKey.isEmpty() && !currentKey.equals(boundKey)) {
+      removed = this.activeGameByAccount.remove(currentKey, closing) || removed;
+    }
+    return removed;
+  }
+
+  void releaseAccountOwnershipKey(String normalizedKey, Session session) {
+    if (normalizedKey != null && !normalizedKey.isEmpty() && session != null) {
+      this.activeGameByAccount.remove(normalizedKey, session);
+    }
+  }
+
+  public int revokeAccountSessions(String account) {
+    String key = normalizeAccount(account);
+    if (key.isEmpty()) {
+      return 0;
+    }
+    var targets = new LinkedHashSet<Session>();
+    for (Session session : this.sessions.values()) {
+      if (key.equals(normalizeAccount(session.account()))) {
+        targets.add(session);
+      }
+    }
+    Session owner = this.activeGameByAccount.remove(key);
+    if (owner != null) {
+      targets.add(owner);
+    }
+    for (Session session : targets) {
+      session.revoke();
+      this.activeGameByAccount.remove(key, session);
+      closeChannelQuietly(session);
+    }
+    return targets.size();
+  }
+
+  private static void closeChannelQuietly(Session session) {
+    if (session != null && session.channel() != null) {
+      try {
+        session.channel().close();
+      } catch (RuntimeException failure) {
+        log.debug("Failed to close revoked session channel {}: {}", session.id(), failure.getMessage());
+      }
+    }
   }
 
   public void remove(Session clientSession) {
-    this.sessions.remove(clientSession.id());
-    if (!clientSession.account().isBlank()) {
-      this.activeGameByAccount.remove(clientSession.account(), clientSession);
+    if (clientSession == null) {
+      return;
     }
+    this.sessions.remove(clientSession.id(), clientSession);
+    releaseAccountOwnership(clientSession);
     log.info(
         "\u8fde\u63a5\u5173\u95ed {} {} (\u5269\u4f59 {} \u6761)",
         new Object[] {clientSession, clientSession.stats(), this.sessions.size()});
@@ -117,16 +253,96 @@ public final class SessionManager {
   }
 
   public Collection<Session> all() {
-    return List.copyOf(this.sessions.values());
+    List<Session> live = new ArrayList<>();
+    for (Session clientSession : this.sessions.values()) {
+      if (!clientSession.isLive()) {
+        evictDeadSession(clientSession);
+        continue;
+      }
+      live.add(clientSession);
+    }
+    return List.copyOf(live);
   }
 
   public List<Session> byStage(Stage stage) {
-    return this.sessions.values().stream()
-        .filter(clientSession -> clientSession.stage() == stage)
-        .toList();
+    List<Session> live = new ArrayList<>();
+    for (Session clientSession : this.sessions.values()) {
+      if (!clientSession.isLive()) {
+        evictDeadSession(clientSession);
+        continue;
+      }
+      if (clientSession.stage() == stage) {
+        live.add(clientSession);
+      }
+    }
+    return List.copyOf(live);
+  }
+
+  public List<Session> reapInactive(Duration maxIdle) {
+    long maxIdleNanos = toMaxIdleNanos(maxIdle);
+    List<Session> reaped = new ArrayList<>();
+    for (Session session : List.copyOf(this.sessions.values())) {
+      if (!session.isLive() || session.idleNanos() >= maxIdleNanos) {
+        if (reapSession(session)) {
+          reaped.add(session);
+        }
+      }
+    }
+    pruneDeadAccountOwners();
+    if (!reaped.isEmpty()) {
+      log.info(
+          "\u56de\u6536\u50f5\u5c38/\u8d85\u65f6\u4f1a\u8bdd {} \u6761 (\u5269\u4f59 {} \u6761)",
+          reaped.size(),
+          this.sessions.size());
+    }
+    return List.copyOf(reaped);
   }
 
   public int size() {
     return this.sessions.size();
+  }
+
+  private void evictDeadSession(Session dead) {
+    this.sessions.remove(dead.id(), dead);
+    if (!dead.account().isBlank()) {
+      this.activeGameByAccount.remove(dead.account(), dead);
+    }
+  }
+
+  private boolean reapSession(Session session) {
+    if (!this.sessions.remove(session.id(), session)) {
+      return false;
+    }
+    session.revoke();
+    releaseAccountOwnership(session);
+    session.leaveStageRoom();
+    Channel channel = session.channel();
+    if (channel != null && channel.isOpen()) {
+      channel.close();
+    }
+    return true;
+  }
+
+  private void pruneDeadAccountOwners() {
+    for (Map.Entry<String, Session> entry : this.activeGameByAccount.entrySet()) {
+      Session owner = entry.getValue();
+      if (!owner.isLive()) {
+        this.activeGameByAccount.remove(entry.getKey(), owner);
+      }
+    }
+  }
+
+  private static long toMaxIdleNanos(Duration maxIdle) {
+    if (maxIdle == null || maxIdle.isNegative()) {
+      throw new IllegalArgumentException("maxIdle must be non-negative");
+    }
+    if (maxIdle.getSeconds() > Long.MAX_VALUE / 1_000_000_000L) {
+      return Long.MAX_VALUE;
+    }
+    try {
+      return maxIdle.toNanos();
+    } catch (ArithmeticException overflow) {
+      return Long.MAX_VALUE;
+    }
   }
 }

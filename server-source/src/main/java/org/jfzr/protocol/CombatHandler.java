@@ -6,10 +6,11 @@
 
 package org.jfzr.protocol;
 
+import org.jfzr.feature.Phase8GameplayRouter;
+
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
-import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.session.Session;
 
 /**
@@ -72,18 +73,63 @@ public final class CombatHandler {
   public static int onHitReport(
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> emit) {
     StageCombatState combat = state(clientSession);
+    int appliedHits;
+    synchronized (combat) {
+    int playerSerial = clientSession != null ? clientSession.playerSerial() : 0;
     long exBefore = combat.casts.exContactsTaken();
-    int appliedHits = combat.onHitReport(clientSession, payload, emit);
+    int[] playerAttackHits = new int[1];
+    try {
+    BiConsumer<Integer, byte[]> trackingEmit =
+        (opcode, body) -> {
+          if (isPlayerAttackHpFrame(playerSerial, opcode, body)) {
+            playerAttackHits[0]++;
+          }
+          if (emit != null) {
+            emit.accept(opcode, body);
+          }
+        };
+    appliedHits = combat.onHitReport(clientSession, payload, trackingEmit);
+    } catch (ArithmeticException ex) {
+      long characterId = clientSession == null ? 0L : clientSession.characterId();
+      int payloadLength = payload == null ? -1 : payload.length;
+      log.warn("[combat] 0xA6B8 onHitReport arithmetic failure isolated: characterId={} payloadLen={} error={}",
+          characterId, payloadLength, ex.getMessage(), ex);
+      return 0;
+    }
     if (appliedHits > 0 && clientSession != null && clientSession.characterId() > 0) {
+      int settledPlayerHits = Math.min(appliedHits, playerAttackHits[0]);
       long exHits = Math.max(0L, combat.casts.exContactsTaken() - exBefore);
-      int nonExHits = (int) Math.max(0L, appliedHits - exHits);
-      combat.casts.recordAuthoritativeHits(clientSession.characterId(), nonExHits);
+      int nonExHits = (int) Math.max(0L, settledPlayerHits - exHits);
       if (nonExHits > 0) {
+        combat.casts.recordAuthoritativeHits(clientSession.characterId(), nonExHits);
         Phase8GameplayRouter.chargeServerAwakeningGauge(
             clientSession.characterId(), nonExHits * 10L);
       }
+      }
     }
     return appliedHits;
+  }
+
+  public static double exGauge(Session clientSession) {
+    if (clientSession == null || clientSession.characterId() <= 0) {
+      return 0.0;
+    }
+    StageCombatState combat = state(clientSession);
+    synchronized (combat) {
+      return combat.casts.exGauge(clientSession.characterId());
+    }
+  }
+
+  static boolean isPlayerAttackHpFrame(int playerSerial, Integer opcode, byte[] body) {
+    if (playerSerial == 0 || opcode == null || opcode != 59254 || body == null || body.length < 18) {
+      return false;
+    }
+    if (StageCombatState.OUTPUT.showUi() && body[13] == 0) {
+      return false;
+    }
+    int actorSerial = StageCombatWire.readU32(body, 0);
+    int sourceSerial = StageCombatWire.readU32(body, 14);
+    return sourceSerial == playerSerial && actorSerial != playerSerial;
   }
 
   public static int onPlayerStatusDelta(

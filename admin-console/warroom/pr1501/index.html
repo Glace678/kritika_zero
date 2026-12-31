@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+  <title>Kritika Warroom · 黑金资金拓扑与离线取证大屏</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./warroom.css">
+  <script type="module" src="./warroom.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <strong>Kritika Warroom</strong>
+      <span class="tag">Canvas 2D 黑金资金拓扑 · l121-forensics-bundle/v1</span>
+    </div>
+    <div class="metrics-bar">
+      <span id="metric-fps" class="pill ok">FPS: --</span>
+      <span id="metric-graph" class="pill">节点: -- / 边: --</span>
+      <span id="metric-chain" class="pill">证据链: 待验真</span>
+      <label class="file-btn">
+        导入取证 JSON
+        <input id="bundle-file" type="file" accept="application/json,.json" hidden>
+      </label>
+      <button id="btn-reset-mock" type="button">载入 2K/5K 基准</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="viewport-topology">
+      <div class="toolbar">
+        <div class="control-group">
+          <label class="toggle star"><input id="toggle-star" type="checkbox" checked> 星型归集 <b id="cnt-star">0</b></label>
+          <label class="toggle cycle"><input id="toggle-cycle" type="checkbox" checked> 闭环洗金 <b id="cnt-cycle">0</b></label>
+          <label class="toggle auction"><input id="toggle-auction" type="checkbox" checked> 溢价拍卖 <b id="cnt-auction">0</b></label>
+          <label class="toggle"><input id="toggle-only-patterns" type="checkbox"> 仅看异常模式</label>
+        </div>
+        <div class="control-group">
+          <label class="slider-label">
+            污点阈值 <span id="taint-val">0.00</span>
+            <input id="taint-slider" type="range" min="0" max="0.95" step="0.05" value="0">
+          </label>
+          <form id="search-form" class="search-form">
+            <input id="account-search" type="search" placeholder="输入账号 ID (如 100001)" maxlength="32">
+            <select id="hop-select" aria-label="跳数">
+              <option value="1" selected>1 跳</option>
+              <option value="2">2 跳</option>
+              <option value="0">仅本人</option>
+            </select>
+            <button type="submit">下钻</button>
+            <button id="btn-clear-filter" type="button">重置</button>
+          </form>
+        </div>
+      </div>
+      <div class="canvas-stage">
+        <canvas id="topology-canvas" aria-label="黑金资金流向拓扑画布"></canvas>
+        <div class="legend">
+          <span><i class="swatch normal"></i>普通交易</span>
+          <span><i class="swatch star"></i>星型归集</span>
+          <span><i class="swatch cycle"></i>闭环洗金</span>
+          <span><i class="swatch auction"></i>溢价拍卖</span>
+          <span id="status-note" class="status-note">滚轮缩放 / 拖拽平移 / 点击节点下钻</span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="inspector-drawer" aria-label="账号取证详情抽屉">
+      <h2>账号取证下钻</h2>
+      <div id="drawer-empty" class="drawer-empty">点击画布中任意节点或在上方输入账号 ID，查看污点评分、关联交易边、FairPlay 证据链与封禁记录。</div>
+      <div id="drawer-content" hidden>
+        <div class="kv-grid">
+          <div class="kv"><span>账号 ID</span><strong id="d-account">-</strong></div>
+          <div class="kv"><span>污点分</span><strong id="d-taint">-</strong></div>
+          <div class="kv"><span>入度 / 出度</span><strong id="d-degree">-</strong></div>
+          <div class="kv"><span>归集金额</span><strong id="d-inamount">-</strong></div>
+        </div>
+        <h3>命中异常模式</h3>
+        <div id="d-patterns" class="badge-row"></div>
+        <h3>FairPlay 证据链</h3>
+        <ul id="d-evidence" class="detail-list"></ul>
+        <h3>封禁记录</h3>
+        <ul id="d-bans" class="detail-list"></ul>
+        <h3>关联资金边（前 15 条）</h3>
+        <ul id="d-edges" class="detail-list"></ul>
+      </div>
+    </aside>
+  </main>
+</body>
+</html>

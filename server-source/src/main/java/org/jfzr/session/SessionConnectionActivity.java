@@ -6,9 +6,15 @@
 // Updated on the owning game session event loop; field visibility semantics are unchanged.
 package org.jfzr.session;
 
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 final class SessionConnectionActivity {
+  private final LongSupplier nanoClock;
+  private final long createdNanos;
+  private final AtomicLong lastRxNanos;
+  private final AtomicLong lastTxNanos;
   private final AtomicLong rxBytes = new AtomicLong();
   private final AtomicLong txBytes = new AtomicLong();
   private final AtomicLong rxFrames = new AtomicLong();
@@ -17,8 +23,21 @@ final class SessionConnectionActivity {
   private volatile boolean keepAliveStarted;
   private volatile boolean accountOptionSent;
   private volatile boolean switchChannelRequested;
+  private volatile boolean switchPending;
   private volatile boolean vipFrameSent;
   private volatile boolean membershipSent;
+
+  SessionConnectionActivity() {
+    this(System::nanoTime);
+  }
+
+  SessionConnectionActivity(LongSupplier nanoClock) {
+    this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
+    long now = this.nanoClock.getAsLong();
+    this.createdNanos = now;
+    this.lastRxNanos = new AtomicLong(now);
+    this.lastTxNanos = new AtomicLong(now);
+  }
 
   boolean switchChannelRequested() {
     return this.switchChannelRequested;
@@ -26,6 +45,14 @@ final class SessionConnectionActivity {
 
   void switchChannelRequested(boolean inputSwitchChannelRequested) {
     this.switchChannelRequested = inputSwitchChannelRequested;
+  }
+
+  boolean switchPending() {
+    return this.switchPending;
+  }
+
+  void switchPending(boolean inputSwitchPending) {
+    this.switchPending = inputSwitchPending;
   }
 
   boolean accountOptionSent() {
@@ -70,18 +97,22 @@ final class SessionConnectionActivity {
 
   void countRx(int byteCount) {
     this.rxBytes.addAndGet((long) byteCount);
+    this.lastRxNanos.set(this.nanoClock.getAsLong());
   }
 
   void countTx(int byteCount) {
     this.txBytes.addAndGet((long) byteCount);
+    this.lastTxNanos.set(this.nanoClock.getAsLong());
   }
 
   void countRxFrame() {
     this.rxFrames.incrementAndGet();
+    this.lastRxNanos.set(this.nanoClock.getAsLong());
   }
 
   void countTxFrame() {
     this.txFrames.incrementAndGet();
+    this.lastTxNanos.set(this.nanoClock.getAsLong());
   }
 
   long receivedBytes() {
@@ -94,6 +125,39 @@ final class SessionConnectionActivity {
 
   long receivedFrames() {
     return this.rxFrames.get();
+  }
+
+  long createdNanos() {
+    return this.createdNanos;
+  }
+
+  long lastRxNanos() {
+    return this.lastRxNanos.get();
+  }
+
+  long lastTxNanos() {
+    return this.lastTxNanos.get();
+  }
+
+  long lastActivityNanos() {
+    long rx = this.lastRxNanos.get();
+    long tx = this.lastTxNanos.get();
+    return (rx - tx) >= 0L ? rx : tx;
+  }
+
+  long idleNanos() {
+    return idleNanos(this.nanoClock.getAsLong());
+  }
+
+  long idleNanos(long nowNanos) {
+    long elapsed = nowNanos - lastActivityNanos();
+    return elapsed > 0L ? elapsed : 0L;
+  }
+
+  void markActivity() {
+    long now = this.nanoClock.getAsLong();
+    this.lastRxNanos.set(now);
+    this.lastTxNanos.set(now);
   }
 
   String stats() {

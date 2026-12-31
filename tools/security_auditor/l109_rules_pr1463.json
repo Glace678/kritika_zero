@@ -1,0 +1,122 @@
+{
+  "schema_version": "1.0.0",
+  "rule_id": "AC-004",
+  "rules": {
+    "AC-004": {
+      "id": "AC-004",
+      "name": "SqlInjectionDynamicQuery",
+      "shortDescription": "Non-parameterized dynamic SQL construction or unguarded dynamic SQL identifier",
+      "fullDescription": "Detects runtime variables or expressions interpolated into JDBC SQL statements via string concatenation, String.format/.formatted, or StringBuilder/StringJoiner without parameterized placeholders (?) or explicit allowlist guards.",
+      "helpUri": "https://owasp.org/Top10/A03_2021-Injection/",
+      "default_remediation": {
+        "tier1": "Use PreparedStatement with '?' parameter placeholders and bind runtime values via setInt/setLong/setString instead of concatenating or formatting values into SQL.",
+        "tier2": "Validate dynamic table or column identifiers against an explicit compile-time allowlist (Set.of(...).contains(...) with throw/return, or switch with default -> throw) before interpolating into SQL.",
+        "pragma": "Validate dynamic table names passed to PRAGMA table_info against an explicit allowlist or replace with a switch over known tables."
+      },
+      "severity_map": {
+        "tier1": "error",
+        "tier2": "warning",
+        "pragma": "note"
+      }
+    }
+  },
+  "jdbc_sinks": {
+    "single_arg_sql": [
+      "prepareStatement",
+      "prepareCall",
+      "executeQuery",
+      "executeUpdate",
+      "execute",
+      "addBatch"
+    ],
+    "wrapper_sql_arg_index": {
+      "AdminSupport.prepare": 1,
+      "AdminSupport.rows": 1,
+      "AdminSupport.update": 1,
+      "AdminSupport.scalar": 1
+    }
+  },
+  "jdbc_statement_types": [
+    "Statement",
+    "PreparedStatement",
+    "CallableStatement",
+    "java.sql.Statement",
+    "java.sql.PreparedStatement",
+    "java.sql.CallableStatement"
+  ],
+  "jdbc_statement_factories": [
+    "createStatement",
+    "prepareStatement",
+    "prepareCall"
+  ],
+  "non_sql_receiver_types": [
+    "Executor",
+    "ExecutorService",
+    "ScheduledExecutorService",
+    "ThreadPoolExecutor",
+    "ForkJoinPool",
+    "EventLoop",
+    "EventLoopGroup",
+    "NioEventLoopGroup",
+    "SqlWriteWork",
+    "Runnable",
+    "Callable",
+    "Command"
+  ],
+  "non_sql_receiver_names": [
+    "workers",
+    "executor",
+    "executorService",
+    "scheduler",
+    "eventLoop",
+    "eventLoopGroup",
+    "pool",
+    "threadPool",
+    "work",
+    "task",
+    "runner"
+  ],
+  "sql_keywords": [
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "PRAGMA",
+    "ALTER",
+    "CREATE",
+    "DROP",
+    "WITH",
+    "SAVEPOINT",
+    "RELEASE",
+    "ROLLBACK"
+  ],
+  "placeholder_patterns": {
+    "ncopies_placeholder": "Collections.nCopies",
+    "safe_char_literals": ["?", ",", "(", ")", " ", "'?'"]
+  },
+  "allowlist_patterns": {
+    "method_names": ["contains", "containsKey"],
+    "collection_name_hints": [
+      "ALLOWED",
+      "ALLOWLIST",
+      "WHITELIST",
+      "VALID",
+      "SUPPORTED",
+      "KNOWN",
+      "PERMITTED"
+    ]
+  },
+  "pragma_policy": {
+    "mode": "note",
+    "sub_rule_id": "AC-004-PRAGMA"
+  },
+  "scope_policy": {
+    "mode": "exclude",
+    "audit_downgrade_severity": "note",
+    "excluded_globs": [
+      "server-source/src/main/java/org/jfzr/data/Database.java",
+      "server-source/src/main/java/org/jfzr/data/*Migration.java",
+      "server-source/src/main/java/org/jfzr/data/sdb/**"
+    ]
+  }
+}

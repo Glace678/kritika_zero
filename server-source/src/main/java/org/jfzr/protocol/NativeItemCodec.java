@@ -43,6 +43,22 @@ public final class NativeItemCodec {
     return NativeWireCodec.hash(hashKey);
   }
 
+  private static long nonNegativeI32(NativeWireCodec.Wire wire, String key) {
+    long value = wire.i32(key);
+    if (value < 0L) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
+  private static float nonNegativeF32(NativeWireCodec.Wire wire, String key) {
+    float value = wire.f32(key);
+    if (value < 0.0f) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
   static void empty(NativeWireCodec.Wire wire, String emptyKey, int emptyIndex) {
     wire.list(
         emptyKey,
@@ -117,25 +133,44 @@ public final class NativeItemCodec {
         });
   }
 
+  static void starEngrave(NativeWireCodec.Wire wire) {
+    wire.u32("Level");
+    wire.list(
+        "Pieces",
+        52878,
+        entryWire -> {
+          entryWire.u32("Key");
+          entryWire.object(
+              "Value",
+              "item_second_" + entryWire.index,
+              P12ItemWireHelper.TYPE_STAR_ENGRAVE,
+              pieceWire -> {
+                pieceWire.bool8("Active");
+                pieceWire.u32("AttemptCount");
+              });
+        });
+  }
+
   static void schema(NativeWireCodec.Wire wire) {
     wire.constant("$typeTag", 2, 24720L);
     long u16 = wire.u16("OptionalFlags");
-    if ((u16 & -2L) != 0L) {
+    long allowedFlags = P12ItemWireHelper.FLAG_EXTEND | P12ItemWireHelper.FLAG_STAR_ENGRAVE;
+    if ((u16 & ~allowedFlags) != 0L) {
       throw wire.error("Unproven Apple::Item optional flags: " + u16);
     } else {
       long u32 = wire.u32("ItemHash");
       if (u32 != 0L) {
         wire.u64("Serial");
-        wire.i32("StackCount");
+        nonNegativeI32(wire, "StackCount");
         wire.string("GradeId");
-        wire.f32("Durability");
+        nonNegativeF32(wire, "Durability");
         stringFloatMap(wire, "Status");
         stringFloatMap(wire, "EnhanceFactors");
         empty(wire, "IncreaseStatusList", 14652);
         stringMap(wire, "Categories");
         events(wire, "EventOptions");
         events(wire, "SpecialEventOptions");
-        wire.i32("EnhanceLevel");
+        nonNegativeI32(wire, "EnhanceLevel");
         empty(wire, "IdentifiedOptions", 14652);
         empty(wire, "Essences", 14652);
         enchants(wire, "Enchants");
@@ -144,7 +179,7 @@ public final class NativeItemCodec {
           wire.bool8(text);
         }
 
-        wire.i32("GoldValue");
+        nonNegativeI32(wire, "GoldValue");
         wire.bool8("IsItemLock");
         wire.date("ItemLockExpirationTime");
         wire.string("PrefixOptionName");
@@ -165,9 +200,16 @@ public final class NativeItemCodec {
               inputWire.i32("Key");
               inputWire.i32("Value");
             });
-        wire.f32("MaxDurability");
+        nonNegativeF32(wire, "MaxDurability");
         wire.bool8("IsApplyPetShapeId");
         wire.string("TitleType");
+        if ((u16 & P12ItemWireHelper.FLAG_STAR_ENGRAVE) != 0L) {
+          wire.object(
+              "StarEngraveInfo",
+              "StarEngraveInfo",
+              P12ItemWireHelper.TYPE_STAR_ENGRAVE,
+              NativeItemCodec::starEngrave);
+        }
       }
     }
   }
@@ -278,6 +320,31 @@ public final class NativeItemCodec {
         liveEnchants);
   }
 
+  public record ItemExtensions(
+      String primarySocketShapeId,
+      String secondarySocketShapeId,
+      String primaryJewelId,
+      String secondaryJewelId,
+      P12ItemWireHelper.StarEngraveData starEngraveData) {
+    public static final ItemExtensions EMPTY = new ItemExtensions("", "", "", "", null);
+
+    public ItemExtensions {
+      primarySocketShapeId = primarySocketShapeId == null ? "" : primarySocketShapeId;
+      secondarySocketShapeId = secondarySocketShapeId == null ? "" : secondarySocketShapeId;
+      primaryJewelId = primaryJewelId == null ? "" : primaryJewelId;
+      secondaryJewelId = secondaryJewelId == null ? "" : secondaryJewelId;
+    }
+
+    public boolean hasSocketShapes() {
+      return !primarySocketShapeId.isEmpty() || !secondarySocketShapeId.isEmpty();
+    }
+
+    public boolean hasStarEngrave() {
+      return starEngraveData != null
+          && (starEngraveData.level() > 0 || !starEngraveData.pieces().isEmpty());
+    }
+  }
+
   public static Map<String, Object> basic(
       int basicIndex,
       long basicId,
@@ -289,12 +356,40 @@ public final class NativeItemCodec {
       long inputBasicId,
       long localBasicId,
       List<Map<String, Object>> enchants) {
+    return basic(
+        basicIndex,
+        basicId,
+        inputBasicIndex,
+        basicKey,
+        amount,
+        inputAmount,
+        lookup,
+        inputBasicId,
+        localBasicId,
+        enchants,
+        ItemExtensions.EMPTY);
+  }
+
+  public static Map<String, Object> basic(
+      int basicIndex,
+      long basicId,
+      int inputBasicIndex,
+      String basicKey,
+      float amount,
+      float inputAmount,
+      Map<String, Float> lookup,
+      long inputBasicId,
+      long localBasicId,
+      List<Map<String, Object>> enchants,
+      ItemExtensions extensions) {
     LinkedHashMap orderedLookup = new LinkedHashMap();
     orderedLookup.put("OptionalFlags", Long.valueOf(0L));
     orderedLookup.put("ItemHash", Long.valueOf(Integer.toUnsignedLong(basicIndex)));
     if (basicIndex == 0) {
       return orderedLookup;
     } else {
+      ItemExtensions ext = extensions == null ? ItemExtensions.EMPTY : extensions;
+      long optionalFlags = 0L;
       orderedLookup.put("Serial", Long.valueOf(basicId));
       orderedLookup.put("StackCount", Long.valueOf((long) inputBasicIndex));
       orderedLookup.put("GradeId", basicKey);
@@ -305,30 +400,15 @@ public final class NativeItemCodec {
               .map(entry -> Map.of("Key", entry.getKey(), "Value", entry.getValue()))
               .toList());
 
-      for (String text :
-          List.of(
-              "EnhanceFactors",
-              "IncreaseStatusList",
-              "Categories",
-              "EventOptions",
-              "SpecialEventOptions",
-              "IdentifiedOptions",
-              "Essences",
-              "DyePartColors")) {
+      for (String text : List.of("EnhanceFactors", "IncreaseStatusList", "Categories",
+          "EventOptions", "SpecialEventOptions", "IdentifiedOptions", "Essences", "DyePartColors")) {
         orderedLookup.put(text, List.of());
       }
       orderedLookup.put("Enchants", enchants == null ? List.of() : List.copyOf(enchants));
-
       orderedLookup.put("EnhanceLevel", Long.valueOf(0L));
 
-      for (String currentText :
-          List.of(
-              "IsSealed",
-              "IsBoosting",
-              "IsUnidentified",
-              "IsItemLock",
-              "IsUpgradable",
-              "IsApplyPetShapeId")) {
+      for (String currentText : List.of("IsSealed", "IsBoosting", "IsUnidentified",
+          "IsItemLock", "IsUpgradable", "IsApplyPetShapeId")) {
         orderedLookup.put(currentText, Long.valueOf(0L));
       }
 
@@ -338,10 +418,24 @@ public final class NativeItemCodec {
       orderedLookup.put("PrefixOptionName", "");
       orderedLookup.put("BindType", "UNDEFINED");
       orderedLookup.put("ExpirationTime", Long.valueOf(localBasicId));
-      orderedLookup.put("PrimaryJewelId", "");
-      orderedLookup.put("SecondaryJewelId", "");
+      if (ext.hasSocketShapes()) {
+        optionalFlags |= P12ItemWireHelper.FLAG_EXTEND;
+        orderedLookup.put(
+            "ExtendInfo",
+            ItemUpgradeMessageFields.buildSocketExtendInfoMap(
+                ext.primarySocketShapeId(), ext.secondarySocketShapeId()));
+      }
+      orderedLookup.put("PrimaryJewelId", ext.primaryJewelId());
+      orderedLookup.put("SecondaryJewelId", ext.secondaryJewelId());
       orderedLookup.put("MaxDurability", Float.valueOf(inputAmount));
       orderedLookup.put("TitleType", "NONE");
+      if (ext.hasStarEngrave()) {
+        optionalFlags |= P12ItemWireHelper.FLAG_STAR_ENGRAVE;
+        orderedLookup.put(
+            "StarEngraveInfo",
+            ItemUpgradeMessageFields.buildStarEngraveInfoMap(ext.starEngraveData()));
+      }
+      orderedLookup.put("OptionalFlags", Long.valueOf(optionalFlags));
       return orderedLookup;
     }
   }

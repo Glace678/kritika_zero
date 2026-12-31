@@ -20,18 +20,23 @@ final class StageGradedRewardExp {
   static CharacterProgressionDao.Change applyInTx(
       Connection conn, int characterId, String stageId, int tier, long expDelta)
       throws SQLException {
+    String eventKey = "graded_reward:" + stageId + ":" + tier;
+    return applyInTx(conn, characterId, eventKey, GRADED_REWARD_SOURCE, expDelta);
+  }
+
+  static CharacterProgressionDao.Change applyInTx(
+      Connection conn, int characterId, String eventKey, String source, long expDelta)
+      throws SQLException {
     if (expDelta <= 0L || !TradeModels.columnExists(conn, "game_character", "exp")) {
       return null;
     }
     if (hasFullProgressionSchema(conn)) {
-      String eventKey = "graded_reward:" + stageId + ":" + tier;
       try {
-        return CharacterProgressionDao.grant(
-            conn, characterId, eventKey, expDelta, GRADED_REWARD_SOURCE);
+        return CharacterProgressionDao.grant(conn, characterId, eventKey, expDelta, source);
       } catch (SQLException sqlFailure) {
         throw sqlFailure;
       } catch (Exception failure) {
-        throw new SQLException("Failed to grant graded reward exp", failure);
+        throw new SQLException("Failed to grant reward exp for " + source, failure);
       }
     }
     return applyMinimalInTx(conn, characterId, expDelta);

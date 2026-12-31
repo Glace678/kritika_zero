@@ -58,7 +58,11 @@ public final class RaidListReadOnlyRegression {
     try {
       Session session = new Session("raid-regression", channel, Stage.GAME);
       session.account("raid_observer_fixture");
-      send(db, session);
+      var preCharReplies = new ArrayList<Packet>();
+      check(
+          !P12WaveRouter.dispatch(db, session, new Packet(REQUEST, new byte[0]), preCharReplies::add)
+              && preCharReplies.isEmpty(),
+          "unselected session must be rejected by P12WaveRouter");
       session.selectCharacter(actor);
       for (int repeat = 0; repeat < 3; repeat++) {
         send(db, session);
@@ -83,19 +87,17 @@ public final class RaidListReadOnlyRegression {
 
   private static void preserveExistingParty(Database db, Session session, int character) throws Exception {
     Packet create = new Packet(P12SocialService.OP_PARTY_CREATE, new byte[0]);
-    check(P12WaveRouter.dispatch(db, session, create, reply -> {}), "party create fixture failed");
-    P12WaveRouter.flushBatchEngine(db);
-    var roster = P12SocialService.currentPartyRoster(character);
-    check(roster != null, "fixture party absent");
+    check(
+        !P12WaveRouter.dispatch(db, session, create, reply -> {}),
+        "direct-owned party create must be rejected by P12WaveRouter");
     try (var connection = db.open(); var query = connection.createStatement()) {
       long before = revision(query);
       send(db, session);
       P12WaveRouter.flushBatchEngine(db);
       check(before == revision(query), "query committed a SQLite transaction");
     }
-    check(roster.equals(P12SocialService.currentPartyRoster(character)), "query changed current party");
-    check(scalar(db, "SELECT count(*) FROM p12_wave_audit_log WHERE c2s_opcode=41335") == 0,
-        "query wrote compatibility dispatch statistics");
+    check(P12SocialService.currentPartyRoster(character) == null, "query created a party");
+    check(P12WaveRouter.batchEngineFor(db) == null, "query started batch engine");
   }
 
   private static long revision(java.sql.Statement query) throws Exception {

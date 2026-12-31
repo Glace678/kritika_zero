@@ -18,6 +18,12 @@ import static org.jfzr.fairplay.Signal.Kind.*;
  */
 public final class EconomyAndProtocolValidator {
   private static final Logger log = LoggerFactory.getLogger(EconomyAndProtocolValidator.class);
+  private static final String CHARACTER_INVENTORY_SCOPED_SQL =
+      "SELECT id, character_id, item_serial, item_serial_hi FROM character_inventory "
+          + "WHERE item_serial IN ("
+          + "SELECT DISTINCT item_serial FROM character_inventory "
+          + "WHERE character_id = ? AND (item_serial != 0 OR COALESCE(item_serial_hi, 0) != 0)"
+          + ")";
   public enum Source {
     LOOT,
     QUEST,
@@ -69,30 +75,65 @@ public final class EconomyAndProtocolValidator {
    */
   public static List<Collision> inventory(Connection connection, Collection<Entry> other)
       throws SQLException {
-    var entries = new ArrayList<>(other);
-    int skippedInvalidOwnerRows = 0;
+    var entries = new ArrayList<Entry>(other == null ? List.of() : other);
     try (var statement = connection.createStatement();
         var rows =
             statement.executeQuery(
                 "SELECT id,character_id,item_serial,item_serial_hi FROM character_inventory")) {
-      while (rows.next()) {
-        long owner = rows.getLong(2);
-        if (owner <= 0) {
-          skippedInvalidOwnerRows++;
-          continue;
-        }
-        long oid = Integer.toUnsignedLong(rows.getInt(3)) | ((long) rows.getInt(4) << 32);
-        if (oid != 0) {
-          entries.add(new Entry(oid, new Position(owner, Container.BAG, rows.getLong(1))));
-        }
-      }
-    }
-    if (skippedInvalidOwnerRows > 0) {
-      log.warn(
-          "[fairplay] skipped {} character_inventory rows with invalid character_id <= 0",
-          skippedInvalidOwnerRows);
+      collectInventoryRows(rows, entries, "global");
     }
     return consistency(entries);
+  }
+
+  /**
+   * Read-only inventory collision check scoped to a single character and any cross-character rows
+   * sharing its non-zero item serials.
+   */
+  public static List<Collision> inventoryForCharacter(
+      Connection connection, long characterId, Collection<Entry> other) throws SQLException {
+    if (characterId <= 0) {
+      return List.of();
+    }
+    var entries = new ArrayList<Entry>(other == null ? List.of() : other);
+    try (var statement = connection.prepareStatement(CHARACTER_INVENTORY_SCOPED_SQL)) {
+      statement.setLong(1, characterId);
+      try (var rows = statement.executeQuery()) {
+        collectInventoryRows(rows, entries, "characterId=" + characterId);
+      }
+    }
+    List<Collision> collisions = consistency(entries);
+    if (collisions.isEmpty()) {
+      return List.of();
+    }
+    var matched = new ArrayList<Collision>(collisions.size());
+    for (Collision collision : collisions) {
+      if (collision.first().owner() == characterId || collision.second().owner() == characterId) {
+        matched.add(collision);
+      }
+    }
+    return List.copyOf(matched);
+  }
+
+  private static void collectInventoryRows(ResultSet rows, List<Entry> entries, String scope)
+      throws SQLException {
+    int skippedDirtyRows = 0;
+    while (rows.next()) {
+      long owner = rows.getLong(2);
+      if (owner <= 0) {
+        skippedDirtyRows++;
+        continue;
+      }
+      long oid = Integer.toUnsignedLong(rows.getInt(3)) | ((long) rows.getInt(4) << 32);
+      if (oid != 0) {
+        entries.add(new Entry(oid, new Position(owner, Container.BAG, rows.getLong(1))));
+      }
+    }
+    if (skippedDirtyRows > 0) {
+      log.warn(
+          "[fairplay] skipped {} dirty character_inventory rows with character_id <= 0 (scope={})",
+          skippedDirtyRows,
+          scope);
+    }
   }
 
   private long last = -1, sequence = -1, lastBusiness = -1;

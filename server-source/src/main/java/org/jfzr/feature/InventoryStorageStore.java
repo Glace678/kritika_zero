@@ -8,8 +8,16 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import org.jfzr.economy.TradeModels;
 
 final class InventoryStorageStore {
   static int storageStoredCount(FeatureDb owner, long characterId) {
@@ -47,6 +55,9 @@ final class InventoryStorageStore {
   }
 
   static StoragePage page(FeatureDb owner, long characterId, StorageTab tab, long first, int limit) {
+    if (tab == StorageTab.EVENT) {
+      return eventPage(owner, characterId, first, limit);
+    }
     try (var connection = owner.db.open(); var query = connection.prepareStatement(STORED_IN_ORDER)) {
       query.setLong(1, characterId);
       try (var rows = query.executeQuery()) {
@@ -55,6 +66,50 @@ final class InventoryStorageStore {
     } catch (SQLException failure) {
       throw new IllegalStateException("Cannot read storage page", failure);
     }
+  }
+
+  private static StoragePage eventPage(
+      FeatureDb owner, long characterId, long first, int limit) {
+    try (var connection = owner.db.open()) {
+      Set<String> cols = loadColumns(connection, "character_cash_storage");
+      String sql = "SELECT id,item_row_id,item_id,status,purchased_at,tab,slot_index,stack_count,"
+          + expireColumnExpr(cols) + "," + optionalTextExpr(cols, "product_id")
+          + " FROM character_cash_storage WHERE character_id=? AND status='STORED'" + ORDER;
+      long nowMillis = System.currentTimeMillis();
+      LocalDateTime nowTime =
+          LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneId.systemDefault());
+      try (var query = connection.prepareStatement(sql)) {
+        query.setLong(1, characterId);
+        try (var rows = query.executeQuery()) {
+          return readEventPage(connection, rows, first, limit, nowMillis, nowTime);
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read storage page", failure);
+    }
+  }
+
+  private static StoragePage readEventPage(
+      Connection connection, ResultSet rows, long first, int limit,
+      long nowMillis, LocalDateTime nowTime) throws SQLException {
+    var entries = new ArrayList<FeatureDb.StorageRow>();
+    int total = 0;
+    while (rows.next()) {
+      String storedTab = rows.getString(6);
+      if (StorageTab.stored(storedTab) != StorageTab.EVENT) {
+        continue;
+      }
+      if (isExpiredEventRow(
+          connection, storedTab, rows.getString(9), rows.getString(5), rows.getString(10),
+          nowMillis, nowTime)) {
+        continue;
+      }
+      if (total >= first && entries.size() < limit) {
+        entries.add(readStorageRow(rows));
+      }
+      total++;
+    }
+    return new StoragePage(total, List.copyOf(entries));
   }
 
   private static StoragePage readPage(ResultSet rows, StorageTab tab, long first, int limit)
@@ -164,71 +219,195 @@ final class InventoryStorageStore {
     }
   }
 
-  static FeatureDb.ClaimTransfer transferCashStorage(FeatureDb owner, Connection connection,
-      WriteTxn tx, long characterId, long orderId, int category)
-      throws Exception {
-    long itemRowId;
-    String itemCode;
-    String status;
-    String storedTab;
-    int quantity;
-    try (PreparedStatement lookup = connection.prepareStatement(
-             "SELECT item_row_id,item_id,stack_count,status,tab FROM character_cash_storage"
-             + " WHERE id=? AND character_id=?")) {
+  private record StorageClaimRow(long itemRowId, String itemCode, int quantity, String status,
+      String storedTab, String expireRaw, String purchasedRaw, String productId) {}
+
+  private record ProductExpiryPolicy(boolean eventCategory, int expireDays) {}
+
+  private static StorageClaimRow loadStorageClaimRow(
+      Connection connection, long characterId, long orderId) throws SQLException {
+    Set<String> cols = loadColumns(connection, "character_cash_storage");
+    String sql = "SELECT item_row_id,item_id,stack_count,status,tab,"
+        + expireColumnExpr(cols) + "," + optionalTextExpr(cols, "purchased_at") + ","
+        + optionalTextExpr(cols, "product_id")
+        + " FROM character_cash_storage WHERE id=? AND character_id=?";
+    try (PreparedStatement lookup = connection.prepareStatement(sql)) {
       lookup.setLong(1, orderId);
       lookup.setLong(2, characterId);
-
       try (ResultSet rows = lookup.executeQuery()) {
         if (!rows.next()) {
-          tx.rollback();
-          return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
+          return null;
         }
-
-        itemRowId = rows.getLong(1);
-        itemCode = rows.getString(2);
-        quantity = rows.getInt(3);
-        status = rows.getString(4);
-        storedTab = rows.getString(5);
+        return new StorageClaimRow(
+            rows.getLong(1), rows.getString(2), rows.getInt(3), rows.getString(4),
+            rows.getString(5), rows.getString(6), rows.getString(7), rows.getString(8));
       }
     }
+  }
 
-    if (!"STORED".equals(status)) {
-      tx.rollback();
-      return new FeatureDb.ClaimTransfer("ALREADY_RECEIVE", List.of());
-    }
-
-    var requested = StorageTab.selected(category);
-    if (requested == null || requested != StorageTab.stored(storedTab)) {
+  static FeatureDb.ClaimTransfer transferCashStorage(FeatureDb owner, Connection connection,
+      WriteTxn tx, long characterId, long orderId, int category) throws Exception {
+    StorageClaimRow row = loadStorageClaimRow(connection, characterId, orderId);
+    if (row == null) {
       tx.rollback();
       return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
     }
-
-    if (quantity <= 0) {
+    if (!"STORED".equals(row.status())) {
+      tx.rollback();
+      return new FeatureDb.ClaimTransfer("ALREADY_RECEIVE", List.of());
+    }
+    var requested = StorageTab.selected(category);
+    if (requested == null || requested != StorageTab.stored(row.storedTab())) {
+      tx.rollback();
+      return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
+    }
+    if (isExpiredEventRowNow(connection, row)) {
+      tx.rollback();
+      return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
+    }
+    if (row.quantity() <= 0) {
       throw new IllegalStateException("Invalid storage quantity");
     }
-
     var grants = CashStorageStacks.transferStorageStacksWithSerials(
-        owner, connection, characterId, itemRowId, itemCode, quantity);
+        owner, connection, characterId, row.itemRowId(), row.itemCode(), row.quantity());
     if (grants == null) {
       tx.rollback();
       return new FeatureDb.ClaimTransfer("INVENTORY_FULL", List.of());
     }
-    try (PreparedStatement markClaimed = connection.prepareStatement(
-             "UPDATE character_cash_storage SET status='CLAIMED',claimed_at=CURRENT_TIMESTAMP"
-             + " WHERE id=? AND character_id=? AND status='STORED'")) {
+    markClaimedInTx(connection, characterId, orderId);
+    if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
+      recordCashStorageLedger(connection, characterId, orderId, row.itemCode(), grants);
+    }
+    tx.commit();
+    return new FeatureDb.ClaimTransfer(
+        "OK", grants.stream().map(CashStorageStacks.StorageGrant::change).toList());
+  }
+
+  private static void markClaimedInTx(Connection connection, long characterId, long orderId)
+      throws SQLException {
+    String sql = "UPDATE character_cash_storage SET status='CLAIMED',claimed_at=CURRENT_TIMESTAMP"
+        + " WHERE id=? AND character_id=? AND status='STORED'";
+    try (PreparedStatement markClaimed = connection.prepareStatement(sql)) {
       markClaimed.setLong(1, orderId);
       markClaimed.setLong(2, characterId);
       if (markClaimed.executeUpdate() != 1) {
         throw new IllegalStateException("Storage claim changed during transfer");
       }
     }
-    if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
-      recordCashStorageLedger(connection, characterId, orderId, itemCode, grants);
-    }
+  }
 
-    tx.commit();
-    return new FeatureDb.ClaimTransfer(
-        "OK", grants.stream().map(CashStorageStacks.StorageGrant::change).toList());
+  private static boolean isExpiredEventRowNow(Connection connection, StorageClaimRow row)
+      throws SQLException {
+    long nowMillis = System.currentTimeMillis();
+    LocalDateTime nowTime =
+        LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneId.systemDefault());
+    return isExpiredEventRow(
+        connection, row.storedTab(), row.expireRaw(), row.purchasedRaw(), row.productId(),
+        nowMillis, nowTime);
+  }
+
+  private static boolean isExpiredEventRow(Connection connection, String tab, String expireRaw,
+      String purchasedRaw, String productId, long nowMillis, LocalDateTime nowTime)
+      throws SQLException {
+    boolean eventTab = "EVENT".equalsIgnoreCase(tab == null ? "" : tab.trim());
+    if (eventTab && expireRaw != null && !expireRaw.isBlank()) {
+      return isTimestampExpired(expireRaw.trim(), nowMillis, nowTime);
+    }
+    ProductExpiryPolicy policy = loadProductExpiryPolicy(connection, productId);
+    if (!eventTab && !policy.eventCategory()) {
+      return false;
+    }
+    if (expireRaw != null && !expireRaw.isBlank()) {
+      return isTimestampExpired(expireRaw.trim(), nowMillis, nowTime);
+    }
+    if (policy.expireDays() > 0 && purchasedRaw != null && !purchasedRaw.isBlank()) {
+      return isPurchasedWindowExpired(purchasedRaw.trim(), policy.expireDays(), nowTime);
+    }
+    return false;
+  }
+
+  private static ProductExpiryPolicy loadProductExpiryPolicy(
+      Connection connection, String productId) throws SQLException {
+    if (productId == null || productId.isBlank()
+        || !TradeModels.tableExists(connection, "cash_product")) {
+      return new ProductExpiryPolicy(false, 0);
+    }
+    Set<String> prodCols = loadColumns(connection, "cash_product");
+    String catExpr = optionalTextExpr(prodCols, "category");
+    String expExpr = prodCols.contains("expire_product") ? "COALESCE(expire_product,0)" : "0";
+    String sql = "SELECT " + catExpr + "," + expExpr + " FROM cash_product WHERE product_id=?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setString(1, productId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          return new ProductExpiryPolicy(
+              "EVENT".equalsIgnoreCase(rows.getString(1)), rows.getInt(2));
+        }
+      }
+    }
+    return new ProductExpiryPolicy(false, 0);
+  }
+
+  private static boolean isTimestampExpired(String raw, long nowMillis, LocalDateTime nowTime) {
+    Long numeric = parseOptionalLong(raw);
+    if (numeric != null) {
+      long millis = numeric < 10_000_000_000L ? numeric * 1000L : numeric;
+      return millis > 0L && millis < nowMillis;
+    }
+    try {
+      LocalDateTime parsed = FeaturePackets.parseExpire(raw);
+      return parsed != null && parsed.isBefore(nowTime);
+    } catch (DateTimeParseException invalid) {
+      return false;
+    }
+  }
+
+  private static boolean isPurchasedWindowExpired(
+      String purchasedRaw, int expireDays, LocalDateTime nowTime) {
+    try {
+      LocalDateTime bought = FeaturePackets.parseExpire(purchasedRaw);
+      return bought != null && bought.plusDays(expireDays).isBefore(nowTime);
+    } catch (DateTimeParseException invalid) {
+      return false;
+    }
+  }
+
+  private static Long parseOptionalLong(String raw) {
+    try {
+      return Long.parseLong(raw);
+    } catch (NumberFormatException notNumeric) {
+      return null;
+    }
+  }
+
+  private static String expireColumnExpr(Set<String> cols) {
+    boolean hasExpireAt = cols.contains("expire_at");
+    boolean hasExpiredAt = cols.contains("expired_at");
+    if (hasExpireAt && hasExpiredAt) {
+      return "COALESCE(NULLIF(TRIM(expire_at),''),COALESCE(expired_at,''))";
+    }
+    if (hasExpireAt) {
+      return "COALESCE(expire_at,'')";
+    }
+    if (hasExpiredAt) {
+      return "COALESCE(expired_at,'')";
+    }
+    return "''";
+  }
+
+  private static String optionalTextExpr(Set<String> cols, String column) {
+    return cols.contains(column) ? "COALESCE(" + column + ",'')" : "''";
+  }
+
+  private static Set<String> loadColumns(Connection connection, String table) throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (PreparedStatement stmt = connection.prepareStatement("PRAGMA table_info(" + table + ")");
+        ResultSet rows = stmt.executeQuery()) {
+      while (rows.next()) {
+        cols.add(rows.getString("name").toLowerCase(Locale.ROOT));
+      }
+    }
+    return cols;
   }
 
   private static void recordCashStorageLedger(

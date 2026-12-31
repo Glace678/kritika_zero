@@ -51,6 +51,7 @@ public final class GuildCompetitionAndRankRegression {
     try {
       verifyOpcodeRegistration();
       verifyReadOnlyFallbackWithoutTables(freshDbPath);
+      verifyLegacyAttemptColumnMigration(dir.resolve("legacy_migration.db"));
       runFullEndToEnd(dbPath);
     } finally {
       try (var walk = Files.walk(dir)) {
@@ -161,7 +162,10 @@ public final class GuildCompetitionAndRankRegression {
 
         verifyAuthorityAndThresholdRejections(db, session, memberA, lowMaster, soloMaster, noviceMaster);
         verifyApplyBanStartAndQueries(db, session, masterA, memberA, masterB, memberB);
+        verifyStageAttemptLimitsAndRoundAggregation(db, session, masterA, memberA);
         verifyLeaderboardsAndContribution(db, session, masterA, memberA, masterB);
+        verifyFullRankBeyondTop100AndDissolvedFilter(db, session, acc.id());
+        verifyContributionRankFiltersLeftAndDeletedMembers(db, session, acc.id(), masterA, memberA);
         verifyGuildSyncProjections(dbPath, db, masterA);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
@@ -207,6 +211,21 @@ public final class GuildCompetitionAndRankRegression {
     Map<String, Object> banA = dispatchDecodeSimple(
         db, session, GuildExpeditionService.OP_GUILD_COMP_BAN_SKILL, banBody);
     require(((Number) banA.get("Result")).intValue() == 0, "AlphaMaster ban skill should succeed");
+
+    // No-opponent checks: 0x0DE3 must have empty VictoryGuild and 0xDE09 must be rejected.
+    Packet noOppRecord = dispatchRaw(db, session, GuildExpeditionService.OP_GUILD_COMP_RECORD, new byte[0]);
+    require(readVictoryGuildFromRecordInfo(noOppRecord).isEmpty(),
+        "newly applied guild without opponent must not be VictoryGuild");
+    byte[] blockedStart = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("CompStage_NoOpp")).u32(1).toByteArray();
+    P12WaveRouter.dispatch(
+        db, session, new Packet(GuildExpeditionService.OP_GUILD_COMP_START_STAGE, blockedStart),
+        pkt -> {});
+    P12WaveRouter.flushBatchEngine(db);
+    try (Connection conn = db.open()) {
+      require(GuildCompetitionStore.loadRounds(conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, 100L).isEmpty(),
+          "0xDE09 must be rejected when no opponent is paired");
+    }
 
     session.selectCharacter(memberB);
     Map<String, Object> applyB = dispatchDecodeSimple(
@@ -362,6 +381,12 @@ public final class GuildCompetitionAndRankRegression {
     require(P12WaveRouter.dispatch(
         db, session, new Packet(GuildExpeditionService.OP_GUILD_CONTRIB_RANK, new byte[0]),
         contribReplies::add), "0xB263 dispatched");
+    require(contribReplies.size() == 1
+        && contribReplies.get(0).opcode() == GuildCompetitionWire.S2C_MEMBER_INFO_CHANGED_BULK_INT
+        && contribReplies.get(0).bodyLength() > 0, "0xB263 must emit non-empty 0xC267 reply");
+    Map<String, Long> contribMap = decodeContributionRankReply(contribReplies.get(0));
+    require(contribMap.size() == 2 && contribMap.getOrDefault("AlphaMaster", 0L) == 750L
+        && contribMap.getOrDefault("AlphaMember", 0L) == 420L, "0xB263 returns active members");
     P12WaveRouter.flushBatchEngine(db);
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM p12_guild_competition");
@@ -530,6 +555,295 @@ public final class GuildCompetitionAndRankRegression {
       m.setString(3, grade);
       m.executeUpdate();
     }
+  }
+
+  private static void verifyLegacyAttemptColumnMigration(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE guild_comp_round("
+            + "round_id INTEGER PRIMARY KEY AUTOINCREMENT, season_key TEXT NOT NULL, "
+            + "guild_id INTEGER NOT NULL, opponent_guild_id INTEGER NOT NULL DEFAULT 0, "
+            + "round_no INTEGER NOT NULL, stage_id TEXT NOT NULL, "
+            + "stage_hash INTEGER NOT NULL DEFAULT 0, clear_time_ms INTEGER NOT NULL DEFAULT 0, "
+            + "my_score INTEGER NOT NULL DEFAULT 0, opponent_score INTEGER NOT NULL DEFAULT 0, "
+            + "result_code INTEGER NOT NULL DEFAULT 0, victory_guild TEXT NOT NULL DEFAULT '', "
+            + "history_note TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, "
+            + "UNIQUE (season_key, guild_id, round_no, stage_id))");
+        st.execute("INSERT INTO guild_comp_round(season_key,guild_id,opponent_guild_id,round_no,"
+            + "stage_id,updated_at) VALUES('CURRENT',77,88,1,'LegacyStage',1000)");
+        // Read-only load must work even before migration runs.
+        var preRows = GuildCompetitionStore.loadRounds(conn, "CURRENT", 77L);
+        require(preRows.size() == 1 && preRows.get(0).attemptCount() == 1,
+            "legacy read-only load defaults attemptCount=1");
+        GuildCompetitionStore.ensureSchema(conn);
+        GuildCompetitionStore.ensureSchema(conn); // idempotent
+        var postRows = GuildCompetitionStore.loadRounds(conn, "CURRENT", 77L);
+        require(postRows.size() == 1 && postRows.get(0).attemptCount() == 1,
+            "legacy row preserved after idempotent ALTER TABLE");
+      }
+    }
+  }
+
+  private static void verifyStageAttemptLimitsAndRoundAggregation(
+      Database db, Session session, CharacterDao.Character masterA,
+      CharacterDao.Character memberA) throws Exception {
+    session.selectCharacter(memberA);
+    byte[] stage2Body = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("CompStage_02")).u32(1).toByteArray();
+    for (int attempt = 1; attempt <= 4; attempt++) {
+      P12WaveRouter.dispatch(
+          db, session, new Packet(GuildExpeditionService.OP_GUILD_COMP_START_STAGE, stage2Body),
+          pkt -> {});
+      P12WaveRouter.flushBatchEngine(db);
+      session.selectCharacter(masterA);
+      Packet stageInfo = dispatchRaw(
+          db, session, GuildExpeditionService.OP_GUILD_COMP_STAGE_INFO, new byte[0]);
+      Map<String, Long> limits = readStageLimitsFromStageInfo(stageInfo);
+      long expectedRemaining = Math.max(0L, 3L - attempt);
+      require(limits.getOrDefault("CompStage_02", -1L) == expectedRemaining,
+          "attempt " + attempt + " remaining=" + expectedRemaining + " got=" + limits.get("CompStage_02"));
+      session.selectCharacter(memberA);
+    }
+    try (Connection conn = db.open()) {
+      var rounds = GuildCompetitionStore.loadRounds(conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, 100L);
+      var stage2 = rounds.stream().filter(r -> "CompStage_02".equals(r.stageId())).findFirst().orElseThrow();
+      require(stage2.attemptCount() == GuildCompetitionStore.MAX_STAGE_ATTEMPTS,
+          "4th attempt rejected; attempt_count capped at 3");
+    }
+    // Round 1 now has CompStage_01 (resultCode=1, myScore=120, oppScore=95) + CompStage_02 (resultCode=0).
+    // Verify 0x2C44 RoundResults does NOT overwrite resultCode=1 with 0.
+    session.selectCharacter(masterA);
+    Packet stageInfoBeforeSettle = dispatchRaw(
+        db, session, GuildExpeditionService.OP_GUILD_COMP_STAGE_INFO, new byte[0]);
+    Map<Long, Long> rrBefore = readRoundResultsFromStageInfo(stageInfoBeforeSettle);
+    require(rrBefore.size() == 1 && rrBefore.getOrDefault(1L, -1L) == 1L,
+        "0x2C44 RoundResults must preserve settled resultCode=1 when second stage is started");
+
+    // Settle CompStage_02 in the same round 1 and verify unique roundNo keys and summed scores.
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    GuildCompetitionStore.recordRoundResult(
+        dao, GuildCompetitionStore.DEFAULT_SEASON_KEY, 100L, 200L,
+        1, "CompStage_02", 38000L, 80, 60, 1, "AlphaGuild", 0, 0);
+
+    Packet stageInfo = dispatchRaw(db, session, GuildExpeditionService.OP_GUILD_COMP_STAGE_INFO, new byte[0]);
+    Map<Long, Long> roundResults = readRoundResultsFromStageInfo(stageInfo);
+    require(roundResults.size() == 1 && roundResults.getOrDefault(1L, -1L) == 1L,
+        "0x2C44 RoundResults has 1 unique round key");
+
+    Packet matchInfo = dispatchRaw(db, session, GuildExpeditionService.OP_GUILD_COMP_MATCH_INFO, new byte[0]);
+    PacketReader mr = new PacketReader(matchInfo.body());
+    require(mr.u16() == 44206 && mr.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "0xCEF5 MyGuildRounds hdr");
+    require(mr.u32() == 1L && mr.u32() == 1L, "0xCEF5 MyGuildRounds count=1 unique roundNo=1");
+    require(mr.u16() == P12BinaryWireCodec.mapValueTag16(0)
+        && mr.u16() == GuildCompetitionWire.TYPE_COMP_ROUND_INFO, "0xCEF5 val tag");
+    readWstr(mr);
+    require(mr.u64() == 38000L && mr.u32() == 200L && mr.u32() == 1L,
+        "0xCEF5 aggregated clearTime=38000 myScore=200 resultCode=1");
+
+    Packet recordInfo = dispatchRaw(db, session, GuildExpeditionService.OP_GUILD_COMP_RECORD, new byte[0]);
+    PacketReader rec = new PacketReader(recordInfo.body());
+    require(rec.u16() == 36204 && rec.u16() == 60566, "0x0DE3 MyGuildScore hdr");
+    readWstr(rec);
+    rec.u32();
+    require(rec.u16() == 27984 && rec.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "0x0DE3 CompetitionInfo hdr");
+    require(rec.u32() == 1L && rec.u32() == 1L, "0x0DE3 CompetitionInfo count=1 unique roundNo=1");
+    require(rec.u16() == P12BinaryWireCodec.mapValueTag16(0)
+        && rec.u16() == GuildCompetitionWire.TYPE_COMP_RECORD_INFO, "0x0DE3 val tag");
+    require(rec.u32() == 200L && rec.u32() == 155L && rec.u64() == 38000L && rec.u32() == 1L,
+        "0x0DE3 aggregated myScore=200 oppScore=155 clearTime=38000 resultCode=1");
+  }
+
+  private static void verifyFullRankBeyondTop100AndDissolvedFilter(
+      Database db, Session session, long accountId) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    var chars = new CharacterDao(db);
+    CharacterDao.Character guild105Master = null;
+    int targetStageHash = 2002;
+    for (int i = 1; i <= 105; i++) {
+      long gid = 1000L + i;
+      long cid = 80000L + i;
+      if (i == 105) {
+        guild105Master = chars.create(accountId, 7, "Rank105Hero", 11);
+        cid = guild105Master.id();
+      }
+      insertGuildAndMember(db, gid, "RankGuild_" + i, cid, 3, 0, "MASTER");
+      GuildRankStore.recordStageClear(
+          dao, gid, targetStageHash, "RankStage_105", 10000L + i * 100L, "Hero" + i, 1700001000000L + i);
+    }
+    // Insert a dissolved guild with the fastest clear time (5000ms), then delete from game_guild.
+    insertGuildAndMember(db, 9999L, "DissolvedGuild", 89999L, 3, 0, "MASTER");
+    GuildRankStore.recordStageClear(
+        dao, 9999L, targetStageHash, "RankStage_105", 5000L, "Ghost", 1700000999000L);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM game_guild WHERE id = 9999");
+    }
+    // Insert another stage record to verify empty filter does not mix stages.
+    GuildRankStore.recordStageClear(
+        dao, 1001L, 3003, "OtherStage_X", 1000L, "OtherHero", 1700002000000L);
+
+    session.selectCharacter(guild105Master);
+    byte[] filter = new PacketWriter().u32(targetStageHash).toByteArray();
+    Packet reply = dispatchRaw(db, session, GuildExpeditionService.OP_GUILD_STAGE_CLEAR_RANK, filter);
+    PacketReader r = new PacketReader(reply.body());
+    require(r.u16() == 57575 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x7C10 Infos hdr");
+    long count = r.u32();
+    require(count == 100L, "0x7C10 returns Top 100, got=" + count);
+    for (int i = 0; i < count; i++) {
+      r.u16();
+      r.u16();
+      long rank = r.u32();
+      String gName = readWstr(r);
+      r.u64();
+      r.u64();
+      readWstr(r);
+      require(rank == i + 1L, "rank sequential " + (i + 1));
+      require(!"DissolvedGuild".equals(gName) && !gName.isEmpty(), "dissolved guild filtered out");
+    }
+    long myRank = r.u32();
+    long myDur = r.u64();
+    require(myRank == 105L && myDur == 20500L,
+        "105th guild MyGuildRank=105 duration=20500, got rank=" + myRank + " dur=" + myDur);
+    require("SUCCESS".equals(readWstr(r)) && r.remaining() == 0, "0x7C10 trailing clean");
+
+    // Empty filter should isolate the latest stage (3003) and return only 1 row, not mix 105+1 rows.
+    Packet emptyFilterReply = dispatchRaw(
+        db, session, GuildExpeditionService.OP_GUILD_STAGE_CLEAR_RANK, new byte[0]);
+    PacketReader er = new PacketReader(emptyFilterReply.body());
+    require(er.u16() == 57575 && er.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "empty filter Infos hdr");
+    require(er.u32() == 1L, "empty filter isolates single latest stage without mixing stages");
+  }
+
+  private static void verifyContributionRankFiltersLeftAndDeletedMembers(
+      Database db, Session session, long accountId, CharacterDao.Character masterA,
+      CharacterDao.Character memberA) throws Exception {
+    // Add a third member who will be soft-deleted, and remove memberA from guild_member.
+    var chars = new CharacterDao(db);
+    var acc2 = new AccountDao(db).findOrCreate("comp_acc_soft", "");
+    var softDelChar = chars.create(acc2.id(), 0, "SoftDeletedMember", 11);
+    insertMember(db, 100L, softDelChar.id(), "NORMAL");
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    GuildRankStore.addMemberWeeklyWarPoint(dao, GuildRankStore.currentWeekKey(), 100L, softDelChar.id(), 999L);
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM guild_member WHERE guild_id = 100 AND character_id = " + memberA.id());
+      st.execute("UPDATE game_character SET delete_at = '2026-12-30T00:00:00Z' WHERE id = " + softDelChar.id());
+    }
+
+    session.selectCharacter(masterA);
+    List<Packet> replies = new ArrayList<>();
+    require(P12WaveRouter.dispatch(
+        db, session, new Packet(GuildExpeditionService.OP_GUILD_CONTRIB_RANK, new byte[0]),
+        replies::add), "0xB263 dispatched after leave/soft-delete");
+    require(replies.size() == 1 && replies.get(0).bodyLength() > 0, "0xB263 non-empty reply");
+    Map<String, Long> map = decodeContributionRankReply(replies.get(0));
+    require(map.size() == 1 && map.containsKey("AlphaMaster")
+        && !map.containsKey("AlphaMember") && !map.containsKey("SoftDeletedMember"),
+        "0xB263 excludes left and soft-deleted members, got=" + map);
+  }
+
+  private static String readVictoryGuildFromRecordInfo(Packet reply) {
+    require(reply.opcode() == 0x8C60, "0x0DE3 replies 0x8C60");
+    PacketReader r = new PacketReader(reply.body());
+    r.u16();
+    r.u16();
+    readWstr(r);
+    r.u32();
+    r.u16();
+    r.u16();
+    long compCount = r.u32();
+    for (int i = 0; i < compCount; i++) {
+      r.u32();
+      r.u16();
+      r.u16();
+      r.u32();
+      r.u32();
+      r.u64();
+      r.u32();
+    }
+    r.u8();
+    r.u16();
+    r.u16();
+    long histCount = r.u32();
+    for (int i = 0; i < histCount; i++) {
+      r.u16();
+      r.u16();
+      r.u32();
+      readWstr(r);
+      readWstr(r);
+      r.u32();
+      r.u32();
+      r.u64();
+    }
+    return readWstr(r);
+  }
+
+  private static Map<String, Long> readStageLimitsFromStageInfo(Packet reply) {
+    PacketReader r = advanceToRoundResults(reply);
+    long rrCount = r.u32();
+    for (int i = 0; i < rrCount; i++) {
+      r.u32();
+      r.u32();
+    }
+    require(r.u16() == 4857 && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "StageLimits hdr");
+    long limCount = r.u32();
+    Map<String, Long> limits = new java.util.LinkedHashMap<>();
+    for (int i = 0; i < limCount; i++) {
+      limits.put(readWstr(r), r.u32());
+    }
+    return limits;
+  }
+
+  private static Map<Long, Long> readRoundResultsFromStageInfo(Packet reply) {
+    PacketReader r = advanceToRoundResults(reply);
+    long rrCount = r.u32();
+    Map<Long, Long> results = new java.util.LinkedHashMap<>();
+    for (int i = 0; i < rrCount; i++) {
+      long roundNo = r.u32();
+      long code = r.u32();
+      require(!results.containsKey(roundNo), "duplicate roundNo key in RoundResults: " + roundNo);
+      results.put(roundNo, code);
+    }
+    return results;
+  }
+
+  private static PacketReader advanceToRoundResults(Packet reply) {
+    require(reply.opcode() == 0xAF7E, "0x2C44 replies 0xAF7E");
+    PacketReader r = new PacketReader(reply.body());
+    r.u32();
+    r.u16();
+    r.u16();
+    readWstr(r);
+    r.u32();
+    r.u16();
+    r.u16();
+    readWstr(r);
+    r.u32();
+    r.u32();
+    r.u8();
+    r.u8();
+    require(r.u16() == 61625 && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "StageClearTimes hdr");
+    long ctCount = r.u32();
+    for (int i = 0; i < ctCount; i++) {
+      readWstr(r);
+      r.u64();
+    }
+    require(r.u16() == 20552 && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "RoundResults hdr");
+    return r;
+  }
+
+  private static Map<String, Long> decodeContributionRankReply(Packet reply) {
+    require(reply.opcode() == GuildCompetitionWire.S2C_MEMBER_INFO_CHANGED_BULK_INT, "0xC267 opcode");
+    PacketReader r = new PacketReader(reply.body());
+    long changeName = r.u32();
+    require(changeName == GuildCompetitionWire.CHANGE_WEEKLY_CONTRIBUTION_WAR_POINT, "ChangeName");
+    require(r.u16() == 27739 && r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "Members map hdr");
+    long count = r.u32();
+    Map<String, Long> members = new java.util.LinkedHashMap<>();
+    for (int i = 0; i < count; i++) {
+      members.put(readWstr(r), r.u32());
+    }
+    require(r.remaining() == 0, "0xC267 0 unread bytes");
+    return members;
   }
 
   private static void require(boolean condition, String message) {

@@ -11,10 +11,12 @@ import java.util.*;
 import org.jfzr.admin.AdminSupport;
 
 final class NativeGuideVerifier {
+  private record WornItem(String id, int minLevel, int maxLevel) {}
+
   private final Connection db;
   private final String role;
   private final Map<String, Integer> learned = new HashMap<>();
-  private final Map<String, String> equipped = new HashMap<>();
+  private final Map<String, WornItem> equipped = new HashMap<>();
 
   NativeGuideVerifier(Connection db, String role) {
     this.db = db;
@@ -42,7 +44,7 @@ final class NativeGuideVerifier {
         imprint(m);
       }
       for (String name : s.sets()) {
-        verifySet(name);
+        verifySet(name, s.level());
       }
       previous = s.level();
     }
@@ -93,8 +95,10 @@ final class NativeGuideVerifier {
     String part = (String) i.get("part");
     require(
         part != null && slots.add(part), "not equipped or repeated stage equipment slot: " + id);
+    int minLevel = n(i, "min_level");
+    int maxLevel = n(i, "max_level");
     require(
-        n(i, "min_level") <= level && level <= n(i, "max_level"),
+        minLevel <= level && level <= maxLevel,
         "equipped item level is not available");
     require(
         count(
@@ -103,7 +107,7 @@ final class NativeGuideVerifier {
                 i.get("category"))
             > 0,
         "equipment category not registered for class");
-    equipped.put(part, id);
+    equipped.put(part, new WornItem(id, minLevel, maxLevel));
   }
 
   private void imprint(String id) throws SQLException {
@@ -114,16 +118,19 @@ final class NativeGuideVerifier {
         "imprint lacks an established target skill in this route");
   }
 
-  private void verifySet(String name) throws SQLException {
+  private void verifySet(String name, int stageLevel) throws SQLException {
     var s = unique("SELECT src FROM native_set WHERE id=?", name);
     var src = s.get("src");
     long pieces = 0;
-    for (String item : equipped.values()) {
+    for (WornItem worn : equipped.values()) {
+      if (worn.minLevel() > stageLevel || stageLevel > worn.maxLevel()) {
+        continue;
+      }
       if (count(
               "SELECT count(*) FROM set_member WHERE set_id=? AND src=? AND item_id=?",
               name,
               src,
-              item)
+              worn.id())
           > 0) {
         pieces++;
       }

@@ -83,6 +83,7 @@ public final class GuildExpeditionLifecycleRegression {
     var fresh = characters.create(acc.id(), 3, "FreshBlankHero", 11);
     var noviceChar = characters.create(acc.id(), 4, "NoviceGuildHero", 11);
     var lowLvlChar = characters.create(acc.id(), 5, "LowLevelGuildHero", 11);
+    var unlockedMate = characters.create(acc.id(), 6, "UnlockedMateHero", 11);
 
     long guildId = insertGuild(db, "IronVanguard", master.id(), 3, 0);
     long otherGuildId = insertGuild(db, "ShadowOutsiders", outsider.id(), 3, 0);
@@ -91,6 +92,7 @@ public final class GuildExpeditionLifecycleRegression {
 
     insertMember(db, master.id(), guildId, "MASTER");
     insertMember(db, member.id(), guildId, "NORMAL");
+    insertMember(db, unlockedMate.id(), guildId, "NORMAL");
     insertMember(db, outsider.id(), otherGuildId, "MASTER");
     insertMember(db, noviceChar.id(), noviceGuildId, "MASTER");
     insertMember(db, lowLvlChar.id(), lowLvlGuildId, "MASTER");
@@ -112,7 +114,7 @@ public final class GuildExpeditionLifecycleRegression {
 
       verifyEligibilityGuards(handler, session, fresh, noviceChar, lowLvlChar);
       long runId = verifyCombatAndSettlement(db, handler, session, master, member, outsider);
-      verifyWeeklyClaimLock(handler, session, master, runId);
+      verifyWeeklyClaimLock(handler, session, master, unlockedMate, runId);
       verifyQueryWirePayloads(db, session, master, fresh, guildId);
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
@@ -196,14 +198,19 @@ public final class GuildExpeditionLifecycleRegression {
   }
 
   private static void verifyWeeklyClaimLock(
-      GuildHandler handler, Session session, CharacterDao.Character master, long firstRunId) {
+      GuildHandler handler, Session session, CharacterDao.Character master,
+      CharacterDao.Character unlockedMate, long firstRunId) {
     session.selectCharacter(master);
+    var lockedRestart = handler.enterExpeditionStage(session, STAGE_HASH, 500L);
+    require(!lockedRestart.ok(), "weekly-locked character cannot re-enter same stage in same week");
+
+    session.selectCharacter(unlockedMate);
     var restart = handler.enterExpeditionStage(session, STAGE_HASH, 500L);
-    require(restart.ok() && restart.runId() > firstRunId, "settled stage can restart");
-    var kill = handler.reportExpeditionDamage(session, restart.runId(), 500L);
-    require(kill.ok() && kill.remainingHp() == 0L, "second run boss defeated");
-    var lockedSettle = handler.settleExpedition(session, restart.runId(), 50L);
-    require(!lockedSettle.ok(), "weekly claim lock must block duplicate reward claim");
+    require(restart.ok() && restart.runId() > firstRunId, "unlocked member can restart settled stage");
+
+    session.selectCharacter(master);
+    var lockedDmg = handler.reportExpeditionDamage(session, restart.runId(), 500L);
+    require(!lockedDmg.ok(), "weekly-locked character damage must be rejected");
   }
 
   private static void verifyQueryWirePayloads(
@@ -212,9 +219,11 @@ public final class GuildExpeditionLifecycleRegression {
     require(GuildExpeditionService.SUPPORTED_OPCODES.size() == 6, "SUPPORTED_OPCODES size == 6");
     long dbPoints = queryLong(db,
         "SELECT COALESCE(SUM(c.clear_points),0) FROM guild_expedition_run r "
-            + "JOIN guild_expedition_contrib c ON c.run_id=r.run_id WHERE r.guild_id=" + guildId);
+            + "JOIN guild_expedition_contrib c ON c.run_id=r.run_id "
+            + "WHERE r.guild_id=" + guildId + " AND r.settled=1");
     long dbClearSec = queryLong(db,
-        "SELECT COALESCE(SUM(clear_time_sec),0) FROM guild_expedition_run WHERE guild_id=" + guildId);
+        "SELECT COALESCE(SUM(clear_time_sec),0) FROM guild_expedition_run "
+            + "WHERE guild_id=" + guildId + " AND settled=1");
 
     Packet masterStagePkt = dispatch(db, session, master, GuildExpeditionService.OP_MY_STAGE_RECORDS, new byte[0]);
     Packet freshStagePkt = dispatch(db, session, fresh, GuildExpeditionService.OP_MY_STAGE_RECORDS, new byte[0]);

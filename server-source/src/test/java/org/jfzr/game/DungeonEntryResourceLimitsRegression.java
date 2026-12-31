@@ -86,6 +86,7 @@ public final class DungeonEntryResourceLimitsRegression {
         testConcurrentCrossStageWarp(ctx);
         testLoadingPeriodDuplicateD20FRejected(ctx);
         testBeforeCommitFailureRollsBackAllResources(ctx);
+        testCommitPhaseFailurePreservesMemoryAndRollsBackAllResources(ctx);
       }
       testMissingFatigueTableFailsClosed(tempRoot, resRoot);
       System.out.println("DUNGEON_ENTRY_RESOURCE_LIMITS_REGRESSION OK");
@@ -801,6 +802,94 @@ public final class DungeonEntryResourceLimitsRegression {
       List<Integer> recoverOps = drainOpcodes(channel);
       check(!recoverOps.contains(1293) && STAGE_NORMAL.equals(session.currentStage()) && !session.villageEntry(),
           "after rollback, re-entry lock must be released and subsequent 0xD20F must succeed: " + recoverOps);
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testCommitPhaseFailurePreservesMemoryAndRollsBackAllResources(GameContext ctx)
+      throws Exception {
+    execSql(ctx,
+        "UPDATE game_character SET gold=500 WHERE id=11",
+        "INSERT INTO character_inventory(character_id, tab, slot, item_id, stack_count, equipped)"
+            + " VALUES(11, 0, 0, '" + TICKET_ID + "', 2, 0)",
+        "CREATE TABLE commit_fail_parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE commit_fail_child("
+            + "parent_id INTEGER REFERENCES commit_fail_parent(id) DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TRIGGER trg_inject_commit_fail AFTER INSERT ON character_dungeon_entry "
+            + "BEGIN INSERT INTO commit_fail_child(parent_id) VALUES(999999); END");
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(11, 11, STAGE_VILLAGE, true, channel);
+      session.account("u11");
+      ctx.sessions().claimAccountOwnership(session);
+      var initialRoom = session.stageRoom();
+      session.combatPlayerHp(888.5);
+      session.combatHits(7);
+      GameHandler handler = new GameHandler(ctx);
+
+      try {
+        // 1. Maze entry: recordEntryInTxn succeeds inside beforeCommit, then SQLite COMMIT fails.
+        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 1)));
+        List<Integer> mazeOps = drainOpcodes(channel);
+        check(mazeOps.contains(1293) && !mazeOps.contains(36249),
+            "commit-phase maze failure must emit 1293 and no 36249: " + mazeOps);
+        check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=11") == 0,
+            "commit-phase maze failure must roll back fatigue");
+        check(queryInt(ctx, "SELECT gold FROM game_character WHERE id=11") == 500,
+            "commit-phase maze failure must roll back gold");
+        check(queryInt(ctx,
+            "SELECT stack_count FROM character_inventory WHERE character_id=11 AND item_id='" + TICKET_ID + "'") == 2,
+            "commit-phase maze failure must roll back ticket");
+        check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=11") == 0,
+            "commit-phase maze failure must roll back character_dungeon_entry");
+        check(STAGE_VILLAGE.equals(session.currentStage()) && session.villageEntry(),
+            "commit-phase maze failure must preserve currentStage and villageEntry");
+        check(session.dungeonRunId() == null && session.stageRoom() == initialRoom,
+            "commit-phase maze failure must preserve dungeonRunId and stageRoom instance");
+        check(session.combatPlayerHp() == 888.5 && session.combatHits() == 7,
+            "commit-phase maze failure must preserve combatPlayerHp and combatHits");
+        check(DungeonEntry.latestConsumption(session, STAGE_MAZE) == null,
+            "commit-phase maze failure must not record DungeonEntry receipt");
+
+        // 2. Daily-limited stage: reserveDailyPlay inserts entry, then SQLite COMMIT fails.
+        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_DAILY, false, 0, 0)));
+        List<Integer> dailyOps = drainOpcodes(channel);
+        check(dailyOps.contains(1293) && !dailyOps.contains(36249),
+            "commit-phase daily failure must emit 1293 and no 36249: " + dailyOps);
+        check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=11") == 0,
+            "commit-phase daily failure must roll back fatigue");
+        check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=11") == 0,
+            "commit-phase daily failure must roll back daily play count entry");
+        check(STAGE_VILLAGE.equals(session.currentStage()) && session.villageEntry(),
+            "commit-phase daily failure must preserve currentStage and villageEntry");
+        check(session.dungeonRunId() == null && session.stageRoom() == initialRoom,
+            "commit-phase daily failure must preserve dungeonRunId and stageRoom instance");
+        check(session.combatPlayerHp() == 888.5 && session.combatHits() == 7,
+            "commit-phase daily failure must preserve combatPlayerHp and combatHits");
+        check(DungeonEntry.latestConsumption(session, STAGE_DAILY) == null,
+            "commit-phase daily failure must not record DungeonEntry receipt");
+      } finally {
+        execSql(ctx,
+            "DROP TRIGGER IF EXISTS trg_inject_commit_fail",
+            "DROP TABLE IF EXISTS commit_fail_child",
+            "DROP TABLE IF EXISTS commit_fail_parent");
+      }
+
+      // 3. Re-entry lock must be released so subsequent valid 0xD20F succeeds with new room & runId.
+      handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_NORMAL, false, 0, 0)));
+      List<Integer> recoverOps = drainOpcodes(channel);
+      check(!recoverOps.contains(1293),
+          "after commit-phase rollback, subsequent 0xD20F must succeed: " + recoverOps);
+      check(STAGE_NORMAL.equals(session.currentStage()) && !session.villageEntry(),
+          "after commit-phase rollback, subsequent 0xD20F must enter target stage");
+      check(session.stageRoom() != initialRoom
+          && session.dungeonRunId() != null && !session.dungeonRunId().isBlank(),
+          "after commit-phase rollback, subsequent 0xD20F must allocate new StageRoom and dungeonRunId");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=11") == 1,
+          "after commit-phase rollback, subsequent 0xD20F must debit fatigue once");
+      check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=11") == 1,
+          "after commit-phase rollback, subsequent 0xD20F must insert 1 character_dungeon_entry row");
     } finally {
       channel.finishAndReleaseAll();
     }

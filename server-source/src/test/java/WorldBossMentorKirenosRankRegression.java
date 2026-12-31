@@ -12,11 +12,13 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12FriendMentorService;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -48,6 +50,7 @@ public final class WorldBossMentorKirenosRankRegression {
       try {
         verifyEmptyDatabaseSafety(db);
         verifyWorldBossRoutesAndReward(db);
+        verifyWorldBossPageClampAndGuildTieBreak(dir);
         verifyMentorRankRoutes(db);
         verifyKirenosRewardIdempotency(db);
       } finally {
@@ -336,41 +339,306 @@ public final class WorldBossMentorKirenosRankRegression {
 
   private static void verifyKirenosRewardIdempotency(Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db);
-    // Only CURRENT season -> no archived season -> rejected
-    RankingPersistenceService.recordDps(dao, 201, "KnightA", 1, 70, "GLOBAL", "IronWing", 88000L, 25000L, true);
+    seedKirenosRewardFixtures(db, dao);
+    verifyKirenosRewardRejections(db);
+  }
+
+  private static void seedKirenosRewardFixtures(Database db, P12WaveStateDao dao) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character ("
+          + "id INTEGER PRIMARY KEY, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR REPLACE INTO game_character(id, gold, dia) VALUES"
+          + "(201, 1000, 0), (202, 2000, 0), (205, 5000, 0)");
+    }
+    // 仅有 CURRENT 赛季时无归档期数，应拒绝领奖
+    RankingPersistenceService.recordDps(
+        dao, 201, "KnightA", 1, 70, RankingPersistenceService.STAGE_GROUP_KIRENOS,
+        "IronWing", 88000L, 25000L, true);
     Session char201 = makeSession(201, "KnightA");
     Map<String, Object> noArchive = dispatchAndDecode(
         db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
-    check(asLong(noArchive, "Result") != 0L, "0x9914 rejected when only CURRENT season exists");
+    check(asLong(noArchive, "Result") == 2L, "0x9914 rejected (2) when only CURRENT season exists");
 
-    // Seed archived season S2026_W1
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute("INSERT INTO rank_dps_record VALUES"
-          + "(201,'KnightA',1,70,'GLOBAL','IronWing',90000,20000,1,'S2026_W1',2000),"
-          + "(202,'KnightB',2,70,'GLOBAL','DawnBlade',60000,30000,1,'S2026_W1',2000)");
-    }
+    seedKirenosRewardFixtures(db);
+  }
 
-    // Explicit CURRENT rejected
+  private static void verifyKirenosRewardRejections(Database db) throws Exception {
+    Session char201 = makeSession(201, "KnightA");
+    // 1) 仅有 GLOBAL 归档记录、无 KIRENOS 记录的玩家应返回 Result=3，无回执且金币不变
+    Map<String, Object> globalOnly = dispatchAndDecode(
+        db, makeSession(205, "GlobalOnly"), RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(globalOnly, "Result") == 3L, "0x9914 GLOBAL-only player rejected with Result=3");
+    check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim") == 0L,
+        "0x9914 GLOBAL-only rejection writes no claim row");
+    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=205") == 5000L,
+        "0x9914 GLOBAL-only player gold unchanged");
+
+    // 2) 显式 CURRENT 与旧归档赛季 2026-03 均应返回 Result=2 且不落库
     Map<String, Object> explicitCurrent = dispatchAndDecode(
         db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, RoleListBuilder.wstr("CURRENT"));
-    check(asLong(explicitCurrent, "Result") != 0L, "0x9914 explicit CURRENT rejected");
+    check(asLong(explicitCurrent, "Result") == 2L, "0x9914 explicit CURRENT rejected");
 
-    // Unranked player rejected
+    // GLOBAL-only character (201) rejected with Result=3 even though it has higher GLOBAL DPS
+    // and even though a newer archived season S2026_W2 has GLOBAL-only records
+    Map<String, Object> globalOnly2 = dispatchAndDecode(
+        db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(globalOnly2, "Result") == 3L, "0x9914 GLOBAL-only player rejected with Result=3");
+    check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim WHERE character_id=201") == 0L,
+        "GLOBAL-only player has no claim receipt");
+    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=201") == 1000L,
+        "GLOBAL-only player gold unchanged");
+
+    // Unranked player rejected with Result=3
     Map<String, Object> unranked = dispatchAndDecode(
         db, makeSession(299, "Unranked"), RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
-    check(asLong(unranked, "Result") != 0L, "0x9914 unranked player rejected");
+    check(asLong(unranked, "Result") == 3L, "0x9914 unranked player rejected with Result=3");
 
-    // Eligible ranked player first claim succeeds, second replay rejected
+    // Eligible KIRENOS rank-1 player (202): skips S2026_W2 (GLOBAL-only), claims S2026_W1
+    // Default tier 1-10 grants 500,000 gold; replay returns Result=4 without double-grant
+    Session char202 = makeSession(202, "KnightB");
     Map<String, Object> claim1 = dispatchAndDecode(
-        db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
-    check(asLong(claim1, "Result") == 0L, "0x9914 first eligible claim succeeds");
-    Map<String, Object> claim2 = dispatchAndDecode(
-        db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
-    check(asLong(claim2, "Result") != 0L, "0x9914 duplicate claim rejected");
-
+        db, char202, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(claim1, "Result") == 0L, "0x9914 KIRENOS rank-1 first claim succeeds");
+    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=202") == 501_000L,
+        "0x9914 KIRENOS rank-1 credited exact default tier gold (+500000)");
     check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim "
-        + "WHERE season_key='S2026_W1' AND character_id=201 AND claimed_rank=1") == 1L,
-        "rank_kirenos_reward_claim persisted exact claimed_rank=1");
+        + "WHERE season_key='S2026_W1' AND character_id=202 AND claimed_rank=1") == 1L,
+        "rank_kirenos_reward_claim persisted exact KIRENOS claimed_rank=1");
+
+    Map<String, Object> claim2 = dispatchAndDecode(
+        db, char202, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(claim2, "Result") == 4L, "0x9914 duplicate claim rejected with Result=4");
+    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=202") == 501_000L,
+        "0x9914 duplicate claim did not double-credit gold");
+
+    verifyKirenosCustomTierAndRollbacks(db);
+  }
+
+  private static void seedKirenosRewardFixtures(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 70, "
+          + "gold INTEGER NOT NULL DEFAULT 0, delete_at TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS gameplay_setting("
+          + "key TEXT PRIMARY KEY, value TEXT NOT NULL, source TEXT NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+          + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+          + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+          + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, slot_key INTEGER, "
+          + "slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER, item_id TEXT, "
+          + "item_row_id INTEGER, grade TEXT, durability REAL, stack_count INTEGER, "
+          + "equipped INTEGER, tab INTEGER, option_choice TEXT)");
+      st.execute("INSERT OR REPLACE INTO inventory_tab_map VALUES('CONSUME', 2, 'ROLE')");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
+          + "(9001, 'KIRENOS_MEDAL', 'CONSUME', 10, 999, 'RARE', 0.0)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 2, 0, 'GeneralInfo_CN.xml')");
+      st.execute("INSERT OR REPLACE INTO game_character(id,level,gold,delete_at) VALUES"
+          + "(201,70,1000,NULL),"
+          + "(202,70,1000,NULL),"
+          + "(203,70,2000,NULL),"
+          + "(204,70,2147483637,NULL),"
+          + "(205,70,5000,NULL)");
+      // S2026_W1 has GLOBAL (201, highest DPS) + KIRENOS (202=rank1, 203=rank2, 204=rank3, 205=rank4)
+      // S2026_W2 is newer (updated_at=3000) but has ONLY GLOBAL rows -> must be skipped by KIRENOS
+      st.execute("INSERT INTO rank_dps_record VALUES"
+          + "(201,'KnightA',1,70,'GLOBAL','IronWing',999000,15000,1,'S2026_W1',2000),"
+          + "(201,'KnightA',1,70,'GLOBAL','IronWing',999000,15000,1,'S2026_W2',3000),"
+          + "(202,'KnightB',2,70,'KIRENOS','DawnBlade',60000,30000,1,'S2026_W1',2000),"
+          + "(203,'KnightC',2,70,'KIRENOS','DawnBlade',50000,31000,1,'S2026_W1',2000),"
+          + "(204,'KnightD',2,70,'KIRENOS','DawnBlade',40000,32000,1,'S2026_W1',2000),"
+          + "(205,'KnightE',2,70,'KIRENOS','DawnBlade',30000,33000,1,'S2026_W1',2000)");
+    }
+  }
+
+  private static void verifyKirenosCustomTierAndRollbacks(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO gameplay_setting VALUES("
+          + "'kirenos_rank_reward_tiers',"
+          + "'1-2=gold:120000,item:KIRENOS_MEDAL:3;3-10=gold:80000,item:KIRENOS_MEDAL:2',"
+          + "'test')");
+    }
+
+    // 1) Custom gameplay_setting tier grants both gold and items atomically for char 203 (rank 2)
+    Session char203 = makeSession(203, "KnightC");
+    Map<String, Object> customClaim = dispatchAndDecode(
+        db, char203, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(customClaim, "Result") == 0L, "0x9914 custom tier claim succeeds for char 203");
+    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=203") == 122_000L,
+        "0x9914 custom tier credited gold (+120000)");
+    check(scalarCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+        + "WHERE character_id=203 AND item_id='KIRENOS_MEDAL'") == 3L,
+        "0x9914 custom tier granted 3x KIRENOS_MEDAL");
+    check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim "
+        + "WHERE season_key='S2026_W1' AND character_id=203 AND claimed_rank=2") == 1L,
+        "0x9914 custom tier persisted claimed_rank=2");
+
+    // 2) Gold overflow rollback for char 204 (gold=2147483637, +80000 exceeds int32 max)
+    Session char204 = makeSession(204, "KnightD");
+    Map<String, Object> goldOverflow = dispatchAndDecode(
+        db, char204, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(goldOverflow, "Result") == 6L, "0x9914 gold overflow fails with Result=6");
+    check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim WHERE character_id=204") == 0L,
+        "gold overflow rolled back rank_kirenos_reward_claim");
+    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=204") == 2_147_483_637L,
+        "gold overflow left wallet unchanged");
+
+    // Lower gold and retry -> succeeds cleanly
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET gold=1000 WHERE id=204");
+    }
+    Map<String, Object> goldRetry = dispatchAndDecode(
+        db, char204, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(goldRetry, "Result") == 0L, "0x9914 retry after clearing gold overflow succeeds");
+    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=204") == 81_000L,
+        "retry credited gold (+80000)");
+    check(scalarCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+        + "WHERE character_id=204 AND item_id='KIRENOS_MEDAL'") == 2L,
+        "retry granted 2x KIRENOS_MEDAL");
+
+    // 3) RewardInventory.Full rollback for char 205 (2-slot bag completely occupied by other items)
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO character_inventory("
+          + "character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,"
+          + "item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
+          + "(205,0,0,1001,0,'BLOCKER_A',9901,'COMMON',0.0,1,0,2),"
+          + "(205,1,1,1002,0,'BLOCKER_B',9902,'COMMON',0.0,1,0,2)");
+    }
+    Session char205 = makeSession(205, "KnightE");
+    Map<String, Object> bagFull = dispatchAndDecode(
+        db, char205, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(bagFull, "Result") == 5L, "0x9914 full inventory fails with Result=5");
+    check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim WHERE character_id=205") == 0L,
+        "full inventory rolled back rank_kirenos_reward_claim");
+    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=205") == 5000L,
+        "full inventory rolled back gold update");
+
+    // Free 1 slot and retry -> succeeds cleanly
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_inventory WHERE character_id=205 AND slot_index=1");
+    }
+    Map<String, Object> bagRetry = dispatchAndDecode(
+        db, char205, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(bagRetry, "Result") == 0L, "0x9914 retry after freeing bag slot succeeds");
+    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=205") == 85_000L,
+        "bag retry credited gold (+80000)");
+    check(scalarCount(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+        + "WHERE character_id=205 AND item_id='KIRENOS_MEDAL'") == 2L,
+        "bag retry granted 2x KIRENOS_MEDAL");
+    check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim "
+        + "WHERE season_key='S2026_W1' AND character_id=205 AND claimed_rank=4") == 1L,
+        "bag retry persisted claimed_rank=4");
+  }
+
+  private static void verifyWorldBossPageClampAndGuildTieBreak(Path dir) throws Exception {
+    Path clampDbPath = dir.resolve("wb-clamp-tiebreak.db");
+    try (Database clampDb = new Database(clampDbPath.toString())) {
+      try {
+        WorldBossService.ensureSchema(clampDb);
+        long now = Instant.now().getEpochSecond();
+        try (Connection conn = clampDb.open(); Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE IF NOT EXISTS game_guild("
+              + "id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER, notice_writer TEXT)");
+          st.execute("CREATE TABLE IF NOT EXISTS guild_member("
+              + "character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
+          st.execute("INSERT INTO wb_instances(instance_id,boss_index,boss_level,stage_id,npc_id,"
+              + "max_hp,current_hp,status,window_start,window_end,finish_character_id,"
+              + "finish_player_name,finish_guild_id,finish_class_type,killed_at) VALUES("
+              + "10,7,70,'WB_S1','NPC_1',100000,0,'KILLED'," + (now - 120) + "," + (now + 3600)
+              + ",1001,'Player01',1,1," + now + ")");
+          for (int i = 1; i <= 25; i++) {
+            int charId = 1000 + i;
+            long dmg = (26 - i) * 1000L;
+            st.execute("INSERT INTO game_guild VALUES(" + i + ",'Guild" + i + "'," + (i % 10 + 1)
+                + ",'Lead" + i + "')");
+            st.execute("INSERT INTO guild_member VALUES(" + charId + "," + i + ")");
+            st.execute("INSERT INTO wb_damage_log VALUES(10," + charId + ",'Player" + i + "',"
+                + i + ",1," + dmg + ",1," + (1000 + i) + ")");
+          }
+        }
+        Session actor = makeSession(1001, "Player1");
+        byte[] page99Body = new PacketWriter().u32(99).u32(10).toByteArray();
+
+        PacketReader indivReader = new PacketReader(dispatchRaw(
+            clampDb, actor, RankingPersistenceService.OP_WB_INDIV_RANK, page99Body));
+        check(indivReader.u32() == 0L, "0x0547 clamp Result=0");
+        check(indivReader.u32() == 3L && indivReader.u32() == 3L && indivReader.u32() == 25L,
+            "0x0547 page=99 clamped to PageIndex=3 PageCount=3 TotalCount=25");
+        List<DecodedWbIndiv> indivLast = readWbIndivArray(indivReader);
+        check(indivReader.remaining() == 0 && indivLast.size() == 5,
+            "0x0547 clamped last page has 5 entries");
+        for (int i = 0; i < 5; i++) {
+          check(indivLast.get(i).rank() == 21L + i && indivLast.get(i).charId() == 1021L + i,
+              "0x0547 clamped entry rank=" + (21 + i));
+        }
+
+        PacketReader guildReader = new PacketReader(dispatchRaw(
+            clampDb, actor, RankingPersistenceService.OP_WB_GUILD_RANK, page99Body));
+        check(guildReader.u32() == 0L, "0x0806 clamp Result=0");
+        check(guildReader.u32() == 3L && guildReader.u32() == 3L && guildReader.u32() == 25L,
+            "0x0806 page=99 clamped to PageIndex=3 PageCount=3 TotalCount=25");
+        List<DecodedWbGuild> guildLast = readWbGuildArray(guildReader);
+        check(guildReader.remaining() == 0 && guildLast.size() == 5,
+            "0x0806 clamped last page has 5 entries");
+        for (int i = 0; i < 5; i++) {
+          check(guildLast.get(i).rank() == 21L + i && guildLast.get(i).guildId() == 21L + i,
+              "0x0806 clamped entry rank=" + (21 + i));
+        }
+
+        // Guild tie-break consistency between 0x0806 and 0xB010:
+        // Guild 100 (lower level=3, earlier updated_at=1000) vs Guild 200 (higher level=12, later updated_at=2000)
+        try (Connection conn = clampDb.open(); Statement st = conn.createStatement()) {
+          st.execute("INSERT INTO wb_instances(instance_id,boss_index,boss_level,stage_id,npc_id,"
+              + "max_hp,current_hp,status,window_start,window_end,finish_character_id,"
+              + "finish_player_name,finish_guild_id,finish_class_type,killed_at) VALUES("
+              + "11,7,70,'WB_S1','NPC_1',100000,0,'KILLED'," + (now - 30) + "," + (now + 3600)
+              + ",2001,'EarlyHero',100,1," + now + ")");
+          st.execute("INSERT INTO game_guild VALUES(100,'EarlyLowLvl',3,'LeadE'),(200,'LateHighLvl',12,'LeadL')");
+          st.execute("INSERT INTO guild_member VALUES(2001,100),(2002,100),(2003,200)");
+          st.execute("INSERT INTO wb_damage_log VALUES"
+              + "(11,2001,'EarlyHero',100,1,30000,2,1000),"
+              + "(11,2002,'EarlyMate',100,2,20000,2,3000),"
+              + "(11,2003,'LateHero',200,3,50000,3,2000)");
+        }
+        Session earlyActor = makeSession(2001, "EarlyHero");
+        Session lateActor = makeSession(2003, "LateHero");
+
+        PacketReader tieGuildReader = new PacketReader(dispatchRaw(
+            clampDb, earlyActor, RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]));
+        check(tieGuildReader.u32() == 0L && tieGuildReader.u32() == 1L
+            && tieGuildReader.u32() == 1L && tieGuildReader.u32() == 2L,
+            "0x0806 tie-break pagination");
+        List<DecodedWbGuild> tieGuilds = readWbGuildArray(tieGuildReader);
+        check(tieGuildReader.remaining() == 0 && tieGuilds.size() == 2,
+            "0x0806 tie-break 2 guilds");
+        check(tieGuilds.get(0).rank() == 1L && tieGuilds.get(0).guildId() == 100L
+            && "EarlyLowLvl".equals(tieGuilds.get(0).name()) && tieGuilds.get(0).damage() == 50000L,
+            "0x0806 tie-break rank1=EarlyLowLvl (MIN(updated_at)=1000)");
+        check(tieGuilds.get(1).rank() == 2L && tieGuilds.get(1).guildId() == 200L
+            && "LateHighLvl".equals(tieGuilds.get(1).name()) && tieGuilds.get(1).damage() == 50000L,
+            "0x0806 tie-break rank2=LateHighLvl (MIN(updated_at)=2000)");
+
+        Map<String, Object> earlyResult = dispatchAndDecode(
+            clampDb, earlyActor, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
+        Map<String, Object> lateResult = dispatchAndDecode(
+            clampDb, lateActor, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
+        check(asLong(earlyResult, "Rank_14") == 1L && asLong(lateResult, "Rank_14") == 2L,
+            "0xB010 guild rank matches 0x0806 on tie (EarlyLowLvl=1, LateHighLvl=2)");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(clampDb);
+      }
+    } finally {
+      Files.deleteIfExists(clampDbPath);
+      Files.deleteIfExists(dir.resolve("wb-clamp-tiebreak.db-wal"));
+      Files.deleteIfExists(dir.resolve("wb-clamp-tiebreak.db-shm"));
+    }
   }
 
   private static List<DecodedWbIndiv> readWbIndivArray(PacketReader reader) {

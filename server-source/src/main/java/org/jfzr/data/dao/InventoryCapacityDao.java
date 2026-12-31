@@ -372,8 +372,8 @@ public final class InventoryCapacityDao {
     if (!policy.hasSoldCountColumn()) {
       return false;
     }
-    String sql = "UPDATE direct_purchase_product SET sold_count=sold_count+1"
-        + " WHERE oid_product=? AND sold_count<limit_product_count";
+    String sql = "UPDATE direct_purchase_product SET sold_count=COALESCE(sold_count,0)+1"
+        + " WHERE oid_product=? AND COALESCE(sold_count,0)<limit_product_count";
     try (var update = connection.prepareStatement(sql)) {
       update.setLong(1, oidProduct);
       return update.executeUpdate() == 1;

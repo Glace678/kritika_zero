@@ -59,53 +59,61 @@ public final class FrameCodec {
   }
 
   public static FrameCodec.Verdict validate(byte[] inputFrame, int offset, int available) {
-    if (available < 6) {
-      return FrameCodec.Verdict.needMore();
-    } else {
-      int totalLength = inputFrame[offset] & 0xFF | (inputFrame[offset + 1] & 0xFF) << 8;
-      int streamHash = inputFrame[offset + 2] & 0xFF | (inputFrame[offset + 3] & 0xFF) << 8;
-      FrameCodec.Header header =
-          new FrameCodec.Header(
-              totalLength,
-              streamHash,
-              inputFrame[offset + 4] & 0xFF | (inputFrame[offset + 5] & 0xFF) << 8);
-      if (totalLength < 6) {
-        return FrameCodec.Verdict.bad(FrameCodec.Reject.LEN_TOO_SMALL, header);
-      } else if (totalLength > 1048576) {
-        return FrameCodec.Verdict.bad(FrameCodec.Reject.LEN_TOO_LARGE, header);
-      } else if (!isKnownStreamHash(streamHash)) {
-        return FrameCodec.Verdict.bad(FrameCodec.Reject.UNKNOWN_STREAM, header);
-      } else {
-        return available < totalLength
-            ? FrameCodec.Verdict.incomplete(header)
-            : FrameCodec.Verdict.good(header);
-      }
+    if (inputFrame == null
+        || offset < 0
+        || available < 0
+        || offset > inputFrame.length
+        || available > inputFrame.length - offset) {
+      throw new IllegalArgumentException(
+          "非法帧边界: len="
+              + (inputFrame == null ? "null" : inputFrame.length)
+              + ", offset="
+              + offset
+              + ", available="
+              + available);
     }
+    if (available < HEADER_LEN) {
+      return FrameCodec.Verdict.needMore();
+    }
+    int totalLength = (inputFrame[offset] & 0xFF) | ((inputFrame[offset + 1] & 0xFF) << 8);
+    int streamHash = (inputFrame[offset + 2] & 0xFF) | ((inputFrame[offset + 3] & 0xFF) << 8);
+    int opcode = (inputFrame[offset + 4] & 0xFF) | ((inputFrame[offset + 5] & 0xFF) << 8);
+    FrameCodec.Header header = new FrameCodec.Header(totalLength, streamHash, opcode);
+    if (totalLength < HEADER_LEN) {
+      return FrameCodec.Verdict.bad(FrameCodec.Reject.LEN_TOO_SMALL, header);
+    }
+    if (totalLength > MAX_FRAME_U16) {
+      return FrameCodec.Verdict.bad(FrameCodec.Reject.LEN_TOO_LARGE, header);
+    }
+    if (!isKnownStreamHash(streamHash)) {
+      return FrameCodec.Verdict.bad(FrameCodec.Reject.UNKNOWN_STREAM, header);
+    }
+    if (available < totalLength) {
+      return FrameCodec.Verdict.incomplete(header);
+    }
+    return FrameCodec.Verdict.good(header);
   }
 
   public FrameCodec.Decoded tryDecode(byte[] inputFrame, int available) {
     if (this.mode == FrameCodec.Mode.DUMP) {
       return FrameCodec.Decoded.EMPTY;
-    } else {
-      FrameCodec.Verdict verdict = validate(inputFrame, available);
-      if (!verdict.ok()) {
-        if (verdict.fatal()) {
-          log.warn(
-              "帧头非法 [{}] 前6字节={} —— 拒绝该流（加密流不可重同步）",
-              verdict.reject(),
-              Hex.toHex(inputFrame, 0, Math.min(6, available)));
-        }
-
-        return FrameCodec.Decoded.EMPTY;
-      } else {
-        int frameLength = verdict.header().totalLength();
-        byte[] payload =
-            frameLength == 6
-                ? EMPTY_BODY
-                : java.util.Arrays.copyOfRange(inputFrame, 6, frameLength);
-        return new FrameCodec.Decoded(new Packet(verdict.header().opcode(), payload), frameLength);
-      }
     }
+    FrameCodec.Verdict verdict = validate(inputFrame, available);
+    if (!verdict.ok()) {
+      if (verdict.fatal()) {
+        log.warn(
+            "帧头非法 [{}] 前6字节={} —— 拒绝该流（加密流不可重同步）",
+            verdict.reject(),
+            Hex.toHex(inputFrame, 0, Math.min(HEADER_LEN, available)));
+      }
+      return FrameCodec.Decoded.EMPTY;
+    }
+    int frameLength = verdict.header().totalLength();
+    byte[] payload =
+        frameLength == HEADER_LEN
+            ? EMPTY_BODY
+            : java.util.Arrays.copyOfRange(inputFrame, HEADER_LEN, frameLength);
+    return new FrameCodec.Decoded(new Packet(verdict.header().opcode(), payload), frameLength);
   }
 
   public static byte[] assemble(int inputStreamHash, int unusedOpcode, byte[] packetTail) {
@@ -181,29 +189,30 @@ public final class FrameCodec {
 
   public static Packet unwrapContainer(byte[] inputFrame) {
     if (inputFrame == null
-        || inputFrame.length < 12
-        || peekStreamHash(inputFrame) != 29662
+        || inputFrame.length < HEADER_LEN * 2
+        || peekTotalLength(inputFrame) != inputFrame.length
+        || peekStreamHash(inputFrame) != HASH_COMPRESSED
         || isHeartbeat(inputFrame)) {
       return null;
     }
-    int bodyLength = inputFrame.length - 4;
-
-    for (int containerOffset = 6; containerOffset <= bodyLength; containerOffset++) {
-      if ((inputFrame[containerOffset] & 255) == 224
-          && (inputFrame[containerOffset + 1] & 255) == 85) {
-        if (containerOffset + 4 > inputFrame.length) {
-          return null;
-        }
-
-        int innerOpcode =
-            inputFrame[containerOffset + 2] & 255 | (inputFrame[containerOffset + 3] & 255) << 8;
-        byte[] innerBody = new byte[inputFrame.length - containerOffset - 4];
-        System.arraycopy(inputFrame, containerOffset + 4, innerBody, 0, innerBody.length);
-        return new Packet(innerOpcode, innerBody);
-      }
+    int innerStart = HEADER_LEN;
+    FrameCodec.Verdict innerVerdict =
+        validate(inputFrame, innerStart, inputFrame.length - innerStart);
+    if (!innerVerdict.ok()) {
+      return null;
     }
-
-    return null;
+    FrameCodec.Header innerHeader = innerVerdict.header();
+    if (innerHeader.streamHash() != HASH_NETSTREAM
+        || innerHeader.totalLength() < HEADER_LEN
+        || innerStart + innerHeader.totalLength() != inputFrame.length) {
+      return null;
+    }
+    int innerBodyStart = innerStart + HEADER_LEN;
+    byte[] innerBody =
+        innerBodyStart == inputFrame.length
+            ? EMPTY_BODY
+            : java.util.Arrays.copyOfRange(inputFrame, innerBodyStart, inputFrame.length);
+    return new Packet(innerHeader.opcode(), innerBody);
   }
 
   public static record Decoded(Packet frame, int consumed) {

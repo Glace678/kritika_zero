@@ -5,6 +5,7 @@
 
 package org.jfzr.balance;
 
+import java.util.Objects;
 import java.util.Properties;
 import java.util.Set;
 
@@ -26,6 +27,7 @@ public record SoloBalance(
   public static final SoloBalance VANILLA = new SoloBalance(false, 0, 0, 0, 1, 150, 0);
 
   public SoloBalance {
+    Objects.requireNonNull(world, "world");
     if (cashUnit < 0
         || cashUnit > 10000
         || boundUnit < 0
@@ -43,17 +45,20 @@ public record SoloBalance(
   }
 
   public static SoloBalance from(Properties props) {
+    Objects.requireNonNull(props, "props");
+    boolean enabled =
+        BalanceProfileFiles.parseStrictBoolean(
+            get(props, "enabled", "true"), "singleplayer.rebalance.enabled");
+    WorldTuning world = WorldTuning.from(props);
     return new SoloBalance(
-        Boolean.parseBoolean(get(props, "enabled", "true")),
+        enabled,
         val(props, "clear.cash", 12),
         val(props, "clear.bound", 8),
         val(props, "clear.gold", 12),
         val(props, "first-clear.multiplier", 2),
         val(props, "membership.level", 12),
         val(props, "enhance.basis-points", 300),
-        Boolean.parseBoolean(get(props, "enabled", "true"))
-            ? WorldTuning.from(props)
-            : WorldTuning.DEFAULT);
+        enabled ? world : WorldTuning.DEFAULT);
   }
 
   private static String get(Properties properties, String getKey, String inputGetKey) {
@@ -68,6 +73,9 @@ public record SoloBalance(
   public record Bonus(int gold, int cash, int bound) {}
 
   public Bonus bonus(String tier, int level, boolean first) {
+    if (tier == null) {
+      throw new IllegalArgumentException("tier must not be null");
+    }
     if (!enabled) {
       return new Bonus(0, 0, 0);
     }

@@ -7,12 +7,17 @@ package org.jfzr.economy;
 
 import static org.jfzr.economy.ChatAudience.*;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.EconomyAndProtocolValidator.Scene;
+import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -282,11 +287,16 @@ public final class ChatSync {
       if (expected == null) {
         return new Result(Status.INVALID_SENDER, 0, "", "");
       }
+      String rawText = req.rawText();
+      int rawLength = rawText == null ? 0 : rawText.length();
       String message;
       try {
-        message = plain(req.rawText());
+        message = plain(rawText);
         ChatMessagePolicy.plainDesignType(req.designType());
       } catch (IllegalArgumentException badText) {
+        if (rawLength > MAX_RAW_LENGTH) {
+          observeProtocolMessage(db, sender, rawLength);
+        }
         return new Result(Status.INVALID_TEXT, 0, "", "");
       }
       int owner = sender.characterId();
@@ -297,8 +307,10 @@ public final class ChatSync {
       if (isAccountSilenced(db, owner)) {
         return new Result(Status.MUTED, 0, senderName, "");
       }
+      observeProtocolMessage(db, sender, rawLength);
+      // Chat is allowed in all scenes (Scene.ANY checks length/rate only; scene-restricted routes check PHASE in GameHandler).
       org.jfzr.fairplay.EconomyAndProtocolValidator.Scene scene =
-          sender.stageRoom() != null
+          (!sender.villageEntry() && sender.stageRoom() != null)
               ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE
               : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
       org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
@@ -316,6 +328,12 @@ public final class ChatSync {
     } catch (RuntimeException ex) {
       return failUnexpected("route", req.channel(), sender, ex);
     }
+  }
+
+  private static void observeProtocolMessage(Database db, Session sender, int rawLength) {
+    Scene scene = sender.stageRoom() != null ? Scene.STAGE : Scene.TOWN;
+    FairPlayReportBridge.checkProtocolMessage(
+        db, sender, scene, Scene.ANY, rawLength, MAX_RAW_LENGTH);
   }
 
   public static MegaphoneRequest decodeUseMegaphone(byte[] body) {
@@ -457,14 +475,28 @@ public final class ChatSync {
 
   private static String readWString(PacketReader r) {
     int count = r.u16();
-    if (count == 0 || r.remaining() < count * 2) {
+    if (count == 0 || count > MAX_RAW_LENGTH + 1 || r.remaining() < count * 2) {
       throw new IllegalArgumentException("Invalid UTF-16LE wstring length");
     }
     byte[] raw = r.bytes(count * 2);
     if (raw[raw.length - 2] != 0 || raw[raw.length - 1] != 0) {
       throw new IllegalArgumentException("Unterminated UTF-16LE wstring");
     }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    try {
+      String decoded =
+          StandardCharsets.UTF_16LE
+              .newDecoder()
+              .onMalformedInput(CodingErrorAction.REPORT)
+              .onUnmappableCharacter(CodingErrorAction.REPORT)
+              .decode(ByteBuffer.wrap(raw, 0, raw.length - 2))
+              .toString();
+      if (decoded.indexOf('\0') >= 0) {
+        throw new IllegalArgumentException("Embedded NUL in UTF-16LE wstring");
+      }
+      return decoded;
+    } catch (CharacterCodingException ex) {
+      throw new IllegalArgumentException("Malformed UTF-16LE wstring", ex);
+    }
   }
 
   private static void writeWString(PacketWriter w, String text) {

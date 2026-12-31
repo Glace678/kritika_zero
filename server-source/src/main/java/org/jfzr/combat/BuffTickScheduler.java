@@ -6,9 +6,11 @@ package org.jfzr.combat;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -33,7 +35,7 @@ public final class BuffTickScheduler implements AutoCloseable {
   private static final long DEFAULT_TICK_MS = 200L;
   private static final int MAX_FLOORS = 4096;
   private static final int MAX_FLOORS_PER_OWNER = 64;
-  private static final long MAX_FLOOR_DURATION_MS = 600_000L;
+  public static final long MAX_FLOOR_DURATION_MS = 600_000L;
   private static final long WALL_CLOCK_THRESHOLD_MS = 1_000_000_000_000L;
 
   public record BuffSpec(
@@ -124,18 +126,27 @@ public final class BuffTickScheduler implements AutoCloseable {
 
   private record FloorKey(int ownerSerial, int floorSerial) {}
 
+  private record OwnerFloorActivity(long lastWriteMs, long lastWriteSeq) {}
+
+  private static final OwnerFloorActivity UNKNOWN_FLOOR_ACTIVITY =
+      new OwnerFloorActivity(Long.MIN_VALUE, Long.MIN_VALUE);
+
   private record PendingActorDispatch(
       int actorSerial,
       List<TickEffect> effects,
       List<P12ConditionalS2cCodec.BuffDurationEntry> wireUpdates) {}
 
   private final long tickIntervalMs;
+  private final long wallOriginMs = System.currentTimeMillis();
+  private final long nanoOrigin = System.nanoTime();
   private final Consumer<Packet> packetEmitter;
   private final Consumer<TickEffect> hpDeltaListener;
   private final ConcurrentHashMap<Integer, Map<Integer, ActiveBuff>> actorBuffs =
       new ConcurrentHashMap<>();
   private final ConcurrentHashMap<Integer, ActorHp> actorHps = new ConcurrentHashMap<>();
-  private final ConcurrentHashMap<FloorKey, FloorEffect> floors = new ConcurrentHashMap<>();
+  private final LinkedHashMap<FloorKey, FloorEffect> floors = new LinkedHashMap<>();
+  private final Map<Integer, OwnerFloorActivity> floorOwnerActivity = new HashMap<>();
+  private long floorWriteSeq = 0L;
   private final AtomicInteger nextBuffSerial = new AtomicInteger(1000);
   private final AtomicInteger threadSeq = new AtomicInteger(1);
   private final AtomicBoolean running = new AtomicBoolean(false);
@@ -344,42 +355,61 @@ public final class BuffTickScheduler implements AutoCloseable {
   public synchronized void removeActor(int actorSerial) {
     actorBuffs.remove(actorSerial);
     actorHps.remove(actorSerial);
-    floors.keySet().removeIf(key -> key.ownerSerial() == actorSerial);
+    removeFloorsByOwner(actorSerial);
   }
 
   public synchronized void addFloor(FloorEffect floor) {
-    if (floor == null || !hasFiniteCoords(floor)) {
-      return;
+    tryAddFloor(floor);
+  }
+
+  public synchronized boolean tryAddFloor(FloorEffect floor) {
+    if (floor == null || !hasFiniteCoords(floor) || floor.endTimeMs() <= 0L) {
+      return false;
     }
     FloorKey key = new FloorKey(floor.ownerSerial(), floor.floorSerial());
     if (floor.endTimeMs() <= 0L) {
-      floors.remove(key);
-      return;
+      removeFloorKey(key);
+      return false;
     }
     long nowMs = effectiveNowMs();
     if (floor.endTimeMs() == Long.MAX_VALUE
         || floor.endTimeMs() > saturatingAdd(nowMs, MAX_FLOOR_DURATION_MS)) {
       log.warn("[buff] Floor {} for owner {} rejected due to excessive endTimeMs {} (now={})",
           floor.floorId(), floor.ownerSerial(), floor.endTimeMs(), nowMs);
-      return;
+      return false;
     }
     if (!floors.containsKey(key)) {
       pruneExpiredFloors(nowMs);
       if (countOwnerFloors(floor.ownerSerial()) >= MAX_FLOORS_PER_OWNER) {
         log.warn("[buff] Owner {} floor quota {} reached; dropping floor {}",
             floor.ownerSerial(), MAX_FLOORS_PER_OWNER, floor.floorId());
-        return;
+        return false;
       }
-      if (floors.size() >= MAX_FLOORS) {
+      if (floors.size() >= MAX_FLOORS && !evictFloorForFairness(floor.ownerSerial())) {
         log.warn("[buff] Floor capacity {} reached; dropping floor {}", MAX_FLOORS, floor.floorId());
-        return;
+        return false;
       }
     }
     floors.put(key, floor);
+    recordFloorOwnerActivity(floor.ownerSerial(), nowMs);
+    return true;
   }
 
   public synchronized boolean removeFloor(int ownerSerial, int floorSerial) {
-    return floors.remove(new FloorKey(ownerSerial, floorSerial)) != null;
+    return removeFloorKey(new FloorKey(ownerSerial, floorSerial));
+  }
+
+  public synchronized int removeFloorsByOwner(int ownerSerial) {
+    int removed = 0;
+    var it = floors.keySet().iterator();
+    while (it.hasNext()) {
+      if (it.next().ownerSerial() == ownerSerial) {
+        it.remove();
+        removed++;
+      }
+    }
+    floorOwnerActivity.remove(ownerSerial);
+    return removed;
   }
 
   public synchronized boolean updateFloor(
@@ -390,13 +420,18 @@ public final class BuffTickScheduler implements AutoCloseable {
       return false;
     }
     FloorKey key = new FloorKey(ownerSerial, floorSerial);
-    return floors.computeIfPresent(
+    FloorEffect updated =
+        floors.computeIfPresent(
             key,
             (ignored, old) ->
                 new FloorEffect(
                     old.ownerSerial(), old.floorSerial(), old.floorId(),
-                    posX, posY, posZ, dirX, dirY, dirZ, old.endTimeMs(), old.enabled()))
-        != null;
+                    posX, posY, posZ, dirX, dirY, dirZ, old.endTimeMs(), old.enabled()));
+    if (updated == null) {
+      return false;
+    }
+    recordFloorOwnerActivity(ownerSerial, effectiveNowMs());
+    return true;
   }
 
   public synchronized List<FloorEffect> activeFloors(long nowMs) {
@@ -452,11 +487,11 @@ public final class BuffTickScheduler implements AutoCloseable {
     List<TickEffect> effects = new ArrayList<>();
     List<PendingActorDispatch> dispatches = new ArrayList<>();
     synchronized (this) {
-      observeNow(nowMs);
-      pruneExpiredFloors(nowMs);
+      long effectiveNow = observeAndClampNow(nowMs);
+      pruneExpiredFloors(effectiveNow);
       for (Map.Entry<Integer, Map<Integer, ActiveBuff>> entry : actorBuffs.entrySet()) {
         PendingActorDispatch dispatch =
-            tickActor(entry.getKey(), entry.getValue(), nowMs, effects);
+            tickActor(entry.getKey(), entry.getValue(), effectiveNow, effects);
         if (dispatch != null) {
           dispatches.add(dispatch);
         }
@@ -480,7 +515,8 @@ public final class BuffTickScheduler implements AutoCloseable {
     var it = map.values().iterator();
     while (it.hasNext()) {
       ActiveBuff buff = it.next();
-      double delta = effectivePeriodicDelta(actorSerial, buff, nowMs);
+      long periodicNowMs = Math.min(nowMs, buff.endTimeMs);
+      double delta = effectivePeriodicDelta(actorSerial, buff, periodicNowMs);
       boolean expired = nowMs >= buff.endTimeMs;
       double newHp = delta == 0.0 ? actorHp(actorSerial) : applyActorHpDelta(actorSerial, delta);
       if (expired) {
@@ -517,12 +553,28 @@ public final class BuffTickScheduler implements AutoCloseable {
     if (buff.spec.tickIntervalMs() <= 0L || nowMs < buff.nextTickMs) {
       return 0.0;
     }
-    buff.nextTickMs = saturatingAdd(nowMs, buff.spec.tickIntervalMs());
+    advanceNextTickMs(buff, nowMs);
     double raw = (buff.spec.hotPerStack() - buff.spec.dotPerStack()) * buff.stacks;
     if (Double.isNaN(raw)) {
       return 0.0;
     }
     return clampFinite(raw);
+  }
+
+  private void advanceNextTickMs(ActiveBuff buff, long nowMs) {
+    long interval = buff.spec.tickIntervalMs();
+    long candidate = saturatingAdd(buff.nextTickMs, interval);
+    if (candidate > nowMs) {
+      buff.nextTickMs = candidate;
+      return;
+    }
+    long elapsed = nowMs - buff.nextTickMs;
+    if (elapsed < 0L) {
+      buff.nextTickMs = Long.MAX_VALUE;
+      return;
+    }
+    long missedSteps = saturatingAdd(elapsed / interval, 1L);
+    buff.nextTickMs = saturatingAdd(buff.nextTickMs, saturatingMultiply(missedSteps, interval));
   }
 
   private double applyActorHpDelta(int actorSerial, double delta) {
@@ -537,7 +589,7 @@ public final class BuffTickScheduler implements AutoCloseable {
 
   private void safeScheduledTick() {
     try {
-      tickOnce(System.currentTimeMillis());
+      tickOnce(monotonicCurrentTimeMs());
     } catch (RuntimeException failure) {
       log.warn("[buff] Tick failed: {}", failure.getMessage());
     }
@@ -578,7 +630,81 @@ public final class BuffTickScheduler implements AutoCloseable {
 
   private void pruneExpiredFloors(long nowMs) {
     long pruneNowMs = sanitizeFloorPruneNowMs(nowMs);
-    floors.values().removeIf(floor -> floor.endTimeMs() <= 0L || pruneNowMs >= floor.endTimeMs());
+    boolean removed =
+        floors.values().removeIf(floor -> floor.endTimeMs() <= 0L || pruneNowMs >= floor.endTimeMs());
+    if (removed) {
+      pruneInactiveFloorOwners();
+    }
+  }
+
+  private void recordFloorOwnerActivity(int ownerSerial, long nowMs) {
+    floorOwnerActivity.put(ownerSerial, new OwnerFloorActivity(nowMs, ++floorWriteSeq));
+  }
+
+  private boolean removeFloorKey(FloorKey key) {
+    if (floors.remove(key) == null) {
+      return false;
+    }
+    if (countOwnerFloors(key.ownerSerial()) == 0) {
+      floorOwnerActivity.remove(key.ownerSerial());
+    }
+    return true;
+  }
+
+  private void pruneInactiveFloorOwners() {
+    if (floors.isEmpty()) {
+      floorOwnerActivity.clear();
+      return;
+    }
+    Set<Integer> activeOwners = new HashSet<>();
+    for (FloorKey key : floors.keySet()) {
+      activeOwners.add(key.ownerSerial());
+    }
+    floorOwnerActivity.keySet().retainAll(activeOwners);
+  }
+
+  private boolean evictFloorForFairness(int incomingOwnerSerial) {
+    FloorKey victimKey = null;
+    FloorEffect victimFloor = null;
+    OwnerFloorActivity victimActivity = null;
+    for (Map.Entry<FloorKey, FloorEffect> entry : floors.entrySet()) {
+      FloorKey candidateKey = entry.getKey();
+      if (candidateKey.ownerSerial() == incomingOwnerSerial) {
+        continue;
+      }
+      OwnerFloorActivity candidateActivity =
+          floorOwnerActivity.getOrDefault(candidateKey.ownerSerial(), UNKNOWN_FLOOR_ACTIVITY);
+      FloorEffect candidateFloor = entry.getValue();
+      if (victimKey == null
+          || isEarlierEvictionCandidate(
+              candidateActivity, candidateFloor.endTimeMs(), victimActivity, victimFloor.endTimeMs())) {
+        victimKey = candidateKey;
+        victimFloor = candidateFloor;
+        victimActivity = candidateActivity;
+      }
+    }
+    if (victimKey == null) {
+      return false;
+    }
+    removeFloorKey(victimKey);
+    log.warn(
+        "[buff] Floor capacity {} reached; evicted floor {} of owner {} for owner {}",
+        MAX_FLOORS, victimFloor.floorId(), victimKey.ownerSerial(), incomingOwnerSerial);
+    return true;
+  }
+
+  private static boolean isEarlierEvictionCandidate(
+      OwnerFloorActivity candidateActivity,
+      long candidateEndTimeMs,
+      OwnerFloorActivity victimActivity,
+      long victimEndTimeMs) {
+    if (candidateActivity.lastWriteMs() != victimActivity.lastWriteMs()) {
+      return candidateActivity.lastWriteMs() < victimActivity.lastWriteMs();
+    }
+    if (candidateActivity.lastWriteSeq() != victimActivity.lastWriteSeq()) {
+      return candidateActivity.lastWriteSeq() < victimActivity.lastWriteSeq();
+    }
+    return candidateEndTimeMs < victimEndTimeMs;
   }
 
   private long sanitizeFloorPruneNowMs(long nowMs) {
@@ -609,27 +735,27 @@ public final class BuffTickScheduler implements AutoCloseable {
     }
   }
 
-  private long effectiveNowMs() {
-    if (lastObservedNowMs == Long.MIN_VALUE) {
-      return System.currentTimeMillis();
+  private long observeAndClampNow(long nowMs) {
+    if (lastObservedNowMs != Long.MIN_VALUE && nowMs < lastObservedNowMs) {
+      return lastObservedNowMs;
     }
-    if (lastObservedNowMs >= WALL_CLOCK_THRESHOLD_MS) {
-      return Math.max(lastObservedNowMs, System.currentTimeMillis());
-    }
-    return lastObservedNowMs;
+    lastObservedNowMs = nowMs;
+    return nowMs;
   }
 
-  private long clampFloorEndTime(long endTimeMs) {
-    long baseMs;
-    if (endTimeMs >= WALL_CLOCK_THRESHOLD_MS) {
-      baseMs = System.currentTimeMillis();
-    } else if (lastObservedNowMs >= 0L && lastObservedNowMs < WALL_CLOCK_THRESHOLD_MS) {
-      baseMs = lastObservedNowMs;
-    } else {
-      baseMs = 0L;
+  private long monotonicCurrentTimeMs() {
+    long elapsedMs = Math.max(0L, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - nanoOrigin));
+    return saturatingAdd(wallOriginMs, elapsedMs);
+  }
+
+  private long effectiveNowMs() {
+    if (lastObservedNowMs == Long.MIN_VALUE) {
+      return monotonicCurrentTimeMs();
     }
-    long maxEndTimeMs = saturatingAdd(baseMs, MAX_FLOOR_DURATION_MS);
-    return Math.min(endTimeMs, maxEndTimeMs);
+    if (lastObservedNowMs >= WALL_CLOCK_THRESHOLD_MS) {
+      return Math.max(lastObservedNowMs, monotonicCurrentTimeMs());
+    }
+    return lastObservedNowMs;
   }
 
   private static double clampFinite(double value) {
@@ -656,6 +782,16 @@ public final class BuffTickScheduler implements AutoCloseable {
       return delta >= 0L ? Long.MAX_VALUE : Long.MIN_VALUE;
     }
     return sum;
+  }
+
+  private static long saturatingMultiply(long a, long b) {
+    if (a <= 0L || b <= 0L) {
+      return 0L;
+    }
+    if (a > Long.MAX_VALUE / b) {
+      return Long.MAX_VALUE;
+    }
+    return a * b;
   }
 
   private static boolean hasFiniteCoords(FloorEffect floor) {

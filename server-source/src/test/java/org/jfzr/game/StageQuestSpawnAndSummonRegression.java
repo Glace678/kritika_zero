@@ -173,6 +173,7 @@ public final class StageQuestSpawnAndSummonRegression {
     session.combatSector(SECTOR);
     session.villageEntry(false);
     session.dungeonDifficulty(1);
+    session.dungeonRunId("run-" + charId);
     return session;
   }
 

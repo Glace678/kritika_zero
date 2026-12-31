@@ -9,40 +9,43 @@ import java.util.*;
 import org.jfzr.combat.*;
 import org.jfzr.feature.zenith.BuildCoachService;
 
-final class GuideCoachConsole {
+public final class GuideCoachConsole {
   private final StockBuildCatalog stock;
   private final BuildCoachService coach;
 
-  GuideCoachConsole(StockBuildCatalog stock, BuildCoachService coach) {
+  public GuideCoachConsole(StockBuildCatalog stock, BuildCoachService coach) {
     this.stock = stock;
     this.coach = coach;
   }
 
-  Object evaluate(String role, String command) throws SQLException {
-    String[] v = command.strip().split(" +");
+  public Object evaluate(String role, String command) throws SQLException {
+    GuideDocument.require(role != null && !role.isBlank(), "role required");
+    GuideDocument.require(command != null && !command.isBlank(), "command required");
+    String[] v = command.strip().split("\\s+");
+    GuideDocument.require("/coach".equals(v[0]), "expected /coach command");
     if (v.length == 3 && v[1].equals("skills")) {
-      return stock.diagnosticSkills(role, Integer.parseInt(v[2]));
+      return stock.diagnosticSkills(role, parseInt(v[2], "character level"));
     }
     GuideDocument.require(
         v.length == 11,
         "/coach SKILL RANK LEVEL TARGET_LEVEL ATK CRIT_BONUS CRIT_MULT ELEM_LEVEL TARGET_ARMOR"
             + " TARGET_RESIST");
-    int rank = Integer.parseInt(v[2]),
-        level = Integer.parseInt(v[3]),
-        defender = Integer.parseInt(v[4]);
+    int rank = parseInt(v[2], "skill rank");
+    int level = parseInt(v[3], "character level");
+    int defender = parseInt(v[4], "target level");
     GuideDocument.require(defender >= 1 && defender <= 150, "invalid target level");
     var skill = stock.ability(role, v[1], rank, level);
-    String attr = skill.element().strip().split(" +")[0];
+    String attr = skill.element().strip().split("\\s+")[0];
     var stats =
         Map.of(
             "AttackPower",
-            number(v[5]),
+            bounded(v[5], 0.0, 1e9, true, "attack power"),
             "CriticalBonusRate",
-            number(v[6]),
+            bounded(v[6], 0.0, 10.0, false, "crit bonus rate"),
             "CriticalDamageRate",
-            number(v[7]),
+            bounded(v[7], 1.0, 100.0, false, "crit damage multiplier"),
             "ElementalEnchant" + attr + "Level",
-            number(v[8]));
+            bounded(v[8], 0.0, 1e6, false, "elemental enchant level"));
     var own = new DamageFormulaEngine.Actor(level, true, "PLAYER", stats);
     var foe =
         new DamageFormulaEngine.Actor(
@@ -53,10 +56,31 @@ final class GuideCoachConsole {
     return coach.scenario(own, foe, skill, rank);
   }
 
-  static double number(String text) {
-    double v = Double.parseDouble(text);
+  public static double number(String text) {
+    return bounded(text, 0.0, 1e9, false, "scenario number");
+  }
+
+  private static double bounded(
+      String text, double min, double max, boolean strictMin, String label) {
+    GuideDocument.require(text != null && !text.isBlank(), "invalid " + label);
+    double v;
+    try {
+      v = Double.parseDouble(text);
+    } catch (NumberFormatException error) {
+      throw new IllegalArgumentException("invalid " + label, error);
+    }
+    boolean aboveMin = strictMin ? v > min : v >= min;
     GuideDocument.require(
-        Double.isFinite(v) && Math.abs(v) <= 1e9, "finite scenario number required");
+        Double.isFinite(v) && aboveMin && v <= max, label + " out of range");
     return v;
+  }
+
+  private static int parseInt(String text, String label) {
+    GuideDocument.require(text != null && !text.isBlank(), "invalid " + label);
+    try {
+      return Integer.parseInt(text);
+    } catch (NumberFormatException error) {
+      throw new IllegalArgumentException("invalid " + label, error);
+    }
   }
 }

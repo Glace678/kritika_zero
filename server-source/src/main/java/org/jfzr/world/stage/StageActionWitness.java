@@ -28,8 +28,13 @@ final class StageActionWitness {
 
   static Results check(Connection registry, Path source, Map<?, StageActionCatalog.Program> programs)
       throws SQLException {
-    if (source == null || !Files.isRegularFile(source) || programs.isEmpty()) {
+    if (programs.isEmpty()) {
       return new Results(0, 0, 0);
+    }
+    if (source == null || !Files.isRegularFile(source)) {
+      int rejected = programs.size();
+      programs.clear();
+      return new Results(0, 0, rejected);
     }
     int rejected = 0;
     var seen = new HashSet<Long>();

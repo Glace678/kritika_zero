@@ -15,6 +15,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -23,6 +25,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.function.Function;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
@@ -48,20 +51,38 @@ final class P12TownParcelSupportService {
   private static final String SUB_PATH_PREFIX = "Common/Database";
   private static final WeakHashMap<Database, SchemaGuard> SCHEMA_GUARDS = new WeakHashMap<>();
 
+  private static final String EXP_SUPPORT_STATE_DDL =
+      "CREATE TABLE IF NOT EXISTS p12_exp_support_state ("
+          + "character_id INTEGER PRIMARY KEY, point INTEGER NOT NULL DEFAULT 0, "
+          + "received_count INTEGER NOT NULL DEFAULT 0, receivable_count INTEGER NOT NULL DEFAULT 0, "
+          + "updated_at INTEGER NOT NULL DEFAULT 0)";
+
   private static final String[] SCHEMA_DDLS = {
     "CREATE TABLE IF NOT EXISTS p12_parcel_box_log ("
         + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
         + "target_player TEXT NOT NULL, tab_index INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
         + "item_id TEXT NOT NULL, sent_at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS p12_exp_support_state ("
-        + "character_id INTEGER PRIMARY KEY, point INTEGER NOT NULL DEFAULT 0, "
-        + "received_count INTEGER NOT NULL DEFAULT 0, receivable_count INTEGER NOT NULL DEFAULT 0, "
-        + "updated_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS p12_parcel_box_delivery ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+        + "target_character_id INTEGER NOT NULL, target_player TEXT NOT NULL, "
+        + "item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0, "
+        + "stack_count INTEGER NOT NULL, granted_uid INTEGER NOT NULL, "
+        + "delivered_at INTEGER NOT NULL)",
+    EXP_SUPPORT_STATE_DDL,
     "CREATE TABLE IF NOT EXISTS p12_npc_summon_state ("
         + "character_id INTEGER PRIMARY KEY, prepared_tab INTEGER NOT NULL DEFAULT -1, "
         + "prepared_slot INTEGER NOT NULL DEFAULT -1, prepared_item_id TEXT NOT NULL DEFAULT '', "
         + "prepared_npc_id TEXT NOT NULL DEFAULT '', summon_count INTEGER NOT NULL DEFAULT 0, "
-        + "last_npc_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0)"
+        + "last_npc_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS p12_npc_summon_daily ("
+        + "character_id INTEGER NOT NULL, npc_id TEXT NOT NULL, day_key TEXT NOT NULL, "
+        + "summon_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (character_id, npc_id, day_key))",
+    "CREATE TABLE IF NOT EXISTS p12_npc_summon_instance ("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+        + "npc_id TEXT NOT NULL, item_id TEXT NOT NULL, day_key TEXT NOT NULL, "
+        + "daily_seq INTEGER NOT NULL, revive_limit INTEGER NOT NULL, "
+        + "summoned_at INTEGER NOT NULL)"
   };
 
   private static volatile CachedTable<String, ParcelBoxRule> parcelCache;
@@ -74,13 +95,20 @@ final class P12TownParcelSupportService {
 
   private record CachedTable<K, V>(Path path, long mtimeMillis, Map<K, V> entries) {}
   private record ParcelBoxRule(String itemId, int consumeCount) {}
-  private record ExpSupportRule(int stepIndex, String rewardItemId, int rewardCount, int targetTab) {}
+  private record ExpSupportRule(
+      int stepIndex, String rewardItemId, int rewardCount, int targetTab, long expAmount) {}
   private record SummonNpcRule(String itemId, String npcId, int maxChallengeCount, int reviveLimitCount) {}
+  private record ItemMeta(long rowId, String grade) {}
   private record SlotItem(long rowId, String itemId, int stackCount, int tab) {}
   private record ParcelRequest(String targetPlayer, int tabIndex, int slotIndex, boolean valid) {}
   private record SlotRequest(int tabIndex, int slotIndex, boolean present, boolean valid) {}
   private record SummonSnapshot(int prepTab, int prepSlot, String prepItemId, int summonCount) {}
-  private record ExpSupportCommit(long point, int received, int receivable, P12StockSaveBridge.InventorySlotSync sync) {}
+  private record ExpSupportCommit(
+      long point,
+      int received,
+      int receivable,
+      P12StockSaveBridge.InventorySlotSync sync,
+      CharacterProgressionDao.Change expChange) {}
   private record SummonCommit(int tab, int slot, int remainingChallenge, int reviveLimit, String npcId) {}
 
   private static final class SchemaGuard {
@@ -116,6 +144,36 @@ final class P12TownParcelSupportService {
       guard = SCHEMA_GUARDS.computeIfAbsent(stateDao.database(), ignored -> new SchemaGuard());
     }
     guard.ensure(stateDao);
+  }
+
+  static void recordExpSupportProgressInTx(
+      Connection conn, int characterId, long pointDelta, int receivableDelta, long nowMillis)
+      throws SQLException {
+    if (conn == null || characterId <= 0 || pointDelta < 0L || receivableDelta < 0) {
+      throw new BusinessRejectionException("Invalid exp support progress delta");
+    }
+    if (pointDelta == 0L && receivableDelta == 0) {
+      return;
+    }
+    if (!TradeModels.tableExists(conn, "p12_exp_support_state")) {
+      try (Statement stmt = conn.createStatement()) {
+        stmt.execute(EXP_SUPPORT_STATE_DDL);
+      }
+    }
+    String sql =
+        "INSERT INTO p12_exp_support_state "
+            + "(character_id, point, received_count, receivable_count, updated_at) "
+            + "VALUES (?, ?, 0, ?, ?) ON CONFLICT(character_id) DO UPDATE SET "
+            + "point = point + excluded.point, "
+            + "receivable_count = receivable_count + excluded.receivable_count, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setLong(2, pointDelta);
+      ps.setInt(3, receivableDelta);
+      ps.setLong(4, nowMillis);
+      ps.executeUpdate();
+    }
   }
 
   static void handleSendParcelBox(
@@ -163,6 +221,9 @@ final class P12TownParcelSupportService {
       overrides.put("RewardReceivedCount", (long) res.received());
       overrides.put("RewardReceivableCount", (long) res.receivable());
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, List.of(res.sync()));
+      if (res.expChange() != null && res.expChange().applied()) {
+        overrides.put(P12StockSaveBridge.PROGRESSION_SYNC_KEY, res.expChange());
+      }
       overrides.put(EXP_SUPPORT_COUNT_PUSH_KEY, buildExpSupportCountChangedPush(res.receivable()));
       overrides.put(EXP_SUPPORT_SYNC_PUSH_KEY, buildSyncExpSupportInfoPush(res.point(), res.received(), res.receivable()));
     } catch (BusinessRejectionException rejected) {
@@ -256,15 +317,77 @@ final class P12TownParcelSupportService {
   private static P12StockSaveBridge.InventorySlotSync sendParcelInTx(
       Connection conn, int characterId, ParcelRequest req, long nowMillis) throws SQLException {
     requireCharacterExists(conn, characterId);
+    int targetCharacterId = resolveTargetCharacterIdInTx(conn, characterId, req.targetPlayer());
     SlotItem slot = requireInventorySlot(conn, characterId, req.tabIndex(), req.slotIndex());
     ParcelBoxRule rule = loadParcelRules().get(slot.itemId());
     if (rule == null || slot.stackCount() < rule.consumeCount()) {
       throw new BusinessRejectionException("Parcel box rule missing or insufficient stack: " + slot.itemId());
     }
+    ItemMeta meta = resolveItemMetaInTx(conn, slot.itemId());
     deductSlotInTx(conn, characterId, slot, rule.consumeCount());
-    String sql = "INSERT INTO p12_parcel_box_log "
-        + "(character_id, target_player, tab_index, slot_index, item_id, sent_at) VALUES (?, ?, ?, ?, ?, ?)";
+    var granted = StockInventoryTransactions.grantInventoryItemWithSlotInTx(
+        conn, targetCharacterId, slot.itemId(), meta.rowId(), meta.grade(), rule.consumeCount(), slot.tab(), 0);
+    persistParcelDeliveryInTx(conn, characterId, targetCharacterId, req, slot, meta, rule, granted.uid(), nowMillis);
+    return new P12StockSaveBridge.InventorySlotSync(slot.tab(), req.slotIndex(), 0);
+  }
+
+  private static int resolveTargetCharacterIdInTx(
+      Connection conn, int senderId, String targetName) throws SQLException {
+    boolean hasDeleteAt = TradeModels.columnExists(conn, "game_character", "delete_at");
+    String sql = hasDeleteAt
+        ? "SELECT id FROM game_character WHERE name = ? AND delete_at IS NULL LIMIT 1"
+        : "SELECT id FROM game_character WHERE name = ? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, targetName);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("Target character not found: " + targetName);
+        }
+        int targetId = rs.getInt(1);
+        if (targetId <= 0 || targetId == senderId) {
+          throw new BusinessRejectionException("Invalid parcel target character: " + targetId);
+        }
+        return targetId;
+      }
+    }
+  }
+
+  private static ItemMeta resolveItemMetaInTx(Connection conn, String itemId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "ItemInfo")) {
+      return new ItemMeta(0L, "NORMAL");
+    }
+    boolean hasGrade = TradeModels.columnExists(conn, "ItemInfo", "Grade");
+    String sql = hasGrade
+        ? "SELECT row_id, Grade FROM ItemInfo WHERE Id = ? ORDER BY row_id LIMIT 1"
+        : "SELECT row_id, 'NORMAL' FROM ItemInfo WHERE Id = ? ORDER BY row_id LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new ItemMeta(0L, "NORMAL");
+        }
+        long rowId = Math.max(0L, rs.getLong(1));
+        String grade = rs.getString(2);
+        String resolvedGrade = (grade == null || grade.isBlank()) ? "NORMAL" : grade.trim();
+        return new ItemMeta(rowId, resolvedGrade);
+      }
+    }
+  }
+
+  private static void persistParcelDeliveryInTx(
+      Connection conn,
+      int characterId,
+      int targetCharacterId,
+      ParcelRequest req,
+      SlotItem slot,
+      ItemMeta meta,
+      ParcelBoxRule rule,
+      long grantedUid,
+      long nowMillis)
+      throws SQLException {
+    String logSql = "INSERT INTO p12_parcel_box_log "
+        + "(character_id, target_player, tab_index, slot_index, item_id, sent_at) VALUES (?, ?, ?, ?, ?, ?)";
+    try (PreparedStatement ps = conn.prepareStatement(logSql)) {
       ps.setInt(1, characterId);
       ps.setString(2, req.targetPlayer());
       ps.setInt(3, slot.tab());
@@ -275,7 +398,22 @@ final class P12TownParcelSupportService {
         throw new BusinessRejectionException("Failed to persist parcel box log");
       }
     }
-    return new P12StockSaveBridge.InventorySlotSync(slot.tab(), req.slotIndex(), 0);
+    String deliverySql = "INSERT INTO p12_parcel_box_delivery "
+        + "(character_id, target_character_id, target_player, item_id, item_row_id, "
+        + "stack_count, granted_uid, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+    try (PreparedStatement ps = conn.prepareStatement(deliverySql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, targetCharacterId);
+      ps.setString(3, req.targetPlayer());
+      ps.setString(4, slot.itemId());
+      ps.setLong(5, meta.rowId());
+      ps.setInt(6, rule.consumeCount());
+      ps.setLong(7, grantedUid);
+      ps.setLong(8, nowMillis);
+      if (ps.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Failed to persist parcel box delivery");
+      }
+    }
   }
 
   private static ExpSupportCommit claimExpSupportInTx(
@@ -292,8 +430,9 @@ final class P12TownParcelSupportService {
     if (rule == null) {
       throw new BusinessRejectionException("Missing exp support rule for step " + (received + 1));
     }
+    ItemMeta meta = resolveItemMetaInTx(conn, rule.rewardItemId());
     var granted = StockInventoryTransactions.grantInventoryItemWithSlotInTx(
-        conn, characterId, rule.rewardItemId(), rule.stepIndex(), "NORMAL", rule.rewardCount(), rule.targetTab(), 0);
+        conn, characterId, rule.rewardItemId(), meta.rowId(), meta.grade(), rule.rewardCount(), rule.targetTab(), 0);
     String sql = "UPDATE p12_exp_support_state SET received_count = ?, receivable_count = ?, updated_at = ? "
         + "WHERE character_id = ? AND receivable_count >= 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -305,8 +444,13 @@ final class P12TownParcelSupportService {
         throw new BusinessRejectionException("Concurrent exp support update");
       }
     }
+    CharacterProgressionDao.Change expChange = null;
+    if (rule.expAmount() > 0L) {
+      expChange = StageGradedRewardExp.applyInTx(
+          conn, characterId, "exp_support", rule.stepIndex(), rule.expAmount());
+    }
     var sync = new P12StockSaveBridge.InventorySlotSync(granted.tab(), granted.slot(), rule.rewardCount());
-    return new ExpSupportCommit(state[0], received + 1, receivable - 1, sync);
+    return new ExpSupportCommit(state[0], received + 1, receivable - 1, sync, expChange);
   }
 
   private static Void prepareSummonInTx(
@@ -349,14 +493,81 @@ final class P12TownParcelSupportService {
       throw new BusinessRejectionException("Prepared summon item changed in slot");
     }
     SummonNpcRule rule = loadSummonNpcRules().get(slot.itemId());
-    if (rule == null || snap.summonCount() >= rule.maxChallengeCount()) {
-      throw new BusinessRejectionException("Missing summon NPC rule or challenge limit reached");
+    if (rule == null) {
+      throw new BusinessRejectionException("Missing summon NPC rule for item: " + slot.itemId());
+    }
+    String dayKey = dayKeyFor(nowMillis);
+    int dailyCount = loadDailySummonCountInTx(conn, characterId, rule.npcId(), dayKey);
+    if (dailyCount >= rule.maxChallengeCount()) {
+      throw new BusinessRejectionException("Daily summon challenge limit reached for npc: " + rule.npcId());
     }
     deductSlotInTx(conn, characterId, slot, 1);
-    int nextCount = snap.summonCount() + 1;
-    persistSummonCommitInTx(conn, characterId, nextCount, rule.npcId(), nowMillis);
+    int nextDailyCount = dailyCount + 1;
+    int nextTotalCount = snap.summonCount() + 1;
+    persistDailySummonCountInTx(conn, characterId, rule.npcId(), dayKey, nextDailyCount, nowMillis);
+    persistSummonInstanceInTx(conn, characterId, rule, slot.itemId(), dayKey, nextDailyCount, nowMillis);
+    persistSummonCommitInTx(conn, characterId, nextTotalCount, rule.npcId(), nowMillis);
     return new SummonCommit(
-        slot.tab(), slotIndex, Math.max(0, rule.maxChallengeCount() - nextCount), rule.reviveLimitCount(), rule.npcId());
+        slot.tab(), slotIndex, Math.max(0, rule.maxChallengeCount() - nextDailyCount), rule.reviveLimitCount(), rule.npcId());
+  }
+
+  private static String dayKeyFor(long nowMillis) {
+    return Instant.ofEpochMilli(nowMillis).atZone(ZoneId.systemDefault()).toLocalDate().toString();
+  }
+
+  private static int loadDailySummonCountInTx(
+      Connection conn, int characterId, String npcId, String dayKey) throws SQLException {
+    String sql = "SELECT summon_count FROM p12_npc_summon_daily "
+        + "WHERE character_id = ? AND npc_id = ? AND day_key = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, npcId);
+      ps.setString(3, dayKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
+      }
+    }
+  }
+
+  private static void persistDailySummonCountInTx(
+      Connection conn, int characterId, String npcId, String dayKey, int nextCount, long nowMillis)
+      throws SQLException {
+    String sql = "INSERT INTO p12_npc_summon_daily "
+        + "(character_id, npc_id, day_key, summon_count, updated_at) VALUES (?, ?, ?, ?, ?) "
+        + "ON CONFLICT(character_id, npc_id, day_key) DO UPDATE SET "
+        + "summon_count = excluded.summon_count, updated_at = excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, npcId);
+      ps.setString(3, dayKey);
+      ps.setInt(4, nextCount);
+      ps.setLong(5, nowMillis);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void persistSummonInstanceInTx(
+      Connection conn,
+      int characterId,
+      SummonNpcRule rule,
+      String itemId,
+      String dayKey,
+      int dailySeq,
+      long nowMillis)
+      throws SQLException {
+    String sql = "INSERT INTO p12_npc_summon_instance "
+        + "(character_id, npc_id, item_id, day_key, daily_seq, revive_limit, summoned_at) "
+        + "VALUES (?, ?, ?, ?, ?, ?, ?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, rule.npcId());
+      ps.setString(3, itemId);
+      ps.setString(4, dayKey);
+      ps.setInt(5, dailySeq);
+      ps.setInt(6, rule.reviveLimitCount());
+      ps.setLong(7, nowMillis);
+      ps.executeUpdate();
+    }
   }
 
   private static SummonSnapshot loadSummonSnapshotInTx(Connection conn, int characterId) throws SQLException {
@@ -521,8 +732,9 @@ final class P12TownParcelSupportService {
       return new SlotRequest(0, 0, true, false);
     }
     int tab = P12WireDecoders.readIntAt(body, 0);
-    int slot = readI16(body, 4);
-    return new SlotRequest(tab, slot, true, tab >= 0 && slot >= 0);
+    int slot = body.length == 8 ? P12WireDecoders.readIntAt(body, 4) : readI16(body, 4);
+    boolean valid = tab >= 0 && slot >= 0 && slot <= Short.MAX_VALUE;
+    return new SlotRequest(tab, slot, true, valid);
   }
 
   private static int readI16(byte[] body, int offset) {
@@ -570,6 +782,11 @@ final class P12TownParcelSupportService {
   }
 
   private static List<String[]> splitTsvRows(List<String> lines, int cols, String headerKey) {
+    return splitTsvRows(lines, cols, cols, headerKey);
+  }
+
+  private static List<String[]> splitTsvRows(
+      List<String> lines, int minCols, int maxCols, String headerKey) {
     List<String[]> rows = new ArrayList<>();
     for (String line : lines) {
       String raw = line.trim();
@@ -577,7 +794,7 @@ final class P12TownParcelSupportService {
         continue;
       }
       String[] parts = raw.split("\t", -1);
-      if (parts.length != cols) {
+      if (parts.length < minCols || parts.length > maxCols) {
         return null;
       }
       if (headerKey.equalsIgnoreCase(parts[0].trim())) {
@@ -605,7 +822,7 @@ final class P12TownParcelSupportService {
   }
 
   private static Map<Integer, ExpSupportRule> parseExpLines(List<String> lines) {
-    List<String[]> rows = splitTsvRows(lines, 4, "step_index");
+    List<String[]> rows = splitTsvRows(lines, 4, 5, "step_index");
     if (rows == null) {
       return null;
     }
@@ -615,10 +832,11 @@ final class P12TownParcelSupportService {
       String rewardItem = c[1].trim();
       int count = parseInt(c[2].trim(), 1);
       int tab = parseInt(c[3].trim(), 0);
-      if (step < 1 || rewardItem.isEmpty() || count < 1 || tab < 0) {
+      long expAmount = c.length >= 5 ? parseLong(c[4].trim(), 0L) : 0L;
+      if (step < 1 || rewardItem.isEmpty() || count < 1 || tab < 0 || expAmount < 0L) {
         return null;
       }
-      if (out.putIfAbsent(step, new ExpSupportRule(step, rewardItem, count, tab)) != null) {
+      if (out.putIfAbsent(step, new ExpSupportRule(step, rewardItem, count, tab, expAmount)) != null) {
         return null;
       }
     }
@@ -652,6 +870,15 @@ final class P12TownParcelSupportService {
       return value >= minAllowed ? value : -1;
     } catch (NumberFormatException invalid) {
       return -1;
+    }
+  }
+
+  private static long parseLong(String text, long minAllowed) {
+    try {
+      long value = Long.parseLong(text);
+      return value >= minAllowed ? value : -1L;
+    } catch (NumberFormatException invalid) {
+      return -1L;
     }
   }
 }

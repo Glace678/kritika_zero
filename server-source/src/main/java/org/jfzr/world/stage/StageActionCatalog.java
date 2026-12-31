@@ -196,10 +196,14 @@ public final class StageActionCatalog {
   private static void collectDestroyedObjects(
       StageGraph.Sector sector, Set<String> defended, Set<String> out) {
     for (var trigger : sector.triggers().values()) {
-      String name = trigger.condition().destroyed();
-      if (name != null && !name.isBlank() && !defended.contains(name)) {
-        out.add(name);
-      }
+      addTargetObject(trigger.condition().destroyed(), defended, out);
+      addTargetObject(trigger.condition().endDestroyed(), defended, out);
+    }
+  }
+
+  private static void addTargetObject(String name, Set<String> defended, Set<String> out) {
+    if (name != null && !name.isBlank() && !defended.contains(name)) {
+      out.add(name);
     }
   }
 
@@ -209,6 +213,9 @@ public final class StageActionCatalog {
     var actors = new ArrayList<>(area.initial());
     for (var trigger : area.triggers().values()) {
       trigger.pools().forEach(pool -> actors.addAll(pool.population()));
+    }
+    for (var location : area.locations()) {
+      actors.addAll(location.actors());
     }
     for (var actor : actors) {
       if (!targets.contains(actor.npc()) || actor.action().isBlank()) {

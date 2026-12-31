@@ -90,6 +90,13 @@ public final class SkillBlessingBook {
 
   public static SkillBlessingBook load(Database db, Path resources) {
     Path root = resources.toAbsolutePath().normalize();
+    try {
+      root = resolveRoot(resources);
+    } catch (Exception unavailable) {
+      LOG.warn("[blessings] unavailable resource root: {} ({})",
+          unavailable.getClass().getSimpleName(), unavailable.getMessage());
+      return new SkillBlessingBook(db, root, Map.of());
+    }
     if (db.solo().enabled()) {
       try {
         Path xml = root.resolve("Common/Database");
@@ -98,13 +105,20 @@ public final class SkillBlessingBook {
           binary = root.resolveSibling("kritika_test/resource/Common/Database/Sdb");
         }
         if (Files.isDirectory(binary)) {
-          return new SkillBlessingBook(db, root, compile(db, xml, binary));
+          return new SkillBlessingBook(db, root, compile(db, xml, binary.toRealPath()));
         }
+        LOG.warn("[blessings] SDB directory not found under Common/Database/Sdb or sibling "
+            + "kritika_test/resource/Common/Database/Sdb; solo skill blessings running with empty table");
       } catch (Exception unavailable) {
-        LOG.warn("[blessings] unavailable projection: {}", unavailable.getClass().getSimpleName());
+        LOG.warn("[blessings] unavailable projection: {} ({})",
+            unavailable.getClass().getSimpleName(), unavailable.getMessage());
       }
     }
     return new SkillBlessingBook(db, root, Map.of());
+  }
+
+  private static Path resolveRoot(Path path) throws java.io.IOException {
+    return Files.exists(path) ? path.toRealPath() : path.toAbsolutePath().normalize();
   }
 
   private static Map<String, Entry> compile(Database db, Path xml, Path binary) throws Exception {
@@ -141,12 +155,24 @@ public final class SkillBlessingBook {
       BlessingSdb.verify(binary, row, proof);
       entries.put(key, new Entry(row, proof.changes()));
     } catch (Exception mismatch) {
-      LOG.warn("[blessings] discarded inconsistent row: {}", mismatch.getClass().getSimpleName());
+      LOG.warn("[blessings] discarded inconsistent row for skill {}: {} ({})",
+          key, mismatch.getClass().getSimpleName(), mismatch.getMessage());
     }
   }
 
   Entry find(Database db, Path root, String skill) {
-    if (db != source || bySkill.isEmpty() || !resources.equals(root.toAbsolutePath().normalize())) {
+    if (db != source || bySkill.isEmpty() || root == null) {
+      return null;
+    }
+    Path resolved;
+    try {
+      resolved = resolveRoot(root);
+    } catch (java.io.IOException unavailable) {
+      LOG.warn("[blessings] failed to resolve resource root for skill {}: {} ({})",
+          skill, unavailable.getClass().getSimpleName(), unavailable.getMessage());
+      return null;
+    }
+    if (!resources.equals(resolved)) {
       return null;
     }
     return bySkill.get(skill);

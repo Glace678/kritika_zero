@@ -16,35 +16,93 @@ import jdk.jfr.consumer.RecordingStream;
 public final class RuntimeTelemetry {
   private RuntimeTelemetry() {}
 
+  private static final long ALREADY_STARTED = -1L;
+  private static final long NOT_REQUESTED = -2L;
   private static final long[] nanos = new long[256];
   private static final AtomicBoolean hookRegistered = new AtomicBoolean();
   private static long samples;
+  private static long generation;
+  private static boolean starting;
   private static RecordingStream stream;
 
-  public static synchronized boolean startIfRequested() {
+  public static boolean startIfRequested() {
     return startIfRequested(RecordingStream::startAsync);
   }
 
-  static synchronized boolean startIfRequested(Consumer<RecordingStream> starter) {
-    if (stream != null) {
-      return true;
+  static boolean startIfRequested(Consumer<RecordingStream> starter) {
+    long startGen = claimStartSlot();
+    if (startGen < 0) {
+      return startGen == ALREADY_STARTED;
     }
-    if (!Boolean.getBoolean("p18.telemetry.gcPhases")) {
-      return false;
-    }
-    var r = new RecordingStream();
+    RecordingStream r = null;
+    boolean slotHeld = true;
     try {
-      r.enable("jdk.GCPhasePause").withThreshold(Duration.ZERO);
-      r.onEvent("jdk.GCPhasePause", e -> record(e.getDuration().toNanos()));
-      r.setMaxAge(Duration.ofSeconds(70));
-      r.setMaxSize(8L * 1024 * 1024);
-      starter.accept(r);
       registerShutdownHookOnce();
+      r = new RecordingStream();
+      configureStream(r);
+      starter.accept(r);
+      boolean published = finishStart(r, startGen);
+      slotHeld = false;
+      if (!published) {
+        r.close();
+      }
+      return published;
+    } catch (RuntimeException | Error t) {
+      if (r != null && slotHeld) {
+        closeQuietly(r, t);
+      }
+      throw t;
+    } finally {
+      if (slotHeld) {
+        clearStarting();
+      }
+    }
+  }
+
+  private static long claimStartSlot() {
+    synchronized (RuntimeTelemetry.class) {
+      while (starting) {
+        try {
+          RuntimeTelemetry.class.wait();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          return stream != null ? ALREADY_STARTED : NOT_REQUESTED;
+        }
+      }
+      if (stream != null) {
+        return ALREADY_STARTED;
+      }
+      if (!Boolean.getBoolean("p18.telemetry.gcPhases")) {
+        return NOT_REQUESTED;
+      }
+      starting = true;
+      return generation;
+    }
+  }
+
+  private static void configureStream(RecordingStream r) {
+    r.enable("jdk.GCPhasePause").withThreshold(Duration.ZERO);
+    r.onEvent("jdk.GCPhasePause", e -> record(e.getDuration().toNanos()));
+    r.setMaxAge(Duration.ofSeconds(70));
+    r.setMaxSize(8L * 1024 * 1024);
+  }
+
+  private static boolean finishStart(RecordingStream r, long startGen) {
+    synchronized (RuntimeTelemetry.class) {
+      starting = false;
+      RuntimeTelemetry.class.notifyAll();
+      if (generation != startGen) {
+        return false;
+      }
       stream = r;
       return true;
-    } catch (RuntimeException | Error t) {
-      closeQuietly(r, t);
-      throw t;
+    }
+  }
+
+  private static void clearStarting() {
+    synchronized (RuntimeTelemetry.class) {
+      starting = false;
+      RuntimeTelemetry.class.notifyAll();
     }
   }
 
@@ -83,6 +141,7 @@ public final class RuntimeTelemetry {
   public static void stop() {
     RecordingStream old;
     synchronized (RuntimeTelemetry.class) {
+      ++generation;
       old = stream;
       stream = null;
     }
@@ -110,6 +169,9 @@ public final class RuntimeTelemetry {
     }
     d.put("anonymous_pool_borrows", ArenaPacketPool.borrows());
     d.put("anonymous_pool_misses", ArenaPacketPool.misses());
+    d.put("pool_active_borrowed", ArenaPacketPool.activeBorrowed());
+    d.put("pool_double_release_rejected", ArenaPacketPool.doubleReleaseRejected());
+    d.put("pool_lease_timeouts", ArenaPacketPool.leaseTimeouts());
     d.put("client_largest_virtual_gap", "unavailable: separate client address space");
     return d;
   }

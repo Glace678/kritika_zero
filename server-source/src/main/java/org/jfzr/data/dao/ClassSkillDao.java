@@ -37,7 +37,7 @@ public final class ClassSkillDao {
         PreparedStatement findCharacterSkill =
             connection.prepareStatement(
                 "SELECT cs.skill_id,cs.level FROM character_skill cs WHERE cs.character_id=? AND"
-                    + " cs.level>0 AND cs.skill_id NOT LIKE 'RoleSkill_%' ORDER BY"
+                    + " cs.level>0 AND cs.skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\' ORDER BY"
                     + " cs.skill_id"); ) {
       findCharacterSkill.setLong(1, stateOfId);
 

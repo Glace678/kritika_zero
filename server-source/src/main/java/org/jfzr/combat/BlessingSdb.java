@@ -36,8 +36,10 @@ final class BlessingSdb {
     require(java.util.Set.of("SkillList", "ActionList", "BuffList", "StatusDeltaInfo",
         "ProjectileList", "BuffFloorInfo").contains(table));
     require(owner == null || table.equals("ActionList"));
-    Path file = folder.resolve(table + ".db");
-    require(Files.isRegularFile(file) && file.equals(file.toRealPath()));
+    Path file = folder.resolve(table + ".db").normalize();
+    require(file.startsWith(folder)
+        && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
+        && file.equals(file.toRealPath()));
     for (String extra : java.util.List.of("-journal", "-wal", "-shm")) {
       require(!Files.exists(Path.of(file + extra), LinkOption.NOFOLLOW_LINKS));
     }

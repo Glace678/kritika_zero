@@ -5,6 +5,10 @@
 
 package org.jfzr.economy;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.List;
 import org.jfzr.game.GameContext;
 import org.jfzr.feature.*;
@@ -40,11 +44,28 @@ final class EconomySession {
         selected == null
             ? null
             : ctx.characters().findByLoginAndName(session.account(), selected.name());
-    if (owner == null || owner.id() != session.characterId()) {
+    if (owner == null || owner.id() != session.characterId()
+        || !isActiveCharacter(ctx, session.characterId())) {
       throw new IllegalArgumentException("No selected character");
     }
 
     return session.characterId();
+  }
+
+  private static boolean isActiveCharacter(GameContext ctx, int characterId) {
+    try (Connection conn = ctx.database().open()) {
+      String sql =
+          "SELECT 1 FROM game_character WHERE id=?"
+              + EconomyTransaction.activeCharacterClause(conn, "");
+      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+        stmt.setLong(1, characterId);
+        try (ResultSet rows = stmt.executeQuery()) {
+          return rows.next();
+        }
+      }
+    } catch (SQLException ex) {
+      throw new IllegalStateException("Failed to verify active character: " + characterId, ex);
+    }
   }
 
   static boolean same(Session session, int owner) {

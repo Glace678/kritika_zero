@@ -202,15 +202,11 @@ public final class ToughnessEngine {
     }
 
     String rank = stats.actor().rank();
-    double share;
+    double share = policy.namedHpShare();
     if ("BOSS".equals(rank)) {
       share = policy.bossHpShare();
-    } else {
-      if ("NORMAL".equals(rank)) {
-        share = policy.normalHpShare();
-      } else {
-        share = policy.namedHpShare();
-      }
+    } else if ("NORMAL".equals(rank)) {
+      share = policy.normalHpShare();
     }
 
     if (!nativeGauge || maximum <= 0) {
@@ -223,16 +219,31 @@ public final class ToughnessEngine {
 
     double factor =
         ToughnessCatalog.number(values, "Difficult_" + difficulty + "_Tg_MaxGaugeRate", 1);
-    if (factor <= 0) {
+    double scaledMaximum = maximum * factor;
+    if (factor <= 0 || !Double.isFinite(scaledMaximum) || scaledMaximum <= 0) {
       return;
     }
 
+    add(serial, scaledMaximum, nativeGauge, sanitizeDurations(values), System.nanoTime());
+  }
+
+  private Map<String, String> sanitizeDurations(Map<String, String> values) {
     var adjusted = new HashMap<>(values);
-    double reset =
-        ToughnessCatalog.number(values, "TG_Off_ResetTime", policy.fallbackBreakNanos() / 1e9);
+    double fallbackReset = policy.fallbackBreakNanos() / 1e9;
+    double reset = ToughnessCatalog.number(values, "TG_Off_ResetTime", fallbackReset);
     reset *= ToughnessCatalog.number(values, "Difficult_" + difficulty + "_TgOff_ResetTimeRate", 1);
+    if (!Double.isFinite(reset) || reset <= 0 || reset > 120 || (long) (reset * 1e9) < 1L) {
+      reset = fallbackReset;
+    }
     adjusted.put("TG_Off_ResetTime", Double.toString(reset));
-    add(serial, maximum * factor, nativeGauge, Map.copyOf(adjusted), System.nanoTime());
+
+    double fallbackImmunity = policy.immunityNanos() / 1e9;
+    double immunity = ToughnessCatalog.number(values, "TG_UnhitableTime", fallbackImmunity);
+    if (!Double.isFinite(immunity) || immunity < 0 || immunity > 120) {
+      immunity = fallbackImmunity;
+    }
+    adjusted.put("TG_UnhitableTime", Double.toString(immunity));
+    return Map.copyOf(adjusted);
   }
 
   void add(int serial, double maximum, boolean nativeGauge, Map<String, String> values, long now) {
@@ -250,17 +261,21 @@ public final class ToughnessEngine {
         ToughnessCatalog.number(values, "TG_Off_ResetTime", policy.fallbackBreakNanos() / 1e9);
     double immunity =
         ToughnessCatalog.number(values, "TG_UnhitableTime", policy.immunityNanos() / 1e9);
+    long resetNanos = (long) (seconds * 1e9);
+    long immunityNanos = (long) (immunity * 1e9);
     if (!Double.isFinite(seconds)
         || seconds <= 0
         || seconds > 120
+        || resetNanos < 1L
         || !Double.isFinite(immunity)
         || immunity < 0
-        || immunity > 120) {
+        || immunity > 120
+        || immunityNanos < 0L) {
       throw new IllegalArgumentException("Invalid native TG duration");
     }
 
-    currentTarget.resetNanos = (long) (seconds * 1e9);
-    currentTarget.immunity = (long) (immunity * 1e9);
+    currentTarget.resetNanos = resetNanos;
+    currentTarget.immunity = immunityNanos;
     targets.put(serial, currentTarget);
     mark(currentTarget);
   }

@@ -7,7 +7,9 @@
 package org.jfzr.economy.zenith;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.StageSettlementCodec;
 
 public final class StageGoldJournal {
@@ -27,6 +29,50 @@ public final class StageGoldJournal {
     post(connection, CLEAR_OPCODE, "stage:clear-gold:", owner, run, before, after, expected);
   }
 
+  public static void recordSoloCash(
+      Connection connection,
+      long accountId,
+      long owner,
+      String run,
+      long before,
+      long after,
+      long expected)
+      throws SQLException {
+    postAccount(
+        connection,
+        StageSettlementCodec.REQUEST,
+        "stage:solo-cash:",
+        accountId,
+        owner,
+        run,
+        "CASH_POINT",
+        before,
+        after,
+        expected);
+  }
+
+  public static void recordSoloBoundCash(
+      Connection connection,
+      long accountId,
+      long owner,
+      String run,
+      long before,
+      long after,
+      long expected)
+      throws SQLException {
+    postAccount(
+        connection,
+        StageSettlementCodec.REQUEST,
+        "stage:solo-bound:",
+        accountId,
+        owner,
+        run,
+        "BOUND_CASH",
+        before,
+        after,
+        expected);
+  }
+
   private static void post(
       Connection connection,
       int opcode,
@@ -37,11 +83,72 @@ public final class StageGoldJournal {
       long after,
       long expected)
       throws SQLException {
-    long actual = Math.subtractExact(after, before);
-    if (actual != expected || actual <= 0) {
+    if (owner <= 0L || run == null || run.isBlank() || before < 0L || after < 0L) {
+      throw new SQLException("Invalid unified stage gold parameters");
+    }
+    long actual;
+    try {
+      actual = Math.subtractExact(after, before);
+    } catch (ArithmeticException overflow) {
+      throw new SQLException("Stage gold delta overflow", overflow);
+    }
+    if (actual != expected || actual <= 0L) {
       throw new SQLException("Unbalanced unified stage gold");
     }
-    var ledger = new UnifiedGameLedgerRepository(connection, opcode, keyPrefix + owner + ":" + run);
+    String requestKey = keyPrefix + owner + ":" + run;
+    if (StockIdentity.table(connection, "economy_ledger_tx")
+        && UnifiedGameLedgerRepository.scalar(
+            connection, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?", requestKey)
+            != 0L) {
+      throw new BusinessRejectionException("Duplicate settlement");
+    }
+    assertCharacterGold(connection, owner, after);
+    var ledger = new UnifiedGameLedgerRepository(connection, opcode, requestKey);
     ledger.grant(owner, "stage_clear", "GOLD", 0, actual, after);
+  }
+
+  private static void postAccount(
+      Connection connection,
+      int opcode,
+      String keyPrefix,
+      long accountId,
+      long owner,
+      String run,
+      String asset,
+      long before,
+      long after,
+      long expected)
+      throws SQLException {
+    long actual = Math.subtractExact(after, before);
+    if (actual != expected || actual <= 0) {
+      throw new SQLException("Unbalanced unified stage " + asset);
+    }
+    var ledger = new UnifiedGameLedgerRepository(connection, opcode, keyPrefix + owner + ":" + run);
+    ledger.grantAccount(accountId, "stage_clear", asset, actual, after);
+  }
+
+  private static void assertCharacterGold(Connection connection, long owner, long expectedGold)
+      throws SQLException {
+    long realGold;
+    try (var statement = connection.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      statement.setLong(1, owner);
+      realGold = readRequiredGold(statement);
+    }
+    if (realGold != expectedGold) {
+      throw new SQLException("Stage gold wallet postcondition mismatch");
+    }
+  }
+
+  private static long readRequiredGold(PreparedStatement statement) throws SQLException {
+    try (var rows = statement.executeQuery()) {
+      if (!rows.next()) {
+        throw new SQLException("Stage gold character missing");
+      }
+      long realGold = rows.getLong(1);
+      if (rows.wasNull()) {
+        throw new SQLException("Stage gold wallet value is null");
+      }
+      return realGold;
+    }
   }
 }

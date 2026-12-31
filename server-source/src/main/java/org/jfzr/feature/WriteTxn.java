@@ -8,16 +8,33 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Acquires SQLite's writer reservation before reading mutable state; early exits roll back. */
 public final class WriteTxn implements AutoCloseable {
+  private static final Logger LOG = LoggerFactory.getLogger(WriteTxn.class);
+  private static final ThreadLocal<WriteTxn> CURRENT = new ThreadLocal<>();
+
+  /** Callback invoked on the open auto-commit connection immediately after ROLLBACK succeeds. */
+  @FunctionalInterface
+  public interface SqlConnectionConsumer {
+    void accept(Connection connection) throws SQLException;
+  }
+
   private final Connection connection;
+  private final WriteTxn previous;
   private boolean active;
+  private List<SqlConnectionConsumer> rollbackCallbacks;
 
   public WriteTxn(Connection connection) throws SQLException {
     this.connection = connection;
     execute("BEGIN IMMEDIATE");
-    active = true;
+    this.active = true;
+    this.previous = CURRENT.get();
+    CURRENT.set(this);
   }
 
   /** Ordinary game writes wait up to five seconds for SQLite's writer before starting. */
@@ -28,9 +45,51 @@ public final class WriteTxn implements AutoCloseable {
     return new WriteTxn(connection);
   }
 
+  /** Registers a post-rollback callback on the current thread's active WriteTxn. */
+  public static boolean onRollback(SqlConnectionConsumer callback) {
+    if (callback == null) {
+      return false;
+    }
+    WriteTxn current = CURRENT.get();
+    if (current == null || !current.active) {
+      return false;
+    }
+    if (current.rollbackCallbacks == null) {
+      current.rollbackCallbacks = new ArrayList<>(2);
+    }
+    current.rollbackCallbacks.add(callback);
+    return true;
+  }
+
   private void execute(String sql) throws SQLException {
     try (Statement statement = connection.createStatement()) {
       statement.execute(sql);
+    }
+  }
+
+  private void restoreCurrent() {
+    if (CURRENT.get() == this) {
+      if (previous == null) {
+        CURRENT.remove();
+      } else {
+        CURRENT.set(previous);
+      }
+    }
+  }
+
+  private List<SqlConnectionConsumer> detachCallbacks() {
+    List<SqlConnectionConsumer> callbacks = rollbackCallbacks;
+    rollbackCallbacks = null;
+    return callbacks;
+  }
+
+  private void runRollbackCallbacks(List<SqlConnectionConsumer> callbacks) {
+    for (SqlConnectionConsumer callback : callbacks) {
+      try {
+        callback.accept(connection);
+      } catch (Throwable failure) {
+        LOG.warn("WriteTxn post-rollback callback failed", failure);
+      }
     }
   }
 
@@ -41,15 +100,25 @@ public final class WriteTxn implements AutoCloseable {
 
     execute("COMMIT");
     active = false;
+    rollbackCallbacks = null;
+    restoreCurrent();
   }
 
   public void rollback() throws SQLException {
-    if (active) {
-      try {
-        execute("ROLLBACK");
-      } finally {
-        active = false;
-      }
+    if (!active) {
+      return;
+    }
+    List<SqlConnectionConsumer> callbacks = detachCallbacks();
+    boolean rolledBack = false;
+    try {
+      execute("ROLLBACK");
+      rolledBack = true;
+    } finally {
+      active = false;
+      restoreCurrent();
+    }
+    if (rolledBack && callbacks != null) {
+      runRollbackCallbacks(callbacks);
     }
   }
 

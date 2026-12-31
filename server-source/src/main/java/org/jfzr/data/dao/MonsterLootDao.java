@@ -158,10 +158,33 @@ public final class MonsterLootDao {
   }
 
   public static record Item(
-      String id, int count, long gold, String grade, Map<String, Double> status, int enhanceLevel) {
+      String id,
+      int count,
+      long gold,
+      String grade,
+      Map<String, Double> status,
+      int enhanceLevel,
+      Map<String, String> statusSources) {
+    public static final String DEFAULT_STATUS_SOURCE = "monster-loot";
+
+    public Item {
+      status = status == null ? Map.of() : Map.copyOf(status);
+      statusSources = statusSources == null ? Map.of() : Map.copyOf(statusSources);
+    }
+
     public Item(
         String text, int inputNumber, long identifier, String inputText, Map<String, Double> lookup) {
-      this(text, inputNumber, identifier, inputText, lookup, 0);
+      this(text, inputNumber, identifier, inputText, lookup, 0, Map.of());
+    }
+
+    public Item(
+        String id, int count, long gold, String grade, Map<String, Double> status, int enhanceLevel) {
+      this(id, count, gold, grade, status, enhanceLevel, Map.of());
+    }
+
+    public String statusSource(String statusKey) {
+      String source = statusSources.get(statusKey);
+      return source == null || source.isBlank() ? DEFAULT_STATUS_SOURCE : source;
     }
   }
 

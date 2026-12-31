@@ -452,6 +452,7 @@ public final class Phase9StatusSyncAndForceKeyRegression {
     session.playerSerial(1001);
     session.equipmentSnapshot(new EquipmentSnapshot(1L, List.of(), "equip-0", Map.of()));
     ctx.sessions().add(session);
+    ctx.sessions().claimAccountOwnership(session);
     return session;
   }
 

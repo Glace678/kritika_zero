@@ -8,32 +8,50 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.*;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
 import org.jfzr.runtime.p18.ArenaPacketPool;
 
 final class DojoReplayCapture {
+  static final int MAX_DOJO_FRAMES = 72_000;
+  private static final double MAX_ABS_COORD = 1000.0;
   private static final int[][] END = new int[0][];
   private final ArrayBlockingQueue<int[][]> queue = new ArrayBlockingQueue<>(512);
   private final ArenaPacketPool framesPool;
+  private final SparringRoom sourceRoom;
   private final List<TieredMonsterBrain> tracks;
   private final int[] priorHp;
   final Thread worker;
   private volatile Exception failed;
   private volatile boolean cancel;
+  private long lastObservedTick;
   private int frames;
 
   DojoReplayCapture(SparringRoom room, Path target, Path zstd) throws IOException {
+    sourceRoom = Objects.requireNonNull(room, "sparring room required");
+    if (room.tick < 0) {
+      throw new IllegalArgumentException("non-negative starting tick required");
+    }
+    Objects.requireNonNull(room.player, "sparring room player required");
+    if (room.player.hp < 0) {
+      throw new IllegalArgumentException("non-negative initial player HP required");
+    }
     tracks = List.copyOf(room.mobs);
     if (tracks.size() > 15) {
       throw new IOException("at most fifteen observed dojo NPCs");
     }
     priorHp = new int[tracks.size() + 1];
-    framesPool = new ArenaPacketPool(512, priorHp.length, 11);
     priorHp[0] = room.player.hp;
     for (int i = 0; i < tracks.size(); i++) {
-      priorHp[i + 1] = tracks.get(i).health;
+      int hp = tracks.get(i).health;
+      if (hp < 0) {
+        throw new IllegalArgumentException("non-negative initial NPC HP required");
+      }
+      priorHp[i + 1] = hp;
     }
+    lastObservedTick = room.tick;
+    framesPool = new ArenaPacketPool(512, priorHp.length, 11);
     var sink =
         new MatchReplayArchiveService(
             target, zstd, MatchReplayArchiveService.Source.OBSERVED_DOJO, 20, priorHp.length);
@@ -42,14 +60,14 @@ final class DojoReplayCapture {
 
   private void drain(MatchReplayArchiveService sink) {
     try (sink) {
-      while (true) {
+      while (!cancel) {
         int[][] q = queue.take();
         if (q == END) {
           break;
         }
         try {
           if (cancel) {
-            return;
+            break;
           }
           sink.append(q);
         } finally {
@@ -60,55 +78,118 @@ final class DojoReplayCapture {
         sink.seal();
       }
     } catch (IOException | InterruptedException | RuntimeException e) {
-      failed = e;
+      if (failed == null) {
+        failed = e;
+      }
+      cancel = true;
+    } finally {
+      releaseQueuedFrames();
     }
   }
 
-  void observe(SparringRoom room) {
-    if (failed != null || cancel) {
-      return;
+  private void fail(String message) {
+    if (failed == null) {
+      failed = new IOException(message);
     }
-    int[][] a = framesPool.tryBorrow();
-    if (a == null) {
-      failed = new IOException("recording pool exhausted; match unaffected");
-      cancel = true;
-      return;
+    cancel = true;
+  }
+
+  private void releaseQueuedFrames() {
+    int[][] q;
+    while ((q = queue.poll()) != null) {
+      if (q != END) {
+        framesPool.release(q);
+      }
     }
+  }
+
+  private boolean validateObservation(SparringRoom room) {
+    if (room != sourceRoom) {
+      fail("observed room does not match bound sparring room");
+      return false;
+    }
+    if (room.tick <= 0 || room.tick <= lastObservedTick) {
+      fail("non-monotonic dojo replay tick: " + room.tick + " <= " + lastObservedTick);
+      return false;
+    }
+    if (frames >= MAX_DOJO_FRAMES) {
+      fail("dojo replay frame limit reached");
+      return false;
+    }
+    if (room.player == null) {
+      fail("missing sparring room player");
+      return false;
+    }
+    return true;
+  }
+
+  private boolean sampleRoom(SparringRoom room, int[][] a) {
     int flags = room.player.guard ? 1 : 0;
     if (room.player.side != 0) {
       flags |= 2;
     }
-    sample(a[0], 0, room.player.at, room.player.hp, flags);
+    if (!sample(a[0], 0, room.player.at, room.player.hp, flags)) {
+      return false;
+    }
     for (int i = 0; i < tracks.size(); i++) {
       var mob = tracks.get(i);
-      sample(a[i + 1], i + 1, mob.at, mob.health, mob.plan == null ? 0 : 4);
+      if (!sample(a[i + 1], i + 1, mob.at, mob.health, mob.plan == null ? 0 : 4)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void observe(SparringRoom room) {
+    if (failed != null || cancel || !validateObservation(room)) {
+      return;
+    }
+    int[][] a = framesPool.tryBorrow();
+    if (a == null) {
+      fail("recording pool exhausted; match unaffected");
+      return;
+    }
+    if (!sampleRoom(room, a)) {
+      framesPool.release(a);
+      fail("invalid dojo replay sample; match unaffected");
+      return;
     }
     if (!queue.offer(a)) {
       framesPool.release(a);
-      failed = new IOException("recording queue full; match unaffected");
-      cancel = true;
+      fail("recording queue full; match unaffected");
       return;
     }
+    lastObservedTick = room.tick;
     frames++;
   }
 
-  private void sample(int[] a, int track, DojoSpace.Point p, int hp, int flags) {
+  private static boolean validCoord(double value) {
+    return Double.isFinite(value) && Math.abs(value) <= MAX_ABS_COORD;
+  }
+
+  private boolean sample(int[] a, int track, DojoSpace.Point p, int hp, int flags) {
+    if (p == null || hp < 0 || !validCoord(p.x()) || !validCoord(p.y()) || !validCoord(p.z())) {
+      return false;
+    }
     Arrays.fill(a, MatchReplayArchiveService.UNKNOWN);
-    a[0] = (int) Math.round(p.x() * 1000);
-    a[1] = (int) Math.round(p.y() * 1000);
-    a[2] = (int) Math.round(p.z() * 1000);
+    a[0] = (int) Math.round(p.x() * 1000.0);
+    a[1] = (int) Math.round(p.y() * 1000.0);
+    a[2] = (int) Math.round(p.z() * 1000.0);
     a[5] = hp;
     a[8] = Math.max(0, priorHp[track] - hp);
     a[9] = flags;
     priorHp[track] = hp;
+    return true;
   }
 
   int finish() throws IOException {
+    if (failed != null || cancel) {
+      abort();
+      throw new IOException("recording failed", failed);
+    }
     try {
-      if (!worker.isAlive() && failed != null) {
-        throw new IOException("recording failed", failed);
-      }
       if (!queue.offer(END, 2, TimeUnit.SECONDS)) {
+        abort();
         throw new IOException("could not finish replay");
       }
       worker.join(8500);
@@ -116,7 +197,8 @@ final class DojoReplayCapture {
         abort();
         throw new IOException("recorder did not finish");
       }
-      if (failed != null) {
+      if (failed != null || cancel) {
+        abort();
         throw new IOException("recording failed", failed);
       }
       return frames;
@@ -129,7 +211,7 @@ final class DojoReplayCapture {
 
   void abort() {
     cancel = true;
-    queue.clear();
+    releaseQueuedFrames();
     queue.offer(END);
     if (worker.isAlive()) {
       worker.interrupt();
@@ -139,5 +221,6 @@ final class DojoReplayCapture {
         Thread.currentThread().interrupt();
       }
     }
+    releaseQueuedFrames();
   }
 }

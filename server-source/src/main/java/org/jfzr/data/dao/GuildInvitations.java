@@ -42,7 +42,7 @@ final class GuildInvitations {
               connection.prepareStatement(
                   "SELECT id FROM game_character WHERE name=? AND "
                       + GuildDao.alivePredicate(connection, "")
-                      + " ORDER BY id ASC LIMIT 1")) {
+                      + " ORDER BY id DESC LIMIT 1")) {
             findGameCharacter.setString(1, localInviteKey);
 
             try (ResultSet rows = findGameCharacter.executeQuery()) {
@@ -131,7 +131,7 @@ final class GuildInvitations {
             deleteInvitation(connection, currentGuild.oid(), acceptInviteId);
           }
 
-          return new GuildDao.Change(enabled ? 0 : 8, currentGuild, acceptInviteId, true);
+          return new GuildDao.Change(enabled ? 0 : 8, currentGuild, inviterId, true);
         });
   }
 

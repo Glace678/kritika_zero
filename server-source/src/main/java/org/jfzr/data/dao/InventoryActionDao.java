@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -149,6 +150,9 @@ public final class InventoryActionDao {
         return new Removal("INVALID_QUANTITY", row, row.count());
       }
       int remaining = row.count() - quantity;
+      if (remaining == 0) {
+        deleteItemAuxRowsInTx(connection, characterId, row.id());
+      }
       updateDiscardedStack(connection, remaining, row.id(), characterId, tab.number());
       tx.commit();
       return new Removal("SUCCESS", row, remaining);
@@ -171,6 +175,9 @@ public final class InventoryActionDao {
 
   private static void updateDiscardedStack(Connection connection, int remaining, long rowId,
       long characterId, int tab) throws SQLException {
+    if (remaining == 0) {
+      cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
+    }
     String sql = remaining == 0
         ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=? AND equipped=0"
         : "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=? AND tab=? AND equipped=0";
@@ -217,19 +224,41 @@ public final class InventoryActionDao {
    */
   public static void deleteItemAuxRowsInTx(Connection connection, long characterId, long rowId)
       throws SQLException {
-    deleteAuxRowByKey(
-        connection,
-        "equipment_instance_status",
-        "DELETE FROM equipment_instance_status WHERE instance_id = ?",
-        rowId);
-    deleteBlessingRow(connection, characterId, rowId);
-    deleteAuxRowByKey(
-        connection,
-        "economy_enhance_pity",
-        "DELETE FROM economy_enhance_pity WHERE instance_id = ?",
-        rowId);
-    deleteAuxRowByKey(
-        connection, "p3_dye", "DELETE FROM p3_dye WHERE instance = ?", rowId);
+    cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
+    deleteEquipGivenNameRow(connection, characterId, rowId);
+  }
+
+  private static void deleteEquipGivenNameRow(
+      Connection connection, long characterId, long rowId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_equipment_given_name")
+        || !TradeModels.tableExists(connection, "character_inventory")
+        || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
+      return;
+    }
+    boolean hasSerialHi =
+        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
+    String selectSql =
+        "SELECT item_serial, "
+            + (hasSerialHi ? "COALESCE(item_serial_hi, 0)" : "0")
+            + " FROM character_inventory WHERE id = ? AND character_id = ? LIMIT 1";
+    long fullSerial;
+    try (PreparedStatement query = connection.prepareStatement(selectSql)) {
+      query.setLong(1, rowId);
+      query.setLong(2, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return;
+        }
+        fullSerial = (rows.getLong(1) & 0xFFFFFFFFL) | (rows.getLong(2) << 32);
+      }
+    }
+    String deleteSql =
+        "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND item_serial = ?";
+    try (PreparedStatement clean = connection.prepareStatement(deleteSql)) {
+      clean.setLong(1, characterId);
+      clean.setLong(2, fullSerial);
+      clean.executeUpdate();
+    }
   }
 
   private static void deleteAuxRowByKey(
@@ -284,6 +313,12 @@ public final class InventoryActionDao {
   public record CashOptionTarget(
       long instanceId, String itemId, int tab, int slot, boolean equipped) {}
 
+  public record BankItemLock(long bankItemId, int page, int slot, long unlockAtMs) {
+    public int linearSlot() {
+      return page * 48 + slot;
+    }
+  }
+
   public static void ensureBankItemLockSchema(Connection connection) throws SQLException {
     try (var st = connection.createStatement()) {
       st.execute(
@@ -291,6 +326,63 @@ public final class InventoryActionDao {
               + "bank_item_id INTEGER PRIMARY KEY, owner_id INTEGER NOT NULL, "
               + "category INTEGER NOT NULL, unlock_at_ms INTEGER NOT NULL)");
     }
+  }
+
+  public static List<BankItemLock> loadActiveBankLocks(
+      Connection connection, long ownerId, int category, long nowMillis) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_bank_item_lock")
+        || !TradeModels.tableExists(connection, "p8_bank_item")) {
+      return List.of();
+    }
+    String sql =
+        "SELECT b.id, b.page, b.slot, l.unlock_at_ms FROM p12_bank_item_lock l "
+            + "JOIN p8_bank_item b ON b.id = l.bank_item_id "
+            + "AND b.owner_id = l.owner_id AND b.category = l.category "
+            + "WHERE l.owner_id = ? AND l.category = ? AND l.unlock_at_ms > ? "
+            + "ORDER BY b.page, b.slot";
+    List<BankItemLock> locks = new ArrayList<>();
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, ownerId);
+      query.setInt(2, category);
+      query.setLong(3, nowMillis);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          locks.add(
+              new BankItemLock(
+                  rows.getLong(1), rows.getInt(2), rows.getInt(3), rows.getLong(4)));
+        }
+      }
+    }
+    return List.copyOf(locks);
+  }
+
+  public static void requireBankItemUnlockedInTx(
+      Connection connection, long ownerId, int category, long bankItemId, long nowMillis)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_bank_item_lock")) {
+      return;
+    }
+    String sql =
+        "SELECT unlock_at_ms FROM p12_bank_item_lock "
+            + "WHERE bank_item_id = ? AND owner_id = ? AND category = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, bankItemId);
+      query.setLong(2, ownerId);
+      query.setInt(3, category);
+      try (ResultSet rows = query.executeQuery()) {
+        if (rows.next() && rows.getLong(1) > nowMillis) {
+          throw new IllegalArgumentException("Bank item is locked until " + rows.getLong(1));
+        }
+      }
+    }
+  }
+
+  public static void deleteBankItemLockInTx(Connection connection, long bankItemId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_bank_item_lock")) {
+      return;
+    }
+    execUpdate(connection, "DELETE FROM p12_bank_item_lock WHERE bank_item_id = ?", bankItemId);
   }
 
   public static long unlockExpiredBankItemInTx(
@@ -406,7 +498,7 @@ public final class InventoryActionDao {
   }
 
   private static void cleanupInventoryAuxTablesInTx(
-      Connection connection, int characterId, long rowId) throws SQLException {
+      Connection connection, long characterId, long rowId) throws SQLException {
     for (String[] spec : AUX_BY_ID) {
       if (TradeModels.tableExists(connection, spec[0])) {
         execUpdate(connection, spec[1], rowId);
@@ -417,6 +509,31 @@ public final class InventoryActionDao {
         execUpdate(connection, spec[1], characterId, rowId);
       }
     }
+    deleteEquipGivenNameRow(connection, characterId, rowId);
+    cleanupOrphanEquipGivenNamesInTx(connection, characterId);
+  }
+
+  private static void cleanupOrphanEquipGivenNamesInTx(Connection connection, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_equipment_given_name")
+        || !TradeModels.tableExists(connection, "character_inventory")
+        || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
+      return;
+    }
+    boolean hasSerialHi =
+        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
+    String serialExpr =
+        hasSerialHi
+            ? "((v.item_serial & 4294967295) | (COALESCE(v.item_serial_hi, 0) << 32))"
+            : "(v.item_serial & 4294967295)";
+    String sql =
+        "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND NOT EXISTS ("
+            + "SELECT 1 FROM character_inventory v "
+            + "WHERE v.character_id = p12_equipment_given_name.character_id "
+            + "AND "
+            + serialExpr
+            + " = p12_equipment_given_name.item_serial)";
+    execUpdate(connection, sql, characterId);
   }
 
   public static CashOptionTarget applyCashOptionStatusInTx(
@@ -443,6 +560,7 @@ public final class InventoryActionDao {
         connection,
         "DELETE FROM equipment_instance_status WHERE instance_id = ? AND kind = 'STATUS' AND source = ?",
         targetInstanceId, CASH_OPTION_STATUS_SOURCE);
+    ensureCashOptionStatusKeyUnoccupied(connection, targetInstanceId, statusKey);
     execSingleUpdate(
         connection,
         "INSERT INTO equipment_instance_status(instance_id, kind, status_key, value, source) "
@@ -450,6 +568,23 @@ public final class InventoryActionDao {
         "Cash option status failed to persist",
         targetInstanceId, statusKey, statusValue, CASH_OPTION_STATUS_SOURCE);
     return target;
+  }
+
+  private static void ensureCashOptionStatusKeyUnoccupied(
+      Connection connection, long instanceId, String statusKey) throws SQLException {
+    String sql =
+        "SELECT source FROM equipment_instance_status "
+            + "WHERE instance_id = ? AND kind = 'STATUS' AND status_key = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, instanceId);
+      query.setString(2, statusKey);
+      try (ResultSet rows = query.executeQuery()) {
+        if (rows.next()) {
+          throw new BusinessRejectionException(
+              "Cash option status key occupied by another subsystem: " + rows.getString(1));
+        }
+      }
+    }
   }
 
   private static CashOptionTarget loadOwnedInventoryTarget(

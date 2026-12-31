@@ -104,7 +104,9 @@ final class GroundLootCatalog {
   private static MonsterLootDao.Ground readGroundRow(Connection connection, ResultSet rows)
       throws Exception {
     long loadId = rows.getLong("id");
-    TreeMap sortedLookup = readGroundLootStatus(connection, loadId);
+    var sortedLookup = new TreeMap<String, Double>();
+    var statusSources = new TreeMap<String, String>();
+    readGroundLootStatusWithSources(connection, loadId, sortedLookup, statusSources);
     int runSerial = readRunSerial(rows, loadId);
     return new MonsterLootDao.Ground(
         loadId,
@@ -118,7 +120,8 @@ final class GroundLootCatalog {
             rows.getLong("gold"),
             rows.getString("grade"),
             Map.copyOf(sortedLookup),
-            rows.getInt("enhance_level")),
+            rows.getInt("enhance_level"),
+            Map.copyOf(statusSources)),
         rows.getFloat("x"),
         rows.getFloat("y"),
         rows.getFloat("z"),
@@ -144,19 +147,35 @@ final class GroundLootCatalog {
 
   static TreeMap readGroundLootStatus(Connection connection, long loadId) throws Exception {
     TreeMap sortedLookup = new TreeMap();
+    readGroundLootStatusWithSources(connection, loadId, sortedLookup, new TreeMap<>());
+    return sortedLookup;
+  }
 
-    try (PreparedStatement findMonsterGroundStatus =
-        connection.prepareStatement(
-            "SELECT status_key,value FROM monster_ground_status WHERE loot_id=?")) {
+  static void readGroundLootStatusWithSources(
+      Connection connection,
+      long loadId,
+      Map<String, Double> valuesOut,
+      Map<String, String> sourcesOut)
+      throws Exception {
+    boolean withSource = GroundLootPersistence.hasStatusSourceColumn(connection);
+    String sql = withSource
+        ? "SELECT status_key,value,source FROM monster_ground_status WHERE loot_id=?"
+        : "SELECT status_key,value FROM monster_ground_status WHERE loot_id=?";
+    try (PreparedStatement findMonsterGroundStatus = connection.prepareStatement(sql)) {
       findMonsterGroundStatus.setLong(1, loadId);
 
       try (ResultSet currentRows = findMonsterGroundStatus.executeQuery()) {
         while (currentRows.next()) {
-          sortedLookup.put(currentRows.getString(1), currentRows.getDouble(2));
+          String key = currentRows.getString(1);
+          valuesOut.put(key, currentRows.getDouble(2));
+          String rawSource = withSource ? currentRows.getString(3) : null;
+          String source = rawSource == null || rawSource.isBlank()
+              ? MonsterLootDao.Item.DEFAULT_STATUS_SOURCE
+              : rawSource;
+          sourcesOut.put(key, source);
         }
       }
     }
-    return sortedLookup;
   }
 
   static void identity(PreparedStatement row, long character, String run, String sector, int serial)

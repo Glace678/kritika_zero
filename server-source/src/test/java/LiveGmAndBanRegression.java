@@ -11,12 +11,14 @@ import org.jfzr.admin.*;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.fairplay.*;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.handler.GatewayHandler;
+import org.jfzr.launcher.LauncherApi;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -138,9 +140,11 @@ public final class LiveGmAndBanRegression {
         verifyCrossRoomRiskRegistryAndEpoch(db, sessions, dir);
         verifyInGameGmAuthBoundaryAndAuditFlood(db, sessions, adminClient, base, aCookie, csrf);
         verifySaveBackup(adminClient, base, aCookie, csrf);
+        verifyManualBackupIsolationAndConcurrency(db, adminClient, base, aCookie, csrf);
         verifyKickMuteAndRollbackGuards(db, adminClient, base, aCookie, csrf);
         verifyRoleHierarchyReservedIpAndUnbanGuards(db, sessions, adminClient, base, aCookie, csrf);
         verifyGmRoleGrantAuditActive(db);
+        verifyGmRoleCaseNormalizationAndMigration(db, sessions, dir);
         verifyGmRoleCaseNormalizationAndRevocation(db, sessions, base);
         verifyHealthAndAudit(db, adminClient, base, aCookie);
         verifyConsoleSessionAudit(db, adminClient, base, aCookie, csrf);
@@ -157,6 +161,21 @@ public final class LiveGmAndBanRegression {
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
       verifyInventoryAuditAttributionAndDirtyRowIsolation(dir);
+      verifyNativeIpv6Rfc5952AndLegacyExpanded(dir);
+      verifyConcurrentSameTargetBanDedupAndUpgrade(dir);
+      verifyUnbanResetsRiskRegistryIsolated(dir);
+      verifyAtomicPolicySnapshotConcurrency(dir, sessions);
+      verifyReadOnlyDbFailSafeKick(dir, sessions);
+      verifyMailQuotaRollbackIdempotencyAndRecallBounds(dir);
+      verifyEditQuotaRestartRollbackAndExpiryConsistency(dir, sessions);
+      verifyDualChainIntegrityAuditAndFailFast(dir, sessions);
+
+      verifyUnicodeAccountKeyNormalizationAndGuards(dir, sessions);
+      verifyBackupWithSharedGuardianNoLockCollision(dir, sessions);
+      verifyConcurrentEphemeralBackupsSerialized(dir, sessions);
+      verifyBackupAuditFailClosedZeroDiskSideEffects(dir, sessions);
+      verifyUnauthFloodDoesNotStarveAuthRbacAudit(dir, sessions);
+      verifyLauncherFairPlayBanSingleActiveAndLogout(dir);
     } finally {
       cleanFixture(dir);
     }
@@ -933,13 +952,25 @@ public final class LiveGmAndBanRegression {
             && duplicateRecallRes.body().contains("invalid_request"),
         "duplicate recall rejected 400 got=" + duplicateRecallRes.statusCode());
 
+    verifyMailOwnerAndBroadcastConfirmationGuard(db, adminClient, base, aCookie, csrf);
+
     var allMailRes =
         post(
             adminClient,
             base + "/api/gm",
             aCookie,
             csrf,
-            form("action", "send_mail", "owner", "0", "title", "全服补偿", "gold", "8888"));
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "0",
+                "confirm_broadcast",
+                "true",
+                "title",
+                "全服补偿",
+                "gold",
+                "8888"));
     ok(
         allMailRes.statusCode() == 200 && allMailRes.body().contains("\"sentCount\":2"),
         "broadcast mail to all 2 chars");
@@ -1070,6 +1101,79 @@ public final class LiveGmAndBanRegression {
 
     verifyMailMissingCatalogAndCaps(db, adminClient, base, aCookie, csrf);
     verifyMailControlCharsAndOperatorQuota(db, adminClient, base, aCookie, csrf);
+  }
+
+  private static void verifyMailOwnerAndBroadcastConfirmationGuard(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    long mailBefore = countRowsIfTableExists(db, "track2_mail");
+    long dispatchBefore = countRowsIfTableExists(db, "p9_gm_mail_dispatches");
+    long auditBefore = countRowsIfTableExists(db, "p9_admin_audit_log");
+
+    List<String> rejectedPayloads =
+        List.of(
+            form("action", "send_mail", "title", "缺owner测试", "message", "不应全服广播", "gold", "1"),
+            form("action", "send_mail", "owner", "", "title", "空owner测试", "gold", "1"),
+            form("action", "send_mail", "owner", "   ", "title", "空白owner测试", "gold", "1"),
+            form(
+                "action",
+                "send_mail",
+                "character_id",
+                "10",
+                "title",
+                "误传character_id",
+                "gold",
+                "1"),
+            form("action", "send_mail", "owner", "0", "title", "缺确认全服广播", "gold", "1"),
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "0",
+                "confirm_broadcast",
+                "false",
+                "title",
+                "假确认全服广播",
+                "gold",
+                "1"),
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "0",
+                "confirm_broadcast",
+                "1",
+                "title",
+                "数字确认全服广播",
+                "gold",
+                "1"),
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "0",
+                "confirm_broadcast",
+                "",
+                "title",
+                "空确认全服广播",
+                "gold",
+                "1"));
+    for (int i = 0; i < rejectedPayloads.size(); i++) {
+      var res = post(adminClient, base + "/api/gm", aCookie, csrf, rejectedPayloads.get(i));
+      ok(
+          res.statusCode() == 400 && res.body().contains("invalid_request"),
+          "invalid owner or unconfirmed broadcast rejected 400 at idx="
+              + i
+              + " got="
+              + res.statusCode()
+              + " body="
+              + res.body());
+    }
+    ok(
+        countRowsIfTableExists(db, "track2_mail") == mailBefore
+            && countRowsIfTableExists(db, "p9_gm_mail_dispatches") == dispatchBefore
+            && countRowsIfTableExists(db, "p9_admin_audit_log") == auditBefore,
+        "rejected missing-owner and unconfirmed-broadcast requests write zero mail/dispatch/audit rows");
   }
 
   private static void verifyMailControlCharsAndOperatorQuota(
@@ -1284,7 +1388,15 @@ public final class LiveGmAndBanRegression {
               base + "/api/gm",
               aCookie,
               csrf,
-              form("action", "send_mail", "owner", "0", "gold", "1000000000"));
+              form(
+                  "action",
+                  "send_mail",
+                  "owner",
+                  "0",
+                  "confirm_broadcast",
+                  "true",
+                  "gold",
+                  "1000000000"));
       ok(goldCapRes.statusCode() == 400, "aggregate gold cap exceeded returns 400");
       ok(
           countRowsIfTableExists(db, "track2_mail") == mailBeforeCaps
@@ -1302,6 +1414,8 @@ public final class LiveGmAndBanRegression {
                   "send_mail",
                   "owner",
                   "0",
+                  "confirm_broadcast",
+                  "true",
                   "gold",
                   "0",
                   "item",
@@ -1333,7 +1447,15 @@ public final class LiveGmAndBanRegression {
               base + "/api/gm",
               aCookie,
               csrf,
-              form("action", "send_mail", "owner", "0", "gold", "100"));
+              form(
+                  "action",
+                  "send_mail",
+                  "owner",
+                  "0",
+                  "confirm_broadcast",
+                  "true",
+                  "gold",
+                  "100"));
       ok(recipientCapRes.statusCode() == 400, "recipient cap >1000 rejected 400");
       ok(
           countRowsIfTableExists(db, "track2_mail") == mailBeforeCaps
@@ -1580,6 +1702,7 @@ public final class LiveGmAndBanRegression {
             csrf,
             form("action", "mute", "id", "10", "seconds", "0"));
     ok(unmuteRes.statusCode() == 200 && !ServerTuning.silenced(db, 10), "unmute active");
+    verifyMuteColdCacheAuditAndConcurrency(db, adminClient, base, aCookie, csrf);
     var bcRes =
         post(
             adminClient,
@@ -1588,6 +1711,95 @@ public final class LiveGmAndBanRegression {
             csrf,
             form("action", "broadcast", "message", "服务器将在 5 分钟后维护"));
     ok(bcRes.statusCode() == 200, "broadcast ok");
+  }
+
+  private static void verifyMuteColdCacheAuditAndConcurrency(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    long presetUntil = 9999999999L;
+    try (var conn = db.open()) {
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_character_mutes(character_id,mute_until,updated_at,updated_by) "
+              + "VALUES(?,?,?,?) ON CONFLICT(character_id) DO UPDATE SET "
+              + "mute_until=excluded.mute_until,updated_at=excluded.updated_at,"
+              + "updated_by=excluded.updated_by",
+          10L,
+          presetUntil,
+          AdminSupport.now(),
+          "external_seed");
+    }
+    ok(!ServerTuning.silenced(db, 10), "cold cache does not contain seeded mute");
+    var clearColdRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "mute", "id", "10", "seconds", "0"));
+    ok(clearColdRes.statusCode() == 200 && !ServerTuning.silenced(db, 10), "clear cold mute ok");
+    try (var conn = db.open()) {
+      var auditRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT before_json, after_json FROM p9_admin_audit_log "
+                  + "WHERE action='mute' AND target='char:10' ORDER BY id DESC LIMIT 1");
+      ok(auditRows.size() == 1, "cold mute audit row exists");
+      ok(
+          ("{\"mute_until\":" + presetUntil + "}").equals(auditRows.get(0).get("before_json")),
+          "cold cache mute audit before_json matches DB preset");
+      ok(
+          "{\"mute_until\":0}".equals(auditRows.get(0).get("after_json")),
+          "cold cache mute audit after_json is 0");
+    }
+
+    ExecutorService pool = Executors.newFixedThreadPool(8);
+    try {
+      for (int round = 0; round < 12; round++) {
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<HttpResponse<String>>> futures = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+          String secs = (i % 2 == 0) ? "300" : "0";
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    return post(
+                        adminClient,
+                        base + "/api/gm",
+                        aCookie,
+                        csrf,
+                        form("action", "mute", "id", "10", "seconds", secs));
+                  }));
+        }
+        start.countDown();
+        for (var f : futures) {
+          ok(f.get().statusCode() == 200, "concurrent mute/unmute 200");
+        }
+        boolean dbSilenced;
+        try (var conn = db.open()) {
+          var muteRows =
+              AdminSupport.rows(
+                  conn, "SELECT mute_until FROM p9_character_mutes WHERE character_id=?", 10L);
+          dbSilenced =
+              !muteRows.isEmpty()
+                  && ((Number) muteRows.get(0).get("mute_until")).longValue() > AdminSupport.now();
+        }
+        ok(
+            ServerTuning.silenced(db, 10) == dbSilenced,
+            "concurrent mute/unmute cache matches DB on round " + round);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+    var cleanupRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "mute", "id", "10", "seconds", "0"));
+    ok(cleanupRes.statusCode() == 200 && !ServerTuning.silenced(db, 10), "cleanup unmute ok");
   }
 
   private static void verifyTemporaryBanLifecycle(
@@ -1668,6 +1880,17 @@ public final class LiveGmAndBanRegression {
       long autoBanId =
           FairPlayBanStore.enforceDecision(db, null, dec, "player2", "10.0.0.5", true);
       ok(autoBanId > 0, "auto-suspend persisted ban");
+      try (var conn = db.open()) {
+        var ev =
+            AdminSupport.rows(
+                    conn,
+                    "SELECT account,ip,ban_id,digest_ver FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1")
+                .getFirst();
+        ok("player2".equals(ev.get("account")), "evidence row binds account");
+        ok("10.0.0.5".equals(ev.get("ip")), "evidence row binds ip");
+        ok(((Number) ev.get("ban_id")).longValue() == autoBanId, "evidence row binds ban_id");
+        ok(((Number) ev.get("digest_ver")).intValue() == 2, "evidence row uses digest_ver=2");
+      }
       ok(p2SessionA.isRevoked(), "sibling game session revoked when enforceDecision receives sessions=null");
       ok(p2SessionB.isRevoked(), "sibling gateway session revoked when enforceDecision receives sessions=null");
       ok(
@@ -2274,8 +2497,11 @@ public final class LiveGmAndBanRegression {
     ok(Boolean.TRUE.equals(unbannedRes.get("ok")), "unbanned GM account restored on /gm status");
     var auditRes = LiveGmOperator.dispatchInGameGmCommand(activeGm, "/gm audit");
     ok(
-        Boolean.TRUE.equals(auditRes.get("ok")) && "audit".equals(auditRes.get("action")),
-        "authorized GM can invoke read-only /gm audit");
+        Boolean.TRUE.equals(auditRes.get("ok"))
+            && "audit".equals(auditRes.get("action"))
+            && Boolean.TRUE.equals(auditRes.get("evidenceChainOk"))
+            && Boolean.TRUE.equals(auditRes.get("auditChainOk")),
+        "authorized GM can invoke read-only /gm audit with healthy dual-chain status");
 
     // Real rates mutation followed by 205 unauthorized /gm notice spam attempts
     var rateRes =
@@ -2318,6 +2544,8 @@ public final class LiveGmAndBanRegression {
     ok(
         auditView.statusCode() == 200 && auditView.body().contains("\"event\":\"rates\""),
         "recentAudit still retains real rates record after flood");
+
+    verifyEnforcementDeniedAuditFlood(db, adminClient, base, aCookie, csrf);
 
     // Denied audit must strip ISO control chars from sub and truncate target to <= 32 chars
     Session subAttacker = new Session(sessions.nextId(), null, Stage.GAME);
@@ -2367,6 +2595,143 @@ public final class LiveGmAndBanRegression {
     ok(
         bakList.statusCode() == 200 && bakList.body().contains("\"indexVerified\":true"),
         "backup index verified");
+  }
+
+  private static void verifyManualBackupIsolationAndConcurrency(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    // Concurrent manual backups without active guardian serialize cleanly via guardian channel
+    var concurrentGuardian = runConcurrentBackups(adminClient, base, aCookie, csrf);
+    for (int i = 0; i < concurrentGuardian.size(); i++) {
+      var res = concurrentGuardian.get(i);
+      ok(
+          res.statusCode() == 200 && res.body().contains(".idx"),
+          "concurrent backup without guardian ok idx=" + i + " status=" + res.statusCode());
+    }
+
+    // Active SaveGuardianService holding <db>.guard/single.lock coexists with manual backup
+    String guardianManifest;
+    String manualManifest;
+    try (var activeGuard = new org.jfzr.data.SaveGuardianService(db.file(), 5)) {
+      guardianManifest = activeGuard.snapshot().getFileName().toString();
+      var manualRes = post(adminClient, base + "/api/gm", aCookie, csrf, form("action", "backup"));
+      ok(
+          manualRes.statusCode() == 200,
+          "manual backup while guardian active returns 200 got=" + manualRes.statusCode());
+      manualManifest = extractJsonString(manualRes.body(), "manifest");
+      long manualAuditId = extractJsonLong(manualRes.body(), "auditId");
+      ok(
+          manualManifest != null && manualManifest.endsWith(".idx") && manualAuditId > 0,
+          "manual backup returns valid .idx manifest and auditId");
+
+      // Guardian lock and directory remain intact after manual backup
+      Path guardianAfter = activeGuard.snapshot();
+      ok(
+          Files.isRegularFile(guardianAfter, LinkOption.NOFOLLOW_LINKS),
+          "active guardian still snapshots cleanly after manual backup");
+
+      // Backups view immediately reflects manual snapshot (cache invalidated) with channel=manual
+      var bakList = get(adminClient, base + "/api/view?view=backups", aCookie);
+      ok(
+          bakList.statusCode() == 200
+              && bakList.body().contains(manualManifest)
+              && bakList.body().contains("\"indexVerified\":true")
+              && bakList.body().contains("\"channel\":\"manual\"")
+              && bakList.body().contains("\"channel\":\"guardian\""),
+          "backups view lists verified manual and guardian snapshots");
+
+      // Inspect view verifies both manual and guardian snapshots
+      var inspectManual =
+          get(
+              adminClient,
+              base + "/api/view?view=inspect&manifest=" + enc(manualManifest),
+              aCookie);
+      ok(
+          inspectManual.statusCode() == 200
+              && inspectManual.body().contains("\"payloadVerified\":true"),
+          "inspect verifies manual isolated snapshot");
+      var inspectGuardian =
+          get(
+              adminClient,
+              base + "/api/view?view=inspect&manifest=" + enc(guardianManifest),
+              aCookie);
+      ok(
+          inspectGuardian.statusCode() == 200
+              && inspectGuardian.body().contains("\"payloadVerified\":true"),
+          "inspect verifies guardian snapshot");
+
+      // Concurrent manual backups while guardian is active both succeed with HTTP 200
+      var concurrentManual = runConcurrentBackups(adminClient, base, aCookie, csrf);
+      for (int i = 0; i < concurrentManual.size(); i++) {
+        var res = concurrentManual.get(i);
+        ok(
+            res.statusCode() == 200 && res.body().contains(".idx"),
+            "concurrent backup while guardian active ok idx=" + i + " status=" + res.statusCode());
+      }
+
+      // Out-of-bounds jfzr.p9.keep values are safely clamped to [2, 64]
+      String previousKeep = System.getProperty("jfzr.p9.keep");
+      try {
+        for (String badKeep : List.of("1", "999")) {
+          System.setProperty("jfzr.p9.keep", badKeep);
+          var clampedRes =
+              post(adminClient, base + "/api/gm", aCookie, csrf, form("action", "backup"));
+          ok(
+              clampedRes.statusCode() == 200 && clampedRes.body().contains(".idx"),
+              "out-of-bounds jfzr.p9.keep=" + badKeep + " clamped safely");
+        }
+      } finally {
+        if (previousKeep == null) {
+          System.clearProperty("jfzr.p9.keep");
+        } else {
+          System.setProperty("jfzr.p9.keep", previousKeep);
+        }
+      }
+    }
+
+    // Verify audit chain and manual channel provenance
+    try (var conn = db.open()) {
+      var manualAuditRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT after_json FROM p9_admin_audit_log WHERE action='backup' AND target=?",
+              manualManifest);
+      ok(
+          !manualAuditRows.isEmpty()
+              && String.valueOf(manualAuditRows.getFirst().get("after_json"))
+                  .contains("\"channel\":\"manual\""),
+          "manual backup audit records channel=manual");
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after manual backup tests");
+    }
+  }
+
+  private static List<HttpResponse<String>> runConcurrentBackups(
+      HttpClient adminClient, String base, String aCookie, String csrf) throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    CountDownLatch ready = new CountDownLatch(2);
+    CountDownLatch go = new CountDownLatch(1);
+    try {
+      List<Future<HttpResponse<String>>> futures = new ArrayList<>();
+      for (int i = 0; i < 2; i++) {
+        futures.add(
+            pool.submit(
+                () -> {
+                  ready.countDown();
+                  go.await(5, TimeUnit.SECONDS);
+                  return post(
+                      adminClient, base + "/api/gm", aCookie, csrf, form("action", "backup"));
+                }));
+      }
+      ok(ready.await(5, TimeUnit.SECONDS), "concurrent backup threads ready");
+      go.countDown();
+      List<HttpResponse<String>> responses = new ArrayList<>(2);
+      for (var future : futures) {
+        responses.add(future.get(30, TimeUnit.SECONDS));
+      }
+      return responses;
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   private static void verifyGmRoleGrantAuditActive(Database db) throws Exception {
@@ -2423,6 +2788,129 @@ public final class LiveGmAndBanRegression {
       ok(
           AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditsBefore,
           "rejected grantGmRole did not write p9_admin_audit_log");
+    }
+  }
+
+  private static boolean callIsProtectedAccount(java.sql.Connection conn, String account)
+      throws Exception {
+    var m =
+        Class.forName("org.jfzr.admin.GmEnforcementGuards")
+            .getDeclaredMethod("isProtectedAccount", java.sql.Connection.class, String.class);
+    m.setAccessible(true);
+    return (Boolean) m.invoke(null, conn, account);
+  }
+
+  private static void callEnsureSchema(java.sql.Connection conn) throws Exception {
+    var m =
+        Class.forName("org.jfzr.admin.GmDataOperations")
+            .getDeclaredMethod("ensureSchema", java.sql.Connection.class);
+    m.setAccessible(true);
+    m.invoke(null, conn);
+  }
+
+  private static void verifyGmRoleCaseNormalizationAndMigration(
+      Database db, SessionManager sessions, Path dir) throws Exception {
+    // 1. 混合大小写授降权：Alice -> SUPER_ADMIN，再以 alice 降权为 VIEWER
+    LiveGmOperator.grantGmRole(db, "Alice", "SUPER_ADMIN", "admin_ops");
+    try (var conn = db.open()) {
+      ok(callIsProtectedAccount(conn, "Alice"), "Alice protected while SUPER_ADMIN");
+      ok(callIsProtectedAccount(conn, "alice"), "alice protected while SUPER_ADMIN");
+    }
+    LiveGmOperator.grantGmRole(db, "alice", "VIEWER", "root_ops");
+    try (var conn = db.open()) {
+      var roleRows =
+          AdminSupport.rows(
+              conn, "SELECT account,role FROM p9_gm_roles WHERE LOWER(account)='alice'");
+      ok(roleRows.size() == 1, "mixed-case grant/demote leaves exactly 1 p9_gm_roles row");
+      ok(
+          "alice".equals(roleRows.getFirst().get("account"))
+              && "VIEWER".equals(roleRows.getFirst().get("role")),
+          "canonical lowercase account alice demoted to VIEWER");
+      ok(!callIsProtectedAccount(conn, "Alice"), "Alice no longer protected after demotion");
+      ok(!callIsProtectedAccount(conn, "alice"), "alice no longer protected after demotion");
+      var auditRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT before_json,after_json FROM p9_admin_audit_log "
+                  + "WHERE action='grant_gm_role' AND target='account:alice' ORDER BY id");
+      ok(auditRows.size() == 2, "mixed-case grant/demote wrote 2 audit rows on account:alice");
+      ok(
+          String.valueOf(auditRows.get(1).get("before_json")).contains("\"role\":\"SUPER_ADMIN\"")
+              && String.valueOf(auditRows.get(1).get("after_json")).contains("\"role\":\"VIEWER\""),
+          "demote audit before_json records SUPER_ADMIN instead of NONE");
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after mixed-case demotion");
+    }
+    Session aliceSession = new Session(sessions.nextId(), null, Stage.GAME);
+    aliceSession.account("Alice");
+    aliceSession.characterId(101);
+    var aliceStatus = LiveGmOperator.dispatchInGameGmCommand(aliceSession, "/gm status");
+    ok(
+        Boolean.FALSE.equals(aliceStatus.get("ok"))
+            && "access_denied".equals(aliceStatus.get("error")),
+        "demoted Alice session denied on /gm status");
+
+    // 2. 合法 GM 跨大小写执行：ModUser 授 GM_OPERATOR，以 moduser 执行 /gm status
+    LiveGmOperator.grantGmRole(db, "ModUser", "GM_OPERATOR", "admin_ops");
+    Session modSession = new Session(sessions.nextId(), null, Stage.GAME);
+    modSession.account("moduser");
+    modSession.characterId(102);
+    var modStatus = LiveGmOperator.dispatchInGameGmCommand(modSession, "/gm status");
+    ok(Boolean.TRUE.equals(modStatus.get("ok")), "cross-case GM moduser allowed on /gm status");
+
+    // 3. 存量旧表（无 COLLATE NOCASE 且含双行）单事务幂等去重迁移
+    Path legacyDbPath = dir.resolve("legacy-gm-roles-nocase.db");
+    try (Database legacyDb = new Database(legacyDbPath.toString())) {
+      try (var conn = legacyDb.open()) {
+        AdminSupport.update(
+            conn,
+            "CREATE TABLE p9_gm_roles("
+                + "account TEXT PRIMARY KEY, "
+                + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+                + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+            "LegacyGm",
+            "SUPER_ADMIN",
+            100L,
+            "sys");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+            "legacygm",
+            "VIEWER",
+            200L,
+            "sys");
+      }
+      LiveGmOperator.grantGmRole(legacyDb, "OtherGm", "VIEWER", "sys");
+      try (var conn = legacyDb.open()) {
+        var migrated =
+            AdminSupport.rows(
+                conn, "SELECT account,role FROM p9_gm_roles WHERE LOWER(account)='legacygm'");
+        ok(migrated.size() == 1, "legacy duplicate p9_gm_roles deduplicated to 1 row");
+        ok(
+            "legacygm".equals(migrated.getFirst().get("account"))
+                && "VIEWER".equals(migrated.getFirst().get("role")),
+            "legacy migration keeps latest granted_at row as lowercase legacygm=VIEWER");
+        var ddlRows =
+            AdminSupport.rows(
+                conn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='p9_gm_roles'");
+        ok(
+            !ddlRows.isEmpty()
+                && String.valueOf(ddlRows.getFirst().get("sql"))
+                    .toUpperCase(Locale.ROOT)
+                    .contains("COLLATE NOCASE"),
+            "migrated p9_gm_roles schema includes COLLATE NOCASE");
+        callEnsureSchema(conn);
+        var afterIdempotent =
+            AdminSupport.rows(
+                conn, "SELECT account,role FROM p9_gm_roles WHERE LOWER(account)='legacygm'");
+        ok(
+            afterIdempotent.size() == 1
+                && "legacygm".equals(afterIdempotent.getFirst().get("account"))
+                && "VIEWER".equals(afterIdempotent.getFirst().get("role")),
+            "repeated ensureSchema remains idempotent on migrated p9_gm_roles");
+      }
     }
   }
 
@@ -2920,6 +3408,55 @@ public final class LiveGmAndBanRegression {
           "failed edit_character rollback writes no audit");
     }
 
+    // Orphan character (missing account row) edit_character returns 400 and rolls back atomically
+    try (var conn = db.open();
+        var st = conn.createStatement()) {
+      st.execute("PRAGMA foreign_keys=OFF");
+      try {
+        AdminSupport.update(
+            conn,
+            "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                + "VALUES(32,99999,0,'OrphanHero',25,1,500,800)");
+      } finally {
+        st.execute("PRAGMA foreign_keys=ON");
+      }
+      auditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+    }
+    var orphanEdit =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form(
+                "action",
+                "edit_character",
+                "id",
+                "32",
+                "level",
+                "50",
+                "exp",
+                "9999",
+                "gold",
+                "88888",
+                "cash_point",
+                "555"));
+    ok(orphanEdit.statusCode() == 400, "orphan character edit_character rejected 400");
+    try (var conn = db.open()) {
+      var orphanRow =
+          AdminSupport.rows(conn, "SELECT level,exp,gold FROM game_character WHERE id=32")
+              .getFirst();
+      ok(
+          ((Number) orphanRow.get("level")).longValue() == 25
+              && ((Number) orphanRow.get("exp")).longValue() == 500
+              && ((Number) orphanRow.get("gold")).longValue() == 800,
+          "failed orphan edit_character rolls back game_character atomically");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log") == auditBefore,
+          "failed orphan edit_character writes no audit");
+      AdminSupport.update(conn, "DELETE FROM game_character WHERE id=32");
+    }
+
     // Leave character 10 muted to verify persistence across control-plane restart
     var persistMute =
         post(
@@ -2965,6 +3502,7 @@ public final class LiveGmAndBanRegression {
     String opCsrf = extractJsonString(opLogin.body(), "csrf");
 
     verifyOperatorCannotTargetSuperAdmin(db, sessions, opClient, base, opCookie, opCsrf);
+    verifyKickIpNormalizationAndSuperAdminGuard(db, sessions, opClient, base, opCookie, opCsrf);
     verifyEditCharacterSuperAdminGuardAndQuota(
         db, sessions, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
     verifyReservedIpBanBlacklist(db, adminClient, base, aCookie, aCsrf, opClient, opCookie, opCsrf);
@@ -2984,6 +3522,108 @@ public final class LiveGmAndBanRegression {
             !after.contains("Adm1n-Strong") && !after.contains("Oper-Strong"),
             "denied audit does not leak credentials");
       }
+      long enforcementDeniedTotal =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action IN ('ban_denied','unban_denied','kick_denied','mute_denied','send_mail_denied')");
+      ok(
+          enforcementDeniedTotal > 20,
+          "expected > 20 enforcement denied rows in DB to test recentAudit quota, got="
+              + enforcementDeniedTotal);
+      var recent = LiveGmOperator.activeInstance().recentAudit();
+      long recentDenied =
+          recent.stream()
+              .filter(r -> String.valueOf(r.get("event")).endsWith("_denied"))
+              .count();
+      long recentReal = recent.size() - recentDenied;
+      boolean hasRates =
+          recent.stream().anyMatch(r -> "rates".equals(String.valueOf(r.get("event"))));
+      ok(
+          recentDenied <= 20,
+          "recentAudit caps all *_denied events at <= 20, got=" + recentDenied);
+      ok(
+          recentReal <= 180 && hasRates,
+          "recentAudit preserves real ops quota (<= 180) and retains rates, real=" + recentReal);
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after quota isolation check");
+    }
+  }
+
+  private static void verifyEnforcementDeniedAuditFlood(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    var rateRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rates", "key", "gold", "value", "2.6"));
+    ok(rateRes.statusCode() == 200 && rateRes.body().contains("\"ok\":true"), "rates update ok");
+
+    long banDeniedBefore = countAuditByAction(db, "ban_denied");
+    for (int i = 0; i < 190; i++) {
+      var res =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form(
+                  "action",
+                  "ban",
+                  "target_type",
+                  "IP",
+                  "target_value",
+                  "127.0.0.99",
+                  "duration",
+                  "3600",
+                  "reason",
+                  "flood_ban_denied"));
+      ok(res.statusCode() == 400, "reserved IP ban flood rejected 400 at i=" + i);
+    }
+    long banDeniedAdded = countAuditByAction(db, "ban_denied") - banDeniedBefore;
+    ok(
+        banDeniedAdded >= 1 && banDeniedAdded <= 3,
+        "190 repeated ban_denied attempts throttled to <= 3 rows, got=" + banDeniedAdded);
+
+    var opClient = HttpClient.newHttpClient();
+    var opLogin =
+        post(
+            opClient,
+            base + "/api/login",
+            null,
+            null,
+            form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+    ok(opLogin.statusCode() == 200, "operator login 200 for send_mail_denied flood");
+    String opCookie = extractCookie(opLogin);
+    String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+    long mailDeniedBefore = countAuditByAction(db, "send_mail_denied");
+    for (int i = 0; i < 20; i++) {
+      var res =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "send_mail", "owner", "10", "title", "洪泛超配额" + i, "gold", "10"));
+      ok(res.statusCode() == 400, "over-quota send_mail flood rejected 400 at i=" + i);
+    }
+    long mailDeniedAdded = countAuditByAction(db, "send_mail_denied") - mailDeniedBefore;
+    ok(
+        mailDeniedAdded <= 3,
+        "20 repeated send_mail_denied attempts throttled to <= 3 rows, got=" + mailDeniedAdded);
+
+    var recent = LiveGmOperator.activeInstance().recentAudit();
+    long recentDenied =
+        recent.stream().filter(r -> String.valueOf(r.get("event")).endsWith("_denied")).count();
+    boolean hasRates =
+        recent.stream().anyMatch(r -> "rates".equals(String.valueOf(r.get("event"))));
+    ok(recentDenied <= 20, "recentAudit denied entries <= 20 after enforcement flood, got=" + recentDenied);
+    ok(hasRates, "recentAudit still retains real rates record after enforcement flood");
+    try (var conn = db.open()) {
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after enforcement flood");
     }
   }
 
@@ -3060,8 +3700,11 @@ public final class LiveGmAndBanRegression {
     }
 
     // 3. SUPER_ADMIN sliding-window edit quota rejections (zero DB mutation) under scoped caps
-    // Use a dedicated AdminControlPlane on the same DB/sessions so the sliding window starts fresh
-    // without carry-over deltas from earlier edit_character assertions in main().
+    // Clear prior admin quota rows from earlier edit_character assertions in main() so this
+    // scoped-cap check starts with a fresh 10-minute sliding window.
+    try (var conn = db.open()) {
+      AdminSupport.update(conn, "DELETE FROM p9_gm_character_edit_quota WHERE actor='admin'");
+    }
     String prevReqCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxRequests");
     String prevGoldCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
     String prevCashCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
@@ -3315,6 +3958,203 @@ public final class LiveGmAndBanRegression {
 
     // GM_OPERATOR cannot call edit_character on SUPER_ADMIN or regular player characters
     verifyOperatorCannotEditCharacter(db, opClient, base, opCookie, opCsrf);
+  }
+
+  private static void verifyKickIpNormalizationAndSuperAdminGuard(
+      Database db,
+      SessionManager sessions,
+      HttpClient opClient,
+      String base,
+      String opCookie,
+      String opCsrf)
+      throws Exception {
+    // 1. GM_OPERATOR 使用空白括号、%zone 或 IPv4-mapped IPv6 变体踢 SUPER_ADMIN 在线会话均应被 403 拒绝
+    var saChannel =
+        new EmbeddedChannel() {
+          @Override
+          protected SocketAddress remoteAddress0() {
+            return new InetSocketAddress("10.0.0.5", 55100);
+          }
+        };
+    var saSession = new Session(sessions.nextId(), saChannel, Stage.GAME);
+    saSession.account("root_gm");
+    saSession.characterId(35);
+    sessions.add(saSession);
+
+    Session opGameSession = new Session(sessions.nextId(), null, Stage.GAME);
+    opGameSession.account("peer_gm");
+    opGameSession.characterId(20);
+
+    long kickDeniedBefore = countAuditByAction(db, "kick_denied");
+    long kickBefore = countAuditByAction(db, "kick");
+    try {
+      String[] protectedVariants = {
+        "10.0.0.5",
+        "[ 10.0.0.5 ]",
+        "10.0.0.5 %eth0",
+        "::ffff:10.0.0.5",
+        "[ ::ffff:10.0.0.5 %eth0 ]"
+      };
+      for (String ipVariant : protectedVariants) {
+        var res =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "kick", "target_type", "IP", "target_value", ipVariant));
+        ok(
+            res.statusCode() == 403,
+            "GM_OPERATOR Web kick IP=" + ipVariant + " 应返回 403，实际=" + res.statusCode());
+        ok(!saSession.isRevoked() && saChannel.isActive(), "SUPER_ADMIN 会话与通道应保持活跃");
+        try (var conn = db.open()) {
+          var latestDenied =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT target, after_json FROM p9_admin_audit_log "
+                      + "WHERE action='kick_denied' ORDER BY id DESC LIMIT 1");
+          ok(
+              !latestDenied.isEmpty()
+                  && "IP:10.0.0.5".equals(latestDenied.getFirst().get("target")),
+              "kick_denied 审计目标应为规范化后的 IP:10.0.0.5，变体=" + ipVariant);
+        }
+      }
+
+      // 游戏内 /gm kick IP 含空格变体同样被拒且返回 access_denied
+      for (String cmd :
+          new String[] {"/gm kick IP [ 10.0.0.5 ]", "/gm kick IP 10.0.0.5 %eth0"}) {
+        var inGameRes = LiveGmOperator.dispatchInGameGmCommand(opGameSession, cmd);
+        ok(
+            Boolean.FALSE.equals(inGameRes.get("ok"))
+                && "access_denied".equals(inGameRes.get("error"))
+                && !saSession.isRevoked()
+                && saChannel.isActive(),
+            "游戏内踢人命令应拒绝并保持 SUPER_ADMIN 会话活跃: " + cmd);
+      }
+
+      ok(
+          countAuditByAction(db, "kick_denied") == kickDeniedBefore + protectedVariants.length + 2,
+          "所有被拒的 IP 踢人变体均应写入 kick_denied 审计");
+      ok(
+          countAuditByAction(db, "kick") == kickBefore,
+          "被拒的 IP 踢人不应写入 kick 审计");
+
+      // 2. 非法 IP 字面量在 Web 返回 400 invalid_request、游戏内返回 invalid_ip_target 且不写审计
+      long totalAuditBefore;
+      try (var conn = db.open()) {
+        totalAuditBefore = AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log");
+      }
+      for (String invalidIp : new String[] {"bad-ip", "not-an-ip", "[ ]"}) {
+        var webBad =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "kick", "target_type", "IP", "target_value", invalidIp));
+        ok(
+            webBad.statusCode() == 400 && webBad.body().contains("invalid_request"),
+            "非法 IP=" + invalidIp + " Web 踢人应返回 400 invalid_request，实际=" + webBad.statusCode());
+        var gameBad =
+            LiveGmOperator.dispatchInGameGmCommand(opGameSession, "/gm kick IP " + invalidIp);
+        ok(
+            Boolean.FALSE.equals(gameBad.get("ok"))
+                && "invalid_ip_target".equals(gameBad.get("error")),
+            "非法 IP=" + invalidIp + " 游戏内踢人应返回 invalid_ip_target，实际=" + gameBad);
+      }
+      ok(!saSession.isRevoked() && saChannel.isActive(), "非法 IP 踢人后 SUPER_ADMIN 会话仍活跃");
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_admin_audit_log")
+                == totalAuditBefore,
+            "非法 IP 踢人不应写入任何审计记录");
+      }
+    } finally {
+      sessions.remove(saSession);
+      saChannel.finishAndReleaseAll();
+    }
+
+    // 3. 普通玩家合法 IPv4 与 IPv6 踢人应正常规范化、写入审计并踢出对应会话
+    var ipv4Channel =
+        new EmbeddedChannel() {
+          @Override
+          protected SocketAddress remoteAddress0() {
+            return new InetSocketAddress("198.51.100.12", 55200);
+          }
+        };
+    var ipv4Session = new Session(sessions.nextId(), ipv4Channel, Stage.GAME);
+    ipv4Session.account("player1");
+    ipv4Session.characterId(10);
+    sessions.add(ipv4Session);
+
+    var ipv6Channel =
+        new EmbeddedChannel() {
+          @Override
+          protected SocketAddress remoteAddress0() {
+            try {
+              return new InetSocketAddress(InetAddress.getByName("2001:db8::42"), 55201);
+            } catch (UnknownHostException ex) {
+              throw new IllegalStateException(ex);
+            }
+          }
+        };
+    var ipv6Session = new Session(sessions.nextId(), ipv6Channel, Stage.GAME);
+    ipv6Session.account("player2");
+    ipv6Session.characterId(20);
+    sessions.add(ipv6Session);
+
+    try {
+      var v4Res =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "kick", "target_type", "IP", "target_value", "[ 198.51.100.12 ]"));
+      ok(
+          v4Res.statusCode() == 200
+              && v4Res.body().contains("\"ok\":true")
+              && extractJsonLong(v4Res.body(), "kicked") == 1L,
+          "普通玩家合法 IPv4 踢人应返回 ok=true, kicked=1，实际=" + v4Res.body());
+      ok(ipv4Session.isRevoked() && !ipv4Channel.isActive(), "普通玩家 IPv4 会话应被断开");
+
+      var v6Res =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "kick", "target_type", "IP", "target_value", "[ 2001:db8::42 %eth0 ]"));
+      ok(
+          v6Res.statusCode() == 200
+              && v6Res.body().contains("\"ok\":true")
+              && extractJsonLong(v6Res.body(), "kicked") == 1L,
+          "普通玩家合法 IPv6 踢人应返回 ok=true, kicked=1，实际=" + v6Res.body());
+      ok(ipv6Session.isRevoked() && !ipv6Channel.isActive(), "普通玩家 IPv6 会话应被断开");
+
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM p9_admin_audit_log "
+                        + "WHERE action='kick' AND target='IP:198.51.100.12'")
+                >= 1,
+            "IPv4 踢人审计应记录规范化目标 IP:198.51.100.12");
+        ok(
+            AdminSupport.scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM p9_admin_audit_log "
+                        + "WHERE action='kick' AND target='IP:2001:db8:0:0:0:0:0:42'")
+                >= 1,
+            "IPv6 踢人审计应记录规范化目标 IP:2001:db8:0:0:0:0:0:42");
+        ok(LiveGmOperator.verifyAuditChain(conn), "IP 踢人护栏回归后审计链应完整");
+      }
+    } finally {
+      sessions.remove(ipv4Session);
+      sessions.remove(ipv6Session);
+      ipv4Channel.finishAndReleaseAll();
+      ipv6Channel.finishAndReleaseAll();
+    }
   }
 
   private static void verifyOperatorCannotEditCharacter(
@@ -4466,6 +5306,392 @@ public final class LiveGmAndBanRegression {
     }
   }
 
+  private static Map<String, char[]> mailTestSecrets() {
+    return Map.of(
+        "admin", "Adm1n-Strong#2026!LiveGM".toCharArray(),
+        "operator", "Oper-Strong#2026!LiveGM".toCharArray());
+  }
+
+  private static void verifyMailQuotaRollbackIdempotencyAndRecallBounds(Path dir) throws Exception {
+    // 1. 批提交回滚不扣减配额 + 空白 batch_id 回落单封撤回
+    Path rollbackDbFile = dir.resolve("gm-mail-rollback-quota.db");
+    try (Database isoDb = new Database(rollbackDbFile.toString())) {
+      isoDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(isoDb);
+      seedFixture(isoDb);
+      try (var plane =
+          new AdminControlPlane(isoDb, new SessionManager(), 0, mailTestSecrets(), true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var opClient = HttpClient.newHttpClient();
+        var loginRes =
+            post(
+                opClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "isolated operator login 200");
+        String opCookie = extractCookie(loginRes);
+        String opCsrf = extractJsonString(loginRes.body(), "csrf");
+
+        try (var conn = isoDb.open()) {
+          AdminSupport.update(conn, "CREATE TABLE test_deferred_parent(id INTEGER PRIMARY KEY)");
+          AdminSupport.update(
+              conn,
+              "CREATE TABLE test_deferred_child("
+                  + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                  + "parent_id INTEGER NOT NULL REFERENCES test_deferred_parent(id) "
+                  + "DEFERRABLE INITIALLY DEFERRED)");
+          AdminSupport.update(
+              conn,
+              "CREATE TRIGGER test_fail_send_mail_commit "
+                  + "AFTER INSERT ON p9_admin_audit_log "
+                  + "WHEN NEW.action = 'send_mail' "
+                  + "BEGIN INSERT INTO test_deferred_child(parent_id) VALUES(999999); END");
+        }
+
+        for (int i = 0; i < 10; i++) {
+          var failRes =
+              post(
+                  opClient,
+                  base + "/api/gm",
+                  opCookie,
+                  opCsrf,
+                  form(
+                      "action", "send_mail",
+                      "owner", "10",
+                      "title", "回滚测试" + i,
+                      "gold", "100"));
+          ok(
+              failRes.statusCode() == 500,
+              "forced commit rollback returns 500 attempt=" + i + " got=" + failRes.statusCode());
+        }
+        ok(
+            countRowsIfTableExists(isoDb, "track2_mail") == 0,
+            "10 batch commit rollbacks write 0 rows to track2_mail");
+
+        try (var conn = isoDb.open()) {
+          AdminSupport.update(conn, "DROP TRIGGER test_fail_send_mail_commit");
+        }
+
+        var okAfterRollback =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "10",
+                    "title", "回滚后正常发信",
+                    "gold", "100"));
+        ok(
+            okAfterRollback.statusCode() == 200
+                && okAfterRollback.body().contains("\"sentCount\":1"),
+            "send_mail succeeds after 10 rollbacks without quota leak got="
+                + okAfterRollback.statusCode()
+                + " body="
+                + okAfterRollback.body());
+        ok(
+            countRowsIfTableExists(isoDb, "track2_mail") == 1,
+            "track2_mail has 1 row after recovery send");
+
+        long mailId;
+        try (var conn = isoDb.open()) {
+          mailId = AdminSupport.scalar(conn, "SELECT MAX(id) FROM track2_mail");
+        }
+        var blankBatchRecall =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "recall_mail",
+                    "batch_id", "    ",
+                    "mail_id", Long.toString(mailId)));
+        ok(
+            blankBatchRecall.statusCode() == 200
+                && blankBatchRecall.body().contains("\"mailId\":" + mailId),
+            "blank batch_id falls back to single mail_id recall got="
+                + blankBatchRecall.statusCode()
+                + " body="
+                + blankBatchRecall.body());
+        try (var conn = isoDb.open()) {
+          ok(
+              AdminSupport.scalar(conn, "SELECT deleted FROM track2_mail WHERE id=?", mailId) == 1,
+              "blank batch_id single recall marks track2_mail.deleted=1");
+          ok(LiveGmOperator.verifyAuditChain(conn), "rollback db audit chain valid");
+        }
+      }
+    }
+
+    // 2. 持久化幂等重放（含重启新 LiveGmOperator 实例）与冲突拒绝
+    Path idemDbFile = dir.resolve("gm-mail-idempotency.db");
+    try (Database idemDb = new Database(idemDbFile.toString())) {
+      idemDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(idemDb);
+      seedFixture(idemDb);
+      String batchId1;
+      long auditId1;
+      String mailIds1;
+      long mailCountAfterFirst;
+      long auditCountAfterFirst;
+      try (var plane =
+          new AdminControlPlane(idemDb, new SessionManager(), 0, mailTestSecrets(), true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var opClient = HttpClient.newHttpClient();
+        var loginRes =
+            post(
+                opClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "idempotency operator login 200");
+        String opCookie = extractCookie(loginRes);
+        String opCsrf = extractJsonString(loginRes.body(), "csrf");
+
+        String idemForm =
+            form(
+                "action", "send_mail",
+                "owner", "0",
+                "title", "幂等发奖",
+                "message", "重复提交防重",
+                "gold", "500",
+                "item", "Event_Bind_EnhanceStone",
+                "qty", "2",
+                "idempotency_key", "req_mail_idem_001");
+        var firstRes = post(opClient, base + "/api/gm", opCookie, opCsrf, idemForm);
+        ok(
+            firstRes.statusCode() == 200 && firstRes.body().contains("\"sentCount\":2"),
+            "first idempotent send_mail succeeds got=" + firstRes.statusCode());
+        batchId1 = extractJsonString(firstRes.body(), "batchId");
+        auditId1 = extractJsonLong(firstRes.body(), "auditId");
+        mailIds1 = extractJsonArray(firstRes.body(), "mailIds");
+        mailCountAfterFirst = countRowsIfTableExists(idemDb, "track2_mail");
+        auditCountAfterFirst = countRowsIfTableExists(idemDb, "p9_admin_audit_log");
+        ok(mailCountAfterFirst == 2, "first broadcast wrote 2 mail rows");
+
+        var secondRes = post(opClient, base + "/api/gm", opCookie, opCsrf, idemForm);
+        ok(secondRes.statusCode() == 200, "second idempotent send_mail returns 200");
+        ok(
+            batchId1.equals(extractJsonString(secondRes.body(), "batchId"))
+                && auditId1 == extractJsonLong(secondRes.body(), "auditId")
+                && mailIds1.equals(extractJsonArray(secondRes.body(), "mailIds")),
+            "second idempotent send_mail returns identical batchId/auditId/mailIds");
+        ok(
+            countRowsIfTableExists(idemDb, "track2_mail") == mailCountAfterFirst
+                && countRowsIfTableExists(idemDb, "p9_admin_audit_log") == auditCountAfterFirst,
+            "second idempotent send_mail writes zero extra mail or audit rows");
+
+        // 连续重放 10 次不应消耗配额，之后新请求仍可成功
+        for (int i = 0; i < 10; i++) {
+          var replayRes = post(opClient, base + "/api/gm", opCookie, opCsrf, idemForm);
+          ok(
+              replayRes.statusCode() == 200
+                  && batchId1.equals(extractJsonString(replayRes.body(), "batchId")),
+              "replay #" + i + " succeeds without consuming quota");
+        }
+        var conflictHttp =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "0",
+                    "title", "幂等发奖",
+                    "message", "重复提交防重",
+                    "gold", "999",
+                    "item", "Event_Bind_EnhanceStone",
+                    "qty", "2",
+                    "idempotency_key", "req_mail_idem_001"));
+        ok(
+            conflictHttp.statusCode() == 400 && conflictHttp.body().contains("invalid_request"),
+            "conflicting payload for same idempotency_key rejected 400 got="
+                + conflictHttp.statusCode());
+        ok(
+            countRowsIfTableExists(idemDb, "track2_mail") == mailCountAfterFirst
+                && countRowsIfTableExists(idemDb, "p9_admin_audit_log") == auditCountAfterFirst,
+            "conflicting idempotency_key writes zero rows");
+
+        var badKeyChars =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "send_mail", "owner", "10", "gold", "100", "idempotency_key", "bad key!"));
+        ok(badKeyChars.statusCode() == 400, "illegal chars idempotency_key rejected 400");
+
+        try (var conn = idemDb.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO p9_gm_mail_idempotency("
+                  + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+                  + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+              "expired_idem_key_001",
+              "operator",
+              "deadbeef",
+              "mail_batch_999999",
+              -999999L,
+              1L,
+              1,
+              AdminSupport.now() - 2_592_001L);
+        }
+
+        var freshAfterReplays =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "10",
+                    "title", "重放后新请求",
+                    "gold", "100",
+                    "idempotency_key", "req_mail_idem_002"));
+        ok(
+            freshAfterReplays.statusCode() == 200
+                && freshAfterReplays.body().contains("\"sentCount\":1"),
+            "new request succeeds after 11 replays proving quota charged only once");
+        try (var conn = idemDb.open()) {
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_gm_mail_idempotency WHERE idempotency_key=?",
+                      "expired_idem_key_001")
+                  == 0,
+              "expired idempotency row older than 30 days pruned on new send_mail");
+        }
+      }
+
+      // 模拟重启：新建 LiveGmOperator 实例重放 req_mail_idem_001 与冲突检验
+      long mailBeforeRestartReplay = countRowsIfTableExists(idemDb, "track2_mail");
+      long auditBeforeRestartReplay = countRowsIfTableExists(idemDb, "p9_admin_audit_log");
+      var restartEngine = new SqliteWriteBatchEngine(idemDb, 8, 3);
+      var restartGm = new LiveGmOperator(idemDb, new SessionManager(), restartEngine);
+      try {
+        Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+        Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+        var valueOf = roleClass.getDeclaredMethod("valueOf", String.class);
+        valueOf.setAccessible(true);
+        Object gmOperatorRole = valueOf.invoke(null, "GM_OPERATOR");
+        var loginCtor =
+            loginClass.getDeclaredConstructor(
+                String.class, roleClass, String.class, long.class, String.class);
+        loginCtor.setAccessible(true);
+        Object opLogin =
+            loginCtor.newInstance(
+                "operator", gmOperatorRole, "", AdminSupport.now() + 60, "127.0.0.1");
+        var execMethod =
+            LiveGmOperator.class.getDeclaredMethod("execute", loginClass, Map.class);
+        execMethod.setAccessible(true);
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> thirdRes =
+            (Map<String, Object>)
+                execMethod.invoke(
+                    restartGm,
+                    opLogin,
+                    Map.of(
+                        "action", "send_mail",
+                        "owner", "0",
+                        "title", "幂等发奖",
+                        "message", "重复提交防重",
+                        "gold", "500",
+                        "item", "Event_Bind_EnhanceStone",
+                        "qty", "2",
+                        "idempotency_key", "req_mail_idem_001"));
+        ok(
+            batchId1.equals(thirdRes.get("batchId"))
+                && auditId1 == ((Number) thirdRes.get("auditId")).longValue()
+                && mailIds1.equals(AdminSupport.json(thirdRes.get("mailIds")))
+                && ((Number) thirdRes.get("sentCount")).intValue() == 2,
+            "restarted LiveGmOperator replay returns identical batchId/auditId/mailIds");
+        ok(
+            countRowsIfTableExists(idemDb, "track2_mail") == mailBeforeRestartReplay
+                && countRowsIfTableExists(idemDb, "p9_admin_audit_log") == auditBeforeRestartReplay,
+            "restarted replay writes zero extra mail or audit rows");
+
+        String conflictMsg = null;
+        try {
+          execMethod.invoke(
+              restartGm,
+              opLogin,
+              Map.of(
+                  "action", "send_mail",
+                  "owner", "0",
+                  "title", "幂等发奖",
+                  "message", "重复提交防重",
+                  "gold", "999",
+                  "item", "Event_Bind_EnhanceStone",
+                  "qty", "2",
+                  "idempotency_key", "req_mail_idem_001"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          if (ite.getCause() instanceof IllegalArgumentException iae) {
+            conflictMsg = iae.getMessage();
+          }
+        }
+        ok(
+            "idempotency_key_conflict".equals(conflictMsg),
+            "restarted conflict throws idempotency_key_conflict got=" + conflictMsg);
+        ok(
+            countRowsIfTableExists(idemDb, "track2_mail") == mailBeforeRestartReplay
+                && countRowsIfTableExists(idemDb, "p9_admin_audit_log") == auditBeforeRestartReplay,
+            "restarted conflict writes zero rows");
+      } finally {
+        restartGm.close();
+        restartEngine.close();
+      }
+      try (var conn = idemDb.open()) {
+        ok(LiveGmOperator.verifyAuditChain(conn), "idempotency db audit chain valid");
+      }
+    }
+
+    // 3. 空库（未建 track2_mail 表）批次撤回返回 HTTP 400 而非 HTTP 500
+    Path emptyDbFile = dir.resolve("gm-mail-empty-recall.db");
+    try (Database emptyDb = new Database(emptyDbFile.toString())) {
+      emptyDb.applySchema();
+      try (var plane =
+          new AdminControlPlane(emptyDb, new SessionManager(), 0, mailTestSecrets(), true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var adminClient = HttpClient.newHttpClient();
+        var loginRes =
+            post(
+                adminClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "empty db admin login 200");
+        String aCookie = extractCookie(loginRes);
+        String aCsrf = extractJsonString(loginRes.body(), "csrf");
+
+        var emptyBatchRecall =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form("action", "recall_mail", "batch_id", "mail_batch_1"));
+        ok(
+            emptyBatchRecall.statusCode() == 400
+                && emptyBatchRecall.body().contains("invalid_request"),
+            "empty db batch recall returns 400 instead of 500 got="
+                + emptyBatchRecall.statusCode()
+                + " body="
+                + emptyBatchRecall.body());
+      }
+      try (var conn = emptyDb.open()) {
+        ok(LiveGmOperator.verifyAuditChain(conn), "empty db audit chain valid");
+      }
+    }
+  }
+
   private static void verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(
       Path dir, SessionManager sessions) throws Exception {
     Path failDbFile = dir.resolve("login-audit-fail.db");
@@ -4840,15 +6066,19 @@ public final class LiveGmAndBanRegression {
                 + "VALUES(101,777001,9),(102,777001,9),(0,888001,1)");
       }
 
-      var collisions = FairPlayReportBridge.auditInventorySnapshot(auditDb, innocent);
-      ok(collisions.size() == 1, "脏行存在时仍应检出 1 条重复 OID 冲突");
+      var innocentCollisions = FairPlayReportBridge.auditInventorySnapshot(auditDb, innocent);
+      ok(innocentCollisions.isEmpty(), "无辜选角会话定点审计应返回 0 条冲突");
+      ok(!FairPlayReportBridge.isHighRisk(innocent), "无辜选角会话不应被标记高风险");
+      ok(FairPlayReportBridge.lastSignal(innocent) == Signal.OK, "无辜选角会话 lastSignal 应保持 OK");
+      ok(captchaTargets.isEmpty(), "无辜选角会话不应触发验证码");
+      ok(FairPlayRiskRegistry.size(auditDb) == 0, "无辜选角定点审计不应写入任何风控条目");
+
+      var collisions = FairPlayReportBridge.auditInventorySnapshot(auditDb);
+      ok(collisions.size() == 1, "脏行存在时全局审计仍应检出 1 条重复 OID 冲突");
       var collision = collisions.getFirst();
       ok(
           collision.first().owner() == 101L && collision.second().owner() == 102L,
           "冲突归属应严格为角色 101 与 102");
-      ok(!FairPlayReportBridge.isHighRisk(innocent), "无辜选角会话不应被标记高风险");
-      ok(FairPlayReportBridge.lastSignal(innocent) == Signal.OK, "无辜选角会话 lastSignal 应保持 OK");
-      ok(captchaTargets.isEmpty(), "无辜选角会话不应触发验证码");
       ok(FairPlayRiskRegistry.size(auditDb) == 2, "风控表应仅包含 char:101 与 char:102 两个条目");
 
       long nowMs = System.currentTimeMillis();
@@ -4913,6 +6143,2000 @@ public final class LiveGmAndBanRegression {
       FairPlayReportBridge.clear(innocent);
       FairPlayReportBridge.clear(guilty);
       Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void verifyNativeIpv6Rfc5952AndLegacyExpanded(Path dir) throws Exception {
+    Path dbPath = dir.resolve("ipv6-rfc5952.db");
+    try (Database isolatedDb = new Database(dbPath.toString())) {
+      long ipv6BanId;
+      long hexMappedBanId;
+      long singleZeroBanId;
+      long tieZeroBanId;
+      try (var conn = isolatedDb.open()) {
+        ipv6BanId = FairPlayBanStore.ban(conn, "IP", "2001:db8::1", 3600, "ipv6_inv8", "gm");
+        ok(ipv6BanId > 0, "native IPv6 ban persisted");
+
+        hexMappedBanId =
+            FairPlayBanStore.ban(conn, "IP", "::ffff:c0a8:0135", 3600, "hex_mapped", "gm");
+        var storedHexMapped =
+            AdminSupport.rows(
+                conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", hexMappedBanId);
+        ok(
+            !storedHexMapped.isEmpty()
+                && "192.168.1.53".equals(storedHexMapped.getFirst().get("target_value")),
+            "hex IPv4-mapped IPv6 normalized to IPv4 dotted decimal");
+
+        singleZeroBanId =
+            FairPlayBanStore.ban(conn, "IP", "2001:0DB8:0000:1:1:1:1:1", 3600, "rfc5952_single", "gm");
+        var storedSingle =
+            AdminSupport.rows(
+                conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", singleZeroBanId);
+        ok(
+            !storedSingle.isEmpty()
+                && "2001:db8:0:1:1:1:1:1".equals(storedSingle.getFirst().get("target_value")),
+            "RFC 5952 does not compress a single zero group");
+
+        tieZeroBanId =
+            FairPlayBanStore.ban(conn, "IP", "2001:db8:0:0:1:0:0:1", 3600, "rfc5952_tie", "gm");
+        var storedTie =
+            AdminSupport.rows(
+                conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", tieZeroBanId);
+        ok(
+            !storedTie.isEmpty()
+                && "2001:db8::1:0:0:1".equals(storedTie.getFirst().get("target_value")),
+            "RFC 5952 compresses leftmost zero run on tie");
+
+        // Direct-insert legacy expanded IPv6 row (2001:db8:0:0:0:0:0:2)
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
+                + " VALUES(?,0,'IP','2001:db8:0:0:0:0:0:2','legacy_expanded_ipv6','gm',1)",
+            AdminSupport.now());
+      }
+
+      Map<String, Object> hitExpanded =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8:0:0:0:0:0:1");
+      Map<String, Object> hitPadded =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:0DB8::0001");
+      Map<String, Object> hitBracketZone =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "[2001:db8::1%eth0]");
+      ok(
+          hitExpanded != null
+              && hitPadded != null
+              && hitBracketZone != null
+              && ((Number) hitExpanded.get("id")).longValue() == ipv6BanId
+              && ((Number) hitPadded.get("id")).longValue() == ipv6BanId
+              && ((Number) hitBracketZone.get("id")).longValue() == ipv6BanId,
+          "INV-8: expanded, padded, and bracket+zone IPv6 queries all hit same canonical banId");
+
+      Map<String, Object> hitLegacyExpanded =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8::2");
+      ok(
+          hitLegacyExpanded != null
+              && "legacy_expanded_ipv6".equals(hitLegacyExpanded.get("reason")),
+          "INV-8: compressed IPv6 query hits legacy expanded DB row");
+
+      // Malformed IPv6 strings degrade cleanly without throwing
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8:::1") == null
+              && FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8::1::2") == null,
+          "malformed IPv6 literals degrade safely without exception");
+
+      // Online session kickMatching with Java Inet6Address.getHostAddress() expanded form
+      SessionManager sm = new SessionManager();
+      byte[] ipv6Bytes =
+          new byte[] {0x20, 0x01, 0x0d, (byte) 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+      InetAddress ipv6Addr = InetAddress.getByAddress(ipv6Bytes);
+      ok(
+          "2001:db8:0:0:0:0:0:1".equals(ipv6Addr.getHostAddress()),
+          "Java Inet6Address.getHostAddress() emits expanded form");
+      EmbeddedChannel chIpv6 = channelWithRemote(new InetSocketAddress(ipv6Addr, 40010));
+      try {
+        Session sIpv6 = new Session("ipv6-kick-1", chIpv6, Stage.GAME);
+        sm.add(sIpv6);
+        int kicked = FairPlayBanStore.kickMatching(sm, "IP", "2001:db8::1");
+        ok(
+            kicked == 1 && sIpv6.isRevoked() && !chIpv6.isOpen(),
+            "INV-8: kickMatching(2001:db8::1) kicks session with expanded IPv6 remoteAddress");
+      } finally {
+        chIpv6.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static Set<String> listGuardIdxFiles(Path guardDir) throws Exception {
+    if (!Files.isDirectory(guardDir)) {
+      return Set.of();
+    }
+    try (var stream = Files.list(guardDir)) {
+      var names = new TreeSet<String>();
+      for (Path p : stream.toList()) {
+        String name = p.getFileName().toString();
+        if (name.endsWith(".idx")) {
+          names.add(name);
+        }
+      }
+      return names;
+    }
+  }
+
+  private static void verifyBackupWithSharedGuardianNoLockCollision(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbFile = dir.resolve("shared-guardian-backup.db");
+    var client = HttpClient.newHttpClient();
+    try (Database backupDb = new Database(dbFile.toString())) {
+      backupDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(backupDb);
+      seedFixture(backupDb);
+      try (var sharedGuard = new SaveGuardianService(backupDb.file(), 5)) {
+        String firstManifest;
+        String secondManifest;
+        try (var plane =
+            new AdminControlPlane(
+                backupDb,
+                sessions,
+                0,
+                Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+                true,
+                sharedGuard)) {
+          String base = "http://127.0.0.1:" + plane.port();
+          var loginRes =
+              post(
+                  client,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+          ok(loginRes.statusCode() == 200, "shared guardian backup admin login 200");
+          String cookie = extractCookie(loginRes);
+          String csrf = extractJsonString(loginRes.body(), "csrf");
+
+          var res1 = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+          ok(
+              res1.statusCode() == 200 && res1.body().contains("\"ok\":true"),
+              "shared guardian manual backup #1 ok got=" + res1.statusCode() + " " + res1.body());
+          firstManifest = extractJsonString(res1.body(), "manifest");
+          long audit1 = extractJsonLong(res1.body(), "auditId");
+          ok(
+              firstManifest != null && firstManifest.endsWith(".idx") && audit1 > 0,
+              "shared guardian backup #1 manifest and auditId valid");
+
+          var res2 = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+          ok(
+              res2.statusCode() == 200 && res2.body().contains("\"ok\":true"),
+              "shared guardian manual backup #2 ok got=" + res2.statusCode() + " " + res2.body());
+          secondManifest = extractJsonString(res2.body(), "manifest");
+          long audit2 = extractJsonLong(res2.body(), "auditId");
+          ok(
+              secondManifest != null && secondManifest.endsWith(".idx") && audit2 > audit1,
+              "shared guardian backup #2 manifest and auditId valid");
+
+          long seq1 = Long.parseLong(firstManifest.substring(0, 16));
+          long seq2 = Long.parseLong(secondManifest.substring(0, 16));
+          ok(seq2 > seq1, "shared guardian manifests strictly increment seq1=" + seq1 + " seq2=" + seq2);
+
+          // Shared guardian remains open and usable immediately after manual backups
+          String directManifest1 = sharedGuard.snapshot().getFileName().toString();
+          long seq3 = Long.parseLong(directManifest1.substring(0, 16));
+          ok(seq3 > seq2, "shared guardian still holds lock and snapshots after manual backup");
+
+          try (var conn = backupDb.open()) {
+            var reqRows =
+                AdminSupport.rows(
+                    conn,
+                    "SELECT id,target,after_json FROM p9_admin_audit_log "
+                        + "WHERE action='backup_requested' ORDER BY id");
+            var doneRows =
+                AdminSupport.rows(
+                    conn,
+                    "SELECT id,target,after_json FROM p9_admin_audit_log "
+                        + "WHERE action='backup' ORDER BY id");
+            ok(reqRows.size() == 2 && doneRows.size() == 2, "two paired backup_requested and backup rows");
+            ok(
+                "guardian:shared".equals(reqRows.get(0).get("target"))
+                    && firstManifest.equals(doneRows.get(0).get("target"))
+                    && secondManifest.equals(doneRows.get(1).get("target")),
+                "shared guardian audit targets recorded");
+            String reqId1 = extractJsonString(String.valueOf(reqRows.get(0).get("after_json")), "requestId");
+            String doneReqId1 = extractJsonString(String.valueOf(doneRows.get(0).get("after_json")), "requestId");
+            long startId1 = ((Number) reqRows.get(0).get("id")).longValue();
+            long linkedStartId1 = extractJsonLong(String.valueOf(doneRows.get(0).get("after_json")), "startAuditId");
+            ok(
+                reqId1 != null && reqId1.equals(doneReqId1) && startId1 == linkedStartId1,
+                "backup audit linked to backup_requested via requestId and startAuditId");
+            ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after shared guardian backups");
+          }
+        }
+        // Closing AdminControlPlane must NOT close the shared SaveGuardianService
+        String directManifestAfterClose = sharedGuard.snapshot().getFileName().toString();
+        ok(
+            directManifestAfterClose.endsWith(".idx"),
+            "shared guardian remains open after AdminControlPlane.close()");
+      }
+    }
+  }
+
+  private static void verifyUnicodeAccountKeyNormalizationAndGuards(
+      Path dir, SessionManager sessions) throws Exception {
+    verifyUnicodeSuperAdminProtectionAndUnban(dir, sessions);
+    verifyUnicodeMailQuotaWindow(dir, sessions);
+    verifyUnicodeLegacyDataMigration(dir);
+  }
+
+  private static void verifyUnicodeSuperAdminProtectionAndUnban(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbFile = dir.resolve("unicode-superadmin-guard.db");
+    Class<?> guardsClass = Class.forName("org.jfzr.admin.GmEnforcementGuards");
+    var isProtectedMethod =
+        guardsClass.getDeclaredMethod("isProtectedAccount", java.sql.Connection.class, String.class);
+    isProtectedMethod.setAccessible(true);
+    Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+    Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+    Class<?> deniedClass = Class.forName("org.jfzr.admin.AdminAuth$Denied");
+    var valueOf = roleClass.getDeclaredMethod("valueOf", String.class);
+    valueOf.setAccessible(true);
+    var loginCtor =
+        loginClass.getDeclaredConstructor(
+            String.class, roleClass, String.class, long.class, String.class);
+    loginCtor.setAccessible(true);
+    var execMethod = LiveGmOperator.class.getDeclaredMethod("execute", loginClass, Map.class);
+    execMethod.setAccessible(true);
+
+    try (Database uDb = new Database(dbFile.toString())) {
+      uDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(uDb);
+      seedFixture(uDb);
+      try (var conn = uDb.open()) {
+        AdminSupport.update(
+            conn, "INSERT INTO account(id,login,cash_point) VALUES(301,'Üadmin',100)");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                + "VALUES(3010,301,0,'UnicodeBoss',50,1,1000,1000)");
+      }
+      LiveGmOperator.grantGmRole(uDb, "Üadmin", "SUPER_ADMIN", "system");
+
+      try (var conn = uDb.open()) {
+        ok(
+            Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "Üadmin")),
+            "非 ASCII 超管 Üadmin 应被 isProtectedAccount 识别");
+        ok(
+            Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "üadmin")),
+            "非 ASCII 超管 üadmin 应被 isProtectedAccount 识别");
+      }
+
+      var bossChannel = new EmbeddedChannel();
+      var bossSession = new Session(sessions.nextId(), bossChannel, Stage.GAME);
+      bossSession.account("Üadmin");
+      bossSession.characterId(3010);
+      sessions.add(bossSession);
+      var engine = new SqliteWriteBatchEngine(uDb, 8, 3);
+      var gm = new LiveGmOperator(uDb, sessions, engine);
+      try {
+        Object opRole = valueOf.invoke(null, "GM_OPERATOR");
+        Object superRole = valueOf.invoke(null, "SUPER_ADMIN");
+        Object opLogin =
+            loginCtor.newInstance("operator", opRole, "", AdminSupport.now() + 300, "127.0.0.1");
+        Object unicodeSuperLogin =
+            loginCtor.newInstance("Üadmin", superRole, "", AdminSupport.now() + 300, "127.0.0.1");
+
+        // GM_OPERATOR 尝试封禁 ACCOUNT=Üadmin 必须被拒且零封禁写入
+        boolean banDenied = false;
+        try {
+          execMethod.invoke(
+              gm,
+              opLogin,
+              Map.of(
+                  "action", "ban",
+                  "target_type", "ACCOUNT",
+                  "target_value", "Üadmin",
+                  "duration", "600",
+                  "reason", "绕过测试"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          banDenied = deniedClass.isInstance(ite.getCause());
+        }
+        ok(banDenied, "GM_OPERATOR 封禁非 ASCII 超管 ACCOUNT=Üadmin 必须被拒绝");
+        try (var conn = uDb.open()) {
+          ok(
+              AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans WHERE active=1") == 0,
+              "拒绝封禁非 ASCII 超管后应零封禁写入");
+        }
+
+        // GM_OPERATOR 尝试踢出/禁言其绑定角色必须被拒
+        boolean kickDenied = false;
+        try {
+          execMethod.invoke(
+              gm,
+              opLogin,
+              Map.of("action", "kick", "target_type", "CHARACTER", "target_value", "3010"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          kickDenied = deniedClass.isInstance(ite.getCause());
+        }
+        ok(kickDenied, "GM_OPERATOR 踢出非 ASCII 超管角色必须被拒绝");
+        ok(!bossSession.isRevoked(), "被保护的非 ASCII 超管会话未被踢出");
+
+        boolean muteDenied = false;
+        try {
+          execMethod.invoke(
+              gm, opLogin, Map.of("action", "mute", "id", "3010", "seconds", "300"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          muteDenied = deniedClass.isInstance(ite.getCause());
+        }
+        ok(muteDenied, "GM_OPERATOR 禁言非 ASCII 超管角色必须被拒绝");
+        ok(!ServerTuning.silenced(uDb, 3010L), "被保护的非 ASCII 超管角色未被禁言");
+
+        // 由 Üadmin 签发封禁后，GM_OPERATOR 尝试 unban 必须被 protected_ban_issuer 拒绝
+        @SuppressWarnings("unchecked")
+        Map<String, Object> banResp =
+            (Map<String, Object>)
+                execMethod.invoke(
+                    gm,
+                    unicodeSuperLogin,
+                    Map.of(
+                        "action", "ban",
+                        "target_type", "ACCOUNT",
+                        "target_value", "player2",
+                        "duration", "600",
+                        "reason", "超管签发"));
+        long banId = ((Number) banResp.get("banId")).longValue();
+        boolean unbanDenied = false;
+        try {
+          execMethod.invoke(
+              gm, opLogin, Map.of("action", "unban", "ban_id", String.valueOf(banId)));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          unbanDenied = deniedClass.isInstance(ite.getCause());
+        }
+        ok(unbanDenied, "GM_OPERATOR 解封由 Üadmin 签发的封禁必须被拒绝");
+        try (var conn = uDb.open()) {
+          var deniedRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT after_json FROM p9_admin_audit_log "
+                      + "WHERE action='unban_denied' ORDER BY id DESC LIMIT 1");
+          ok(
+              !deniedRows.isEmpty()
+                  && String.valueOf(deniedRows.getFirst().get("after_json"))
+                      .contains("protected_ban_issuer"),
+              "解封拒绝审计必须记录 protected_ban_issuer");
+          ok(LiveGmOperator.verifyAuditChain(conn), "非 ASCII 超管保护测试后审计链完整");
+        }
+      } finally {
+        gm.close();
+        engine.close();
+        sessions.remove(bossSession);
+        bossChannel.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static void verifyConcurrentSameTargetBanDedupAndUpgrade(Path dir) throws Exception {
+    Path dbPath = dir.resolve("ban-dedup-inv9.db");
+    try (Database isolatedDb = new Database(dbPath.toString())) {
+      int threads = 4;
+      var startGate = new CountDownLatch(1);
+      var banIds = new ConcurrentLinkedQueue<Long>();
+      var errors = new ConcurrentLinkedQueue<Throwable>();
+      var pool = Executors.newFixedThreadPool(threads);
+      var futures = new ArrayList<Future<?>>();
+      for (int t = 0; t < threads; t++) {
+        int worker = t;
+        futures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    startGate.await(10, TimeUnit.SECONDS);
+                    var fp =
+                        new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+                    var sig = CombatConsistencyValidator.damage(50_000 + worker * 100, 1_000);
+                    var dec = fp.assess(30_001L, 80_000L + worker * 10L, sig);
+                    long id =
+                        FairPlayBanStore.enforceDecision(
+                            isolatedDb, null, dec, "DupCheater", "2001:0db8::0009", true);
+                    banIds.add(id);
+                  } catch (Throwable failure) {
+                    errors.add(failure);
+                  }
+                }));
+      }
+      startGate.countDown();
+      for (var future : futures) {
+        future.get(30, TimeUnit.SECONDS);
+      }
+      pool.shutdown();
+
+      ok(errors.isEmpty(), "INV-9 concurrent same-target enforceDecision errors: " + errors);
+      ok(banIds.size() == threads, "INV-9 all 4 threads returned banId");
+      var uniqueIds = new HashSet<>(banIds);
+      ok(
+          uniqueIds.size() == 1,
+          "INV-9 concurrent same-target enforceDecision returns identical banId got=" + banIds);
+      long onlyBanId = uniqueIds.iterator().next();
+      ok(onlyBanId > 0, "INV-9 deduplicated banId > 0");
+
+      try (var conn = isolatedDb.open()) {
+        long activeCount =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_fairplay_bans "
+                    + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)='dupcheater'");
+        ok(activeCount == 1, "INV-9 exactly 1 active ban row exists got=" + activeCount);
+
+        boolean unbanned = FairPlayBanStore.unban(conn, onlyBanId, "gm");
+        ok(unbanned, "INV-9 single unban succeeds");
+      }
+      ok(
+          !FairPlayBanStore.isBanned(isolatedDb, "DupCheater", 30_001L, ""),
+          "INV-9 single unban completely clears ban");
+
+      // QUARANTINE (1800s) -> AUTO_SUSPEND (0 = permanent) upgrades in place without adding row
+      var policy = FairPlayEnforcementEngine.Policy.standard();
+      var engine = new FairPlayEnforcementEngine(policy);
+      var soft = new Signal(Signal.Kind.DAMAGE, 40, 1300, 1000, false);
+      FairPlayEnforcementEngine.Decision quarDec = null;
+      for (int i = 0; i < 6; i++) {
+        quarDec = engine.assess(30_002L, 100_000L + i * 30_000L, soft);
+      }
+      ok(
+          quarDec != null && quarDec.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE,
+          "INV-9 setup reaches QUARANTINE");
+      long quarBanId =
+          FairPlayBanStore.enforceDecision(isolatedDb, null, quarDec, "UpgradeAcct", "", true);
+      ok(quarBanId > 0, "INV-9 QUARANTINE ban persisted");
+
+      var hardSig = CombatConsistencyValidator.damage(50_000, 1_000);
+      var suspDec = engine.assess(30_002L, 300_000L, hardSig);
+      ok(
+          suspDec.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND,
+          "INV-9 setup reaches AUTO_SUSPEND");
+      long upgradedBanId =
+          FairPlayBanStore.enforceDecision(isolatedDb, null, suspDec, "UpgradeAcct", "", true);
+      ok(
+          upgradedBanId == quarBanId,
+          "INV-9 QUARANTINE->AUTO_SUSPEND upgrades in place keeping same banId");
+
+      // Re-applying QUARANTINE must not downgrade permanent ban
+      long afterQuarId =
+          FairPlayBanStore.enforceDecision(isolatedDb, null, quarDec, "UpgradeAcct", "", true);
+      ok(afterQuarId == quarBanId, "INV-9 subsequent QUARANTINE reuses permanent banId");
+
+      try (var conn = isolatedDb.open()) {
+        long activeCount =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_fairplay_bans "
+                    + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)='upgradeacct'");
+        ok(activeCount == 1, "INV-9 upgrade keeps active count == 1 got=" + activeCount);
+        var row =
+            AdminSupport.rows(
+                conn, "SELECT expires_at FROM p9_fairplay_bans WHERE id=?", upgradedBanId);
+        ok(
+            !row.isEmpty() && ((Number) row.getFirst().get("expires_at")).longValue() == 0L,
+            "INV-9 upgraded ban has permanent expires_at=0");
+      }
+    }
+  }
+
+  private static void verifyUnicodeMailQuotaWindow(Path dir, SessionManager sessions)
+      throws Exception {
+    Path dbFile = dir.resolve("unicode-mail-quota.db");
+    Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+    Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+    var valueOf = roleClass.getDeclaredMethod("valueOf", String.class);
+    valueOf.setAccessible(true);
+    var loginCtor =
+        loginClass.getDeclaredConstructor(
+            String.class, roleClass, String.class, long.class, String.class);
+    loginCtor.setAccessible(true);
+    var execMethod = LiveGmOperator.class.getDeclaredMethod("execute", loginClass, Map.class);
+    execMethod.setAccessible(true);
+
+    try (Database qDb = new Database(dbFile.toString())) {
+      qDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(qDb);
+      seedFixture(qDb);
+      var engine = new SqliteWriteBatchEngine(qDb, 8, 3);
+      var gm = new LiveGmOperator(qDb, sessions, engine);
+      try {
+        Object opRole = valueOf.invoke(null, "GM_OPERATOR");
+        Object upperOp =
+            loginCtor.newInstance("Üoperator", opRole, "", AdminSupport.now() + 300, "127.0.0.1");
+        Object lowerOp =
+            loginCtor.newInstance("üoperator", opRole, "", AdminSupport.now() + 300, "127.0.0.1");
+
+        for (int i = 1; i <= 10; i++) {
+          @SuppressWarnings("unchecked")
+          Map<String, Object> resp =
+              (Map<String, Object>)
+                  execMethod.invoke(
+                      gm,
+                      upperOp,
+                      Map.of(
+                          "action", "send_mail",
+                          "owner", "10",
+                          "title", "Unicode配额" + i,
+                          "gold", "10"));
+          ok(Boolean.TRUE.equals(resp.get("ok")), "Üoperator 第 " + i + " 次发信应成功");
+        }
+
+        // 第 11 次必须抛出 IllegalArgumentException("mail_quota_exceeded")
+        boolean eleventhRejected = false;
+        try {
+          execMethod.invoke(
+              gm,
+              upperOp,
+              Map.of(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "Unicode超额11",
+                  "gold", "10"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          eleventhRejected =
+              ite.getCause() instanceof IllegalArgumentException iae
+                  && "mail_quota_exceeded".equals(iae.getMessage());
+        }
+        ok(eleventhRejected, "Üoperator 第 11 次发信必须抛出 mail_quota_exceeded");
+
+        // 混合大小写变体 üoperator 在同一窗口发起第 12 次同样被拒
+        boolean twelfthRejected = false;
+        try {
+          execMethod.invoke(
+              gm,
+              lowerOp,
+              Map.of(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "Unicode超额12",
+                  "gold", "10"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          twelfthRejected =
+              ite.getCause() instanceof IllegalArgumentException iae
+                  && "mail_quota_exceeded".equals(iae.getMessage());
+        }
+        ok(twelfthRejected, "üoperator 变体第 12 次发信同样必须抛出 mail_quota_exceeded");
+
+        try (var conn = qDb.open()) {
+          ok(
+              AdminSupport.scalar(conn, "SELECT COUNT(*) FROM track2_mail") == 10L,
+              "超额拒绝后零新邮件写入，总计 10 封");
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE actor='üoperator'")
+                  == 10L,
+              "p9_gm_mail_dispatches.actor 应持久化为规范化小写键 üoperator");
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_admin_audit_log "
+                          + "WHERE action='send_mail_denied' AND actor='Üoperator'")
+                  == 1L,
+              "Üoperator 超额拒绝应记录保留原始展示名的 send_mail_denied 审计");
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_admin_audit_log "
+                          + "WHERE action='send_mail_denied' AND actor='üoperator'")
+                  == 1L,
+              "üoperator 变体超额拒绝同样记录 send_mail_denied 审计");
+          ok(LiveGmOperator.verifyAuditChain(conn), "非 ASCII 发信配额测试后审计链完整");
+        }
+      } finally {
+        gm.close();
+        engine.close();
+      }
+    }
+  }
+
+  private static void verifyUnbanResetsRiskRegistryIsolated(Path dir) throws Exception {
+    Path dbAPath = dir.resolve("fp4-reset-a.db");
+    Path dbBPath = dir.resolve("fp4-reset-b.db");
+    try (Database dbA = new Database(dbAPath.toString());
+        Database dbB = new Database(dbBPath.toString())) {
+      var policy = FairPlayEnforcementEngine.Policy.standard();
+      long baseMs = System.currentTimeMillis();
+
+      // Accumulate account "fp4_player" in dbA to AUTO_SUSPEND (12 soft signals)
+      var lowSpeed = new Signal(Signal.Kind.SPEED, 34, 1200, 1000, false);
+      FairPlayEnforcementEngine.Decision suspendDecision = null;
+      for (int i = 0; i < 12; i++) {
+        var engA = FairPlayRiskRegistry.engineFor(dbA, "fp4_player", 40_001L, policy);
+        suspendDecision = engA.assessMonotonic(40_001L, baseMs + i * 5_000L, lowSpeed);
+      }
+      ok(
+          suspendDecision != null
+              && suspendDecision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND,
+          "FP-4 setup reaches AUTO_SUSPEND after 12 violations");
+      long banIdA =
+          FairPlayBanStore.enforceDecision(dbA, null, suspendDecision, "fp4_player", "", true);
+      ok(banIdA > 0, "FP-4 AUTO_SUSPEND ban persisted in dbA");
+      ok(FairPlayRiskRegistry.size(dbA) == 1, "FP-4 dbA risk registry has 1 entry before unban");
+
+      // Populate same account in independent dbB to verify isolation
+      var engB = FairPlayRiskRegistry.engineFor(dbB, "fp4_player", 40_001L, policy);
+      engB.assessMonotonic(40_001L, baseMs, lowSpeed);
+      ok(FairPlayRiskRegistry.size(dbB) == 1, "FP-4 dbB risk registry has 1 entry");
+
+      // GM unbans fp4_player in dbA
+      try (var connA = dbA.open()) {
+        ok(FairPlayBanStore.unban(connA, banIdA, "gm"), "FP-4 unban succeeds in dbA");
+      }
+      ok(
+          FairPlayRiskRegistry.size(dbA) == 0,
+          "FP-4 unban clears dbA FairPlayRiskRegistry entry");
+      ok(
+          FairPlayRiskRegistry.size(dbB) == 1,
+          "FP-4 unban in dbA does not affect independent dbB risk registry");
+
+      // 2 minutes later, single SPEED(34) signal in dbA must be OBSERVE, not QUARANTINE/AUTO_SUSPEND
+      var engAfterUnban = FairPlayRiskRegistry.engineFor(dbA, "fp4_player", 40_001L, policy);
+      var afterDecision =
+          engAfterUnban.assessMonotonic(40_001L, baseMs + 12 * 5_000L + 120_000L, lowSpeed);
+      ok(
+          afterDecision.grade() == FairPlayEnforcementEngine.Grade.OBSERVE,
+          "FP-4 post-unban single SPEED(34) grades OBSERVE got=" + afterDecision.grade());
+      long secondaryBanId =
+          FairPlayBanStore.enforceDecision(dbA, null, afterDecision, "fp4_player", "", true);
+      ok(
+          secondaryBanId == 0L && !FairPlayBanStore.isBanned(dbA, "fp4_player", 40_001L, ""),
+          "FP-4 post-unban low-risk signal does not trigger secondary ban");
+
+      // Also verify CHARACTER target unban resets char:<id> in FairPlayRiskRegistry
+      var charEng = FairPlayRiskRegistry.engineFor(dbA, "", 40_002L, policy);
+      var charDec = charEng.assessMonotonic(40_002L, baseMs, CombatConsistencyValidator.damage(50_000, 1_000));
+      long charBanId = FairPlayBanStore.enforceDecision(dbA, null, charDec, "", "", true);
+      ok(charBanId > 0 && FairPlayRiskRegistry.size(dbA) == 2, "FP-4 char ban & registry active");
+      try (var connA = dbA.open()) {
+        ok(FairPlayBanStore.unban(connA, charBanId, "gm"), "FP-4 char unban succeeds");
+      }
+      ok(
+          FairPlayRiskRegistry.size(dbA) == 1,
+          "FP-4 char unban resets char:<id> entry while preserving other account entry");
+    }
+  }
+
+  private static void verifyAtomicPolicySnapshotConcurrency(Path dir, SessionManager sessions)
+      throws Exception {
+    Path dbFile = dir.resolve("atomic-policy-snapshot.db");
+    var bindMethod = ServerTuning.class.getDeclaredMethod("bind", Database.class, ServerTuning.class);
+    bindMethod.setAccessible(true);
+    var removeMethod = ServerTuning.class.getDeclaredMethod("remove", Database.class);
+    removeMethod.setAccessible(true);
+    var replaceMethod = ServerTuning.class.getDeclaredMethod("replaceSnapshot", Map.class);
+    replaceMethod.setAccessible(true);
+
+    Map<String, Double> lowThresholds =
+        Map.of(
+            "observe", 10.0,
+            "correct", 20.0,
+            "quarantine", 30.0,
+            "suspend", 40.0,
+            "enforce", 0.0);
+    Map<String, Double> highThresholds =
+        Map.of(
+            "observe", 100.0,
+            "correct", 200.0,
+            "quarantine", 300.0,
+            "suspend", 400.0,
+            "enforce", 0.0);
+
+    try (Database snapDb = new Database(dbFile.toString())) {
+      snapDb.applySchema();
+      var tuning = new ServerTuning();
+      replaceMethod.invoke(tuning, lowThresholds);
+      bindMethod.invoke(null, snapDb, tuning);
+      var stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+      var writerErrors = new ConcurrentLinkedQueue<Throwable>();
+      Thread writer =
+          new Thread(
+              () -> {
+                boolean flip = false;
+                while (!stop.get()) {
+                  try {
+                    replaceMethod.invoke(tuning, flip ? highThresholds : lowThresholds);
+                    flip = !flip;
+                  } catch (Throwable ex) {
+                    writerErrors.add(ex);
+                    break;
+                  }
+                }
+              });
+      writer.start();
+
+      Session geoSession = new Session(sessions.nextId(), null, Stage.GAME);
+      geoSession.account("atomic_geo_tester");
+      geoSession.characterId(7001);
+      int tornPolicyCount = 0;
+      int silentBypassCount = 0;
+      try {
+        for (int i = 0; i < 40_000; i++) {
+          try {
+            FairPlayEnforcementEngine.Policy p = FairPlayReportBridge.policyFor(snapDb);
+            boolean matchesLow =
+                p.watch() == 10.0
+                    && p.correct() == 20.0
+                    && p.quarantine() == 30.0
+                    && p.suspend() == 40.0;
+            boolean matchesHigh =
+                p.watch() == 100.0
+                    && p.correct() == 200.0
+                    && p.quarantine() == 300.0
+                    && p.suspend() == 400.0;
+            if (!matchesLow && !matchesHigh) {
+              tornPolicyCount++;
+            }
+          } catch (IllegalArgumentException ex) {
+            tornPolicyCount++;
+          }
+        }
+        for (int i = 0; i < 1_000; i++) {
+          Signal sig = FairPlayReportBridge.recordGeometryViolation(snapDb, geoSession);
+          if (sig == null || sig.allowedEvent()) {
+            silentBypassCount++;
+          }
+        }
+      } finally {
+        stop.set(true);
+        writer.join(5_000);
+        FairPlayReportBridge.clear(geoSession);
+        removeMethod.invoke(null, snapDb);
+      }
+      ok(writerErrors.isEmpty(), "snapshot writer had zero errors: " + writerErrors);
+      ok(tornPolicyCount == 0, "atomic policyFor observed zero torn snapshots got=" + tornPolicyCount);
+      ok(
+          silentBypassCount == 0,
+          "recordGeometryViolation observed zero Signal.OK silent bypasses got=" + silentBypassCount);
+    }
+  }
+
+  private static void verifyReadOnlyDbFailSafeKick(Path dir, SessionManager sessions)
+      throws Exception {
+    Path dbFile = dir.resolve("readonly-kick.db");
+    try (Database seedDb = new Database(dbFile.toString())) {
+      seedDb.applySchema();
+      try (var conn = seedDb.open()) {
+        FairPlayBanStore.ensureSchema(conn);
+        FairPlayEnforcementEngine.createJournal(conn);
+      }
+    }
+    String prevEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    try (Database roDb = Database.readOnlySnapshot(dbFile, SoloBalance.VANILLA)) {
+      ok(roDb.isReadOnlySnapshot(), "opened true read-only snapshot database");
+
+      // 1. FairPlayReportBridge: enforce=true + QUARANTINE on read-only DB kicks & records observation
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      EmbeddedChannel bridgeChannel = new EmbeddedChannel();
+      Session bridgeSession = new Session(sessions.nextId(), bridgeChannel, Stage.GAME);
+      bridgeSession.account("ro_bridge_cheater");
+      bridgeSession.characterId(8101);
+      long obsBefore = SessionObservations.revision(roDb);
+      Signal geoSig = FairPlayReportBridge.recordGeometryViolation(roDb, bridgeSession);
+      ok(
+          geoSig != null && !geoSig.allowedEvent(),
+          "read-only DB geometry violation returns non-OK signal");
+      ok(
+          SessionObservations.revision(roDb) > obsBefore,
+          "read-only DB failure still increments SessionObservations");
+      ok(
+          !FairPlayBanStore.isBanned(roDb, "ro_bridge_cheater", 8101L, ""),
+          "read-only DB write failed as expected (no ban persisted)");
+      ok(bridgeSession.isRevoked(), "read-only DB QUARANTINE revokes bridge session");
+      ok(!bridgeChannel.isOpen(), "read-only DB QUARANTINE closes bridge channel");
+      FairPlayReportBridge.clear(bridgeSession);
+
+      // 2. StageProjectileContact: enforce=true + AUTO_SUSPEND on read-only DB kicks & records observation
+      EmbeddedChannel contactChannel = new EmbeddedChannel();
+      Session contactSession = new Session(sessions.nextId(), contactChannel, Stage.GAME);
+      contactSession.account("ro_contact_cheater");
+      contactSession.characterId(8102);
+      contactSession.playerSerial(1000);
+      var room = new org.jfzr.protocol.StageCombatState();
+      var combatDbField = org.jfzr.protocol.StageCombatState.class.getDeclaredField("combatDb");
+      combatDbField.setAccessible(true);
+      combatDbField.set(room, roDb);
+      room.monsterHp(9001, 1000.0);
+      long contactObsBefore = SessionObservations.revision(roDb);
+      boolean accepted =
+          room.validateClientDamageClaim(
+              contactSession, 9001, 1000, 99_999.0, false, 600.0, (op, body) -> {});
+      ok(!accepted, "read-only DB tampered damage claim rejected");
+      ok(
+          SessionObservations.revision(roDb) > contactObsBefore,
+          "read-only DB StageProjectileContact increments SessionObservations");
+      ok(
+          !FairPlayBanStore.isBanned(roDb, "ro_contact_cheater", 8102L, ""),
+          "read-only DB contact write failed as expected (no ban persisted)");
+      ok(contactSession.isRevoked(), "read-only DB AUTO_SUSPEND revokes contact session");
+      ok(!contactChannel.isOpen(), "read-only DB AUTO_SUSPEND closes contact channel");
+
+      // 3. Negative guard: enforce=false must NOT kick session on read-only DB
+      System.setProperty("jfzr.p9.fairplayEnforce", "false");
+      EmbeddedChannel observeChannel = new EmbeddedChannel();
+      Session observeSession = new Session(sessions.nextId(), observeChannel, Stage.GAME);
+      observeSession.account("ro_observe_only");
+      observeSession.characterId(8103);
+      long obsOnlyBefore = SessionObservations.revision(roDb);
+      FairPlayReportBridge.recordGeometryViolation(roDb, observeSession);
+      ok(
+          SessionObservations.revision(roDb) > obsOnlyBefore,
+          "enforce=false still records observation on read-only DB");
+      ok(!observeSession.isRevoked(), "enforce=false does not revoke session");
+      ok(observeChannel.isOpen(), "enforce=false does not close channel");
+      observeChannel.close();
+      FairPlayReportBridge.clear(observeSession);
+    } finally {
+      if (prevEnforce == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevEnforce);
+      }
+    }
+  }
+
+  private static void verifyEditQuotaRestartRollbackAndExpiryConsistency(
+      Path dir, SessionManager sessions) throws Exception {
+    var client = HttpClient.newHttpClient();
+    String prevReqCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxRequests");
+    String prevGoldCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
+    String prevCashCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
+    try {
+      System.setProperty("jfzr.p9.gmEditSuperAdminMaxRequests", "3");
+      System.setProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", "50000");
+      System.setProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta", "10000");
+
+      // 1. Rolled-back edit_character transactions must not deduct quota ([N06])
+      Path rollbackDbFile = dir.resolve("edit-quota-rollback.db");
+      try (Database rbDb = new Database(rollbackDbFile.toString())) {
+        rbDb.applySchema();
+        org.jfzr.data.EquipmentMigration.apply(rbDb);
+        seedFixture(rbDb);
+
+        try (var plane =
+            new AdminControlPlane(
+                rbDb,
+                sessions,
+                0,
+                Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+                true)) {
+          String base = "http://127.0.0.1:" + plane.port();
+          var loginRes =
+              post(
+                  client,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+          ok(loginRes.statusCode() == 200, "edit quota rollback admin login 200");
+          String cookie = extractCookie(loginRes);
+          String csrf = extractJsonString(loginRes.body(), "csrf");
+
+          try (var conn = rbDb.open()) {
+            AdminSupport.update(
+                conn,
+                "CREATE TRIGGER test_fail_edit_char_audit "
+                    + "BEFORE INSERT ON p9_admin_audit_log "
+                    + "WHEN NEW.action = 'edit_character' "
+                    + "BEGIN SELECT RAISE(ABORT, 'injected_edit_commit_failure'); END");
+          }
+          try {
+            for (int i = 1; i <= 4; i++) {
+              var failRes =
+                  post(
+                      client,
+                      base + "/api/gm",
+                      cookie,
+                      csrf,
+                      form("action", "edit_character", "id", "10", "gold", "45000"));
+              ok(failRes.statusCode() >= 500, "triggered rollback edit_character fails at i=" + i);
+            }
+            try (var conn = rbDb.open()) {
+              ok(
+                  AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5000L,
+                  "rolled-back edit_character leaves character gold unchanged at 5000");
+            }
+            ok(
+                countRowsIfTableExists(rbDb, "p9_gm_character_edit_quota") == 0,
+                "rolled-back edit_character leaves zero quota rows");
+          } finally {
+            try (var conn = rbDb.open()) {
+              AdminSupport.update(conn, "DROP TRIGGER IF EXISTS test_fail_edit_char_audit");
+            }
+          }
+
+          var leg1 =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "45000"));
+          ok(leg1.statusCode() == 200, "legitimate edit #1 succeeds after rollbacks (no false quota_exceeded)");
+          var leg2 =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "46000"));
+          ok(leg2.statusCode() == 200, "legitimate edit #2 succeeds after rollbacks");
+          var leg3 =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "47000"));
+          ok(leg3.statusCode() == 200, "legitimate edit #3 succeeds after rollbacks");
+          var over4 =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "48000"));
+          ok(
+              over4.statusCode() == 400,
+              "4th edit_character rejected 400 after 3 committed edits");
+          try (var conn = rbDb.open()) {
+            ok(
+                AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 47000L,
+                "4th quota-rejected edit leaves gold unchanged at 47000");
+            var deniedRows =
+                AdminSupport.rows(
+                    conn,
+                    "SELECT actor,after_json FROM p9_admin_audit_log "
+                        + "WHERE action='edit_character_denied' ORDER BY id DESC LIMIT 1");
+            ok(
+                !deniedRows.isEmpty()
+                    && "admin".equals(deniedRows.getFirst().get("actor"))
+                    && String.valueOf(deniedRows.getFirst().get("after_json"))
+                        .contains("edit_quota_exceeded"),
+                "4th edit rejection audited with edit_quota_exceeded");
+          }
+        }
+      }
+
+      // 2. Edit quota persists across AdminControlPlane / LiveGmOperator restart
+      // 3. Edit quota automatically recovers after 10-minute window expiry and prunes expired rows
+      Path restartDbFile = dir.resolve("edit-quota-restart.db");
+      try (Database quotaDb = new Database(restartDbFile.toString())) {
+        quotaDb.applySchema();
+        org.jfzr.data.EquipmentMigration.apply(quotaDb);
+        seedFixture(quotaDb);
+
+        try (var plane1 =
+            new AdminControlPlane(
+                quotaDb,
+                sessions,
+                0,
+                Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+                true)) {
+          String base = "http://127.0.0.1:" + plane1.port();
+          var loginRes =
+              post(
+                  client,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+          ok(loginRes.statusCode() == 200, "edit quota restart admin login #1 200");
+          String cookie = extractCookie(loginRes);
+          String csrf = extractJsonString(loginRes.body(), "csrf");
+          for (int i = 1; i <= 3; i++) {
+            var res =
+                post(
+                    client,
+                    base + "/api/gm",
+                    cookie,
+                    csrf,
+                    form("action", "edit_character", "id", "10", "gold", Long.toString(5000L + i * 100L)));
+            ok(res.statusCode() == 200, "pre-restart edit_character ok at i=" + i);
+          }
+        }
+
+        try (var plane2 =
+            new AdminControlPlane(
+                quotaDb,
+                sessions,
+                0,
+                Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+                true)) {
+          String base = "http://127.0.0.1:" + plane2.port();
+          var loginRes =
+              post(
+                  client,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+          ok(loginRes.statusCode() == 200, "edit quota restart admin login #2 200");
+          String cookie = extractCookie(loginRes);
+          String csrf = extractJsonString(loginRes.body(), "csrf");
+
+          var deniedRes =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "5400"));
+          ok(
+              deniedRes.statusCode() == 400,
+              "post-restart 4th edit_character rejected 400 by persisted quota");
+          try (var conn = quotaDb.open()) {
+            ok(
+                AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5300L,
+                "post-restart quota denial leaves gold unchanged at 5300");
+            var deniedRows =
+                AdminSupport.rows(
+                    conn,
+                    "SELECT actor,after_json FROM p9_admin_audit_log "
+                        + "WHERE action='edit_character_denied' ORDER BY id DESC LIMIT 1");
+            ok(
+                !deniedRows.isEmpty()
+                    && "admin".equals(deniedRows.getFirst().get("actor"))
+                    && String.valueOf(deniedRows.getFirst().get("after_json"))
+                        .contains("edit_quota_exceeded"),
+                "post-restart edit quota denial wrote edit_character_denied audit");
+            ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after edit quota restart denial");
+
+            // Age all quota rows beyond the 600s window to verify automatic recovery & cleanup
+            AdminSupport.update(
+                conn, "UPDATE p9_gm_character_edit_quota SET at_sec = at_sec - 601");
+          }
+
+          var recoveredRes =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "5400"));
+          ok(
+              recoveredRes.statusCode() == 200 && recoveredRes.body().contains("\"ok\":true"),
+              "edit_character succeeds automatically after 10-minute quota window expires");
+          try (var conn = quotaDb.open()) {
+            ok(
+                AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5400L,
+                "post-expiry edit_character updated gold to 5400");
+            ok(
+                AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_gm_character_edit_quota") == 1L,
+                "expired quota rows pruned on subsequent edit_character commit");
+          }
+        }
+      }
+    } finally {
+      if (prevReqCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxRequests");
+      else System.setProperty("jfzr.p9.gmEditSuperAdminMaxRequests", prevReqCap);
+      if (prevGoldCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
+      else System.setProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", prevGoldCap);
+      if (prevCashCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
+      else System.setProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta", prevCashCap);
+    }
+  }
+
+  private static void verifyDualChainIntegrityAuditAndFailFast(Path dir, SessionManager sessions)
+      throws Exception {
+    Path integrityDbFile = dir.resolve("dual-chain-integrity.db");
+    java.util.function.Supplier<Map<String, char[]>> freshSecrets =
+        () -> Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    try (Database idb = new Database(integrityDbFile.toString())) {
+      idb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(idb);
+      seedFixture(idb);
+      LiveGmOperator.grantGmRole(idb, "player1", "GM_OPERATOR", "admin");
+
+      Session gmSession = new Session(sessions.nextId(), null, Stage.GAME);
+      gmSession.account("player1");
+      gmSession.characterId(10);
+
+      try (var plane = new AdminControlPlane(idb, sessions, 0, freshSecrets.get(), true)) {
+        var fp = new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+        var dec = fp.assess(20L, 8_000_000L, CombatConsistencyValidator.damage(50_000, 1_000));
+        long banId =
+            FairPlayBanStore.enforceDecision(
+                idb, sessions, dec, "Player2 ", "::ffff:10.0.9.8", true);
+        ok(banId > 0, "integrity test enforceDecision persisted ban");
+        try (var conn = idb.open()) {
+          var row =
+              AdminSupport.rows(
+                      conn,
+                      "SELECT account,ip,ban_id,digest_ver FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1")
+                  .getFirst();
+          ok("player2".equals(row.get("account")), "enforceDecision normalizes evidence account");
+          ok("10.0.9.8".equals(row.get("ip")), "enforceDecision normalizes IPv4-mapped IPv6");
+          ok(((Number) row.get("ban_id")).longValue() == banId, "enforceDecision binds ban_id");
+          ok(((Number) row.get("digest_ver")).intValue() == 2, "enforceDecision writes digest_ver=2");
+        }
+        var okAudit = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm audit");
+        ok(
+            Boolean.TRUE.equals(okAudit.get("evidenceChainOk"))
+                && Boolean.TRUE.equals(okAudit.get("auditChainOk")),
+            "healthy DB /gm audit reports both chains ok");
+      }
+
+      // Offline tamper evidence chain
+      try (var conn = idb.open()) {
+        AdminSupport.update(conn, "DROP TRIGGER p9_evidence_no_UPDATE");
+        AdminSupport.update(conn, "UPDATE p9_fairplay_evidence SET ip='9.9.9.9' WHERE id=1");
+      }
+
+      // Default mode starts up (non-blocking) and /gm audit detects tampered evidence chain
+      try (var plane = new AdminControlPlane(idb, sessions, 0, freshSecrets.get(), true)) {
+        var tamperedAudit = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm audit");
+        ok(
+            Boolean.FALSE.equals(tamperedAudit.get("evidenceChainOk"))
+                && Boolean.TRUE.equals(tamperedAudit.get("auditChainOk")),
+            "/gm audit detects offline evidence chain tamper");
+      }
+
+      // Fail-fast mode blocks startup when integrity check fails
+      System.setProperty("jfzr.p9.integrityFailFast", "true");
+      boolean blocked = false;
+      try (var ignored = new AdminControlPlane(idb, sessions, 0, freshSecrets.get(), true)) {
+        ok(false, "integrityFailFast should block startup on tampered DB");
+      } catch (IllegalStateException expected) {
+        blocked = true;
+      } finally {
+        System.clearProperty("jfzr.p9.integrityFailFast");
+      }
+      ok(blocked, "integrityFailFast=true blocks startup on tampered evidence chain");
+
+      // Offline tamper audit chain with backdated timestamp
+      try (var conn = idb.open()) {
+        AdminSupport.update(conn, "DROP TRIGGER p9_gm_audit_no_UPDATE");
+        AdminSupport.update(conn, "UPDATE p9_admin_audit_log SET at=1 WHERE id=1");
+        ok(!LiveGmOperator.verifyAuditChain(conn), "offline tampered audit chain fails verifyAuditChain");
+      }
+      try (var plane = new AdminControlPlane(idb, sessions, 0, freshSecrets.get(), true)) {
+        var bothTampered = LiveGmOperator.dispatchInGameGmCommand(gmSession, "/gm audit");
+        ok(
+            Boolean.FALSE.equals(bothTampered.get("evidenceChainOk"))
+                && Boolean.FALSE.equals(bothTampered.get("auditChainOk")),
+            "/gm audit detects both tampered chains");
+      }
+    }
+  }
+
+  private static void verifyUnicodeLegacyDataMigration(Path dir) throws Exception {
+    Class<?> dataOpsClass = Class.forName("org.jfzr.admin.GmDataOperations");
+    var ensureSchemaMethod =
+        dataOpsClass.getDeclaredMethod("ensureSchema", java.sql.Connection.class);
+    ensureSchemaMethod.setAccessible(true);
+
+    Path legacyDbPath = dir.resolve("unicode-legacy-migration.db");
+    try (Database legacyDb = new Database(legacyDbPath.toString());
+        var conn = legacyDb.open()) {
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE p9_gm_roles("
+              + "account TEXT PRIMARY KEY, "
+              + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+              + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE p9_gm_mail_dispatches("
+              + "mail_id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, actor TEXT NOT NULL, "
+              + "batch_milestone INTEGER NOT NULL, sent_at INTEGER NOT NULL, recalled_at INTEGER)");
+
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('Ülegacy','SUPER_ADMIN',1500,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('Édup','SUPER_ADMIN',1000,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('édup','VIEWER',1000,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_mail_dispatches(mail_id,owner,actor,batch_milestone,sent_at) "
+              + "VALUES(1,10,'Üop',-100,1700000000)");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_mail_dispatches(mail_id,owner,actor,batch_milestone,sent_at) "
+              + "VALUES(2,10,'Üop',-101,1700000001)");
+
+      ensureSchemaMethod.invoke(null, conn);
+      // 再次调用验证幂等性
+      ensureSchemaMethod.invoke(null, conn);
+
+      var legacyRows =
+          AdminSupport.rows(conn, "SELECT account, role FROM p9_gm_roles WHERE account='ülegacy'");
+      ok(
+          legacyRows.size() == 1 && "SUPER_ADMIN".equals(legacyRows.getFirst().get("role")),
+          "历史非 ASCII 角色 Ülegacy 应规范化为 ülegacy");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_gm_roles WHERE account='Ülegacy'")
+              == 0L,
+          "规范化后不应残留未折叠键 Ülegacy");
+
+      var dupRows =
+          AdminSupport.rows(conn, "SELECT account, role FROM p9_gm_roles WHERE account='édup'");
+      ok(
+          dupRows.size() == 1 && "VIEWER".equals(dupRows.getFirst().get("role")),
+          "历史非 ASCII 重复键 Édup/édup 同时间戳应按保守降权规则保留 VIEWER");
+
+      ok(
+          AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE actor='üop'")
+              == 2L,
+          "历史发信记录 actor=Üop 应批量规范化为 üop");
+      ok(
+          AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE actor='Üop'")
+              == 0L,
+          "规范化后不应残留 actor=Üop");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                      + "AND name='idx_p9_gm_mail_dispatches_actor_sent_exact'")
+              == 1L,
+          "应创建精确索引 idx_p9_gm_mail_dispatches_actor_sent_exact");
+    }
+  }
+
+  private static void verifyConcurrentEphemeralBackupsSerialized(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbFile = dir.resolve("ephemeral-concurrent-backup.db");
+    var client = HttpClient.newHttpClient();
+    try (Database concurrentDb = new Database(dbFile.toString())) {
+      concurrentDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(concurrentDb);
+      seedFixture(concurrentDb);
+      try (var plane =
+          new AdminControlPlane(
+              concurrentDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "concurrent backup admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        var startGate = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+          Callable<HttpResponse<String>> task =
+              () -> {
+                startGate.await(5, TimeUnit.SECONDS);
+                return post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+              };
+          Future<HttpResponse<String>> f1 = pool.submit(task);
+          Future<HttpResponse<String>> f2 = pool.submit(task);
+          startGate.countDown();
+          HttpResponse<String> r1 = f1.get(30, TimeUnit.SECONDS);
+          HttpResponse<String> r2 = f2.get(30, TimeUnit.SECONDS);
+          ok(
+              r1.statusCode() == 200 && r1.body().contains("\"ok\":true"),
+              "concurrent ephemeral backup #1 ok got=" + r1.statusCode() + " " + r1.body());
+          ok(
+              r2.statusCode() == 200 && r2.body().contains("\"ok\":true"),
+              "concurrent ephemeral backup #2 ok got=" + r2.statusCode() + " " + r2.body());
+          String m1 = extractJsonString(r1.body(), "manifest");
+          String m2 = extractJsonString(r2.body(), "manifest");
+          ok(
+              m1 != null && m2 != null && m1.endsWith(".idx") && m2.endsWith(".idx") && !m1.equals(m2),
+              "concurrent ephemeral backups produced two distinct manifests");
+        } finally {
+          pool.shutdownNow();
+        }
+        try (var conn = concurrentDb.open()) {
+          long reqCount =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='backup_requested' AND target='guardian:ephemeral'");
+          long doneCount =
+              AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='backup'");
+          ok(reqCount == 2 && doneCount == 2, "concurrent ephemeral backups audited 2+2 rows");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after concurrent backups");
+        }
+      }
+    }
+  }
+
+  private static void verifyBackupAuditFailClosedZeroDiskSideEffects(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbFile = dir.resolve("audit-failclosed-backup.db");
+    Path guardDir = dbFile.resolveSibling(dbFile.getFileName() + ".guard");
+    var client = HttpClient.newHttpClient();
+    try (Database fcDb = new Database(dbFile.toString())) {
+      fcDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(fcDb);
+      seedFixture(fcDb);
+      try (var plane =
+          new AdminControlPlane(
+              fcDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "fail-closed backup admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        // Baseline backup so .guard/ already has an existing .idx file
+        var baseRes = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+        ok(baseRes.statusCode() == 200, "baseline backup before trigger ok");
+        Set<String> idxBefore = listGuardIdxFiles(guardDir);
+        ok(idxBefore.size() == 1, "baseline .guard/ has 1 .idx file");
+
+        try (var conn = fcDb.open()) {
+          AdminSupport.update(
+              conn,
+              "CREATE TRIGGER test_fail_backup_requested "
+                  + "BEFORE INSERT ON p9_admin_audit_log "
+                  + "WHEN NEW.action = 'backup_requested' "
+                  + "BEGIN SELECT RAISE(ABORT, 'injected_backup_requested_failure'); END");
+        }
+        try {
+          var failRes = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+          ok(
+              failRes.statusCode() >= 500,
+              "backup fails closed when backup_requested audit fails got=" + failRes.statusCode());
+          Set<String> idxAfterFail = listGuardIdxFiles(guardDir);
+          ok(
+              idxAfterFail.equals(idxBefore),
+              "zero disk .idx changes when Phase 1 audit fails before="
+                  + idxBefore
+                  + " after="
+                  + idxAfterFail);
+        } finally {
+          try (var conn = fcDb.open()) {
+            AdminSupport.update(conn, "DROP TRIGGER IF EXISTS test_fail_backup_requested");
+          }
+        }
+
+        // After removing trigger, normal backup succeeds and writes chained backup_requested + backup
+        var recoverRes = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+        ok(
+            recoverRes.statusCode() == 200 && recoverRes.body().contains("\"ok\":true"),
+            "backup recovers after trigger removed got=" + recoverRes.statusCode());
+        String recoveredManifest = extractJsonString(recoverRes.body(), "manifest");
+        Set<String> idxAfterRecover = listGuardIdxFiles(guardDir);
+        ok(
+            idxAfterRecover.size() == idxBefore.size() + 1 && idxAfterRecover.contains(recoveredManifest),
+            "new .idx manifest written after trigger removed");
+        try (var conn = fcDb.open()) {
+          var reqRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT id,after_json FROM p9_admin_audit_log "
+                      + "WHERE action='backup_requested' ORDER BY id DESC LIMIT 1");
+          var doneRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT id,target,after_json FROM p9_admin_audit_log "
+                      + "WHERE action='backup' ORDER BY id DESC LIMIT 1");
+          ok(!reqRows.isEmpty() && !doneRows.isEmpty(), "recovered backup wrote both audit rows");
+          String reqId = extractJsonString(String.valueOf(reqRows.getFirst().get("after_json")), "requestId");
+          String doneReqId = extractJsonString(String.valueOf(doneRows.getFirst().get("after_json")), "requestId");
+          long reqIdNum = ((Number) reqRows.getFirst().get("id")).longValue();
+          long linkedStartId = extractJsonLong(String.valueOf(doneRows.getFirst().get("after_json")), "startAuditId");
+          ok(
+              reqId != null
+                  && reqId.equals(doneReqId)
+                  && reqIdNum == linkedStartId
+                  && recoveredManifest.equals(doneRows.getFirst().get("target")),
+              "recovered backup_requested and backup records are linked");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after fail-closed recovery");
+        }
+      }
+
+      // Verify Phase 2 snapshot failure writes backup_failed linked to backup_requested
+      SaveGuardianService closedGuard = new SaveGuardianService(fcDb.file(), 5);
+      closedGuard.close();
+      try (var plane =
+          new AdminControlPlane(
+              fcDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true,
+              closedGuard)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "backup_failed admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+        var snapFailRes = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+        ok(snapFailRes.statusCode() >= 500, "closed shared guardian snapshot fails with 500");
+        try (var conn = fcDb.open()) {
+          var failedRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT target,after_json FROM p9_admin_audit_log "
+                      + "WHERE action='backup_failed' ORDER BY id DESC LIMIT 1");
+          ok(
+              !failedRows.isEmpty()
+                  && "guardian:shared".equals(failedRows.getFirst().get("target"))
+                  && String.valueOf(failedRows.getFirst().get("after_json"))
+                      .contains("IllegalStateException"),
+              "Phase 2 snapshot failure persisted backup_failed audit");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after backup_failed");
+        }
+      }
+    }
+  }
+
+  private static void verifyUnauthFloodDoesNotStarveAuthRbacAudit(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbPath = dir.resolve("throttle-tier-isolation.db");
+    try (Database isoDb = new Database(dbPath.toString())) {
+      isoDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(isoDb);
+      seedFixture(isoDb);
+      var secrets =
+          Map.of(
+              "admin", "Adm1n-Strong#2026!LiveGM".toCharArray(),
+              "operator", "Oper-Strong#2026!LiveGM".toCharArray(),
+              "viewer", "View-Strong#2026!LiveGM".toCharArray());
+      try (var plane = new AdminControlPlane(isoDb, sessions, 0, secrets, true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var opClient = HttpClient.newHttpClient();
+        var viewerClient = HttpClient.newHttpClient();
+        var unauthClient = HttpClient.newHttpClient();
+
+        var opLogin =
+            post(
+                opClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(opLogin.statusCode() == 200, "isolation operator login 200");
+        String opCookie = extractCookie(opLogin);
+        String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+        var viewerLogin =
+            post(
+                viewerClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "viewer", "password", "View-Strong#2026!LiveGM"));
+        ok(viewerLogin.statusCode() == 200, "isolation viewer login 200");
+        String vCookie = extractCookie(viewerLogin);
+        String vCsrf = extractJsonString(viewerLogin.body(), "csrf");
+
+        // Flood 40 varying-path 401 probes and 40 varying-user login failures from the same IP.
+        for (int i = 0; i < 40; i++) {
+          var probeRes = get(unauthClient, base + "/api/probe/" + i, null);
+          ok(probeRes.statusCode() == 401, "unauth path probe returns 401 at i=" + i);
+        }
+        for (int i = 0; i < 40; i++) {
+          var loginFail =
+              post(
+                  unauthClient,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "probe_user_" + i, "password", "WrongPassword123!"));
+          ok(
+              loginFail.statusCode() == 401 || loginFail.statusCode() == 429,
+              "unauth login probe returns 401 or 429 at i=" + i + " got=" + loginFail.statusCode());
+        }
+
+        // Authenticated RBAC 403 denials must still be persisted without starvation.
+        var opRollback =
+            post(
+                opClient,
+                base + "/api/gm",
+                opCookie,
+                opCsrf,
+                form("action", "rollback", "token", "probe_rb_token"));
+        ok(opRollback.statusCode() == 403, "operator rollback denied 403 after unauth flood");
+
+        var viewerMail =
+            post(
+                viewerClient,
+                base + "/api/gm",
+                vCookie,
+                vCsrf,
+                form("action", "send_mail", "owner", "10", "title", "probe", "gold", "1"));
+        ok(viewerMail.statusCode() == 403, "viewer send_mail denied 403 after unauth flood");
+
+        try (var conn = isoDb.open()) {
+          long opRollbackAudited =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='operator' AND target='rollback:403'");
+          ok(
+              opRollbackAudited == 1,
+              "operator rollback 403 persisted after unauth flood, got=" + opRollbackAudited);
+
+          long viewerMailAudited =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='viewer' AND target='send_mail:403'");
+          ok(
+              viewerMailAudited == 1,
+              "viewer send_mail 403 persisted after unauth flood, got=" + viewerMailAudited);
+
+          long probeAuthDenied =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target LIKE '/api/probe/%:401'");
+          ok(
+              probeAuthDenied >= 1 && probeAuthDenied <= 3,
+              "40 varying-path unauth probes converged to <= 3 auth_denied rows, got="
+                  + probeAuthDenied);
+
+          long login401Denied =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target='login:401'");
+          long login429Denied =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='auth_denied' AND target='login:429'");
+          ok(
+              login401Denied >= 1 && login401Denied <= 3 && login429Denied <= 3,
+              "40 varying-user login failures converged to <= 3 per status, 401="
+                  + login401Denied
+                  + " 429="
+                  + login429Denied);
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after web flood isolation");
+        }
+
+        // In-game tier isolation: unauthorized player flood must not starve registered VIEWER GM denial.
+        LiveGmOperator.grantGmRole(isoDb, "low_gm_viewer", "VIEWER", "admin");
+        for (int i = 0; i < 25; i++) {
+          Session spammer = new Session(sessions.nextId(), null, Stage.GAME);
+          spammer.account("unauth_spam_" + i);
+          spammer.characterId(1000 + i);
+          var res = LiveGmOperator.dispatchInGameGmCommand(spammer, "/gm status");
+          ok(
+              Boolean.FALSE.equals(res.get("ok")) && "access_denied".equals(res.get("error")),
+              "in-game unauthorized player denied at i=" + i);
+        }
+        Session viewerGm = new Session(sessions.nextId(), null, Stage.GAME);
+        viewerGm.account("low_gm_viewer");
+        viewerGm.characterId(2000);
+        var viewerGmRes = LiveGmOperator.dispatchInGameGmCommand(viewerGm, "/gm status");
+        ok(
+            Boolean.FALSE.equals(viewerGmRes.get("ok"))
+                && "access_denied".equals(viewerGmRes.get("error")),
+            "in-game VIEWER GM denied on /gm status");
+        try (var conn = isoDb.open()) {
+          long viewerGmAudited =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='gm_denied' AND actor='low_gm_viewer'");
+          ok(
+              viewerGmAudited == 1,
+              "in-game VIEWER GM denial persisted despite unauthorized flood, got="
+                  + viewerGmAudited);
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after in-game flood isolation");
+        }
+      }
+    }
+  }
+
+  private static HttpResponse<String> postLauncher(
+      HttpClient httpClient, String url, String controlKey, String origin, String body)
+      throws Exception {
+    var builder =
+        HttpRequest.newBuilder(URI.create(url))
+            .header("Content-Type", "application/x-www-form-urlencoded");
+    if (controlKey != null) {
+      builder.header("X-JFZR-Control", controlKey);
+    }
+    if (origin != null) {
+      builder.header("Origin", origin);
+    }
+    return httpClient.send(
+        builder.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+        HttpResponse.BodyHandlers.ofString());
+  }
+
+  private static String buildSaltedSha256(String password) throws Exception {
+    byte[] salt = "launcher-test-salt".getBytes(StandardCharsets.UTF_8);
+    var sha = java.security.MessageDigest.getInstance("SHA-256");
+    sha.update(salt);
+    sha.update(password.getBytes(StandardCharsets.UTF_8));
+    return "sha256$"
+        + Base64.getEncoder().encodeToString(salt)
+        + "$"
+        + HexFormat.of().formatHex(sha.digest());
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, ?> inspectLauncherMap(LauncherApi launcher, String fieldName)
+      throws Exception {
+    var field = LauncherApi.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return (Map<String, ?>) field.get(launcher);
+  }
+
+  private static void verifyLauncherFairPlayBanSingleActiveAndLogout(Path dir) throws Exception {
+    Path dbFile = dir.resolve("launcher-fairplay-ban.db");
+    Path keyFile = dir.resolve("launcher-test.key");
+    String controlKey = "0123456789abcdef0123456789abcdef0123456789abcdef";
+    Files.writeString(keyFile, controlKey, StandardCharsets.UTF_8);
+
+    int port;
+    try (ServerSocket ss = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      port = ss.getLocalPort();
+    }
+
+    String prevKey = System.getProperty("jfzr.launcher.key");
+    String prevPort = System.getProperty("jfzr.launcher.port");
+    String prevEnabled = System.getProperty("jfzr.launcher.enabled");
+    System.setProperty("jfzr.launcher.key", keyFile.toString());
+    System.setProperty("jfzr.launcher.port", Integer.toString(port));
+    System.setProperty("jfzr.launcher.enabled", "true");
+
+    GameContext ctx = null;
+    try (Database launcherDb = new Database(dbFile.toString())) {
+      launcherDb.applySchema();
+      ServerConfig config = ServerConfig.load();
+      Constructor<GameContext> ctor =
+          GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, launcherDb);
+
+      try (LauncherApi launcher = new LauncherApi(ctx)) {
+        String base = "http://127.0.0.1:" + port;
+        var client = HttpClient.newHttpClient();
+        var sessionsMap = inspectLauncherMap(launcher, "sessions");
+        var ticketsMap = inspectLauncherMap(launcher, "tickets");
+        var localLaunchesMap = inspectLauncherMap(launcher, "localLaunches");
+
+        // 1a. FairPlayBanStore.ban() revokes active 24h session & ticket while account.banned stays 0
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/register",
+                        controlKey,
+                        null,
+                        form("account", "launcher_ban_user", "password", "Pass#2026"))
+                    .statusCode()
+                == 200,
+            "launcher_ban_user register 200");
+        var loginBanUser =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_ban_user", "password", "Pass#2026"));
+        ok(loginBanUser.statusCode() == 200, "launcher_ban_user login 200");
+        String banSession = extractJsonString(loginBanUser.body(), "session");
+        ok(banSession != null && sessionsMap.containsKey(banSession), "banSession stored in memory");
+
+        var ticketBeforeBan =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", banSession));
+        ok(ticketBeforeBan.statusCode() == 200, "ticket issued before FairPlay ban");
+        String banTicket = extractJsonString(ticketBeforeBan.body(), "ticket");
+        ok(banTicket != null && ticketsMap.containsKey(banTicket), "banTicket stored in memory");
+
+        try (var conn = launcherDb.open()) {
+          FairPlayBanStore.ban(
+              conn, "ACCOUNT", "launcher_ban_user", 3600, "fairplay_launcher_gap", "gm");
+          ok(
+              AdminSupport.scalar(
+                      conn, "SELECT banned FROM account WHERE LOWER(login)='launcher_ban_user'")
+                  == 0,
+              "account.banned remains 0 after FairPlayBanStore.ban");
+        }
+
+        ok(!sessionsMap.containsKey(banSession), "FairPlay ban listener evicted session");
+        ok(!ticketsMap.containsKey(banTicket), "FairPlay ban listener evicted ticket");
+        ok(
+            !localLaunchesMap.containsKey("launcher_ban_user"),
+            "FairPlay ban listener evicted localLaunches");
+        var ticketAfterBan =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", banSession));
+        ok(ticketAfterBan.statusCode() == 401, "/api/ticket returns 401 after FairPlay ban");
+        ok(
+            !LauncherApi.accept("launcher_ban_user", banTicket),
+            "LauncherApi.accept rejects ticket after FairPlay ban");
+
+        // 1b. Direct p9_fairplay_bans SQL insert (without callback) caught by accountsEnabled()
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/register",
+                        controlKey,
+                        null,
+                        form("account", "launcher_sql_ban", "password", "Pass#2026"))
+                    .statusCode()
+                == 200,
+            "launcher_sql_ban register 200");
+        var loginSqlBan =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_sql_ban", "password", "Pass#2026"));
+        ok(loginSqlBan.statusCode() == 200, "launcher_sql_ban login 200");
+        String sqlBanSession = extractJsonString(loginSqlBan.body(), "session");
+        var ticketSqlBefore =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", sqlBanSession));
+        ok(ticketSqlBefore.statusCode() == 200, "launcher_sql_ban ticket issued before SQL ban");
+        String sqlBanTicket = extractJsonString(ticketSqlBefore.body(), "ticket");
+
+        try (var conn = launcherDb.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+                  + "VALUES(1,0,'ACCOUNT','launcher_sql_ban','direct_sql_ban','gm',1)");
+        }
+        ok(sessionsMap.containsKey(sqlBanSession), "session still present before accountsEnabled check");
+        var ticketSqlAfter =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", sqlBanSession));
+        ok(ticketSqlAfter.statusCode() == 401, "/api/ticket returns 401 on direct p9_fairplay_bans row");
+        ok(
+            !sessionsMap.containsKey(sqlBanSession) && !ticketsMap.containsKey(sqlBanTicket),
+            "accountsEnabled evicted session and ticket on FairPlay ban");
+        ok(
+            !LauncherApi.accept("launcher_sql_ban", sqlBanTicket),
+            "LauncherApi.accept returns false for direct p9_fairplay_bans row");
+
+        // 1c. LauncherApi.accept() directly rejects & evicts when p9_fairplay_bans row appears post-ticket
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/register",
+                        controlKey,
+                        null,
+                        form("account", "launcher_accept_ban", "password", "Pass#2026"))
+                    .statusCode()
+                == 200,
+            "launcher_accept_ban register 200");
+        var loginAcceptBan =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_accept_ban", "password", "Pass#2026"));
+        String acceptBanSession = extractJsonString(loginAcceptBan.body(), "session");
+        String acceptBanTicket =
+            extractJsonString(
+                postLauncher(
+                        client,
+                        base + "/api/ticket",
+                        controlKey,
+                        null,
+                        form("session", acceptBanSession))
+                    .body(),
+                "ticket");
+        try (var conn = launcherDb.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+                  + "VALUES(1,0,'ACCOUNT','launcher_accept_ban','direct_accept_ban','gm',1)");
+        }
+        ok(
+            !LauncherApi.accept("launcher_accept_ban", acceptBanTicket),
+            "LauncherApi.accept returns false when p9_fairplay_bans active");
+        ok(
+            !sessionsMap.containsKey(acceptBanSession),
+            "LauncherApi.accept evicted active session on FairPlay ban");
+
+        // 2. Single account 5000 consecutive /api/login calls occupy exactly 1 session slot
+        try (var conn = launcherDb.open()) {
+          AdminSupport.update(
+              conn,
+              "INSERT INTO account(login,password_hash,publisher) VALUES(?,?,'tencent')",
+              "launcher_flood",
+              buildSaltedSha256("FloodPass#2026"));
+        }
+        int totalLogins = 5000;
+        int workers = 4;
+        ExecutorService loginPool = Executors.newFixedThreadPool(workers);
+        try {
+          List<Future<?>> futures = new ArrayList<>();
+          int perWorker = (totalLogins - 2) / workers;
+          for (int w = 0; w < workers; w++) {
+            final int workerId = w;
+            final int count =
+                (w == workers - 1) ? (totalLogins - 2 - perWorker * (workers - 1)) : perWorker;
+            futures.add(
+                loginPool.submit(
+                    () -> {
+                      var workerClient = HttpClient.newHttpClient();
+                      for (int i = 0; i < count; i++) {
+                        String acctName =
+                            ((i + workerId) % 2 == 0) ? "launcher_flood" : "Launcher_Flood";
+                        var res =
+                            postLauncher(
+                                workerClient,
+                                base + "/api/login",
+                                controlKey,
+                                null,
+                                form("account", acctName, "password", "FloodPass#2026"));
+                        if (res.statusCode() != 200) {
+                          throw new AssertionError(
+                              "5000-login failed worker="
+                                  + workerId
+                                  + " i="
+                                  + i
+                                  + " status="
+                                  + res.statusCode());
+                        }
+                      }
+                      return null;
+                    }));
+          }
+          for (Future<?> f : futures) {
+            f.get();
+          }
+        } finally {
+          loginPool.shutdownNow();
+        }
+        var penultimateLogin =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_flood", "password", "FloodPass#2026"));
+        ok(penultimateLogin.statusCode() == 200, "4999th login returns 200");
+        String previousSession = extractJsonString(penultimateLogin.body(), "session");
+        var finalLogin =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "Launcher_Flood", "password", "FloodPass#2026"));
+        ok(finalLogin.statusCode() == 200, "5000th login returns 200");
+        String latestSession = extractJsonString(finalLogin.body(), "session");
+        ok(sessionsMap.size() == 1, "5000 logins for one account occupy exactly 1 session slot");
+        ok(
+            previousSession != null
+                && postLauncher(
+                            client,
+                            base + "/api/ticket",
+                            controlKey,
+                            null,
+                            form("session", previousSession))
+                        .statusCode()
+                    == 401,
+            "previous replaced session rejected with 401");
+        ok(
+            latestSession != null
+                && postLauncher(
+                            client,
+                            base + "/api/ticket",
+                            controlKey,
+                            null,
+                            form("session", latestSession))
+                        .statusCode()
+                    == 200,
+            "latest session succeeds with 200");
+
+        // Second account still logs in and issues ticket normally
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/register",
+                        controlKey,
+                        null,
+                        form("account", "launcher_second", "password", "Second#2026"))
+                    .statusCode()
+                == 200,
+            "launcher_second register 200");
+        var secondLogin =
+            postLauncher(
+                client,
+                base + "/api/login",
+                controlKey,
+                null,
+                form("account", "launcher_second", "password", "Second#2026"));
+        ok(secondLogin.statusCode() == 200, "launcher_second login 200");
+        String secondSession = extractJsonString(secondLogin.body(), "session");
+        var secondTicketRes =
+            postLauncher(
+                client, base + "/api/ticket", controlKey, null, form("session", secondSession));
+        ok(secondTicketRes.statusCode() == 200, "launcher_second ticket 200");
+        String secondTicket = extractJsonString(secondTicketRes.body(), "ticket");
+        ok(sessionsMap.size() == 2, "two active accounts occupy 2 session slots");
+
+        // 3. /api/logout security guards, idempotency, and credential revocation
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/logout",
+                        "wrong-control-key",
+                        null,
+                        form("session", secondSession))
+                    .statusCode()
+                == 403,
+            "/api/logout rejects invalid X-JFZR-Control with 403");
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/logout",
+                        controlKey,
+                        "https://evil.example",
+                        form("session", secondSession))
+                    .statusCode()
+                == 403,
+            "/api/logout rejects Origin header with 403");
+        var logoutRes =
+            postLauncher(
+                client, base + "/api/logout", controlKey, null, form("session", secondSession));
+        ok(logoutRes.statusCode() == 200, "/api/logout returns 200");
+        var logoutAgain =
+            postLauncher(
+                client, base + "/api/logout", controlKey, null, form("session", secondSession));
+        ok(logoutAgain.statusCode() == 200, "repeated /api/logout is idempotent 200");
+        ok(
+            !sessionsMap.containsKey(secondSession) && !ticketsMap.containsKey(secondTicket),
+            "/api/logout removed session and associated ticket");
+        ok(
+            postLauncher(
+                        client,
+                        base + "/api/ticket",
+                        controlKey,
+                        null,
+                        form("session", secondSession))
+                    .statusCode()
+                == 401,
+            "/api/ticket returns 401 after /api/logout");
+        ok(
+            !LauncherApi.accept("launcher_second", secondTicket),
+            "LauncherApi.accept rejects ticket after /api/logout");
+      }
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      }
+      restoreProperty("jfzr.launcher.key", prevKey);
+      restoreProperty("jfzr.launcher.port", prevPort);
+      restoreProperty("jfzr.launcher.enabled", prevEnabled);
+    }
+  }
+
+  private static void restoreProperty(String key, String value) {
+    if (value == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, value);
     }
   }
 }

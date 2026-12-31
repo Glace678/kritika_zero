@@ -53,7 +53,7 @@ public final class SparringConsole {
     }
   }
 
-  private void abortRecording() {
+  void abortRecording() {
     if (room != null) {
       room.abortReplay();
     }

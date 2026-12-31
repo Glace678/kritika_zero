@@ -115,11 +115,11 @@ public final class PermanentVehicleCollection {
           """, scope.account(), owner) != 1) {
       throw new IllegalStateException("Vehicle mutation is available only to the isolated authored fixture");
     }
-    createTable(connection);
+    ensurePermanentVehicleTable(connection);
     transferRegistration(connection, scope, owner, source, vehicle, uid);
   }
 
-  private static void createTable(Connection connection) throws SQLException {
+  public static void ensurePermanentVehicleTable(Connection connection) throws SQLException {
     try (var statement = connection.createStatement()) {
       statement.execute("""
           CREATE TABLE IF NOT EXISTS p14_permanent_vehicle(
@@ -127,6 +127,21 @@ public final class PermanentVehicleCollection {
             vehicle_id TEXT NOT NULL, source_uid INTEGER NOT NULL UNIQUE,
             PRIMARY KEY(account_id,vehicle_id))
           """);
+    }
+  }
+
+  public static boolean hasAccountCascadeForeignKey(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("PRAGMA foreign_key_list('p14_permanent_vehicle')")) {
+      while (rows.next()) {
+        if ("account".equalsIgnoreCase(rows.getString("table"))
+            && "account_id".equalsIgnoreCase(rows.getString("from"))
+            && "id".equalsIgnoreCase(rows.getString("to"))
+            && "CASCADE".equalsIgnoreCase(rows.getString("on_delete"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 

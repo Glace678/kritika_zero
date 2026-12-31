@@ -48,6 +48,7 @@ public final class TownFullStackSaleRegression {
         wallet = runner.case4VaultMutualExclusion(db, observer, wallet);
         wallet = runner.case5LegacyUnjournaledTicket(db, observer, wallet);
         wallet = runner.case6PartialStackCompatibility(db, observer, wallet);
+        wallet = runner.case7PersonalBankPossessionLimit(db, observer, wallet);
         runner.audit(observer, wallet);
         System.out.printf(
             "{\"assertions\":%d,\"txRows\":%d,\"journalRows\":%d,\"wallet\":%d}%n",
@@ -94,9 +95,10 @@ public final class TownFullStackSaleRegression {
           """);
       sql.execute(
           """
-          INSERT INTO ItemInfo(row_id,Id,InventoryTab,Grade,MaxStackCount,SellPrice) VALUES
-            (1,'Mat_FullStack_01','MATERIAL_TAB','MIDDLE',999,120),
-            (2,'Eq_SingleSword_01','EQUIPMENT_TAB','LEGENDARY',1,750)
+          INSERT INTO ItemInfo(row_id,Id,InventoryTab,Grade,MaxStackCount,MaxPossessionLimit,SellPrice) VALUES
+            (1,'Mat_FullStack_01','MATERIAL_TAB','MIDDLE',999,9999,120),
+            (2,'Eq_SingleSword_01','EQUIPMENT_TAB','LEGENDARY',1,9999,750),
+            (3,'Eq_UniqueLimit1_01','EQUIPMENT_TAB','LEGENDARY',1,1,800)
           """);
       sql.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT,tab_value INTEGER,scope TEXT)");
       sql.execute(
@@ -290,6 +292,96 @@ public final class TownFullStackSaleRegression {
         txId(obs, "town-partial:restore:" + ticket + ":" + OWNER + ":" + VENDOR, 0xBF00) > 0,
         "case6 partial restore keeps town-partial key");
     return restored.wallet();
+  }
+
+  private long case7PersonalBankPossessionLimit(Database db, Connection obs, long wallet)
+      throws Exception {
+    System.clearProperty(VAULT_FLAG);
+    // 1. Minimal DB without p8_bank_item still enforces MaxPossessionLimit via character_inventory.
+    check(
+        scalar(obs, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p8_bank_item'")
+            == 0,
+        "case7 minimal DB starts without p8_bank_item");
+    insertBag(obs, 107L, 0, 6, 7008L, 3, 1);
+    long afterFirstSell = TownShopSync.sell(db, OWNER, VENDOR, 0, 6, 1);
+    check(afterFirstSell == wallet + 800L, "case7 minimal sell wallet");
+    long firstTicket = latestTicket(obs);
+    insertBag(obs, 108L, 0, 7, 7009L, 3, 1);
+    var buyBack = new BuyBackService(db);
+    assertBuyBackRejected(buyBack, firstTicket);
+    check(scalar(obs, "SELECT gold FROM game_character WHERE id=?", OWNER) == afterFirstSell,
+        "case7 minimal rejected restore keeps wallet");
+    check(scalar(obs, "SELECT count(*) FROM track2_merchant_sale WHERE id=?", firstTicket) == 1,
+        "case7 minimal rejected restore keeps ticket");
+    UnifiedGameLedgerRepository.update(obs, "DELETE FROM character_inventory WHERE id=?", 108L);
+    var minimalRestored = buyBack.restore(OWNER, VENDOR, firstTicket);
+    check(minimalRestored.wallet() == wallet, "case7 minimal restore succeeds after bag cleared");
+
+    // 2. With p8_bank_item(category=0), personal bank copy blocks buyback without mutating gold/ticket.
+    try (var st = obs.createStatement()) {
+      st.execute(
+          """
+          CREATE TABLE IF NOT EXISTS p8_bank_item (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_id INTEGER NOT NULL,
+            category INTEGER NOT NULL,
+            page INTEGER NOT NULL CHECK(page >= 0 AND page < 6),
+            slot INTEGER NOT NULL CHECK(slot >= 0 AND slot < 48),
+            item_row_id INTEGER NOT NULL,
+            item_id TEXT NOT NULL,
+            stack_count INTEGER NOT NULL CHECK(stack_count > 0),
+            enhance_level INTEGER NOT NULL DEFAULT 0,
+            grade TEXT NOT NULL DEFAULT '',
+            durability REAL NOT NULL DEFAULT 0,
+            option_choice TEXT NOT NULL DEFAULT '',
+            UNIQUE (owner_id, category, page, slot)
+          )
+          """);
+    }
+    long afterBankSell = TownShopSync.sell(db, OWNER, VENDOR, 0, minimalRestored.slot(), 1);
+    check(afterBankSell == wallet + 800L, "case7 bank sell wallet");
+    long bankTicket = latestTicket(obs);
+    UnifiedGameLedgerRepository.update(
+        obs,
+        "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count)"
+            + " VALUES(?,0,0,0,3,'Eq_UniqueLimit1_01',1)",
+        OWNER);
+    long txBefore = scalar(obs, TX_COUNT);
+    long rowsBefore = scalar(obs, JOURNAL_COUNT);
+    assertBuyBackRejected(buyBack, bankTicket);
+    check(scalar(obs, "SELECT gold FROM game_character WHERE id=?", OWNER) == afterBankSell,
+        "case7 bank-blocked restore keeps wallet unchanged");
+    check(scalar(obs, "SELECT count(*) FROM track2_merchant_sale WHERE id=?", bankTicket) == 1,
+        "case7 bank-blocked restore keeps sale ticket");
+    check(scalar(obs, TX_COUNT) == txBefore && scalar(obs, JOURNAL_COUNT) == rowsBefore,
+        "case7 bank-blocked restore writes no ledger rows");
+
+    // 3. Removing personal bank record allows normal buyback.
+    UnifiedGameLedgerRepository.update(
+        obs,
+        "DELETE FROM p8_bank_item WHERE owner_id=? AND category=0 AND item_id='Eq_UniqueLimit1_01'",
+        OWNER);
+    var restored = buyBack.restore(OWNER, VENDOR, bankTicket);
+    check(restored.wallet() == wallet, "case7 restore succeeds after personal bank cleared");
+    check(
+        scalar(
+                obs,
+                "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id='Eq_UniqueLimit1_01'",
+                OWNER)
+            == 1,
+        "case7 unique item restored to inventory");
+    return restored.wallet();
+  }
+
+  private void assertBuyBackRejected(BuyBackService buyBack, long ticket) throws Exception {
+    try {
+      buyBack.restore(OWNER, VENDOR, ticket);
+      throw new AssertionError("expected buyback rejection for MaxPossessionLimit=1");
+    } catch (IllegalArgumentException expected) {
+      check(
+          "Item definition or quantity limit changed".equals(expected.getMessage()),
+          "unexpected buyback rejection message: " + expected.getMessage());
+    }
   }
 
   private void audit(Connection obs, long wallet) throws SQLException {

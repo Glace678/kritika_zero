@@ -21,6 +21,7 @@ public final class Phase10FluidLiveRegression {
         testContactAndSamples(live, zones);
         testCapacityAndClock(live, zones);
         testMinimumResidencyProtection(zones);
+        testZeroSpeedAndDryCellPrecheck();
         System.out.println("{\"case\":\"live_patch_adapter\",\"passed\":true,\"patch_cap\":2,"
                 + "\"max_substeps_per_patch_per_advance\":4,\"snapshot_sample_cap\":256}");
     }
@@ -135,6 +136,60 @@ public final class Phase10FluidLiveRegression {
                 .isPresent(), "new window admits immediately after idle expiry");
         check(guarded.stats().evictions() == 3 && guarded.stats().residentPatches() == 1,
                 "no eviction needed when capacity is available");
+    }
+
+    private static Zone zoneWithDepth(String map, int x, int y, double depth) {
+        return new Zone(map, List.of(new Vec(x, depth, y), new Vec(x + 1, depth, y),
+                new Vec(x + 1, depth, y + 1), new Vec(x, depth, y + 1)), 0.0, 1.2, 0.3);
+    }
+
+    private static void testZeroSpeedAndDryCellPrecheck() {
+        List<Zone> zones = new ArrayList<>();
+        for (int w = 0; w < 5; w++) {
+            zones.add(zoneWithDepth("precheck", w * 64, 0, 0.4));
+        }
+        Zone dryInFirst = zoneWithDepth("precheck", 1, 0, 1e-9);
+        Zone drySixth = zoneWithDepth("precheck", 5 * 64, 0, 1e-9);
+        zones.add(dryInFirst);
+        zones.add(drySixth);
+
+        LiveWaterPatches live = new LiveWaterPatches(NavTerrain.fromZones(zones), 4);
+        Vec horiz = new Vec(4.0, 0.0, 0.0);
+        live.advance(START);
+        for (int w = 0; w < 4; w++) {
+            Zone z = zones.get(w);
+            check(live.contact(z, point(z), horiz, WaterInteraction.Action.STEP, START).isPresent(),
+                    "initial four wet patches admitted");
+        }
+        check(live.stats().residentPatches() == 4 && live.stats().evictions() == 0,
+                "four active patches saturated without eviction");
+
+        Zone fifth = zones.get(4);
+        check(live.contact(fifth, point(fifth), new Vec(0.0, -4.5, 0.0), WaterInteraction.Action.STEP,
+                START + 50_000_000L).isEmpty(), "pure vertical velocity must return empty");
+        check(live.contact(fifth, point(fifth), Vec.ZERO, WaterInteraction.Action.STEP,
+                START + 100_000_000L).isEmpty(), "zero velocity must return empty");
+        check(live.stats().residentPatches() == 4 && live.stats().evictions() == 0,
+                "zero horizontal speed on 5th window must not evict");
+        check(live.sample(fifth, point(fifth)).isEmpty(), "5th window must not be allocated on zero speed");
+        for (int w = 0; w < 4; w++) {
+            check(live.sample(zones.get(w), point(zones.get(w))).isPresent(),
+                    "existing active patch preserved after zero-speed contact");
+        }
+
+        check(drySixth.wade(point(drySixth)), "dry sixth tile still satisfies wade envelope");
+        check(live.contact(drySixth, point(drySixth), horiz, WaterInteraction.Action.STEP,
+                START + 150_000_000L).isEmpty(), "dry new window must return empty");
+        check(live.stats().residentPatches() == 4 && live.stats().evictions() == 0,
+                "dry new window must not evict active patches");
+
+        check(live.contact(zones.get(0), point(zones.get(0)), Vec.ZERO, WaterInteraction.Action.STEP,
+                START + 2_000_000_000L).isEmpty(), "zero speed on resident returns empty");
+        check(live.contact(dryInFirst, point(dryInFirst), horiz, WaterInteraction.Action.STEP,
+                START + 2_500_000_000L).isEmpty(), "dry cell on resident returns empty");
+        live.advance(START + 3_100_000_000L);
+        check(live.stats().residentPatches() == 0 && live.stats().evictions() == 4,
+                "zero-speed and dry-cell contacts must not refresh lastContact keep-alive");
     }
 
     private static Vec point(Zone zone) {

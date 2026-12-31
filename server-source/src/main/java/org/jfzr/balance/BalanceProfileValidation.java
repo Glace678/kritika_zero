@@ -5,6 +5,10 @@
 
 package org.jfzr.balance;
 
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 
 final class BalanceProfileValidation {
   private static final double MAX_CRIT_MULTIPLIER = 10.0;
@@ -78,5 +82,28 @@ final class BalanceProfileValidation {
     if (!Double.isFinite(autoGoldVariance) || autoGoldVariance < 0 || autoGoldVariance > 0.5) {
       throw new IllegalArgumentException("autoGoldVariance");
     }
+  }
+
+  static Map<String, SingleplayerBalanceProfile.DifficultyScale> normalizeDifficulties(
+      Map<String, SingleplayerBalanceProfile.DifficultyScale> difficulties) {
+    Objects.requireNonNull(difficulties, "difficulties");
+    Map<String, SingleplayerBalanceProfile.DifficultyScale> normalized =
+        new LinkedHashMap<>(difficulties.size());
+    for (Map.Entry<String, SingleplayerBalanceProfile.DifficultyScale> entry :
+        difficulties.entrySet()) {
+      String rawKey = entry.getKey();
+      if (rawKey == null || rawKey.isBlank()) {
+        throw new IllegalArgumentException("Difficulty key must not be null or blank");
+      }
+      SingleplayerBalanceProfile.DifficultyScale scale = entry.getValue();
+      if (scale == null) {
+        throw new IllegalArgumentException("Difficulty scale must not be null for: " + rawKey);
+      }
+      String key = rawKey.trim().toUpperCase(Locale.ROOT);
+      if (normalized.put(key, scale) != null) {
+        throw new IllegalArgumentException("Duplicate difficulty key after normalization: " + key);
+      }
+    }
+    return Map.copyOf(normalized);
   }
 }

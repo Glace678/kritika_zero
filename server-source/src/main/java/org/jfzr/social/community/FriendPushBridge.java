@@ -8,6 +8,9 @@ package org.jfzr.social.community;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,8 +23,12 @@ import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
 import org.jfzr.feature.P12SocialService.SocialPacketPusher;
 import org.jfzr.feature.P12SocialService.SocialPresenceLookup;
+import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,9 +41,25 @@ public final class FriendPushBridge {
   public static final int OP_S2C_INIT_FRIEND = 40550;
   public static final int OP_S2C_UPDATE_BEST_FRIEND_ONLINE = 65135;
 
+  public static final int FRIEND_INFO_TYPE16 = 17610;
+  public static final int FRIEND_APPLY_INFO_TYPE16 = 17668;
+  public static final int BLOCKING_INFO_TYPE16 = 25601;
+
+  private static final int LAST_UPDATE_DATE_TAG16 = 25232;
+  private static final int PRESENT_SEND_DATE_TIME_TAG16 = 26403;
+  private static final int DELETED_DATE_TIME_TAG16 = 42008;
+
   private static final Logger log = LoggerFactory.getLogger(FriendPushBridge.class);
 
   private FriendPushBridge() {}
+
+  public static long toAppleMicrosFromMillis(long epochMillis) {
+    if (epochMillis <= 0L) {
+      return 0L;
+    }
+    LocalDateTime utc = LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneOffset.UTC);
+    return LoginProtocolCodec.appleMicroseconds(utc);
+  }
 
   private record OnlineSnapshot(
       CommunityIdentity actor,
@@ -127,14 +150,13 @@ public final class FriendPushBridge {
       boolean value2,
       long value3) {
     Map<String, Object> fields = new LinkedHashMap<>();
-    fields.put("FriendName", friendName == null ? "" : friendName);
-    fields.put("ChangeType", changeType == null ? "" : changeType);
-    fields.put("Value1", value1 == null ? "" : value1);
+    fields.put("FriendName", safeText(friendName));
+    fields.put("ChangeType", safeText(changeType));
+    fields.put("Value1", safeText(value1));
     fields.put("Value2", value2);
     fields.put("Value3", value3);
-    byte[] payload = P12BinaryWireCodec.encodeS2c(OP_S2C_CHANGE_FRIEND_INFO, fields).body();
-    P12SocialService.socialPacketPusher().pushToCharacter(
-        targetCharId, OP_S2C_CHANGE_FRIEND_INFO, payload);
+    safePushToCharacter(
+        P12SocialService.socialPacketPusher(), targetCharId, OP_S2C_CHANGE_FRIEND_INFO, fields);
   }
 
   public static void pushChangeFriendApplyInfo(
@@ -142,32 +164,60 @@ public final class FriendPushBridge {
     Map<String, Object> fields = new LinkedHashMap<>();
     fields.put("OidFriend_Apply", oidApply);
     fields.put("ChangeType", changeType);
-    fields.put("Value1", value1 == null ? "" : value1);
-    byte[] payload = P12BinaryWireCodec.encodeS2c(OP_S2C_CHANGE_FRIEND_APPLY_INFO, fields).body();
-    P12SocialService.socialPacketPusher().pushToCharacter(
-        targetCharId, OP_S2C_CHANGE_FRIEND_APPLY_INFO, payload);
+    fields.put("Value1", safeText(value1));
+    safePushToCharacter(
+        P12SocialService.socialPacketPusher(), targetCharId, OP_S2C_CHANGE_FRIEND_APPLY_INFO, fields);
   }
 
   public static void pushBestFriendGiftCount(
       long targetAccountId, String targetLogin, String requesterLogin, int giftCount) {
     Map<String, Object> fields = new LinkedHashMap<>();
-    fields.put("TargetAccountId", targetLogin == null ? "" : targetLogin);
-    fields.put("RequesterAccountId", requesterLogin == null ? "" : requesterLogin);
+    fields.put("TargetAccountId", safeText(targetLogin));
+    fields.put("RequesterAccountId", safeText(requesterLogin));
     fields.put("GiftCount", Math.max(0, giftCount));
-    byte[] payload = P12BinaryWireCodec.encodeS2c(
-        OP_S2C_UPDATE_BEST_FRIEND_GIFT_COUNT, fields).body();
-    P12SocialService.socialPacketPusher().pushToAccount(
-        targetAccountId, OP_S2C_UPDATE_BEST_FRIEND_GIFT_COUNT, payload);
+    safePushToAccount(
+        P12SocialService.socialPacketPusher(),
+        targetAccountId,
+        OP_S2C_UPDATE_BEST_FRIEND_GIFT_COUNT,
+        fields);
   }
 
   public static void pushBestFriendOnline(
       long targetAccountId, String actorLogin, boolean online) {
     Map<String, Object> fields = new LinkedHashMap<>();
-    fields.put("TargetAccountId", actorLogin == null ? "" : actorLogin);
+    fields.put("TargetAccountId", safeText(actorLogin));
     fields.put("IsOnLine", online);
-    byte[] payload = P12BinaryWireCodec.encodeS2c(OP_S2C_UPDATE_BEST_FRIEND_ONLINE, fields).body();
-    P12SocialService.socialPacketPusher().pushToAccount(
-        targetAccountId, OP_S2C_UPDATE_BEST_FRIEND_ONLINE, payload);
+    safePushToAccount(
+        P12SocialService.socialPacketPusher(),
+        targetAccountId,
+        OP_S2C_UPDATE_BEST_FRIEND_ONLINE,
+        fields);
+  }
+
+  private static void safePushToCharacter(
+      SocialPacketPusher pusher, int targetCharId, int opcode, Map<String, Object> fields) {
+    if (pusher == null || targetCharId <= 0) {
+      return;
+    }
+    try {
+      byte[] payload = P12BinaryWireCodec.encodeS2c(opcode, fields).body();
+      pusher.pushToCharacter(targetCharId, opcode, payload);
+    } catch (RuntimeException failure) {
+      log.warn("[friend] push char={} op={} failed: {}", targetCharId, opcode, failure.getMessage());
+    }
+  }
+
+  private static void safePushToAccount(
+      SocialPacketPusher pusher, long targetAccountId, int opcode, Map<String, Object> fields) {
+    if (pusher == null || targetAccountId <= 0L) {
+      return;
+    }
+    try {
+      byte[] payload = P12BinaryWireCodec.encodeS2c(opcode, fields).body();
+      pusher.pushToAccount(targetAccountId, opcode, payload);
+    } catch (RuntimeException failure) {
+      log.warn("[friend] push account={} op={} failed: {}", targetAccountId, opcode, failure.getMessage());
+    }
   }
 
   private static void pushFriendSnapshots(
@@ -186,8 +236,7 @@ public final class FriendPushBridge {
       init.put("OnLine", live.isPresent());
       init.put("IsParty", live.map(OnlineCharacterPresence::inParty).orElse(false));
       init.put("PvpGradeNumber", live.map(OnlineCharacterPresence::pvpGradeNumber).orElse(0));
-      byte[] payload = P12BinaryWireCodec.encodeS2c(OP_S2C_INIT_FRIEND, init).body();
-      pusher.pushToCharacter(targetCharId, OP_S2C_INIT_FRIEND, payload);
+      safePushToCharacter(pusher, targetCharId, OP_S2C_INIT_FRIEND, init);
     }
     Map<String, Object> best = new LinkedHashMap<>();
     best.put("Result", 0);
@@ -207,8 +256,7 @@ public final class FriendPushBridge {
       best.put("Memo", "");
       best.put("IsOnLine", false);
     }
-    byte[] bestPayload = P12BinaryWireCodec.encodeS2c(OP_S2C_BEST_FRIEND_LIST, best).body();
-    pusher.pushToCharacter(targetCharId, OP_S2C_BEST_FRIEND_LIST, bestPayload);
+    safePushToCharacter(pusher, targetCharId, OP_S2C_BEST_FRIEND_LIST, best);
   }
 
   private static OnlineSnapshot readOnlineSnapshot(P12WaveStateDao dao, Session session) {
@@ -260,18 +308,18 @@ public final class FriendPushBridge {
     OnlineSnapshot snap = dao.runRead(conn -> {
       CommunityIdentity actor = CommunityIdentity.owner(conn, session);
       SocialBody.require(characterId == actor.characterId(), "character changed during operation");
+      if (!CommunityIdentity.hasTables(conn, "p12_friend_relation")) {
+        return new OnlineSnapshot(
+            actor, List.of(), Optional.empty(), new FriendQueries.OnlineNotifyTargets(List.of(), List.of()));
+      }
       List<FriendQueries.FriendRecord> friends = FriendLedger.listFriends(conn, actor.characterId());
       Optional<FriendQueries.BestFriendSnapshot> best =
           FriendLedger.findBestFriendSnapshot(conn, actor.accountId());
       return new OnlineSnapshot(actor, friends, best, new FriendQueries.OnlineNotifyTargets(
           List.of(), List.of()));
     });
-    List<Map<String, Object>> friendViews = new ArrayList<>(snap.friends().size());
-    for (FriendQueries.FriendRecord friend : snap.friends()) {
-      friendViews.add(toFriendInfoMap(friend, presence.findOnlineCharacter(friend.characterId())));
-    }
     overrides.put("Result", 0);
-    overrides.put("Friends", List.copyOf(friendViews));
+    overrides.put("Friends", encodeFriendInfos(snap.friends(), presence));
     snap.bestFriend().ifPresent(best -> overrides.put("BestFriend", best));
     pushFriendSnapshots(snap.actor().characterId(), snap.friends(), snap.bestFriend(),
         presence, P12SocialService.socialPacketPusher());
@@ -279,83 +327,125 @@ public final class FriendPushBridge {
 
   private static void handleFriendApplyInfosRead(
       P12WaveStateDao dao, int characterId, Session session, Map<String, Object> overrides) {
-    Map<String, List<Map<String, Object>>> data = dao.runRead(conn -> {
+    Map<String, ContainerPayload> data = dao.runRead(conn -> {
       CommunityIdentity actor = CommunityIdentity.owner(conn, session);
       SocialBody.require(characterId == actor.characterId(), "character changed during operation");
+      if (!CommunityIdentity.hasTables(conn, "p12_friend_relation")) {
+        ContainerPayload empty = ContainerPayload.arrayOf(List.of(), FRIEND_APPLY_INFO_TYPE16);
+        return Map.of("ReceivedRequests", empty, "SentRequests", empty);
+      }
       List<FriendQueries.FriendApplyRecord> incoming =
           FriendLedger.listIncomingFriendApplies(conn, actor.name());
       List<FriendQueries.FriendApplyRecord> outgoing =
           FriendLedger.listOutgoingFriendApplies(conn, actor.characterId(), actor.name());
       return Map.of(
-          "ReceivedRequests", toApplyMaps(incoming),
-          "SentRequests", toApplyMaps(outgoing));
+          "ReceivedRequests", encodeFriendApplyInfos(incoming),
+          "SentRequests", encodeFriendApplyInfos(outgoing));
     });
     overrides.put("Result", 0);
-    overrides.put("ReceivedRequests", data.get("ReceivedRequests"));
     overrides.put("SentRequests", data.get("SentRequests"));
+    overrides.put("ReceivedRequests", data.get("ReceivedRequests"));
   }
 
   private static void handleBlockingListRead(
       P12WaveStateDao dao, int characterId, Session session, Map<String, Object> overrides) {
-    List<Map<String, Object>> rows = dao.runRead(conn -> {
+    ContainerPayload rows = dao.runRead(conn -> {
       CommunityIdentity actor = CommunityIdentity.owner(conn, session);
       SocialBody.require(characterId == actor.characterId(), "character changed during operation");
-      List<FriendQueries.BlockingRecord> blocking = FriendLedger.listBlocking(conn, actor.characterId());
-      List<Map<String, Object>> mapped = new ArrayList<>(blocking.size());
-      for (FriendQueries.BlockingRecord item : blocking) {
-        Map<String, Object> view = new LinkedHashMap<>();
-        view.put("OidFriend_Block", item.oidBlock());
-        view.put("OidPlayer", (long) item.characterId());
-        view.put("CharacterName", item.characterName());
-        view.put("ClassName", item.className());
-        view.put("Level", item.level());
-        view.put("Memo", item.memo());
-        mapped.add(Map.copyOf(view));
+      if (!CommunityIdentity.hasTables(conn, "p12_friend_relation")) {
+        return ContainerPayload.arrayOf(List.of(), BLOCKING_INFO_TYPE16);
       }
-      return List.copyOf(mapped);
+      List<FriendQueries.BlockingRecord> blocking = FriendLedger.listBlocking(conn, actor.characterId());
+      return encodeBlockingInfos(blocking);
     });
     overrides.put("Result", 0);
     overrides.put("BlockingLists", rows);
   }
 
-  private static Map<String, Object> toFriendInfoMap(
-      FriendQueries.FriendRecord friend, Optional<OnlineCharacterPresence> live) {
-    Map<String, Object> view = new LinkedHashMap<>();
-    view.put("OidPlayer", (long) friend.characterId());
-    view.put("CharacterName", friend.characterName());
-    view.put("ChannelId", live.map(OnlineCharacterPresence::channelId).orElse(""));
-    view.put("ChannelName", live.map(OnlineCharacterPresence::channelName).orElse(""));
-    view.put("CurrentStageID", live.map(OnlineCharacterPresence::currentStageId).orElse(""));
-    view.put("ClassName", friend.className());
-    view.put("Memo", friend.memo());
-    view.put("Level", friend.level());
-    view.put("OnLine", live.isPresent());
-    view.put("IsParty", live.map(OnlineCharacterPresence::inParty).orElse(false));
-    view.put("RankValue1", 0L);
-    view.put("RankValue2", 0L);
-    view.put("LastUpdateDate", friend.updatedAt());
-    view.put("PvpGradeNumber", live.map(OnlineCharacterPresence::pvpGradeNumber).orElse(0));
-    view.put("OidFriend_Present_Send", 0L);
-    view.put("PresentSendDateTime", 0L);
-    view.put("OidFriend_Present_Receive", 0L);
-    view.put("IsOvercome", false);
-    return Map.copyOf(view);
+  private static ContainerPayload encodeFriendInfos(
+      List<FriendQueries.FriendRecord> friends, SocialPresenceLookup presence) {
+    if (friends == null || friends.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), FRIEND_INFO_TYPE16);
+    }
+    List<byte[]> items = new ArrayList<>(friends.size());
+    for (FriendQueries.FriendRecord friend : friends) {
+      items.add(encodeFriendInfo(friend, presence.findOnlineCharacter(friend.characterId())));
+    }
+    return ContainerPayload.arrayOf(items, FRIEND_INFO_TYPE16);
   }
 
-  private static List<Map<String, Object>> toApplyMaps(
+  private static byte[] encodeFriendInfo(
+      FriendQueries.FriendRecord friend, Optional<OnlineCharacterPresence> live) {
+    return new PacketWriter()
+        .u64((long) friend.characterId())
+        .bytes(RoleListBuilder.wstr(safeText(friend.characterName())))
+        .bytes(RoleListBuilder.wstr(live.map(OnlineCharacterPresence::channelId).orElse("")))
+        .bytes(RoleListBuilder.wstr(live.map(OnlineCharacterPresence::channelName).orElse("")))
+        .bytes(RoleListBuilder.wstr(live.map(OnlineCharacterPresence::currentStageId).orElse("")))
+        .bytes(RoleListBuilder.wstr(safeText(friend.className())))
+        .bytes(RoleListBuilder.wstr(safeText(friend.memo())))
+        .u32(friend.level())
+        .u8(live.isPresent() ? 1 : 0)
+        .u8(live.map(OnlineCharacterPresence::inParty).orElse(false) ? 1 : 0)
+        .u64(0L)
+        .u64(0L)
+        .u16(LAST_UPDATE_DATE_TAG16)
+        .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+        .u64(toAppleMicrosFromMillis(friend.updatedAt()))
+        .u32(live.map(OnlineCharacterPresence::pvpGradeNumber).orElse(0))
+        .u64(0L)
+        .u16(PRESENT_SEND_DATE_TIME_TAG16)
+        .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+        .u64(0L)
+        .u64(0L)
+        .u8(0)
+        .toByteArray();
+  }
+
+  private static ContainerPayload encodeFriendApplyInfos(
       List<FriendQueries.FriendApplyRecord> records) {
-    List<Map<String, Object>> mapped = new ArrayList<>(records.size());
-    for (FriendQueries.FriendApplyRecord item : records) {
-      Map<String, Object> view = new LinkedHashMap<>();
-      view.put("OidFriend_Apply", item.oidApply());
-      view.put("OidAccount", item.accountId());
-      view.put("OidPlayer", (long) item.characterId());
-      view.put("CharacterName", item.characterName());
-      view.put("ClassName", item.className());
-      view.put("Level", item.level());
-      view.put("IsOvercome", false);
-      mapped.add(Map.copyOf(view));
+    if (records == null || records.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), FRIEND_APPLY_INFO_TYPE16);
     }
-    return List.copyOf(mapped);
+    List<byte[]> items = new ArrayList<>(records.size());
+    for (FriendQueries.FriendApplyRecord item : records) {
+      items.add(
+          new PacketWriter()
+              .u64(item.oidApply())
+              .u64(item.accountId())
+              .u64((long) item.characterId())
+              .bytes(RoleListBuilder.wstr(safeText(item.characterName())))
+              .bytes(RoleListBuilder.wstr(safeText(item.className())))
+              .u32(item.level())
+              .u8(0)
+              .u16(DELETED_DATE_TIME_TAG16)
+              .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+              .u64(0L)
+              .toByteArray());
+    }
+    return ContainerPayload.arrayOf(items, FRIEND_APPLY_INFO_TYPE16);
+  }
+
+  private static ContainerPayload encodeBlockingInfos(List<FriendQueries.BlockingRecord> blocking) {
+    if (blocking == null || blocking.isEmpty()) {
+      return ContainerPayload.arrayOf(List.of(), BLOCKING_INFO_TYPE16);
+    }
+    List<byte[]> items = new ArrayList<>(blocking.size());
+    for (FriendQueries.BlockingRecord item : blocking) {
+      items.add(
+          new PacketWriter()
+              .u64(item.oidBlock())
+              .u64((long) item.characterId())
+              .bytes(RoleListBuilder.wstr(safeText(item.characterName())))
+              .bytes(RoleListBuilder.wstr(safeText(item.className())))
+              .u32(item.level())
+              .bytes(RoleListBuilder.wstr(safeText(item.memo())))
+              .toByteArray());
+    }
+    return ContainerPayload.arrayOf(items, BLOCKING_INFO_TYPE16);
+  }
+
+  private static String safeText(String text) {
+    return text == null ? "" : text;
   }
 }

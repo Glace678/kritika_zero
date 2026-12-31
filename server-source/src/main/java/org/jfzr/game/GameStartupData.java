@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.util.LinkedHashSet;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
+import java.util.function.Function;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.EquipmentMigration;
@@ -50,6 +51,11 @@ final class GameStartupData {
   }
 
   static GameContext openGameData(ServerConfig config) {
+    return openGameData(config, database -> new QuestRuntimeDao(database, true));
+  }
+
+  static GameContext openGameData(
+      ServerConfig config, Function<Database, QuestRuntimeDao> questLoader) {
     // Static stage/NPC XML and a migrated SQLite file share no mutable data.
     // Both must finish before publishing the view, creating handlers, or listening.
     var thread = Thread.ofVirtual().name("jfzr-stage-catalog").factory();
@@ -57,6 +63,8 @@ final class GameStartupData {
       var stages = CompletableFuture.supplyAsync(
           () -> WaveSpawner.prepareResourceRoot(config.effectiveResourceRoot()), reader);
       var database = new Database(config.databasePath(), config.soloBalance());
+      CompletableFuture<QuestRuntimeDao> quests = null;
+      CompletableFuture<GameContext> context = null;
       try {
         database.applySchema();
         org.jfzr.balance.SoloQuality.activate(database);
@@ -65,16 +73,46 @@ final class GameStartupData {
         FeatureSchema.apply(database, config.effectiveResourceRoot());
         MonsterLootSync.purgeExpiredCharactersSafely(database);
         // The quest index reads only committed migrated catalog rows. No session or listener exists yet.
-        var quests = CompletableFuture.supplyAsync(() -> new QuestRuntimeDao(database, true), reader);
-        var context = stages.thenApply(view -> new GameContext(config, database, view));
+        quests = CompletableFuture.supplyAsync(() -> questLoader.apply(database), reader);
+        context = stages.thenApply(view -> new GameContext(config, database, view));
         CompletableFuture.allOf(quests, context).join();
         var ready = context.join();
         ready.usePreloadedQuests(quests.join());
         return ready;
       } catch (RuntimeException | Error failure) {
-        database.close();
+        rollbackOpenGameData(stages, quests, context, database, failure);
         throw failure;
       }
+    }
+  }
+
+  private static void rollbackOpenGameData(
+      CompletableFuture<WaveSpawner.View> stages,
+      CompletableFuture<QuestRuntimeDao> quests,
+      CompletableFuture<GameContext> context,
+      Database database,
+      Throwable failure) {
+    if (quests != null && !quests.isDone()) {
+      quests.cancel(true);
+    }
+    if (context != null && context.isDone() && !context.isCompletedExceptionally()) {
+      try {
+        context.join().close();
+        return;
+      } catch (RuntimeException | Error closeFailure) {
+        failure.addSuppressed(closeFailure);
+      }
+    }
+    if (context != null && !context.isDone()) {
+      context.cancel(true);
+    }
+    if (!stages.isDone()) {
+      stages.cancel(true);
+    }
+    try {
+      database.close();
+    } catch (RuntimeException | Error closeFailure) {
+      failure.addSuppressed(closeFailure);
     }
   }
 }

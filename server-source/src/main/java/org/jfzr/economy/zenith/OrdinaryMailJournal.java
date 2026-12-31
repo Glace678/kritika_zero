@@ -21,8 +21,11 @@ public final class OrdinaryMailJournal {
   private static final int CLAIM = 0x3096;
   private static final int REFUND = 0x3097;
   private static final int EXCHANGE_CANCEL = 0x057A;
+  private static final int CASH_EXCHANGE_BUY_GOLD = 0xCB21;
   private static final int AUCTION_BUY = 0x3356;
+  private static final int AUCTION_CANCEL = 0x9E6C;
   private static final int BETTING_REWARD = 0xA89C;
+  private static final int EXCHANGE_SETTLE = 0xCB21;
 
   private static final String SEND_PROOF = """
       SELECT t.reason_opcode,j.source_account,j.sink_account,j.asset_type,j.item_uid,j.delta_amount,
@@ -39,12 +42,13 @@ public final class OrdinaryMailJournal {
       """;
   private static final String ESCROW_PREFIX = "escrow:mail:";
   private static final String ESCROW_PATTERN = "escrow:mail:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}";
+  private static final String CHARACTER_PATTERN = "character:[1-9][0-9]{0,18}";
 
   private static final String SINK_PROOF = """
       SELECT t.reason_opcode,j.source_account,j.sink_account,j.asset_type,j.item_uid,j.delta_amount,
              j.balance_after,j.pair_no,j.side,j.tx_id
         FROM economy_double_entry_journal j JOIN economy_ledger_tx t ON t.tx_id=j.tx_id
-       WHERE j.sink_account=? AND j.asset_type='GOLD' AND j.item_uid=0
+       WHERE j.sink_account=?
        ORDER BY j.tx_id,j.pair_no,j.side
       """;
 
@@ -86,7 +90,8 @@ public final class OrdinaryMailJournal {
       List<EscrowedItemSpec> items)
       throws SQLException {
     List<EscrowedItemSpec> safeItems = items == null ? List.of() : items;
-    require(gold > 0 || dia > 0L || !safeItems.isEmpty());
+    require(sender > 0L && recipient > 0L && sender != recipient && id > 0L);
+    require(gold >= 0 && dia >= 0L && (gold > 0 || dia > 0L || !safeItems.isEmpty()));
     var ledger = new UnifiedGameLedgerRepository(connection, SEND, key("send", recipient, id));
     String source = UnifiedGameLedgerRepository.player(sender);
     String sink = escrow(recipient, id);
@@ -118,17 +123,21 @@ public final class OrdinaryMailJournal {
     }
     String sink = escrow(recipient, mail.id());
     Map<Long, EscrowedItemSpec> byUid = indexItems(heldItems);
+    String sendKey = key("send", recipient, mail.id());
     BookedEscrow sendProof = readProof(
-        connection, key("send", recipient, mail.id()), SEND, recipient, mail, dia, byUid, false);
+        connection, sendKey, SEND, recipient, mail, dia, byUid, false);
     if (sendProof != null) {
       return sendProof;
+    }
+    if (hasTransaction(connection, sendKey)) {
+      return null;
     }
     BookedEscrow returnProof = readReturnProof(connection, recipient, mail, dia, byUid, sink);
     if (returnProof != null) {
       return returnProof;
     }
-    if (mail.gold() > 0 && hasValidSystemEscrowProof(connection, recipient, mail, sink)) {
-      return new BookedEscrow(sink, mail.gold(), 0L, List.of());
+    if (mail.gold() > 0 || dia > 0L || !byUid.isEmpty()) {
+      return readSystemEscrowProof(connection, recipient, mail, dia, byUid, sink);
     }
     return null;
   }
@@ -155,15 +164,21 @@ public final class OrdinaryMailJournal {
       boolean returnTransfer)
       throws SQLException {
     String sink = escrow(recipient, mail.id());
+    BookedEscrow booked;
     try (var query = connection.prepareStatement(SEND_PROOF)) {
       query.setString(1, requestKey);
       try (var rows = query.executeQuery()) {
         if (!rows.next()) {
           return null;
         }
-        return parseProofRows(rows, expectedOpcode, recipient, sink, mail, expectedDia, heldByUid, returnTransfer);
+        booked = parseProofRows(
+            rows, expectedOpcode, recipient, sink, mail, expectedDia, heldByUid, returnTransfer);
       }
     }
+    if (hasOutboundSettlement(connection, sink)) {
+      return null;
+    }
+    return booked;
   }
 
   private static BookedEscrow readReturnProof(
@@ -194,47 +209,100 @@ public final class OrdinaryMailJournal {
     return booked;
   }
 
-  private static boolean hasValidSystemEscrowProof(
-      Connection connection, long recipient, Message mail, String sink) throws SQLException {
+  private static BookedEscrow readSystemEscrowProof(
+      Connection connection,
+      long recipient,
+      Message mail,
+      long expectedDia,
+      Map<Long, EscrowedItemSpec> heldByUid,
+      String sink)
+      throws SQLException {
+    BookedEscrow booked;
     try (var query = connection.prepareStatement(SINK_PROOF)) {
       query.setString(1, sink);
       try (var rows = query.executeQuery()) {
         if (!rows.next()) {
-          return false;
+          return null;
         }
-        int opcode = rows.getInt(1);
-        String source = rows.getString(2);
-        int pairNo = rows.getInt(8);
-        long txId = rows.getLong(10);
-        require(mail.gold() > 0 && pairNo > 0 && isTrustedSystemSource(opcode, recipient, source, sink));
-        verifyLeg(rows, opcode, source, sink, "GOLD", 0L, -mail.gold(), pairNo, -1);
-        require(rows.next() && rows.getLong(10) == txId);
-        verifyLeg(rows, opcode, source, sink, "GOLD", 0L, mail.gold(), pairNo, 1);
-        require(rows.getLong(7) == mail.gold() && !rows.next());
+        booked = parseSystemProofRows(rows, recipient, sink, mail, expectedDia, heldByUid);
       }
     }
     require(!hasOutboundSettlement(connection, sink));
-    return true;
+    return booked;
   }
 
-  private static boolean isTrustedSystemSource(int opcode, long recipient, String source, String sink) {
-    if (source == null || source.equals(sink)) {
+  private static BookedEscrow parseSystemProofRows(
+      ResultSet rows,
+      long recipient,
+      String sink,
+      Message mail,
+      long expectedDia,
+      Map<Long, EscrowedItemSpec> heldByUid)
+      throws SQLException {
+    int opcode = rows.getInt(1);
+    String source = rows.getString(2);
+    long txId = rows.getLong(10);
+    var legs = new ArrayList<BookedItem>();
+    int lastPairNo = 0;
+    do {
+      int pairNo = rows.getInt(8);
+      require(rows.getLong(10) == txId && pairNo > lastPairNo);
+      lastPairNo = pairNo;
+      legs.add(readSystemPair(rows, opcode, recipient, source, sink, txId, pairNo));
+    } while (rows.next());
+    return buildBookedEscrow(sink, legs, mail, expectedDia, heldByUid);
+  }
+
+  private static BookedItem readSystemPair(
+      ResultSet rows, int opcode, long recipient, String source, String sink, long txId, int pairNo)
+      throws SQLException {
+    String asset = rows.getString(4);
+    long uid = rows.getLong(5);
+    int debitDelta = rows.getInt(6);
+    require(isTrustedSystemSource(opcode, recipient, source, sink, asset)
+        && debitDelta < 0 && debitDelta != Integer.MIN_VALUE);
+    int amount = -debitDelta;
+    verifyLeg(rows, opcode, source, sink, asset, uid, -amount, pairNo, -1);
+    require(rows.next() && rows.getLong(10) == txId);
+    verifyLeg(rows, opcode, source, sink, asset, uid, amount, pairNo, 1);
+    require(rows.getLong(7) == amount);
+    return new BookedItem(asset, uid, amount);
+  }
+
+  private static boolean isTrustedSystemSource(
+      int opcode, long recipient, String source, String sink, String asset) {
+    if (source == null || source.equals(sink) || asset == null) {
       return false;
     }
     if (opcode == EXCHANGE_CANCEL) {
-      return source.matches("exchange:[1-9][0-9]{0,18}");
+      return "GOLD".equals(asset) && source.matches("exchange:[1-9][0-9]{0,18}");
     }
-    if (opcode == REFUND) {
-      return source.matches(ESCROW_PATTERN);
+    if (opcode == CASH_EXCHANGE_BUY_GOLD) {
+      return ("DIA".equals(asset) || "GOLD".equals(asset))
+          && ((source.matches("character:[1-9][0-9]{0,18}")
+              && !source.equals(UnifiedGameLedgerRepository.player(recipient)))
+              || source.matches("escrow:cash:[1-9][0-9]{0,18}(:[1-9][0-9]{0,18})?"));
     }
     if (opcode == AUCTION_BUY) {
-      return source.matches("character:[1-9][0-9]{0,18}")
+      return "GOLD".equals(asset)
+          && source.matches("character:[1-9][0-9]{0,18}")
           && !source.equals(UnifiedGameLedgerRepository.player(recipient));
     }
+    if (opcode == AUCTION_CANCEL) {
+      return isItemAsset(asset) && source.matches("auction:[1-9][0-9]{0,18}");
+    }
+    if (opcode == REFUND) {
+      return ("GOLD".equals(asset) || "DIA".equals(asset) || isItemAsset(asset))
+          && source.matches(ESCROW_PATTERN);
+    }
     if (opcode == BETTING_REWARD) {
-      return source.matches("betting:round:[1-9][0-9]{0,18}");
+      return "GOLD".equals(asset) && source.matches("betting:round:[1-9][0-9]{0,18}");
     }
     return false;
+  }
+
+  private static boolean isItemAsset(String asset) {
+    return asset.startsWith("ITEM:") && asset.length() > 5;
   }
 
   private static boolean hasOutboundSettlement(Connection connection, String sink) throws SQLException {
@@ -267,13 +335,26 @@ public final class OrdinaryMailJournal {
       throws SQLException {
     String source = rows.getString(2);
     validateSource(source, recipient, sink, returnTransfer);
+    var legs = new ArrayList<BookedItem>();
+    int pairNo = 1;
+    do {
+      legs.add(readPair(rows, expectedOpcode, source, sink, pairNo++));
+    } while (rows.next());
+    return buildBookedEscrow(sink, legs, mail, expectedDia, heldByUid);
+  }
+
+  private static BookedEscrow buildBookedEscrow(
+      String sink,
+      List<BookedItem> legs,
+      Message mail,
+      long expectedDia,
+      Map<Long, EscrowedItemSpec> heldByUid)
+      throws SQLException {
     int bookedGold = 0;
     long bookedDia = 0L;
     var bookedItems = new ArrayList<BookedItem>();
     Set<Long> seenUids = new HashSet<>();
-    int pairNo = 1;
-    do {
-      BookedItem leg = readPair(rows, expectedOpcode, source, sink, pairNo++);
+    for (BookedItem leg : legs) {
       if ("GOLD".equals(leg.asset())) {
         require(leg.itemUid() == 0L && bookedGold == 0 && mail.gold() > 0 && leg.units() == mail.gold());
         bookedGold = leg.units();
@@ -284,7 +365,7 @@ public final class OrdinaryMailJournal {
         validateBookedItem(leg, heldByUid, seenUids);
         bookedItems.add(leg);
       }
-    } while (rows.next());
+    }
     require(bookedGold > 0 || bookedDia > 0L || !bookedItems.isEmpty());
     return new BookedEscrow(sink, bookedGold, bookedDia, List.copyOf(bookedItems));
   }
@@ -365,7 +446,9 @@ public final class OrdinaryMailJournal {
       long diaAfter)
       throws SQLException {
     require(booked != null && escrow(recipient, mail.id()).equals(booked.account()));
-    var ledger = new UnifiedGameLedgerRepository(connection, CLAIM, key("claim", recipient, mail.id()));
+    String requestKey = key("claim", recipient, mail.id());
+    requireUnsettledBeforeWrite(connection, requestKey, booked.account());
+    var ledger = new UnifiedGameLedgerRepository(connection, CLAIM, requestKey);
     String sink = UnifiedGameLedgerRepository.player(recipient);
     if (booked.gold() > 0) {
       ledger.transfer(booked.account(), sink, "GOLD", 0L, booked.gold(), 0L, goldAfter);
@@ -407,11 +490,13 @@ public final class OrdinaryMailJournal {
     require(origRecipient > 0L && origMailId > 0L && senderId > 0L && returnMailId > 0L
         && booked != null && escrow(origRecipient, origMailId).equals(booked.account()));
     String requestKey = key("return", origRecipient, origMailId);
+    String sink = escrow(senderId, returnMailId);
     if (hasLedger(connection) && hasTransaction(connection, requestKey)) {
+      verifyReturnReplay(connection, requestKey, booked, sink);
       return;
     }
+    requireUnsettledBeforeWrite(connection, requestKey, booked.account());
     var ledger = new UnifiedGameLedgerRepository(connection, REFUND, requestKey);
-    String sink = escrow(senderId, returnMailId);
     if (booked.gold() > 0) {
       ledger.transfer(booked.account(), sink, "GOLD", 0L, booked.gold(), 0L, booked.gold());
     }
@@ -433,6 +518,7 @@ public final class OrdinaryMailJournal {
     require(recipientId > 0L && mailId > 0L && booked != null
         && escrow(recipientId, mailId).equals(booked.account())
         && idempotencyKey != null && !idempotencyKey.isBlank());
+    requireUnsettledBeforeWrite(connection, idempotencyKey, booked.account());
     var ledger = new UnifiedGameLedgerRepository(connection, REFUND, idempotencyKey);
     if (booked.gold() > 0) {
       ledger.forfeitToOrphanEscrow(booked.account(), "GOLD", 0L, booked.gold());
@@ -458,6 +544,41 @@ public final class OrdinaryMailJournal {
     require(idempotencyKey != null && !idempotencyKey.isBlank());
     var ledger = new UnifiedGameLedgerRepository(connection, REFUND, idempotencyKey);
     ledger.forfeitToOrphanEscrow(escrow(recipientId, mailId), currency, amount);
+  }
+
+  private static void requireUnsettledBeforeWrite(
+      Connection connection, String requestKey, String escrowAccount) throws SQLException {
+    if (hasLedger(connection) && !hasTransaction(connection, requestKey)) {
+      require(!hasOutboundSettlement(connection, escrowAccount));
+    }
+  }
+
+  private static void verifyReturnReplay(
+      Connection connection, String requestKey, BookedEscrow booked, String sink)
+      throws SQLException {
+    require(booked.gold() >= 0 && booked.dia() >= 0L && booked.dia() <= Integer.MAX_VALUE);
+    var expected = new ArrayList<BookedItem>();
+    if (booked.gold() > 0) {
+      expected.add(new BookedItem("GOLD", 0L, booked.gold()));
+    }
+    if (booked.dia() > 0L) {
+      expected.add(new BookedItem("DIA", 0L, (int) booked.dia()));
+    }
+    if (booked.items() != null) {
+      expected.addAll(booked.items());
+    }
+    require(!expected.isEmpty());
+    var actual = new ArrayList<BookedItem>(expected.size());
+    try (var query = connection.prepareStatement(SEND_PROOF)) {
+      query.setString(1, requestKey);
+      try (var rows = query.executeQuery()) {
+        int pairNo = 1;
+        while (rows.next()) {
+          actual.add(readPair(rows, REFUND, booked.account(), sink, pairNo++));
+        }
+      }
+    }
+    require(actual.equals(expected));
   }
 
   private static void require(boolean condition) throws SQLException {

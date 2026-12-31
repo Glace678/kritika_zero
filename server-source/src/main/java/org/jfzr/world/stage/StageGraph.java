@@ -31,12 +31,21 @@ public record StageGraph(
     Map<String, Sector> sectors,
     List<Link> links) {
   public StageGraph {
+    if (timeAttackSeconds < 0) {
+      throw new IllegalArgumentException("Negative timeAttackSeconds: " + timeAttackSeconds);
+    }
+    if (fatalPlayerDeaths < 0) {
+      throw new IllegalArgumentException("Negative fatalPlayerDeaths: " + fatalPlayerDeaths);
+    }
     stageObjects = Set.copyOf(stageObjects);
     defendedObjects = Map.copyOf(defendedObjects);
     sectorDeadlines = Map.copyOf(sectorDeadlines);
     difficulties = Set.copyOf(difficulties);
     sectors = ordered(sectors);
     links = List.copyOf(links);
+    if (!sectors.isEmpty() && start != null && !start.isBlank() && !sectors.containsKey(start)) {
+      throw new IllegalArgumentException("Starting sector not found in stage sectors: " + start);
+    }
   }
 
   static <K, V> Map<K, V> ordered(Map<K, V> values) {
