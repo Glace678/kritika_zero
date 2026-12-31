@@ -199,6 +199,17 @@ public final class BuildcraftSynergyService {
     return evaluateWithArchetypes(inputs, appearance, List.of());
   }
 
+  public BuildSnapshot evaluateWithRules(
+      Map<Dimension, StatDelta> inputs,
+      AppearanceSpec appearance,
+      Set<String> equippedItemIds,
+      Set<String> equippedSkillIds,
+      List<ArchetypeRule> rules) {
+    List<ArchetypeActivation> activations =
+        evaluateArchetypes(equippedItemIds, equippedSkillIds, rules);
+    return evaluateWithArchetypes(inputs, appearance, activations);
+  }
+
   public List<ArchetypeActivation> evaluateArchetypes(
       Set<String> equippedItemIds, Set<String> equippedSkillIds, List<ArchetypeRule> rules) {
     if (equippedItemIds != null && equippedItemIds.size() > MAX_EQUIPPED_ITEMS) {
@@ -363,7 +374,7 @@ public final class BuildcraftSynergyService {
     double hp = 0.0;
     Set<String> appliedArchetypeIds = new LinkedHashSet<>();
     for (ArchetypeActivation act : activations) {
-      if (act == null || !act.activated() || act.appliedBonus() == null) {
+      if (act == null || !act.activated()) {
         continue;
       }
       String key = act.archetypeId().strip().toUpperCase(Locale.ROOT);
