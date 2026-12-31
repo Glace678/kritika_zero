@@ -19,6 +19,7 @@ import org.jfzr.session.Session;
 public final class PacketDriftCrossValidator {
   public static final int OPCODE_PACKET_SEND_STATISTICS = 0x38F0;
   public static final int OPCODE_DISCARDED_PACKETS = 0xD9D9;
+  private static final long DISCARD_WINDOW_MS = 10_000L;
 
   public record Config(
       long warmupMs,
@@ -79,6 +80,11 @@ public final class PacketDriftCrossValidator {
     long lastClientSentCount;
     long lastDiscardedRxFrames;
     long connectionEpochMs;
+    long clockWindowStartMs;
+    long accumulatedClientPeriodMs;
+    long discardWindowStartMs = -1L;
+    long windowServerFrames;
+    long windowDiscardedCount;
 
     SessionState(long connectionEpochMs) {
       this.connectionEpochMs = connectionEpochMs;
@@ -92,14 +98,38 @@ public final class PacketDriftCrossValidator {
       this.lastClientSentCount = 0L;
       this.lastDiscardedRxFrames = 0L;
       this.connectionEpochMs = newConnectionEpochMs;
+      this.clockWindowStartMs = 0L;
+      this.accumulatedClientPeriodMs = 0L;
+      this.discardWindowStartMs = -1L;
+      this.windowServerFrames = 0L;
+      this.windowDiscardedCount = 0L;
     }
 
     void recordStatsSample(long serverMs, long rxFrames, long rxBytes, long clientSent) {
+      this.lastServerMs = this.statsInitialized ? Math.max(this.lastServerMs, serverMs) : serverMs;
       this.statsInitialized = true;
-      this.lastServerMs = serverMs;
       this.lastServerRxFrames = rxFrames;
       this.lastServerRxBytes = rxBytes;
       this.lastClientSentCount = clientSent;
+    }
+
+    void resetClockWindow(long serverMs) {
+      this.clockWindowStartMs = serverMs;
+      this.accumulatedClientPeriodMs = 0L;
+    }
+
+    void accumulateDiscardWindow(long serverMs, long deltaFrames, long discarded) {
+      boolean expired =
+          this.discardWindowStartMs < 0L
+              || serverMs < this.discardWindowStartMs
+              || (serverMs - this.discardWindowStartMs) >= DISCARD_WINDOW_MS;
+      if (expired) {
+        this.discardWindowStartMs = serverMs;
+        this.windowServerFrames = 0L;
+        this.windowDiscardedCount = 0L;
+      }
+      this.windowServerFrames = saturatingAdd(this.windowServerFrames, deltaFrames);
+      this.windowDiscardedCount = saturatingAdd(this.windowDiscardedCount, discarded);
     }
 
     SampleSnapshot toSnapshot() {
@@ -180,10 +210,18 @@ public final class PacketDriftCrossValidator {
       }
       long deltaServerFrames = Math.max(0L, rxFrames - state.lastDiscardedRxFrames);
       state.lastDiscardedRxFrames = rxFrames;
-      if (discardedCount == 0L || isInConnectionWarmup(nowServerMs, connectedMs)) {
+      if (isInConnectionWarmup(nowServerMs, connectedMs)) {
         return Signal.OK;
       }
-      return evaluateDiscardedRate(deltaServerFrames, discardedCount);
+      state.accumulateDiscardWindow(nowServerMs, deltaServerFrames, discardedCount);
+      if (discardedCount == 0L) {
+        return Signal.OK;
+      }
+      Signal single = evaluateDiscardedRate(deltaServerFrames, discardedCount);
+      if (!single.allowedEvent()) {
+        return single;
+      }
+      return evaluateDiscardedRate(state.windowServerFrames, state.windowDiscardedCount);
     }
   }
 
@@ -225,6 +263,7 @@ public final class PacketDriftCrossValidator {
     }
     if (!state.statsInitialized || isInConnectionWarmup(nowServerMs, connectedMs)) {
       state.recordStatsSample(nowServerMs, rxFrames, rxBytes, clientSentCount);
+      state.resetClockWindow(nowServerMs);
       return Signal.OK;
     }
     if (clientSentCount < state.lastClientSentCount) {
@@ -234,11 +273,10 @@ public final class PacketDriftCrossValidator {
 
     long deltaServerFrames = Math.max(0L, rxFrames - state.lastServerRxFrames);
     long deltaClientSent = clientSentCount - state.lastClientSentCount;
-    long deltaServerMs = Math.max(0L, nowServerMs - state.lastServerMs);
     state.recordStatsSample(nowServerMs, rxFrames, rxBytes, clientSentCount);
 
     Signal clockSignal =
-        detectSpeedhack(deltaServerFrames, deltaClientSent, deltaServerMs, clientReportedPeriodMs);
+        detectSpeedhack(state, nowServerMs, deltaServerFrames, deltaClientSent, clientReportedPeriodMs);
     if (!clockSignal.allowedEvent()) {
       return clockSignal;
     }
@@ -246,21 +284,38 @@ public final class PacketDriftCrossValidator {
   }
 
   private Signal detectSpeedhack(
+      SessionState state,
+      long nowServerMs,
       long deltaServerFrames,
       long deltaClientSent,
-      long deltaServerMs,
       long clientReportedPeriodMs) {
+    Signal periodSignal = evaluateClockWindow(state, nowServerMs, clientReportedPeriodMs);
     double maxAllowedFrames = deltaClientSent * config.speedhackRatio;
     if (deltaServerFrames > config.allowedDropMargin && deltaServerFrames > maxAllowedFrames) {
       double bound = Math.max(1.0, maxAllowedFrames);
       return new Signal(Kind.CLOCK, config.clockWeight, deltaServerFrames, bound, false);
     }
-    if (clientReportedPeriodMs > 0L && deltaServerMs >= config.minSampleIntervalMs) {
-      double maxAllowedPeriod = deltaServerMs * config.clockSpeedupThreshold;
-      if (clientReportedPeriodMs > maxAllowedPeriod) {
-        return new Signal(
-            Kind.CLOCK, config.clockWeight, clientReportedPeriodMs, maxAllowedPeriod, false);
-      }
+    return periodSignal;
+  }
+
+  private Signal evaluateClockWindow(
+      SessionState state, long nowServerMs, long clientReportedPeriodMs) {
+    if (clientReportedPeriodMs > 0L) {
+      state.accumulatedClientPeriodMs =
+          saturatingAdd(state.accumulatedClientPeriodMs, clientReportedPeriodMs);
+    }
+    long elapsedClockMs = Math.max(0L, nowServerMs - state.clockWindowStartMs);
+    if (elapsedClockMs < config.minSampleIntervalMs) {
+      return Signal.OK;
+    }
+    long reportedPeriod = state.accumulatedClientPeriodMs;
+    state.resetClockWindow(Math.max(state.clockWindowStartMs, nowServerMs));
+    if (reportedPeriod <= 0L) {
+      return Signal.OK;
+    }
+    double maxAllowedPeriod = elapsedClockMs * config.clockSpeedupThreshold;
+    if (reportedPeriod > maxAllowedPeriod) {
+      return new Signal(Kind.CLOCK, config.clockWeight, reportedPeriod, maxAllowedPeriod, false);
     }
     return Signal.OK;
   }
@@ -281,11 +336,11 @@ public final class PacketDriftCrossValidator {
     if (discardedCount <= config.allowedDiscardedMargin) {
       return Signal.OK;
     }
-    long totalObserved = deltaServerFrames + discardedCount;
-    if (totalObserved <= 0L) {
+    double totalObserved = (double) deltaServerFrames + (double) discardedCount;
+    if (totalObserved <= 0.0) {
       return Signal.OK;
     }
-    double discardRate = (double) discardedCount / (double) totalObserved;
+    double discardRate = (double) discardedCount / totalObserved;
     if (discardRate > config.discardedRateThreshold) {
       return new Signal(
           Kind.RATE, config.discardedWeight, discardRate, config.discardedRateThreshold, false);
@@ -301,7 +356,20 @@ public final class PacketDriftCrossValidator {
   }
 
   private boolean isInConnectionWarmup(long nowServerMs, long connectedMs) {
-    return nowServerMs >= connectedMs && (nowServerMs - connectedMs) < config.warmupMs;
+    if (nowServerMs < connectedMs) {
+      return true;
+    }
+    return (nowServerMs - connectedMs) < config.warmupMs;
+  }
+
+  private static long saturatingAdd(long a, long b) {
+    if (b > 0L && a > Long.MAX_VALUE - b) {
+      return Long.MAX_VALUE;
+    }
+    if (b < 0L && a < Long.MIN_VALUE - b) {
+      return Long.MIN_VALUE;
+    }
+    return a + b;
   }
 
   private static String requireSessionId(Session session) {

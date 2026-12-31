@@ -8,6 +8,7 @@ import java.util.Set;
 import org.jfzr.expansion.l001.PacketDriftCrossValidator;
 import org.jfzr.expansion.l001.SecurityHashWhitelist;
 import org.jfzr.expansion.l001.SecurityHashWhitelist.UnknownDllPolicy;
+import org.jfzr.expansion.l001.SecurityHashWhitelist.UnknownResourcePolicy;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.FairPlayEnforcementEngine.Decision;
 import org.jfzr.fairplay.FairPlayEnforcementEngine.Grade;
@@ -256,6 +257,116 @@ public final class L001DriftAndWhitelistTest {
     }
   }
 
+  private static void testPathNormalizationEscapeAndUnarmedMode() {
+    SecurityHashWhitelist whitelist =
+        SecurityHashWhitelist.builder().addResourceHash("data/skill.pak", MD5_VALID_A).build();
+    check(whitelist.isArmed(), "配置资源哈希后白名单应处于已武装状态");
+
+    // 1. 等价相对路径配篡改哈希必须命中 RESOURCE (hard=true)
+    for (String alias : new String[] {"data/./skill.pak", "data/x/../skill.pak", "data/skill.pak/"}) {
+      Signal tamper = whitelist.verifyResourceHash(alias, MD5_TAMPERED);
+      check(!tamper.allowedEvent() && tamper.kind() == Kind.RESOURCE && tamper.hard(),
+          "等价路径篡改哈希必须触发 RESOURCE hard=true: " + alias);
+      check(
+          whitelist.verifyResourceHash(alias, MD5_VALID_A) == Signal.OK,
+          "等价路径配合法哈希应返回 OK: " + alias);
+    }
+
+    // 2. 根目录逃逸与含 NUL/控制字符路径必须返回高危篡改信号而非 OK
+    for (String malicious :
+        new String[] {"../skill.pak", "data/../../skill.pak", "data/\0skill.pak", "data/skill.pak\0", "data/skill\n.pak"}) {
+      Signal blocked = whitelist.verifyResourceHash(malicious, MD5_VALID_A);
+      check(!blocked.allowedEvent() && blocked.kind() == Kind.RESOURCE && blocked.hard(),
+          "非法逃逸或控制字符路径必须阻断: " + malicious);
+    }
+
+    // 3. 未武装空表安全模式不误封正常 DLL，但仍拦截逃逸/控制字符路径
+    SecurityHashWhitelist unarmed = SecurityHashWhitelist.emptyUnarmed();
+    check(!unarmed.isArmed(), "emptyUnarmed 应返回未武装状态");
+    check(
+        unarmed.verifyDllHash("C:\\Windows\\System32\\d3d9.dll", MD5_TAMPERED) == Signal.OK,
+        "未武装空表下正常 DLL 不应误判 QUARANTINE");
+    Signal unarmedEscape = unarmed.verifyDllHash("../evil.dll", MD5_VALID_A);
+    check(!unarmedEscape.allowedEvent() && unarmedEscape.hard(), "未武装空表下逃逸 DLL 路径仍必须拦截");
+
+    // 4. 未知资源策略支持 OBSERVE 与 QUARANTINE
+    SecurityHashWhitelist observeList =
+        SecurityHashWhitelist.builder()
+            .addResourceHash("data/skill.pak", MD5_VALID_A)
+            .unknownResourcePolicy(UnknownResourcePolicy.OBSERVE)
+            .build();
+    Signal unknownObs = observeList.verifyResourceHash("data/new_event.pak", MD5_VALID_A);
+    check(!unknownObs.allowedEvent() && unknownObs.kind() == Kind.RESOURCE && !unknownObs.hard(),
+        "OBSERVE 策略下未知资源应返回非 hard RESOURCE 信号");
+
+    SecurityHashWhitelist quarantineResList =
+        SecurityHashWhitelist.builder()
+            .addResourceHash("data/skill.pak", MD5_VALID_A)
+            .unknownResourcePolicy(UnknownResourcePolicy.QUARANTINE)
+            .build();
+    Signal unknownQuar = quarantineResList.verifyResourceHash("data/new_event.pak", MD5_VALID_A);
+    check(!unknownQuar.allowedEvent() && unknownQuar.weight() == 85 && !unknownQuar.hard(),
+        "QUARANTINE 策略下未知资源应返回 85 权重隔离信号");
+  }
+
+  private static void testOverflowSplitBypassAndWarmupRollback() {
+    var validator = new PacketDriftCrossValidator();
+
+    // 1. 丢包计数溢出构造：deltaServerFrames=10, discardedCount=Long.MAX_VALUE-5 必须命中 RATE
+    var overflowSession = new Session("l001-overflow", null, Stage.GAME);
+    long overflowBaseMs = overflowSession.connectedAt().toEpochMilli() + 10_000L;
+    simulateRx(overflowSession, 10, 64);
+    Signal overflowSig =
+        validator.onDiscardedPackets(overflowSession, overflowBaseMs, Long.MAX_VALUE - 5L);
+    check(!overflowSig.allowedEvent() && overflowSig.kind() == Kind.RATE,
+        "discardedCount=Long.MAX_VALUE-5 不得溢出变负放行，应命中 RATE");
+
+    // 2. 900ms 拆分变速报包：连续 3 次间隔 900ms 上报 1800ms（总 2700ms / 上报 5400ms）触发 CLOCK
+    var splitClockSession = new Session("l001-split-clock", null, Stage.GAME);
+    long clockBaseMs = splitClockSession.connectedAt().toEpochMilli() + 10_000L;
+    simulateRx(splitClockSession, 20, 64);
+    check(
+        validator.onPacketSendStatistics(splitClockSession, clockBaseMs, 20, 1_000L) == Signal.OK,
+        "拆分时钟基线建立");
+    boolean hitClock = false;
+    for (int i = 1; i <= 3; i++) {
+      simulateRx(splitClockSession, 10, 64);
+      Signal sig =
+          validator.onPacketSendStatistics(
+              splitClockSession, clockBaseMs + i * 900L, 20L + i * 10L, 1_800L);
+      if (!sig.allowedEvent() && sig.kind() == Kind.CLOCK) {
+        hitClock = true;
+      }
+    }
+    check(hitClock, "连续 3 次 900ms 间隔上报 1800ms 必须累计触发 CLOCK");
+
+    // 3. 小额丢包拆分：10s 窗口内连续 4 次每次上报 8 个丢包（<=10，累计 32 且丢包率 > 0.25）触发 RATE
+    var splitDiscardSession = new Session("l001-split-discard", null, Stage.GAME);
+    long discardBaseMs = splitDiscardSession.connectedAt().toEpochMilli() + 10_000L;
+    boolean hitSplitDiscard = false;
+    for (int i = 0; i < 4; i++) {
+      simulateRx(splitDiscardSession, 10, 64);
+      Signal sig = validator.onDiscardedPackets(splitDiscardSession, discardBaseMs + i * 1_000L, 8L);
+      if (!sig.allowedEvent() && sig.kind() == Kind.RATE) {
+        hitSplitDiscard = true;
+      }
+    }
+    check(hitSplitDiscard, "窗口内连续 4 次小额丢包 8 累计 32 必须触发 RATE");
+
+    // 4. 预热期时钟回拨：nowServerMs < connectedMs 仍处于预热保护态，不误报
+    var rollbackSession = new Session("l001-warmup-rollback", null, Stage.GAME);
+    long connectedMs = rollbackSession.connectedAt().toEpochMilli();
+    simulateRx(rollbackSession, 200, 64);
+    check(
+        validator.onPacketSendStatistics(rollbackSession, Math.max(0L, connectedMs - 500L), 10, 5_000L)
+            == Signal.OK,
+        "nowServerMs < connectedMs 时发包统计应保持预热保护");
+    check(
+        validator.onDiscardedPackets(rollbackSession, Math.max(0L, connectedMs - 200L), 100L)
+            == Signal.OK,
+        "nowServerMs < connectedMs 时丢包统计应保持预热保护");
+  }
+
   public static void main(String[] args) throws Exception {
     testNormalPeriodicFluctuationZeroFalsePositive();
     testWarmupAndSequenceRollback();
@@ -263,6 +374,8 @@ public final class L001DriftAndWhitelistTest {
     testPacketInterceptHitsRate();
     testDiscardedPacketsRiskAccumulation();
     testWhitelistTamperAndUnknownDllPolicies();
+    testPathNormalizationEscapeAndUnarmedMode();
+    testOverflowSplitBypassAndWarmupRollback();
     System.out.println("L001DriftAndWhitelistTest PASSED (" + assertions + " assertions)");
   }
 }

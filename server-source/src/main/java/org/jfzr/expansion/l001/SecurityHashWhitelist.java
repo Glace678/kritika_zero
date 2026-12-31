@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -27,6 +28,7 @@ public final class SecurityHashWhitelist {
   public static final int OPCODE_CHECK_RESOURCE_HASH = 0x35DF;
   public static final int OPCODE_CHECK_DLL_HASH = 0xA14C;
 
+  private static final int OBSERVE_WEIGHT = 35;
   private static final int QUARANTINE_WEIGHT = 85;
   private static final int HARD_SUSPEND_WEIGHT = 100;
 
@@ -35,21 +37,40 @@ public final class SecurityHashWhitelist {
     AUTO_SUSPEND
   }
 
+  public enum UnknownResourcePolicy {
+    ALLOW,
+    OBSERVE,
+    QUARANTINE
+  }
+
+  record NormalizedPath(String value, boolean valid) {}
+
   private final Map<String, Set<String>> resourceHashes;
   private final Map<String, Set<String>> dllHashes;
   private final UnknownDllPolicy unknownDllPolicy;
+  private final UnknownResourcePolicy unknownResourcePolicy;
+  private final boolean enforceEmptyDllTable;
 
   private SecurityHashWhitelist(
       Map<String, Set<String>> resourceHashes,
       Map<String, Set<String>> dllHashes,
-      UnknownDllPolicy unknownDllPolicy) {
+      UnknownDllPolicy unknownDllPolicy,
+      UnknownResourcePolicy unknownResourcePolicy,
+      boolean enforceEmptyDllTable) {
     this.resourceHashes = deepImmutableCopy(resourceHashes);
     this.dllHashes = deepImmutableCopy(dllHashes);
     this.unknownDllPolicy = Objects.requireNonNull(unknownDllPolicy, "unknownDllPolicy");
+    this.unknownResourcePolicy =
+        Objects.requireNonNull(unknownResourcePolicy, "unknownResourcePolicy");
+    this.enforceEmptyDllTable = enforceEmptyDllTable;
   }
 
   public static Builder builder() {
     return new Builder();
+  }
+
+  public static SecurityHashWhitelist emptyUnarmed() {
+    return builder().build();
   }
 
   public static SecurityHashWhitelist loadFromFile(
@@ -81,14 +102,26 @@ public final class SecurityHashWhitelist {
     return unknownDllPolicy;
   }
 
+  public UnknownResourcePolicy unknownResourcePolicy() {
+    return unknownResourcePolicy;
+  }
+
+  public boolean isArmed() {
+    return !resourceHashes.isEmpty() || !dllHashes.isEmpty();
+  }
+
   public Signal verifyResourceHash(String rawPath, String rawHash) {
-    String normalizedPath = normalizePath(rawPath);
+    NormalizedPath parsed = parsePath(rawPath);
+    if (!parsed.valid()) {
+      return hardTamperSignal();
+    }
+    String normalizedPath = parsed.value();
     if (normalizedPath.isEmpty()) {
       return Signal.OK;
     }
     Set<String> allowedHashes = resourceHashes.get(normalizedPath);
     if (allowedHashes == null) {
-      return Signal.OK;
+      return unknownResourceSignal();
     }
     String normalizedHash = tryNormalizeHash(rawHash);
     if (normalizedHash != null && allowedHashes.contains(normalizedHash)) {
@@ -98,7 +131,14 @@ public final class SecurityHashWhitelist {
   }
 
   public Signal verifyDllHash(String rawModuleOrPath, String rawHash) {
-    String normalizedPath = normalizePath(rawModuleOrPath);
+    NormalizedPath parsed = parsePath(rawModuleOrPath);
+    if (!parsed.valid()) {
+      return hardTamperSignal();
+    }
+    if (dllHashes.isEmpty() && !enforceEmptyDllTable) {
+      return Signal.OK;
+    }
+    String normalizedPath = parsed.value();
     if (normalizedPath.isEmpty()) {
       return unknownDllSignal();
     }
@@ -114,30 +154,65 @@ public final class SecurityHashWhitelist {
   }
 
   public static String normalizePath(String rawPath) {
+    NormalizedPath parsed = parsePath(rawPath);
+    return parsed.valid() ? parsed.value() : "";
+  }
+
+  static NormalizedPath parsePath(String rawPath) {
     if (rawPath == null) {
-      return "";
+      return new NormalizedPath("", true);
+    }
+    if (containsControlChar(rawPath)) {
+      return new NormalizedPath("", false);
     }
     String trimmed = rawPath.trim();
     if (trimmed.isEmpty()) {
-      return "";
+      return new NormalizedPath("", true);
     }
-    String replaced = trimmed.replace('\\', '/');
-    StringBuilder collapsed = new StringBuilder(replaced.length());
-    boolean previousSlash = false;
-    for (int i = 0; i < replaced.length(); i++) {
-      char ch = replaced.charAt(i);
-      if (ch == '/') {
-        if (!previousSlash) {
-          collapsed.append('/');
-          previousSlash = true;
-        }
-      } else {
-        collapsed.append(ch);
-        previousSlash = false;
+    return normalizeSegments(trimmed.replace('\\', '/'));
+  }
+
+  private static NormalizedPath normalizeSegments(String slashPath) {
+    List<String> stack = new ArrayList<>();
+    int length = slashPath.length();
+    int start = 0;
+    while (start <= length) {
+      int nextSlash = slashPath.indexOf('/', start);
+      int end = nextSlash < 0 ? length : nextSlash;
+      if (end > start && !pushSegment(stack, slashPath.substring(start, end))) {
+        return new NormalizedPath("", false);
+      }
+      if (nextSlash < 0) {
+        break;
+      }
+      start = nextSlash + 1;
+    }
+    return new NormalizedPath(String.join("/", stack), true);
+  }
+
+  private static boolean pushSegment(List<String> stack, String segment) {
+    if (".".equals(segment)) {
+      return true;
+    }
+    if ("..".equals(segment)) {
+      if (stack.isEmpty()) {
+        return false;
+      }
+      stack.remove(stack.size() - 1);
+      return true;
+    }
+    stack.add(segment.toLowerCase(Locale.ROOT));
+    return true;
+  }
+
+  private static boolean containsControlChar(String text) {
+    for (int i = 0; i < text.length(); i++) {
+      char ch = text.charAt(i);
+      if (ch == '\0' || Character.isISOControl(ch)) {
+        return true;
       }
     }
-    String result = stripLeadingPrefix(collapsed.toString());
-    return result.toLowerCase(Locale.ROOT);
+    return false;
   }
 
   public static String normalizeHash(String rawHash) {
@@ -160,6 +235,16 @@ public final class SecurityHashWhitelist {
     return null;
   }
 
+  private Signal unknownResourceSignal() {
+    if (!isArmed() || unknownResourcePolicy == UnknownResourcePolicy.ALLOW) {
+      return Signal.OK;
+    }
+    if (unknownResourcePolicy == UnknownResourcePolicy.OBSERVE) {
+      return new Signal(Kind.RESOURCE, OBSERVE_WEIGHT, 1.0, 0.0, false);
+    }
+    return new Signal(Kind.RESOURCE, QUARANTINE_WEIGHT, 1.0, 0.0, false);
+  }
+
   private Signal unknownDllSignal() {
     if (unknownDllPolicy == UnknownDllPolicy.AUTO_SUSPEND) {
       return hardTamperSignal();
@@ -169,14 +254,6 @@ public final class SecurityHashWhitelist {
 
   private static Signal hardTamperSignal() {
     return new Signal(Kind.RESOURCE, HARD_SUSPEND_WEIGHT, 1.0, 0.0, true);
-  }
-
-  private static String stripLeadingPrefix(String value) {
-    String current = value;
-    while (current.startsWith("./") || current.startsWith("/")) {
-      current = current.startsWith("./") ? current.substring(2) : current.substring(1);
-    }
-    return current;
   }
 
   private static String tryNormalizeHash(String rawHash) {
@@ -245,9 +322,21 @@ public final class SecurityHashWhitelist {
     private final Map<String, Set<String>> resources = new LinkedHashMap<>();
     private final Map<String, Set<String>> dlls = new LinkedHashMap<>();
     private UnknownDllPolicy unknownDllPolicy = UnknownDllPolicy.QUARANTINE;
+    private UnknownResourcePolicy unknownResourcePolicy = UnknownResourcePolicy.ALLOW;
+    private boolean enforceEmptyDllTable = false;
 
     public Builder unknownDllPolicy(UnknownDllPolicy policy) {
       this.unknownDllPolicy = Objects.requireNonNull(policy, "policy");
+      return this;
+    }
+
+    public Builder unknownResourcePolicy(UnknownResourcePolicy policy) {
+      this.unknownResourcePolicy = Objects.requireNonNull(policy, "policy");
+      return this;
+    }
+
+    public Builder enforceEmptyDllTable(boolean enforce) {
+      this.enforceEmptyDllTable = enforce;
       return this;
     }
 
@@ -262,17 +351,18 @@ public final class SecurityHashWhitelist {
     }
 
     public SecurityHashWhitelist build() {
-      return new SecurityHashWhitelist(resources, dlls, unknownDllPolicy);
+      return new SecurityHashWhitelist(
+          resources, dlls, unknownDllPolicy, unknownResourcePolicy, enforceEmptyDllTable);
     }
 
     private static void addEntry(
         Map<String, Set<String>> target, String rawPath, String rawHash) {
-      String normalizedPath = normalizePath(rawPath);
-      if (normalizedPath.isEmpty()) {
-        throw new IllegalArgumentException("whitelist path must not be blank");
+      NormalizedPath parsed = parsePath(rawPath);
+      if (!parsed.valid() || parsed.value().isEmpty()) {
+        throw new IllegalArgumentException("whitelist path must be a valid non-blank path");
       }
       String normalizedHash = normalizeHash(rawHash);
-      target.computeIfAbsent(normalizedPath, unused -> new LinkedHashSet<>()).add(normalizedHash);
+      target.computeIfAbsent(parsed.value(), unused -> new LinkedHashSet<>()).add(normalizedHash);
     }
   }
 }

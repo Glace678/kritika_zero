@@ -282,8 +282,13 @@ public final class SecurityTelemetryRouter {
       return new Signal(
           Signal.Kind.RATE, MODERATE_STATS_WEIGHT, report.peakPacketsPerSec(), PEAK_PPS_WARN, false);
     }
-    if (report.windowMs() > 0L) {
-      double avgPps = (report.totalSentPackets() * 1000.0) / report.windowMs();
+    if (report.windowMs() != 0L) {
+      double avgPps =
+          (unsignedToDouble(report.totalSentPackets()) * 1000.0)
+              / unsignedToDouble(report.windowMs());
+      if (avgPps > PEAK_PPS_SEVERE) {
+        return new Signal(Signal.Kind.RATE, SEVERE_STATS_WEIGHT, avgPps, AVG_PPS_WARN, false);
+      }
       if (avgPps > AVG_PPS_WARN) {
         return new Signal(Signal.Kind.RATE, MODERATE_STATS_WEIGHT, avgPps, AVG_PPS_WARN, false);
       }
@@ -292,23 +297,28 @@ public final class SecurityTelemetryRouter {
   }
 
   private static Signal evaluateDiscardedPackets(DiscardedPacketsReport report) {
-    if (report.discardedCount() >= DISCARD_SEVERE_COUNT) {
+    long discardedCount = report.discardedCount();
+    if (Long.compareUnsigned(discardedCount, DISCARD_SEVERE_COUNT) >= 0) {
       return new Signal(
           Signal.Kind.SEQUENCE,
           SEVERE_DISCARD_WEIGHT,
-          report.discardedCount(),
+          unsignedToDouble(discardedCount),
           DISCARD_WARN_COUNT,
           false);
     }
-    if (report.discardedCount() >= DISCARD_WARN_COUNT) {
+    if (Long.compareUnsigned(discardedCount, DISCARD_WARN_COUNT) >= 0) {
       return new Signal(
           Signal.Kind.SEQUENCE,
           MODERATE_DISCARD_WEIGHT,
-          report.discardedCount(),
+          unsignedToDouble(discardedCount),
           DISCARD_WARN_COUNT,
           false);
     }
     return Signal.OK;
+  }
+
+  static double unsignedToDouble(long value) {
+    return (double) (value >>> 1) * 2.0 + (value & 1L);
   }
 
   static boolean isValidHexHash(String text) {
