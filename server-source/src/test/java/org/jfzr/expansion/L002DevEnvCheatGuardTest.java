@@ -18,7 +18,6 @@ import org.jfzr.expansion.l002.L002GmRoleLookup_PR975;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.feature.P12WaveRouter;
-import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -302,7 +301,7 @@ public final class L002DevEnvCheatGuardTest {
     }
   }
 
-  private static void testDispatcherAndCodecWireCompliance() {
+  private static void testDispatcherAndCodecWireCompliance() throws Exception {
     // Verify 0xB7C5, 0x39E5 (empty array), 0x82C5 (empty array), and 0xC88C against P12BinaryWireCodec
     Packet setAdmin = L002DevEnvCodec.encodeSetAdmin();
     ok(setAdmin.opcode() == L002DevEnvCodec.OP_S2C_SET_ADMIN, "SetAdmin opcode=0xC88C");
@@ -323,6 +322,10 @@ public final class L002DevEnvCheatGuardTest {
     ok(Boolean.TRUE.equals(decodedOptList.get("IsServerCommand")), "empty 0x39E5 bool matches");
     ok(Long.valueOf(0L).equals(decodedOptList.get("OptionList")), "empty 0x39E5 array matches");
 
+    testUnifiedDispatcherDirectBinding();
+  }
+
+  private static void testUnifiedDispatcherDirectBinding() throws Exception {
     // Verify UnifiedOpcodeDispatcher.Builder registration has 0 conflicts with redline opcodes
     var builder = new UnifiedOpcodeDispatcher.Builder<Object>(P12WaveRouter::isRedlineOpcode);
     DevEnvGuardRouter_PR975.register(builder, host -> null);
@@ -333,16 +336,56 @@ public final class L002DevEnvCheatGuardTest {
                 "binary", UnifiedOpcodeDispatcher.Preparation.SESSION, (h, s, p) -> {}),
             new UnifiedOpcodeDispatcher.Target<>(
                 "unregistered", UnifiedOpcodeDispatcher.Preparation.UNREGISTERED, (h, s, p) -> {}));
+
+    Object host = new Object();
     for (int op : DevEnvGuardRouter_PR975.opcodes()) {
       var target = dispatcher.resolve(op, false, false);
       ok(target != null && DevEnvGuardRouter_PR975.ROUTE_NAME.equals(target.name()), "bound op=" + op);
+      verifyFailClosedDispatch(host, target, op);
     }
 
-    // Verify RequestGroup.Compatibility registration
-    var compat = new RequestGroup.Compatibility();
-    DevEnvGuardRouter_PR975.register(compat);
-    ok(compat.run(null, null, new Packet(L002DevEnvCodec.OP_C2S_CHEAT, new byte[0])), "compat runs");
-    ok(!compat.run(null, null, new Packet(0x1234, new byte[0])), "unrelated op ignored");
+    // Unrelated opcode must not be intercepted by DevEnvGuardRouter_PR975
+    var unrelated = dispatcher.resolve(0x1234, false, false);
+    ok(
+        unrelated != null
+            && !DevEnvGuardRouter_PR975.ROUTE_NAME.equals(unrelated.name())
+            && "unregistered".equals(unrelated.name()),
+        "unrelated op=0x1234 not intercepted by DevEnvGuardRouter");
+    ok(
+        !DevEnvGuardRouter_PR975.handle(null, null, new Packet(0x1234, new byte[0])),
+        "unrelated op ignored by handle");
+  }
+
+  private static void verifyFailClosedDispatch(
+      Object host, UnifiedOpcodeDispatcher.Target<Object> target, int op) throws Exception {
+    Packet probe = new Packet(op, new byte[0]);
+    target.action().run(host, null, probe);
+    DevEnvGuardRouter_PR975.GuardOutcome nullSessionOut =
+        DevEnvGuardRouter_PR975.handleDirect(null, null, null, null, probe);
+    ok(
+        nullSessionOut.handled()
+            && !nullSessionOut.authorized()
+            && !nullSessionOut.replySent()
+            && "null_session".equals(nullSessionOut.reason()),
+        "null session fail-closed op=" + op);
+
+    Session noDbSession = new Session("nodb-" + op, new EmbeddedChannel(), Stage.GAME);
+    noDbSession.account("nodb_user");
+    noDbSession.characterId(7001);
+    target.action().run(host, noDbSession, probe);
+    ok(noDbSession.isRevoked() && !noDbSession.channel().isOpen(), "null context revoked op=" + op);
+
+    Session directNoDb = new Session("nodb-direct-" + op, new EmbeddedChannel(), Stage.GAME);
+    directNoDb.account("nodb_direct");
+    directNoDb.characterId(7002);
+    DevEnvGuardRouter_PR975.GuardOutcome nullCtxOut =
+        DevEnvGuardRouter_PR975.handleDirect(null, null, null, directNoDb, probe);
+    ok(
+        nullCtxOut.handled()
+            && !nullCtxOut.authorized()
+            && !nullCtxOut.replySent()
+            && "db_unavailable".equals(nullCtxOut.reason()),
+        "null context fail-closed op=" + op);
   }
 
   private static Session createSession(
