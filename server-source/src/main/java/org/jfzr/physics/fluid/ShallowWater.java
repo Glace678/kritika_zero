@@ -99,6 +99,7 @@ public final class ShallowWater {
         if (depth < 0.0 || (depth <= DRY_TOLERANCE && (qx != 0.0 || qy != 0.0))) {
             throw new IllegalArgumentException("Negative depth or nonzero momentum in a numerically dry cell");
         }
+        requireAdmissibleDepth(index, depth);
         if (depth > DRY_TOLERANCE
                 && (!Double.isFinite(qx / depth) || !Double.isFinite(qy / depth)
                         || !Double.isFinite(kinetic(depth, qx, qy)))) {
@@ -112,10 +113,16 @@ public final class ShallowWater {
     public void initializeLake(double level) {
         requireFinite(level);
         for (int index = 0; index < bed.length; index++) {
-            current.depth[index] = 0.0;
             if (activeAt(index)) {
-                current.depth[index] = Math.max(0.0, level - bed[index]);
+                double diff = level - bed[index];
+                if (!Double.isFinite(diff)) {
+                    throw new IllegalArgumentException("Nonfinite lake depth");
+                }
+                requireAdmissibleDepth(index, Math.max(0.0, diff));
             }
+        }
+        for (int index = 0; index < bed.length; index++) {
+            current.depth[index] = activeAt(index) ? Math.max(0.0, level - bed[index]) : 0.0;
         }
         Arrays.fill(current.qx, 0.0);
         Arrays.fill(current.qy, 0.0);
@@ -301,9 +308,15 @@ public final class ShallowWater {
         }
         if (right != left) {
             slopeX = (surfaceAt(right, y) - surfaceAt(left, y)) / ((right - left) * dx);
+            if (!Double.isFinite(slopeX)) {
+                slopeX = 0.0;
+            }
         }
         if (top != bottom) {
             slopeY = (surfaceAt(x, top) - surfaceAt(x, bottom)) / ((top - bottom) * dy);
+            if (!Double.isFinite(slopeY)) {
+                slopeY = 0.0;
+            }
         }
         return new Gradient(slopeX, slopeY);
     }
@@ -368,6 +381,15 @@ public final class ShallowWater {
         }
         double area = dx * dy;
         return Double.isFinite(area) && area > 0.0;
+    }
+
+    private void requireAdmissibleDepth(int index, double depth) {
+        if (!Double.isFinite(depth)
+                || !Double.isFinite(bed[index] + depth)
+                || !Double.isFinite(GRAVITY * depth)
+                || !Double.isFinite((0.5 * GRAVITY) * depth * depth)) {
+            throw new IllegalArgumentException("Extreme depth or hydrostatic pressure overflow");
+        }
     }
 
     private static void requireFinite(double value) {
