@@ -139,6 +139,7 @@ public final class L003SkillRefundAndConcurrencyTest {
     try (Connection conn = db.open()) {
       Session session = new Session("l003-reset-check", channel, Stage.GAME);
       session.characterId((int) cid);
+      session.villageEntry(true);
       session.combatPlayerHp(100);
       var resetReq = new ConsumableUseCodec.Request(1, 2);
 

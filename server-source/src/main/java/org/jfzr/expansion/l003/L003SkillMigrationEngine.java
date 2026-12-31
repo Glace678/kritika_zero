@@ -67,50 +67,83 @@ public final class L003SkillMigrationEngine {
     }
   }
 
-  private Result executeAtomic(Request request) {
+  static Result executeInTx(Connection conn, Request request) throws Exception {
+    return executeInTxWithSync(conn, request).result();
+  }
+
+  static TxOutcome executeInTxWithSync(Connection conn, Request request) throws Exception {
+    Objects.requireNonNull(conn, "conn");
+    Objects.requireNonNull(request, "request");
+    if (request.characterId() <= 0L) {
+      throw new Rejected(Reason.INVALID_REQUEST, "Invalid characterId: " + request.characterId());
+    }
     String changeKey = resolveChangeKey(request.voucherUid());
+    ClassTransition transition = L003SkillLedgerSupport.validateAndLoadTransition(conn, request);
+    L003SkillLedgerSupport.ensureChangeKeyUnused(conn, request.characterId(), changeKey);
+    RefundSummary refund =
+        L003SkillLedgerSupport.refundLedgerSpAndAp(conn, request.characterId());
+    StripSummary stripped =
+        L003SkillStateSupport.stripOldSkillsAndInvalidQuickSlots(
+            conn, request.characterId(), transition.newClassCode());
+    long resetMarkLastId =
+        L003SkillStateSupport.casUpdateClassAndAdvanceWatermark(
+            conn, transition, request.characterId(), changeKey, refund.highestSpendingId());
+    InitSummary initialized =
+        L003SkillStateSupport.initializeNewClassSkills(
+            conn, transition, request.characterId(), changeKey);
+    Result result =
+        new Result(
+            request.characterId(),
+            transition.oldClassId(),
+            transition.oldClassCode(),
+            transition.newClassId(),
+            transition.newClassCode(),
+            changeKey,
+            refund.spBefore(),
+            refund.spRefunded(),
+            refund.spAfter(),
+            refund.apBefore(),
+            refund.apRefunded(),
+            refund.apAfter(),
+            resetMarkLastId,
+            stripped.removedSkills(),
+            initialized.grantedSkills(),
+            initialized.protocolSkillOids(),
+            stripped.clearedItemQuickSlots());
+    return new TxOutcome(
+        result, stripped.clearedQuickSlotIndices(), initialized.newQuickSlots());
+  }
+
+  private Result executeAtomic(Request request) {
     try (Connection conn = db.open();
         WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
-      ClassTransition transition = L003SkillLedgerSupport.validateAndLoadTransition(conn, request);
-      L003SkillLedgerSupport.ensureChangeKeyUnused(conn, request.characterId(), changeKey);
-      L003SkillLedgerSupport.debitVoucherIfPresent(
-          conn, request.characterId(), request.voucherInventoryId());
-      RefundSummary refund =
-          L003SkillLedgerSupport.refundLedgerSpAndAp(conn, request.characterId());
-      StripSummary stripped =
-          L003SkillStateSupport.stripOldSkillsAndInvalidQuickSlots(
-              conn, request.characterId(), transition.newClassCode());
-      long resetMarkLastId =
-          L003SkillStateSupport.casUpdateClassAndAdvanceWatermark(
-              conn, transition, request.characterId(), changeKey, refund.highestSpendingId());
-      InitSummary initialized =
-          L003SkillStateSupport.initializeNewClassSkills(
-              conn, transition, request.characterId(), changeKey);
+      if (request.voucherInventoryId() != null) {
+        L003SkillLedgerSupport.validateAndLoadTransition(conn, request);
+        String changeKey = resolveChangeKey(request.voucherUid());
+        L003SkillLedgerSupport.ensureChangeKeyUnused(conn, request.characterId(), changeKey);
+        L003SkillLedgerSupport.debitVoucherIfPresent(
+            conn, request.characterId(), request.voucherInventoryId());
+        Result result = executeInTx(conn, new Request(
+            request.characterId(),
+            request.expectedOldClassId(),
+            request.targetClassId(),
+            null,
+            changeKey));
+        txn.commit();
+        return result;
+      }
+      Result result = executeInTx(conn, request);
       txn.commit();
-      return new Result(
-          request.characterId(),
-          transition.oldClassId(),
-          transition.oldClassCode(),
-          transition.newClassId(),
-          transition.newClassCode(),
-          changeKey,
-          refund.spBefore(),
-          refund.spRefunded(),
-          refund.spAfter(),
-          refund.apBefore(),
-          refund.apRefunded(),
-          refund.apAfter(),
-          resetMarkLastId,
-          stripped.removedSkills(),
-          initialized.grantedSkills(),
-          initialized.protocolSkillOids(),
-          stripped.clearedItemQuickSlots());
+      return result;
     } catch (Rejected rejected) {
       throw rejected;
     } catch (Exception failure) {
       throw new IllegalStateException("L003 atomic skill migration failed", failure);
     }
   }
+
+  record TxOutcome(
+      Result result, List<Integer> clearedQuickSlots, Map<Integer, String> newQuickSlots) {}
 
   private static String resolveChangeKey(String voucherUid) {
     if (voucherUid == null || voucherUid.isBlank()) {

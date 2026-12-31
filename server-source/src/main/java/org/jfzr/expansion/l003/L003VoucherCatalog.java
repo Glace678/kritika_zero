@@ -16,6 +16,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.expansion.l003.L003VoucherInventoryLookup.InventoryVoucherRow;
 
 public final class L003VoucherCatalog {
   public enum RuleSource {
@@ -34,17 +35,6 @@ public final class L003VoucherCatalog {
       L003VanillaLineageCatalog.VoucherKind voucherKind,
       int minLevel,
       int maxLevel) {}
-
-  private record InventoryVoucherRow(
-      long rowId,
-      long ownerId,
-      int tab,
-      int slotIndex,
-      String itemId,
-      long itemRowId,
-      int stackCount,
-      int equipped,
-      boolean expired) {}
 
   private record VoucherRule(
       RuleSource source,
@@ -67,13 +57,54 @@ public final class L003VoucherCatalog {
       throw new L003RejectionException(
           L003ErrorCode.INVALID_REQUEST, "Invalid voucher verification parameters");
     }
+    requireCatalogTables(conn);
+    InventoryVoucherRow row =
+        L003VoucherInventoryLookup.loadByV1(
+            conn, characterId, tab, slotIndex, expectedInventoryRowId);
+    verifyInventoryState(row, characterId, tab, slotIndex);
+    return verifyVoucherMetadataAndRule(conn, row, lineage);
+  }
+
+  public static VerifiedVoucher verifyByItemUidInTx(
+      Connection conn,
+      long characterId,
+      long itemInstanceUid,
+      L003ClassLineagePolicy.LineageDecision lineage)
+      throws SQLException {
+    if (conn == null || characterId <= 0L || itemInstanceUid <= 0L || lineage == null) {
+      throw new L003RejectionException(
+          L003ErrorCode.INVALID_REQUEST, "Invalid V2 voucher verification parameters");
+    }
+    requireCatalogTables(conn);
+    InventoryVoucherRow row =
+        L003VoucherInventoryLookup.loadByItemUidOrFallback(conn, characterId, itemInstanceUid);
+    if (row.ownerId() != characterId) {
+      throw new L003RejectionException(
+          L003ErrorCode.INVENTORY_OWNERSHIP_MISMATCH, "V2 voucher ownership mismatch");
+    }
+    if (row.equipped() != 0) {
+      throw new L003RejectionException(
+          L003ErrorCode.INVENTORY_ITEM_EQUIPPED, "Equipped item cannot be used as voucher");
+    }
+    if (row.tab() < 0 || row.slotIndex() < 0) {
+      throw new L003RejectionException(
+          L003ErrorCode.INVENTORY_SLOT_NOT_FOUND, "V2 voucher has invalid bag tab or slot");
+    }
+    verifyInventoryState(row, characterId, row.tab(), row.slotIndex());
+    return verifyVoucherMetadataAndRule(conn, row, lineage);
+  }
+
+  private static void requireCatalogTables(Connection conn) throws SQLException {
     if (!TradeModels.tableExists(conn, "character_inventory")
         || !TradeModels.tableExists(conn, "ItemInfo")) {
       throw new L003RejectionException(
           L003ErrorCode.INVENTORY_SLOT_NOT_FOUND, "Inventory or ItemInfo table missing");
     }
-    InventoryVoucherRow row = loadInventoryRow(conn, characterId, tab, slotIndex, expectedInventoryRowId);
-    verifyInventoryState(row, characterId, tab, slotIndex);
+  }
+
+  private static VerifiedVoucher verifyVoucherMetadataAndRule(
+      Connection conn, InventoryVoucherRow row, L003ClassLineagePolicy.LineageDecision lineage)
+      throws SQLException {
     verifyItemInfoIntegrity(conn, row.itemId(), row.itemRowId());
     VoucherRule rule = resolveVoucherRule(conn, row.itemId());
     verifyLevelAndTarget(rule, lineage, row.itemId());
@@ -88,74 +119,6 @@ public final class L003VoucherCatalog {
         rule.kind(),
         rule.minLevel(),
         rule.maxLevel());
-  }
-
-  private static InventoryVoucherRow loadInventoryRow(
-      Connection conn, long characterId, int tab, int slotIndex, long expectedRowId)
-      throws SQLException {
-    boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
-    String expireExpr =
-        hasExpire
-            ? "CASE WHEN COALESCE(trim(expire_time), '') = '' THEN 0 "
-                + "WHEN julianday(expire_time) > julianday('now') THEN 0 ELSE 1 END"
-            : "0";
-    if (expectedRowId > 0L) {
-      return loadByRowId(conn, expectedRowId, expireExpr);
-    }
-    return loadBySlot(conn, characterId, tab, slotIndex, expireExpr);
-  }
-
-  private static InventoryVoucherRow loadByRowId(
-      Connection conn, long expectedRowId, String expireExpr) throws SQLException {
-    String sql =
-        "SELECT id, character_id, tab, slot_index, item_id, item_row_id, stack_count, equipped, "
-            + expireExpr
-            + " FROM character_inventory WHERE id = ? LIMIT 2";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, expectedRowId);
-      return readSingleRow(ps, L003ErrorCode.INVENTORY_SLOT_NOT_FOUND);
-    }
-  }
-
-  private static InventoryVoucherRow loadBySlot(
-      Connection conn, long characterId, int tab, int slotIndex, String expireExpr)
-      throws SQLException {
-    String sql =
-        "SELECT id, character_id, tab, slot_index, item_id, item_row_id, stack_count, equipped, "
-            + expireExpr
-            + " FROM character_inventory WHERE character_id = ? AND tab = ? AND slot_index = ? "
-            + "LIMIT 2";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      ps.setInt(2, tab);
-      ps.setInt(3, slotIndex);
-      return readSingleRow(ps, L003ErrorCode.INVENTORY_SLOT_NOT_FOUND);
-    }
-  }
-
-  private static InventoryVoucherRow readSingleRow(
-      PreparedStatement ps, L003ErrorCode notFoundCode) throws SQLException {
-    try (ResultSet rows = ps.executeQuery()) {
-      if (!rows.next()) {
-        throw new L003RejectionException(notFoundCode, "Voucher inventory slot not found");
-      }
-      InventoryVoucherRow found =
-          new InventoryVoucherRow(
-              rows.getLong(1),
-              rows.getLong(2),
-              rows.getInt(3),
-              rows.getInt(4),
-              rows.getString(5),
-              rows.getLong(6),
-              rows.getInt(7),
-              rows.getInt(8),
-              rows.getInt(9) != 0);
-      if (rows.next()) {
-        throw new L003RejectionException(
-            L003ErrorCode.INVENTORY_SLOT_AMBIGUOUS, "Ambiguous inventory slot");
-      }
-      return found;
-    }
   }
 
   private static void verifyInventoryState(

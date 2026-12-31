@@ -32,9 +32,15 @@ final class L003SkillStateSupport {
 
   private L003SkillStateSupport() {}
 
-  record StripSummary(List<String> removedSkills, int clearedItemQuickSlots) {}
+  record StripSummary(
+      List<String> removedSkills, int clearedItemQuickSlots, List<Integer> clearedQuickSlotIndices) {}
 
-  record InitSummary(List<String> grantedSkills, Map<String, Long> protocolSkillOids) {}
+  record InitSummary(
+      List<String> grantedSkills,
+      Map<String, Long> protocolSkillOids,
+      Map<Integer, String> newQuickSlots) {}
+
+  private record ClearedSlots(int deletedCount, List<Integer> slots) {}
 
   static StripSummary stripOldSkillsAndInvalidQuickSlots(
       Connection conn, long characterId, String newClassCode) throws SQLException {
@@ -46,8 +52,8 @@ final class L003SkillStateSupport {
     if (L003SkillLedgerSupport.tableExists(conn, "character_skill_event")) {
       deleteFromSkillTable(conn, "character_skill_event", characterId);
     }
-    int clearedQuickSlots = cleanInvalidItemQuickSlots(conn, characterId, newClassCode);
-    return new StripSummary(List.copyOf(removed), clearedQuickSlots);
+    ClearedSlots cleared = cleanInvalidItemQuickSlots(conn, characterId, newClassCode);
+    return new StripSummary(List.copyOf(removed), cleared.deletedCount(), cleared.slots());
   }
 
   static long casUpdateClassAndAdvanceWatermark(
@@ -77,7 +83,16 @@ final class L003SkillStateSupport {
     List<String> granted = upsertDefaultSkills(conn, characterId, defaults, defaultSlots, changeKey);
     SkillGrowthDao.synchronize(conn, characterId);
     Map<String, Long> protocolOids = syncProtocolSkillInstances(conn, characterId);
-    return new InitSummary(List.copyOf(granted), Map.copyOf(protocolOids));
+    Map<Integer, String> slotToSkill = invertQuickSlots(defaultSlots);
+    return new InitSummary(List.copyOf(granted), Map.copyOf(protocolOids), slotToSkill);
+  }
+
+  private static Map<Integer, String> invertQuickSlots(Map<String, Integer> skillToSlot) {
+    var result = new LinkedHashMap<Integer, String>();
+    for (Map.Entry<String, Integer> entry : skillToSlot.entrySet()) {
+      result.putIfAbsent(entry.getValue(), entry.getKey());
+    }
+    return Map.copyOf(result);
   }
 
   private static Set<String> collectNonSystemSkills(Connection conn, long characterId)
@@ -119,13 +134,18 @@ final class L003SkillStateSupport {
     }
   }
 
-  private static int cleanInvalidItemQuickSlots(
+  private static ClearedSlots cleanInvalidItemQuickSlots(
       Connection conn, long characterId, String newClassCode) throws SQLException {
     if (!L003SkillLedgerSupport.tableExists(conn, "character_item_quick_slot")) {
-      return 0;
+      return new ClearedSlots(0, List.of());
     }
     int deleted = 0;
+    var clearedSlots = new LinkedHashSet<Integer>();
     if (L003SkillLedgerSupport.tableExists(conn, "promotion_default_quick_slot")) {
+      String selectConflict =
+          "SELECT DISTINCT slot FROM character_item_quick_slot WHERE character_id=? AND skill_tab=0"
+              + " AND slot IN (SELECT slot FROM promotion_default_quick_slot WHERE class_id=?)";
+      collectQuickSlots(conn, selectConflict, characterId, newClassCode, clearedSlots);
       String conflictSql =
           "DELETE FROM character_item_quick_slot WHERE character_id=? AND skill_tab=0"
               + " AND slot IN (SELECT slot FROM promotion_default_quick_slot WHERE class_id=?)";
@@ -136,18 +156,37 @@ final class L003SkillStateSupport {
       }
     }
     if (L003SkillLedgerSupport.tableExists(conn, "character_inventory")) {
-      String missingItemSql =
-          "DELETE FROM character_item_quick_slot WHERE character_id=?"
-              + " AND NOT EXISTS (SELECT 1 FROM character_inventory inv"
+      String missingWhere =
+          " WHERE character_id=? AND NOT EXISTS (SELECT 1 FROM character_inventory inv"
               + " WHERE inv.character_id=character_item_quick_slot.character_id"
               + " AND inv.item_id=character_item_quick_slot.item_id"
               + " AND inv.stack_count>0 AND inv.equipped=0)";
-      try (PreparedStatement ps = conn.prepareStatement(missingItemSql)) {
+      collectQuickSlots(
+          conn, "SELECT DISTINCT slot FROM character_item_quick_slot" + missingWhere,
+          characterId, null, clearedSlots);
+      try (PreparedStatement ps =
+          conn.prepareStatement("DELETE FROM character_item_quick_slot" + missingWhere)) {
         ps.setLong(1, characterId);
         deleted += ps.executeUpdate();
       }
     }
-    return deleted;
+    return new ClearedSlots(deleted, List.copyOf(clearedSlots));
+  }
+
+  private static void collectQuickSlots(
+      Connection conn, String sql, long characterId, String classCode, Set<Integer> out)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      if (classCode != null) {
+        ps.setString(2, classCode);
+      }
+      try (ResultSet rows = ps.executeQuery()) {
+        while (rows.next()) {
+          out.add(rows.getInt(1));
+        }
+      }
+    }
   }
 
   private static void casUpdateGameCharacterClass(
