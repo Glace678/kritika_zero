@@ -10,13 +10,20 @@ import static org.jfzr.feature.AuctionListingStore.ensureSchema;
 import java.sql.*;
 import java.util.*;
 import org.jfzr.economy.EnchantService;
+import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.AuctionEscrow;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Phase9Wire.Request;
 import org.jfzr.util.InventoryTabIndex;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class AuctionMarket {
+  private static final Logger LOG = LoggerFactory.getLogger(AuctionMarket.class);
+  private static final String LEGACY_BUY_CHANNEL = "AUCTION_LEGACY_BUY";
+  private static final String AUCTION_MAIL_SENDER = "拍卖行";
   // Full-gear rows already use this namespace in the ordinary market view.
   static final long FULL_LISTING_OFFSET = 1_000_000_000L;
   private final Phase9Endgame game;
@@ -140,7 +147,9 @@ final class AuctionMarket {
     require(seller == owner);
     int n = (int) one(connection, "SELECT qty FROM p9_trades WHERE oid=?", oid);
     require(n > 0);
-    require(exec(connection, "DELETE FROM p9_trades WHERE oid=? AND owner=?", oid, owner) == 1);
+    require(
+        exec(connection, "DELETE FROM p9_trades WHERE oid=? AND owner=? AND qty=?", oid, owner, n)
+            == 1);
     Phase9MarketActivities.deliverPurchasedItem(
         connection,
         owner,
@@ -155,27 +164,11 @@ final class AuctionMarket {
   private int settleLegacyBuy(Connection connection, long oid, long seller, String item, int n)
       throws Exception {
     require(n > 0 && n <= 12);
-    if (AuctionListingStore.isSameAccount(connection, seller, owner)) {
-      P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY_BUY", seller, owner, oid);
-      throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY_BUY", oid, seller, owner);
-    }
-    require(seller != owner);
     long unitPrice = one(connection, "SELECT price FROM p9_trades WHERE oid=?", oid);
     require(unitPrice > 0 && unitPrice <= Integer.MAX_VALUE / n);
     long cost = Math.multiplyExact(unitPrice, (long) n);
-    try {
-      if (P12MarketAudit.isSameAccount(connection, seller, owner)) {
-        P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY", seller, owner, oid);
-        throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY", oid, seller, owner);
-      }
-      P12MarketAudit.auditAuctionDealPrice(
-          connection, "AUCTION_LEGACY", oid, seller, owner, item, cost, n, now, true);
-    } catch (P12MarketAudit.SameAccountTradeException
-        | P12MarketAudit.AbnormalPriceBlockedException
-        | BusinessRejectionException blocked) {
-      registerHardBlockAuditIfPresent(blocked);
-      throw blocked;
-    }
+    auditLegacyBuy(connection, oid, seller, item, cost, n);
+    require(seller != owner);
     int beforeQty = (int) one(connection, "SELECT qty FROM p9_trades WHERE oid=?", oid);
     require(
         exec(
@@ -189,16 +182,7 @@ final class AuctionMarket {
     long fee = Phase9Auction.calculateFee(cost, Phase9Auction.feeBps());
     long net = Math.subtractExact(cost, fee);
     game.gold(connection, -cost);
-    if (net > 0L) {
-      require(
-          exec(
-                  connection,
-                  "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
-                  net,
-                  seller,
-                  net)
-              == 1);
-    }
+    creditLegacySellerProceeds(connection, oid, beforeQty, n, seller, net);
     String sourceKey = "auction:legacy-buy:" + oid + ":" + beforeQty + ":" + n;
     Phase9MarketActivities.deliverPurchasedItem(
         connection,
@@ -208,7 +192,108 @@ final class AuctionMarket {
         n,
         "拍卖购买到货",
         "背包已满，您在拍卖行购买的物品已通过系统邮件寄出，请及时查收。");
+    P12MarketAudit.clearAllArbitrageCache();
     return n;
+  }
+
+  private void auditLegacyBuy(
+      Connection connection, long oid, long seller, String item, long cost, int n)
+      throws SQLException {
+    try {
+      if (P12MarketAudit.isSameAccount(connection, seller, owner)) {
+        P12MarketAudit.logSameAccountBlocked(connection, LEGACY_BUY_CHANNEL, seller, owner, oid);
+        throw new P12MarketAudit.SameAccountTradeException(LEGACY_BUY_CHANNEL, oid, seller, owner);
+      }
+      P12MarketAudit.auditAuctionDealPrice(
+          connection, LEGACY_BUY_CHANNEL, oid, seller, owner, item, cost, n, now, true);
+    } catch (P12MarketAudit.SameAccountTradeException
+        | P12MarketAudit.AbnormalPriceBlockedException
+        | BusinessRejectionException blocked) {
+      registerHardBlockAuditIfPresent(blocked);
+      throw blocked;
+    }
+  }
+
+  private void creditLegacySellerProceeds(
+      Connection connection, long oid, int beforeQty, int n, long seller, long net)
+      throws SQLException {
+    if (net <= 0L) {
+      return;
+    }
+    Long sellerGold = readLegacySellerGold(connection, seller);
+    if (sellerGold == null) {
+      if (UnifiedGameLedgerRepository.enabled()) {
+        var ledger =
+            new UnifiedGameLedgerRepository(
+                connection, 0x3356, "auction:legacy-orphan-proceeds:" + oid + ":" + beforeQty + ":" + n);
+        ledger.forfeitToOrphanEscrow(
+            "escrow:auction:legacy-proceeds:" + oid + ":" + beforeQty + ":" + n, "GOLD", net);
+      }
+      LOG.warn(
+          "Legacy auction sold for hard-deleted seller; proceeds forfeited: oid={} seller={} net={}",
+          oid, seller, net);
+      return;
+    }
+    if (!isSoftDeletedSeller(connection, seller) && net <= (long) Integer.MAX_VALUE - sellerGold) {
+      require(
+          exec(
+                  connection,
+                  "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+                  net,
+                  seller,
+                  net)
+              == 1);
+      return;
+    }
+    ensureLegacyMailDeliveryTable(connection);
+    String mailKey = "auction:legacy-proceeds:" + oid + ":" + beforeQty + ":" + n;
+    long mailId =
+        MailService.deliverCurrencyMail(
+            connection,
+            seller,
+            mailKey,
+            "拍卖售出结算",
+            "您的材料挂单已成交，因钱包余额已达上限，扣除手续费后收益已随信寄出。",
+            Math.toIntExact(net),
+            0L,
+            0L,
+            AUCTION_MAIL_SENDER,
+            "AUCTION");
+    require(mailId > 0L);
+  }
+
+  private static Long readLegacySellerGold(Connection connection, long seller) throws SQLException {
+    try (var ps = connection.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setLong(1, seller);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : null;
+      }
+    }
+  }
+
+  private static boolean isSoftDeletedSeller(Connection connection, long seller) throws SQLException {
+    if (!TradeModels.columnExists(connection, "game_character", "delete_at")) {
+      return false;
+    }
+    try (var ps =
+        connection.prepareStatement(
+            "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NOT NULL LIMIT 1")) {
+      ps.setLong(1, seller);
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void ensureLegacyMailDeliveryTable(Connection connection) throws SQLException {
+    try (Statement st = connection.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+              + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "source_key TEXT NOT NULL,"
+              + "mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+              + "PRIMARY KEY(owner,source_key))");
+    }
   }
 
   private void registerHardBlockAuditIfPresent(Throwable failure) {

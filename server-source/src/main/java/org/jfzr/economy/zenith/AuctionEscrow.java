@@ -13,17 +13,20 @@ import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.update;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.feature.P12MarketAudit;
 import org.jfzr.feature.Phase9Auction;
+import org.jfzr.util.InventoryTabIndex;
 import org.jfzr.util.SlotKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,6 +60,10 @@ public final class AuctionEscrow {
       """;
 
   private record Candidate(long expires, long oid) {}
+
+  private record LegacyLot(long oid, long owner, String item, int qty) {}
+
+  private record LegacyItemMeta(long rowId, String grade, double durability, int maxStack, int tab) {}
 
   private record Stock(long uid, long originUid, String definition, int qty, long catalog,
       String grade, double durability, int tab, int slot) {
@@ -252,7 +259,188 @@ public final class AuctionEscrow {
         break;
       }
     }
+    if (settled < limit) {
+      returned += expireLegacyListings(db, nowEpochSec, limit - settled);
+    }
     return returned;
+  }
+
+  private static int expireLegacyListings(Database db, long nowEpochSec, int limit)
+      throws SQLException {
+    long lastExpires = Long.MIN_VALUE;
+    long lastOid = Long.MIN_VALUE;
+    int settled = 0;
+    int returned = 0;
+    while (settled < limit) {
+      int remaining = limit - settled;
+      List<Candidate> candidates =
+          loadExpiredLegacyCandidates(db, nowEpochSec, lastExpires, lastOid, remaining);
+      if (candidates.isEmpty()) {
+        break;
+      }
+      for (Candidate candidate : candidates) {
+        lastExpires = candidate.expires();
+        lastOid = candidate.oid();
+        int outcome = expireSingleLegacySafely(db, candidate.oid(), nowEpochSec);
+        if (outcome != 0) {
+          settled++;
+        }
+        if (outcome > 0) {
+          returned++;
+        }
+      }
+      if (candidates.size() < remaining) {
+        break;
+      }
+    }
+    return returned;
+  }
+
+  private static List<Candidate> loadExpiredLegacyCandidates(
+      Database db, long nowEpochSec, long lastExpires, long lastOid, int limit)
+      throws SQLException {
+    try (Connection readConn = db.open()) {
+      if (!StockIdentity.table(readConn, "p9_trades")) {
+        return List.of();
+      }
+      boolean hasEscrow = StockIdentity.table(readConn, "economy_auction_escrow");
+      String escrowFilter = hasEscrow
+          ? "AND NOT EXISTS (SELECT 1 FROM economy_auction_escrow e WHERE e.oid=t.oid) "
+          : "";
+      String sql =
+          "SELECT t.expires, t.oid FROM p9_trades t WHERE t.qty>0 AND t.expires<=? "
+              + escrowFilter
+              + "AND (t.expires>? OR (t.expires=? AND t.oid>?)) ORDER BY t.expires, t.oid LIMIT ?";
+      var candidates = new ArrayList<Candidate>();
+      try (var statement = readConn.prepareStatement(sql)) {
+        statement.setLong(1, nowEpochSec);
+        statement.setLong(2, lastExpires);
+        statement.setLong(3, lastExpires);
+        statement.setLong(4, lastOid);
+        statement.setInt(5, limit);
+        try (var rows = statement.executeQuery()) {
+          while (rows.next()) {
+            candidates.add(new Candidate(rows.getLong(1), rows.getLong(2)));
+          }
+        }
+      }
+      return candidates;
+    }
+  }
+
+  private static int expireSingleLegacySafely(Database db, long oid, long nowEpochSec) {
+    try {
+      return TradeModels.runImmediate(db, conn -> expireSingleLegacy(conn, oid, nowEpochSec));
+    } catch (Exception failure) {
+      log.warn("Legacy material auction expiry failed: oid={} reason={}",
+          oid, failure.getMessage(), failure);
+      return 0;
+    }
+  }
+
+  private static int expireSingleLegacy(Connection conn, long oid, long nowEpochSec)
+      throws Exception {
+    LegacyLot lot = loadExpiredLegacyLot(conn, oid, nowEpochSec);
+    if (lot == null) {
+      return 0;
+    }
+    if (update(conn, "DELETE FROM p9_trades WHERE oid=? AND owner=? AND qty=?",
+        lot.oid(), lot.owner(), lot.qty()) != 1) {
+      return 0;
+    }
+    if (!characterExists(conn, lot.owner())) {
+      log.warn("Legacy material auction expired for missing seller: oid={} seller={} item={} qty={}",
+          lot.oid(), lot.owner(), lot.item(), lot.qty());
+      return -1;
+    }
+    returnLegacyToSeller(conn, lot);
+    return 1;
+  }
+
+  private static LegacyLot loadExpiredLegacyLot(Connection conn, long oid, long nowEpochSec)
+      throws SQLException {
+    boolean hasEscrow = StockIdentity.table(conn, "economy_auction_escrow");
+    String sql = hasEscrow
+        ? "SELECT t.owner, t.item, t.qty FROM p9_trades t WHERE t.oid=? AND t.qty>0 AND t.expires<=? "
+            + "AND NOT EXISTS (SELECT 1 FROM economy_auction_escrow e WHERE e.oid=t.oid)"
+        : "SELECT t.owner, t.item, t.qty FROM p9_trades t WHERE t.oid=? AND t.qty>0 AND t.expires<=?";
+    try (var statement = conn.prepareStatement(sql)) {
+      statement.setLong(1, oid);
+      statement.setLong(2, nowEpochSec);
+      try (var rows = statement.executeQuery()) {
+        return rows.next()
+            ? new LegacyLot(oid, rows.getLong(1), rows.getString(2), rows.getInt(3))
+            : null;
+      }
+    }
+  }
+
+  private static void returnLegacyToSeller(Connection conn, LegacyLot lot) throws Exception {
+    if (!TradeModels.tableExists(conn, "track2_mail")) {
+      RewardInventory.give(conn, lot.owner(), lot.item(), lot.qty());
+      return;
+    }
+    ensureLegacyMailDeliveryTable(conn);
+    LegacyItemMeta meta = readLegacyItemMeta(conn, lot.item());
+    String baseKey = "auction:material-expire:" + lot.oid();
+    int remaining = lot.qty();
+    int part = 0;
+    while (remaining > 0) {
+      int chunk = Math.min(remaining, meta.maxStack());
+      long uid = TradeModels.allocateSplitUid(conn);
+      var spec = new EscrowedItemSpec(
+          uid, uid, lot.item(), meta.rowId(), meta.grade(), meta.durability(), chunk,
+          0, null, meta.tab(), 0);
+      String key = part == 0 ? baseKey : baseKey + ":" + part;
+      MailService.deliverEscrowedItem(
+          conn, lot.owner(), key, "拍卖到期退回", "您的拍卖材料已到期未售出，请及时领取。",
+          0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
+      remaining -= chunk;
+      part++;
+    }
+  }
+
+  private static LegacyItemMeta readLegacyItemMeta(Connection conn, String itemId)
+      throws SQLException {
+    int defaultTab = InventoryTabIndex.of("MATERIAL_TAB");
+    if (!TradeModels.tableExists(conn, "ItemInfo")) {
+      return new LegacyItemMeta(0L, "LOW", 0.0, 9999, defaultTab);
+    }
+    String rowExpr = TradeModels.columnExists(conn, "ItemInfo", "row_id") ? "row_id" : "0";
+    String gradeExpr = TradeModels.columnExists(conn, "ItemInfo", "Grade") ? "Grade" : "'LOW'";
+    String durExpr = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_MaxDurability")
+        ? "EquipInfo_MaxDurability" : "0.0";
+    String stackExpr = TradeModels.columnExists(conn, "ItemInfo", "MaxStackCount")
+        ? "MaxStackCount" : "9999";
+    String tabExpr = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab")
+        ? "InventoryTab" : "''";
+    String sql = "SELECT " + rowExpr + "," + gradeExpr + "," + durExpr + "," + stackExpr + ","
+        + tabExpr + " FROM ItemInfo WHERE Id=? LIMIT 1";
+    try (var statement = conn.prepareStatement(sql)) {
+      statement.setString(1, itemId);
+      try (var rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return new LegacyItemMeta(0L, "LOW", 0.0, 9999, defaultTab);
+        }
+        String rawGrade = rows.getString(2);
+        String grade = (rawGrade == null || rawGrade.isBlank()) ? "LOW" : rawGrade;
+        int maxStack = Math.max(1, rows.getInt(4));
+        String rawTab = rows.getString(5);
+        int tab = (rawTab == null || rawTab.isBlank()) ? defaultTab : InventoryTabIndex.of(rawTab);
+        return new LegacyItemMeta(rows.getLong(1), grade, rows.getDouble(3), maxStack, tab);
+      }
+    }
+  }
+
+  private static void ensureLegacyMailDeliveryTable(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+              + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "source_key TEXT NOT NULL,"
+              + "mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+              + "PRIMARY KEY(owner,source_key))");
+    }
   }
 
   private static List<Candidate> loadExpiredCandidates(
