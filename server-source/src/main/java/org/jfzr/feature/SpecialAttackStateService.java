@@ -457,18 +457,19 @@ public final class SpecialAttackStateService {
     if (current.targetSerial() > 0 && requestedTarget != current.targetSerial()) {
       return TransitionOutcome.reject("mismatched special attack target");
     }
-    int effectiveGauge = Math.max(current.gaugeValue(), clampGauge(runtimeGauge));
-    if (effectiveGauge < REQUIRED_GAUGE) {
+    int clampedRuntimeGauge = clampGauge(runtimeGauge);
+    boolean consumeRuntime = clampedRuntimeGauge >= REQUIRED_GAUGE;
+    if (!consumeRuntime && current.gaugeValue() < REQUIRED_GAUGE) {
       return TransitionOutcome.reject("insufficient special attack gauge");
     }
-    int nextGauge = Math.max(0, current.gaugeValue() - REQUIRED_GAUGE);
+    int nextGauge = consumeRuntime ? current.gaugeValue() : current.gaugeValue() - REQUIRED_GAUGE;
     int nextTriggers = current.triggerCount() + 1;
     updateSession(
         conn, current.characterId(), State.STARTED, requestedTarget, nextGauge,
         current.activatedAtMs(), nowMs + ACTIVE_DURATION_MS, nowMs + COOLDOWN_MS, nextTriggers,
         nowMs, sectorGeneration, normalizeRunId(current.boundRunId()));
     mirrorProgressionState(conn, current.characterId(), State.STARTED.name(), nextTriggers, nowMs);
-    return runtimeGauge > 0L
+    return consumeRuntime
         ? TransitionOutcome.acceptAndConsumeRuntime(requestedTarget)
         : TransitionOutcome.accept(requestedTarget);
   }
