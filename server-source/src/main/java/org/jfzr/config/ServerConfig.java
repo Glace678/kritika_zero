@@ -54,6 +54,7 @@ public record ServerConfig(
   private static final long MAX_CONFIG_BYTES = 1_048_576L;
   private static final String ALLOW_NON_LOOPBACK_PROP = "jfzr.allowNonLoopbackBind";
   private static final Set<String> ALLOWED_LOG_LEVELS = VALID_LOG_LEVELS;
+  private static final int MAX_HEX_PAYLOAD_CHARS = 8192;
 
   public ServerConfig {
     validatePorts(worldStatusPort, gatewayPort, gamePort);
@@ -63,7 +64,6 @@ public record ServerConfig(
     validateRoleListRange(roleListFrom, roleListTo);
     requireRange("worldstatus.reply.op", worldStatusReplyOp, 0, 0xFFFF);
     validateHostToken("bind.address", bindAddress);
-    validateBindAddressPolicy(bindAddress);
     validateHostToken("gateway.advertise.host", advertiseHost);
     logLevel = validateLogLevel(logLevel);
     validateReplyIndices(loginBatchReplyIndices);
@@ -71,8 +71,6 @@ public record ServerConfig(
     if (frameMode == null) {
       throw new IllegalArgumentException("frame.mode must not be null");
     }
-    validateLogLevel(logLevel);
-    parseReplyIndices(loginBatchReplyIndices);
     validateNonLoopbackPolicy(
         bindAddress,
         frameMode,
@@ -409,27 +407,13 @@ public record ServerConfig(
     parseReplyIndices(rawIndices);
   }
 
-  private static void validateBindAddressPolicy(String bindAddress) {
-    if ("localhost".equalsIgnoreCase(bindAddress)) {
-      return;
-    }
-    boolean allowNonLoopback = "true".equals(System.getProperty(ALLOW_NON_LOOPBACK_PROP));
-    try {
-      InetAddress resolved = InetAddress.getByName(bindAddress);
-      if (!resolved.isLoopbackAddress() && !allowNonLoopback) {
-        throw new IllegalArgumentException("non_loopback_bind_requires_opt_in");
-      }
-    } catch (UnknownHostException ex) {
-      if (!allowNonLoopback) {
-        throw new IllegalArgumentException("non_loopback_bind_requires_opt_in", ex);
-      }
-      throw new IllegalArgumentException("Invalid bind.address", ex);
-    }
-  }
-
   private static void validateHexPayload(String name, String hex) {
     if (hex == null || hex.isEmpty()) {
       return;
+    }
+    if (hex.length() > MAX_HEX_PAYLOAD_CHARS) {
+      throw new IllegalArgumentException(
+          name + " exceeds max length " + MAX_HEX_PAYLOAD_CHARS);
     }
     if ((hex.length() % 2) != 0) {
       throw new IllegalArgumentException(name + " must have even length");
@@ -471,13 +455,6 @@ public record ServerConfig(
       return !address.isAnyLocalAddress() && address.isLoopbackAddress();
     } catch (UnknownHostException ex) {
       return false;
-    }
-  }
-
-  private static void validateLogLevel(String level) {
-    if (level == null || level.isBlank() || !VALID_LOG_LEVELS.contains(level.trim().toUpperCase(Locale.ROOT))) {
-      throw new IllegalArgumentException(
-          "Invalid log.level: " + level + " (expected TRACE|DEBUG|INFO|WARN|ERROR|OFF)");
     }
   }
 
