@@ -11,6 +11,9 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -30,6 +33,8 @@ public final class FriendGiftAndStackRegression {
   private static final long ACCT_A = 4294967353L;
   private static final long ACCT_B = 4294967371L;
   private static final long ACCT_C = 4294967399L;
+  private static final long ACCT_D = 4294967411L;
+  private static final long ACCT_E = 4294967429L;
   private static final byte[] EMPTY = new byte[0];
 
   private final AtomicInteger checks = new AtomicInteger();
@@ -38,6 +43,9 @@ public final class FriendGiftAndStackRegression {
   private final Session alice = actor(101, ACCT_A, "Alice");
   private final Session bob = actor(102, ACCT_B, "Bob");
   private final Session casey = actor(103, ACCT_C, "Casey");
+  private final Session dianaMain = actor(104, ACCT_D, "Diana");
+  private final Session dianaAlt = actor(105, ACCT_D, "Diana");
+  private final Session evan = actor(106, ACCT_E, "Evan");
 
   private FriendGiftAndStackRegression(Database db) throws Exception {
     this.db = db;
@@ -63,11 +71,15 @@ public final class FriendGiftAndStackRegression {
           + " stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0,"
           + " tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT, expire_time TEXT NOT NULL DEFAULT '')");
       st.execute("INSERT INTO account(id,login) VALUES "
-          + "(" + ACCT_A + ",'Alice'),(" + ACCT_B + ",'Bob'),(" + ACCT_C + ",'Casey')");
+          + "(" + ACCT_A + ",'Alice'),(" + ACCT_B + ",'Bob'),(" + ACCT_C + ",'Casey'),"
+          + "(" + ACCT_D + ",'Diana'),(" + ACCT_E + ",'Evan')");
       st.execute("INSERT INTO game_character(id,account_id,slot_index,name,level,gold) VALUES "
           + "(101," + ACCT_A + ",0,'Wind',50,1000),"
           + "(102," + ACCT_B + ",0,'Snow',45,1000),"
-          + "(103," + ACCT_C + ",0,'Rain',60,1000)");
+          + "(103," + ACCT_C + ",0,'Rain',60,1000),"
+          + "(104," + ACCT_D + ",0,'WindAlt',50,1000),"
+          + "(105," + ACCT_D + ",1,'Breeze',42,1000),"
+          + "(106," + ACCT_E + ",0,'Gale',48,1000)");
     }
     dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
   }
@@ -182,15 +194,17 @@ public final class FriendGiftAndStackRegression {
       check(((Number) sent.get("GiftCount")).intValue() == i, "unexpected GiftCount=" + sent.get("GiftCount"));
     }
     expect(alice, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
-    check(dao.loadEventProgress(102, "best_friend_pending_acct:" + ACCT_A) == 5,
-        "6th send mutated best_friend_pending_acct");
-    check(dao.loadEventProgress(101, "best_friend_stack:default") == 5, "6th send mutated best_friend_stack");
+    check(dao.loadEventProgress(0, "acct:" + ACCT_B + ":best_friend_pending:" + ACCT_A) == 5,
+        "6th send mutated account best_friend_pending");
+    check(dao.loadEventProgress(0, "acct:" + ACCT_A + ":best_friend_stack:default") == 5,
+        "6th send mutated account best_friend_stack");
 
     // 2. Receive up to daily cap (5) succeeds and advances Bob's stack count
     for (int i = 1; i <= 5; i++) {
       expect(bob, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Alice"), true);
     }
-    check(dao.loadEventProgress(102, "best_friend_stack:default") == 5, "bob stack count not incremented");
+    check(dao.loadEventProgress(0, "acct:" + ACCT_B + ":best_friend_stack:default") == 5,
+        "bob account stack count not incremented");
 
     // 3. Query RequestBestFriendStackEventInfo (0x9BEC): BestFriendStackCount == 5, RewardStackList == []
     verifyStackInfo(alice, "default", 5, List.of());
@@ -255,9 +269,71 @@ public final class FriendGiftAndStackRegression {
     reader.done();
   }
 
+  private void testSameAccountAltLimitsStackAndLegacyPending() throws Exception {
+    String day = LocalDate.now(ZoneOffset.UTC).format(DateTimeFormatter.BASIC_ISO_DATE);
+    // Establish mutual BEST_FRIEND between Diana(WindAlt=104) and Evan(Gale=106)
+    expect(dianaMain, P12FriendMentorService.OP_ADD_BEST_FRIEND, target("Evan", ACCT_E), true);
+    expect(evan, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bestResp(2, ACCT_D, "Diana"), true);
+
+    // Scenario D: Legacy pending key best_friend_pending_acct:<peerAccountId> on original char row
+    exec("INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) "
+        + "VALUES (104,'best_friend_pending_acct:" + ACCT_E + "',1,1700000000000)");
+    expect(dianaMain, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Evan"), true);
+    check(dao.loadEventProgress(104, "best_friend_pending_acct:" + ACCT_E) == 0,
+        "legacy best_friend_pending_acct not consumed");
+    check(dao.loadEventProgress(0, "acct:" + ACCT_D + ":best_recv_day:" + day) == 1,
+        "legacy pending receive not counted in account best_recv_day");
+
+    // Scenario A: WindAlt sends 5 (6th rejected), unbinds, Breeze rebinds and 1st send is rejected
+    for (int i = 1; i <= 5; i++) {
+      expect(dianaMain, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, true);
+    }
+    expect(dianaMain, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
+    expect(dianaMain, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, true);
+    expect(dianaAlt, P12FriendMentorService.OP_ADD_BEST_FRIEND, target("Evan", ACCT_E), true);
+    expect(evan, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bestResp(2, ACCT_D, "Diana"), true);
+    expect(dianaAlt, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
+    check(dao.loadEventProgress(0, "acct:" + ACCT_D + ":best_sent_day:" + day + ":" + ACCT_E) == 5,
+        "same-account alt rebind bypassed daily send limit");
+    check(dao.loadEventProgress(0, "acct:" + ACCT_E + ":best_friend_pending:" + ACCT_D) == 5,
+        "rejected alt send mutated peer pending count");
+
+    // Scenario C: WindAlt claims tier=1 on BF_SPRING, Breeze sees same stack & [1] and cannot re-claim
+    exec("INSERT INTO gameplay_setting VALUES ('best_friend_stack_reward:BF_SPRING:1','gold:5000,points:100','test')");
+    byte[] claimSpring1 = new PacketWriter().bytes(wide("BF_SPRING")).u32(1).toByteArray();
+    expect(dianaMain, P12FriendMentorService.OP_BEST_STACK_COMPLETE, claimSpring1, true);
+    check(scalarLong("SELECT gold FROM game_character WHERE id=104") == 6000L,
+        "WindAlt tier 1 gold not settled");
+    verifyStackInfo(dianaAlt, "BF_SPRING", 6, List.of(1));
+    expect(dianaAlt, P12FriendMentorService.OP_BEST_STACK_COMPLETE, claimSpring1, false);
+    check(scalarLong("SELECT gold FROM game_character WHERE id=105") == 1000L,
+        "Breeze duplicate tier 1 claim granted gold");
+
+    // Scenario B: Evan sends 5; WindAlt receives 4 (total recv today = 5); Breeze 6th receive rejected
+    for (int i = 1; i <= 5; i++) {
+      expect(evan, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, true);
+    }
+    for (int i = 1; i <= 4; i++) {
+      expect(dianaMain, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Evan"), true);
+    }
+    check(dao.loadEventProgress(0, "acct:" + ACCT_D + ":best_recv_day:" + day) == 5,
+        "account best_recv_day should reach 5");
+    expect(dianaAlt, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Evan"), false);
+    check(dao.loadEventProgress(0, "acct:" + ACCT_D + ":best_friend_pending:" + ACCT_E) == 1,
+        "rejected 6th receive consumed pending gift");
+
+    // Verify BestFriendSnapshot reads account-level cumulative giftCount (1 + 5 + 4 = 10) after alt rebind
+    try (Connection conn = db.open()) {
+      var snap = org.jfzr.social.community.FriendLedger.findBestFriendSnapshot(conn, ACCT_D);
+      check(snap.isPresent() && snap.get().giftCount() == 10,
+          "BestFriendSnapshot account giftCount mismatch: " + snap);
+    }
+  }
+
   private void run() throws Exception {
     testFriendDailyLimitAndCanSend();
     testBestFriendDailyLimitAndStackClosure();
+    testSameAccountAltLimitsStackAndLegacyPending();
     P12WaveRouter.flushBatchEngine(db);
     check(P12WaveRouter.batchEngineFor(db).errors() == 0, "unexpected SQL error");
     System.out.println("{\"assertions\":" + checks.get() + ",\"result\":\"PASS\"}");

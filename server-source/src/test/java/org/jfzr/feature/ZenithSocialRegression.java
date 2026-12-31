@@ -195,7 +195,7 @@ public final class ZenithSocialRegression {
     expect(alice, 0x0E4C, wide("Snow"), false);
     expect(alice, 0x0E4C, pair("Snow", "Rain"), false);
     check(dao.loadFriendRelations(101).isEmpty(), "malformed requests must not invent relationships");
-    check(dao.loadEventProgress(101, "best_friend_gifts") == 0, "empty recipient credited");
+    check(dao.loadEventProgress(0, "acct:" + FIRST + ":best_friend_gifts") == 0, "empty recipient credited");
   }
 
   private void friends() throws Exception {
@@ -224,7 +224,7 @@ public final class ZenithSocialRegression {
     check(number(expect(alice, 0x5CC9, EMPTY, true), "GiftCount") == 1, "outgoing count");
     expect(bob, 0x4FB4, wide("Alice"), true);
     expect(bob, 0x4FB4, wide("Alice"), false);
-    check(dao.loadEventProgress(102, "best_friend_gifts") == 1, "duplicate receipt");
+    check(dao.loadEventProgress(0, "acct:" + SECOND + ":best_friend_gifts") == 1, "duplicate receipt");
     expect(alice, 0xD2A3, target("Casey", 1030), false);
     check(dao.loadFriendRelations(101).size() == 1 && bestFriendCount(101) == 1, "second best friend must be rejected");
     check(number(expect(alice, 0x5CC9, EMPTY, true), "GiftCount") == 2, "existing best friend gift stays usable");

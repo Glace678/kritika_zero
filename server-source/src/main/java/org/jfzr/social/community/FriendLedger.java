@@ -25,6 +25,9 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 
 public final class FriendLedger {
+  static final int ACCOUNT_PROGRESS_OWNER_ID = 0;
+  static final String STACK_PREFIX = "best_friend_stack:";
+  static final String STACK_CLAIMED_PREFIX = "best_friend_stack_claimed:";
   static final String BEST = "BEST_FRIEND";
   static final String FRIEND = "FRIEND";
   static final String BLOCKED = "BLOCKED";
@@ -527,6 +530,10 @@ public final class FriendLedger {
     }
   }
 
+  static String accountKey(long accountId, String suffix) {
+    return "acct:" + accountId + ":" + suffix;
+  }
+
   static String utcDay() {
     return LocalDate.now(ZoneOffset.UTC).format(DateTimeFormatter.BASIC_ISO_DATE);
   }
@@ -546,17 +553,26 @@ public final class FriendLedger {
     if (!best) {
       return friendGift(peer, receive, day);
     }
-    int actorAnchor = ownBestAnchor(target);
     if (receive) {
-      consumeBestPending(actorAnchor, account, peer);
-      incrementCapped(actorAnchor, "best_recv_day:" + day, MAX_BEST_RECV_DAILY, "daily_present_recv_limit");
+      consumeBestPending(target, account, peer);
+      incrementCapped(
+          ACCOUNT_PROGRESS_OWNER_ID,
+          accountKey(actor.accountId(), "best_recv_day:" + day),
+          MAX_BEST_RECV_DAILY,
+          "daily_present_recv_limit");
     } else {
-      incrementCapped(actorAnchor, "best_sent_day:" + day + ":" + account,
-          MAX_BEST_SEND_DAILY, "daily_present_send_limit");
-      increment(peer, "best_friend_pending_acct:" + actor.accountId());
+      incrementCapped(
+          ACCOUNT_PROGRESS_OWNER_ID,
+          accountKey(actor.accountId(), "best_sent_day:" + day + ":" + account),
+          MAX_BEST_SEND_DAILY,
+          "daily_present_send_limit");
+      increment(
+          ACCOUNT_PROGRESS_OWNER_ID,
+          accountKey(account, "best_friend_pending:" + actor.accountId()));
     }
-    increment(actorAnchor, "best_friend_gifts");
-    return increment(actorAnchor, "best_friend_gifts_acct");
+    return increment(
+        ACCOUNT_PROGRESS_OWNER_ID,
+        accountKey(actor.accountId(), "best_friend_gifts"));
   }
 
   private int friendGift(int peer, boolean receive, String day) throws SQLException {
@@ -575,9 +591,19 @@ public final class FriendLedger {
     return increment(actor.characterId(), "friend_presents");
   }
 
-  private void consumeBestPending(int actorAnchor, long peerAccountId, int peerAnchor)
+  private void consumeBestPending(String target, long peerAccountId, int peerAnchor)
       throws SQLException {
+    if (decrementPending(
+        ACCOUNT_PROGRESS_OWNER_ID,
+        accountKey(actor.accountId(), "best_friend_pending:" + peerAccountId))) {
+      return;
+    }
+    int actorAnchor = ownBestAnchor(target);
     if (decrementPending(actorAnchor, "best_friend_pending_acct:" + peerAccountId)) {
+      return;
+    }
+    if (actorAnchor != actor.characterId()
+        && decrementPending(actor.characterId(), "best_friend_pending_acct:" + peerAccountId)) {
       return;
     }
     if (decrementPending(actorAnchor, "best_friend_pending:" + peerAnchor)) {
@@ -638,26 +664,10 @@ public final class FriendLedger {
     return FriendQueries.findRelationMeta(connection, actor.characterId(), targetName, kind);
   }
 
-  int accountStackAnchor() throws SQLException {
-    if (CommunityIdentity.hasTables(connection, "p12_best_friend_relation")) {
-      String bestSql = """
-          SELECT MIN(rel.character_id) FROM p12_best_friend_relation rel
-          JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
-          WHERE ch.account_id=?
-          """;
-      int bestAnchor = queryInt(bestSql, actor.accountId());
-      if (bestAnchor > 0) {
-        return bestAnchor;
-      }
-    }
-    String charSql = "SELECT MIN(id) FROM game_character WHERE account_id=? AND delete_at IS NULL";
-    int minChar = queryInt(charSql, actor.accountId());
-    return minChar > 0 ? minChar : actor.characterId();
-  }
-
-  int readAccountStackProgress(int scopeId, String accountKey, String legacyKey)
-      throws SQLException {
-    int accountValue = readProgress(scopeId, accountKey);
+  int readAccountStackProgress(String eventId) throws SQLException {
+    String legacyKey = STACK_PREFIX + eventId;
+    int accountValue = readProgress(
+        ACCOUNT_PROGRESS_OWNER_ID, accountKey(actor.accountId(), legacyKey));
     String legacySql = """
         SELECT COALESCE(MAX(p.progress_value), 0) FROM p12_event_progress p
         JOIN game_character ch ON ch.id=p.character_id
@@ -667,7 +677,25 @@ public final class FriendLedger {
     return Math.max(accountValue, legacyValue);
   }
 
-  void writeProgress(int characterId, String key, int value) throws SQLException {
+  void advanceAccountStackProgress(String eventId) throws SQLException {
+    int current = readAccountStackProgress(eventId);
+    require(current < Integer.MAX_VALUE, "gift count overflow");
+    writeProgress(
+        ACCOUNT_PROGRESS_OWNER_ID,
+        accountKey(actor.accountId(), STACK_PREFIX + eventId),
+        current + 1);
+  }
+
+  void claimAccountStackTierOnce(String eventId, int targetTier) throws SQLException {
+    String legacyKey = STACK_CLAIMED_PREFIX + eventId + ":" + targetTier;
+    require(!hasAccountProgress(legacyKey), "stack_reward_already_claimed");
+    require(
+        claimProgressOnce(
+            ACCOUNT_PROGRESS_OWNER_ID, accountKey(actor.accountId(), legacyKey)),
+        "stack_reward_already_claimed");
+  }
+
+  private void writeProgress(int characterId, String key, int value) throws SQLException {
     String sql = """
         INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
         VALUES(?,?,?,?)
@@ -677,7 +705,7 @@ public final class FriendLedger {
     executeUpdate(sql, characterId, key, value, System.currentTimeMillis());
   }
 
-  boolean hasAccountProgress(String legacyKey) throws SQLException {
+  private boolean hasAccountProgress(String legacyKey) throws SQLException {
     String sql = """
         SELECT 1 FROM p12_event_progress p
         JOIN game_character ch ON ch.id=p.character_id
@@ -687,7 +715,7 @@ public final class FriendLedger {
     return exists(sql, actor.accountId(), legacyKey);
   }
 
-  boolean claimProgressOnce(int characterId, String key) throws SQLException {
+  private boolean claimProgressOnce(int characterId, String key) throws SQLException {
     String sql = """
         INSERT OR IGNORE INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
         VALUES(?,?,1,?)
@@ -695,14 +723,16 @@ public final class FriendLedger {
     return executeUpdate(sql, characterId, key, System.currentTimeMillis()) == 1;
   }
 
-  Set<Integer> listAccountClaimedStackTiers(
-      int scopeId, String accountPrefix, String legacyPrefix) throws SQLException {
+  Set<Integer> listAccountClaimedStackTiers(String eventId) throws SQLException {
+    String legacyPrefix = STACK_CLAIMED_PREFIX + eventId + ":";
+    String accountPrefix = accountKey(actor.accountId(), legacyPrefix);
     Set<Integer> tiers = new TreeSet<>();
     String acctSql = """
         SELECT event_key FROM p12_event_progress
         WHERE character_id=? AND progress_value>0 AND substr(event_key,1,?)=?
         """;
-    collectPositiveTiers(acctSql, accountPrefix, tiers, scopeId, accountPrefix.length(), accountPrefix);
+    collectPositiveTiers(
+        acctSql, accountPrefix, tiers, ACCOUNT_PROGRESS_OWNER_ID, accountPrefix.length(), accountPrefix);
     String legacySql = """
         SELECT p.event_key FROM p12_event_progress p
         JOIN game_character ch ON ch.id=p.character_id
