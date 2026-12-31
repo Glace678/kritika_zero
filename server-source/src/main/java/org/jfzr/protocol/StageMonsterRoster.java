@@ -122,6 +122,7 @@ final class StageMonsterRoster {
   }
 
   int classifyPending(Session clientSession) {
+    boolean hadPending = !pendingAlive.isEmpty();
     int registered = 0;
     for (int serial : List.copyOf(pendingAlive.keySet())) {
       var kind = NpcClassifier.kindOf(npcForSerial(clientSession, serial));
@@ -132,6 +133,13 @@ final class StageMonsterRoster {
 
     if (registered > 0) {
       log.info("[combat] ★已回填 {} 只待判怪的分类（敌对存活={}）", registered, room.sectors.alive.size());
+    }
+
+    if (hadPending && pendingAlive.isEmpty() && clientSession != null && !room.sectors.cleared) {
+      boolean cleared = room.sectors.sendSectorClearProbe(clientSession, "待判分类完成");
+      if (cleared && !room.sectors.isBossSector(clientSession)) {
+        clientSession.monsterDeathOpenedDoor(true);
+      }
     }
 
     return registered;
@@ -361,6 +369,7 @@ final class StageMonsterRoster {
     if (actorSerials != null) {
       for (int actorSerial : actorSerials) {
         room.sectors.alive.remove(actorSerial);
+        pendingAlive.remove(actorSerial);
         lastValidPositions.remove(actorSerial);
         destroyed.put(actorSerial, Boolean.TRUE);
       }
