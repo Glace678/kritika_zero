@@ -157,12 +157,13 @@ final class StageSettlementClaims {
       if (reward.kind().equals("NONE") || (reward.kind().equals("ITEM") && reward.count() == 0)) {
         continue;
       }
-      var items = RewardInventory.give(db, role, reward.itemId(), reward.count());
-      entries.addAll(items);
-      for (var item : items) {
+      var outcome = RewardInventory.giveWithOutcome(
+          db, role, reward.itemId(), reward.count(), reward.grade(), 0, reward.statuses().isEmpty());
+      entries.addAll(outcome.all());
+      for (var item : outcome.created()) {
         applyRewardMetadata(db, role, item.item().id(), reward);
       }
-      markCardRewardItem(db, role, run, selected, index, items.getFirst().item().id());
+      markCardRewardItem(db, role, run, selected, index, outcome.all().getFirst().item().id());
     }
     if (owner.db.solo().enabled()) {
       entries.addAll(RewardInventory.give(db, role, org.jfzr.balance.EnhanceService.MATERIAL, 2));
@@ -172,7 +173,7 @@ final class StageSettlementClaims {
 
   private static void applyRewardMetadata(
       Connection db, long role, long item, StageSettlementDao.Reward reward) throws SQLException {
-    if (!reward.grade().isBlank()) {
+    if (reward.grade() != null && !reward.grade().isBlank()) {
       String sql = "UPDATE character_inventory SET grade=? WHERE id=? AND character_id=?";
       try (var grade = db.prepareStatement(sql)) {
         grade.setString(1, reward.grade());
