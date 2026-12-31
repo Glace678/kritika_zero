@@ -13,6 +13,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -23,7 +25,16 @@ public final class ClockedSparring implements AutoCloseable {
   private static final Set<String> CONTROL = Set.of("walk", "guard", "dodge", "counter", "wall");
   private static final long IDLE = 2_000_000_000L;
   private final StockNpcDecisionBook book;
-  private final ScheduledThreadPoolExecutor owner = new ScheduledThreadPoolExecutor(1);
+  private volatile Thread ownerThread;
+  private final ScheduledThreadPoolExecutor owner =
+      new ScheduledThreadPoolExecutor(
+          1,
+          task -> {
+            var thread = new Thread(task, "p18-clocked-dojo-owner");
+            thread.setDaemon(true);
+            ownerThread = thread;
+            return thread;
+          });
   private SparringConsole studio;
   private final DojoTiming timing = new DojoTiming();
   private long next, lastRequest, missed;
@@ -42,7 +53,8 @@ public final class ClockedSparring implements AutoCloseable {
 
   private void pulse() {
     long now = System.nanoTime();
-    long skipped = Math.max(0, (now - next) / SparringRoom.STEP_NANOS);
+    long delta = now - next;
+    long skipped = delta > 0 ? delta / SparringRoom.STEP_NANOS : 0L;
     if (studio != null && now - lastRequest <= IDLE) {
       studio.current().advance();
       timing.record(next, now, System.nanoTime());
@@ -52,15 +64,30 @@ public final class ClockedSparring implements AutoCloseable {
       studio.current().guard(false);
       idle = true;
     }
-    next += SparringRoom.STEP_NANOS * (skipped + 1);
+    long maxSteps = Long.MAX_VALUE / SparringRoom.STEP_NANOS - 1;
+    if (skipped >= maxSteps) {
+      next = now + SparringRoom.STEP_NANOS;
+    } else {
+      next += SparringRoom.STEP_NANOS * (skipped + 1);
+    }
     if (!owner.isShutdown()) {
       owner.schedule(this::pulse, Math.max(1, next - System.nanoTime()), TimeUnit.NANOSECONDS);
     }
   }
 
-  Object onOwner(String[] words) throws SQLException {
+  private void touchActivity() {
     lastRequest = System.nanoTime();
     idle = false;
+  }
+
+  private void abortStudio() {
+    if (studio != null) {
+      studio.abortRecording();
+      studio = null;
+    }
+  }
+
+  Object onOwner(String[] words) throws SQLException {
     if (words[0].equals("info")) {
       return Map.of(
           "host",
@@ -83,7 +110,9 @@ public final class ClockedSparring implements AutoCloseable {
       return result;
     }
     if (words[0].equals("lesson")) {
-      return lesson(words);
+      Object snap = lesson(words);
+      touchActivity();
+      return snap;
     }
     if (studio == null) {
       throw new IllegalStateException("choose a lesson before sending controls");
@@ -92,7 +121,9 @@ public final class ClockedSparring implements AutoCloseable {
       return snapshot();
     }
     if (CONTROL.contains(words[0])) {
-      return studio.command(words);
+      Object result = studio.command(words);
+      touchActivity();
+      return result;
     }
     throw new IllegalArgumentException("unsupported real-clock practice event");
   }
@@ -122,6 +153,7 @@ public final class ClockedSparring implements AutoCloseable {
       fresh.command(new String[] {"spawn", "Goblin", "front", "-.95", "0", ".95"});
       fresh.command(new String[] {"spawn", "GoblinThrower", "rear", "-3.8", "0", "-1"});
     }
+    abortStudio();
     studio = fresh;
     timing.reset();
     missed = 0;
@@ -179,7 +211,33 @@ public final class ClockedSparring implements AutoCloseable {
 
   @Override
   public void close() {
-    owner.shutdownNow();
+    Future<?> cleanup = null;
+    try {
+      if (Thread.currentThread() == ownerThread) {
+        abortStudio();
+      } else if (!owner.isShutdown()) {
+        cleanup = owner.submit(this::abortStudio);
+        cleanup.get(2, TimeUnit.SECONDS);
+      }
+    } catch (InterruptedException e) {
+      if (cleanup != null) {
+        cleanup.cancel(true);
+      }
+      Thread.currentThread().interrupt();
+    } catch (TimeoutException | ExecutionException | RejectedExecutionException e) {
+      if (cleanup != null) {
+        cleanup.cancel(true);
+      }
+    } finally {
+      owner.shutdownNow();
+      if (Thread.currentThread() != ownerThread) {
+        try {
+          owner.awaitTermination(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    }
   }
 
   public static void main(String[] args) throws Exception {
