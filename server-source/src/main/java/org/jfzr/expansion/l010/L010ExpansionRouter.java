@@ -6,6 +6,8 @@
 package org.jfzr.expansion.l010;
 
 import java.time.Clock;
+import java.util.Map;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.WearSync;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeRequestEnvelope;
@@ -57,6 +59,46 @@ public final class L010ExpansionRouter {
     }
     L010DailyTodoResetHandler.handle(context, session, clock);
     return true;
+  }
+
+  /** Returns whether {@code opcode} belongs to the unified 10-opcode L010 P12 event surface. */
+  public static boolean supportsP12(int opcode) {
+    return L010ExpansionRouter_PR1002.supports(opcode);
+  }
+
+  /** Unified single P12 facade for all 10 online/keep-connection/period/effective event opcodes. */
+  public static boolean tryHandleP12(
+      P12WaveStateDao stateDao,
+      Session session,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    return L010ExpansionRouter_PR1002.tryHandleP12(stateDao, session, opcode, packet, overrides);
+  }
+
+  /** Unified single P12 facade with explicit characterId and sessionToken. */
+  public static boolean tryHandleP12(
+      P12WaveStateDao stateDao,
+      int characterId,
+      String sessionToken,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    return L010ExpansionRouter_PR1002.tryHandleP12(
+        stateDao, characterId, sessionToken, opcode, packet, overrides);
+  }
+
+  /** Unified single P12 facade with explicit characterId, accountId, and sessionToken. */
+  public static boolean tryHandleP12(
+      P12WaveStateDao stateDao,
+      int characterId,
+      long accountId,
+      String sessionToken,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    return L010ExpansionRouter_PR1002.tryHandleP12(
+        stateDao, characterId, accountId, sessionToken, opcode, packet, overrides);
   }
 
   private static boolean validateEmptyPayload(Packet packet) {

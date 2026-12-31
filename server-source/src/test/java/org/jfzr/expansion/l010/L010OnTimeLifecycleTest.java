@@ -130,9 +130,9 @@ public final class L010OnTimeLifecycleTest {
   private static int queryClaimCount(Database db, int actorId, String eventKey, String day) throws SQLException {
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(
-            "SELECT COUNT(*) FROM p12_event_period_claim "
-                + "WHERE character_id = ? AND event_key = ? AND business_day_cst = ?")) {
-      ps.setInt(1, actorId);
+            "SELECT COUNT(*) FROM l010_period_event_claim "
+                + "WHERE scope_key = ? AND event_key = ? AND business_day_cst = ?")) {
+      ps.setString(1, "CHR:" + actorId);
       ps.setString(2, eventKey);
       ps.setString(3, day);
       try (ResultSet rs = ps.executeQuery()) {
@@ -430,7 +430,7 @@ public final class L010OnTimeLifecycleTest {
       check(queryGold(db, actorId) == 1777L, "concurrent rush granted gold strictly once");
       check(queryItemCount(db, actorId, "Event_OnTime_Box") == 2L, "concurrent rush granted items strictly once");
       check(queryClaimCount(db, actorId, "EVT_RUSH", "2026-06-02") == 1,
-          "p12_event_period_claim has strictly 1 row for 2026-06-02");
+          "l010_period_event_claim has strictly 1 row for 2026-06-02");
     } finally {
       deleteDbFiles(dbPath);
     }

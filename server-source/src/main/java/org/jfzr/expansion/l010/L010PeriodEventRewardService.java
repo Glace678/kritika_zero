@@ -42,9 +42,10 @@ public final class L010PeriodEventRewardService {
   public static final int RESULT_REJECTED = 1;
 
   private static final L010PeriodEventRewardService DEFAULT_INSTANCE =
-      new L010PeriodEventRewardService(Clock.systemUTC());
+      new L010PeriodEventRewardService(L010OnTimeSessionGuard.defaultInstance());
 
   private final Clock clock;
+  private final L010OnTimeSessionGuard onTimeGuard;
 
   /** Deduplication scope for a period event in {@code l010_period_event_claim}. */
   public enum ClaimScope {
@@ -62,11 +63,16 @@ public final class L010PeriodEventRewardService {
       List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
 
   public L010PeriodEventRewardService() {
-    this(Clock.systemUTC());
+    this(L010OnTimeSessionGuard.defaultInstance());
   }
 
   public L010PeriodEventRewardService(Clock clock) {
-    this.clock = Objects.requireNonNull(clock, "clock");
+    this(new L010OnTimeSessionGuard(Objects.requireNonNull(clock, "clock"), System::nanoTime));
+  }
+
+  public L010PeriodEventRewardService(L010OnTimeSessionGuard onTimeGuard) {
+    this.onTimeGuard = Objects.requireNonNull(onTimeGuard, "onTimeGuard");
+    this.clock = onTimeGuard.clock();
   }
 
   public static L010PeriodEventRewardService defaultInstance() {
@@ -97,10 +103,17 @@ public final class L010PeriodEventRewardService {
   public boolean handle(
       P12WaveStateDao stateDao, int characterId, long accountId, int opcode,
       Packet packet, Map<String, Object> overrides) {
+    return handle(stateDao, characterId, accountId, "", opcode, packet, overrides);
+  }
+
+  /** P12 channel entrypoint with explicit session token for live monotonic on-time reads. */
+  public boolean handle(
+      P12WaveStateDao stateDao, int characterId, long accountId, String sessionToken,
+      int opcode, Packet packet, Map<String, Object> overrides) {
     if (!supports(opcode)) {
       return false;
     }
-    execute(stateDao, characterId, accountId, packet, overrides, null);
+    execute(stateDao, characterId, accountId, sessionToken, packet, overrides, null);
     return true;
   }
 
@@ -112,11 +125,12 @@ public final class L010PeriodEventRewardService {
     }
     int characterId = session == null ? -1 : session.characterId();
     long accountId = session == null ? -1L : session.accountId();
+    String sessionToken = session == null ? "" : session.id();
     Consumer<Packet> sender = (context != null && session != null)
         ? pushPacket -> context.sendPacket(session, pushPacket)
         : null;
     Map<String, Object> overrides = new LinkedHashMap<>();
-    return execute(stateDao, characterId, accountId, packet, overrides, sender);
+    return execute(stateDao, characterId, accountId, sessionToken, packet, overrides, sender);
   }
 
   /** Channel-agnostic entrypoint supporting both P12 overrides and a direct packet sender. */
@@ -126,12 +140,12 @@ public final class L010PeriodEventRewardService {
     if (packet == null || !supports(packet.opcode())) {
       throw new IllegalArgumentException("Unsupported period event reward opcode");
     }
-    return execute(stateDao, characterId, accountId, packet, overrides, packetSender);
+    return execute(stateDao, characterId, accountId, "", packet, overrides, packetSender);
   }
 
   private ClaimOutcome execute(
-      P12WaveStateDao stateDao, int characterId, long accountId, Packet packet,
-      Map<String, Object> overrides, Consumer<Packet> packetSender) {
+      P12WaveStateDao stateDao, int characterId, long accountId, String sessionToken,
+      Packet packet, Map<String, Object> overrides, Consumer<Packet> packetSender) {
     if (stateDao == null || stateDao.database() == null || characterId <= 0 || packet == null) {
       return emitRejection(List.of(), overrides, packetSender);
     }
@@ -140,12 +154,13 @@ public final class L010PeriodEventRewardService {
       return emitRejection(List.of(), overrides, packetSender);
     }
     L010PeriodEventLedger.ensureSchema(stateDao);
-    return processBatch(stateDao, characterId, accountId, request, overrides, packetSender);
+    return processBatch(
+        stateDao, characterId, accountId, sessionToken, request, overrides, packetSender);
   }
 
   private ClaimOutcome processBatch(
-      P12WaveStateDao stateDao, int characterId, long accountId, DecodedRewardRequest request,
-      Map<String, Object> overrides, Consumer<Packet> packetSender) {
+      P12WaveStateDao stateDao, int characterId, long accountId, String sessionToken,
+      DecodedRewardRequest request, Map<String, Object> overrides, Consumer<Packet> packetSender) {
     List<String> claimed = new ArrayList<>();
     List<String> failed = new ArrayList<>();
     List<P12StockSaveBridge.InventorySlotSync> allSlots = new ArrayList<>();
@@ -153,7 +168,7 @@ public final class L010PeriodEventRewardService {
 
     for (String eventKey : request.eventIds()) {
       GrantSync grantSync = tryClaimSingleEvent(
-          stateDao, characterId, accountId, eventKey, request.rewardTier());
+          stateDao, characterId, accountId, sessionToken, eventKey, request.rewardTier());
       if (grantSync == null) {
         failed.add(eventKey);
         continue;
@@ -174,20 +189,21 @@ public final class L010PeriodEventRewardService {
   }
 
   private GrantSync tryClaimSingleEvent(
-      P12WaveStateDao stateDao, int characterId, long accountId,
+      P12WaveStateDao stateDao, int characterId, long accountId, String sessionToken,
       String eventKey, int rewardTier) {
     try {
       return stateDao.runAtomic(true, connection -> claimSingleInTx(
-          connection, characterId, accountId, eventKey, rewardTier));
+          connection, characterId, accountId, sessionToken, eventKey, rewardTier));
     } catch (BusinessRejectionException rejected) {
       return null;
     }
   }
 
   private GrantSync claimSingleInTx(
-      Connection connection, int characterId, long accountId,
+      Connection connection, int characterId, long accountId, String sessionToken,
       String eventKey, int rewardTier) throws SQLException {
     long effectiveNow = P12EventConfigStore.monotonicNowMillis(clock.millis());
+    long nowMono = onTimeGuard.nowMonoNanos();
     if (!P12EventConfigStore.isEventActiveInTx(connection, eventKey, effectiveNow)) {
       throw new BusinessRejectionException("Period event inactive or expired: " + eventKey);
     }
@@ -196,14 +212,15 @@ public final class L010PeriodEventRewardService {
     if (reward == null || (reward.goldAmount() <= 0L && reward.itemCount() <= 0)) {
       throw new BusinessRejectionException("Missing configured reward for " + eventKey);
     }
-    L010PeriodEventLedger.verifyOnlineDurationInTx(connection, characterId, reward, effectiveNow);
-    L010PeriodEventLedger.verifyStockReadyInTx(connection, characterId, reward);
+    L010PeriodEventLedger.verifyOnlineDurationInTx(
+        connection, onTimeGuard, characterId, sessionToken, reward, effectiveNow, nowMono);
+    L010PeriodEventLedger.verifyStockReadyInTx(connection, characterId);
 
     String scopeKey = L010PeriodEventLedger.resolveScopeKeyInTx(
         connection, eventKey, characterId, accountId);
     String businessDayCst = DailyGrants.businessDay(Instant.ofEpochMilli(effectiveNow)).toString();
     boolean inserted = L010PeriodEventLedger.tryInsertClaimRowInTx(
-        connection, scopeKey, eventKey, rewardTier, businessDayCst, effectiveNow);
+        connection, scopeKey, characterId, eventKey, rewardTier, businessDayCst, effectiveNow);
     if (!inserted) {
       throw new BusinessRejectionException("Already claimed for scope " + scopeKey);
     }
@@ -239,7 +256,7 @@ public final class L010PeriodEventRewardService {
     }
   }
 
-  private static void appendPushPacket(Map<String, Object> overrides, Packet pushPacket) {
+  static void appendPushPacket(Map<String, Object> overrides, Packet pushPacket) {
     Object existing = overrides.get(WorldBossQueries.PUSH_PACKETS_KEY);
     List<Packet> packets = new ArrayList<>();
     if (existing instanceof List<?> currentList) {
