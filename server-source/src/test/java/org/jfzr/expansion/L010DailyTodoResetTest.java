@@ -22,7 +22,10 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -51,6 +54,7 @@ public final class L010DailyTodoResetTest {
 
   public static void main(String[] args) throws Exception {
     verifyMetadataAndDirectionGuards();
+    verifyP12FacadeGuards();
     Path home = Files.createTempDirectory("l010-daily-reset-");
     try {
       Path resourceDir = home.resolve("resources");
@@ -89,6 +93,48 @@ public final class L010DailyTodoResetTest {
     expect(
         L010DailyTodoResetHandler.businessDay(DAY2_AT_CUT).equals(LocalDate.of(2026, 12, 25)),
         "06:00:00 CST starts new business day");
+  }
+
+  private static void verifyP12FacadeGuards() {
+    Map<String, Object> nonP12Overrides = new LinkedHashMap<>();
+    expect(
+        !L010ExpansionRouter.tryHandleP12(
+            null, (Session) null, 0x4719, nativePacket(0x4719, new byte[0], 1), nonP12Overrides),
+        "tryHandleP12 must ignore C2S 0x4719");
+    expect(nonP12Overrides.isEmpty(), "ignored 0x4719 must not mutate P12 overrides");
+
+    Map<String, Object> nullSessionOverrides = new LinkedHashMap<>();
+    expect(
+        L010ExpansionRouter.tryHandleP12(
+            null, (Session) null, 0x486D, new Packet(0x486D, new byte[0]), nullSessionOverrides),
+        "tryHandleP12 must fail-closed on null session");
+    expect(
+        Integer.valueOf(1).equals(nullSessionOverrides.get("Result")),
+        "null session P12 facade call must reject with Result=1");
+
+    var channel = new EmbeddedChannel();
+    try {
+      Session unselected = new Session("l010-p12-unselected", channel, Stage.GAME);
+      Map<String, Object> unselectedOverrides = new LinkedHashMap<>();
+      expect(
+          L010ExpansionRouter.tryHandleP12(
+              null, unselected, 0x486D, new Packet(0x486D, new byte[0]), unselectedOverrides),
+          "tryHandleP12 must fail-closed on unselected session");
+      expect(
+          Integer.valueOf(1).equals(unselectedOverrides.get("Result")),
+          "unselected session P12 facade call must reject with Result=1");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+
+    Map<String, Object> invalidActorOverrides = new LinkedHashMap<>();
+    expect(
+        L010ExpansionRouter.tryHandleP12(
+            null, 0, "", 0x486D, new Packet(0x486D, new byte[0]), invalidActorOverrides),
+        "tryHandleP12(characterId, sessionToken) must fail-closed on invalid actor");
+    expect(
+        Integer.valueOf(1).equals(invalidActorOverrides.get("Result")),
+        "invalid actor P12 facade call must reject with Result=1");
   }
 
   private static void verifyUnselectedAndDisabledGuards(
@@ -192,12 +238,35 @@ public final class L010DailyTodoResetTest {
       context.sendPacket(session, s2cDps);
 
       var compat = new RequestGroup.Compatibility();
-      compat.bind("progression.daily", Scope.SOLO, (ctx, ses, pkt) -> true, 0xFF4C, 0xD3DA, 0x1537);
+      AtomicBoolean existingDailyInvoked = new AtomicBoolean(false);
       compat.bind(
-          "progression.daily.l010",
+          "progression.daily",
+          Scope.SOLO,
+          (ctx, ses, pkt) -> {
+            existingDailyInvoked.set(true);
+            return true;
+          },
+          0xFF4C,
+          0xD3DA,
+          0x1537);
+      compat.bind(
+          "progression.daily",
           Scope.SOLO,
           L010ExpansionRouter::tryHandle,
           L010ExpansionRouter.p4Opcodes());
+
+      expect(
+          "progression.daily".equals(compat.domainOf(0xFF4C, true))
+              && compat.policyOf(0xFF4C, true) == RequestGroup.ScenePolicy.ANY,
+          "existing progression.daily binding must keep domain and ANY policy");
+      expect(
+          "progression.daily".equals(compat.domainOf(0x4719, true))
+              && compat.policyOf(0x4719, true) == RequestGroup.ScenePolicy.ANY,
+          "L010 0x4719 binding must share registered progression.daily domain and ANY policy");
+      expect(
+          compat.run(context, session, nativePacket(0xFF4C, new byte[0], 8))
+              && existingDailyInvoked.get(),
+          "existing progression.daily handler must not be overwritten by L010 bind");
 
       Packet c2sReset = nativePacket(0x4719, new byte[0], 9);
       expect(compat.run(context, session, c2sReset), "compat router dispatches C2S 0x4719");
@@ -212,6 +281,21 @@ public final class L010DailyTodoResetTest {
       assertFailureOnly(drainPackets(channel));
       String today = L010DailyTodoResetHandler.businessDay(Instant.now()).toString();
       expect(countResetReceipts(context.database(), owner, today) == 1, "S2C payload did not mutate DB");
+
+      var unregisteredCompat = new RequestGroup.Compatibility();
+      unregisteredCompat.bind(
+          "progression.daily.l010",
+          Scope.SOLO,
+          L010ExpansionRouter::tryHandle,
+          L010ExpansionRouter.p4Opcodes());
+      expect(
+          unregisteredCompat.policyOf(0x4719, true) == RequestGroup.ScenePolicy.DENY_ALL,
+          "unregistered domain must resolve to ScenePolicy.DENY_ALL");
+      expect(
+          !unregisteredCompat.run(context, session, nativePacket(0x4719, new byte[0], 10)),
+          "unregistered domain must deny C2S 0x4719");
+      expect(unregisteredCompat.deniedHits() == 1, "unregistered domain denial must be audited");
+      expect(drainPackets(channel).isEmpty(), "denied unregistered domain must emit no packets");
     } finally {
       channel.finishAndReleaseAll();
     }

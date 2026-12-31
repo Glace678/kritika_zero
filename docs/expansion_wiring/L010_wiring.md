@@ -116,7 +116,7 @@ java -ea -cp "/tmp/l010-test-classes:server-source/build/classes:server-source/s
 在 `server-source/src/main/java/org/jfzr/feature/P4FeatureRouter.java` 中导入 `org.jfzr.expansion.l010.L010ExpansionRouter`，并在 `register(RequestGroup.Registrar target)` 方法末尾追加 **1 行注册代码**：
 
 ```java
-target.bind("progression.daily.l010", Scope.SOLO, guarded(L010ExpansionRouter::tryHandle), L010ExpansionRouter.p4Opcodes());
+target.bind("progression.daily", Scope.SOLO, guarded(L010ExpansionRouter::tryHandle), L010ExpansionRouter.p4Opcodes());
 ```
 
 ### 2.2 替换幽灵号 `0x27E2` 的核对要点
@@ -149,7 +149,7 @@ JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
 
 ## 4. 回滚方案
 
-- 若挂载后需要立即回滚，仅需删除 `P4FeatureRouter.register` 中新增的 1 行 `progression.daily.l010` 绑定（并恢复 `0x27e2` 或移除独占目录 `server-source/src/main/java/org/jfzr/expansion/l010/`）。
+- 若挂载后需要立即回滚，仅需删除 `P4FeatureRouter.register` 中新增的 1 行 `progression.daily`（`L010ExpansionRouter.p4Opcodes()`）绑定（并恢复 `0x27e2` 或移除独占目录 `server-source/src/main/java/org/jfzr/expansion/l010/`）。
 - 本扩展模块不引入任何新数据库表或结构变更，回滚零数据副作用。
 
 ---
@@ -223,7 +223,7 @@ l010Service.recordProgressAndPush(
 - `org.jfzr.expansion.l010.L010OnTimeSessionGuard`
   - 独立状态表：`l010_ontime_daily_state (character_id, event_key, business_day_cst, status, session_token, started_mono_ns, accumulated_seconds, updated_at, PRIMARY KEY (character_id, event_key, business_day_cst))`
   - 规则：只读调用 `DailyGrants.businessDay(Instant)` 对齐 `DailyTimer` 的 `06:00 CST` 业务日边界；单日累计上限钳制在 `86400` 秒；严禁修改 `DailyTimer.java`。
-- `org.jfzr.expansion.l010.L010ExpansionRouter`
+- `org.jfzr.expansion.l010.L010ExpansionRouter`（统一静态门面 `tryHandleP12(...)`，包内委派给 `L010ExpansionRouter_PR1002`）
   - 拦截 9 条 P12 在线/保活/周期/生效活动路由（`0x486D`、`0x78AA`、`0x0ABE`、`0x3243`、`0xD55C`、`0x0AC7`、`0x566E`、`0x58BC`、`0x920A`）。
   - 统一以当日 `business_day_cst` 分片核算在线时长，并通过 `p12_event_period_claim` 主键 `INSERT OR IGNORE` 与 `game_character` CAS / `RewardInventory.give` 在单次 `runAtomic(true)` 事务内原子发奖。
 
