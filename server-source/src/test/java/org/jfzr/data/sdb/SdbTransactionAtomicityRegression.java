@@ -27,6 +27,8 @@ public final class SdbTransactionAtomicityRegression {
     verifyStatusDefsBatchRollbackAndRecovery(workspace.resolve("status-defs.db"));
     verifyMissingStatusDefsTable(workspace.resolve("missing-status-defs.db"));
     verifyMetadataTablesExcludedFromLocalization(workspace.resolve("metadata-filter.db"));
+    verifyLikeWildcardEscapePreservesSdbPrefixedBusinessTables(
+        workspace.resolve("like-escape-filter.db"));
     verifySdbImporterRollbackCleansMemoryCache(workspace);
     verifyRelationBuilderRollbackAndRecovery(workspace.resolve("relation-builder.db"));
     verifyIndexIdsRollbackAndPointerDecoupling(workspace.resolve("index-ids-rollback.db"));
@@ -175,6 +177,47 @@ public final class SdbTransactionAtomicityRegression {
           scalar(db, "SELECT COUNT(*) FROM item_demo WHERE Name_cn = '测试键值'") == 1,
           "item_demo should still be localized");
       requireZeroLeases(db, "metadata exclusion");
+    }
+  }
+
+  private static void verifyLikeWildcardEscapePreservesSdbPrefixedBusinessTables(Path dbPath)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE sdb_meta (Name TEXT)");
+        stmt.execute("INSERT INTO sdb_meta VALUES ('KEY_TEST')");
+        stmt.execute("CREATE TABLE SDB_extra (Name TEXT)");
+        stmt.execute("INSERT INTO SDB_extra VALUES ('KEY_TEST')");
+        stmt.execute("CREATE TABLE SdbDemo (Name TEXT)");
+        stmt.execute("INSERT INTO SdbDemo VALUES ('KEY_TEST')");
+        stmt.execute("CREATE TABLE SqliteDemo (Name TEXT)");
+        stmt.execute("INSERT INTO SqliteDemo VALUES ('KEY_TEST')");
+        stmt.execute(
+            "CREATE TABLE NormalDemo (id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT)");
+        stmt.execute("INSERT INTO NormalDemo (Name) VALUES ('KEY_TEST')");
+      }
+      var report = new LocalizeImporter(db).localizeAll();
+      require(
+          report.tables() == 3,
+          "预期仅 SdbDemo、SqliteDemo 与 NormalDemo 参与本地化，实际: " + report);
+      require(
+          hasColumn(db, "SdbDemo", "Name_cn")
+              && scalar(db, "SELECT COUNT(*) FROM SdbDemo WHERE Name_cn = '测试键值'") == 1,
+          "SdbDemo 应生成并填充 Name_cn 列");
+      require(
+          hasColumn(db, "SqliteDemo", "Name_cn")
+              && scalar(db, "SELECT COUNT(*) FROM SqliteDemo WHERE Name_cn = '测试键值'") == 1,
+          "SqliteDemo 应生成并填充 Name_cn 列");
+      require(
+          hasColumn(db, "NormalDemo", "Name_cn")
+              && scalar(db, "SELECT COUNT(*) FROM NormalDemo WHERE Name_cn = '测试键值'") == 1,
+          "NormalDemo 应生成并填充 Name_cn 列");
+      require(!hasColumn(db, "sdb_meta", "Name_cn"), "内部元数据表 sdb_meta 不应生成 Name_cn 列");
+      require(!hasColumn(db, "SDB_extra", "Name_cn"), "大小写混合元数据表 SDB_extra 不应生成 Name_cn 列");
+      require(
+          !hasColumn(db, "sqlite_sequence", "name_cn"),
+          "SQLite 内部表 sqlite_sequence 不应生成 name_cn 列");
+      requireZeroLeases(db, "like wildcard escape filter");
     }
   }
 

@@ -71,8 +71,8 @@ public final class LocalizeImporter {
     var names = new ArrayList<String>();
     String sql =
         "SELECT name FROM sqlite_master WHERE type='table'"
-            + " AND name NOT LIKE 'sqlite_%'"
-            + " AND name NOT LIKE 'sdb_%'"
+            + " AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+            + " AND name NOT LIKE 'sdb\\_%' ESCAPE '\\'"
             + " AND name <> 'locale_text'"
             + " ORDER BY name";
     try (var statement = connection.createStatement(); var tables = statement.executeQuery(sql)) {
