@@ -1264,7 +1264,7 @@ public final class PetAndServantLifecycleService {
     requireNonBlank(newShapeId, "newShapeId");
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
-    requireNotInExpedition(connection, petSerial);
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     if (newShapeId.equals(current.shapeId())) {
       throw new LifecycleException(
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
@@ -1307,7 +1307,7 @@ public final class PetAndServantLifecycleService {
     requirePositive(petSerial, "petSerial");
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
-    requireNotInExpedition(connection, petSerial);
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     if (current.shapeId().equals(current.baseShapeId())) {
       throw new LifecycleException(
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
@@ -1360,8 +1360,8 @@ public final class PetAndServantLifecycleService {
     long now = nowEpochSeconds();
     PetInstance source = loadOwnedPetOrThrow(connection, characterId, sourcePetSerial);
     PetInstance target = loadOwnedPetOrThrow(connection, characterId, targetPetSerial);
-    requireNotInExpedition(connection, sourcePetSerial);
-    requireNotInExpedition(connection, targetPetSerial);
+    requireNotInExpedition(connection, characterId, source.petId(), sourcePetSerial);
+    requireNotInExpedition(connection, characterId, target.petId(), targetPetSerial);
     if (source.talentData().isBlank()) {
       throw new LifecycleException(
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
@@ -1422,7 +1422,7 @@ public final class PetAndServantLifecycleService {
     }
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
-    requireNotInExpedition(connection, petSerial);
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     deductOptionalMaterialInTx(connection, characterId, rules.transformRules().reidentifyCost());
     touchPetUpdatedAtInTx(connection, characterId, petSerial, now);
     upsertTransformStateInTx(
@@ -1474,7 +1474,7 @@ public final class PetAndServantLifecycleService {
     }
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
-    requireNotInExpedition(connection, petSerial);
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     deductOptionalMaterialInTx(connection, characterId, tr.changeStatusPercentageCost());
     touchPetUpdatedAtInTx(connection, characterId, petSerial, now);
     upsertTransformStateInTx(
@@ -1626,7 +1626,7 @@ public final class PetAndServantLifecycleService {
     Objects.requireNonNull(activeRules, "activeRules");
     PetInstance current = loadOwnedPetOrThrow(
         connection, characterId, petSerial, activeRules.transformRules().defaultStatusPercentage());
-    requireNotInExpedition(connection, petSerial);
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     int nextStage = current.evolveStage() + 1;
     if (nextStage > activeRules.maxEvolveStage()) {
       throw new LifecycleException(
@@ -1704,8 +1704,8 @@ public final class PetAndServantLifecycleService {
     int defaultPct = TransformRules.DEFAULT_STATUS_PERCENTAGE;
     PetInstance source = loadOwnedPetOrThrow(connection, characterId, sourcePetSerial, defaultPct);
     PetInstance target = loadOwnedPetOrThrow(connection, characterId, targetPetSerial, defaultPct);
-    requireNotInExpedition(connection, sourcePetSerial);
-    requireNotInExpedition(connection, targetPetSerial);
+    requireNotInExpedition(connection, characterId, source.petId(), sourcePetSerial);
+    requireNotInExpedition(connection, characterId, target.petId(), targetPetSerial);
     if (source.talentData() == null || source.talentData().isBlank()) {
       throw new LifecycleException(
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
@@ -1749,7 +1749,7 @@ public final class PetAndServantLifecycleService {
     String normalized = newShapeId.trim();
     PetInstance current = loadOwnedPetOrThrow(
         connection, characterId, petSerial, TransformRules.DEFAULT_STATUS_PERCENTAGE);
-    requireNotInExpedition(connection, petSerial);
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     if (normalized.equals(current.shapeId())) {
       throw new LifecycleException(
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
@@ -1783,7 +1783,7 @@ public final class PetAndServantLifecycleService {
     requirePositive(petSerial, "petSerial");
     PetInstance current = loadOwnedPetOrThrow(
         connection, characterId, petSerial, TransformRules.DEFAULT_STATUS_PERCENTAGE);
-    requireNotInExpedition(connection, petSerial);
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     String original = current.baseShapeId() == null ? "" : current.baseShapeId();
     if (original.equals(current.shapeId())) {
       throw new LifecycleException(
@@ -1830,7 +1830,7 @@ public final class PetAndServantLifecycleService {
     }
     PetInstance current = loadOwnedPetOrThrow(
         connection, characterId, petSerial, transformRules.defaultStatusPercentage());
-    requireNotInExpedition(connection, petSerial);
+    requireNotInExpedition(connection, characterId, current.petId(), petSerial);
     touchPetUpdatedAtInTx(connection, characterId, petSerial, nowEpochSeconds);
     upsertTransformStateInTx(
         connection, petSerial, current.baseShapeId(), current.talentData(),
@@ -2064,16 +2064,13 @@ public final class PetAndServantLifecycleService {
       sql.append("p.shape_id, '', ?, p.updated_at, ");
     }
     if (hasExpedition) {
-      sql.append("CASE WHEN b.pet_serial IS NOT NULL THEN 1 ELSE 0 END ");
+      sql.append(expeditionExistsExpr(connection));
     } else {
       sql.append("0 ");
     }
     sql.append("FROM p19_pet_instance p ");
     if (hasTransform) {
       sql.append("LEFT JOIN p19_pet_transform_state t ON p.pet_serial = t.pet_serial ");
-    }
-    if (hasExpedition) {
-      sql.append("LEFT JOIN p9_explore_pet_binding b ON p.pet_serial = b.pet_serial ");
     }
     sql.append("WHERE p.character_id = ? ORDER BY p.pet_serial ASC");
     List<PetProjection> result = new ArrayList<>();
@@ -2601,10 +2598,41 @@ public final class PetAndServantLifecycleService {
     }
   }
 
+  private static String expeditionExistsExpr(Connection connection) throws SQLException {
+    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "owner")
+        && hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "pet_id")) {
+      return "CASE WHEN EXISTS (SELECT 1 FROM p9_explore_pet_binding b "
+          + "WHERE b.owner = p.character_id "
+          + "AND (b.pet_id = p.pet_id OR (b.pet_serial > 0 AND b.pet_serial = p.pet_serial))) "
+          + "THEN 1 ELSE 0 END ";
+    }
+    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "character_id")) {
+      return "CASE WHEN EXISTS (SELECT 1 FROM p9_explore_pet_binding b "
+          + "WHERE b.character_id = p.character_id "
+          + "AND b.pet_serial > 0 AND b.pet_serial = p.pet_serial) "
+          + "THEN 1 ELSE 0 END ";
+    }
+    return "CASE WHEN EXISTS (SELECT 1 FROM p9_explore_pet_binding b "
+        + "WHERE b.pet_serial > 0 AND b.pet_serial = p.pet_serial) "
+        + "THEN 1 ELSE 0 END ";
+  }
+
   private static boolean isPetInExpedition(Connection connection, long petSerial)
       throws SQLException {
-    if (!tableExists(connection, TABLE_EXPLORE_PET_BINDING)) {
+    if (petSerial <= 0L || !tableExists(connection, TABLE_EXPLORE_PET_BINDING)) {
       return false;
+    }
+    if (tableExists(connection, TABLE_PET_INSTANCE)) {
+      String instanceSql =
+          "SELECT character_id, pet_id FROM p19_pet_instance WHERE pet_serial = ? LIMIT 1";
+      try (PreparedStatement ps = connection.prepareStatement(instanceSql)) {
+        ps.setLong(1, petSerial);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            return isPetInExpedition(connection, rs.getLong(1), rs.getString(2), petSerial);
+          }
+        }
+      }
     }
     String fallbackSql =
         "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial > 0 AND pet_serial = ? LIMIT 1";
@@ -2796,6 +2824,15 @@ public final class PetAndServantLifecycleService {
   private static void requireNotInExpedition(Connection connection, long petSerial)
       throws SQLException {
     if (isPetInExpedition(connection, petSerial)) {
+      throw new LifecycleException(
+          Reason.PET_ON_EXPEDITION,
+          "Pet is currently bound to an active expedition: " + petSerial);
+    }
+  }
+
+  private static void requireNotInExpedition(
+      Connection connection, long characterId, String petId, long petSerial) throws SQLException {
+    if (isPetInExpedition(connection, characterId, petId, petSerial)) {
       throw new LifecycleException(
           Reason.PET_ON_EXPEDITION,
           "Pet is currently bound to an active expedition: " + petSerial);
