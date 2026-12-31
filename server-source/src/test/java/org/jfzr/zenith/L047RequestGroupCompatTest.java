@@ -303,9 +303,11 @@ public final class L047RequestGroupCompatTest {
     try (GameContext soloCtx = openContext(work.resolve("routers.sqlite"), true)) {
       CharacterDao.Character actor = seedActor(soloCtx.database(), "l047_router");
       EmbeddedChannel channel = new EmbeddedChannel();
+      Session preChar = new Session("l047-router-prechar", channel, Stage.GAME);
       try {
-        Session preChar = new Session("l047-router-prechar", channel, Stage.GAME);
         preChar.account("l047_router");
+        soloCtx.sessions().add(preChar);
+        soloCtx.sessions().claimAccountOwnership(preChar);
         require(
             P4FeatureRouter.handle(soloCtx, preChar, new Packet(OP_OPTION_QUERY, new byte[0])),
             "P4FeatureRouter must still allow pre-character 0x80EA");
@@ -329,6 +331,7 @@ public final class L047RequestGroupCompatTest {
                 soloCtx, dungeonSession, new Packet(OP_MAIL_LIST, new byte[0])),
             "EconomyPacketRouter must allow mail list in dungeon");
       } finally {
+        soloCtx.sessions().releaseAccountOwnership(preChar);
         channel.finishAndReleaseAll();
       }
     }
