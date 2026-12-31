@@ -175,11 +175,18 @@ public final class AvatarDyes {
       throws SQLException {
     int cost = 0;
     var touched = new HashSet<String>();
+    String expireClause =
+        StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time")
+            ? " AND (trim(coalesce(v.expire_time,''), ' ' || char(9) || char(10) || char(13))=''"
+                + " OR julianday(v.expire_time) > julianday('now'))"
+            : "";
     try (var findP =
             connection.prepareStatement(
                 "SELECT v.id,i.Id,i.Grade,i.Dyeable,i.EquipInfo_EquipPart FROM p3_worn w JOIN"
                     + " character_inventory v ON v.id=w.instance AND v.character_id=w.character_id"
-                    + " AND v.equipped=1 JOIN ItemInfo i ON i.row_id=v.item_row_id AND"
+                    + " AND v.equipped=1"
+                    + expireClause
+                    + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND"
                     + " i.Id=v.item_id WHERE w.character_id=? AND w.tab=? AND w.slot=?");
         var old =
             connection.prepareStatement("SELECT color FROM p3_dye WHERE instance=? AND channel=?");

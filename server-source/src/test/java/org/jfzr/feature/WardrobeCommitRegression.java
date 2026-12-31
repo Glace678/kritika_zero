@@ -294,6 +294,19 @@ public final class WardrobeCommitRegression {
     require(AvatarDyes.palette(db, 5841).equals(Map.of(1, colors.get(0), 2, colors.get(1)))
         && scalar(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 82,
         "retry/replay must set both channels and charge exactly 18");
+    boolean hasExpireTime;
+    try (var connection = db.open()) {
+      hasExpireTime = StockLedgerRows.hasColumn(connection, "character_inventory", "expire_time");
+    }
+    if (hasExpireTime) {
+      sql(db, "UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE id=5841");
+      var expiredAction = new Packet(0xB566, dyeBody(colors.get(2), colors.get(1)));
+      require(submit(context, session, channel, expiredAction).equals(List.of(1)),
+          "expired worn item must return 0xE237 Result=1");
+      require(AvatarDyes.palette(db, 5841).equals(Map.of(1, colors.get(0), 2, colors.get(1)))
+          && scalar(db, "SELECT points FROM account_dye_point WHERE account_id=1") == 82,
+          "expired worn item dye must not mutate p3_dye or deduct dye points");
+    }
     System.out.println("PASS original owned dye entry rollback and one charge 100->82");
   }
 

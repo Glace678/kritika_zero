@@ -30,6 +30,7 @@ public final class CharacterAppearanceRegression {
       testAppearanceCatalog(work, catalog);
       testWardrobeStatusBonuses(work.resolve("wardrobe.db"));
       testDyePointServiceAndRollback(work.resolve("dye.db"), catalog);
+      testDyeExpireTimeFiltering(work.resolve("dye-expire.db"), catalog);
       testCharacterAppearanceServiceAndWire(work.resolve("service.db"), catalog);
       testPresetPersistenceAndAtomicRestore(work, catalog);
       System.out.println("PASS CharacterAppearanceRegression checks=" + checks);
@@ -262,6 +263,76 @@ public final class CharacterAppearanceRegression {
           () -> DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 4, Map.of(0, 1)))),
           "non-dyeable item rejected");
       require(DyePointService.balanceForCharacter(db, 1L) == 7, "balance untouched after rejected dyes");
+    }
+  }
+
+  private static void testDyeExpireTimeFiltering(Path dbPath, AppearanceCatalog catalog)
+      throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedAppearanceDb(db, catalog);
+      sql(db,
+          "ALTER TABLE character_inventory ADD COLUMN expire_time TEXT",
+          "UPDATE account_dye_point SET points=100 WHERE account_id=1",
+          "INSERT INTO ItemInfo VALUES"
+              + "(10,'DyePermNull','RARE','true','HEAD','','','',''),"
+              + "(11,'DyePermEmpty','RARE','true','HAIR','','','',''),"
+              + "(12,'DyePermBlank','RARE','true','UPPER','','','',''),"
+              + "(13,'DyeFutureSpace','RARE','true','LOWER','','','',''),"
+              + "(14,'DyeFutureIso','RARE','true','SHOES','','','',''),"
+              + "(15,'DyeExpSpace','RARE','true','GLOVE','','','',''),"
+              + "(16,'DyeExpIso','RARE','true','EYE','','','',''),"
+              + "(17,'DyeCorrupt','RARE','true','MOUTH','','','','')",
+          "INSERT INTO character_inventory"
+              + "(id,character_id,slot_key,slot_index,item_serial,item_row_id,item_id,tab,equipped,expire_time) VALUES"
+              + "(610,1,0,-1,610,10,'DyePermNull',4,1,NULL),"
+              + "(611,1,0,-1,611,11,'DyePermEmpty',4,1,''),"
+              + "(612,1,0,-1,612,12,'DyePermBlank',4,1,' \t\n '),"
+              + "(613,1,0,-1,613,13,'DyeFutureSpace',4,1,'2099-12-31 23:59:59'),"
+              + "(614,1,0,-1,614,14,'DyeFutureIso',4,1,'2099-12-31T23:59:59Z'),"
+              + "(615,1,0,-1,615,15,'DyeExpSpace',4,1,'2020-01-01 00:00:00'),"
+              + "(616,1,0,-1,616,16,'DyeExpIso',4,1,'2020-01-01T00:00:00Z'),"
+              + "(617,1,0,-1,617,17,'DyeCorrupt',4,1,'not-a-date')",
+          "DELETE FROM p3_worn WHERE character_id=1",
+          "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES"
+              + "(1,1,1,610,1),(1,1,2,611,1),(1,1,4,612,1),(1,1,7,613,1),(1,1,8,614,1),"
+              + "(1,1,5,615,1),(1,1,3,616,1),(1,1,6,617,1)");
+
+      // Expired (space-separated, ISO-8601) and corrupt expire_time must fail closed with zero mutations
+      for (int slot : new int[] {5, 3, 6}) {
+        expectThrows(IllegalArgumentException.class,
+            () -> DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, slot, Map.of(0, 1)))),
+            "expired/corrupt slot " + slot + " rejected");
+      }
+      require(DyePointService.balanceForCharacter(db, 1L) == 100, "balance untouched after expired/corrupt dye");
+      require(AvatarDyes.palette(db, 615L).isEmpty()
+          && AvatarDyes.palette(db, 616L).isEmpty()
+          && AvatarDyes.palette(db, 617L).isEmpty(), "expired/corrupt items have empty p3_dye");
+
+      // Mixed batch (valid + expired in both orders) must roll back atomically with zero point loss
+      var validChange = new AvatarDyes.Change(1, 1, Map.of(0, 1));
+      var expiredChange = new AvatarDyes.Change(1, 5, Map.of(0, 1));
+      expectThrows(IllegalArgumentException.class,
+          () -> DyePointService.applyChanges(db, 1L, List.of(validChange, expiredChange)),
+          "mixed batch valid-then-expired rejected");
+      expectThrows(IllegalArgumentException.class,
+          () -> DyePointService.applyChanges(db, 1L, List.of(expiredChange, validChange)),
+          "mixed batch expired-then-valid rejected");
+      require(DyePointService.balanceForCharacter(db, 1L) == 100, "balance untouched after mixed batch rollback");
+      require(AvatarDyes.palette(db, 610L).isEmpty() && AvatarDyes.palette(db, 615L).isEmpty(),
+          "mixed batch rollback leaves both items unchanged in p3_dye");
+
+      // Permanent (NULL, empty, whitespace-only) and future unexpired items succeed normally
+      var validReceipt = DyePointService.applyChanges(db, 1L, List.of(
+          new AvatarDyes.Change(1, 1, Map.of(0, 1)),
+          new AvatarDyes.Change(1, 2, Map.of(0, 1)),
+          new AvatarDyes.Change(1, 4, Map.of(0, 1)),
+          new AvatarDyes.Change(1, 7, Map.of(0, 1)),
+          new AvatarDyes.Change(1, 8, Map.of(0, 1))));
+      require(validReceipt.beforePoints() == 100 && validReceipt.afterPoints() == 65 && validReceipt.cost() == 35,
+          "5 valid permanent/unexpired items charged 5 * 7 = 35");
+      for (long id : new long[] {610L, 611L, 612L, 613L, 614L}) {
+        require(AvatarDyes.palette(db, id).equals(Map.of(0, 1)), "valid item " + id + " persisted in p3_dye");
+      }
     }
   }
 
