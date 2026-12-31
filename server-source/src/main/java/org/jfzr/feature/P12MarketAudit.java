@@ -1,11 +1,14 @@
 // 【模块职责】静态商品换汇价格图、套利检查与物品守恒。
 // 【上游入口与下游输出】P12EconomyService 分派，保持原公开签名、货币类型、写入顺序和事务。
-// 【线程模型与不变量】不创建额外线程或连接；沿用进场状态、消费校验与回滚策略。
+// 【线程模型与不变量】主事务内不直接写回滚拦截审计，改由受界单线程守护落库器在锁释放后去重落盘。
 // 【安全修改指南】使用隔离虚拟角色的既有商店和守恒回归，不改经济数值或正式数据。
 
 package org.jfzr.feature;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -16,8 +19,17 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -52,20 +64,28 @@ public final class P12MarketAudit {
     private final long refId;
     private final long sellerId;
     private final long buyerId;
+    private final long auditEventId;
 
     public SameAccountTradeException(
         String channel, long refId, long sellerId, long buyerId) {
+      this(channel, refId, sellerId, buyerId, 0L);
+    }
+
+    public SameAccountTradeException(
+        String channel, long refId, long sellerId, long buyerId, long auditEventId) {
       super("Same-account trade blocked on " + channel + " (ref=" + refId + ")");
       this.channel = channel;
       this.refId = refId;
       this.sellerId = sellerId;
       this.buyerId = buyerId;
+      this.auditEventId = auditEventId;
     }
 
     public String channel() { return channel; }
     public long refId() { return refId; }
     public long sellerId() { return sellerId; }
     public long buyerId() { return buyerId; }
+    public long auditEventId() { return auditEventId; }
   }
 
   public static final class AbnormalPriceBlockedException extends IllegalArgumentException {
@@ -77,10 +97,17 @@ public final class P12MarketAudit {
     private final long unitPrice;
     private final long referencePrice;
     private final double deviationRatio;
+    private final long auditEventId;
 
     public AbnormalPriceBlockedException(
         String channel, long refId, long sellerId, long buyerId, String itemId,
         long unitPrice, long referencePrice, double deviationRatio) {
+      this(channel, refId, sellerId, buyerId, itemId, unitPrice, referencePrice, deviationRatio, 0L);
+    }
+
+    public AbnormalPriceBlockedException(
+        String channel, long refId, long sellerId, long buyerId, String itemId,
+        long unitPrice, long referencePrice, double deviationRatio, long auditEventId) {
       super("Abnormal auction price blocked on " + channel + " (ref=" + refId + ")");
       this.channel = channel;
       this.refId = refId;
@@ -90,6 +117,7 @@ public final class P12MarketAudit {
       this.unitPrice = unitPrice;
       this.referencePrice = referencePrice;
       this.deviationRatio = deviationRatio;
+      this.auditEventId = auditEventId;
     }
 
     public String channel() { return channel; }
@@ -100,6 +128,7 @@ public final class P12MarketAudit {
     public long unitPrice() { return unitPrice; }
     public long referencePrice() { return referencePrice; }
     public double deviationRatio() { return deviationRatio; }
+    public long auditEventId() { return auditEventId; }
   }
 
   private P12MarketAudit() {}
@@ -242,18 +271,404 @@ public final class P12MarketAudit {
     }
   }
 
+  private static final int MAX_PENDING_AUDIT_EVENTS = 1024;
+  private static final long DEDUP_TTL_MS = 10_000L;
+  private static final int ASYNC_BUSY_RETRY_LIMIT = 40;
+  private static final long ASYNC_BUSY_BASE_MS = 10L;
+  private static final AtomicLong NEXT_AUDIT_EVENT_ID = new AtomicLong(0L);
+  private static final ConcurrentHashMap<Long, PendingAuditEvent> PENDING_BY_ID =
+      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<AuditDedupKey, ConcurrentLinkedDeque<PendingAuditEvent>>
+      PENDING_BY_KEY = new ConcurrentHashMap<>();
+  private static final LinkedBlockingQueue<PendingAuditEvent> ASYNC_QUEUE =
+      new LinkedBlockingQueue<>(MAX_PENDING_AUDIT_EVENTS);
+  private static final Set<PendingAuditEvent> IN_FLIGHT_EVENTS = ConcurrentHashMap.newKeySet();
+  private static final AtomicReference<Thread> ASYNC_WORKER = new AtomicReference<>();
+
+  private record AuditDedupKey(
+      String dbKey,
+      String eventType,
+      String channel,
+      long refId,
+      long sellerId,
+      long buyerId,
+      String itemId,
+      long unitPrice,
+      boolean blocked) {}
+
+  private static final class PendingAuditEvent {
+    final long eventId;
+    final String dbKey;
+    final String jdbcUrl;
+    final AuditDedupKey dedupKey;
+    final String eventType;
+    final String channel;
+    final long refId;
+    final long sellerId;
+    final long buyerId;
+    final String itemId;
+    final long unitPrice;
+    final long referencePrice;
+    final double deviationRatio;
+    final boolean blocked;
+    final String detail;
+    final long createdAt;
+    final long enqueuedAtMillis;
+    final AtomicBoolean claimed = new AtomicBoolean(false);
+    final CompletableFuture<Void> done = new CompletableFuture<>();
+
+    PendingAuditEvent(
+        long eventId, String dbKey, AuditDedupKey dedupKey, String eventType, String channel,
+        long refId, long sellerId, long buyerId, String itemId, long unitPrice,
+        long referencePrice, double deviationRatio, boolean blocked, String detail,
+        long createdAt, long enqueuedAtMillis) {
+      this.eventId = eventId;
+      this.dbKey = dbKey;
+      this.jdbcUrl = "jdbc:sqlite:" + dbKey;
+      this.dedupKey = dedupKey;
+      this.eventType = eventType;
+      this.channel = channel;
+      this.refId = refId;
+      this.sellerId = sellerId;
+      this.buyerId = buyerId;
+      this.itemId = itemId;
+      this.unitPrice = unitPrice;
+      this.referencePrice = referencePrice;
+      this.deviationRatio = deviationRatio;
+      this.blocked = blocked;
+      this.detail = detail;
+      this.createdAt = createdAt;
+      this.enqueuedAtMillis = enqueuedAtMillis;
+    }
+
+    boolean tryClaim() {
+      return claimed.compareAndSet(false, true);
+    }
+  }
+
+  public static void flushPendingAuditEventsForTest() {
+    for (int round = 0; round < 3; round++) {
+      List<PendingAuditEvent> snapshot = List.copyOf(IN_FLIGHT_EVENTS);
+      if (snapshot.isEmpty()) {
+        return;
+      }
+      for (PendingAuditEvent event : snapshot) {
+        awaitPendingCompletion(event);
+      }
+    }
+  }
+
+  private static void awaitPendingCompletion(PendingAuditEvent event) {
+    try {
+      event.done.get(15L, TimeUnit.SECONDS);
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("Interrupted while flushing pending market audit events", interrupted);
+    } catch (Exception failure) {
+      LOG.warn("[market-audit] Waiting for async audit event {} failed: {}",
+          event.eventId, failure.getMessage());
+    }
+  }
+
+  private static String resolveDbKey(Database db) {
+    if (db == null || db.isReadOnlySnapshot() || db.file() == null) {
+      return null;
+    }
+    return db.file().toAbsolutePath().normalize().toString();
+  }
+
+  private static String resolveDbKey(Connection conn) {
+    if (conn == null) {
+      return null;
+    }
+    try {
+      String url = conn.getMetaData().getURL();
+      if (url == null || !url.startsWith("jdbc:sqlite:")) {
+        return null;
+      }
+      String tail = url.substring("jdbc:sqlite:".length());
+      int q = tail.indexOf('?');
+      if (q >= 0) {
+        String query = tail.substring(q + 1);
+        if (query.contains("mode=ro") || query.contains("mode=memory")) {
+          return null;
+        }
+        tail = tail.substring(0, q);
+      }
+      if (tail.isBlank() || ":memory:".equals(tail) || tail.startsWith("file::memory:")) {
+        return null;
+      }
+      return Path.of(tail).toAbsolutePath().normalize().toString();
+    } catch (Exception failure) {
+      LOG.warn("[market-audit] Unable to resolve SQLite path from connection: {}", failure.getMessage());
+      return null;
+    }
+  }
+
+  private static AuditDedupKey dedupKey(
+      String dbKey, String eventType, String channel, long refId, long sellerId, long buyerId,
+      String itemId, long unitPrice, boolean blocked) {
+    return new AuditDedupKey(
+        dbKey,
+        eventType == null ? "" : eventType,
+        channel == null ? "" : channel,
+        refId,
+        sellerId,
+        buyerId,
+        itemId == null ? "" : itemId,
+        unitPrice,
+        blocked);
+  }
+
+  private static long enqueueOutOfTxAuditEvent(
+      Connection conn, String eventType, String channel, long refId, long sellerId, long buyerId,
+      String itemId, long unitPrice, long referencePrice, double deviationRatio,
+      boolean blocked, String detail, long createdAt) {
+    String dbKey = resolveDbKey(conn);
+    if (dbKey == null) {
+      return 0L;
+    }
+    long nowMs = System.currentTimeMillis();
+    pruneExpiredDedupEntries(nowMs);
+    String safeItem = itemId == null ? "" : itemId;
+    String safeDetail = detail == null ? "" : detail;
+    long eventId = NEXT_AUDIT_EVENT_ID.incrementAndGet();
+    AuditDedupKey key = dedupKey(
+        dbKey, eventType, channel, refId, sellerId, buyerId, safeItem, unitPrice, blocked);
+    PendingAuditEvent event = new PendingAuditEvent(
+        eventId, dbKey, key, eventType, channel, refId, sellerId, buyerId, safeItem,
+        unitPrice, referencePrice, deviationRatio, blocked, safeDetail, createdAt, nowMs);
+    PENDING_BY_ID.put(eventId, event);
+    PENDING_BY_KEY.computeIfAbsent(key, unused -> new ConcurrentLinkedDeque<>()).addLast(event);
+    IN_FLIGHT_EVENTS.add(event);
+    event.done.whenComplete((unused, err) -> IN_FLIGHT_EVENTS.remove(event));
+    if (!ASYNC_QUEUE.offer(event)) {
+      rollbackUnqueuedEvent(event);
+      LOG.warn("[market-audit] Async audit queue full; dropped event={} channel={} refId={}",
+          eventType, channel, refId);
+      return 0L;
+    }
+    ensureAsyncWorkerStarted();
+    return eventId;
+  }
+
+  private static void rollbackUnqueuedEvent(PendingAuditEvent event) {
+    PENDING_BY_ID.remove(event.eventId, event);
+    removeFromKeyQueue(event);
+    event.done.complete(null);
+  }
+
+  private static void removeFromKeyQueue(PendingAuditEvent event) {
+    ConcurrentLinkedDeque<PendingAuditEvent> deque = PENDING_BY_KEY.get(event.dedupKey);
+    if (deque != null) {
+      deque.removeFirstOccurrence(event);
+      if (deque.isEmpty()) {
+        PENDING_BY_KEY.remove(event.dedupKey, deque);
+      }
+    }
+  }
+
+  private static void pruneExpiredDedupEntries(long nowMs) {
+    if (PENDING_BY_ID.size() < 64) {
+      return;
+    }
+    for (PendingAuditEvent candidate : PENDING_BY_ID.values()) {
+      if (nowMs - candidate.enqueuedAtMillis > DEDUP_TTL_MS && candidate.done.isDone()) {
+        PENDING_BY_ID.remove(candidate.eventId, candidate);
+        removeFromKeyQueue(candidate);
+      }
+    }
+  }
+
+  private static PendingAuditEvent consumePendingEvent(
+      String dbKey, long auditEventId, AuditDedupKey key) {
+    if (auditEventId > 0L) {
+      PendingAuditEvent byId = PENDING_BY_ID.remove(auditEventId);
+      if (byId != null) {
+        removeFromKeyQueue(byId);
+        return byId;
+      }
+    }
+    if (dbKey == null || key == null) {
+      return null;
+    }
+    ConcurrentLinkedDeque<PendingAuditEvent> deque = PENDING_BY_KEY.get(key);
+    if (deque == null) {
+      return null;
+    }
+    long nowMs = System.currentTimeMillis();
+    while (true) {
+      PendingAuditEvent head = deque.pollFirst();
+      if (head == null) {
+        PENDING_BY_KEY.remove(key, deque);
+        return null;
+      }
+      PENDING_BY_ID.remove(head.eventId, head);
+      if (nowMs - head.enqueuedAtMillis <= DEDUP_TTL_MS) {
+        return head;
+      }
+    }
+  }
+
+  private static void ensureAsyncWorkerStarted() {
+    if (ASYNC_WORKER.get() != null) {
+      return;
+    }
+    Thread worker = new Thread(P12MarketAudit::runAsyncWorkerLoop, "p12-market-audit-writer");
+    worker.setDaemon(true);
+    if (ASYNC_WORKER.compareAndSet(null, worker)) {
+      worker.start();
+    }
+  }
+
+  private static void runAsyncWorkerLoop() {
+    while (true) {
+      try {
+        PendingAuditEvent event = ASYNC_QUEUE.take();
+        persistPendingEventAsync(event);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      } catch (Throwable failure) {
+        LOG.warn("[market-audit] Unexpected error in async audit worker: {}", failure.getMessage(), failure);
+      }
+    }
+  }
+
+  private static void persistPendingEventAsync(PendingAuditEvent event) {
+    if (event.claimed.get()) {
+      event.done.complete(null);
+      return;
+    }
+    try {
+      if (!Files.exists(Path.of(event.dbKey))) {
+        return;
+      }
+      writeAuditRowWithBusyRetry(event);
+    } catch (Exception failure) {
+      LOG.warn("[market-audit] Async audit persist failed for {} (ref={}): {}",
+          event.eventType, event.refId, failure.getMessage());
+    } finally {
+      event.done.complete(null);
+    }
+  }
+
+  private static void writeAuditRowWithBusyRetry(PendingAuditEvent event) throws SQLException {
+    Properties props = asyncWriteProps();
+    for (int attempt = 1; ; attempt++) {
+      if (event.claimed.get()) {
+        return;
+      }
+      try {
+        writeAuditRowOnce(event, props);
+        return;
+      } catch (SQLException error) {
+        if (!isSqliteBusy(error) || attempt >= ASYNC_BUSY_RETRY_LIMIT) {
+          throw error;
+        }
+        sleepBusyBackoff(attempt);
+      }
+    }
+  }
+
+  private static void writeAuditRowOnce(PendingAuditEvent event, Properties props) throws SQLException {
+    try (Connection conn = DriverManager.getConnection(event.jdbcUrl, props)) {
+      boolean txStarted = false;
+      try (Statement st = conn.createStatement()) {
+        st.execute("BEGIN IMMEDIATE");
+        txStarted = true;
+      }
+      try {
+        if (!event.tryClaim()) {
+          return;
+        }
+        insertAuditRow(
+            conn, event.eventType, event.channel, event.refId, event.sellerId, event.buyerId,
+            event.itemId, event.unitPrice, event.referencePrice, event.deviationRatio,
+            event.blocked, event.detail, event.createdAt);
+        try (Statement st = conn.createStatement()) {
+          st.execute("COMMIT");
+          txStarted = false;
+        }
+      } finally {
+        if (txStarted) {
+          rollbackQuietly(conn);
+        }
+      }
+    }
+  }
+
+  private static void rollbackQuietly(Connection conn) {
+    try (Statement st = conn.createStatement()) {
+      st.execute("ROLLBACK");
+    } catch (SQLException rollbackError) {
+      LOG.warn("[market-audit] Async audit rollback failed: {}", rollbackError.getMessage());
+    }
+  }
+
+  private static Properties asyncWriteProps() {
+    Properties props = new Properties();
+    props.setProperty("foreign_keys", "true");
+    props.setProperty("busy_timeout", "5000");
+    props.setProperty("synchronous", "NORMAL");
+    props.setProperty("temp_store", "MEMORY");
+    return props;
+  }
+
+  private static boolean isSqliteBusy(SQLException error) {
+    int code = error.getErrorCode();
+    if (code == 5 || code == 6) {
+      return true;
+    }
+    String msg = error.getMessage();
+    return msg != null && (msg.contains("SQLITE_BUSY") || msg.contains("database is locked"));
+  }
+
+  private static void sleepBusyBackoff(int attempt) throws SQLException {
+    try {
+      Thread.sleep(ASYNC_BUSY_BASE_MS * Math.min(attempt, 5));
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new SQLException("Interrupted while waiting for SQLite write lock", interrupted);
+    }
+  }
+
   public static void recordAuditEvent(
       Database db, String eventType, String channel, long refId, long sellerId, long buyerId,
       String itemId, long unitPrice, long referencePrice, double deviationRatio,
       boolean blocked, String detail) {
+    recordAuditEvent(
+        db, 0L, eventType, channel, refId, sellerId, buyerId, itemId,
+        unitPrice, referencePrice, deviationRatio, blocked, detail);
+  }
+
+  public static void recordAuditEvent(
+      Database db, long auditEventId, String eventType, String channel, long refId,
+      long sellerId, long buyerId, String itemId, long unitPrice, long referencePrice,
+      double deviationRatio, boolean blocked, String detail) {
     if (db == null) {
       return;
     }
+    PendingAuditEvent pending = null;
+    if (blocked) {
+      String dbKey = resolveDbKey(db);
+      AuditDedupKey key = dbKey == null ? null : dedupKey(
+          dbKey, eventType, channel, refId, sellerId, buyerId, itemId, unitPrice, true);
+      pending = consumePendingEvent(dbKey, auditEventId, key);
+      if (pending != null && pending.claimed.get()) {
+        awaitPendingCompletion(pending);
+        return;
+      }
+    }
+    PendingAuditEvent claimedCandidate = pending;
     try {
       TradeModels.runImmediate(
           db,
           conn -> {
-            recordAuditEventInTx(
+            if (claimedCandidate != null && !claimedCandidate.tryClaim()) {
+              return null;
+            }
+            insertAuditRow(
                 conn, eventType, channel, refId, sellerId, buyerId, itemId,
                 unitPrice, referencePrice, deviationRatio, blocked, detail,
                 System.currentTimeMillis());
@@ -261,10 +676,39 @@ public final class P12MarketAudit {
           });
     } catch (Exception failure) {
       LOG.warn("[market-audit] Failed to persist audit event {}: {}", eventType, failure.getMessage());
+    } finally {
+      if (claimedCandidate != null) {
+        claimedCandidate.done.complete(null);
+      }
     }
   }
 
   public static void recordAuditEventInTx(
+      Connection conn, String eventType, String channel, long refId, long sellerId, long buyerId,
+      String itemId, long unitPrice, long referencePrice, double deviationRatio,
+      boolean blocked, String detail, long createdAt) throws SQLException {
+    PendingAuditEvent pending = null;
+    if (blocked) {
+      String dbKey = resolveDbKey(conn);
+      AuditDedupKey key = dbKey == null ? null : dedupKey(
+          dbKey, eventType, channel, refId, sellerId, buyerId, itemId, unitPrice, true);
+      pending = consumePendingEvent(dbKey, 0L, key);
+      if (pending != null && !pending.tryClaim()) {
+        return;
+      }
+    }
+    try {
+      insertAuditRow(
+          conn, eventType, channel, refId, sellerId, buyerId, itemId,
+          unitPrice, referencePrice, deviationRatio, blocked, detail, createdAt);
+    } finally {
+      if (pending != null) {
+        pending.done.complete(null);
+      }
+    }
+  }
+
+  private static void insertAuditRow(
       Connection conn, String eventType, String channel, long refId, long sellerId, long buyerId,
       String itemId, long unitPrice, long referencePrice, double deviationRatio,
       boolean blocked, String detail, long createdAt) throws SQLException {
@@ -292,13 +736,16 @@ public final class P12MarketAudit {
 
   public static void logSameAccountBlocked(
       Connection conn, String channel, long sellerId, long buyerId, long refId) throws SQLException {
+    logSameAccountBlockedWithId(conn, channel, sellerId, buyerId, refId);
+  }
+
+  static long logSameAccountBlockedWithId(
+      Connection conn, String channel, long sellerId, long buyerId, long refId) throws SQLException {
     LOG.warn("[market-audit] event=SAME_ACCOUNT_BLOCK channel={} refId={} sellerId={} buyerId={}",
         channel, refId, sellerId, buyerId);
-    if (conn != null && conn.getAutoCommit()) {
-      recordAuditEventInTx(
-          conn, "SAME_ACCOUNT_BLOCK", channel, refId, sellerId, buyerId, "",
-          0L, 0L, 0.0, true, "same account wash-trade blocked", System.currentTimeMillis());
-    }
+    return enqueueOutOfTxAuditEvent(
+        conn, "SAME_ACCOUNT_BLOCK", channel, refId, sellerId, buyerId, "",
+        0L, 0L, 0.0, true, "same account wash-trade blocked", System.currentTimeMillis());
   }
 
   public static void auditAuctionDealPrice(
@@ -322,20 +769,18 @@ public final class P12MarketAudit {
         LOG.warn(
             "[market-audit] event=ABNORMAL_PRICE_BLOCK channel={} refId={} item={} unit={} ref={} ratio={}",
             channel, refId, itemId, unitPrice, referencePrice, ratio);
-        if (conn.getAutoCommit()) {
-          recordAuditEventInTx(
-              conn, "ABNORMAL_PRICE", channel, refId, sellerId, buyerId, itemId,
-              unitPrice, referencePrice, ratio, true, "hard-blocked by price deviation threshold",
-              settledAt);
-        }
+        long eventId = enqueueOutOfTxAuditEvent(
+            conn, "ABNORMAL_PRICE", channel, refId, sellerId, buyerId, itemId,
+            unitPrice, referencePrice, ratio, true, "hard-blocked by price deviation threshold",
+            settledAt);
         throw new AbnormalPriceBlockedException(
-            channel, refId, sellerId, buyerId, itemId, unitPrice, referencePrice, ratio);
+            channel, refId, sellerId, buyerId, itemId, unitPrice, referencePrice, ratio, eventId);
       }
       if (warnThreshold > 0.0 && ratio >= warnThreshold) {
         LOG.warn(
             "[market-audit] event=ABNORMAL_PRICE channel={} refId={} item={} unit={} ref={} ratio={}",
             channel, refId, itemId, unitPrice, referencePrice, ratio);
-        recordAuditEventInTx(
+        insertAuditRow(
             conn, "ABNORMAL_PRICE", channel, refId, sellerId, buyerId, itemId,
             unitPrice, referencePrice, ratio, false, "price deviation exceeded warning threshold",
             settledAt);
