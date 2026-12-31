@@ -15,9 +15,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -30,19 +30,7 @@ import org.jfzr.expansion.l011.L011SoulForgeTables.Grade;
 
 /** Vanilla-faithful Kritika soul forge state machine with pity, lock protection, and anti-dupe guards. */
 public final class L011SoulForgeService {
-  public static final String ENABLED_PROPERTY = "jfzr.l011.soul.enabled";
-
-  private static final String ENHANCE_PITY_DDL =
-      "CREATE TABLE IF NOT EXISTS l011_soul_pity("
-          + "owner INTEGER NOT NULL, oid INTEGER NOT NULL,"
-          + " fail_count INTEGER NOT NULL DEFAULT 0 CHECK(fail_count>=0),"
-          + " updated_at INTEGER NOT NULL, PRIMARY KEY(owner,oid))";
-
-  private static final String COMBINE_PITY_DDL =
-      "CREATE TABLE IF NOT EXISTS l011_soul_combine_pity("
-          + "owner INTEGER NOT NULL, grade TEXT NOT NULL,"
-          + " fail_count INTEGER NOT NULL DEFAULT 0 CHECK(fail_count>=0),"
-          + " updated_at INTEGER NOT NULL, PRIMARY KEY(owner,grade))";
+  public static final String ENABLED_PROPERTY = L011FeatureFlags.PROPERTY_SOUL_ENABLED;
 
   private final Database db;
   private final L011SoulLockAndConcurrencyGuard guard;
@@ -86,7 +74,11 @@ public final class L011SoulForgeService {
   }
 
   public static boolean isEnabled() {
-    return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "false"));
+    return L011FeatureFlags.isSoulEnabled();
+  }
+
+  public void ensureSchema() throws SQLException {
+    guard.ensureSchema(db);
   }
 
   public boolean setSoulLocked(long owner, long oid, boolean locked) throws SQLException {
@@ -144,7 +136,6 @@ public final class L011SoulForgeService {
         db,
         owner,
         connection -> {
-          ensureForgeSchemas(connection);
           SoulRow soul = readSoulRow(connection, owner, oid);
           require(soul.identified(), "Soul must be identified before enhancing");
           require(soul.level() < L011SoulForgeTables.MAX_SOUL_LEVEL, "Soul already at max level");
@@ -172,7 +163,6 @@ public final class L011SoulForgeService {
         db,
         owner,
         connection -> {
-          ensureForgeSchemas(connection);
           syncMissingSlots(connection, owner);
           List<SoulRow> materials = loadCombineMaterials(connection, owner, validatedOids);
           Grade inputGrade = materials.getFirst().grade();
@@ -205,7 +195,6 @@ public final class L011SoulForgeService {
         db,
         owner,
         connection -> {
-          ensureForgeSchemas(connection);
           syncMissingSlots(connection, owner);
           int totalEssence = 0;
           for (long oid : validatedOids) {
@@ -302,10 +291,17 @@ public final class L011SoulForgeService {
   }
 
   private String pickRandomKindForGrade(Connection connection, Grade grade) throws SQLException {
+    List<String> aliases = grade.sqlAliases();
+    String placeholders = String.join(",", Collections.nCopies(aliases.size(), "?"));
+    String sql =
+        "SELECT Id FROM SoulInfo WHERE UPPER(TRIM(Grade)) IN ("
+            + placeholders
+            + ") ORDER BY Id ASC";
     List<String> candidates = new ArrayList<>();
-    try (PreparedStatement ps =
-        connection.prepareStatement("SELECT Id FROM SoulInfo WHERE Grade=? ORDER BY Id ASC")) {
-      ps.setString(1, grade.name());
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      for (int i = 0; i < aliases.size(); i++) {
+        ps.setString(i + 1, aliases.get(i));
+      }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           candidates.add(rs.getString(1));
@@ -314,14 +310,6 @@ public final class L011SoulForgeService {
     }
     require(!candidates.isEmpty(), "No SoulInfo entries for grade: " + grade);
     return candidates.get(L011SoulForgeTables.pickIndex(candidates.size(), randomSource));
-  }
-
-  private static void ensureForgeSchemas(Connection connection) throws SQLException {
-    L011SoulLockAndConcurrencyGuard.ensureLockAndSlotSchema(connection);
-    try (Statement statement = connection.createStatement()) {
-      statement.execute(ENHANCE_PITY_DDL);
-      statement.execute(COMBINE_PITY_DDL);
-    }
   }
 
   private static SoulRow readSoulRow(Connection connection, long owner, long oid)

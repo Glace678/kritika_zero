@@ -22,17 +22,13 @@ public final class L011SoulCapacityPolicy {
 
   public static final String STATE_KEY_CAPACITY = "soul_capacity";
   public static final String STATE_KEY_CAPACITY_DELTA = "soul_capacity_delta";
-  public static final String ENABLED_PROPERTY = "jfzr.l011.soul.enabled";
+  public static final String ENABLED_PROPERTY = L011FeatureFlags.PROPERTY_SOUL_ENABLED;
   public static final String PROGRESSION_TABLE = "p12_progression_state";
 
   private L011SoulCapacityPolicy() {}
 
   public static boolean isEnabled() {
-    String raw = System.getProperty(ENABLED_PROPERTY);
-    if (raw == null || raw.isBlank()) {
-      return true;
-    }
-    return Boolean.parseBoolean(raw.trim());
+    return L011FeatureFlags.isSoulEnabled();
   }
 
   public static int clampCapacity(long rawCapacity) {

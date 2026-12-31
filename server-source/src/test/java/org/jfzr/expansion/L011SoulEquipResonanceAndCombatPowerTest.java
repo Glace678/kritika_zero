@@ -14,6 +14,7 @@ import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.expansion.l011.L011FeatureFlags;
 import org.jfzr.expansion.l011.L011SoulBonusCache;
 import org.jfzr.expansion.l011.L011SoulEquipSetStore;
 import org.jfzr.expansion.l011.L011SoulPassiveBonusEngine;
@@ -87,7 +88,7 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
       }
       System.out.println("PASS L011SoulEquipResonanceAndCombatPowerTest assertions=" + assertions);
     } finally {
-      L011SoulPassiveBonusEngine.setEnabled(true);
+      L011FeatureFlags.resetSoulEnabled();
       L011SoulBonusCache.invalidateAll();
       deleteRecursive(tmpDir);
     }
@@ -310,12 +311,24 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
     check(scalar(db, "SELECT equipped FROM p9_souls WHERE oid=1001") == 0L, "page switch clears old page equipped");
     check(L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID).isEmpty(), "empty active page yields empty bonuses");
 
-    // 切回 page 0 并验证特性开关秒级关闭回滚
+    // 切回 page 0 并验证特性开关秒级关闭回滚（程序化开关与 JVM 系统属性实时热回滚）
     L011SoulEquipSetStore.switchActivePage(db, OWNER_ID, 0, 2);
     check(!L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID).isEmpty(), "switching back restores page 0 bonuses");
     L011SoulPassiveBonusEngine.setEnabled(false);
     check(L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID).isEmpty(), "feature flag off returns empty bonuses");
     L011SoulPassiveBonusEngine.setEnabled(true);
+    check(!L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID).isEmpty(), "setEnabled(true) restores bonuses");
+
+    System.setProperty(L011FeatureFlags.PROPERTY_SOUL_ENABLED, "false");
+    check(!L011SoulPassiveBonusEngine.isEnabled(), "System.setProperty(false) disables passive engine live");
+    check(
+        L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID).isEmpty(),
+        "System.setProperty(false) immediately returns empty bonuses");
+    L011FeatureFlags.resetSoulEnabled();
+    check(L011SoulPassiveBonusEngine.isEnabled(), "resetSoulEnabled restores default true");
+    check(
+        !L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID).isEmpty(),
+        "resetSoulEnabled restores page 0 bonuses");
   }
 
   private static Path prepareMinimalResources(Path resRoot) throws Exception {

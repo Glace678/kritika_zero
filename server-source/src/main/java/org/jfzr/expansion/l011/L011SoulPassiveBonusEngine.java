@@ -18,17 +18,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.data.Database;
 import org.jfzr.feature.SoulInventorySlotSupport;
 
 public final class L011SoulPassiveBonusEngine {
-  public static final String FEATURE_FLAG_PROPERTY = "jfzr.l011.soul.enabled";
+  public static final String FEATURE_FLAG_PROPERTY = L011FeatureFlags.PROPERTY_SOUL_ENABLED;
   public static final double ENHANCE_STEP_RATE = 0.10;
   private static final int[] RESONANCE_THRESHOLDS = {2, 4, 6};
-
-  private static final AtomicBoolean ENABLED =
-      new AtomicBoolean(Boolean.parseBoolean(System.getProperty(FEATURE_FLAG_PROPERTY, "true")));
 
   private record ActiveSoulRow(
       int equipSlot, long oid, String seriesKey, String kind, int level, String grade, String setKey) {}
@@ -45,15 +41,15 @@ public final class L011SoulPassiveBonusEngine {
   private L011SoulPassiveBonusEngine() {}
 
   public static boolean isEnabled() {
-    return ENABLED.get();
+    return L011FeatureFlags.isSoulEnabled();
   }
 
   public static void setEnabled(boolean enabled) {
-    ENABLED.set(enabled);
+    L011FeatureFlags.setSoulEnabled(enabled);
   }
 
   public static Map<String, Double> bonuses(Database db, long characterId) {
-    if (!ENABLED.get() || db == null || characterId <= 0) {
+    if (!isEnabled() || db == null || characterId <= 0) {
       return Map.of();
     }
     return L011SoulBonusCache.getOrCompute(
@@ -61,14 +57,14 @@ public final class L011SoulPassiveBonusEngine {
   }
 
   public static Map<String, Double> computeUncachedBonuses(Database db, long characterId) {
-    if (!ENABLED.get() || db == null || characterId <= 0) {
+    if (!isEnabled() || db == null || characterId <= 0) {
       return Map.of();
     }
     return computeBreakdown(db, characterId).totalBonuses();
   }
 
   public static Breakdown computeBreakdown(Database db, long characterId) {
-    if (!ENABLED.get() || db == null || characterId <= 0) {
+    if (!isEnabled() || db == null || characterId <= 0) {
       return emptyBreakdown(0);
     }
     try (Connection connection = db.open()) {
