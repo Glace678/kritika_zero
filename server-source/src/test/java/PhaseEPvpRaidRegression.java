@@ -2116,14 +2116,27 @@ public final class PhaseEPvpRaidRegression {
       var tileRes = PartyMiniGameService.performAction(dao, tileMatch, 921, 6, fakeNow.addAndGet(1_000L));
       check(tileRes.newPos() == 6 && tileRes.tileReward() != null
           && "Event_Bind_EnhanceStone".equals(tileRes.tileReward().itemId())
-          && !tileRes.syncedSlots().isEmpty(),
-          "landing on tile 6 grants Event_Bind_EnhanceStone and returns synced inventory slots");
+          && tileRes.syncedSlots().isEmpty(),
+          "landing on tile 6 stages Event_Bind_EnhanceStone without immediate inventory grant");
       check(queryLong(dao, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
-          + "WHERE character_id=921 AND item_id='Event_Bind_EnhanceStone'") == 1L,
-          "tile reward item persisted in character_inventory");
+          + "WHERE character_id=921 AND item_id='Event_Bind_EnhanceStone'") == 0L,
+          "tile reward item NOT persisted before match settlement");
+      check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+          + "WHERE match_id=" + tileMatch + " AND character_id=921") == 1L,
+          "pending_tile_stones incremented to 1 on landing");
       Packet tilePkt = PartyMiniGameService.buildTileRewardPacket(tileRes.tileReward());
       check(tilePkt != null && tilePkt.opcode() == PartyMiniGameService.S2C_TILE_REWARD,
           "30382 TileReward packet encodes cleanly");
+      long tileEnd = fakeNow.addAndGet((PartyMiniGameService.DEFAULT_TIME_LIMIT_SEC + 1) * 1000L);
+      var tileSettled = PartyMiniGameService.endEventStage(dao, tileMatch, 921, tileEnd);
+      check(tileSettled.newlySettled() && !tileSettled.syncedSlotsFor(921).isEmpty(),
+          "tile reward match settlement returns synced inventory slots");
+      check(queryLong(dao, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=921 AND item_id='Event_Bind_EnhanceStone'") == 1L,
+          "tile reward item persisted in character_inventory after match settlement");
+      check(queryLong(dao, "SELECT pending_tile_stones FROM minigame_player "
+          + "WHERE match_id=" + tileMatch + " AND character_id=921") == 0L,
+          "pending_tile_stones cleared after match settlement");
       PartyMiniGameService.cleanupStaleMatchesOnStartup(dao, fakeNow.addAndGet(1_000L));
     } finally {
       PartyMiniGameService.stopTimeoutScheduler();

@@ -59,6 +59,8 @@ public final class PartyMiniGameService {
   public static final long MINIGAME_REWARD_COOLDOWN_MS = 60_000L;
   public static final int DAILY_REWARD_MATCH_LIMIT = 10;
   public static final long MIN_REWARD_DURATION_MS = 10_000L;
+  public static final int MAX_TILE_STONES_PER_MATCH = 2;
+  private static final String TILE_REWARD_ITEM_ID = "Event_Bind_EnhanceStone";
   private static final long DAY_MS = 86_400_000L;
   public static final int OP_START = 0x029F;
   public static final int OP_ACTION = 0x63BE;
@@ -120,6 +122,8 @@ public final class PartyMiniGameService {
         + "lap_time_ms INTEGER NOT NULL DEFAULT 0,"
         + "time_over_count INTEGER NOT NULL DEFAULT 0,rank_order INTEGER NOT NULL DEFAULT 0,"
         + "reward_gold INTEGER NOT NULL DEFAULT 0,reward_claimed INTEGER NOT NULL DEFAULT 0,"
+        + "pending_tile_stones INTEGER NOT NULL DEFAULT 0,"
+        + "granted_tile_stones INTEGER NOT NULL DEFAULT 0,"
         + "updated_at INTEGER NOT NULL,PRIMARY KEY (match_id,character_id))",
     "CREATE TABLE IF NOT EXISTS minigame_round_log (log_id INTEGER PRIMARY KEY AUTOINCREMENT,"
         + "match_id INTEGER NOT NULL,round_number INTEGER NOT NULL,character_id INTEGER NOT NULL,"
@@ -145,9 +149,28 @@ public final class PartyMiniGameService {
   }
 
   public record PlayerFinalRow(
-      int rank, int characterId, String playerName, int score, long lapTimeMs, long rewardGold) {}
+      int rank, int characterId, String playerName, int score, long lapTimeMs, long rewardGold,
+      int tileStones) {
+    public PlayerFinalRow(
+        int rank, int characterId, String playerName, int score, long lapTimeMs, long rewardGold) {
+      this(rank, characterId, playerName, score, lapTimeMs, rewardGold, 0);
+    }
+  }
 
-  public record EndStageResult(long matchId, boolean newlySettled, List<PlayerFinalRow> rankings) {}
+  public record EndStageResult(
+      long matchId, boolean newlySettled, List<PlayerFinalRow> rankings,
+      Map<Integer, List<P12StockSaveBridge.InventorySlotSync>> syncedSlotsByCharacter) {
+    public EndStageResult(long matchId, boolean newlySettled, List<PlayerFinalRow> rankings) {
+      this(matchId, newlySettled, rankings, Map.of());
+    }
+
+    public List<P12StockSaveBridge.InventorySlotSync> syncedSlotsFor(int characterId) {
+      if (syncedSlotsByCharacter == null || characterId <= 0) {
+        return List.of();
+      }
+      return syncedSlotsByCharacter.getOrDefault(characterId, List.of());
+    }
+  }
 
   public static int resolvePlayerSerial(long matchId, int characterId) {
     if (matchId <= 0L || characterId <= 0) {
@@ -275,6 +298,8 @@ public final class PartyMiniGameService {
     ensureColumn(conn, "minigame_match", "created_at", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(conn, "minigame_match", "turn_started_at", "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(conn, "minigame_player", "laps_completed", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(conn, "minigame_player", "pending_tile_stones", "INTEGER NOT NULL DEFAULT 0");
+    ensureColumn(conn, "minigame_player", "granted_tile_stones", "INTEGER NOT NULL DEFAULT 0");
   }
 
   private static void ensureColumn(
@@ -535,7 +560,7 @@ public final class PartyMiniGameService {
         player.prevPos(), newPos, passedLap, deltaScore, totalScore, player.timeOvers(), nowMillis);
     TileRewardOutcome tileOutcome = timedOut
         ? TileRewardOutcome.NONE
-        : tryGrantTileReward(conn, characterId, newPos);
+        : tryStageTileReward(conn, matchId, characterId, newPos, nowMillis);
     return new ActionResult(
         matchId, turn, dice, player.prevPos(), newPos, deltaScore, totalScore,
         player.timeOvers(), nextActorId, tileOutcome.grant(), tileOutcome.syncedSlots());
@@ -546,36 +571,44 @@ public final class PartyMiniGameService {
     private static final TileRewardOutcome NONE = new TileRewardOutcome(null, List.of());
   }
 
-  private static TileRewardOutcome tryGrantTileReward(
-      Connection conn, int characterId, int tilePosition) throws SQLException {
+  private static TileRewardOutcome tryStageTileReward(
+      Connection conn, long matchId, int characterId, int tilePosition, long nowMillis)
+      throws SQLException {
     TileRewardSpec spec = TILE_REWARD_TABLE.get(tilePosition);
     if (spec == null || !isTileRewardItemUsable(conn, spec.itemId())) {
       return TileRewardOutcome.NONE;
     }
-    try {
-      List<FeatureDb.InventoryChange> changes =
-          RewardInventory.give(conn, characterId, spec.itemId(), spec.count());
-      if (changes.isEmpty()) {
+    int currentPending = queryPendingTileStones(conn, matchId, characterId);
+    int remainingCap = Math.max(0, MAX_TILE_STONES_PER_MATCH - currentPending);
+    int allowedDelta = Math.min(spec.count(), remainingCap);
+    if (allowedDelta <= 0) {
+      return TileRewardOutcome.NONE;
+    }
+    try (PreparedStatement up = conn.prepareStatement(
+        "UPDATE minigame_player SET pending_tile_stones=pending_tile_stones+?, updated_at=? "
+            + "WHERE match_id=? AND character_id=?")) {
+      up.setInt(1, allowedDelta);
+      up.setLong(2, nowMillis);
+      up.setLong(3, matchId);
+      up.setInt(4, characterId);
+      if (up.executeUpdate() != 1) {
         return TileRewardOutcome.NONE;
       }
-      List<P12StockSaveBridge.InventorySlotSync> slots = new ArrayList<>(changes.size());
-      for (FeatureDb.InventoryChange change : changes) {
-        slots.add(new P12StockSaveBridge.InventorySlotSync(
-            change.item().tab(), change.item().slot(), change.added()));
+    }
+    TileRewardGrant grant = new TileRewardGrant(
+        characterId, spec.itemId(), allowedDelta, tilePosition);
+    return new TileRewardOutcome(grant, List.of());
+  }
+
+  private static int queryPendingTileStones(Connection conn, long matchId, int characterId)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT pending_tile_stones FROM minigame_player WHERE match_id=? AND character_id=?")) {
+      ps.setLong(1, matchId);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
       }
-      TileRewardGrant grant = new TileRewardGrant(
-          characterId, spec.itemId(), spec.count(), tilePosition);
-      return new TileRewardOutcome(grant, List.copyOf(slots));
-    } catch (RewardInventory.Full full) {
-      log.warn("[minigame] tile reward skipped (inventory full) char={} tile={} item={}",
-          characterId, tilePosition, spec.itemId());
-      return TileRewardOutcome.NONE;
-    } catch (SQLException sqlEx) {
-      throw sqlEx;
-    } catch (Exception ex) {
-      log.warn("[minigame] tile reward skipped char={} tile={} item={}: {}",
-          characterId, tilePosition, spec.itemId(), ex.getMessage());
-      return TileRewardOutcome.NONE;
     }
   }
 
@@ -826,16 +859,20 @@ public final class PartyMiniGameService {
     if (snap.currentTurn() <= 0 && timedOut) {
       List<PlayerFinalRow> zeroRows = ordered.stream()
           .map(r -> new PlayerFinalRow(
-              r.rank(), r.characterId(), r.playerName(), r.score(), r.lapTimeMs(), 0L))
+              r.rank(), r.characterId(), r.playerName(), r.score(), r.lapTimeMs(), 0L, 0))
           .toList();
       updatePlayerSettlementRows(conn, matchId, zeroRows, nowMillis, false);
       closeMatchWithoutReward(conn, matchId, nowMillis);
-      return new EndStageResult(matchId, true, zeroRows);
+      return new EndStageResult(matchId, true, zeroRows, Map.of());
     }
-    List<PlayerFinalRow> settledRows = applyRewardCaps(conn, ordered, snap.startedAt(), nowMillis);
-    settleMatchRows(conn, matchId, settledRows, nowMillis);
-    return new EndStageResult(matchId, true, settledRows);
+    List<PlayerFinalRow> cappedRows = applyRewardCaps(conn, ordered, snap.startedAt(), nowMillis);
+    SettlementOutcome settled = settleMatchRows(conn, matchId, cappedRows, nowMillis);
+    return new EndStageResult(matchId, true, settled.rankings(), settled.syncedByCharacter());
   }
+
+  private record SettlementOutcome(
+      List<PlayerFinalRow> rankings,
+      Map<Integer, List<P12StockSaveBridge.InventorySlotSync>> syncedByCharacter) {}
 
   private static List<PlayerFinalRow> applyRewardCaps(
       Connection conn, List<PlayerFinalRow> ordered, long startedAt, long nowMillis)
@@ -854,32 +891,31 @@ public final class PartyMiniGameService {
     List<PlayerFinalRow> capped = new ArrayList<>(ordered.size());
     for (int i = 0; i < ordered.size(); i++) {
       PlayerFinalRow row = ordered.get(i);
-      long gold = hasSameAccountPlayers
-          ? 0L
-          : cappedRewardGold(conn, row.characterId(), accountIds[i],
-              row.rewardGold(), matchDurationMs, nowMillis);
+      boolean eligible = !hasSameAccountPlayers
+          && (row.rewardGold() > 0L || row.tileStones() > 0)
+          && isEligibleForMatchReward(
+              conn, row.characterId(), accountIds[i], matchDurationMs, nowMillis);
+      long gold = eligible ? row.rewardGold() : 0L;
+      int stones = eligible ? Math.min(MAX_TILE_STONES_PER_MATCH, Math.max(0, row.tileStones())) : 0;
       capped.add(new PlayerFinalRow(
-          row.rank(), row.characterId(), row.playerName(), row.score(), row.lapTimeMs(), gold));
+          row.rank(), row.characterId(), row.playerName(), row.score(), row.lapTimeMs(), gold, stones));
     }
     return capped;
   }
 
-  private static long cappedRewardGold(
-      Connection conn, int characterId, long accountId, long baseGold,
-      long matchDurationMs, long nowMillis) throws SQLException {
-    if (baseGold <= 0L || matchDurationMs < MIN_REWARD_DURATION_MS) {
-      return 0L;
+  private static boolean isEligibleForMatchReward(
+      Connection conn, int characterId, long accountId, long matchDurationMs, long nowMillis)
+      throws SQLException {
+    if (matchDurationMs < MIN_REWARD_DURATION_MS) {
+      return false;
     }
     long lastEndedAt = queryLastRewardedMatchEndedAt(conn, characterId, accountId);
     if (lastEndedAt > 0L && nowMillis - lastEndedAt < MINIGAME_REWARD_COOLDOWN_MS) {
-      return 0L;
+      return false;
     }
     long dayStart = nowMillis - Math.floorMod(nowMillis, DAY_MS);
-    if (queryDailyRewardedMatchCount(conn, characterId, accountId, dayStart)
-        >= DAILY_REWARD_MATCH_LIMIT) {
-      return 0L;
-    }
-    return baseGold;
+    return queryDailyRewardedMatchCount(conn, characterId, accountId, dayStart)
+        < DAILY_REWARD_MATCH_LIMIT;
   }
 
   private static long queryLastRewardedMatchEndedAt(
@@ -888,10 +924,12 @@ public final class PartyMiniGameService {
         ? "SELECT COALESCE(MAX(m.ended_at), 0) FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
             + "JOIN game_character gc ON gc.id=p.character_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND gc.account_id=?"
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND gc.account_id=?"
         : "SELECT COALESCE(MAX(m.ended_at), 0) FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND p.character_id=?";
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND p.character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       if (accountId > 0L) {
         ps.setLong(1, accountId);
@@ -910,10 +948,12 @@ public final class PartyMiniGameService {
         ? "SELECT COUNT(*) FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
             + "JOIN game_character gc ON gc.id=p.character_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND m.ended_at>=? AND gc.account_id=?"
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND m.ended_at>=? AND gc.account_id=?"
         : "SELECT COUNT(*) FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND m.ended_at>=? AND p.character_id=?";
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND m.ended_at>=? AND p.character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, dayStart);
       if (accountId > 0L) {
@@ -927,41 +967,94 @@ public final class PartyMiniGameService {
     }
   }
 
-  private static void settleMatchRows(
+  private static SettlementOutcome settleMatchRows(
       Connection conn, long matchId, List<PlayerFinalRow> ordered, long nowMillis)
       throws SQLException {
-    updatePlayerSettlementRows(conn, matchId, ordered, nowMillis, true);
+    SettlementOutcome outcome = updatePlayerSettlementRows(conn, matchId, ordered, nowMillis, true);
     try (PreparedStatement up = conn.prepareStatement(
         "UPDATE minigame_match SET state='ENDED', reward_granted=1, ended_at=? WHERE match_id=?")) {
       up.setLong(1, nowMillis);
       up.setLong(2, matchId);
       up.executeUpdate();
     }
+    return outcome;
   }
 
-  private static void updatePlayerSettlementRows(
+  private static SettlementOutcome updatePlayerSettlementRows(
       Connection conn, long matchId, List<PlayerFinalRow> ordered, long nowMillis,
       boolean creditWallets) throws SQLException {
+    List<PlayerFinalRow> finalRows = new ArrayList<>(ordered.size());
+    Map<Integer, List<P12StockSaveBridge.InventorySlotSync>> syncedByChar = new LinkedHashMap<>();
     for (PlayerFinalRow row : ordered) {
-      try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE minigame_player SET rank_order=?, reward_gold=?, reward_claimed=1, updated_at=? "
-              + "WHERE match_id=? AND character_id=?")) {
-        up.setInt(1, row.rank());
-        up.setLong(2, row.rewardGold());
-        up.setLong(3, nowMillis);
-        up.setLong(4, matchId);
-        up.setInt(5, row.characterId());
-        up.executeUpdate();
+      List<P12StockSaveBridge.InventorySlotSync> slots = creditWallets && row.tileStones() > 0
+          ? grantSettledTileStones(conn, matchId, row.characterId(), row.tileStones())
+          : List.of();
+      int grantedStones = slots.isEmpty() ? 0 : row.tileStones();
+      if (!slots.isEmpty()) {
+        syncedByChar.put(row.characterId(), slots);
       }
+      persistPlayerSettlementRow(conn, matchId, row, grantedStones, nowMillis);
       if (creditWallets && row.rewardGold() > 0L) {
         PvpMatchStore.creditWalletIfPresent(conn, row.characterId(), row.rewardGold(), 0L);
       }
+      finalRows.add(new PlayerFinalRow(
+          row.rank(), row.characterId(), row.playerName(), row.score(), row.lapTimeMs(),
+          row.rewardGold(), grantedStones));
+    }
+    return new SettlementOutcome(List.copyOf(finalRows), Map.copyOf(syncedByChar));
+  }
+
+  private static void persistPlayerSettlementRow(
+      Connection conn, long matchId, PlayerFinalRow row, int grantedStones, long nowMillis)
+      throws SQLException {
+    try (PreparedStatement up = conn.prepareStatement(
+        "UPDATE minigame_player SET rank_order=?, reward_gold=?, pending_tile_stones=0, "
+            + "granted_tile_stones=?, reward_claimed=1, updated_at=? "
+            + "WHERE match_id=? AND character_id=?")) {
+      up.setInt(1, row.rank());
+      up.setLong(2, row.rewardGold());
+      up.setInt(3, grantedStones);
+      up.setLong(4, nowMillis);
+      up.setLong(5, matchId);
+      up.setInt(6, row.characterId());
+      up.executeUpdate();
+    }
+  }
+
+  private static List<P12StockSaveBridge.InventorySlotSync> grantSettledTileStones(
+      Connection conn, long matchId, int characterId, int stones) throws SQLException {
+    if (stones <= 0 || !isTileRewardItemUsable(conn, TILE_REWARD_ITEM_ID)) {
+      return List.of();
+    }
+    try {
+      List<FeatureDb.InventoryChange> changes =
+          RewardInventory.give(conn, characterId, TILE_REWARD_ITEM_ID, stones);
+      if (changes.isEmpty()) {
+        return List.of();
+      }
+      List<P12StockSaveBridge.InventorySlotSync> slots = new ArrayList<>(changes.size());
+      for (FeatureDb.InventoryChange change : changes) {
+        slots.add(new P12StockSaveBridge.InventorySlotSync(
+            change.item().tab(), change.item().slot(), change.added()));
+      }
+      return List.copyOf(slots);
+    } catch (RewardInventory.Full full) {
+      log.warn("[minigame] settled tile reward skipped (inventory full) match={} char={} stones={}",
+          matchId, characterId, stones);
+      return List.of();
+    } catch (SQLException sqlEx) {
+      throw sqlEx;
+    } catch (Exception ex) {
+      log.warn("[minigame] settled tile reward skipped match={} char={} stones={}: {}",
+          matchId, characterId, stones, ex.getMessage());
+      return List.of();
     }
   }
 
   private static List<PlayerFinalRow> loadRankedPlayers(
       Connection conn, long matchId, boolean computeRewards) throws SQLException {
     String sql = "SELECT p.character_id, p.player_name, p.score, p.lap_time_ms, p.reward_gold, "
+        + "p.pending_tile_stones, p.granted_tile_stones, "
         + "(SELECT COUNT(*) FROM minigame_round_log r "
         + "WHERE r.match_id=p.match_id AND r.character_id=p.character_id) AS action_count "
         + "FROM minigame_player p WHERE p.match_id=? "
@@ -974,12 +1067,16 @@ public final class PartyMiniGameService {
         int rank = 1;
         while (rs.next()) {
           int score = rs.getInt(3);
-          int actionCount = rs.getInt(6);
+          int actionCount = rs.getInt(8);
           long reward = rs.getLong(5);
+          int stones = Math.max(0, rs.getInt(7));
           if (computeRewards) {
-            reward = (actionCount == 0 && score == 0) ? 0L : rewardForRank(rank, score);
+            boolean inactive = actionCount == 0 && score == 0;
+            reward = inactive ? 0L : rewardForRank(rank, score);
+            stones = inactive ? 0 : Math.min(MAX_TILE_STONES_PER_MATCH, Math.max(0, rs.getInt(6)));
           }
-          out.add(new PlayerFinalRow(rank++, rs.getInt(1), rs.getString(2), score, rs.getLong(4), reward));
+          out.add(new PlayerFinalRow(
+              rank++, rs.getInt(1), rs.getString(2), score, rs.getLong(4), reward, stones));
         }
       }
     }
@@ -1065,6 +1162,10 @@ public final class PartyMiniGameService {
       overrides.put("IsFinalSector", true);
       if (endResult.newlySettled() && hasPositiveReward(endResult)) {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
+      List<P12StockSaveBridge.InventorySlotSync> actorSlots = endResult.syncedSlotsFor(characterId);
+      if (endResult.newlySettled() && !actorSlots.isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, actorSlots);
       }
       return new DispatchOutcome(
           endResult.matchId(), PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE, null, endResult, false);
@@ -1462,6 +1563,12 @@ public final class PartyMiniGameService {
     }
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
+      try (PreparedStatement clear = conn.prepareStatement(
+          "UPDATE minigame_player SET pending_tile_stones=0, updated_at=? "
+              + "WHERE match_id IN (SELECT match_id FROM minigame_match WHERE state IN ('LOBBY','PLAYING'))")) {
+        clear.setLong(1, nowMillis);
+        clear.executeUpdate();
+      }
       try (PreparedStatement ps = conn.prepareStatement(
           "UPDATE minigame_match SET state='ENDED', reward_granted=1, ended_at=? "
               + "WHERE state IN ('LOBBY','PLAYING')")) {
@@ -1714,6 +1821,12 @@ public final class PartyMiniGameService {
   }
 
   private static void closeMatchWithoutReward(Connection conn, long matchId, long now) throws SQLException {
+    try (PreparedStatement clear = conn.prepareStatement(
+        "UPDATE minigame_player SET pending_tile_stones=0, updated_at=? WHERE match_id=?")) {
+      clear.setLong(1, now);
+      clear.setLong(2, matchId);
+      clear.executeUpdate();
+    }
     try (PreparedStatement up = conn.prepareStatement(
         "UPDATE minigame_match SET state='ENDED', reward_granted=1, ended_at=? WHERE match_id=?")) {
       up.setLong(1, now);
