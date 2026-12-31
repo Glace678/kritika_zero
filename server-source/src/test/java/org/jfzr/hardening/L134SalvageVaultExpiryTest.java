@@ -80,7 +80,7 @@ public final class L134SalvageVaultExpiryTest {
       replaceStones(db, List.of(
           new StoneStack(0, 5, 300101L, EXPIRED_AT),
           new StoneStack(1, 1, 300102L, ""),
-          new StoneStack(2, 2, 300103L, FUTURE_AT)));
+          new StoneStack(2, 2, 300103L, null)));
 
       var vault = new SalvageRecoveryVault(db);
       var recovered = vault.restore(OWNER, ticket);

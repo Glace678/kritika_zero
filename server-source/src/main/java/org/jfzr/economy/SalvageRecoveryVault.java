@@ -21,8 +21,7 @@ public final class SalvageRecoveryVault {
   private static final String ENABLED = "jfzr.p14.salvageRecoveryVault";
   private static final int ORIGINAL_SALVAGE_REASON = 0x6F6B;
   private static final String LEDGER_ACCOUNT = "salvage";
-  private static final String NOT_EXPIRED =
-      "(coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))";
+  private static final String PERMANENT_ONLY = " AND COALESCE(expire_time,'')=''";
   private final Database db;
 
   public record Offer(long ticket, String item, int plus, int originalFee) {}
@@ -149,13 +148,13 @@ public final class SalvageRecoveryVault {
     return output;
   }
 
-  private static List<RewardInventory.Removed> returnMaterial(
+  static List<RewardInventory.Removed> returnMaterial(
       Connection connection, UnifiedGameLedgerRepository ledger, long owner, String key, int qty)
       throws Exception {
     verifyMaterial(connection, key);
     var before = boundMaterialUids(connection, owner, key, qty);
-    long available = RewardInventory.count(connection, owner, key);
-    var result = RewardInventory.remove(connection, owner, key, qty);
+    long available = RewardInventory.count(connection, owner, key, false);
+    var result = RewardInventory.remove(connection, owner, key, qty, false);
     int moved = 0;
     for (var change : result) {
       long uid = before.getOrDefault(change.before().id(), 0L);
@@ -165,7 +164,7 @@ public final class SalvageRecoveryVault {
       ledger.consume(owner, LEDGER_ACCOUNT, UnifiedGameLedgerRepository.item(key), uid, used, count);
       moved = Math.addExact(moved, used);
     }
-    if (moved != qty || RewardInventory.count(connection, owner, key) != available - qty) {
+    if (moved != qty || RewardInventory.count(connection, owner, key, false) != available - qty) {
       throw new SQLException("Salvage recovery did not return the same materials");
     }
     return result;
@@ -175,7 +174,7 @@ public final class SalvageRecoveryVault {
       throws SQLException {
     var known = new HashMap<Long, Long>();
     String expiry = TradeModels.columnExists(connection, "character_inventory", "expire_time")
-        ? " AND (COALESCE(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
+        ? PERMANENT_ONLY
         : "";
     String sql = "SELECT id,stack_count FROM character_inventory"
         + " WHERE character_id=? AND item_id=? AND equipped=0 AND slot_index>=0"

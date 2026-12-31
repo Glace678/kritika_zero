@@ -477,11 +477,11 @@ public final class SalvageVaultRestoreTrial {
         wireBefore = item(connection);
         verifyExpiredThenPermanentRestore(service, vault, connection, statement, gearId, wireBefore);
         verifyExpiredShortageRefusal(service, vault, connection, statement, gearId);
-        verifyExpiredThenFutureRestore(vault, connection, statement, gearId, wireBefore);
+        verifyExpiredThenFutureRejected(vault, statement, gearId);
       }
     }
     System.out.println("PASS SalvageVaultRestoreTrial expiredThenPermanent=true "
-        + "expiredShortageRejected=true expiredThenFuture=true");
+        + "expiredShortageRejected=true expiredThenFutureRejected=true");
   }
 
   private static void seedExpiredFilterDb(Database database, Path resource) throws Exception {
@@ -585,26 +585,19 @@ public final class SalvageVaultRestoreTrial {
         "shortage refusal must retain active ticket");
   }
 
-  private static void verifyExpiredThenFutureRestore(
-      SalvageRecoveryVault vault, Connection connection, Statement statement,
-      long gearId, byte[] wireBefore) throws Exception {
+  private static void verifyExpiredThenFutureRejected(
+      SalvageRecoveryVault vault, Statement statement, long gearId) throws Exception {
     long ticket = vault.offers(OWNER).getFirst().ticket();
     resetShardStacks(statement, 5, "2020-01-01 00:00:00", 300021L, 2, "2099-12-31 23:59:59", 300022L);
-    var recovered = vault.restore(OWNER, ticket);
-    require(recovered.item().id() == gearId, "expired-then-future restored gear id mismatch");
-    require(Arrays.equals(wireBefore, item(connection)), "expired-then-future wire mismatch");
+    requireRefusal(vault, ticket, "Missing granted materials to return");
     require(number(statement, "SELECT stack_count FROM character_inventory WHERE tab=3 AND slot_index=0") == 5,
-        "expired slot 0 must remain untouched when deducting future stack");
-    require(number(statement, "SELECT count(*) FROM character_inventory WHERE tab=3 AND slot_index=1") == 0,
-        "exact future slot 1 stack should be deleted after full consumption");
-    require(number(statement, """
-        SELECT count(*) FROM economy_double_entry_journal
-        WHERE source_account='character:1' AND sink_account='system:salvage'
-          AND asset_type='ITEM:material_Lapisium_Shard' AND side=-1
-          AND item_uid=300022 AND delta_amount=-2 AND balance_after=0
-        """) == 1, "ledger consume must record future slot 1 UID");
-    require(number(statement, "SELECT count(*) FROM economy_double_entry_journal WHERE item_uid=300021") == 0,
-        "ledger must not reference expired slot 0 UID");
+        "expired slot 0 must remain untouched when rejecting future stack");
+    require(number(statement, "SELECT stack_count FROM character_inventory WHERE tab=3 AND slot_index=1") == 2,
+        "future time-limited slot 1 must remain untouched when rejected");
+    require(number(statement, "SELECT count(*) FROM character_inventory WHERE id=" + gearId) == 0,
+        "gear must not be restored using time-limited materials");
+    require(number(statement, "SELECT count(*) FROM economy_double_entry_journal WHERE item_uid IN (300021,300022)") == 0,
+        "ledger must not reference expired or time-limited slot UIDs");
   }
 
   private static void resetShardStacks(
