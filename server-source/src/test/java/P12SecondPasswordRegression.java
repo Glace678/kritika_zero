@@ -241,6 +241,92 @@ public final class P12SecondPasswordRegression {
     check(dao.deleteSecondPassword(acc2, "246810", System.currentTimeMillis()).success(), "cleanup acc2");
   }
 
+  private static void verifySyncOptionMissingEntryAndHotPathDdl(
+      Database db, long acc2, Path tempDir) throws Exception {
+    SessionValuesDao dao = new SessionValuesDao(db);
+
+    // 1. syncSecurityOption must insert SecondPassword_NotUse="false" when missing on create.
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "UPDATE account_protocol_option SET json_value=? WHERE account_id=?")) {
+      ps.setString(1, "{\"OP\":[{\"Name\":\"OtherOption\",\"Value\":\"1\"}]}");
+      ps.setLong(2, acc2);
+      ps.executeUpdate();
+    }
+    long ensureCountBefore = SessionValuesDao.secondPasswordSchemaEnsureCount();
+    long nowMs = System.currentTimeMillis();
+    check(dao.createSecondPassword(acc2, "987654").success(), "acc2 create with missing option succeeds");
+    String optionAfterCreate =
+        queryString(db, "SELECT json_value FROM account_protocol_option WHERE account_id=?", acc2);
+    check(
+        optionAfterCreate != null
+            && optionAfterCreate.contains("\"Name\":\"SecondPassword_NotUse\"")
+            && optionAfterCreate.contains("\"Value\":\"false\"")
+            && optionAfterCreate.contains("\"Name\":\"OtherOption\""),
+        "syncSecurityOption inserts SecondPassword_NotUse=false when missing on configured=true");
+
+    // 2. Consecutive second-password writes on the same DB must not re-run DDL in the hot path.
+    check(
+        dao.authenticateSecondPassword(acc2, "987654", nowMs).success(),
+        "consecutive auth succeeds without hot-path DDL");
+    check(
+        dao.changeSecondPassword(acc2, "987654", "556677", nowMs).success(),
+        "consecutive change succeeds without hot-path DDL");
+    check(
+        dao.requestResetSecondPassword(acc2, nowMs).success(),
+        "consecutive reset request succeeds without hot-path DDL");
+    check(
+        dao.deleteSecondPassword(acc2, "556677", nowMs).success(),
+        "consecutive delete succeeds without hot-path DDL");
+    String optionAfterDelete =
+        queryString(db, "SELECT json_value FROM account_protocol_option WHERE account_id=?", acc2);
+    check(
+        optionAfterDelete != null && optionAfterDelete.contains("\"Value\":\"true\""),
+        "delete updates inserted SecondPassword_NotUse back to true");
+    check(
+        SessionValuesDao.secondPasswordSchemaEnsureCount() == ensureCountBefore,
+        "consecutive second-password writes do not re-execute schema DDL");
+
+    // 3. Separate DB path initializes independently, and dropped table triggers auto-rebuild once.
+    Path isolatedPath = tempDir.resolve("second-pwd-isolated.db");
+    try (Database isolatedDb = new Database(isolatedPath.toString())) {
+      SessionValuesDao isolatedDao = new SessionValuesDao(isolatedDb);
+      check(
+          isolatedDao.createSecondPassword(9001L, "112233").success(),
+          "isolated DB initializes schema independently");
+      check(
+          SessionValuesDao.secondPasswordSchemaEnsureCount() == ensureCountBefore + 1,
+          "new DB path executes schema ensure once");
+      try (Connection conn = isolatedDb.open();
+          Statement st = conn.createStatement();
+          ResultSet rs = st.executeQuery("PRAGMA table_info(account_secondary_password_state)")) {
+        String updatedAtDefault = null;
+        while (rs.next()) {
+          if ("updated_at".equals(rs.getString("name"))) {
+            updatedAtDefault = rs.getString("dflt_value");
+          }
+        }
+        check(
+            "''".equals(updatedAtDefault),
+            "account_secondary_password_state.updated_at uses unified constant default ''");
+      }
+      try (Connection conn = isolatedDb.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TABLE account_secondary_password_state");
+      }
+      check(
+          isolatedDao.createSecondPassword(9002L, "445566").success(),
+          "dropped table invalidates cache and rebuilds schema automatically");
+      check(
+          SessionValuesDao.secondPasswordSchemaEnsureCount() == ensureCountBefore + 2,
+          "auto-rebuild increments schema ensure count once");
+    } finally {
+      Files.deleteIfExists(isolatedPath);
+      Files.deleteIfExists(Path.of(isolatedPath + "-wal"));
+      Files.deleteIfExists(Path.of(isolatedPath + "-shm"));
+    }
+  }
+
   private static void verifyPreCharacterFullLifecycleAndGuards(
       GameContext ctx,
       GameHandler handler,
@@ -818,6 +904,7 @@ public final class P12SecondPasswordRegression {
         GameHandler handler = new GameHandler(ctx);
         try {
           verifySaltedPbkdf2AndNoEmptyBypass(db, acc1.id(), acc2.id());
+          verifySyncOptionMissingEntryAndHotPathDdl(db, acc2.id(), tempDir);
           verifyPreCharacterFullLifecycleAndGuards(
               ctx, handler, db, acc1.id(), acc1.login(), char1, char2);
           verifyLiveChannelNativeEnvelopeEnforcement(ctx, handler, db, acc1.id(), acc1.login());
