@@ -126,9 +126,20 @@ public final class RaidInstanceService {
 
   private RaidInstanceService() {}
 
+  private static final long DOTNET_EPOCH_OFFSET_MS = 62_135_596_800_000L;
+  private static final int MAX_MEMBER_LEVEL = 200;
+  private static final long MAX_VILLAGE_DPS = 1_000_000_000_000L;
+  private static final int MAX_OVER_POWER = 100_000_000;
+
+  static long toDotNetTicks(long epochMs) {
+    return epochMs <= 0L ? 0L : (epochMs + DOTNET_EPOCH_OFFSET_MS) * 10_000L;
+  }
+
   private record JoinResult(RaidActionResult action, boolean newlyJoined, RaidInstanceStore.RaidSnapshot snapshot) {}
 
-  private record AdvanceResult(int nextPhase, List<Integer> memberIds) {}
+  private record AdvanceResult(
+      int nextPhase, int maxPhases, int progressPoint, long updatedAtMs,
+      List<Integer> memberIds, List<RaidInstanceStore.StageStateRecord> stageStates) {}
 
   private record DisconnectEvent(
       int raidSerial, String leavingAccount, long newLeaderAccountId, long logoutTime,
@@ -238,23 +249,31 @@ public final class RaidInstanceService {
   }
 
   private static Packet encodeSetRaidInfo(RaidInstanceStore.RaidSnapshot snap) {
+    SoloRaidDirector.RegionSpec spec = SoloRaidDirector.resolveRegionSpec(snap.regionId());
+    SoloRaidDirector.RegionMetadata xmlMeta = SoloRaidDirector.resolveRegionMetadata(spec.regionId());
+    int clearLimitSeconds = !xmlMeta.stageIds().isEmpty() ? xmlMeta.clearLimitSeconds() : spec.clearLimitSeconds();
+    long clearLimitTicks = snap.createdAt() > 0L
+        ? toDotNetTicks(snap.createdAt() + clearLimitSeconds * 1000L) : 0L;
     Map<String, Object> fields = new LinkedHashMap<>();
     fields.put("Serial", snap.raidSerial());
     fields.put("LeaderOidAccount", snap.leaderAccountId());
+    fields.put("Members", RaidWire.encodeMembers(snap.members()));
     fields.put("Title", snap.title() == null ? "" : snap.title());
     fields.put("RaidState", RaidWire.raidStateCode(snap.state()));
     fields.put("RegionId", snap.regionId() == null ? "" : snap.regionId());
-    fields.put("WaitingVillageId", "");
+    fields.put("WaitingVillageId", spec.waitingVillageId() == null ? "" : spec.waitingVillageId());
     fields.put("IsRecruit", snap.isRecruit());
     fields.put("StepNumber", snap.currentPhase());
-    fields.put("ClearLimitTime", 0L);
+    fields.put("ClearLimitTime", clearLimitTicks);
+    fields.put("StageInfos", RaidWire.encodeStageInfosMap(
+        snap.currentPhase(), snap.maxPhases(), snap.progressPoint(), snap.state(), snap.stageStates()));
     fields.put("ProgressPoint", snap.progressPoint());
     return P12BinaryWireCodec.encodeS2c(S2C_SET_RAID_INFO, fields);
   }
 
   private static Packet encodeChangeRaidReadyState(int actorCharId, boolean ready) {
     return P12BinaryWireCodec.encodeS2c(S2C_CHANGE_RAID_READY_STATE, Map.of(
-        "Result", 0, "MemberState", ready ? 1 : 0, "OidPlayer", (long) actorCharId));
+        "Result", 0, "MemberState", ready ? 2 : 1, "OidPlayer", (long) actorCharId));
   }
 
   private static Packet encodeStartRaid() {
@@ -271,7 +290,7 @@ public final class RaidInstanceService {
     fields.put("AccountId", account == null ? "" : account);
     fields.put("ChangeLeaderOidAccount", newLeaderAccountId);
     fields.put("IsDelay", isDelay);
-    fields.put("LogoutTime", logoutTime);
+    fields.put("LogoutTime", toDotNetTicks(logoutTime));
     return P12BinaryWireCodec.encodeS2c(S2C_LEAVE_RAID, fields);
   }
 
@@ -279,8 +298,11 @@ public final class RaidInstanceService {
     return P12BinaryWireCodec.encodeS2c(S2C_RAID_FAIL, Map.of("IsSuccess", true));
   }
 
-  private static Packet encodeUpdateAllRaidStageState(long now) {
-    return P12BinaryWireCodec.encodeS2c(S2C_UPDATE_ALL_RAID_STAGE_STATE, Map.of("StageStateStartTime", now));
+  private static Packet encodeUpdateAllRaidStageState(long startTimeTicks, ContainerPayload stageList) {
+    Map<String, Object> fields = new LinkedHashMap<>();
+    fields.put("ChangeStateStageList", stageList != null ? stageList : RaidWire.encodeStageStates(0, 0, 0, 0));
+    fields.put("StageStateStartTime", startTimeTicks);
+    return P12BinaryWireCodec.encodeS2c(S2C_UPDATE_ALL_RAID_STAGE_STATE, fields);
   }
 
   private static Packet encodeInviteJoinRaidRequester(
@@ -606,7 +628,7 @@ public final class RaidInstanceService {
         ps.setInt(1, raidSerial);
         try (ResultSet rs = ps.executeQuery()) {
           if (!rs.next()) {
-            return new AdvanceResult(-1, List.of());
+            return new AdvanceResult(-1, 0, 0, 0L, List.of(), List.of());
           }
           current = rs.getInt(1);
           max = rs.getInt(2);
@@ -615,10 +637,11 @@ public final class RaidInstanceService {
         }
       }
       if (!"IN_PROGRESS".equals(state)) {
-        return new AdvanceResult(-1, List.of());
+        return new AdvanceResult(-1, 0, 0, 0L, List.of(), List.of());
       }
       int delta = Math.max(0, progressDelta);
       int next = current < max ? current + 1 : max;
+      int nextProgress = progress + delta;
       long now = System.currentTimeMillis();
       try (PreparedStatement up = conn.prepareStatement(
           "UPDATE raid_instance SET current_phase=?, progress_point=progress_point+?, "
@@ -630,15 +653,22 @@ public final class RaidInstanceService {
         up.executeUpdate();
       }
       int completedPhase = Math.max(1, current);
-      RaidInstanceStore.upsertStageState(conn, raidSerial, completedPhase, stageId, 2, progress + delta, now);
+      RaidInstanceStore.upsertStageState(conn, raidSerial, completedPhase, stageId, 2, nextProgress, now);
       if (next > completedPhase) {
-        RaidInstanceStore.upsertStageState(conn, raidSerial, next, "", 1, progress + delta, now);
+        RaidInstanceStore.upsertStageState(conn, raidSerial, next, "", 1, nextProgress, now);
       }
-      return new AdvanceResult(next, RaidInstanceStore.loadMemberIds(conn, raidSerial));
+      return new AdvanceResult(
+          next, max, nextProgress, now,
+          RaidInstanceStore.loadMemberIds(conn, raidSerial),
+          List.copyOf(RaidInstanceStore.loadStageStates(conn, raidSerial)));
     });
     if (result.nextPhase() >= 0 && !result.memberIds().isEmpty()) {
+      ContainerPayload stageList = RaidWire.encodeStageStates(
+          raidSerial, result.nextPhase(), result.maxPhases(), result.progressPoint(),
+          "IN_PROGRESS", result.stageStates());
       broadcastToMembers(
-          result.memberIds(), 0, encodeUpdateAllRaidStageState(System.currentTimeMillis()));
+          result.memberIds(), 0,
+          encodeUpdateAllRaidStageState(toDotNetTicks(result.updatedAtMs()), stageList));
     }
     if (result.nextPhase() > 0) {
       emitEvent(RaidEventType.STAGE_ADVANCED, raidSerial, 0, result.nextPhase(), stageId);
@@ -1724,25 +1754,18 @@ public final class RaidInstanceService {
     int level = -1;
     long villageDps = -1L;
     int overPower = -1;
-    Boolean isReady = null;
-    Boolean inWaiting = null;
     if (body.length >= 16) {
       PacketReader r = new PacketReader(body);
-      level = (int) r.u32();
-      villageDps = r.u64();
-      overPower = (int) r.u32();
-      if (r.remaining() >= 1) {
-        isReady = r.u8() != 0;
-      }
-      if (r.remaining() >= 1) {
-        inWaiting = r.u8() != 0;
-      }
+      long rawLevel = r.u32();
+      long rawDps = r.u64();
+      long rawOverPower = r.u32();
+      level = rawLevel <= 0L ? -1 : (int) Math.min(rawLevel, MAX_MEMBER_LEVEL);
+      villageDps = rawDps < 0L ? 0L : Math.min(rawDps, MAX_VILLAGE_DPS);
+      overPower = rawOverPower < 0L ? 0 : (int) Math.min(rawOverPower, MAX_OVER_POWER);
     }
     final int fLevel = level;
     final long fDps = villageDps;
     final int fOverPower = overPower;
-    final Boolean fReady = isReady;
-    final Boolean fWaiting = inWaiting;
     final boolean hasUpdate = body.length >= 16;
     int[] raidHolder = {0};
     List<RaidInstanceStore.MemberRow> members = dao.runAtomic(hasUpdate, conn -> {
@@ -1759,8 +1782,9 @@ public final class RaidInstanceService {
       raidHolder[0] = active;
       if (hasUpdate) {
         int resolvedLevel = fLevel > 0 ? fLevel : RaidInstanceStore.loadMemberLevel(conn, characterId);
+        // 禁止经 UpdateRaidMemberInfo 绕过 ChangeRaidReadyState / JoinWaitingVillage 直接改写准备态与等待区标志
         RaidInstanceStore.updateMemberProfile(
-            conn, active, characterId, resolvedLevel, fDps, fOverPower, fReady, fWaiting);
+            conn, active, characterId, resolvedLevel, fDps, fOverPower, null, null);
       }
       return RaidInstanceStore.loadMembers(conn, active);
     });
@@ -1823,9 +1847,9 @@ public final class RaidInstanceService {
     overrides.put("WaitingVillageId", spec.waitingVillageId());
     overrides.put("IsRecruit", detail.isRecruit());
     overrides.put("StepNumber", (long) Math.max(1, detail.currentPhase()));
-    overrides.put("ClearLimitTime", detail.createdAt() + clearLimitSeconds * 1000L);
+    overrides.put("ClearLimitTime", toDotNetTicks(detail.createdAt() + clearLimitSeconds * 1000L));
     overrides.put("StageInfos", RaidWire.encodeStageInfosMap(
-        detail.currentPhase(), detail.maxPhases(), detail.progressPoint()));
+        detail.currentPhase(), detail.maxPhases(), detail.progressPoint(), detail.state(), List.of()));
     overrides.put("ProgressPoint", (long) detail.progressPoint());
     overrides.put("AccountId", account);
     overrides.put("BlockReason", "");
@@ -1926,11 +1950,14 @@ public final class RaidInstanceService {
     RaidInstanceStore.RaidDetail[] completedDetail = new RaidInstanceStore.RaidDetail[1];
     StageStateSnapshot[] stageSnap = new StageStateSnapshot[1];
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
-    RaidActionResult outcome = dao.runAtomic(true, conn -> {
+    RaidActionResult outcome = dao.runAtomic(op != OP_UPDATE_STAGE_STATE, conn -> {
       if (!hasRaidTable(conn)) {
         return RaidActionResult.fail(0, COND_INVALID_STATE, "Raid table not initialized");
       }
       int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
+      if (active <= 0 && op == OP_UPDATE_STAGE_STATE) {
+        active = RaidInstanceStore.findLatestStageReadableRaid(conn, characterId);
+      }
       if (active <= 0) {
         return RaidActionResult.fail(0, COND_INVALID_STATE, "No active raid found");
       }
@@ -1950,8 +1977,7 @@ public final class RaidInstanceService {
         res = RaidInstanceStore.failRaidByLeader(conn, active, characterId, now)
             ? RaidActionResult.ok(active)
             : RaidActionResult.fail(active, COND_INVALID_STATE, "Raid fail rejected");
-      } else if (!RaidInstanceStore.hasLeaderStageProgress(conn, active, characterId)
-          && !RaidInstanceStore.isLeaderStageCompleted(conn, active, characterId)) {
+      } else if (!RaidInstanceStore.isStageReadableByMember(conn, active, characterId)) {
         res = RaidActionResult.fail(active, COND_INVALID_STATE, "Stage state update rejected");
       } else {
         completedDetail[0] = RaidInstanceStore.loadRaidDetail(conn, active);
@@ -1993,17 +2019,21 @@ public final class RaidInstanceService {
     RaidInstanceStore.RaidDetail d = completedDetail[0];
     long startTs = stageSnap[0] != null && stageSnap[0].stageStateStartTimeMs() > 0L
         ? stageSnap[0].stageStateStartTimeMs() : Math.max(1L, d.updatedAt());
+    long startTicks = toDotNetTicks(startTs);
+    List<RaidInstanceStore.StageStateRecord> stageRows =
+        snapOut[0] != null ? snapOut[0].stageStates() : List.of();
+    ContainerPayload stageList = RaidWire.encodeStageStates(
+        d.raidSerial(), d.currentPhase(), d.maxPhases(), d.progressPoint(), d.state(), stageRows);
     overrides.put("Result", 0);
     overrides.put("RaidSerial", d.raidSerial());
     overrides.put("CurrentPhase", d.currentPhase());
     overrides.put("MaxPhases", d.maxPhases());
     overrides.put("ProgressPoint", d.progressPoint());
-    overrides.put("ChangeStateStageList", RaidWire.encodeStageStates(
-        d.raidSerial(), d.currentPhase(), d.maxPhases(), d.progressPoint()));
-    overrides.put("StageStateStartTime", startTs);
+    overrides.put("ChangeStateStageList", stageList);
+    overrides.put("StageStateStartTime", startTicks);
     if (snapOut[0] != null) {
       broadcastToMembers(
-          snapOut[0].memberIds(), characterId, encodeUpdateAllRaidStageState(System.currentTimeMillis()));
+          snapOut[0].memberIds(), characterId, encodeUpdateAllRaidStageState(startTicks, stageList));
     }
   }
 
@@ -2016,9 +2046,9 @@ public final class RaidInstanceService {
       overrides.put("Result", 1);
       return;
     }
+    overrides.put("Result", 1);
     overrides.put("ChangeStateStageList", RaidWire.encodeStageStates(0, 0, 0, 0));
     overrides.put("StageStateStartTime", 0L);
-    overrides.put("zenith.suppressUnresolvedReply", true);
   }
 
   private static void handleMemberStateOpcode(
@@ -2601,6 +2631,8 @@ public final class RaidInstanceService {
     public static final int REQUESTER_ELEM_TYPE16 = 62467;
     public static final int STAGE_STATE_ELEM_TYPE16 = OpcodeHash.hash16("Apple::Raid::RaidStageStateInfo");
     public static final int STAGE_INFO_VAL_TYPE16 = OpcodeHash.hash16("Apple::Raid::RaidStageInfo");
+    public static final int LOGOUT_TIME_TAG16 = 9145;
+    public static final int DATETIME_TYPE_TAG16 = 30425;
     private static final int MAX_WIDE_CODE_UNITS = 256;
 
     private RaidWire() {}
@@ -2910,14 +2942,16 @@ public final class RaidInstanceService {
             .u64(m.characterId())
             .bytes(RoleListBuilder.wstr(m.playerName()))
             .u32(m.wireMemberState())
-            .u64(0L)
+            .u16(LOGOUT_TIME_TAG16)
+            .u16(DATETIME_TYPE_TAG16)
+            .u64(toDotNetTicks(m.logoutTimeMs()))
             .u32(m.classType())
             .u32(m.level())
-            .u64(0L)
+            .u64(Math.max(0L, m.villageDps()))
             .u8(m.inWaitingVillage() ? 1 : 0)
             .u8(0)
             .u32(m.partyIndex())
-            .u32(0)
+            .u32(Math.max(0, m.overPower()))
             .u8(0);
         items.add(w.toByteArray());
       }
@@ -2945,27 +2979,82 @@ public final class RaidInstanceService {
 
     static ContainerPayload encodeStageStates(
         int raidSerial, int currentPhase, int maxPhases, int progressPoint) {
+      return encodeStageStates(raidSerial, currentPhase, maxPhases, progressPoint, "IN_PROGRESS", List.of());
+    }
+
+    static ContainerPayload encodeStageStates(
+        int raidSerial, int currentPhase, int maxPhases, int progressPoint,
+        String raidState, List<RaidInstanceStore.StageStateRecord> stageRows) {
       int phases = Math.max(0, maxPhases);
+      Map<Integer, RaidInstanceStore.StageStateRecord> byPhase = indexStageRows(stageRows);
       List<byte[]> items = new ArrayList<>(phases);
       for (int stage = 1; stage <= phases; stage++) {
-        int state = stage <= currentPhase ? 2 : 0;
+        RaidInstanceStore.StageStateRecord row = byPhase.get(stage);
+        int state = resolveStageWireState(stage, currentPhase, raidState, row);
+        int progress = resolveStageProgress(stage, currentPhase, progressPoint, row);
         PacketWriter w = new PacketWriter();
-        w.u32(raidSerial).u32(stage).u32(state).u32(progressPoint);
+        w.u32(raidSerial).u32(stage).u32(state).u32(progress);
         items.add(w.toByteArray());
       }
       return ContainerPayload.arrayOf(items, STAGE_STATE_ELEM_TYPE16);
     }
 
     static ContainerPayload encodeStageInfosMap(int currentPhase, int maxPhases, int progressPoint) {
+      return encodeStageInfosMap(currentPhase, maxPhases, progressPoint, "IN_PROGRESS", List.of());
+    }
+
+    static ContainerPayload encodeStageInfosMap(
+        int currentPhase, int maxPhases, int progressPoint,
+        String raidState, List<RaidInstanceStore.StageStateRecord> stageRows) {
       int phases = Math.max(0, maxPhases);
+      Map<Integer, RaidInstanceStore.StageStateRecord> byPhase = indexStageRows(stageRows);
       List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(phases);
       for (int stage = 1; stage <= phases; stage++) {
-        int state = stage <= currentPhase ? 2 : 0;
+        RaidInstanceStore.StageStateRecord row = byPhase.get(stage);
+        int state = resolveStageWireState(stage, currentPhase, raidState, row);
+        int progress = resolveStageProgress(stage, currentPhase, progressPoint, row);
         byte[] key = new PacketWriter().u32(stage).toByteArray();
-        byte[] val = new PacketWriter().u32(state).u32(progressPoint).toByteArray();
+        byte[] val = new PacketWriter().u32(state).u32(progress).toByteArray();
         entries.add(Map.entry(key, val));
       }
       return ContainerPayload.mapOf(entries, 0, STAGE_INFO_VAL_TYPE16);
+    }
+
+    private static Map<Integer, RaidInstanceStore.StageStateRecord> indexStageRows(
+        List<RaidInstanceStore.StageStateRecord> stageRows) {
+      if (stageRows == null || stageRows.isEmpty()) {
+        return Map.of();
+      }
+      Map<Integer, RaidInstanceStore.StageStateRecord> byPhase = new LinkedHashMap<>();
+      for (RaidInstanceStore.StageStateRecord row : stageRows) {
+        if (row != null && row.phaseNumber() > 0) {
+          byPhase.put(row.phaseNumber(), row);
+        }
+      }
+      return byPhase;
+    }
+
+    private static int resolveStageWireState(
+        int stage, int currentPhase, String raidState, RaidInstanceStore.StageStateRecord row) {
+      boolean cleared = "CLEARED".equals(raidState);
+      if (row != null) {
+        return cleared ? Math.max(2, row.stageState()) : row.stageState();
+      }
+      if (stage < currentPhase) {
+        return 2;
+      }
+      if (stage == currentPhase && currentPhase > 0) {
+        return cleared ? 2 : 1;
+      }
+      return 0;
+    }
+
+    private static int resolveStageProgress(
+        int stage, int currentPhase, int progressPoint, RaidInstanceStore.StageStateRecord row) {
+      if (row != null) {
+        return Math.max(0, row.progressPoint());
+      }
+      return stage <= currentPhase ? Math.max(0, progressPoint) : 0;
     }
 
     static ContainerPayload encodeTimeoutMembers(List<Integer> memberIds) {

@@ -467,29 +467,31 @@ public final class PhaseEPvpRaidRegression {
         "non-leader OP_RAID_FAIL rejected");
     check(!RaidInstanceService.failRaid(dao, raid, 602), "non-leader failRaid rejected");
     Map<String, Object> nonLeaderStage = sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(!nonLeaderStage.containsKey("Result")
-        && Long.valueOf(0L).equals(nonLeaderStage.get("StageStateStartTime"))
-        && Boolean.TRUE.equals(nonLeaderStage.get("zenith.suppressUnresolvedReply")),
-        "non-leader OP_UPDATE_STAGE_STATE rejected without Result key");
+    check(Integer.valueOf(0).equals(nonLeaderStage.get("Result"))
+        && !Boolean.TRUE.equals(nonLeaderStage.get("zenith.suppressUnresolvedReply"))
+        && nonLeaderStage.get("StageStateStartTime") instanceof Long ts1 && ts1 > 600_000_000_000_000_000L
+        && nonLeaderStage.get("ChangeStateStageList") instanceof ContainerPayload nlPayload
+        && nlPayload.arrayItems().size() == 3,
+        "active non-leader OP_UPDATE_STAGE_STATE accepted in IN_PROGRESS at progress=0");
     Map<String, Object> earlyLeaderStage = sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(!earlyLeaderStage.containsKey("Result")
-        && Long.valueOf(0L).equals(earlyLeaderStage.get("StageStateStartTime"))
-        && Boolean.TRUE.equals(earlyLeaderStage.get("zenith.suppressUnresolvedReply")),
-        "leader OP_UPDATE_STAGE_STATE rejected before server completion");
+    check(Integer.valueOf(0).equals(earlyLeaderStage.get("Result"))
+        && !Boolean.TRUE.equals(earlyLeaderStage.get("zenith.suppressUnresolvedReply"))
+        && earlyLeaderStage.get("StageStateStartTime") instanceof Long ts2 && ts2 > 600_000_000_000_000_000L,
+        "leader OP_UPDATE_STAGE_STATE accepted in IN_PROGRESS at progress=0");
     verifyRaidPhaseAndProgress(dao, raid, "IN_PROGRESS", 1, 0);
     check(RaidInstanceService.advancePhase(dao, raid, 40) == 2, "server phase 2");
     check(RaidInstanceService.advancePhase(dao, raid, 60) == 3, "server phase 3");
     Map<String, Object> nonLeaderAfter = sendMemberAction(dao, 602, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(!nonLeaderAfter.containsKey("Result")
-        && Long.valueOf(0L).equals(nonLeaderAfter.get("StageStateStartTime"))
-        && Boolean.TRUE.equals(nonLeaderAfter.get("zenith.suppressUnresolvedReply")),
-        "non-leader OP_UPDATE_STAGE_STATE still rejected after server completion");
+    check(Integer.valueOf(0).equals(nonLeaderAfter.get("Result"))
+        && !Boolean.TRUE.equals(nonLeaderAfter.get("zenith.suppressUnresolvedReply"))
+        && nonLeaderAfter.get("StageStateStartTime") instanceof Long ts3 && ts3 > 600_000_000_000_000_000L,
+        "active non-leader OP_UPDATE_STAGE_STATE accepted after stage advance");
     Map<String, Object> leaderAfter = sendMemberAction(dao, 601, RaidInstanceService.OP_UPDATE_STAGE_STATE);
     check(!Boolean.TRUE.equals(leaderAfter.get("zenith.suppressUnresolvedReply"))
-        && leaderAfter.get("StageStateStartTime") instanceof Long ts && ts > 0L
+        && leaderAfter.get("StageStateStartTime") instanceof Long ts && ts > 600_000_000_000_000_000L
         && leaderAfter.get("ChangeStateStageList") instanceof ContainerPayload stagePayload
         && stagePayload.arrayItems().size() == 3,
-        "leader OP_UPDATE_STAGE_STATE accepted after server completion with ChangeStateStageList and timestamp");
+        "leader OP_UPDATE_STAGE_STATE accepted after server completion with ChangeStateStageList and .NET Ticks");
     verifyRaidPhaseAndProgress(dao, raid, "IN_PROGRESS", 3, 100);
     check(Boolean.TRUE.equals(sendMemberAction(dao, 601, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
         "leader OP_RAID_FAIL accepted");
@@ -640,23 +642,22 @@ public final class PhaseEPvpRaidRegression {
     check(RaidInstanceService.joinRaid(dao, raid, 672, 6720L, "M672", 2, wk), "672 joined");
     check(RaidInstanceService.startRaid(dao, raid, 671, wk), "stage suppress raid started");
     Map<String, Object> nonLeaderOv = sendMemberAction(dao, 672, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(!nonLeaderOv.containsKey("Result")
-        && Long.valueOf(0L).equals(nonLeaderOv.get("StageStateStartTime")),
-        "non-leader OP_UPDATE_STAGE_STATE returns StageStateStartTime=0 without Result");
-    check(Boolean.TRUE.equals(nonLeaderOv.get("zenith.suppressUnresolvedReply")),
-        "non-leader OP_UPDATE_STAGE_STATE sets zenith.suppressUnresolvedReply=true");
+    check(Integer.valueOf(0).equals(nonLeaderOv.get("Result"))
+        && nonLeaderOv.get("StageStateStartTime") instanceof Long nlTs && nlTs > 600_000_000_000_000_000L
+        && !Boolean.TRUE.equals(nonLeaderOv.get("zenith.suppressUnresolvedReply")),
+        "active non-leader OP_UPDATE_STAGE_STATE succeeds without suppression");
     Map<String, Object> noRaidOv = sendMemberAction(dao, 679, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(!noRaidOv.containsKey("Result")
+    check(Integer.valueOf(1).equals(noRaidOv.get("Result"))
         && Long.valueOf(0L).equals(noRaidOv.get("StageStateStartTime"))
-        && Boolean.TRUE.equals(noRaidOv.get("zenith.suppressUnresolvedReply")),
-        "no-active-raid OP_UPDATE_STAGE_STATE suppresses reply");
+        && !Boolean.TRUE.equals(noRaidOv.get("zenith.suppressUnresolvedReply")),
+        "no-active-raid OP_UPDATE_STAGE_STATE returns explicit failure without silent suppression");
     check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "stage suppress phase 2");
     Map<String, Object> leaderOkOv = sendMemberAction(dao, 671, RaidInstanceService.OP_UPDATE_STAGE_STATE);
-    check(leaderOkOv.get("StageStateStartTime") instanceof Long ts && ts > 0L
+    check(leaderOkOv.get("StageStateStartTime") instanceof Long ts && ts > 600_000_000_000_000_000L
         && leaderOkOv.get("ChangeStateStageList") instanceof ContainerPayload stagePayload
         && stagePayload.arrayItems().size() == 2
         && !Boolean.TRUE.equals(leaderOkOv.get("zenith.suppressUnresolvedReply")),
-        "valid leader OP_UPDATE_STAGE_STATE returns non-zero timestamp and stages without suppression");
+        "valid leader OP_UPDATE_STAGE_STATE returns .NET Ticks timestamp and stages without suppression");
     RaidInstanceService.onDisconnect(dao, 671);
     RaidInstanceService.onDisconnect(dao, 672);
   }
