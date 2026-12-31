@@ -123,20 +123,32 @@ final class StockPetCatalog {
       long tierAttackPower,
       boolean online)
       throws SQLException {
-    if (hasCanonicalShopTables(connection)) {
+    if (allowedShopRowIds != null && allowedShopRowIds.isEmpty()) {
+      throw new BusinessRejectionException("Empty allowed shop filter for pet catalog");
+    }
+    if (online && allowedShopRowIds == null) {
+      throw new BusinessRejectionException("Missing allowed shop filter for online pet");
+    }
+    boolean hasSellItemTable = TradeModels.tableExists(connection, "SellItem");
+    if (hasSellItemTable) {
       PetOffer fromStock =
           findInStockShop(
               connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
-      if (fromStock != null) return fromStock;
-      if (online || allowedShopRowIds != null) {
+      if (fromStock != null) {
+        return fromStock;
+      }
+      if (online) {
         throw new BusinessRejectionException("Unregistered pet catalog itemHash: " + itemHash);
       }
     }
-    PetOffer fromContent =
-        findInContentShop(
-            connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
-    if (fromContent != null) {
-      return fromContent;
+    if (online && !TradeModels.tableExists(connection, "inventory_tab_map")) {
+      throw new BusinessRejectionException("Missing inventory_tab_map for online pet shop");
+    }
+    if (online || allowedShopRowIds == null) {
+      PetOffer fromContent = findInContentShop(connection, characterId, itemHash, allowedShopRowIds, tierAttackPower, online);
+      if (fromContent != null) {
+        return fromContent;
+      }
     }
     throw new BusinessRejectionException("Unregistered pet catalog itemHash: " + itemHash);
   }
@@ -292,10 +304,12 @@ final class StockPetCatalog {
       long tierAttackPower,
       boolean online)
       throws SQLException {
-    if (!hasCanonicalShopTables(connection)) {
+    if (allowedShopRowIds != null && allowedShopRowIds.isEmpty()) {
       return null;
     }
-    if (allowedShopRowIds != null && allowedShopRowIds.isEmpty()) {
+    if (!TradeModels.tableExists(connection, "SellItem")
+        || !TradeModels.tableExists(connection, "ItemInfo")
+        || !TradeModels.tableExists(connection, "ShopInfo")) {
       return null;
     }
     boolean hasTabMap = TradeModels.tableExists(connection, "inventory_tab_map");
@@ -344,7 +358,11 @@ final class StockPetCatalog {
             + "AND COALESCE(CAST(si.Price_Mileage AS INTEGER), 0) = 0 "
             + "ORDER BY si.row_id";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
-      bindAllowedShopRowIds(query, allowedShopRowIds);
+      if (allowedShopRowIds != null && !allowedShopRowIds.isEmpty()) {
+        for (int index = 0; index < allowedShopRowIds.size(); index++) {
+          query.setInt(index + 1, allowedShopRowIds.get(index));
+        }
+      }
       try (ResultSet rows = query.executeQuery()) {
         while (rows.next()) {
           long rowId = rows.getLong(1);
@@ -377,7 +395,10 @@ final class StockPetCatalog {
     if (allowedShopRowIds == null) {
       return "";
     }
-    StringBuilder clause = new StringBuilder("AND ").append(column).append(" IN (");
+    if (allowedShopRowIds.isEmpty()) {
+      return "AND 1 = 0 ";
+    }
+    StringBuilder clause = new StringBuilder("AND si.Shop_row_id IN (");
     for (int index = 0; index < allowedShopRowIds.size(); index++) {
       if (index > 0) {
         clause.append(", ");
