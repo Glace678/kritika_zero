@@ -47,6 +47,7 @@ import org.slf4j.LoggerFactory;
 public final class PartyRuntimeService {
   private static final Logger log = LoggerFactory.getLogger(PartyRuntimeService.class);
   public static final long DEFAULT_DISCONNECT_GRACE_MS = 120_000L;
+  public static final long DEFAULT_OFFLINE_LEADER_HANDOVER_MS = 0L;
 
   public record MemberMazeEligibility(long combatPower, int maxUnlockedStep) {
     public static final int UNLIMITED_STEP = Integer.MAX_VALUE;
@@ -204,6 +205,18 @@ public final class PartyRuntimeService {
                 this.state.knownStage.test(session.currentStage())
                     && PartyModels.isValidWarpGateId(gateId);
     this.memberEligibility = memberEligibility;
+  }
+
+  public void setOfflineLeaderHandoverMs(long handoverMs) {
+    synchronized (state) {
+      state.offlineLeaderHandoverMs = Math.max(0L, Math.min(handoverMs, state.disconnectGraceMs));
+    }
+  }
+
+  public long offlineLeaderHandoverMs() {
+    synchronized (state) {
+      return state.offlineLeaderHandoverMs;
+    }
   }
 
   private static Map<Integer, String> buildStageHashToId(GameContext ctx) {
@@ -1036,12 +1049,13 @@ public final class PartyRuntimeService {
     if (p == null) {
       return LeaderReconcile.NONE;
     }
-    LeaderReconcile expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+    long nowMs = state.nowMs();
+    LeaderReconcile expired = state.purgeExpiredDisconnectedLocked(p, nowMs);
     if (p.members.isEmpty() || state.findSessionByCharId(p.leaderCharId) != null) {
       return expired;
     }
     if (state.dungeonSync.hasActiveRun(p.serial) && p.disconnectedMembers.containsKey(p.leaderCharId)) {
-      return expired;
+      return reconcileGraceLeaderLocked(state, p, nowMs, expired);
     }
     List<MemberSnapshot> pruned = state.pruneInactiveMembers(p, -1);
     if (p.members.isEmpty()) {
@@ -1053,6 +1067,9 @@ public final class PartyRuntimeService {
     int oldLeaderId = p.leaderCharId;
     int nextLeaderId = state.pickNextLeaderLocked(p);
     boolean leaderChanged = nextLeaderId != oldLeaderId;
+    if (pruned.isEmpty() && !leaderChanged) {
+      return expired;
+    }
     p.leaderCharId = nextLeaderId;
     if (leaderChanged) {
       state.clearPendingInvitesByInviter(p.serial, oldLeaderId);
@@ -1061,6 +1078,27 @@ public final class PartyRuntimeService {
     state.dungeonSync.syncPartyState(p.serial, reconciledSnap);
     return PartyState.mergeReconcile(
         expired, new LeaderReconcile(reconciledSnap, pruned, leaderChanged, null));
+  }
+
+  private static LeaderReconcile reconcileGraceLeaderLocked(
+      PartyState state, MutableParty p, long nowMs, LeaderReconcile expired) {
+    long deadlineMs = p.disconnectedMembers.get(p.leaderCharId);
+    long disconnectedAtMs = deadlineMs - state.disconnectGraceMs;
+    long effectiveThresholdMs = Math.min(state.offlineLeaderHandoverMs, state.disconnectGraceMs);
+    if (nowMs - disconnectedAtMs < effectiveThresholdMs) {
+      return expired;
+    }
+    int nextLeaderId = state.pickNextLeaderLocked(p);
+    if (nextLeaderId == p.leaderCharId || state.findSessionByCharId(nextLeaderId) == null) {
+      return expired;
+    }
+    int oldLeaderId = p.leaderCharId;
+    p.leaderCharId = nextLeaderId;
+    state.clearPendingInvitesByInviter(p.serial, oldLeaderId);
+    PartySnapshot reconciledSnap = p.snapshot();
+    state.dungeonSync.syncPartyState(p.serial, reconciledSnap);
+    return PartyState.mergeReconcile(
+        expired, new LeaderReconcile(reconciledSnap, List.of(), true, null));
   }
 
   static PartySnapshot reconcileEnterWaitingTimeoutLocked(
@@ -1089,21 +1127,37 @@ public final class PartyRuntimeService {
   public int tickMaintenance() {
     long nowNs;
     List<PartySnapshot> timedOutParties = new ArrayList<>();
+    List<LeaderReconcile> reconciles = new ArrayList<>();
     synchronized (state) {
       nowNs = state.nowNs();
-      for (MutableParty p : state.parties.values()) {
-        PartySnapshot timedOut = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
-        if (timedOut != null) {
-          timedOutParties.add(timedOut);
+      long nowMs = state.nowMs();
+      for (MutableParty p : new ArrayList<>(state.parties.values())) {
+        LeaderReconcile expired = state.purgeExpiredDisconnectedLocked(p, nowMs);
+        LeaderReconcile leaderRec = LeaderReconcile.NONE;
+        if (state.parties.get(p.serial) == p && !p.members.isEmpty()) {
+          leaderRec = reconcileLeaderIfOfflineLocked(state, p);
+        }
+        LeaderReconcile merged = PartyState.mergeReconcile(expired, leaderRec);
+        if (merged.hasChanges()) {
+          reconciles.add(merged);
+        }
+        if (state.parties.get(p.serial) == p && !p.members.isEmpty()) {
+          PartySnapshot timedOut = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
+          if (timedOut != null) {
+            timedOutParties.add(timedOut);
+          }
         }
       }
+    }
+    for (LeaderReconcile reconcile : reconciles) {
+      state.broadcastLeaderReconcile(reconcile);
     }
     for (PartySnapshot snap : timedOutParties) {
       state.broadcast(snap, PartyModels.encodeCancelWaiting(), -1);
     }
     List<PartyDungeonSync.RunSnapshot> closedRuns =
         state.dungeonSync.reconcileStaleRuns(nowNs, PartyModels.RUN_MAX_IDLE_TTL_NS);
-    return timedOutParties.size() + closedRuns.size();
+    return reconciles.size() + timedOutParties.size() + closedRuns.size();
   }
 
   private void refreshReconnectedMemberLocked(int charId, Session replacement) {
@@ -1200,7 +1254,7 @@ public final class PartyRuntimeService {
     boolean leaderChanged = false;
     if (!p.members.containsKey(p.leaderCharId)) {
       int oldLeaderCharId = p.leaderCharId;
-      p.leaderCharId = p.members.keySet().iterator().next();
+      p.leaderCharId = state.pickNextLeaderLocked(p);
       leaderChanged = true;
       state.clearPendingInvitesByInviter(p.serial, oldLeaderCharId);
     }
