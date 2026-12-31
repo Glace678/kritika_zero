@@ -721,7 +721,8 @@ final class RaidInstanceStore {
   record RaidSnapshot(
       int raidSerial, String title, String regionId, int leaderId, long leaderAccountId,
       String state, int currentPhase, int maxPhases, boolean isRecruit, int progressPoint,
-      List<Integer> memberIds) {}
+      List<Integer> memberIds, List<MemberRow> members, List<StageStateRecord> stageStates,
+      long createdAt) {}
 
   record MemberProfile(
       int characterId, long accountId, String playerName, int classType, int level) {}
@@ -743,7 +744,7 @@ final class RaidInstanceStore {
 
   static RaidSnapshot loadRaidSnapshot(Connection conn, int raidSerial) throws SQLException {
     String sql = "SELECT title, region_id, leader_id, leader_account_id, state, "
-        + "current_phase, max_phases, is_recruit, progress_point "
+        + "current_phase, max_phases, is_recruit, progress_point, created_at "
         + "FROM raid_instance WHERE raid_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
@@ -751,11 +752,13 @@ final class RaidInstanceStore {
         if (!rs.next()) {
           return null;
         }
-        List<Integer> members = loadMemberIds(conn, raidSerial);
+        List<MemberRow> members = loadMembers(conn, raidSerial);
+        List<Integer> memberIds = members.stream().map(MemberRow::characterId).toList();
+        List<StageStateRecord> stageStates = loadStageStates(conn, raidSerial);
         return new RaidSnapshot(
             raidSerial, rs.getString(1), rs.getString(2), rs.getInt(3), rs.getLong(4),
             rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getInt(8) != 0, rs.getInt(9),
-            members);
+            memberIds, List.copyOf(members), List.copyOf(stageStates), rs.getLong(10));
       }
     }
   }
@@ -819,7 +822,10 @@ final class RaidInstanceStore {
       boolean inWaitingVillage,
       int memberState,
       long damageDealt,
-      long joinedAt) {
+      long joinedAt,
+      long villageDps,
+      int overPower,
+      long logoutTimeMs) {
     int wireMemberState() {
       if (memberState <= 0) {
         return 0;
@@ -1045,10 +1051,21 @@ final class RaidInstanceStore {
         rs.getLong(11), rs.getLong(12), rs.getInt(13));
   }
 
+  private static String memberSelectColumns(Connection conn) throws SQLException {
+    String dpsCol = org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", "village_dps")
+        ? "village_dps" : "0";
+    String opCol = org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", "over_power")
+        ? "over_power" : "0";
+    String logoutCol = org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", "logout_time_ms")
+        ? "logout_time_ms" : "0";
+    return "raid_serial,character_id,account_id,player_name,class_type,level,"
+        + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at,"
+        + dpsCol + "," + opCol + "," + logoutCol;
+  }
+
   static List<MemberRow> loadMembers(Connection conn, int raidSerial) throws SQLException {
-    String sql = "SELECT raid_serial,character_id,account_id,player_name,class_type,level,"
-        + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at "
-        + "FROM raid_member WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
+    String sql = "SELECT " + memberSelectColumns(conn)
+        + " FROM raid_member WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
     List<MemberRow> members = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
@@ -1062,9 +1079,8 @@ final class RaidInstanceStore {
   }
 
   static MemberRow loadMember(Connection conn, int raidSerial, int characterId) throws SQLException {
-    String sql = "SELECT raid_serial,character_id,account_id,player_name,class_type,level,"
-        + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at "
-        + "FROM raid_member WHERE raid_serial=? AND character_id=?";
+    String sql = "SELECT " + memberSelectColumns(conn)
+        + " FROM raid_member WHERE raid_serial=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       ps.setInt(2, characterId);
@@ -1078,7 +1094,7 @@ final class RaidInstanceStore {
     return new MemberRow(
         rs.getInt(1), rs.getInt(2), rs.getLong(3), rs.getString(4), rs.getInt(5), rs.getInt(6),
         rs.getInt(7), rs.getInt(8) != 0, rs.getInt(9) != 0, rs.getInt(10), rs.getLong(11),
-        rs.getLong(12));
+        rs.getLong(12), rs.getLong(13), rs.getInt(14), rs.getLong(15));
   }
 
   static boolean updateRaidMeta(
@@ -1657,6 +1673,39 @@ final class RaidInstanceStore {
       }
     }
     return stages;
+  }
+
+  static boolean isStageReadableByMember(Connection conn, int raidSerial, int characterId)
+      throws SQLException {
+    if (raidSerial <= 0 || characterId <= 0) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM raid_instance r JOIN raid_member m ON m.raid_serial=r.raid_serial "
+        + "WHERE r.raid_serial=? AND m.character_id=? "
+        + "AND r.state IN ('IN_PROGRESS','FAILED','CLEARED') LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static int findLatestStageReadableRaid(Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0) {
+      return 0;
+    }
+    String sql = "SELECT r.raid_serial FROM raid_instance r "
+        + "JOIN raid_member m ON m.raid_serial=r.raid_serial "
+        + "WHERE m.character_id=? AND r.state IN ('IN_PROGRESS','FAILED','CLEARED') "
+        + "ORDER BY r.raid_serial DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
   }
 
   static boolean hasLeaderStageProgress(Connection conn, int raidSerial, int actorId)

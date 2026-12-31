@@ -21,7 +21,9 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12RaidQueries;
 import org.jfzr.feature.SoloRaidDirector;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 
@@ -408,6 +410,9 @@ public final class RaidManagementRegression {
         && Integer.valueOf(2).equals(infoOv.get("MemberCount")),
         "0xF20B returned raid summary and member count");
     encodeReplyMustSucceed(RaidInstanceService.OP_REQ_SIMPLE_INFO, infoOv);
+    List<DecodedMember> beforeMembers = decodeMemberElements((ContainerPayload) infoOv.get("Members"));
+    check(beforeMembers.size() == 2 && beforeMembers.get(1).characterId() == 7502L,
+        "0xF20B raw wire members decoded without 4-byte LogoutTime shift");
 
     PacketWriter prof = new PacketWriter();
     prof.u32(70).u64(123456L).u32(9999).u8(1).u8(1);
@@ -421,9 +426,72 @@ public final class RaidManagementRegression {
         + " AND character_id=7502") == 123456L, "village_dps persisted");
     check(scalarLong(dao, "SELECT over_power FROM raid_member WHERE raid_serial=" + raid
         + " AND character_id=7502") == 9999L, "over_power persisted");
+    check(scalarLong(dao, "SELECT is_ready FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7502") == 0L, "0x57F0 must not tamper is_ready");
+    check(scalarLong(dao, "SELECT in_waiting_village FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7502") == 0L, "0x57F0 must not tamper in_waiting_village");
+
+    List<DecodedMember> updatedMembers = decodeMemberElements((ContainerPayload) updOv.get("UpdateMemberInfos"));
+    DecodedMember m7502 = updatedMembers.stream()
+        .filter(m -> m.characterId() == 7502L).findFirst().orElseThrow();
+    check(m7502.level() == 70 && m7502.villageDps() == 123456L && m7502.overPower() == 9999
+        && m7502.inWaiting() == 0,
+        "0x57F0 wire payload returns persisted level/villageDps/overPower with 12-byte LogoutTime");
+
+    Map<String, Object> afterInfoOv = dispatch(
+        dao, 7502, RaidInstanceService.OP_REQ_SIMPLE_INFO, intBytes(raid));
+    List<DecodedMember> afterMembers = decodeMemberElements((ContainerPayload) afterInfoOv.get("Members"));
+    DecodedMember simple7502 = afterMembers.stream()
+        .filter(m -> m.characterId() == 7502L).findFirst().orElseThrow();
+    check(simple7502.villageDps() == 123456L && simple7502.overPower() == 9999,
+        "0xF20B wire payload returns persisted villageDps and overPower");
+
+    verifyP12RaidQueriesFourArgPagination(dao);
 
     RaidInstanceService.onDisconnect(dao, 7501);
     RaidInstanceService.onDisconnect(dao, 7502);
+  }
+
+  private static void verifyP12RaidQueriesFourArgPagination(P12WaveStateDao dao) {
+    List<Integer> createdActors = new ArrayList<>();
+    for (int i = 0; i < 22; i++) {
+      int actor = 7800 + i;
+      createdActors.add(actor);
+      int s = RaidInstanceService.createRaid(dao, actor, actor * 10L, "PgA" + i, "PageA_" + i, "RgPgA", 2);
+      check(s > 0, "pagination raid A created");
+    }
+    for (int i = 0; i < 3; i++) {
+      int actor = 7850 + i;
+      createdActors.add(actor);
+      int s = RaidInstanceService.createRaid(dao, actor, actor * 10L, "PgB" + i, "PageB_" + i, "RgPgB", 2);
+      check(s > 0, "pagination raid B created");
+    }
+    var schema = P12BinaryWireCodec.route(RaidInstanceService.OP_REQ_RAID_LIST);
+    List<Packet> page2Replies = new ArrayList<>();
+    byte[] page2Body = new PacketWriter().bytes(RoleListBuilder.wstr("RgPgA")).u32(2).toByteArray();
+    P12RaidQueries.respond(dao, schema, new Packet(RaidInstanceService.OP_REQ_RAID_LIST, page2Body),
+        page2Replies::add);
+    check(page2Replies.size() == 1, "4-arg P12RaidQueries emitted page 2 reply");
+    DecodedRaidList page2 = decodeRaidList(page2Replies.get(0).body());
+    check(page2.isSuccess() && page2.currentPage() == 2L && page2.totalPage() == 2
+        && page2.regions().size() == 2
+        && page2.regions().stream().allMatch("RgPgA"::equals),
+        "4-arg P12RaidQueries returned exact page=2 items for RgPgA");
+
+    List<Packet> regionBReplies = new ArrayList<>();
+    byte[] regionBBody = new PacketWriter().bytes(RoleListBuilder.wstr("RgPgB")).u32(1).toByteArray();
+    P12RaidQueries.respond(dao, schema, new Packet(RaidInstanceService.OP_REQ_RAID_LIST, regionBBody),
+        regionBReplies::add);
+    check(regionBReplies.size() == 1, "4-arg P12RaidQueries emitted region B reply");
+    DecodedRaidList regionB = decodeRaidList(regionBReplies.get(0).body());
+    check(regionB.isSuccess() && regionB.currentPage() == 1L && regionB.totalPage() == 1
+        && regionB.regions().size() == 3
+        && regionB.regions().stream().allMatch("RgPgB"::equals),
+        "4-arg P12RaidQueries filtered exact 3 items for RgPgB");
+
+    for (int actor : createdActors) {
+      RaidInstanceService.onDisconnect(dao, actor);
+    }
   }
 
   private static void verifyCombatCallbacksXmlMetadataAndEvents(
@@ -458,6 +526,11 @@ public final class RaidManagementRegression {
           && "RgRd02".equals(createOv.get("RegionId"))
           && scalarLong(dao, "SELECT max_phases FROM raid_instance WHERE raid_serial=" + raid) == 4L,
           "0x685A used SoloRaidDirector XML maxPhases=4 for RgRd02");
+      check(((Number) createOv.get("ClearLimitTime")).longValue() > 600_000_000_000_000_000L,
+          "0x685A ClearLimitTime uses .NET Ticks");
+      List<DecodedMember> createMembers = decodeMemberElements((ContainerPayload) createOv.get("Members"));
+      check(createMembers.size() == 1 && createMembers.get(0).characterId() == 7601L,
+          "0x685A Members encodes 12-byte LogoutTime without offset shift");
 
       String wk = RaidInstanceService.weekKey(Instant.now());
       check(RaidInstanceService.joinRaid(dao, raid, 7602, 76020L, "M7602", 2, wk), "7602 joined");
@@ -467,6 +540,22 @@ public final class RaidManagementRegression {
           dispatch(dao, 7602, RaidInstanceService.OP_JOIN_WAITING, new byte[0]).get("Result")), "7602 waiting");
       Map<String, Object> startOv = dispatch(dao, 7601, RaidInstanceService.OP_START_RAID, new byte[0]);
       check(Integer.valueOf(0).equals(startOv.get("Result")), "0xC4F9 started raid");
+
+      // 刚开团 progress_point=0 时，非团长与团长均可正常读取 0x437E，阶段 1 为进行中(1)而非已完成(2)
+      for (int actor : List.of(7602, 7601)) {
+        Map<String, Object> initialStageOv = dispatch(
+            dao, actor, RaidInstanceService.OP_UPDATE_STAGE_STATE, new byte[0]);
+        check(Integer.valueOf(0).equals(initialStageOv.get("Result"))
+            && !Boolean.TRUE.equals(initialStageOv.get("zenith.suppressUnresolvedReply"))
+            && ((Number) initialStageOv.get("StageStateStartTime")).longValue() > 600_000_000_000_000_000L,
+            "0x437E succeeds at progress=0 with .NET Ticks for actor=" + actor);
+        List<int[]> initialStages = decodeStageStateElements(
+            (ContainerPayload) initialStageOv.get("ChangeStateStageList"));
+        check(initialStages.size() == 4
+            && initialStages.get(0)[1] == 1 && initialStages.get(0)[2] == 1
+            && initialStages.get(1)[1] == 2 && initialStages.get(1)[2] == 0,
+            "phase 1 is IN_PROGRESS(1) and phase 2 is NOT_STARTED(0) for actor=" + actor);
+      }
 
       check(RaidInstanceService.recordCombatDamage(dao, raid, 7601, 2000L), "combat dmg 7601");
       check(RaidInstanceService.recordCombatDamage(dao, raid, 7602, 1800L), "combat dmg 7602");
@@ -479,8 +568,14 @@ public final class RaidManagementRegression {
           dao, 7601, RaidInstanceService.OP_UPDATE_STAGE_STATE, new byte[0]);
       check(Integer.valueOf(0).equals(stageOv.get("Result"))
           && !Boolean.TRUE.equals(stageOv.get("zenith.suppressUnresolvedReply"))
-          && ((Number) stageOv.get("StageStateStartTime")).longValue() > 0L,
-          "0x437E returned non-suppressed stage state after intermediate stage completion");
+          && ((Number) stageOv.get("StageStateStartTime")).longValue() > 600_000_000_000_000_000L,
+          "0x437E returned non-suppressed stage state with .NET Ticks after intermediate stage completion");
+      List<int[]> phase2Stages = decodeStageStateElements(
+          (ContainerPayload) stageOv.get("ChangeStateStageList"));
+      check(phase2Stages.size() == 4
+          && phase2Stages.get(0)[2] == 2 && phase2Stages.get(1)[2] == 1
+          && phase2Stages.get(2)[2] == 0 && phase2Stages.get(3)[2] == 0,
+          "after advancing to phase 2: stage1=2(CLEARED), stage2=1(IN_PROGRESS), stage3/4=0");
       encodeReplyMustSucceed(RaidInstanceService.OP_UPDATE_STAGE_STATE, stageOv);
 
       check(RaidInstanceService.completeCurrentStage(dao, raid, "RgRd02_St02", 25).currentPhase() == 3,
@@ -554,6 +649,91 @@ public final class RaidManagementRegression {
       check(rs.next(), "scalar missing for " + sql);
       return rs.getLong(1);
     }
+  }
+
+  private record DecodedMember(
+      long accountId, long characterId, String playerName, int memberState, long logoutTicks,
+      int classType, int level, long villageDps, int inWaiting, int partyIndex, int overPower) {}
+
+  private record DecodedRaidList(
+      boolean isSuccess, List<String> regions, long currentPage, int totalPage) {}
+
+  private static List<DecodedMember> decodeMemberElements(ContainerPayload payload) {
+    check(payload != null && payload.elemType16() == RaidInstanceService.RaidWire.MEMBER_ELEM_TYPE16,
+        "member container elemType16 must be 35970");
+    List<DecodedMember> out = new ArrayList<>();
+    for (byte[] item : payload.arrayItems()) {
+      PacketReader r = new PacketReader(item);
+      long accId = r.u64();
+      long charId = r.u64();
+      String name = readWideStr(r);
+      int state = (int) r.u32();
+      int dtTag = r.u16();
+      int dtType = r.u16();
+      check(dtTag == 9145 && dtType == 30425,
+          "LogoutTime must begin with u16(9145)+u16(30425), got " + dtTag + "/" + dtType);
+      long logoutTicks = r.u64();
+      int classType = (int) r.u32();
+      int level = (int) r.u32();
+      long dps = r.u64();
+      int inWaiting = r.u8();
+      r.u8(); // IsOvercome
+      int partyIdx = (int) r.u32();
+      int overPower = (int) r.u32();
+      r.u8(); // IsPayment
+      check(r.remaining() == 0, "unexpected trailing bytes in member element: " + r.remaining());
+      out.add(new DecodedMember(accId, charId, name, state, logoutTicks, classType, level, dps,
+          inWaiting, partyIdx, overPower));
+    }
+    return out;
+  }
+
+  private static List<int[]> decodeStageStateElements(ContainerPayload payload) {
+    check(payload != null && payload.elemType16() == RaidInstanceService.RaidWire.STAGE_STATE_ELEM_TYPE16,
+        "stage state container elemType16 mismatch");
+    List<int[]> out = new ArrayList<>();
+    for (byte[] item : payload.arrayItems()) {
+      PacketReader r = new PacketReader(item);
+      int serial = (int) r.u32();
+      int stage = (int) r.u32();
+      int state = (int) r.u32();
+      int progress = (int) r.u32();
+      check(r.remaining() == 0, "unexpected trailing bytes in stage state element");
+      out.add(new int[] {serial, stage, state, progress});
+    }
+    return out;
+  }
+
+  private static DecodedRaidList decodeRaidList(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    boolean isSuccess = r.u8() != 0;
+    check(r.u16() == 37753 && r.u16() == 14652, "RaidListInfo array header mismatch");
+    int count = (int) r.u32();
+    List<String> regions = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      r.u16(); // item tag
+      check(r.u16() == RaidInstanceService.RaidWire.RAID_LIST_ELEM_TYPE16, "RaidListInfo elem type mismatch");
+      r.u32(); // serial
+      readWideStr(r); // title
+      regions.add(readWideStr(r)); // regionId
+      r.u64(); // leaderAccountId
+      r.u32(); // state
+      r.u32(); // currentPhase
+      r.u32(); // maxPhases
+      r.u32(); // memberCount
+      r.u8(); // isRecruit
+    }
+    long currentPage = r.u32();
+    int totalPage = (int) r.u32();
+    check(r.remaining() == 0, "unread bytes in RequestRaidList reply");
+    return new DecodedRaidList(isSuccess, regions, currentPage, totalPage);
+  }
+
+  private static String readWideStr(PacketReader r) {
+    int codeUnits = r.u16();
+    check(codeUnits >= 1 && codeUnits * 2 <= r.remaining(), "invalid wstring length: " + codeUnits);
+    byte[] raw = r.bytes(codeUnits * 2);
+    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
   }
 
   private static void check(boolean condition, String message) {
