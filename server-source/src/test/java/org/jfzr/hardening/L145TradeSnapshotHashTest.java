@@ -38,6 +38,8 @@ public final class L145TradeSnapshotHashTest {
     testSingleByteTamperInterception100Percent();
     testMinimalTableWithoutOptionalColumns();
     testStateMachineAndCooldownGuards();
+    testFirstConfirmHashFailureDoesNotPersistLocked();
+    testLegacyEquipmentInstanceStatusWithoutSourceColumn();
     System.out.println("PASS L145TradeSnapshotHashTest checks=" + checks);
   }
 
@@ -388,6 +390,159 @@ public final class L145TradeSnapshotHashTest {
         P12WaveRouter.shutdownBatchEngine(db);
       }
     }
+  }
+
+  private static void testFirstConfirmHashFailureDoesNotPersistLocked() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-l145-hashfail-");
+    try (Database db = new Database(dir.resolve("hashfail.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initFullSchema(db);
+        seedStandardTradeData(db);
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        Session alice = makeSession(1, "Alice");
+        Session bob = makeSession(2, "Bob");
+        String tradeId = openAndStageStandardTrade(dao, alice, bob);
+
+        // 首次确认前移除已上架物品，触发 computeSnapshotHashForLock 失败返回 null
+        exec(db, "DELETE FROM character_inventory WHERE id=1");
+        backdateOfferUpdatedMs(tradeId, 4000L);
+        Map<String, Object> firstRes = dispatch(
+            dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(currentVersion(tradeId)));
+        check(Integer.valueOf(1).equals(firstRes.get("Result")),
+            "快照哈希计算失败时首次确认返回 Result=1");
+        check("ESCROW".equals(P12SocialService.currentTrade(1).status()),
+            "快照哈希失败后内存交易状态保持 ESCROW");
+        check("ESCROW".equals(dao.loadTradeEscrowState(tradeId)),
+            "快照哈希失败后数据库 p12_trade_escrow.state 保持 ESCROW 且绝不为 LOCKED");
+        check(lockedSnapshotHashMap().get(tradeId) == null,
+            "快照哈希失败后 LOCKED_SNAPSHOT_HASH 保持为空");
+        check(firstApproverMap().get(tradeId) == null,
+            "快照哈希失败后 FIRST_APPROVER 保持为空");
+        check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 10000L
+            && scalar(db, "SELECT gold FROM game_character WHERE id=2") == 10000L
+            && scalar(db, "SELECT dia FROM game_character WHERE id=1") == 1000L
+            && scalar(db, "SELECT dia FROM game_character WHERE id=2") == 1000L,
+            "快照哈希失败后双方金币与钻石 100% 守恒");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE id=2") == 1L
+            && scalar(db, "SELECT character_id FROM character_inventory WHERE id=3") == 2L,
+            "快照哈希失败后剩余物品归属 100% 守恒");
+        dispatch(dao, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void testLegacyEquipmentInstanceStatusWithoutSourceColumn() throws Exception {
+    verifyLegacyEquipmentStatusNormalCommit();
+    verifyLegacyEquipmentStatusTamperRollback();
+  }
+
+  private static void verifyLegacyEquipmentStatusNormalCommit() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-l145-legacy-status-ok-");
+    try (Database db = new Database(dir.resolve("legacy_ok.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initLegacyEquipmentStatusSchema(db);
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        Session alice = makeSession(1, "Alice");
+        Session bob = makeSession(2, "Bob");
+        String tradeId = openAndStageStandardTrade(dao, alice, bob);
+
+        backdateOfferUpdatedMs(tradeId, 4000L);
+        Map<String, Object> firstRes = dispatch(
+            dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(currentVersion(tradeId)));
+        check("Alice".equals(firstRes.get("Confirmer"))
+            && "LOCKED".equals(P12SocialService.currentTrade(1).status())
+            && "LOCKED".equals(dao.loadTradeEscrowState(tradeId)),
+            "缺 source 列旧表首次确认成功进入 LOCKED");
+        String lockedHash = lockedSnapshotHashMap().get(tradeId);
+        check(lockedHash != null && lockedHash.length() == 64,
+            "缺 source 列旧表生成 64 位 SHA-256 快照哈希");
+
+        Map<String, Object> secondRes = dispatch(
+            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(currentVersion(tradeId)));
+        check(Integer.valueOf(0).equals(secondRes.get("Result")),
+            "缺 source 列旧表二次确认以 Result=0 正常成交");
+        check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 9600L
+            && scalar(db, "SELECT gold FROM game_character WHERE id=2") == 10400L
+            && scalar(db, "SELECT dia FROM game_character WHERE id=1") == 838L
+            && scalar(db, "SELECT dia FROM game_character WHERE id=2") == 1150L,
+            "缺 source 列旧表成交后双方金钻（含 5% 税费）100% 守恒");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L
+            && scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1002") == 2L
+            && scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=2001") == 1L,
+            "缺 source 列旧表成交后双方物品归属 100% 守恒");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyLegacyEquipmentStatusTamperRollback() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-l145-legacy-status-tamper-");
+    try (Database db = new Database(dir.resolve("legacy_tamper.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initLegacyEquipmentStatusSchema(db);
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        Session alice = makeSession(1, "Alice");
+        Session bob = makeSession(2, "Bob");
+        String tradeId = openAndStageStandardTrade(dao, alice, bob);
+
+        backdateOfferUpdatedMs(tradeId, 4000L);
+        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(currentVersion(tradeId)));
+        check("LOCKED".equals(P12SocialService.currentTrade(1).status()),
+            "缺 source 列旧表篡改用例首次确认进入 LOCKED");
+
+        exec(db, "UPDATE equipment_instance_status SET value=999.0 "
+            + "WHERE instance_id=1 AND kind='OPTION' AND status_key='ATK'");
+        Map<String, Object> secondRes = dispatch(
+            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(currentVersion(tradeId)));
+        check(Integer.valueOf(1).equals(secondRes.get("Result")),
+            "缺 source 列旧表锁单后篡改 equipment_instance_status.value 被 100% 拦截");
+        check("ROLLED_BACK".equals(dao.loadTradeEscrowState(tradeId)),
+            "缺 source 列旧表篡改拦截后状态落库为 ROLLED_BACK");
+        check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 10000L
+            && scalar(db, "SELECT gold FROM game_character WHERE id=2") == 10000L
+            && scalar(db, "SELECT dia FROM game_character WHERE id=1") == 1000L
+            && scalar(db, "SELECT dia FROM game_character WHERE id=2") == 1000L,
+            "缺 source 列旧表篡改回滚后双方金钻 100% 守恒");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE id=1") == 1L
+            && scalar(db, "SELECT character_id FROM character_inventory WHERE id=2") == 1L
+            && scalar(db, "SELECT character_id FROM character_inventory WHERE id=3") == 2L,
+            "缺 source 列旧表篡改回滚后双方物品归属 100% 守恒");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static int currentVersion(String tradeId) throws Exception {
+    Method m = Class.forName("org.jfzr.feature.TradeEscrowBook")
+        .getDeclaredMethod("currentVersion", String.class);
+    m.setAccessible(true);
+    return (Integer) m.invoke(null, tradeId);
+  }
+
+  private static void initLegacyEquipmentStatusSchema(Database db) throws Exception {
+    initFullSchema(db);
+    seedStandardTradeData(db);
+    exec(db, "CREATE TABLE equipment_instance_status ("
+        + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, "
+        + "status_key TEXT NOT NULL, value REAL NOT NULL)");
+    exec(db, "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value) "
+        + "VALUES (1,'OPTION','ATK',125.5),(3,'OPTION','DEF',88.0)");
+  }
+
+  private static String openAndStageStandardTrade(
+      P12WaveStateDao dao, Session alice, Session bob) {
+    dispatch(dao, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+    dispatch(dao, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+    dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+    dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_ITEM, u32s(1, 0, 1, 5));
+    dispatch(dao, bob, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 0, 1));
+    dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(500, 200));
+    dispatch(dao, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 40));
+    return P12SocialService.currentTrade(1).tradeId();
   }
 
   private static void initFullSchema(Database db) throws Exception {
