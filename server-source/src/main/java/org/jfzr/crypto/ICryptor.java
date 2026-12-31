@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改接口时同步编译全部实现并验证合法字节往返。
 package org.jfzr.crypto;
 
+import java.util.Objects;
+
 public interface ICryptor {
   String name();
 
@@ -16,11 +18,15 @@ public interface ICryptor {
   byte[] decode(byte[] payload, int decodeIndex, int inputDecodeIndex);
 
   default void encodeInPlace(byte[] frame, int offset, int length) {
+    Objects.requireNonNull(frame, "frame");
+    Objects.checkFromIndexSize(offset, length, frame.length);
     byte[] result = encode(frame, offset, length);
     System.arraycopy(result, 0, frame, offset, length);
   }
 
   default void decodeInPlace(byte[] frame, int offset, int length) {
+    Objects.requireNonNull(frame, "frame");
+    Objects.checkFromIndexSize(offset, length, frame.length);
     byte[] result = decode(frame, offset, length);
     System.arraycopy(result, 0, frame, offset, length);
   }
