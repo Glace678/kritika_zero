@@ -226,6 +226,9 @@ final class GmDataOperations {
   private static final String RECENT_AUDIT_COLUMNS =
       "SELECT id,at AS time,actor,role,action AS event,target,rollback_token,digest,previous "
           + "FROM p9_admin_audit_log ";
+  private static final String RECENT_AUDIT_COLUMNS_REDACTED =
+      "SELECT id,at AS time,actor,role,action AS event,target,'' AS rollback_token,digest,previous "
+          + "FROM p9_admin_audit_log ";
   private static final int RECENT_AUDIT_REAL_QUOTA = 180;
   private static final int RECENT_AUDIT_DENIED_QUOTA = 20;
   private static final int RECENT_AUDIT_LIMIT = 200;
@@ -361,6 +364,11 @@ final class GmDataOperations {
   }
 
   List<Map<String, Object>> recentAudit() throws Exception {
+    return recentAudit(false);
+  }
+
+  List<Map<String, Object>> recentAudit(boolean includeRollbackToken) throws Exception {
+    String columns = includeRollbackToken ? RECENT_AUDIT_COLUMNS : RECENT_AUDIT_COLUMNS_REDACTED;
     return services.sql().read(
         connection -> {
           if (scalar(
@@ -372,14 +380,14 @@ final class GmDataOperations {
           List<Map<String, Object>> realOps =
               rows(
                   connection,
-                  RECENT_AUDIT_COLUMNS
+                  columns
                       + "WHERE action NOT IN ('gm_denied','auth_denied','access_denied') "
                       + "ORDER BY id DESC LIMIT ?",
                   RECENT_AUDIT_REAL_QUOTA);
           List<Map<String, Object>> deniedOps =
               rows(
                   connection,
-                  RECENT_AUDIT_COLUMNS
+                  columns
                       + "WHERE action IN ('gm_denied','auth_denied','access_denied') "
                       + "ORDER BY id DESC LIMIT ?",
                   RECENT_AUDIT_DENIED_QUOTA);

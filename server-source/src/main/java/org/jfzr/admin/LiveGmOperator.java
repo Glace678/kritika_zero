@@ -63,7 +63,12 @@ public final class LiveGmOperator {
 
   // Owned SQLite setup, read models, ordinary backup and stored result data.
   static void ensureSchema(Connection connection) throws SQLException { GmDataOperations.ensureSchema(connection); }
-  public List<Map<String, Object>> recentAudit() throws Exception { return records.recentAudit(); }
+  public List<Map<String, Object>> recentAudit() throws Exception {
+    return recentAudit(AdminAuth.Role.SUPER_ADMIN);
+  }
+  public List<Map<String, Object>> recentAudit(AdminAuth.Role role) throws Exception {
+    return records.recentAudit(role == AdminAuth.Role.SUPER_ADMIN);
+  }
   List<Map<String, Object>> bans(boolean activeOnly) throws Exception { return records.bans(activeOnly); }
   private static Map<String, Object> rollbackResponse(
       String act, Map<String, String> flat, long auditId) {

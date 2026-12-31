@@ -115,6 +115,7 @@ public final class ServerListenerRun implements AutoCloseable {
     for (TcpService listener : listeners) {
       listener.start();
     }
+    org.jfzr.runtime.p18.RuntimeTelemetry.startIfRequested();
     startSchedulers(buff, ai, auctionExpiry, auctionExpiryIntervalSec);
     if (Boolean.getBoolean("jfzr.launcher.enabled")) {
       launcher = new LauncherApi(context);
