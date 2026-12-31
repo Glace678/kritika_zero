@@ -1,4 +1,4 @@
-// 【模块职责】只读查询角色在拍卖、点券、交易与未领邮件中的在途托管状态。
+// 【模块职责】只读查询角色在拍卖、点券、交易、未领邮件与个人银行中的在途托管状态。
 // 【上游入口与下游输出】供角色生命周期删角校验或运维审计调用；传入现有事务连接，返回在途来源列表。
 // 【线程模型与不变量】严格只读、不吞异常、不开启额外事务，依赖调用方连接保证一致性快照。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增托管表时同步补充检查项，并运行 PhaseDEconomyRegression。
@@ -13,7 +13,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-/** Read-only escrow occupancy guard across auction, cash exchange, bilateral trade, and mail. */
+/**
+ * Read-only escrow occupancy guard across auction, cash exchange, bilateral trade, mail, and
+ * personal bank.
+ */
 public final class EscrowGuard {
   private EscrowGuard() {}
 
@@ -58,6 +61,12 @@ public final class EscrowGuard {
     if (hasUnclaimedAssetMail(conn, characterId)) {
       sources.add("track2_mail");
     }
+    checkSingleKey(conn, "p8_bank_account",
+        "SELECT 1 FROM p8_bank_account WHERE owner_id=? AND category=0 AND gold>0 LIMIT 1",
+        characterId, sources);
+    checkSingleKey(conn, "p8_bank_item",
+        "SELECT 1 FROM p8_bank_item WHERE owner_id=? AND category=0 LIMIT 1",
+        characterId, sources);
     return List.copyOf(sources);
   }
 
