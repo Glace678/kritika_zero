@@ -1,11 +1,13 @@
-// 【模块职责】提供 L010 独占扩展模块的 0x4719 (RequestResetDailyTodo) C2S 上行路由入口与方向隔离边界。
-// 【上游入口与下游输出】P4FeatureRouter 次日挂载后转发 C2S 0x4719；校验空载荷并交由 L010DailyTodoResetHandler 处理。
+// 【模块职责】提供 L010 独占扩展模块的 0x4719 (RequestResetDailyTodo) C2S 上行路由与 P12 活动路由统一静态门面。
+// 【上游入口与下游输出】P4FeatureRouter 挂载后转发 C2S 0x4719 至 L010DailyTodoResetHandler；P12 入口经 tryHandleP12 委派至 L010ExpansionRouter_PR1002。
 // 【线程模型与不变量】无会话可变状态；绝不将 0x4719 注册到任何 S2C 解码器，保持与 DpsStageInfosChange (0x4719) 严格隔离。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更校验或路由后运行 build.py、L010DailyTodoResetTest 与 ZenithDispatchRegression。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更校验或路由后运行 build.py、L010DailyTodoResetTest 与 L010OnTimeLifecycleTest。
 
 package org.jfzr.expansion.l010;
 
 import java.time.Clock;
+import java.util.Map;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.WearSync;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NativeRequestEnvelope;
@@ -15,7 +17,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Exclusive C2S uplink router for {@code DailyTodoSystem::RequestResetDailyTodo (0x4719)}.
+ * Exclusive C2S uplink router for {@code DailyTodoSystem::RequestResetDailyTodo (0x4719)} and
+ * unified static P12 facade for L010 event routing.
  *
  * <p>Direction isolation invariant: {@code 0x4719} is shared with S2C {@code
  * ActorSystem::DpsStageInfosChange}. This router only accepts C2S uplink requests and never
@@ -57,6 +60,28 @@ public final class L010ExpansionRouter {
     }
     L010DailyTodoResetHandler.handle(context, session, clock);
     return true;
+  }
+
+  /** Unified static P12 event routing facade delegating to the package-internal P12 router. */
+  public static boolean tryHandleP12(
+      P12WaveStateDao stateDao,
+      Session session,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    return L010ExpansionRouter_PR1002.tryHandleP12(stateDao, session, opcode, packet, overrides);
+  }
+
+  /** Unified static P12 event routing facade using explicit characterId and sessionToken. */
+  public static boolean tryHandleP12(
+      P12WaveStateDao stateDao,
+      int characterId,
+      String sessionToken,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    return L010ExpansionRouter_PR1002.tryHandleP12(
+        stateDao, characterId, sessionToken, opcode, packet, overrides);
   }
 
   private static boolean validateEmptyPayload(Packet packet) {
