@@ -2093,7 +2093,7 @@ public final class PartyRuntimeService implements AutoCloseable {
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, false);
     }
     if (!validateAllMembersForEnterLocked(p)
-        || validateMazeEntryLocked(p, p.parallelMazeStep) != null
+        || validateMazeEntryLocked(p, p.parallelMazeStep, Map.of()) != null
         || validateAllMembersEntryPrereqsLocked(p, p.parallelMazeStep) != null) {
       resetEnterWaitingLocked(p);
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, true);

@@ -46,11 +46,6 @@ final class LocalControl implements AutoCloseable {
   private static final long MAX_BACKOFF_MS = 8000L;
   private static final long MAX_REPLY_DELAY_MS = 250L;
   private static final long DEFAULT_ALERT_SUMMARY_MS = MAX_BACKOFF_MS;
-  private static final long MAX_STATE_FILE_BYTES = 4096L;
-  private static final Set<PosixFilePermission> DIR_PERMISSIONS =
-      PosixFilePermissions.fromString("rwx------");
-  private static final Set<PosixFilePermission> FILE_PERMISSIONS =
-      PosixFilePermissions.fromString("rw-------");
 
   private enum Command {
     NONE,
@@ -731,19 +726,6 @@ final class LocalControl implements AutoCloseable {
       } catch (IOException failure) {
         warnCleanup("lock file", failure);
       }
-    }
-  }
-
-  private void deleteOwnedStateFile() throws IOException {
-    if (!Files.exists(state, LinkOption.NOFOLLOW_LINKS)
-        || Files.isSymbolicLink(state)
-        || !Files.isRegularFile(state, LinkOption.NOFOLLOW_LINKS)
-        || Files.size(state) > MAX_STATE_FILE_BYTES) {
-      return;
-    }
-    String content = Files.readString(state, StandardCharsets.UTF_8);
-    if (content.contains("\"token\":\"" + token + "\"")) {
-      Files.deleteIfExists(state);
     }
   }
 

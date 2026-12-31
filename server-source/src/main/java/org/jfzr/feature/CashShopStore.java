@@ -321,7 +321,7 @@ final class CashShopStore {
           (int) character,
           oidProduct,
           cashCost,
-          now);
+          System.currentTimeMillis());
     }
     org.jfzr.economy.zenith.CashPointJournal.consume(
         connection, 0xC30D, null, account, "cash_shop", cashCost, boundCost, cashAfter, boundAfter);

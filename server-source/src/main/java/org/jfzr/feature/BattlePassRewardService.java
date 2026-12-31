@@ -254,7 +254,7 @@ public final class BattlePassRewardService {
             ? readProgress(conn, (int) characterId, seasonId)
             : new ProgressRow(0, FREE_GRADE, false);
     boolean paidEntitlementActive =
-        characterId > 0L && hasActivePaidEntitlement(conn, characterId, nowMillis);
+        characterId > 0L && hasActivePaidEntitlement(conn, characterId, seasonId, nowMillis);
     int effectiveGrade =
         (paidEntitlementActive && progress.royalUnlocked())
             ? Math.max(FREE_GRADE, progress.maxUnlockedGrade())

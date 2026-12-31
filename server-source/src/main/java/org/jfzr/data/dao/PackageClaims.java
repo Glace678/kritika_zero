@@ -145,7 +145,7 @@ final class PackageClaims {
       try {
         need = Math.multiplyExact(req.getValue(), openCount);
       } catch (ArithmeticException overflow) {
-        return reject(statement, "MISSING_KEY_ITEM");
+        return DebitResult.fail(reject(statement, "MISSING_KEY_ITEM"));
       }
       if (RewardInventory.count(conn, owner, req.getKey()) < need) {
         return DebitResult.fail(reject(statement, "MISSING_KEY_ITEM"));

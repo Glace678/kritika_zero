@@ -644,7 +644,7 @@ final class P12EntitlementCatalogGuard {
     boolean cashUsable = rows.getInt(4) == 1;
     boolean goldUsable = rows.getInt(5) == 1;
     boolean allowedFreeIntrusion =
-        oidProduct == INTRUSION_RENEW_FREE_OID && basePrice == 0L && discount == 0L;
+        productOid == INTRUSION_RENEW_FREE_OID && basePrice == 0L && discount == 0L;
     if ((effective <= 0L && !allowedFreeIntrusion) || (!cashUsable && !goldUsable)) {
       return null;
     }

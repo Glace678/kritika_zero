@@ -403,7 +403,7 @@ public final class RepairAndOptionService {
       if (pendingId == targetGearId) {
         continue;
       }
-      if (findOne(connection, owner, pendingId) == null) {
+      if (findOwnedGear(connection, owner, pendingId) == null) {
         EquipmentIdentificationValues.deletePending(connection, owner, pendingId);
         continue;
       }

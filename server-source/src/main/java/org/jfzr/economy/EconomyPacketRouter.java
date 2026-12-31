@@ -401,8 +401,7 @@ public final class EconomyPacketRouter {
       long wallet,
       List<RewardInventory.Removed> consumed)
       throws Exception {
-    publishAppliedReidentify(
-        ctx, clientSession, owner, result.instance(), result.wallet(), result.consumed());
+    publishAppliedReidentify(ctx, clientSession, owner, instanceId, wallet, consumed);
   }
 
   private static void publishAppliedReidentify(

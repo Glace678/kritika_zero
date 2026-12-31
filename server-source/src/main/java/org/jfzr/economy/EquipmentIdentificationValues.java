@@ -25,6 +25,8 @@ final class EquipmentIdentificationValues {
       "('REIDENTIFY_PROTECT','REIDENTIFY_PROTECTOR','PROTECT_REIDENTIFY','REIDENTIFY_KEEP_OPTION','REIDENTIFY_SELECT_OPTION')";
   static final String LOCK_EFFECTS =
       "('REIDENTIFY_LOCK','REIDENTIFY_OPTION_LOCK','LOCK_IDENTIFY_OPTION','REIDENTIFY_SELECT_LOCK')";
+  static final String EVALUATION_EFFECTS =
+      "('REIDENTIFY_EVALUATION','REIDENTIFY_EVALUATE','REIDENTIFY_GRADE_UP','EVALUATE_REIDENTIFY','REIDENTIFY_QUALITY')";
 
   record Base(
       String flag,
@@ -687,7 +689,7 @@ final class EquipmentIdentificationValues {
     if (!evaluationId.isBlank()) {
       rejectUnsupportedEvaluationScroll(connection, owner, evaluationId);
     }
-    var catalyst = findCatalyst(connection, owner, gear, details, null, catalystItemId);
+    var catalyst = findCatalyst(connection, owner, gear, details, null, null, catalystItemId);
     consumedOut.add(decrementRow(connection, owner, catalyst.before(), journal, opcode));
     var locked = lockOptionsAndConsume(
         connection, owner, gear, details, existing, changeOptions, lockedIndicesOut, consumedOut);
