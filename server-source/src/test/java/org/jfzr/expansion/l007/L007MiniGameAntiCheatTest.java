@@ -53,6 +53,10 @@ public final class L007MiniGameAntiCheatTest {
       testCase3ShieldBlocksMalformedRapidAndNoRoomWithZeroWrites(dao, engine);
       testCase4StartedAtZeroOrNegativeStrictlyRejectsReward(dao);
       testCase5SecureRandomDistributionAndDeterminism();
+      testCase6PerMatchCapFiveTilesAndMainlineDedup(dao);
+      testCase7AfkPlayerGetsZeroStones(dao);
+      testCase8StaleCacheEvictedAndOpcodesCooldown(dao, engine);
+      testCase9RateBucketsCapacityAndTtlEviction(dao);
 
       check(engine.errors() == 0L, "WAL batch engine must report 0 errors");
       System.out.println(
@@ -208,9 +212,18 @@ public final class L007MiniGameAntiCheatTest {
     L007ActionAntiCheatShield shield = new L007ActionAntiCheatShield(
         new Random(42L), 400L, 10_000L, 10);
 
-    // Seed an active match for char 501 (not 599) before capturing write commit baseline
+    // Seed an active PLAYING match for char 501 (not 599) before capturing write commit baseline
     long activeMatchId = PartyMiniGameService.autoMatch(dao, 501, "P501", 1);
     check(activeMatchId > 0L, "Case3: seeded active match for char 501");
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE minigame_match SET state='PLAYING', started_at=? WHERE match_id=?")) {
+        ps.setLong(1, UTC_DAY_BASE + 8_900_000L);
+        ps.setLong(2, activeMatchId);
+        ps.executeUpdate();
+      }
+      return null;
+    });
 
     long commitsBefore = engine.commits();
     long now = UTC_DAY_BASE + 9_000_000L;
@@ -339,6 +352,248 @@ public final class L007MiniGameAntiCheatTest {
     }
   }
 
+  // Case 6: 单局踩格 5 次仍封顶 2 颗；主线已发 2 颗（或 1 颗）后托管去重防双发
+  private static void testCase6PerMatchCapFiveTilesAndMainlineDedup(P12WaveStateDao dao)
+      throws Exception {
+    long tStart = UTC_DAY_BASE + 3_000_000L;
+    long matchFiveTiles = 6001L;
+    int[] rewardTiles = {0, 6, 12, 18, 6};
+    int stagedCount = 0;
+    for (int i = 0; i < rewardTiles.length; i++) {
+      StageResult res = L007TileRewardEscrow.stageTileReward(
+          dao, matchFiveTiles, 601, 5601, rewardTiles[i], false, tStart + (i + 1) * 1_000L);
+      if (res.staged()) {
+        stagedCount++;
+      }
+    }
+    check(stagedCount == L007TileRewardEscrow.MAX_TILE_STONES_PER_MATCH,
+        "Case6: landing on 5 reward tiles must cap staged entries at 2, got=" + stagedCount);
+    SettlementOutcome fiveOut = L007TileRewardEscrow.settleAndRedeem(
+        dao, matchFiveTiles, List.of(601, 602), tStart, tStart + 20_000L);
+    check(fiveOut.redeemedEntries() == 2 && countInventoryItem(dao, 601, STONE) == 2,
+        "Case6: 5 tile hits grant strictly 2 EnhanceStones");
+
+    // Mainline already granted 2 stones -> escrow grants 0 extra stones and clears pending rows
+    long matchMainlineTwo = 6002L;
+    seedMainlinePlayerAndAction(dao, matchMainlineTwo, 603, 2, true, tStart);
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO l007_minigame_tile_escrow "
+              + "(match_id, character_id, tile_pos, item_id, count, status, created_at, resolved_at) "
+              + "VALUES (?, ?, 6, ?, 1, 'PENDING', ?, 0), (?, ?, 12, ?, 1, 'PENDING', ?, 0)")) {
+        ps.setLong(1, matchMainlineTwo);
+        ps.setInt(2, 603);
+        ps.setString(3, STONE);
+        ps.setLong(4, tStart + 1_000L);
+        ps.setLong(5, matchMainlineTwo);
+        ps.setInt(6, 603);
+        ps.setString(7, STONE);
+        ps.setLong(8, tStart + 2_000L);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+    SettlementOutcome dedupOut = L007TileRewardEscrow.settleAndRedeem(
+        dao, matchMainlineTwo, List.of(603, 604), tStart, tStart + 20_000L);
+    check(dedupOut.redeemedEntries() == 0 && dedupOut.voidedEntries() == 2,
+        "Case6: mainline granted 2 -> escrow redeems 0 and clears 2 pending rows");
+    check(countInventoryItem(dao, 603, STONE) == 0,
+        "Case6: mainline granted 2 -> escrow adds strictly 0 stones to inventory");
+
+    // Mainline already granted 1 stone + 2 pending in escrow -> escrow tops up only 1 (total <= 2)
+    long matchMainlineOne = 6003L;
+    seedMainlinePlayerAndAction(dao, matchMainlineOne, 604, 1, true, tStart + 100_000L);
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO l007_minigame_tile_escrow "
+              + "(match_id, character_id, tile_pos, item_id, count, status, created_at, resolved_at) "
+              + "VALUES (?, ?, 6, ?, 1, 'PENDING', ?, 0), (?, ?, 12, ?, 1, 'PENDING', ?, 0)")) {
+        ps.setLong(1, matchMainlineOne);
+        ps.setInt(2, 604);
+        ps.setString(3, STONE);
+        ps.setLong(4, tStart + 101_000L);
+        ps.setLong(5, matchMainlineOne);
+        ps.setInt(6, 604);
+        ps.setString(7, STONE);
+        ps.setLong(8, tStart + 102_000L);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+    SettlementOutcome partialOut = L007TileRewardEscrow.settleAndRedeem(
+        dao, matchMainlineOne, List.of(604, 602), tStart + 100_000L, tStart + 120_000L);
+    check(partialOut.redeemedEntries() == 1 && partialOut.voidedEntries() == 1,
+        "Case6: mainline granted 1 + 2 pending -> escrow redeems 1 and voids 1");
+    check(countInventoryItem(dao, 604, STONE) == 1,
+        "Case6: partial dedup adds exactly 1 stone so total stays <= 2");
+  }
+
+  // Case 7: 全程挂机（is_auto_timeout=1，无手动操作）玩家 0 强化石
+  private static void testCase7AfkPlayerGetsZeroStones(P12WaveStateDao dao) throws Exception {
+    long tStart = UTC_DAY_BASE + 4_000_000L;
+    long matchAfk = 7001L;
+    seedMainlinePlayerAndAction(dao, matchAfk, 605, 0, false, tStart);
+    L007TileRewardEscrow.stageTileReward(dao, matchAfk, 605, 5605, 6, false, tStart + 1_000L);
+    L007TileRewardEscrow.stageTileReward(dao, matchAfk, 605, 5605, 12, false, tStart + 2_000L);
+
+    SettlementOutcome afkOut = L007TileRewardEscrow.settleAndRedeem(
+        dao, matchAfk, List.of(605, 606), tStart, tStart + 20_000L);
+    check(afkOut.redeemedEntries() == 0 && afkOut.voidedEntries() == 2,
+        "Case7: AFK player with 0 manual actions voids all pending escrow entries");
+    check(countInventoryItem(dao, 605, STONE) == 0,
+        "Case7: AFK player receives strictly 0 EnhanceStone");
+  }
+
+  // Case 8: 未清缓存终局被拦截（并支持换房回查）+ 0x7391/0xB86D 1ms 突发连发被 400ms 冷却拦截
+  private static void testCase8StaleCacheEvictedAndOpcodesCooldown(
+      P12WaveStateDao dao, SqliteWriteBatchEngine engine) {
+    L007ActionAntiCheatShield shield = new L007ActionAntiCheatShield(
+        new Random(99L), 400L, 10_000L, 10);
+    long now = UTC_DAY_BASE + 12_000_000L;
+    long matchId = PartyMiniGameService.autoMatch(dao, 606, "P606", 1);
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE minigame_match SET state='PLAYING', started_at=? WHERE match_id=?")) {
+        ps.setLong(1, now - 5_000L);
+        ps.setLong(2, matchId);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+
+    // Populate activeMatchIndex cache with PLAYING match
+    byte[] validGoal = new PacketWriter().u32(Float.floatToRawIntBits(12.5f)).toByteArray();
+    byte[] validEnd = new byte[] {1};
+    ShieldDecision firstGoal = shield.guardPacket(
+        dao, 606, L007ActionAntiCheatShield.OP_GOAL_EVENT_STAGE, validGoal, now);
+    check(firstGoal.allowed() && firstGoal.matchId() == matchId,
+        "Case8: first 0x7391 allowed and caches active PLAYING match");
+
+    // 1ms rapid-fire 0x7391 and 0xB86D must be blocked by 400ms cooldown
+    long commitsBefore = engine.commits();
+    for (int i = 1; i <= 5; i++) {
+      ShieldDecision burstGoal = shield.guardPacket(
+          dao, 606, L007ActionAntiCheatShield.OP_GOAL_EVENT_STAGE, validGoal, now + i);
+      check(!burstGoal.allowed() && burstGoal.reason() == RejectReason.ACTION_COOLDOWN,
+          "Case8: 0x7391 1ms burst #" + i + " rejected with ACTION_COOLDOWN");
+    }
+    ShieldDecision firstEnd = shield.guardPacket(
+        dao, 606, L007ActionAntiCheatShield.OP_END_EVENT_STAGE, validEnd, now + 450L);
+    check(firstEnd.allowed() && firstEnd.matchId() == matchId,
+        "Case8: 0xB86D allowed after 400ms cooldown");
+    for (int i = 1; i <= 5; i++) {
+      ShieldDecision burstEnd = shield.guardPacket(
+          dao, 606, L007ActionAntiCheatShield.OP_END_EVENT_STAGE, validEnd, now + 450L + i);
+      check(!burstEnd.allowed() && burstEnd.reason() == RejectReason.ACTION_COOLDOWN,
+          "Case8: 0xB86D 1ms burst #" + i + " rejected with ACTION_COOLDOWN");
+    }
+    check(engine.commits() == commitsBefore,
+        "Case8: cooldown rejections must trigger 0 SQLite writes");
+
+    // End the match in DB WITHOUT clearing activeMatchIndex cache
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE minigame_match SET state='ENDED', ended_at=? WHERE match_id=?")) {
+        ps.setLong(1, now + 900L);
+        ps.setLong(2, matchId);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+    long commitsAfterEnd = engine.commits();
+    ShieldDecision staleHit = shield.guardPacket(
+        dao, 606, L007ActionAntiCheatShield.OP_ACTION, new PacketWriter().u32(0).toByteArray(),
+        now + 1_000L);
+    check(!staleHit.allowed() && staleHit.reason() == RejectReason.NO_ACTIVE_MATCH,
+        "Case8: ended match with uncleared cache must be evicted and rejected with NO_ACTIVE_MATCH");
+    check(engine.commits() == commitsAfterEnd,
+        "Case8: stale cache revalidation and eviction must trigger 0 SQLite writes");
+
+    // Re-register stale ended matchId, then start a new PLAYING match for char 606 -> shield switches to new matchId
+    shield.registerActiveMatch(606, matchId);
+    long newMatchId = PartyMiniGameService.autoMatch(dao, 606, "P606", 1);
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE minigame_match SET state='PLAYING', started_at=? WHERE match_id=?")) {
+        ps.setLong(1, now + 1_100L);
+        ps.setLong(2, newMatchId);
+        ps.executeUpdate();
+      }
+      return null;
+    });
+    long commitsBeforeSwitch = engine.commits();
+    ShieldDecision switched = shield.guardPacket(
+        dao, 606, L007ActionAntiCheatShield.OP_ACTION, new PacketWriter().u32(0).toByteArray(),
+        now + 1_500L);
+    check(switched.allowed() && switched.matchId() == newMatchId && newMatchId != matchId,
+        "Case8: stale cache on room switch must evict old matchId and resolve new PLAYING matchId");
+    check(engine.commits() == commitsBeforeSwitch,
+        "Case8: room-switch cache refresh must trigger 0 SQLite writes");
+  }
+
+  // Case 9: rateBuckets 超过容量上限与空闲 TTL 时自动淘汰，规模严格有界
+  private static void testCase9RateBucketsCapacityAndTtlEviction(P12WaveStateDao dao) {
+    int maxBuckets = 16;
+    long idleTtlMs = 5_000L;
+    L007ActionAntiCheatShield shield = new L007ActionAntiCheatShield(
+        new Random(7L), 400L, 10_000L, 10, maxBuckets, idleTtlMs);
+    long now = UTC_DAY_BASE + 20_000_000L;
+    byte[] validAction = new PacketWriter().u32(0).toByteArray();
+
+    // Flood 50 distinct characters within TTL -> capacity eviction keeps size <= maxBuckets
+    for (int i = 0; i < 50; i++) {
+      shield.guardPacket(dao, 9000 + i, L007ActionAntiCheatShield.OP_ACTION, validAction, now + i);
+      check(shield.rateBucketSize() <= maxBuckets,
+          "Case9: rateBuckets size must stay <= " + maxBuckets + ", got=" + shield.rateBucketSize());
+    }
+    check(shield.rateBucketSize() > 0 && shield.rateBucketSize() <= maxBuckets,
+        "Case9: rateBuckets bounded after distinct-character flood");
+
+    // Advance clock past idleTtlMs -> lazy sweep evicts all expired buckets leaving only the new one
+    shield.guardPacket(dao, 9999, L007ActionAntiCheatShield.OP_ACTION, validAction, now + idleTtlMs + 1_000L);
+    check(shield.rateBucketSize() == 1,
+        "Case9: idle buckets must be evicted after TTL, remaining=" + shield.rateBucketSize());
+  }
+
+  private static void seedMainlinePlayerAndAction(
+      P12WaveStateDao dao, long matchId, int charId, int grantedStones,
+      boolean hasManualAction, long nowMillis) {
+    dao.runAtomic(true, conn -> {
+      try (PreparedStatement pm = conn.prepareStatement(
+          "INSERT OR REPLACE INTO minigame_match "
+              + "(match_id, party_id, mode_type, board_index, state, host_id, started_at, created_at) "
+              + "VALUES (?, 'P_TEST', 1, 1, 'PLAYING', ?, ?, ?)")) {
+        pm.setLong(1, matchId);
+        pm.setInt(2, charId);
+        pm.setLong(3, nowMillis);
+        pm.setLong(4, nowMillis);
+        pm.executeUpdate();
+      }
+      try (PreparedStatement pp = conn.prepareStatement(
+          "INSERT OR REPLACE INTO minigame_player "
+              + "(match_id, character_id, player_name, granted_tile_stones, updated_at) "
+              + "VALUES (?, ?, ?, ?, ?)")) {
+        pp.setLong(1, matchId);
+        pp.setInt(2, charId);
+        pp.setString(3, "P" + charId);
+        pp.setInt(4, grantedStones);
+        pp.setLong(5, nowMillis);
+        pp.executeUpdate();
+      }
+      try (PreparedStatement pr = conn.prepareStatement(
+          "INSERT INTO minigame_round_log "
+              + "(match_id, round_number, character_id, dice_roll, prev_position, new_position, "
+              + "delta_score, is_auto_timeout, created_at) VALUES (?, 1, ?, 3, 0, 3, 10, ?, ?)")) {
+        pr.setLong(1, matchId);
+        pr.setInt(2, charId);
+        pr.setInt(3, hasManualAction ? 0 : 1);
+        pr.setLong(4, nowMillis + 1_000L);
+        pr.executeUpdate();
+      }
+      return null;
+    });
+  }
+
   private static void initStockAndCharacterSchema(Database db) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute("CREATE TABLE game_character ("
@@ -349,7 +604,9 @@ public final class L007MiniGameAntiCheatTest {
           + "(201, 2001, 0, 0), (202, 2002, 0, 0), "
           + "(301, 3001, 0, 0), (302, 3002, 0, 0), "
           + "(401, 4001, 0, 0), (402, 4001, 0, 0), "
-          + "(501, 5001, 0, 0), (502, 5002, 0, 0), (503, 5003, 0, 0), (599, 5099, 0, 0)");
+          + "(501, 5001, 0, 0), (502, 5002, 0, 0), (503, 5003, 0, 0), (599, 5099, 0, 0), "
+          + "(601, 6001, 0, 0), (602, 6002, 0, 0), (603, 6003, 0, 0), "
+          + "(604, 6004, 0, 0), (605, 6005, 0, 0), (606, 6006, 0, 0)");
 
       st.execute("CREATE TABLE inventory_tab_map ("
           + "tab_value INTEGER PRIMARY KEY, code TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'CHAR')");

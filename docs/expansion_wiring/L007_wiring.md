@@ -28,8 +28,8 @@
 
 ## 1. 模块清单
 
-- `org.jfzr.expansion.l007.L007ActionAntiCheatShield`: `0x63BE` (`Action`) / `0x7391` (`GoalEventStage`) / `0xB86D` (`EndEventStage`) 前置抗刷防火墙，执行载荷长度与动作枚举白名单校验、400ms 最小动作冷却与滑动窗口限流、`P12WaveStateDao.runRead` + 内存索引零写锁查房，以及 `SecureRandom` 权威掷骰。
-- `org.jfzr.expansion.l007.L007TileRewardEscrow`: 格子道具托管状态机，将 `{0, 6, 12, 18}` 格的 `Event_Bind_EnhanceStone` 暂存至 `l007_minigame_tile_escrow`，生成真实 `0x76AE` (`S2C_TILE_REWARD`) 载荷（彻底废弃虚假 `"Gold"` 推送），仅在合法结算且满足 `started_at > 0L && (now - started_at) >= 10_000L`、同账号互斥、60s 冷却与每日 10 次上限后原子兑现入包，否则全部作废。
+- `org.jfzr.expansion.l007.L007ActionAntiCheatShield`: `0x63BE` (`Action`) / `0x7391` (`GoalEventStage`) / `0xB86D` (`EndEventStage`) 前置抗刷防火墙，执行载荷长度与动作枚举白名单校验、覆盖全部三个操作码的 400ms 最小冷却与滑动窗口限流、`rateBuckets` 最大容量（默认 16,384）与 10 分钟空闲 TTL 惰性淘汰、命中 `activeMatchIndex` 时只读复核 `minigame_match.state = 'PLAYING'` 且角色仍在场（终局或换房立即驱逐旧缓存并回查活跃局），以及 `SecureRandom` 权威掷骰。
+- `org.jfzr.expansion.l007.L007TileRewardEscrow`: 格子道具托管状态机，将 `{0, 6, 12, 18}` 格的 `Event_Bind_EnhanceStone` 按单局上限 `MAX_TILE_STONES_PER_MATCH = 2` 暂存至 `l007_minigame_tile_escrow`，生成真实 `0x76AE` (`S2C_TILE_REWARD`) 载荷（彻底废弃虚假 `"Gold"` 推送）；结算兑现前只读核对 `minigame_player.granted_tile_stones`（扣减主线已发数量防双发，按 `Math.max(0, Math.min(2, pending) - alreadyGranted)` 补发）与 `minigame_round_log` 手动操作计数（`is_auto_timeout = 0`，全程挂机 0 发放），并满足 `started_at > 0L && (now - started_at) >= 10_000L`、同账号互斥、60s 冷却与每日 10 次上限后原子兑现入包，否则全部作废。
 
 ## 2. 2 行注册接入代码
 

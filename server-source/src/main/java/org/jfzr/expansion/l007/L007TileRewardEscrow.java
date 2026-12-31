@@ -33,6 +33,7 @@ public final class L007TileRewardEscrow {
   public static final long MIN_REWARD_DURATION_MS = PartyMiniGameService.MIN_REWARD_DURATION_MS;
   public static final long REWARD_COOLDOWN_MS = PartyMiniGameService.MINIGAME_REWARD_COOLDOWN_MS;
   public static final int DAILY_REWARD_MATCH_LIMIT = PartyMiniGameService.DAILY_REWARD_MATCH_LIMIT;
+  public static final int MAX_TILE_STONES_PER_MATCH = PartyMiniGameService.MAX_TILE_STONES_PER_MATCH;
 
   public record TileRewardSpec(String itemId, int count) {}
 
@@ -124,12 +125,28 @@ public final class L007TileRewardEscrow {
       return StageResult.NONE;
     }
     ensureSchema(conn);
-    long escrowId = insertPendingEntry(conn, matchId, characterId, tilePos, spec, nowMillis);
+    int allowedCount = computeAllowedStageCount(conn, matchId, characterId, spec);
+    if (allowedCount <= 0) {
+      return StageResult.NONE;
+    }
+    TileRewardSpec clampedSpec = new TileRewardSpec(spec.itemId(), allowedCount);
+    long escrowId = insertPendingEntry(conn, matchId, characterId, tilePos, clampedSpec, nowMillis);
     EscrowEntry entry = new EscrowEntry(
-        escrowId, matchId, characterId, tilePos, spec.itemId(), spec.count());
+        escrowId, matchId, characterId, tilePos, clampedSpec.itemId(), clampedSpec.count());
     int serial = actorSerial > 0 ? actorSerial : characterId;
     Packet packet = buildTruthfulTileRewardPacket(serial, entry);
     return new StageResult(true, entry, packet);
+  }
+
+  private static int computeAllowedStageCount(
+      Connection conn, long matchId, int characterId, TileRewardSpec spec) throws SQLException {
+    if (!ENHANCE_STONE_ITEM_ID.equals(spec.itemId())) {
+      return spec.count();
+    }
+    int escrowUsed = queryMatchItemCount(conn, matchId, characterId, spec.itemId(), true);
+    int mainlineGranted = L007EscrowGateQueries.queryGrantedTileStones(conn, matchId, characterId);
+    int remaining = Math.max(0, MAX_TILE_STONES_PER_MATCH - escrowUsed - mainlineGranted);
+    return Math.min(spec.count(), remaining);
   }
 
   public static Packet buildTruthfulTileRewardPacket(int actorSerial, EscrowEntry entry) {
@@ -221,12 +238,13 @@ public final class L007TileRewardEscrow {
       if (pending.isEmpty()) {
         continue;
       }
-      if (!L007EscrowGateQueries.isPlayerGateEligible(conn, charId, matchId, nowMillis)) {
+      if (!L007EscrowGateQueries.hasManualActionEligibility(conn, matchId, charId)
+          || !L007EscrowGateQueries.isPlayerGateEligible(conn, charId, matchId, nowMillis)) {
         voidedCount += voidForPlayerInConn(conn, matchId, charId, nowMillis);
         continue;
       }
       int granted = grantPendingToInventory(
-          conn, charId, pending, nowMillis, redeemedItems, syncedSlots);
+          conn, matchId, charId, pending, nowMillis, redeemedItems, syncedSlots);
       redeemedCount += granted;
       voidedCount += (pending.size() - granted);
     }
@@ -236,7 +254,7 @@ public final class L007TileRewardEscrow {
   }
 
   private static int grantPendingToInventory(
-      Connection conn, int charId, List<EscrowEntry> pending, long nowMillis,
+      Connection conn, long matchId, int charId, List<EscrowEntry> pending, long nowMillis,
       List<RedeemedItem> redeemedItems, List<P12StockSaveBridge.InventorySlotSync> syncedSlots)
       throws SQLException {
     Map<String, List<EscrowEntry>> byItem = new LinkedHashMap<>();
@@ -245,18 +263,78 @@ public final class L007TileRewardEscrow {
     }
     int redeemedEntries = 0;
     for (Map.Entry<String, List<EscrowEntry>> group : byItem.entrySet()) {
-      String itemId = group.getKey();
-      List<EscrowEntry> entries = group.getValue();
-      int totalCount = sumCounts(entries);
-      if (tryGiveItem(conn, charId, itemId, totalCount, syncedSlots)) {
-        markEntriesStatus(conn, entries, STATUS_REDEEMED, nowMillis);
-        redeemedItems.add(new RedeemedItem(charId, itemId, totalCount));
-        redeemedEntries += entries.size();
-      } else {
-        markEntriesStatus(conn, entries, STATUS_VOIDED, nowMillis);
-      }
+      redeemedEntries += redeemItemGroup(
+          conn, matchId, charId, group.getKey(), group.getValue(),
+          nowMillis, redeemedItems, syncedSlots);
     }
     return redeemedEntries;
+  }
+
+  private static int redeemItemGroup(
+      Connection conn, long matchId, int charId, String itemId, List<EscrowEntry> entries,
+      long nowMillis, List<RedeemedItem> redeemedItems,
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) throws SQLException {
+    int totalCount = sumCounts(entries);
+    int toGrant = computeNetGrantCount(conn, matchId, charId, itemId, totalCount);
+    if (toGrant <= 0 || !tryGiveItem(conn, charId, itemId, toGrant, syncedSlots)) {
+      markEntriesStatus(conn, entries, STATUS_VOIDED, nowMillis);
+      return 0;
+    }
+    redeemedItems.add(new RedeemedItem(charId, itemId, toGrant));
+    return markSettledEntries(conn, entries, toGrant, nowMillis);
+  }
+
+  private static int computeNetGrantCount(
+      Connection conn, long matchId, int charId, String itemId, int pendingCount)
+      throws SQLException {
+    if (!ENHANCE_STONE_ITEM_ID.equals(itemId)) {
+      return Math.max(0, pendingCount);
+    }
+    int alreadyMainline = L007EscrowGateQueries.queryGrantedTileStones(conn, matchId, charId);
+    int alreadyEscrow = queryMatchItemCount(conn, matchId, charId, itemId, false);
+    int cappedPending = Math.min(MAX_TILE_STONES_PER_MATCH, Math.max(0, pendingCount));
+    return Math.max(0, cappedPending - (alreadyMainline + alreadyEscrow));
+  }
+
+  private static int markSettledEntries(
+      Connection conn, List<EscrowEntry> entries, int grantedCount, long nowMillis)
+      throws SQLException {
+    List<EscrowEntry> redeemed = new ArrayList<>();
+    List<EscrowEntry> voided = new ArrayList<>();
+    int remaining = grantedCount;
+    for (EscrowEntry entry : entries) {
+      if (remaining > 0) {
+        redeemed.add(entry);
+        remaining -= entry.count();
+      } else {
+        voided.add(entry);
+      }
+    }
+    if (!redeemed.isEmpty()) {
+      markEntriesStatus(conn, redeemed, STATUS_REDEEMED, nowMillis);
+    }
+    if (!voided.isEmpty()) {
+      markEntriesStatus(conn, voided, STATUS_VOIDED, nowMillis);
+    }
+    return redeemed.size();
+  }
+
+  private static int queryMatchItemCount(
+      Connection conn, long matchId, int characterId, String itemId, boolean includePending)
+      throws SQLException {
+    String sql = includePending
+        ? "SELECT COALESCE(SUM(count), 0) FROM l007_minigame_tile_escrow "
+            + "WHERE match_id=? AND character_id=? AND item_id=? AND status IN ('PENDING','REDEEMED')"
+        : "SELECT COALESCE(SUM(count), 0) FROM l007_minigame_tile_escrow "
+            + "WHERE match_id=? AND character_id=? AND item_id=? AND status='REDEEMED'";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, matchId);
+      ps.setInt(2, characterId);
+      ps.setString(3, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
+      }
+    }
   }
 
   private static boolean tryGiveItem(
