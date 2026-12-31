@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更日切、冷却或保底档位后运行 L007PartyMiniGameLifecycleTest。
 package org.jfzr.expansion.l007;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
@@ -47,6 +49,20 @@ public final class L007EscapePenaltyLedger {
       long survivorRewardGold) {
     public static EscapeResolution none(int characterId) {
       return new EscapeResolution(false, 0L, characterId, 0, 0L, false, 0, 0L);
+    }
+  }
+
+  public record RewardEligibility(
+      boolean eligible,
+      String reason,
+      long remainingCooldownMs,
+      int dailyConsumedCount) {
+    static RewardEligibility allow(int dailyConsumedCount) {
+      return new RewardEligibility(true, "OK", 0L, dailyConsumedCount);
+    }
+
+    static RewardEligibility deny(String reason, long remainingCooldownMs, int dailyConsumedCount) {
+      return new RewardEligibility(false, reason, Math.max(0L, remainingCooldownMs), dailyConsumedCount);
     }
   }
 
@@ -113,15 +129,43 @@ public final class L007EscapePenaltyLedger {
     return remainingCooldownMs(dao, characterId, nowMillis) > 0L;
   }
 
+  public static RewardEligibility evaluateRewardEligibility(
+      Connection conn, long matchId, int charId, long nowMillis) throws SQLException {
+    if (conn == null || charId <= 0) {
+      return RewardEligibility.deny("INVALID_PLAYER", 0L, 0);
+    }
+    long accountId = L007EscapeLedgerStore.resolveAccountIdSafe(conn, charId);
+    LocalDate day = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis));
+    long dayStartMs = DailyGrants.dayStartEpochSecond(day) * 1000L;
+    long dayEndMs = DailyGrants.nextDayStartEpochSecond(day) * 1000L;
+    int rewarded = L007EscapeLedgerStore.countRewardedMatchesInDay(
+        conn, charId, accountId, dayStartMs, dayEndMs);
+    int escaped = L007EscapeLedgerStore.countEscapesInDay(conn, charId, accountId, day.toString());
+    int consumed = rewarded + escaped;
+
+    long escapeCooldownUntil = L007EscapeLedgerStore.queryLatestCooldownUntil(conn, charId, accountId);
+    if (escapeCooldownUntil > nowMillis) {
+      return RewardEligibility.deny("ESCAPE_COOLDOWN", escapeCooldownUntil - nowMillis, consumed);
+    }
+    long lastRewardEndedAt = L007EscapeLedgerStore.queryLastRewardedMatchEndedAt(
+        conn, charId, accountId, matchId);
+    long rewardCooldownUntil = lastRewardEndedAt > 0L ? lastRewardEndedAt + ESCAPE_COOLDOWN_MS : 0L;
+    if (rewardCooldownUntil > nowMillis) {
+      return RewardEligibility.deny("REWARD_COOLDOWN", rewardCooldownUntil - nowMillis, consumed);
+    }
+    if (consumed >= PartyMiniGameService.DAILY_REWARD_MATCH_LIMIT) {
+      return RewardEligibility.deny("DAILY_LIMIT_REACHED", 0L, consumed);
+    }
+    return RewardEligibility.allow(consumed);
+  }
+
   public static boolean canClaimReward(P12WaveStateDao dao, int characterId, long nowMillis) {
     if (dao == null || characterId <= 0) {
       return false;
     }
-    if (isInEscapeCooldown(dao, characterId, nowMillis)) {
-      return false;
-    }
-    int consumed = countDailyConsumedMatches(dao, characterId, nowMillis);
-    return consumed < PartyMiniGameService.DAILY_REWARD_MATCH_LIMIT;
+    ensureSchema(dao);
+    return dao.runAtomic(
+        false, conn -> evaluateRewardEligibility(conn, 0L, characterId, nowMillis).eligible());
   }
 
   public static EscapeResolution handleMidMatchEscape(
@@ -199,15 +243,23 @@ public final class L007EscapePenaltyLedger {
       return new long[] {0L, 0L};
     }
     long elapsedMs = snapshot.startedAt() > 0L ? nowMillis - snapshot.startedAt() : 0L;
-    if (elapsedMs < PartyMiniGameService.MIN_REWARD_DURATION_MS) {
-      return new long[] {survivor.characterId(), 0L};
-    }
-    if (!canClaimReward(dao, survivor.characterId(), nowMillis)) {
+    if (elapsedMs < PartyMiniGameService.MIN_REWARD_DURATION_MS || snapshot.hasSameAccountPlayers()) {
       return new long[] {survivor.characterId(), 0L};
     }
     long floorGold = FLOOR_PARTICIPATION_BASE_GOLD + Math.max(0L, survivor.score());
-    boolean credited = L007EscapeLedgerStore.creditSurvivorFloorAtomic(
-        dao, snapshot.matchId(), survivor.characterId(), floorGold, nowMillis);
+    boolean credited = dao.runAtomic(true, conn -> {
+      if (L007EscapeLedgerStore.hasSameAccountPlayersInMatch(conn, snapshot.matchId())
+          || L007EscapeLedgerStore.hasSameAccountCharacters(conn, snapshot.players())) {
+        return false;
+      }
+      RewardEligibility eligibility =
+          evaluateRewardEligibility(conn, snapshot.matchId(), survivor.characterId(), nowMillis);
+      if (!eligibility.eligible()) {
+        return false;
+      }
+      return L007EscapeLedgerStore.creditSurvivorFloorInConn(
+          conn, snapshot.matchId(), survivor.characterId(), floorGold, nowMillis);
+    });
     if (!credited) {
       return new long[] {survivor.characterId(), 0L};
     }

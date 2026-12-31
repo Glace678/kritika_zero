@@ -9,8 +9,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 
 final class L007EscapeLedgerStore {
@@ -39,7 +42,11 @@ final class L007EscapeLedgerStore {
   record MatchPlayerSnapshot(int characterId, String playerName, int score, int validActions) {}
 
   record PlayingMatchSnapshot(
-      long matchId, String state, long startedAt, List<MatchPlayerSnapshot> players) {}
+      long matchId,
+      String state,
+      long startedAt,
+      List<MatchPlayerSnapshot> players,
+      boolean hasSameAccountPlayers) {}
 
   static void ensureSchema(P12WaveStateDao dao) {
     if (dao == null || dao.database() == null) {
@@ -106,6 +113,9 @@ final class L007EscapeLedgerStore {
 
   static int countEscapesInDay(
       Connection conn, int characterId, long accountId, String dayKey) throws SQLException {
+    if (!hasTable(conn, "l007_pmg_escape_ledger")) {
+      return 0;
+    }
     String sql = accountId > 0L
         ? "SELECT COUNT(*) FROM l007_pmg_escape_ledger "
             + "WHERE business_day=? AND (account_id=? OR character_id=?)"
@@ -127,6 +137,9 @@ final class L007EscapeLedgerStore {
 
   static long queryLatestCooldownUntil(
       Connection conn, int characterId, long accountId) throws SQLException {
+    if (!hasTable(conn, "l007_pmg_escape_ledger")) {
+      return 0L;
+    }
     String sql = accountId > 0L
         ? "SELECT COALESCE(MAX(cooldown_until), 0) FROM l007_pmg_escape_ledger "
             + "WHERE account_id=? OR character_id=?"
@@ -145,6 +158,69 @@ final class L007EscapeLedgerStore {
     }
   }
 
+  static long queryLastRewardedMatchEndedAt(
+      Connection conn, int characterId, long accountId, long excludeMatchId) throws SQLException {
+    if (!hasTable(conn, "minigame_match") || !hasTable(conn, "minigame_player")) {
+      return 0L;
+    }
+    boolean byAccount = accountId > 0L && hasColumn(conn, "game_character", "account_id");
+    String rewardCond = hasColumn(conn, "minigame_player", "granted_tile_stones")
+        ? "(p.reward_gold>0 OR p.granted_tile_stones>0)"
+        : "p.reward_gold>0";
+    String sql = byAccount
+        ? "SELECT COALESCE(MAX(m.ended_at), 0) FROM minigame_player p "
+            + "JOIN minigame_match m ON m.match_id=p.match_id "
+            + "JOIN game_character gc ON gc.id=p.character_id "
+            + "WHERE m.state='ENDED' AND " + rewardCond + " AND m.match_id<>? AND gc.account_id=?"
+        : "SELECT COALESCE(MAX(m.ended_at), 0) FROM minigame_player p "
+            + "JOIN minigame_match m ON m.match_id=p.match_id "
+            + "WHERE m.state='ENDED' AND " + rewardCond + " AND m.match_id<>? AND p.character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, excludeMatchId);
+      if (byAccount) {
+        ps.setLong(2, accountId);
+      } else {
+        ps.setInt(2, characterId);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static boolean hasSameAccountPlayersInMatch(Connection conn, long matchId) throws SQLException {
+    if (matchId <= 0L
+        || !hasTable(conn, "minigame_player")
+        || !hasColumn(conn, "game_character", "account_id")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM minigame_player p "
+        + "JOIN game_character gc ON gc.id=p.character_id "
+        + "WHERE p.match_id=? AND gc.account_id>0 "
+        + "GROUP BY gc.account_id HAVING COUNT(DISTINCT p.character_id)>1 LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, matchId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static boolean hasSameAccountCharacters(
+      Connection conn, List<MatchPlayerSnapshot> players) throws SQLException {
+    if (players == null || players.size() < 2 || !hasColumn(conn, "game_character", "account_id")) {
+      return false;
+    }
+    Set<Long> seenAccounts = new HashSet<>();
+    for (MatchPlayerSnapshot player : players) {
+      long accountId = resolveAccountIdSafe(conn, player.characterId());
+      if (accountId > 0L && !seenAccounts.add(accountId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   static PlayingMatchSnapshot loadActiveMatchSnapshot(
       P12WaveStateDao dao, long matchIdHint, int characterId) {
     return dao.runAtomic(false, conn -> {
@@ -157,27 +233,62 @@ final class L007EscapeLedgerStore {
       }
       String state = queryMatchState(conn, matchMeta[0]);
       List<MatchPlayerSnapshot> players = loadMatchPlayers(conn, matchMeta[0]);
-      return new PlayingMatchSnapshot(matchMeta[0], state, matchMeta[1], players);
+      boolean sameAccount = hasSameAccountPlayersInMatch(conn, matchMeta[0]);
+      return new PlayingMatchSnapshot(matchMeta[0], state, matchMeta[1], players, sameAccount);
     });
   }
 
   static boolean creditSurvivorFloorAtomic(
       P12WaveStateDao dao, long matchId, int survivorCharId, long floorGold, long nowMillis) {
-    return dao.runAtomic(true, conn -> {
-      try (PreparedStatement up = conn.prepareStatement(
-          "UPDATE minigame_player SET rank_order=1, reward_gold=?, reward_claimed=1, updated_at=? "
-              + "WHERE match_id=? AND character_id=? AND reward_claimed=0")) {
-        up.setLong(1, floorGold);
-        up.setLong(2, nowMillis);
-        up.setLong(3, matchId);
-        up.setInt(4, survivorCharId);
-        if (up.executeUpdate() != 1) {
-          return false;
-        }
+    return dao.runAtomic(
+        true, conn -> creditSurvivorFloorInConn(conn, matchId, survivorCharId, floorGold, nowMillis));
+  }
+
+  static boolean creditSurvivorFloorInConn(
+      Connection conn, long matchId, int survivorCharId, long floorGold, long nowMillis)
+      throws SQLException {
+    try (PreparedStatement up = conn.prepareStatement(
+        "UPDATE minigame_player SET rank_order=1, reward_gold=?, reward_claimed=1, updated_at=? "
+            + "WHERE match_id=? AND character_id=? AND reward_claimed=0")) {
+      up.setLong(1, floorGold);
+      up.setLong(2, nowMillis);
+      up.setLong(3, matchId);
+      up.setInt(4, survivorCharId);
+      if (up.executeUpdate() != 1) {
+        return false;
       }
-      creditCharacterGoldIfPresent(conn, survivorCharId, floorGold);
-      return true;
-    });
+    }
+    if (!creditCharacterGoldIfPresent(conn, survivorCharId, floorGold, nowMillis)) {
+      revertSurvivorFloorClaim(conn, matchId, survivorCharId, nowMillis);
+      return false;
+    }
+    updateEndedAtIfClosed(conn, matchId, nowMillis);
+    return true;
+  }
+
+  private static void revertSurvivorFloorClaim(
+      Connection conn, long matchId, int survivorCharId, long nowMillis) throws SQLException {
+    try (PreparedStatement revert = conn.prepareStatement(
+        "UPDATE minigame_player SET rank_order=0, reward_gold=0, reward_claimed=0, updated_at=? "
+            + "WHERE match_id=? AND character_id=?")) {
+      revert.setLong(1, nowMillis);
+      revert.setLong(2, matchId);
+      revert.setInt(3, survivorCharId);
+      revert.executeUpdate();
+    }
+  }
+
+  private static void updateEndedAtIfClosed(
+      Connection conn, long matchId, long nowMillis) throws SQLException {
+    if (!hasTable(conn, "minigame_match")) {
+      return;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE minigame_match SET ended_at=? WHERE match_id=? AND state='ENDED'")) {
+      ps.setLong(1, nowMillis);
+      ps.setLong(2, matchId);
+      ps.executeUpdate();
+    }
   }
 
   static long resolveAccountIdSafe(Connection conn, int characterId) throws SQLException {
@@ -248,16 +359,35 @@ final class L007EscapeLedgerStore {
     return out;
   }
 
-  private static void creditCharacterGoldIfPresent(
-      Connection conn, int characterId, long rewardGold) throws SQLException {
-    if (rewardGold <= 0L || !hasColumn(conn, "game_character", "gold")) {
-      return;
+  static boolean creditCharacterGoldIfPresent(
+      Connection conn, int characterId, long rewardGold, long nowMillis) throws SQLException {
+    if (rewardGold <= 0L || rewardGold > Integer.MAX_VALUE) {
+      return false;
     }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE game_character SET gold = gold + ? WHERE id=?")) {
+    if (!hasColumn(conn, "game_character", "gold")) {
+      return true;
+    }
+    boolean hasAuditCols = hasColumn(conn, "game_character", "updated_at")
+        && hasColumn(conn, "game_character", "delete_at");
+    if (hasAuditCols) {
+      String sql = "UPDATE game_character SET gold = gold + ?, updated_at = ? "
+          + "WHERE id = ? AND delete_at IS NULL AND typeof(gold) = 'integer' "
+          + "AND gold + ? <= 2147483647";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, rewardGold);
+        ps.setString(2, Instant.ofEpochMilli(nowMillis).toString());
+        ps.setInt(3, characterId);
+        ps.setLong(4, rewardGold);
+        return ps.executeUpdate() == 1;
+      }
+    }
+    String fallbackSql = "UPDATE game_character SET gold = gold + ? "
+        + "WHERE id = ? AND typeof(gold) = 'integer' AND gold + ? <= 2147483647";
+    try (PreparedStatement ps = conn.prepareStatement(fallbackSql)) {
       ps.setLong(1, rewardGold);
       ps.setInt(2, characterId);
-      ps.executeUpdate();
+      ps.setLong(3, rewardGold);
+      return ps.executeUpdate() == 1;
     }
   }
 
