@@ -202,25 +202,23 @@ final class ChatAudience {
     return out;
   }
 
-  private static Status collectWhisper(
+  static Status collectWhisper(
       Database db,
       SessionManager sessions,
       Session sender,
       int owner,
       String targetName,
       List<Session> out) {
-    if (targetName == null || targetName.isBlank()) {
+    if (db == null || targetName == null || targetName.isBlank()) {
       return Status.TARGET_OFFLINE;
     }
-    String wanted = targetName.strip();
-    CharacterDao dao = db == null ? null : new CharacterDao(db);
+    int targetCharId = findActiveCharacterIdByName(db, targetName.strip());
+    if (targetCharId <= 0) {
+      return Status.TARGET_OFFLINE;
+    }
     Session match = null;
     for (Session peer : sessions.byStage(Stage.GAME)) {
-      if (scope(peer) == null || dao == null) {
-        continue;
-      }
-      var ch = dao.findById(peer.characterId());
-      if (ch != null && wanted.equals(ch.name())) {
+      if (scope(peer) != null && peer.characterId() == targetCharId) {
         match = peer;
         break;
       }
@@ -236,6 +234,20 @@ final class ChatAudience {
       out.add(sender);
     }
     return Status.OK;
+  }
+
+  private static int findActiveCharacterIdByName(Database db, String name) {
+    String sql = "SELECT id FROM game_character WHERE name = ? AND delete_at IS NULL LIMIT 1";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, name);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    } catch (SQLException ex) {
+      log.warn("[Chat] Whisper target lookup failed for name={}: {}", name, ex.getMessage());
+      return 0;
+    }
   }
 
   private record BlockedTargets(Set<Integer> charIds, Set<Long> accountIds) {
