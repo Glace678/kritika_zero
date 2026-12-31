@@ -54,6 +54,7 @@ public final class ServerLifecycleConfigAndConsoleHardeningRegression {
       verifyShutdownOrderClosesNetworkBeforeSchedulers(workDir);
       verifyConcurrentCloseDoesNotLeakControlOrConsole(workDir);
       verifyAdminDbConsoleAncestorSymlinkAndAuditLogs(workDir);
+      verifyServerConfigPathTextAndSoloBalanceHardening(workDir);
       verifyServerConfigHardening(workDir);
       verifyBootstrapStrictPropertyParsing();
       verifyServerEntryImportFreshHardening(workDir);
@@ -356,6 +357,158 @@ public final class ServerLifecycleConfigAndConsoleHardeningRegression {
     withProperties(
         Map.of("jfzr.config", hugeCfg.toString()),
         () -> expectIllegalState(ServerConfig::load, "oversized -Djfzr.config must be rejected"));
+  }
+
+  private static void verifyServerConfigPathTextAndSoloBalanceHardening(Path workDir)
+      throws Exception {
+    Path validDb = workDir.resolve("path-text-valid.db");
+    Path validRes = workDir.resolve("path-text-res");
+    SoloBalance balance = SoloBalance.from(new Properties());
+    String secretSegment = "/secret/internal/path";
+
+    // 1. databasePath / resourceRoot with NUL, control characters, null, or blank must fail closed
+    //    and never leak raw path fragments.
+    for (String badPath :
+        List.of(
+            secretSegment + "\0bad",
+            secretSegment + "\rbad",
+            secretSegment + "\nbad",
+            secretSegment + "\u001bbad",
+            "",
+            "   ")) {
+      IllegalArgumentException dbEx =
+          expectIllegalArgument(
+              () ->
+                  customConfig(
+                      badPath, validRes.toString(), "一区", "COMFORTABLE", balance),
+              "invalid databasePath");
+      check(
+          !dbEx.getMessage().contains(secretSegment),
+          "databasePath error must not leak raw path: " + dbEx.getMessage());
+
+      IllegalArgumentException resEx =
+          expectIllegalArgument(
+              () ->
+                  customConfig(
+                      validDb.toString(), badPath, "一区", "COMFORTABLE", balance),
+              "invalid resourceRoot");
+      check(
+          !resEx.getMessage().contains(secretSegment),
+          "resourceRoot error must not leak raw path: " + resEx.getMessage());
+    }
+
+    expectIllegalArgument(
+        () -> customConfig(null, validRes.toString(), "一区", "COMFORTABLE", balance),
+        "null databasePath");
+    expectIllegalArgument(
+        () -> customConfig(validDb.toString(), null, "一区", "COMFORTABLE", balance),
+        "null resourceRoot");
+
+    // 2. jfzr.resourceRoot runtime override with NUL/control characters must be rejected cleanly
+    //    by resourceRoot() and checkLocalEnvironment() without leaking raw paths.
+    ServerConfig validCfg =
+        customConfig(validDb.toString(), validRes.toString(), "一区", "COMFORTABLE", balance);
+    for (String badOverride :
+        List.of(secretSegment + "\0override", secretSegment + "\noverride", secretSegment + "\u001b")) {
+      withProperties(
+          Map.of("jfzr.resourceRoot", badOverride),
+          () -> {
+            IllegalArgumentException propEx =
+                expectIllegalArgument(validCfg::resourceRoot, "invalid jfzr.resourceRoot override");
+            check(
+                !propEx.getMessage().contains(secretSegment)
+                    && propEx.getMessage().contains("<redacted>"),
+                "jfzr.resourceRoot error must be redacted: " + propEx.getMessage());
+
+            IllegalArgumentException envEx =
+                expectIllegalArgument(
+                    validCfg::checkLocalEnvironment,
+                    "checkLocalEnvironment with invalid jfzr.resourceRoot");
+            check(
+                !envEx.getMessage().contains(secretSegment)
+                    && envEx.getMessage().contains("<redacted>"),
+                "checkLocalEnvironment error must not leak raw path: " + envEx.getMessage());
+          });
+    }
+
+    // Blank jfzr.resourceRoot falls back to configured resourceRoot.
+    withProperties(
+        Map.of("jfzr.resourceRoot", "   "),
+        () ->
+            check(
+                validRes.toString().equals(validCfg.resourceRoot()),
+                "blank jfzr.resourceRoot must fall back to configured resourceRoot"));
+
+    // 3. worldName / worldStatusText with control characters, blank, null, or >64 chars must fail.
+    String overMax = "A".repeat(65);
+    for (String badText : List.of("一区\r", "一区\nINJECT", "一区\u001b[31m", "", "   ", overMax)) {
+      expectIllegalArgument(
+          () -> customConfig(validDb.toString(), validRes.toString(), badText, "COMFORTABLE", balance),
+          "invalid worldName");
+      expectIllegalArgument(
+          () -> customConfig(validDb.toString(), validRes.toString(), "一区", badText, balance),
+          "invalid worldStatusText");
+    }
+    expectIllegalArgument(
+        () -> customConfig(validDb.toString(), validRes.toString(), null, "COMFORTABLE", balance),
+        "null worldName");
+    expectIllegalArgument(
+        () -> customConfig(validDb.toString(), validRes.toString(), "一区", null, balance),
+        "null worldStatusText");
+
+    // 4. soloBalance == null must be rejected.
+    expectIllegalArgument(
+        () -> customConfig(validDb.toString(), validRes.toString(), "一区", "COMFORTABLE", null),
+        "null soloBalance");
+
+    // 5. Valid Chinese worldName, normal relative paths, and paths with spaces remain allowed.
+    ServerConfig chineseAndRelative =
+        customConfig("data/jfzr.db", "../Resource", "一区", "COMFORTABLE", balance);
+    check("一区".equals(chineseAndRelative.worldName()), "Chinese worldName must be allowed");
+    check("../Resource".equals(chineseAndRelative.resourceRoot()), "relative resourceRoot allowed");
+
+    ServerConfig spacedPaths =
+        customConfig(
+            workDir.resolve("dir with spaces/jfzr.db").toString(),
+            workDir.resolve("res with spaces").toString(),
+            "一区 电信",
+            "GOOD 1",
+            balance);
+    check("一区 电信".equals(spacedPaths.worldName()), "display text with spaces must be allowed");
+  }
+
+  private static ServerConfig customConfig(
+      String dbPath,
+      String resourceRoot,
+      String worldName,
+      String worldStatusText,
+      SoloBalance soloBalance) {
+    return new ServerConfig(
+        "127.0.0.1",
+        39038,
+        39036,
+        39035,
+        dbPath,
+        resourceRoot,
+        ServerConfig.FrameMode.FRAMED,
+        4096,
+        worldName,
+        worldStatusText,
+        "127.0.0.1",
+        "INFO",
+        false,
+        65389,
+        false,
+        false,
+        "13",
+        false,
+        6,
+        8,
+        30,
+        15,
+        false,
+        "",
+        soloBalance);
   }
 
   private static void verifyBootstrapStrictPropertyParsing() throws Exception {
