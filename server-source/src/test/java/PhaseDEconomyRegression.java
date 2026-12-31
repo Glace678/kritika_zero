@@ -3923,6 +3923,44 @@ public final class PhaseDEconomyRegression {
           "Scenario A: markDeleted blocks LOCKED p12_trade_escrow");
       exec(db, "UPDATE p12_trade_escrow SET state='ROLLED_BACK' WHERE trade_id='p12-del-guard'");
 
+      exec(db, "CREATE TABLE IF NOT EXISTS character_cash_storage("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+          + "item_row_id INTEGER NOT NULL, item_id TEXT, product_id TEXT, "
+          + "status TEXT NOT NULL DEFAULT 'STORED')");
+      exec(db, "CREATE TABLE IF NOT EXISTS l008_raid_pending_loot("
+          + "pending_id INTEGER PRIMARY KEY AUTOINCREMENT, raid_serial INTEGER NOT NULL, "
+          + "region_id TEXT NOT NULL, week_key TEXT NOT NULL, character_id INTEGER NOT NULL, "
+          + "gold_reward INTEGER NOT NULL, dia_reward INTEGER NOT NULL, item_id TEXT NOT NULL, "
+          + "item_qty INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', "
+          + "created_at INTEGER NOT NULL, claimed_at INTEGER NOT NULL DEFAULT 0, "
+          + "expires_at INTEGER NOT NULL, UNIQUE(raid_serial, character_id))");
+      exec(db, "CREATE TABLE IF NOT EXISTS l007_minigame_tile_escrow("
+          + "escrow_id INTEGER PRIMARY KEY AUTOINCREMENT, match_id INTEGER NOT NULL, "
+          + "character_id INTEGER NOT NULL, tile_pos INTEGER NOT NULL, item_id TEXT NOT NULL, "
+          + "count INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'PENDING', "
+          + "created_at INTEGER NOT NULL, resolved_at INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at) "
+          + "VALUES(207,1,1,200,'PLACED',1000)");
+      check(!charDao.markDeleted("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted blocks PLACED p12_betting_ticket");
+      exec(db, "UPDATE p12_betting_ticket SET status='SETTLED' WHERE character_id=207");
+      exec(db, "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,status) "
+          + "VALUES(207,10,'Equip_Blade_01','CASH_1','STORED')");
+      check(!charDao.markDeleted("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted blocks STORED character_cash_storage");
+      exec(db, "UPDATE character_cash_storage SET status='CLAIMED' WHERE character_id=207");
+      exec(db, "INSERT INTO l008_raid_pending_loot(raid_serial,region_id,week_key,character_id,"
+          + "gold_reward,dia_reward,item_id,item_qty,status,created_at,expires_at) "
+          + "VALUES(1,'R1','2026-W52',207,100,0,'Equip_Blade_01',1,'PENDING',1000,999999)");
+      check(!charDao.markDeleted("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted blocks PENDING l008_raid_pending_loot");
+      exec(db, "UPDATE l008_raid_pending_loot SET status='EXPIRED' WHERE character_id=207");
+      exec(db, "INSERT INTO l007_minigame_tile_escrow(match_id,character_id,tile_pos,item_id,count,status,created_at) "
+          + "VALUES(1,207,6,'Material_Ore_01',1,'PENDING',1000)");
+      check(!charDao.markDeleted("acc_guard", "DelGuard"),
+          "Scenario A: markDeleted blocks PENDING l007_minigame_tile_escrow");
+      exec(db, "UPDATE l007_minigame_tile_escrow SET status='CLAIMED' WHERE character_id=207");
+
       mailSvc.sendMail(206L, "DelGuard", "BlockMail", "1g", 1L, 0L, 0L, List.of());
       check(!charDao.markDeleted("acc_guard", "DelGuard"),
           "Scenario A: markDeleted blocks unclaimed track2_mail");
