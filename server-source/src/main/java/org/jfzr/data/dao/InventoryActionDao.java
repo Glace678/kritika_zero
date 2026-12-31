@@ -456,9 +456,12 @@ public final class InventoryActionDao {
         || !TradeModels.tableExists(connection, "character_inventory")) {
       throw new BusinessRejectionException("Invalid inventory consumption state");
     }
+    String expireFilter = notExpiredInventoryFilter(connection);
     String sql =
         "SELECT id, item_id, stack_count FROM character_inventory "
-            + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
+            + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0"
+            + expireFilter
+            + " LIMIT 2";
     long rowId;
     String itemId;
     int currentCount;
@@ -483,16 +486,19 @@ public final class InventoryActionDao {
       execSingleUpdate(
           connection,
           "UPDATE character_inventory SET stack_count = stack_count - ? "
-              + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?",
+              + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?"
+              + expireFilter,
           "Concurrent stack mutation on row " + rowId,
           quantity, rowId, characterId, quantity);
     } else {
       cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
       execSingleUpdate(
           connection,
-          "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0",
+          "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0"
+              + " AND stack_count = ?"
+              + expireFilter,
           "Depleted inventory row changed concurrently",
-          rowId, characterId);
+          rowId, characterId, currentCount);
     }
     return new ConsumedItem(rowId, itemId, tab, slot, remaining);
   }
@@ -550,10 +556,13 @@ public final class InventoryActionDao {
         || !TradeModels.tableExists(connection, "equipment_instance_status")) {
       throw new BusinessRejectionException("Invalid cash option persistence state");
     }
-    CashOptionTarget target = loadOwnedInventoryTarget(connection, characterId, targetInstanceId);
+    String expireFilter = notExpiredInventoryFilter(connection);
+    CashOptionTarget target =
+        loadOwnedInventoryTarget(connection, characterId, targetInstanceId, expireFilter);
     execSingleUpdate(
         connection,
-        "UPDATE character_inventory SET option_choice = ? WHERE id = ? AND character_id = ?",
+        "UPDATE character_inventory SET option_choice = ? WHERE id = ? AND character_id = ?"
+            + expireFilter,
         "Cash option target changed concurrently",
         cashOptionId, targetInstanceId, characterId);
     execUpdate(
@@ -587,17 +596,26 @@ public final class InventoryActionDao {
     }
   }
 
+  private static String notExpiredInventoryFilter(Connection connection) throws SQLException {
+    return TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))"
+        : "";
+  }
+
   private static CashOptionTarget loadOwnedInventoryTarget(
-      Connection connection, int characterId, long instanceId) throws SQLException {
+      Connection connection, int characterId, long instanceId, String expireFilter)
+      throws SQLException {
     String sql =
         "SELECT id, item_id, tab, slot_index, equipped FROM character_inventory "
-            + "WHERE id = ? AND character_id = ? LIMIT 1";
+            + "WHERE id = ? AND character_id = ?"
+            + expireFilter
+            + " LIMIT 1";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, instanceId);
       query.setInt(2, characterId);
       try (ResultSet rows = query.executeQuery()) {
         if (!rows.next()) {
-          throw new BusinessRejectionException("Target equipment not owned by character");
+          throw new BusinessRejectionException("Target equipment not owned by character or expired");
         }
         return new CashOptionTarget(
             rows.getLong(1), rows.getString(2), rows.getInt(3), rows.getInt(4), rows.getInt(5) != 0);
