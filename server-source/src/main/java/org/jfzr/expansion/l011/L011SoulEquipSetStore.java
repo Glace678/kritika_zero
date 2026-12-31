@@ -56,16 +56,18 @@ public final class L011SoulEquipSetStore {
           "CREATE TABLE IF NOT EXISTS l011_soul_active_page("
               + "owner INTEGER PRIMARY KEY,"
               + "active_page INTEGER NOT NULL DEFAULT 0 CHECK(active_page>=0))");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS l011_soul_options("
-              + "owner INTEGER NOT NULL,"
-              + "oid INTEGER NOT NULL,"
-              + "option_index INTEGER NOT NULL CHECK(option_index>=0),"
-              + "stat_key TEXT NOT NULL,"
-              + "stat_value REAL NOT NULL,"
-              + "active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),"
-              + "PRIMARY KEY(owner,oid,option_index))");
+      L011SoulOptionStore.install(connection);
       installRevisionTriggers(connection, st);
+    }
+  }
+
+  static void installOptionRevisionTriggers(Connection connection) throws SQLException {
+    if (!L011SoulBonusCache.tableExists(connection, "p3_status_revision")
+        || !L011SoulBonusCache.tableExists(connection, "game_character")) {
+      return;
+    }
+    try (Statement st = connection.createStatement()) {
+      installOwnerTriggers(st, "l011_soul_options");
     }
   }
 
@@ -190,19 +192,27 @@ public final class L011SoulEquipSetStore {
       Database db, long owner, long oid, int optionIndex,
       String statKey, double statValue, boolean active) throws SQLException {
     require(db != null && owner > 0 && oid > 0, "invalid owner or oid");
-    require(optionIndex >= 0 && optionIndex < 16, "optionIndex out of range");
+    require(
+        optionIndex >= 0 && optionIndex < L011SoulOptionStore.MAX_OPTIONS,
+        "optionIndex out of range");
     require(statKey != null && !statKey.isBlank(), "statKey must not be blank");
     require(Double.isFinite(statValue), "statValue must be finite");
+    String normalizedKey = statKey.trim();
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
       loadIdentifiedSoul(connection, owner, oid);
+      long duplicateKey = count(connection,
+          "SELECT count(*) FROM l011_soul_options"
+              + " WHERE owner=? AND oid=? AND stat_key=? AND option_index<>?",
+          owner, oid, normalizedKey, optionIndex);
+      require(duplicateKey == 0, "duplicate stat_key on same soul rejected: " + normalizedKey);
       exec(connection,
           "INSERT INTO l011_soul_options(owner,oid,option_index,stat_key,stat_value,active)"
               + " VALUES(?,?,?,?,?,?)"
               + " ON CONFLICT(owner,oid,option_index) DO UPDATE SET"
               + " stat_key=excluded.stat_key, stat_value=excluded.stat_value,"
               + " active=excluded.active",
-          owner, oid, optionIndex, statKey, statValue, active ? 1 : 0);
+          owner, oid, optionIndex, normalizedKey, statValue, active ? 1 : 0);
       bumpStatusRevision(connection, owner);
       tx.commit();
     }
