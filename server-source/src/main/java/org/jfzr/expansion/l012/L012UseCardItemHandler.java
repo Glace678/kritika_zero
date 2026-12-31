@@ -16,10 +16,13 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
@@ -91,27 +94,64 @@ public final class L012UseCardItemHandler {
       GameContext ctx,
       Session session)
       throws SQLException {
-    validateInputs(db, accountId, characterId, slotIndex, count);
-    Instant nowUtc = clock.instant();
-    InventorySlotRow chosen;
-    String resolvedCardId;
+    if (db == null) {
+      throw new IllegalArgumentException("Invalid database or owner identifiers for 0x4FBB");
+    }
+    validateOwnerAndSlot(accountId, characterId, slotIndex, count);
+    String resourceRoot = resolveResourceRoot(ctx);
+    UseCardResult inTxn;
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
-      chosen = loadUniqueInventorySlot(connection, characterId, slotIndex, tab, count);
-      validateNotExpired(chosen.expireTime(), nowUtc);
-      resolvedCardId = resolveTargetCardId(connection, chosen.itemId());
-      consumeInventoryStack(connection, chosen.rowId(), characterId, count);
-      mintCard(connection, accountId, resolvedCardId, count);
+      inTxn =
+          useCardItemInTxn(connection, accountId, characterId, slotIndex, tab, count, resourceRoot);
       tx.commit();
     }
     L012CardSyncAndCacheHook.SyncOutcome outcome =
         syncHook.onCardWriteCommitted(accountId, OPCODE_USE_CARD_ITEM, true, ctx, session);
-    return new UseCardResult(chosen.itemId(), resolvedCardId, count, outcome);
+    return new UseCardResult(inTxn.itemId(), inTxn.resolvedCardId(), inTxn.count(), outcome);
   }
 
-  private static void validateInputs(
-      Database db, long accountId, long characterId, int slotIndex, int count) {
-    if (db == null || accountId <= 0 || characterId <= 0) {
+  /**
+   * Executes {@code 0x4FBB} inside an already active outer {@code WriteTxn} without opening a
+   * nested transaction. Callers must invoke {@link L012CardSyncAndCacheHook} after outer commit.
+   */
+  public UseCardResult useCardItemInTxn(
+      Connection connection,
+      long accountId,
+      long characterId,
+      int slotIndex,
+      int tab,
+      int count,
+      String resourceRoot)
+      throws SQLException {
+    if (connection == null) {
+      throw new IllegalArgumentException("Invalid connection or owner identifiers for 0x4FBB");
+    }
+    validateOwnerAndSlot(accountId, characterId, slotIndex, count);
+    Instant nowUtc = clock.instant();
+    InventorySlotRow chosen = loadUniqueInventorySlot(connection, characterId, slotIndex, tab, count);
+    validateNotExpired(chosen.expireTime(), nowUtc);
+    String resolvedCardId = resolveTargetCardId(connection, chosen.itemId());
+    consumeInventoryStack(connection, chosen.rowId(), characterId, count);
+    mintCard(connection, accountId, resolvedCardId, count);
+    refreshDeckSummaryIfPresent(connection, accountId, resourceRoot);
+    return new UseCardResult(
+        chosen.itemId(),
+        resolvedCardId,
+        count,
+        new L012CardSyncAndCacheHook.SyncOutcome(false, false));
+  }
+
+  private static String resolveResourceRoot(GameContext ctx) {
+    if (ctx == null || ctx.config() == null) {
+      return null;
+    }
+    return ctx.config().resourceRoot();
+  }
+
+  private static void validateOwnerAndSlot(
+      long accountId, long characterId, int slotIndex, int count) {
+    if (accountId <= 0 || characterId <= 0) {
       throw new IllegalArgumentException("Invalid database or owner identifiers for 0x4FBB");
     }
     if (slotIndex < 0 || slotIndex >= MAX_SLOT_EXCLUSIVE) {
@@ -274,25 +314,35 @@ public final class L012UseCardItemHandler {
       ps.setString(1, itemId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          out.add(new ItemParamEntry(rs.getString(1).trim(), rs.getString(2).trim()));
+          appendParsedParams(out, rs.getString(1), rs.getString(2));
         }
       }
     }
     return out;
   }
 
-  private static boolean isKnownRandomCard(Connection connection, String cardId)
-      throws SQLException {
-    if (cardId == null || cardId.isBlank()) {
-      return false;
+  private static void appendParsedParams(
+      List<ItemParamEntry> out, String rawKeys, String rawValues) {
+    if (rawKeys == null || rawValues == null) {
+      return;
     }
-    try (PreparedStatement ps =
-        connection.prepareStatement("SELECT 1 FROM RandomCardInfo WHERE Id=? LIMIT 1")) {
-      ps.setString(1, cardId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
+    String[] keys = rawKeys.split("\\|", -1);
+    String[] values = rawValues.split("\\|", -1);
+    int pairCount = Math.min(keys.length, values.length);
+    for (int i = 0; i < pairCount; i++) {
+      String key = keys[i].trim();
+      String value = values[i].trim();
+      if (!key.isEmpty() && !value.isEmpty()) {
+        out.add(new ItemParamEntry(key, value));
       }
     }
+  }
+
+  private static boolean isKnownRandomCard(Connection connection, String cardId)
+      throws SQLException {
+    return cardId != null
+        && !cardId.isBlank()
+        && existsQuery(connection, "SELECT 1 FROM RandomCardInfo WHERE Id=? LIMIT 1", cardId);
   }
 
   private static void consumeInventoryStack(
@@ -330,6 +380,94 @@ public final class L012UseCardItemHandler {
         accountId,
         cardId,
         count);
+  }
+
+  private static void refreshDeckSummaryIfPresent(
+      Connection connection, long accountId, String resourceRoot) throws SQLException {
+    if (resourceRoot == null
+        || resourceRoot.isBlank()
+        || !tableExists(connection, "p9_card_deck_slot")
+        || !tableExists(connection, "p9_card_deck_summary")
+        || !existsQuery(
+            connection, "SELECT 1 FROM p9_card_deck_summary WHERE account_id=? LIMIT 1", accountId)) {
+      return;
+    }
+    Map<String, Map<String, Double>> catalog = CollectionPassiveService.cardCatalog(resourceRoot);
+    Map<String, Double> passiveTotals = new LinkedHashMap<>();
+    int[] totals = new int[5]; // equipped, level, wins, draws, losses
+    String sql =
+        "SELECT c.level, c.win_count, c.draw_count, c.lose_count, s.card_id"
+            + " FROM p9_card_deck_slot s JOIN account_login_card c"
+            + " ON c.account_id=s.account_id AND c.card_id=s.card_id"
+            + " WHERE s.account_id=? ORDER BY s.slot_index";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          totals[0]++;
+          totals[1] = Math.addExact(totals[1], rs.getInt(1));
+          totals[2] = Math.addExact(totals[2], rs.getInt(2));
+          totals[3] = Math.addExact(totals[3], rs.getInt(3));
+          totals[4] = Math.addExact(totals[4], rs.getInt(4));
+          mergeFiniteStats(passiveTotals, catalog.get(rs.getString(5)));
+        }
+      }
+    }
+    writeDeckSummary(connection, accountId, totals, passiveTotals);
+  }
+
+  private static void writeDeckSummary(
+      Connection connection, long accountId, int[] totals, Map<String, Double> passiveTotals)
+      throws SQLException {
+    execUpdate(connection, "DELETE FROM p9_card_deck_summary WHERE account_id=?", accountId);
+    String[] keys = {"equipped_count", "total_star_level", "total_wins", "total_draws", "total_losses"};
+    for (int i = 0; i < keys.length; i++) {
+      writeSummaryMetric(connection, accountId, keys[i], totals[i], 0);
+    }
+    for (var entry : passiveTotals.entrySet()) {
+      writeSummaryMetric(connection, accountId, entry.getKey(), entry.getValue(), 1);
+    }
+  }
+
+  private static void mergeFiniteStats(Map<String, Double> target, Map<String, Double> delta) {
+    if (delta == null) {
+      return;
+    }
+    for (var entry : delta.entrySet()) {
+      double next = target.getOrDefault(entry.getKey(), 0.0) + entry.getValue();
+      if (!Double.isFinite(next)) {
+        throw new IllegalArgumentException("Non-finite passive stat value");
+      }
+      target.put(entry.getKey(), next);
+    }
+  }
+
+  private static void writeSummaryMetric(
+      Connection connection, long accountId, String key, double value, int isStaticStat)
+      throws SQLException {
+    execUpdate(
+        connection,
+        "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
+            + " VALUES(?,?,?,?)",
+        accountId,
+        key,
+        value,
+        isStaticStat);
+  }
+
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    return existsQuery(
+        connection, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1", tableName);
+  }
+
+  private static boolean existsQuery(Connection connection, String sql, Object arg)
+      throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setObject(1, arg);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static int execUpdate(Connection connection, String sql, Object... args)

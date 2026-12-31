@@ -22,6 +22,7 @@ import org.jfzr.expansion.l012.L012UseCardItemHandler;
 import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9WireCardCollection;
+import org.jfzr.feature.WriteTxn;
 
 public final class L012SyncAndUseCardItemTest {
   @FunctionalInterface
@@ -77,6 +78,7 @@ public final class L012SyncAndUseCardItemTest {
         testNullSafeOfflineHookBehavior();
         testPassiveCacheInvalidationAfterStarUpgradeAndDecision(db, resRoot.toString());
         testUseCardItemExpirationGuardAndItemInfoMapping(db, resRoot.toString());
+        testUseCardItemInTxnAndPipeDelimitedParams(db, resRoot.toString());
       }
       System.out.println("PASS L012SyncAndUseCardItemTest assertions=" + assertions);
     } finally {
@@ -313,6 +315,126 @@ public final class L012SyncAndUseCardItemTest {
         () -> handler.useCardItem(db, 1L, 101L, 18, 1, null, null),
         "0x4FBB 非法 expire_time 格式必须按 fail-closed 拒单");
     check(syncCalls.get() == 3, "所有拒单路径均未误触发状态同步");
+  }
+
+  private static void testUseCardItemInTxnAndPipeDelimitedParams(Database db, String root)
+      throws Exception {
+    Instant fixedNow = Instant.parse("2026-06-15T12:00:00Z");
+    Clock fixedClock = Clock.fixed(fixedNow, ZoneOffset.UTC);
+    AtomicInteger syncCalls = new AtomicInteger();
+    L012CardSyncAndCacheHook hook =
+        L012CardSyncAndCacheHook.of(
+            CollectionPassiveService::invalidateAccount,
+            (ctx, session) -> syncCalls.incrementAndGet());
+    L012UseCardItemHandler handler = new L012UseCardItemHandler(hook, fixedClock);
+
+    execSql(db, "INSERT INTO RandomCardInfo VALUES ('Card_Rare_01','RARE')");
+    execSql(
+        db,
+        "INSERT INTO ItemInfo(row_id,Id,Grade,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+            + " (10,'Item_CardPack_Pipe','RARE','Type|CardId|Count','Card|Card_Rare_01|1'),"
+            + " (11,'Item_CardPack_Mismatch','RARE','Type||CardId|Extra','Card||Card_Beta'),"
+            + " (12,'Item_CardPack_PipeBad','RARE','Type|CardId|Count','Card|Card_Unknown|1')");
+    execSql(
+        db,
+        "INSERT INTO character_inventory(id,character_id,item_id,stack_count,slot_index,tab,"
+            + "equipped,expire_time) VALUES"
+            + " (301,101,'Item_CardPack_Pipe',2,30,1,0,NULL),"
+            + " (302,101,'Item_CardPack_Mismatch',1,31,1,0,'2026-06-15 12:00:01'),"
+            + " (303,101,'Item_CardPack_PipeBad',1,32,1,0,NULL),"
+            + " (304,101,'Item_CardPack_Pipe',1,33,1,0,NULL),"
+            + " (305,101,'Item_CardPack_Pipe',1,33,2,0,NULL)");
+
+    // 1. 外层已持有 WriteTxn 时调用 useCardItemInTxn：毫秒级成功无 SQLITE_BUSY，且管道符多参数正确发卡
+    execSql(
+        db,
+        "UPDATE p9_card_deck_summary SET stat_value=-1 WHERE account_id=1 AND stat_key='AttackPower'");
+    long startNanos = System.nanoTime();
+    L012UseCardItemHandler.UseCardResult pipeResult;
+    try (Connection outerConn = db.open();
+        WriteTxn outerTx = new WriteTxn(outerConn)) {
+      pipeResult = handler.useCardItemInTxn(outerConn, 1L, 101L, 30, 1, 1, root);
+      check(
+          syncCalls.get() == 0
+              && !pipeResult.syncOutcome().cacheInvalidated()
+              && !pipeResult.syncOutcome().statusSyncTriggered(),
+          "useCardItemInTxn 事务提交前不得提前触发 syncHook");
+      outerTx.commit();
+    }
+    long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+    check(elapsedMs < 2000L, "外层持锁调用 useCardItemInTxn 必须毫秒级返回无 SQLITE_BUSY, elapsedMs=" + elapsedMs);
+    check(
+        "Item_CardPack_Pipe".equals(pipeResult.itemId())
+            && "Card_Rare_01".equals(pipeResult.resolvedCardId())
+            && pipeResult.count() == 1,
+        "管道符多参数卡包 Type|CardId|Count -> Card|Card_Rare_01|1 必须解析为 Card_Rare_01");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE id=301") == 1,
+        "useCardItemInTxn 正确扣减背包堆叠");
+    check(
+        scalar(
+                db,
+                "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Rare_01'")
+            == 1,
+        "useCardItemInTxn 正确向 account_login_card 发放 Card_Rare_01");
+    check(
+        scalar(
+                db,
+                "SELECT CAST(stat_value AS INTEGER) FROM p9_card_deck_summary"
+                    + " WHERE account_id=1 AND stat_key='AttackPower'")
+            == 12,
+        "mintCard 成功后若账号已存在卡组摘要则同步刷新 p9_card_deck_summary");
+
+    // 2. 外层事务提交后在路由层回调 hook
+    var afterCommitOutcome =
+        hook.onCardWriteCommitted(
+            1L, L012UseCardItemHandler.OPCODE_USE_CARD_ITEM, true, null, null);
+    check(
+        afterCommitOutcome.cacheInvalidated()
+            && afterCommitOutcome.statusSyncTriggered()
+            && syncCalls.get() == 1,
+        "外层提交后回调 syncHook 正常失效缓存并触发状态同步");
+
+    // 3. 管道符拆分数组长度不一致且含空段 -> 取 Math.min 并忽略空值，正确解析 Card_Beta
+    long betaBefore =
+        scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Beta'");
+    try (Connection outerConn = db.open();
+        WriteTxn outerTx = new WriteTxn(outerConn)) {
+      var mismatchRes = handler.useCardItemInTxn(outerConn, 1L, 101L, 31, 1, 1, root);
+      check("Card_Beta".equals(mismatchRes.resolvedCardId()), "管道符长度不一致与空段应正确解析为 Card_Beta");
+      outerTx.commit();
+    }
+    check(
+        scalar(db, "SELECT count(*) FROM character_inventory WHERE id=302") == 0,
+        "耗尽堆叠后删除背包行");
+    check(
+        scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Beta'")
+            == betaBefore + 1,
+        "长度不一致管道符卡包正确发卡");
+
+    // 4. 管道符多参数中 CardId 不在 RandomCardInfo 白名单 -> 原子拒单
+    try (Connection outerConn = db.open();
+        WriteTxn outerTx = new WriteTxn(outerConn)) {
+      rejectsIllegalArgument(
+          () -> handler.useCardItemInTxn(outerConn, 1L, 101L, 32, 1, 1, root),
+          "管道符多参数映射目标不在 RandomCardInfo 白名单时必须拒单");
+      outerTx.commit();
+    }
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE id=303") == 1,
+        "非法管道符映射拒单后背包数量不变");
+
+    // 5. 同一背包格跨页签存在重复 slot_index（tab < 0 未限定页签）-> 歧义拒单
+    try (Connection outerConn = db.open();
+        WriteTxn outerTx = new WriteTxn(outerConn)) {
+      rejectsIllegalArgument(
+          () -> handler.useCardItemInTxn(outerConn, 1L, 101L, 33, -1, 1, root),
+          "同一 slot_index 跨页签存在重复记录时必须歧义拒单");
+      outerTx.commit();
+    }
+    check(
+        scalar(db, "SELECT count(*) FROM character_inventory WHERE id IN (304,305)") == 2,
+        "跨页签歧义拒单后两个槽位均保持原样");
   }
 
   private static Path prepareResources(Path root) throws Exception {

@@ -142,19 +142,33 @@ L012CardSyncAndCacheHook.afterCommit(accountId, opcode, succeeded, ctx, session)
 
 ### 2.3 `0x4FBB (UseCardItem)` 路由挂载
 
-在主路由处理 `0x4FBB` 时，将原 `Phase9WireCardCollection.cards(...)` 中直接 `ctx.take(..., "Card_*") -> mint(...)` 的分支替换为：
+在主路由处理 `0x4FBB` 时，`Phase9Expansion.execute()` 进入 `Phase9WireCardCollection.cards(...)` 前已通过 `game.write(...)` 持有 SQLite `BEGIN IMMEDIATE` 写锁；必须复用当前事务 `connection` 调用 `useCardItemInTxn(...)`（禁止在事务内调用 `useCardItem(db, ...)` 造成嵌套写锁自死锁 `SQLITE_BUSY`），将原 `ctx.take(..., "Card_*") -> mint(...)` 分支替换为：
 
 ```java
 L012UseCardItemHandler.defaultHandler()
-    .useCardItem(db, accountId, characterId, request.i(0), request.i(1), ctx, session);
+    .useCardItemInTxn(
+        connection,
+        acct,
+        ctx.owner,
+        request.i(0),
+        L012UseCardItemHandler.DEFAULT_CARD_ITEM_TAB,
+        request.i(1),
+        ctx.game.root);
+```
+
+并在外层 `game.write(...)` 事务提交（`tx.commit()`）之后，由路由层统一回调 `L012CardSyncAndCacheHook`：
+
+```java
+L012CardSyncAndCacheHook.afterCommit(
+    accountId, L012UseCardItemHandler.OPCODE_USE_CARD_ITEM, true, ctx, session);
 ```
 
 执行顺序不变量：
-1. 开启 `BEGIN IMMEDIATE` 写事务；
+1. 复用外层 `BEGIN IMMEDIATE` 写事务连接（外部非事务调用方仍可调用 `useCardItem(db, ...)` 开启单次写事务）；
 2. 唯一查询 `character_inventory` 目标槽位并校验 `expire_time`（`NULL`/空字符串永久道具放行，`expire_time <= nowUtc` 立即原子拒单，不消耗、不发卡）；
-3. 只读查询 `ItemInfo.UsableInfo_Params_key` 映射至合法 `RandomCardInfo.Id`（无法映射时仅在 `item_id` 显式存在于 `RandomCardInfo` 白名单时回退，否则原子拒单）；
-4. 原子扣减背包堆叠并入库 `account_login_card`，提交事务；
-5. 提交成功后调用 `L012CardSyncAndCacheHook.onCardWriteCommitted(...)` 失效被动缓存并推送状态同步帧。
+3. 只读查询 `ItemInfo.UsableInfo_Params_key` / `UsableInfo_Params_value`（支持单值及 `|` 管道符并行键值拆分）映射至合法 `RandomCardInfo.Id`（无法映射时仅在 `item_id` 显式存在于 `RandomCardInfo` 白名单时回退，否则原子拒单）；
+4. 原子扣减背包堆叠并入库 `account_login_card`，若账号已存在卡组摘要则同步刷新 `p9_card_deck_summary`；
+5. 外层事务提交成功后在路由层调用 `L012CardSyncAndCacheHook.afterCommit(...)` 失效被动缓存并推送状态同步帧。
 
 ## 3. 验证命令
 
