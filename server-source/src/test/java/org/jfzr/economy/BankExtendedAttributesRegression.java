@@ -22,13 +22,17 @@ import org.jfzr.data.Database;
 public final class BankExtendedAttributesRegression {
   private static final long CHAR_A = 101L;
   private static final long CHAR_B = 102L;
+  private static final long SERIAL_A = 9010L;
+  private static final long SERIAL_B = 9011L;
 
   private BankExtendedAttributesRegression() {}
 
   public static void main(String[] args) throws Exception {
     verifyFullRoundTripAndSharedTransfer();
+    verifyGivenNameOnlyGuards();
     verifyUnconditionalPityGuard();
     verifyConcurrencyRollbackAndReplay();
+    verifyLegacySchemaWithoutItemSerial();
     System.out.println("BANK_EXTENDED_ATTRIBUTES_REGRESSION PASS");
   }
 
@@ -56,8 +60,8 @@ public final class BankExtendedAttributesRegression {
       // Personal bank deposit -> in-bank empty-slot move -> cross-bank move to shared bank.
       var depA = bank.putItem(CHAR_A, 0, 10, 1, 0, 0, 0);
       long bankIdA = depA.bankAfter().id();
-      assertZeroExtRowsForInstance(db, 2010L);
-      require(countRows(db, "p8_bank_item_ext_attr") == 11, "expected 11 ext attr rows for A");
+      assertZeroExtRowsForInstance(db, CHAR_A, 2010L, SERIAL_A);
+      require(countRows(db, "p8_bank_item_ext_attr") == 12, "expected 12 ext attr rows for A");
 
       var moveEmpty = bank.moveItem(CHAR_A, 0, 0, 0, 1, 0, 0, 5);
       require(moveEmpty.toAfter().id() == bankIdA, "empty move changed bank_item_id");
@@ -66,14 +70,14 @@ public final class BankExtendedAttributesRegression {
 
       // Deposit B into shared bank slot 1, verify plain item cannot merge onto customized bank slot.
       bank.putItem(CHAR_A, 0, 11, 1, 1, 0, 1);
-      assertZeroExtRowsForInstance(db, 2011L);
+      assertZeroExtRowsForInstance(db, CHAR_A, 2011L, SERIAL_B);
       expectReject(
           () -> bank.putItem(CHAR_A, 0, 12, 1, 1, 0, 0), "plain item merged onto customized");
 
       // Swap shared bank slot 0 (A) and slot 1 (B).
       var swap = bank.moveItem(CHAR_A, 1, 0, 0, 1, 1, 0, 1);
       require(swap.toAfter().id() != bankIdA, "swap expected new bank_item_id");
-      require(countRows(db, "p8_bank_item_ext_attr") == 22, "swap leaked ext attr rows");
+      require(countRows(db, "p8_bank_item_ext_attr") == 24, "swap leaked ext attr rows");
 
       // Withdrawing customized bank item onto occupied plain bag slot 12 must be rejected.
       expectReject(
@@ -82,14 +86,18 @@ public final class BankExtendedAttributesRegression {
       // Withdraw A (at slot 1) to CHAR_B bag slot 20, and B (at slot 0) to CHAR_A bag slot 21.
       var wdA = bank.takeItem(CHAR_B, 1, 0, 1, 1, 0, 20);
       var wdB = bank.takeItem(CHAR_A, 1, 0, 0, 1, 0, 21);
+      long newSerialA = findBagItemSerial(db, CHAR_B, wdA.bagAfter().id());
+      long newSerialB = findBagItemSerial(db, CHAR_A, wdB.bagAfter().id());
+      require(newSerialA > 0L && newSerialA != SERIAL_A, "A expected fresh positive item_serial");
+      require(newSerialB > 0L && newSerialB != SERIAL_B, "B expected fresh positive item_serial");
       require(
           captureAllExtState(db, CHAR_B, wdA.bagAfter().id()).equals(snapA),
           "restored ext attrs mismatch for A on CHAR_B");
       require(
           captureAllExtState(db, CHAR_A, wdB.bagAfter().id()).equals(snapB),
           "restored ext attrs mismatch for B on CHAR_A");
-      assertZeroExtRowsForInstance(db, 2010L);
-      assertZeroExtRowsForInstance(db, 2011L);
+      assertZeroExtRowsForInstance(db, CHAR_A, 2010L, SERIAL_A);
+      assertZeroExtRowsForInstance(db, CHAR_A, 2011L, SERIAL_B);
       require(countRows(db, "p8_bank_item") == 0, "p8_bank_item not empty after full withdraw");
       require(countRows(db, "p8_bank_item_status") == 0, "p8_bank_item_status not empty");
       require(countRows(db, "p8_bank_item_ext_attr") == 0, "p8_bank_item_ext_attr not empty");
@@ -175,14 +183,14 @@ public final class BankExtendedAttributesRegression {
           () -> bank.putItem(CHAR_A, 0, 10, 1, 1, 0, 0),
           "concurrent putItem");
       require(countRows(db, "p8_bank_item") == 1, "concurrent putItem item count drift");
-      require(countRows(db, "p8_bank_item_ext_attr") == 11, "concurrent putItem ext attr drift");
-      assertZeroExtRowsForInstance(db, 2010L);
+      require(countRows(db, "p8_bank_item_ext_attr") == 12, "concurrent putItem ext attr drift");
+      assertZeroExtRowsForInstance(db, CHAR_A, 2010L, SERIAL_A);
       require(readGold(db, CHAR_A) == goldABefore, "concurrent putItem altered gold");
 
       // 2. Duplicate replay putItem on already-emptied slot must fail with zero state change.
       expectReject(() -> bank.putItem(CHAR_A, 0, 10, 1, 1, 0, 0), "duplicate putItem succeeded");
       require(countRows(db, "p8_bank_item") == 1, "replay putItem altered bank");
-      require(countRows(db, "p8_bank_item_ext_attr") == 11, "replay putItem altered ext snapshot");
+      require(countRows(db, "p8_bank_item_ext_attr") == 12, "replay putItem altered ext snapshot");
 
       // 3. Inject SQL failure during withdraw ext-attr restore -> full transaction rollback.
       try (Connection conn = db.open(); var st = conn.createStatement()) {
@@ -198,12 +206,39 @@ public final class BankExtendedAttributesRegression {
       }
       require(failed, "trigger-injected withdraw failure did not throw SQLException");
       require(countRows(db, "p8_bank_item") == 1, "rollback lost p8_bank_item");
-      require(countRows(db, "p8_bank_item_ext_attr") == 11, "rollback lost p8_bank_item_ext_attr");
+      require(countRows(db, "p8_bank_item_ext_attr") == 12, "rollback lost p8_bank_item_ext_attr");
       require(countBagSlot(db, CHAR_B, 0, 25) == 0, "rollback leaked bag item");
       require(countCharExtRows(db, CHAR_B) == 0, "rollback leaked restored ext rows");
       require(readGold(db, CHAR_B) == goldBBefore, "rollback altered gold");
       try (Connection conn = db.open(); var st = conn.createStatement()) {
         st.execute("DROP TRIGGER fail_dice_restore");
+      }
+
+      // 3b. Inject SQL failure during p12_equipment_given_name restore -> rollback including item_serial_seq.
+      long serialSeqBefore = readSerialSeq(db);
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute(
+            "CREATE TRIGGER fail_given_name_restore BEFORE INSERT ON p12_equipment_given_name "
+                + "BEGIN SELECT RAISE(ABORT, 'injected_given_name_failure'); END");
+      }
+      boolean givenNameFailed = false;
+      try {
+        bank.takeItem(CHAR_B, 1, 0, 0, 1, 0, 25);
+      } catch (SQLException expected) {
+        givenNameFailed = true;
+      }
+      require(givenNameFailed, "given_name trigger failure did not throw SQLException");
+      require(countRows(db, "p8_bank_item") == 1, "given_name rollback lost p8_bank_item");
+      require(
+          countRows(db, "p8_bank_item_ext_attr") == 12,
+          "given_name rollback lost p8_bank_item_ext_attr");
+      require(countBagSlot(db, CHAR_B, 0, 25) == 0, "given_name rollback leaked bag item");
+      require(countCharExtRows(db, CHAR_B) == 0, "given_name rollback leaked restored ext rows");
+      require(
+          readSerialSeq(db) == serialSeqBefore,
+          "given_name rollback leaked item_serial_seq");
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("DROP TRIGGER fail_given_name_restore");
       }
 
       // 4. Concurrent dual takeItem on the same bank slot (shared slot 0 -> CHAR_B slot 25).
@@ -400,6 +435,16 @@ public final class BankExtendedAttributesRegression {
               PRIMARY KEY (character_id, instance_id, option_slot)
           )
           """);
+      st.execute(
+          """
+          CREATE TABLE IF NOT EXISTS p12_equipment_given_name (
+              character_id INTEGER NOT NULL,
+              item_serial INTEGER NOT NULL,
+              given_name TEXT NOT NULL,
+              updated_at INTEGER NOT NULL,
+              PRIMARY KEY (character_id, item_serial)
+          )
+          """);
     }
   }
 
@@ -417,14 +462,14 @@ public final class BankExtendedAttributesRegression {
           """);
       st.execute(
           """
-          INSERT INTO character_inventory(id,character_id,item_row_id,item_id,tab,slot_index,
+          INSERT INTO character_inventory(id,character_id,item_serial,item_row_id,item_id,tab,slot_index,
               stack_count,equipped,enhance_level,grade,durability,option_choice,expire_time) VALUES
-            (2010,101,6,'Eq_Boe_Blade',0,10,1,0,0,'EPIC',95.5,'optA',NULL),
-            (2011,101,6,'Eq_Boe_Blade',0,11,1,0,0,'EPIC',88.0,'optB',NULL),
-            (2012,101,6,'Eq_Boe_Blade',0,12,1,0,0,'EPIC',100.0,'',NULL),
-            (2013,101,7,'Mat_Stackable',3,13,5,0,0,'COMMON',0,'',NULL),
-            (2014,101,6,'Eq_Boe_Blade',0,14,1,0,9,'EPIC',70.0,'',NULL),
-            (2015,101,6,'Eq_Boe_Blade',0,15,1,0,11,'EPIC',65.0,'',NULL)
+            (2010,101,9010,6,'Eq_Boe_Blade',0,10,1,0,0,'EPIC',95.5,'optA',NULL),
+            (2011,101,9011,6,'Eq_Boe_Blade',0,11,1,0,0,'EPIC',88.0,'optB',NULL),
+            (2012,101,9012,6,'Eq_Boe_Blade',0,12,1,0,0,'EPIC',100.0,'',NULL),
+            (2013,101,9013,7,'Mat_Stackable',3,13,5,0,0,'COMMON',0,'',NULL),
+            (2014,101,9014,6,'Eq_Boe_Blade',0,14,1,0,9,'EPIC',70.0,'',NULL),
+            (2015,101,9015,6,'Eq_Boe_Blade',0,15,1,0,11,'EPIC',65.0,'',NULL)
           """);
       st.execute(
           "INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(2014,101,4)");
@@ -492,6 +537,13 @@ public final class BankExtendedAttributesRegression {
             (101,2011,0,'Opt_Element_12',2,1700000042),
             (101,2011,1,'Opt_Cooldown_5',9,1700000043)
           """);
+      // 7. p12_equipment_given_name (1 row each, including Chinese and escaped chars)
+      st.execute(
+          """
+          INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) VALUES
+            (101,9010,'苍穹之刃"Alpha"\\01',1700000050),
+            (101,9011,'星辰守护·Beta',1700000051)
+          """);
     }
   }
 
@@ -524,11 +576,15 @@ public final class BankExtendedAttributesRegression {
     parts.add("dice=" + queryJoined(db,
         "SELECT option_slot,event_option_id,reforge_count,updated_at FROM p12_dice_reforge_state "
             + "WHERE character_id=? AND instance_id=? ORDER BY option_slot", charId, instanceId));
+    long itemSerial = findBagItemSerial(db, charId, instanceId);
+    parts.add("given_name=" + queryJoined(db,
+        "SELECT given_name,updated_at FROM p12_equipment_given_name "
+            + "WHERE character_id=? AND item_serial=?", charId, itemSerial));
     return String.join("\n", parts);
   }
 
-  private static void assertZeroExtRowsForInstance(Database db, long instanceId)
-      throws SQLException {
+  private static void assertZeroExtRowsForInstance(
+      Database db, long charId, long instanceId, long oldItemSerial) throws SQLException {
     require(countById(db, "equipment_instance_status", "instance_id", instanceId) == 0, "status orphan");
     require(countById(db, "p3_dye", "instance", instanceId) == 0, "dye orphan");
     require(countById(db, "character_item_enchants", "inventory_id", instanceId) == 0, "enchant orphan");
@@ -537,6 +593,9 @@ public final class BankExtendedAttributesRegression {
     require(countById(db, "p12_item_star_engrave_pieces", "item_row_id", instanceId) == 0, "pieces orphan");
     require(countById(db, "p12_base_status_state", "instance_id", instanceId) == 0, "base orphan");
     require(countById(db, "p12_dice_reforge_state", "instance_id", instanceId) == 0, "dice orphan");
+    if (oldItemSerial > 0L) {
+      require(countGivenName(db, charId, oldItemSerial) == 0, "given_name orphan");
+    }
   }
 
   private static int countCharExtRows(Database db, long charId) throws SQLException {
@@ -545,7 +604,8 @@ public final class BankExtendedAttributesRegression {
         + countById(db, "p12_item_star_engrave", "character_id", charId)
         + countById(db, "p12_item_star_engrave_pieces", "character_id", charId)
         + countById(db, "p12_base_status_state", "character_id", charId)
-        + countById(db, "p12_dice_reforge_state", "character_id", charId);
+        + countById(db, "p12_dice_reforge_state", "character_id", charId)
+        + countById(db, "p12_equipment_given_name", "character_id", charId);
   }
 
   private static List<String> queryJoined(Database db, String sql, long... args)
@@ -626,6 +686,193 @@ public final class BankExtendedAttributesRegression {
         var st = conn.createStatement();
         var rs = st.executeQuery("SELECT COUNT(*) FROM " + table)) {
       return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static long findBagItemSerial(Database db, long charId, long instanceId)
+      throws SQLException {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT COALESCE(item_serial,0) FROM character_inventory WHERE id=? AND character_id=?")) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, charId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static int countGivenName(Database db, long charId, long itemSerial) throws SQLException {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id=? AND item_serial=?")) {
+      ps.setLong(1, charId);
+      ps.setLong(2, itemSerial);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static long readSerialSeq(Database db) throws SQLException {
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "item_serial_seq")) {
+        return -1L;
+      }
+      try (var st = conn.createStatement();
+          var rs = st.executeQuery("SELECT next_serial FROM item_serial_seq WHERE id=1")) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
+  }
+
+  private static void verifyGivenNameOnlyGuards() throws Exception {
+    Path tmpDir = Files.createTempDirectory("bank-given-name-only-");
+    Path dbPath = tmpDir.resolve("bank-given-name-only.db");
+    try (Database db = openDb(dbPath, true)) {
+      setupFullSchema(db);
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login,password_hash) VALUES(10,'given_only','')");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+                + "VALUES(101,10,0,'Alpha',1,70,50000)");
+        st.execute(
+            "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MaxStackCount) "
+                + "VALUES(7,'Mat_Stackable','NONE','MATERIAL_TAB',99)");
+        st.execute(
+            """
+            INSERT INTO character_inventory(id,character_id,item_serial,item_row_id,item_id,tab,slot_index,
+                stack_count,equipped,enhance_level,grade,durability,option_choice,expire_time) VALUES
+              (3001,101,9100,7,'Mat_Stackable',3,1,5,0,0,'COMMON',0,'',NULL),
+              (3002,101,9101,7,'Mat_Stackable',3,2,5,0,0,'COMMON',0,'',NULL)
+            """);
+        st.execute(
+            "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+                + "VALUES(101,9100,'仅冠名材料',1700000099)");
+      }
+      var bank = new BankService(db);
+      String snap = captureAllExtState(db, CHAR_A, 3001L);
+
+      expectReject(
+          () -> bank.putItem(CHAR_A, 3, 1, 2, 0, 0, 0),
+          "partial deposit of given-name-only stack");
+      bank.putItem(CHAR_A, 3, 2, 5, 0, 0, 1);
+      expectReject(
+          () -> bank.putItem(CHAR_A, 3, 1, 5, 0, 0, 1),
+          "given-name-only item merged onto plain bank slot");
+
+      bank.putItem(CHAR_A, 3, 1, 5, 0, 0, 0);
+      require(countRows(db, "p8_bank_item_ext_attr") == 1, "expected 1 given_name ext row");
+      require(countGivenName(db, CHAR_A, 9100L) == 0, "given_name orphan after full deposit");
+
+      bank.takeItem(CHAR_A, 0, 0, 1, 5, 3, 2);
+      expectReject(
+          () -> bank.putItem(CHAR_A, 3, 2, 5, 0, 0, 0),
+          "plain item merged onto given-name-only bank slot");
+      expectReject(
+          () -> bank.moveItem(CHAR_A, 0, 0, 0, 2, 0, 0, 2),
+          "partial move of given-name-only bank item");
+      expectReject(
+          () -> bank.takeItem(CHAR_A, 0, 0, 0, 2, 3, 4),
+          "partial withdraw of given-name-only bank item");
+      expectReject(
+          () -> bank.takeItem(CHAR_A, 0, 0, 0, 5, 3, 2),
+          "withdraw given-name-only onto plain bag slot");
+
+      var wd = bank.takeItem(CHAR_A, 0, 0, 0, 5, 3, 4);
+      long newSerial = findBagItemSerial(db, CHAR_A, wd.bagAfter().id());
+      require(newSerial > 0L && newSerial != 9100L, "given-name-only expected fresh item_serial");
+      require(
+          captureAllExtState(db, CHAR_A, wd.bagAfter().id()).equals(snap),
+          "given-name-only restore mismatch");
+      require(countRows(db, "p8_bank_item_ext_attr") == 0, "ext snapshot not empty after withdraw");
+
+      bank.putItem(CHAR_A, 3, 2, 5, 0, 0, 1);
+      expectReject(
+          () -> bank.takeItem(CHAR_A, 0, 0, 1, 5, 3, 4),
+          "plain withdraw merged onto given-name-only bag slot");
+    } finally {
+      deleteTempDb(tmpDir, dbPath);
+    }
+  }
+
+  private static void verifyLegacySchemaWithoutItemSerial() throws Exception {
+    Path tmpDir = Files.createTempDirectory("bank-legacy-no-serial-");
+    Path dbPath = tmpDir.resolve("bank-legacy.db");
+    try (Database db = openDb(dbPath, true)) {
+      db.applySchema();
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute(
+            """
+            CREATE TABLE IF NOT EXISTS character_inventory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                character_id INTEGER NOT NULL,
+                slot_index INTEGER NOT NULL,
+                item_id TEXT NOT NULL,
+                item_row_id INTEGER NOT NULL,
+                grade TEXT DEFAULT 'LOW',
+                durability REAL DEFAULT 100,
+                stack_count INTEGER NOT NULL DEFAULT 1,
+                equipped INTEGER NOT NULL DEFAULT 0,
+                enhance_level INTEGER NOT NULL DEFAULT 0,
+                option_choice TEXT DEFAULT '',
+                tab INTEGER NOT NULL DEFAULT 0
+            )
+            """);
+        st.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ItemInfo (
+                row_id INTEGER NOT NULL,
+                Id TEXT NOT NULL,
+                BindType TEXT NOT NULL,
+                InventoryTab TEXT NOT NULL,
+                MaxStackCount INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (row_id, Id)
+            )
+            """);
+        st.execute(
+            """
+            CREATE TABLE IF NOT EXISTS p12_equipment_given_name (
+                character_id INTEGER NOT NULL,
+                item_serial INTEGER NOT NULL,
+                given_name TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (character_id, item_serial)
+            )
+            """);
+        st.execute("INSERT INTO account(id,login,password_hash) VALUES(10,'legacy_test','')");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+                + "VALUES(101,10,0,'Alpha',1,70,50000)");
+        st.execute(
+            "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MaxStackCount) "
+                + "VALUES(6,'Eq_Boe_Blade','BIND_ON_EQUIP','EQUIPMENT_TAB',1)");
+        st.execute(
+            """
+            INSERT INTO character_inventory(id,character_id,item_row_id,item_id,tab,slot_index,
+                stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES
+              (4001,101,6,'Eq_Boe_Blade',0,1,1,0,0,'EPIC',100.0,'')
+            """);
+      }
+      var bank = new BankService(db);
+      var dep = bank.putItem(CHAR_A, 0, 1, 1, 0, 0, 0);
+      try (Connection conn = db.open();
+          var ps = conn.prepareStatement(
+              "INSERT INTO p8_bank_item_ext_attr(bank_item_id,attr_table,row_seq,payload_json) "
+                  + "VALUES(?,?,?,?)")) {
+        ps.setLong(1, dep.bankAfter().id());
+        ps.setString(2, "p12_equipment_given_name");
+        ps.setInt(3, 0);
+        ps.setString(4, "[\"旧库冠名\",1700000100]");
+        ps.executeUpdate();
+      }
+      bank.takeItem(CHAR_A, 0, 0, 0, 1, 0, 2);
+      require(countBagSlot(db, CHAR_A, 0, 2) == 1, "legacy schema takeItem did not restore item");
+      require(
+          countRows(db, "p12_equipment_given_name") == 0,
+          "legacy schema wrote dirty item_serial=0 given_name row");
+    } finally {
+      deleteTempDb(tmpDir, dbPath);
     }
   }
 
