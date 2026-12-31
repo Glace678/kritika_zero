@@ -105,6 +105,11 @@ public record NativeShotProfile(
     return Double.isFinite(travel) && travel > 0.0 ? travel : 0.0;
   }
 
+  /**
+   * 计算移动弹体飞行给定非负距离所需的最小物理时间（纳秒），扣除 {@link #MELEE_CONTACT_OFFSET} 与延迟容差。
+   * 调用方须传入非负物理距离（如绝对飞行距离或无符号距离差）；非有限值或小于等于 {@link #MELEE_CONTACT_OFFSET}
+   * 的距离将返回 {@code 0L}。
+   */
   public static long minFlightTimeNanos(double distance, double speed, long latencyToleranceNanos) {
     if (!Double.isFinite(distance)
         || !Double.isFinite(speed)

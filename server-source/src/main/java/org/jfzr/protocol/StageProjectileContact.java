@@ -47,15 +47,23 @@ final class StageProjectileContact {
   private static final class CastRecord {
     final int maxPierce;
     final double speed;
-    final long firstObservedNanos;
+    final boolean anchoredToCastStart;
+    final long anchorNanos;
     final Vec launchOrigin;
     final double firstHitDistance;
     int consumedHits;
 
-    CastRecord(int maxPierce, double speed, long firstObservedNanos, Vec launchOrigin, double firstHitDistance) {
+    CastRecord(
+        int maxPierce,
+        double speed,
+        boolean anchoredToCastStart,
+        long anchorNanos,
+        Vec launchOrigin,
+        double firstHitDistance) {
       this.maxPierce = maxPierce;
       this.speed = speed;
-      this.firstObservedNanos = firstObservedNanos;
+      this.anchoredToCastStart = anchoredToCastStart;
+      this.anchorNanos = anchorNanos;
       this.launchOrigin = launchOrigin;
       this.firstHitDistance = firstHitDistance;
     }
@@ -403,7 +411,10 @@ final class StageProjectileContact {
     if (origin == null) {
       return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
     }
-    Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
+    Vec targetPos = resolveTargetPosition(room, clientSession, npcSerial);
+    if (targetPos == null) {
+      return false;
+    }
     ContactLedger ledger = ledgerFor(room);
     synchronized (ledger) {
       syncLedgerGeneration(room, ledger);
@@ -422,16 +433,17 @@ final class StageProjectileContact {
       Vec targetPos,
       ContactLedger ledger,
       long now) {
-    if (origin != null && targetPos != null) {
-      double dist = distance(origin, targetPos);
-      if (dist > MAX_UNREGISTERED_MELEE_RANGE) {
-        rejectTamper(
-            room,
-            clientSession,
-            targetSerial,
-            new Signal(Signal.Kind.RANGE, 60, dist, MAX_UNREGISTERED_MELEE_RANGE, false));
-        return false;
-      }
+    if (origin == null || targetPos == null) {
+      return rejectGeometry(room, clientSession, targetSerial, 40, 0.0, 1.0);
+    }
+    double dist = distance(origin, targetPos);
+    if (dist > MAX_UNREGISTERED_MELEE_RANGE) {
+      rejectTamper(
+          room,
+          clientSession,
+          targetSerial,
+          new Signal(Signal.Kind.RANGE, 60, dist, MAX_UNREGISTERED_MELEE_RANGE, false));
+      return false;
     }
     int playerSerial = clientSession.playerSerial();
     if (ledger.meleePlayerSerial != playerSerial
@@ -469,8 +481,14 @@ final class StageProjectileContact {
     if (record == null) {
       RegisteredProjectileCatalog.ProjectileSpec spec =
           RegisteredProjectileCatalog.spec(room.combatResources, skill.skillId());
-      double firstDist = (origin != null && targetPos != null) ? distance(origin, targetPos) : 0.0;
-      record = new CastRecord(spec.maxPierce(), spec.speed(), now, origin, firstDist);
+      boolean anchored = skill.castStartNanos() > 0L;
+      long anchorNanos = anchored ? skill.castStartNanos() : now;
+      Vec launchOrigin = anchored && skill.castOrigin() != null ? skill.castOrigin() : origin;
+      double firstDist =
+          launchOrigin != null && targetPos != null ? distance(launchOrigin, targetPos) : 0.0;
+      record =
+          new CastRecord(
+              spec.maxPierce(), spec.speed(), anchored, anchorNanos, launchOrigin, firstDist);
       ledger.casts.put(key, record);
     }
     if (record.consumedHits >= record.maxPierce) {
@@ -495,40 +513,48 @@ final class StageProjectileContact {
       CastRecord record,
       Vec targetPos,
       long now) {
-    if (record.consumedHits <= 0 || record.speed <= 0.0 || record.launchOrigin == null || targetPos == null) {
+    if (record.speed <= 0.0) {
       return true;
     }
-    double deltaDistance = distance(record.launchOrigin, targetPos) - record.firstHitDistance;
-    long minDeltaFlightNanos =
-        NativeShotProfile.minFlightTimeNanos(deltaDistance, record.speed, FLIGHT_LATENCY_TOLERANCE_NANOS);
-    long elapsedNanos = Math.max(0L, now - record.firstObservedNanos);
-    if (elapsedNanos < minDeltaFlightNanos) {
+    if (record.launchOrigin == null || targetPos == null) {
+      return rejectGeometry(room, clientSession, targetSerial, 40, 0.0, 1.0);
+    }
+    if (!record.anchoredToCastStart && record.consumedHits <= 0) {
+      return true;
+    }
+    double targetDistance = distance(record.launchOrigin, targetPos);
+    double requiredDistance =
+        record.anchoredToCastStart
+            ? targetDistance
+            : Math.abs(targetDistance - record.firstHitDistance);
+    long minFlightNanos =
+        NativeShotProfile.minFlightTimeNanos(
+            requiredDistance, record.speed, FLIGHT_LATENCY_TOLERANCE_NANOS);
+    long elapsedNanos = Math.max(0L, now - record.anchorNanos);
+    if (elapsedNanos < minFlightNanos) {
       rejectTamper(
           room,
           clientSession,
           targetSerial,
-          new Signal(Signal.Kind.FLIGHT, 60, elapsedNanos / 1_000_000.0, minDeltaFlightNanos / 1_000_000.0, false));
+          new Signal(
+              Signal.Kind.FLIGHT,
+              60,
+              elapsedNanos / 1_000_000.0,
+              minFlightNanos / 1_000_000.0,
+              false));
       return false;
     }
     return true;
   }
 
   private static void evictExpiredCasts(ContactLedger ledger, long now) {
-    ledger.casts.entrySet().removeIf(entry -> now - entry.getValue().firstObservedNanos > CAST_LEDGER_TTL_NANOS);
+    ledger.casts.entrySet().removeIf(entry -> now - entry.getValue().anchorNanos > CAST_LEDGER_TTL_NANOS);
   }
 
   private static void rejectTamper(
       StageCombatState room, Session clientSession, int targetSerial, Signal signal) {
     room.rejectedTamperCount.merge(targetSerial, 1L, Long::sum);
     recordIntegrityViolation(room, clientSession, signal);
-  }
-
-  private static Vec rawPosition(float[] pos) {
-    if (pos == null || pos.length < 3
-        || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
-      return null;
-    }
-    return new Vec(pos[0], pos[1], pos[2]);
   }
 
   private static double distance(Vec a, Vec b) {

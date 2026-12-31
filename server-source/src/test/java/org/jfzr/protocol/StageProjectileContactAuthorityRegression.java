@@ -5,6 +5,7 @@
 package org.jfzr.protocol;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
@@ -19,7 +20,11 @@ import org.jfzr.combat.NativeShotProfile;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.RegisteredProjectileCatalog;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.data.Database;
+import org.jfzr.fairplay.SessionObservations;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.P12CombatReports;
+import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
 
 public final class StageProjectileContactAuthorityRegression {
@@ -40,6 +45,10 @@ public final class StageProjectileContactAuthorityRegression {
       testProbe03UnregisteredMultiHit(resourceRoot, engine);
       testPierceBudgetEnforcement(resourceRoot, engine);
       testMovingProjectileMinFlightTime(resourceRoot, engine);
+      testCastAnchoredFirstHitFlightTime(resourceRoot, engine, scratch);
+      testReverseOrderMultiTargetFlightTime(resourceRoot, engine);
+      testNullLootPositionUsesRosterSnapshotForMeleeAndFlight(resourceRoot, engine, scratch);
+      testNullLootPositionWithoutSnapshotFailsClosed(resourceRoot, engine, scratch);
       testLegitimateMeleeAndMonsterCounterAttack(resourceRoot, engine);
       testLegacy22bProjectileHitGateDefaultOffAndOptIn(resourceRoot, engine);
 
@@ -125,6 +134,188 @@ public final class StageProjectileContactAuthorityRegression {
         invokeValidatedHit(room, session, 4002, true, t0 + minFlight + 50_000_000L, opcodes);
     require(arrivedHit && room.monsterHp(4002) < 1000.0, "remote hit after minFlightTimeNanos allowed");
     passed++;
+  }
+
+  private static void testCastAnchoredFirstHitFlightTime(
+      Path root, DamageFormulaEngine engine, Path scratch) throws Exception {
+    try (Database db = new Database(scratch.resolve("cast-anchored-flight.sqlite").toString())) {
+      StageCombatState room = createRoom(root, engine);
+      room.combatDb = db;
+      long t0 = System.nanoTime();
+      float[] playerPos = new float[] {100.0f, 0.0f, 0.0f};
+      Session session = createSession(room, playerPos, t0, 1101, "flight_anchor_tester");
+      registerMonster(room, session, 4101, new float[] {3100.0f, 0.0f, 0.0f});
+      installAnchoredCastWindow(
+          room.casts, "MOVING_SHOT_LONG", 210L, 4, t0, new Vec(100.0, 0.0, 0.0));
+
+      long minFlight3000 =
+          NativeShotProfile.minFlightTimeNanos(
+              3000.0, 1000.0, StageProjectileContact.FLIGHT_LATENCY_TOLERANCE_NANOS);
+      require(minFlight3000 == 2_750_000_000L, "3000u @ 1000u/s - 150ms = 2750ms, got " + minFlight3000);
+
+      List<Integer> opcodes = new ArrayList<>();
+      boolean hit0ms = invokeValidatedHit(room, session, 4101, true, t0, opcodes);
+      require(!hit0ms, "cast-anchored 3000u first hit at 0ms must be rejected");
+      require(room.monsterHp(4101) == 1000.0, "0ms rejected target HP remains 1000.0");
+      require(room.rejectedTamperCount(4101) == 1L, "0ms rejection increments rejectedTamperCount");
+      require(opcodes.contains(OPCODE_CHANGE_HP), "0ms rejection emits corrective 0xE776");
+      require(hasObservation(db, Signal.Kind.FLIGHT), "0ms rejection records FLIGHT observation");
+
+      long t2500 = t0 + 2_500_000_000L;
+      refreshPlayerPosition(room, session, playerPos, t2500, 3550);
+      opcodes.clear();
+      boolean hit2500ms = invokeValidatedHit(room, session, 4101, true, t2500, opcodes);
+      require(!hit2500ms, "cast-anchored 3000u first hit at 2500ms must be rejected");
+      require(room.monsterHp(4101) == 1000.0, "2500ms rejected target HP remains 1000.0");
+      require(room.rejectedTamperCount(4101) == 2L, "2500ms rejection increments rejectedTamperCount");
+      require(opcodes.contains(OPCODE_CHANGE_HP), "2500ms rejection emits corrective 0xE776");
+
+      long t2750 = t0 + minFlight3000;
+      refreshPlayerPosition(room, session, playerPos, t2750, 3800);
+      opcodes.clear();
+      boolean hit2750ms = invokeValidatedHit(room, session, 4101, true, t2750, opcodes);
+      require(hit2750ms && room.monsterHp(4101) < 1000.0, "cast-anchored 3000u hit at 2750ms allowed");
+      passed++;
+    }
+  }
+
+  private static void testReverseOrderMultiTargetFlightTime(
+      Path root, DamageFormulaEngine engine) throws Exception {
+    StageCombatState room = createRoom(root, engine);
+    long t0 = System.nanoTime();
+    float[] playerPos = new float[] {100.0f, 0.0f, 0.0f};
+    Session session = createSession(room, playerPos, t0);
+    registerMonster(room, session, 4201, new float[] {3100.0f, 0.0f, 0.0f});
+    registerMonster(room, session, 4202, new float[] {2100.0f, 0.0f, 0.0f});
+    registerMonster(room, session, 4203, new float[] {600.0f, 0.0f, 0.0f});
+
+    installAnchoredCastWindow(
+        room.casts, "MOVING_SHOT_LONG", 220L, 6, t0, new Vec(100.0, 0.0, 0.0));
+    List<Integer> opcodes = new ArrayList<>();
+    require(!invokeValidatedHit(room, session, 4201, true, t0, opcodes), "anchored 3000u @0ms rejected");
+    require(!invokeValidatedHit(room, session, 4202, true, t0, opcodes), "anchored 2000u @0ms rejected");
+    require(!invokeValidatedHit(room, session, 4203, true, t0, opcodes), "anchored 500u @0ms rejected");
+    require(
+        room.monsterHp(4201) == 1000.0
+            && room.monsterHp(4202) == 1000.0
+            && room.monsterHp(4203) == 1000.0,
+        "all reverse-order 0ms targets untouched");
+
+    long tArrived = t0 + 2_750_000_000L;
+    refreshPlayerPosition(room, session, playerPos, tArrived, 3800);
+    opcodes.clear();
+    require(invokeValidatedHit(room, session, 4201, true, tArrived, opcodes), "3000u after 2750ms allowed");
+    require(invokeValidatedHit(room, session, 4202, true, tArrived, opcodes), "2000u after 2750ms allowed");
+    require(invokeValidatedHit(room, session, 4203, true, tArrived, opcodes), "500u after 2750ms allowed");
+    require(
+        room.monsterHp(4201) < 1000.0
+            && room.monsterHp(4202) < 1000.0
+            && room.monsterHp(4203) < 1000.0,
+        "all reverse-order targets damaged after flight time");
+
+    // Also verify legacy 6-arg synthetic Contact blocks reverse-order 0ms follow-ups via abs delta
+    StageCombatState legacyRoom = createRoom(root, engine);
+    Session legacySession = createSession(legacyRoom, playerPos, t0);
+    registerMonster(legacyRoom, legacySession, 4211, new float[] {3100.0f, 0.0f, 0.0f});
+    registerMonster(legacyRoom, legacySession, 4212, new float[] {2100.0f, 0.0f, 0.0f});
+    registerMonster(legacyRoom, legacySession, 4213, new float[] {600.0f, 0.0f, 0.0f});
+    installCastWindow(legacyRoom.casts, "MOVING_SHOT_LONG", 221L, 4);
+    opcodes.clear();
+    require(
+        invokeValidatedHit(legacyRoom, legacySession, 4211, true, t0, opcodes),
+        "legacy 6-arg first hit initializes anchor");
+    require(
+        !invokeValidatedHit(legacyRoom, legacySession, 4212, true, t0, opcodes),
+        "legacy 6-arg reverse-order 2000u @0ms rejected by abs delta");
+    require(
+        !invokeValidatedHit(legacyRoom, legacySession, 4213, true, t0, opcodes),
+        "legacy 6-arg reverse-order 500u @0ms rejected by abs delta");
+    passed++;
+  }
+
+  private static void testNullLootPositionUsesRosterSnapshotForMeleeAndFlight(
+      Path root, DamageFormulaEngine engine, Path scratch) throws Exception {
+    try (Database db = new Database(scratch.resolve("null-loot-roster.sqlite").toString())) {
+      StageCombatState room = createRoom(root, engine);
+      room.combatDb = db;
+      long t0 = System.nanoTime();
+      float[] playerPos = new float[] {100.0f, 0.0f, 0.0f};
+      Session session = createSession(room, playerPos, t0, 1102, "null_loot_tester");
+
+      // Unregistered melee at 1200 units with lootPosition == null and roster snapshot present
+      registerMonsterWithoutLootPosition(room, 4301);
+      room.roster.recordValidPosition(4301, new float[] {1300.0f, 0.0f, 0.0f});
+      require(session.lootPosition(4301) == null, "4301 lootPosition is null");
+
+      List<Integer> opcodes = new ArrayList<>();
+      boolean meleeAllowed = invokeValidatedHit(room, session, 4301, true, t0, opcodes);
+      require(!meleeAllowed, "unregistered melee at 1200u via roster snapshot must be rejected");
+      require(room.monsterHp(4301) == 1000.0, "melee target HP untouched");
+      require(room.rejectedTamperCount(4301) == 1L, "melee rejection increments rejectedTamperCount");
+      require(opcodes.contains(OPCODE_CHANGE_HP), "melee rejection emits corrective 0xE776");
+      require(hasObservation(db, Signal.Kind.RANGE), "melee rejection records RANGE observation");
+
+      // Moving projectile at 1200 units with lootPosition == null and roster snapshot present
+      registerMonsterWithoutLootPosition(room, 4302);
+      room.roster.recordValidPosition(4302, new float[] {1300.0f, 0.0f, 0.0f});
+      require(session.lootPosition(4302) == null, "4302 lootPosition is null");
+      installAnchoredCastWindow(
+          room.casts, "MOVING_SHOT_LONG", 230L, 4, t0, new Vec(100.0, 0.0, 0.0));
+
+      opcodes.clear();
+      boolean flight0ms = invokeValidatedHit(room, session, 4302, true, t0, opcodes);
+      require(!flight0ms, "moving projectile at 1200u @0ms via roster snapshot must be rejected");
+      require(room.monsterHp(4302) == 1000.0, "flight 0ms target HP untouched");
+      require(hasObservation(db, Signal.Kind.FLIGHT), "flight 0ms rejection records FLIGHT observation");
+
+      long minFlight1200 =
+          NativeShotProfile.minFlightTimeNanos(
+              1200.0, 1000.0, StageProjectileContact.FLIGHT_LATENCY_TOLERANCE_NANOS);
+      opcodes.clear();
+      boolean flightArrived =
+          invokeValidatedHit(room, session, 4302, true, t0 + minFlight1200, opcodes);
+      require(
+          flightArrived && room.monsterHp(4302) < 1000.0,
+          "moving projectile at 1200u via roster snapshot allowed after minFlightTimeNanos");
+      passed++;
+    }
+  }
+
+  private static void testNullLootPositionWithoutSnapshotFailsClosed(
+      Path root, DamageFormulaEngine engine, Path scratch) throws Exception {
+    try (Database db = new Database(scratch.resolve("null-loot-nosnap.sqlite").toString())) {
+      StageCombatState room = createRoom(root, engine);
+      room.combatDb = db;
+      long t0 = System.nanoTime();
+      Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f}, t0, 1103, "null_nosnap_tester");
+      registerMonsterWithoutLootPosition(room, 4401);
+      require(session.lootPosition(4401) == null, "4401 lootPosition is null");
+
+      Method verifyAuth =
+          StageProjectileContact.class.getDeclaredMethod(
+              "verifyProjectileAuthority",
+              StageCombatState.class,
+              Session.class,
+              boolean.class,
+              int.class,
+              int.class,
+              SkillCast.Contact.class,
+              long.class);
+      verifyAuth.setAccessible(true);
+
+      boolean meleeRes = (boolean) verifyAuth.invoke(null, room, session, true, 4401, 4401, null, t0);
+      require(!meleeRes, "verifyProjectileAuthority must fail-closed when lootPosition and snapshot are null");
+      require(room.rejectedTamperCount(4401) == 1L, "fail-closed null target increments tamper count");
+      require(hasObservation(db, Signal.Kind.GEOMETRY), "fail-closed null target records GEOMETRY");
+
+      SkillCast.Contact castContact =
+          new SkillCast.Contact(1.5, "", "", "MOVING_SHOT_LONG", 240L, 0, t0, new Vec(100.0, 0.0, 0.0));
+      boolean castRes =
+          (boolean) verifyAuth.invoke(null, room, session, true, 4401, 4401, castContact, t0);
+      require(!castRes, "verifyProjectileAuthority fails closed for moving cast when targetPos is null");
+      require(room.rejectedTamperCount(4401) == 2L, "second fail-closed null target increments tamper count");
+      passed++;
+    }
   }
 
   private static void testLegitimateMeleeAndMonsterCounterAttack(
@@ -376,7 +567,18 @@ public final class StageProjectileContactAuthorityRegression {
   }
 
   private static Session createSession(StageCombatState room, float[] pos, long now) {
+    return createSession(room, pos, now, 0, null);
+  }
+
+  private static Session createSession(
+      StageCombatState room, float[] pos, long now, int characterId, String account) {
     Session session = new Session("test-authority", null, null);
+    if (characterId > 0) {
+      session.characterId(characterId);
+    }
+    if (account != null) {
+      session.account(account);
+    }
     session.playerSerial(PLAYER_SERIAL);
     session.villageEntry(false);
     session.identityFrameSent(true);
@@ -404,13 +606,17 @@ public final class StageProjectileContactAuthorityRegression {
 
   private static void registerMonster(
       StageCombatState room, Session session, int serial, float[] pos) {
+    registerMonsterWithoutLootPosition(room, serial);
+    session.lootPosition(serial, pos);
+  }
+
+  private static void registerMonsterWithoutLootPosition(StageCombatState room, int serial) {
     var actor =
         new DamageFormulaEngine.Actor(
             1, false, "NORMAL", Map.of("AttackPower", 80.0, "Armor", 10.0, "HitRating", 100.0));
     var stats = new NpcCombatStatsResolver.Stats(1000L, actor);
     room.roster.opponents.put(serial, new StageMonsterRoster.Opponent("TEST_MOB", stats));
     room.monsterHp(serial, 1000.0);
-    session.lootPosition(serial, pos);
   }
 
   private static void installCastWindow(SkillCast casts, String skillId, long castId, int count)
@@ -424,6 +630,36 @@ public final class StageProjectileContactAuthorityRegression {
     setField(casts, "until", System.nanoTime() + 10_000_000_000L);
     setField(casts, "pulse", 0L);
     setField(casts, "nextEligible", 0L);
+  }
+
+  private static void installAnchoredCastWindow(
+      SkillCast casts,
+      String skillId,
+      long castId,
+      int count,
+      long castStartNanos,
+      Vec castOrigin)
+      throws Exception {
+    List<SkillCast.Contact> contacts = new ArrayList<>();
+    for (int i = 0; i < count; i++) {
+      contacts.add(new SkillCast.Contact(1.5, "", "", skillId, castId, i, castStartNanos, castOrigin));
+    }
+    setField(casts, "contacts", List.copyOf(contacts));
+    setField(casts, "next", 0);
+    setField(casts, "until", castStartNanos + 10_000_000_000L);
+    setField(casts, "pulse", 0L);
+    setField(casts, "nextEligible", 0L);
+  }
+
+  private static void refreshPlayerPosition(
+      StageCombatState room, Session session, float[] pos, long now, int clientTs) {
+    Packet p = new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, pos, clientTs));
+    room.geometry.observe(session, p, now);
+  }
+
+  private static boolean hasObservation(Database db, Signal.Kind kind) {
+    return SessionObservations.list(db).stream()
+        .anyMatch(row -> kind.equals(row.get("category")));
   }
 
   private static void setField(Object target, String name, Object value) throws Exception {
@@ -496,6 +732,9 @@ public final class StageProjectileContactAuthorityRegression {
             + "<item type='Test::Projectile'><Id value='P_MOVE'/><SkillIds value='MOVING_SHOT'/>"
             + "<AttackPowerRate value='150'/><Speed value='1000'/><LifeTime value='3.5'/>"
             + "<PierceCount value='4'/><MaxRange value='2500'/></item>"
+            + "<item type='Test::Projectile'><Id value='P_MOVE_LONG'/><SkillIds value='MOVING_SHOT_LONG'/>"
+            + "<AttackPowerRate value='150'/><Speed value='1000'/><LifeTime value='4.0'/>"
+            + "<PierceCount value='4'/><MaxRange value='3500'/></item>"
             + "</allm>");
     Files.writeString(
         scratch.resolve("Common/Database/ProjectileList.xml"),
