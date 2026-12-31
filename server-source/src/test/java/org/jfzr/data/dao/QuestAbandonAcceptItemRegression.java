@@ -24,6 +24,9 @@ public final class QuestAbandonAcceptItemRegression {
       var runtime = new QuestRuntimeDao(db);
       var legacy = new QuestDao(db);
       verifyLostItemAbandonReacceptComplete(db, runtime);
+      verifyBankedConsumeAntiDupe(db, runtime);
+      verifyPartialConsumeAntiDupe(db, runtime);
+      verifyEquippedItemAntiDupe(db, runtime);
       verifyDirectAbandonReclaimAndAntiDupe(db, runtime);
       verifyCannotGiveUpParity(db, runtime, legacy);
       verifyCompleteIdempotencyProtected(db, runtime, legacy);
@@ -68,6 +71,10 @@ public final class QuestAbandonAcceptItemRegression {
     sql.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
         + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0,"
         + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p8_bank_item("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT,owner_id INTEGER NOT NULL,"
+        + "category INTEGER NOT NULL DEFAULT 0,item_id TEXT NOT NULL,"
+        + "stack_count INTEGER NOT NULL DEFAULT 1)");
     sql.execute("ALTER TABLE character_quest ADD COLUMN quest_type TEXT DEFAULT ''");
     sql.execute("ALTER TABLE character_quest_history ADD COLUMN quest_type TEXT DEFAULT ''");
     sql.execute("CREATE TABLE IF NOT EXISTS quest_rule_definition(quest_id TEXT PRIMARY KEY, "
@@ -107,12 +114,15 @@ public final class QuestAbandonAcceptItemRegression {
     sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
     sql.execute("INSERT INTO ClassInfo VALUES(1,'WARRIOR','1','HEAVYARMOR|GREATSWORD')");
     sql.execute("INSERT INTO ItemInfo VALUES"
-        + "(1,'quest_badge','CONSUME',99,0,'COMMON',0.0,''),"
+        + "(1,'quest_badge','QUEST_TAB',99,0,'COMMON',0.0,''),"
         + "(2,'quest_seal','CONSUME',99,0,'COMMON',0.0,''),"
         + "(3,'main_key','CONSUME',99,0,'COMMON',0.0,''),"
-        + "(4,'lock_key','CONSUME',99,0,'COMMON',0.0,'')");
+        + "(4,'lock_key','CONSUME',99,0,'COMMON',0.0,''),"
+        + "(5,'rare_consumable','CONSUME',99,0,'COMMON',0.0,''),"
+        + "(6,'quest_sword','EQUIP',1,0,'COMMON',100.0,'GREATSWORD')");
     sql.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES"
-        + "(0,'ROLE','EQUIP','装备',''),(1,'ROLE','CONSUME','消耗','')");
+        + "(0,'ROLE','EQUIP','装备',''),(1,'ROLE','CONSUME','消耗',''),"
+        + "(4,'ROLE','QUEST_TAB','任务','')");
     sql.execute("INSERT OR IGNORE INTO quest_reward_by_level VALUES(1,10,50),(5,20,100)");
     sql.execute("INSERT OR IGNORE INTO quest_category_zh VALUES('MAIN','主线'),('SIDE','支线')");
     sql.execute("INSERT OR IGNORE INTO character_exp_curve VALUES(1,1000),(10,5000)");
@@ -144,6 +154,27 @@ public final class QuestAbandonAcceptItemRegression {
         <Quest>
           <AcceptReward><ItemsToGive>
             <item type="pair"><key value="quest_seal"/><value value="1"/></item>
+          </ItemsToGive></AcceptReward>
+          <CompleteReward/>
+        </Quest>""");
+    insertQuestRule(sql, "Q_SIDE_GIFT", "SIDE", 5, """
+        <Quest>
+          <AcceptReward><ItemsToGive>
+            <item type="pair"><key value="rare_consumable"/><value value="2"/></item>
+          </ItemsToGive></AcceptReward>
+          <CompleteReward/>
+        </Quest>""");
+    insertQuestRule(sql, "Q_SIDE_PARTIAL", "SIDE", 5, """
+        <Quest>
+          <AcceptReward><ItemsToGive>
+            <item type="pair"><key value="rare_consumable"/><value value="2"/></item>
+          </ItemsToGive></AcceptReward>
+          <CompleteReward/>
+        </Quest>""");
+    insertQuestRule(sql, "Q_EQUIP_GIFT", "SIDE", 5, """
+        <Quest>
+          <AcceptReward><ItemsToGive>
+            <item type="pair"><key value="quest_sword"/><value value="1"/></item>
           </ItemsToGive></AcceptReward>
           <CompleteReward/>
         </Quest>""");
@@ -204,6 +235,85 @@ public final class QuestAbandonAcceptItemRegression {
     try (var conn = db.open()) {
       check(count(conn, "SELECT COUNT(*) FROM character_quest_history"
           + " WHERE character_id=201 AND quest_id='Q_LOST_RECOVER'") == 1, "history recorded");
+    }
+  }
+
+  private static void verifyBankedConsumeAntiDupe(Database db, QuestRuntimeDao runtime)
+      throws Exception {
+    var first = runtime.accept(HERO_ID, "Q_SIDE_GIFT");
+    check(first.ok() && first.changed(), "Q_SIDE_GIFT first accept must succeed");
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      check(RewardInventory.count(conn, HERO_ID, "rare_consumable") == 2, "initial consume=2");
+      RewardInventory.remove(conn, HERO_ID, "rare_consumable", 2, true);
+      sql.execute("INSERT INTO p8_bank_item(owner_id,category,item_id,stack_count)"
+          + " VALUES(201,0,'rare_consumable',2)");
+      check(RewardInventory.count(conn, HERO_ID, "rare_consumable") == 0, "bag cleared after bank");
+      check(RewardInventory.totalCount(conn, HERO_ID, "rare_consumable") == 2, "bank holds 2");
+    }
+
+    var outcome = runtime.giveUpWithOutcome(HERO_ID, "Q_SIDE_GIFT");
+    check(outcome.changed() && outcome.removed().isEmpty(), "banked giveUp skips reclaim");
+    try (var conn = db.open()) {
+      check("AVAILABLE".equals(questState(conn, "Q_SIDE_GIFT")), "Q_SIDE_GIFT reset to AVAILABLE");
+      check(acceptEventCount(conn, "Q_SIDE_GIFT") == 1, "ACCEPT receipt preserved after bank");
+    }
+
+    var reaccept = runtime.accept(HERO_ID, "Q_SIDE_GIFT");
+    check(reaccept.ok() && reaccept.changed(), "Q_SIDE_GIFT re-accept must succeed");
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      check(RewardInventory.count(conn, HERO_ID, "rare_consumable") == 0, "no duplicate in bag");
+      check(RewardInventory.totalCount(conn, HERO_ID, "rare_consumable") == 2, "total stays 2");
+      sql.execute("DELETE FROM p8_bank_item WHERE owner_id=201 AND item_id='rare_consumable'");
+    }
+  }
+
+  private static void verifyPartialConsumeAntiDupe(Database db, QuestRuntimeDao runtime)
+      throws Exception {
+    var first = runtime.accept(HERO_ID, "Q_SIDE_PARTIAL");
+    check(first.ok() && first.changed(), "Q_SIDE_PARTIAL first accept must succeed");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "rare_consumable") == 2, "partial initial=2");
+      RewardInventory.remove(conn, HERO_ID, "rare_consumable", 1, true);
+      check(RewardInventory.count(conn, HERO_ID, "rare_consumable") == 1, "1 left after consume");
+    }
+
+    var outcome = runtime.giveUpWithOutcome(HERO_ID, "Q_SIDE_PARTIAL");
+    check(outcome.changed() && outcome.removed().isEmpty(), "partial giveUp keeps remaining item");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "rare_consumable") == 1, "remaining 1 untouched");
+      check(acceptEventCount(conn, "Q_SIDE_PARTIAL") == 1, "ACCEPT receipt preserved on partial");
+    }
+
+    var reaccept = runtime.accept(HERO_ID, "Q_SIDE_PARTIAL");
+    check(reaccept.ok() && reaccept.changed(), "Q_SIDE_PARTIAL re-accept must succeed");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "rare_consumable") == 1, "bag stays 1");
+    }
+  }
+
+  private static void verifyEquippedItemAntiDupe(Database db, QuestRuntimeDao runtime)
+      throws Exception {
+    var first = runtime.accept(HERO_ID, "Q_EQUIP_GIFT");
+    check(first.ok() && first.changed(), "Q_EQUIP_GIFT first accept must succeed");
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_sword") == 1, "initial sword=1");
+      sql.execute("UPDATE character_inventory SET equipped=1"
+          + " WHERE character_id=201 AND item_id='quest_sword'");
+      check(RewardInventory.count(conn, HERO_ID, "quest_sword") == 0, "unequipped sword=0");
+      check(RewardInventory.totalCount(conn, HERO_ID, "quest_sword") == 1, "equipped sword=1");
+    }
+
+    var outcome = runtime.giveUpWithOutcome(HERO_ID, "Q_EQUIP_GIFT");
+    check(outcome.changed() && outcome.removed().isEmpty(), "equipped giveUp skips reclaim");
+    try (var conn = db.open()) {
+      check(acceptEventCount(conn, "Q_EQUIP_GIFT") == 1, "ACCEPT receipt preserved when equipped");
+    }
+
+    var reaccept = runtime.accept(HERO_ID, "Q_EQUIP_GIFT");
+    check(reaccept.ok() && reaccept.changed(), "Q_EQUIP_GIFT re-accept must succeed");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_sword") == 0, "no duplicate sword in bag");
+      check(RewardInventory.totalCount(conn, HERO_ID, "quest_sword") == 1, "sword total stays 1");
     }
   }
 
