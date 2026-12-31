@@ -39,6 +39,7 @@ import org.jfzr.social.community.SocialBody;
 
 public final class AutoBattleForfeitAndReceiptRegression {
   private static final int KICK = 0x6162;
+  private static final int CHANGE_POSITION = 0x92C8;
   private static final int POSITIONED = 0x2EC2;
   private static final int S2C_END_BATTLE = 0x29F0;
   private static final int S2C_GOLD_SYNC = 9317;
@@ -69,7 +70,9 @@ public final class AutoBattleForfeitAndReceiptRegression {
       verifyFullRoundStateAndRoomListIsPlaying(work.resolve("is-playing.db"));
       verifyMultiRoundCostProgression(work.resolve("multi-round.db"), work.resolve("res-multi"));
       verifyTeleportToVillageCleanup(work.resolve("teleport.db"));
-      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (12/12 passed)");
+      verifyLobbyPhaseGateRejectsCardAndBattleOps(work.resolve("lobby-phase-gate.db"));
+      verifyUnilateralNextRoundAllowsSettlementAndEnforcesForfeit(work.resolve("unilateral-next-round.db"));
+      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (15/15 passed)");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -90,6 +93,7 @@ public final class AutoBattleForfeitAndReceiptRegression {
       Session owner = actor(201, 2001L, "OwnerA");
       Session guest = actor(202, 2002L, "GuestA");
       int roomId = createAndJoinReady(dao, owner, guest);
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
       applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
       applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
       check("LOCKED".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=201")),
@@ -216,6 +220,8 @@ public final class AutoBattleForfeitAndReceiptRegression {
       try (GameContext ctx = openGameContext(work, db)) {
         ctx.sessions().add(owner);
         ctx.sessions().add(guest);
+        ctx.sessions().claimAccountOwnership(owner);
+        ctx.sessions().claimAccountOwnership(guest);
         preparePositionedBattle(dao, owner, guest);
 
         boolean handled = P12WaveRouter.tryHandle(ctx, owner, signed(OP_AUTOBATTLE_END, EMPTY));
@@ -524,9 +530,19 @@ public final class AutoBattleForfeitAndReceiptRegression {
         applyOk(dao, guest, POSITIONED, EMPTY);
         applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
         applyOk(dao, owner, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+        check("1".equals(scalar(db, "SELECT round_no FROM p14_auto_room LIMIT 1")),
+            "unilateral StartNextRound must keep round_no=1");
+        check("BATTLE_ACTIVE".equals(scalar(db, "SELECT phase FROM p14_auto_room LIMIT 1")),
+            "unilateral StartNextRound must keep phase=BATTLE_ACTIVE");
+        check("2".equals(scalar(db, "SELECT count(*) FROM p14_auto_card")),
+            "unilateral StartNextRound must not clear p14_auto_card");
         applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
         check("2".equals(scalar(db, "SELECT round_no FROM p14_auto_room LIMIT 1")),
-            "StartNextRound must increment round_no to 2");
+            "dual StartNextRound must increment round_no to 2");
+        check("CARD_SELECT".equals(scalar(db, "SELECT phase FROM p14_auto_room LIMIT 1")),
+            "dual StartNextRound must transition room back to CARD_SELECT");
+        check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_card")),
+            "dual StartNextRound must clear both players' cards");
 
         Map<String, Object> round2Select = applyOk(
             dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_SEVEN, true));
@@ -561,6 +577,103 @@ public final class AutoBattleForfeitAndReceiptRegression {
           "TeleportToVillage by owner must leave 0 rooms");
       check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat")),
           "TeleportToVillage by owner must leave 0 seats");
+    }
+  }
+
+  private static void verifyLobbyPhaseGateRejectsCardAndBattleOps(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = createAndJoinReady(dao, owner, guest);
+      byte[] moveBody = new PacketWriter()
+          .u32(1).u32(0).bytes(RoleListBuilder.wstr(CARD_A)).toByteArray();
+
+      assertRejected(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true),
+          "0x034B must be rejected in PHASE_LOBBY before 0xEB5B");
+      assertRejected(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY,
+          "0x3208 must be rejected in PHASE_LOBBY before 0xEB5B");
+      assertRejected(dao, owner, CHANGE_POSITION, moveBody,
+          "0x92C8 must be rejected in PHASE_LOBBY before 0xEB5B");
+      assertRejected(dao, owner, POSITIONED, EMPTY,
+          "0x2EC2 must be rejected in PHASE_LOBBY before 0xEB5B");
+      assertRejected(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY,
+          "0xD72B must be rejected in PHASE_LOBBY before 0xEB5B");
+
+      check("LOBBY".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
+          "room phase must remain LOBBY after rejected ops");
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_card")),
+          "p14_auto_card must remain empty in PHASE_LOBBY");
+    }
+  }
+
+  private static void verifyUnilateralNextRoundAllowsSettlementAndEnforcesForfeit(Path dbPath)
+      throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+
+      // 场景 1：单方发 0xD121（含重复发送）不改轮次也不清牌，另一方可正常按第 1 轮卡组发 0xDDCD 结算
+      preparePositionedBattle(dao, owner, guest);
+      applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      check("1".equals(scalar(db, "SELECT round_no FROM p14_auto_room LIMIT 1")),
+          "unilateral 0xD121 must keep round_no=1");
+      check("BATTLE_ACTIVE".equals(scalar(db, "SELECT phase FROM p14_auto_room LIMIT 1")),
+          "unilateral 0xD121 must keep phase=BATTLE_ACTIVE");
+      check("2".equals(scalar(db, "SELECT count(*) FROM p14_auto_card")),
+          "unilateral 0xD121 must keep both decks intact");
+
+      byte[] kickBody = new PacketWriter().bytes(RoleListBuilder.wstr("HeroGuest")).toByteArray();
+      assertRejected(dao, owner, KICK, kickBody,
+          "kick 0x6162 must be rejected while unilateral next-round vote is pending");
+
+      Map<String, Object> settled = applyOk(dao, owner, OP_AUTOBATTLE_END, EMPTY);
+      check(((Number) settled.get("CurrentRound")).intValue() > 0,
+          "rival must still settle round 1 via 0xDDCD after unilateral 0xD121");
+      applyOk(dao, guest, OP_AUTOBATTLE_END, EMPTY);
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_battle_log")),
+          "normal settlement after unilateral 0xD121 must record 1 battle log");
+
+      // 场景 2：单方发 0xD121 后主动离房触发 forfeit 判负
+      applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+      applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, owner, POSITIONED, EMPTY);
+      applyOk(dao, guest, POSITIONED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_LEAVE, EMPTY);
+      check("1".equals(scalar(db,
+          "SELECT count(*) FROM p14_auto_battle_log WHERE winner_id=201 AND loser_id=202"
+              + " AND seed_hex='forfeit'")),
+          "leave while unilateral next-round vote is pending must record forfeit");
+
+      // 场景 3：单方发 0xD121 后断线触发 FORFEIT_DISCONNECT 判负
+      int roomId = Integer.parseInt(scalar(db, "SELECT id FROM p14_auto_room LIMIT 1"));
+      applyOk(dao, guest, OP_AUTOBATTLE_JOIN,
+          new PacketWriter().u32(roomId).bytes(RoleListBuilder.wstr("")).toByteArray());
+      applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+      applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, owner, POSITIONED, EMPTY);
+      applyOk(dao, guest, POSITIONED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      AutoBattleRooms.onDisconnect(dao, 202);
+      check("1".equals(scalar(db,
+          "SELECT count(*) FROM p14_auto_battle_log WHERE winner_id=201 AND loser_id=202"
+              + " AND seed_hex='FORFEIT_DISCONNECT'")),
+          "disconnect while unilateral next-round vote is pending must record FORFEIT_DISCONNECT");
     }
   }
 
@@ -716,6 +829,7 @@ public final class AutoBattleForfeitAndReceiptRegression {
     session.accountId(accountId);
     session.account(login);
     session.playerSerial(characterId + 1000);
+    session.villageEntry(true);
     return session;
   }
 

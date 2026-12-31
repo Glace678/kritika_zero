@@ -1408,6 +1408,7 @@ public final class ZenithSocialRegression {
     expect(bob, 0xEB2A, join(room), true);
     expect(alice, 0xA3D6, new byte[] {1}, true);
     expect(bob, 0xA3D6, new byte[] {1}, true);
+    ack(alice, 0xEB5B, EMPTY);
     expect(alice, 0x034B, card("Card_Growth_Ep01_GoblinKuyan", true), true);
     expect(bob, 0x034B, card("Card_Rg08Ed_Dragon_A", true), true);
     verifyBoard(alice, 1, 0, true);
@@ -1436,6 +1437,7 @@ public final class ZenithSocialRegression {
     // Locked phase: ready(false) and KickPlayer rejected; LeaveRoom forfeits ELO with 0 gold.
     expect(alice, 0xA3D6, new byte[] {1}, true);
     expect(bob, 0xA3D6, new byte[] {1}, true);
+    ack(alice, 0xEB5B, EMPTY);
     expect(alice, 0x034B, card("Card_Growth_Ep03_DeadWalker", true), true);
     verifyBoard(alice, 1, 0, true);
     expect(bob, 0xA3D6, new byte[] {0}, false);
