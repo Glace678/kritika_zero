@@ -601,11 +601,9 @@ class TestL106RealRepositorySmoke(unittest.TestCase):
             for required_router in (
                 "P12WaveRouter",
                 "Phase8GameplayRouter",
-                "Phase9GameplayRouter",
                 "FeatureShopPurchases",
                 "EconomyPacketRouter",
                 "StageClearRewards",
-                "StageLifecycleRouter",
             ):
                 self.assertIn(required_router, routers_flagged, f"Missing findings for {required_router}")
 
@@ -613,8 +611,15 @@ class TestL106RealRepositorySmoke(unittest.TestCase):
             for required_op in ("0x3096", "0x28F6", "0x3BBF"):
                 self.assertIn(required_op, flagged_opcodes, f"Missing finding for opcode {required_op}")
 
-            blackhole_symbols = {bh["symbol"] for bh in report["blackholes"]}
-            self.assertIn("StageLifecycleRouter.ENTRY_IN_PROGRESS", blackhole_symbols)
+            # Verify c76e293b7 dispatcher gates & zero false positives
+            g = report["global_gates"]
+            self.assertTrue(g["game_has_owner_gate"])
+            self.assertTrue(g["game_has_char_gate"])
+            self.assertTrue(g["game_has_loading_gate"])
+            self.assertTrue(g["game_has_second_pwd_gate"])
+            self.assertEqual(s["violation_counts"].get(l106.VIOLATION_UNAUTH_STAGE_ENTER, 0), 0)
+            self.assertEqual(s["violation_counts"].get(l106.VIOLATION_PRE_CHAR_ECONOMY, 0), 0)
+            self.assertEqual(s["blackholes_count"], 0)
 
             for f in report["findings"]:
                 self.assertTrue(f["shortest_attack_path"], f"Empty shortest_attack_path on {f['finding_id']}")
@@ -623,7 +628,7 @@ class TestL106RealRepositorySmoke(unittest.TestCase):
             mmd = (out_dir / "l106_fsm_graph.mmd").read_text(encoding="utf-8")
             md = (out_dir / "l106_high_risk_routes.md").read_text(encoding="utf-8")
             _assert_dot_and_mmd_valid(self, dot, mmd, expect_alerts=True)
-            self.assertIn("StageLifecycleRouter.ENTRY_IN_PROGRESS", md)
+            self.assertIn("IN_STAGE_P12_ECONOMY", md)
 
     def test_11_cli_entrypoint_exit_zero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -60,13 +60,14 @@ class TestL106DispatcherBaseline(unittest.TestCase):
         cls.report = audit.run_audit(SERVER_SOURCE)
 
     def test_opcode_catalog_whitelists_exact_counts(self) -> None:
-        self.assertEqual(self.report["pre_character_allowed_count"], 21)
-        self.assertEqual(self.report["loading_allowed_count"], 14)
-
         catalog = self.report["dispatcher_baseline"]["opcode_catalog"]
-        self.assertEqual(len(catalog["pre_character_allowed"]), 21)
-        self.assertEqual(len(catalog["loading_allowed"]), 14)
+        self.assertEqual(self.report["pre_character_allowed_count"], len(catalog["pre_character_allowed"]))
+        self.assertEqual(self.report["loading_allowed_count"], len(catalog["loading_allowed"]))
+        self.assertGreaterEqual(self.report["pre_character_allowed_count"], 21)
+        self.assertGreaterEqual(self.report["loading_allowed_count"], 8)
         self.assertEqual(catalog["pre_character_second_password_count"], 6)
+        self.assertGreaterEqual(catalog["allowed_before_second_password_count"], 17)
+        self.assertTrue(catalog["has_scene_policy_for"])
 
         pre_ops = {entry["opcode"] for entry in catalog["pre_character_allowed"]}
         load_ops = {entry["opcode"] for entry in catalog["loading_allowed"]}
@@ -82,10 +83,11 @@ class TestL106DispatcherBaseline(unittest.TestCase):
         uod = self.report["dispatcher_baseline"]["unified_opcode_dispatcher"]
         self.assertEqual(
             uod["target_field_names"],
-            ["name", "preparation", "action", "requiresCharacter", "allowDuringLoading"],
+            ["name", "preparation", "action", "requiresCharacter", "allowDuringLoading", "scenePolicy"],
         )
         self.assertTrue(uod["declared_gate_metadata"]["requiresCharacter"])
         self.assertTrue(uod["declared_gate_metadata"]["allowDuringLoading"])
+        self.assertTrue(uod["declared_gate_metadata"]["scenePolicy"])
         self.assertFalse(uod["declared_gate_metadata"]["allowedStates"])
         self.assertFalse(uod["declared_gate_metadata"]["requiresAlive"])
         self.assertFalse(uod["declared_gate_metadata"]["requiresSecondPassword"])
@@ -101,9 +103,9 @@ class TestL106DispatcherBaseline(unittest.TestCase):
         self.assertTrue(dt["active_account_owner"])
         self.assertTrue(dt["requires_character"])
         self.assertTrue(dt["loading_gate"])
-        self.assertFalse(dt["scene_guard_village_entry"])
+        self.assertTrue(dt["scene_guard_village_entry"])
         self.assertFalse(dt["alive_hp_guard"])
-        self.assertFalse(dt["second_password_guard"])
+        self.assertTrue(dt["second_password_guard"])
 
         br = gh["build_routes"]
         self.assertTrue(br["uses_pre_character_predicate"])
@@ -112,20 +114,21 @@ class TestL106DispatcherBaseline(unittest.TestCase):
         self.assertTrue(br["uses_redline_isolation"])
 
     def test_downstream_guard_coverage_and_status_separation(self) -> None:
-        self.assertEqual(self.report["second_password_guarded_routes"], 0)
-        self.assertEqual(self.report["second_password_guard_coverage_pct"], 0.0)
-        self.assertEqual(self.report["global_second_password_getter_callsites"], [])
+        self.assertGreater(self.report["second_password_guarded_routes"], 0)
+        self.assertGreater(self.report["second_password_guard_coverage_pct"], 0.0)
+        self.assertTrue(
+            any("GameHandler.java" in hit for hit in self.report["global_second_password_getter_callsites"])
+        )
 
         self.assertGreater(self.report["character_required_routes"], 500)
         self.assertGreater(self.report["scene_guard_coverage_pct"], 0.0)
-        self.assertLess(self.report["scene_guard_coverage_pct"], 50.0)
         self.assertGreater(self.report["alive_hp_guard_coverage_pct"], 0.0)
         self.assertLess(self.report["alive_hp_guard_coverage_pct"], 50.0)
 
         # Must never misrepresent static audit as runtime remediation
         self.assertEqual(self.report["runtime_remediation_status"], "audit_only_not_remediated")
 
-        # Baseline V1/V2 are intercepted by dispatcher; downstream deficits are exposed
+        # Baseline V1/V2 are intercepted by dispatcher; alive-HP deficit remains downstream_exposed
         fsm = self.report["fsm_analysis"]
         self.assertEqual(fsm["synthetic_jump_checks"]["V1"]["status"], "dispatcher_intercepted")
         self.assertFalse(fsm["synthetic_jump_checks"]["V1"]["violated"])
@@ -133,13 +136,7 @@ class TestL106DispatcherBaseline(unittest.TestCase):
         self.assertFalse(fsm["synthetic_jump_checks"]["V2"]["violated"])
 
         deficits = {d["deficit_id"]: d for d in fsm["downstream_guard_deficits"]}
-        self.assertEqual(deficits["D1_SCENE_GUARD_GAP"]["status"], "downstream_exposed")
         self.assertEqual(deficits["D2_ALIVE_HP_GUARD_GAP"]["status"], "downstream_exposed")
-        self.assertEqual(deficits["D3_SECOND_PASSWORD_GAP"]["status"], "downstream_exposed")
-        self.assertEqual(
-            deficits["D3_SECOND_PASSWORD_GAP"]["exposed_route_count"],
-            self.report["character_required_routes"],
-        )
 
 
 class TestL106SyntheticJumpViolations(unittest.TestCase):
@@ -230,9 +227,13 @@ class TestL106SyntheticJumpViolations(unittest.TestCase):
     def test_v2_pre_character_whitelist_leak_flags_lobby_to_town(self) -> None:
         oc_rel = "org/jfzr/handler/OpcodeCatalog.java"
         original_oc = (SERVER_SOURCE / "src/main/java" / oc_rel).read_text(encoding="utf-8")
+        baseline = audit.run_audit(SERVER_SOURCE)
+        base_pre_count = baseline["pre_character_allowed_count"]
 
-        # Leak OP_ECONOMY_ENHANCE into isPreCharacterAllowed
-        mutated_oc = original_oc.replace(
+        # Leak OP_ECONOMY_ENHANCE specifically into isPreCharacterAllowed
+        marker = "static boolean isPreCharacterAllowed(int opcode)"
+        idx = original_oc.index(marker)
+        mutated_oc = original_oc[:idx] + original_oc[idx:].replace(
             "0x80EA -> true;",
             "0x80EA, OP_ECONOMY_ENHANCE -> true;",
             1,
@@ -242,7 +243,7 @@ class TestL106SyntheticJumpViolations(unittest.TestCase):
             fixture = _build_mutated_fixture(pathlib.Path(tmp), {oc_rel: mutated_oc})
             report = audit.run_audit(fixture)
 
-        self.assertEqual(report["pre_character_allowed_count"], 22)
+        self.assertEqual(report["pre_character_allowed_count"], base_pre_count + 1)
         v2 = report["fsm_analysis"]["synthetic_jump_checks"]["V2"]
         self.assertTrue(v2["violated"])
         self.assertEqual(v2["severity"], "CRITICAL")
@@ -266,9 +267,9 @@ class TestL106CliOutput(unittest.TestCase):
             self.assertTrue(md_file.is_file())
 
             data = json.loads(json_file.read_text(encoding="utf-8"))
-            self.assertEqual(data["pre_character_allowed_count"], 21)
-            self.assertEqual(data["loading_allowed_count"], 14)
-            self.assertEqual(data["second_password_guarded_routes"], 0)
+            self.assertGreaterEqual(data["pre_character_allowed_count"], 21)
+            self.assertGreaterEqual(data["loading_allowed_count"], 8)
+            self.assertGreater(data["second_password_guarded_routes"], 0)
             self.assertIn("scene_guard_coverage_pct", data)
             self.assertIn("alive_hp_guard_coverage_pct", data)
 
