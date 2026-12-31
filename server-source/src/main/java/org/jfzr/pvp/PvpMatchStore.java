@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.BitSet;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -819,7 +820,7 @@ final class PvpMatchStore {
         + "FROM pvp_room_member m "
         + "LEFT JOIN pvp_room_countdown c ON c.room_serial=m.room_serial "
         + "AND c.round_number=? AND c.character_id=m.character_id "
-        + "WHERE m.room_serial=?";
+        + "WHERE m.room_serial=? AND m.list_type=0";
     int activeCount = 0;
     int doneCount = 0;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -847,11 +848,11 @@ final class PvpMatchStore {
     return new CountdownTally(roundNumber, doneCount, activeCount, allDone);
   }
 
-  static void recomputeCountdownAfterMemberLeave(
+  static boolean recomputeCountdownAfterMemberLeave(
       Connection conn, int roomSerial, int characterId, long now) throws SQLException {
     if (!PvpMatchService.hasTable(conn, "pvp_room_round_state")
         || !PvpMatchService.hasTable(conn, "pvp_room_countdown")) {
-      return;
+      return false;
     }
     try (PreparedStatement del = conn.prepareStatement(
         "DELETE FROM pvp_room_countdown WHERE room_serial=? AND character_id=?")) {
@@ -861,14 +862,52 @@ final class PvpMatchStore {
     }
     RoundState state = loadRoundState(conn, roomSerial);
     if (state != null && !state.countdownCompleted()) {
-      evaluateCountdownCompletion(conn, roomSerial, state.roundNumber(), now);
+      return evaluateCountdownCompletion(conn, roomSerial, state.roundNumber(), now).allCompleted();
     }
+    return false;
+  }
+
+  static boolean isCombatant(Connection conn, int roomSerial, int characterId) throws SQLException {
+    String sql = "SELECT 1 FROM pvp_room_member "
+        + "WHERE room_serial=? AND character_id=? AND list_type=0 LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static Set<Integer> listRoomRecipientIds(Connection conn, int roomSerial) throws SQLException {
+    Set<Integer> ids = new LinkedHashSet<>();
+    String memberSql = "SELECT character_id FROM pvp_room_member WHERE room_serial=?";
+    try (PreparedStatement ps = conn.prepareStatement(memberSql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          ids.add(rs.getInt(1));
+        }
+      }
+    }
+    if (PvpMatchService.hasTable(conn, "pvp_room_watcher")) {
+      String watcherSql = "SELECT character_id FROM pvp_room_watcher WHERE room_serial=?";
+      try (PreparedStatement ps = conn.prepareStatement(watcherSql)) {
+        ps.setInt(1, roomSerial);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            ids.add(rs.getInt(1));
+          }
+        }
+      }
+    }
+    return ids;
   }
 
   static int countRemainingTeamsExcluding(
       Connection conn, int roomSerial, int excludeCharacterId) throws SQLException {
     String sql = "SELECT COUNT(DISTINCT team) FROM pvp_room_member "
-        + "WHERE room_serial=? AND character_id<>?";
+        + "WHERE room_serial=? AND list_type=0 AND character_id<>?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, excludeCharacterId);
@@ -881,7 +920,7 @@ final class PvpMatchStore {
   static List<Integer> listTeamMemberIds(Connection conn, int roomSerial, int team)
       throws SQLException {
     String sql = "SELECT character_id FROM pvp_room_member "
-        + "WHERE room_serial=? AND team=? ORDER BY slot_index ASC, character_id ASC";
+        + "WHERE room_serial=? AND team=? AND list_type=0 ORDER BY slot_index ASC, character_id ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, team);
@@ -1194,8 +1233,8 @@ final class PvpMatchStore {
   }
 
   static int findNextHostInRoom(Connection conn, int roomSerial) throws SQLException {
-    String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? "
-        + "ORDER BY list_type ASC, character_id ASC LIMIT 1";
+    String sql = "SELECT character_id FROM pvp_room_member "
+        + "WHERE room_serial=? AND list_type=0 ORDER BY character_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
@@ -2200,7 +2239,7 @@ final class PvpMatchStore {
       throws SQLException {
     if (targetName != null && !targetName.isEmpty()) {
       String sql = "SELECT character_id FROM pvp_room_member "
-          + "WHERE room_serial=? AND player_name=? AND character_id<>? LIMIT 1";
+          + "WHERE room_serial=? AND list_type=0 AND player_name=? AND character_id<>? LIMIT 1";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, roomSerial);
         ps.setString(2, targetName);
@@ -2213,7 +2252,8 @@ final class PvpMatchStore {
       }
     }
     if (targetCharId > 0 && targetCharId != excludeId) {
-      String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? AND character_id=? LIMIT 1";
+      String sql = "SELECT character_id FROM pvp_room_member "
+          + "WHERE room_serial=? AND list_type=0 AND character_id=? LIMIT 1";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, roomSerial);
         ps.setInt(2, targetCharId);

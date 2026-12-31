@@ -262,7 +262,7 @@ public final class PvpCombatLedger {
   static MemberTeam loadMember(Connection conn, int roomSerial, int characterId)
       throws SQLException {
     String sql = "SELECT team, slot_index, player_name FROM pvp_room_member "
-        + "WHERE room_serial=? AND character_id=?";
+        + "WHERE room_serial=? AND character_id=? AND list_type=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, characterId);
@@ -277,7 +277,8 @@ public final class PvpCombatLedger {
   }
 
   private static int findOpponent(Connection conn, int roomSerial, int myTeam) throws SQLException {
-    String sql = "SELECT character_id FROM pvp_room_member WHERE room_serial=? AND team<>? "
+    String sql = "SELECT character_id FROM pvp_room_member "
+        + "WHERE room_serial=? AND list_type=0 AND team<>? "
         + "ORDER BY character_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
@@ -291,7 +292,8 @@ public final class PvpCombatLedger {
   private static int findPlayingRoom(Connection conn, int characterId) throws SQLException {
     String sql = "SELECT r.room_serial FROM pvp_room r "
         + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
-        + "WHERE m.character_id=? AND r.state='PLAYING' ORDER BY r.room_serial DESC LIMIT 1";
+        + "WHERE m.character_id=? AND m.list_type=0 AND r.state='PLAYING' "
+        + "ORDER BY r.room_serial DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
