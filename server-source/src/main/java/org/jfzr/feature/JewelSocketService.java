@@ -83,6 +83,32 @@ public final class JewelSocketService {
     }
   }
 
+  public static Map<Long, ItemSocketState> loadCharacterSocketStates(
+      Connection connection, int characterId) throws SQLException {
+    return JewelSocketSchema.readAllSocketStates(connection, characterId);
+  }
+
+  public static Map<Long, ItemSocketState> loadCharacterSocketStates(
+      P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || stateDao.database() == null || characterId <= 0) {
+      return Map.of();
+    }
+    if (stateDao.usesBatchEngine()) {
+      stateDao.flush();
+    }
+    try (Connection connection = stateDao.database().open()) {
+      return JewelSocketSchema.readAllSocketStates(connection, characterId);
+    } catch (SQLException failure) {
+      log.warn("Failed to batch load jewel sockets for character {}: {}", characterId, failure.getMessage());
+      return Map.of();
+    }
+  }
+
+  public static Optional<ItemSocketState> loadItemSocketStateByRowId(
+      Connection connection, long itemRowId) throws SQLException {
+    return JewelSocketSchema.readSocketStateByRowId(connection, itemRowId);
+  }
+
   public static void makeJewelSocket(
       P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
@@ -203,13 +229,7 @@ public final class JewelSocketService {
   }
 
   private static boolean hasStockTables(P12WaveStateDao stateDao) {
-    try (Connection connection = stateDao.database().open()) {
-      return TradeModels.tableExists(connection, "game_character")
-          && TradeModels.tableExists(connection, "character_inventory");
-    } catch (SQLException failure) {
-      log.warn("Unable to inspect stock tables for jewel service: {}", failure.getMessage());
-      return false;
-    }
+    return JewelSocketSchema.hasStockTables(stateDao);
   }
 
   private static MutationOutcome applyMakeSocketInTx(

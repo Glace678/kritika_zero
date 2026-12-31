@@ -123,6 +123,32 @@ public final class ReforgeDiceService {
     return Collections.unmodifiableMap(result);
   }
 
+  public static Map<Long, Map<Integer, String>> loadCharacterDiceEventOptions(
+      Connection connection, int characterId) throws SQLException {
+    return ReforgeDiceSchema.loadCharacterDiceEventOptions(connection, characterId);
+  }
+
+  public static Map<Long, Map<Integer, String>> loadCharacterDiceEventOptions(
+      P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || stateDao.database() == null || characterId <= 0) {
+      return Map.of();
+    }
+    if (stateDao.usesBatchEngine()) {
+      stateDao.flush();
+    }
+    try (Connection connection = stateDao.database().open()) {
+      return loadCharacterDiceEventOptions(connection, characterId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to batch load dice event options", failure);
+    }
+  }
+
+  public static Map<String, Float> resolveEventOptionBonuses(
+      org.jfzr.data.Database database, String eventOptionId) {
+    ReforgeDiceCatalog catalog = ReforgeDiceCatalog.loadConfigured(database);
+    return catalog == null ? Map.of() : catalog.optionStatusBonuses(eventOptionId);
+  }
+
   private static ReforgeRequest decodeRequest(byte[] payload) {
     if (payload == null || payload.length < MIN_BODY_BYTES) {
       return null;
