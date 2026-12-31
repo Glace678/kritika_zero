@@ -160,7 +160,7 @@ public final class L014PetitionGuardService {
       return existing;
     }
     if (markTicketClosed(conn, ticketId, cleanResolution, now) > 0 && existing.accountId() > 0) {
-      decrementOpenCount(conn, existing.accountId());
+      decrementAccountOpenCountInTxn(conn, existing.accountId());
     }
     return new PetitionRecord(
         existing.ticketId(), existing.ownerCharacterId(), existing.accountId(),
@@ -433,8 +433,16 @@ public final class L014PetitionGuardService {
         ticketId, resolution, now);
   }
 
-  private static void decrementOpenCount(Connection conn, long accountId) throws SQLException {
-    execUpdate(
+  /** Atomically decrements account open petition count (clamped at 0) inside an open WriteTxn. */
+  public static int decrementAccountOpenCountInTxn(Connection conn, long accountId)
+      throws SQLException {
+    if (conn == null) {
+      throw new IllegalArgumentException("Connection must not be null");
+    }
+    if (accountId <= 0 || !L014PetitionStoreSupport.tableExists(conn, "l014_petition_account_quota")) {
+      return 0;
+    }
+    return execUpdate(
         conn,
         "UPDATE l014_petition_account_quota SET open_count=MAX(0,open_count-1) WHERE account_id=?",
         accountId);

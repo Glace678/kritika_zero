@@ -72,12 +72,39 @@ final class L014PetitionStoreSupport {
               + "character_id INTEGER NOT NULL,"
               + "gm_note TEXT NOT NULL,"
               + "resolved_at INTEGER NOT NULL,"
-              + "delivered_at INTEGER)");
+              + "delivered_at INTEGER,"
+              + "receipt_status TEXT NOT NULL DEFAULT 'CLOSED',"
+              + "revision INTEGER NOT NULL DEFAULT 1)");
+      ensureReceiptColumns(conn, st);
       st.execute(
           "CREATE INDEX IF NOT EXISTS idx_l014_audit_ticket ON l014_gm_petition_audit(ticket_id)");
       st.execute(
           "CREATE INDEX IF NOT EXISTS idx_l014_receipt_char_pending "
               + "ON l014_petition_receipt(character_id, delivered_at)");
+    }
+  }
+
+  private static void ensureReceiptColumns(Connection conn, Statement st) throws SQLException {
+    if (!columnExists(conn, "l014_petition_receipt", "receipt_status")) {
+      st.execute(
+          "ALTER TABLE l014_petition_receipt ADD COLUMN receipt_status TEXT NOT NULL DEFAULT 'CLOSED'");
+    }
+    if (!columnExists(conn, "l014_petition_receipt", "revision")) {
+      st.execute(
+          "ALTER TABLE l014_petition_receipt ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+    }
+  }
+
+  static boolean columnExists(Connection conn, String tableName, String columnName)
+      throws SQLException {
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info(" + tableName + ")")) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 

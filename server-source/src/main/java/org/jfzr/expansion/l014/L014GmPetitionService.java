@@ -61,7 +61,12 @@ public final class L014GmPetitionService {
       boolean alreadyResolved) {}
 
   private record TicketState(
-      long ticketId, long ownerCharacterId, String status, String resolution, long updatedAt) {}
+      long ticketId,
+      long ownerCharacterId,
+      long accountId,
+      String status,
+      String resolution,
+      long updatedAt) {}
 
   private L014GmPetitionService() {}
 
@@ -127,8 +132,11 @@ public final class L014GmPetitionService {
       if (updated == 0) {
         return alreadyClosedResult(loadTicketState(conn, ticketId), gmAccountId);
       }
+      if ("CLOSED".equals(targetStatus) && current.accountId() > 0) {
+        L014PetitionGuardService.decrementAccountOpenCountInTxn(conn, current.accountId());
+      }
       long auditId = insertAudit(conn, ticketId, gmAccountId, current.status(), targetStatus, cleanNote, now);
-      upsertReceipt(conn, ticketId, current.ownerCharacterId(), cleanNote, now);
+      upsertReceipt(conn, ticketId, current.ownerCharacterId(), targetStatus, cleanNote, now);
       tx.commit();
       return new ResolutionResult(
           ticketId, current.ownerCharacterId(), gmAccountId, current.status(),
@@ -284,17 +292,22 @@ public final class L014GmPetitionService {
     if (!L014PetitionStoreSupport.tableExists(conn, "p9_tickets")) {
       throw new IllegalArgumentException("Petition not found: " + ticketId);
     }
+    boolean hasChar = L014PetitionStoreSupport.tableExists(conn, "game_character");
+    String accExpr = hasChar ? "COALESCE(c.account_id, 0)" : "0";
+    String charJoin = hasChar ? " LEFT JOIN game_character c ON c.id=t.owner" : "";
     String sql =
-        "SELECT t.id, t.owner, COALESCE(s.status,'OPEN'), COALESCE(s.resolution,''), "
+        "SELECT t.id, t.owner, " + accExpr + ", COALESCE(s.status,'OPEN'), COALESCE(s.resolution,''), "
             + "COALESCE(s.updated_at, t.created) "
-            + "FROM p9_tickets t LEFT JOIN p9_petition_status s ON s.ticket_id=t.id WHERE t.id=?";
+            + "FROM p9_tickets t" + charJoin
+            + " LEFT JOIN p9_petition_status s ON s.ticket_id=t.id WHERE t.id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, ticketId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new IllegalArgumentException("Petition not found: " + ticketId);
         }
-        return new TicketState(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getString(4), rs.getLong(5));
+        return new TicketState(
+            rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4), rs.getString(5), rs.getLong(6));
       }
     }
   }
@@ -344,18 +357,25 @@ public final class L014GmPetitionService {
   }
 
   private static void upsertReceipt(
-      Connection conn, long ticketId, long characterId, String note, long now) throws SQLException {
+      Connection conn, long ticketId, long characterId, String receiptStatus, String note, long now)
+      throws SQLException {
     String sql =
-        "INSERT INTO l014_petition_receipt(ticket_id,character_id,gm_note,resolved_at,delivered_at) "
-            + "VALUES(?,?,?,?,NULL) "
+        "INSERT INTO l014_petition_receipt"
+            + "(ticket_id,character_id,gm_note,resolved_at,delivered_at,receipt_status,revision) "
+            + "VALUES(?,?,?,?,NULL,?,1) "
             + "ON CONFLICT(ticket_id) DO UPDATE SET gm_note=excluded.gm_note,"
-            + "resolved_at=excluded.resolved_at,delivered_at=NULL "
-            + "WHERE l014_petition_receipt.delivered_at IS NULL";
+            + "resolved_at=excluded.resolved_at,delivered_at=NULL,"
+            + "receipt_status=excluded.receipt_status,"
+            + "revision=l014_petition_receipt.revision+1 "
+            + "WHERE l014_petition_receipt.delivered_at IS NULL "
+            + "OR excluded.receipt_status='CLOSED' "
+            + "OR l014_petition_receipt.receipt_status!=excluded.receipt_status";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, ticketId);
       ps.setLong(2, characterId);
       ps.setString(3, note);
       ps.setLong(4, now);
+      ps.setString(5, receiptStatus);
       ps.executeUpdate();
     }
   }

@@ -57,7 +57,10 @@ public final class L014GmPetitionWorkbenchTest {
       PagedResult<ReportDto> r = L014GmPetitionService.listReports(db, null, null, 20, 0);
       check(r.items().isEmpty() && r.totalCount() == 0, "empty DB returns 0 reports");
       check(L014PetitionReceiptNotifier.peekPendingReceipts(db, 101L).isEmpty(), "empty DB returns 0 pending");
-      check(L014PetitionReceiptNotifier.deliverPendingReceipts(db, 101L, null).isEmpty(), "empty DB delivers 0");
+      check(L014PetitionReceiptNotifier.deliverPendingReceipts(db, 101L, frame -> {}).isEmpty(), "empty DB delivers 0");
+      expectThrows(IllegalArgumentException.class,
+          () -> L014PetitionReceiptNotifier.deliverPendingReceipts(db, 101L, null),
+          "null frameSender must be rejected");
       try (Connection conn = db.open()) {
         check(scalar(conn, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name LIKE 'l014_%'") == 0,
             "read-only paths must not create l014 tables");

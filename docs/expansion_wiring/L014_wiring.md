@@ -242,14 +242,16 @@ LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/tc:server-source/build/server.jar:$(echo 
 
 - 所有代码严格隔离于 `org.jfzr.expansion.l014`：
   - `L014InputSanitizer.java`：文本控制字符净化、结单备注校验（禁控制字符、最大 500 字符）、CSV 防公式注入（前置 `'` 逃逸 `= + - @`）与 JSON 转义导出。
-  - `L014GmPetitionService.java`：只读分页筛选（`listPetitions` / `listReports`）与原子审理结单（`resolvePetition`）。
-  - `L014PetitionReceiptNotifier.java`：角色登录/城镇刷新时拉取未投递回执，事务内标记 `delivered_at` 并以纯文本 S2C 系统公告帧（`S2C_ANNONCE_WORLD_NOTICE`）下发。
+  - `L014GmPetitionService.java`：只读分页筛选（`listPetitions` / `listReports`）与原子审理结单（`resolvePetition`）；当工单从非 `CLOSED` 状态跃迁为 `CLOSED` 时，在同一 `WriteTxn.withFiveSecondWait` 写事务内调用 `L014PetitionGuardService.decrementAccountOpenCountInTxn` 原子扣减 `l014_petition_account_quota.open_count`（下限 0，重复结单幂等不重复扣减）。
+  - `L014PetitionReceiptNotifier.java`：角色登录/城镇刷新时先只读拉取未投递回执，逐条通过非空 `frameSender` 发送纯文本 S2C 系统通知帧（`0x2DBC`），仅对发送成功且未抛异常的回执 ID 在 `WriteTxn.withFiveSecondWait` 内按 `revision` 提交 `delivered_at`，断线或发包异常时保留未投递态以便重连补发。
 - **零修改禁区**：未修改 `AdminControlPlane.java`、`ConsoleData.java`、`LiveGmOperator.java`、`GmCommunityOperations.java`、`AdminDbConsole.java`、`AchievementAndPetitionService.java`、`MailService.java` 及 `MailEscrow.java`。
 
-## 2. 数据库表结构（自动幂等建表，仅在写路径触发）
+## 2. 数据库表结构（自动幂等建表与列升级，仅在写路径触发）
 
 - `l014_gm_petition_audit`：记录每次 GM 审理操作的 `audit_id`、`ticket_id`、`gm_account_id`、`previous_status`、`new_status`、`resolution_note`、`resolved_at`。
-- `l014_petition_receipt`：记录玩家待投递回执 `(ticket_id PRIMARY KEY, character_id, gm_note, resolved_at, delivered_at)`，配套索引 `idx_l014_receipt_char_pending(character_id, delivered_at)`。
+- `l014_petition_receipt`：记录玩家待投递回执 `(ticket_id PRIMARY KEY, character_id, gm_note, resolved_at, delivered_at, receipt_status, revision)`，配套索引 `idx_l014_receipt_char_pending(character_id, delivered_at)`。
+  - 兼容升级：`L014PetitionStoreSupport.ensureSchema` 对既有 5 列老表自动幂等补充 `receipt_status` 与 `revision`。
+  - 终态重置：`IN_REVIEW` 回执投递后，工单再次跃迁至 `CLOSED` 时强制更新 `gm_note`、`resolved_at`、`receipt_status='CLOSED'`、`revision=revision+1` 并将 `delivered_at` 重置为 `NULL`，保证终态回复必达。
 - 历史存量兼容：`listPetitions` 与 `resolvePetition` 均对 `p9_tickets` 使用 `LEFT JOIN p9_petition_status`，缺失状态行的存量工单默认视为 `OPEN`。
 
 ## 3. 次日挂载到 `AdminControlPlane` 的 2 行路由注册
@@ -263,14 +265,32 @@ if (post && path.equals("/api/l014/petitions/resolve")) { reply(httpExchange, 20
 
 > 若需同时暴露举报列表，可按同样模式挂载 `GET /api/l014/reports -> L014GmPetitionService.listReports(...)`。
 
-## 4. 玩家登录/城镇刷新回执挂载点
+## 4. 玩家登录/城镇刷新回执挂载点与 `0x2DBC` 协议兼容说明
 
-在角色进入城镇或刷新城镇快照时调用（不触碰 `MailService.java`）：
+### 4.1 登录与城镇刷新钩子接线点
+
+在以下两个会话就绪钩子点调用（必须传入非空 `frameSender`，不触碰 `MailService.java`）：
+1. **角色登录入城完成钩子**（如 `TownService` / `SessionLogin` 完成角色进入城镇并发送初始快照之后）。
+2. **城镇状态刷新钩子**（如城镇快照刷新 / 重连恢复会话后）。
 
 ```java
 L014PetitionReceiptNotifier.deliverPendingReceipts(
     db, characterId, frame -> gameContext.sendPacket(session, frame));
 ```
+
+- **发包顺序保证**：`deliverPendingReceipts` 先在无 DB 写锁状态下只读拉取待投递回执并逐条调用 `frameSender.accept(frame)`；若 `frameSender` 为 `null` 则立即抛出 `IllegalArgumentException`，若发送过程抛异常则仅对已成功发送的回执提交 `delivered_at`，失败项保持 `delivered_at IS NULL`，玩家重连或下次城镇刷新自动补发。
+
+### 4.2 `0x2DBC` 协议字段兼容注释与替代通道
+
+- 当前 `L014PetitionReceiptNotifier.buildPlainTextNoticeFrame` 使用 `0x2DBC`（`AnnonceSystem::WorldNoticeByUser`），通过 `P12BinaryWireCodec.encodeS2c` **显式填充全部 7 个线层字段**，避免客户端反序列化缺字段错位：
+  - `Type = 2`（`SYSTEM_GM_NOTICE`，与玩家事件 `Type = 1` 隔离）
+  - `PlayerID = "GM"`
+  - `Level = 1`
+  - `TargetItemName = "[GM工单回执 #<ticketId>] <sanitizedNote>"`（承载纯文本回执内容）
+  - `Result = 0`
+  - `LinkItemRdbSerial = 0`
+  - `Gold = 0`
+- **客户端模板兼容提示**：若目标客户端对 `0x2DBC` 的 `TargetItemName` 强制套用强化/掉落物品模板，可在次日集成窗口无缝改走标准系统通知通道 `0x4E4A`（`InventorySystem::BroadcastToWorld`，`ChannelName = "SYSTEM_NOTICE"`、`PlayerId = "GM"`、`Message = noticeText`、`PremiumType = ""`、`SenderVipStepType = 0`，参见 `L019S2cFrameCodec.encodeSystemBroadcastToWorld`），上层回执投递与事务状态机无需改动。
 
 ## 5. 本地验证命令
 
@@ -278,10 +298,15 @@ L014PetitionReceiptNotifier.deliverPendingReceipts(
 JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
 javac --release 21 -encoding UTF-8 -sourcepath server-source/src/test/java \
   -cp "server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)" \
-  -d /tmp/l014_tc server-source/src/test/java/org/jfzr/expansion/L014GmPetitionWorkbenchTest.java
+  -d /tmp/l014_tc \
+  server-source/src/test/java/org/jfzr/expansion/L014GmPetitionWorkbenchTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L014GmWorkbenchAndReceiptTest.java
 LC_ALL=C.UTF-8 java -Xmx512m \
   -cp "/tmp/l014_tc:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)" \
   org.jfzr.expansion.L014GmPetitionWorkbenchTest
+LC_ALL=C.UTF-8 java -Xmx512m \
+  -cp "/tmp/l014_tc:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)" \
+  org.jfzr.expansion.L014GmWorkbenchAndReceiptTest
 ```
 
 ---
