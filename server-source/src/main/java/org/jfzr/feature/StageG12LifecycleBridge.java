@@ -263,7 +263,11 @@ public final class StageG12LifecycleBridge {
     }
     String stageId = row.stageId() == null ? "" : row.stageId().trim();
     if (stageId.isEmpty()) {
-      return claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
+      boolean claimed = claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
+      if (claimed) {
+        StageLobbyStateStore.closeActiveRoomsForHost(dao, row.characterId());
+      }
+      return claimed;
     }
     int clearedSectors = deriveClearedSectors(row.difficulty());
     long clearTimeMs = row.clearTimeSec() > 0.0 ? Math.max(1L, Math.round(row.clearTimeSec() * 1000.0)) : 0L;
@@ -308,8 +312,11 @@ public final class StageG12LifecycleBridge {
           dao, row.characterId(), stageId, clearedSectors, Math.max(1, classType), clearTimeMs);
     }
     boolean claimed = claimSyncCursor(dao, row.characterId(), row.runId(), nowMs);
-    if (claimed && isArena) {
-      dao.incrementProgressionLevel(row.characterId(), "arena_clear_count", stageId, 1);
+    if (claimed) {
+      if (isArena) {
+        dao.incrementProgressionLevel(row.characterId(), "arena_clear_count", stageId, 1);
+      }
+      StageLobbyStateStore.closeActiveRoomsForHost(dao, row.characterId());
     }
     return claimed;
   }

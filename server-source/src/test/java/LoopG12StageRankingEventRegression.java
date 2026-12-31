@@ -2655,6 +2655,167 @@ public final class LoopG12StageRankingEventRegression {
     }
   }
 
+  private static void verifyWatchSessionSweepAndAutoClose() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-loop-g12-watch-sweep-");
+    Path dbPath = dir.resolve("watch_sweep.db");
+    Database sdb = new Database(dbPath.toString());
+    EmbeddedChannel hostCh = new EmbeddedChannel();
+    EmbeddedChannel watchCh = new EmbeddedChannel();
+    EmbeddedChannel switchCh = new EmbeddedChannel();
+    try {
+      seedWatchSweepSchema(sdb);
+      P12WaveStateDao sdao = new P12WaveStateDao(sdb);
+      Instant t0 = Instant.parse("2026-12-30T10:00:00Z");
+      StageLobbyStateStore.useClock(Clock.fixed(t0, ZoneOffset.UTC));
+      verifyRevokedSessionSweepAndCharSwitch(sdb, sdao, t0, switchCh);
+      verifyClearSyncTownReturnAndUnavailableForget(sdb, sdao, hostCh, watchCh);
+    } finally {
+      StageLobbyStateStore.resetClock();
+      for (int id : new int[] {911, 912, 913, 914, 915, 916, 921, 922}) {
+        StageLobbyStateStore.forgetSession(id);
+      }
+      hostCh.finishAndReleaseAll();
+      watchCh.finishAndReleaseAll();
+      switchCh.finishAndReleaseAll();
+      P12WaveRouter.shutdownBatchEngine(sdb);
+      sdb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void seedWatchSweepSchema(Database sdb) throws Exception {
+    try (Connection conn = sdb.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character ("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, class_id INTEGER, level INTEGER)");
+      st.execute(
+          "INSERT INTO game_character VALUES "
+              + "(911, 9911, 'SweepHost', 1, 70), (912, 9912, 'SweepWatch', 2, 70), "
+              + "(921, 9921, 'ClearHost', 3, 70), (922, 9922, 'ClearWatch', 4, 70)");
+      st.execute(
+          "CREATE TABLE stage_clear_commit("
+              + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, "
+              + "difficulty TEXT NOT NULL, clear_time_sec REAL NOT NULL, clear_exp INTEGER NOT NULL, "
+              + "clear_gold INTEGER NOT NULL, body_hash TEXT NOT NULL, "
+              + "committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+              + "PRIMARY KEY(character_id, run_id))");
+    }
+  }
+
+  private static void verifyRevokedSessionSweepAndCharSwitch(
+      Database sdb, P12WaveStateDao sdao, Instant t0, EmbeddedChannel switchCh) {
+    Session revokedHost = makeSession(911, 9911L, 9110, "SweepHost");
+    revokedHost.currentStage("Ep05Stage01");
+    Session revokedWatch = makeSession(912, 9912L, 9120, "SweepWatch");
+    Session offlineKeep = makeSession(913, 9913L, 9130, "OfflineKeep");
+    StageLobbyStateStore.observeSession(revokedHost);
+    StageLobbyStateStore.observeSession(offlineKeep);
+    StageLobbyStateStore.registerWatchableRoom(sdao, 9110L, 911, 0x3311, "Sector01", 2, 0, false);
+    dispatchAndDecode(
+        sdb, revokedWatch, P12CombatStageService.OP_WATCH_STAGE, new PacketWriter().u32(9110).toByteArray());
+    check(StageLobbyStateStore.isHostSessionTracked(911)
+        && StageLobbyStateStore.spectatorsForRoom(9110L).contains(912),
+        "主机与观战者初始均已登记");
+
+    revokedHost.revoke();
+    revokedWatch.revoke();
+    StageLobbyStateStore.purgeExpiredWatchableRooms(sdao, t0.toEpochMilli());
+    check(!StageLobbyStateStore.isHostSessionTracked(911)
+        && StageLobbyStateStore.spectatorsForRoom(9110L).isEmpty()
+        && StageLobbyStateStore.spectatorSessionsForRoom(9110L).isEmpty(),
+        "purgeExpiredWatchableRooms 清扫已 revoke 的房主与观战者会话");
+    check(StageLobbyStateStore.isHostSessionTracked(913),
+        "离线单测 Session(channel==null 且未 revoke) 不得被误清扫");
+
+    Session switchSession = new Session("g12-switch-914", switchCh, null);
+    switchSession.characterId(914);
+    StageLobbyStateStore.observeSession(switchSession);
+    check(StageLobbyStateStore.isHostSessionTracked(914), "切角前旧 characterId 已跟踪");
+    switchSession.characterId(915);
+    StageLobbyStateStore.observeSession(switchSession);
+    check(!StageLobbyStateStore.isHostSessionTracked(914)
+        && StageLobbyStateStore.isHostSessionTracked(915),
+        "同一 Session 切角后 observeSession 自动清理旧 characterId");
+
+    switchSession.revoke();
+    StageLobbyStateStore.useClock(Clock.fixed(t0.plusMillis(60_000L), ZoneOffset.UTC));
+    StageLobbyStateStore.observeSession(makeSession(916, 9916L, 9160, "TriggerSweep"));
+    check(!StageLobbyStateStore.isHostSessionTracked(915),
+        "observeSession 周期清扫移除已 revoke 的滞留会话");
+  }
+
+  private static void verifyClearSyncTownReturnAndUnavailableForget(
+      Database sdb, P12WaveStateDao sdao, EmbeddedChannel hostCh, EmbeddedChannel watchCh)
+      throws Exception {
+    Session host = new Session("g12-clear-host", hostCh, null);
+    host.characterId(921);
+    host.accountId(9921L);
+    host.playerSerial(9210);
+    host.account("ClearHost");
+    host.currentStage("Ep05Stage01");
+    Session watcher = new Session("g12-clear-watch", watchCh, null);
+    watcher.characterId(922);
+    watcher.accountId(9922L);
+    watcher.playerSerial(9220);
+    watcher.account("ClearWatch");
+    byte[] watchBody = new PacketWriter().u32(9210).toByteArray();
+
+    // 1. stage_clear_commit 同步通关自动关闭活动观战房
+    StageLobbyStateStore.observeSession(host);
+    StageLobbyStateStore.registerWatchableRoom(sdao, 9210L, 921, 0x4411, "Sector01", 3, 0, false);
+    dispatchAndDecode(sdb, watcher, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+    drainChannelPackets(watchCh);
+    try (Connection conn = sdb.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT INTO stage_clear_commit "
+              + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) "
+              + "VALUES (921, 'run-watch-clear-1', 'Ep05Stage01', 'MASTER', 22.0, 1500, 900, 'h-wc1')");
+    }
+    int synced = StageG12LifecycleBridge.syncPendingClearsForCharacter(sdao, 921, null);
+    check(synced == 1 && "CLOSED".equals(readWatchRoomState(sdb, 9210L))
+        && StageLobbyStateStore.spectatorsForRoom(9210L).isEmpty(),
+        "stage_clear_commit 同步通关后自动关闭房主活动观战房");
+    checkOnlineWatchRejected(sdb, watcher, watchBody, "通关同步关房后 0xB88A 观战被拒");
+
+    // 2. 房主回城后发送 StageMisc 请求自动关闭活动观战房（分别覆盖城镇场景名与 villageEntry 标记）
+    StageLobbyStateStore.registerWatchableRoom(sdao, 9210L, 921, 0x4411, "Sector01", 3, 0, false);
+    dispatchAndDecode(sdb, watcher, P12CombatStageService.OP_WATCH_STAGE, watchBody);
+    drainChannelPackets(watchCh);
+    host.currentStage("Ep01Village01");
+    dispatchAndDecode(sdb, host, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+    check("CLOSED".equals(readWatchRoomState(sdb, 9210L))
+        && StageLobbyStateStore.spectatorsForRoom(9210L).isEmpty(),
+        "房主进入城镇场景后 StageMisc 请求自动关闭活动观战房");
+    checkOnlineWatchRejected(sdb, watcher, watchBody, "城镇场景自动关房后 0xB88A 观战被拒");
+
+    host.currentStage("");
+    host.villageEntry(true);
+    StageLobbyStateStore.registerWatchableRoom(sdao, 9210L, 921, 0x4411, "Sector01", 3, 0, false);
+    P12CombatStageService.handleWave1(
+        sdao,
+        921,
+        host,
+        "StageSystem",
+        new Packet(P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]),
+        new LinkedHashMap<>());
+    check("CLOSED".equals(readWatchRoomState(sdb, 9210L)),
+        "房主 villageEntry=true 时 StageMisc 自动关闭活动观战房");
+
+    // 3. isHostUnavailableForWatch 关房时顺带 forgetSession
+    host.villageEntry(false);
+    host.currentStage("Ep05Stage01");
+    StageLobbyStateStore.observeSession(host);
+    StageLobbyStateStore.registerWatchableRoom(sdao, 9210L, 921, 0x4411, "Sector01", 3, 0, false);
+    hostCh.close().syncUninterruptibly();
+    checkOnlineWatchRejected(sdb, watcher, watchBody, "断线房主触发关房并拒绝观战");
+    check("CLOSED".equals(readWatchRoomState(sdb, 9210L))
+        && !StageLobbyStateStore.isHostSessionTracked(921),
+        "isHostUnavailableForWatch 关房后顺带 forgetSession");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-loop-g12-");
     Path dbPath = dir.resolve("g12.db");
@@ -2675,6 +2836,7 @@ public final class LoopG12StageRankingEventRegression {
       verifyHuntingSessionTtlWhitelistAndAuthoritativeRewards();
       verifyRechallengeFatigueResetWatchCleanupAndGuidePopup();
       verifyWatchLifecycleAdmissionAndLoadEnd();
+      verifyWatchSessionSweepAndAutoClose();
       System.out.println("{\"loopG12Assertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
