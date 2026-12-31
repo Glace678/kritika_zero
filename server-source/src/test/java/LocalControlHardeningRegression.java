@@ -2,10 +2,17 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -41,6 +48,8 @@ public final class LocalControlHardeningRegression {
       verifyCloseSkipsOversizedStateFileWithoutOom(tempDir);
       verifyCloseSkipsSymlinkStateFileWithoutDeletingTarget(tempDir);
       verifyCloseSkipsFifoStateFileWithoutBlocking(tempDir);
+      verifyClosePreservesReplacedLockFile(tempDir);
+      verifyCloseDoesNotDeleteLockRecreatedAfterUnlock(tempDir);
       System.out.println("PASS LocalControlHardeningRegression");
     } finally {
       deleteRecursively(tempDir);
@@ -330,6 +339,96 @@ public final class LocalControlHardeningRegression {
     if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
       throw new AssertionError("Lock file should be cleaned up after skipping FIFO state file");
     }
+  }
+
+  private static void verifyClosePreservesReplacedLockFile(Path root) throws Exception {
+    if (!POSIX) {
+      return;
+    }
+    List<String> warnings = new CopyOnWriteArrayList<>();
+    Logger julLogger = Logger.getLogger("org.jfzr.LocalControl");
+    Handler capture = createWarningCapture(warnings);
+    julLogger.addHandler(capture);
+    try {
+      Path state = root.resolve("replaced-lock-state.json");
+      Path lockPath = state.resolveSibling(state.getFileName() + ".lock");
+      var control = newLocalControl(state, () -> {});
+
+      // Simulate directory entry replacement: unlink old inode and create a new .lock file.
+      Files.delete(lockPath);
+      Files.writeString(lockPath, "new-instance-lock", StandardCharsets.UTF_8);
+
+      control.close();
+
+      if (!Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+        throw new AssertionError("close() deleted replaced .lock file belonging to another instance");
+      }
+      String content = Files.readString(lockPath, StandardCharsets.UTF_8);
+      if (!"new-instance-lock".equals(content)) {
+        throw new AssertionError("Replaced .lock file content was altered: " + content);
+      }
+      boolean sawSkipWarning =
+          warnings.stream().anyMatch(w -> w.contains("skipped replaced lock file"));
+      if (!sawSkipWarning) {
+        throw new AssertionError("Expected cleanup WARNING for replaced lock file; warnings=" + warnings);
+      }
+    } finally {
+      julLogger.removeHandler(capture);
+    }
+  }
+
+  private static void verifyCloseDoesNotDeleteLockRecreatedAfterUnlock(Path root) throws Exception {
+    Path state = root.resolve("recreated-lock-state.json");
+    Path lockPath = state.resolveSibling(state.getFileName() + ".lock");
+    var control = newLocalControl(state, () -> {});
+
+    Field ownershipField = control.getClass().getDeclaredField("ownership");
+    ownershipField.setAccessible(true);
+    FileChannel realOwnership = (FileChannel) ownershipField.get(control);
+    ownershipField.set(control, new OnCloseRecreatingLockChannel(realOwnership, lockPath));
+
+    control.close();
+
+    if (!Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("close() deleted new .lock file created after ownership.close()");
+    }
+    String content = Files.readString(lockPath, StandardCharsets.UTF_8);
+    if (!"recreated-after-unlock".equals(content)) {
+      throw new AssertionError("Recreated .lock file content was altered: " + content);
+    }
+  }
+
+  private static final class OnCloseRecreatingLockChannel extends FileChannel {
+    private final FileChannel delegate;
+    private final Path lockPath;
+
+    private OnCloseRecreatingLockChannel(FileChannel delegate, Path lockPath) {
+      this.delegate = delegate;
+      this.lockPath = lockPath;
+    }
+
+    @Override
+    protected void implCloseChannel() throws IOException {
+      delegate.close();
+      Files.writeString(lockPath, "recreated-after-unlock", StandardCharsets.UTF_8);
+    }
+
+    @Override public int read(ByteBuffer dst) throws IOException { return delegate.read(dst); }
+    @Override public long read(ByteBuffer[] dsts, int offset, int length) throws IOException { return delegate.read(dsts, offset, length); }
+    @Override public int write(ByteBuffer src) throws IOException { return delegate.write(src); }
+    @Override public long write(ByteBuffer[] srcs, int offset, int length) throws IOException { return delegate.write(srcs, offset, length); }
+    @Override public long position() throws IOException { return delegate.position(); }
+    @Override public FileChannel position(long newPosition) throws IOException { return delegate.position(newPosition); }
+    @Override public long size() throws IOException { return delegate.size(); }
+    @Override public FileChannel truncate(long size) throws IOException { return delegate.truncate(size); }
+    @Override public void force(boolean metaData) throws IOException { delegate.force(metaData); }
+    @Override public long transferTo(long position, long count, WritableByteChannel target) throws IOException { return delegate.transferTo(position, count, target); }
+    @Override public long transferFrom(ReadableByteChannel src, long position, long count) throws IOException { return delegate.transferFrom(src, position, count); }
+    @Override public int read(ByteBuffer dst, long position) throws IOException { return delegate.read(dst, position); }
+    @Override public int write(ByteBuffer src, long position) throws IOException { return delegate.write(src, position); }
+    @Override public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException { return delegate.map(mode, position, size); }
+    @Override public FileLock lock(long position, long size, boolean shared) throws IOException { return delegate.lock(position, size, shared); }
+    @Override public FileLock tryLock(long position, long size, boolean shared) throws IOException { return delegate.tryLock(position, size, shared); }
   }
 
   private static void assertConstructionFailsWithIOException(Path path, String label)
