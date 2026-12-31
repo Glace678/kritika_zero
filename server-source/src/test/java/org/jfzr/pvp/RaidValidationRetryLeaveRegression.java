@@ -172,6 +172,11 @@ public final class RaidValidationRetryLeaveRegression {
     seedPendingInviteAndRequester(dao, raidSerial, 102, 103);
     assertRejectedEntry(sendAnswerRequesterInvite(dao, 102, raidSerial, 1),
         RaidInstanceService.COND_LEVEL_TOO_LOW, "stale invite 0x6B4A low level");
+    seedPendingInvite(dao, raidSerial, 103);
+    assertRejectedEntry(sendAnswerRequesterInvite(dao, 103, raidSerial, 1),
+        RaidInstanceService.COND_OVERPOWER_TOO_LOW, "stale invite 0x6B4A low OverPower");
+    check(queryInt(dao, "SELECT count(*) FROM raid_join_requester WHERE character_id=103") == 1,
+        "rejected 0x6B4A preserves existing requester row");
     assertRejectedEntry(sendAnswerJoin(dao, 101, 103L, 1),
         RaidInstanceService.COND_OVERPOWER_TOO_LOW, "stale requester 0xFD46 low OverPower");
     check(queryInt(dao, "SELECT count(*) FROM raid_member WHERE raid_serial=" + raidSerial
@@ -180,6 +185,10 @@ public final class RaidValidationRetryLeaveRegression {
         "0xFD46 reject branch cleans stale requester regardless of threshold");
     check(queryInt(dao, "SELECT count(*) FROM raid_join_requester WHERE character_id=103") == 0,
         "stale requester 103 removed on reject");
+    check(Integer.valueOf(0).equals(sendAnswerRequesterInvite(dao, 102, raidSerial, 0).get("Result")),
+        "0x6B4A decline branch succeeds regardless of threshold");
+    check(queryInt(dao, "SELECT count(*) FROM raid_join_invite WHERE target_character_id=102") == 0,
+        "declined invite 102 removed");
 
     // 4) 达标角色经 0xE520 -> 0xFD46 与 0x490E -> 0x6B4A 正常入团，降超能后开团被拒，恢复后成功开团
     verifyQualifiedFlowsAndStartPowerDrop(dao, raidSerial);
@@ -192,6 +201,8 @@ public final class RaidValidationRetryLeaveRegression {
       throws Exception {
     check(Integer.valueOf(0).equals(sendRegisterRequester(dao, 105, "ABYSS_RAID", 2).get("Result")),
         "qualified 105 registered via 0xE520");
+    check(Integer.valueOf(0).equals(sendJoinRaid(dao, 105, raidSerial).get("Result")),
+        "qualified 105 applied to raid via OP_REQ_JOIN_RAID");
     check(Integer.valueOf(0).equals(sendAnswerJoin(dao, 101, 105L, 1).get("Result")),
         "qualified 105 approved via 0xFD46");
     check(Integer.valueOf(0).equals(sendInviteRequester(dao, 101, 106L).get("Result")),
@@ -213,8 +224,16 @@ public final class RaidValidationRetryLeaveRegression {
     check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raidSerial)),
         "raid stays RECRUITING after OverPower drop rejection");
 
-    // 恢复 105 的战力后正常开团
+    // 恢复 105 战力但调低 106 等级至低于门槛，开团同样必须被拒绝
     updateCombatPower(dao, 105, 18000L);
+    updateCharacterLevel(dao, 106, 45);
+    assertRejectedEntry(sendSimpleOp(dao, 101, RaidInstanceService.OP_START_RAID),
+        RaidInstanceService.COND_LEVEL_TOO_LOW, "OP_START_RAID after level drop");
+    check("RECRUITING".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raidSerial)),
+        "raid stays RECRUITING after level drop rejection");
+
+    // 恢复 106 等级后正常开团
+    updateCharacterLevel(dao, 106, 68);
     check(Integer.valueOf(0).equals(sendSimpleOp(dao, 101, RaidInstanceService.OP_START_RAID).get("Result")),
         "OP_START_RAID succeeds once all members meet thresholds");
     check("IN_PROGRESS".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raidSerial)),
@@ -596,6 +615,15 @@ public final class RaidValidationRetryLeaveRegression {
     }
   }
 
+  private static void seedPendingInvite(P12WaveStateDao dao, int raidSerial, int inviteTargetId)
+      throws Exception {
+    long now = System.currentTimeMillis();
+    try (Connection conn = dao.database().open()) {
+      RaidInstanceStore.upsertJoinInvite(
+          conn, raidSerial, inviteTargetId, 101, 101L, "QualLead", "ABYSS_RAID", now, now + 60_000L);
+    }
+  }
+
   private static void updateCombatPower(P12WaveStateDao dao, int characterId, long combatPower)
       throws Exception {
     try (Connection conn = dao.database().open();
@@ -607,11 +635,30 @@ public final class RaidValidationRetryLeaveRegression {
     }
   }
 
+  private static void updateCharacterLevel(P12WaveStateDao dao, int characterId, int level)
+      throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "UPDATE game_character SET level=? WHERE id=?")) {
+      ps.setInt(1, level);
+      ps.setInt(2, characterId);
+      check(ps.executeUpdate() == 1, "updated level for " + characterId);
+    }
+  }
+
   private static void assertRejectedEntry(
       Map<String, Object> reply, int expectedCondition, String label) {
     check(Integer.valueOf(1).equals(reply.get("Result")), label + " rejected with Result=1");
     check(Integer.valueOf(expectedCondition).equals(reply.get("ConditionResult")),
         label + " conditionResult=" + expectedCondition + " actual=" + reply.get("ConditionResult"));
+    check(reply.get("Message") instanceof String s && !s.isEmpty(),
+        label + " returned non-empty Message");
+    check(reply.get("RaidSystemMessage") instanceof String s && !s.isEmpty(),
+        label + " returned non-empty RaidSystemMessage");
+    if (!label.startsWith("OP_START_RAID")) {
+      check(reply.get("BlockReason") instanceof String s && !s.isEmpty(),
+          label + " returned non-empty BlockReason");
+    }
   }
 
   private static Map<String, Object> sendSimpleOp(P12WaveStateDao dao, int characterId, int opcode) {
