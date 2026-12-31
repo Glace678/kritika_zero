@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageInfoDao;
+import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.game.StageLicenseSync;
@@ -338,6 +339,7 @@ public final class StageSectorRouter {
     clientSession.stageRoom().transfers().cancel();
     float[] pos = tower.center();
     clientSession.scenePosition(pos);
+    FairPlayReportBridge.recordWarp(clientSession, pos);
     clientSession.gate().open("Tower floor transition");
     game.ctx.sendPacket(clientSession, tower.geometry(clientSession));
     game.ctx.sendPacket(clientSession, new StageBusinessFrames(game.ctx).clock());
@@ -378,7 +380,8 @@ public final class StageSectorRouter {
       StageInfoDao.Destination destination,
       StageSegmentSynthesizer.TransferPlan transferPlan) {
     float[] spawn = game.ctx.stageInfos().spawn(destination);
-    if (spawn == null || spawn.length < 5) {
+    if (spawn == null || spawn.length < 5
+        || !Float.isFinite(spawn[0]) || !Float.isFinite(spawn[1]) || !Float.isFinite(spawn[2])) {
       log.warn("[Game] Missing spawn geometry for {}/{}/{}", destination.stageId(), destination.sectorId(),
           destination.gateId());
       return;
@@ -407,7 +410,9 @@ public final class StageSectorRouter {
           clientSession, CombatActionRouter.charOf(game, clientSession), spawn[0], spawn[1], spawn[2]);
     }
 
-    clientSession.scenePosition(new float[] {spawn[0], spawn[1], spawn[2]});
+    float[] spawnPos = new float[] {spawn[0], spawn[1], spawn[2]};
+    clientSession.scenePosition(spawnPos);
+    FairPlayReportBridge.recordWarp(clientSession, spawnPos);
     clientSession.sceneDirection(new float[] {spawn[3], 0.0F, spawn[4]});
     RoleEquipmentFrames.sendSetEquipment(game, clientSession, CombatActionRouter.charOf(game, clientSession), "sector equipment");
     StageBusinessFrames stageBusinessFrames = new StageBusinessFrames(game.ctx);
