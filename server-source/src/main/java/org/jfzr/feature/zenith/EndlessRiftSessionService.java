@@ -193,10 +193,21 @@ public final class EndlessRiftSessionService {
     while (true) {
       Object lock = characterLocks.computeIfAbsent(characterId, ignored -> new Object());
       synchronized (lock) {
-        if (characterLocks.get(characterId) == lock) {
+        if (characterLocks.get(characterId) != lock) {
+          continue;
+        }
+        try {
           return action.get();
+        } finally {
+          releaseIdleLock(characterId, lock);
         }
       }
+    }
+  }
+
+  private void releaseIdleLock(long characterId, Object lock) {
+    if (!sessions.containsKey(characterId)) {
+      characterLocks.remove(characterId, lock);
     }
   }
 
@@ -485,6 +496,9 @@ public final class EndlessRiftSessionService {
   }
 
   public void disconnectSession(long characterId) {
+    if (characterId <= 0L) {
+      return;
+    }
     withCharacterLock(characterId, () -> {
       sessions.remove(characterId);
       return null;
@@ -506,6 +520,9 @@ public final class EndlessRiftSessionService {
       }
     }
     if (db == null || characterId <= 0L) {
+      return Optional.empty();
+    }
+    if (!isEligibleCharacter(db, characterId, true)) {
       return Optional.empty();
     }
     MutableSession restored = loadActiveSession(db, characterId);
@@ -557,7 +574,7 @@ public final class EndlessRiftSessionService {
       return statusPacket(S2C_RIFT_ENTER, 1, null);
     }
     return withCharacterLock(characterId, () -> {
-      if (db != null && !characterExists(db, characterId)) {
+      if (db != null && !isEligibleCharacter(db, characterId, false)) {
         return statusPacket(S2C_RIFT_ENTER, 1, null);
       }
       long authoritativeWeekId = weekId > 0L ? weekId : currentUtcWeekId();
@@ -573,16 +590,64 @@ public final class EndlessRiftSessionService {
     });
   }
 
-  private static boolean characterExists(Database db, long characterId) {
-    String sql = "SELECT 1 FROM game_character WHERE id=?";
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
+  private static boolean isEligibleCharacter(
+      Database db, long characterId, boolean allowMissingCharacterTable) {
+    try (Connection conn = db.open()) {
+      if (!tableExists(conn, "game_character")) {
+        return allowMissingCharacterTable;
+      }
+      boolean hasDeleteAt = tableHasColumn(conn, "game_character", "delete_at");
+      boolean hasAccountBanned = tableExists(conn, "account") && tableHasColumn(conn, "account", "banned");
+      String sql = buildEligibilitySql(hasDeleteAt, hasAccountBanned);
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next();
+        }
       }
     } catch (SQLException failure) {
       throw new IllegalStateException("EndlessRift character lookup failed", failure);
     }
+  }
+
+  private static String buildEligibilitySql(boolean hasDeleteAt, boolean hasAccountBanned) {
+    StringBuilder sql = new StringBuilder("SELECT 1 FROM game_character gc");
+    if (hasAccountBanned) {
+      sql.append(" JOIN account a ON a.id = gc.account_id");
+    }
+    sql.append(" WHERE gc.id = ?");
+    if (hasDeleteAt) {
+      sql.append(" AND gc.delete_at IS NULL");
+    }
+    if (hasAccountBanned) {
+      sql.append(" AND COALESCE(a.banned, 0) = 0");
+    }
+    return sql.toString();
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean tableHasColumn(Connection conn, String tableName, String columnName)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT name FROM pragma_table_info(?)")) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          if (columnName.equalsIgnoreCase(rs.getString(1))) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   private RiftFloorState findActiveSessionForWeek(Database db, long characterId, long weekId) {
@@ -637,6 +702,9 @@ public final class EndlessRiftSessionService {
   }
 
   public Packet handleMove(Database db, long characterId, int dir) {
+    if (characterId <= 0L) {
+      return statusPacket(S2C_RIFT_MOVE, 1, null);
+    }
     return withCharacterLock(characterId, () -> {
       try {
         if (db != null && !sessions.containsKey(characterId)) {
@@ -652,6 +720,9 @@ public final class EndlessRiftSessionService {
   }
 
   public Packet handleProgressFloor(Database db, long characterId, int dodgeLane, boolean bossDefeated) {
+    if (characterId <= 0L) {
+      return statusPacket(S2C_RIFT_PROGRESS, 1, null);
+    }
     return withCharacterLock(characterId, () -> {
       try {
         if (db != null && !sessions.containsKey(characterId)) {
@@ -837,6 +908,9 @@ public final class EndlessRiftSessionService {
   }
 
   public Packet handleQueryStatus(Database db, long characterId) {
+    if (characterId <= 0L) {
+      return statusPacket(S2C_RIFT_STATUS, 1, null);
+    }
     return withCharacterLock(characterId, () -> {
       MutableSession s = sessions.get(characterId);
       if (s == null && db != null) {
@@ -853,21 +927,10 @@ public final class EndlessRiftSessionService {
   }
 
   public Packet handleExit(Database db, long characterId) {
-    while (true) {
-      Object lock = characterLocks.computeIfAbsent(characterId, ignored -> new Object());
-      synchronized (lock) {
-        if (characterLocks.get(characterId) != lock) {
-          continue;
-        }
-        try {
-          return handleExitLocked(db, characterId);
-        } finally {
-          if (!sessions.containsKey(characterId)) {
-            characterLocks.remove(characterId, lock);
-          }
-        }
-      }
+    if (characterId <= 0L) {
+      return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(1).u32(0).toByteArray());
     }
+    return withCharacterLock(characterId, () -> handleExitLocked(db, characterId));
   }
 
   private Packet handleExitLocked(Database db, long characterId) {
