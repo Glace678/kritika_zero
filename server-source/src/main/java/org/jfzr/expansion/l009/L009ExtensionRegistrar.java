@@ -48,9 +48,22 @@ public final class L009ExtensionRegistrar {
     return L009MentorLoginHydrator.onCharacterOnline(effective, session);
   }
 
+  public static L009BlacklistSilentGate silentGate() {
+    return L009BlacklistSilentGate.fromSystemProperties();
+  }
+
+  public static boolean isSilentGateEnabled() {
+    return L009BlacklistSilentGate.fromSystemProperties().isEnabled();
+  }
+
+  public static void invalidateBlacklistCache(long accountA, long accountB) {
+    L009BlacklistSilentGate.invalidateBlacklistCache(accountA, accountB);
+  }
+
   public static void resetForTest() {
     BOUND_CONTEXT.set(null);
     L009MentorPushBootstrap.uninstall();
+    L009BlacklistSilentGate.clearSharedBlacklistCache();
   }
 
   private static void dispatchBoundRoute(Session session, Packet packet) {

@@ -94,7 +94,7 @@ public final class L009PrivacyPresenceFilter {
   }
 
   public static boolean isEnabled() {
-    return enabled;
+    return enabled && L009BlacklistSilentGate.isMasterEnabled();
   }
 
   public static void setEnabled(boolean value) {
@@ -167,7 +167,7 @@ public final class L009PrivacyPresenceFilter {
 
   public List<Integer> purgeFriendlyRelations(
       Connection conn, long actorAccountId, long targetAccountId) throws SQLException {
-    if (!enabled || conn == null || actorAccountId <= 0L
+    if (!isEnabled() || conn == null || actorAccountId <= 0L
         || targetAccountId <= 0L || actorAccountId == targetAccountId) {
       return List.of();
     }
@@ -208,7 +208,7 @@ public final class L009PrivacyPresenceFilter {
     if (items == null || items.isEmpty() || accountExtractor == null) {
       return List.of();
     }
-    if (!enabled || viewerAccountId <= 0L) {
+    if (!isEnabled() || viewerAccountId <= 0L) {
       return List.copyOf(items);
     }
     List<T> visible = new ArrayList<>(items.size());
@@ -228,7 +228,7 @@ public final class L009PrivacyPresenceFilter {
 
   public boolean checkPartyDirectoryVisible(
       Connection conn, long viewerAccountId, Collection<Long> memberAccountIds) {
-    if (!enabled || viewerAccountId <= 0L
+    if (!isEnabled() || viewerAccountId <= 0L
         || memberAccountIds == null || memberAccountIds.isEmpty()) {
       return true;
     }
@@ -246,7 +246,7 @@ public final class L009PrivacyPresenceFilter {
   }
 
   public boolean checkTownAoiVisible(Database db, long viewerAccountId, long otherAccountId) {
-    if (!enabled || viewerAccountId <= 0L || otherAccountId <= 0L
+    if (!isEnabled() || viewerAccountId <= 0L || otherAccountId <= 0L
         || viewerAccountId == otherAccountId) {
       return true;
     }
@@ -268,7 +268,7 @@ public final class L009PrivacyPresenceFilter {
 
   public GuardDecision evaluateSocialActionGuard(
       Connection conn, long actorAccountId, long targetAccountId, int opcode) {
-    if (!enabled || actorAccountId <= 0L) {
+    if (!isEnabled() || actorAccountId <= 0L) {
       return GuardDecision.allow();
     }
     if (!tryConsumeRateQuota(actorAccountId, opcode)) {
@@ -284,7 +284,7 @@ public final class L009PrivacyPresenceFilter {
   }
 
   public boolean isMutuallyBlockedCached(Connection conn, long accountA, long accountB) {
-    if (!enabled || accountA <= 0L || accountB <= 0L || accountA == accountB) {
+    if (!isEnabled() || accountA <= 0L || accountB <= 0L || accountA == accountB) {
       return false;
     }
     Boolean cached = readCachedBlock(accountA, accountB);

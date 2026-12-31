@@ -18,11 +18,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.ChatSync;
 import org.jfzr.expansion.l009.L009BlacklistSilentGate;
 import org.jfzr.expansion.l009.L009BlacklistSilentGate.Action;
 import org.jfzr.expansion.l009.L009BlacklistSilentGate.Channel;
 import org.jfzr.expansion.l009.L009BlacklistSilentGate.GateDecision;
+import org.jfzr.expansion.l009.L009ExtensionRegistrar;
+import org.jfzr.expansion.l009.L009PrivacyPresenceFilter;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class L009BlacklistSilentGateTest {
   private static final long ACC_A = 101L;
@@ -56,6 +61,9 @@ public final class L009BlacklistSilentGateTest {
       verifyAuditTableBootstrappedAndNonBlocking(db, gate);
       verifyFailClosedOnBrokenConnection(db, gate);
       verifyDisableSwitchForRollback(db);
+      verifyMasterAndSubSwitchHierarchy(db);
+      verifySharedCacheInvalidationWithPrivacyFilter(db);
+      verifyBaselineAdaptersAndAllChannelIndistinguishability(db);
       System.out.println("L009BlacklistSilentGateTest OK");
     } finally {
       deleteRecursively(tempDir);
@@ -274,6 +282,126 @@ public final class L009BlacklistSilentGateTest {
       assertAllowed(disabled.evaluatePartyJoin(conn, BOB_MAIN, List.of(ALICE_MAIN)), Channel.PARTY_JOIN);
       assertAllowed(disabled.evaluateTradeRequest(conn, BOB_MAIN, "AliceMain"), Channel.TRADE_REQUEST);
       assertAllowed(disabled.evaluateSocialApply(conn, ACC_B, ACC_A), Channel.SOCIAL_APPLY);
+    }
+  }
+
+  private static void verifyMasterAndSubSwitchHierarchy(Database db) throws Exception {
+    try (Connection conn = db.open()) {
+      // 1. 主开关关闭 + 子开关开启 => 强制关闭（含静默闸门、统一门面与隐私过滤层）
+      System.setProperty(L009BlacklistSilentGate.MASTER_ENABLED_PROPERTY, "false");
+      System.setProperty(L009BlacklistSilentGate.ENABLED_PROPERTY, "true");
+      check(!L009BlacklistSilentGate.fromSystemProperties().isEnabled(),
+          "master=false must force silent gate disabled even if sub=true");
+      check(!L009BlacklistSilentGate.DEFAULT.isEnabled(),
+          "DEFAULT instance must obey master=false");
+      check(!L009ExtensionRegistrar.isSilentGateEnabled(),
+          "L009ExtensionRegistrar must report disabled when master=false");
+      check(!L009PrivacyPresenceFilter.isEnabled(),
+          "L009PrivacyPresenceFilter must back off when master=false");
+      assertAllowed(L009BlacklistSilentGate.gateWhisper(db, BOB_ALT, "AliceAlt", true), Channel.WHISPER);
+      assertAllowed(L009BlacklistSilentGate.gateTradeBegin(conn, BOB_ALT, "AliceMain"), Channel.TRADE_REQUEST);
+      assertAllowed(L009BlacklistSilentGate.gateSocialApply(conn, ACC_B, ACC_A), Channel.SOCIAL_APPLY);
+
+      // 2. 主开关关闭 + 子开关关闭 => 强制关闭
+      System.setProperty(L009BlacklistSilentGate.ENABLED_PROPERTY, "false");
+      check(!L009BlacklistSilentGate.fromSystemProperties().isEnabled(),
+          "master=false & sub=false must stay disabled");
+
+      // 3. 主开关开启 + 子开关关闭 => 仅静默闸门精细关闭，隐私过滤层保持开启
+      System.setProperty(L009BlacklistSilentGate.MASTER_ENABLED_PROPERTY, "true");
+      System.setProperty(L009BlacklistSilentGate.ENABLED_PROPERTY, "false");
+      check(!L009BlacklistSilentGate.fromSystemProperties().isEnabled(),
+          "master=true & sub=false must disable silent gate");
+      check(!L009ExtensionRegistrar.isSilentGateEnabled(),
+          "facade must reflect sub-switch false");
+      check(L009PrivacyPresenceFilter.isEnabled(),
+          "privacy filter must remain enabled when master=true");
+      assertAllowed(L009BlacklistSilentGate.gatePartyJoin(db, BOB_ALT, List.of(ALICE_MAIN)), Channel.PARTY_JOIN);
+
+      // 4. 主开关开启 + 子开关开启 => 恢复拦截
+      System.setProperty(L009BlacklistSilentGate.ENABLED_PROPERTY, "true");
+      check(L009BlacklistSilentGate.fromSystemProperties().isEnabled(),
+          "master=true & sub=true must enable silent gate");
+      check(L009ExtensionRegistrar.isSilentGateEnabled(),
+          "facade must report enabled when both switches are true");
+      assertSilentDrop(L009BlacklistSilentGate.gateWhisper(db, BOB_ALT, "AliceAlt", true), Channel.WHISPER);
+      assertSilentSwallowOk(L009BlacklistSilentGate.gateSocialApply(conn, ACC_B, ACC_A));
+    } finally {
+      System.clearProperty(L009BlacklistSilentGate.MASTER_ENABLED_PROPERTY);
+      System.clearProperty(L009BlacklistSilentGate.ENABLED_PROPERTY);
+    }
+  }
+
+  private static void verifySharedCacheInvalidationWithPrivacyFilter(Database db) throws Exception {
+    L009PrivacyPresenceFilter.shared().clearAllState();
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      check(!L009PrivacyPresenceFilter.isTownAoiVisible(conn, ACC_A, ACC_B),
+          "blocked pair must populate shared privacy cache as hidden");
+      st.execute("DELETE FROM p12_friend_relation WHERE relation_type='BLOCKED'");
+      check(!L009PrivacyPresenceFilter.isTownAoiVisible(conn, ACC_A, ACC_B),
+          "stale cache entry should remain before invalidation");
+      L009ExtensionRegistrar.invalidateBlacklistCache(ACC_A, ACC_B);
+      check(L009PrivacyPresenceFilter.isTownAoiVisible(conn, ACC_A, ACC_B),
+          "facade invalidateBlacklistCache must immediately clear shared cache");
+      assertAllowed(L009BlacklistSilentGate.gateSocialApply(conn, ACC_A, ACC_B), Channel.SOCIAL_APPLY);
+    } finally {
+      insertBlock(db, ALICE_MAIN, "BobMain");
+      L009BlacklistSilentGate.clearSharedBlacklistCache();
+    }
+  }
+
+  private static void verifyBaselineAdaptersAndAllChannelIndistinguishability(Database db)
+      throws Exception {
+    Session bobAltSession = new Session("s-bob-alt", null, Stage.GAME);
+    bobAltSession.characterId(BOB_ALT);
+    Session aliceAltSession = new Session("s-alice-alt", null, Stage.GAME);
+    aliceAltSession.characterId(ALICE_ALT);
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+
+    try (Connection conn = db.open()) {
+      // 1. 私聊：跨账号小号双向拉黑与离线/未知目标完全不可区分
+      GateDecision whisperBlocked = L009BlacklistSilentGate.gateWhisper(db, BOB_ALT, "AliceAlt", true);
+      GateDecision whisperOffline = L009BlacklistSilentGate.gateWhisper(db, BOB_ALT, "Charlie", false);
+      check(whisperBlocked.equals(whisperOffline), "adapter whisper blocked must equal offline");
+      check(whisperBlocked.whisperStatus() == ChatSync.Status.TARGET_OFFLINE, "whisper must return TARGET_OFFLINE");
+
+      // 2. 组队邀请与入队审批：双向拉黑静默丢弃且 wireResultCode=0（与正常受理不可区分）
+      GateDecision inviteBlocked =
+          L009BlacklistSilentGate.gatePartyInvite(db, bobAltSession, List.of(BOB_ALT), "AliceMain");
+      GateDecision joinBySession =
+          L009BlacklistSilentGate.gatePartyJoin(db, aliceAltSession, List.of(CHARLIE_MAIN, BOB_MAIN));
+      GateDecision joinById =
+          L009BlacklistSilentGate.gatePartyJoin(db, BOB_ALT, List.of(ALICE_ALT));
+      assertSilentDrop(inviteBlocked, Channel.PARTY_INVITE);
+      assertSilentDrop(joinBySession, Channel.PARTY_JOIN);
+      assertSilentDrop(joinById, Channel.PARTY_JOIN);
+      check(inviteBlocked.wireResultCode() == 0 && joinBySession.wireResultCode() == 0,
+          "party silent drop must keep wireResultCode=0");
+
+      // 3. 面对面交易（Live + 回退入口）：双向拉黑静默丢弃且 wireResultCode=0
+      GateDecision tradeLive = L009BlacklistSilentGate.gateTradeBegin(conn, BOB_ALT, "AliceAlt");
+      GateDecision tradeFallback = L009BlacklistSilentGate.gateTradeBegin(dao, ALICE_ALT, "BobMain");
+      GateDecision tradeByIds = L009BlacklistSilentGate.gateTradeByIds(conn, BOB_ALT, ALICE_MAIN);
+      assertSilentDrop(tradeLive, Channel.TRADE_REQUEST);
+      assertSilentDrop(tradeFallback, Channel.TRADE_REQUEST);
+      assertSilentDrop(tradeByIds, Channel.TRADE_REQUEST);
+      check(tradeLive.wireResultCode() == 0 && tradeFallback.wireResultCode() == 0,
+          "trade silent drop must keep wireResultCode=0");
+
+      // 4. 好友/挚友/师徒申请：双向拉黑静默吞掉并返回 Result=0（与正常受理 wireResultCode 一致）
+      GateDecision socialBlocked = L009BlacklistSilentGate.gateSocialApply(conn, ACC_B, ACC_A);
+      GateDecision socialAllowed = L009BlacklistSilentGate.gateSocialApply(conn, ACC_C, ACC_A);
+      assertSilentSwallowOk(socialBlocked);
+      assertAllowed(socialAllowed, Channel.SOCIAL_APPLY);
+      check(socialBlocked.wireResultCode() == socialAllowed.wireResultCode(),
+          "social apply silent swallow wireResultCode must equal normal allow");
+
+      // 5. null 依赖 / null 会话 fail-closed 静默丢弃
+      assertSilentDrop(L009BlacklistSilentGate.gateWhisper(null, CHARLIE_MAIN, "AliceMain", true), Channel.WHISPER);
+      assertSilentDrop(L009BlacklistSilentGate.gatePartyInvite(db, null, List.of(), "AliceMain"), Channel.PARTY_INVITE);
+      assertSilentDrop(L009BlacklistSilentGate.gatePartyJoin(db, (Session) null, List.of(ALICE_MAIN)), Channel.PARTY_JOIN);
+      assertSilentDrop(L009BlacklistSilentGate.gateTradeBegin((P12WaveStateDao) null, CHARLIE_MAIN, "AliceMain"), Channel.TRADE_REQUEST);
+      assertSilentSwallowOk(L009BlacklistSilentGate.gateSocialApply(null, ACC_C, ACC_A));
     }
   }
 
