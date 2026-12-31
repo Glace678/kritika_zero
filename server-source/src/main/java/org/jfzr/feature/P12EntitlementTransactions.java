@@ -2723,6 +2723,15 @@ final class P12EntitlementTransactions {
 
   static boolean useDiscountCouponAtomic(
       P12WaveStateDao stateDao, int characterId, long couponId, long targetOidProduct) {
+    return useDiscountCouponAtomic(stateDao, characterId, couponId, targetOidProduct, null);
+  }
+
+  static boolean useDiscountCouponAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      long couponId,
+      long targetOidProduct,
+      String expectedAccount) {
     if (stateDao == null
         || characterId <= 0
         || couponId <= 0L
@@ -2736,7 +2745,8 @@ final class P12EntitlementTransactions {
       return stateDao.runAtomic(
           true,
           connection ->
-              useDiscountCouponInTx(connection, characterId, couponId, targetOidProduct, now));
+              useDiscountCouponInTx(
+                  connection, characterId, couponId, targetOidProduct, now, expectedAccount));
     } catch (BusinessRejectionException rejected) {
       return false;
     }
@@ -2762,8 +2772,58 @@ final class P12EntitlementTransactions {
     }
   }
 
+  private static int[] loadCashProductLevelBoundsInTx(
+      Connection connection, Set<String> cols, long oidProduct) throws SQLException {
+    boolean hasMin = cols.contains("min_level");
+    boolean hasMax = cols.contains("max_level");
+    if (!hasMin && !hasMax) {
+      return new int[] {0, 0};
+    }
+    String minExpr = hasMin ? "COALESCE(min_level, 0)" : "0";
+    String maxExpr = hasMax ? "COALESCE(max_level, 0)" : "0";
+    String sql = "SELECT " + minExpr + ", " + maxExpr + " FROM cash_product WHERE oid_product = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, oidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? new int[] {rows.getInt(1), rows.getInt(2)} : new int[] {0, 0};
+      }
+    }
+  }
+
+  private static CatalogOffer buildDiscountCouponCatalogOfferInTx(
+      Connection connection, long effectiveOid, FeatureDb.Product product, long discountedPrice)
+      throws SQLException {
+    Set<String> cols = P12EntitlementCatalogGuard.loadColumns(connection, "cash_product");
+    int[] levelBounds = loadCashProductLevelBoundsInTx(connection, cols, effectiveOid);
+    return new CatalogOffer(
+        new EntitlementOffer(product.productId(), discountedPrice, true),
+        product.category(),
+        product.usableClass(),
+        levelBounds[0],
+        levelBounds[1],
+        product.isBuyableVip(),
+        product.salePeriodStart(),
+        product.salePeriodEnd(),
+        0L,
+        product.limitWeek(),
+        product.limitTime(),
+        product.limit(),
+        product.accountMaxQuantity(),
+        product.purchaseInterval(),
+        product.limitProductCount(),
+        cols.contains("sold_count"),
+        cols.contains("limit_product_count"),
+        false,
+        effectiveOid);
+  }
+
   private static boolean useDiscountCouponInTx(
-      Connection connection, int characterId, long couponId, long targetOidProduct, long now)
+      Connection connection,
+      int characterId,
+      long couponId,
+      long targetOidProduct,
+      long now,
+      String expectedAccount)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "account")
         || !TradeModels.tableExists(connection, "game_character")
@@ -2788,6 +2848,7 @@ final class P12EntitlementTransactions {
       throw new BusinessRejectionException("Discount coupon requires target product");
     }
     BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+    verifySessionAccountOwnershipInTx(connection, buyer.accountId(), expectedAccount);
     FeatureDb.Product product =
         CashCatalogQueries.queryProductDetail(
             connection, buyer.accountId(), buyer.classId(), effectiveOid);
@@ -2800,6 +2861,16 @@ final class P12EntitlementTransactions {
       throw new BusinessRejectionException("Invalid discount coupon target price");
     }
     long discountedPrice = Math.max(1L, (catalogPrice * (100L - coupon.discountRate())) / 100L);
+    CatalogOffer offer =
+        buildDiscountCouponCatalogOfferInTx(connection, effectiveOid, product, discountedPrice);
+    P12EntitlementCatalogGuard.validateOfferConstraints(
+        connection,
+        buyer,
+        characterId,
+        P12EconomyService.OP_CASHSHOP_USE_COUPON,
+        product.productId(),
+        offer);
+    P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     settleAndDeliverDiscountCouponInTx(
         connection, buyer.accountId(), characterId, couponId, effectiveOid, product, discountedPrice, now);
     return true;

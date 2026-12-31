@@ -583,8 +583,11 @@ final class P12CashShop {
       }
       boolean consumed =
           P12EntitlementTransactions.useDiscountCouponAtomic(
-              stateDao, characterId, couponId, targetOid);
+              stateDao, characterId, couponId, targetOid, expectedAccount);
       overrides.put("Result", consumed ? 0 : 1);
+      if (consumed) {
+        overrides.put(P12StockSaveBridge.STOCK_CASH_SYNC_KEY, Boolean.TRUE);
+      }
       return true;
     }
     if (opcode == OP_CASHSHOP_BUY_CUSTOM) {
