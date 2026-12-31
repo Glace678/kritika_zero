@@ -25,6 +25,8 @@ import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.UniversalStageCatalog;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -180,8 +182,7 @@ public final class DungeonEntry {
       reject(gameContext, clientSession, character, 15, "invalid cross-stage request");
       return null;
     }
-    var maze = gameContext.stageInfos().catalog().references().maze();
-    var mazeCheck = ParallelMazeRules.verifyEntry(maze, stageId, 0, 0, false, 0L);
+    var mazeCheck = verifyCrossStageMaze(gameContext, clientSession, character, stageId);
     if (!mazeCheck.allowed()) {
       reject(gameContext, clientSession, character, 15, mazeCheck.reason());
       return null;
@@ -410,16 +411,52 @@ public final class DungeonEntry {
     String difficulty() { return difficulty; }
   }
 
+  private static ParallelMazeRules.EntryCheck verifyCrossStageMaze(
+      GameContext game, Session session, CharacterDao.Character character, String stageId) {
+    var catalog = game.stageInfos().catalog();
+    var maze = catalog.references().maze();
+    boolean mazeExpected =
+        ParallelMazeRules.isMazeStageExpected(maze, stageGraph(catalog, stageId), stageId);
+    int requestedStep = mazeExpected ? session.dungeonDifficulty() : 0;
+    int maxUnlockedStep = mazeExpected
+        ? game.mazeProgress().maxUnlockedStep((int) character.id(), maze)
+        : 0;
+    long combatPower = (maze != null && maze.id().equals(stageId))
+        ? serverCombatPower(game, session, character)
+        : 0L;
+    return ParallelMazeRules.verifyEntry(
+        maze, stageId, mazeExpected, maxUnlockedStep, requestedStep, 0, false, combatPower);
+  }
+
   private static ParallelMazeRules.EntryCheck verifyMaze(
       GameContext game, Session session, CharacterDao.Character character,
       String stageId, StartStagePacket.Result request) {
-    var maze = game.stageInfos().catalog().references().maze();
-    long combatPower = 0L;
-    if (maze != null && maze.id().equals(stageId)) {
-      combatPower = serverCombatPower(game, session, character);
-    }
+    var catalog = game.stageInfos().catalog();
+    var maze = catalog.references().maze();
+    boolean mazeExpected =
+        ParallelMazeRules.isMazeStageExpected(maze, stageGraph(catalog, stageId), stageId);
+    int maxUnlockedStep = mazeExpected
+        ? game.mazeProgress().maxUnlockedStep((int) character.id(), maze)
+        : 0;
+    long combatPower = (maze != null && maze.id().equals(stageId))
+        ? serverCombatPower(game, session, character)
+        : 0L;
     return ParallelMazeRules.verifyEntry(
-        maze, stageId, request.parallelMazeStep(), request.affixLevel(), request.intrusionItem(), combatPower);
+        maze,
+        stageId,
+        mazeExpected,
+        maxUnlockedStep,
+        request.parallelMazeStep(),
+        request.affixLevel(),
+        request.intrusionItem(),
+        combatPower);
+  }
+
+  private static StageGraph stageGraph(UniversalStageCatalog catalog, String stageId) {
+    if (catalog == null || stageId == null || catalog.ambiguousIds().contains(stageId)) {
+      return null;
+    }
+    return catalog.stage(stageId);
   }
 
   private static long serverCombatPower(

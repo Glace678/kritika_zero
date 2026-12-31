@@ -159,7 +159,38 @@ public record ParallelMazeRules(
       int verifiedAffixLevel,
       boolean verifiedIntrusionItem) {}
 
-  /** Read-only server verification of parallel-maze step, DPS gate, and client entry parameters. */
+  /**
+   * 结合已加载迷宫配置与关卡元数据判断目标关卡是否属于平行迷宫。
+   * 当目标关卡预期为迷宫但运行时 {@code maze == null} 时返回 {@code true}，交由 8 参 verifyEntry 故障封闭拒绝。
+   */
+  public static boolean isMazeStageExpected(
+      StageReferences.Maze maze, StageGraph stageGraph, String stageId) {
+    if (stageId == null || stageId.isBlank()) {
+      return false;
+    }
+    if (maze != null && maze.id().equals(stageId)) {
+      return true;
+    }
+    if (stageGraph != null && isParallelMazeCategory(stageGraph.category())) {
+      return true;
+    }
+    String lower = stageId.toLowerCase(java.util.Locale.ROOT);
+    return lower.contains("parallelmaze") || lower.contains("parallel_maze");
+  }
+
+  private static boolean isParallelMazeCategory(String category) {
+    if (category == null || category.isBlank()) {
+      return false;
+    }
+    String lower = category.toLowerCase(java.util.Locale.ROOT);
+    return lower.contains("parallelmaze") || lower.contains("parallel_maze");
+  }
+
+  /**
+   * Read-only compatibility overload without unlock-step bound or fail-closed expectation.
+   * Production dungeon entry paths must call the 8-argument {@link #verifyEntry} overload.
+   */
+  @Deprecated
   public static EntryCheck verifyEntry(
       StageReferences.Maze maze,
       String stageId,

@@ -35,6 +35,7 @@ import org.jfzr.data.dao.WeaponUidDao;
 import org.jfzr.feature.FeatureHandler;
 import org.jfzr.net.WireDiagnostics;
 import org.jfzr.net.WriteBatchScope;
+import org.jfzr.party.PartyMazeProgressStore;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.CreateReplyBuilder;
 import org.jfzr.protocol.FrameCodec;
@@ -95,6 +96,7 @@ public final class GameContext implements AutoCloseable {
   private final ClassSkillDao classSkills;
   private final WeaponUidDao weaponUids;
   private final StageInfoDao stageInfos;
+  private final PartyMazeProgressStore mazeProgress;
   private final QuestDao questDao;
   private final PopStageDao popStageDao;
   private final EquipmentDao equipmentDao;
@@ -131,6 +133,7 @@ public final class GameContext implements AutoCloseable {
       this.classSkills = new ClassSkillDao(inputDatabase);
       this.weaponUids = new WeaponUidDao(inputDatabase);
       this.stageInfos = new StageInfoDao(inputDatabase);
+      this.mazeProgress = new PartyMazeProgressStore(inputDatabase);
       GameStartupData.registerQuestNpcs(inputDatabase);
       this.questDao = new QuestDao(inputDatabase);
       this.popStageDao = new PopStageDao(inputDatabase);
@@ -247,6 +250,7 @@ public final class GameContext implements AutoCloseable {
   public ClassSkillDao classSkills() { return this.classSkills; }
   public WeaponUidDao weaponUids() { return this.weaponUids; }
   public StageInfoDao stageInfos() { return this.stageInfos; }
+  public PartyMazeProgressStore mazeProgress() { return this.mazeProgress; }
   public QuestDao quests() { return this.questDao; }
   public PopStageDao popStages() { return this.popStageDao; }
   public EquipmentDao equipment() { return this.equipmentDao; }
