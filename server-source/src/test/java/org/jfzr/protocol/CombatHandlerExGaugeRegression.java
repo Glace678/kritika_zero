@@ -9,6 +9,8 @@ package org.jfzr.protocol;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -16,10 +18,16 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -40,10 +48,12 @@ public final class CombatHandlerExGaugeRegression {
       verifyMonsterHitsPlayerDoesNotChargeEx(tables);
       verifyPlayerHitsMonsterChargesEx(tables);
       verifyMixedPacketChargesOnlyPlayerHits(tables);
+      verifyLethalPlayerHitChargesOnce(tables);
       verifyUnsettledExContactClampsNonExHitsSafely(tables);
       verifyCorrectiveHpFrameAndNullEmitGuards();
+      verifySkillCastExGaugeConcurrency();
       System.out.println(
-          "COMBAT_HANDLER_EX_GAUGE_REGRESSION passed=true scenarios=5");
+          "COMBAT_HANDLER_EX_GAUGE_REGRESSION passed=true scenarios=7");
     } finally {
       deleteRecursively(resourceRoot);
     }
@@ -52,6 +62,7 @@ public final class CombatHandlerExGaugeRegression {
   private static void verifyMonsterHitsPlayerDoesNotChargeEx(FormulaTables tables) {
     Fixture fixture = createFixture(tables);
     try {
+      long awakeningBefore = Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID);
       List<Integer> opcodes = new ArrayList<>();
       byte[] payload = buildHitReportPayload(new int[][] {{PLAYER_SERIAL, MONSTER_SERIAL}});
       int applied =
@@ -65,6 +76,10 @@ public final class CombatHandlerExGaugeRegression {
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID)) < EPS,
           "纯怪物打玩家不得增加 EX 能量，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == awakeningBefore,
+          "纯怪物打玩家不得增加觉醒能量，增量="
+              + (Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) - awakeningBefore));
       require(opcodes.contains(OPCODE_CHANGE_HP), "应正常转发 0xE776 扣血帧");
     } finally {
       fixture.close();
@@ -74,6 +89,7 @@ public final class CombatHandlerExGaugeRegression {
   private static void verifyPlayerHitsMonsterChargesEx(FormulaTables tables) {
     Fixture fixture = createFixture(tables);
     try {
+      long awakeningBefore = Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID);
       List<Integer> opcodes = new ArrayList<>();
       byte[] payload = buildHitReportPayload(new int[][] {{MONSTER_SERIAL, PLAYER_SERIAL}});
       int applied =
@@ -87,6 +103,10 @@ public final class CombatHandlerExGaugeRegression {
       require(
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - SkillCast.EX_GAUGE_PER_HIT) < EPS,
           "纯玩家非 EX 打怪应充能 +10.0，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == awakeningBefore + 10L,
+          "纯玩家非 EX 打怪应充能 +10 觉醒，实际增量="
+              + (Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) - awakeningBefore));
       require(opcodes.contains(OPCODE_CHANGE_HP), "应正常转发 0xE776 扣血帧");
     } finally {
       fixture.close();
@@ -96,6 +116,7 @@ public final class CombatHandlerExGaugeRegression {
   private static void verifyMixedPacketChargesOnlyPlayerHits(FormulaTables tables) {
     Fixture fixture = createFixture(tables);
     try {
+      long awakeningBefore = Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID);
       List<Integer> changeHpTargets = new ArrayList<>();
       byte[] payload =
           buildHitReportPayload(
@@ -122,8 +143,36 @@ public final class CombatHandlerExGaugeRegression {
           Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - SkillCast.EX_GAUGE_PER_HIT) < EPS,
           "同包混合仅玩家打怪 1 次应充能 +10.0，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
       require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == awakeningBefore + 10L,
+          "同包混合仅玩家打怪 1 次应充能 +10 觉醒，实际增量="
+              + (Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) - awakeningBefore));
+      require(
           changeHpTargets.equals(List.of(MONSTER_SERIAL, PLAYER_SERIAL)),
           "包装回调必须保持原有下发帧顺序，实际=" + changeHpTargets);
+    } finally {
+      fixture.close();
+    }
+  }
+
+  private static void verifyLethalPlayerHitChargesOnce(FormulaTables tables) {
+    Fixture fixture = createFixture(tables);
+    try {
+      fixture.room.monsterHp(MONSTER_SERIAL, 1.0);
+      long awakeningBefore = Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID);
+      byte[] payload = buildHitReportPayload(new int[][] {{MONSTER_SERIAL, PLAYER_SERIAL}});
+      int applied = CombatHandler.onHitReport(fixture.session, payload, (opcode, body) -> {});
+
+      require(applied == 1, "致死玩家打怪应结算 1 次命中，实际=" + applied);
+      require(
+          fixture.room.monsterHp(MONSTER_SERIAL) == 0.0,
+          "致死命中后怪物血量应归零，实际=" + fixture.room.monsterHp(MONSTER_SERIAL));
+      require(
+          Math.abs(fixture.room.casts.exGauge(CHARACTER_ID) - SkillCast.EX_GAUGE_PER_HIT) < EPS,
+          "致死命中仍应计入 +10.0 EX 充能，实际=" + fixture.room.casts.exGauge(CHARACTER_ID));
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) == awakeningBefore + 10L,
+          "致死命中仍应计入 +10 觉醒充能，实际增量="
+              + (Phase8GameplayRouter.serverAwakeningGauge(CHARACTER_ID) - awakeningBefore));
     } finally {
       fixture.close();
     }
@@ -208,12 +257,63 @@ public final class CombatHandlerExGaugeRegression {
         "playerSerial == 0 时不得计入");
   }
 
+  private static void verifySkillCastExGaugeConcurrency() throws Exception {
+    SkillCast casts = new SkillCast();
+    int threads = 4;
+    int perThread = 25;
+    CountDownLatch start = new CountDownLatch(1);
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      for (int t = 0; t < threads; t++) {
+        futures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    start.await();
+                  } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(ex);
+                  }
+                  for (int i = 0; i < perThread; i++) {
+                    casts.recordAuthoritativeHits(CHARACTER_ID, 1);
+                    casts.exGauge(CHARACTER_ID);
+                    casts.exContactsTaken();
+                  }
+                }));
+      }
+      start.countDown();
+      for (Future<?> future : futures) {
+        future.get();
+      }
+      double expected = threads * perThread * SkillCast.EX_GAUGE_PER_HIT;
+      require(
+          Math.abs(casts.exGauge(CHARACTER_ID) - expected) < EPS,
+          "多线程并发充能后 EX 账本不得丢增量，期望=" + expected + " 实际=" + casts.exGauge(CHARACTER_ID));
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static byte[] positionSyncBody(int serial, float[] pos, int ts) {
+    ByteBuffer buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(serial);
+    buf.putFloat(pos[0]);
+    buf.putFloat(pos[1]);
+    buf.putFloat(pos[2]);
+    buf.putInt(ts);
+    return buf.array();
+  }
+
   private static Fixture createFixture(FormulaTables tables) {
     EmbeddedChannel channel = new EmbeddedChannel();
     Session session = new Session("combat-ex-gauge-regression", channel, Stage.GAME);
     session.characterId(CHARACTER_ID);
     session.playerSerial(PLAYER_SERIAL);
+    session.villageEntry(false);
+    session.identityFrameSent(true);
     session.scenePosition(new float[] {10.0f, 0.0f, 0.0f});
+    session.sceneDirection(new float[] {1.0f, 0.0f, 0.0f});
     session.lootPosition(MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
     session.lootPosition(UNSETTLED_MONSTER_SERIAL, new float[] {100.0f, 0.0f, 0.0f});
     session.actorStatusValues(
@@ -228,6 +328,16 @@ public final class CombatHandlerExGaugeRegression {
     StageCombatState room = session.stageRoom().combat();
     room.roleLevel = 1;
     room.damageEngine = new DamageFormulaEngine(tables);
+    long now = System.nanoTime();
+    float[] playerPos = new float[] {10.0f, 0.0f, 0.0f};
+    room.geometry.observe(
+        session,
+        new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, playerPos, 1000)),
+        now - 50_000_000L);
+    room.geometry.observe(
+        session,
+        new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, playerPos, 1050)),
+        now);
 
     DamageFormulaEngine.Actor monsterActor =
         new DamageFormulaEngine.Actor(

@@ -1031,6 +1031,7 @@ public final class ZenithCastBoundaryRegression {
     NpcClassifier.bindSources(root.toString(), db);
     Session session = makeSession(channel, 1, 10000.0);
     session.villageEntry(false);
+    session.identityFrameSent(true);
     session.currentStage("ExChargeStage");
     session.dungeonRunId("ex-charge-run");
     session.actorStatusValues(Map.of(
@@ -1040,9 +1041,17 @@ public final class ZenithCastBoundaryRegression {
 
     int playerSerial = session.playerSerial();
     int monsterSerial = 9001;
-    session.scenePosition(new float[] {100f, 0f, 100f});
+    float[] playerPos = new float[] {100f, 0f, 100f};
+    session.scenePosition(playerPos);
+    session.sceneDirection(new float[] {1.0f, 0.0f, 0.0f});
     session.lootPosition(monsterSerial, new float[] {150f, 0f, 100f});
     session.questNpc(monsterSerial, "GoblinFighter");
+    java.nio.ByteBuffer pos1 = java.nio.ByteBuffer.allocate(20).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        .putInt(playerSerial).putFloat(playerPos[0]).putFloat(playerPos[1]).putFloat(playerPos[2]).putInt(1000);
+    java.nio.ByteBuffer pos2 = java.nio.ByteBuffer.allocate(20).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        .putInt(playerSerial).putFloat(playerPos[0]).putFloat(playerPos[1]).putFloat(playerPos[2]).putInt(1050);
+    combat.observeMotion(session, new Packet(org.jfzr.feature.P12CombatReports.OP_POSITION_SYNC, pos1.array()));
+    combat.observeMotion(session, new Packet(org.jfzr.feature.P12CombatReports.OP_POSITION_SYNC, pos2.array()));
     CombatHandler.noteFrame(
         session, 1, 0xF704, CombatHandler.buildCreatePopInfoNpc(0, monsterSerial, 0, 50000L, 50000L));
 
@@ -1066,6 +1075,7 @@ public final class ZenithCastBoundaryRegression {
     require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore + 10L,
         "normal player hit should charge +10 awakening gauge");
 
+    Thread.sleep(110L);
     double hpBeforeMixed = session.combatPlayerHp();
     int mixedHits = CombatHandler.onHitReport(
         session,
@@ -1082,9 +1092,7 @@ public final class ZenithCastBoundaryRegression {
 
     byte[] playerHitPacket = buildHitReport(new int[] {monsterSerial, playerSerial});
     for (int i = 0; i < 8; i++) {
-      if (i % 2 == 0) {
-        Thread.sleep(110L);
-      }
+      Thread.sleep(110L);
       require(CombatHandler.onHitReport(session, playerHitPacket, (op, body) -> {}) == 1,
           "charging hit " + i + " should apply");
     }

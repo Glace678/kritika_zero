@@ -181,7 +181,7 @@ public final class SkillCast {
     pulse = 0;
   }
 
-  public void reset() {
+  public synchronized void reset() {
     practice = null;
     castingSerial = 0;
     lastCooldownMs = 0L;
@@ -196,11 +196,11 @@ public final class SkillCast {
     clearWindow();
   }
 
-  public double exGauge(int characterId) {
+  public synchronized double exGauge(int characterId) {
     return characterId > 0 && exGaugeOwner == characterId ? exGauge : 0.0;
   }
 
-  public double chargeExGauge(int characterId, double delta) {
+  public synchronized double chargeExGauge(int characterId, double delta) {
     if (characterId <= 0 || !Double.isFinite(delta) || delta <= 0.0) {
       return exGauge(characterId);
     }
@@ -209,22 +209,26 @@ public final class SkillCast {
     return exGauge;
   }
 
-  public double recordAuthoritativeHits(int characterId, int nonExHitCount) {
+  public synchronized double recordAuthoritativeHits(int characterId, int nonExHitCount) {
     if (nonExHitCount <= 0) {
       return exGauge(characterId);
     }
     return chargeExGauge(characterId, nonExHitCount * EX_GAUGE_PER_HIT);
   }
 
-  public long exContactsTaken() {
+  public synchronized long exContactsTaken() {
     return exContactsTaken;
   }
 
-  private void syncExGaugeOwner(int characterId) {
+  private synchronized void syncExGaugeOwner(int characterId) {
     if (exGaugeOwner != characterId) {
       exGauge = 0.0;
       exGaugeOwner = characterId;
     }
+  }
+
+  private synchronized void debitExGauge(double exCost) {
+    exGauge = Math.max(0.0, exGauge - exCost);
   }
 
   public long lastCooldownMillis() {
@@ -287,7 +291,7 @@ public final class SkillCast {
     actor.combatPlayerMp(newMp);
   }
 
-  public Contact take(long now) {
+  public synchronized Contact take(long now) {
     if (practicePlan != null) {
       return takePractice(now);
     }
@@ -842,8 +846,9 @@ public final class SkillCast {
 
     syncExGaugeOwner(clientSession.characterId());
     double exCost = requiredExGauge(definition);
-    if (exCost > 0.0 && exGauge < exCost) {
-      return reject("insufficient EX gauge " + exGauge + " < " + exCost);
+    double currentExGauge = exGauge(clientSession.characterId());
+    if (exCost > 0.0 && currentExGauge < exCost) {
+      return reject("insufficient EX gauge " + currentExGauge + " < " + exCost);
     }
 
     double hpBefore = clientSession.combatPlayerHp();
@@ -877,7 +882,7 @@ public final class SkillCast {
     lastMp = mp - cost;
     clientSession.combatPlayerMp(lastMp);
     if (exCost > 0.0) {
-      exGauge = Math.max(0.0, exGauge - exCost);
+      debitExGauge(exCost);
     }
     if (hpCost > 0.0) {
       double effectiveHp = hpBefore == -1.0
