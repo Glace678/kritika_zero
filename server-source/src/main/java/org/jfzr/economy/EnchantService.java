@@ -345,6 +345,8 @@ public final class EnchantService {
             conn, scroll.itemId(), scroll.paramsKey(), scroll.paramsVal(),
             scroll.statusKey(), scroll.statusVal(), resourceRoot);
     validateCompatibility(conn, characterId, target, scroll, spec);
+    ensureNotMarketEscrowed(conn, target.id());
+    ensureNoCrossSlotDuplicate(conn, target.id(), slotIndex, spec);
     String previous = findExistingEnchantId(conn, target.id(), slotIndex);
     if (requireExisting && previous == null) {
       throw new IllegalArgumentException("No existing enchant to replace at slot " + slotIndex);
@@ -460,6 +462,51 @@ public final class EnchantService {
         return rs.next() ? rs.getString(1) : null;
       }
     }
+  }
+
+  private static void ensureNotMarketEscrowed(Connection conn, long inventoryId)
+      throws SQLException {
+    String sql =
+        "SELECT 1 FROM character_item_enchants WHERE inventory_id=? AND market_product_id!=0 LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, inventoryId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          throw new IllegalStateException("Item is market-escrowed and read-only: " + inventoryId);
+        }
+      }
+    }
+  }
+
+  private static void ensureNoCrossSlotDuplicate(
+      Connection conn, long inventoryId, int slotIndex, EnchantSdbResolver.EnchantSpec spec)
+      throws SQLException {
+    String sql =
+        "SELECT slot_index, enchant_id, stat_key FROM character_item_enchants "
+            + "WHERE inventory_id=? AND slot_index<>?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, inventoryId);
+      ps.setInt(2, slotIndex);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          if (isDuplicateEnchant(rs.getString(2), rs.getString(3), spec)) {
+            throw new IllegalArgumentException(
+                "Duplicate enchant across slots on item " + inventoryId
+                    + " (conflicts with slot " + rs.getInt(1) + ")");
+          }
+        }
+      }
+    }
+  }
+
+  private static boolean isDuplicateEnchant(
+      String existingEnchantId, String existingStatKey, EnchantSdbResolver.EnchantSpec spec) {
+    return equalsIgnoreCaseNonBlank(existingEnchantId, spec.enchantId())
+        || equalsIgnoreCaseNonBlank(existingStatKey, spec.statKey());
+  }
+
+  private static boolean equalsIgnoreCaseNonBlank(String a, String b) {
+    return a != null && b != null && !a.isBlank() && !b.isBlank() && a.equalsIgnoreCase(b);
   }
 
   private static int consumeScroll(Connection conn, long characterId, long scrollId, int stackCount)
