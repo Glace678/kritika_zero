@@ -32,12 +32,15 @@ final class AuctionMarket {
 
   private Entry entry(Connection connection, int tab, int slot) throws SQLException {
     require(tab >= 0 && tab <= 16 && slot >= 0 && slot < 4096);
+    boolean hasIsBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
+    String boundFilter = hasIsBound ? "AND COALESCE(v.is_bound, 0) = 0 " : "";
     String sql =
         "SELECT v.item_id,v.stack_count,v.id,v.tab,COALESCE(v.enhance_level,0),"
             + "v.option_choice,i.BindType,i.InventoryTab,COALESCE(i.MarketCategory,'') "
             + "FROM character_inventory v JOIN ItemInfo i ON i.Id=v.item_id "
             + "WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0 "
             + "AND v.stack_count>0 AND v.expire_time IS NULL "
+            + boundFilter
             + "ORDER BY i.row_id LIMIT 2";
     try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, owner);
