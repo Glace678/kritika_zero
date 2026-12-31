@@ -9,7 +9,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 
 final class GuildDirectory {
   static String rule(GuildDao owner, String ruleKey) {
@@ -104,51 +103,6 @@ final class GuildDirectory {
         rows.getString("notice_content"),
         rows.getString("notice_writer"),
         rows.getLong("notice_time"));
-  }
-
-  static List<GuildDao.Guild> search(GuildDao owner,
-      String term,
-      int searchMode,
-      int minLevel,
-      int maxLevel,
-      int sortMode) {
-    String searchColumn = switch (searchMode) {
-      case 1 -> "g.promotion";
-      case 2 -> "COALESCE(ch.name,'')";
-      default -> "g.guild_id";
-    };
-    try (Connection connection = owner.db.open();
-        PreparedStatement findGameGuild =
-          connection.prepareStatement(
-              "SELECT g.* FROM game_guild g LEFT JOIN game_character ch ON ch.id=g.master_character_id WHERE g.hidden=0 AND g.novice=0 AND g.level>=? AND (?<=0 OR g.level<=?) AND "
-                  + (searchColumn)
-                  + " LIKE ? ORDER BY "
-                  + switch (sortMode) {
-                    case 1 -> "g.guild_id DESC";
-                    case 2 -> "COALESCE(ch.name,'') ASC";
-                    case 3 -> "COALESCE(ch.name,'') DESC";
-                    case 4 -> "g.level ASC";
-                    case 5 -> "g.level DESC";
-                    case 6 -> "(SELECT count(*) FROM guild_member WHERE guild_id=g.id) ASC";
-                    case 7 -> "(SELECT count(*) FROM guild_member WHERE guild_id=g.id) DESC";
-                    default -> "g.guild_id ASC";
-                  })) {
-      findGameGuild.setInt(1, Math.max(0, minLevel));
-      findGameGuild.setInt(2, maxLevel);
-      findGameGuild.setInt(3, maxLevel);
-      findGameGuild.setString(4, "%" + Objects.toString(term, "") + "%");
-      var matches = new ArrayList<GuildDao.Guild>();
-
-      try (ResultSet rows = findGameGuild.executeQuery()) {
-        while (rows.next()) {
-          matches.add(read(rows));
-        }
-      }
-
-      return matches;
-    } catch (Exception failure) {
-      throw new IllegalStateException(failure);
-    }
   }
 
   static List<GuildDao.FloatingLabel> floatingLabels(GuildDao owner, List<String> names) {
