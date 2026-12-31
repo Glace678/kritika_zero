@@ -24,6 +24,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12EconomyService.ArbitrageAuditResult;
 import org.jfzr.feature.P12EconomyService.PriceEdge;
+import org.jfzr.redteam.guards.L068_SameAccountGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -186,37 +187,7 @@ public final class P12MarketAudit {
 
   public static boolean isSameAccount(Connection conn, long sellerCharId, long buyerCharId)
       throws SQLException {
-    if (sellerCharId > 0L && sellerCharId == buyerCharId) {
-      return true;
-    }
-    if (conn == null || sellerCharId <= 0L || buyerCharId <= 0L) {
-      return false;
-    }
-    if (!TradeModels.tableExists(conn, "game_character")
-        || !TradeModels.columnExists(conn, "game_character", "account_id")) {
-      return false;
-    }
-    Long sellerAcc = null;
-    Long buyerAcc = null;
-    String sql = "SELECT id, account_id FROM game_character WHERE id IN (?, ?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, sellerCharId);
-      ps.setLong(2, buyerCharId);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          long id = rs.getLong(1);
-          Object rawAcc = rs.getObject(2);
-          Long acc = rawAcc == null ? null : ((Number) rawAcc).longValue();
-          if (id == sellerCharId) {
-            sellerAcc = acc;
-          }
-          if (id == buyerCharId) {
-            buyerAcc = acc;
-          }
-        }
-      }
-    }
-    return sellerAcc != null && buyerAcc != null && sellerAcc.equals(buyerAcc);
+    return L068_SameAccountGuard.isSameAccountFailClosed(conn, sellerCharId, buyerCharId);
   }
 
   public static void ensureAuditSchema(Connection conn) throws SQLException {
