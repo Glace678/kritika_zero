@@ -12,6 +12,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -37,6 +38,7 @@ public final class CharacterAppearanceRegression {
       testWardrobeStatusBonuses(work.resolve("wardrobe.db"));
       testDyePointServiceAndRollback(work.resolve("dye.db"), catalog);
       testDyeExpireTimeFiltering(work.resolve("dye-expire.db"), catalog);
+      testAppearanceSnapshotExpireTimeFiltering(work.resolve("snapshot-expire.db"), catalog);
 
       testWearSyncSelectedActiveGuard(work.resolve("wear-sync.db"));
       testCharacterAppearanceServiceAndWire(work.resolve("service.db"), catalog);
@@ -345,6 +347,92 @@ public final class CharacterAppearanceRegression {
         require(AvatarDyes.palette(db, id).equals(Map.of(0, 1)), "valid item " + id + " persisted in p3_dye");
       }
     }
+  }
+
+  private static void testAppearanceSnapshotExpireTimeFiltering(
+      Path dbPath, AppearanceCatalog catalog) throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedAppearanceDb(db, catalog);
+      seedSnapshotExpireCases(db);
+      assertSnapshotExpireConsistency(db);
+    }
+  }
+
+  private static void seedSnapshotExpireCases(Database db) throws Exception {
+    sql(db,
+        "ALTER TABLE character_inventory ADD COLUMN expire_time TEXT",
+        "INSERT INTO ItemInfo VALUES"
+            + "(20,'SnapPermNull','RARE','true','HEAD','','SET_A','ATK','10'),"
+            + "(21,'SnapPermEmpty','RARE','true','UPPER','','SET_A','ATK','20'),"
+            + "(22,'SnapFutureIso','RARE','true','HAIR','','','HP','50'),"
+            + "(23,'SnapExpSpace','RARE','true','EVENT','','SET_A','ATK','300'),"
+            + "(24,'SnapExpIso','RARE','true','LOWER','','','ATK','400'),"
+            + "(25,'SnapCorrupt','RARE','true','SHOES','','SET_A','ATK','500'),"
+            + "(26,'SnapLookBlank','RARE','true','HEAD','','','ATK','600'),"
+            + "(27,'SnapLookExpIso','RARE','true','UPPER','','','ATK','700'),"
+            + "(28,'SnapPetFuture','RARE','false','PET','PET_01','','CRIT','15')",
+        "INSERT INTO character_inventory"
+            + "(id,character_id,slot_key,slot_index,item_serial,item_row_id,item_id,tab,equipped,expire_time) VALUES"
+            + "(701,1,0,-1,701,20,'SnapPermNull',4,1,NULL),"
+            + "(702,1,0,-1,702,21,'SnapPermEmpty',4,1,''),"
+            + "(703,1,0,-1,703,22,'SnapFutureIso',4,1,'2099-12-31T23:59:59Z'),"
+            + "(704,1,0,-1,704,23,'SnapExpSpace',4,1,'2020-01-01 00:00:00'),"
+            + "(705,1,0,-1,705,24,'SnapExpIso',4,1,'2020-01-01T00:00:00Z'),"
+            + "(706,1,0,-1,706,25,'SnapCorrupt',4,1,'not-a-valid-date'),"
+            + "(707,1,0,-1,707,26,'SnapLookBlank',4,1,' \t\r\n '),"
+            + "(708,1,0,-1,708,27,'SnapLookExpIso',4,1,'2020-01-01T00:00:00Z'),"
+            + "(709,1,0,-1,709,28,'SnapPetFuture',5,1,'2099-12-31 23:59:59')",
+        "DELETE FROM p3_worn WHERE character_id=1",
+        "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES"
+            + "(1,1,1,701,1),(1,1,4,702,1),(1,1,2,703,1),"
+            + "(1,1,9,704,1),(1,1,7,705,1),(1,1,8,706,1),"
+            + "(1,2,1,707,1),(1,2,4,708,1),(1,3,0,709,1)",
+        "INSERT INTO p4_avatar_visibility(character_id,tab,slot,visible) VALUES(1,1,7,0)");
+  }
+
+  private static void assertSnapshotExpireConsistency(Database db) {
+    var service = new CharacterAppearanceService();
+    var snap = service.snapshot(db, 1L);
+    Set<String> expectedIds = Set.of(
+        "SnapPermNull", "SnapPermEmpty", "SnapFutureIso", "SnapLookBlank", "SnapPetFuture");
+    Set<String> displayedIds = snap.displayedParts().stream()
+        .map(CharacterAppearanceService.DisplayedPart::itemId)
+        .collect(Collectors.toSet());
+    require(displayedIds.equals(expectedIds) && snap.displayedParts().size() == 5,
+        "snapshot displayedParts excludes expired/corrupt items and keeps permanent/future items");
+
+    Set<String> observerIds = snap.toObserverSnapshot().renderParts().stream()
+        .map(CharacterAppearanceService.DisplayedPart::itemId)
+        .collect(Collectors.toSet());
+    require(observerIds.equals(expectedIds),
+        "toObserverSnapshot().renderParts() matches filtered displayedParts");
+    require(service.observerSnapshot(db, 1L, "HeroOne").renderParts().equals(snap.displayedParts()),
+        "observerSnapshot renderParts matches snapshot displayedParts");
+
+    var vis = snap.avatarVisibility();
+    require(vis.get(1).equals(Map.of(1, Boolean.TRUE, 2, Boolean.TRUE, 4, Boolean.TRUE, 7, Boolean.FALSE)),
+        "tab=1 visibility preserves explicit p4 row and omits expired/corrupt fallback slots");
+    require(vis.get(2).equals(Map.of(1, Boolean.TRUE)),
+        "tab=2 visibility keeps active whitespace-permanent look slot and omits expired look slot");
+
+    var bonuses = snap.wardrobeBonuses();
+    require(bonuses.skippedLookCount() == 1, "only active tab=2 look item counted as skipped");
+    require(Double.compare(bonuses.itemBonuses().get("ATK"), 30.0) == 0,
+        "item ATK sums only active pieces 10 + 20");
+    require(Double.compare(bonuses.itemBonuses().get("HP"), 50.0) == 0,
+        "future ISO-8601 avatar HP=50 preserved");
+    require(Double.compare(bonuses.itemBonuses().get("CRIT"), 15.0) == 0,
+        "future space-separated pet CRIT=15 preserved");
+    require(Double.compare(bonuses.setBonuses().get("ATK"), 20.0) == 0
+        && bonuses.setDetails().size() == 1
+        && bonuses.setDetails().get(0).matchedParts().equals(Set.of("HEAD", "UPPER")),
+        "only 2-piece SET_A triggers; expired EVENT and corrupt SHOES excluded");
+    require(Double.compare(bonuses.totalBonuses().get("ATK"), 50.0) == 0,
+        "total ATK = 30 item + 20 2pc set");
+
+    var preset = service.savePreset(db, 1L, 0, "ExpireCheck");
+    require(preset.capturedParts().equals(snap.displayedParts()),
+        "savePreset captures only active non-expired parts");
   }
 
   private static void verifyNullMetadataDyeSafety(Database db) throws Exception {
