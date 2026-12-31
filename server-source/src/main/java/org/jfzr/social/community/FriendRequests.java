@@ -489,6 +489,7 @@ public final class FriendRequests {
     switch (opcode) {
       case OP_ADD_FRIEND -> {
         ledger.requireInvitationsAllowed(target.accountId(), targetCharId);
+        ledger.requireIncomingFriendApplyQuota(target.accountId(), targetCharId, name);
         long oidApply = ledger.insertOnce(name, FRIEND);
         fields.put("OidFriend_Apply", oidApply);
         postCommitPushes.add(
