@@ -11,6 +11,8 @@ import java.sql.SQLException;
 import java.sql.Statement;
 
 final class LedgerSchema {
+  private static final int CURRENT_VERSION = 2;
+
   private static final String CREATE_TRANSACTION = """
       CREATE TABLE IF NOT EXISTS economy_ledger_tx (
         tx_id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL,
@@ -20,31 +22,33 @@ final class LedgerSchema {
       """;
 
   // 互引包含资产、双方、数量、方向及时间，不能用不同货币或另一笔交易凑平。
-  private static final String CREATE_JOURNAL = """
-      CREATE TABLE IF NOT EXISTS economy_double_entry_journal (
-        tx_id INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL,
-        source_account TEXT NOT NULL, sink_account TEXT NOT NULL,
-        asset_type TEXT NOT NULL, item_uid INTEGER NOT NULL,
-        delta_amount INTEGER NOT NULL CHECK(delta_amount BETWEEN -2147483647 AND 2147483647),
-        reason_opcode INTEGER NOT NULL, balance_after INTEGER NOT NULL,
-        pair_no INTEGER NOT NULL CHECK(pair_no > 0),
-        side INTEGER NOT NULL CHECK(side IN (-1,1) AND side * delta_amount > 0),
-        opposite INTEGER GENERATED ALWAYS AS (-delta_amount) STORED,
-        PRIMARY KEY(tx_id,pair_no,side),
-        CHECK(source_account <> sink_account AND length(asset_type)>0),
-        CHECK((asset_type IN ('GOLD','DIA') AND item_uid=0)
-              OR (asset_type GLOB 'ITEM:?*' AND item_uid<>0)),
-        CHECK(balance_after>=0 OR (side<0 AND source_account GLOB 'system:*')
-              OR (side>0 AND sink_account GLOB 'system:*')),
-        FOREIGN KEY(tx_id,timestamp_ms,reason_opcode)
-          REFERENCES economy_ledger_tx(tx_id,timestamp_ms,reason_opcode),
-        UNIQUE(tx_id,pair_no,source_account,sink_account,asset_type,item_uid,delta_amount),
-        FOREIGN KEY(tx_id,pair_no,source_account,sink_account,asset_type,item_uid,opposite)
-          REFERENCES economy_double_entry_journal(
-            tx_id,pair_no,source_account,sink_account,asset_type,item_uid,delta_amount)
-          DEFERRABLE INITIALLY DEFERRED
-      ) STRICT, WITHOUT ROWID
-      """;
+  private static String createJournalSql(String tableName) {
+    return """
+        CREATE TABLE IF NOT EXISTS %s (
+          tx_id INTEGER NOT NULL, timestamp_ms INTEGER NOT NULL,
+          source_account TEXT NOT NULL, sink_account TEXT NOT NULL,
+          asset_type TEXT NOT NULL, item_uid INTEGER NOT NULL,
+          delta_amount INTEGER NOT NULL CHECK(delta_amount BETWEEN -2147483647 AND 2147483647),
+          reason_opcode INTEGER NOT NULL, balance_after INTEGER NOT NULL,
+          pair_no INTEGER NOT NULL CHECK(pair_no > 0),
+          side INTEGER NOT NULL CHECK(side IN (-1,1) AND side * delta_amount > 0),
+          opposite INTEGER GENERATED ALWAYS AS (-delta_amount) STORED,
+          PRIMARY KEY(tx_id,pair_no,side),
+          CHECK(source_account <> sink_account AND length(asset_type)>0),
+          CHECK((asset_type IN ('GOLD','DIA','CASH_POINT','BOUND_CASH') AND item_uid=0)
+                OR (asset_type GLOB 'ITEM:?*' AND item_uid<>0)),
+          CHECK(balance_after>=0 OR (side<0 AND source_account GLOB 'system:*')
+                OR (side>0 AND sink_account GLOB 'system:*')),
+          FOREIGN KEY(tx_id,timestamp_ms,reason_opcode)
+            REFERENCES economy_ledger_tx(tx_id,timestamp_ms,reason_opcode),
+          UNIQUE(tx_id,pair_no,source_account,sink_account,asset_type,item_uid,delta_amount),
+          FOREIGN KEY(tx_id,pair_no,source_account,sink_account,asset_type,item_uid,opposite)
+            REFERENCES %s(
+              tx_id,pair_no,source_account,sink_account,asset_type,item_uid,delta_amount)
+            DEFERRABLE INITIALLY DEFERRED
+        ) STRICT, WITHOUT ROWID
+        """.formatted(tableName, tableName);
+  }
 
   private static final String CREATE_AUCTION = """
       CREATE TABLE IF NOT EXISTS economy_auction_escrow (
@@ -72,22 +76,55 @@ final class LedgerSchema {
           """);
       try (var rows = statement.executeQuery("SELECT version FROM economy_ledger_version WHERE singleton=1")) {
         if (rows.next()) {
-          if (rows.getInt(1) != 1) {
-            throw new SQLException("Unsupported ledger version");
+          int version = rows.getInt(1);
+          if (version == CURRENT_VERSION) {
+            return;
           }
-          return;
+          if (version == 1) {
+            migrateV1ToV2(statement);
+            return;
+          }
+          throw new SQLException("Unsupported ledger version");
         }
       }
       statement.execute(CREATE_TRANSACTION);
-      statement.execute(CREATE_JOURNAL);
+      statement.execute(createJournalSql("economy_double_entry_journal"));
       installCustody(statement);
       immutable(statement, "economy_double_entry_journal",
           "tx_id=NEW.tx_id AND pair_no=NEW.pair_no AND side=NEW.side");
       immutable(statement, "economy_ledger_tx",
           "tx_id=NEW.tx_id OR request_key=NEW.request_key");
       immutable(statement, "economy_uid_split", "child_uid=NEW.child_uid");
-      statement.execute("INSERT INTO economy_ledger_version VALUES(1,1)");
+      statement.execute("INSERT INTO economy_ledger_version VALUES(1," + CURRENT_VERSION + ")");
     }
+  }
+
+  private static void migrateV1ToV2(Statement statement) throws SQLException {
+    statement.execute("DROP TABLE IF EXISTS economy_double_entry_journal_v2");
+    statement.execute(createJournalSql("economy_double_entry_journal_v2"));
+    statement.execute("""
+        INSERT INTO economy_double_entry_journal_v2(
+          tx_id,timestamp_ms,source_account,sink_account,asset_type,item_uid,
+          delta_amount,reason_opcode,balance_after,pair_no,side)
+        SELECT
+          tx_id,timestamp_ms,source_account,sink_account,asset_type,item_uid,
+          delta_amount,reason_opcode,balance_after,pair_no,side
+        FROM economy_double_entry_journal
+        """);
+    for (String action : new String[] {"UPDATE", "DELETE", "INSERT"}) {
+      statement.execute("DROP TRIGGER IF EXISTS economy_double_entry_journal_immutable_" + action);
+    }
+    statement.execute("DELETE FROM economy_double_entry_journal");
+    statement.execute("DROP TABLE economy_double_entry_journal");
+    statement.execute("ALTER TABLE economy_double_entry_journal_v2 RENAME TO economy_double_entry_journal");
+    immutable(statement, "economy_double_entry_journal",
+        "tx_id=NEW.tx_id AND pair_no=NEW.pair_no AND side=NEW.side");
+    try (var rows = statement.executeQuery("SELECT count(*) FROM pragma_foreign_key_check")) {
+      if (!rows.next() || rows.getLong(1) != 0L) {
+        throw new SQLException("Ledger v1->v2 migration foreign key check failed");
+      }
+    }
+    statement.execute("UPDATE economy_ledger_version SET version=" + CURRENT_VERSION + " WHERE singleton=1");
   }
 
   private static void installCustody(Statement statement) throws SQLException {

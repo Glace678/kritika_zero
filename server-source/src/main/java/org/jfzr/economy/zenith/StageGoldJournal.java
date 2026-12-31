@@ -27,6 +27,50 @@ public final class StageGoldJournal {
     post(connection, CLEAR_OPCODE, "stage:clear-gold:", owner, run, before, after, expected);
   }
 
+  public static void recordSoloCash(
+      Connection connection,
+      long accountId,
+      long owner,
+      String run,
+      long before,
+      long after,
+      long expected)
+      throws SQLException {
+    postAccount(
+        connection,
+        StageSettlementCodec.REQUEST,
+        "stage:solo-cash:",
+        accountId,
+        owner,
+        run,
+        "CASH_POINT",
+        before,
+        after,
+        expected);
+  }
+
+  public static void recordSoloBoundCash(
+      Connection connection,
+      long accountId,
+      long owner,
+      String run,
+      long before,
+      long after,
+      long expected)
+      throws SQLException {
+    postAccount(
+        connection,
+        StageSettlementCodec.REQUEST,
+        "stage:solo-bound:",
+        accountId,
+        owner,
+        run,
+        "BOUND_CASH",
+        before,
+        after,
+        expected);
+  }
+
   private static void post(
       Connection connection,
       int opcode,
@@ -43,5 +87,25 @@ public final class StageGoldJournal {
     }
     var ledger = new UnifiedGameLedgerRepository(connection, opcode, keyPrefix + owner + ":" + run);
     ledger.grant(owner, "stage_clear", "GOLD", 0, actual, after);
+  }
+
+  private static void postAccount(
+      Connection connection,
+      int opcode,
+      String keyPrefix,
+      long accountId,
+      long owner,
+      String run,
+      String asset,
+      long before,
+      long after,
+      long expected)
+      throws SQLException {
+    long actual = Math.subtractExact(after, before);
+    if (actual != expected || actual <= 0) {
+      throw new SQLException("Unbalanced unified stage " + asset);
+    }
+    var ledger = new UnifiedGameLedgerRepository(connection, opcode, keyPrefix + owner + ":" + run);
+    ledger.grantAccount(accountId, "stage_clear", asset, actual, after);
   }
 }

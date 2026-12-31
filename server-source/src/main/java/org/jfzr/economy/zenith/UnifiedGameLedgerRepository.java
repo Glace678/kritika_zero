@@ -41,6 +41,13 @@ public final class UnifiedGameLedgerRepository {
     return "character:" + id;
   }
 
+  public static String account(long accountId) {
+    if (accountId <= 0) {
+      throw new BusinessRejectionException("Unknown account");
+    }
+    return "account:" + accountId;
+  }
+
   public static String item(String definition) {
     if (definition == null || definition.isBlank()) {
       throw new BusinessRejectionException("Missing item definition");
@@ -88,6 +95,20 @@ public final class UnifiedGameLedgerRepository {
     String account = "system:" + source;
     long total = scalar(connection, SYSTEM_BALANCE, account, asset, -units);
     transfer(account, player(owner), asset, uid, units, total, remaining);
+  }
+
+  public void consumeAccount(long accountId, String sink, String asset, long units, long remaining)
+      throws SQLException {
+    String systemAccount = "system:" + sink;
+    long total = scalar(connection, SYSTEM_BALANCE, systemAccount, asset, units);
+    transfer(account(accountId), systemAccount, asset, 0L, units, remaining, total);
+  }
+
+  public void grantAccount(long accountId, String source, String asset, long units, long remaining)
+      throws SQLException {
+    String systemAccount = "system:" + source;
+    long total = scalar(connection, SYSTEM_BALANCE, systemAccount, asset, -units);
+    transfer(systemAccount, account(accountId), asset, 0L, units, total, remaining);
   }
 
   public void fee(String escrow, long units) throws SQLException {
