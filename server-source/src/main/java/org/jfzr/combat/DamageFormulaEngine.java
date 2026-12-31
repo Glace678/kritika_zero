@@ -335,7 +335,11 @@ public final class DamageFormulaEngine {
     double backExtra = attack.backAttack ? effBack - 1 : 0;
     double multiplier = 1 + criticalExtra + backExtra;
     double reductionFactor = attack.reduce ? .1 : 1;
-    double preGuard = Math.max(1, amount * multiplier * reductionFactor);
+    double raw = amount * multiplier * reductionFactor;
+    if (!Double.isFinite(raw)) {
+      throw new ArithmeticException("Damage out of range");
+    }
+    double preGuard = Math.max(1.0, raw);
     double guardFactor = attack.guard ? .01 : 1;
     double result = preGuard * guardFactor;
     if (!Double.isFinite(result) || result >= 0x1p63) {

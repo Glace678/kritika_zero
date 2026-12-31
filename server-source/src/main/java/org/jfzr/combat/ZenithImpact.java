@@ -10,7 +10,6 @@ import java.util.HashMap;
 import java.util.Map;
 import org.jfzr.combat.DamageFormulaEngine.Actor;
 import org.jfzr.combat.DamageFormulaEngine.Attack;
-import org.jfzr.game.PlayerStatusCalculator;
 
 final class ZenithImpact {
   private static final double MIN_DAMAGE_PLUS_RATE = -0.99;

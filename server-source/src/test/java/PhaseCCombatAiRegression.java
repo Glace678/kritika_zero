@@ -1166,6 +1166,24 @@ public final class PhaseCCombatAiRegression {
     mods.put("src_after_expiry", Map.of("AttackPower", 3.0), 5000L);
     check(mods.apply(Map.of("AttackPower", 0.0), 501L).get("AttackPower") == 130.0,
         "new source accepted after expired entry eviction");
+
+    var expiredFull = new CombatModifiers();
+    long monoNow = System.nanoTime();
+    for (int i = 0; i < 128; i++) {
+      expiredFull.put("exp_" + i, Map.of("AttackPower", 1.0), monoNow - 1_000_000L);
+    }
+    long futureDeadline = System.nanoTime() + 60_000_000_000L;
+    expiredFull.put("active_129", Map.of("AttackPower", 42.0), futureDeadline);
+    check(expiredFull.apply(Map.of("AttackPower", 0.0), System.nanoTime()).get("AttackPower") == 42.0,
+        "129th active modifier evicts 128 expired entries and takes effect");
+
+    var refClock = new CombatModifiers();
+    for (int i = 0; i < 128; i++) {
+      refClock.put("ref_exp_" + i, Map.of("AttackPower", 1.0), 1000L, 500L);
+    }
+    refClock.put("ref_active_129", Map.of("AttackPower", 77.0), 5000L, 2000L);
+    check(refClock.apply(Map.of("AttackPower", 0.0), 2000L).get("AttackPower") == 77.0,
+        "explicit reference time evicts 128 expired entries before capacity check");
   }
 
   private static void verifyCombatModifiersConcurrency() throws Exception {
@@ -1218,6 +1236,14 @@ public final class PhaseCCombatAiRegression {
     check(toughness.hit(51, new ToughnessEngine.Hit(4, 0, 1, 10, "   ", "", ToughnessEngine.HitType.BASIC, false), 130),
         "blank element/physical hit accepted");
     check(toughness.snapshot(51, 130).current() == 300.0, "blank element/physical hit depletes normally");
+
+    var armoredFireImmune = ToughnessEngine.fixture(
+        policy, 52, 500, true, Map.of("TG_ElementalDmgRate_FIRE", "0.0", "TG_SetArmor", "50"));
+    check(!armoredFireImmune.hit(
+            52, new ToughnessEngine.Hit(1, 0, 1, 10, "FIRE", "NONE", ToughnessEngine.HitType.SKILL, false), 100),
+        "immune hit with TG_SetArmor > 0 must not deal 0.1 floor toughness loss");
+    check(armoredFireImmune.snapshot(52, 100).current() == 500.0,
+        "immune target with TG_SetArmor=50 preserves full toughness");
 
     var tmpDir = java.nio.file.Files.createTempDirectory("phase-c-tower-weight-");
     var dbPath = tmpDir.resolve("npc.sqlite");
