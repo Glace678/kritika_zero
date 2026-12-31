@@ -184,19 +184,36 @@ public final class EndlessRiftSessionService {
 
   private record LockedRunSeed(long weekId, long seed) {}
 
+  private static final class CharacterLock {
+    int depth;
+  }
+
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
   private final Map<Long, MutableSession> sessions = new ConcurrentHashMap<>();
   private final Map<Long, LockedRunSeed> unclearedExitedSeeds = new ConcurrentHashMap<>();
-  private final ConcurrentHashMap<Long, Object> characterLocks = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Long, CharacterLock> characterLocks = new ConcurrentHashMap<>();
 
   private <T> T withCharacterLock(long characterId, Supplier<T> action) {
     while (true) {
-      Object lock = characterLocks.computeIfAbsent(characterId, ignored -> new Object());
+      CharacterLock lock = characterLocks.computeIfAbsent(characterId, ignored -> new CharacterLock());
       synchronized (lock) {
-        if (characterLocks.get(characterId) == lock) {
+        if (characterLocks.get(characterId) != lock) {
+          continue;
+        }
+        lock.depth++;
+        try {
           return action.get();
+        } finally {
+          releaseCharacterLockLocked(characterId, lock);
         }
       }
+    }
+  }
+
+  private void releaseCharacterLockLocked(long characterId, CharacterLock lock) {
+    lock.depth--;
+    if (lock.depth == 0 && !sessions.containsKey(characterId)) {
+      characterLocks.remove(characterId, lock);
     }
   }
 
@@ -485,6 +502,9 @@ public final class EndlessRiftSessionService {
   }
 
   public void disconnectSession(long characterId) {
+    if (!sessions.containsKey(characterId) && !characterLocks.containsKey(characterId)) {
+      return;
+    }
     withCharacterLock(characterId, () -> {
       sessions.remove(characterId);
       return null;
@@ -853,21 +873,7 @@ public final class EndlessRiftSessionService {
   }
 
   public Packet handleExit(Database db, long characterId) {
-    while (true) {
-      Object lock = characterLocks.computeIfAbsent(characterId, ignored -> new Object());
-      synchronized (lock) {
-        if (characterLocks.get(characterId) != lock) {
-          continue;
-        }
-        try {
-          return handleExitLocked(db, characterId);
-        } finally {
-          if (!sessions.containsKey(characterId)) {
-            characterLocks.remove(characterId, lock);
-          }
-        }
-      }
-    }
+    return withCharacterLock(characterId, () -> handleExitLocked(db, characterId));
   }
 
   private Packet handleExitLocked(Database db, long characterId) {
