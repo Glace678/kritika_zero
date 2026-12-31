@@ -23,7 +23,6 @@ public final class SboxCryptor implements ICryptor {
   private final String label;
   private final int keyInit;
   private final Direction direction;
-  private final boolean decodeDirection;
   private final Object stateLock = new Object();
   private ReplayWindow replayWindow;
   private int counter;
@@ -39,7 +38,6 @@ public final class SboxCryptor implements ICryptor {
     this.label = inputLabel;
     this.keyInit = inputKeyInit;
     this.direction = inputDirection;
-    this.decodeDirection = inputDirection == Direction.DECODE_UPLINK;
     this.replayWindow = replayWindow;
     this.counter = inputKeyInit;
     this.frameCount = 0L;
@@ -91,16 +89,32 @@ public final class SboxCryptor implements ICryptor {
   }
 
   public static SboxCryptor forClientUplinkWithReplayWindow(int forClientUplinkIndex) {
-    return forClientUplink(forClientUplinkIndex, ReplayWindow.defaultWindow());
-  }
-
-  public static SboxCryptor forClientUplink(int forClientUplinkIndex, ReplayWindow window) {
     return new SboxCryptor(
         internalDecodeTable(),
         "DefaultCryptor/dec-uplink",
         forClientUplinkIndex,
         Direction.DECODE_UPLINK,
-        window);
+        ReplayWindow.defaultWindow());
+  }
+
+  public static SboxCryptor forClientUplinkWithReplayWindow(
+      int forClientUplinkIndex, int capacity, int minTrackedBytes) {
+    return new SboxCryptor(
+        internalDecodeTable(),
+        "DefaultCryptor/dec-uplink",
+        forClientUplinkIndex,
+        Direction.DECODE_UPLINK,
+        new ReplayWindow(capacity, minTrackedBytes));
+  }
+
+  public static SboxCryptor forClientUplink(int forClientUplinkIndex, ReplayWindow window) {
+    ReplayWindow isolatedWindow = window == null ? null : window.fresh();
+    return new SboxCryptor(
+        internalDecodeTable(),
+        "DefaultCryptor/dec-uplink",
+        forClientUplinkIndex,
+        Direction.DECODE_UPLINK,
+        isolatedWindow);
   }
 
   public static SboxCryptor forServerDownlink(int forServerDownlinkIndex) {
@@ -189,13 +203,6 @@ public final class SboxCryptor implements ICryptor {
     return this.replayWindow;
   }
 
-  private void requireDecodeDirection(String opName) {
-    if (!this.decodeDirection) {
-      throw new IllegalStateException(
-          opName + " requires uplink decode cryptor, got " + this.label);
-    }
-  }
-
   private byte[] crypt(byte[] payload, int cryptIndex, int inputCryptIndex) {
     checkBounds(payload, cryptIndex, inputCryptIndex);
     byte[] result = Arrays.copyOfRange(payload, cryptIndex, cryptIndex + inputCryptIndex);
@@ -224,7 +231,7 @@ public final class SboxCryptor implements ICryptor {
   }
 
   public byte[] decodeFrameChecked(byte[] payload, int offset, int length) {
-    requireDecodeDirection("decodeFrameChecked");
+    requireDirection(Direction.DECODE_UPLINK);
     checkBounds(payload, offset, length);
     byte[] result = Arrays.copyOfRange(payload, offset, offset + length);
     synchronized (this.stateLock) {
@@ -239,7 +246,7 @@ public final class SboxCryptor implements ICryptor {
   }
 
   public void decodeFrameCheckedInPlace(byte[] frame, int offset, int length) {
-    requireDecodeDirection("decodeFrameCheckedInPlace");
+    requireDirection(Direction.DECODE_UPLINK);
     checkBounds(frame, offset, length);
     synchronized (this.stateLock) {
       ReplayWindow window = ensureReplayWindow();
@@ -282,14 +289,36 @@ public final class SboxCryptor implements ICryptor {
   }
 
   public long frameCount() {
-    return this.frameCount;
+    synchronized (this.stateLock) {
+      return this.frameCount;
+    }
   }
 
   public boolean isDecodeDirection() {
-    return this.decodeDirection;
+    return this.direction == Direction.DECODE_UPLINK;
   }
 
-  public ReplayWindow replayWindow() {
-    return this.replayWindow;
+  public boolean hasReplayWindow() {
+    synchronized (this.stateLock) {
+      return this.replayWindow != null;
+    }
+  }
+
+  public int replayWindowSize() {
+    synchronized (this.stateLock) {
+      return this.replayWindow == null ? 0 : this.replayWindow.size();
+    }
+  }
+
+  public long replayRejectedCount() {
+    synchronized (this.stateLock) {
+      return this.replayWindow == null ? 0L : this.replayWindow.rejectedCount();
+    }
+  }
+
+  public int replayWindowCapacity() {
+    synchronized (this.stateLock) {
+      return this.replayWindow == null ? 0 : this.replayWindow.capacity();
+    }
   }
 }
