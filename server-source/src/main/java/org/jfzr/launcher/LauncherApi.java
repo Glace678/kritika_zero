@@ -294,14 +294,31 @@ public final class LauncherApi implements AutoCloseable {
     }
   }
 
-  private String issueTicket(String account) {
+  private String issueTicketForSession(String sessionToken, String account) {
+    if (sessionToken == null || sessionToken.isEmpty()) {
+      return null;
+    }
     String canonical = normalizeAccount(account);
+    if (canonical.isEmpty()) {
+      return null;
+    }
     synchronized (this.credentialLock) {
+      long now = System.currentTimeMillis();
+      LauncherApi.Credential activeSession = this.sessions.get(sessionToken);
+      if (activeSession == null
+          || activeSession.expires() < now
+          || !normalizeAccount(activeSession.account()).equals(canonical)
+          || !sessionToken.equals(this.accountSessions.get(canonical))) {
+        if (activeSession != null && activeSession.expires() < now) {
+          this.sessions.remove(sessionToken, activeSession);
+          this.accountSessions.remove(canonical, sessionToken);
+        }
+        return null;
+      }
       String previousTicket = this.localLaunches.remove(canonical);
       if (previousTicket != null) {
         this.tickets.remove(previousTicket);
       }
-      long now = System.currentTimeMillis();
       this.tickets.entrySet().removeIf(entry -> entry.getValue().expires() < now);
       this.localLaunches.entrySet().removeIf(entry -> !this.tickets.containsKey(entry.getValue()));
       if (this.tickets.size() >= MAX_CREDENTIALS) {
@@ -414,7 +431,7 @@ public final class LauncherApi implements AutoCloseable {
   }
 
   private void replyStatus(HttpExchange httpExchange) throws Exception {
-    try (Connection connection = this.ctx.database().open()) {
+    try (Connection connection = this.db.open()) {
       reply(
           httpExchange,
           200,
@@ -807,7 +824,11 @@ public final class LauncherApi implements AutoCloseable {
       reply(httpExchange, 403, "error", "账号已停用或被封禁");
       return;
     }
-    String currentIssue = this.issueTicket(credential.account());
+    String currentIssue = this.issueTicketForSession(sessionToken, credential.account());
+    if (currentIssue == null) {
+      reply(httpExchange, 401, "error", "登录已过期，请重新登录");
+      return;
+    }
     reply(httpExchange, 200, "ticket", currentIssue);
   }
 
@@ -831,20 +852,23 @@ public final class LauncherApi implements AutoCloseable {
     if (canonicalAccount.isEmpty()) {
       return false;
     }
-    if (FairPlayBanStore.activeBan(this.db, canonicalAccount, 0L, "") != null) {
-      return false;
-    }
-    boolean enabled;
+    long accountId = 0L;
+    boolean enabled = false;
     try (Connection connection = this.db.open();
         PreparedStatement findAccount =
-            connection.prepareStatement("SELECT banned FROM account WHERE LOWER(login)=?")) {
+            connection.prepareStatement("SELECT id, banned FROM account WHERE LOWER(login)=?")) {
       findAccount.setString(1, canonicalAccount);
       try (ResultSet rows = findAccount.executeQuery()) {
-        enabled = rows.next() && rows.getInt(1) == 0;
+        if (rows.next()) {
+          accountId = rows.getLong(1);
+          enabled = rows.getInt(2) == 0;
+        }
       }
     }
     if (!enabled
-        || FairPlayBanStore.activeBan(this.db, canonicalAccount, 0L, "") != null) {
+        || FairPlayBanStore.activeBan(this.db, canonicalAccount, 0L, "") != null
+        || (accountId > 0L
+            && FairPlayBanStore.activeBan(this.db, Long.toString(accountId), 0L, "") != null)) {
       this.revokeAccountCredentials(canonicalAccount);
       return false;
     }
