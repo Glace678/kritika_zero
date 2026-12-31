@@ -118,7 +118,7 @@ public final class PartyRuntimeService implements AutoCloseable {
   private final PartyRunLifecycleObserver lifecycleObserver;
 
   public PartyRuntimeService(GameContext ctx) {
-    this(ctx, new PartyMazeProgressStore(ctx == null ? null : ctx.database()));
+    this(ctx, ctx == null ? new PartyMazeProgressStore(null) : ctx.mazeProgress());
   }
 
   private PartyRuntimeService(GameContext ctx, PartyMazeProgressStore progressStore) {

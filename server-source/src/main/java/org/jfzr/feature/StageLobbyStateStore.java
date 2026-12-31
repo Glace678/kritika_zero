@@ -45,7 +45,9 @@ import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
+import org.jfzr.world.stage.StageGraph;
 import org.jfzr.world.stage.StageReferences;
+import org.jfzr.world.stage.UniversalStageCatalog;
 import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -754,27 +756,30 @@ public final class StageLobbyStateStore {
       int characterId,
       String stageContext,
       StageReferences.Maze maze) {
-    if (maze == null || !maze.id().equals(stageContext)) {
-      return new ParallelMazeRules.EntryCheck(true, "non-maze", null, 0, 0, false);
-    }
-    int requestedStep = resolveRechallengeMazeStep(clientSession, maze);
-    long combatPower = computeRechallengeCombatPower(context, clientSession, characterId);
+    UniversalStageCatalog catalog =
+        context == null || context.stageInfos() == null ? null : context.stageInfos().catalog();
+    StageGraph graph = stageGraph(catalog, stageContext);
+    boolean mazeExpected = ParallelMazeRules.isMazeStageExpected(maze, graph, stageContext);
+    int requestedStep = mazeExpected ? resolveRechallengeMazeStep(clientSession) : 0;
+    int maxUnlockedStep = (mazeExpected && context != null)
+        ? context.mazeProgress().maxUnlockedStep(characterId, maze)
+        : 0;
+    long combatPower = (maze != null && maze.id().equals(stageContext))
+        ? computeRechallengeCombatPower(context, clientSession, characterId)
+        : 0L;
     return ParallelMazeRules.verifyEntry(
-        maze, stageContext, requestedStep, 0, false, combatPower);
+        maze, stageContext, mazeExpected, maxUnlockedStep, requestedStep, 0, false, combatPower);
   }
 
-  private static int resolveRechallengeMazeStep(Session clientSession, StageReferences.Maze maze) {
-    int diff = clientSession == null ? 0 : clientSession.dungeonDifficulty();
-    if (diff > 0 && maze.steps().contains(diff)) {
-      return diff;
+  private static StageGraph stageGraph(UniversalStageCatalog catalog, String stageId) {
+    if (catalog == null || stageId == null || catalog.ambiguousIds().contains(stageId)) {
+      return null;
     }
-    int minStep = Integer.MAX_VALUE;
-    for (int step : maze.steps()) {
-      if (step < minStep) {
-        minStep = step;
-      }
-    }
-    return minStep == Integer.MAX_VALUE ? 1 : minStep;
+    return catalog.stage(stageId);
+  }
+
+  private static int resolveRechallengeMazeStep(Session clientSession) {
+    return clientSession == null ? 0 : clientSession.dungeonDifficulty();
   }
 
   private static long computeRechallengeCombatPower(
