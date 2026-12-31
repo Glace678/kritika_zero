@@ -1906,11 +1906,125 @@ public class RecoveryRegression {
       assertControlReply(port, "PING " + token + "\n", expectedOk, "valid PING bypasses cooldown");
 
       verifySlowConnectionIsolated(port, token, expectedOk);
+      verifyLocalControlBackoffAndWarningThrottle(control, port, token, expectedOk);
 
       assertControlReply(port, "STOP " + token + "\n", expectedOk, "valid STOP after recovery");
       if (!stopped.await(2, java.util.concurrent.TimeUnit.SECONDS)) {
         throw new AssertionError("STOP callback was not invoked");
       }
+    }
+  }
+
+  private static void verifyLocalControlBackoffAndWarningThrottle(
+      AutoCloseable control, int port, String token, String expectedOk) throws Exception {
+    var warnings = new java.util.concurrent.CopyOnWriteArrayList<String>();
+    var julLogger = java.util.logging.Logger.getLogger("org.jfzr.LocalControl");
+    var handler =
+        new java.util.logging.Handler() {
+          @Override
+          public void publish(java.util.logging.LogRecord record) {
+            if (record != null
+                && record.getLevel().intValue() >= java.util.logging.Level.WARNING.intValue()) {
+              String message = record.getMessage();
+              Object[] params = record.getParameters();
+              warnings.add(
+                  params != null && params.length > 0
+                      ? java.text.MessageFormat.format(message, params)
+                      : message);
+            }
+          }
+
+          @Override
+          public void flush() {}
+
+          @Override
+          public void close() {}
+        };
+    julLogger.addHandler(handler);
+    try {
+      long backoffStart = System.nanoTime();
+      for (int i = 0; i < 6; i++) {
+        assertControlReply(
+            port, "PING badtoken\n", "DENIED", "backoff invalid attempt " + (i + 1));
+      }
+      long sixAttemptsMs =
+          java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - backoffStart);
+      if (sixAttemptsMs < 500L) {
+        throw new AssertionError(
+            "expected bounded backoff delay for 6 invalid PINGs, took only "
+                + sixAttemptsMs
+                + "ms");
+      }
+
+      // Reach MAX_FAILURE_STREAK (8), then trigger a suppressed 9th failure inside the interval.
+      for (int i = 6; i < 9; i++) {
+        assertControlReply(
+            port, "PING badtoken\n", "DENIED", "streak invalid attempt " + (i + 1));
+      }
+      int warningsBeforeInterval = warnings.size();
+      if (warningsBeforeInterval < 6) {
+        throw new AssertionError(
+            "expected warnings for streaks 3..8, saw " + warningsBeforeInterval);
+      }
+
+      // Advance lastAlertNanos past alertSummaryIntervalNanos to verify periodic summary warning.
+      var lastAlertField = control.getClass().getDeclaredField("lastAlertNanos");
+      lastAlertField.setAccessible(true);
+      var intervalField = control.getClass().getDeclaredField("alertSummaryIntervalNanos");
+      intervalField.setAccessible(true);
+      long warningInterval = intervalField.getLong(control);
+      long previousLastAlert = lastAlertField.getLong(control);
+      lastAlertField.setLong(control, previousLastAlert - warningInterval - 1_000_000L);
+
+      assertControlReply(port, "PING badtoken\n", "DENIED", "periodic warning after interval");
+      if (warnings.size() != warningsBeforeInterval + 1) {
+        throw new AssertionError(
+            "expected periodic warning after interval elapsed; before="
+                + warningsBeforeInterval
+                + ", after="
+                + warnings.size());
+      }
+      String latestWarning = warnings.get(warnings.size() - 1);
+      if (!latestWarning.contains("suppressed=1")) {
+        throw new AssertionError("expected suppressed count in warning, got: " + latestWarning);
+      }
+
+      // Saturate backoff slots with concurrent bad PINGs while verifying valid PING is not starved.
+      var badDone = new java.util.concurrent.CountDownLatch(3);
+      var badErrors = new java.util.concurrent.CopyOnWriteArrayList<Throwable>();
+      for (int i = 0; i < 3; i++) {
+        Thread bad =
+            new Thread(
+                () -> {
+                  try {
+                    assertControlReply(port, "PING badtoken\n", "DENIED", "concurrent bad PING");
+                  } catch (Throwable ex) {
+                    badErrors.add(ex);
+                  } finally {
+                    badDone.countDown();
+                  }
+                },
+                "local-control-bad-" + i);
+        bad.setDaemon(true);
+        bad.start();
+      }
+      Thread.sleep(100L);
+      long validStart = System.nanoTime();
+      assertControlReply(
+          port, "PING " + token + "\n", expectedOk, "valid PING during concurrent backoff");
+      long validMs =
+          java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - validStart);
+      if (validMs > 300L) {
+        throw new AssertionError("valid PING was starved by backoff workers: " + validMs + "ms");
+      }
+      if (!badDone.await(3, java.util.concurrent.TimeUnit.SECONDS)) {
+        throw new AssertionError("concurrent bad PING threads did not complete");
+      }
+      if (!badErrors.isEmpty()) {
+        throw new AssertionError("concurrent bad PING failed", badErrors.get(0));
+      }
+    } finally {
+      julLogger.removeHandler(handler);
     }
   }
 

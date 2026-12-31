@@ -57,6 +57,7 @@ final class LocalControl implements AutoCloseable {
   private final AtomicInteger workerSeq = new AtomicInteger();
   private final AtomicBoolean stopTriggered = new AtomicBoolean();
   private final Object authLock = new Object();
+  private final Object backoffLock = new Object();
   private volatile boolean closed;
   private int consecutiveFailures;
   private long blockedUntilNanos;
@@ -317,25 +318,20 @@ final class LocalControl implements AutoCloseable {
       return;
     }
     try {
-      sleepBackoff(decision.delayMs());
+      waitUntilDeadline(System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(decision.delayMs()));
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
     } finally {
       backoffSlots.release();
     }
   }
 
-  private void sleepBackoff(long delayMs) {
-    long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(delayMs);
-    while (!closed) {
+  private void waitUntilDeadline(long deadlineNanos) throws InterruptedException {
+    synchronized (backoffLock) {
       long remainingNanos = deadlineNanos - System.nanoTime();
-      if (remainingNanos <= 0L) {
-        return;
-      }
-      long sleepMs = Math.min(50L, Math.max(1L, (remainingNanos + 999_999L) / 1_000_000L));
-      try {
-        Thread.sleep(sleepMs);
-      } catch (InterruptedException interrupted) {
-        Thread.currentThread().interrupt();
-        return;
+      while (!closed && remainingNanos > 0L) {
+        backoffLock.wait(remainingNanos / 1_000_000L, (int) (remainingNanos % 1_000_000L));
+        remainingNanos = deadlineNanos - System.nanoTime();
       }
     }
   }
@@ -448,6 +444,9 @@ final class LocalControl implements AutoCloseable {
     }
 
     closed = true;
+    synchronized (backoffLock) {
+      backoffLock.notifyAll();
+    }
     try {
       server.close();
     } catch (IOException failure) {
