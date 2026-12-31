@@ -22,6 +22,8 @@ import org.jfzr.economy.TradeModels.TradeCurrency;
 
 /** Moves or returns escrow exclusively on the session owner's existing SQLite transaction. */
 final class TradeSettlement {
+  private static final String TRADE_REFUND_MAIL_KIND = "TRADE";
+
   private TradeSettlement() {}
 
   private record Wallet(long gold, long diamonds) {
@@ -187,7 +189,7 @@ final class TradeSettlement {
     MailService.deliverCurrencyMail(
         conn, ownerId, sourceKey, "交易取消退回",
         "钱包已达上限，已将交易托管货币退回至系统邮件。",
-        goldMail, diaMail, 0L, MailService.DEFAULT_SENDER, "SYSTEM");
+        goldMail, diaMail, 0L, MailService.DEFAULT_SENDER, TRADE_REFUND_MAIL_KIND);
   }
 
   private static void restoreEscrowedItem(Connection conn, String tradeId, EscrowedItem item)
@@ -210,7 +212,7 @@ final class TradeSettlement {
       MailService.deliverEscrowedItem(
           conn, item.ownerId(), sourceKey, "交易取消退回",
           "背包已满，已将交易托管物品退回至系统邮件。", 0, 0L, 0L,
-          MailService.DEFAULT_SENDER, "SYSTEM", mailSafe);
+          MailService.DEFAULT_SENDER, TRADE_REFUND_MAIL_KIND, mailSafe);
     }
   }
 
