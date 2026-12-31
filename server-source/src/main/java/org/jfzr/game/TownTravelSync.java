@@ -31,21 +31,33 @@ public final class TownTravelSync {
       return true;
     }
     String village = resolveVillage(gameContext, clientSession, opcode, requested);
-    var character = gameContext.characters().findById(clientSession.characterId());
-    var stage = village == null ? null : gameContext.stageLicenses().stageByHash(ItemHash.of(village));
-    if (!canTravel(gameContext, clientSession, character, stage)) {
-      String minimum = stage == null ? "" : "，所需等级：" + stage.minimumLevel();
-      fail(gameContext, clientSession, opcode, "尚未解锁该城镇" + minimum);
+    if (village == null || village.isBlank()) {
+      fail(gameContext, clientSession, opcode, "城镇传送请求无效");
       return true;
     }
-    String sector = gameContext.stageInfos().startingSector(village);
+    var character = gameContext.characters().findById(clientSession.characterId());
+    var stage = gameContext.stageLicenses().stageByHash(ItemHash.of(village));
+    if (stage == null || !village.equals(stage.id())) {
+      fail(gameContext, clientSession, opcode, "城镇传送请求无效");
+      return true;
+    }
+    if (!canTravel(gameContext, clientSession, character, stage)) {
+      fail(gameContext, clientSession, opcode, "尚未解锁该城镇，所需等级：" + stage.minimumLevel());
+      return true;
+    }
+    String canonicalVillage = stage.id();
+    String sector = gameContext.stageInfos().startingSector(canonicalVillage);
+    if (sector == null || sector.isBlank()) {
+      fail(gameContext, clientSession, opcode, "城镇传送请求无效");
+      return true;
+    }
     // 落盘成功后才离开旧房间；失败时角色仍可在原处重试。
-    gameContext.progress().recordVillageEnter(character.id(), village);
-    resetVillageTravelState(gameContext, clientSession, village, sector);
+    gameContext.progress().recordVillageEnter(character.id(), canonicalVillage);
+    resetVillageTravelState(gameContext, clientSession, canonicalVillage, sector);
     if (opcode == 59232) {
       gameContext.sendPacket(clientSession, new Packet(58399, new PacketWriter().u32(0L).toByteArray()));
     }
-    gameContext.sendPacket(clientSession, new Packet(18557, reply(0, village, sector)));
+    gameContext.sendPacket(clientSession, new Packet(18557, reply(0, canonicalVillage, sector)));
     return true;
   }
 
