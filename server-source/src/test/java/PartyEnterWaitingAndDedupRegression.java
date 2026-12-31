@@ -297,11 +297,130 @@ public final class PartyEnterWaitingAndDedupRegression {
         "TTL 过期惰性清理后单队队列应释放并允许新申请，实际: " + afterPrune);
   }
 
+  private static void testRespondInviteReconcilesExpiredEnterWaiting() {
+    testRespondInviteAfterExpiredEnterWaitingJoinsAndBroadcastsCancel();
+    testRespondInviteAfterExpiredEnterWaitingWhenBlockedStillBroadcastsCancel();
+    testRespondInviteDeclineWithExpiredEnterWaitingDoesNotThrow();
+  }
+
+  private static void testRespondInviteAfterExpiredEnterWaitingJoinsAndBroadcastsCancel() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(30_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions, (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        clock::get);
+
+    Session alice = makeSession(sessions, 601, "AliceExp");
+    Session bob = makeSession(sessions, 602, "BobExp");
+    Session carol = makeSession(sessions, 603, "CarolExp");
+
+    var created = parties.createParty(alice, "ExpireParty", "TownA", 101, "Stage1", 1, 4, "", false);
+    check(created.status() == PartyModels.Status.OK, "创建超时等待测试队伍");
+    int serial = created.party().partySerial();
+    check(parties.invite(alice, "BobExp").status() == PartyModels.Status.OK, "邀请 BobExp");
+    check(parties.respondInvite(bob, 0).status() == PartyModels.Status.OK, "BobExp 入队");
+    check(parties.setReady(alice, true).status() == PartyModels.Status.OK, "AliceExp 就绪");
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.NOT_READY,
+        "队伍进入 enterWaiting");
+
+    clock.addAndGet(10_000_000_000L);
+    check(parties.invite(alice, "CarolExp").status() == PartyModels.Status.OK,
+        "等待期间发出对 CarolExp 的邀请");
+    rx.values().forEach(List::clear);
+
+    // 推进时钟至进本等待超时（60s），同时邀请尚未超过 INVITE_TTL_NS（50s < 60s）
+    clock.addAndGet(PartyModels.ENTER_WAITING_TTL_NS - 10_000_000_000L);
+    var res = parties.respondInvite(carol, 0);
+    check(res.status() == PartyModels.Status.OK && res.code() == 0,
+        "进本等待超时后 respondInvite(0) 应自动结算并入队，实际: " + res);
+    var snap = parties.getPartyInfo(serial);
+    check(snap != null && !snap.enterWaiting(), "进本等待状态应被复位");
+    check(parties.memberIdsOf(601).equals(Set.of(601, 602, 603)), "CarolExp 应成功加入队伍");
+    check(countOpcode(rx.getOrDefault(601, List.of()), PartyModels.OP_S2C_CANCEL_ENTER_WAITING) == 1,
+        "AliceExp 应收到 1 次 OP_S2C_CANCEL_ENTER_WAITING");
+    check(countOpcode(rx.getOrDefault(602, List.of()), PartyModels.OP_S2C_CANCEL_ENTER_WAITING) == 1,
+        "BobExp 应收到 1 次 OP_S2C_CANCEL_ENTER_WAITING");
+    check(decodeIntResults(rx.getOrDefault(603, List.of()), PartyModels.OP_S2C_ACCEPT)
+        .equals(List.of(0)), "CarolExp 应收到 OP_S2C_ACCEPT(0)");
+  }
+
+  private static void testRespondInviteAfterExpiredEnterWaitingWhenBlockedStillBroadcastsCancel() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(40_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions, (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        clock::get);
+
+    Session alice = makeSession(sessions, 701, "AliceBlocked");
+    Session bob = makeSession(sessions, 702, "BobBlocked");
+    Session carol = makeSession(sessions, 703, "CarolBlocked");
+
+    var created = parties.createParty(alice, "BlockedExpireParty", "TownA", 101, "Stage1", 1, 4, "", false);
+    check(created.status() == PartyModels.Status.OK, "创建阻断超时测试队伍");
+    int serial = created.party().partySerial();
+    check(parties.invite(alice, "BobBlocked").status() == PartyModels.Status.OK, "邀请 BobBlocked");
+    check(parties.respondInvite(bob, 0).status() == PartyModels.Status.OK, "BobBlocked 入队");
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.NOT_READY,
+        "队伍进入 enterWaiting");
+
+    clock.addAndGet(10_000_000_000L);
+    check(parties.invite(alice, "CarolBlocked").status() == PartyModels.Status.OK,
+        "等待期间邀请 CarolBlocked");
+    // 原队长断线，触发后续 respondInvite 时队长交接给 BobBlocked，从而命中 LEADER_CHANGED 入队阻断
+    alice.channel().close().syncUninterruptibly();
+    sessions.remove(alice);
+    rx.values().forEach(List::clear);
+
+    clock.addAndGet(PartyModels.ENTER_WAITING_TTL_NS - 10_000_000_000L);
+    var blocked = parties.respondInvite(carol, 0);
+    check(blocked.status() == PartyModels.Status.INVALID_STATE
+        && blocked.code() == 9 && "LEADER_CHANGED".equals(blocked.message()),
+        "原队长变更后 respondInvite(0) 应返回 LEADER_CHANGED(9)，实际: " + blocked);
+    var snap = parties.getPartyInfo(serial);
+    check(snap != null && !snap.enterWaiting(),
+        "即便入队校验被阻断，已超时的 enterWaiting 仍应被结算复位");
+    check(parties.getMyPartyInfo(703) == null, "CarolBlocked 不应加入队伍");
+    check(countOpcode(rx.getOrDefault(702, List.of()), PartyModels.OP_S2C_CANCEL_ENTER_WAITING) == 1,
+        "入队阻断时仍应向在线队员 BobBlocked 广播 OP_S2C_CANCEL_ENTER_WAITING");
+  }
+
+  private static void testRespondInviteDeclineWithExpiredEnterWaitingDoesNotThrow() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(50_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions, (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        clock::get);
+
+    Session alice = makeSession(sessions, 801, "AliceDec");
+    Session bob = makeSession(sessions, 802, "BobDec");
+    Session carol = makeSession(sessions, 803, "CarolDec");
+
+    check(parties.createParty(alice, "DecParty", "TownA", 101, "Stage1", 1, 4, "", false).status()
+        == PartyModels.Status.OK, "创建拒绝测试队伍");
+    check(parties.invite(alice, "BobDec").status() == PartyModels.Status.OK, "邀请 BobDec");
+    check(parties.respondInvite(bob, 0).status() == PartyModels.Status.OK, "BobDec 入队");
+    check(parties.startEnterWaiting(alice, 1).status() == PartyModels.Status.NOT_READY, "进入 enterWaiting");
+    clock.addAndGet(10_000_000_000L);
+    check(parties.invite(alice, "CarolDec").status() == PartyModels.Status.OK, "等待期邀请 CarolDec");
+    rx.values().forEach(List::clear);
+
+    clock.addAndGet(PartyModels.ENTER_WAITING_TTL_NS - 10_000_000_000L);
+    var declined = parties.respondInvite(carol, 1);
+    check(declined.status() == PartyModels.Status.OK && "REJECTED".equals(declined.message()),
+        "进本等待超时后拒绝邀请应正常返回 REJECTED，实际: " + declined);
+    check(countOpcode(rx.getOrDefault(801, List.of()), PartyModels.OP_S2C_CANCEL_ENTER_WAITING) == 0,
+        "拒绝邀请分支不应触发额外等待超时广播");
+  }
+
   public static void main(String[] args) {
     testAutoAcceptEnterWaitingBlocksOutsiderAndAllowsLaunch();
     testManualEnterWaitingBlocksAllPathsAllowsDeclineAndCancelRecovery();
     testDuplicateJoinAndSamePartyInviteDedupAndTtlExpiry();
     testPendingJoinCapacityLimitsAndLazyPrune();
+    testRespondInviteReconcilesExpiredEnterWaiting();
     System.out.println("PASS: PartyEnterWaitingAndDedupRegression");
   }
 }

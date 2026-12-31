@@ -1072,10 +1072,10 @@ public final class PartyRuntimeService implements AutoCloseable {
         } else {
           MutableParty p = state.parties.get(inv.partySerial());
           reconcile = reconcileLeaderIfOfflineLocked(p);
+          p = state.parties.get(inv.partySerial());
+          timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
           failure = state.validateInviteAcceptLocked(inv, invitee.characterId(), nowNs);
           if (failure == null) {
-            p = state.parties.get(inv.partySerial());
-            timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
             staleRun = reconcileActiveRunLocked(p, nowNs);
             if (state.dungeonSync.hasActiveRun(p.serial)) {
               failure = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
@@ -1084,7 +1084,6 @@ public final class PartyRuntimeService implements AutoCloseable {
             }
           }
           if (failure == null) {
-            p = state.parties.get(inv.partySerial());
             MutableMember m = state.memberFromProfile(invitee, inviteeProfile);
             p.members.put(m.charId, m);
             state.byMember.put(m.charId, p);
