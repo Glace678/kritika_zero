@@ -69,6 +69,7 @@ public final class AdminControlPlane implements AutoCloseable {
   private final AdminAuth auth;
   private final ConsoleData data;
   private final Cidr allowed;
+  private final Cidr trustedProxy;
   private final String bindHost;
   private final String adminHost;
   private final boolean secureCookie;
@@ -164,6 +165,7 @@ public final class AdminControlPlane implements AutoCloseable {
     String allowCidr = resolveAllowCidr(bind);
     String adminHost = resolveAdminHost(bind);
     PublicOrigin publicOrigin = resolvePublicOrigin(bind, adminHost, secureCookie);
+    Cidr trustedProxy = resolveTrustedProxyCidr();
     var secrets = new HashMap<String, char[]>();
     for (String name : List.of("admin", "operator", "viewer")) {
       var value = System.getenv("P9_" + name.toUpperCase(Locale.ROOT) + "_PASSWORD");
@@ -181,7 +183,15 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     return new AdminControlPlane(
         db, sessions, port, secrets, null, observed, writes, bind, allowCidr, adminHost,
-        secureCookie, publicOrigin);
+        secureCookie, publicOrigin, trustedProxy);
+  }
+
+  private static Cidr resolveTrustedProxyCidr() {
+    String raw = System.getProperty("jfzr.p9.adminTrustedProxyCidr");
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    return Cidr.parse(raw.strip());
   }
 
   private static String resolveAllowCidr(String bind) {
@@ -231,7 +241,7 @@ public final class AdminControlPlane implements AutoCloseable {
       throws Exception {
     this(
         db, sessions, port, secrets, null, null, writes, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null);
+        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr());
   }
 
   AdminControlPlane(
@@ -239,7 +249,7 @@ public final class AdminControlPlane implements AutoCloseable {
       throws Exception {
     this(
         db, sessions, port, secrets, lab, null, false, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null);
+        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr());
   }
 
   private AdminControlPlane(
@@ -254,7 +264,8 @@ public final class AdminControlPlane implements AutoCloseable {
       String allowCidr,
       String adminHost,
       boolean secureCookie,
-      PublicOrigin publicOrigin)
+      PublicOrigin publicOrigin,
+      Cidr trustedProxy)
       throws Exception {
     check(lab == null || port == 0, "ephemeral_only");
     check(lab == null || !writes, "lab_or_live_only");
@@ -263,6 +274,7 @@ public final class AdminControlPlane implements AutoCloseable {
     this.adminHost = adminHost;
     this.secureCookie = secureCookie;
     this.publicOrigin = publicOrigin;
+    this.trustedProxy = trustedProxy;
     allowed = Cidr.parse(allowCidr);
     auth = new AdminAuth(secrets);
     engine = new SqliteWriteBatchEngine(db, 8, 3);
@@ -451,6 +463,12 @@ public final class AdminControlPlane implements AutoCloseable {
     }
   }
 
+  private String resolveClientAddress(HttpExchange httpExchange) {
+    String peerAddr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
+    return extractForwardedClientIp(
+        httpExchange.getRequestHeaders().get("X-Forwarded-For"), trustedProxy, peerAddr);
+  }
+
   private void handle(HttpExchange httpExchange) throws IOException {
     try (httpExchange) {
       var currentHeaders = httpExchange.getResponseHeaders();
@@ -462,13 +480,14 @@ public final class AdminControlPlane implements AutoCloseable {
           "Content-Security-Policy",
           "default-src 'self'; frame-ancestors 'none'; "
               + "base-uri 'none'; object-src 'none'; form-action 'self'");
-      String addr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
-      if (!allowed.contains(addr)) {
+      String peerAddr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
+      if (!allowed.contains(peerAddr)) {
         currentHeaders.set("Connection", "close");
-        recordDenial(addr, "anonymous", AdminAuth.Role.VIEWER, "cidr_denied", 403, false);
+        recordDenial(peerAddr, "anonymous", AdminAuth.Role.VIEWER, "cidr_denied", 403, false);
         reply(httpExchange, 403, Map.of("error", "access_denied"));
         return;
       }
+      String addr = resolveClientAddress(httpExchange);
       QuotaBucket bucket;
       try {
         bucket = classifyQuota(httpExchange, addr);
@@ -591,7 +610,7 @@ public final class AdminControlPlane implements AutoCloseable {
   }
 
   private void dispatch(HttpExchange httpExchange) throws Exception {
-    String addr = httpExchange.getRemoteAddress().getAddress().getHostAddress();
+    String addr = resolveClientAddress(httpExchange);
     var headers = httpExchange.getRequestHeaders();
     String host = headers.getFirst("Host");
     String origin = headers.getFirst("Origin");

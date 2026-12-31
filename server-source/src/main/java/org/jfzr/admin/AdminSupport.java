@@ -293,6 +293,41 @@ public final class AdminSupport {
     return parsed;
   }
 
+  public static String extractForwardedClientIp(
+      List<String> forwardedForHeaders, Cidr trustedProxy, String fallbackPeer) {
+    if (trustedProxy == null
+        || fallbackPeer == null
+        || !trustedProxy.contains(fallbackPeer)
+        || forwardedForHeaders == null
+        || forwardedForHeaders.isEmpty()) {
+      return fallbackPeer;
+    }
+    for (int h = forwardedForHeaders.size() - 1; h >= 0; h--) {
+      String resolved = parseForwardedHeader(forwardedForHeaders.get(h), trustedProxy);
+      if (resolved != null) {
+        return resolved.isEmpty() ? fallbackPeer : resolved;
+      }
+    }
+    return fallbackPeer;
+  }
+
+  private static String parseForwardedHeader(String header, Cidr trustedProxy) {
+    if (header == null || header.isBlank()) {
+      return null;
+    }
+    String[] parts = header.split(",", -1);
+    for (int i = parts.length - 1; i >= 0; i--) {
+      String candidate = parts[i].strip();
+      if (!isValidIpv4(candidate)) {
+        return "";
+      }
+      if (!trustedProxy.contains(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
   public record Cidr(int network, int mask) {
     public static int bits(String address) {
       String[] pcs = address.split("\\.", -1);
