@@ -239,7 +239,7 @@ public final class PvpSiegeWatchEntryRegression {
 
       check(PvpMatchService.recordGuildSiegeResult(dao, 2, 5001L, 1200, true, "VICTORY"),
           "record guild siege result");
-      verifySiegeRefreshReadOnlySecurity(db, dao, s301, s303, s305);
+      verifySiegeRefreshReadOnlySecurity(db, dao, s301, s303, s305, s307);
       dispatchStateful(db, s303, PvpMatchService.OP_REFRESH_SIEGE,
           new PacketWriter().u32(2).u64(5001L).u32(300).u32(2).toByteArray());
       Packet blockedPacket = dispatchSingle(db, s301, PvpMatchService.OP_SIEGE_RESULT,
@@ -261,45 +261,82 @@ public final class PvpSiegeWatchEntryRegression {
   }
 
   private static void verifySiegeRefreshReadOnlySecurity(
-      Database db, P12WaveStateDao dao, Session left301, Session rival303, Session watcher305)
-      throws Exception {
-    Session outsider = sessionFor(306, "Outsider306");
-    byte[] inflatePayload = new PacketWriter().u32(2).u64(5001L).u32(1000000).u32(99).toByteArray();
-    byte[] wipePayload = new PacketWriter().u32(2).u64(5001L).u32(-2000000000).u32(0).toByteArray();
+      Database db, P12WaveStateDao dao, Session left301, Session rival303, Session watcher305,
+      Session guildless307) throws Exception {
+    byte[] inflatePayload = new PacketWriter().u32(2).u64(5001L).u32(999999).u32(99).toByteArray();
+    byte[] wipePayload = new PacketWriter().u32(2).u64(5001L).u32(-999999).u32(0).toByteArray();
     byte[] fakeRowPayload = new PacketWriter().u32(9).u64(9999L).u32(500).u32(3).toByteArray();
 
     // 1. 无公会/未参战角色篡改 5001 积分、清零积分或伪造不存在战区/公会行均须拒绝且零落库变更
-    dispatchStateful(db, outsider, PvpMatchService.OP_REFRESH_SIEGE, inflatePayload);
-    dispatchStateful(db, outsider, PvpMatchService.OP_REFRESH_SIEGE, wipePayload);
-    dispatchStateful(db, outsider, PvpMatchService.OP_REFRESH_SIEGE, fakeRowPayload);
-    check(handleRefreshSiegeResult(dao, outsider, inflatePayload) == 1,
-        "outsider refresh must return Result=1");
+    dispatchStateful(db, guildless307, PvpMatchService.OP_REFRESH_SIEGE, inflatePayload);
+    dispatchStateful(db, guildless307, PvpMatchService.OP_REFRESH_SIEGE, wipePayload);
+    dispatchStateful(db, guildless307, PvpMatchService.OP_REFRESH_SIEGE, fakeRowPayload);
+    check(handleRefreshSiegeResult(dao, guildless307, inflatePayload) == 1,
+        "guildless outsider inflate refresh must return Result=1");
+    check(handleRefreshSiegeResult(dao, guildless307, wipePayload) == 1,
+        "guildless outsider wipe refresh must return Result=1");
+    check(handleRefreshSiegeResult(dao, guildless307, fakeRowPayload) == 1,
+        "guildless outsider fake-row refresh must return Result=1");
     check(handleRefreshSiegeResult(dao, left301, inflatePayload) == 1,
         "already-left participant refresh must return Result=1");
     check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_result WHERE zone_index=9 AND guild_id=9999") == 0,
         "forged refresh must not create new siege result row");
 
-    // 2. 敌对公会参战者 s303 向 5001 发送 +300/step=2 不得修改 5001 积分与阶段
+    // 2. 敌对公会参战者 s303 (guild 5002) 向 5001 发送正负分篡改必须拒绝 (Result=1) 且不得改分
     byte[] rivalTamper = new PacketWriter().u32(2).u64(5001L).u32(300).u32(2).toByteArray();
     dispatchStateful(db, rival303, PvpMatchService.OP_REFRESH_SIEGE, rivalTamper);
-    check(handleRefreshSiegeResult(dao, rival303, rivalTamper) == 0,
-        "active zone-2 participant refresh returns Result=0 without writing score/step");
+    check(handleRefreshSiegeResult(dao, rival303, rivalTamper) == 1,
+        "rival guild member targeting 5001 must return Result=1");
+    check(handleRefreshSiegeResult(dao, rival303, inflatePayload) == 1,
+        "rival guild member inflate targeting 5001 must return Result=1");
+    check(handleRefreshSiegeResult(dao, rival303, wipePayload) == 1,
+        "rival guild member wipe targeting 5001 must return Result=1");
+    byte[] rivalOwnZone = new PacketWriter().u32(2).u64(5002L).u32(777).u32(4).toByteArray();
+    check(handleRefreshSiegeResult(dao, rival303, rivalOwnZone) == 0,
+        "rival guild member refreshing own guild 5002 returns Result=0 without writing score/step");
+    check(queryInt(db, "SELECT score FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=5002") == 0,
+        "5002 guild siege score remains 0 after own-guild refresh");
+    check(queryInt(db, "SELECT step FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=5002") == 1,
+        "5002 guild siege step remains 1 after own-guild refresh");
     check(handleRefreshSiegeResult(dao, rival303, new PacketWriter().u32(3).toByteArray()) == 1,
         "mismatched zone refresh must return Result=1");
 
-    // 3. 5001 公会活跃参战者发送 +500/step=5 仅做只读校验，不改变积分与阶段
-    Session active5001 = sessionFor(307, "GuildActive307");
+    // 3. 5001 公会活跃参战者发送非零分差/阶段覆盖仅做只读校验，返回 Result=0 且不改变积分与阶段
+    Session active5001 = sessionFor(309, "GuildActive309");
     check(Long.valueOf(0L).equals(
         dispatchDecoded(db, active5001, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(2, 5001L, 0))
-            .get("Result")), "307 joined guild 5001 zone 2");
+            .get("Result")), "309 joined guild 5001 zone 2");
     byte[] memberTamper = new PacketWriter().u32(2).u64(5001L).u32(500).u32(5).toByteArray();
     dispatchStateful(db, active5001, PvpMatchService.OP_REFRESH_SIEGE, memberTamper);
     check(handleRefreshSiegeResult(dao, active5001, memberTamper) == 0,
-        "5001 active participant refresh with zone=2 returns Result=0");
+        "5001 active participant refresh with zone=2 guild=5001 returns Result=0");
+    check(handleRefreshSiegeResult(dao, active5001, wipePayload) == 0,
+        "5001 active participant refresh ignores negative scoreDelta and returns Result=0");
     check(handleRefreshSiegeResult(dao, active5001, EMPTY) == 0,
-        "5001 active participant empty-body refresh returns Result=0");
+        "5001 active participant unique empty-body refresh returns Result=0");
 
-    // 4. 观战者 s305 发送刷新不被识别为参战者且无写库副作用
+    // 4. 多战区同时参战时，空包未指定战区/公会必须拒绝（仅允许回落到唯一活跃记录），显式指定仍成功
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO pvp_guild_siege_entry("
+          + "zone_index,guild_id,character_id,player_name,state,room_serial,is_watch,updated_at) "
+          + "VALUES(5,5001,309,'GuildActive309','JOINED',1,0,1)");
+      st.execute("INSERT INTO pvp_guild_siege_result("
+          + "zone_index,guild_id,score,is_winner,state,step,step_started_at,updated_at) "
+          + "VALUES(5,5001,0,0,'ACTIVE',1,1,1)");
+    }
+    check(handleRefreshSiegeResult(dao, active5001, EMPTY) == 1,
+        "ambiguous empty-body refresh across multiple active zones must return Result=1");
+    check(handleRefreshSiegeResult(dao, active5001, memberTamper) == 0,
+        "explicit zone=2 guild=5001 refresh still succeeds when active in multiple zones");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM pvp_guild_siege_entry WHERE zone_index=5 AND character_id=309");
+      st.execute("DELETE FROM pvp_guild_siege_result WHERE zone_index=5 AND guild_id=5001");
+    }
+
+    // 5. 新手公会或缺少 pvp_guild_siege_result 行时必须 Fail-Closed 拒绝
+    verifyNoviceAndMissingResultRefreshGuards(db, dao);
+
+    // 6. 观战者 s305 发送刷新不被识别为参战者且无写库副作用
     dispatchStateful(db, watcher305, PvpMatchService.OP_REFRESH_SIEGE, memberTamper);
     check(handleRefreshSiegeResult(dao, watcher305, memberTamper) == 1,
         "watcher refresh with zone=2 must return Result=1");
@@ -310,6 +347,37 @@ public final class PvpSiegeWatchEntryRegression {
         "5001 guild siege score must remain 1200 after all refresh attempts");
     check(queryInt(db, "SELECT step FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=5001") == 1,
         "5001 guild siege step must remain 1 after all refresh attempts");
+  }
+
+  private static void verifyNoviceAndMissingResultRefreshGuards(
+      Database db, P12WaveStateDao dao) throws Exception {
+    Session novice310 = sessionFor(310, "NoviceGuild310");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO pvp_guild_siege_entry("
+          + "zone_index,guild_id,character_id,player_name,state,room_serial,is_watch,updated_at) "
+          + "VALUES(6,5003,310,'NoviceGuild310','JOINED',1,0,1)");
+      st.execute("INSERT INTO pvp_guild_siege_result("
+          + "zone_index,guild_id,score,is_winner,state,step,step_started_at,updated_at) "
+          + "VALUES(6,5003,100,0,'ACTIVE',1,1,1)");
+      st.execute("INSERT INTO pvp_guild_siege_entry("
+          + "zone_index,guild_id,character_id,player_name,state,room_serial,is_watch,updated_at) "
+          + "VALUES(7,5001,309,'GuildActive309','JOINED',1,0,1)");
+    }
+    byte[] noviceReq = new PacketWriter().u32(6).u64(5003L).u32(500).u32(2).toByteArray();
+    check(handleRefreshSiegeResult(dao, novice310, noviceReq) == 1,
+        "novice guild member refresh must return Result=1");
+    check(queryInt(db, "SELECT score FROM pvp_guild_siege_result WHERE zone_index=6 AND guild_id=5003") == 100,
+        "novice guild score remains unchanged");
+    Session active5001 = sessionFor(309, "GuildActive309");
+    byte[] missingResultReq = new PacketWriter().u32(7).u64(5001L).u32(500).u32(2).toByteArray();
+    check(handleRefreshSiegeResult(dao, active5001, missingResultReq) == 1,
+        "refresh without existing pvp_guild_siege_result row must return Result=1");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_result WHERE zone_index=7 AND guild_id=5001") == 0,
+        "refresh must not auto-create missing pvp_guild_siege_result row");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM pvp_guild_siege_entry WHERE zone_index IN (6,7)");
+      st.execute("DELETE FROM pvp_guild_siege_result WHERE zone_index=6");
+    }
   }
 
   private static int handleRefreshSiegeResult(P12WaveStateDao dao, Session session, byte[] body) {
@@ -442,11 +510,12 @@ public final class PvpSiegeWatchEntryRegression {
           + "granted_mask INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
           + "PRIMARY KEY(guild_id, authority_key))");
       st.execute("INSERT INTO game_guild(id,guild_id,master_character_id,level,capacity,novice) "
-          + "VALUES(5001,'SiegeAlpha',301,5,50,0),(5002,'SiegeBeta',303,5,50,0)");
+          + "VALUES(5001,'SiegeAlpha',301,5,50,0),(5002,'SiegeBeta',303,5,50,0),"
+          + "(5003,'SiegeNovice',310,1,50,1)");
       st.execute("INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
           + "(301,5001,'MASTER',1),(302,5001,'NORMAL',1),(304,5001,'NORMAL',1),"
           + "(305,5001,'NORMAL',1),(306,5001,'MANAGER',1),(308,5001,'NORMAL',1),"
-          + "(303,5002,'MASTER',1)");
+          + "(309,5001,'NORMAL',1),(303,5002,'MASTER',1),(310,5003,'MASTER',1)");
       st.execute("INSERT INTO guild_management_authority(guild_id,authority_key,granted_mask,updated_at) "
           + "VALUES(5001,'SIEGE',0,1)");
     }
