@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.TransactionRollback;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12FriendMentorService.MentorRankEntry;
@@ -219,6 +220,17 @@ public final class RankingPersistenceService {
 
   private record PastQueryParams(String explicitSeasonKey, int seasonOffset, int pageIndex, int classType) {}
   private record DpsSelfRank(DpsRankEntry entry, long totalCount) {}
+  private record GuildCompRankRow(GuildRankEntry entry, long warPoint) {}
+  private record GuildCompSnapshot(
+      long totalCount, List<GuildCompRankRow> topGuilds, GuildCompRankRow selfGuild) {}
+  private record GuildBossSnapshot(
+      long totalCount, List<GuildRankEntry> topGuilds, GuildRankEntry selfGuild,
+      List<GuildBossMemberEntry> memberRanks) {}
+
+  @FunctionalInterface
+  private interface SqlReadWork<T> {
+    T execute(Connection conn) throws SQLException;
+  }
 
   private record WbInstanceRow(
       long instanceId, int bossIndex, int bossLevel, long maxHp, long currentHp, String status,
@@ -660,6 +672,24 @@ public final class RankingPersistenceService {
   }
 
   private static List<GuildRankEntry> queryGuildLeaderboard(
+      Connection conn, String mode, String seasonKey, int limit) throws SQLException {
+    if (MODE_GUILD_COMPETITION.equals(mode)) {
+      String prodSeason = resolveProdCompSeason(conn, seasonKey);
+      if (prodSeason != null) {
+        List<GuildCompRankRow> rows = queryProdGuildCompLeaderboard(conn, prodSeason, limit);
+        List<GuildRankEntry> result = new ArrayList<>(rows.size());
+        for (GuildCompRankRow row : rows) {
+          result.add(row.entry());
+        }
+        return result;
+      }
+    } else if (MODE_GUILD_BOSS.equals(mode) && hasGuildBossProgressRows(conn)) {
+      return queryProdGuildBossLeaderboard(conn, limit);
+    }
+    return queryLegacyGuildLeaderboard(conn, mode, seasonKey, limit);
+  }
+
+  private static List<GuildRankEntry> queryLegacyGuildLeaderboard(
       Connection conn, String mode, String seasonKey, int limit) throws SQLException {
     boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
     boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
@@ -1415,34 +1445,233 @@ public final class RankingPersistenceService {
     return body[end - 2] == 0 && body[end - 1] == 0;
   }
 
-  private static void fillGuildCompetitionOverrides(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    long totalCount = 0L;
-    GuildRankEntry selfGuild = null;
-    List<GuildRankEntry> topGuilds = List.of();
-    Map<Integer, Long> warPoints = Map.of();
+  private static <T> T withReadSnapshot(
+      P12WaveStateDao dao, String errorMessage, SqlReadWork<T> work) {
     try (Connection conn = dao.database().open()) {
-      if (PvpMatchService.hasTable(conn, "game_guild")) {
-        totalCount = queryGuildTotal(conn);
-        if (totalCount > 0L) {
-          topGuilds = queryGuildLeaderboard(conn, MODE_GUILD_COMPETITION, DEFAULT_SEASON_KEY, 100);
-          selfGuild = querySelfGuildRank(conn, characterId, MODE_GUILD_COMPETITION, DEFAULT_SEASON_KEY);
-          warPoints = queryGuildWarPoints(conn, DEFAULT_SEASON_KEY);
+      boolean txStarted = false;
+      if (!dao.database().isReadOnlySnapshot()) {
+        conn.setAutoCommit(false);
+        txStarted = true;
+      }
+      try {
+        T result = work.execute(conn);
+        if (txStarted) {
+          conn.commit();
         }
+        return result;
+      } catch (SQLException | RuntimeException failure) {
+        if (txStarted) {
+          TransactionRollback.connection(conn, failure);
+        }
+        throw failure;
       }
     } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to query guild competition overrides", failure);
+      throw new IllegalStateException(errorMessage, failure);
     }
-    List<byte[]> infoItems = new ArrayList<>(topGuilds.size());
-    for (GuildRankEntry entry : topGuilds) {
-      long warPoint = warPoints.getOrDefault(entry.guildId(), 0L);
-      infoItems.add(encodeGuildCompetitionEntry(entry, warPoint));
+  }
+
+  private static String resolveActiveGuildCompSeason(Connection conn) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_comp_entry")) {
+      return null;
     }
-    long selfWarPoint = selfGuild == null ? 0L : warPoints.getOrDefault(selfGuild.guildId(), 0L);
+    String sql = "SELECT season_key FROM guild_comp_entry "
+        + "GROUP BY season_key ORDER BY MAX(updated_at) DESC, season_key DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getString(1) : null;
+    }
+  }
+
+  private static String resolveProdCompSeason(Connection conn, String requestedSeason)
+      throws SQLException {
+    if (DEFAULT_SEASON_KEY.equals(requestedSeason)) {
+      return resolveActiveGuildCompSeason(conn);
+    }
+    if (!PvpMatchService.hasTable(conn, "guild_comp_entry")) {
+      return null;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT 1 FROM guild_comp_entry WHERE season_key=? LIMIT 1")) {
+      ps.setString(1, requestedSeason);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? requestedSeason : null;
+      }
+    }
+  }
+
+  private static boolean hasGuildBossProgressRows(Connection conn) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_boss_member_progress")) {
+      return false;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT 1 FROM guild_boss_member_progress LIMIT 1");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next();
+    }
+  }
+
+  private static String buildProdGuildCompBaseSql(boolean hasMembers) {
+    String countJoin = hasMembers
+        ? " LEFT JOIN (SELECT guild_id, COUNT(*) AS member_cnt FROM guild_member GROUP BY guild_id) m "
+            + "ON m.guild_id=g.id"
+        : "";
+    String countCol = hasMembers ? "COALESCE(m.member_cnt, 0)" : "0";
+    return "SELECT g.id, g.guild_id, g.level, COALESCE(g.notice_writer, '') AS notice_writer, "
+        + "COALESCE(c.rating_point, 0) AS rating_point, COALESCE(c.war_point, 0) AS war_point, "
+        + countCol + " AS member_cnt "
+        + "FROM game_guild g "
+        + "LEFT JOIN guild_comp_entry c ON c.guild_id=g.id AND c.season_key=?"
+        + countJoin;
+  }
+
+  private static List<GuildCompRankRow> queryProdGuildCompLeaderboard(
+      Connection conn, String seasonKey, int limit) throws SQLException {
+    boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
+    String sql = buildProdGuildCompBaseSql(hasMembers)
+        + " ORDER BY rating_point DESC, war_point DESC, g.id ASC LIMIT ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, seasonKey);
+      ps.setInt(2, limit);
+      return OrderedResults.read(ps, (row, rank) -> new GuildCompRankRow(
+          new GuildRankEntry(rank, row.getInt(1), row.getString(2), row.getInt(3),
+              row.getString(4), row.getLong(5), row.getInt(7)),
+          row.getLong(6)));
+    }
+  }
+
+  private static GuildCompRankRow queryProdSelfGuildCompRank(
+      Connection conn, int characterId, String seasonKey) throws SQLException {
+    if (characterId <= 0 || !PvpMatchService.hasTable(conn, "guild_member")) {
+      return null;
+    }
+    Integer guildId = loadCharacterGuildId(conn, characterId);
+    if (guildId == null) {
+      return null;
+    }
+    String baseSql = buildProdGuildCompBaseSql(true);
+    String sql = "SELECT rank_num, id, guild_id, level, notice_writer, rating_point, war_point, member_cnt FROM ("
+        + "SELECT ROW_NUMBER() OVER (ORDER BY rating_point DESC, war_point DESC, id ASC) AS rank_num, "
+        + "id, guild_id, level, notice_writer, rating_point, war_point, member_cnt FROM (" + baseSql + ")"
+        + ") WHERE id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, seasonKey);
+      ps.setInt(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        GuildRankEntry entry = new GuildRankEntry(rs.getInt(1), rs.getInt(2), rs.getString(3),
+            rs.getInt(4), rs.getString(5), rs.getLong(6), rs.getInt(8));
+        return new GuildCompRankRow(entry, rs.getLong(7));
+      }
+    }
+  }
+
+  private static String buildProdGuildBossBaseSql(boolean hasMembers, boolean hasSpawn) {
+    String spawnJoin = hasSpawn ? " LEFT JOIN guild_boss_spawn bs ON bs.guild_id=g.id" : "";
+    String spawnCol = hasSpawn ? "COALESCE(bs.stage_level, 0)" : "0";
+    String countJoin = hasMembers
+        ? " LEFT JOIN (SELECT guild_id, COUNT(*) AS member_cnt FROM guild_member GROUP BY guild_id) m "
+            + "ON m.guild_id=g.id"
+        : "";
+    String countCol = hasMembers ? "COALESCE(m.member_cnt, 0)" : "0";
+    return "SELECT g.id, g.guild_id, g.level, COALESCE(g.notice_writer, '') AS notice_writer, "
+        + "COALESCE(bp.total_score, 0) AS total_score, COALESCE(bp.max_stage, 0) AS max_stage, "
+        + spawnCol + " AS spawn_stage, " + countCol + " AS member_cnt "
+        + "FROM game_guild g "
+        + "LEFT JOIN (SELECT guild_id, COALESCE(SUM(boss_point), 0) AS total_score, "
+        + "COALESCE(MAX(highest_cleared_stage_level), 0) AS max_stage "
+        + "FROM guild_boss_member_progress GROUP BY guild_id) bp ON bp.guild_id=g.id"
+        + spawnJoin + countJoin;
+  }
+
+  private static List<GuildRankEntry> queryProdGuildBossLeaderboard(
+      Connection conn, int limit) throws SQLException {
+    boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
+    boolean hasSpawn = PvpMatchService.hasTable(conn, "guild_boss_spawn");
+    String sql = buildProdGuildBossBaseSql(hasMembers, hasSpawn)
+        + " ORDER BY total_score DESC, max_stage DESC, spawn_stage DESC, g.level DESC, g.id ASC LIMIT ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, limit);
+      return OrderedResults.read(ps, (row, rank) -> new GuildRankEntry(rank,
+          row.getInt(1), row.getString(2), row.getInt(3), row.getString(4), row.getLong(5), row.getInt(8)));
+    }
+  }
+
+  private static GuildRankEntry queryProdSelfGuildBossRank(
+      Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0 || !PvpMatchService.hasTable(conn, "guild_member")) {
+      return null;
+    }
+    Integer guildId = loadCharacterGuildId(conn, characterId);
+    if (guildId == null) {
+      return null;
+    }
+    boolean hasSpawn = PvpMatchService.hasTable(conn, "guild_boss_spawn");
+    String baseSql = buildProdGuildBossBaseSql(true, hasSpawn);
+    String sql = "SELECT rank_num, id, guild_id, level, notice_writer, total_score, member_cnt FROM ("
+        + "SELECT ROW_NUMBER() OVER (ORDER BY total_score DESC, max_stage DESC, spawn_stage DESC, level DESC, id ASC) AS rank_num, "
+        + "id, guild_id, level, notice_writer, total_score, member_cnt FROM (" + baseSql + ")"
+        + ") WHERE id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new GuildRankEntry(rs.getInt(1), rs.getInt(2), rs.getString(3),
+            rs.getInt(4), rs.getString(5), rs.getLong(6), rs.getInt(7));
+      }
+    }
+  }
+
+  private static GuildCompSnapshot queryGuildCompetitionSnapshot(
+      Connection conn, int characterId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "game_guild")) {
+      return new GuildCompSnapshot(0L, List.of(), null);
+    }
+    long totalCount = queryGuildTotal(conn);
+    if (totalCount <= 0L) {
+      return new GuildCompSnapshot(0L, List.of(), null);
+    }
+    String activeSeason = resolveActiveGuildCompSeason(conn);
+    if (activeSeason != null) {
+      List<GuildCompRankRow> topGuilds = queryProdGuildCompLeaderboard(conn, activeSeason, 100);
+      GuildCompRankRow selfGuild = queryProdSelfGuildCompRank(conn, characterId, activeSeason);
+      return new GuildCompSnapshot(totalCount, topGuilds, selfGuild);
+    }
+    List<GuildRankEntry> legacyTop =
+        queryLegacyGuildLeaderboard(conn, MODE_GUILD_COMPETITION, DEFAULT_SEASON_KEY, 100);
+    GuildRankEntry legacySelf =
+        querySelfGuildRank(conn, characterId, MODE_GUILD_COMPETITION, DEFAULT_SEASON_KEY);
+    Map<Integer, Long> warPoints = queryGuildWarPoints(conn, DEFAULT_SEASON_KEY);
+    List<GuildCompRankRow> topRows = new ArrayList<>(legacyTop.size());
+    for (GuildRankEntry entry : legacyTop) {
+      topRows.add(new GuildCompRankRow(entry, warPoints.getOrDefault(entry.guildId(), 0L)));
+    }
+    GuildCompRankRow selfRow = legacySelf == null
+        ? null
+        : new GuildCompRankRow(legacySelf, warPoints.getOrDefault(legacySelf.guildId(), 0L));
+    return new GuildCompSnapshot(totalCount, topRows, selfRow);
+  }
+
+  private static void fillGuildCompetitionOverrides(
+      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+    GuildCompSnapshot snapshot = withReadSnapshot(
+        dao,
+        "Failed to query guild competition overrides",
+        conn -> queryGuildCompetitionSnapshot(conn, characterId));
+    List<byte[]> infoItems = new ArrayList<>(snapshot.topGuilds().size());
+    for (GuildCompRankRow row : snapshot.topGuilds()) {
+      infoItems.add(encodeGuildCompetitionEntry(row.entry(), row.warPoint()));
+    }
+    GuildCompRankRow selfRow = snapshot.selfGuild();
+    GuildRankEntry selfGuild = selfRow == null ? null : selfRow.entry();
+    long selfWarPoint = selfRow == null ? 0L : selfRow.warPoint();
     overrides.put("Result", 0);
     overrides.put("Infos", ContainerPayload.arrayOf(infoItems, GUILD_COMP_RANK_ELEM_TYPE16));
     overrides.put("RankListCount", (long) infoItems.size());
-    overrides.put("TotalCount", totalCount);
+    overrides.put("TotalCount", snapshot.totalCount());
     overrides.put("Rank", selfGuild == null ? 0L : (long) selfGuild.rank());
     overrides.put("GuildLevel", selfGuild == null ? 0L : (long) selfGuild.guildLevel());
     overrides.put("GuildName", selfGuild == null ? "" : selfGuild.guildName());
@@ -1451,38 +1680,50 @@ public final class RankingPersistenceService {
     overrides.put("WarPoint", selfWarPoint);
   }
 
+  private static GuildBossSnapshot queryGuildBossSnapshot(
+      Connection conn, int characterId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "game_guild")) {
+      return new GuildBossSnapshot(0L, List.of(), null, List.of());
+    }
+    long totalCount = queryGuildTotal(conn);
+    if (totalCount <= 0L) {
+      return new GuildBossSnapshot(0L, List.of(), null, List.of());
+    }
+    boolean useProdBoss = hasGuildBossProgressRows(conn);
+    List<GuildRankEntry> topGuilds = useProdBoss
+        ? queryProdGuildBossLeaderboard(conn, 100)
+        : queryLegacyGuildLeaderboard(conn, MODE_GUILD_BOSS, DEFAULT_SEASON_KEY, 100);
+    GuildRankEntry selfGuild = useProdBoss
+        ? queryProdSelfGuildBossRank(conn, characterId)
+        : querySelfGuildRank(conn, characterId, MODE_GUILD_BOSS, DEFAULT_SEASON_KEY);
+    List<GuildBossMemberEntry> memberRanks = List.of();
+    if (selfGuild != null) {
+      memberRanks = useProdBoss
+          ? queryProdGuildBossMemberRanks(conn, selfGuild.guildId(), 100)
+          : queryGuildBossMemberRanks(conn, selfGuild.guildId(), DEFAULT_SEASON_KEY, 100);
+    }
+    return new GuildBossSnapshot(totalCount, topGuilds, selfGuild, memberRanks);
+  }
+
   private static void fillGuildBossOverrides(
       P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    long totalCount = 0L;
-    GuildRankEntry selfGuild = null;
-    List<GuildRankEntry> topGuilds = List.of();
-    List<GuildBossMemberEntry> memberRanks = List.of();
-    try (Connection conn = dao.database().open()) {
-      if (PvpMatchService.hasTable(conn, "game_guild")) {
-        totalCount = queryGuildTotal(conn);
-        if (totalCount > 0L) {
-          topGuilds = queryGuildLeaderboard(conn, MODE_GUILD_BOSS, DEFAULT_SEASON_KEY, 100);
-          selfGuild = querySelfGuildRank(conn, characterId, MODE_GUILD_BOSS, DEFAULT_SEASON_KEY);
-          if (selfGuild != null) {
-            memberRanks = queryGuildBossMemberRanks(conn, selfGuild.guildId(), DEFAULT_SEASON_KEY, 100);
-          }
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to query guild boss overrides", failure);
-    }
-    List<byte[]> guildItems = new ArrayList<>(topGuilds.size());
-    for (GuildRankEntry entry : topGuilds) {
+    GuildBossSnapshot snapshot = withReadSnapshot(
+        dao,
+        "Failed to query guild boss overrides",
+        conn -> queryGuildBossSnapshot(conn, characterId));
+    List<byte[]> guildItems = new ArrayList<>(snapshot.topGuilds().size());
+    for (GuildRankEntry entry : snapshot.topGuilds()) {
       guildItems.add(encodeGuildBossGuildEntry(entry));
     }
-    List<byte[]> memberItems = new ArrayList<>(memberRanks.size());
-    for (GuildBossMemberEntry entry : memberRanks) {
+    List<byte[]> memberItems = new ArrayList<>(snapshot.memberRanks().size());
+    for (GuildBossMemberEntry entry : snapshot.memberRanks()) {
       memberItems.add(encodeGuildBossMemberEntry(entry));
     }
+    GuildRankEntry selfGuild = snapshot.selfGuild();
     overrides.put("Result", 0);
     overrides.put("GuildRanks", ContainerPayload.arrayOf(guildItems, GUILD_BOSS_GUILD_RANK_ELEM_TYPE16));
     overrides.put("MemberRanks", ContainerPayload.arrayOf(memberItems, GUILD_BOSS_MEMBER_RANK_ELEM_TYPE16));
-    overrides.put("TotalCount", totalCount);
+    overrides.put("TotalCount", snapshot.totalCount());
     overrides.put("Rank", selfGuild == null ? 0L : (long) selfGuild.rank());
     overrides.put("RatingPoint", selfGuild == null ? 0L : selfGuild.totalScore());
   }
@@ -1556,6 +1797,29 @@ public final class RankingPersistenceService {
       }
     }
     return points;
+  }
+
+  private static List<GuildBossMemberEntry> queryProdGuildBossMemberRanks(
+      Connection conn, int guildId, int limit) throws SQLException {
+    if (guildId <= 0 || !PvpMatchService.hasTable(conn, "guild_member")) {
+      return List.of();
+    }
+    boolean hasChars = PvpMatchService.hasTable(conn, "game_character")
+        && TradeModels.columnExists(conn, "game_character", "name");
+    String nameCol = hasChars ? "COALESCE(ch.name, '')" : "''";
+    String charJoin = hasChars ? " LEFT JOIN game_character ch ON ch.id=gm.character_id" : "";
+    String sql = "SELECT gm.character_id, " + nameCol + ", COALESCE(bp.boss_point, 0) AS score, "
+        + "COALESCE(bp.highest_cleared_stage_level, 0) AS stage_cleared "
+        + "FROM guild_member gm" + charJoin
+        + " LEFT JOIN guild_boss_member_progress bp "
+        + "ON bp.guild_id=gm.guild_id AND bp.character_id=gm.character_id "
+        + "WHERE gm.guild_id=? ORDER BY score DESC, stage_cleared DESC, gm.character_id ASC LIMIT ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setInt(2, Math.min(100, limit));
+      return OrderedResults.read(ps, (row, rank) -> new GuildBossMemberEntry(
+          rank, row.getInt(1), row.getString(2), row.getLong(3), row.getInt(4)));
+    }
   }
 
   private static List<GuildBossMemberEntry> queryGuildBossMemberRanks(

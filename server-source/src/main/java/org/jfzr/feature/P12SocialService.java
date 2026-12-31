@@ -468,15 +468,10 @@ public final class P12SocialService {
           stateDao, characterId, clientSession, packet, overrides);
       return;
     }
-    String mode = "COMPETITION";
-    int score = opcode == OP_GUILD_COMP_RECORD ? 100 : 0;
-    if (score > 0) {
-      stateDao.upsertGuildCompetition(characterId, mode, score, 1);
-    }
     overrides.put("OidGuild", (long) Math.max(0, characterId));
     overrides.put("PlayerId", clientSession.account() == null ? "" : clientSession.account());
-    overrides.put("RatingPoint", score);
-    overrides.put("TotalPoint", (long) score);
+    overrides.put("RatingPoint", 0);
+    overrides.put("TotalPoint", 0L);
   }
 
   private static void handlePvp(P12WaveStateDao stateDao, int characterId, Session clientSession,
