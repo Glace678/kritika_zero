@@ -11,6 +11,7 @@ import java.sql.*;
 import java.time.Instant;
 import java.util.*;
 import org.jfzr.data.Database;
+import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
@@ -457,6 +458,7 @@ public final class Phase9Auction {
     require(exec(conn,
         "UPDATE auction_listings SET status='SOLD' WHERE listing_id=? AND status='ACTIVE'",
         listingId) == 1);
+    EnchantService.unbindEscrowedMarketProductEnchants(conn, listing.itemUid());
     long fee = calculateFee(listing.buyoutPrice(), listing.feeBps());
     long net = Math.subtractExact(listing.buyoutPrice(), fee);
     collectPrice(conn, listing, buyerId, listing.buyoutPrice());
@@ -499,6 +501,7 @@ public final class Phase9Auction {
     require(exec(conn,
         "UPDATE auction_listings SET status='CANCELLED' WHERE listing_id=? AND status='ACTIVE' AND current_bidder_id=0",
         listingId) == 1);
+    EnchantService.unbindEscrowedMarketProductEnchants(conn, listing.itemUid());
     EscrowedItemSpec spec = loadListingSpec(conn, listingId);
     EscrowedItemSpec resolved = resolveAuctionUid(conn, listingId, spec);
     try {
@@ -685,6 +688,7 @@ public final class Phase9Auction {
         listing.listingId()) != 1) {
       return SingleOutcome.NONE;
     }
+    EnchantService.unbindEscrowedMarketProductEnchants(conn, listing.itemUid());
     if (!characterExists(conn, listing.sellerId())) {
       discardEscrowMetadata(conn, listing.itemUid());
       log.warn("Auction expired listing orphan seller: listingId={} sellerId={} itemUid={}",
@@ -731,6 +735,7 @@ public final class Phase9Auction {
         listing.listingId()) != 1) {
       return SingleOutcome.NONE;
     }
+    EnchantService.unbindEscrowedMarketProductEnchants(conn, listing.itemUid());
     exec(conn, "UPDATE auction_bids SET status='EXPIRED' WHERE listing_id=? AND status='ACTIVE'",
         listing.listingId());
     settleExpiredBidReservation(conn, listing, refundContent);
@@ -792,6 +797,7 @@ public final class Phase9Auction {
         listing.listingId()) != 1) {
       return SingleOutcome.NONE;
     }
+    EnchantService.unbindEscrowedMarketProductEnchants(conn, listing.itemUid());
     long fee = calculateFee(listing.currentBid(), listing.feeBps());
     long net = Math.subtractExact(listing.currentBid(), fee);
     exec(conn, "UPDATE auction_bids SET status='WON' WHERE listing_id=? AND status='ACTIVE'", listing.listingId());
