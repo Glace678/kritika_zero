@@ -382,6 +382,192 @@ public final class P12PreventLeavingTimeAttackRegression {
     }
   }
 
+  private static int callClaimZeroOnlineAt(
+      P12WaveStateDao dao, int characterId, long nowMillis, Map<String, Object> overrides) {
+    try {
+      P12PreventLeavingTimeAttackService.handle(
+          dao,
+          characterId,
+          null,
+          new Packet(P12EventSessionService.OP_PREVENT_LEAVING_REWARD, EMPTY),
+          overrides,
+          nowMillis);
+      return ((Number) overrides.getOrDefault("Result", 0)).intValue();
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", 1);
+      return 1;
+    }
+  }
+
+  private static void seedCompatRowAt(
+      Database db, int characterId, String stateValue, long updatedAtMs) throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO p12_progression_state "
+                    + "(character_id, state_key, state_value, level_value, updated_at) "
+                    + "VALUES (?, ?, ?, 1, ?) "
+                    + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+                    + "state_value = excluded.state_value, updated_at = excluded.updated_at")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, P12PreventLeavingTimeAttackService.STATE_KEY_COMPAT);
+      ps.setString(3, stateValue);
+      ps.setLong(4, updatedAtMs);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void verifyCrossDayCompatIsolationAndTimeoutConvergence(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("c11-cross-day-isolation.db");
+    int[] chars = {8401, 8402, 8403, 8404, 8405, 8406, 8407};
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, 99, chars);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12EventConfigStore.configureWindow(
+          dao, P12PreventLeavingTimeAttackService.EVENT_KEY_PREVENT_LEAVING, true, 0L, 0L);
+
+      long day1Night = cstMillis(2026, 6, 14, 23, 0, 0);
+      long day1BeforeCut = cstMillis(2026, 6, 15, 5, 59, 59);
+      long day2AfterCut1s = cstMillis(2026, 6, 15, 6, 0, 1);
+      long day2AfterCut5s = cstMillis(2026, 6, 15, 6, 0, 5);
+      long day2Morning = cstMillis(2026, 6, 15, 7, 0, 0);
+
+      verifyTimeoutConvergenceAndNextDayZeroOnline(db, dao, 8401, 8402, day1Night, day2AfterCut1s);
+      verifyLegacyCompatBusinessDayGate(
+          db, dao, 8403, 8404, 8405, day1Night, day1BeforeCut, day2AfterCut1s);
+      verifyDelayedExpireNextDay(db, dao, 8406, false, day1Night, day2AfterCut5s, day2Morning);
+      verifyDelayedExpireNextDay(db, dao, 8407, true, day1Night, day2AfterCut5s, day2Morning);
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyTimeoutConvergenceAndNextDayZeroOnline(
+      Database db,
+      P12WaveStateDao dao,
+      int charTimeoutConverge,
+      int charPrevDayReady,
+      long day1Night,
+      long day2AfterCut1s)
+      throws SQLException {
+    // 场景 2A-1：前日 READY 超时后发 0x15A9 被拒，主表与兼容键收敛为 EXPIRED；次日 06:00:01 零在线 0x15A9 被拒。
+    P12PreventLeavingTimeAttackService.markReady(dao, charTimeoutConverge, 60_000L, day1Night);
+    check(
+        callClaimZeroOnlineAt(dao, charTimeoutConverge, day1Night + 60_001L, new LinkedHashMap<>())
+            == 1,
+        "day1 timed-out 0x15A9 rejected");
+    P12PreventLeavingTimeAttackService.TimeAttackState day1Converged =
+        P12PreventLeavingTimeAttackService.loadState(dao, charTimeoutConverge, day1Night);
+    check(
+        day1Converged != null && "EXPIRED".equals(day1Converged.state()),
+        "day1 timed-out 0x15A9 converges main row to EXPIRED");
+    check(
+        "EXPIRED".equals(dao.loadProgressionValue(charTimeoutConverge, "special_time_attack_state", "")),
+        "day1 timed-out 0x15A9 converges compat state to EXPIRED");
+    check(
+        callClaimZeroOnlineAt(dao, charTimeoutConverge, day2AfterCut1s, new LinkedHashMap<>()) == 1,
+        "2A-1 next day 06:00:01 zero-online 0x15A9 rejected");
+    check(queryGold(db, charTimeoutConverge) == 500L, "2A-1 goldDelta=0");
+    check(
+        queryItemCount(db, charTimeoutConverge, P12PreventLeavingTimeAttackService.DEFAULT_REWARD_ITEM)
+            == 0,
+        "2A-1 itemDelta=0");
+    check(
+        P12PreventLeavingTimeAttackService.loadState(dao, charTimeoutConverge, day2AfterCut1s)
+            == null,
+        "2A-1 next day has no CLAIMED row");
+
+    // 场景 2A-2：前日 READY 过期后未发当日 0x15A9，次日 06:00:01 零在线 0x15A9 被拒；主表已有历史行时忽略兼容键。
+    P12PreventLeavingTimeAttackService.markReady(dao, charPrevDayReady, 60_000L, day1Night);
+    check(
+        callClaimZeroOnlineAt(dao, charPrevDayReady, day2AfterCut1s, new LinkedHashMap<>()) == 1,
+        "2A-2 next day 06:00:01 zero-online 0x15A9 rejected with previous-day READY compat");
+    seedCompatRowAt(db, charPrevDayReady, "READY", day2AfterCut1s);
+    check(
+        callClaimZeroOnlineAt(dao, charPrevDayReady, day2AfterCut1s, new LinkedHashMap<>()) == 1,
+        "2A-2 character with main-table history ignores compat READY even with same-day timestamp");
+    check(queryGold(db, charPrevDayReady) == 500L, "2A-2 goldDelta=0");
+    check(
+        queryItemCount(db, charPrevDayReady, P12PreventLeavingTimeAttackService.DEFAULT_REWARD_ITEM)
+            == 0,
+        "2A-2 itemDelta=0");
+    check(
+        P12PreventLeavingTimeAttackService.loadState(dao, charPrevDayReady, day2AfterCut1s) == null,
+        "2A-2 next day has no CLAIMED row");
+  }
+
+  private static void verifyLegacyCompatBusinessDayGate(
+      Database db,
+      P12WaveStateDao dao,
+      int charLegacyStale,
+      int charLegacyZeroTs,
+      int charLegacySameDay,
+      long day1Night,
+      long day1BeforeCut,
+      long day2AfterCut1s)
+      throws SQLException {
+    // 主表无历史行时，仅同营业日且 updated_at > 0 的旧兼容键允许一次性迁移。
+    seedCompatRowAt(db, charLegacyStale, "READY", day1Night);
+    seedCompatRowAt(db, charLegacyZeroTs, "READY", 0L);
+    seedCompatRowAt(db, charLegacySameDay, "READY", day1Night);
+    check(
+        callClaimZeroOnlineAt(dao, charLegacyStale, day2AfterCut1s, new LinkedHashMap<>()) == 1,
+        "legacy compat from previous business day rejected on next day");
+    check(
+        callClaimZeroOnlineAt(dao, charLegacyZeroTs, day2AfterCut1s, new LinkedHashMap<>()) == 1,
+        "legacy compat with updated_at<=0 rejected");
+    check(
+        callClaimZeroOnlineAt(dao, charLegacySameDay, day1BeforeCut, new LinkedHashMap<>()) == 0,
+        "legacy compat within same 06:00 CST business day migrates and claims");
+    check(
+        queryGold(db, charLegacySameDay)
+            == 500L + P12PreventLeavingTimeAttackService.DEFAULT_REWARD_GOLD,
+        "same-day legacy migration grants gold");
+  }
+
+  private static void verifyDelayedExpireNextDay(
+      Database db,
+      P12WaveStateDao dao,
+      int characterId,
+      boolean day1Ready,
+      long day1Night,
+      long day2AfterCut5s,
+      long day2Morning)
+      throws SQLException {
+    Session session = makeSession(characterId, "C11Delay" + characterId);
+    if (day1Ready) {
+      P12PreventLeavingTimeAttackService.markReady(dao, characterId, 3_600_000L, day1Night);
+    } else {
+      P12PreventLeavingTimeAttackService.startChallenge(dao, characterId, 3_600_000L, day1Night);
+    }
+    String label = day1Ready ? "READY" : "ACTIVE";
+    check(
+        !callExpireAt(dao, session, day2AfterCut5s),
+        "2B delayed 0xE2DB from day1 " + label + " rejected on day2 06:00:05");
+    check(
+        P12PreventLeavingTimeAttackService.loadState(dao, characterId, day2AfterCut5s) == null,
+        "2B day2 has no EXPIRED row after delayed 0xE2DB (" + label + ")");
+
+    P12PreventLeavingTimeAttackService.TimeAttackState started =
+        P12PreventLeavingTimeAttackService.startChallenge(dao, characterId, 3_600_000L, day2Morning);
+    check(
+        "ACTIVE".equals(started.state()),
+        "2B day2 07:00 startChallenge succeeds after delayed 0xE2DB (" + label + ")");
+    P12PreventLeavingTimeAttackService.markReady(
+        dao, characterId, 3_600_000L, day2Morning + 1_000L);
+    check(
+        callClaimAt(dao, session, day2Morning + 2_000L, new LinkedHashMap<>()) == 0,
+        "2B day2 claim succeeds after startChallenge (" + label + ")");
+    check(
+        queryGold(db, characterId) == 500L + P12PreventLeavingTimeAttackService.DEFAULT_REWARD_GOLD,
+        "2B day2 gold granted (" + label + ")");
+    check(
+        queryItemCount(db, characterId, P12PreventLeavingTimeAttackService.DEFAULT_REWARD_ITEM)
+            == P12PreventLeavingTimeAttackService.DEFAULT_REWARD_COUNT,
+        "2B day2 item granted (" + label + ")");
+  }
+
   private static void deleteDbFiles(Path dbPath) throws Exception {
     Files.deleteIfExists(dbPath);
     Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -394,6 +580,7 @@ public final class P12PreventLeavingTimeAttackRegression {
       verifyWireRoundTripAndSyncFlags(tempDir);
       verifyCstDailyResetTimeoutAndOnlineQualify(tempDir);
       verifyFullInventoryRollback(tempDir);
+      verifyCrossDayCompatIsolationAndTimeoutConvergence(tempDir);
       System.out.println(
           "{\"p12PreventLeavingTimeAttackAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
