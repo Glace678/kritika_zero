@@ -24,6 +24,7 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.feature.Phase3Gear;
+import org.jfzr.feature.TitleLifecycle;
 import org.jfzr.feature.TitleSelection;
 import org.jfzr.game.StageCombatPowerCalculator;
 import org.jfzr.protocol.OpcodeHash;
@@ -220,7 +221,9 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       //    (e) Overflow clamp on huge duration.
       long clamped =
           TitleSelection.renewAt(db, 1L, "Title_Timed", Long.MAX_VALUE, timedExpiry + 600L);
-      check(clamped == Long.MAX_VALUE, "renewal addition must clamp instead of overflowing");
+      check(
+          clamped == TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC,
+          "renewal addition must clamp to MAX_SAFE_EXPIRES_AT_SEC instead of overflowing");
       //    (f) Upgrading timed title to permanent with duration=0.
       long upgraded = TitleSelection.renewAt(db, 1L, "Title_Timed", 0L, timedExpiry + 600L);
       check(upgraded == 0L, "duration=0 renewal must upgrade timed title to permanent");
@@ -275,6 +278,36 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
                       + " WHERE character_id=3 AND title_id='Title_Timed'")
               == baseNow + 7200L,
           "rejected renewAt for deleted character must not mutate meta");
+
+      // Soft-deleted character with existing p4_selected_title rows must return empty selected/bonuses
+      // and must not prune or mutate p4_selected_title even after timed title expiration.
+      exec(
+          db,
+          "INSERT INTO p4_selected_title(character_id, slot, oid) VALUES"
+              + "(3, 0, (SELECT oid FROM character_quest_title WHERE character_id=3 AND title_id='Title_Perm')),"
+              + "(3, 1, (SELECT oid FROM character_quest_title WHERE character_id=3 AND title_id='Title_Timed'))");
+      check(
+          TitleSelection.selectedAt(db, 3L, baseNow).isEmpty(),
+          "soft-deleted character must return empty selectedAt");
+      check(
+          TitleSelection.bonusesAt(db, 3L, baseNow).isEmpty(),
+          "soft-deleted character must return empty bonusesAt");
+      check(
+          TitleSelection.pruneExpiredAt(db, 3L, baseNow).isEmpty(),
+          "soft-deleted character must return empty pruneExpiredAt before expiry");
+      long afterDeletedTimedExpiry = baseNow + 7201L;
+      check(
+          TitleSelection.selectedAt(db, 3L, afterDeletedTimedExpiry).isEmpty(),
+          "soft-deleted character must return empty selectedAt after expiry");
+      check(
+          TitleSelection.bonusesAt(db, 3L, afterDeletedTimedExpiry).isEmpty(),
+          "soft-deleted character must return empty bonusesAt after expiry");
+      check(
+          TitleSelection.pruneExpiredAt(db, 3L, afterDeletedTimedExpiry).isEmpty(),
+          "soft-deleted character must return empty pruneExpiredAt after expiry");
+      check(
+          queryLong(db, "SELECT count(*) FROM p4_selected_title WHERE character_id=3") == 2L,
+          "soft-deleted character p4_selected_title rows must not be modified");
 
       // 2. Relative-duration timed title with missing meta row must NOT be treated as permanent.
       check(
@@ -815,7 +848,9 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               + (now + 3600L)
               + ")");
       long saturated = TitleSelection.renewAt(db, 1L, "Title_Timed", Long.MAX_VALUE, now);
-      check(saturated == Long.MAX_VALUE, "renewAt must saturate to Long.MAX_VALUE");
+      check(
+          saturated == TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC,
+          "renewAt must saturate to MAX_SAFE_EXPIRES_AT_SEC");
       TitleSelection.setAt(db, 1L, 0, "Title_Timed", now);
 
       var selectedWire = RoleSnapshotProjector.selectedTitleValuesAt(db, 1L, now);
