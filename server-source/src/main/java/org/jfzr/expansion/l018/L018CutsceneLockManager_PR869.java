@@ -6,6 +6,7 @@
 package org.jfzr.expansion.l018;
 
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
@@ -14,10 +15,12 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
 import org.jfzr.session.Session;
 import org.jfzr.world.quest.QuestCinematicDispatcher;
 import org.jfzr.world.quest.QuestCinematicSink;
+import org.jfzr.world.quest.QuestCinematics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -84,6 +87,7 @@ public final class L018CutsceneLockManager_PR869 implements AutoCloseable {
 
   private final ConcurrentHashMap<Long, Entry> entries = new ConcurrentHashMap<>();
   private final LongSupplier clockMs;
+  private final Function<String, List<QuestCinematics.Line>> scriptLinesResolver;
   private final AtomicLong totalMalformedAcks = new AtomicLong();
   private final AtomicLong totalTimeoutReclaims = new AtomicLong();
   private final Object sweepMonitor = new Object();
@@ -95,7 +99,16 @@ public final class L018CutsceneLockManager_PR869 implements AutoCloseable {
   }
 
   public L018CutsceneLockManager_PR869(LongSupplier clockMs) {
+    this(clockMs, L018CutsceneDispatchSupport::defaultScriptLines);
+  }
+
+  public L018CutsceneLockManager_PR869(
+      LongSupplier clockMs, Function<String, List<QuestCinematics.Line>> scriptLinesResolver) {
     this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
+    this.scriptLinesResolver =
+        scriptLinesResolver == null
+            ? L018CutsceneDispatchSupport::defaultScriptLines
+            : scriptLinesResolver;
   }
 
   public static L018CutsceneLockManager_PR869 shared() {
@@ -327,18 +340,32 @@ public final class L018CutsceneLockManager_PR869 implements AutoCloseable {
     return characterId <= 0L ? null : entries.get(characterId);
   }
 
+  public static boolean isCombatScene(Session session, QuestCinematicDispatcher.DispatchCue cue) {
+    return L018CutsceneDispatchSupport.isCombatScene(session, cue);
+  }
+
+  public static String resolveRunKey(Session session) {
+    return L018CutsceneDispatchSupport.resolveRunKey(session);
+  }
+
+  public static long estimateAuthoredDurationMs(List<QuestCinematics.Line> lines) {
+    return L018CutsceneDispatchSupport.estimateAuthoredDurationMs(lines, MAX_HARD_TIMEOUT_MS);
+  }
+
   private void onCinematicDispatched(
       QuestCinematicSink.Context ctx, QuestCinematicDispatcher.DispatchCue cue) {
     if (ctx == null || cue == null || ctx.character() == null || ctx.session() == null) {
       return;
     }
     Session session = ctx.session();
-    String runId = session.dungeonRunId();
-    if (runId == null || runId.isBlank()) {
+    if (!isCombatScene(session, cue)) {
       return;
     }
+    String runKey = resolveRunKey(session);
     long generation = session.stageRoom().combat().sectorEntryGeneration();
-    enterCutscene(ctx.character().id(), runId, generation, cue.questId(), cue.scriptId(), 0L);
+    long authoredDurationMs = estimateAuthoredDurationMs(scriptLinesResolver.apply(cue.scriptId()));
+    enterCutscene(
+        ctx.character().id(), runKey, generation, cue.questId(), cue.scriptId(), authoredDurationMs);
   }
 
   private void cleanupPreviousIfNeeded(
