@@ -26,6 +26,7 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.feature.SoloGuildProgress;
 import org.jfzr.game.PlayerStatusCalculator;
+import org.jfzr.game.WornOptionAudit;
 import org.jfzr.redteam.guards.L070_SessionSnapshotExpiryGuard;
 
 public final class L070_SessionSnapshotExpiryFuzzTest {
@@ -40,6 +41,7 @@ public final class L070_SessionSnapshotExpiryFuzzTest {
     try {
       verifyPositiveReuseWithinValidity(tempDir, resourceRoot);
       verifyClockFastForwardAndSecondaryCachePrevention(tempDir, resourceRoot);
+      verifyFastScreenResolveIfDue(tempDir, resourceRoot);
       verifyBoundaryAndFallbackCases(tempDir, resourceRoot);
       System.out.println("ALL L070_SessionSnapshotExpiryFuzzTest CASES PASSED");
     } finally {
@@ -131,21 +133,26 @@ public final class L070_SessionSnapshotExpiryFuzzTest {
           "INSERT INTO character_equipment VALUES"
               + "(1,'MAIN_WEAPON',201,201,'test'),"
               + "(1,'HEAD',202,202,'test')",
+          "INSERT INTO equipment_instance_status VALUES"
+              + "(201,'STATUS','AttackPower',180.0,'test')",
           "UPDATE p3_status_revision SET revision=2 WHERE character_id=1");
 
       EquipmentSnapshot staleSessionSnapshot = eqDao.snapshot(1L);
       check(staleSessionSnapshot.items().size() == 2, "redteam: initial snapshot must have 2 items");
-      Map<String, Double> beforeStats =
-          calc.calculate("DEFAULT", 30, staleSessionSnapshot).values();
+      PlayerStatusCalculator.Result beforeResult =
+          calc.calculate("DEFAULT", 30, staleSessionSnapshot);
+      Map<String, Double> beforeStats = beforeResult.values();
       double atkBefore = beforeStats.getOrDefault("AttackPower", 0.0);
       double hpBefore = beforeStats.getOrDefault("MaxHp", 0.0);
 
       // Advance wall clock past weapon expiry with zero DB writes to simulate online session drift.
       Thread.sleep(2500L);
 
-      // Confirm vulnerability without guard: stale snapshot re-enters cache with Long.MAX_VALUE.
-      Map<String, Double> unguardedStats =
-          calc.calculate("DEFAULT", 30, staleSessionSnapshot).values();
+      // Confirm vulnerability without guard: stale snapshot re-enters cache with Long.MAX_VALUE
+      // and WornOptionAudit silently accepts expired weapon 201 without anomalies.
+      PlayerStatusCalculator.Result unguardedResult =
+          calc.calculate("DEFAULT", 30, staleSessionSnapshot);
+      Map<String, Double> unguardedStats = unguardedResult.values();
       check(
           Math.abs(unguardedStats.getOrDefault("AttackPower", 0.0) - atkBefore) < 1e-6,
           "redteam baseline: unguarded stale snapshot still retains expired weapon AttackPower");
@@ -153,6 +160,12 @@ public final class L070_SessionSnapshotExpiryFuzzTest {
       check(
           unguardedCacheExpiry == Long.MAX_VALUE,
           "redteam baseline: unguarded stale recalculation triggers Long.MAX_VALUE secondary cache");
+      WornOptionAudit.AuditReport unguardedAudit =
+          WornOptionAudit.audit(db, staleSessionSnapshot, unguardedResult);
+      check(
+          !unguardedAudit.hasAnomalies()
+              && unguardedAudit.entries().stream().anyMatch(e -> e.instanceId() == 201L),
+          "redteam baseline: unguarded WornOptionAudit must reproduce silent OK on expired weapon 201");
 
       // Apply L070 guard with injected clock fast-forwarded to expire_time + 1000ms.
       Clock fastForwardClock = Clock.fixed(weaponExpire.plusMillis(1000L), ZoneOffset.UTC);
@@ -201,6 +214,94 @@ public final class L070_SessionSnapshotExpiryFuzzTest {
         "PASS: clock fast-forward refresh strips expired weapon, blocks Long.MAX_VALUE stale cache, and flags audit");
   }
 
+  private static void verifyFastScreenResolveIfDue(Path tempDir, Path resourceRoot)
+      throws Exception {
+    Path dbPath = tempDir.resolve("fast-screen-resolve.db");
+    try (Database db = openSoloDb(dbPath)) {
+      seedFullSchema(db);
+      seedCatalogItems(db);
+      attachDummyCatalog(db);
+
+      EquipmentDao eqDao = new EquipmentDao(db, resourceRoot.toString());
+
+      // 1. All-permanent snapshot returns Long.MAX_VALUE and skips DB on resolveFreshSnapshotIfDue.
+      exec(
+          db,
+          "INSERT INTO character_inventory VALUES"
+              + "(601,1,4,-1,0,6001,0,'PERM_HELM',202,'RARE',100.0,1,1,0,NULL)",
+          "INSERT INTO character_equipment VALUES(1,'HEAD',202,601,'test')");
+      EquipmentSnapshot permSnap = eqDao.snapshot(1L);
+      Clock baseClock = Clock.fixed(Instant.now(), ZoneOffset.UTC);
+      long permEarliest =
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(db, permSnap, baseClock);
+      check(
+          permEarliest == Long.MAX_VALUE,
+          "fast-screen: all-permanent snapshot must yield Long.MAX_VALUE, got " + permEarliest);
+      // Passing null db and null dao proves zero DB/DAO access before expiry.
+      EquipmentSnapshot permResolved =
+          L070_SessionSnapshotExpiryGuard.resolveFreshSnapshotIfDue(
+              null, null, permSnap, permEarliest, baseClock);
+      check(
+          permResolved == permSnap,
+          "fast-screen: all-permanent resolveFreshSnapshotIfDue must reuse reference without DB");
+
+      // 2. Mixed timed + permanent snapshot: zero DB access before expiry, immediate refresh at expiry.
+      Instant timedExpire = Instant.now().plusSeconds(2L).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+      if (!timedExpire.isAfter(Instant.now().plusMillis(500L))) {
+        timedExpire = timedExpire.plusSeconds(2L);
+      }
+      String timedExpireStr = SQLITE_UTC.format(timedExpire);
+      exec(
+          db,
+          "INSERT INTO character_inventory VALUES"
+              + "(602,1,4,-1,0,6002,0,'TIMED_SWORD',201,'RARE',100.0,1,1,0,'" + timedExpireStr + "')",
+          "INSERT INTO character_equipment VALUES(1,'MAIN_WEAPON',201,602,'test')",
+          "UPDATE p3_status_revision SET revision=2 WHERE character_id=1");
+      EquipmentSnapshot mixedSnap = eqDao.snapshot(1L);
+      check(mixedSnap.items().size() == 2, "fast-screen: mixed snapshot must contain 2 items");
+
+      Clock beforeExpiryClock = Clock.fixed(timedExpire.minusMillis(1L), ZoneOffset.UTC);
+      long earliestMs =
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(
+              db, mixedSnap, beforeExpiryClock);
+      check(
+          earliestMs == timedExpire.toEpochMilli(),
+          "fast-screen: earliestSnapshotExpiryMs must equal timed weapon expiry "
+              + timedExpire.toEpochMilli()
+              + ", got "
+              + earliestMs);
+
+      // 1ms before expiry: fast-screen must skip DB and preserve exact reference.
+      EquipmentSnapshot fastHit =
+          L070_SessionSnapshotExpiryGuard.resolveFreshSnapshotIfDue(
+              null, null, mixedSnap, earliestMs, beforeExpiryClock);
+      check(
+          fastHit == mixedSnap,
+          "fast-screen: 1ms before expiry must skip DB and return identical reference");
+
+      // Wait until real SQLite 'now' passes timedExpire so EquipmentDao.snapshot strips 602.
+      long sleepMs = Math.max(0L, timedExpire.toEpochMilli() - System.currentTimeMillis() + 1200L);
+      if (sleepMs > 0L) {
+        Thread.sleep(sleepMs);
+      }
+
+      // Exact boundary (nowMs == earliestMs): must fall through fast-screen and refresh from DB.
+      Clock exactExpiryClock = Clock.fixed(timedExpire, ZoneOffset.UTC);
+      EquipmentSnapshot refreshedAtBoundary =
+          L070_SessionSnapshotExpiryGuard.resolveFreshSnapshotIfDue(
+              db, eqDao, mixedSnap, earliestMs, exactExpiryClock);
+      check(
+          refreshedAtBoundary != mixedSnap,
+          "fast-screen: at exact expiry boundary must trigger DB refresh");
+      check(
+          refreshedAtBoundary.items().size() == 1
+              && refreshedAtBoundary.items().get(0).inventoryId() == 601L,
+          "fast-screen: refreshed snapshot must strip expired 602 and keep permanent 601");
+    }
+    System.out.println(
+        "PASS: earliestSnapshotExpiryMs and resolveFreshSnapshotIfDue fast-screen hit/miss verified");
+  }
+
   private static void verifyBoundaryAndFallbackCases(Path tempDir, Path resourceRoot)
       throws Exception {
     Path dbPath = tempDir.resolve("boundary-cases.db");
@@ -229,6 +330,19 @@ public final class L070_SessionSnapshotExpiryFuzzTest {
           L070_SessionSnapshotExpiryGuard.resolveFreshSnapshot(db, eqDao, emptySnap, exactClock)
               == emptySnap,
           "boundary: empty snapshot must return same reference");
+      check(
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(db, null, exactClock)
+              == Long.MAX_VALUE,
+          "boundary: null snapshot earliest expiry must be Long.MAX_VALUE");
+      check(
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(db, emptySnap, exactClock)
+              == Long.MAX_VALUE,
+          "boundary: empty snapshot earliest expiry must be Long.MAX_VALUE");
+      check(
+          L070_SessionSnapshotExpiryGuard.resolveFreshSnapshotIfDue(
+                  db, eqDao, null, 0L, exactClock)
+              == null,
+          "boundary: resolveFreshSnapshotIfDue on null snapshot must return null");
 
       // 2. Mixed valid, exact-boundary expired, unequipped (equipped=0), and malformed expire_time.
       String exactStr = SQLITE_UTC.format(baseTime);
@@ -273,6 +387,43 @@ public final class L070_SessionSnapshotExpiryFuzzTest {
       check(
           !L070_SessionSnapshotExpiryGuard.hasExpiredAuditTarget(db, 1L, 302L, exactClock),
           "boundary: empty string expire_time must be treated as permanent");
+      check(
+          L070_SessionSnapshotExpiryGuard.hasExpiredAuditTarget(db, 1L, 301L, exactClock),
+          "boundary: exact expire_time == now must fail audit target check");
+      check(
+          !L070_SessionSnapshotExpiryGuard.hasExpiredAuditTarget(db, 1L, 301L, beforeExactClock),
+          "boundary: future expire_time (now < expire) must pass audit target check");
+      check(
+          L070_SessionSnapshotExpiryGuard.hasExpiredAuditTarget(db, 1L, 999999L, exactClock),
+          "boundary: deleted/non-existent instance must fail audit target check");
+
+      // Malformed expire_time, unequipped, and deleted instances must fail-closed to nowMs.
+      long nowMs = baseTime.toEpochMilli();
+      EquipmentSnapshot malformedOnly =
+          new EquipmentSnapshot(
+              1L, List.of(syntheticItem("EAR", 204L, 304L, "BAD_EAR")), "malformed-only");
+      check(
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(db, malformedOnly, exactClock)
+              == nowMs,
+          "boundary: malformed expire_time must fail-closed earliestSnapshotExpiryMs to nowMs");
+      EquipmentSnapshot unequippedOnly =
+          new EquipmentSnapshot(
+              1L, List.of(syntheticItem("FINGER", 203L, 303L, "TIMED_RING")), "unequipped-only");
+      check(
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(db, unequippedOnly, exactClock)
+              == nowMs,
+          "boundary: equipped=0 must fail-closed earliestSnapshotExpiryMs to nowMs");
+      EquipmentSnapshot deletedOnly =
+          new EquipmentSnapshot(
+              1L, List.of(syntheticItem("MAIN_WEAPON", 201L, 999999L, "DELETED")), "deleted-only");
+      check(
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(db, deletedOnly, exactClock)
+              == nowMs,
+          "boundary: deleted instance must fail-closed earliestSnapshotExpiryMs to nowMs");
+      check(
+          L070_SessionSnapshotExpiryGuard.expiredInstanceIds(db, deletedOnly, exactClock)
+              .equals(Set.of(999999L)),
+          "boundary: deleted instance must be reported in expiredInstanceIds");
     }
 
     // 3. Minimal DB missing expire_time column (compatibility fallback).
@@ -285,10 +436,21 @@ public final class L070_SessionSnapshotExpiryFuzzTest {
       EquipmentSnapshot validMinSnap =
           new EquipmentSnapshot(
               1L, List.of(syntheticItem("MAIN_WEAPON", 201L, 501L, "TIMED_SWORD")), "min-ok");
-      Clock clock = Clock.systemUTC();
+      EquipmentSnapshot unequippedMinSnap =
+          new EquipmentSnapshot(
+              1L, List.of(syntheticItem("HEAD", 202L, 502L, "PERM_HELM")), "min-unequipped");
+      Clock clock = Clock.fixed(Instant.parse("2026-12-30T12:00:00Z"), ZoneOffset.UTC);
       check(
           !L070_SessionSnapshotExpiryGuard.isSnapshotStaleForExpiry(minDb, validMinSnap, clock),
           "boundary: missing expire_time column must safely treat equipped=1 as non-expired");
+      check(
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(minDb, validMinSnap, clock)
+              == Long.MAX_VALUE,
+          "boundary: missing expire_time column must return Long.MAX_VALUE for equipped=1");
+      check(
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(minDb, unequippedMinSnap, clock)
+              == clock.millis(),
+          "boundary: missing expire_time column must still return nowMs for equipped=0");
       check(
           !L070_SessionSnapshotExpiryGuard.hasExpiredAuditTarget(minDb, 1L, 501L, clock),
           "boundary: missing expire_time column must safely pass audit for equipped=1");
@@ -296,7 +458,27 @@ public final class L070_SessionSnapshotExpiryFuzzTest {
           L070_SessionSnapshotExpiryGuard.hasExpiredAuditTarget(minDb, 1L, 502L, clock),
           "boundary: missing expire_time column must still catch equipped=0");
     }
-    System.out.println("PASS: boundary, unequipped, malformed timestamp, and missing-column cases");
+
+    // 4. Empty DB missing character_inventory table entirely (compatibility fallback).
+    Path emptyDbPath = tempDir.resolve("missing-inventory-table.db");
+    try (Database emptyDb = openSoloDb(emptyDbPath)) {
+      EquipmentSnapshot anySnap =
+          new EquipmentSnapshot(
+              1L, List.of(syntheticItem("MAIN_WEAPON", 201L, 701L, "TIMED_SWORD")), "no-table");
+      Clock clock = Clock.systemUTC();
+      check(
+          !L070_SessionSnapshotExpiryGuard.isSnapshotStaleForExpiry(emptyDb, anySnap, clock),
+          "boundary: missing character_inventory table must safely return non-stale");
+      check(
+          L070_SessionSnapshotExpiryGuard.earliestSnapshotExpiryMs(emptyDb, anySnap, clock)
+              == Long.MAX_VALUE,
+          "boundary: missing character_inventory table must safely return Long.MAX_VALUE");
+      check(
+          !L070_SessionSnapshotExpiryGuard.hasExpiredAuditTarget(emptyDb, 1L, 701L, clock),
+          "boundary: missing character_inventory table must safely return false in audit");
+    }
+    System.out.println(
+        "PASS: boundary, unequipped, deleted, malformed timestamp, and missing-column/table cases");
   }
 
   private static EquipmentSnapshot.Item syntheticItem(

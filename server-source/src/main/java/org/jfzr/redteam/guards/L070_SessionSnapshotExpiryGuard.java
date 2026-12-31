@@ -1,7 +1,7 @@
-/* 【模块职责】无状态核验在线会话持有的 EquipmentSnapshot 中是否存在已过期或已脱卸装备实例，并在失效时回源刷新。
+/* 【模块职责】无状态核验在线会话持有的 EquipmentSnapshot 中是否存在已过期或已脱卸装备实例，提供最早到期毫秒快筛并在失效时回源刷新。
  * 【上游入口与下游输出】供 ActorEquipmentStatusSync、ConsumableResourceSync、EquipmentSync 与 WornOptionAudit 调用；只读查询 character_inventory 并委托 EquipmentDao.snapshot 刷新。
- * 【线程模型与不变量】无状态纯静态方法且可注入 Clock，线程安全；仅执行只读点查，未过期时原样返回原快照引用，缺失表/列时安全回退不抛错。
- * 【安全修改指南（供人类与轻量 AI 阅读）】调整时间戳解析或失效判据后运行 L070_SessionSnapshotExpiryFuzzTest 与 server-source/test.py。
+ * 【线程模型与不变量】无状态纯静态方法且可注入 Clock，线程安全；仅执行只读点查，未过期或快筛未到期时原样返回原快照引用，损坏时间戳 fail-closed，缺失表/列时安全回退不抛错。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】调整时间戳解析、快筛或失效判据后运行 L070_SessionSnapshotExpiryFuzzTest 与 server-source/test.py。
  */
 
 package org.jfzr.redteam.guards;
@@ -87,6 +87,51 @@ public final class L070_SessionSnapshotExpiryGuard {
     }
     Objects.requireNonNull(dao, "EquipmentDao is required to refresh stale snapshot");
     return dao.snapshot(current.characterId());
+  }
+
+  public static long earliestSnapshotExpiryMs(Database db, EquipmentSnapshot snapshot) {
+    return earliestSnapshotExpiryMs(db, snapshot, Clock.systemUTC());
+  }
+
+  public static long earliestSnapshotExpiryMs(
+      Database db, EquipmentSnapshot snapshot, Clock clock) {
+    if (db == null || snapshot == null || snapshot.items().isEmpty()) {
+      return Long.MAX_VALUE;
+    }
+    Set<Long> instanceIds = collectInstanceIds(snapshot);
+    if (instanceIds.isEmpty()) {
+      return Long.MAX_VALUE;
+    }
+    long nowMs = effectiveClock(clock).millis();
+    try (Connection conn = db.open()) {
+      return queryEarliestExpiryMs(conn, snapshot.characterId(), instanceIds, nowMs);
+    } catch (SQLException ex) {
+      throw new IllegalStateException(
+          "Failed to compute earliest equipment snapshot expiry for character "
+              + snapshot.characterId(),
+          ex);
+    }
+  }
+
+  public static EquipmentSnapshot resolveFreshSnapshotIfDue(
+      Database db, EquipmentDao dao, EquipmentSnapshot current, long knownEarliestExpiryMs) {
+    return resolveFreshSnapshotIfDue(db, dao, current, knownEarliestExpiryMs, Clock.systemUTC());
+  }
+
+  public static EquipmentSnapshot resolveFreshSnapshotIfDue(
+      Database db,
+      EquipmentDao dao,
+      EquipmentSnapshot current,
+      long knownEarliestExpiryMs,
+      Clock clock) {
+    if (current == null) {
+      return null;
+    }
+    Clock activeClock = effectiveClock(clock);
+    if (activeClock.millis() < knownEarliestExpiryMs) {
+      return current;
+    }
+    return resolveFreshSnapshot(db, dao, current, activeClock);
   }
 
   public static boolean hasExpiredAuditTarget(
@@ -181,6 +226,57 @@ public final class L070_SessionSnapshotExpiryGuard {
         expired.add(id);
       }
     }
+  }
+
+  private static long queryEarliestExpiryMs(
+      Connection conn, long characterId, Set<Long> instanceIds, long nowMs) throws SQLException {
+    if (!TradeModels.tableExists(conn, "character_inventory")) {
+      return Long.MAX_VALUE;
+    }
+    boolean hasExpireTime = TradeModels.columnExists(conn, "character_inventory", "expire_time");
+    String sql = buildBatchQuery(instanceIds.size(), hasExpireTime);
+    Set<Long> found = new HashSet<>();
+    long earliest = Long.MAX_VALUE;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      bindBatchParameters(ps, characterId, instanceIds);
+      try (ResultSet rs = ps.executeQuery()) {
+        earliest = scanEarliestExpiryRows(rs, hasExpireTime, nowMs, found);
+      }
+    }
+    if (found.size() < instanceIds.size()) {
+      earliest = Math.min(earliest, nowMs);
+    }
+    return earliest;
+  }
+
+  private static long scanEarliestExpiryRows(
+      ResultSet rs, boolean hasExpireTime, long nowMs, Set<Long> found) throws SQLException {
+    long earliest = Long.MAX_VALUE;
+    while (rs.next()) {
+      found.add(rs.getLong(1));
+      int equipped = rs.getInt(2);
+      String expireTime = hasExpireTime ? rs.getString(3) : null;
+      long rowExpiry = resolveRowExpiryMs(equipped, hasExpireTime, expireTime, nowMs);
+      if (rowExpiry < earliest) {
+        earliest = rowExpiry;
+      }
+    }
+    return earliest;
+  }
+
+  private static long resolveRowExpiryMs(
+      int equipped, boolean hasExpireTime, String rawExpireTime, long nowMs) {
+    if (equipped != 1) {
+      return nowMs;
+    }
+    if (!hasExpireTime || rawExpireTime == null || rawExpireTime.isBlank()) {
+      return Long.MAX_VALUE;
+    }
+    Long epochMs = parseExpireEpochMs(rawExpireTime.trim());
+    if (epochMs == null) {
+      return nowMs;
+    }
+    return epochMs;
   }
 
   private static boolean isAuditTargetExpired(
