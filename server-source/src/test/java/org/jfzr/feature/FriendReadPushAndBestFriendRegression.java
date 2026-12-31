@@ -25,7 +25,9 @@ import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
 import org.jfzr.feature.P12SocialService.SocialPacketPusher;
 import org.jfzr.feature.P12SocialService.SocialPresenceLookup;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
@@ -212,7 +214,9 @@ public final class FriendReadPushAndBestFriendRegression {
     check("Village_01".equals(respReply.get("CurrentStageID")), "ResponseAddFriend CurrentStageID mismatch");
     check(Boolean.TRUE.equals(respReply.get("IsParty")), "ResponseAddFriend IsParty expected true");
     check(((Number) respReply.get("PvpGradeNumber")).intValue() == 7, "PvpGradeNumber mismatch");
-    check(((Number) respReply.get("LastUpdateDate")).longValue() > 0L, "LastUpdateDate expected > 0");
+    long lastUpdateDate = ((Number) respReply.get("LastUpdateDate")).longValue();
+    check(lastUpdateDate > 10_000_000_000_000_000L,
+        "LastUpdateDate must be Apple microseconds, got " + lastUpdateDate);
     check(((Number) respReply.get("RankValue1")).longValue() == 0L
         && ((Number) respReply.get("RankValue2")).longValue() == 0L, "RankValue expected 0");
     check(Boolean.FALSE.equals(respReply.get("IsOvercome")), "IsOvercome expected false");
@@ -248,38 +252,64 @@ public final class FriendReadPushAndBestFriendRegression {
     callRoute(bob1, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bestResp(2, ACCT_ALICE, "Alice"), true);
     callRoute(alice2, P12FriendMentorService.OP_UPDATE_BEST_MEMO, pair("Bob", "在线挚友"), true);
 
-    // 42678 RequestFriendInfos
+    // 42678 RequestFriendInfos: 校验 ContainerPayload 与真实二进制 0x07F6 线协议编码
     pushed.clear();
     Map<String, Object> friendOut = new LinkedHashMap<>();
     P12FriendMentorService.handleFriendSystem(
         dao, 201, alice1, new Packet(P12FriendMentorService.OP_REQ_FRIEND_INFOS, EMPTY), friendOut);
     check(Integer.valueOf(0).equals(friendOut.get("Result")), "42678 Result expected 0");
-    List<Map<String, Object>> friends = (List<Map<String, Object>>) friendOut.get("Friends");
-    check(friends != null && friends.size() == 1
-        && "Snow".equals(friends.getFirst().get("CharacterName"))
-        && "老战友".equals(friends.getFirst().get("Memo"))
-        && Boolean.TRUE.equals(friends.getFirst().get("OnLine")),
-        "42678 Friends view mismatch: " + friends);
+    ContainerPayload friendContainer = (ContainerPayload) friendOut.get("Friends");
+    check(friendContainer != null
+        && friendContainer.elemType16() == FriendPushBridge.FRIEND_INFO_TYPE16
+        && friendContainer.arrayItems().size() == 1,
+        "42678 Friends ContainerPayload mismatch: " + friendContainer);
+    Packet friendWire = P12BinaryWireCodec.encodeS2c(0x07F6, friendOut);
+    verifyFriendInfosWire(friendWire.body(), "Snow", "老战友", true);
+    List<Packet> friendDispatched = new ArrayList<>();
+    check(P12WaveRouter.dispatch(
+        db, alice1, new Packet(P12FriendMentorService.OP_REQ_FRIEND_INFOS, EMPTY), friendDispatched::add),
+        "42678 dispatch via P12WaveRouter failed");
+    check(friendDispatched.size() == 1 && friendDispatched.getFirst().opcode() == 0x07F6,
+        "42678 expected 0x07F6 reply");
+    verifyFriendInfosWire(friendDispatched.getFirst().body(), "Snow", "老战友", true);
 
-    // 6147 RequestFriendApplyInfos (Bob 收到 Casey 的申请)
+    // 6147 RequestFriendApplyInfos (Bob 收到 Casey 的申请): 校验 ContainerPayload 与 0x54EF 线协议编码
     Map<String, Object> applyOut = new LinkedHashMap<>();
     P12FriendMentorService.handleFriendSystem(
         dao, 202, bob1, new Packet(P12FriendMentorService.OP_REQ_FRIEND_APPLY_INFOS, EMPTY), applyOut);
-    List<Map<String, Object>> received = (List<Map<String, Object>>) applyOut.get("ReceivedRequests");
-    check(received != null && received.size() == 1
-        && "Rain".equals(received.getFirst().get("CharacterName"))
-        && "ROGUE".equals(received.getFirst().get("ClassName")),
-        "6147 ReceivedRequests mismatch: " + received);
+    ContainerPayload receivedContainer = (ContainerPayload) applyOut.get("ReceivedRequests");
+    check(receivedContainer != null
+        && receivedContainer.elemType16() == FriendPushBridge.FRIEND_APPLY_INFO_TYPE16
+        && receivedContainer.arrayItems().size() == 1,
+        "6147 ReceivedRequests ContainerPayload mismatch: " + receivedContainer);
+    Packet applyWire = P12BinaryWireCodec.encodeS2c(0x54EF, applyOut);
+    verifyFriendApplyInfosWire(applyWire.body(), 0, 1, "Rain", "ROGUE");
+    List<Packet> applyDispatched = new ArrayList<>();
+    check(P12WaveRouter.dispatch(
+        db, bob1, new Packet(P12FriendMentorService.OP_REQ_FRIEND_APPLY_INFOS, EMPTY), applyDispatched::add),
+        "6147 dispatch via P12WaveRouter failed");
+    check(applyDispatched.size() == 1 && applyDispatched.getFirst().opcode() == 0x54EF,
+        "6147 expected 0x54EF reply");
+    verifyFriendApplyInfosWire(applyDispatched.getFirst().body(), 0, 1, "Rain", "ROGUE");
 
-    // 9255 RequestBlockingList (Alice 黑名单含 Rain)
+    // 9255 RequestBlockingList (Alice 黑名单含 Rain): 校验 ContainerPayload 与 0x5D87 线协议编码
     Map<String, Object> blockOut = new LinkedHashMap<>();
     P12FriendMentorService.handleFriendSystem(
         dao, 201, alice1, new Packet(P12FriendMentorService.OP_REQ_BLOCKING_LIST, EMPTY), blockOut);
-    List<Map<String, Object>> blocks = (List<Map<String, Object>>) blockOut.get("BlockingLists");
-    check(blocks != null && blocks.size() == 1
-        && "Rain".equals(blocks.getFirst().get("CharacterName"))
-        && "拉黑备注".equals(blocks.getFirst().get("Memo")),
-        "9255 BlockingLists mismatch: " + blocks);
+    ContainerPayload blockContainer = (ContainerPayload) blockOut.get("BlockingLists");
+    check(blockContainer != null
+        && blockContainer.elemType16() == FriendPushBridge.BLOCKING_INFO_TYPE16
+        && blockContainer.arrayItems().size() == 1,
+        "9255 BlockingLists ContainerPayload mismatch: " + blockContainer);
+    Packet blockWire = P12BinaryWireCodec.encodeS2c(0x5D87, blockOut);
+    verifyBlockingListWire(blockWire.body(), "Rain", "拉黑备注");
+    List<Packet> blockDispatched = new ArrayList<>();
+    check(P12WaveRouter.dispatch(
+        db, alice1, new Packet(P12FriendMentorService.OP_REQ_BLOCKING_LIST, EMPTY), blockDispatched::add),
+        "9255 dispatch via P12WaveRouter failed");
+    check(blockDispatched.size() == 1 && blockDispatched.getFirst().opcode() == 0x5D87,
+        "9255 expected 0x5D87 reply");
+    verifyBlockingListWire(blockDispatched.getFirst().body(), "Rain", "拉黑备注");
 
     // onCharacterOnline: 验证 40550 InitFriend, 21816 BestFriendList, 4532 ChangeFriendInfo, 65135 UpdateBestFriendOnLine
     pushed.clear();
@@ -355,6 +385,89 @@ public final class FriendReadPushAndBestFriendRegression {
     }
     var addReply = callRoute(bob1, P12FriendMentorService.OP_ADD_FRIEND, pair("Wind", "Snow"), true);
     check("".equals(addReply.get("ClassName")), "missing ClassInfo must fallback to empty string");
+  }
+
+  private void verifyFriendInfosWire(
+      byte[] body, String expectedName, String expectedMemo, boolean expectedOnline) {
+    PacketReader r = new PacketReader(body);
+    check(r.u32() == 0L, "0x07F6 Result expected 0");
+    check(r.u16() == 7383 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x07F6 Friends header");
+    check(r.u32() == 1L, "0x07F6 Friends count expected 1");
+    check(r.u16() == P12BinaryWireCodec.itemTag16(0)
+        && r.u16() == FriendPushBridge.FRIEND_INFO_TYPE16, "0x07F6 FriendInfo item header");
+    r.u64(); // OidPlayer
+    check(expectedName.equals(readWstr(r)), "0x07F6 CharacterName mismatch");
+    readWstr(r); // ChannelId
+    readWstr(r); // ChannelName
+    readWstr(r); // CurrentStageID
+    readWstr(r); // ClassName
+    check(expectedMemo.equals(readWstr(r)), "0x07F6 Memo mismatch");
+    r.u32(); // Level
+    check((r.u8() == 1) == expectedOnline, "0x07F6 OnLine mismatch");
+    r.u8(); // IsParty
+    r.u64(); // RankValue1
+    r.u64(); // RankValue2
+    check(r.u16() == 25232 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x07F6 LastUpdateDate tag");
+    long lastUpdate = r.u64();
+    check(lastUpdate > 10_000_000_000_000_000L, "0x07F6 LastUpdateDate must be Apple micros: " + lastUpdate);
+    r.u32(); // PvpGradeNumber
+    r.u64(); // OidFriend_Present_Send
+    check(r.u16() == 26403 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x07F6 PresentSendDateTime tag");
+    r.u64(); // PresentSendDateTime
+    r.u64(); // OidFriend_Present_Receive
+    r.u8(); // IsOvercome
+    check(r.u16() == 61449 && r.u16() == 30264, "0x07F6 MyRankInfo struct_hdr");
+    r.u64(); // RankValue1
+    r.u64(); // RankValue2
+    check(r.u16() == 25232 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x07F6 MyRankInfo date tag");
+    r.u64(); // MyRankInfo.LastUpdateDate
+    check(r.remaining() == 0, "0x07F6 unread bytes: " + r.remaining());
+  }
+
+  private void verifyFriendApplyInfosWire(
+      byte[] body, int expectedSent, int expectedReceived, String expectedName, String expectedClass) {
+    PacketReader r = new PacketReader(body);
+    check(r.u32() == 0L, "0x54EF Result expected 0");
+    check(r.u16() == 59230 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x54EF SentRequests header");
+    check(r.u32() == expectedSent, "0x54EF SentRequests count mismatch");
+    check(r.u16() == 20711 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x54EF ReceivedRequests header");
+    check(r.u32() == expectedReceived, "0x54EF ReceivedRequests count mismatch");
+    for (int i = 0; i < expectedReceived; i++) {
+      check(r.u16() == P12BinaryWireCodec.itemTag16(i)
+          && r.u16() == FriendPushBridge.FRIEND_APPLY_INFO_TYPE16, "0x54EF FriendApplyInfo header");
+      r.u64(); // OidFriend_Apply
+      r.u64(); // OidAccount
+      r.u64(); // OidPlayer
+      check(expectedName.equals(readWstr(r)), "0x54EF CharacterName mismatch");
+      check(expectedClass.equals(readWstr(r)), "0x54EF ClassName mismatch");
+      r.u32(); // Level
+      r.u8(); // IsOvercome
+      check(r.u16() == 42008 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x54EF DeletedDateTime tag");
+      r.u64(); // DeletedDateTime
+    }
+    check(r.remaining() == 0, "0x54EF unread bytes: " + r.remaining());
+  }
+
+  private void verifyBlockingListWire(byte[] body, String expectedName, String expectedMemo) {
+    PacketReader r = new PacketReader(body);
+    check(r.u32() == 0L, "0x5D87 Result expected 0");
+    check(r.u16() == 34785 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x5D87 BlockingLists header");
+    check(r.u32() == 1L, "0x5D87 BlockingLists count expected 1");
+    check(r.u16() == P12BinaryWireCodec.itemTag16(0)
+        && r.u16() == FriendPushBridge.BLOCKING_INFO_TYPE16, "0x5D87 BlockingInfo header");
+    r.u64(); // OidFriend_Block
+    r.u64(); // OidPlayer
+    check(expectedName.equals(readWstr(r)), "0x5D87 CharacterName mismatch");
+    readWstr(r); // ClassName
+    r.u32(); // Level
+    check(expectedMemo.equals(readWstr(r)), "0x5D87 Memo mismatch");
+    check(r.remaining() == 0, "0x5D87 unread bytes: " + r.remaining());
+  }
+
+  private static String readWstr(PacketReader r) {
+    int codeUnits = r.u16();
+    byte[] raw = r.bytes(codeUnits * 2);
+    return new String(raw, 0, raw.length - 2, java.nio.charset.StandardCharsets.UTF_16LE);
   }
 
   private PushedFrame findPush(String scope, long targetId, int opcode) {

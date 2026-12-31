@@ -299,9 +299,17 @@ public final class ClientUplinkTable {
         6147,
         1,
         "ToServer::FriendSystem::RequestFriendApplyInfos",
-        "\u5355\u673a\u65e0\u597d\u53cb");
-    put(9255, 1, "ToServer::FriendSystem::RequestBlockingList", "\u5355\u673a\u65e0\u597d\u53cb");
-    put(42678, 1, "ToServer::FriendSystem::RequestFriendInfos", "\u5355\u673a\u65e0\u597d\u53cb");
+        "Active P12 FriendSystem apply list query");
+    put(
+        9255,
+        1,
+        "ToServer::FriendSystem::RequestBlockingList",
+        "Active P12 FriendSystem blocking list query");
+    put(
+        42678,
+        1,
+        "ToServer::FriendSystem::RequestFriendInfos",
+        "Active P12 FriendSystem friend list query");
     put(25998, 0, "ToServer::PvpSystem::GetPvpTournamentWinner", "\u5355\u673a\u65e0 PvP");
     put(26100, 0, "ToServer::PvpSystem::UpdatePvpTournamentCancel", "\u5355\u673a\u65e0 PvP");
     put(28089, 0, "ToServer::PvpSystem::RequestSetPvpAwaiting", "\u5355\u673a\u65e0 PvP");

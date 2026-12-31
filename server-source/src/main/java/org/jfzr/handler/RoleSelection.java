@@ -15,6 +15,7 @@ import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.GoldSender;
 import org.jfzr.feature.P12EventSessionService;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.GameBatch;
 import org.jfzr.protocol.Packet;
@@ -282,6 +283,7 @@ final class RoleSelection {
     }
 
     sendSessionPreferenceRestoration(game, clientSession);
+    notifySocialCharacterOnline(game, clientSession);
 
     clientSession.pendingInventoryRestore(clientSession.characterId());
     game.ctx.observeReturneeSelection(clientSession, observedOwner);
@@ -302,6 +304,23 @@ final class RoleSelection {
         P12EventSessionService.buildEntryPreferencePackets(
             prefDao, clientSession.characterId(), playerName)) {
       StagePresentationFrames.sendCapturedPacket(game, clientSession, prefPacket);
+    }
+  }
+
+  private static void notifySocialCharacterOnline(GameHandler game, Session clientSession) {
+    if (clientSession == null || clientSession.characterId() <= 0) {
+      return;
+    }
+    try {
+      P12WaveStateDao socialDao =
+          new P12WaveStateDao(
+              game.ctx.database(), P12WaveRouter.batchEngineFor(game.ctx.database()));
+      P12SocialService.onCharacterOnline(socialDao, clientSession);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] social online notification failed char={}: {}",
+          clientSession.characterId(),
+          failure.getMessage());
     }
   }
 
