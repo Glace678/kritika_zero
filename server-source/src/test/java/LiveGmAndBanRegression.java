@@ -152,6 +152,7 @@ public final class LiveGmAndBanRegression {
       }
       verifyMutePersistenceAcrossRestart(db, sessions);
       verifyMailIdempotencyAndRestart(dir, sessions);
+      verifyMailIdempotencyCompositePkMigrationAndTtl(dir, sessions);
       verifyGmRoleGrantAuditOfflineAndRestart(db, sessions);
       verifyLegacyGmRolesMigrationAndUniqueIndex(dir);
       verifyAdminBindHostIpRejection(dir);
@@ -4672,7 +4673,7 @@ public final class LiveGmAndBanRegression {
               && countAuditByAction(db, "send_mail") == sendAuditBefore + 1,
           "idempotent replay writes zero duplicate mail, dispatch, or audit rows");
 
-      // Same key with modified gold / owner / title / actor -> 400 conflict, zero writes
+      // Same key with modified gold / owner -> 400 conflict, zero writes
       var conflictGold =
           post(
               adminClient,
@@ -4710,11 +4711,6 @@ public final class LiveGmAndBanRegression {
       ok(
           conflictOwner.statusCode() == 400 && conflictOwner.body().contains("invalid_request"),
           "idempotency conflict on owner rejected 400 got=" + conflictOwner.statusCode());
-
-      var conflictActor = post(opClient, base + "/api/gm", opCookie, opCsrf, firstBody);
-      ok(
-          conflictActor.statusCode() == 400 && conflictActor.body().contains("invalid_request"),
-          "idempotency conflict on different actor rejected 400 got=" + conflictActor.statusCode());
 
       // Invalid idempotency_key formats rejected 400
       for (String badKey : List.of("bad key", "k".repeat(65), "bad\nkey")) {
@@ -4874,6 +4870,336 @@ public final class LiveGmAndBanRegression {
           "replayed key after restart writes zero track2_mail rows");
       try (var conn = db.open()) {
         ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after mail idempotency tests");
+      }
+    }
+  }
+
+  private static void verifyMailIdempotencyCompositePkMigrationAndTtl(
+      Path dir, SessionManager sessions) throws Exception {
+    // 1. 旧单列主键表幂等迁移为 (actor, idempotency_key) 复合主键并规范化 actor
+    Path legacyDbPath = dir.resolve("legacy-mail-idempotency-pk.db");
+    try (Database legacyDb = new Database(legacyDbPath.toString());
+        var conn = legacyDb.open()) {
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE p9_gm_mail_idempotency("
+              + "idempotency_key TEXT PRIMARY KEY, "
+              + "actor TEXT NOT NULL, "
+              + "payload_hash TEXT NOT NULL, "
+              + "batch_id TEXT NOT NULL, "
+              + "batch_milestone INTEGER NOT NULL, "
+              + "audit_id INTEGER NOT NULL, "
+              + "sent_count INTEGER NOT NULL, "
+              + "created_at INTEGER NOT NULL)");
+      long recentAt = AdminSupport.now() - 60L;
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_mail_idempotency("
+              + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+              + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+          "legacy-key-1",
+          " Admin ",
+          "hash-admin-1",
+          "mail_batch_101",
+          -101L,
+          1L,
+          1,
+          recentAt);
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_mail_idempotency("
+              + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+              + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+          "legacy-key-2",
+          "Operator",
+          "hash-op-1",
+          "mail_batch_102",
+          -102L,
+          2L,
+          1,
+          recentAt);
+
+      // 连续执行两次 ensureSchema 验证迁移幂等性
+      callEnsureSchema(conn);
+      callEnsureSchema(conn);
+
+      int actorPk = 0;
+      int keyPk = 0;
+      int totalPkCols = 0;
+      for (var col : AdminSupport.rows(conn, "PRAGMA table_info(p9_gm_mail_idempotency)")) {
+        int pk = ((Number) col.get("pk")).intValue();
+        if (pk > 0) {
+          totalPkCols++;
+          String name = String.valueOf(col.get("name"));
+          if ("actor".equals(name)) {
+            actorPk = pk;
+          } else if ("idempotency_key".equals(name)) {
+            keyPk = pk;
+          }
+        }
+      }
+      ok(
+          totalPkCols == 2 && actorPk == 1 && keyPk == 2,
+          "legacy p9_gm_mail_idempotency migrated to PRIMARY KEY (actor, idempotency_key)");
+
+      var migratedAdmin =
+          AdminSupport.rows(
+              conn,
+              "SELECT actor, batch_id FROM p9_gm_mail_idempotency WHERE idempotency_key=?",
+              "legacy-key-1");
+      ok(
+          migratedAdmin.size() == 1
+              && "admin".equals(migratedAdmin.getFirst().get("actor"))
+              && "mail_batch_101".equals(migratedAdmin.getFirst().get("batch_id")),
+          "legacy mixed-case/padded actor normalized and preserved");
+
+      var migratedOp =
+          AdminSupport.rows(
+              conn,
+              "SELECT actor, batch_id FROM p9_gm_mail_idempotency WHERE idempotency_key=?",
+              "legacy-key-2");
+      ok(
+          migratedOp.size() == 1
+              && "operator".equals(migratedOp.getFirst().get("actor"))
+              && "mail_batch_102".equals(migratedOp.getFirst().get("batch_id")),
+          "legacy operator actor normalized and preserved");
+
+      // 不同 actor 允许写入同一 idempotency_key，同 (actor, idempotency_key) 仍受主键约束
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_mail_idempotency("
+              + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+              + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+          "legacy-key-1",
+          "operator",
+          "hash-op-same-key",
+          "mail_batch_103",
+          -103L,
+          3L,
+          1,
+          recentAt);
+      boolean duplicateCompositeRejected = false;
+      try {
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_gm_mail_idempotency("
+                + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
+                + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "legacy-key-1",
+            "operator",
+            "hash-dup",
+            "mail_batch_104",
+            -104L,
+            4L,
+            1,
+            recentAt);
+      } catch (java.sql.SQLException expected) {
+        duplicateCompositeRejected = true;
+      }
+      ok(duplicateCompositeRejected, "composite PK rejects duplicate (actor, idempotency_key)");
+    }
+
+    // 2. 跨操作员同键隔离、同操作员载荷冲突与 31 天 TTL 过期复用
+    Path ttlDbPath = dir.resolve("mail-idempotency-composite-ttl.db");
+    try (Database db = new Database(ttlDbPath.toString())) {
+      db.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(db);
+      seedFixture(db);
+
+      Map<String, char[]> secrets =
+          Map.of(
+              "admin", "Adm1n-Strong#2026!LiveGM".toCharArray(),
+              "operator", "Oper-Strong#2026!LiveGM".toCharArray());
+      String sharedKey = "maint-comp-2026-12-31";
+      try (var plane = new AdminControlPlane(db, sessions, 0, secrets, true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var adminClient = HttpClient.newHttpClient();
+        var opClient = HttpClient.newHttpClient();
+
+        var aLogin =
+            post(
+                adminClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(aLogin.statusCode() == 200, "composite idempotency admin login 200");
+        String aCookie = extractCookie(aLogin);
+        String aCsrf = extractJsonString(aLogin.body(), "csrf");
+
+        var opLogin =
+            post(
+                opClient,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+        ok(opLogin.statusCode() == 200, "composite idempotency operator login 200");
+        String opCookie = extractCookie(opLogin);
+        String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+        long mailStart = countRowsIfTableExists(db, "track2_mail");
+
+        // operator 先使用 sharedKey 发奖
+        String opBody =
+            form(
+                "action", "send_mail",
+                "owner", "10",
+                "title", "运维测试补偿",
+                "message", "operator 测试发奖",
+                "gold", "100",
+                "idempotency_key", sharedKey);
+        var opRes = post(opClient, base + "/api/gm", opCookie, opCsrf, opBody);
+        ok(
+            opRes.statusCode() == 200 && !opRes.body().contains("\"idempotentReplay\":true"),
+            "operator send_mail with sharedKey succeeds got=" + opRes.body());
+        String opBatchId = extractJsonString(opRes.body(), "batchId");
+
+        // admin 使用同一 sharedKey 正式发奖，必须独立成功且互不干扰
+        String adminBody =
+            form(
+                "action", "send_mail",
+                "owner", "10",
+                "title", "正式补偿发奖",
+                "message", "super admin 正式发奖",
+                "gold", "500",
+                "idempotency_key", sharedKey);
+        var adminRes = post(adminClient, base + "/api/gm", aCookie, aCsrf, adminBody);
+        ok(
+            adminRes.statusCode() == 200 && !adminRes.body().contains("\"idempotentReplay\":true"),
+            "admin send_mail with same sharedKey succeeds independently got=" + adminRes.body());
+        String adminBatchId = extractJsonString(adminRes.body(), "batchId");
+        ok(!opBatchId.equals(adminBatchId), "operator and admin received distinct batchIds");
+        ok(
+            countRowsIfTableExists(db, "track2_mail") == mailStart + 2,
+            "both operator and admin wrote their own mail row");
+
+        // 双方各自重放均命中自己的幂等记录
+        var opReplay = post(opClient, base + "/api/gm", opCookie, opCsrf, opBody);
+        ok(
+            opReplay.statusCode() == 200
+                && opReplay.body().contains("\"idempotentReplay\":true")
+                && opBatchId.equals(extractJsonString(opReplay.body(), "batchId")),
+            "operator replay returns operator batchId");
+        var adminReplay = post(adminClient, base + "/api/gm", aCookie, aCsrf, adminBody);
+        ok(
+            adminReplay.statusCode() == 200
+                && adminReplay.body().contains("\"idempotentReplay\":true")
+                && adminBatchId.equals(extractJsonString(adminReplay.body(), "batchId")),
+            "admin replay returns admin batchId");
+
+        // 同操作员同键变更载荷仍报冲突（HTTP 400 + 精确错误码 idempotency_key_conflict）
+        var adminConflict =
+            post(
+                adminClient,
+                base + "/api/gm",
+                aCookie,
+                aCsrf,
+                form(
+                    "action", "send_mail",
+                    "owner", "10",
+                    "title", "正式补偿发奖",
+                    "message", "super admin 正式发奖",
+                    "gold", "777",
+                    "idempotency_key", sharedKey));
+        ok(
+            adminConflict.statusCode() == 400 && adminConflict.body().contains("invalid_request"),
+            "same actor different payload rejected 400 got=" + adminConflict.statusCode());
+        ok(
+            countRowsIfTableExists(db, "track2_mail") == mailStart + 2,
+            "same actor conflict writes zero mail rows");
+
+        // 将 admin 的幂等记录 created_at 倒推 31 天以上，验证读路径 TTL 清理并允许同键安全复用
+        long expiredAt = AdminSupport.now() - (31L * 86_400L);
+        try (var conn = db.open()) {
+          int updated =
+              AdminSupport.update(
+                  conn,
+                  "UPDATE p9_gm_mail_idempotency SET created_at=? "
+                      + "WHERE actor=? AND idempotency_key=?",
+                  expiredAt,
+                  "admin",
+                  sharedKey);
+          ok(updated == 1, "backdated admin idempotency record by 31 days");
+        }
+
+        String adminRenewBody =
+            form(
+                "action", "send_mail",
+                "owner", "10",
+                "title", "周期复发补偿",
+                "message", "超过30天TTL后复用同键",
+                "gold", "888",
+                "idempotency_key", sharedKey);
+        var adminRenewRes = post(adminClient, base + "/api/gm", aCookie, aCsrf, adminRenewBody);
+        ok(
+            adminRenewRes.statusCode() == 200
+                && !adminRenewRes.body().contains("\"idempotentReplay\":true"),
+            "admin reuses expired key after 31d TTL as fresh send got=" + adminRenewRes.body());
+        String adminRenewBatchId = extractJsonString(adminRenewRes.body(), "batchId");
+        ok(
+            !adminBatchId.equals(adminRenewBatchId),
+            "renewed send after TTL expiry allocated new batchId");
+        ok(
+            countRowsIfTableExists(db, "track2_mail") == mailStart + 3,
+            "renewed send after TTL expiry wrote new mail row");
+
+        // operator 未过期的同键记录不受 admin 过期清理影响，仍正常命中重放
+        var opStillReplay = post(opClient, base + "/api/gm", opCookie, opCsrf, opBody);
+        ok(
+            opStillReplay.statusCode() == 200
+                && opStillReplay.body().contains("\"idempotentReplay\":true")
+                && opBatchId.equals(extractJsonString(opStillReplay.body(), "batchId")),
+            "operator unexpired record unaffected by admin TTL reuse");
+      }
+
+      // 通过 LiveGmOperator 直接校验同操作员同键变更载荷抛出 idempotency_key_conflict
+      var engine = new SqliteWriteBatchEngine(db, 8, 3);
+      var gm = new LiveGmOperator(db, new SessionManager(), engine);
+      try {
+        Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+        Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+        var valueOf = roleClass.getDeclaredMethod("valueOf", String.class);
+        valueOf.setAccessible(true);
+        Object superAdminRole = valueOf.invoke(null, "SUPER_ADMIN");
+        var loginCtor =
+            loginClass.getDeclaredConstructor(
+                String.class, roleClass, String.class, long.class, String.class);
+        loginCtor.setAccessible(true);
+        Object adminLogin =
+            loginCtor.newInstance(
+                "admin", superAdminRole, "", AdminSupport.now() + 60, "127.0.0.1");
+        var execMethod = LiveGmOperator.class.getDeclaredMethod("execute", loginClass, Map.class);
+        execMethod.setAccessible(true);
+
+        String conflictMsg = null;
+        try {
+          execMethod.invoke(
+              gm,
+              adminLogin,
+              Map.of(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "周期复发补偿",
+                  "message", "超过30天TTL后复用同键",
+                  "gold", "999",
+                  "idempotency_key", sharedKey));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          if (ite.getCause() instanceof IllegalArgumentException iae) {
+            conflictMsg = iae.getMessage();
+          }
+        }
+        ok(
+            "idempotency_key_conflict".equals(conflictMsg),
+            "same actor changed payload throws idempotency_key_conflict got=" + conflictMsg);
+      } finally {
+        gm.close();
+        engine.close();
+      }
+      try (var conn = db.open()) {
+        ok(
+            LiveGmOperator.verifyAuditChain(conn),
+            "audit chain valid after composite PK and TTL tests");
       }
     }
   }

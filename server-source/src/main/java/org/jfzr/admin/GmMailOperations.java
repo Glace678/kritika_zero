@@ -294,6 +294,15 @@ final class GmMailOperations {
     return batchToken;
   }
 
+  private static String normalizeIdempotencyActor(AdminAuth.Login user) {
+    return normalizeIdempotencyActor(user == null ? null : user.user());
+  }
+
+  private static String normalizeIdempotencyActor(String rawActor) {
+    String normalized = normalizeAccountKey(rawActor);
+    return normalized.isEmpty() ? "unknown" : normalized;
+  }
+
   private static String mailPayloadHash(
       AdminAuth.Login user,
       long owner,
@@ -303,28 +312,40 @@ final class GmMailOperations {
       String item,
       long qty)
       throws Exception {
-    String normalizedActor = user.user().toLowerCase(Locale.ROOT);
+    String normalizedActor = normalizeIdempotencyActor(user);
     return sha(json(List.of(normalizedActor, owner, title, message, gold, item, qty)));
   }
 
   private static Map<String, Object> findIdempotentReplay(
-      Connection connection, AdminAuth.Login user, String idempotencyKey, String payloadHash)
+      Connection connection,
+      AdminAuth.Login user,
+      String idempotencyKey,
+      String payloadHash,
+      long nowSec)
       throws SQLException {
+    String normalizedActor = normalizeIdempotencyActor(user);
     var existing =
         rows(
             connection,
-            "SELECT actor, payload_hash, batch_id, batch_milestone, audit_id, sent_count "
-                + "FROM p9_gm_mail_idempotency WHERE idempotency_key=?",
+            "SELECT payload_hash, batch_id, batch_milestone, audit_id, sent_count, created_at "
+                + "FROM p9_gm_mail_idempotency WHERE actor=? AND idempotency_key=?",
+            normalizedActor,
             idempotencyKey);
     if (existing.isEmpty()) {
       return null;
     }
     var row = existing.getFirst();
-    String storedActor = String.valueOf(row.get("actor"));
+    long createdAt = ((Number) row.get("created_at")).longValue();
+    if (createdAt < nowSec - IDEMPOTENCY_TTL_SECONDS) {
+      update(
+          connection,
+          "DELETE FROM p9_gm_mail_idempotency WHERE actor=? AND idempotency_key=?",
+          normalizedActor,
+          idempotencyKey);
+      return null;
+    }
     String storedHash = String.valueOf(row.get("payload_hash"));
-    check(
-        storedActor.equalsIgnoreCase(user.user()) && storedHash.equals(payloadHash),
-        "idempotency_key_conflict");
+    check(storedHash.equals(payloadHash), "idempotency_key_conflict");
     long batchMilestone = ((Number) row.get("batch_milestone")).longValue();
     long auditId = ((Number) row.get("audit_id")).longValue();
     int sentCount = ((Number) row.get("sent_count")).intValue();
@@ -359,6 +380,7 @@ final class GmMailOperations {
       int sentCount,
       long createdAt)
       throws SQLException {
+    String normalizedActor = normalizeIdempotencyActor(actor);
     update(
         connection,
         "DELETE FROM p9_gm_mail_idempotency WHERE created_at < ?",
@@ -369,7 +391,7 @@ final class GmMailOperations {
             + "idempotency_key, actor, payload_hash, batch_id, batch_milestone, "
             + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
         idempotencyKey,
-        actor,
+        normalizedActor,
         payloadHash,
         batchId,
         batchMilestone,
@@ -391,9 +413,10 @@ final class GmMailOperations {
       String payloadHash)
       throws Exception {
     GmDataOperations.ensureSchema(connection);
+    long at = now();
     if (idempotencyKey != null) {
       Map<String, Object> replay =
-          findIdempotentReplay(connection, user, idempotencyKey, payloadHash);
+          findIdempotentReplay(connection, user, idempotencyKey, payloadHash, at);
       if (replay != null) {
         return new SendOutcome(replay, null, null);
       }
@@ -406,7 +429,6 @@ final class GmMailOperations {
     long totalQty =
         aggregateCap(qty, recipients.size(), MAX_BATCH_ITEM_QTY, "batch_item_cap_exceeded");
     String target = owner == 0 ? "all:" + recipients.size() : "char:" + owner;
-    long at = now();
     String quotaReason = checkMailQuota(connection, user, recipients.size(), totalGold, totalQty, at);
     if (quotaReason != null) {
       return new SendOutcome(
@@ -442,7 +464,7 @@ final class GmMailOperations {
       recordIdempotency(
           connection,
           idempotencyKey,
-          user.user(),
+          normalizeIdempotencyActor(user),
           payloadHash,
           batchId,
           batchMilestone,
