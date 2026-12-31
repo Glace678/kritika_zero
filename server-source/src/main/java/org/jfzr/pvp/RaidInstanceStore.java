@@ -100,12 +100,17 @@ final class RaidInstanceStore {
 
   static boolean isLockedOut(Connection conn, int characterId, String regionId, String weekKey)
       throws SQLException {
+    String normalizedRegion = SoloRaidDirector.normalizeRegionId(regionId);
+    if (normalizedRegion == null) {
+      return false;
+    }
     if (PvpMatchService.hasTable(conn, "raid_weekly_lockout")) {
       String sql = "SELECT clear_count FROM raid_weekly_lockout "
-          + "WHERE character_id=? AND region_id=? AND week_key=?";
+          + "WHERE character_id=? AND LOWER(region_id)=LOWER(?) AND week_key=? "
+          + "AND clear_count > 0 LIMIT 1";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, characterId);
-        ps.setString(2, regionId);
+        ps.setString(2, normalizedRegion);
         ps.setString(3, weekKey);
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next() && rs.getInt(1) > 0) {
@@ -118,10 +123,10 @@ final class RaidInstanceStore {
       return false;
     }
     String soloSql = "SELECT 1 FROM p9_solo_raid_weekly_lock "
-        + "WHERE character_id=? AND region_id=? AND week_key=?";
+        + "WHERE character_id=? AND LOWER(region_id)=LOWER(?) AND week_key=? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(soloSql)) {
       ps.setInt(1, characterId);
-      ps.setString(2, regionId);
+      ps.setString(2, normalizedRegion);
       ps.setString(3, weekKey);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
@@ -139,13 +144,30 @@ final class RaidInstanceStore {
     }
   }
 
+  static String findConfiguredRuleRegionId(Connection conn, String regionId) throws SQLException {
+    if (regionId == null || regionId.isBlank() || !tableExists(conn, "raid_entry_rule")) {
+      return null;
+    }
+    String sql = "SELECT region_id FROM raid_entry_rule WHERE LOWER(region_id)=LOWER(?) LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, regionId.trim());
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
   static void upsertEntryRequirement(
       Connection conn, String regionId, int minLevel, long minOverPower) throws SQLException {
+    String normalizedRegion = SoloRaidDirector.normalizeRegionId(regionId);
+    if (normalizedRegion == null) {
+      return;
+    }
     String sql = "INSERT INTO raid_entry_rule(region_id, min_level, min_overpower) VALUES(?,?,?) "
         + "ON CONFLICT(region_id) DO UPDATE SET min_level=excluded.min_level, "
         + "min_overpower=excluded.min_overpower";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, regionId);
+      ps.setString(1, normalizedRegion);
       ps.setInt(2, Math.max(1, minLevel));
       ps.setLong(3, Math.max(0L, minOverPower));
       ps.executeUpdate();
@@ -154,12 +176,14 @@ final class RaidInstanceStore {
 
   static RaidInstanceService.RaidEntryRequirement loadEntryRequirement(
       Connection conn, String regionId) throws SQLException {
-    if (regionId == null || regionId.isBlank() || !tableExists(conn, "raid_entry_rule")) {
+    String normalizedRegion = SoloRaidDirector.normalizeRegionId(regionId);
+    if (normalizedRegion == null || !tableExists(conn, "raid_entry_rule")) {
       return new RaidInstanceService.RaidEntryRequirement(DEFAULT_MIN_LEVEL, DEFAULT_MIN_OVERPOWER);
     }
-    String sql = "SELECT min_level, min_overpower FROM raid_entry_rule WHERE region_id=? LIMIT 1";
+    String sql = "SELECT min_level, min_overpower FROM raid_entry_rule "
+        + "WHERE LOWER(region_id)=LOWER(?) LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, regionId);
+      ps.setString(1, normalizedRegion);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
           return new RaidInstanceService.RaidEntryRequirement(

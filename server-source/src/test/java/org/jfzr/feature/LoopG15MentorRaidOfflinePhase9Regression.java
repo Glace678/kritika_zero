@@ -548,6 +548,15 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "padded queryRunState returns normalized key");
     expectRejectCode(() -> SoloRaidDirector.startRun(dao, 1, " RgRd01 ", 3, " " + lockedWeek + " "),
         "solo_raid_weekly_locked", "padded key cannot bypass weekly lock");
+    // 用例 C：单人团本 5 参 startRun 大小写变体命中周锁，未知区域名被白名单拒绝
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 1, "RGRD01", 3, lockedWeek),
+        "solo_raid_weekly_locked", "uppercase RGRD01 hits RgRd01 weekly lock");
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 1, "rgrd01", 3, lockedWeek),
+        "solo_raid_weekly_locked", "lowercase rgrd01 hits RgRd01 weekly lock");
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 1, "RgRd01_2", 3, lockedWeek),
+        "unknown_solo_raid_region", "forged suffix RgRd01_2 rejected by solo raid whitelist");
+    expectRejectCode(() -> SoloRaidDirector.startRun(dao, 1, "FakeRaid", 3, lockedWeek),
+        "unknown_solo_raid_region", "unknown FakeRaid rejected by solo raid whitelist");
     expectRejectCode(() -> SoloRaidDirector.failPhase(dao, 1, "RgRd01", lockedWeek),
         "solo_raid_weekly_locked", "failPhase rejects cleared weekly-locked run");
 
