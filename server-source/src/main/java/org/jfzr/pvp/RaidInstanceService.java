@@ -1298,11 +1298,18 @@ public final class RaidInstanceService {
       return;
     }
     String wk = weekKey(Instant.now());
-    boolean joined = joinRaid(
-        dao, req.raidSerial(), req.characterId(), req.accountId(), req.playerName(), req.classType(), wk);
-    if (!joined) {
+    RaidActionResult action = joinRaidWithPolicy(
+        dao, req.raidSerial(), req.characterId(), req.accountId(), req.playerName(),
+        req.classType(), wk, EntryPolicy.STRICT);
+    if (!action.success()) {
       overrides.put("Result", 1);
+      overrides.put("ConditionResult", action.conditionResult());
       overrides.put("RaidSerial", req.raidSerial());
+      if (!action.message().isEmpty()) {
+        overrides.put("BlockReason", action.message());
+        overrides.put("Message", action.message());
+        overrides.put("RaidSystemMessage", action.message());
+      }
       return;
     }
     dao.runAtomic(true, conn -> {
@@ -1342,34 +1349,41 @@ public final class RaidInstanceService {
     int[] statusOut = {0}; // 0=fail, 1=declined, 2=accepted
     RaidInstanceStore.MemberRow[] addedOut = new RaidInstanceStore.MemberRow[1];
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
-    dao.runAtomic(true, conn -> {
+    RaidActionResult outcome = dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       RaidInstanceStore.InviteRecord found = RaidInstanceStore.loadJoinInvite(conn, raidSerial, characterId);
       if (found == null || !"PENDING".equals(found.status())) {
-        return null;
+        return RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Pending invite not found");
       }
       if (found.expiresAt() < now) {
         RaidInstanceStore.deleteJoinInvite(conn, raidSerial, characterId);
-        return null;
+        return RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Invite expired");
       }
       if (!accept) {
         RaidInstanceStore.deleteJoinInvite(conn, raidSerial, characterId);
         statusOut[0] = 1;
-        return null;
+        return RaidActionResult.ok(raidSerial);
       }
       RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, raidSerial);
       String region = detail != null ? SoloRaidDirector.normalizeRegionId(detail.regionId()) : null;
       if (detail == null || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || region == null) {
-        return null;
+        return RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Raid is not recruiting");
       }
-      if (RaidInstanceStore.isLockedOut(conn, characterId, region, wk)
-          || RaidInstanceStore.findActiveRaid(conn, characterId) > 0
-          || RaidInstanceStore.countMembers(conn, raidSerial) >= resolveMaxMembers(region)) {
-        return null;
+      if (RaidInstanceStore.isLockedOut(conn, characterId, region, wk)) {
+        return RaidActionResult.fail(
+            raidSerial, COND_MEMBER_LOCKED_OUT, "Character already locked out this week");
       }
-      if (!RaidInstanceStore.validateEntryRequirements(
-          conn, characterId, region, EntryPolicy.STRICT).success()) {
-        return null;
+      if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0) {
+        return RaidActionResult.fail(
+            raidSerial, COND_INVALID_STATE, "Character already in another active raid");
+      }
+      if (RaidInstanceStore.countMembers(conn, raidSerial) >= resolveMaxMembers(region)) {
+        return RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Raid member cap reached");
+      }
+      RaidActionResult reqCheck = RaidInstanceStore.validateEntryRequirements(
+          conn, characterId, region, EntryPolicy.STRICT);
+      if (!reqCheck.success()) {
+        return RaidActionResult.fail(raidSerial, reqCheck.conditionResult(), reqCheck.message());
       }
       RaidInstanceStore.RequesterRecord seeker = RaidInstanceStore.loadJoinRequester(conn, 0, characterId);
       int classType = seeker != null ? seeker.classType() : 1;
@@ -1381,11 +1395,17 @@ public final class RaidInstanceService {
       addedOut[0] = RaidInstanceStore.loadMember(conn, raidSerial, characterId);
       snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);
       statusOut[0] = 2;
-      return null;
+      return RaidActionResult.ok(raidSerial);
     });
     if (statusOut[0] == 0) {
       overrides.put("Result", 1);
+      overrides.put("ConditionResult", outcome.conditionResult());
       overrides.put("RaidSerial", raidSerial);
+      if (!outcome.message().isEmpty()) {
+        overrides.put("BlockReason", outcome.message());
+        overrides.put("Message", outcome.message());
+        overrides.put("RaidSystemMessage", outcome.message());
+      }
       return;
     }
     if (statusOut[0] == 1) {
