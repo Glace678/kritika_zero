@@ -21,10 +21,21 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageSettlementCodec;
+import org.jfzr.redteam.guards.L096_WaveAndSettlementGuard;
 import org.jfzr.session.Session;
 import org.slf4j.LoggerFactory;
 
 public final class StageSettlementSync {
+  public enum OpenOutcome {
+    OPENED,
+    SKIPPED,
+    CONFIG_ERROR,
+    TRANSIENT_FAILURE,
+    FAILED
+  }
+
+  private record AtomicOpenResult(OpenOutcome outcome, StageSettlementDao.PreparedOpen prepared) {}
+
   private final GameContext context;
   private final StageSettlementDao rewards;
   private final org.jfzr.balance.RunMetrics.Weights scoreWeights;
@@ -39,56 +50,65 @@ public final class StageSettlementSync {
     this.rewards = new StageSettlementDao(inputContext.database());
   }
 
-  public void open(Session session) {
+  public OpenOutcome open(Session session) {
     if (!scene(session) || !session.stageRoom().combat().isBossSector(session)
         || !session.stageRoom().combat().settlementDone()) {
-      return;
+      return OpenOutcome.SKIPPED;
     }
     String runId = session.dungeonRunId();
     if (runId == null || runId.isBlank()) {
       LoggerFactory.getLogger(StageSettlementSync.class).warn(
           "[settlement] open rejected due to missing dungeonRunId character={} stage={} sector={}",
           session.characterId(), session.currentStage(), session.combatSector());
-      return;
+      return OpenOutcome.SKIPPED;
     }
     long role = session.characterId();
     var prior = rewards.find(role, runId);
     var metrics = settlementMetrics(session, rewards.findPerformance(role, runId));
     String rank = displayRank(prior, metrics);
-    StageSettlementDao.PreparedOpen opened = prepareAtomicOpen(session, role, runId, rank, metrics);
-    if (opened == null) {
-      return;
+    AtomicOpenResult opened = prepareAtomicOpen(session, role, runId, rank, metrics);
+    if (opened.outcome() != OpenOutcome.OPENED) {
+      return opened.outcome();
     }
+    StageSettlementDao.PreparedOpen prepared = opened.prepared();
     var committed = rewards.findPerformance(role, runId);
     if (committed != null) {
       metrics = committed;
     }
     var character = context.characters().findById(role);
-    if (opened.licenseRecorded()) {
+    if (prepared.licenseRecorded()) {
       StageLicenseSync.publish(context, session);
     }
     long score = metrics == null ? 0 : metrics.score();
-    publishClear(session, character, opened.run(), metrics, score, Collections.nCopies(17, 0L), rank);
+    publishClear(session, character, prepared.run(), metrics, score, Collections.nCopies(17, 0L), rank);
+    return OpenOutcome.OPENED;
   }
 
-  private StageSettlementDao.PreparedOpen prepareAtomicOpen(Session session, long role,
+  private AtomicOpenResult prepareAtomicOpen(Session session, long role,
       String runId, String rank, org.jfzr.balance.RunMetrics.Snapshot metrics) {
     try {
       String difficulty = context.stageLicenses().difficulty(session.dungeonDifficulty());
-      return rewards.prepareOpen(role, runId, session.currentStage(), difficulty, rank, 4, metrics,
-          DailyMissionSync.forStageSettlement(context));
+      var prepared = rewards.prepareOpen(role, runId, session.currentStage(), difficulty, rank, 4,
+          metrics, DailyMissionSync.forStageSettlement(context));
+      return new AtomicOpenResult(OpenOutcome.OPENED, prepared);
     } catch (StageSettlementDao.RewardConfigurationException missingConfiguration) {
       LoggerFactory.getLogger(StageSettlementSync.class).warn(
           "[settlement] configured rewards unavailable for stage={} difficulty={}: {}",
           session.currentStage(), session.dungeonDifficulty(), missingConfiguration.getMessage());
       context.sendPacket(session, new Packet(3695, RoleListBuilder.wstr("当前副本奖励配置不完整，请联系管理员核对奖励表")));
-      return null;
+      return new AtomicOpenResult(OpenOutcome.CONFIG_ERROR, null);
     } catch (RuntimeException failure) {
+      if (L096_WaveAndSettlementGuard.isTransientDatabaseFailure(failure)) {
+        LoggerFactory.getLogger(StageSettlementSync.class).warn(
+            "[settlement] transient database failure during atomic open character={} run={} stage={} difficulty={}: {}",
+            role, runId, session.currentStage(), session.dungeonDifficulty(), failure.getMessage());
+        return new AtomicOpenResult(OpenOutcome.TRANSIENT_FAILURE, null);
+      }
       LoggerFactory.getLogger(StageSettlementSync.class).warn(
           "[settlement] atomic open failed character={} run={} stage={} difficulty={}: {}",
           role, runId, session.currentStage(), session.dungeonDifficulty(), failure.getMessage(),
           failure);
-      return null;
+      return new AtomicOpenResult(OpenOutcome.FAILED, null);
     }
   }
 
