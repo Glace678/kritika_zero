@@ -4,6 +4,8 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -39,6 +41,8 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyEconProtocolEnforcementSwitchAndObserveMode();
+    verifyCombatDamageReadOnlyObservationHook();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -460,6 +464,148 @@ public final class FairPlayHardeningRegression {
           FairPlayRiskRegistry.size(fullDb) == 1,
           "all idle entries including high-risk are evicted after idleTtlMs");
     } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyEconProtocolEnforcementSwitchAndObserveMode() throws Exception {
+    Path dir = Files.createTempDirectory("fp-econ-enforce-");
+    String prevEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    EmbeddedChannel observeCh = new EmbeddedChannel();
+    EmbeddedChannel enforceCh =
+        new EmbeddedChannel() {
+          @Override
+          protected SocketAddress remoteAddress0() {
+            return new InetSocketAddress("203.0.113.42", 54321);
+          }
+        };
+    EmbeddedChannel currCh = new EmbeddedChannel();
+    Session observeSession = newSession("fp-dupe-obs", 8002, "acct_dupe_obs", 1802, observeCh);
+    Session enforceSession = newSession("fp-dupe-enf", 8001, "acct_dupe_enf", 1801, enforceCh);
+    Session currSession = newSession("fp-curr-enf", 8004, "acct_curr_enf", 1804, currCh);
+    try (Database testDb = new Database(dir.resolve("dupe-oid.sqlite").toString());
+        Database globalDb = new Database(dir.resolve("dupe-global.sqlite").toString())) {
+      try (var conn = testDb.open();
+          var st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "character_id INTEGER NOT NULL, "
+                + "item_serial INTEGER NOT NULL, "
+                + "item_serial_hi INTEGER NOT NULL)");
+        st.execute(
+            "INSERT INTO character_inventory(character_id, item_serial, item_serial_hi) "
+                + "VALUES (8001, 4242, 7), (8001, 4242, 7), (8002, 5353, 8), (8002, 5353, 8)");
+      }
+      try (var conn = globalDb.open();
+          var st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "character_id INTEGER NOT NULL, "
+                + "item_serial INTEGER NOT NULL, "
+                + "item_serial_hi INTEGER NOT NULL)");
+        st.execute(
+            "INSERT INTO character_inventory(character_id, item_serial, item_serial_hi) "
+                + "VALUES (8003, 6464, 9), (8003, 6464, 9)");
+      }
+
+      // 1. Observe mode (jfzr.p9.fairplayEnforce=false): DUPLICATE_OID records only, no ban/kick.
+      System.setProperty("jfzr.p9.fairplayEnforce", "false");
+      List<EconomyAndProtocolValidator.Collision> obsCollisions =
+          FairPlayReportBridge.auditInventorySnapshot(testDb, observeSession);
+      check(obsCollisions.size() == 1, "observe mode detects DUPLICATE_OID collision");
+      check(
+          obsCollisions.get(0).signal().kind() == Signal.Kind.DUPLICATE_OID
+              && obsCollisions.get(0).signal().hard(),
+          "DUPLICATE_OID signal is hard=true");
+      check(
+          FairPlayBanStore.activeBan(testDb, "acct_dupe_obs", 8002L, "") == null,
+          "observe mode leaves activeBan=null on DUPLICATE_OID");
+      check(!observeSession.isRevoked() && observeCh.isOpen(), "observe mode does not kick session");
+
+      // 2. Enforce mode (jfzr.p9.fairplayEnforce=true): DUPLICATE_OID creates ban + kicks + logs IP.
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      List<EconomyAndProtocolValidator.Collision> enfCollisions =
+          FairPlayReportBridge.auditInventorySnapshot(testDb, enforceSession);
+      check(enfCollisions.size() == 1, "enforce mode detects DUPLICATE_OID collision");
+      Map<String, Object> activeBan =
+          FairPlayBanStore.activeBan(testDb, "acct_dupe_enf", 8001L, "");
+      check(activeBan != null, "enforce mode creates activeBan on DUPLICATE_OID");
+      check(
+          String.valueOf(activeBan.get("reason")).contains("ip=203.0.113.42"),
+          "enforce mode propagates client remote IP into ban reason");
+      check(
+          enforceSession.isRevoked() && !enforceCh.isOpen(),
+          "enforce mode revokes and closes session on DUPLICATE_OID");
+
+      // 3. Enforce mode (jfzr.p9.fairplayEnforce=true): CURRENCY violation (weight=85 -> QUARANTINE) bans & kicks.
+      Signal currSig =
+          FairPlayReportBridge.auditCurrencyDelta(
+              testDb, currSession, EconomyAndProtocolValidator.Source.SHOP, 100L, 50L, 999L);
+      check(
+          currSig.kind() == Signal.Kind.CURRENCY && !currSig.allowedEvent(),
+          "currency mismatch emits CURRENCY signal");
+      check(
+          FairPlayBanStore.activeBan(testDb, "acct_curr_enf", 8004L, "") != null,
+          "enforce mode creates activeBan on CURRENCY QUARANTINE");
+      check(
+          currSession.isRevoked() && !currCh.isOpen(),
+          "enforce mode revokes and closes session on CURRENCY QUARANTINE");
+
+      // 4. Offline global inventory scan (no session) remains observation-only even with enforce=true.
+      List<EconomyAndProtocolValidator.Collision> globalCollisions =
+          FairPlayReportBridge.auditInventorySnapshot(globalDb);
+      check(globalCollisions.size() == 1, "offline global scan detects DUPLICATE_OID collision");
+      check(
+          FairPlayBanStore.activeBan(globalDb, "", 8003L, "") == null,
+          "offline global scan does not auto-ban without online session context");
+    } finally {
+      if (prevEnforce == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevEnforce);
+      }
+      FairPlayReportBridge.clear(observeSession);
+      FairPlayReportBridge.clear(enforceSession);
+      FairPlayReportBridge.clear(currSession);
+      observeCh.finishAndReleaseAll();
+      enforceCh.finishAndReleaseAll();
+      currCh.finishAndReleaseAll();
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyCombatDamageReadOnlyObservationHook() throws Exception {
+    Path dir = Files.createTempDirectory("fp-dmg-obs-");
+    String prevEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    EmbeddedChannel ch = new EmbeddedChannel();
+    Session session = newSession("fp-dmg-obs", 8005, "acct_dmg_obs", 1805, ch);
+    try (Database testDb = new Database(dir.resolve("dmg-obs.sqlite").toString())) {
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      Signal okSig = FairPlayReportBridge.observeCombatDamage(testDb, session, 500.0, 1000.0);
+      check(okSig == Signal.OK, "valid combat damage returns Signal.OK");
+      check(!FairPlayReportBridge.isHighRisk(session), "valid combat damage does not mark highRisk");
+
+      Signal badSig = FairPlayReportBridge.observeCombatDamage(testDb, session, 50_000.0, 1000.0);
+      check(
+          badSig.kind() == Signal.Kind.DAMAGE && badSig.hard(),
+          "excessive combat damage emits hard DAMAGE signal");
+      check(FairPlayReportBridge.isHighRisk(session), "excessive combat damage marks session highRisk");
+      check(
+          FairPlayBanStore.activeBan(testDb, "acct_dmg_obs", 8005L, "") == null,
+          "combat damage hook remains read-only (activeBan=null) even when fairplayEnforce=true");
+      check(
+          !session.isRevoked() && ch.isOpen(),
+          "combat damage hook never kicks session even when fairplayEnforce=true");
+    } finally {
+      if (prevEnforce == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevEnforce);
+      }
+      FairPlayReportBridge.clear(session);
+      ch.finishAndReleaseAll();
       deleteTree(dir);
     }
   }

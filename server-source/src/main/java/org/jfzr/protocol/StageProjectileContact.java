@@ -271,9 +271,16 @@ final class StageProjectileContact {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
       return false;
     }
-    return finishProjectileContact(room, clientSession, sendPacket, targetSerial, attackerSerial,
-        fromPlayer, exHit, npcSerial, skill, critical, back, counter, airborne, now,
-        authoritativeDamage);
+    boolean applied =
+        finishProjectileContact(room, clientSession, sendPacket, targetSerial, attackerSerial,
+            fromPlayer, exHit, npcSerial, skill, critical, back, counter, airborne, now,
+            authoritativeDamage);
+    if (applied && fromPlayer) {
+      FairPlayReportBridge.observeCombatDamage(
+          room.combatDb, clientSession, room.damageEngine, player, npc.actor(), attack,
+          adjustment, authoritativeDamage);
+    }
+    return applied;
   }
 
   static DamageFormulaEngine.Attack projectileAttack(StageCombatState room, int npcSerial,
