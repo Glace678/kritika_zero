@@ -128,7 +128,7 @@ final class PvpPacketHandler {
     String finalName = roomName.isEmpty() ? "ArenaRoom" : roomName;
     String finalType = PvpMatchService.normalizeCustomRoomMode(battleType, isTrial);
     String finalMap = mapId.isEmpty() ? "Arena01" : mapId;
-    int cap = Math.max(2, Math.min(8, maxPlayers));
+    int cap = Math.max(isTrial ? 1 : 2, Math.min(8, maxPlayers));
     int targetScore = Math.max(1, Math.min(99, fightEndScore));
     boolean secret = secretFlag || !password.isEmpty();
 
@@ -140,8 +140,9 @@ final class PvpPacketHandler {
       }
       long now = System.currentTimeMillis();
       PvpMatchStore.ensurePlayerRating(conn, characterId, name, now);
+      String channelId = PvpMatchStore.readPlayerChannelId(conn, characterId);
       int roomSerial = PvpMatchStore.insertRoom(conn, finalName, characterId, finalType, finalType,
-          finalMap, cap, targetScore, false, false, password, secret, isTrial, "PVP_CH_1", now);
+          finalMap, cap, targetScore, false, false, password, secret, isTrial, channelId, now);
       if (roomSerial <= 0) {
         return null;
       }
@@ -158,7 +159,7 @@ final class PvpPacketHandler {
       overrides.put("IsRankGame", false);
     }
     if (isTrial) {
-      overrides.put("StageHash", finalMap.hashCode());
+      overrides.put("StageHash", PvpMatchService.stageHashForMap(finalMap));
       overrides.put("TimeStamp", (int) (System.currentTimeMillis() / 1000L));
       overrides.put("Result", created != null ? 0 : 1);
     } else {
@@ -511,10 +512,7 @@ final class PvpPacketHandler {
     }
     if (op == PvpMatchService.OP_JOIN_CHANNEL || op == PvpMatchService.OP_REQ_JOIN_CHANNEL
         || op == PvpMatchService.OP_RETURN_CHANNEL || op == PvpMatchService.OP_REQ_RETURN_CHANNEL) {
-      overrides.put("SelectedPlayerId", name);
-      overrides.put("ChannelId", "PVP_CH_1");
-      overrides.put("ChannelNumber", 1L);
-      overrides.put("Result", 0);
+      handleChannelSwitch(dao, characterId, name, session, op, packet.body(), overrides);
       return;
     }
     if (op == PvpMatchService.OP_ROOM_LIST) {
@@ -566,6 +564,120 @@ final class PvpPacketHandler {
       return true;
     }
     return false;
+  }
+
+  private record ChannelTarget(String channelId, int channelNumber) {}
+
+  private static void handleChannelSwitch(
+      P12WaveStateDao dao, int characterId, String name, Session session, int op, byte[] body,
+      Map<String, Object> overrides) {
+    ChannelTarget target = parseChannelRequest(body);
+    PvpMatchStore.ChannelSwitchState switched;
+    if (characterId > 0) {
+      switched = dao.runAtomic(true, conn -> {
+        PvpMatchService.ensureSchema(conn);
+        return PvpMatchStore.switchPlayerChannel(
+            conn, characterId, name, target.channelId(), target.channelNumber(),
+            System.currentTimeMillis());
+      });
+    } else {
+      switched = new PvpMatchStore.ChannelSwitchState("PVP_CH_1", target.channelId(), target.channelNumber());
+    }
+    String sessionKey = session != null && session.id() != null ? session.id() : "";
+    String title = "PVP Channel " + switched.channelNumber();
+    if (op == PvpMatchService.OP_REQ_RETURN_CHANNEL) {
+      overrides.put("PrevChannelId", switched.prevChannelId());
+      overrides.put("ChannelId", switched.channelId());
+      overrides.put("AccountId", name);
+      overrides.put("SessionKey", sessionKey);
+      overrides.put("StageServerAddresses", ContainerPayload.arrayOf(List.of(), 0));
+      overrides.put("Result", characterId > 0 ? 0 : 1);
+      return;
+    }
+    overrides.put("Result", characterId > 0 ? 0 : 1);
+    overrides.put("SelectedPlayerId", name);
+    overrides.put("ChannelId", switched.channelId());
+    overrides.put("ChannelNumber", (long) switched.channelNumber());
+    overrides.put("IsPcCafe", false);
+    overrides.put("PcCafeCrm", "");
+    overrides.put("ChannelTitle", title);
+    overrides.put("PasswordRandomNumber", 0L);
+    if (op == PvpMatchService.OP_REQ_JOIN_CHANNEL) {
+      overrides.put("PrevChannelId", switched.prevChannelId());
+      overrides.put("AccountId", name);
+      overrides.put("SessionKey", sessionKey);
+      overrides.put("StageServerAddresses", ContainerPayload.arrayOf(List.of(), 0));
+      overrides.put("BlockExpiration", 0L);
+    }
+  }
+
+  private static ChannelTarget parseChannelRequest(byte[] body) {
+    if (body == null || body.length == 0) {
+      return new ChannelTarget("PVP_CH_1", 1);
+    }
+    if (isValidLeadingWstr(body)) {
+      BodyCursor c = new BodyCursor(body);
+      String rawId = c.nextWstr();
+      int explicitNum = c.remaining() >= 4 ? (int) c.nextU32(0L) : 0;
+      return normalizeChannelTarget(rawId, explicitNum);
+    }
+    if (body.length >= 4) {
+      int num = (int) new PacketReader(body).u32();
+      if (num > 0) {
+        return new ChannelTarget("PVP_CH_" + num, num);
+      }
+    }
+    return new ChannelTarget("PVP_CH_1", 1);
+  }
+
+  private static boolean isValidLeadingWstr(byte[] body) {
+    if (body.length < 2) {
+      return false;
+    }
+    int count = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
+    if (count == 0) {
+      return true;
+    }
+    int byteLen = 2 + count * 2;
+    if (byteLen > body.length) {
+      return false;
+    }
+    return body[byteLen - 2] == 0 && body[byteLen - 1] == 0;
+  }
+
+  private static ChannelTarget normalizeChannelTarget(String rawId, int explicitNum) {
+    String trimmed = rawId == null ? "" : rawId.trim();
+    if (trimmed.isEmpty()) {
+      int num = explicitNum > 0 ? explicitNum : 1;
+      return new ChannelTarget("PVP_CH_" + num, num);
+    }
+    if (trimmed.chars().allMatch(Character::isDigit)) {
+      int num = parsePositiveInt(trimmed, 1);
+      return new ChannelTarget("PVP_CH_" + num, num);
+    }
+    int num = explicitNum > 0 ? explicitNum : extractTrailingChannelNumber(trimmed, 1);
+    return new ChannelTarget(trimmed, num);
+  }
+
+  private static int extractTrailingChannelNumber(String channelId, int fallback) {
+    int end = channelId.length();
+    int start = end;
+    while (start > 0 && Character.isDigit(channelId.charAt(start - 1))) {
+      start--;
+    }
+    if (start == end) {
+      return fallback;
+    }
+    return parsePositiveInt(channelId.substring(start, end), fallback);
+  }
+
+  private static int parsePositiveInt(String digits, int fallback) {
+    try {
+      int parsed = Integer.parseInt(digits);
+      return parsed > 0 ? parsed : fallback;
+    } catch (NumberFormatException ignored) {
+      return fallback;
+    }
   }
 
   private static void handleJoinSiege(
