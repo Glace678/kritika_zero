@@ -19,13 +19,24 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.LinkedHashMap;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l020.ActiveDailyTodoCodec;
 import org.jfzr.expansion.l020.L020DailyBattlePassPushModule;
+import org.jfzr.expansion.l020.L020FramePrivacyGuard;
 import org.jfzr.feature.BattlePassRewardService;
 import org.jfzr.feature.DailyMissionService;
 import org.jfzr.protocol.DailyMissionWire;
@@ -81,6 +92,11 @@ public final class L020DailyBattlePassPushTest {
     testStageClearRealTimePushAndOrder();
     testBatchTenTodosCoalescingAndOrderInvariant();
     testFourFramePipelineAndMultiSessionIsolation();
+    testConcurrentEnqueueAndFlushZeroLostFrames();
+    testPrivacyGuardCharacterSwitchRevokeAndUnbind();
+    testNoSqliteBlockingOnFlushDueTimerThread();
+    testOnDailyTodoClaimedNeverDuplicates0x5584();
+    testPerFrameExceptionIsolation();
   }
 
   private void test0x0E58CatalogAndByteParity() {
@@ -134,6 +150,7 @@ public final class L020DailyBattlePassPushTest {
     try (L020DailyBattlePassPushModule module =
         new L020DailyBattlePassPushModule(50L, clock, (s, p) -> sent.add(new EmittedFrame(s.id(), p)), false)) {
       Session session = testSession("sess-stage", CHAR_ID);
+      module.bindSession(session);
       insertClaimedDailyRow(CHAR_ID, "DailyTodo_Stage_01", "2026-12-30", 120);
       List<DailyMissionService.State> changed = List.of(
           new DailyMissionService.State("DailyTodo_Stage_01", true, Map.of("Stage_Forest", 0)));
@@ -162,6 +179,7 @@ public final class L020DailyBattlePassPushTest {
     try (L020DailyBattlePassPushModule module =
         new L020DailyBattlePassPushModule(50L, clock, (s, p) -> sent.add(new EmittedFrame(s.id(), p)), false)) {
       Session session = testSession("sess-batch10", CHAR_ID_B);
+      module.bindSession(session);
       List<String> expectedOrder = new ArrayList<>(10);
       for (int i = 1; i <= 10; i++) {
         String id = String.format("DailyTodo_Batch_%02d", i);
@@ -205,6 +223,8 @@ public final class L020DailyBattlePassPushTest {
         new L020DailyBattlePassPushModule(50L, clock, (s, p) -> sent.add(new EmittedFrame(s.id(), p)), false)) {
       Session sessA = testSession("sess-A", CHAR_ID);
       Session sessB = testSession("sess-B", CHAR_ID_B);
+      module.bindSession(sessA);
+      module.bindSession(sessB);
       DailyMissionService.State acc =
           new DailyMissionService.State("DailyTodo_Once_001", false, Map.of("Stage_A", 2));
       DailyMissionService.State chg =
@@ -227,6 +247,325 @@ public final class L020DailyBattlePassPushTest {
       module.clearSession(sessB);
       clock.advanceMillis(100L);
       check(module.flushDue() == 0 && sent.size() == 4, "cleared sess-B emits nothing");
+    }
+  }
+
+  private void testConcurrentEnqueueAndFlushZeroLostFrames() throws Exception {
+    int producers = 8;
+    int perProducer = 1250; // 10,000 total enqueues
+    List<EmittedFrame> sent = Collections.synchronizedList(new ArrayList<>());
+    Packet prebuiltBp = L020DailyBattlePassPushModule.buildBattlePassSyncPacket(dao, CHAR_ID);
+    try (L020DailyBattlePassPushModule module =
+        new L020DailyBattlePassPushModule(
+            0L, Clock.systemUTC(), (s, p) -> sent.add(new EmittedFrame(s.id(), p)), false)) {
+      Session session = testSession("sess-stress", CHAR_ID);
+      module.bindSession(session);
+
+      ExecutorService pool = Executors.newFixedThreadPool(producers + 2);
+      CountDownLatch startGate = new CountDownLatch(1);
+      AtomicBoolean producersDone = new AtomicBoolean(false);
+      List<Future<?>> producerFutures = new ArrayList<>();
+      Set<String> expectedIds = new HashSet<>(producers * perProducer);
+
+      for (int p = 0; p < producers; p++) {
+        final int pid = p;
+        for (int i = 0; i < perProducer; i++) {
+          expectedIds.add("Stress_" + pid + "_" + i);
+        }
+        producerFutures.add(
+            pool.submit(
+                () -> {
+                  awaitLatch(startGate);
+                  for (int i = 0; i < perProducer; i++) {
+                    String id = "Stress_" + pid + "_" + i;
+                    DailyMissionService.State st =
+                        new DailyMissionService.State(id, true, Map.of("Stage_S", 0));
+                    if ((i & 7) == 0) {
+                      module.onDailyAccepted(session, List.of(st));
+                    }
+                    module.onDailyProgressChanged(
+                        session, PLAYER_NAME, List.of(st), List.of(id), BASE_TIME, prebuiltBp);
+                  }
+                }));
+      }
+
+      List<Future<?>> flusherFutures = new ArrayList<>();
+      for (int f = 0; f < 2; f++) {
+        final int fid = f;
+        flusherFutures.add(
+            pool.submit(
+                () -> {
+                  awaitLatch(startGate);
+                  while (!producersDone.get()) {
+                    if (fid == 0) {
+                      module.flushDue();
+                    } else {
+                      module.flushSession(session);
+                    }
+                    Thread.yield();
+                  }
+                }));
+      }
+
+      startGate.countDown();
+      for (Future<?> future : producerFutures) {
+        future.get(30, TimeUnit.SECONDS);
+      }
+      producersDone.set(true);
+      for (Future<?> future : flusherFutures) {
+        future.get(15, TimeUnit.SECONDS);
+      }
+      pool.shutdownNow();
+
+      module.flushAll();
+      check(module.dispatcher().pendingSessionCount() == 0, "stress flushAll empties pending map");
+
+      Set<String> deliveredIds = new HashSet<>(expectedIds.size());
+      for (int idx = 0; idx < sent.size(); idx++) {
+        int op = sent.get(idx).packet().opcode();
+        int rank = opcodeOrderRank(op);
+        check(rank >= 0, "stress emitted only valid L020 daily/bp opcodes");
+        if (op == 0x5584) {
+          check(idx > 0 && sent.get(idx - 1).packet().opcode() == 0x0E58,
+              "0x5584 must immediately follow 0x0E58 in batch");
+          check(idx + 1 < sent.size() && sent.get(idx + 1).packet().opcode() == 0xF95E,
+              "0x5584 must immediately precede 0xF95E in batch");
+          deliveredIds.addAll(decodeCompleteIds(sent.get(idx).packet()));
+        }
+      }
+      check(
+          expectedIds.equals(deliveredIds),
+          "concurrent stress zero lost 0x5584 IDs: expected="
+              + expectedIds.size()
+              + " delivered="
+              + deliveredIds.size());
+    }
+  }
+
+  private void testPrivacyGuardCharacterSwitchRevokeAndUnbind() {
+    MutableClock clock = new MutableClock(BASE_TIME.plusSeconds(300));
+    List<EmittedFrame> sent = new ArrayList<>();
+    Packet prebuiltBp = L020DailyBattlePassPushModule.buildBattlePassSyncPacket(dao, CHAR_ID);
+    DailyMissionService.State state =
+        new DailyMissionService.State("DailyTodo_Privacy_01", true, Map.of("Stage_P", 0));
+
+    try (L020DailyBattlePassPushModule module =
+        new L020DailyBattlePassPushModule(50L, clock, (s, p) -> sent.add(new EmittedFrame(s.id(), p)), false)) {
+      // 1. Unbound session rejected fail-closed at enqueue
+      Session unbound = testSession("sess-unbound", CHAR_ID);
+      long rejBefore = module.privacyGuard().rejectedCount();
+      boolean acceptedUnbound =
+          module.onDailyProgressChanged(
+              unbound, PLAYER_NAME, List.of(state), List.of("DailyTodo_Privacy_01"), clock.instant(), prebuiltBp);
+      check(!acceptedUnbound, "unbound session rejected at enqueue");
+      check(module.privacyGuard().rejectedCount() > rejBefore, "unbound rejection increments guard counter");
+      clock.advanceMillis(60L);
+      check(module.flushDue() == 0 && sent.isEmpty(), "unbound session emits 0 frames");
+
+      // 2. Character switch via bindingEpoch increment within 50ms window intercepts all queued frames
+      Session switchSess = testSession("sess-switch-epoch", CHAR_ID);
+      module.bindSession(switchSess);
+      check(
+          module.onDailyProgressChanged(
+              switchSess, PLAYER_NAME, List.of(state), List.of("DailyTodo_Privacy_01"), clock.instant(), prebuiltBp),
+          "bound Role A enqueue succeeds");
+      // Simulate character switch updating privacy guard bindingEpoch before window expires
+      switchSess.characterId(CHAR_ID_B);
+      module.privacyGuard().bind(switchSess.id(), switchSess.accountId(), CHAR_ID_B);
+      long rejBeforeEpoch = module.privacyGuard().rejectedCount();
+      clock.advanceMillis(50L);
+      check(module.flushDue() == 0 && sent.isEmpty(), "stale Role A batch emits 0 frames after epoch increment");
+      check(
+          module.privacyGuard().rejectedCount() == rejBeforeEpoch + 3L,
+          "all 3 Role A frames rejected by privacy guard on character switch");
+
+      // 3. Direct session.characterId mutation without guard rebind still blocked fail-closed
+      Session mutateSess = testSession("sess-mutate-char", CHAR_ID);
+      module.bindSession(mutateSess);
+      module.onDailyProgressChanged(
+          mutateSess, PLAYER_NAME, List.of(state), List.of("DailyTodo_Privacy_01"), clock.instant(), prebuiltBp);
+      mutateSess.characterId(CHAR_ID_B);
+      long rejBeforeMutate = module.privacyGuard().rejectedCount();
+      clock.advanceMillis(50L);
+      check(module.flushDue() == 0 && sent.isEmpty(), "mutated characterId emits 0 frames");
+      check(
+          module.privacyGuard().rejectedCount() == rejBeforeMutate + 3L,
+          "mutated characterId increments rejectedCount for all 3 frames");
+
+      // 4. Session revoke within 50ms window blocked fail-closed
+      Session revokeSess = testSession("sess-revoke", CHAR_ID);
+      module.bindSession(revokeSess);
+      module.onDailyProgressChanged(
+          revokeSess, PLAYER_NAME, List.of(state), List.of("DailyTodo_Privacy_01"), clock.instant(), prebuiltBp);
+      revokeSess.revoke();
+      long rejBeforeRevoke = module.privacyGuard().rejectedCount();
+      clock.advanceMillis(50L);
+      check(module.flushDue() == 0 && sent.isEmpty(), "revoked session emits 0 frames");
+      check(
+          module.privacyGuard().rejectedCount() == rejBeforeRevoke + 3L,
+          "revoked session increments rejectedCount for all 3 frames");
+
+      // 5. Session unbind clears pending batch and emits 0 frames
+      Session unbindSess = testSession("sess-unbind", CHAR_ID);
+      module.bindSession(unbindSess);
+      module.onDailyProgressChanged(
+          unbindSess, PLAYER_NAME, List.of(state), List.of("DailyTodo_Privacy_01"), clock.instant(), prebuiltBp);
+      module.onSessionUnbind(unbindSess);
+      clock.advanceMillis(50L);
+      check(module.flushDue() == 0 && sent.isEmpty(), "unbound session emits 0 frames");
+    }
+  }
+
+  private void testNoSqliteBlockingOnFlushDueTimerThread() throws Exception {
+    // Path A: autoSchedule=true timer thread never invokes battlePassBuilder
+    List<String> builderThreadsA = new CopyOnWriteArrayList<>();
+    CountDownLatch timerDelivered = new CountDownLatch(1);
+    List<EmittedFrame> sentA = new CopyOnWriteArrayList<>();
+    try (L020DailyBattlePassPushModule module =
+        new L020DailyBattlePassPushModule(
+            20L,
+            Clock.systemUTC(),
+            (s, p) -> {
+              sentA.add(new EmittedFrame(s.id(), p));
+              if (p.opcode() == 0xF95E) {
+                timerDelivered.countDown();
+              }
+            },
+            new L020FramePrivacyGuard(),
+            true,
+            null,
+            (stateDao, charId) -> {
+              builderThreadsA.add(Thread.currentThread().getName());
+              return L020DailyBattlePassPushModule.buildBattlePassSyncPacket(stateDao, charId);
+            })) {
+      Session session = testSession("sess-timer-check", CHAR_ID);
+      module.bindSession(session);
+      module.onDailyProgressChanged(
+          session, PLAYER_NAME, List.of(), List.of(), Instant.now(), dao, true);
+      check(timerDelivered.await(5, TimeUnit.SECONDS), "timer thread flushes pre-built 0xF95E");
+      check(builderThreadsA.size() == 1, "battlePassBuilder called once");
+      check(
+          !"l020-social-badge-push".equals(builderThreadsA.get(0)),
+          "battlePassBuilder never runs on flushDue timer thread: " + builderThreadsA.get(0));
+    }
+
+    // Path B: dedicated read-only Executor executes battlePassBuilder off flushDue thread
+    ExecutorService readOnlyExecutor =
+        Executors.newSingleThreadExecutor(
+            r -> {
+              Thread t = new Thread(r, "l020-bp-readonly-reader");
+              t.setDaemon(true);
+              return t;
+            });
+    try {
+      MutableClock clock = new MutableClock(BASE_TIME.plusSeconds(600));
+      List<String> builderThreadsB = new CopyOnWriteArrayList<>();
+      CountDownLatch asyncBuilt = new CountDownLatch(1);
+      List<EmittedFrame> sentB = new ArrayList<>();
+      try (L020DailyBattlePassPushModule module =
+          new L020DailyBattlePassPushModule(
+              50L,
+              clock,
+              (s, p) -> sentB.add(new EmittedFrame(s.id(), p)),
+              new L020FramePrivacyGuard(),
+              false,
+              readOnlyExecutor,
+              (stateDao, charId) -> {
+                builderThreadsB.add(Thread.currentThread().getName());
+                Packet pkt =
+                    L020DailyBattlePassPushModule.buildBattlePassSyncPacket(stateDao, charId);
+                asyncBuilt.countDown();
+                return pkt;
+              })) {
+        Session session = testSession("sess-async-bp", CHAR_ID);
+        module.bindSession(session);
+        module.onDailyProgressChanged(
+            session, PLAYER_NAME, List.of(), List.of(), clock.instant(), dao, true);
+        check(asyncBuilt.await(5, TimeUnit.SECONDS), "async read-only executor completes");
+        // Wait briefly for enqueueBattlePassPacket after latch countdown
+        readOnlyExecutor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+        clock.advanceMillis(50L);
+        int flushed = module.flushDue();
+        check(flushed == 1 && sentB.size() == 1, "async 0xF95E flushed cleanly");
+        check(sentB.get(0).packet().opcode() == 0xF95E, "async flushed opcode == 0xF95E");
+        check(
+            builderThreadsB.size() == 1 && "l020-bp-readonly-reader".equals(builderThreadsB.get(0)),
+            "battlePassBuilder ran strictly on dedicated read-only executor");
+      }
+    } finally {
+      readOnlyExecutor.shutdownNow();
+    }
+  }
+
+  private void testOnDailyTodoClaimedNeverDuplicates0x5584() {
+    MutableClock clock = new MutableClock(BASE_TIME.plusSeconds(900));
+    List<EmittedFrame> sent = new ArrayList<>();
+    try (L020DailyBattlePassPushModule module =
+        new L020DailyBattlePassPushModule(50L, clock, (s, p) -> sent.add(new EmittedFrame(s.id(), p)), false)) {
+      Session session = testSession("sess-claim-nodup", CHAR_ID);
+      module.bindSession(session);
+      DailyMissionService.State changed =
+          new DailyMissionService.State("DailyTodo_Claim_01", true, Map.of("Stage_C", 0));
+      module.onDailyTodoClaimed(
+          dao, session, PLAYER_NAME, List.of(changed), List.of("DailyTodo_Claim_01"), clock.instant());
+      clock.advanceMillis(50L);
+      int flushed = module.flushDue();
+      check(flushed == 2 && sent.size() == 2, "onDailyTodoClaimed emits only 0x0E58 and 0xF95E");
+      check(sent.get(0).packet().opcode() == 0x0E58, "claim frame[0] == 0x0E58");
+      check(sent.get(1).packet().opcode() == 0xF95E, "claim frame[1] == 0xF95E");
+      boolean any5584 = sent.stream().anyMatch(f -> f.packet().opcode() == 0x5584);
+      check(!any5584, "onDailyTodoClaimed must never emit duplicate 0x5584");
+    }
+  }
+
+  private void testPerFrameExceptionIsolation() {
+    MutableClock clock = new MutableClock(BASE_TIME.plusSeconds(1200));
+    List<Integer> deliveredOpcodes = new ArrayList<>();
+    AtomicInteger calls = new AtomicInteger(0);
+    try (L020DailyBattlePassPushModule module =
+        new L020DailyBattlePassPushModule(
+            50L,
+            clock,
+            (s, p) -> {
+              if (calls.incrementAndGet() == 1) {
+                throw new IllegalStateException("simulated transient send failure on frame 1");
+              }
+              deliveredOpcodes.add(p.opcode());
+            },
+            false)) {
+      Session session = testSession("sess-isolate", CHAR_ID);
+      module.bindSession(session);
+      DailyMissionService.State st =
+          new DailyMissionService.State("DailyTodo_Iso_01", true, Map.of("Stage_I", 0));
+      Packet bp = L020DailyBattlePassPushModule.buildBattlePassSyncPacket(dao, CHAR_ID);
+      module.onDailyAccepted(session, List.of(st));
+      module.onDailyProgressChanged(
+          session, PLAYER_NAME, List.of(st), List.of("DailyTodo_Iso_01"), clock.instant(), bp);
+      clock.advanceMillis(50L);
+      int flushed = module.flushDue();
+      check(flushed == 3, "3 subsequent frames still succeed after frame 1 throws");
+      check(
+          List.of(0x0E58, 0x5584, 0xF95E).equals(deliveredOpcodes),
+          "subsequent frames preserve strict order after isolated exception");
+    }
+  }
+
+  private static int opcodeOrderRank(int opcode) {
+    return switch (opcode) {
+      case 0x8F32 -> 0;
+      case 0x0E58 -> 1;
+      case 0x5584 -> 2;
+      case 0xF95E -> 3;
+      default -> -1;
+    };
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("interrupted", ex);
     }
   }
 
@@ -274,6 +613,7 @@ public final class L020DailyBattlePassPushTest {
 
   private static Session testSession(String id, int charId) {
     Session session = new Session(id, new EmbeddedChannel(), null);
+    session.accountId(charId);
     session.characterId(charId);
     return session;
   }

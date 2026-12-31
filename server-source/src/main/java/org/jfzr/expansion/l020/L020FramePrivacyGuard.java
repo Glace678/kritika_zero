@@ -6,14 +6,20 @@
 
 package org.jfzr.expansion.l020;
 
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.protocol.Packet;
+import org.jfzr.session.Session;
 
 /**
- * Audience OID privacy gate for all dequeued L020 title and collection S2C frames.
+ * Audience OID privacy gate for all dequeued L020 title, collection, daily todo, and battle-pass
+ * S2C frames.
  */
 public final class L020FramePrivacyGuard {
+  public static final Set<Integer> DAILY_BATTLE_PASS_OPCODES =
+      Set.of(0x8F32, 0x0E58, 0x5584, 0xF95E);
+
   public record SessionAudience(
       String sessionId, long accountOid, int characterOid, long bindingEpoch) {}
 
@@ -29,6 +35,10 @@ public final class L020FramePrivacyGuard {
       new ConcurrentHashMap<>();
   private final AtomicLong allowedCount = new AtomicLong(0L);
   private final AtomicLong rejectedCount = new AtomicLong(0L);
+
+  public static boolean isDailyBattlePassOpcode(int opcode) {
+    return DAILY_BATTLE_PASS_OPCODES.contains(opcode);
+  }
 
   public SessionAudience bind(String sessionId, long accountOid, int characterOid) {
     if (sessionId == null || sessionId.isBlank() || accountOid <= 0L || characterOid <= 0) {
@@ -56,6 +66,15 @@ public final class L020FramePrivacyGuard {
     return activeBindings.get(sessionId);
   }
 
+  /** Authorizes an outgoing frame against both live session state and active binding epoch. */
+  public boolean authorize(Session session, OutgoingFrame frame) {
+    if (!isLiveSessionMatch(session, frame)) {
+      rejectedCount.incrementAndGet();
+      return false;
+    }
+    return authorize(frame);
+  }
+
   public boolean authorize(OutgoingFrame frame) {
     if (!isValidFrame(frame)) {
       rejectedCount.incrementAndGet();
@@ -78,12 +97,26 @@ public final class L020FramePrivacyGuard {
     return true;
   }
 
+  void recordRejected() {
+    rejectedCount.incrementAndGet();
+  }
+
   public long allowedCount() {
     return allowedCount.get();
   }
 
   public long rejectedCount() {
     return rejectedCount.get();
+  }
+
+  private static boolean isLiveSessionMatch(Session session, OutgoingFrame frame) {
+    if (session == null || frame == null || session.isRevoked()) {
+      return false;
+    }
+    return session.id() != null
+        && session.id().equals(frame.sessionId())
+        && session.accountId() == frame.accountOid()
+        && session.characterId() == frame.characterOid();
   }
 
   private static boolean isValidFrame(OutgoingFrame frame) {
@@ -96,6 +129,7 @@ public final class L020FramePrivacyGuard {
     if (frame.accountOid() <= 0L || frame.characterOid() <= 0) {
       return false;
     }
-    return L020TitleCollectionCodec.isL020Opcode(frame.packet().opcode());
+    int opcode = frame.packet().opcode();
+    return L020TitleCollectionCodec.isL020Opcode(opcode) || isDailyBattlePassOpcode(opcode);
   }
 }
