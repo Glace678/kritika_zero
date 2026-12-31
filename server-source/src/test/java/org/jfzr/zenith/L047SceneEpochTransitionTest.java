@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增切图阶段或读条白名单时同步补充本回归用例。
 package org.jfzr.zenith;
 
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -14,6 +15,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.SceneOwnership;
 import org.jfzr.gateway.SceneTransitionGate;
 import org.jfzr.gateway.SceneTransitionGate.DenyReason;
@@ -26,8 +28,10 @@ import org.jfzr.session.Stage;
 
 public final class L047SceneEpochTransitionTest {
   private static final int[] VANILLA_LOADING_ALLOWED = {
-    65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761,
-    0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C
+    65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C
+  };
+  private static final int[] DRIFTED_LOADING_DENIED = {
+    0x1299, 0x97DB, 0xB685, 0xD102, 0xF707, 0xE3BC
   };
 
   private static final int OP_STAGE_CLEAR = 15295;
@@ -173,8 +177,8 @@ public final class L047SceneEpochTransitionTest {
     check(loadingToken.transitioning(), "token marks transitioning");
     check(loadingToken.phase() == ScenePhase.LOADING, "phase is LOADING during transition");
 
-    // 1) All 14 vanilla loading-allowed opcodes must pass with current loading epoch.
-    check(VANILLA_LOADING_ALLOWED.length == 14, "vanilla loading allowlist has exactly 14 opcodes");
+    // 1) All 8 authoritative vanilla loading-allowed opcodes must pass with current loading epoch.
+    check(VANILLA_LOADING_ALLOWED.length == 8, "vanilla loading allowlist has exactly 8 opcodes");
     for (int op : VANILLA_LOADING_ALLOWED) {
       check(SceneTransitionGate.isLoadingAllowedOpcode(op), "vanilla loading opcode recognized: " + op);
       TransitionDecision allowed =
@@ -182,7 +186,17 @@ public final class L047SceneEpochTransitionTest {
       check(allowed.allowed(), "vanilla loading opcode must pass during LOADING: " + op);
     }
 
-    // 2) Smuggled dungeon clear, reward, pickup, and town trade/enhance must be 100% rejected.
+    // 2) Previously drifted 6 opcodes must be rejected during LOADING.
+    for (int op : DRIFTED_LOADING_DENIED) {
+      check(!SceneTransitionGate.isLoadingAllowedOpcode(op), "drifted opcode must not be allowed during loading: " + op);
+      TransitionDecision deniedCurrent =
+          gate.validateInFlight(session, loadingToken.epoch(), ScenePolicy.forOpcode(op, false));
+      check(
+          !deniedCurrent.allowed() && deniedCurrent.reason() == DenyReason.TRANSITION_IN_PROGRESS,
+          "drifted opcode with current loading epoch must fail TRANSITION_IN_PROGRESS: " + op);
+    }
+
+    // 3) Smuggled dungeon clear, reward, pickup, and town trade/enhance must be 100% rejected.
     int[] smuggledOps = {
       OP_STAGE_CLEAR,
       OP_STAGE_REWARD,
@@ -206,17 +220,113 @@ public final class L047SceneEpochTransitionTest {
           "smuggled opcode with pre-loading epoch must fail STALE_SCENE_EPOCH: " + op);
     }
 
-    // 3) Also verify LoadingGate.open() alone enforces loading transition without explicit beginTransition.
+    // 4) Also verify LoadingGate.open() alone enforces loading transition and syncs phase without explicit beginTransition.
     gate.commitTransition(session, ScenePhase.VILLAGE);
     session.gate().open("enter-dungeon");
     SceneEpochToken gateOpenToken = gate.snapshotToken(session);
     check(gateOpenToken.transitioning(), "LoadingGate.isOpen forces transitioning=true");
+    check(gateOpenToken.phase() == ScenePhase.LOADING, "LoadingGate.open must sync phase to LOADING");
     TransitionDecision blockedByGate =
         gate.validateInFlight(session, gateOpenToken.epoch(), ScenePolicy.forOpcode(OP_STAGE_CLEAR, true));
     check(
         !blockedByGate.allowed() && blockedByGate.reason() == DenyReason.TRANSITION_IN_PROGRESS,
         "LoadingGate.open blocks non-loading opcode");
     session.gate().discard("test cleanup");
+    SceneEpochToken afterGateDiscard = gate.snapshotToken(session);
+    check(!afterGateDiscard.transitioning(), "LoadingGate.discard clears transitioning");
+    check(afterGateDiscard.phase() == ScenePhase.DUNGEON, "LoadingGate.discard restores inferred DUNGEON phase");
+  }
+
+  private static void testLoadingWhitelistParityWithOpcodeCatalog() throws Exception {
+    Class<?> catalogClass = Class.forName("org.jfzr.handler.OpcodeCatalog");
+    Method catalogLoading = catalogClass.getDeclaredMethod("isAllowedDuringLoading", int.class);
+    catalogLoading.setAccessible(true);
+    Method compatLoading =
+        RequestGroup.Compatibility.class.getDeclaredMethod("isAllowedDuringLoading", int.class);
+    compatLoading.setAccessible(true);
+
+    int allowedCount = 0;
+    for (int op = 0; op < 65536; op++) {
+      boolean catalogAllowed = (boolean) catalogLoading.invoke(null, op);
+      boolean gateAllowed = SceneTransitionGate.isLoadingAllowedOpcode(op);
+      boolean compatAllowed = (boolean) compatLoading.invoke(null, op);
+      check(
+          gateAllowed == catalogAllowed,
+          String.format("SceneTransitionGate whitelist drift at 0x%04X", op));
+      check(
+          compatAllowed == catalogAllowed,
+          String.format("RequestGroup.Compatibility whitelist drift at 0x%04X", op));
+      if (catalogAllowed) {
+        allowedCount++;
+      }
+    }
+    check(allowedCount == 8, "authoritative loading allowlist must contain exactly 8 opcodes");
+
+    for (int op : DRIFTED_LOADING_DENIED) {
+      check(!SceneTransitionGate.isLoadingAllowedOpcode(op), "gate must deny drifted op 0x" + Integer.toHexString(op));
+      check(!(boolean) compatLoading.invoke(null, op), "compat must deny drifted op 0x" + Integer.toHexString(op));
+      check(!(boolean) catalogLoading.invoke(null, op), "catalog must deny drifted op 0x" + Integer.toHexString(op));
+    }
+  }
+
+  private static void testPassivePhaseSyncAndTownShopBlocking() {
+    SceneTransitionGate gate = new SceneTransitionGate();
+    Session session = new Session("s-passive-phase", null, Stage.GAME);
+    session.account("tester06");
+    session.characterId(6001);
+    session.villageEntry(true);
+    session.currentStage("Village_01");
+    session.playerSerial(6001);
+
+    SceneEpochToken villageToken = gate.snapshotToken(session);
+    check(villageToken.phase() == ScenePhase.VILLAGE, "initial passive phase is VILLAGE");
+    check(
+        gate.validateInFlight(
+                session, villageToken.epoch(), ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, true, ScenePhase.VILLAGE))
+            .allowed(),
+        "town shop 0x2878 allowed in VILLAGE");
+
+    // Passive VILLAGE -> DUNGEON without beginTransition/commitTransition
+    session.villageEntry(false);
+    session.currentStage("Stage_06_01");
+    session.dungeonRunId("run-6001");
+    session.loadRound(1);
+    SceneEpochToken dungeonToken = gate.snapshotToken(session);
+    check(dungeonToken.epoch() > villageToken.epoch(), "passive VILLAGE->DUNGEON advances epoch");
+    check(dungeonToken.phase() == ScenePhase.DUNGEON, "passive VILLAGE->DUNGEON syncs phase to DUNGEON");
+    TransitionDecision shopInDungeon =
+        gate.validateInFlight(
+            session, dungeonToken.epoch(), ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, true, ScenePhase.VILLAGE));
+    check(
+        !shopInDungeon.allowed() && shopInDungeon.reason() == DenyReason.PHASE_MISMATCH,
+        "town shop 0x2878 in passive DUNGEON must fail PHASE_MISMATCH");
+
+    // Passive DUNGEON -> VILLAGE
+    session.villageEntry(true);
+    session.currentStage("Village_01");
+    session.dungeonRunId(null);
+    session.loadRound(0);
+    SceneEpochToken returnedVillageToken = gate.snapshotToken(session);
+    check(returnedVillageToken.epoch() > dungeonToken.epoch(), "passive DUNGEON->VILLAGE advances epoch");
+    check(returnedVillageToken.phase() == ScenePhase.VILLAGE, "passive DUNGEON->VILLAGE syncs phase to VILLAGE");
+    check(
+        gate.validateInFlight(
+                session,
+                returnedVillageToken.epoch(),
+                ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, true, ScenePhase.VILLAGE))
+            .allowed(),
+        "town shop 0x2878 allowed after passive return to VILLAGE");
+
+    // Explicit SETTLEMENT / RETURN_VILLAGE retain committed phase when fingerprint is unchanged
+    SceneEpochToken settlement = gate.commitTransition(session, ScenePhase.SETTLEMENT);
+    check(settlement.phase() == ScenePhase.SETTLEMENT, "explicit SETTLEMENT committed");
+    check(gate.snapshotToken(session).phase() == ScenePhase.SETTLEMENT, "SETTLEMENT retained with unchanged fingerprint");
+
+    SceneEpochToken returnVillage = gate.commitTransition(session, ScenePhase.RETURN_VILLAGE);
+    check(returnVillage.phase() == ScenePhase.RETURN_VILLAGE, "explicit RETURN_VILLAGE committed");
+    check(
+        gate.snapshotToken(session).phase() == ScenePhase.RETURN_VILLAGE,
+        "RETURN_VILLAGE retained with unchanged fingerprint");
   }
 
   private static void testPassiveFingerprintDriftAndCharacterSwitch() {
@@ -427,7 +537,9 @@ public final class L047SceneEpochTransitionTest {
   public static void main(String[] args) throws Exception {
     testSixStageMonotonicLifecycle();
     testLoadingWindowSmugglingAndVanillaAllowlist();
+    testLoadingWhitelistParityWithOpcodeCatalog();
     testPassiveFingerprintDriftAndCharacterSwitch();
+    testPassivePhaseSyncAndTownShopBlocking();
     testFailClosedAndSceneOwnershipIntegration();
     testConcurrentTransitionsAndLeakSafety();
     System.out.println("L047SceneEpochTransitionTest PASSED checks=" + checks);

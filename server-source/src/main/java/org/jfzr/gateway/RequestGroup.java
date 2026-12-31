@@ -290,23 +290,7 @@ public final class RequestGroup {
     }
 
     private static boolean isAllowedDuringLoading(int opcode) {
-      return switch (opcode) {
-        case 65175,
-            36188,
-            36915,
-            2828,
-            53775,
-            37951,
-            43611,
-            4761,
-            0xD102,
-            0xF707,
-            46725,
-            58300,
-            0x97DB,
-            0x7B9C -> true;
-        default -> false;
-      };
+      return SceneTransitionGate.isLoadingAllowedOpcode(opcode);
     }
   }
 }
