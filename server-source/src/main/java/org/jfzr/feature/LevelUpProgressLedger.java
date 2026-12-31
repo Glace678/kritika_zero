@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
@@ -21,6 +22,7 @@ import org.jfzr.economy.TradeModels;
 
 final class LevelUpProgressLedger {
   static final int POINTS_PER_LEVEL = 10;
+  private static final long CROSS_DAY_BOUNDARY_WINDOW_SECONDS = 60L;
   private static final DateTimeFormatter SQLITE_UTC_FMT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
   private static final String STATE_SCHEMA_SQL =
@@ -122,7 +124,17 @@ final class LevelUpProgressLedger {
     if (createdAt == null || createdAt.isBlank()) {
       return true;
     }
-    return matchesBusinessDay(createdAt, businessDay.toString());
+    Instant eventInstant = parseUtcInstant(createdAt);
+    if (eventInstant == null) {
+      return false;
+    }
+    if (DailyGrants.businessDay(eventInstant).equals(businessDay)) {
+      return true;
+    }
+    long secondsBeforeBoundary =
+        DailyGrants.dayStartEpochSecond(businessDay) - eventInstant.getEpochSecond();
+    return secondsBeforeBoundary > 0
+        && secondsBeforeBoundary <= CROSS_DAY_BOUNDARY_WINDOW_SECONDS;
   }
 
   private static boolean isBehindCharacterLevel(
@@ -177,14 +189,18 @@ final class LevelUpProgressLedger {
   }
 
   private static boolean matchesBusinessDay(String createdAt, String dayKey) {
+    Instant eventInstant = parseUtcInstant(createdAt);
+    return eventInstant != null && dayKey.equals(DailyGrants.businessDay(eventInstant).toString());
+  }
+
+  private static Instant parseUtcInstant(String createdAt) {
     if (createdAt == null || createdAt.isBlank()) {
-      return false;
+      return null;
     }
     try {
-      LocalDateTime utc = LocalDateTime.parse(createdAt.trim(), SQLITE_UTC_FMT);
-      return dayKey.equals(DailyGrants.businessDay(utc.toInstant(ZoneOffset.UTC)).toString());
+      return LocalDateTime.parse(createdAt.trim(), SQLITE_UTC_FMT).toInstant(ZoneOffset.UTC);
     } catch (DateTimeParseException invalid) {
-      return false;
+      return null;
     }
   }
 

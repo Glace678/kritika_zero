@@ -139,6 +139,70 @@ public final class LevelUpProgressLedgerRegression {
     }
   }
 
+  private static void assertCross0600Case(
+      Connection conn,
+      long charId,
+      String eventKey,
+      String createdAt,
+      LocalDate businessDay,
+      int expectedPoints,
+      String label)
+      throws Exception {
+    try (Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character VALUES(" + charId + ",1,50,0,NULL)");
+      st.execute(
+          "INSERT INTO character_exp_event("
+              + "character_id,event_key,amount,source,old_level,new_level,"
+              + "old_exp,new_exp,old_sp,new_sp,base_amount,multiplier,created_at) "
+              + "VALUES("
+              + charId
+              + ",'"
+              + eventKey
+              + "',100,'quest',49,50,0,0,0,2,100,1,'"
+              + createdAt
+              + "')");
+    }
+    LevelUpProgressLedger.recordLevelUp(conn, charId, 1, businessDay);
+    int actual = LevelUpProgressLedger.readLevelUpPoints(conn, charId);
+    check(actual == expectedPoints, label + ": expected " + expectedPoints + ", got " + actual);
+  }
+
+  private static void verifyCross0600BoundaryFirstLedgerDedup(Database db) throws Exception {
+    LocalDate nextBusinessDay = LocalDate.of(2026, 12, 25);
+    try (Connection conn = db.open()) {
+      // Positive boundary: 2026-12-24 21:59:59 UTC == 2026-12-25 05:59:59 CST (1s before 06:00)
+      assertCross0600Case(
+          conn, 401, "cross-0600-1s", "2026-12-24 21:59:59", nextBusinessDay, 10, "cross-06:00 1s");
+      // Positive exact 60s boundary: 2026-12-24 21:59:00 UTC == 2026-12-25 05:59:00 CST
+      assertCross0600Case(
+          conn,
+          403,
+          "cross-0600-60s",
+          "2026-12-24 21:59:00",
+          nextBusinessDay,
+          10,
+          "cross-06:00 60s");
+      // Negative control: 2026-12-24 20:00:00 UTC (2h before 06:00 CST) must NOT be deduped
+      assertCross0600Case(
+          conn,
+          402,
+          "prior-day-history",
+          "2026-12-24 20:00:00",
+          nextBusinessDay,
+          20,
+          "prior-day history (>60s)");
+      // Negative boundary: 61s before 06:00 CST (2026-12-24 21:58:59 UTC) must NOT be deduped
+      assertCross0600Case(
+          conn,
+          404,
+          "cross-0600-61s",
+          "2026-12-24 21:58:59",
+          nextBusinessDay,
+          20,
+          "cross-06:00 61s");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("levelup-ledger-reg-");
     Path dbFile = dir.resolve("ledger.db");
@@ -149,6 +213,7 @@ public final class LevelUpProgressLedgerRegression {
       verifyLegacyCharacterSameTransactionGrant(db);
       verifyNewCharacterThreeConsecutiveLevelUps(db);
       verifyDirectRecordLevelUpOnLegacyCharacter(db);
+      verifyCross0600BoundaryFirstLedgerDedup(db);
     } finally {
       Files.deleteIfExists(dbFile);
       Files.deleteIfExists(dir);
