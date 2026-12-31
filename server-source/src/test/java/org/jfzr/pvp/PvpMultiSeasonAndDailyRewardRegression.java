@@ -354,12 +354,18 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       }
       P12WaveStateDao dao = new P12WaveStateDao(db);
       long t1 = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli();
-      // Season 1: 301 连胜 2 场建立显著高于 Season 2 的旧赛季积分与连胜
+      // Season 1: 301 连胜 2 场建立显著高于 Season 2 的旧赛季积分与连胜，并完成第 1 赛季锦标赛报名
       PvpMatchService.settleMatch(dao, matchPair(dao, 301, "S1Champ", 302, "S1Runner"), 301, 302, false, t1);
       PvpMatchService.settleMatch(dao, matchPair(dao, 301, "S1Champ", 302, "S1Runner"), 301, 302, false, t1 + 60_000L);
       var s1Champ = PvpMatchService.playerSeasonRating(dao, 301, 1);
       check(s1Champ != null && s1Champ.wins() == 2 && s1Champ.streak() == 2,
           "season 1 stats seeded: " + s1Champ);
+      check(Integer.valueOf(0).equals(
+          sendOp(dao, 301, makeSession("t1-301", 301, "S1Champ"), PvpMatchService.OP_APPLY_TOURN).get("Result")),
+          "301 apply Season 1 tournament");
+      check(Integer.valueOf(0).equals(
+          sendOp(dao, 302, makeSession("t1-302", 302, "S1Runner"), PvpMatchService.OP_APPLY_TOURN).get("Result")),
+          "302 apply Season 1 tournament");
 
       // 轮换至 Season 2 并完成 1 场 Season 2 排位赛（301 胜 302，当季胜场=1、连胜=1）
       long t2 = Instant.parse("2026-12-29T01:00:00Z").toEpochMilli();
@@ -448,8 +454,14 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
         "Season 2 prelim winner wins=1 and room_serial=0");
     check("REGISTERED".equals(queryString(db,
         "SELECT state FROM pvp_tournament_entry WHERE season_id=2 AND character_id=302"))
+        && queryInt(db, "SELECT prelim_losses FROM pvp_tournament_entry WHERE season_id=2 AND character_id=302") == 1
         && queryInt(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=302") == 0,
-        "Season 2 prelim loser returned to REGISTERED with room_serial=0");
+        "Season 2 prelim loser returned to REGISTERED with prelim_losses=1 and room_serial=0");
+    check(queryInt(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=1 AND character_id=301") == 0
+        && queryInt(db, "SELECT prelim_losses FROM pvp_tournament_entry WHERE season_id=1 AND character_id=301") == 0
+        && queryInt(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=1 AND character_id=302") == 0
+        && queryInt(db, "SELECT prelim_losses FROM pvp_tournament_entry WHERE season_id=1 AND character_id=302") == 0,
+        "Season 1 tournament prelim records untouched after Season 2 prelim match 1");
 
     // 预赛第 2 场继续匹配并结算：301 晋级 QUALIFIED_FINALS 且 room_serial=0
     sendOp(dao, 301, s301, PvpMatchService.OP_JOIN_PRELIM);
@@ -462,6 +474,9 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
         && queryInt(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 2
         && queryInt(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 0,
         "Season 2 prelim winner promoted to QUALIFIED_FINALS with wins=2 and room_serial=0");
+    check(queryInt(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=1 AND character_id=301") == 0
+        && queryInt(db, "SELECT prelim_losses FROM pvp_tournament_entry WHERE season_id=1 AND character_id=302") == 0,
+        "Season 1 tournament prelim records still untouched after Season 2 prelim match 2");
   }
 
   public static void main(String[] args) throws Exception {
