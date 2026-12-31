@@ -102,6 +102,12 @@ public final class P12WaveStateDao {
     }
   }
 
+  /** Prepare once, outside the first player's reversible stage-clear transaction. */
+  public void prepareMentorProgress() {
+    ensureSchemaCommitted();
+    schema.ensureMentorProgress(database, batchEngine);
+  }
+
   private void ensureSchemaCommitted() {
     schema.ensure(database, batchEngine);
   }

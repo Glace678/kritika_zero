@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.expansion.l004.L004GuildRankQueryService.GuildMemberRankRow;
 import org.jfzr.expansion.l004.L004GuildRankQueryService.GuildRankRow;
 import org.jfzr.expansion.l004.L004MentorRankQueryService.MentorRankRow;
@@ -25,6 +26,12 @@ public final class L004GuildMentorIsolationTest {
   private L004GuildMentorIsolationTest() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 1 && args[0].startsWith("--stage-points=")) {
+      verifyMilestoneReceipt(args[0].substring("--stage-points=".length()));
+      return;
+    }
+    verifyMilestoneReceipt("points");
+    verifyMilestoneReceipt("receipt");
     verifyEmptyReadOnlySafety();
     verifyColdStartFallbackPreventsMigration();
     verifyGuildLeaveKickRejoinZeroMigration();
@@ -59,6 +66,45 @@ public final class L004GuildMentorIsolationTest {
   @FunctionalInterface
   private interface DbRunner {
     void run(Database db, P12WaveStateDao dao) throws Exception;
+  }
+
+  private static void verifyMilestoneReceipt(String failingWrite) throws Exception {
+    String event = switch (failingWrite) {
+      case "points" -> "UPDATE OF milestone_points ON p12_mentor_binding";
+      case "receipt" -> "INSERT ON p12_mentor_milestone_log";
+      default -> throw new IllegalArgumentException("Unknown stage write: " + failingWrite);
+    };
+    withTempDb("mentor-clear-receipt-", (db, dao) -> {
+      db.applySchema();
+      try (var c = db.open(); var st = c.createStatement()) {
+        P12FriendMentorService.ensureMentorSchema(c);
+        st.execute("INSERT INTO p12_mentor_binding(mentor_id,apprentice_id,status,updated_at) "
+            + "VALUES(401,402,'ACTIVE',0)");
+        st.execute("CREATE TRIGGER hold_stage BEFORE " + event + " BEGIN SELECT RAISE(IGNORE); END");
+      }
+      List<Long> party = List.of(401L, 402L);
+      try {
+        P12FriendMentorService.onPartyStageCleared(dao, party, 7, "chapter-one");
+        throw new AssertionError("A missing " + failingWrite + " write was reported as successful");
+      } catch (IllegalStateException expected) {
+        check(expected.getCause() instanceof java.sql.SQLException, "caller sees the storage failure");
+      }
+      try (var c = db.open(); var st = c.createStatement()) {
+        try (var row = st.executeQuery("SELECT milestone_points, (SELECT COUNT(*) FROM "
+            + "p12_mentor_milestone_log) FROM p12_mentor_binding")) {
+          check(row.next() && row.getInt(1) == 0 && row.getInt(2) == 0, "rollback keeps both sides empty");
+        }
+        st.execute("DROP TRIGGER hold_stage");
+      }
+      check(P12FriendMentorService.onPartyStageCleared(dao, party, 7, "chapter-one") == 1,
+          "retry adds the points");
+      check(P12FriendMentorService.onPartyStageCleared(dao, party, 7, "chapter-one") == 0,
+          "the same stage receipt is not awarded twice");
+      try (var c = db.open(); var st = c.createStatement(); var row = st.executeQuery(
+          "SELECT milestone_points,(SELECT COUNT(*) FROM p12_mentor_milestone_log) FROM p12_mentor_binding")) {
+        check(row.next() && row.getInt(1) == 7 && row.getInt(2) == 1, "one committed clear, seven points");
+      }
+    });
   }
 
   private static void seedBaseTables(Database db) throws Exception {

@@ -11,44 +11,62 @@ import java.util.WeakHashMap;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.WriteTxn;
 
 final class WaveStateSchema {
   private static final WeakHashMap<Database, WaveStateSchema> DATABASES = new WeakHashMap<>();
-  private volatile boolean committed;
+  private final CommittedTables playerTables = new CommittedTables();
+  private final CommittedTables mentorProgressTables = new CommittedTables();
 
   static synchronized WaveStateSchema forDatabase(Database database) {
     return DATABASES.computeIfAbsent(database, ignored -> new WaveStateSchema());
   }
 
   void ensure(Database database, SqliteWriteBatchEngine batch) {
-    if (!committed) {
-      createOnce(database, batch);
-    }
+    playerTables.ensure(database, batch, connection -> {
+      create(connection);
+      return null;
+    });
   }
 
-  private synchronized void createOnce(Database database, SqliteWriteBatchEngine batch) {
-    if (committed) {
-      return;
-    }
-    try {
-      if (batch == null) {
-        try (Connection connection = database.open(); WriteTxn transaction = new WriteTxn(connection)) {
-          create(connection);
-          transaction.commit();
-        }
-      } else {
-        batch.write(true, connection -> {
-          create(connection);
-          return null;
-        });
+  void ensureMentorProgress(Database database, SqliteWriteBatchEngine batch) {
+    mentorProgressTables.ensure(database, batch, connection -> {
+      P12FriendMentorService.ensureMentorProgressSchema(connection);
+      return null;
+    });
+  }
+
+  private static final class CommittedTables {
+    private volatile boolean committed;
+
+    void ensure(Database database, SqliteWriteBatchEngine batch, P12WaveStateDao.SqlWriteWork<Void> migration) {
+      if (!committed) {
+        createOnce(database, batch, migration);
       }
-      committed = true;
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-      throw new IllegalStateException("P12 schema commit interrupted", interrupted);
-    } catch (Exception failure) {
-      throw new IllegalStateException("P12 schema commit failed", failure);
+    }
+
+    private synchronized void createOnce(
+        Database database, SqliteWriteBatchEngine batch, P12WaveStateDao.SqlWriteWork<Void> migration) {
+      if (committed) {
+        return;
+      }
+      try {
+        if (batch == null) {
+          try (Connection connection = database.open(); WriteTxn transaction = new WriteTxn(connection)) {
+            migration.execute(connection);
+            transaction.commit();
+          }
+        } else {
+          batch.write(true, migration::execute);
+        }
+        committed = true;
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new IllegalStateException("P12 schema commit interrupted", interrupted);
+      } catch (Exception failure) {
+        throw new IllegalStateException("P12 schema commit failed", failure);
+      }
     }
   }
 

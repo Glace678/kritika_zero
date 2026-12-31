@@ -1,0 +1,270 @@
+{
+  "phase": 23,
+  "checkpoint": "CP022",
+  "status": "IN_PROGRESS_NOT_FINAL",
+  "station": "DESKTOP-A3D0FEB",
+  "utc": "2026-12-31T16:57:21.724857+00:00",
+  "source_parents": {
+    "kritika_zero": "ba5118712a7804380703c90bf8e9c83cd8a5e87d",
+    "kritika123": "593c8184a09410ff825330ac502ed81674b97425"
+  },
+  "baseline": {
+    "path": "docs/PHASE23_BASELINE.json",
+    "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
+    "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
+  },
+  "scope": "Checkpoint delta evidence, not final acceptance. No original third-party executable or physical-device claims. Missing gates are not passes.",
+  "gates": {
+    "M04_M05_M08_M09": {
+      "frozen_main_sloc": 476354,
+      "frozen_test_sloc": 503301,
+      "maximum_sloc_main_test": {
+        "main": 357265,
+        "test": 201320
+      },
+      "maximum_java_test_files": 180,
+      "server_java": {
+        "main": {
+          "files": 1882,
+          "sloc": 478950,
+          "physical_lines": 540449,
+          "over_450_sloc": 144,
+          "ordered_count_list_sha256": "b12cea0aeee0f2f539d58c0c8efad41d6792da28acf07b89ba13a6232f8663db"
+        },
+        "test": {
+          "files": 1427,
+          "sloc": 513979,
+          "physical_lines": 577100,
+          "over_450_sloc": 255,
+          "ordered_count_list_sha256": "cc8ae7249690d5824a771468525cbda35ccfcfd05f3a97313459509c7c8d236a"
+        }
+      },
+      "cp021_main_over450": 145,
+      "cp022_main_over450": 144,
+      "mentor_original_physical_lines": 1396,
+      "mentor_current_physical_lines": {
+        "P12FriendMentorService": 355,
+        "MentorApplications": 291,
+        "MentorBreaks": 354,
+        "MentorPartyProgress": 187,
+        "MentorRequests": 315,
+        "MentorSchema": 145
+      },
+      "status": "All global gates open. One fewer >450 main file; this split and rollback fixes increased SLOC. Both architecture maps updated."
+    },
+    "M10": {
+      "status": "FAIL; non-default trained archive only. Same migrated DB per side; no snapshot copying between warm restarts. Mapping/priming excluded.",
+      "medians_seconds": {
+        "cmd_s": {
+          "stock": 3.130531,
+          "candidate": 2.658957
+        },
+        "jvm_s": {
+          "stock": 2.796603,
+          "candidate": 2.385755
+        }
+      },
+      "warm_runs": [
+        {
+          "pair": 1,
+          "side": "stock",
+          "cmd_s": 3.134232,
+          "jvm_s": 2.86516
+        },
+        {
+          "pair": 1,
+          "side": "candidate",
+          "cmd_s": 2.603369,
+          "jvm_s": 2.326964
+        },
+        {
+          "pair": 2,
+          "side": "candidate",
+          "cmd_s": 2.658957,
+          "jvm_s": 2.385755
+        },
+        {
+          "pair": 2,
+          "side": "stock",
+          "cmd_s": 3.130531,
+          "jvm_s": 2.769703
+        },
+        {
+          "pair": 3,
+          "side": "stock",
+          "cmd_s": 3.055463,
+          "jvm_s": 2.796603
+        },
+        {
+          "pair": 3,
+          "side": "candidate",
+          "cmd_s": 3.123169,
+          "jvm_s": 2.847111
+        }
+      ],
+      "trained_archive_bytes": 21364736,
+      "trained_archive_sha256": "8f6803b79fba854c5a210101b4b57adcc40b63202cd027dfe28dbe37790feeda",
+      "source": "CP021 normal launcher and JAR. Separate instrumented JVM proved that the specific dynamic archive regions were mapped."
+    },
+    "M12": {
+      "status": "OPEN",
+      "authenticated_roles_initial_preflight": 0,
+      "note": "Existing first-party QA client was refused at ordinary credential validation; no check disabled, no ten-role RSS or leakage pass. Running zero-session idle measurement is separate."
+    },
+    "M13": {
+      "status": "FAIL; no javac flags adopted",
+      "tier1_median_seconds": {
+        "stock": 29.969884499994805,
+        "feature": 38.0801855000027
+      },
+      "parallel_gc_median_seconds": {
+        "stock": 30.86416520000057,
+        "feature": 29.93239999999787
+      },
+      "scope": "Three pairs, equivalent full class/archive member manifests. Not the immutable original-main comparison."
+    },
+    "M14": {
+      "status": "PASS for public mentor stage-clear only; global M14 open.",
+      "three_pair_raw_counts": [
+        {
+          "pair": 1,
+          "version": "stock",
+          "public_calls": 48,
+          "schema_metadata": 96,
+          "ddl": 432,
+          "points": 25,
+          "receipts": 25
+        },
+        {
+          "pair": 1,
+          "version": "feature",
+          "public_calls": 48,
+          "schema_metadata": 0,
+          "ddl": 0,
+          "points": 25,
+          "receipts": 25
+        },
+        {
+          "pair": 2,
+          "version": "feature",
+          "public_calls": 48,
+          "schema_metadata": 0,
+          "ddl": 0,
+          "points": 25,
+          "receipts": 25
+        },
+        {
+          "pair": 2,
+          "version": "stock",
+          "public_calls": 48,
+          "schema_metadata": 96,
+          "ddl": 432,
+          "points": 25,
+          "receipts": 25
+        },
+        {
+          "pair": 3,
+          "version": "stock",
+          "public_calls": 48,
+          "schema_metadata": 96,
+          "ddl": 432,
+          "points": 25,
+          "receipts": 25
+        },
+        {
+          "pair": 3,
+          "version": "feature",
+          "public_calls": 48,
+          "schema_metadata": 0,
+          "ddl": 0,
+          "points": 25,
+          "receipts": 25
+        }
+      ],
+      "integrated_jar_sha256": "d41cd26644f80f5570fff91cd2cd68975a42ab6f539c596e18e341562fa628c6",
+      "independent_integrated_schema_ddl_points_receipts": [
+        0,
+        0,
+        25,
+        25
+      ],
+      "notes": "Real prior false-success on zero-row credit and missing persisted receipt now rolls back. Successful retry credits once. Fresh standalone and batch-WAL migration rollback/retry passed. Existing guild/mentor suite passed 80 assertions."
+    },
+    "M17": "Not complete; original XML untouched.",
+    "M19_M20_M21": {
+      "status": "New cloth evidence is functional only. No new G19/G54 timing or GPU/native acoustic claim. CP016 original M21 proof remains in baseline.",
+      "fps": [
+        30,
+        60,
+        120,
+        144,
+        240
+      ],
+      "frames_per_launch": 1188,
+      "native_processes": 12,
+      "full_trajectories_equal": true,
+      "changed_one_state_returncodes": {
+        "stock-normal": 1,
+        "stock-optimized": 0,
+        "feature-normal": 1,
+        "feature-optimized": 1
+      },
+      "dll_sha256": {
+        "native": "a8356be02b17dcd2361ff6564a38d5ffb9b81738f4009e73a3841998c087389f",
+        "candidate": "7631242ece6dcf7b49e1d1b819d555695b164f85d4ff02141c89b6eafa1daa6d"
+      }
+    },
+    "M24": "Each completed checkpoint has checkpoints/CPnnn/pair-receipt.json. This pre-commit index does not claim a future push."
+  },
+  "raw_artifact_root": "D:/KritikaWork/p23-validation",
+  "receipts": {
+    "cp022-mentor/milestones.json": {
+      "sha256": "2c876dd3b940867f35106e0eaf4f1313fa7205d5bab43b03c203372760c5030b",
+      "bytes": 588
+    },
+    "cp022-mentor/cold-migrations/result.json": {
+      "sha256": "1adcbc9a617b7668ba040880ee3d880851840e547ac4325888c24b951248a7da",
+      "bytes": 941
+    },
+    "cp022-mentor/trace/counts.json": {
+      "sha256": "682aed51913401cf678a52037952bab4deb002c3d25a925431fe17141bb636ab",
+      "bytes": 1544
+    },
+    "cp022-mentor/trace/final-integrated.json": {
+      "sha256": "672d5c5009cc407f08eff3635c9bd4788729411a9aa575288ea6ac092293b4c9",
+      "bytes": 390
+    },
+    "cp022-mentor/integrated/result.json": {
+      "sha256": "45f313c53b1c40a5ddf708df1c66d1d2d647c32e232de85ec7f478efff7ae1eb",
+      "bytes": 2864
+    },
+    "cp022-ownedsrc-sloc/current.json": {
+      "sha256": "a86fc7e241dbc7b34c9ac074dbf29d39e97602ae7d09f0668472f997b992792e",
+      "bytes": 863
+    },
+    "cp022-fabric-windows/proof.json": {
+      "sha256": "b85515f410f5185ca62cd787342b83e74b7148bd148f1d5bdfec8c745660df00",
+      "bytes": 3367
+    },
+    "cp022-fabric-windows/optimized.json": {
+      "sha256": "a0e3739321e477c603fa6a5f319ff1d897eb98f7e00c3f4d6ee9597b4fe3d96e",
+      "bytes": 525
+    },
+    "cp022-cds-verified/run.json": {
+      "sha256": "dda7d3328fed6e22ebf7d493ec065c2543e5ae4666c79f516862a79d9b26c0aa",
+      "bytes": 12714
+    },
+    "cp022-javac-tier1/full.json": {
+      "sha256": "9153768c2e8f30778e2f5dce2ae12780df75be5baa6d4c20d7256df841940322",
+      "bytes": 4578
+    },
+    "cp022-javac-throughput/full.json": {
+      "sha256": "5e66dc1e22fe37d71aede6e9bec3e2ac99017bf3bf61d34941191a8e137a7a0c",
+      "bytes": 4600
+    },
+    "cp022-ten-normal-roles/result.json": {
+      "sha256": "f03ad4eead8f522a26ee3071cf1bb88d04012a8decf83be351276dc1725ec7b1",
+      "bytes": 621
+    }
+  }
+}
