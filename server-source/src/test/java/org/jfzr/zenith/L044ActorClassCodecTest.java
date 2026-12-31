@@ -143,6 +143,24 @@ public final class L044ActorClassCodecTest {
     byte[] sameClass = ActorClassCodec.promotedClass(original, "WARRIOR", "WARRIOR");
     assertTrue(sameClass == original, "same-class promotion should return original reference");
 
+    expectIllegalArg(
+        "D12 same-class rejects 8B garbage payload",
+        () -> ActorClassCodec.promotedClass(new byte[8], "WARRIOR", "WARRIOR"));
+    byte[] identityOnlyGarbage =
+        new PacketWriter()
+            .u64(0x0102030405060708L)
+            .bytes(RoleListBuilder.wstr("Hero"))
+            .bytes(RoleListBuilder.wstr("Guild"))
+            .bytes(new byte[16])
+            .toByteArray();
+    expectIllegalArg(
+        "D12 same-class rejects frame missing 44B scalar anchor",
+        () -> ActorClassCodec.promotedClass(identityOnlyGarbage, "WARRIOR", "WARRIOR"));
+    byte[] unanchoredSameClass = buildActorFrame("Hero", "Guild", 18, "ROGUE", smuggledOldClass);
+    expectIllegalArg(
+        "D12 same-class rejects frame without anchored target ClassType",
+        () -> ActorClassCodec.promotedClass(unanchoredSameClass, "WARRIOR", "WARRIOR"));
+
     byte[] promoted = ActorClassCodec.promotedClass(original, "WARRIOR", "BERSERKER");
     assertEquals(originalClassOffset, ActorClassCodec.classTypeOffset(promoted, "BERSERKER"), "promoted ClassType offset preserved");
     assertEquals(-1, ActorClassCodec.classTypeOffset(promoted, "WARRIOR"), "old anchored ClassType replaced while trailing copy ignored");

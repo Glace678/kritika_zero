@@ -6,13 +6,17 @@
 
 package org.jfzr.zenith;
 
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
 import org.jfzr.data.dao.CharacterPromotionDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ClassPromotionSync;
+import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
 
 public final class L044ClassPromotionSyncTest {
   private L044ClassPromotionSyncTest() {}
@@ -23,6 +27,8 @@ public final class L044ClassPromotionSyncTest {
     verifyCpm3LengthLimitAndUtf16Accepted();
     verifyCpm4SameClassSelfPromotionRejected();
     verifyCpm5PublishGuardsAndDeadOverloadRemoved();
+    verifyD13NegativeClassTypeAndZeroAllowed();
+    verifyD14QuickSlotNullPayloadGuard();
     verifyWireLayoutAndRoundTrip();
     verifyTruncatedAndTrailingBytesRejected();
     verifyCorruptedWireFieldsRejected();
@@ -89,6 +95,58 @@ public final class L044ClassPromotionSyncTest {
       throw new AssertionError("Dead overload skillLevel(byte[], String, int, int, int) must be removed");
     } catch (NoSuchMethodException expected) {
       // Confirmed removed.
+    }
+  }
+
+  private static void verifyD13NegativeClassTypeAndZeroAllowed() {
+    expectIllegalArg(
+        "D13 negative oldType",
+        () -> ClassPromotionSync.publish(null, null, change("WARRIOR", "WARRIOR_ADV", -1, 2, 10, 12)));
+    expectIllegalArg(
+        "D13 negative newType",
+        () -> ClassPromotionSync.publish(null, null, change("WARRIOR", "WARRIOR_ADV", 1, -1, 10, 12)));
+    expectIllegalArg(
+        "D13 both negative types",
+        () -> ClassPromotionSync.publish(null, null, change("WARRIOR", "WARRIOR_ADV", -2, -1, 10, 12)));
+
+    try {
+      ClassPromotionSync.publish(null, null, change("WARRIOR", "WARRIOR_ADV", 0, 1, 10, 12));
+      throw new AssertionError("Expected IllegalArgumentException for null gameContext with oldType=0");
+    } catch (IllegalArgumentException expected) {
+      require(
+          "gameContext and clientSession must not be null".equals(expected.getMessage()),
+          "D13 oldType=0 should pass classType validation and fail only on null context, got: "
+              + expected.getMessage());
+    }
+  }
+
+  private static void verifyD14QuickSlotNullPayloadGuard() {
+    try {
+      Method quickSlotPacket =
+          ClassPromotionSync.class.getDeclaredMethod("quickSlotPacket", Integer.class, String.class);
+      quickSlotPacket.setAccessible(true);
+      Method sendQuickSlot =
+          ClassPromotionSync.class.getDeclaredMethod(
+              "sendQuickSlot", GameContext.class, Session.class, Integer.class, String.class);
+      sendQuickSlot.setAccessible(true);
+
+      require(quickSlotPacket.invoke(null, null, null) == null, "D14 null slot must yield null packet");
+      require(quickSlotPacket.invoke(null, 0, null) == null, "D14 slot=0 must yield null packet");
+      require(quickSlotPacket.invoke(null, -1, "SKILL_A") == null, "D14 slot=-1 must yield null packet");
+
+      sendQuickSlot.invoke(null, null, null, null, null);
+      sendQuickSlot.invoke(null, null, null, 0, null);
+      sendQuickSlot.invoke(null, null, null, -3, "SKILL_A");
+
+      Packet clearValidSlot = (Packet) quickSlotPacket.invoke(null, 1, null);
+      require(clearValidSlot != null && clearValidSlot.opcode() == 6267, "D14 slot=1 clear opcode=6267");
+      require(clearValidSlot.body() != null && clearValidSlot.body().length > 0, "D14 slot=1 clear non-empty body");
+
+      Packet bindValidSlot = (Packet) quickSlotPacket.invoke(null, 2, "SKILL_A");
+      require(bindValidSlot != null && bindValidSlot.opcode() == 6267, "D14 slot=2 bind opcode=6267");
+      require(bindValidSlot.body() != null && bindValidSlot.body().length > 0, "D14 slot=2 bind non-empty body");
+    } catch (ReflectiveOperationException e) {
+      throw new AssertionError("D14 quick-slot reflection verification failed", e);
     }
   }
 

@@ -132,6 +132,9 @@ public final class NativeScalarCodec {
   }
 
   public static Map<String, Object> decode(Packet packet) {
+    if (packet == null || packet.body() == null) {
+      throw new IllegalArgumentException("Packet and body must not be null");
+    }
     NativeScalarCodec.Schema currentSchema = schema(packet.opcode());
     PacketReader packetReader = new PacketReader(packet.body());
     LinkedHashMap orderedLookup = new LinkedHashMap();
