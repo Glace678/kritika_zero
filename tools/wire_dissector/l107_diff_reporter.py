@@ -1,35 +1,59 @@
 # 【模块职责】串联方向消歧、0x73DE 解包与 RawLzma 解压，执行逐字节 SHA-256 锁死并渲染终端红蓝/纯文本/JSON Diff 报告。
 # 【上游入口与下游输出】接收双端原始帧序列，输出含容器路径、精确偏移与前后 16 字节上下文的回归定位报告。
 # 【线程模型与不变量】无状态纯比对管线；任何解压失败或防炸弹超限均显式标记帧失败，严禁静默跳过比对。
-# 【安全修改指南（供人类与轻量 AI 阅读）】调整上下文窗口或输出格式后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_*.py" -v。
+# 【安全修改指南（供人类与轻量 AI 阅读）】调整上下文窗口或输出格式后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_dissector.py" -v。
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
 
-from .l107_container_codec import ContainerFrameError, NormalizedFrame, unwrap_frame
-from .l107_diff_render import (
-    ANSI_BLUE,
-    ANSI_BOLD_BLUE,
-    ANSI_BOLD_RED,
-    ANSI_CYAN,
-    ANSI_GREEN,
-    ANSI_RED,
-    ANSI_RESET,
-    ANSI_YELLOW,
-    render_ansi,
-    render_json,
-    render_text,
-)
-from .l107_opcode_registry import OpcodeRegistry, OpcodeResolution, normalize_direction
-from .l107_raw_lzma import (
-    DEFAULT_MAX_DECOMPRESS_BYTES,
-    DEFAULT_MAX_EXPANSION_RATIO,
-    RawLzmaError,
-    extract_lzma_plaintext,
-    is_lzma_opcode,
-)
+try:
+    from .l107_container_codec import ContainerFrameError, NormalizedFrame, unwrap_frame
+    from .l107_diff_render import (
+        ANSI_BLUE,
+        ANSI_BOLD_BLUE,
+        ANSI_BOLD_RED,
+        ANSI_CYAN,
+        ANSI_GREEN,
+        ANSI_RED,
+        ANSI_RESET,
+        ANSI_YELLOW,
+        render_ansi,
+        render_json,
+        render_text,
+    )
+    from .l107_opcode_registry import OpcodeRegistry, OpcodeResolution, normalize_direction
+    from .l107_raw_lzma import (
+        DEFAULT_MAX_DECOMPRESS_BYTES,
+        DEFAULT_MAX_EXPANSION_RATIO,
+        RawLzmaError,
+        extract_lzma_plaintext,
+        is_lzma_opcode,
+    )
+except ImportError:
+    from l107_container_codec import ContainerFrameError, NormalizedFrame, unwrap_frame
+    from l107_diff_render import (
+        ANSI_BLUE,
+        ANSI_BOLD_BLUE,
+        ANSI_BOLD_RED,
+        ANSI_CYAN,
+        ANSI_GREEN,
+        ANSI_RED,
+        ANSI_RESET,
+        ANSI_YELLOW,
+        render_ansi,
+        render_json,
+        render_text,
+    )
+    from l107_opcode_registry import OpcodeRegistry, OpcodeResolution, normalize_direction
+    from l107_raw_lzma import (
+        DEFAULT_MAX_DECOMPRESS_BYTES,
+        DEFAULT_MAX_EXPANSION_RATIO,
+        RawLzmaError,
+        extract_lzma_plaintext,
+        is_lzma_opcode,
+    )
 
 DEFAULT_CONTEXT_BYTES = 16
 

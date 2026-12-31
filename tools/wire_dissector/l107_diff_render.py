@@ -1,7 +1,7 @@
 # 【模块职责】将 DiffReport 渲染为终端 ANSI 红蓝高亮、纯文本与机器可读 JSON 报告，展示偏移与前后 16 字节上下文。
 # 【上游入口与下游输出】被 l107_diff_reporter 调用并再导出，纯格式化渲染不修改任何原始报告对象。
 # 【线程模型与不变量】无共享可变状态；红（预期）蓝（实测）高亮严格标记首个差异字节偏移与长度变化。
-# 【安全修改指南（供人类与轻量 AI 阅读）】调整展示格式后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_*.py" -v。
+# 【安全修改指南（供人类与轻量 AI 阅读）】调整展示格式后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_dissector.py" -v。
 
 from __future__ import annotations
 
@@ -9,7 +9,10 @@ import json
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .l107_diff_reporter import DiffReport, FrameDiff
+    try:
+        from .l107_diff_reporter import DiffReport, FrameDiff
+    except ImportError:
+        from l107_diff_reporter import DiffReport, FrameDiff
 
 ANSI_RESET = "\x1b[0m"
 ANSI_RED = "\x1b[31m"

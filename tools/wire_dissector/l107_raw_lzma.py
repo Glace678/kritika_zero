@@ -1,7 +1,7 @@
 # 【模块职责】基于标准库 lzma 实现 RawLzmaCodec 无头解压、0x0867 与 5 帧事件配置拆包及 4 MiB/64x 防炸弹拦截。
 # 【上游入口与下游输出】对齐 RawLzmaCodec.java、LoginProtocolCodec.java 与 EventConfigurationCodec.java，向红蓝 Diff 管线输出明文。
 # 【线程模型与不变量】纯函数无共享状态；分块流式解压严守 4 MiB 与 64x 硬限，任何解压失败或超限均显式抛错，禁止吞错。
-# 【安全修改指南（供人类与轻量 AI 阅读）】调整防炸弹阈值或封装头布局后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_*.py" -v。
+# 【安全修改指南（供人类与轻量 AI 阅读）】调整防炸弹阈值或封装头布局后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_dissector.py" -v。
 
 from __future__ import annotations
 

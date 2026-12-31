@@ -10,7 +10,10 @@ from datetime import datetime
 import re
 import struct
 
-from l107_wire_primitives import apple_microseconds
+try:
+    from .l107_wire_primitives import apple_microseconds
+except ImportError:
+    from l107_wire_primitives import apple_microseconds
 
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"

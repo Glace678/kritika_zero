@@ -1,16 +1,25 @@
 # 【模块职责】验证方向感知 Opcode 消歧、0x73DE 容器解包、RawLzma 防炸弹解压与红蓝 Diff 报告器的全部验收项。
 # 【上游入口与下游输出】独立运行 unittest，覆盖 opcodes.csv 18 组碰撞、心跳剥离、0x0867/5 帧事件配置与 1 bit 回归定位。
 # 【线程模型与不变量】无外部依赖且只读仓库 opcodes.csv，所有测试夹具在内存中构造，不写盘、不污染仓库状态。
-# 【安全修改指南（供人类与轻量 AI 阅读）】运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_*.py" -v 执行全量验证。
+# 【安全修改指南（供人类与轻量 AI 阅读）】单测运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_dissector.py" -v；全套 L107 含 pytest 套件请运行 pytest -v tools/wire_dissector/test_l107_golden_replay_runner.py tools/wire_dissector/l107_test_suite.py tools/wire_dissector/l107_test_dissector.py。
 
 from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 import struct
+import sys
 import unittest
 
-from tools.wire_dissector.l107_container_codec import (
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from tools.wire_dissector.l107_container_codec import (  # noqa: E402
     HASH_COMPRESSED,
     HASH_NETSTREAM,
     OP_HEARTBEAT,
@@ -18,7 +27,7 @@ from tools.wire_dissector.l107_container_codec import (
     unpack_stream,
     unwrap_frame,
 )
-from tools.wire_dissector.l107_diff_reporter import (
+from tools.wire_dissector.l107_diff_reporter import (  # noqa: E402
     ANSI_BLUE,
     ANSI_RED,
     FrameInput,
@@ -27,8 +36,8 @@ from tools.wire_dissector.l107_diff_reporter import (
     render_json,
     render_text,
 )
-from tools.wire_dissector.l107_opcode_registry import OpcodeRegistry
-from tools.wire_dissector.l107_raw_lzma import (
+from tools.wire_dissector.l107_opcode_registry import OpcodeRegistry  # noqa: E402
+from tools.wire_dissector.l107_raw_lzma import (  # noqa: E402
     DEFAULT_ACCOUNT_OPTION_PROPS,
     EVENT_CONFIG_FIELDS,
     OPCODE_ACCOUNT_OPTION,
