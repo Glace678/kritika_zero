@@ -290,6 +290,25 @@ public final class EnhanceService {
     }
   }
 
+  public static void assertNoActiveTradeEscrow(Connection connection, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_trade_escrow")) {
+      return;
+    }
+    String sql =
+        "SELECT 1 FROM p12_trade_escrow"
+            + " WHERE state IN ('OPEN','LOCKED') AND (initiator_id=? OR partner_id=?) LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          throw new IllegalArgumentException("Active trade escrow blocks enhancement");
+        }
+      }
+    }
+  }
+
   private Attempt applyLocked(
       Connection connection,
       Statement tx,
@@ -301,6 +320,7 @@ public final class EnhanceService {
       String stoneId,
       boolean worn)
       throws SQLException {
+    assertNoActiveTradeEscrow(connection, id);
     boolean soloEnabled = db.solo().enabled();
     UpgradeTarget target = readTarget(connection, id, tab, slot, worn);
     EarnedMaterial material =

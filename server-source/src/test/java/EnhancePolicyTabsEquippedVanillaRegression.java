@@ -72,6 +72,8 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
       testCrossTabSameSlotResolution(tempDir);
       testEquippedEnhancePushes4BE3(tempDir);
       testVanillaModeNonSilent18AE(tempDir);
+      testActiveTradeEscrowBlocksEnhancement(tempDir);
+      testMinimalSchemaWithoutTradeEscrowTableAllowed(tempDir);
       System.out.println("ALL ENHANCE POLICY/TABS/EQUIPPED/VANILLA REGRESSION CHECKS PASSED");
     } finally {
       try (var walk = Files.walk(tempDir)) {
@@ -310,6 +312,101 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
       }
     }
     System.out.println("PASS [5/5]: vanilla mode Enhance.lua fee + non-silent 0x18AE response");
+  }
+
+  private static void seedTradeEscrowSchema(Database db) throws Exception {
+    exec(db, "CREATE TABLE p12_trade_escrow("
+        + "trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, partner_id INTEGER NOT NULL,"
+        + " gold_a INTEGER NOT NULL, gold_b INTEGER NOT NULL, dia_a INTEGER NOT NULL DEFAULT 0,"
+        + " dia_b INTEGER NOT NULL DEFAULT 0, items_a TEXT NOT NULL DEFAULT '',"
+        + " items_b TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+    exec(db, "INSERT INTO game_character VALUES(2, 5000000)");
+    exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
+        + "(210,2,0,0,7201,0,'Sword_A',1,'LEGENDARY',100.0,1,0,0,10),"
+        + "(214,2,4,4,7205,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,50,0,1,0),"
+        + "(215,2,5,5,7206,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,10,0,1,0),"
+        + "(216,2,6,6,7207,0,'Event_Bind_ProtectScroll',7,'RARE',0.0,10,0,1,0)");
+  }
+
+  private static boolean throwsIllegalArgument(ThrowingRunnable action) throws Exception {
+    try {
+      action.run();
+      return false;
+    } catch (IllegalArgumentException expected) {
+      return true;
+    }
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  private static void testActiveTradeEscrowBlocksEnhancement(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("trade-escrow-block.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedMinimalDb(db, 10, "LEGENDARY", 70);
+      seedTradeEscrowSchema(db);
+      exec(db, "INSERT INTO p12_trade_escrow VALUES('tr-1',1,2,0,100000,0,0,'10','','LOCKED',1000)");
+
+      // 用例 1：LOCKED 交易发起方裸强化拦截，禁止降级或扣费扣料
+      var svc = new EnhanceService(db, new FixedRng(9999));
+      check(throwsIllegalArgument(() -> svc.apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL)),
+          "LOCKED trade initiator bare enhance must throw IllegalArgumentException");
+      check(queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10") == 10
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == 50
+          && queryLong(db, "SELECT gold FROM game_character WHERE id=1") == 5000000,
+          "LOCKED trade initiator weapon/stone/gold must remain unchanged");
+
+      // 用例 2：OPEN 交易参与方符文与保护强化拦截
+      exec(db, "UPDATE p12_trade_escrow SET state='OPEN' WHERE trade_id='tr-1'");
+      check(throwsIllegalArgument(() -> EnhanceSync.applyWithRunes(
+          db, 2, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1, 6, 1), true, new FixedRng(9999), List.of())),
+          "OPEN trade partner rune enhance must throw IllegalArgumentException");
+      check(queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=210") == 10
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=214") == 50
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=215") == 10
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=216") == 10
+          && queryLong(db, "SELECT gold FROM game_character WHERE id=2") == 5000000,
+          "OPEN trade partner weapon/stone/runes/gold must remain unchanged");
+
+      // 用例 3：交易终态 COMMITTED 与 ROLLED_BACK 放行
+      exec(db, "UPDATE p12_trade_escrow SET state='COMMITTED' WHERE trade_id='tr-1'");
+      var bareAfterCommit = new EnhanceService(db, new FixedRng(0))
+          .apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+      check(bareAfterCommit.improved() && bareAfterCommit.level() == 11
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == 49
+          && queryLong(db, "SELECT gold FROM game_character WHERE id=1") < 5000000,
+          "COMMITTED trade must allow bare enhance");
+
+      exec(db, "UPDATE p12_trade_escrow SET state='ROLLED_BACK' WHERE trade_id='tr-1'");
+      var runeAfterRollback = EnhanceSync.applyWithRunes(
+          db, 2, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(0), List.of());
+      check(runeAfterRollback.attempt().improved() && runeAfterRollback.attempt().level() == 11
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=214") == 49
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=215") == 9
+          && queryLong(db, "SELECT gold FROM game_character WHERE id=2") < 5000000,
+          "ROLLED_BACK trade must allow rune enhance");
+    }
+    System.out.println("PASS [6/7]: active trade escrow (OPEN/LOCKED) blocks bare & rune enhance; terminal states allow");
+  }
+
+  private static void testMinimalSchemaWithoutTradeEscrowTableAllowed(Path tempDir) throws Exception {
+    // 用例 4：无 p12_trade_escrow 表的精简库兼容
+    Path dbPath = tempDir.resolve("no-trade-table.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedMinimalDb(db, 0, "LEGENDARY", 70);
+      var bare = new EnhanceService(db, new FixedRng(0))
+          .apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+      var rune = EnhanceSync.applyWithRunes(
+          db, 1, 0, 1, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(0), List.of());
+      check(bare.improved() && bare.level() == 1 && rune.attempt().improved() && rune.attempt().level() == 1,
+          "minimal schema without p12_trade_escrow must allow bare and rune enhancement");
+    }
+    System.out.println("PASS [7/7]: minimal schema without p12_trade_escrow table remains compatible");
   }
 
   private static byte[] buildEnhancePacket(
