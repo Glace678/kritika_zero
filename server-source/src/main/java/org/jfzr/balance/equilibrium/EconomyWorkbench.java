@@ -13,6 +13,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import org.jfzr.balance.WorldTuning;
 
 /**
  * Offline administrator entry point. An analysis snapshot and deployment profile produce
@@ -48,6 +49,7 @@ public final class EconomyWorkbench {
         }
         int pity = configInt(config, "loot.pity-limit");
         int bias = configInt(config, "loot.smart-percent");
+        WorldTuning.validateLootTuning(bias, pity);
         long planningStart = System.nanoTime();
         EconomyPlan.Plan plan = EconomyPlan.solve(inputs, pity, bias);
         long simulationStart = System.nanoTime();

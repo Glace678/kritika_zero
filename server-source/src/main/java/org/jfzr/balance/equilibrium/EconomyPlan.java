@@ -7,6 +7,8 @@ package org.jfzr.balance.equilibrium;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
+import org.jfzr.balance.WorldTuning;
 
 /**
  * Advises on one fixed, 12–15 hour solo career scenario; does not mutate the server.
@@ -119,6 +121,8 @@ public final class EconomyPlan {
     }
 
     public static Plan solve(CareerInputs inputs, int configuredLootPity, int configuredOwnBias) {
+        Objects.requireNonNull(inputs, "inputs");
+        WorldTuning.validateLootTuning(configuredOwnBias, configuredLootPity);
         Program program = new Program();
         List<Anchor> anchors = new ArrayList<>();
         int seconds = 0;
