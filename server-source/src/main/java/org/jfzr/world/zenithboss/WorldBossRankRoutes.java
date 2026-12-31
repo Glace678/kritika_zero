@@ -41,8 +41,9 @@ public final class WorldBossRankRoutes {
   private static final Logger log = LoggerFactory.getLogger(WorldBossRankRoutes.class);
   private static final long PAGE_SIZE = 10L;
   private static final Object CATALOG_LOCK = new Object();
-  private static volatile Path cachedCatalogRoot;
-  private static volatile Optional<WorldBossCatalog> cachedCatalog = Optional.empty();
+  private static volatile CatalogSnapshot cachedCatalog;
+
+  private record CatalogSnapshot(Path root, Optional<WorldBossCatalog> catalog) {}
 
   private record GuildRankSummary(int rank, long totalGuilds, long contribution) {}
 
