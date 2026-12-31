@@ -249,7 +249,32 @@ public final class P12SocialService {
       org.slf4j.LoggerFactory.getLogger(P12SocialService.class);
 
   public static org.jfzr.economy.TradeTransactionService tradeService(org.jfzr.data.Database db) {
-    return new org.jfzr.economy.TradeTransactionService(db);
+    return socialPresenceLookup == NOOP_PRESENCE
+        ? new org.jfzr.economy.TradeTransactionService(db)
+        : new org.jfzr.economy.TradeTransactionService(db, P12SocialService::validateSameTownPresence);
+  }
+
+  private static void validateSameTownPresence(long initiatorId, long targetId) {
+    SocialPresenceLookup lookup = socialPresenceLookup;
+    if (lookup == NOOP_PRESENCE) {
+      return;
+    }
+    if (initiatorId <= 0L || targetId <= 0L
+        || initiatorId > Integer.MAX_VALUE || targetId > Integer.MAX_VALUE) {
+      throw new IllegalArgumentException("Invalid trade presence participant");
+    }
+    Optional<OnlineCharacterPresence> initiator = lookup.findOnlineCharacter((int) initiatorId);
+    Optional<OnlineCharacterPresence> target = lookup.findOnlineCharacter((int) targetId);
+    if (initiator == null || target == null || initiator.isEmpty() || target.isEmpty()) {
+      throw new IllegalArgumentException("Trade participant is offline");
+    }
+    OnlineCharacterPresence initPresence = initiator.get();
+    OnlineCharacterPresence targetPresence = target.get();
+    if (initPresence.currentStageId().isBlank()
+        || !initPresence.currentStageId().equals(targetPresence.currentStageId())
+        || !initPresence.channelId().equals(targetPresence.channelId())) {
+      throw new IllegalArgumentException("Trade target is not in same channel and town");
+    }
   }
 
   public static void onCharacterDisconnect(org.jfzr.data.Database db, long characterId) {

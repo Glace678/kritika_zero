@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -100,6 +101,7 @@ public final class PhaseDEconomyRegression {
       testTradeDisconnectAutoCancel(db);
       testTradeConcurrentInviteAntiOverwrite(db);
       testTradeTargetValidationAndPendingTargetCancel(db);
+      testTradeTargetPresenceValidation(db);
       testTradeTimeoutAutoSweep(db);
       testFullBagPartialStackTradeRefund(db);
       testFullBagEquipmentRefundToMail(db);
@@ -1779,6 +1781,104 @@ public final class PhaseDEconomyRegression {
     var aliceRetry = svc.beginTrade(1L, "Bob");
     check("PENDING".equals(aliceRetry.status()), "target unblocked after pending target disconnect");
     svc.cancelTrade(2L, aliceRetry.tradeId());
+  }
+
+  private static void testTradeTargetPresenceValidation(Database db) throws Exception {
+    var dao = new P12WaveStateDao(db);
+    byte[] targetBob = encodeWideString("Bob");
+    var prevLookup = P12SocialService.socialPresenceLookup();
+    var onlineMap = new HashMap<Integer, P12SocialService.OnlineCharacterPresence>();
+    try {
+      P12SocialService.setSocialPresenceLookup(
+          new P12SocialService.SocialPresenceLookup() {
+            @Override
+            public Optional<P12SocialService.OnlineCharacterPresence> findOnlineCharacter(
+                int characterId) {
+              return Optional.ofNullable(onlineMap.get(characterId));
+            }
+
+            @Override
+            public boolean isAccountOnline(long accountId) {
+              return !onlineMap.isEmpty();
+            }
+          });
+
+      // 1. 目标离线：beginTrade 抛 IllegalArgumentException，delegateLiveTrade 返回 Result=1，不落库 PENDING。
+      onlineMap.put(1, new P12SocialService.OnlineCharacterPresence(
+          1, "CH-01", "Channel 1", "Village_01", 101, false, 0));
+      var liveSvc = P12SocialService.tradeService(db);
+      expectIllegalArg(() -> liveSvc.beginTrade(1L, "Bob"), "offline target rejected");
+      var offlineRes = new HashMap<String, Object>();
+      P12SocialService.delegateLiveTrade(
+          dao, 1, "Alice", P12SocialService.OP_TRADE_BEGIN, targetBob, offlineRes);
+      check(Integer.valueOf(1).equals(offlineRes.get("Result")), "live offline target returns Result=1");
+      check(scalar(db, "SELECT count(*) FROM trade_sessions WHERE initiator_id=1 AND status='PENDING'") == 0L,
+          "offline target writes no pending row");
+
+      // 2. 目标不同频道（同城镇）：拒绝且不落库 PENDING。
+      onlineMap.put(2, new P12SocialService.OnlineCharacterPresence(
+          2, "CH-02", "Channel 2", "Village_01", 101, false, 0));
+      expectIllegalArg(() -> liveSvc.beginTrade(1L, "Bob"), "different channelId target rejected");
+      var diffChRes = new HashMap<String, Object>();
+      P12SocialService.delegateLiveTrade(
+          dao, 1, "Alice", P12SocialService.OP_TRADE_BEGIN, targetBob, diffChRes);
+      check(Integer.valueOf(1).equals(diffChRes.get("Result")), "different channelId returns Result=1");
+      check(scalar(db, "SELECT count(*) FROM trade_sessions WHERE initiator_id=1 AND status='PENDING'") == 0L,
+          "different channelId writes no pending row");
+
+      // 3. 目标不同城镇（同频道）：拒绝且不落库 PENDING。
+      onlineMap.put(2, new P12SocialService.OnlineCharacterPresence(
+          2, "CH-01", "Channel 1", "Village_02", 102, false, 0));
+      expectIllegalArg(() -> liveSvc.beginTrade(1L, "Bob"), "different currentStageId target rejected");
+      var diffStageRes = new HashMap<String, Object>();
+      P12SocialService.delegateLiveTrade(
+          dao, 1, "Alice", P12SocialService.OP_TRADE_BEGIN, targetBob, diffStageRes);
+      check(Integer.valueOf(1).equals(diffStageRes.get("Result")), "different currentStageId returns Result=1");
+      check(scalar(db, "SELECT count(*) FROM trade_sessions WHERE initiator_id=1 AND status='PENDING'") == 0L,
+          "different currentStageId writes no pending row");
+
+      // 4. 双方 currentStageId 为空：拒绝且不落库 PENDING。
+      onlineMap.put(1, new P12SocialService.OnlineCharacterPresence(
+          1, "CH-01", "Channel 1", "", 0, false, 0));
+      onlineMap.put(2, new P12SocialService.OnlineCharacterPresence(
+          2, "CH-01", "Channel 1", "", 0, false, 0));
+      expectIllegalArg(() -> liveSvc.beginTrade(1L, "Bob"), "blank currentStageId rejected");
+      check(scalar(db, "SELECT count(*) FROM trade_sessions WHERE initiator_id=1 AND status='PENDING'") == 0L,
+          "blank currentStageId writes no pending row");
+
+      // 5. 同频道同城镇在线目标：建单成功。
+      onlineMap.put(1, new P12SocialService.OnlineCharacterPresence(
+          1, "CH-01", "Channel 1", "Village_01", 101, false, 0));
+      onlineMap.put(2, new P12SocialService.OnlineCharacterPresence(
+          2, "CH-01", "Channel 1", "Village_01", 101, false, 0));
+      var okRes = new HashMap<String, Object>();
+      P12SocialService.delegateLiveTrade(
+          dao, 1, "Alice", P12SocialService.OP_TRADE_BEGIN, targetBob, okRes);
+      check(!Integer.valueOf(1).equals(okRes.get("Result")) && "Bob".equals(okRes.get("Target")),
+          "same channel and same town online target succeeds");
+      var pending = liveSvc.findPendingInviteForTarget("Bob");
+      check(pending != null && "PENDING".equals(pending.status()), "pending invite created for same-town target");
+      liveSvc.cancelTrade(1L, pending.tradeId());
+
+      // 6. 直接注入自定义 TargetPresenceValidator 同样在落库前生效。
+      var customSvc = new TradeTransactionService(db, (initId, targetId) -> {
+        throw new IllegalArgumentException("custom validator rejected " + initId + "->" + targetId);
+      });
+      expectIllegalArg(() -> customSvc.beginTrade(1L, "Bob"), "direct TargetPresenceValidator rejected");
+      check(scalar(db, "SELECT count(*) FROM trade_sessions WHERE initiator_id=1 AND status='PENDING'") == 0L,
+          "custom validator writes no pending row");
+    } finally {
+      P12SocialService.setSocialPresenceLookup(null);
+      if (prevLookup != P12SocialService.socialPresenceLookup()) {
+        P12SocialService.setSocialPresenceLookup(prevLookup);
+      }
+    }
+
+    // 7. 恢复 NOOP_PRESENCE 后离线单测向后兼容。
+    var fallbackSvc = P12SocialService.tradeService(db);
+    var noopPending = fallbackSvc.beginTrade(1L, "Bob");
+    check("PENDING".equals(noopPending.status()), "NOOP_PRESENCE keeps offline beginTrade compatible");
+    fallbackSvc.cancelTrade(1L, noopPending.tradeId());
   }
 
   private static void expectIllegalArg(ThrowingRunnable action, String label) throws Exception {

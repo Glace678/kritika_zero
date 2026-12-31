@@ -32,22 +32,37 @@ public final class TradeTransactionService {
   private static final int DIA_FEE_DIVISOR = 20;
   public static final long DEFAULT_PENDING_TTL_SEC = 60L;
   public static final long DEFAULT_OPEN_TTL_SEC = 300L;
+  @FunctionalInterface
+  public interface TargetPresenceValidator {
+    void validate(long initiatorId, long targetId);
+  }
+
   private final Database db;
   private final Clock clock;
   private final Long configuredCooldownMs;
+  private final TargetPresenceValidator targetPresenceValidator;
 
   public TradeTransactionService(Database db) {
-    this(db, Clock.systemUTC(), null);
+    this(db, Clock.systemUTC(), null, null);
+  }
+
+  public TradeTransactionService(Database db, TargetPresenceValidator targetPresenceValidator) {
+    this(db, Clock.systemUTC(), null, targetPresenceValidator);
   }
 
   public TradeTransactionService(Database db, Clock clock, long confirmCooldownMs) {
-    this(db, clock, Long.valueOf(Math.max(0L, confirmCooldownMs)));
+    this(db, clock, Long.valueOf(Math.max(0L, confirmCooldownMs)), null);
   }
 
-  private TradeTransactionService(Database db, Clock clock, Long configuredCooldownMs) {
+  private TradeTransactionService(
+      Database db,
+      Clock clock,
+      Long configuredCooldownMs,
+      TargetPresenceValidator targetPresenceValidator) {
     this.db = db;
     this.clock = clock == null ? Clock.systemUTC() : clock;
     this.configuredCooldownMs = configuredCooldownMs;
+    this.targetPresenceValidator = targetPresenceValidator;
   }
 
   public long confirmCooldownMs() {
@@ -172,11 +187,14 @@ public final class TradeTransactionService {
     }
   }
 
-  private static void requireTargetAvailable(Connection conn, long initiatorId, String safeTarget)
+  private void requireTargetAvailable(Connection conn, long initiatorId, String safeTarget)
       throws SQLException {
     long targetId = resolveActiveTargetId(conn, safeTarget);
     if (targetId == initiatorId) {
       throw new IllegalArgumentException("Cannot initiate trade with self");
+    }
+    if (targetPresenceValidator != null) {
+      targetPresenceValidator.validate(initiatorId, targetId);
     }
     String pendingSql =
         "SELECT trade_id FROM trade_sessions WHERE target_name=? AND status='PENDING' LIMIT 1";

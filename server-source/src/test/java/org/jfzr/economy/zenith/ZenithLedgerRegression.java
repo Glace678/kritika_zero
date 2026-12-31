@@ -1052,9 +1052,13 @@ public final class ZenithLedgerRegression {
       Session onlineAlice = new Session("wire-a", chA, null);
       onlineAlice.account("LedgerAlice");
       onlineAlice.characterId(1);
+      onlineAlice.villageEntry(true);
+      onlineAlice.combatPlayerHp(100.0);
       Session onlineBob = new Session("wire-b", chB, null);
       onlineBob.account("LedgerBob");
       onlineBob.characterId(2);
+      onlineBob.villageEntry(true);
+      onlineBob.combatPlayerHp(100.0);
       // 1. Default strict mode: 0-byte confirm rejected, 4-byte valid version allowed.
       for (int op : new int[] {0xD57C, 0x5005}) {
         fx.check(TradeWire.decode(fx.alice, new Packet(op, new byte[0])) == null,
@@ -1195,10 +1199,64 @@ public final class ZenithLedgerRegression {
         System.clearProperty(TradeTransactionService.ALLOW_LEGACY_ZERO_BYTE_CONFIRM_PROP);
         System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
       }
+      verifyTradeWireTownAliveGate(fx, dao, onlineAlice);
     } finally {
       chA.finishAndReleaseAll();
       chB.finishAndReleaseAll();
     }
+  }
+
+  private static void verifyTradeWireTownAliveGate(
+      LedgerFixture fx, P12WaveStateDao dao, Session onlineAlice) {
+    Packet[] nonCancelPackets = {
+        LedgerFixture.signed(0xFDC8, RoleListBuilder.wstr("LedgerBob")),
+        LedgerFixture.signed(0xA631, ints(0)),
+        LedgerFixture.signed(0x7FAB, ints(0, 0, 0, 1)),
+        LedgerFixture.signed(0x410E, ints(10, 0)),
+        LedgerFixture.signed(0xD57C, ints(0)),
+        LedgerFixture.signed(0x5005, ints(1))
+    };
+    Packet cancelPacket = LedgerFixture.signed(0x91E0, new byte[0]);
+    // 1. 主城存活且无活跃副本态：6 类非取消指令与 0x91E0 取消指令全部解码成功。
+    onlineAlice.villageEntry(true);
+    onlineAlice.combatPlayerHp(100.0);
+    onlineAlice.dungeonRunId(null);
+    for (Packet pkt : nonCancelPackets) {
+      fx.check(TradeWire.decode(onlineAlice, pkt) != null,
+          "town-alive online session allows trade op=0x" + Integer.toHexString(pkt.opcode()));
+    }
+    fx.check(TradeWire.decode(onlineAlice, cancelPacket) != null,
+        "town-alive online session allows cancel");
+
+    // 2. 非主城、死亡、副本运行三种异常态：6 类非取消指令全部拒绝且 handleWave3 回写 Result=1，取消指令 0x91E0 放行。
+    String[] labels = {"non-village", "dead-hp0", "active-dungeon"};
+    boolean[] villages = {false, true, true};
+    double[] hps = {100.0, 0.0, 100.0};
+    String[] runs = {null, null, "stage-1"};
+    for (int i = 0; i < labels.length; i++) {
+      onlineAlice.villageEntry(villages[i]);
+      onlineAlice.combatPlayerHp(hps[i]);
+      onlineAlice.dungeonRunId(runs[i]);
+      for (Packet pkt : nonCancelPackets) {
+        fx.check(TradeWire.decode(onlineAlice, pkt) == null,
+            labels[i] + " rejects TradeWire.decode op=0x" + Integer.toHexString(pkt.opcode()));
+        var denied = new HashMap<String, Object>();
+        P12SocialService.handleWave3(dao, 1, onlineAlice, "TradeSystem", pkt, denied);
+        fx.check(Integer.valueOf(1).equals(denied.get("Result")),
+            labels[i] + " handleTrade returns Result=1 op=0x" + Integer.toHexString(pkt.opcode()));
+      }
+      Packet okCancel = TradeWire.decode(onlineAlice, cancelPacket);
+      fx.check(okCancel != null && okCancel.opcode() == 0x91E0 && okCancel.bodyLength() == 0,
+          labels[i] + " exempts OP_TRADE_CANCEL (0x91E0)");
+    }
+    // 3. 恢复正向状态，并验证本地无 channel 会话不受城镇/生命值拦截。
+    onlineAlice.villageEntry(true);
+    onlineAlice.combatPlayerHp(100.0);
+    onlineAlice.dungeonRunId(null);
+    fx.alice.villageEntry(false);
+    fx.alice.combatPlayerHp(0.0);
+    fx.check(TradeWire.decode(fx.alice, new Packet(0xA631, ints(0))) != null,
+        "offline/local session without channel remains compatible");
   }
 
   private static void immutable(LedgerFixture fx) throws Exception {
