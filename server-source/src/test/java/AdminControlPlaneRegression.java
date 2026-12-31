@@ -725,8 +725,62 @@ public final class AdminControlPlaneRegression {
     }
   }
 
+  private static void expectConfiguredDisabled(
+      Database db, SessionManager sessions, String rawPort) throws Exception {
+    List<String> keys =
+        List.of(
+            "jfzr.p9.adminPort",
+            "jfzr.p9.adminBind",
+            "jfzr.p9.adminAllow",
+            "jfzr.p9.adminHost",
+            "jfzr.p9.adminSecureCookie");
+    var previous = new HashMap<String, String>();
+    for (String key : keys) {
+      String val = System.getProperty(key);
+      if (val != null) {
+        previous.put(key, val);
+      }
+      System.clearProperty(key);
+    }
+    if (rawPort != null) {
+      System.setProperty("jfzr.p9.adminPort", rawPort);
+    }
+    try (var disabled = AdminControlPlane.configured(db, sessions)) {
+      check(disabled == null, "expected disabled admin plane for port=" + rawPort);
+    } finally {
+      for (String key : keys) {
+        System.clearProperty(key);
+      }
+      for (var entry : previous.entrySet()) {
+        System.setProperty(entry.getKey(), entry.getValue());
+      }
+    }
+  }
+
   private static void verifyFailClosedConfig(Database db, SessionManager sessions)
       throws Exception {
+    expectConfiguredDisabled(db, sessions, null);
+    expectConfiguredDisabled(db, sessions, "");
+    expectConfiguredDisabled(db, sessions, "0");
+    for (String badPort :
+        List.of(
+            "abc",
+            "18080 ",
+            " 18080",
+            "   ",
+            "999999999999",
+            "0x46a0",
+            "#46a0",
+            "+18080",
+            "-0",
+            "-")) {
+      expectConfiguredFailure(
+          db, sessions, Map.of("jfzr.p9.adminPort", badPort), "admin_port");
+    }
+    for (String outOfRangePort : List.of("80", "-1", "70000")) {
+      expectConfiguredFailure(
+          db, sessions, Map.of("jfzr.p9.adminPort", outOfRangePort), "port_range");
+    }
     expectConfiguredFailure(
         db,
         sessions,
