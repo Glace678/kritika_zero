@@ -51,13 +51,7 @@ final class P12TownRenameGivenNameService {
   private static final Set<String> BAD_WORDS =
       Set.of("gm", "admin", "administrator", "system", "官方", "客服", "管理员", "系统");
 
-  private static final String[][] RANK_NAME_TABLES = {
-    {"guild_expedition_contrib", "player_name"},
-    {"rank_dps_record", "player_name"},
-    {"rank_combat_power", "player_name"},
-    {"g12_stage_wave_rank", "player_name"},
-    {"p12_activity_rank", "actor_name"}
-  };
+  private static final int SQLITE_CONSTRAINT_UNIQUE_CODE = 2067;
 
   private static final String CREATE_EQUIP_GIVEN_NAME_SQL =
       "CREATE TABLE IF NOT EXISTS p12_equipment_given_name ("
@@ -107,6 +101,12 @@ final class P12TownRenameGivenNameService {
       }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", mapRejectionCode(rejected.getMessage()));
+    } catch (RuntimeException failure) {
+      if (isDuplicateCharacterNameConstraint(failure)) {
+        overrides.put("Result", ERR_DUPLICATE_NAME);
+        return;
+      }
+      throw failure;
     }
   }
 
@@ -303,59 +303,64 @@ final class P12TownRenameGivenNameService {
 
   private static void updateCharacterName(Connection conn, int characterId, String newName)
       throws SQLException {
-    int updated =
-        TradeModels.columnExists(conn, "game_character", "updated_at")
-            ? execUpdate(
-                conn,
-                "UPDATE game_character SET name = ?, updated_at = ? WHERE id = ? AND delete_at IS NULL",
-                newName,
-                LocalDateTime.now().toString(),
-                characterId)
-            : execUpdate(
-                conn,
-                "UPDATE game_character SET name = ? WHERE id = ? AND delete_at IS NULL",
-                newName,
-                characterId);
+    int updated;
+    try {
+      updated =
+          TradeModels.columnExists(conn, "game_character", "updated_at")
+              ? execUpdate(
+                  conn,
+                  "UPDATE game_character SET name = ?, updated_at = ? WHERE id = ? AND delete_at IS NULL",
+                  newName,
+                  LocalDateTime.now().toString(),
+                  characterId)
+              : execUpdate(
+                  conn,
+                  "UPDATE game_character SET name = ? WHERE id = ? AND delete_at IS NULL",
+                  newName,
+                  characterId);
+    } catch (SQLException sqlEx) {
+      if (isDuplicateCharacterNameConstraint(sqlEx)) {
+        throw new BusinessRejectionException("EXIST_PLAYER_NAME");
+      }
+      throw sqlEx;
+    }
     if (updated != 1) {
       throw new BusinessRejectionException("CHARACTER_NOT_FOUND");
     }
   }
 
+  private static boolean isDuplicateCharacterNameConstraint(Throwable failure) {
+    Throwable cur = failure;
+    for (int depth = 0; cur != null && depth < 16; depth++) {
+      if (cur instanceof SQLException sqlEx && matchesUniqueNameConstraint(sqlEx)) {
+        return true;
+      }
+      Throwable next = cur.getCause();
+      if (next == cur) {
+        break;
+      }
+      cur = next;
+    }
+    return false;
+  }
+
+  private static boolean matchesUniqueNameConstraint(SQLException sqlEx) {
+    if (sqlEx.getErrorCode() == SQLITE_CONSTRAINT_UNIQUE_CODE) {
+      return true;
+    }
+    String message = sqlEx.getMessage();
+    if (message == null) {
+      return false;
+    }
+    return message.contains("SQLITE_CONSTRAINT_UNIQUE")
+        || message.contains("idx_character_active_name")
+        || message.contains("UNIQUE constraint failed: game_character.name");
+  }
+
   private static void syncNameReferencedTables(
       Connection conn, int characterId, String oldName, String newName, long nowMillis)
       throws SQLException {
-    if (TradeModels.tableExists(conn, "p12_friend_relation")) {
-      execUpdate(
-          conn,
-          "DELETE FROM p12_friend_relation WHERE target_name = ? AND EXISTS ("
-              + "SELECT 1 FROM p12_friend_relation dup "
-              + "WHERE dup.character_id = p12_friend_relation.character_id AND dup.target_name = ?)",
-          oldName,
-          newName);
-      execUpdate(
-          conn,
-          "UPDATE p12_friend_relation SET target_name = ?, updated_at = ? WHERE target_name = ?",
-          newName,
-          nowMillis,
-          oldName);
-    }
-    if (TradeModels.tableExists(conn, "p12_mentor_registration")) {
-      execUpdate(
-          conn,
-          "UPDATE p12_mentor_registration SET actor_name = ?, updated_at = ? WHERE character_id = ?",
-          newName,
-          nowMillis,
-          characterId);
-    }
-    for (String[] pair : RANK_NAME_TABLES) {
-      if (TradeModels.tableExists(conn, pair[0])) {
-        execUpdate(
-            conn,
-            "UPDATE " + pair[0] + " SET " + pair[1] + " = ? WHERE character_id = ?",
-            newName,
-            characterId);
-      }
-    }
+    P12CharacterRenameTableSync.syncAll(conn, characterId, oldName, newName, nowMillis);
   }
 
   private static void executeEquipGivenNameTx(
