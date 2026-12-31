@@ -52,8 +52,6 @@ public record ServerConfig(
       Set.of("TRACE", "DEBUG", "INFO", "WARN", "ERROR", "OFF");
   private static final ThreadLocal<Boolean> LOAD_ALLOW_NON_LOOPBACK = new ThreadLocal<>();
   private static final long MAX_CONFIG_BYTES = 1_048_576L;
-  private static final String ALLOW_NON_LOOPBACK_PROP = "jfzr.allowNonLoopbackBind";
-  private static final Set<String> ALLOWED_LOG_LEVELS = VALID_LOG_LEVELS;
   private static final int MAX_HEX_PAYLOAD_CHARS = 8192;
 
   public ServerConfig {
@@ -428,7 +426,7 @@ public record ServerConfig(
       }
     }
     String normalized = value.toUpperCase(Locale.ROOT);
-    if (!ALLOWED_LOG_LEVELS.contains(normalized)) {
+    if (!VALID_LOG_LEVELS.contains(normalized)) {
       throw new IllegalArgumentException("Unsupported log.level: " + normalized);
     }
     return normalized;
@@ -470,6 +468,9 @@ public record ServerConfig(
     if (normalized.startsWith("[") && normalized.endsWith("]") && normalized.length() > 2) {
       normalized = normalized.substring(1, normalized.length() - 1).trim();
     }
+    if (normalized.isEmpty()) {
+      return false;
+    }
     if ("127.0.0.1".equals(normalized)
         || "::1".equals(normalized)
         || "localhost".equalsIgnoreCase(normalized)) {
@@ -482,11 +483,22 @@ public record ServerConfig(
       return false;
     }
     try {
-      InetAddress address = InetAddress.getByName(normalized);
-      return !address.isAnyLocalAddress() && address.isLoopbackAddress();
+      return areAllLoopbackAddresses(InetAddress.getAllByName(normalized));
     } catch (UnknownHostException ex) {
       return false;
     }
+  }
+
+  public static boolean areAllLoopbackAddresses(InetAddress[] addresses) {
+    if (addresses == null || addresses.length == 0) {
+      return false;
+    }
+    for (InetAddress address : addresses) {
+      if (address == null || address.isAnyLocalAddress() || !address.isLoopbackAddress()) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static void validateNonLoopbackPolicy(
