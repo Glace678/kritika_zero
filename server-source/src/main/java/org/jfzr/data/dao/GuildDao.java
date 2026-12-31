@@ -86,15 +86,7 @@ public final class GuildDao {
 
   private static boolean hasDeleteAtColumn(Connection connection) throws SQLException {
     DELETE_AT_PROBE_COUNT.incrementAndGet();
-    try (PreparedStatement query = connection.prepareStatement("PRAGMA table_info(game_character)");
-        ResultSet rows = query.executeQuery()) {
-      while (rows.next()) {
-        if ("delete_at".equalsIgnoreCase(rows.getString("name"))) {
-          return true;
-        }
-      }
-      return false;
-    }
+    return hasColumn(connection, "game_character", "delete_at");
   }
 
   static long deleteAtProbeCount() {
@@ -106,8 +98,10 @@ public final class GuildDao {
     if (masterId <= 0L) {
       return false;
     }
-    String sql = "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
-        + " WHERE m.guild_id=? AND m.character_id=?";
+    String sql = hasTable(connection, "game_character")
+        ? "SELECT 1 FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+            + " WHERE m.guild_id=? AND m.character_id=?"
+        : "SELECT 1 FROM guild_member m WHERE m.guild_id=? AND m.character_id=?";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, guildId);
       query.setLong(2, masterId);
@@ -118,9 +112,12 @@ public final class GuildDao {
   }
 
   static long findSuccessor(Connection connection, long guildId) throws SQLException {
-    String sql = "SELECT m.character_id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
-        + " WHERE m.guild_id=? AND " + alivePredicate(connection, "ch")
-        + " ORDER BY CASE m.grade WHEN 'MANAGER' THEN 0 ELSE 1 END, m.joined_at ASC, m.character_id ASC LIMIT 1";
+    String sql = hasTable(connection, "game_character")
+        ? "SELECT m.character_id FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
+            + " WHERE m.guild_id=? AND " + alivePredicate(connection, "ch")
+            + " ORDER BY CASE m.grade WHEN 'MANAGER' THEN 0 ELSE 1 END, m.joined_at ASC, m.character_id ASC LIMIT 1"
+        : "SELECT m.character_id FROM guild_member m WHERE m.guild_id=?"
+            + " ORDER BY CASE m.grade WHEN 'MANAGER' THEN 0 ELSE 1 END, m.joined_at ASC, m.character_id ASC LIMIT 1";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, guildId);
       try (ResultSet rows = query.executeQuery()) {
@@ -528,12 +525,34 @@ public final class GuildDao {
   }
 
   public static boolean hasTable(Connection connection, String tableName) throws SQLException {
+    if (tableName == null || tableName.isBlank()) {
+      return false;
+    }
     String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setString(1, tableName);
       try (ResultSet rows = query.executeQuery()) {
         return rows.next();
       }
+    }
+  }
+
+  public static boolean hasColumn(Connection connection, String tableName, String columnName)
+      throws SQLException {
+    if (tableName == null || tableName.isBlank() || columnName == null || columnName.isBlank()) {
+      return false;
+    }
+    if (!hasTable(connection, tableName)) {
+      return false;
+    }
+    try (PreparedStatement query = connection.prepareStatement("PRAGMA table_info(" + tableName + ")");
+        ResultSet rows = query.executeQuery()) {
+      while (rows.next()) {
+        if (columnName.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 
