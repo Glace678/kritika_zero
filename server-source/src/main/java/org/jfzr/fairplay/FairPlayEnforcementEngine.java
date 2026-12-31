@@ -150,6 +150,26 @@ public final class FairPlayEnforcementEngine {
         now, owner, inputSignal, score, currentPolicy.grade(score), inputSignal.allowedEvent());
   }
 
+  synchronized double currentRiskScore(long nowMs) {
+    if (at < 0 || score <= 0.0) {
+      return 0.0;
+    }
+    if (nowMs <= at) {
+      return score;
+    }
+    double decayed = score * Math.pow(0.5, (nowMs - at) / policy.halfLifeMs);
+    return Double.isFinite(decayed) && decayed > 0.0 ? decayed : 0.0;
+  }
+
+  synchronized boolean hasActiveRisk(long nowMs) {
+    Policy currentPolicy = policy;
+    if (!violationWindow.isEmpty()
+        && nowMs - violationWindow.peekLast() <= currentPolicy.windowMs) {
+      return true;
+    }
+    return currentRiskScore(nowMs) >= 1.0;
+  }
+
   private void pruneWindow(long now, long windowMs) {
     while (!violationWindow.isEmpty() && now - violationWindow.peekFirst() > windowMs) {
       violationWindow.removeFirst();
