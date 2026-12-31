@@ -2517,7 +2517,7 @@ final class PvpMatchStore {
     if (active > 0) {
       RoomMeta meta = loadRoomMeta(conn, active);
       if (meta != null && "WAITING".equals(meta.state())
-          && !meta.ranked() && !isManagedReturnBlockedMode(meta.mode())) {
+          && !meta.ranked() && !isManagedReturnBlockedMode(meta.mode()) && !isReturnBlockedRoom(conn, active, meta)) {
         return active;
       }
       return 0;
@@ -2528,6 +2528,10 @@ final class PvpMatchStore {
     }
     int settledRoom = settled[0];
     int hostId = settled[1];
+    RoomMeta settledMeta = loadRoomMeta(conn, settledRoom);
+    if (settledMeta == null || isReturnBlockedRoom(conn, settledRoom, settledMeta)) {
+      return 0;
+    }
     boolean hostRemoved = pruneBusyHistoricalMembers(conn, settledRoom, characterId, hostId);
     int nextHostId = hostRemoved ? characterId : hostId;
     try (PreparedStatement upRoom = conn.prepareStatement(
@@ -2547,6 +2551,64 @@ final class PvpMatchStore {
       upMembers.setInt(1, settledRoom);
       upMembers.executeUpdate();
     }
+    clearTransientRoomMatchState(conn, settledRoom);
     return settledRoom;
+  }
+
+  private static int findLatestSettledRoom(Connection conn, int characterId) throws SQLException {
+    String findSql = "SELECT r.room_serial FROM pvp_room r "
+        + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+        + "WHERE m.character_id=? AND r.state='SETTLED' ORDER BY r.room_serial DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(findSql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static boolean isReturnBlockedRoom(Connection conn, int roomSerial, RoomMeta meta)
+      throws SQLException {
+    if (meta.ranked()
+        || PvpMatchService.MODE_TOURN_PRELIM.equalsIgnoreCase(meta.mode())
+        || PvpMatchService.MODE_TOURN_FINALS.equalsIgnoreCase(meta.mode())) {
+      return true;
+    }
+    if (PvpMatchService.hasTable(conn, "pvp_tournament_match")
+        && hasRoomRow(conn, "pvp_tournament_match", roomSerial)) {
+      return true;
+    }
+    return PvpMatchService.hasTable(conn, "pvp_tournament_entry")
+        && hasColumn(conn, "pvp_tournament_entry", "room_serial")
+        && hasRoomRow(conn, "pvp_tournament_entry", roomSerial);
+  }
+
+  private static boolean hasRoomRow(Connection conn, String table, int roomSerial)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT 1 FROM " + table + " WHERE room_serial=? LIMIT 1")) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void clearTransientRoomMatchState(Connection conn, int roomSerial)
+      throws SQLException {
+    deleteRoomRows(conn, "pvp_match_member_stats", roomSerial);
+    deleteRoomRows(conn, "pvp_room_round_state", roomSerial);
+    deleteRoomRows(conn, "pvp_room_countdown", roomSerial);
+  }
+
+  private static void deleteRoomRows(Connection conn, String table, int roomSerial)
+      throws SQLException {
+    if (!PvpMatchService.hasTable(conn, table)) {
+      return;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("DELETE FROM " + table + " WHERE room_serial=?")) {
+      ps.setInt(1, roomSerial);
+      ps.executeUpdate();
+    }
   }
 }
