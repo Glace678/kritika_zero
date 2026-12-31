@@ -26,10 +26,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l017.L017AntiLeechEligibilityGate;
 import org.jfzr.expansion.l017.L017AtomicFinisherArbiter;
 import org.jfzr.expansion.l017.L017AtomicFinisherArbiter.CombatArbitrationResult;
 import org.jfzr.expansion.l017.L017AtomicFinisherArbiter.FinisherClaim;
-import org.jfzr.expansion.l017.L017EffectiveContributionFilter_PR901;
 import org.jfzr.expansion.l017.L017IdempotentRewardLedger;
 import org.jfzr.expansion.l017.L017IdempotentRewardLedger.ClaimResult;
 import org.jfzr.expansion.l017.L017IdempotentRewardLedger.RewardChannel;
@@ -51,7 +51,8 @@ public final class L017ConcurrencyAndIdempotencyTest {
     verifyCrossRestartReplayIdempotency();
     verifyInventoryFullRollbackAndRetryAfterFreeingSlot();
     verifyEmptyDbReadOnlyQueriesCreateZeroTables();
-    System.out.println("PASS L017ConcurrencyAndIdempotencyTest: all 6 cases passed");
+    verifyRedTeamFiftyAltsExcludedFromSnapshotAndConcurrentNormalClaims();
+    System.out.println("PASS L017ConcurrencyAndIdempotencyTest: all 7 cases passed");
   }
 
   private static void verifyTenThreadFinisherRaceAtPointOnePercentHp() throws Exception {
@@ -162,9 +163,9 @@ public final class L017ConcurrencyAndIdempotencyTest {
           db, inst.instanceId(), 2001L, "Alpha", 100L, 1, 6_000L, t0.plusSeconds(4));
       check(kill.killedNow(), "boss must be killed");
 
-      // Freeze with filter minPlayerDamage=100, minGuildDamage=100 (excludes LowNoise=50).
-      L017EffectiveContributionFilter_PR901 filter = L017EffectiveContributionFilter_PR901.withMinDamage(100L, 100L);
-      var freeze1 = L017RankSnapshotStore.freezeSnapshot(db, inst.instanceId(), filter, t0.plusSeconds(5));
+      // Freeze with gate minShareBps=0, minAbsoluteDamage=100, minValidHits=1 (excludes LowNoise=50).
+      L017AntiLeechEligibilityGate gate = L017AntiLeechEligibilityGate.of(0, 100L, 1);
+      var freeze1 = L017RankSnapshotStore.freezeSnapshot(db, inst.instanceId(), gate, t0.plusSeconds(5));
       check(freeze1.frozenNow() && !freeze1.alreadyFrozen(), "first freeze must succeed");
       check(freeze1.meta().orElseThrow().totalIndividual() == 2, "LowNoise must be filtered out");
       check(freeze1.meta().orElseThrow().totalGuild() == 2, "2 effective guilds expected");
@@ -178,7 +179,7 @@ public final class L017ConcurrencyAndIdempotencyTest {
       }
 
       // Second freeze call must be a no-op returning alreadyFrozen=true.
-      var freeze2 = L017RankSnapshotStore.freezeSnapshot(db, inst.instanceId(), filter, t0.plusSeconds(25));
+      var freeze2 = L017RankSnapshotStore.freezeSnapshot(db, inst.instanceId(), gate, t0.plusSeconds(25));
       check(!freeze2.frozenNow() && freeze2.alreadyFrozen(), "second freeze must be idempotent no-op");
 
       List<SnapshotEntry> indivBoard = L017RankSnapshotStore.individualLeaderboard(db, inst.instanceId(), 10);
@@ -195,11 +196,11 @@ public final class L017ConcurrencyAndIdempotencyTest {
 
       // Claiming 0xE45A for Alpha must use frozen rank 1 + frozen guild rank 1, while intruder is rejected.
       ClaimResult alphaRank = L017IdempotentRewardLedger.claimReward(
-          db, inst.instanceId(), 2001L, RewardChannel.RANK_SETTLEMENT, catalog, filter, t0.plusSeconds(30));
+          db, inst.instanceId(), 2001L, RewardChannel.RANK_SETTLEMENT, catalog, gate, t0.plusSeconds(30));
       check(alphaRank.claimed() && alphaRank.rank() == 1 && alphaRank.guildRank() == 1,
           "Alpha must receive frozen rank 1 and guild rank 1 reward");
       ClaimResult intruderRank = L017IdempotentRewardLedger.claimReward(
-          db, inst.instanceId(), 2004L, RewardChannel.RANK_SETTLEMENT, catalog, filter, t0.plusSeconds(31));
+          db, inst.instanceId(), 2004L, RewardChannel.RANK_SETTLEMENT, catalog, gate, t0.plusSeconds(31));
       check(!intruderRank.claimed() && "no_contribution".equals(intruderRank.reason()),
           "post-freeze intruder must be rejected by frozen snapshot");
       System.out.println("Case 2 (frozen rank snapshot immune to post-freeze writes): PASS");
@@ -224,7 +225,7 @@ public final class L017ConcurrencyAndIdempotencyTest {
       arbiter.recordDamageAndArbitrate(
           db, inst.instanceId(), 3001L, "HeroDual", 77L, 1, 10_000L, t0.plusSeconds(5));
       L017RankSnapshotStore.freezeSnapshot(
-          db, inst.instanceId(), L017EffectiveContributionFilter_PR901.defaultFilter(), t0.plusSeconds(6));
+          db, inst.instanceId(), L017AntiLeechEligibilityGate.DEFAULT, t0.plusSeconds(6));
 
       // 10 threads replay 0xB3CB (DAMAGE_TIER) concurrently.
       int[] dmgCounts = runConcurrentClaims(
@@ -276,7 +277,7 @@ public final class L017ConcurrencyAndIdempotencyTest {
             db1, instanceId, 4001L, "RestartHero", 88L, 1, 5_000L, t0.plusSeconds(5));
         check(kill.finisherWon(), "boot1 finisher must win");
         L017RankSnapshotStore.freezeSnapshot(
-            db1, instanceId, L017EffectiveContributionFilter_PR901.defaultFilter(), t0.plusSeconds(6));
+            db1, instanceId, L017AntiLeechEligibilityGate.DEFAULT, t0.plusSeconds(6));
 
         check(L017IdempotentRewardLedger.claimReward(
             db1, instanceId, 4001L, RewardChannel.DAMAGE_TIER, catalog, t0.plusSeconds(10)).claimed(),
@@ -393,6 +394,130 @@ public final class L017ConcurrencyAndIdempotencyTest {
     } finally {
       deleteTree(tmpDir);
     }
+  }
+
+  private static void verifyRedTeamFiftyAltsExcludedFromSnapshotAndConcurrentNormalClaims()
+      throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-redteam-snapshot-ledger-");
+    try (Database db = openDb(tmpDir)) {
+      WorldBossCatalog catalog = loadTestCatalog(tmpDir);
+      seedAuthoritativeInventorySchema(db, 32);
+      seedStandardItems(db);
+      for (int i = 1; i <= 5; i++) {
+        seedCharacter(db, 6000L + i, "NormalHero_" + i);
+      }
+      for (int i = 1; i <= 50; i++) {
+        seedCharacter(db, 7000L + i, "LeechAlt_" + i);
+      }
+
+      Instant t0 = Instant.parse("2026-12-26T15:00:00Z");
+      WorldBossService.ensureSchema(db);
+      var inst = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage_WB", "Npc_WB", 10_000_000L, t0, t0.plusSeconds(600), t0);
+      long instanceId = inst.instanceId();
+      L017AtomicFinisherArbiter arbiter = new L017AtomicFinisherArbiter();
+
+      for (int i = 1; i <= 50; i++) {
+        long altId = 7000L + i;
+        long guildId = i <= 25 ? 999L : 0L;
+        var res = arbiter.recordDamageAndArbitrate(
+            db, instanceId, altId, "LeechAlt_" + i, guildId, 1, 1L, t0.plusSeconds(i));
+        check(res.applied(), "leech alt damage recorded");
+      }
+
+      long[] normalDamages = {4_000_000L, 3_000_000L, 1_500_000L, 1_000_000L, 499_950L};
+      long[] normalGuilds = {10L, 10L, 20L, 20L, 20L};
+      for (int idx = 0; idx < normalDamages.length; idx++) {
+        long charId = 6001L + idx;
+        long perHit = normalDamages[idx] / 4L;
+        long remainder = normalDamages[idx] - perHit * 4L;
+        for (int h = 0; h < 4; h++) {
+          long dmg = h == 3 ? perHit + remainder : perHit;
+          var hitRes = arbiter.recordDamageAndArbitrate(
+              db, instanceId, charId, "NormalHero_" + (idx + 1), normalGuilds[idx], 1,
+              dmg, t0.plusSeconds(60 + idx * 10L + h));
+          check(hitRes.applied(), "normal player hit recorded");
+        }
+      }
+
+      var freeze = L017RankSnapshotStore.freezeSnapshot(
+          db, instanceId, L017AntiLeechEligibilityGate.DEFAULT, t0.plusSeconds(120));
+      check(freeze.frozenNow() && !freeze.alreadyFrozen(), "red-team snapshot must freeze");
+      var meta = freeze.meta().orElseThrow();
+      check(meta.totalIndividual() == 5, "only 5 normal players may enter snapshot, got " + meta.totalIndividual());
+      check(meta.totalGuild() == 2, "only 2 effective guilds may enter snapshot, got " + meta.totalGuild());
+      check(meta.totalEffectiveDamage() == 9_999_950L, "effective total damage must exclude 50 alts");
+      check(L017RankSnapshotStore.guildRank(db, instanceId, 999L).isEmpty(),
+          "leech-only guild 999 must be excluded from frozen guild snapshot");
+      check(L017RankSnapshotStore.individualLeaderboard(db, instanceId, 100).size() == 5,
+          "frozen leaderboard must contain exactly 5 entries");
+
+      Instant claimTime = t0.plusSeconds(130);
+      for (int i = 1; i <= 50; i++) {
+        long altId = 7000L + i;
+        check(L017RankSnapshotStore.individualRank(db, instanceId, altId).isEmpty(),
+            "leech alt " + altId + " must not enter frozen snapshot");
+        for (RewardChannel ch : List.of(RewardChannel.DAMAGE_TIER, RewardChannel.RANK_SETTLEMENT)) {
+          ClaimResult res = L017IdempotentRewardLedger.claimReward(
+              db, instanceId, altId, ch, catalog, claimTime);
+          check(!res.claimed() && !res.alreadyClaimed()
+                  && L017AntiLeechEligibilityGate.REASON_INSUFFICIENT_CONTRIBUTION.equals(res.reason()),
+              "leech alt " + altId + " on " + ch + " must be rejected as insufficient_contribution, got " + res);
+          check(!L017IdempotentRewardLedger.hasClaimed(db, instanceId, altId, ch),
+              "leech alt must not leave ledger row");
+        }
+      }
+
+      for (RewardChannel ch : List.of(RewardChannel.DAMAGE_TIER, RewardChannel.RANK_SETTLEMENT)) {
+        runFivePlayersTenThreadsConcurrentClaims(db, instanceId, ch, catalog, claimTime.plusSeconds(5));
+      }
+      for (int i = 1; i <= 5; i++) {
+        long charId = 6000L + i;
+        var snap = L017RankSnapshotStore.individualRank(db, instanceId, charId).orElseThrow();
+        check(snap.totalParticipants() == 5, "normal player denominator must be 5, got " + snap.totalParticipants());
+        check(L017IdempotentRewardLedger.claimedChannels(db, instanceId, charId)
+                .equals(Set.of(RewardChannel.DAMAGE_TIER, RewardChannel.RANK_SETTLEMENT)),
+            "normal player " + charId + " must claim both channels cleanly");
+      }
+      System.out.println("Case 7 (50 alts excluded from snapshot/ledger + 5 normal players 10-thread concurrent claims): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void runFivePlayersTenThreadsConcurrentClaims(
+      Database db, long instanceId, RewardChannel channel, WorldBossCatalog catalog, Instant now)
+      throws Exception {
+    CountDownLatch ready = new CountDownLatch(THREADS);
+    CountDownLatch start = new CountDownLatch(1);
+    ExecutorService pool = Executors.newFixedThreadPool(THREADS);
+    List<Future<ClaimResult>> futures = new ArrayList<>();
+    for (int t = 0; t < THREADS; t++) {
+      long charId = 6001L + (t % 5);
+      futures.add(pool.submit(() -> {
+        ready.countDown();
+        start.await();
+        return L017IdempotentRewardLedger.claimReward(db, instanceId, charId, channel, catalog, now);
+      }));
+    }
+    ready.await();
+    start.countDown();
+    int claimed = 0;
+    int already = 0;
+    for (Future<ClaimResult> f : futures) {
+      ClaimResult res = f.get();
+      if (res.claimed()) {
+        claimed++;
+      } else if (res.alreadyClaimed() && "already_claimed".equals(res.reason())) {
+        already++;
+      } else {
+        throw new AssertionError("Unexpected normal player concurrent claim result: " + res);
+      }
+    }
+    pool.shutdown();
+    check(claimed == 5 && already == 5,
+        "5 normal players x 2 threads on " + channel + " must yield 5 claimed + 5 already_claimed, got "
+            + claimed + "/" + already);
   }
 
   private static int[] runConcurrentClaims(

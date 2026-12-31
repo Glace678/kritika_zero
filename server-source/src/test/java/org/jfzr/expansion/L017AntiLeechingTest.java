@@ -12,7 +12,12 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l017.L017AntiLeechEligibilityGate;
@@ -30,7 +35,8 @@ public final class L017AntiLeechingTest {
     verifySoloNormalAndOneShotKillExemption();
     verifyBoundaryValuesAndClamping();
     verifyEmptyDatabaseReadOnlyInvariant();
-    System.out.println("PASS L017AntiLeechingTest: all 4 suites verified");
+    verifyConcurrentGatedClaimWithBusyWait();
+    System.out.println("PASS L017AntiLeechingTest: all 5 suites verified");
   }
 
   private static void verifyRedTeamFiftyAltsAndFiveNormalPlayers() throws Exception {
@@ -253,6 +259,56 @@ public final class L017AntiLeechingTest {
         check(rs.next() && rs.getInt(1) == 0, "read-only snapshot must not create wb_* tables");
       }
       System.out.println("Suite 4 (empty DB zero-write invariant): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyConcurrentGatedClaimWithBusyWait() throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-gated-concurrent-");
+    try (Database db = openDb(tmpDir)) {
+      WorldBossCatalog catalog = loadCatalog(tmpDir);
+      seedInventorySchema(db, 10, 32);
+      Instant t0 = Instant.parse("2026-12-28T18:00:00Z");
+      var inst = WorldBossService.spawnInstance(
+          db, 0, 1, "S_WB", "N_WB", 10_000_000L, t0, t0.plusSeconds(600), t0);
+      long instanceId = inst.instanceId();
+      long[] damages = {4_000_000L, 3_000_000L, 1_500_000L, 1_000_000L, 500_000L};
+      for (int i = 0; i < damages.length; i++) {
+        hitMulti(db, instanceId, i + 1L, "Hero_" + (i + 1), 10L, damages[i], 4, t0.plusSeconds(10 + i));
+      }
+      int threads = 10;
+      CountDownLatch ready = new CountDownLatch(threads);
+      CountDownLatch start = new CountDownLatch(1);
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      List<Future<WorldBossService.RewardClaimResult>> futures = new ArrayList<>();
+      Instant claimAt = t0.plusSeconds(60);
+      for (int t = 0; t < threads; t++) {
+        long charId = 1L + (t % 5);
+        futures.add(pool.submit(() -> {
+          ready.countDown();
+          start.await();
+          return L017GatedRewardClaimService.claimReward(db, instanceId, charId, catalog, claimAt);
+        }));
+      }
+      ready.await();
+      start.countDown();
+      int claimed = 0;
+      int already = 0;
+      for (var f : futures) {
+        var res = f.get();
+        if (res.claimed()) {
+          claimed++;
+        } else if (res.alreadyClaimed() && "already_claimed".equals(res.reason())) {
+          already++;
+        } else {
+          throw new AssertionError("Unexpected gated claim result: " + res);
+        }
+      }
+      pool.shutdown();
+      check(claimed == 5 && already == 5, "10-thread gated claim must yield 5 claimed + 5 already_claimed");
+      check(totalClaimsForInstance(db, instanceId) == 5, "wb_reward_claims must contain exactly 5 rows");
+      System.out.println("Suite 5 (10-thread concurrent gated claim with 5s busy-wait): PASS");
     } finally {
       deleteTree(tmpDir);
     }
