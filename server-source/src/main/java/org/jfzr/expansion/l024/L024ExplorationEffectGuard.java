@@ -1,7 +1,7 @@
-/* 【模块职责】提供零信任探索特效解析与角色解锁鉴权门面，强制校验路径规范、玩家白名单与 p14_exploration_unlock 解锁态。
- * 【上游入口与下游输出】持有 L024SafeExplorationCatalogScanner.ScanCatalog，接收 characterId 与只读 SQLite 连接，返回结构化 GuardDecision。
- * 【线程模型与不变量】不可变状态、无共享可变字段、完全线程安全；所有拒绝结果零空指针且绝不泄露服务器真实绝对路径。
- * 【安全修改指南（供人类与轻量 AI 阅读）】仅做只读鉴权与解析，不写库不改原版常量，修改后运行 L024ExplorationCatalogGuardTest 验证。
+/* 【模块职责】提供统一的零信任探索特效权威路径解析与角色解锁态鉴权守卫，强制校验规范路径、玩家白名单与 p14_exploration_unlock (unlocked = 1)。
+ * 【上游入口与下游输出】持有不可变 ScanCatalog 与按角色隔离的解锁态快照缓存，供 ZenithPillarHub 目录解析与 L024ExplorationBuffGate_PR1064 统一鉴权。
+ * 【线程模型与不变量】目录索引完全不可变；角色解锁缓存通过 ConcurrentHashMap.compute 原子替换不可变集合，零丢更新、零空指针且绝不泄露宿主机绝对路径。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】仅做只读鉴权与解析，不写库不改原版常量，修改后运行 L024ExplorationCatalogGuardTest 与 L024ExplorationBuffGuardTest。
  */
 
 package org.jfzr.expansion.l024;
@@ -12,8 +12,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.feature.zenith.ExplorationEffectCatalogService;
 
 public final class L024ExplorationEffectGuard {
   public enum DecisionCode {
@@ -34,9 +39,20 @@ public final class L024ExplorationEffectGuard {
       String entryKey,
       String reason) {
     public String safeEffectOrFallback() {
-      return (allowed && resolvedEffect != null && !resolvedEffect.isBlank())
-          ? resolvedEffect
-          : L024EffectPathPolicy.FALLBACK_EFFECT;
+      if (!allowed) {
+        throw new IllegalStateException("Cannot resolve effect for denied decision: " + code);
+      }
+      if (resolvedEffect != null && !resolvedEffect.isBlank()) {
+        return resolvedEffect;
+      }
+      return L024EffectPathPolicy.FALLBACK_EFFECT;
+    }
+
+    public Optional<String> authorizedEffect() {
+      if (allowed && resolvedEffect != null && !resolvedEffect.isBlank()) {
+        return Optional.of(resolvedEffect);
+      }
+      return Optional.empty();
     }
   }
 
@@ -44,11 +60,24 @@ public final class L024ExplorationEffectGuard {
       "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p14_exploration_unlock'";
   private static final String SQL_IS_UNLOCKED =
       "SELECT unlocked FROM p14_exploration_unlock WHERE character_id = ? AND entry_key = ?";
+  private static final String SQL_LIST_UNLOCKED =
+      "SELECT entry_key FROM p14_exploration_unlock"
+          + " WHERE character_id = ? AND unlocked = 1 ORDER BY entry_key ASC";
 
   private final L024SafeExplorationCatalogScanner.ScanCatalog catalog;
+  private final ConcurrentHashMap<Long, Set<String>> unlockedByCharacter =
+      new ConcurrentHashMap<>();
+
+  public L024ExplorationEffectGuard() {
+    this(L024SafeExplorationCatalogScanner.ScanCatalog.empty());
+  }
 
   private L024ExplorationEffectGuard(L024SafeExplorationCatalogScanner.ScanCatalog catalog) {
     this.catalog = Objects.requireNonNull(catalog, "catalog must not be null");
+  }
+
+  public static L024ExplorationEffectGuard createUnlockCacheOnly() {
+    return new L024ExplorationEffectGuard();
   }
 
   public static L024ExplorationEffectGuard scanAndCreate(Path resourceRoot) throws IOException {
@@ -64,6 +93,79 @@ public final class L024ExplorationEffectGuard {
     return catalog;
   }
 
+  public boolean isUnlocked(long characterId, String entryKey) {
+    if (characterId <= 0L || entryKey == null || entryKey.isBlank()) {
+      return false;
+    }
+    Set<String> entries = unlockedByCharacter.get(characterId);
+    return entries != null && entries.contains(entryKey.strip());
+  }
+
+  public void grantUnlock(long characterId, String entryKey) {
+    if (characterId <= 0L || !isSafeEntryKey(entryKey)) {
+      throw new IllegalArgumentException("characterId must be > 0 and entryKey non-blank");
+    }
+    String normalized = entryKey.strip();
+    unlockedByCharacter.compute(characterId, (ignored, current) -> {
+      if (current == null || current.isEmpty()) {
+        return Set.of(normalized);
+      }
+      if (current.contains(normalized)) {
+        return current;
+      }
+      Set<String> updated = new LinkedHashSet<>(current);
+      updated.add(normalized);
+      return Set.copyOf(updated);
+    });
+  }
+
+  public void revokeUnlock(long characterId, String entryKey) {
+    if (characterId <= 0L || entryKey == null || entryKey.isBlank()) {
+      return;
+    }
+    String normalized = entryKey.strip();
+    unlockedByCharacter.computeIfPresent(characterId, (ignored, current) -> {
+      if (!current.contains(normalized)) {
+        return current;
+      }
+      if (current.size() == 1) {
+        return null;
+      }
+      Set<String> updated = new LinkedHashSet<>(current);
+      updated.remove(normalized);
+      return Set.copyOf(updated);
+    });
+  }
+
+  public void clearCharacter(long characterId) {
+    if (characterId > 0L) {
+      unlockedByCharacter.compute(characterId, (ignored, current) -> null);
+    }
+  }
+
+  public int syncFromCatalog(
+      Connection conn, long characterId, ExplorationEffectCatalogService catalogService)
+      throws SQLException {
+    if (conn == null || catalogService == null || characterId <= 0L) {
+      throw new IllegalArgumentException("conn, catalog, and positive characterId required");
+    }
+    return syncFromDatabase(conn, characterId);
+  }
+
+  /**
+   * Loads an authoritative read-only snapshot of rows with {@code unlocked = 1} from SQLite and
+   * atomically replaces the character's cached unlock set on the per-key bucket lock.
+   */
+  public int syncFromDatabase(Connection conn, long characterId) throws SQLException {
+    if (conn == null || characterId <= 0L) {
+      throw new IllegalArgumentException("conn and positive characterId required");
+    }
+    Set<String> snapshot = loadUnlockedEntries(conn, characterId);
+    unlockedByCharacter.compute(
+        characterId, (ignored, current) -> snapshot.isEmpty() ? null : snapshot);
+    return snapshot.size();
+  }
+
   public GuardDecision resolveForCharacter(
       Connection readOnlyConn, long characterId, String requestedRef) {
     String fallbackKey = (requestedRef == null || requestedRef.isBlank())
@@ -75,7 +177,8 @@ public final class L024ExplorationEffectGuard {
   public GuardDecision resolveForCharacter(
       Connection readOnlyConn, long characterId, String entryKey, String requestedRef) {
     if (readOnlyConn == null || characterId <= 0 || !isSafeEntryKey(entryKey)) {
-      return deny(DecisionCode.DENIED_INVALID_INPUT, "", "Invalid character, connection, or entry key");
+      return deny(
+          DecisionCode.DENIED_INVALID_INPUT, "", "Invalid character, connection, or entry key");
     }
     String normalizedKey = entryKey.strip();
     if (requestedRef == null || requestedRef.isBlank()) {
@@ -101,10 +204,11 @@ public final class L024ExplorationEffectGuard {
           DecisionCode.DENIED_NON_PLAYER_EFFECT, normalizedKey,
           "Rejected non-player or boss effect identifier");
     }
-    if (isWhitelistedPlayerEffect(sanitized)) {
+    String canonicalPath = resolveCanonicalWhitelistedPath(sanitized);
+    if (canonicalPath != null) {
       return verifyUnlockAndAllow(
           readOnlyConn, characterId, normalizedKey,
-          DecisionCode.ALLOWED_WHITELIST, normalizedPath,
+          DecisionCode.ALLOWED_WHITELIST, canonicalPath,
           "Whitelisted player exploration effect");
     }
     if (isSanitizedFallbackRef(normalizedPath)) {
@@ -118,10 +222,9 @@ public final class L024ExplorationEffectGuard {
         "Effect identifier is not in the scanned player whitelist");
   }
 
-  private boolean isWhitelistedPlayerEffect(L024EffectPathPolicy.SanitizeResult sanitized) {
+  private String resolveCanonicalWhitelistedPath(L024EffectPathPolicy.SanitizeResult sanitized) {
     String lowerPath = sanitized.normalizedPath().toLowerCase(Locale.ROOT);
-    return catalog.playerAllowedEffectNames().contains(sanitized.lowerFileName())
-        || catalog.playerAllowedEffectPaths().contains(lowerPath);
+    return catalog.canonicalEffectByLowerPath().get(lowerPath);
   }
 
   private boolean isSanitizedFallbackRef(String normalizedPath) {
@@ -146,6 +249,26 @@ public final class L024ExplorationEffectGuard {
           DecisionCode.DENIED_UNLOCK_QUERY_ERROR, normalizedKey,
           "Read-only unlock verification failed");
     }
+  }
+
+  private static Set<String> loadUnlockedEntries(Connection conn, long characterId)
+      throws SQLException {
+    if (!hasUnlockTable(conn)) {
+      return Set.of();
+    }
+    Set<String> loaded = new LinkedHashSet<>();
+    try (PreparedStatement ps = conn.prepareStatement(SQL_LIST_UNLOCKED)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String entryKey = rs.getString(1);
+          if (entryKey != null && !entryKey.isBlank()) {
+            loaded.add(entryKey.strip());
+          }
+        }
+      }
+    }
+    return Set.copyOf(loaded);
   }
 
   private static boolean isCharacterUnlocked(

@@ -33,6 +33,7 @@ public final class L024SafeExplorationCatalogScanner {
   private static final String SUFFIX = ".effectInfo";
   private static final Pattern EFFECT_REF =
       Pattern.compile("([A-Za-z0-9_.:/\\\\-]+\\.effectInfo)", Pattern.CASE_INSENSITIVE);
+  public static final long MAX_STAGE_FILE_BYTES = 16L * 1024L * 1024L;
   private static final int EFFECT_SCAN_DEPTH = 6;
   private static final int STAGE_SCAN_DEPTH = 3;
 
@@ -46,9 +47,16 @@ public final class L024SafeExplorationCatalogScanner {
       int rejectedUnsafeRefs,
       Set<String> playerAllowedEffectNames,
       Set<String> playerAllowedEffectPaths,
+      Map<String, String> canonicalEffectByLowerPath,
       Map<String, String> fallbackByRef,
       Map<String, String> fallbackByLowerRef,
-      List<ExplorationEffectCatalogService.FallbackBinding> bindings) {}
+      List<ExplorationEffectCatalogService.FallbackBinding> bindings) {
+    public static ScanCatalog empty() {
+      return new ScanCatalog(
+          0, 0, 0, 0, 0, 0, 0,
+          Set.of(), Set.of(), Map.of(), Map.of(), Map.of(), List.of());
+    }
+  }
 
   private static final class ScanCounters {
     int rejectedSymlinks;
@@ -70,17 +78,18 @@ public final class L024SafeExplorationCatalogScanner {
     ScanCounters counters = new ScanCounters();
     Set<String> playerNames = new LinkedHashSet<>();
     Set<String> playerPaths = new LinkedHashSet<>();
-    scanEffectDirectory(realRoot, counters, playerNames, playerPaths);
+    Map<String, String> canonicalByLowerPath = new LinkedHashMap<>();
+    scanEffectDirectory(realRoot, counters, playerNames, playerPaths, canonicalByLowerPath);
 
     List<ExplorationEffectCatalogService.FallbackBinding> bindings = new ArrayList<>();
     Map<String, String> fallback = new LinkedHashMap<>();
     Map<String, String> fallbackLower = new LinkedHashMap<>();
     int scannedStages = scanStageDirectory(
-        realRoot, counters, playerNames, fallback, fallbackLower, bindings);
+        realRoot, counters, canonicalByLowerPath, fallback, fallbackLower, bindings);
 
     return new ScanCatalog(
         scannedStages,
-        playerNames.size(),
+        canonicalByLowerPath.size(),
         bindings.size(),
         counters.rejectedSymlinks,
         counters.rejectedBoundaryEscapes,
@@ -88,44 +97,56 @@ public final class L024SafeExplorationCatalogScanner {
         counters.rejectedUnsafeRefs,
         Set.copyOf(playerNames),
         Set.copyOf(playerPaths),
+        Map.copyOf(canonicalByLowerPath),
         Map.copyOf(fallback),
         Map.copyOf(fallbackLower),
         List.copyOf(bindings));
   }
 
   private static void scanEffectDirectory(
-      Path realRoot, ScanCounters counters, Set<String> playerNames, Set<String> playerPaths)
-      throws IOException {
+      Path realRoot, ScanCounters counters, Set<String> playerNames,
+      Set<String> playerPaths, Map<String, String> canonicalByLowerPath) throws IOException {
     Path effectRoot = realRoot.resolve("AppleMain").resolve("Effect");
     Path verifiedRoot = verifyContainedDirectory(realRoot, effectRoot, counters);
     if (verifiedRoot == null) {
       return;
     }
+    Path realAppleMain = realRoot.resolve("AppleMain").toRealPath();
+    if (!realAppleMain.startsWith(realRoot)) {
+      counters.rejectedBoundaryEscapes++;
+      return;
+    }
     List<Path> safeFiles = collectSafeFiles(realRoot, verifiedRoot, EFFECT_SCAN_DEPTH, counters);
-    Path appleMain = realRoot.resolve("AppleMain");
     for (Path file : safeFiles) {
-      indexEffectFile(appleMain, file, counters, playerNames, playerPaths);
+      indexEffectFile(realAppleMain, file, counters, playerNames, playerPaths, canonicalByLowerPath);
     }
   }
 
   private static void indexEffectFile(
-      Path appleMain, Path realFile, ScanCounters counters,
-      Set<String> playerNames, Set<String> playerPaths) {
+      Path realAppleMain, Path realFile, ScanCounters counters,
+      Set<String> playerNames, Set<String> playerPaths, Map<String, String> canonicalByLowerPath) {
     String lowerName = realFile.getFileName().toString().toLowerCase(Locale.ROOT);
     if (!lowerName.endsWith(".effectinfo") && !lowerName.endsWith(".xml")) {
       return;
     }
-    String relative = appleMain.relativize(realFile).toString().replace('\\', '/');
+    Path relPath = realAppleMain.relativize(realFile);
+    String relative = relPath.toString().replace('\\', '/');
+    if (relPath.isAbsolute() || "..".equals(relative) || relative.startsWith("../")) {
+      counters.rejectedBoundaryEscapes++;
+      return;
+    }
     if (!L024EffectPathPolicy.isPlayerAllowedEffect(relative)) {
       counters.rejectedNonPlayerEffects++;
       return;
     }
+    String lowerRelative = relative.toLowerCase(Locale.ROOT);
     playerNames.add(lowerName);
-    playerPaths.add(relative.toLowerCase(Locale.ROOT));
+    playerPaths.add(lowerRelative);
+    canonicalByLowerPath.putIfAbsent(lowerRelative, relative);
   }
 
   private static int scanStageDirectory(
-      Path realRoot, ScanCounters counters, Set<String> playerNames,
+      Path realRoot, ScanCounters counters, Map<String, String> canonicalByLowerPath,
       Map<String, String> fallback, Map<String, String> fallbackLower,
       List<ExplorationEffectCatalogService.FallbackBinding> bindings) throws IOException {
     Path stageRoot = realRoot.resolve("Common").resolve("Database").resolve("Stage");
@@ -143,27 +164,47 @@ public final class L024SafeExplorationCatalogScanner {
         continue;
       }
       scanned++;
-      inspectStageFile(stage, counters, playerNames, fallback, fallbackLower, bindings);
+      inspectStageFile(stage, counters, canonicalByLowerPath, fallback, fallbackLower, bindings);
     }
     return scanned;
   }
 
   private static Path verifyContainedDirectory(
       Path realRoot, Path candidate, ScanCounters counters) {
-    if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
+    if (!candidate.startsWith(realRoot)) {
+      counters.rejectedBoundaryEscapes++;
       return null;
     }
-    if (Files.isSymbolicLink(candidate)) {
+    if (candidate.equals(realRoot)) {
+      return realRoot;
+    }
+    Path current = realRoot;
+    for (Path segment : realRoot.relativize(candidate)) {
+      current = verifySingleDirectoryStep(realRoot, current.resolve(segment), counters);
+      if (current == null) {
+        return null;
+      }
+    }
+    return current;
+  }
+
+  private static Path verifySingleDirectoryStep(
+      Path realRoot, Path stepPath, ScanCounters counters) {
+    if (!Files.exists(stepPath, LinkOption.NOFOLLOW_LINKS)) {
+      return null;
+    }
+    if (Files.isSymbolicLink(stepPath)) {
       counters.rejectedSymlinks++;
       return null;
     }
     try {
-      Path realCandidate = candidate.toRealPath();
-      if (!realCandidate.startsWith(realRoot)) {
+      Path realStep = stepPath.toRealPath();
+      if (!realStep.startsWith(realRoot)
+          || !Files.isDirectory(realStep, LinkOption.NOFOLLOW_LINKS)) {
         counters.rejectedBoundaryEscapes++;
         return null;
       }
-      return Files.isDirectory(realCandidate, LinkOption.NOFOLLOW_LINKS) ? realCandidate : null;
+      return realStep;
     } catch (IOException e) {
       counters.rejectedBoundaryEscapes++;
       return null;
@@ -243,9 +284,20 @@ public final class L024SafeExplorationCatalogScanner {
   }
 
   private static void inspectStageFile(
-      Path realStage, ScanCounters counters, Set<String> playerNames,
+      Path realStage, ScanCounters counters, Map<String, String> canonicalByLowerPath,
       Map<String, String> fallback, Map<String, String> fallbackLower,
       List<ExplorationEffectCatalogService.FallbackBinding> bindings) throws IOException {
+    long fileSize;
+    try {
+      fileSize = Files.size(realStage);
+    } catch (IOException e) {
+      counters.rejectedUnsafeRefs++;
+      return;
+    }
+    if (fileSize > MAX_STAGE_FILE_BYTES) {
+      counters.rejectedUnsafeRefs++;
+      return;
+    }
     byte[] raw = Files.readAllBytes(realStage);
     Charset encoding = stageEncoding(raw);
     if (!hasEffectSuffix(raw, encoding)) {
@@ -257,7 +309,8 @@ public final class L024SafeExplorationCatalogScanner {
       int start = findRefStart(content, dot);
       if (start < dot && match.region(start, content.length()).lookingAt()) {
         rememberSanitizedBinding(
-            realStage, match.group(1), counters, playerNames, fallback, fallbackLower, bindings);
+            realStage, match.group(1), counters, canonicalByLowerPath, fallback, fallbackLower,
+            bindings);
         dot = match.end() - 1;
       }
     }
@@ -272,7 +325,8 @@ public final class L024SafeExplorationCatalogScanner {
   }
 
   private static void rememberSanitizedBinding(
-      Path realStage, String rawRef, ScanCounters counters, Set<String> playerNames,
+      Path realStage, String rawRef, ScanCounters counters,
+      Map<String, String> canonicalByLowerPath,
       Map<String, String> fallback, Map<String, String> fallbackLower,
       List<ExplorationEffectCatalogService.FallbackBinding> bindings) {
     L024EffectPathPolicy.SanitizeResult sanitized = L024EffectPathPolicy.sanitizeRef(rawRef);
@@ -284,11 +338,11 @@ public final class L024SafeExplorationCatalogScanner {
       counters.rejectedNonPlayerEffects++;
       return;
     }
-    if (playerNames.contains(sanitized.lowerFileName())) {
-      return;
-    }
     String normalized = sanitized.normalizedPath();
     String lowerKey = normalized.toLowerCase(Locale.ROOT);
+    if (canonicalByLowerPath.containsKey(lowerKey)) {
+      return;
+    }
     if (fallbackLower.putIfAbsent(lowerKey, L024EffectPathPolicy.FALLBACK_EFFECT) == null) {
       fallback.put(normalized, L024EffectPathPolicy.FALLBACK_EFFECT);
       bindings.add(new ExplorationEffectCatalogService.FallbackBinding(

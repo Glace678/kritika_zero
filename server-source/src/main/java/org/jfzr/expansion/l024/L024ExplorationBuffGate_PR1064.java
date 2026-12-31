@@ -67,11 +67,11 @@ public final class L024ExplorationBuffGate_PR1064 {
   }
 
   private final L024ExplorationBuffPolicy policy;
-  private final L024ExplorationEffectGuard_PR1064 unlockGuard;
+  private final L024ExplorationEffectGuard unlockGuard;
   private final ConcurrentHashMap<String, ScopeTable> scopes = new ConcurrentHashMap<>();
 
   public L024ExplorationBuffGate_PR1064(
-      L024ExplorationBuffPolicy policy, L024ExplorationEffectGuard_PR1064 unlockGuard) {
+      L024ExplorationBuffPolicy policy, L024ExplorationEffectGuard unlockGuard) {
     if (policy == null || unlockGuard == null) {
       throw new IllegalArgumentException("policy and unlockGuard must not be null");
     }

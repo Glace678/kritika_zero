@@ -14,15 +14,9 @@ public final class L024EffectPathPolicy {
   private static final String EFFECT_SUFFIX = ".effectinfo";
   private static final int MAX_REF_LENGTH = 260;
 
-  private static final Set<String> FORBIDDEN_EXACT_SEGMENTS = Set.of(
-      "boss", "mon", "monster", "mob", "npc", "enemy", "raidboss", "worldboss",
+  private static final Set<String> FORBIDDEN_TOKENS = Set.of(
+      "boss", "mon", "monster", "mob", "npc", "enemy", "raid", "raidboss", "worldboss",
       "gm", "admin", "debug", "system", "trap", "hazard");
-
-  private static final String[] FORBIDDEN_PREFIXES = {
-      "boss", "monster", "mon_", "mon-", "mob_", "mob-", "npc_", "npc-",
-      "enemy_", "enemy-", "raidboss", "worldboss", "gm_", "gm-",
-      "admin_", "admin-", "debug_", "debug-", "trap_", "hazard_"
-  };
 
   public record SanitizeResult(
       boolean valid, String normalizedPath, String lowerFileName, String rejectionCode) {
@@ -68,9 +62,9 @@ public final class L024EffectPathPolicy {
     }
     String[] segments = normalizedPath.split("/");
     for (int i = 0; i < segments.length; i++) {
-      String seg = segments[i].toLowerCase(Locale.ROOT);
-      String token = (i == segments.length - 1) ? stripExtension(seg) : seg;
-      if (isForbiddenToken(token)) {
+      String seg = segments[i];
+      String body = (i == segments.length - 1) ? stripExtension(seg) : seg;
+      if (containsForbiddenToken(body)) {
         return false;
       }
     }
@@ -124,20 +118,75 @@ public final class L024EffectPathPolicy {
     return name.toLowerCase(Locale.ROOT);
   }
 
-  private static String stripExtension(String lowerFileName) {
-    int dot = lowerFileName.lastIndexOf('.');
-    return dot > 0 ? lowerFileName.substring(0, dot) : lowerFileName;
+  private static String stripExtension(String fileName) {
+    int dot = fileName.lastIndexOf('.');
+    return dot > 0 ? fileName.substring(0, dot) : fileName;
   }
 
-  private static boolean isForbiddenToken(String lowerToken) {
-    if (FORBIDDEN_EXACT_SEGMENTS.contains(lowerToken)) {
-      return true;
-    }
-    for (String prefix : FORBIDDEN_PREFIXES) {
-      if (lowerToken.startsWith(prefix)) {
-        return true;
+  private static boolean containsForbiddenToken(String segment) {
+    int len = segment.length();
+    int start = -1;
+    for (int i = 0; i <= len; i++) {
+      boolean alnum = i < len && isAsciiAlnum(segment.charAt(i));
+      if (alnum && start < 0) {
+        start = i;
+      } else if (!alnum && start >= 0) {
+        if (containsForbiddenCamelToken(segment.substring(start, i))) {
+          return true;
+        }
+        start = -1;
       }
     }
     return false;
+  }
+
+  private static boolean containsForbiddenCamelToken(String word) {
+    int start = 0;
+    for (int i = 1; i < word.length(); i++) {
+      if (isCamelBoundary(word, i)) {
+        if (isForbiddenWordToken(word.substring(start, i))) {
+          return true;
+        }
+        start = i;
+      }
+    }
+    return isForbiddenWordToken(word.substring(start));
+  }
+
+  private static boolean isCamelBoundary(String word, int index) {
+    char curr = word.charAt(index);
+    if (!Character.isUpperCase(curr)) {
+      return false;
+    }
+    char prev = word.charAt(index - 1);
+    if (Character.isLowerCase(prev) || Character.isDigit(prev)) {
+      return true;
+    }
+    return Character.isUpperCase(prev)
+        && index + 1 < word.length()
+        && Character.isLowerCase(word.charAt(index + 1));
+  }
+
+  private static boolean isForbiddenWordToken(String rawToken) {
+    String lower = rawToken.toLowerCase(Locale.ROOT);
+    if (FORBIDDEN_TOKENS.contains(lower)) {
+      return true;
+    }
+    String stripped = stripTrailingDigits(lower);
+    return !stripped.isEmpty() && FORBIDDEN_TOKENS.contains(stripped);
+  }
+
+  private static String stripTrailingDigits(String lowerToken) {
+    int end = lowerToken.length();
+    while (end > 0 && Character.isDigit(lowerToken.charAt(end - 1))) {
+      end--;
+    }
+    return lowerToken.substring(0, end);
+  }
+
+  private static boolean isAsciiAlnum(char ch) {
+    return (ch >= 'a' && ch <= 'z')
+        || (ch >= 'A' && ch <= 'Z')
+        || (ch >= '0' && ch <= '9');
   }
 }

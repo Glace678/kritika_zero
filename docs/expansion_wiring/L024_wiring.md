@@ -32,14 +32,18 @@ l024TimeAttack.handle(stateDao, characterId, clientSession, packet, overrides);
 
 <!-- Merged from PR #1048 -->
 
-# L024 探索目录零信任扫描器与解锁白名单门面 — 次日接线清单
+# L024 探索目录零信任扫描器与统一解锁守卫 — 次日接线清单
 
 ## 1. 模块位置与只读契约
 - 独占模块包：`server-source/src/main/java/org/jfzr/expansion/l024/`
-  - `L024EffectPathPolicy`：路径规范化与非玩家前缀（Boss/Monster/NPC/GM/Admin/Debug）策略。
-  - `L024SafeExplorationCatalogScanner`：`toRealPath().startsWith(realRoot)` 根边界校验、符号链接拒绝计数与不可变玩家白名单扫描器。
-  - `L024ExplorationEffectGuard`：带 `characterId` 与只读 SQLite 连接的 `p14_exploration_unlock` (`unlocked = 1`) 零信任解析门面。
-- 回归验证：`server-source/src/test/java/org/jfzr/expansion/L024ExplorationCatalogGuardTest.java`
+  - `L024EffectPathPolicy`：路径规范化与分隔符（`_`/`-`/`.`）+ 驼峰/缩写词分词黑名单策略，阻断中缀/驼峰 Boss/Monster/NPC/Raid/GM/Admin/Debug/System/Trap/Hazard 词元且无子串误杀。
+  - `L024SafeExplorationCatalogScanner`：从 `realRoot` 起逐级校验中间父目录符号链接与根边界、`toRealPath()` 校验 `AppleMain` 相对路径、构建 `canonicalEffectByLowerPath` 权威规范路径索引，并对 Stage XML 强制 16 MiB（`MAX_STAGE_FILE_BYTES`）硬上限。
+  - `L024ExplorationEffectGuard`：统一守卫（已合并消除旧 `L024ExplorationEffectGuard_PR1064`），同时服务 `ZenithPillarHub` 权威规范路径解析与 `L024ExplorationBuffGate_PR1064` 角色解锁态缓存；全链路严格校验 `p14_exploration_unlock.unlocked = 1`，并发写操作通过 `ConcurrentHashMap.compute()` 原子替换不可变集合。
+    - `GuardDecision.authorizedEffect()`：放行时返回 `Optional.of(canonicalPath)`，拒绝态返回 `Optional.empty()`。
+    - `GuardDecision.safeEffectOrFallback()`：拒绝态（`!allowed`）直接抛出 `IllegalStateException`，严禁静默回退至 `FALLBACK_EFFECT`；仅放行态返回权威路径或 `FALLBACK_EFFECT`。
+- 回归验证：
+  - `server-source/src/test/java/org/jfzr/expansion/L024ExplorationCatalogGuardTest.java`
+  - `server-source/src/test/java/org/jfzr/expansion/L024ExplorationBuffGuardTest.java`
 - 不修改《疾风之刃》原版 `FALLBACK_EFFECT`（`Effect/Common/Zenith_SafeFallback_Aura.effectInfo`）及 `p14_exploration_unlock` 表结构。
 
 ## 2. 次日挂载至 `ZenithPillarHub` 的 2 行注册代码
@@ -51,7 +55,7 @@ private volatile org.jfzr.expansion.l024.L024ExplorationEffectGuard explorationE
 public org.jfzr.expansion.l024.L024ExplorationEffectGuard explorationEffectGuard() { return explorationEffectGuard != null ? explorationEffectGuard : (explorationEffectGuard = initL024Guard()); }
 ```
 
-> 说明：推荐在 `ZenithPillarHub` 的 `synchronized (this)` 预热块中调用 `org.jfzr.expansion.l024.L024ExplorationEffectGuard.scanAndCreate(this.resourceRoot)`（与 `ExplorationEffectCatalogService.scan(this.resourceRoot)` 同生命周期），并在读取路径统一通过 `hub.explorationEffectGuard().resolveForCharacter(readOnlyConn, characterId, entryKey, requestedRef)` 执行鉴权解析；若只需最小 2 行挂载，也可直接使用以下两行在 `explorationCatalog()` 激活后同步绑定：
+> 说明：推荐在 `ZenithPillarHub` 的 `synchronized (this)` 预热块中调用 `org.jfzr.expansion.l024.L024ExplorationEffectGuard.scanAndCreate(this.resourceRoot)`（与 `ExplorationEffectCatalogService.scan(this.resourceRoot)` 同生命周期），并在读取路径统一通过 `hub.explorationEffectGuard().resolveForCharacter(readOnlyConn, characterId, entryKey, requestedRef)` 执行鉴权解析；同时 `L024ExplorationBuffGate_PR1064` 直接复用同一 `L024ExplorationEffectGuard` 实例执行 `syncFromDatabase`/`isUnlocked` 鉴权。若只需最小 2 行挂载，也可直接使用以下两行在 `explorationCatalog()` 激活后同步绑定：
 
 ```java
 private volatile org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard;
@@ -60,7 +64,20 @@ public org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard()
 
 ## 3. 接线后验收检查
 1. 编译服务端：`JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py`（预期 0 错误）。
-2. 运行 L024 回归测试：编译并执行 `org.jfzr.expansion.L024ExplorationCatalogGuardTest`。
+2. 运行 L024 目录守卫与双路 Buff 闸门回归测试：
+   ```bash
+   javac --release 21 -encoding UTF-8 \
+     -cp "server-source/build/server.jar:app/lib/*" \
+     -d server-source/build/test-classes \
+     server-source/src/test/java/org/jfzr/expansion/L024ExplorationCatalogGuardTest.java \
+     server-source/src/test/java/org/jfzr/expansion/L024ExplorationBuffGuardTest.java
+   java -ea -Xmx256m \
+     -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
+     org.jfzr.expansion.L024ExplorationCatalogGuardTest
+   java -ea -Xmx256m \
+     -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
+     org.jfzr.expansion.L024ExplorationBuffGuardTest
+   ```
 3. 检查 `AdminControlPlane` `/api/view?view=zenith` 中 Pillar II 状态保持 `ACTIVE` 且日志无服务器绝对路径泄露。
 
 ## 4. 快速回滚方式
@@ -77,8 +94,8 @@ public org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard()
 | 类 | 职责 |
 |---|---|
 | `L024ExplorationBuffPolicy` | 不可变服务端白名单、互斥组（`mutexGroup`）、权威 `maxStacks`、`maxDurationMs`、单属性/全局封顶目录及 Boss 专用 ID 阻断表 |
-| `L024ExplorationEffectGuard` | 角色探索词缀解锁态缓存与 `ExplorationEffectCatalogService`（`p14_exploration_unlock`）只读同步守卫（失败关闭） |
-| `L024ExplorationBuffGate` | 按 `scopeKey` 分段加锁的互斥组唯一槽索引，提供 `CombatModifiers` 与 `BuffTickScheduler` 双路安全施加及作用域清理 |
+| `L024ExplorationEffectGuard` | 统一零信任守卫（供 `ZenithPillarHub` 与 `L024ExplorationBuffGate_PR1064` 共用）：权威规范路径解析 + 并发安全角色解锁态快照缓存，直接执行只读 SQL 严格校验 `p14_exploration_unlock.unlocked = 1` |
+| `L024ExplorationBuffGate_PR1064` | 按 `scopeKey` 分段加锁的互斥组唯一槽索引，提供 `CombatModifiers` 与 `BuffTickScheduler` 双路安全施加及作用域清理 |
 
 ## 2. 推荐挂载入口（只读接入存量类）
 
@@ -86,17 +103,19 @@ public org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard()
 
 ```java
 L024ExplorationBuffPolicy l024Policy = L024ExplorationBuffPolicy.defaultPolicy();
-L024ExplorationEffectGuard l024UnlockGuard = new L024ExplorationEffectGuard();
-L024ExplorationBuffGate l024BuffGate = new L024ExplorationBuffGate(l024Policy, l024UnlockGuard);
+// 可复用 ZenithPillarHub.explorationEffectGuard()，或独立创建纯解锁缓存模式：
+L024ExplorationEffectGuard l024UnlockGuard = L024ExplorationEffectGuard.createUnlockCacheOnly();
+L024ExplorationBuffGate_PR1064 l024BuffGate =
+    new L024ExplorationBuffGate_PR1064(l024Policy, l024UnlockGuard);
 ```
 
-### 2.2 角色进图 / 探索解锁同步（只读调用 `ExplorationEffectCatalogService`）
+### 2.2 角色进图 / 探索解锁同步（严格 `unlocked = 1` 只读快照）
 
-在角色进入副本或完成探索节点写入 `p14_exploration_unlock` 后同步至守卫：
+在角色进入副本或完成探索节点写入 `p14_exploration_unlock` 后同步至守卫（推荐直接使用 `syncFromDatabase`，也兼容 `syncFromCatalog`）：
 
 ```java
 try (Connection conn = database.openConnection()) {
-  l024UnlockGuard.syncFromCatalog(conn, characterId, zenithHub.explorationCatalog());
+  l024UnlockGuard.syncFromDatabase(conn, characterId);
 }
 ```
 
@@ -186,46 +205,6 @@ l024TimeAttack.handle(stateDao, characterId, clientSession, packet, overrides);
 - `MARKET`：`MissionEvent.market(roleLevel, nowMs)`
 - `FISHING`：`MissionEvent.fishing(roleLevel, nowMs)`
 - `AUTOHUNTING`：`MissionEvent.autoHunting(roleLevel, nowMs)`
-
----
-
-<!-- Merged from PR #1048 -->
-
-# L024 探索目录零信任扫描器与解锁白名单门面 — 次日接线清单
-
-## 1. 模块位置与只读契约
-- 独占模块包：`server-source/src/main/java/org/jfzr/expansion/l024/`
-  - `L024EffectPathPolicy`：路径规范化与非玩家前缀（Boss/Monster/NPC/GM/Admin/Debug）策略。
-  - `L024SafeExplorationCatalogScanner`：`toRealPath().startsWith(realRoot)` 根边界校验、符号链接拒绝计数与不可变玩家白名单扫描器。
-  - `L024ExplorationEffectGuard`：带 `characterId` 与只读 SQLite 连接的 `p14_exploration_unlock` (`unlocked = 1`) 零信任解析门面。
-- 回归验证：`server-source/src/test/java/org/jfzr/expansion/L024ExplorationCatalogGuardTest.java`
-- 不修改《疾风之刃》原版 `FALLBACK_EFFECT`（`Effect/Common/Zenith_SafeFallback_Aura.effectInfo`）及 `p14_exploration_unlock` 表结构。
-
-## 2. 次日挂载至 `ZenithPillarHub` 的 2 行注册代码
-
-在 `server-source/src/main/java/org/jfzr/feature/zenith/ZenithPillarHub.java` 中（参考 `explorationCatalog()` 延迟初始化区域，第 132–165 行）：
-
-```java
-private volatile org.jfzr.expansion.l024.L024ExplorationEffectGuard explorationEffectGuard;
-public org.jfzr.expansion.l024.L024ExplorationEffectGuard explorationEffectGuard() { return explorationEffectGuard != null ? explorationEffectGuard : (explorationEffectGuard = initL024Guard()); }
-```
-
-> 说明：推荐在 `ZenithPillarHub` 的 `synchronized (this)` 预热块中调用 `org.jfzr.expansion.l024.L024ExplorationEffectGuard.scanAndCreate(this.resourceRoot)`（与 `ExplorationEffectCatalogService.scan(this.resourceRoot)` 同生命周期），并在读取路径统一通过 `hub.explorationEffectGuard().resolveForCharacter(readOnlyConn, characterId, entryKey, requestedRef)` 执行鉴权解析；若只需最小 2 行挂载，也可直接使用以下两行在 `explorationCatalog()` 激活后同步绑定：
-
-```java
-private volatile org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard;
-public org.jfzr.expansion.l024.L024ExplorationEffectGuard l024ExplorationGuard() throws java.io.IOException { if (l024ExplorationGuard == null) { synchronized (this) { if (l024ExplorationGuard == null) l024ExplorationGuard = org.jfzr.expansion.l024.L024ExplorationEffectGuard.scanAndCreate(this.resourceRoot); } } return l024ExplorationGuard; }
-```
-
-## 3. 接线后验收检查
-1. 编译服务端：`JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py`（预期 0 错误）。
-2. 运行 L024 回归测试：编译并执行 `org.jfzr.expansion.L024ExplorationCatalogGuardTest`。
-3. 检查 `AdminControlPlane` `/api/view?view=zenith` 中 Pillar II 状态保持 `ACTIVE` 且日志无服务器绝对路径泄露。
-
-## 4. 快速回滚方式
-1. 从 `ZenithPillarHub.java` 删除上述 2 行字段与访问器方法（或 `git revert <wiring-commit>`）。
-2. 将调用方切回只读 `hub.explorationCatalog().resolveEffectOrFallback(...)`。
-3. 由于 L024 模块纯只读、无 DDL 变更且不修改原版资源文件，回滚无需任何数据库迁移或资源恢复，重新执行 `python3 server-source/build.py` 即可生效。
 
 ---
 
