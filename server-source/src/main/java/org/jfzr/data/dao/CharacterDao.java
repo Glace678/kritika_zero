@@ -598,8 +598,7 @@ public final class CharacterDao {
       throws java.sql.SQLException {
     try {
       List<ExpiredRow> expired = findExpiredRows(connection, login, now);
-      int deleted =
-          expired.isEmpty() ? 0 : deleteExpiredRows(connection, tx, login, expired, now.toString());
+      int deleted = expired.isEmpty() ? 0 : deleteExpiredRows(connection, tx, login, expired);
       tx.execute("COMMIT");
       return deleted;
     } catch (Exception | Error failure) {
@@ -630,7 +629,7 @@ public final class CharacterDao {
   }
 
   private int deleteExpiredRows(
-      Connection connection, Statement tx, String login, List<ExpiredRow> expired, String nowText)
+      Connection connection, Statement tx, String login, List<ExpiredRow> expired)
       throws java.sql.SQLException {
     String sql = "DELETE FROM game_character WHERE id = ? AND account_id = ? AND delete_at = ?";
     int deleted = 0;
@@ -645,7 +644,7 @@ public final class CharacterDao {
               nonMailEscrows);
           continue;
         }
-        deleted += purgeSingleExpiredRow(connection, tx, login, row, delete, nowText);
+        deleted += purgeSingleExpiredRow(connection, tx, login, row, delete);
       }
     }
     return deleted;
@@ -656,8 +655,7 @@ public final class CharacterDao {
       Statement tx,
       String login,
       ExpiredRow row,
-      PreparedStatement delete,
-      String nowText)
+      PreparedStatement delete)
       throws java.sql.SQLException {
     tx.execute("SAVEPOINT sp_purge_char");
     try {
@@ -666,10 +664,21 @@ public final class CharacterDao {
       }
       delete.setLong(1, row.id());
       delete.setLong(2, row.accountId());
-      delete.setString(3, nowText);
+      delete.setString(3, row.deleteAt());
       int removed = delete.executeUpdate();
+      if (removed != 1) {
+        tx.execute("ROLLBACK TO SAVEPOINT sp_purge_char");
+        tx.execute("RELEASE SAVEPOINT sp_purge_char");
+        log.warn(
+            "到期角色物理删除未命中唯一目标行，已回滚退信清算：账号='{}' characterId={} deleteAt='{}' removed={}",
+            login,
+            row.id(),
+            row.deleteAt(),
+            removed);
+        return 0;
+      }
       tx.execute("RELEASE SAVEPOINT sp_purge_char");
-      return removed;
+      return 1;
     } catch (java.sql.SQLException rowFailure) {
       rollbackSavepointQuietly(tx, rowFailure);
       log.error(
