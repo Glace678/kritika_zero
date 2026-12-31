@@ -329,7 +329,7 @@ final class ContractLuckyEngine {
         grantLuckyRewardInTx(conn, characterId, cfg.roundId(), opcode, drawn, reward, nowEpoch);
     boolean rewardGoldGranted =
         reward.rewardGold() > 0L
-            && P12EventRewardSupport.grantGoldIfSupported(conn, characterId, reward.rewardGold());
+            && P12EventRewardSupport.grantGoldStrict(conn, characterId, reward.rewardGold());
 
     return buildDrawReplyInTx(
         conn, characterId, cfg, lantern, drawn, gain, lanternCounts, reward,

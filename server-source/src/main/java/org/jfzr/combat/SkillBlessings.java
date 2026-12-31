@@ -65,6 +65,12 @@ public final class SkillBlessings {
     if (player != actor || contact == null || book == null || send == null) {
       return;
     }
+    if (current != null) {
+      if (now - current.end() < 0) {
+        return;
+      }
+      clear();
+    }
     var entry = book.find(db, resources, contact.skillId());
     int serial = actor.playerSerial();
     if (entry == null || !bound(serial) || !living() || !permitted(db, entry.rule())) {
@@ -186,7 +192,7 @@ public final class SkillBlessings {
 
   private boolean living() {
     double hp = actor.combatPlayerHp();
-    return hp > 0 && Double.isFinite(hp) && !room.settlementDone();
+    return Double.isFinite(hp) && (hp > 0.0 || hp == -1.0) && !room.settlementDone();
   }
 
   private void schedule(Effect effect, long deadline) {

@@ -13,7 +13,6 @@ final class GmCharacterOperations {
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(GmCharacterOperations.class);
   private final GmOperationServices services;
-  private final GmCharacterEditQuota editQuota = new GmCharacterEditQuota();
 
   GmCharacterOperations(GmOperationServices services) { this.services = services; }
 
@@ -310,6 +309,59 @@ final class GmCharacterOperations {
     return new EditOutcome(null, status, errorCode);
   }
 
+  private static String checkEditQuota(
+      Connection connection,
+      AdminAuth.Login user,
+      long addGoldDelta,
+      long addCashDelta,
+      long nowSec)
+      throws SQLException {
+    long windowStartSec = nowSec - GmCharacterEditQuota.WINDOW_SECONDS;
+    String actorKey = GmCharacterEditQuota.actorKey(user);
+    var usageRows =
+        rows(
+            connection,
+            "SELECT COUNT(*) AS used_requests,"
+                + " COALESCE(SUM(gold_delta), 0) AS used_gold_delta,"
+                + " COALESCE(SUM(cash_delta), 0) AS used_cash_delta"
+                + " FROM p9_gm_character_edit_quota"
+                + " WHERE actor = ? AND at_sec >= ?",
+            actorKey,
+            windowStartSec);
+    if (usageRows.isEmpty()) {
+      return GmCharacterEditQuota.checkRejection(user, 0L, 0L, 0L, addGoldDelta, addCashDelta);
+    }
+    var row = usageRows.getFirst();
+    long usedRequests = ((Number) row.get("used_requests")).longValue();
+    long usedGoldDelta = ((Number) row.get("used_gold_delta")).longValue();
+    long usedCashDelta = ((Number) row.get("used_cash_delta")).longValue();
+    return GmCharacterEditQuota.checkRejection(
+        user, usedRequests, usedGoldDelta, usedCashDelta, addGoldDelta, addCashDelta);
+  }
+
+  private static void recordEditQuota(
+      Connection connection,
+      AdminAuth.Login user,
+      long goldDelta,
+      long cashDelta,
+      long nowSec)
+      throws SQLException {
+    long windowStartSec = nowSec - GmCharacterEditQuota.WINDOW_SECONDS;
+    String actorKey = GmCharacterEditQuota.actorKey(user);
+    update(
+        connection,
+        "DELETE FROM p9_gm_character_edit_quota WHERE at_sec < ?",
+        windowStartSec);
+    update(
+        connection,
+        "INSERT INTO p9_gm_character_edit_quota(actor, at_sec, gold_delta, cash_delta)"
+            + " VALUES(?,?,?,?)",
+        actorKey,
+        nowSec,
+        goldDelta,
+        cashDelta);
+  }
+
   private EditOutcome commitEditCharacter(
       Connection connection,
       AdminAuth.Login user,
@@ -336,8 +388,8 @@ final class GmCharacterOperations {
     }
     long goldDelta = Math.abs(values.gold() - ((Number) before.get("gold")).longValue());
     long cashDelta = Math.abs(values.cash() - ((Number) before.get("cash_point")).longValue());
-    long nowNs = System.nanoTime();
-    String quotaReason = editQuota.checkRejection(user, goldDelta, cashDelta, nowNs);
+    long nowSec = now();
+    String quotaReason = checkEditQuota(connection, user, goldDelta, cashDelta, nowSec);
     if (quotaReason != null) {
       return denyEditCharacter(
           connection,
@@ -359,7 +411,7 @@ final class GmCharacterOperations {
     long auditId =
         services.audit().append(
             connection, user, "edit_character", "char:" + charId, before, after, tok);
-    editQuota.record(user, goldDelta, cashDelta, nowNs);
+    recordEditQuota(connection, user, goldDelta, cashDelta, nowSec);
     return new EditOutcome(characterResponse(after, auditId, tok), 0, null);
   }
 

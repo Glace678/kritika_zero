@@ -6,16 +6,44 @@
 
 package org.jfzr.feature.zenith;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
+import org.jfzr.feature.zenith.guides.StockBuildCatalog;
 
 public final class BuildcraftSynergyService {
   public static final int MAX_ACTIVE_ARCHETYPES = 1;
+  private static final Pattern SAFE_ID_PATTERN =
+      Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
+
+  public static boolean isValidNativeId(String id) {
+    return id != null && SAFE_ID_PATTERN.matcher(id).matches();
+  }
+
+  private static final Pattern VALID_ID_PATTERN =
+      Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
+
+  public static boolean isValidId(String id) {
+    return id != null && VALID_ID_PATTERN.matcher(id).matches();
+  }
+  public static final double MAX_TOTAL_ATTACK_POWER = 1_000_000_000.0;
+  public static final double MAX_TOTAL_CRIT_DAMAGE = 100.0;
+  public static final double MAX_TOTAL_HP = 1_000_000_000.0;
+  public static final double MAX_CRIT_RATE = 1.0;
+
+  public static final int MAX_EQUIPPED_ITEMS = 64;
+  public static final int MAX_EQUIPPED_SKILLS = 128;
+  public static final int MAX_RULE_REQUIRED_IDS = 64;
+  public static final int MAX_RULES = 64;
+  public static final int MAX_ACTIVATIONS = 64;
+  public static final int MAX_ID_LENGTH = 128;
   public enum Dimension {
     EQUIPMENT(true),
     ENHANCE(true),
@@ -57,21 +85,74 @@ public final class BuildcraftSynergyService {
       int minRequiredItems,
       Set<String> requiredSkills,
       int minRequiredSkills,
-      StatDelta activationBonus) {
+      StatDelta activationBonus,
+      String requiredClassId) {
+    public ArchetypeRule(
+        String archetypeId,
+        String displayName,
+        Set<String> requiredItems,
+        int minRequiredItems,
+        Set<String> requiredSkills,
+        int minRequiredSkills,
+        StatDelta activationBonus) {
+      this(
+          archetypeId,
+          displayName,
+          requiredItems,
+          minRequiredItems,
+          requiredSkills,
+          minRequiredSkills,
+          activationBonus,
+          null);
+    }
+
     public ArchetypeRule {
-      if (archetypeId == null || archetypeId.isBlank()) {
-        throw new IllegalArgumentException("ArchetypeRule archetypeId must be non-blank");
+      if (archetypeId == null || archetypeId.isBlank() || !isValidId(archetypeId.strip())) {
+        throw new IllegalArgumentException("ArchetypeRule archetypeId must be a valid original ID");
+      }
+      archetypeId = archetypeId.strip();
+      if (!isValidNativeId(archetypeId)) {
+        throw new IllegalArgumentException("ArchetypeRule archetypeId has invalid format: " + archetypeId);
+      }
+      if (requiredClassId != null) {
+        requiredClassId = requiredClassId.strip();
+        if (!isValidNativeId(requiredClassId)) {
+          throw new IllegalArgumentException("ArchetypeRule requiredClassId has invalid format");
+        }
+      }
+      if (archetypeId.strip().length() > MAX_ID_LENGTH) {
+        throw new IllegalArgumentException(
+            "ArchetypeRule archetypeId exceeds max length " + MAX_ID_LENGTH);
       }
       if (minRequiredItems < 0 || minRequiredSkills < 0) {
         throw new IllegalArgumentException("ArchetypeRule minRequiredItems and minRequiredSkills must be >= 0");
       }
-      requiredItems = normalizeIds(requiredItems);
-      requiredSkills = normalizeIds(requiredSkills);
+      requiredItems = normalizeAndValidateIds(requiredItems, "requiredItems");
+      requiredSkills = normalizeAndValidateIds(requiredSkills, "requiredSkills");
+      requiredItems = normalizeValidatedIds(requiredItems, "requiredItems");
+      requiredSkills = normalizeValidatedIds(requiredSkills, "requiredSkills");
+      requiredItems = normalizeIds(requiredItems, MAX_RULE_REQUIRED_IDS, "requiredItems");
+      requiredSkills = normalizeIds(requiredSkills, MAX_RULE_REQUIRED_IDS, "requiredSkills");
       if (minRequiredItems > requiredItems.size()) {
         throw new IllegalArgumentException("minRequiredItems exceeds deduplicated requiredItems size");
       }
       if (minRequiredSkills > requiredSkills.size()) {
         throw new IllegalArgumentException("minRequiredSkills exceeds deduplicated requiredSkills size");
+      }
+      if (requiredClassId != null) {
+        String trimmedClass = requiredClassId.strip();
+        if (!isValidId(trimmedClass)) {
+          throw new IllegalArgumentException("ArchetypeRule requiredClassId must be a valid original ID");
+        }
+        requiredClassId = trimmedClass;
+      }
+      if (activationBonus == null
+          || !isWithinBonusBound(activationBonus.attackPower(), MAX_TOTAL_ATTACK_POWER)
+          || !isWithinBonusBound(activationBonus.critRate(), MAX_CRIT_RATE)
+          || !isWithinBonusBound(activationBonus.critDamage(), MAX_TOTAL_CRIT_DAMAGE)
+          || !isWithinBonusBound(activationBonus.hp(), MAX_TOTAL_HP)) {
+        throw new IllegalArgumentException(
+            "ArchetypeRule activationBonus must be finite and non-negative within bounds");
       }
     }
   }
@@ -121,32 +202,6 @@ public final class BuildcraftSynergyService {
     return evaluateWithArchetypes(inputs, appearance, List.of());
   }
 
-  public List<ArchetypeActivation> evaluateArchetypes(
-      Set<String> equippedItemIds, Set<String> equippedSkillIds, List<ArchetypeRule> rules) {
-    if (rules == null || rules.isEmpty()) {
-      return List.of();
-    }
-    Set<String> items = normalizeIds(equippedItemIds);
-    Set<String> skills = normalizeIds(equippedSkillIds);
-    List<ArchetypeActivation> out = new ArrayList<>(rules.size());
-    for (ArchetypeRule rule : rules) {
-      if (rule == null) {
-        throw new IllegalArgumentException("ArchetypeRule must not be null");
-      }
-      int reqItems = rule.minRequiredItems();
-      int reqSkills = rule.minRequiredSkills();
-      int matchedItems = countOverlap(items, rule.requiredItems());
-      int matchedSkills = countOverlap(skills, rule.requiredSkills());
-      boolean hasCondition = reqItems > 0 || reqSkills > 0;
-      boolean activated = hasCondition && matchedItems >= reqItems && matchedSkills >= reqSkills;
-      StatDelta bonus = activated ? sanitizeDelta(rule.activationBonus()) : StatDelta.ZERO;
-      out.add(new ArchetypeActivation(
-          rule.archetypeId(), rule.displayName(), activated,
-          matchedItems, reqItems, matchedSkills, reqSkills, bonus));
-    }
-    return List.copyOf(out);
-  }
-
   public BuildSnapshot evaluateWithRules(
       Map<Dimension, StatDelta> inputs,
       AppearanceSpec appearance,
@@ -158,10 +213,89 @@ public final class BuildcraftSynergyService {
     return evaluateWithArchetypes(inputs, appearance, activations);
   }
 
+  public List<ArchetypeActivation> evaluateArchetypes(
+      Set<String> equippedItemIds, Set<String> equippedSkillIds, List<ArchetypeRule> rules) {
+    if (equippedItemIds != null && equippedItemIds.size() > MAX_EQUIPPED_ITEMS) {
+      throw new IllegalArgumentException("equippedItemIds exceeds max size " + MAX_EQUIPPED_ITEMS);
+    }
+    if (equippedSkillIds != null && equippedSkillIds.size() > MAX_EQUIPPED_SKILLS) {
+      throw new IllegalArgumentException("equippedSkillIds exceeds max size " + MAX_EQUIPPED_SKILLS);
+    }
+    if (rules == null || rules.isEmpty()) {
+      return List.of();
+    }
+    Set<String> items = normalizeIds(equippedItemIds);
+    Set<String> skills = normalizeIds(equippedSkillIds);
+    return evaluateNormalizedRules(items, skills, rules, null);
+  }
+
+  public List<ArchetypeActivation> evaluateArchetypesAuthoritative(
+      String role,
+      int characterLevel,
+      Set<String> equippedItemIds,
+      Set<String> equippedSkillIds,
+      List<ArchetypeRule> rules,
+      StockBuildCatalog catalog)
+      throws SQLException {
+    if (catalog == null) {
+      throw new IllegalArgumentException("StockBuildCatalog must not be null");
+    }
+    if (!isValidNativeId(role) || !catalog.isClassRegistered(role)) {
+      throw new IllegalArgumentException("unknown or ambiguous original class");
+    }
+    if (characterLevel < 1 || characterLevel > 150) {
+      throw new IllegalArgumentException("invalid character level");
+    }
+    if (rules == null || rules.isEmpty()) {
+      return List.of();
+    }
+    Set<String> authItems =
+        catalog.filterAuthoritativeItemsForClass(role, characterLevel, equippedItemIds);
+    Set<String> authSkills = catalog.filterAuthoritativeSkillsForClass(role, equippedSkillIds);
+    return evaluateNormalizedRules(authItems, authSkills, rules, role);
+  }
+
+  private static List<ArchetypeActivation> evaluateNormalizedRules(
+      Set<String> items, Set<String> skills, List<ArchetypeRule> rules, String enforcedRole) {
+    if (rules.size() > MAX_RULES) {
+      throw new IllegalArgumentException("rules exceeds max size " + MAX_RULES);
+    }
+    Set<String> seenRuleIds = new HashSet<>(rules.size());
+    List<ArchetypeActivation> out = new ArrayList<>(rules.size());
+    for (ArchetypeRule rule : rules) {
+      if (rule == null) {
+        throw new IllegalArgumentException("ArchetypeRule must not be null");
+      }
+      String canonicalRuleId = rule.archetypeId().strip().toUpperCase(Locale.ROOT);
+      if (!seenRuleIds.add(canonicalRuleId)) {
+        throw new IllegalArgumentException("Duplicate archetypeId in rules: " + rule.archetypeId());
+      }
+      int reqItems = rule.minRequiredItems();
+      int reqSkills = rule.minRequiredSkills();
+      int matchedItems = countOverlap(items, rule.requiredItems());
+      int matchedSkills = countOverlap(skills, rule.requiredSkills());
+      boolean classMatched =
+          enforcedRole == null
+              || rule.requiredClassId() == null
+              || rule.requiredClassId().equals(enforcedRole);
+      boolean hasCondition = reqItems > 0 || reqSkills > 0;
+      boolean activated =
+          classMatched && hasCondition && matchedItems >= reqItems && matchedSkills >= reqSkills;
+      StatDelta bonus = activated ? sanitizeDelta(rule.activationBonus()) : StatDelta.ZERO;
+      out.add(new ArchetypeActivation(
+          rule.archetypeId(), rule.displayName(), activated,
+          matchedItems, reqItems, matchedSkills, reqSkills, bonus));
+    }
+    return List.copyOf(out);
+  }
+
   public BuildSnapshot evaluateWithArchetypes(
       Map<Dimension, StatDelta> inputs,
       AppearanceSpec appearance,
       List<ArchetypeActivation> activations) {
+    if (activations != null && activations.size() > MAX_ACTIVATIONS) {
+      throw new IllegalArgumentException("activations exceeds max size " + MAX_ACTIVATIONS);
+    }
     double atk = 0.0;
     double crit = 0.0;
     double critDmg = 1.5;
@@ -180,25 +314,24 @@ public final class BuildcraftSynergyService {
         if (!hasPositiveCombatStat(d)) {
           continue;
         }
-        atk += d.attackPower();
-        crit += d.critRate();
-        critDmg += d.critDamage();
-        hp += d.hp();
+        atk = boundedAdd(atk, d.attackPower(), MAX_TOTAL_ATTACK_POWER);
+        crit = boundedAdd(crit, d.critRate(), MAX_CRIT_RATE);
+        critDmg = boundedAdd(critDmg, d.critDamage(), MAX_TOTAL_CRIT_DAMAGE);
+        hp = boundedAdd(hp, d.hp(), MAX_TOTAL_HP);
         activeDims++;
       }
     }
     if (activations != null) {
       StatDelta b = sumActivatedBonuses(activations);
-      atk += b.attackPower();
-      crit += b.critRate();
-      critDmg += b.critDamage();
-      hp += b.hp();
+      atk = boundedAdd(atk, b.attackPower(), MAX_TOTAL_ATTACK_POWER);
+      crit = boundedAdd(crit, b.critRate(), MAX_CRIT_RATE);
+      critDmg = boundedAdd(critDmg, b.critDamage(), MAX_TOTAL_CRIT_DAMAGE);
+      hp = boundedAdd(hp, b.hp(), MAX_TOTAL_HP);
     }
-    double cappedCrit = Math.min(1.0, crit);
     boolean dyeValid = appearance == null
         || (appearance.primaryDye() != null && appearance.primaryDye().inSafeGamut()
             && appearance.accentDye() != null && appearance.accentDye().inSafeGamut());
-    return new BuildSnapshot(atk, cappedCrit, critDmg, hp, activeDims, true, dyeValid);
+    return new BuildSnapshot(atk, crit, critDmg, hp, activeDims, true, dyeValid);
   }
 
   private static StatDelta sumActivatedBonuses(List<ArchetypeActivation> activations) {
@@ -208,7 +341,7 @@ public final class BuildcraftSynergyService {
     double hp = 0.0;
     Set<String> appliedArchetypeIds = new LinkedHashSet<>();
     for (ArchetypeActivation act : activations) {
-      if (act == null || !act.activated() || act.appliedBonus() == null) {
+      if (act == null || !act.activated()) {
         continue;
       }
       String key = act.archetypeId().strip().toUpperCase(Locale.ROOT);
@@ -220,33 +353,64 @@ public final class BuildcraftSynergyService {
             "Active archetypes exceed limit " + MAX_ACTIVE_ARCHETYPES + ": " + key);
       }
       StatDelta b = sanitizeDelta(act.appliedBonus());
-      atk += b.attackPower();
-      crit += b.critRate();
-      critDmg += b.critDamage();
-      hp += b.hp();
+      atk = boundedAdd(atk, b.attackPower(), MAX_TOTAL_ATTACK_POWER);
+      crit = boundedAdd(crit, b.critRate(), MAX_CRIT_RATE);
+      critDmg = boundedAdd(critDmg, b.critDamage(), MAX_TOTAL_CRIT_DAMAGE);
+      hp = boundedAdd(hp, b.hp(), MAX_TOTAL_HP);
     }
     return new StatDelta(atk, crit, critDmg, hp);
   }
 
+  private static Set<String> normalizeValidatedIds(Set<String> raw, String fieldName) {
+    Set<String> normalized = normalizeIds(raw);
+    for (String id : normalized) {
+      if (!isValidId(id)) {
+        throw new IllegalArgumentException(
+            "ArchetypeRule " + fieldName + " contains invalid original ID: " + id);
+      }
+    }
+    return normalized;
+  }
+
   static Set<String> normalizeIds(Set<String> raw) {
+    return normalizeIds(raw, MAX_EQUIPPED_SKILLS, "ids");
+  }
+
+  static Set<String> normalizeIds(Set<String> raw, int maxSize, String label) {
     if (raw == null || raw.isEmpty()) {
       return Set.of();
     }
-    Set<String> out = new LinkedHashSet<>();
+    if (raw.size() > maxSize) {
+      throw new IllegalArgumentException(label + " exceeds max size " + maxSize);
+    }
+    Set<String> out = new LinkedHashSet<>(raw.size());
     for (String id : raw) {
-      if (id != null && !id.isBlank()) {
-        out.add(id.strip());
+      if (id == null || id.isBlank()) {
+        continue;
       }
+      String stripped = id.strip();
+      if (stripped.length() > MAX_ID_LENGTH) {
+        throw new IllegalArgumentException(
+            label + " contains id exceeding max length " + MAX_ID_LENGTH);
+      }
+      out.add(stripped);
     }
     return out.isEmpty() ? Set.of() : Collections.unmodifiableSet(out);
   }
 
-  private static int countOverlap(Set<String> equipped, Set<String> required) {
-    if (equipped == null || equipped.isEmpty()) {
-      return 0;
+  private static Set<String> normalizeAndValidateIds(Set<String> raw, String fieldName) {
+    Set<String> normalized = normalizeIds(raw);
+    for (String id : normalized) {
+      if (!isValidNativeId(id)) {
+        throw new IllegalArgumentException("ArchetypeRule " + fieldName + " contains invalid ID: " + id);
+      }
     }
-    Set<String> normalizedRequired = normalizeIds(required);
-    if (normalizedRequired.isEmpty()) {
+    return normalized;
+  }
+
+  private static int countOverlap(Set<String> equipped, Set<String> normalizedRequired) {
+    if (equipped == null || equipped.isEmpty()
+        || normalizedRequired == null || normalizedRequired.isEmpty()) {
       return 0;
     }
     int count = 0;
@@ -286,5 +450,17 @@ public final class BuildcraftSynergyService {
 
   private static double nonNegativeFinite(double value) {
     return Double.isFinite(value) && value > 0.0 ? value : 0.0;
+  }
+
+  private static boolean isWithinBonusBound(double value, double max) {
+    return Double.isFinite(value) && value >= 0.0 && value <= max;
+  }
+
+  private static double boundedAdd(double current, double delta, double max) {
+    double sum = current + delta;
+    if (!Double.isFinite(sum) || sum > max) {
+      return max;
+    }
+    return sum < 0.0 ? 0.0 : sum;
   }
 }

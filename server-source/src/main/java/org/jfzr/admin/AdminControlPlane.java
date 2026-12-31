@@ -132,7 +132,7 @@ public final class AdminControlPlane implements AutoCloseable {
     check(port >= 1024 && port <= 65535, "port_range");
     check(isValidIpv4(bind), "bind_host");
     String allowCidr = resolveAllowCidr(bind);
-    String adminHost = resolveAdminHost(bind);
+    String adminHost = resolveAdminHost(bind, secureCookie);
     PublicOrigin publicOrigin = resolvePublicOrigin(bind, adminHost, secureCookie);
     var secrets = new HashMap<String, char[]>();
     for (String name : List.of("admin", "operator", "viewer")) {
@@ -166,15 +166,20 @@ public final class AdminControlPlane implements AutoCloseable {
     return rawAllow.strip();
   }
 
-  private static String resolveAdminHost(String bind) {
-    if (!"0.0.0.0".equals(bind)) {
-      return null;
-    }
+  private static String resolveAdminHost(String bind, boolean secureCookie) {
     String rawHost = System.getProperty("jfzr.p9.adminHost");
-    check(rawHost != null && !rawHost.isBlank(), "admin_host_required");
-    String host = rawHost.strip();
-    check(isValidHost(host), "admin_host");
-    return host;
+    if ("0.0.0.0".equals(bind)) {
+      check(rawHost != null && !rawHost.isBlank(), "admin_host_required");
+      String host = rawHost.strip();
+      check(isValidHost(host), "admin_host");
+      return host;
+    }
+    if ("127.0.0.1".equals(bind) && secureCookie && rawHost != null && !rawHost.isBlank()) {
+      String host = rawHost.strip();
+      check(isValidHost(host), "admin_host");
+      return host;
+    }
+    return null;
   }
 
   private static PublicOrigin resolvePublicOrigin(
@@ -484,7 +489,8 @@ public final class AdminControlPlane implements AutoCloseable {
 
   private boolean isAllowedDirectHostName(String normalizedHost) {
     if ("127.0.0.1".equals(bindHost)) {
-      return "127.0.0.1".equals(normalizedHost) || "localhost".equals(normalizedHost);
+      return "127.0.0.1".equals(normalizedHost) || "localhost".equals(normalizedHost)
+          || (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)));
     }
     if ("0.0.0.0".equals(bindHost)) {
       return (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)))

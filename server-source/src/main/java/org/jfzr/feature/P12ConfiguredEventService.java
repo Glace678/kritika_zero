@@ -18,6 +18,7 @@ import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
@@ -208,7 +209,7 @@ public final class P12ConfiguredEventService {
       grantedQty = itemQty;
     }
     boolean goldUpdated =
-        P12EventRewardSupport.grantGoldIfSupported(connection, characterId, goldReward);
+        P12EventRewardSupport.grantGoldStrict(connection, characterId, goldReward);
     if (!changes.isEmpty() || goldUpdated) {
       P12EventRewardSupport.insertRewardLedger(
           connection,
@@ -285,7 +286,7 @@ public final class P12ConfiguredEventService {
       totalGold += entry.gold();
     }
     boolean goldUpdated =
-        P12EventRewardSupport.grantGoldIfSupported(connection, characterId, totalGold);
+        P12EventRewardBridge.grantGoldStrictInTx(connection, characterId, totalGold);
     P12EventRewardSupport.insertRewardLedger(
         connection,
         characterId,
@@ -344,28 +345,7 @@ public final class P12ConfiguredEventService {
       int grantCount,
       long nowMillis)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "game_character")) {
-      P12EventRewardSupport.insertRewardLedger(
-          connection,
-          characterId,
-          P12EventSessionService.OP_EVENT_PRESENT_READY,
-          PRESENT_READY_EVENT_KEY,
-          recipientOid,
-          grantCount,
-          "",
-          0,
-          P12EventRewardSupport.STATUS_CODEC_ONLY,
-          nowMillis);
-      return new PresentOutcome(grantCount, List.of(), targetOwner);
-    }
-    require(
-        P12EventRewardSupport.hasFullInventorySchema(connection)
-            && P12EventRewardSupport.hasStockCharacter(connection, targetOwner),
-        "present recipient or inventory schema unavailable");
-    String itemId =
-        P12EventRewardSupport.findFirstUsableItem(
-            connection, P12EventRewardSupport.DEFAULT_REWARD_ITEM);
-    require(!itemId.isEmpty(), "present reward item missing in catalog");
+    String itemId = P12EventRewardSupport.DEFAULT_REWARD_ITEM;
     List<FeatureDb.InventoryChange> changes =
         P12EventRewardSupport.grantItemStrict(connection, targetOwner, itemId, grantCount);
     P12EventRewardSupport.insertRewardLedger(

@@ -10,6 +10,14 @@ import java.util.*;
 /** Room-owned expiring deltas; reapplying the same source replaces, not stacks, its snapshot. */
 public final class CombatModifiers {
   static final int MAX_EFFECTS = 128;
+  private static final double OVERFLOW_CLAMP = 1e12;
+  private static final double MIN_DAMAGE_PLUS_RATE = -0.99;
+  private static final Set<String> MIN_BOUNDED_RATES = Set.of(
+      "DamagePlusRate",
+      "DamagePlusRateToBossMonster",
+      "DamagePlusRateToSuperiorMonster",
+      "DamagePlusRateToSuperArmor",
+      "DamagePlusRateForCounter");
   private static final long MIN_NANO_CLOCK_MAGNITUDE = 1_000_000_000L;
   private static final long MAX_NANO_CLOCK_SKEW = 7L * 86_400_000_000_000L;
 
@@ -100,8 +108,19 @@ public final class CombatModifiers {
     return true;
   }
 
+  private static double clampNonFinite(double merged, Map<String, Double> original, String key) {
+    if (merged == Double.POSITIVE_INFINITY) {
+      return OVERFLOW_CLAMP;
+    }
+    if (merged == Double.NEGATIVE_INFINITY) {
+      return -OVERFLOW_CLAMP;
+    }
+    double fallback = original.getOrDefault(key, 0.0);
+    return Double.isFinite(fallback) ? fallback : 0.0;
+  }
+
   public synchronized void put(String source, Map<String, Double> delta, long until) {
-    store(source, delta, until, false);
+    store(source, delta, until, until == Long.MAX_VALUE);
   }
 
   public synchronized void put(String source, Map<String, Double> delta, long until, long now) {
@@ -115,6 +134,12 @@ public final class CombatModifiers {
     store(source, delta, 0L, true);
   }
 
+  public synchronized void putPermanent(String source, Map<String, Double> delta, long now) {
+    observeNow(now);
+    pruneExpired(now);
+    store(source, delta, 0L, true);
+  }
+
   public synchronized Map<String, Double> apply(Map<String, Double> original, long now) {
     observeNow(now);
     pruneExpired(now);
@@ -122,14 +147,21 @@ public final class CombatModifiers {
       return original;
     }
 
-    Map<String, Double> lookup = new HashMap<>(original);
+    Map<String, Double> lookup = new LinkedHashMap<>(original);
     for (var currentEffect : effects.values()) {
       for (var entry : currentEffect.values.entrySet()) {
-        double merged = lookup.getOrDefault(entry.getKey(), 0.0) + entry.getValue();
+        String key = entry.getKey();
+        double merged = lookup.getOrDefault(key, 0.0) + entry.getValue();
         if (!Double.isFinite(merged)) {
-          return original;
+          merged = clampNonFinite(merged, original, key);
         }
-        lookup.put(entry.getKey(), merged);
+        lookup.put(key, merged);
+      }
+    }
+    for (String rateKey : MIN_BOUNDED_RATES) {
+      Double value = lookup.get(rateKey);
+      if (value != null && value < MIN_DAMAGE_PLUS_RATE) {
+        lookup.put(rateKey, MIN_DAMAGE_PLUS_RATE);
       }
     }
     return Map.copyOf(lookup);

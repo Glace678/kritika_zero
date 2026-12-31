@@ -9,22 +9,31 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.balance.SingleplayerBalanceProfile;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.combat.DamageFormulaEngine.Actor;
 import org.jfzr.combat.DamageFormulaEngine.Attack;
 import org.jfzr.data.Database;
+import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.protocol.NativeRequestEnvelope;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -37,6 +46,8 @@ public final class ZenithCastBoundaryRegression {
   private static final String GENERIC_SKILL = "GenericStrike";
   private static final String EX_SKILL = "DoomDownSlash_EX";
   private static final String BLOOD_SKILL = "BloodSacrifice";
+  private static final String RATIO_BLOOD_SKILL = "RatioBloodSacrifice";
+  private static final String RATIO_MP_SKILL = "RatioManaSlash";
   private static final String BAD_HP_COST_SKILL = "InvalidNegativeHpCost";
   private static final String SKILL_LIST =
       "<allm><SkillList type='array'><item type='resource' value='/Database/Skill/Use.xml'/>"
@@ -54,6 +65,10 @@ public final class ZenithCastBoundaryRegression {
           <SkillIds value='DoomDownSlash_EX'/><AttackPowerRate value='100'/></item>
         <item type='Example::Projectile'><Id value='BloodSacrificeHit'/>
           <SkillIds value='BloodSacrifice'/><AttackPowerRate value='100'/></item>
+        <item type='Example::Projectile'><Id value='RatioBloodSacrificeHit'/>
+          <SkillIds value='RatioBloodSacrifice'/><AttackPowerRate value='100'/></item>
+        <item type='Example::Projectile'><Id value='RatioManaSlashHit'/>
+          <SkillIds value='RatioManaSlash'/><AttackPowerRate value='100'/></item>
       </allm>
       """;
   private static final String SKILL_XML = """
@@ -91,6 +106,22 @@ public final class ZenithCastBoundaryRegression {
             <AttackNum value='1'/><MaxLevel value='3'/>
             <AttackPowerRate value='250'/><AttackPowerRatePerLevel value='25'/>
             <ConsumeMp value='15'/><ConsumeHp value='100'/><Cooldown value='2.0'/>
+          </SkillDetailInfo>
+        </item>
+        <item>
+          <Id value='RatioBloodSacrifice'/><SkillType value='ACTIVE'/>
+          <SkillDetailInfo>
+            <AttackNum value='1'/><MaxLevel value='3'/>
+            <AttackPowerRate value='220'/><AttackPowerRatePerLevel value='20'/>
+            <ConsumeMp value='10'/><ConsumeHp value='0.10'/><Cooldown value='2.0'/>
+          </SkillDetailInfo>
+        </item>
+        <item>
+          <Id value='RatioManaSlash'/><SkillType value='ACTIVE'/>
+          <SkillDetailInfo>
+            <AttackNum value='1'/><MaxLevel value='3'/>
+            <AttackPowerRate value='180'/><AttackPowerRatePerLevel value='15'/>
+            <ConsumeMp value='0.06'/><Cooldown value='2.0'/>
           </SkillDetailInfo>
         </item>
         <item>
@@ -175,6 +206,10 @@ public final class ZenithCastBoundaryRegression {
         "NpcStatus[\"MaxHp\"][1].Basis = 1000;\n", StandardCharsets.ISO_8859_1);
     Files.writeString(formulaDir.resolve("RequiredValueTable.lua"),
         "RequiredArmorList[1] = 100;\n"
+            + "Armor_BaseProbability = 0.0;\n"
+            + "Armor_DeltaPerValueDiff = 0.0;\n"
+            + "Armor_Min = 0.0;\n"
+            + "Armor_Max = 0.9;\n"
             + "RequiredCriticalRatingList[1] = 100;\n"
             + "CriticalRating_BaseProbability = 0.05;\n"
             + "CriticalRating_DeltaPerValueDiff = 0.05;\n"
@@ -250,9 +285,67 @@ public final class ZenithCastBoundaryRegression {
       rejectNonFinite(engine, attacker,
           new Actor(1, false, "NORMAL", Map.of("Armor", 0d, "DamageMinusRate", Double.POSITIVE_INFINITY)),
           Attack.ORDINARY);
+
+      var zeroEffectiveAttacker = new Actor(1, true, "PLAYER",
+          Map.of("AttackPower", 1000d, "DamagePlusRate", -1.0d));
+      var negEffectiveAttacker = new Actor(1, true, "PLAYER",
+          Map.of("AttackPower", 1000d, "DamagePlusRate", -1.5d));
+      require(engine.roll(zeroEffectiveAttacker, baseTarget, Attack.ORDINARY, 0, 1).amount() == 1L,
+          "Zenith DamagePlusRate=-1.0 must settle to 1L without throwing");
+      require(engine.roll(negEffectiveAttacker, baseTarget, Attack.ORDINARY, 0, 1).amount() == 1L,
+          "Zenith DamagePlusRate=-1.5 must settle to 1L without throwing");
+      rejectNonFinite(engine,
+          new Actor(1, true, "PLAYER", Map.of("AttackPower", 1000d, "DamagePlusRate", Double.NaN)),
+          baseTarget, Attack.ORDINARY);
+      rejectNonFinite(engine,
+          new Actor(1, true, "PLAYER", Map.of("AttackPower", Double.MAX_VALUE, "DamagePlusRate", Double.MAX_VALUE)),
+          baseTarget, Attack.ORDINARY);
+
+      checkOrdinaryFormulaBoundaries(tables);
     } finally {
       deleteTree(resourceRoot);
     }
+  }
+
+  private static void checkOrdinaryFormulaBoundaries(FormulaTables tables) {
+    var ordinary = new DamageFormulaEngine(tables);
+    var boss = new Actor(1, false, "BOSS", Map.of("AttackPower", 10000d));
+    var doubleReducedPlayer = new Actor(1, true, "PLAYER",
+        Map.of("Armor", 0d, "DamageMinusRate", 1.5d, "DamageMinusRateFromBossMonster", 1.5d));
+    long npcToPlayer = ordinary.roll(boss, doubleReducedPlayer, Attack.ORDINARY, 1, 1).amount();
+    require(npcToPlayer == 1L,
+        "double 1.5 damage reduction must clamp to 1L instead of flipping positive, got " + npcToPlayer);
+
+    var debuffedPlayer = new Actor(1, true, "PLAYER",
+        Map.of("AttackPower", 10000d, "DamagePlusRate", -1.5d));
+    var reducedBoss = new Actor(1, false, "BOSS", Map.of("Armor", 0d, "DamageMinusRate", 1.5d));
+    long playerToNpc = ordinary.roll(debuffedPlayer, reducedBoss, Attack.ORDINARY, 1, 1).amount();
+    require(playerToNpc == 1L,
+        "negative plusRate and over-1.0 minusRate must clamp to 1L, got " + playerToNpc);
+
+    var noShieldPlayer = new Actor(1, true, "PLAYER", Map.of("Armor", 0d));
+    var negShieldPlayer = new Actor(1, true, "PLAYER",
+        Map.of("Armor", 0d, "IceShield_RemainArmor", -500d));
+    var posShieldPlayer = new Actor(1, true, "PLAYER",
+        Map.of("Armor", 0d, "IceShield_RemainArmor", 500d));
+    long baseTaken = ordinary.roll(boss, noShieldPlayer, Attack.ORDINARY, 1, 1).amount();
+    long negShieldTaken = ordinary.roll(boss, negShieldPlayer, Attack.ORDINARY, 1, 1).amount();
+    long posShieldTaken = ordinary.roll(boss, posShieldPlayer, Attack.ORDINARY, 1, 1).amount();
+    require(negShieldTaken == baseTaken,
+        "negative IceShield_RemainArmor must not amplify damage: " + negShieldTaken + " vs " + baseTaken);
+    require(posShieldTaken == baseTaken - 500L,
+        "positive IceShield_RemainArmor must still reduce damage: " + posShieldTaken + " vs " + baseTaken);
+
+    var negInfAttacker = new Actor(1, true, "PLAYER",
+        Map.of("AttackPower", Double.MAX_VALUE, "BackAtkDmgRate", -2.0d));
+    var backAttack = new Attack(1.0, true, false);
+    boolean threw = false;
+    try {
+      ordinary.roll(negInfAttacker, new Actor(1, false, "NORMAL", Map.of("Armor", 0d)), backAttack, 1, 1);
+    } catch (ArithmeticException expected) {
+      threw = true;
+    }
+    require(threw, "-Infinity damage overflow must throw ArithmeticException instead of clamping to 1L");
   }
 
 
@@ -482,6 +575,45 @@ public final class ZenithCastBoundaryRegression {
     Path projDir = Files.createDirectories(root.resolve("Common/Database/Projectile"));
     Files.writeString(projDir.resolveSibling("ProjectileList.xml"), PROJECTILE_LIST);
     Files.writeString(projDir.resolve("Use.xml"), PROJECTILE_XML);
+    Path formulaDir = Files.createDirectories(root.resolve("Common/Script/Formula"));
+    Path stageDir = Files.createDirectories(root.resolve("Common/Database/Stage"));
+    StringBuilder npcLua = new StringBuilder("NpcStatus[\"MaxHp\"][1].Basis = 1000;\n")
+        .append("NpcStatus[\"MaxHp\"].NORMAL = 1;\n");
+    for (String stat : new String[] {
+        "AttackPower", "Armor", "HitRating", "CriticalRating",
+        "EvadeCriticalRating", "DamageFloatingRange", "EvadeRating",
+        "Resist_Fire", "Resist_Ice", "Resist_Elec", "Resist_Dark", "Resist_Poison"}) {
+      double basis = "AttackPower".equals(stat) ? 100.0 : 0.0;
+      npcLua.append("NpcStatus[\"").append(stat).append("\"].Basis = ").append(basis).append(";\n")
+          .append("NpcStatus[\"").append(stat).append("\"].Increment = 0;\n")
+          .append("NpcStatus[\"").append(stat).append("\"].NORMAL = 1;\n");
+    }
+    Files.writeString(formulaDir.resolve("NpcStatus.lua"), npcLua.toString(), StandardCharsets.ISO_8859_1);
+    Files.writeString(formulaDir.resolve("RequiredValueTable.lua"),
+        "RequiredArmorList[1] = 100;\n"
+            + "RequiredArmorList[15] = 100;\n"
+            + "Armor_BaseProbability = 0.05;\n"
+            + "Armor_DeltaPerValueDiff = 0.05;\n"
+            + "Armor_Min = 0.0;\n"
+            + "Armor_Max = 0.8;\n"
+            + "RequiredCriticalRatingList[1] = 100;\n"
+            + "RequiredCriticalRatingList[15] = 100;\n"
+            + "CriticalRating_BaseProbability = 0.05;\n"
+            + "CriticalRating_DeltaPerValueDiff = 0.05;\n"
+            + "CriticalRating_Min = 0.0;\n"
+            + "CriticalRating_Max = 1.0;\n"
+            + "RequiredEvadeCriticalRatingList[1] = 100;\n"
+            + "RequiredEvadeCriticalRatingList[15] = 100;\n"
+            + "EvadeCriticalRating_BaseProbability = 0.05;\n"
+            + "EvadeCriticalRating_DeltaPerValueDiff = 0.05;\n"
+            + "EvadeCriticalRating_Min = 0.0;\n"
+            + "EvadeCriticalRating_Max = 1.0;\n",
+        StandardCharsets.ISO_8859_1);
+    Files.writeString(stageDir.resolve("StageDifficultySettings.xml"),
+        "<Root><StageDifficultySettings>"
+            + "<item><Id value=\"NORMAL\"/><StatusIncreaseRate/></item>"
+            + "</StageDifficultySettings></Root>\n",
+        StandardCharsets.UTF_8);
     return root;
   }
 
@@ -495,6 +627,16 @@ public final class ZenithCastBoundaryRegression {
           + "level INTEGER NOT NULL, delete_at TEXT)");
       st.execute("CREATE TABLE character_skill("
           + "character_id INTEGER NOT NULL, skill_id TEXT NOT NULL, level INTEGER NOT NULL)");
+      st.execute("CREATE TABLE Npc(row_id INTEGER PRIMARY KEY, Id TEXT, _parent_type TEXT, "
+          + "Rank TEXT, ClassType TEXT, Level INTEGER, DeltaLevel INTEGER, RaceId TEXT, "
+          + "src_file TEXT, Unhitable TEXT, Ignorable TEXT, AiScript TEXT, HpGaugeLine TEXT)");
+      st.execute("CREATE TABLE NamedNpc(Id TEXT, BaseNpcId TEXT, Rank TEXT, Ignorable TEXT)");
+      st.execute("CREATE TABLE RaceInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+      st.execute("CREATE TABLE npc_vital_default(npc_id TEXT, absolute_hp REAL, hp_rate REAL, little_hp INTEGER)");
+      st.execute("CREATE TABLE npc_vital_race(race_id TEXT, hp_rate REAL)");
+      st.execute("INSERT INTO Npc VALUES (1, 'GoblinFighter', '', 'NORMAL', 'NORMAL', 1, 0, "
+          + "'GOBLIN', '', 'false', 'false', 'goblin.ai', '1')");
+      st.execute("INSERT INTO npc_vital_default VALUES ('GoblinFighter', 50000.0, 1.0, 0)");
       st.execute("INSERT INTO account(id, login) VALUES (1, 'hero'), (2, 'other')");
       st.execute("INSERT INTO ClassInfo(Id, ClassType) VALUES "
           + "('F_WARRIOR', '1'), ('F_WARRIOR_01', '11'), ('F_MAGE', '2')");
@@ -507,6 +649,7 @@ public final class ZenithCastBoundaryRegression {
       st.execute("INSERT INTO character_skill(character_id, skill_id, level) VALUES "
           + "(1, 'WarriorSlash', 2), (1, 'GenericStrike', 1),"
           + "(1, 'DoomDownSlash_EX', 1), (1, 'BloodSacrifice', 1),"
+          + "(1, 'RatioBloodSacrifice', 1), (1, 'RatioManaSlash', 1),"
           + "(2, 'WarriorSlash', 1), (2, 'GenericStrike', 1),"
           + "(3, 'WarriorSlash', 2),"
           + "(4, 'WarriorSlash', 2), (4, 'DoomDownSlash_EX', 1),"
@@ -728,6 +871,237 @@ public final class ZenithCastBoundaryRegression {
         "ConsumeHp skill with sufficient HP must succeed");
     require(sufficientHp.combatPlayerHp() == 200.0, "accepted ConsumeHp cast must debit HP");
     require(sufficientHp.combatPlayerMp() == 485.0, "accepted ConsumeHp cast must debit MP");
+
+    // 进图满血哨兵 -1.0 释放固定扣血与比例扣血技能应按权威 MaxHp 结算并写回新血量
+    Session sentinelFlatHp = makeSession(channel, 1, -1.0);
+    SkillCast sentinelFlatCast = new SkillCast();
+    require(sentinelFlatCast.start(db, root, sentinelFlatHp, bloodBody, now),
+        "-1.0 满血哨兵释放固定扣血技能应成功");
+    require(sentinelFlatHp.combatPlayerHp() == 900.0,
+        "-1.0 满血哨兵固定扣血应按 MaxHp(1000)-100=900 写回，实际=" + sentinelFlatHp.combatPlayerHp());
+    require(sentinelFlatHp.combatPlayerMp() == 485.0, "-1.0 满血哨兵固定扣血应同步扣除 MP");
+
+    byte[] ratioBloodBody = castBody(RATIO_BLOOD_SKILL);
+    Session sentinelRatioHp = makeSession(channel, 1, -1.0);
+    SkillCast sentinelRatioCast = new SkillCast();
+    require(sentinelRatioCast.start(db, root, sentinelRatioHp, ratioBloodBody, now),
+        "-1.0 满血哨兵释放比例扣血技能应成功");
+    require(sentinelRatioHp.combatPlayerHp() == 900.0,
+        "-1.0 满血哨兵比例扣血应按 MaxHp(1000)-100=900 写回，实际=" + sentinelRatioHp.combatPlayerHp());
+    require(sentinelRatioHp.combatPlayerMp() == 490.0, "-1.0 满血哨兵比例扣血应同步扣除 MP");
+
+    Session sentinelInsufficientMaxHp = makeSession(channel, 1, -1.0);
+    sentinelInsufficientMaxHp.actorStatusValues(Map.of("MaxHp", 100.0, "MaxMp", 500.0));
+    require(!new SkillCast().start(db, root, sentinelInsufficientMaxHp, bloodBody, now),
+        "-1.0 满血哨兵若 MaxHp-hpCost 低于安全血线必须拒绝");
+    require(sentinelInsufficientMaxHp.combatPlayerHp() == -1.0
+        && sentinelInsufficientMaxHp.combatPlayerMp() == 500.0,
+        "被拒的 -1.0 扣血技能不得改动 HP 或 MP");
+
+    Session sentinelMissingMaxHp = makeSession(channel, 1, -1.0);
+    sentinelMissingMaxHp.actorStatusValues(Map.of("MaxMp", 500.0));
+    require(!new SkillCast().start(db, root, sentinelMissingMaxHp, bloodBody, now),
+        "-1.0 满血哨兵缺少权威 MaxHp 时必须拒绝扣血技能");
+    require(sentinelMissingMaxHp.combatPlayerHp() == -1.0
+        && sentinelMissingMaxHp.combatPlayerMp() == 500.0,
+        "缺少 MaxHp 被拒时不得改动 HP 或 MP");
+  }
+
+  private static void checkResetSentinelMpAndRatioMpCost(
+      Database db, Path root, EmbeddedChannel channel) {
+    byte[] warriorBody = castBody(WARRIOR_SKILL);
+    long now = 4_000_000_000L;
+    Session actor = makeSession(channel, 1, -1.0);
+    SkillCast cast = new SkillCast();
+    require(cast.start(db, root, actor, warriorBody, now), "首局施法应成功");
+    require(actor.combatPlayerMp() == 480.0, "首局施法后应余 480 MP");
+
+    cast.reset();
+    actor.combatPlayerMp(-1.0);
+    require(cast.start(db, root, actor, warriorBody, now + 100_000L),
+        "reset 后跨局 -1.0 MP 哨兵应允许立即施法");
+    require(actor.combatPlayerMp() == 480.0,
+        "reset 后 -1.0 MP 必须按 MaxMp(500) 重置而非复用上局残蓝 480，实际=" + actor.combatPlayerMp());
+
+    int ratioHash = ItemHash.of(RATIO_MP_SKILL);
+    int warriorHash = ItemHash.of(WARRIOR_SKILL);
+    require(SkillCast.mpCost(root, ratioHash, 500.0) == 30L,
+        "比例蓝耗 0.06 * 500 应换算为 30L");
+    require(SkillCast.mpCost(root, ratioHash, 505.0) == 31L,
+        "比例蓝耗 0.06 * 505 应向上取整为 31L");
+    require(SkillCast.mpCost(root, ratioHash, 0.0) == 0L,
+        "缺少有效 MaxMp 时比例蓝耗应返回 0L");
+    require(SkillCast.mpCost(root, warriorHash, 500.0) == 20L,
+        "固定蓝耗 20 应保持 20L");
+    require(SkillCast.mpCost(root, warriorHash) == 20L,
+        "旧 2 参数固定蓝耗重载应保持 20L");
+  }
+
+  private static void checkBlessingsSentinelAndExpiredRenewal(Path scratch, Path root)
+      throws Exception {
+    Path soloDbPath = scratch.resolve("blessing-sentinel.db");
+    SoloBalance solo = new SoloBalance(true, 0, 0, 0, 1, 150, 0);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database soloDb = new Database(soloDbPath.toString(), solo)) {
+      try (var conn = soloDb.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, class_id INTEGER NOT NULL, "
+            + "level INTEGER NOT NULL, delete_at TEXT)");
+        st.execute("CREATE TABLE character_skill("
+            + "character_id INTEGER NOT NULL, skill_id TEXT NOT NULL, level INTEGER NOT NULL)");
+        st.execute("CREATE TABLE StageInfo("
+            + "Id TEXT NOT NULL, StageType TEXT NOT NULL, IsPractice TEXT, Practice_Enable TEXT)");
+        st.execute("INSERT INTO account(id, login) VALUES (1, 'hero')");
+        st.execute("INSERT INTO game_character(id, account_id, class_id, level, delete_at) "
+            + "VALUES (1, 1, 1, 15, NULL)");
+        st.execute("INSERT INTO character_skill(character_id, skill_id, level) "
+            + "VALUES (1, 'WarriorSlash', 2)");
+        st.execute("INSERT INTO StageInfo(Id, StageType, IsPractice, Practice_Enable) "
+            + "VALUES ('Ep01Stage01', 'STAGE', 'false', 'false')");
+      }
+
+      Session session = makeSession(channel, 1, -1.0);
+      session.currentStage("Ep01Stage01");
+      session.dungeonRunId("run-sentinel-1");
+      session.dungeonDifficulty(0);
+
+      SkillBlessingBook.Row row = new SkillBlessingBook.Row(
+          WARRIOR_SKILL, "Use.xml", "F_WARRIOR", "Act1", 10, 3, 5, 1,
+          "F_WARRIOR", "Act1", 0.05, 0.20, "Buff_Test", "Buff.xml", "icon", "name",
+          "Delta_Test", "AttackPower", 100.0);
+      SkillBlessingBook.Entry entry = new SkillBlessingBook.Entry(row, Map.of("AttackPower", 100.0));
+      Constructor<SkillBlessingBook> bookCtor =
+          SkillBlessingBook.class.getDeclaredConstructor(Database.class, Path.class, Map.class);
+      bookCtor.setAccessible(true);
+      SkillBlessingBook book = bookCtor.newInstance(
+          soloDb, root.toAbsolutePath().normalize(), Map.of(WARRIOR_SKILL, entry));
+
+      Field currentField = SkillBlessings.class.getDeclaredField("current");
+      currentField.setAccessible(true);
+      SkillBlessings blessings = new SkillBlessings(session.stageRoom().combat(), session);
+      SkillCast.Contact contact = new SkillCast.Contact(1.0, "", "", WARRIOR_SKILL, 1L, 0);
+      List<Packet> emitted = new ArrayList<>();
+
+      // 死亡状态 (hp == 0.0) 仍应被拒绝
+      session.combatPlayerHp(0.0);
+      long t0 = System.nanoTime();
+      blessings.paid(soloDb, root, session, contact, book, t0, emitted::add);
+      require(currentField.get(blessings) == null, "hp == 0.0 时不得挂载祝福");
+
+      // 满血哨兵 (hp == -1.0) 应允许挂载祝福
+      session.combatPlayerHp(-1.0);
+      blessings.paid(soloDb, root, session, contact, book, t0, emitted::add);
+      Object firstEffect = currentField.get(blessings);
+      require(firstEffect != null, "hp == -1.0 满血哨兵应允许挂载祝福");
+
+      // 未过期前重复施法保持单层上限，不得覆盖 current
+      long beforeEnd = t0 + 100_000_000L;
+      blessings.paid(soloDb, root, session, contact, book, beforeEnd, emitted::add);
+      require(currentField.get(blessings) == firstEffect, "未过期祝福期间不得重复挂载覆盖");
+
+      // 超过 end（delay 0.05s + duration 0.20s = 0.25s）后应先清理过期槽位并允许立即续杯
+      long afterEnd = t0 + 300_000_000L;
+      blessings.paid(soloDb, root, session, contact, book, afterEnd, emitted::add);
+      Object renewedEffect = currentField.get(blessings);
+      require(renewedEffect != null && renewedEffect != firstEffect,
+          "旧祝福过期后应清理过期槽位并允许立即续杯");
+      blessings.clear();
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static byte[] buildHitReport(int[]... targetAttackerPairs) {
+    PacketWriter writer = new PacketWriter()
+        .u32(CombatHandler.HIT_MAGIC)
+        .u32(targetAttackerPairs.length);
+    for (int[] pair : targetAttackerPairs) {
+      byte[] entry = new byte[109];
+      java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(entry).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+      buf.putInt(8, pair[0]);
+      buf.putInt(12, pair[1]);
+      writer.bytes(entry);
+    }
+    return writer.u8(0).u16(0).toByteArray();
+  }
+
+  private static void checkHitReportExGaugeCharging(
+      Database db, Path root, EmbeddedChannel channel) throws InterruptedException {
+    NpcClassifier.bindSources(root.toString(), db);
+    Session session = makeSession(channel, 1, 10000.0);
+    session.villageEntry(false);
+    session.currentStage("ExChargeStage");
+    session.dungeonRunId("ex-charge-run");
+    session.actorStatusValues(Map.of(
+        "MaxHp", 10000.0, "MaxMp", 500.0, "AttackPower", 500.0, "Armor", 0.0, "AttackSpeed", 1.0));
+    StageCombatState combat = session.stageRoom().combat();
+    combat.bindCombat(db, root, session, 1, 15, "NORMAL");
+
+    int playerSerial = session.playerSerial();
+    int monsterSerial = 9001;
+    session.scenePosition(new float[] {100f, 0f, 100f});
+    session.lootPosition(monsterSerial, new float[] {150f, 0f, 100f});
+    session.questNpc(monsterSerial, "GoblinFighter");
+    CombatHandler.noteFrame(
+        session, 1, 0xF704, CombatHandler.buildCreatePopInfoNpc(0, monsterSerial, 0, 50000L, 50000L));
+
+    long awakeningBefore = Phase8GameplayRouter.serverAwakeningGauge(1);
+    double hpBefore = session.combatPlayerHp();
+    int monsterHits = CombatHandler.onHitReport(
+        session, buildHitReport(new int[] {playerSerial, monsterSerial}), (op, body) -> {});
+    require(monsterHits == 1, "monster hit against player should apply");
+    require(session.combatPlayerHp() < hpBefore, "monster hit should reduce player HP");
+    require(CombatHandler.exGauge(session) == 0.0,
+        "monster hit against player must not charge EX gauge, got " + CombatHandler.exGauge(session));
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore,
+        "monster hit against player must not charge awakening gauge");
+
+    require(combat.useSkill(session, castBody(WARRIOR_SKILL)), "normal skill cast should succeed");
+    int normalHits = CombatHandler.onHitReport(
+        session, buildHitReport(new int[] {monsterSerial, playerSerial}), (op, body) -> {});
+    require(normalHits == 1, "normal skill hit against monster should apply");
+    require(CombatHandler.exGauge(session) == 10.0,
+        "normal player hit should charge +10.0 EX gauge, got " + CombatHandler.exGauge(session));
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore + 10L,
+        "normal player hit should charge +10 awakening gauge");
+
+    double hpBeforeMixed = session.combatPlayerHp();
+    int mixedHits = CombatHandler.onHitReport(
+        session,
+        buildHitReport(
+            new int[] {monsterSerial, playerSerial},
+            new int[] {playerSerial, monsterSerial}),
+        (op, body) -> {});
+    require(mixedHits == 2, "mixed packet should apply both player and monster hits");
+    require(session.combatPlayerHp() < hpBeforeMixed, "mixed packet monster hit should reduce player HP");
+    require(CombatHandler.exGauge(session) == 20.0,
+        "mixed packet should charge only +10.0 for player hit, got " + CombatHandler.exGauge(session));
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore + 20L,
+        "mixed packet should charge only +10 awakening gauge for player hit");
+
+    byte[] playerHitPacket = buildHitReport(new int[] {monsterSerial, playerSerial});
+    for (int i = 0; i < 8; i++) {
+      if (i % 2 == 0) {
+        Thread.sleep(110L);
+      }
+      require(CombatHandler.onHitReport(session, playerHitPacket, (op, body) -> {}) == 1,
+          "charging hit " + i + " should apply");
+    }
+    require(CombatHandler.exGauge(session) == 100.0,
+        "10 total non-EX player hits should reach 100.0 EX gauge");
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore + 100L,
+        "10 total non-EX player hits should charge +100 awakening gauge");
+
+    Thread.sleep(160L);
+    require(combat.useSkill(session, castBody(EX_SKILL)), "EX skill cast at 100.0 gauge should succeed");
+    require(CombatHandler.exGauge(session) == 0.0, "EX skill cast must debit EX gauge to 0.0");
+    int exHits = CombatHandler.onHitReport(session, playerHitPacket, (op, body) -> {});
+    require(exHits == 1, "EX skill hit against monster should apply");
+    require(CombatHandler.exGauge(session) == 0.0,
+        "EX skill hit must not self-recharge EX gauge, got " + CombatHandler.exGauge(session));
+    require(Phase8GameplayRouter.serverAwakeningGauge(1) == awakeningBefore + 100L,
+        "EX skill hit must not charge awakening gauge");
   }
 
   private static void checkCastGuards() throws Exception {
@@ -741,6 +1115,9 @@ public final class ZenithCastBoundaryRegression {
       checkGlobalCooldownGuard(db, root, channel);
       checkNativeLaunchClockScaling();
       checkExGaugeAndNonMpCostGuards(db, root, channel);
+      checkResetSentinelMpAndRatioMpCost(db, root, channel);
+      checkBlessingsSentinelAndExpiredRenewal(scratch, root);
+      checkHitReportExGaugeCharging(db, root, channel);
     } finally {
       channel.finishAndReleaseAll();
     }

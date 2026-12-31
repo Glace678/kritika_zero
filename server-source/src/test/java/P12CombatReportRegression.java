@@ -169,6 +169,12 @@ public final class P12CombatReportRegression {
   static byte[] nativeUseSkillBody(int opcode, int skillHash) {
     byte[] body = new byte[18 + 3];
     put32(body, 0, skillHash);
+    int paramTag = org.jfzr.protocol.OpcodeHash.hash16("Param");
+    int mapTag = org.jfzr.protocol.OpcodeHash.hash16("associative_array");
+    body[4] = (byte) (paramTag & 0xFF);
+    body[5] = (byte) ((paramTag >>> 8) & 0xFF);
+    body[6] = (byte) (mapTag & 0xFF);
+    body[7] = (byte) ((mapTag >>> 8) & 0xFF);
     int total = org.jfzr.protocol.FrameCodec.HEADER_LEN + body.length;
     int stream = org.jfzr.protocol.FrameCodec.HASH_NETSTREAM;
     int crc = 0;
@@ -1455,6 +1461,8 @@ public final class P12CombatReportRegression {
     verifyMotionOnlyTelemetryLifecycleAndArchive();
     verifyProjectileHitDropAudit();
     verifyVerifiedHitDropAuditAndFairPlayEnforcement();
+    verifyBuffFloorLifecycleCleanup();
+    verifyBuffUplinkOwnershipAndFloorOverflowGuards();
     verifyHitRateLimitEvictionAndRangeFailClosed();
     verifyProjectileHitEntityWhitelistPreFilter();
     verifyDeathRebirthOwnershipAndRadiusHardening();
@@ -1597,43 +1605,153 @@ public final class P12CombatReportRegression {
   private static void verifyCombatActionRouterPreCastGate() throws Exception {
     Path dir = Files.createTempDirectory("p12-inv4-cast-gate-");
     Path dbPath = dir.resolve("cast.sqlite");
+    Path resRoot = dir.resolve("res");
+    Path skillDir = Files.createDirectories(resRoot.resolve("Common/Database/Skill"));
+    Files.writeString(
+        skillDir.resolveSibling("SkillList.xml"),
+        "<allm><SkillList type='array'><item type='resource' value='/Database/Skill/Use.xml'/>"
+            + "</SkillList></allm>");
+    Files.writeString(
+        skillDir.resolve("Use.xml"),
+        "<allm><Skills><item><Id value='PostFairPlayRatioSkill'/><SkillType value='ACTIVE'/>"
+            + "<SkillDetailInfo><AttackNum value='1'/><MaxLevel value='3'/>"
+            + "<AttackPowerRate value='100'/><AttackPowerRatePerLevel value='10'/>"
+            + "<ConsumeMp value='0.06'/><Cooldown value='10.0'/></SkillDetailInfo></item>"
+            + "</Skills></allm>");
+    Path projDir = Files.createDirectories(resRoot.resolve("Common/Database/Projectile"));
+    Files.writeString(
+        projDir.resolveSibling("ProjectileList.xml"),
+        "<allm><ProjectileList type='array'><item type='resource' value='/Database/Projectile/Use.xml'/>"
+            + "</ProjectileList></allm>");
+    Files.writeString(
+        projDir.resolve("Use.xml"),
+        "<allm><item type='Example::Projectile'><Id value='PostFairPlayRatioHit'/>"
+            + "<SkillIds value='PostFairPlayRatioSkill'/><AttackPowerRate value='100'/></item></allm>");
+    Path formulaDir = Files.createDirectories(resRoot.resolve("Common/Script/Formula"));
+    Files.copy(
+        Path.of("resource-minimal/Common/Script/Formula/ScoreFomula.lua"),
+        formulaDir.resolve("ScoreFomula.lua"));
+
     String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
-    Session session = new Session("p12-inv4-cast-gate", null, Stage.GAME);
+    String prevConfig = System.getProperty("jfzr.config");
+    io.netty.channel.embedded.EmbeddedChannel channel = new io.netty.channel.embedded.EmbeddedChannel();
+    Session session = new Session("p12-inv4-cast-gate", channel, Stage.GAME);
+    session.accountId(1L);
     session.characterId(305);
     session.account("inv4_cast_tester");
     session.playerSerial(704);
+    session.currentStage("Ep01Stage01");
     session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
     session.combatPlayerHp(500.0);
-    session.combatPlayerMp(300.0);
-    try (Database db = new Database(dbPath.toString())) {
-      int skillHash = 0x6001;
-      Signal prime = FairPlayReportBridge.checkSkillCast(db, session, skillHash, 60_000L, 20L);
-      check(prime.allowedEvent(), "primed skill cast allowed");
+    session.combatPlayerMp(10.0);
+    try {
+      Path cfgFile = dir.resolve("test-config.properties");
+      Files.writeString(
+          cfgFile,
+          "db.path=" + dbPath.toString().replace("\\", "/") + "\n"
+              + "resource.root=" + resRoot.toString().replace("\\", "/") + "\n");
+      System.setProperty("jfzr.config", cfgFile.toString());
+      org.jfzr.config.ServerConfig testConfig = org.jfzr.config.ServerConfig.load();
+      Database db = new Database(dbPath.toString(), testConfig.soloBalance());
+      db.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(db, resRoot.toString());
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, Id TEXT,"
+            + " _parent_table TEXT, _parent_row_id TEXT, _ordinal INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS ClassInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseStatusId TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT, value REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement("
+            + "level INTEGER, required_rating REAL)");
+        st.execute("INSERT OR IGNORE INTO StageInfo(row_id, Id) VALUES(1, 'S1')");
+        st.execute("INSERT OR IGNORE INTO Sector(row_id, Id, _parent_table, _parent_row_id, _ordinal)"
+            + " VALUES(1, 'Sec1', 'StageInfo', '1', 0)");
+        st.execute("INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, BaseStatusId)"
+            + " VALUES(1, 'F_WARRIOR', '1', 'WARRIOR')");
+        st.execute("INSERT INTO stage_combat_power_setting(key, value) VALUES"
+            + "('attack_factor', 1.0), ('critical_BaseProbability', 0.05),"
+            + "('critical_DeltaPerValueDiff', 0.05), ('critical_Max', 1.0), ('critical_Min', 0.0),"
+            + "('percent', 100.0), ('primary_linear', 1.0), ('primary_step', 10.0), ('primary_step_bonus', 1.0)");
+        st.execute("INSERT INTO stage_combat_power_critical_requirement(level, required_rating) VALUES(20, 100.0)");
+        st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+        st.execute("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+        st.execute("INSERT OR IGNORE INTO account(id, login, password_hash) VALUES (1, 'inv4_cast_tester', 'x')");
+        st.execute("INSERT OR IGNORE INTO game_character(id, account_id, slot_index, name, class_id, level, gold)"
+            + " VALUES (305, 1, 0, 'tester', 1, 20, 0)");
+        st.execute("INSERT INTO character_skill(character_id, skill_id, level)"
+            + " VALUES (305, 'PostFairPlayRatioSkill', 1)");
+      }
+      var ctxCtor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, Database.class);
+      ctxCtor.setAccessible(true);
+      try (org.jfzr.game.GameContext ctx = ctxCtor.newInstance(testConfig, db)) {
+        GameHandler handler = new GameHandler(ctx);
+        org.jfzr.protocol.StageCombatState combat = session.stageRoom().combat();
+        java.lang.reflect.Field combatDbField =
+            org.jfzr.protocol.StageCombatState.class.getDeclaredField("combatDb");
+        combatDbField.setAccessible(true);
+        combatDbField.set(combat, db);
+        java.lang.reflect.Field combatResourcesField =
+            org.jfzr.protocol.StageCombatState.class.getDeclaredField("combatResources");
+        combatResourcesField.setAccessible(true);
+        combatResourcesField.set(combat, resRoot);
 
-      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
-      Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
-      buildRoutes.setAccessible(true);
-      UnifiedOpcodeDispatcher<GameHandler> routes =
-          (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
-      var castTarget = routes.resolve(43422, false, false);
-      check(castTarget != null && "combat.cast".equals(castTarget.name()), "OP_USE_SKILL routes to combat.cast");
+        int skillHash = org.jfzr.protocol.ItemHash.of("PostFairPlayRatioSkill");
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+        Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
+        buildRoutes.setAccessible(true);
+        UnifiedOpcodeDispatcher<GameHandler> routes =
+            (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
+        var castTarget = routes.resolve(43422, false, false);
+        check(castTarget != null && "combat.cast".equals(castTarget.name()), "OP_USE_SKILL routes to combat.cast");
 
-      Packet castPacket = new Packet(43422, nativeUseSkillBody(43422, skillHash));
-      // Passing null GameHandler proves pre-gate returns BEFORE touching useSkill or 8730 mana sync.
-      castTarget.action().run(null, session, castPacket);
-      check(
-          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.COOLDOWN,
-          "enforced combat.cast pre-gate flags COOLDOWN");
-      check(session.combatPlayerMp() == 300.0, "enforced combat.cast pre-gate does not debit MP");
+        Packet castPacket = new Packet(43422, nativeUseSkillBody(43422, skillHash));
+        // 1) 蓝量不足 (10 < 0.06 * 500 = 30) 被 SkillCast 拒绝时，不得写入 FairPlay 冷却窗口
+        castTarget.action().run(handler, session, castPacket);
+        check(session.combatPlayerMp() == 10.0, "蓝量不足被拒施法不得扣蓝");
+        check(
+            FairPlayReportBridge.lastSignal(session) == Signal.OK,
+            "被 SkillCast 拒绝的施法不得触发 FairPlay 告警");
+
+        // 2) 补满蓝量后立即合法施法，应正常扣蓝 30 (500 -> 470) 且 FairPlay 首次放行无误报
+        session.combatPlayerMp(500.0);
+        castTarget.action().run(handler, session, castPacket);
+        check(session.combatPlayerMp() == 470.0, "比例蓝耗 0.06 * 500 应准确扣除 30 MP");
+        check(
+            FairPlayReportBridge.lastSignal(session).allowedEvent(),
+            "前一次被拒施法未污染冷却窗口，本次合法施法应被 FairPlay 放行");
+
+        // 3) 冷却期间重复按键被 SkillCast 拒绝时，不得再次上报 FairPlay 制造冷却误报
+        castTarget.action().run(handler, session, castPacket);
+        check(session.combatPlayerMp() == 470.0, "冷却期内被拒施法不得扣蓝");
+        check(
+            FairPlayReportBridge.lastSignal(session).allowedEvent(),
+            "冷却期内被 SkillCast 拦截的误触不得触发 FairPlay 误报");
+
+        // 4) 验证合法施法已向 FairPlay 写入真实冷却窗口（直接二次上报应命中 COOLDOWN）
+        Signal directReplay = FairPlayReportBridge.checkSkillCast(db, session, skillHash, 10_000L, 30L);
+        check(
+            directReplay.kind() == Signal.Kind.COOLDOWN,
+            "权威施法放行后已记录真实 FairPlay 冷却窗口");
+      }
     } finally {
+      org.jfzr.protocol.NpcClassifier.bindDatabase(null);
+      channel.finishAndReleaseAll();
       FairPlayReportBridge.clear(session);
       if (prevEnforce == null) {
         System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
       } else {
         System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
       }
-      Files.deleteIfExists(dbPath);
-      Files.deleteIfExists(dir);
+      if (prevConfig == null) {
+        System.clearProperty("jfzr.config");
+      } else {
+        System.setProperty("jfzr.config", prevConfig);
+      }
+      try (var walk = Files.walk(dir)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+      }
     }
   }
 
@@ -2089,6 +2207,306 @@ public final class P12CombatReportRegression {
       }
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static BuffTickScheduler.FloorEffect testFloor(int ownerSerial, int floorSerial, long endTimeMs) {
+    return new BuffTickScheduler.FloorEffect(
+        ownerSerial, floorSerial, "FLOOR_" + ownerSerial + "_" + floorSerial,
+        10.0F, 0.0F, 10.0F, 1.0F, 0.0F, 0.0F, endTimeMs, true);
+  }
+
+  private static void verifyBuffFloorLifecycleCleanup() {
+    BuffTickScheduler.BuffSpec localSpec =
+        new BuffTickScheduler.BuffSpec(
+            "BUFF_LOCAL", "Combat", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of("Atk", 10.0), true, false);
+    BuffTickScheduler.BuffSpec globalSpec =
+        new BuffTickScheduler.BuffSpec(
+            "BUFF_GLOBAL", "Aura", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of("Def", 5.0), true, true);
+
+    Session playerA = new Session("p12-lifecycle-a", null, Stage.GAME);
+    playerA.playerSerial(801);
+    Session playerB = new Session("p12-lifecycle-b", null, Stage.GAME);
+    playerB.playerSerial(802);
+    Session unselected = new Session("p12-lifecycle-zero", null, Stage.GAME);
+    unselected.playerSerial(0);
+
+    BuffTickScheduler buffs = new BuffTickScheduler(null, null);
+    long now = System.currentTimeMillis();
+    long floorEnd = now + 60_000L;
+
+    // 1. Direct removeFloorsByOwner + activeFloors(Long.MAX_VALUE) compatibility
+    buffs.addFloor(testFloor(801, 1, floorEnd));
+    buffs.addFloor(testFloor(801, 2, floorEnd));
+    buffs.addFloor(testFloor(802, 1, floorEnd));
+    buffs.addFloor(testFloor(0, 1, floorEnd));
+    check(buffs.removeFloorsByOwner(801) == 2, "removeFloorsByOwner removes exact count for owner A");
+    check(buffs.removeFloorsByOwner(801) == 0, "removeFloorsByOwner returns 0 when none left");
+    check(buffs.activeFloors(now).size() == 2, "removeFloorsByOwner preserves owner B and serial=0 floors");
+    check(buffs.activeFloors(Long.MAX_VALUE).size() == 2, "activeFloors(Long.MAX_VALUE) keeps active floors");
+
+    // 2. OP_RENEW_SECTOR clears only player A's floors, preserving player B and serial=0
+    buffs.applyBuff(801, 801, localSpec, now);
+    buffs.applyBuff(801, 801, globalSpec, now);
+    buffs.applyBuff(802, 802, localSpec, now);
+    buffs.applyBuff(802, 802, globalSpec, now);
+    buffs.addFloor(testFloor(801, 10, floorEnd));
+    buffs.addFloor(testFloor(801, 11, floorEnd));
+    P12CombatReports.handle(unselected, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+    P12CombatReports.handle(null, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+    check(
+        buffs.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 0),
+        "OP_RENEW_SECTOR with null/serial<=0 preserves serial=0 floor");
+    P12CombatReports.handle(playerA, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), buffs, null);
+    check(
+        buffs.activeFloors(now).stream().noneMatch(f -> f.ownerSerial() == 801),
+        "OP_RENEW_SECTOR clears player A floors immediately");
+    check(buffs.activeBuffs(801, now).size() == 2, "OP_RENEW_SECTOR keeps player A buffs");
+    check(
+        buffs.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 802),
+        "OP_RENEW_SECTOR preserves player B floor");
+    check(buffs.activeBuffs(802, now).size() == 2, "OP_RENEW_SECTOR preserves player B buffs");
+
+    // 3. OP_LOCAL_DEAD clears player A non-global buffs & floors, preserves global buff & player B
+    playerA.combatPlayerHp(0.0);
+    buffs.addFloor(testFloor(801, 20, floorEnd));
+    P12CombatReports.handle(playerA, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+    check(
+        buffs.activeFloors(now).stream().noneMatch(f -> f.ownerSerial() == 801),
+        "OP_LOCAL_DEAD clears player A floors immediately");
+    check(
+        buffs.activeBuffs(801, now).size() == 1
+            && "BUFF_GLOBAL".equals(buffs.activeBuffs(801, now).get(0).buffId()),
+        "OP_LOCAL_DEAD clears non-global buff and keeps global buff");
+    check(
+        buffs.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 802),
+        "OP_LOCAL_DEAD preserves player B floor");
+    check(buffs.activeBuffs(802, now).size() == 2, "OP_LOCAL_DEAD preserves player B buffs");
+
+    // 4. OP_STAGE_FAIL clears player A non-global buffs & floors, preserves global buff & player B
+    buffs.applyBuff(801, 801, localSpec, now);
+    buffs.addFloor(testFloor(801, 30, floorEnd));
+    P12CombatReports.handle(playerA, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), buffs, null);
+    check(
+        buffs.activeFloors(now).stream().noneMatch(f -> f.ownerSerial() == 801),
+        "OP_STAGE_FAIL clears player A floors immediately");
+    check(
+        buffs.activeBuffs(801, now).size() == 1
+            && "BUFF_GLOBAL".equals(buffs.activeBuffs(801, now).get(0).buffId()),
+        "OP_STAGE_FAIL clears non-global buff and keeps global buff");
+    check(
+        buffs.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 802),
+        "OP_STAGE_FAIL preserves player B floor");
+    check(buffs.activeBuffs(802, now).size() == 2, "OP_STAGE_FAIL preserves player B buffs");
+
+    // 5. clearState removes player A buffs (including global), HP, and floors from defaultBuffScheduler
+    BuffTickScheduler defaultSched = new BuffTickScheduler(null, null);
+    P12CombatReports.bindDefaultBuffScheduler(defaultSched);
+    try {
+      defaultSched.setActorHp(801, 500.0, 1000.0);
+      defaultSched.setActorHp(802, 600.0, 1000.0);
+      defaultSched.setActorHp(0, 100.0, 100.0);
+      defaultSched.applyBuff(801, 801, localSpec, now);
+      defaultSched.applyBuff(801, 801, globalSpec, now);
+      defaultSched.applyBuff(802, 802, localSpec, now);
+      defaultSched.applyBuff(802, 802, globalSpec, now);
+      defaultSched.applyBuff(0, 0, localSpec, now);
+      defaultSched.addFloor(testFloor(801, 40, floorEnd));
+      defaultSched.addFloor(testFloor(802, 41, floorEnd));
+      defaultSched.addFloor(testFloor(0, 42, floorEnd));
+
+      P12CombatReports.clearState(null);
+      P12CombatReports.clearState(unselected);
+      check(defaultSched.actorHp(0) == 100.0, "clearState(null/serial<=0) preserves serial=0 HP");
+      check(defaultSched.activeBuffs(0, now).size() == 1, "clearState(null/serial<=0) preserves serial=0 buff");
+      check(
+          defaultSched.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 0),
+          "clearState(null/serial<=0) preserves serial=0 floor");
+
+      P12CombatReports.clearState(playerA);
+      check(defaultSched.actorHp(801) == -1.0, "clearState removes player A HP");
+      check(defaultSched.activeBuffs(801, now).isEmpty(), "clearState removes all player A buffs");
+      check(
+          defaultSched.activeFloors(now).stream().noneMatch(f -> f.ownerSerial() == 801),
+          "clearState removes all player A floors");
+      check(defaultSched.actorHp(802) == 600.0, "clearState preserves player B HP");
+      check(defaultSched.activeBuffs(802, now).size() == 2, "clearState preserves player B buffs");
+      check(
+          defaultSched.activeFloors(now).stream().anyMatch(f -> f.ownerSerial() == 802),
+          "clearState preserves player B floor");
+    } finally {
+      P12CombatReports.clearState(playerB);
+      P12CombatReports.bindDefaultBuffScheduler(null);
+    }
+  }
+
+  private static void verifyBuffUplinkOwnershipAndFloorOverflowGuards() {
+    Session attacker = new Session("p12-buff-attacker", null, Stage.GAME);
+    attacker.playerSerial(1001);
+    Session victim = new Session("p12-buff-victim", null, Stage.GAME);
+    victim.playerSerial(2001);
+    Session unbound = new Session("p12-buff-unbound", null, Stage.GAME);
+    List<Packet> emitted = new ArrayList<>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, emitted::add, null)) {
+      long nowMs = System.currentTimeMillis();
+      BuffTickScheduler.BuffSpec normalBuff =
+          new BuffTickScheduler.BuffSpec(
+              "V_Shield", "DEF", 1, 2, 60_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      BuffTickScheduler.BuffSpec globalBuff =
+          new BuffTickScheduler.BuffSpec(
+              "V_Aura", "GLOBAL", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of(), true, true);
+      BuffTickScheduler.BuffSnapshot victimShield = buffs.applyBuff(2001, 2001, normalBuff, nowMs);
+      buffs.applyBuff(2001, 2001, globalBuff, nowMs);
+      check(
+          buffs.tryAddFloor(
+              new BuffTickScheduler.FloorEffect(
+                  2001, 10, "V_Floor", 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, nowMs + 60_000L, true)),
+          "victim baseline floor added");
+      int baselineEmitted = emitted.size();
+
+      // 1. Null / unbound sessions (playerSerial <= 0) must be rejected with zero mutation
+      byte[] detachVictimAll = new PacketWriter().u32(2001).u8(1).toByteArray();
+      byte[] addVictimInfFloor =
+          addFloorNativeBody(
+              2001, 10, "HACK", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, Float.POSITIVE_INFINITY);
+      P12CombatReports.handle(null, new Packet(P12CombatReports.OP_DETACH_ALL, detachVictimAll), buffs, null);
+      P12CombatReports.handle(unbound, new Packet(P12CombatReports.OP_DETACH_ALL, detachVictimAll), buffs, null);
+      P12CombatReports.handle(null, new Packet(P12CombatReports.OP_ADD_FLOOR, addVictimInfFloor), buffs, null);
+      P12CombatReports.handle(unbound, new Packet(P12CombatReports.OP_ADD_FLOOR, addVictimInfFloor), buffs, null);
+      check(buffs.activeBuffs(2001, nowMs).size() == 2, "null/unbound sessions cannot detach victim buffs");
+      check(buffs.activeFloors(nowMs).size() == 1, "null/unbound sessions cannot mutate floors");
+      check(emitted.size() == baselineEmitted, "null/unbound rejection emits zero 0x7E42 broadcasts");
+      check(P12CombatReports.stateOf(unbound).buffDetachCount == 0
+          && P12CombatReports.stateOf(unbound).floorOpCount == 0,
+          "null/unbound rejection does not increment counters");
+
+      // 2. Cross-actor IDOR across all 7 buff/floor opcodes (attacker 1001 targeting victim 2001)
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_DETACH_ALL, detachVictimAll), buffs, null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(
+              P12CombatReports.OP_DETACH_BY_ID,
+              new PacketWriter().u32(2001).bytes(RoleListBuilder.wstr("V_Shield")).u16(1).toByteArray()),
+          buffs,
+          null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(
+              P12CombatReports.OP_DETACH,
+              new PacketWriter().u32(2001).u32(victimShield.buffSerial()).toByteArray()),
+          buffs,
+          null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(
+              P12CombatReports.OP_DETACH_BY_CAT,
+              new PacketWriter().u32(2001).bytes(RoleListBuilder.wstr("DEF")).toByteArray()),
+          buffs,
+          null);
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, addVictimInfFloor), buffs, null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(
+              P12CombatReports.OP_CHANGE_FLOOR,
+              changeFloorNativeBody(2001, 10, 99.0F, 99.0F, 99.0F, 1.0F, 0.0F, 0.0F)),
+          buffs,
+          null);
+      P12CombatReports.handle(
+          attacker,
+          new Packet(P12CombatReports.OP_REMOVE_FLOOR, removeFloorNativeBody(2001, 10)),
+          buffs,
+          null);
+      check(buffs.activeBuffs(2001, nowMs).size() == 2, "cross-actor buff detach opcodes rejected");
+      List<BuffTickScheduler.FloorEffect> victimFloors = buffs.activeFloors(nowMs);
+      check(
+          victimFloors.size() == 1
+              && victimFloors.get(0).ownerSerial() == 2001
+              && victimFloors.get(0).posX() == 0.0F,
+          "cross-actor floor add/change/remove opcodes rejected without modifying victim floor");
+      check(emitted.size() == baselineEmitted, "cross-actor IDOR emits zero 0x7E42 broadcasts");
+      check(P12CombatReports.stateOf(attacker).buffDetachCount == 0
+          && P12CombatReports.stateOf(attacker).floorOpCount == 0,
+          "cross-actor IDOR does not increment attacker counters");
+
+      // 3. Self OP_DETACH_ALL with includeGlobal=1 detaches only non-global buff
+      P12CombatReports.handle(victim, new Packet(P12CombatReports.OP_DETACH_ALL, detachVictimAll), buffs, null);
+      List<BuffTickScheduler.BuffSnapshot> victimRemaining = buffs.activeBuffs(2001, nowMs);
+      check(
+          victimRemaining.size() == 1 && "V_Aura".equals(victimRemaining.get(0).buffId()),
+          "self OP_DETACH_ALL(includeGlobal=1) preserves global buff");
+      check(P12CombatReports.stateOf(victim).buffDetachCount == 1, "self OP_DETACH_ALL counted non-global detach");
+
+      // 4. Rotating 4096 spoofed owners cannot fill global floor pool; victim still writes normally
+      for (int i = 0; i < 4096; i++) {
+        byte[] spoofFloor =
+            addFloorNativeBody(
+                3000 + i, 1, "SPOOF_" + i, 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 30.0F);
+        P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, spoofFloor), buffs, null);
+      }
+      check(buffs.activeFloors(nowMs).size() == 1, "4096 spoofed-owner floors add zero entries to pool");
+      check(P12CombatReports.stateOf(attacker).floorOpCount == 0, "spoofed-owner floors do not increment floorOpCount");
+
+      byte[] victimLegitFloor =
+          addFloorNativeBody(2001, 11, "V_Floor_2", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 30.0F);
+      P12CombatReports.handle(victim, new Packet(P12CombatReports.OP_ADD_FLOOR, victimLegitFloor), buffs, null);
+      check(buffs.activeFloors(nowMs).size() == 2, "victim legitimate floor succeeds after spoof storm");
+      check(P12CombatReports.stateOf(victim).floorOpCount == 1, "victim legitimate floor increments floorOpCount");
+
+      // 5. Attacker own-serial 64 floor cap: 64 succeed, 65th rejected without incrementing floorOpCount
+      for (int i = 0; i < 64; i++) {
+        byte[] ownFloor =
+            addFloorNativeBody(
+                1001, i, "A_Floor_" + i, 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 30.0F);
+        P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, ownFloor), buffs, null);
+      }
+      long attackerFloors = buffs.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 1001).count();
+      check(attackerFloors == 64L, "attacker accepted up to 64 own floors");
+      check(P12CombatReports.stateOf(attacker).floorOpCount == 64, "floorOpCount tracks 64 accepted floors");
+
+      byte[] floor65 =
+          addFloorNativeBody(1001, 999, "A_Floor_65", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 30.0F);
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, floor65), buffs, null);
+      long attackerFloorsAfter65 =
+          buffs.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 1001).count();
+      check(attackerFloorsAfter65 == 64L, "65th own floor rejected at quota");
+      check(P12CombatReports.stateOf(attacker).floorOpCount == 64, "rejected 65th floor does not increment floorOpCount");
+
+      // 6. Invalid durations (+Inf, -Inf, NaN, -1, 0, 601) and bad floorId rejected without deleting existing floor
+      float[] badDurations = {
+          Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN, -1.0F, 0.0F, 601.0F
+      };
+      for (float badDur : badDurations) {
+        byte[] badDurPkt =
+            addFloorNativeBody(
+                1001, 0, "A_Floor_BadDur", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, badDur);
+        P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, badDurPkt), buffs, null);
+      }
+      byte[] emptyIdPkt =
+          addFloorNativeBody(1001, 0, "", 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 10.0F);
+      byte[] oversizedIdPkt =
+          addFloorNativeBody(1001, 0, "X".repeat(129), 0, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, 10.0F);
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, emptyIdPkt), buffs, null);
+      P12CombatReports.handle(attacker, new Packet(P12CombatReports.OP_ADD_FLOOR, oversizedIdPkt), buffs, null);
+
+      boolean floorZeroPreserved = buffs.activeFloors(nowMs).stream()
+          .anyMatch(f -> f.ownerSerial() == 1001 && f.floorSerial() == 0 && "A_Floor_0".equals(f.floorId()));
+      check(floorZeroPreserved, "invalid dur/floorId never deletes or overwrites existing floor");
+      check(P12CombatReports.stateOf(attacker).floorOpCount == 64, "invalid dur/floorId never increments floorOpCount");
+
+      // 7. Direct tryAddFloor with endTimeMs <= 0 returns false without deleting existing floor
+      check(
+          !buffs.tryAddFloor(
+              new BuffTickScheduler.FloorEffect(
+                  1001, 0, "A_Floor_Neg", 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 1.0F, -1L, true)),
+          "tryAddFloor rejects endTimeMs <= 0");
+      check(
+          buffs.activeFloors(nowMs).stream()
+              .anyMatch(f -> f.ownerSerial() == 1001 && f.floorSerial() == 0 && "A_Floor_0".equals(f.floorId())),
+          "tryAddFloor with endTimeMs <= 0 preserves existing floor");
+    } finally {
+      P12CombatReports.clearState(attacker);
+      P12CombatReports.clearState(victim);
+      P12CombatReports.clearState(unbound);
     }
   }
 
@@ -2881,7 +3299,7 @@ public final class P12CombatReportRegression {
           null);
       check(state.buffDetachCount == 3, "OP_DETACH detached specific buffSerial");
 
-      // OP_DETACH_ALL: truncated < 5B ignored, non-global keeps global, global removes remaining
+      // OP_DETACH_ALL: truncated < 5B ignored, client flag=0/1 both keep global buff; server detachAll(true) clears it
       buffs.applyBuff(777, 777, localSpec, nowMs);
       P12CombatReports.handle(
           session, new Packet(P12CombatReports.OP_DETACH_ALL, new byte[4]), buffs, null);
@@ -2900,8 +3318,11 @@ public final class P12CombatReportRegression {
           buffs,
           null);
       check(
-          state.buffDetachCount == 5 && buffs.activeBuffs(777, nowMs).isEmpty(),
-          "OP_DETACH_ALL global clears all buffs");
+          state.buffDetachCount == 4 && buffs.activeBuffs(777, nowMs).size() == 1,
+          "client OP_DETACH_ALL(includeGlobal=1) still preserves global buff");
+      check(
+          buffs.detachAll(777, true, nowMs) == 1 && buffs.activeBuffs(777, nowMs).isEmpty(),
+          "server-side detachAll(includeGlobal=true) clears remaining global buff");
 
       // OP_ADD_FLOOR, OP_CHANGE_FLOOR, OP_REMOVE_FLOOR
       P12CombatReports.handle(
@@ -4504,11 +4925,6 @@ public final class P12CombatReportRegression {
           org.jfzr.protocol.StageCombatCoordinator.drainComboUpdate(room, System.nanoTime()) == null,
           "切换扇区后不应残留旧扇区连击脏状态");
     } finally {
-      if (prevAllowLegacy == null) {
-        System.clearProperty("jfzr.combat.allowLegacy22bProjectileHit");
-      } else {
-        System.setProperty("jfzr.combat.allowLegacy22bProjectileHit", prevAllowLegacy);
-      }
       deleteTree(formulaRoot);
     }
   }

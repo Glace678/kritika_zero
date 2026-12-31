@@ -839,15 +839,23 @@ public final class PartyDungeonSync {
   }
 
   private int resolveDropOwner(MutableRun run, int killerCharId) {
-    return switch (run.lootRule) {
-      case FREE_FOR_ALL -> 0;
-      case LEADER_MASTER -> run.leaderCharId;
-      case ROUND_ROBIN -> {
-        int idx = run.roundRobinCursor % run.memberOrder.size();
-        run.roundRobinCursor = (idx + 1) % run.memberOrder.size();
-        yield run.memberOrder.get(idx);
+    List<Integer> onlineMembers = new ArrayList<>(run.memberOrder.size());
+    for (int charId : run.memberOrder) {
+      if (!run.disconnectedMembers.containsKey(charId)) {
+        onlineMembers.add(charId);
       }
-      case RANDOM -> run.memberOrder.get(random.nextInt(run.memberOrder.size()));
+    }
+    List<Integer> candidates = onlineMembers.isEmpty() ? run.memberOrder : onlineMembers;
+    return switch (run.lootRule) {
+      case FREE_FOR_ALL -> candidates.contains(killerCharId) ? killerCharId : candidates.get(0);
+      case LEADER_MASTER ->
+          candidates.contains(run.leaderCharId) ? run.leaderCharId : candidates.get(0);
+      case ROUND_ROBIN -> {
+        int idx = Math.floorMod(run.roundRobinCursor, candidates.size());
+        run.roundRobinCursor = (idx + 1) % candidates.size();
+        yield candidates.get(idx);
+      }
+      case RANDOM -> candidates.get(random.nextInt(candidates.size()));
     };
   }
 

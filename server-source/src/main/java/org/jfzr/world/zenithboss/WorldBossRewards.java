@@ -34,6 +34,9 @@ final class WorldBossRewards {
       return empty("not_found", false);
     }
     WorldBossService.BossInstance inst = opt.get();
+    if (catalog.tiers().get(inst.bossLevel()) == null) {
+      return empty("catalog_unavailable", false);
+    }
     if ("ACTIVE".equals(inst.status()) && now.getEpochSecond() >= inst.windowEndEpoch()) {
       WorldBossService.expireInstanceTx(conn, instanceId, now.getEpochSecond());
     } else if (!inst.claimable()) {
@@ -49,6 +52,18 @@ final class WorldBossRewards {
     if (rank == 0) {
       return empty("no_contribution", false);
     }
+    return persistClaimAndGrant(conn, inst, characterId, catalog, rank, now);
+  }
+
+  private static WorldBossService.RewardClaimResult persistClaimAndGrant(
+      Connection conn,
+      WorldBossService.BossInstance inst,
+      long characterId,
+      WorldBossCatalog catalog,
+      int rank,
+      Instant now)
+      throws SQLException, RewardInventory.Full {
+    long instanceId = inst.instanceId();
     boolean isFinisher = inst.finishCharacterId() == characterId;
     int finishBonus = isFinisher ? DEFAULT_FINISH_POINTS : 0;
     int totalPoints = computePoints(rank, isFinisher);
@@ -58,6 +73,9 @@ final class WorldBossRewards {
     int guildRank = guildId > 0L ? guildContributionRank(conn, instanceId, guildId) : 0;
     List<WorldBossCatalog.Item> items = resolveItems(
         catalog, inst.bossLevel(), rank, guildRank, isFinisher, dealt, inst.maxHp(), totalContributors);
+    if (items.isEmpty()) {
+      return empty("catalog_unavailable", false);
+    }
     if (!insertClaim(
             conn, instanceId, characterId, rank, finishBonus, totalPoints, items, now)) {
       if (WorldBossService.hasClaimed(conn, instanceId, characterId)) {

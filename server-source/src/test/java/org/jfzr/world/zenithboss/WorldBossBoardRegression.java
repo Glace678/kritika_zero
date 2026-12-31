@@ -21,15 +21,23 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase8EconomyCodec;
+import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -79,11 +87,15 @@ public final class WorldBossBoardRegression {
         verifyBeyond10kFinisher();
         verifyCatalogTiersAndAtomicInventory();
         verifyOnlineReadOnlyQueriesRoute();
+        verifyCatalogFailClosedGuard();
+        verifyResourceRootRouteAndCatalogRecovery();
+        verifyConcurrentCatalogSnapshot();
       }
     }
   }
 
   private static void seedClaimPractice(Connection connection) throws SQLException {
+    seedMinimalInventoryTables(connection, 7, 1, 2, 8, 9999, 10000, 10001, 10002);
     try (var statement = connection.createStatement()) {
       statement.executeUpdate("INSERT INTO wb_instances(instance_id,boss_index,boss_level,"
           + "stage_id,npc_id,max_hp,current_hp,status,window_start,window_end,finish_character_id)"
@@ -99,10 +111,10 @@ public final class WorldBossBoardRegression {
   private static void verifyRankClaims(Connection connection) throws Exception {
     var board = WorldBossService.leaderboard(connection, 1, 10003);
     Instant now = Instant.ofEpochSecond(2);
+    WorldBossCatalog catalog = minimalEnabledCatalog();
     if (board.size() != 10003) {
       throw new AssertionError("practice rank boundary fixture mismatch");
     }
-    WorldBossCatalog catalog = minimalEnabledCatalog();
     for (long owner : new long[] {7, 1, 2, 8, 9999, 10000, 10001, 10002, 10003, 19000}) {
       int expected = board.stream()
           .filter(row -> row.characterId() == owner && row.totalDamage() > 0)
@@ -151,6 +163,9 @@ public final class WorldBossBoardRegression {
           db, 0, 1, "S2", "N2", 1000L, t0.plusSeconds(1000), t0.plusSeconds(1300), t0.plusSeconds(1000));
       hit(db, wb2.instanceId(), 101, t0.plusSeconds(1010));
       Instant afterWb2 = t0.plusSeconds(1400);
+      try (Connection conn = db.open()) {
+        seedMinimalInventoryTables(conn, 101L);
+      }
       Packet wb2Preview = WorldBossQueries.rewardPacket(db, 101L, afterWb2);
       var wb2Claim = WorldBossService.claimReward(
           db, wb2.instanceId(), 101L, minimalEnabledCatalog(), afterWb2);
@@ -192,6 +207,7 @@ public final class WorldBossBoardRegression {
         new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
       WorldBossService.ensureSchema(db);
       try (Connection conn = db.open(); var st = conn.createStatement()) {
+        seedMinimalInventoryTables(conn, 10002L);
         st.executeUpdate("INSERT INTO wb_instances(instance_id,boss_index,boss_level,"
             + "stage_id,npc_id,max_hp,current_hp,status,window_start,window_end,finish_character_id)"
             + " VALUES(1,1,1,'S','N',2000000,0,'KILLED',10,20,10002)");
@@ -459,16 +475,16 @@ public final class WorldBossBoardRegression {
 
   private static void ignoredReceipt(Connection connection) throws Exception {
     Instant now = Instant.ofEpochSecond(2);
+    WorldBossCatalog catalog = minimalPracticeCatalog();
     try (var statement = connection.createStatement()) {
       statement.executeUpdate("CREATE TRIGGER deny_practice_claim BEFORE INSERT ON wb_reward_claims"
           + " BEGIN SELECT RAISE(IGNORE); END");
-      expectIgnoredClaim(connection, now);
+      expectIgnoredClaim(connection, catalog, now);
       statement.executeUpdate("DROP TRIGGER deny_practice_claim");
     }
     if (WorldBossService.hasClaimed(connection, 1, 7)) {
       throw new AssertionError("ignored claim unexpectedly wrote a receipt");
     }
-    WorldBossCatalog catalog = minimalEnabledCatalog();
     var retry = WorldBossRewards.claimTx(connection, 1, 7, catalog, now);
     if (!retry.claimed() || retry.rank() != 1 || retry.finishBonusPoints() != 500
         || !WorldBossRewards.claimTx(connection, 1, 7, catalog, now).alreadyClaimed()) {
@@ -477,7 +493,8 @@ public final class WorldBossBoardRegression {
     System.out.println("World boss ignored receipt rejected, real retry and repeat: PASS");
   }
 
-  private static void expectIgnoredClaim(Connection connection, Instant now) throws Exception {
+  private static void expectIgnoredClaim(
+      Connection connection, WorldBossCatalog catalog, Instant now) throws Exception {
     try {
       WorldBossRewards.claimTx(connection, 1, 7, minimalEnabledCatalog(), now);
       throw new AssertionError("unwritten reward was reported as an existing receipt");
@@ -493,6 +510,386 @@ public final class WorldBossBoardRegression {
         new WorldBossXml.Tables(
             true, List.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, 1, 1.0, 1.0, 1),
         "minimal-enabled");
+  }
+
+  private static void verifyCatalogFailClosedGuard() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-fail-closed-");
+    try (Database db = new Database(tmpDir.resolve("wb.db").toString(),
+        new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      Instant t0 = Instant.parse("2026-12-22T12:00:00Z");
+      var inst = WorldBossService.spawnInstance(db, 0, 2, "S", "N", 1000L, t0, t0.plusSeconds(300), t0);
+      WorldBossService.recordDamage(db, inst.instanceId(), 202L, "P2", 0, 1, 100L, t0.plusSeconds(5));
+      WorldBossService.recordDamage(db, inst.instanceId(), 201L, "P1", 0, 1, 900L, t0.plusSeconds(10));
+      try (Connection conn = db.open()) {
+        seedMinimalInventoryTables(conn, 201L, 202L);
+      }
+
+      var nullRes = WorldBossService.claimReward(db, inst.instanceId(), 201L, null, t0.plusSeconds(20));
+      check(!nullRes.claimed() && !nullRes.alreadyClaimed() && "catalog_unavailable".equals(nullRes.reason()),
+          "null catalog must fail closed with catalog_unavailable");
+      check(claimRowCount(db, inst.instanceId()) == 0, "null catalog must write 0 rows");
+
+      WorldBossCatalog disabled = WorldBossXml.read(
+          catalogXml(false, 2, "Item_WB_Practice", 0).getBytes(StandardCharsets.UTF_8));
+      var disabledRes = WorldBossService.claimReward(db, inst.instanceId(), 201L, disabled, t0.plusSeconds(20));
+      check(!disabledRes.claimed() && "catalog_unavailable".equals(disabledRes.reason()),
+          "disabled catalog must fail closed");
+      check(claimRowCount(db, inst.instanceId()) == 0, "disabled catalog must write 0 rows");
+
+      WorldBossCatalog missingTier = WorldBossXml.read(
+          catalogXml(true, 1, "Item_WB_Practice", 0).getBytes(StandardCharsets.UTF_8));
+      var missingTierRes = WorldBossService.claimReward(
+          db, inst.instanceId(), 201L, missingTier, t0.plusSeconds(20));
+      check(!missingTierRes.claimed() && "catalog_unavailable".equals(missingTierRes.reason()),
+          "missing bossLevel tier must fail closed");
+      check(claimRowCount(db, inst.instanceId()) == 0, "missing tier must write 0 rows");
+
+      WorldBossCatalog emptyItems = WorldBossXml.read(
+          emptyItemsCatalogXml(2).getBytes(StandardCharsets.UTF_8));
+      var emptyItemsRes = WorldBossService.claimReward(
+          db, inst.instanceId(), 202L, emptyItems, t0.plusSeconds(20));
+      check(!emptyItemsRes.claimed() && "catalog_unavailable".equals(emptyItemsRes.reason()),
+          "empty resolved items must fail closed");
+      check(claimRowCount(db, inst.instanceId()) == 0, "empty resolved items must write 0 rows");
+
+      WorldBossCatalog validLv2 = WorldBossXml.read(
+          catalogXml(true, 2, "Item_WB_Practice", 0).getBytes(StandardCharsets.UTF_8));
+      var recovered = WorldBossService.claimReward(
+          db, inst.instanceId(), 201L, validLv2, t0.plusSeconds(25));
+      check(recovered.claimed() && !recovered.items().isEmpty(), "valid catalog recovery must claim");
+      check(claimRowCount(db, inst.instanceId()) == 1, "recovery must write 1 receipt");
+      check(inventoryItemCount(db, 201L, "Item_WB_Practice") == 1, "recovery must grant item");
+      System.out.println("World boss fail-closed catalog guard and recovery: PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyResourceRootRouteAndCatalogRecovery() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-res-root-route-");
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    String prevLegacy = System.getProperty("jfzr.resourceRoot");
+    try {
+      Path missingDir = tmpDir.resolve("missing");
+      Path disabledDir = tmpDir.resolve("disabled");
+      Path missingTierDir = tmpDir.resolve("tier1only");
+      Path validDir = tmpDir.resolve("valid");
+      writeCatalogFile(disabledDir, catalogXml(false, 2, "Item_WB_Route", 0));
+      writeCatalogFile(missingTierDir, catalogXml(true, 1, "Item_WB_Route", 0));
+      writeCatalogFile(validDir, catalogXml(true, 2, "Item_WB_Route", 0));
+
+      Path dbFile = tmpDir.resolve("route_res.db");
+      System.clearProperty("jfzr.resourceRoot");
+      System.setProperty("jfzr.db.path", dbFile.toString());
+      System.setProperty("jfzr.resource.root", missingDir.toString());
+      var config = ServerConfig.load();
+      try (Database db = new Database(dbFile.toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+        db.applySchema();
+        try (Connection conn = db.open()) {
+          seedMinimalInventoryTables(conn);
+        }
+        var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+        ctor.setAccessible(true);
+        try (var context = ctor.newInstance(config, db)) {
+          var channel = new EmbeddedChannel();
+          try {
+            var session = new Session("wb-res-route", channel, Stage.GAME);
+            long acctId = context.accounts().findOrCreate("wb_res_user", "").id();
+            session.account("wb_res_user");
+            session.accountId(acctId);
+            context.sessions().claimAccountOwnership(session);
+            var role = context.characters().create(acctId, 0, "ResHero", 1);
+            session.selectCharacter(role);
+            session.playerSerial(Math.toIntExact(role.id()));
+
+            Map<String, Object> emptyClaim = sendP12AndDecode(
+                context, session, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
+            check(!Long.valueOf(0L).equals(emptyClaim.get("Result")), "empty DB 0x7C2B non-zero");
+            try (Connection conn = db.open()) {
+              check(!WorldBossService.hasSchema(conn), "empty DB 0x7C2B must not create tables");
+            }
+
+            Instant now = Instant.now();
+            var inst = WorldBossService.spawnInstance(
+                db, 0, 2, "S", "N", 1000L, now.minusSeconds(60), now.plusSeconds(600), now);
+            WorldBossService.recordDamage(
+                db, inst.instanceId(), role.id(), role.name(), 0L, 1, 1000L, now);
+
+            Map<String, Object> missingRes = sendP12AndDecode(
+                context, session, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
+            check(Long.valueOf(WorldBossQueries.ERR_CATALOG_UNAVAILABLE).equals(missingRes.get("Result")),
+                "missing path 0x7C2B must return Result=8, got " + missingRes.get("Result"));
+            check(claimRowCount(db, inst.instanceId()) == 0, "missing path must write 0 claims");
+
+            System.setProperty("jfzr.resource.root", disabledDir.toString());
+            Map<String, Object> disabledRes = sendP12AndDecode(
+                context, session, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
+            check(Long.valueOf(WorldBossQueries.ERR_CATALOG_UNAVAILABLE).equals(disabledRes.get("Result")),
+                "disabled XML 0x7C2B must return Result=8");
+            check(claimRowCount(db, inst.instanceId()) == 0, "disabled XML must write 0 claims");
+
+            System.setProperty("jfzr.resource.root", missingTierDir.toString());
+            Map<String, Object> tierRes = sendP12AndDecode(
+                context, session, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
+            check(Long.valueOf(WorldBossQueries.ERR_CATALOG_UNAVAILABLE).equals(tierRes.get("Result")),
+                "missing tier 0x7C2B must return Result=8");
+            check(claimRowCount(db, inst.instanceId()) == 0, "missing tier must write 0 claims");
+
+            System.setProperty("jfzr.resource.root", validDir.toString());
+            Map<String, Object> okRes = sendP12AndDecode(
+                context, session, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
+            check(Long.valueOf(0L).equals(okRes.get("Result")),
+                "jfzr.resource.root recovery 0x7C2B must return Result=0, got " + okRes.get("Result"));
+            check(claimRowCount(db, inst.instanceId()) == 1, "recovery must write 1 receipt");
+            String rewardItems = claimRewardItems(db, inst.instanceId(), role.id());
+            check(rewardItems != null && !rewardItems.isBlank() && rewardItems.contains("Item_WB_Route"),
+                "receipt reward_items must be non-empty: " + rewardItems);
+            check(inventoryItemCount(db, role.id(), "Item_WB_Route") == 1,
+                "character_inventory must receive Item_WB_Route");
+            System.out.println("World boss jfzr.resource.root 0x7C2B and catalog recovery: PASS");
+          } finally {
+            P12WaveRouter.shutdownBatchEngine(db);
+            channel.finishAndReleaseAll();
+          }
+        }
+      }
+    } finally {
+      restoreProperty("jfzr.db.path", prevDb);
+      restoreProperty("jfzr.resource.root", prevRes);
+      restoreProperty("jfzr.resourceRoot", prevLegacy);
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyConcurrentCatalogSnapshot() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-snap-race-");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    String prevLegacy = System.getProperty("jfzr.resourceRoot");
+    try {
+      Path resA = tmpDir.resolve("resA");
+      Path resB = tmpDir.resolve("resB");
+      writeCatalogFile(resA, catalogXml(true, 1, "Item_Snap_A", 0));
+      writeCatalogFile(resB, catalogXml(true, 1, "Item_Snap_B", 0));
+      String shaA = WorldBossCatalog.load(resA).orElseThrow().sourceSha256();
+      String shaB = WorldBossCatalog.load(resB).orElseThrow().sourceSha256();
+      check(!shaA.equals(shaB), "distinct catalog fixtures must have distinct digests");
+
+      System.clearProperty("jfzr.resourceRoot");
+      int threads = 8;
+      int rounds = 150;
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      try {
+        System.setProperty("jfzr.resource.root", resA.toString());
+        runConcurrentCatalogRound(pool, threads, rounds, shaA);
+
+        for (int r = 0; r < rounds; r++) {
+          boolean useA = (r & 1) == 0;
+          System.setProperty("jfzr.resource.root", (useA ? resA : resB).toString());
+          String expectedSha = useA ? shaA : shaB;
+          runConcurrentCatalogRound(pool, threads, 1, expectedSha);
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+      System.out.println("World boss concurrent CatalogSnapshot stress (" + (threads * rounds * 2) + " loads): PASS");
+    } finally {
+      restoreProperty("jfzr.resource.root", prevRes);
+      restoreProperty("jfzr.resourceRoot", prevLegacy);
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void runConcurrentCatalogRound(
+      ExecutorService pool, int threads, int itersPerThread, String expectedSha) throws Exception {
+    CyclicBarrier barrier = new CyclicBarrier(threads);
+    List<Future<?>> futures = new ArrayList<>(threads);
+    for (int t = 0; t < threads; t++) {
+      futures.add(pool.submit(() -> {
+        barrier.await();
+        for (int i = 0; i < itersPerThread; i++) {
+          Optional<WorldBossCatalog> loaded = WorldBossRankRoutes.loadConfiguredCatalog();
+          if (loaded.isEmpty() || !expectedSha.equals(loaded.get().sourceSha256())) {
+            throw new AssertionError("Torn or mismatched catalog snapshot: " + loaded);
+          }
+        }
+        return null;
+      }));
+    }
+    for (Future<?> f : futures) {
+      f.get();
+    }
+  }
+
+  private static Map<String, Object> sendP12AndDecode(
+      GameContext context, Session session, int opcode, byte[] body) {
+    check(P12WaveRouter.tryHandle(context, session, new Packet(opcode, body)),
+        "P12WaveRouter must handle 0x" + Integer.toHexString(opcode));
+    var out = new ArrayList<Packet>();
+    var channel = (EmbeddedChannel) session.channel();
+    for (ByteBuf data = channel.readOutbound(); data != null; data = channel.readOutbound()) {
+      try {
+        int len = data.readUnsignedShortLE();
+        data.readUnsignedShortLE();
+        int op = data.readUnsignedShortLE();
+        byte[] payload = new byte[len - FrameCodec.HEADER_LEN];
+        data.readBytes(payload);
+        out.add(new Packet(op, payload));
+      } finally {
+        data.release();
+      }
+    }
+    check(out.size() == 1, "expected 1 reply for 0x" + Integer.toHexString(opcode));
+    var schema = P12BinaryWireCodec.route(opcode);
+    check(out.getFirst().opcode() == schema.s2cOpcode(), "S2C opcode mismatch");
+    return P12BinaryWireCodec.decodeReply(schema, out.getFirst().body());
+  }
+
+  private static WorldBossCatalog minimalPracticeCatalog() {
+    return WorldBossXml.read(
+        catalogXml(true, 1, "Item_WB_Practice", 0).getBytes(StandardCharsets.UTF_8));
+  }
+
+  private static String catalogXml(boolean enabled, int level, String itemId, int dmgThreshold) {
+    StringBuilder hp = new StringBuilder();
+    for (int lv = 1; lv <= level; lv++) {
+      hp.append("<item><key value='").append(lv).append("'/><value value='1000'/></item>");
+    }
+    return "<allm><WorldBossInfo>"
+        + "<Enable value='" + enabled + "'/>"
+        + "<Schedules>"
+        + "<item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>"
+        + "<item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>"
+        + "<item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>"
+        + "<item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>"
+        + "<PlayTime value='300'/><NeedMembers value='1'/></item></value></item>"
+        + "</Schedules>"
+        + "<BossList><item><key value='0'/><value>"
+        + "<Name value='s'/><Cautions value='s'/><StageId value='S'/><NpcId value='N'/>"
+        + "<BackImagePath value=''/><BossImagePath value=''/>"
+        + "</value></item></BossList>"
+        + "<HpPerLevel>" + hp + "</HpPerLevel>"
+        + "<DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>"
+        + "<UpdateInterval value='1'/>"
+        + "<RewardPerLevel><item>"
+        + "<Range value='(1," + level + ")'/><FinishRewardId value='R_Main'/>"
+        + "<DamageRewards><item><key value='" + dmgThreshold + "'/><value value='R_Main'/></item></DamageRewards>"
+        + "<GuildRankRewards><item><key value='1'/><value value='R_Main'/></item></GuildRankRewards>"
+        + "<PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='R_Main'/></item></PlayerRankRewards>"
+        + "<PlayerRankPercentRewards><item><ConditionRange value='(0,100)'/><RewardId value='R_Main'/></item></PlayerRankPercentRewards>"
+        + "</item></RewardPerLevel>"
+        + "<RewardItems>"
+        + "<item><key value='R_Main'/><value><key value='" + itemId + "'/><value value='1'/></value></item>"
+        + "</RewardItems>"
+        + "</WorldBossInfo></allm>";
+  }
+
+  private static String emptyItemsCatalogXml(int maxLevel) {
+    StringBuilder hp = new StringBuilder();
+    for (int lv = 1; lv <= maxLevel; lv++) {
+      hp.append("<item><key value='").append(lv).append("'/><value value='1000'/></item>");
+    }
+    return "<allm><WorldBossInfo>"
+        + "<Enable value='true'/>"
+        + "<Schedules>"
+        + "<item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>"
+        + "<item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>"
+        + "<item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>"
+        + "<item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>"
+        + "<PlayTime value='300'/><NeedMembers value='1'/></item></value></item>"
+        + "</Schedules>"
+        + "<BossList><item><key value='0'/><value>"
+        + "<Name value='s'/><Cautions value='s'/><StageId value='S'/><NpcId value='N'/>"
+        + "<BackImagePath value=''/><BossImagePath value=''/>"
+        + "</value></item></BossList>"
+        + "<HpPerLevel>" + hp + "</HpPerLevel>"
+        + "<DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>"
+        + "<UpdateInterval value='1'/>"
+        + "<RewardPerLevel><item>"
+        + "<Range value='(1," + maxLevel + ")'/><FinishRewardId value='R_Main'/>"
+        + "<DamageRewards><item><key value='95'/><value value='R_Main'/></item></DamageRewards>"
+        + "<GuildRankRewards><item><key value='1'/><value value='R_Main'/></item></GuildRankRewards>"
+        + "<PlayerRankRewards><item><ConditionRange value='(1,1)'/><RewardId value='R_Main'/></item></PlayerRankRewards>"
+        + "<PlayerRankPercentRewards><item><ConditionRange value='(0,10)'/><RewardId value='R_Main'/></item></PlayerRankPercentRewards>"
+        + "</item></RewardPerLevel>"
+        + "<RewardItems>"
+        + "<item><key value='R_Main'/><value><key value='Item_WB_Practice'/><value value='1'/></value></item>"
+        + "</RewardItems>"
+        + "</WorldBossInfo></allm>";
+  }
+
+  private static void writeCatalogFile(Path resDir, String xml) throws Exception {
+    Path xmlPath = resDir.resolve("Common/Database/WorldBossInfo_CN.xml");
+    Files.createDirectories(xmlPath.getParent());
+    Files.writeString(xmlPath, xml, StandardCharsets.UTF_8);
+  }
+
+  private static void seedMinimalInventoryTables(Connection conn, long... characterIds)
+      throws SQLException {
+    try (var st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1,"
+          + " name TEXT NOT NULL DEFAULT 'P', level INTEGER NOT NULL DEFAULT 60)");
+      for (long charId : characterIds) {
+        st.execute("INSERT OR IGNORE INTO game_character(id,account_id,name,level) VALUES("
+            + charId + ",1,'P" + charId + "',60)");
+      }
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("DELETE FROM InventoryExtendLevelInfo");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("DELETE FROM inventory_tab_map");
+      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+          + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT,"
+          + " EquipInfo_MaxDurability REAL)");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
+          + "(9001,'Item_WB_Practice','CONSUME_TAB',99,0,'HIGH',0),"
+          + "(9002,'Item_WB_Route','CONSUME_TAB',99,0,'HIGH',0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+          + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
+          + "item_serial_hi INTEGER NOT NULL DEFAULT 0,item_id TEXT NOT NULL,"
+          + "item_row_id INTEGER NOT NULL DEFAULT 0,grade TEXT DEFAULT 'LOW',"
+          + "durability REAL NOT NULL DEFAULT 0,stack_count INTEGER DEFAULT 1,"
+          + "equipped INTEGER DEFAULT 0,tab INTEGER NOT NULL DEFAULT 0,option_choice TEXT)");
+    }
+  }
+
+  private static int claimRowCount(Database db, long instanceId) throws SQLException {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement("SELECT count(*) FROM wb_reward_claims WHERE instance_id=?")) {
+      ps.setLong(1, instanceId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static String claimRewardItems(Database db, long instanceId, long characterId) throws SQLException {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT reward_items FROM wb_reward_claims WHERE instance_id=? AND character_id=?")) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, characterId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static int inventoryItemCount(Database db, long charId, String itemId) throws SQLException {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement("SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?")) {
+      ps.setLong(1, charId);
+      ps.setString(2, itemId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
   }
 
   private static void hit(Database db, long instance, int owner, Instant now) throws Exception {

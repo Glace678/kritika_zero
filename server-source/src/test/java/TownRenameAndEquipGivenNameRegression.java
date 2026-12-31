@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.CharacterAppearanceService;
 import org.jfzr.feature.P12FriendMentorService;
@@ -41,8 +42,10 @@ public final class TownRenameAndEquipGivenNameRegression {
         seedSchemaAndFixtures(db);
         testBindAndUnbindRenameWithRelogin(db);
         testRenameRejectionsAndAtomicRollback(db);
+        testEquipGivenNameSessionGateAndFailClosedDefault(db);
         testEquipGivenNamePersistenceAndAppearance(db);
         testEquipGivenNameRejectionsAndRollback(db);
+        testEquipGivenNameOrphanCleanup(db);
         P12WaveRouter.shutdownBatchEngine(db);
       }
       Path fullSyncDbPath = tmpDir.resolve("town-full-sync.db");
@@ -196,84 +199,239 @@ public final class TownRenameAndEquipGivenNameRegression {
         "friend target_name unchanged during pending trade");
   }
 
-  private static void testEquipGivenNamePersistenceAndAppearance(Database db) throws Exception {
-    // Character 1 owns bag item serial 7701 (equipped=0) and worn avatar item serial 7702 (equipped=1, in p3_worn).
-    Session sessionA = newSession("accA", 1);
+  private static void testEquipGivenNameSessionGateAndFailClosedDefault(Database db) throws Exception {
+    clearEquipGivenNameCostProps();
+    // 1. 非城镇或死亡在线会话被 isOnlineTownAlive 门禁拒绝且零写入
+    EmbeddedChannel notInTownCh = new EmbeddedChannel();
+    EmbeddedChannel deadInTownCh = new EmbeddedChannel();
+    EmbeddedChannel aliveInTownCh = new EmbeddedChannel();
+    try {
+      Session notInTown = newOnlineSession("accA", 1, notInTownCh, false, 100.0);
+      Map<String, Object> notTownRes =
+          dispatchDecode(db, notInTown, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "越界刻名"));
+      check(((Number) notTownRes.get("Result")).intValue() != 0, "non-town online 0xF0A6 rejected");
+      check(((Number) notTownRes.get("Serial")).intValue() == 0, "non-town 0xF0A6 Serial == 0");
+      check("".equals(notTownRes.get("GivenName")), "non-town 0xF0A6 GivenName == empty");
 
-    // 1. Engrave bag item serial 7701
-    Map<String, Object> bagRes =
-        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
-            equipGivenNameBody(7701, "破晓之刃"));
-    check(((Number) bagRes.get("Result")).intValue() == 0, "bag equip given name Result == 0");
-    check(((Number) bagRes.get("Serial")).intValue() == 7701, "bag equip Serial == 7701 (not characterId)");
-    check("破晓之刃".equals(bagRes.get("GivenName")), "bag equip GivenName == 破晓之刃");
+      Session deadInTown = newOnlineSession("accA", 1, deadInTownCh, true, 0.0);
+      Map<String, Object> deadRes =
+          dispatchDecode(db, deadInTown, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "死亡刻名"));
+      check(((Number) deadRes.get("Result")).intValue() != 0, "dead online 0xF0A6 rejected");
+      check(((Number) deadRes.get("Serial")).intValue() == 0, "dead 0xF0A6 Serial == 0");
+      check("".equals(deadRes.get("GivenName")), "dead 0xF0A6 GivenName == empty");
 
-    // 2. Engrave worn avatar item serial 7702
-    Map<String, Object> wornRes =
-        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
-            equipGivenNameBody(7702, "星耀皇冠"));
-    check(((Number) wornRes.get("Result")).intValue() == 0, "worn equip given name Result == 0");
-    check(((Number) wornRes.get("Serial")).intValue() == 7702, "worn equip Serial == 7702");
-    check("星耀皇冠".equals(wornRes.get("GivenName")), "worn equip GivenName == 星耀皇冠");
-
-    // 3. Re-read from p12_equipment_given_name via fresh connection and verify CharacterAppearanceService.snapshot
-    try (Connection conn = db.open()) {
-      Map<Long, String> loaded = P12TownConvenienceService.loadEquipGivenNames(conn, 1L);
-      check("破晓之刃".equals(loaded.get(7701L)), "persisted bag given name reloaded");
-      check("星耀皇冠".equals(loaded.get(7702L)), "persisted worn given name reloaded");
+      // 2. 默认未确认原版刻名成本配置时，在线城镇存活合法请求必须 fail-closed 拒绝且零写入
+      Session aliveInTown = newOnlineSession("accA", 1, aliveInTownCh, true, 100.0);
+      Map<String, Object> unverifiedRes =
+          dispatchDecode(db, aliveInTown, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "免费刻名禁止"));
+      check(((Number) unverifiedRes.get("Result")).intValue() != 0,
+          "default unverified cost config rejects 0xF0A6 fail-closed");
+      check(((Number) unverifiedRes.get("Serial")).intValue() == 0,
+          "unverified cost 0xF0A6 Serial == 0");
+      check("".equals(unverifiedRes.get("GivenName")),
+          "unverified cost 0xF0A6 GivenName == empty");
+      check(queryInt(db,
+          "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_equipment_given_name'")
+          == 0, "fail-closed unverified 0xF0A6 writes zero schema or rows");
+    } finally {
+      notInTownCh.finishAndReleaseAll();
+      deadInTownCh.finishAndReleaseAll();
+      aliveInTownCh.finishAndReleaseAll();
     }
+  }
 
-    CharacterAppearanceService appearance = new CharacterAppearanceService();
-    CharacterAppearanceService.AppearanceSnapshot snap = appearance.snapshot(db, 1L);
-    check(snap.displayedParts().size() == 1, "appearance snapshot contains 1 worn part");
-    CharacterAppearanceService.DisplayedPart part = snap.displayedParts().get(0);
-    check("星耀皇冠".equals(part.givenName()), "DisplayedPart.givenName == 星耀皇冠");
-    @SuppressWarnings("unchecked")
-    Map<String, Object> renderVal = (Map<String, Object>) part.toRenderInfoEntry().get("Value");
-    check("星耀皇冠".equals(renderVal.get("GivenName")),
-        "DisplayedPart.toRenderInfoEntry().Value.GivenName == 星耀皇冠");
+  private static void testEquipGivenNamePersistenceAndAppearance(Database db) throws Exception {
+    // 注入测试用原版消耗配置（1 张测试刻名道具 + 250 金币）验证原子扣费与持久化
+    EmbeddedChannel townCh = new EmbeddedChannel();
+    setEquipGivenNameCostProps("Test_Equip_GivenName_Scroll", 1, 250L);
+    try {
+      Session sessionA = newOnlineSession("accA", 1, townCh, true, 100.0);
+      int scrollsBefore = ticketCount(db, 1, "Test_Equip_GivenName_Scroll");
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+
+      // 1. Engrave bag item serial 7701
+      Map<String, Object> bagRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "破晓之刃"));
+      check(((Number) bagRes.get("Result")).intValue() == 0, "bag equip given name Result == 0");
+      check(((Number) bagRes.get("Serial")).intValue() == 7701, "bag equip Serial == 7701 (not characterId)");
+      check("破晓之刃".equals(bagRes.get("GivenName")), "bag equip GivenName == 破晓之刃");
+      check(ticketCount(db, 1, "Test_Equip_GivenName_Scroll") == scrollsBefore - 1,
+          "engraving bag item deducts 1 cost item");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 250L,
+          "engraving bag item deducts 250 gold");
+
+      // 2. Engrave worn avatar item serial 7702
+      Map<String, Object> wornRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7702, "星耀皇冠"));
+      check(((Number) wornRes.get("Result")).intValue() == 0, "worn equip given name Result == 0");
+      check(((Number) wornRes.get("Serial")).intValue() == 7702, "worn equip Serial == 7702");
+      check("星耀皇冠".equals(wornRes.get("GivenName")), "worn equip GivenName == 星耀皇冠");
+      check(ticketCount(db, 1, "Test_Equip_GivenName_Scroll") == scrollsBefore - 2,
+          "engraving worn item deducts 1 more cost item");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 500L,
+          "engraving worn item deducts 250 more gold");
+
+      // 3. Re-read from p12_equipment_given_name via fresh connection and verify CharacterAppearanceService.snapshot
+      try (Connection conn = db.open()) {
+        Map<Long, String> loaded = P12TownConvenienceService.loadEquipGivenNames(conn, 1L);
+        check("破晓之刃".equals(loaded.get(7701L)), "persisted bag given name reloaded");
+        check("星耀皇冠".equals(loaded.get(7702L)), "persisted worn given name reloaded");
+      }
+
+      CharacterAppearanceService appearance = new CharacterAppearanceService();
+      CharacterAppearanceService.AppearanceSnapshot snap = appearance.snapshot(db, 1L);
+      check(snap.displayedParts().size() == 1, "appearance snapshot contains 1 worn part");
+      CharacterAppearanceService.DisplayedPart part = snap.displayedParts().get(0);
+      check("星耀皇冠".equals(part.givenName()), "DisplayedPart.givenName == 星耀皇冠");
+      @SuppressWarnings("unchecked")
+      Map<String, Object> renderVal = (Map<String, Object>) part.toRenderInfoEntry().get("Value");
+      check("星耀皇冠".equals(renderVal.get("GivenName")),
+          "DisplayedPart.toRenderInfoEntry().Value.GivenName == 星耀皇冠");
+    } finally {
+      clearEquipGivenNameCostProps();
+      townCh.finishAndReleaseAll();
+    }
   }
 
   private static void testEquipGivenNameRejectionsAndRollback(Database db) throws Exception {
-    Session sessionA = newSession("accA", 1);
-    int rowsBefore = queryInt(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
+    setEquipGivenNameCostProps("Test_Equip_GivenName_Scroll", 1, 250L);
+    try {
+      Session sessionA = newSession("accA", 1);
+      int rowsBefore = queryInt(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
+      int scrollsBefore = ticketCount(db, 1, "Test_Equip_GivenName_Scroll");
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
 
-    // 1. Empty packet
-    Map<String, Object> emptyRes =
-        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME, new byte[0]);
-    check(((Number) emptyRes.get("Result")).intValue() != 0, "empty 0xF0A6 rejected");
-    check(((Number) emptyRes.get("Serial")).intValue() == 0, "empty 0xF0A6 Serial == 0");
-    check("".equals(emptyRes.get("GivenName")), "empty 0xF0A6 GivenName == empty");
+      // 1. Empty packet
+      Map<String, Object> emptyRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME, new byte[0]);
+      check(((Number) emptyRes.get("Result")).intValue() != 0, "empty 0xF0A6 rejected");
+      check(((Number) emptyRes.get("Serial")).intValue() == 0, "empty 0xF0A6 Serial == 0");
+      check("".equals(emptyRes.get("GivenName")), "empty 0xF0A6 GivenName == empty");
 
-    // 2. Foreign character's item serial (8801 belongs to character 2)
-    Map<String, Object> foreignRes =
-        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
-            equipGivenNameBody(8801, "偷刻装备"));
-    check(((Number) foreignRes.get("Result")).intValue() != 0, "foreign equip serial rejected");
+      // 2. Foreign character's item serial (8801 belongs to character 2)
+      Map<String, Object> foreignRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(8801, "偷刻装备"));
+      check(((Number) foreignRes.get("Result")).intValue() != 0, "foreign equip serial rejected");
 
-    // 3. Non-existent serial
-    Map<String, Object> missingRes =
-        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
-            equipGivenNameBody(99999, "不存在装备"));
-    check(((Number) missingRes.get("Result")).intValue() != 0, "non-existent equip serial rejected");
+      // 3. Non-existent serial
+      Map<String, Object> missingRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(99999, "不存在装备"));
+      check(((Number) missingRes.get("Result")).intValue() != 0, "non-existent equip serial rejected");
 
-    // 4. Invalid given name characters (spaces/punctuation)
-    Map<String, Object> badNameRes =
-        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
-            equipGivenNameBody(7701, "Bad Name!"));
-    check(((Number) badNameRes.get("Result")).intValue() != 0, "invalid equip given name rejected");
+      // 4. Invalid given name characters (spaces/punctuation)
+      Map<String, Object> badNameRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "Bad Name!"));
+      check(((Number) badNameRes.get("Result")).intValue() != 0, "invalid equip given name rejected");
 
-    // 5. Malformed truncated packet
-    Map<String, Object> malformedRes =
-        dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
-            new byte[] {1, 2, 3, 4, 5});
-    check(((Number) malformedRes.get("Result")).intValue() != 0, "malformed 0xF0A6 rejected");
+      // 5. Malformed truncated packet
+      Map<String, Object> malformedRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              new byte[] {1, 2, 3, 4, 5});
+      check(((Number) malformedRes.get("Result")).intValue() != 0, "malformed 0xF0A6 rejected");
 
-    int rowsAfter = queryInt(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
-    check(rowsAfter == rowsBefore, "rejected 0xF0A6 calls wrote zero dirty rows");
-    check("破晓之刃".equals(queryString(db,
-        "SELECT given_name FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=7701")),
-        "existing given name intact after rejected calls");
+      // 6. Non-equippable consumable item (serial 7703) rejected by ItemInfo without cost deduction
+      Map<String, Object> consumeRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7703, "药水不能刻名"));
+      check(((Number) consumeRes.get("Result")).intValue() != 0,
+          "non-equippable consumable rejected by ItemInfo");
+
+      // 7. 64-bit serial with item_serial_hi != 0 (serial 7704) explicitly rejected without cost deduction
+      Map<String, Object> hiSerialRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7704, "高位序号拒绝"));
+      check(((Number) hiSerialRes.get("Result")).intValue() != 0,
+          "item_serial_hi != 0 explicitly rejected");
+
+      // 8. Insufficient gold triggers full rollback (cost item untouched, given name untouched)
+      setEquipGivenNameCostProps("Test_Equip_GivenName_Scroll", 1, 999999L);
+      Map<String, Object> poorGoldRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "金币不足回滚"));
+      check(((Number) poorGoldRes.get("Result")).intValue() != 0,
+          "insufficient gold rejected");
+      check(ticketCount(db, 1, "Test_Equip_GivenName_Scroll") == scrollsBefore,
+          "insufficient gold rolled back cost item deduction");
+
+      // 9. Insufficient cost item triggers full rollback (gold untouched, given name untouched)
+      setEquipGivenNameCostProps("Test_Equip_GivenName_Scroll", 99, 100L);
+      Map<String, Object> poorItemRes =
+          dispatchDecode(db, sessionA, P12InventoryTransformService.OP_CHANGE_EQUIP_NAME,
+              equipGivenNameBody(7701, "道具不足回滚"));
+      check(((Number) poorItemRes.get("Result")).intValue() != 0,
+          "insufficient cost item rejected");
+
+      int rowsAfter = queryInt(db, "SELECT COUNT(*) FROM p12_equipment_given_name");
+      check(rowsAfter == rowsBefore, "rejected 0xF0A6 calls wrote zero dirty rows");
+      check(ticketCount(db, 1, "Test_Equip_GivenName_Scroll") == scrollsBefore,
+          "rejected 0xF0A6 calls kept cost item count intact");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
+          "rejected 0xF0A6 calls kept gold intact");
+      check("破晓之刃".equals(queryString(db,
+          "SELECT given_name FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=7701")),
+          "existing given name intact after rejected calls");
+    } finally {
+      clearEquipGivenNameCostProps();
+    }
+  }
+
+  private static void testEquipGivenNameOrphanCleanup(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    // 1. InventoryActionDao.deleteItemAuxRowsInTx removes p12_equipment_given_name for serial 7701 (row 201)
+    dao.runAtomic(
+        true,
+        conn -> {
+          InventoryActionDao.deleteItemAuxRowsInTx(conn, 1L, 201L);
+          try (PreparedStatement ps =
+              conn.prepareStatement("DELETE FROM character_inventory WHERE id = 201 AND character_id = 1")) {
+            ps.executeUpdate();
+          }
+          return null;
+        });
+    check(queryInt(db,
+        "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=7701") == 0,
+        "InventoryActionDao.deleteItemAuxRowsInTx cleaned serial 7701 given name");
+
+    // 2. Direct DELETE FROM character_inventory (simulating trade/auction/bank/disassemble) triggers SQLite AFTER DELETE cleanup for serial 7702 (row 202)
+    dao.runAtomic(
+        true,
+        conn -> {
+          try (PreparedStatement ps =
+              conn.prepareStatement("DELETE FROM character_inventory WHERE id = 202 AND character_id = 1")) {
+            ps.executeUpdate();
+          }
+          return null;
+        });
+    check(queryInt(db,
+        "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=7702") == 0,
+        "SQLite AFTER DELETE trigger cleaned serial 7702 given name on direct DELETE");
+
+    // 3. InventoryActionDao.consumeInventoryStackInTx cleans pre-existing orphan rows for character 1
+    dao.runAtomic(
+        true,
+        conn -> {
+          try (Statement st = conn.createStatement()) {
+            st.execute(
+                "INSERT INTO p12_equipment_given_name(character_id, item_serial, given_name, updated_at) "
+                    + "VALUES(1, 55555, '残留孤儿刻名', 1000)");
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
+                    + "VALUES(299, 1, 29, 9, 7799, 0, 'Test_Equip_GivenName_Scroll', 203, 1, 0, 1)");
+          }
+          InventoryActionDao.consumeInventoryStackInTx(conn, 1, 1, 9, 1);
+          return null;
+        });
+    check(queryInt(db,
+        "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=55555") == 0,
+        "InventoryActionDao.cleanupInventoryAuxTablesInTx swept orphan given name row");
   }
 
   private static void seedSchemaAndFixtures(Database db) throws Exception {
@@ -329,6 +487,8 @@ public final class TownRenameAndEquipGivenNameRegression {
             st.execute(
                 "CREATE TABLE IF NOT EXISTS ItemInfo ("
                     + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, "
+                    + "InventoryTab TEXT DEFAULT '', "
+                    + "EquipInfo_EquipPart TEXT DEFAULT '', "
                     + "EquipInfo_PetInfoId TEXT DEFAULT '', "
                     + "EquipInfo_EquipmentSetInfoId TEXT DEFAULT '', "
                     + "EquipInfo_Status_key TEXT DEFAULT '', "
@@ -382,15 +542,28 @@ public final class TownRenameAndEquipGivenNameRegression {
                 "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
                     + "VALUES(102, 1, 11, 1, 5002, 0, 'CN_Ticket_Rename_Character_01', 2, 2, 0, 0)");
 
-            // Equipment items: bag serial 7701 (char 1), worn avatar serial 7702 (char 1), foreign serial 8801 (char 2)
-            st.execute("INSERT INTO ItemInfo(row_id, Id) VALUES(201, 'Wpn_DawnBlade')");
-            st.execute("INSERT INTO ItemInfo(row_id, Id) VALUES(202, 'Av_StarCrown')");
+            // Equipment items: bag serial 7701 (char 1), worn avatar serial 7702 (char 1), consumable serial 7703 (char 1), hi-bit serial 7704 (char 1), foreign serial 8801 (char 2)
+            st.execute(
+                "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart) "
+                    + "VALUES(201, 'Wpn_DawnBlade', 'EQUIPMENT_TAB', 'MAIN_WEAPON')");
+            st.execute(
+                "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart) "
+                    + "VALUES(202, 'Av_StarCrown', 'AVATAR_TAB', 'HEAD')");
+            st.execute(
+                "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart) "
+                    + "VALUES(203, 'Test_Equip_GivenName_Scroll', 'CONSUME_TAB', '')");
             st.execute(
                 "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped, tab) "
                     + "VALUES(201, 1, 20, 2, 7701, 0, 'Wpn_DawnBlade', 201, 'LEGEND', 100.0, 1, 0, 0)");
             st.execute(
                 "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped, tab) "
                     + "VALUES(202, 1, 0, -1, 7702, 0, 'Av_StarCrown', 202, 'RARE', 100.0, 1, 1, 1)");
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped, tab) "
+                    + "VALUES(204, 1, 21, 3, 7703, 0, 'Test_Equip_GivenName_Scroll', 203, 'COMMON', 100.0, 3, 0, 1)");
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, grade, durability, stack_count, equipped, tab) "
+                    + "VALUES(205, 1, 22, 4, 7704, 1, 'Wpn_DawnBlade', 201, 'LEGEND', 100.0, 1, 0, 0)");
             st.execute(
                 "INSERT INTO p3_worn(character_id, tab, slot, instance, visible) VALUES(1, 1, 1, 202, 1)");
             st.execute(
@@ -673,6 +846,21 @@ public final class TownRenameAndEquipGivenNameRegression {
     return s;
   }
 
+  private static void setEquipGivenNameCostProps(String itemId, int itemCount, long goldCost) {
+    System.setProperty(P12TownConvenienceService.EQUIP_GIVEN_NAME_COST_ITEM_ID_PROP, itemId);
+    System.setProperty(
+        P12TownConvenienceService.EQUIP_GIVEN_NAME_COST_ITEM_COUNT_PROP,
+        Integer.toString(itemCount));
+    System.setProperty(
+        P12TownConvenienceService.EQUIP_GIVEN_NAME_COST_GOLD_PROP, Long.toString(goldCost));
+  }
+
+  private static void clearEquipGivenNameCostProps() {
+    System.clearProperty(P12TownConvenienceService.EQUIP_GIVEN_NAME_COST_ITEM_ID_PROP);
+    System.clearProperty(P12TownConvenienceService.EQUIP_GIVEN_NAME_COST_ITEM_COUNT_PROP);
+    System.clearProperty(P12TownConvenienceService.EQUIP_GIVEN_NAME_COST_GOLD_PROP);
+  }
+
   private static byte[] renamePacketBody(String targetName) {
     return new PacketWriter()
         .u32(0)
@@ -720,6 +908,12 @@ public final class TownRenameAndEquipGivenNameRegression {
   private static int queryInt(Database db, String sql) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
       return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static long queryLong(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getLong(1) : 0L;
     }
   }
 

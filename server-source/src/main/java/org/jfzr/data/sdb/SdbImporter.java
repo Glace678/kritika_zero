@@ -30,6 +30,7 @@ import javax.xml.stream.XMLStreamException;
 import javax.xml.stream.XMLStreamReader;
 import org.jfzr.data.Database;
 import org.jfzr.data.sdb.SdbImportRows.Row;
+import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -67,10 +68,9 @@ public final class SdbImporter {
   // The staging database is private to this import. Keep one session, but commit each source.
   private void importFiles(Path realRoot, List<Path> files, SdbManifestVerifier manifest) {
     String sourceName = realRoot.relativize(files.getFirst()).toString().replace('\\', '/');
+    SdbImportRows committedRows = rows.snapshot();
     try (var connection = db.open()) {
-      connection.setAutoCommit(false);
-      SdbImportRows committedRows = rows.snapshot();
-      try {
+      try (var tx = new WriteTxn(connection)) {
         createImportMetadataTables(connection);
         var factory = sourceFactory(limits);
         for (Path file : files) {
@@ -81,10 +81,11 @@ public final class SdbImporter {
         }
       } catch (Exception failure) {
         rows = committedRows;
-        rollbackImport(connection, failure);
+        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
         throw failure;
       }
     } catch (Exception failure) {
+      rows = committedRows;
       throw new IllegalStateException("SDB import stopped at " + sourceName, failure);
     }
   }
@@ -225,14 +226,6 @@ public final class SdbImporter {
       stamp.setString(1, text);
       stamp.setString(2, digest);
       stamp.executeUpdate();
-    }
-  }
-
-  private static void rollbackImport(Connection connection, Exception failure) {
-    try {
-      connection.rollback();
-    } catch (Exception rollbackEx) {
-      failure.addSuppressed(rollbackEx);
     }
   }
 

@@ -89,6 +89,7 @@ public final class P12CombatReports {
   private static final double MAX_REBIRTH_VERTICAL_DELTA = 300.0;
   private static final float MAX_FLOOR_DURATION_SEC = 600.0F;
   private static final int ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS = 77;
+  private static final float MAX_LOCAL_REBIRTH_RADIUS = 150.0F;
   private static final ConcurrentHashMap<String, ActorReportState> STATES = new ConcurrentHashMap<>();
   private static volatile BuffTickScheduler defaultBuffScheduler = new BuffTickScheduler(null, null);
 
@@ -173,6 +174,9 @@ public final class P12CombatReports {
   public static void clearState(Session session) {
     STATES.remove(sessionKey(session));
     FairPlayReportBridge.clear(session);
+    if (session != null && session.playerSerial() > 0) {
+      defaultBuffScheduler.removeActor(session.playerSerial());
+    }
   }
 
   public static boolean supports(int opcode) {
@@ -408,13 +412,16 @@ public final class P12CombatReports {
         }
         if (session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
+          buffs.removeFloorsByOwner(session.playerSerial());
         }
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_RENEW_SECTOR -> {
         state.sectorRenewals++;
         state.activeProjectiles.clear();
-        clearOwnerFloors(session, buffs, nowMs);
+        if (session != null && session.playerSerial() > 0) {
+          buffs.removeFloorsByOwner(session.playerSerial());
+        }
         if (db != null) {
           StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
         }
@@ -422,6 +429,10 @@ public final class P12CombatReports {
       }
       case OP_STAGE_FAIL -> {
         state.stageFailed = true;
+        if (session != null && session.playerSerial() > 0) {
+          buffs.detachAll(session.playerSerial(), false, nowMs);
+          buffs.removeFloorsByOwner(session.playerSerial());
+        }
         if (db != null) {
           StageG12LifecycleBridge.onStageEnded(db, session);
         }
@@ -449,6 +460,10 @@ public final class P12CombatReports {
     clearOwnerFloors(session, buffs, nowMs);
   }
 
+  private static boolean isOwnedBySession(Session session, int targetSerial) {
+    return session != null && session.playerSerial() > 0 && targetSerial == session.playerSerial();
+  }
+
   private static void clearOwnerFloors(Session session, BuffTickScheduler buffs, long nowMs) {
     if (session == null || session.playerSerial() <= 0) {
       return;
@@ -461,8 +476,14 @@ public final class P12CombatReports {
     }
   }
 
-  private static boolean isOwnedBySession(Session session, int targetSerial) {
-    return session != null && session.playerSerial() > 0 && targetSerial == session.playerSerial();
+  private static boolean isBuffUplink(int opcode) {
+    return opcode == OP_DETACH_ALL
+        || opcode == OP_DETACH_BY_ID
+        || opcode == OP_DETACH
+        || opcode == OP_DETACH_BY_CAT
+        || opcode == OP_REMOVE_FLOOR
+        || opcode == OP_ADD_FLOOR
+        || opcode == OP_CHANGE_FLOOR;
   }
 
   private static boolean handleBuffUplink(
@@ -472,6 +493,13 @@ public final class P12CombatReports {
       ActorReportState state,
       BuffTickScheduler buffs,
       long nowMs) {
+    if (!isBuffUplink(opcode)) {
+      return false;
+    }
+    if (session == null || session.playerSerial() <= 0) {
+      warnOwnershipMismatch(opcode, 0, -1);
+      return true;
+    }
     PacketReader reader = new PacketReader(body);
     switch (opcode) {
       case OP_DETACH_ALL -> applyDetachAll(reader, session, state, buffs, nowMs);
@@ -488,6 +516,11 @@ public final class P12CombatReports {
     return true;
   }
 
+  private static void warnOwnershipMismatch(int opcode, int expected, int got) {
+    log.warn("[combat] Rejected buff/floor uplink 0x{}: expected owner={} got={}",
+        Integer.toHexString(opcode), expected, got);
+  }
+
   private static void applyDetachAll(
       PacketReader reader,
       Session session,
@@ -501,6 +534,8 @@ public final class P12CombatReports {
     boolean detachGlobal = reader.u8() != 0;
     if (isOwnedBySession(session, targetSerial)) {
       state.buffDetachCount += buffs.detachAll(targetSerial, detachGlobal, nowMs);
+    } else {
+      warnOwnershipMismatch(OP_DETACH_ALL, session.playerSerial(), targetSerial);
     }
   }
 
@@ -515,6 +550,7 @@ public final class P12CombatReports {
     }
     int targetSerial = (int) reader.u32();
     if (!isOwnedBySession(session, targetSerial)) {
+      warnOwnershipMismatch(OP_DETACH_BY_ID, session.playerSerial(), targetSerial);
       return;
     }
     String buffId = CombatReportValues.readWstrStrict(reader);
@@ -526,40 +562,35 @@ public final class P12CombatReports {
   }
 
   private static void applyDetachBySerial(
-      PacketReader reader,
-      Session session,
-      ActorReportState state,
-      BuffTickScheduler buffs,
-      long nowMs) {
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
     if (reader.remaining() < 8) {
       return;
     }
     int targetSerial = (int) reader.u32();
     int buffSerial = (int) reader.u32();
-    if (isOwnedBySession(session, targetSerial)
-        && buffs.detachBySerial(targetSerial, buffSerial, nowMs)) {
+    if (!isOwnedBySession(session, targetSerial)) {
+      warnOwnershipMismatch(OP_DETACH, session.playerSerial(), targetSerial);
+      return;
+    }
+    if (buffs.detachBySerial(targetSerial, buffSerial, nowMs)) {
       state.buffDetachCount++;
     }
   }
 
   private static void applyDetachByCategory(
-      PacketReader reader,
-      Session session,
-      ActorReportState state,
-      BuffTickScheduler buffs,
-      long nowMs) {
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
     if (reader.remaining() < 6) {
       return;
     }
     int targetSerial = (int) reader.u32();
     if (!isOwnedBySession(session, targetSerial)) {
+      warnOwnershipMismatch(OP_DETACH_BY_CAT, session.playerSerial(), targetSerial);
       return;
     }
     String category = CombatReportValues.readWstrStrict(reader);
-    if (category == null) {
-      return;
+    if (category != null) {
+      state.buffDetachCount += buffs.detachByCategory(targetSerial, category, nowMs);
     }
-    state.buffDetachCount += buffs.detachByCategory(targetSerial, category, nowMs);
   }
 
   private static void applyRemoveFloor(
@@ -572,6 +603,8 @@ public final class P12CombatReports {
     int serial = (int) reader.u32();
     if (isOwnedBySession(session, creator) && buffs.removeFloor(creator, serial)) {
       state.floorOpCount++;
+    } else if (!isOwnedBySession(session, creator)) {
+      warnOwnershipMismatch(OP_REMOVE_FLOOR, session.playerSerial(), creator);
     }
   }
 
@@ -584,24 +617,19 @@ public final class P12CombatReports {
     int creator = (int) reader.u32();
     int serial = (int) reader.u32();
     if (!isOwnedBySession(session, creator)) {
+      warnOwnershipMismatch(OP_CHANGE_FLOOR, session.playerSerial(), creator);
       return;
     }
     float[] pos = readVec3(reader);
     float[] dir = readVec3(reader);
-    if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)) {
-      return;
-    }
-    if (buffs.updateFloor(creator, serial, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2])) {
+    if (CombatReportValues.isFiniteVec3(pos) && CombatReportValues.isFiniteVec3(dir)
+        && buffs.updateFloor(creator, serial, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2])) {
       state.floorOpCount++;
     }
   }
 
   private static void applyAddFloor(
-      PacketReader reader,
-      Session session,
-      ActorReportState state,
-      BuffTickScheduler buffs,
-      long nowMs) {
+      PacketReader reader, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
     if (reader.remaining() < 18) {
       return;
     }
@@ -609,6 +637,7 @@ public final class P12CombatReports {
     int creator = (int) reader.u32();
     int serial = (int) reader.u32();
     if (!isOwnedBySession(session, creator)) {
+      warnOwnershipMismatch(OP_ADD_FLOOR, session.playerSerial(), creator);
       return;
     }
     reader.u32();
@@ -620,10 +649,6 @@ public final class P12CombatReports {
     reader.u32();
     long floorPointCount = reader.u32();
     if (floorPointCount != 0L) {
-      log.warn(
-          "[combat] Rejected OP_ADD_FLOOR with unsupported non-empty FloorPoints count={} for creator={}",
-          floorPointCount,
-          creator);
       return;
     }
     reader.bytes(24);
@@ -631,29 +656,26 @@ public final class P12CombatReports {
     float[] dir = readVec3(reader);
     reader.bytes(13);
     float dur = CombatReportValues.readFiniteF32(reader);
-    if (!CombatReportValues.isFiniteVec3(pos)
-        || !CombatReportValues.isFiniteVec3(dir)
-        || !Float.isFinite(dur)
-        || dur <= 0.0F) {
+    if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)
+        || !Float.isFinite(dur) || dur <= 0.0F) {
       return;
     }
     float clampedDur = Math.min(dur, MAX_FLOOR_DURATION_SEC);
     long durMs = Math.max(1L, Math.round(clampedDur * 1000.0D));
     long endMs = nowMs > Long.MAX_VALUE - durMs ? Long.MAX_VALUE - 1L : nowMs + durMs;
-    buffs.addFloor(
-        new BuffTickScheduler.FloorEffect(
-            creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true));
-    state.floorOpCount++;
+    if (buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
+        creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true))) {
+      state.floorOpCount++;
+    }
   }
 
-  private static float[] readVec3(PacketReader reader) {
+  static float[] readVec3(PacketReader reader) {
     return new float[] {
       CombatReportValues.readF32(reader),
       CombatReportValues.readF32(reader),
       CombatReportValues.readF32(reader)
     };
   }
-
   private static boolean handleStatusAndGaugeUplink(
       Database db, int opcode, byte[] body, Session session, ActorReportState state,
       BiConsumer<Integer, byte[]> emitter) {
