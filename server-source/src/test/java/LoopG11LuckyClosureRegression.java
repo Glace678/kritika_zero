@@ -13,11 +13,13 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12WaveHandlers;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -194,6 +196,7 @@ public final class LoopG11LuckyClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -546,8 +549,58 @@ public final class LoopG11LuckyClosureRegression {
       check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == bobGold - 500L,
           "online 0x42CB deducted 100 gold");
       verifyJournalBalanced(db, 11L, 1400L);
+
+      verifyOnlineEventExpiredEnvelope(db, onlineBob, rawPick4);
     } finally {
       ch.finishAndReleaseAll();
     }
+  }
+
+  private static void verifyOnlineEventExpiredEnvelope(
+      Database db, Session onlineBob, byte[] rawPick4) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    P12BinaryWireCodec.RouteSchema expireSchema =
+        P12BinaryWireCodec.route(P12EconomyService.OP_LUCKY_EVENT_EXPIRED);
+    Map<String, Object> bareRoute = P12WaveHandlers.applyBusinessLogic(
+        dao, onlineBob, expireSchema, new Packet(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, new byte[0]));
+    check(((Number) bareRoute.get("Result")).intValue() == 1,
+        "bare 0x57F3 rejected on online routeContractAndLucky");
+    Map<String, Object> bareWave2 = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(
+        dao, 102, onlineBob, "LuckyNumbersSystem",
+        new Packet(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, new byte[0]), bareWave2);
+    check(((Number) bareWave2.get("Result")).intValue() == 1,
+        "bare 0x57F3 rejected on online handleBettingAndLucky");
+    check(queryLong(db, "SELECT event_active FROM e2_lucky_state WHERE character_id=102") == 1L,
+        "bare 0x57F3 leaves Bob event_active=1");
+
+    byte[] badExpire = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, new byte[0], 6);
+    badExpire[badExpire.length - 1] ^= 0x0F;
+    Map<String, Object> badRoute = P12WaveHandlers.applyBusinessLogic(
+        dao, onlineBob, expireSchema, new Packet(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, badExpire));
+    check(((Number) badRoute.get("Result")).intValue() == 1,
+        "tampered CRC16 0x57F3 rejected on online channel");
+    check(queryLong(db, "SELECT event_active FROM e2_lucky_state WHERE character_id=102") == 1L,
+        "tampered CRC16 0x57F3 leaves Bob event_active=1");
+
+    byte[] okExpire = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, new byte[0], 6);
+    Map<String, Object> okRoute = P12WaveHandlers.applyBusinessLogic(
+        dao, onlineBob, expireSchema, new Packet(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, okExpire));
+    check(((Number) okRoute.get("Result")).intValue() == 0
+        && Boolean.FALSE.equals(okRoute.get("EventActive")),
+        "valid 3-byte online 0x57F3 accepted");
+    check(queryLong(db, "SELECT event_active FROM e2_lucky_state WHERE character_id=102") == 0L,
+        "valid online 0x57F3 sets Bob event_active=0");
+    check(queryLong(db, "SELECT expired_round_id FROM e2_lucky_affix_state WHERE character_id=102") == 30L,
+        "valid online 0x57F3 sets Bob expired_round_id=30");
+
+    Map<String, Object> replayExpire = P12WaveHandlers.applyBusinessLogic(
+        dao, onlineBob, expireSchema, new Packet(P12EconomyService.OP_LUCKY_EVENT_EXPIRED, okExpire));
+    check(((Number) replayExpire.get("Result")).intValue() == 1,
+        "replayed seq=6 online 0x57F3 rejected");
+
+    byte[] pickAfterExpire = wrapNativeEnvelope(P12EconomyService.OP_LUCKY_CHANGE_NUMBER, rawPick4, 7);
+    check(((Number) dispatchDecoded(db, onlineBob, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, pickAfterExpire)
+        .get("Result")).intValue() == 1, "post-0x57F3 online 0x1D57 rejected");
   }
 }
