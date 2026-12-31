@@ -97,7 +97,7 @@ public final class TcpService implements AutoCloseable {
         null,
         null,
         null,
-        ConnectionQuota.shared(),
+        ConnectionQuota.defaultFor(inputStage),
         -1L,
         inputHandlerFactory);
   }
@@ -277,7 +277,7 @@ public final class TcpService implements AutoCloseable {
       return;
     }
 
-    ConnectionQuota.AcquireResult acquired = quota.tryAcquire(socket);
+    ConnectionQuota.AcquireResult acquired = quota.tryAcquire(stage, socket);
     if (!acquired.allowed()) {
       logQuotaRejectionIfAllowed(socket, acquired);
       socket.close();
