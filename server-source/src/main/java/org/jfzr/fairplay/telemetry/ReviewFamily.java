@@ -69,9 +69,13 @@ public final class ReviewFamily {
     }
     List<List<Trace>> snapshots = new ArrayList<>(group.size());
     for (SequentialMonitor member : group) {
-      snapshots.add(member.traces());
+      snapshots.add(Objects.requireNonNull(member).traces());
     }
     return inspectSnapshots(snapshots);
+  }
+
+  public static Report inspectTraces(List<List<Trace>> traceGroups) {
+    return inspectSnapshots(traceGroups);
   }
 
   public static Report inspectSnapshots(List<List<Trace>> traceSnapshots) {
