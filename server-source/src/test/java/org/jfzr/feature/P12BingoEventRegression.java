@@ -104,12 +104,20 @@ public final class P12BingoEventRegression {
   }
 
   private static DecodedBingoData queryBingoData(Database db, Session session, String eventId) {
+    return queryBingoDataRaw(db, session, encodeBingoDataReq(eventId));
+  }
+
+  private static DecodedBingoData queryEmptyBingoData(Database db, Session session) {
+    return queryBingoDataRaw(db, session, new byte[0]);
+  }
+
+  private static DecodedBingoData queryBingoDataRaw(Database db, Session session, byte[] body) {
     List<Packet> sink = new ArrayList<>();
     boolean handled =
         P12WaveRouter.dispatch(
             db,
             session,
-            new Packet(P12EventSessionService.OP_BINGO_DATA, encodeBingoDataReq(eventId)),
+            new Packet(P12EventSessionService.OP_BINGO_DATA, body),
             sink::add);
     check(handled && sink.size() == 1, "0xF722 emitted single reply");
     check(sink.get(0).opcode() == 25823, "0xF722 reply opcode is BingoDataResult");
@@ -238,6 +246,33 @@ public final class P12BingoEventRegression {
     for (String eventId : eventIds) {
       P12BingoEventService.registerEventWindow(dao, eventId, true, now - 60_000L, now + 600_000L);
     }
+  }
+
+  private static void verifyEmptyProbeWindowGate(Database db, Session session) throws Exception {
+    DecodedBingoData unconfigured = queryEmptyBingoData(db, session);
+    check(unconfigured.result() != 0, "empty 0xF722 rejected when bingo:BINGO_DEFAULT unconfigured");
+    check(
+        queryInt(
+                db,
+                "SELECT count(*) FROM p12_bingo_board WHERE event_id='"
+                    + P12BingoEventService.DEFAULT_EVENT_ID
+                    + "'")
+            == 0,
+        "rejected empty 0xF722 does not create board row");
+    registerActiveEvents(db, P12BingoEventService.DEFAULT_EVENT_ID);
+    DecodedBingoData active = queryEmptyBingoData(db, session);
+    check(active.result() == 0, "empty 0xF722 succeeds when bingo:BINGO_DEFAULT active");
+    check(
+        P12BingoEventService.DEFAULT_EVENT_ID.equals(active.eventId()),
+        "active empty 0xF722 returns BINGO_DEFAULT EventId");
+    check(
+        queryInt(
+                db,
+                "SELECT count(*) FROM p12_bingo_board WHERE event_id='"
+                    + P12BingoEventService.DEFAULT_EVENT_ID
+                    + "'")
+            == 0,
+        "active empty 0xF722 remains read-only without creating board row");
   }
 
   private static void verifyReadOnlyIdempotency(Database db, Session session) throws Exception {
@@ -1012,6 +1047,7 @@ public final class P12BingoEventRegression {
           }
           registerActiveEvents(db, "EVT_READONLY", "EVT_AUTO_25");
           verifyReadOnlyIdempotency(db, session);
+          verifyEmptyProbeWindowGate(db, session);
           verify25DrawsDeduplication(db, session);
         } finally {
           P12WaveRouter.shutdownBatchEngine(db);

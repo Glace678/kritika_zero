@@ -22,7 +22,9 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleListBuilder;
 
 /** Independent state machine and reward service for the 9 Wave 5 OnTime/Period/Effective event routes. */
 public final class P12OnTimeAndPeriodEventService {
@@ -244,7 +246,7 @@ public final class P12OnTimeAndPeriodEventService {
     }
     List<String> registered = queryActiveOnTimeKeysReadOnly(stateDao, characterId, filterKey, clock.millis());
     overrides.put("Result", RESULT_OK);
-    overrides.put("RegistOnTimeEvent", registered);
+    overrides.put("RegistOnTimeEvent", encodeStringArray(registered));
   }
 
   private void handleRemove(
@@ -502,10 +504,18 @@ public final class P12OnTimeAndPeriodEventService {
   private static void rejectOpcode(int opcode, Map<String, Object> overrides) {
     overrides.put("Result", RESULT_REJECTED);
     if (opcode == OP_REQUEST_ONTIME_EVENT) {
-      overrides.put("RegistOnTimeEvent", List.of());
+      overrides.put("RegistOnTimeEvent", P12BinaryWireCodec.ContainerPayload.arrayOf(List.of(), 0));
     } else if (opcode == OP_REMOVE_EFFECTIVE_EVENT) {
       overrides.put("EventId", "");
     }
+  }
+
+  private static P12BinaryWireCodec.ContainerPayload encodeStringArray(List<String> keys) {
+    List<byte[]> items = new ArrayList<>(keys.size());
+    for (String key : keys) {
+      items.add(RoleListBuilder.wstr(key));
+    }
+    return P12BinaryWireCodec.ContainerPayload.arrayOf(items, 0);
   }
 
   private static EventRequest parseRequest(byte[] body, boolean allowTier) {

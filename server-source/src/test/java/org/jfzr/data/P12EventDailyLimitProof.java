@@ -22,6 +22,7 @@ import java.util.concurrent.Future;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.P12AttendanceRouletteService;
+import org.jfzr.feature.P12BingoEventService;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -241,8 +242,15 @@ final class P12EventDailyLimitProof {
   private static void verifyMinigameDailyLimitsAndQueries(Database db) {
     Session heroA = actor(601, 501L, "UtcTester");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    need(!isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_BINGO_DATA, EMPTY)),
+        "unconfigured bingo info query must be rejected");
+    need(dao.loadEventProgress(601, "bingo_opens") == 0,
+        "rejected bingo info query must not mutate progress");
+    long now = System.currentTimeMillis();
+    P12BingoEventService.registerEventWindow(
+        dao, P12BingoEventService.DEFAULT_EVENT_ID, true, now - 60_000L, now + 600_000L);
     need(isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_BINGO_DATA, EMPTY)),
-        "bingo info query should succeed");
+        "configured bingo info query should succeed");
     need(dao.loadEventProgress(601, "bingo_opens") == 0, "bingo info query must not mutate progress");
     need(isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_PUZZLE_INFO, EMPTY)),
         "puzzle info query should succeed");
