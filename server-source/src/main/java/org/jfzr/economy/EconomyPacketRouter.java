@@ -335,12 +335,18 @@ public final class EconomyPacketRouter {
         optionService(ctx)
             .reidentifyWithModifiers(
                 owner, req.inventoryTabIndex(), req.inventorySlotIndex(),
-                req.reidentifyItemId(), modifiers, ThreadLocalRandom.current().nextLong());
+                req.reidentifyItemId(), modifiers, ThreadLocalRandom.current().nextLong(),
+                packet.opcode());
     if (EconomySession.same(clientSession, owner)) {
-      publishConsumedRows(ctx, clientSession, staged.consumed());
-      GoldSender.send(ctx, clientSession, staged.wallet());
-      var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
-      ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+      if (staged.pending()) {
+        publishConsumedRows(ctx, clientSession, staged.consumed());
+        GoldSender.send(ctx, clientSession, staged.wallet());
+        var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
+        ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
+      } else {
+        publishAppliedReidentify(
+            ctx, clientSession, owner, staged.instance(), staged.wallet(), staged.consumed());
+      }
     }
   }
 
@@ -350,17 +356,29 @@ public final class EconomyPacketRouter {
       int owner,
       RepairAndOptionService.Identification result)
       throws Exception {
-    publishConsumedRows(ctx, clientSession, result.consumed());
+    publishAppliedReidentify(
+        ctx, clientSession, owner, result.instance(), result.wallet(), result.consumed());
+  }
+
+  private static void publishAppliedReidentify(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      long instanceId,
+      long wallet,
+      List<RewardInventory.Removed> consumed)
+      throws Exception {
+    publishConsumedRows(ctx, clientSession, consumed);
     var updated =
         new FeatureDb(ctx.database())
             .inventory(owner).stream()
-            .filter(row -> row.id() == result.instance() && !row.equipped())
+            .filter(row -> row.id() == instanceId && !row.equipped())
             .findFirst()
             .orElseThrow(() -> new IllegalArgumentException("Updated equipment not found in bag"));
     ctx.sendPacket(
         clientSession,
         new Packet(60812, BackpackSender.buildDefinition(updated, updated.count())));
-    GoldSender.send(ctx, clientSession, result.wallet());
+    GoldSender.send(ctx, clientSession, wallet);
     var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
     ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
   }

@@ -110,7 +110,9 @@ public final class ReidentifyPendingConfirmRegression {
       verifyLockCancelAndAtomicRollback(dbPath);
       verifyReconnectConfirmAndOverwrite(dbPath);
       verifyAllInOneAnd328C(dbPath);
-      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (4/4)!");
+      verifyNormalCatalystPoolAndNoProtectorDirectApply(dbPath);
+      verifySegmentedLimitsAndTargetItemType(dbPath);
+      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (6/6)!");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -243,7 +245,7 @@ public final class ReidentifyPendingConfirmRegression {
                     0xDAFF,
                     buildReidentifyPayload(
                         "Reidentify_AllGood_01",
-                        "",
+                        "Reidentify_Protect_01",
                         0L,
                         0,
                         "Reidentify_Eval_01",
@@ -286,7 +288,10 @@ public final class ReidentifyPendingConfirmRegression {
       var channel = new EmbeddedChannel();
       try {
         Session session = loginSession(ctx, channel);
-        var replies =
+        long d73cTxBefore =
+            queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xD73C);
+        // 1. 0xD73C WITH protector -> stages pending, records 0xD73C in journal, confirmed via 0x328C.
+        var stagedReplies =
             dispatchAndDrain(
                 ctx,
                 session,
@@ -294,19 +299,173 @@ public final class ReidentifyPendingConfirmRegression {
                 nativePacket(
                     0xD73C,
                     buildReidentifyPayload(
-                        "Reidentify_AllGood_01", "", 0L, 0, "", List.of())));
-        req(findReidentifyResult(replies) == 0, "0xD73C ReidentifyAllInOne must succeed with result=0");
-        req(pendingCount(db, 101L, 5101L) == 1, "0xD73C must stage pending row");
+                        "Reidentify_AllGood_01", "Reidentify_LimitedProtect_01", 0L, 0, "", List.of())));
+        req(findReidentifyResult(stagedReplies) == 0, "0xD73C with protector must succeed with result=0");
+        req(pendingCount(db, 101L, 5101L) == 1, "0xD73C with protector must stage pending row");
+        req(queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xD73C)
+                == d73cTxBefore + 1,
+            "0xD73C must record exact opcode 0xD73C in economy_ledger_tx");
         var confirmReplies =
             dispatchAndDrain(ctx, session, channel, nativePacket(0x328C, new byte[] {1}));
         req(confirmReplies.stream().anyMatch(p -> p.opcode() == 60812),
             "0x328C confirm=true must push equipment snapshot");
         req(pendingCount(db, 101L, 5101L) == 0, "0x328C confirm=true must clear pending row");
+
+        // 2. 0xD73C WITHOUT protector -> direct apply, no pending row, pushes 60812, records 0xD73C.
+        var directReplies =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xD73C,
+                    buildReidentifyPayload(
+                        "Reidentify_Normal_01", "", 0L, 0, "", List.of())));
+        req(findReidentifyResult(directReplies) == 0, "0xD73C without protector must succeed with result=0");
+        req(directReplies.stream().anyMatch(p -> p.opcode() == 60812),
+            "0xD73C without protector must push updated bag equipment snapshot (60812)");
+        req(pendingCount(db, 101L, 5101L) == 0, "0xD73C without protector must NOT create pending row");
+        String directStats = queryStats(db, 5101L);
+        req(directStats.contains("NormalPoolCrit=33.0") && !directStats.contains("CriticalDamage="),
+            "REIDENTIFY_ALL via 0xD73C must roll OptionDetails only, got: " + directStats);
+        req(queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xD73C)
+                == d73cTxBefore + 2,
+            "direct 0xD73C must also record exact opcode 0xD73C in economy_ledger_tx");
       } finally {
         channel.finishAndReleaseAll();
       }
     }
-    System.out.println("PASS [4/4]: 0xD73C ReidentifyAllInOne + 0x328C confirm compatibility");
+    System.out.println("PASS [4/6]: 0xD73C with protector (staged+0x328C) & without protector (direct+journal 0xD73C)");
+  }
+
+  private static void verifyNormalCatalystPoolAndNoProtectorDirectApply(Path dbPath) throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        // Seed a stale pending row using protector first.
+        var staged =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_AllGood_01", "Reidentify_LimitedProtect_01", 0L, 0, "", List.of())));
+        req(findReidentifyResult(staged) == 0 && pendingCount(db, 101L, 5101L) == 1,
+            "pre-stage with protector must create pending row");
+
+        // Modified 0xDAFF with REIDENTIFY_ALL + lock stone + NO protector -> direct apply, normal pool, clears stale pending.
+        var directMod =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_Normal_01",
+                        "",
+                        0L,
+                        0,
+                        "",
+                        List.of(Map.entry(0L, "Reidentify_LimitedLock_01")))));
+        req(findReidentifyResult(directMod) == 0, "modified 0xDAFF without protector must succeed");
+        req(directMod.stream().anyMatch(p -> p.opcode() == 60812),
+            "modified 0xDAFF without protector must push updated bag equipment snapshot (60812)");
+        req(pendingCount(db, 101L, 5101L) == 0,
+            "modified 0xDAFF without protector must clear stale pending row");
+        String afterDirect = queryStats(db, 5101L);
+        req(afterDirect.contains("NormalPoolCrit=33.0") && !afterDirect.contains("CriticalDamage="),
+            "REIDENTIFY_ALL via modified 0xDAFF must roll OptionDetails only, got: " + afterDirect);
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [5/6]: Normal REIDENTIFY_ALL stays in OptionDetails & no-protector clears stale pending");
+  }
+
+  private static void verifySegmentedLimitsAndTargetItemType(Path dbPath) throws Exception {
+    try (Database db = openDb(dbPath);
+        GameContext ctx = newContext(db)) {
+      var channel = new EmbeddedChannel();
+      try {
+        Session session = loginSession(ctx, channel);
+        // 1. Legal weapon (slot 0: MAIN_WEAPON, RARE(4) in (1,5), Lv60 in (50,70), char Lv60 in (60,75)) -> succeeds.
+        long catBefore = stackCount(db, 5107L);
+        long protBefore = stackCount(db, 5108L);
+        long lockBefore = stackCount(db, 5109L);
+        var okReplies =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_LimitedCat_01",
+                        "Reidentify_LimitedProtect_01",
+                        0L,
+                        0,
+                        "",
+                        List.of(Map.entry(0L, "Reidentify_LimitedLock_01")))));
+        req(findReidentifyResult(okReplies) == 0, "segmented (1,5)/(50,70) catalyst+lock+protector must succeed on RARE Lv60 weapon");
+        req(stackCount(db, 5107L) == catBefore - 1 && stackCount(db, 5108L) == protBefore - 1
+            && stackCount(db, 5109L) == lockBefore - 1, "segmented items must each decrement by 1");
+        dispatchAndDrain(ctx, session, channel, nativePacket(0x9F4C, new byte[] {0}));
+        req(pendingCount(db, 101L, 5101L) == 0, "cancel clears staged segmented reidentify");
+
+        // 2. Out-of-range grade MYTH(6) (slot 1), item level Lv40 (slot 2), wrong TargetItemType RING (slot 3) -> reject & rollback.
+        long catNow = stackCount(db, 5107L);
+        long protNow = stackCount(db, 5108L);
+        long lockNow = stackCount(db, 5109L);
+        for (int badSlot : new int[] {1, 2, 3}) {
+          var bad =
+              dispatchAndDrain(
+                  ctx,
+                  session,
+                  channel,
+                  nativePacket(
+                      0xD73C,
+                      buildReidentifyPayload(
+                          "Reidentify_LimitedCat_01",
+                          "Reidentify_LimitedProtect_01",
+                          0L,
+                          badSlot,
+                          "",
+                          List.of(Map.entry(0L, "Reidentify_LimitedLock_01")))));
+          req(findReidentifyResult(bad) == 1, "out-of-range/wrong-type slot " + badSlot + " must return result=1");
+          req(stackCount(db, 5107L) == catNow && stackCount(db, 5108L) == protNow
+              && stackCount(db, 5109L) == lockNow, "slot " + badSlot + " reject must roll back all items");
+        }
+
+        // 3. Unlimited catalyst + WEAPON-only protector on RING (slot 3) -> protector rejects & rolls back catalyst too.
+        long normalCatNow = stackCount(db, 5106L);
+        var badProt =
+            dispatchAndDrain(
+                ctx,
+                session,
+                channel,
+                nativePacket(
+                    0xDAFF,
+                    buildReidentifyPayload(
+                        "Reidentify_Normal_01",
+                        "Reidentify_LimitedProtect_01",
+                        0L,
+                        3,
+                        "",
+                        List.of())));
+        req(findReidentifyResult(badProt) == 1, "WEAPON-only protector on RING must return result=1");
+        req(stackCount(db, 5106L) == normalCatNow && stackCount(db, 5108L) == protNow,
+            "protector TargetItemType reject must atomically roll back catalyst too");
+        req(pendingCount(db, 101L, 5112L) == 0, "rejected RING must have no pending row");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [6/6]: Segmented (1,5)/(50,70) limits & TargetItemType accept/rollback verified");
   }
 
   private static GameContext newContext(Database db) throws Exception {
@@ -433,18 +592,35 @@ public final class ReidentifyPendingConfirmRegression {
               + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
               + "(103,'Reidentify_Lock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
               + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','')");
+              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
+              + "(106,'Reidentify_Normal_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
+              + "(107,'Reidentify_LimitedCat_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)','RARE',99,0,'',''),"
+              + "(108,'Reidentify_LimitedProtect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)','RARE',99,0,'',''),"
+              + "(109,'Reidentify_LimitedLock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','TargetItemType','WEAPON','(1,5)','(50,70)','(60,75)','RARE',99,0,'',''),"
+              + "(110,'Weapon_Myth_60','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','MYTH',1,0,'',''),"
+              + "(111,'Weapon_Rare_40','EQUIPMENT_TAB','MAIN_WEAPON','40',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'',''),"
+              + "(112,'Ring_Rare_60','EQUIPMENT_TAB','RING','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'','')");
       st.execute(
           "INSERT INTO character_inventory(id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
               + "(5101,101,0,95101,101,'Weapon_Reid_01',0,0,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
               + "(5102,101,0,95102,102,'Reidentify_AllGood_01',1,0,5,0,0,'RARE',0,''),"
               + "(5103,101,1,95103,103,'Reidentify_Lock_01',1,1,4,0,0,'RARE',0,''),"
               + "(5104,101,2,95104,104,'Reidentify_Protect_01',1,2,3,0,0,'RARE',0,''),"
-              + "(5105,101,3,95105,105,'Reidentify_Eval_01',1,3,3,0,0,'RARE',0,'')");
+              + "(5105,101,3,95105,105,'Reidentify_Eval_01',1,3,3,0,0,'RARE',0,''),"
+              + "(5106,101,4,95106,106,'Reidentify_Normal_01',1,4,5,0,0,'RARE',0,''),"
+              + "(5107,101,5,95107,107,'Reidentify_LimitedCat_01',1,5,5,0,0,'RARE',0,''),"
+              + "(5108,101,6,95108,108,'Reidentify_LimitedProtect_01',1,6,5,0,0,'RARE',0,''),"
+              + "(5109,101,7,95109,109,'Reidentify_LimitedLock_01',1,7,5,0,0,'RARE',0,''),"
+              + "(5110,101,1,95110,110,'Weapon_Myth_60',0,1,1,0,0,'MYTH',100.0,'p3:SDB-identify'),"
+              + "(5111,101,2,95111,111,'Weapon_Rare_40',0,2,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
+              + "(5112,101,3,95112,112,'Ring_Rare_60',0,3,1,0,0,'RARE',100.0,'p3:SDB-identify')");
       st.execute(
           "INSERT INTO equipment_instance_status VALUES"
               + "(5101,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
-              + "(5101,'STATUS','CriticalRating',45.0,'p3:SDB-identify')");
+              + "(5101,'STATUS','CriticalRating',45.0,'p3:SDB-identify'),"
+              + "(5110,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
+              + "(5111,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
+              + "(5112,'STATUS','AttackPower',123.5,'p3:SDB-identify')");
     }
   }
 
@@ -467,7 +643,16 @@ public final class ReidentifyPendingConfirmRegression {
         dbDir.resolve("IdentifyTest.xml"),
         "<root><item><item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/>"
             + "<EquipCategory value=\"\"/><Id value=\"\"/>"
-            + "<OptionDetails/><GoodOptionDetails><item>"
+            + "<OptionDetails><item>"
+            + "<LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(2, 2)\"/>"
+            + "<EventOptionCountRange value=\"(0, 0)\"/><MasteryStatusCountRange value=\"(0, 0)\"/>"
+            + "<Statuses>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"AttackPower\"/>"
+            + "<ValueRange value=\"(10, 10)\"/><Probability value=\"1.0\"/></item>"
+            + "<item><IncreaseType value=\"ADD\"/><Id value=\"NormalPoolCrit\"/>"
+            + "<ValueRange value=\"(33, 33)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses>"
+            + "</item></OptionDetails><GoodOptionDetails><item>"
             + "<LevelRange value=\"(1, 100)\"/><StatusCountRange value=\"(2, 2)\"/>"
             + "<EventOptionCountRange value=\"(0, 0)\"/><MasteryStatusCountRange value=\"(0, 0)\"/>"
             + "<Statuses>"

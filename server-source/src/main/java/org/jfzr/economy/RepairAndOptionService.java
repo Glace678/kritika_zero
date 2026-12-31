@@ -49,7 +49,8 @@ public final class RepairAndOptionService {
       String worn,
       Map<String, Double> candidateOptions,
       List<Integer> lockedIndices,
-      List<RewardInventory.Removed> consumed) {}
+      List<RewardInventory.Removed> consumed,
+      boolean pending) {}
 
   public record PendingConfirm(
       long instance, String worn, boolean confirmed, Map<String, Double> appliedOptions) {}
@@ -303,6 +304,13 @@ public final class RepairAndOptionService {
   public PendingReidentify reidentifyWithModifiers(
       long owner, int tab, int slot, String catalystItemId, ReidentifyModifiers modifiers, long seed)
       throws Exception {
+    return reidentifyWithModifiers(owner, tab, slot, catalystItemId, modifiers, seed, 0xDAFF);
+  }
+
+  public PendingReidentify reidentifyWithModifiers(
+      long owner, int tab, int slot, String catalystItemId,
+      ReidentifyModifiers modifiers, long seed, int opcode)
+      throws Exception {
     if (tab < 0 || slot < 0 || catalystItemId == null || catalystItemId.isBlank()) {
       throw new IllegalArgumentException("Invalid reidentify target or catalyst");
     }
@@ -313,12 +321,14 @@ public final class RepairAndOptionService {
         db,
         connection ->
             stageReidentifyTx(
-                connection, owner, tab, slot, catalystItemId, protectorId, evaluationId, mods.changeOptions(), seed));
+                connection, owner, tab, slot, catalystItemId, protectorId, evaluationId,
+                mods.changeOptions(), seed, opcode));
   }
 
   private PendingReidentify stageReidentifyTx(
       Connection connection, long owner, int tab, int slot, String catalystItemId,
-      String protectorId, String evaluationId, Map<Integer, String> changeOptions, long seed)
+      String protectorId, String evaluationId, Map<Integer, String> changeOptions,
+      long seed, int opcode)
       throws SQLException {
     Gear gear = one(connection, owner, equipmentInstance(connection, owner, 0L, tab, slot));
     var details = EquipmentIdentificationValues.read(connection, owner, gear.id);
@@ -328,22 +338,29 @@ public final class RepairAndOptionService {
     var lockedIndices = new ArrayList<Integer>();
     boolean journal = db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
     try {
-      var locked = EquipmentIdentificationValues.consumeReidentifyBundle(
-          connection, owner, catalystItemId, protectorId, evaluationId,
-          existing, changeOptions, journal, lockedIndices, consumed);
+      var bundle = EquipmentIdentificationValues.consumeReidentifyBundle(
+          connection, owner, gear, details, catalystItemId, protectorId, evaluationId,
+          existing, changeOptions, journal, opcode, lockedIndices, consumed);
       var rolledUnlocked = options.rollWithLocks(
           gear.part, gear.grade, gear.level, details.equipCategory(), details.specificTableId(),
-          true, seed, locked.keySet());
-      var candidate = new LinkedHashMap<String, Double>(locked);
+          bundle.goodPool(), seed, bundle.locked().keySet());
+      var candidate = new LinkedHashMap<String, Double>(bundle.locked());
       candidate.putAll(EquipmentIdentificationValues.resolveValues(connection, gear, rolledUnlocked, details.stats()));
       long wallet = EconomyTransaction.gold(connection, owner, 0L);
-      EquipmentIdentificationValues.savePending(
-          connection, owner,
-          new EquipmentIdentificationValues.PendingRecord(
-              gear.id, candidate, lockedIndices, protectorId, evaluationId, catalystItemId, System.currentTimeMillis()));
+      boolean hasProtector = !protectorId.isBlank();
+      if (hasProtector) {
+        EquipmentIdentificationValues.savePending(
+            connection, owner,
+            new EquipmentIdentificationValues.PendingRecord(
+                gear.id, candidate, lockedIndices, protectorId, evaluationId, catalystItemId, System.currentTimeMillis()));
+      } else {
+        EquipmentIdentificationValues.writeResolved(connection, gear.id, candidate);
+        persistIdentifyFlag(connection, owner, gear.id);
+        EquipmentIdentificationValues.deletePending(connection, owner, gear.id);
+      }
       return new PendingReidentify(
           wallet, gear.id, gear.worn, Collections.unmodifiableMap(candidate),
-          List.copyOf(lockedIndices), List.copyOf(consumed));
+          List.copyOf(lockedIndices), List.copyOf(consumed), hasProtector);
     } catch (P12WaveStateDao.BusinessRejectionException rejected) {
       throw new IllegalArgumentException(rejected.getMessage(), rejected);
     }
