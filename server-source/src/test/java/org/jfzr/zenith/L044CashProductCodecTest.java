@@ -8,8 +8,11 @@ package org.jfzr.zenith;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
+import java.util.function.Consumer;
 import org.jfzr.protocol.CashProductCodec;
 
 public final class L044CashProductCodecTest {
@@ -284,12 +287,256 @@ public final class L044CashProductCodecTest {
     }
   }
 
+  private static void assertWriteElementZeroBytes(
+      CashProductCodec.Element element, String label) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    expectIae(() -> CashProductCodec.writeElement(out, element), label);
+    check(out.size() == 0, label + ": payloadStream must remain empty on failure");
+  }
+
+  private static void assertWriteElementMutatedFails(
+      Consumer<CashProductCodec.Element> mutator, String label) {
+    CashProductCodec.Element el = sampleElement();
+    mutator.accept(el);
+    assertWriteElementZeroBytes(el, label);
+  }
+
+  private static void assertWriteProductListZeroBytes(
+      List<CashProductCodec.Element> list, String label) {
+    ByteArrayOutputStream out = new ByteArrayOutputStream();
+    expectIae(() -> CashProductCodec.writeProductList(out, list), label);
+    check(out.size() == 0, label + ": payloadStream must remain empty on failure");
+  }
+
+  private static void assertDecodeMutatedFails(
+      byte[] baseWire, int offset, int badValue, String label) {
+    byte[] mutated = baseWire.clone();
+    writeI32(mutated, offset, badValue);
+    int[] consumed = new int[] {-1};
+    expectIae(() -> CashProductCodec.decode(mutated, 0, consumed), label);
+    check(consumed[0] == -1, label + ": consumed output unchanged on failure");
+  }
+
+  private static void testEconomicBoundariesAndListHeaders() {
+    // Free item: price == 0 && discountPrice == 0
+    CashProductCodec.Element freeItem = sampleElement();
+    freeItem.price = 0;
+    freeItem.discountPrice = 0;
+    byte[] freeWire = encode(freeItem);
+    check(Arrays.equals(freeWire, encode(CashProductCodec.decode(freeWire, 0, new int[1]))),
+        "free item round-trip matches");
+
+    // No discount: price > 0 && discountPrice == 0
+    CashProductCodec.Element noDiscount = sampleElement();
+    noDiscount.price = 500;
+    noDiscount.discountPrice = 0;
+    byte[] noDiscountWire = encode(noDiscount);
+    check(Arrays.equals(noDiscountWire, encode(CashProductCodec.decode(noDiscountWire, 0, new int[1]))),
+        "no-discount item round-trip matches");
+
+    // Full discount: discountPrice == price
+    CashProductCodec.Element fullDiscount = sampleElement();
+    fullDiscount.price = 500;
+    fullDiscount.discountPrice = 500;
+    byte[] fullDiscountWire = encode(fullDiscount);
+    check(Arrays.equals(fullDiscountWire, encode(CashProductCodec.decode(fullDiscountWire, 0, new int[1]))),
+        "discountPrice == price round-trip matches");
+
+    // Unsigned 32-bit oidProduct boundaries: 0L and 0xFFFFFFFFL
+    CashProductCodec.Element minOid = sampleElement();
+    minOid.oidProduct = 0L;
+    byte[] minOidWire = encode(minOid);
+    check(CashProductCodec.decode(minOidWire, 0, new int[1]).oidProduct == 0L,
+        "oidProduct == 0L preserved");
+
+    CashProductCodec.Element maxOid = sampleElement();
+    maxOid.oidProduct = 0xFFFFFFFFL;
+    byte[] maxOidWire = encode(maxOid);
+    check(CashProductCodec.decode(maxOidWire, 0, new int[1]).oidProduct == 0xFFFFFFFFL,
+        "oidProduct == 0xFFFFFFFFL preserved");
+
+    // Null optional string fields remain compatible with wstr() (treated as "")
+    CashProductCodec.Element nullStrings = sampleElement();
+    nullStrings.productId = null;
+    nullStrings.productName = null;
+    nullStrings.limitWeek = null;
+    nullStrings.limitTime = null;
+    byte[] nullStrWire = encode(nullStrings);
+    CashProductCodec.Element nullStrDecoded = CashProductCodec.decode(nullStrWire, 0, new int[1]);
+    check("".equals(nullStrDecoded.productId)
+            && "".equals(nullStrDecoded.productName)
+            && "".equals(nullStrDecoded.limitWeek)
+            && "".equals(nullStrDecoded.limitTime),
+        "null wide-string fields round-trip as empty strings");
+
+    // writeProductList with null, empty, and valid list
+    ByteArrayOutputStream nullOut = new ByteArrayOutputStream();
+    CashProductCodec.writeProductList(nullOut, null);
+    check(nullOut.size() == 8, "writeProductList(null) writes 8-byte empty header");
+
+    ByteArrayOutputStream emptyOut = new ByteArrayOutputStream();
+    CashProductCodec.writeProductList(emptyOut, Collections.emptyList());
+    check(emptyOut.size() == 8, "writeProductList(empty) writes 8-byte empty header");
+
+    ByteArrayOutputStream listOut = new ByteArrayOutputStream();
+    CashProductCodec.writeProductList(listOut, List.of(sampleElement(), freeItem));
+    check(listOut.size() > 8, "writeProductList(valid) writes elements");
+  }
+
+  private static void testWriteAndDecodeEconomicRejections() {
+    // writeElement economic & container rejections (atomic: 0 bytes written)
+    assertWriteElementZeroBytes(null, "writeElement null element");
+    assertWriteElementMutatedFails(el -> el.oidProduct = -1L, "oidProduct=-1L");
+    assertWriteElementMutatedFails(el -> el.oidProduct = 0x1_0000_0000L, "oidProduct=0x1_0000_0000L");
+    assertWriteElementMutatedFails(el -> el.count = 0, "count=0");
+    assertWriteElementMutatedFails(el -> el.count = -1, "count=-1");
+    assertWriteElementMutatedFails(el -> el.price = -1, "price=-1");
+    assertWriteElementMutatedFails(el -> el.discountPrice = -1, "discountPrice=-1");
+    assertWriteElementMutatedFails(
+        el -> {
+          el.price = 100;
+          el.discountPrice = 101;
+        },
+        "discountPrice > price");
+    assertWriteElementMutatedFails(
+        el -> {
+          el.price = 0;
+          el.discountPrice = 1;
+        },
+        "free item with discountPrice=1");
+    assertWriteElementMutatedFails(el -> el.expireProduct = -1, "expireProduct=-1");
+    assertWriteElementMutatedFails(el -> el.kpointLimit = -1, "kpointLimit=-1");
+    assertWriteElementMutatedFails(el -> el.accountMaxQuantity = -1, "accountMaxQuantity=-1");
+    assertWriteElementMutatedFails(el -> el.purchaseInterval = -1, "purchaseInterval=-1");
+    assertWriteElementMutatedFails(el -> el.limitProductCount = -1, "limitProductCount=-1");
+    assertWriteElementMutatedFails(el -> el.soldCount = -1, "soldCount=-1");
+    assertWriteElementMutatedFails(el -> el.packageCount = 1, "packageCount=1");
+    assertWriteElementMutatedFails(el -> el.packageCount = -1, "packageCount=-1");
+    assertWriteElementMutatedFails(el -> el.relationCount = 1, "relationCount=1");
+    assertWriteElementMutatedFails(el -> el.relationCount = -1, "relationCount=-1");
+
+    // writeProductList rejections (atomic: 0 bytes written)
+    List<CashProductCodec.Element> withNull = new ArrayList<>();
+    withNull.add(sampleElement());
+    withNull.add(null);
+    assertWriteProductListZeroBytes(withNull, "writeProductList containing null");
+
+    CashProductCodec.Element badPrice = sampleElement();
+    badPrice.price = -5;
+    assertWriteProductListZeroBytes(
+        List.of(sampleElement(), badPrice), "writeProductList containing negative price");
+
+    List<CashProductCodec.Element> oversized =
+        new ArrayList<>(CashProductCodec.MAX_PRODUCT_LIST_SIZE + 1);
+    CashProductCodec.Element ok = sampleElement();
+    for (int i = 0; i <= CashProductCodec.MAX_PRODUCT_LIST_SIZE; i++) {
+      oversized.add(ok);
+    }
+    assertWriteProductListZeroBytes(oversized, "writeProductList exceeding MAX_PRODUCT_LIST_SIZE");
+
+    // decode economic & container rejections (consumed unchanged)
+    CashProductCodec.Element base = sampleElement();
+    base.productId = "ID";
+    base.productName = "NM";
+    byte[] wire = encode(base);
+    int countOff = 22;
+    int priceOff = countOff + 8;
+    int discountOff = priceOff + 4;
+    int packageCountOff = discountOff + 8 + 4;
+    int relationCountOff = packageCountOff + 4 + 4;
+    int expireOff = relationCountOff + 4;
+    int kpointLimitOff = expireOff + 4;
+    int accountMaxOff = kpointLimitOff + 4;
+    int purchaseIntervalOff = accountMaxOff + 4;
+    int limitProductCountOff = purchaseIntervalOff + 4 + 2 + 2 + 8 + 7 + 8;
+    int soldCountOff = limitProductCountOff + 4;
+
+    assertDecodeMutatedFails(wire, countOff, 0, "decode count=0");
+    assertDecodeMutatedFails(wire, countOff, -1, "decode count=-1");
+    assertDecodeMutatedFails(wire, priceOff, -1, "decode price=-1");
+    assertDecodeMutatedFails(wire, discountOff, -1, "decode discountPrice=-1");
+    assertDecodeMutatedFails(wire, discountOff, base.price + 1, "decode discountPrice>price");
+    assertDecodeMutatedFails(wire, packageCountOff, 1, "decode non-zero PackageList count");
+    assertDecodeMutatedFails(wire, relationCountOff, 1, "decode non-zero RelationList count");
+    assertDecodeMutatedFails(wire, expireOff, -1, "decode expireProduct=-1");
+    assertDecodeMutatedFails(wire, kpointLimitOff, -1, "decode kpointLimit=-1");
+    assertDecodeMutatedFails(wire, accountMaxOff, -1, "decode accountMaxQuantity=-1");
+    assertDecodeMutatedFails(wire, purchaseIntervalOff, -1, "decode purchaseInterval=-1");
+    assertDecodeMutatedFails(wire, limitProductCountOff, -1, "decode limitProductCount=-1");
+    assertDecodeMutatedFails(wire, soldCountOff, -1, "decode soldCount=-1");
+  }
+
+  private static void testAtomicWstrPreValidationAndEntryGuards() {
+    // D6: all 4 wide-string fields are pre-validated before any bytes are written
+    String embeddedNul = "bad\u0000val";
+    String tooLong = "X".repeat(32767);
+    List<Consumer<CashProductCodec.Element>> badWstrMutators =
+        List.of(
+            el -> el.productId = embeddedNul,
+            el -> el.productName = embeddedNul,
+            el -> el.limitWeek = embeddedNul,
+            el -> el.limitTime = embeddedNul,
+            el -> el.productId = tooLong,
+            el -> el.productName = tooLong,
+            el -> el.limitWeek = tooLong,
+            el -> el.limitTime = tooLong);
+    String[] badWstrLabels = {
+      "productId embedded NUL",
+      "productName embedded NUL",
+      "limitWeek embedded NUL",
+      "limitTime embedded NUL",
+      "productId length 32767",
+      "productName length 32767",
+      "limitWeek length 32767",
+      "limitTime length 32767",
+    };
+
+    for (int i = 0; i < badWstrMutators.size(); i++) {
+      CashProductCodec.Element bad = sampleElement();
+      badWstrMutators.get(i).accept(bad);
+      assertWriteElementZeroBytes(bad, "writeElement " + badWstrLabels[i]);
+      assertWriteProductListZeroBytes(
+          List.of(sampleElement(), bad), "writeProductList 2nd element " + badWstrLabels[i]);
+    }
+
+    // D7: null payloadStream guard in writeElement and writeProductList
+    expectIae(
+        () -> CashProductCodec.writeElement(null, sampleElement()),
+        "writeElement null payloadStream");
+    expectIae(
+        () -> CashProductCodec.writeProductList(null, Collections.emptyList()),
+        "writeProductList null payloadStream (empty list)");
+    expectIae(
+        () -> CashProductCodec.writeProductList(null, List.of(sampleElement())),
+        "writeProductList null payloadStream (non-empty list)");
+
+    // D8: null key guard in hash16
+    expectIae(() -> CashProductCodec.hash16(null), "hash16 null key");
+
+    // D9: negative totalCount guard in productList and newProductList
+    expectIae(
+        () -> CashProductCodec.productList(0, Collections.emptyList(), "cat", -1),
+        "productList negative totalCount");
+    expectIae(
+        () -> CashProductCodec.newProductList(0, Collections.emptyList(), -1),
+        "newProductList negative totalCount");
+    check(
+        CashProductCodec.productList(0, List.of(sampleElement()), "cat", 0).length > 0,
+        "productList accepts totalCount=0");
+    check(
+        CashProductCodec.newProductList(0, List.of(sampleElement()), 0).length > 0,
+        "newProductList accepts totalCount=0");
+  }
+
   public static void main(String[] args) {
     testValidRoundTripAndOffsetSlicing();
     testEntryAndTruncationBounds();
     testTagsAndContainerCounts();
     testStrictUtf16Strings();
     testStrictBooleans();
+    testEconomicBoundariesAndListHeaders();
+    testWriteAndDecodeEconomicRejections();
+    testAtomicWstrPreValidationAndEntryGuards();
     System.out.println("PASS: L044CashProductCodecTest (all round-trip and malformed input checks)");
   }
 }
