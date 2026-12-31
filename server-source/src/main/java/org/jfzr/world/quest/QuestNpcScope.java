@@ -57,6 +57,9 @@ public final class QuestNpcScope {
       if (type.equals("ID") && goal.child(STAGE).strings().isEmpty() && stages(rule, goal, "").isEmpty()) {
         return STAGE;
       }
+      if (isNpcAttributeType(type) && hasInvalidExplicitAttributeStages(goal)) {
+        return STAGE;
+      }
       if (type.equals("Id") && (!verifiedAlias(db, rule, goal) || storedAlias(db, owner, rule, goal))) {
         return TYPE;
       }
@@ -65,6 +68,15 @@ public final class QuestNpcScope {
       }
     }
     return "";
+  }
+
+  private static boolean hasInvalidExplicitAttributeStages(Value goal) {
+    Value approved = goal.child(STAGE);
+    if (approved.name().isEmpty()) {
+      return false;
+    }
+    var stages = approved.strings();
+    return stages.isEmpty() || stages.stream().anyMatch(stage -> !scalar(stage));
   }
 
   public static boolean hasUnsupportedType(Value complete) {
