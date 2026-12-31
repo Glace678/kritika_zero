@@ -9,7 +9,6 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
@@ -32,6 +31,7 @@ import org.jfzr.protocol.ServerFrameCatalog;
 import org.jfzr.protocol.StageLicenseCodec;
 import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionDungeonProgress;
 import org.jfzr.session.Stage;
 import org.jfzr.session.StageRoom;
 import org.jfzr.util.Hex;
@@ -40,31 +40,15 @@ import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
 
 final class StageLifecycleRouter {
-  private record RunStartNanos(String runId, long startedAtNanos) {}
-
-  private static final Map<Session, RunStartNanos> RUN_START_NANOS =
-      Collections.synchronizedMap(new WeakHashMap<>());
-
   static Long runStartNanos(Session session, String runId) {
-    if (session == null || runId == null || runId.isBlank()) {
-      return null;
-    }
-    RunStartNanos entry = RUN_START_NANOS.get(session);
-    if (entry == null || !runId.equals(entry.runId())) {
-      return null;
-    }
-    return entry.startedAtNanos();
+    return session == null ? null : SessionDungeonProgress.runStartNanos(session.stageRoom(), runId);
   }
 
   static void recordRunStartNanos(Session session, String runId, long startedAtNanos) {
     if (session == null) {
       return;
     }
-    if (runId == null || runId.isBlank()) {
-      RUN_START_NANOS.remove(session);
-      return;
-    }
-    RUN_START_NANOS.put(session, new RunStartNanos(runId, startedAtNanos));
+    SessionDungeonProgress.recordRunStartNanos(session.stageRoom(), runId, startedAtNanos);
   }
 
   private static final Set<Session> ENTRY_IN_PROGRESS =
@@ -123,7 +107,7 @@ final class StageLifecycleRouter {
       return;
     }
     clearEntryInProgress(clientSession);
-    RUN_START_NANOS.remove(clientSession);
+    recordRunStartNanos(clientSession, null, 0L);
     StageLoadRouter.clearLoadedMark(clientSession);
     DungeonEntry.clearReceipt(clientSession);
   }

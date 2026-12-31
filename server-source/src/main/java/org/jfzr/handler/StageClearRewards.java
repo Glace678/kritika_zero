@@ -34,6 +34,7 @@ import org.jfzr.game.StageLicenseSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionDungeonProgress;
 import org.jfzr.util.Hex;
 import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
@@ -110,7 +111,7 @@ final class StageClearRewards {
   }
 
   static float resolveAuthoritativeClearTimeSec(Session session, String runId) {
-    Long startedAtNanos = StageLifecycleRouter.runStartNanos(session, runId);
+    Long startedAtNanos = SessionDungeonProgress.runStartNanos(session.stageRoom(), runId);
     if (startedAtNanos != null) {
       return Math.max(0L, System.nanoTime() - startedAtNanos) / 1_000_000_000.0F;
     }
