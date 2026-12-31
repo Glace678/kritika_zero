@@ -139,6 +139,7 @@ public final class Session {
   public List<String> takeQuestDeaths() { return actors.takeQuestDeaths(); }
   public void resetQuestActors() { actors.resetQuestActors(); }
   public StageRoom stageRoom() { return actors.stageRoom(); }
+  public long stageInstanceId() { return actors.stageRoom().stageInstanceId(); }
   public void leaveStageRoom() { actors.leaveStageRoom(); }
   public String lastServiceNpcKey() { return actors.lastServiceNpcKey(); }
   public void lastServiceNpcKey(String value) { actors.lastServiceNpcKey(value); }

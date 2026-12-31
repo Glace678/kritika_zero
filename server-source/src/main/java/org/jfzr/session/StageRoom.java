@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.game.VerifiedPracticeEntry;
 import org.jfzr.world.stage.StageObservation;
 import org.jfzr.protocol.StageCombatState;
@@ -21,6 +22,8 @@ import org.jfzr.world.stage.StageWaveRuntime;
  * outlive a single member when party support explicitly shares an instance.
  */
 public final class StageRoom {
+  private static final AtomicLong NEXT_STAGE_INSTANCE_ID = new AtomicLong();
+  private final long stageInstanceId;
   private final Session owner;
   private final StageWaveSerials waveSerials;
   private final StageCombatState combat;
@@ -114,6 +117,7 @@ public final class StageRoom {
   }
 
   StageRoom(Session owner) {
+    this.stageInstanceId = NEXT_STAGE_INSTANCE_ID.incrementAndGet();
     this.owner = owner;
     if (owner.channel() == null) {
       waveSerials = StageWaveSerials.offline();
@@ -153,9 +157,14 @@ public final class StageRoom {
 
   /** Normal owner departures cancel this room's timers before the session publishes its replacement. */
   void retireWavesOnOwner() {
+    retireDeparting();
+  }
+
+  void retireDeparting() {
     if (onOwnerLane()) {
       waves.reset(owner);
     }
+    waveSerials.retire();
   }
 
   /** The normal load producer gives the exact body an owner-scoped pending observation marker. */
@@ -233,6 +242,10 @@ public final class StageRoom {
       return null;
     }
     return practice;
+  }
+
+  public long stageInstanceId() {
+    return stageInstanceId;
   }
 
   public StageWaveSerials waveSerials() {
