@@ -462,6 +462,14 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     }
   }
 
+  boolean isSessionAuthenticated() {
+    if (!this.isPreAuthStage()) {
+      this.authenticated = true;
+      return true;
+    }
+    return false;
+  }
+
   private int effectiveMaxAccBytes() {
     int configuredMax = this.rateLimiter.maxAccBytes();
     return this.isPreAuthStage() ? Math.min(PRE_AUTH_MAX_ACC_BYTES, configuredMax) : configuredMax;
@@ -471,6 +479,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     if (this.isPreAuthStage()) {
       return false;
     }
+    this.syncAuthenticationState();
     if (WireDiagnostics.frames()) {
       log.info("[{}] 心跳（0x73DE/op=0x0237，{}B）—— 保活，不回执", this.session, frameLength);
     }

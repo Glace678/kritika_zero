@@ -202,7 +202,13 @@ public final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
   }
 
   private void onPreAuthDeadline(ChannelHandlerContext ctx) {
+    this.preAuthDeadlineFuture = null;
     if (this.destroyed || this.authenticated || !ctx.channel().isOpen()) {
+      return;
+    }
+    ConnectionHandler conn = ctx.pipeline().get(ConnectionHandler.class);
+    if (conn != null && conn.isSessionAuthenticated()) {
+      this.markAuthenticated();
       return;
     }
     long count = PRE_AUTH_TIMEOUT_COUNT.incrementAndGet();
