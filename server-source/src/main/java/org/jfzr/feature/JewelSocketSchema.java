@@ -130,6 +130,13 @@ final class JewelSocketSchema {
   static InventoryItemRow loadOwnedItem(
       Connection conn, int characterId, int tab, int slot, boolean requireUnequipped)
       throws SQLException {
+    return loadOwnedItem(conn, characterId, tab, slot, requireUnequipped, false);
+  }
+
+  static InventoryItemRow loadOwnedItem(
+      Connection conn, int characterId, int tab, int slot,
+      boolean requireUnequipped, boolean requirePermanent)
+      throws SQLException {
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
     boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
     String expireCol = hasExpire ? ", expire_time" : ", NULL";
@@ -153,6 +160,9 @@ final class JewelSocketSchema {
             rows.getLong(1), rows.getString(2), rows.getInt(3), rows.getString(4));
         if (rows.next() || row.stackCount() < 1 || isExpired(row.expireTime())) {
           throw new BusinessRejectionException("Ambiguous, empty, or expired inventory item");
+        }
+        if (requirePermanent && row.expireTime() != null && !row.expireTime().isBlank()) {
+          throw new BusinessRejectionException("Time-limited inventory item is not permitted");
         }
         if (!requireUnequipped) {
           verifyEquipmentCatalogIfPresent(conn, row.itemId());

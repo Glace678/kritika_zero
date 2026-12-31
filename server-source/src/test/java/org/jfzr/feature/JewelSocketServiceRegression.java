@@ -50,6 +50,7 @@ public final class JewelSocketServiceRegression {
       verifySingleStackOverwriteAndStrictOccupiedUpgrade();
       verifyPermanentCombineUidAndTabCapacity();
       verifyItemInfoEquipmentCatalogGuard();
+      verifyTimeLimitedJewelRejectedForCombineAndInsert();
       System.out.println("PASS JewelSocketServiceRegression assertions=" + assertions);
     } finally {
       JewelRuleCatalog.clearTestOverride();
@@ -997,6 +998,103 @@ public final class JewelSocketServiceRegression {
           "valid EQUIPMENT_TAB item succeeds when ItemInfo exists");
       check(queryGold(db, 801) == 19_000L && queryStack(db, 801, "Mat_Drill_01") == 4,
           "valid equipment deducted gold and drill");
+    } finally {
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
+  private static void verifyTimeLimitedJewelRejectedForCombineAndInsert() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-permanent-only-");
+    Path dbPath = dir.resolve("permanent-only.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      insertCharacter(db, 901, "TimedTester", 20_000L);
+      long permEquipRow = insertItem(db, 901, EQUIP_TAB, 0, "Weapon_Test_01", 1, 0);
+      long timedEquipRow = insertItemWithExpire(
+          db, 901, EQUIP_TAB, 1, "Weapon_Test_01", 1, "2099-01-01T00:00:00Z");
+      insertItem(db, 901, MATERIAL_TAB, 0, "Mat_Drill_01", 4, 0);
+      insertItem(db, 901, MATERIAL_TAB, 1, "Mat_Catalyst_01", 2, 0);
+      long timedMatRow = insertItemWithExpire(
+          db, 901, MATERIAL_TAB, 2, "Mat_Catalyst_01", 2, "2099-01-01T00:00:00Z");
+      long timedLv1Row = insertItemWithExpire(
+          db, 901, JEWEL_TAB, 0, "Jewel_Ruby_Lv1", 4, "2099-01-01T00:00:00Z");
+      insertItem(db, 901, JEWEL_TAB, 1, "Jewel_Ruby_Lv1", 2, 0);
+      long timedCompatRow = insertItemWithExpire(
+          db, 901, JEWEL_TAB, 2, "Jewel_Ruby_Compat", 2, "2099-01-01T00:00:00Z");
+      insertItem(db, 901, JEWEL_TAB, 3, "Jewel_Ruby_Compat", 2, 0);
+      Session hero = makeSession(901, "TimedTester");
+
+      // 负例 1a：未过期限时源宝石调用 0xCC18 合成，必须返回 Result=1、零消耗、无永久产出
+      Map<String, Object> timedJewelCombine = dispatchReply(
+          db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          JewelSocketService.encodeCombineRequest(JEWEL_TAB, 0, MATERIAL_TAB, 1));
+      check(intVal(timedJewelCombine, "Result") == 1
+              && "".equals(timedJewelCombine.get("OutputJewelId"))
+              && longVal(timedJewelCombine, "StackCount") == 0L,
+          "未过期限时源宝石走 0xCC18 必须返回 Result=1 且无产出");
+      check(queryGold(db, 901) == 20_000L && queryStackById(db, timedLv1Row) == 4
+              && queryStack(db, 901, "Mat_Catalyst_01") == 4
+              && countPermanentRows(db, 901, "Jewel_Ruby_Lv2") == 0,
+          "未过期限时源宝石合成被拒后金币/道具零消耗且无永久 Jewel_Ruby_Lv2");
+
+      // 负例 1b：永久源宝石 + 未过期限时合成材料调用 0xCC18，必须返回 Result=1、零消耗、无永久产出
+      Map<String, Object> timedMatCombine = dispatchReply(
+          db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          JewelSocketService.encodeCombineRequest(JEWEL_TAB, 1, MATERIAL_TAB, 2));
+      check(intVal(timedMatCombine, "Result") == 1
+              && "".equals(timedMatCombine.get("OutputJewelId"))
+              && longVal(timedMatCombine, "StackCount") == 0L,
+          "未过期限时合成材料走 0xCC18 必须返回 Result=1 且无产出");
+      check(queryGold(db, 901) == 20_000L && queryStackById(db, timedMatRow) == 2
+              && queryPermanentStack(db, 901, "Jewel_Ruby_Lv1") == 2
+              && countPermanentRows(db, 901, "Jewel_Ruby_Lv2") == 0,
+          "未过期限时合成材料被拒后金币/道具零消耗且无永久 Jewel_Ruby_Lv2");
+
+      // 正例：永久源宝石 + 永久合成材料调用 0xCC18 仍正常成功
+      Map<String, Object> permCombine = dispatchReply(
+          db, hero, P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+          JewelSocketService.encodeCombineRequest(JEWEL_TAB, 1, MATERIAL_TAB, 1));
+      check(intVal(permCombine, "Result") == 0
+              && "Jewel_Ruby_Lv2".equals(permCombine.get("OutputJewelId"))
+              && longVal(permCombine, "StackCount") == 1L
+              && countPermanentRows(db, 901, "Jewel_Ruby_Lv2") == 1,
+          "永久宝石与永久材料走 0xCC18 正常产出永久 Jewel_Ruby_Lv2");
+
+      // 负例 2：先为装备开孔，再使用未过期限时宝石调用 0xF1D8 镶嵌，必须返回 Result=1 且孔位无写入
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0)), "Result") == 0,
+          "永久装备主孔开孔成功");
+      long goldBeforeInsert = queryGold(db, 901);
+      JewelSocketService.ItemSocketState beforeInsert =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 901, permEquipRow).orElseThrow();
+
+      Map<String, Object> timedInsert = dispatchReply(
+          db, hero, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 2));
+      check(intVal(timedInsert, "Result") == 1, "未过期限时宝石走 0xF1D8 必须返回 Result=1");
+      check(queryGold(db, 901) == goldBeforeInsert && queryStackById(db, timedCompatRow) == 2,
+          "未过期限时宝石镶嵌被拒后金币与限时宝石零消耗");
+      JewelSocketService.ItemSocketState afterTimedInsert =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 901, permEquipRow).orElseThrow();
+      check("".equals(afterTimedInsert.primaryJewelId())
+              && afterTimedInsert.updatedAt() == beforeInsert.updatedAt(),
+          "未过期限时宝石镶嵌被拒后 p12_item_jewel_sockets 无写入");
+
+      // 正例：未过期限时装备开孔并镶嵌永久宝石仍正常放行（不误伤限时体验装备）
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 1, 0, MATERIAL_TAB, 0)), "Result") == 0,
+          "未过期限时装备开孔成功");
+      check(intVal(dispatchReply(db, hero, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 1, 0, JEWEL_TAB, 3)), "Result") == 0,
+          "未过期限时装备镶嵌永久宝石成功");
+      JewelSocketService.ItemSocketState timedEquipState =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 901, timedEquipRow).orElseThrow();
+      check("Jewel_Ruby_Compat".equals(timedEquipState.primaryJewelId()),
+          "未过期限时装备的永久宝石镶嵌状态已持久化");
+      P12WaveRouter.shutdownBatchEngine(db);
     } finally {
       JewelRuleCatalog.clearTestOverride();
       cleanupDir(dir);

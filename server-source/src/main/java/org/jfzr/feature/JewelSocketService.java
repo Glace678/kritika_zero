@@ -253,7 +253,7 @@ public final class JewelSocketService {
     requireStockCharacter(conn, characterId);
     InventoryItemRow equip = loadSingleStackEquipment(conn, characterId, req.equipTab(), req.equipSlot());
     InventoryItemRow jewel = JewelSocketSchema.loadOwnedItem(
-        conn, characterId, req.jewelTab(), req.jewelSlot(), true);
+        conn, characterId, req.jewelTab(), req.jewelSlot(), true, true);
     if (jewel.id() == equip.id()) {
       throw new BusinessRejectionException("Jewel row cannot be target equipment");
     }
@@ -280,7 +280,7 @@ public final class JewelSocketService {
       throws SQLException {
     requireStockCharacter(conn, characterId);
     InventoryItemRow input = JewelSocketSchema.loadOwnedItem(
-        conn, characterId, req.jewelTab(), req.jewelSlot(), true);
+        conn, characterId, req.jewelTab(), req.jewelSlot(), true, true);
     JewelRuleCatalog.CombineRecipe recipe = rules.findCombineRecipe(input.itemId());
     if (recipe == null || input.stackCount() < recipe.inputCount()) {
       throw new BusinessRejectionException("Combine recipe missing or insufficient input jewel");
@@ -304,7 +304,7 @@ public final class JewelSocketService {
       throw new BusinessRejectionException("Missing combine material slot");
     }
     InventoryItemRow mat = JewelSocketSchema.loadOwnedItem(
-        conn, characterId, req.materialTab(), req.materialSlot(), true);
+        conn, characterId, req.materialTab(), req.materialSlot(), true, true);
     if (!recipe.materialItemId().equals(mat.itemId())) {
       throw new BusinessRejectionException("Combine material item mismatch");
     }
