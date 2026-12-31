@@ -45,6 +45,8 @@ public final class L034ReplayCodecSecurityTest {
       verifyEncoderBoundsAndUnsignedMask();
       verifyKd2RoundTripAndTamperRejection(root, validZstd);
       verifyDecodeBlockVarintBoundaries();
+      verifySingleBlockAmplificationRejected();
+      verifySparseLongArchiveBudgetAndStreaming(root, validZstd);
       System.out.println("L034_REPLAY_CODEC_SECURITY_OK");
     } finally {
       deleteTree(root);
@@ -287,6 +289,146 @@ public final class L034ReplayCodecSecurityTest {
         IOException.class,
         () -> ReplayBlockDecoder.decodeBlock(rawWithTrailing, 1, 1),
         "trailing byte inside raw block must be rejected");
+  }
+
+  private static void verifySingleBlockAmplificationRejected() throws Exception {
+    Object enc = newReplayBlockEncoder(16);
+    int[][] keyFrame = new int[16][11];
+    keyFrame[0][0] = 1024;
+    keyFrame[15][10] = -77;
+    invokeEncoderAdd(enc, keyFrame);
+    byte[] keyBytes = invokeEncoderBytes(enc);
+    byte[] amplified = Arrays.copyOf(keyBytes, keyBytes.length + 65_534);
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decodeBlock(amplified, 16, 65_535),
+        "65535-frame 16-track single block amplification must be rejected by heap budget");
+  }
+
+  private static void verifySparseLongArchiveBudgetAndStreaming(Path root, Path validZstd)
+      throws Exception {
+    Path sparseKd2 = root.resolve("sparse-432k.kd2");
+    int tracks = 16;
+    int rate = 120;
+    int span = rate * 5;
+    int blocks = 720;
+    int totalFrames = blocks * span;
+    long expectedHash = writeSparseArchiveAndHash(sparseKd2, validZstd, tracks, rate, blocks, span);
+    assertTrue(
+        Files.size(sparseKd2) < 1024L * 1024,
+        "sparse 432k archive should remain compact (<1 MiB), got " + Files.size(sparseKd2));
+
+    Path tmpDir = Path.of(System.getProperty("java.io.tmpdir"));
+    long decodeDirsBefore = countDecodeScratchDirs(tmpDir);
+    assertBudgetRejected(() -> ReplayBlockDecoder.decode(sparseKd2, validZstd));
+    assertBudgetRejected(() -> MatchReplayArchiveService.readArchive(sparseKd2, validZstd));
+
+    long[] actualHash = {0xcbf29ce484222325L};
+    int[] seenBlocks = {0};
+    int[] seenFrames = {0};
+    ReplayBlockDecoder.Header header =
+        MatchReplayArchiveService.readArchiveStreaming(
+            sparseKd2,
+            validZstd,
+            (hdr, block) -> {
+              assertTrue(block.blockIndex() == seenBlocks[0], "streaming block index drift");
+              assertTrue(block.startFrame() == seenFrames[0], "streaming start frame drift");
+              actualHash[0] = hashFrames(actualHash[0], block.frames());
+              seenBlocks[0]++;
+              seenFrames[0] += block.frames().length;
+            });
+    assertTrue(
+        header.frames() == totalFrames
+            && header.blockCount() == blocks
+            && seenBlocks[0] == blocks
+            && seenFrames[0] == totalFrames,
+        "streaming decode frame/block totals mismatch");
+    assertTrue(actualHash[0] == expectedHash, "streaming decode deterministic hash mismatch");
+    verifyStreamingFailureCleanup(sparseKd2, validZstd, tmpDir, decodeDirsBefore);
+  }
+
+  private static void assertBudgetRejected(ThrowingRunnable action) throws Exception {
+    try {
+      action.run();
+    } catch (IOException expected) {
+      String msg = expected.getMessage();
+      assertTrue(
+          msg != null && msg.contains("budget") && msg.contains("Stream"),
+          "budget IOException must recommend streaming reader, got: " + msg);
+      return;
+    }
+    throw new AssertionError("oversized archive must reject with IOException instead of OOM");
+  }
+
+  private static void verifyStreamingFailureCleanup(
+      Path sparseKd2, Path validZstd, Path tmpDir, long decodeDirsBefore) throws Exception {
+    expectThrows(
+        IOException.class,
+        () -> {
+          try (var stream = MatchReplayArchiveService.openArchiveStream(sparseKd2, validZstd)) {
+            assertTrue(stream.hasNextBlock(), "stream must have initial block");
+            stream.nextBlock();
+            throw new IOException("simulated consumer failure");
+          }
+        },
+        "simulated mid-stream failure must propagate");
+    long decodeDirsAfter = countDecodeScratchDirs(tmpDir);
+    assertTrue(
+        decodeDirsAfter <= decodeDirsBefore,
+        "leaked p18-decode-* scratch directories: before="
+            + decodeDirsBefore
+            + " after="
+            + decodeDirsAfter);
+  }
+
+  private static long writeSparseArchiveAndHash(
+      Path target, Path validZstd, int tracks, int rate, int blocks, int span) throws Exception {
+    long hash = 0xcbf29ce484222325L;
+    int[][] frame = new int[tracks][11];
+    try (var svc =
+        new MatchReplayArchiveService(
+            target, validZstd, MatchReplayArchiveService.Source.AUTHORIZED_MATCH, rate, tracks)) {
+      for (int b = 0; b < blocks; b++) {
+        for (int t = 0; t < tracks; t++) {
+          for (int c = 0; c < 11; c++) {
+            frame[t][c] = b * 31 + t * 7 - c * 13;
+          }
+        }
+        for (int f = 0; f < span; f++) {
+          svc.append(frame);
+          hash = hashFrame(hash, frame);
+        }
+      }
+      svc.seal();
+    }
+    return hash;
+  }
+
+  private static long hashFrames(long hash, int[][][] frames) {
+    long h = hash;
+    for (int[][] frame : frames) {
+      h = hashFrame(h, frame);
+    }
+    return h;
+  }
+
+  private static long hashFrame(long hash, int[][] frame) {
+    long h = hash;
+    for (int[] track : frame) {
+      for (int val : track) {
+        h ^= val;
+        h *= 0x100000001b3L;
+      }
+    }
+    return h;
+  }
+
+  private static long countDecodeScratchDirs(Path tmpDir) throws IOException {
+    try (var entries = Files.list(tmpDir)) {
+      return entries
+          .filter(p -> p.getFileName().toString().startsWith("p18-decode-"))
+          .count();
+    }
   }
 
   private static int[][][] buildSyntheticFrames(int totalFrames, int tracks) {
