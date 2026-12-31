@@ -4,10 +4,17 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.MappedByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
+import java.nio.channels.ReadableByteChannel;
+import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -46,6 +53,7 @@ public final class L050LocalControlSecurityTest {
     try {
       verifySymlinkPathsRejected(tempDir);
       verifyPosixPermissionsAndLockCleanup(tempDir);
+      verifySingleInstanceExclusionAndCloseLockSafety(tempDir);
       verifyCloseGuardsSymlinkAndOversizedState(tempDir);
       verifyNonLoopbackConnectionRejected(tempDir);
       verifyTimeoutTriggersCooldownWithoutStarvingValidCommands(tempDir);
@@ -63,32 +71,37 @@ public final class L050LocalControlSecurityTest {
     Path stateLinkDir = Files.createDirectories(root.resolve("case-state-link"));
     Path stateLink = stateLinkDir.resolve("control.json");
     Files.createSymbolicLink(stateLink, targetFile);
-    assertConstructThrowsSymlinkIoException(stateLink, "existing-target state symlink");
+    assertConstructThrowsUnsafePathIoException(
+        stateLink, "existing-target state symlink", "Control target path is unsafe");
 
     // 2. State file is a dangling symlink.
     Path danglingStateDir = Files.createDirectories(root.resolve("case-dangling-state"));
     Path danglingState = danglingStateDir.resolve("control.json");
     Files.createSymbolicLink(danglingState, root.resolve("nonexistent-state-target"));
-    assertConstructThrowsSymlinkIoException(danglingState, "dangling state symlink");
+    assertConstructThrowsUnsafePathIoException(
+        danglingState, "dangling state symlink", "Control target path is unsafe");
 
     // 3. Lock file is a symlink to an existing file.
     Path lockLinkDir = Files.createDirectories(root.resolve("case-lock-link"));
     Path lockLinkState = lockLinkDir.resolve("control.json");
     Path lockLink = lockLinkDir.resolve("control.json.lock");
     Files.createSymbolicLink(lockLink, targetFile);
-    assertConstructThrowsSymlinkIoException(lockLinkState, "existing-target lock symlink");
+    assertConstructThrowsUnsafePathIoException(
+        lockLinkState, "existing-target lock symlink", "Control target path is unsafe");
 
     // 4. Lock file is a dangling symlink.
     Path danglingLockDir = Files.createDirectories(root.resolve("case-dangling-lock"));
     Path danglingLockState = danglingLockDir.resolve("control.json");
     Path danglingLock = danglingLockDir.resolve("control.json.lock");
     Files.createSymbolicLink(danglingLock, root.resolve("nonexistent-lock-target"));
-    assertConstructThrowsSymlinkIoException(danglingLockState, "dangling lock symlink");
+    assertConstructThrowsUnsafePathIoException(
+        danglingLockState, "dangling lock symlink", "Control target path is unsafe");
 
     // 5. Parent directory is a symlink.
     Path parentLink = root.resolve("case-parent-link");
     Files.createSymbolicLink(parentLink, realDir);
-    assertConstructThrowsSymlinkIoException(parentLink.resolve("control.json"), "parent dir symlink");
+    assertConstructThrowsUnsafePathIoException(
+        parentLink.resolve("control.json"), "parent dir symlink", "Control path ancestor is unsafe");
 
     // Target file must remain untouched.
     String content = Files.readString(targetFile, StandardCharsets.UTF_8);
@@ -130,6 +143,70 @@ public final class L050LocalControlSecurityTest {
     }
     if (Files.exists(lock, LinkOption.NOFOLLOW_LINKS)) {
       throw new AssertionError("control.json.lock was not deleted on close()");
+    }
+  }
+
+  private static void verifySingleInstanceExclusionAndCloseLockSafety(Path root) throws Exception {
+    Path dir = root.resolve("single-instance-lock-race");
+    Path state = dir.resolve("control.json");
+    Path lock = dir.resolve("control.json.lock");
+
+    // 1. Concurrent start while instance 1 holds the lock must fail without deleting instance 1's lock.
+    AutoCloseable first = newLocalControl(state, () -> {});
+    AutoCloseable[] secondHolder = new AutoCloseable[1];
+    try {
+      assertConstructRejectedByLock(state, "second instance while first is active");
+      if (!Files.exists(lock, LinkOption.NOFOLLOW_LINKS)) {
+        throw new AssertionError("Failed startup deleted active first instance lock file");
+      }
+      assertConstructRejectedByLock(state, "third instance while first is active");
+
+      // 2. Deterministically simulate a second instance starting right after first releases ownership.
+      //    If close() deletes lockPath again after ownership.close(), it will delete second's active .lock
+      //    and allow a third instance to bypass single-instance exclusion.
+      Field ownershipField = Class.forName("org.jfzr.LocalControl").getDeclaredField("ownership");
+      ownershipField.setAccessible(true);
+      FileChannel realOwnership = (FileChannel) ownershipField.get(first);
+      ownershipField.set(
+          first,
+          new CloseHookFileChannel(
+              realOwnership,
+              () -> {
+                try {
+                  secondHolder[0] = newLocalControl(state, () -> {});
+                } catch (Exception ex) {
+                  throw new IOException("Failed to start second instance on ownership release", ex);
+                }
+              }));
+
+      first.close();
+
+      if (secondHolder[0] == null) {
+        throw new AssertionError("Second instance did not start during first ownership release");
+      }
+      if (!Files.exists(lock, LinkOption.NOFOLLOW_LINKS)) {
+        throw new AssertionError(
+            "First instance close() deleted second concurrent instance's active .lock file");
+      }
+      ControlEndpoint secondEndpoint = readEndpoint(state);
+      String pingReply = send(secondEndpoint.port(), "PING " + secondEndpoint.token() + "\n");
+      if (!secondEndpoint.expectedOk().equals(pingReply)) {
+        throw new AssertionError("Second instance PING failed after first close(): " + pingReply);
+      }
+      assertConstructRejectedByLock(state, "third instance while second holds active lock");
+    } finally {
+      if (secondHolder[0] != null) {
+        secondHolder[0].close();
+      } else {
+        first.close();
+      }
+    }
+
+    if (Files.exists(state, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("control.json was not deleted after second instance close()");
+    }
+    if (Files.exists(lock, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("control.json.lock was not deleted after second instance close()");
     }
   }
 
@@ -314,16 +391,133 @@ public final class L050LocalControlSecurityTest {
     }
   }
 
-  private static void assertConstructThrowsSymlinkIoException(Path statePath, String label)
-      throws Exception {
+  private static void assertConstructThrowsUnsafePathIoException(
+      Path statePath, String label, String expectedMessage) throws Exception {
     try (AutoCloseable ignored = newLocalControl(statePath, () -> {})) {
       throw new AssertionError("Expected IOException for " + label + " at " + statePath);
     } catch (IOException expected) {
-      if (expected.getMessage() == null
-          || !expected.getMessage().contains("Control path must not be a symbolic link")) {
+      if (expected.getMessage() == null || !expected.getMessage().contains(expectedMessage)) {
         throw new AssertionError(
             "Unexpected IOException message for " + label + ": " + expected.getMessage(), expected);
       }
+    }
+  }
+
+  private static void assertConstructRejectedByLock(Path statePath, String label) throws Exception {
+    try (AutoCloseable ignored = newLocalControl(statePath, () -> {})) {
+      throw new AssertionError("Expected single-instance lock rejection for " + label);
+    } catch (IOException expected) {
+      if (expected.getMessage() == null
+          || !expected.getMessage().contains("Another local server owns the control file")) {
+        throw new AssertionError(
+            "Unexpected IOException message for " + label + ": " + expected.getMessage(), expected);
+      }
+    }
+  }
+
+  @FunctionalInterface
+  private interface IoAction {
+    void run() throws IOException;
+  }
+
+  /** Minimal FileChannel wrapper that runs an action immediately after closing the underlying channel. */
+  private static final class CloseHookFileChannel extends FileChannel {
+    private final FileChannel delegate;
+    private final IoAction afterClose;
+
+    private CloseHookFileChannel(FileChannel delegate, IoAction afterClose) {
+      this.delegate = delegate;
+      this.afterClose = afterClose;
+    }
+
+    @Override
+    protected void implCloseChannel() throws IOException {
+      delegate.close();
+      afterClose.run();
+    }
+
+    @Override
+    public int read(ByteBuffer dst) throws IOException {
+      return delegate.read(dst);
+    }
+
+    @Override
+    public long read(ByteBuffer[] dsts, int offset, int length) throws IOException {
+      return delegate.read(dsts, offset, length);
+    }
+
+    @Override
+    public int write(ByteBuffer src) throws IOException {
+      return delegate.write(src);
+    }
+
+    @Override
+    public long write(ByteBuffer[] srcs, int offset, int length) throws IOException {
+      return delegate.write(srcs, offset, length);
+    }
+
+    @Override
+    public long position() throws IOException {
+      return delegate.position();
+    }
+
+    @Override
+    public FileChannel position(long newPosition) throws IOException {
+      delegate.position(newPosition);
+      return this;
+    }
+
+    @Override
+    public long size() throws IOException {
+      return delegate.size();
+    }
+
+    @Override
+    public FileChannel truncate(long size) throws IOException {
+      delegate.truncate(size);
+      return this;
+    }
+
+    @Override
+    public void force(boolean metaData) throws IOException {
+      delegate.force(metaData);
+    }
+
+    @Override
+    public long transferTo(long position, long count, WritableByteChannel target)
+        throws IOException {
+      return delegate.transferTo(position, count, target);
+    }
+
+    @Override
+    public long transferFrom(ReadableByteChannel src, long position, long count)
+        throws IOException {
+      return delegate.transferFrom(src, position, count);
+    }
+
+    @Override
+    public int read(ByteBuffer dst, long position) throws IOException {
+      return delegate.read(dst, position);
+    }
+
+    @Override
+    public int write(ByteBuffer src, long position) throws IOException {
+      return delegate.write(src, position);
+    }
+
+    @Override
+    public MappedByteBuffer map(MapMode mode, long position, long size) throws IOException {
+      return delegate.map(mode, position, size);
+    }
+
+    @Override
+    public FileLock lock(long position, long size, boolean shared) throws IOException {
+      return delegate.lock(position, size, shared);
+    }
+
+    @Override
+    public FileLock tryLock(long position, long size, boolean shared) throws IOException {
+      return delegate.tryLock(position, size, shared);
     }
   }
 

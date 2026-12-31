@@ -11,7 +11,6 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
@@ -113,7 +112,7 @@ final class LocalControl implements AutoCloseable {
       validateNoSymlinkAncestors(state);
       validateRegularOrMissing(lockPath);
       validateRegularOrMissing(state);
-      applyOwnerOnlyPermissions(lockPath, FILE_PERMISSIONS);
+      setPosixPermissionsIfSupported(lockPath, FILE_PERMISSIONS);
       opened = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
       server = opened;
       writeStateFile(parent);
@@ -137,50 +136,11 @@ final class LocalControl implements AutoCloseable {
     }
   }
 
-  private void publishStateFile(Path parent) throws IOException {
-    Path temporary = Files.createTempFile(parent, ".control-", ".tmp");
-    try {
-      applyOwnerOnlyPermissions(temporary, FILE_PERMISSIONS);
-      String json =
-          "{\"pid\":"
-              + ProcessHandle.current().pid()
-              + ",\"port\":"
-              + server.getLocalPort()
-              + ",\"token\":\""
-              + token
-              + "\"}";
-      Files.writeString(temporary, json, StandardCharsets.UTF_8);
-      rejectSymbolicLink(state);
-      moveStateFile(temporary, state);
-      applyOwnerOnlyPermissions(state, FILE_PERMISSIONS);
-    } finally {
-      Files.deleteIfExists(temporary);
-    }
-  }
-
   private static void moveStateFile(Path source, Path target) throws IOException {
     try {
       Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     } catch (AtomicMoveNotSupportedException fallback) {
       Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
-    }
-  }
-
-  private static void rejectSymbolicLink(Path path) throws IOException {
-    if (path != null && Files.isSymbolicLink(path)) {
-      throw new IOException("Control path must not be a symbolic link");
-    }
-  }
-
-  private static void applyOwnerOnlyPermissions(
-      Path path, Set<PosixFilePermission> permissions) throws IOException {
-    if (path == null || Files.getFileAttributeView(path, PosixFileAttributeView.class) == null) {
-      return;
-    }
-    try {
-      Files.setPosixFilePermissions(path, permissions);
-    } catch (UnsupportedOperationException nonPosix) {
-      log.log(System.Logger.Level.DEBUG, "POSIX permissions not supported on control filesystem");
     }
   }
 
@@ -333,27 +293,17 @@ final class LocalControl implements AutoCloseable {
     } catch (IOException cleanupFailure) {
       startupFailure.addSuppressed(cleanupFailure);
     }
-    if (lockAcquired) {
+    if (lockAcquired && ownership != null) {
       try {
-        BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
-        if (attrs != null && !attrs.isSymbolicLink() && attrs.isRegularFile()) {
-          Files.deleteIfExists(lockPath);
-        }
+        deleteLockFileIfSafe();
       } catch (IOException cleanupFailure) {
+        warnCleanup("owner lock file", cleanupFailure);
         startupFailure.addSuppressed(cleanupFailure);
       }
     }
-    try {
-      ownership.close();
-    } catch (IOException cleanupFailure) {
-      startupFailure.addSuppressed(cleanupFailure);
-    }
-
-    if (lockAcquired) {
+    if (ownership != null) {
       try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
+        ownership.close();
       } catch (IOException cleanupFailure) {
         startupFailure.addSuppressed(cleanupFailure);
       }
@@ -373,11 +323,6 @@ final class LocalControl implements AutoCloseable {
             System.Logger.Level.DEBUG,
             "Local control accept error: {0}",
             failure.getClass().getSimpleName());
-        continue;
-      }
-      if (!isLoopbackClient(socket)) {
-        log.log(System.Logger.Level.WARNING, "Local control rejected non-loopback connection");
-        closeQuietly(socket);
         continue;
       }
       dispatchConnection(socket);
@@ -421,11 +366,6 @@ final class LocalControl implements AutoCloseable {
 
   private void serveConnection(Socket socket) {
     try (Socket conn = socket) {
-      InetAddress remote = conn.getInetAddress();
-      if (remote == null || !remote.isLoopbackAddress()) {
-        log.log(System.Logger.Level.WARNING, "Local control rejected non-loopback connection");
-        return;
-      }
       if (handleConnection(conn)) {
         triggerStop();
       }
@@ -713,18 +653,13 @@ final class LocalControl implements AutoCloseable {
       } catch (IOException failure) {
         warnCleanup("owner lock file", failure);
       } finally {
-        try {
-          ownership.close();
-        } catch (IOException failure) {
-          warnCleanup("owner lock", failure);
+        if (ownership != null) {
+          try {
+            ownership.close();
+          } catch (IOException failure) {
+            warnCleanup("owner lock", failure);
+          }
         }
-      }
-      try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
-      } catch (IOException failure) {
-        warnCleanup("lock file", failure);
       }
     }
   }
