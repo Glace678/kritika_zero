@@ -72,6 +72,7 @@ final class WaveStateSchema {
 
   static void create(Connection connection) throws SQLException {
     try (Statement statement = connection.createStatement()) {
+      CharacterDao.installSlotEntitlements(statement);
       for (String ddl : SCHEMA_DDL) {
         statement.execute(ddl);
       }
@@ -207,13 +208,6 @@ final class WaveStateSchema {
         + "progress_value INTEGER NOT NULL DEFAULT 0,"
         + "updated_at INTEGER NOT NULL,"
         + "PRIMARY KEY (character_id, event_key))",
-    "CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement ("
-        + "character_id INTEGER NOT NULL,"
-        + "product_key TEXT NOT NULL,"
-        + "quantity INTEGER NOT NULL DEFAULT 1,"
-        + "expires_at INTEGER NOT NULL DEFAULT 0,"
-        + "updated_at INTEGER NOT NULL,"
-        + "PRIMARY KEY (character_id, product_key))",
     "CREATE TABLE IF NOT EXISTS p12_party_roster ("
         + "party_id TEXT PRIMARY KEY,"
         + "leader_id INTEGER NOT NULL,"

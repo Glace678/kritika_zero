@@ -48,6 +48,8 @@ final class DatabaseSchema {
         statement.execute(sql);
       }
 
+      org.jfzr.data.dao.CharacterDao.installSlotEntitlements(statement);
+
       // Fresh/minimal probe databases may not have imported SDB tables yet.
       var characterColumns = catalogColumns(connection, "game_character");
       if (!characterColumns.isEmpty() && !characterColumns.contains("delete_at")) {

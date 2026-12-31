@@ -27,9 +27,12 @@ public final class L130CharacterSoftDeleteCollisionTest {
     Path fixture = workDir.resolve("collision.fixture.db");
     try (Database db = new Database(fixture.toString())) {
       db.applySchema();
-      verifyLowSlotSoftDeletedHighSlotActive(db);
-      verifyHighSlotSoftDeletedLowSlotActive(db);
+      verifyLegacyCollision(db, "collision_low_acc", "HeroA", 0, 1);
+      verifyLegacyCollision(db, "collision_high_acc", "HeroHigh", 2, 0);
+      verifyCaseFoldedRestore(db);
+      verifyPurgeRollbackCause(db);
       verifyStandaloneSoftDeleteContracts(db);
+      verifyPurchasedSlotLimit(db);
       System.out.println(
           "L130_CHARACTER_SOFT_DELETE_COLLISION_OK: low-slot, high-slot, expired-purge, "
               + "redelete-active, standalone-lifecycle");
@@ -41,61 +44,74 @@ public final class L130CharacterSoftDeleteCollisionTest {
     }
   }
 
-  private static void verifyLowSlotSoftDeletedHighSlotActive(Database db) throws SQLException {
-    String login = "collision_low_acc";
-    long accId = new AccountDao(db).findOrCreate(login, "").id();
+  private static void verifyLegacyCollision(Database db, String login, String name,
+      int oldSlot, int activeSlot) throws SQLException {
+    long account = new AccountDao(db).findOrCreate(login, "").id();
     CharacterDao dao = new CharacterDao(db);
+    var old = dao.create(account, oldSlot, name, 1);
+    require(old != null && old.slot() == oldSlot, "create old role");
+    require(dao.markDeleted(login, name) && dao.isDeletePending(login, name), "old role pending");
 
-    CharacterDao.Character oldRole = dao.create(accId, 0, "HeroA", 1);
-    require(oldRole != null && oldRole.slot() == 0, "create old HeroA in slot 0 failed");
-    require(dao.markDeleted(login, "HeroA"), "markDeleted old HeroA failed");
-    require(dao.isDeletePending(login, "HeroA"), "old HeroA must be pending before recreate");
+    // Current registration refuses this historical state. Recreate the stored row without
+    // weakening normal creation; its ordinary DAO readers must still choose the active role.
+    require(dao.create(account, activeSlot, name, 2) == null, "no duplicate registration in grace");
+    var active = dao.create(account, activeSlot, "temporary_" + name, 2);
+    require(active != null && active.id() != old.id(), "distinct active role");
+    renameLegacyRow(db, active.id(), name);
+    assertActivePreferred(dao, login, name, active.id(), activeSlot, "legacy collision");
+    require(!dao.restore(login, name), "restore refuses active name");
 
-    CharacterDao.Character newRole = dao.create(accId, 1, "HeroA", 2);
-    require(newRole != null && newRole.slot() == 1, "create new HeroA in slot 1 failed");
-    require(newRole.id() != oldRole.id(), "new HeroA must have distinct id");
-
-    assertActivePreferred(dao, login, "HeroA", newRole.id(), 1, "low-slot soft-deleted collision");
-    require(!dao.restore(login, "HeroA"), "restore must fail while active HeroA exists");
-
-    // Backdate old soft-deleted row past grace period; active row must remain unaffected.
-    setDeleteAt(db, oldRole.id(), LocalDateTime.now().minusHours(2).toString());
-    assertActivePreferred(dao, login, "HeroA", newRole.id(), 1, "expired old row coexistence");
-
-    int purged = dao.purgeExpiredByLogin(login);
-    require(purged == 1, "purgeExpiredByLogin must remove only old expired row, got " + purged);
-    require(dao.findById(oldRole.id()) == null, "old expired row must be physically deleted");
-    require(dao.findById(newRole.id()) != null, "new active row must remain after purge");
-    assertActivePreferred(dao, login, "HeroA", newRole.id(), 1, "post-purge active lookup");
-
-    // Deleting the newly created active HeroA must succeed and become pending.
-    require(dao.markDeleted(login, "HeroA"), "markDeleted on new active HeroA must succeed");
-    require(dao.isDeletePending(login, "HeroA"), "newly deleted HeroA must be pending");
-    require(!dao.isDeleteExpired(login, "HeroA"), "newly deleted HeroA must not be expired");
-    require(
-        dao.deleteRemainingSeconds(login, "HeroA") > 0L,
-        "newly deleted HeroA must have positive remaining seconds");
+    setDeleteAt(db, old.id(), LocalDateTime.now().minusHours(2).toString());
+    assertActivePreferred(dao, login, name, active.id(), activeSlot, "expired coexistence");
+    require(dao.purgeExpiredByLogin(login) == 1 && dao.findById(old.id()) == null, "only old role purged");
+    assertActivePreferred(dao, login, name, active.id(), activeSlot, "after purge");
+    require(dao.markDeleted(login, name) && dao.isDeletePending(login, name), "active role now pending");
+    require(!dao.isDeleteExpired(login, name) && dao.deleteRemainingSeconds(login, name) > 0, "fresh grace");
   }
 
-  private static void verifyHighSlotSoftDeletedLowSlotActive(Database db) throws SQLException {
-    String login = "collision_high_acc";
-    long accId = new AccountDao(db).findOrCreate(login, "").id();
+  private static void renameLegacyRow(Database db, long id, String name) throws SQLException {
+    try (var conn = db.open(); var rename = conn.prepareStatement("UPDATE game_character SET name=? WHERE id=?")) {
+      rename.setString(1, name);
+      rename.setLong(2, id);
+      require(rename.executeUpdate() == 1, "historical row renamed");
+    }
+  }
+
+  private static void verifyCaseFoldedRestore(Database db) throws SQLException {
+    long owner = new AccountDao(db).findOrCreate("case_acc", "").id();
     CharacterDao dao = new CharacterDao(db);
+    var old = dao.create(owner, 0, "CaseRose", 1);
+    require(dao.markDeletedById(old.id()), "pending role");
+    var active = dao.create(owner, 1, "CaseNew", 2);
+    renameLegacyRow(db, active.id(), "cASERose");
+    setDeleteAt(db, active.id(), " ");
+    require(!dao.restore("case_acc", "CaseRose"), "name-based restore rejects case-only active collision");
+    require(!dao.restoreById(old.id()), "ID-based restore rejects same collision");
+    require(dao.isDeletePendingById(old.id()), "failed restore preserves deadline");
+  }
 
-    CharacterDao.Character oldRole = dao.create(accId, 2, "HeroHigh", 1);
-    require(oldRole != null && oldRole.slot() == 2, "create old HeroHigh in slot 2 failed");
-    require(dao.markDeleted(login, "HeroHigh"), "markDeleted old HeroHigh failed");
-
-    CharacterDao.Character newRole = dao.create(accId, 0, "HeroHigh", 3);
-    require(newRole != null && newRole.slot() == 0, "create new HeroHigh in slot 0 failed");
-    assertActivePreferred(dao, login, "HeroHigh", newRole.id(), 0, "high-slot soft-deleted collision");
-
-    setDeleteAt(db, oldRole.id(), LocalDateTime.now().minusHours(1).toString());
-    assertActivePreferred(dao, login, "HeroHigh", newRole.id(), 0, "high-slot expired coexistence");
-    int purged = dao.purgeExpiredByLogin(login);
-    require(purged == 1, "high-slot purge must delete only expired row, got " + purged);
-    require(dao.findById(oldRole.id()) == null, "high-slot old row must be deleted");
-    assertActivePreferred(dao, login, "HeroHigh", newRole.id(), 0, "high-slot post-purge lookup");
+  private static void verifyPurgeRollbackCause(Database db) throws SQLException {
+    String login = "rollback_acc";
+    long owner = new AccountDao(db).findOrCreate(login, "").id();
+    CharacterDao dao = new CharacterDao(db);
+    var old = dao.create(owner, 0, "ReturnMail", 1);
+    setDeleteAt(db, old.id(), LocalDateTime.now().minusHours(1).toString());
+    try (var c = db.open(); var sql = c.createStatement()) {
+      sql.execute("CREATE TRIGGER qa_purge_abort BEFORE DELETE ON game_character "
+          + "BEGIN SELECT RAISE(ROLLBACK, 'owned purge transaction fault'); END");
+      try {
+        dao.purgeExpiredByLogin(login);
+        throw new AssertionError("transaction rollback must escape the row-level retry");
+      } catch (IllegalStateException failed) {
+        require(failed.getCause() instanceof SQLException
+            && failed.getCause().getMessage().contains("owned purge transaction fault"),
+            "preserve original SQLite trigger error");
+      } finally {
+        sql.execute("DROP TRIGGER qa_purge_abort");
+      }
+    }
+    require(dao.findById(old.id()) != null && dao.purgeExpiredByLogin(login) == 1,
+        "the complete role survived rollback and can be retried");
   }
 
   private static void verifyStandaloneSoftDeleteContracts(Database db) throws SQLException {
@@ -137,6 +153,29 @@ public final class L130CharacterSoftDeleteCollisionTest {
         () -> dao.deleteRemainingSeconds(login, "HeroB"),
         DateTimeParseException.class,
         "standalone deleteRemainingSeconds malformed timestamp");
+  }
+
+  private static void verifyPurchasedSlotLimit(Database db) throws SQLException {
+    String login = "paid_slots";
+    long account = new AccountDao(db).findOrCreate(login, "").id();
+    var roles = new CharacterDao(db);
+    var starter = roles.create(account, 0, "StarterSlots", 1);
+    try (var connection = db.open(); var grant = connection.prepareStatement("""
+        INSERT INTO p12_cashshop_entitlement(character_id,product_key,quantity,updated_at)
+        VALUES(?,'premium_player_slot',?,0)
+        ON CONFLICT(character_id,product_key) DO UPDATE SET quantity=excluded.quantity
+        """)) {
+      grant.setLong(1, starter.id());
+      grant.setLong(2, 2);
+      grant.executeUpdate();
+      require(roles.maxCharacterSlots(login) == 10, "two purchased slots");
+      require(roles.create(account, 9, "LastPaid", 1) != null, "last paid slot");
+      require(roles.create(account, 10, "BeyondPaid", 1) == null, "past paid limit");
+      require(roles.nextFreeSlot(login) == 1, "find vacancy without reading appearance");
+      grant.setLong(2, 2_147_483_648L);
+      grant.executeUpdate();
+      require(roles.maxCharacterSlots(login) == 16, "64-bit stored quantity clamps to eight extra slots");
+    }
   }
 
   private static void assertActivePreferred(

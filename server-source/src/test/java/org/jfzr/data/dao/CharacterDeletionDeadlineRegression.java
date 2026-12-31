@@ -127,7 +127,6 @@ public final class CharacterDeletionDeadlineRegression {
       seedChildRow(db, pending.id());
       seedChildRow(db, expired.id());
 
-      // markDeleted: succeeds for active, fails without mutating pending or expired
       require(dao.markDeleted("lifecycle_acc", "hero_active"), "markDeleted must succeed for active");
       require(dao.isDeletePending("lifecycle_acc", "hero_active"), "marked active must become pending");
       require(!dao.markDeleted("lifecycle_acc", "hero_pending"), "markDeleted must reject pending");
@@ -135,7 +134,6 @@ public final class CharacterDeletionDeadlineRegression {
       require(!dao.markDeleted("lifecycle_acc", "hero_expired"), "markDeleted must reject expired");
       require(past.equals(rawDeleteAt(db, expired.id())), "expired delete_at must stay unchanged");
 
-      // restore: succeeds for pending, fails without mutating expired or active
       require(dao.restore("lifecycle_acc", "hero_active"), "restore must succeed for pending");
       require(rawDeleteAt(db, active.id()) == null, "restored character delete_at must be NULL");
       require(!dao.restore("lifecycle_acc", "hero_active"), "restore must return false for active");
@@ -161,7 +159,6 @@ public final class CharacterDeletionDeadlineRegression {
           DateTimeParseException.class,
           "purgeExpiredByLogin malformed timestamp");
 
-      // 8-slot full expiration & reclamation
       long fullAccId = new AccountDao(db).findOrCreate("full8_acc", "").id();
       for (int slot = 0; slot < CharacterDao.MAX_ROLE_PER_ACCOUNT; slot++) {
         CharacterDao.Character ch = dao.create(fullAccId, slot, "slot_hero_" + slot, 1);
@@ -207,19 +204,21 @@ public final class CharacterDeletionDeadlineRegression {
     seedChildRow(db, before.id());
     seedChildRow(db, past.id());
 
-    // delete_at == now: cannot restore, MUST be purged
+    setDeleteAt(db, exact.id(), "2026-12-29T12:00:00.500000000");
+    require(!dao.restoreById(exact.id(), boundary), "trailing zeroes do not extend grace");
+    setDeleteAt(db, exact.id(), boundary.toString());
+    setDeleteAt(db, bad.id(), "2099-19-40T29:61");
+    require(!dao.restoreById(bad.id(), boundary), "a digit-shaped invalid date cannot restore");
+    setDeleteAt(db, bad.id(), "not-a-timestamp");
     require(!dao.restore(login, "exact_boundary", boundary), "restore must reject delete_at == now");
     require(boundary.toString().equals(rawDeleteAt(db, exact.id())), "exact_boundary delete_at must remain");
-    // delete_at == now - 1ns: cannot restore
     require(!dao.restore(login, "just_past", boundary), "restore must reject delete_at < now");
-    // malformed timestamp: restore must reject without mutating
     require(!dao.restore(login, "malformed_ts", boundary), "restore must reject malformed delete_at");
     require("not-a-timestamp".equals(rawDeleteAt(db, bad.id())), "malformed delete_at must remain unchanged");
     // delete_at == now + 1ns: restore succeeds, and subsequent purge must NOT delete it
     require(dao.restore(login, "just_before", boundary), "restore must succeed when delete_at > now");
     require(rawDeleteAt(db, before.id()) == null, "restored character must have NULL delete_at");
 
-    // Clear malformed row so purge can verify exact + past deletion cleanly
     setDeleteAt(db, bad.id(), null);
     int purged = dao.purgeExpiredByLogin(login, boundary);
     require(purged == 2, "purgeExpiredByLogin must delete exact_boundary and just_past, got " + purged);
