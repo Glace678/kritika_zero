@@ -453,6 +453,74 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       dirty.put("AttackSpeed", -5.0);
       dirty.put("DamagePlusRate", Double.NEGATIVE_INFINITY);
       check(calc.calculate("WARRIOR", 70, dirty) == 0.0F, "NaN/Inf/negative stats must not produce NaN");
+
+      // Primary-status bonus overflow (1e308 * primaryStepBonus -> +Infinity) must saturate instead of zeroing.
+      Map<String, Double> primaryOverflowStats =
+          Map.of(
+              "AttackPower", 1.0e308,
+              "Strength", 1000.0,
+              "AttackSpeed", 1.0,
+              "CriticalRating", 2200.0,
+              "CriticalDamageRate", 1.5,
+              "DamagePlusRate", 0.0);
+      var primaryOverflowBd = calc.calculateBreakdown("WARRIOR", 70, primaryOverflowStats);
+      check(
+          primaryOverflowBd.primaryAdjustedAttack() == Double.MAX_VALUE
+              && primaryOverflowBd.clamped()
+              && primaryOverflowBd.totalCombatPower() == Float.MAX_VALUE,
+          "primary-bonus +Infinity overflow must saturate to Float.MAX_VALUE, got "
+              + primaryOverflowBd);
+
+      // 0% crit with overflowing CriticalDamageRate=1e308 must short-circuit to percentScale (100.0)
+      // and must not inflate a normal-attack character to Float.MAX_VALUE.
+      Map<String, Double> zeroCritInfDmgStats =
+          Map.of(
+              "AttackPower", 1000.0,
+              "AttackSpeed", 1.0,
+              "CriticalRating", 0.0,
+              "CriticalBonusRate", 0.0,
+              "CriticalDamageRate", 1.0e308,
+              "DamagePlusRate", 0.0);
+      var zeroCritInfDmgBd = calc.calculateBreakdown("WARRIOR", 70, zeroCritInfDmgStats);
+      check(
+          Math.abs(zeroCritInfDmgBd.expectedCriticalFactor() - 100.0) < 0.001
+              && !zeroCritInfDmgBd.clamped()
+              && Math.abs(zeroCritInfDmgBd.totalCombatPower() - 1000.0F) < 0.01F,
+          "0% crit + CriticalDamageRate=1e308 must keep expectedCriticalFactor=100.0 and total=1000.0, got "
+              + zeroCritInfDmgBd);
+
+      // Negative overflowing CriticalDamageRate with positive crit rate must floor to 0.0, not Double.MAX_VALUE.
+      Map<String, Double> negInfCritDmgStats =
+          Map.of(
+              "AttackPower", 1000.0,
+              "AttackSpeed", 1.0,
+              "CriticalRating", 2200.0,
+              "CriticalDamageRate", -1.0e308,
+              "DamagePlusRate", 0.0);
+      var negInfCritDmgBd = calc.calculateBreakdown("WARRIOR", 70, negInfCritDmgStats);
+      check(
+          negInfCritDmgBd.expectedCriticalFactor() == 0.0
+              && negInfCritDmgBd.totalCombatPower() == 0.0F,
+          "negative overflowing CriticalDamageRate must clamp expectedCriticalFactor to 0.0, got "
+              + negInfCritDmgBd);
+
+      // AttackPower=1e308 with attack_factor=2.0 overflows AttackPower*attack_factor to +Infinity;
+      // safeFloor must saturate to Double.MAX_VALUE so totalCombatPower clamps to Float.MAX_VALUE.
+      exec(db, "UPDATE stage_combat_power_setting SET value=2.0 WHERE key='attack_factor'");
+      Map<String, Double> attackFactorOverflowStats =
+          Map.of(
+              "AttackPower", 1.0e308,
+              "AttackSpeed", 1.0,
+              "CriticalRating", 2200.0,
+              "CriticalDamageRate", 1.5,
+              "DamagePlusRate", 0.0);
+      var attackFactorOverflowBd = calc.calculateBreakdown("WARRIOR", 70, attackFactorOverflowStats);
+      check(
+          attackFactorOverflowBd.baseAttack() == Double.MAX_VALUE
+              && attackFactorOverflowBd.clamped()
+              && attackFactorOverflowBd.totalCombatPower() == Float.MAX_VALUE,
+          "AttackPower=1e308 * attack_factor=2.0 (+Infinity) must saturate to Float.MAX_VALUE, got "
+              + attackFactorOverflowBd);
     }
     testCombatPowerFallbackKeySetAndCritCurve(tempDir);
     System.out.println("PASS combat power: native parity, missing tables, new class, level clamp, no-overflow");

@@ -355,6 +355,9 @@ public final class StageCombatPowerCalculator {
     double scaledCriticalProbability =
         Math.max(0.0, criticalBaseProbability + finiteValue(characterStats, "CriticalBonusRate"))
             * percentScale;
+    if (scaledCriticalProbability <= 0.0) {
+      return percentScale;
+    }
     double combinedCriticalDamage =
         (finiteValue(characterStats, "CriticalDamageRate")
                 + finiteValue(characterStats, "CriticalDamageRatePlusToMonster"))
@@ -362,11 +365,23 @@ public final class StageCombatPowerCalculator {
     double expected =
         (combinedCriticalDamage - percentScale) * scaledCriticalProbability / percentScale
             + percentScale;
-    return Double.isFinite(expected) ? Math.max(0.0, expected) : Double.MAX_VALUE;
+    if (Double.isNaN(expected)) {
+      return percentScale;
+    }
+    if (expected == Double.POSITIVE_INFINITY) {
+      return Double.MAX_VALUE;
+    }
+    if (expected <= 0.0) {
+      return 0.0;
+    }
+    return expected;
   }
 
   private static double safeFloor(double value) {
-    if (!Double.isFinite(value) || value <= 0.0) {
+    if (value == Double.POSITIVE_INFINITY) {
+      return Double.MAX_VALUE;
+    }
+    if (Double.isNaN(value) || value <= 0.0) {
       return 0.0;
     }
     return Math.floor(value);
