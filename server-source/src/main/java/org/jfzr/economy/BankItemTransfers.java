@@ -64,6 +64,8 @@ final class BankItemTransfers {
 
   private record StatusRow(String kind, String key, double value, String source) {}
 
+  private record LockRow(long ownerId, int category, long unlockAtMs) {}
+
   static DepositSource readDepositSource(
       Connection connection, long characterId, int fromTab, int fromSlot) throws SQLException {
     DepositSource source = readBagSlot(connection, characterId, fromTab, fromSlot);
@@ -765,10 +767,14 @@ final class BankItemTransfers {
     List<StatusRow> targetStatus = readBankStatus(connection, target.id());
     List<ExtAttrRow> sourceExtAttrs = readBankExtAttrs(connection, source.id());
     List<ExtAttrRow> targetExtAttrs = readBankExtAttrs(connection, target.id());
+    LockRow sourceLock = readBankItemLock(connection, source.id());
+    LockRow targetLock = readBankItemLock(connection, target.id());
     // Slots are unique and must stay in range, so swap both snapshots inside this transaction.
     int cleared = EconomyTransaction.change(connection,
         "DELETE FROM p8_bank_item WHERE id IN (?,?)", source.id(), target.id());
     requireAffected(cleared, 2);
+    deleteBankItemLockIfPresent(connection, source.id(), sourceLock);
+    deleteBankItemLockIfPresent(connection, target.id(), targetLock);
     to.insert(connection, source, count);
     from.insert(connection, target, target.stackCount());
     BankItem fromAfter = from.read(connection);
@@ -777,7 +783,64 @@ final class BankItemTransfers {
     writeBankStatus(connection, fromAfter.id(), targetStatus);
     writeBankExtAttrs(connection, toAfter.id(), sourceExtAttrs);
     writeBankExtAttrs(connection, fromAfter.id(), targetExtAttrs);
+    writeBankItemLock(connection, toAfter.id(), to.owner(), to.category(), sourceLock);
+    writeBankItemLock(connection, fromAfter.id(), from.owner(), from.category(), targetLock);
     return new MoveResult(source, fromAfter, target, toAfter);
+  }
+
+  static boolean isBankItemLocked(Connection connection, long bankItemId) throws SQLException {
+    return isBankItemLocked(connection, bankItemId, System.currentTimeMillis());
+  }
+
+  static boolean isBankItemLocked(Connection connection, long bankItemId, long nowMillis)
+      throws SQLException {
+    LockRow lock = readBankItemLock(connection, bankItemId);
+    return lock != null && lock.unlockAtMs() > nowMillis;
+  }
+
+  private static LockRow readBankItemLock(Connection connection, long bankItemId)
+      throws SQLException {
+    if (bankItemId <= 0L || !TradeModels.tableExists(connection, "p12_bank_item_lock")) {
+      return null;
+    }
+    String sql =
+        "SELECT owner_id, category, unlock_at_ms FROM p12_bank_item_lock WHERE bank_item_id=? LIMIT 1";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, bankItemId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new LockRow(rows.getLong(1), rows.getInt(2), rows.getLong(3));
+      }
+    }
+  }
+
+  private static void deleteBankItemLockIfPresent(
+      Connection connection, long bankItemId, LockRow lock) throws SQLException {
+    if (lock == null) {
+      return;
+    }
+    EconomyTransaction.change(
+        connection, "DELETE FROM p12_bank_item_lock WHERE bank_item_id=?", bankItemId);
+  }
+
+  private static void writeBankItemLock(
+      Connection connection, long bankItemId, long ownerId, int category, LockRow lock)
+      throws SQLException {
+    if (lock == null) {
+      return;
+    }
+    requireAffected(
+        EconomyTransaction.change(
+            connection,
+            "INSERT OR REPLACE INTO p12_bank_item_lock(bank_item_id,owner_id,category,unlock_at_ms) "
+                + "VALUES(?,?,?,?)",
+            bankItemId,
+            ownerId,
+            category,
+            lock.unlockAtMs()),
+        1);
   }
 
   private static boolean hasEquipmentStatus(Connection connection, long instanceId)

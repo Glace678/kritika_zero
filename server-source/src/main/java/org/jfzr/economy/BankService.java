@@ -334,6 +334,10 @@ public final class BankService {
 
           requireBankablePity(connection, bagBefore.id());
           BankItem existing = findSlot(connection, owner, toCategory, toPage, toSlot);
+          if (existing != null) {
+            InventoryActionDao.requireBankItemUnlockedInTx(
+                connection, owner, toCategory, existing.id(), System.currentTimeMillis());
+          }
           BankItemStatusPreview beforeStatus = readItemStatus(connection, existing);
           BankItem afterBank =
               depositIntoSlot(
@@ -560,6 +564,9 @@ public final class BankService {
       }
       MoveResult result;
       if (target == null) {
+        if (count == source.stackCount()) {
+          InventoryActionDao.deleteBankItemLockInTx(connection, source.id());
+        }
         result = moveToEmptySlot(connection, from, to, source, count);
       } else {
         InventoryActionDao.deleteBankItemLockInTx(connection, source.id());
