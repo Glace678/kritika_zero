@@ -2374,9 +2374,14 @@ final class P12EntitlementTransactions {
     if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return new long[] {0L, 0L};
     }
+    String refundFilter =
+        hasTableColumn(connection, "cash_purchase_log", "refunded_at")
+            ? " AND refunded_at IS NULL"
+            : "";
     String sql =
         "SELECT COUNT(*), COALESCE(SUM(price_point), 0)"
-            + " FROM cash_purchase_log WHERE account_id = ? AND result = 'OK'";
+            + " FROM cash_purchase_log WHERE account_id = ? AND result = 'OK'"
+            + refundFilter;
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2395,7 +2400,8 @@ final class P12EntitlementTransactions {
             + " COALESCE(SUM(CASE WHEN status = 'PENDING' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(MAX(created_at), 0)"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status <> 'VOIDED'";
+            + " FROM p12_cashshop_point_ledger"
+            + " WHERE account_id = ? AND status NOT IN ('VOIDED', 'REVOKED', 'CLAWBACK')";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2422,7 +2428,8 @@ final class P12EntitlementTransactions {
     String sql =
         "SELECT ledger_id, purchase_log_id, oid_product, spent_points, rebate_points,"
             + " status, created_at, claimed_at FROM p12_cashshop_point_ledger"
-            + " WHERE account_id = ? ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
+            + " WHERE account_id = ? AND status NOT IN ('VOIDED', 'REVOKED', 'CLAWBACK')"
+            + " ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
     List<PointRefundRow> rowsOut = new ArrayList<>();
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
@@ -2515,7 +2522,8 @@ final class P12EntitlementTransactions {
     }
     String sql =
         "SELECT ledger_id, oid_product, spent_points, rebate_points, status, created_at, claimed_at"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ?"
+            + " FROM p12_cashshop_point_ledger"
+            + " WHERE account_id = ? AND status NOT IN ('VOIDED', 'REVOKED', 'CLAWBACK')"
             + " ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
@@ -2542,7 +2550,9 @@ final class P12EntitlementTransactions {
     if ("CLAIMED".equalsIgnoreCase(status)) {
       return STATUS_CLAIMED;
     }
-    if ("VOIDED".equalsIgnoreCase(status)) {
+    if ("VOIDED".equalsIgnoreCase(status)
+        || "REVOKED".equalsIgnoreCase(status)
+        || "CLAWBACK".equalsIgnoreCase(status)) {
       return STATUS_VOIDED;
     }
     return STATUS_PENDING;
