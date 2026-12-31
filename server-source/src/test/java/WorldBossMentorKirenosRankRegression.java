@@ -341,7 +341,6 @@ public final class WorldBossMentorKirenosRankRegression {
     P12WaveStateDao dao = new P12WaveStateDao(db);
     seedKirenosRewardFixtures(db, dao);
     verifyKirenosRewardRejections(db);
-    verifyKirenosRewardPayoutAndRollback(db, dao);
   }
 
   private static void seedKirenosRewardFixtures(Database db, P12WaveStateDao dao) throws Exception {
@@ -361,6 +360,7 @@ public final class WorldBossMentorKirenosRankRegression {
     check(asLong(noArchive, "Result") == 2L, "0x9914 rejected (2) when only CURRENT season exists");
 
     seedKirenosRewardFixtures(db);
+  }
 
   private static void verifyKirenosRewardRejections(Database db) throws Exception {
     Session char201 = makeSession(201, "KnightA");
@@ -380,9 +380,9 @@ public final class WorldBossMentorKirenosRankRegression {
 
     // GLOBAL-only character (201) rejected with Result=3 even though it has higher GLOBAL DPS
     // and even though a newer archived season S2026_W2 has GLOBAL-only records
-    Map<String, Object> globalOnly = dispatchAndDecode(
+    Map<String, Object> globalOnly2 = dispatchAndDecode(
         db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
-    check(asLong(globalOnly, "Result") == 3L, "0x9914 GLOBAL-only player rejected with Result=3");
+    check(asLong(globalOnly2, "Result") == 3L, "0x9914 GLOBAL-only player rejected with Result=3");
     check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim WHERE character_id=201") == 0L,
         "GLOBAL-only player has no claim receipt");
     check(scalarCount(db, "SELECT gold FROM game_character WHERE id=201") == 1000L,

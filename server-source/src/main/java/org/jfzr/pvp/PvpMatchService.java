@@ -1007,7 +1007,7 @@ public final class PvpMatchService {
     }
     if (PvpMatchStore.findMemberListType(conn, roomSerial, characterId) == 1) {
       PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
-      return;
+      return Set.of();
     }
     long now = System.currentTimeMillis();
     if ("PLAYING".equals(room.state())) {

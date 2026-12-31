@@ -559,6 +559,9 @@ public final class BuffTickScheduler implements AutoCloseable {
     }
     for (DispatchTarget target : targets) {
       drainActorChannel(target.actorSerial(), target.channel());
+    }
+    return List.copyOf(effects);
+  }
 
   private boolean isStoppedScheduledTick(ScheduledExecutorService scheduledPool) {
     return scheduledPool != null && (!running.get() || this.executor != scheduledPool);

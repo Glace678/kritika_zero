@@ -2335,13 +2335,13 @@ public final class RankingPersistenceService {
       overrides.put("Result", 2);
       return;
     }
-    String latestSeason;
+    String targetSeason;
     try (Connection conn = dao.database().open()) {
       if (!PvpMatchService.hasTable(conn, "rank_dps_record")) {
         return;
       }
-      latestSeason = queryLatestArchivedSeason(conn);
-      if (latestSeason == null || !isValidArchivedSeasonKey(latestSeason)) {
+      targetSeason = requestedSeason != null ? requestedSeason : queryLatestArchivedSeason(conn);
+      if (targetSeason == null || !isValidArchivedSeasonKey(targetSeason)) {
         overrides.put("Result", 2);
         return;
       }

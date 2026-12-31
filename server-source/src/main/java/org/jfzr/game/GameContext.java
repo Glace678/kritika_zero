@@ -450,17 +450,9 @@ public final class GameContext implements AutoCloseable {
     if (authoredPractice != null) {
       runCleanupStep(authoredPractice::close, primaryFailure);
     }
-  }
-
-  private void detachZenithPillars() {
     if (zenithPillars != null) {
       runCleanupStep(zenithPillars::detachIfActive, primaryFailure);
     }
-    runCleanupStep(players.guides::close, primaryFailure);
-    if (features != null) {
-      runCleanupStep(features::close, primaryFailure);
-    }
-    runCleanupStep(players::closeReturneeTracking, primaryFailure);
     if (database != null) {
       runCleanupStep(database::close, primaryFailure);
     }

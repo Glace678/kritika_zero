@@ -540,6 +540,7 @@ public final class MonsterAiBrain {
       return disengageToIdle(nowMs, false);
     }
     double maxHomeLeash = profile.aggroRange() * MAX_HOME_LEASH_FACTOR;
+    double homeDist = Math.hypot(posX - homeX, posZ - homeZ);
     if (homeDist > maxHomeLeash || !isTargetInEngageRange(nowMs, dist)) {
       return disengageToIdle(nowMs, true);
     }

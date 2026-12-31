@@ -140,6 +140,63 @@ public final class TcpService implements AutoCloseable {
       ConnectionQuota inputQuota,
       ConnectionRateLimiter inputRateLimiter,
       long inputReaderIdleMillis,
+      Supplier<ConnectionHandler> inputHandlerFactory) {
+    this(
+        inputBindAddress,
+        inputPort,
+        inputStage,
+        inputHandler,
+        inputCtx,
+        sharedBoss,
+        sharedWorker,
+        inputQuota,
+        inputRateLimiter,
+        inputReaderIdleMillis,
+        inputHandlerFactory,
+        System::nanoTime,
+        QUOTA_REJECT_WARN_WINDOW_NANOS);
+  }
+
+  TcpService(
+      String inputBindAddress,
+      int inputPort,
+      Stage inputStage,
+      StageHandler inputHandler,
+      GameContext inputCtx,
+      EventLoopGroup sharedBoss,
+      EventLoopGroup sharedWorker,
+      ConnectionQuota inputQuota,
+      long inputReaderIdleMillis,
+      Supplier<ConnectionHandler> inputHandlerFactory,
+      LongSupplier inputNanoClock,
+      long inputQuotaRejectWarnWindowNanos) {
+    this(
+        inputBindAddress,
+        inputPort,
+        inputStage,
+        inputHandler,
+        inputCtx,
+        sharedBoss,
+        sharedWorker,
+        inputQuota,
+        ConnectionRateLimiter.shared(),
+        inputReaderIdleMillis,
+        inputHandlerFactory,
+        inputNanoClock,
+        inputQuotaRejectWarnWindowNanos);
+  }
+
+  TcpService(
+      String inputBindAddress,
+      int inputPort,
+      Stage inputStage,
+      StageHandler inputHandler,
+      GameContext inputCtx,
+      EventLoopGroup sharedBoss,
+      EventLoopGroup sharedWorker,
+      ConnectionQuota inputQuota,
+      ConnectionRateLimiter inputRateLimiter,
+      long inputReaderIdleMillis,
       Supplier<ConnectionHandler> inputHandlerFactory,
       LongSupplier inputNanoClock,
       long inputQuotaRejectWarnWindowNanos) {

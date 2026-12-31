@@ -809,7 +809,6 @@ final class CashShopStore {
         return (int) after;
       }
     }
-    }
   }
 
   private static RefundBalances creditRefundCurrencies(

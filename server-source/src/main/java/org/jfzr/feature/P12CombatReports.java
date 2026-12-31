@@ -482,6 +482,8 @@ public final class P12CombatReports {
       StageG12LifecycleBridge.onStageEnded(db, session);
     }
     clearAwakeningAndSpecialAttack(db, session, nowMs);
+  }
+
   private static void recordDpsRankingFromUplink(
       Database db, byte[] body, Session session, long nowMs) {
     if (!Boolean.parseBoolean(System.getProperty(RANKING_DPS_WRITE_PROP, "true"))

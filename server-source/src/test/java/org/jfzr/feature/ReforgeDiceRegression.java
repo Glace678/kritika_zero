@@ -33,6 +33,7 @@ import org.jfzr.session.Stage;
 public final class ReforgeDiceRegression {
   private static final int OP_REFORGE_DICE_WIRE = P12InventoryTransformService.OP_REFORGE_DICE_WIRE;
   private static final int OP_REFORGE_DICE_LEGACY = P12InventoryTransformService.OP_REFORGE_DICE;
+  private static final int OP_REFORGE_DICE = OP_REFORGE_DICE_LEGACY;
   private static final int S2C_REFORGE_DICE = 0x6768;
   private static final int OP_BUY_GOLD_INFO = P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO;
   private static final int S2C_BUY_GOLD_INFO = 0x27C7;
@@ -530,6 +531,11 @@ public final class ReforgeDiceRegression {
   }
 
   private static DecodedReforgeReply sendReforge(
+      Database db, Session session, int tab, int slot, long instanceId, int... lockedSlots) {
+    return sendReforge(db, session, OP_REFORGE_DICE, tab, slot, instanceId, lockedSlots);
+  }
+
+  private static DecodedReforgeReply sendReforge(
       Database db, Session session, int opcode, int tab, int slot, long instanceId, int... lockedSlots) {
     PacketWriter writer = new PacketWriter().u32(tab).u32(slot).u64(instanceId);
     if (lockedSlots.length > 0) {
@@ -539,6 +545,10 @@ public final class ReforgeDiceRegression {
       }
     }
     return sendRawReforge(db, session, opcode, writer.toByteArray());
+  }
+
+  private static DecodedReforgeReply sendRawReforge(Database db, Session session, byte[] body) {
+    return sendRawReforge(db, session, OP_REFORGE_DICE, body);
   }
 
   @SuppressWarnings("unchecked")
@@ -554,23 +564,6 @@ public final class ReforgeDiceRegression {
     Object rawOptions = decoded.get("ChangeEventOptionIds");
     check(rawOptions instanceof Map<?, ?>, "decodeReply returns Map for ChangeEventOptionIds");
     return new DecodedReforgeReply(result, (Map<Integer, String>) rawOptions);
-  }
-
-  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
-    byte[] body = Arrays.copyOf(payload, payload.length + 3);
-    body[payload.length] = (byte) sequence;
-    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
-    int checksum = 0;
-    for (int offset = 0; offset < frame.length - 2; offset++) {
-      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
-      for (int bit = 0; bit < Byte.SIZE; bit++) {
-        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
-        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
-      }
-    }
-    body[payload.length + 1] = (byte) (checksum >>> 8);
-    body[payload.length + 2] = (byte) checksum;
-    return body;
   }
 
   private static Session makeSession(int characterId, int serial, String accountName) {

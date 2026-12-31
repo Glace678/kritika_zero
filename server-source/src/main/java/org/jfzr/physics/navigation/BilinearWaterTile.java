@@ -141,11 +141,10 @@ public final class BilinearWaterTile {
         return List.copyOf(cells);
     }
 
-    private static double[] axis(double minimum, double maximum, int divisions) {
-        double[] coordinates = new double[divisions + 1];
-        coordinates[0] = minimum;
-        BigDecimal min = new BigDecimal(minimum);
-        BigDecimal max = new BigDecimal(maximum);
+    private static double[] axis(double minimum, double maximum, BigDecimal min, BigDecimal max, int divisions) {
+        double[] buffer = new double[divisions + 1];
+        int count = 0;
+        buffer[count++] = minimum;
         BigDecimal divisor = BigDecimal.valueOf(divisions);
         for (int index = 1; index < divisions; index++) {
             BigDecimal weighted = min.multiply(BigDecimal.valueOf(divisions - index))

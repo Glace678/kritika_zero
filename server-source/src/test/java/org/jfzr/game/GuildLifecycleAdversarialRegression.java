@@ -328,7 +328,7 @@ public final class GuildLifecycleAdversarialRegression {
     seedGuild26Data(db, 6001L, "CaseFGuild", 601L, 602L, 603L, 604L, 6002L, 701L, 91);
     seedGuild26Data(db, 6002L, "CaseFRival", 605L, 605L, 0L, 0L, 6001L, 702L, 92);
 
-    GuildDao.Change broken = dao.breakup(601L, "CaseFGuild");
+    GuildDao.Dissolution broken = dao.breakup(601L, "CaseFGuild");
     require(broken.result() == 0 && broken.changed(), "Case F: breakup must succeed");
 
     List<String> guildIdTables = List.of(

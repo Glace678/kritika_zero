@@ -534,8 +534,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private void tickSingleActor(Registration registration, long nowMs,
       List<TargetSnapshot> candidates, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
     try {
-      TargetSnapshot primary = candidates.isEmpty() ? TargetSnapshot.NONE : candidates.getFirst();
-      var event = change(registration, nowMs, primary, brain -> brain.tick(
+      var event = change(registration, true, brain -> brain.tick(
           nowMs, candidates, ignored -> reserveWindup(registration)));
       if (event != null) {
         events.add(event);

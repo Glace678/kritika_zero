@@ -615,12 +615,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     ScenePolicy scenePolicy = OpcodeCatalog.scenePolicyFor(op, target.name());
     if (!scenePolicy.allows(session.villageEntry())) {
       recordSceneBlocked(session, packet, target, scenePolicy);
-      return;
+      return true;
     }
     try {
       if (target.preparation() != Preparation.IMMEDIATE
           && session.characterId() > 0
-          && !loadingOpen) {
+          && !gateWasOpen) {
         TownServiceRouter.notePosition(this, session, packet);
       }
       if (solo && shouldClearRebuyBeforeStage(session, packet)) {
