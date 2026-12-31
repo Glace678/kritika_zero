@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -32,11 +33,14 @@ public final class PvpLeaveRoomRegression {
       testWaitingHostTransferAutoBalancesNewJoinerAndCanStart(dao);
       testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(dao);
       testSpectatorDoesNotBlockCountdownOrForfeit(dao);
+      test2v2SingleForfeitKeepsPlayingAndAllowsTeamFinish(dao);
+      test2v2LastMemberForfeitSettlesFullTeam(dao);
+      testSpectatorForfeitRejectedAnd1v1ForfeitPreserved(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpLeaveRoomRegression (all 7 suites passed)");
+    System.out.println("PASS: PvpLeaveRoomRegression (all 11 suites passed)");
   }
 
   private static void testRankedPlayingLeaveForfeitsAndUnblocks(P12WaveStateDao dao) throws Exception {
@@ -257,9 +261,9 @@ public final class PvpLeaveRoomRegression {
 
   private static void testSpectatorDoesNotBlockCountdownOrForfeit(P12WaveStateDao dao) throws Exception {
     // 1. Custom PLAYING room with spectator: countdown completes for combatants, spectator leave is isolated.
-    int host = 9601;
-    int guest = 9602;
-    int watcher = 9603;
+    int host = 9621;
+    int guest = 9622;
+    int watcher = 9623;
     int customRoom = PvpMatchService.createRoom(dao, host, "CHost", "WatchCustom", "1V1", "Arena01", 2, 3, false);
     check(customRoom > 0, "custom room created");
     check(PvpMatchService.joinRoom(dao, customRoom, guest, "CGuest", 2), "guest joined custom room");
@@ -331,6 +335,141 @@ public final class PvpLeaveRoomRegression {
         "ranked leaver recorded as loser despite spectator");
     check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + rLeaver) < 1500,
         "ranked leaver rating penalized despite spectator");
+  }
+
+  private static void test2v2SingleForfeitKeepsPlayingAndAllowsTeamFinish(P12WaveStateDao dao)
+      throws Exception {
+    int redA = 9801;
+    int redB = 9802;
+    int blueC = 9803;
+    int blueD = 9804;
+    int room = PvpMatchService.createRoom(dao, redA, "RedA", "Team2v2A", "PARTY", "Arena01", 4, 2, true);
+    check(room > 0, "2v2 room A created");
+    check(PvpMatchService.joinRoom(dao, room, redB, "RedB", 1), "redB joined team 1");
+    check(PvpMatchService.joinRoom(dao, room, blueC, "BlueC", 2), "blueC joined team 2");
+    check(PvpMatchService.joinRoom(dao, room, blueD, "BlueD", 2), "blueD joined team 2");
+    check(Integer.valueOf(0).equals(send(dao, redB, "RedB", PvpMatchService.OP_READY, new byte[0])), "redB ready");
+    check(Integer.valueOf(0).equals(send(dao, blueC, "BlueC", PvpMatchService.OP_READY, new byte[0])), "blueC ready");
+    check(Integer.valueOf(0).equals(send(dao, blueD, "BlueD", PvpMatchService.OP_READY, new byte[0])), "blueD ready");
+    check(Integer.valueOf(0).equals(send(dao, redA, "RedA", PvpMatchService.OP_START_PVP, new byte[0])), "2v2 room started");
+
+    check(Integer.valueOf(0).equals(send(dao, redA, "RedA", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "single 2v2 forfeit returns Result=0");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "2v2 room stays PLAYING after single forfeit");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + room
+        + " AND character_id=" + redA) == 0, "forfeiting member redA removed");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + room) == redB,
+        "host transferred from redA to redB");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 0,
+        "no match history written after single forfeit");
+
+    long now = System.currentTimeMillis();
+    var kill1 = PvpMatchService.recordCombatKill(dao, room, blueC, redB, List.of(blueD), now);
+    check(kill1.accepted() && !kill1.settled(), "first kill accepted without settling");
+    var kill2 = PvpMatchService.recordCombatKill(dao, room, blueD, redB, List.of(blueC), now + 1000L);
+    check(kill2.accepted() && kill2.settled(), "second kill settles 2v2 room");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "2v2 room SETTLED after normal team finish");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room
+        + " AND winner_id=" + blueC) == 1, "blueC recorded in match history");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room
+        + " AND winner_id=" + blueD) == 1, "blueD recorded in match history");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room
+        + " AND loser_id=" + redB) >= 1, "redB recorded as loser in match history");
+    check(queryInt(dao, "SELECT wins FROM pvp_daily_reward_progress WHERE character_id=" + blueC) == 1,
+        "blueC daily win progress recorded");
+    check(queryInt(dao, "SELECT wins FROM pvp_daily_reward_progress WHERE character_id=" + blueD) == 1,
+        "blueD daily win progress recorded");
+    check(queryInt(dao, "SELECT matches_played FROM pvp_daily_reward_progress WHERE character_id=" + redB) == 1,
+        "redB daily match progress recorded");
+  }
+
+  private static void test2v2LastMemberForfeitSettlesFullTeam(P12WaveStateDao dao) throws Exception {
+    int redA = 9811;
+    int redB = 9812;
+    int blueC = 9813;
+    int blueD = 9814;
+    int room = PvpMatchService.createRoom(dao, redA, "RedA2", "Team2v2B", "PARTY", "Arena01", 4, 3, true);
+    check(room > 0, "2v2 room B created");
+    check(PvpMatchService.joinRoom(dao, room, redB, "RedB2", 1), "redB2 joined team 1");
+    check(PvpMatchService.joinRoom(dao, room, blueC, "BlueC2", 2), "blueC2 joined team 2");
+    check(PvpMatchService.joinRoom(dao, room, blueD, "BlueD2", 2), "blueD2 joined team 2");
+    check(Integer.valueOf(0).equals(send(dao, redB, "RedB2", PvpMatchService.OP_READY, new byte[0])), "redB2 ready");
+    check(Integer.valueOf(0).equals(send(dao, blueC, "BlueC2", PvpMatchService.OP_READY, new byte[0])), "blueC2 ready");
+    check(Integer.valueOf(0).equals(send(dao, blueD, "BlueD2", PvpMatchService.OP_READY, new byte[0])), "blueD2 ready");
+    check(Integer.valueOf(0).equals(send(dao, redA, "RedA2", PvpMatchService.OP_START_PVP, new byte[0])), "2v2 room B started");
+
+    check(Integer.valueOf(0).equals(send(dao, redA, "RedA2", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "first red forfeit returns Result=0");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "room stays PLAYING after first red forfeit");
+
+    check(Integer.valueOf(0).equals(send(dao, redB, "RedB2", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "last red member forfeit returns Result=0");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "room SETTLED when last red member forfeits");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room
+        + " AND winner_id=" + blueC) == 1, "blueC2 awarded win in match history");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room
+        + " AND winner_id=" + blueD) == 1, "blueD2 awarded win in match history");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + blueC) > 1500,
+        "blueC2 rating increased");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + blueD) > 1500,
+        "blueD2 rating increased");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + redB) < 1500,
+        "redB2 rating decreased");
+    check(queryInt(dao, "SELECT wins FROM pvp_daily_reward_progress WHERE character_id=" + blueC) == 1,
+        "blueC2 daily first-win progress recorded");
+    check(queryInt(dao, "SELECT wins FROM pvp_daily_reward_progress WHERE character_id=" + blueD) == 1,
+        "blueD2 daily first-win progress recorded");
+    check(queryInt(dao, "SELECT matches_played FROM pvp_daily_reward_progress WHERE character_id=" + redB) == 1,
+        "redB2 daily participation progress recorded");
+  }
+
+  private static void testSpectatorForfeitRejectedAnd1v1ForfeitPreserved(P12WaveStateDao dao)
+      throws Exception {
+    int p1 = 9821;
+    int p2 = 9822;
+    int watcher = 9823;
+    int room = PvpMatchService.createRoom(dao, p1, "SoloA", "Forfeit1v1", "1V1", "Arena01", 2, 3, true);
+    check(room > 0, "1v1 forfeit room created");
+    check(PvpMatchService.joinRoom(dao, room, p2, "SoloB", 2), "p2 joined 1v1 room");
+    check(Integer.valueOf(0).equals(send(dao, p2, "SoloB", PvpMatchService.OP_READY, new byte[0])), "p2 ready");
+    check(Integer.valueOf(0).equals(send(dao, p1, "SoloA", PvpMatchService.OP_START_PVP, new byte[0])), "1v1 room started");
+
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO pvp_room_member(room_serial,character_id,player_name,team,slot_index,"
+                + "is_ready,list_type,joined_at) VALUES(?,?,?,0,-1,0,1,?)")) {
+      ps.setInt(1, room);
+      ps.setInt(2, watcher);
+      ps.setString(3, "Spec9823");
+      ps.setLong(4, System.currentTimeMillis());
+      ps.executeUpdate();
+    }
+
+    check(Integer.valueOf(1).equals(send(dao, watcher, "Spec9823", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "spectator OP_GIVE_UP rejected with Result=1");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "spectator OP_GIVE_UP leaves room PLAYING");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 0,
+        "spectator OP_GIVE_UP writes no history");
+
+    check(Integer.valueOf(0).equals(send(dao, p1, "SoloA", PvpMatchService.OP_GIVE_UP, new byte[0])),
+        "1v1 combatant OP_GIVE_UP returns Result=0");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "1v1 room SETTLED on forfeit");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 1,
+        "1v1 forfeit writes exactly 1 match history row");
+    check(queryInt(dao, "SELECT winner_id FROM pvp_match_history WHERE room_serial=" + room) == p2,
+        "1v1 opponent awarded win");
+    check(queryInt(dao, "SELECT loser_id FROM pvp_match_history WHERE room_serial=" + room) == p1,
+        "1v1 forfeiter recorded as loser");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + p2) > 1500,
+        "1v1 winner rating increased");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + p1) < 1500,
+        "1v1 loser rating decreased");
   }
 
   private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {

@@ -957,6 +957,18 @@ final class PvpMatchStore {
     }
   }
 
+  static int findMemberTeam(Connection conn, int roomSerial, int characterId) throws SQLException {
+    String sql = "SELECT team FROM pvp_room_member "
+        + "WHERE room_serial=? AND character_id=? AND list_type=0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
   static List<Integer> listTeamMemberIds(Connection conn, int roomSerial, int team)
       throws SQLException {
     String sql = "SELECT character_id FROM pvp_room_member "

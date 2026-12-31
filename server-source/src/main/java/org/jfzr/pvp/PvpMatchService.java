@@ -1270,6 +1270,72 @@ public final class PvpMatchService {
     return leaveActiveRoomAtomic(conn, characterId);
   }
 
+  private record ForfeitOutcome(boolean accepted, Set<Integer> countdownRecipients) {}
+
+  static boolean forfeitActiveRoom(P12WaveStateDao dao, int loserId) {
+    if (dao == null || loserId <= 0) {
+      return false;
+    }
+    ForfeitOutcome outcome = dao.runAtomic(true, conn -> forfeitActiveRoomAtomic(conn, loserId));
+    if (!outcome.countdownRecipients().isEmpty()) {
+      broadcastPacketToRecipients(
+          outcome.countdownRecipients(), loserId, PvpWirePayloads.encodeAllCountdownEnd());
+    }
+    return outcome.accepted();
+  }
+
+  private static ForfeitOutcome forfeitActiveRoomAtomic(Connection conn, int loserId)
+      throws SQLException {
+    ensureSchema(conn);
+    int roomSerial = PvpMatchStore.findActiveRoom(conn, loserId);
+    if (roomSerial <= 0) {
+      return new ForfeitOutcome(false, Set.of());
+    }
+    PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, roomSerial);
+    if (meta == null || !"PLAYING".equals(meta.state())) {
+      return new ForfeitOutcome(false, Set.of());
+    }
+    if (PvpMatchStore.findMemberListType(conn, roomSerial, loserId) != 0) {
+      return new ForfeitOutcome(false, Set.of());
+    }
+    long now = System.currentTimeMillis();
+    int remainingTeams = PvpMatchStore.countRemainingTeamsExcluding(conn, roomSerial, loserId);
+    if (remainingTeams >= 2) {
+      Set<Integer> recipients = removePlayingMemberAndRecomputeCountdown(
+          conn, roomSerial, meta.hostId(), loserId, now);
+      return new ForfeitOutcome(true, recipients);
+    }
+    int loseTeam = PvpMatchStore.findMemberTeam(conn, roomSerial, loserId);
+    if (loseTeam != 1 && loseTeam != 2) {
+      return new ForfeitOutcome(false, Set.of());
+    }
+    int winTeam = loseTeam == 1 ? 2 : 1;
+    List<Integer> winners = PvpMatchStore.listTeamMemberIds(conn, roomSerial, winTeam);
+    if (winners.isEmpty()) {
+      return new ForfeitOutcome(false, Set.of());
+    }
+    List<Integer> losers = PvpMatchStore.listTeamMemberIds(conn, roomSerial, loseTeam);
+    if (winners.size() > 1 || losers.size() > 1) {
+      recordTeamResult(
+          conn, roomSerial, meta.ranked(), winners, losers, winners.getFirst(), loserId, false, now);
+    } else {
+      recordResult(conn, roomSerial, meta.ranked(), winners.getFirst(), loserId, false, now);
+    }
+    return new ForfeitOutcome(true, Set.of());
+  }
+
+  private static Set<Integer> removePlayingMemberAndRecomputeCountdown(
+      Connection conn, int roomSerial, int hostId, int characterId, long now) throws SQLException {
+    PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
+    int nextHost = PvpMatchStore.findNextHostInRoom(conn, roomSerial);
+    if (hostId == characterId && nextHost > 0) {
+      PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
+    }
+    boolean newlyCompleted =
+        PvpMatchStore.recomputeCountdownAfterMemberLeave(conn, roomSerial, characterId, now);
+    return newlyCompleted ? PvpMatchStore.listRoomRecipientIds(conn, roomSerial) : Set.of();
+  }
+
   static Set<Integer> leaveActiveRoomAtomic(Connection conn, int characterId) throws SQLException {
     int roomSerial = PvpMatchStore.findActiveRoom(conn, characterId);
     if (roomSerial <= 0) {
@@ -1287,14 +1353,8 @@ public final class PvpMatchService {
     if ("PLAYING".equals(room.state())) {
       int remainingTeams = PvpMatchStore.countRemainingTeamsExcluding(conn, roomSerial, characterId);
       if (remainingTeams >= 2) {
-        PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
-        int nextHost = PvpMatchStore.findNextHostInRoom(conn, roomSerial);
-        if (room.hostId() == characterId && nextHost > 0) {
-          PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
-        }
-        boolean newlyCompleted =
-            PvpMatchStore.recomputeCountdownAfterMemberLeave(conn, roomSerial, characterId, now);
-        return newlyCompleted ? PvpMatchStore.listRoomRecipientIds(conn, roomSerial) : Set.of();
+        return removePlayingMemberAndRecomputeCountdown(
+            conn, roomSerial, room.hostId(), characterId, now);
       }
       int opponentId = PvpMatchStore.findOpponentInRoom(conn, roomSerial, characterId);
       boolean settleForfeit = room.ranked()
