@@ -58,6 +58,19 @@ public final class OrdinaryMailJournal {
        LIMIT 1
       """;
 
+  private static final String UNSETTLED_ESCROW_BALANCE = """
+      SELECT asset_type, item_uid,
+             SUM(CASE WHEN sink_account=? AND side=1 THEN delta_amount
+                      WHEN source_account=? AND side=-1 THEN delta_amount
+                      ELSE 0 END) AS net_amount
+        FROM economy_double_entry_journal
+       WHERE (sink_account=? OR source_account=?)
+         AND (asset_type IN ('GOLD','DIA') OR asset_type GLOB 'ITEM:?*')
+       GROUP BY asset_type, item_uid
+      HAVING net_amount > 0
+       ORDER BY asset_type, item_uid
+      """;
+
   public record BookedItem(String asset, long itemUid, int units) {}
 
   public record BookedEscrow(String account, int gold, long dia, List<BookedItem> items) {}
@@ -140,6 +153,54 @@ public final class OrdinaryMailJournal {
       return readSystemEscrowProof(connection, recipient, mail, dia, byUid, sink);
     }
     return null;
+  }
+
+  /** Returns positive unsettled net balances for the real mail escrow account, or null if none. */
+  public static BookedEscrow unsettledEscrow(Connection connection, long recipientId, long mailId)
+      throws SQLException {
+    if (recipientId <= 0L || mailId <= 0L || !hasLedger(connection)) {
+      return null;
+    }
+    String account = escrow(recipientId, mailId);
+    List<BookedItem> entries = queryUnsettledEntries(connection, account);
+    if (entries.isEmpty()) {
+      return null;
+    }
+    int gold = 0;
+    long dia = 0L;
+    var items = new ArrayList<BookedItem>();
+    for (BookedItem entry : entries) {
+      if ("GOLD".equals(entry.asset()) && entry.itemUid() == 0L) {
+        gold = entry.units();
+      } else if ("DIA".equals(entry.asset()) && entry.itemUid() == 0L) {
+        dia = entry.units();
+      } else if (isItemAsset(entry.asset()) && entry.itemUid() != 0L) {
+        items.add(entry);
+      }
+    }
+    if (gold <= 0 && dia <= 0L && items.isEmpty()) {
+      return null;
+    }
+    return new BookedEscrow(account, gold, dia, List.copyOf(items));
+  }
+
+  private static List<BookedItem> queryUnsettledEntries(Connection connection, String account)
+      throws SQLException {
+    var entries = new ArrayList<BookedItem>();
+    try (var query = connection.prepareStatement(UNSETTLED_ESCROW_BALANCE)) {
+      query.setString(1, account);
+      query.setString(2, account);
+      query.setString(3, account);
+      query.setString(4, account);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          long net = rows.getLong(3);
+          require(net > 0L && net <= Integer.MAX_VALUE);
+          entries.add(new BookedItem(rows.getString(1), rows.getLong(2), (int) net));
+        }
+      }
+    }
+    return entries;
   }
 
   private static Map<Long, EscrowedItemSpec> indexItems(List<EscrowedItemSpec> heldItems) {

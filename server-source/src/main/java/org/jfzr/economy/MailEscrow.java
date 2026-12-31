@@ -152,7 +152,7 @@ final class MailEscrow {
       }
     }
     settleLiquidationJournal(
-        conn, recipientId, senderId, mail, dia, heldItems, bookedEscrow, returnToSender, returnMailId);
+        conn, recipientId, senderId, mail, bookedEscrow, returnToSender, returnMailId);
     EconomyTransaction.change(
         conn, "UPDATE track2_mail SET deleted=1 WHERE id=? AND owner=? AND deleted=0",
         mail.id(), recipientId);
@@ -194,8 +194,6 @@ final class MailEscrow {
       long recipientId,
       long senderId,
       Message mail,
-      long dia,
-      List<EscrowedItemSpec> heldItems,
       OrdinaryMailJournal.BookedEscrow bookedEscrow,
       boolean returnedToSender,
       long returnMailId)
@@ -213,22 +211,14 @@ final class MailEscrow {
     if (returnedToSender || !UnifiedGameLedgerRepository.enabled()) {
       return;
     }
-    if (mail.gold() <= 0 && dia <= 0L && heldItems.isEmpty()) {
+    OrdinaryMailJournal.BookedEscrow unsettled =
+        OrdinaryMailJournal.unsettledEscrow(conn, recipientId, mail.id());
+    if (unsettled == null) {
       return;
     }
-    String source = "escrow:mail:orphan:" + recipientId + ":" + mail.id();
-    var ledger = new UnifiedGameLedgerRepository(
-        conn, 0x3097, "orphan-mail:" + recipientId + ":" + mail.id());
-    if (mail.gold() > 0) {
-      ledger.forfeitToOrphanEscrow(source, "GOLD", mail.gold());
-    }
-    if (dia > 0L) {
-      ledger.forfeitToOrphanEscrow(source, "DIA", dia);
-    }
-    for (EscrowedItemSpec spec : heldItems) {
-      ledger.forfeitToOrphanEscrow(
-          source, UnifiedGameLedgerRepository.item(spec.itemId()), spec.itemUid(), spec.stackCount());
-    }
+    OrdinaryMailJournal.forfeited(
+        conn, recipientId, mail.id(), unsettled,
+        "ordinary-mail:refund:" + recipientId + ":" + mail.id());
   }
 
   static void validateSendArgs(
