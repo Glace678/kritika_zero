@@ -76,12 +76,7 @@ final class GameStartupData {
       CompletableFuture<QuestRuntimeDao> quests = null;
       CompletableFuture<GameContext> context = null;
       try {
-        database.applySchema();
-        org.jfzr.balance.SoloQuality.activate(database);
-        EquipmentMigration.apply(database, config.resourceRoot());
-        GameplayMigration.apply(database, config.resourceRoot());
-        FeatureSchema.apply(database, config.effectiveResourceRoot());
-        MonsterLootSync.purgeExpiredCharactersSafely(database);
+        initializeDatabase(database, config);
         // The quest index reads only committed migrated catalog rows. No session or listener exists yet.
         quests = CompletableFuture.supplyAsync(() -> questLoader.apply(database), reader);
         // Immutable combat books read only committed static catalogs. They do not depend on
@@ -98,6 +93,28 @@ final class GameStartupData {
         throw failure;
       }
     }
+  }
+
+  private static void initializeDatabase(Database database, ServerConfig config) {
+    long start = System.nanoTime();
+    database.applySchema();
+    long schema = System.nanoTime();
+    org.jfzr.balance.SoloQuality.activate(database);
+    EquipmentMigration.apply(database, config.resourceRoot());
+    long equipment = System.nanoTime();
+    GameplayMigration.apply(database, config.resourceRoot());
+    long gameplay = System.nanoTime();
+    FeatureSchema.apply(database, config.effectiveResourceRoot());
+    long features = System.nanoTime();
+    MonsterLootSync.purgeExpiredCharactersSafely(database);
+    long done = System.nanoTime();
+    log.info("[startup/sqlite] schema_ms={} equipment_ms={} gameplay_ms={} features_ms={} cleanup_ms={}",
+        milliseconds(start, schema), milliseconds(schema, equipment), milliseconds(equipment, gameplay),
+        milliseconds(gameplay, features), milliseconds(features, done));
+  }
+
+  private static long milliseconds(long start, long end) {
+    return java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(end - start);
   }
 
   private static void rollbackOpenGameData(

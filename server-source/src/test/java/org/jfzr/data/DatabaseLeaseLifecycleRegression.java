@@ -72,9 +72,34 @@ public final class DatabaseLeaseLifecycleRegression {
 
   private static void verifySchemaLifecycle(Path root) throws Exception {
     verifyApplySchemaWaitsForConcurrentWriteLock(root.resolve("apply-schema-lock.db"));
+    verifyLegacyNamesAndCatalogView(root.resolve("legacy-names-and-view.db"));
     verifyApplySchemaRollbackAndLeaseCleanupOnFailure(root.resolve("apply-schema-rollback.db"));
     verifyCorruptConstructorDoesNotLeakTerminationListener(root.resolve("corrupt-ctor.db"));
     verifyFailedOpenDoesNotLeakTurnOrTerminationListener(root);
+  }
+
+  private static void verifyLegacyNamesAndCatalogView(Path file) throws Exception {
+    try (var db = new Database(file.toString())) {
+      prepareLegacyCharacterSchema(db);
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("INSERT INTO game_character(account_id,slot_index,name) VALUES"
+            + "(1,0,'SampleSage'),(1,1,'samplesage')");
+        sql.execute("CREATE VIEW Skill AS SELECT 'ACTIVE' AS SkillType, 'Ready' AS ActionListInfo_StartActionId");
+      }
+      db.applySchema();
+      expect(hasIndex(db, "idx_character_active_name"), "case-sensitive names must remain indexed");
+      expect(!hasIndex(db, "idx_character_active_name_nocase"), "existing case variants must both survive");
+      expect(!hasIndex(db, "idx_p22_skill_active_start"), "a read-only catalog view cannot be indexed");
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        expect(sql.executeUpdate("UPDATE game_character SET delete_at='archived' WHERE slot_index=1") == 1,
+            "the second synthetic record must still exist");
+        sql.execute("DROP VIEW Skill");
+        sql.execute("CREATE TABLE Skill(SkillType TEXT,ActionListInfo_StartActionId TEXT)");
+      }
+      db.applySchema();
+      expect(hasIndex(db, "idx_character_active_name_nocase"), "resolved active names should gain the index");
+      expect(hasIndex(db, "idx_p22_skill_active_start"), "a real catalog of the same name must now gain its index");
+    }
   }
 
   private static void verifyNormalEventLoopReuse(Path dbFile) throws Exception {

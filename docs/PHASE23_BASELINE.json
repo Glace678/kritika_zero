@@ -1021,5 +1021,167 @@
       "B": true
     },
     "M13_pass": false
+  },
+  "cp016_owned_components": {
+    "receipt_sha256": {
+      "cp016-sqlite-migration-pairs/run.json": "e8d739c97559cb9db98a2811376a29ccf6f23affb435df3c8b88f846c27b23af",
+      "cp016-native-compatible-and-feature/run.json": "aced4d5f30b874a7454cecdff52961f04ae5a7ab3deb583ca2a0709f1786b799",
+      "cp016-localization-3pairs/run.json": "6f0fb322757ed22a4612b590ebf7556b91329cd90a7f51be736ce7353a1480f3",
+      "cp016-csharp-resource-fixes/settings-gui.json": "7887c6a05d4e0c65442457f94c8addec4cc49210259b7bc50e682561feb642a5",
+      "cp016-csharp-resource-fixes/run.json": "55f949c260fe019c626a06689fe032f61cb05fb1bbba017526ba40f43f8e6272",
+      "cp016-ordinary-jdk/run.json": "0c07e1e850fb813e5f975265c76514675bee7eed13156b2b69324c34ff7bd230",
+      "cp016-native-main-and-feature/run.json": "eb9166112061046e9273a01837f24a010158e509c4addb133d99e5f8028ba32a",
+      "cp016-font-residual-audit.json": "0a3654220c158d127e4168045aa0422995be5e9f0bc73691a902d792b58d7ecf",
+      "cp016-locale-readback-memory/run.json": "3e2037c4da1231e210c4b4b0dfe661b05ec4dd72abf3d56b0f901132664b9fe8"
+    },
+    "scope": "Separate ordinary Windows components. These do not replace the frozen launch/steady RSS/connected-client gates.",
+    "sqlite_migration_ms": {
+      "comparison": "Three alternating CP015/current pairs; static catalog SQLite backup includes committed WAL; no actors. Isolated components, not launcher.",
+      "medians": {
+        "stock": {
+          "open": 2860.4986,
+          "schema": 90.0312,
+          "equipment": 604.7249,
+          "gameplay": 2106.5832,
+          "features": 57.1029
+        },
+        "candidate": {
+          "open": 2991.573,
+          "schema": 95.3323,
+          "equipment": 225.5327,
+          "gameplay": 2592.556,
+          "features": 93.9095
+        }
+      },
+      "schema_objects_unchanged": true,
+      "catalogs_and_empty_actors_unchanged": true,
+      "complete_java_and_targeted_steps": {
+        "build-entire-production": 0,
+        "javac-all-owned": 0,
+        "schema-before": 0,
+        "schema-after": 0,
+        "binding-after": 0,
+        "constructor-rollback": 0,
+        "drop-after": 0
+      }
+    },
+    "localization": {
+      "method": "Full real locale XML, three normal inline-overlay CLI pairs comparing approved syntax and text-identical one-pass scans.",
+      "median_wall_s": {
+        "stock": 5.011869,
+        "candidate": 4.609726
+      },
+      "output_bytes": 35586867,
+      "original_entries": 292721,
+      "total_entries": 293409,
+      "output_sha256": "8d86bd8b5f1bdddaa3c9668c8674b6673e33a9278dc9a6e0c97679f9eb3dc011",
+      "six_outputs_identical": true,
+      "exit_codes": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "remaining_original_literal_boxes": 36,
+      "strict_acceptance": false
+    },
+    "native_components": {
+      "source_refs": {
+        "compatible_main": "170e164b8e590ed1affe6875a4d270fb99d1547d",
+        "feature": "f9c7f20ce24c53ebb85bf9cd00aca5d9577821bf"
+      },
+      "comparison": "Unmodified client main does not compile sweep.hpp duplicate constants. Compatible baseline deletes only the three repeated declarations. Branch compiled without a baseline-only correction. Six native runs total.",
+      "world_frames_substeps_control_allocs_equal_snapshots": [
+        [
+          72,
+          288,
+          1,
+          0,
+          72
+        ],
+        [
+          72,
+          288,
+          1,
+          0,
+          72
+        ],
+        [
+          72,
+          288,
+          1,
+          0,
+          72
+        ],
+        [
+          72,
+          288,
+          1,
+          0,
+          72
+        ],
+        [
+          72,
+          288,
+          1,
+          0,
+          72
+        ],
+        [
+          72,
+          288,
+          1,
+          0,
+          72
+        ]
+      ],
+      "hoa16": {
+        "format_channels_hz_frames_bytes_per_sample": [
+          16,
+          48000,
+          48000,
+          2
+        ],
+        "distinct_channels": 16,
+        "wav_sha256_all_equal": true,
+        "wav_sha256": "6946d6969b9497d9c4982e4eb5432992fef53d444abf58927d8e2dd6886a98d8",
+        "software_measurement_only": true
+      },
+      "caption_frames_labels_rooms": [
+        288,
+        64,
+        2
+      ],
+      "caption_spikes_at_least_15us": {
+        "compatible_main": [
+          3,
+          3,
+          1
+        ],
+        "feature": [
+          3,
+          4,
+          1
+        ]
+      },
+      "M19_zero_spikes": false,
+      "address32_scope": "Windows x86 reservation and touch only; not a thermal or 1000-frame queue gate."
+    },
+    "native_ui": {
+      "both_csc_output_sha256": {
+        "KritikaGM.exe": "2fc82eea07d8e09da66c574494a1823ee921b41627c499acc3a6abf41b4a20c4",
+        "KritikaLauncher.exe": "7b4a06367e7ae07391aa6dca97e85d2beb0ea1e30c3ff3e586e0fd12cfdf79c4"
+      },
+      "normal_entry": "KritikaLauncher.exe --settings, all 42 shipping profiles unmodified",
+      "shipping_profiles_count": 42,
+      "shipping_profiles_sha256": "a3d485d05a85fbe8c5da4c64309792f4e3792b0990e15d49bf65a2a128efff3a",
+      "owned_modal": "L153_PROFILE_TAMPERED: p9/physx-120.xml",
+      "settings_ui_reached": false,
+      "window_closed_normally_without_changes": true,
+      "screen_capture_usable": false,
+      "GM_UI_verified": false
+    }
   }
 }

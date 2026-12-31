@@ -6,8 +6,6 @@
 
 package org.jfzr.data;
 
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -437,161 +435,12 @@ public final class Database implements AutoCloseable {
   }
 
   public void applySchema() {
-    String text;
-    try (InputStream input = Database.class.getResourceAsStream("/schema.sql")) {
-      if (input == null) {
-        throw new IllegalStateException("classpath \u4e0a\u627e\u4e0d\u5230 schema.sql");
-      }
-
-      text = new String(input.readAllBytes(), StandardCharsets.UTF_8);
-    } catch (Exception currentFailure) {
-      throw new IllegalStateException("\u8bfb\u53d6 schema.sql \u5931\u8d25", currentFailure);
-    }
-
-    applySchemaSql(text);
+    DatabaseSchema.install(this);
     serverSchemaApplied = true;
-    log.info("schema \u5df2\u5e94\u7528");
   }
 
   void applySchemaSql(String text) {
-    try (Connection connection = open();
-        org.jfzr.feature.WriteTxn txn = new org.jfzr.feature.WriteTxn(connection)) {
-      installSchema(connection, text);
-      txn.commit();
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("\u5e94\u7528 schema \u5931\u8d25", sqlFailure);
-    }
-  }
-
-  private static void installSchema(Connection connection, String text) throws SQLException {
-    try (Statement statement = connection.createStatement()) {
-      for (String sql : splitStatements(text)) {
-        statement.execute(sql);
-      }
-
-      // Fresh/minimal probe databases may not have imported SDB tables yet.
-      var characterColumns = catalogColumns(connection, "game_character");
-      if (!characterColumns.isEmpty() && !characterColumns.contains("delete_at")) {
-        statement.execute("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
-      }
-      ensureCatalogIndex(
-          connection,
-          "game_character",
-          java.util.Set.of("name", "delete_at"),
-          "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name"
-              + " ON game_character(name) WHERE delete_at IS NULL");
-      ensureCaseInsensitiveActiveCharacterNameIndex(connection);
-      org.jfzr.data.sdb.SdbParentTables.repair(connection);
-      installCatalogIndexes(connection, statement);
-    }
-  }
-
-  private static void installCatalogIndexes(Connection connection, Statement statement)
-      throws SQLException {
-    // Fresh/minimal probe databases may not have imported SDB tables yet.
-    ensureCatalogIndex(connection, "Npc",
-        java.util.Set.of("id", "_parent_type", "row_id"),
-        "CREATE INDEX IF NOT EXISTS idx_p22_npc_vital_identity ON Npc"
-            + "(Id,CASE WHEN COALESCE(_parent_type,'')='' THEN 0 ELSE 1 END,row_id)");
-    ensureCatalogIndex(
-        connection,
-        "ClassInfo",
-        java.util.Set.of("classtype"),
-        "CREATE INDEX IF NOT EXISTS idx_track4_class_type_numeric ON ClassInfo(CAST(ClassType AS"
-            + " INTEGER))");
-    ensureCatalogIndex(
-        connection,
-        "Sector",
-        java.util.Set.of("_parent_table", "_parent_row_id", "id"),
-        "CREATE INDEX IF NOT EXISTS idx_track4_sector_parent_id ON"
-            + " Sector(_parent_table,_parent_row_id,Id)");
-    ensureCatalogIndex(
-        connection,
-        "Projectile",
-        java.util.Set.of("skillids", "id", "attackpowerrate"),
-        "CREATE INDEX IF NOT EXISTS idx_p22_projectile_skill_rate ON"
-            + " Projectile(SkillIds,Id,AttackPowerRate)"
-            + " WHERE SkillIds IS NOT NULL AND AttackPowerRate IS NOT NULL");
-    ensureCatalogIndex(
-        connection,
-        "Skill",
-        java.util.Set.of("actionlistinfo_startactionid", "skilltype"),
-        "CREATE INDEX IF NOT EXISTS idx_p22_skill_active_start ON"
-            + " Skill(ActionListInfo_StartActionId) WHERE SkillType='ACTIVE'");
-    ensureCatalogIndex(connection, "FixedNpc",
-        java.util.Set.of("_parent_table", "_parent_row_id", "_ordinal", "row_id"),
-        "CREATE INDEX IF NOT EXISTS idx_p22_fixednpc_numeric_parent ON FixedNpc"
-            + "(_parent_table,CAST(_parent_row_id AS INTEGER),CAST(_ordinal AS INTEGER),row_id)");
-    ensureCatalogIndex(connection, "FixedNpcByQuest",
-        java.util.Set.of("_parent_table", "_parent_row_id", "_ordinal", "row_id"),
-        "CREATE INDEX IF NOT EXISTS idx_p22_fixedquest_numeric_parent ON FixedNpcByQuest"
-            + "(_parent_table,CAST(_parent_row_id AS INTEGER),CAST(_ordinal AS INTEGER),row_id)");
-    // Both indexes are derived solely from immutable authored fields; no role data is read.
-    var questColumns = catalogColumns(connection, "Quest");
-    if (questColumns.contains("id")) {
-      ensureQuestMembershipIndex(statement, questColumns, "StageIds", "idx_quest_stage_members");
-      ensureQuestMembershipIndex(statement, questColumns,
-          "AcceptCondition_PrecedingQuests", "idx_quest_prerequisite_members");
-    }
-  }
-
-  private static void ensureCaseInsensitiveActiveCharacterNameIndex(Connection connection)
-      throws SQLException {
-    if (!catalogColumns(connection, "game_character").containsAll(java.util.Set.of("name", "delete_at"))) {
-      return;
-    }
-    String conflictSql =
-        "SELECT LOWER(name), COUNT(*) FROM game_character WHERE delete_at IS NULL "
-            + "GROUP BY LOWER(name) HAVING COUNT(*) > 1 LIMIT 1";
-    try (Statement statement = connection.createStatement();
-        ResultSet rows = statement.executeQuery(conflictSql)) {
-      if (rows.next()) {
-        log.warn(
-            "跳过创建 idx_character_active_name_nocase：检测到存量活跃角色大小写重名冲突"
-                + " (sample='{}', count={})，增量冲突仍由应用层 LOWER(name) 查重拦截",
-            rows.getString(1),
-            rows.getInt(2));
-        return;
-      }
-      statement.execute(
-          "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name_nocase"
-              + " ON game_character(LOWER(name)) WHERE delete_at IS NULL");
-    }
-  }
-
-  private static void ensureCatalogIndex(
-      Connection inputConnection, String fixedTable, java.util.Set<String> needed, String sql)
-      throws SQLException {
-    if (catalogColumns(inputConnection, fixedTable).containsAll(needed)) {
-      try (Statement localStatement = inputConnection.createStatement()) {
-        localStatement.execute(sql);
-      }
-    }
-  }
-
-  private static java.util.Set<String> catalogColumns(Connection inputConnection, String fixedTable)
-      throws SQLException {
-    var found = new java.util.HashSet<String>();
-    // A partial test catalog may be a read-only view. Only real tables can be indexed.
-    String sql = "SELECT lower(p.name) FROM sqlite_schema s, pragma_table_info(s.name) p"
-        + " WHERE s.type='table' AND s.name=? COLLATE NOCASE";
-    try (var query = inputConnection.prepareStatement(sql)) {
-      query.setString(1, fixedTable);
-      try (var rows = query.executeQuery()) {
-        while (rows.next()) {
-          found.add(rows.getString(1));
-        }
-      }
-    }
-    return found;
-  }
-
-  private static void ensureQuestMembershipIndex(
-      Statement statement, java.util.Set<String> columns, String field, String name) throws SQLException {
-    if (columns.contains(field.toLowerCase(java.util.Locale.ROOT))) {
-      statement.execute("CREATE INDEX IF NOT EXISTS " + name + " ON Quest(instr(" + field
-          + ",'|')," + field + " COLLATE NOCASE,Id)");
-    }
+    DatabaseSchema.applySql(this, text);
   }
 
   static List<String> splitStatements(String sql) {
