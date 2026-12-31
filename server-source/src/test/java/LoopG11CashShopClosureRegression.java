@@ -1979,6 +1979,110 @@ public final class LoopG11CashShopClosureRegression {
     }
   }
 
+  private static void verifyBattlePassDirectOfferWhitelist(Path dir) throws Exception {
+    Path dbPath = dir.resolve("battle_pass_direct_whitelist.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedBattlePassDirectWhitelistDb(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session alice = makeSession(501, 1L, "BpAlice");
+      Session bob = makeSession(502, 2L, "BpBob");
+
+      // 反例：非战令直购商品（含关联表 104100402 及同 OID 碰撞的 cash_product 行）均必须 fail-closed 拒绝
+      for (long badOid : new long[] {104100701L, 104100101L, 104100802L, 104100402L}) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        P12EconomyService.handleWave2(dao, 501, alice, "CashShopSystem",
+            new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS,
+                new PacketWriter().u32(badOid).toByteArray()), out);
+        check(Integer.valueOf(1).equals(out.get("Result")),
+            "0xE58D 拒绝非战令直购商品 oid=" + badOid);
+        check(Integer.valueOf(0).equals(out.get("OidProduct")),
+            "0xE58D 拒绝时返回 OidProduct=0 (oid=" + badOid + ")");
+      }
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1000L,
+          "0xE58D 拒绝非战令直购商品后点券余额保持 1000");
+      check(dao.countTableRows("p12_cashshop_entitlement", 501) == 0,
+          "0xE58D 拒绝非战令直购商品后不写入权益表");
+      check(queryLong(db, "SELECT COUNT(*) FROM battle_pass_progress WHERE character_id=501") == 0L,
+          "0xE58D 拒绝非战令直购商品后不解锁战令进度");
+
+      // 正例 1：direct_purchase_product 无该 OID 时回退至 cash_product 白名单战令商品
+      Map<String, Object> cashOk = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 501, alice, "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS,
+              new PacketWriter().u32(9051L).toByteArray()), cashOk);
+      check(Integer.valueOf(9051).equals(cashOk.get("OidProduct")),
+          "0xE58D 回退 cash_product 合法战令商品成功返回 OidProduct=9051");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 320L,
+          "0xE58D 回退 cash_product 按原价 680 扣款");
+      check(dao.countTableRows("p12_cashshop_entitlement", 501) == 1,
+          "0xE58D 回退 cash_product 写入 1 条战令权益");
+      check(queryLong(db, "SELECT max_unlocked_grade FROM battle_pass_progress WHERE character_id=501 AND season_id='S1'") == 2L,
+          "0xE58D 回退 cash_product 解锁付费战令档位");
+      check(queryLong(db, "SELECT royal_unlocked FROM battle_pass_progress WHERE character_id=501 AND season_id='S1'") == 1L,
+          "0xE58D 回退 cash_product 解锁皇家战令");
+
+      // 正例 2：direct_purchase_product 显式标注 BATTLE_PASS / battle_pass_* 白名单的直购战令商品
+      Map<String, Object> directOk = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 502, bob, "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS,
+              new PacketWriter().u32(9052L).toByteArray()), directOk);
+      check(Integer.valueOf(9052).equals(directOk.get("OidProduct")),
+          "0xE58D 直购白名单战令商品成功返回 OidProduct=9052");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=2") == 120L,
+          "0xE58D 直购白名单战令按原价 880 扣款");
+      check(dao.countTableRows("p12_cashshop_entitlement", 502) == 1,
+          "0xE58D 直购白名单战令写入 1 条战令权益");
+      check(queryLong(db, "SELECT max_unlocked_grade FROM battle_pass_progress WHERE character_id=502 AND season_id='S1'") == 2L,
+          "0xE58D 直购白名单战令解锁付费档位");
+      check(queryLong(db, "SELECT royal_unlocked FROM battle_pass_progress WHERE character_id=502 AND season_id='S1'") == 1L,
+          "0xE58D 直购白名单战令解锁皇家战令");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void seedBattlePassDirectWhitelistDb(Database db) throws Exception {
+    exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+        + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+        + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
+        + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
+    exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+        + " category TEXT DEFAULT '', price_point INTEGER, discount_price INTEGER DEFAULT 0,"
+        + " on_shelf INTEGER, is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0,"
+        + " usable_class INTEGER DEFAULT 0, is_buyable_vip INTEGER DEFAULT 0,"
+        + " sale_period_start TEXT DEFAULT '', sale_period_end TEXT DEFAULT '',"
+        + " limit_week TEXT DEFAULT '', limit_time TEXT DEFAULT '',"
+        + " purchase_limit INTEGER DEFAULT 0, account_max_quantity INTEGER DEFAULT 0,"
+        + " sold_count INTEGER DEFAULT 0, limit_product_count INTEGER DEFAULT 0)");
+    exec(db, "CREATE TABLE battle_pass_progress(character_id INTEGER NOT NULL, season_id TEXT NOT NULL,"
+        + " current_level INTEGER NOT NULL DEFAULT 1, current_exp INTEGER NOT NULL DEFAULT 0,"
+        + " unlocked_step INTEGER NOT NULL DEFAULT 1, max_unlocked_grade INTEGER NOT NULL DEFAULT 1,"
+        + " royal_unlocked INTEGER NOT NULL DEFAULT 0, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+        + " PRIMARY KEY(character_id, season_id))");
+    seedOfficialDirectCatalog(db);
+    exec(db, "INSERT INTO account VALUES(1,'BpAlice',1000,0),(2,'BpBob',1000,0)");
+    exec(db, "INSERT INTO game_character VALUES"
+        + "(501,1,'BpAlice',1,10000,0,NULL,'now'),(502,2,'BpBob',1,10000,0,NULL,'now')");
+    // cash_product 同时放置碰撞 OID(104100701) 与合法战令 OID(9051)，验证直购命中非白名单时不回退
+    exec(db, "INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable) VALUES"
+        + "('battle_pass_shadow_104100701',104100701,'BATTLE_PASS',100,1,1),"
+        + "('battle_pass_s1_official',9051,'BATTLE_PASS',680,1,1)");
+    exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,item_count,usable_class,"
+        + "price,discount_price,category,expire_product,kpoint_limit,account_max_quantity,purchase_interval,"
+        + "sale_period_micros,is_refundable,is_presentable,is_cash_usable,is_kpoint_usable,is_mileage_usable,"
+        + "is_gold_usable,is_relation_sort_desc,product_type,product_tag,limit_product_count,sold_count,"
+        + "order_category,limit_week,limit_time,is_buyable_vip,enabled,source_sha256,source) VALUES"
+        + "(9052,'battle_pass_direct_s1','赛季战令直购包',1,0,880,880,'BATTLE_PASS',0,0,0,0,"
+        + "271389657600000000,0,0,1,0,0,0,0,1,0,0,0,1,'','',0,1,'test-sha','test')");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-cashshop-closure-");
     Path dbPath = dir.resolve("closure.db");
@@ -2002,6 +2106,7 @@ public final class LoopG11CashShopClosureRegression {
       verifyDirectCatalogClosure(dir);
       verifyStockDiscountAndWindowGuards(dir);
       verifyPointRebateLedgerClosure(dir);
+      verifyBattlePassDirectOfferWhitelist(dir);
 
       seedUnifiedPrecheckSchema(unifiedDb);
       verifyUnifiedPrecheckAndBatchConstraints(unifiedDb);
