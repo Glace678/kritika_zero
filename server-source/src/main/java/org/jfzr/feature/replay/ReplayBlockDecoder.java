@@ -7,6 +7,7 @@ package org.jfzr.feature.replay;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -43,20 +44,43 @@ public final class ReplayBlockDecoder {
   public static DecodedReplay decode(Path archive, Path compressor) throws IOException {
     Objects.requireNonNull(archive, "archive path required");
     Objects.requireNonNull(compressor, "compressor path required");
-    if (!Files.isRegularFile(archive)) {
-      throw new IOException("kd2 archive file not found");
-    }
-    long fileSize = Files.size(archive);
+    Path validated = validateArchiveFile(archive);
+    long fileSize = Files.size(validated);
     if (fileSize < HEADER_BYTES + 4L || fileSize > MAX_ARCHIVE_BYTES) {
       throw new IOException("kd2 archive size out of bounds");
     }
     Path scratch = Files.createTempDirectory("p18-decode-");
     try {
       var zstd = new ReplayCompression(compressor, scratch);
-      return decodeWithCompression(archive, fileSize, zstd);
+      return decodeWithCompression(validated, fileSize, zstd);
     } finally {
       cleanupScratch(scratch);
     }
+  }
+
+  private static Path validateArchiveFile(Path archive) throws IOException {
+    Path normalized = archive.toAbsolutePath().normalize();
+    Path parent = normalized.getParent();
+    Path fileName = normalized.getFileName();
+    if (parent == null
+        || fileName == null
+        || Files.isSymbolicLink(parent)
+        || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("kd2 archive parent must be a real directory");
+    }
+    if (Files.isSymbolicLink(archive)
+        || Files.isSymbolicLink(normalized)
+        || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("kd2 archive file not found or symlink rejected");
+    }
+    Path realParent = parent.toRealPath();
+    Path resolved = realParent.resolve(fileName).normalize();
+    if (!realParent.equals(resolved.getParent())
+        || Files.isSymbolicLink(resolved)
+        || !Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("kd2 archive file not found or symlink rejected");
+    }
+    return resolved;
   }
 
   private static DecodedReplay decodeWithCompression(

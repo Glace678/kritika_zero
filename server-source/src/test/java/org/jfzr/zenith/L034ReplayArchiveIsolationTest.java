@@ -9,9 +9,16 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
+import org.jfzr.feature.replay.ReplayBlockDecoder;
 
 public final class L034ReplayArchiveIsolationTest {
   private L034ReplayArchiveIsolationTest() {}
@@ -20,10 +27,14 @@ public final class L034ReplayArchiveIsolationTest {
     Path root = Files.createTempDirectory("l034-replay-isolation-");
     try {
       Path fastZstd = writeFastZstd(root);
+      Path roundTripZstd = writeRoundTripZstd(root);
       testSymlinkTargetsRejected(root, fastZstd);
       testSymlinkDirectoryRejected(root, fastZstd);
       testReplayIdValidation(root, fastZstd);
+      testReadSideSymlinkIsolation(root, roundTripZstd);
+      testReadArchiveInRootTraversalRejected(root, roundTripZstd);
       testDirectoryQuotaAndLruEviction(root, fastZstd);
+      testConcurrentSealQuotaEnforcement(root, fastZstd);
       testTrailerIncludedInArchiveLimit(root);
       testSealFailureCleanupWithoutTryWithResources(root, fastZstd);
       System.out.println("L034_REPLAY_ARCHIVE_ISOLATION_OK");
@@ -34,7 +45,26 @@ public final class L034ReplayArchiveIsolationTest {
 
   private static Path writeFastZstd(Path root) throws IOException {
     Path script = root.resolve("fast-zstd.sh");
-    Files.writeString(script, "#!/bin/sh\nprintf 'ZSTD_PAYLOAD_BLOCK_0123456789'\n", StandardCharsets.UTF_8);
+    Files.writeString(
+        script,
+        "#!/bin/sh\nprintf '\\050\\265\\057\\375ZSTD_PAYLOAD_BLOCK_0123456789'\n",
+        StandardCharsets.UTF_8);
+    Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
+    return script;
+  }
+
+  private static Path writeRoundTripZstd(Path root) throws IOException {
+    Path script = root.resolve("roundtrip-zstd.sh");
+    String body =
+        "#!/bin/sh\n"
+            + "for arg in \"$@\"; do\n"
+            + "  if [ \"$arg\" = \"-d\" ]; then\n"
+            + "    exec tail -c +5 \"$5\"\n"
+            + "  fi\n"
+            + "done\n"
+            + "printf '\\050\\265\\057\\375'\n"
+            + "exec cat \"$6\"\n";
+    Files.writeString(script, body, StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
     return script;
   }
@@ -49,10 +79,11 @@ public final class L034ReplayArchiveIsolationTest {
             + "if [ -f \"" + counter + "\" ]; then c=$(cat \"" + counter + "\"); fi\n"
             + "c=$((c + 1))\n"
             + "printf '%s' \"$c\" > \"" + counter + "\"\n"
+            + "printf '\\050\\265\\057\\375'\n"
             + "if [ \"$c\" -le " + firstBlocks + " ]; then\n"
-            + "  head -c " + firstSize + " /dev/zero\n"
+            + "  head -c " + (firstSize - 4) + " /dev/zero\n"
             + "else\n"
-            + "  head -c " + lastSize + " /dev/zero\n"
+            + "  head -c " + (lastSize - 4) + " /dev/zero\n"
             + "fi\n";
     Files.writeString(script, body, StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
@@ -163,6 +194,179 @@ public final class L034ReplayArchiveIsolationTest {
 
     Path maxLenResolved = MatchReplayArchiveService.resolveReplayPath(archiveDir, "a".repeat(96));
     assertTrue(realRoot.equals(maxLenResolved.getParent()), "96-char replayId must be allowed");
+  }
+
+  private static void testReadSideSymlinkIsolation(Path root, Path roundTripZstd) throws Exception {
+    Path archiveDir = Files.createDirectory(root.resolve("read-sym-archive"));
+    Path outsideDir = Files.createDirectory(root.resolve("read-sym-outside"));
+
+    Path outsideSecret = writeArchiveWithHp(outsideDir.resolve("secret.kd2"), roundTripZstd, 77777);
+    Path insideArchive = writeControlledArchiveWithHp(archiveDir, "inside_ok", roundTripZstd, 12345);
+
+    ReplayBlockDecoder.DecodedReplay direct =
+        MatchReplayArchiveService.readArchive(insideArchive, roundTripZstd);
+    assertTrue(direct.frames()[0][0][5] == 12345, "readArchive must decode valid regular archive");
+    ReplayBlockDecoder.DecodedReplay byId =
+        MatchReplayArchiveService.readArchiveInRoot(archiveDir, "inside_ok", roundTripZstd);
+    assertTrue(byId.frames()[0][0][5] == 12345, "readArchiveInRoot must decode valid replayId");
+    ReplayBlockDecoder.DecodedReplay bySuffix =
+        MatchReplayArchiveService.readArchiveInRoot(archiveDir, "inside_ok.kd2", roundTripZstd);
+    assertTrue(bySuffix.frames()[0][0][5] == 12345, "readArchiveInRoot must accept .kd2 suffix");
+
+    Path symlinkKd2 = archiveDir.resolve("escape_secret.kd2");
+    Files.createSymbolicLink(symlinkKd2, outsideSecret);
+    expectIoException(
+        "readArchive must reject symlink pointing outside archive root",
+        () -> MatchReplayArchiveService.readArchive(symlinkKd2, roundTripZstd));
+    expectIoException(
+        "readArchiveInRoot must reject symlink pointing outside archive root",
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveDir, "escape_secret", roundTripZstd));
+
+    Path linkDir = root.resolve("read-sym-link-dir");
+    Files.createSymbolicLink(linkDir, archiveDir);
+    expectIoException(
+        "readArchive must reject archive accessed via symlink parent dir",
+        () -> MatchReplayArchiveService.readArchive(linkDir.resolve("inside_ok.kd2"), roundTripZstd));
+    expectIoException(
+        "readArchiveInRoot must reject symlink archive root",
+        () -> MatchReplayArchiveService.readArchiveInRoot(linkDir, "inside_ok", roundTripZstd));
+
+    Files.createDirectory(archiveDir.resolve("dir_not_file.kd2"));
+    expectIoException(
+        "readArchiveInRoot must reject directory target",
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveDir, "dir_not_file", roundTripZstd));
+    expectIoException(
+        "readArchiveInRoot must reject missing archive",
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveDir, "does_not_exist", roundTripZstd));
+  }
+
+  private static void testReadArchiveInRootTraversalRejected(Path root, Path roundTripZstd)
+      throws Exception {
+    Path archiveDir = Files.createDirectory(root.resolve("read-traversal-archive"));
+    writeArchiveWithHp(root.resolve("secret.kd2"), roundTripZstd, 77777);
+    List<String> invalidIds = List.of(
+        "",
+        ".",
+        "..",
+        ".kd2",
+        "../secret",
+        "..\\secret",
+        "../../etc/passwd",
+        "sub/a",
+        "sub\\a",
+        "null\0byte",
+        "mid..dots",
+        "a".repeat(97),
+        "bad name",
+        "semi;colon");
+
+    expectIoException(
+        "readArchiveInRoot must reject null replayId",
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveDir, null, roundTripZstd));
+    for (String bad : invalidIds) {
+      expectIoException(
+          "readArchiveInRoot must reject invalid replayId: " + bad,
+          () -> MatchReplayArchiveService.readArchiveInRoot(archiveDir, bad, roundTripZstd));
+    }
+  }
+
+  private static void testConcurrentSealQuotaEnforcement(Path root, Path zstd) throws Exception {
+    Path probeDir = Files.createDirectory(root.resolve("concurrent-probe"));
+    long singleSize = Files.size(writeControlledArchive(probeDir, "probe", zstd, 100_000L, 10));
+
+    Path fileLimitDir = Files.createDirectory(root.resolve("concurrent-file-limit"));
+    long generousBytes = singleSize * 16L;
+    runConcurrentSeals(fileLimitDir, zstd, 8, generousBytes, 2);
+    long remainingFiles = countRegularKd2Files(fileLimitDir);
+    long remainingBytes = totalKd2Bytes(fileLimitDir);
+    assertTrue(
+        remainingFiles >= 1 && remainingFiles <= 2,
+        "8 concurrent seals with maxFiles=2 must leave <= 2 files, got " + remainingFiles);
+    assertTrue(
+        remainingBytes <= generousBytes,
+        "8 concurrent seals must stay within byte quota, got " + remainingBytes);
+    assertTrue(
+        countTempRecordDirs(fileLimitDir) == 0,
+        "8 concurrent seals must leave zero .p18-record-* temp dirs");
+
+    Path byteLimitDir = Files.createDirectory(root.resolve("concurrent-byte-limit"));
+    long twoArchiveBytes = singleSize * 2L + 10L;
+    runConcurrentSeals(byteLimitDir, zstd, 8, twoArchiveBytes, 16);
+    long byteLimitedFiles = countRegularKd2Files(byteLimitDir);
+    long byteLimitedBytes = totalKd2Bytes(byteLimitDir);
+    assertTrue(
+        byteLimitedBytes <= twoArchiveBytes,
+        "8 concurrent seals with byte quota must stay <= " + twoArchiveBytes + ", got " + byteLimitedBytes);
+    assertTrue(
+        byteLimitedFiles >= 1 && byteLimitedFiles <= 2,
+        "8 concurrent seals with 2x byte quota must leave <= 2 files, got " + byteLimitedFiles);
+    assertTrue(
+        countTempRecordDirs(byteLimitDir) == 0,
+        "8 concurrent byte-limited seals must leave zero .p18-record-* temp dirs");
+  }
+
+  private static void runConcurrentSeals(
+      Path archiveDir, Path zstd, int threads, long maxBytes, int maxFiles) throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch go = new CountDownLatch(1);
+    List<Future<Path>> futures = new ArrayList<>(threads);
+    try {
+      for (int i = 0; i < threads; i++) {
+        final String replayId = "concurrent_" + i;
+        futures.add(
+            pool.submit(
+                () -> {
+                  int[][] sample = new int[1][11];
+                  try (var archive =
+                      MatchReplayArchiveService.openInRoot(
+                          archiveDir,
+                          replayId,
+                          zstd,
+                          MatchReplayArchiveService.Source.AUTHORIZED_MATCH,
+                          20,
+                          1,
+                          maxBytes,
+                          maxFiles)) {
+                    archive.append(sample);
+                    ready.countDown();
+                    assertTrue(go.await(10, TimeUnit.SECONDS), "concurrent start latch timed out");
+                    return archive.seal();
+                  }
+                }));
+      }
+      assertTrue(ready.await(10, TimeUnit.SECONDS), "concurrent worker ready latch timed out");
+      go.countDown();
+      for (Future<Path> future : futures) {
+        future.get(30, TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
+      pool.awaitTermination(10, TimeUnit.SECONDS);
+    }
+  }
+
+  private static Path writeArchiveWithHp(Path target, Path zstd, int hp) throws IOException {
+    int[][] sample = new int[1][11];
+    sample[0][5] = hp;
+    try (var archive =
+        new MatchReplayArchiveService(
+            target, zstd, MatchReplayArchiveService.Source.AUTHORIZED_MATCH, 20, 1)) {
+      archive.append(sample);
+      return archive.seal();
+    }
+  }
+
+  private static Path writeControlledArchiveWithHp(
+      Path archiveDir, String replayId, Path zstd, int hp) throws IOException {
+    int[][] sample = new int[1][11];
+    sample[0][5] = hp;
+    try (var archive =
+        MatchReplayArchiveService.openInRoot(
+            archiveDir, replayId, zstd, MatchReplayArchiveService.Source.AUTHORIZED_MATCH, 20, 1)) {
+      archive.append(sample);
+      return archive.seal();
+    }
   }
 
   private static void testDirectoryQuotaAndLruEviction(Path root, Path zstd) throws Exception {
@@ -348,6 +552,20 @@ public final class L034ReplayArchiveIsolationTest {
     assertTrue(
         countTempRecordDirs(archiveDir) == 0,
         "TOCTOU seal failure without try-with-resources must leave zero .p18-record-* dirs");
+  }
+
+  private static long countRegularKd2Files(Path dir) throws IOException {
+    long count = 0L;
+    try (var entries = Files.list(dir)) {
+      for (Path p : entries.toList()) {
+        if (p.getFileName().toString().endsWith(".kd2")
+            && !Files.isSymbolicLink(p)
+            && Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+          count++;
+        }
+      }
+    }
+    return count;
   }
 
   private static long totalKd2Bytes(Path dir) throws IOException {

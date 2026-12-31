@@ -12,6 +12,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 import java.util.zip.CRC32;
 
 public final class MatchReplayArchiveService implements AutoCloseable {
@@ -24,6 +25,8 @@ public final class MatchReplayArchiveService implements AutoCloseable {
   private static final int INDEX_ENTRY_BYTES = 24;
   private static final String ARCHIVE_SUFFIX = ".kd2";
   private static final Pattern REPLAY_ID_PATTERN = Pattern.compile("[A-Za-z0-9._-]{1,96}");
+  private static final Object[] DIRECTORY_LOCKS =
+      IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
 
   public enum Source {
     CONTROLLED_FIXTURE,
@@ -78,44 +81,21 @@ public final class MatchReplayArchiveService implements AutoCloseable {
       Path archiveRoot, String replayId, Path compressor, Source source, int rate, int actors)
       throws IOException {
     return openInRoot(
-        archiveRoot,
-        replayId,
-        compressor,
-        source,
-        rate,
-        actors,
-        DEFAULT_DIRECTORY_QUOTA_BYTES,
-        DEFAULT_DIRECTORY_MAX_FILES);
+        archiveRoot, replayId, compressor, source, rate, actors,
+        DEFAULT_DIRECTORY_QUOTA_BYTES, DEFAULT_DIRECTORY_MAX_FILES);
   }
 
   public static MatchReplayArchiveService openInRoot(
-      Path archiveRoot,
-      String replayId,
-      Path compressor,
-      Source source,
-      int rate,
-      int actors,
-      long maxDirectoryBytes,
-      int maxDirectoryFiles)
+      Path archiveRoot, String replayId, Path compressor, Source source,
+      int rate, int actors, long maxDirectoryBytes, int maxDirectoryFiles)
       throws IOException {
     return new MatchReplayArchiveService(
-        archiveRoot,
-        replayId,
-        compressor,
-        source,
-        rate,
-        actors,
-        maxDirectoryBytes,
-        maxDirectoryFiles);
+        archiveRoot, replayId, compressor, source, rate, actors,
+        maxDirectoryBytes, maxDirectoryFiles);
   }
 
   public static Path resolveReplayPath(Path archiveRoot, String replayId) throws IOException {
-    String fileName = validateReplayId(replayId);
-    Path realRoot = resolveRealDirectory(archiveRoot);
-    Path candidate = realRoot.resolve(fileName).normalize();
-    if (!realRoot.equals(candidate.getParent()) || !candidate.startsWith(realRoot)) {
-      throw new IOException("replay path escapes archive root");
-    }
+    Path candidate = resolveCandidateInRoot(archiveRoot, replayId);
     if (targetExistsOrSymlink(candidate)) {
       throw new IOException("new replay target required");
     }
@@ -127,7 +107,9 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     requirePositiveBytes(maxTotalBytes);
     requirePositiveFiles(maxFiles);
     Path realRoot = resolveRealDirectory(archiveRoot);
-    return enforceDirectoryQuotaInternal(realRoot, maxTotalBytes, maxFiles);
+    synchronized (directoryLock(realRoot)) {
+      return enforceDirectoryQuotaInternal(realRoot, maxTotalBytes, maxFiles);
+    }
   }
 
   private MatchReplayArchiveService(
@@ -232,15 +214,7 @@ public final class MatchReplayArchiveService implements AutoCloseable {
         writeBlock();
       }
       writeIndexAndSync();
-      if (archiveRoot != null) {
-        long incomingBytes = Files.size(stage);
-        if (incomingBytes > directoryQuotaBytes) {
-          throw new IOException("replay archive exceeds directory quota");
-        }
-        enforceDirectoryQuotaInternal(
-            archiveRoot, directoryQuotaBytes - incomingBytes, directoryMaxFiles - 1);
-      }
-      Path published = publishStage();
+      Path published = archiveRoot != null ? sealInControlledRoot() : publishStage();
       closed = true;
       cleanup();
       return published;
@@ -248,6 +222,18 @@ public final class MatchReplayArchiveService implements AutoCloseable {
       failed = true;
       abortAfterFailure(e);
       throw e;
+    }
+  }
+
+  private Path sealInControlledRoot() throws IOException {
+    synchronized (directoryLock(archiveRoot)) {
+      long incomingBytes = Files.size(stage);
+      if (incomingBytes > directoryQuotaBytes) {
+        throw new IOException("replay archive exceeds directory quota");
+      }
+      enforceDirectoryQuotaInternal(
+          archiveRoot, directoryQuotaBytes - incomingBytes, directoryMaxFiles - 1);
+      return publishStage();
     }
   }
 
@@ -326,6 +312,16 @@ public final class MatchReplayArchiveService implements AutoCloseable {
     return ReplayBlockDecoder.decode(archive, compressor);
   }
 
+  public static ReplayBlockDecoder.DecodedReplay readArchiveInRoot(
+      Path archiveRoot, String replayId, Path compressor) throws IOException {
+    Path candidate = resolveCandidateInRoot(archiveRoot, replayId);
+    if (Files.isSymbolicLink(candidate)
+        || !Files.isRegularFile(candidate, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("replay archive not found or symlink rejected");
+    }
+    return ReplayBlockDecoder.decode(candidate, compressor);
+  }
+
   @Override
   public void close() throws IOException {
     if (closed) {
@@ -357,6 +353,20 @@ public final class MatchReplayArchiveService implements AutoCloseable {
       throw new IOException("new replay target required");
     }
     return resolved;
+  }
+
+  private static Path resolveCandidateInRoot(Path archiveRoot, String replayId) throws IOException {
+    String fileName = validateReplayId(replayId);
+    Path realRoot = resolveRealDirectory(archiveRoot);
+    Path candidate = realRoot.resolve(fileName).normalize();
+    if (!realRoot.equals(candidate.getParent()) || !candidate.startsWith(realRoot)) {
+      throw new IOException("replay path escapes archive root");
+    }
+    return candidate;
+  }
+
+  private static Object directoryLock(Path realRoot) {
+    return DIRECTORY_LOCKS[Math.floorMod(realRoot.hashCode(), DIRECTORY_LOCKS.length)];
   }
 
   private static Path resolveRealDirectory(Path archiveRoot) throws IOException {
