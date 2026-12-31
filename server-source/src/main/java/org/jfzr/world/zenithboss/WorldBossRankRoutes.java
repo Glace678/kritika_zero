@@ -204,8 +204,12 @@ public final class WorldBossRankRoutes {
       return;
     }
     WorldBossService.BossInstance inst = opt.get();
-    long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
-    overrides.put("Hp", clampedHp);
+    long encodedHp = WorldBossQueries.encodeBossHpU32(inst.currentHp(), inst.maxHp());
+    overrides.put("Hp", encodedHp);
+    if (!inst.claimableAt(now) && !hasLatestDamage && superseded) {
+      putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, encodedHp);
+      return;
+    }
     WorldBossCatalog activeCatalog = catalog != null ? catalog : loadConfiguredCatalog().orElse(null);
     if (activeCatalog == null || !activeCatalog.enabled()) {
       overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
@@ -215,15 +219,15 @@ public final class WorldBossRankRoutes {
       WorldBossService.RewardClaimResult res =
           WorldBossService.claimReward(db, inst.instanceId(), characterId, activeCatalog, now);
       if (res.claimed()) {
-        putClaimResult(overrides, WorldBossQueries.RESULT_OK, clampedHp);
+        putClaimResult(overrides, WorldBossQueries.RESULT_OK, encodedHp);
       } else if ("no_contribution".equals(res.reason()) && superseded) {
-        putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, clampedHp);
+        putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, encodedHp);
       } else {
-        putClaimResult(overrides, mapClaimResultCode(res), clampedHp);
+        putClaimResult(overrides, mapClaimResultCode(res), encodedHp);
       }
     } catch (SQLException | IllegalArgumentException failure) {
       log.warn("WorldBoss reward claim failed char={} inst={}", characterId, inst.instanceId(), failure);
-      putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, clampedHp);
+      putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, encodedHp);
     }
   }
 
@@ -322,7 +326,7 @@ public final class WorldBossRankRoutes {
     }
     String sql = "SELECT guild_id, SUM(total_damage) AS guild_dmg "
         + "FROM wb_damage_log WHERE instance_id=? AND guild_id>0 AND total_damage>0 "
-        + "GROUP BY guild_id ORDER BY guild_dmg DESC, MIN(updated_at) ASC, guild_id ASC";
+        + "GROUP BY guild_id ORDER BY guild_dmg DESC, MAX(updated_at) ASC, guild_id ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -345,21 +349,12 @@ public final class WorldBossRankRoutes {
       ps.setLong(1, instanceId);
       ps.setLong(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next() && rs.getLong(1) > 0L) {
-          return rs.getLong(1);
+        if (rs.next()) {
+          return Math.max(0L, rs.getLong(1));
         }
       }
     }
-    if (!hasTable(conn, "guild_member")) {
-      return 0L;
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT guild_id FROM guild_member WHERE character_id=? LIMIT 1")) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
-      }
-    }
+    return 0L;
   }
 
   private static long countContributors(Connection conn, long instanceId) throws SQLException {

@@ -2122,7 +2122,7 @@ public final class RankingPersistenceService {
     int pageSize = clampWbPageSize(readOptionalU32(body, 4, DEFAULT_WB_PAGE_SIZE));
     try (Connection conn = dao.database().open()) {
       WbInstanceRow inst = queryLatestWbInstance(conn, Instant.now());
-      if (inst == null || !PvpMatchService.hasTable(conn, "game_guild")) {
+      if (inst == null) {
         return;
       }
       List<WbGuildRankRow> all = queryWbGuildRanks(conn, inst.instanceId());
@@ -2160,7 +2160,7 @@ public final class RankingPersistenceService {
             WorldBossQueries.leaderboard(dao.database(), inst.instanceId(), MAX_WB_PAGE_SIZE);
         overrides.put("PlayerRank", encodeWbDamageEntries(entries));
       }
-      if (type != 1 && PvpMatchService.hasTable(conn, "game_guild")) {
+      if (type != 1) {
         List<WbGuildRankRow> guilds = queryWbGuildRanks(conn, inst.instanceId());
         int limit = Math.min(MAX_WB_PAGE_SIZE, guilds.size());
         overrides.put("GuildRank", encodeWbGuildRanks(guilds.subList(0, limit)));
@@ -2197,14 +2197,12 @@ public final class RankingPersistenceService {
       overrides.put("TotalRank_11", indivTotal);
       overrides.put("Contribute_12", indivDmg);
 
-      if (PvpMatchService.hasTable(conn, "game_guild")) {
-        List<WbGuildRankRow> guilds = queryWbGuildRanks(conn, inst.instanceId());
-        long guildId = resolvePlayerGuildIdForWb(conn, inst.instanceId(), characterId);
-        WbGuildRankRow mine = findGuildRankRow(guilds, guildId);
-        overrides.put("Rank_14", mine == null ? 0L : (long) mine.rank());
-        overrides.put("TotalRank_15", (long) guilds.size());
-        overrides.put("Contribute_16", mine == null ? 0L : mine.totalDamage());
-      }
+      List<WbGuildRankRow> guilds = queryWbGuildRanks(conn, inst.instanceId());
+      long guildId = resolvePlayerGuildIdForWb(conn, inst.instanceId(), characterId);
+      WbGuildRankRow mine = findGuildRankRow(guilds, guildId);
+      overrides.put("Rank_14", mine == null ? 0L : (long) mine.rank());
+      overrides.put("TotalRank_15", (long) guilds.size());
+      overrides.put("Contribute_16", mine == null ? 0L : mine.totalDamage());
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query world boss result", failure);
     }
@@ -2753,19 +2751,17 @@ public final class RankingPersistenceService {
 
   private static List<WbGuildRankRow> queryWbGuildRanks(Connection conn, long instanceId)
       throws SQLException {
-    boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
     boolean hasGuilds = PvpMatchService.hasTable(conn, "game_guild");
-    String guildExpr = hasMembers ? "COALESCE(gm.guild_id, d.guild_id)" : "d.guild_id";
-    String joinClause = (hasMembers ? "LEFT JOIN guild_member gm ON gm.character_id=d.character_id " : "")
-        + (hasGuilds ? "LEFT JOIN game_guild g ON g.id=" + guildExpr : "");
-    String nameExpr = hasGuilds ? "COALESCE(g.guild_id, '')" : "''";
-    String levelExpr = hasGuilds ? "COALESCE(g.level, 0)" : "0";
-    String sql = "SELECT " + guildExpr + " AS gid, " + nameExpr + ", " + levelExpr + ", "
+    String joinClause = hasGuilds ? "LEFT JOIN game_guild g ON g.id=d.guild_id " : "";
+    String nameExpr = hasGuilds ? "COALESCE(MAX(g.guild_id), '')" : "''";
+    String levelExpr = hasGuilds ? "COALESCE(MAX(g.level), 0)" : "0";
+    String sql = "SELECT d.guild_id AS gid, " + nameExpr + ", " + levelExpr + ", "
         + "SUM(d.total_damage) AS total_damage, COUNT(DISTINCT d.character_id) AS member_cnt "
-        + "FROM wb_damage_log d " + joinClause + " "
-        + "WHERE d.instance_id=? AND d.total_damage>0 AND " + guildExpr + ">0 "
-        + "GROUP BY gid, " + nameExpr + ", " + levelExpr + " "
-        + "ORDER BY total_damage DESC, MIN(d.updated_at) ASC, gid ASC";
+        + "FROM wb_damage_log d " + joinClause
+        + "WHERE d.instance_id=? AND d.guild_id IS NOT NULL AND d.guild_id != '' "
+        + "AND d.guild_id>0 AND d.total_damage>0 "
+        + "GROUP BY d.guild_id "
+        + "ORDER BY total_damage DESC, MAX(d.updated_at) ASC, d.guild_id ASC";
     List<WbGuildRankRow> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
@@ -2786,18 +2782,12 @@ public final class RankingPersistenceService {
     if (characterId <= 0) {
       return 0L;
     }
-    if (PvpMatchService.hasTable(conn, "guild_member")) {
-      Integer memberGuild = loadCharacterGuildId(conn, characterId);
-      if (memberGuild != null && memberGuild > 0) {
-        return memberGuild;
-      }
-    }
     String sql = "SELECT guild_id FROM wb_damage_log WHERE instance_id=? AND character_id=? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
       ps.setLong(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
+        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
       }
     }
   }
