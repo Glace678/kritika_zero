@@ -97,15 +97,14 @@ public final class L135OrdinaryMailEscrowOrphanTest {
     long mailId = 2002L;
     String sink = "escrow:mail:" + owner + ":" + mailId;
     var ledger = new UnifiedGameLedgerRepository(conn, 0xCB21, "settle:cash-escrow:99");
-    ledger.transfer("escrow:cash:99", sink, "GOLD", 0L, 800L, 0L, 800L);
     ledger.transfer("escrow:cash:99", sink, "DIA", 0L, 120L, 0L, 120L);
 
-    Message mail = mailRow(mailId, 800, "", 0);
+    Message mail = mailRow(mailId, 0, "", 0);
     BookedEscrow booked = OrdinaryMailJournal.bookedEscrow(conn, owner, mail, 120L, List.of());
-    check(booked != null && booked.gold() == 800 && booked.dia() == 120L && booked.items().isEmpty(),
-        "0xCB21 escrow:cash:* 转入的 GOLD/DIA 均应识别");
+    check(booked != null && booked.gold() == 0 && booked.dia() == 120L && booked.items().isEmpty(),
+        "0xCB21 escrow:cash:* 转入的 DIA 应识别");
 
-    OrdinaryMailJournal.claimed(conn, owner, mail, booked, 800L, 120L);
+    OrdinaryMailJournal.claimed(conn, owner, mail, booked, 0L, 120L);
     check(netEscrowBalance(conn, sink) == 0L, "escrow:cash:* 领取后净余额严格归 0");
   }
 
@@ -158,7 +157,13 @@ public final class L135OrdinaryMailEscrowOrphanTest {
         conn, owner, mailRow(5002L, 0, itemId, 2), 0L, List.of(itemSpec(900502L, itemId, 2))),
         "0x9E6C 非 auction:* 来源应拒绝");
 
-    // 2) 0xCB21 拒绝 ITEM:* 以及收件人自转
+    // 2) 0xCB21 拒绝 GOLD、ITEM:* 以及收件人自转
+    String badCbGoldSink = "escrow:mail:" + owner + ":5006";
+    new UnifiedGameLedgerRepository(conn, 0xCB21, "bad:cb21:gold")
+        .transfer("escrow:cash:100", badCbGoldSink, "GOLD", 0L, 800L, 0L, 800L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(5006L, 800, "", 0), 0L, List.of()), "0xCB21 携带 GOLD 资产应拒绝");
+
     String badCbItemSink = "escrow:mail:" + owner + ":5003";
     new UnifiedGameLedgerRepository(conn, 0xCB21, "bad:cb21:item")
         .transfer("character:502", badCbItemSink, "ITEM:" + itemId, 900503L, 1, 0, 1);
