@@ -6,6 +6,7 @@ package org.jfzr.session;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.LongSupplier;
@@ -40,6 +41,10 @@ public final class AccountRegistry {
                 Math.max(1, bound - 1), Integer.getInteger("jfzr.gateway.pendingPerAccount", 1)));
   }
 
+  static String normalizeAccount(String account) {
+    return account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+  }
+
   private void expire(long now) {
     var it = awaiting.entrySet().iterator();
     while (it.hasNext()) {
@@ -53,17 +58,17 @@ public final class AccountRegistry {
     }
   }
 
-  private void release(String account) {
-    outstanding.computeIfPresent(account, (key, n) -> n <= 1 ? null : n - 1);
+  private void release(String normalizedAccount) {
+    outstanding.computeIfPresent(normalizedAccount, (key, n) -> n <= 1 ? null : n - 1);
   }
 
-  private boolean evictOldest(String account) {
+  private boolean evictOldest(String normalizedAccount) {
     var it = awaiting.entrySet().iterator();
     while (it.hasNext()) {
       var entry = it.next();
-      if (entry.getValue().account().equals(account)) {
+      if (entry.getValue().account().equals(normalizedAccount)) {
         it.remove();
-        release(account);
+        release(normalizedAccount);
         return true;
       }
     }
@@ -71,14 +76,15 @@ public final class AccountRegistry {
   }
 
   public synchronized String issue(String channel, String account) {
-    if (channel == null || channel.isBlank() || account == null || account.isBlank()) {
+    String normalizedAccount = normalizeAccount(account);
+    if (channel == null || channel.isBlank() || normalizedAccount.isEmpty()) {
       throw new IllegalStateException("Cannot transfer an unauthenticated session");
     }
 
     long now = clock.getAsLong();
     expire(now);
-    while (outstanding.getOrDefault(account, 0) >= perAccount) {
-      if (!evictOldest(account)) {
+    while (outstanding.getOrDefault(normalizedAccount, 0) >= perAccount) {
+      if (!evictOldest(normalizedAccount)) {
         break;
       }
     }
@@ -88,8 +94,8 @@ public final class AccountRegistry {
     }
 
     String token = UUID.randomUUID().toString();
-    awaiting.put(token, new Grant(channel, account, now));
-    outstanding.merge(account, 1, Integer::sum);
+    awaiting.put(token, new Grant(channel, normalizedAccount, now));
+    outstanding.merge(normalizedAccount, 1, Integer::sum);
     return token;
   }
 
@@ -98,9 +104,16 @@ public final class AccountRegistry {
       return false;
     }
 
+    String normalizedAccount = normalizeAccount(account);
+    if (normalizedAccount.isEmpty()) {
+      return false;
+    }
+
     expire(clock.getAsLong());
     Grant grant = awaiting.get(token);
-    if (grant == null || !grant.channel().equals(channel) || !grant.account().equals(account)) {
+    if (grant == null
+        || !grant.channel().equals(channel)
+        || !grant.account().equals(normalizedAccount)) {
       return false;
     }
 
