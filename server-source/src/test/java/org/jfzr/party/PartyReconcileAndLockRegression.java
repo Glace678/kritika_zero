@@ -8,19 +8,25 @@ package org.jfzr.party;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.party.PartyModels.LootRule;
 import org.jfzr.party.PartyModels.Status;
+import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageReferences;
 
 public final class PartyReconcileAndLockRegression {
   private static void check(boolean cond, String msg) {
@@ -334,6 +340,219 @@ public final class PartyReconcileAndLockRegression {
     check(duplicateCallbackChecked.get(), "sink callback verified lock-free execution");
   }
 
+  private static StageReferences.Maze makeSampleMazeConfig() {
+    Map<Integer, ParallelMazeRules.Step> levels = new LinkedHashMap<>();
+    levels.put(1, new ParallelMazeRules.Step(70, 1000, "Boss_1", 1000L, 0L, Map.of(), Map.of()));
+    levels.put(2, new ParallelMazeRules.Step(70, 2000, "Boss_2", 5000L, 0L, Map.of(), Map.of()));
+    Map<Integer, ParallelMazeRules.Kind> kinds = new LinkedHashMap<>();
+    kinds.put(1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 2), 101));
+    Map<String, ParallelMazeRules.Rank> ranks = new LinkedHashMap<>();
+    ranks.put("NORMAL", new ParallelMazeRules.Rank(
+        "NORMAL", 10, 100, new ParallelMazeRules.Range(1, 1), 1.0, "Bundle_N", null, Map.of()));
+    ParallelMazeRules rules = new ParallelMazeRules(
+        levels, kinds, ranks,
+        new ParallelMazeRules.Range(20, 30),
+        new ParallelMazeRules.Range(1, 2),
+        5.0,
+        List.of("BUFF_ATK_UP"),
+        0.5, 1, 1, 50, 20, 500);
+    StageReferences.Branch branch = new StageReferences.Branch(
+        "MazeCandidate_A", "BossSector", List.of("Sector_A1"), Set.of());
+    return new StageReferences.Maze(
+        "ParallelMaze_Stage", 600, 100, List.of(branch), Set.of(1, 2), rules);
+  }
+
+  private static void testChangePartyInfoBlockedDuringEnterWaitingAndRecoveredAfterTimeout() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clockNs = new AtomicLong(1_000_000_000L);
+    Map<Integer, String> stageHashToId = Map.of(
+        20001, "NormalDungeon_01",
+        30001, "ParallelMaze_Stage");
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        stageHashToId,
+        makeSampleMazeConfig(),
+        null,
+        s -> new PartyRuntimeService.MemberMazeEligibility(1_000L, 1),
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        clockNs::get,
+        System::currentTimeMillis);
+
+    Session alice = makeSession(sm, 1, "Alice", "TownA");
+    Session bob = makeSession(sm, 2, "Bob", "TownA");
+    int serial = parties.createParty(alice, "NormalRun", "TownA", 20001, "NormalDungeon_01", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    check(parties.startEnterWaiting(alice, 0).status() == Status.NOT_READY, "party enters waiting state");
+    rx.clear();
+
+    // Attempt to switch to ParallelMaze_Stage while enterWaiting is active -> must be blocked.
+    var blocked = parties.changePartyInfo(alice, serial, "MazeBypass", "TownA", 30001, 2, 4, "", false);
+    check(blocked.status() == Status.INVALID_STATE
+        && blocked.code() == 9
+        && "ENTER_WAITING".equals(blocked.message()),
+        "changePartyInfo blocked with ENTER_WAITING(9) during active enterWaiting");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT),
+        "leader received 0x8175 block result on changePartyInfo during enterWaiting");
+    var snapDuringWait = parties.getPartyInfo(serial);
+    check("NormalDungeon_01".equals(snapDuringWait.stageId()) && snapDuringWait.stageHash() == 20001
+        && snapDuringWait.difficulty() == 1 && snapDuringWait.enterWaiting(),
+        "party stageId/stageHash/difficulty unchanged while enterWaiting");
+
+    // Advance clock past ENTER_WAITING_TTL_NS -> timeout reconciles and changePartyInfo succeeds.
+    rx.clear();
+    clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS);
+    var updated = parties.changePartyInfo(alice, serial, "MazeAfterTimeout", "TownA", 30001, 2, 4, "", false);
+    check(updated.status() == Status.OK, "changePartyInfo succeeds after enterWaiting timeout");
+    var snapAfter = parties.getPartyInfo(serial);
+    check("ParallelMaze_Stage".equals(snapAfter.stageId()) && snapAfter.stageHash() == 30001
+        && !snapAfter.enterWaiting(),
+        "stageId updated and enterWaiting cleared after timeout");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "0x79B2 broadcast on enterWaiting timeout during changePartyInfo");
+  }
+
+  private static void testStartEnterWaitingDoesNotHoldLockDuringEligibilityLookup() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService[] holder = new PartyRuntimeService[1];
+    AtomicInteger eligibilityChecks = new AtomicInteger(0);
+    AtomicBoolean concurrentReadSucceeded = new AtomicBoolean(false);
+    AtomicLong alicePower = new AtomicLong(10_000L);
+
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        Map.of(30001, "ParallelMaze_Stage"),
+        makeSampleMazeConfig(),
+        null,
+        session -> {
+          eligibilityChecks.incrementAndGet();
+          try {
+            var snap = CompletableFuture
+                .supplyAsync(() -> holder[0].getMyPartyInfo(session.characterId()))
+                .get(2, TimeUnit.SECONDS);
+            check(snap != null && "ParallelMaze_Stage".equals(snap.stageId()),
+                "concurrent getMyPartyInfo succeeded while memberEligibility running");
+            concurrentReadSucceeded.set(true);
+          } catch (Exception e) {
+            throw new AssertionError("synchronized(state) lock held during memberEligibility lookup", e);
+          }
+          long power = session.characterId() == 1 ? alicePower.get() : 10_000L;
+          return new PartyRuntimeService.MemberMazeEligibility(power, 2);
+        },
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        System::nanoTime,
+        System::currentTimeMillis);
+    holder[0] = parties;
+
+    Session alice = makeSession(sm, 1, "Alice", "TownA");
+    Session bob = makeSession(sm, 2, "Bob", "TownA");
+    int serial = parties.createParty(alice, "MazeLockFree", "TownA", 30001, "ParallelMaze_Stage", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob ready");
+
+    // 1) Rejection path: verify lock-free lookup, zero 0xBF48, and 0-byte 0x79B2.
+    alicePower.set(1_000L);
+    rx.clear();
+    var denied = parties.startEnterWaiting(alice, 2);
+    check(denied.status() == Status.INVALID_STATE && denied.code() == 9,
+        "low power maze entry denied");
+    check(concurrentReadSucceeded.get() && eligibilityChecks.get() >= 2,
+        "memberEligibility ran lock-free for party members");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+        "zero 0xBF48 emitted on maze denial");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "0-byte 0x79B2 unicast to leader on maze denial");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting remains false on denial");
+
+    // 2) Success path: raise power and verify lock-free lookup + valid 4-byte 0xBF48 + run launch.
+    alicePower.set(10_000L);
+    concurrentReadSucceeded.set(false);
+    rx.clear();
+    var ok = parties.startEnterWaiting(alice, 2);
+    check(ok.status() == Status.OK, "eligible maze entry launched run");
+    check(concurrentReadSucceeded.get(), "concurrent read succeeded on success path");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING && p.body().length == 4),
+        "4-byte 0xBF48 emitted on valid maze start");
+  }
+
+  private static void testExpiredEnterWaitingReconcilesOnKickLeaveAndRespondInvite() {
+    // Subcase A: kick after ENTER_WAITING_TTL_NS reconciles timeout, broadcasts 0x79B2, and does NOT launch run.
+    Fixture fKick = makeTwoMemberParty(false);
+    check(fKick.parties.setReady(fKick.alice, true).status() == Status.OK, "Alice ready (kick)");
+    check(fKick.parties.startEnterWaiting(fKick.alice, 0).status() == Status.NOT_READY, "waiting (kick)");
+    fKick.rxOps.values().forEach(List::clear);
+    fKick.clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS);
+    var kicked = fKick.parties.kick(fKick.alice, "Bob");
+    check(kicked.status() == Status.OK, "kick succeeds after timeout");
+    check(!fKick.parties.dungeonSync().hasActiveRun(fKick.partySerial),
+        "expired enterWaiting must NOT falsely launch run on kick");
+    check(!fKick.parties.getPartyInfo(fKick.partySerial).enterWaiting(),
+        "enterWaiting cleared after kick timeout reconcile");
+    check(fKick.rxOps.getOrDefault(fKick.alice.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "Alice received 0x79B2 on expired kick");
+    check(fKick.rxOps.getOrDefault(fKick.bob.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "Bob received 0x79B2 on expired kick");
+
+    // Subcase B: leave after ENTER_WAITING_TTL_NS reconciles timeout, broadcasts 0x79B2, and does NOT launch run.
+    Fixture fLeave = makeTwoMemberParty(false);
+    check(fLeave.parties.setReady(fLeave.alice, true).status() == Status.OK, "Alice ready (leave)");
+    check(fLeave.parties.startEnterWaiting(fLeave.alice, 0).status() == Status.NOT_READY, "waiting (leave)");
+    fLeave.rxOps.values().forEach(List::clear);
+    fLeave.clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS);
+    var left = fLeave.parties.leave(fLeave.bob);
+    check(left.status() == Status.OK, "Bob leave succeeds after timeout");
+    check(!fLeave.parties.dungeonSync().hasActiveRun(fLeave.partySerial),
+        "expired enterWaiting must NOT falsely launch run on leave");
+    check(!fLeave.parties.getPartyInfo(fLeave.partySerial).enterWaiting(),
+        "enterWaiting cleared after leave timeout reconcile");
+    check(fLeave.rxOps.getOrDefault(fLeave.alice.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "Alice received 0x79B2 on expired leave");
+    check(fLeave.rxOps.getOrDefault(fLeave.bob.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "Bob received 0x79B2 on expired leave");
+
+    // Subcase C: respondInvite after ENTER_WAITING_TTL_NS reconciles timeout, broadcasts 0x79B2, and accepts Carol.
+    Fixture fInvite = makeTwoMemberParty(false);
+    check(fInvite.parties.setReady(fInvite.alice, true).status() == Status.OK, "Alice ready (invite)");
+    check(fInvite.parties.startEnterWaiting(fInvite.alice, 0).status() == Status.NOT_READY, "waiting (invite)");
+    fInvite.clockNs.addAndGet(10_000_000_000L);
+    check(fInvite.parties.invite(fInvite.alice, "Carol").status() == Status.OK, "invite Carol during wait");
+    fInvite.rxOps.values().forEach(List::clear);
+    // Advance remaining 50s: enterWaiting hits 60s TTL while Carol's invite is only 50s old.
+    fInvite.clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS - 10_000_000_000L);
+    var accepted = fInvite.parties.respondInvite(fInvite.carol, 0);
+    check(accepted.status() == Status.OK, "Carol respondInvite succeeds after enterWaiting timeout");
+    var invSnap = fInvite.parties.getPartyInfo(fInvite.partySerial);
+    check(!invSnap.enterWaiting() && invSnap.members().size() == 3,
+        "enterWaiting cleared and Carol joined party");
+    check(fInvite.rxOps.getOrDefault(fInvite.alice.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "Alice received 0x79B2 on expired respondInvite");
+  }
+
   public static void main(String[] args) {
     testReturnToTownReconcilesActiveRun();
     testJoinAndRespondInviteReconcileActiveRun();
@@ -343,6 +562,9 @@ public final class PartyReconcileAndLockRegression {
     testOfflineLeaderTakeoverSetLootRule();
     testOfflineLeaderTakeoverDisbandParty();
     testCreatePartyDoesNotHoldLockDuringEmitBlock();
-    System.out.println("PASS: PartyReconcileAndLockRegression (all 8 cases)");
+    testChangePartyInfoBlockedDuringEnterWaitingAndRecoveredAfterTimeout();
+    testStartEnterWaitingDoesNotHoldLockDuringEligibilityLookup();
+    testExpiredEnterWaitingReconcilesOnKickLeaveAndRespondInvite();
+    System.out.println("PASS: PartyReconcileAndLockRegression (all 11 cases)");
   }
 }
