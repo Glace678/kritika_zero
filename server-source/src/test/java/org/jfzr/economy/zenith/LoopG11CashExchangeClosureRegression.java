@@ -985,13 +985,18 @@ public final class LoopG11CashExchangeClosureRegression {
       check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBeforePlainDia,
           "普通无托管系统 DIA 邮件不新增复式分录");
 
-      // 4) 三元组防伪拦截：跨资产错配与自买自卖均拒绝并回滚实表与 claimed 状态
+      // 4) 三元组防伪拦截与全量资产精确匹配：跨资产错配、虚构 escrow:cash:*、自买自卖与多附件部分入账均拒绝并回滚
       assertForgedProofRejected(db, mail, 201L, "sys:forged:9e6c-gold", 400, 0L,
           0x9E6C, "auction:999", "GOLD", 400, "0x9E6C 写 GOLD 跨资产伪造被拦截");
       assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-gold", 400, 0L,
           0xCB21, "character:202", "GOLD", 400, "0xCB21 写 GOLD 跨资产伪造被拦截");
+      assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-escrow-cash-dia", 0, 120L,
+          0xCB21, "escrow:cash:99", "DIA", 120, "0xCB21 虚构 escrow:cash:* DIA 伪造被拦截");
+      assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-escrow-cash-gold", 800, 0L,
+          0xCB21, "escrow:cash:99:1", "GOLD", 800, "0xCB21 虚构 escrow:cash:* GOLD 伪造被拦截");
       assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-self", 0, 250L,
           0xCB21, "character:201", "DIA", 250, "0xCB21 自买自卖伪造被拦截");
+      assertPartialAttachmentProofRejected(db, mail, 201L);
 
       check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
           + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
@@ -1005,6 +1010,59 @@ public final class LoopG11CashExchangeClosureRegression {
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
+  }
+
+  private static void assertPartialAttachmentProofRejected(
+      Database db, MailService mail, long recipient) throws Exception {
+    String itemId = "Material_Accessory_01";
+    long bookedUid = 990101L;
+    long smuggledUid = 990102L;
+    long mailId = TradeModels.runImmediate(db, conn -> {
+      var first = new TradeModels.EscrowedItemSpec(
+          bookedUid, bookedUid, itemId, 1L, "COMMON", 100.0, 3, 0, null, 3, 0);
+      long id = MailService.deliverEscrowedItem(
+          conn, recipient, "sys:forged:partial-items", "PartialItems", "2 items 1 proof",
+          0, 0L, 0L, "拍卖行", "AUCTION", first);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,item_id,item_row_id,grade,"
+              + "durability,stack_count,enhance_level,option_choice,tab,origin_slot,state)"
+              + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'HELD')")) {
+        ps.setLong(1, id);
+        ps.setLong(2, smuggledUid);
+        ps.setLong(3, smuggledUid);
+        ps.setString(4, itemId);
+        ps.setLong(5, 1L);
+        ps.setString(6, "COMMON");
+        ps.setDouble(7, 100.0);
+        ps.setInt(8, 2);
+        ps.setInt(9, 0);
+        ps.setString(10, null);
+        ps.setInt(11, 3);
+        ps.setInt(12, 1);
+        ps.executeUpdate();
+      }
+      var ledger = new UnifiedGameLedgerRepository(conn, 0x9E6C, "forged:partial-items:" + id);
+      ledger.transfer("auction:888", "escrow:mail:" + recipient + ":" + id,
+          UnifiedGameLedgerRepository.item(itemId), bookedUid, 3, 0, 3);
+      return id;
+    });
+    String sink = "escrow:mail:" + recipient + ":" + mailId;
+    long journalBefore = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+    boolean rejected = false;
+    try {
+      mail.claimDetailed(recipient, mailId);
+    } catch (SQLException expected) {
+      rejected = "Invalid booked ordinary mail settlement".equals(expected.getMessage());
+    }
+    check(rejected, "2 件 HELD 附件仅 1 条入账证明被拦截");
+    check(queryLong(db, "SELECT claimed FROM track2_mail WHERE id=?", mailId) == 0L,
+        "部分入账拦截后 track2_mail.claimed 回滚为 0");
+    check(queryLong(db, "SELECT COUNT(*) FROM mail_attachments WHERE mail_id=? AND state='HELD'",
+        mailId) == 2L, "部分入账拦截后 2 件附件保持 HELD");
+    check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBefore,
+        "部分入账拦截后未写入任何核销分录");
+    check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal WHERE source_account=?",
+        sink) == 0L, "部分入账拦截后托管账户无出账");
   }
 
   private static void assertForgedProofRejected(
