@@ -75,6 +75,7 @@ public final class CombatHandler {
     synchronized (combat) {
     int playerSerial = clientSession != null ? clientSession.playerSerial() : 0;
     long exBefore = combat.casts.exContactsTaken();
+    try {
     int[] playerAttackHits = new int[1];
     BiConsumer<Integer, byte[]> trackingEmit =
         (opcode, body) -> {
@@ -86,6 +87,13 @@ public final class CombatHandler {
           }
         };
     appliedHits = combat.onHitReport(clientSession, payload, trackingEmit);
+    } catch (ArithmeticException ex) {
+      long characterId = clientSession == null ? 0L : clientSession.characterId();
+      int payloadLength = payload == null ? -1 : payload.length;
+      log.warn("[combat] 0xA6B8 onHitReport arithmetic failure isolated: characterId={} payloadLen={} error={}",
+          characterId, payloadLength, ex.getMessage(), ex);
+      return 0;
+    }
     if (appliedHits > 0 && clientSession != null && clientSession.characterId() > 0) {
       int settledPlayerHits = Math.min(appliedHits, playerAttackHits[0]);
       long exHits = Math.max(0L, combat.casts.exContactsTaken() - exBefore);

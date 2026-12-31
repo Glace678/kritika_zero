@@ -1125,15 +1125,19 @@ public final class PhaseCCombatAiRegression {
     mods.putPermanent("big_1", Map.of("AttackPower", 20.0, "DamagePlusRate", Double.MAX_VALUE * 0.75));
     mods.putPermanent("big_2", Map.of("DamagePlusRate", Double.MAX_VALUE * 0.75));
     var posOverflow = mods.apply(base, 500L);
-    check(posOverflow.equals(base) && posOverflow.values().stream().allMatch(Double::isFinite),
-        "positive infinity overflow falls back cleanly to finite base");
+    check(posOverflow.get("AttackPower") == 120.0
+        && posOverflow.values().stream().allMatch(Double::isFinite)
+        && posOverflow.get("DamagePlusRate") > 0.0,
+        "positive infinity overflow saturates only overflowing key while preserving valid deltas");
 
     mods.clear();
     mods.putPermanent("neg_1", Map.of("DamagePlusRate", -Double.MAX_VALUE * 0.75));
     mods.putPermanent("neg_2", Map.of("DamagePlusRate", -Double.MAX_VALUE * 0.75));
     var negOverflow = mods.apply(base, 500L);
-    check(negOverflow.equals(base) && negOverflow.values().stream().allMatch(Double::isFinite),
-        "negative infinity overflow falls back cleanly to finite base");
+    check(negOverflow.get("AttackPower") == 100.0
+        && negOverflow.values().stream().allMatch(Double::isFinite)
+        && negOverflow.get("DamagePlusRate") >= -0.99,
+        "negative infinity overflow saturates and clamps sensitive rate above -1.0");
   }
 
   private static void verifyCombatModifiersValidationAndCapacity() {
