@@ -65,13 +65,14 @@ public final class L049LauncherHttpSecurityTest {
       try (GameContext ctx = ctor.newInstance(ServerConfig.load(), db);
           LauncherApi api = new LauncherApi(ctx)) {
         int port = api.port();
-        testLegitimateRequestsAndSecurityHeaders(port, db);
+        String adminToken = api.adminToken();
+        testLegitimateRequestsAndSecurityHeaders(port, db, adminToken);
         testHostWhitelist(port);
         testChunkedTransferEncodingRejected(port, db);
         testContentLengthAndHeaderLimits(port);
         testContentTypeEnforcement(port);
         testDuplicateFormKeyHppRejected(port, db);
-        testGenericErrorMasking(port);
+        testGenericErrorMasking(port, adminToken);
         testSlowlorisBodyReadTimeoutWatchdog(port);
       }
     } finally {
@@ -84,8 +85,8 @@ public final class L049LauncherHttpSecurityTest {
     System.out.println("L049_LAUNCHER_HTTP_SECURITY_TEST PASS assertions=" + assertions);
   }
 
-  private static void testLegitimateRequestsAndSecurityHeaders(int port, Database db)
-      throws Exception {
+  private static void testLegitimateRequestsAndSecurityHeaders(
+      int port, Database db, String adminToken) throws Exception {
     for (String host :
         List.of("127.0.0.1:" + port, "localhost:" + port, "127.0.0.1", "[::1]:" + port)) {
       HttpResponse status =
@@ -114,6 +115,10 @@ public final class L049LauncherHttpSecurityTest {
                 + "\r\n"
                 + "X-JFZR-Control: "
                 + SECRET
+                + "\r\n"
+                + LauncherApi.ADMIN_TOKEN_HEADER
+                + ": "
+                + adminToken
                 + "\r\n"
                 + "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n"
                 + "Content-Length: "
@@ -367,7 +372,7 @@ public final class L049LauncherHttpSecurityTest {
     check(readMultiplier(db) == 5, "HPP request must not overwrite ExperiencePolicy");
   }
 
-  private static void testGenericErrorMasking(int port) throws Exception {
+  private static void testGenericErrorMasking(int port, String adminToken) throws Exception {
     for (String payload : List.of("multiplier=abc", "multiplier=%ZZ")) {
       HttpResponse response =
           sendRaw(
@@ -378,6 +383,10 @@ public final class L049LauncherHttpSecurityTest {
                   + "\r\n"
                   + "X-JFZR-Control: "
                   + SECRET
+                  + "\r\n"
+                  + LauncherApi.ADMIN_TOKEN_HEADER
+                  + ": "
+                  + adminToken
                   + "\r\n"
                   + "Content-Type: application/x-www-form-urlencoded\r\n"
                   + "Content-Length: "

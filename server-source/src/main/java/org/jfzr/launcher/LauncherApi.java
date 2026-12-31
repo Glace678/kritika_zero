@@ -332,21 +332,6 @@ public final class LauncherApi implements AutoCloseable {
     }
   }
 
-  private String issue(
-      ConcurrentMap<String, LauncherApi.Credential> concurrentMap, String issueKey, long issueId) {
-    long currentTimeMillis = System.currentTimeMillis();
-    concurrentMap.entrySet().removeIf(entry -> entry.getValue().expires() < currentTimeMillis);
-    if (concurrentMap.size() > 4096) {
-      throw new IllegalArgumentException("登录请求过多，请稍后重试");
-    }
-    byte[] buffer = new byte[32];
-    RANDOM.nextBytes(buffer);
-    String formatHex = HexFormat.of().formatHex(buffer);
-    concurrentMap.put(
-        formatHex, new LauncherApi.Credential(issueKey, currentTimeMillis + issueId));
-    return formatHex;
-  }
-
   private void handle(HttpExchange httpExchange) {
     try {
       applySecurityHeaders(httpExchange);
@@ -414,7 +399,7 @@ public final class LauncherApi implements AutoCloseable {
   }
 
   private void replyStatus(HttpExchange httpExchange) throws Exception {
-    try (Connection connection = this.ctx.database().open()) {
+    try (Connection connection = this.db.open()) {
       reply(
           httpExchange,
           200,
