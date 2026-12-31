@@ -6,6 +6,7 @@
 package org.jfzr.expansion.l020;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,18 +19,29 @@ final class L020GuildPushQueue {
   static final int DIRTY_MEMBER = 1 << 1;
   static final int DIRTY_CONTRIBUTION = 1 << 2;
   static final int DIRTY_NOTICE = 1 << 3;
+  static final int DEFAULT_MAX_PENDING_MEMBERS = 128;
 
   private static final long MAX_U32 = 0xFFFFFFFFL;
 
   private final long coalesceWindowMs;
+  private final int maxPendingMembers;
   private final ConcurrentHashMap<Long, SessionState> sessions = new ConcurrentHashMap<>();
   private final AtomicLong coalescedContributionCount = new AtomicLong();
+  private final AtomicLong droppedPendingMemberCount = new AtomicLong();
 
   L020GuildPushQueue(long coalesceWindowMs) {
+    this(coalesceWindowMs, DEFAULT_MAX_PENDING_MEMBERS);
+  }
+
+  L020GuildPushQueue(long coalesceWindowMs, int maxPendingMembers) {
     if (coalesceWindowMs < 0L) {
       throw new IllegalArgumentException("coalesceWindowMs must be >= 0");
     }
+    if (maxPendingMembers < 1) {
+      throw new IllegalArgumentException("maxPendingMembers must be >= 1");
+    }
     this.coalesceWindowMs = coalesceWindowMs;
+    this.maxPendingMembers = maxPendingMembers;
   }
 
   record StampedFrame(long guildOid, long revocationEpoch, Packet packet) {}
@@ -37,6 +49,8 @@ final class L020GuildPushQueue {
   private record InfoKey(long guildOid, int changeType, int changeName) {}
 
   private record ContributionKey(long guildOid, String playerId) {}
+
+  private record MemberKey(long guildOid, String playerId, int changeName) {}
 
   private record ContributionEntry(long guildOid, long epoch, String playerId, long deltaPoint) {}
 
@@ -57,7 +71,7 @@ final class L020GuildPushQueue {
     final Map<InfoKey, InfoEntry> pendingInfo = new LinkedHashMap<>();
     final Map<ContributionKey, ContributionEntry> pendingContribution = new LinkedHashMap<>();
     final Map<Long, NoticeEntry> pendingNotice = new LinkedHashMap<>();
-    final List<MemberEntry> pendingMembers = new ArrayList<>();
+    final Map<MemberKey, MemberEntry> pendingMembers = new LinkedHashMap<>();
 
     boolean isEmpty() {
       return pendingInfo.isEmpty()
@@ -72,21 +86,28 @@ final class L020GuildPushQueue {
       }
     }
 
-    void clearPendingForGuild(long guildOid) {
+    boolean clearPendingForGuild(long guildOid) {
       if (guildOid <= 0L) {
+        boolean hadPending = !isEmpty();
         pendingInfo.clear();
         pendingContribution.clear();
         pendingNotice.clear();
         pendingMembers.clear();
         dirtyMask = 0;
         windowOpenedAtMs = -1L;
-        return;
+        return hadPending;
       }
-      pendingInfo.entrySet().removeIf(entry -> entry.getKey().guildOid() == guildOid);
-      pendingContribution.entrySet().removeIf(entry -> entry.getKey().guildOid() == guildOid);
-      pendingNotice.remove(guildOid);
-      pendingMembers.removeIf(entry -> entry.guildOid() == guildOid);
-      recomputeDirtyMask();
+      boolean removed =
+          pendingInfo.entrySet().removeIf(entry -> entry.getKey().guildOid() == guildOid);
+      removed |=
+          pendingContribution.entrySet().removeIf(entry -> entry.getKey().guildOid() == guildOid);
+      removed |= pendingNotice.remove(guildOid) != null;
+      removed |=
+          pendingMembers.entrySet().removeIf(entry -> entry.getKey().guildOid() == guildOid);
+      if (removed) {
+        recomputeDirtyMask();
+      }
+      return removed;
     }
 
     void recomputeDirtyMask() {
@@ -113,7 +134,7 @@ final class L020GuildPushQueue {
   long currentEpoch(long characterId) {
     SessionState state = sessions.get(characterId);
     if (state == null) {
-      return 1L;
+      return 0L;
     }
     synchronized (state) {
       return state.revocationEpoch;
@@ -130,18 +151,59 @@ final class L020GuildPushQueue {
     }
   }
 
+  boolean isTracked(long characterId) {
+    return sessions.containsKey(characterId);
+  }
+
+  int pendingMemberCount(long characterId) {
+    SessionState state = sessions.get(characterId);
+    if (state == null) {
+      return 0;
+    }
+    synchronized (state) {
+      return state.pendingMembers.size();
+    }
+  }
+
   long coalescedContributionCount() {
     return coalescedContributionCount.get();
   }
 
+  long droppedPendingMemberCount() {
+    return droppedPendingMemberCount.get();
+  }
+
   long revoke(long characterId, long guildOid) {
-    SessionState state = stateOf(characterId);
+    SessionState state = sessions.get(characterId);
+    if (state == null) {
+      return 0L;
+    }
+    synchronized (state) {
+      boolean affectsBoundGuild = guildOid <= 0L || state.boundGuildOid == guildOid;
+      boolean removedFrames = state.clearPendingForGuild(guildOid);
+      if (affectsBoundGuild || removedFrames) {
+        state.revocationEpoch++;
+        if (affectsBoundGuild) {
+          state.boundGuildOid = 0L;
+        }
+      }
+      return state.revocationEpoch;
+    }
+  }
+
+  long onSessionDisconnect(long characterId) {
+    if (characterId <= 0L) {
+      return 0L;
+    }
+    SessionState state = sessions.get(characterId);
+    if (state == null) {
+      return 0L;
+    }
     synchronized (state) {
       state.revocationEpoch++;
-      if (guildOid <= 0L || state.boundGuildOid == guildOid) {
-        state.boundGuildOid = 0L;
-      }
-      state.clearPendingForGuild(guildOid);
+      state.boundGuildOid = 0L;
+      state.clearPendingForGuild(0L);
+      sessions.remove(characterId, state);
       return state.revocationEpoch;
     }
   }
@@ -206,8 +268,24 @@ final class L020GuildPushQueue {
     synchronized (state) {
       state.boundGuildOid = guildOid;
       state.openWindowIfNeeded(nowMs);
-      state.pendingMembers.add(new MemberEntry(guildOid, state.revocationEpoch, payload));
+      MemberKey key = new MemberKey(guildOid, payload.playerId(), payload.changeName());
+      evictOldestPendingMemberIfFull(state, key);
+      state.pendingMembers.put(key, new MemberEntry(guildOid, state.revocationEpoch, payload));
       state.dirtyMask |= DIRTY_MEMBER;
+    }
+  }
+
+  private void evictOldestPendingMemberIfFull(SessionState state, MemberKey incomingKey) {
+    if (state.pendingMembers.containsKey(incomingKey)
+        || state.pendingMembers.size() < maxPendingMembers) {
+      return;
+    }
+    Iterator<Map.Entry<MemberKey, MemberEntry>> iterator =
+        state.pendingMembers.entrySet().iterator();
+    if (iterator.hasNext()) {
+      iterator.next();
+      iterator.remove();
+      droppedPendingMemberCount.incrementAndGet();
     }
   }
 
@@ -257,7 +335,7 @@ final class L020GuildPushQueue {
               notice.epoch(),
               L020GuildPushCodec.encodeGuildNoticeChanged(notice.payload())));
     }
-    for (MemberEntry member : state.pendingMembers) {
+    for (MemberEntry member : state.pendingMembers.values()) {
       frames.add(
           new StampedFrame(
               member.guildOid(),

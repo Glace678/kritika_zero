@@ -5,39 +5,49 @@
 
 package org.jfzr.expansion.l020;
 
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
+import io.netty.channel.Channel;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.BiPredicate;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class L020GuildPushModule {
   public static final long DEFAULT_COALESCE_WINDOW_MS = 50L;
+  public static final int DEFAULT_MAX_PENDING_MEMBERS =
+      L020GuildPushQueue.DEFAULT_MAX_PENDING_MEMBERS;
+
+  private static final Logger log = LoggerFactory.getLogger(L020GuildPushModule.class);
 
   private final Database database;
   private final Supplier<Collection<Session>> onlineSessions;
   private final BiConsumer<Session, Packet> packetSink;
   private final LongSupplier clockMs;
   private final L020GuildPushQueue queue;
+  private final L020FramePrivacyGuard_PR872 privacyGuard;
+  private final BiPredicate<Long, Long> membershipVerifier;
   private final ConcurrentHashMap<Long, GuildProgressSnapshot> progressWatermarks =
       new ConcurrentHashMap<>();
 
   private final AtomicLong deliveredCount = new AtomicLong();
   private final AtomicLong droppedByEpochCount = new AtomicLong();
   private final AtomicLong droppedByMembershipCount = new AtomicLong();
+  private final AtomicLong droppedBySessionGuardCount = new AtomicLong();
+  private final AtomicLong flushFailureCount = new AtomicLong();
 
   public record GuildProgressSnapshot(int level, int xp) {}
 
@@ -53,11 +63,52 @@ public final class L020GuildPushModule {
       BiConsumer<Session, Packet> packetSink,
       LongSupplier clockMs,
       long coalesceWindowMs) {
+    this(
+        database,
+        onlineSessions,
+        packetSink,
+        clockMs,
+        coalesceWindowMs,
+        new L020FramePrivacyGuard_PR872(),
+        DEFAULT_MAX_PENDING_MEMBERS,
+        null);
+  }
+
+  public L020GuildPushModule(
+      Database database,
+      Supplier<Collection<Session>> onlineSessions,
+      BiConsumer<Session, Packet> packetSink,
+      LongSupplier clockMs,
+      long coalesceWindowMs,
+      L020FramePrivacyGuard_PR872 privacyGuard) {
+    this(
+        database,
+        onlineSessions,
+        packetSink,
+        clockMs,
+        coalesceWindowMs,
+        privacyGuard,
+        DEFAULT_MAX_PENDING_MEMBERS,
+        null);
+  }
+
+  public L020GuildPushModule(
+      Database database,
+      Supplier<Collection<Session>> onlineSessions,
+      BiConsumer<Session, Packet> packetSink,
+      LongSupplier clockMs,
+      long coalesceWindowMs,
+      L020FramePrivacyGuard_PR872 privacyGuard,
+      int maxPendingMembers,
+      BiPredicate<Long, Long> membershipVerifier) {
     this.database = Objects.requireNonNull(database, "database");
     this.onlineSessions = Objects.requireNonNull(onlineSessions, "onlineSessions");
     this.packetSink = Objects.requireNonNull(packetSink, "packetSink");
     this.clockMs = Objects.requireNonNull(clockMs, "clockMs");
-    this.queue = new L020GuildPushQueue(coalesceWindowMs);
+    this.privacyGuard = Objects.requireNonNull(privacyGuard, "privacyGuard");
+    this.queue = new L020GuildPushQueue(coalesceWindowMs, maxPendingMembers);
+    this.membershipVerifier =
+        membershipVerifier != null ? membershipVerifier : this::isCurrentMember;
   }
 
   public static L020GuildPushModule forGameContext(GameContext context) {
@@ -68,6 +119,40 @@ public final class L020GuildPushModule {
         context::sendPacket,
         System::currentTimeMillis,
         DEFAULT_COALESCE_WINDOW_MS);
+  }
+
+  public L020FramePrivacyGuard_PR872 privacyGuard() {
+    return privacyGuard;
+  }
+
+  public Optional<L020FramePrivacyGuard_PR872.AudienceSubject> onSessionBind(Session session) {
+    if (!isEligibleGuildSession(session)) {
+      return Optional.empty();
+    }
+    return privacyGuard.tryBindSession(session);
+  }
+
+  public void onSessionDisconnect(Session session) {
+    if (session == null) {
+      return;
+    }
+    privacyGuard.unbindSession(session);
+    int characterId = session.characterId();
+    if (characterId > 0) {
+      queue.onSessionDisconnect(characterId);
+    }
+  }
+
+  public void onSessionDisconnect(long characterId) {
+    if (characterId <= 0L) {
+      return;
+    }
+    queue.onSessionDisconnect(characterId);
+    for (Session session : onlineSessions.get()) {
+      if (session != null && session.characterId() == characterId) {
+        privacyGuard.unbindSession(session);
+      }
+    }
   }
 
   public GuildProgressSnapshot primeGuildProgress(long guildOid) {
@@ -90,7 +175,7 @@ public final class L020GuildPushModule {
       progressWatermarks.remove(guildOid);
       return 0;
     }
-    GuildProgressSnapshot previous = progressWatermarks.put(guildOid, current);
+    GuildProgressSnapshot previous = advanceProgressWatermark(guildOid, current);
     if (previous == null) {
       return 0;
     }
@@ -112,6 +197,30 @@ public final class L020GuildPushModule {
       enqueued += publishGuildInfoChanged(guildOid, levelUp);
     }
     return enqueued;
+  }
+
+  private GuildProgressSnapshot advanceProgressWatermark(
+      long guildOid, GuildProgressSnapshot current) {
+    GuildProgressSnapshot[] previousHolder = new GuildProgressSnapshot[1];
+    progressWatermarks.compute(
+        guildOid,
+        (ignored, prev) -> {
+          if (prev == null) {
+            return current;
+          }
+          if (isProgressAdvance(prev, current)) {
+            previousHolder[0] = prev;
+            return current;
+          }
+          return prev;
+        });
+    return previousHolder[0];
+  }
+
+  private static boolean isProgressAdvance(
+      GuildProgressSnapshot prev, GuildProgressSnapshot current) {
+    return current.level() > prev.level()
+        || (current.level() == prev.level() && current.xp() > prev.xp());
   }
 
   public int publishGuildInfoChanged(
@@ -205,19 +314,27 @@ public final class L020GuildPushModule {
   }
 
   public int flushDue() {
-    long now = clockMs.getAsLong();
-    int delivered = 0;
-    for (long characterId : queue.trackedCharacters()) {
-      delivered += deliverDrained(characterId, queue.drain(characterId, now, false));
-    }
-    return delivered;
+    return flushTrackedCharacters(false);
   }
 
   public int flushAllNow() {
+    return flushTrackedCharacters(true);
+  }
+
+  private int flushTrackedCharacters(boolean force) {
     long now = clockMs.getAsLong();
     int delivered = 0;
     for (long characterId : queue.trackedCharacters()) {
-      delivered += deliverDrained(characterId, queue.drain(characterId, now, true));
+      try {
+        delivered += deliverDrained(characterId, queue.drain(characterId, now, force));
+      } catch (RuntimeException failure) {
+        flushFailureCount.incrementAndGet();
+        log.warn(
+            "L020 guild push flush failed for characterId={}: {}",
+            characterId,
+            failure.getMessage(),
+            failure);
+      }
     }
     return delivered;
   }
@@ -230,6 +347,26 @@ public final class L020GuildPushModule {
     return queue.dirtyMask(characterId);
   }
 
+  public boolean isCharacterTracked(long characterId) {
+    return queue.isTracked(characterId);
+  }
+
+  public int pendingMemberCount(long characterId) {
+    return queue.pendingMemberCount(characterId);
+  }
+
+  public long droppedBySessionGuardCount() {
+    return droppedBySessionGuardCount.get();
+  }
+
+  public long droppedPendingMemberCount() {
+    return queue.droppedPendingMemberCount();
+  }
+
+  public long flushFailureCount() {
+    return flushFailureCount.get();
+  }
+
   public BarrierStats stats() {
     return new BarrierStats(
         deliveredCount.get(),
@@ -239,22 +376,18 @@ public final class L020GuildPushModule {
   }
 
   public boolean isCurrentMember(long characterId, long guildOid) {
-    if (characterId <= 0L || guildOid <= 0L) {
+    return L020GuildReadQueries.isCurrentMember(database, characterId, guildOid);
+  }
+
+  static boolean isEligibleGuildSession(Session session) {
+    if (session == null || session.isRevoked() || session.stage() != Stage.GAME) {
       return false;
     }
-    String sql =
-        "SELECT 1 FROM guild_member m JOIN game_guild g ON g.id = m.guild_id"
-            + " WHERE m.character_id = ? AND m.guild_id = ? LIMIT 1";
-    try (Connection connection = database.open();
-        PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setLong(1, characterId);
-      statement.setLong(2, guildOid);
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next();
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Read-only guild membership check failed", failure);
-    }
+    Channel channel = session.channel();
+    return channel != null
+        && channel.isActive()
+        && session.accountId() > 0L
+        && session.characterId() > 0;
   }
 
   private int deliverDrained(long characterId, List<L020GuildPushQueue.StampedFrame> frames) {
@@ -262,30 +395,60 @@ public final class L020GuildPushModule {
       return 0;
     }
     Session targetSession = findOnlineSession(characterId);
-    if (targetSession == null) {
+    L020FramePrivacyGuard_PR872.AudienceSubject expectedSubject =
+        resolveExpectedSubject(targetSession, characterId);
+    if (expectedSubject == null) {
+      droppedBySessionGuardCount.addAndGet(frames.size());
       return 0;
     }
     int delivered = 0;
     for (L020GuildPushQueue.StampedFrame frame : frames) {
-      if (verifyAndDeliver(characterId, targetSession, frame)) {
+      if (verifyAndDeliver(characterId, targetSession, expectedSubject, frame)) {
         delivered++;
       }
     }
     return delivered;
   }
 
+  private L020FramePrivacyGuard_PR872.AudienceSubject resolveExpectedSubject(
+      Session targetSession, long characterId) {
+    if (!isEligibleGuildSession(targetSession) || targetSession.characterId() != characterId) {
+      return null;
+    }
+    long boundEpoch = privacyGuard.currentEpoch(targetSession);
+    if (boundEpoch > 0L) {
+      return new L020FramePrivacyGuard_PR872.AudienceSubject(
+          targetSession.accountId(), targetSession.characterId(), boundEpoch);
+    }
+    return privacyGuard.tryBindSession(targetSession).orElse(null);
+  }
+
   private boolean verifyAndDeliver(
-      long characterId, Session targetSession, L020GuildPushQueue.StampedFrame frame) {
+      long characterId,
+      Session targetSession,
+      L020FramePrivacyGuard_PR872.AudienceSubject expectedSubject,
+      L020GuildPushQueue.StampedFrame frame) {
     if (queue.currentEpoch(characterId) != frame.revocationEpoch()) {
       droppedByEpochCount.incrementAndGet();
       return false;
     }
-    if (!isCurrentMember(characterId, frame.guildOid())) {
+    if (!membershipVerifier.test(characterId, frame.guildOid())) {
       queue.revoke(characterId, frame.guildOid());
       droppedByMembershipCount.incrementAndGet();
       return false;
     }
-    packetSink.accept(targetSession, frame.packet());
+    if (queue.currentEpoch(characterId) != frame.revocationEpoch()) {
+      droppedByEpochCount.incrementAndGet();
+      return false;
+    }
+    if (!isEligibleGuildSession(targetSession) || targetSession.characterId() != characterId) {
+      droppedBySessionGuardCount.incrementAndGet();
+      return false;
+    }
+    if (!privacyGuard.guardedSend(targetSession, expectedSubject, frame.packet(), packetSink)) {
+      droppedBySessionGuardCount.incrementAndGet();
+      return false;
+    }
     deliveredCount.incrementAndGet();
     return true;
   }
@@ -300,11 +463,11 @@ public final class L020GuildPushModule {
     }
     Set<Long> enrolledOnline = new HashSet<>();
     for (Session session : onlineSessions.get()) {
-      if (session == null) {
+      if (!isEligibleGuildSession(session)) {
         continue;
       }
       long cid = session.characterId();
-      if (cid > 0L && dbMembers.contains(cid)) {
+      if (dbMembers.contains(cid)) {
         enrolledOnline.add(cid);
       }
     }
@@ -313,7 +476,7 @@ public final class L020GuildPushModule {
 
   private Session findOnlineSession(long characterId) {
     for (Session session : onlineSessions.get()) {
-      if (session != null && session.characterId() == characterId) {
+      if (isEligibleGuildSession(session) && session.characterId() == characterId) {
         return session;
       }
     }
@@ -321,39 +484,10 @@ public final class L020GuildPushModule {
   }
 
   private Set<Long> readCurrentMemberIds(long guildOid) {
-    String sql =
-        "SELECT m.character_id FROM guild_member m JOIN game_guild g ON g.id = m.guild_id"
-            + " WHERE m.guild_id = ?";
-    Set<Long> memberIds = new HashSet<>();
-    try (Connection connection = database.open();
-        PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setLong(1, guildOid);
-      try (ResultSet rows = statement.executeQuery()) {
-        while (rows.next()) {
-          memberIds.add(rows.getLong(1));
-        }
-      }
-      return memberIds;
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Read-only guild member scan failed", failure);
-    }
+    return L020GuildReadQueries.readCurrentMemberIds(database, guildOid);
   }
 
   private GuildProgressSnapshot readGuildProgress(long guildOid) {
-    String sql =
-        "SELECT g.level, COALESCE(x.xp, 0) FROM game_guild g"
-            + " LEFT JOIN p3_guild_xp x ON x.gid = g.id WHERE g.id = ?";
-    try (Connection connection = database.open();
-        PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setLong(1, guildOid);
-      try (ResultSet rows = statement.executeQuery()) {
-        if (!rows.next()) {
-          return null;
-        }
-        return new GuildProgressSnapshot(rows.getInt(1), rows.getInt(2));
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Read-only guild progress query failed", failure);
-    }
+    return L020GuildReadQueries.readGuildProgress(database, guildOid);
   }
 }
