@@ -1,7 +1,7 @@
-/* 【模块职责】作为战斗伤害进入世界 Boss 共享血池的统一桥接入口，串联风控校验、扣血、节流血量推送与结算通知。
+/* 【模块职责】作为历史兼容的世界 Boss 战斗伤害桥接组件，串联单次风控校验、扣血、节流血量推送与结算通知；对外统一伤害接线请使用 L017WorldBossCombatPipeline。
  * 【上游入口与下游输出】接收战斗命中结算提交；只读调用 CombatConsistencyValidator、HitFeedbackValidator 与 WorldBossQueries。
- * 【线程模型与不变量】节流状态加锁同步；按 UpdateInterval 节流推送，狂暴阶段跃迁或击杀/逃逸结算必推，所有时间显式传入。
- * 【安全修改指南（供人类与轻量 AI 阅读）】禁止信任客户端伤害值或绕过风控；修改后运行 L017LifecycleStateMachineTest 验证。
+ * 【线程模型与不变量】节流状态加锁同步；普攻强制走 100ms claimBasic 频控且非普攻 castId<=0 或 targetId<=0 一律 fail-closed 拒绝，所有时间显式传入。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】禁止信任客户端伤害值或绕过风控；修改后运行 L017LifecycleStateMachineTest 与 L017CombatPipelineEndToEndTest 验证。
  */
 
 package org.jfzr.expansion.l017;
@@ -228,12 +228,18 @@ public final class L017CombatDamageBridge {
   }
 
   private boolean claimHitFeedback(DamageSubmission sub) {
-    if (sub.castId() <= 0L) {
-      return true;
+    if (sub.targetId() <= 0) {
+      return false;
     }
     long nowNanos = toDeterministicNanos(sub.now());
+    if (sub.basicAttack()) {
+      return hitValidator.claimBasic(sub.targetId(), nowNanos);
+    }
+    if (sub.castId() <= 0L || sub.segment() < 0) {
+      return false;
+    }
     return hitValidator.claim(
-        sub.castId(), sub.segment(), sub.targetId(), nowNanos, sub.basicAttack());
+        sub.castId(), sub.segment(), sub.targetId(), nowNanos, false);
   }
 
   private void emitPhaseTransitions(List<L017EnragePhaseTracker.PhaseTransitionEvent> events) {
