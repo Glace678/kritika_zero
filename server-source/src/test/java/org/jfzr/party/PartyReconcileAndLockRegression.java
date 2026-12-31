@@ -19,8 +19,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.party.PartyModels.LootRule;
+import org.jfzr.party.PartyModels.MemberProfile;
+import org.jfzr.party.PartyModels.MemberSnapshot;
 import org.jfzr.party.PartyModels.Status;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
@@ -553,6 +556,328 @@ public final class PartyReconcileAndLockRegression {
         "Alice received 0x79B2 on expired respondInvite");
   }
 
+  private static Session makeSessionWithSerial(
+      SessionManager sm, int charId, int playerSerial, String name, String stage) {
+    var ch = new EmbeddedChannel();
+    var s = new Session("s-" + charId + "-" + playerSerial, ch, Stage.GAME);
+    s.account(name);
+    s.characterId(charId);
+    s.playerSerial(playerSerial);
+    s.villageEntry(true);
+    s.currentStage(stage);
+    s.combatSector("S1");
+    s.identityFrameSent(true);
+    s.villageASent(true);
+    s.sceneIdentity(new RoleBusinessFrames.Scene(
+        playerSerial, 1, 1, "town", 0f, 0f, 0f, 0f, 0f, 1f, 1f, 1f, 1f, charId, false, true));
+    sm.add(s);
+    return s;
+  }
+
+  private static void verifyLockFreePartyRead(PartyRuntimeService parties, int serial) {
+    try {
+      CompletableFuture.supplyAsync(() -> parties.getPartyInfo(serial))
+          .get(2, TimeUnit.SECONDS);
+    } catch (Exception e) {
+      throw new AssertionError("synchronized(state) lock held during run termination callback", e);
+    }
+  }
+
+  private static Map<String, Integer> decodePartyInfoActorSerials(Packet pkt) {
+    check(pkt != null && pkt.opcode() == PartyModels.OP_S2C_PARTY_INFO_RESULT,
+        "expected OP_S2C_PARTY_INFO_RESULT packet");
+    PacketReader r = new PacketReader(pkt.body());
+    check(r.u16() == PartyModels.TAG_PARTY_INFO_FIELD, "party info field tag");
+    check(r.u16() == PartyModels.TAG_PARTY_INFO_TYPE, "party info type tag");
+    r.u32(); // partySerial
+    PartyModels.readWString(r); // title
+    PartyModels.readWString(r); // region
+    PartyModels.readWString(r); // stageId
+    PartyModels.readWString(r); // difficulty
+    int count = (int) r.u32();
+    r.u32(); // maxCount
+    r.u8(); // isMyParty
+    check(r.u16() == PartyModels.TAG_PARTY_MEMBERS_FIELD, "party members field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "party members array tag");
+    int arrCount = (int) r.u32();
+    check(arrCount == count, "member array count matches");
+    Map<String, Integer> serials = new LinkedHashMap<>();
+    for (int i = 0; i < arrCount; i++) {
+      r.u16(); // item_i hash
+      check(r.u16() == PartyModels.TAG_PARTY_MEMBER_TYPE, "member element type tag");
+      int actorSerial = (int) r.u32();
+      String name = PartyModels.readWString(r);
+      r.u32(); // classType
+      r.u32(); // level
+      r.u64(); // hp
+      r.u64(); // maxHp
+      r.u32(); // mp
+      r.u32(); // maxMp
+      r.u8(); // isLeader
+      r.u8(); // ready
+      PartyModels.readWString(r); // villageId
+      serials.put(name, actorSerial);
+    }
+    return serials;
+  }
+
+  private static void testRefreshReconnectedCleansInDungeonAndDisconnectedMembers() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clockNs = new AtomicLong(1_000_000_000L);
+    AtomicLong clockMs = new AtomicLong(1_000_000L);
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> {},
+        null,
+        Map.of(),
+        null,
+        null,
+        null,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        clockNs::get,
+        clockMs::get);
+    List<String> completedRuns = new ArrayList<>();
+    AtomicBoolean lockFreeVerified = new AtomicBoolean(false);
+    int[] serialHolder = new int[1];
+    parties.setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override
+      public void onRunCompleted(PartyDungeonSync.RunSnapshot run) {
+        verifyLockFreePartyRead(parties, serialHolder[0]);
+        lockFreeVerified.set(true);
+        completedRuns.add(run.runId());
+      }
+    });
+
+    Session alice = makeSessionWithSerial(sm, 1, 101, "Alice", "TownA");
+    Session bob = makeSessionWithSerial(sm, 2, 102, "Bob", "TownA");
+    int serial = parties.createParty(alice, "Raid", "TownA", 101, "DungeonA", 1, 4, "", false)
+        .party().partySerial();
+    serialHolder[0] = serial;
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob ready");
+    check(parties.startEnterWaiting(alice, 0).status() == Status.OK, "launch run ok");
+    String runId = parties.dungeonSync().snapshot(serial).runId();
+    alice.dungeonRunId(runId);
+    alice.villageEntry(false);
+    alice.currentStage("DungeonA");
+    bob.dungeonRunId(runId);
+    bob.villageEntry(false);
+    bob.currentStage("DungeonA");
+
+    // Bob disconnects into grace table, then reconnects in town and old session triggers refreshReconnectedMemberLocked.
+    dropSession(sm, bob);
+    parties.onDisconnect(bob);
+    check(parties.dungeonSync().disconnectedMembers(serial).containsKey(2),
+        "Bob recorded in run disconnectedMembers");
+
+    Session bobTown = makeSessionWithSerial(sm, 2, 202, "Bob", "TownA");
+    bobTown.dungeonRunId(null);
+    bobTown.villageEntry(true);
+    parties.onDisconnect(bob);
+
+    check(parties.dungeonSync().disconnectedMembers(serial).isEmpty(),
+        "refreshReconnectedMemberLocked cleared Bob from run disconnectedMembers");
+    check(parties.dungeonSync().hasActiveRun(serial),
+        "run remains active while Alice is still in dungeon");
+    // Advance past grace TTL: Bob must remain in party (proving p.disconnectedMembers was cleared).
+    clockMs.addAndGet(PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS + 5_000L);
+    clockNs.addAndGet((PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS + 5_000L) * 1_000_000L);
+    var partyAfterGrace = parties.getPartyInfo(serial);
+    check(partyAfterGrace != null && partyAfterGrace.members().size() == 2,
+        "p.disconnectedMembers cleared so Bob is not purged after grace TTL");
+
+    // Alice returns to village -> inDungeonCharIds becomes empty -> run completes immediately once.
+    var afterReturn = parties.dungeonSync().markMemberReturnedToVillage(serial, alice.characterId());
+    check(afterReturn != null && afterReturn.completed(),
+        "markMemberReturnedToVillage immediately marks run completed");
+    check(!parties.dungeonSync().hasActiveRun(serial), "hasActiveRun false after Alice returns");
+    check(completedRuns.size() == 1 && runId.equals(completedRuns.get(0)),
+        "onRunCompleted fired exactly once");
+    check(lockFreeVerified.get(), "onRunCompleted executed outside synchronized(state)");
+  }
+
+  private static void testRemoveAllMembersFromActiveRunAbortsOutsideLock() {
+    // Subcase A: Solo run where sole member reconnects in town -> memberOrder becomes empty -> onRunAborted outside lock.
+    SessionManager smSolo = new SessionManager();
+    PartyRuntimeService partiesSolo = new PartyRuntimeService(
+        smSolo, new RoomInviteLobbyService(), st -> true, (peer, pkt) -> {});
+    List<String> soloAborts = new ArrayList<>();
+    AtomicBoolean soloLockFree = new AtomicBoolean(false);
+    int[] soloSerial = new int[1];
+    partiesSolo.setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override
+      public void onRunAborted(PartyDungeonSync.RunSnapshot run, String reason) {
+        verifyLockFreePartyRead(partiesSolo, soloSerial[0]);
+        soloLockFree.set(true);
+        soloAborts.add(reason);
+      }
+    });
+    Session soloAlice = makeSessionWithSerial(smSolo, 1, 101, "Alice", "TownA");
+    soloSerial[0] = partiesSolo.createParty(soloAlice, "Solo", "TownA", 101, "DungeonA", 1, 4, "", false)
+        .party().partySerial();
+    check(partiesSolo.setReady(soloAlice, true).status() == Status.OK, "solo Alice ready");
+    check(partiesSolo.startEnterWaiting(soloAlice, 0).status() == Status.OK, "solo launch ok");
+    String soloRunId = partiesSolo.dungeonSync().snapshot(soloSerial[0]).runId();
+    soloAlice.dungeonRunId(soloRunId);
+    soloAlice.villageEntry(false);
+    soloAlice.currentStage("DungeonA");
+
+    Session soloAliceTown = makeSessionWithSerial(smSolo, 1, 201, "Alice", "TownA");
+    soloAliceTown.dungeonRunId(null);
+    soloAliceTown.villageEntry(true);
+    dropSession(smSolo, soloAlice);
+    partiesSolo.onDisconnect(soloAlice);
+
+    check(!partiesSolo.dungeonSync().hasActiveRun(soloSerial[0]),
+        "solo run cleared when memberOrder becomes empty");
+    check(soloAborts.size() == 1 && "ALL_MEMBERS_REMOVED".equals(soloAborts.get(0)),
+        "onRunAborted fired once with ALL_MEMBERS_REMOVED for solo run");
+    check(soloLockFree.get(), "solo onRunAborted executed outside synchronized(state)");
+
+    // Subcase B: 2-member run where both members reconnect in town via refreshReconnectedMemberLocked.
+    Fixture f = makeTwoMemberParty(false);
+    List<String> duoAborts = new ArrayList<>();
+    AtomicBoolean duoLockFree = new AtomicBoolean(false);
+    f.parties.setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override
+      public void onRunAborted(PartyDungeonSync.RunSnapshot run, String reason) {
+        verifyLockFreePartyRead(f.parties, f.partySerial);
+        duoLockFree.set(true);
+        duoAborts.add(reason);
+      }
+    });
+    launchRun(f);
+    String duoRunId = f.parties.dungeonSync().snapshot(f.partySerial).runId();
+    f.alice.dungeonRunId(duoRunId);
+    f.alice.villageEntry(false);
+    f.bob.dungeonRunId(duoRunId);
+    f.bob.villageEntry(false);
+
+    makeSessionWithSerial(f.sessions, 2, 202, "Bob", "TownA");
+    dropSession(f.sessions, f.bob);
+    f.parties.onDisconnect(f.bob);
+    check(f.parties.dungeonSync().hasActiveRun(f.partySerial),
+        "run still active after first member removed");
+    check(duoAborts.isEmpty(), "no abort while Alice remains in memberOrder");
+
+    makeSessionWithSerial(f.sessions, 1, 201, "Alice", "TownA");
+    dropSession(f.sessions, f.alice);
+    f.parties.onDisconnect(f.alice);
+    check(!f.parties.dungeonSync().hasActiveRun(f.partySerial),
+        "duo run cleared after all members removed");
+    check(duoAborts.size() == 1 && "ALL_MEMBERS_REMOVED".equals(duoAborts.get(0)),
+        "onRunAborted fired once with ALL_MEMBERS_REMOVED when memberOrder empties");
+    check(duoLockFree.get(), "duo onRunAborted executed outside synchronized(state)");
+  }
+
+  private static void testAllMembersDisconnectAbortsOutsideLock() {
+    Fixture f = makeTwoMemberParty(false);
+    List<String> abortedReasons = new ArrayList<>();
+    AtomicBoolean lockFreeVerified = new AtomicBoolean(false);
+    f.parties.setDungeonEventListener(new PartyDungeonSync.DungeonEventListener() {
+      @Override
+      public void onRunAborted(PartyDungeonSync.RunSnapshot run, String reason) {
+        verifyLockFreePartyRead(f.parties, f.partySerial);
+        lockFreeVerified.set(true);
+        abortedReasons.add(reason);
+      }
+    });
+
+    launchRun(f);
+    dropSession(f.sessions, f.alice);
+    f.parties.onDisconnect(f.alice);
+    check(abortedReasons.isEmpty(), "no abort while Bob is still online");
+    check(f.parties.dungeonSync().hasActiveRun(f.partySerial), "run still active during grace");
+
+    dropSession(f.sessions, f.bob);
+    f.parties.onDisconnect(f.bob);
+    check(!f.parties.dungeonSync().hasActiveRun(f.partySerial),
+        "hasActiveRun false after all members disconnect");
+    check(f.parties.getPartyInfo(f.partySerial) == null,
+        "party removed after all members disconnect");
+    check(abortedReasons.size() == 1 && "ALL_MEMBERS_DISCONNECTED".equals(abortedReasons.get(0)),
+        "onRunAborted fired once with ALL_MEMBERS_DISCONNECTED");
+    check(lockFreeVerified.get(), "onRunAborted executed outside synchronized(state)");
+  }
+
+  private static void testTryRejoinSyncsActorSerialAndWirePayloadAndPreservesStage() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rxPackets = new HashMap<>();
+    AtomicLong clockNs = new AtomicLong(1_000_000_000L);
+    AtomicLong clockMs = new AtomicLong(1_000_000L);
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rxPackets.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        Map.of(),
+        null,
+        null,
+        null,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        clockNs::get,
+        clockMs::get,
+        session -> new MemberProfile(
+            session.account(),
+            session.playerSerial() == 777 ? 7 : 1,
+            session.playerSerial() == 777 ? 55 : 10,
+            900L, 1000L, 400, 500, 12345L, 0, 0, 0, 0, false));
+
+    Session alice = makeSessionWithSerial(sm, 1, 101, "Alice", "TownA");
+    Session bob = makeSessionWithSerial(sm, 2, 102, "Bob", "TownA");
+    int serial = parties.createParty(alice, "RejoinTest", "TownA", 101, "DungeonA", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob ready");
+    check(parties.startEnterWaiting(alice, 0).status() == Status.OK, "launch run ok");
+
+    dropSession(sm, bob);
+    parties.onDisconnect(bob);
+    rxPackets.values().forEach(List::clear);
+
+    // Reconnect Bob with new actorSerial=777 and blank currentStage="" -> must sync actorSerial & profile and keep non-blank stage.
+    clockMs.addAndGet(10_000L);
+    clockNs.addAndGet(10_000_000_000L);
+    Session bobReconnected = makeSessionWithSerial(sm, 2, 777, "Bob", "");
+    var rejoin = parties.tryRejoinActiveRun(bobReconnected);
+    check(rejoin.rejoined() && rejoin.party() != null, "Bob rejoined within grace");
+    MemberSnapshot bobSnap = rejoin.party().members().stream()
+        .filter(m -> m.characterId() == 2)
+        .findFirst()
+        .orElse(null);
+    check(bobSnap != null && bobSnap.actorSerial() == 777,
+        "tryRejoinActiveRun synced Bob actorSerial to 777");
+    check(bobSnap.classType() == 7 && bobSnap.level() == 55,
+        "tryRejoinActiveRun synced Bob classType and level from profileResolver");
+    check(bobSnap.villageId() != null && !bobSnap.villageId().isBlank(),
+        "tryRejoinActiveRun preserved non-blank villageId when session.currentStage is blank");
+    check(parties.dungeonSync().disconnectedMembers(serial).isEmpty(),
+        "disconnectedMembers cleared after rejoin");
+
+    Packet aliceInfoPkt = rxPackets.getOrDefault(1, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_PARTY_INFO_RESULT)
+        .reduce((first, second) -> second)
+        .orElse(null);
+    Map<String, Integer> aliceDecoded = decodePartyInfoActorSerials(aliceInfoPkt);
+    check(Integer.valueOf(777).equals(aliceDecoded.get("Bob")),
+        "encoded OP_S2C_PARTY_INFO_RESULT broadcast to Alice contains updated Bob actorSerial 777");
+
+    Packet bobInfoPkt = rxPackets.getOrDefault(2, List.of()).stream()
+        .filter(p -> p.opcode() == PartyModels.OP_S2C_PARTY_INFO_RESULT)
+        .reduce((first, second) -> second)
+        .orElse(null);
+    Map<String, Integer> bobDecoded = decodePartyInfoActorSerials(bobInfoPkt);
+    check(Integer.valueOf(777).equals(bobDecoded.get("Bob")),
+        "encoded OP_S2C_PARTY_INFO_RESULT sent to Bob contains updated actorSerial 777");
+  }
+
   public static void main(String[] args) {
     testReturnToTownReconcilesActiveRun();
     testJoinAndRespondInviteReconcileActiveRun();
@@ -565,6 +890,10 @@ public final class PartyReconcileAndLockRegression {
     testChangePartyInfoBlockedDuringEnterWaitingAndRecoveredAfterTimeout();
     testStartEnterWaitingDoesNotHoldLockDuringEligibilityLookup();
     testExpiredEnterWaitingReconcilesOnKickLeaveAndRespondInvite();
-    System.out.println("PASS: PartyReconcileAndLockRegression (all 11 cases)");
+    testRefreshReconnectedCleansInDungeonAndDisconnectedMembers();
+    testRemoveAllMembersFromActiveRunAbortsOutsideLock();
+    testAllMembersDisconnectAbortsOutsideLock();
+    testTryRejoinSyncsActorSerialAndWirePayloadAndPreservesStage();
+    System.out.println("PASS: PartyReconcileAndLockRegression (all 15 cases)");
   }
 }

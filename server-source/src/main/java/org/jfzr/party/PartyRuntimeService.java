@@ -1323,6 +1323,7 @@ public final class PartyRuntimeService implements AutoCloseable {
       return new RejoinResult(Status.INVALID_STATE, "INACTIVE_SESSION", null, null, null);
     }
     int charId = session.characterId();
+    MemberProfile rejoinProfile = state.hasProfileResolver() ? state.resolveProfile(session) : null;
     LeaderReconcile expired;
     PartySnapshot partySnap = null;
     PartyDungeonSync.RunSnapshot runSnap = null;
@@ -1348,7 +1349,7 @@ public final class PartyRuntimeService implements AutoCloseable {
         }
         partySnap = null;
       } else {
-        runTermination = convergeReconnectedMemberLocked(p, charId, session, false);
+        runTermination = convergeReconnectedMemberLocked(p, charId, session, false, rejoinProfile);
         partySnap = p.snapshot();
         runSnap = state.dungeonSync.snapshot(p.serial);
         mazeSnap = state.dungeonSync.getMazeRunSnapshot(p.serial);
@@ -1597,7 +1598,7 @@ public final class PartyRuntimeService implements AutoCloseable {
     p.enterWaiting = true;
     p.enterWaitingStartedAtNs = nowNs;
     p.parallelMazeStep = parallelMazeStep;
-    EnterCompletion completed = tryCompleteEnterWaitingLocked(p);
+    EnterCompletion completed = tryCompleteEnterWaitingLocked(p, precomputed);
     PartySnapshot snap = completed != null && completed.party() != null ? completed.party() : p.snapshot();
     return new StartEnterOutcome(snap, pruned, completed, null, false, p.serial);
   }
@@ -2011,19 +2012,29 @@ public final class PartyRuntimeService implements AutoCloseable {
     if (p == null) {
       return null;
     }
-    return convergeReconnectedMemberLocked(p, charId, replacement, true);
+    return convergeReconnectedMemberLocked(p, charId, replacement, true, null);
   }
 
   private PartyDungeonSync.RunTermination convergeReconnectedMemberLocked(
-      MutableParty p, int charId, Session session, boolean removeIfNotInActiveRun) {
+      MutableParty p,
+      int charId,
+      Session session,
+      boolean removeIfNotInActiveRun,
+      MemberProfile profile) {
     MutableMember m = p.members.get(charId);
     if (m != null) {
+      String prevVillageId = m.villageId;
       m.syncFromSession(session);
+      if (profile != null) {
+        m.applyProfile(profile, null);
+      }
       if (removeIfNotInActiveRun) {
         m.ready = false;
         m.inWarpGate = false;
         m.warpGateId = "";
         state.bridgeReadyRoom(charId, false);
+      } else if (m.villageId.isBlank()) {
+        restoreRejoinVillageFallbackLocked(p.serial, m, prevVillageId);
       }
     }
     p.disconnectedMembers.remove(charId);
@@ -2037,6 +2048,18 @@ public final class PartyRuntimeService implements AutoCloseable {
       return state.dungeonSync.removeMemberFromActiveRun(p.serial, charId);
     }
     return null;
+  }
+
+  private void restoreRejoinVillageFallbackLocked(
+      int partySerial, MutableMember member, String prevVillageId) {
+    if (prevVillageId != null && !prevVillageId.isBlank()) {
+      member.villageId = prevVillageId;
+      return;
+    }
+    PartyDungeonSync.RunSnapshot activeRun = state.dungeonSync.snapshot(partySerial);
+    if (activeRun != null && activeRun.stageId() != null && !activeRun.stageId().isBlank()) {
+      member.villageId = activeRun.stageId();
+    }
   }
 
   private static boolean hasActiveDungeonRun(Session session) {
@@ -2100,6 +2123,11 @@ public final class PartyRuntimeService implements AutoCloseable {
   }
 
   private EnterCompletion tryCompleteEnterWaitingLocked(MutableParty p) {
+    return tryCompleteEnterWaitingLocked(p, Map.of());
+  }
+
+  private EnterCompletion tryCompleteEnterWaitingLocked(
+      MutableParty p, Map<Integer, MemberMazeEligibility> precomputed) {
     if (!p.enterWaiting || p.members.isEmpty()) {
       return null;
     }
@@ -2128,7 +2156,7 @@ public final class PartyRuntimeService implements AutoCloseable {
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, false);
     }
     if (!validateAllMembersForEnterLocked(p)
-        || validateMazeEntryLocked(p, p.parallelMazeStep, Map.of()) != null
+        || validateMazeEntryLocked(p, p.parallelMazeStep, precomputed) != null
         || validateAllMembersEntryPrereqsLocked(p, p.parallelMazeStep) != null) {
       resetEnterWaitingLocked(p);
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, true);

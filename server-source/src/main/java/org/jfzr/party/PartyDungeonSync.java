@@ -707,16 +707,13 @@ public final class PartyDungeonSync {
       return null;
     }
     run.lastActivityAtNs = nowNs();
+    if (run.memberOrder.isEmpty()) {
+      return abortRunLocked(partySerial, "ALL_MEMBERS_REMOVED");
+    }
     if (run.inDungeonCharIds.isEmpty()) {
       run.completed = true;
       runs.remove(partySerial);
       return new RunTermination(run.snapshot(), false, "");
-    }
-    if (run.memberOrder.isEmpty()) {
-      run.completed = true;
-      run.inDungeonCharIds.clear();
-      runs.remove(partySerial);
-      return new RunTermination(run.snapshot(), true, "NO_ACTIVE_MEMBERS");
     }
     if (run.leaderCharId == charId) {
       run.leaderCharId = run.memberOrder.get(0);
