@@ -87,7 +87,7 @@ final class P12CashShop {
   private static final DateTimeFormatter VIP_EXPIRE_FMT =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
   private static final P12EntitlementTransactions.QuotaRule PLAYER_SLOT_QUOTA =
-      new P12EntitlementTransactions.QuotaRule("premium_player_slot", 8, false);
+      new P12EntitlementTransactions.QuotaRule("premium_player_slot", 8, false, true);
   private static final P12EntitlementTransactions.QuotaRule BANK_EXPAND_QUOTA =
       new P12EntitlementTransactions.QuotaRule("bank_expand", 6, false);
   private static final P12EntitlementTransactions.QuotaRule PLANT_SLOT_QUOTA =
