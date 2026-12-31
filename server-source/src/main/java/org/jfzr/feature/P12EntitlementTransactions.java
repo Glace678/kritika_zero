@@ -2374,10 +2374,21 @@ final class P12EntitlementTransactions {
     if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return new long[] {0L, 0L};
     }
-    String sql =
-        "SELECT COUNT(*), COALESCE(SUM(price_point), 0)"
-            + " FROM cash_purchase_log WHERE account_id = ? AND result = 'OK'";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+    boolean hasRefundOfLog = hasTableColumn(connection, "cash_purchase_log", "refund_of_log_id");
+    boolean hasRefundedAt = hasTableColumn(connection, "cash_purchase_log", "refunded_at");
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT COUNT(*), COALESCE(SUM(ok.price_point), 0)"
+                + " FROM cash_purchase_log ok WHERE ok.account_id = ? AND ok.result = 'OK'");
+    if (hasRefundOfLog) {
+      sql.append(
+          " AND NOT EXISTS(SELECT 1 FROM cash_purchase_log r"
+              + " WHERE r.result = 'REFUND' AND r.refund_of_log_id = ok.id)");
+    }
+    if (hasRefundedAt) {
+      sql.append(" AND ok.refunded_at IS NULL");
+    }
+    try (PreparedStatement stmt = connection.prepareStatement(sql.toString())) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next() ? new long[] {rows.getLong(1), rows.getLong(2)} : new long[] {0L, 0L};
@@ -2395,7 +2406,8 @@ final class P12EntitlementTransactions {
             + " COALESCE(SUM(CASE WHEN status = 'PENDING' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(MAX(created_at), 0)"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status <> 'VOIDED'";
+            + " FROM p12_cashshop_point_ledger"
+            + " WHERE account_id = ? AND status IN ('PENDING', 'CLAIMED')";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2422,7 +2434,8 @@ final class P12EntitlementTransactions {
     String sql =
         "SELECT ledger_id, purchase_log_id, oid_product, spent_points, rebate_points,"
             + " status, created_at, claimed_at FROM p12_cashshop_point_ledger"
-            + " WHERE account_id = ? ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
+            + " WHERE account_id = ? AND status IN ('PENDING', 'CLAIMED')"
+            + " ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
     List<PointRefundRow> rowsOut = new ArrayList<>();
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
@@ -2515,7 +2528,8 @@ final class P12EntitlementTransactions {
     }
     String sql =
         "SELECT ledger_id, oid_product, spent_points, rebate_points, status, created_at, claimed_at"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ?"
+            + " FROM p12_cashshop_point_ledger"
+            + " WHERE account_id = ? AND status IN ('PENDING', 'CLAIMED')"
             + " ORDER BY created_at DESC, ledger_id DESC LIMIT ?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);

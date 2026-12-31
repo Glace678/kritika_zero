@@ -116,27 +116,47 @@ final class FeatureLedger {
       long account,
       long role,
       String id,
-      CashShopCatalogPolicy.Offer offer)
+      CashShopCatalogPolicy.Offer offer,
+      long purchaseLogId)
       throws SQLException {
     if (offer.membership()) {
       extend(connection, account, FeatureService.parseDays(offer.memo()), DailyGrants.now());
-    } else {
-      int slot = db.nextSlotIndex(connection, role, "PURCHASE");
-      int units = offer.units();
+      return;
+    }
+    int slot = db.nextSlotIndex(connection, role, "PURCHASE");
+    int units = offer.units();
+    boolean hasLogId = hasColumn(connection, "character_cash_storage", "purchase_log_id");
+    if (hasLogId) {
       write(
           connection,
           "INSERT INTO"
               + " character_cash_storage(character_id,item_row_id,item_id,product_id,"
-              + "status,tab,slot_index,stack_count)"
-              + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?)",
-          role, offer.itemRowId(), offer.itemId(), id, slot, units);
+              + "status,tab,slot_index,stack_count,purchase_log_id)"
+              + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,?)",
+          role, offer.itemRowId(), offer.itemId(), id, slot, units, purchaseLogId);
       String saved = """
           SELECT 1 FROM character_cash_storage WHERE rowid=last_insert_rowid()
           AND character_id=? AND item_row_id=? AND item_id IS ? AND product_id=?
           AND status='STORED' AND tab='PURCHASE' AND slot_index=? AND stack_count=?
+          AND purchase_log_id=?
           """;
-      requireSaved(connection, saved, role, offer.itemRowId(), offer.itemId(), id, slot, units);
+      requireSaved(
+          connection, saved, role, offer.itemRowId(), offer.itemId(), id, slot, units, purchaseLogId);
+      return;
     }
+    write(
+        connection,
+        "INSERT INTO"
+            + " character_cash_storage(character_id,item_row_id,item_id,product_id,"
+            + "status,tab,slot_index,stack_count)"
+            + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?)",
+        role, offer.itemRowId(), offer.itemId(), id, slot, units);
+    String saved = """
+        SELECT 1 FROM character_cash_storage WHERE rowid=last_insert_rowid()
+        AND character_id=? AND item_row_id=? AND item_id IS ? AND product_id=?
+        AND status='STORED' AND tab='PURCHASE' AND slot_index=? AND stack_count=?
+        """;
+    requireSaved(connection, saved, role, offer.itemRowId(), offer.itemId(), id, slot, units);
   }
 
   private static FeatureService.Result validatePurchase(
@@ -199,8 +219,8 @@ final class FeatureLedger {
           connection,
           "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?",
           price, account, price);
-      deliverPurchasedProduct(connection, db, account, role, id, offer);
-      recordPurchase(connection, account, role, id, price, cashAfter);
+      long purchaseLogId = recordPurchase(connection, account, role, id, price, cashAfter);
+      deliverPurchasedProduct(connection, db, account, role, id, offer, purchaseLogId);
       requireSaved(connection, "SELECT 1 FROM account WHERE id=? AND cash_point=?",
           account, cashAfter);
       org.jfzr.economy.zenith.CashPointJournal.consume(
@@ -228,21 +248,64 @@ final class FeatureLedger {
     }
   }
 
-  private static void recordPurchase(
+  private static long recordPurchase(
       Connection connection, long account, long role, String id, int price, int cashAfter)
       throws SQLException {
+    boolean hasCashPaid =
+        hasColumn(connection, "cash_purchase_log", "cash_paid")
+            && hasColumn(connection, "cash_purchase_log", "bound_cash_paid");
+    boolean hasLegacySplit =
+        hasColumn(connection, "cash_purchase_log", "paid_cash_point")
+            && hasColumn(connection, "cash_purchase_log", "paid_bound_cash_point");
+    StringBuilder cols =
+        new StringBuilder("account_id,character_id,product_id,price_point,cash_point_after,result");
+    StringBuilder placeholders = new StringBuilder("?,?,?,?,?,'OK'");
+    java.util.List<Object> params = new java.util.ArrayList<>();
+    params.add(account);
+    params.add(role);
+    params.add(id);
+    params.add(price);
+    params.add(cashAfter);
+    if (hasCashPaid) {
+      cols.append(",cash_paid,bound_cash_paid");
+      placeholders.append(",?,?");
+      params.add(price);
+      params.add(0);
+    }
+    if (hasLegacySplit) {
+      cols.append(",paid_cash_point,paid_bound_cash_point");
+      placeholders.append(",?,?");
+      params.add(price);
+      params.add(0);
+    }
     write(
         connection,
-        "INSERT INTO"
-            + " cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)"
-            + " VALUES(?,?,?,?,?,'OK')",
-        account, role, id, price, cashAfter);
+        "INSERT INTO cash_purchase_log(" + cols + ") VALUES(" + placeholders + ")",
+        params.toArray());
+    long purchaseLogId = P12EntitlementTransactions.lastInsertRowId(connection);
+    if (purchaseLogId <= 0L) {
+      throw new SQLException("Failed to resolve inserted purchase_log_id");
+    }
     String saved = """
-        SELECT 1 FROM cash_purchase_log WHERE rowid=last_insert_rowid()
+        SELECT 1 FROM cash_purchase_log WHERE id=?
         AND account_id=? AND character_id=? AND product_id=? AND price_point=?
         AND cash_point_after=? AND result='OK'
         """;
-    requireSaved(connection, saved, account, role, id, price, cashAfter);
+    requireSaved(connection, saved, purchaseLogId, account, role, id, price, cashAfter);
+    return purchaseLogId;
+  }
+
+  private static boolean hasColumn(Connection connection, String table, String column)
+      throws SQLException {
+    try (var statement = connection.prepareStatement("PRAGMA table_info(" + table + ")");
+        var rows = statement.executeQuery()) {
+      while (rows.next()) {
+        if (column.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
   }
 
   static void extend(FeatureDb db, long account, int days) {

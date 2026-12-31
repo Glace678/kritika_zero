@@ -60,10 +60,14 @@ final class FeatureStorageLayout {
             + " TEXT,product_id TEXT,status TEXT NOT NULL DEFAULT 'STORED',purchased_at TEXT"
             + " DEFAULT CURRENT_TIMESTAMP,claimed_at TEXT,tab TEXT NOT NULL DEFAULT"
             + " 'PURCHASE',slot_index INTEGER NOT NULL DEFAULT -1,stack_count INTEGER NOT NULL"
-            + " DEFAULT 1)");
+            + " DEFAULT 1,purchase_log_id INTEGER DEFAULT NULL)");
     statement.executeUpdate(
         "CREATE INDEX IF NOT EXISTS idx_cash_storage_char ON character_cash_storage(character_id,"
             + " status)");
+    statement.executeUpdate(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_storage_purchase_log"
+            + " ON character_cash_storage(purchase_log_id)"
+            + " WHERE purchase_log_id IS NOT NULL AND purchase_log_id > 0");
   }
 
   private static void createAccountFeatures(Statement statement) throws Exception {
@@ -79,13 +83,18 @@ final class FeatureStorageLayout {
         "CREATE TABLE IF NOT EXISTS cash_purchase_log(id INTEGER PRIMARY KEY"
             + " AUTOINCREMENT,account_id INTEGER, character_id INTEGER,product_id TEXT,"
             + " price_point INTEGER, cash_point_after INTEGER,result TEXT, at TEXT DEFAULT"
-            + " CURRENT_TIMESTAMP)");
+            + " CURRENT_TIMESTAMP, cash_paid INTEGER DEFAULT NULL, bound_cash_paid INTEGER"
+            + " DEFAULT NULL, refund_of_log_id INTEGER DEFAULT NULL)");
     statement.executeUpdate(
         "CREATE INDEX IF NOT EXISTS idx_receipt_role_product ON"
             + " cash_purchase_log(character_id,product_id,result)");
     statement.executeUpdate(
         "CREATE INDEX IF NOT EXISTS idx_receipt_account_product ON"
             + " cash_purchase_log(account_id,product_id,result)");
+    statement.executeUpdate(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_purchase_refund_once"
+            + " ON cash_purchase_log(refund_of_log_id)"
+            + " WHERE result = 'REFUND' AND refund_of_log_id IS NOT NULL AND refund_of_log_id > 0");
     statement.executeUpdate(
         "CREATE TABLE IF NOT EXISTS feature_state(k TEXT PRIMARY KEY, v TEXT)");
     statement.executeUpdate(
@@ -117,12 +126,23 @@ final class FeatureStorageLayout {
       addMissing(ddl, "character_cash_storage",
           "tab TEXT NOT NULL DEFAULT 'PURCHASE'",
           "slot_index INTEGER NOT NULL DEFAULT -1",
-          "stack_count INTEGER NOT NULL DEFAULT 1");
+          "stack_count INTEGER NOT NULL DEFAULT 1",
+          "purchase_log_id INTEGER DEFAULT NULL");
+      addMissing(ddl, "cash_purchase_log",
+          "cash_paid INTEGER DEFAULT NULL",
+          "bound_cash_paid INTEGER DEFAULT NULL",
+          "refund_of_log_id INTEGER DEFAULT NULL");
       // Old installations acquire tab and slot above; never index a missing historical column.
       ddl.executeUpdate("CREATE INDEX IF NOT EXISTS idx_cash_storage_order"
           + " ON character_cash_storage(character_id,status,tab,slot_index)");
       ddl.executeUpdate("CREATE INDEX IF NOT EXISTS idx_cash_storage_slots"
           + " ON character_cash_storage(character_id,status,slot_index,tab)");
+      ddl.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_storage_purchase_log"
+          + " ON character_cash_storage(purchase_log_id)"
+          + " WHERE purchase_log_id IS NOT NULL AND purchase_log_id > 0");
+      ddl.executeUpdate("CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_purchase_refund_once"
+          + " ON cash_purchase_log(refund_of_log_id)"
+          + " WHERE result = 'REFUND' AND refund_of_log_id IS NOT NULL AND refund_of_log_id > 0");
       addProductColumns(ddl);
     }
   }
