@@ -34,15 +34,23 @@ public final class L034ReplayArchiveIsolationTest {
 
   private static Path writeFastZstd(Path root) throws IOException {
     Path script = root.resolve("fast-zstd.sh");
-    Files.writeString(script, "#!/bin/sh\nprintf 'ZSTD_PAYLOAD_BLOCK_0123456789'\n", StandardCharsets.UTF_8);
+    Files.writeString(
+        script,
+        "#!/bin/sh\nprintf '\\050\\265\\057\\375ZSTD_PAYLOAD_BLOCK_0123456789'\n",
+        StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
     return script;
   }
 
   private static Path writeSizedZstd(Path root, String name, int firstBlocks, int firstSize, int lastSize)
       throws IOException {
+    if (firstSize < 4 || lastSize < 4) {
+      throw new IllegalArgumentException("sized zstd stub requires block size >= 4 bytes");
+    }
     Path counter = root.resolve(name + ".count");
     Path script = root.resolve(name + ".sh");
+    int firstPad = firstSize - 4;
+    int lastPad = lastSize - 4;
     String body =
         "#!/bin/sh\n"
             + "c=0\n"
@@ -50,9 +58,11 @@ public final class L034ReplayArchiveIsolationTest {
             + "c=$((c + 1))\n"
             + "printf '%s' \"$c\" > \"" + counter + "\"\n"
             + "if [ \"$c\" -le " + firstBlocks + " ]; then\n"
-            + "  head -c " + firstSize + " /dev/zero\n"
+            + "  printf '\\050\\265\\057\\375'\n"
+            + "  head -c " + firstPad + " /dev/zero\n"
             + "else\n"
-            + "  head -c " + lastSize + " /dev/zero\n"
+            + "  printf '\\050\\265\\057\\375'\n"
+            + "  head -c " + lastPad + " /dev/zero\n"
             + "fi\n";
     Files.writeString(script, body, StandardCharsets.UTF_8);
     Files.setPosixFilePermissions(script, PosixFilePermissions.fromString("rwxr-xr-x"));
