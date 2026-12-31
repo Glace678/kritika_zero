@@ -22,6 +22,7 @@ import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.pvp.RankingPersistenceService;
+import org.jfzr.redteam.guards.L060_ProjectileBoundGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -179,6 +180,7 @@ public final class P12CombatReports {
   public static void clearState(Session session) {
     STATES.remove(sessionKey(session));
     FairPlayReportBridge.clear(session);
+    L060_ProjectileBoundGuard.clearSession(session);
     if (session != null && session.playerSerial() > 0) {
       defaultBuffScheduler.removeActor(session.playerSerial());
     }
@@ -360,7 +362,7 @@ public final class P12CombatReports {
     byte[] body = packet.body() == null ? new byte[0] : packet.body();
     long nowMs = System.currentTimeMillis();
     int opcode = packet.opcode();
-    if (handleActionUplink(db, opcode, body, session, state)) {
+    if (handleActionUplink(db, opcode, body, session, state, nowMs)) {
       return true;
     }
     if (handleStageUplink(db, opcode, body, session, state, buffs, nowMs)) {
@@ -373,7 +375,7 @@ public final class P12CombatReports {
   }
 
   private static boolean handleActionUplink(
-      Database db, int opcode, byte[] body, Session session, ActorReportState state) {
+      Database db, int opcode, byte[] body, Session session, ActorReportState state, long nowMs) {
     switch (opcode) {
       case OP_REBIRTH_POS -> applyRebirthPose(db, body, session, state);
       case OP_START_AIR -> state.airActive = true;
@@ -387,8 +389,10 @@ public final class P12CombatReports {
       case OP_HIT_EVENT_OPT -> state.hitEventOptionCount++;
       case OP_EVENT_OPT -> state.eventOptionCount++;
       case OP_FALLING_ACTORS -> state.fallingActorCount++;
-      case OP_PROJ_BOUND -> trackProjectileSerials(body, state, true);
-      case OP_DESTROY_PROJ -> trackProjectileSerials(body, state, false);
+      case OP_PROJ_BOUND ->
+          L060_ProjectileBoundGuard.trackBounded(session, state, body, true, nowMs);
+      case OP_DESTROY_PROJ ->
+          L060_ProjectileBoundGuard.trackBounded(session, state, body, false, nowMs);
       default -> {
         return false;
       }
@@ -425,6 +429,7 @@ public final class P12CombatReports {
       case OP_RENEW_SECTOR -> {
         state.sectorRenewals++;
         state.activeProjectiles.clear();
+        L060_ProjectileBoundGuard.clearSession(session);
         if (session != null && session.playerSerial() > 0) {
           buffs.removeFloorsByOwner(session.playerSerial());
         }
@@ -501,6 +506,7 @@ public final class P12CombatReports {
     }
     state.sectorRenewals++;
     state.activeProjectiles.clear();
+    L060_ProjectileBoundGuard.clearSession(session);
     clearOwnerFloors(session, buffs, nowMs);
     if (db != null) {
       StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
@@ -1000,23 +1006,6 @@ public final class P12CombatReports {
     state.lastPositionTimestamp = (int) clientTs;
     if (session != null) {
       session.scenePosition(pos);
-    }
-  }
-
-  private static void trackProjectileSerials(byte[] body, ActorReportState state, boolean add) {
-    if (body.length < 8) {
-      return;
-    }
-    PacketReader r = new PacketReader(body);
-    r.u32(); // tag+type header
-    int count = (int) Math.min(MAX_BATCH_ENTRIES, r.u32());
-    for (int i = 0; i < count && r.remaining() >= 4; i++) {
-      int serial = (int) r.u32();
-      if (add) {
-        state.activeProjectiles.add(serial);
-      } else {
-        state.activeProjectiles.remove(serial);
-      }
     }
   }
 

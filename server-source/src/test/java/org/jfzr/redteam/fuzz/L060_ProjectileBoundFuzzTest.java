@@ -32,29 +32,61 @@ public final class L060_ProjectileBoundFuzzTest {
 
   public static void main(String[] args) throws Exception {
     testBaselineVsGuardedC1();
+    testP12HandleLifecycleAndIdempotency();
     testNonCombatRejection();
     testTtlExpirationAndDestroyReclamation();
     testConcurrentStressAndClearSession();
-    System.out.println("L060_ProjectileBoundFuzzTest: ALL 4 CHECKS PASS");
+    System.out.println("L060_ProjectileBoundFuzzTest: ALL 5 CHECKS PASS");
   }
 
   private static void testBaselineVsGuardedC1() {
-    Session baselineSession = newCombatSession("l060-c1-baseline", 1001);
+    Session wiredSession = newCombatSession("l060-c1-wired", 1001);
     Session guardedSession = newCombatSession("l060-c1-guarded", 1002);
+    Session rollbackSession = newCombatSession("l060-c1-rollback", 1003);
     P12CombatReports.ActorReportState guardedState = new P12CombatReports.ActorReportState();
+    String prevProp = System.getProperty(L060_ProjectileBoundGuard.GUARD_ENABLED_PROP);
     try {
+      // 1. Real P12CombatReports.handle entry under C1 flood (1,000 frames x 256 serials)
+      long wiredStartNs = System.nanoTime();
+      for (int frame = 0; frame < C1_FRAMES; frame++) {
+        byte[] payload = buildSerialBatch(frame * C1_ENTRIES_PER_FRAME + 1, C1_ENTRIES_PER_FRAME);
+        P12CombatReports.handle(
+            wiredSession, new Packet(P12CombatReports.OP_PROJ_BOUND, payload), null, null);
+        int activeAtFrame = P12CombatReports.stateOf(wiredSession).activeProjectiles.size();
+        check(
+            activeAtFrame <= L060_ProjectileBoundGuard.MAX_ACTIVE_PROJECTILES_PER_ACTOR,
+            "P12CombatReports.handle C1 exceeded cap at frame " + frame + ": " + activeAtFrame);
+      }
+      long wiredMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - wiredStartNs);
+      int wiredCount = P12CombatReports.stateOf(wiredSession).activeProjectiles.size();
+      int wiredTracked = L060_ProjectileBoundGuard.trackedCount(wiredSession);
+      check(
+          wiredCount <= L060_ProjectileBoundGuard.MAX_ACTIVE_PROJECTILES_PER_ACTOR,
+          "P12CombatReports.handle final activeProjectiles <= 256, got " + wiredCount);
+      check(
+          wiredTracked == wiredCount,
+          "P12CombatReports.handle trackedCount (" + wiredTracked + ") == activeProjectiles (" + wiredCount + ")");
+
+      // 2. Rollback switch (-Djfzr.l060.projGuard=false) reproduces legacy unbounded baseline
+      System.setProperty(L060_ProjectileBoundGuard.GUARD_ENABLED_PROP, "false");
       long baseStartNs = System.nanoTime();
       for (int frame = 0; frame < C1_FRAMES; frame++) {
         byte[] payload = buildSerialBatch(frame * C1_ENTRIES_PER_FRAME + 1, C1_ENTRIES_PER_FRAME);
         P12CombatReports.handle(
-            baselineSession, new Packet(P12CombatReports.OP_PROJ_BOUND, payload), null, null);
+            rollbackSession, new Packet(P12CombatReports.OP_PROJ_BOUND, payload), null, null);
       }
       long baseMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - baseStartNs);
-      int baselineCount = P12CombatReports.stateOf(baselineSession).activeProjectiles.size();
+      int baselineCount = P12CombatReports.stateOf(rollbackSession).activeProjectiles.size();
       check(
           baselineCount == C1_FRAMES * C1_ENTRIES_PER_FRAME,
-          "baseline C1 expected 256000 activeProjectiles, got " + baselineCount);
+          "rollback baseline C1 expected 256000 activeProjectiles, got " + baselineCount);
+      if (prevProp == null) {
+        System.clearProperty(L060_ProjectileBoundGuard.GUARD_ENABLED_PROP);
+      } else {
+        System.setProperty(L060_ProjectileBoundGuard.GUARD_ENABLED_PROP, prevProp);
+      }
 
+      // 3. Direct L060_ProjectileBoundGuard.trackBounded counters check
       long nowMs = 1_000_000L;
       long totalAccepted = 0L;
       long totalRejectedCap = 0L;
@@ -80,7 +112,10 @@ public final class L060_ProjectileBoundFuzzTest {
       check(trackedCount == guardedCount, "trackedCount matches activeProjectiles size");
       check(totalRejectedCap > 0L, "expected rejectedCapacity > 0, got " + totalRejectedCap);
       System.out.printf(
-          "[PASS] C1 baseline vs guarded: baseline=%d (%dms) guarded=%d/%d (%dms) accepted=%d rejectedCap=%d%n",
+          "[PASS] C1 wired vs rollback: wired=%d/%d (%dms) rollback=%d (%dms) direct=%d/%d (%dms) accepted=%d rejectedCap=%d%n",
+          wiredCount,
+          L060_ProjectileBoundGuard.MAX_ACTIVE_PROJECTILES_PER_ACTOR,
+          wiredMs,
           baselineCount,
           baseMs,
           guardedCount,
@@ -89,8 +124,75 @@ public final class L060_ProjectileBoundFuzzTest {
           totalAccepted,
           totalRejectedCap);
     } finally {
-      P12CombatReports.clearState(baselineSession);
+      if (prevProp == null) {
+        System.clearProperty(L060_ProjectileBoundGuard.GUARD_ENABLED_PROP);
+      } else {
+        System.setProperty(L060_ProjectileBoundGuard.GUARD_ENABLED_PROP, prevProp);
+      }
+      P12CombatReports.clearState(wiredSession);
+      P12CombatReports.clearState(rollbackSession);
       L060_ProjectileBoundGuard.clearSession(guardedSession);
+    }
+  }
+
+  private static void testP12HandleLifecycleAndIdempotency() {
+    Session townSession = newCombatSession("l060-p12-town", 1501);
+    townSession.villageEntry(true);
+    Session combatSession = newCombatSession("l060-p12-combat", 1502);
+    try {
+      // Non-combat OP_PROJ_BOUND via P12CombatReports.handle must be rejected
+      byte[] townPayload = buildSerialBatch(50_001, 16);
+      P12CombatReports.handle(
+          townSession, new Packet(P12CombatReports.OP_PROJ_BOUND, townPayload), null, null);
+      check(
+          P12CombatReports.stateOf(townSession).activeProjectiles.isEmpty(),
+          "town P12CombatReports.handle must not retain projectiles");
+      check(
+          L060_ProjectileBoundGuard.trackedCount(townSession) == 0,
+          "town P12CombatReports.handle must not create guard bucket");
+
+      // Combat OP_PROJ_BOUND + idempotent OP_DESTROY_PROJ (existing + missing serials)
+      byte[] addPayload = buildSerialBatch(60_001, 4);
+      P12CombatReports.handle(
+          combatSession, new Packet(P12CombatReports.OP_PROJ_BOUND, addPayload), null, null);
+      check(
+          P12CombatReports.stateOf(combatSession).activeProjectiles.size() == 4
+              && L060_ProjectileBoundGuard.trackedCount(combatSession) == 4,
+          "combat P12CombatReports.handle tracks 4 projectiles");
+
+      byte[] destroyPayload = buildSerialBatch(60_003, 4); // 60003, 60004 exist; 60005, 60006 missing
+      P12CombatReports.handle(
+          combatSession, new Packet(P12CombatReports.OP_DESTROY_PROJ, destroyPayload), null, null);
+      P12CombatReports.handle(
+          combatSession, new Packet(P12CombatReports.OP_DESTROY_PROJ, destroyPayload), null, null);
+      check(
+          P12CombatReports.stateOf(combatSession).activeProjectiles.size() == 2
+              && L060_ProjectileBoundGuard.trackedCount(combatSession) == 2,
+          "idempotent OP_DESTROY_PROJ removes matching and ignores missing serials");
+
+      // OP_RENEW_SECTOR clears both activeProjectiles and guard bucket
+      P12CombatReports.handle(
+          combatSession, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
+      check(
+          P12CombatReports.stateOf(combatSession).activeProjectiles.isEmpty()
+              && L060_ProjectileBoundGuard.trackedCount(combatSession) == 0,
+          "OP_RENEW_SECTOR clears activeProjectiles and guard bucket");
+
+      // Re-add then verify clearState reclaims guard bucket
+      P12CombatReports.handle(
+          combatSession, new Packet(P12CombatReports.OP_PROJ_BOUND, addPayload), null, null);
+      check(L060_ProjectileBoundGuard.trackedCount(combatSession) == 4, "re-added 4 projectiles");
+      P12CombatReports.clearState(combatSession);
+      check(
+          L060_ProjectileBoundGuard.trackedCount(combatSession) == 0
+              && L060_ProjectileBoundGuard.activeSessionBuckets() == 0,
+          "clearState reclaims guard bucket");
+
+      System.out.println(
+          "[PASS] P12CombatReports.handle lifecycle: townRejected=true idempotentDestroy=true renewAndClearReclaimed=true");
+    } finally {
+      P12CombatReports.clearState(townSession);
+      P12CombatReports.clearState(combatSession);
     }
   }
 
