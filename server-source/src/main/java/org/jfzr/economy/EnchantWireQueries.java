@@ -228,30 +228,13 @@ final class EnchantWireQueries {
   record ItemSnap(
       long id, String itemId, int stackCount, boolean equipped, String equipPart,
       String grade, int level, String useEffect, String inventoryTab,
-      String paramsKey, String paramsVal, String statusKey, String statusVal) {}
+      String paramsKey, String paramsVal, String statusKey, String statusVal,
+      String equipIdentified, String optionChoice,
+      String targetLimitGrade, String targetLimitItemLevel, String limitLevel) {}
 
   static ItemSnap readOwnedItem(Connection conn, long characterId, long inventoryId)
       throws SQLException {
-    boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
-    boolean hasTab = TradeModels.columnExists(conn, "character_inventory", "tab");
-    boolean hasItemTab = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab");
-    boolean hasParamsKey = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_Params_key");
-    boolean hasParamsVal = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_Params_value");
-    boolean hasStatKey = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_Status_key");
-    boolean hasStatVal = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_Status_value");
-    String sql =
-        "SELECT v.id,v.item_id,v.stack_count,v.equipped,COALESCE(i.EquipInfo_EquipPart,''),"
-            + "COALESCE(i.Grade,'LOW'),CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
-            + "COALESCE(i.UsableInfo_UseEffect,''),"
-            + (hasExpire ? "COALESCE(v.expire_time,'')," : "'',")
-            + (hasTab ? "COALESCE(v.tab,0)," : "0,")
-            + (hasItemTab ? "COALESCE(i.InventoryTab,'')," : "'',")
-            + (hasParamsKey ? "COALESCE(i.UsableInfo_Params_key,'')," : "'',")
-            + (hasParamsVal ? "COALESCE(i.UsableInfo_Params_value,'')," : "'',")
-            + (hasStatKey ? "COALESCE(i.EquipInfo_Status_key,'')," : "'',")
-            + (hasStatVal ? "COALESCE(i.EquipInfo_Status_value,'') " : "'' ")
-            + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id "
-            + "WHERE v.id=? AND v.character_id=? AND (v.equipped!=0 OR v.slot_index>=0)";
+    String sql = buildReadOwnedItemSql(conn);
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, inventoryId);
       ps.setLong(2, characterId);
@@ -266,7 +249,63 @@ final class EnchantWireQueries {
             rs.getString(5).toUpperCase(Locale.ROOT), rs.getString(6).toUpperCase(Locale.ROOT),
             Math.max(1, rs.getInt(7)), rs.getString(8).toUpperCase(Locale.ROOT),
             itemTab.trim().toUpperCase(Locale.ROOT),
-            rs.getString(12), rs.getString(13), rs.getString(14), rs.getString(15));
+            rs.getString(12), rs.getString(13), rs.getString(14), rs.getString(15),
+            rs.getString(16), rs.getString(17), rs.getString(18), rs.getString(19),
+            rs.getString(20));
+      }
+    }
+  }
+
+  private static String buildReadOwnedItemSql(Connection conn) throws SQLException {
+    boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
+    boolean hasTab = TradeModels.columnExists(conn, "character_inventory", "tab");
+    boolean hasItemTab = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab");
+    boolean hasParamsKey = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_Params_key");
+    boolean hasParamsVal = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_Params_value");
+    boolean hasStatKey = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_Status_key");
+    boolean hasStatVal = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_Status_value");
+    boolean hasIdentified = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_Identified");
+    boolean hasOptionChoice = TradeModels.columnExists(conn, "character_inventory", "option_choice");
+    boolean hasLimitGrade = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_TargetLimitGrade");
+    boolean hasLimitItemLv = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_TargetLimitItemLevel");
+    boolean hasLimitLv = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_LimitLevel");
+    return "SELECT v.id,v.item_id,v.stack_count,v.equipped,COALESCE(i.EquipInfo_EquipPart,''),"
+        + "COALESCE(i.Grade,'LOW'),CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
+        + "COALESCE(i.UsableInfo_UseEffect,''),"
+        + (hasExpire ? "COALESCE(v.expire_time,'')," : "'',")
+        + (hasTab ? "COALESCE(v.tab,0)," : "0,")
+        + (hasItemTab ? "COALESCE(i.InventoryTab,'')," : "'',")
+        + (hasParamsKey ? "COALESCE(i.UsableInfo_Params_key,'')," : "'',")
+        + (hasParamsVal ? "COALESCE(i.UsableInfo_Params_value,'')," : "'',")
+        + (hasStatKey ? "COALESCE(i.EquipInfo_Status_key,'')," : "'',")
+        + (hasStatVal ? "COALESCE(i.EquipInfo_Status_value,'')," : "'',")
+        + (hasIdentified ? "COALESCE(i.EquipInfo_Identified,'')," : "'',")
+        + (hasOptionChoice ? "COALESCE(v.option_choice,'')," : "'',")
+        + (hasLimitGrade ? "COALESCE(i.UsableInfo_TargetLimitGrade,'')," : "'',")
+        + (hasLimitItemLv ? "COALESCE(i.UsableInfo_TargetLimitItemLevel,'')," : "'',")
+        + (hasLimitLv ? "COALESCE(i.UsableInfo_LimitLevel,'') " : "'' ")
+        + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id "
+        + "WHERE v.id=? AND v.character_id=? AND (v.equipped!=0 OR v.slot_index>=0)";
+  }
+
+  static Integer readCharacterLevel(Connection conn, long characterId) throws SQLException {
+    Integer level = queryCharacterLevelFrom(conn, "game_character", characterId);
+    if (level != null) {
+      return level;
+    }
+    return queryCharacterLevelFrom(conn, "characters", characterId);
+  }
+
+  private static Integer queryCharacterLevelFrom(
+      Connection conn, String tableName, long characterId) throws SQLException {
+    if (!TradeModels.columnExists(conn, tableName, "level")) {
+      return null;
+    }
+    String sql = "SELECT level FROM " + tableName + " WHERE id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : null;
       }
     }
   }
