@@ -11,6 +11,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
@@ -20,6 +21,7 @@ import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.redteam.guards.L060_BuffAuthorityGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +45,7 @@ public final class P12CombatStageService {
 
   public static final int OP_BUFF_IMMUNE = 0xABEE;
   public static final int OP_BUFF_ADD = 0xBB4E;
+  private static final Set<Integer> ALLOWED_CLIENT_BUFF_HASHES = Set.of();
 
   public static final int OP_CHANGE_VILLAGE_DPS = 0x140C;
   public static final int OP_APPLY_PRACTICE_STATUS = 0x92D2;
@@ -381,7 +384,16 @@ public final class P12CombatStageService {
     }
     if (body.length == size) {
       var route = P12BinaryWireCodec.route(packet.opcode());
-      overrides.putAll(P12BinaryWireCodec.decodeReply(route, body));
+      var decoded = P12BinaryWireCodec.decodeReply(route, body);
+      int targetSerial = decoded.get("TargetSerial") instanceof Number n ? n.intValue() : 0;
+      int hash = decoded.get("Hash") instanceof Number n ? n.intValue() : 0;
+      if (L060_BuffAuthorityGuard.shouldSuppressClientBuffEcho(
+          actor.channel() != null, dao.database().solo().enabled(),
+          targetSerial, actor.playerSerial(), hash, ALLOWED_CLIENT_BUFF_HASHES)) {
+        overrides.put("zenith.suppressUnresolvedReply", true);
+        return;
+      }
+      overrides.putAll(decoded);
     }
   }
 
