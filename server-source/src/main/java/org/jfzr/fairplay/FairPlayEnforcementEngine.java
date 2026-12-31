@@ -112,9 +112,17 @@ public final class FairPlayEnforcementEngine {
   public record Decision(
       long at, long owner, Signal signal, double score, Grade grade, boolean accept) {}
 
-  record RiskSnapshot(long at, double score, List<Long> violationTimestamps) {}
+  record RiskSnapshot(
+      long at,
+      double score,
+      List<Long> violationTimestamps,
+      List<WeightedViolation> longViolationEntries) {
+    RiskSnapshot(long at, double score, List<Long> violationTimestamps) {
+      this(at, score, violationTimestamps, List.of());
+    }
+  }
 
-  private record WeightedViolation(long atMs, double weight) {}
+  record WeightedViolation(long atMs, double weight) {}
 
   private long at = -1;
   private double score;
@@ -131,11 +139,12 @@ public final class FairPlayEnforcementEngine {
   }
 
   synchronized RiskSnapshot snapshot() {
-    return new RiskSnapshot(at, score, List.copyOf(violationWindow));
+    return new RiskSnapshot(
+        at, score, List.copyOf(violationWindow), List.copyOf(longViolationWindow));
   }
 
   synchronized boolean isLowRisk() {
-    return score <= 0.0 && violationWindow.isEmpty();
+    return score <= 0.0 && violationWindow.isEmpty() && longViolationWindow.isEmpty();
   }
 
   synchronized void resetState() {
@@ -146,9 +155,18 @@ public final class FairPlayEnforcementEngine {
     at = -1;
     score = 0.0;
     violationWindow.clear();
+    longViolationWindow.clear();
   }
 
   synchronized void restore(long restoredAt, double restoredScore, List<Long> violationTimestamps) {
+    restore(restoredAt, restoredScore, violationTimestamps, List.of());
+  }
+
+  synchronized void restore(
+      long restoredAt,
+      double restoredScore,
+      List<Long> violationTimestamps,
+      List<WeightedViolation> longViolationEntries) {
     if (restoredAt < -1L || (this.at >= 0L && restoredAt < this.at)) {
       throw new IllegalArgumentException("clock");
     }
@@ -157,10 +175,41 @@ public final class FairPlayEnforcementEngine {
     }
     Policy currentPolicy = policy;
     List<Long> cleaned = sanitizeViolationTimestamps(restoredAt, violationTimestamps, currentPolicy);
+    List<WeightedViolation> cleanedLong =
+        sanitizeLongViolations(restoredAt, longViolationEntries, currentPolicy);
     this.at = restoredAt;
     this.score = restoredScore;
     this.violationWindow.clear();
     this.violationWindow.addAll(cleaned);
+    this.longViolationWindow.clear();
+    this.longViolationWindow.addAll(cleanedLong);
+  }
+
+  private static List<WeightedViolation> sanitizeLongViolations(
+      long restoredAt, List<WeightedViolation> rawEntries, Policy currentPolicy) {
+    if (restoredAt < 0L || rawEntries == null || rawEntries.isEmpty()) {
+      return List.of();
+    }
+    List<WeightedViolation> filtered = new ArrayList<>(rawEntries.size());
+    for (WeightedViolation entry : rawEntries) {
+      if (entry != null
+          && entry.atMs() >= 0L
+          && entry.atMs() <= restoredAt
+          && restoredAt - entry.atMs() <= LONG_WINDOW_MS
+          && Double.isFinite(entry.weight())
+          && entry.weight() >= 0.0
+          && entry.weight() <= 1000.0) {
+        filtered.add(entry);
+      }
+    }
+    if (filtered.isEmpty()) {
+      return List.of();
+    }
+    filtered.sort(Comparator.comparingLong(WeightedViolation::atMs));
+    int maxLongHistory =
+        Math.max(MIN_LONG_WINDOW_HISTORY_CAPACITY, currentPolicy.suspendViolationCap * 4);
+    int fromIndex = Math.max(0, filtered.size() - maxLongHistory);
+    return filtered.subList(fromIndex, filtered.size());
   }
 
   private static List<Long> sanitizeViolationTimestamps(
@@ -212,7 +261,11 @@ public final class FairPlayEnforcementEngine {
 
   synchronized boolean hasActiveViolations(long nowMs) {
     Long latest = violationWindow.peekLast();
-    return latest != null && nowMs - latest <= policy.windowMs;
+    if (latest != null && nowMs - latest <= policy.windowMs) {
+      return true;
+    }
+    WeightedViolation latestLong = longViolationWindow.peekLast();
+    return latestLong != null && nowMs - latestLong.atMs() <= LONG_WINDOW_MS;
   }
 
   private Decision evaluateValidated(long owner, long now, Signal inputSignal) {
