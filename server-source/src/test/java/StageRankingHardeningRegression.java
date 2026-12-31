@@ -971,6 +971,7 @@ public final class StageRankingHardeningRegression {
       verifyGuildLeaderboardModesSeasonsAndOver100(db, dao);
       verifyLegacyGuildCompetitionSchemaMigration(dir);
       verifyP4WeeklyDpsAndWorldBossBoundary(dir);
+      verifyExpeditionAndTournamentReadOnlyQueries(dir);
       verifyRankWireAndPersistence(dir);
     } finally {
       Files.deleteIfExists(dbPath);
@@ -1161,5 +1162,163 @@ public final class StageRankingHardeningRegression {
     String second = new String(secondRaw, 0, Math.max(0, secondRaw.length - 2), StandardCharsets.UTF_16LE);
     check(reader.remaining() == 0, "no trailing bytes in 0xCD04 TopRankersName");
     return new String[] {first, second};
+  }
+
+  private static void verifyExpeditionAndTournamentReadOnlyQueries(Path dir) throws Exception {
+    check(RankingPersistenceService.queryGuildExpeditionTopRankList(null).isEmpty(),
+        "null db returns empty expedition top rank list");
+    check(RankingPersistenceService.queryGuildExpeditionTopRankList(null, 5).isEmpty(),
+        "null db with limit returns empty expedition top rank list");
+    check(RankingPersistenceService.queryPvpTournamentFinalPlayerPair(null)
+        .equals(new RankingPersistenceService.TopRankerPair("", "")),
+        "null db returns empty tournament finalist pair");
+    check(RankingPersistenceService.queryPvpTournamentFinalPlayerPair(null, 1)
+        .equals(new RankingPersistenceService.TopRankerPair("", "")),
+        "null db with season returns empty tournament finalist pair");
+
+    Path queryDbPath = dir.resolve("expedition_tournament_readonly.db");
+    try (Database queryDb = new Database(queryDbPath.toString())) {
+      verifyGuildExpeditionTopRankQuery(queryDb);
+      verifyPvpTournamentFinalistPairQuery(queryDb);
+    } finally {
+      Files.deleteIfExists(queryDbPath);
+    }
+  }
+
+  private static void verifyGuildExpeditionTopRankQuery(Database db) throws Exception {
+    check(RankingPersistenceService.queryGuildExpeditionTopRankList(db).isEmpty(),
+        "missing expedition tables return empty list");
+    check(RankingPersistenceService.queryGuildExpeditionTopRankList(db, 0).isEmpty(),
+        "zero limit returns empty expedition list");
+    check(RankingPersistenceService.queryGuildExpeditionTopRankList(db, -3).isEmpty(),
+        "negative limit returns empty expedition list");
+    try (Connection conn = db.open()) {
+      check(!PvpMatchService.hasTable(conn, "guild_expedition_run")
+          && !PvpMatchService.hasTable(conn, "guild_expedition_contrib"),
+          "expedition top rank query must remain strictly read-only on missing tables");
+    }
+
+    seedExpeditionTablesAndVerifyEmpty(db);
+    seedExpeditionRankingRows(db);
+
+    var ranked = RankingPersistenceService.queryGuildExpeditionTopRankList(db);
+    check(ranked.size() == 5, "all 5 guilds returned in expedition top rank list: " + ranked.size());
+    check(ranked.get(0).rank() == 1 && ranked.get(0).guildId() == 40L
+        && ranked.get(0).clearPoint() == 900L && ranked.get(0).clearTimeSec() == 200L,
+        "highest clearPoint guild ranks #1");
+    check(ranked.get(1).rank() == 2 && ranked.get(1).guildId() == 15L
+        && ranked.get(2).rank() == 3 && ranked.get(2).guildId() == 20L,
+        "tied points & clear time break by guildId ASC");
+    check(ranked.get(3).rank() == 4 && ranked.get(3).guildId() == 30L
+        && ranked.get(3).joinMemberCount() == 2 && ranked.get(3).updatedAtMs() == 5000L,
+        "slower clear time ranks after faster tie and deduplicates joinMemberCount");
+    check(ranked.get(4).rank() == 5 && ranked.get(4).guildId() == 10L
+        && ranked.get(4).clearTimeSec() == 0L,
+        "zero clearTimeSec ranks after positive clearTimeSec on point tie");
+    check("GuildFortyOfficial".equals(ranked.get(0).guildName())
+        && ranked.get(0).guildLevel() == 8
+        && ranked.get(0).masterCharacterId() == 401L
+        && "MasterForty".equals(ranked.get(0).masterPlayerName()),
+        "game_guild and game_character enrichment applied");
+
+    var topTwo = RankingPersistenceService.queryGuildExpeditionTopRankList(db, 2);
+    check(topTwo.size() == 2 && topTwo.get(0).guildId() == 40L && topTwo.get(1).guildId() == 15L,
+        "limit parameter caps expedition top rank list deterministically");
+  }
+
+  private static void seedExpeditionTablesAndVerifyEmpty(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE guild_expedition_run ("
+          + "run_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, "
+          + "guild_name TEXT NOT NULL, stage_hash INTEGER NOT NULL, "
+          + "boss_max_hp INTEGER NOT NULL, boss_remaining_hp INTEGER NOT NULL, "
+          + "state TEXT NOT NULL, clear_time_sec INTEGER NOT NULL DEFAULT 0, "
+          + "diamond_pool INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0, "
+          + "started_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0)");
+    }
+    check(RankingPersistenceService.queryGuildExpeditionTopRankList(db).isEmpty(),
+        "missing contrib table returns empty list");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE guild_expedition_contrib ("
+          + "run_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+          + "player_name TEXT NOT NULL, damage_dealt INTEGER NOT NULL DEFAULT 0, "
+          + "clear_points INTEGER NOT NULL DEFAULT 0, diamonds_awarded INTEGER NOT NULL DEFAULT 0, "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY (run_id, character_id))");
+      st.execute("CREATE TABLE game_guild ("
+          + "id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL, level INTEGER NOT NULL, "
+          + "master_character_id INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE game_character ("
+          + "id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+    }
+    check(RankingPersistenceService.queryGuildExpeditionTopRankList(db).isEmpty(),
+        "empty expedition tables return empty list");
+  }
+
+  private static void seedExpeditionRankingRows(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character(id, name) VALUES(401, 'MasterForty')");
+      st.execute("INSERT INTO game_guild(id, guild_id, level, master_character_id) "
+          + "VALUES(40, 'GuildFortyOfficial', 8, 401)");
+      st.execute("INSERT INTO guild_expedition_run VALUES"
+          + "(1, 30, 'Guild30', 100, 1000, 0, 'CLEARED', 70, 0, 1, 1000, 3000),"
+          + "(2, 30, 'Guild30', 101, 1000, 0, 'CLEARED', 50, 0, 1, 2000, 5000),"
+          + "(3, 20, 'Guild20', 100, 1000, 0, 'CLEARED', 90, 0, 1, 1000, 2000),"
+          + "(4, 15, 'Guild15', 100, 1000, 0, 'CLEARED', 90, 0, 1, 1000, 2000),"
+          + "(5, 10, 'Guild10', 100, 1000, 0, 'ACTIVE', 0, 0, 0, 4000, 0),"
+          + "(6, 40, 'Guild40Raw', 100, 1000, 0, 'CLEARED', 200, 0, 1, 1000, 6000)");
+      st.execute("INSERT INTO guild_expedition_contrib VALUES"
+          + "(1, 301, 'M301', 100, 300, 0, 3000),"
+          + "(2, 301, 'M301', 100, 100, 0, 5000),"
+          + "(2, 302, 'M302', 100, 100, 0, 5000),"
+          + "(3, 201, 'M201', 100, 500, 0, 2000),"
+          + "(4, 151, 'M151', 100, 500, 0, 2000),"
+          + "(5, 101, 'M101', 100, 500, 0, 4000),"
+          + "(6, 401, 'MasterForty', 200, 900, 0, 6000)");
+    }
+  }
+
+  private static void verifyPvpTournamentFinalistPairQuery(Database db) throws Exception {
+    var empty = new RankingPersistenceService.TopRankerPair("", "");
+    check(RankingPersistenceService.queryPvpTournamentFinalPlayerPair(db).equals(empty),
+        "missing pvp_tournament_match returns empty pair");
+    check(RankingPersistenceService.queryPvpTournamentFinalPlayerPair(db, 0).equals(empty),
+        "seasonId <= 0 returns empty pair");
+    try (Connection conn = db.open()) {
+      check(!PvpMatchService.hasTable(conn, "pvp_tournament_match"),
+          "tournament finalist query must remain strictly read-only on missing table");
+    }
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE pvp_tournament_match ("
+          + "match_id INTEGER PRIMARY KEY AUTOINCREMENT, season_id INTEGER NOT NULL, "
+          + "round_number INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+          + "red_character_id INTEGER NOT NULL, red_player_name TEXT NOT NULL DEFAULT '', "
+          + "blue_character_id INTEGER NOT NULL, blue_player_name TEXT NOT NULL DEFAULT '', "
+          + "winner_character_id INTEGER NOT NULL DEFAULT 0, winner_player_name TEXT NOT NULL DEFAULT '', "
+          + "red_wins INTEGER NOT NULL DEFAULT 0, blue_wins INTEGER NOT NULL DEFAULT 0, "
+          + "room_serial INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'SCHEDULED', "
+          + "started_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+    }
+    check(RankingPersistenceService.queryPvpTournamentFinalPlayerPair(db).equals(empty),
+        "empty pvp_tournament_match returns empty pair");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO pvp_tournament_match("
+          + "season_id,round_number,slot_index,red_character_id,red_player_name,"
+          + "blue_character_id,blue_player_name,state,updated_at) VALUES"
+          + "(1, 1, 0, 11, 'S1R1Red', 12, 'S1R1Blue', 'SETTLED', 100),"
+          + "(1, 2, 0, 11, 'S1FinalRed', 13, 'S1FinalBlue', 'SETTLED', 200),"
+          + "(2, 1, 0, 21, 'S2R1Red', 22, 'S2R1Blue', 'SETTLED', 300),"
+          + "(2, 2, 0, 21, 'S2SemiRed', 23, 'S2SemiBlue', 'SETTLED', 400),"
+          + "(2, 2, 1, 24, 'S2FinalRed', 25, 'S2FinalBlue', 'SETTLED', 500)");
+    }
+    check(RankingPersistenceService.queryPvpTournamentFinalPlayerPair(db)
+        .equals(new RankingPersistenceService.TopRankerPair("S2FinalRed", "S2FinalBlue")),
+        "default tournament query returns latest season highest round latest match");
+    check(RankingPersistenceService.queryPvpTournamentFinalPlayerPair(db, 1)
+        .equals(new RankingPersistenceService.TopRankerPair("S1FinalRed", "S1FinalBlue")),
+        "season-scoped tournament query isolates season 1 finalists");
+    check(RankingPersistenceService.queryPvpTournamentFinalPlayerPair(db, 99).equals(empty),
+        "unknown season returns empty finalist pair");
   }
 }
