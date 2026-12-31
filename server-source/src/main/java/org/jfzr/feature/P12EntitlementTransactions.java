@@ -2930,13 +2930,18 @@ final class P12EntitlementTransactions {
         P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         offer.base(),
         cashAfter);
-    logCashPurchaseInTx(
-        connection,
-        buyer.accountId(),
-        characterId,
-        offer.base().productId(),
-        offer.base().price(),
-        cashAfter);
+    long purchaseLogId =
+        logCashPurchaseInTx(
+            connection,
+            buyer.accountId(),
+            characterId,
+            offer.base().productId(),
+            offer.base().price(),
+            cashAfter);
+    if (purchaseLogId > 0L && offer.base().cashCurrency() && offer.base().price() > 0L) {
+      recordPointRebateInTx(
+          connection, purchaseLogId, buyer.accountId(), characterId, oidProduct, offer.base().price(), now);
+    }
     incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
     refreshGachaBoardRowInTx(connection, characterId, eventId, now);
     return true;
@@ -2957,14 +2962,17 @@ final class P12EntitlementTransactions {
         if (rows.next()) {
           boardSize = Math.max(1, rows.getInt(1));
           resetCount = rows.getInt(2);
-          maxReset = Math.max(rows.getInt(3), resetCount + 1);
+          maxReset = Math.max(1, rows.getInt(3));
         }
       }
+    }
+    if (resetCount >= maxReset) {
+      throw new BusinessRejectionException("Gacha board reset limit reached");
     }
     int nextReset = resetCount + 1;
     P12GachaBoardService.BoardState fresh =
         P12GachaBoardCodec.buildShuffledBoard(
-            characterId, eventId, boardSize, nextReset, Math.max(maxReset, nextReset));
+            characterId, eventId, boardSize, nextReset, maxReset);
     String upsertSql =
         "INSERT INTO p12_gacha_board(character_id, event_id, board_size, opened_mask,"
             + " grand_prize_mask, reset_count, max_reset_count, cell_rewards_json, updated_at)"
