@@ -24,6 +24,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12EconomyService.ArbitrageAuditResult;
 import org.jfzr.feature.P12EconomyService.PriceEdge;
+import org.jfzr.redteam.guards.L068_CashExchangeExpiryGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -432,6 +433,7 @@ public final class P12MarketAudit {
         }
       }
     }
+    violations += L068_CashExchangeExpiryGuard.countOrphanEscrowViolations(conn);
     return new int[] {checked, violations};
   }
 
