@@ -69,7 +69,11 @@ public final class AutoBattleForfeitAndReceiptRegression {
       verifyFullRoundStateAndRoomListIsPlaying(work.resolve("is-playing.db"));
       verifyMultiRoundCostProgression(work.resolve("multi-round.db"), work.resolve("res-multi"));
       verifyTeleportToVillageCleanup(work.resolve("teleport.db"));
-      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (12/12 passed)");
+      verifyTeleportToVillageThenJoinNewRoomClearsStaleReceipt(work.resolve("cross-room-teleport-join.db"));
+      verifyLeaveWithStaleReceiptThenCreateOwnRoomAllowsReady(work.resolve("cross-room-leave-create.db"));
+      verifyDisconnectWithStaleReceiptAllowsClaimOrNewRoom(work.resolve("cross-room-disconnect.db"));
+      verifyLegacyStaleReceiptRowDoesNotBlockOrHijackNewRoom(work.resolve("legacy-stale-receipt.db"));
+      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (15/15 passed)");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -560,6 +564,177 @@ public final class AutoBattleForfeitAndReceiptRegression {
           "TeleportToVillage by owner must leave 0 rooms");
       check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat")),
           "TeleportToVillage by owner must leave 0 seats");
+    }
+  }
+
+  private static void verifyTeleportToVillageThenJoinNewRoomClearsStaleReceipt(Path dbPath)
+      throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      seedExtraCharacter(db, 203, 2003L, "OwnerC", "HeroOwnerC");
+      Session ownerA = actor(201, 2001L, "OwnerA");
+      Session guestB = actor(202, 2002L, "GuestA");
+      Session ownerC = actor(203, 2003L, "OwnerC");
+
+      settleAsOwnerLeavingGuestPending(db, dao, ownerA, guestB);
+
+      Map<String, Object> teleported = applyOk(dao, guestB, OP_AUTOBATTLE_TELEPORT_VILLAGE, EMPTY);
+      check(Integer.valueOf(0).equals(teleported.get("Result")),
+          "guest TeleportToVillage must return Result=0: " + teleported);
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat WHERE character_id=202")),
+          "guest seat must be removed after TeleportToVillage");
+
+      int room2 = ((Number) applyOk(dao, ownerC, OP_AUTOBATTLE_CREATE, createRoomBody("RoomC"))
+          .get("RoomNumber")).intValue();
+      byte[] joinRoom2 = new PacketWriter().u32(room2).bytes(RoleListBuilder.wstr("")).toByteArray();
+      applyOk(dao, guestB, OP_AUTOBATTLE_JOIN, joinRoom2);
+
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202")),
+          "joining new room must clear stale pending receipt for guestB");
+
+      applyOk(dao, guestB, OP_AUTOBATTLE_READY, new byte[] {1});
+      check("READY".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "guestB ChangeReadyState(true) in new room must succeed");
+
+      byte[] kickGuestB = new PacketWriter().bytes(RoleListBuilder.wstr("HeroGuest")).toByteArray();
+      applyOk(dao, ownerC, KICK, kickGuestB);
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat WHERE character_id=202")),
+          "ownerC KickPlayer on guestB in new room must succeed");
+    }
+  }
+
+  private static void verifyLeaveWithStaleReceiptThenCreateOwnRoomAllowsReady(Path dbPath)
+      throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      seedExtraCharacter(db, 203, 2003L, "GuestC", "HeroGuestC");
+      Session ownerA = actor(201, 2001L, "OwnerA");
+      Session guestB = actor(202, 2002L, "GuestA");
+      Session guestC = actor(203, 2003L, "GuestC");
+
+      settleAsOwnerLeavingGuestPending(db, dao, ownerA, guestB);
+      applyOk(dao, guestB, OP_AUTOBATTLE_LEAVE, EMPTY);
+
+      int room3 = ((Number) applyOk(dao, guestB, OP_AUTOBATTLE_CREATE, createRoomBody("GuestOwnRoom"))
+          .get("RoomNumber")).intValue();
+      check(room3 > 0, "guestB creating own room3 must succeed");
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202")),
+          "creating new room must clear stale pending receipt for guestB");
+
+      byte[] joinRoom3 = new PacketWriter().u32(room3).bytes(RoleListBuilder.wstr("")).toByteArray();
+      applyOk(dao, guestC, OP_AUTOBATTLE_JOIN, joinRoom3);
+
+      applyOk(dao, guestB, OP_AUTOBATTLE_READY, new byte[] {1});
+      check("READY".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "guestB ChangeReadyState(true) in own room3 must succeed");
+    }
+  }
+
+  private static void verifyDisconnectWithStaleReceiptAllowsClaimOrNewRoom(Path dbPath)
+      throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      seedExtraCharacter(db, 203, 2003L, "OwnerC", "HeroOwnerC");
+      Session ownerA = actor(201, 2001L, "OwnerA");
+      Session guestB = actor(202, 2002L, "GuestA");
+      Session ownerC = actor(203, 2003L, "OwnerC");
+
+      // 子场景 1：断线后未进新房直接调用 EndBattle 仍可补领回执
+      settleAsOwnerLeavingGuestPending(db, dao, ownerA, guestB);
+      AutoBattleRooms.onDisconnect(dao, 202);
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat WHERE character_id=202")),
+          "disconnected guestB seat must be removed");
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202")),
+          "disconnect must keep guestB pending receipt until claimed or entering a new room");
+      Map<String, Object> claimed = applyOk(dao, guestB, OP_AUTOBATTLE_END, EMPTY);
+      assertGuestReceiptClaimed(db, claimed, false);
+
+      // 清理旧房主房间以便进行子场景 2
+      applyOk(dao, ownerA, OP_AUTOBATTLE_LEAVE, EMPTY);
+
+      // 子场景 2：断线后不领回执直接加入新房，旧回执被清理且准备与踢人均成功
+      settleAsOwnerLeavingGuestPending(db, dao, ownerA, guestB);
+      AutoBattleRooms.onDisconnect(dao, 202);
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202")),
+          "guestB must hold pending receipt right after disconnect");
+
+      int roomC = ((Number) applyOk(dao, ownerC, OP_AUTOBATTLE_CREATE, createRoomBody("RoomAfterDC"))
+          .get("RoomNumber")).intValue();
+      byte[] joinRoomC = new PacketWriter().u32(roomC).bytes(RoleListBuilder.wstr("")).toByteArray();
+      applyOk(dao, guestB, OP_AUTOBATTLE_JOIN, joinRoomC);
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202")),
+          "joining new room after disconnect must clear stale pending receipt");
+
+      applyOk(dao, guestB, OP_AUTOBATTLE_READY, new byte[] {1});
+      check("READY".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "guestB ready in new room after disconnect must succeed");
+
+      byte[] kickGuestB = new PacketWriter().bytes(RoleListBuilder.wstr("HeroGuest")).toByteArray();
+      applyOk(dao, ownerC, KICK, kickGuestB);
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat WHERE character_id=202")),
+          "ownerC kick on guestB in new room after disconnect must succeed");
+    }
+  }
+
+  private static void verifyLegacyStaleReceiptRowDoesNotBlockOrHijackNewRoom(Path dbPath)
+      throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      seedExtraCharacter(db, 203, 2003L, "OwnerC", "HeroOwnerC");
+      Session guestB = actor(202, 2002L, "GuestA");
+      Session ownerC = actor(203, 2003L, "OwnerC");
+
+      int room2 = ((Number) applyOk(dao, ownerC, OP_AUTOBATTLE_CREATE, createRoomBody("LegacyRoom2"))
+          .get("RoomNumber")).intValue();
+      byte[] joinRoom2 = new PacketWriter().u32(room2).bytes(RoleListBuilder.wstr("")).toByteArray();
+      applyOk(dao, guestB, OP_AUTOBATTLE_JOIN, joinRoom2);
+
+      // 手工注入历史遗留旧房（room_id=999）待领回执脏行
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        AutoBattleRooms.ensureBattleSchema(conn);
+        st.execute("INSERT INTO p14_auto_pending_receipt(character_id,battle_id,room_id,is_owner,created_at)"
+            + " VALUES(202,999,999,0,1700000000000)");
+      }
+
+      // 脏行不应拦截当前房间准备与踢人
+      applyOk(dao, guestB, OP_AUTOBATTLE_READY, new byte[] {1});
+      check("READY".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "legacy stale room_id=999 receipt must not block ChangeReadyState(true) in room2");
+
+      byte[] kickGuestB = new PacketWriter().bytes(RoleListBuilder.wstr("HeroGuest")).toByteArray();
+      applyOk(dao, ownerC, KICK, kickGuestB);
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat WHERE character_id=202")),
+          "legacy stale room_id=999 receipt must not block KickPlayer in room2");
+
+      // 重新进房并再次注入 room_id=999 脏行，验证选牌、对局与 EndBattle 不会被旧行阻断或误领
+      applyOk(dao, guestB, OP_AUTOBATTLE_JOIN, joinRoom2);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT OR REPLACE INTO p14_auto_pending_receipt(character_id,battle_id,room_id,is_owner,created_at)"
+            + " VALUES(202,999,999,0,1700000000000)");
+      }
+      applyOk(dao, ownerC, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, guestB, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, ownerC, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, ownerC, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, guestB, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+      applyOk(dao, ownerC, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, guestB, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, ownerC, POSITIONED, EMPTY);
+      applyOk(dao, guestB, POSITIONED, EMPTY);
+      applyOk(dao, ownerC, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
+
+      Map<String, Object> endReply = applyOk(dao, guestB, OP_AUTOBATTLE_END, EMPTY);
+      check(Boolean.FALSE.equals(endReply.get("IsRoomOwner")),
+          "guestB EndBattle in room2 must settle current room, got: " + endReply);
+      check(((Number) endReply.get("CurrentRound")).intValue() > 0,
+          "guestB EndBattle in room2 must return valid CurrentRound: " + endReply);
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202")),
+          "stale room_id=999 receipt for guestB must be deleted during EndBattle");
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_battle_log WHERE room_id=" + room2)),
+          "room2 must be settled normally into p14_auto_battle_log");
+      check("1".equals(scalar(db,
+              "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=203 AND room_id=" + room2)),
+          "ownerC must receive pending receipt for room2");
     }
   }
 
