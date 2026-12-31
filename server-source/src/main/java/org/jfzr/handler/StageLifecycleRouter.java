@@ -35,6 +35,7 @@ import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.session.StageRoom;
 import org.jfzr.util.Hex;
+import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
 import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
@@ -42,8 +43,42 @@ import static org.jfzr.handler.OpcodeCatalog.*;
 final class StageLifecycleRouter {
   private record RunStartNanos(String runId, long startedAtNanos) {}
 
+  record ActiveMazeRun(
+      String runId, String stageId, int verifiedStep, ParallelMazeRules.Route route) {}
+
   private static final Map<Session, RunStartNanos> RUN_START_NANOS =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Session, ActiveMazeRun> ACTIVE_MAZE_RUNS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
+  static ActiveMazeRun activeMazeRun(Session session, String runId) {
+    if (session == null || runId == null || runId.isBlank()) {
+      return null;
+    }
+    ActiveMazeRun entry = ACTIVE_MAZE_RUNS.get(session);
+    if (entry == null || !runId.equals(entry.runId())) {
+      return null;
+    }
+    return entry;
+  }
+
+  static void recordActiveMazeRun(
+      Session session, String runId, String stageId, int verifiedStep, ParallelMazeRules.Route route) {
+    if (session == null) {
+      return;
+    }
+    if (runId == null || runId.isBlank() || stageId == null || stageId.isBlank() || verifiedStep <= 0) {
+      ACTIVE_MAZE_RUNS.remove(session);
+      return;
+    }
+    ACTIVE_MAZE_RUNS.put(session, new ActiveMazeRun(runId, stageId, verifiedStep, route));
+  }
+
+  static void clearActiveMazeRun(Session session) {
+    if (session != null) {
+      ACTIVE_MAZE_RUNS.remove(session);
+    }
+  }
 
   static Long runStartNanos(Session session, String runId) {
     if (session == null || runId == null || runId.isBlank()) {
@@ -124,6 +159,7 @@ final class StageLifecycleRouter {
     }
     clearEntryInProgress(clientSession);
     RUN_START_NANOS.remove(clientSession);
+    clearActiveMazeRun(clientSession);
     StageLoadRouter.clearLoadedMark(clientSession);
     DungeonEntry.clearReceipt(clientSession);
   }
@@ -275,6 +311,16 @@ final class StageLifecycleRouter {
       if (reset) {
         resetRunState(clientSession);
       }
+      if (!clientSession.villageEntry() && accepted.verifiedMazeStep() > 0) {
+        recordActiveMazeRun(
+            clientSession,
+            clientSession.dungeonRunId(),
+            accepted.stage().id(),
+            accepted.verifiedMazeStep(),
+            accepted.verifiedMazeRoute());
+      } else {
+        clearActiveMazeRun(clientSession);
+      }
       configureStageSector(game, clientSession, clientSession.stageRoom().combat(), route, reset);
       state.resetApplied = reset;
       dismountVehicleAfterEntryCommit(game, clientSession, state);
@@ -350,6 +396,7 @@ final class StageLifecycleRouter {
   }
 
   static void cleanupAfterSendFailure(Session clientSession) {
+    clearActiveMazeRun(clientSession);
     if (clientSession.gate() != null) {
       clientSession.gate().discard("entry send failure");
     }
@@ -387,11 +434,13 @@ final class StageLifecycleRouter {
     clientSession.postEnterSent(false);
     clientSession.nextStageEntry(false);
     StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
+    clearActiveMazeRun(clientSession);
     DungeonEntry.clearReceipt(clientSession);
     StageLoadRouter.clearLoadedMark(clientSession);
     clearEntryInProgress(clientSession);
   }
   static void resetRunCombatState(Session clientSession, boolean toVillage, String nextRunId) {
+    clearActiveMazeRun(clientSession);
     clientSession.resetQuestActors();
     clientSession.stageRoom().transfers().resetRun(clientSession);
     clientSession.leaveStageRoom();

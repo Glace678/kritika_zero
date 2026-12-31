@@ -35,11 +35,27 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
 import org.jfzr.util.Hex;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageReferences;
 import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
 
 final class StageClearRewards {
+  private static final String CREATE_PARTY_MAZE_PROGRESS_SQL =
+      "CREATE TABLE IF NOT EXISTS party_maze_progress("
+          + "character_id INTEGER PRIMARY KEY, "
+          + "max_unlocked_step INTEGER NOT NULL, "
+          + "updated_at INTEGER NOT NULL)";
+  private static final String UPSERT_PARTY_MAZE_PROGRESS_SQL =
+      "INSERT INTO party_maze_progress(character_id, max_unlocked_step, updated_at) "
+          + "VALUES (?, ?, ?) "
+          + "ON CONFLICT(character_id) DO UPDATE SET "
+          + "max_unlocked_step = MAX(party_maze_progress.max_unlocked_step, excluded.max_unlocked_step), "
+          + "updated_at = excluded.updated_at";
+
   private StageClearRewards() {}
+
+  record MazeClearProgress(StageReferences.Maze maze, int verifiedStep, boolean withinTimeLimit) {}
 
   record ClearCommitResult(
       boolean committed,
@@ -80,13 +96,49 @@ final class StageClearRewards {
     String runId = session.dungeonRunId();
     float clearTimeSec = resolveAuthoritativeClearTimeSec(session, runId);
     byte[] ackBody = rewriteClearPlayTime(body, clearTimeSec);
+    MazeClearProgress mazeProgress =
+        resolveMazeClearProgress(game, session, stageId, runId, clearTimeSec);
     var result = commitStageClear(game, character.id(), runId, stageId,
-        resolveDifficultyName(game, session.dungeonDifficulty()), clearTimeSec, ackBody);
+        resolveDifficultyName(game, session.dungeonDifficulty()), clearTimeSec, ackBody, mazeProgress);
     if (result.committed()) {
       publishClearUpdates(game, session, character, stageId, runId, result);
       return ackBody;
     }
     return result.alreadyCleared() ? ackBody : null;
+  }
+
+  private static MazeClearProgress resolveMazeClearProgress(
+      GameHandler game, Session session, String stageId, String runId, float clearTimeSec) {
+    StageLifecycleRouter.ActiveMazeRun active = StageLifecycleRouter.activeMazeRun(session, runId);
+    if (active == null || active.verifiedStep() <= 0 || !stageId.equals(active.stageId())) {
+      return null;
+    }
+    StageReferences.Maze maze = game.ctx.stageInfos().catalog().references().maze();
+    if (maze == null || !maze.id().equals(stageId)) {
+      return null;
+    }
+    boolean withinTimeLimit =
+        isWithinMazeTimeLimit(session, runId, clearTimeSec, maze, active.route());
+    return new MazeClearProgress(maze, active.verifiedStep(), withinTimeLimit);
+  }
+
+  private static boolean isWithinMazeTimeLimit(
+      Session session,
+      String runId,
+      float clearTimeSec,
+      StageReferences.Maze maze,
+      ParallelMazeRules.Route route) {
+    Long startedAtNanos = StageLifecycleRouter.runStartNanos(session, runId);
+    long elapsedNanos;
+    if (startedAtNanos != null) {
+      elapsedNanos = Math.max(0L, System.nanoTime() - startedAtNanos);
+    } else {
+      elapsedNanos = Math.max(0L, (long) (Math.max(0.0D, clearTimeSec) * 1_000_000_000.0D));
+    }
+    if (route != null) {
+      return !route.timedOut(elapsedNanos);
+    }
+    return clearTimeSec <= maze.seconds();
   }
 
   static boolean hasClearAuthority(Session session, String stageId) {
@@ -143,10 +195,11 @@ final class StageClearRewards {
   }
 
   private static ClearCommitResult commitStageClear(GameHandler game, long charId, String runId,
-      String stageId, String difficulty, float clearTimeSec, byte[] body) {
+      String stageId, String difficulty, float clearTimeSec, byte[] body,
+      MazeClearProgress mazeProgress) {
     try (Connection conn = game.ctx.database().open()) {
       var daily = DailyMissionSync.forStageSettlement(game.ctx);
-      return commit(conn, charId, runId, stageId, difficulty, clearTimeSec, body, daily);
+      return commit(conn, charId, runId, stageId, difficulty, clearTimeSec, body, daily, mazeProgress);
     } catch (Exception failure) {
       log.warn(
           "[Game] StageClear settlement failed char={} run={}: {}",
@@ -166,7 +219,7 @@ final class StageClearRewards {
       float seconds,
       byte[] body)
       throws Exception {
-    return commit(conn, charId, runId, stageId, difficulty, seconds, body, null);
+    return commit(conn, charId, runId, stageId, difficulty, seconds, body, null, null);
   }
 
   static ClearCommitResult commit(
@@ -179,12 +232,28 @@ final class StageClearRewards {
       byte[] body,
       DailyMissionService daily)
       throws Exception {
+    return commit(conn, charId, runId, stageId, difficulty, seconds, body, daily, null);
+  }
+
+  static ClearCommitResult commit(
+      Connection conn,
+      long charId,
+      String runId,
+      String stageId,
+      String difficulty,
+      float seconds,
+      byte[] body,
+      DailyMissionService daily,
+      MazeClearProgress mazeProgress)
+      throws Exception {
     try (Statement setup = conn.createStatement()) {
       setup.execute("PRAGMA busy_timeout=5000");
       ensureClearCommitTable(setup);
+      ensurePartyMazeProgressTable(setup);
     }
     try (var tx = new org.jfzr.feature.WriteTxn(conn)) {
-      var result = executeClearTxn(conn, charId, runId, stageId, difficulty, seconds, body);
+      var result =
+          executeClearTxn(conn, charId, runId, stageId, difficulty, seconds, body, mazeProgress);
       if (result.committed()) {
         if (daily != null) {
           daily.record(conn, charId, "clear:" + runId, DailyMissionRules.Event.STAGE_CLEAR, stageId);
@@ -206,6 +275,10 @@ final class StageClearRewards {
             + "PRIMARY KEY(character_id, run_id))");
   }
 
+  private static void ensurePartyMazeProgressTable(Statement stmt) throws SQLException {
+    stmt.execute(CREATE_PARTY_MAZE_PROGRESS_SQL);
+  }
+
   private static ClearCommitResult executeClearTxn(
       Connection conn,
       long charId,
@@ -213,7 +286,8 @@ final class StageClearRewards {
       String stageId,
       String difficulty,
       float clearTimeSec,
-      byte[] body)
+      byte[] body,
+      MazeClearProgress mazeProgress)
       throws Exception {
     if (rowExists(
         conn,
@@ -245,8 +319,27 @@ final class StageClearRewards {
     if (UnifiedGameLedgerRepository.enabled() && goldDelta > 0L) {
       StageGoldJournal.recordClear(conn, charId, runId, goldBefore, goldAfter, goldDelta);
     }
+    advanceMazeUnlockedStepInTxn(conn, charId, mazeProgress);
     return new ClearCommitResult(
         true, false, licenseRecorded, goldBefore, goldAfter, appliedExp, prog, difficulty);
+  }
+
+  private static void advanceMazeUnlockedStepInTxn(
+      Connection conn, long charId, MazeClearProgress mazeProgress) throws SQLException {
+    if (mazeProgress == null || mazeProgress.maze() == null || mazeProgress.verifiedStep() <= 0) {
+      return;
+    }
+    int nextStep = ParallelMazeRules.nextUnlockedStep(
+        mazeProgress.maze(), mazeProgress.verifiedStep(), mazeProgress.withinTimeLimit());
+    if (nextStep <= 0) {
+      return;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(UPSERT_PARTY_MAZE_PROGRESS_SQL)) {
+      ps.setLong(1, charId);
+      ps.setInt(2, nextStep);
+      ps.setLong(3, Math.max(0L, System.currentTimeMillis()));
+      ps.executeUpdate();
+    }
   }
 
   private static void insertClearCommit(Connection conn, long charId, String runId, String stageId,
