@@ -9,8 +9,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.physics.Vec;
 import org.jfzr.physics.WaterZoneInteractionService;
+import org.jfzr.physics.WaterZoneInteractionService.Grid;
+import org.jfzr.physics.WaterZoneInteractionService.Sample;
 import org.jfzr.physics.WaterZoneInteractionService.Zone;
 
 public final class L040WaterZoneJsonFuzzTest {
@@ -230,12 +234,140 @@ public final class L040WaterZoneJsonFuzzTest {
     check(zones.getFirst().vertices().size() == 4, "valid nav-v2 vertex count preserved");
   }
 
+  private static Zone rectZone(String map, double minX, double minZ, double maxX, double maxZ) {
+    return new Zone(
+        map,
+        List.of(
+            new Vec(minX, 0.5, minZ),
+            new Vec(maxX, 0.5, minZ),
+            new Vec(maxX, 0.5, maxZ),
+            new Vec(minX, 0.5, maxZ)),
+        1.0,
+        1.2,
+        0.5);
+  }
+
+  private static void expectGridFailure(List<Zone> zones, String expectedFragment, String label) {
+    assertions++;
+    try {
+      new Grid(zones);
+    } catch (IllegalArgumentException ex) {
+      String message = ex.getMessage();
+      if (message == null || !message.contains(expectedFragment)) {
+        throw new AssertionError(
+            label + ": expected IllegalArgumentException containing '" + expectedFragment
+                + "', got '" + message + "'");
+      }
+      return;
+    }
+    throw new AssertionError(label + ": expected IllegalArgumentException");
+  }
+
+  private static void testGridBucketExplosionFastFail() {
+    // 3,000 overlapping zones each spanning 128x128 = 16,384 cells (49,152,000 entries if uncapped)
+    List<Zone> overlappingBomb = new ArrayList<>(3_000);
+    Zone maxSpanZone = rectZone("bomb_map", 0.0, 0.0, 508.0, 508.0);
+    for (int i = 0; i < 3_000; i++) {
+      overlappingBomb.add(maxSpanZone);
+    }
+    long startNanos = System.nanoTime();
+    expectGridFailure(
+        overlappingBomb,
+        "navigation grid bucket budget exceeded",
+        "3,000 overlapping 16384-cell zones must fail fast without OOM");
+    long elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L;
+    check(
+        elapsedMs < 1_000L,
+        "3,000 overlapping 16384-cell zones must reject in milliseconds, actual=" + elapsedMs + "ms");
+
+    // Non-overlapping zones exceeding global 2,000,000 bucket entry budget
+    List<Zone> spreadBomb = new ArrayList<>(123);
+    for (int i = 0; i < 123; i++) {
+      double baseX = i * 520.0;
+      spreadBomb.add(rectZone("spread_map", baseX, 0.0, baseX + 508.0, 508.0));
+    }
+    expectGridFailure(
+        spreadBomb,
+        "navigation grid bucket budget exceeded",
+        "123 non-overlapping 16384-cell zones (2,015,232 entries) must exceed global budget");
+  }
+
+  private static void testGridBucketBoundariesAndOverlapCap() {
+    // Empty zone list must be accepted.
+    var emptyService = new WaterZoneInteractionService(List.of(), true, event -> {});
+    Sample emptySample = emptyService.update(1, "empty_map", new Vec(1.0, 1.0, 1.0), 1_000_000_000L);
+    check(emptySample.zone() == null, "empty grid must accept construction and return null zone");
+
+    // Exactly 64 overlapping zones in a single bucket must succeed and support update() queries.
+    List<Zone> atOverlapCap = new ArrayList<>(64);
+    for (int i = 0; i < 64; i++) {
+      atOverlapCap.add(rectZone("overlap_map", 0.0, 0.0, 3.0, 3.0));
+    }
+    var service64 = new WaterZoneInteractionService(atOverlapCap, true, event -> {});
+    Sample hit = service64.update(1, "overlap_map", new Vec(1.5, 1.0, 1.5), 1_000_000_000L);
+    check(hit.zone() != null, "64 overlapping zones in one bucket must succeed and match update()");
+
+    // 65 overlapping zones in a single bucket must fail immediately.
+    List<Zone> overOverlapCap = new ArrayList<>(atOverlapCap);
+    overOverlapCap.add(rectZone("overlap_map", 0.0, 0.0, 3.0, 3.0));
+    expectGridFailure(
+        overOverlapCap,
+        "navigation bucket overlap limit exceeded",
+        "65 overlapping zones in one bucket must be rejected");
+
+    // Exact global budget boundary: 64*16384 (1,048,576) + 64*14848 (950,272) + 18*64 (1,152) = 2,000,000
+    List<Zone> exactBudget = new ArrayList<>(146);
+    Zone patchA = rectZone("budget_map", 0.0, 0.0, 508.0, 508.0);
+    Zone patchB = rectZone("budget_map", 1000.0, 0.0, 1460.0, 508.0);
+    Zone patchC = rectZone("budget_map", 2000.0, 0.0, 2028.0, 28.0);
+    for (int i = 0; i < 64; i++) {
+      exactBudget.add(patchA);
+      exactBudget.add(patchB);
+    }
+    for (int i = 0; i < 18; i++) {
+      exactBudget.add(patchC);
+    }
+    new Grid(exactBudget);
+    assertions++;
+
+    // Adding 1 more single-cell zone pushes total entries to 2,000,001 and must fail.
+    List<Zone> overBudget = new ArrayList<>(exactBudget);
+    overBudget.add(rectZone("budget_map", 3000.0, 0.0, 3003.0, 3.0));
+    expectGridFailure(
+        overBudget,
+        "navigation grid bucket budget exceeded",
+        "2,000,001 total bucket entries must be rejected");
+  }
+
+  private static void testRealisticMultiMapSmallTilesUnaffected() {
+    // Realistic full navigation export scale: 23 maps, 18,606 small 4m tiles (< 100k bucket entries).
+    List<Zone> realistic = new ArrayList<>(18_606);
+    for (int i = 0; i < 18_606; i++) {
+      String map = "map_" + (i % 23);
+      int tileIdx = i / 23;
+      double x = (tileIdx % 64) * 4.0;
+      double z = (tileIdx / 64) * 4.0;
+      realistic.add(rectZone(map, x, z, x + 3.5, z + 3.5));
+    }
+    var events = new ArrayList<WaterZoneInteractionService.Event>();
+    var service = new WaterZoneInteractionService(realistic, true, events::add);
+    Sample inside = service.update(7, "map_0", new Vec(1.5, 1.0, 1.5), 1_000_000_000L);
+    check(inside.zone() != null, "realistic 18,606-tile grid must resolve water zone");
+    check(events.size() == 1 && "enter".equals(events.getFirst().state()),
+        "realistic 18,606-tile grid must emit enter event");
+    Sample outside = service.update(7, "map_0", new Vec(1000.0, 1.0, 1000.0), 2_000_000_000L);
+    check(outside.zone() == null, "outside query on realistic grid must return null zone");
+  }
+
   public static void main(String[] args) throws Exception {
     testExcessiveDepthEntriesRejected();
     testPolygonVertexCapAndFastFail();
     testEmptyZonesArrayCap();
     testUnicodeEscapeValidation();
     testNestingAndValidNavV2Compatibility();
+    testGridBucketExplosionFastFail();
+    testGridBucketBoundariesAndOverlapCap();
+    testRealisticMultiMapSmallTilesUnaffected();
     System.out.println("L040WaterZoneJsonFuzzTest PASS assertions=" + assertions);
   }
 }
