@@ -308,6 +308,16 @@ public class RecoveryRegression {
           || characters.create(owner, 8, "FixtureOverflow", 1) != null) {
         throw new AssertionError("same account name, occupied slot or out-of-range slot accepted");
       }
+      characters.updateGender(role.id(), 2);
+      try (var conn = db.open();
+          var query = conn.prepareStatement("SELECT gender FROM game_character WHERE id = ?")) {
+        query.setLong(1, role.id());
+        try (var rows = query.executeQuery()) {
+          if (!rows.next() || rows.getInt(1) != 2) {
+            throw new AssertionError("updateGender did not persist gender");
+          }
+        }
+      }
       var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
       try {
         var gate = new java.util.concurrent.CyclicBarrier(2);
@@ -332,6 +342,25 @@ public class RecoveryRegression {
       }
       System.out.println(
           "PASS: one-step character and appearance creation; name and slot collisions do not commit");
+    }
+    auditCharacterSqlFailFast(dir);
+  }
+
+  private static void auditCharacterSqlFailFast(Path dir) throws Exception {
+    try (var brokenDb =
+        new org.jfzr.data.Database(dir.resolve("characters-broken.sqlite").toString())) {
+      try (var conn = brokenDb.open();
+          var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY)");
+      }
+      var brokenCharacters = new org.jfzr.data.dao.CharacterDao(brokenDb);
+      assertSqlIllegalState(
+          () -> brokenCharacters.create(1L, 0, "BrokenRole", 1),
+          "CharacterDao.create(long, ...)");
+      assertSqlIllegalState(
+          () -> brokenCharacters.updateGender(1L, 2),
+          "CharacterDao.updateGender");
+      System.out.println("PASS: character creation and gender update fail fast on SQL errors");
     }
   }
 

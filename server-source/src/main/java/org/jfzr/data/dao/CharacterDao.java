@@ -123,7 +123,7 @@ public final class CharacterDao {
       return insertCharacter(connection, owner, slot, name, classId, 1, null, null);
     } catch (java.sql.SQLException failure) {
       throw new IllegalStateException(
-          "Could not store character for account " + owner + " in slot " + slot, failure);
+          "Could not create character for account " + owner + " in slot " + slot, failure);
     }
   }
 
