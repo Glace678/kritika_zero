@@ -30,6 +30,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleProtocolDefaults;
+import org.jfzr.redteam.guards.L069_BattlePassGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -1037,15 +1038,17 @@ final class P12CashShop {
             P12EntitlementTransactions.PreferenceWrite.fixed("battle_pass_purchased", "true"),
             null,
             connection -> {
-              String activeSeasonId = BattlePassRewardService.resolveActiveSeasonId(connection);
-              if (!target.seasonId().equals(activeSeasonId)) {
+              BattlePassRewardService.SeasonConfig activeSeason =
+                  L069_BattlePassGuard.requireActiveUnexpiredSeason(
+                      connection, System.currentTimeMillis() / 1000L);
+              if (!target.seasonId().equals(activeSeason.seasonId())) {
                 throw new P12WaveStateDao.BusinessRejectionException(
                     "Active battle pass season unavailable or changed");
               }
               BattlePassRewardService.unlockGrade(
                   connection,
                   characterId,
-                  target.seasonId(),
+                  activeSeason.seasonId(),
                   BattlePassRewardService.PAID_GRADE,
                   true);
               return null;
