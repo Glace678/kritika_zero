@@ -75,6 +75,7 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
       testActiveTradeEscrowBlocksEnhancement(tempDir);
       testMinimalSchemaWithoutTradeEscrowTableAllowed(tempDir);
       testHighTierMonotonicCurveAndForecast(tempDir);
+      testIllegalEnhanceEmits18AEWithoutMutation(tempDir);
       System.out.println("ALL ENHANCE POLICY/TABS/EQUIPPED/VANILLA REGRESSION CHECKS PASSED");
     } finally {
       try (var walk = Files.walk(tempDir)) {
@@ -150,14 +151,35 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
         var res = EnhanceSync.applyWithRunes(
             db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
             Map.of(6, 1), true, new FixedRng(9999), List.of());
+        long expectedScrolls = solo ? 10 : 9;
         check(!res.attempt().improved() && res.protectedApplied() && !res.downgraded()
             && res.attempt().level() == 15
             && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10") == 15
-            && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 9,
-            "protection fuse must 100% prevent downgrade/destruction in solo=" + solo);
+            && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == expectedScrolls,
+            "protection fuse prevents downgrade and only consumes in vanilla >= +10 failure (solo=" + solo + ")");
       }
     }
-    System.out.println("PASS [2/5]: protection fuse 100% prevents downgrade and destruction");
+    // Vanilla < +10 safe tier and >= +10 success must NOT waste protection scroll; lucky rune still consumes.
+    Path safePath = tempDir.resolve("protect-safe-and-success.db");
+    try (Database db = new Database(safePath.toString(), SoloBalance.VANILLA)) {
+      seedMinimalDb(db, 9, "LEGENDARY", 70);
+      var safeFail = EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1, 6, 1), true, new FixedRng(9999), List.of());
+      check(!safeFail.attempt().improved() && !safeFail.downgraded() && safeFail.attempt().level() == 9
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == 9
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 10,
+          "vanilla +9 failure must consume lucky rune but keep protection scroll intact");
+
+      exec(db, "UPDATE character_inventory SET enhance_level=10 WHERE id=10");
+      var plus10Success = EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(6, 1), true, new FixedRng(0), List.of());
+      check(plus10Success.attempt().improved() && plus10Success.attempt().level() == 11
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 10,
+          "vanilla +10 success must not consume protection scroll");
+    }
+    System.out.println("PASS [2/6]: protection fuse on-demand consumption (solo/safe/success intact, vanilla >=+10 fail consumes)");
   }
 
   private static void testCrossTabSameSlotResolution(Path tempDir) throws Exception {
@@ -486,6 +508,39 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
           "minimal schema without p12_trade_escrow must allow bare and rune enhancement");
     }
     System.out.println("PASS [7/7]: minimal schema without p12_trade_escrow table remains compatible");
+  private static void testIllegalEnhanceEmits18AEWithoutMutation(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("illegal-reject-18ae.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      seedOnlineDb(db, 5);
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      long enhBefore = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=11");
+      long stoneBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
+      long runeBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15");
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(dbPath, db)) {
+        Session session = onlineSession(ch);
+        // Submit an illegal stone id to trigger IllegalArgumentException in EnhanceSync.executeRequest.
+        byte[] illegalReq = buildEnhancePacket(0, 1, Map.of(5, 1), 4, 1, 0, false, "Not_An_Enhance_Stone");
+        check(EnhanceSync.handle(ctx, session, new Packet(OP_ENHANCE_REQ, illegalReq)),
+            "handle illegal 0xE61E");
+        List<Packet> pkts = drainPackets(ch);
+        Packet res18ae = pkts.stream().filter(p -> p.opcode() == OP_ENHANCE_RES).findFirst().orElse(null);
+        check(res18ae != null, "illegal enhance rejection must emit 0x18AE failure frame to unlock UI");
+        var reader = new org.jfzr.protocol.PacketReader(res18ae.body());
+        check(reader.u32() == 1L, "rejection 0x18AE must carry safe FAILED=1 result code");
+        check(hasOpcode(pkts, 3695), "illegal enhance rejection must also emit 3695 chat notice");
+        check(!hasOpcode(pkts, OP_BAG_SLOT) && !hasOpcode(pkts, OP_EQUIP_DELTA),
+            "illegal enhance rejection must not emit bag or equipment mutation packets");
+        check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+            && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=11") == enhBefore
+            && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == stoneBefore
+            && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == runeBefore,
+            "illegal enhance rejection must leave gold, gear level, stone, and rune untouched");
+      } finally {
+        ch.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [6/6]: illegal enhance emits safe 0x18AE FAILED frame + 3695 with zero mutation");
   }
 
   private static byte[] buildEnhancePacket(

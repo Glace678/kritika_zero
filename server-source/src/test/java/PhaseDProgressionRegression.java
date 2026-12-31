@@ -277,8 +277,8 @@ public final class PhaseDProgressionRegression {
     check(!materialTabStone.attempt().improved() && materialTabStone.protectedApplied()
         && materialTabStone.attempt().materialTab() == 3
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 4
-        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1,
-        "stone in MATERIAL_TAB (tab=3) must work in rune enhance consistently with EnhanceService");
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 2,
+        "stone in MATERIAL_TAB (tab=3) must work in rune enhance consistently with EnhanceService (solo keeps protection scroll)");
     exec(db, "UPDATE character_inventory SET stack_count=2 WHERE id=120");
     goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(4, 1), false),
@@ -295,9 +295,9 @@ public final class PhaseDProgressionRegression {
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(9, 1), true, new FixedRng(9999), List.of());
     check(!officialFuse.attempt().improved() && officialFuse.protectedApplied()
         && !officialFuse.downgraded() && officialFuse.bonusBps() == 0
-        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 2
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=121") == 4,
-        "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot");
+        "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot or wasting scroll in solo mode");
     testAvatarAndQuestStoneAndStackBounds(db);
     exec(db, "DELETE FROM character_inventory WHERE id IN (118,119,120,121,122,123)");
   }
@@ -433,8 +433,8 @@ public final class PhaseDProgressionRegression {
         && !validCombined.downgraded()
         && validCombined.attempt().level() == 19
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == 9
-        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=203") == 4,
-        "1x GoldRune + 1x ProtectScroll must succeed and consume exactly 1 of each");
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=203") == 5,
+        "1x GoldRune + 1x ProtectScroll in solo mode consumes GoldRune and preserves ProtectScroll");
 
     exec(db, "UPDATE character_inventory SET enhance_level=" + prevLevel + " WHERE id=10");
     exec(db, "DELETE FROM character_inventory WHERE id IN (201,202,203,204,205)");
@@ -595,11 +595,12 @@ public final class PhaseDProgressionRegression {
         """);
     check(actualRunes == ledgerRunes, "gold rune balance_after matches stack_count");
     long actualProt = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16");
-    long ledgerProt = queryLong(db, """
-        SELECT balance_after FROM economy_double_entry_journal
-        WHERE asset_type='ITEM:Event_Bind_ProtectScroll' AND side=-1 ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+    long protJournalRows = queryLong(db, """
+        SELECT COUNT(*) FROM economy_double_entry_journal
+        WHERE asset_type='ITEM:Event_Bind_ProtectScroll'
         """);
-    check(actualProt == ledgerProt, "protect scroll balance_after matches stack_count");
+    check(actualProt == 5 && protJournalRows == 0,
+        "solo mode must neither deduct protect scroll nor record a protect scroll journal debit");
   }
 
   private static void verifyDuplicateUidRejected(Database db) throws Exception {
@@ -1272,8 +1273,8 @@ public final class PhaseDProgressionRegression {
           Map.of(8, 1), true, new FixedRng(9999), List.of());
       check(!validProt.attempt().improved() && validProt.protectedApplied() && !validProt.downgraded()
           && validProt.attempt().level() == 12
-          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=18") == 1,
-          "unexpired 7-day protection scroll must still prevent downgrade");
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=18") == 2,
+          "unexpired 7-day protection scroll is accepted without wasting stack in solo mode");
       var validTimed = svc.apply(1, 0, 2, 6, org.jfzr.balance.EnhanceService.MATERIAL);
       check(validTimed.improved() && validTimed.level() == 2
           && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 9,

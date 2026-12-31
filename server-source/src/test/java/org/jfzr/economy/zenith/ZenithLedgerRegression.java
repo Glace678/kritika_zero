@@ -689,7 +689,7 @@ public final class ZenithLedgerRegression {
     var followNormal = service.apply(1, 0, 0, 20, EnhanceService.MATERIAL);
     prior -= followNormal.fee();
     fx.check(!followNormal.improved() && followNormal.losses() == 3, "normal enhance continues without lock");
-    StockIdentity.assertStack(fx.observer, 1, 8006, "Event_Bind_ProtectScroll", 1);
+    StockIdentity.assertStack(fx.observer, 1, 8006, "Event_Bind_ProtectScroll", 2);
     fx.exec("""
         CREATE TRIGGER late_failure BEFORE INSERT ON economy_double_entry_journal
         WHEN NEW.reason_opcode=0xE61E AND NEW.pair_no=2 AND NEW.side=1
