@@ -7,14 +7,23 @@ package org.jfzr.redteam.fuzz;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import org.jfzr.data.Database;
 import org.jfzr.feature.AppearanceCatalog;
 import org.jfzr.feature.AppearanceWireCheck;
+import org.jfzr.feature.Phase3Gear;
 import org.jfzr.protocol.RoleOtherPlayerNativeCodec;
 import org.jfzr.redteam.guards.L070_RoleWardrobeViewGuard;
 
@@ -32,7 +41,10 @@ public final class L070_RoleWardrobeViewFuzzTest {
       testNullCatalogFallback();
       testNonZeroChannelWithMissingColorZero(noZeroCatalog);
       testDirtyColorsAndInvalidChannels(standardCatalog, noZeroCatalog);
+      testHugeChannelsZeroOom(standardCatalog);
       testOutOfBoundsEquipGroupTargets();
+      testSceneFieldsNullAndMalformedDefense();
+      testExpiredAndOutOfBoundsWornLinkage(work);
       testDeterministicRandomizedFuzz(standardCatalog, noZeroCatalog);
       testPositiveRegressionAndWireContract(standardCatalog);
 
@@ -133,8 +145,10 @@ public final class L070_RoleWardrobeViewFuzzTest {
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(0, 0, 4, 15), "tab=0 rejected");
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(4, 0, 10, 15), "tab=4 rejected");
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(9, 0, 10, 15), "tab=9 rejected");
+    require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(99, 0, 120, 15), "tab=99 rejected");
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(1, -1, 4, 15), "slot=-1 rejected");
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(1, 15, 4, 20), "slot=15 rejected");
+    require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(2, 15, 4, 20), "tab=2 slot=15 rejected");
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(2, 99, 4, 100), "slot=99 rejected");
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(3, 1, 4, 15), "pet slot=1 rejected");
 
@@ -157,6 +171,318 @@ public final class L070_RoleWardrobeViewFuzzTest {
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(malformedGroups, 1, 0), "null group rejected");
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(malformedGroups, 2, 0), "non-list Value rejected");
     require(!L070_RoleWardrobeViewGuard.isSafeEquipGroupTarget(malformedGroups, 3, 0), "empty entries rejected");
+  }
+
+  private static void testHugeChannelsZeroOom(AppearanceCatalog standardCatalog) {
+    Map<Integer, Integer> onlyHuge = new HashMap<>();
+    onlyHuge.put(100_000_000, 1);
+    onlyHuge.put(Integer.MAX_VALUE, 2);
+    require(
+        L070_RoleWardrobeViewGuard.resolveSafeWardrobeColors(standardCatalog, onlyHuge).isEmpty(),
+        "only huge channels (100_000_000, Integer.MAX_VALUE) must return empty without OOM");
+
+    Map<Integer, Integer> mixedHugeAndValid = new HashMap<>();
+    mixedHugeAndValid.put(0, 1);
+    mixedHugeAndValid.put(100_000_000, 2);
+    mixedHugeAndValid.put(Integer.MAX_VALUE, 3);
+    List<Map<String, Float>> resolved =
+        L070_RoleWardrobeViewGuard.resolveSafeWardrobeColors(standardCatalog, mixedHugeAndValid);
+    require(
+        resolved.size() == 1,
+        "mixed valid ch0 + huge invalid channels must only allocate 0..maxValid (size 1)");
+    requireRgba(resolved.get(0), 0.25f, 0.75f, 0.5f, 1.0f, "ch0 preserves color 1 alongside huge ch");
+  }
+
+  private static void testSceneFieldsNullAndMalformedDefense() {
+    // resolveSceneActorId edge cases
+    require(
+        L070_RoleWardrobeViewGuard.resolveSceneActorId(null) == null,
+        "resolveSceneActorId(null) returns null");
+    require(
+        L070_RoleWardrobeViewGuard.resolveSceneActorId(Map.of()) == null,
+        "missing Player returns null");
+    Map<String, Object> nullPlayerVals = new HashMap<>();
+    nullPlayerVals.put("Player", null);
+    require(
+        L070_RoleWardrobeViewGuard.resolveSceneActorId(nullPlayerVals) == null,
+        "null Player returns null");
+    require(
+        L070_RoleWardrobeViewGuard.resolveSceneActorId(Map.of("Player", "not-a-map")) == null,
+        "non-Map Player returns null");
+
+    Map<String, Object> nullActorIdPlayer = new HashMap<>();
+    nullActorIdPlayer.put("ActorId", null);
+    require(
+        L070_RoleWardrobeViewGuard.resolveSceneActorId(Map.of("Player", nullActorIdPlayer)) == null,
+        "null ActorId returns null");
+    require(
+        L070_RoleWardrobeViewGuard.resolveSceneActorId(Map.of("Player", Map.of())) == null,
+        "missing ActorId returns null");
+    require(
+        L070_RoleWardrobeViewGuard.resolveSceneActorId(Map.of("Player", Map.of("ActorId", "")))
+            == null,
+        "empty ActorId returns null");
+    require(
+        L070_RoleWardrobeViewGuard.resolveSceneActorId(Map.of("Player", Map.of("ActorId", 12345L)))
+            == null,
+        "non-String ActorId returns null");
+    require(
+        "WardrobeHero"
+            .equals(
+                L070_RoleWardrobeViewGuard.resolveSceneActorId(
+                    Map.of("Player", Map.of("ActorId", "WardrobeHero")))),
+        "valid Player.ActorId returned verbatim");
+
+    // copySafeMinimumEquipRenderInfos edge cases
+    List<Map<String, Object>> fromNullVals =
+        L070_RoleWardrobeViewGuard.copySafeMinimumEquipRenderInfos(null);
+    require(fromNullVals != null && fromNullVals.isEmpty(), "null vals yields empty list");
+    fromNullVals.add(Map.of("Key", Map.of("Tab", 1, "Slot", 0)));
+    require(fromNullVals.size() == 1, "list from null vals is mutable");
+
+    Map<String, Object> nullInfosVals = new HashMap<>();
+    nullInfosVals.put("MinimumEquipRenderInfos", null);
+    List<Map<String, Object>> fromNullInfos =
+        L070_RoleWardrobeViewGuard.copySafeMinimumEquipRenderInfos(nullInfosVals);
+    require(fromNullInfos != null && fromNullInfos.isEmpty(), "null MinimumEquipRenderInfos empty");
+    fromNullInfos.add(Map.of("Key", Map.of("Tab", 1, "Slot", 1)));
+    require(fromNullInfos.size() == 1, "list from null MinimumEquipRenderInfos is mutable");
+
+    List<Map<String, Object>> fromNonList =
+        L070_RoleWardrobeViewGuard.copySafeMinimumEquipRenderInfos(
+            Map.of("MinimumEquipRenderInfos", "not-a-list"));
+    require(fromNonList != null && fromNonList.isEmpty(), "non-List MinimumEquipRenderInfos empty");
+
+    List<Object> mixedEntries = new ArrayList<>();
+    Map<String, Object> validEntry = Map.of("Key", Map.of("Tab", 1, "Slot", 2));
+    mixedEntries.add(validEntry);
+    mixedEntries.add(null);
+    mixedEntries.add("malformed-entry");
+    List<Map<String, Object>> copied =
+        L070_RoleWardrobeViewGuard.copySafeMinimumEquipRenderInfos(
+            Map.of("MinimumEquipRenderInfos", mixedEntries));
+    require(copied.size() == 1 && copied.get(0) == validEntry, "only valid Map entries copied");
+    copied.add(Map.of("Key", Map.of("Tab", 3, "Slot", 0)));
+    require(copied.size() == 2 && mixedEntries.size() == 3, "copied list is independent & mutable");
+  }
+
+  private static void testExpiredAndOutOfBoundsWornLinkage(Path work) throws Exception {
+    long cid = 7001L;
+    Instant baseTime = Instant.parse("2026-12-30T12:00:00Z");
+    Clock baseClock = Clock.fixed(baseTime, ZoneOffset.UTC);
+
+    // 1. Full schema DB: expired + malformed timestamp + out-of-bounds slots + valid items
+    Path fullDbPath = work.resolve("l070-wardrobe-linkage.db");
+    try (Database db = new Database(fullDbPath.toString())) {
+      initWardrobeTestSchema(db);
+      insertWardrobeItemInfo(db, 101L, "Avatar_Perm_Head", "");
+      insertWardrobeItemInfo(db, 102L, "Avatar_Expired_Coat", "");
+      insertWardrobeItemInfo(db, 103L, "Pet_Timed_Fox", "PET_FOX_01");
+      insertWardrobeItemInfo(db, 104L, "Avatar_BadTimestamp", "");
+      insertWardrobeItemInfo(db, 105L, "Avatar_Oob_Item", "");
+
+      long permHead = insertWardrobeInv(db, cid, 101L, "Avatar_Perm_Head", 1, null);
+      long expiredCoat =
+          insertWardrobeInv(db, cid, 102L, "Avatar_Expired_Coat", 1, "2026-12-30 11:00:00");
+      long timedPet = insertWardrobeInv(db, cid, 103L, "Pet_Timed_Fox", 1, "2026-12-30 15:00:00");
+      long badTs = insertWardrobeInv(db, cid, 104L, "Avatar_BadTimestamp", 1, "not-a-timestamp");
+      long oobNegTab = insertWardrobeInv(db, cid, 105L, "Avatar_Oob_Item", 1, null);
+      long oobBigTab = insertWardrobeInv(db, cid, 105L, "Avatar_Oob_Item", 1, null);
+      long oobLookSlot15 = insertWardrobeInv(db, cid, 105L, "Avatar_Oob_Item", 1, null);
+      long oobPetSlot1 = insertWardrobeInv(db, cid, 105L, "Avatar_Oob_Item", 1, null);
+
+      insertWardrobeP3Worn(db, cid, 1, 1, permHead);
+      insertWardrobeP3Worn(db, cid, 1, 4, expiredCoat);
+      insertWardrobeP3Worn(db, cid, 3, 0, timedPet);
+      insertWardrobeP3Worn(db, cid, 2, 2, badTs);
+      insertWardrobeP3Worn(db, cid, -1, 0, oobNegTab);
+      insertWardrobeP3Worn(db, cid, 99, 0, oobBigTab);
+      insertWardrobeP3Worn(db, cid, 2, 15, oobLookSlot15);
+      insertWardrobeP3Worn(db, cid, 3, 1, oobPetSlot1);
+
+      List<Phase3Gear.Worn> baselineRaw = Phase3Gear.worn(db, cid);
+      require(
+          baselineRaw.size() == 8,
+          "baseline Phase3Gear.worn still returns all 8 rows (including expired & out-of-bounds)");
+
+      List<Phase3Gear.Worn> filtered =
+          L070_RoleWardrobeViewGuard.filterActiveAndSafeWorn(db, cid, baselineRaw, baseClock);
+      require(
+          filtered.size() == 2,
+          "filterActiveAndSafeWorn strips expired, bad-timestamp, and all 4 out-of-bounds slots");
+      require(
+          filtered.get(0).tab() == 1
+              && filtered.get(0).slot() == 1
+              && "Avatar_Perm_Head".equals(filtered.get(0).id()),
+          "first kept worn item is valid permanent avatar");
+      require(
+          filtered.get(1).tab() == 3
+              && filtered.get(1).slot() == 0
+              && "Pet_Timed_Fox".equals(filtered.get(1).id()),
+          "second kept worn item is active timed pet");
+
+      // Advance clock past timed pet expiration
+      Clock afterPetExpiry = Clock.fixed(Instant.parse("2026-12-30T15:00:01Z"), ZoneOffset.UTC);
+      List<Phase3Gear.Worn> afterExpiry =
+          L070_RoleWardrobeViewGuard.filterActiveAndSafeWorn(db, cid, baselineRaw, afterPetExpiry);
+      require(
+          afterExpiry.size() == 1 && "Avatar_Perm_Head".equals(afterExpiry.get(0).id()),
+          "after clock advance past pet expiry, only permanent avatar remains");
+
+      // Default Clock.systemUTC() overload strips clearly past item (2020) and keeps permanent
+      long past2020 =
+          insertWardrobeInv(db, cid, 102L, "Avatar_Expired_Coat", 1, "2020-01-01 00:00:00");
+      List<Phase3Gear.Worn> sysInput =
+          List.of(
+              syntheticWorn(1, 1, permHead, "Avatar_Perm_Head"),
+              syntheticWorn(1, 4, past2020, "Avatar_Expired_Coat"),
+              syntheticWorn(2, 15, permHead, "Avatar_Oob_Item"));
+      List<Phase3Gear.Worn> sysFiltered =
+          L070_RoleWardrobeViewGuard.filterActiveAndSafeWorn(db, cid, sysInput);
+      require(
+          sysFiltered.size() == 1 && "Avatar_Perm_Head".equals(sysFiltered.get(0).id()),
+          "default systemUTC overload filters 2020 expired item and out-of-bounds slot");
+
+      // Null / empty rawWorn returns empty list
+      require(
+          L070_RoleWardrobeViewGuard.filterActiveAndSafeWorn(db, cid, null, baseClock).isEmpty(),
+          "null rawWorn returns empty list");
+      require(
+          L070_RoleWardrobeViewGuard.filterActiveAndSafeWorn(db, cid, List.of(), baseClock)
+              .isEmpty(),
+          "empty rawWorn returns empty list");
+    }
+
+    // 2. Minimal DB without character_inventory table: preserves L070_P3WornAppearanceGuard:L63-L65
+    // compatibility while still filtering out-of-bounds wear slots
+    Path minimalDbPath = work.resolve("l070-minimal-no-inv.db");
+    try (Database minimalDb = new Database(minimalDbPath.toString())) {
+      try (Connection conn = minimalDb.open();
+          Statement stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY)");
+        stmt.execute("INSERT INTO game_character(id) VALUES (" + cid + ")");
+      }
+      List<Phase3Gear.Worn> mixedRaw =
+          List.of(
+              syntheticWorn(1, 0, 501L, "Valid_Face"),
+              syntheticWorn(-1, 0, 502L, "Oob_NegTab"),
+              syntheticWorn(99, 0, 503L, "Oob_BigTab"),
+              syntheticWorn(2, 15, 504L, "Oob_LookSlot15"),
+              syntheticWorn(3, 1, 505L, "Oob_PetSlot1"),
+              syntheticWorn(3, 0, 506L, "Valid_Pet"));
+      List<Phase3Gear.Worn> compatFiltered =
+          L070_RoleWardrobeViewGuard.filterActiveAndSafeWorn(minimalDb, cid, mixedRaw, baseClock);
+      require(
+          compatFiltered.size() == 2
+              && "Valid_Face".equals(compatFiltered.get(0).id())
+              && "Valid_Pet".equals(compatFiltered.get(1).id()),
+          "minimal DB without character_inventory preserves valid slots and strips OOB slots");
+    }
+  }
+
+  private static Phase3Gear.Worn syntheticWorn(int tab, int slot, long instance, String id) {
+    return new Phase3Gear.Worn(
+        tab, slot, instance, 100L, id, "RARE", 100.0f, instance, 0, true, "", "", "", "");
+  }
+
+  private static void initWardrobeTestSchema(Database db) throws SQLException {
+    try (Connection conn = db.open();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT)");
+      stmt.execute(
+          "CREATE TABLE character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "character_id INTEGER NOT NULL,"
+              + "item_serial INTEGER NOT NULL,"
+              + "item_serial_hi INTEGER DEFAULT 0,"
+              + "item_id TEXT NOT NULL,"
+              + "item_row_id INTEGER DEFAULT 0,"
+              + "grade TEXT DEFAULT 'RARE',"
+              + "durability REAL DEFAULT 100.0,"
+              + "equipped INTEGER DEFAULT 0,"
+              + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+              + "expire_time TEXT)");
+      stmt.execute(
+          "CREATE TABLE ItemInfo("
+              + "row_id INTEGER PRIMARY KEY,"
+              + "Id TEXT NOT NULL,"
+              + "EquipInfo_PetInfoId TEXT,"
+              + "EquipInfo_EquipmentSetInfoId TEXT,"
+              + "EquipInfo_Status_key TEXT,"
+              + "EquipInfo_Status_value TEXT)");
+      stmt.execute(
+          "CREATE TABLE p3_worn("
+              + "character_id INTEGER NOT NULL,"
+              + "tab INTEGER NOT NULL,"
+              + "slot INTEGER NOT NULL,"
+              + "instance INTEGER NOT NULL UNIQUE,"
+              + "visible INTEGER NOT NULL DEFAULT 1,"
+              + "PRIMARY KEY(character_id,tab,slot))");
+      stmt.execute(
+          "CREATE TABLE p4_avatar_visibility("
+              + "character_id INTEGER NOT NULL,"
+              + "tab INTEGER NOT NULL,"
+              + "slot INTEGER NOT NULL,"
+              + "visible INTEGER NOT NULL,"
+              + "PRIMARY KEY(character_id,tab,slot))");
+    }
+  }
+
+  private static void insertWardrobeItemInfo(
+      Database db, long rowId, String itemId, String petInfoId) throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO ItemInfo(row_id,Id,EquipInfo_PetInfoId,EquipInfo_EquipmentSetInfoId,"
+                    + "EquipInfo_Status_key,EquipInfo_Status_value) VALUES (?,?,?,?,?,?)")) {
+      ps.setLong(1, rowId);
+      ps.setString(2, itemId);
+      ps.setString(3, petInfoId);
+      ps.setString(4, "");
+      ps.setString(5, "");
+      ps.setString(6, "");
+      ps.executeUpdate();
+    }
+  }
+
+  private static long insertWardrobeInv(
+      Database db, long cid, long itemRowId, String itemId, int equipped, String expireTime)
+      throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO character_inventory(character_id,item_serial,item_serial_hi,item_id,"
+                    + "item_row_id,equipped,expire_time) VALUES (?,?,?,?,?,?,?)",
+                Statement.RETURN_GENERATED_KEYS)) {
+      ps.setLong(1, cid);
+      ps.setLong(2, itemRowId * 100L);
+      ps.setLong(3, 0L);
+      ps.setString(4, itemId);
+      ps.setLong(5, itemRowId);
+      ps.setInt(6, equipped);
+      ps.setString(7, expireTime);
+      ps.executeUpdate();
+      try (var keys = ps.getGeneratedKeys()) {
+        if (!keys.next()) {
+          throw new IllegalStateException("Missing generated inventory id");
+        }
+        return keys.getLong(1);
+      }
+    }
+  }
+
+  private static void insertWardrobeP3Worn(
+      Database db, long cid, int tab, int slot, long instance) throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES (?,?,?,?,1)")) {
+      ps.setLong(1, cid);
+      ps.setInt(2, tab);
+      ps.setInt(3, slot);
+      ps.setLong(4, instance);
+      ps.executeUpdate();
+    }
   }
 
   private static void testDeterministicRandomizedFuzz(
