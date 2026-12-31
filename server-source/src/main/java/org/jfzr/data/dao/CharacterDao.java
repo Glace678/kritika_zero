@@ -12,6 +12,8 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.Database;
@@ -117,8 +119,12 @@ public final class CharacterDao {
     try (Connection connection = db.open()) {
       return insertCharacter(connection, owner, slot, name, classId, 1, null, null);
     } catch (java.sql.SQLException failure) {
-      log.warn("Unable to create character for account {} in slot {}", owner, slot, failure);
-      return null;
+      if (isUniqueConstraintViolation(failure)) {
+        log.warn("Unable to create character for account {} in slot {}", owner, slot, failure);
+        return null;
+      }
+      throw new IllegalStateException(
+          "Could not store character for account " + owner + " in slot " + slot, failure);
     }
   }
 
@@ -148,7 +154,7 @@ public final class CharacterDao {
             + "RETURNING id,account_id,slot_index,name,class_id,level,exp,gold,dia,"
             + columns;
     try (PreparedStatement insert = inputConnection.prepareStatement(sql)) {
-      String now = LocalDateTime.now().toString();
+      String now = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(LocalDateTime.now());
       insert.setLong(1, owner);
       insert.setInt(2, slot);
       insert.setString(3, name);
@@ -269,8 +275,9 @@ public final class CharacterDao {
                     + "WHERE a.login = ? AND ch.name = ? "
                     + "AND (ch.delete_at IS NULL OR trim(ch.delete_at) = ''))"); ) {
       LocalDateTime now = LocalDateTime.now();
-      updateGameCharacter.setString(1, now.plusHours(DELETE_GRACE_HOURS).toString());
-      updateGameCharacter.setString(2, now.toString());
+      updateGameCharacter.setString(
+          1, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now.plusHours(DELETE_GRACE_HOURS)));
+      updateGameCharacter.setString(2, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now));
       updateGameCharacter.setString(3, markDeletedKey);
       updateGameCharacter.setString(4, inputMarkDeletedKey);
       return updateGameCharacter.executeUpdate() > 0;
@@ -284,24 +291,11 @@ public final class CharacterDao {
     return restore(restoreKey, inputRestoreKey, LocalDateTime.now());
   }
 
-  boolean restore(String restoreKey, String inputRestoreKey, LocalDateTime now) {
-    String sql =
-        "UPDATE game_character SET delete_at = NULL, updated_at = ? "
-            + "WHERE account_id = (SELECT id FROM account WHERE login = ?) AND name = ? "
-            + "AND delete_at IS NOT NULL AND trim(delete_at) != '' "
-            + "AND delete_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]*' "
-            + "AND delete_at > ? "
-            + "AND NOT EXISTS (SELECT 1 FROM game_character active "
-            + "WHERE active.name = ? AND active.delete_at IS NULL)";
-    String nowText = now.toString();
+  public boolean restore(String restoreKey, String inputRestoreKey, LocalDateTime now) {
     try (Connection currentConnection = this.db.open();
-        PreparedStatement updateGameCharacter = currentConnection.prepareStatement(sql)) {
-      updateGameCharacter.setString(1, nowText);
-      updateGameCharacter.setString(2, restoreKey);
-      updateGameCharacter.setString(3, inputRestoreKey);
-      updateGameCharacter.setString(4, nowText);
-      updateGameCharacter.setString(5, inputRestoreKey);
-      return updateGameCharacter.executeUpdate() > 0;
+        Statement tx = currentConnection.createStatement()) {
+      tx.execute("BEGIN IMMEDIATE");
+      return commitRestore(currentConnection, tx, restoreKey, inputRestoreKey, now);
     } catch (java.sql.SQLException currentFailure) {
       if (isUniqueConstraintViolation(currentFailure)) {
         log.warn("撤销删除冲突：角色名 '{}' 已被其他活跃角色占用", inputRestoreKey);
@@ -315,11 +309,75 @@ public final class CharacterDao {
     }
   }
 
+  private boolean commitRestore(
+      Connection connection,
+      Statement tx,
+      String restoreKey,
+      String inputRestoreKey,
+      LocalDateTime now)
+      throws java.sql.SQLException {
+    try {
+      RestoreTarget target = findRestoreTarget(connection, restoreKey, inputRestoreKey);
+      if (target == null || !isRestorableDeadline(target.deleteAt(), now)) {
+        tx.execute("COMMIT");
+        return false;
+      }
+      boolean restored = applyRestore(connection, target, inputRestoreKey, now);
+      tx.execute("COMMIT");
+      return restored;
+    } catch (Exception | Error failure) {
+      rollbackQuietly(tx, failure);
+      throw failure;
+    }
+  }
+
+  private static RestoreTarget findRestoreTarget(
+      Connection connection, String restoreKey, String inputRestoreKey)
+      throws java.sql.SQLException {
+    String sql =
+        "SELECT ch.id, ch.delete_at FROM game_character ch "
+            + "JOIN account a ON a.id = ch.account_id "
+            + "WHERE a.login = ? AND ch.name = ? "
+            + "AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != '' LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, restoreKey);
+      query.setString(2, inputRestoreKey);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? new RestoreTarget(rows.getLong(1), rows.getString(2)) : null;
+      }
+    }
+  }
+
+  private static boolean isRestorableDeadline(String rawDeleteAt, LocalDateTime now) {
+    try {
+      return LocalDateTime.parse(rawDeleteAt).isAfter(now);
+    } catch (DateTimeParseException ignored) {
+      return false;
+    }
+  }
+
+  private static boolean applyRestore(
+      Connection connection, RestoreTarget target, String inputRestoreKey, LocalDateTime now)
+      throws java.sql.SQLException {
+    String sql =
+        "UPDATE game_character SET delete_at = NULL, updated_at = ? "
+            + "WHERE id = ? AND delete_at = ? "
+            + "AND NOT EXISTS (SELECT 1 FROM game_character active "
+            + "WHERE active.name = ? AND active.delete_at IS NULL)";
+    try (PreparedStatement update = connection.prepareStatement(sql)) {
+      update.setString(1, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now));
+      update.setLong(2, target.id());
+      update.setString(3, target.deleteAt());
+      update.setString(4, inputRestoreKey);
+      return update.executeUpdate() > 0;
+    }
+  }
+
   public int purgeExpiredByLogin(String login) {
     return purgeExpiredByLogin(login, LocalDateTime.now());
   }
 
-  int purgeExpiredByLogin(String login, LocalDateTime now) {
+  public int purgeExpiredByLogin(String login, LocalDateTime now) {
     if (login == null || login.isBlank()) {
       return 0;
     }
@@ -327,7 +385,7 @@ public final class CharacterDao {
         Statement tx = connection.createStatement()) {
       tx.execute("BEGIN IMMEDIATE");
       return commitPurge(connection, tx, login, now);
-    } catch (java.sql.SQLException | java.time.format.DateTimeParseException failure) {
+    } catch (java.sql.SQLException | DateTimeParseException failure) {
       throw new IllegalStateException("清理已到期删除角色失败: " + login, failure);
     }
   }
@@ -336,7 +394,7 @@ public final class CharacterDao {
       throws java.sql.SQLException {
     try {
       List<ExpiredRow> expired = findExpiredRows(connection, login, now);
-      int deleted = expired.isEmpty() ? 0 : deleteExpiredRows(connection, expired, now.toString());
+      int deleted = expired.isEmpty() ? 0 : deleteExpiredRows(connection, expired);
       tx.execute("COMMIT");
       return deleted;
     } catch (Exception | Error failure) {
@@ -356,8 +414,9 @@ public final class CharacterDao {
       query.setString(1, login);
       try (ResultSet rows = query.executeQuery()) {
         while (rows.next()) {
-          if (!LocalDateTime.parse(rows.getString(3)).isAfter(now)) {
-            expired.add(new ExpiredRow(rows.getLong(1), rows.getLong(2)));
+          String rawDeleteAt = rows.getString(3);
+          if (!LocalDateTime.parse(rawDeleteAt).isAfter(now)) {
+            expired.add(new ExpiredRow(rows.getLong(1), rows.getLong(2), rawDeleteAt));
           }
         }
       }
@@ -365,17 +424,15 @@ public final class CharacterDao {
     return expired;
   }
 
-  private int deleteExpiredRows(Connection connection, List<ExpiredRow> expired, String nowText)
+  private int deleteExpiredRows(Connection connection, List<ExpiredRow> expired)
       throws java.sql.SQLException {
-    String sql =
-        "DELETE FROM game_character WHERE id = ? AND account_id = ? "
-            + "AND delete_at IS NOT NULL AND trim(delete_at) != '' AND delete_at <= ?";
+    String sql = "DELETE FROM game_character WHERE id = ? AND account_id = ? AND delete_at = ?";
     int deleted = 0;
     try (PreparedStatement delete = connection.prepareStatement(sql)) {
       for (ExpiredRow row : expired) {
         delete.setLong(1, row.id());
         delete.setLong(2, row.accountId());
-        delete.setString(3, nowText);
+        delete.setString(3, row.deleteAt());
         deleted += delete.executeUpdate();
       }
     }
@@ -390,7 +447,9 @@ public final class CharacterDao {
     }
   }
 
-  private record ExpiredRow(long id, long accountId) {}
+  private record RestoreTarget(long id, String deleteAt) {}
+
+  private record ExpiredRow(long id, long accountId, String deleteAt) {}
 
   public int nextFreeSlot(String nextFreeSlotKey) {
     boolean[] booleanArray = new boolean[8];
@@ -411,18 +470,22 @@ public final class CharacterDao {
   }
 
   public void updateGender(long updateGenderId, int updateGenderIndex) {
+    if (updateGenderId <= 0 || updateGenderIndex < 0) {
+      throw new IllegalArgumentException(
+          "非法更新性别参数 id=" + updateGenderId + ", gender=" + updateGenderIndex);
+    }
     try (Connection currentConnection = this.db.open();
         PreparedStatement updateGameCharacter =
             currentConnection.prepareStatement(
                 "UPDATE game_character SET gender = ? WHERE id = ?"); ) {
       updateGameCharacter.setInt(1, updateGenderIndex);
       updateGameCharacter.setLong(2, updateGenderId);
-      updateGameCharacter.executeUpdate();
-    } catch (Exception currentFailure) {
-      log.warn(
-          "\u66f4\u65b0\u6027\u522b\u5931\u8d25 id={}: {}",
-          updateGenderId,
-          currentFailure.toString());
+      int updated = updateGameCharacter.executeUpdate();
+      if (updated == 0) {
+        throw new IllegalStateException("更新性别失败，角色不存在 id=" + updateGenderId);
+      }
+    } catch (java.sql.SQLException currentFailure) {
+      throw new IllegalStateException("更新性别失败 id=" + updateGenderId, currentFailure);
     }
   }
 
