@@ -27,8 +27,7 @@ final class RaidDirectory {
       return;
     }
     String safeRegion = regionId.trim();
-    dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    dao.runRaidAtomic(conn -> {
       RaidInstanceStore.upsertEntryRequirement(conn, safeRegion, minLevel, minOverPower);
       return null;
     });

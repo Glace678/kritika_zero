@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.RaidTables;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -73,7 +74,7 @@ final class RaidMemberRecovery {
 
   private static TimeoutRemovalResult removeTimeoutMembersAtomic(
       Connection conn, int actorId, long cutoffMs, long now) throws SQLException {
-    RaidInstanceStore.ensureSchema(conn);
+    RaidTables.install(conn);
     int active = RaidInstanceStore.findActiveRaid(conn, actorId);
     if (active <= 0) {
       return null;
@@ -183,8 +184,7 @@ final class RaidMemberRecovery {
     }
     int reqSerial = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 0;
     long now = System.currentTimeMillis();
-    AutoJoinOutcome outcome = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    AutoJoinOutcome outcome = dao.runRaidAtomic(conn -> {
       int active = RaidInstanceStore.findDelayedActiveRaid(conn, characterId, reqSerial);
       if (active <= 0) {
         return new AutoJoinOutcome(0, null);

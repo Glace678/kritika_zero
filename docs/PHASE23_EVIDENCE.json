@@ -1,117 +1,220 @@
 {
   "phase": 23,
-  "checkpoint": "CP031",
+  "checkpoint": "CP032",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2026-12-31T20:08:33.908020+00:00",
+  "utc": "2026-12-31T20:27:31.483366+00:00",
   "parents": {
-    "kritika_zero": "d0c13ce31a5c25b6ae7a5446a24217459cb26952",
-    "kritika123": "971206a7650d3be41bc0ddd948bae5d2f9780766"
+    "kritika_zero": "9e9265200fb73d367c274f44fe629b344c62ddd9",
+    "kritika123": "2c5bab54c3fc6a8f81cc060cfba0cbc4c5b2af7e"
   },
   "previous_index": {
-    "server_commit": "d0c13ce31a5c25b6ae7a5446a24217459cb26952",
+    "server_commit": "9e9265200fb73d367c274f44fe629b344c62ddd9",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "d806aeee32e08bc0b1c26fa3a3d1c4053817400a87ed41446ae070bdf353ff6b"
+    "sha256": "a65aca8e4604e83d433825efbe348eb81b83556edeb6bd6fe1961b2090e1894b"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
     "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
-  "scope": "Self-owned Windows release, synthetic ordinary legitimate SQLite accounts, normal first-party socket, ordinary XML audit. Never original game or whole-suite acceptance.",
+  "scope": "Owned ordinary SQLite and first-party Windows tools, no original game or whole-system inference. Execution proofs kept separately from timing; old and current release distinguished.",
   "current": {
-    "M04_M08_M09_raid_domains": {
-      "physical_before": 2723,
-      "after": {
-        "RaidInstanceService": 440,
-        "RaidLootSettlement": 174,
-        "RaidSessionDelivery": 226,
-        "RaidMemberStatePackets": 258,
-        "RaidFormation": 166,
-        "RaidCombatProgress": 227,
-        "RaidMemberRecovery": 215,
-        "RaidNotifications": 122,
-        "RaidMemberVotes": 338,
-        "RaidDirectory": 201,
-        "RaidApplications": 331,
-        "RaidInvitations": 190,
-        "RaidLifecyclePackets": 214
-      },
-      "strict_compilation": "javac --release 21 -Xlint:all -Werror",
-      "public_types_unchanged": 14,
-      "old_public_or_package_entry_bridges": 24,
-      "private_to_package_for_confirmed_callers": 39,
+    "M14_raid_write_metadata": {
+      "regular_domain": "RaidTables owns the existing DDL for 9 tables; once per real SQLite schema revision, 5 historical columns checked in one member PRAGMA. Post-commit per-Database version is shared by its existing multiple DAO instances. 19 first-step write sites specialize the shared normal transaction route; 4 conditional/nested calls retain their original prerequisite location. Reads do not create a raid database. Application contract and rollback unchanged.",
+      "strict_compiler": "All 13 modified production sources javac --release 21 -Xlint:all -Werror rc=0",
       "normal_release": {
-        "sources": 1905,
-        "classes": 5684,
-        "jar_sha256": "2ba2f203ce35f299ee4c6be5b47c6770b4b5850677c642dd7dbbdaeb20e90ede"
+        "jar": "dc5153556a4fd176539a78d088e10104cff3f4ba280cab6ebe51ed84edc4a180",
+        "sources": 1906,
+        "classes": 5686
       },
-      "three_paired_SQLite_nine_table_projections_equal": true,
-      "seven_valid_wire_groups_embedded_not_sockets": [
-        "create own raid",
-        "filtered paged raid list",
-        "edit raid",
-        "request/list/approve/simple detail",
-        "toggle readiness",
-        "party assignment/member update",
-        "leader handoff"
+      "same_machine_3_pairs_each_of_2_modes": {
+        "modes": [
+          "standalone",
+          "existing SqliteWriteBatchEngine"
+        ],
+        "arms": 12,
+        "24_ordinary_rule_updates_each_two_existing_DAOs": {
+          "sql_counter_columns": [
+            "member_table_info",
+            "raid_create_attempts",
+            "schema_cookie",
+            "sqlite_catalog",
+            "real_added_columns",
+            "normal_rule_upserts"
+          ],
+          "stock": [
+            120,
+            216,
+            0,
+            0,
+            0,
+            24
+          ],
+          "candidate": [
+            0,
+            0,
+            24,
+            0,
+            0,
+            24
+          ]
+        },
+        "legacy_five_columns_added_existing_member_preserved": true,
+        "SQL_failure_rolled_back_schema_and_game_data_then_retried_normally": true,
+        "one_real_field_drop_and_repair": true,
+        "fresh_Database_owner_rechecks": true
+      },
+      "scope_note": "This removes repeated table/column scans on these named hot writes, not all metadata SQL: one schema_version is retained per write. Other domains and four conditional sites not generalized. M14 whole-repo not passed."
+    },
+    "M15_partial_real_raid_contribution": {
+      "normal_gameplay_method": "RaidInstanceService.recordMemberDamage; 1 counted warm-up, then 192 ordinary contributions through two DAOs against the same frozen three-player IN_PROGRESS raid. No artificial role levels, no JDBC instrumentation in timing.",
+      "three_alternating_pairs_per_mode": true,
+      "group_median_total_ms": {
+        "standalone": {
+          "stock": 2205.8494,
+          "candidate": 2104.3476
+        },
+        "batch": {
+          "stock": 159.5185,
+          "candidate": 87.8203
+        }
+      },
+      "median_per_transaction_percentiles_ms": {
+        "standalone": {
+          "stock": {
+            "per_transaction_p95_ms": 14.4761,
+            "per_transaction_p99_ms": 21.6543
+          },
+          "candidate": {
+            "per_transaction_p95_ms": 13.2152,
+            "per_transaction_p99_ms": 15.6407
+          }
+        },
+        "batch": {
+          "stock": {
+            "per_transaction_p95_ms": 1.8817,
+            "per_transaction_p99_ms": 3.3368
+          },
+          "candidate": {
+            "per_transaction_p95_ms": 0.8877,
+            "per_transaction_p99_ms": 1.3098
+          }
+        }
+      },
+      "separate_4_traced_arms_192_calls": {
+        "sql_counter_columns": [
+          "member_table_info",
+          "raid_create_attempts",
+          "schema_cookie",
+          "sqlite_catalog",
+          "real_added_columns",
+          "normal_rule_upserts"
+        ],
+        "stock": [
+          960,
+          1728,
+          0,
+          0,
+          0,
+          0
+        ],
+        "candidate": [
+          0,
+          0,
+          192,
+          0,
+          0,
+          0
+        ]
+      },
+      "all_final_3_member_rows_match": [
+        [
+          101,
+          254,
+          "IN_PROGRESS"
+        ],
+        [
+          105,
+          254,
+          "IN_PROGRESS"
+        ],
+        [
+          106,
+          255,
+          "IN_PROGRESS"
+        ]
       ],
-      "whole_repo": {
+      "not_50_concurrent_mixed_writes": true,
+      "M15_pass": false
+    },
+    "ship_genuine_ordinary_regressions": {
+      "CP031_vs_CP032": {
+        "six_arms_matching_nine_persisted_SQLite_tables": true,
+        "seven_existing_valid_embedded_wire_groups_not_real_TCP": [
+          "create own raid",
+          "filtered paged raid list",
+          "edit raid",
+          "request/list/approve/simple detail",
+          "toggle readiness",
+          "party assignment/member update",
+          "leader handoff"
+        ],
+        "two_registered_entrypoints_twelve_rc0": true
+      },
+      "permanent_existing_WavePreferenceWriteCases": "Existing wave batch and standalone entrypoints now also cover a legitimate live DDL change, followed by normal migration and persisted game-rule readback. Ordinary SQL transaction and count asserts unchanged.",
+      "compiler_scope": {
+        "explicit_strict_affected_test_rc": 0,
+        "unmodified_registered_caller_project_javac_flags_rc": 0,
+        "strict_compiling_unchanged_legacy_caller_rc": 1,
+        "existing_witness": "The unchanged PhaseD registered file has the sole direct ordinary test coverage of a deprecated compatibility overload for the market enchant binding. Its separate full-root -Xlint:all -Werror observation remains red; do not remove the sole compatibility test or suppress it. Project flags for registered sources match server-source/test.py. No compiler rules edited.",
+        "root_sha256": "1b562ebfccb8cd35d86af057e5d2ee270f66994a83d05d87712ed7d4cd29502e",
+        "new_test_sha256": "393d0d8a629a4b4810bdc70f3486c871fa5c8e3879cc2fe25d37cfabfd361b77"
+      },
+      "whole_repo_Java": {
         "main": {
-          "files": 1905,
-          "sloc": 478598,
-          "physical_lines": 540258,
+          "files": 1906,
+          "sloc": 478618,
+          "physical_lines": 540288,
           "over_450_sloc": 139,
-          "ordered_count_list_sha256": "1bb8d9be435e9ce6e76aabc3b4ae76b8ba8f84f2ff4a745816427295ca5e164c"
+          "ordered_count_list_sha256": "7eb9ba802ffc5d56e3b3d798b9571d1807d71f499ee811b2dc3ff4a6a20d744b"
         },
         "test": {
           "files": 1432,
-          "sloc": 514008,
-          "physical_lines": 577144,
+          "sloc": 514022,
+          "physical_lines": 577159,
           "over_450_sloc": 254,
-          "ordered_count_list_sha256": "f02b0ced0bc4c38eb1a9e8da661cb7d1de7bedb28e3e7c3790f1be9f7fa7e452"
+          "ordered_count_list_sha256": "66877051d91b759876606ec1aa62a6f025c0d280439704d041809a9c4e01fe81"
         }
       },
-      "main_sloc_delta_vs_CP030": 281,
-      "test_sloc_delta_vs_CP030": 2,
-      "main_giants_delta": -1,
-      "limits": {
-        "main_sloc_max": 357265,
-        "test_sloc_max": 201320,
-        "test_files_max": 180
+      "delta_from_CP031": {
+        "main": {
+          "sloc": 20,
+          "physical_lines": 30,
+          "files": 1,
+          "over_450_sloc": 0
+        },
+        "test": {
+          "sloc": 14,
+          "physical_lines": 15,
+          "files": 0,
+          "over_450_sloc": 0
+        }
       },
-      "M04_M05_M08_M09_global_pass": false
+      "not_net_shrink": true,
+      "global_M04_M05_M06_M08": false
     },
-    "legitimate_raid_application_fixture": {
-      "before": {
-        "profile_failures": 6,
-        "registered_readonly_passes": 6,
-        "global_listing_row": [
-          0,
-          105,
-          "ABYSS_RAID"
-        ],
-        "target_party": 1
-      },
-      "fix": "Keep the original global listing and every assertion. Also call existing normal party-specific application action before requesting approval. Production requirements unchanged.",
-      "after": {
-        "entrypoints": 2,
-        "runs_per_entrypoint": 6,
-        "all_paired_SQLite_projections_match": true
-      },
-      "scope": "Existing recruitment/invitation/ready, ordinary rating failure, leave/disconnect/retry and last-member profiles + independent registered read-only. Not full suite; local transport test is not TCP."
-    },
-    "M16_M23_TCP_CP029_against_CP030_final": {
-      "scope": "One ordinary self-owned QA registration via the existing first-party local launcher and normal admission; zero retries after refusal. Entire workload is normal portal/TCP login, character selection and read-only raid listing on private copies; no original game, no assigned high level, no new account per pair, no direct actor edits. Unmeasured actor credentials remain only in this process, not in evidence. Not M16, not all seven domains.",
-      "first_normal_stage": [
-        true,
-        "Ep01Stage01"
-      ],
+    "CP030_CP031_final_after_decomposition_normal_TCP": {
+      "scope": "Post-decomposition against frozen CP030; one new ordinary self-owned QA registration via the existing first-party local launcher and normal admission; zero retries after refusal. Entire workload is normal portal/TCP login, character selection and read-only raid listing on private copies; no original game, no assigned high level, no new account per pair, no direct actor edits. Unmeasured actor credentials remain only in this process, not in evidence. Not M16, not all seven domains.",
       "accounts_roles": [
         1,
         1
       ],
-      "six_genuine_reply_hashes": [
+      "first_stage": [
+        true,
+        "Ep01Stage01"
+      ],
+      "six_real_reply_SHA256": [
         "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
         "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
         "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
@@ -119,275 +222,274 @@
         "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
         "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a"
       ],
-      "success_field": false,
-      "database_had_no_raid_table": true,
-      "not_post_CP031_source": "Separate real CP031 socket station was queued after independent heavy audit; never substitute this CP029/030 result.",
+      "IsSuccess": false,
+      "bytes": 17,
+      "no_raid_table_all_arms": true,
+      "not_from_CP032_release": true,
       "M16_M23_pass": false
     },
-    "M19_rejected_dense_fusion": {
-      "stock_vs_private_spikes_summed": {
-        "stock": 2,
-        "candidate": 11
-      },
-      "p95_wins_out_of_three": 0,
-      "all_six_ordered_outputs_identical": true,
-      "collision_and_outside_zero": true,
-      "selected": false,
-      "threshold_ns": 15000,
-      "M19_pass": false
-    },
-    "M17_rejected_explicit_single_process": {
-      "initial_station": {
+    "M17_streaming_index_trial": {
+      "implementation": "Read local index slot names, child count and field occurrences in strict binary preorder while traversing the independent original XML. Retain the ancestor spine rather than a second full index tree. Same widths, limits, field order, float bits and strict status held constant. Do not generalize to the full durable W07 gate.",
+      "sample_valid_source_bytes": 202783219,
+      "predeclared_selection": "Each canonical per-file receipt including strict statuses matches. At least 2/3 RSS wins; >=15% median OS parent working-set reduction and elapsed <=103% stock; alternatively >=10% wall improvement and RSS <=102% stock. Require complete 4653-file strict parity and normal independently published real proof before release.",
+      "first_attempt_issue": "After an already-exited subprocess, OS sampler lost the PID during child enumeration. Keep first-attempt data but do not count it as an A/B result. Retry repeats all six arms from scratch without dropping cases or changing the selector.",
+      "retry_completed_arms": 6,
+      "retry_complete": true,
+      "retry_error": null,
+      "ten_file_three_pairs": {
         "stock": {
-          "elapsed_s": 4.7364,
-          "peak_group_rss": 64667648,
-          "peak_parent_rss": 22507520,
-          "sampled_max_children": 2
+          "elapsed_s": 43.912001800003054,
+          "parent_peak_rss_B": 802721792,
+          "group_peak_rss_B": 813846528
         },
         "candidate": {
-          "elapsed_s": 4.482,
-          "peak_group_rss": 42590208,
-          "peak_parent_rss": 31457280,
-          "sampled_max_children": 1
+          "elapsed_s": 41.8190906000018,
+          "parent_peak_rss_B": 638373888,
+          "group_peak_rss_B": 649502720
         }
       },
-      "initial_nonselection": "Both Windows processes have a console helper child. Previous selection also required zero total descendants and remains not selected.",
-      "fresh_worker_classified_three_pairs": {
-        "stock": {
-          "elapsed_s": 4.6312,
-          "peak_group_rss": 64958464,
-          "peak_parent_rss": 22749184,
-          "sampled_max_children": 2,
-          "observed_python_workers": 1
+      "working_set_wins": 3,
+      "sample_eligible": true,
+      "full_single_functional_validation": {
+        "scope": "Full genuine input functional equality, not a three-pair full-corpus performance result. One conditional 2-worker normal read-only CLI of candidate vs the already verified CP031 stock full report. Completed 10-file timings are separately paired. No original modified.",
+        "step": "independent-proof-and-frozen-corpus-match",
+        "complete": true,
+        "sample_eligible": true,
+        "began": "2026-12-31T20:23:14.595564+00:00",
+        "ended": "2026-12-31T20:26:18.822752+00:00",
+        "rc": 1,
+        "input_files": 4653,
+        "actual_totals": {
+          "verified": 4124,
+          "needs_source_contract": 491,
+          "plain_xml": 6,
+          "not_compiled": 32
         },
-        "candidate": {
-          "elapsed_s": 4.5239,
-          "peak_group_rss": 42315776,
-          "peak_parent_rss": 31178752,
-          "sampled_max_children": 1,
-          "observed_python_workers": 0
-        }
+        "full_normalized_digest": "0ad314c5eb60ec69a741ed7792006f1f10ad367cf0e46284c4bdd43f1ea91d10",
+        "physical_sha256": "2f84577b15296f65cf1083957ff73317b8e4492eaa135814c9299a0084a3f8e3",
+        "previous_stock_path": "cp031-audit-memory\\full\\3-stock.json",
+        "entire_report_matches": true,
+        "parsed_equal": true,
+        "eligible_for_deployed_regressions": true
       },
-      "report_sha256": "ef4805060207db90f749bea9eff8e481423dde516d0b501ef2690f7e7f27d210",
-      "prespecified_5pct_wall_improvement_missed": true,
-      "selected": false,
-      "M17_whole_gate": false
-    },
-    "M17_partial_SBF4_independent_report_publication": {
-      "genuine_sources": {
-        "persisted_verified": 7,
-        "original_plain_registry": 1
-      },
-      "normal_named_report_sha256": "76ed8447022791b65d83ddd129ac655f2f3971479860c19146450bc7458986bb",
-      "normal_report_identical_in_all_six_and_three_deployed_runs": true,
-      "operational_fault": "Simulated short disk write after physically writing a real prefix: both commands fail, but stock leaves 9 actual Windows bytes (8 text characters with CRLF) at final path, candidate leaves no public path. Both keep a pre-existing output unchanged. Stock also fails the added disk-flush regression; candidate passes. Local private fixture, not an actually full volume.",
-      "implementation": "Existing verifier now uses the already shared flush + publish-if-absent metadata receipt route; stdout and JSON data unchanged. No change to XML acceptance.",
-      "M17_whole_pass": false
-    },
-    "M17_partial_bounded_input_weight_audit": {
-      "genuine_input_files_per_completed_arm": 4653,
-      "completed_arms_at_seal": 6,
-      "experiment_complete": true,
-      "selection_rule_before_all_arms_finished": {
-        "utc_recorded": "2026-12-31T19:56:35.781692+00:00",
-        "existing_emitted_arms": 2,
-        "cut_before": "End of the six-arm corpus; not pretended pre-study registration. First accepted final qualification needs observed identical per-path reports, >=5% lower median group working set, at least 2 of 3 RSS wins and median time no worse than 2%; if met here require a separately registered repeat before adoption. Group figures include Windows RSS, not guaranteed by file byte weights.",
-        "memory_ratio_upper": 0.95,
-        "wall_ratio_upper": 1.02,
-        "minimum_paired_memory_wins": 2,
-        "no_deployment_from_incomplete_or_unreplicated_trial": true
-      },
-      "not_deployed": true,
-      "does_not_bound_OS_working_set": "64 MiB limits source metadata weights, not decoded objects or Windows RSS.",
-      "medians": {
-        "stock": {
-          "elapsed_s": 187.026,
-          "peak_process_group_rss_B": 940748800,
-          "peak_parent_rss_B": 31322112
+      "independent_durable_7_compiled_plus_one_plain_report_sha256": "76ed8447022791b65d83ddd129ac655f2f3971479860c19146450bc7458986bb",
+      "shipped": true,
+      "global_M17": false,
+      "deployed": {
+        "source_sha256": {
+          "kritika_test/tools/sbf4_roundtrip_verify.py": "96bae1b989e3f7a2370afbbe3fdf4690d160d1665c4bf5180c5aab1b33279931",
+          "tools/tests_p19/sbf4_roundtrip.py": "0cac92e38ce425334840ddead09afe1de3f2633bd78b0f3107dba04c4a9c7a87"
         },
-        "candidate": {
-          "elapsed_s": 226.343,
-          "peak_process_group_rss_B": 910323712,
-          "peak_parent_rss_B": 31412224
-        }
+        "normal_controller_equal": true,
+        "controller_rc_expected_strict_refusal": 1,
+        "controller_counts": {
+          "verified": 234,
+          "plain_xml": 1,
+          "not_compiled": 1,
+          "needs_source_contract": 22
+        },
+        "normal_controller_normalized_sha256": "e3b5fb45888d35e60d549da30abeed6d2b253dbdbc2998f217b5740638f0ea32",
+        "physical_proof_and_existing_cases_rc": 0,
+        "physical_proof_sha256": "76ed8447022791b65d83ddd129ac655f2f3971479860c19146450bc7458986bb",
+        "proof_scope": "7 genuine physically compiled inputs, 1 untouched plain registry; normal controller 258; positive nested/repeated/independent branching, ordinary batch and named subtrees. Not full durable original gate.",
+        "all_corpus_equal": true
       },
-      "memory_wins": 3,
-      "too_early_for_adoption_even_if_qualified": true,
-      "qualification": false
-    },
-    "post_decomposition_actual_socket_station": {
-      "step": "waiting for independent full-corpus comparison to finish",
-      "physical_responses_at_seal": 0,
-      "complete": false,
-      "only_one_normal_registration_no_retry": true,
-      "M16_M23_not_claimed": true
+      "station_recoveries": "First full-parity coordinator started before its input receipt file existed; rerun after the exact completed station was present. First deploy preflight equated raw Windows CRLF and Git LF SHA, stopped before writing; final run cross-checked normalized frozen Git blob, working copy and candidate and preserved the native CRLF style. No change to benchmark thresholds or decoded output."
     }
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
   "receipts": {
-    "cp031-raid-facade/source-partitions.json": {
-      "bytes": 6589,
-      "sha256": "f0b0ec589d4f23898fbba354b1e2c3bf8ff86308f75316e4d34266ddf0664aa3"
+    "cp032-raid-schema/private-proposal.json": {
+      "bytes": 4930,
+      "sha256": "d3ebe4edf276b80f49e6536510042bca9eeea1dc9ec236b7562d0dc84ec601b2"
     },
-    "cp031-raid-facade/module-guide.json": {
-      "bytes": 4844,
-      "sha256": "b68887112128a73f59d512b72e2e671b230295cc73042587d0d3a452d5d1db5b"
+    "cp032-raid-schema/working-adoption.json": {
+      "bytes": 2300,
+      "sha256": "0a4721efc64d57b50730efb4951174bc4173d0bcca9481ac4214d37ecaa314ab"
     },
-    "cp031-raid-facade/adoption-in-progress.json": {
-      "bytes": 1675,
-      "sha256": "1298aa1539f336f8210fb39b32b907d24e359f3949a5707d6a1806b99b9e3aba"
+    "cp032-raid-schema/db-lifecycle-scope.json": {
+      "bytes": 343,
+      "sha256": "275711310551981c1fe8efdf54f82615c06dbd88d628e00dacf70b7074a7b1fb"
     },
-    "cp031-raid-facade/all-public-api.json": {
-      "bytes": 3743,
-      "sha256": "fa4894c58dc1badafa5b02b19e66684a038359bbeb052034c988ee396ea0f649"
+    "cp032-raid-schema/sql-selection.json": {
+      "bytes": 792,
+      "sha256": "d93b36ea609f015aa982fb2a63a04478c371b765757ef89e0f74135c7808c038"
     },
-    "cp031-raid-facade/ordinary-reflection-index.json": {
-      "bytes": 172,
-      "sha256": "42c869e05d8bbbd92db6f9c905d7bbe9a9b2f4ad0d70000ec3c9911913195956"
+    "cp032-raid-schema/paired-sql.py": {
+      "bytes": 2621,
+      "sha256": "817c31b3f8abf19997dad44a866a9b9f7843052a3117f0a24a2aa9a6816deddf"
     },
-    "cp031-raid-facade/preflight.json": {
-      "bytes": 2752,
-      "sha256": "8955f3f1b560b7b9f338113f3df1cc8a1a0a8e143506e02be8deea9a9518965e"
+    "cp032-raid-schema/paired-sql/pairs.json": {
+      "bytes": 18667,
+      "sha256": "c689ee733e69e234a24ec35127e5bf4e47f6955189255a2159afb3ac673b5956"
     },
-    "cp031-raid-facade/normal-final/pairs.json": {
+    "cp032-raid-schema/RaidRealSql.java": {
+      "bytes": 7530,
+      "sha256": "f65b51312d65107ae214d466ce87d4d526b96f10584c2d3e4a024d7a49f90fcd"
+    },
+    "cp032-raid-schema/observer-compile.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp032-raid-schema/combat-plan.json": {
+      "bytes": 1276,
+      "sha256": "7be05525bba81d59f9ffb9e69c99a6401ad558cca9421895abadb080f480070a"
+    },
+    "cp032-raid-schema/paired-combat.py": {
+      "bytes": 3637,
+      "sha256": "be34b76232d74e20b663acf0938faffc54616bb2e8da9c20fe655906a4ba649d"
+    },
+    "cp032-raid-schema/RaidNormalCombatTiming.java": {
+      "bytes": 1469,
+      "sha256": "714a8ebfc51ae987d697472db75fe43821a713236cb70686ab4cff63bec3d323"
+    },
+    "cp032-raid-schema/paired-combat/pairs.json": {
+      "bytes": 10612,
+      "sha256": "81d9bfd85a520956c7a77c5f50d4a04f39ffbd7573536129770211e977dc53e0"
+    },
+    "cp032-raid-schema/strict.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp032-raid-schema/combat-compile.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp032-raid-schema/release-regression.py": {
+      "bytes": 2434,
+      "sha256": "c54858bc7a026cf3739e2666f8629e3aa4a8d74ef081cf6ec09a7bc33c469ad6"
+    },
+    "cp032-raid-schema/release-regression.json": {
+      "bytes": 4103,
+      "sha256": "0f3fdeb83dd15070d982dbb48c85d0555611e18c30036972f3ee67b1adc086c7"
+    },
+    "cp032-raid-schema/normal-final/run.py": {
+      "bytes": 3591,
+      "sha256": "7efe18d74f70cf6afd4b40e79a9b0c0f7f6bb6a8b3196984504ab97a146edfb0"
+    },
+    "cp032-raid-schema/normal-final/pairs.json": {
       "bytes": 10451,
-      "sha256": "92472aae245654069b714244f53e9c2abd0a0edeb7149aad4c047a5cb8da06de"
+      "sha256": "fd4345d0cec1cfe057b2fbeaf80d105efb0d7fef90f5c71439761f55dd1cd2ba"
     },
-    "cp031-raid-facade/normal-final/selection.json": {
+    "cp032-raid-schema/normal-final/selection.json": {
       "bytes": 712,
       "sha256": "cad7a8b856759bfa4abee59c5b1152faa3e836423374bfdccd27bd9d126922ac"
     },
-    "cp031-raid-facade/normal-final/run.py": {
-      "bytes": 3590,
-      "sha256": "da9129d74c10f70d3373767e5b5edf2dde16cc3e8c1249211a31fd027f0a7f14"
+    "cp032-raid-schema/permanent-test/compile-scope.json": {
+      "bytes": 729,
+      "sha256": "4797a2212e609e75ab475bb9a70383a1e1faccb01c9194ff97486680fe9dede5"
     },
-    "cp031-raid-facade/MemberDeps.java": {
-      "bytes": 3696,
-      "sha256": "ffe8f193c4e1ee32106311423ebd48d2990d06c5d35b3e9491a80d6a6190641b"
+    "cp032-raid-schema/permanent-test/strict-affected.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp031-raid-facade/members.tsv": {
-      "bytes": 13015,
-      "sha256": "31dc336b31b3a7e68f11a16fdc9485b1aead971fdefd2e5274fa3d617a3bfd13"
+    "cp032-raid-schema/permanent-test/registered-shipped-flags.log": {
+      "bytes": 173,
+      "sha256": "e120f6abe0575def24a024b4a5e0180f8e94ee37ab7156b885a6f0ad644ad11c"
     },
-    "cp031-raid-facade/uses.tsv": {
-      "bytes": 42362,
-      "sha256": "37766255859df46f08d6d2b3c4e93642a9c06d9bef8399b0e359196ae7956cac"
-    },
-    "cp031-raid-facade/signature.tsv": {
-      "bytes": 8554,
-      "sha256": "d3e6e28da1858e8ec26cc37e7b187e871cac71f5ad7246586e4d68742fabead5"
-    },
-    "cp031-raid-facade/domains.py": {
-      "bytes": 5539,
-      "sha256": "f1ce6b59673536fd84257122f6d355438f67f6f494fa71953d785619b1a45a06"
-    },
-    "cp031-ship-raid-domains/build.log": {
-      "bytes": 115,
-      "sha256": "593fb608a278bfae34a679a7c3379576a90e17a286a85c383bce2c59cb3c2a30"
-    },
-    "cp031-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "5e8d9ca77928d6b2cea3bbbfbca65cdfe2d7dc98845be0b3a78e7b32a5cff2fe"
-    },
-    "cp030-owned-sloc/after-immutable.json": {
+    "cp031-owned-sloc/after-immutable.json": {
       "bytes": 767,
-      "sha256": "2ae1e07c51d3a6ca4bfc4202f16be25c081ba834c28183608c986e145e008bb3"
+      "sha256": "76d5c24bb103e6f79f9b09ad8b7c53d541feb06a8332cd1f3e410ba3b17146dd"
     },
-    "cp031-raid-lifecycle-replays/results.json": {
-      "bytes": 4592,
-      "sha256": "ab99fae8ebcc15f4bd36088e5942eaddc8617edf30bf28a724b4e2f08fb9b938"
+    "cp032-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "2b4686cf8e6d4b477f11ae4fd9c1a9a837226444d05ac9b65a041b1aed8809a6"
     },
-    "cp031-raid-lifecycle-corrected/results.json": {
-      "bytes": 11616,
-      "sha256": "8aefa89bcf3f762da45926675413fd8ae8df3b53cf1899c5a6aa1d3efa85dcaa"
+    "cp032-ship-raid-schema/build.log": {
+      "bytes": 114,
+      "sha256": "ce60765b853bd11d0e4dd7b8fff561d2f3fa21f281a52d10fd0e11f6bbaba611"
     },
-    "cp031-raid-lifecycle-corrected/contract-evidence.json": {
-      "bytes": 849,
-      "sha256": "bf7ebb335a82168dfd561e2c7e93347b30958c9e63359b5f4c4a208a678a4da7"
+    "cp031-owned-raid-tcp-final/normal-tcp.json": {
+      "bytes": 3114,
+      "sha256": "7982db12d10275c81cf8e6488d7a29f694eb59f368e7c888a71d09779f6b324e"
     },
-    "cp031-raid-lifecycle-corrected/run.py": {
-      "bytes": 3493,
-      "sha256": "0c01679edfcb6eb6bf9a7d6451c33305c1d9b02cf293c6a91a56008f93d74a52"
+    "cp032-streamed-index/sample-retry/seal-CP032.json": {
+      "bytes": 2483,
+      "sha256": "c0212867913efa70b577b3277aa894ba863a5f4322d09241963cfcf8b0ce75ff"
     },
-    "cp030-owned-raid-tcp/normal-tcp.json": {
-      "bytes": 3069,
-      "sha256": "3bf6ade379c08ac48e6d751f49f385b0321031f191738e031baa01d3f2934737"
+    "cp032-streamed-index/full-retry/seal-CP032.json": {
+      "bytes": 1014,
+      "sha256": "d4a6a25c9ffd3b8264bb5526d663b8dddb8494e8dde6cf7c366aa4cef03fe631"
     },
-    "cp031-owned-raid-tcp-final/frozen-at-CP031.json": {
-      "bytes": 636,
-      "sha256": "080af2fa01969ffd4070779bbeb4defeabc3488e79965e0ad57937d17845434e"
+    "cp032-streamed-index/plan.json": {
+      "bytes": 1241,
+      "sha256": "c379f2881ae0fc5282efcd26ffb13cd9ddba88eb1c0ea9a1c0507c026e25d0ce"
     },
-    "cp031-owned-raid-tcp-final/run.py": {
-      "bytes": 5081,
-      "sha256": "a6dfaecdfc5af5e44e959eceb15398a4a82c8e67faee1ec8e3106d8f7b4e58af"
+    "cp032-streamed-index/sample.json": {
+      "bytes": 2062,
+      "sha256": "6c97ae2f46b7615994718f2bfbb2efd9945ea7919797251c867cead66ef71d82"
     },
-    "cp031-audit-single/result.json": {
-      "bytes": 3623,
-      "sha256": "075ac79bd2f1ad417f3dba4d8b110172fd70da2414b892c40f3b120b9dff20a3"
+    "cp032-streamed-index/run.py": {
+      "bytes": 4249,
+      "sha256": "5104751368f4e04cbb4a3cff2711a8478c4d4034a674c56d3bbd64fd47a0333d"
     },
-    "cp031-audit-single/child-roles.json": {
-      "bytes": 892,
-      "sha256": "0045742d8cc600bbbb719683eb72870b8938268826a81e5265cc5049abaf4601"
+    "cp032-streamed-index/run-retry.py": {
+      "bytes": 4338,
+      "sha256": "1f328fedff750c5627d62c34a221e4c028bb798766f63ed0f959b1b9556d67f4"
     },
-    "cp031-audit-single-role/result.json": {
-      "bytes": 4097,
-      "sha256": "2edc970c2eb470dc88b294628107e02cdeab20e024a81ee83bec5986a4b41c48"
+    "cp032-streamed-index/sample-pairs/pairs.json": {
+      "bytes": 743,
+      "sha256": "7517937e78594d4bbf269c9a66ca26756c35a91d7cb59a634f51aa6c106cf3f2"
     },
-    "cp031-audit-single-role/run.py": {
-      "bytes": 3226,
-      "sha256": "5097a2bae5640a94780b1cec51b4445165f0f0e3a44dbb338b654a0520a2b577"
+    "cp032-streamed-index/sample-pairs/stock-normal.log": {
+      "bytes": 266,
+      "sha256": "7deec8fd798bc59c7db26403cf9764b067e3be19ff079c6cc885ac3320f9f4eb"
     },
-    "cp031-audit-memory/full/frozen-at-CP031.json": {
-      "bytes": 4036,
-      "sha256": "0454dd9d1aba21b99567276fddc5fc045c41667e2c57e3a1471c9e4969b48bb2"
+    "cp032-streamed-index/sample-pairs/candidate-normal.log": {
+      "bytes": 266,
+      "sha256": "3d8fb1034160470453c750be7aa24715816ed68a320088ff7eb4916f4eb937c3"
     },
-    "cp031-audit-memory/full/full.py": {
-      "bytes": 3780,
-      "sha256": "22ebaecd5e93af90cf50d9b5d9ced7640ff03c9057c47e6e382a3a507d874c2f"
+    "cp032-streamed-index/full-retry/run.py": {
+      "bytes": 2645,
+      "sha256": "e74bd88adbb2b9cdeb19ab4b068d65b837bfae7cdd17dcea19ed2155d6c0c953"
     },
-    "cp031-audit-memory/selection-contract.json": {
-      "bytes": 648,
-      "sha256": "7848524e6b4a95a3f58beee41632183cb5f961bdf364e744e02195dea746ec5f"
+    "cp032-streamed-index/full-retry/pre-sample-startup-error.json": {
+      "bytes": 493,
+      "sha256": "8da6184a1d08467f25d1ba6997ac3c8f3ea7476d90837cf6df22b322ea18cf5b"
     },
-    "cp031-g19-dense/run.py": {
-      "bytes": 2858,
-      "sha256": "3a0a0c641add482bd746d020949663bf3d699b5f24559f887a2563383f5113f1"
+    "cp032-streamed-index/deployed/before-newline-proof.json": {
+      "bytes": 100,
+      "sha256": "c99d12c187c3fe631bb17a00e5c40af907f0ef16f2d96d63660f19b69ee56d7d"
     },
-    "cp031-g19-dense/plan.json": {
-      "bytes": 769,
-      "sha256": "d54a25d809563244cb5108d1d87627f77ca2851764a37222bfe91dc555ed778e"
+    "cp032-streamed-index/deployed/apply-verified-by-git.py": {
+      "bytes": 5517,
+      "sha256": "a2227153cb4297ca7e21abd0209f672d9543186853bfae1b8e2c0668ee4ea93b"
     },
-    "cp031-g19-dense/decision.json": {
-      "bytes": 4069,
-      "sha256": "0a0f2992ac2ee158926bfedf63814d1d67b6ca4a7df08e80d682414183049333"
+    "cp032-streamed-index/deployed/stock-branches.log": {
+      "bytes": 93,
+      "sha256": "4b41b63e1e5213955eef39563c685ab868100f07dc99eaf943c3239e3e00bb41"
     },
-    "cp031-proof-publication/run.py": {
-      "bytes": 3920,
-      "sha256": "c0a63b98159eedc5dd059c23134a10390c06c2bd16669c804ff50edc340f0c64"
+    "cp032-streamed-index/deployed/candidate-branches.log": {
+      "bytes": 93,
+      "sha256": "4b41b63e1e5213955eef39563c685ab868100f07dc99eaf943c3239e3e00bb41"
     },
-    "cp031-proof-publication/source-plan.json": {
-      "bytes": 565,
-      "sha256": "47cd8ffd6e54c48f1a8c39b645a5c1120f1b6c9d0d72eed6acd2718048ebcec9"
+    "cp032-streamed-index/sample-retry/pairs.json": {
+      "bytes": 2483,
+      "sha256": "c0212867913efa70b577b3277aa894ba863a5f4322d09241963cfcf8b0ce75ff"
     },
-    "cp031-proof-publication/input-identities.json": {
-      "bytes": 1426,
-      "sha256": "61eb24bf1130cf60173ab8a5e45b365b6c1005580a6e1a69da62468e4137f7c8"
+    "cp032-streamed-index/full-retry/normal.log": {
+      "bytes": 119,
+      "sha256": "eceae5a47908d70f1e570fd19cc83a150ad22b187d84985e8197bb4126669ea6"
     },
-    "cp031-proof-publication/paired.json": {
-      "bytes": 3228,
-      "sha256": "8b96cb2a66434d02f23458c349bdf76f7428e69ad9e5d90f256e6a3ae59b5c45"
+    "cp032-streamed-index/deployed/active-physical.json": {
+      "bytes": 3030,
+      "sha256": "76ed8447022791b65d83ddd129ac655f2f3971479860c19146450bc7458986bb"
     },
-    "cp031-proof-publication/full-compile.log": {
-      "bytes": 103,
-      "sha256": "dd12f1955201df81ccd4922b33a02a23439cac7e739316834d9df29788db86d0"
+    "cp032-streamed-index/deployed/verified.json": {
+      "bytes": 981,
+      "sha256": "630a9edc132131d7b2dd96b01eff4cb5f32f708f8d60428a1dfa1c53237fb3a1"
     },
-    "cp031-proof-publication/deployed/active.json": {
-      "bytes": 616,
-      "sha256": "58f931bb358248108b784fba8d2218168708672d656a891bfef30bdcfc445f12"
+    "cp032-streamed-index/full-retry/decision.json": {
+      "bytes": 1014,
+      "sha256": "d4a6a25c9ffd3b8264bb5526d663b8dddb8494e8dde6cf7c366aa4cef03fe631"
     },
-    "cp031-proof-publication/deployed/registered.log": {
-      "bytes": 236,
-      "sha256": "31678c6b924b66129dff5adc6639ad78ce9255ab9ec8bd522ecddb64ccec4e79"
+    "cp032-streamed-index/deployed/normal-entry.log": {
+      "bytes": 268,
+      "sha256": "3b54191b7f5847a4ca0643114ab28620b1daa40921fb1ffb1016c3d6525df175"
+    },
+    "cp032-streamed-index/deployed/normal-proofs.log": {
+      "bytes": 588,
+      "sha256": "4c6e1516d54466a961fac3d0a30e05ee6bce4fc7124d1f947fed78ea91022a0a"
     }
   }
 }

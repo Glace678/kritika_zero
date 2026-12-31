@@ -39,8 +39,7 @@ final class RaidFormation {
     }
     String safeTitle = title == null || title.isBlank() ? normalizedRegion + "-Raid" : title.trim();
     int phases = Math.max(1, maxPhases);
-    return dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    return dao.runRaidAtomic(conn -> {
       RaidActionResult reqCheck =
           RaidInstanceStore.validateEntryRequirements(conn, leaderId, normalizedRegion, policy);
       if (!reqCheck.success()) {
@@ -87,8 +86,7 @@ final class RaidFormation {
       return RaidActionResult.fail(
           Math.max(0, raidSerial), COND_INVALID_STATE, "Invalid raid join parameters");
     }
-    JoinResult result = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    JoinResult result = dao.runRaidAtomic(conn -> {
       String region = SoloRaidDirector.normalizeRegionId(
           RaidInstanceStore.loadRecruitingRegion(conn, raidSerial));
       if (region == null) {
@@ -142,8 +140,7 @@ final class RaidFormation {
           Math.max(0, raidSerial), COND_INVALID_STATE, "Invalid start raid parameters");
     }
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
-    RaidActionResult action = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    RaidActionResult action = dao.runRaidAtomic(conn -> {
       RaidActionResult res = RaidInstanceStore.startRaidWithPolicy(
           conn, raidSerial, actorId, normalizedWeek, System.currentTimeMillis(), policy);
       if (res.success()) {

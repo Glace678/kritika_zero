@@ -89,6 +89,18 @@ public final class P12WaveStateDao {
     }
   }
 
+  private record RaidWrite<T>(T result, long schemaVersion) {}
+
+  /** 第一次建表与业务写同进同退；只有真实提交后才让下一次写跳过查列。 */
+  public <T> T runRaidAtomic(SqlWriteWork<T> work) {
+    RaidWrite<T> committed = runAtomic(true, connection -> {
+      long version = RaidTables.ensureCurrent(connection, schema.committedRaidVersion);
+      return new RaidWrite<>(work.execute(connection), version);
+    });
+    schema.committedRaidVersion = committed.schemaVersion();
+    return committed.result();
+  }
+
   private <T> T runBatchAtomic(boolean immediate, SqlWriteWork<T> work) {
     try {
       return this.batchEngine.write(immediate, work::execute);

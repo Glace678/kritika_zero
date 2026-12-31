@@ -1,4 +1,4 @@
-// 【模块职责】验证偏好、进度与自动战斗状态的真实 SQLite 写入回执。
+// 【模块职责】验证 P12 偏好、计数与团队副本写事务的真实 SQLite 回执。
 // 【上游入口与下游输出】PhaseDProgressionRegression 在独占合成数据库的两个写入通道调用。
 // 【线程模型与不变量】只使用测试角色 31；失败行不应报告成功，随后正常重试必须可见。
 // 【安全修改指南】不接触实际存档：用临时触发器模拟写入未发生及独立读回。
@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.function.Supplier;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.pvp.RaidInstanceService;
 
 final class WavePreferenceWriteCases {
   private record WriteCase(String table, Runnable first, Runnable next, Supplier<String> read) {}
@@ -34,6 +35,20 @@ final class WavePreferenceWriteCases {
     System.out.println("WAVE_STATE_RECEIPTS writes=6 faults=6 retries=6");
     verifyCounterReceipts(states, batched);
     verifyAtomicWork(database, states);
+    verifyRaidColumnRefresh(database, states);
+  }
+
+  private static void verifyRaidColumnRefresh(Database database, P12WaveStateDao states) throws Exception {
+    String region = "WAVE_STORAGE_TEST";
+    RaidInstanceService.configureEntryRequirement(states, region, 60, 10000);
+    execute(database, "ALTER TABLE raid_member DROP COLUMN village_dps");
+    RaidInstanceService.configureEntryRequirement(states, region, 65, 12000);
+    try (var db = database.open(); var query = db.createStatement();
+        var rows = query.executeQuery("SELECT count(*) FROM pragma_table_info('raid_member') WHERE name='village_dps'")) {
+      require(rows.next() && rows.getInt(1) == 1, "changed raid schema did not restore the missing column");
+    }
+    var stored = RaidInstanceService.entryRequirement(states, region);
+    require(stored.minLevel() == 65 && stored.minOverPower() == 12000, "write after raid migration");
   }
 
   private static void verifyAtomicWork(Database database, P12WaveStateDao states) throws Exception {

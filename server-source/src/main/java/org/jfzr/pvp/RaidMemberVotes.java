@@ -38,8 +38,7 @@ final class RaidMemberVotes {
       return;
     }
     long[] out = {0L, -1L};
-    dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    dao.runRaidAtomic(conn -> {
       int active = RaidInstanceStore.findActiveRaid(conn, actorId);
       if (active <= 0) {
         return null;
@@ -80,8 +79,7 @@ final class RaidMemberVotes {
       overrides.put("OidPlayer", 0L);
       return;
     }
-    int updatedRaid = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    int updatedRaid = dao.runRaidAtomic(conn -> {
       int active = RaidInstanceStore.findActiveRaid(conn, actorId);
       if (active <= 0) {
         return 0;
@@ -111,8 +109,7 @@ final class RaidMemberVotes {
     int[] outcome = {0, 0}; // [raidSerial, kickedDirectly(1)/voteStarted(2)]
     String[] targetAccountOut = {""};
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
-    dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    dao.runRaidAtomic(conn -> {
       int active = RaidInstanceStore.findActiveRaid(conn, actorId);
       if (active <= 0) {
         return null;
@@ -184,8 +181,7 @@ final class RaidMemberVotes {
     int[] raidHolder = {0};
     String[] targetAccountOut = {""};
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
-    dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    dao.runRaidAtomic(conn -> {
       int active = RaidInstanceStore.findActiveRaid(conn, voterId);
       if (active <= 0) {
         return null;
@@ -270,8 +266,7 @@ final class RaidMemberVotes {
       return;
     }
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
-    int targetId = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    int targetId = dao.runRaidAtomic(conn -> {
       int active = RaidInstanceStore.findActiveRaid(conn, actorId);
       if (active <= 0) {
         return 0;

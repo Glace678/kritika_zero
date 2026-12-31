@@ -14,6 +14,7 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.RaidTables;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.pvp.RaidInstanceService.RaidEventType;
@@ -58,7 +59,7 @@ final class RaidMemberStatePackets {
         return List.of();
       }
       if (hasUpdate) {
-        RaidInstanceStore.ensureSchema(conn);
+        RaidTables.install(conn);
       }
       int active = RaidInstanceStore.findActiveRaid(conn, characterId);
       if (active <= 0) {

@@ -1,5 +1,5 @@
-// 【模块职责】管理团本实例、成员、申请者、周锁定与战利品日志的 SQLite DDL 与基础读写。
-// 【上游入口与下游输出】仅由 RaidInstanceService 调用，共享调用方连接与事务。
+// 【模块职责】管理团本实例、成员、申请者、周锁定与战利品日志的 SQLite 基础读写；建表在 RaidTables。
+// 【上游入口与下游输出】由团队副本各业务组件调用，共享调用方连接与事务。
 // 【线程模型与不变量】无状态辅助类；读列表绝不创建表或伪造团本记录。
 // 【安全修改指南（供人类与轻量 AI 阅读）】改动列名或约束需与 RaidInstanceService 同步。
 package org.jfzr.pvp;
@@ -18,85 +18,7 @@ final class RaidInstanceStore {
   static final int DEFAULT_MIN_LEVEL = 60;
   static final long DEFAULT_MIN_OVERPOWER = 10000L;
 
-  static final String[] SCHEMA_DDL = {
-    "CREATE TABLE IF NOT EXISTS raid_instance ("
-        + "raid_serial INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, "
-        + "region_id TEXT NOT NULL, leader_id INTEGER NOT NULL, leader_account_id INTEGER NOT NULL, "
-        + "state TEXT NOT NULL, current_phase INTEGER NOT NULL DEFAULT 0, "
-        + "max_phases INTEGER NOT NULL DEFAULT 3, is_recruit INTEGER NOT NULL DEFAULT 1, "
-        + "progress_point INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, "
-        + "updated_at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS raid_member ("
-        + "raid_serial INTEGER NOT NULL, character_id INTEGER NOT NULL, "
-        + "account_id INTEGER NOT NULL, player_name TEXT NOT NULL, "
-        + "class_type INTEGER NOT NULL, level INTEGER NOT NULL, "
-        + "party_index INTEGER NOT NULL DEFAULT 0, is_ready INTEGER NOT NULL DEFAULT 0, "
-        + "in_waiting_village INTEGER NOT NULL DEFAULT 0, member_state INTEGER NOT NULL DEFAULT 1, "
-        + "damage_dealt INTEGER NOT NULL DEFAULT 0, joined_at INTEGER NOT NULL, "
-        + "is_leader INTEGER NOT NULL DEFAULT 0, is_delayed INTEGER NOT NULL DEFAULT 0, "
-        + "logout_time_ms INTEGER NOT NULL DEFAULT 0, village_dps INTEGER NOT NULL DEFAULT 0, "
-        + "over_power INTEGER NOT NULL DEFAULT 0, "
-        + "PRIMARY KEY (raid_serial, character_id))",
-    "CREATE TABLE IF NOT EXISTS raid_join_requester ("
-        + "raid_serial INTEGER NOT NULL, character_id INTEGER NOT NULL, "
-        + "account_id INTEGER NOT NULL, player_name TEXT NOT NULL, "
-        + "region_id TEXT NOT NULL, level INTEGER NOT NULL, class_type INTEGER NOT NULL, "
-        + "requested_at INTEGER NOT NULL, PRIMARY KEY (raid_serial, character_id))",
-    "CREATE TABLE IF NOT EXISTS raid_join_invite ("
-        + "raid_serial INTEGER NOT NULL, target_character_id INTEGER NOT NULL, "
-        + "inviter_id INTEGER NOT NULL, inviter_account_id INTEGER NOT NULL, "
-        + "inviter_name TEXT NOT NULL, region_id TEXT NOT NULL, "
-        + "status TEXT NOT NULL DEFAULT 'PENDING', created_at INTEGER NOT NULL, "
-        + "expires_at INTEGER NOT NULL, PRIMARY KEY (raid_serial, target_character_id))",
-    "CREATE TABLE IF NOT EXISTS raid_kick_vote ("
-        + "raid_serial INTEGER PRIMARY KEY, initiator_id INTEGER NOT NULL, "
-        + "target_id INTEGER NOT NULL, yes_voters TEXT NOT NULL DEFAULT '', "
-        + "no_voters TEXT NOT NULL DEFAULT '', started_at INTEGER NOT NULL, "
-        + "expires_at INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS raid_stage_state ("
-        + "raid_serial INTEGER NOT NULL, phase_number INTEGER NOT NULL, "
-        + "stage_id TEXT NOT NULL DEFAULT '', stage_state INTEGER NOT NULL DEFAULT 0, "
-        + "progress_point INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
-        + "PRIMARY KEY (raid_serial, phase_number))",
-    "CREATE TABLE IF NOT EXISTS raid_weekly_lockout ("
-        + "character_id INTEGER NOT NULL, region_id TEXT NOT NULL, week_key TEXT NOT NULL, "
-        + "clear_count INTEGER NOT NULL DEFAULT 0, last_raid_serial INTEGER NOT NULL DEFAULT 0, "
-        + "cleared_at INTEGER NOT NULL, PRIMARY KEY (character_id, region_id, week_key))",
-    "CREATE TABLE IF NOT EXISTS raid_loot_log ("
-        + "loot_id INTEGER PRIMARY KEY AUTOINCREMENT, raid_serial INTEGER NOT NULL, "
-        + "region_id TEXT NOT NULL, week_key TEXT NOT NULL, character_id INTEGER NOT NULL, "
-        + "gold_reward INTEGER NOT NULL, dia_reward INTEGER NOT NULL, item_id TEXT NOT NULL, "
-        + "granted_at INTEGER NOT NULL, UNIQUE(raid_serial, character_id))",
-    "CREATE TABLE IF NOT EXISTS raid_entry_rule ("
-        + "region_id TEXT PRIMARY KEY, "
-        + "min_level INTEGER NOT NULL DEFAULT 60, "
-        + "min_overpower INTEGER NOT NULL DEFAULT 10000)"
-  };
-
   private RaidInstanceStore() {}
-
-  static void ensureSchema(Connection conn) throws SQLException {
-    try (Statement stmt = conn.createStatement()) {
-      for (String ddl : SCHEMA_DDL) {
-        stmt.execute(ddl);
-      }
-    }
-    ensureMemberColumn(conn, "is_leader", "INTEGER NOT NULL DEFAULT 0");
-    ensureMemberColumn(conn, "is_delayed", "INTEGER NOT NULL DEFAULT 0");
-    ensureMemberColumn(conn, "logout_time_ms", "INTEGER NOT NULL DEFAULT 0");
-    ensureMemberColumn(conn, "village_dps", "INTEGER NOT NULL DEFAULT 0");
-    ensureMemberColumn(conn, "over_power", "INTEGER NOT NULL DEFAULT 0");
-  }
-
-  private static void ensureMemberColumn(Connection conn, String colName, String colDef)
-      throws SQLException {
-    if (org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", colName)) {
-      return;
-    }
-    try (Statement stmt = conn.createStatement()) {
-      stmt.execute("ALTER TABLE raid_member ADD COLUMN " + colName + " " + colDef);
-    }
-  }
 
   static boolean isLockedOut(Connection conn, int characterId, String regionId, String weekKey)
       throws SQLException {

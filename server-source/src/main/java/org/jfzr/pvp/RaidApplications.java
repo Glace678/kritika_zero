@@ -38,8 +38,7 @@ final class RaidApplications {
     }
     int classType = readTrailingIntAfterWstr(body, 1);
     String wk = RaidInstanceService.weekKey(Instant.now());
-    RaidActionResult outcome = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    RaidActionResult outcome = dao.runRaidAtomic(conn -> {
       if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0) {
         return RaidActionResult.fail(0, COND_INVALID_STATE, "Character already in another active raid");
       }
@@ -167,8 +166,7 @@ final class RaidApplications {
     int[] lvlOut = {1};
     RaidActionResult outcome = (!validBody || characterId <= 0)
         ? RaidActionResult.fail(0, COND_INVALID_STATE, "Invalid join request")
-        : dao.runAtomic(true, conn -> {
-          RaidInstanceStore.ensureSchema(conn);
+        : dao.runRaidAtomic(conn -> {
           RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, targetSerial);
           if (detail == null || !"RECRUITING".equals(detail.state()) || !detail.isRecruit()) {
             return RaidActionResult.fail(targetSerial, COND_INVALID_STATE, "Raid is not recruiting");

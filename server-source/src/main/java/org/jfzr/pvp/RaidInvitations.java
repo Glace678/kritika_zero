@@ -10,6 +10,7 @@ import static org.jfzr.pvp.RaidInstanceService.INVITE_TTL_MS;
 import java.time.Instant;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.RaidTables;
 import org.jfzr.feature.SoloRaidDirector;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.pvp.RaidInstanceService.EntryPolicy;
@@ -39,8 +40,7 @@ final class RaidInvitations {
     int[] statusOut = {0}; // 0=fail, 1=declined, 2=accepted
     RaidInstanceStore.MemberRow[] addedOut = new RaidInstanceStore.MemberRow[1];
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
-    dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    dao.runRaidAtomic(conn -> {
       RaidInstanceStore.InviteRecord found = RaidInstanceStore.loadJoinInvite(conn, raidSerial, characterId);
       if (found == null || !"PENDING".equals(found.status())) {
         return null;
@@ -143,7 +143,7 @@ final class RaidInvitations {
           if (!reqCheck.success()) {
             return RaidActionResult.fail(active, reqCheck.conditionResult(), reqCheck.message());
           }
-          RaidInstanceStore.ensureSchema(conn);
+          RaidTables.install(conn);
           long now = System.currentTimeMillis();
           RaidInstanceStore.upsertJoinInvite(
               conn, active, targetId, characterId, accountId, account,

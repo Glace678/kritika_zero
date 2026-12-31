@@ -45,3 +45,7 @@ RaidInstanceService 仍负责队伍筛选、成员、准备、阶段和每周结
 ### CP031：沿玩家动作定位团队副本实现
 
 RaidInstanceService 只保留公开协议、结果和值班路由。建团和开战看 RaidFormation，申请和审批看 RaidApplications，邀请看 RaidInvitations；伤害与进度看 RaidCombatProgress，周锁与奖励看 RaidLootSettlement。RaidDirectory 读取大厅，不为了空队伍列表建表。全局招募仅表示愿意入队，不等于向任意一支队伍提交申请。
+
+### CP032：团队副本首写建表与事务回滚
+
+RaidTables 集中维护 9 张表和旧成员表的 5 列。原本以建表开始的写操作走 P12WaveStateDao.runRaidAtomic：事务内比较 SQLite 自身版本，必要时补列，只在写事务确已提交后共享结果。普通查询不建表，失败回滚不算已迁移；新数据库或实际 ALTER 会重新校验。要改伤害和结算，仍去 RaidCombatProgress 和 RaidLootSettlement。

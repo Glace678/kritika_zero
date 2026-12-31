@@ -28,8 +28,7 @@ final class RaidCombatProgress {
     if (dao == null || raidSerial <= 0 || leaderId <= 0) {
       return false;
     }
-    return dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    return dao.runRaidAtomic(conn -> {
       return RaidInstanceStore.retryFailedRaid(
           conn, raidSerial, leaderId, System.currentTimeMillis());
     });
@@ -40,8 +39,7 @@ final class RaidCombatProgress {
     if (dao == null || raidSerial <= 0 || characterId <= 0 || damage <= 0L) {
       return false;
     }
-    return dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    return dao.runRaidAtomic(conn -> {
       return RaidInstanceStore.addMemberDamage(conn, raidSerial, characterId, damage);
     });
   }
@@ -51,8 +49,7 @@ final class RaidCombatProgress {
     if (dao == null || raidSerial <= 0) {
       return -1;
     }
-    AdvanceResult result = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    AdvanceResult result = dao.runRaidAtomic(conn -> {
       int current = 0;
       int max = 0;
       String state = "";
@@ -179,8 +176,7 @@ final class RaidCombatProgress {
     if (dao == null || raidSerial <= 0) {
       return false;
     }
-    List<Integer> members = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    List<Integer> members = dao.runRaidAtomic(conn -> {
       if (!RaidInstanceStore.failRaid(conn, raidSerial, System.currentTimeMillis())) {
         return null;
       }
@@ -198,8 +194,7 @@ final class RaidCombatProgress {
     if (dao == null || raidSerial <= 0 || actorId <= 0) {
       return false;
     }
-    List<Integer> members = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    List<Integer> members = dao.runRaidAtomic(conn -> {
       if (!RaidInstanceStore.failRaidByLeader(conn, raidSerial, actorId, System.currentTimeMillis())) {
         return null;
       }
@@ -219,8 +214,7 @@ final class RaidCombatProgress {
       return false;
     }
     long ts = logoutTimeMs > 0L ? logoutTimeMs : System.currentTimeMillis();
-    return dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
+    return dao.runRaidAtomic(conn -> {
       return RaidInstanceStore.markMemberDelayed(conn, raidSerial, characterId, ts);
     });
   }

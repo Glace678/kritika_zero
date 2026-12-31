@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.RaidTables;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.SoloRaidDirector;
 import org.jfzr.pvp.RaidInstanceService.RaidClearOutcome;
@@ -47,7 +48,7 @@ final class RaidLootSettlement {
   private static RaidClearOutcome completeClearAtomic(
       Connection conn, int raidSerial, String weekKey,
       long goldPool, long diaPool, String bossItemId, int bossItemQty) throws SQLException {
-    RaidInstanceStore.ensureSchema(conn);
+    RaidTables.install(conn);
     String region = "";
     String state = "";
     int currentPhase = 0;
