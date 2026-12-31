@@ -355,8 +355,7 @@ public final class BuffTickScheduler implements AutoCloseable {
   public synchronized void removeActor(int actorSerial) {
     actorBuffs.remove(actorSerial);
     actorHps.remove(actorSerial);
-    floors.keySet().removeIf(key -> key.ownerSerial() == actorSerial);
-    floorOwnerActivity.remove(actorSerial);
+    removeFloorsByOwner(actorSerial);
   }
 
   public synchronized void addFloor(FloorEffect floor) {
@@ -393,6 +392,19 @@ public final class BuffTickScheduler implements AutoCloseable {
 
   public synchronized boolean removeFloor(int ownerSerial, int floorSerial) {
     return removeFloorKey(new FloorKey(ownerSerial, floorSerial));
+  }
+
+  public synchronized int removeFloorsByOwner(int ownerSerial) {
+    int removed = 0;
+    var it = floors.keySet().iterator();
+    while (it.hasNext()) {
+      if (it.next().ownerSerial() == ownerSerial) {
+        it.remove();
+        removed++;
+      }
+    }
+    floorOwnerActivity.remove(ownerSerial);
+    return removed;
   }
 
   public synchronized boolean updateFloor(

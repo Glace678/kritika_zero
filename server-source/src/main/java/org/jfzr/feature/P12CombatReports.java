@@ -173,6 +173,9 @@ public final class P12CombatReports {
   public static void clearState(Session session) {
     STATES.remove(sessionKey(session));
     FairPlayReportBridge.clear(session);
+    if (session != null && session.playerSerial() > 0) {
+      defaultBuffScheduler.removeActor(session.playerSerial());
+    }
   }
 
   public static boolean supports(int opcode) {
@@ -408,13 +411,16 @@ public final class P12CombatReports {
         }
         if (session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
+          buffs.removeFloorsByOwner(session.playerSerial());
         }
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_RENEW_SECTOR -> {
         state.sectorRenewals++;
         state.activeProjectiles.clear();
-        clearOwnerFloors(session, buffs, nowMs);
+        if (session != null && session.playerSerial() > 0) {
+          buffs.removeFloorsByOwner(session.playerSerial());
+        }
         if (db != null) {
           StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
         }
@@ -422,6 +428,10 @@ public final class P12CombatReports {
       }
       case OP_STAGE_FAIL -> {
         state.stageFailed = true;
+        if (session != null && session.playerSerial() > 0) {
+          buffs.detachAll(session.playerSerial(), false, nowMs);
+          buffs.removeFloorsByOwner(session.playerSerial());
+        }
         if (db != null) {
           StageG12LifecycleBridge.onStageEnded(db, session);
         }
@@ -435,18 +445,6 @@ public final class P12CombatReports {
       }
     }
     return true;
-  }
-
-  private static void clearOwnerFloors(Session session, BuffTickScheduler buffs, long nowMs) {
-    if (session == null || session.playerSerial() <= 0) {
-      return;
-    }
-    int ownerSerial = session.playerSerial();
-    for (BuffTickScheduler.FloorEffect floor : buffs.activeFloors(nowMs)) {
-      if (floor.ownerSerial() == ownerSerial) {
-        buffs.removeFloor(ownerSerial, floor.floorSerial());
-      }
-    }
   }
 
   private static boolean isOwnedBySession(Session session, int targetSerial) {
