@@ -24,6 +24,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12EconomyService.ArbitrageAuditResult;
 import org.jfzr.feature.P12EconomyService.PriceEdge;
+import org.jfzr.redteam.guards.L068_MarketAntiWashGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,8 +37,6 @@ public final class P12MarketAudit {
   public static final String HARD_BLOCK_PRICE_RATIO_PROP =
       "jfzr.p12.marketAudit.hardBlockPriceRatio";
   private static final long DEFAULT_ARBITRAGE_CACHE_TTL_MS = 60_000L;
-  private static final double DEFAULT_ABNORMAL_PRICE_RATIO = 5.0;
-  private static final int PRICE_HISTORY_WINDOW = 20;
 
   private static final String CACHE_TTL_PROP = "jfzr.arbitrage.cache.ttl.ms";
 
@@ -133,24 +132,11 @@ public final class P12MarketAudit {
   }
 
   static double abnormalPriceRatio() {
-    return parsePositiveDouble(ABNORMAL_PRICE_RATIO_PROP, DEFAULT_ABNORMAL_PRICE_RATIO);
+    return L068_MarketAntiWashGuard.GuardPolicy.fromSystemProperties().warnPriceRatio();
   }
 
   static double hardBlockPriceRatio() {
-    return parsePositiveDouble(HARD_BLOCK_PRICE_RATIO_PROP, 0.0);
-  }
-
-  private static double parsePositiveDouble(String prop, double fallback) {
-    String raw = System.getProperty(prop);
-    if (raw == null || raw.isBlank()) {
-      return fallback;
-    }
-    try {
-      double parsed = Double.parseDouble(raw.trim());
-      return Double.isFinite(parsed) && parsed >= 0.0 ? parsed : fallback;
-    } catch (NumberFormatException ignored) {
-      return fallback;
-    }
+    return L068_MarketAntiWashGuard.effectiveHardBlockRatio();
   }
 
   public static boolean enforceRuntimeArbitrageGuard(P12WaveStateDao stateDao) {
@@ -305,78 +291,9 @@ public final class P12MarketAudit {
       Connection conn, String channel, long refId, long sellerId, long buyerId,
       String itemId, long grossPrice, int quantity, long settledAt, boolean allowHardBlock)
       throws SQLException {
-    if (conn == null || itemId == null || itemId.isBlank() || grossPrice <= 0L) {
-      return;
-    }
-    ensureAuditSchema(conn);
-    int safeQty = Math.max(1, quantity);
-    long unitPrice = Math.max(1L, grossPrice / safeQty);
-    long referencePrice = queryReferenceUnitPrice(conn, itemId);
-    if (referencePrice > 0L) {
-      double ratio = Math.max(
-          (double) unitPrice / (double) referencePrice,
-          (double) referencePrice / (double) unitPrice);
-      double warnThreshold = abnormalPriceRatio();
-      double blockThreshold = hardBlockPriceRatio();
-      if (allowHardBlock && blockThreshold > 0.0 && ratio >= blockThreshold) {
-        LOG.warn(
-            "[market-audit] event=ABNORMAL_PRICE_BLOCK channel={} refId={} item={} unit={} ref={} ratio={}",
-            channel, refId, itemId, unitPrice, referencePrice, ratio);
-        if (conn.getAutoCommit()) {
-          recordAuditEventInTx(
-              conn, "ABNORMAL_PRICE", channel, refId, sellerId, buyerId, itemId,
-              unitPrice, referencePrice, ratio, true, "hard-blocked by price deviation threshold",
-              settledAt);
-        }
-        throw new AbnormalPriceBlockedException(
-            channel, refId, sellerId, buyerId, itemId, unitPrice, referencePrice, ratio);
-      }
-      if (warnThreshold > 0.0 && ratio >= warnThreshold) {
-        LOG.warn(
-            "[market-audit] event=ABNORMAL_PRICE channel={} refId={} item={} unit={} ref={} ratio={}",
-            channel, refId, itemId, unitPrice, referencePrice, ratio);
-        recordAuditEventInTx(
-            conn, "ABNORMAL_PRICE", channel, refId, sellerId, buyerId, itemId,
-            unitPrice, referencePrice, ratio, false, "price deviation exceeded warning threshold",
-            settledAt);
-      }
-    }
-    recordDealHistoryInTx(conn, channel, refId, itemId, unitPrice, safeQty, sellerId, buyerId, settledAt);
-  }
-
-  private static long queryReferenceUnitPrice(Connection conn, String itemId) throws SQLException {
-    String sql =
-        "SELECT AVG(unit_price) FROM ("
-            + "SELECT unit_price FROM p12_market_deal_history WHERE item_id = ?"
-            + " ORDER BY deal_id DESC LIMIT " + PRICE_HISTORY_WINDOW + ")";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, itemId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next() || rs.getObject(1) == null) {
-          return 0L;
-        }
-        return Math.max(0L, Math.round(rs.getDouble(1)));
-      }
-    }
-  }
-
-  private static void recordDealHistoryInTx(
-      Connection conn, String channel, long refId, String itemId, long unitPrice,
-      int quantity, long sellerId, long buyerId, long settledAt) throws SQLException {
-    String sql =
-        "INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,"
-            + "seller_id,buyer_id,settled_at) VALUES(?,?,?,?,?,?,?,?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, channel);
-      ps.setLong(2, refId);
-      ps.setString(3, itemId);
-      ps.setLong(4, unitPrice);
-      ps.setInt(5, quantity);
-      ps.setLong(6, sellerId);
-      ps.setLong(7, buyerId);
-      ps.setLong(8, settledAt);
-      ps.executeUpdate();
-    }
+    L068_MarketAntiWashGuard.enforceAuctionDealPrice(
+        conn, channel, refId, sellerId, buyerId, itemId, grossPrice, quantity, settledAt,
+        allowHardBlock);
   }
 
   public static ConservationPatrolReport runConservationPatrol(P12WaveStateDao stateDao) {

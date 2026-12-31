@@ -132,7 +132,9 @@ public final class L068_AuctionWireGuardTest {
         try (Statement st = conn.createStatement()) {
           st.execute("INSERT INTO p12_market_deal_history"
               + "(channel,ref_id,item_id,unit_price,quantity,seller_id,buyer_id,settled_at)"
-              + " VALUES('AUCTION_ESCROW',1,'Material_Ore_01',1000,1,101,201,1000)");
+              + " VALUES('AUCTION_ESCROW',1,'Material_Ore_01',1000,1,101,201,1000),"
+              + "('AUCTION_ESCROW',2,'Material_Ore_01',1000,1,101,301,1001),"
+              + "('AUCTION_ESCROW',3,'Material_Ore_01',1000,1,101,401,1002)");
         }
         conn.setAutoCommit(false);
         P12MarketAudit.AbnormalPriceBlockedException thrown = expectThrows(
