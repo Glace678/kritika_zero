@@ -1122,6 +1122,10 @@ public final class P12DeepeningRegression {
 
   private static void verifyStockBridgeQueryFailurePropagation(Database database) throws Exception {
     P12WaveStateDao validDao = new P12WaveStateDao(database);
+    check("Alice".equals(P12StockSaveBridge.resolveCharacterName(validDao, 101)), "Read first named owner");
+    check("Bob".equals(P12StockSaveBridge.resolveCharacterName(validDao, 102)), "Read second named owner");
+    check(P12StockSaveBridge.resolveStockItemUidBySlot(validDao, 101, 0) == 9001L, "Alice's occupied slot");
+    check(P12StockSaveBridge.resolveStockItemUidBySlot(validDao, 102, 0) == 9003L, "Bob's occupied slot");
     check(
         "".equals(P12StockSaveBridge.resolveCharacterName(validDao, 999999)),
         "Missing stock character returns empty name");
