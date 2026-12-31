@@ -131,13 +131,17 @@ public final class L012AccountPointLedger {
     if (connection == null || accountId <= 0 || track == null) {
       throw new IllegalArgumentException("Invalid ledger adjustment parameters");
     }
+    int debitCost = 0;
+    if (delta < 0) {
+      debitCost = Math.negateExact(delta);
+    }
     ensureProfileRow(connection, accountId);
     migrateLegacyPointsInTxn(connection, accountId);
     if (delta == 0) {
       return readBalanceInTxn(connection, accountId);
     }
-    if (delta < 0) {
-      debitColumnInTxn(connection, accountId, track, -delta);
+    if (debitCost > 0) {
+      debitColumnInTxn(connection, accountId, track, debitCost);
     } else {
       creditColumnInTxn(connection, accountId, track, delta);
     }
@@ -315,6 +319,9 @@ public final class L012AccountPointLedger {
 
   private static void debitColumnInTxn(
       Connection connection, long accountId, PointTrack track, int cost) throws SQLException {
+    if (cost <= 0) {
+      throw new IllegalArgumentException("Debit cost must be positive: " + cost);
+    }
     String col = track.column();
     String sql =
         "UPDATE account_login_profile SET " + col + "=" + col + "-?"
@@ -331,6 +338,9 @@ public final class L012AccountPointLedger {
 
   private static void creditColumnInTxn(
       Connection connection, long accountId, PointTrack track, int amount) throws SQLException {
+    if (amount <= 0) {
+      throw new IllegalArgumentException("Credit amount must be positive: " + amount);
+    }
     String col = track.column();
     String sql =
         "UPDATE account_login_profile SET " + col + "=" + col + "+?"

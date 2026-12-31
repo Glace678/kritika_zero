@@ -11,6 +11,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
@@ -42,6 +43,8 @@ public final class L012EconomyAndLedgerTest {
         testInv05AccountSharedThreeTrackLedgerAndWireReply(db);
         testLegacyTraitsIdempotentMigration(db);
         testReadOnlyXmlCatalogAndRollback(db, tmpDir.resolve("res"));
+        testMakeRandomCardBoundsAndOverflowGuards(db);
+        testLedgerMinValueNegationOverflowGuard(db);
       }
       System.out.println("PASS L012EconomyAndLedgerTest assertions=" + assertions);
     } finally {
@@ -257,6 +260,96 @@ public final class L012EconomyAndLedgerTest {
     check(ok.totalCost() == 5 && ok.balance().mythPoint() == 0, "XML-overridden MYTH craft deducts 5");
   }
 
+  private static void testMakeRandomCardBoundsAndOverflowGuards(Database db) throws Exception {
+    L012CardEconomyGuard guard = L012CardEconomyGuard.defaultGuard();
+    long accountId = 32L;
+    long charId = 321L;
+    L012AccountPointLedger.adjust(db, accountId, PointTrack.NORMAL, 10);
+    L012AccountPointLedger.adjust(db, accountId, PointTrack.GOLD, 20);
+    L012AccountPointLedger.adjust(db, accountId, PointTrack.MYTH, 30);
+
+    int[] invalidCounts = {-100, 0, L012CardEconomyGuard.MAX_MAKE_COUNT + 1, Integer.MAX_VALUE};
+    for (int badCount : invalidCounts) {
+      Packet reject = guard.dispatchWire(db, charId, wireRequest(0x135B, "MYTH", badCount));
+      WireCardPointReply decoded = decodeCardPointReply(reject, true);
+      check(decoded.result() == 1, "0x135B rejects invalid count=" + badCount + " with status=1");
+      check(
+          decoded.normalPoint() == 10 && decoded.goldPoint() == 20 && decoded.mythPoint() == 30,
+          "0x135B invalid count=" + badCount + " leaves three-track points unchanged");
+    }
+    check(
+        scalar(db, "SELECT count(*) FROM account_login_card WHERE account_id=32") == 0,
+        "0x135B invalid counts write zero rows to account_login_card");
+
+    // Verify ArithmeticException from Math.multiplyExact is caught as status=1 in executeWireInTxn
+    L012CardEconomyGuard overflowGuard =
+        new L012CardEconomyGuard(
+            Map.of(
+                "MYTH",
+                new L012CardEconomyGuard.GradeRule(
+                    "MYTH", PointTrack.MYTH, 1, 1, 3, Integer.MAX_VALUE / 2)));
+    Packet overflowReject = overflowGuard.dispatchWire(db, charId, wireRequest(0x135B, "MYTH", 3));
+    WireCardPointReply overflowDecoded = decodeCardPointReply(overflowReject, true);
+    check(overflowDecoded.result() == 1, "0x135B multiplyExact overflow returns status=1");
+    check(
+        overflowDecoded.normalPoint() == 10
+            && overflowDecoded.goldPoint() == 20
+            && overflowDecoded.mythPoint() == 30,
+        "0x135B multiplyExact overflow leaves three-track points unchanged");
+    check(
+        scalar(db, "SELECT count(*) FROM account_login_card WHERE account_id=32") == 0,
+        "0x135B multiplyExact overflow writes zero rows to account_login_card");
+
+    // Direct *InTxn entry points must also reject invalid count / null rng without wrapper
+    try (Connection conn = db.open();
+        WriteTxn tx = new WriteTxn(conn)) {
+      boolean negRejected = false;
+      try {
+        guard.makeRandomCardInTxn(conn, accountId, "MYTH", -100, new Random(1L));
+      } catch (IllegalArgumentException expected) {
+        negRejected = true;
+      }
+      check(negRejected, "makeRandomCardInTxn directly rejects negative count");
+
+      boolean nullRngRejected = false;
+      try {
+        guard.makeRandomCardInTxn(conn, accountId, "MYTH", 1, null);
+      } catch (IllegalArgumentException expected) {
+        nullRngRejected = true;
+      }
+      check(nullRngRejected, "makeRandomCardInTxn directly rejects null rng");
+    }
+  }
+
+  private static void testLedgerMinValueNegationOverflowGuard(Database db) throws Exception {
+    long accountId = 32L;
+    PointBalance before = L012AccountPointLedger.readBalance(db, accountId);
+
+    boolean wrapperRejected = false;
+    try {
+      L012AccountPointLedger.adjust(db, accountId, PointTrack.GOLD, Integer.MIN_VALUE);
+    } catch (IllegalArgumentException | ArithmeticException expected) {
+      wrapperRejected = true;
+    }
+    check(wrapperRejected, "adjust(Integer.MIN_VALUE) throws controlled exception");
+
+    boolean inTxnRejected = false;
+    try (Connection conn = db.open();
+        WriteTxn tx = new WriteTxn(conn)) {
+      try {
+        L012AccountPointLedger.adjustInTxn(conn, accountId, PointTrack.GOLD, Integer.MIN_VALUE);
+      } catch (IllegalArgumentException | ArithmeticException expected) {
+        inTxnRejected = true;
+      }
+    }
+    check(inTxnRejected, "adjustInTxn(Integer.MIN_VALUE) throws controlled exception");
+
+    PointBalance after = L012AccountPointLedger.readBalance(db, accountId);
+    check(
+        after.equals(before) && after.goldPoint() == 20,
+        "account_login_profile gold balance remains unchanged after Integer.MIN_VALUE rejection");
+  }
+
   private static void seedSchema(Database db) throws Exception {
     execSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
     execSql(
@@ -276,13 +369,13 @@ public final class L012EconomyAndLedgerTest {
     execSql(
         db,
         "INSERT INTO account(id,login) VALUES"
-            + " (10,'acc10'),(11,'acc11'),(20,'acc20'),(30,'acc30'),(31,'acc31')");
+            + " (10,'acc10'),(11,'acc11'),(20,'acc20'),(30,'acc30'),(31,'acc31'),(32,'acc32')");
     execSql(
         db,
         "INSERT INTO game_character(id,account_id,name) VALUES"
             + " (101,10,'Char10A'),(111,11,'Char11A'),"
             + " (201,20,'Char20A'),(202,20,'Char20B'),"
-            + " (301,30,'Char30A'),(302,30,'Char30B'),(311,31,'Char31A')");
+            + " (301,30,'Char30A'),(302,30,'Char30B'),(311,31,'Char31A'),(321,32,'Char32A')");
   }
 
   private static String resolvePendingCardGrade(Database db, long accountId, long oidCard)
