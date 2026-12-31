@@ -105,12 +105,61 @@ public final class L009BlockListPartialPusher {
     if (blockingRecords == null || blockingRecords.isEmpty()) {
       return List.of();
     }
+    int headerBytes = estimateChunkHeaderBytes(accountId, playerId);
+    int maxEntryBudget = L009FriendQuotaAndFrameGuard.MAX_OUTBOUND_FRAME_BYTES - headerBytes;
+    if (maxEntryBudget <= 0) {
+      throw new IllegalArgumentException(
+          "0x3BF5 header exceeds outbound frame budget: " + headerBytes);
+    }
+    int targetEntryBudget =
+        Math.min(
+            maxEntryBudget,
+            Math.max(
+                1, L009FriendQuotaAndFrameGuard.DEFAULT_SAFE_FRAME_PAYLOAD_BYTES - headerBytes));
     List<Packet> chunks = new ArrayList<>();
-    for (int start = 0; start < blockingRecords.size(); start += chunkSize) {
-      int end = Math.min(start + chunkSize, blockingRecords.size());
-      chunks.add(encodeChunk(accountId, playerId, blockingRecords.subList(start, end)));
+    List<BlockingRecord> currentSlice = new ArrayList<>(Math.min(chunkSize, blockingRecords.size()));
+    int currentBytes = 0;
+    for (BlockingRecord record : blockingRecords) {
+      int entryBytes = estimateBlockingMapEntryBytes(record);
+      if (entryBytes > maxEntryBudget) {
+        throw new IllegalArgumentException(
+            "single 0x3BF5 entry exceeds outbound frame budget: "
+                + entryBytes
+                + " > "
+                + maxEntryBudget);
+      }
+      boolean exceedsCount = currentSlice.size() >= chunkSize;
+      boolean exceedsBytes = currentBytes + entryBytes > targetEntryBudget;
+      if (!currentSlice.isEmpty() && (exceedsCount || exceedsBytes)) {
+        chunks.add(encodeChunk(accountId, playerId, currentSlice));
+        currentSlice.clear();
+        currentBytes = 0;
+      }
+      currentSlice.add(record);
+      currentBytes += entryBytes;
+    }
+    if (!currentSlice.isEmpty()) {
+      chunks.add(encodeChunk(accountId, playerId, currentSlice));
     }
     return List.copyOf(chunks);
+  }
+
+  private static int estimateChunkHeaderBytes(String accountId, String playerId) {
+    return L009FriendQuotaAndFrameGuard.estimateWstrBytes(accountId)
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(playerId)
+        + 12;
+  }
+
+  private static int estimateBlockingMapEntryBytes(BlockingRecord item) {
+    int keyBytes = L009FriendQuotaAndFrameGuard.estimateWstrBytes(item.characterName());
+    int valueBytes =
+        8
+            + 8
+            + L009FriendQuotaAndFrameGuard.estimateWstrBytes(item.characterName())
+            + L009FriendQuotaAndFrameGuard.estimateWstrBytes(item.className())
+            + 4
+            + L009FriendQuotaAndFrameGuard.estimateWstrBytes(item.memo());
+    return keyBytes + 4 + valueBytes;
   }
 
   public static Packet encodeChunk(

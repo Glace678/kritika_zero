@@ -26,17 +26,20 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.expansion.l009.L009BlockListPartialPusher;
 import org.jfzr.expansion.l009.L009BlockListPartialPusher.DecodedBlockListChunk;
+import org.jfzr.expansion.l009.L009ExtensionRegistrar;
 import org.jfzr.expansion.l009.L009FriendQueryCodec;
 import org.jfzr.expansion.l009.L009FriendQueryCodec.DecodedBlockingList;
 import org.jfzr.expansion.l009.L009FriendQueryCodec.DecodedFriendApplyInfos;
 import org.jfzr.expansion.l009.L009FriendQueryCodec.DecodedFriendEntry;
 import org.jfzr.expansion.l009.L009FriendQueryCodec.DecodedFriendInfos;
 import org.jfzr.expansion.l009.L009FriendQueryHandler;
+import org.jfzr.expansion.l009.L009FriendQuotaAndFrameGuard;
 import org.jfzr.expansion.l009.L009SocialPushBootstrap;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -46,6 +49,7 @@ import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 import org.jfzr.social.community.FriendPushBridge;
+import org.jfzr.social.community.FriendQueries.BlockingRecord;
 
 public final class L009FriendQueriesAndPushTest {
   private static final byte[] EMPTY = new byte[0];
@@ -356,6 +360,82 @@ public final class L009FriendQueriesAndPushTest {
     }
   }
 
+  private void testExtensionRegistrarOnline0x3BF5() {
+    // 1) 有 120 条黑名单的 Dana 通过统一总装配门面 L009ExtensionRegistrar.onCharacterOnline 触发 0x3BF5
+    delivered.clear();
+    List<Packet> mentorDirect = new ArrayList<>();
+    boolean onlinePushed = L009ExtensionRegistrar.onCharacterOnline(dao, dana, mentorDirect::add);
+    check(onlinePushed, "L009ExtensionRegistrar.onCharacterOnline expected true when blocklist non-empty");
+    long danaBlockFrames =
+        delivered.stream()
+            .filter(
+                p ->
+                    p.charId() == 304
+                        && p.opcode()
+                            == L009BlockListPartialPusher.OP_S2C_PARTIAL_LIST_BLOCK_REQUEST_INFO)
+            .count();
+    check(danaBlockFrames == 3, "registrar online expected 3 0x3BF5 frames for Dana, actual=" + danaBlockFrames);
+
+    // 2) 黑名单为空且无师徒状态的 Bob 上线 -> 零发包且返回 false
+    delivered.clear();
+    mentorDirect.clear();
+    boolean bobPushed = L009ExtensionRegistrar.onCharacterOnline(dao, bob, mentorDirect::add);
+    check(!bobPushed, "empty blocklist + no mentor state expected false");
+    check(delivered.isEmpty() && mentorDirect.isEmpty(), "empty blocklist must emit 0 packets");
+
+    // 3) 主开关关闭时统一总装配门面零发包
+    delivered.clear();
+    System.setProperty("jfzr.l009.enabled", "false");
+    try {
+      boolean disabledPushed = L009ExtensionRegistrar.onCharacterOnline(dao, dana, mentorDirect::add);
+      check(!disabledPushed, "disabled master switch must return false");
+      check(delivered.isEmpty(), "disabled master switch must emit 0 0x3BF5 packets");
+    } finally {
+      System.clearProperty("jfzr.l009.enabled");
+    }
+
+    // 4) 异常隔离：伪造不存在角色的会话不得抛出异常阻断登录
+    Session ghost = makeSession(99999, 99999L, "GhostLogin", "Village_01");
+    boolean ghostResult = L009ExtensionRegistrar.onCharacterOnline(dao, ghost, mentorDirect::add);
+    check(!ghostResult, "missing character must be isolated and return false without throwing");
+  }
+
+  private void testBlockListLegacy600MemoFrameBudget() {
+    // 含 600 码元历史备注的 55 条黑名单分片必须严守 65,529B 帧长上限并能通过 FrameCodec 组帧
+    String legacyMemo600 = "&amp;".repeat(120);
+    List<BlockingRecord> heavyBlocks = new ArrayList<>(55);
+    for (int i = 1; i <= 55; i++) {
+      heavyBlocks.add(
+          new BlockingRecord(
+              i,
+              9000 + i,
+              String.format("LegacyBlockedHeroName_%03d", i),
+              "剑魔",
+              60,
+              legacyMemo600,
+              1_735_700_000_000L + i));
+    }
+    List<Packet> heavyChunks =
+        L009BlockListPartialPusher.encodeChunks(
+            "Dana", "Cloud", heavyBlocks, L009BlockListPartialPusher.DEFAULT_CHUNK_SIZE);
+    check(heavyChunks.size() >= 2, "55 条 600 码元历史备注黑名单必须拆分为至少 2 片以严守帧长上限");
+    int decodedTotal = 0;
+    for (Packet chunk : heavyChunks) {
+      check(
+          chunk.body().length <= L009FriendQuotaAndFrameGuard.MAX_OUTBOUND_FRAME_BYTES,
+          "0x3BF5 单片体长必须 <= 65,529B，实际=" + chunk.body().length);
+      byte[] wireFrame =
+          FrameCodec.packetBuffer(
+              FrameCodec.HASH_NETSTREAM,
+              L009BlockListPartialPusher.OP_S2C_PARTIAL_LIST_BLOCK_REQUEST_INFO,
+              chunk.body());
+      check(wireFrame.length == chunk.body().length + FrameCodec.HEADER_LEN, "0x3BF5 FrameCodec 组帧成功");
+      DecodedBlockListChunk decoded = L009BlockListPartialPusher.decodeChunk(chunk.body());
+      decodedTotal += decoded.entries().size();
+    }
+    check(decodedTotal == 55, "600 码元历史备注黑名单分片前后条目总数必须保持 55");
+  }
+
   private DeliveredPacket findDelivered(int charId, int opcode) {
     for (DeliveredPacket frame : delivered) {
       if (frame.charId() == charId && frame.opcode() == opcode) {
@@ -386,6 +466,8 @@ public final class L009FriendQueriesAndPushTest {
       suite.testThreeQueriesAndAppleMicros();
       suite.testPushBootstrapLifecycle();
       suite.testBlockListPartialPush120();
+      suite.testExtensionRegistrarOnline0x3BF5();
+      suite.testBlockListLegacy600MemoFrameBudget();
       System.out.println(
           "PASS: L009FriendQueriesAndPushTest assertions=" + suite.checks.get());
     } finally {
