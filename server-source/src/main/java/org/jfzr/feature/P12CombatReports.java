@@ -425,6 +425,18 @@ public final class P12CombatReports {
     return true;
   }
 
+  static void clearSessionBuffsAndFloors(Session session, long nowMs) {
+    if (session == null || session.playerSerial() <= 0) {
+      return;
+    }
+    BuffTickScheduler buffs = defaultBuffScheduler;
+    if (buffs == null) {
+      return;
+    }
+    buffs.removeActor(session.playerSerial());
+    clearOwnerFloors(session, buffs, nowMs);
+  }
+
   private static void clearOwnerFloors(Session session, BuffTickScheduler buffs, long nowMs) {
     if (session == null || session.playerSerial() <= 0) {
       return;
