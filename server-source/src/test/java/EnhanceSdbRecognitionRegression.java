@@ -65,7 +65,8 @@ public final class EnhanceSdbRecognitionRegression {
       verifySdbEnhanceStones(db);
       verifySdbProtectionAndRubyRunes(db);
       verifySdbRejectionsAndExpiry(db);
-      System.out.println("PASS full SDB enhance stones, TG10 fuse, RubyRune bps/range, and rejections");
+      verifyFailClosedGuardsAndMaterialTab(dir, db);
+      System.out.println("PASS full SDB enhance stones, TG10 fuse, RubyRune bps/range, fail-closed guards, and rejections");
     } finally {
       db.close();
     }
@@ -194,6 +195,108 @@ public final class EnhanceSdbRecognitionRegression {
     check(
         queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
         "all rejected attempts leave character gold untouched");
+  }
+
+  private static void verifyFailClosedGuardsAndMaterialTab(Path dir, Database db) throws Exception {
+    exec(
+        db,
+        "INSERT INTO ItemInfo VALUES"
+            + "(40,'Sword_Lv10','EQUIPMENT_TAB','MAIN_WEAPON','true','10','','','',''),"
+            + "(41,'Sword_Lv70','EQUIPMENT_TAB','MAIN_WEAPON','true','70','','','',''),"
+            + "(42,'Sword_EmptyLv','EQUIPMENT_TAB','MAIN_WEAPON','true','','','','',''),"
+            + "(43,'EnhanceStone_Exact70','CONSUME_TAB','','','70','ENHANCE','','','70'),"
+            + "(44,'EnhanceStone_BadRange','CONSUME_TAB','','','70','ENHANCE','','','abc'),"
+            + "(45,'MaterialTab_ProtectFuse','MATERIAL_TAB','','','40','ENHANCE_PROTECT',"
+            + "'EnhanceLevelRange','(10, 15)','(0, 0)'),"
+            + "(46,'BadEnhanceRange_ProtectFuse','CONSUME_TAB','','','40','ENHANCE_PROTECT',"
+            + "'MinEnhanceLevel','bad','(0, 0)'),"
+            + "(47,'MaterialTab_RubyRune','MATERIAL_TAB','','','65','ENHANCE_ADD_RATE',"
+            + "'AddSuccessRate','0.10','(0, 0)'),"
+            + "(48,'EnhanceStone_Lv1To10','CONSUME_TAB','','','1','ENHANCE','','','(1, 10)')");
+    exec(
+        db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level,expire_time)"
+            + " VALUES"
+            + "(40,1,40,40,9040,0,'Sword_Lv10',40,1,0,0,5,''),"
+            + "(41,1,41,41,9041,0,'Sword_Lv70',41,1,0,0,5,''),"
+            + "(42,1,42,42,9042,0,'Sword_EmptyLv',42,1,0,0,0,''),"
+            + "(43,1,43,43,9043,0,'EnhanceStone_Exact70',43,5,0,1,0,''),"
+            + "(44,1,44,44,9044,0,'EnhanceStone_BadRange',44,5,0,1,0,''),"
+            + "(45,1,45,45,9045,0,'MaterialTab_ProtectFuse',45,5,0,3,0,''),"
+            + "(46,1,46,46,9046,0,'BadEnhanceRange_ProtectFuse',46,5,0,1,0,''),"
+            + "(47,1,47,47,9047,0,'MaterialTab_RubyRune',47,5,0,3,0,''),"
+            + "(48,1,48,48,9048,0,'EnhanceStone_Lv1To10',48,5,0,1,0,'')");
+
+    var svc = new EnhanceService(db, new FixedRng(0));
+    expectIllegalArg(
+        () -> applyNormal(svc, 1, 0, 40, 43, "EnhanceStone_Exact70"),
+        "single-value range '70' must fail-closed reject Lv10 weapon");
+    var exactOk = svc.apply(1, 0, 41, 43, "EnhanceStone_Exact70");
+    check(exactOk.improved() && exactOk.level() == 6, "single-value range '70' accepts Lv70 weapon");
+
+    expectIllegalArg(
+        () -> applyNormal(svc, 1, 0, 41, 44, "EnhanceStone_BadRange"),
+        "malformed range 'abc' must fail-closed reject");
+    expectIllegalArg(
+        () -> applyRune(db, 0, 1, 2, "EnhanceStone_66_70", Map.of(46, 1), true),
+        "malformed MinEnhanceLevel='bad' must fail-closed reject protection fuse");
+
+    try (Connection conn = db.open()) {
+      check(
+          !EnhanceService.isEnhanceStone(conn, 20, "EnhanceStone_2", 40, "")
+              && !EnhanceService.isEnhanceStone(conn, 20, "EnhanceStone_2", 40, null),
+          "blank/null targetEquipPart must fail-closed reject enhance stone");
+      check(
+          !EnhanceSync.isProtectionItem(conn, 45, "MaterialTab_ProtectFuse", 40, 10, "")
+              && EnhanceSync.runeBonusBps(conn, 47, "MaterialTab_RubyRune", 65, 10, "") == 0,
+          "blank targetEquipPart must fail-closed reject protection fuse and lucky rune");
+      check(
+          EnhanceSync.isProtectionItem(conn, 45, "MaterialTab_ProtectFuse", 40, 10, "MAIN_WEAPON"),
+          "MATERIAL_TAB protection fuse must be recognized");
+      check(
+          EnhanceSync.runeBonusBps(conn, 47, "MaterialTab_RubyRune", 65, 10, "MAIN_WEAPON") == 1000,
+          "MATERIAL_TAB lucky rune must be recognized with 1000 bps");
+    }
+
+    // Unified empty ItemLevel -> 1 in EnhanceService.readTarget (shared with RuneEnhancement).
+    var emptyLvOk = svc.apply(1, 0, 42, 48, "EnhanceStone_Lv1To10");
+    check(emptyLvOk.improved() && emptyLvOk.level() == 1, "empty ItemLevel defaults to 1 (matches (1, 10) range)");
+
+    // Vanilla >= +10 failure with MATERIAL_TAB protection fuse prevents downgrade and consumes 1 stack.
+    Path vanPath = dir.resolve("vanilla-material-tab-fuse.db");
+    try (Database vanDb = new Database(vanPath.toString(), SoloBalance.VANILLA)) {
+      seedFullSdbSchema(vanDb);
+      exec(
+          vanDb,
+          "INSERT INTO ItemInfo VALUES"
+              + "(45,'MaterialTab_ProtectFuse','MATERIAL_TAB','','','40','ENHANCE_PROTECT',"
+              + "'EnhanceLevelRange','(10, 15)','(0, 0)')");
+      exec(
+          vanDb,
+          "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+              + "item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level,expire_time)"
+              + " VALUES(45,1,45,45,9045,0,'MaterialTab_ProtectFuse',45,3,0,3,0,'')");
+      var vanFail =
+          EnhanceSync.applyWithRunes(
+              vanDb,
+              1,
+              0,
+              0,
+              1,
+              "EnhanceStone_2",
+              Map.of(45, 1),
+              true,
+              new FixedRng(9999),
+              List.of());
+      check(
+          !vanFail.attempt().improved()
+              && vanFail.protectedApplied()
+              && !vanFail.downgraded()
+              && vanFail.attempt().level() == 10
+              && queryLong(vanDb, "SELECT stack_count FROM character_inventory WHERE id=45") == 2,
+          "vanilla >=+10 failure with MATERIAL_TAB protection fuse prevents downgrade and consumes 1 stack");
+    }
   }
 
   private static void testMinimalSchemaFallback(Path dir) throws Exception {
