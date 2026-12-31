@@ -113,6 +113,9 @@ public final class L012CardEconomyGuard {
 
   public RedrawResult redrawCardInTxn(
       Connection connection, long accountId, long oidCard, Random rng) throws SQLException {
+    if (connection == null || accountId <= 0 || oidCard <= 0 || rng == null) {
+      throw new IllegalArgumentException("Invalid redraw arguments");
+    }
     L012CardCatalog.PendingCard pending =
         L012CardCatalog.loadPendingCard(connection, accountId, oidCard);
     if (pending.redrawCount() >= MAX_REDRAW_COUNT) {
@@ -122,9 +125,13 @@ public final class L012CardEconomyGuard {
     String previousCardId = L012CardCatalog.resolveCardIdByHash(cardGrades, pending.cardHash());
     String grade = cardGrades.get(previousCardId);
     GradeRule rule = ruleForGrade(grade);
+    if (rule.redrawCost() <= 0) {
+      throw new IllegalStateException("Non-positive redrawCost for grade " + grade);
+    }
     String replacement = L012CardCatalog.pickSameGradeCard(cardGrades, grade, previousCardId, rng);
     PointBalance balance =
-        L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), -rule.redrawCost());
+        L012AccountPointLedger.adjustInTxn(
+            connection, accountId, rule.track(), Math.negateExact(rule.redrawCost()));
     int updated =
         L012CardCatalog.updateRedrawRow(
             connection, accountId, oidCard, OpcodeHash.hash(replacement), MAX_REDRAW_COUNT);
@@ -155,14 +162,23 @@ public final class L012CardEconomyGuard {
 
   public MakeCardResult makeCardInTxn(
       Connection connection, long accountId, String cardId, int count) throws SQLException {
-    if (cardId == null || cardId.isBlank() || count <= 0 || count > MAX_MAKE_COUNT) {
+    if (connection == null
+        || accountId <= 0
+        || cardId == null
+        || cardId.isBlank()
+        || count <= 0
+        || count > MAX_MAKE_COUNT) {
       throw new IllegalArgumentException("Invalid makeCard parameters");
     }
     String grade = L012CardCatalog.findCardGrade(connection, cardId);
     GradeRule rule = ruleForGrade(grade);
     int totalCost = Math.multiplyExact(rule.makeCost(), count);
+    if (totalCost <= 0) {
+      throw new IllegalStateException("Non-positive makeCost for grade " + grade);
+    }
     PointBalance balance =
-        L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), -totalCost);
+        L012AccountPointLedger.adjustInTxn(
+            connection, accountId, rule.track(), Math.negateExact(totalCost));
     L012CardCatalog.mintCardInTxn(connection, accountId, cardId, count);
     return new MakeCardResult(cardId, grade, count, rule.track(), totalCost, balance);
   }
@@ -184,12 +200,23 @@ public final class L012CardEconomyGuard {
   public MakeCardResult makeRandomCardInTxn(
       Connection connection, long accountId, String grade, int count, Random rng)
       throws SQLException {
+    if (connection == null
+        || accountId <= 0
+        || count <= 0
+        || count > MAX_MAKE_COUNT
+        || rng == null) {
+      throw new IllegalArgumentException("Invalid makeRandomCard parameters");
+    }
     GradeRule rule = ruleForGrade(grade);
     Map<String, String> cardGrades = L012CardCatalog.loadRandomCardGrades(connection);
     String chosen = L012CardCatalog.pickSameGradeCard(cardGrades, rule.grade(), null, rng);
     int totalCost = Math.multiplyExact(rule.makeRandomCost(), count);
+    if (totalCost <= 0) {
+      throw new IllegalStateException("Non-positive makeRandomCost for grade " + rule.grade());
+    }
     PointBalance balance =
-        L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), -totalCost);
+        L012AccountPointLedger.adjustInTxn(
+            connection, accountId, rule.track(), Math.negateExact(totalCost));
     L012CardCatalog.mintCardInTxn(connection, accountId, chosen, count);
     return new MakeCardResult(chosen, rule.grade(), count, rule.track(), totalCost, balance);
   }
@@ -207,13 +234,21 @@ public final class L012CardEconomyGuard {
 
   public DisassembleResult disassembleCardInTxn(
       Connection connection, long accountId, String cardId, int count) throws SQLException {
-    if (cardId == null || cardId.isBlank() || count <= 0 || count > MAX_DISASSEMBLE_COUNT) {
+    if (connection == null
+        || accountId <= 0
+        || cardId == null
+        || cardId.isBlank()
+        || count <= 0
+        || count > MAX_DISASSEMBLE_COUNT) {
       throw new IllegalArgumentException("Invalid disassembleCard parameters");
     }
     String grade = L012CardCatalog.findCardGrade(connection, cardId);
     GradeRule rule = ruleForGrade(grade);
-    L012CardCatalog.decrementOwnedCard(connection, accountId, cardId, count);
     int yield = Math.multiplyExact(rule.disassembleYield(), count);
+    if (yield <= 0) {
+      throw new IllegalStateException("Non-positive disassembleYield for grade " + grade);
+    }
+    L012CardCatalog.decrementOwnedCard(connection, accountId, cardId, count);
     PointBalance balance =
         L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), yield);
     return new DisassembleResult(cardId, grade, count, rule.track(), yield, balance);
@@ -232,7 +267,10 @@ public final class L012CardEconomyGuard {
 
   public DisassembleResult disassembleAllByGradeInTxn(
       Connection connection, long accountId, int gradeIndex) throws SQLException {
-    if (gradeIndex < 0 || gradeIndex >= GRADE_BY_INDEX.length) {
+    if (connection == null
+        || accountId <= 0
+        || gradeIndex < 0
+        || gradeIndex >= GRADE_BY_INDEX.length) {
       throw new IllegalArgumentException("Invalid gradeIndex: " + gradeIndex);
     }
     String grade = GRADE_BY_INDEX[gradeIndex];
@@ -241,8 +279,11 @@ public final class L012CardEconomyGuard {
     if (duplicates <= 0) {
       throw new IllegalStateException("No duplicate cards available for grade " + grade);
     }
-    L012CardCatalog.trimDuplicateCardsByGrade(connection, accountId, grade);
     int yield = Math.multiplyExact(rule.disassembleYield(), duplicates);
+    if (yield <= 0) {
+      throw new IllegalStateException("Non-positive disassembleYield for grade " + grade);
+    }
+    L012CardCatalog.trimDuplicateCardsByGrade(connection, accountId, grade);
     PointBalance balance =
         L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), yield);
     return new DisassembleResult(grade, grade, duplicates, rule.track(), yield, balance);
@@ -286,7 +327,7 @@ public final class L012CardEconomyGuard {
       }
       tx.commit();
       return 0;
-    } catch (IllegalArgumentException | IllegalStateException rejected) {
+    } catch (IllegalArgumentException | IllegalStateException | ArithmeticException rejected) {
       return 1;
     }
   }
