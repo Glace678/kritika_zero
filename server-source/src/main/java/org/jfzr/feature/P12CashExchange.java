@@ -68,6 +68,8 @@ final class P12CashExchange {
 
   private record FailureState(int failures, long retryAfterMillis) {}
 
+  private static final int MAX_BUY_INFO_BODY_BYTES = 8;
+
   private P12CashExchange() {}
 
   static void ensureMetaSchema(P12WaveStateDao stateDao) {
@@ -129,7 +131,7 @@ final class P12CashExchange {
       return handleCashExchangeUnregister(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_CASH_EXCHANGE_BUY_INFO) {
-      return handleBuyInfoQuery(stateDao, characterId, overrides);
+      return handleBuyInfoQuery(stateDao, characterId, clientSession, packet, overrides);
     }
     if (opcode == OP_CASH_EXCHANGE_BUY_GOLD) {
       return handleCashExchangeBuyGold(stateDao, characterId, clientSession, packet, overrides);
@@ -166,7 +168,15 @@ final class P12CashExchange {
   }
 
   private static boolean handleBuyInfoQuery(
-      P12WaveStateDao stateDao, int characterId, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (!isValidBuyInfoPayload(clientSession, packet)) {
+      overrides.put("Result", 1);
+      return true;
+    }
     expireStaleOrders(stateDao, System.currentTimeMillis());
     double[] stats = stateDao.loadCashExchangeSummary(characterId, true);
     int orderCount = Math.max(0, (int) stats[0]);
@@ -178,6 +188,16 @@ final class P12CashExchange {
     overrides.put("Rate", bestRate);
     overrides.put("AverageRate", avgRate);
     return true;
+  }
+
+  private static boolean isValidBuyInfoPayload(Session clientSession, Packet packet) {
+    if (packet == null || packet.bodyLength() == 0) {
+      return true;
+    }
+    if (clientSession != null && clientSession.channel() == null) {
+      return packet.bodyLength() <= MAX_BUY_INFO_BODY_BYTES;
+    }
+    return EconomyEnvelope.body(clientSession, packet, 0, MAX_BUY_INFO_BODY_BYTES) != null;
   }
 
   private static int readRequestedPage(Session clientSession, Packet packet) {
