@@ -114,6 +114,29 @@ public final class CashPointJournal {
     }
   }
 
+  public static void refund(
+      Connection connection,
+      int opcode,
+      String requestKey,
+      long accountId,
+      String sourceName,
+      long cashRefund,
+      long boundRefund,
+      long cashAfter,
+      long boundAfter)
+      throws SQLException {
+    credit(
+        connection,
+        opcode,
+        requestKey,
+        accountId,
+        sourceName,
+        cashRefund,
+        boundRefund,
+        cashAfter,
+        boundAfter);
+  }
+
   public static void credit(
       Connection connection,
       int opcode,

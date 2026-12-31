@@ -382,10 +382,15 @@ final class P12CashShop {
       storageId = new PacketReader(packet.body()).u32();
     }
     long accountId = clientSession != null ? clientSession.accountId() : 0L;
-    boolean refunded = CashShopStore.cancelPurchase(stateDao, accountId, characterId, storageId);
-    overrides.put("Result", refunded ? 0 : 1);
-    if (refunded) {
-      overrides.put(P12StockSaveBridge.STOCK_CASH_SYNC_KEY, Boolean.TRUE);
+    CashShopStore.CancelOutcome outcome =
+        CashShopStore.cancelPurchaseWithBalance(stateDao, accountId, characterId, storageId);
+    overrides.put("Result", outcome.refunded() ? 0 : 1);
+    if (outcome.refunded()) {
+      sendDirectS2c(
+          clientSession,
+          new Packet(
+              FeaturePackets.OP_CASH_INFO,
+              FeaturePackets.cashInfo(outcome.cashAfter(), outcome.boundAfter())));
     }
   }
 
