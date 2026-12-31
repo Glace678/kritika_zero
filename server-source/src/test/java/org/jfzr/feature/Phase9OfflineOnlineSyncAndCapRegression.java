@@ -245,7 +245,8 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
             + "(9002,'Equip_SingleSlot',10,'GOLD','NORMAL',1,'YES',1,'EQUIP',0,100.0)");
     exec(
         db,
-        "INSERT INTO account(id,login) VALUES(1,'acc1'),(2,'acc2'),(3,'acc3'),(4,'acc4')");
+        "INSERT INTO account(id,login) VALUES"
+            + "(1,'acc1'),(2,'acc2'),(3,'acc3'),(4,'acc4'),(5,'acc5'),(6,'acc6'),(7,'acc7')");
     exec(
         db,
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES"
@@ -253,17 +254,27 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
             + "(12,2,0,'FullCapHero',10,60,2147483647),"
             + "(13,3,0,'NormalHero',10,60,5000),"
             + "(14,4,0,'FullBagHero',10,60,1000),"
-            + "(15,3,1,'AltHero',10,60,2000)");
+            + "(15,3,1,'AltHero',10,60,2000),"
+            + "(16,5,0,'RevokedHero',10,60,3000),"
+            + "(17,6,0,'SupersededHero',10,60,4000),"
+            + "(18,7,0,'LoadingGateHero',10,60,6000)");
     return db;
   }
 
   private static Session makeSession(
-      String id, EmbeddedChannel ch, long accountId, String account, int characterId) {
+      GameContext ctx,
+      String id,
+      EmbeddedChannel ch,
+      long accountId,
+      String account,
+      int characterId) {
     Session s = new Session(id, ch, Stage.GAME);
     s.accountId(accountId);
     s.account(account);
     s.characterId(characterId);
     s.playerSerial(characterId * 10);
+    s.villageEntry(true);
+    ctx.sessions().claimAccountOwnership(s);
     return s;
   }
 
@@ -272,7 +283,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
     long t0 = clock.epochSec;
     EmbeddedChannel chInit = new EmbeddedChannel();
     try {
-      Session sInit = makeSession("p9-near-init", chInit, 1L, "acc1", 11);
+      Session sInit = makeSession(ctx, "p9-near-init", chInit, 1L, "acc1", 11);
       Phase9GameplayRouter.onSessionActivated(ctx, sInit, null, clock);
       List<Packet> initFrames = drainPackets(chInit);
       check(initFrames.isEmpty(), "first-time init sends no gold or inventory sync packets");
@@ -284,7 +295,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
     clock.epochSec = t0 + 1800L; // 30 minutes = 300 theoretical gold, cap allows 47
     EmbeddedChannel ch = new EmbeddedChannel();
     try {
-      Session s = makeSession("p9-near-cap", ch, 1L, "acc1", 11);
+      Session s = makeSession(ctx, "p9-near-cap", ch, 1L, "acc1", 11);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
           scalar(db, "SELECT gold FROM game_character WHERE id=11") == 2147483647L,
@@ -348,7 +359,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
 
     EmbeddedChannel ch = new EmbeddedChannel();
     try {
-      Session s = makeSession("p9-full-cap", ch, 2L, "acc2", 12);
+      Session s = makeSession(ctx, "p9-full-cap", ch, 2L, "acc2", 12);
       check(
           Phase9GameplayRouter.handle(ctx, s, wirePacket(0x402B), null, clock),
           "full-cap first handle succeeds without rollback loop");
@@ -417,7 +428,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
 
     EmbeddedChannel ch = new EmbeddedChannel();
     try {
-      Session s = makeSession("p9-normal-switch", ch, 3L, "acc3", 13);
+      Session s = makeSession(ctx, "p9-normal-switch", ch, 3L, "acc3", 13);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
           scalar(db, "SELECT gold FROM game_character WHERE id=13") == 5300L,
@@ -477,7 +488,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
 
     EmbeddedChannel ch = new EmbeddedChannel();
     try {
-      Session s = makeSession("p9-fullbag", ch, 4L, "acc4", 14);
+      Session s = makeSession(ctx, "p9-fullbag", ch, 4L, "acc4", 14);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
           scalar(db, "SELECT gold FROM game_character WHERE id=14") == 1100L,
@@ -497,6 +508,131 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
     }
   }
 
+  private static void verifyRevokedSessionBlocked(
+      GameContext ctx, Database db, MutableClock clock) throws Exception {
+    long t0 = clock.epochSec;
+    try (Connection conn = db.open()) {
+      Phase9Offline.touchAndSettleOnSessionActive(conn, 16L, t0);
+    }
+    exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(16,'Material_LegacyGem',2)");
+    clock.epochSec = t0 + 1800L;
+
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try {
+      Session s = makeSession(ctx, "p9-revoked", ch, 5L, "acc5", 16);
+      s.revoke();
+      Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
+      check(
+          scalar(db, "SELECT gold FROM game_character WHERE id=16") == 3000L,
+          "revoked session does not mutate gold");
+      check(
+          scalar(db, "SELECT n FROM p9_goods WHERE owner=16 AND item='Material_LegacyGem'") == 2L,
+          "revoked session does not redeem p9_goods");
+      check(
+          Phase9GameplayRouter.sessionActiveSummary(s, 16) == null,
+          "revoked session does not populate sessionActiveSummary");
+      check(drainPackets(ch).isEmpty(), "revoked session emits zero outbound frames");
+    } finally {
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyInactiveOwnerBlocked(
+      GameContext ctx, Database db, MutableClock clock) throws Exception {
+    long t0 = clock.epochSec;
+    try (Connection conn = db.open()) {
+      Phase9Offline.touchAndSettleOnSessionActive(conn, 17L, t0);
+    }
+    exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(17,'Material_LegacyGem',2)");
+    clock.epochSec = t0 + 1800L;
+
+    EmbeddedChannel chOld = new EmbeddedChannel();
+    EmbeddedChannel chNew = new EmbeddedChannel();
+    try {
+      Session sOld = makeSession(ctx, "p9-old-owner", chOld, 6L, "acc6", 17);
+      Session sNew = makeSession(ctx, "p9-new-owner", chNew, 6L, "acc6", 17);
+      check(
+          !ctx.sessions().isActiveAccountOwner(sOld) && ctx.sessions().isActiveAccountOwner(sNew),
+          "new session takes over active account ownership");
+      Phase9GameplayRouter.onSessionActivated(ctx, sOld, null, clock);
+      check(
+          scalar(db, "SELECT gold FROM game_character WHERE id=17") == 4000L,
+          "superseded session does not mutate gold");
+      check(
+          scalar(db, "SELECT n FROM p9_goods WHERE owner=17 AND item='Material_LegacyGem'") == 2L,
+          "superseded session does not redeem p9_goods");
+      check(
+          Phase9GameplayRouter.sessionActiveSummary(sOld, 17) == null,
+          "superseded session does not populate sessionActiveSummary");
+      check(drainPackets(chOld).isEmpty(), "superseded session emits zero outbound frames");
+    } finally {
+      chOld.finishAndReleaseAll();
+      chNew.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLoadingGateBlocksThenRecovers(
+      GameContext ctx, Database db, MutableClock clock) throws Exception {
+    long t0 = clock.epochSec;
+    try (Connection conn = db.open()) {
+      Phase9Offline.touchAndSettleOnSessionActive(conn, 18L, t0);
+    }
+    exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(18,'Material_LegacyGem',2)");
+    clock.epochSec = t0 + 1800L;
+
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try {
+      Session s = makeSession(ctx, "p9-loading-gate", ch, 7L, "acc7", 18);
+      check(s.gate().open("test_loading") && s.gate().isOpen(), "loading gate opens for test");
+      Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
+      check(
+          scalar(db, "SELECT gold FROM game_character WHERE id=18") == 6000L,
+          "loading gate open blocks gold mutation");
+      check(
+          scalar(db, "SELECT n FROM p9_goods WHERE owner=18 AND item='Material_LegacyGem'") == 2L,
+          "loading gate open blocks p9_goods redemption");
+      check(
+          Phase9GameplayRouter.sessionActiveSummary(s, 18) == null,
+          "loading gate open does not write SESSION_SETTLEMENT cache");
+      List<Packet> blockedFrames = drainPackets(ch);
+      check(
+          blockedFrames.stream().noneMatch(p -> p.opcode() == OPCODE_GOLD_SYNC),
+          "loading gate open emits zero 0x2465 gold packets");
+      check(
+          blockedFrames.stream().noneMatch(p -> p.opcode() == OPCODE_INVENTORY_DEF),
+          "loading gate open emits zero 0xED8C inventory packets");
+
+      s.gate().close(s, null, "test_loading_done");
+      check(!s.gate().isOpen(), "loading gate closes cleanly");
+      Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
+      check(
+          scalar(db, "SELECT gold FROM game_character WHERE id=18") == 6300L,
+          "after loading gate closes, onSessionActivated grants 300 offline gold");
+      check(
+          scalar(
+                  db,
+                  "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+                      + "WHERE character_id=18 AND item_id='Material_LegacyGem'")
+              == 2L,
+          "after loading gate closes, onSessionActivated redeems Material_LegacyGem x2");
+      var summary = Phase9GameplayRouter.sessionActiveSummary(s, 18);
+      check(
+          summary != null
+              && summary.settlement().goldGranted() == 300L
+              && summary.redeemedGoodsCount() == 2,
+          "after loading gate closes, summary records goldGranted=300 and redeemedGoodsCount=2");
+      List<Packet> recoveredFrames = drainPackets(ch);
+      check(
+          recoveredFrames.stream().filter(p -> p.opcode() == OPCODE_GOLD_SYNC).count() == 1L,
+          "after loading gate closes, emits one 0x2465 gold sync packet");
+      check(
+          recoveredFrames.stream().filter(p -> p.opcode() == OPCODE_INVENTORY_DEF).count() == 1L,
+          "after loading gate closes, emits one 0xED8C inventory sync packet");
+    } finally {
+      ch.finishAndReleaseAll();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p9-offline-sync-cap-reg-");
     Path dbPath = dir.resolve("test.db");
@@ -509,6 +645,9 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
         verifyFullCapHandleNoLoop(ctx, db, clock);
         verifyNormalSyncAndCharacterSwitch(ctx, db, clock);
         verifyFullBagRollbackExcludesInventoryPush(ctx, db, clock);
+        verifyRevokedSessionBlocked(ctx, db, clock);
+        verifyInactiveOwnerBlocked(ctx, db, clock);
+        verifyLoadingGateBlocksThenRecovers(ctx, db, clock);
       }
     } finally {
       try (var walk = Files.walk(dir)) {

@@ -77,13 +77,21 @@ public final class Phase9GameplayRouter {
     onSessionActivated(ctx, clientSession, lane, Clock.systemUTC());
   }
 
+  private static boolean isSessionEligible(GameContext ctx, Session clientSession) {
+    return ctx != null
+        && clientSession != null
+        && !clientSession.isRevoked()
+        && ctx.sessions().isActiveAccountOwner(clientSession)
+        && !(clientSession.gate() != null && clientSession.gate().isOpen())
+        && clientSession.characterId() > 0;
+  }
+
   public static void onSessionActivated(
       GameContext ctx,
       Session clientSession,
       org.jfzr.admin.SqliteWriteBatchEngine lane,
       Clock clock) {
-    if (ctx == null
-        || clientSession == null
+    if (!isSessionEligible(ctx, clientSession)
         || !isEnabled()
         || !ctx.database().solo().enabled()
         || !WearSync.selected(ctx, clientSession)) {
@@ -111,13 +119,8 @@ public final class Phase9GameplayRouter {
       Packet inputPacket,
       org.jfzr.admin.SqliteWriteBatchEngine lane,
       Clock clock) {
-    if (ctx == null
-        || clientSession == null
+    if (!isSessionEligible(ctx, clientSession)
         || inputPacket == null
-        || clientSession.isRevoked()
-        || !ctx.sessions().isActiveAccountOwner(clientSession)
-        || (clientSession.gate() != null && clientSession.gate().isOpen())
-        || clientSession.characterId() <= 0
         || !isEnabled()
         || !Phase9Wire.supports(inputPacket.opcode())
         || !ctx.database().solo().enabled()) {
@@ -243,8 +246,7 @@ public final class Phase9GameplayRouter {
       Session clientSession,
       long owner,
       Phase9Offline.OnlineSessionSettlement result) {
-    if (ctx == null
-        || clientSession == null
+    if (!isSessionEligible(ctx, clientSession)
         || clientSession.characterId() != owner
         || !WearSync.selected(ctx, clientSession)) {
       return;
