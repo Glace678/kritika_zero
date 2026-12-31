@@ -82,6 +82,11 @@ public final class PhaseDEconomyRegression {
         System.out.println("PASS ordinary SQLite auction escrow checks=" + checks);
         return;
       }
+      if (args.length == 1 && "--dia-fee-ceil".equals(args[0])) {
+        testDiaFeeCeilingUnification();
+        System.out.println("PASS dia fee ceiling unification checks=" + checks);
+        return;
+      }
       org.jfzr.feature.TradeCurrencyOfferRegression.run(db);
       testTradeLifecycleAndSecurity(db);
       testTradeAnswerTargetAuthorization();
@@ -114,6 +119,7 @@ public final class PhaseDEconomyRegression {
       testMailReturnEscrowRolloverConservation();
       testOrdinaryMailMultiAssetDiaAndItemLedger();
       testCharacterDeleteEscrowGuardMailPurgeAndAuctionSkip();
+      testDiaFeeCeilingUnification();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -4027,5 +4033,133 @@ public final class PhaseDEconomyRegression {
       check(scalar(db, "SELECT count(*) FROM track2_mail WHERE id=99001") == 0L,
           "Scenario D: delete succeeds after returnUnclaimedPlayerMailForCharacter liquidation");
     }
+  }
+
+  private static void testDiaFeeCeilingUnification() throws Exception {
+    // 1. calculateDiaFee 边界与无溢出断言
+    check(TradeTransactionService.calculateDiaFee(0L) == 0L, "0 钻手续费为 0");
+    check(TradeTransactionService.calculateDiaFee(-1L) == 0L, "负数 -1 钻手续费为 0");
+    check(TradeTransactionService.calculateDiaFee(Long.MIN_VALUE) == 0L, "Long.MIN_VALUE 手续费为 0");
+    check(TradeTransactionService.calculateDiaFee(1L) == 1L, "1 钻手续费向上取整为 1");
+    check(TradeTransactionService.calculateDiaFee(19L) == 1L, "19 钻手续费向上取整为 1");
+    check(TradeTransactionService.calculateDiaFee(20L) == 1L, "20 钻手续费保持为 1");
+    check(TradeTransactionService.calculateDiaFee(21L) == 2L, "21 钻手续费向上取整为 2");
+    check(TradeTransactionService.calculateDiaFee(39L) == 2L, "39 钻手续费向上取整为 2");
+    check(TradeTransactionService.calculateDiaFee(40L) == 2L, "40 钻手续费保持为 2");
+    long expectedMaxFee = ((Long.MAX_VALUE - 1L) / 20L) + 1L;
+    check(TradeTransactionService.calculateDiaFee(Long.MAX_VALUE) == expectedMaxFee
+        && expectedMaxFee > 0L, "Long.MAX_VALUE 向上取整计税无溢出");
+    check(TradeTransactionService.calculateDiaFee(19L) + TradeTransactionService.calculateDiaFee(19L)
+        >= TradeTransactionService.calculateDiaFee(38L), "拆单后总税额不低于整单 5% 向上取整");
+
+    // 2. 主路径端到端结算（1 钻、19 钻、21 钻 + 1 钻双边）及双录账本守恒
+    Path dir = Files.createTempDirectory("jfzr-phase-d-dia-ceil-");
+    try (Database db = new Database(dir.resolve("live.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      TradeTransactionService svc = new TradeTransactionService(
+          db, java.time.Clock.systemUTC(), 0L);
+      assertLiveDiaCeilTrade(db, svc, 1L, 0L, 1L);
+      assertLiveDiaCeilTrade(db, svc, 19L, 0L, 1L);
+      assertLiveDiaCeilTrade(db, svc, 21L, 1L, 3L);
+      assertLiveDiaCeilTrade(db, svc, 39L, 0L, 2L);
+    }
+
+    // 3. 回退路径端到端结算（1 钻、19 钻、21 钻 + 19 钻双边）与 TradeJournal 守恒
+    try (Database db = new Database(dir.resolve("fallback.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        assertFallbackDiaCeilTrade(db, alice, bob, 1L, 0L, 1L);
+        assertFallbackDiaCeilTrade(db, alice, bob, 19L, 0L, 1L);
+        assertFallbackDiaCeilTrade(db, alice, bob, 21L, 19L, 3L);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void assertLiveDiaCeilTrade(
+      Database db, TradeTransactionService svc, long diaA, long diaB, long expectedFee)
+      throws Exception {
+    long aBefore = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    long bBefore = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+    long feeSysBefore = tableExists(db, "economy_system_account")
+        ? scalar(db, "SELECT COALESCE((SELECT balance FROM economy_system_account WHERE account='system:trade_fee'), 0)")
+        : 0L;
+    var opened = svc.beginTrade(1L, "Bob");
+    svc.answerTrade(2L, opened.tradeId(), true);
+    if (diaA > 0L) {
+      svc.putCurrencyOffer(1L, opened.tradeId(), 0L, diaA);
+    }
+    if (diaB > 0L) {
+      svc.putCurrencyOffer(2L, opened.tradeId(), 0L, diaB);
+    }
+    var first = svc.firstConfirm(1L, opened.tradeId(), svc.getSession(opened.tradeId()).version());
+    var settled = svc.secondConfirmAndSettle(2L, opened.tradeId(), first.version());
+    long feeA = TradeTransactionService.calculateDiaFee(diaA);
+    long feeB = TradeTransactionService.calculateDiaFee(diaB);
+    check("COMMITTED".equals(settled.status()) && settled.diaFee() == expectedFee,
+        "主路径交易 (" + diaA + "," + diaB + ") 结算成功且 diaFee=" + expectedFee);
+    long aAfter = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    long bAfter = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+    check(aAfter == aBefore - diaA + (diaB - feeB) && bAfter == bBefore - diaB + (diaA - feeA)
+        && (aBefore + bBefore) == (aAfter + bAfter + expectedFee),
+        "主路径交易 (" + diaA + "," + diaB + ") 双方净额与手续费守恒");
+    long feeSysAfter = scalar(db,
+        "SELECT COALESCE((SELECT balance FROM economy_system_account WHERE account='system:trade_fee'), 0)");
+    check(feeSysAfter - feeSysBefore == expectedFee,
+        "主路径交易 (" + diaA + "," + diaB + ") 双录系统手续费账户增量精确一致");
+    check(ledgerAccountNet(db, "trade:" + opened.tradeId()) == 0L,
+        "主路径交易 (" + diaA + "," + diaB + ") 双录托管账户尾数归零");
+  }
+
+  private static void assertFallbackDiaCeilTrade(
+      Database db, Session alice, Session bob, long diaA, long diaB, long expectedFee)
+      throws Exception {
+    long aBefore = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    long bBefore = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+    long feeSysBefore = tableExists(db, "economy_system_account")
+        ? scalar(db, "SELECT COALESCE((SELECT balance FROM economy_system_account WHERE account='system:trade_fee'), 0)")
+        : 0L;
+    dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+    dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+    if (diaA > 0L) {
+      check(dispatchResult(db, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(0, (int) diaA)) == 0,
+          "回退路径 Alice 放入 " + diaA + " 钻");
+    }
+    if (diaB > 0L) {
+      check(dispatchResult(db, bob, P12SocialService.OP_TRADE_PUT_GOLD, u32s(0, (int) diaB)) == 0,
+          "回退路径 Bob 放入 " + diaB + " 钻");
+    }
+    String tid = P12SocialService.currentTrade(1).tradeId();
+    int ver = fallbackOfferVersion(tid);
+    rewindFallbackOfferUpdatedMs(tid, 5000L);
+    check(dispatchResult(db, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(ver)) == 0,
+        "回退路径 (" + diaA + "," + diaB + ") 一确成功");
+    int lockedVer = fallbackOfferVersion(tid);
+    Map<String, Object> reply = dispatchFallback(
+        db, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(lockedVer));
+    long expectedGive = (diaA + diaB) - expectedFee;
+    check(((Number) reply.get("Result")).intValue() == 0,
+        "回退路径 (" + diaA + "," + diaB + ") 二确提交成功");
+    check(((Number) reply.get("DiaFee")).longValue() == expectedFee,
+        "回退路径 (" + diaA + "," + diaB + ") 回显 DiaFee=" + expectedFee);
+    check(((Number) reply.get("DiaToGive")).longValue() == expectedGive,
+        "回退路径 (" + diaA + "," + diaB + ") 回显 DiaToGive=" + expectedGive);
+    long feeA = TradeTransactionService.calculateDiaFee(diaA);
+    long feeB = TradeTransactionService.calculateDiaFee(diaB);
+    long aAfter = scalar(db, "SELECT dia FROM game_character WHERE id=1");
+    long bAfter = scalar(db, "SELECT dia FROM game_character WHERE id=2");
+    check(aAfter == aBefore - diaA + (diaB - feeB) && bAfter == bBefore - diaB + (diaA - feeA)
+        && (aBefore + bBefore) == (aAfter + bAfter + expectedFee),
+        "回退路径 (" + diaA + "," + diaB + ") StockTradeSettlement 扣税与钱包守恒");
+    long feeSysAfter = scalar(db,
+        "SELECT COALESCE((SELECT balance FROM economy_system_account WHERE account='system:trade_fee'), 0)");
+    check(feeSysAfter - feeSysBefore == expectedFee,
+        "回退路径 (" + diaA + "," + diaB + ") TradeJournal 系统手续费账户增量精确一致");
+    check(ledgerAccountNet(db, "trade:" + tid) == 0L,
+        "回退路径 (" + diaA + "," + diaB + ") TradeJournal 托管账户尾数归零");
   }
 }

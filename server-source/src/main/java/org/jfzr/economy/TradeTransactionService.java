@@ -91,7 +91,7 @@ public final class TradeTransactionService {
   }
 
   public static long calculateDiaFee(long diaAmount) {
-    return diaAmount <= 0L ? 0L : diaAmount / DIA_FEE_DIVISOR;
+    return diaAmount <= 0L ? 0L : ((diaAmount - 1L) / DIA_FEE_DIVISOR) + 1L;
   }
 
   public static void installSchema(Database db) throws Exception {
