@@ -150,9 +150,6 @@ public final class InventoryActionDao {
         return new Removal("INVALID_QUANTITY", row, row.count());
       }
       int remaining = row.count() - quantity;
-      if (remaining == 0) {
-        deleteItemAuxRowsInTx(connection, characterId, row.id());
-      }
       updateDiscardedStack(connection, remaining, row.id(), characterId, tab.number());
       tx.commit();
       return new Removal("SUCCESS", row, remaining);
@@ -224,8 +221,18 @@ public final class InventoryActionDao {
    */
   public static void deleteItemAuxRowsInTx(Connection connection, long characterId, long rowId)
       throws SQLException {
-    cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
+    for (String[] spec : AUX_BY_ID) {
+      if (TradeModels.tableExists(connection, spec[0])) {
+        execUpdate(connection, spec[1], rowId);
+      }
+    }
+    for (String[] spec : AUX_BY_OWNER) {
+      if (TradeModels.tableExists(connection, spec[0])) {
+        execUpdate(connection, spec[1], characterId, rowId);
+      }
+    }
     deleteEquipGivenNameRow(connection, characterId, rowId);
+    cleanupOrphanEquipGivenNamesInTx(connection, characterId);
   }
 
   private static void deleteEquipGivenNameRow(
@@ -257,30 +264,6 @@ public final class InventoryActionDao {
     try (PreparedStatement clean = connection.prepareStatement(deleteSql)) {
       clean.setLong(1, characterId);
       clean.setLong(2, fullSerial);
-      clean.executeUpdate();
-    }
-  }
-
-  private static void deleteAuxRowByKey(
-      Connection connection, String table, String sql, long rowId) throws SQLException {
-    if (!TradeModels.tableExists(connection, table)) {
-      return;
-    }
-    try (var clean = connection.prepareStatement(sql)) {
-      clean.setLong(1, rowId);
-      clean.executeUpdate();
-    }
-  }
-
-  private static void deleteBlessingRow(Connection connection, long characterId, long rowId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "solo_enhance_blessing")) {
-      return;
-    }
-    String sql = "DELETE FROM solo_enhance_blessing WHERE instance_id = ? AND character_id = ?";
-    try (var clean = connection.prepareStatement(sql)) {
-      clean.setLong(1, rowId);
-      clean.setLong(2, characterId);
       clean.executeUpdate();
     }
   }
@@ -499,18 +482,7 @@ public final class InventoryActionDao {
 
   private static void cleanupInventoryAuxTablesInTx(
       Connection connection, long characterId, long rowId) throws SQLException {
-    for (String[] spec : AUX_BY_ID) {
-      if (TradeModels.tableExists(connection, spec[0])) {
-        execUpdate(connection, spec[1], rowId);
-      }
-    }
-    for (String[] spec : AUX_BY_OWNER) {
-      if (TradeModels.tableExists(connection, spec[0])) {
-        execUpdate(connection, spec[1], characterId, rowId);
-      }
-    }
-    deleteEquipGivenNameRow(connection, characterId, rowId);
-    cleanupOrphanEquipGivenNamesInTx(connection, characterId);
+    deleteItemAuxRowsInTx(connection, characterId, rowId);
   }
 
   private static void cleanupOrphanEquipGivenNamesInTx(Connection connection, long characterId)

@@ -41,11 +41,13 @@ public final class MerchantRecoveryEnchantSocketRegression {
     Path tempDir = Files.createTempDirectory("jfzr-merchant-enchant-socket-");
     verifyWindowBuyBack(tempDir.resolve("window-buyback.db"), resource);
     verifyRotatedVaultRestore(tempDir.resolve("rotated-vault.db"), resource);
+    verifyEnchantOnlyAndSocketOnlyRestore(tempDir.resolve("enchant-or-socket.db"), resource);
+    verifyVaultDisabledCleansAllExtensionsNoOrphans(tempDir.resolve("vault-disabled.db"), resource);
     verifyLegacyMinimalSchemaCompatibility(tempDir.resolve("legacy-minimal.db"), resource);
-    verifyDefaultModeRetainsAttributes(tempDir.resolve("default-mode.db"), resource);
     System.out.println(
         "PASS MerchantRecoveryEnchantSocketRegression windowBuyBack=true "
-            + "rotatedRestore=true legacyCompat=true defaultModeRetained=true");
+            + "rotatedRestore=true enchantOrSocketRestore=true vaultDisabledNoOrphans=true "
+            + "legacyCompat=true");
   }
 
   private static void verifyWindowBuyBack(Path dbFile, Path resource) throws Exception {
@@ -139,27 +141,85 @@ public final class MerchantRecoveryEnchantSocketRegression {
     }
   }
 
-  private static void verifyDefaultModeRetainsAttributes(Path dbFile, Path resource) throws Exception {
+  private static void verifyEnchantOnlyAndSocketOnlyRestore(Path dbFile, Path resource)
+      throws Exception {
+    System.setProperty(FLAG, "true");
+    try (Database db = openSeededDb(dbFile, resource, true)) {
+      long enchantOnlyId = itemIdAt(db, 0, 5);
+      long socketOnlyId = itemIdAt(db, 0, 6);
+      seedExtraGear(db, 900L, 7, 200003L);
+      seedEnchantsOnly(db, enchantOnlyId);
+      seedSocketOnly(db, socketOnlyId);
+      seedEnchantsOnly(db, 900L);
+      seedSocketOnly(db, 900L);
+      byte[] enchantWire = encodeGearAt(db, 0, 5);
+      byte[] socketWire = encodeGearAt(db, 0, 6);
+      List<String> enchantsBefore = readEnchants(db, enchantOnlyId);
+      String socketBefore = readSocket(db, socketOnlyId);
+
+      TownShopSync.sell(db, OWNER, VENDOR, 0, 5, 1);
+      TownShopSync.sell(db, OWNER, VENDOR, 0, 6, 1);
+      require(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=?", enchantOnlyId) == 0,
+          "enchant-only gear enchants must be cleared on sell");
+      require(scalar(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE item_row_id=?", socketOnlyId) == 0,
+          "socket-only gear socket must be cleared on sell");
+      require(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=900") == 1,
+          "sibling enchant must remain untouched");
+      require(scalar(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE item_row_id=900") == 1,
+          "sibling socket must remain untouched");
+
+      long enchantTicket = scalar(db, "SELECT ticket FROM p14_salvage_recovery WHERE id=?", enchantOnlyId);
+      var vaultRestored = new MerchantRecoveryVault(db).restore(OWNER, enchantTicket);
+      require(vaultRestored.instance() == enchantOnlyId && vaultRestored.slot() == 5,
+          "enchant-only vault restore identity mismatch");
+      require(Arrays.equals(enchantWire, encodeGearAt(db, 0, 5)), "enchant-only wire mismatch");
+      require(enchantsBefore.equals(readEnchants(db, enchantOnlyId)), "enchant-only rows mismatch");
+
+      var buyBack = new BuyBackService(db);
+      long socketSaleTicket = buyBack.list(OWNER, VENDOR).getFirst().ticket();
+      var buyBackRestored = buyBack.restore(OWNER, VENDOR, socketSaleTicket);
+      require(buyBackRestored.instance() == socketOnlyId && buyBackRestored.slot() == 6,
+          "socket-only buyback restore identity mismatch");
+      require(Arrays.equals(socketWire, encodeGearAt(db, 0, 6)), "socket-only wire mismatch");
+      require(socketBefore.equals(readSocket(db, socketOnlyId)), "socket-only row mismatch");
+      require(scalar(db, "SELECT count(*) FROM p14_salvage_recovery") == 0,
+          "all recovery tickets must be cleared after restore");
+    } finally {
+      System.clearProperty(FLAG);
+    }
+  }
+
+  private static void verifyVaultDisabledCleansAllExtensionsNoOrphans(Path dbFile, Path resource)
+      throws Exception {
     System.clearProperty(FLAG);
     try (Database db = openSeededDb(dbFile, resource, true)) {
       long targetId = itemIdAt(db, 0, 5);
       long siblingId = itemIdAt(db, 0, 6);
       seedEnchantsAndSocket(db, targetId, siblingId);
-      byte[] wireBefore = encodeGearAt(db, 0, 5);
-      List<String> enchantsBefore = readEnchants(db, targetId);
-      String socketBefore = readSocket(db, targetId);
+      seedAllP12Extensions(db, targetId);
+      seedAllP12Extensions(db, siblingId);
 
       TownShopSync.sell(db, OWNER, VENDOR, 0, 5, 1);
-      require(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=?", targetId) == 2,
-          "default mode must not purge enchants");
-      require(scalar(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE item_row_id=?", targetId) == 1,
-          "default mode must not purge socket");
-
-      var buyBack = new BuyBackService(db);
-      long saleTicket = buyBack.list(OWNER, VENDOR).getFirst().ticket();
-      var restored = buyBack.restore(OWNER, VENDOR, saleTicket);
-      require(restored.instance() == targetId, "default mode buyback must reuse original id");
-      assertRestoredExact(db, targetId, wireBefore, enchantsBefore, socketBefore);
+      require(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=?", targetId) == 0,
+          "vault-disabled sell must not leave orphan enchants");
+      require(scalar(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE item_row_id=?", targetId) == 0,
+          "vault-disabled sell must not leave orphan socket");
+      require(scalar(db, "SELECT count(*) FROM p12_item_star_engrave WHERE item_row_id=?", targetId) == 0,
+          "vault-disabled sell must not leave orphan star engrave");
+      require(scalar(db, "SELECT count(*) FROM p12_item_star_engrave_pieces WHERE item_row_id=?", targetId) == 0,
+          "vault-disabled sell must not leave orphan star engrave pieces");
+      require(scalar(db, "SELECT count(*) FROM p12_base_status_state WHERE instance_id=?", targetId) == 0,
+          "vault-disabled sell must not leave orphan base status state");
+      require(scalar(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE instance_id=?", targetId) == 0,
+          "vault-disabled sell must not leave orphan dice reforge state");
+      require(scalar(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=?", siblingId) == 1,
+          "sibling enchant must remain untouched when vault disabled");
+      require(scalar(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE item_row_id=?", siblingId) == 1,
+          "sibling socket must remain untouched when vault disabled");
+      require(scalar(db, "SELECT count(*) FROM p12_item_star_engrave WHERE item_row_id=?", siblingId) == 1,
+          "sibling star engrave must remain untouched when vault disabled");
+      require(scalar(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE instance_id=?", siblingId) == 1,
+          "sibling dice reforge must remain untouched when vault disabled");
     }
   }
 
@@ -259,7 +319,60 @@ public final class MerchantRecoveryEnchantSocketRegression {
             secondary_jewel_id TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, item_row_id))
           """);
+      sql.execute("""
+          CREATE TABLE IF NOT EXISTS p12_item_star_engrave (
+            character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL,
+            star_level INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, item_row_id))
+          """);
+      sql.execute("""
+          CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces (
+            character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL,
+            piece_slot INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 0,
+            attempt_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, item_row_id, piece_slot))
+          """);
+      sql.execute("""
+          CREATE TABLE IF NOT EXISTS p12_base_status_state (
+            character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL,
+            base_status_id TEXT NOT NULL, current_value REAL NOT NULL DEFAULT 0,
+            increase_steps INTEGER NOT NULL DEFAULT 0, override_count INTEGER NOT NULL DEFAULT 0,
+            block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, instance_id))
+          """);
+      sql.execute("""
+          CREATE TABLE IF NOT EXISTS p12_dice_reforge_state (
+            character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL,
+            option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL,
+            reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, instance_id, option_slot))
+          """);
     }
+  }
+
+  private static void seedEnchantsOnly(Database db, long itemId) throws SQLException {
+    exec(db, """
+        INSERT INTO character_item_enchants(
+          character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,
+          increase_type,stat_value,relative_rate,market_product_id,applied_at)
+        VALUES(1,%d,0,'ENC_ONLY_01','Scroll_Atk_01','RARE','AttackPower','PLUS',33.0,0.0,0,1700000010)
+        """.formatted(itemId));
+  }
+
+  private static void seedSocketOnly(Database db, long itemId) throws SQLException {
+    exec(db, """
+        INSERT INTO p12_item_jewel_sockets(
+          character_id,item_row_id,socket_count,primary_socket_shape_id,
+          secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at)
+        VALUES(1,%d,1,'SHAPE_BLUE','','','',1700000110)
+        """.formatted(itemId));
+  }
+
+  private static void seedAllP12Extensions(Database db, long itemId) throws SQLException {
+    exec(db, "INSERT INTO p12_item_star_engrave VALUES(1,%d,4,1700000200)".formatted(itemId));
+    exec(db, "INSERT INTO p12_item_star_engrave_pieces VALUES(1,%d,0,1,3,1700000201)".formatted(itemId));
+    exec(db, "INSERT INTO p12_base_status_state VALUES(1,%d,'BASE_ATK',88.5,2,1,0,1700000202)".formatted(itemId));
+    exec(db, "INSERT INTO p12_dice_reforge_state VALUES(1,%d,0,'DICE_OPT_1',2,1700000203)".formatted(itemId));
   }
 
   private static void seedEnchantsAndSocket(Database db, long targetId, long siblingId) throws SQLException {
