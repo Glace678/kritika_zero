@@ -18,6 +18,7 @@ import java.util.Set;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TradeJournal;
+import org.jfzr.redteam.guards.L068_AuctionFeeGuard;
 import org.jfzr.util.SlotKey;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -82,8 +83,14 @@ final class StockTradeSettlement {
     if (goldA < 0L || goldB < 0L || diaA < 0L || diaB < 0L) {
       throw new BusinessRejectionException("Negative trade currency");
     }
-    long netDiaToB = diaA - (diaA / 20L);
-    long netDiaToA = diaB - (diaB / 20L);
+    long netDiaToB;
+    long netDiaToA;
+    try {
+      netDiaToB = L068_AuctionFeeGuard.settleBilateralDia(diaA).sellerNet();
+      netDiaToA = L068_AuctionFeeGuard.settleBilateralDia(diaB).sellerNet();
+    } catch (IllegalArgumentException invalidDia) {
+      throw new BusinessRejectionException(invalidDia.getMessage());
+    }
     long deltaGoldA;
     long deltaGoldB;
     long deltaDiaA;
