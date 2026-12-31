@@ -19,12 +19,12 @@ import org.slf4j.LoggerFactory;
 
 public final class L009MentorLoginHydrator {
   private static final Logger log = LoggerFactory.getLogger(L009MentorLoginHydrator.class);
-  private static volatile Clock clock = Clock.systemUTC();
+  private static volatile Clock clockOverride;
 
   private L009MentorLoginHydrator() {}
 
   public static void setClockForTest(Clock testClock) {
-    clock = testClock == null ? Clock.systemUTC() : testClock;
+    clockOverride = testClock;
   }
 
   public static boolean onCharacterOnline(GameContext ctx, Session session) {
@@ -57,7 +57,11 @@ public final class L009MentorLoginHydrator {
   private static L009MentorSnapshotEncoder.MentorSnapshot readOnlineSnapshot(
       P12WaveStateDao dao, Session session) {
     try {
-      long now = clock.instant().getEpochSecond();
+      Clock override = clockOverride;
+      long now =
+          override != null
+              ? override.instant().getEpochSecond()
+              : L009MentorBreakEngine.nowEpochSecond();
       return dao.runRead(
           conn -> {
             boolean hasBinding = L009MentorSnapshotEncoder.tableExists(conn, "p12_mentor_binding");

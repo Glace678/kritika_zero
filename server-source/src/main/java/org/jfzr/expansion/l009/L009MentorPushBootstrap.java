@@ -11,6 +11,7 @@ import java.util.Objects;
 import java.util.function.BiConsumer;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12FriendMentorService.MentorPushHook;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -44,6 +45,11 @@ public final class L009MentorPushBootstrap {
     log.info("[L009] 师徒推送钩子已装配 (0xDEE7/0xBCA0/0xEBEA)");
   }
 
+  public static void setPushHook(MentorPushHook hook) {
+    installedHook = hook;
+    P12FriendMentorService.setPushHook(hook);
+  }
+
   public static void uninstall() {
     installedHook = null;
     boundSessions = null;
@@ -51,23 +57,38 @@ public final class L009MentorPushBootstrap {
   }
 
   public static boolean isInstalled() {
-    return installedHook != null;
+    return installedHook != null || P12SocialService.hasSocialPacketPusher();
   }
 
   public static boolean isCharacterOnline(long characterId) {
-    SessionManager sessions = boundSessions;
-    if (sessions == null || characterId <= 0L) {
+    if (characterId <= 0L) {
       return false;
     }
-    return findOnlineGameSession(sessions, characterId) != null;
+    SessionManager sessions = boundSessions;
+    if (sessions != null) {
+      return findOnlineGameSession(sessions, characterId) != null;
+    }
+    if (characterId <= Integer.MAX_VALUE) {
+      return P12SocialService.socialPresenceLookup()
+          .findOnlineCharacter((int) characterId)
+          .isPresent();
+    }
+    return false;
   }
 
   public static void emitPush(long targetCharacterId, int s2cOpcode, Map<String, Object> fields) {
-    MentorPushHook hook = installedHook;
-    if (hook == null || targetCharacterId <= 0L) {
+    if (targetCharacterId <= 0L) {
       return;
     }
-    hook.push(targetCharacterId, s2cOpcode, fields == null ? Map.of() : fields);
+    Map<String, Object> safeFields = fields == null ? Map.of() : fields;
+    MentorPushHook hook = installedHook;
+    if (hook != null) {
+      hook.push(targetCharacterId, s2cOpcode, safeFields);
+      return;
+    }
+    if (P12SocialService.hasSocialPacketPusher() && targetCharacterId <= Integer.MAX_VALUE) {
+      dispatchViaSocialPusher((int) targetCharacterId, s2cOpcode, safeFields);
+    }
   }
 
   public static void pushBreakDenied(long requesterId, Map<String, Object> requesterTotalFields) {
@@ -80,6 +101,46 @@ public final class L009MentorPushBootstrap {
           requesterId,
           L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE,
           requesterTotalFields);
+    }
+  }
+
+  public static void pushBreakDenied(
+      long mentorId,
+      Map<String, Object> mentorTotalFields,
+      long apprenticeId,
+      Map<String, Object> apprenticeTotalFields,
+      long requesterId) {
+    if (requesterId > 0L) {
+      emitPush(
+          requesterId,
+          L009MentorSnapshotEncoder.OP_S2C_OPPONENT_MENTORING_BREAK_DENIED,
+          Map.of());
+    }
+    if (mentorId > 0L && mentorTotalFields != null) {
+      emitPush(
+          mentorId,
+          L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE,
+          mentorTotalFields);
+    }
+    if (apprenticeId > 0L && apprenticeId != mentorId && apprenticeTotalFields != null) {
+      emitPush(
+          apprenticeId,
+          L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE,
+          apprenticeTotalFields);
+    }
+  }
+
+  private static void dispatchViaSocialPusher(
+      int targetCharacterId, int s2cOpcode, Map<String, Object> fields) {
+    try {
+      byte[] payload = P12BinaryWireCodec.encodeS2c(s2cOpcode, fields).body();
+      P12SocialService.socialPacketPusher().pushToCharacter(targetCharacterId, s2cOpcode, payload);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[L009] 通过 SocialRuntimeBridge 推送师徒消息失败，已安全忽略 char={} op=0x{}: {}",
+          targetCharacterId,
+          Integer.toHexString(s2cOpcode).toUpperCase(),
+          failure.getMessage());
     }
   }
 
