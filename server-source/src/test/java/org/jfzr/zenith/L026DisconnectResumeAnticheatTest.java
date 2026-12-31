@@ -12,7 +12,10 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -29,9 +32,13 @@ import org.jfzr.data.Database;
 import org.jfzr.feature.zenith.EndlessRiftSessionService;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 
 public final class L026DisconnectResumeAnticheatTest {
   private static final double EPSILON = 1e-12;
+  private static final int GRID = 6;
+  private static final int[] DIR_DR = {-1, 0, 1, 0};
+  private static final int[] DIR_DC = {0, 1, 0, -1};
 
   private static void check(boolean ok, String msg) {
     if (!ok) {
@@ -175,7 +182,9 @@ public final class L026DisconnectResumeAnticheatTest {
     EndlessRiftSessionService rift = new EndlessRiftSessionService();
     rift.handleEnter(db, 204L, 55555L, 4001L);
     rift.handleProgressFloor(db, 204L, 1, false);
-    rift.handleProgressFloor(db, 204L, 1, true);
+    moveToBossCell(rift, db, 204L);
+    Packet clearResp = rift.handleProgressFloor(db, 204L, 1, true);
+    check(new PacketReader(clearResp.body()).u32() == 0L, "Character 204 floor 1 clear succeeded");
     var expected = rift.resumeRun(db, 204L).orElseThrow();
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=204");
 
@@ -278,6 +287,60 @@ public final class L026DisconnectResumeAnticheatTest {
     var resumed = rift.resumeRun(legacyDb, 301L).orElseThrow();
     check(resumed.floor() == 2 && resumed.seed() == 98765L,
         "Legacy active session resumes cleanly after ALTER TABLE migration");
+  }
+
+  private static void moveToBossCell(
+      EndlessRiftSessionService rift, Database db, long characterId) {
+    var state = rift.resumeRun(db, characterId).orElseThrow();
+    List<Integer> path = findShortestDoorPath(state.doorMasks(), state.currentCell(), state.bossCell());
+    check(!path.isEmpty(), "BFS must find a valid path to bossCell");
+    for (int dir : path) {
+      Packet step = rift.handlePacket(db, characterId,
+          new Packet(EndlessRiftSessionService.OP_RIFT_MOVE, new PacketWriter().u32(dir).toByteArray()));
+      check(new PacketReader(step.body()).u32() == 0L, "Legal BFS move must succeed: dir=" + dir);
+    }
+  }
+
+  private static List<Integer> findShortestDoorPath(byte[] doorMasks, int start, int target) {
+    int total = GRID * GRID;
+    int[] prevCell = new int[total];
+    int[] prevDir = new int[total];
+    Arrays.fill(prevCell, -1);
+    Arrays.fill(prevDir, -1);
+
+    ArrayDeque<Integer> queue = new ArrayDeque<>();
+    queue.add(start);
+    prevCell[start] = start;
+
+    while (!queue.isEmpty()) {
+      int cur = queue.removeFirst();
+      if (cur == target) {
+        break;
+      }
+      int r = cur / GRID;
+      int c = cur % GRID;
+      for (int dir = 0; dir < 4; dir++) {
+        if ((doorMasks[cur] & (1 << dir)) == 0) {
+          continue;
+        }
+        int next = (r + DIR_DR[dir]) * GRID + (c + DIR_DC[dir]);
+        if (prevCell[next] == -1) {
+          prevCell[next] = cur;
+          prevDir[next] = dir;
+          queue.add(next);
+        }
+      }
+    }
+
+    if (prevCell[target] == -1) {
+      return List.of();
+    }
+    List<Integer> dirs = new ArrayList<>();
+    for (int cur = target; cur != start; cur = prevCell[cur]) {
+      dirs.add(prevDir[cur]);
+    }
+    Collections.reverse(dirs);
+    return dirs;
   }
 
   private static void shiftUpdatedAt(Database db, long characterId, long deltaMs) throws Exception {

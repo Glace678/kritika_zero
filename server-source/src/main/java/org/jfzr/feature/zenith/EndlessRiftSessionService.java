@@ -1044,10 +1044,14 @@ public final class EndlessRiftSessionService {
         if (savedMaxCleared < 0 || savedMaxCleared > MAX_FLOOR) {
           throw new IllegalStateException("Invalid persisted max cleared rift floor: " + savedMaxCleared);
         }
+        int savedCell = rs.getInt(4);
+        FloorPhase savedPhase = parsePhase(rs.getString(6));
         MutableSession s = new MutableSession(characterId, rs.getLong(1), rs.getLong(2), savedFloor);
-        s.currentCell = Math.clamp(rs.getInt(4), 0, GRID * GRID - 1);
+        validatePersistedSessionState(savedFloor, savedMaxCleared, savedCell, savedPhase, s.bossCell);
+        s.currentCell = savedCell;
         s.maxClearedFloor = savedMaxCleared;
-        s.phase = parsePhase(rs.getString(6));
+        s.phase = savedPhase;
+        s.cleared = savedPhase == FloorPhase.FLOOR_CLEARED;
         s.pendingBlessings = parseCsv(rs.getString(7));
         long savedStartedAt = rs.getLong(9);
         s.startedAt = savedStartedAt > 0L ? savedStartedAt : updatedAt;
@@ -1057,6 +1061,29 @@ public final class EndlessRiftSessionService {
         replayDodgeHistory(s, rs.getString(12));
         return s;
       }
+    }
+  }
+
+  private static void validatePersistedSessionState(
+      int savedFloor, int savedMaxCleared, int savedCell, FloorPhase phase, int bossCell) {
+    int maxAllowedCleared = savedFloor < MAX_FLOOR ? savedFloor - 1 : MAX_FLOOR;
+    if (savedMaxCleared > maxAllowedCleared) {
+      throw new IllegalStateException(
+          "Inconsistent persisted rift floor progression: floor=" + savedFloor
+              + ", maxCleared=" + savedMaxCleared);
+    }
+    if (savedCell < 0 || savedCell >= GRID * GRID) {
+      throw new IllegalStateException("Invalid persisted rift cell: " + savedCell);
+    }
+    if (phase == FloorPhase.BOSS_READY && savedCell != bossCell) {
+      throw new IllegalStateException(
+          "Inconsistent persisted rift boss phase: cell=" + savedCell + ", bossCell=" + bossCell);
+    }
+    if (phase == FloorPhase.FLOOR_CLEARED
+        && (savedFloor != MAX_FLOOR || savedMaxCleared != MAX_FLOOR)) {
+      throw new IllegalStateException(
+          "Inconsistent persisted rift cleared phase: floor=" + savedFloor
+              + ", maxCleared=" + savedMaxCleared);
     }
   }
 
