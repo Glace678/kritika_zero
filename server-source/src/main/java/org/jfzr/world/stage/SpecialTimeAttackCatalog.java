@@ -102,6 +102,17 @@ public final class SpecialTimeAttackCatalog {
     return xmlRows;
   }
 
+  public boolean hasLoadedSources() {
+    return xmlRows + binaryRows > 0;
+  }
+
+  public void requireLoadedSources() {
+    if (!hasLoadedSources()) {
+      throw new IllegalStateException(
+          "SpecialTimeAttackInfo sources missing: neither XML nor binary database loaded");
+    }
+  }
+
   public List<Rule> eligibleNext(String currentRule, int level) {
     var rule = rules.get(currentRule);
     if (rule == null) {
@@ -110,7 +121,23 @@ public final class SpecialTimeAttackCatalog {
     return rule.next().stream().map(rules::get).filter(row -> row.condition().eligible(level)).toList();
   }
 
+  public static SpecialTimeAttackCatalog load(Path root, Path stageList) throws Exception {
+    return load(root, stageList, StageXml.newReader(), false);
+  }
+
+  public static SpecialTimeAttackCatalog loadStrict(Path root, Path stageList) throws Exception {
+    return load(root, stageList, StageXml.newReader(), true);
+  }
+
   static SpecialTimeAttackCatalog load(Path root, Path stageList, StageXml parser) throws Exception {
+    return load(root, stageList, parser, false);
+  }
+
+  static SpecialTimeAttackCatalog load(Path root, Path stageList, StageXml parser, boolean strict)
+      throws Exception {
+    if (root == null) {
+      throw new IllegalArgumentException("SpecialTimeAttackInfo root path must not be null");
+    }
     Path source = root.resolve("PreventLeave/SpecialTimeAttackInfo.xml");
     Path packed = stageList == null ? root.resolve("Sdb/SpecialTimeAttackInfo.db")
         : stageList.resolveSibling("SpecialTimeAttackInfo.db");
@@ -129,6 +156,10 @@ public final class SpecialTimeAttackCatalog {
       if (binary.isEmpty() || !xml.isEmpty() && !xml.equals(binary)) {
         throw new IllegalArgumentException("SpecialTimeAttackInfo sources disagree");
       }
+    }
+    if (strict && xml.isEmpty() && binary.isEmpty()) {
+      throw new IllegalStateException(
+          "Missing SpecialTimeAttackInfo sources: neither " + source + " nor " + packed + " exists");
     }
     return new SpecialTimeAttackCatalog(xml.isEmpty() ? binary : xml, xml.size(), binary.size());
   }
