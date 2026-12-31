@@ -896,13 +896,14 @@ final class P12CashShop {
     }
   }
 
-  static long readAccountVipBoostExpireMs(Connection conn, long accountId) throws SQLException {
+  static long readAccountVipExpireMs(
+      Connection conn, long accountId, boolean preferNobleTicket) throws SQLException {
     if (accountId <= 0L || !TradeModels.tableExists(conn, "account_vip")) {
       return 0L;
     }
     Set<String> cols = P12EntitlementCatalogGuard.loadColumns(conn, "account_vip");
     String targetCol = null;
-    if (cols.contains("noble_ticket_expire")) {
+    if (preferNobleTicket && cols.contains("noble_ticket_expire")) {
       targetCol = "noble_ticket_expire";
     } else if (cols.contains("membership_expire")) {
       targetCol = "membership_expire";
