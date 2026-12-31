@@ -275,6 +275,43 @@ public final class SpatialAoiGridUnitTest {
     }
   }
 
+  private static void verifyCrossTownDriftWithInvalidPositionOrClosedChannelRemoved() {
+    var manager = new SessionManager();
+    var scenes = new SpatialAoiGrid.Scenes();
+    Session v01Viewer = villageSession(manager, 41, 0f, 0f);
+    Session nullPosMover = villageSession(manager, 42, 30f, 0f);
+    Session closedMover = villageSession(manager, 43, 40f, 0f);
+    Session v02Viewer = villageSession(manager, 44, 35f, 0f);
+    v01Viewer.currentStage("V01");
+    nullPosMover.currentStage("V01");
+    closedMover.currentStage("V01");
+    v02Viewer.currentStage("V02");
+    try {
+      scenes.update(v01Viewer);
+      scenes.update(nullPosMover);
+      scenes.update(closedMover);
+      scenes.update(v02Viewer);
+      require(scenes.size() == 4, "expected 4 indexed sessions before edge drift");
+
+      nullPosMover.currentStage("V02");
+      nullPosMover.scenePosition(null);
+      closedMover.currentStage("V02");
+      ((EmbeddedChannel) closedMover.channel()).finishAndReleaseAll();
+
+      require(
+          scenes.candidates(v01Viewer, manager).isEmpty(),
+          "drifted peers with null position or closed channel must not be returned in V01");
+      require(
+          scenes.candidates(v02Viewer, manager).isEmpty(),
+          "drifted peers with null position or closed channel must not be migrated into V02");
+      require(
+          scenes.size() == 2,
+          "drifted peers with null position or closed channel must be removed, got size=" + scenes.size());
+    } finally {
+      closeAll(v01Viewer, nullPosMover, closedMover, v02Viewer);
+    }
+  }
+
   public static void main(String[] args) {
     verifyDefaultScaleRecallAndFiltering();
     verifyExplicitOneToOneScale();
@@ -284,6 +321,7 @@ public final class SpatialAoiGridUnitTest {
     verifyMatchesSpace();
     verifyMatchesSpaceContract();
     verifyCrossTownSpaceDriftFilteredAndSwept();
+    verifyCrossTownDriftWithInvalidPositionOrClosedChannelRemoved();
     System.out.println("SpatialAoiGridUnitTest OK");
   }
 }
