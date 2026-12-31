@@ -345,9 +345,16 @@ public final class BankSync {
   }
 
   public static Packet setBankGold(int category, long gold) {
+    if (gold > Integer.MAX_VALUE) {
+      log.warn(
+          "Clamping legacy bank gold above signed i32 max: category={}, gold={}",
+          category,
+          gold);
+    }
+    long clamped = Math.max(0L, Math.min(gold, Integer.MAX_VALUE));
     return new Packet(
         OP_SET_GOLD,
-        new PacketWriter().u32(category).u32(Math.min(gold, 0xFFFFFFFFL)).toByteArray());
+        new PacketWriter().u32(category).u32(clamped).toByteArray());
   }
 
   public static Packet setBankItem(
