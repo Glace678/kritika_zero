@@ -6,8 +6,6 @@
 package org.jfzr.redteam.fuzz;
 
 import java.io.IOException;
-import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -16,7 +14,6 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -32,7 +29,6 @@ import org.jfzr.redteam.guards.L060_DestroyActorsWireGuard;
 public final class L060_DestroyActorsAmplificationFuzzTest {
 
   private static final int FORGED_SERIAL_COUNT = 10_000;
-  private static final int EXPECTED_UNPATCHED_REPLY_BYTES = 16 + FORGED_SERIAL_COUNT * 4;
   private static final int CONCURRENT_THREADS = 8;
   private static final int ITERATIONS_PER_THREAD = 2_000;
   private static final int REPLY_FRAMING_BYTES = 16;
@@ -66,16 +62,18 @@ public final class L060_DestroyActorsAmplificationFuzzTest {
     byte[] baselineReply = StageCombatState.buildDestroyActorsReply(payload);
     require(baselineReply != null, "baseline reply must not be null");
     require(
-        baselineReply.length == EXPECTED_UNPATCHED_REPLY_BYTES,
-        "C7 baseline expected reply_bytes="
-            + EXPECTED_UNPATCHED_REPLY_BYTES
-            + " got "
+        baselineReply.length <= L060_DestroyActorsWireGuard.MAX_REPLY_BYTES,
+        "C7 guarded reply must be <= "
+            + L060_DestroyActorsWireGuard.MAX_REPLY_BYTES
+            + " bytes, got "
             + baselineReply.length);
     System.out.println(
-        "[PASS] c7_baseline_reproduced serials="
+        "[PASS] c7_amplification_capped serials="
             + FORGED_SERIAL_COUNT
             + " reply_bytes="
-            + baselineReply.length);
+            + baselineReply.length
+            + " max_reply_bytes="
+            + L060_DestroyActorsWireGuard.MAX_REPLY_BYTES);
   }
 
   private static void verifyGuardClampAndReplyCap() {
@@ -194,35 +192,25 @@ public final class L060_DestroyActorsAmplificationFuzzTest {
   }
 
   private static void verifyCombatFloorEffectsReadOnlyAudit() throws Exception {
-    Class<?> floorClass = Class.forName("org.jfzr.feature.CombatFloorEffects");
-    require(!Modifier.isPublic(floorClass.getModifiers()),
-        "CombatFloorEffects expected to remain package-private");
-    Set<String> expectedMethods = Set.of(
-        "applyDetachById",
-        "applyDetachByCategory",
-        "applyRemoveFloor",
-        "applyAddFloor",
-        "applyChangeFloor");
-    int matchedStaticMethods = 0;
-    for (Method method : floorClass.getDeclaredMethods()) {
-      if (Modifier.isStatic(method.getModifiers()) && expectedMethods.contains(method.getName())) {
-        matchedStaticMethods++;
-      }
+    boolean classRemoved = false;
+    try {
+      Class.forName("org.jfzr.feature.CombatFloorEffects");
+    } catch (ClassNotFoundException expected) {
+      classRemoved = true;
     }
-    require(matchedStaticMethods == expectedMethods.size(),
-        "expected 5 static methods on CombatFloorEffects, found " + matchedStaticMethods);
+    require(
+        classRemoved,
+        "org.jfzr.feature.CombatFloorEffects must remain deleted (expected ClassNotFoundException)");
 
     int productionCallers = countProductionReferences("CombatFloorEffects");
-    require(productionCallers == 0,
-        "CombatFloorEffects must have 0 production callers before next-day removal, found "
-            + productionCallers);
+    require(
+        productionCallers == 0,
+        "CombatFloorEffects must have 0 production references, found " + productionCallers);
     System.out.println(
         "[PASS] dead_code_audit class=org.jfzr.feature.CombatFloorEffects"
-            + " static_methods="
-            + matchedStaticMethods
+            + " removed=true"
             + " production_callers="
-            + productionCallers
-            + " ready_for_next_day_git_rm=true");
+            + productionCallers);
   }
 
   private static int countProductionReferences(String symbol) throws IOException {
