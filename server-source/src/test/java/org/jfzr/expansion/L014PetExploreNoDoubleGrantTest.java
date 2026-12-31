@@ -129,7 +129,8 @@ public final class L014PetExploreNoDoubleGrantTest {
               + "item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
               + "grade TEXT DEFAULT 'HIGH',durability REAL DEFAULT 100,"
               + "stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,"
-              + "tab INTEGER DEFAULT 0,option_choice TEXT DEFAULT '')");
+              + "tab INTEGER DEFAULT 0,option_choice TEXT DEFAULT '',"
+              + "expire_time TEXT DEFAULT '')");
       st.execute(
           "CREATE TABLE IF NOT EXISTS p9_explore_pet_binding("
               + "owner INTEGER NOT NULL,slot INTEGER NOT NULL,pet_id TEXT NOT NULL,"
@@ -216,6 +217,10 @@ public final class L014PetExploreNoDoubleGrantTest {
         "claimMode=-1 rejected");
     expectException(
         IllegalArgumentException.class,
+        () -> L014PetExploreRewardSettler.settleSlot(db, catalog, OWNER, NOW, 1, 3),
+        "claimMode=3 rejected");
+    expectException(
+        IllegalArgumentException.class,
         () -> L014PetExploreRewardSettler.settleSlot(db, catalog, OWNER, NOW, 1, 99),
         "claimMode=99 rejected");
 
@@ -225,10 +230,78 @@ public final class L014PetExploreNoDoubleGrantTest {
     check(goodsCount(db, TICKET_ITEM) == 3L, "invalid claimMode never deducts special ticket");
     check(inventoryCount(db, REWARD_SPECIAL) == 0L, "invalid claimMode grants no special reward");
 
+    // claimMode=1 (CLAIM_MODE_NORMAL_ALT) 走普通领取，绝不扣特殊票、不发特殊奖
+    long matBeforeAlt = inventoryCount(db, REWARD_MAT);
+    SettlementOutcome altNormal =
+        L014PetExploreRewardSettler.settleSlot(
+            db, catalog, OWNER, NOW, 1, L014PetExploreRewardSettler.CLAIM_MODE_NORMAL_ALT);
+    check(altNormal.normalRewards().size() == 1, "claimMode=1 grants normal reward");
+    check(altNormal.specialRewards().isEmpty(), "claimMode=1 grants no special reward");
+    check(inventoryCount(db, REWARD_MAT) == matBeforeAlt + 5L, "claimMode=1 adds normal reward");
+    check(goodsCount(db, TICKET_ITEM) == 3L, "claimMode=1 never deducts special ticket");
+    check(inventoryCount(db, REWARD_SPECIAL) == 0L, "claimMode=1 keeps special reward at 0");
+  }
+
+  private static void testInventoryTicketRespectsEquippedAndExpireTime(
+      Database db, StockPetExpeditions.Catalog catalog) throws Exception {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
-      st.execute("DELETE FROM p9_explore WHERE owner=1 AND slot=1");
-      st.execute("DELETE FROM p9_explore_pet_binding WHERE owner=1 AND slot=1");
+      RewardInventory.remove(conn, OWNER, FILLER_ITEM, 1);
+      st.execute("DELETE FROM p9_goods WHERE owner=1 AND item='" + TICKET_ITEM + "'");
+      // 插入已装备（equipped=1）与已过期（2020-01-01）的特殊票，均不可被扣除
+      st.execute(
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,stack_count,equipped,tab,expire_time)"
+              + " VALUES(1,100,10,9001,'" + TICKET_ITEM + "',5,1,2,'')");
+      st.execute(
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,stack_count,equipped,tab,expire_time)"
+              + " VALUES(1,101,11,9002,'" + TICKET_ITEM + "',5,0,2,'2020-01-01 00:00:00')");
+    }
+    insertReadyExplore(db, 1, 2, "Pet_L014");
+
+    expectException(
+        IllegalArgumentException.class,
+        () ->
+            L014PetExploreRewardSettler.settleSlot(
+                db, catalog, OWNER, NOW, 1, L014PetExploreRewardSettler.CLAIM_MODE_SPECIAL),
+        "claimMode=2 rejects when only equipped or expired tickets exist");
+
+    // 补充未装备且未过期的合法票（2030-01-01），claimMode=2 成功扣 2 张并发特殊奖
+    long specialBefore = inventoryCount(db, REWARD_SPECIAL);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,stack_count,equipped,tab,expire_time)"
+              + " VALUES(1,102,12,9003,'" + TICKET_ITEM + "',3,0,2,'2030-01-01 00:00:00')");
+    }
+    SettlementOutcome specialOk =
+        L014PetExploreRewardSettler.settleSlot(
+            db, catalog, OWNER, NOW, 1, L014PetExploreRewardSettler.CLAIM_MODE_SPECIAL);
+    check(specialOk.specialRewards().size() == 1, "claimMode=2 grants special reward with valid ticket");
+    check(
+        inventoryCount(db, REWARD_SPECIAL) == specialBefore + 1L,
+        "claimMode=2 special reward credited");
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_serial=9003")
+            == 1L,
+        "claimMode=2 deducted 2 from valid unequipped unexpired ticket stack");
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_serial=9001")
+            == 5L,
+        "equipped ticket row untouched");
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_serial=9002")
+            == 5L,
+        "expired ticket row untouched");
+
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_inventory WHERE item_serial IN (9001, 9002, 9003)");
     }
   }
 
@@ -339,6 +412,7 @@ public final class L014PetExploreNoDoubleGrantTest {
       testProbe4NoDoubleGrantOnRelog(db, game, catalog);
       testInvalidClaimModeRejected(db, catalog);
       testFullBagAtomicRollbackAndRetry(db, catalog);
+      testInventoryTicketRespectsEquippedAndExpireTime(db, catalog);
       testLegacyGoodsStillRedeemed(db, game);
     }
     testMinimalDatabaseFallback(dir, catalog);

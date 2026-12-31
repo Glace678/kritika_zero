@@ -42,8 +42,17 @@ public final class L014PetStorageService {
   public static final int PET_STORAGE_INFO_TYPE_TAG = OpcodeHash.hash16("Apple::PetStorageInfo");
   public static final int DEFAULT_TAB_CAPACITY = L014PetStorageInventoryGrant.DEFAULT_TAB_CAPACITY;
 
+  /**
+   * Explicit opt-in switch for experimental 4-field {@code Apple::PetStorageInfo} wire encoding.
+   * Disabled by default because {@code native_structured_schema.xml:49} confirms native writer
+   * {@code 005071d0} is not exported.
+   */
+  public static final String PROP_EXPERIMENTAL_0X9912_ENTRIES =
+      "jfzr.l014.petStorage.experimentalEntries";
+
   private static final int MAX_WIRE_ENTRIES = 65535;
   private static final String TABLE_PET_STORAGE = "p9_pet_storage";
+  private static final String CLAIM_SAVEPOINT = "l014_pet_storage_claim";
 
   public enum StorageStatus {
     OK(0),
@@ -150,11 +159,34 @@ public final class L014PetStorageService {
     return List.copyOf(entries);
   }
 
-  /** Encodes {@code 0x9912 UpdatePetStorage} per {@code p12_s2c_catalog.tsv:600}. */
+  /**
+   * Encodes {@code 0x9912 UpdatePetStorage} per {@code p12_s2c_catalog.tsv:604}.
+   *
+   * <p>Because {@code native_structured_schema.xml:49} confirms {@code Apple::PetStorageInfo}
+   * native writer ({@code 005071d0}) is not exported, production frames default to a protocol-safe
+   * empty array (matching {@code RolePlayerInfoNativeCodec} and {@code
+   * L013PartialCrestSnapshotBuilder}) unless {@link #PROP_EXPERIMENTAL_0X9912_ENTRIES} is
+   * explicitly enabled.
+   */
   public static Packet encodeUpdatePetStorage0x9912(List<StorageEntry> entries) {
+    return encodeUpdatePetStorage0x9912(
+        entries, Boolean.getBoolean(PROP_EXPERIMENTAL_0X9912_ENTRIES));
+  }
+
+  /**
+   * Encodes {@code 0x9912 UpdatePetStorage}, optionally enabling the experimental 4-field element
+   * encoding when {@code enableExperimentalEntries} is {@code true}.
+   */
+  public static Packet encodeUpdatePetStorage0x9912(
+      List<StorageEntry> entries, boolean enableExperimentalEntries) {
     List<StorageEntry> safeEntries = entries == null ? List.of() : entries;
     if (safeEntries.size() > MAX_WIRE_ENTRIES) {
       throw new IllegalArgumentException("PetStorageInfos exceeds wire limit: " + safeEntries.size());
+    }
+    if (!enableExperimentalEntries || safeEntries.isEmpty()) {
+      ContainerPayload emptyPayload = ContainerPayload.arrayOf(List.of(), 0);
+      return P12BinaryWireCodec.encodeS2c(
+          OP_UPDATE_PET_STORAGE, Map.of("PetStorageInfos", emptyPayload));
     }
     List<byte[]> encodedItems = new ArrayList<>(safeEntries.size());
     for (StorageEntry entry : safeEntries) {
@@ -246,17 +278,39 @@ public final class L014PetStorageService {
     if (safeCount <= 0) {
       return new ClaimResult(StorageStatus.QUANTITY_OVERFLOW, oid, receive, row.itemId(), 0);
     }
-    if (!deleteOwnedStorageRow(conn, owner, oid)) {
-      return new ClaimResult(StorageStatus.NOT_FOUND_OR_FORBIDDEN, oid, receive, "", 0);
-    }
-    if (receive) {
-      try {
-        L014PetStorageInventoryGrant.grantSingleLedger(conn, owner, row.itemId(), safeCount);
-      } catch (InventoryFullException full) {
-        return new ClaimResult(StorageStatus.INVENTORY_FULL, oid, true, row.itemId(), 0);
+    if (!receive) {
+      if (!deleteOwnedStorageRow(conn, owner, oid)) {
+        return new ClaimResult(StorageStatus.NOT_FOUND_OR_FORBIDDEN, oid, false, "", 0);
       }
+      return new ClaimResult(StorageStatus.OK, oid, false, row.itemId(), safeCount);
     }
-    return new ClaimResult(StorageStatus.OK, oid, receive, row.itemId(), safeCount);
+    execSavepoint(conn, "SAVEPOINT " + CLAIM_SAVEPOINT);
+    try {
+      L014PetStorageInventoryGrant.grantSingleLedger(conn, owner, row.itemId(), safeCount);
+      if (!deleteOwnedStorageRow(conn, owner, oid)) {
+        rollbackSavepoint(conn, CLAIM_SAVEPOINT);
+        return new ClaimResult(StorageStatus.NOT_FOUND_OR_FORBIDDEN, oid, true, "", 0);
+      }
+      execSavepoint(conn, "RELEASE SAVEPOINT " + CLAIM_SAVEPOINT);
+    } catch (InventoryFullException full) {
+      rollbackSavepoint(conn, CLAIM_SAVEPOINT);
+      return new ClaimResult(StorageStatus.INVENTORY_FULL, oid, true, row.itemId(), 0);
+    } catch (SQLException | RuntimeException ex) {
+      rollbackSavepoint(conn, CLAIM_SAVEPOINT);
+      throw ex;
+    }
+    return new ClaimResult(StorageStatus.OK, oid, true, row.itemId(), safeCount);
+  }
+
+  private static void execSavepoint(Connection conn, String sql) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static void rollbackSavepoint(Connection conn, String name) throws SQLException {
+    execSavepoint(conn, "ROLLBACK TO SAVEPOINT " + name);
+    execSavepoint(conn, "RELEASE SAVEPOINT " + name);
   }
 
   private static int countStorageRows(Connection conn, long owner) throws SQLException {

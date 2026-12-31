@@ -26,6 +26,7 @@ public final class L014PetMutexArbiter {
   private static final String TABLE_EXPLORE_BINDING = "p9_explore_pet_binding";
   private static final String TABLE_PET_INSTANCE = "p19_pet_instance";
   private static final String TABLE_SERVANT_RIDE = "p19_servant_ride_state";
+  private static final String TABLE_KRIPET_GROWTH = "p12_kripet_growth";
 
   public enum BusyReason {
     EXPEDITION,
@@ -130,16 +131,19 @@ public final class L014PetMutexArbiter {
     return Optional.empty();
   }
 
-  /** Pre-sale guard for {@code 0xFA1F} blocking expedition/summoned/riding pets on the slot. */
+  /** Pre-sale guard for {@code 0xFA1F} blocking expedition/summoned/riding pets on the pet tab. */
   public static void assertInventorySlotSellable(
       Connection conn, long characterId, int slotIndex) throws SQLException {
-    assertInventorySlotSellable(conn, characterId, -1, slotIndex);
+    if (conn == null || characterId <= 0L || slotIndex < 0) {
+      throw new IllegalArgumentException("Invalid inventory slot sell check arguments");
+    }
+    assertInventorySlotSellable(conn, characterId, resolvePetTab(conn), slotIndex);
   }
 
-  /** Tab-aware pre-sale guard for {@code 0xFA1F}. */
+  /** Tab-aware pre-sale guard for {@code 0xFA1F}; rejects negative {@code tabCategory}. */
   public static void assertInventorySlotSellable(
       Connection conn, long characterId, int tabCategory, int slotIndex) throws SQLException {
-    if (conn == null || characterId <= 0L || slotIndex < 0 || tabCategory < -1) {
+    if (conn == null || characterId <= 0L || slotIndex < 0 || tabCategory < 0) {
       throw new IllegalArgumentException("Invalid inventory slot sell check arguments");
     }
     if (!TradeModels.tableExists(conn, TABLE_INVENTORY)) {
@@ -148,11 +152,11 @@ public final class L014PetMutexArbiter {
     long accountId = resolveAccountId(conn, characterId);
     boolean hasTab = TradeModels.columnExists(conn, TABLE_INVENTORY, "tab");
     boolean hasSerial = TradeModels.columnExists(conn, TABLE_INVENTORY, "item_serial");
-    boolean filterTab = hasTab && tabCategory >= 0;
+    boolean hasEquipped = TradeModels.columnExists(conn, TABLE_INVENTORY, "equipped");
     int petTab = resolvePetTab(conn);
-    String sql = buildSlotQuerySql(hasTab, hasSerial, filterTab);
+    String sql = buildSlotQuerySql(hasTab, hasSerial, hasEquipped);
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      bindSlotQueryParams(ps, characterId, tabCategory, slotIndex, filterTab);
+      bindSlotQueryParams(ps, characterId, tabCategory, slotIndex, hasTab);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           String itemId = rs.getString(1);
@@ -178,6 +182,10 @@ public final class L014PetMutexArbiter {
     if (conn == null || characterId <= 0L || petIndex < 0) {
       throw new IllegalArgumentException("Invalid arguments for resolvePetRefByIndex");
     }
+    Optional<PetRef> fromKriPet = resolvePetFromKriPetGrowth(conn, characterId, petIndex);
+    if (fromKriPet.isPresent()) {
+      return fromKriPet;
+    }
     Optional<PetRef> fromInstance = resolvePetFromInstanceTable(conn, characterId, petIndex);
     return fromInstance.isPresent()
         ? fromInstance
@@ -198,8 +206,7 @@ public final class L014PetMutexArbiter {
     if (!TradeModels.tableExists(conn, TABLE_CHARACTER)) {
       throw new IllegalArgumentException("Missing game_character table");
     }
-    String sql =
-        "SELECT account_id FROM " + TABLE_CHARACTER + " WHERE id = ?" + activeCharacterClause(conn, "");
+    String sql = "SELECT account_id FROM " + TABLE_CHARACTER + " WHERE id = ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -253,8 +260,11 @@ public final class L014PetMutexArbiter {
       return Optional.empty();
     }
     boolean hasPetId = TradeModels.columnExists(conn, TABLE_EXPLORE_BINDING, "pet_id");
+    if (petSerial <= 0L && !hasPetId) {
+      return Optional.empty();
+    }
     String sql = buildAccountBusySql(
-        TABLE_EXPLORE_BINDING, ownerCol, hasPetId ? "pet_id" : null, "pet_serial", null, conn);
+        TABLE_EXPLORE_BINDING, ownerCol, hasPetId ? "pet_id" : null, "pet_serial", null, petSerial > 0L);
     return executeBusyQuery(conn, sql, accountId, petId, petSerial, hasPetId, BusyReason.EXPEDITION);
   }
 
@@ -264,7 +274,7 @@ public final class L014PetMutexArbiter {
       return Optional.empty();
     }
     String sql = buildAccountBusySql(
-        TABLE_PET_INSTANCE, "character_id", "pet_id", "pet_serial", "t.summoned = 1", conn);
+        TABLE_PET_INSTANCE, "character_id", "pet_id", "pet_serial", "t.summoned = 1", petSerial > 0L);
     return executeBusyQuery(conn, sql, accountId, petId, petSerial, true, BusyReason.SUMMONED);
   }
 
@@ -274,43 +284,83 @@ public final class L014PetMutexArbiter {
       return Optional.empty();
     }
     String sql = buildAccountBusySql(
-        TABLE_SERVANT_RIDE, "character_id", "servant_id", "servant_serial", "t.riding = 1", conn);
+        TABLE_SERVANT_RIDE, "character_id", "servant_id", "servant_serial", "t.riding = 1", petSerial > 0L);
     return executeBusyQuery(conn, sql, accountId, petId, petSerial, true, BusyReason.RIDING);
   }
 
   private static String buildAccountBusySql(
-      String table, String charCol, String idCol, String serialCol, String extraPred, Connection conn)
-      throws SQLException {
+      String table,
+      String charCol,
+      String idCol,
+      String serialCol,
+      String extraPred,
+      boolean hasPositiveSerial) {
     String idSelect = idCol != null ? "t." + idCol : "''";
-    String matchExpr = idCol != null
-        ? "((? <> '' AND t." + idCol + " = ?) OR (? > 0 AND t." + serialCol + " = ?))"
-        : "(? > 0 AND t." + serialCol + " = ?)";
+    String matchExpr;
+    if (hasPositiveSerial) {
+      matchExpr =
+          idCol != null
+              ? "(t."
+                  + serialCol
+                  + " = ? OR (COALESCE(t."
+                  + serialCol
+                  + ", 0) <= 0 AND ? <> '' AND t."
+                  + idCol
+                  + " = ?))"
+              : "(t." + serialCol + " = ?)";
+    } else {
+      matchExpr = "(? <> '' AND t." + idCol + " = ?)";
+    }
     String extra = extraPred != null ? " AND " + extraPred : "";
-    return "SELECT t." + charCol + ", " + idSelect + ", t." + serialCol
-        + " FROM " + table + " t JOIN " + TABLE_CHARACTER + " gc ON gc.id = t." + charCol
-        + " WHERE gc.account_id = ?" + activeCharacterClause(conn, "gc.") + extra
-        + " AND " + matchExpr + " LIMIT 1";
+    return "SELECT t."
+        + charCol
+        + ", "
+        + idSelect
+        + ", t."
+        + serialCol
+        + " FROM "
+        + table
+        + " t JOIN "
+        + TABLE_CHARACTER
+        + " gc ON gc.id = t."
+        + charCol
+        + " WHERE gc.account_id = ?"
+        + extra
+        + " AND "
+        + matchExpr
+        + " LIMIT 1";
   }
 
   private static Optional<BusyState> executeBusyQuery(
-      Connection conn, String sql, long accountId, String petId, long petSerial,
-      boolean bindPetId, BusyReason reason) throws SQLException {
+      Connection conn,
+      String sql,
+      long accountId,
+      String petId,
+      long petSerial,
+      boolean bindPetId,
+      BusyReason reason)
+      throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       int idx = 1;
       ps.setLong(idx++, accountId);
-      if (bindPetId) {
+      if (petSerial > 0L) {
+        ps.setLong(idx++, petSerial);
+        if (bindPetId) {
+          ps.setString(idx++, petId);
+          ps.setString(idx, petId);
+        }
+      } else if (bindPetId) {
         ps.setString(idx++, petId);
-        ps.setString(idx++, petId);
+        ps.setString(idx, petId);
       }
-      ps.setLong(idx++, petSerial);
-      ps.setLong(idx, petSerial);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return Optional.empty();
         }
         String matchedId = rs.getString(2);
         return Optional.of(
-            new BusyState(reason, accountId, rs.getLong(1), matchedId == null ? "" : matchedId, rs.getLong(3)));
+            new BusyState(
+                reason, accountId, rs.getLong(1), matchedId == null ? "" : matchedId, rs.getLong(3)));
       }
     }
   }
@@ -324,18 +374,21 @@ public final class L014PetMutexArbiter {
         : null;
   }
 
-  private static String activeCharacterClause(Connection conn, String alias) throws SQLException {
-    return TradeModels.columnExists(conn, TABLE_CHARACTER, "delete_at")
-        ? " AND " + alias + "delete_at IS NULL"
-        : "";
-  }
-
-  private static String buildSlotQuerySql(boolean hasTab, boolean hasSerial, boolean filterTab) {
+  private static String buildSlotQuerySql(boolean hasTab, boolean hasSerial, boolean hasEquipped) {
     String serialExpr = hasSerial ? "COALESCE(item_serial, 0)" : "0";
     String tabExpr = hasTab ? "tab" : "-1";
-    String tabClause = filterTab ? " AND tab = ?" : "";
-    return "SELECT item_id, " + serialExpr + ", " + tabExpr
-        + " FROM " + TABLE_INVENTORY + " WHERE character_id = ?" + tabClause + " AND slot_index = ?";
+    String tabClause = hasTab ? " AND tab = ?" : "";
+    String equippedClause = hasEquipped ? " AND equipped = 0" : "";
+    return "SELECT item_id, "
+        + serialExpr
+        + ", "
+        + tabExpr
+        + " FROM "
+        + TABLE_INVENTORY
+        + " WHERE character_id = ?"
+        + tabClause
+        + " AND slot_index = ?"
+        + equippedClause;
   }
 
   private static void bindSlotQueryParams(
@@ -396,6 +449,66 @@ public final class L014PetMutexArbiter {
     }
   }
 
+  private static Optional<PetRef> resolvePetFromKriPetGrowth(
+      Connection conn, long characterId, int petIndex) throws SQLException {
+    if (!TradeModels.tableExists(conn, TABLE_KRIPET_GROWTH)
+        || !TradeModels.columnExists(conn, TABLE_KRIPET_GROWTH, "character_id")
+        || !TradeModels.columnExists(conn, TABLE_KRIPET_GROWTH, "pet_index")) {
+      return Optional.empty();
+    }
+    boolean hasSerial = TradeModels.columnExists(conn, TABLE_KRIPET_GROWTH, "pet_serial");
+    boolean hasPetId = TradeModels.columnExists(conn, TABLE_KRIPET_GROWTH, "pet_id");
+    String selectCols =
+        (hasSerial ? "COALESCE(pet_serial, 0)" : "0") + ", " + (hasPetId ? "COALESCE(pet_id, '')" : "''");
+    String sql =
+        "SELECT "
+            + selectCols
+            + " FROM "
+            + TABLE_KRIPET_GROWTH
+            + " WHERE character_id = ? AND pet_index = ? LIMIT 1";
+    boolean rowExists;
+    long serial = 0L;
+    String petId = "";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, petIndex);
+      try (ResultSet rs = ps.executeQuery()) {
+        rowExists = rs.next();
+        if (rowExists) {
+          serial = rs.getLong(1);
+          String rawId = rs.getString(2);
+          petId = rawId == null ? "" : rawId.trim();
+        }
+      }
+    }
+    if (!rowExists) {
+      return Optional.empty();
+    }
+    if (serial > 0L || !petId.isEmpty()) {
+      String effectiveId =
+          !petId.isEmpty() ? petId : resolveEffectivePetId(conn, "", serial);
+      return Optional.of(new PetRef(serial, effectiveId));
+    }
+    int ordinal = 0;
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT count(*) FROM "
+                + TABLE_KRIPET_GROWTH
+                + " WHERE character_id = ? AND pet_index < ?")) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, petIndex);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          ordinal = rs.getInt(1);
+        }
+      }
+    }
+    Optional<PetRef> byOrdinal = resolvePetFromInstanceTable(conn, characterId, ordinal);
+    return byOrdinal.isPresent()
+        ? byOrdinal
+        : resolvePetFromInventoryTab(conn, characterId, petIndex);
+  }
+
   private static Optional<PetRef> resolvePetFromInstanceTable(
       Connection conn, long characterId, int petIndex) throws SQLException {
     if (!TradeModels.tableExists(conn, TABLE_PET_INSTANCE)) {
@@ -425,9 +538,11 @@ public final class L014PetMutexArbiter {
       return Optional.empty();
     }
     int petTab = resolvePetTab(conn);
+    boolean hasEquipped = TradeModels.columnExists(conn, TABLE_INVENTORY, "equipped");
     String sql =
         "SELECT item_serial, item_id FROM " + TABLE_INVENTORY
             + " WHERE character_id = ? AND tab IN (?, ?) AND slot_index = ? AND item_serial > 0"
+            + (hasEquipped ? " AND equipped = 0" : "")
             + " ORDER BY CASE WHEN tab = ? THEN 0 ELSE 1 END, id LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);

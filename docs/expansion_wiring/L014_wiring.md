@@ -140,8 +140,8 @@ if (L014PetitionPacketHandler.tryHandle(ctx, clientSession, inputPacket)) {
 
 - `server-source/src/main/java/org/jfzr/expansion/l014/L014PetExploreRewardSettler.java`
   - `grantCatalogReward(Connection, long, StockPetExpeditions.Reward)`：优先检测 `character_inventory`、`ItemInfo`、`inventory_tab_map` 是否就绪；就绪时**仅调用** `RewardInventory.give` 直接入包，**严禁再写 `p9_goods`**；仅当极简测试库缺失背包/物品表时回退写 `p9_goods`。
-  - `validateClaimMode(int claimMode)`：严格校验 `claimMode ∈ {0, 1}`，拒绝 `-1`、`99` 等非法值。
-  - `settleSlot(Database, StockPetExpeditions.Catalog, long, long, int, int)`：在单次 `WriteTxn.withFiveSecondWait` 事务内原子完成探险槽位核销、特殊券扣除与奖励入包；满包抛出 `RewardInventory.Full` 时整体回滚，不扣槽位、不扣券、不发部分奖励。
+  - `validateClaimMode(int claimMode)`：严格校验 `claimMode ∈ {0, 1, 2}`（`0`/`1` 为普通领取、`2` 为特殊票领取，与 `Phase9PetExpeditionLedger` 对齐），拒绝 `-1`、`3`、`99` 等非法值。
+  - `settleSlot(Database, StockPetExpeditions.Catalog, long, long, int, int)`：在单次 `WriteTxn.withFiveSecondWait` 事务内执行 `InventorySerialAllocator.ensureSchema` 并原子完成探险槽位核销、特殊券扣除（校验 `equipped = 0` 与 `expire_time` 未过期）与奖励入包；满包抛出 `RewardInventory.Full` 时整体回滚，不扣槽位、不扣券、不发部分奖励。
 - `server-source/src/test/java/org/jfzr/expansion/L014PetExploreNoDoubleGrantTest.java`
   - 完整覆盖 Probe 4 重登不翻倍、`claimMode=-1/99` 拒绝、满包原子回滚与清包重试、历史 `p9_goods` 兼容兑现及极简库回退。
 
@@ -164,7 +164,7 @@ import org.jfzr.expansion.l014.L014PetExploreRewardSettler;
   }
 ```
 
-> 可选同步加固：在 `settleSlotRewards` 入口增加 `L014PetExploreRewardSettler.validateClaimMode(claimMode);`（若协议层仍使用 `CLAIM_MODE_SPECIAL = 2`，需先在路由层归一化为 `0/1` 后再传入）。
+> 可选同步加固：在 `settleSlotRewards` 入口直接调用 `L014PetExploreRewardSettler.validateClaimMode(claimMode);`（已与原版 `CLAIM_MODE_NORMAL = 0`、`CLAIM_MODE_NORMAL_ALT = 1`、`CLAIM_MODE_SPECIAL = 2` 完全对齐，无需额外归一化）。
 
 ## 4. 历史数据与回滚说明
 
@@ -215,7 +215,7 @@ LC_ALL=C.UTF-8 java -Xmx512m \
 | --- | --- | --- |
 | `server-source/src/main/java/org/jfzr/feature/Phase9WirePetGarden.java:352-379` | `claimPetStorage`（`0xDF8A`）未校验 `oid > 0` 与 `rewardReceive ∈ {0, 1}`、直接 `(int) one(...)` 存在整型截断风险，且仅写入 `p9_goods` 未直发 `character_inventory` | 委托 `L014PetStorageService.deleteOrClaimStorage0xDF8AInTx(connection, ctx.owner, request.oid(0), request.i(1))`；回复包按 `L014PetStorageService.encodeDeletePetStorageReply0x911E(...)` 编码，并在成功后追加推送 `L014PetStorageService.encodeUpdatePetStorage0x9912(listStorageEntries(...))` |
 | `server-source/src/main/java/org/jfzr/feature/Phase9PetExpeditionLedger.java:277` | `0x54C1` 领取仅判断 `claimMode != 0`，未对 `claimMode` 做白名单校验；满包/离线结算时缺乏保管箱入库上限管控 | 入口处先调用 `L014PetStorageService.validateClaimMode(claimMode)`；需转入保管箱时调用 `L014PetStorageService.enqueueStorageReward(connection, owner, itemId, count, game.root)` 并检查 `StorageStatus.STORAGE_FULL` |
-| `server-source/src/main/java/org/jfzr/protocol/RolePlayerInfoNativeCodec.java:345` | 角色登录包 `PetStorageInfos` 恒为空数组，客户端无法获知既有保管箱条目 | 角色进入城镇/登录同步后，查询 `L014PetStorageService.listStorageEntries(conn, characterId)` 并通过会话发送 `L014PetStorageService.encodeUpdatePetStorage0x9912(entries)` |
+| `server-source/src/main/java/org/jfzr/protocol/RolePlayerInfoNativeCodec.java:345` | 角色登录包 `PetStorageInfos` 恒为空数组，`native_structured_schema.xml:49` 确认 `Apple::PetStorageInfo` 原生 writer (`005071d0`) 未导出 | 默认生产帧 `L014PetStorageService.encodeUpdatePetStorage0x9912(entries)` 仅下发协议安全空数组（与 `RolePlayerInfoNativeCodec` / `L013PartialCrestSnapshotBuilder` 一致）；实验性 4 字段编码隔离在显式开关 `enableExperimentalEntries = true` / `-Djfzr.l014.petStorage.experimentalEntries=true` 后，**待逆向确认 `Apple::PetStorageInfo` 原生布局后方可启用** |
 
 ## 3. 挂载后回归验证命令
 

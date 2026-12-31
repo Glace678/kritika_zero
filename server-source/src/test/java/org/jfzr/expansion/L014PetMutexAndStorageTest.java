@@ -51,11 +51,14 @@ public final class L014PetMutexAndStorageTest {
       L014PetStorageService.ensureSchema(db);
 
       testCrossCharacterAccountExpeditionMutex(db);
+      testSameSpeciesDifferentSerialAndSoftDeleteMutex(db);
       testCollectionZeroSerialFallbackOnNewInstance(db);
       testMutationAndSellableSlotBlocking(db);
       testResolvePetSerialByIndexAndBusyGuard(db);
+      testKriPetGrowthIndexMapping(db);
       testStorageEnqueueValidationAndMaxLimit(db);
       testDeleteOrClaim0xDF8AValidationAndSingleLedger(db);
+      testProductionSchemaClaim0xDF8AAndSavepointFullBagRollback(tempDir);
       testConcurrentDoubleClaim0xDF8A(db);
       testWireRoundTrip0x9912And0x911E();
     }
@@ -150,6 +153,36 @@ public final class L014PetMutexAndStorageTest {
     }
   }
 
+  private static void testSameSpeciesDifferentSerialAndSoftDeleteMutex(Database db)
+      throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      // 同账号两只同 pet_id ('Pet_Phoenix') 但不同 pet_serial (51001 远征, 51002 空闲)
+      st.execute("INSERT INTO p9_explore_pet_binding VALUES(1001, 0, 'Pet_Phoenix', 51001, 0)");
+
+      // 51001 自身必须被拦截
+      expectMutexViolation(
+          () -> L014PetMutexArbiter.assertPetIdleForMutation(conn, CHAR_A2, "Pet_Phoenix", 51001L),
+          BusyReason.EXPEDITION,
+          "same-species busy serial=51001 blocked");
+
+      // 同类另一只不同 serial=51002 绝不能误锁
+      L014PetMutexArbiter.assertPetIdleForMutation(conn, CHAR_A2, "Pet_Phoenix", 51002L);
+      assertions++;
+
+      // 软删 CHAR_A1（delete_at 非空）后，其残留远征绑定仍必须拦截同账号 CHAR_A2
+      st.execute("UPDATE game_character SET delete_at = '2026-01-01 00:00:00' WHERE id = 1001");
+      expectMutexViolation(
+          () -> L014PetMutexArbiter.assertPetIdleForMutation(conn, CHAR_A2, "Pet_Phoenix", 51001L),
+          BusyReason.EXPEDITION,
+          "soft-deleted character residual expedition binding still blocks sibling character");
+
+      // 恢复 CHAR_A1 状态并清理绑定
+      st.execute("UPDATE game_character SET delete_at = NULL WHERE id = 1001");
+      st.execute("DELETE FROM p9_explore_pet_binding");
+    }
+  }
+
   private static void testCollectionZeroSerialFallbackOnNewInstance(Database db) throws Exception {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
@@ -215,6 +248,25 @@ public final class L014PetMutexAndStorageTest {
       L014PetMutexArbiter.assertInventorySlotSellable(conn, CHAR_A1, 6, 0);
       L014PetMutexArbiter.assertInventorySlotSellable(conn, CHAR_A1, 2, 2);
       assertions += 2;
+
+      // 5) 禁止 tabCategory = -1 跨页签查询
+      boolean negativeTabRejected = false;
+      try {
+        L014PetMutexArbiter.assertInventorySlotSellable(conn, CHAR_A1, -1, 0);
+      } catch (IllegalArgumentException expected) {
+        negativeTabRejected = true;
+      }
+      check(negativeTabRejected, "assertInventorySlotSellable rejects tabCategory=-1");
+
+      // 6) equipped = 1 的已装备行不触发售卖拦截
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_index, item_serial, item_id, stack_count, equipped, tab)"
+              + " VALUES(1001, 5, 70099, 'Pet_Phoenix', 1, 1, 6)");
+      st.execute("INSERT INTO p9_explore_pet_binding VALUES(1001, 1, 'Pet_Phoenix', 70099, 0)");
+      L014PetMutexArbiter.assertInventorySlotSellable(conn, CHAR_A1, 6, 5);
+      assertions++;
+      st.execute("DELETE FROM p9_explore_pet_binding WHERE slot = 1");
+      st.execute("DELETE FROM character_inventory WHERE item_serial = 70099");
     }
   }
 
@@ -243,6 +295,28 @@ public final class L014PetMutexAndStorageTest {
           "resolved petIndex hits 64-bit expedition binding");
 
       st.execute("DELETE FROM p9_explore_pet_binding");
+    }
+  }
+
+  private static void testKriPetGrowthIndexMapping(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p12_kripet_growth("
+              + "character_id INTEGER NOT NULL, pet_index INTEGER NOT NULL,"
+              + " stage INTEGER NOT NULL DEFAULT 0, exp INTEGER NOT NULL DEFAULT 0,"
+              + " max_exp INTEGER NOT NULL DEFAULT 100, updated_at INTEGER NOT NULL DEFAULT 0,"
+              + " PRIMARY KEY(character_id, pet_index))");
+      // 稀疏活动索引：pet_index = 2 对应第 0 条成长记录，pet_index = 5 对应第 1 条成长记录
+      st.execute("INSERT INTO p12_kripet_growth VALUES(1001, 2, 1, 20, 100, 1000)");
+      st.execute("INSERT INTO p12_kripet_growth VALUES(1001, 5, 2, 40, 200, 1000)");
+
+      var ref2 = L014PetMutexArbiter.resolvePetRefByIndex(conn, CHAR_A1, 2).orElseThrow();
+      var ref5 = L014PetMutexArbiter.resolvePetRefByIndex(conn, CHAR_A1, 5).orElseThrow();
+      check(ref2.petSerial() == 90000000001L, "kripet pet_index=2 maps via ordinal 0 to first pet");
+      check(ref5.petSerial() == 90000000002L, "kripet pet_index=5 maps via ordinal 1 to second pet");
+
+      st.execute("DROP TABLE p12_kripet_growth");
     }
   }
 
@@ -344,7 +418,7 @@ public final class L014PetMutexAndStorageTest {
                 + s
                 + ", 'Filler_"
                 + s
-                + "', 1, 2)");
+                + "', 1, 3)");
       }
       fullOid =
           L014PetStorageService.enqueueStorageReward(conn, CHAR_A2, "Mat_FullTest", 5, 10).oid();
@@ -369,6 +443,155 @@ public final class L014PetMutexAndStorageTest {
       badClaimModeRejected = true;
     }
     check(badClaimModeRejected, "claimMode=3 rejected");
+  }
+
+  private static void testProductionSchemaClaim0xDF8AAndSavepointFullBagRollback(Path tempDir)
+      throws Exception {
+    Path prodDbPath = tempDir.resolve("l014-prod-ddl.sqlite");
+    var solo = SoloBalance.from(new Properties());
+    try (Database prodDb = new Database(prodDbPath.toString(), solo)) {
+      L014PetStorageService.ensureSchema(prodDb);
+      try (Connection conn = prodDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS game_character("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL,"
+                + " level INTEGER NOT NULL DEFAULT 60)");
+        st.execute("INSERT INTO game_character VALUES(1001, 100, 'ProdAlpha1', 60)");
+        st.execute("INSERT INTO game_character VALUES(1002, 100, 'ProdAlpha2', 60)");
+        // 完整生产 EquipmentMigration.java:334 character_inventory 建表 DDL
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "character_id INTEGER NOT NULL,"
+                + "slot_key INTEGER NOT NULL,"
+                + "slot_index INTEGER NOT NULL,"
+                + "item_serial INTEGER NOT NULL,"
+                + "item_serial_hi INTEGER DEFAULT 0,"
+                + "item_id TEXT NOT NULL,"
+                + "item_row_id INTEGER DEFAULT 0,"
+                + "grade TEXT DEFAULT 'LOW',"
+                + "durability REAL DEFAULT 100,"
+                + "stack_count INTEGER DEFAULT 1,"
+                + "equipped INTEGER DEFAULT 0,"
+                + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+                + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+                + "option_choice TEXT,"
+                + "expire_time TEXT,"
+                + "tab INTEGER NOT NULL DEFAULT 0)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+                + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL,"
+                + " name_cn TEXT NOT NULL, evidence TEXT)");
+        st.execute(
+            "INSERT INTO inventory_tab_map VALUES(3, 'ROLE', 'MATERIAL_TAB', '材料背包', 'prod')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+                + "src_file TEXT NOT NULL, ExpandLevel INTEGER NOT NULL,"
+                + " SlotSize INTEGER NOT NULL, CashInventoryNumber INTEGER NOT NULL)");
+        st.execute(
+            "INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml', 1, 2, 0)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+                + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0,"
+                + " updated_at TEXT)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS ItemInfo("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL,"
+                + " MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL DEFAULT 0,"
+                + " Grade TEXT NOT NULL DEFAULT 'HIGH', EquipInfo_MaxDurability REAL NOT NULL DEFAULT 100)");
+        st.execute(
+            "INSERT INTO ItemInfo VALUES(501, 'Prod_Mat_Stack', 'MATERIAL_TAB', 10, 0, 'HIGH', 100)");
+      }
+
+      // 1) 完整生产 DDL + ItemInfo（RewardInventory 单源入包）领取 15 个（拆分为 2 格：10 + 5）
+      long oidCatalog;
+      long oidFallback;
+      try (Connection conn = prodDb.open()) {
+        oidCatalog =
+            L014PetStorageService.enqueueStorageReward(conn, CHAR_A1, "Prod_Mat_Stack", 15, 10)
+                .oid();
+        oidFallback =
+            L014PetStorageService.enqueueStorageReward(conn, CHAR_A2, "Prod_Fallback_Item", 4, 10)
+                .oid();
+      }
+      ClaimResult prodClaim =
+          L014PetStorageService.deleteOrClaimStorage0xDF8A(prodDb, CHAR_A1, oidCatalog, 1);
+      check(
+          prodClaim.status() == StorageStatus.OK && prodClaim.count() == 15,
+          "prod DDL 0xDF8A claim via RewardInventory succeeds");
+
+      // 2) 完整生产 DDL 但无 ItemInfo 匹配（列探测回退补写 slot_key/item_serial/tab=3）
+      ClaimResult fallbackClaim =
+          L014PetStorageService.deleteOrClaimStorage0xDF8A(prodDb, CHAR_A2, oidFallback, 1);
+      check(
+          fallbackClaim.status() == StorageStatus.OK && fallbackClaim.count() == 4,
+          "prod DDL 0xDF8A claim via column-probe fallback succeeds");
+
+      try (Connection conn = prodDb.open();
+          Statement st = conn.createStatement()) {
+        try (var rs =
+            st.executeQuery(
+                "SELECT COUNT(*), COUNT(DISTINCT item_serial), MIN(item_serial), MIN(slot_key)"
+                    + " FROM character_inventory WHERE character_id = 1001 AND tab = 3 AND equipped = 0")) {
+          check(
+              rs.next()
+                  && rs.getInt(1) == 2
+                  && rs.getInt(2) == 2
+                  && rs.getLong(3) > 0L
+                  && rs.getInt(4) > 0,
+              "prod DDL rows have unique positive item_serial and non-zero slot_key");
+        }
+        try (var rs =
+            st.executeQuery(
+                "SELECT tab, equipped, item_serial, slot_key, stack_count"
+                    + " FROM character_inventory WHERE character_id = 1002 AND item_id = 'Prod_Fallback_Item'")) {
+          check(
+              rs.next()
+                  && rs.getInt(1) == 3
+                  && rs.getInt(2) == 0
+                  && rs.getLong(3) > 0L
+                  && rs.getInt(4) > 0
+                  && rs.getInt(5) == 4,
+              "prod DDL fallback row populates tab=3, equipped=0, positive serial and slot_key");
+        }
+      }
+
+      // 3) 共享外层事务不回滚时，满包由 SAVEPOINT 自动保护，p9_pet_storage 完整保留
+      long fullOid;
+      try (Connection conn = prodDb.open()) {
+        // CHAR_A1 材料页签容量为 2 格，已占满 2 格（10 + 5），再领 6 个需要第 3 格 -> 满包
+        fullOid =
+            L014PetStorageService.enqueueStorageReward(conn, CHAR_A1, "Prod_Mat_Stack", 6, 10)
+                .oid();
+        conn.setAutoCommit(false);
+        try {
+          ClaimResult fullRes =
+              L014PetStorageService.deleteOrClaimStorage0xDF8AInTx(conn, CHAR_A1, fullOid, 1);
+          check(
+              fullRes.status() == StorageStatus.INVENTORY_FULL,
+              "prod DDL shared-tx full bag returns INVENTORY_FULL");
+          // 刻意提交外层事务，验证 SAVEPOINT 已完整回滚 p9_pet_storage 删除与部分堆叠写入
+          conn.commit();
+        } finally {
+          conn.setAutoCommit(true);
+        }
+      }
+      try (Connection conn = prodDb.open();
+          Statement st = conn.createStatement()) {
+        check(
+            L014PetStorageService.listStorageEntries(conn, CHAR_A1).size() == 1,
+            "SAVEPOINT preserves p9_pet_storage row even when outer tx commits");
+        try (var rs =
+            st.executeQuery(
+                "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory"
+                    + " WHERE character_id = 1001 AND item_id = 'Prod_Mat_Stack'")) {
+          check(
+              rs.next() && rs.getInt(1) == 15,
+              "SAVEPOINT rolls back partial stack top-up on full bag");
+        }
+      }
+    }
   }
 
   private static void testConcurrentDoubleClaim0xDF8A(Database db) throws Exception {
@@ -435,15 +658,22 @@ public final class L014PetMutexAndStorageTest {
         P12BinaryWireCodec.decodeS2c(L014PetStorageService.OP_UPDATE_PET_STORAGE, emptyPkt.body());
     check(Long.valueOf(0L).equals(catalogDecoded.get("PetStorageInfos")), "catalog decode count=0");
 
-    // 2) 非空列表 0x9912 逐字节往返解码
+    // 2) 非空列表默认生产模式（未开实验开关）下发协议安全空数组，避免未导出 Apple::PetStorageInfo 崩溃
     List<StorageEntry> sample =
         List.of(
             new StorageEntry(101L, "P9_Essence", 5),
             new StorageEntry(202L, "Event_Bind_EnhanceStone", 99));
-    Packet nonEmptyPkt = L014PetStorageService.encodeUpdatePetStorage0x9912(sample);
+    Packet safeDefaultPkt = L014PetStorageService.encodeUpdatePetStorage0x9912(sample);
+    check(safeDefaultPkt.body().length == 8, "default prod 0x9912 emits protocol-safe empty array");
+    check(
+        L014PetStorageService.decodeUpdatePetStorage0x9912(safeDefaultPkt.body()).isEmpty(),
+        "default prod 0x9912 decodes to empty list");
+
+    // 3) 显式开启实验开关后，非空列表 0x9912 逐字节往返解码
+    Packet experimentalPkt = L014PetStorageService.encodeUpdatePetStorage0x9912(sample, true);
     List<StorageEntry> decoded =
-        L014PetStorageService.decodeUpdatePetStorage0x9912(nonEmptyPkt.body());
-    check(sample.equals(decoded), "non-empty 0x9912 round-trips identically");
+        L014PetStorageService.decodeUpdatePetStorage0x9912(experimentalPkt.body());
+    check(sample.equals(decoded), "experimental 0x9912 round-trips identically when explicitly enabled");
 
     // 3) 0x911E DeletePetStorage 回复包通过 P12BinaryWireCodec.decodeS2c 往返验证
     Packet replyPkt =
