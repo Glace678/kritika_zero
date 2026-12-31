@@ -432,12 +432,15 @@ public final class CharacterDao {
 
   private static long findDeletableCharacterId(
       Connection conn, String login, String characterName) throws java.sql.SQLException {
+    if (login == null || characterName == null) {
+      return -1L;
+    }
     String sql =
         "SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id "
-            + "WHERE a.login = ? AND ch.name = ? "
+            + "WHERE LOWER(a.login) = LOWER(?) AND ch.name = ? "
             + "AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') LIMIT 1";
     try (PreparedStatement query = conn.prepareStatement(sql)) {
-      query.setString(1, login);
+      query.setString(1, normalizeLogin(login));
       query.setString(2, characterName);
       try (ResultSet rows = query.executeQuery()) {
         return rows.next() ? rows.getLong(1) : -1L;
@@ -567,7 +570,7 @@ public final class CharacterDao {
         "UPDATE game_character SET delete_at = NULL, updated_at = ? "
             + "WHERE id = ? AND delete_at = ? "
             + "AND NOT EXISTS (SELECT 1 FROM game_character active "
-            + "WHERE active.name = ? AND active.delete_at IS NULL)";
+            + "WHERE LOWER(active.name) = LOWER(?) AND (active.delete_at IS NULL OR trim(active.delete_at) = ''))";
     try (PreparedStatement update = connection.prepareStatement(sql)) {
       update.setString(1, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now));
       update.setLong(2, target.id());
@@ -598,8 +601,7 @@ public final class CharacterDao {
       throws java.sql.SQLException {
     try {
       List<ExpiredRow> expired = findExpiredRows(connection, login, now);
-      int deleted =
-          expired.isEmpty() ? 0 : deleteExpiredRows(connection, tx, login, expired, now.toString());
+      int deleted = expired.isEmpty() ? 0 : deleteExpiredRows(connection, login, expired);
       tx.execute("COMMIT");
       return deleted;
     } catch (Exception | Error failure) {
@@ -630,64 +632,34 @@ public final class CharacterDao {
   }
 
   private int deleteExpiredRows(
-      Connection connection, Statement tx, String login, List<ExpiredRow> expired, String nowText)
+      Connection connection, String login, List<ExpiredRow> expired)
       throws java.sql.SQLException {
-    String sql = "DELETE FROM game_character WHERE id = ? AND account_id = ? AND delete_at = ?";
+    String sql =
+        "DELETE FROM game_character WHERE id = ? AND account_id = ? "
+            + "AND delete_at IS NOT NULL AND trim(delete_at) != '' AND delete_at = ?";
+    boolean hasMailTable = TradeModels.tableExists(connection, "track2_mail");
     int deleted = 0;
     try (PreparedStatement delete = connection.prepareStatement(sql)) {
       for (ExpiredRow row : expired) {
-        List<String> nonMailEscrows = EscrowGuard.listActiveNonMailEscrowSources(connection, row.id());
-        if (!nonMailEscrows.isEmpty()) {
+        if (hasMailTable) {
+          MailService.returnUnclaimedPlayerMailForCharacter(connection, row.id());
+        }
+        List<String> activeEscrows = EscrowGuard.listActiveEscrowSources(connection, row.id());
+        if (!activeEscrows.isEmpty()) {
           log.warn(
-              "跳过到期角色硬删：账号='{}' characterId={} 存在在途非邮件托管={}",
+              "跳过到期角色硬删：账号='{}' characterId={} 仍存在活跃托管来源={}",
               login,
               row.id(),
-              nonMailEscrows);
+              activeEscrows);
           continue;
         }
-        deleted += purgeSingleExpiredRow(connection, tx, login, row, delete, nowText);
+        delete.setLong(1, row.id());
+        delete.setLong(2, row.accountId());
+        delete.setString(3, row.deleteAt());
+        deleted += delete.executeUpdate();
       }
     }
     return deleted;
-  }
-
-  private int purgeSingleExpiredRow(
-      Connection connection,
-      Statement tx,
-      String login,
-      ExpiredRow row,
-      PreparedStatement delete,
-      String nowText)
-      throws java.sql.SQLException {
-    tx.execute("SAVEPOINT sp_purge_char");
-    try {
-      if (TradeModels.tableExists(connection, "track2_mail")) {
-        MailService.returnUnclaimedPlayerMailForCharacter(connection, row.id());
-      }
-      delete.setLong(1, row.id());
-      delete.setLong(2, row.accountId());
-      delete.setString(3, nowText);
-      int removed = delete.executeUpdate();
-      tx.execute("RELEASE SAVEPOINT sp_purge_char");
-      return removed;
-    } catch (java.sql.SQLException rowFailure) {
-      rollbackSavepointQuietly(tx, rowFailure);
-      log.error(
-          "到期角色退信清算或物理删除失败，已跳过：账号='{}' characterId={}",
-          login,
-          row.id(),
-          rowFailure);
-      return 0;
-    }
-  }
-
-  private static void rollbackSavepointQuietly(Statement tx, Throwable primary) {
-    try {
-      tx.execute("ROLLBACK TO SAVEPOINT sp_purge_char");
-      tx.execute("RELEASE SAVEPOINT sp_purge_char");
-    } catch (java.sql.SQLException suppressed) {
-      primary.addSuppressed(suppressed);
-    }
   }
 
   private static void rollbackQuietly(Statement tx, Throwable primary) {
@@ -842,14 +814,14 @@ public final class CharacterDao {
     }
     String sql =
         "SELECT 1 FROM game_character ch "
-            + "WHERE (ch.name = ? AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '')) "
-            + "OR (ch.name = ? AND ch.account_id = (SELECT id FROM account WHERE login = ?)) "
+            + "WHERE (LOWER(ch.name) = LOWER(?) AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '')) "
+            + "OR (LOWER(ch.name) = LOWER(?) AND ch.account_id = (SELECT id FROM account WHERE LOWER(login) = LOWER(?))) "
             + "LIMIT 1";
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement = currentConnection.prepareStatement(sql)) {
       currentStatement.setString(1, name);
       currentStatement.setString(2, name);
-      currentStatement.setString(3, login);
+      currentStatement.setString(3, normalizeLogin(login));
       try (ResultSet currentRows = currentStatement.executeQuery()) {
         return currentRows.next();
       }
