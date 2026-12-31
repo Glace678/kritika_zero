@@ -1,5 +1,5 @@
 ﻿param([ValidateSet('Start', 'Stop', 'Status')][string]$Action = 'Start', [switch]$Eco, [switch]$Phase9, `
-    [switch]$Aoi, [switch]$CheckDamage, [switch]$Guard, [string]$NavFile,
+    [switch]$Aoi, [switch]$CheckDamage, [switch]$Guard, [string]$NavFile, [string]$ObstacleFile,
 [ValidateRange(0, 65535)][int]$AdminPort = 0, [string]$AdminBind = "127.0.0.1", [string]$AdminAllow = "", `
     [switch]$AdminWrite, [switch]$FairPlayEnforce, [switch]$FastStart)
 $ErrorActionPreference = 'Stop'
@@ -215,12 +215,32 @@ if ($Guard) {
 if ($Phase9) {
     $memory += @('-Djfzr.p9.endgame=true', '-Djfzr.p9.raid=true')
 }
+$enablePhysics = $false
 if ($NavFile) {
     $nav = (Get-Item -LiteralPath $NavFile -ErrorAction Stop)
     if ($nav.PSIsContainer -or $nav.Length -gt 8388608) {
         throw 'Invalid navigation file'
     }
-    $memory += @('-Djfzr.p9.physics=true', ('"-Djfzr.p9.waterNav=' + $nav.FullName + '"'))
+    $enablePhysics = $true
+    $memory += ('"-Djfzr.p9.waterNav=' + $nav.FullName + '"')
+}
+$resolvedObstacleFile = $ObstacleFile
+if (-not $resolvedObstacleFile) {
+    $defaultObstacleFile = Join-Path $serRoot 'data\stage_obstacles.json'
+    if (Test-Path -LiteralPath $defaultObstacleFile -PathType Leaf) {
+        $resolvedObstacleFile = $defaultObstacleFile
+    }
+}
+if ($resolvedObstacleFile) {
+    $obs = (Get-Item -LiteralPath $resolvedObstacleFile -ErrorAction Stop)
+    if ($obs.PSIsContainer -or $obs.Length -gt 16777216) {
+        throw 'Invalid obstacle catalog file'
+    }
+    $enablePhysics = $true
+    $memory += ('"-Djfzr.p9.obstacleCatalog=' + $obs.FullName + '"')
+}
+if ($enablePhysics) {
+    $memory += '-Djfzr.p9.physics=true'
 }
 $archiveOptions = @()
 if ($FastStart -or $env:JFZR_FAST_START -eq '1') {

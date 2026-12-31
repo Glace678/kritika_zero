@@ -24,6 +24,7 @@ import org.jfzr.fairplay.SessionObservations;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.physics.StaticObstacleCatalog;
 import org.jfzr.physics.SweptColliderCCD;
 import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
@@ -98,6 +99,9 @@ public final class StageProjectileRangeAndLosRegression {
   public static void main(String[] args) throws Exception {
     String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
     String prevFailClosed = System.getProperty(FAIL_CLOSED_PROP);
+    String prevPhysics = System.getProperty("jfzr.p9.physics");
+    String prevCatalog = System.getProperty(StaticObstacleCatalog.CATALOG_PROP);
+    String prevWaterNav = System.getProperty("jfzr.p9.waterNav");
     try {
       verifyCase1DefaultOutOfRangeAndCorrectiveHp();
       verifyCase2ZeroCoordBypassBlocked();
@@ -106,10 +110,14 @@ public final class StageProjectileRangeAndLosRegression {
       verifyCase5ValidInRangeRegression();
       verifyCase6CatalogDynamicRangeAndRollbackSwitch();
       verifyCase7AntiBypassPositionSyncAndProjectileAttack();
+      verifyCase8StaticObstacleCatalogAndSectorRefresh();
       System.out.println("ALL StageProjectileRangeAndLosRegression CHECKS PASSED");
     } finally {
       restoreProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
       restoreProperty(FAIL_CLOSED_PROP, prevFailClosed);
+      restoreProperty("jfzr.p9.physics", prevPhysics);
+      restoreProperty(StaticObstacleCatalog.CATALOG_PROP, prevCatalog);
+      restoreProperty("jfzr.p9.waterNav", prevWaterNav);
     }
   }
 
@@ -535,6 +543,197 @@ public final class StageProjectileRangeAndLosRegression {
       check(room.monsterHp(farFlightNpc) == 10_000.0, "case7: far flight monster HP untouched");
     } finally {
       deleteTree(dir);
+    }
+  }
+
+  /**
+   * 用例 8：无反射生产链路验证。覆盖 -Djfzr.p9.obstacleCatalog 自动激活物理世界、
+   * bindCombat / setCurrentSector 按 StagePreloadCache 地图名刷新静态墙体（含 BVH >= 16）、
+   * -Djfzr.p9.physics=false 紧急回滚、损坏/缺失目录快速失败及跨房间状态隔离。
+   */
+  private static void verifyCase8StaticObstacleCatalogAndSectorRefresh() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    System.clearProperty("jfzr.p9.physics");
+    System.clearProperty("jfzr.p9.waterNav");
+
+    Path dir = Files.createTempDirectory("l14-case8-");
+    try {
+      Path catalogFile = writeTestObstacleCatalog(dir);
+      Path resRoot = createSyntheticFormulaRoot(dir);
+      System.setProperty(StaticObstacleCatalog.CATALOG_PROP, catalogFile.toString());
+
+      try (Database db = new Database(dir.resolve("sector-los.sqlite").toString())) {
+        seedStageSectors(db);
+        // (a) Auto-enable with only -Djfzr.p9.obstacleCatalog set (no reflection, no jfzr.p9.physics)
+        StageCombatState room = new StageCombatState();
+        check(room.physics().enabled(), "case8: obstacleCatalog auto-enables room.physics");
+
+        Session session = newSession(1008, "l14_prod_los_tester");
+        session.currentStage("StageLosTest");
+        session.combatSector("Sector01");
+        session.dungeonRunId("run-los-01");
+        room.bindCombat(db, resRoot, session, 1, 1, "NORMAL");
+        room.monsterHp(NPC_SERIAL, 10_000.0);
+
+        // (b) Sector01 -> WallMap blocks (100,0,100) -> (500,0,100)
+        anchorPlayer(room, session, new float[] {100f, 0f, 100f});
+        session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
+        long tamperBefore = room.rejectedTamperCount(NPC_SERIAL);
+        boolean wallBlocked =
+            StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0);
+        check(!wallBlocked, "case8: Sector01 WallMap blocks through-wall hit without reflection");
+        check(
+            room.rejectedTamperCount(NPC_SERIAL) == tamperBefore + 1L,
+            "case8: rejectedTamperCount incremented on production LOS block");
+        check(hasObservation(db, Signal.Kind.GEOMETRY), "case8: GEOMETRY observation recorded");
+
+        // Unblocked angle in WallMap is allowed
+        session.lootPosition(NPC_SERIAL, new float[] {100f, 0f, 400f});
+        check(
+            StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+            "case8: WallMap allows unblocked angle");
+
+        // (c) Switch to Sector02 (OpenMap) -> wall cleared, (500,0,100) allowed
+        room.setCurrentSector(session, "Sector02");
+        anchorPlayer(room, session, new float[] {100f, 0f, 100f});
+        session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
+        check(
+            StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+            "case8: Sector02 OpenMap refreshes to empty obstacles and allows hit");
+
+        // Switch to Sector03 (BvhWallMap with 16 boxes -> BVH path) -> blocked again
+        room.setCurrentSector(session, "Sector03");
+        anchorPlayer(room, session, new float[] {100f, 0f, 100f});
+        session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
+        check(
+            !StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+            "case8: Sector03 BvhWallMap (16 boxes) blocks through-wall hit");
+
+        // Switch to Sector04 (UnlistedMap) & unknown Sector99 -> safe empty refresh
+        room.setCurrentSector(session, "Sector04");
+        anchorPlayer(room, session, new float[] {100f, 0f, 100f});
+        session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
+        check(
+            StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+            "case8: Sector04 unlisted map refreshes to empty obstacles");
+
+        room.setCurrentSector(session, "Sector99");
+        anchorPlayer(room, session, new float[] {100f, 0f, 100f});
+        session.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
+        check(
+            StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+            "case8: unknown sector safely refreshes to empty obstacles");
+
+        // (d) Emergency rollback: -Djfzr.p9.physics=false disables physics even with catalog set
+        System.setProperty("jfzr.p9.physics", "false");
+        StageCombatState disabledRoom = new StageCombatState();
+        check(!disabledRoom.physics().enabled(), "case8: jfzr.p9.physics=false overrides catalog");
+        Session disabledSession = newSession(1009, "l14_rollback_tester");
+        disabledSession.currentStage("StageLosTest");
+        disabledSession.combatSector("Sector01");
+        disabledSession.dungeonRunId("run-los-rollback");
+        disabledRoom.bindCombat(db, resRoot, disabledSession, 1, 1, "NORMAL");
+        anchorPlayer(disabledRoom, disabledSession, new float[] {100f, 0f, 100f});
+        disabledSession.lootPosition(NPC_SERIAL, new float[] {500f, 0f, 100f});
+        check(
+            !disabledRoom.physics().enabled()
+                && StageProjectileContact.projectileContactAllowed(
+                    disabledRoom, disabledSession, true, NPC_SERIAL, 500.0),
+            "case8: rollback keeps physics disabled after bindCombat");
+      }
+
+      // (e) Cross-room isolation on shared catalog + fail-fast on invalid/missing catalog
+      verifyCase8CatalogValidationAndIsolation(dir, catalogFile);
+    } finally {
+      System.clearProperty("jfzr.p9.physics");
+      System.clearProperty(StaticObstacleCatalog.CATALOG_PROP);
+      System.clearProperty("jfzr.p9.waterNav");
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyCase8CatalogValidationAndIsolation(Path dir, Path validCatalog)
+      throws Exception {
+    System.clearProperty("jfzr.p9.physics");
+    System.setProperty(StaticObstacleCatalog.CATALOG_PROP, validCatalog.toString());
+    ServerPhysicsWorld worldA = ServerPhysicsWorld.configuredForMap("BvhWallMap");
+    ServerPhysicsWorld worldB = ServerPhysicsWorld.configuredForMap("BvhWallMap");
+    worldA.observe(PLAYER_SERIAL, "BvhWallMap", new Vec(10, 0, 10), 1_000_000_000L);
+    // worldB must have independent actor position history (first observe at (500,0,100) has no prior sweep across wall)
+    var respB = worldB.observe(PLAYER_SERIAL, "BvhWallMap", new Vec(500, 0, 100), 1_000_000_000L);
+    check(respB.hit() == -1 && respB.position().equals(new Vec(500, 0, 100)),
+        "case8: rooms sharing BVH catalog keep independent actor positions");
+
+    // Missing file -> fail-fast IllegalArgumentException
+    System.setProperty(StaticObstacleCatalog.CATALOG_PROP, dir.resolve("missing.json").toString());
+    checkThrowsIllegalArgument(
+        ServerPhysicsWorld::configured, "case8: missing catalog fails fast");
+
+    // Directory path -> fail-fast IllegalArgumentException
+    System.setProperty(StaticObstacleCatalog.CATALOG_PROP, dir.toString());
+    checkThrowsIllegalArgument(
+        ServerPhysicsWorld::configured, "case8: directory catalog fails fast");
+
+    // Inverted bounds (min > max) -> fail-fast IllegalArgumentException
+    Path badBounds = dir.resolve("bad-bounds.json");
+    Files.writeString(
+        badBounds,
+        "{\"maps\":{\"BadMap\":[{\"id\":1,\"min\":[320,0,0],\"max\":[280,10,10]}]}}");
+    System.setProperty(StaticObstacleCatalog.CATALOG_PROP, badBounds.toString());
+    checkThrowsIllegalArgument(
+        ServerPhysicsWorld::configured, "case8: inverted bounds catalog fails fast");
+
+    // Explicit jfzr.p9.physics=true without catalog -> graceful degradation to empty obstacles
+    System.clearProperty(StaticObstacleCatalog.CATALOG_PROP);
+    System.setProperty("jfzr.p9.physics", "true");
+    ServerPhysicsWorld fallbackWorld = ServerPhysicsWorld.configuredForMap("WallMap");
+    check(
+        fallbackWorld.enabled() && !fallbackWorld.blocked(new Vec(100, 0, 100), new Vec(500, 0, 100)),
+        "case8: physics=true without catalog degrades safely to empty obstacles");
+  }
+
+  private static void checkThrowsIllegalArgument(Runnable action, String label) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      System.out.println("PASS: " + label);
+      return;
+    }
+    throw new AssertionError("FAILED (expected IllegalArgumentException): " + label);
+  }
+
+  private static Path writeTestObstacleCatalog(Path dir) throws Exception {
+    StringBuilder bvhBoxes = new StringBuilder();
+    bvhBoxes.append("{\"id\":201,\"min\":[280,-10,0],\"max\":[320,100,200]}");
+    for (int i = 1; i < 16; i++) {
+      int offset = 2000 + i * 50;
+      bvhBoxes.append(",{\"id\":").append(201 + i)
+          .append(",\"min\":[").append(offset).append(",0,").append(offset).append("]")
+          .append(",\"max\":[").append(offset + 10).append(",10,").append(offset + 10).append("]}");
+    }
+    String json =
+        "{\"version\":1,\"maps\":{"
+            + "\"WallMap\":[{\"id\":101,\"min\":[280,-10,0],\"max\":[320,100,200]}],"
+            + "\"OpenMap\":[],"
+            + "\"BvhWallMap\":[" + bvhBoxes + "]"
+            + "}}";
+    Path file = dir.resolve("stage_obstacles.json");
+    Files.writeString(file, json);
+    return file;
+  }
+
+  private static void seedStageSectors(Database db) throws Exception {
+    try (var conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE StageInfo(row_id INTEGER PRIMARY KEY,Id TEXT)");
+      stmt.execute(
+          "CREATE TABLE Sector(row_id INTEGER PRIMARY KEY,Id TEXT,SectorPath TEXT,"
+              + "IsBossSector INTEGER,_parent_table TEXT,_parent_row_id INTEGER)");
+      stmt.execute("INSERT INTO StageInfo VALUES(1,'StageLosTest')");
+      stmt.execute("INSERT INTO Sector VALUES(1,'Sector01','Maps/WallMap.exportedmap',0,'StageInfo',1)");
+      stmt.execute("INSERT INTO Sector VALUES(2,'Sector02','Maps/OpenMap.exportedmap',0,'StageInfo',1)");
+      stmt.execute("INSERT INTO Sector VALUES(3,'Sector03','Maps/BvhWallMap.exportedmap',0,'StageInfo',1)");
+      stmt.execute("INSERT INTO Sector VALUES(4,'Sector04','Maps/UnlistedMap.exportedmap',0,'StageInfo',1)");
     }
   }
 
