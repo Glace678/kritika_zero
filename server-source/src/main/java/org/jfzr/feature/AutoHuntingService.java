@@ -1,7 +1,7 @@
-/* 【模块职责】管理自动挂机狩猎（0xDA0D/0x7AF6/0xEDBA）的权威状态机、独立表持久化与原子封顶结算。
- * 【上游入口与下游输出】P12ProgressionMiscService 委派入场/领奖/取消；读写 p12_auto_hunting_session 与角色金币/背包。
- * 【线程模型与不变量】建表独立预提交防回滚撤销；入场、发奖、取消均在单次 runAtomic 内按 IDLE/ACTIVE/REWARDED/CANCELLED 流转。
- * 【安全修改指南（供人类与轻量 AI 阅读）】变更时长上限或奖励规则后运行 AutoHuntingStateMachineRegression 与 P12AllWavesRegression。
+/* 【模块职责】管理自动挂机狩猎（0xDA0D/0x7AF6/0xEDBA）的权威状态机、独立表持久化、经验升级结算与登录动态投影。
+ * 【上游入口与下游输出】P12ProgressionMiscService 委派入场/领奖/取消；读写 p12_auto_hunting_session 与角色金币/背包/经验，并导出登录投影。
+ * 【线程模型与不变量】建表独立预提交防回滚撤销；入场、发奖（含经验）、取消均在单次 runAtomic 内按 IDLE/ACTIVE/REWARDED/CANCELLED 流转。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更时长上限、经验系数或投影字段后运行 AutoHuntingStateMachineRegression 与 P12AllWavesRegression。
  */
 
 package org.jfzr.feature;
@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
@@ -43,6 +44,19 @@ public final class AutoHuntingService {
   public static final int MAX_SESSION_MINUTES = 480;
   public static final long GOLD_PER_MINUTE_BASE = 50L;
   public static final long GOLD_PER_MINUTE_STEP = 25L;
+  // 保守默认离线挂机经验系数（仓库静态库缺失 AutoHuntingInfo.xml，待原版表校准）
+  public static final long EXP_PER_MINUTE_BASE = 20L;
+  public static final long EXP_PER_MINUTE_STEP = 10L;
+
+  private static final List<String> FULL_PROGRESSION_TABLES =
+      List.of(
+          "character_progression",
+          "character_exp_event",
+          "character_exp_curve",
+          "gameplay_setting",
+          "SkillPointPerLevelInfo",
+          "SkillPointInfo",
+          "ClassInfo");
 
   private static final int MAX_REGION_ID_LENGTH = 64;
   private static final Pattern REGION_ID_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
@@ -81,6 +95,10 @@ public final class AutoHuntingService {
       boolean isTodayAutoHunting) {}
 
   private record SessionRow(String regionId, int stepLevel, String status, long startedAt) {}
+
+  private record SettlementResult(
+      List<FeatureDb.InventoryChange> grantedItems,
+      CharacterProgressionDao.Change progressionChange) {}
 
   private AutoHuntingService() {}
 
@@ -130,14 +148,17 @@ public final class AutoHuntingService {
     ensureSchemaCommitted(stateDao);
     long nowEpoch = Instant.now().getEpochSecond();
     String dayKey = utcDayKey(nowEpoch);
-    List<FeatureDb.InventoryChange> grantedItems =
+    SettlementResult settlement =
         stateDao.runAtomic(true, conn -> settleActiveSession(conn, characterId, nowEpoch, dayKey));
 
     byte[] resultEntry = new PacketWriter().u32(0).toByteArray();
     overrides.put("Results", ContainerPayload.arrayOf(List.of(resultEntry), 0));
     overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, true);
-    if (grantedItems != null && !grantedItems.isEmpty()) {
-      overrides.put(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY, grantedItems);
+    if (settlement.grantedItems() != null && !settlement.grantedItems().isEmpty()) {
+      overrides.put(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY, settlement.grantedItems());
+    }
+    if (settlement.progressionChange() != null && settlement.progressionChange().applied()) {
+      overrides.put(P12StockSaveBridge.PROGRESSION_SYNC_KEY, settlement.progressionChange());
     }
   }
 
@@ -211,6 +232,29 @@ public final class AutoHuntingService {
     return snapshot != null && snapshot.isTodayAutoHunting() ? 1L : 0L;
   }
 
+  public static long computeExpReward(int cappedMinutes, int stepLevel) {
+    int minutes = Math.max(0, Math.min(cappedMinutes, MAX_SESSION_MINUTES));
+    int step = Math.max(0, Math.min(stepLevel, MAX_STEP_LEVEL));
+    long perMinute =
+        Math.addExact(EXP_PER_MINUTE_BASE, Math.multiplyExact((long) step, EXP_PER_MINUTE_STEP));
+    return Math.multiplyExact((long) minutes, perMinute);
+  }
+
+  @SuppressWarnings("unchecked")
+  public static void applyDynamicProjection(
+      Connection conn, int characterId, Map<String, Object> dynamicValues) throws SQLException {
+    if (conn == null || dynamicValues == null) {
+      return;
+    }
+    AutoHuntingSnapshot snapshot = loadSnapshot(conn, characterId);
+    dynamicValues.put("AutoHunting", toDynamicAutoHunting(snapshot));
+    Object preventionObj = dynamicValues.get("CurrentPreventLeaving");
+    if (preventionObj instanceof Map<?, ?>) {
+      ((Map<String, Object>) preventionObj)
+          .put("IsTodayAutoHunting", toIsTodayAutoHuntingFlag(snapshot));
+    }
+  }
+
   private static void verifyRegionAllowed(Connection conn, String regionId) throws SQLException {
     SocialBody.require(
         regionId != null && REGION_ID_PATTERN.matcher(regionId).matches(), "invalid regionId");
@@ -257,7 +301,7 @@ public final class AutoHuntingService {
     }
   }
 
-  private static List<FeatureDb.InventoryChange> settleActiveSession(
+  private static SettlementResult settleActiveSession(
       Connection conn, int characterId, long nowEpoch, String dayKey) throws SQLException {
     requireCharacterLevel(conn, characterId);
     SessionRow session = readSession(conn, characterId);
@@ -269,15 +313,159 @@ public final class AutoHuntingService {
     int cappedMinutes = (int) Math.min(elapsedSeconds / 60L, MAX_SESSION_MINUTES);
     long goldReward = (long) cappedMinutes
         * (GOLD_PER_MINUTE_BASE + (long) session.stepLevel() * GOLD_PER_MINUTE_STEP);
+    long expReward = computeExpReward(cappedMinutes, session.stepLevel());
     String claimKey = "ah_" + characterId + "_" + session.startedAt();
     List<FeatureDb.InventoryChange> grantedItems = grantOptionalItem(conn, characterId, cappedMinutes);
     int stoneCount = grantedItems.stream().mapToInt(FeatureDb.InventoryChange::added).sum();
     String itemsSummary = stoneCount > 0 ? REWARD_ITEM_ID + "=" + stoneCount : "";
     recordIdempotentClaim(conn, characterId, claimKey, itemsSummary, goldReward, nowEpoch);
+    CharacterProgressionDao.Change progressionChange =
+        grantExpInTx(conn, characterId, claimKey, expReward);
     addGoldAtomic(conn, characterId, goldReward);
     closeSessionRewarded(conn, characterId, nowEpoch, cappedMinutes, claimKey, dayKey);
     syncProgressionState(conn, characterId, STATUS_REWARDED, cappedMinutes, nowEpoch * 1000L);
-    return grantedItems;
+    return new SettlementResult(grantedItems, progressionChange);
+  }
+
+  private static CharacterProgressionDao.Change grantExpInTx(
+      Connection conn, int characterId, String claimKey, long expReward) throws SQLException {
+    if (expReward <= 0L || !TradeModels.columnExists(conn, "game_character", "exp")) {
+      return null;
+    }
+    if (hasFullProgressionSchema(conn)) {
+      try {
+        return CharacterProgressionDao.grant(
+            conn, characterId, claimKey, expReward, REWARD_SCOPE);
+      } catch (SQLException sqlFailure) {
+        throw sqlFailure;
+      } catch (Exception failure) {
+        throw new SQLException("auto hunting exp grant failed", failure);
+      }
+    }
+    return applyMinimalExpInTx(conn, characterId, expReward);
+  }
+
+  private static boolean hasFullProgressionSchema(Connection conn) throws SQLException {
+    if (!TradeModels.columnExists(conn, "game_character", "level")
+        || !TradeModels.columnExists(conn, "game_character", "class_id")
+        || !TradeModels.columnExists(conn, "game_character", "updated_at")) {
+      return false;
+    }
+    for (String table : FULL_PROGRESSION_TABLES) {
+      if (!TradeModels.tableExists(conn, table)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static CharacterProgressionDao.Change applyMinimalExpInTx(
+      Connection conn, int characterId, long expDelta) throws SQLException {
+    boolean hasLevel = TradeModels.columnExists(conn, "game_character", "level");
+    String selectSql =
+        hasLevel
+            ? "SELECT level, exp FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1"
+            : "SELECT 1, exp FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1";
+    int beforeLevel;
+    long beforeExp;
+    try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        SocialBody.require(rs.next(), "character not found");
+        beforeLevel = Math.max(1, rs.getInt(1));
+        beforeExp = Math.max(0L, rs.getLong(2));
+      }
+    }
+    long totalExp;
+    try {
+      totalExp = Math.addExact(beforeExp, expDelta);
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException("exp overflow during auto hunting reward");
+    }
+    int afterLevel = beforeLevel;
+    long afterExp = totalExp;
+    if (hasLevel && TradeModels.tableExists(conn, "character_exp_curve")) {
+      long[] leveled = advanceMinimalCurve(conn, beforeLevel, totalExp);
+      afterLevel = (int) leveled[0];
+      afterExp = leveled[1];
+    }
+    persistMinimalCharacterExp(conn, characterId, hasLevel, afterLevel, afterExp);
+    CharacterProgressionDao.State before =
+        new CharacterProgressionDao.State(beforeLevel, beforeExp, 0);
+    CharacterProgressionDao.State after =
+        new CharacterProgressionDao.State(afterLevel, afterExp, 0);
+    return new CharacterProgressionDao.Change(true, before, after, expDelta);
+  }
+
+  private static long[] advanceMinimalCurve(Connection conn, int startLevel, long totalExp)
+      throws SQLException {
+    int maxLevel = readMaxLevel(conn);
+    int level = startLevel;
+    long exp = totalExp;
+    long cost = readRequiredExp(conn, level);
+    while (level < maxLevel && cost > 0L && exp >= cost) {
+      exp -= cost;
+      level++;
+      cost = readRequiredExp(conn, level);
+    }
+    if (level >= maxLevel && cost > 0L) {
+      exp = Math.min(exp, cost);
+    }
+    return new long[] {level, exp};
+  }
+
+  private static void persistMinimalCharacterExp(
+      Connection conn, int characterId, boolean hasLevel, int level, long exp)
+      throws SQLException {
+    String sql =
+        hasLevel
+            ? "UPDATE game_character SET level=?, exp=? WHERE id=?"
+            : "UPDATE game_character SET exp=? WHERE id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      if (hasLevel) {
+        ps.setInt(1, level);
+        ps.setLong(2, exp);
+        ps.setInt(3, characterId);
+      } else {
+        ps.setLong(1, exp);
+        ps.setInt(2, characterId);
+      }
+      SocialBody.require(ps.executeUpdate() == 1, "character exp update failed");
+    }
+  }
+
+  private static int readMaxLevel(Connection conn) throws SQLException {
+    if (TradeModels.tableExists(conn, "gameplay_setting")) {
+      String sql = "SELECT value FROM gameplay_setting WHERE key='progression.max_level' LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(sql);
+          ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          return Integer.parseInt(rs.getString(1).trim());
+        }
+      }
+    }
+    try (PreparedStatement ps =
+            conn.prepareStatement("SELECT COALESCE(MAX(level), 1) FROM character_exp_curve");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? Math.max(1, rs.getInt(1)) : 1;
+    }
+  }
+
+  private static long readRequiredExp(Connection conn, int level) throws SQLException {
+    String column =
+        TradeModels.columnExists(conn, "character_exp_curve", "required_exp")
+            ? "required_exp"
+            : "exp_required";
+    if (!TradeModels.columnExists(conn, "character_exp_curve", column)) {
+      return 0L;
+    }
+    String sql = "SELECT " + column + " FROM character_exp_curve WHERE level=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, level);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+      }
+    }
   }
 
   private static int requireCharacterLevel(Connection conn, int characterId) throws SQLException {

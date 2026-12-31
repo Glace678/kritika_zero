@@ -1,4 +1,4 @@
-/* 【模块职责】验证自动挂机狩猎（0xDA0D/0x7AF6/0xEDBA）的状态机流转、封顶发奖、幂等防重领与 DDL 预提交。
+/* 【模块职责】验证自动挂机狩猎（0xDA0D/0x7AF6/0xEDBA）的状态机流转、封顶发奖、经验升级、幂等防重领、回滚原子性与动态投影。
  * 【上游入口与下游输出】创建隔离 SQLite 库并通过 P12WaveRouter.dispatch 端到端测试，输出 JSON 断言汇总。
  * 【线程模型与不变量】所有测试使用临时目录隔离库，绝不触碰生产存档；每条协议回包均验证 0 字节未读。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改 AutoHuntingService 后独立运行本回归及 P12AllWavesRegression。
@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.AutoHuntingService;
 import org.jfzr.feature.FeatureDb;
@@ -28,6 +29,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
 
 public final class AutoHuntingStateMachineRegression {
@@ -61,6 +63,7 @@ public final class AutoHuntingStateMachineRegression {
     verifyDurationCapAndClockRollback(db);
     verifyDdlPrecommitSurvivesRollback(tempDir);
     verifyStageWhitelistAndItemSyncAndProjection(tempDir);
+    verifyLevelUpAndRollbackAtomicity(tempDir);
   }
 
   private void seedCharacters(Database db) throws Exception {
@@ -107,7 +110,9 @@ public final class AutoHuntingStateMachineRegression {
 
     long expectedGold = 1000L + 30L * (AutoHuntingService.GOLD_PER_MINUTE_BASE
         + 5L * AutoHuntingService.GOLD_PER_MINUTE_STEP);
+    long expectedExp = AutoHuntingService.computeExpReward(30, 5);
     check(readGold(db, 101) == expectedGold, "gold credited accurately for 30 min");
+    check(readExp(db, 101) == expectedExp, "exp credited accurately for 30 min");
     check("REWARDED".equals(dao.loadProgressionValue(101, "auto_hunting", "")), "progression REWARDED");
     try (Connection conn = db.open()) {
       AutoHuntingService.AutoHuntingSnapshot snap = AutoHuntingService.loadSnapshot(conn, 101);
@@ -224,7 +229,10 @@ public final class AutoHuntingStateMachineRegression {
             + (long) AutoHuntingService.MAX_SESSION_MINUTES
                 * (AutoHuntingService.GOLD_PER_MINUTE_BASE
                     + 4L * AutoHuntingService.GOLD_PER_MINUTE_STEP);
+    long expectedCappedExp =
+        AutoHuntingService.computeExpReward(AutoHuntingService.MAX_SESSION_MINUTES, 4);
     check(readGold(db, 103) == expectedCappedGold, "reward gold strictly capped at MAX_SESSION_MINUTES");
+    check(readExp(db, 103) == expectedCappedExp, "reward exp strictly capped at MAX_SESSION_MINUTES");
     try (Connection conn = db.open()) {
       AutoHuntingService.AutoHuntingSnapshot snap = AutoHuntingService.loadSnapshot(conn, 103);
       check(snap.huntingTimeMin() == AutoHuntingService.MAX_SESSION_MINUTES, "recorded minutes capped");
@@ -308,6 +316,23 @@ public final class AutoHuntingStateMachineRegression {
         check(((Number) dyn.get("StartTime")).longValue() > 0L, "dynamic StartTime > 0");
         check(AutoHuntingService.toIsTodayAutoHuntingFlag(activeSnap) == 1L, "isToday flag == 1");
         check(AutoHuntingService.toIsTodayAutoHuntingFlag(null) == 0L, "null snapshot isToday == 0");
+
+        Map<String, Object> dynamicMap = RoleProtocolDefaults.dynamic();
+        AutoHuntingService.applyDynamicProjection(conn, 301, dynamicMap);
+        Object autoObj = dynamicMap.get("AutoHunting");
+        check(autoObj instanceof Map<?, ?>, "applyDynamicProjection writes AutoHunting map");
+        Map<?, ?> autoMap = (Map<?, ?>) autoObj;
+        check("Ep01Stage01".equals(autoMap.get("RegionId")), "projected RegionId matches");
+        check(Long.valueOf(5L).equals(autoMap.get("StepLevel")), "projected StepLevel matches");
+        check(((Number) autoMap.get("StartTime")).longValue() > 0L, "projected StartTime > 0");
+        Object prevObj = dynamicMap.get("CurrentPreventLeaving");
+        check(prevObj instanceof Map<?, ?>, "CurrentPreventLeaving remains a map");
+        check(
+            Long.valueOf(1L).equals(((Map<?, ?>) prevObj).get("IsTodayAutoHunting")),
+            "CurrentPreventLeaving.IsTodayAutoHunting == 1L");
+        check(
+            !dynamicMap.containsKey("IsTodayAutoHunting"),
+            "IsTodayAutoHunting must not be written to top-level dynamic map");
       }
 
       shiftStartedAt(wlDb, 301, -90L * 60L);
@@ -324,9 +349,96 @@ public final class AutoHuntingStateMachineRegression {
           && "Event_Bind_EnhanceStone".equals(change.item().itemId())
           && change.added() == 3,
           "STOCK_ITEMS_SYNC_KEY contains real Event_Bind_EnhanceStone InventoryChange");
+      Object rawProg = overrides.get(P12StockSaveBridge.PROGRESSION_SYNC_KEY);
+      long expectedSyncExp = AutoHuntingService.computeExpReward(90, 5);
+      check(
+          rawProg instanceof CharacterProgressionDao.Change prog
+              && prog.applied()
+              && prog.amount() == expectedSyncExp
+              && prog.after().exp() == expectedSyncExp,
+          "PROGRESSION_SYNC_KEY contains applied CharacterProgressionDao.Change");
+      check(readExp(wlDb, 301) == expectedSyncExp, "game_character.exp matches 90 min reward");
     } finally {
       P12WaveRouter.shutdownBatchEngine(wlDb);
       wlDb.close();
+    }
+  }
+
+  private void verifyLevelUpAndRollbackAtomicity(Path tempDir) throws Exception {
+    Database expDb = new Database(tempDir.resolve("exp-levelup-rollback.db").toString());
+    try {
+      expDb.applySchema();
+      try (Connection conn = expDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id, login) VALUES (30, 'ExpHunter'), (31, 'RollbackHunter')");
+        st.execute(
+            "INSERT INTO game_character(id, account_id, slot_index, name, level, exp, gold) VALUES "
+                + "(401, 30, 0, 'LevelBlade', 10, 900, 500),"
+                + "(402, 31, 0, 'CapGoldBlade', 10, 900, " + (Integer.MAX_VALUE - 10L) + ")");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_exp_curve("
+                + "level INTEGER PRIMARY KEY, required_exp INTEGER NOT NULL)");
+        st.execute(
+            "INSERT INTO character_exp_curve(level, required_exp) VALUES "
+                + "(10, 1000), (11, 2000), (12, 3000)");
+      }
+
+      // 临界经验跨级升级与重复领奖幂等校验
+      Session levelHunter = offlineSession(401, 30L, "ExpHunter");
+      decodeEnterSuccess(
+          dispatch(expDb, levelHunter, OP_ENTER, encodeEnter("Region_LevelUp", 5)).get(0).body(),
+          401L);
+      shiftStartedAt(expDb, 401, -30L * 60L);
+      P12WaveStateDao dao = new P12WaveStateDao(expDb, P12WaveRouter.batchEngineFor(expDb));
+      Map<String, Object> overrides = new LinkedHashMap<>();
+      AutoHuntingService.reward(dao, 401, levelHunter, new Packet(OP_REWARD, EMPTY), overrides);
+
+      long expReward = AutoHuntingService.computeExpReward(30, 5);
+      // 初始 10 级 900 经验 + 2100 = 3000 -> 升 11 级(耗 1000)剩 2000 -> 升 12 级(耗 2000)剩 0
+      check(expReward == 2100L, "30 min step 5 expReward == 2100");
+      check(readLevel(expDb, 401) == 12, "level advanced from 10 to 12");
+      check(readExp(expDb, 401) == 0L, "remainder exp after multi-level up is 0");
+      Object progObj = overrides.get(P12StockSaveBridge.PROGRESSION_SYNC_KEY);
+      check(
+          progObj instanceof CharacterProgressionDao.Change ch
+              && ch.applied()
+              && ch.before().level() == 10
+              && ch.before().exp() == 900L
+              && ch.after().level() == 12
+              && ch.after().exp() == 0L
+              && ch.amount() == expReward,
+          "level-up PROGRESSION_SYNC_KEY Change accurately reflects before/after state");
+
+      long goldAfterLevelUp = readGold(expDb, 401);
+      List<Packet> dupFrames = dispatch(expDb, levelHunter, OP_REWARD, EMPTY);
+      Map<String, Object> dupDec =
+          P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(OP_REWARD), dupFrames.get(0).body());
+      check(((Number) dupDec.get("Results")).longValue() == 0L, "duplicate reward after level-up rejected");
+      check(readLevel(expDb, 401) == 12, "duplicate reward must not change level");
+      check(readExp(expDb, 401) == 0L, "duplicate reward must not change exp");
+      check(readGold(expDb, 401) == goldAfterLevelUp, "duplicate reward must not change gold");
+
+      // 金币上限溢出触发整笔写事务回滚：exp、level、gold 与会话状态均无残留写入
+      Session rbHunter = offlineSession(402, 31L, "RollbackHunter");
+      decodeEnterSuccess(
+          dispatch(expDb, rbHunter, OP_ENTER, encodeEnter("Region_Rollback", 5)).get(0).body(),
+          402L);
+      shiftStartedAt(expDb, 402, -30L * 60L);
+      long goldBeforeRb = readGold(expDb, 402);
+      List<Packet> rbFrames = dispatch(expDb, rbHunter, OP_REWARD, EMPTY);
+      Map<String, Object> rbDec =
+          P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(OP_REWARD), rbFrames.get(0).body());
+      check(((Number) rbDec.get("Results")).longValue() == 0L, "gold cap overflow rejects reward");
+      check(readLevel(expDb, 402) == 10, "rollback restores game_character.level");
+      check(readExp(expDb, 402) == 900L, "rollback restores game_character.exp");
+      check(readGold(expDb, 402) == goldBeforeRb, "rollback restores game_character.gold");
+      try (Connection conn = expDb.open()) {
+        AutoHuntingService.AutoHuntingSnapshot snap = AutoHuntingService.loadSnapshot(conn, 402);
+        check(AutoHuntingService.STATUS_ACTIVE.equals(snap.status()), "rollback keeps session ACTIVE");
+      }
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(expDb);
+      expDb.close();
     }
   }
 
@@ -404,6 +516,32 @@ public final class AutoHuntingStateMachineRegression {
       try (ResultSet rs = ps.executeQuery()) {
         check(rs.next(), "character exists for gold read");
         return rs.getLong(1);
+      }
+    }
+  }
+
+  private long readExp(Database db, int characterId) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    dao.flush();
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT exp FROM game_character WHERE id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "character exists for exp read");
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private int readLevel(Database db, int characterId) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    dao.flush();
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT level FROM game_character WHERE id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "character exists for level read");
+        return rs.getInt(1);
       }
     }
   }
