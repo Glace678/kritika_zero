@@ -5,11 +5,15 @@
 
 package org.jfzr.game;
 
+import io.netty.channel.Channel;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.TreeMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageSettlementDao;
 import org.jfzr.feature.BackpackSender;
@@ -20,11 +24,16 @@ import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.StageSettlementCodec;
 import org.jfzr.session.Session;
+import org.jfzr.session.StageRoom;
 import org.slf4j.LoggerFactory;
 
 public final class StageSettlementSync {
+  private static final long[] OPEN_RETRY_DELAYS_MS = {250L, 500L, 1000L};
+  private static final int MAX_OPEN_RETRIES = OPEN_RETRY_DELAYS_MS.length;
+
   private final GameContext context;
   private final StageSettlementDao rewards;
   private final org.jfzr.balance.RunMetrics.Weights scoreWeights;
@@ -40,6 +49,10 @@ public final class StageSettlementSync {
   }
 
   public void open(Session session) {
+    openInternal(session, 0);
+  }
+
+  private void openInternal(Session session, int attempt) {
     if (!scene(session) || !session.stageRoom().combat().isBossSector(session)
         || !session.stageRoom().combat().settlementDone()) {
       return;
@@ -55,7 +68,8 @@ public final class StageSettlementSync {
     var prior = rewards.find(role, runId);
     var metrics = settlementMetrics(session, rewards.findPerformance(role, runId));
     String rank = displayRank(prior, metrics);
-    StageSettlementDao.PreparedOpen opened = prepareAtomicOpen(session, role, runId, rank, metrics);
+    StageSettlementDao.PreparedOpen opened =
+        prepareAtomicOpen(session, role, runId, rank, metrics, attempt);
     if (opened == null) {
       return;
     }
@@ -72,7 +86,7 @@ public final class StageSettlementSync {
   }
 
   private StageSettlementDao.PreparedOpen prepareAtomicOpen(Session session, long role,
-      String runId, String rank, org.jfzr.balance.RunMetrics.Snapshot metrics) {
+      String runId, String rank, org.jfzr.balance.RunMetrics.Snapshot metrics, int attempt) {
     try {
       String difficulty = context.stageLicenses().difficulty(session.dungeonDifficulty());
       return rewards.prepareOpen(role, runId, session.currentStage(), difficulty, rank, 4, metrics,
@@ -85,11 +99,66 @@ public final class StageSettlementSync {
       return null;
     } catch (RuntimeException failure) {
       LoggerFactory.getLogger(StageSettlementSync.class).warn(
-          "[settlement] atomic open failed character={} run={} stage={} difficulty={}: {}",
-          role, runId, session.currentStage(), session.dungeonDifficulty(), failure.getMessage(),
-          failure);
+          "[settlement] atomic open failed character={} run={} stage={} difficulty={} attempt={}: {}",
+          role, runId, session.currentStage(), session.dungeonDifficulty(), attempt,
+          failure.getMessage(), failure);
+      recoverTransientOpenFailure(session, role, runId, attempt);
       return null;
     }
+  }
+
+  private void recoverTransientOpenFailure(Session session, long role, String runId, int attempt) {
+    StageRoom room = session.stageRoom();
+    StageCombatState combat = room.combat();
+    long retryEpoch = combat.settlementEpoch();
+    Channel channel = session.channel();
+    if (channel == null) {
+      combat.retrySettlement(retryEpoch);
+      return;
+    }
+    room.runOnOwner(() -> combat.retrySettlement(retryEpoch));
+    if (attempt >= MAX_OPEN_RETRIES) {
+      LoggerFactory.getLogger(StageSettlementSync.class).warn(
+          "[settlement] retry budget exhausted character={} run={} stage={} retries={}; settlement remains pending",
+          role, runId, session.currentStage(), attempt);
+      return;
+    }
+    if (!channel.isActive() || session.shutdownRequested()) {
+      return;
+    }
+    String stageId = session.currentStage();
+    int difficulty = session.dungeonDifficulty();
+    long delayMs = OPEN_RETRY_DELAYS_MS[attempt];
+    try {
+      channel.eventLoop().schedule(
+          () -> retryOpenOnOwner(
+              session, room, combat, retryEpoch, role, runId, stageId, difficulty, attempt),
+          delayMs,
+          TimeUnit.MILLISECONDS);
+    } catch (RejectedExecutionException closing) {
+      LoggerFactory.getLogger(StageSettlementSync.class).warn(
+          "[settlement] retry schedule rejected character={} run={} attempt={}",
+          role, runId, attempt + 1);
+    }
+  }
+
+  private void retryOpenOnOwner(Session session, StageRoom room, StageCombatState combat,
+      long retryEpoch, long role, String runId, String stageId, int difficulty, int attempt) {
+    Channel channel = session.channel();
+    if (channel == null || !channel.isActive() || session.shutdownRequested()) {
+      return;
+    }
+    if (session.stageRoom() != room || session.characterId() != role
+        || !Objects.equals(session.dungeonRunId(), runId)
+        || !Objects.equals(session.currentStage(), stageId)
+        || session.dungeonDifficulty() != difficulty || !scene(session)) {
+      return;
+    }
+    long claim = combat.reserveSettlement(retryEpoch);
+    if (claim < 0) {
+      return;
+    }
+    openInternal(session, attempt + 1);
   }
 
   private String displayRank(
