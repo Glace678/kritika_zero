@@ -130,6 +130,21 @@ public final class Phase9AuctionFilterAndMetadataRegression {
     return out;
   }
 
+  private static List<DecodedProduct> decode930F(Packet reply) {
+    check(reply != null && reply.opcode() == 0x930F, "expected 0x930F reply");
+    PacketReader reader = new PacketReader(reply.body());
+    check(reader.u32() == 0L, "0x930F status must be 0");
+    expectObject(reader, "CurrentServerDate", "DateTime");
+    reader.u64();
+    int count = expectGroup(reader, "Products", false);
+    var out = new ArrayList<DecodedProduct>(count);
+    for (int i = 0; i < count; i++) {
+      out.add(decodeSingleProduct(reader, i));
+    }
+    check(reader.remaining() == 0, "0x930F payload fully consumed");
+    return out;
+  }
+
   private static DecodedProduct decodeSingleProduct(PacketReader reader, int index) {
     expectObject(reader, "item_" + index, "MarketProductInfo");
     long id = reader.u64();
@@ -231,6 +246,90 @@ public final class Phase9AuctionFilterAndMetadataRegression {
     return decode004F(reply);
   }
 
+  private static void verifyDirectPayloadWrite(DecodedProduct enchanted, DecodedProduct bot) {
+    var rows =
+        List.of(
+            new Phase9Auction.Product(
+                bot.id(), bot.seller(), bot.category(), bot.item(), bot.level(), bot.grade(),
+                bot.price(), bot.stock(), FIXED_EPOCH_SEC + 1800L, 0, 0.0, "", Map.of()),
+            new Phase9Auction.Product(
+                enchanted.id(), enchanted.seller(), enchanted.category(), enchanted.item(),
+                enchanted.level(), enchanted.grade(), enchanted.price(), enchanted.stock(),
+                FIXED_EPOCH_SEC + 86400L, enchanted.enhanceLevel(), enchanted.durability(),
+                enchanted.opt0() + "|" + enchanted.opt1() + "|" + enchanted.opt2(),
+                enchanted.enchants()));
+    var view = new Phase9Auction.View(rows, 1, 0L, 0, 0L, 0, 0.0, 0L);
+    var shape4498 =
+        Phase9Wire.shapes().stream().filter(s -> s.opcode() == 0x4498).findFirst().orElseThrow();
+    var w4498 = new PacketWriter().u32(0);
+    Phase9MarketPayloads.write(
+        w4498, new Phase9Wire.Request(shape4498, List.of()), 0, view, FIXED_EPOCH_SEC);
+    List<DecodedProduct> decoded4498 = decode004F(new Packet(0x004F, w4498.toByteArray()));
+    check(decoded4498.size() == 2 && decoded4498.get(0).enchants().isEmpty()
+            && decoded4498.get(1).enchants().equals(enchanted.enchants()),
+        "Phase9MarketPayloads.write 0x4498 preserves enchants without default DB");
+    var shape3894 =
+        Phase9Wire.shapes().stream().filter(s -> s.opcode() == 0x3894).findFirst().orElseThrow();
+    var w3894 = new PacketWriter().u32(0);
+    Phase9MarketPayloads.write(
+        w3894, new Phase9Wire.Request(shape3894, List.of()), 0, view, FIXED_EPOCH_SEC);
+    List<DecodedProduct> decoded3894 = decode930F(new Packet(0x930F, w3894.toByteArray()));
+    check(decoded3894.size() == 2 && decoded3894.get(0).enchants().isEmpty()
+            && decoded3894.get(1).enchants().equals(enchanted.enchants()),
+        "Phase9MarketPayloads.write 0x3894 preserves enchants without default DB");
+  }
+
+  private static void verifyMarketRoutesWithoutDefaultDb(
+      Phase9Endgame game, DecodedProduct expectedBlade1, DecodedProduct expectedBot, String label)
+      throws Exception {
+    verifyDirectPayloadWrite(expectedBlade1, expectedBot);
+    List<DecodedProduct> res4498 = query(game, 0, Map.of());
+    check(res4498.size() == 3, label + ": 0x4498 returns 3 products");
+    DecodedProduct b1 =
+        res4498.stream().filter(p -> "Weapon_Blade_01".equals(p.item())).findFirst().orElseThrow();
+    DecodedProduct bot =
+        res4498.stream().filter(p -> "bot_herb".equals(p.item())).findFirst().orElseThrow();
+    check(b1.enchants().equals(expectedBlade1.enchants()) && bot.enchants().isEmpty(),
+        label + ": 0x4498 decoded EnchantIds matches baseline");
+
+    Packet reply3894 = Phase9GameplayRouter.dispatch(game, wirePacket(0x3894), null, 1, 101L);
+    List<DecodedProduct> res3894 = decode930F(reply3894);
+    check(res3894.size() == 2, label + ": 0x3894 returns 2 seller products");
+    DecodedProduct myBlade1 =
+        res3894.stream().filter(p -> "Weapon_Blade_01".equals(p.item())).findFirst().orElseThrow();
+    DecodedProduct myBlade2 =
+        res3894.stream().filter(p -> "Weapon_Blade_02".equals(p.item())).findFirst().orElseThrow();
+    check(myBlade1.enchants().equals(expectedBlade1.enchants()) && myBlade2.enchants().isEmpty(),
+        label + ": 0x3894 decoded EnchantIds matches baseline");
+  }
+
+  private static void verifyNoEncoderEnchantFallback(
+      Phase9Endgame game,
+      Path dir,
+      Properties props,
+      DecodedProduct expectedBlade1,
+      DecodedProduct expectedBot)
+      throws Exception {
+    Path corruptFile = dir.resolve("corrupt-enchant-default.db");
+    Files.writeString(corruptFile, "NOT_A_VALID_SQLITE_HEADER", StandardCharsets.UTF_8);
+    try (Database corruptDb = Database.readOnlySnapshot(corruptFile, SoloBalance.from(props))) {
+      EnchantService.installDefaultDatabase(corruptDb);
+      boolean threwOnCorrupt = false;
+      try {
+        EnchantService.loadMarketEnchantIds(expectedBot.id());
+      } catch (IllegalStateException expected) {
+        threwOnCorrupt = true;
+      }
+      check(threwOnCorrupt, "corrupt defaultDatabase triggers IllegalStateException on direct load");
+      verifyMarketRoutesWithoutDefaultDb(game, expectedBlade1, expectedBot, "corrupt defaultDb");
+
+      EnchantService.clearDefaultDatabase();
+      verifyMarketRoutesWithoutDefaultDb(game, expectedBlade1, expectedBot, "cleared defaultDb");
+    } finally {
+      EnchantService.clearDefaultDatabase();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p9-auction-filter-meta-");
     Properties props = new Properties();
@@ -299,6 +398,9 @@ public final class Phase9AuctionFilterAndMetadataRegression {
           "combined enhance + option + enchant filter matches Weapon_Blade_01");
       check(query(game, 12, Map.of("DefensePower", 10.0f)).isEmpty(),
           "mismatched option returns empty");
+
+      // 4. 编码阶段不再依赖 EnchantService 默认库：默认库损坏或清空时仍正常编码并返回附魔数据。
+      verifyNoEncoderEnchantFallback(game, dir, props, blade1, botItem);
     } finally {
       EnchantService.clearDefaultDatabase();
     }
