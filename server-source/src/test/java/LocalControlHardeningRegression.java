@@ -17,6 +17,10 @@ import java.text.MessageFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -41,6 +45,8 @@ public final class LocalControlHardeningRegression {
       verifyCloseSkipsOversizedStateFileWithoutOom(tempDir);
       verifyCloseSkipsSymlinkStateFileWithoutDeletingTarget(tempDir);
       verifyCloseSkipsFifoStateFileWithoutBlocking(tempDir);
+      verifyRapidCloseAndRestartPreservesNewOwnerLock(tempDir);
+      verifyCloseSkipsNonRegularLockPath(tempDir);
       System.out.println("PASS LocalControlHardeningRegression");
     } finally {
       deleteRecursively(tempDir);
@@ -329,6 +335,115 @@ public final class LocalControlHardeningRegression {
     }
     if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
       throw new AssertionError("Lock file should be cleaned up after skipping FIFO state file");
+    }
+  }
+
+  private static void verifyRapidCloseAndRestartPreservesNewOwnerLock(Path root) throws Exception {
+    Path state = root.resolve("rapid-restart").resolve("control.json");
+    Path lockPath = state.resolveSibling(state.getFileName() + ".lock");
+
+    // Sequential rapid close-and-recreate cycles.
+    for (int i = 0; i < 10; i++) {
+      try (var current = newLocalControl(state, () -> {})) {
+        if (!Files.isRegularFile(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+          throw new AssertionError("Sequential restart " + i + " missing regular lock file");
+        }
+        assertDuplicateOwnerRejected(state, "sequential restart " + i);
+      }
+    }
+
+    // Concurrent close vs immediate restart stress to catch post-unlock lock deletion races.
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int round = 0; round < 30; round++) {
+        AutoCloseable first = newLocalControl(state, () -> {});
+        CountDownLatch start = new CountDownLatch(1);
+        Future<?> closer =
+            pool.submit(
+                () -> {
+                  try {
+                    start.await();
+                    first.close();
+                  } catch (Exception ex) {
+                    throw new RuntimeException(ex);
+                  }
+                });
+        Future<AutoCloseable> restarter =
+            pool.submit(
+                () -> {
+                  start.await();
+                  long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                  while (true) {
+                    try {
+                      return newLocalControl(state, () -> {});
+                    } catch (InvocationTargetException ex) {
+                      Throwable cause = ex.getCause();
+                      boolean transientContention =
+                          cause instanceof java.nio.file.NoSuchFileException
+                              || (cause instanceof IOException io
+                                  && io.getMessage() != null
+                                  && io.getMessage()
+                                      .contains("Another local server owns the control file"));
+                      if (transientContention && System.nanoTime() < deadline) {
+                        Thread.onSpinWait();
+                        continue;
+                      }
+                      throw ex;
+                    }
+                  }
+                });
+
+        start.countDown();
+        closer.get(5, TimeUnit.SECONDS);
+        try (AutoCloseable second = restarter.get(5, TimeUnit.SECONDS)) {
+          if (!Files.isRegularFile(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw new AssertionError(
+                "Round " + round + ": old close() deleted new instance's lock file: " + lockPath);
+          }
+          assertDuplicateOwnerRejected(state, "concurrent restart round " + round);
+          ControlEndpoint endpoint = readEndpoint(state);
+          String reply = send(endpoint.port(), "PING " + endpoint.token() + "\n");
+          if (!endpoint.expectedOk().equals(reply)) {
+            throw new AssertionError(
+                "Round " + round + ": expected PING " + endpoint.expectedOk() + ", got: " + reply);
+          }
+        }
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+
+    if (Files.exists(state, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("State file remained after rapid restart test: " + state);
+    }
+    if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("Lock file remained after rapid restart test: " + lockPath);
+    }
+  }
+
+  private static void verifyCloseSkipsNonRegularLockPath(Path root) throws Exception {
+    Path state = root.resolve("dir-lock-close").resolve("control.json");
+    Path lockPath = state.resolveSibling(state.getFileName() + ".lock");
+    var control = newLocalControl(state, () -> {});
+    Files.delete(lockPath);
+    Files.createDirectory(lockPath);
+    control.close();
+    if (!Files.isDirectory(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("close() must not delete a non-regular lock path directory");
+    }
+  }
+
+  private static void assertDuplicateOwnerRejected(Path state, String label) throws Exception {
+    try (var ignored = newLocalControl(state, () -> {})) {
+      throw new AssertionError("Expected duplicate owner rejection during " + label);
+    } catch (InvocationTargetException ex) {
+      Throwable cause = ex.getCause();
+      if (!(cause instanceof IOException)
+          || cause.getMessage() == null
+          || !cause.getMessage().contains("Another local server owns the control file")) {
+        throw new AssertionError(
+            "Expected duplicate-owner IOException during " + label + ", got: " + cause, ex);
+      }
     }
   }
 

@@ -335,10 +335,7 @@ final class LocalControl implements AutoCloseable {
     }
     if (lockAcquired) {
       try {
-        BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
-        if (attrs != null && !attrs.isSymbolicLink() && attrs.isRegularFile()) {
-          Files.deleteIfExists(lockPath);
-        }
+        deleteLockFileIfSafe();
       } catch (IOException cleanupFailure) {
         startupFailure.addSuppressed(cleanupFailure);
       }
@@ -347,16 +344,6 @@ final class LocalControl implements AutoCloseable {
       ownership.close();
     } catch (IOException cleanupFailure) {
       startupFailure.addSuppressed(cleanupFailure);
-    }
-
-    if (lockAcquired) {
-      try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
-      } catch (IOException cleanupFailure) {
-        startupFailure.addSuppressed(cleanupFailure);
-      }
     }
   }
 
@@ -718,13 +705,6 @@ final class LocalControl implements AutoCloseable {
         } catch (IOException failure) {
           warnCleanup("owner lock", failure);
         }
-      }
-      try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
-      } catch (IOException failure) {
-        warnCleanup("lock file", failure);
       }
     }
   }
