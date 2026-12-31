@@ -45,9 +45,17 @@ final class L012CardCatalog {
   static Map<String, GradeRule> loadRules(Path resourceRoot) {
     Map<String, GradeRule> merged = new LinkedHashMap<>(defaultRules());
     if (resourceRoot != null) {
-      Path cardsXml = resourceRoot.resolve("Common/Database/Cards.xml");
-      if (Files.isRegularFile(cardsXml)) {
-        loadXmlOverrides(cardsXml, merged);
+      Path collectionXml = resourceRoot.resolve("Common/Database/CardCollectionInfo_CN.xml");
+      if (Files.isRegularFile(collectionXml)) {
+        loadXmlOverrides(collectionXml, merged);
+      }
+      Path commonCardsXml = resourceRoot.resolve("Common/Database/Cards.xml");
+      if (Files.isRegularFile(commonCardsXml)) {
+        loadXmlOverrides(commonCardsXml, merged);
+      }
+      Path appleCardsXml = resourceRoot.resolve("AppleMain/Cards.xml");
+      if (Files.isRegularFile(appleCardsXml)) {
+        loadXmlOverrides(appleCardsXml, merged);
       }
     }
     return merged;
@@ -202,25 +210,20 @@ final class L012CardCatalog {
   static void decrementOwnedCard(Connection connection, long accountId, String cardId, int count)
       throws SQLException {
     boolean equipped = isCardEquipped(connection, accountId, cardId);
-    String guard = equipped ? " AND count>?" : " AND count>=?";
+    // INV-06: 无论单卡是否装配在激活或非激活预设中，统一强制 count > n 保留至少 1 张图鉴底卡，禁止归零 DELETE。
     String sql =
-        "UPDATE account_login_card SET count=count-? WHERE account_id=? AND card_id=?" + guard;
+        "UPDATE account_login_card SET count=count-? WHERE account_id=? AND card_id=? AND count>?";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, count);
       ps.setLong(2, accountId);
       ps.setString(3, cardId);
       ps.setInt(4, count);
       if (ps.executeUpdate() != 1) {
-        throw new IllegalStateException("Insufficient owned cards to disassemble: " + cardId);
-      }
-    }
-    if (!equipped) {
-      try (PreparedStatement del =
-          connection.prepareStatement(
-              "DELETE FROM account_login_card WHERE account_id=? AND card_id=? AND count=0")) {
-        del.setLong(1, accountId);
-        del.setString(2, cardId);
-        del.executeUpdate();
+        String reason =
+            equipped
+                ? "Cannot disassemble last copy of equipped card across presets: " + cardId
+                : "Insufficient duplicate cards to preserve base copy (INV-06): " + cardId;
+        throw new IllegalStateException(reason);
       }
     }
   }
@@ -255,14 +258,19 @@ final class L012CardCatalog {
     }
   }
 
-  private static boolean isCardEquipped(Connection connection, long accountId, String cardId)
+  static boolean isCardEquipped(Connection connection, long accountId, String cardId)
       throws SQLException {
-    if (!L012AccountPointLedger.tableExists(connection, "p9_card_deck_slot")) {
+    return isCardInDeckTable(connection, "p9_card_deck_slot", accountId, cardId)
+        || isCardInDeckTable(connection, "l012_card_deck_preset_slot", accountId, cardId);
+  }
+
+  private static boolean isCardInDeckTable(
+      Connection connection, String tableName, long accountId, String cardId) throws SQLException {
+    if (!L012AccountPointLedger.tableExists(connection, tableName)) {
       return false;
     }
-    try (PreparedStatement ps =
-        connection.prepareStatement(
-            "SELECT count(*) FROM p9_card_deck_slot WHERE account_id=? AND card_id=?")) {
+    String sql = "SELECT count(*) FROM " + tableName + " WHERE account_id=? AND card_id=?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, accountId);
       ps.setString(2, cardId);
       try (ResultSet rs = ps.executeQuery()) {

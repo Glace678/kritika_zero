@@ -9,6 +9,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
@@ -16,10 +17,14 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l012.L012CardDeckPresetService;
 import org.jfzr.expansion.l012.L012CardDisassembleGuard;
 import org.jfzr.expansion.l012.L012CardProtocolRouter;
+import org.jfzr.expansion.l012.L012CardSynergyCalculator;
+import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9WireCardCollection;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Phase9Wire;
 
 public final class L012DisassembleConcurrencyTest {
@@ -42,6 +47,7 @@ public final class L012DisassembleConcurrencyTest {
         testInvalidInputsAndBatchDisassemble(db, resRoot.toString());
         testAtomicRollbackOnPointsFailure(db, resRoot.toString());
         testFiftyRoundsConcurrentUpgradeVsDisassemble(db, resRoot.toString());
+        testUpgradeAndDisassemblePreserveSynergyAndInvalidateCache(db, tmpDir);
       }
       System.out.println("PASS L012DisassembleConcurrencyTest assertions=" + assertions);
     } finally {
@@ -312,6 +318,127 @@ public final class L012DisassembleConcurrencyTest {
     check(
         upgradeWins + disassembleWins == rounds,
         "all " + rounds + " concurrent rounds accounted for");
+  }
+
+  private static void testUpgradeAndDisassemblePreserveSynergyAndInvalidateCache(
+      Database db, Path tmpDir) throws Exception {
+    L012CardSynergyCalculator.clearCache();
+    CollectionPassiveService.invalidateAll();
+    Path synRes = tmpDir.resolve("syn-res");
+    Path appleDir = Files.createDirectories(synRes.resolve("AppleMain"));
+    Files.createDirectories(synRes.resolve("Common/Database"));
+    Files.writeString(
+        appleDir.resolve("Cards.xml"),
+        """
+        <allm>
+          <Cards>
+            <item><Id value="Card_Syn_1"/><Series value="Crimson"/><StarScale value="0.1"/>
+              <RewardStatus><item><key value="AttackPower"/><value value="100.0"/></item></RewardStatus>
+            </item>
+            <item><Id value="Card_Syn_2"/><Series value="Crimson"/><StarScale value="0.1"/>
+              <RewardStatus><item><key value="AttackPower"/><value value="120.0"/></item></RewardStatus>
+            </item>
+            <item><Id value="Card_Syn_3"/><Series value="Crimson"/><StarScale value="0.1"/>
+              <RewardStatus><item><key value="CritRate"/><value value="5.0"/></item></RewardStatus>
+            </item>
+          </Cards>
+          <Synergies>
+            <item><Id value="Crimson_3Set"/><Series value="Crimson"/><RequiredCount value="3"/>
+              <RewardStatus>
+                <item><key value="AttackPower"/><value value="250.0"/></item>
+                <item><key value="CritDamage"/><value value="15.0"/></item>
+              </RewardStatus>
+            </item>
+            <item><Id value="Crimson_3Set_Star2"/><Series value="Crimson"/><RequiredCount value="3"/>
+              <MinStarLevel value="2"/>
+              <RewardStatus><item><key value="AttackPower"/><value value="100.0"/></item></RewardStatus>
+            </item>
+          </Synergies>
+        </allm>
+        """);
+    execSql(
+        db,
+        "INSERT OR REPLACE INTO RandomCardInfo VALUES"
+            + " ('Card_Syn_1','LEGENDARY'),('Card_Syn_2','LEGENDARY'),('Card_Syn_3','LEGENDARY')");
+    execSql(
+        db,
+        "INSERT OR REPLACE INTO account_login_card(account_id,card_id,count,level) VALUES"
+            + " (1,'Card_Syn_1',10,1),(1,'Card_Syn_2',6,2),(1,'Card_Syn_3',4,2)");
+
+    String synRoot = synRes.toString();
+    L012CardDeckPresetService.equipSlot(db, 1L, 0, 0, "Card_Syn_1", synRoot, 500L);
+    L012CardDeckPresetService.equipSlot(db, 1L, 0, 1, "Card_Syn_2", synRoot, 501L);
+    L012CardDeckPresetService.equipSlot(db, 1L, 0, 2, "Card_Syn_3", synRoot, 502L);
+
+    // Prime CollectionPassiveService cache: 100*1.1 + 120*1.2 + 250 = 504.0, CritDamage = 15.0
+    Map<String, Double> beforeBonuses = CollectionPassiveService.bonuses(db, synRoot, 101L);
+    checkClose(beforeBonuses.getOrDefault("AttackPower", 0.0), 504.0, "initial cached AttackPower");
+    checkClose(beforeBonuses.getOrDefault("CritDamage", 0.0), 15.0, "initial cached CritDamage");
+
+    // 1) upgradeCardStarInTxn: Card_Syn_1 level 1 -> 2 activates Crimson_3Set_Star2 (+100)
+    // Expected: 100*1.2 + 120*1.2 + 250 + 100 = 614.0, CritDamage = 15.0
+    try (Connection conn = db.open();
+        WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      L012CardDisassembleGuard.upgradeCardStarInTxn(conn, 1L, "Card_Syn_1", 2, synRoot);
+      tx.commit();
+    }
+    checkClose(
+        scalarDouble(
+            db,
+            "SELECT stat_value FROM p9_card_deck_summary"
+                + " WHERE account_id=1 AND stat_key='AttackPower'"),
+        614.0,
+        "upgradeCardStarInTxn preserves synergy + updates star scaling");
+    checkClose(
+        scalarDouble(
+            db,
+            "SELECT stat_value FROM p9_card_deck_summary"
+                + " WHERE account_id=1 AND stat_key='CritDamage'"),
+        15.0,
+        "upgradeCardStarInTxn preserves CritDamage synergy row");
+
+    // 2) upgradeCardStar (DB entry): Card_Syn_1 level 2 -> 3 & auto-invalidates passive cache
+    // Expected: 100*1.3 + 120*1.2 + 250 + 100 = 624.0
+    L012CardDisassembleGuard.upgradeCardStar(db, 1L, "Card_Syn_1", 3, synRoot);
+    Map<String, Double> afterUpgradeBonuses = CollectionPassiveService.bonuses(db, synRoot, 101L);
+    checkClose(
+        afterUpgradeBonuses.getOrDefault("AttackPower", 0.0),
+        624.0,
+        "upgradeCardStar invalidates CollectionPassiveService cache immediately");
+    checkClose(
+        afterUpgradeBonuses.getOrDefault("CritDamage", 0.0),
+        15.0,
+        "upgradeCardStar preserves CritDamage in passive cache");
+
+    // 3) disassembleCard (0x9510) & disassembleAllByGrade (0xF3B8) preserve synergy & star scaling
+    L012CardDisassembleGuard.disassembleCard(db, 101L, 1L, "Card_Syn_2", 1, synRoot);
+    L012CardProtocolRouter.dispatch(db, 101L, wireRequest(0xF3B8, 4), synRoot);
+    Map<String, Double> afterDisassembleBonuses =
+        CollectionPassiveService.bonuses(db, synRoot, 101L);
+    checkClose(
+        afterDisassembleBonuses.getOrDefault("AttackPower", 0.0),
+        624.0,
+        "disassemble paths preserve star scaling and synergy AttackPower");
+    checkClose(
+        afterDisassembleBonuses.getOrDefault("CritDamage", 0.0),
+        15.0,
+        "disassemble paths preserve CritDamage synergy row");
+  }
+
+  private static double scalarDouble(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        var rs = st.executeQuery(sql)) {
+      check(rs.next(), "missing double row for " + sql);
+      return rs.getDouble(1);
+    }
+  }
+
+  private static void checkClose(double actual, double expected, String msg) {
+    if (Math.abs(actual - expected) > 1e-6) {
+      throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+    }
+    assertions++;
   }
 
   private static Phase9Wire.Request wireRequest(int opcode, Object... fields) {
