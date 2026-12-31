@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.MailService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
@@ -24,6 +25,7 @@ import org.jfzr.feature.Phase9Auction;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
 public final class CashExchangeExpiryIsolationRegression {
@@ -292,6 +294,131 @@ public final class CashExchangeExpiryIsolationRegression {
         "periodic sweep runs again after 5s interval elapses");
   }
 
+  private static long totalServerGold(Database db) throws Exception {
+    long walletGold = queryLong(db, "SELECT COALESCE(SUM(gold), 0) FROM game_character");
+    long escrowGold = queryLong(db, "SELECT COALESCE(SUM(gold), 0) FROM economy_cash_escrow");
+    long mailGold = queryLong(db,
+        "SELECT COALESCE(SUM(gold), 0) FROM track2_mail WHERE claimed=0 AND deleted=0");
+    long orphanGold = queryLong(db,
+        "SELECT COALESCE(SUM(balance), 0) FROM economy_system_account"
+            + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
+    return walletGold + escrowGold + mailGold + orphanGold;
+  }
+
+  private static void verifySoftDeletedSellerActiveTradeRejected(
+      Database db, long softOrderId) throws Exception {
+    Session softSeller = makeSession(302, 12L, "SoftDelSellerB");
+    Session buyer = makeSession(304, 14L, "ActiveBuyerD");
+    long[] buyerBefore = new long[] {
+        queryLong(db, "SELECT gold FROM game_character WHERE id=304"),
+        queryLong(db, "SELECT dia FROM game_character WHERE id=304")
+    };
+    Map<String, Object> cancelReply = dispatch(db, softSeller,
+        P12EconomyService.OP_CASH_EXCHANGE_UNREGISTER, new PacketWriter().u64(softOrderId).toByteArray());
+    check(((Number) cancelReply.get("Result")).intValue() == 1,
+        "soft-deleted seller active cancel rejected");
+    Map<String, Object> partialBuyReply = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+        new PacketWriter().u64(softOrderId).u32(10_000).u32(1_000).toByteArray());
+    check(((Number) partialBuyReply.get("Result")).intValue() == 1,
+        "active buyer partial purchase of soft-deleted seller order rejected");
+    Map<String, Object> buyReply = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
+        new PacketWriter().u64(softOrderId).u32(25_000).u32(2_500).toByteArray());
+    check(((Number) buyReply.get("Result")).intValue() == 1,
+        "active buyer full purchase of soft-deleted seller order rejected");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=304") == buyerBefore[0]
+        && queryLong(db, "SELECT dia FROM game_character WHERE id=304") == buyerBefore[1],
+        "buyer wallet unchanged after soft-deleted buy rejection");
+    check(queryLong(db, "SELECT gold FROM economy_cash_escrow WHERE order_id=?", softOrderId) == 25_000L,
+        "soft-deleted seller escrow intact after rejected cancel and buy");
+  }
+
+  private static void verifySoftDeletedSellerMailRefundAndConservation() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-ce-softdel-conserv-");
+    Path dbPath = dir.resolve("ce-softdel-conserv.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedSchema(db);
+      exec(db, "INSERT INTO account VALUES(11,'ActiveSellerA',0,0),(12,'SoftDelSellerB',0,0),"
+          + "(13,'HardDelSellerC',0,0),(14,'ActiveBuyerD',0,0)");
+      exec(db, "INSERT INTO game_character VALUES"
+          + "(301,11,'ActiveSellerA',100000,500,NULL,'now'),"
+          + "(302,12,'SoftDelSellerB',100000,500,NULL,'now'),"
+          + "(303,13,'HardDelSellerC',100000,500,NULL,'now'),"
+          + "(304,14,'ActiveBuyerD',50000,50000,NULL,'now')");
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      long nowMs = System.currentTimeMillis();
+      long expiresAt = nowMs + 60_000L;
+      var orderA = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 301, 25_000L, 2_500L, expiresAt);
+      var orderB = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 302, 25_000L, 2_500L, expiresAt + 1L);
+      var orderC = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 303, 25_000L, 2_500L, expiresAt + 2L);
+      check(orderA.applied() && orderB.applied() && orderC.applied(), "3 conservation orders registered");
+
+      exec(db, "UPDATE game_character SET delete_at='2026-12-31T00:00:00Z' WHERE id=302");
+      exec(db, "DELETE FROM game_character WHERE id=303");
+      verifySoftDeletedSellerActiveTradeRejected(db, orderB.primaryId());
+
+      long orphanBefore = queryLong(db,
+          "SELECT COALESCE(SUM(balance), 0) FROM economy_system_account"
+              + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
+      long serverGoldBefore = totalServerGold(db);
+      int swept = P12EconomyService.expireCashExchangeOrders(dao, expiresAt + 60_000L);
+      check(swept == 3, "all 3 orders (active, soft-deleted, hard-deleted) expired");
+      check(totalServerGold(db) == serverGoldBefore, "server gold strictly conserved after expiry");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow") == 0L,
+          "all 3 expired escrow rows cleared");
+
+      // Active seller A: refunded directly to wallet.
+      check("EXPIRED".equals(queryString(db,
+          "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", orderA.primaryId())),
+          "active seller A order EXPIRED");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=301") == 100_000L,
+          "active seller A wallet restored to 100000");
+
+      // Soft-deleted seller B: wallet untouched, refunded via CASH_EXCHANGE mail, then restored & claimed.
+      long softOrderId = orderB.primaryId();
+      check("EXPIRED".equals(queryString(db,
+          "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", softOrderId)),
+          "soft-deleted seller B order EXPIRED");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=302") == 75_000L,
+          "soft-deleted seller B wallet not directly mutated");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM track2_mail WHERE owner=302 AND gold=25000 AND claimed=0 AND deleted=0") == 1L,
+          "soft-deleted seller B received 1 unclaimed 25000-gold mail");
+      long mailId = queryLong(db,
+          "SELECT mail_id FROM p4_mail_delivery WHERE owner=302 AND source_key=?",
+          "cash_exchange:expire:" + softOrderId);
+      check(mailId > 0L, "p4_mail_delivery recorded cash_exchange:expire idempotency key for B");
+      exec(db, "UPDATE game_character SET delete_at=NULL WHERE id=302");
+      new MailService(db).claim(302L, mailId);
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=302") == 100_000L,
+          "restored seller B wallet exactly 100000 after claiming mail");
+      check(totalServerGold(db) == serverGoldBefore, "server gold strictly conserved after B claims mail");
+
+      // Hard-deleted seller C: forfeited to system:orphan_escrow with no mail.
+      check("EXPIRED".equals(queryString(db,
+          "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", orderC.primaryId())),
+          "hard-deleted seller C order EXPIRED");
+      check(queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=303") == 0L,
+          "hard-deleted seller C received no mail");
+      long orphanAfter = queryLong(db,
+          "SELECT COALESCE(SUM(balance), 0) FROM economy_system_account"
+              + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
+      check(orphanAfter - orphanBefore == 25_000L,
+          "system:orphan_escrow increased by exactly 25000 for hard-deleted seller C only");
+      check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+          + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+          "conservation test double-entry journal strictly balanced");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
@@ -304,6 +431,7 @@ public final class CashExchangeExpiryIsolationRegression {
       verifyMixedBatchIsolationAndDefenses(db, dao);
       verifyTerminalBridgeOrdersExcludedWithoutWriteTx(db, dao);
       verifyPeriodicAuctionTickDriver(db, dao);
+      verifySoftDeletedSellerMailRefundAndConservation();
       System.out.printf("{\"cashExchangeExpiryIsolationAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       if (prevStockSync == null) {
