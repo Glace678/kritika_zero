@@ -163,7 +163,7 @@ public final class CrossStageTransferBoundaryRegression {
     StageRoom newRoom = session.stageRoom();
     StageCombatState newCombat = newRoom.combat();
     check(newRoom != oldRoom, "cross-stage dungeon transfer rebuilds StageRoom");
-    check(!session.gate().isOpen(), "cross-stage dungeon transfer discards LoadingGate");
+    check(session.gate().isOpen(), "cross-stage dungeon transfer reopens LoadingGate until load ack");
     check("StageB".equals(session.currentStage()), "transitioned to StageB");
     check("Sector01".equals(session.combatSector()), "entered same-named Sector01");
     check("StageB".equals(session.sectorResetStage()), "sectorResetStage updated to StageB");
@@ -184,6 +184,8 @@ public final class CrossStageTransferBoundaryRegression {
         "persisted StageB transition");
 
     channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0xFE97, new byte[0])));
+    channel.runPendingTasks();
+    check(!session.gate().isOpen(), "0xFE97 closes LoadingGate after cross-stage dungeon transfer");
     channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0x9033, new byte[0])));
     List<Integer> postLoadOps = drainOpcodes(channel);
     check(session.round1TailSent(), "first 0x9033 sets round1TailSent=true without changedSector misdetection");
@@ -227,7 +229,7 @@ public final class CrossStageTransferBoundaryRegression {
     check(session.pendingVillageReturn() == null, "pendingVillageReturn cleared on return village");
     check(!session.nextStageEntry(), "nextStageEntry cleared on return village");
     check(session.stageRoom() != oldRoom, "old dungeon StageRoom retired via leaveStageRoom");
-    check(!session.gate().isOpen(), "cross-stage village transfer discards LoadingGate");
+    check(session.gate().isOpen(), "cross-stage village transfer reopens LoadingGate until load ack");
     check(session.pendingSectorName() == null, "pendingSectorName cleared on return village");
     check(session.pendingSectorTail() == null, "pendingSectorTail cleared on return village");
     check(warpOps.contains(42021) && warpOps.contains(60229), "emitted JoinVillage and clock: " + warpOps);
@@ -240,6 +242,7 @@ public final class CrossStageTransferBoundaryRegression {
 
     StageLoadRouter.onStageLoaded(handler, session, new Packet(0x9033, new byte[0]));
     List<Integer> loadedOps = drainOpcodes(channel);
+    check(!session.gate().isOpen(), "0x9033 closes LoadingGate after cross-stage village transfer");
     check(session.pendingSectorName() == null, "pendingSectorName remains null after StageLoaded");
     check(loadedOps.contains(12378), "VillageLoadEnd emitted on village StageLoaded: " + loadedOps);
     check(!loadedOps.contains(0xF704), "no gated 0xF704 replayed on village StageLoaded: " + loadedOps);

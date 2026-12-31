@@ -255,9 +255,10 @@ public final class StageSameStageReentryRegression {
     require(session.gate().open("test-sector"), "LoadingGate must open");
     require(session.gate().intercept(0xF704, new byte[] {1, 2, 3, 4}), "0xF704 must be intercepted");
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
-    require(!session.gate().isOpen(), "0xD20F restart must discard LoadingGate");
+    require(session.gate().isOpen(), "0xD20F restart must keep new LoadingGate open until load ack");
     List<Integer> restartLoadOps = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0xFE97, new byte[0]));
     restartLoadOps.addAll(dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
+    require(!session.gate().isOpen(), "0xFE97/0x9033 must close LoadingGate after 0xD20F restart");
     require(!restartLoadOps.contains(0xF704), "0xD20F restart must not replay gated 0xF704: " + restartLoadOps);
     session.stageRoom().waves().bind(session, ctx.stageInfos().catalog(), System.nanoTime());
     StageWaveRuntime.Passage passageAfterRestart =
@@ -269,18 +270,20 @@ public final class StageSameStageReentryRegression {
     require(session.gate().open("test-sector-diff"), "LoadingGate must open before diff switch");
     require(session.gate().intercept(0xF704, new byte[] {5, 6, 7, 8}), "0xF704 must be intercepted");
     dispatch(handler, session, channel, startStage(STAGE, DIFF_CHALLENGE, false, false));
-    require(!session.gate().isOpen(), "0xD20F difficulty switch must discard LoadingGate");
+    require(session.gate().isOpen(), "0xD20F difficulty switch must keep new LoadingGate open until load ack");
     List<Integer> diffLoadOps = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0xFE97, new byte[0]));
     diffLoadOps.addAll(dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
+    require(!session.gate().isOpen(), "0xFE97/0x9033 must close LoadingGate after 0xD20F difficulty switch");
     require(!diffLoadOps.contains(0xF704), "0xD20F difficulty switch must not replay gated 0xF704: " + diffLoadOps);
 
     // Scenario 5c: Open LoadingGate with suspended 0xF704 frame, then 0x943F ReturnVillage.
     require(session.gate().open("test-sector-return"), "LoadingGate must open before return village");
     require(session.gate().intercept(0xF704, new byte[] {9, 10, 11, 12}), "0xF704 must be intercepted");
     dispatch(handler, session, channel, new Packet(0x943F, new byte[0]));
-    require(!session.gate().isOpen(), "0x943F return village must discard LoadingGate");
+    require(session.gate().isOpen(), "0x943F return village must reopen LoadingGate until load ack");
     List<Integer> returnLoadOps = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0xFE97, new byte[0]));
     returnLoadOps.addAll(dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
+    require(!session.gate().isOpen(), "0xFE97/0x9033 must close LoadingGate after 0x943F return village");
     require(!returnLoadOps.contains(0xF704), "0x943F return village must not replay gated 0xF704: " + returnLoadOps);
   }
 
@@ -1368,6 +1371,10 @@ public final class StageSameStageReentryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
     s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
     s.execute("CREATE TABLE IF NOT EXISTS promotion_trial_mentor(stage_id TEXT, npc_id TEXT, trainer_id TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_title(oid INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,title_id TEXT NOT NULL,source_quest TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,UNIQUE(character_id,title_id))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_equip_unlock(character_id INTEGER NOT NULL,equip_part TEXT NOT NULL,source_quest TEXT NOT NULL,PRIMARY KEY(character_id,equip_part))");
+    s.execute("CREATE TABLE IF NOT EXISTS quest_equip_part_enum(name TEXT PRIMARY KEY,wire_value INTEGER NOT NULL,source TEXT NOT NULL)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,created_at TEXT DEFAULT CURRENT_TIMESTAMP,option_choice TEXT,expire_time TEXT,tab INTEGER NOT NULL DEFAULT 0)");
   }
 
   private static void seedDataRows(Statement s) throws Exception {
