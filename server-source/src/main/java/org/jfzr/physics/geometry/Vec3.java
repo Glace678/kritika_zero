@@ -47,34 +47,29 @@ public record Vec3(double x, double y, double z) {
     }
 
     public double norm() {
-        double squared = normSquared();
-        if (squared >= SAFE_NORM_SQ_MIN && squared <= SAFE_NORM_SQ_MAX) {
-            return Math.sqrt(squared);
+        double maxAbs = maxAbsComponent();
+        if (maxAbs == 0) {
+            return 0.0;
         }
-        double scale = maxAbsComponent();
-        if (scale == 0) {
-            return 0;
-        }
-        double sx = x / scale;
-        double sy = y / scale;
-        double sz = z / scale;
-        return scale * Math.sqrt((sx * sx + sy * sy) + sz * sz);
+        int shift = -Math.getExponent(maxAbs);
+        double sx = Math.scalb(x, shift);
+        double sy = Math.scalb(y, shift);
+        double sz = Math.scalb(z, shift);
+        double scaledNorm = Math.sqrt((sx * sx + sy * sy) + sz * sz);
+        return Math.scalb(scaledNorm, -shift);
     }
 
     public Vec3 normalized() {
-        double squared = normSquared();
-        if (squared >= SAFE_NORM_SQ_MIN && squared <= SAFE_NORM_SQ_MAX) {
-            return times(1 / Math.sqrt(squared));
-        }
-        double scale = maxAbsComponent();
-        if (scale == 0) {
+        double maxAbs = maxAbsComponent();
+        if (maxAbs == 0) {
             throw new IllegalArgumentException("zero direction");
         }
-        double sx = x / scale;
-        double sy = y / scale;
-        double sz = z / scale;
-        double inv = 1 / Math.sqrt((sx * sx + sy * sy) + sz * sz);
-        return new Vec3(sx * inv, sy * inv, sz * inv);
+        int shift = -Math.getExponent(maxAbs);
+        double sx = Math.scalb(x, shift);
+        double sy = Math.scalb(y, shift);
+        double sz = Math.scalb(z, shift);
+        double scaledNorm = Math.sqrt((sx * sx + sy * sy) + sz * sz);
+        return new Vec3(sx / scaledNorm, sy / scaledNorm, sz / scaledNorm);
     }
 
     public double coordinate(int axis) {

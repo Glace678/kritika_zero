@@ -24,76 +24,80 @@ final class SimplexProjection {
     }
 
     static Result closest(List<Vec3> vertices) {
-        if (vertices.isEmpty()) {
-            throw new IllegalArgumentException("empty simplex");
+        double maxAbs = maxAbs(vertices);
+        int shift = 0;
+        if (maxAbs > 0) {
+            shift = -Math.getExponent(maxAbs);
         }
-        double scale = maxScale(vertices);
-        if (scale == 0) {
-            return new Result(Vec3.ZERO, List.of(vertices.getFirst()));
-        }
-        if (scale >= SAFE_SCALE_MIN && scale <= SAFE_SCALE_MAX) {
-            return closestOn(vertices, vertices, 1.0);
-        }
-        return closestOn(vertices, scaleVertices(vertices, scale), scale);
-    }
-
-    private static Result closestOn(List<Vec3> original, List<Vec3> working, double scale) {
+        List<Vec3> working = scaleVertices(vertices, shift);
         Vec3 closestPoint = null;
         int closestMask = 0;
-        double bestSquared = Double.POSITIVE_INFINITY;
+        double bestNorm = Double.POSITIVE_INFINITY;
         for (int mask = 1; mask < (1 << working.size()); mask++) {
             List<Vec3> feature = feature(working, mask);
             Vec3 candidate = projectAffineInterior(feature);
             if (candidate == null) {
                 continue;
             }
-            double squared = candidate.normSquared();
-            if (squared < bestSquared) {
+            double distance = candidate.norm();
+            if (Double.isFinite(distance) && distance < bestNorm) {
                 closestPoint = candidate;
                 closestMask = mask;
-                bestSquared = squared;
+                bestNorm = distance;
             }
         }
         if (closestPoint == null) {
             throw new ArithmeticException("no finite simplex projection");
         }
-        Vec3 resultPoint = scale == 1.0 ? closestPoint : unscalePoint(closestPoint, scale);
-        return new Result(resultPoint, feature(original, closestMask));
+        return unscaleResult(closestPoint, shift, vertices, closestMask);
     }
 
-    private static double maxScale(List<Vec3> vertices) {
-        double scale = 0;
+    private static double maxAbs(List<Vec3> vertices) {
+        double maxAbs = 0;
         for (Vec3 vertex : vertices) {
-            scale = Math.max(scale, vertex.maxAbsComponent());
+            maxAbs = Math.max(maxAbs, Math.abs(vertex.x()));
+            maxAbs = Math.max(maxAbs, Math.abs(vertex.y()));
+            maxAbs = Math.max(maxAbs, Math.abs(vertex.z()));
         }
-        return scale;
+        return maxAbs;
     }
 
-    private static List<Vec3> scaleVertices(List<Vec3> vertices, double scale) {
+    private static List<Vec3> scaleVertices(List<Vec3> vertices, int shift) {
+        if (shift == 0) {
+            return vertices;
+        }
         List<Vec3> scaled = new ArrayList<>(vertices.size());
         for (Vec3 vertex : vertices) {
-            scaled.add(scaleDown(vertex, scale));
+            scaled.add(new Vec3(
+                    Math.scalb(vertex.x(), shift),
+                    Math.scalb(vertex.y(), shift),
+                    Math.scalb(vertex.z(), shift)));
         }
         return scaled;
     }
 
-    private static Vec3 scaleDown(Vec3 vertex, double scale) {
-        return new Vec3(vertex.x() / scale, vertex.y() / scale, vertex.z() / scale);
-    }
-
-    private static Vec3 unscalePoint(Vec3 point, double scale) {
-        double x = unscaleCoord(point.x(), scale);
-        double y = unscaleCoord(point.y(), scale);
-        double z = unscaleCoord(point.z(), scale);
-        return new Vec3(x, y, z);
-    }
-
-    private static double unscaleCoord(double coord, double scale) {
-        double value = coord * scale;
-        if (!Double.isFinite(value)) {
-            return Math.copySign(scale, coord);
+    private static Result unscaleResult(Vec3 closestPoint, int shift, List<Vec3> vertices, int closestMask) {
+        List<Vec3> selected = feature(vertices, closestMask);
+        if (shift == 0) {
+            return new Result(closestPoint, selected);
         }
-        return value;
+        double ux = Math.scalb(closestPoint.x(), -shift);
+        double uy = Math.scalb(closestPoint.y(), -shift);
+        double uz = Math.scalb(closestPoint.z(), -shift);
+        if (Double.isFinite(ux) && Double.isFinite(uy) && Double.isFinite(uz)) {
+            return new Result(new Vec3(ux, uy, uz), selected);
+        }
+        Vec3 nearest = selected.getFirst();
+        double bestNorm = nearest.norm();
+        for (int index = 1; index < selected.size(); index++) {
+            Vec3 candidate = selected.get(index);
+            double candidateNorm = candidate.norm();
+            if (candidateNorm < bestNorm) {
+                nearest = candidate;
+                bestNorm = candidateNorm;
+            }
+        }
+        return new Result(nearest, List.of(nearest));
     }
 
     private static List<Vec3> feature(List<Vec3> vertices, int mask) {
@@ -122,16 +126,19 @@ final class SimplexProjection {
         if (!(squared > 0) || !Double.isFinite(squared)) {
             return null;
         }
-        double invSquared = 1 / squared;
-        if (!Double.isFinite(invSquared)) {
-            return null;
-        }
         double weight = -anchor.dot(edge) / squared;
         if (!(weight > 0 && weight < 1)) {
             return null;
         }
         // (edge × (anchor × edge)) / |edge|² is the perpendicular part of anchor.
-        return edge.cross(anchor.cross(edge)).times(invSquared);
+        Vec3 cross = edge.cross(anchor.cross(edge));
+        double px = cross.x() / squared;
+        double py = cross.y() / squared;
+        double pz = cross.z() / squared;
+        if (!Double.isFinite(px) || !Double.isFinite(py) || !Double.isFinite(pz)) {
+            return null;
+        }
+        return new Vec3(px, py, pz);
     }
 
     private static Vec3 projectPlane(Vec3 anchor, Vec3 second, Vec3 third) {
@@ -148,11 +155,14 @@ final class SimplexProjection {
         if (!(weightOne > 0 && weightTwo > 0 && weightOne + weightTwo < 1)) {
             return null;
         }
-        double factor = anchor.dot(normal) / squared;
-        if (!Double.isFinite(factor)) {
+        double scale = anchor.dot(normal) / squared;
+        double px = normal.x() * scale;
+        double py = normal.y() * scale;
+        double pz = normal.z() * scale;
+        if (!Double.isFinite(px) || !Double.isFinite(py) || !Double.isFinite(pz)) {
             return null;
         }
-        return normal.times(factor);
+        return new Vec3(px, py, pz);
     }
 
     private static Vec3 projectVolume(Vec3 anchor, Vec3 second, Vec3 third, Vec3 fourth) {
