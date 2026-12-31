@@ -1,7 +1,7 @@
 /* 【模块职责】确定性战斗时空黑匣服务：环形帧快照录制、任意帧 T 瞬时倒带、反事实分叉与幽灵镜像导出。
- * 【上游入口与下游输出】按 sessionId 记录固定上限的帧状态快照，输出倒带起点与幽灵陪练回放带。
- * 【线程模型与不变量】单会话独立加锁，严格限制每会话容量（默认 600 帧），防止内存无界增长。
- * 【安全修改指南（供人类与轻量 AI 阅读）】仅用于练习房/单人复盘与幽灵镜像，禁止改写联机正式战斗历史。
+ * 【上游入口与下游输出】按 ownerId+sessionId 记录固定上限帧快照，提供配额隔离、只读封存与幽灵回放带导出。
+ * 【线程模型与不变量】单会话独立加锁、配额与淘汰由 capacityLock 串行化；封存状态不可逆且严格校验归属。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】仅用于练习房/单人复盘与幽灵镜像，禁止跨账号访问或倒带覆写只读/封存会话。
  */
 
 package org.jfzr.feature.zenith;
@@ -9,12 +9,20 @@ package org.jfzr.feature.zenith;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class TimeTravelBlackboxService {
   public static final int DEFAULT_MAX_SESSIONS = 256;
+  public static final int DEFAULT_MAX_SESSIONS_PER_OWNER = 8;
+  private static final String ANONYMOUS_OWNER = new String("\0anonymous-practice");
+
+  public enum SessionMode {
+    PRACTICE_MUTABLE,
+    READ_ONLY_ARCHIVE
+  }
 
   public record TickFrame(
       long tick,
@@ -79,10 +87,16 @@ public final class TimeTravelBlackboxService {
 
   private static final class RingLog {
     final TickFrame[] slots;
-    int head, size;
+    final String ownerId;
+    final SessionMode mode;
+    volatile boolean sealed;
+    int head;
+    int size;
 
-    RingLog(int capacity) {
-      slots = new TickFrame[capacity];
+    RingLog(int capacity, String ownerId, SessionMode mode) {
+      this.slots = new TickFrame[capacity];
+      this.ownerId = ownerId;
+      this.mode = mode;
     }
 
     TickFrame at(int index) {
@@ -90,6 +104,9 @@ public final class TimeTravelBlackboxService {
     }
 
     void append(TickFrame f) {
+      if (sealed) {
+        throw new IllegalStateException("Blackbox session is sealed read-only");
+      }
       if (size > 0 && f.tick() <= at(size - 1).tick()) {
         throw new IllegalArgumentException("Ticks must strictly increase");
       }
@@ -103,13 +120,13 @@ public final class TimeTravelBlackboxService {
     }
 
     int floor(long target) {
-      int lo = 0, hi = size;
+      int lo = 0;
+      int hi = size;
       while (lo < hi) {
         int mid = (lo + hi) >>> 1;
         if (at(mid).tick() <= target) {
           lo = mid + 1;
-        }
-        else {
+        } else {
           hi = mid;
         }
       }
@@ -126,6 +143,9 @@ public final class TimeTravelBlackboxService {
     }
 
     TickFrame rewindTo(long targetTick) {
+      if (mode == SessionMode.READ_ONLY_ARCHIVE || sealed) {
+        throw new IllegalStateException("Cannot rewind read-only or sealed blackbox session");
+      }
       int found = floor(targetTick);
       if (found < 0) {
         throw new IllegalArgumentException("Tick not retained in blackbox: " + targetTick);
@@ -140,17 +160,25 @@ public final class TimeTravelBlackboxService {
 
   private final int maxFramesPerSession;
   private final int maxSessions;
+  private final int maxSessionsPerOwner;
   private final Map<String, RingLog> logs = new ConcurrentHashMap<>();
   private final Deque<String> sessionOrder = new ArrayDeque<>();
+  private final Map<String, Deque<String>> ownerOrders = new HashMap<>();
   private final Object capacityLock = new Object();
 
   public TimeTravelBlackboxService(int maxFramesPerSession) {
-    this(maxFramesPerSession, DEFAULT_MAX_SESSIONS);
+    this(maxFramesPerSession, DEFAULT_MAX_SESSIONS, DEFAULT_MAX_SESSIONS_PER_OWNER);
   }
 
   public TimeTravelBlackboxService(int maxFramesPerSession, int maxSessions) {
+    this(maxFramesPerSession, maxSessions, DEFAULT_MAX_SESSIONS_PER_OWNER);
+  }
+
+  public TimeTravelBlackboxService(
+      int maxFramesPerSession, int maxSessions, int maxSessionsPerOwner) {
     this.maxFramesPerSession = Math.max(16, Math.min(3600, maxFramesPerSession));
     this.maxSessions = Math.max(1, Math.min(4096, maxSessions));
+    this.maxSessionsPerOwner = Math.max(1, Math.min(this.maxSessions, maxSessionsPerOwner));
   }
 
   public int maxFramesPerSession() {
@@ -161,61 +189,126 @@ public final class TimeTravelBlackboxService {
     return maxSessions;
   }
 
+  public int maxSessionsPerOwner() {
+    return maxSessionsPerOwner;
+  }
+
   public int sessionCount() {
     return logs.size();
   }
 
+  public int ownerSessionCount(String ownerId) {
+    validateOwnerId(ownerId);
+    synchronized (capacityLock) {
+      Deque<String> owned = ownerOrders.get(ownerId);
+      return owned == null ? 0 : owned.size();
+    }
+  }
+
   public int frameCount(String sessionId) {
-    RingLog log = require(sessionId);
+    return frameCount(ANONYMOUS_OWNER, sessionId);
+  }
+
+  public int frameCount(String ownerId, String sessionId) {
+    validateOwnerId(ownerId);
+    RingLog log = requireOwned(ownerId, sessionId);
     synchronized (log) {
       return log.size;
     }
   }
 
-  public void record(String sessionId, TickFrame frame) {
+  public void openSession(String ownerId, String sessionId, SessionMode mode) {
+    validateOwnerId(ownerId);
     validateSessionId(sessionId);
-    if (frame == null) {
-      throw new IllegalArgumentException("TickFrame must not be null");
+    if (mode == null) {
+      throw new IllegalArgumentException("Blackbox SessionMode must not be null");
     }
-    if (!Double.isFinite(frame.playerX()) || !Double.isFinite(frame.playerZ())) {
-      throw new IllegalArgumentException("TickFrame coordinates must be finite");
+    synchronized (capacityLock) {
+      RingLog existing = logs.get(sessionId);
+      if (existing != null) {
+        verifyOwner(existing, ownerId, sessionId);
+        if (existing.sealed || existing.mode != mode) {
+          throw new IllegalStateException("Cannot reopen sealed or mismatched session: " + sessionId);
+        }
+        return;
+      }
+      insertSessionLocked(ownerId, sessionId, new RingLog(maxFramesPerSession, ownerId, mode), null);
     }
-    if (frame.playerHp() < 0 || frame.bossHp() < 0) {
-      throw new IllegalArgumentException("TickFrame HP values must be non-negative");
-    }
-    RingLog log = getOrCreateLog(sessionId);
+  }
+
+  public void record(String sessionId, TickFrame frame) {
+    record(ANONYMOUS_OWNER, sessionId, frame);
+  }
+
+  public void record(String ownerId, String sessionId, TickFrame frame) {
+    validateOwnerId(ownerId);
+    validateSessionId(sessionId);
+    validateFrame(frame);
+    RingLog log = getOrCreateLog(ownerId, sessionId);
     synchronized (log) {
       log.append(frame);
     }
   }
 
   public TickFrame rewind(String sessionId, long targetTick) {
-    RingLog log = require(sessionId);
+    return rewind(ANONYMOUS_OWNER, sessionId, targetTick);
+  }
+
+  public TickFrame rewind(String ownerId, String sessionId, long targetTick) {
+    validateOwnerId(ownerId);
+    RingLog log = requireOwned(ownerId, sessionId);
     synchronized (log) {
       return log.rewindTo(targetTick);
     }
   }
 
+  public void sealReadOnly(String ownerId, String sessionId) {
+    validateOwnerId(ownerId);
+    validateSessionId(sessionId);
+    RingLog log = requireOwned(ownerId, sessionId);
+    synchronized (log) {
+      log.sealed = true;
+    }
+  }
+
   public GhostTape forkCounterfactual(
       String sourceSessionId, String branchSessionId, long forkTick) {
+    return forkCounterfactual(ANONYMOUS_OWNER, sourceSessionId, branchSessionId, forkTick);
+  }
+
+  public GhostTape forkCounterfactual(
+      String ownerId, String sourceSessionId, String branchSessionId, long forkTick) {
+    validateOwnerId(ownerId);
     validateSessionId(branchSessionId);
-    RingLog src = require(sourceSessionId);
+    RingLog src = requireOwned(ownerId, sourceSessionId);
     List<TickFrame> prefix;
+    boolean readOnlyBranch;
     synchronized (src) {
       prefix = src.prefix(forkTick);
+      readOnlyBranch = src.mode == SessionMode.READ_ONLY_ARCHIVE || src.sealed;
     }
     if (prefix.isEmpty()) {
       throw new IllegalArgumentException("No frames at or before fork tick " + forkTick);
     }
-    RingLog branch = new RingLog(maxFramesPerSession);
+    SessionMode branchMode =
+        readOnlyBranch ? SessionMode.READ_ONLY_ARCHIVE : SessionMode.PRACTICE_MUTABLE;
+    RingLog branch = new RingLog(maxFramesPerSession, ownerId, branchMode);
     prefix.forEach(branch::append);
-    registerBranch(branchSessionId, branch, sourceSessionId);
+    if (readOnlyBranch) {
+      branch.sealed = true;
+    }
+    registerBranch(ownerId, branchSessionId, branch, sourceSessionId);
     return new GhostTape(
         branchSessionId, prefix.getFirst().tick(), prefix.getLast().tick(), List.copyOf(prefix));
   }
 
   public GhostTape exportGhostTape(String sessionId) {
-    RingLog log = require(sessionId);
+    return exportGhostTape(ANONYMOUS_OWNER, sessionId);
+  }
+
+  public GhostTape exportGhostTape(String ownerId, String sessionId) {
+    validateOwnerId(ownerId);
+    RingLog log = requireOwned(ownerId, sessionId);
     synchronized (log) {
       List<TickFrame> copy = List.copyOf(log.prefix(Long.MAX_VALUE));
       long start = copy.isEmpty() ? 0L : copy.getFirst().tick();
@@ -225,7 +318,11 @@ public final class TimeTravelBlackboxService {
   }
 
   public ReadOnlyReplay openReadOnlyReplay(String sessionId) {
-    GhostTape tape = exportGhostTape(sessionId);
+    return openReadOnlyReplay(ANONYMOUS_OWNER, sessionId);
+  }
+
+  public ReadOnlyReplay openReadOnlyReplay(String ownerId, String sessionId) {
+    GhostTape tape = exportGhostTape(ownerId, sessionId);
     return new ReadOnlyReplay(tape.sessionId(), tape.frames());
   }
 
@@ -273,56 +370,121 @@ public final class TimeTravelBlackboxService {
   }
 
   public boolean closePractice(String sessionId) {
+    if (sessionId == null || sessionId.isBlank()) {
+      return false;
+    }
+    return closePractice(ANONYMOUS_OWNER, sessionId);
+  }
+
+  public boolean closePractice(String ownerId, String sessionId) {
+    validateOwnerId(ownerId);
+    validateSessionId(sessionId);
     synchronized (capacityLock) {
+      RingLog existing = logs.get(sessionId);
+      if (existing == null) {
+        return false;
+      }
+      verifyOwner(existing, ownerId, sessionId);
+      logs.remove(sessionId);
       sessionOrder.remove(sessionId);
-      return logs.remove(sessionId) != null;
+      removeFromOwnerOrder(ownerId, sessionId);
+      return true;
     }
   }
 
-  private RingLog getOrCreateLog(String sessionId) {
+  private RingLog getOrCreateLog(String ownerId, String sessionId) {
     RingLog existing = logs.get(sessionId);
     if (existing != null) {
+      verifyOwner(existing, ownerId, sessionId);
       return existing;
     }
     synchronized (capacityLock) {
       RingLog again = logs.get(sessionId);
       if (again != null) {
+        verifyOwner(again, ownerId, sessionId);
         return again;
       }
-      evictOldestIfFull(null);
-      RingLog created = new RingLog(maxFramesPerSession);
-      logs.put(sessionId, created);
-      sessionOrder.addLast(sessionId);
+      RingLog created = new RingLog(maxFramesPerSession, ownerId, SessionMode.PRACTICE_MUTABLE);
+      insertSessionLocked(ownerId, sessionId, created, null);
       return created;
     }
   }
 
-  private void registerBranch(String branchSessionId, RingLog branch, String protectedSessionId) {
+  private void registerBranch(
+      String ownerId, String branchSessionId, RingLog branch, String protectedSessionId) {
     synchronized (capacityLock) {
-      if (logs.containsKey(branchSessionId)) {
+      RingLog existing = logs.get(branchSessionId);
+      if (existing != null) {
+        verifyOwner(existing, ownerId, branchSessionId);
         throw new IllegalArgumentException("Choose a fresh practice branch name");
       }
-      evictOldestIfFull(protectedSessionId);
-      logs.put(branchSessionId, branch);
-      sessionOrder.addLast(branchSessionId);
+      insertSessionLocked(ownerId, branchSessionId, branch, protectedSessionId);
     }
   }
 
-  private void evictOldestIfFull(String protectedSessionId) {
+  private void insertSessionLocked(
+      String ownerId, String sessionId, RingLog log, String protectedSessionId) {
+    Deque<String> owned = ownerOrders.get(ownerId);
+    while (owned != null && owned.size() >= maxSessionsPerOwner) {
+      String victim =
+          pollEvictable(owned, protectedSessionId, "Blackbox owner session quota reached");
+      sessionOrder.remove(victim);
+      logs.remove(victim);
+    }
     while (logs.size() >= maxSessions && !sessionOrder.isEmpty()) {
-      String candidate = sessionOrder.pollFirst();
+      String victim =
+          pollEvictable(sessionOrder, protectedSessionId, "Blackbox session capacity reached");
+      RingLog removed = logs.remove(victim);
+      if (removed != null) {
+        removeFromOwnerOrder(removed.ownerId, victim);
+      }
+    }
+    logs.put(sessionId, log);
+    sessionOrder.addLast(sessionId);
+    ownerOrders.computeIfAbsent(ownerId, ignored -> new ArrayDeque<>()).addLast(sessionId);
+  }
+
+  private static String pollEvictable(
+      Deque<String> queue, String protectedSessionId, String errMsg) {
+    int remaining = queue.size();
+    while (remaining-- > 0) {
+      String candidate = queue.pollFirst();
       if (candidate == null) {
         break;
       }
-      if (candidate.equals(protectedSessionId)) {
-        if (sessionOrder.isEmpty()) {
-          sessionOrder.addLast(candidate);
-          throw new IllegalStateException("Blackbox session capacity reached");
-        }
-        sessionOrder.addLast(candidate);
-        continue;
+      if (!candidate.equals(protectedSessionId)) {
+        return candidate;
       }
-      logs.remove(candidate);
+      queue.addLast(candidate);
+    }
+    throw new IllegalStateException(errMsg);
+  }
+
+  private void removeFromOwnerOrder(String ownerId, String sessionId) {
+    Deque<String> owned = ownerOrders.get(ownerId);
+    if (owned != null && owned.remove(sessionId) && owned.isEmpty()) {
+      ownerOrders.remove(ownerId);
+    }
+  }
+
+  private static void validateFrame(TickFrame frame) {
+    if (frame == null) {
+      throw new IllegalArgumentException("TickFrame must not be null");
+    }
+    if (!Double.isFinite(frame.playerX()) || !Double.isFinite(frame.playerZ())) {
+      throw new IllegalArgumentException("TickFrame coordinates must be finite");
+    }
+    if (frame.playerHp() < 0 || frame.bossHp() < 0) {
+      throw new IllegalArgumentException("TickFrame HP values must be non-negative");
+    }
+  }
+
+  private static void validateOwnerId(String ownerId) {
+    if (ownerId == ANONYMOUS_OWNER) {
+      return;
+    }
+    if (ownerId == null || ownerId.isBlank() || ownerId.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("Blackbox ownerId must not be blank");
     }
   }
 
@@ -332,11 +494,18 @@ public final class TimeTravelBlackboxService {
     }
   }
 
-  private RingLog require(String sessionId) {
+  private static void verifyOwner(RingLog log, String ownerId, String sessionId) {
+    if (!log.ownerId.equals(ownerId)) {
+      throw new SecurityException("Blackbox session access denied: " + sessionId);
+    }
+  }
+
+  private RingLog requireOwned(String ownerId, String sessionId) {
     RingLog log = logs.get(sessionId);
     if (log == null) {
       throw new IllegalStateException("Unknown blackbox session: " + sessionId);
     }
+    verifyOwner(log, ownerId, sessionId);
     return log;
   }
 }
