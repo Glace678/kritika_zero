@@ -16,6 +16,7 @@ import org.jfzr.data.dao.QuickSlotDao;
 import org.jfzr.data.dao.SkillInstanceDao;
 import org.jfzr.data.dao.SkillLearningDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -101,6 +102,8 @@ public final class SkillActions {
                     currentCharacter.name(), 2, (long) change.newSp(), (long) change.oldSp(), 0)));
         this.ctx.sendPacket(
             clientSession, new Packet(16799, SkillActionCodec.result(0, entries, number)));
+        clientSession.actorStatusPublishedRevision(null);
+        ActorEquipmentStatusSync.publish(this.ctx, clientSession);
         log.info(
             "[skill-learn] char={} levels={} SP {} -> {}",
             new Object[] {currentCharacter.id(), change.levels(), change.oldSp(), change.newSp()});
