@@ -89,8 +89,9 @@ public final class ZenithLedgerRegression {
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
       int cashStorageChecks = cashShopAndStorageLedger();
       int nonSoloChecks = nonSoloFourModulesAndLedgerGaps();
-      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloChecks,
+      int luckyLedgerChecks = luckyRewardLedgerAndShopSaleClosure();
+      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}\n",
+          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloChecks + luckyLedgerChecks,
           fx.value(JOURNAL));
     }
   }
@@ -2448,5 +2449,88 @@ public final class ZenithLedgerRegression {
       P12PetTransformBridge.resetRulesForTest();
       P12PetTransformBridge.resetPercentageRollerForTest();
     }
+
+  private static int luckyRewardLedgerAndShopSaleClosure() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability REAL NOT NULL DEFAULT 0");
+      fx.exec("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+          + "tab_value INTEGER PRIMARY KEY, scope TEXT, code TEXT UNIQUE, name_cn TEXT, evidence TEXT)");
+      fx.exec("INSERT OR IGNORE INTO inventory_tab_map VALUES(1,'CHAR','CONSUME_TAB','消耗品','test')");
+      fx.exec("INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,SellPrice,CanSellTotheShop)"
+          + " VALUES(20,'Lucky_Split_Potion','CONSUME_TAB',2,150,'true')");
+      fx.exec("INSERT INTO p12_content_item_price(item_id,source_xml,grade,item_level,sell_price,buy_price,can_sell)"
+          + " VALUES('Lucky_Split_Potion','fixture.xml','RARE',1,150,500,1)");
+      fx.exec("CREATE TABLE IF NOT EXISTS p12_lucky_config("
+          + "round_id INTEGER PRIMARY KEY, min_number INTEGER, max_number INTEGER,"
+          + " draw_cost_gold INTEGER, fix_cost_gold INTEGER, active INTEGER)");
+      fx.exec("CREATE TABLE IF NOT EXISTS p12_lucky_reward_pool("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, round_id INTEGER NOT NULL, opcode INTEGER NOT NULL,"
+          + " item_id TEXT NOT NULL, quantity INTEGER NOT NULL, tier_code INTEGER NOT NULL, active INTEGER NOT NULL)");
+      fx.exec("INSERT INTO p12_lucky_config VALUES(10,1,100,100,200,1)");
+      fx.exec("INSERT INTO p12_lucky_reward_pool(round_id,opcode,item_id,quantity,tier_code,active) VALUES"
+          + "(10,?, 'Lucky_Split_Potion', 3, 2, 1),"
+          + "(10,?, 'Potion', 2, 2, 1),"
+          + "(10,?, 'Lucky_Fallback_Relic', 1, 3, 1)",
+          P12EconomyService.OP_LUCKY_DRAW,
+          P12EconomyService.OP_LUCKY_DRAW_LANTERN,
+          P12EconomyService.OP_LUCKY_REROLL_AFFIX);
+
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, ints(7)) == 0L,
+          "lucky change number succeeds");
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_DRAW, new byte[0]) == 0L,
+          "lucky draw succeeds");
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_DRAW_LANTERN, new byte[0]) == 0L,
+          "lucky lantern draw succeeds");
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0]) == 0L,
+          "lucky affix reroll succeeds");
+
+      // 校验跨堆叠拆分(2+1)的 RewardInventory 奖励双录分录
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=? AND source_account='system:sink:lucky' AND sink_account='character:1'"
+          + " AND asset_type='ITEM:Lucky_Split_Potion' AND side=1 AND item_uid<>0",
+          P12EconomyService.OP_LUCKY_DRAW) == 2L,
+          "split lucky draw reward booked across 2 stacks");
+      fx.check(fx.value("SELECT sum(delta_amount) FROM economy_double_entry_journal"
+          + " WHERE reason_opcode=? AND asset_type='ITEM:Lucky_Split_Potion' AND side=1",
+          P12EconomyService.OP_LUCKY_DRAW) == 3L,
+          "split lucky draw total granted units == 3");
+
+      // 校验灯笼抽奖与词缀重掷(STOCK_INVENTORY 回退路径)的 ITEM 双录分录
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=? AND source_account='system:sink:lucky' AND sink_account='character:1'"
+          + " AND asset_type='ITEM:Potion' AND side=1 AND delta_amount=2 AND item_uid<>0",
+          P12EconomyService.OP_LUCKY_DRAW_LANTERN) == 1L,
+          "lantern draw Potion grant booked in double-entry journal");
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=? AND source_account='system:sink:lucky' AND sink_account='character:1'"
+          + " AND asset_type='ITEM:Lucky_Fallback_Relic' AND side=1 AND delta_amount=1 AND item_uid<>0",
+          P12EconomyService.OP_LUCKY_REROLL_AFFIX) == 1L,
+          "reroll fallback stock grant booked in double-entry journal");
+
+      // 将灯笼抽奖发出的 Potion 出售给商店，验证发物->售卖双录闭环
+      int potionSlot = (int) fx.value(
+          "SELECT slot_index FROM character_inventory WHERE character_id=1 AND tab=1 AND item_id='Potion'");
+      long goldBeforeSale = fx.value("SELECT gold FROM game_character WHERE id=1");
+      fx.dispatch(fx.alice, 0xFA1F, sale(1, potionSlot, 2, 1));
+      fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldBeforeSale + 500L,
+          "selling lucky reward Potion credited 500 gold");
+      fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Potion'") == 0L,
+          "sold lucky reward Potion removed from inventory");
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=0xFA1F AND source_account='character:1' AND sink_account='system:shop'"
+          + " AND asset_type='ITEM:Potion' AND side=-1 AND delta_amount=-2 AND item_uid<>0") == 1L,
+          "shop sale consumed lucky reward Potion with matching double-entry ledger");
+
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static long dispatchLuckyResult(LedgerFixture fx, int opcode, byte[] body) {
+    List<Packet> responses = new ArrayList<>();
+    fx.check(P12WaveRouter.dispatch(fx.db, fx.alice, new Packet(opcode, body), responses::add),
+        "lucky route handled op=0x" + Integer.toHexString(opcode));
+    fx.check(responses.size() == 1, "lucky route single reply op=0x" + Integer.toHexString(opcode));
+    return new org.jfzr.protocol.PacketReader(responses.getFirst().body()).u32();
   }
 }

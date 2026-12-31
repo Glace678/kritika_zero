@@ -9,10 +9,16 @@ import java.nio.file.Files;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import static org.jfzr.feature.ContractAndLuckyService.OP_CONTRACT_EXPIRED;
 import static org.jfzr.feature.ContractAndLuckyService.OP_CONTRACT_REMOVE;
 import static org.jfzr.feature.ContractAndLuckyService.OP_ITEM_PERIOD_EXPIRED;
 import static org.jfzr.feature.ContractAndLuckyService.OP_ITEM_PERIOD_REMOVE;
+import static org.jfzr.feature.ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER;
+import static org.jfzr.feature.ContractAndLuckyService.OP_LUCKY_DRAW;
+import static org.jfzr.feature.ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED;
+import static org.jfzr.feature.ContractAndLuckyService.OP_LUCKY_RANK_INFO;
+import static org.jfzr.feature.ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX;
 
 public final class ContractLifecycleRegression {
   private static final long OWNER = 101L;
@@ -48,6 +54,7 @@ public final class ContractLifecycleRegression {
     assertActiveRenewalNeverShortens(db, now + 3000);
     assertEmptyPacketRejected(db, now + 4000);
     verifyRenewalAndExpiryGuard(db, now);
+    verifyLuckyRoundScopedExpiryRecovery(db, now + 5000L);
     System.out.println("Contract lifecycle: remove, late expiry, replay, renewal and owner isolation PASS");
   }
 
@@ -221,6 +228,85 @@ public final class ContractLifecycleRegression {
       try (var rows = query.executeQuery()) {
         require(rows.next() && rows.getString(1).equals(status) && rows.getLong(2) == changedAt,
             "stored " + status);
+      }
+    }
+  }
+
+  private static void verifyLuckyRoundScopedExpiryRecovery(Database db, long now) throws Exception {
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, name TEXT, gold INTEGER NOT NULL DEFAULT 0,"
+          + " dia INTEGER NOT NULL DEFAULT 0, updated_at TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_config("
+          + "round_id INTEGER PRIMARY KEY, min_number INTEGER, max_number INTEGER,"
+          + " draw_cost_gold INTEGER, fix_cost_gold INTEGER, active INTEGER)");
+      st.execute("INSERT OR REPLACE INTO game_character VALUES(" + OWNER + ",'LuckyHero',10000,0,'now')");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(1,1,100,100,200,1)");
+    }
+    byte[] pick42 = new PacketWriter().u32(42).toByteArray();
+    require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_CHANGE_NUMBER, pick42), now).accepted(),
+        "round 1 change number accepted");
+    require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_DRAW, new byte[0]), now + 1).accepted(),
+        "round 1 draw accepted");
+
+    // 第 1 轮触发过期后，同轮次写操作与榜单同步均应拦截
+    var expired = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_EVENT_EXPIRED, new byte[0]), now + 2);
+    require(expired.accepted() && Integer.valueOf(1).equals(expired.fields().get("ExpiredRoundId")),
+        "round 1 expiry recorded");
+    assertLuckyEventActive(db, 0, 1);
+    assertLuckyOpRejected(db, OP_LUCKY_CHANGE_NUMBER, pick42, now + 3);
+    assertLuckyOpRejected(db, OP_LUCKY_DRAW, new byte[0], now + 4);
+    assertLuckyOpRejected(db, OP_LUCKY_REROLL_AFFIX, new byte[0], now + 5);
+    var rankR1 = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_RANK_INFO, new byte[0]), now + 6);
+    require(!rankR1.accepted() && Boolean.FALSE.equals(rankR1.fields().get("SyncUI")), "round 1 rank inactive");
+
+    // 切换至第 2 轮后，角色可正常改号、抽奖与重掷，并自动恢复 event_active=1
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("UPDATE p12_lucky_config SET active=0 WHERE round_id=1");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(2,1,100,100,200,1)");
+    }
+    var rankR2 = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_RANK_INFO, new byte[0]), now + 7);
+    require(rankR2.accepted() && Boolean.TRUE.equals(rankR2.fields().get("SyncUI")), "round 2 rank active");
+    require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_CHANGE_NUMBER, pick42), now + 8).accepted(),
+        "round 2 change number recovered");
+    assertLuckyEventActive(db, 1, 1);
+    require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_DRAW, new byte[0]), now + 9).accepted(),
+        "round 2 draw recovered");
+    require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_REROLL_AFFIX, new byte[0]), now + 10).accepted(),
+        "round 2 reroll recovered");
+
+    // 无活跃轮次时触发过期不得写入 -1 永久锁死未来新轮次
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("UPDATE p12_lucky_config SET active=0");
+    }
+    var idleExpired = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_EVENT_EXPIRED, new byte[0]), now + 11);
+    require(idleExpired.accepted() && Integer.valueOf(0).equals(idleExpired.fields().get("ExpiredRoundId")),
+        "unconfigured expiry does not lock future rounds");
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(3,1,100,100,200,1)");
+    }
+    require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_CHANGE_NUMBER, pick42), now + 12).accepted(),
+        "round 3 remains open after idle expiry");
+  }
+
+  private static void assertLuckyOpRejected(Database db, int op, byte[] body, long now) throws Exception {
+    var res = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(op, body), now);
+    require(!res.accepted() && "event_expired".equals(res.reason()),
+        "same round must reject op 0x" + Integer.toHexString(op));
+  }
+
+  private static void assertLuckyEventActive(Database db, int expectedActive, int expectedExpiredRound) throws Exception {
+    try (var conn = db.open();
+         var q1 = conn.prepareStatement("SELECT event_active FROM e2_lucky_state WHERE character_id=?");
+         var q2 = conn.prepareStatement("SELECT expired_round_id FROM e2_lucky_affix_state WHERE character_id=?")) {
+      q1.setLong(1, OWNER);
+      try (var rs = q1.executeQuery()) {
+        require(rs.next() && rs.getInt(1) == expectedActive, "e2_lucky_state.event_active=" + expectedActive);
+      }
+      q2.setLong(1, OWNER);
+      try (var rs = q2.executeQuery()) {
+        require(rs.next() && rs.getInt(1) == expectedExpiredRound,
+            "e2_lucky_affix_state.expired_round_id=" + expectedExpiredRound);
       }
     }
   }
