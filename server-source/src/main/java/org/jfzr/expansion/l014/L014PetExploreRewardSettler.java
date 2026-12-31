@@ -20,7 +20,8 @@ import org.jfzr.feature.WriteTxn;
 
 public final class L014PetExploreRewardSettler {
   public static final int CLAIM_MODE_NORMAL = 0;
-  public static final int CLAIM_MODE_SPECIAL = 1;
+  public static final int CLAIM_MODE_NORMAL_ALT = 1;
+  public static final int CLAIM_MODE_SPECIAL = 2;
   private static final int MAX_EXPLORE_SLOTS = 3;
 
   public enum LedgerTarget {
@@ -47,9 +48,11 @@ public final class L014PetExploreRewardSettler {
   private L014PetExploreRewardSettler() {}
 
   public static void validateClaimMode(int claimMode) {
-    if (claimMode != CLAIM_MODE_NORMAL && claimMode != CLAIM_MODE_SPECIAL) {
+    if (claimMode != CLAIM_MODE_NORMAL
+        && claimMode != CLAIM_MODE_NORMAL_ALT
+        && claimMode != CLAIM_MODE_SPECIAL) {
       throw new IllegalArgumentException(
-          "Invalid pet explore claimMode: " + claimMode + " (expected 0 or 1)");
+          "Invalid pet explore claimMode: " + claimMode + " (expected 0, 1, or 2)");
     }
   }
 
@@ -93,17 +96,16 @@ public final class L014PetExploreRewardSettler {
     if (slot < 0 || slot >= MAX_EXPLORE_SLOTS) {
       throw new IllegalArgumentException("Invalid pet explore slot: " + slot);
     }
-    try (Connection connection = db.open()) {
+    try (Connection connection = db.open();
+        WriteTxn tx = WriteTxn.withFiveSecondWait(connection)) {
       boolean inventoryReady = isInventoryReady(connection);
       if (inventoryReady) {
         InventorySerialAllocator.ensureSchema(connection);
       }
-      try (WriteTxn tx = WriteTxn.withFiveSecondWait(connection)) {
-        SettlementOutcome outcome =
-            settleSlotInTxn(connection, catalog, owner, nowEpochSec, slot, claimMode, inventoryReady);
-        tx.commit();
-        return outcome;
-      }
+      SettlementOutcome outcome =
+          settleSlotInTxn(connection, catalog, owner, nowEpochSec, slot, claimMode, inventoryReady);
+      tx.commit();
+      return outcome;
     }
   }
 
@@ -131,7 +133,7 @@ public final class L014PetExploreRewardSettler {
       normal.add(grantCatalogReward(connection, owner, pickWeighted(normalPool, seed)));
     }
     if (claimMode == CLAIM_MODE_SPECIAL && !specialPool.isEmpty()) {
-      consumeSpecialTicketIfNeeded(connection, catalog, owner, binding, inventoryReady);
+      consumeSpecialTicketIfNeeded(connection, catalog, owner, binding, nowEpochSec);
       StockPetExpeditions.Reward picked = pickWeighted(specialPool, seed ^ 0x9E3779B9L);
       special.add(grantCatalogReward(connection, owner, picked));
     }
@@ -217,7 +219,7 @@ public final class L014PetExploreRewardSettler {
       StockPetExpeditions.Catalog catalog,
       long owner,
       ExploreBinding binding,
-      boolean inventoryReady)
+      long nowEpochSec)
       throws Exception {
     String grade = resolvePetGrade(connection, owner, binding, catalog);
     int cost = catalog.specialClaimCost(grade);
@@ -231,11 +233,78 @@ public final class L014PetExploreRewardSettler {
     if (tableExists(connection, "p9_goods") && deductGoods(connection, owner, ticketItem, cost)) {
       return;
     }
-    if (inventoryReady && RewardInventory.count(connection, owner, ticketItem) >= cost) {
-      RewardInventory.remove(connection, owner, ticketItem, cost);
+    if (tableExists(connection, "character_inventory")
+        && deductInventoryTickets(connection, owner, ticketItem, cost, nowEpochSec)) {
       return;
     }
     throw new IllegalArgumentException("Insufficient special claim ticket: " + ticketItem);
+  }
+
+  private static boolean deductInventoryTickets(
+      Connection connection, long owner, String itemId, int cost, long nowEpochSec)
+      throws SQLException {
+    boolean hasEquipped = columnExists(connection, "character_inventory", "equipped");
+    boolean hasSlot = columnExists(connection, "character_inventory", "slot_index");
+    boolean hasExpire = columnExists(connection, "character_inventory", "expire_time");
+    boolean useNow = hasExpire && nowEpochSec > 0L;
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT rowid, stack_count FROM character_inventory"
+                + " WHERE character_id=? AND item_id=? AND stack_count>0");
+    if (hasEquipped) {
+      sql.append(" AND equipped=0");
+    }
+    if (hasSlot) {
+      sql.append(" AND slot_index>=0");
+    }
+    if (hasExpire) {
+      String nowExpr = useNow ? "julianday(?,'unixepoch')" : "julianday('now')";
+      sql.append(" AND (trim(coalesce(expire_time,''))='' OR julianday(expire_time)>")
+          .append(nowExpr)
+          .append(")");
+    }
+    sql.append(hasSlot ? " ORDER BY slot_index, rowid" : " ORDER BY rowid");
+
+    List<long[]> rows = new ArrayList<>();
+    long total = 0L;
+    try (PreparedStatement ps = connection.prepareStatement(sql.toString())) {
+      int idx = 1;
+      ps.setLong(idx++, owner);
+      ps.setString(idx++, itemId);
+      if (useNow) {
+        ps.setLong(idx, nowEpochSec);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          int stack = rs.getInt(2);
+          rows.add(new long[] {rs.getLong(1), stack});
+          total += stack;
+        }
+      }
+    }
+    if (total < cost) {
+      return false;
+    }
+    int remaining = cost;
+    for (long[] row : rows) {
+      if (remaining <= 0) {
+        break;
+      }
+      long rowId = row[0];
+      int stack = (int) row[1];
+      int take = Math.min(remaining, stack);
+      if (take == stack) {
+        exec(connection, "DELETE FROM character_inventory WHERE rowid=?", rowId);
+      } else {
+        exec(
+            connection,
+            "UPDATE character_inventory SET stack_count=stack_count-? WHERE rowid=?",
+            take,
+            rowId);
+      }
+      remaining -= take;
+    }
+    return remaining == 0;
   }
 
   private static String resolvePetGrade(
