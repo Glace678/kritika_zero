@@ -226,7 +226,7 @@ final class EscrowMetadataSnapshot {
           character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,
           increase_type,stat_value,relative_rate,market_product_id,applied_at)
         SELECT ?,?,slot_index,enchant_id,scroll_item_id,grade,stat_key,
-          increase_type,stat_value,relative_rate,market_product_id,applied_at
+          increase_type,stat_value,relative_rate,0,applied_at
         FROM economy_escrow_enchants WHERE item_uid=?
         """, ownerId, newRowId, itemUid);
     int cleared = EconomyTransaction.change(
