@@ -53,6 +53,7 @@ public final class L033DojoSpaceBoundsTest {
   public static void main(String[] args) throws Exception {
     testInvalidRadiusRejected();
     testFromAndToBoundsChecked();
+    testSightOutOfBoundsRejected();
     testNullEndpointsRejected();
     testValidBoundaryAndWallPreserved();
     testPointLimitedRejectsInvalidMaximum();
@@ -96,6 +97,35 @@ public final class L033DojoSpaceBoundsTest {
       require(!free(space, bad, center, 0.4), "out-of-bounds from must be rejected: " + bad);
       require(!free(space, center, bad, 0.4), "out-of-bounds to must be rejected: " + bad);
     }
+  }
+
+  private static void testSightOutOfBoundsRejected() throws Exception {
+    Object center = point(0.0, 1.0, 0.0);
+    Object[] outOfBounds = {
+        point(1.0, -1.0, 0.0),
+        point(3.0, -1.0, 0.0),
+        point(0.0, 6.5, 0.0),
+        point(100.0, 1.0, 0.0),
+        point(-100.0, 1.0, 0.0),
+        point(0.0, 1.0, 100.0),
+        point(0.0, 1.0, -100.0)
+    };
+    for (boolean wall : new boolean[] {false, true}) {
+      Object space = newSpace(wall);
+      for (Object bad : outOfBounds) {
+        require(!sight(space, bad, center),
+            "sight must reject out-of-bounds a with wall=" + wall + ": " + bad);
+        require(!sight(space, center, bad),
+            "sight must reject out-of-bounds b with wall=" + wall + ": " + bad);
+      }
+      require(!sight(space, point(1.0, -1.0, 0.0), point(3.0, -1.0, 0.0)),
+          "sight must reject underground wall-bypass pair with wall=" + wall);
+      require(!sight(space, point(-100.0, 1.0, 0.0), point(100.0, 1.0, 0.0)),
+          "sight must reject out-of-arena pair with wall=" + wall);
+    }
+    Object wallOff = newSpace(false);
+    require(sight(wallOff, point(16.0, 0.0, -16.0), point(-16.0, 6.0, 16.0)),
+        "sight on exact +-16 and y=[0,6] boundary must be allowed when wall=false");
   }
 
   private static void testNullEndpointsRejected() throws Exception {
@@ -172,6 +202,29 @@ public final class L033DojoSpaceBoundsTest {
     double expectedTiny = 1e-200 * Math.sqrt(3.0);
     require(tinyNorm > 0 && Math.abs(tinyNorm - expectedTiny) / expectedTiny < 1e-12,
         "norm(1e-200,1e-200,1e-200) must not underflow to 0, got " + tinyNorm);
+
+    Object maxVec = point(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE);
+    Object maxClamped = limited(maxVec, 4.0);
+    double expectedComp = 4.0 / Math.sqrt(3.0);
+    double maxClampedNorm = norm(maxClamped);
+    require(Double.isFinite(maxClampedNorm) && Math.abs(maxClampedNorm - 4.0) < 1e-12,
+        "limited(4.0) on Double.MAX_VALUE vector must have norm 4.0, got " + maxClampedNorm);
+    require(Math.abs(x(maxClamped) - expectedComp) < 1e-12
+            && Math.abs(y(maxClamped) - expectedComp) < 1e-12
+            && Math.abs(z(maxClamped) - expectedComp) < 1e-12,
+        "limited(4.0) on Double.MAX_VALUE vector must preserve equal positive direction");
+
+    Object signedMax = point(-Double.MAX_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE);
+    Object signedClamped = limited(signedMax, 4.0);
+    require(Math.abs(x(signedClamped) + expectedComp) < 1e-12
+            && Math.abs(y(signedClamped) - expectedComp) < 1e-12
+            && Math.abs(z(signedClamped) + expectedComp) < 1e-12,
+        "limited(4.0) on signed Double.MAX_VALUE vector must preserve component signs");
+
+    Object subnormal = point(1e-320, 1e-320, 1e-320);
+    Object subnormalClamped = limited(subnormal, 4.0);
+    require(subnormalClamped.equals(subnormal),
+        "limited(4.0) on subnormal tiny vector must keep it unchanged without underflow");
   }
 
   private static Object newSpace(boolean wallEnabled) throws Exception {
