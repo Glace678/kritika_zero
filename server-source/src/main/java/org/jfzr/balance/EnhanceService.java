@@ -16,6 +16,7 @@ import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.TransactionRollback;
+import org.jfzr.economy.EconomyTransaction;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
@@ -557,6 +558,7 @@ public final class EnhanceService {
         connection.prepareStatement(
             projection
                 + " FROM character_inventory v JOIN game_character ch ON ch.id=v.character_id"
+                + EconomyTransaction.activeCharacterClause(connection, "ch")
                 + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
                 + target
                 + inventoryTabFilter
@@ -1027,7 +1029,9 @@ public final class EnhanceService {
 
   private static void debitGold(Connection connection, long id, int fee) throws SQLException {
     execOneUpdate(
-        connection, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?",
+        connection,
+        "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?"
+            + EconomyTransaction.activeCharacterClause(connection, ""),
         "Gold changed", false, fee, id, fee);
   }
 

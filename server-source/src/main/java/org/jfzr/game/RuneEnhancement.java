@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloEconomy;
+import org.jfzr.economy.EconomyTransaction;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
@@ -170,7 +171,10 @@ final class RuneEnhancement {
       int fee, int next, int blessing, int legacyBlessing, EnhancementJournal journal)
       throws SQLException {
     EnhanceInventoryWrites.updateOne(
-        conn, "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?", fee, owner, fee);
+        conn,
+        "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?"
+            + EconomyTransaction.activeCharacterClause(conn, ""),
+        fee, owner, fee);
     EnhanceInventoryWrites.decrementStack(conn, owner, stone.id(), stone.count(), 1);
     for (ConsumedRune rune : runes) {
       EnhanceInventoryWrites.decrementStack(

@@ -234,6 +234,7 @@ final class EnchantWireQueries {
 
   static ItemSnap readOwnedItem(Connection conn, long characterId, long inventoryId)
       throws SQLException {
+    EconomyTransaction.requireActiveCharacter(conn, characterId);
     String sql = buildReadOwnedItemSql(conn);
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, inventoryId);
