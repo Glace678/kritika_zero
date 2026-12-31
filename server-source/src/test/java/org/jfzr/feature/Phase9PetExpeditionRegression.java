@@ -386,10 +386,10 @@ public final class Phase9PetExpeditionRegression {
   }
 
   private static void testStockCatalogAndRepeatCap(
-      Path dir, Database db, Phase9Endgame game, MutableClock clock) throws Exception {
-    String digestPair = writeStockFixture(dir);
+      Path stockDir, Database db, Phase9Endgame stockGame, MutableClock clock) throws Exception {
+    String digestPair = writeStockFixture(stockDir);
     String[] parts = digestPair.split(":");
-    StockPetExpeditions.Catalog catalog = StockPetExpeditions.load(dir, parts[0], parts[1]);
+    StockPetExpeditions.Catalog catalog = StockPetExpeditions.load(stockDir, parts[0], parts[1]);
     check(catalog.hasArea(1) && catalog.hasArea(2) && !catalog.hasArea(9), "hasArea queries");
     check(catalog.area(1).seconds() == 7200L && catalog.area(2).seconds() == 14400L, "stock seconds unchanged");
     check(catalog.meetsCharm(1, 0) && !catalog.meetsCharm(2, 49) && catalog.meetsCharm(2, 50), "meetsCharm");
@@ -407,26 +407,59 @@ public final class Phase9PetExpeditionRegression {
     check(tsv.getFirst().equals("META\t2\tItem_Pet_Special_Ticket"), "inspector TSV META line");
     check(tsv.stream().anyMatch(line -> line.startsWith("AREA\t2\t240\t14400\t50\tTable_A2")), "inspector TSV AREA line");
 
-    System.setProperty(StockPetExpeditions.CLOCK, digestPair);
     try {
-      send(game, 0xCCEF, 1, 0, 1);
+      // 1) 未设置系统属性时自动加载原版目录并按 7200 秒倒计时与发放 0x9FD5 奖励。
+      System.clearProperty(StockPetExpeditions.CLOCK);
+      check(StockPetExpeditions.selected(stockDir.toString()) != null, "auto catalog activated without property");
+      ExploreReply autoDispatch = decodeExploreReply(send(stockGame, 0xCCEF, 1, 0, 0));
+      check(autoDispatch.status == 0, "auto catalog area 1 dispatch succeeds");
+      check(
+          scalar(db, "SELECT ready FROM p9_explore WHERE owner=1 AND slot=0") == clock.sec + 7200L,
+          "auto catalog area 1 ready is now+7200");
+      clock.sec += 7201L;
+      ExploreReply autoClaim = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 1)));
+      check(
+          autoClaim.status == 0
+              && autoClaim.rewards.size() == 1
+              && autoClaim.rewards.getFirst().itemHash() == ItemHash.of("Reward_A1"),
+          "auto catalog 0x54C1 returns non-empty Reward_A1");
+
+      // 2) 错误 SHA-256 摘要拒绝加载；显式 off 回退 600 秒占位时钟。
+      System.setProperty(StockPetExpeditions.CLOCK, "0000:1111");
+      rejects(
+          () -> StockPetExpeditions.selected(stockDir.toString()),
+          "invalid explicit SHA-256 pair rejected");
+
+      System.setProperty(StockPetExpeditions.CLOCK, "off");
+      check(StockPetExpeditions.selected(stockDir.toString()) == null, "off token disables catalog");
+      ExploreReply offDispatch = decodeExploreReply(send(stockGame, 0xCCEF, 1, 0, 0));
+      check(offDispatch.status == 0, "off fallback dispatch succeeds");
+      check(
+          scalar(db, "SELECT ready FROM p9_explore WHERE owner=1 AND slot=0") == clock.sec + 600L,
+          "off fallback uses 600s placeholder clock");
+      clock.sec += 601L;
+      send(stockGame, 0x54C1, 1, Map.of(0, 1));
+
+      // 3) 显式正确 SHA-256 摘要对生效并严格执行 repeatFactor=2 上限。
+      System.setProperty(StockPetExpeditions.CLOCK, digestPair);
+      send(stockGame, 0xCCEF, 1, 0, 1);
       check(scalar(db, "SELECT ready FROM p9_explore WHERE owner=1 AND slot=0") == clock.sec + 7200L, "stock ready");
 
       clock.sec += 7201L;
-      ExploreReply r1 = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 1)));
+      ExploreReply r1 = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 1)));
       check(r1.repeat && scalar(db, "SELECT repeat_count FROM p9_explore_pet_binding WHERE owner=1 AND slot=0") == 1, "repeat #1");
 
       clock.sec += 7201L;
-      ExploreReply r2 = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 1)));
+      ExploreReply r2 = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 1)));
       check(r2.repeat && scalar(db, "SELECT repeat_count FROM p9_explore_pet_binding WHERE owner=1 AND slot=0") == 2, "repeat #2");
 
       clock.sec += 7201L;
-      ExploreReply r3 = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 1)));
+      ExploreReply r3 = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 1)));
       check(!r3.repeat, "repeat stops once repeatFactor=2 cap is reached");
       check(scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1") == 0, "p9_explore cleared at cap");
       check(scalar(db, "SELECT count(*) FROM p9_explore_pet_binding WHERE owner=1") == 0, "binding cleared at cap");
       check(scalar(db, "SELECT count(*) FROM p9_pet_repeat WHERE owner=1") == 0, "repeat flag cleared at cap");
-      rejectsDispatch(db, game, 0x54C1, "claim after cap rejected", 1, Map.of(0, 1));
+      rejectsDispatch(db, stockGame, 0x54C1, "claim after cap rejected", 1, Map.of(0, 1));
     } finally {
       System.clearProperty(StockPetExpeditions.CLOCK);
     }
@@ -560,44 +593,70 @@ public final class Phase9PetExpeditionRegression {
   }
 
   private static void testStockCharmAndCatalogRewards(
-      Path dir, Database db, Phase9Endgame game, MutableClock clock) throws Exception {
-    String digestPair = writeStockFixture(dir);
+      Path stockDir, Database db, Phase9Endgame stockGame, MutableClock clock) throws Exception {
+    String digestPair = writeStockFixture(stockDir);
     System.setProperty(StockPetExpeditions.CLOCK, digestPair);
     try {
-      // Area 1 (NeedCharm=0) normal reward Reward_A1 x2.
-      long a1Before = game.count("Reward_A1");
-      ExploreReply d1 = decodeExploreReply(send(game, 0xCCEF, 1, 0, 0));
+      // Area 1 (NeedCharm=0) normal reward Reward_A1 x2 + 结算后魅力成长持久化。
+      long a1Before = stockGame.count("Reward_A1");
+      ExploreReply d1 = decodeExploreReply(send(stockGame, 0xCCEF, 1, 0, 0));
       check(d1.status == 0, "area 1 dispatch succeeds at charm 0");
       clock.sec += 7201L;
-      ExploreReply c1 = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 1)));
+      ExploreReply c1 = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 1)));
       check(c1.status == 0, "area 1 claim succeeds");
       check(c1.rewards.size() == 1 && c1.specialRewards.isEmpty(), "area 1 emits 1 normal reward");
       check(
           c1.rewards.getFirst().itemHash() == ItemHash.of("Reward_A1")
               && c1.rewards.getFirst().stackCount() == 2,
           "area 1 0x9FD5 Rewards carries Reward_A1 x2");
-      check(game.count("Reward_A1") == a1Before + 2, "Reward_A1 x2 persisted in p9_goods");
+      check(stockGame.count("Reward_A1") == a1Before + 2, "Reward_A1 x2 persisted in p9_goods");
+      check(
+          scalar(db, "SELECT v FROM p9_traits WHERE owner=1 AND k='pet_charm:Pet_M1'") == 7L,
+          "area 1 claim grows Pet_M1 charm from derived 6 to 7 in p9_traits");
 
       // Area 2 (NeedCharm=50) rejects below charm 50 and accepts at charm 50.
-      rejectsDispatch(db, game, 0xCCEF, "area 2 rejected with charm 0", 2, 0, 0);
+      rejectsDispatch(db, stockGame, 0xCCEF, "area 2 rejected with charm below 50", 2, 0, 0);
       try (var connection = db.open();
           var statement = connection.createStatement()) {
         statement.execute(
             "INSERT OR REPLACE INTO p9_traits(owner,k,v) VALUES(1,'pet_charm:Pet_M1',49)");
       }
-      rejectsDispatch(db, game, 0xCCEF, "area 2 rejected with charm 49", 2, 0, 0);
+      rejectsDispatch(db, stockGame, 0xCCEF, "area 2 rejected with charm 49", 2, 0, 0);
       try (var connection = db.open();
           var statement = connection.createStatement()) {
         statement.execute(
             "INSERT OR REPLACE INTO p9_traits(owner,k,v) VALUES(1,'pet_charm:Pet_M1',50)");
       }
-      ExploreReply d2 = decodeExploreReply(send(game, 0xCCEF, 2, 0, 0));
+
+      // 普通领奖（claimMode=1）即使背包/p9_goods 存在 3 张特殊券，也绝不扣券且不发特殊奖励。
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "INSERT OR REPLACE INTO p9_goods(owner,item,n) VALUES(1,'Item_Pet_Special_Ticket',3)");
+      }
+      ExploreReply d2Normal = decodeExploreReply(send(stockGame, 0xCCEF, 2, 0, 0));
+      check(d2Normal.status == 0, "area 2 dispatch succeeds with charm 50 (normal claim check)");
+      clock.sec += 14401L;
+      rejectsDispatch(db, stockGame, 0x54C1, "invalid claimMode=3 rejected", 1, Map.of(0, 3));
+      ExploreReply c2Normal = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 1)));
+      check(
+          c2Normal.status == 0 && c2Normal.specialRewards.isEmpty(),
+          "claimMode=1 returns empty specialRewards");
+      check(
+          stockGame.count("Item_Pet_Special_Ticket") == 3L,
+          "claimMode=1 leaves 3 special tickets untouched");
+
+      // Area 2 显式特殊领奖（claimMode=2）缺券回滚，有 3 张券时扣除并发放 Reward_A2。
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute("DELETE FROM p9_goods WHERE owner=1 AND item='Item_Pet_Special_Ticket'");
+      }
+      ExploreReply d2 = decodeExploreReply(send(stockGame, 0xCCEF, 2, 0, 0));
       check(d2.status == 0, "area 2 dispatch succeeds with charm 50");
 
-      // Area 2 special reward requires 3 Item_Pet_Special_Ticket (specialClaimCost("HIGH")=3).
       clock.sec += 14401L;
       rejectsDispatch(
-          db, game, 0x54C1, "explicit special claim rejected without tickets", 1, Map.of(0, 2));
+          db, stockGame, 0x54C1, "explicit special claim rejected without tickets", 1, Map.of(0, 2));
       check(
           scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1 AND slot=0") == 1,
           "failed special claim rolls back p9_explore");
@@ -607,35 +666,94 @@ public final class Phase9PetExpeditionRegression {
         statement.execute(
             "INSERT OR REPLACE INTO p9_goods(owner,item,n) VALUES(1,'Item_Pet_Special_Ticket',3)");
       }
-      ExploreReply c2 = decodeExploreReply(send(game, 0x54C1, 1, Map.of(0, 2)));
+      ExploreReply c2 = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 2)));
       check(c2.status == 0, "special claim succeeds with 3 tickets");
       check(c2.rewards.isEmpty() && c2.specialRewards.size() == 1, "area 2 emits 1 special reward");
       check(
           c2.specialRewards.getFirst().itemHash() == ItemHash.of("Reward_A2")
               && c2.specialRewards.getFirst().stackCount() == 1,
           "area 2 0x9FD5 SpecialRewards carries Reward_A2 x1");
-      check(game.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
-      check(game.count("Reward_A2") == 1L, "Reward_A2 x1 persisted in p9_goods");
+      check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
+      check(stockGame.count("Reward_A2") == 1L, "Reward_A2 x1 persisted in p9_goods");
     } finally {
       System.clearProperty(StockPetExpeditions.CLOCK);
     }
   }
 
+  private static void testDerivedCharmAndBestFitSelection(
+      Database db, Phase9Endgame stockGame, MutableClock clock) throws Exception {
+    System.clearProperty(StockPetExpeditions.CLOCK);
+    try (var connection = db.open();
+        var statement = connection.createStatement()) {
+      statement.execute("DELETE FROM p9_traits WHERE owner=1");
+      statement.execute("DELETE FROM p4_account_collection WHERE account_id=10 AND category='PET'");
+      statement.execute("DELETE FROM character_inventory WHERE character_id=1");
+      statement.execute("DELETE FROM p19_pet_instance WHERE character_id=1");
+      statement.execute(
+          "INSERT INTO p4_account_collection VALUES(10,'PET','Pet_A'),(10,'PET','Pet_B')");
+      statement.execute(
+          "INSERT INTO character_inventory(id,character_id,slot_index,item_serial,item_id,tab)"
+              + " VALUES(20,1,0,8001,'Pet_A',6),(21,1,1,8002,'Pet_B',6)");
+      // Pet_A: level=0, evolve=0 -> 派生魅力 0；Pet_B: level=60, evolve=2 -> 派生魅力 60（>=50）。
+      statement.execute(
+          "INSERT INTO p19_pet_instance"
+              + "(pet_serial,character_id,pet_id,level,exp,satiety,max_satiety,evolve_stage,summoned,shape_id,updated_at)"
+              + " VALUES"
+              + "(8001,1,'Pet_A',0,0,100,100,0,0,'',1),"
+              + "(8002,1,'Pet_B',60,0,100,100,2,0,'',1)");
+    }
+
+    // 无需手工写入 pet_charm:*，区域 2 自动跳过字典序在前的 Pet_A，选中高魅力 Pet_B。
+    ExploreReply highArea = decodeExploreReply(send(stockGame, 0xCCEF, 2, 0, 0));
+    check(
+        highArea.status == 0
+            && highArea.petHash == ItemHash.of("Pet_B")
+            && highArea.serial == 8002L,
+        "area 2 skips low-charm Pet_A and selects derived-charm Pet_B");
+    check(
+        "Pet_B".equals(textScalar(db, "SELECT pet_id FROM p9_explore_pet_binding WHERE owner=1 AND slot=0")),
+        "slot 0 bound to Pet_B");
+
+    // 区域 1（NeedCharm=0）选中剩余的 Pet_A。
+    ExploreReply lowArea = decodeExploreReply(send(stockGame, 0xCCEF, 1, 1, 0));
+    check(
+        lowArea.status == 0
+            && lowArea.petHash == ItemHash.of("Pet_A")
+            && lowArea.serial == 8001L,
+        "area 1 selects Pet_A");
+
+    clock.sec += 14401L;
+    ExploreReply claimB = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(0, 1)));
+    ExploreReply claimA = decodeExploreReply(send(stockGame, 0x54C1, 1, Map.of(1, 1)));
+    check(claimB.status == 0 && claimA.status == 0, "both best-fit slots claimed cleanly");
+
+    // 两只均空闲时派区域 1（NeedCharm=0），优先派出低魅力刚达标的 Pet_A 避免占用 Pet_B。
+    ExploreReply preferLow = decodeExploreReply(send(stockGame, 0xCCEF, 1, 0, 0));
+    check(
+        preferLow.status == 0 && preferLow.petHash == ItemHash.of("Pet_A"),
+        "area 1 prefers lowest qualifying charm pet Pet_A over Pet_B");
+    clock.sec += 7201L;
+    send(stockGame, 0x54C1, 1, Map.of(0, 1));
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p9-pet-expedition-regression-");
+    Path stockDir = Files.createDirectories(dir.resolve("stock-fixture"));
     Path dbFile = dir.resolve("pet.sqlite");
     var clock = new MutableClock();
     var solo = SoloBalance.from(new Properties());
     try (var db = new Database(dbFile.toString(), solo)) {
       seedDatabase(db);
       var game = new Phase9Endgame(db, 1, dir.toString(), clock);
+      var stockGame = new Phase9Endgame(db, 1, stockDir.toString(), clock);
       testLifecycleAndDuplicatePrevention(db, game, clock);
       testCollectionReorderAndRollback(db, game, clock);
       testLegacyTabFallback(db, game, clock);
-      testStockCatalogAndRepeatCap(dir, db, game, clock);
+      testStockCatalogAndRepeatCap(stockDir, db, stockGame, clock);
       testCrossPathOfflineAndOnline(db, game, clock);
       testMultiSlotClaimAndRealPetLevel(db, game, clock);
-      testStockCharmAndCatalogRewards(dir, db, game, clock);
+      testStockCharmAndCatalogRewards(stockDir, db, stockGame, clock);
+      testDerivedCharmAndBestFitSelection(db, stockGame, clock);
     }
     System.out.println("Phase9PetExpeditionRegression PASS assertions=" + assertions);
   }
