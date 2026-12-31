@@ -66,7 +66,7 @@ public final class EquipSlotUnlockService {
   private record UnlockTxResult(
       long goldSpent, List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
 
-  static void handleUnlockEquipSlot(
+  public static void handleUnlockEquipSlot(
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
@@ -104,12 +104,19 @@ public final class EquipSlotUnlockService {
     int slotIndex = decodeSlotIndex(body);
     overrides.put("TabIndex", tabIndex);
     overrides.put("SlotIndex", slotIndex);
-    if (!isValidRequest(body, tabIndex, slotIndex, characterId)) {
+    if (!isAuthoritativeEntryAllowed(characterId, clientSession)
+        || !isValidRequest(body, tabIndex, slotIndex, characterId)) {
       overrides.put("Result", 1);
       return;
     }
     EquipSlotUnlockSchema.ensureEquipSlotUnlockSchema(stateDao);
     executeAuthoritativeUnlock(stateDao, characterId, tabIndex, slotIndex, overrides);
+  }
+
+  private static boolean isAuthoritativeEntryAllowed(int characterId, Session clientSession) {
+    return P12StockSaveBridge.isEnabled()
+        && clientSession != null
+        && clientSession.characterId() == characterId;
   }
 
   private static void executeAuthoritativeUnlock(
