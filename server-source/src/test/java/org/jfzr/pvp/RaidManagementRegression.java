@@ -39,7 +39,9 @@ public final class RaidManagementRegression {
     verifyTimeoutRemovalGraceFloorAndAuth(dao);
     verifySimpleInfoAndMemberProfileSync(dao);
     verifyCombatCallbacksXmlMetadataAndEvents(dao, tempDir);
-    System.out.println("PASS: RaidManagementRegression (all 8 suites passed)");
+    verifyApprovalHardeningAndEntryGates(tempDir);
+    verifyKickVoteHardeningAndCleanup(tempDir);
+    System.out.println("PASS: RaidManagementRegression (all 9 suites passed)");
   }
 
   private static void verifyEmptyDbJoinListReadOnly(Path tempDir) throws Exception {
@@ -326,6 +328,109 @@ public final class RaidManagementRegression {
         "leader transferred to remaining 7402 after leader timeout");
 
     RaidInstanceService.onDisconnect(dao, 7402);
+
+    verifyInProgressDisconnectLeaveAndAntiHijack(dao, wk);
+  }
+
+  private static void verifyInProgressDisconnectLeaveAndAntiHijack(
+      P12WaveStateDao dao, String wk) throws Exception {
+    int raid = RaidInstanceService.createRaid(dao, 7401, 74010L, "L7401", "GraceRaid", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(dao, raid, 7402, 74020L, "M7402", 2, wk), "7402 joined grace raid");
+    check(RaidInstanceService.joinRaid(dao, raid, 7403, 74030L, "M7403", 3, wk), "7403 joined grace raid");
+
+    // 1) RECRUITING LeaveRaid(isDelay=true) deletes member and echoes IsDelay=false
+    Map<String, Object> recLeave = dispatch(
+        dao, 7403, RaidInstanceService.OP_LEAVE_RAID, new byte[] {1});
+    check(Integer.valueOf(0).equals(recLeave.get("Result"))
+        && Boolean.FALSE.equals(recLeave.get("IsDelay"))
+        && Long.valueOf(0L).equals(recLeave.get("LogoutTime")),
+        "RECRUITING LeaveRaid(isDelay=true) echoes IsDelay=false");
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7403") == 0L, "7403 deleted on RECRUITING leave");
+
+    // Re-join 7403 and start IN_PROGRESS
+    check(RaidInstanceService.joinRaid(dao, raid, 7403, 74030L, "M7403", 3, wk), "7403 rejoined");
+    check(RaidInstanceService.startRaid(dao, raid, 7401, wk), "grace raid started");
+
+    // 2) IN_PROGRESS production onDisconnect marks delayed (no delete) and 0x555D restores
+    RaidInstanceService.onDisconnect(dao, 7402);
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 1L, "7402 preserved on IN_PROGRESS disconnect");
+    check(scalarLong(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 1L, "7402 is_delayed=1");
+    check(scalarLong(dao, "SELECT member_state FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 0L, "7402 member_state=0");
+    long firstLogout = scalarLong(dao, "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402");
+    check(firstLogout > 0L, "7402 logout_time_ms > 0");
+    RaidInstanceService.onDisconnect(dao, 7402);
+    check(scalarLong(dao, "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == firstLogout, "duplicate disconnect idempotent");
+
+    Map<String, Object> rejoinB = dispatch(
+        dao, 7402, RaidInstanceService.OP_AUTO_JOIN_DELAY, intBytes(raid));
+    check(Integer.valueOf(0).equals(rejoinB.get("Result")), "7402 rejoined via 0x555D");
+    check(scalarLong(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 0L, "7402 is_delayed reset to 0");
+    check(scalarLong(dao, "SELECT member_state FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 1L, "7402 member_state restored to 1");
+
+    // 3) IN_PROGRESS LeaveRaid(isDelay=true) marks delayed and echoes IsDelay=true + LogoutTime > 0
+    Map<String, Object> progDelayLeave = dispatch(
+        dao, 7403, RaidInstanceService.OP_LEAVE_RAID, new byte[] {1});
+    check(Integer.valueOf(0).equals(progDelayLeave.get("Result"))
+        && Boolean.TRUE.equals(progDelayLeave.get("IsDelay"))
+        && ((Number) progDelayLeave.get("LogoutTime")).longValue() > 0L,
+        "IN_PROGRESS LeaveRaid(isDelay=true) echoes IsDelay=true and LogoutTime > 0");
+    check(scalarLong(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7403") == 1L, "7403 marked delayed on IN_PROGRESS delay leave");
+
+    // 4) Anti-1ms-hijack: leader disconnects 5s ago, non-leader sends thresholdMs=1 -> rejected
+    RaidInstanceService.onDisconnect(dao, 7401);
+    long now = System.currentTimeMillis();
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7401, now - 5_000L), "backdate leader 5s");
+    Map<String, Object> hijack = dispatch(
+        dao, 7402, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(1).equals(hijack.get("Result"))
+        && Integer.valueOf(0).equals(hijack.get("RemovedCount")),
+        "non-leader 1ms timeout hijack rejected");
+    check(scalarLong(dao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 7401L,
+        "leader 7401 retained after rejected hijack");
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7401") == 1L, "leader 7401 still in raid");
+
+    // 5) Leader rejoins and calls RemoveTimeoutMembers(thresholdMs=1) on 7403 (not yet 180s) -> 0 removed
+    check(Integer.valueOf(0).equals(
+        dispatch(dao, 7401, RaidInstanceService.OP_AUTO_JOIN_DELAY, intBytes(raid)).get("Result")),
+        "leader 7401 rejoined");
+    Map<String, Object> earlyLeaderClean = dispatch(
+        dao, 7401, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(0).equals(earlyLeaderClean.get("Result"))
+        && Integer.valueOf(0).equals(earlyLeaderClean.get("RemovedCount")),
+        "server enforces 180s grace floor even for leader");
+
+    // 6) Backdate 7403 to 181s ago -> leader removes 7403
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7403, now - 181_000L), "backdate 7403 181s");
+    Map<String, Object> validClean = dispatch(
+        dao, 7401, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(0).equals(validClean.get("Result"))
+        && Integer.valueOf(1).equals(validClean.get("RemovedCount")),
+        "leader removed 7403 after 181s");
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7403") == 0L, "7403 removed from raid_member");
+
+    // 7) Leader times out (>180s) -> online member 7402 cleans leader and receives leadership
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7401, now - 181_000L), "backdate leader 181s");
+    Map<String, Object> leaderTimeoutClean = dispatch(
+        dao, 7402, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(0).equals(leaderTimeoutClean.get("Result"))
+        && Integer.valueOf(1).equals(leaderTimeoutClean.get("RemovedCount")),
+        "online member removed timed-out leader after 181s");
+    check(scalarLong(dao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 7402L,
+        "leadership safely transferred to online member 7402");
+
+    // Cleanup via voluntary leave
+    dispatch(dao, 7402, RaidInstanceService.OP_LEAVE_RAID, new byte[0]);
   }
 
   private static void verifyTimeoutRemovalGraceFloorAndAuth(P12WaveStateDao dao) throws Exception {
@@ -580,14 +685,44 @@ public final class RaidManagementRegression {
 
       check(RaidInstanceService.completeCurrentStage(dao, raid, "RgRd02_St02", 25).currentPhase() == 3,
           "phase 3");
-      check(RaidInstanceService.completeCurrentStage(dao, raid, "RgRd02_St03", 25).currentPhase() == 4,
-          "phase 4");
+      // CAS expectedPhase mismatch replay returns -1 without incrementing progress_point
+      long progressBeforeCas = scalarLong(
+          dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid);
+      check(RaidInstanceService.advancePhase(dao, raid, 1, 99, "RgRd02_St01") == -1,
+          "stale expectedPhase=1 replay rejected");
+      check(scalarLong(dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid)
+          == progressBeforeCas, "stale CAS replay did not increment progress_point");
+      check(RaidInstanceService.advancePhase(dao, raid, 3, 25, "RgRd02_St03") == 4,
+          "CAS expectedPhase=3 advanced to phase 4");
+      long progressAtMax = scalarLong(
+          dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid);
+      check(RaidInstanceService.advancePhase(dao, raid, 50) == -1,
+          "3-arg advancePhase at max_phases returns -1");
+      check(scalarLong(dao, "SELECT progress_point FROM raid_instance WHERE raid_serial=" + raid)
+          == progressAtMax, "max_phases replay did not increment progress_point");
+      // 5-arg SoloRaidDirector.startRun enforces XML catalog when defaultResourceRoot is active
+      boolean unknownRegionRejected = false;
+      try {
+        SoloRaidDirector.startRun(dao, 7601L, "RgRd99", 2, wk);
+      } catch (P12WaveStateDao.BusinessRejectionException ex) {
+        unknownRegionRejected = "unknown_solo_raid_region".equals(ex.getMessage());
+      }
+      check(unknownRegionRejected, "5-arg startRun rejects unknown region when XML catalog loaded");
+      boolean overflowPhaseRejected = false;
+      try {
+        SoloRaidDirector.startRun(dao, 7601L, "RgRd02", 5, wk);
+      } catch (P12WaveStateDao.BusinessRejectionException ex) {
+        overflowPhaseRejected = "solo_raid_phases_mismatch".equals(ex.getMessage());
+      }
+      check(overflowPhaseRejected, "5-arg startRun rejects maxPhases exceeding XML");
       var clear = RaidInstanceService.settleCombatClear(dao, raid, wk, 1000L, 100L, "RgRd02Core");
       check(clear.grants().size() == 2, "settleCombatClear distributed loot to both contributors");
       check(events.stream().anyMatch(e -> e.type() == RaidInstanceService.RaidEventType.STARTED)
           && events.stream().anyMatch(e -> e.type() == RaidInstanceService.RaidEventType.STAGE_ADVANCED)
           && events.stream().anyMatch(e -> e.type() == RaidInstanceService.RaidEventType.CLEARED),
           "RaidEventListener received lifecycle events");
+      // Auto-detect JFZR_RESOURCE_ROOT env var when defaultResourceRoot is null (verified via child JVM)
+      verifySoloRaidEnvAutoDetect(resRoot);
     } finally {
       RaidInstanceService.setEventListener(null);
       SoloRaidDirector.setDefaultResourceRoot(null);
@@ -595,6 +730,227 @@ public final class RaidManagementRegression {
       Files.deleteIfExists(xmlPath.getParent());
       Files.deleteIfExists(xmlPath.getParent().getParent());
       Files.deleteIfExists(resRoot);
+    }
+  }
+
+  private static void verifyApprovalHardeningAndEntryGates(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("raid_approval_hardening.db");
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao testDao = new P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL, "
+            + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE rank_combat_power("
+            + "character_id INTEGER PRIMARY KEY, player_name TEXT NOT NULL, "
+            + "class_type INTEGER NOT NULL, level INTEGER NOT NULL, "
+            + "guild_name TEXT NOT NULL, combat_power INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+        st.execute("INSERT INTO game_character(id, level) VALUES"
+            + "(8101,70),(8102,70),(8103,70),(8104,45),(8105,70),(8106,70)");
+        st.execute("INSERT INTO rank_combat_power VALUES"
+            + "(8101,'LeadA',1,70,'G',25000,1),"
+            + "(8102,'LeadB',1,70,'G',25000,1),"
+            + "(8103,'QualA',2,70,'G',25000,1),"
+            + "(8104,'LowLvl',2,45,'G',25000,1),"
+            + "(8105,'LowCp',2,70,'G',5000,1),"
+            + "(8106,'QualInv',3,70,'G',25000,1)");
+      }
+      RaidInstanceService.configureEntryRequirement(testDao, "Region_A", 60, 15000L);
+      RaidInstanceService.configureEntryRequirement(testDao, "Region_B", 60, 15000L);
+
+      int raidA = RaidInstanceService.createRaid(testDao, 8101, 81010L, "LeadA", "RaidA", "Region_A", 2);
+      int raidB = RaidInstanceService.createRaid(testDao, 8102, 81020L, "LeadB", "RaidB", "Region_B", 2);
+      check(raidA > 0 && raidB > 0, "Region_A and Region_B raids created");
+
+      // Player 8103 registers in Region_A global pool (raid_serial=0)
+      Map<String, Object> regA = dispatch(
+          testDao, 8103, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("Region_A", 2));
+      check(Integer.valueOf(0).equals(regA.get("Result")), "8103 registered in Region_A global pool");
+
+      // Both Region_B leader and Region_A leader cannot directly pull global-pool seeker via AnswerJoinRaid
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8102, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8103L, 1)).get("Result")),
+          "Region_B leader cannot cross-region pull global pool player via AnswerJoinRaid");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8103L, 1)).get("Result")),
+          "Region_A leader cannot pull global pool player via AnswerJoinRaid");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE character_id=8103") == 0L,
+          "8103 not pulled into any raid");
+
+      // Explicit RequestJoinRaid to Region_B succeeds and leader B can approve
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8103, RaidInstanceService.OP_REQ_JOIN_RAID, twoInts(raidB, 2)).get("Result")),
+          "8103 explicitly applied to raidB");
+      Map<String, Object> approveB = dispatch(
+          testDao, 8102, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8103L, 1));
+      check(Integer.valueOf(0).equals(approveB.get("Result"))
+          && Long.valueOf(70L).equals(approveB.get("Level")),
+          "leader B approved explicit applicant 8103");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raidB
+          + " AND character_id=8103") == 1L, "8103 joined raidB");
+
+      // Low level & low OverPower rejected on OP_REG_REQUESTER & OP_INVITE_REQUESTER
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8104, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("Region_A", 2)).get("Result")),
+          "low-level 8104 rejected on OP_REG_REQUESTER");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8105, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("Region_A", 2)).get("Result")),
+          "low-OverPower 8105 rejected on OP_REG_REQUESTER");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8104L)).get("Result")),
+          "low-level 8104 rejected on OP_INVITE_REQUESTER");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8105L)).get("Result")),
+          "low-OverPower 8105 rejected on OP_INVITE_REQUESTER");
+
+      // Even if stale requester/invite rows exist, EntryPolicy.STRICT rejects low-level/low-cp on AnswerJoinRaid & AnswerJoinRaidRequester
+      long now = System.currentTimeMillis();
+      try (Connection conn = db.open()) {
+        RaidInstanceStore.upsertJoinRequester(conn, raidA, 8104, 81040L, "LowLvl", "Region_A", 45, 2, now);
+        RaidInstanceStore.upsertJoinRequester(conn, raidA, 8105, 81050L, "LowCp", "Region_A", 70, 2, now);
+        RaidInstanceStore.upsertJoinInvite(conn, raidA, 8104, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
+        RaidInstanceStore.upsertJoinInvite(conn, raidA, 8105, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
+      }
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8104L, 1)).get("Result")),
+          "AnswerJoinRaid rejects low-level 8104 via EntryPolicy.STRICT");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8105L, 1)).get("Result")),
+          "AnswerJoinRaid rejects low-OverPower 8105 via EntryPolicy.STRICT");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8104, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1)).get("Result")),
+          "AnswerJoinRaidRequester rejects low-level 8104 via EntryPolicy.STRICT");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8105, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1)).get("Result")),
+          "AnswerJoinRaidRequester rejects low-OverPower 8105 via EntryPolicy.STRICT");
+
+      // Qualified 8106 registers, gets invited, and accepts via single-tx AnswerJoinRaidRequester with real Level > 0
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8106, RaidInstanceService.OP_REG_REQUESTER, wstrAndInt("Region_A", 3)).get("Result")),
+          "qualified 8106 registered in Region_A");
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8101, RaidInstanceService.OP_INVITE_REQUESTER, u64Bytes(8106L)).get("Result")),
+          "leader A invited qualified 8106");
+      Map<String, Object> accept8106 = dispatch(
+          testDao, 8106, RaidInstanceService.OP_ANSWER_REQUESTER, twoInts(raidA, 1));
+      check(Integer.valueOf(0).equals(accept8106.get("Result"))
+          && Integer.valueOf(1).equals(accept8106.get("AnswerType"))
+          && Long.valueOf(70L).equals(accept8106.get("Level")),
+          "AnswerJoinRaidRequester succeeded with real Level=70");
+      encodeReplyMustSucceed(RaidInstanceService.OP_ANSWER_REQUESTER, accept8106);
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raidA
+          + " AND character_id=8106") == 1L, "8106 inserted into raid_member");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_requester WHERE character_id=8106") == 0L,
+          "8106 requester row cleared in same tx");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_join_invite WHERE target_character_id=8106") == 0L,
+          "8106 invite row cleared in same tx");
+
+      RaidInstanceService.onDisconnect(testDao, 8101);
+      RaidInstanceService.onDisconnect(testDao, 8102);
+      RaidInstanceService.onDisconnect(testDao, 8103);
+      RaidInstanceService.onDisconnect(testDao, 8106);
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void verifyKickVoteHardeningAndCleanup(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("raid_kick_hardening.db");
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao testDao = new P12WaveStateDao(db);
+      String wk = RaidInstanceService.weekKey(Instant.now());
+
+      // 1) 2-member raid in IN_PROGRESS rejects kick
+      int twoRaid = RaidInstanceService.createRaid(testDao, 8201, 82010L, "TwoLead", "TwoRaid", "RgRd01", 2);
+      check(RaidInstanceService.joinRaid(testDao, twoRaid, 8202, 82020L, "TwoMate", 2, wk), "8202 joined");
+      check(RaidInstanceService.startRaid(testDao, twoRaid, 8201, wk), "2-member raid started");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8201, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8202L)).get("Result")),
+          "2-member IN_PROGRESS kick rejected");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + twoRaid
+          + " AND character_id=8202") == 1L, "teammate remains in 2-member raid");
+      RaidInstanceService.onDisconnect(testDao, 8201);
+      RaidInstanceService.onDisconnect(testDao, 8202);
+
+      // 2) 5-member raid: yes-voter leaves -> pruned from yes_voters, no false kick on recount; target leaves -> vote deleted
+      int fiveRaid = RaidInstanceService.createRaid(testDao, 8301, 83010L, "A", "FiveRaid", "RgRd01", 2);
+      check(RaidInstanceService.joinRaid(testDao, fiveRaid, 8302, 83020L, "B", 2, wk), "B joined");
+      check(RaidInstanceService.joinRaid(testDao, fiveRaid, 8303, 83030L, "C", 3, wk), "C joined");
+      check(RaidInstanceService.joinRaid(testDao, fiveRaid, 8304, 83040L, "D", 4, wk), "D joined");
+      check(RaidInstanceService.joinRaid(testDao, fiveRaid, 8305, 83050L, "E", 5, wk), "E joined");
+      check(RaidInstanceService.startRaid(testDao, fiveRaid, 8301, wk), "5-member raid started");
+
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8305L)).get("Result")),
+          "A initiated kick vote against E");
+      Map<String, Object> bYes = dispatch(testDao, 8302, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1});
+      check(Integer.valueOf(0).equals(bYes.get("Result")) && Integer.valueOf(0).equals(bYes.get("VoteResult")),
+          "B yes vote pending (2/4)");
+      // B leaves -> yes_voters must no longer contain 8302
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8302, RaidInstanceService.OP_LEAVE_RAID, new byte[0]).get("Result")),
+          "B left raid");
+      String yesAfterBLeave = scalarString(testDao, "SELECT yes_voters FROM raid_kick_vote WHERE raid_serial=" + fiveRaid);
+      check(!yesAfterBLeave.contains("8302") && yesAfterBLeave.contains("8301"),
+          "yes_voters pruned departed voter B: " + yesAfterBLeave);
+
+      // C votes no -> yes={8301}, no={8303}, eligible=3 -> must stay pending, NOT kick E via zombie vote
+      Map<String, Object> cNo = dispatch(testDao, 8303, RaidInstanceService.OP_ANSWER_KICK, new byte[] {0});
+      check(Integer.valueOf(0).equals(cNo.get("Result")) && Integer.valueOf(0).equals(cNo.get("VoteResult")),
+          "C no vote keeps vote pending without zombie-vote false kick");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + fiveRaid
+          + " AND character_id=8305") == 1L, "target E still in raid");
+
+      // Target E leaves -> raid_kick_vote auto-cleared, subsequent vote by D fails
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8305, RaidInstanceService.OP_LEAVE_RAID, new byte[0]).get("Result")),
+          "target E left raid");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + fiveRaid) == 0L,
+          "raid_kick_vote cleared when target E left");
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8304, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}).get("Result")),
+          "subsequent vote after target left returns Result=1");
+
+      // 3) Expired cancel rejected & raid fail clears active kick vote
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8304L)).get("Result")),
+          "A initiated vote against D");
+      try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(
+          "UPDATE raid_kick_vote SET expires_at=? WHERE raid_serial=?")) {
+        ps.setLong(1, System.currentTimeMillis() - 1_000L);
+        ps.setInt(2, fiveRaid);
+        ps.executeUpdate();
+      }
+      check(Integer.valueOf(1).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_CANCEL_KICK, new byte[0]).get("Result")),
+          "expired cancel kick returns Result=1");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + fiveRaid) == 0L,
+          "expired vote cleaned on cancel attempt");
+
+      check(Integer.valueOf(0).equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8304L)).get("Result")),
+          "A re-initiated vote against D before raid fail");
+      check(Boolean.TRUE.equals(
+          dispatch(testDao, 8301, RaidInstanceService.OP_RAID_FAIL, new byte[0]).get("IsSuccess")),
+          "leader triggered raid fail");
+      check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + fiveRaid) == 0L,
+          "raid_kick_vote cleared on raid fail");
+
+      RaidInstanceService.onDisconnect(testDao, 8301);
+      RaidInstanceService.onDisconnect(testDao, 8303);
+      RaidInstanceService.onDisconnect(testDao, 8304);
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static String scalarString(P12WaveStateDao dao, String sql) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      check(rs.next(), "scalar string missing for " + sql);
+      String val = rs.getString(1);
+      return val == null ? "" : val;
     }
   }
 
@@ -734,6 +1090,43 @@ public final class RaidManagementRegression {
     check(codeUnits >= 1 && codeUnits * 2 <= r.remaining(), "invalid wstring length: " + codeUnits);
     byte[] raw = r.bytes(codeUnits * 2);
     return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+  }
+
+  private static void verifySoloRaidEnvAutoDetect(Path resRoot) throws Exception {
+    SoloRaidDirector.setDefaultResourceRoot(null);
+    String prevProp = System.getProperty("JFZR_RESOURCE_ROOT");
+    try {
+      System.setProperty("JFZR_RESOURCE_ROOT", resRoot.toString());
+      SoloRaidDirector.RegionMetadata propMeta = SoloRaidDirector.resolveRegionMetadata("RgRd02");
+      check(propMeta.maxPhases() == 4 && propMeta.maxMembers() == 6,
+          "resolveRegionMetadata auto-detected XML via JFZR_RESOURCE_ROOT property");
+    } finally {
+      if (prevProp == null) {
+        System.clearProperty("JFZR_RESOURCE_ROOT");
+      } else {
+        System.setProperty("JFZR_RESOURCE_ROOT", prevProp);
+      }
+      SoloRaidDirector.setDefaultResourceRoot(null);
+    }
+    String javaBin = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+    String cp = System.getProperty("java.class.path");
+    ProcessBuilder pb = new ProcessBuilder(
+        javaBin, "-cp", cp, EnvAutoDetectProbe.class.getName(), "RgRd02");
+    pb.environment().put("JFZR_RESOURCE_ROOT", resRoot.toString());
+    pb.redirectErrorStream(true);
+    Process proc = pb.start();
+    String out = new String(proc.getInputStream().readAllBytes(), StandardCharsets.UTF_8).trim();
+    int exit = proc.waitFor();
+    check(exit == 0 && "4:6".equals(out),
+        "child JVM JFZR_RESOURCE_ROOT env auto-detect returned 4:6 (exit=" + exit + ", out=" + out + ")");
+  }
+
+  public static final class EnvAutoDetectProbe {
+    public static void main(String[] args) {
+      SoloRaidDirector.setDefaultResourceRoot(null);
+      SoloRaidDirector.RegionMetadata meta = SoloRaidDirector.resolveRegionMetadata(args[0]);
+      System.out.println(meta.maxPhases() + ":" + meta.maxMembers());
+    }
   }
 
   private static void check(boolean condition, String message) {

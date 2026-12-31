@@ -188,6 +188,7 @@ public final class SpatialAoiGrid<T> {
     private final AtomicInteger queryCount = new AtomicInteger();
 
     private final double unitsPerMetre;
+    private final double maxWorldCoord;
 
     public Scenes() {
       this(VillagePositionStream.configuredUnitsPerMetre());
@@ -198,14 +199,29 @@ public final class SpatialAoiGrid<T> {
         throw new IllegalArgumentException("a positive world-units-per-metre scale is required");
       }
       this.unitsPerMetre = unitsPerMetre;
+      this.maxWorldCoord =
+          VillageMotionFields.MotionLimits.fromProperties(unitsPerMetre).maxWorldCoord();
     }
 
     public void update(Session clientSession) {
+      if (clientSession == null) {
+        return;
+      }
       float[] position = clientSession.scenePosition();
       if (position == null
-          || position.length < 3
           || clientSession.characterId() <= 0
-          || !clientSession.villageEntry()) {
+          || !clientSession.villageEntry()
+          || !VillageMotionFields.validPoint(position, maxWorldCoord)) {
+        grid.remove(clientSession);
+        return;
+      }
+      double mx = position[0] / unitsPerMetre;
+      double mz = position[2] / unitsPerMetre;
+      double maxMetres = maxWorldCoord / unitsPerMetre;
+      if (!Double.isFinite(mx)
+          || !Double.isFinite(mz)
+          || Math.abs(mx) > maxMetres
+          || Math.abs(mz) > maxMetres) {
         grid.remove(clientSession);
         return;
       }
@@ -213,8 +229,8 @@ public final class SpatialAoiGrid<T> {
           clientSession,
           clientSession.currentStage(),
           clientSession.combatSector(),
-          position[0] / unitsPerMetre,
-          position[2] / unitsPerMetre);
+          mx,
+          mz);
     }
 
     public void forget(Session clientSession) {
@@ -237,6 +253,11 @@ public final class SpatialAoiGrid<T> {
           && grid.matchesSpace(session, session.currentStage(), session.combatSector());
     }
 
+    private static boolean sameVillageSpace(Session first, Session second) {
+      return Objects.equals(first.currentStage(), second.currentStage())
+          && Objects.equals(first.combatSector(), second.combatSector());
+    }
+
     public Collection<Session> candidates(Session clientSession, SessionManager manager) {
       if (!clientSession.villageEntry() || clientSession.scenePosition() == null) {
         return manager.byStage(Stage.GAME);
@@ -246,14 +267,19 @@ public final class SpatialAoiGrid<T> {
       List<Session> nearby = grid.nearby(clientSession);
       List<Session> live = new ArrayList<>(nearby.size());
       for (Session peer : nearby) {
-        if (isLiveVillageSession(peer, manager)) {
-          live.add(peer);
-        } else {
+        if (!isLiveVillageSession(peer, manager)) {
           grid.remove(peer);
+        } else if (!sameVillageSpace(peer, clientSession)) {
+          update(peer);
+        } else {
+          live.add(peer);
         }
       }
       if ((queryCount.incrementAndGet() & (SWEEP_INTERVAL - 1)) == 0) {
-        grid.removeIf(session -> !isLiveVillageSession(session, manager));
+        grid.removeIf(
+            session ->
+                !isLiveVillageSession(session, manager)
+                    || !grid.matchesSpace(session, session.currentStage(), session.combatSector()));
       }
       return live;
     }

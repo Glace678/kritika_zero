@@ -24,7 +24,12 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.economy.zenith.PetFoodSelection;
+import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedResult;
+import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedStatus;
+import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedTickResult;
 import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleException;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
@@ -36,6 +41,8 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Single-transaction bridge for {@code 0xF6D6} (EvolvePet), {@code 0xF92D} (TransferPetTalent),
@@ -52,6 +59,9 @@ public final class P12PetTransformBridge {
   private static final int SINGLE_SERIAL_BYTES = 8;
   private static final int MIN_CHANGE_SHAPE_BYTES = 12;
   private static final int MAX_CHANGE_SHAPE_BYTES = 8 + 4 + MAX_SHAPE_ID_CHARS * 2;
+  public static final String STOCK_PET_PROJECTION_SYNC_KEY = "_p12StockPetProjectionSync";
+  private static final Logger LOG = LoggerFactory.getLogger(P12PetTransformBridge.class);
+  private static final String PET_TRANSFORM_LEDGER_SINK = "pet_transform";
   private static final int MIN_AUTO_PET_FOOD_BYTES = 4;
   private static final int MAX_AUTO_PET_FOOD_BYTES = 516;
   private static final Map<Database, Boolean> SCHEMA_READY =
@@ -111,6 +121,32 @@ public final class P12PetTransformBridge {
     return svc == null ? Optional.empty() : svc.getPetProjection(characterId, petSerial);
   }
 
+  public static AutoFeedTickResult tickSummonedPetSatietyAndAutoFeed(
+      P12WaveStateDao dao, int characterId, int satietyLoss) {
+    return tickSummonedPetSatietyAndAutoFeed(
+        dao,
+        characterId,
+        satietyLoss,
+        PetAndServantLifecycleService.DEFAULT_AUTO_FEED_SATIETY_GAIN,
+        0L);
+  }
+
+  public static AutoFeedTickResult tickSummonedPetSatietyAndAutoFeed(
+      P12WaveStateDao dao, int characterId, int satietyLoss, int satietyGain, long expGain) {
+    if (dao == null || dao.database() == null || characterId <= 0 || satietyLoss < 0) {
+      return new AutoFeedTickResult(
+          new AutoFeedResult(AutoFeedStatus.NO_ACTIVE_PET, Optional.empty(), Optional.empty()),
+          List.of());
+    }
+    ensurePetSchemaCommitted(dao);
+    PetAndServantLifecycleService svc = new PetAndServantLifecycleService(dao.database(), activeRules);
+    return dao.runAtomic(
+        true,
+        conn ->
+            svc.tickSummonedPetSatietyAndAutoFeedInTx(
+                conn, characterId, satietyLoss, satietyGain, expGain));
+  }
+
   public static void handleEvolvePet(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> overrides) {
     byte[] payload = unwrapBody(session, packet, MIN_EVOLVE_BYTES, MAX_EVOLVE_BYTES);
@@ -127,7 +163,7 @@ public final class P12PetTransformBridge {
     overrides.put("Result", 0);
     overrides.put("EvolveType", out.value().evolveStage());
     overrides.put("RdbSerial", out.value().petSerial());
-    publishSyncKeys(overrides, out.receipt());
+    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()));
   }
 
   public static void handleTransferPetTalent(
@@ -192,18 +228,28 @@ public final class P12PetTransformBridge {
     }
     overrides.put("Result", 0);
     overrides.put("NewPercentage", out.value().statusPercentage());
-    publishSyncKeys(overrides, out.receipt());
+    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()));
   }
 
   private static TxOutcome<PetInstance> evolveTx(
       Connection conn, int characterId, EvolveReq req, LifecycleRules rules) throws SQLException {
+    if (req.newShapeId() != null && !rules.transformRules().isShapeAllowed(req.newShapeId())) {
+      throw new BusinessRejectionException("Disallowed pet evolution shape ID: " + req.newShapeId());
+    }
     PetInstance current = requireOwnedIdlePet(conn, characterId, req.petSerial());
     int nextStage = current.evolveStage() + 1;
     EvolveRule rule = rules.evolveRuleForStage(nextStage).orElse(null);
     if (nextStage > rules.maxEvolveStage() || rule == null || current.level() < rule.requiredLevel()) {
       throw new BusinessRejectionException("Pet evolution requirements not met");
     }
-    CostReceipt receipt = deductCosts(conn, characterId, rule.goldCost(), rule.materialItemId(), rule.materialCount());
+    CostReceipt receipt =
+        deductCosts(
+            conn,
+            characterId,
+            P12InventoryTransformService.OP_EVOLVE_PET,
+            rule.goldCost(),
+            rule.materialItemId(),
+            rule.materialCount());
     PetInstance updated = PetAndServantLifecycleService.evolvePetInTx(
         conn, characterId, req.petSerial(), req.newShapeId(), rules, nowSec());
     return new TxOutcome<>(updated, receipt);
@@ -211,13 +257,24 @@ public final class P12PetTransformBridge {
 
   private static TxOutcome<PetSlot> transferTalentTx(
       Connection conn, int characterId, TalentReq req, TransformRules rules) throws SQLException {
+    requireConfiguredTransformCost(
+        rules,
+        P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+        rules.talentTransferGoldCost(),
+        rules.talentTransferMaterialCount());
     PetInstance source = requireOwnedIdlePet(conn, characterId, req.sourcePetSerial());
     requireOwnedIdlePet(conn, characterId, req.targetPetSerial());
     if (source.talentId() == null || source.talentId().isBlank()) {
       throw new BusinessRejectionException("Source pet has no talent to transfer");
     }
-    CostReceipt receipt = deductCosts(conn, characterId, rules.talentTransferGoldCost(),
-        rules.talentTransferMaterialItemId(), rules.talentTransferMaterialCount());
+    CostReceipt receipt =
+        deductCosts(
+            conn,
+            characterId,
+            P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+            rules.talentTransferGoldCost(),
+            rules.talentTransferMaterialItemId(),
+            rules.talentTransferMaterialCount());
     PetAndServantLifecycleService.transferPetTalentInTx(
         conn, characterId, req.sourcePetSerial(), req.targetPetSerial(), nowSec());
     return new TxOutcome<>(resolvePetInventorySlot(conn, characterId, req.targetPetSerial()), receipt);
@@ -225,25 +282,50 @@ public final class P12PetTransformBridge {
 
   private static TxOutcome<PetInstance> restoreShapeTx(
       Connection conn, int characterId, long petSerial, TransformRules rules) throws SQLException {
+    requireConfiguredTransformCost(
+        rules,
+        P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+        rules.restoreShapeGoldCost(),
+        rules.restoreShapeMaterialCount());
     PetInstance current = requireOwnedIdlePet(conn, characterId, petSerial);
     String original = current.originalShapeId() == null ? "" : current.originalShapeId();
     if (original.equals(current.shapeId())) {
       throw new BusinessRejectionException("Pet already in original shape");
     }
-    CostReceipt receipt = deductCosts(conn, characterId, rules.restoreShapeGoldCost(),
-        rules.restoreShapeMaterialItemId(), rules.restoreShapeMaterialCount());
+    CostReceipt receipt =
+        deductCosts(
+            conn,
+            characterId,
+            P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+            rules.restoreShapeGoldCost(),
+            rules.restoreShapeMaterialItemId(),
+            rules.restoreShapeMaterialCount());
     return new TxOutcome<>(
         PetAndServantLifecycleService.restorePetShapeInTx(conn, characterId, petSerial, nowSec()), receipt);
   }
 
   private static TxOutcome<PetInstance> changeShapeTx(
       Connection conn, int characterId, ShapeReq req, TransformRules rules) throws SQLException {
+    requireConfiguredTransformCost(
+        rules,
+        P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+        rules.changeShapeGoldCost(),
+        rules.changeShapeMaterialCount());
+    if (!rules.isShapeAllowed(req.newShapeId())) {
+      throw new BusinessRejectionException("Disallowed pet shape ID: " + req.newShapeId());
+    }
     PetInstance current = requireOwnedIdlePet(conn, characterId, req.petSerial());
     if (req.newShapeId().equals(current.shapeId())) {
       throw new BusinessRejectionException("Pet already has target shape");
     }
-    CostReceipt receipt = deductCosts(conn, characterId, rules.changeShapeGoldCost(),
-        rules.changeShapeMaterialItemId(), rules.changeShapeMaterialCount());
+    CostReceipt receipt =
+        deductCosts(
+            conn,
+            characterId,
+            P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+            rules.changeShapeGoldCost(),
+            rules.changeShapeMaterialItemId(),
+            rules.changeShapeMaterialCount());
     PetInstance updated = PetAndServantLifecycleService.changePetShapeInTx(
         conn, characterId, req.petSerial(), req.newShapeId(), nowSec());
     return new TxOutcome<>(updated, receipt);
@@ -251,16 +333,38 @@ public final class P12PetTransformBridge {
 
   private static TxOutcome<PetInstance> rerollStatPctTx(
       Connection conn, int characterId, long petSerial, TransformRules rules) throws SQLException {
+    requireConfiguredTransformCost(
+        rules,
+        P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+        rules.rerollStatGoldCost(),
+        rules.rerollStatMaterialCount());
     requireOwnedIdlePet(conn, characterId, petSerial);
     int rolled = percentageRoller.applyAsInt(rules.minStatusPercentage(), rules.maxStatusPercentage());
     if (rolled < rules.minStatusPercentage() || rolled > rules.maxStatusPercentage()) {
       throw new BusinessRejectionException("Rolled percentage out of bounds");
     }
-    CostReceipt receipt = deductCosts(conn, characterId, rules.rerollStatGoldCost(),
-        rules.rerollStatMaterialItemId(), rules.rerollStatMaterialCount());
+    CostReceipt receipt =
+        deductCosts(
+            conn,
+            characterId,
+            P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+            rules.rerollStatGoldCost(),
+            rules.rerollStatMaterialItemId(),
+            rules.rerollStatMaterialCount());
     PetInstance updated = PetAndServantLifecycleService.changePetStatusPercentageInTx(
         conn, characterId, petSerial, rolled, rules, nowSec());
     return new TxOutcome<>(updated, receipt);
+  }
+
+  private static void requireConfiguredTransformCost(
+      TransformRules rules, int opcode, long goldCost, int materialCount) {
+    if (!rules.isCostAuthorized(goldCost, materialCount)) {
+      String reason =
+          "Pet transform cost not configured (fail-closed) for op=0x"
+              + Integer.toHexString(opcode).toUpperCase();
+      LOG.warn(reason);
+      throw new BusinessRejectionException(reason);
+    }
   }
 
   private static PetAndServantLifecycleService readonlyLifecycle(P12WaveStateDao dao, int characterId) {
@@ -342,24 +446,41 @@ public final class P12PetTransformBridge {
       throws SQLException {
     PetInstance pet = PetAndServantLifecycleService.getPetInTx(conn, characterId, petSerial)
         .orElseThrow(() -> new BusinessRejectionException("Pet not owned by character"));
-    if (PetAndServantLifecycleService.isPetInExpeditionInTx(conn, petSerial)) {
+    if (PetAndServantLifecycleService.isPetInExpeditionInTx(
+        conn, characterId, pet.petId(), petSerial)) {
       throw new BusinessRejectionException("Pet is bound to an active expedition");
     }
     return pet;
   }
 
   private static CostReceipt deductCosts(
-      Connection conn, int characterId, long goldCost, String itemId, int itemCount) throws SQLException {
+      Connection conn, int characterId, int opcode, long goldCost, String itemId, int itemCount)
+      throws SQLException {
+    boolean ledgerActive =
+        (goldCost > 0L || itemCount > 0)
+            && UnifiedGameLedgerRepository.enabled()
+            && StockIdentity.hasIdentityColumns(conn);
+    UnifiedGameLedgerRepository journal =
+        ledgerActive ? new UnifiedGameLedgerRepository(conn, opcode, null) : null;
     boolean goldSpent = false;
     if (goldCost > 0L) {
-      StockLedgerRows.adjustCharacterWallet(conn, characterId, -goldCost, 0L);
+      long[] after = StockLedgerRows.adjustCharacterWallet(conn, characterId, -goldCost, 0L);
+      if (journal != null) {
+        StockIdentity.assertWallet(conn, characterId, after[0], after[1]);
+        journal.consume(characterId, PET_TRANSFORM_LEDGER_SINK, "GOLD", 0L, goldCost, after[0]);
+      }
       goldSpent = true;
     }
-    return new CostReceipt(goldSpent, deductMaterial(conn, characterId, itemId, itemCount));
+    return new CostReceipt(goldSpent, deductMaterial(conn, characterId, itemId, itemCount, journal));
   }
 
   private static List<InventorySlotSync> deductMaterial(
-      Connection conn, int characterId, String itemId, int needed) throws SQLException {
+      Connection conn,
+      int characterId,
+      String itemId,
+      int needed,
+      UnifiedGameLedgerRepository journal)
+      throws SQLException {
     if (needed <= 0) {
       return List.of();
     }
@@ -373,7 +494,19 @@ public final class P12PetTransformBridge {
         break;
       }
       int take = Math.min(remaining, stack.stackCount());
+      long uid = journal != null ? StockIdentity.owned(conn, characterId, stack.rowId()) : 0L;
       applyStackDeduction(conn, characterId, stack, take);
+      if (journal != null) {
+        int remainingAfter = stack.stackCount() - take;
+        StockIdentity.assertStack(conn, characterId, uid, itemId, remainingAfter);
+        journal.consume(
+            characterId,
+            PET_TRANSFORM_LEDGER_SINK,
+            UnifiedGameLedgerRepository.item(itemId),
+            uid,
+            take,
+            remainingAfter);
+      }
       synced.add(new InventorySlotSync(stack.tab(), stack.slot(), 0));
       remaining -= take;
     }
@@ -383,13 +516,20 @@ public final class P12PetTransformBridge {
     return List.copyOf(synced);
   }
 
+  private static String materialExpireClause(Connection conn) throws SQLException {
+    return StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time")
+        ? " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))"
+        : "";
+  }
+
   private static List<StackRow> loadMaterialStacks(Connection conn, int characterId, String itemId)
       throws SQLException {
     String tabExpr = StockLedgerRows.hasColumn(conn, "character_inventory", "tab")
         ? "tab" : String.valueOf(PetAndServantLifecycleService.PET_MATERIAL_TAB);
+    String expireClause = materialExpireClause(conn);
     String sql = "SELECT id, " + tabExpr + ", slot_index, stack_count FROM character_inventory "
-        + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND stack_count > 0 "
-        + "ORDER BY slot_index ASC, id ASC";
+        + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND slot_index >= 0 AND stack_count > 0"
+        + expireClause + " ORDER BY slot_index ASC, id ASC";
     List<StackRow> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
@@ -405,10 +545,11 @@ public final class P12PetTransformBridge {
 
   private static void applyStackDeduction(Connection conn, int characterId, StackRow stack, int take)
       throws SQLException {
+    String expireClause = materialExpireClause(conn);
     boolean deleteAll = take == stack.stackCount();
     String sql = deleteAll
-        ? "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count = ?"
-        : "UPDATE character_inventory SET stack_count = stack_count - ? WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?";
+        ? "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0 AND stack_count = ?" + expireClause
+        : "UPDATE character_inventory SET stack_count = stack_count - ? WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0 AND stack_count >= ?" + expireClause;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       int idx = 1;
       if (!deleteAll) {
@@ -462,11 +603,14 @@ public final class P12PetTransformBridge {
     if (P12WireDecoders.nextWideStringOffset(body, 8) != body.length) {
       return null;
     }
-    String shape = P12WireDecoders.tryReadWideStringAt(body, 8).trim();
-    if (shape.length() > MAX_SHAPE_ID_CHARS) {
+    String shape = P12WireDecoders.tryReadWideStringAt(body, 8);
+    if (shape.isEmpty()) {
+      return new EvolveReq(petSerial, null);
+    }
+    if (!PetAndServantLifecycleService.isValidShapeId(shape)) {
       return null;
     }
-    return new EvolveReq(petSerial, shape.isEmpty() ? null : shape);
+    return new EvolveReq(petSerial, shape);
   }
 
   private static TalentReq decodeTalentRequest(byte[] body) {
@@ -487,8 +631,8 @@ public final class P12PetTransformBridge {
     if (petSerial <= 0L || P12WireDecoders.nextWideStringOffset(body, 8) != body.length) {
       return null;
     }
-    String shape = P12WireDecoders.tryReadWideStringAt(body, 8).trim();
-    return shape.isEmpty() || shape.length() > MAX_SHAPE_ID_CHARS ? null : new ShapeReq(petSerial, shape);
+    String shape = P12WireDecoders.tryReadWideStringAt(body, 8);
+    return PetAndServantLifecycleService.isValidShapeId(shape) ? new ShapeReq(petSerial, shape) : null;
   }
 
   private static long decodeSingleSerial(byte[] body) {
@@ -499,21 +643,29 @@ public final class P12PetTransformBridge {
     return serial > 0L ? serial : -1L;
   }
 
-  private static void finishSimple(TxOutcome<?> out, Map<String, Object> overrides) {
+  private static void finishSimple(TxOutcome<PetInstance> out, Map<String, Object> overrides) {
     if (out == null) {
       overrides.put("Result", 1);
       return;
     }
     overrides.put("Result", 0);
-    publishSyncKeys(overrides, out.receipt());
+    publishSyncKeys(overrides, out.receipt(), PetProjection.from(out.value()));
   }
 
   private static void publishSyncKeys(Map<String, Object> overrides, CostReceipt receipt) {
+    publishSyncKeys(overrides, receipt, null);
+  }
+
+  private static void publishSyncKeys(
+      Map<String, Object> overrides, CostReceipt receipt, PetProjection projection) {
     if (receipt.goldSpent()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
     if (!receipt.syncedSlots().isEmpty()) {
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, receipt.syncedSlots());
+    }
+    if (projection != null) {
+      overrides.put(STOCK_PET_PROJECTION_SYNC_KEY, projection);
     }
   }
 

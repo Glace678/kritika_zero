@@ -6,11 +6,13 @@
 
 package org.jfzr.session;
 
+import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.game.VerifiedPracticeEntry;
 import org.jfzr.world.stage.StageObservation;
 import org.jfzr.protocol.StageCombatState;
@@ -33,16 +35,29 @@ public final class StageRoom {
           && player == session.playerSerial() && Objects.equals(run, session.dungeonRunId());
     }
   }
-  private EntryMarker pendingRoster;
+  private static final Method WAVE_INVALIDATE = resolveWaveInvalidate();
+  private final AtomicBoolean retired = new AtomicBoolean(false);
+  private volatile Thread retiringThread;
+  private volatile EntryMarker pendingRoster;
   private volatile StageCombatState.EntryRoster initialRoster;
-  private VerifiedPracticeEntry.RoomProof practice;
-  private AuthoredPracticeScene authoredScene;
+  private volatile VerifiedPracticeEntry.RoomProof practice;
+  private volatile AuthoredPracticeScene authoredScene;
   private static final boolean OBSERVE = Boolean.getBoolean("jfzr.zenith.observeStage");
   private static final long SAMPLE_NANOS = 16_666_667L;
-  private StageObservation observation;
-  private String observedRun;
-  private String observedSector;
+  private volatile StageObservation observation;
+  private volatile String observedRun;
+  private volatile String observedSector;
   private long observedEpoch;
+
+  private static Method resolveWaveInvalidate() {
+    try {
+      Method method = StageWaveRuntime.class.getDeclaredMethod("invalidate");
+      method.setAccessible(true);
+      return method;
+    } catch (ReflectiveOperationException failure) {
+      throw new ExceptionInInitializerError(failure);
+    }
+  }
 
   public static boolean observationEnabled() {
     return OBSERVE;
@@ -103,6 +118,9 @@ public final class StageRoom {
   }
 
   void clearMonsterHpOnOwner() {
+    if (retired.get()) {
+      return;
+    }
     if (owner.channel() == null || onOwnerLane()) {
       combat.clearMonsterHp();
     } else {
@@ -112,8 +130,8 @@ public final class StageRoom {
 
   private boolean onOwnerLane() {
     var channel = owner.channel();
-    return channel != null && channel.isRegistered() && channel.eventLoop().inEventLoop()
-        && owner.stageRoom() == this;
+    return !retired.get() && channel != null && channel.isRegistered()
+        && channel.eventLoop().inEventLoop() && owner.stageRoom() == this;
   }
 
   StageRoom(Session owner) {
@@ -134,7 +152,7 @@ public final class StageRoom {
    */
   public void runOnOwner(Runnable task) {
     var channel = owner.channel();
-    if (channel == null || !channel.isRegistered() || owner.stageRoom() != this) {
+    if (retired.get() || channel == null || !channel.isRegistered() || owner.stageRoom() != this) {
       return;
     }
     var lane = channel.eventLoop();
@@ -150,7 +168,7 @@ public final class StageRoom {
   }
 
   private void runIfCurrent(Runnable task) {
-    if (owner.channel().isActive() && owner.stageRoom() == this) {
+    if (!retired.get() && owner.channel().isActive() && owner.stageRoom() == this) {
       task.run();
     }
   }
@@ -160,9 +178,71 @@ public final class StageRoom {
     retireDeparting();
   }
 
-  void retireDeparting() {
-    if (onOwnerLane()) {
-      waves.reset(owner);
+  /** 幂等退役离场房间：无论同线程还是跨线程离房，均可靠清空波次定时器、观察采样、怪物血量与波次序号。 */
+  public void retireDeparting() {
+    if (!retired.compareAndSet(false, true)) {
+      return;
+    }
+    clearRoomReferences();
+    var channel = owner.channel();
+    if (channel == null || !channel.isRegistered()) {
+      retireState();
+      return;
+    }
+    var lane = channel.eventLoop();
+    if (lane.inEventLoop()) {
+      retireState();
+      return;
+    }
+    try {
+      lane.execute(this::retireState);
+    } catch (RejectedExecutionException closing) {
+      retireState();
+    }
+  }
+
+  private void clearRoomReferences() {
+    pendingRoster = null;
+    initialRoster = null;
+    observation = null;
+    observedRun = null;
+    observedSector = null;
+    practice = null;
+    authoredScene = null;
+  }
+
+  private void retireState() {
+    retiringThread = Thread.currentThread();
+    try {
+      clearRoomReferences();
+      retireWaves();
+      combat.clearMonsterHp();
+      waveSerials.retire();
+    } finally {
+      retiringThread = null;
+    }
+  }
+
+  private void retireWaves() {
+    var channel = owner.channel();
+    if (channel != null && channel.isRegistered() && channel.eventLoop().inEventLoop()
+        && owner.stageRoom() == this) {
+      try {
+        waves.reset(owner);
+        return;
+      } catch (IllegalStateException replaced) {
+        invalidateWaves();
+        return;
+      }
+    }
+    invalidateWaves();
+  }
+
+  private void invalidateWaves() {
+    try {
+      WAVE_INVALIDATE.invoke(waves);
+    } catch (ReflectiveOperationException failure) {
+      throw new IllegalStateException("Failed to invalidate departing wave runtime", failure);
     }
     waveSerials.retire();
   }
@@ -190,7 +270,7 @@ public final class StageRoom {
   /** Immutable actor facts at initial actor-load time, not live death/clearance authority. */
   public StageCombatState.EntryRoster initialRoster() {
     var roster = initialRoster;
-    if (roster != null && owner.stageRoom() == this && owner.channel().isActive()
+    if (roster != null && !retired.get() && owner.stageRoom() == this && owner.channel().isActive()
         && roster.generation() == combat.sectorEntryGeneration()) {
       return roster;
     }
@@ -210,9 +290,13 @@ public final class StageRoom {
   }
 
   private void requireOwnerLane() {
-    if (!onOwnerLane()) {
-      throw new IllegalStateException("Room mutation requires the current room owner");
+    if (onOwnerLane()) {
+      return;
     }
+    if (retired.get() && retiringThread == Thread.currentThread()) {
+      return;
+    }
+    throw new IllegalStateException("Room mutation requires the current room owner");
   }
 
   public void bindPractice(VerifiedPracticeEntry.RoomProof proof) {

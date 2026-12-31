@@ -26,14 +26,18 @@ import java.util.concurrent.Future;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.FeaturePackets;
+import org.jfzr.economy.BuyBackService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12InventoryTransformService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.TownShopSync;
 import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
@@ -69,6 +73,9 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioGMultiSourceArbitrageAndHotReload();
     total += verifyScenarioGUnimplementedCashShopFailClosed();
     total += verifyScenarioHBatchSellFailClosedWhenStockNotApplicable();
+    total += verifyScenarioHCashShopEntitlementsAndWalletSync();
+    total += verifyScenarioHBatchSaleBuyBackJournalRoundTrip();
+
     return total;
   }
 
@@ -1045,6 +1052,156 @@ public final class P12ShopHardeningRegression {
         } else {
           System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prev);
         }
+  private static int verifyScenarioHBatchSaleBuyBackJournalRoundTrip() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareOnlineSchema(fx);
+      seedCanonicalShopCatalog(fx);
+      fx.exec("ALTER TABLE character_inventory ADD COLUMN created_at TEXT DEFAULT '2026-01-01'");
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN PriceCategory TEXT DEFAULT ''");
+      fx.exec("CREATE TABLE IF NOT EXISTS character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      fx.exec("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      fx.exec("INSERT INTO InventoryExtendLevelInfo(ExpandLevel,SlotSize,CashInventoryNumber,src_file) VALUES (1,32,0,'GeneralInfo_CN.xml')");
+      fx.exec("UPDATE ItemInfo SET SellPrice=250, CanSellTotheShop='true' WHERE row_id=2");
+      fx.exec("UPDATE ItemInfo SET SellPrice=1200, CanSellTotheShop='true' WHERE row_id=3");
+      fx.exec("UPDATE ItemInfo SET SellPrice=0, CanSellTotheShop='false' WHERE row_id=4");
+      try (var tx = new WriteTxn(fx.observer)) {
+        LedgerSchema.install(fx.observer);
+        tx.commit();
+      }
+      long bladeId = fx.insert(1, 0, 0, 9101L, 3, 1);
+      long potionId = fx.insert(1, 1, 0, 9102L, 2, 5);
+      long singleBladeId = fx.insert(1, 0, 1, 9103L, 3, 1);
+      fx.insert(1, 1, 2, 9104L, 4, 1); // unsellable for rollback check
+      int vendorHash = ItemHash.of(VENDOR);
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = onlineVillageSession(ch, "online-h-buyback");
+
+        // 1. Atomic rollback when one slot in a buyback-enabled batch is invalid
+        assertOnlineRejected(
+            fx,
+            ctx,
+            ch,
+            online,
+            P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+            buildBatchSell(vendorHash, new int[][] {{0, 0, 1}, {1, 2, 1}}));
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM track2_merchant_sale") == 0, "rolled-back batch leaves 0 tickets");
+        fx.check(fx.value(JOURNAL) == 0, "rolled-back batch leaves 0 journal rows");
+
+        // 2. Single-slot 0xFA1F -> 0xBF00 roundtrip
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(
+                    P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+                    buildBatchSell(vendorHash, new int[][] {{0, 1, 1}}))),
+            "single-slot 0xFA1F buyback batch handled");
+        drainPackets(ch);
+        fx.wallet(1, 1_001_200L, 10_000L);
+        var buyBack = new BuyBackService(fx.db);
+        List<BuyBackService.Offer> singleOffers = buyBack.list(1L, VENDOR);
+        fx.check(singleOffers.size() == 1, "single-slot batch creates 1 buyback ticket");
+        long singleTicket = singleOffers.getFirst().ticket();
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key=?",
+                    "town-full:sell:" + singleTicket + ":1:" + VENDOR)
+                == 1,
+            "single-slot 0xFA1F sell key recorded");
+        BuyBackService.Restored restoredSingle = buyBack.restore(1L, VENDOR, singleTicket);
+        fx.check(restoredSingle.instance() == singleBladeId, "single-slot blade restored");
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xBF00 AND request_key=?",
+                    "town-full:restore:" + singleTicket + ":1:" + VENDOR)
+                == 1,
+            "single-slot 0xBF00 restore key recorded");
+
+        // 3. Multi-slot (full Blade + partial Potion 2/5) 0xFA1F -> 0xBF00 roundtrip
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(
+                    P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+                    buildBatchSell(vendorHash, new int[][] {{0, 0, 1}, {1, 0, 2}}))),
+            "multi-slot 0xFA1F buyback batch handled");
+        drainPackets(ch);
+        fx.wallet(1, 1_001_700L, 10_000L);
+        List<BuyBackService.Offer> offers = buyBack.list(1L, VENDOR);
+        fx.check(offers.size() == 2, "multi-slot batch creates 2 buyback tickets");
+        BuyBackService.Offer bladeOffer =
+            offers.stream().filter(o -> "Blade".equals(o.item())).findFirst().orElseThrow();
+        BuyBackService.Offer potionOffer =
+            offers.stream().filter(o -> "Potion".equals(o.item())).findFirst().orElseThrow();
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key=?",
+                    "town-full:sell:" + bladeOffer.ticket() + ":1:" + VENDOR)
+                == 1,
+            "multi-slot full sell key recorded");
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key=?",
+                    "town-partial:sell:" + potionOffer.ticket() + ":1:" + VENDOR)
+                == 1,
+            "multi-slot partial sell key recorded");
+
+        BuyBackService.Restored restoredBlade = buyBack.restore(1L, VENDOR, bladeOffer.ticket());
+        BuyBackService.Restored restoredPotion = buyBack.restore(1L, VENDOR, potionOffer.ticket());
+        fx.check(restoredBlade.instance() == bladeId, "multi-slot blade restored to original row");
+        long partialRestoredUid =
+            fx.value(
+                "SELECT (coalesce(item_serial_hi,0)<<32)|(item_serial&4294967295) FROM character_inventory WHERE id=?",
+                restoredPotion.instance());
+        fx.check(
+            partialRestoredUid != 0L && partialRestoredUid != 9102L,
+            "partial-stack buyback allocates new UID");
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xBF00 AND request_key=?",
+                    "town-partial:restore:" + potionOffer.ticket() + ":1:" + VENDOR)
+                == 1,
+            "multi-slot partial restore key recorded");
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value("SELECT sum(stack_count) FROM character_inventory WHERE character_id=1 AND item_id='Potion'")
+                == 5,
+            "potion total stack conserved at 5");
+        fx.check(
+            fx.value("SELECT count(*) FROM character_inventory WHERE id=?", potionId) == 1,
+            "original partial potion row still present");
+
+        // 4. Existing single-item 0xBE87 -> 0xBF00 zero-regression check
+        TownShopSync.sell(fx.db, 1L, VENDOR, 1, 0, 1);
+        fx.wallet(1, 1_000_250L, 10_000L);
+        BuyBackService.Offer legacySingle = buyBack.list(1L, VENDOR).getFirst();
+        buyBack.restore(1L, VENDOR, legacySingle.ticket());
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value(
+                    "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xBE87 AND request_key=?",
+                    "town-partial:sell:" + legacySingle.ticket() + ":1:" + VENDOR)
+                == 1,
+            "0xBE87 single sell key preserved");
+
+        // 5. Net double-entry ledger reconciliation for character:1 == 0 for GOLD, Blade, Potion
+        String netSql =
+            "SELECT coalesce(sum(CASE WHEN side=-1 AND source_account='character:1' THEN delta_amount "
+                + "WHEN side=1 AND sink_account='character:1' THEN delta_amount ELSE 0 END),0) "
+                + "FROM economy_double_entry_journal WHERE asset_type=?";
+        fx.check(fx.value(netSql, "GOLD") == 0L, "net GOLD journal delta == 0 after all roundtrips");
+        fx.check(fx.value(netSql, "ITEM:Blade") == 0L, "net Blade journal delta == 0 after all roundtrips");
+        fx.check(fx.value(netSql, "ITEM:Potion") == 0L, "net Potion journal delta == 0 after all roundtrips");
+        fx.audit();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+
         P12WaveRouter.shutdownBatchEngine(fx.db);
         ch.finishAndReleaseAll();
       }
@@ -1129,6 +1286,7 @@ public final class P12ShopHardeningRegression {
         frames.stream().noneMatch(p -> p.opcode() == 9317 || p.opcode() == 60812),
         "fail-closed offline 0xFA1F must not emit 9317/60812 sync packets");
   }
+
 
   private static Session onlineVillageSession(EmbeddedChannel ch, String sessionId) {
     Session online = new Session(sessionId, ch, Stage.GAME);
@@ -1314,6 +1472,245 @@ public final class P12ShopHardeningRegression {
           .u32(entries[i][2]);
     }
     return writer.toByteArray();
+  }
+
+  private static int verifyScenarioHCashShopEntitlementsAndWalletSync() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.db.applySchema();
+      for (String col : List.of(
+          "class_id", "level", "exp", "slot_index",
+          "part_head", "part_upper", "part_lower", "part_hand", "part_foot", "part_face", "part_eye",
+          "color_head", "color_upper", "color_lower", "color_hand", "color_foot", "color_face", "color_eye")) {
+        fx.exec("ALTER TABLE game_character ADD COLUMN " + col + " INTEGER DEFAULT 0");
+      }
+      fx.exec("ALTER TABLE game_character ADD COLUMN created_at TEXT DEFAULT '2026-01-01 00:00:00'");
+      fx.exec("UPDATE game_character SET level=60, class_id=1, slot_index=0 WHERE id=1");
+      fx.exec("UPDATE game_character SET level=60, class_id=1, slot_index=0 WHERE id=2");
+      fx.exec("ALTER TABLE account ADD COLUMN bound_cash_point INTEGER NOT NULL DEFAULT 0");
+      fx.exec("""
+          INSERT OR REPLACE INTO account(id, login, password_hash, cash_point, bound_cash_point) VALUES
+            (101, 'LedgerAlice', 'test-hash', 1000, 200),
+            (102, 'LedgerBob', 'test-hash', 1000, 0)
+          """);
+      fx.exec("""
+          INSERT INTO game_character(id, name, account_id, gold, dia, class_id, level, slot_index)
+          VALUES (11, 'LedgerAliceAlt', 101, 1000000, 0, 1, 60, 1)
+          """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS direct_purchase_product(
+            oid_product INTEGER PRIMARY KEY,
+            product_id TEXT NOT NULL,
+            price INTEGER NOT NULL,
+            discount_price INTEGER NOT NULL DEFAULT 0,
+            is_cash_usable INTEGER NOT NULL DEFAULT 1,
+            is_gold_usable INTEGER NOT NULL DEFAULT 0,
+            category TEXT NOT NULL DEFAULT 'DIRECT_PURCHASE',
+            purchase_limit INTEGER NOT NULL DEFAULT 0,
+            account_max_quantity INTEGER NOT NULL DEFAULT 0,
+            purchase_interval INTEGER NOT NULL DEFAULT 0,
+            limit_product_count INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1
+          )
+          """);
+      fx.exec("""
+          INSERT INTO direct_purchase_product(
+            oid_product, product_id, price, discount_price, is_cash_usable, is_gold_usable, category, purchase_limit
+          ) VALUES
+            (121003953, 'custom_package_cash', 100, 0, 1, 0, 'CUSTOM_PACKAGE', 1),
+            (121003956, 'custom_package_gold', 2500, 0, 0, 1, 'CUSTOM_PACKAGE', 1),
+            (122000932, 'custom_package_spoof', 150, 0, 1, 0, 'CUSTOM_PACKAGE', 1),
+            (104100301, 'premium_player_slot', 50, 0, 1, 0, 'PLAYER_SLOT', 0)
+          """);
+
+      var chAlice = new EmbeddedChannel();
+      var chAlt = new EmbeddedChannel();
+      var chSpoof = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session alice = new Session("cashshop-alice", chAlice, Stage.GAME);
+        alice.account("LedgerAlice");
+        alice.accountId(101L);
+        alice.characterId(1);
+        alice.playerSerial(601);
+
+        Session aliceAlt = new Session("cashshop-alice-alt", chAlt, Stage.GAME);
+        aliceAlt.account("LedgerAlice");
+        aliceAlt.accountId(101L);
+        aliceAlt.characterId(11);
+        aliceAlt.playerSerial(602);
+
+        Session spoofBob = new Session("cashshop-spoof", chSpoof, Stage.GAME);
+        spoofBob.account("LedgerBob");
+        spoofBob.accountId(102L);
+        spoofBob.characterId(1); // Owned by LedgerAlice (101), not LedgerBob (102)
+        spoofBob.playerSerial(603);
+
+        var customRoute = P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM);
+        var slotRoute = P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT);
+        var checkBuyableRoute = P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE);
+
+        // 1a. Custom package oid <= 0 must be rejected with PAYMENT_REQUIRED and no deduction or sync
+        drainPackets(chAlice);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, ints(0))),
+            "custom package oid=0 routed");
+        List<Packet> zeroOidFrames = drainPackets(chAlice);
+        fx.check(zeroOidFrames.size() == 1, "oid=0 custom package emits only reply frame");
+        fx.check(
+            "PAYMENT_REQUIRED".equals(P12BinaryWireCodec.decodeReply(customRoute, zeroOidFrames.getFirst().body()).get("Result")),
+            "oid=0 custom package returns PAYMENT_REQUIRED");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 1000L, "oid=0 zero cash deduction");
+
+        // 1b. Buy first distinct custom package (cash-priced 121003953) -> OK + 61256 cash sync
+        drainPackets(chAlice);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, ints(121003953))),
+            "custom package 121003953 routed");
+        List<Packet> cashPkgFrames = drainPackets(chAlice);
+        fx.check(
+            "OK".equals(P12BinaryWireCodec.decodeReply(customRoute, cashPkgFrames.getFirst().body()).get("Result")),
+            "first custom package returns OK");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 900L, "cash custom package deducts 100 cash");
+        Packet cashSync = cashPkgFrames.stream()
+            .filter(p -> p.opcode() == FeaturePackets.OP_CASH_INFO)
+            .findFirst()
+            .orElse(null);
+        fx.check(cashSync != null, "cash-priced CashShop purchase must emit 61256 cashInfo frame");
+        if (cashSync != null) {
+          var reader = new PacketReader(cashSync.body());
+          fx.check(reader.u32() == 0L, "61256 result == 0");
+          fx.check(reader.u32() == 200L, "61256 boundCashPoint == 200");
+          fx.check(reader.u32() == 900L, "61256 cashPoint == 900");
+        }
+
+        // 1c. Re-buying the same custom package oid is rejected
+        drainPackets(chAlice);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, ints(121003953))),
+            "duplicate custom package routed");
+        List<Packet> dupPkgFrames = drainPackets(chAlice);
+        fx.check(dupPkgFrames.size() == 1, "duplicate custom package emits only reply frame");
+        fx.check(
+            "PAYMENT_REQUIRED".equals(P12BinaryWireCodec.decodeReply(customRoute, dupPkgFrames.getFirst().body()).get("Result")),
+            "duplicate custom package rejected");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 900L, "duplicate custom package zero deduction");
+
+        // 1d. Buying a second distinct custom package (gold-priced 121003956) succeeds + emits 9317 gold sync
+        drainPackets(chAlice);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, ints(121003956))),
+            "second custom package 121003956 routed");
+        List<Packet> goldPkgFrames = drainPackets(chAlice);
+        fx.check(
+            "OK".equals(P12BinaryWireCodec.decodeReply(customRoute, goldPkgFrames.getFirst().body()).get("Result")),
+            "second distinct custom package returns OK");
+        fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == 997_500L, "gold custom package deducts 2500 gold");
+        fx.check(
+            goldPkgFrames.stream().anyMatch(p -> p.opcode() == 9317),
+            "gold-priced CashShop purchase must emit 9317 gold sync frame");
+        fx.check(
+            goldPkgFrames.stream().noneMatch(p -> p.opcode() == FeaturePackets.OP_CASH_INFO),
+            "gold-priced CashShop purchase must not emit 61256 cash sync frame");
+        fx.check(
+            fx.value("SELECT count(*) FROM p12_cashshop_entitlement WHERE character_id=1 AND product_key='custom_package:121003953'") == 1L,
+            "first custom package stored under custom_package:121003953");
+        fx.check(
+            fx.value("SELECT count(*) FROM p12_cashshop_entitlement WHERE character_id=1 AND product_key='custom_package:121003956'") == 1L,
+            "second custom package stored under custom_package:121003956");
+
+        // 2. Account-level player slot cap (8 extra slots shared across characters 1 and 11)
+        for (int i = 0; i < 5; i++) {
+          drainPackets(chAlice);
+          fx.check(
+              P12WaveRouter.tryHandle(
+                  ctx, alice, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0])),
+              "alice player slot purchase " + i);
+          List<Packet> frames = drainPackets(chAlice);
+          fx.check(
+              ((Number) P12BinaryWireCodec.decodeReply(slotRoute, frames.getFirst().body()).get("PremiumPlayerSlot")).longValue() == i + 1L,
+              "alice player slot quantity increments");
+          fx.check(frames.stream().anyMatch(p -> p.opcode() == FeaturePackets.OP_CASH_INFO),
+              "player slot purchase emits 61256 cash sync");
+        }
+        for (int i = 0; i < 3; i++) {
+          drainPackets(chAlt);
+          fx.check(
+              P12WaveRouter.tryHandle(
+                  ctx, aliceAlt, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0])),
+              "aliceAlt player slot purchase " + i);
+          List<Packet> frames = drainPackets(chAlt);
+          fx.check(
+              ((Number) P12BinaryWireCodec.decodeReply(slotRoute, frames.getFirst().body()).get("PremiumPlayerSlot")).longValue() == i + 1L,
+              "aliceAlt player slot quantity increments");
+        }
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 500L, "8 player slots deduct 400 cash");
+
+        // 9th player slot purchase across same account must be rejected with zero deduction
+        drainPackets(chAlt);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, aliceAlt, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0])),
+            "9th player slot attempt routed");
+        List<Packet> ninthFrames = drainPackets(chAlt);
+        fx.check(ninthFrames.size() == 1, "rejected 9th player slot emits only reply frame");
+        fx.check(
+            ((Number) P12BinaryWireCodec.decodeReply(slotRoute, ninthFrames.getFirst().body()).get("Result")).intValue() == 1,
+            "9th player slot across account rejected with Result=1");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 500L, "9th player slot zero deduction");
+
+        // 0x0353 checkBuyableStatus must reflect account-level exhaustion
+        drainPackets(chAlice);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                alice,
+                LedgerFixture.signed(
+                    P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+                    ints(104100301, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT))),
+            "checkBuyableStatus routed");
+        List<Packet> buyableFrames = drainPackets(chAlice);
+        fx.check(
+            ((Number) P12BinaryWireCodec.decodeReply(checkBuyableRoute, buyableFrames.getFirst().body()).get("Result")).intValue() == 1,
+            "checkBuyableStatus reports player slot unbuyable at account cap");
+
+        // CharacterDao must consume purchased extra slots and allow creating a 9th character (slot index 8)
+        CharacterDao charDao = ctx.characters();
+        fx.check(charDao.maxCharacterSlots("LedgerAlice") == 16, "expanded account maxCharacterSlots == 16");
+        fx.check(charDao.maxCharacterSlots("LedgerBob") == 8, "unexpanded account maxCharacterSlots == 8");
+        for (int slot = 2; slot < 8; slot++) {
+          fx.check(charDao.create(101L, slot, "AliceSlot" + slot, 1) != null, "seed slot " + slot);
+        }
+        fx.check(charDao.nextFreeSlot("LedgerAlice") == 8, "nextFreeSlot returns slot 8 after slots 0..7 full");
+        var ninthChar = charDao.create(101L, 8, "AliceSlot8", 1);
+        fx.check(ninthChar != null && ninthChar.slot() == 8, "9th character created at slot index 8");
+
+        // 3. Cross-account session spoofing must be rejected with zero deduction
+        drainPackets(chSpoof);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx, spoofBob, LedgerFixture.signed(P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, ints(122000932))),
+            "cross-account custom package spoof routed");
+        List<Packet> spoofFrames = drainPackets(chSpoof);
+        fx.check(spoofFrames.size() == 1, "spoofed custom package emits only reply frame");
+        fx.check(
+            "PAYMENT_REQUIRED".equals(P12BinaryWireCodec.decodeReply(customRoute, spoofFrames.getFirst().body()).get("Result")),
+            "cross-account spoof returns PAYMENT_REQUIRED");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 500L, "spoof zero deduction on victim account");
+        fx.check(fx.value("SELECT cash_point FROM account WHERE id=102") == 1000L, "spoof zero deduction on attacker account");
+        fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == 997_500L, "spoof zero gold deduction");
+
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        chAlice.finishAndReleaseAll();
+        chAlt.finishAndReleaseAll();
+        chSpoof.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
   }
 
   private static GameContext openGameContext(Path dir, Database db) throws Exception {

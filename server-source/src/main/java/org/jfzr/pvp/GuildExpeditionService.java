@@ -25,12 +25,14 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.SoloGuildProgress;
+import org.jfzr.game.GuildSync;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.OpcodeHash;
@@ -118,14 +120,17 @@ public final class GuildExpeditionService {
   public static final int DEFAULT_MAX_SIEGE_ZONE_ID = 1_000;
   public static final int DEFAULT_MAX_SIEGE_BID_POINT = 10_000_000;
   private static final int MAX_SINGLE_DONATE_POINT = DEFAULT_MAX_WEEKLY_DONATE_POINT;
+  public static final long SIEGE_DONATE_GOLD_PER_POINT = 100L;
+  public static final int MAX_WEEKLY_DONATE_POINT = 10_000;
   private static final int MAX_BANNED_SKILLS = 10;
   private static final int SIEGE_AUTHORITY_BIT = 1;
   private static final int NATIVE_TRAILER_BYTES = 3;
   private static final int MAX_NATIVE_PAYLOAD_BYTES = 65526;
 
-  public static final int AUTH_MASK_MASTER = 1;
-  public static final int AUTH_MASK_MANAGER = 2;
-  public static final int AUTH_MASK_NORMAL = 4;
+  public static final int AUTH_MASK_MASTER = GuildDao.AUTH_MASK_MASTER;
+  public static final int AUTH_MASK_MANAGER = GuildDao.AUTH_MASK_MANAGER;
+  public static final int AUTH_MASK_NORMAL = GuildDao.AUTH_MASK_NORMAL;
+  public static final int AUTH_MASK_ALL = GuildDao.AUTH_MASK_ALL;
 
   public static final int AUTH_KEY_KICK = 1;
   public static final int AUTH_KEY_NOTICE = 2;
@@ -134,6 +139,15 @@ public final class GuildExpeditionService {
   public static final int AUTH_KEY_SIEGE = 5;
   public static final int AUTH_KEY_DISTRIBUTE_DIA = 6;
   public static final int AUTH_KEY_MEMO = 7;
+
+  private static final int[] ORDERED_AUTH_KEYS = {
+    AUTH_KEY_KICK, AUTH_KEY_NOTICE, AUTH_KEY_PROMOTION, AUTH_KEY_RECRUIT,
+    AUTH_KEY_SIEGE, AUTH_KEY_DISTRIBUTE_DIA, AUTH_KEY_MEMO
+  };
+  private static final Set<Integer> VALID_AUTH_KEYS = Set.of(
+      AUTH_KEY_KICK, AUTH_KEY_NOTICE, AUTH_KEY_PROMOTION, AUTH_KEY_RECRUIT,
+      AUTH_KEY_SIEGE, AUTH_KEY_DISTRIBUTE_DIA, AUTH_KEY_MEMO);
+  private static final Set<Long> PENDING_AUTHORITY_REFRESH = ConcurrentHashMap.newKeySet();
 
   private static final int AUTH_MAP_FIELD_TAG = 53856;
   private static final int MAX_AUTH_ENTRIES = 64;
@@ -181,7 +195,12 @@ public final class GuildExpeditionService {
         + "boss_point INTEGER NOT NULL DEFAULT 0, rewarded_level INTEGER NOT NULL DEFAULT 0, "
         + "highest_cleared_stage_level INTEGER NOT NULL DEFAULT 0, "
         + "last_reward_reacquisitionable INTEGER NOT NULL DEFAULT 0, "
-        + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, character_id))"
+        + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, character_id))",
+    "CREATE TABLE IF NOT EXISTS guild_boss_character_weekly_reward ("
+        + "character_id INTEGER NOT NULL, week_key TEXT NOT NULL, "
+        + "max_rewarded_level INTEGER NOT NULL DEFAULT 0, "
+        + "last_guild_id INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (character_id, week_key))"
   };
 
   private record GuildActor(
@@ -199,6 +218,7 @@ public final class GuildExpeditionService {
     "CREATE TABLE IF NOT EXISTS guild_expedition_run ("
         + "run_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, "
         + "guild_name TEXT NOT NULL, stage_hash INTEGER NOT NULL, "
+        + "week_key TEXT NOT NULL DEFAULT '', "
         + "boss_max_hp INTEGER NOT NULL, boss_remaining_hp INTEGER NOT NULL, "
         + "state TEXT NOT NULL, clear_time_sec INTEGER NOT NULL DEFAULT 0, "
         + "diamond_pool INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0, "
@@ -242,7 +262,8 @@ public final class GuildExpeditionService {
         + "attack_win_count INTEGER NOT NULL DEFAULT 0, "
         + "defence_win_count INTEGER NOT NULL DEFAULT 0, "
         + "weekly_donate_war_point INTEGER NOT NULL DEFAULT 0, "
-        + "weekly_donate_war_point_time INTEGER NOT NULL DEFAULT 0)",
+        + "weekly_donate_war_point_time INTEGER NOT NULL DEFAULT 0, "
+        + "weekly_donate_week_key TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS guild_siege_member_progress ("
         + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
         + "siege_coin INTEGER NOT NULL DEFAULT 0, "
@@ -250,6 +271,7 @@ public final class GuildExpeditionService {
         + "weekly_siege_point INTEGER NOT NULL DEFAULT 0, "
         + "weekly_donate_coin INTEGER NOT NULL DEFAULT 0, "
         + "weekly_cycle_key TEXT NOT NULL DEFAULT '', "
+        + "weekly_week_key TEXT NOT NULL DEFAULT '', "
         + "attended_zones TEXT NOT NULL DEFAULT '', PRIMARY KEY (guild_id, character_id))",
     "CREATE TABLE IF NOT EXISTS guild_siege_ban_skill ("
         + "guild_id INTEGER NOT NULL, cycle_key TEXT NOT NULL, "
@@ -258,7 +280,11 @@ public final class GuildExpeditionService {
     "CREATE TABLE IF NOT EXISTS guild_siege_reward_claim ("
         + "character_id INTEGER NOT NULL, cycle_key TEXT NOT NULL, "
         + "zone_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, "
-        + "claimed_at INTEGER NOT NULL, PRIMARY KEY (character_id, cycle_key, zone_id))"
+        + "claimed_at INTEGER NOT NULL, PRIMARY KEY (character_id, cycle_key, zone_id))",
+    "CREATE TABLE IF NOT EXISTS guild_settlement_idempotency ("
+        + "settlement_id TEXT PRIMARY KEY, settlement_type TEXT NOT NULL, "
+        + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL DEFAULT 0, "
+        + "result_json TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL)"
   };
 
   private GuildExpeditionService() {}
@@ -278,6 +304,10 @@ public final class GuildExpeditionService {
       return resultCode == RESULT_OK;
     }
   }
+
+  public record CombatSettlementReceipt(
+      boolean ok, boolean duplicate, String settlementId, String settlementType,
+      int guildId, int characterId, long primaryValue, String reason) {}
 
   private record GuildRankRow(
       long rankNumber, long oidGuild, String guildId, long guildLevel,
@@ -308,6 +338,9 @@ public final class GuildExpeditionService {
       for (String ddl : SCHEMA_DDL) {
         stmt.execute(ddl);
       }
+      if (!hasColumn(conn, "guild_expedition_run", "week_key")) {
+        stmt.execute("ALTER TABLE guild_expedition_run ADD COLUMN week_key TEXT NOT NULL DEFAULT ''");
+      }
     }
     ensureTableColumn(
         conn, "guild_siege_member_progress", "weekly_cycle_key", "TEXT NOT NULL DEFAULT ''");
@@ -326,6 +359,18 @@ public final class GuildExpeditionService {
     try (Statement stmt = conn.createStatement()) {
       stmt.execute("ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + columnDef);
     }
+    ensureColumn(conn, "guild_siege_stats", "weekly_donate_week_key", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, "guild_siege_member_progress", "weekly_week_key", "TEXT NOT NULL DEFAULT ''");
+  }
+
+  private static void ensureColumn(
+      Connection conn, String table, String column, String definition) throws SQLException {
+    if (hasColumn(conn, table, column)) {
+      return;
+    }
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+    }
   }
 
   public static long startExpedition(
@@ -334,27 +379,58 @@ public final class GuildExpeditionService {
       return 0L;
     }
     String safeName = guildName == null ? "" : guildName;
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      validateGuildEligibilityIfPresent(conn, guildId);
-      if (hasActiveExpedition(conn, guildId, stageHash)) {
-        return 0L;
+    long now = System.currentTimeMillis();
+    return dao.runAtomic(true, conn ->
+        startExpeditionAtomic(conn, guildId, safeName, stageHash, bossMaxHp, now));
+  }
+
+  private static long startExpeditionAtomic(
+      Connection conn, int guildId, String guildName, int stageHash, long bossMaxHp, long nowMs)
+      throws SQLException {
+    ensureSchema(conn);
+    validateGuildEligibilityIfPresent(conn, guildId);
+    if (hasActiveExpedition(conn, guildId, stageHash)) {
+      return 0L;
+    }
+    String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(nowMs));
+    String sql = "INSERT INTO guild_expedition_run(guild_id,guild_name,stage_hash,week_key,"
+        + "boss_max_hp,boss_remaining_hp,state,started_at) VALUES(?,?,?,?,?,?,'ACTIVE',?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+      ps.setInt(1, guildId);
+      ps.setString(2, guildName == null ? "" : guildName);
+      ps.setInt(3, stageHash);
+      ps.setString(4, weekKey);
+      ps.setLong(5, bossMaxHp);
+      ps.setLong(6, bossMaxHp);
+      ps.setLong(7, nowMs);
+      ps.executeUpdate();
+      try (ResultSet keys = ps.getGeneratedKeys()) {
+        return keys.next() ? keys.getLong(1) : 0L;
       }
-      String sql = "INSERT INTO guild_expedition_run(guild_id,guild_name,stage_hash,boss_max_hp,"
-          + "boss_remaining_hp,state,started_at) VALUES(?,?,?,?,?,'ACTIVE',?)";
-      try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
-        ps.setInt(1, guildId);
-        ps.setString(2, safeName);
-        ps.setInt(3, stageHash);
-        ps.setLong(4, bossMaxHp);
-        ps.setLong(5, bossMaxHp);
-        ps.setLong(6, System.currentTimeMillis());
-        ps.executeUpdate();
-        try (ResultSet keys = ps.getGeneratedKeys()) {
-          return keys.next() ? keys.getLong(1) : 0L;
-        }
+    }
+  }
+
+  private static boolean hasWeeklyClaimLock(
+      Connection conn, int characterId, int stageHash, String weekKey) throws SQLException {
+    if (characterId <= 0 || weekKey == null || weekKey.isBlank()
+        || !PvpMatchService.hasTable(conn, "guild_expedition_claim_lock")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM guild_expedition_claim_lock "
+        + "WHERE character_id=? AND stage_hash=? AND week_key=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, stageHash);
+      ps.setString(3, weekKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
       }
-    });
+    }
+  }
+
+  private static boolean hasAliveCharacterGuard(Connection conn) throws SQLException {
+    return PvpMatchService.hasTable(conn, "game_character")
+        && hasColumn(conn, "game_character", "delete_at");
   }
 
   private static boolean hasActiveExpedition(Connection conn, int guildId, int stageHash)
@@ -410,46 +486,81 @@ public final class GuildExpeditionService {
       return new ExpeditionActionResult(
           RESULT_INVALID_STATE, 0L, 0L, null, "Invalid expedition start parameters");
     }
+    long nowMs = System.currentTimeMillis();
+    String currentWeek = RaidInstanceService.weekKey(Instant.ofEpochMilli(nowMs));
+    try {
+      return dao.runAtomic(true, conn ->
+          enterExpeditionStageAtomic(conn, characterId, stageHash, bossMaxHp, currentWeek, nowMs));
+    } catch (BusinessRejectionException rejection) {
+      return mapExpeditionRejection(rejection, 0L);
+    }
+  }
+
+  private static ExpeditionActionResult enterExpeditionStageAtomic(
+      Connection conn, int characterId, int stageHash, long bossMaxHp,
+      String currentWeek, long nowMs) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_member")
+        || !PvpMatchService.hasTable(conn, "game_guild")) {
+      return new ExpeditionActionResult(
+          RESULT_NO_GUILD, 0L, 0L, null, "Guild tables unavailable");
+    }
+    boolean aliveGuard = hasAliveCharacterGuard(conn);
+    String sql = aliveGuard
+        ? "SELECT g.id, g.guild_id, g.level, g.novice "
+            + "FROM guild_member m INNER JOIN game_guild g ON g.id = m.guild_id "
+            + "LEFT JOIN game_character ch ON ch.id = m.character_id "
+            + "WHERE m.character_id = ? "
+            + "AND (ch.id IS NULL OR ch.delete_at IS NULL OR trim(ch.delete_at) = '') LIMIT 1"
+        : "SELECT g.id, g.guild_id, g.level, g.novice "
+            + "FROM guild_member m INNER JOIN game_guild g ON g.id = m.guild_id "
+            + "WHERE m.character_id = ? LIMIT 1";
     int guildId;
     String guildName;
-    try (Connection conn = dao.database().open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_member")
-          || !PvpMatchService.hasTable(conn, "game_guild")) {
-        return new ExpeditionActionResult(
-            RESULT_NO_GUILD, 0L, 0L, null, "Guild tables unavailable");
-      }
-      String sql = "SELECT g.id, g.guild_id, g.level, g.novice "
-          + "FROM guild_member m INNER JOIN game_guild g ON g.id = m.guild_id "
-          + "WHERE m.character_id = ? LIMIT 1";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (!rs.next()) {
-            return new ExpeditionActionResult(
-                RESULT_NO_GUILD, 0L, 0L, null, "Character is not in a guild");
-          }
-          guildId = rs.getInt(1);
-          guildName = rs.getString(2);
-          int level = rs.getInt(3);
-          if (rs.getInt(4) != 0) {
-            return new ExpeditionActionResult(
-                RESULT_NOVICE_GUILD_FORBIDDEN, 0L, 0L, null, "Novice guild forbidden");
-          }
-          if (level < MIN_EXPEDITION_GUILD_LEVEL) {
-            return new ExpeditionActionResult(
-                RESULT_GUILD_LEVEL_TOO_LOW, 0L, 0L, null, "Guild level below unlock threshold");
-          }
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new ExpeditionActionResult(
+              RESULT_NO_GUILD, 0L, 0L, null, "Character is not in a guild");
+        }
+        guildId = rs.getInt(1);
+        guildName = rs.getString(2);
+        int level = rs.getInt(3);
+        if (rs.getInt(4) != 0) {
+          return new ExpeditionActionResult(
+              RESULT_NOVICE_GUILD_FORBIDDEN, 0L, 0L, null, "Novice guild forbidden");
+        }
+        if (level < MIN_EXPEDITION_GUILD_LEVEL) {
+          return new ExpeditionActionResult(
+              RESULT_GUILD_LEVEL_TOO_LOW, 0L, 0L, null, "Guild level below unlock threshold");
         }
       }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to verify guild expedition eligibility", failure);
     }
-    long runId = startExpedition(dao, guildId, guildName, stageHash, bossMaxHp);
+    ensureSchema(conn);
+    if (hasWeeklyClaimLock(conn, characterId, stageHash, currentWeek)) {
+      return new ExpeditionActionResult(
+          RESULT_INVALID_STATE, 0L, 0L, null, "Weekly expedition lock active for stage");
+    }
+    long runId = startExpeditionAtomic(conn, guildId, guildName, stageHash, bossMaxHp, nowMs);
     if (runId <= 0L) {
       return new ExpeditionActionResult(
           RESULT_ALREADY_ACTIVE, 0L, 0L, null, "Active expedition already exists for stage");
     }
     return new ExpeditionActionResult(RESULT_OK, runId, bossMaxHp, null, "STARTED");
+  }
+
+  private static ExpeditionActionResult mapExpeditionRejection(
+      BusinessRejectionException rejection, long runId) {
+    String msg = rejection.getMessage() == null ? "Rejected" : rejection.getMessage();
+    int code = RESULT_INVALID_STATE;
+    if (msg.contains("Novice guild")) {
+      code = RESULT_NOVICE_GUILD_FORBIDDEN;
+    } else if (msg.contains("below expedition unlock level")) {
+      code = RESULT_GUILD_LEVEL_TOO_LOW;
+    } else if (msg.contains("not a member")) {
+      code = RESULT_PERMISSION_DENIED;
+    }
+    return new ExpeditionActionResult(code, runId, 0L, null, msg);
   }
 
   public static ExpeditionActionResult reportExpeditionDamage(
@@ -483,12 +594,14 @@ public final class GuildExpeditionService {
       throws SQLException {
     ensureSchema(conn);
     int guildId = 0;
+    int stageHash = 0;
+    String runWeekKey = "";
     long remaining = 0L;
     String state = "";
     int settled = 1;
     long startedAt = 0L;
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT guild_id, boss_remaining_hp, state, settled, started_at "
+        "SELECT guild_id, stage_hash, week_key, boss_remaining_hp, state, settled, started_at "
             + "FROM guild_expedition_run WHERE run_id=?")) {
       ps.setLong(1, runId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -496,19 +609,32 @@ public final class GuildExpeditionService {
           throw new BusinessRejectionException("Expedition not found: " + runId);
         }
         guildId = rs.getInt(1);
-        remaining = rs.getLong(2);
-        state = rs.getString(3);
-        settled = rs.getInt(4);
-        startedAt = rs.getLong(5);
+        stageHash = rs.getInt(2);
+        runWeekKey = rs.getString(3) == null ? "" : rs.getString(3);
+        remaining = rs.getLong(4);
+        state = rs.getString(5);
+        settled = rs.getInt(6);
+        startedAt = rs.getLong(7);
       }
     }
     if (settled != 0 || !"ACTIVE".equals(state) || remaining <= 0L) {
       throw new BusinessRejectionException("Expedition not active for damage: " + runId);
     }
+    long now = System.currentTimeMillis();
+    String currentWeek = RaidInstanceService.weekKey(Instant.ofEpochMilli(now));
+    String effectiveRunWeek = !runWeekKey.isBlank()
+        ? runWeekKey
+        : (startedAt > 0L ? RaidInstanceService.weekKey(Instant.ofEpochMilli(startedAt)) : "");
+    if (!currentWeek.equals(effectiveRunWeek)) {
+      throw new BusinessRejectionException("Expedition run week expired: " + runId);
+    }
     requireGuildMember(conn, guildId, characterId);
+    if (hasWeeklyClaimLock(conn, characterId, stageHash, currentWeek)) {
+      throw new BusinessRejectionException(
+          "Weekly expedition lock active for character " + characterId + " stage " + stageHash);
+    }
     long effective = Math.min(damage, remaining);
     long nextHp = remaining - effective;
-    long now = System.currentTimeMillis();
     upsertContribution(conn, runId, characterId, playerName, effective, now);
     updateRunAfterDamage(conn, runId, nextHp, startedAt, now);
     return nextHp;
@@ -560,8 +686,12 @@ public final class GuildExpeditionService {
     if (!PvpMatchService.hasTable(conn, "guild_member")) {
       throw new BusinessRejectionException("Guild membership table unavailable");
     }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT 1 FROM guild_member WHERE character_id=? AND guild_id=?")) {
+    String sql = hasAliveCharacterGuard(conn)
+        ? "SELECT 1 FROM guild_member m LEFT JOIN game_character ch ON ch.id = m.character_id "
+            + "WHERE m.character_id=? AND m.guild_id=? "
+            + "AND (ch.id IS NULL OR ch.delete_at IS NULL OR trim(ch.delete_at) = '')"
+        : "SELECT 1 FROM guild_member WHERE character_id=? AND guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setInt(2, guildId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -662,13 +792,12 @@ public final class GuildExpeditionService {
     if (!PvpMatchService.hasTable(conn, "guild_member") || !hasGuildMemberGradeColumn(conn)) {
       throw new BusinessRejectionException("Guild officer authority metadata unavailable");
     }
-    String sql = "SELECT 1 FROM guild_member "
-        + "WHERE character_id=? AND guild_id=? AND grade IN ('MASTER', 'MANAGER')";
+    String sql = "SELECT grade FROM guild_member WHERE character_id=? AND guild_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, actorCharacterId);
       ps.setInt(2, guildId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
+        if (!rs.next() || !hasAuthority(conn, guildId, rs.getString(1), AUTH_KEY_SIEGE)) {
           throw new BusinessRejectionException(
               "Character " + actorCharacterId + " lacks officer authority for guild " + guildId);
         }
@@ -876,18 +1005,44 @@ public final class GuildExpeditionService {
     if (op == OP_CHANGE_GUILD_ID) {
       String reqGuild = safeArgs.size() >= 2 ? safeArgs.get(0) : "";
       String newName = targetArg(safeArgs);
-      var res = dao.runAtomic(true, conn -> GuildDao.renameGuild(conn, characterId, reqGuild, newName, nowMs));
+      long[] syncedGuildId = {0L};
+      var res = dao.runAtomic(true, conn -> {
+        var renameRes = GuildDao.renameGuild(conn, characterId, reqGuild, newName, nowMs);
+        if (renameRes.result() == 0) {
+          var actor = GuildDao.loadActorGuild(conn, characterId);
+          if (actor != null) {
+            syncedGuildId[0] = actor.oid();
+          }
+        }
+        return renameRes;
+      });
       overrides.put("GuildId", res.guildId());
       overrides.put("BlockExpiration", SoloGuildProgress.toAppleMicros(res.blockExpirationMs()));
       overrides.put("Result", res.result());
+      if (res.result() == 0 && syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
       return;
     }
-    var res = dao.runAtomic(true, conn -> dispatchSkillLifecycle(conn, characterId, op, safeArgs, nowMs));
+    long[] syncedGuildId = {0L};
+    var res = dao.runAtomic(true, conn -> {
+      var lifecycleRes = dispatchSkillLifecycle(conn, characterId, op, safeArgs, nowMs);
+      if (lifecycleRes.result() == 0) {
+        var actor = GuildDao.loadActorGuild(conn, characterId);
+        if (actor != null) {
+          syncedGuildId[0] = actor.oid();
+        }
+      }
+      return lifecycleRes;
+    });
     overrides.put("Result", res.result());
     if (op == OP_EXTEND_GUILD_SKILL_EXPIRATION) {
       overrides.put("GuildId", res.guildId());
       overrides.put("PlayerId", res.playerId().isBlank() ? account : res.playerId());
       overrides.put("ExpirationTime", SoloGuildProgress.toAppleMicros(res.expirationTimeMs()));
+    }
+    if (res.result() == 0 && syncedGuildId[0] > 0L) {
+      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
     }
   }
 
@@ -985,20 +1140,33 @@ public final class GuildExpeditionService {
 
   private static List<Map.Entry<byte[], byte[]>> loadGuildStageRecordEntries(
       Connection conn, int guildId) throws SQLException {
+    boolean hasWeekKey = hasColumn(conn, "guild_expedition_run", "week_key");
+    String currentWeek = RaidInstanceService.weekKey(Instant.now());
+    String andWeek2 = hasWeekKey ? " AND r2.week_key = ?" : "";
+    String andWeek = hasWeekKey ? " AND r.week_key = ?" : "";
     String sql = "SELECT r.stage_hash, "
         + "COALESCE(SUM(c.run_points), 0) AS pts, "
         + "COALESCE(SUM(r.clear_time_sec), 0) AS clear_sec, "
         + "(SELECT COUNT(DISTINCT c2.character_id) FROM guild_expedition_run r2 "
         + "  JOIN guild_expedition_contrib c2 ON c2.run_id = r2.run_id "
-        + "  WHERE r2.guild_id = r.guild_id AND r2.stage_hash = r.stage_hash) AS members, "
+        + "  WHERE r2.guild_id = r.guild_id AND r2.stage_hash = r.stage_hash "
+        + "  AND r2.settled = 1" + andWeek2 + ") AS members, "
         + "MAX(CASE WHEN r.completed_at > 0 THEN r.completed_at ELSE r.started_at END) AS ts "
         + "FROM guild_expedition_run r "
         + "LEFT JOIN (SELECT run_id, COALESCE(SUM(clear_points), 0) AS run_points "
         + "  FROM guild_expedition_contrib GROUP BY run_id) c ON c.run_id = r.run_id "
-        + "WHERE r.guild_id = ? GROUP BY r.stage_hash ORDER BY r.stage_hash ASC";
+        + "WHERE r.guild_id = ? AND r.settled = 1" + andWeek
+        + " GROUP BY r.stage_hash ORDER BY r.stage_hash ASC";
     List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, guildId);
+      int idx = 1;
+      if (hasWeekKey) {
+        ps.setString(idx++, currentWeek);
+      }
+      ps.setInt(idx++, guildId);
+      if (hasWeekKey) {
+        ps.setString(idx, currentWeek);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           int stageHash = rs.getInt(1);
@@ -1156,8 +1324,10 @@ public final class GuildExpeditionService {
         && hasColumn(conn, "game_guild", "master_character_id");
     boolean hasCharName = PvpMatchService.hasTable(conn, "game_character")
         && hasColumn(conn, "game_character", "name");
-    String sql = buildRankBoardSql(hasGuild, hasCharName, false);
-    return executeRankQuery(conn, sql, null);
+    boolean hasWeekKey = hasColumn(conn, "guild_expedition_run", "week_key");
+    String currentWeek = hasWeekKey ? RaidInstanceService.weekKey(Instant.now()) : null;
+    String sql = buildRankBoardSql(hasGuild, hasCharName, false, hasWeekKey);
+    return executeRankQuery(conn, sql, null, currentWeek);
   }
 
   private static List<GuildRankRow> loadStageTopBoard(Connection conn, int stageHash)
@@ -1166,18 +1336,22 @@ public final class GuildExpeditionService {
         && hasColumn(conn, "game_guild", "master_character_id");
     boolean hasCharName = PvpMatchService.hasTable(conn, "game_character")
         && hasColumn(conn, "game_character", "name");
-    String sql = buildRankBoardSql(hasGuild, hasCharName, true);
-    return executeRankQuery(conn, sql, stageHash);
+    boolean hasWeekKey = hasColumn(conn, "guild_expedition_run", "week_key");
+    String currentWeek = hasWeekKey ? RaidInstanceService.weekKey(Instant.now()) : null;
+    String sql = buildRankBoardSql(hasGuild, hasCharName, true, hasWeekKey);
+    return executeRankQuery(conn, sql, stageHash, currentWeek);
   }
 
   private static String buildRankBoardSql(
-      boolean hasGuild, boolean hasCharName, boolean filterStage) {
+      boolean hasGuild, boolean hasCharName, boolean filterStage, boolean hasWeekKey) {
     String guildNameExpr = hasGuild ? "COALESCE(g.guild_id, agg.guild_name)" : "agg.guild_name";
     String guildLevelExpr = hasGuild ? "COALESCE(g.level, 0)" : "0";
     String masterOidExpr = hasGuild ? "COALESCE(g.master_character_id, 0)" : "0";
     String masterNameExpr = (hasGuild && hasCharName) ? "COALESCE(ch.name, '')" : "''";
+    String andWeek2 = hasWeekKey ? " AND r2.week_key = ? " : "";
     String andStage2 = filterStage ? " AND r2.stage_hash = ? " : "";
-    String whereStage = filterStage ? "WHERE r.stage_hash = ? " : "";
+    String andWeek = hasWeekKey ? " AND r.week_key = ? " : "";
+    String andStage = filterStage ? " AND r.stage_hash = ? " : "";
     String joinGuild = hasGuild ? "LEFT JOIN game_guild g ON g.id = agg.guild_id " : "";
     String joinChar = (hasGuild && hasCharName)
         ? "LEFT JOIN game_character ch ON ch.id = g.master_character_id " : "";
@@ -1188,14 +1362,14 @@ public final class GuildExpeditionService {
         + "  SELECT r.guild_id, MAX(r.guild_name) AS guild_name, "
         + "    (SELECT COUNT(DISTINCT c2.character_id) FROM guild_expedition_run r2 "
         + "      JOIN guild_expedition_contrib c2 ON c2.run_id = r2.run_id "
-        + "      WHERE r2.guild_id = r.guild_id" + andStage2 + ") AS join_members, "
+        + "      WHERE r2.guild_id = r.guild_id AND r2.settled = 1" + andWeek2 + andStage2 + ") AS join_members, "
         + "    COALESCE(SUM(c.run_points), 0) AS total_points, "
         + "    COALESCE(SUM(r.clear_time_sec), 0) AS total_clear_sec, "
         + "    MAX(CASE WHEN r.completed_at > 0 THEN r.completed_at ELSE r.started_at END) AS latest_ts "
         + "  FROM guild_expedition_run r "
         + "  LEFT JOIN (SELECT run_id, COALESCE(SUM(clear_points), 0) AS run_points "
         + "    FROM guild_expedition_contrib GROUP BY run_id) c ON c.run_id = r.run_id "
-        + "  " + whereStage
+        + "  WHERE r.settled = 1" + andWeek + andStage
         + "  GROUP BY r.guild_id"
         + ") agg "
         + joinGuild + joinChar
@@ -1205,12 +1379,21 @@ public final class GuildExpeditionService {
   }
 
   private static List<GuildRankRow> executeRankQuery(
-      Connection conn, String sql, Integer stageHash) throws SQLException {
+      Connection conn, String sql, Integer stageHash, String weekKey) throws SQLException {
     List<GuildRankRow> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = 1;
+      if (weekKey != null) {
+        ps.setString(idx++, weekKey);
+      }
       if (stageHash != null) {
-        ps.setInt(1, stageHash);
-        ps.setInt(2, stageHash);
+        ps.setInt(idx++, stageHash);
+      }
+      if (weekKey != null) {
+        ps.setString(idx++, weekKey);
+      }
+      if (stageHash != null) {
+        ps.setInt(idx, stageHash);
       }
       try (ResultSet rs = ps.executeQuery()) {
         long rank = 1L;
@@ -1235,25 +1418,17 @@ public final class GuildExpeditionService {
     return rows;
   }
 
-  private static int resolveCharacterGuildId(Connection conn, int characterId) throws SQLException {
-    if (characterId <= 0) {
+  public static int resolveCharacterGuildId(Connection conn, int characterId) throws SQLException {
+    if (conn == null || characterId <= 0 || !PvpMatchService.hasTable(conn, "guild_member")) {
       return 0;
     }
-    if (PvpMatchService.hasTable(conn, "guild_member")) {
-      try (PreparedStatement ps = conn.prepareStatement(
-          "SELECT guild_id FROM guild_member WHERE character_id=? LIMIT 1")) {
-        ps.setInt(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            return rs.getInt(1);
-          }
-        }
-      }
-    }
-    String fallback = "SELECT r.guild_id FROM guild_expedition_run r "
-        + "INNER JOIN guild_expedition_contrib c ON c.run_id = r.run_id "
-        + "WHERE c.character_id = ? ORDER BY r.run_id DESC LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(fallback)) {
+    String sql = hasAliveCharacterGuard(conn)
+        ? "SELECT m.guild_id FROM guild_member m "
+            + "LEFT JOIN game_character ch ON ch.id = m.character_id "
+            + "WHERE m.character_id=? "
+            + "AND (ch.id IS NULL OR ch.delete_at IS NULL OR trim(ch.delete_at) = '') LIMIT 1"
+        : "SELECT guild_id FROM guild_member WHERE character_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
@@ -1345,10 +1520,15 @@ public final class GuildExpeditionService {
     if (!PvpMatchService.hasTable(conn, "guild_member")) {
       throw new BusinessRejectionException("Guild membership table unavailable");
     }
+    String aliveJoin = hasAliveCharacterGuard(conn)
+        ? "INNER JOIN game_character ch ON ch.id = c.character_id "
+            + "AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') "
+        : "";
     List<MemberShare> list = new ArrayList<>();
     String sql = "SELECT c.character_id, c.player_name, c.damage_dealt "
         + "FROM guild_expedition_contrib c "
         + "INNER JOIN guild_member gm ON gm.character_id = c.character_id AND gm.guild_id = ? "
+        + aliveJoin
         + "WHERE c.run_id=? AND c.damage_dealt>0 "
         + "AND NOT EXISTS (SELECT 1 FROM guild_expedition_claim_lock l "
         + "WHERE l.character_id = c.character_id AND l.stage_hash = ? AND l.week_key = ?) "
@@ -1429,20 +1609,26 @@ public final class GuildExpeditionService {
     if (dao == null || guildId <= 0 || amount <= 0L) {
       throw new BusinessRejectionException("Invalid treasury deposit");
     }
-    return dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      long now = System.currentTimeMillis();
-      String sql = "INSERT INTO guild_treasury_dia(guild_id,balance,updated_at) VALUES(?,?,?) "
-          + "ON CONFLICT(guild_id) DO UPDATE SET balance=balance+excluded.balance, "
-          + "updated_at=excluded.updated_at";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, guildId);
-        ps.setLong(2, amount);
-        ps.setLong(3, now);
-        ps.executeUpdate();
-      }
-      return readTreasuryBalance(conn, guildId);
-    });
+    long now = System.currentTimeMillis();
+    long balance = dao.runAtomic(true, conn -> depositGuildTreasuryDiaAtomic(conn, guildId, amount, now));
+    GuildSync.refreshGuild(dao.database(), guildId);
+    return balance;
+  }
+
+  private static long depositGuildTreasuryDiaAtomic(
+      Connection conn, int guildId, long amount, long nowMs) throws SQLException {
+    ensureSchema(conn);
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    String sql = "INSERT INTO guild_treasury_dia(guild_id,balance,updated_at) VALUES(?,?,?) "
+        + "ON CONFLICT(guild_id) DO UPDATE SET balance=balance+excluded.balance, "
+        + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setLong(2, amount);
+      ps.setLong(3, ts);
+      ps.executeUpdate();
+    }
+    return readTreasuryBalance(conn, guildId);
   }
 
   public static long readGuildTreasuryDia(Database db, long guildId) {
@@ -1481,18 +1667,49 @@ public final class GuildExpeditionService {
     }
   }
 
+  public static boolean isValidAuthorityKey(int keyId) {
+    return VALID_AUTH_KEYS.contains(keyId);
+  }
+
+  public static boolean isValidAuthorityMask(int mask) {
+    return mask >= 0 && (mask & ~AUTH_MASK_ALL) == 0;
+  }
+
+  public static int defaultAuthorityMask(int keyId) {
+    if (keyId == AUTH_KEY_DISTRIBUTE_DIA) {
+      return AUTH_MASK_MASTER;
+    }
+    return AUTH_MASK_MASTER | AUTH_MASK_MANAGER;
+  }
+
+  public static Map<Integer, Integer> defaultAuthorityMatrix() {
+    TreeMap<Integer, Integer> defaults = new TreeMap<>();
+    for (int keyId : ORDERED_AUTH_KEYS) {
+      defaults.put(keyId, defaultAuthorityMask(keyId));
+    }
+    return defaults;
+  }
+
+  public static boolean hasAuthority(Connection conn, long guildId, String grade, int keyId)
+      throws SQLException {
+    boolean defaultManagerAllowed = (defaultAuthorityMask(keyId) & AUTH_MASK_MANAGER) != 0;
+    return GuildDao.hasAuthority(
+        conn, guildId, grade, authorityKeyName(keyId), defaultManagerAllowed);
+  }
+
+  public static boolean consumePendingAuthorityRefresh(long guildId) {
+    return guildId > 0L && PENDING_AUTHORITY_REFRESH.remove(guildId);
+  }
+
   public static List<Map<String, Object>> readGuildManagementAuthorityWire(
       Database db, long guildId) {
     if (db == null || guildId <= 0L) {
       return List.of();
     }
     try (Connection conn = db.open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
-        return List.of();
-      }
-      Map<Integer, Integer> persisted = loadAuthorityMap(conn, guildId);
-      List<Map<String, Object>> wire = new ArrayList<>(persisted.size());
-      for (Map.Entry<Integer, Integer> entry : persisted.entrySet()) {
+      Map<Integer, Integer> effective = readEffectiveAuthorityMap(conn, guildId);
+      List<Map<String, Object>> wire = new ArrayList<>(effective.size());
+      for (Map.Entry<Integer, Integer> entry : effective.entrySet()) {
         Map<String, Object> item = new LinkedHashMap<>();
         item.put("Key", (long) entry.getKey());
         item.put("Value", (long) entry.getValue());
@@ -1502,6 +1719,18 @@ public final class GuildExpeditionService {
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read guild management authority", failure);
     }
+  }
+
+  private static Map<Integer, Integer> readEffectiveAuthorityMap(Connection conn, long guildId)
+      throws SQLException {
+    if (guildId <= 0L) {
+      return Map.of();
+    }
+    if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
+      return defaultAuthorityMatrix();
+    }
+    Map<Integer, Integer> persisted = loadAuthorityMap(conn, guildId);
+    return persisted.isEmpty() ? defaultAuthorityMatrix() : persisted;
   }
 
   private record DistributeDiaRequest(int targetCharacterId, long amount, String requestKey) {}
@@ -1524,17 +1753,17 @@ public final class GuildExpeditionService {
       return;
     }
     try {
-      dao.runAtomic(true, conn -> {
-        distributeDiaAtomic(conn, actorCharacterId, req);
-        return null;
-      });
+      int syncedGuildId = dao.runAtomic(true, conn -> distributeDiaAtomic(conn, actorCharacterId, req));
       overrides.put("Result", "OK");
+      if (syncedGuildId > 0) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", rejected.getMessage());
     }
   }
 
-  private static void distributeDiaAtomic(
+  private static int distributeDiaAtomic(
       Connection conn, int actorCharacterId, DistributeDiaRequest req) throws SQLException {
     ensureSchema(conn);
     ActorGuild actor = loadAuthorizedActor(conn, actorCharacterId, false);
@@ -1563,6 +1792,7 @@ public final class GuildExpeditionService {
         req.amount(),
         treasuryAfter,
         targetDiaAfter);
+    return actor.guildId();
   }
 
   private static DistributeDiaRequest parseDistributeDiaRequest(byte[] body) {
@@ -1642,20 +1872,7 @@ public final class GuildExpeditionService {
   }
 
   private static boolean canDistributeDia(Connection conn, ActorGuild actor) throws SQLException {
-    if ("MASTER".equals(actor.grade())) {
-      return true;
-    }
-    if (!"MANAGER".equals(actor.grade())) {
-      return false;
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT granted_mask FROM guild_management_authority WHERE guild_id=? AND authority_key=?")) {
-      ps.setInt(1, actor.guildId());
-      ps.setString(2, authorityKeyName(AUTH_KEY_DISTRIBUTE_DIA));
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() && (rs.getInt(1) & AUTH_MASK_MANAGER) != 0;
-      }
-    }
+    return hasAuthority(conn, actor.guildId(), actor.grade(), AUTH_KEY_DISTRIBUTE_DIA);
   }
 
   private static boolean isGuildMember(Connection conn, int guildId, int targetCharacterId)
@@ -1756,24 +1973,30 @@ public final class GuildExpeditionService {
       return;
     }
     Map<Integer, Integer> requested = parseUpdateAuthorityRequest(body);
-    if (requested == null || requested.isEmpty()) {
-      rejectAuthorityUpdate(overrides, false);
-      return;
-    }
-    if (actorCharacterId <= 0) {
-      rejectAuthorityUpdate(overrides, true);
+    if (requested == null || requested.isEmpty() || actorCharacterId <= 0) {
+      rejectAuthorityUpdate(dao, actorCharacterId, overrides);
       return;
     }
     try {
+      long[] updatedGuildId = new long[1];
+      long[] syncedGuildId = {0L};
       Map<Integer, Integer> persisted = dao.runAtomic(true, conn -> {
         ensureSchema(conn);
         ActorGuild actor = loadAuthorizedActor(conn, actorCharacterId, true);
         upsertAuthorityEntries(conn, actor.guildId(), requested, System.currentTimeMillis());
+        updatedGuildId[0] = actor.guildId();
+        syncedGuildId[0] = actor.guildId();
         return loadAuthorityMap(conn, actor.guildId());
       });
+      if (updatedGuildId[0] > 0L) {
+        PENDING_AUTHORITY_REFRESH.add(updatedGuildId[0]);
+      }
       overrides.put("Result", 0);
       overrides.put("ManagementAuthorityList", toAuthorityContainerPayload(persisted));
       overrides.remove("zenith.suppressUnresolvedReply");
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       rejectAuthorityUpdate(overrides, true);
     }
@@ -1786,6 +2009,30 @@ public final class GuildExpeditionService {
     } else {
       overrides.put("ManagementAuthorityList", toAuthorityContainerPayload(Map.of()));
       overrides.remove("zenith.suppressUnresolvedReply");
+    }
+  }
+
+  private static void rejectAuthorityUpdate(
+      P12WaveStateDao dao, int actorCharacterId, Map<String, Object> overrides) {
+    Map<Integer, Integer> current = readCurrentAuthorityMapReadOnly(dao, actorCharacterId);
+    overrides.put("Result", 1);
+    overrides.put("ManagementAuthorityList", toAuthorityContainerPayload(current));
+    overrides.remove("zenith.suppressUnresolvedReply");
+  }
+
+  private static Map<Integer, Integer> readCurrentAuthorityMapReadOnly(
+      P12WaveStateDao dao, int actorCharacterId) {
+    if (dao == null || actorCharacterId <= 0) {
+      return Map.of();
+    }
+    try (Connection conn = dao.database().open()) {
+      long guildId = lookupReadOnlyGuildId(conn, actorCharacterId);
+      if (guildId <= 0L) {
+        return Map.of();
+      }
+      return readEffectiveAuthorityMap(conn, guildId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to read current guild management authority", failure);
     }
   }
 
@@ -1810,7 +2057,7 @@ public final class GuildExpeditionService {
     for (int i = 0; i < count; i++) {
       int keyId = (int) reader.u32();
       int mask = (int) reader.u32();
-      if (keyId <= 0 || mask < 0) {
+      if (!isValidAuthorityKey(keyId) || !isValidAuthorityMask(mask)) {
         return null;
       }
       result.put(keyId, mask);
@@ -1914,7 +2161,7 @@ public final class GuildExpeditionService {
     }
   }
 
-  private record GuildMemberContext(int guildId, String grade, int level, boolean novice) {}
+  record GuildMemberContext(int guildId, String grade, int level, boolean novice) {}
 
   public static String siegeCycleKey(long nowMillis) {
     return RaidInstanceService.weekKey(Instant.ofEpochMilli(nowMillis));
@@ -1927,25 +2174,32 @@ public final class GuildExpeditionService {
     }
     long nowSec = System.currentTimeMillis() / 1000L;
     dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      String zoneSql = "INSERT INTO guild_siege_zone(zone_id,owner_guild_id,occupied_at,state) "
-          + "VALUES(?,?,?,'OCCUPIED') ON CONFLICT(zone_id) DO UPDATE SET "
-          + "owner_guild_id=excluded.owner_guild_id, occupied_at=excluded.occupied_at, state='OCCUPIED'";
-      try (PreparedStatement ps = conn.prepareStatement(zoneSql)) {
-        ps.setInt(1, zoneId);
-        ps.setInt(2, guildId);
-        ps.setLong(3, nowSec);
-        ps.executeUpdate();
-      }
-      String winCol = isAttackWin ? "attack_win_count" : "defence_win_count";
-      String statsSql = "INSERT INTO guild_siege_stats(guild_id," + winCol + ") VALUES(?,1) "
-          + "ON CONFLICT(guild_id) DO UPDATE SET " + winCol + "=" + winCol + "+1";
-      try (PreparedStatement ps = conn.prepareStatement(statsSql)) {
-        ps.setInt(1, guildId);
-        ps.executeUpdate();
-      }
+      occupySiegeZoneAtomic(conn, guildId, zoneId, isAttackWin, nowSec);
       return null;
     });
+    GuildSync.refreshGuild(dao.database(), guildId);
+  }
+
+  private static void occupySiegeZoneAtomic(
+      Connection conn, int guildId, int zoneId, boolean isAttackWin, long nowSec)
+      throws SQLException {
+    ensureSchema(conn);
+    String zoneSql = "INSERT INTO guild_siege_zone(zone_id,owner_guild_id,occupied_at,state) "
+        + "VALUES(?,?,?,'OCCUPIED') ON CONFLICT(zone_id) DO UPDATE SET "
+        + "owner_guild_id=excluded.owner_guild_id, occupied_at=excluded.occupied_at, state='OCCUPIED'";
+    try (PreparedStatement ps = conn.prepareStatement(zoneSql)) {
+      ps.setInt(1, zoneId);
+      ps.setInt(2, guildId);
+      ps.setLong(3, nowSec);
+      ps.executeUpdate();
+    }
+    String winCol = isAttackWin ? "attack_win_count" : "defence_win_count";
+    String statsSql = "INSERT INTO guild_siege_stats(guild_id," + winCol + ") VALUES(?,1) "
+        + "ON CONFLICT(guild_id) DO UPDATE SET " + winCol + "=" + winCol + "+1";
+    try (PreparedStatement ps = conn.prepareStatement(statsSql)) {
+      ps.setInt(1, guildId);
+      ps.executeUpdate();
+    }
   }
 
   public static void recordSiegeAttendance(
@@ -1955,20 +2209,27 @@ public final class GuildExpeditionService {
     }
     long nowSec = System.currentTimeMillis() / 1000L;
     dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      requireGuildMember(conn, guildId, characterId);
-      String existing = loadAttendedZones(conn, guildId, characterId);
-      String merged = mergeAttendedZone(existing, zoneId, nowSec);
-      String sql = "INSERT INTO guild_siege_member_progress(guild_id,character_id,attended_zones) "
-          + "VALUES(?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET attended_zones=excluded.attended_zones";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, guildId);
-        ps.setInt(2, characterId);
-        ps.setString(3, merged);
-        ps.executeUpdate();
-      }
+      recordSiegeAttendanceAtomic(conn, guildId, characterId, zoneId, nowSec);
       return null;
     });
+    GuildSync.refreshGuild(dao.database(), guildId);
+  }
+
+  private static void recordSiegeAttendanceAtomic(
+      Connection conn, int guildId, int characterId, int zoneId, long nowSec)
+      throws SQLException {
+    ensureSchema(conn);
+    requireGuildMember(conn, guildId, characterId);
+    String existing = loadAttendedZones(conn, guildId, characterId);
+    String merged = mergeAttendedZone(existing, zoneId, nowSec);
+    String sql = "INSERT INTO guild_siege_member_progress(guild_id,character_id,attended_zones) "
+        + "VALUES(?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET attended_zones=excluded.attended_zones";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setInt(2, characterId);
+      ps.setString(3, merged);
+      ps.executeUpdate();
+    }
   }
 
   private static void handleWithdrawSiegeZone(
@@ -1979,6 +2240,7 @@ public final class GuildExpeditionService {
       return;
     }
     try {
+      long[] syncedGuildId = {0L};
       String outcome = dao.runAtomic(true, conn -> {
         GuildMemberContext ctx = requireSiegeOfficer(conn, characterId);
         ensureSchema(conn);
@@ -1992,9 +2254,13 @@ public final class GuildExpeditionService {
             throw new BusinessRejectionException("NOT_OCCUPIED");
           }
         }
+        syncedGuildId[0] = ctx.guildId();
         return "OK";
       });
       overrides.put("Result", outcome);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", rejected.getMessage());
     }
@@ -2015,6 +2281,7 @@ public final class GuildExpeditionService {
     long now = System.currentTimeMillis();
     String cycleKey = siegeCycleKey(now);
     try {
+      long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
         int maxZoneId = readGuildRulePositiveInt(
             conn, DEFAULT_MAX_SIEGE_ZONE_ID, Integer.MAX_VALUE, "MaxSiegeZoneId", "SiegeMaxZoneId");
@@ -2036,9 +2303,14 @@ public final class GuildExpeditionService {
           throw new BusinessRejectionException("INSUFFICIENT_POINT");
         }
         upsertGuildSiegeBid(conn, cycleKey, zoneId, ctx.guildId(), bidPoint, now / 1000L);
+        syncedGuildId[0] = ctx.guildId();
+        refundOutbidGuilds(conn, cycleKey, zoneId, ctx.guildId(), bidPoint);
         return null;
       });
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", mapBidRejectionResult(rejected.getMessage()));
     }
@@ -2057,8 +2329,49 @@ public final class GuildExpeditionService {
     return 2;
   }
 
+  public static long refundSiegeBids(
+      P12WaveStateDao dao, String cycleKey, int zoneId, int winnerGuildId) {
+    if (dao == null || cycleKey == null || cycleKey.isBlank() || zoneId <= 0) {
+      return 0L;
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      List<long[]> toRefund = new ArrayList<>();
+      String query = winnerGuildId > 0
+          ? "SELECT guild_id, bid_point FROM guild_siege_bid "
+              + "WHERE cycle_key=? AND zone_id=? AND guild_id!=?"
+          : "SELECT guild_id, bid_point FROM guild_siege_bid WHERE cycle_key=? AND zone_id=?";
+      try (PreparedStatement ps = conn.prepareStatement(query)) {
+        ps.setString(1, cycleKey);
+        ps.setInt(2, zoneId);
+        if (winnerGuildId > 0) {
+          ps.setInt(3, winnerGuildId);
+        }
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            toRefund.add(new long[] {rs.getInt(1), rs.getLong(2)});
+          }
+        }
+      }
+      long totalRefunded = 0L;
+      for (long[] row : toRefund) {
+        int guildId = (int) row[0];
+        long amount = row[1];
+        if (amount > 0L) {
+          creditGuildSiegePoint(conn, guildId, amount);
+          totalRefunded += amount;
+        }
+        deleteSiegeBid(conn, cycleKey, zoneId, guildId);
+      }
+      return totalRefunded;
+    });
+  }
+
   private static boolean debitGuildSiegePoint(Connection conn, int guildId, long delta)
       throws SQLException {
+    if (delta <= 0L) {
+      return false;
+    }
     String sql = "UPDATE guild_siege_stats SET point=point-? WHERE guild_id=? AND point>=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, delta);
@@ -2080,6 +2393,58 @@ public final class GuildExpeditionService {
       ps.setInt(3, guildId);
       ps.setInt(4, bidPoint);
       ps.setLong(5, nowSec);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void creditGuildSiegePoint(Connection conn, int guildId, long delta)
+      throws SQLException {
+    if (delta <= 0L) {
+      return;
+    }
+    String sql = "INSERT INTO guild_siege_stats(guild_id,point) VALUES(?,?) "
+        + "ON CONFLICT(guild_id) DO UPDATE SET point=point+excluded.point";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setLong(2, delta);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void refundOutbidGuilds(
+      Connection conn, String cycleKey, int zoneId, int bidderGuildId, int bidPoint)
+      throws SQLException {
+    List<long[]> outbid = new ArrayList<>();
+    String sql = "SELECT guild_id, bid_point FROM guild_siege_bid "
+        + "WHERE cycle_key=? AND zone_id=? AND guild_id!=? AND bid_point<?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, cycleKey);
+      ps.setInt(2, zoneId);
+      ps.setInt(3, bidderGuildId);
+      ps.setInt(4, bidPoint);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          outbid.add(new long[] {rs.getInt(1), rs.getLong(2)});
+        }
+      }
+    }
+    for (long[] row : outbid) {
+      int otherGuildId = (int) row[0];
+      long refund = row[1];
+      if (refund > 0L) {
+        creditGuildSiegePoint(conn, otherGuildId, refund);
+      }
+      deleteSiegeBid(conn, cycleKey, zoneId, otherGuildId);
+    }
+  }
+
+  private static void deleteSiegeBid(
+      Connection conn, String cycleKey, int zoneId, int guildId) throws SQLException {
+    String sql = "DELETE FROM guild_siege_bid WHERE cycle_key=? AND zone_id=? AND guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, cycleKey);
+      ps.setInt(2, zoneId);
+      ps.setInt(3, guildId);
       ps.executeUpdate();
     }
   }
@@ -2133,6 +2498,7 @@ public final class GuildExpeditionService {
     long nowSec = now / 1000L;
     String cycleKey = siegeCycleKey(now);
     try {
+      long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
         GuildMemberContext ctx = requireSiegeMember(conn, characterId);
         ensureSchema(conn);
@@ -2153,9 +2519,15 @@ public final class GuildExpeditionService {
         }
         creditGuildSiegeDonate(conn, ctx.guildId(), amount, nowSec, cycleKey);
         creditMemberSiegeDonate(conn, ctx.guildId(), characterId, amount, cycleKey);
+        GuildRankStore.addMemberWeeklyWarPointAtomic(
+            conn, GuildRankStore.currentWeekKey(), ctx.guildId(), characterId, amount, nowSec * 1000L);
+        syncedGuildId[0] = ctx.guildId();
         return null;
       });
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", mapDonateRejectionResult(rejected.getMessage()));
     }
@@ -2269,6 +2641,7 @@ public final class GuildExpeditionService {
     String cycleKey = siegeCycleKey(now);
     String csv = joinInts(skills);
     try {
+      long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
         GuildMemberContext ctx = requireSiegeOfficer(conn, characterId);
         ensureSchema(conn);
@@ -2283,9 +2656,13 @@ public final class GuildExpeditionService {
           ps.setLong(4, now / 1000L);
           ps.executeUpdate();
         }
+        syncedGuildId[0] = ctx.guildId();
         return null;
       });
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 2);
     }
@@ -2302,6 +2679,7 @@ public final class GuildExpeditionService {
     long nowSec = now / 1000L;
     String cycleKey = siegeCycleKey(now);
     try {
+      long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
         GuildMemberContext ctx = requireSiegeMember(conn, characterId);
         ensureSchema(conn);
@@ -2335,45 +2713,72 @@ public final class GuildExpeditionService {
             throw new BusinessRejectionException("NOT_ATTENDED");
           }
         }
+        syncedGuildId[0] = ctx.guildId();
         return null;
       });
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       String reason = rejected.getMessage();
       if ("ALREADY_CLAIMED".equals(reason)) {
         overrides.put("Result", 4);
       } else if ("NOT_ATTENDED".equals(reason)) {
         overrides.put("Result", 3);
+      } else if ("ZONE_NOT_OCCUPIED".equals(reason)) {
+        overrides.put("Result", 5);
       } else {
         overrides.put("Result", 2);
       }
     }
   }
 
-  private static GuildMemberContext requireSiegeMember(Connection conn, int characterId)
+  static GuildMemberContext findSiegeMember(Connection conn, int characterId)
       throws SQLException {
     GuildMemberContext ctx = loadGuildMemberContext(conn, characterId);
     if (ctx == null || ctx.novice() || ctx.level() < minSiegeGuildLevel(conn)) {
-      throw new BusinessRejectionException("UNAUTHORIZED");
+      return null;
     }
     return ctx;
   }
 
-  private static GuildMemberContext requireSiegeOfficer(Connection conn, int characterId)
+  static GuildMemberContext findSiegeOfficer(Connection conn, int characterId)
       throws SQLException {
-    GuildMemberContext ctx = requireSiegeMember(conn, characterId);
+    GuildMemberContext ctx = findSiegeMember(conn, characterId);
+    if (ctx == null) {
+      return null;
+    }
     boolean isMaster = "MASTER".equalsIgnoreCase(ctx.grade());
     boolean isManager = "MANAGER".equalsIgnoreCase(ctx.grade());
     if (!isMaster && !isManager) {
-      throw new BusinessRejectionException("UNAUTHORIZED");
+      return null;
     }
     if (isManager && !hasManagerSiegeAuthority(conn, ctx.guildId())) {
+      return null;
+    }
+    return ctx;
+  }
+
+  static GuildMemberContext requireSiegeMember(Connection conn, int characterId)
+      throws SQLException {
+    GuildMemberContext ctx = findSiegeMember(conn, characterId);
+    if (ctx == null) {
       throw new BusinessRejectionException("UNAUTHORIZED");
     }
     return ctx;
   }
 
-  private static GuildMemberContext loadGuildMemberContext(Connection conn, int characterId)
+  static GuildMemberContext requireSiegeOfficer(Connection conn, int characterId)
+      throws SQLException {
+    GuildMemberContext ctx = findSiegeOfficer(conn, characterId);
+    if (ctx == null) {
+      throw new BusinessRejectionException("UNAUTHORIZED");
+    }
+    return ctx;
+  }
+
+  static GuildMemberContext loadGuildMemberContext(Connection conn, int characterId)
       throws SQLException {
     if (!PvpMatchService.hasTable(conn, "guild_member")
         || !PvpMatchService.hasTable(conn, "game_guild")) {
@@ -2787,7 +3192,10 @@ public final class GuildExpeditionService {
     if (dao == null || guildId <= 0 || characterId <= 0 || damage < 0L) {
       throw new BusinessRejectionException("Invalid guild boss battle result");
     }
-    return dao.runAtomic(true, conn -> settleBossBattleAtomic(conn, guildId, characterId, damage, nowMs));
+    BossBattleOutcome outcome =
+        dao.runAtomic(true, conn -> settleBossBattleAtomic(conn, guildId, characterId, damage, nowMs));
+    GuildSync.refreshAfterBossPointChange(dao.database(), outcome.guildId());
+    return outcome;
   }
 
   public static boolean releaseGuildBossLock(
@@ -2874,16 +3282,9 @@ public final class GuildExpeditionService {
 
   private static void propagateGuildClearLevel(
       Connection conn, int guildId, int clearedStage, long nowMs) throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "guild_member")) {
-      return;
-    }
-    String sql = "INSERT INTO guild_boss_member_progress("
-        + "guild_id,character_id,boss_point,rewarded_level,highest_cleared_stage_level,"
-        + "last_reward_reacquisitionable,updated_at) "
-        + "SELECT guild_id, character_id, 0, 0, ?, 0, ? FROM guild_member WHERE guild_id=? "
-        + "ON CONFLICT(guild_id,character_id) DO UPDATE SET "
-        + "highest_cleared_stage_level=MAX(highest_cleared_stage_level,excluded.highest_cleared_stage_level), "
-        + "updated_at=excluded.updated_at";
+    String sql = "UPDATE guild_boss_member_progress "
+        + "SET highest_cleared_stage_level=MAX(highest_cleared_stage_level,?), "
+        + "updated_at=? WHERE guild_id=? AND boss_point>0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, clearedStage);
       ps.setLong(2, nowMs);
@@ -2916,6 +3317,7 @@ public final class GuildExpeditionService {
   private static void handleSummonGuildBoss(
       P12WaveStateDao dao, int characterId, byte[] body, long nowMs, Map<String, Object> overrides) {
     int requestedStage = readOptionalU32(body);
+    long[] syncedGuildId = {0L};
     int result = dao.runAtomic(true, conn -> {
       GuildActor actor = loadGuildActor(conn, characterId, "");
       overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
@@ -2925,7 +3327,7 @@ public final class GuildExpeditionService {
       if (actor.novice()) {
         return 2;
       }
-      if (!"MASTER".equals(actor.grade()) && !"MANAGER".equals(actor.grade())) {
+      if (!hasAuthority(conn, actor.guildId(), actor.grade(), AUTH_KEY_SIEGE)) {
         return 5;
       }
       ensureGuildBossSchema(conn);
@@ -2945,9 +3347,13 @@ public final class GuildExpeditionService {
         return 4;
       }
       upsertActiveBossSpawn(conn, actor.guildId(), spec, nowMs);
+      syncedGuildId[0] = actor.guildId();
       return 0;
     });
     overrides.put("Result", result);
+    if (result == 0 && syncedGuildId[0] > 0L) {
+      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+    }
   }
 
   private static int resolveSummonStage(
@@ -3076,6 +3482,7 @@ public final class GuildExpeditionService {
       Map<String, Object> overrides) {
     String fallbackName = session != null && session.account() != null ? session.account() : "";
     long safeLease = Math.max(1_000L, leaseMs);
+    long[] syncedGuildId = {0L};
     boolean acquired = dao.runAtomic(true, conn -> {
       GuildActor actor = loadGuildActor(conn, characterId, fallbackName);
       overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
@@ -3095,6 +3502,7 @@ public final class GuildExpeditionService {
         ps.setLong(6, nowMs);
         if (ps.executeUpdate() == 1) {
           overrides.put("PlayingPlayerId", actor.playerName());
+          syncedGuildId[0] = actor.guildId();
           return true;
         }
       }
@@ -3102,6 +3510,9 @@ public final class GuildExpeditionService {
     });
     if (acquired) {
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
       return;
     }
     overrides.put("Result", 1);
@@ -3114,28 +3525,36 @@ public final class GuildExpeditionService {
     overrides.put("BossPoint", 0L);
     overrides.put("HighestClearedStageLevel", 0L);
     overrides.put("LastRewardReacquisitionable", false);
+    String weekKey = siegeCycleKey(System.currentTimeMillis());
     try (Connection conn = dao.database().open()) {
       GuildActor actor = loadGuildActor(conn, characterId, "");
       overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
-      if (actor == null || actor.novice()
-          || !PvpMatchService.hasTable(conn, "guild_boss_member_progress")) {
+      if (actor == null || actor.novice()) {
         return;
       }
-      String sql = "SELECT rewarded_level, boss_point, highest_cleared_stage_level, "
-          + "last_reward_reacquisitionable FROM guild_boss_member_progress "
-          + "WHERE guild_id=? AND character_id=?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, actor.guildId());
-        ps.setInt(2, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            overrides.put("RewardedLevel", Math.max(0L, rs.getLong(1)));
-            overrides.put("BossPoint", Math.max(0L, rs.getLong(2)));
-            overrides.put("HighestClearedStageLevel", Math.max(0L, rs.getLong(3)));
-            overrides.put("LastRewardReacquisitionable", rs.getInt(4) != 0);
+      long rewardedLevel = 0L;
+      if (PvpMatchService.hasTable(conn, "guild_boss_member_progress")) {
+        String sql = "SELECT rewarded_level, boss_point, highest_cleared_stage_level, "
+            + "last_reward_reacquisitionable FROM guild_boss_member_progress "
+            + "WHERE guild_id=? AND character_id=?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setInt(1, actor.guildId());
+          ps.setInt(2, characterId);
+          try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+              rewardedLevel = Math.max(0L, rs.getLong(1));
+              overrides.put("BossPoint", Math.max(0L, rs.getLong(2)));
+              overrides.put("HighestClearedStageLevel", Math.max(0L, rs.getLong(3)));
+              overrides.put("LastRewardReacquisitionable", rs.getInt(4) != 0);
+            }
           }
         }
       }
+      if (PvpMatchService.hasTable(conn, "guild_boss_character_weekly_reward")) {
+        rewardedLevel = Math.max(rewardedLevel,
+            loadCharacterWeeklyBossRewardedLevel(conn, characterId, weekKey));
+      }
+      overrides.put("RewardedLevel", rewardedLevel);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read guild boss reward info", failure);
     }
@@ -3144,61 +3563,122 @@ public final class GuildExpeditionService {
   private static void handleRewardGuildBoss(
       P12WaveStateDao dao, int characterId, byte[] body, long nowMs, Map<String, Object> overrides) {
     int requestedLevel = readOptionalU32(body);
-    boolean claimed = dao.runAtomic(true, conn -> {
-      GuildActor actor = loadGuildActor(conn, characterId, "");
-      overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
-      if (actor == null || actor.novice()) {
-        return false;
-      }
-      ensureGuildBossSchema(conn);
-      int[] progress = loadMemberRewardLevels(conn, actor.guildId(), characterId);
-      int rewarded = progress[0];
-      int highestCleared = progress[1];
-      int nextLevel = rewarded + 1;
-      if (requestedLevel > 0 && requestedLevel != nextLevel) {
-        return false;
-      }
-      BossStageSpec spec = bossStageSpec(nextLevel);
-      if (spec == null || nextLevel > highestCleared) {
-        return false;
-      }
-      String sql = "UPDATE guild_boss_member_progress "
-          + "SET rewarded_level=?, last_reward_reacquisitionable=0, updated_at=? "
-          + "WHERE guild_id=? AND character_id=? AND rewarded_level=? "
-          + "AND highest_cleared_stage_level>=?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, nextLevel);
-        ps.setLong(2, nowMs);
-        ps.setInt(3, actor.guildId());
-        ps.setInt(4, characterId);
-        ps.setInt(5, rewarded);
-        ps.setInt(6, nextLevel);
-        if (ps.executeUpdate() != 1) {
+    long[] syncedGuildId = {0L};
+    String weekKey = siegeCycleKey(nowMs);
+    boolean claimed;
+    try {
+      claimed = dao.runAtomic(true, conn -> {
+        GuildActor actor = loadGuildActor(conn, characterId, "");
+        overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
+        if (actor == null || actor.novice()) {
           return false;
         }
-      }
-      PvpMatchStore.creditWalletIfPresent(conn, characterId, spec.rewardGold(), 0L);
-      overrides.put("RewardedLevel", (long) nextLevel);
-      return true;
-    });
+        ensureGuildBossSchema(conn);
+        long[] progress = loadMemberBossProgress(conn, actor.guildId(), characterId);
+        int guildRewarded = (int) progress[0];
+        int highestCleared = (int) progress[1];
+        long bossPoint = progress[2];
+        if (bossPoint <= 0L) {
+          return false;
+        }
+        int weeklyRewarded = loadCharacterWeeklyBossRewardedLevel(conn, characterId, weekKey);
+        int effectiveRewarded = Math.max(guildRewarded, weeklyRewarded);
+        int nextLevel = effectiveRewarded + 1;
+        if (requestedLevel > 0 && requestedLevel != nextLevel) {
+          return false;
+        }
+        BossStageSpec spec = bossStageSpec(nextLevel);
+        if (spec == null || nextLevel > highestCleared) {
+          return false;
+        }
+        if (!advanceCharacterWeeklyBossReward(conn, characterId, weekKey, nextLevel, actor.guildId(), nowMs)) {
+          return false;
+        }
+        if (!advanceMemberBossRewardLevel(conn, actor.guildId(), characterId, nextLevel, nowMs)) {
+          throw new BusinessRejectionException("MEMBER_BOSS_REWARD_CONFLICT");
+        }
+        PvpMatchStore.creditWalletIfPresent(conn, characterId, spec.rewardGold(), 0L);
+        overrides.put("RewardedLevel", (long) nextLevel);
+        syncedGuildId[0] = actor.guildId();
+        return true;
+      });
+    } catch (BusinessRejectionException rejected) {
+      claimed = false;
+    }
     if (claimed) {
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
       return;
     }
     overrides.put("Result", 1);
     overrides.put("zenith.suppressUnresolvedReply", true);
   }
 
-  private static int[] loadMemberRewardLevels(Connection conn, int guildId, int characterId)
+  private static long[] loadMemberBossProgress(Connection conn, int guildId, int characterId)
       throws SQLException {
-    String sql = "SELECT rewarded_level, highest_cleared_stage_level "
+    String sql = "SELECT rewarded_level, highest_cleared_stage_level, boss_point "
         + "FROM guild_boss_member_progress WHERE guild_id=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, guildId);
       ps.setInt(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? new int[] {rs.getInt(1), rs.getInt(2)} : new int[] {0, 0};
+        return rs.next()
+            ? new long[] {rs.getInt(1), rs.getInt(2), rs.getLong(3)}
+            : new long[] {0L, 0L, 0L};
       }
+    }
+  }
+
+  private static int loadCharacterWeeklyBossRewardedLevel(
+      Connection conn, int characterId, String weekKey) throws SQLException {
+    String sql = "SELECT max_rewarded_level FROM guild_boss_character_weekly_reward "
+        + "WHERE character_id=? AND week_key=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, weekKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
+      }
+    }
+  }
+
+  private static boolean advanceCharacterWeeklyBossReward(
+      Connection conn, int characterId, String weekKey, int nextLevel, int guildId, long nowMs)
+      throws SQLException {
+    String sql = "INSERT INTO guild_boss_character_weekly_reward("
+        + "character_id,week_key,max_rewarded_level,last_guild_id,updated_at) "
+        + "VALUES(?,?,?,?,?) ON CONFLICT(character_id,week_key) DO UPDATE SET "
+        + "max_rewarded_level=excluded.max_rewarded_level, "
+        + "last_guild_id=excluded.last_guild_id, "
+        + "updated_at=excluded.updated_at "
+        + "WHERE guild_boss_character_weekly_reward.max_rewarded_level < excluded.max_rewarded_level";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, weekKey);
+      ps.setInt(3, nextLevel);
+      ps.setInt(4, guildId);
+      ps.setLong(5, nowMs);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  private static boolean advanceMemberBossRewardLevel(
+      Connection conn, int guildId, int characterId, int nextLevel, long nowMs)
+      throws SQLException {
+    String sql = "UPDATE guild_boss_member_progress "
+        + "SET rewarded_level=?, last_reward_reacquisitionable=0, updated_at=? "
+        + "WHERE guild_id=? AND character_id=? AND boss_point>0 "
+        + "AND rewarded_level<? AND highest_cleared_stage_level>=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, nextLevel);
+      ps.setLong(2, nowMs);
+      ps.setInt(3, guildId);
+      ps.setInt(4, characterId);
+      ps.setInt(5, nextLevel);
+      ps.setInt(6, nextLevel);
+      return ps.executeUpdate() == 1;
     }
   }
 
@@ -3264,5 +3744,235 @@ public final class GuildExpeditionService {
         | ((body[2] & 0xFF) << 16)
         | ((body[3] & 0xFF) << 24);
     return Math.max(0, raw);
+  }
+
+  private static boolean tryClaimSettlementId(
+      Connection conn, String scopedId, String type, int guildId, int characterId, long nowMs)
+      throws SQLException {
+    String sql = "INSERT OR IGNORE INTO guild_settlement_idempotency("
+        + "settlement_id,settlement_type,guild_id,character_id,result_json,created_at) "
+        + "VALUES(?,?,?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, scopedId);
+      ps.setString(2, type);
+      ps.setInt(3, guildId);
+      ps.setInt(4, characterId);
+      ps.setString(5, "OK");
+      ps.setLong(6, nowMs);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  public static CombatSettlementReceipt settleGuildBossBattle(
+      P12WaveStateDao dao, String battleId, int guildId, int characterId,
+      long damage, long treasuryDiaBonus, long weeklyWarPointDelta, long nowMs) {
+    if (dao == null || battleId == null || battleId.isBlank()
+        || guildId <= 0 || characterId <= 0 || damage < 0L) {
+      return new CombatSettlementReceipt(
+          false, false, battleId == null ? "" : battleId, "GUILD_BOSS",
+          guildId, characterId, 0L, "Invalid guild boss settlement parameters");
+    }
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    String scopedId = "BOSS:" + battleId.trim();
+    try {
+      return dao.runAtomic(true, conn -> {
+        ensureSchema(conn);
+        ensureGuildBossSchema(conn);
+        if (!tryClaimSettlementId(conn, scopedId, "GUILD_BOSS", guildId, characterId, ts)) {
+          return new CombatSettlementReceipt(
+              true, true, battleId, "GUILD_BOSS", guildId, characterId, 0L, "DUPLICATE");
+        }
+        BossBattleOutcome outcome = settleBossBattleAtomic(conn, guildId, characterId, damage, ts);
+        if (treasuryDiaBonus > 0L) {
+          depositGuildTreasuryDiaAtomic(conn, guildId, treasuryDiaBonus, ts);
+        }
+        if (weeklyWarPointDelta > 0L) {
+          String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(ts));
+          GuildRankStore.addMemberWeeklyWarPointAtomic(
+              conn, weekKey, guildId, characterId, weeklyWarPointDelta, ts);
+        }
+        return new CombatSettlementReceipt(
+            true, false, battleId, "GUILD_BOSS", guildId, characterId,
+            outcome.bossPointDelta(), outcome.defeated() ? "BOSS_DEFEATED" : "DAMAGE_RECORDED");
+      });
+    } catch (BusinessRejectionException rejected) {
+      return new CombatSettlementReceipt(
+          false, false, battleId, "GUILD_BOSS", guildId, characterId, 0L,
+          rejected.getMessage() == null ? "Rejected" : rejected.getMessage());
+    }
+  }
+
+  public static CombatSettlementReceipt settleSiegeZoneBattle(
+      P12WaveStateDao dao, String battleId, int guildId, int zoneId, boolean isAttackWin,
+      List<Integer> attendeeCharacterIds, long treasuryDiaReward, long memberWarPointDelta,
+      long nowMs) {
+    if (dao == null || battleId == null || battleId.isBlank() || guildId <= 0 || zoneId <= 0) {
+      return new CombatSettlementReceipt(
+          false, false, battleId == null ? "" : battleId, "GUILD_SIEGE",
+          guildId, 0, 0L, "Invalid siege settlement parameters");
+    }
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    long nowSec = ts / 1000L;
+    String scopedId = "SIEGE:" + battleId.trim();
+    List<Integer> safeAttendees = attendeeCharacterIds == null ? List.of() : attendeeCharacterIds;
+    try {
+      return dao.runAtomic(true, conn -> {
+        ensureSchema(conn);
+        if (!tryClaimSettlementId(conn, scopedId, "GUILD_SIEGE", guildId, 0, ts)) {
+          return new CombatSettlementReceipt(
+              true, true, battleId, "GUILD_SIEGE", guildId, 0, 0L, "DUPLICATE");
+        }
+        occupySiegeZoneAtomic(conn, guildId, zoneId, isAttackWin, nowSec);
+        String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(ts));
+        long recorded = 0L;
+        for (Integer charId : safeAttendees) {
+          if (charId == null || charId <= 0) {
+            continue;
+          }
+          recordSiegeAttendanceAtomic(conn, guildId, charId, zoneId, nowSec);
+          if (memberWarPointDelta > 0L) {
+            GuildRankStore.addMemberWeeklyWarPointAtomic(
+                conn, weekKey, guildId, charId, memberWarPointDelta, ts);
+          }
+          recorded++;
+        }
+        if (treasuryDiaReward > 0L) {
+          depositGuildTreasuryDiaAtomic(conn, guildId, treasuryDiaReward, ts);
+        }
+        return new CombatSettlementReceipt(
+            true, false, battleId, "GUILD_SIEGE", guildId, 0, recorded, "OCCUPIED");
+      });
+    } catch (BusinessRejectionException rejected) {
+      return new CombatSettlementReceipt(
+          false, false, battleId, "GUILD_SIEGE", guildId, 0, 0L,
+          rejected.getMessage() == null ? "Rejected" : rejected.getMessage());
+    }
+  }
+
+  public static CombatSettlementReceipt settleCompetitionRound(
+      P12WaveStateDao dao, String roundId, String seasonKey, long guildId, long opponentGuildId,
+      int roundNo, String stageId, long clearTimeMs, int myScore, int opponentScore,
+      int resultCode, String victoryGuild, int ratingDelta, int warPointDelta,
+      int actorCharacterId, String players, long nowMs) {
+    if (dao == null || roundId == null || roundId.isBlank()
+        || guildId <= 0L || stageId == null || stageId.isBlank()) {
+      return new CombatSettlementReceipt(
+          false, false, roundId == null ? "" : roundId, "GUILD_COMPETITION",
+          (int) Math.max(0L, guildId), actorCharacterId, 0L, "Invalid competition round parameters");
+    }
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    String scopedId = "COMP:" + roundId.trim();
+    int intGuildId = Math.toIntExact(guildId);
+    try {
+      return dao.runAtomic(true, conn -> {
+        ensureSchema(conn);
+        GuildCompetitionStore.ensureSchema(conn);
+        if (actorCharacterId > 0) {
+          requireGuildMember(conn, intGuildId, actorCharacterId);
+        }
+        if (!tryClaimSettlementId(
+            conn, scopedId, "GUILD_COMPETITION", intGuildId, Math.max(0, actorCharacterId), ts)) {
+          return new CombatSettlementReceipt(
+              true, true, roundId, "GUILD_COMPETITION", intGuildId,
+              Math.max(0, actorCharacterId), 0L, "DUPLICATE");
+        }
+        GuildCompetitionService.settleRoundAtomic(
+            conn, seasonKey, guildId, opponentGuildId, roundNo, stageId, clearTimeMs,
+            myScore, opponentScore, resultCode, victoryGuild, ratingDelta, warPointDelta,
+            actorCharacterId, players, ts);
+        return new CombatSettlementReceipt(
+            true, false, roundId, "GUILD_COMPETITION", intGuildId,
+            Math.max(0, actorCharacterId), Math.max(0L, clearTimeMs), "SETTLED");
+      });
+    } catch (BusinessRejectionException rejected) {
+      return new CombatSettlementReceipt(
+          false, false, roundId, "GUILD_COMPETITION", intGuildId,
+          Math.max(0, actorCharacterId), 0L,
+          rejected.getMessage() == null ? "Rejected" : rejected.getMessage());
+    }
+  }
+
+  public static CombatSettlementReceipt settleExpeditionCombat(
+      P12WaveStateDao dao, String settlementId, long runId, int actorCharacterId, long diamondPool,
+      String stageId, long clearDurationMs, String players, long treasuryDiaBonus, long nowMs) {
+    if (dao == null || settlementId == null || settlementId.isBlank()
+        || runId <= 0L || diamondPool < 0L) {
+      return new CombatSettlementReceipt(
+          false, false, settlementId == null ? "" : settlementId, "GUILD_EXPEDITION",
+          0, actorCharacterId, 0L, "Invalid expedition settlement parameters");
+    }
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    String scopedId = "EXPED:" + settlementId.trim();
+    try {
+      return dao.runAtomic(true, conn -> {
+        ensureSchema(conn);
+        int guildId = 0;
+        int stageHash = 0;
+        long clearTimeSec = 0L;
+        try (PreparedStatement ps = conn.prepareStatement(
+            "SELECT guild_id, stage_hash, clear_time_sec FROM guild_expedition_run WHERE run_id=?")) {
+          ps.setLong(1, runId);
+          try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+              guildId = rs.getInt(1);
+              stageHash = rs.getInt(2);
+              clearTimeSec = rs.getLong(3);
+            }
+          }
+        }
+        if (!tryClaimSettlementId(
+            conn, scopedId, "GUILD_EXPEDITION", guildId, Math.max(0, actorCharacterId), ts)) {
+          return new CombatSettlementReceipt(
+              true, true, settlementId, "GUILD_EXPEDITION", guildId,
+              Math.max(0, actorCharacterId), 0L, "DUPLICATE");
+        }
+        DiamondSplitResult split =
+            settleAtomic(conn, runId, diamondPool, actorCharacterId > 0 ? actorCharacterId : null);
+        long resolvedDurationMs = clearDurationMs > 0L ? clearDurationMs : clearTimeSec * 1000L;
+        if (guildId > 0 && resolvedDurationMs > 0L) {
+          GuildRankStore.recordStageClearAtomic(
+              conn, guildId, stageHash, stageId, resolvedDurationMs, players, ts);
+        }
+        String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(ts));
+        for (MemberShare share : split.shares()) {
+          long warPts = Math.max(1L, share.damageDealt() / 100L);
+          GuildRankStore.addMemberWeeklyWarPointAtomic(
+              conn, weekKey, guildId, share.characterId(), warPts, ts);
+        }
+        if (guildId > 0 && treasuryDiaBonus > 0L) {
+          depositGuildTreasuryDiaAtomic(conn, guildId, treasuryDiaBonus, ts);
+        }
+        return new CombatSettlementReceipt(
+            true, false, settlementId, "GUILD_EXPEDITION", guildId,
+            Math.max(0, actorCharacterId), split.diamondPool(), "CLEARED");
+      });
+    } catch (BusinessRejectionException rejected) {
+      return new CombatSettlementReceipt(
+          false, false, settlementId, "GUILD_EXPEDITION", 0, Math.max(0, actorCharacterId), 0L,
+          rejected.getMessage() == null ? "Rejected" : rejected.getMessage());
+    }
+  }
+
+  public static CombatSettlementReceipt depositTreasuryDiaIdempotent(
+      P12WaveStateDao dao, String settlementId, int guildId, long amount, long nowMs) {
+    if (dao == null || settlementId == null || settlementId.isBlank()
+        || guildId <= 0 || amount <= 0L) {
+      return new CombatSettlementReceipt(
+          false, false, settlementId == null ? "" : settlementId, "GUILD_TREASURY",
+          guildId, 0, 0L, "Invalid treasury deposit parameters");
+    }
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    String scopedId = "TREASURY:" + settlementId.trim();
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      if (!tryClaimSettlementId(conn, scopedId, "GUILD_TREASURY", guildId, 0, ts)) {
+        long currentBalance = readTreasuryBalance(conn, guildId);
+        return new CombatSettlementReceipt(
+            true, true, settlementId, "GUILD_TREASURY", guildId, 0, currentBalance, "DUPLICATE");
+      }
+      long nextBalance = depositGuildTreasuryDiaAtomic(conn, guildId, amount, ts);
+      return new CombatSettlementReceipt(
+          true, false, settlementId, "GUILD_TREASURY", guildId, 0, nextBalance, "DEPOSITED");
+    });
   }
 }

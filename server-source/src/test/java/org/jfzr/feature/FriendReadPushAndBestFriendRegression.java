@@ -444,6 +444,89 @@ public final class FriendReadPushAndBestFriendRegression {
     check("".equals(addReply.get("ClassName")), "missing ClassInfo must fallback to empty string");
   }
 
+  private void verifyFriendInfosWire(
+      byte[] body, String expectedName, String expectedMemo, boolean expectedOnline) {
+    PacketReader r = new PacketReader(body);
+    check(r.u32() == 0L, "0x07F6 Result expected 0");
+    check(r.u16() == 7383 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x07F6 Friends header");
+    check(r.u32() == 1L, "0x07F6 Friends count expected 1");
+    check(r.u16() == P12BinaryWireCodec.itemTag16(0)
+        && r.u16() == FriendPushBridge.FRIEND_INFO_TYPE16, "0x07F6 FriendInfo item header");
+    r.u64(); // OidPlayer
+    check(expectedName.equals(readWstr(r)), "0x07F6 CharacterName mismatch");
+    readWstr(r); // ChannelId
+    readWstr(r); // ChannelName
+    readWstr(r); // CurrentStageID
+    readWstr(r); // ClassName
+    check(expectedMemo.equals(readWstr(r)), "0x07F6 Memo mismatch");
+    r.u32(); // Level
+    check((r.u8() == 1) == expectedOnline, "0x07F6 OnLine mismatch");
+    r.u8(); // IsParty
+    r.u64(); // RankValue1
+    r.u64(); // RankValue2
+    check(r.u16() == 25232 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x07F6 LastUpdateDate tag");
+    long lastUpdate = r.u64();
+    check(lastUpdate > 10_000_000_000_000_000L, "0x07F6 LastUpdateDate must be Apple micros: " + lastUpdate);
+    r.u32(); // PvpGradeNumber
+    r.u64(); // OidFriend_Present_Send
+    check(r.u16() == 26403 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x07F6 PresentSendDateTime tag");
+    r.u64(); // PresentSendDateTime
+    r.u64(); // OidFriend_Present_Receive
+    r.u8(); // IsOvercome
+    check(r.u16() == 61449 && r.u16() == 30264, "0x07F6 MyRankInfo struct_hdr");
+    r.u64(); // RankValue1
+    r.u64(); // RankValue2
+    check(r.u16() == 25232 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x07F6 MyRankInfo date tag");
+    r.u64(); // MyRankInfo.LastUpdateDate
+    check(r.remaining() == 0, "0x07F6 unread bytes: " + r.remaining());
+  }
+
+  private void verifyFriendApplyInfosWire(
+      byte[] body, int expectedSent, int expectedReceived, String expectedName, String expectedClass) {
+    PacketReader r = new PacketReader(body);
+    check(r.u32() == 0L, "0x54EF Result expected 0");
+    check(r.u16() == 59230 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x54EF SentRequests header");
+    check(r.u32() == expectedSent, "0x54EF SentRequests count mismatch");
+    check(r.u16() == 20711 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x54EF ReceivedRequests header");
+    check(r.u32() == expectedReceived, "0x54EF ReceivedRequests count mismatch");
+    for (int i = 0; i < expectedReceived; i++) {
+      check(r.u16() == P12BinaryWireCodec.itemTag16(i)
+          && r.u16() == FriendPushBridge.FRIEND_APPLY_INFO_TYPE16, "0x54EF FriendApplyInfo header");
+      r.u64(); // OidFriend_Apply
+      r.u64(); // OidAccount
+      r.u64(); // OidPlayer
+      check(expectedName.equals(readWstr(r)), "0x54EF CharacterName mismatch");
+      check(expectedClass.equals(readWstr(r)), "0x54EF ClassName mismatch");
+      r.u32(); // Level
+      r.u8(); // IsOvercome
+      check(r.u16() == 42008 && r.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG, "0x54EF DeletedDateTime tag");
+      r.u64(); // DeletedDateTime
+    }
+    check(r.remaining() == 0, "0x54EF unread bytes: " + r.remaining());
+  }
+
+  private void verifyBlockingListWire(byte[] body, String expectedName, String expectedMemo) {
+    PacketReader r = new PacketReader(body);
+    check(r.u32() == 0L, "0x5D87 Result expected 0");
+    check(r.u16() == 34785 && r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "0x5D87 BlockingLists header");
+    check(r.u32() == 1L, "0x5D87 BlockingLists count expected 1");
+    check(r.u16() == P12BinaryWireCodec.itemTag16(0)
+        && r.u16() == FriendPushBridge.BLOCKING_INFO_TYPE16, "0x5D87 BlockingInfo header");
+    r.u64(); // OidFriend_Block
+    r.u64(); // OidPlayer
+    check(expectedName.equals(readWstr(r)), "0x5D87 CharacterName mismatch");
+    readWstr(r); // ClassName
+    r.u32(); // Level
+    check(expectedMemo.equals(readWstr(r)), "0x5D87 Memo mismatch");
+    check(r.remaining() == 0, "0x5D87 unread bytes: " + r.remaining());
+  }
+
+  private static String readWstr(PacketReader r) {
+    int codeUnits = r.u16();
+    byte[] raw = r.bytes(codeUnits * 2);
+    return new String(raw, 0, raw.length - 2, java.nio.charset.StandardCharsets.UTF_16LE);
+  }
+
   private PushedFrame findPush(String scope, long targetId, int opcode) {
     for (PushedFrame frame : pushed) {
       if (scope.equals(frame.scope()) && targetId == frame.targetId() && opcode == frame.opcode()) {

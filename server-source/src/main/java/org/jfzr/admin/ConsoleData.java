@@ -248,38 +248,53 @@ final class ConsoleData {
       return List.of();
     }
 
+    List<Path> candidates;
     try (var files = Files.list(dir)) {
-      var out = new ArrayList<Map<String, Object>>();
-      for (var path :
+      candidates =
           files
               .filter(inputPath -> inputPath.toString().endsWith(".idx"))
               .sorted(Comparator.reverseOrder())
               .limit(256)
-              .toList()) {
-        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-            || Files.size(path) > 16_777_216) {
-          continue;
-        }
-
-        var name = path.getFileName().toString();
-        if (!name.matches("\\d{16}-[0-9a-f]{64}\\.idx")) {
-          continue;
-        }
-
-        String hash =
-            HexFormat.of()
-                .formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)));
-        out.add(
-            Map.of(
-                "manifest",
-                name,
-                "indexVerified",
-                name.endsWith(hash + ".idx"),
-                "size",
-                Files.size(path)));
-      }
-      return out;
+              .toList();
+    } catch (NoSuchFileException ignored) {
+      return List.of();
     }
+
+    var out = new ArrayList<Map<String, Object>>();
+    for (var path : candidates) {
+      if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+        continue;
+      }
+
+      var name = path.getFileName().toString();
+      if (!name.matches("\\d{16}-[0-9a-f]{64}\\.idx")) {
+        continue;
+      }
+
+      byte[] bytes;
+      try {
+        if (Files.size(path) > 16_777_216) {
+          continue;
+        }
+        bytes = Files.readAllBytes(path);
+      } catch (NoSuchFileException ignored) {
+        continue;
+      }
+      if (bytes.length > 16_777_216) {
+        continue;
+      }
+
+      String hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+      out.add(
+          Map.of(
+              "manifest",
+              name,
+              "indexVerified",
+              name.endsWith(hash + ".idx"),
+              "size",
+              (long) bytes.length));
+    }
+    return out;
   }
 
   List<?> view(String key, Map<String, String> query, AdminAuth.Role role) throws Exception {
@@ -304,8 +319,9 @@ final class ConsoleData {
               .toList();
       case "audit" -> auditView(role);
       case "bans" -> {
+        boolean activeOnly = "true".equalsIgnoreCase(query.getOrDefault("active", "false"));
         if (gm != null) {
-          yield gm.bans("true".equalsIgnoreCase(query.getOrDefault("active", "false")));
+          yield gm.bans(activeOnly);
         } else {
           yield sql.read(
               localConnection ->
@@ -314,7 +330,7 @@ final class ConsoleData {
                               "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'")
                           == 0
                       ? List.of()
-                      : org.jfzr.fairplay.FairPlayBanStore.list(localConnection, false));
+                      : org.jfzr.fairplay.FairPlayBanStore.list(localConnection, activeOnly));
         }
       }
       case "catalog" -> gm != null ? gm.searchCatalog(query.getOrDefault("q", "")) : List.of();

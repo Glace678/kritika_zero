@@ -9,6 +9,7 @@ package org.jfzr.feature;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
@@ -20,6 +21,7 @@ final class P12StockSyncSender {
 
   static final class PostCommitSync {
     private boolean walletDirty;
+    private boolean cashDirty;
     private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
@@ -30,6 +32,9 @@ final class P12StockSyncSender {
       }
       if (Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))) {
         walletDirty = true;
+      }
+      if (Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_CASH_SYNC_KEY))) {
+        cashDirty = true;
       }
       if (overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots) {
         for (Object entry : slots) {
@@ -53,7 +58,7 @@ final class P12StockSyncSender {
     }
 
     void flush(GameContext context, Session clientSession) {
-      syncAfterCommit(context, clientSession, walletDirty, syncedSlots);
+      syncAfterCommit(context, clientSession, walletDirty, cashDirty, syncedSlots);
       if (!acquiredItems.isEmpty()) {
         P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
       }
@@ -68,6 +73,15 @@ final class P12StockSyncSender {
       Session clientSession,
       boolean walletDirty,
       List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {
+    syncAfterCommit(context, clientSession, walletDirty, false, syncedSlots);
+  }
+
+  static void syncAfterCommit(
+      GameContext context,
+      Session clientSession,
+      boolean walletDirty,
+      boolean cashDirty,
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {
     if (!syncedSlots.isEmpty() && clientSession.characterId() > 0) {
       List<FeatureDb.InvRow> rows =
           new FeatureDb(context.database()).inventory(clientSession.characterId());
@@ -78,6 +92,32 @@ final class P12StockSyncSender {
     if (walletDirty) {
       GoldSender.sendVerbatim(context, clientSession);
     }
+    if (cashDirty) {
+      sendCashInfo(context, clientSession);
+    }
+  }
+
+  static void sendCashInfo(GameContext context, Session clientSession) {
+    if (context == null || clientSession == null) {
+      return;
+    }
+    long accountId = clientSession.accountId();
+    if (accountId <= 0L && clientSession.characterId() > 0) {
+      CharacterDao.Character character =
+          context.characters().findById((long) clientSession.characterId());
+      if (character != null) {
+        accountId = character.accountId();
+      }
+    }
+    if (accountId <= 0L) {
+      return;
+    }
+    FeatureDb featureDb = new FeatureDb(context.database());
+    int cashPoint = featureDb.cashPoint(accountId);
+    int boundCashPoint = featureDb.boundCashPoint(accountId);
+    context.sendPacket(
+        clientSession,
+        new Packet(FeaturePackets.OP_CASH_INFO, FeaturePackets.cashInfo(cashPoint, boundCashPoint)));
   }
 
   private static void sendSlot(

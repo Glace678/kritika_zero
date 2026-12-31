@@ -177,7 +177,7 @@ public final class PvpMatchService {
 
   record FinalsRoomJoinResult(
       boolean success, int resultCode, boolean created,
-      PvpMatchStore.RoomSnapshot room, PvpMatchStore.TournamentMatch match, int playerWinCount) {}
+      PvpMatchViews.RoomSnapshot room, PvpMatchStore.TournamentMatch match, int playerWinCount) {}
 
   public record CombatEventResult(
       boolean accepted, int redScore, int blueScore, int fightEndScore, boolean settled,
@@ -1055,6 +1055,18 @@ public final class PvpMatchService {
     });
   }
 
+  public static boolean advanceGuildSiegeResult(
+      P12WaveStateDao dao, int zoneIndex, long guildId, int scoreDelta, int stepOverride) {
+    if (dao == null || zoneIndex < 0 || guildId <= 0L) {
+      return false;
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return PvpMatchStore.applySiegeSettlementDelta(
+          conn, zoneIndex, guildId, scoreDelta, stepOverride, System.currentTimeMillis());
+    });
+  }
+
   public static boolean joinWatchRoom(
       P12WaveStateDao dao, int roomSerial, int characterId, String playerName) {
     if (dao == null || roomSerial <= 0 || characterId <= 0) {
@@ -1258,7 +1270,7 @@ public final class PvpMatchService {
     } else if (!joinExistingFinalsRoom(conn, seasonId, roomSerial, characterId, safeName, team, now)) {
       return new FinalsRoomJoinResult(false, 1, false, null, null, 0);
     }
-    PvpMatchStore.RoomSnapshot snapshot = PvpMatchStore.loadRoomSnapshot(conn, roomSerial);
+    PvpMatchViews.RoomSnapshot snapshot = PvpMatchViews.loadRoomSnapshot(conn, roomSerial);
     PvpMatchStore.TournamentMatch updatedMatch = PvpMatchStore.findFinalsMatchByRoom(conn, roomSerial);
     return new FinalsRoomJoinResult(true, 0, created, snapshot, updatedMatch, entry.prelimWins());
   }
@@ -1403,7 +1415,19 @@ public final class PvpMatchService {
       Connection conn, int roomSerial, int winnerId, int loserId, boolean draw, long now)
       throws SQLException {
     PvpMatchStore.TournamentMatch match = PvpMatchStore.findFinalsMatchByRoom(conn, roomSerial);
-    if (match == null || draw) {
+    if (match == null) {
+      return;
+    }
+    if (draw) {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE pvp_tournament_match SET room_serial=0, state='PENDING', updated_at=? "
+              + "WHERE match_id=?")) {
+        ps.setLong(1, now);
+        ps.setLong(2, match.matchId());
+        ps.executeUpdate();
+      }
+      PvpMatchStore.setTournamentRoomSerial(conn, match.seasonId(), match.redCharacterId(), 0, now);
+      PvpMatchStore.setTournamentRoomSerial(conn, match.seasonId(), match.blueCharacterId(), 0, now);
       return;
     }
     boolean redWon = match.redCharacterId() == winnerId;

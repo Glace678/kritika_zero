@@ -247,26 +247,37 @@ public final class PhaseEPvpRaidRegression {
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + qtyRaid) == 2,
         "loot log matches granted members");
 
-    // 2. Partial inventory full: 683 has free slots, 684 has full bag -> SAVEPOINT isolates 684
+    // 2. Partial inventory full: 683 has free slots, 684 has full bag -> whole clear rolls back atomically
     fillConsumeTab(dao, 684);
     int partialRaid = prepareTwoMemberRaid(dao, 683, 684, "PARTIAL_FULL_RAID", wk);
-    var partial = RaidInstanceService.completeRaidClear(dao, partialRaid, wk, 1001L, 101L, "BossCore", 2);
-    check(partial.grants().size() == 1 && partial.grants().get(0).characterId() == 683,
-        "only non-full member 683 granted");
-    check(partial.grants().get(0).goldReward() == 501L && partial.grants().get(0).diaReward() == 51L,
-        "fixed quota preserved without transferring full member share");
-    check(partial.inventoryFullMembers().equals(List.of(684)),
-        "full member 684 reported in inventoryFullMembers");
-    check(countInventoryItem(dao, 683, "BossCore") == 2L
-        && RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk),
-        "683 received item and weekly lock");
-    check(countInventoryItem(dao, 684, "BossCore") == 0L
+    expectRejectCode(
+        () -> RaidInstanceService.completeRaidClear(dao, partialRaid, wk, 1001L, 101L, "BossCore", 2),
+        "raid_inventory_full", "single full member triggers atomic rollback");
+    verifyRaidPhaseAndProgress(dao, partialRaid, "IN_PROGRESS", 2, 100);
+    check(countInventoryItem(dao, 683, "BossCore") == 0L
+        && countInventoryItem(dao, 684, "BossCore") == 0L
+        && !RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk)
         && !RaidInstanceService.isLockedOut(dao, 684, "PARTIAL_FULL_RAID", wk)
-        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + partialRaid
-            + " AND character_id=684") == 0
+        && queryInt(dao, "SELECT COUNT(*) FROM raid_loot_log WHERE raid_serial=" + partialRaid) == 0
+        && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=683") == 0L
         && queryLong(dao, "SELECT gold + dia FROM game_character WHERE id=684") == 0L,
-        "684 rolled back cleanly without lockout, loot log, wallet credit, or item");
+        "partial full rollback leaves both 683 and 684 without lockout, loot log, wallet credit, or item");
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_inventory WHERE character_id=684");
+    }
+    var partialRetried = RaidInstanceService.completeRaidClear(
+        dao, partialRaid, wk, 1001L, 101L, "BossCore", 2);
+    check(partialRetried.grants().size() == 2 && partialRetried.inventoryFullMembers().isEmpty()
+        && countInventoryItem(dao, 683, "BossCore") == 2L
+        && countInventoryItem(dao, 684, "BossCore") == 2L
+        && RaidInstanceService.isLockedOut(dao, 683, "PARTIAL_FULL_RAID", wk)
+        && RaidInstanceService.isLockedOut(dao, 684, "PARTIAL_FULL_RAID", wk),
+        "after clearing 684 bag, retry grants full pool and weekly lock to both members");
     verifyRaidPhaseAndProgress(dao, partialRaid, "CLEARED", 2, 100);
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_inventory WHERE character_id=684");
+    }
+    fillConsumeTab(dao, 684);
 
     // 3. All members full: 684 still full slots, 685 at MaxPossessionLimit -> whole tx rolls back
     dao.runAtomic(true, conn -> {
@@ -565,11 +576,26 @@ public final class PhaseEPvpRaidRegression {
     check(RaidInstanceService.joinRaid(dao, raid, 642, 6420L, "M642", 2, wk), "642 joined prog raid");
     check(RaidInstanceService.startRaid(dao, raid, 641, wk), "prog raid started");
     RaidInstanceService.onDisconnect(dao, 641);
+    verifyRaidLeaderAndState(dao, raid, 641, "IN_PROGRESS");
+    check(queryInt(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raid + " AND character_id=641") == 1,
+        "in-progress disconnected leader enters delayed grace state");
+    check(RaidInstanceService.markMemberDelayed(
+        dao, raid, 641, System.currentTimeMillis() - RaidInstanceService.DEFAULT_DISCONNECT_GRACE_MS - 1_000L),
+        "backdate leader 641 beyond grace period");
+    Map<String, Object> rmLeaderOv = new LinkedHashMap<>();
+    RaidInstanceService.handlePacket(
+        dao, 642, null,
+        new Packet(RaidInstanceService.OP_REMOVE_TIMEOUT,
+            new PacketWriter().u64(RaidInstanceService.DEFAULT_DISCONNECT_GRACE_MS).toByteArray()),
+        rmLeaderOv);
+    check(Integer.valueOf(0).equals(rmLeaderOv.get("Result"))
+        && Integer.valueOf(1).equals(rmLeaderOv.get("RemovedCount")),
+        "online member removed timed-out leader 641");
     verifyRaidLeaderAndState(dao, raid, 642, "IN_PROGRESS");
     check(queryInt(dao, "SELECT leader_account_id FROM raid_instance WHERE raid_serial=" + raid) == 6420,
-        "in-progress leader account transferred to 6420");
+        "in-progress leader account transferred to 6420 after leader timeout");
     check(Boolean.TRUE.equals(sendMemberAction(dao, 642, RaidInstanceService.OP_RAID_FAIL).get("IsSuccess")),
-        "new leader can OP_RAID_FAIL after in-progress leader disconnect");
+        "new leader can OP_RAID_FAIL after timed-out leader transfer");
     verifyRaidLeaderAndState(dao, raid, 642, "FAILED");
 
     int residualA = RaidInstanceService.createRaid(dao, 643, 6430L, "L643", "ResA", "RES_R1", 2);
@@ -1949,9 +1975,18 @@ public final class PhaseEPvpRaidRegression {
     int prog = RaidInstanceService.createRaid(dao, 814, 8140L, "RL3", "ProgRaid", "DISC_R2", 3);
     check(RaidInstanceService.startRaid(dao, prog, 814, wk), "prog raid started");
     RaidInstanceService.onDisconnect(dao, 814);
+    long firstLogoutMs = queryLong(dao,
+        "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + prog + " AND character_id=814");
     RaidInstanceService.onDisconnect(dao, 814);
-    check("FAILED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + prog)),
-        "empty in-progress raid failed");
+    check("IN_PROGRESS".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + prog)),
+        "in-progress raid stays IN_PROGRESS during disconnect grace window");
+    check(queryInt(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + prog + " AND character_id=814") == 1,
+        "disconnected in-progress member marked is_delayed=1");
+    check(queryInt(dao, "SELECT member_state FROM raid_member WHERE raid_serial=" + prog + " AND character_id=814") == 0,
+        "disconnected in-progress member marked member_state=0");
+    check(firstLogoutMs > 0L && queryLong(dao,
+        "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + prog + " AND character_id=814") == firstLogoutMs,
+        "duplicate disconnect preserves original logout_time_ms");
     check(queryInt(dao, "SELECT count(*) FROM raid_loot_log WHERE raid_serial=" + prog) == 0, "no raid loot");
     check(queryInt(dao, "SELECT count(*) FROM raid_weekly_lockout WHERE last_raid_serial=" + prog) == 0,
         "no weekly lockout");

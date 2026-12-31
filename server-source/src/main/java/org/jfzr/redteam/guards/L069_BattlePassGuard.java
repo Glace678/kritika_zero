@@ -14,6 +14,8 @@ import java.util.Locale;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.BattlePassRewardService;
+import org.jfzr.feature.BattlePassRewardService.SeasonConfig;
 
 /**
  * Red-team guard capsule for L069 (0xE58D OP_CASHSHOP_BUY_BATTLE_PASS OID substitution).
@@ -205,4 +207,89 @@ public final class L069_BattlePassGuard {
     }
     return cols;
   }
+
+  // --- PR #1356 active unexpired season guard ---
+  public static final long SEASON_DURATION_SECONDS =
+      BattlePassRewardService.DEFAULT_SEASON_DURATION_SECONDS;
+
+  
+
+  /**
+   * Resolves the current active and unexpired season, or throws {@link BusinessRejectionException}
+   * during off-season or after the 30-day season expiry window.
+   */
+  public static SeasonConfig requireActiveUnexpiredSeason(Connection conn, long nowEpochSeconds)
+      throws SQLException {
+    SeasonConfig active = resolveActiveUnexpiredSeason(conn, nowEpochSeconds);
+    if (active == null) {
+      throw new BusinessRejectionException("No active unexpired battle pass season");
+    }
+    return active;
+  }
+
+  /**
+   * Resolves the current active and unexpired season, preserving fresh-server default S1 only when
+   * {@code battle_pass_season} is absent or empty.
+   */
+  public static SeasonConfig resolveActiveUnexpiredSeason(Connection conn, long nowEpochSeconds)
+      throws SQLException {
+    if (conn == null) {
+      throw new IllegalArgumentException("Database connection is required");
+    }
+    if (nowEpochSeconds < 0L) {
+      throw new IllegalArgumentException("nowEpochSeconds must be non-negative");
+    }
+    if (!TradeModels.tableExists(conn, "battle_pass_season") || isSeasonTableEmpty(conn)) {
+      return defaultSeason();
+    }
+    String sql =
+        "SELECT season_id, max_step, max_grade, updated_at FROM battle_pass_season "
+            + "WHERE active = 1 ORDER BY updated_at DESC, season_id DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      if (!rs.next()) {
+        return null;
+      }
+      return toUnexpiredSeason(
+          rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getLong(4), nowEpochSeconds);
+    }
+  }
+
+  private static boolean isSeasonTableEmpty(Connection conn) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM battle_pass_season");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() && rs.getInt(1) == 0;
+    }
+  }
+
+  private static SeasonConfig toUnexpiredSeason(
+      String seasonId, int rawMaxStep, int rawMaxGrade, long updatedAt, long nowEpochSeconds) {
+    if (seasonId == null || seasonId.isBlank() || updatedAt <= 0L) {
+      return null;
+    }
+    if (isExpired(updatedAt, nowEpochSeconds)) {
+      return null;
+    }
+    int maxStep = Math.max(1, Math.min(rawMaxStep, BattlePassRewardService.MAX_STEP));
+    int maxGrade =
+        Math.max(
+            BattlePassRewardService.FREE_GRADE,
+            Math.min(rawMaxGrade, BattlePassRewardService.MAX_GRADE));
+    return new SeasonConfig(seasonId.trim(), maxStep, maxGrade);
+  }
+
+  private static boolean isExpired(long updatedAt, long nowEpochSeconds) {
+    if (updatedAt > Long.MAX_VALUE - SEASON_DURATION_SECONDS) {
+      return false;
+    }
+    return updatedAt + SEASON_DURATION_SECONDS <= nowEpochSeconds;
+  }
+
+  private static SeasonConfig defaultSeason() {
+    return new SeasonConfig(
+        BattlePassRewardService.DEFAULT_SEASON,
+        BattlePassRewardService.MAX_STEP,
+        BattlePassRewardService.MAX_GRADE);
+  }
+
 }

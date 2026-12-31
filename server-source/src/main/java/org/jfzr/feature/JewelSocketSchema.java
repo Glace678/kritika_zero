@@ -37,7 +37,8 @@ final class JewelSocketSchema {
   private static final WeakHashMap<Database, JewelSocketSchema> GUARDS = new WeakHashMap<>();
   private volatile boolean jewelCommitted;
 
-  record InventoryItemRow(long id, String itemId, int stackCount, String expireTime) {}
+  record InventoryItemRow(
+      long id, String itemId, int stackCount, String expireTime, int tab, int slotIndex) {}
 
   private JewelSocketSchema() {}
 
@@ -140,9 +141,10 @@ final class JewelSocketSchema {
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
     boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
     String expireCol = hasExpire ? ", expire_time" : ", NULL";
+    String tabCol = hasTab ? ", COALESCE(tab, 0)" : ", 0";
     String tabFilter = hasTab ? "AND tab = ? " : "";
     String eqFilter = requireUnequipped ? "AND equipped = 0 " : "";
-    String sql = "SELECT id, item_id, stack_count" + expireCol
+    String sql = "SELECT id, item_id, stack_count" + expireCol + tabCol + ", slot_index"
         + " FROM character_inventory WHERE character_id = ? " + tabFilter
         + "AND slot_index = ? " + eqFilter + "LIMIT 2";
     try (PreparedStatement query = conn.prepareStatement(sql)) {
@@ -157,7 +159,8 @@ final class JewelSocketSchema {
           throw new BusinessRejectionException("Item not found in inventory");
         }
         InventoryItemRow row = new InventoryItemRow(
-            rows.getLong(1), rows.getString(2), rows.getInt(3), rows.getString(4));
+            rows.getLong(1), rows.getString(2), rows.getInt(3),
+            rows.getString(4), rows.getInt(5), rows.getInt(6));
         if (rows.next() || row.stackCount() < 1 || isExpired(row.expireTime())) {
           throw new BusinessRejectionException("Ambiguous, empty, or expired inventory item");
         }
@@ -215,26 +218,31 @@ final class JewelSocketSchema {
     }
   }
 
-  static void grantOutputJewelInTx(
+  static P12StockSaveBridge.InventorySlotSync grantOutputJewelInTx(
       Connection conn, int characterId, String itemId, int count, int targetTab) throws SQLException {
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
-    if (tryStackExistingJewelInTx(conn, characterId, itemId, count, targetTab, hasTab)) {
-      return;
+    int effectiveTab = hasTab ? targetTab : 0;
+    int stackedSlot = tryStackExistingJewelInTx(conn, characterId, itemId, count, targetTab, hasTab);
+    if (stackedSlot >= 0) {
+      return new P12StockSaveBridge.InventorySlotSync(effectiveTab, stackedSlot, count);
     }
-    StockInventoryTransactions.grantInventoryItemWithSlotInTx(
-        conn, characterId, itemId, 0L, "RARE", count, targetTab, 0);
+    StockInventoryTransactions.GrantedItem granted =
+        StockInventoryTransactions.grantInventoryItemWithSlotInTx(
+            conn, characterId, itemId, 0L, "RARE", count, targetTab, 0);
+    return new P12StockSaveBridge.InventorySlotSync(effectiveTab, granted.slot(), count);
   }
 
-  private static boolean tryStackExistingJewelInTx(
+  private static int tryStackExistingJewelInTx(
       Connection conn, int characterId, String itemId, int count, int targetTab, boolean hasTab)
       throws SQLException {
     boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
     String tabFilter = hasTab ? "AND tab = ? " : "";
     String expireFilter = hasExpire ? "AND COALESCE(expire_time, '') = '' " : "";
-    String selectSql = "SELECT id FROM character_inventory WHERE character_id = ? " + tabFilter
+    String selectSql = "SELECT id, slot_index FROM character_inventory WHERE character_id = ? " + tabFilter
         + "AND item_id = ? AND equipped = 0 " + expireFilter
         + "AND stack_count + ? <= ? ORDER BY slot_index ASC LIMIT 1";
     long rowId = -1L;
+    int slotIndex = -1;
     try (PreparedStatement query = conn.prepareStatement(selectSql)) {
       int idx = 1;
       query.setInt(idx++, characterId);
@@ -247,11 +255,12 @@ final class JewelSocketSchema {
       try (ResultSet rows = query.executeQuery()) {
         if (rows.next()) {
           rowId = rows.getLong(1);
+          slotIndex = rows.getInt(2);
         }
       }
     }
     if (rowId <= 0L) {
-      return false;
+      return -1;
     }
     String updateSql = "UPDATE character_inventory SET stack_count = stack_count + ? "
         + "WHERE id = ? AND character_id = ? AND equipped = 0 " + expireFilter
@@ -262,7 +271,7 @@ final class JewelSocketSchema {
       update.setInt(3, characterId);
       update.setInt(4, count);
       update.setInt(5, MAX_STACK_COUNT);
-      return update.executeUpdate() == 1;
+      return update.executeUpdate() == 1 ? slotIndex : -1;
     }
   }
 

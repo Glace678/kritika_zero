@@ -312,6 +312,10 @@ public final class AdminControlPlaneRegression {
           verifyEntryCidrRejectionChildProcess();
           verifyStaticQuotaIsolationAndCache(db, sessions);
           verifyLoginAuditFailureDoesNotLeakCookieOrSession(sessions);
+          verifyCidrEarlyRejectWithoutSlotConsumption(db, sessions);
+          verifyStaticUnauthPerIpAndTotalQuotas(db, sessions);
+          verifyReadOnlyBansActiveFilter(sessions);
+          verifyBackupsRotationResilience(sessions);
         }
         try (var currentConnection = db.open()) {
           check(
@@ -1418,6 +1422,139 @@ public final class AdminControlPlaneRegression {
     }
   }
 
+  private static Semaphore reflectSemaphore(AdminControlPlane plane, String fieldName)
+      throws Exception {
+    Field field = AdminControlPlane.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return (Semaphore) field.get(plane);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ConcurrentHashMap<String, Integer> reflectIpMap(
+      AdminControlPlane plane, String fieldName) throws Exception {
+    Field field = AdminControlPlane.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return (ConcurrentHashMap<String, Integer>) field.get(plane);
+  }
+
+  private static AdminControlPlane newPlaneWithAllowCidr(
+      Database db, SessionManager sessions, String allowCidr) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    Class<?> rehearsalType = Class.forName("org.jfzr.admin.AdminControlPlane$Rehearsal");
+    Constructor<AdminControlPlane> ctor =
+        AdminControlPlane.class.getDeclaredConstructor(
+            Database.class,
+            SessionManager.class,
+            int.class,
+            Map.class,
+            rehearsalType,
+            SqliteWriteBatchEngine.class,
+            boolean.class,
+            String.class,
+            String.class,
+            String.class,
+            boolean.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(
+        db, sessions, 0, secrets, null, null, false, "127.0.0.1", allowCidr, null, false);
+  }
+
+  private static void verifyCidrEarlyRejectWithoutSlotConsumption(
+      Database db, SessionManager sessions) throws Exception {
+    try (var plane = newPlaneWithAllowCidr(db, sessions, "198.51.100.1/32")) {
+      int boundPort = plane.port();
+      Semaphore inFlight = reflectSemaphore(plane, "inFlight");
+      Semaphore unauthInFlight = reflectSemaphore(plane, "unauthInFlight");
+      Semaphore staticInFlight = reflectSemaphore(plane, "staticInFlight");
+
+      String getResp = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, null);
+      check(
+          getResp.startsWith("HTTP/1.1 403")
+              && getResp.contains("access_denied")
+              && getResp.toLowerCase(Locale.ROOT).contains("content-security-policy"),
+          "non-CIDR GET / rejected 403 with security headers");
+      String postResp =
+          rawHttpPost(boundPort, "127.0.0.1:" + boundPort, "/api/login", "user=admin&password=x");
+      check(
+          postResp.startsWith("HTTP/1.1 403") && postResp.contains("access_denied"),
+          "non-CIDR POST /api/login rejected 403");
+      check(
+          inFlight.availablePermits() == 48
+              && unauthInFlight.availablePermits() == 12
+              && staticInFlight.availablePermits() == 8,
+          "non-CIDR rejection leaves all concurrency slots untouched");
+
+      inFlight.acquire(48);
+      unauthInFlight.acquire(12);
+      staticInFlight.acquire(8);
+      try {
+        String getWhenFull = rawHttpGet(boundPort, "127.0.0.1:" + boundPort, null);
+        check(
+            getWhenFull.startsWith("HTTP/1.1 403") && getWhenFull.contains("access_denied"),
+            "non-CIDR GET / still returns 403 when all buckets saturated");
+        String postWhenFull =
+            rawHttpPost(
+                boundPort, "127.0.0.1:" + boundPort, "/api/login", "user=admin&password=x");
+        check(
+            postWhenFull.startsWith("HTTP/1.1 403") && postWhenFull.contains("access_denied"),
+            "non-CIDR POST /api/login still returns 403 when all buckets saturated");
+      } finally {
+        staticInFlight.release(8);
+        unauthInFlight.release(12);
+        inFlight.release(48);
+      }
+    }
+  }
+
+  private static void verifyStaticUnauthPerIpAndTotalQuotas(
+      Database db, SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, secrets)) {
+      base = URI.create("http://127.0.0.1:" + plane.port());
+      var admin = login("admin", "SUPER_ADMIN");
+      Semaphore inFlight = reflectSemaphore(plane, "inFlight");
+      Semaphore unauthInFlight = reflectSemaphore(plane, "unauthInFlight");
+      Semaphore staticInFlight = reflectSemaphore(plane, "staticInFlight");
+      ConcurrentHashMap<String, Integer> staticByIp = reflectIpMap(plane, "staticByIp");
+
+      // 1. Per-IP static unauth quota (4/IP): 5th unauthenticated GET /app.js gets 429 busy.
+      staticInFlight.acquire(4);
+      staticByIp.put("127.0.0.1", 4);
+      try {
+        var blocked = get("/app.js", null, 429);
+        check(blocked.body().contains("busy"), "5th unauth GET /app.js returns busy");
+        check(inFlight.availablePermits() == 48, "429 static rejection consumes no inFlight slot");
+        get("/app.js", admin, 200);
+      } finally {
+        staticByIp.remove("127.0.0.1");
+        staticInFlight.release(4);
+      }
+      get("/app.js", null, 200);
+
+      // 2. All 8 static + 12 unauth slots full: unauth gets 429, admin still gets 200.
+      staticInFlight.acquire(8);
+      unauthInFlight.acquire(12);
+      inFlight.acquire(20);
+      try {
+        var unauthStatic = get("/", null, 429);
+        check(unauthStatic.body().contains("busy"), "unauth GET / busy when static bucket full");
+        var unauthApi = post("/api/login", null, "user=admin&password=" + TEST_PASSWORD, 429);
+        check(unauthApi.body().contains("busy"), "unauth POST /api/login busy when api bucket full");
+        get("/api/session", admin, 200);
+        get("/", admin, 200);
+      } finally {
+        inFlight.release(20);
+        unauthInFlight.release(12);
+        staticInFlight.release(8);
+      }
+    } finally {
+      base = savedBase;
+    }
+  }
+
   private static HttpResponse<InputStream> openEventStream(Account account) throws Exception {
     return CLIENT.send(
         request("/api/events", account).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
@@ -1493,6 +1630,162 @@ public final class AdminControlPlaneRegression {
               + beforeActiveCount
               + " got "
               + active.size());
+    } finally {
+      base = savedBase;
+    }
+  }
+
+  private static void verifyReadOnlyBansActiveFilter(SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    secrets.put("viewer", TEST_PASSWORD.toCharArray());
+    Path tempDir = Files.createTempDirectory("p9-readonly-bans-");
+    URI savedBase = base;
+    try (var tempDb = new Database(tempDir.resolve("bans.db").toString())) {
+      try (var conn = tempDb.open()) {
+        org.jfzr.fairplay.FairPlayBanStore.ensureSchema(conn);
+        org.jfzr.fairplay.FairPlayBanStore.ban(
+            conn, "ACCOUNT", "active_target", 3600, "active_ban_reason", "admin");
+        long inactiveId =
+            org.jfzr.fairplay.FairPlayBanStore.ban(
+                conn, "ACCOUNT", "inactive_target", 3600, "inactive_ban_reason", "admin");
+        check(
+            org.jfzr.fairplay.FairPlayBanStore.unban(conn, inactiveId, "admin"),
+            "seed inactive ban");
+      }
+
+      try (var plane = new AdminControlPlane(tempDb, sessions, 0, secrets)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var admin = login("admin", "SUPER_ADMIN");
+        var viewer = login("viewer", "VIEWER");
+
+        get("/api/view?view=bans&active=true", viewer, 403);
+
+        String activeOnlyBody = get("/api/view?view=bans&active=true", admin, 200).body();
+        check(
+            activeOnlyBody.contains("\"target_value\":\"active_target\"")
+                && !activeOnlyBody.contains("\"target_value\":\"inactive_target\"")
+                && countOccurrences(activeOnlyBody, "\"target_value\":") == 1,
+            "read-only bans active=true returns only active ban");
+
+        String allBody = get("/api/view?view=bans&active=false", admin, 200).body();
+        check(
+            allBody.contains("\"target_value\":\"active_target\"")
+                && allBody.contains("\"target_value\":\"inactive_target\"")
+                && countOccurrences(allBody, "\"target_value\":") == 2,
+            "read-only bans active=false returns both active and inactive bans");
+
+        String defaultBody = get("/api/view?view=bans", admin, 200).body();
+        check(
+            countOccurrences(defaultBody, "\"target_value\":") == 2,
+            "read-only bans without active param defaults to all bans");
+
+        String invalidBody = get("/api/view?view=bans&active=invalid", admin, 200).body();
+        check(
+            countOccurrences(invalidBody, "\"target_value\":") == 2,
+            "read-only bans invalid active param defaults to all bans");
+      }
+    } finally {
+      base = savedBase;
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyBackupsRotationResilience(SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    Path tempDir = Files.createTempDirectory("p9-backups-rotate-");
+    URI savedBase = base;
+    try (var tempDb = new Database(tempDir.resolve("backups.db").toString())) {
+      Path guardDir = tempDb.file().resolveSibling(tempDb.file().getFileName() + ".guard");
+      Files.createDirectories(guardDir);
+
+      byte[] keepBytes = "stable-manifest-payload\n".getBytes();
+      String keepHash = AdminSupport.sha(new String(keepBytes));
+      String keepName = "0000000000000001-" + keepHash + ".idx";
+      Path keepFile = guardDir.resolve(keepName);
+      Files.write(keepFile, keepBytes);
+
+      try (var plane = new AdminControlPlane(tempDb, sessions, 0, secrets)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var admin = login("admin", "SUPER_ADMIN");
+
+        Field dataField = AdminControlPlane.class.getDeclaredField("data");
+        dataField.setAccessible(true);
+        Object consoleData = dataField.get(plane);
+        Method scanMethod = consoleData.getClass().getDeclaredMethod("scanBackups");
+        scanMethod.setAccessible(true);
+
+        var stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var writerError = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        byte[] transientBytes = "rotating-manifest-payload\n".getBytes();
+        String transientHash = AdminSupport.sha(new String(transientBytes));
+        Thread rotator =
+            new Thread(
+                () -> {
+                  try {
+                    long seq = 2L;
+                    while (!stop.get()) {
+                      List<Path> created = new ArrayList<>();
+                      for (int i = 0; i < 8; i++) {
+                        String name =
+                            String.format("%016d-%s.idx", seq++, transientHash);
+                        Path p = guardDir.resolve(name);
+                        Files.write(p, transientBytes);
+                        created.add(p);
+                      }
+                      for (Path p : created) {
+                        Files.deleteIfExists(p);
+                      }
+                    }
+                  } catch (Throwable t) {
+                    writerError.set(t);
+                  }
+                },
+                "backup-rotation-sim");
+        rotator.start();
+        try {
+          for (int i = 0; i < 200; i++) {
+            List<Map<String, Object>> rows =
+                (List<Map<String, Object>>) scanMethod.invoke(consoleData);
+            boolean sawKeep =
+                rows.stream()
+                    .anyMatch(
+                        row ->
+                            keepName.equals(row.get("manifest"))
+                                && Boolean.TRUE.equals(row.get("indexVerified"))
+                                && Long.valueOf(keepBytes.length).equals(row.get("size")));
+            check(sawKeep, "scanBackups retains valid manifest during concurrent rotation");
+          }
+        } finally {
+          stop.set(true);
+          rotator.join(5000);
+        }
+        check(writerError.get() == null, "rotation simulator finished cleanly");
+
+        String httpBody = get("/api/view?view=backups", admin, 200).body();
+        check(
+            httpBody.contains(keepName) && httpBody.contains("\"size\":" + keepBytes.length),
+            "backups endpoint returns 200 and valid manifest after rotation");
+      }
+
+      // Also verify removing the .guard directory returns HTTP 200 with empty rows (not 500).
+      try (var stream = Files.list(guardDir)) {
+        for (Path p : stream.toList()) {
+          Files.deleteIfExists(p);
+        }
+      }
+      Files.deleteIfExists(guardDir);
+      var emptySecrets = new HashMap<String, char[]>();
+      emptySecrets.put("admin", TEST_PASSWORD.toCharArray());
+      try (var plane = new AdminControlPlane(tempDb, sessions, 0, emptySecrets)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var admin = login("admin", "SUPER_ADMIN");
+        String emptyBody = get("/api/view?view=backups", admin, 200).body();
+        check(
+            emptyBody.contains("\"rows\":[]"),
+            "backups endpoint returns 200 with empty rows when .guard directory is removed");
+      }
     } finally {
       base = savedBase;
     }

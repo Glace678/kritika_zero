@@ -8,8 +8,11 @@ package org.jfzr.data;
 import io.netty.util.concurrent.DefaultEventExecutor;
 import io.netty.util.concurrent.EventExecutor;
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -53,6 +56,8 @@ public final class DatabaseLeaseLifecycleRegression {
       verifyApplySchemaWaitsForConcurrentWriteLock(root.resolve("apply-schema-lock.db"));
       verifyApplySchemaRollbackAndLeaseCleanupOnFailure(root.resolve("apply-schema-rollback.db"));
       verifyApplySchemaRejectedOnReadOnlySnapshot(root.resolve("apply-schema-ro.db"));
+      verifyCorruptConstructorDoesNotLeakTerminationListener(root.resolve("corrupt-ctor.db"));
+      verifyFailedOpenDoesNotLeakTurnOrTerminationListener(root);
       System.out.println("DatabaseLeaseLifecycleRegression passed");
     } finally {
       deleteTree(root);
@@ -704,6 +709,27 @@ public final class DatabaseLeaseLifecycleRegression {
       }
       runOnLoop(loop, () -> runSelectQuery(db));
       expectCounts(db, 0, 1, 1, "回滚后事件循环后续读租约必须恢复正常复用");
+    }
+  }
+
+  private static void verifyCorruptConstructorDoesNotLeakTerminationListener(Path corruptFile)
+      throws Exception {
+    Files.writeString(corruptFile, "not a sqlite database file", StandardCharsets.UTF_8);
+    EventExecutor loop = new DefaultEventExecutor();
+    try {
+      int before = terminationListenerCount(loop);
+      runOnLoop(
+          loop,
+          () ->
+              expectThrows(
+                  IllegalStateException.class, () -> new Database(corruptFile.toString())));
+      int after = terminationListenerCount(loop);
+      expect(
+          after == before,
+          "corrupt Database constructor leaked termination listener: before="
+              + before
+              + " after="
+              + after);
     } finally {
       loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
     }
@@ -762,6 +788,99 @@ public final class DatabaseLeaseLifecycleRegression {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
+    }
+  }
+
+  private static void verifyFailedOpenDoesNotLeakTurnOrTerminationListener(Path root)
+      throws Exception {
+    EventExecutor loop = new DefaultEventExecutor();
+    try {
+      int baseline = terminationListenerCount(loop);
+      Path healthyFile = root.resolve("healthy-listener-probe.db");
+      try (Database healthy = new Database(healthyFile.toString())) {
+        runOnLoop(loop, () -> runSelectQuery(healthy));
+        expect(
+            terminationListenerCount(loop) == baseline + 1,
+            "expected healthy event-loop open() to register one termination listener");
+        expect(turnCount(healthy) == 1, "expected healthy event-loop open() to register one turn");
+      }
+      expect(
+          terminationListenerCount(loop) == baseline,
+          "closing healthy Database must restore termination listener count");
+
+      Path missingSnapshot = root.resolve("missing-snapshot.db");
+      try (Database missingDb = Database.readOnlySnapshot(missingSnapshot, SoloBalance.VANILLA)) {
+        runOnLoop(loop, () -> expectThrows(SQLException.class, missingDb::open));
+        expect(
+            terminationListenerCount(loop) == baseline,
+            "failed open() on missing read-only snapshot leaked termination listener");
+        expect(turnCount(missingDb) == 0, "failed open() on missing snapshot must leave zero turns");
+        expectCounts(missingDb, 0, 0, 0, "failed open() on missing snapshot must leave zero counts");
+      }
+
+      Path dirSnapshot = Files.createDirectory(root.resolve("dir-snapshot"));
+      try (Database dirDb = Database.readOnlySnapshot(dirSnapshot, SoloBalance.VANILLA)) {
+        runOnLoop(loop, () -> expectThrows(SQLException.class, dirDb::open));
+        expect(
+            terminationListenerCount(loop) == baseline,
+            "failed open() on directory read-only snapshot leaked termination listener");
+        expect(turnCount(dirDb) == 0, "failed open() on directory snapshot must leave zero turns");
+        expectCounts(dirDb, 0, 0, 0, "failed open() on directory snapshot must leave zero counts");
+      }
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static int terminationListenerCount(EventExecutor loop) throws Exception {
+    io.netty.util.concurrent.Future<?> future = loop.terminationFuture();
+    synchronized (future) {
+      int count = 0;
+      Field singleField = findFieldOrNull(future.getClass(), "listener");
+      if (singleField != null) {
+        singleField.setAccessible(true);
+        if (singleField.get(future) != null) {
+          count++;
+        }
+      }
+      Field multiField = findField(future.getClass(), "listeners");
+      multiField.setAccessible(true);
+      Object listeners = multiField.get(future);
+      if (listeners instanceof io.netty.util.concurrent.GenericFutureListener<?>) {
+        count++;
+      } else if (listeners != null) {
+        Method sizeMethod = listeners.getClass().getDeclaredMethod("size");
+        sizeMethod.setAccessible(true);
+        count += (Integer) sizeMethod.invoke(listeners);
+      }
+      return count;
+    }
+  }
+
+  private static Field findFieldOrNull(Class<?> type, String name) {
+    for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+      try {
+        return current.getDeclaredField(name);
+      } catch (NoSuchFieldException ignored) {
+        // Continue walking superclasses.
+      }
+    }
+    return null;
+  }
+
+  private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
+    Field found = findFieldOrNull(type, name);
+    if (found == null) {
+      throw new NoSuchFieldException(name + " on " + type.getName());
+    }
+    return found;
+  }
+
+  private static int turnCount(Database db) throws Exception {
+    Field field = Database.class.getDeclaredField("turns");
+    field.setAccessible(true);
+    synchronized (db) {
+      return ((java.util.Map<?, ?>) field.get(db)).size();
     }
   }
 

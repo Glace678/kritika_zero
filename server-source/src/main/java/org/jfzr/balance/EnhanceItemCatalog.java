@@ -80,7 +80,7 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return false;
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, false);
+    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, true);
     if (meta == null) {
       return isOfficialEnhanceStoneId(itemId);
     }
@@ -104,7 +104,8 @@ public final class EnhanceItemCatalog {
       return ENHANCE_STONE_EFFECTS.contains(meta.effect());
     }
     if (meta.params().containsKey("enhancestone") || meta.params().containsKey("enhancematerial")) {
-      return true;
+      return isTruthyParam(meta.params().get("enhancestone"))
+          || isTruthyParam(meta.params().get("enhancematerial"));
     }
     if (meta.params().containsKey("itempackageid")
         || hasProtectionParam(meta.params())
@@ -125,9 +126,12 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return 0;
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
+    if (!hasItemInfoTable(conn)) {
       return runeBonusBps(itemId);
+    }
+    ItemMeta meta = readItemMeta(conn, itemRowId, itemId);
+    if (meta == null) {
+      return 0;
     }
     if (!isConsumableMeta(meta, targetItemLevel, curEnh, targetPart)) {
       return 0;
@@ -142,8 +146,12 @@ public final class EnhanceItemCatalog {
     if (hasProtectionParam(meta.params()) || meta.params().containsKey("itempackageid")) {
       return 0;
     }
+    int fallbackBps = runeBonusBps(itemId);
+    if (fallbackBps <= 0) {
+      return 0;
+    }
     int sdbBps = parseBonusBps(meta.params());
-    return sdbBps > 0 ? sdbBps : runeBonusBps(itemId);
+    return sdbBps > 0 ? sdbBps : fallbackBps;
   }
 
   public static boolean isProtectionItem(
@@ -157,9 +165,12 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return false;
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
+    if (!hasItemInfoTable(conn)) {
       return isProtectionItem(itemId);
+    }
+    ItemMeta meta = readItemMeta(conn, itemRowId, itemId);
+    if (meta == null) {
+      return false;
     }
     if (!isConsumableMeta(meta, targetItemLevel, curEnh, targetPart)) {
       return false;
@@ -265,28 +276,30 @@ public final class EnhanceItemCatalog {
     return false;
   }
 
+  private static boolean hasItemInfoTable(Connection conn) throws SQLException {
+    return conn != null && TradeModels.tableExists(conn, "ItemInfo");
+  }
+
+  private static ItemMeta readItemMeta(Connection conn, long itemRowId, String itemId)
+      throws SQLException {
+    return readItemMeta(conn, itemRowId, itemId, true);
+  }
+
   private static ItemMeta readItemMeta(
-      Connection conn, long itemRowId, String itemId, boolean fallbackById) throws SQLException {
-    if (conn == null || !TradeModels.tableExists(conn, "ItemInfo")) {
-      return null;
-    }
+      Connection conn, long itemRowId, String itemId, boolean fallbackById)
+      throws SQLException {
     boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
-    boolean useId = hasId && itemId != null;
     String cols = buildMetaColumns(conn);
-    if (itemRowId >= 0) {
-      String where = useId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
-      String idArg = useId ? itemId : null;
-      ItemMeta byRow = queryItemMeta(
-          conn, "SELECT " + cols + " FROM ItemInfo WHERE " + where, true, itemRowId, idArg);
+    if (itemRowId > 0) {
+      ItemMeta byRow = queryItemMetaByRow(conn, cols, itemRowId, itemId, hasId);
       if (byRow != null) {
         return byRow;
       }
     }
-    if (!fallbackById || !useId) {
+    if (!fallbackById || !hasId) {
       return null;
     }
-    return queryItemMeta(
-        conn, "SELECT " + cols + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1", false, -1L, itemId);
+    return queryItemMetaById(conn, cols, itemId);
   }
 
   private static String buildMetaColumns(Connection conn) throws SQLException {
@@ -303,28 +316,38 @@ public final class EnhanceItemCatalog {
     return TradeModels.columnExists(conn, "ItemInfo", column) ? "COALESCE(" + column + ",'')" : "''";
   }
 
-  private static ItemMeta queryItemMeta(
-      Connection conn, String sql, boolean bindRowId, long rowId, String itemId)
+  private static ItemMeta queryItemMetaByRow(
+      Connection conn, String cols, long rowId, String itemId, boolean hasId) throws SQLException {
+    String where = hasId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement("SELECT " + cols + " FROM ItemInfo WHERE " + where)) {
+      ps.setLong(1, rowId);
+      if (hasId) {
+        ps.setString(2, itemId);
+      }
+      return readMetaRow(ps);
+    }
+  }
+
+  private static ItemMeta queryItemMetaById(Connection conn, String cols, String itemId)
       throws SQLException {
+    String sql = "SELECT " + cols + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      int idx = 1;
-      if (bindRowId) {
-        ps.setLong(idx++, rowId);
+      ps.setString(1, itemId);
+      return readMetaRow(ps);
+    }
+  }
+
+  private static ItemMeta readMetaRow(PreparedStatement ps) throws SQLException {
+    try (ResultSet rs = ps.executeQuery()) {
+      if (!rs.next()) {
+        return null;
       }
-      if (itemId != null) {
-        ps.setString(idx, itemId);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new ItemMeta(
-            rs.getString(1).trim().toUpperCase(Locale.ROOT),
-            rs.getString(2).trim(),
-            rs.getString(3).trim().toUpperCase(Locale.ROOT),
-            parseSdbParams(rs.getString(4), rs.getString(5)),
-            rs.getString(6).trim());
-      }
+      return new ItemMeta(
+          rs.getString(1).trim().toUpperCase(Locale.ROOT),
+          rs.getString(2).trim(),
+          rs.getString(3).trim().toUpperCase(Locale.ROOT),
+          parseSdbParams(rs.getString(4), rs.getString(5)),
+          rs.getString(6).trim());
     }
   }
 
@@ -333,7 +356,9 @@ public final class EnhanceItemCatalog {
     if (!meta.equipPart().isEmpty()) {
       return false;
     }
-    if (!meta.tab().isEmpty() && !"CONSUME_TAB".equals(meta.tab())) {
+    if (!meta.tab().isEmpty()
+        && !"CONSUME_TAB".equals(meta.tab())
+        && !"MATERIAL_TAB".equals(meta.tab())) {
       return false;
     }
     if (!matchesRange(meta.levelRange(), targetItemLevel)) {
@@ -357,25 +382,41 @@ public final class EnhanceItemCatalog {
     if (minStr.isBlank() && maxStr.isBlank()) {
       return true;
     }
-    int min = minStr.isBlank() ? 0 : parseNonNegativeInt(minStr);
-    int max = maxStr.isBlank() ? Integer.MAX_VALUE : parseNonNegativeInt(maxStr);
-    if (min < 0 || max < 0) {
+    try {
+      int min = minStr.isEmpty() ? 0 : Integer.parseInt(minStr);
+      int max = maxStr.isEmpty() ? 0 : Integer.parseInt(maxStr);
+      if (min < 0 || max < 0 || (max > 0 && min > max)) {
+        return false;
+      }
+      if (min == 0 && max == 0) {
+        return true;
+      }
+      return curEnh >= min && (max <= 0 || curEnh <= max);
+    } catch (NumberFormatException ex) {
       return false;
     }
-    if (!minStr.isBlank() && !maxStr.isBlank() && min == 0 && max == 0) {
-      return true;
-    }
-    return min <= max && curEnh >= min && curEnh <= max;
   }
 
   private static boolean hasProtectionParam(Map<String, String> params) {
     for (String key : PROTECTION_PARAM_KEYS) {
-      String val = params.get(key);
-      if (val != null && !val.isEmpty() && !"false".equalsIgnoreCase(val) && !"0".equals(val)) {
+      if (isTruthyParam(params.get(key))) {
         return true;
       }
     }
     return false;
+  }
+
+  private static boolean isTruthyParam(String val) {
+    return val != null && !val.isEmpty() && !"false".equalsIgnoreCase(val) && !"0".equals(val);
+  }
+
+  static int rateToBps(String key, double val) {
+    if (!Double.isFinite(val) || val <= 0.0) {
+      return 0;
+    }
+    String normKey = key == null ? "" : key.trim().toLowerCase(Locale.ROOT);
+    double scaled = normKey.endsWith("bps") ? val : val * 100.0;
+    return (int) Math.clamp(Math.round(scaled), 0L, 10000L);
   }
 
   private static int parseBonusBps(Map<String, String> params) {
@@ -385,15 +426,7 @@ public final class EnhanceItemCatalog {
         continue;
       }
       try {
-        double val = Double.parseDouble(raw);
-        if (!Double.isFinite(val) || val <= 0.0) {
-          return 0;
-        }
-        if (key.endsWith("bps") || val > 100.0) {
-          return (int) Math.min(10000L, Math.round(val));
-        }
-        double scaled = val <= 1.0 ? val * 10000.0 : val * 100.0;
-        return (int) Math.min(10000L, Math.round(scaled));
+        return rateToBps(key, Double.parseDouble(raw));
       } catch (NumberFormatException ex) {
         return 0;
       }
@@ -423,26 +456,27 @@ public final class EnhanceItemCatalog {
       return true;
     }
     String cleaned = rawRange.trim();
-    if (cleaned.startsWith("(") && cleaned.endsWith(")")) {
-      cleaned = cleaned.substring(1, cleaned.length() - 1).trim();
+    if ((cleaned.startsWith("(") && cleaned.endsWith(")"))
+        || (cleaned.startsWith("[") && cleaned.endsWith("]"))) {
+      cleaned = cleaned.substring(1, cleaned.length() - 1);
     }
-    String[] parts = cleaned.split("[,~\\-]", -1);
-    if (parts.length == 1) {
-      int exact = parseNonNegativeInt(parts[0]);
-      return exact >= 0 && value == exact;
-    }
+    String[] parts = cleaned.replaceAll("\\s+", "").split("[,~\\-]", -1);
     if (parts.length != 2) {
       return false;
     }
-    int min = parseNonNegativeInt(parts[0]);
-    int max = parseNonNegativeInt(parts[1]);
-    if (min < 0 || max < 0 || min > max) {
+    try {
+      int min = Integer.parseInt(parts[0]);
+      int max = Integer.parseInt(parts[1]);
+      if (min < 0 || max < 0 || (max > 0 && min > max)) {
+        return false;
+      }
+      if (min == 0 && max == 0) {
+        return true;
+      }
+      return value >= min && (max <= 0 || value <= max);
+    } catch (NumberFormatException ex) {
       return false;
     }
-    if (min == 0 && max == 0) {
-      return true;
-    }
-    return value >= min && value <= max;
   }
 
   private static int parseNonNegativeInt(String raw) {
@@ -464,7 +498,7 @@ public final class EnhanceItemCatalog {
       return true;
     }
     if (targetEquipPart == null || targetEquipPart.isBlank()) {
-      return true;
+      return false;
     }
     String normTarget = targetEquipPart.trim().toUpperCase(Locale.ROOT);
     for (String part : allowedPart.split("[,;/]")) {

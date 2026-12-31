@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
@@ -773,6 +774,147 @@ public final class PhaseASecurityRegression {
               Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L
                   && !Phase8GameplayRouter.isAwakeningModeActive(charId, tExpired),
               "clearAwakeningState resets gauge and mode");
+
+          // 5) Linear decay projection + 15s boundary client Activated=0 broadcasts to sender & peer
+          long tDecay0 = tExpired + 1_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tDecay0);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          drainOpcodes(otherPeerCh);
+          long g0 = Phase8GameplayRouter.serverAwakeningGauge(charId, tDecay0);
+          long g5 = Phase8GameplayRouter.serverAwakeningGauge(charId, tDecay0 + 5_000L);
+          long g10 = Phase8GameplayRouter.serverAwakeningGauge(charId, tDecay0 + 10_000L);
+          long g15 =
+              Phase8GameplayRouter.serverAwakeningGauge(
+                  charId, tDecay0 + Phase8GameplayRouter.AWAKENING_MODE_DURATION_MS);
+          check(
+              g0 == 1000L && g0 > g5 && g5 > g10 && g10 > g15 && g15 == 0L,
+              "awakening effective gauge decays monotonically over 15s window");
+
+          long tBoundary = tDecay0 + Phase8GameplayRouter.AWAKENING_MODE_DURATION_MS;
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 0, 1000L, 1L, 0L, 1000L), tBoundary);
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tBoundary),
+              "15s boundary client close converged mode to inactive");
+          List<Integer> boundarySenderOps = drainOpcodes(senderCh);
+          List<Integer> boundaryPeerOps = drainOpcodes(samePeerCh);
+          check(
+              boundarySenderOps.size() == 1 && boundarySenderOps.get(0) == 0x4DF6,
+              "15s boundary client close sent 1x 0x4DF6 to sender");
+          check(
+              boundaryPeerOps.size() == 1 && boundaryPeerOps.get(0) == 0x4DF6,
+              "15s boundary client close broadcast 1x 0x4DF6 to same-stage peer");
+          check(drainOpcodes(otherPeerCh).isEmpty(), "15s boundary close skipped other-stage peer");
+
+          // 6) Real Netty EventLoop scheduled expiry + stale timer token isolation
+          long tSched0 = tBoundary + 1_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tSched0);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          senderCh.advanceTimeBy(7_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              Phase8GameplayRouter.isAwakeningModeActive(charId, tSched0 + 7_000L)
+                  && drainOpcodes(senderCh).isEmpty()
+                  && drainOpcodes(samePeerCh).isEmpty(),
+              "scheduled expiry does not fire before 15s");
+          senderCh.advanceTimeBy(8_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tSched0 + 15_000L),
+              "Netty EventLoop timer automatically converged expired awakening mode");
+          check(
+              drainOpcodes(senderCh).contains(0x4DF6) && drainOpcodes(samePeerCh).contains(0x4DF6),
+              "Netty EventLoop timer broadcast 0x4DF6 close to sender and same-stage peer");
+          check(drainOpcodes(otherPeerCh).isEmpty(), "Netty EventLoop timer skipped other-stage peer");
+
+          // Manual cancel + re-activate must not be closed prematurely by old timer
+          long tReAct1 = tSched0 + 20_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tReAct1);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          senderCh.advanceTimeBy(2_000L, TimeUnit.MILLISECONDS);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx,
+              combatSess,
+              buildDeadlyModePacket(8801, 0, 1000L, 1L, 0L, 1000L),
+              tReAct1 + 2_000L);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          long tReAct2 = tReAct1 + 5_000L;
+          senderCh.advanceTimeBy(3_000L, TimeUnit.MILLISECONDS);
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tReAct2);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          senderCh.advanceTimeBy(11_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              Phase8GameplayRouter.isAwakeningModeActive(charId, tReAct2 + 11_000L)
+                  && drainOpcodes(senderCh).isEmpty()
+                  && drainOpcodes(samePeerCh).isEmpty(),
+              "cancelled/stale timer cannot close newer activation");
+          senderCh.advanceTimeBy(4_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tReAct2 + 15_000L)
+                  && drainOpcodes(senderCh).contains(0x4DF6)
+                  && drainOpcodes(samePeerCh).contains(0x4DF6),
+              "new activation timer converges at its own 15s deadline");
+
+          // 7) Cross-run and village scene changes silently clear state without mis-broadcast
+          long tScene = tReAct2 + 20_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tScene);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          combatSess.dungeonRunId("run-awk-new");
+          senderCh.advanceTimeBy(15_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tScene + 15_000L)
+                  && drainOpcodes(senderCh).isEmpty()
+                  && drainOpcodes(samePeerCh).isEmpty(),
+              "expiry after dungeonRunId change clears state silently without mis-broadcast");
+
+          long tVillage = tScene + 20_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tVillage);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          combatSess.villageEntry(true);
+          senderCh.advanceTimeBy(15_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tVillage + 15_000L)
+                  && drainOpcodes(senderCh).isEmpty()
+                  && drainOpcodes(samePeerCh).isEmpty(),
+              "expiry after returning to village clears state silently without mis-broadcast");
+
+          // 8) onSceneLeave clears awakening state and cancels timer
+          combatSess.villageEntry(false);
+          combatSess.dungeonRunId("run-awk-leave");
+          long tLeave = tVillage + 20_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tLeave);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          Phase8GameplayRouter.onSceneLeave(awkDb, combatSess, tLeave + 1_000L);
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tLeave + 1_000L)
+                  && Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
+              "onSceneLeave clears active awakening state");
         }
       }
     } catch (Exception e) {

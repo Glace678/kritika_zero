@@ -821,9 +821,6 @@ public final class PartyDungeonSync {
       if (existing != null) {
         return existing;
       }
-      if (!run.memberOrder.contains(killerCharId)) {
-        return null;
-      }
       int owner = resolveDropOwner(run, killerCharId);
       boolean ffa = run.lootRule == LootRule.FREE_FOR_ALL;
       assignment = new DropAssignment(dropId, itemId, quantity, owner, run.lootRule, ffa);

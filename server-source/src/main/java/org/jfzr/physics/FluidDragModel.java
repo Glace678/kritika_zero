@@ -10,14 +10,19 @@ public final class FluidDragModel {
 
   public static Vec attenuate(Vec input, double depth, double drag, double seconds) {
     if (input == null
-        || !Double.isFinite(depth + drag + seconds)
+        || !Double.isFinite(depth)
+        || !Double.isFinite(drag)
+        || !Double.isFinite(seconds)
         || depth < 0
         || drag < 0
         || seconds < 0) {
       throw new IllegalArgumentException("fluid input");
     }
 
-    double rate = Math.exp(-drag * Math.min(1.2, depth) * seconds);
+    double rate =
+        (depth == 0 || drag == 0 || seconds == 0)
+            ? 1.0
+            : Math.exp(-drag * Math.min(1.2, depth) * seconds);
     return new Vec(input.x() * rate, input.y() * Math.sqrt(rate), input.z() * rate);
   }
 

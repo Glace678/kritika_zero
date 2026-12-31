@@ -1083,7 +1083,7 @@ public final class P12AllWavesRegression {
       }
     }
     check(replyCount == 372, "expected 372 reply routes, got " + replyCount);
-    check(statefulCount == 113, "expected 113 stateful ack routes, got " + statefulCount);
+    check(statefulCount == 114, "expected 114 stateful ack routes, got " + statefulCount);
     SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(database);
     check(shared != null, "P12WaveRouter wired live shared SqliteWriteBatchEngine");
     check(shared.commits() >= 1L && shared.errors() == 0L, "shared batch engine 0 errors");
@@ -1782,8 +1782,13 @@ public final class P12AllWavesRegression {
         "0x1E9B EventPresentReady i64+u32 decoded");
 
     byte[] stageBody = new PacketWriter().u32(101).bytes(RoleListBuilder.wstr("Sector02")).u32(2).toByteArray();
-    P12WaveRouter.dispatch(
-        database, clientSession, new Packet(P12CombatStageService.OP_JOIN_TEST_STAGE, stageBody), p -> {});
+    System.setProperty("jfzr.stage.allowTestCommands", "true");
+    try {
+      P12WaveRouter.dispatch(
+          database, clientSession, new Packet(P12CombatStageService.OP_JOIN_TEST_STAGE, stageBody), p -> {});
+    } finally {
+      System.clearProperty("jfzr.stage.allowTestCommands");
+    }
     check(
         "Sector02".equals(stateDao.loadProgressionValue(clientSession.characterId(), "last_test_stage", "")),
         "0xACDF JoinTestStage offset-4 SectorId decoded");
@@ -1968,7 +1973,7 @@ public final class P12AllWavesRegression {
       totalDispatched += future.get();
     }
     pool.shutdown();
-    check(totalDispatched == 485 * 4, "all 1940 concurrent fuzz cases passed cleanly");
+    check(totalDispatched == 486 * 4, "all 1944 concurrent fuzz cases passed cleanly");
     SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(database);
     check(shared != null && shared.errors() == 0L, "shared WAL engine 0 errors under 8-thread fuzz");
   }

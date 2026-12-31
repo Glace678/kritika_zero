@@ -128,6 +128,7 @@ public final class BattlePassRoyalAndReturnRegression {
     testPutSyncBattlePassOverridesAppendsPushPackets();
     testRoyalActivationBindsActiveSeasonAndRejectsNoActiveSeason();
     testCrossSeasonEntitlementIsolationRepurchaseAndInactiveSeasonPurchaseReject();
+    testCrossSeasonEntitlementAndDailyPointsIsolation();
   }
 
   private void testUnpaidRoyalRejected() throws Exception {
@@ -660,10 +661,11 @@ public final class BattlePassRoyalAndReturnRegression {
 
   private void testDailyPointsAutoAdvanceAndSyncPush() throws Exception {
     ensureDailyMissionTable();
-    insertDailyMission(115L, "daily_a", "2026-12-29", 1_700_000_000L, 1_700_000_100L, 200);
-    insertDailyMission(115L, "daily_b", "2026-12-29", 1_700_000_000L, 1_700_000_200L, 150);
-    insertDailyMission(115L, "daily_unclaimed_null", "2026-12-29", 1_700_000_000L, null, 500);
-    insertDailyMission(115L, "daily_unclaimed_zero", "2026-12-29", 1_700_000_000L, 0L, 400);
+    long nowSec = System.currentTimeMillis() / 1000L;
+    insertDailyMission(115L, "daily_a", "2026-12-29", nowSec, nowSec + 10L, 200);
+    insertDailyMission(115L, "daily_b", "2026-12-29", nowSec, nowSec + 20L, 150);
+    insertDailyMission(115L, "daily_unclaimed_null", "2026-12-29", nowSec, null, 500);
+    insertDailyMission(115L, "daily_unclaimed_zero", "2026-12-29", nowSec, 0L, 400);
 
     Session player = offlineSession(115, 1015);
     long goldBefore = queryGold(115);
@@ -751,8 +753,9 @@ public final class BattlePassRoyalAndReturnRegression {
 
   private void testDailySyncMonotonicNonRegression() throws Exception {
     ensureDailyMissionTable();
+    long nowSec = System.currentTimeMillis() / 1000L;
     BattlePassRewardService.advanceProgress(dao, 117, BattlePassRewardService.DEFAULT_SEASON, 10);
-    insertDailyMission(117L, "daily_m1", "2026-12-29", 1_700_000_000L, 1_700_000_400L, 200);
+    insertDailyMission(117L, "daily_m1", "2026-12-29", nowSec, nowSec + 40L, 200);
     BattlePassRewardService.DailySyncResult synced =
         BattlePassRewardService.syncProgressFromDailyTodo(dao, 117L, null);
     check(
@@ -1147,6 +1150,127 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows("SELECT count(*) FROM battle_pass_progress WHERE character_id=125") == 0,
         "inactive-season 0xE58D writes no battle_pass_progress row");
+  }
+
+  private void testCrossSeasonEntitlementAndDailyPointsIsolation() throws Exception {
+    ensureDailyMissionTable();
+    long nowSec = System.currentTimeMillis() / 1000L;
+    long nowMillis = nowSec * 1000L;
+
+    BattlePassRewardService.configureSeason(dao, "S1", true, 50, 2);
+    BattlePassRewardService.configureSeason(dao, "S2", false, 50, 2);
+    execUpdate(
+        "UPDATE battle_pass_season SET started_at=?, ends_at=" + (nowSec + 86_400L)
+            + " WHERE season_id='S1'",
+        nowSec - 7_200L);
+
+    Session veteran = offlineSession(124, 1024);
+    dao.grantEntitlement(124, "battle_pass:S1:8001", 1, nowMillis + 86_400_000L);
+    dao.grantEntitlement(124, "battle_pass:8002", 1, 0L);
+    insertDailyMission(124L, "s1_daily_hist", "2026-12-28", nowSec - 3_700L, nowSec - 3_600L, 5000);
+
+    BattlePassRewardService.configureSeason(dao, "S1", false, 50, 2);
+    BattlePassRewardService.configureSeason(dao, "S2", true, 50, 2);
+    execUpdate(
+        "UPDATE battle_pass_season SET started_at=?, ends_at=" + (nowSec + 86_400L)
+            + " WHERE season_id='S2'",
+        nowSec - 60L);
+
+    long goldBefore = queryGold(124);
+    long stonesBefore =
+        countRows(
+            "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+                + "WHERE character_id=124 AND item_id='Event_Bind_EnhanceStone'");
+
+    Map<String, Object> crossRoyal = decodeSingleReply(veteran, OP_ROYAL, EMPTY);
+    check(intVal(crossRoyal, "Result") == 1, "S1/unscoped entitlement must not unlock S2 0xF250");
+    check(longVal(crossRoyal, "RoyalPlayerSerial") == 0L, "cross-season 0xF250 RoyalPlayerSerial=0");
+    check(
+        countRows(
+                "SELECT count(*) FROM battle_pass_progress "
+                    + "WHERE character_id=124 AND season_id='S2' AND royal_unlocked=1")
+            == 0,
+        "cross-season 0xF250 must not unlock S2 paid grade");
+
+    byte[] paidStep50 = new PacketWriter().u32(2).u32(50).toByteArray();
+    Map<String, Object> crossPaid = invokeDirect(veteran, 124, OP_REWARD, paidStep50);
+    check(
+        intVal(crossPaid, "Result") == BattlePassRewardService.RESULT_GRADE_LOCKED
+            && Boolean.FALSE.equals(crossPaid.get("RewardGranted")),
+        "S1 entitlement must return RESULT_GRADE_LOCKED on S2 grade=2 step=50");
+
+    byte[] freeStep1 = new PacketWriter().u32(1).u32(1).toByteArray();
+    Map<String, Object> crossFree = invokeDirect(veteran, 124, OP_REWARD, freeStep1);
+    check(
+        intVal(crossFree, "Result") == BattlePassRewardService.RESULT_STEP_LOCKED
+            && Boolean.FALSE.equals(crossFree.get("RewardGranted")),
+        "S1 daily points must not advance S2 step (RESULT_STEP_LOCKED on grade=1 step=1)");
+    check(
+        countRows(
+                "SELECT COALESCE(MAX(unlocked_step),0) FROM battle_pass_progress "
+                    + "WHERE character_id=124 AND season_id='S2'")
+            == 0,
+        "S2 unlocked_step must remain 0 after cross-season sync");
+    check(queryGold(124) == goldBefore, "cross-season rejections leave gold unchanged");
+    check(
+        countRows(
+                "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+                    + "WHERE character_id=124 AND item_id='Event_Bind_EnhanceStone'")
+            == stonesBefore,
+        "cross-season rejections leave enhance stones unchanged");
+
+    byte[] buyBody = new PacketWriter().u32(9099).toByteArray();
+    Map<String, Object> buyOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(
+        dao,
+        124,
+        veteran,
+        "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody),
+        buyOut);
+    check(Integer.valueOf(9099).equals(buyOut.get("OidProduct")), "S2 0xE58D purchase succeeds");
+    check(
+        countRows(
+                "SELECT count(*) FROM p12_cashshop_entitlement "
+                    + "WHERE character_id=124 AND product_key='battle_pass:S2:9099' "
+                    + "AND expires_at > " + nowMillis)
+            == 1,
+        "S2 0xE58D writes battle_pass:S2:9099 with future expires_at");
+
+    insertDailyMission(124L, "s2_daily_new", "2026-12-30", nowSec, nowSec + 10L, 100);
+    BattlePassRewardService.configureSeason(dao, "S2", true, 50, 2);
+    check(
+        countRows("SELECT started_at FROM battle_pass_season WHERE season_id='S2'")
+            == nowSec - 60L,
+        "configureSeason ON CONFLICT preserves existing started_at");
+
+    Map<String, Object> s2Royal = decodeSingleReply(veteran, OP_ROYAL, EMPTY);
+    check(intVal(s2Royal, "Result") == 0, "0xF250 succeeds after S2 purchase");
+    byte[] paidStep1 = new PacketWriter().u32(2).u32(1).toByteArray();
+    Map<String, Object> s2Paid = invokeDirect(veteran, 124, OP_REWARD, paidStep1);
+    check(
+        intVal(s2Paid, "Result") == BattlePassRewardService.RESULT_OK
+            && Boolean.TRUE.equals(s2Paid.get("RewardGranted")),
+        "0x9ECF(grade=2, step=1) succeeds after S2 purchase and S2 daily mission");
+    check(queryGold(124) > goldBefore, "S2 legitimate paid claim credits gold");
+
+    BattlePassRewardService.configureSeason(dao, "S2", false, 50, 2);
+    Session noSeasonBuyer = offlineSession(125, 1025);
+    long cashBefore = countRows("SELECT cash_point FROM account WHERE id=125");
+    Map<String, Object> inactiveBuyOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(
+        dao,
+        125,
+        noSeasonBuyer,
+        "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody),
+        inactiveBuyOut);
+    check(
+        intVal(inactiveBuyOut, "Result") == 1 && intVal(inactiveBuyOut, "OidProduct") == 0,
+        "0xE58D rejects purchase when no season is active");
+    check(
+        countRows("SELECT cash_point FROM account WHERE id=125") == cashBefore,
+        "inactive season 0xE58D does not deduct cash_point");
   }
 
   private void execUpdate(String sql, Long longParam) throws Exception {

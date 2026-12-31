@@ -26,6 +26,7 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.ContractAndLuckyService.ActionResult;
 import org.jfzr.feature.ContractAndLuckyService.LuckyRankRow;
@@ -205,13 +206,20 @@ final class ContractLuckyEngine {
   private static ActionResult handleEventExpired(
       Database db, int characterId, long nowEpoch, long nowMillis) throws SQLException {
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      LuckyConfig cfg = loadActiveLuckyConfig(conn);
+      if (cfg == null) {
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("EventActive", false);
+        fields.put("ExpiredRoundId", 0);
+        return new ActionResult(true, "expired", fields);
+      }
       ContractAndLuckySchema.ensure(conn);
       ensureLuckyStateRow(conn, characterId, nowEpoch);
       boolean hasWindow = hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
       boolean windowOpen = !hasWindow
           || P12EventConfigStore.isEventActiveInTx(
               conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, nowMillis);
-      LuckyConfig cfg = windowOpen ? resolveLuckyConfig(conn, hasWindow) : loadActiveLuckyConfig(conn);
+      cfg = windowOpen ? resolveLuckyConfig(conn, hasWindow) : cfg;
       int expiredRound = cfg != null ? cfg.roundId() : -1;
       int currentActive = readInt(conn, "SELECT event_active FROM e2_lucky_state WHERE character_id=?", characterId);
       int prevExpiredRound = readInt(
@@ -785,27 +793,84 @@ final class ContractLuckyEngine {
       recordRewardLedgerInTx(conn, characterId, roundId, opcode, drawnNumber, reward, "LEDGER_ONLY", nowEpoch);
       return List.of();
     }
-    try {
-      List<FeatureDb.InventoryChange> granted =
-          RewardInventory.give(conn, characterId, reward.itemId(), reward.quantity());
-      recordRewardLedgerInTx(
-          conn, characterId, roundId, opcode, drawnNumber, reward, "REWARD_INVENTORY", nowEpoch);
-      return granted;
-    } catch (RewardInventory.Full full) {
-      return handleInventoryFullFallbackInTx(conn, characterId, roundId, opcode, drawnNumber, reward, meta, nowEpoch);
-    } catch (SQLException sqlFailure) {
-      throw sqlFailure;
-    } catch (Exception failure) {
-      throw new SQLException("RewardInventory grant failed for " + reward.itemId(), failure);
+    if (hasItemDefinitionInTx(conn, reward.itemId())) {
+      try {
+        List<FeatureDb.InventoryChange> granted =
+            RewardInventory.give(conn, characterId, reward.itemId(), reward.quantity());
+        recordLuckyRewardGrantInTx(conn, characterId, roundId, opcode, drawnNumber, granted, true);
+        recordRewardLedgerInTx(
+            conn, characterId, roundId, opcode, drawnNumber, reward, "REWARD_INVENTORY", nowEpoch);
+        return granted;
+      } catch (RewardInventory.Full full) {
+        return handleInventoryFullFallbackInTx(conn, characterId, roundId, opcode, drawnNumber, reward, meta, nowEpoch);
+      } catch (SQLException sqlFailure) {
+        throw sqlFailure;
+      } catch (Exception failure) {
+        throw new SQLException("RewardInventory grant failed for " + reward.itemId(), failure);
+      }
+    }
+    StockInventoryTransactions.GrantedItem grantedItem =
+        StockInventoryTransactions.grantInventoryItemWithSlotInTx(
+            conn, characterId, reward.itemId(), meta.rowId(), "RARE", reward.quantity());
+    FeatureDb.InvRow invRow = new FeatureDb.InvRow(
+        grantedItem.uid(), grantedItem.slot(), grantedItem.tab(), meta.rowId(),
+        reward.itemId(), reward.quantity(), false, null);
+    List<FeatureDb.InventoryChange> granted =
+        List.of(new FeatureDb.InventoryChange(invRow, reward.quantity()));
+    recordLuckyRewardGrantInTx(conn, characterId, roundId, opcode, drawnNumber, granted, false);
+    recordRewardLedgerInTx(
+        conn, characterId, roundId, opcode, drawnNumber, reward, "STOCK_INVENTORY", nowEpoch);
+    return granted;
+  }
+
+  private static boolean hasItemDefinitionInTx(Connection conn, String itemId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "ItemInfo")
+        || !TradeModels.tableExists(conn, "inventory_tab_map")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM ItemInfo i JOIN inventory_tab_map m ON m.code = i.InventoryTab"
+        + " AND m.code <> 'PENDING' WHERE i.Id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 
-  private static List<FeatureDb.InventoryChange> handleInventoryFullFallbackInTx(
+  private static void recordLuckyRewardGrantInTx(
       Connection conn,
       int characterId,
       int roundId,
       int opcode,
       long drawnNumber,
+      List<FeatureDb.InventoryChange> granted,
+      boolean rowIdBased)
+      throws SQLException {
+    if (granted.isEmpty()
+        || !UnifiedGameLedgerRepository.enabled()
+        || !StockIdentity.hasIdentityColumns(conn)) {
+      return;
+    }
+    String requestKey = "lucky:reward:" + characterId + ":" + roundId + ":" + drawnNumber
+        + ":" + LUCKY_LEDGER_SEQ.incrementAndGet();
+    var ledger = new UnifiedGameLedgerRepository(conn, opcode, requestKey);
+    for (FeatureDb.InventoryChange change : granted) {
+      FeatureDb.InvRow row = change.item();
+      long uid = rowIdBased ? StockIdentity.owned(conn, characterId, row.id()) : row.id();
+      StockIdentity.assertStack(conn, characterId, uid, row.itemId(), row.count());
+      ledger.grant(
+          characterId,
+          LUCKY_LEDGER_SINK,
+          UnifiedGameLedgerRepository.item(row.itemId()),
+          uid,
+          change.added(),
+          row.count());
+    }
+  }
+
+  private static List<FeatureDb.InventoryChange> handleInventoryFullFallbackInTx(
+      Connection conn, int characterId, int roundId, int opcode, long drawnNumber,
       RewardSpec reward,
       ItemMeta meta,
       long nowEpoch)
@@ -988,15 +1053,7 @@ final class ContractLuckyEngine {
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next()) {
             int expiredRound = rs.getInt(1);
-            if (expiredRound == -1 || expiredRound == roundId) {
-              return true;
-            }
-            if (expiredRound > 0 && roundId > expiredRound) {
-              return false;
-            }
-            if (expiredRound > 0 && roundId < expiredRound) {
-              return true;
-            }
+            return expiredRound > 0 && expiredRound == roundId;
           }
         }
       }

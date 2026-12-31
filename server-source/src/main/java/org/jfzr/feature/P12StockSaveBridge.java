@@ -34,6 +34,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 public final class P12StockSaveBridge {
   public static final String STOCK_SYNC_FLAG = "jfzr.p12.stockSync";
   public static final String STOCK_GOLD_SYNC_KEY = "_p12StockGoldSync";
+  public static final String STOCK_CASH_SYNC_KEY = "_p12StockCashSync";
   public static final String STOCK_INVENTORY_SYNC_KEY = "_p12StockInventorySync";
   public static final String STOCK_ITEMS_SYNC_KEY = "_p12StockItemsSync";
   public static final String PROGRESSION_SYNC_KEY = "_p12ProgressionSync";

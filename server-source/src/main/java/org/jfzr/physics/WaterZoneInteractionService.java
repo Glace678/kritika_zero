@@ -71,15 +71,29 @@ public final class WaterZoneInteractionService {
             && d.x() == a.x()
             && c.x() > a.x()
             && c.z() > a.z()) {
-          double u = (p.x() - a.x()) / (c.x() - a.x()), v = (p.z() - a.z()) / (c.z() - a.z());
+          double u = Math.clamp((p.x() - a.x()) / (c.x() - a.x()), 0.0, 1.0);
+          double v = Math.clamp((p.z() - a.z()) / (c.z() - a.z()), 0.0, 1.0);
           return (1 - v) * ((1 - u) * a.y() + u * b.y()) + v * ((1 - u) * d.y() + u * c.y());
         }
       }
-      double numerator = 0, denominator = 0;
-      for (Vec v : vertices) {
-        double d = Math.max(1e-10, Math.pow(v.x() - p.x(), 2) + Math.pow(v.z() - p.z(), 2));
-        numerator += v.y() / d;
-        denominator += 1 / d;
+      int count = vertices.size();
+      double[] dists = new double[count];
+      double maxDist = 0.0;
+      for (int i = 0; i < count; i++) {
+        Vec v = vertices.get(i);
+        double dist = Math.hypot(v.x() - p.x(), v.z() - p.z());
+        if (dist <= 1e-5) {
+          return v.y();
+        }
+        dists[i] = dist;
+        maxDist = Math.max(maxDist, dist);
+      }
+      double numerator = 0.0, denominator = 0.0;
+      for (int i = 0; i < count; i++) {
+        double norm = dists[i] / maxDist;
+        double weight = 1.0 / Math.max(1e-10, norm * norm);
+        numerator += vertices.get(i).y() * weight;
+        denominator += weight;
       }
       return numerator / denominator;
     }

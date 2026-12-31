@@ -70,12 +70,25 @@ public final class PromotionTrialSync {
       String stage = clientSession.currentStage();
       String questNpcId = clientSession.questNpcId(currentRequest.master());
       if (clientSession.villageEntry()
+          || clientSession.characterId() <= 0
           || !clientSession.isTrialMentor(currentRequest.master())
           || !new CharacterPromotionDao(gameContext.database())
-              .summonAllowed(stage, questNpcId, currentRequest.npc())) {
+              .summonAllowed(stage, questNpcId, currentRequest.npc())
+          || !new CharacterPromotionDao(gameContext.database())
+              .canSummonTrialTrainer(
+                  clientSession.characterId(),
+                  clientSession.currentStage(),
+                  questNpcId,
+                  currentRequest.npc())) {
         logger.warn(
-            "[promotion] Reject scripted NPC stage={} master={} npc={}",
-            new Object[] {stage, questNpcId, currentRequest.npc()});
+            "[promotion] Reject scripted NPC characterId={} stage={} master={} mentor={} npc={}",
+            new Object[] {
+              clientSession.characterId(),
+              clientSession.currentStage(),
+              currentRequest.master(),
+              questNpcId,
+              currentRequest.npc()
+            });
         return;
       }
 

@@ -366,11 +366,14 @@ final class PartyDirectoryOps {
     List<Session> candidates = new ArrayList<>();
     synchronized (state) {
       for (Session candidate : state.sessions.byStage(Stage.GAME)) {
-        if (!PartyState.isActiveGameSession(candidate) || candidate.characterId() == requesterCharId) {
+        if (!PartyState.isActiveGameSession(candidate)
+            || candidate.characterId() == requesterCharId
+            || state.byMember.containsKey(candidate.characterId())) {
           continue;
         }
-        if (!state.byMember.containsKey(candidate.characterId())) {
-          candidates.add(candidate);
+        candidates.add(candidate);
+        if (candidates.size() >= PartyModels.MAX_INVITE_CANDIDATES) {
+          break;
         }
       }
     }

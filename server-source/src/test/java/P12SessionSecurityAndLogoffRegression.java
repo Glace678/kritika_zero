@@ -312,6 +312,31 @@ public final class P12SessionSecurityAndLogoffRegression {
       Map<String, Object> replay =
           dispatchAndDecode(db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, key3Body);
       check(((Number) replay.get("Result")).intValue() != 0, "replaying consumed captcha fails closed");
+
+      // 7. Per-character clearCaptchaState releases target character without affecting others.
+      Packet reissued402 = P12EventSessionService.issueCaptchaChallenge(dao, 402);
+      String reissuedKey402 =
+          String.valueOf(
+              P12BinaryWireCodec.decodeS2c(
+                      P12EventSessionService.OP_ISSUE_CAPTCHA, reissued402.body())
+                  .get("Key"));
+      P12EventSessionService.issueCaptchaChallenge(dao, 404);
+      check(P12EventSessionService.hasPendingCaptcha(402), "char 402 has pending captcha before clear");
+      check(P12EventSessionService.hasPendingCaptcha(404), "char 404 has pending captcha before clear");
+      P12EventSessionService.clearCaptchaState(0);
+      P12EventSessionService.clearCaptchaState(-1);
+      check(P12EventSessionService.hasPendingCaptcha(402), "clearCaptchaState(<=0) is no-op for 402");
+      check(P12EventSessionService.hasPendingCaptcha(404), "clearCaptchaState(<=0) is no-op for 404");
+      P12EventSessionService.clearCaptchaState(402);
+      check(!P12EventSessionService.hasPendingCaptcha(402), "clearCaptchaState(402) clears pending captcha");
+      check(P12EventSessionService.hasPendingCaptcha(404), "clearCaptchaState(402) preserves char 404");
+      byte[] clearedKeyBody =
+          new PacketWriter().bytes(RoleListBuilder.wstr(reissuedKey402)).toByteArray();
+      Map<String, Object> afterClear =
+          dispatchAndDecode(db, actor, P12EventSessionService.OP_VALIDATE_CAPTCHA, clearedKeyBody);
+      check(((Number) afterClear.get("Result")).intValue() != 0, "cleared captcha fails closed on 0xABA7");
+      P12EventSessionService.clearCaptchaState(404);
+      check(!P12EventSessionService.hasPendingCaptcha(404), "clearCaptchaState(404) clears char 404");
     } finally {
       P12EventSessionService.setCaptchaClockForTest(null);
       P12EventSessionService.clearCaptchaStateForTest();

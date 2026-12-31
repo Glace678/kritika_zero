@@ -25,8 +25,8 @@ final class ClassSkillSlots {
     try (Connection connection = this.db.open();
         PreparedStatement findCharacterSkill =
             connection.prepareStatement(
-                "SELECT skill_id FROM character_skill WHERE character_id = ? AND slot_order IS"
-                    + " NOT NULL ORDER BY slot_order, skill_id"); ) {
+                "SELECT skill_id FROM character_skill WHERE character_id = ? AND level > 0"
+                    + " AND slot_order IS NOT NULL ORDER BY slot_order, skill_id"); ) {
       findCharacterSkill.setLong(1, slotOrderSkillsId);
 
       try (ResultSet rows = findCharacterSkill.executeQuery()) {
@@ -42,7 +42,11 @@ final class ClassSkillSlots {
   }
 
   void setSlotOrder(long setSlotOrderId, String setSlotOrderKey, int setSlotOrderIndex) {
-    if (setSlotOrderKey == null || setSlotOrderKey.isBlank() || setSlotOrderIndex > 32) {
+    if (setSlotOrderId <= 0
+        || setSlotOrderKey == null
+        || setSlotOrderKey.isBlank()
+        || setSlotOrderIndex < 0
+        || setSlotOrderIndex > 32) {
       return;
     }
     Integer number = setSlotOrderIndex >= 1 ? setSlotOrderIndex : null;
@@ -54,7 +58,7 @@ final class ClassSkillSlots {
         SkillSlotState targetSkill =
             readTargetSkillSlot(connection, setSlotOrderId, setSlotOrderKey);
         if (targetSkill == null || targetSkill.level() <= 0) {
-          tx.execute("COMMIT");
+          tx.execute("ROLLBACK");
           return;
         }
         Integer currentNumber = targetSkill.slotOrder();
@@ -67,6 +71,7 @@ final class ClassSkillSlots {
           updateCharacterSkill.setString(2, setSlotOrderKey);
           updateCharacterSkill.executeUpdate();
         }
+        clearTargetSlot(connection, setSlotOrderId, setSlotOrderKey);
 
         if (text != null) {
           this.applySlot(connection, setSlotOrderId, text, currentNumber);
@@ -90,6 +95,18 @@ final class ClassSkillSlots {
     }
   }
 
+  private static void clearTargetSlot(
+      Connection connection, long characterId, String skillId) throws SQLException {
+    try (PreparedStatement updateCharacterSkill =
+        connection.prepareStatement(
+            "UPDATE character_skill SET slot_order = NULL WHERE character_id = ? AND"
+                + " skill_id = ? AND level > 0")) {
+      updateCharacterSkill.setLong(1, characterId);
+      updateCharacterSkill.setString(2, skillId);
+      updateCharacterSkill.executeUpdate();
+    }
+  }
+
   private void applySlot(
       Connection connection, long applySlotId, String applySlotKey, Integer number)
       throws SQLException {
@@ -106,7 +123,7 @@ final class ClassSkillSlots {
       try (PreparedStatement currentUpdateCharacterSkill =
           connection.prepareStatement(
               "UPDATE character_skill SET slot_order = ?, updated_at = CURRENT_TIMESTAMP WHERE"
-                  + " character_id = ? AND skill_id = ?")) {
+                  + " character_id = ? AND skill_id = ? AND level > 0")) {
         currentUpdateCharacterSkill.setInt(1, number);
         currentUpdateCharacterSkill.setLong(2, applySlotId);
         currentUpdateCharacterSkill.setString(3, applySlotKey);
@@ -152,7 +169,7 @@ final class ClassSkillSlots {
         PreparedStatement findCharacterSkill =
             connection.prepareStatement(
                 "SELECT slot_order, skill_id FROM character_skill WHERE character_id = ? AND"
-                    + " slot_order IS NOT NULL ORDER BY slot_order"); ) {
+                    + " level > 0 AND slot_order IS NOT NULL ORDER BY slot_order"); ) {
       findCharacterSkill.setLong(1, slotOrderMapId);
 
       try (ResultSet rows = findCharacterSkill.executeQuery()) {
@@ -233,8 +250,8 @@ final class ClassSkillSlots {
     if (number != null) {
       try (PreparedStatement currentFindCharacterSkill =
           connection.prepareStatement(
-              "SELECT skill_id FROM character_skill WHERE character_id = ? AND slot_order ="
-                  + " ? AND skill_id <> ?")) {
+              "SELECT skill_id FROM character_skill WHERE character_id = ? AND level > 0 AND"
+                  + " slot_order = ? AND skill_id <> ?")) {
         currentFindCharacterSkill.setLong(1, setSlotOrderId);
         currentFindCharacterSkill.setInt(2, number);
         currentFindCharacterSkill.setString(3, setSlotOrderKey);
@@ -257,8 +274,7 @@ final class ClassSkillSlots {
       throws java.sql.SQLException {
     try (PreparedStatement findCharacterSkill =
         connection.prepareStatement(
-            "SELECT slot_order, level FROM character_skill WHERE character_id = ? AND skill_id"
-                + " = ?")) {
+            "SELECT slot_order, level FROM character_skill WHERE character_id = ? AND skill_id = ? AND level > 0")) {
       findCharacterSkill.setLong(1, setSlotOrderId);
       findCharacterSkill.setString(2, setSlotOrderKey);
 

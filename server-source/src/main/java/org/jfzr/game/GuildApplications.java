@@ -250,7 +250,8 @@ final class GuildApplications {
     var reviewer = dao.members(guild.oid()).stream()
         .filter(member -> member.character() == clientSession.characterId())
         .findFirst().orElse(null);
-    if (reviewer == null || !List.of("MASTER", "MANAGER").contains(reviewer.grade())) {
+    if (reviewer == null
+        || !dao.hasAuthority(guild.oid(), reviewer.grade(), GuildDao.AUTH_KEY_RECRUIT)) {
       sendApplicants(clientSession, 1L, List.of());
       return;
     }
@@ -272,7 +273,7 @@ final class GuildApplications {
   private void notifyApplicants(GuildDao.Guild inputGuild) {
     var reviewers = new HashSet<Long>();
     for (GuildDao.Member member : this.dao.members(inputGuild.oid())) {
-      if ("MASTER".equals(member.grade()) || "MANAGER".equals(member.grade())) {
+      if (this.dao.hasAuthority(inputGuild.oid(), member.grade(), GuildDao.AUTH_KEY_RECRUIT)) {
         reviewers.add(member.character());
       }
     }

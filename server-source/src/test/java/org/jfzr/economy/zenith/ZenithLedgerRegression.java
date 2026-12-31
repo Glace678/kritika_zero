@@ -43,6 +43,11 @@ import java.util.ArrayList;
 import java.util.concurrent.Future;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12PetTransformBridge;
+import org.jfzr.feature.PetAndServantLifecycleService;
+import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
+import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
+import org.jfzr.feature.PetAndServantLifecycleService.TransformRules;
 
 public final class ZenithLedgerRegression {
   private static final String JOURNAL = "SELECT count(*) FROM economy_double_entry_journal";
@@ -77,14 +82,16 @@ public final class ZenithLedgerRegression {
       tradeWireConfirmVersion(fx);
       immutable(fx);
       bettingAndJewelLedger(fx);
+      petTransformLedger(fx);
       fx.audit();
       int metadataChecks = fallbackMetadataMigration();
       int exchangeChecks = cashExchangePartialExpiryAndAtomicity();
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
       int cashStorageChecks = cashShopAndStorageLedger();
       int nonSoloChecks = nonSoloFourModulesAndLedgerGaps();
-      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloChecks,
+      int luckyLedgerChecks = luckyRewardLedgerAndShopSaleClosure();
+      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}\n",
+          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloChecks + luckyLedgerChecks,
           fx.value(JOURNAL));
     }
   }
@@ -2330,5 +2337,201 @@ public final class ZenithLedgerRegression {
       }
     }
     return checks;
+  }
+
+  private static void petTransformLedger(LedgerFixture fx) throws Exception {
+    long petSerial = 990001L;
+    String mat = "Pet_Ledger_Stone";
+    fx.exec("INSERT OR IGNORE INTO ItemInfo(row_id,Id,InventoryTab) VALUES (99,'Pet_Ledger_Stone','MATERIAL_TAB')");
+    LifecycleRules rules =
+        new LifecycleRules(
+            5,
+            List.of(100L, 200L, 300L, 400L),
+            100,
+            80,
+            2,
+            java.util.Map.of(1, new EvolveRule(1, 2, mat, 2, 1000L)),
+            new TransformRules(
+                mat, 1, 600L,
+                mat, 1, 400L,
+                mat, 1, 200L,
+                mat, 1, 500L,
+                50, 150));
+    PetAndServantLifecycleService.ensureSchema(fx.db);
+    PetAndServantLifecycleService lifecycle = new PetAndServantLifecycleService(fx.db, rules);
+    lifecycle.hatchOrAdoptPet(1, petSerial, "Pet_Ledger_Wolf", 80, 100, "Shape_Ledger_Orig");
+    lifecycle.addExperience(1, petSerial, 150L);
+
+    P12PetTransformBridge.setRulesForTest(rules);
+    P12PetTransformBridge.setPercentageRollerForTest((min, max) -> 125);
+    try {
+      long goldStart = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long expiredRow = fx.insert(1, 8, 25, 990101L, 99, 5);
+      fx.exec("UPDATE character_inventory SET expire_time='2000-01-01 00:00:00' WHERE id=?", expiredRow);
+
+      // Expired material must be rejected with 0 ledger rows written
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_EVOLVE_PET,
+                  P12PetTransformBridge.encodeEvolvePetRequest(petSerial, "Shape_Ledger_Stage1"))
+              == 1,
+          "expired material rejected on pet evolve");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xF6D6") == 0,
+          "rejected pet evolve wrote 0 journal rows");
+      fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldStart, "gold intact on evolve reject");
+
+      // Valid non-expired material stacks
+      long stack1 = fx.insert(1, 8, 26, 990102L, 99, 2);
+      long stack2 = fx.insert(1, 8, 27, 990103L, 99, 3);
+      fx.check(stack1 > 0 && stack2 > 0, "seeded valid pet transform material stacks");
+
+      // 0xF6D6 evolve: 1000 gold + 2 material (deletes stack1) -> 4 journal rows
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_EVOLVE_PET,
+                  P12PetTransformBridge.encodeEvolvePetRequest(petSerial, "Shape_Ledger_Stage1"))
+              == 0,
+          "valid pet evolve committed");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xF6D6") == 4,
+          "pet evolve wrote 4 balanced double-entry journal rows (gold + material)");
+      fx.check(
+          fx.value("SELECT gold FROM game_character WHERE id=1") == goldStart - 1000L,
+          "pet evolve deducted 1000 gold");
+
+      // 0x27CF change shape: 400 gold + 1 material -> 4 journal rows
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+                  P12PetTransformBridge.encodeChangePetShapeRequest(petSerial, "Shape_Ledger_Aura"))
+              == 0,
+          "valid pet shape change committed");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0x27CF") == 4,
+          "pet shape change wrote 4 balanced double-entry journal rows");
+
+      // 0xB1D5 stat reroll: 500 gold + 1 material -> 4 journal rows
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+                  P12PetTransformBridge.encodeChangePetStatPctRequest(petSerial))
+              == 0,
+          "valid pet stat reroll committed");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xB1D5") == 4,
+          "pet stat reroll wrote 4 balanced double-entry journal rows");
+      fx.check(
+          fx.value("SELECT gold FROM game_character WHERE id=1") == goldStart - 1900L,
+          "total 1900 gold deducted across pet evolve + shape + reroll");
+      fx.check(
+          fx.value("SELECT stack_count FROM character_inventory WHERE id=?", expiredRow) == 5,
+          "expired stack untouched across all pet transforms");
+      fx.check(
+          fx.value("SELECT stack_count FROM character_inventory WHERE id=?", stack2) == 1,
+          "valid stack2 reduced from 3 to 1");
+      fx.check(
+          fx.value(
+                  "SELECT balance FROM economy_system_account WHERE account='system:pet_transform' AND asset='GOLD'")
+              == 1900L,
+          "system:pet_transform GOLD sink balanced at 1900");
+      fx.check(
+          fx.value(
+                  "SELECT balance FROM economy_system_account WHERE account='system:pet_transform' AND asset=?",
+                  UnifiedGameLedgerRepository.item(mat))
+              == 4L,
+          "system:pet_transform material sink balanced at 4");
+    } finally {
+      P12PetTransformBridge.resetRulesForTest();
+      P12PetTransformBridge.resetPercentageRollerForTest();
+    }
+  }
+
+  private static int luckyRewardLedgerAndShopSaleClosure() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability REAL NOT NULL DEFAULT 0");
+      fx.exec("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+          + "tab_value INTEGER PRIMARY KEY, scope TEXT, code TEXT UNIQUE, name_cn TEXT, evidence TEXT)");
+      fx.exec("INSERT OR IGNORE INTO inventory_tab_map VALUES(1,'CHAR','CONSUME_TAB','消耗品','test')");
+      fx.exec("INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,SellPrice,CanSellTotheShop)"
+          + " VALUES(20,'Lucky_Split_Potion','CONSUME_TAB',2,150,'true')");
+      fx.exec("INSERT INTO p12_content_item_price(item_id,source_xml,grade,item_level,sell_price,buy_price,can_sell)"
+          + " VALUES('Lucky_Split_Potion','fixture.xml','RARE',1,150,500,1)");
+      fx.exec("CREATE TABLE IF NOT EXISTS p12_lucky_config("
+          + "round_id INTEGER PRIMARY KEY, min_number INTEGER, max_number INTEGER,"
+          + " draw_cost_gold INTEGER, fix_cost_gold INTEGER, active INTEGER)");
+      fx.exec("CREATE TABLE IF NOT EXISTS p12_lucky_reward_pool("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, round_id INTEGER NOT NULL, opcode INTEGER NOT NULL,"
+          + " item_id TEXT NOT NULL, quantity INTEGER NOT NULL, tier_code INTEGER NOT NULL, active INTEGER NOT NULL)");
+      fx.exec("INSERT INTO p12_lucky_config VALUES(10,1,100,100,200,1)");
+      fx.exec("INSERT INTO p12_lucky_reward_pool(round_id,opcode,item_id,quantity,tier_code,active) VALUES"
+          + "(10,?, 'Lucky_Split_Potion', 3, 2, 1),"
+          + "(10,?, 'Potion', 2, 2, 1),"
+          + "(10,?, 'Lucky_Fallback_Relic', 1, 3, 1)",
+          P12EconomyService.OP_LUCKY_DRAW,
+          P12EconomyService.OP_LUCKY_DRAW_LANTERN,
+          P12EconomyService.OP_LUCKY_REROLL_AFFIX);
+
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, ints(7)) == 0L,
+          "lucky change number succeeds");
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_DRAW, new byte[0]) == 0L,
+          "lucky draw succeeds");
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_DRAW_LANTERN, new byte[0]) == 0L,
+          "lucky lantern draw succeeds");
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0]) == 0L,
+          "lucky affix reroll succeeds");
+
+      // 校验跨堆叠拆分(2+1)的 RewardInventory 奖励双录分录
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=? AND source_account='system:sink:lucky' AND sink_account='character:1'"
+          + " AND asset_type='ITEM:Lucky_Split_Potion' AND side=1 AND item_uid<>0",
+          P12EconomyService.OP_LUCKY_DRAW) == 2L,
+          "split lucky draw reward booked across 2 stacks");
+      fx.check(fx.value("SELECT sum(delta_amount) FROM economy_double_entry_journal"
+          + " WHERE reason_opcode=? AND asset_type='ITEM:Lucky_Split_Potion' AND side=1",
+          P12EconomyService.OP_LUCKY_DRAW) == 3L,
+          "split lucky draw total granted units == 3");
+
+      // 校验灯笼抽奖与词缀重掷(STOCK_INVENTORY 回退路径)的 ITEM 双录分录
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=? AND source_account='system:sink:lucky' AND sink_account='character:1'"
+          + " AND asset_type='ITEM:Potion' AND side=1 AND delta_amount=2 AND item_uid<>0",
+          P12EconomyService.OP_LUCKY_DRAW_LANTERN) == 1L,
+          "lantern draw Potion grant booked in double-entry journal");
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=? AND source_account='system:sink:lucky' AND sink_account='character:1'"
+          + " AND asset_type='ITEM:Lucky_Fallback_Relic' AND side=1 AND delta_amount=1 AND item_uid<>0",
+          P12EconomyService.OP_LUCKY_REROLL_AFFIX) == 1L,
+          "reroll fallback stock grant booked in double-entry journal");
+
+      // 将灯笼抽奖发出的 Potion 出售给商店，验证发物->售卖双录闭环
+      int potionSlot = (int) fx.value(
+          "SELECT slot_index FROM character_inventory WHERE character_id=1 AND tab=1 AND item_id='Potion'");
+      long goldBeforeSale = fx.value("SELECT gold FROM game_character WHERE id=1");
+      fx.dispatch(fx.alice, 0xFA1F, sale(1, potionSlot, 2, 1));
+      fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldBeforeSale + 500L,
+          "selling lucky reward Potion credited 500 gold");
+      fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Potion'") == 0L,
+          "sold lucky reward Potion removed from inventory");
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=0xFA1F AND source_account='character:1' AND sink_account='system:shop'"
+          + " AND asset_type='ITEM:Potion' AND side=-1 AND delta_amount=-2 AND item_uid<>0") == 1L,
+          "shop sale consumed lucky reward Potion with matching double-entry ledger");
+
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static long dispatchLuckyResult(LedgerFixture fx, int opcode, byte[] body) {
+    List<Packet> responses = new ArrayList<>();
+    fx.check(P12WaveRouter.dispatch(fx.db, fx.alice, new Packet(opcode, body), responses::add),
+        "lucky route handled op=0x" + Integer.toHexString(opcode));
+    fx.check(responses.size() == 1, "lucky route single reply op=0x" + Integer.toHexString(opcode));
+    return new org.jfzr.protocol.PacketReader(responses.getFirst().body()).u32();
   }
 }

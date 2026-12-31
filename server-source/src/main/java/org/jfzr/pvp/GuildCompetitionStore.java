@@ -300,16 +300,31 @@ public final class GuildCompetitionStore {
     if (dao == null || guildId <= 0L || stageId == null || stageId.isBlank()) {
       return;
     }
-    String safeSeason = seasonKey == null || seasonKey.isBlank() ? DEFAULT_SEASON_KEY : seasonKey;
+    long now = System.currentTimeMillis();
     dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      long now = System.currentTimeMillis();
-      upsertRoundResultRow(
-          conn, safeSeason, guildId, opponentGuildId, roundNo, stageId,
-          clearTimeMs, myScore, opponentScore, resultCode, victoryGuild, now);
-      updateEntryPoints(conn, safeSeason, guildId, ratingDelta, warPointDelta, now);
+      recordRoundResultAtomic(
+          conn, seasonKey, guildId, opponentGuildId, roundNo, stageId,
+          clearTimeMs, myScore, opponentScore, resultCode, victoryGuild,
+          ratingDelta, warPointDelta, now);
       return null;
     });
+  }
+
+  public static void recordRoundResultAtomic(
+      Connection conn, String seasonKey, long guildId, long opponentGuildId,
+      int roundNo, String stageId, long clearTimeMs, int myScore, int opponentScore,
+      int resultCode, String victoryGuild, int ratingDelta, int warPointDelta, long nowMs)
+      throws SQLException {
+    if (conn == null || guildId <= 0L || stageId == null || stageId.isBlank()) {
+      return;
+    }
+    String safeSeason = seasonKey == null || seasonKey.isBlank() ? DEFAULT_SEASON_KEY : seasonKey;
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    ensureSchema(conn);
+    upsertRoundResultRow(
+        conn, safeSeason, guildId, opponentGuildId, roundNo, stageId,
+        clearTimeMs, myScore, opponentScore, resultCode, victoryGuild, ts);
+    updateEntryPoints(conn, safeSeason, guildId, ratingDelta, warPointDelta, ts);
   }
 
   private static void upsertRoundResultRow(

@@ -333,6 +333,7 @@
 2038	3	FriendSystem	RequestFriendInfos	c2s_direct_reply	0x02097140	0x01b9b7d0	Result|i32|0|0;Friends|array|7383|14652;MyRankInfo|struct_hdr|61449|30264;RankValue1|i64|0|0;RankValue2|i64|0|0;LastUpdateDate|date_time|25232|30425
 2148	3	FriendSystem	ReceivePresentBestFriend	c2s_direct_reply	0x02095810	0x01b864c0	Result|i32|0|0;TargetAccountId|wstring|0|0
 2340	3	FriendSystem	ChangeFriendsInParty	server_state_push	0x02095230	0x01b84ff0	NewCount|u32|0|0
+2038	3	FriendSystem	RequestFriendInfos	c2s_direct_reply	0x02097140	none	Result|i32|0|0;Friends|array|7383|14652;MyRankInfo|struct_hdr|61449|30264;RankValue1|i64|0|0;RankValue2|i64|0|0;LastUpdateDate|date_time|25232|30425
 2754	3	FriendSystem	ResponseSearchAccount	c2s_direct_reply	0x02095610	0x01b85880	Result|i32|0|0;TargetAccountId|wstring|0|0;TargetOidAccount|i64|0|0
 3566	3	FriendSystem	UpdateBestFriendMemo	c2s_direct_reply	0x02095860	0x01b86790	Result|i32|0|0;TargetAccountId|wstring|0|0;Memo|wstring|0|0
 4084	3	FriendSystem	SendPresentBestFriend	c2s_direct_reply	0x020957A0	0x01b85fc0	Result|i32|0|0;TargetAccountId|wstring|0|0;RequesterAccountId|wstring|0|0;GiftCount|u32|0|0

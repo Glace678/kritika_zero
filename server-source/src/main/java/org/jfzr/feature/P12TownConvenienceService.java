@@ -25,6 +25,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
+import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.feature.P12StockSaveBridge.Outcome;
@@ -57,6 +58,7 @@ public final class P12TownConvenienceService {
   public static final String EQUIP_GIVEN_NAME_COST_ITEM_COUNT_PROP = P12EquipGivenNamePolicy.COST_ITEM_COUNT_PROP;
   public static final String EQUIP_GIVEN_NAME_COST_GOLD_PROP = P12EquipGivenNamePolicy.COST_GOLD_PROP;
   private static final int MAX_SELL_BATCH = 256;
+  private static final int OP_SHOP_SELL_ITEMS = 0xFA1F;
 
   private P12TownConvenienceService() {}
 
@@ -274,24 +276,110 @@ public final class P12TownConvenienceService {
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
     boolean hasItemRowId = StockLedgerRows.hasColumn(connection, "character_inventory", "item_row_id");
     boolean canBuyBack = canRememberBuyBackInTx(connection, visibleNpcId);
-    var journal = new UnifiedGameLedgerRepository(connection, 0xFA1F, null);
+    boolean trackBuyBackJournal =
+        canBuyBack
+            && UnifiedGameLedgerRepository.enabled()
+            && StockIdentity.hasIdentityColumns(connection);
+    SlotContext slot = new SlotContext(characterId, visibleNpcId, hasTab, hasItemRowId, canBuyBack);
     Set<Long> touched = new HashSet<>();
     List<InventorySlotSync> syncedSlots = new ArrayList<>(items.size());
-    long totalGold = 0L;
-    for (SellItemRequest req : items) {
-      SlotContext slot =
-          new SlotContext(characterId, visibleNpcId, hasTab, hasItemRowId, canBuyBack);
-      long pieceGold =
-          executeSingleSlotSaleInTx(connection, slot, req, journal, touched, syncedSlots);
-      totalGold = addExactOrReject(totalGold, pieceGold);
+    long totalGold;
+    long nextGold;
+    if (trackBuyBackJournal) {
+      long[] trackedTotals =
+          executeTrackedBuyBackBatchInTx(connection, slot, items, touched, syncedSlots);
+      totalGold = trackedTotals[0];
+      nextGold = trackedTotals[1];
+    } else {
+      long[] aggregateTotals =
+          executeAggregateBatchInTx(connection, slot, items, touched, syncedSlots);
+      totalGold = aggregateTotals[0];
+      nextGold = aggregateTotals[1];
     }
-    long[] after = StockLedgerRows.adjustCharacterWallet(connection, characterId, totalGold, 0L);
-    StockIdentity.assertWallet(connection, characterId, after[0], after[1]);
-    long nextGold = after[0];
-    journal.grant(characterId, "shop", "GOLD", 0, totalGold, nextGold);
     StockLedgerRows.incrementProgressionInTx(
         connection, characterId, "shop_batch_sells", "SOLD", items.size(), nowMillis);
     return new StockActionResult(Outcome.COMMITTED, totalGold, nextGold, List.copyOf(syncedSlots));
+  }
+
+  private static long[] executeTrackedBuyBackBatchInTx(
+      Connection connection,
+      SlotContext ctx,
+      List<SellItemRequest> items,
+      Set<Long> touched,
+      List<InventorySlotSync> syncedSlots)
+      throws SQLException {
+    long[] wallet = StockLedgerRows.readCharacterWallet(connection, ctx.characterId());
+    long beforeGold = wallet[0];
+    long dia = wallet[1];
+    long totalGold = 0L;
+    for (SellItemRequest req : items) {
+      long slotGold =
+          executeTrackedBuyBackSlotInTx(connection, ctx, req, beforeGold, touched, syncedSlots);
+      beforeGold = addExactOrReject(beforeGold, slotGold);
+      totalGold = addExactOrReject(totalGold, slotGold);
+    }
+    StockIdentity.assertWallet(connection, ctx.characterId(), beforeGold, dia);
+    return new long[] {totalGold, beforeGold};
+  }
+
+  private static long executeTrackedBuyBackSlotInTx(
+      Connection connection,
+      SlotContext ctx,
+      SellItemRequest req,
+      long beforeGold,
+      Set<Long> touched,
+      List<InventorySlotSync> syncedSlots)
+      throws SQLException {
+    validateSellRequest(req, ctx.hasTab());
+    SlotRow slotRow = loadSellableSlotInTx(connection, ctx, req, touched);
+    int sellCount = req.count() > 0 ? req.count() : slotRow.stackCount();
+    if (sellCount > slotRow.stackCount()) {
+      throw new BusinessRejectionException("Sell count exceeds stack size");
+    }
+    long unitPrice = resolveSafeSellPriceInTx(connection, slotRow.itemRowId(), slotRow.itemId());
+    long slotGold = multiplyExactOrReject(unitPrice, sellCount);
+    TownStackSaleJournal.Sale sale =
+        TownStackSaleJournal.capture(
+            connection,
+            null,
+            ctx.characterId(),
+            slotRow.rowId(),
+            slotRow.stackCount(),
+            sellCount,
+            unitPrice);
+    if (sale == null) {
+      throw new BusinessRejectionException("Missing merchant sale journal capture");
+    }
+    long ticket =
+        rememberBuyBackOrReject(
+            connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+    applyInventoryDeductionInTx(
+        connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
+    long[] after = StockLedgerRows.adjustCharacterWallet(connection, ctx.characterId(), slotGold, 0L);
+    sale.record(connection, ticket, ctx.visibleNpcId(), beforeGold, after[0], after[1], OP_SHOP_SELL_ITEMS);
+    syncedSlots.add(new InventorySlotSync(slotRow.resolvedTab(), req.slotIndex(), 0));
+    return slotGold;
+  }
+
+  private static long[] executeAggregateBatchInTx(
+      Connection connection,
+      SlotContext ctx,
+      List<SellItemRequest> items,
+      Set<Long> touched,
+      List<InventorySlotSync> syncedSlots)
+      throws SQLException {
+    var journal = new UnifiedGameLedgerRepository(connection, OP_SHOP_SELL_ITEMS, null);
+    long totalGold = 0L;
+    for (SellItemRequest req : items) {
+      long pieceGold =
+          executeSingleSlotSaleInTx(connection, ctx, req, journal, touched, syncedSlots);
+      totalGold = addExactOrReject(totalGold, pieceGold);
+    }
+    long[] after = StockLedgerRows.adjustCharacterWallet(connection, ctx.characterId(), totalGold, 0L);
+    StockIdentity.assertWallet(connection, ctx.characterId(), after[0], after[1]);
+    long nextGold = after[0];
+    journal.grant(ctx.characterId(), "shop", "GOLD", 0, totalGold, nextGold);
+    return new long[] {totalGold, nextGold};
   }
 
   private record SlotContext(
@@ -522,7 +610,7 @@ public final class P12TownConvenienceService {
     }
   }
 
-  private static void rememberBuyBackOrReject(
+  private static long rememberBuyBackOrReject(
       Connection connection,
       int characterId,
       String visibleNpcId,
@@ -531,7 +619,8 @@ public final class P12TownConvenienceService {
       long unitPrice)
       throws SQLException {
     try {
-      BuyBackService.remember(connection, characterId, visibleNpcId, rowId, sellCount, unitPrice);
+      return BuyBackService.remember(
+          connection, characterId, visibleNpcId, rowId, sellCount, unitPrice);
     } catch (IllegalArgumentException rejected) {
       throw new BusinessRejectionException("BuyBack snapshot rejected: " + rejected.getMessage());
     }
