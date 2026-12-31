@@ -260,15 +260,16 @@ final class ContractLuckyEngine {
       throw new BusinessRejectionException("Missing lucky number");
     }
     long number = new PacketReader(packet.body()).u32();
-    if (number < cfg.minNumber() || number > cfg.maxNumber()) {
+    long minAllowed = Math.max(1L, cfg.minNumber());
+    long maxAllowed = Math.min(99L, cfg.maxNumber());
+    if (number < minAllowed || number > maxAllowed) {
       throw new BusinessRejectionException("Lucky number out of range");
     }
-    insertLuckyRowInTx(conn, characterId, cfg.roundId(), Long.toString(number));
-    int mirrorNumber = (int) Math.max(1L, Math.min(99L, number));
+    upsertChangeNumberRowInTx(conn, characterId, cfg.roundId(), "CHANGE:" + number);
     ContractAndLuckyService.exec(
         conn,
         "UPDATE e2_lucky_state SET lucky_number=?, event_active=1, updated_at=? WHERE character_id=?",
-        mirrorNumber,
+        (int) number,
         nowEpoch,
         characterId);
     List<P12EconomyService.LuckyRankEntry> ranks = loadLeaderboardInTx(conn, cfg.roundId(), false, 20);
@@ -401,6 +402,9 @@ final class ContractLuckyEngine {
       long nowEpoch,
       long nowMillis)
       throws SQLException {
+    if (!hasLuckyDrawRowInTx(conn, characterId, cfg.roundId())) {
+      return rejectedResult("no_lucky_board");
+    }
     boolean isFix = opcode == ContractAndLuckyService.OP_LUCKY_FIX_AFFIX;
     AffixState prev = loadAffixStateInTx(conn, characterId, cfg.roundId());
     int[] slots = prev.slots().clone();
@@ -432,6 +436,9 @@ final class ContractLuckyEngine {
     } else {
       if ((lockMask & AFFIX_ALL_MASK) == AFFIX_ALL_MASK) {
         return new ActionResult(false, "all_slots_locked", Map.of("Result", 1));
+      }
+      if (rerolls >= ContractAndLuckyService.MAX_AFFIX_REROLLS) {
+        throw new BusinessRejectionException("reroll_limit_reached");
       }
       String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
       int dailyLimit = resolveDailyLimit(cfg, false);
@@ -640,9 +647,10 @@ final class ContractLuckyEngine {
     if (!TradeModels.tableExists(conn, "game_character")) {
       throw new BusinessRejectionException("Character table unavailable");
     }
-    long goldCost = isFix
-        ? (cfg.fixCostGold() > 0L ? cfg.fixCostGold() : cfg.drawCostGold())
-        : cfg.drawCostGold();
+    long goldCost = resolveGoldCost(cfg, isFix);
+    if (goldCost <= 0L) {
+      throw new BusinessRejectionException("invalid_cost_config");
+    }
     String offerKey = switch (actionKey) {
       case "FIX_AFFIX" -> "lucky_fix_affix";
       case "REROLL_AFFIX" -> "lucky_reroll";
@@ -990,11 +998,12 @@ final class ContractLuckyEngine {
       long min = rows.getLong(2);
       long max = rows.getLong(3);
       long cost = rows.getLong(4);
-      long fixCost = Math.max(0L, rows.getLong(5));
+      long rawFixCost = rows.getLong(5);
       int dailyLimit = Math.max(1, rows.getInt(6));
-      return min >= max || cost <= 0L
-          ? null
-          : new LuckyConfig(rows.getInt(1), min, max, cost, fixCost, dailyLimit, false);
+      if (min >= max || cost <= 0L || rawFixCost < 0L) {
+        return null;
+      }
+      return new LuckyConfig(rows.getInt(1), min, max, cost, rawFixCost, dailyLimit, false);
     }
   }
 
@@ -1107,8 +1116,8 @@ final class ContractLuckyEngine {
       if ((lockMask & (1 << i)) != 0) {
         continue;
       }
-      int roll = deterministicRoll(characterId, rerollCount * 37 + i * 13 + arg, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX);
-      int candidate = 1001 + (roll % 90);
+      int nextSeed = LUCKY_RNG.nextInt(Integer.MAX_VALUE) + 1;
+      int candidate = 1001 + (nextSeed % 90);
       next[i] = candidate == current[i] ? (candidate >= 1090 ? 1001 : candidate + 1) : candidate;
     }
     return next;
@@ -1190,6 +1199,46 @@ final class ContractLuckyEngine {
         "INSERT OR IGNORE INTO e2_lucky_state(character_id, updated_at) VALUES(?, ?)",
         characterId,
         nowEpoch);
+  }
+
+  private static boolean hasLuckyDrawRowInTx(Connection conn, int characterId, int roundId)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_lucky_numbers")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM p12_lucky_numbers"
+        + " WHERE character_id = ? AND round_id = ?"
+        + " AND (numbers_csv LIKE 'DRAW:%' OR numbers_csv LIKE 'LANTERN:%') LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, roundId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void upsertChangeNumberRowInTx(
+      Connection conn, int characterId, int roundId, String value) throws SQLException {
+    long nowMs = System.currentTimeMillis();
+    int updated = ContractAndLuckyService.exec(
+        conn,
+        "UPDATE p12_lucky_numbers SET numbers_csv = ?, status = 'PICKED', updated_at = ?"
+            + " WHERE character_id = ? AND round_id = ? AND numbers_csv LIKE 'CHANGE:%'",
+        value,
+        nowMs,
+        characterId,
+        roundId);
+    if (updated == 0) {
+      insertLuckyRowInTx(conn, characterId, roundId, value);
+    }
+  }
+
+  private static long resolveGoldCost(LuckyConfig cfg, boolean isFix) {
+    if (!isFix) {
+      return cfg.drawCostGold();
+    }
+    return cfg.fixCostGold() > 0L ? cfg.fixCostGold() : cfg.drawCostGold();
   }
 
   private static void insertLuckyRowInTx(

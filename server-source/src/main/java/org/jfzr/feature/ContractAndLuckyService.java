@@ -62,6 +62,7 @@ public final class ContractAndLuckyService {
 
   public static final int MAX_LUCKY_DRAWS = 100;
   public static final int MAX_LANTERN_DRAWS = 100;
+  public static final int MAX_AFFIX_REROLLS = 100;
 
   public record ActionResult(boolean accepted, String reason, Map<String, Object> fields) {}
   public record ContractRow(String contractId, String kind, String status, long expiresAt) {}
