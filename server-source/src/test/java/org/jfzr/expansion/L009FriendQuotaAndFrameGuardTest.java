@@ -34,6 +34,7 @@ public final class L009FriendQuotaAndFrameGuardTest {
       testStrictIdentityAndMemoValidation();
       testFrameBudgetSlicingAndLegacy600Memo();
       testSafeWstrU16Boundary();
+      testMasterAndFeatureSwitchPrecedence();
       System.out.println("L009FriendQuotaAndFrameGuardTest PASS (" + passedChecks + " checks)");
     } finally {
       Files.deleteIfExists(dbPath);
@@ -282,6 +283,45 @@ public final class L009FriendQuotaAndFrameGuardTest {
     expectIllegalArgument(
         () -> L009FriendQuotaAndFrameGuard.encodeSafeWstr(overflow),
         "超过 65,535 码元的字符串应明确抛出 IllegalArgumentException");
+  }
+
+  private static void testMasterAndFeatureSwitchPrecedence() {
+    String prevMaster = System.getProperty(L009FriendQuotaAndFrameGuard.MASTER_SWITCH_PROP);
+    String prevFeature = System.getProperty(L009FriendQuotaAndFrameGuard.FEATURE_SWITCH_PROP);
+    try {
+      System.clearProperty(L009FriendQuotaAndFrameGuard.MASTER_SWITCH_PROP);
+      System.clearProperty(L009FriendQuotaAndFrameGuard.FEATURE_SWITCH_PROP);
+      check(L009FriendQuotaAndFrameGuard.isEnabled(), "默认主开关与子开关均未设置时应返回 true");
+
+      System.setProperty(L009FriendQuotaAndFrameGuard.FEATURE_SWITCH_PROP, "false");
+      check(!L009FriendQuotaAndFrameGuard.isEnabled(), "仅关闭子开关时应返回 false");
+
+      System.setProperty(L009FriendQuotaAndFrameGuard.MASTER_SWITCH_PROP, "false");
+      System.setProperty(L009FriendQuotaAndFrameGuard.FEATURE_SWITCH_PROP, "true");
+      check(
+          !L009FriendQuotaAndFrameGuard.isEnabled(),
+          "主开关 jfzr.l009.enabled=false 时即使子开关为 true 也必须强制返回 false");
+
+      System.clearProperty(L009FriendQuotaAndFrameGuard.FEATURE_SWITCH_PROP);
+      check(
+          !L009FriendQuotaAndFrameGuard.isEnabled(),
+          "主开关 jfzr.l009.enabled=false 且子开关未设置时应返回 false");
+
+      System.setProperty(L009FriendQuotaAndFrameGuard.MASTER_SWITCH_PROP, "true");
+      System.setProperty(L009FriendQuotaAndFrameGuard.FEATURE_SWITCH_PROP, "true");
+      check(L009FriendQuotaAndFrameGuard.isEnabled(), "主开关与子开关均为 true 时应返回 true");
+    } finally {
+      restoreProperty(L009FriendQuotaAndFrameGuard.MASTER_SWITCH_PROP, prevMaster);
+      restoreProperty(L009FriendQuotaAndFrameGuard.FEATURE_SWITCH_PROP, prevFeature);
+    }
+  }
+
+  private static void restoreProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
+    }
   }
 
   private static void insertCharacter(

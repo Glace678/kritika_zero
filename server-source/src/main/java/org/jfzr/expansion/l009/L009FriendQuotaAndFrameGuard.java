@@ -28,6 +28,7 @@ public final class L009FriendQuotaAndFrameGuard {
   public static final int MAX_WSTR_CODE_UNITS = 65_535;
   public static final int MAX_OUTBOUND_FRAME_BYTES = 65_529;
   public static final int DEFAULT_SAFE_FRAME_PAYLOAD_BYTES = 60_000;
+  public static final String MASTER_SWITCH_PROP = "jfzr.l009.enabled";
   public static final String FEATURE_SWITCH_PROP = "jfzr.l009.friendGuard.enabled";
 
   private static final String KIND_BEST_FRIEND = "BEST_FRIEND";
@@ -35,6 +36,9 @@ public final class L009FriendQuotaAndFrameGuard {
   private L009FriendQuotaAndFrameGuard() {}
 
   public static boolean isEnabled() {
+    if (!Boolean.parseBoolean(System.getProperty(MASTER_SWITCH_PROP, "true"))) {
+      return false;
+    }
     return Boolean.parseBoolean(System.getProperty(FEATURE_SWITCH_PROP, "true"));
   }
 
