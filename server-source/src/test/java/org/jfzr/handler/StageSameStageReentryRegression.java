@@ -255,10 +255,21 @@ public final class StageSameStageReentryRegression {
     require(session.gate().open("test-sector"), "LoadingGate must open");
     require(session.gate().intercept(0xF704, new byte[] {1, 2, 3, 4}), "0xF704 must be intercepted");
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, false, true));
-    require(!session.gate().isOpen(), "0xD20F restart must discard LoadingGate");
+    require(session.gate().bufferedFrames() == 0,
+        "0xD20F restart must clear stale buffered frames from previous run");
+    require(session.gate().isOpen(),
+        "0xD20F restart must keep new-run LoadingGate open until load ack");
+    require(session.gate().intercept(0x4BE3, new byte[] {4, 3, 2, 1}),
+        "0xD20F restart LoadingGate must intercept newly injected gated frame 0x4BE3");
+    require(session.gate().bufferedFrames() == 1,
+        "0xD20F restart LoadingGate must buffer newly intercepted frame");
     List<Integer> restartLoadOps = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0xFE97, new byte[0]));
     restartLoadOps.addAll(dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
+    require(!session.gate().isOpen(),
+        "0xFE97/0x9033 must close LoadingGate after 0xD20F restart");
     require(!restartLoadOps.contains(0xF704), "0xD20F restart must not replay gated 0xF704: " + restartLoadOps);
+    require(restartLoadOps.contains(0x4BE3),
+        "0xD20F restart must flush new-run gated frame 0x4BE3 on load ack: " + restartLoadOps);
     session.stageRoom().waves().bind(session, ctx.stageInfos().catalog(), System.nanoTime());
     StageWaveRuntime.Passage passageAfterRestart =
         session.stageRoom().waves().passage(session, session.stageRoom().combat(), STAGE, START_SECTOR);
@@ -269,18 +280,28 @@ public final class StageSameStageReentryRegression {
     require(session.gate().open("test-sector-diff"), "LoadingGate must open before diff switch");
     require(session.gate().intercept(0xF704, new byte[] {5, 6, 7, 8}), "0xF704 must be intercepted");
     dispatch(handler, session, channel, startStage(STAGE, DIFF_CHALLENGE, false, false));
-    require(!session.gate().isOpen(), "0xD20F difficulty switch must discard LoadingGate");
+    require(session.gate().bufferedFrames() == 0,
+        "0xD20F difficulty switch must clear stale buffered frames from previous run");
+    require(session.gate().isOpen(),
+        "0xD20F difficulty switch must keep new-run LoadingGate open until load ack");
     List<Integer> diffLoadOps = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0xFE97, new byte[0]));
     diffLoadOps.addAll(dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
+    require(!session.gate().isOpen(),
+        "0xFE97/0x9033 must close LoadingGate after 0xD20F difficulty switch");
     require(!diffLoadOps.contains(0xF704), "0xD20F difficulty switch must not replay gated 0xF704: " + diffLoadOps);
 
     // Scenario 5c: Open LoadingGate with suspended 0xF704 frame, then 0x943F ReturnVillage.
     require(session.gate().open("test-sector-return"), "LoadingGate must open before return village");
     require(session.gate().intercept(0xF704, new byte[] {9, 10, 11, 12}), "0xF704 must be intercepted");
     dispatch(handler, session, channel, new Packet(0x943F, new byte[0]));
-    require(!session.gate().isOpen(), "0x943F return village must discard LoadingGate");
+    require(session.gate().bufferedFrames() == 0,
+        "0x943F return village must clear stale buffered frames from previous run");
+    require(session.gate().isOpen(),
+        "0x943F return village must keep new-run LoadingGate open until load ack");
     List<Integer> returnLoadOps = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0xFE97, new byte[0]));
     returnLoadOps.addAll(dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
+    require(!session.gate().isOpen(),
+        "0xFE97/0x9033 must close LoadingGate after 0x943F return village");
     require(!returnLoadOps.contains(0xF704), "0x943F return village must not replay gated 0xF704: " + returnLoadOps);
   }
 
@@ -885,7 +906,7 @@ public final class StageSameStageReentryRegression {
     require(isEntryInProgress(session), "precondition: ENTRY_IN_PROGRESS must be held before 0xFE97");
     require(!hasLoadedMark(session), "precondition: LOADED_MARKS must be empty after 0xD20F");
 
-    require(session.gate().open("guard-early-round0-9033"), "precondition: LoadingGate must open");
+    require(session.gate().isOpen(), "precondition: LoadingGate must be open after 0xD20F");
     dispatch(handler, session, channel, new Packet(0x9033, new byte[0]));
     dispatch(handler, session, channel, new Packet(0x8D5C, new byte[0]));
     channel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
@@ -1338,7 +1359,7 @@ public final class StageSameStageReentryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS stage_frame_segment(stage_id TEXT, kind TEXT, lo INTEGER, hi INTEGER, PRIMARY KEY(stage_id, kind))");
     s.execute("CREATE TABLE IF NOT EXISTS sector_frame_segment(stage_id TEXT, sector_id TEXT, kind TEXT, lo INTEGER, hi INTEGER, PRIMARY KEY(stage_id, sector_id, kind))");
     s.execute("CREATE TABLE IF NOT EXISTS protocol_frame_sequence(name TEXT, ordinal INTEGER, frame_index INTEGER, PRIMARY KEY(name, ordinal))");
-    s.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER, slot TEXT, item_id TEXT, enhance INTEGER DEFAULT 0, PRIMARY KEY(character_id, slot))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER, slot TEXT, equip_id INTEGER, instance_id INTEGER, PRIMARY KEY(character_id, slot))");
     s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseStatusId TEXT, DefaultStage TEXT, DefaultQuest TEXT, Scale TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS role_protocol_scene_rule(key TEXT PRIMARY KEY, value TEXT)");
     s.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
@@ -1368,6 +1389,10 @@ public final class StageSameStageReentryRegression {
     s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
     s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
     s.execute("CREATE TABLE IF NOT EXISTS promotion_trial_mentor(stage_id TEXT, npc_id TEXT, trainer_id TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER, equipped INTEGER, item_row_id INTEGER, item_serial INTEGER, item_serial_hi INTEGER, grade INTEGER, durability INTEGER, stack_count INTEGER, enhance_level INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_title(oid INTEGER PRIMARY KEY, character_id INTEGER, title_id TEXT, source_quest TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_quest_equip_unlock(character_id INTEGER, equip_part TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS quest_equip_part_enum(name TEXT PRIMARY KEY, wire_value INTEGER)");
   }
 
   private static void seedDataRows(Statement s) throws Exception {

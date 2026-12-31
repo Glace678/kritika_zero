@@ -288,16 +288,19 @@ final class StageLifecycleRouter {
       if (!isSessionChannelActive(clientSession)) {
         throw new IllegalStateException("Session channel inactive after commit");
       }
-      if (clientSession.gate() != null) {
-        clientSession.gate().open("StageEnterMid(0xD20F)");
-      }
       RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
       if (clientSession.villageEntry()) {
+        if (clientSession.gate() != null) {
+          clientSession.gate().open("StageEnterMid(0xD20F)");
+        }
         for (int number : game.ctx.stageInfos().sequence("village.data")) {
           StagePresentationFrames.sendBusinessReference(game, clientSession, number);
         }
       } else {
         StagePresentationFrames.sendStageData(game, clientSession, request, accepted);
+        if (clientSession.gate() != null) {
+          clientSession.gate().open("StageEnterMid(0xD20F)");
+        }
       }
       log.info("[Game] stage data generated from current business state stage={} difficulty={}",
           clientSession.currentStage(), clientSession.dungeonDifficulty());
