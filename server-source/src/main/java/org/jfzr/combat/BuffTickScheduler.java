@@ -363,14 +363,14 @@ public final class BuffTickScheduler implements AutoCloseable {
   }
 
   public synchronized boolean tryAddFloor(FloorEffect floor) {
+    return tryAddFloor(floor, MAX_FLOORS_PER_OWNER);
+  }
+
+  public synchronized boolean tryAddFloor(FloorEffect floor, int maxFloorsPerOwner) {
     if (floor == null || !hasFiniteCoords(floor) || floor.endTimeMs() <= 0L) {
       return false;
     }
     FloorKey key = new FloorKey(floor.ownerSerial(), floor.floorSerial());
-    if (floor.endTimeMs() <= 0L) {
-      removeFloorKey(key);
-      return false;
-    }
     long nowMs = effectiveNowMs();
     if (floor.endTimeMs() == Long.MAX_VALUE
         || floor.endTimeMs() > saturatingAdd(nowMs, MAX_FLOOR_DURATION_MS)) {
@@ -378,11 +378,12 @@ public final class BuffTickScheduler implements AutoCloseable {
           floor.floorId(), floor.ownerSerial(), floor.endTimeMs(), nowMs);
       return false;
     }
+    int effectiveOwnerCap = Math.max(0, Math.min(maxFloorsPerOwner, MAX_FLOORS_PER_OWNER));
     if (!floors.containsKey(key)) {
       pruneExpiredFloors(nowMs);
-      if (countOwnerFloors(floor.ownerSerial()) >= MAX_FLOORS_PER_OWNER) {
+      if (countOwnerFloors(floor.ownerSerial()) >= effectiveOwnerCap) {
         log.warn("[buff] Owner {} floor quota {} reached; dropping floor {}",
-            floor.ownerSerial(), MAX_FLOORS_PER_OWNER, floor.floorId());
+            floor.ownerSerial(), effectiveOwnerCap, floor.floorId());
         return false;
       }
       if (floors.size() >= MAX_FLOORS && !evictFloorForFairness(floor.ownerSerial())) {
