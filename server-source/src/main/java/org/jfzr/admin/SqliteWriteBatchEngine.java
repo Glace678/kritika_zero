@@ -209,7 +209,7 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
   }
 
   private void returnReader(Connection connection) {
-    if (isReaderUsable(connection)) {
+    if (restoreReaderForReturn(connection)) {
       readers.add(connection);
       return;
     }
@@ -220,7 +220,7 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     try {
       readers.add(openReader());
     } catch (SQLException failure) {
-      log.warn("Could not rebuild closed SQLite reader connection immediately", failure);
+      log.warn("Could not rebuild unhealthy SQLite reader connection immediately", failure);
     }
   }
 
@@ -238,12 +238,32 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     return connection;
   }
 
+  private static boolean restoreReaderForReturn(Connection connection) {
+    if (connection == null) {
+      return false;
+    }
+    try {
+      if (connection.isClosed()) {
+        return false;
+      }
+      if (connection.getAutoCommit()) {
+        return true;
+      }
+      connection.rollback();
+      connection.setAutoCommit(true);
+      return !connection.isClosed() && connection.getAutoCommit();
+    } catch (SQLException failure) {
+      log.debug("SQLite reader autoCommit cleanup failed; replacing reader connection", failure);
+      return false;
+    }
+  }
+
   private static boolean isReaderUsable(Connection connection) {
     if (connection == null) {
       return false;
     }
     try {
-      return !connection.isClosed();
+      return !connection.isClosed() && connection.getAutoCommit();
     } catch (SQLException failure) {
       log.debug("SQLite reader health check failed; replacing reader connection", failure);
       return false;
