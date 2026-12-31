@@ -62,6 +62,13 @@ public final class P12TownConvenienceService {
     P12TownParcelSupportService.ensureSchema(stateDao);
   }
 
+  public static void recordExpSupportProgressInTx(
+      Connection conn, int characterId, long pointDelta, int receivableDelta, long nowMillis)
+      throws SQLException {
+    P12TownParcelSupportService.recordExpSupportProgressInTx(
+        conn, characterId, pointDelta, receivableDelta, nowMillis);
+  }
+
   static void handleSendParcelBox(
       P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
       Map<String, Object> overrides) {
