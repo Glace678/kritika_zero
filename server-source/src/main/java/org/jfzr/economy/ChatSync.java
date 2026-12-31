@@ -7,6 +7,9 @@ package org.jfzr.economy;
 
 import static org.jfzr.economy.ChatAudience.*;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
@@ -460,14 +463,28 @@ public final class ChatSync {
 
   private static String readWString(PacketReader r) {
     int count = r.u16();
-    if (count == 0 || r.remaining() < count * 2) {
+    if (count == 0 || count > MAX_RAW_LENGTH + 1 || r.remaining() < count * 2) {
       throw new IllegalArgumentException("Invalid UTF-16LE wstring length");
     }
     byte[] raw = r.bytes(count * 2);
     if (raw[raw.length - 2] != 0 || raw[raw.length - 1] != 0) {
       throw new IllegalArgumentException("Unterminated UTF-16LE wstring");
     }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    try {
+      String decoded =
+          StandardCharsets.UTF_16LE
+              .newDecoder()
+              .onMalformedInput(CodingErrorAction.REPORT)
+              .onUnmappableCharacter(CodingErrorAction.REPORT)
+              .decode(ByteBuffer.wrap(raw, 0, raw.length - 2))
+              .toString();
+      if (decoded.indexOf('\0') >= 0) {
+        throw new IllegalArgumentException("Embedded NUL in UTF-16LE wstring");
+      }
+      return decoded;
+    } catch (CharacterCodingException ex) {
+      throw new IllegalArgumentException("Malformed UTF-16LE wstring", ex);
+    }
   }
 
   private static void writeWString(PacketWriter w, String text) {
