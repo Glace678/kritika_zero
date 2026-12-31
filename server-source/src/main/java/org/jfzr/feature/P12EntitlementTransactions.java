@@ -2868,6 +2868,8 @@ final class P12EntitlementTransactions {
     return resetGachaBoardAtomic(stateDao, characterId, oidProduct, eventId, null);
   }
 
+  private record GachaResetTarget(int boardSize, int nextReset, int maxReset) {}
+
   static boolean resetGachaBoardAtomic(
       P12WaveStateDao stateDao,
       int characterId,
@@ -2881,6 +2883,7 @@ final class P12EntitlementTransactions {
       return false;
     }
     P12GachaBoardService.ensureSchema(stateDao);
+    ensurePointLedgerSchema(stateDao);
     String safeEventId =
         eventId == null || eventId.isBlank() ? P12GachaBoardService.DEFAULT_EVENT_ID : eventId.trim();
     long now = System.currentTimeMillis();
@@ -2921,29 +2924,28 @@ final class P12EntitlementTransactions {
         P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         offer.base().productId(),
         offer);
+    GachaResetTarget resetTarget = loadAndValidateGachaResetTargetInTx(connection, characterId, eventId);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long cashAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
     recordGoldLedgerInTx(
-        connection,
-        buyer.accountId(),
-        characterId,
-        P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
-        offer.base(),
-        cashAfter);
-    logCashPurchaseInTx(
-        connection,
-        buyer.accountId(),
-        characterId,
-        offer.base().productId(),
-        offer.base().price(),
-        cashAfter);
+        connection, buyer.accountId(), characterId,
+        P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, offer.base(), cashAfter);
+    long purchaseLogId =
+        logCashPurchaseInTx(
+            connection, buyer.accountId(), characterId,
+            offer.base().productId(), offer.base().price(), cashAfter);
+    if (purchaseLogId > 0L && offer.base().cashCurrency() && offer.base().price() > 0L) {
+      recordPointRebateInTx(
+          connection, purchaseLogId, buyer.accountId(), characterId,
+          oidProduct, offer.base().price(), now);
+    }
     incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
-    refreshGachaBoardRowInTx(connection, characterId, eventId, now);
+    persistRefreshedGachaBoardRowInTx(connection, characterId, eventId, resetTarget, now);
     return true;
   }
 
-  private static void refreshGachaBoardRowInTx(
-      Connection connection, int characterId, String eventId, long now) throws SQLException {
+  private static GachaResetTarget loadAndValidateGachaResetTargetInTx(
+      Connection connection, int characterId, String eventId) throws SQLException {
     int boardSize = P12GachaBoardService.DEFAULT_BOARD_SIZE;
     int resetCount = 0;
     int maxReset = P12GachaBoardService.DEFAULT_MAX_RESET_COUNT;
@@ -2957,21 +2959,29 @@ final class P12EntitlementTransactions {
         if (rows.next()) {
           boardSize = Math.max(1, rows.getInt(1));
           resetCount = rows.getInt(2);
-          maxReset = Math.max(rows.getInt(3), resetCount + 1);
+          maxReset = rows.getInt(3);
         }
       }
     }
-    int nextReset = resetCount + 1;
+    if (maxReset <= 0 || resetCount < 0 || resetCount >= maxReset) {
+      throw new BusinessRejectionException("Gacha board reset limit reached");
+    }
+    return new GachaResetTarget(boardSize, resetCount + 1, maxReset);
+  }
+
+  private static void persistRefreshedGachaBoardRowInTx(
+      Connection connection, int characterId, String eventId, GachaResetTarget target, long now)
+      throws SQLException {
     P12GachaBoardService.BoardState fresh =
         P12GachaBoardCodec.buildShuffledBoard(
-            characterId, eventId, boardSize, nextReset, Math.max(maxReset, nextReset));
+            characterId, eventId, target.boardSize(), target.nextReset(), target.maxReset());
     String upsertSql =
         "INSERT INTO p12_gacha_board(character_id, event_id, board_size, opened_mask,"
             + " grand_prize_mask, reset_count, max_reset_count, cell_rewards_json, updated_at)"
             + " VALUES(?, ?, ?, 0, ?, ?, ?, ?, ?)"
             + " ON CONFLICT(character_id, event_id) DO UPDATE SET"
             + " opened_mask = 0, grand_prize_mask = excluded.grand_prize_mask,"
-            + " reset_count = excluded.reset_count, max_reset_count = excluded.max_reset_count,"
+            + " reset_count = excluded.reset_count,"
             + " cell_rewards_json = excluded.cell_rewards_json, updated_at = excluded.updated_at";
     try (PreparedStatement stmt = connection.prepareStatement(upsertSql)) {
       stmt.setInt(1, characterId);
