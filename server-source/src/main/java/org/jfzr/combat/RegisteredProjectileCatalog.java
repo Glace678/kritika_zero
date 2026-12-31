@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.redteam.guards.L060_ProjectileFlightGuard;
 import org.w3c.dom.Element;
 
 public final class RegisteredProjectileCatalog {
@@ -37,11 +38,18 @@ public final class RegisteredProjectileCatalog {
         new ProjectileSpec(DEFAULT_SPEED, DEFAULT_LIFE_TIME, DEFAULT_MAX_PIERCE, DEFAULT_MAX_RANGE);
 
     ProjectileSpec merge(ProjectileSpec other) {
+      L060_ProjectileFlightGuard.BoundCastSpec merged =
+          L060_ProjectileFlightGuard.conservativeMergeSpec(
+              speed,
+              lifeTime,
+              maxPierce,
+              maxRange,
+              other.speed,
+              other.lifeTime,
+              other.maxPierce,
+              other.maxRange);
       return new ProjectileSpec(
-          Math.max(speed, other.speed),
-          Math.max(lifeTime, other.lifeTime),
-          Math.max(maxPierce, other.maxPierce),
-          Math.max(maxRange, other.maxRange));
+          merged.speed(), merged.lifeTimeSec(), merged.maxPierce(), merged.maxRange());
     }
   }
 
