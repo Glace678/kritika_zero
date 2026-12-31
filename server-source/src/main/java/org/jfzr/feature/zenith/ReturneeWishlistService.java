@@ -12,13 +12,16 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.feature.WriteTxn;
@@ -28,12 +31,37 @@ import org.w3c.dom.Node;
 public final class ReturneeWishlistService {
   public static final int DEFAULT_PITY_THRESHOLD = 10;
   private static final AtomicLong SAVEPOINT_SEQ = new AtomicLong();
+  private static final Pattern ITEM_ID_PATTERN = Pattern.compile("[A-Za-z0-9_]{1,160}");
 
   public record ReturneeGrade(
       int gradeId, int absentDays, int benefitDays, String giftItemId, int giftCount) {}
 
   public record ReturneePolicy(
       boolean enabled, double expBonusRate, int extraRewardBoxes, Map<Integer, ReturneeGrade> grades) {}
+
+  public record WishlistPoolEntry(
+      String itemId, Set<Integer> allowedClasses, int minLevel, int maxLevel, int pityThreshold) {
+    public WishlistPoolEntry {
+      validateItemId(itemId);
+      if (allowedClasses == null) {
+        throw new IllegalArgumentException("allowedClasses required");
+      }
+      for (Integer cls : allowedClasses) {
+        if (cls == null || cls < 0) {
+          throw new IllegalArgumentException("Invalid classType in allowedClasses");
+        }
+      }
+      allowedClasses = Set.copyOf(allowedClasses);
+      if (minLevel < 1 || maxLevel < minLevel || pityThreshold < 1) {
+        throw new IllegalArgumentException("Invalid wishlist pool entry bounds");
+      }
+    }
+
+    public boolean matchesCharacter(int classType, int level) {
+      boolean classOk = allowedClasses.isEmpty() || allowedClasses.contains(classType);
+      return classOk && level >= minLevel && level <= maxLevel;
+    }
+  }
 
   public record WishlistStatus(
       long characterId, String targetItemId, int clears, int threshold, boolean guaranteedReady) {}
@@ -46,9 +74,11 @@ public final class ReturneeWishlistService {
       long claimedAtMs) {}
 
   private final ReturneePolicy policy;
+  private final Map<String, WishlistPoolEntry> allowedPool;
 
-  private ReturneeWishlistService(ReturneePolicy policy) {
+  private ReturneeWishlistService(ReturneePolicy policy, Map<String, WishlistPoolEntry> allowedPool) {
     this.policy = policy;
+    this.allowedPool = allowedPool;
   }
 
   public static ReturneeWishlistService loadFromResourceRoot(Path resourceRoot) throws Exception {
@@ -83,7 +113,29 @@ public final class ReturneeWishlistService {
           attr(val, "ReturneeGift"), Integer.parseInt(attr(val, "ReturneeGiftValue"))));
     }
     return new ReturneeWishlistService(
-        new ReturneePolicy(enabled, expBonus, extraBoxes, Collections.unmodifiableMap(grades)));
+        new ReturneePolicy(enabled, expBonus, extraBoxes, Collections.unmodifiableMap(grades)),
+        null);
+  }
+
+  public ReturneeWishlistService withAllowedPool(Collection<WishlistPoolEntry> entries) {
+    if (entries == null) {
+      throw new IllegalArgumentException("Allowed pool entries required");
+    }
+    Map<String, WishlistPoolEntry> pool = new LinkedHashMap<>();
+    for (WishlistPoolEntry entry : entries) {
+      if (entry == null || pool.putIfAbsent(entry.itemId(), entry) != null) {
+        throw new IllegalArgumentException("Null or duplicate wishlist pool entry");
+      }
+    }
+    return new ReturneeWishlistService(policy, Collections.unmodifiableMap(pool));
+  }
+
+  public Map<String, WishlistPoolEntry> allowedPool() {
+    return allowedPool == null ? Map.of() : allowedPool;
+  }
+
+  public boolean hasAllowedPool() {
+    return allowedPool != null;
   }
 
   public ReturneePolicy policy() {
@@ -196,29 +248,89 @@ public final class ReturneeWishlistService {
   public WishlistStatus setWishlist(
       Connection conn, long characterId, String targetItemId, int threshold, long nowMs)
       throws SQLException {
-    if (characterId <= 0 || targetItemId == null || targetItemId.isBlank()
-        || threshold < 1 || nowMs < 0) {
+    if (characterId <= 0 || threshold < 1 || nowMs < 0) {
       throw new IllegalArgumentException("Invalid wishlist parameters");
     }
-    String cleanItem = targetItemId.strip();
+    validateItemId(targetItemId);
+    int effectiveThreshold = threshold;
+    if (allowedPool != null) {
+      WishlistPoolEntry entry = allowedPool.get(targetItemId);
+      if (entry == null) {
+        throw new IllegalArgumentException("Target item not in allowed wishlist pool: " + targetItemId);
+      }
+      effectiveThreshold = entry.pityThreshold();
+    }
+    return upsertWishlist(conn, characterId, targetItemId, effectiveThreshold, nowMs);
+  }
+
+  public WishlistStatus setWishlistForCharacter(
+      Connection conn,
+      long characterId,
+      int classType,
+      int level,
+      String targetItemId,
+      long nowMs)
+      throws SQLException {
+    if (characterId <= 0 || classType < 0 || level < 1 || nowMs < 0) {
+      throw new IllegalArgumentException("Invalid character wishlist parameters");
+    }
+    validateItemId(targetItemId);
+    if (allowedPool == null) {
+      throw new IllegalStateException("Wishlist pool is not configured");
+    }
+    WishlistPoolEntry entry = allowedPool.get(targetItemId);
+    if (entry == null) {
+      throw new IllegalArgumentException("Target item not in allowed wishlist pool: " + targetItemId);
+    }
+    if (!entry.matchesCharacter(classType, level)) {
+      throw new IllegalArgumentException("Character not eligible for wishlist item: " + targetItemId);
+    }
+    return upsertWishlist(conn, characterId, targetItemId, entry.pityThreshold(), nowMs);
+  }
+
+  private WishlistStatus upsertWishlist(
+      Connection conn, long characterId, String targetItemId, int threshold, long nowMs)
+      throws SQLException {
     return inWriteTxn(conn, () -> {
       ensureSchema(conn);
+      rejectSameTargetThresholdDowngrade(conn, characterId, targetItemId, threshold);
       try (var ps = conn.prepareStatement(
           "INSERT INTO p14_returnee_wishlist(character_id,target_item_id,clears,threshold,updated_at_ms) "
               + "VALUES(?,?,0,?,?) ON CONFLICT(character_id) DO UPDATE SET "
               + "clears = CASE WHEN p14_returnee_wishlist.target_item_id = excluded.target_item_id "
               + "THEN p14_returnee_wishlist.clears ELSE 0 END, "
               + "target_item_id = excluded.target_item_id, "
-              + "threshold = excluded.threshold, "
+              + "threshold = CASE WHEN p14_returnee_wishlist.target_item_id = excluded.target_item_id "
+              + "THEN MAX(p14_returnee_wishlist.threshold, excluded.threshold) ELSE excluded.threshold END, "
               + "updated_at_ms = excluded.updated_at_ms")) {
         ps.setLong(1, characterId);
-        ps.setString(2, cleanItem);
+        ps.setString(2, targetItemId);
         ps.setInt(3, threshold);
         ps.setLong(4, nowMs);
         ps.executeUpdate();
       }
       return readStatus(conn, characterId);
     });
+  }
+
+  private static void rejectSameTargetThresholdDowngrade(
+      Connection conn, long characterId, String targetItemId, int newThreshold) throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "SELECT target_item_id, threshold FROM p14_returnee_wishlist WHERE character_id = ?")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        if (rs.next() && targetItemId.equals(rs.getString(1)) && newThreshold < rs.getInt(2)) {
+          throw new IllegalArgumentException(
+              "Cannot lower wishlist threshold for same target: " + rs.getInt(2) + " -> " + newThreshold);
+        }
+      }
+    }
+  }
+
+  private static void validateItemId(String itemId) {
+    if (itemId == null || !ITEM_ID_PATTERN.matcher(itemId).matches()) {
+      throw new IllegalArgumentException("Invalid wishlist targetItemId");
+    }
   }
 
   public WishlistStatus recordStageClear(
