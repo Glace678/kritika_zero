@@ -14,8 +14,16 @@ import org.jfzr.session.Session;
 public final class TradeWire {
   private TradeWire() {}
 
+  private static final int OP_TRADE_CANCEL = 0x91E0;
+
   public static Packet decode(Session session, Packet packet) {
+    if (packet == null) {
+      return null;
+    }
     int opcode = packet.opcode();
+    if (opcode != OP_TRADE_CANCEL && !isOnlineTownAlive(session)) {
+      return null;
+    }
     boolean allowLegacyConfirm = TradeTransactionService.allowLegacyZeroByteConfirm();
     int size = switch (opcode) {
       case 0xFDC8 -> 6;
@@ -23,7 +31,7 @@ public final class TradeWire {
       case 0x7FAB -> 16;
       case 0x410E -> 8;
       case 0xD57C, 0x5005 -> allowLegacyConfirm ? 0 : 4;
-      case 0x91E0 -> 0;
+      case OP_TRADE_CANCEL -> 0;
       default -> -1;
     };
     if (size < 0) {
@@ -35,24 +43,36 @@ public final class TradeWire {
       default -> size;
     };
     byte[] body = EconomyEnvelope.body(session, packet, size, maxSize);
-    if (body == null) {
+    if (body == null || !isValidPayload(opcode, body, allowLegacyConfirm)) {
       return null;
     }
+    return new Packet(opcode, body);
+  }
+
+  private static boolean isOnlineTownAlive(Session session) {
+    if (session == null || session.channel() == null) {
+      return true;
+    }
+    String dungeonRunId = session.dungeonRunId();
+    return session.villageEntry()
+        && session.characterId() > 0
+        && session.combatPlayerHp() > 0.0
+        && (dungeonRunId == null || dungeonRunId.isBlank());
+  }
+
+  private static boolean isValidPayload(int opcode, byte[] body, boolean allowLegacyConfirm) {
     var reader = new PacketReader(body);
     if (opcode == 0xD57C || opcode == 0x5005) {
       boolean validLen = allowLegacyConfirm
           ? (body.length == 0 || body.length == 4)
           : body.length == 4;
-      if (!validLen) {
-        return null;
-      }
-      if (body.length == 4 && reader.u32() > Integer.MAX_VALUE) {
-        return null;
+      if (!validLen || (body.length == 4 && reader.u32() > Integer.MAX_VALUE)) {
+        return false;
       }
     }
     if (opcode == 0xFDC8 && (reader.u16() * 2 + 2 != body.length
         || body[body.length - 1] != 0 || body[body.length - 2] != 0)) {
-      return null;
+      return false;
     }
     if (opcode == 0x7FAB) {
       long index = reader.u32();
@@ -60,9 +80,9 @@ public final class TradeWire {
       long slot = reader.u32();
       long count = reader.u32();
       if (index > 4095 || tab > 65535 || slot > 4095 || count <= 0 || count > Integer.MAX_VALUE) {
-        return null;
+        return false;
       }
     }
-    return new Packet(opcode, body);
+    return true;
   }
 }
