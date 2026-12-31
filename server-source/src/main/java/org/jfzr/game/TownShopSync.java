@@ -20,6 +20,7 @@ import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.*;
 import org.jfzr.protocol.*;
+import org.jfzr.redteam.guards.L066_NpcSellEligibilityGuard;
 import org.jfzr.session.Session;
 
 /** Ordinary local NPCs, normal gold offers only; special currencies/limited events fail closed. */
@@ -263,7 +264,10 @@ public final class TownShopSync {
           throw new IllegalArgumentException("Item cannot be sold");
         }
 
-        long price = sellingPrice(connection, db, rows2);
+        long price =
+            L066_NpcSellEligibilityGuard.assertSellableSlotInTx(
+                connection, id, a, b, 0L, n, db.solo().enabled());
+        verifySellPriceWithinBuyFloor(connection, rows2.getString(8), price);
         long instance = rows2.getLong(1);
         int count = rows2.getInt(2);
         long proceeds = Math.multiplyExact(price, n);
@@ -289,25 +293,6 @@ public final class TownShopSync {
         return new Sale(wallet, journal, sale);
       }
     }
-  }
-
-  private static long sellingPrice(Connection connection, Database db, ResultSet item)
-      throws SQLException {
-    long price = item.getLong(3);
-    if (item.wasNull() || price < 0) {
-      if (!db.solo().enabled()) {
-        throw new IllegalArgumentException("No supported canonical selling price");
-      }
-
-      price =
-          org.jfzr.balance.SoloEconomy.sell(
-              item.getInt(6), item.getString(5), item.getString(4));
-    }
-    if (price <= 0) {
-      throw new IllegalArgumentException("Unsellable item");
-    }
-    verifySellPriceWithinBuyFloor(connection, item.getString(8), price);
-    return price;
   }
 
   private static void verifySellPriceWithinBuyFloor(

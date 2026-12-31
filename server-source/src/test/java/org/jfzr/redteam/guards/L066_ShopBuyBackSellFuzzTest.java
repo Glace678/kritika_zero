@@ -11,14 +11,18 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.List;
 import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.balance.SoloEconomy;
 import org.jfzr.data.Database;
 import org.jfzr.data.EquipmentMigration;
 import org.jfzr.data.dao.EquipmentDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.P12TownConvenienceService;
 import org.jfzr.game.TownShopSync;
 import org.jfzr.protocol.InventoryItemBusiness;
 
@@ -48,6 +52,8 @@ public final class L066_ShopBuyBackSellFuzzTest {
         runner.verifyNormalSellAndSoloFallbackAllowed(conn);
       }
       runner.verifyNormalTownSellAndBuyBackFlow(db);
+      runner.verifyWiredTownShopSyncRoute(db);
+      runner.verifyWiredBatchSellRoute(db);
       runner.verifyUnmappedQuestTab4Fallback(work, solo);
     } finally {
       deleteTree(work);
@@ -69,6 +75,7 @@ public final class L066_ShopBuyBackSellFuzzTest {
 
   private void seedSchemaAndCatalog(Statement sql) throws Exception {
     sql.execute("ALTER TABLE character_inventory ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0");
+    sql.execute("ALTER TABLE character_inventory ADD COLUMN lock_state TEXT NOT NULL DEFAULT ''");
     sql.execute("INSERT INTO account(id,login,password_hash) VALUES(1,'l066-fuzz','')");
     sql.execute(
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,dia)"
@@ -134,27 +141,28 @@ public final class L066_ShopBuyBackSellFuzzTest {
         """
         INSERT INTO character_inventory(
           id,character_id,slot_key,slot_index,item_serial,item_serial_hi,
-          item_id,item_row_id,grade,durability,stack_count,equipped,expire_time,tab,is_locked
+          item_id,item_row_id,grade,durability,stack_count,equipped,expire_time,tab,is_locked,lock_state
         ) VALUES
-          (1, 1, 1,  0, 9001, 0, 'Normal_Sword',           101, 'RARE',      100, 1, 0, NULL,                  0, 0),
-          (2, 1, 2,  1, 9002, 0, 'Normal_Potion',          102, 'MIDDLE',    100, 5, 0, '2099-12-31 23:59:59', 1, 0),
-          (3, 1, 3,  2, 9003, 0, 'Normal_Ore',             103, 'COMMON',    100, 9, 0, NULL,                  3, 0),
-          (4, 1, 4,  3, 9004, 0, 'Solo_NullPrice_Sword',   104, 'RARE',      100, 1, 0, NULL,                  0, 0),
-          (5, 1, 5,  4, 9005, 0, 'Solo_NullPrice_Potion',  105, 'HIGH',      100, 3, 0, NULL,                  1, 0),
-          (6, 1, 6, 10, 9006, 0, 'Quest_Key_Tab4',         201, 'COMMON',    100, 1, 0, NULL,                  4, 0),
-          (7, 1, 7, 11, 9007, 0, 'Quest_Key_WithPrice',    202, 'COMMON',    100, 1, 0, NULL,                  2, 0),
-          (8, 1, 8, 12, 9008, 0, 'Pending_Token',          203, 'RARE',      100, 1, 0, NULL,                  9, 0),
-          (9, 1, 9, 13, 9009, 0, 'Quest_Key_WithPrice',    202, 'COMMON',    100, 1, 0, NULL,                  3, 0),
-          (10,1,10, 14, 9010, 0, 'Pending_Token',          203, 'RARE',      100, 1, 0, NULL,                  3, 0),
-          (11,1,11, 15, 9011, 0, 'Normal_Sword',           101, 'RARE',      100, 1, 1, NULL,                  0, 0),
-          (12,1,12, 16, 9012, 0, 'Normal_Sword',           101, 'RARE',      100, 1, 0, NULL,                  0, 1),
-          (13,1,13, 17, 9013, 0, 'Normal_Potion',          102, 'MIDDLE',    100, 2, 0, '2020-01-01 00:00:00', 1, 0),
-          (14,1,14, 18, 9014, 0, 'Normal_Potion',          102, 'MIDDLE',    100, 2, 0, 'not-a-timestamp',     1, 0),
-          (15,1,15, 19, 9015, 0, 'NegPrice_Special',       204, 'RARE',      100, 2, 0, NULL,                  3, 0),
-          (16,1,16, 20, 9016, 0, 'ZeroPrice_Special',      205, 'LEGENDARY', 100, 1, 0, NULL,                  0, 0),
-          (17,1,17, 21, 9017, 0, 'Flagged_Unsellable',     206, 'RARE',      100, 1, 0, NULL,                  0, 0),
-          (18,1,18, 22, 9018, 0, 'Flagged_Unsellable_Zero',207, 'COMMON',    100, 2, 0, NULL,                  3, 0),
-          (19,1,19, 23, 9019, 0, 'Normal_Ore',             103, 'COMMON',    100, 0, 0, NULL,                  3, 0)
+          (1, 1, 1,  0, 9001, 0, 'Normal_Sword',           101, 'RARE',      100, 1, 0, NULL,                  0, 0, ''),
+          (2, 1, 2,  1, 9002, 0, 'Normal_Potion',          102, 'MIDDLE',    100, 5, 0, '2099-12-31 23:59:59', 1, 0, ''),
+          (3, 1, 3,  2, 9003, 0, 'Normal_Ore',             103, 'COMMON',    100, 9, 0, NULL,                  3, 0, ''),
+          (4, 1, 4,  3, 9004, 0, 'Solo_NullPrice_Sword',   104, 'RARE',      100, 1, 0, NULL,                  0, 0, ''),
+          (5, 1, 5,  4, 9005, 0, 'Solo_NullPrice_Potion',  105, 'HIGH',      100, 3, 0, NULL,                  1, 0, ''),
+          (6, 1, 6, 10, 9006, 0, 'Quest_Key_Tab4',         201, 'COMMON',    100, 1, 0, NULL,                  4, 0, ''),
+          (7, 1, 7, 11, 9007, 0, 'Quest_Key_WithPrice',    202, 'COMMON',    100, 1, 0, NULL,                  2, 0, ''),
+          (8, 1, 8, 12, 9008, 0, 'Pending_Token',          203, 'RARE',      100, 1, 0, NULL,                  9, 0, ''),
+          (9, 1, 9, 13, 9009, 0, 'Quest_Key_WithPrice',    202, 'COMMON',    100, 1, 0, NULL,                  3, 0, ''),
+          (10,1,10, 14, 9010, 0, 'Pending_Token',          203, 'RARE',      100, 1, 0, NULL,                  3, 0, ''),
+          (11,1,11, 15, 9011, 0, 'Normal_Sword',           101, 'RARE',      100, 1, 1, NULL,                  0, 0, ''),
+          (12,1,12, 16, 9012, 0, 'Normal_Sword',           101, 'RARE',      100, 1, 0, NULL,                  0, 1, ''),
+          (13,1,13, 17, 9013, 0, 'Normal_Potion',          102, 'MIDDLE',    100, 2, 0, '2020-01-01 00:00:00', 1, 0, ''),
+          (14,1,14, 18, 9014, 0, 'Normal_Potion',          102, 'MIDDLE',    100, 2, 0, 'not-a-timestamp',     1, 0, ''),
+          (15,1,15, 19, 9015, 0, 'NegPrice_Special',       204, 'RARE',      100, 2, 0, NULL,                  3, 0, ''),
+          (16,1,16, 20, 9016, 0, 'ZeroPrice_Special',      205, 'LEGENDARY', 100, 1, 0, NULL,                  0, 0, ''),
+          (17,1,17, 21, 9017, 0, 'Flagged_Unsellable',     206, 'RARE',      100, 1, 0, NULL,                  0, 0, ''),
+          (18,1,18, 22, 9018, 0, 'Flagged_Unsellable_Zero',207, 'COMMON',    100, 2, 0, NULL,                  3, 0, ''),
+          (19,1,19, 23, 9019, 0, 'Normal_Ore',             103, 'COMMON',    100, 0, 0, NULL,                  3, 0, ''),
+          (20,1,20, 24, 9020, 0, 'Normal_Sword',           101, 'RARE',      100, 1, 0, NULL,                  0, 0, 'LOCKED')
         """);
   }
 
@@ -192,6 +200,9 @@ public final class L066_ShopBuyBackSellFuzzTest {
     expectRejected(
         () -> L066_NpcSellEligibilityGuard.assertSellableSlotInTx(conn, CHAR_ID, 0, 16, 101, true),
         "is_locked=1 item must reject");
+    expectRejected(
+        () -> L066_NpcSellEligibilityGuard.assertSellableSlotInTx(conn, CHAR_ID, 0, 24, 101, true),
+        "lock_state=LOCKED item must reject even when is_locked=0");
     expectRejected(
         () -> L066_NpcSellEligibilityGuard.assertSellableSlotInTx(conn, CHAR_ID, 1, 17, 102, true),
         "expired item must reject");
@@ -298,6 +309,92 @@ public final class L066_ShopBuyBackSellFuzzTest {
     check(offers.size() == 1, "buyback list has 1 offer after normal sale");
     var restored = buyBack.restore(CHAR_ID, VENDOR, offers.getFirst().ticket());
     check(restored.wallet() == INITIAL_GOLD, "buyback restored exact initial gold");
+  }
+
+  private void verifyWiredTownShopSyncRoute(Database db) throws Exception {
+    String before;
+    try (Connection conn = db.open()) {
+      before = snapshot(conn);
+    }
+    int[][] forbiddenSlots = {
+      {4, 10, 1}, // QUEST_TAB tab=4 NULL SellPrice
+      {2, 11, 1}, // QUEST_TAB tab=2 positive SellPrice
+      {9, 12, 1}, // PENDING tab=9
+      {3, 13, 1}, // spoofed MATERIAL_TAB holding QUEST_TAB ItemInfo
+      {3, 14, 1}, // spoofed MATERIAL_TAB holding PENDING ItemInfo
+      {0, 16, 1}, // is_locked=1
+      {0, 24, 1}, // is_locked=0, lock_state='LOCKED'
+      {3, 19, 1}, // explicit SellPrice=-1 in solo mode
+      {0, 20, 1}, // explicit SellPrice=0 in solo mode
+    };
+    for (int[] target : forbiddenSlots) {
+      expectRejected(
+          () -> TownShopSync.sell(db, CHAR_ID, VENDOR, target[0], target[1], target[2]),
+          "TownShopSync.sell must reject tab=" + target[0] + " slot=" + target[1]);
+    }
+    try (Connection conn = db.open()) {
+      check(before.equals(snapshot(conn)), "wired TownShopSync rejections must not mutate DB");
+    }
+    long expectedSolo = SoloEconomy.sell(25, "HIGH", "CONSUME");
+    long afterSolo = TownShopSync.sell(db, CHAR_ID, VENDOR, 1, 4, 1);
+    check(
+        afterSolo == INITIAL_GOLD + expectedSolo,
+        "TownShopSync.sell allows solo NULL SellPrice legal consumable");
+  }
+
+  private void verifyWiredBatchSellRoute(Database db) throws Exception {
+    var dao = new P12WaveStateDao(db);
+    String before;
+    try (Connection conn = db.open()) {
+      before = snapshot(conn);
+    }
+    List<P12StockSaveBridge.SellItemRequest> forbiddenRequests =
+        List.of(
+            new P12StockSaveBridge.SellItemRequest(4, 10, 1),
+            new P12StockSaveBridge.SellItemRequest(-1, 10, 1),
+            new P12StockSaveBridge.SellItemRequest(2, 11, 1),
+            new P12StockSaveBridge.SellItemRequest(9, 12, 1),
+            new P12StockSaveBridge.SellItemRequest(3, 13, 1),
+            new P12StockSaveBridge.SellItemRequest(3, 14, 1),
+            new P12StockSaveBridge.SellItemRequest(0, 16, 1),
+            new P12StockSaveBridge.SellItemRequest(0, 24, 1),
+            new P12StockSaveBridge.SellItemRequest(3, 19, 1),
+            new P12StockSaveBridge.SellItemRequest(0, 20, 1),
+            new P12StockSaveBridge.SellItemRequest(0, 3, 1),
+            new P12StockSaveBridge.SellItemRequest(0, 21, 1));
+    for (var req : forbiddenRequests) {
+      var res =
+          P12TownConvenienceService.sellInventoryItemsAtomic(
+              dao, (int) CHAR_ID, List.of(req), VENDOR, true);
+      check(
+          res.outcome() == P12StockSaveBridge.Outcome.REJECTED && res.primaryId() == 0L,
+          "batch sell must reject tab=" + req.tabCategory() + " slot=" + req.slotIndex());
+    }
+    var mixed =
+        P12TownConvenienceService.sellInventoryItemsAtomic(
+            dao,
+            (int) CHAR_ID,
+            List.of(
+                new P12StockSaveBridge.SellItemRequest(1, 1, 1),
+                new P12StockSaveBridge.SellItemRequest(0, 16, 1)),
+            VENDOR,
+            true);
+    check(
+        mixed.outcome() == P12StockSaveBridge.Outcome.REJECTED && mixed.primaryId() == 0L,
+        "mixed batch with locked item must atomically roll back");
+    try (Connection conn = db.open()) {
+      check(before.equals(snapshot(conn)), "wired batch sell rejections must not mutate DB");
+    }
+    var ok =
+        P12TownConvenienceService.sellInventoryItemsAtomic(
+            dao,
+            (int) CHAR_ID,
+            List.of(new P12StockSaveBridge.SellItemRequest(1, 1, 2)),
+            VENDOR,
+            true);
+    check(
+        ok.outcome() == P12StockSaveBridge.Outcome.COMMITTED && ok.primaryId() == 500L,
+        "batch sell of normal consumable must commit +500 gold");
   }
 
   private void verifyUnmappedQuestTab4Fallback(Path work, SoloBalance solo) throws Exception {
