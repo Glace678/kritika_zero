@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.MailService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
@@ -64,6 +65,7 @@ public final class LoopG11BettingClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -834,6 +836,7 @@ public final class LoopG11BettingClosureRegression {
       onlineAlice.accountId(1L);
       onlineAlice.playerSerial(1010);
       onlineAlice.account("Alice");
+      onlineAlice.villageEntry(true);
       byte[] p8 = new PacketWriter().u32(1).u32(100).toByteArray();
       byte[] p12 = new PacketWriter().u32(1).u32(0).u32(200).toByteArray();
       byte[] p16 = new PacketWriter().u32(1).u32(0).u64(300L).toByteArray();
@@ -1022,6 +1025,93 @@ public final class LoopG11BettingClosureRegression {
     }
   }
 
+  private static void verifyBettingMailEscrowClaimEndToEnd(Database db, P12WaveStateDao dao)
+      throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    MailService mailService = new MailService(db);
+
+    check(P12EconomyService.OP_BETTING_REWARD == 0xAB57,
+        "线协议与直发钱包竞猜领奖操作码保持 0xAB57");
+    check(P12EconomyService.MAIL_ESCROW_BETTING_REWARD_OPCODE == 0xA89C,
+        "转邮托管记账操作码对齐 OrdinaryMailJournal.BETTING_REWARD (0xA89C)");
+
+    // 1. 满钱包中奖触发转邮后降低角色金币并调用 MailService.claim 完成核销
+    P12EconomyService.openBettingRound(dao, 209, System.currentTimeMillis() + 60_000L, 500);
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "Alice 在 209 轮下注 1000");
+    check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(3000).toByteArray())) == 0, "Bob 在 209 轮下注 3000");
+    P12EconomyService.settleBettingRound(dao, 209, 1, "MailClaimChamp");
+
+    long savedAliceGold = goldOf(db, 101);
+    exec(db, "UPDATE game_character SET gold = " + Integer.MAX_VALUE + " WHERE id = 101");
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "满钱包中奖触发竞猜转邮成功");
+    long mailId = queryLong(db, "SELECT mail_id FROM p4_mail_delivery WHERE owner = 101 AND source_key = ?",
+        "betting:payout:209:101:1");
+    check(mailId > 0L, "满钱包转邮写入 p4_mail_delivery 凭证");
+    check(queryLong(db, "SELECT reason_opcode FROM economy_ledger_tx WHERE request_key = ?",
+        "bet:payout:209:101") == P12EconomyService.MAIL_ESCROW_BETTING_REWARD_OPCODE,
+        "转邮托管事务 reason_opcode 为 0xA89C");
+
+    exec(db, "UPDATE game_character SET gold = " + savedAliceGold + " WHERE id = 101");
+    MailService.Claim claimed = mailService.claim(101L, mailId);
+    check(claimed.wallet() == savedAliceGold + 3800L && goldOf(db, 101) == savedAliceGold + 3800L,
+        "MailService.claim 领取竞猜转邮后金币准确到账 3800");
+    check(queryLong(db, "SELECT claimed FROM track2_mail WHERE id = ?", mailId) == 1L,
+        "MailService.claim 领取后 track2_mail.claimed == 1");
+    long aliceEscrowNet = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        "escrow:mail:101:" + mailId, "escrow:mail:101:" + mailId);
+    check(aliceEscrowNet == 0L, "满钱包竞猜转邮领取后 escrow:mail:101:<mailId> 余额归零");
+
+    // 2. 超大额（> Integer.MAX_VALUE）分片转邮邮件逐封调用 MailService.claim 均可正常核销
+    long savedAliceBeforeChunk = goldOf(db, 101);
+    P12EconomyService.openBettingRound(dao, 210, System.currentTimeMillis() + 60_000L, 0);
+    exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+        + " VALUES(101, 210, 1, 2500000000, 'PLACED', 1)");
+    seedBettingPoolFunding(db, 210, 2_500_000_000L);
+    P12EconomyService.settleBettingRound(dao, 210, 1, "ChunkClaimChamp");
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "超大额派彩分片转邮成功");
+    long part1Id = queryLong(db, "SELECT mail_id FROM p4_mail_delivery WHERE owner = 101 AND source_key = ?",
+        "betting:payout:210:101:1");
+    long part2Id = queryLong(db, "SELECT mail_id FROM p4_mail_delivery WHERE owner = 101 AND source_key = ?",
+        "betting:payout:210:101:2");
+    long part2Expected = 2_500_000_000L - (long) Integer.MAX_VALUE;
+    exec(db, "UPDATE game_character SET gold = 0 WHERE id = 101");
+    MailService.Claim part1Claim = mailService.claim(101L, part1Id);
+    check(part1Claim.wallet() == Integer.MAX_VALUE && goldOf(db, 101) == Integer.MAX_VALUE,
+        "超大额分片邮件 #1 领取后金币到账 Integer.MAX_VALUE");
+    check(queryLong(db, "SELECT claimed FROM track2_mail WHERE id = ?", part1Id) == 1L,
+        "超大额分片邮件 #1 领取后 claimed == 1");
+    long part1EscrowNet = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        "escrow:mail:101:" + part1Id, "escrow:mail:101:" + part1Id);
+    check(part1EscrowNet == 0L, "超大额分片邮件 #1 领取后 escrow 余额归零");
+
+    exec(db, "UPDATE game_character SET gold = 0 WHERE id = 101");
+    MailService.Claim part2Claim = mailService.claim(101L, part2Id);
+    check(part2Claim.wallet() == part2Expected && goldOf(db, 101) == part2Expected,
+        "超大额分片邮件 #2 领取后剩余金币准确到账");
+    check(queryLong(db, "SELECT claimed FROM track2_mail WHERE id = ?", part2Id) == 1L,
+        "超大额分片邮件 #2 领取后 claimed == 1");
+    long part2EscrowNet = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        "escrow:mail:101:" + part2Id, "escrow:mail:101:" + part2Id);
+    check(part2EscrowNet == 0L, "超大额分片邮件 #2 领取后 escrow 余额归零");
+
+    exec(db, "UPDATE game_character SET gold = " + savedAliceBeforeChunk + " WHERE id = 101");
+    verifyJournalBalanced(db);
+  }
+
   private static void verifyRoundImmutabilityAndSoftDeleteGuard(Database db, P12WaveStateDao dao)
       throws Exception {
     boolean reopenRejected = false;
@@ -1077,6 +1167,7 @@ public final class LoopG11BettingClosureRegression {
         verifyOnlineEnvelopeAndReplayProtection(db, dao);
         verifyCrossPathUnifiedPoolFallbackAndIdempotency(db, dao);
         verifyRoundImmutabilityAndSoftDeleteGuard(db, dao);
+        verifyBettingMailEscrowClaimEndToEnd(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }

@@ -44,6 +44,9 @@ public final class P12EconomyService {
   public static final int OP_CASH_EXCHANGE_GOLD_LIST = 0xE583;
   public static final int OP_BETTING_REQUEST = 0x30A2;
   public static final int OP_BETTING_REWARD = 0xAB57;
+  // 与 OrdinaryMailJournal.BETTING_REWARD (0xA89C) 对齐的竞猜转邮托管账本操作码；
+  // 线协议分发与直发钱包记账继续使用 OP_BETTING_REWARD (0xAB57)。
+  public static final int MAIL_ESCROW_BETTING_REWARD_OPCODE = 0xA89C;
   public static final int OP_BETTING_INFO = 0xBCE9;
   public static final int OP_BETTING_GUILD_COMP_INFO = 0xD133;
   public static final int OP_LUCKY_CHANGE_NUMBER = ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER;
@@ -917,7 +920,7 @@ public final class P12EconomyService {
       if (poolBalance < payout) {
         throw new BusinessRejectionException("Insufficient betting pool balance");
       }
-      ledger = new UnifiedGameLedgerRepository(conn, OP_BETTING_REWARD, requestKey);
+      ledger = new UnifiedGameLedgerRepository(conn, MAIL_ESCROW_BETTING_REWARD_OPCODE, requestKey);
     }
     long remaining = payout;
     int partIndex = 0;
