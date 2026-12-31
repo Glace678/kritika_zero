@@ -12,11 +12,13 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.jfzr.data.Database;
+import org.jfzr.economy.MailService;
 
 public final class CharacterDeletionDeadlineRegression {
   private CharacterDeletionDeadlineRegression() {}
@@ -31,12 +33,14 @@ public final class CharacterDeletionDeadlineRegression {
     Path lifecycleFixture = workDir.resolve("character-deletion-lifecycle.fixture.db");
     Path boundaryFixture = workDir.resolve("character-deletion-boundary.fixture.db");
     Path shadowingFixture = workDir.resolve("character-deletion-shadowing.fixture.db");
+    Path rollbackFixture = workDir.resolve("character-deletion-rollback.fixture.db");
     try {
       checkDeadlineStates(fixture);
       checkMissingTableFault(missingTableFixture);
       checkLifecycleTransitionsAndPurge(lifecycleFixture);
       checkBoundaryAndConcurrentRace(boundaryFixture);
       checkSameAccountCooldownAndShadowingDisambiguation(shadowingFixture);
+      checkZeroDeleteSavepointRollback(rollbackFixture);
       System.out.println(
           "CHARACTER_DELETION_DEADLINE_OK: null, blank, missing, future, past, malformed, "
               + "missing-table, lifecycle, purge, 8-slot-reclaim, boundary, concurrent-race, "
@@ -47,6 +51,7 @@ public final class CharacterDeletionDeadlineRegression {
       deleteDbFiles(lifecycleFixture);
       deleteDbFiles(boundaryFixture);
       deleteDbFiles(shadowingFixture);
+      deleteDbFiles(rollbackFixture);
       if (ownDir) {
         Files.deleteIfExists(workDir);
       }
@@ -183,8 +188,31 @@ public final class CharacterDeletionDeadlineRegression {
     try (var db = new Database(fixture.toString())) {
       db.applySchema();
       checkExactBoundaryComplementarity(db);
+      checkWholeMinuteIsoPurge(db);
       checkConcurrentRestoreVsPurge(db);
     }
+  }
+
+  private static void checkWholeMinuteIsoPurge(Database db) throws Exception {
+    String login = "whole_minute_purge_acc";
+    long accId = new AccountDao(db).findOrCreate(login, "").id();
+    CharacterDao dao = new CharacterDao(db);
+    LocalDateTime wholeMinute = LocalDateTime.of(2026, 12, 30, 12, 0, 0);
+
+    CharacterDao.Character iso16 = dao.create(accId, 0, "wm_iso16", 1);
+    CharacterDao.Character iso19 = dao.create(accId, 1, "wm_iso19", 1);
+    CharacterDao.Character future16 = dao.create(accId, 2, "wm_future16", 1);
+    require(iso16 != null && iso19 != null && future16 != null, "seed whole-minute roles failed");
+
+    setDeleteAt(db, iso16.id(), "2026-12-30T12:00");
+    setDeleteAt(db, iso19.id(), "2026-12-30T12:00:00");
+    setDeleteAt(db, future16.id(), "2026-12-30T12:01");
+
+    int purged = dao.purgeExpiredByLogin(login, wholeMinute);
+    require(purged == 2, "whole-minute purge must delete both 16-char and 19-char rows, got " + purged);
+    require(dao.findByName(login, "wm_iso16") == null, "16-char whole-minute row must be purged");
+    require(dao.findByName(login, "wm_iso19") == null, "19-char whole-minute row must be purged");
+    require(dao.findByName(login, "wm_future16") != null, "future 16-char row must survive purge");
   }
 
   private static void checkExactBoundaryComplementarity(Database db) throws Exception {
@@ -430,6 +458,69 @@ public final class CharacterDeletionDeadlineRegression {
       try (var rs = ps.executeQuery()) {
         require(rs.next(), "insertRawActiveRow failed");
         return rs.getLong(1);
+      }
+    }
+  }
+
+  private static void checkZeroDeleteSavepointRollback(Path fixture) throws Exception {
+    try (var db = new Database(fixture.toString())) {
+      db.applySchema();
+      AccountDao accounts = new AccountDao(db);
+      CharacterDao dao = new CharacterDao(db);
+      MailService mailSvc = new MailService(db);
+
+      long senderAccId = accounts.findOrCreate("rollback_sender_acc", "").id();
+      long targetAccId = accounts.findOrCreate("rollback_target_acc", "").id();
+      CharacterDao.Character sender = dao.create(senderAccId, 0, "RollbackSender", 1);
+      CharacterDao.Character target = dao.create(targetAccId, 0, "RollbackTarget", 1);
+      require(sender != null && target != null, "seed rollback characters failed");
+
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        MailService.ensureSchema(conn);
+        sql.execute(
+            "CREATE TABLE IF NOT EXISTS p4_mail_delivery ("
+                + "owner INTEGER NOT NULL, source_key TEXT NOT NULL, "
+                + "mail_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(owner, source_key))");
+        sql.execute("UPDATE game_character SET gold = 5000 WHERE id = " + sender.id());
+      }
+      var sent = mailSvc.sendMail(sender.id(), "RollbackTarget", "CAS", "gold", 100L, 0L, 0L, List.of());
+      String past = LocalDateTime.now().minusHours(2).toString();
+      setDeleteAt(db, target.id(), past);
+
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        sql.execute(
+            "CREATE TRIGGER tr_test_cas_mismatch AFTER UPDATE OF deleted ON track2_mail "
+                + "WHEN NEW.deleted = 1 BEGIN "
+                + "UPDATE game_character SET delete_at = NULL WHERE id = NEW.owner; "
+                + "END");
+      }
+
+      int purgedOnMismatch = dao.purgeExpiredByLogin("rollback_target_acc");
+      require(purgedOnMismatch == 0, "CAS mismatch must return 0, got " + purgedOnMismatch);
+      require(past.equals(rawDeleteAt(db, target.id())), "rollback must preserve original delete_at");
+      require(countActiveMailById(db, sent.mailId()) == 1, "rollback must keep unclaimed mail active");
+      require(mailSvc.listDetailed(sender.id()).isEmpty(), "rollback must revert MAIL_RETURN delivery");
+
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        sql.execute("DROP TRIGGER tr_test_cas_mismatch");
+      }
+
+      int purgedAfterDrop = dao.purgeExpiredByLogin("rollback_target_acc");
+      require(purgedAfterDrop == 1, "purge must delete 1 row after trigger drop, got " + purgedAfterDrop);
+      require(dao.findByName("rollback_target_acc", "RollbackTarget") == null, "target must be deleted");
+      var returned = mailSvc.listDetailed(sender.id());
+      require(
+          returned.size() == 1 && "MAIL_RETURN".equals(returned.get(0).mailKind()),
+          "sender must receive MAIL_RETURN once purge commits");
+    }
+  }
+
+  private static int countActiveMailById(Database db, long mailId) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("SELECT COUNT(*) FROM track2_mail WHERE id = ? AND deleted = 0")) {
+      ps.setLong(1, mailId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
       }
     }
   }
