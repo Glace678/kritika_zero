@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -29,6 +30,7 @@ import org.jfzr.feature.PetAndServantLifecycleService.AutoFeedStatus;
 import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
 import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
 import org.jfzr.feature.PetAndServantLifecycleService.PetInstance;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
@@ -39,6 +41,7 @@ public final class PetAutoFeedRegression {
   private static final long PET_SERIAL = 910001L;
   private static final String FOOD_ID = "Pet_Consume_Food";
   private static final String BLADE_ID = "Blade";
+  private static final int[] CHECKSUM_TABLE = buildChecksumTable();
 
   private PetAutoFeedRegression() {}
 
@@ -158,6 +161,9 @@ public final class PetAutoFeedRegression {
       assertDispatch(stateDao, alice, RoleListBuilder.wstr(""), 0, "", "wstr('') close frame accepted");
       require(PetFoodSelection.loadSelectedFood(stateDao, CHAR_ALICE).isEmpty(), "wstr('') cleared auto_pet_food");
 
+      // 9b. Online EmbeddedChannel + NativeRequestEnvelope gate & positive round-trip
+      verifyOnlineAutoFeedGate(stateDao, validFood);
+
       // 10. Re-enable via 0xC452, auto-feed once (satiety 20 -> 50, inventory 2 -> 1), then reopen DB
       assertDispatch(stateDao, alice, validFood, 0, FOOD_ID, "re-select food for relogin check");
       AutoFeedResult fedBeforeRelogin = service.tryAutoFeedSummonedPet(CHAR_ALICE, 30, 0L);
@@ -182,6 +188,109 @@ public final class PetAutoFeedRegression {
     System.out.println(
         "PetAutoFeedRegression PASS: PetFoodSelection CRUD, 0xC452 wire/close contracts, "
             + "auto-feed threshold/exhaustion/disable, and relogin consistency verified");
+  }
+
+  private static void verifyOnlineAutoFeedGate(P12WaveStateDao stateDao, byte[] validFood) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      int op = P12InventoryTransformService.OP_SET_AUTO_PET_FOOD;
+      byte[] framedFood = wrapNativeEnvelope(op, validFood, 11);
+      byte[] badCrc = framedFood.clone();
+      badCrc[badCrc.length - 1] ^= (byte) 0xFF;
+
+      Session alive = onlineSession(channel, CHAR_ALICE, "Alice", true, 100.0);
+      Session dead = onlineSession(channel, CHAR_ALICE, "Alice", true, 0.0);
+      Session nonTown = onlineSession(channel, CHAR_ALICE, "Alice", false, 100.0);
+      Session unselected = onlineSession(channel, 0, "Alice", true, 100.0);
+
+      assertDispatch(stateDao, alive, validFood, 1, "", "online raw 0xC452 rejected");
+      assertDispatch(stateDao, alive, badCrc, 1, "", "online bad CRC 0xC452 rejected");
+      assertDispatch(stateDao, dead, framedFood, 1, "", "online dead 0xC452 rejected");
+      assertDispatch(stateDao, nonTown, framedFood, 1, "", "online non-town 0xC452 rejected");
+
+      Map<String, Object> unselectedOverrides = new LinkedHashMap<>();
+      P12InventoryTransformService.handle(
+          stateDao, CHAR_ALICE, unselected, "InventorySystem", new Packet(op, framedFood), unselectedOverrides);
+      require(
+          ((Number) unselectedOverrides.getOrDefault("Result", 0)).intValue() == 1,
+          "online unselected char 0xC452 rejected");
+      require(
+          "".equals(String.valueOf(unselectedOverrides.getOrDefault("PetFoodItemId", ""))),
+          "online unselected char PetFoodItemId empty");
+      require(
+          PetFoodSelection.loadSelectedFood(stateDao, CHAR_ALICE).isEmpty(),
+          "online rejections leave auto_pet_food untouched");
+
+      // Valid online town-alive framed set
+      assertDispatch(stateDao, alive, framedFood, 0, FOOD_ID, "online town-alive 0xC452 set accepted");
+      require(
+          Optional.of(FOOD_ID).equals(PetFoodSelection.loadSelectedFood(stateDao, CHAR_ALICE)),
+          "online 0xC452 persisted selected food");
+
+      // Dead / non-town cannot clear configured food
+      byte[] framedClear = wrapNativeEnvelope(op, RoleListBuilder.wstr(""), 12);
+      assertDispatch(stateDao, dead, framedClear, 1, "", "online dead 0xC452 clear rejected");
+      assertDispatch(stateDao, nonTown, framedClear, 1, "", "online non-town 0xC452 clear rejected");
+      require(
+          Optional.of(FOOD_ID).equals(PetFoodSelection.loadSelectedFood(stateDao, CHAR_ALICE)),
+          "rejected online clears leave persisted food intact");
+
+      // Valid online town-alive framed clear
+      assertDispatch(stateDao, alive, framedClear, 0, "", "online town-alive 0xC452 clear accepted");
+      require(
+          PetFoodSelection.loadSelectedFood(stateDao, CHAR_ALICE).isEmpty(),
+          "online 0xC452 cleared persisted food");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static Session onlineSession(
+      EmbeddedChannel channel, int characterId, String account, boolean villageEntry, double hp) {
+    Session session = new Session("autofeed-online-" + characterId, channel, null);
+    session.account(account);
+    session.characterId(characterId);
+    session.playerSerial(characterId + 500);
+    session.villageEntry(villageEntry);
+    session.combatPlayerHp(hp);
+    return session;
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    body[payload.length] = (byte) (sequence & 0xFF);
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc =
+        crcStep(
+            crcStep(
+                crcStep(
+                    crcStep(crcStep(crcStep(0, total), total >>> 8), stream), stream >>> 8),
+                opcode),
+            opcode >>> 8);
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crcStep(crc, body[i]);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return body;
+  }
+
+  private static int crcStep(int value, int input) {
+    return ((value << 8) & 0xFFFF) ^ CHECKSUM_TABLE[(value >>> 8) ^ (input & 0xFF)];
+  }
+
+  private static int[] buildChecksumTable() {
+    int[] table = new int[256];
+    for (int i = 0; i < table.length; i++) {
+      int value = i << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        value = ((value << 1) ^ ((value & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+      table[i] = value;
+    }
+    return table;
   }
 
   private static void assertDispatch(

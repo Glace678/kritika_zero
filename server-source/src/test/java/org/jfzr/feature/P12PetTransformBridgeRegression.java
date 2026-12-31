@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -25,6 +26,7 @@ import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
 import org.jfzr.feature.PetAndServantLifecycleService.PetInstance;
 import org.jfzr.feature.PetAndServantLifecycleService.PetProjection;
 import org.jfzr.feature.PetAndServantLifecycleService.TransformRules;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -41,6 +43,7 @@ public final class P12PetTransformBridgeRegression {
   private static final String SHAPE_STONE = "Pet_Shape_Change_Stone";
   private static final String RESTORE_STONE = "Pet_Shape_Restore_Stone";
   private static final String REROLL_STONE = "Pet_Stat_Reroll_Stone";
+  private static final int[] CHECKSUM_TABLE = buildChecksumTable();
   private static int assertions;
 
   private P12PetTransformBridgeRegression() {}
@@ -109,6 +112,7 @@ public final class P12PetTransformBridgeRegression {
     }
 
     verifyReopenPersistence(dbFile, rules);
+    verifyOnlineEnvelopeAndTownGate(rules);
   }
 
   private static void verifyMalformedAndInvalidPayloads(Database db, Session sessionA) {
@@ -432,6 +436,219 @@ public final class P12PetTransformBridgeRegression {
       require(countItem(reopened, CHAR_A, RESTORE_STONE) == 1, "reopen restore stone=1");
       require(countItem(reopened, CHAR_A, REROLL_STONE) == 1, "reopen reroll stone=1");
     }
+  }
+
+  private static void verifyOnlineEnvelopeAndTownGate(LifecycleRules rules) throws Exception {
+    Path onlineDbFile = Files.createTempFile("p12-pet-transform-online-", ".db");
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(onlineDbFile.toString(), SoloBalance.VANILLA)) {
+      try {
+        seedStockSchema(db);
+        PetAndServantLifecycleService lifecycle = new PetAndServantLifecycleService(db, rules);
+        PetAndServantLifecycleService.ensureSchema(db);
+        lifecycle.hatchOrAdoptPet(CHAR_A, PET_1, "Pet_Wolf_Alpha", 80, 100, "Shape_Wolf_Orig");
+        lifecycle.addExperience(CHAR_A, PET_1, 150L);
+        lifecycle.setPetTalent(CHAR_A, PET_1, "Talent_Crit_Boost");
+        lifecycle.setSummoned(CHAR_A, PET_1, true);
+        lifecycle.hatchOrAdoptPet(CHAR_A, PET_2, "Pet_Fox_Beta", 80, 100, "Shape_Fox_Orig");
+        insertPetInventoryRow(db, CHAR_A, PET_2, PetAndServantLifecycleService.PET_TAB, 3);
+        insertMaterial(db, CHAR_A, 1, EVOLVE_T1, 2);
+        insertMaterial(db, CHAR_A, 2, TALENT_STONE, 1);
+        insertMaterial(db, CHAR_A, 3, SHAPE_STONE, 1);
+        insertMaterial(db, CHAR_A, 4, RESTORE_STONE, 1);
+        insertMaterial(db, CHAR_A, 5, REROLL_STONE, 1);
+
+        Session alive = makeOnlineSession(channel, CHAR_A, 60001, "OwnerA", true, 100.0);
+        Session dead = makeOnlineSession(channel, CHAR_A, 60001, "OwnerA", true, 0.0);
+        Session nonTown = makeOnlineSession(channel, CHAR_A, 60001, "OwnerA", false, 100.0);
+        Session unselected = makeOnlineSession(channel, 0, 60001, "OwnerA", true, 100.0);
+
+        int[] ops = {
+          P12InventoryTransformService.OP_EVOLVE_PET,
+          P12InventoryTransformService.OP_TRANSFER_PET_TALENT,
+          P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+          P12InventoryTransformService.OP_RESTORE_PET_SHAPE,
+          P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT
+        };
+        String[] systems = {
+          "ItemTransformSystem",
+          "ItemTransformSystem",
+          "ItemTransformSystem",
+          "ItemTransformSystem",
+          "InventorySystem"
+        };
+        byte[][] rawBodies = {
+          P12PetTransformBridge.encodeEvolvePetRequest(PET_1, "Shape_Wolf_Online"),
+          P12PetTransformBridge.encodeTransferPetTalentRequest(PET_1, PET_2),
+          P12PetTransformBridge.encodeChangePetShapeRequest(PET_1, "Shape_Online_Aura"),
+          P12PetTransformBridge.encodeRestorePetShapeRequest(PET_1),
+          P12PetTransformBridge.encodeChangePetStatPctRequest(PET_1)
+        };
+
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        for (int i = 0; i < ops.length; i++) {
+          int op = ops[i];
+          byte[] raw = rawBodies[i];
+          byte[] framed = wrapNativeEnvelope(op, raw, i + 1);
+          byte[] badCrc = corruptEnvelopeCrc(framed);
+
+          assertOnlineRejected(dispatchAndDecode(db, alive, op, raw), op, "online raw");
+          assertOnlineRejected(dispatchAndDecode(db, alive, op, badCrc), op, "online bad CRC");
+          assertOnlineRejected(dispatchAndDecode(db, dead, op, framed), op, "online dead");
+          assertOnlineRejected(dispatchAndDecode(db, nonTown, op, framed), op, "online non-town");
+
+          Map<String, Object> unselectedOverrides = new LinkedHashMap<>();
+          P12InventoryTransformService.handle(
+              dao, CHAR_A, unselected, systems[i], new Packet(op, framed), unselectedOverrides);
+          assertOnlineRejected(unselectedOverrides, op, "online unselected char");
+        }
+
+        require(readGold(db, CHAR_A) == 10_000L, "online rejections leave gold unchanged");
+        require(countItem(db, CHAR_A, EVOLVE_T1) == 2, "online rejections leave evolve stone");
+        require(countItem(db, CHAR_A, TALENT_STONE) == 1, "online rejections leave talent stone");
+        require(countItem(db, CHAR_A, SHAPE_STONE) == 1, "online rejections leave shape stone");
+        require(countItem(db, CHAR_A, RESTORE_STONE) == 1, "online rejections leave restore stone");
+        require(countItem(db, CHAR_A, REROLL_STONE) == 1, "online rejections leave reroll stone");
+        PetInstance untouched = lifecycle.getPet(CHAR_A, PET_1).orElseThrow();
+        require(untouched.evolveStage() == 0, "online rejections leave evolveStage=0");
+        require("Shape_Wolf_Orig".equals(untouched.shapeId()), "online rejections leave shape");
+        require("Talent_Crit_Boost".equals(untouched.talentId()), "online rejections leave talent");
+        require(untouched.statusPercentage() == 100, "online rejections leave pct=100");
+
+        // Positive online town-alive framed requests for all 5 protocols
+        Map<String, Object> evolveOk =
+            dispatchAndDecode(
+                db, alive, ops[0], wrapNativeEnvelope(ops[0], rawBodies[0], 21));
+        require(((Number) evolveOk.get("Result")).intValue() == 0, "online evolve Result=0");
+        require(((Number) evolveOk.get("EvolveType")).intValue() == 1, "online evolve EvolveType=1");
+        require(((Number) evolveOk.get("RdbSerial")).longValue() == PET_1, "online evolve RdbSerial");
+
+        Map<String, Object> talentOk =
+            dispatchAndDecode(
+                db, alive, ops[1], wrapNativeEnvelope(ops[1], rawBodies[1], 22));
+        require(((Number) talentOk.get("Result")).intValue() == 0, "online talent Result=0");
+        require(
+            ((Number) talentOk.get("InvenTab")).intValue()
+                == PetAndServantLifecycleService.PET_TAB,
+            "online talent InvenTab=6");
+        require(((Number) talentOk.get("SlotIndex")).intValue() == 3, "online talent SlotIndex=3");
+
+        Map<String, Object> changeOk =
+            dispatchAndDecode(
+                db, alive, ops[2], wrapNativeEnvelope(ops[2], rawBodies[2], 23));
+        require(((Number) changeOk.get("Result")).intValue() == 0, "online changeShape Result=0");
+        require(
+            "Shape_Online_Aura".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+            "online changeShape persisted");
+
+        Map<String, Object> restoreOk =
+            dispatchAndDecode(
+                db, alive, ops[3], wrapNativeEnvelope(ops[3], rawBodies[3], 24));
+        require(((Number) restoreOk.get("Result")).intValue() == 0, "online restoreShape Result=0");
+        require(
+            "Shape_Wolf_Orig".equals(lifecycle.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+            "online restoreShape persisted");
+
+        Map<String, Object> pctOk =
+            dispatchAndDecode(
+                db, alive, ops[4], wrapNativeEnvelope(ops[4], rawBodies[4], 25));
+        require(((Number) pctOk.get("Result")).intValue() == 0, "online statPct Result=0");
+        require(((Number) pctOk.get("NewPercentage")).intValue() == 137, "online statPct=137");
+
+        PetInstance finalPet1 = lifecycle.getPet(CHAR_A, PET_1).orElseThrow();
+        require(finalPet1.evolveStage() == 1, "online persisted evolveStage=1");
+        require("".equals(finalPet1.talentId()), "online persisted source talent cleared");
+        require(
+            "Talent_Crit_Boost".equals(lifecycle.getPet(CHAR_A, PET_2).orElseThrow().talentId()),
+            "online persisted target talent");
+        require(finalPet1.statusPercentage() == 137, "online persisted statPct=137");
+        require(readGold(db, CHAR_A) == 7_300L, "online persisted gold=7300");
+        require(countItem(db, CHAR_A, EVOLVE_T1) == 0, "online evolve stone consumed");
+        require(countItem(db, CHAR_A, TALENT_STONE) == 0, "online talent stone consumed");
+        require(countItem(db, CHAR_A, SHAPE_STONE) == 0, "online shape stone consumed");
+        require(countItem(db, CHAR_A, RESTORE_STONE) == 0, "online restore stone consumed");
+        require(countItem(db, CHAR_A, REROLL_STONE) == 0, "online reroll stone consumed");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+      Files.deleteIfExists(onlineDbFile);
+      Files.deleteIfExists(Path.of(onlineDbFile + "-wal"));
+      Files.deleteIfExists(Path.of(onlineDbFile + "-shm"));
+    }
+  }
+
+  private static void assertOnlineRejected(Map<String, Object> reply, int op, String reason) {
+    require(((Number) reply.get("Result")).intValue() == 1, reason + " rejected op=" + op);
+    if (op == P12InventoryTransformService.OP_EVOLVE_PET) {
+      require(((Number) reply.get("EvolveType")).intValue() == 0, reason + " EvolveType=0");
+      require(((Number) reply.get("RdbSerial")).longValue() == 0L, reason + " RdbSerial=0");
+    } else if (op == P12InventoryTransformService.OP_TRANSFER_PET_TALENT) {
+      require(((Number) reply.get("InvenTab")).intValue() == 0, reason + " InvenTab=0");
+      require(((Number) reply.get("SlotIndex")).intValue() == 0, reason + " SlotIndex=0");
+    } else if (op == P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT) {
+      require(((Number) reply.get("NewPercentage")).intValue() == 0, reason + " NewPercentage=0");
+    }
+  }
+
+  private static Session makeOnlineSession(
+      EmbeddedChannel channel,
+      int characterId,
+      int serial,
+      String accountName,
+      boolean villageEntry,
+      double hp) {
+    Session s = new Session("pet-bridge-online-" + characterId, channel, null);
+    s.characterId(characterId);
+    s.playerSerial(serial);
+    s.account(accountName);
+    s.villageEntry(villageEntry);
+    s.combatPlayerHp(hp);
+    return s;
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    body[payload.length] = (byte) (sequence & 0xFF);
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc =
+        crcStep(
+            crcStep(
+                crcStep(
+                    crcStep(crcStep(crcStep(0, total), total >>> 8), stream), stream >>> 8),
+                opcode),
+            opcode >>> 8);
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crcStep(crc, body[i]);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return body;
+  }
+
+  private static byte[] corruptEnvelopeCrc(byte[] enveloped) {
+    byte[] copy = enveloped.clone();
+    copy[copy.length - 1] ^= (byte) 0xFF;
+    return copy;
+  }
+
+  private static int crcStep(int value, int input) {
+    return ((value << 8) & 0xFFFF) ^ CHECKSUM_TABLE[(value >>> 8) ^ (input & 0xFF)];
+  }
+
+  private static int[] buildChecksumTable() {
+    int[] table = new int[256];
+    for (int i = 0; i < table.length; i++) {
+      int value = i << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        value = ((value << 1) ^ ((value & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+      table[i] = value;
+    }
+    return table;
   }
 
   private static Map<String, Object> dispatchAndDecode(

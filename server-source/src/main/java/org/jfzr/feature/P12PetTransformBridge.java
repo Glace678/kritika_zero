@@ -45,9 +45,15 @@ import org.jfzr.session.Session;
  * these costs or bounds).
  */
 public final class P12PetTransformBridge {
+  private static final int MAX_SHAPE_ID_CHARS = 128;
+  private static final int MIN_EVOLVE_BYTES = 8;
+  private static final int MAX_EVOLVE_BYTES = 8 + 4 + MAX_SHAPE_ID_CHARS * 2;
+  private static final int TALENT_BYTES = 16;
+  private static final int SINGLE_SERIAL_BYTES = 8;
+  private static final int MIN_CHANGE_SHAPE_BYTES = 12;
+  private static final int MAX_CHANGE_SHAPE_BYTES = 8 + 4 + MAX_SHAPE_ID_CHARS * 2;
   private static final int MIN_AUTO_PET_FOOD_BYTES = 4;
   private static final int MAX_AUTO_PET_FOOD_BYTES = 516;
-  private static final int MAX_SHAPE_ID_CHARS = 128;
   private static final Map<Database, Boolean> SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final IntBinaryOperator DEFAULT_ROLLER =
@@ -107,8 +113,9 @@ public final class P12PetTransformBridge {
 
   public static void handleEvolvePet(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> overrides) {
-    EvolveReq req = decodeEvolveRequest(packet == null ? null : packet.body());
-    if (!canExecute(dao, characterId, session) || req == null) {
+    byte[] payload = unwrapBody(session, packet, MIN_EVOLVE_BYTES, MAX_EVOLVE_BYTES);
+    EvolveReq req = decodeEvolveRequest(payload);
+    if (req == null || !canExecute(dao, characterId, session)) {
       rejectEvolve(overrides);
       return;
     }
@@ -125,8 +132,9 @@ public final class P12PetTransformBridge {
 
   public static void handleTransferPetTalent(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> overrides) {
-    TalentReq req = decodeTalentRequest(packet == null ? null : packet.body());
-    if (!canExecute(dao, characterId, session) || req == null) {
+    byte[] payload = unwrapBody(session, packet, TALENT_BYTES, TALENT_BYTES);
+    TalentReq req = decodeTalentRequest(payload);
+    if (req == null || !canExecute(dao, characterId, session)) {
       rejectTransferTalent(overrides);
       return;
     }
@@ -144,8 +152,9 @@ public final class P12PetTransformBridge {
 
   public static void handleRestorePetShape(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> overrides) {
-    long petSerial = decodeSingleSerial(packet == null ? null : packet.body());
-    if (!canExecute(dao, characterId, session) || petSerial <= 0L) {
+    byte[] payload = unwrapBody(session, packet, SINGLE_SERIAL_BYTES, SINGLE_SERIAL_BYTES);
+    long petSerial = decodeSingleSerial(payload);
+    if (petSerial <= 0L || !canExecute(dao, characterId, session)) {
       overrides.put("Result", 1);
       return;
     }
@@ -156,8 +165,9 @@ public final class P12PetTransformBridge {
 
   public static void handleChangePetShape(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> overrides) {
-    ShapeReq req = decodeChangeShapeRequest(packet == null ? null : packet.body());
-    if (!canExecute(dao, characterId, session) || req == null) {
+    byte[] payload = unwrapBody(session, packet, MIN_CHANGE_SHAPE_BYTES, MAX_CHANGE_SHAPE_BYTES);
+    ShapeReq req = decodeChangeShapeRequest(payload);
+    if (req == null || !canExecute(dao, characterId, session)) {
       overrides.put("Result", 1);
       return;
     }
@@ -168,8 +178,9 @@ public final class P12PetTransformBridge {
 
   public static void handleChangePetStatPct(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> overrides) {
-    long petSerial = decodeSingleSerial(packet == null ? null : packet.body());
-    if (!canExecute(dao, characterId, session) || petSerial <= 0L) {
+    byte[] payload = unwrapBody(session, packet, SINGLE_SERIAL_BYTES, SINGLE_SERIAL_BYTES);
+    long petSerial = decodeSingleSerial(payload);
+    if (petSerial <= 0L || !canExecute(dao, characterId, session)) {
       rejectStatPct(overrides);
       return;
     }
@@ -277,6 +288,23 @@ public final class P12PetTransformBridge {
     } catch (BusinessRejectionException rejected) {
       return null;
     }
+  }
+
+  private static boolean isOnlineTownAlive(Session session) {
+    if (session == null) {
+      return false;
+    }
+    if (session.channel() == null) {
+      return true;
+    }
+    return session.villageEntry() && session.characterId() > 0 && session.combatPlayerHp() > 0.0;
+  }
+
+  private static byte[] unwrapBody(Session session, Packet packet, int minBytes, int maxBytes) {
+    if (!isOnlineTownAlive(session) || packet == null) {
+      return null;
+    }
+    return EconomyEnvelope.body(session, packet, minBytes, maxBytes);
   }
 
   private static boolean canExecute(P12WaveStateDao dao, int characterId, Session session) {
@@ -515,8 +543,7 @@ public final class P12PetTransformBridge {
       Packet packet,
       Map<String, Object> overrides) {
     byte[] payload =
-        EconomyEnvelope.body(
-            clientSession, packet, MIN_AUTO_PET_FOOD_BYTES, MAX_AUTO_PET_FOOD_BYTES);
+        unwrapBody(clientSession, packet, MIN_AUTO_PET_FOOD_BYTES, MAX_AUTO_PET_FOOD_BYTES);
     if (payload == null) {
       rejectAutoPetFood(overrides);
       return;
