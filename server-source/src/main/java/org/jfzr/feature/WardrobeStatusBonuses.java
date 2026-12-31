@@ -284,6 +284,58 @@ public final class WardrobeStatusBonuses {
     return total;
   }
 
+  private static final String EARLIEST_ACTIVE_EXPIRY_SQL =
+      "SELECT MIN(CAST((julianday(v.expire_time) - 2440587.5) * 86400000.0 AS INTEGER))"
+          + " FROM p3_worn w"
+          + " JOIN character_inventory v"
+          + " ON v.id=w.instance AND v.character_id=w.character_id"
+          + " WHERE w.character_id=?"
+          + " AND w.tab IN (1, 3)"
+          + " AND v.equipped=1"
+          + " AND trim(coalesce(v.expire_time,''), ' ' || char(9) || char(10) || char(13))<>''"
+          + " AND julianday(v.expire_time) > julianday('now')";
+
+  private static boolean hasWornTable(Connection connection) throws SQLException {
+    try (var statement = connection.prepareStatement("PRAGMA table_info(p3_worn)");
+        var rows = statement.executeQuery()) {
+      return rows.next();
+    }
+  }
+
+  public static long earliestActiveExpiryMs(Connection connection, long characterId)
+      throws SQLException {
+    if (connection == null || characterId <= 0) {
+      return Long.MAX_VALUE;
+    }
+    if (!hasWornTable(connection)) {
+      return Long.MAX_VALUE;
+    }
+    var schema = inspectInventorySchema(connection);
+    if (!schema.exists() || !schema.hasExpireTime()) {
+      return Long.MAX_VALUE;
+    }
+    try (var statement = connection.prepareStatement(EARLIEST_ACTIVE_EXPIRY_SQL)) {
+      statement.setLong(1, characterId);
+      try (var rows = statement.executeQuery()) {
+        if (rows.next() && rows.getObject(1) != null) {
+          return rows.getLong(1);
+        }
+      }
+    }
+    return Long.MAX_VALUE;
+  }
+
+  public static long earliestActiveExpiryMs(Database db, long characterId) {
+    if (db == null || characterId <= 0) {
+      return Long.MAX_VALUE;
+    }
+    try (var connection = db.open()) {
+      return earliestActiveExpiryMs(connection, characterId);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read earliest active wardrobe expiry", sqlFailure);
+    }
+  }
+
   public static BonusBreakdown breakdown(Database db, long characterId) {
     if (db == null || characterId <= 0) {
       throw new IllegalArgumentException("Invalid character for wardrobe breakdown");
