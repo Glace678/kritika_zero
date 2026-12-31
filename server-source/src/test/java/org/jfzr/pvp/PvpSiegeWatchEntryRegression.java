@@ -33,6 +33,7 @@ public final class PvpSiegeWatchEntryRegression {
     Path dir = Files.createTempDirectory("pvp-siege-watch-entry-");
     try {
       verifyEmptySiegeResultReadOnly(dir);
+      verifyMissingGuildColumnFailClosed(dir);
       verifyGuildSiegeJoinKickLeaveAndResult(dir);
       verifyEntryOrderAndWatchRoomInfo(dir);
     } finally {
@@ -92,6 +93,8 @@ public final class PvpSiegeWatchEntryRegression {
       Session s306 = sessionFor(306, "GuildMgr306");
       Session s307 = sessionFor(307, "NoGuild307");
       Session s308 = sessionFor(308, "GuildMate308");
+      Session s310 = sessionFor(310, "Novice310");
+      Session s311 = sessionFor(311, "MgrWatcher311");
 
       // 空包/无效公会及缺少权威公会表时必须 fail-closed 拒绝，不能写入假记录
       Map<String, Object> invalidJoin = dispatchDecoded(db, s301, PvpMatchService.OP_JOIN_SIEGE_ENTRY, EMPTY);
@@ -103,17 +106,19 @@ public final class PvpSiegeWatchEntryRegression {
       check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_entry") == 0,
           "invalid join must not write hardcoded zone=0 guild=0 row");
 
-      // 初始化权威公会表与成员职级夹具，并验证跨公会/无公会冒充入场拒绝
+      // 初始化权威公会表与成员职级夹具，并验证跨公会/无公会/新手公会冒充入场拒绝
       seedSiegeGuildFixtures(db);
-      verifySpoofedGuildJoinRejected(db, s307, s303);
+      verifySpoofedGuildJoinRejected(db, s307, s303, s310);
 
-      // 301/302/306/308 加入 2 区 5001 公会，305 观战加入（状态必须为 WATCHING）
+      // 301/302/306/308 加入 2 区 5001 公会，305/311 观战加入（状态必须为 WATCHING）
       byte[] joinZone2G5001 = siegeJoinBody(2, 5001L, 0);
       Map<String, Object> j301 = dispatchDecoded(db, s301, PvpMatchService.OP_JOIN_SIEGE_ENTRY, joinZone2G5001);
       Map<String, Object> j302 = dispatchDecoded(db, s302, PvpMatchService.OP_JOIN_SIEGE_ENTRY, joinZone2G5001);
       Map<String, Object> j306 = dispatchDecoded(db, s306, PvpMatchService.OP_JOIN_SIEGE_ENTRY, joinZone2G5001);
       Map<String, Object> j308 = dispatchDecoded(db, s308, PvpMatchService.OP_JOIN_SIEGE_ENTRY, joinZone2G5001);
       Map<String, Object> j305 = dispatchDecoded(db, s305, PvpMatchService.OP_JOIN_SIEGE_ENTRY,
+          siegeJoinBody(2, 5001L, 1));
+      Map<String, Object> j311 = dispatchDecoded(db, s311, PvpMatchService.OP_JOIN_SIEGE_ENTRY,
           siegeJoinBody(2, 5001L, 1));
       long siegeRoom = ((Number) j301.get("RoomNumber")).longValue();
       check(Long.valueOf(0L).equals(j301.get("Result")) && siegeRoom > 0L
@@ -127,6 +132,9 @@ public final class PvpSiegeWatchEntryRegression {
       check(Long.valueOf(0L).equals(j305.get("Result"))
           && ((Number) j305.get("RoomNumber")).longValue() == siegeRoom
           && Long.valueOf(1L).equals(j305.get("IsWatch")), "305 joined siege as watcher");
+      check(Long.valueOf(0L).equals(j311.get("Result"))
+          && ((Number) j311.get("RoomNumber")).longValue() == siegeRoom
+          && Long.valueOf(1L).equals(j311.get("IsWatch")), "311 manager joined siege as watcher");
       check("WATCHING".equals(queryStr(db,
           "SELECT state FROM pvp_guild_siege_entry WHERE zone_index=2 AND character_id=305")),
           "watcher 305 state must be WATCHING");
@@ -156,8 +164,8 @@ public final class PvpSiegeWatchEntryRegression {
           dispatchDecoded(db, s304, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(3, 5001L, 0)).get("Result")),
           "304 joined guild 5001 zone 3");
 
-      // 越权校验：普通成员、观战者、无权限管理员、管理员踢会长、自踢、跨公会踢、跨战区踢均应拒绝
-      verifySiegeKickAuthorityGuards(db, s302, s305, s306);
+      // 越权校验：普通成员、观战者（含管理员观战者）、无权限管理员、管理员踢会长、自踢、跨公会踢、跨战区踢均应拒绝
+      verifySiegeKickAuthorityGuards(db, s302, s305, s306, s311);
 
       Map<String, Object> selfKick = dispatchDecoded(db, s301, PvpMatchService.OP_KICK_SIEGE_ENTRY,
           siegeKickBody(2, 5001L, "GuildLead301"));
@@ -263,7 +271,7 @@ public final class PvpSiegeWatchEntryRegression {
   private static void verifySiegeRefreshReadOnlySecurity(
       Database db, P12WaveStateDao dao, Session left301, Session rival303, Session watcher305)
       throws Exception {
-    Session outsider = sessionFor(306, "Outsider306");
+    Session outsider = sessionFor(399, "Outsider399");
     byte[] inflatePayload = new PacketWriter().u32(2).u64(5001L).u32(1000000).u32(99).toByteArray();
     byte[] wipePayload = new PacketWriter().u32(2).u64(5001L).u32(-2000000000).u32(0).toByteArray();
     byte[] fakeRowPayload = new PacketWriter().u32(9).u64(9999L).u32(500).u32(3).toByteArray();
@@ -288,10 +296,10 @@ public final class PvpSiegeWatchEntryRegression {
         "mismatched zone refresh must return Result=1");
 
     // 3. 5001 公会活跃参战者发送 +500/step=5 仅做只读校验，不改变积分与阶段
-    Session active5001 = sessionFor(307, "GuildActive307");
+    Session active5001 = sessionFor(309, "GuildActive309");
     check(Long.valueOf(0L).equals(
         dispatchDecoded(db, active5001, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(2, 5001L, 0))
-            .get("Result")), "307 joined guild 5001 zone 2");
+            .get("Result")), "309 joined guild 5001 zone 2");
     byte[] memberTamper = new PacketWriter().u32(2).u64(5001L).u32(500).u32(5).toByteArray();
     dispatchStateful(db, active5001, PvpMatchService.OP_REFRESH_SIEGE, memberTamper);
     check(handleRefreshSiegeResult(dao, active5001, memberTamper) == 0,
@@ -442,18 +450,45 @@ public final class PvpSiegeWatchEntryRegression {
           + "granted_mask INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
           + "PRIMARY KEY(guild_id, authority_key))");
       st.execute("INSERT INTO game_guild(id,guild_id,master_character_id,level,capacity,novice) "
-          + "VALUES(5001,'SiegeAlpha',301,5,50,0),(5002,'SiegeBeta',303,5,50,0)");
+          + "VALUES(5001,'SiegeAlpha',301,5,50,0),(5002,'SiegeBeta',303,5,50,0),"
+          + "(5003,'SiegeNovice',310,5,50,1)");
       st.execute("INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
           + "(301,5001,'MASTER',1),(302,5001,'NORMAL',1),(304,5001,'NORMAL',1),"
           + "(305,5001,'NORMAL',1),(306,5001,'MANAGER',1),(308,5001,'NORMAL',1),"
-          + "(303,5002,'MASTER',1)");
+          + "(309,5001,'NORMAL',1),(311,5001,'MANAGER',1),"
+          + "(303,5002,'MASTER',1),(310,5003,'MASTER',1)");
       st.execute("INSERT INTO guild_management_authority(guild_id,authority_key,granted_mask,updated_at) "
           + "VALUES(5001,'SIEGE',0,1)");
     }
   }
 
+  private static void verifyMissingGuildColumnFailClosed(Path dir) throws Exception {
+    Database db = new Database(dir.resolve("missing_col_siege.sqlite").toString());
+    try {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_guild (id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL UNIQUE)");
+        st.execute("CREATE TABLE guild_member (character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL)");
+        st.execute("INSERT INTO game_guild(id,guild_id) VALUES(5001,'PartialGuild')");
+        st.execute("INSERT INTO guild_member(character_id,guild_id) VALUES(321,5001)");
+      }
+      Session s321 = sessionFor(321, "PartialMember321");
+      check(Long.valueOf(1L).equals(dispatchDecoded(
+          db, s321, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(2, 5001L, 0)).get("Result")),
+          "partial guild schema without novice/grade columns must fail-closed on join");
+      check(Long.valueOf(1L).equals(dispatchDecoded(
+          db, s321, PvpMatchService.OP_KICK_SIEGE_ENTRY, siegeKickBody(2, 5001L, "Anyone")).get("Result")),
+          "partial guild schema without novice/grade columns must fail-closed on kick");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room") == 0,
+          "partial guild schema rejection must not create pvp_room");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+    }
+  }
+
   private static void verifySpoofedGuildJoinRejected(
-      Database db, Session guildless, Session otherGuildMember) throws Exception {
+      Database db, Session guildless, Session otherGuildMember, Session noviceGuildMember)
+      throws Exception {
     int[] ops = {PvpMatchService.OP_JOIN_SIEGE_ENTRY, PvpMatchService.OP_JOIN_SIEGE};
     for (int op : ops) {
       for (int watch = 0; watch <= 1; watch++) {
@@ -462,14 +497,24 @@ public final class PvpSiegeWatchEntryRegression {
             "guildless spoof rejected op=" + op + " watch=" + watch);
         check(Long.valueOf(1L).equals(dispatchDecoded(db, otherGuildMember, op, body).get("Result")),
             "cross-guild spoof rejected op=" + op + " watch=" + watch);
+        byte[] noviceBody = siegeJoinBody(2, 5003L, watch);
+        check(Long.valueOf(1L).equals(dispatchDecoded(db, noviceGuildMember, op, noviceBody).get("Result")),
+            "novice guild join rejected op=" + op + " watch=" + watch);
       }
     }
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_room") == 0,
+        "spoofed/novice join attempts must not create pvp_room rows");
     check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_entry") == 0,
-        "spoofed join attempts must not write pvp_guild_siege_entry rows");
+        "spoofed/novice join attempts must not write pvp_guild_siege_entry rows");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_watcher") == 0,
+        "spoofed/novice join attempts must not write pvp_room_watcher rows");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_result") == 0,
+        "spoofed/novice join attempts must not write pvp_guild_siege_result rows");
   }
 
   private static void verifySiegeKickAuthorityGuards(
-      Database db, Session normalMember, Session watcher, Session manager) throws Exception {
+      Database db, Session normalMember, Session watcher, Session manager, Session managerWatcher)
+      throws Exception {
     byte[] kickMaster = siegeKickBody(2, 5001L, "GuildLead301");
     byte[] kickNormal = siegeKickBody(2, 5001L, "GuildMate302");
 
@@ -483,12 +528,15 @@ public final class PvpSiegeWatchEntryRegression {
         dispatchDecoded(db, manager, PvpMatchService.OP_KICK_SIEGE_ENTRY, kickNormal).get("Result")),
         "manager 306 without SIEGE authority cannot kick 302");
 
-    // 授予管理员 306 攻城权限后，仍禁止踢出会长 301（防下克上）
+    // 授予管理员攻城权限后，仍禁止观战态管理员踢人、禁止管理员踢出会长 301（防下克上）
     try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(
         "UPDATE guild_management_authority SET granted_mask=? WHERE guild_id=5001 AND authority_key='SIEGE'")) {
       ps.setInt(1, GuildExpeditionService.AUTH_MASK_MANAGER);
       ps.executeUpdate();
     }
+    check(Long.valueOf(1L).equals(
+        dispatchDecoded(db, managerWatcher, PvpMatchService.OP_KICK_SIEGE_ENTRY, kickNormal).get("Result")),
+        "manager watcher 311 with is_watch=1 cannot kick 302 even with SIEGE authority");
     check(Long.valueOf(1L).equals(
         dispatchDecoded(db, manager, PvpMatchService.OP_KICK_SIEGE_ENTRY, kickMaster).get("Result")),
         "manager 306 with SIEGE authority cannot kick master 301");

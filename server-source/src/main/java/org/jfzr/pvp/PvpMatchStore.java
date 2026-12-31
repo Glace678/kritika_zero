@@ -1482,6 +1482,7 @@ final class PvpMatchStore {
   record EntrySelectOutcome(boolean ok, String playerId, int entryNumber, int team) {}
   private record SiegeEntryRow(int zoneIndex, long guildId, int characterId, String playerName,
       String state, int roomSerial) {}
+  private record SiegeGuildMember(long guildId, String grade, boolean novice) {}
   private record MemberOrderRow(int characterId, int team, int slotIndex, int entryOrder) {}
 
   static void ensureLegacyColumns(Connection conn) throws SQLException {
@@ -1505,10 +1506,13 @@ final class PvpMatchStore {
     if (zoneIndex < 0 || guildId <= 0L || characterId <= 0) {
       return new SiegeJoinOutcome(false, 0, 0, 0.0f);
     }
+    SiegeGuildMember membership = loadSiegeGuildMember(conn, characterId);
+    if (membership == null || membership.novice() || membership.guildId() != guildId) {
+      return new SiegeJoinOutcome(false, 0, 0, 0.0f);
+    }
     GuildExpeditionService.GuildMemberContext member =
         GuildExpeditionService.findSiegeMember(conn, characterId);
-    if (member == null || member.guildId() != guildId
-        || !verifySiegeGuildMembership(conn, guildId, characterId)) {
+    if (member == null || member.guildId() != guildId) {
       return new SiegeJoinOutcome(false, 0, 0, 0.0f);
     }
     int roomSerial = findOrCreateSiegeRoom(conn, zoneIndex, characterId, now);
@@ -1636,6 +1640,10 @@ final class PvpMatchStore {
     if (zoneIndex < 0 || guildId <= 0L || actorId <= 0 || safeTarget.isEmpty()) {
       return new SiegeKickOutcome(false, guildId, safeTarget);
     }
+    SiegeGuildMember actorMembership = loadSiegeGuildMember(conn, actorId);
+    if (actorMembership == null || actorMembership.novice() || actorMembership.guildId() != guildId) {
+      return new SiegeKickOutcome(false, guildId, safeTarget);
+    }
     GuildExpeditionService.GuildMemberContext actor =
         GuildExpeditionService.findSiegeOfficer(conn, actorId);
     if (actor == null || actor.guildId() != guildId) {
@@ -1644,14 +1652,11 @@ final class PvpMatchStore {
     if (!isJoinedSiegeMember(conn, zoneIndex, guildId, actorId)) {
       return new SiegeKickOutcome(false, guildId, safeTarget);
     }
-    if (!hasSiegeKickAuthority(conn, guildId, actorId)) {
-      return new SiegeKickOutcome(false, guildId, safeTarget);
-    }
     SiegeEntryRow target = findSiegeEntryTarget(conn, zoneIndex, guildId, safeTarget);
     if (target == null || target.characterId() == actorId || !"JOINED".equals(target.state())) {
       return new SiegeKickOutcome(false, guildId, safeTarget);
     }
-    if (!canKickTargetByGrade(conn, actor, target.characterId())) {
+    if (!canKickTargetByGrade(conn, actorMembership, target.characterId())) {
       return new SiegeKickOutcome(false, guildId, safeTarget);
     }
     String sql = "UPDATE pvp_guild_siege_entry SET state='KICKED', updated_at=? "
@@ -1671,14 +1676,49 @@ final class PvpMatchStore {
   }
 
   private static boolean canKickTargetByGrade(
-      Connection conn, GuildExpeditionService.GuildMemberContext actor, int targetCharacterId)
+      Connection conn, SiegeGuildMember actor, int targetCharacterId)
       throws SQLException {
     if ("MASTER".equalsIgnoreCase(actor.grade())) {
       return true;
     }
-    GuildExpeditionService.GuildMemberContext target =
-        GuildExpeditionService.loadGuildMemberContext(conn, targetCharacterId);
-    return target == null || !"MASTER".equalsIgnoreCase(target.grade());
+    if (!"MANAGER".equalsIgnoreCase(actor.grade())) {
+      return false;
+    }
+    SiegeGuildMember target = loadSiegeGuildMember(conn, targetCharacterId);
+    if (target == null) {
+      return true;
+    }
+    return !"MASTER".equalsIgnoreCase(target.grade())
+        && !"MANAGER".equalsIgnoreCase(target.grade());
+  }
+
+  private static SiegeGuildMember loadSiegeGuildMember(Connection conn, int characterId)
+      throws SQLException {
+    if (characterId <= 0 || !hasSiegeGuildAuthSchema(conn)) {
+      return null;
+    }
+    String sql = "SELECT gm.guild_id, gm.grade, g.novice "
+        + "FROM guild_member gm INNER JOIN game_guild g ON g.id = gm.guild_id "
+        + "WHERE gm.character_id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new SiegeGuildMember(rs.getLong(1), rs.getString(2), rs.getInt(3) != 0);
+      }
+    }
+  }
+
+  private static boolean hasSiegeGuildAuthSchema(Connection conn) throws SQLException {
+    return PvpMatchService.hasTable(conn, "guild_member")
+        && PvpMatchService.hasTable(conn, "game_guild")
+        && hasColumn(conn, "guild_member", "character_id")
+        && hasColumn(conn, "guild_member", "guild_id")
+        && hasColumn(conn, "guild_member", "grade")
+        && hasColumn(conn, "game_guild", "id")
+        && hasColumn(conn, "game_guild", "novice");
   }
 
   private static boolean isJoinedSiegeMember(
@@ -1831,47 +1871,8 @@ final class PvpMatchStore {
 
   private static boolean verifySiegeGuildMembership(
       Connection conn, long guildId, int characterId) throws SQLException {
-    if (PvpMatchService.hasTable(conn, "guild_member")) {
-      String sql = "SELECT 1 FROM guild_member WHERE character_id=? AND guild_id=? LIMIT 1";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        ps.setLong(2, guildId);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next();
-        }
-      }
-    }
-    String conflictSql = "SELECT 1 FROM pvp_guild_siege_entry "
-        + "WHERE character_id=? AND state='JOINED' AND guild_id<>? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(conflictSql)) {
-      ps.setInt(1, characterId);
-      ps.setLong(2, guildId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return !rs.next();
-      }
-    }
-  }
-
-  private static boolean hasSiegeKickAuthority(
-      Connection conn, long guildId, int actorId) throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "guild_member")) {
-      return true;
-    }
-    if (!hasColumn(conn, "guild_member", "grade")) {
-      return false;
-    }
-    String sql = "SELECT grade FROM guild_member WHERE character_id=? AND guild_id=? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, actorId);
-      ps.setLong(2, guildId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return false;
-        }
-        String grade = rs.getString(1);
-        return "MASTER".equalsIgnoreCase(grade) || "MANAGER".equalsIgnoreCase(grade);
-      }
-    }
+    SiegeGuildMember member = loadSiegeGuildMember(conn, characterId);
+    return member != null && !member.novice() && member.guildId() == guildId;
   }
 
   static boolean refreshSiegeState(
