@@ -1,6 +1,6 @@
-/* 【模块职责】验证 AuctionEscrow 软删除过滤、过期候选对齐与 (expires, oid) 游标防队头阻塞，以及 CashEscrow 统一幂等键。
+/* 【模块职责】验证 AuctionEscrow 软删宽限期退邮/硬删没收/购买拦截、过期候选对齐与 (expires, oid) 游标防队头阻塞，以及 CashEscrow 统一幂等键。
  * 【上游入口与下游输出】在隔离临时 SQLite 上直接驱动 AuctionEscrow 与 CashEscrow，核对主表、邮件、孤儿托管与复式账本。
- * 【线程模型与不变量】每用例独占临时库与 WAL；软删卖家不收邮件/金币，队头漂移与异常行不饿死合法到期单，终态幂等键互斥。
+ * 【线程模型与不变量】每用例独占临时库与 WAL；软删宽限期到期退回托管邮件且不可被购买，仅硬删没收至孤儿托管，队头漂移与异常行不饿死合法到期单。
  * 【安全修改指南（供人类与轻量 AI 阅读）】通过 build.py 编译 server.jar 后使用 javac+java 运行本测试。
  */
 
@@ -15,19 +15,23 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.AuctionEscrow;
 import org.jfzr.economy.zenith.CashEscrow;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.util.SlotKey;
 
 public final class L135AuctionEscrowHardeningTest {
   private static final String MATERIAL = "Material_Accessory_01";
+  private static final String MATERIAL_ASSET = "ITEM:" + MATERIAL;
   private static int assertions;
 
   private L135AuctionEscrowHardeningTest() {}
 
   public static void main(String[] args) throws Exception {
-    testSoftDeletedSellerExpiryForfeitsToOrphan();
+    testSoftDeletedSellerExpiryReturnsToMailAndRestoresOnClaim();
+    testHardDeletedSellerExpiryForfeitsToOrphan();
     testSoftDeletedSellerPurchaseRejected();
     testMinimalSchemaWithoutDeleteAtStillWorks();
     testDriftedAndPoisonedHeadOfLineDoesNotStarveOid4();
@@ -43,26 +47,68 @@ public final class L135AuctionEscrowHardeningTest {
     }
   }
 
-  private static void testSoftDeletedSellerExpiryForfeitsToOrphan() throws Exception {
+  private static void testSoftDeletedSellerExpiryReturnsToMailAndRestoresOnClaim() throws Exception {
     try (var fx = new IsolatedDb(true)) {
       long rowId = fx.insertMaterial(1L, 0, 81001L, 3);
       TradeModels.runImmediate(fx.db, conn -> AuctionEscrow.register(conn, 1L, rowId, 3, 500L, 1_000L));
       fx.exec("UPDATE game_character SET delete_at='2026-12-30T00:00:00Z' WHERE id=1");
 
       int returned = AuctionEscrow.expireListings(fx.db, 2_000L, 10);
-      check(returned == 0, "软删除卖家到期不应计入退回邮箱数");
-      check(fx.scalar("SELECT count(*) FROM track2_mail") == 0L, "软删除卖家到期 track2_mail 必须写 0 条");
+      check(returned == 1, "软删宽限期卖家到期应退回托管邮件");
+      check(fx.scalar("SELECT count(*) FROM p9_trades") == 0L, "p9_trades 应清空");
+      check(fx.scalar("SELECT count(*) FROM economy_auction_escrow") == 0L, "economy_auction_escrow 应清空");
+      check(fx.scalar("""
+          SELECT count(*) FROM mail_attachments
+          WHERE state='HELD' AND item_uid=81001 AND stack_count=3
+          """) == 1L, "软删宽限期到期应写入 1 条 HELD 状态且保留原 UID 与数量 3 的邮件附件");
+      long mailId = fx.scalar("SELECT mail_id FROM mail_attachments WHERE item_uid=81001 AND state='HELD'");
+      check(mailId > 0L, "退回邮件 ID 必须有效");
+      check(fx.activeCustody(81001L) == 1L, "退回邮件后原 UID 活跃托管数必须为 1");
+      check(fx.scalar("""
+          SELECT coalesce(sum(balance),0) FROM economy_system_account
+          WHERE account='system:orphan_escrow' AND asset='ITEM:Material_Accessory_01'
+          """) == 0L, "软删宽限期卖家到期不得没收至 system:orphan_escrow");
+      check(fx.accountItemNet("escrow:mail:1:" + mailId, MATERIAL_ASSET, 81001L) == 3L,
+          "退回后 escrow:mail 净额必须为 +3");
+      fx.assertJournalBalanced();
+
+      // 恢复角色清除 delete_at 后，应可完整领回原 UID 与数量并使 escrow:mail 净额归零
+      fx.exec("UPDATE game_character SET delete_at=NULL WHERE id=1");
+      var claim = new MailService(fx.db).claim(1L, mailId);
+      check(claim.grants().size() == 1 && claim.grants().getFirst().added() == 3,
+          "恢复角色后应可完整领取 3 个退回材料");
+      fx.assertStack(1L, 81001L, 3);
+      check(fx.scalar("SELECT count(*) FROM mail_attachments WHERE mail_id=? AND state='CLAIMED'", mailId) == 1L,
+          "领取后邮件附件状态应更新为 CLAIMED");
+      check(fx.accountItemNet("escrow:mail:1:" + mailId, MATERIAL_ASSET, 81001L) == 0L,
+          "领取后 escrow:mail 物品净额必须归零");
+      fx.assertJournalBalanced();
+    }
+  }
+
+  private static void testHardDeletedSellerExpiryForfeitsToOrphan() throws Exception {
+    try (var fx = new IsolatedDb(true)) {
+      long rowId = fx.insertMaterial(1L, 0, 81002L, 3);
+      TradeModels.runImmediate(fx.db, conn -> AuctionEscrow.register(conn, 1L, rowId, 3, 500L, 1_000L));
+      fx.exec("DELETE FROM game_character WHERE id=1");
+
+      int returned = AuctionEscrow.expireListings(fx.db, 2_000L, 10);
+      check(returned == 0, "物理硬删卖家到期不应计入退回邮箱数");
+      check(fx.scalar("SELECT count(*) FROM track2_mail") == 0L, "硬删卖家到期 track2_mail 必须写 0 条");
+      check(!fx.tableExists("mail_attachments")
+          || fx.scalar("SELECT count(*) FROM mail_attachments") == 0L, "硬删卖家到期不得写入 mail_attachments");
       check(fx.scalar("SELECT count(*) FROM p9_trades") == 0L, "p9_trades 应清空");
       check(fx.scalar("SELECT count(*) FROM economy_auction_escrow") == 0L, "economy_auction_escrow 应清空");
       check(fx.scalar("""
           SELECT coalesce(sum(balance),0) FROM economy_system_account
           WHERE account='system:orphan_escrow' AND asset='ITEM:Material_Accessory_01'
-          """) == 3L, "软删除卖家到期材料应 100% 转入 system:orphan_escrow");
+          """) == 3L, "硬删卖家到期材料应精准增加 +3 至 system:orphan_escrow");
       check(fx.scalar("""
           SELECT count(*) FROM economy_double_entry_journal
           WHERE sink_account='system:orphan_escrow' AND asset_type='ITEM:Material_Accessory_01'
-            AND item_uid=81001 AND delta_amount=3 AND side=1
-          """) == 1L, "孤儿托管应记录完整复式分录");
+            AND item_uid=81002 AND delta_amount=3 AND side=1
+          """) == 1L, "硬删孤儿托管应记录完整复式分录");
+      check(fx.activeCustody(81002L) == 0L, "硬删没收后原 UID 活跃托管数必须归零");
       fx.assertJournalBalanced();
     }
   }
@@ -330,6 +376,33 @@ public final class L135AuctionEscrowHardeningTest {
         try (ResultSet rs = ps.executeQuery()) {
           return rs.next() ? rs.getLong(1) : 0L;
         }
+      }
+    }
+
+    long accountItemNet(String account, String asset, long itemUid) throws SQLException {
+      return scalar("""
+          SELECT COALESCE(SUM(CASE WHEN sink_account=? AND side=1 THEN delta_amount
+              WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END), 0)
+          FROM economy_double_entry_journal
+          WHERE asset_type=? AND item_uid=?
+          """, account, account, asset, itemUid);
+    }
+
+    long activeCustody(long itemUid) throws SQLException {
+      try (Connection conn = db.open()) {
+        return StockIdentity.countActiveCustody(conn, itemUid);
+      }
+    }
+
+    void assertStack(long owner, long itemUid, int qty) throws SQLException {
+      try (Connection conn = db.open()) {
+        StockIdentity.assertStack(conn, owner, itemUid, MATERIAL, qty);
+      }
+    }
+
+    boolean tableExists(String name) throws SQLException {
+      try (Connection conn = db.open()) {
+        return StockIdentity.table(conn, name);
       }
     }
 
