@@ -32,6 +32,7 @@ import org.jfzr.protocol.GameBatch;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
@@ -543,7 +544,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           session.account());
       return;
     }
-    if (session.gate() != null && session.gate().isOpen() && !target.allowDuringLoading()) {
+    boolean loadingOpen = session.gate() != null && session.gate().isOpen();
+    if (loadingOpen && !target.allowDuringLoading()) {
       recordLoadingGateBlocked(session, packet, target);
       return;
     }
@@ -553,10 +555,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return;
     }
     try {
-      if (target.preparation() != Preparation.IMMEDIATE) {
+      if (target.preparation() != Preparation.IMMEDIATE
+          && session.characterId() > 0
+          && !loadingOpen) {
         TownServiceRouter.notePosition(this, session, packet);
       }
-      if (solo && (op == 0xd20f || op == 0x67ee)) {
+      if (solo && shouldClearRebuyBeforeStage(session, packet)) {
         EconomyPacketRouter.beforeStage(session);
       }
       if (target.preparation() == Preparation.SESSION) {
@@ -569,6 +573,26 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         closeChannelQuietly(session);
       }
     }
+  }
+
+  private static boolean shouldClearRebuyBeforeStage(Session session, Packet packet) {
+    if (session.characterId() <= 0) {
+      return false;
+    }
+    int op = packet.opcode();
+    if (op == OP_STAGE_ENTER_MID) {
+      return StartStagePacket.parse(packet.body()) != null;
+    }
+    if (op == OP_STAGE_ENTER) {
+      boolean hasStage = session.currentStage() != null && !session.currentStage().isBlank();
+      boolean hasRunId = session.dungeonRunId() != null && !session.dungeonRunId().isBlank();
+      boolean hasTower =
+          session.stageRoom() != null
+              && session.stageRoom().combat() != null
+              && session.stageRoom().combat().hasTower();
+      return !hasStage && !hasRunId && !hasTower;
+    }
+    return false;
   }
 
   private void logRouteFailure(
