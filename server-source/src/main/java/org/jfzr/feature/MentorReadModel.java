@@ -21,6 +21,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.social.community.SocialBody;
 import static org.jfzr.feature.P12FriendMentorService.ensureMentorSchema;
 import static org.jfzr.feature.P12FriendMentorService.scalar;
 
@@ -630,8 +631,8 @@ final class MentorReadModel {
               .u64(row.postId())
               .u64(row.authorId())
               .bytes(RoleListBuilder.wstr(safeText(row.authorName())))
-              .bytes(RoleListBuilder.wstr(safeText(row.title())))
-              .bytes(RoleListBuilder.wstr(safeText(row.content())))
+              .bytes(RoleListBuilder.wstr(SocialBody.escapeUnescapedMarkup(safeText(row.title()))))
+              .bytes(RoleListBuilder.wstr(SocialBody.escapeUnescapedMarkup(safeText(row.content()))))
               .u16(BOARD_CREATED_TIME_TAG16)
               .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
               .u64(P12FriendMentorService.toAppleMicros(row.createdAt()))
@@ -680,8 +681,8 @@ final class MentorReadModel {
         .u64(playerId)
         .bytes(RoleListBuilder.wstr(safeText(classType)))
         .bytes(RoleListBuilder.wstr(safeText(characterName)))
-        .bytes(RoleListBuilder.wstr(safeText(title)))
-        .bytes(RoleListBuilder.wstr(safeText(message)))
+        .bytes(RoleListBuilder.wstr(SocialBody.escapeUnescapedMarkup(safeText(title))))
+        .bytes(RoleListBuilder.wstr(SocialBody.escapeUnescapedMarkup(safeText(message))))
         .u32(level)
         .u16(timeType)
         .u64(villageDps)

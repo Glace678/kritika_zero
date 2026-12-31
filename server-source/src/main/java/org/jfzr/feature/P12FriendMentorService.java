@@ -681,12 +681,7 @@ public final class P12FriendMentorService {
 
   private static String validateText(
       String raw, int maxLen, boolean requireNonBlank, String reason) {
-    SocialBody.require(raw != null && raw.length() <= maxLen, reason);
-    SocialBody.require(raw.chars().noneMatch(Character::isISOControl), reason);
-    if (requireNonBlank) {
-      SocialBody.require(!raw.isBlank(), reason);
-    }
-    return raw;
+    return SocialBody.sanitizeText(raw, maxLen, requireNonBlank, reason);
   }
 
   static long toAppleMicros(long epochSeconds) {

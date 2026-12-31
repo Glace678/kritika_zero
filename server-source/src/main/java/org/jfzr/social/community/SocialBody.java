@@ -113,6 +113,27 @@ public final class SocialBody {
     return escapeMarkup(raw);
   }
 
+  public static String sanitizeText(
+      String raw, int maxCodePoints, boolean requireNonBlank, String reason) {
+    require(raw != null, reason);
+    require(raw.codePointCount(0, raw.length()) <= maxCodePoints, reason);
+    if (requireNonBlank) {
+      require(!raw.isBlank(), reason);
+    }
+    require(!TextSanitizer.hasDisallowedCodePoint(raw), reason);
+    return escapeMarkup(raw);
+  }
+
+  public static String escapeUnescapedMarkup(String raw) {
+    if (raw == null || raw.isEmpty()) {
+      return "";
+    }
+    if (raw.indexOf('<') < 0 && raw.indexOf('>') < 0) {
+      return raw;
+    }
+    return escapeMarkup(raw);
+  }
+
   static void validateStoredMemo(String value) {
     require(value != null, "missing memo");
     require(
