@@ -221,6 +221,15 @@ final class WaveStateSchema {
         + "items_summary TEXT NOT NULL DEFAULT '',"
         + "gold_granted INTEGER NOT NULL DEFAULT 0,"
         + "claimed_at INTEGER NOT NULL,"
-        + "PRIMARY KEY (character_id, reward_scope, reward_key))"
+        + "PRIMARY KEY (character_id, reward_scope, reward_key))",
+    "CREATE TABLE IF NOT EXISTS p12_character_skill_tab_snapshot ("
+        + "character_id INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+        + "skill_tab_index INTEGER NOT NULL CHECK(skill_tab_index IN (0, 1)),"
+        + "skill_id TEXT NOT NULL,"
+        + "level INTEGER NOT NULL,"
+        + "source TEXT NOT NULL,"
+        + "slot_order INTEGER,"
+        + "updated_at TEXT,"
+        + "PRIMARY KEY (character_id, skill_tab_index, skill_id))"
   };
 }

@@ -35,8 +35,7 @@ public final class ClassPromotionSync {
       CharacterDao.Character character =
           gameContext.characters().findById((long) clientSession.characterId());
       if (character != null) {
-        int number =
-            Integer.parseInt(gameContext.stageInfos().setting("promotion.skill_tab_index"));
+        int number = SkillGrowthSync.resolveSkillTabIndex(gameContext, (int) character.id());
 
         for (String text : change.removedSkills()) {
           if (clientSession.playerSerial() != 0) {
