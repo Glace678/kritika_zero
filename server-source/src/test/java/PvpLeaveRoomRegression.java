@@ -7,7 +7,9 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -32,11 +34,13 @@ public final class PvpLeaveRoomRegression {
       testWaitingHostTransferAutoBalancesNewJoinerAndCanStart(dao);
       testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(dao);
       testSpectatorDoesNotBlockCountdownOrForfeit(dao);
+      testMultiplayerTrialRoomSkipsHistoryAndDailyProgress(dao);
+      testMultiplayerNormalRoomRecordsHistoryAndDailyProgress(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpLeaveRoomRegression (all 7 suites passed)");
+    System.out.println("PASS: PvpLeaveRoomRegression (all 10 suites passed)");
   }
 
   private static void testRankedPlayingLeaveForfeitsAndUnblocks(P12WaveStateDao dao) throws Exception {
@@ -257,9 +261,9 @@ public final class PvpLeaveRoomRegression {
 
   private static void testSpectatorDoesNotBlockCountdownOrForfeit(P12WaveStateDao dao) throws Exception {
     // 1. Custom PLAYING room with spectator: countdown completes for combatants, spectator leave is isolated.
-    int host = 9601;
-    int guest = 9602;
-    int watcher = 9603;
+    int host = 9621;
+    int guest = 9622;
+    int watcher = 9623;
     int customRoom = PvpMatchService.createRoom(dao, host, "CHost", "WatchCustom", "1V1", "Arena01", 2, 3, false);
     check(customRoom > 0, "custom room created");
     check(PvpMatchService.joinRoom(dao, customRoom, guest, "CGuest", 2), "guest joined custom room");
@@ -331,6 +335,146 @@ public final class PvpLeaveRoomRegression {
         "ranked leaver recorded as loser despite spectator");
     check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + rLeaver) < 1500,
         "ranked leaver rating penalized despite spectator");
+  }
+
+  private static void testMultiplayerTrialRoomSkipsHistoryAndDailyProgress(P12WaveStateDao dao)
+      throws Exception {
+    int host = 9801;
+    int ally = 9802;
+    int victim = 9803;
+    seedDistinctAccounts(dao, host, 19801L, ally, 19802L, victim, 19803L);
+    long nowMs = 1_767_225_600_000L; // 2026-01-01T00:00:00Z
+
+    Map<String, Object> createOut = sendMap(dao, host, "TrialHost9801", PvpMatchService.OP_TRIAL,
+        buildCreateRoomBody("TrialTeam2v1", "PARTY", "Arena01", 1, 4));
+    check(Integer.valueOf(0).equals(createOut.get("Result")), "OP_TRIAL created room");
+    int room = ((Number) createOut.get("RoomSerial")).intValue();
+    check(room > 0, "trial room serial valid");
+    check(queryInt(dao, "SELECT is_trial FROM pvp_room WHERE room_serial=" + room) == 1,
+        "trial room stored with is_trial=1");
+
+    check("OK".equals(send(dao, ally, "TrialAlly9802", PvpMatchService.OP_JOIN_ROOM,
+        buildJoinRoomBody(room, 1))), "ally joined trial room team 1");
+    check("OK".equals(send(dao, victim, "TrialVictim9803", PvpMatchService.OP_JOIN_ROOM,
+        buildJoinRoomBody(room, 2))), "victim joined trial room team 2");
+    check(Integer.valueOf(0).equals(send(dao, ally, "TrialAlly9802", PvpMatchService.OP_READY, new byte[0])),
+        "ally ready in trial room");
+    check(Integer.valueOf(0).equals(send(dao, victim, "TrialVictim9803", PvpMatchService.OP_READY, new byte[0])),
+        "victim ready in trial room");
+    check(Integer.valueOf(0).equals(send(dao, host, "TrialHost9801", PvpMatchService.OP_START_PVP, new byte[0])),
+        "trial room started");
+
+    var killRes = PvpMatchService.recordCombatKill(dao, room, host, victim, List.of(), nowMs);
+    check(killRes.accepted() && killRes.settled(), "trial 2v1 kill settled match");
+    check(killRes.settlement() != null && killRes.settlement().matchId() == 0L,
+        "trial 2v1 settlement returns matchId=0");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "trial room marked SETTLED");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 0,
+        "trial room wrote 0 pvp_match_history rows");
+    for (int cid : new int[] {host, ally, victim}) {
+      check(queryInt(dao, "SELECT COALESCE(SUM(matches_played),0) FROM pvp_daily_reward_progress "
+          + "WHERE character_id=" + cid) == 0, "trial daily matches_played=0 for " + cid);
+      check(queryInt(dao, "SELECT COALESCE(SUM(wins),0) FROM pvp_daily_reward_progress "
+          + "WHERE character_id=" + cid) == 0, "trial daily wins=0 for " + cid);
+      var claim = PvpMatchService.claimDailyPvpReward(dao, cid, nowMs);
+      check(!claim.claimed() && claim.grantedGold() == 0L, "trial daily claim rejected for " + cid);
+    }
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + host) == 1500,
+        "trial host rating unchanged");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_player_rating WHERE character_id IN ("
+        + ally + "," + victim + ")") == 0, "trial joiners rating rows untouched");
+  }
+
+  private static void testMultiplayerNormalRoomRecordsHistoryAndDailyProgress(P12WaveStateDao dao)
+      throws Exception {
+    int host = 9811;
+    int ally = 9812;
+    int victim = 9813;
+    seedDistinctAccounts(dao, host, 19811L, ally, 19812L, victim, 19813L);
+    long nowMs = 1_767_312_000_000L; // 2026-01-02T00:00:00Z
+
+    Map<String, Object> createOut = sendMap(dao, host, "NormHost9811", PvpMatchService.OP_CREATE_ROOM,
+        buildCreateRoomBody("NormTeam2v1", "PARTY", "Arena01", 1, 4));
+    check("SUCCESS".equals(createOut.get("Result")), "OP_CREATE_ROOM created normal room");
+    int room = ((Number) createOut.get("RoomSerial")).intValue();
+    check(room > 0 && queryInt(dao, "SELECT is_trial FROM pvp_room WHERE room_serial=" + room) == 0,
+        "normal room stored with is_trial=0");
+
+    check("OK".equals(send(dao, ally, "NormAlly9812", PvpMatchService.OP_JOIN_ROOM,
+        buildJoinRoomBody(room, 1))), "ally joined normal room team 1");
+    check("OK".equals(send(dao, victim, "NormVictim9813", PvpMatchService.OP_JOIN_ROOM,
+        buildJoinRoomBody(room, 2))), "victim joined normal room team 2");
+    check(Integer.valueOf(0).equals(send(dao, ally, "NormAlly9812", PvpMatchService.OP_READY, new byte[0])),
+        "ally ready in normal room");
+    check(Integer.valueOf(0).equals(send(dao, victim, "NormVictim9813", PvpMatchService.OP_READY, new byte[0])),
+        "victim ready in normal room");
+    check(Integer.valueOf(0).equals(send(dao, host, "NormHost9811", PvpMatchService.OP_START_PVP, new byte[0])),
+        "normal room started");
+
+    var killRes = PvpMatchService.recordCombatKill(dao, room, host, victim, List.of(), nowMs);
+    check(killRes.accepted() && killRes.settled(), "normal 2v1 kill settled match");
+    check(killRes.settlement() != null && killRes.settlement().matchId() > 0L,
+        "normal 2v1 settlement returns positive matchId");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "normal room marked SETTLED");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + room) == 2,
+        "normal 2v1 wrote 2 pvp_match_history rows");
+    for (int cid : new int[] {host, ally}) {
+      check(queryInt(dao, "SELECT matches_played FROM pvp_daily_reward_progress WHERE character_id=" + cid) == 1
+          && queryInt(dao, "SELECT wins FROM pvp_daily_reward_progress WHERE character_id=" + cid) == 1,
+          "winner received participation and first-win progress: " + cid);
+      var claim = PvpMatchService.claimDailyPvpReward(dao, cid, nowMs);
+      check(claim.claimed() && claim.participationClaimed() && claim.firstWinClaimed(),
+          "winner claimed daily participation and first-win reward: " + cid);
+    }
+    check(queryInt(dao, "SELECT matches_played FROM pvp_daily_reward_progress WHERE character_id=" + victim) == 1
+        && queryInt(dao, "SELECT wins FROM pvp_daily_reward_progress WHERE character_id=" + victim) == 0,
+        "loser received participation progress without win");
+    var loserClaim = PvpMatchService.claimDailyPvpReward(dao, victim, nowMs);
+    check(loserClaim.claimed() && loserClaim.participationClaimed() && !loserClaim.firstWinClaimed(),
+        "loser claimed daily participation reward only");
+  }
+
+  private static void seedDistinctAccounts(
+      P12WaveStateDao dao, int c1, long a1, int c2, long a2, int c3, long a3) throws Exception {
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 0,"
+          + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR REPLACE INTO game_character(id, account_id, gold, dia) VALUES"
+          + "(" + c1 + "," + a1 + ",0,0),(" + c2 + "," + a2 + ",0,0),(" + c3 + "," + a3 + ",0,0)");
+    }
+  }
+
+  private static byte[] buildCreateRoomBody(
+      String roomName, String battleType, String mapId, int fightEndScore, int maxPlayers) {
+    var w = new PacketWriter();
+    writeWstrInto(w, roomName);
+    writeWstrInto(w, "");
+    w.u8(0);
+    writeWstrInto(w, battleType);
+    writeWstrInto(w, mapId);
+    w.u32(fightEndScore);
+    w.u32(maxPlayers);
+    w.u8(0);
+    return w.toByteArray();
+  }
+
+  private static byte[] buildJoinRoomBody(int roomSerial, int preferredTeam) {
+    var w = new PacketWriter();
+    w.u32(roomSerial);
+    writeWstrInto(w, "");
+    w.u8(0);
+    w.u8(preferredTeam);
+    return w.toByteArray();
+  }
+
+  private static void writeWstrInto(PacketWriter w, String text) {
+    w.u16(text.length());
+    for (int i = 0; i < text.length(); i++) {
+      w.u16(text.charAt(i));
+    }
   }
 
   private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {
