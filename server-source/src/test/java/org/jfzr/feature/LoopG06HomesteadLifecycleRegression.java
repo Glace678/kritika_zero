@@ -872,6 +872,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       testInventoryFullRollback(dir, db);
       testFishingHardening(dir, db);
       testBridgeCapacityTabAndMultiStack(dir);
+      testTimedAndExpiredStacksNotMerged(dir);
       testSlotUnlockAccelerationAndMultiSlot(dir, db);
       testOnlinePlantRouterLifecycle(dir, db);
     }
@@ -1291,6 +1292,224 @@ public final class LoopG06HomesteadLifecycleRegression {
       clock.sec += 125;
       Phase9Offline.dispatch(game, new String[] {"1", "harvest", "0"});
       check(game.activeGardenSlots().isEmpty(), "Phase9Offline sow/harvest CLI compatibility preserved");
+    }
+  }
+
+  private static void insertInvWithExpire(
+      Database db, long charId, int tab, int slot, String itemId, int stack, String expireTime)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+                    + "item_id,grade,stack_count,equipped,tab,expire_time) "
+                    + "VALUES(?,?,?,(SELECT coalesce(max(item_serial),0)+1 FROM character_inventory),"
+                    + "?,'LOW',?,0,?,?)")) {
+      ps.setLong(1, charId);
+      ps.setInt(2, SlotKey.of(slot));
+      ps.setInt(3, slot);
+      ps.setString(4, itemId);
+      ps.setInt(5, stack);
+      ps.setInt(6, tab);
+      ps.setString(7, expireTime);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void testTimedAndExpiredStacksNotMerged(Path dir) throws Exception {
+    Path subDir = Files.createDirectories(dir.resolve("expire-stack-cases"));
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db = new Database(subDir.resolve("expire.db").toString(), SoloBalance.from(props))) {
+      seed(subDir, db);
+      Path xmlDir = Files.createDirectories(subDir.resolve("Common/Database"));
+      Files.writeString(
+          xmlDir.resolve("FishingDropRules_CN.xml"),
+          """
+          <allm><DropRules>
+            <item><ItemId value="Fish_Timed_Test_Carp"/><Grade value="HIGH"/><Weight value="100"/><InventoryTab value="MATERIAL_TAB"/></item>
+          </DropRules></allm>""");
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
+      }
+      verifyHarvestSkipsTimedAndExpiredStacks(subDir, db);
+      verifyFishingSkipsTimedAndExpiredStacks(subDir, db);
+      verifyMinimalSkipsTimedAndExpiredStacks(subDir, props);
+    }
+  }
+
+  private static void verifyHarvestSkipsTimedAndExpiredStacks(Path subDir, Database db)
+      throws Exception {
+    TestClock clock = new TestClock();
+    Phase9Endgame game = new Phase9Endgame(db, 1, subDir.toString(), clock);
+    int matTab = InventoryTabIndex.of("MATERIAL_TAB");
+    String harvestItem = "Plant_Harvest_Plant_Low_Herb";
+
+    insertInvWithExpire(db, 1, matTab, 0, harvestItem, 1, "2020-01-01 00:00:00");
+    insertInvWithExpire(db, 1, matTab, 1, harvestItem, 1, "2099-01-01 00:00:00");
+    game.sow("Plant_Low_Herb", 0);
+    clock.sec += 125;
+    game.harvest(0);
+
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=0", matTab)
+            == 1,
+        "expired harvest stack unchanged at 1");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=1", matTab)
+            == 1,
+        "timed harvest stack unchanged at 1");
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=? AND item_id=? "
+                    + "AND slot_index>=2 AND stack_count=1 AND trim(coalesce(expire_time,''))=''",
+                matTab,
+                harvestItem)
+            == 1,
+        "permanent harvest reward written to new free slot with empty expire_time");
+
+    // Second harvest merges into the newly created permanent stack (not expired/timed rows)
+    game.sow("Plant_Low_Herb", 0);
+    clock.sec += 125;
+    game.harvest(0);
+    check(
+        scalar(
+                db,
+                "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND item_id=? "
+                    + "AND trim(coalesce(expire_time,''))=''",
+                matTab,
+                harvestItem)
+            == 2,
+        "subsequent permanent harvest merges into permanent stack");
+
+    // Full bag with only expired/timed matching rows -> INVENTORY_FULL and rollback
+    int cap = FeatureConfig.INVENTORY_CAP;
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate("DELETE FROM character_inventory WHERE character_id=1");
+    }
+    insertInvWithExpire(db, 1, matTab, 0, harvestItem, 1, "2020-01-01 00:00:00");
+    insertInvWithExpire(db, 1, matTab, 1, harvestItem, 1, "2099-01-01 00:00:00");
+    for (int s = 2; s < cap; s++) {
+      insertInvWithExpire(db, 1, matTab, s, "Dummy_Expire_Filler_" + s, 1, null);
+    }
+    game.sow("Plant_Low_Herb", 0);
+    clock.sec += 125;
+    long goodsBefore = game.count(harvestItem);
+    rejectsWithMessage(
+        () -> game.harvest(0),
+        "INVENTORY_FULL",
+        "full bag with only expired/timed harvest rows throws INVENTORY_FULL");
+    check(scalar(db, "SELECT count(*) FROM p9_garden WHERE owner=1 AND slot=0") == 1, "p9_garden rolled back on expire-only full bag");
+    check(game.count(harvestItem) == goodsBefore, "p9_goods rolled back on expire-only full bag");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=0", matTab)
+            == 1
+            && scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=1", matTab)
+                == 1,
+        "expired/timed harvest rows untouched after INVENTORY_FULL rollback");
+  }
+
+  private static void verifyFishingSkipsTimedAndExpiredStacks(Path subDir, Database db)
+      throws Exception {
+    TestClock clock = new TestClock();
+    Phase9Endgame game = new Phase9Endgame(db, 1, subDir.toString(), clock);
+    ServerPhysicsWorld world = createWaterWorld(subDir);
+    int matTab = InventoryTabIndex.of("MATERIAL_TAB");
+    int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+    String fishItem = "Fish_Timed_Test_Carp";
+
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate("DELETE FROM character_inventory WHERE character_id=1");
+      st.executeUpdate("DELETE FROM p9_fishing WHERE owner=1");
+    }
+    insertInvWithExpire(db, 1, consumeTab, 0, "Consume_Fishing_Bait_01", 3, null);
+    insertInvWithExpire(db, 1, matTab, 0, fishItem, 1, "2020-01-01 00:00:00");
+    insertInvWithExpire(db, 1, matTab, 1, fishItem, 1, "2099-01-01 00:00:00");
+    world.observe(7, "town", new Vec(3, 1, 3), 100L);
+    game.prepare(world, 7, 101L);
+    clock.sec += 5;
+    world.observe(7, "town", new Vec(3, 1, 3), 5_000_000_100L);
+    var caught = game.catchFishDetail(world, 7, 5_000_000_110L);
+    check(fishItem.equals(caught.itemId()), "deterministic fish loot caught");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=0", matTab)
+            == 1
+            && scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=1", matTab)
+                == 1,
+        "expired and timed fish stacks unchanged at 1");
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=? AND item_id=? "
+                    + "AND slot_index>=2 AND stack_count=1 AND trim(coalesce(expire_time,''))=''",
+                matTab,
+                fishItem)
+            == 1,
+        "permanent fish reward written to new free slot with empty expire_time");
+
+    // Full bag with only expired/timed fish stacks -> INVENTORY_FULL and rollback p9_fishing & p9_goods
+    int cap = FeatureConfig.INVENTORY_CAP;
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate("DELETE FROM character_inventory WHERE character_id=1");
+    }
+    insertInvWithExpire(db, 1, consumeTab, 0, "Consume_Fishing_Bait_01", 2, null);
+    insertInvWithExpire(db, 1, matTab, 0, fishItem, 1, "2020-01-01 00:00:00");
+    insertInvWithExpire(db, 1, matTab, 1, fishItem, 1, "2099-01-01 00:00:00");
+    for (int s = 2; s < cap; s++) {
+      insertInvWithExpire(db, 1, matTab, s, "Dummy_Fish_Filler_" + s, 1, "   ");
+    }
+    world.observe(7, "town", new Vec(3, 1, 3), 6_000_000_100L);
+    game.prepare(world, 7, 6_000_000_101L);
+    clock.sec += 5;
+    world.observe(7, "town", new Vec(3, 1, 3), 11_000_000_100L);
+    long fishGoodsBefore = game.count(fishItem);
+    rejectsWithMessage(
+        () -> game.catchFishDetail(world, 7, 11_000_000_110L),
+        "INVENTORY_FULL",
+        "full bag with only expired/timed fish rows throws INVENTORY_FULL");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 1, "p9_fishing rolled back on expire-only full bag");
+    check(game.count(fishItem) == fishGoodsBefore, "fish p9_goods rolled back on expire-only full bag");
+    check(
+        scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=0", matTab)
+            == 1
+            && scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=1", matTab)
+                == 1,
+        "expired/timed fish rows untouched after INVENTORY_FULL rollback");
+  }
+
+  private static void verifyMinimalSkipsTimedAndExpiredStacks(Path subDir, Properties props)
+      throws Exception {
+    try (Database minDb =
+        new Database(subDir.resolve("minimal-expire.db").toString(), SoloBalance.from(props))) {
+      try (Connection conn = minDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory("
+                + "character_id INTEGER,item_id TEXT,stack_count INTEGER,"
+                + "equipped INTEGER DEFAULT 0,expire_time TEXT)");
+        st.execute("INSERT INTO character_inventory VALUES(1,'Min_Timed_Item',1,0,'2020-01-01 00:00:00')");
+        st.execute("INSERT INTO character_inventory VALUES(1,'Min_Timed_Item',1,0,'2099-01-01 00:00:00')");
+        st.execute("INSERT INTO character_inventory VALUES(1,'Min_Blank_Item',2,0,'   ')");
+        HomesteadInventoryBridge.grantItem(conn, 1, "Min_Timed_Item", "MATERIAL_TAB", "LOW", 1);
+        HomesteadInventoryBridge.grantItem(conn, 1, "Min_Blank_Item", "MATERIAL_TAB", "LOW", 3);
+        check(
+            scalar(minDb, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Min_Timed_Item' AND trim(coalesce(expire_time,''))<>'' AND stack_count=1")
+                == 2,
+            "grantMinimal leaves expired and timed rows at stack_count=1");
+        check(
+            scalar(minDb, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Min_Timed_Item' AND trim(coalesce(expire_time,''))='' AND stack_count=1")
+                == 1,
+            "grantMinimal inserts new permanent row when only timed/expired rows exist");
+        check(
+            scalar(minDb, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Min_Blank_Item'")
+                == 5,
+            "grantMinimal merges into whitespace-only expire_time row");
+      }
     }
   }
 }
