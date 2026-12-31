@@ -291,7 +291,9 @@ public final class EnchantService {
       return List.of();
     }
     try (Connection conn = db.open()) {
-      ensureSchema(conn);
+      if (!TradeModels.tableExists(conn, "character_item_enchants")) {
+        return List.of();
+      }
       return EnchantWireQueries.loadEnchants(conn, characterId, targetInventoryId);
     }
   }
