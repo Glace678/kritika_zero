@@ -14,11 +14,21 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.NativeStructuredCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.pvp.RankingPersistenceService;
+import org.jfzr.session.Session;
 import org.jfzr.util.SlotKey;
 
 public final class WorldBossGuildAndClaimRegression {
@@ -30,7 +40,9 @@ public final class WorldBossGuildAndClaimRegression {
     verifyGuildRankRewardAndAtomicRollback();
     verifyHistoricalWindowSupersededRejection();
     verifyBossHpU32NoTruncation();
-    System.out.println("PASS WorldBossGuildAndClaimRegression: all 5 cases verified");
+    verifyCrossGuildHopAndGuildlessJoinGuard();
+    verifyDisplayAndRewardAntiDriftAndCrossInstanceSwitch();
+    System.out.println("PASS WorldBossGuildAndClaimRegression: all 7 cases verified");
   }
 
   private static void verifyGuildLeaderboardAggregationAndPagination() throws Exception {
@@ -251,6 +263,181 @@ public final class WorldBossGuildAndClaimRegression {
     } finally {
       deleteTree(tmpDir);
     }
+  }
+
+  private static void verifyCrossGuildHopAndGuildlessJoinGuard() throws Exception {
+    WorldBossCatalog catalog = guildRewardCatalog();
+    Path tmpDir = Files.createTempDirectory("wb-guild-lock-");
+    try (Database db = openDb(tmpDir)) {
+      seedInventorySchema(db, 16);
+      Instant t0 = Instant.parse("2026-12-23T18:00:00Z");
+      var inst = WorldBossService.spawnInstance(db, 0, 1, "S", "N", 1_550L, t0, t0.plusSeconds(600), t0);
+      long id = inst.instanceId();
+
+      // 跨公会跳槽防护：角色 101 在公会 10 造成 600 伤害，随后切换公会 20 补打 100 伤害
+      hit(db, id, 101L, "GuildHero", 10L, 600L, t0.plusSeconds(10));
+      hit(db, id, 101L, "GuildHero", 20L, 100L, t0.plusSeconds(20));
+      try (Connection conn = db.open()) {
+        check(WorldBossService.playerDamage(conn, id, 101L) == 700L, "char 101 total damage must be 700");
+        check(WorldBossService.playerGuildId(conn, id, 101L) == 10L, "char 101 guild_id must stay locked at 10");
+        check(WorldBossRewards.guildContributionRank(conn, id, 20L) == 0, "guild 20 must not exist on board");
+      }
+
+      // 无公会先输出再临时入会防护：角色 102 以 guildId=0 造成 800 伤害，随后以 guildId=20 补打 50 伤害并击杀
+      hit(db, id, 102L, "SoloHero", 0L, 800L, t0.plusSeconds(30));
+      hit(db, id, 102L, "SoloHero", 20L, 50L, t0.plusSeconds(40));
+      try (Connection conn = db.open()) {
+        check(WorldBossService.playerDamage(conn, id, 102L) == 850L, "char 102 total damage must be 850");
+        check(WorldBossService.playerGuildId(conn, id, 102L) == 0L, "char 102 guild_id must stay locked at 0");
+        check(WorldBossRewards.guildContributionRank(conn, id, 20L) == 0, "guild 20 must remain absent");
+      }
+
+      var board = WorldBossService.guildLeaderboardPage(db, id, 1, 10);
+      check(board.totalCount() == 1L && board.items().size() == 1
+          && board.items().get(0).guildId() == 10L && board.items().get(0).totalDamage() == 700L,
+          "guild board must only contain guild 10 with 700 damage");
+
+      var claim101 = WorldBossService.claimReward(db, id, 101L, catalog, t0.plusSeconds(50));
+      check(claim101.claimed() && hasItem(claim101.items(), "Item_Guild1")
+          && !hasItem(claim101.items(), "Item_Guild2"),
+          "char 101 must claim guild 10 rank 1 reward: " + claim101.items());
+      var claim102 = WorldBossService.claimReward(db, id, 102L, catalog, t0.plusSeconds(55));
+      check(claim102.claimed() && !hasItem(claim102.items(), "Item_Guild1")
+          && !hasItem(claim102.items(), "Item_Guild2"),
+          "char 102 must not receive any guild rank reward: " + claim102.items());
+      System.out.println("Case 6 (cross-guild hop & guildless-then-join lock): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyDisplayAndRewardAntiDriftAndCrossInstanceSwitch() throws Exception {
+    WorldBossCatalog catalog = guildRewardCatalog();
+    Path tmpDir = Files.createTempDirectory("wb-anti-drift-");
+    try (Database db = openDb(tmpDir)) {
+      try {
+        seedInventorySchema(db, 16);
+        try (Connection conn = db.open(); var st = conn.createStatement()) {
+          st.execute("CREATE TABLE game_guild(id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER, notice_writer TEXT)");
+          st.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
+          st.execute("INSERT INTO game_guild VALUES(10,'GuildTen',5,'Lead10'),(20,'GuildTwenty',8,'Lead20')");
+          st.execute("INSERT INTO guild_member VALUES(101,10),(102,20)");
+        }
+        Instant now = Instant.now();
+        var inst1 = WorldBossService.spawnInstance(
+            db, 0, 1, "S1", "N1", 1_000L, now.minusSeconds(60), now.plusSeconds(600), now);
+        long id1 = inst1.instanceId();
+        hit(db, id1, 101L, "GuildHero", 10L, 600L, now.minusSeconds(20));
+        hit(db, id1, 102L, "SoloHero", 20L, 400L, now.minusSeconds(10));
+
+        // 战后在 guild_member 中将角色 101 切换至公会 20，验证 0x0806 / 0x8C25 / 0xB010 / 0x7C2B 全部不漂移
+        try (Connection conn = db.open(); var st = conn.createStatement()) {
+          st.executeUpdate("UPDATE guild_member SET guild_id=20 WHERE character_id=101");
+        }
+        Session char101 = makeSession(101, "GuildHero");
+        assertGuildRank0806Unchanged(db, char101);
+        assertContrib8C25Unchanged(db, char101);
+        assertResultB010Unchanged(db, char101);
+
+        Map<String, Object> claimOverrides = new LinkedHashMap<>();
+        WorldBossQueries.handleRankSystemPacket(
+            new P12WaveStateDao(db), 101, char101,
+            new Packet(WorldBossQueries.OP_WB_DMG_REWARD, new byte[0]),
+            claimOverrides, catalog, now);
+        check(Long.valueOf(WorldBossQueries.RESULT_OK).equals(
+            ((Number) claimOverrides.get("Result")).longValue()), "0x7C2B claim must succeed");
+        check(inventoryItemCount(db, 101L, "Item_Guild1") == 1
+            && inventoryItemCount(db, 101L, "Item_Guild2") == 0,
+            "0x7C2B must grant Guild 10 rank 1 reward, not Guild 20 rank 2");
+
+        // 跨实例正常换会：新实例 id2 中角色 101 以 guildId=20 出伤应锁定为公会 20
+        Instant t2 = now.plusSeconds(1_200);
+        var inst2 = WorldBossService.spawnInstance(
+            db, 0, 1, "S2", "N2", 1_000L, t2, t2.plusSeconds(600), t2);
+        hit(db, inst2.instanceId(), 101L, "GuildHero", 20L, 300L, t2.plusSeconds(10));
+        try (Connection conn = db.open()) {
+          check(WorldBossService.playerGuildId(conn, inst2.instanceId(), 101L) == 20L,
+              "new instance id2 must record updated guild_id=20");
+        }
+        System.out.println("Case 7 (0x0806/0x8C25/0xB010/0x7C2B anti-drift & cross-instance switch): PASS");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void assertGuildRank0806Unchanged(Database db, Session actor) {
+    PacketReader reader = new PacketReader(
+        dispatchRaw(db, actor, RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]));
+    check(reader.u32() == 0L && reader.u32() == 1L && reader.u32() == 1L && reader.u32() == 2L,
+        "0x0806 pagination must still show 2 guilds");
+    List<long[]> rows = readGuildRankSummaryRows(reader);
+    check(reader.remaining() == 0 && rows.size() == 2
+        && rows.get(0)[0] == 1L && rows.get(0)[1] == 10L && rows.get(0)[2] == 600L
+        && rows.get(1)[0] == 2L && rows.get(1)[1] == 20L && rows.get(1)[2] == 400L,
+        "0x0806 must keep Guild 10 (600) rank 1 and Guild 20 (400) rank 2");
+  }
+
+  private static void assertContrib8C25Unchanged(Database db, Session actor) {
+    PacketReader reader = new PacketReader(dispatchRaw(
+        db, actor, RankingPersistenceService.OP_WB_CONTRIB, new PacketWriter().u32(2).toByteArray()));
+    check(reader.u32() == 2L, "0x8C25 type=2");
+    reader.u16();
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG && reader.u32() == 0L,
+        "0x8C25 type=2 player list empty");
+    List<long[]> rows = readGuildRankSummaryRows(reader);
+    check(reader.remaining() == 0 && rows.size() == 2
+        && rows.get(0)[0] == 1L && rows.get(0)[1] == 10L && rows.get(0)[2] == 600L
+        && rows.get(1)[0] == 2L && rows.get(1)[1] == 20L && rows.get(1)[2] == 400L,
+        "0x8C25 must keep Guild 10 (600) rank 1 and Guild 20 (400) rank 2");
+  }
+
+  private static void assertResultB010Unchanged(Database db, Session actor) {
+    byte[] body = dispatchRaw(db, actor, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeReply(
+        P12BinaryWireCodec.route(RankingPersistenceService.OP_WB_RESULT), body);
+    check(((Number) decoded.get("Rank_14")).longValue() == 1L
+        && ((Number) decoded.get("TotalRank_15")).longValue() == 2L
+        && ((Number) decoded.get("Contribute_16")).longValue() == 600L,
+        "0xB010 must keep char 101 guild result on Guild 10 (rank 1, total 2, contrib 600)");
+  }
+
+  private static Session makeSession(int charId, String account) {
+    Session session = new Session("wb-lock-" + charId, null, null);
+    session.characterId(charId);
+    session.accountId(charId);
+    session.playerSerial(charId * 10);
+    session.account(account);
+    return session;
+  }
+
+  private static byte[] dispatchRaw(Database db, Session session, int opcode, byte[] body) {
+    List<Packet> sink = new ArrayList<>();
+    boolean handled = P12WaveRouter.dispatch(db, session, new Packet(opcode, body), sink::add);
+    check(handled && sink.size() == 1, "dispatch must emit single reply for 0x" + Integer.toHexString(opcode));
+    return sink.get(0).body();
+  }
+
+  private static List<long[]> readGuildRankSummaryRows(PacketReader reader) {
+    reader.u16();
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "guild array tag");
+    int count = (int) reader.u32();
+    List<long[]> out = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      reader.u16();
+      check(reader.u16() == RankingPersistenceService.WB_GUILD_RANK_ELEM_TYPE16, "guild elem type16");
+      long rank = reader.u32();
+      long guildId = reader.u64();
+      int nameUnits = reader.u16();
+      reader.bytes(nameUnits * 2);
+      reader.u32();
+      long dmg = reader.u64();
+      reader.u32();
+      out.add(new long[] {rank, guildId, dmg});
+    }
+    return out;
   }
 
   private static void assertDecodedBossHp(Packet packet, long expected, String label) {
