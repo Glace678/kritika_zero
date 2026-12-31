@@ -5,6 +5,7 @@
 package org.jfzr.handler;
 
 import java.io.ByteArrayOutputStream;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -15,6 +16,7 @@ import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.feature.DyePointService;
 import org.jfzr.feature.PackageUseService;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.EnhanceSync;
 import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.MonsterLootSync;
@@ -397,6 +399,9 @@ final class TownServiceRouter {
                 roleBusinessFrames.snapshot(
                     currentClientSession.account(), currentCharacter, currentClientSession.villageEntry()),
                 currentScene));
+        VehicleValidationService.buildVisiblePeerRidePacket(
+                game.ctx.database(), currentClientSession, Clock.systemUTC())
+            .ifPresent(ridePacket -> game.ctx.sendPacket(clientSession, ridePacket));
         entries.add(VillagePositionStream.entry(scene.actorSerial(), floatArray, currentFloatArray));
         subscribePosition(game, clientSession, currentClientSession, scene, floatArray, currentFloatArray);
       } catch (RuntimeException failure) {

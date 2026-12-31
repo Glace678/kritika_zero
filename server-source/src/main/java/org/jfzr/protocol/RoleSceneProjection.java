@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.AwakeningProgressionDao;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 import org.jfzr.protocol.RoleBusinessFrames.Snapshot;
@@ -260,7 +261,9 @@ final class RoleSceneProjection {
             "PetSerials",
             List.of(),
             "VehicleHash",
-            0L,
+            Integer.toUnsignedLong(
+                VehicleValidationService.queryActiveTownVehicleHash(
+                    this.ctx.database(), characterId, inputScene.village())),
             "VehicleSerial",
             0L,
             "BaseStatusSkillLevel",
@@ -349,7 +352,9 @@ final class RoleSceneProjection {
             "PetSerials",
             List.of(),
             "VehicleHash",
-            0L,
+            Integer.toUnsignedLong(
+                VehicleValidationService.queryActiveTownVehicleHash(
+                    this.ctx.database(), inputSnapshot.character().id(), inputScene.village())),
             "VehicleSerial",
             0L,
             "CustomizingData",
