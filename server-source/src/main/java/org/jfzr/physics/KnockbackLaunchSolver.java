@@ -6,22 +6,52 @@
 package org.jfzr.physics;
 
 public final class KnockbackLaunchSolver {
-  public record Motion(Vec position, Vec velocity, double hold, boolean apexReached) {}
+  public record Motion(Vec position, Vec velocity, double hold, boolean apexReached) {
+    public Motion {
+      if (position == null) {
+        throw new IllegalArgumentException("position");
+      }
+      if (velocity == null) {
+        throw new IllegalArgumentException("velocity");
+      }
+      if (!Double.isFinite(hold) || hold < 0.0 || hold > 1.0) {
+        throw new IllegalArgumentException("hold");
+      }
+    }
+  }
 
   public record Exchange(Vec deltaVelocity, Vec absorbed) {}
+
+  private static final double MIN_MASS = 1e-6;
 
   private KnockbackLaunchSolver() {}
 
   public static Exchange impact(Vec momentum, double mass, boolean armored, boolean broken) {
-    if (!(mass > 0) || !Double.isFinite(mass)) {
+    if (momentum == null) {
+      throw new IllegalArgumentException("momentum");
+    }
+    if (!Double.isFinite(mass) || mass < MIN_MASS) {
       throw new IllegalArgumentException("mass");
     }
 
     double share = armored && !broken ? .12 : 1;
-    return new Exchange(momentum.scale(share / mass), momentum.scale(1 - share));
+    double factor = share / mass;
+    double dx = momentum.x() * factor;
+    double dy = momentum.y() * factor;
+    double dz = momentum.z() * factor;
+    if (!Double.isFinite(factor)
+        || !Double.isFinite(dx)
+        || !Double.isFinite(dy)
+        || !Double.isFinite(dz)) {
+      throw new IllegalArgumentException("mass");
+    }
+    return new Exchange(new Vec(dx, dy, dz), momentum.scale(1 - share));
   }
 
   public static Motion tick(Motion motion, double dt) {
+    if (motion == null) {
+      throw new IllegalArgumentException("motion");
+    }
     if (!(dt > 0 && dt <= .1)) {
       throw new IllegalArgumentException("physics step");
     }
