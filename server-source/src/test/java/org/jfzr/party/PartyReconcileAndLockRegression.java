@@ -534,23 +534,30 @@ public final class PartyReconcileAndLockRegression {
         .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
         "Bob received 0x79B2 on expired leave");
 
-    // Subcase C: respondInvite after ENTER_WAITING_TTL_NS reconciles timeout, broadcasts 0x79B2, and accepts Carol.
+    // Subcase C: invite during active enterWaiting is blocked with ENTER_WAITING(9); after ENTER_WAITING_TTL_NS
+    // invite reconciles timeout, broadcasts 0x79B2, and Carol can accept.
     Fixture fInvite = makeTwoMemberParty(false);
     check(fInvite.parties.setReady(fInvite.alice, true).status() == Status.OK, "Alice ready (invite)");
     check(fInvite.parties.startEnterWaiting(fInvite.alice, 0).status() == Status.NOT_READY, "waiting (invite)");
     fInvite.clockNs.addAndGet(10_000_000_000L);
-    check(fInvite.parties.invite(fInvite.alice, "Carol").status() == Status.OK, "invite Carol during wait");
+    var blockedInvite = fInvite.parties.invite(fInvite.alice, "Carol");
+    check(blockedInvite.status() == Status.INVALID_STATE
+        && blockedInvite.code() == 9
+        && "ENTER_WAITING".equals(blockedInvite.message()),
+        "invite Carol blocked during active enterWaiting");
     fInvite.rxOps.values().forEach(List::clear);
-    // Advance remaining 50s: enterWaiting hits 60s TTL while Carol's invite is only 50s old.
+    // Advance remaining 50s: enterWaiting hits 60s TTL -> invite reconciles timeout and succeeds.
     fInvite.clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS - 10_000_000_000L);
+    check(fInvite.parties.invite(fInvite.alice, "Carol").status() == Status.OK,
+        "invite Carol succeeds after enterWaiting timeout");
+    check(fInvite.rxOps.getOrDefault(fInvite.alice.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "Alice received 0x79B2 on expired invite");
     var accepted = fInvite.parties.respondInvite(fInvite.carol, 0);
     check(accepted.status() == Status.OK, "Carol respondInvite succeeds after enterWaiting timeout");
     var invSnap = fInvite.parties.getPartyInfo(fInvite.partySerial);
     check(!invSnap.enterWaiting() && invSnap.members().size() == 3,
         "enterWaiting cleared and Carol joined party");
-    check(fInvite.rxOps.getOrDefault(fInvite.alice.characterId(), List.of())
-        .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
-        "Alice received 0x79B2 on expired respondInvite");
   }
 
   public static void main(String[] args) {
