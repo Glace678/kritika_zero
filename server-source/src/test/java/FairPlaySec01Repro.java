@@ -3,11 +3,13 @@
 // 【线程模型与不变量】单线程隔离会话与临时 SQLite，不共享外部状态；测试结束恢复系统属性并清理临时目录。
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改 SEC-01 检测阈值后必须复跑本入口及 P12CombatReportRegression。
 
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.SplittableRandom;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.MovementConsistencyValidator;
 import org.jfzr.fairplay.Signal;
@@ -276,9 +278,70 @@ public final class FairPlaySec01Repro {
     }
   }
 
+  private static void verifyClockDebtBurstAndAuthorityGravity() throws Exception {
+    var auth = new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
+
+    // 单窗 1.5s TCP 突发（dt=6000, adv=7500）不触发 hard=true / AUTO_SUSPEND
+    var burstValidator = newValidator();
+    var burstEngine = new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+    check(
+        burstValidator.observe(0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+            == Signal.OK,
+        "1.5s TCP突发锚点");
+    Signal burstSig =
+        burstValidator.observe(6000L, 7500L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE);
+    check(burstSig == Signal.OK && !burstSig.hard(), "单窗1.5s TCP突发返回Signal.OK且不触发hard");
+    check(
+        burstEngine.assess(1L, 6000L, burstSig).grade() == FairPlayEnforcementEngine.Grade.PASS,
+        "单窗1.5s TCP突发裁决为PASS");
+
+    // 连续 3 窗 650ms 温和抖动（dt=6000, adv=6650）不触发 hard=true / AUTO_SUSPEND
+    var jitterValidator = newValidator();
+    var jitterEngine = new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+    check(
+        jitterValidator.observe(0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+            == Signal.OK,
+        "连续温和抖动锚点");
+    for (int win = 1; win <= 3; win++) {
+      Signal sig =
+          jitterValidator.observe(
+              win * 6000L, win * 6650L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE);
+      check(sig == Signal.OK && !sig.hard(), "连续温和抖动窗口 " + win + " 返回Signal.OK");
+      check(
+          jitterEngine.assess(2L, win * 6000L, sig).grade() == FairPlayEnforcementEngine.Grade.PASS,
+          "连续温和抖动窗口 " + win + " 裁决为PASS");
+    }
+
+    // 真实攻击正向对照：2 窗 1.3x 变速与单窗 2.5x 极端加速仍触发 critical(CLOCK)
+    var cheat13x = newValidator();
+    cheat13x.observe(0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY);
+    check(
+        cheat13x.observe(6000L, 7800L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        "1.3x变速窗口1记录漂移");
+    Signal cheat13xHit =
+        cheat13x.observe(12_000L, 15_600L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE);
+    check(cheat13xHit.kind() == Signal.Kind.CLOCK && cheat13xHit.hard(), "2窗1.3x变速触发critical(CLOCK)");
+
+    var cheat25x = newValidator();
+    cheat25x.observe(0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY);
+    Signal cheat25xHit =
+        cheat25x.observe(6000L, 15_000L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE);
+    check(cheat25xHit.kind() == Signal.Kind.CLOCK && cheat25xHit.hard(), "单窗2.5x极端加速触发critical(CLOCK)");
+
+    // 校验 DEFAULT_AUTHORITY / DASH_AUTHORITY / KNOCKBACK_AUTHORITY 重力统一为 981.0
+    for (String fieldName : new String[] {"DEFAULT_AUTHORITY", "DASH_AUTHORITY", "KNOCKBACK_AUTHORITY"}) {
+      Field field = FairPlayReportBridge.class.getDeclaredField(fieldName);
+      field.setAccessible(true);
+      var authority = (MovementConsistencyValidator.Authority) field.get(null);
+      check(authority.gravity() == 981.0, fieldName + " gravity 必须为 981.0");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     verifyCase3aClockRollbackBypass();
     verifyHighLatencyClockZeroFalsePositive();
+    verifyClockDebtBurstAndAuthorityGravity();
     verifyCase3bAirSlopeFlightBypass();
     verifyCase3cCombatResourceBypass();
     System.out.println("{\"suite\":\"FairPlaySec01Repro\",\"assertions\":" + assertions + "}");

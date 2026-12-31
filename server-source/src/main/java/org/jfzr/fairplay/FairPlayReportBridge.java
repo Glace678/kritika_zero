@@ -73,9 +73,9 @@ public final class FairPlayReportBridge {
   private static final MovementConsistencyValidator.Authority DEFAULT_AUTHORITY =
       new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
   private static final MovementConsistencyValidator.Authority DASH_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 600.0, 1000L);
+      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 600.0, 1000L, 981.0);
   private static final MovementConsistencyValidator.Authority KNOCKBACK_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 1800.0, 3000L);
+      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 1800.0, 3000L, 981.0);
 
   public enum MobilityKind {
     DASH,
