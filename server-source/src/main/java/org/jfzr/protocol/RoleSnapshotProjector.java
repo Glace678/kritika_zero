@@ -29,8 +29,11 @@ import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.feature.TitleSelection;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.StageCombatPowerCalculator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class RoleSnapshotProjector {
+  private static final Logger log = LoggerFactory.getLogger(RoleSnapshotProjector.class);
   public static final long PERMANENT_TITLE_EXPIRATION_MICROS = 271389657600000000L;
   public static final long MAX_SAFE_EPOCH_SEC = 253_402_300_799L;
   private static final ZoneId SERVER_ZONE = ZoneId.of("Asia/Shanghai");
@@ -135,7 +138,10 @@ public final class RoleSnapshotProjector {
       return List.of();
     }
     try (Connection connection = db.open()) {
-      if (!hasRelation(connection, "character_quest_title")) {
+      if (!hasRelation(connection, "character_quest_title")
+          || !hasRelation(connection, "quest_title_definition")
+          || !hasRelation(connection, "TitleSubGroupInfo")
+          || !hasRelation(connection, "TitleGroupInfo")) {
         return List.of();
       }
       boolean hasMeta = hasRelation(connection, "character_quest_title_meta");
@@ -225,19 +231,35 @@ public final class RoleSnapshotProjector {
     String xml = rows.getString(3);
     long rawExpiry = rows.getLong(4);
     Long metaExpiresAt = rows.wasNull() ? null : rawExpiry;
-    TitleSelection.TitleEvaluation eval =
-        TitleSelection.evaluateTitle(xml, metaExpiresAt, nowEpochSec);
+    TitleSelection.TitleEvaluation eval;
+    try {
+      eval = TitleSelection.evaluateTitle(xml, metaExpiresAt, nowEpochSec);
+    } catch (IllegalArgumentException failure) {
+      log.warn(
+          "[role-snapshot] skipping title with invalid definition: titleId={} reason={}",
+          titleId,
+          failure.toString());
+      return;
+    }
     if (!eval.active()) {
       return;
     }
     String subgroup = matchingTitleGroup(connection, TITLE_SUBGROUP_SQL, titleId);
+    if (subgroup.isBlank()) {
+      log.warn("[role-snapshot] skipping title without subgroup: titleId={}", titleId);
+      return;
+    }
     String group = groupBySubgroup.get(subgroup);
     if (group == null) {
       group = matchingTitleGroup(connection, TITLE_GROUP_SQL, subgroup);
       groupBySubgroup.put(subgroup, group);
     }
-    if (group.isBlank() || subgroup.isBlank()) {
-      throw new IllegalStateException("Missing title group membership: " + titleId);
+    if (group.isBlank()) {
+      log.warn(
+          "[role-snapshot] skipping title without group: titleId={} subgroup={}",
+          titleId,
+          subgroup);
+      return;
     }
     active.add(
         new ActiveTitleView(
@@ -256,7 +278,11 @@ public final class RoleSnapshotProjector {
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setString(1, member);
       try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getString(1) : "";
+        if (!rows.next()) {
+          return "";
+        }
+        String value = rows.getString(1);
+        return value == null ? "" : value;
       }
     }
   }
