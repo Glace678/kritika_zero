@@ -1,7 +1,7 @@
-// 【模块职责】只读过滤 p3_worn 中已过期或失效的限时时装与宠物记录，阻断过期外观残留。
-// 【上游入口与下游输出】Phase3Gear、CharacterAppearanceService 与 DyePointService 调用，输出不可变有效穿戴列表。
-// 【线程模型与不变量】无状态纯只读查询，绝不写入 p3_worn 或 character_inventory；过期及非法时间戳严格 fail-closed。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 L070_P3WornAppearanceFuzzTest 核对 V-A3 复现、时钟快进与缺列兼容。
+// 【模块职责】提供 p3_worn 双入口契约：只读有效穿戴视图（过滤 expire_time）与写事务原始槽位视图（不过滤 expire_time）。
+// 【上游入口与下游输出】只读路径调用 activeWorn/filterActiveWorn，写事务 Phase3Gear.change 调用 findRawSlotForMutation/rawWornForMutation。
+// 【线程模型与不变量】无状态纯只读查询，绝不写入 p3_worn 或 character_inventory；只读视图 fail-closed，写事务视图严禁过滤过期行。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 L070_P3WornAppearanceFuzzTest 核对 V-A3 复现、过期卸下/覆盖回归与缺列兼容。
 
 package org.jfzr.redteam.guards;
 
@@ -18,18 +18,50 @@ import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.feature.Phase3Gear;
 
-/** Stateless read-only guard that strips expired timed items from p3_worn query results. */
+/**
+ * Stateless dual-contract guard for {@code p3_worn} appearance queries vs. write-transaction slot
+ * lookup.
+ *
+ * <p><b>Read-only active view</b> ({@link #activeWorn}, {@link #filterActiveWorn}, {@link
+ * #countExpiredWorn}): strips expired or malformed {@code expire_time} items fail-closed for
+ * wardrobe rendering, sync, broadcast, and dye resolution. Never mutates DB state.
+ *
+ * <p><b>Write-transaction raw view</b> ({@link #rawWornForMutation}, {@link
+ * #findRawSlotForMutation}): intentionally does <em>NOT</em> filter {@code expire_time}. Write
+ * transactions such as {@code Phase3Gear.change} MUST locate the existing {@code old} slot row from
+ * the unfiltered raw worn list; applying {@link #filterActiveWorn} to write-transaction slot lookup
+ * welds expired items into {@code p3_worn} (unequip throws {@link IllegalArgumentException}, and
+ * overwrite equip hits {@code PRIMARY KEY(character_id, tab, slot)}).
+ */
 public final class L070_P3WornAppearanceGuard {
   private static final int QUERY_BATCH_SIZE = 400;
   private static final String BLANK_EXPIRE_EXPR =
       "trim(coalesce(expire_time,''), ' ' || char(9) || char(10) || char(13))";
   private static final String ALIASED_BLANK_EXPIRE_EXPR =
       "trim(coalesce(v.expire_time,''), ' ' || char(9) || char(10) || char(13))";
+  private static final String RAW_WORN_SQL =
+      "SELECT f.tab,f.slot,v.id,i.row_id,i.Id,v.grade,v.durability,v.item_serial,"
+          + "v.item_serial_hi,v.enhance_level,coalesce(p.visible,f.visible),"
+          + "coalesce(i.EquipInfo_PetInfoId,''),coalesce(i.EquipInfo_EquipmentSetInfoId,''),"
+          + "i.EquipInfo_Status_key,i.EquipInfo_Status_value"
+          + " FROM p3_worn f JOIN character_inventory v ON v.id=f.instance AND"
+          + " v.character_id=f.character_id AND v.equipped=1 JOIN ItemInfo i ON"
+          + " i.row_id=v.item_row_id AND i.Id=v.item_id LEFT JOIN p4_avatar_visibility p ON"
+          + " p.character_id=f.character_id AND p.tab=f.tab AND p.slot=f.slot WHERE"
+          + " f.character_id=? ORDER BY f.tab,f.slot";
 
   private record InventorySchema(boolean exists, boolean hasExpireTime) {}
 
   private L070_P3WornAppearanceGuard() {}
 
+  // =========================================================================
+  // 1. Read-only active worn view (filters expire_time, fail-closed)
+  // =========================================================================
+
+  /**
+   * Read-only active worn filter using UTC system clock. Do NOT pass its output to write-txn slot
+   * lookup ({@code Phase3Gear.change}); use {@link #findRawSlotForMutation} instead.
+   */
   public static List<Phase3Gear.Worn> filterActiveWorn(
       Database db, long characterId, List<Phase3Gear.Worn> rawWorn) {
     return filterActiveWorn(db, characterId, rawWorn, Clock.systemUTC());
@@ -92,6 +124,95 @@ public final class L070_P3WornAppearanceGuard {
     }
   }
 
+  // =========================================================================
+  // 2. Write-transaction raw slot view (does NOT filter expire_time)
+  // =========================================================================
+
+  /**
+   * Returns all {@code p3_worn} rows for {@code characterId} joined with {@code
+   * character_inventory} ({@code equipped=1}) WITHOUT filtering {@code expire_time}.
+   *
+   * <p>Contract: strictly for write transactions (e.g. {@code Phase3Gear.change}) that must locate
+   * an existing slot row—including expired items—before unequipping or overwriting. Do NOT return
+   * this unfiltered list to rendering, sync, broadcast, or dye consumers; use {@link #activeWorn}
+   * instead.
+   */
+  public static List<Phase3Gear.Worn> rawWornForMutation(Database db, long characterId) {
+    requireDatabaseAndCharacter(db, characterId);
+    try (Connection connection = db.open()) {
+      return rawWornForMutation(connection, characterId);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Read raw worn state for mutation", sqlFailure);
+    }
+  }
+
+  /**
+   * Connection-scoped variant of {@link #rawWornForMutation(Database, long)} for reuse inside an
+   * active write transaction ({@code WriteTxn}). Intentionally does NOT filter {@code expire_time}.
+   */
+  public static List<Phase3Gear.Worn> rawWornForMutation(Connection connection, long characterId)
+      throws SQLException {
+    requireConnectionAndCharacter(connection, characterId);
+    var wornList = new ArrayList<Phase3Gear.Worn>();
+    try (PreparedStatement statement = connection.prepareStatement(RAW_WORN_SQL)) {
+      statement.setLong(1, characterId);
+      try (var rows = statement.executeQuery()) {
+        while (rows.next()) {
+          long serial = (rows.getLong(8) & 0xffffffffL) | (rows.getLong(9) << 32);
+          wornList.add(
+              new Phase3Gear.Worn(
+                  rows.getInt(1),
+                  rows.getInt(2),
+                  rows.getLong(3),
+                  rows.getLong(4),
+                  rows.getString(5),
+                  rows.getString(6),
+                  rows.getFloat(7),
+                  serial,
+                  rows.getInt(10),
+                  rows.getInt(11) != 0,
+                  rows.getString(12),
+                  rows.getString(13),
+                  rows.getString(14),
+                  rows.getString(15)));
+        }
+      }
+    }
+    return List.copyOf(wornList);
+  }
+
+  /**
+   * Locates the existing {@code old} worn entry for {@code (tab, slot)} from an UNFILTERED raw
+   * worn list (e.g. {@link #rawWornForMutation} or private {@code Phase3Gear.worn(Connection, long)}
+   * ).
+   *
+   * <p>Contract: callers MUST NEVER pass the output of {@link #filterActiveWorn} or {@link
+   * #activeWorn} here. Filtering out expired items makes {@code old == null} during {@code
+   * Phase3Gear.change}, causing unequip to throw {@link IllegalArgumentException} and overwrite
+   * equip to violate {@code PRIMARY KEY(character_id, tab, slot)}.
+   */
+  public static Phase3Gear.Worn findRawSlotForMutation(
+      List<Phase3Gear.Worn> rawWorn, int tab, int slot) {
+    if (rawWorn == null || rawWorn.isEmpty()) {
+      return null;
+    }
+    for (Phase3Gear.Worn worn : rawWorn) {
+      if (worn != null && worn.tab() == tab && worn.slot() == slot) {
+        return worn;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Connection-scoped helper that reads unfiltered {@link #rawWornForMutation(Connection, long)}
+   * and locates {@code (tab, slot)} for a write transaction.
+   */
+  public static Phase3Gear.Worn findRawSlotForMutation(
+      Connection connection, long characterId, int tab, int slot) throws SQLException {
+    return findRawSlotForMutation(rawWornForMutation(connection, characterId), tab, slot);
+  }
+
   private static int countExpiredWorn(Connection connection, long characterId, Clock clock)
       throws SQLException {
     if (!tableExists(connection, "p3_worn")) {
@@ -119,26 +240,34 @@ public final class L070_P3WornAppearanceGuard {
     }
   }
 
-  private static void requireDatabaseAndInputs(Database db, long characterId, Clock clock) {
+  private static void requireDatabaseAndCharacter(Database db, long characterId) {
     if (db == null) {
       throw new IllegalArgumentException("Database must not be null");
     }
     if (characterId <= 0) {
       throw new IllegalArgumentException("characterId must be positive: " + characterId);
     }
+  }
+
+  private static void requireDatabaseAndInputs(Database db, long characterId, Clock clock) {
+    requireDatabaseAndCharacter(db, characterId);
     if (clock == null) {
       throw new IllegalArgumentException("Clock must not be null");
     }
   }
 
-  private static void requireConnectionAndInputs(
-      Connection connection, long characterId, Clock clock) {
+  private static void requireConnectionAndCharacter(Connection connection, long characterId) {
     if (connection == null) {
       throw new IllegalArgumentException("Connection must not be null");
     }
     if (characterId <= 0) {
       throw new IllegalArgumentException("characterId must be positive: " + characterId);
     }
+  }
+
+  private static void requireConnectionAndInputs(
+      Connection connection, long characterId, Clock clock) {
+    requireConnectionAndCharacter(connection, characterId);
     if (clock == null) {
       throw new IllegalArgumentException("Clock must not be null");
     }

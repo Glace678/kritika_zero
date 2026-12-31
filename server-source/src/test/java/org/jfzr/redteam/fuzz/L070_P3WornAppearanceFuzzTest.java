@@ -16,9 +16,10 @@ import java.util.Set;
 import java.util.stream.Stream;
 import org.jfzr.data.Database;
 import org.jfzr.feature.Phase3Gear;
+import org.jfzr.protocol.EquipmentActionCodec;
 import org.jfzr.redteam.guards.L070_P3WornAppearanceGuard;
 
-/** 实弹红队渗透与正向回归测试：验证 L070 p3_worn 过期外观过滤守卫（V-A3 复现、正向保留、时钟快进与边界兼容）。 */
+/** 实弹红队渗透与正向回归测试：验证 L070 p3_worn 双入口契约（只读过期外观过滤 vs 写事务原始槽位卸下/覆盖回归）。 */
 public final class L070_P3WornAppearanceFuzzTest {
   private static final long CHARACTER_ID = 1001L;
   private static final Instant BASE_TIME = Instant.parse("2026-12-30T12:00:00Z");
@@ -33,7 +34,9 @@ public final class L070_P3WornAppearanceFuzzTest {
       verifyClockAdvanceShrinksAndProtectsDownstream(tempDir.resolve("clock-advance.db"));
       verifyBoundaryMalformedAndAllExpired(tempDir.resolve("boundary-expired.db"));
       verifyMissingExpireColumnFallback(tempDir.resolve("missing-expire-col.db"));
-      System.out.println("PASS: L070_P3WornAppearanceFuzzTest all 5 scenarios verified.");
+      verifyExpiredAvatarUnequipAndBlindFilterTrap(tempDir.resolve("expired-unequip.db"));
+      verifyExpiredAvatarOverwriteEquipAndPkTrap(tempDir.resolve("expired-overwrite.db"));
+      System.out.println("PASS: L070_P3WornAppearanceFuzzTest all 7 scenarios verified.");
     } finally {
       deleteDirectoryRecursively(tempDir);
     }
@@ -223,6 +226,161 @@ public final class L070_P3WornAppearanceFuzzTest {
     }
   }
 
+  private static void verifyExpiredAvatarUnequipAndBlindFilterTrap(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      initSchema(db, true);
+      insertItemInfo(db, 401L, "Avatar_Expired_Hat", "", "");
+      long expiredInstance =
+          insertInventoryItem(
+              db, CHARACTER_ID, 401L, "Avatar_Expired_Hat", 1, 0x40100001L, 0L, 0,
+              "2020-01-01 00:00:00");
+      insertP3Worn(db, CHARACTER_ID, 1, 1, expiredInstance, 1);
+
+      Clock now = Clock.fixed(BASE_TIME, ZoneOffset.UTC);
+      List<Phase3Gear.Worn> activeView = L070_P3WornAppearanceGuard.activeWorn(db, CHARACTER_ID, now);
+      assertEquals(0, activeView.size(), "只读视图 activeWorn 必须过滤已过期时装，不向外泄漏外观");
+
+      List<Phase3Gear.Worn> rawView = L070_P3WornAppearanceGuard.rawWornForMutation(db, CHARACTER_ID);
+      Phase3Gear.Worn rawOld = L070_P3WornAppearanceGuard.findRawSlotForMutation(rawView, 1, 1);
+      assertEquals(expiredInstance, rawOld == null ? -1L : rawOld.instance(),
+          "写事务原始槽位视图必须定位到已过期时装旧记录");
+
+      // 负向对照：若写事务误将过滤后的 activeView 传入槽位查找，old==null 会直接触发 IllegalArgumentException 焊死槽位
+      Phase3Gear.Worn blindOld = L070_P3WornAppearanceGuard.findRawSlotForMutation(activeView, 1, 1);
+      assertEquals(null, blindOld, "错误传入过滤视图时旧槽位会丢失为 null");
+      assertThrowsIllegalArgument(
+          () -> simulateUnequipGuardCheck(blindOld),
+          "盲目过滤私有 worn() 在卸下已过期时装时必须复现 IllegalArgumentException 陷阱");
+
+      // 实弹写事务回归：通过真实 Phase3Gear.change 执行卸下（equip=false）
+      var req = new EquipmentActionCodec.Request("AVATAR", 1, "AVATAR_TAB", 0);
+      Phase3Gear.Change result = Phase3Gear.change(db, CHARACTER_ID, req, false);
+      assertEquals(4, result.tab(), "卸下目标背包页签应为 AVATAR_TAB(4)");
+      assertEquals(0, result.bagSlot(), "卸下目标背包槽位应为 0");
+      assertEquals(expiredInstance, result.oldItem() == null ? -1L : result.oldItem().id(),
+          "卸下回执应返回已归还背包的旧过期时装实例");
+      assertEquals(0, countRows(db, "SELECT COUNT(*) FROM p3_worn WHERE character_id=" + CHARACTER_ID),
+          "卸下后 p3_worn 槽位必须清空");
+      assertEquals(
+          1,
+          countRows(
+              db,
+              "SELECT COUNT(*) FROM character_inventory WHERE id="
+                  + expiredInstance
+                  + " AND equipped=0 AND tab=4 AND slot_index=0"),
+          "旧过期时装必须置 equipped=0 并归还至背包 (tab=4, slot_index=0)");
+      System.out.println("[PASS] Scenario 6: 过期时装卸下回归与盲目过滤 IllegalArgumentException 负向对照通过");
+    }
+  }
+
+  private static void verifyExpiredAvatarOverwriteEquipAndPkTrap(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      initSchema(db, true);
+      insertItemInfo(db, 501L, "Avatar_Expired_Hat", "", "");
+      insertItemInfo(db, 502L, "Avatar_Fresh_Hat", "", "");
+      long expiredInstance =
+          insertInventoryItem(
+              db, CHARACTER_ID, 501L, "Avatar_Expired_Hat", 1, 0x50100001L, 0L, 0,
+              "2020-01-01 00:00:00");
+      insertP3Worn(db, CHARACTER_ID, 1, 1, expiredInstance, 1);
+      long freshInstance =
+          insertBagInventoryItem(
+              db, CHARACTER_ID, 502L, "Avatar_Fresh_Hat", 4, 0, 0x50200002L, 0L, null);
+
+      Clock now = Clock.fixed(BASE_TIME, ZoneOffset.UTC);
+      List<Phase3Gear.Worn> activeBefore =
+          L070_P3WornAppearanceGuard.activeWorn(db, CHARACTER_ID, now);
+      assertEquals(0, activeBefore.size(), "覆盖穿戴前只读视图 activeWorn 应返回空列表");
+      try (Connection conn = db.open()) {
+        Phase3Gear.Worn rawOld =
+            L070_P3WornAppearanceGuard.findRawSlotForMutation(conn, CHARACTER_ID, 1, 1);
+        assertEquals(expiredInstance, rawOld == null ? -1L : rawOld.instance(),
+            "Connection 级 findRawSlotForMutation 必须命中过期旧记录");
+      }
+
+      // 负向对照：盲目过滤导致 old==null 跳过 returnWornItem，直接 saveWornSlot 触发主键冲突
+      verifyBlindOverwriteHitsPrimaryKeyConflict(db, freshInstance);
+
+      // 实弹写事务回归：通过真实 Phase3Gear.change 执行覆盖穿戴（equip=true）
+      var req = new EquipmentActionCodec.Request("AVATAR", 1, "AVATAR_TAB", 0);
+      Phase3Gear.Change result = Phase3Gear.change(db, CHARACTER_ID, req, true);
+      assertEquals(expiredInstance, result.oldItem() == null ? -1L : result.oldItem().id(),
+          "覆盖穿戴后旧过期时装应退回原背包槽位 0");
+      assertEquals(
+          1,
+          countRows(
+              db,
+              "SELECT COUNT(*) FROM p3_worn WHERE character_id="
+                  + CHARACTER_ID
+                  + " AND tab=1 AND slot=1 AND instance="
+                  + freshInstance),
+          "覆盖穿戴后 p3_worn(1,1) 必须指向新时装实例");
+      assertEquals(
+          1,
+          countRows(
+              db,
+              "SELECT COUNT(*) FROM character_inventory WHERE id="
+                  + expiredInstance
+                  + " AND equipped=0 AND tab=4 AND slot_index=0"),
+          "旧过期时装应已置 equipped=0 并退回背包");
+      assertEquals(
+          1,
+          countRows(
+              db,
+              "SELECT COUNT(*) FROM character_inventory WHERE id="
+                  + freshInstance
+                  + " AND equipped=1"),
+          "新时装应已置 equipped=1");
+
+      List<Phase3Gear.Worn> activeAfter =
+          L070_P3WornAppearanceGuard.activeWorn(db, CHARACTER_ID, now);
+      assertEquals(1, activeAfter.size(), "覆盖穿戴后 activeWorn 应仅返回 1 件新时装");
+      assertEquals("Avatar_Fresh_Hat", activeAfter.get(0).id(), "覆盖穿戴后生效外观应为 Avatar_Fresh_Hat");
+      assertEquals(0, L070_P3WornAppearanceGuard.countExpiredWorn(db, CHARACTER_ID, now),
+          "覆盖穿戴后过期滞留计数应清零为 0");
+      System.out.println("[PASS] Scenario 7: 过期时装覆盖穿戴回归与盲目过滤主键冲突负向对照通过");
+    }
+  }
+
+  private static void simulateUnequipGuardCheck(Phase3Gear.Worn resolvedOld) {
+    if (resolvedOld == null) {
+      throw new IllegalArgumentException("Unequip requires empty owned destination");
+    }
+  }
+
+  private static void assertThrowsIllegalArgument(Runnable action, String message) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      return;
+    }
+    throw new AssertionError(message);
+  }
+
+  private static void verifyBlindOverwriteHitsPrimaryKeyConflict(Database db, long freshInstance)
+      throws SQLException {
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      try (PreparedStatement insert =
+          conn.prepareStatement(
+              "INSERT INTO p3_worn(character_id,tab,slot,instance) VALUES (?,?,?,?)")) {
+        insert.setLong(1, CHARACTER_ID);
+        insert.setInt(2, 1);
+        insert.setInt(3, 1);
+        insert.setLong(4, freshInstance);
+        insert.executeUpdate();
+        throw new AssertionError("跳过 returnWornItem 直接覆盖写入必须触发 PRIMARY KEY 冲突");
+      } catch (SQLException expected) {
+        String msg = expected.getMessage() == null ? "" : expected.getMessage();
+        if (!msg.contains("UNIQUE") && !msg.contains("PRIMARY KEY")) {
+          throw new AssertionError("预期主键冲突异常，实际为: " + msg, expected);
+        }
+      } finally {
+        conn.rollback();
+      }
+    }
+  }
+
   private static double simulateFallbackAttackDelta(List<Phase3Gear.Worn> activeWorn) {
     double attackDelta = 0.0;
     for (Phase3Gear.Worn worn : activeWorn) {
@@ -243,16 +401,42 @@ public final class L070_P3WornAppearanceFuzzTest {
     String expireCol = includeExpireTime ? ", expire_time TEXT" : "";
     try (Connection conn = db.open();
         Statement stmt = conn.createStatement()) {
-      stmt.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT)");
+      stmt.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY,"
+              + "name TEXT,"
+              + "level INTEGER NOT NULL DEFAULT 30,"
+              + "class_id INTEGER NOT NULL DEFAULT 1)");
       stmt.execute("INSERT INTO game_character(id, name) VALUES (" + CHARACTER_ID + ", 'HeroL070')");
+      stmt.execute(
+          "CREATE TABLE ClassInfo("
+              + "row_id INTEGER PRIMARY KEY,"
+              + "ClassType TEXT NOT NULL,"
+              + "EquipCategories TEXT NOT NULL)");
+      stmt.execute(
+          "INSERT INTO ClassInfo(row_id, ClassType, EquipCategories)"
+              + " VALUES (1, '1', 'AVATAR_HEAD|AVATAR_COAT|PET_COMMON')");
+      stmt.execute(
+          "CREATE TABLE inventory_tab_map("
+              + "tab_value INTEGER NOT NULL,"
+              + "scope TEXT NOT NULL,"
+              + "code TEXT NOT NULL)");
+      stmt.execute(
+          "INSERT INTO inventory_tab_map(tab_value, scope, code)"
+              + " VALUES (4, 'AVATAR', 'AVATAR_TAB'), (5, 'PET', 'PET_TAB')");
       stmt.execute(
           "CREATE TABLE character_inventory("
               + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
               + "character_id INTEGER NOT NULL,"
+              + "tab INTEGER NOT NULL DEFAULT 4,"
+              + "slot_index INTEGER NOT NULL DEFAULT -1,"
+              + "slot_key INTEGER NOT NULL DEFAULT 0,"
               + "item_serial INTEGER NOT NULL,"
               + "item_serial_hi INTEGER DEFAULT 0,"
               + "item_id TEXT NOT NULL,"
               + "item_row_id INTEGER DEFAULT 0,"
+              + "stack_count INTEGER NOT NULL DEFAULT 1,"
+              + "option_choice TEXT,"
               + "grade TEXT DEFAULT 'HIGH',"
               + "durability REAL DEFAULT 100.0,"
               + "equipped INTEGER DEFAULT 0,"
@@ -263,6 +447,11 @@ public final class L070_P3WornAppearanceFuzzTest {
           "CREATE TABLE ItemInfo("
               + "row_id INTEGER PRIMARY KEY,"
               + "Id TEXT NOT NULL,"
+              + "EquipInfo_EquipPart TEXT NOT NULL DEFAULT 'HEAD',"
+              + "EquipInfo_EquipCategory TEXT NOT NULL DEFAULT 'AVATAR_HEAD',"
+              + "EquipInfo_LimitLevel TEXT NOT NULL DEFAULT '(1,70)',"
+              + "StatusCondition_key TEXT NOT NULL DEFAULT '',"
+              + "InventoryTab TEXT NOT NULL DEFAULT 'AVATAR_TAB',"
               + "EquipInfo_PetInfoId TEXT,"
               + "EquipInfo_EquipmentSetInfoId TEXT,"
               + "EquipInfo_Status_key TEXT,"
@@ -359,6 +548,42 @@ public final class L070_P3WornAppearanceFuzzTest {
       ps.setString(4, itemId);
       ps.setLong(5, itemRowId);
       ps.setInt(6, equipped);
+      ps.executeUpdate();
+      try (var keys = ps.getGeneratedKeys()) {
+        if (!keys.next()) {
+          throw new IllegalStateException("Missing generated key");
+        }
+        return keys.getLong(1);
+      }
+    }
+  }
+
+  private static long insertBagInventoryItem(
+      Database db,
+      long characterId,
+      long itemRowId,
+      String itemId,
+      int bagTab,
+      int bagSlot,
+      long serialLo,
+      long serialHi,
+      String expireTime)
+      throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO character_inventory(character_id,tab,slot_index,item_serial,"
+                    + "item_serial_hi,item_id,item_row_id,stack_count,equipped,expire_time)"
+                    + " VALUES (?,?,?,?,?,?,?,1,0,?)",
+                Statement.RETURN_GENERATED_KEYS)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, bagTab);
+      ps.setInt(3, bagSlot);
+      ps.setLong(4, serialLo);
+      ps.setLong(5, serialHi);
+      ps.setString(6, itemId);
+      ps.setLong(7, itemRowId);
+      ps.setString(8, expireTime);
       ps.executeUpdate();
       try (var keys = ps.getGeneratedKeys()) {
         if (!keys.next()) {
