@@ -84,7 +84,6 @@ public final class ServerTuning {
     return values;
   }
 
-<<<<<<< HEAD
   static Map<String, Double> snapshotInTx(Connection connection) throws SQLException {
     Map<String, Double> merged = new LinkedHashMap<>(DEFAULT);
     for (var row : AdminSupport.rows(connection, "SELECT key,value FROM p9_server_live_config")) {
