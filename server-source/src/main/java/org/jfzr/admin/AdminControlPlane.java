@@ -14,6 +14,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.session.SessionManager;
 
 /**
@@ -147,11 +148,20 @@ public final class AdminControlPlane implements AutoCloseable {
 
   public static AdminControlPlane configured(Database db, SessionManager sessions)
       throws Exception {
-    return configured(db, sessions, null);
+    return configured(db, sessions, null, null);
   }
 
   public static AdminControlPlane configured(
       Database db, SessionManager sessions, SqliteWriteBatchEngine observed) throws Exception {
+    return configured(db, sessions, observed, null);
+  }
+
+  public static AdminControlPlane configured(
+      Database db,
+      SessionManager sessions,
+      SqliteWriteBatchEngine observed,
+      SaveGuardianService sharedGuardian)
+      throws Exception {
     int port = Integer.getInteger("jfzr.p9.adminPort", 0);
     if (port == 0) {
       return null;
@@ -183,7 +193,7 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     return new AdminControlPlane(
         db, sessions, port, secrets, null, observed, writes, bind, allowCidr, adminHost,
-        secureCookie, publicOrigin, trustedProxy);
+        secureCookie, publicOrigin, trustedProxy, sharedGuardian);
   }
 
   private static Cidr resolveTrustedProxyCidr() {
@@ -239,9 +249,20 @@ public final class AdminControlPlane implements AutoCloseable {
   public AdminControlPlane(
       Database db, SessionManager sessions, int port, Map<String, char[]> secrets, boolean writes)
       throws Exception {
+    this(db, sessions, port, secrets, writes, null);
+  }
+
+  public AdminControlPlane(
+      Database db,
+      SessionManager sessions,
+      int port,
+      Map<String, char[]> secrets,
+      boolean writes,
+      SaveGuardianService sharedGuardian)
+      throws Exception {
     this(
         db, sessions, port, secrets, null, null, writes, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr());
+        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr(), sharedGuardian);
   }
 
   AdminControlPlane(
@@ -249,7 +270,7 @@ public final class AdminControlPlane implements AutoCloseable {
       throws Exception {
     this(
         db, sessions, port, secrets, lab, null, false, "127.0.0.1", "127.0.0.1/32", null,
-        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr());
+        Boolean.getBoolean("jfzr.p9.adminSecureCookie"), null, resolveTrustedProxyCidr(), null);
   }
 
   private AdminControlPlane(
@@ -265,7 +286,8 @@ public final class AdminControlPlane implements AutoCloseable {
       String adminHost,
       boolean secureCookie,
       PublicOrigin publicOrigin,
-      Cidr trustedProxy)
+      Cidr trustedProxy,
+      SaveGuardianService sharedGuardian)
       throws Exception {
     check(lab == null || port == 0, "ephemeral_only");
     check(lab == null || !writes, "lab_or_live_only");
@@ -278,7 +300,7 @@ public final class AdminControlPlane implements AutoCloseable {
     allowed = Cidr.parse(allowCidr);
     auth = new AdminAuth(secrets);
     engine = new SqliteWriteBatchEngine(db, 8, 3);
-    gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost, auth) : null;
+    gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost, auth, sharedGuardian) : null;
     data = new ConsoleData(db, sessions, engine, observed, gm);
     try {
       staticAssets = loadStaticAssets();

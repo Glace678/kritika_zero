@@ -14,6 +14,7 @@ import org.jfzr.fairplay.FairPlayBanStore;
 final class GmDataOperations {
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(GmDataOperations.class);
   private final GmOperationServices services;
+  private final Object backupMutex = new Object();
 
   GmDataOperations(GmOperationServices services) { this.services = services; }
 
@@ -607,8 +608,10 @@ final class GmDataOperations {
   }
 
   Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {
-    long startedAt = now();
-    String intentId = "backup:" + startedAt + ":" + UUID.randomUUID().toString().substring(0, 8);
+    int keep = Integer.getInteger("jfzr.p9.keep", 5);
+    SaveGuardianService shared = services.sharedGuardian();
+    String mode = shared != null ? "shared" : "ephemeral";
+    String requestId = UUID.randomUUID().toString();
     long startAuditId =
         services.sql().write(
             true,
@@ -617,19 +620,18 @@ final class GmDataOperations {
               return services.audit().append(
                   connection,
                   user,
-                  "backup_start",
-                  intentId,
+                  "backup_requested",
+                  "guardian:" + mode,
                   Map.of(),
-                  Map.of("intent", intentId, "operator", user.user(), "at", startedAt),
+                  Map.of("requestId", requestId, "mode", mode, "keep", keep),
                   null);
             });
     String manifest;
-    try (var guard =
-        new SaveGuardianService(services.db().file(), Integer.getInteger("jfzr.p9.keep", 5))) {
-      manifest = guard.snapshot().getFileName().toString();
-    } catch (Exception snapshotFailure) {
-      recordBackupFailure(user, intentId, startAuditId, snapshotFailure);
-      throw snapshotFailure;
+    try {
+      manifest = executeBackupSnapshot(shared, keep);
+    } catch (Exception err) {
+      recordBackupFailedAudit(user, mode, requestId, startAuditId, err);
+      throw err;
     }
     long auditId =
         services.sql().write(
@@ -642,14 +644,34 @@ final class GmDataOperations {
                   "backup",
                   manifest,
                   Map.of(),
-                  Map.of("manifest", manifest, "intent", intentId, "startAuditId", startAuditId),
+                  Map.of(
+                      "manifest", manifest,
+                      "requestId", requestId,
+                      "startAuditId", startAuditId),
                   null);
             });
     return Map.of("ok", true, "action", "backup", "manifest", manifest, "auditId", auditId);
   }
 
-  private void recordBackupFailure(
-      AdminAuth.Login user, String intentId, long startAuditId, Exception failure) {
+  private String executeBackupSnapshot(SaveGuardianService shared, int keep) throws Exception {
+    if (shared != null) {
+      return shared.snapshot().getFileName().toString();
+    }
+    synchronized (backupMutex) {
+      try (var guard = new SaveGuardianService(services.db().file(), keep)) {
+        return guard.snapshot().getFileName().toString();
+      }
+    }
+  }
+
+  private void recordBackupFailedAudit(
+      AdminAuth.Login user, String mode, String requestId, long startAuditId, Exception err) {
+    String rawType = err.getClass().getSimpleName();
+    String errorType = sanitizeLabel(rawType, 64);
+    if (errorType.isEmpty()) {
+      errorType = "Exception";
+    }
+    String finalErrorType = errorType;
     try {
       services.sql().write(
           true,
@@ -659,17 +681,16 @@ final class GmDataOperations {
                 connection,
                 user,
                 "backup_failed",
-                intentId,
-                Map.of("startAuditId", startAuditId),
+                "guardian:" + mode,
+                Map.of(),
                 Map.of(
-                    "intent", intentId,
+                    "requestId", requestId,
                     "startAuditId", startAuditId,
-                    "error", failure.getClass().getName()),
+                    "errorType", finalErrorType),
                 null);
           });
-    } catch (Exception auditFailure) {
-      failure.addSuppressed(auditFailure);
-      log.warn("Best-effort backup_failed audit write failed for intent={}", intentId, auditFailure);
+    } catch (Exception auditErr) {
+      log.warn("Failed to persist backup_failed audit requestId={}", requestId, auditErr);
     }
   }
 

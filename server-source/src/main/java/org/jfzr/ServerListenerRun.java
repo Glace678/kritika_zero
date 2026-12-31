@@ -22,6 +22,7 @@ import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.feature.Phase9Auction;
 import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.game.GameContext;
@@ -59,6 +60,7 @@ public final class ServerListenerRun implements AutoCloseable {
   private volatile org.jfzr.admin.AdminControlPlane console;
   private volatile LocalControl control;
   private volatile AutoCloseable guardian;
+  private final SaveGuardianService sharedGuardian;
   private volatile Thread shutdownHook;
 
   @FunctionalInterface
@@ -67,9 +69,18 @@ public final class ServerListenerRun implements AutoCloseable {
   }
 
   ServerListenerRun(ServerConfig config, GameContext context, AutoCloseable guardian) {
+    this(config, context, guardian, null);
+  }
+
+  ServerListenerRun(
+      ServerConfig config,
+      GameContext context,
+      AutoCloseable guardian,
+      SaveGuardianService sharedGuardian) {
     this.config = config;
     this.context = context;
     this.guardian = guardian;
+    this.sharedGuardian = sharedGuardian;
   }
 
   public static boolean isAuctionExpirySchedulerEnabled() {
@@ -98,7 +109,13 @@ public final class ServerListenerRun implements AutoCloseable {
   static void run(ServerConfig config, GameContext context, boolean endgame,
       boolean buff, boolean ai, boolean auctionExpiry, long auctionExpiryIntervalSec,
       AutoCloseable guardian) throws Exception {
-    try (var runtime = new ServerListenerRun(config, context, guardian)) {
+    run(config, context, endgame, buff, ai, auctionExpiry, auctionExpiryIntervalSec, guardian, null);
+  }
+
+  static void run(ServerConfig config, GameContext context, boolean endgame,
+      boolean buff, boolean ai, boolean auctionExpiry, long auctionExpiryIntervalSec,
+      AutoCloseable guardian, SaveGuardianService sharedGuardian) throws Exception {
+    try (var runtime = new ServerListenerRun(config, context, guardian, sharedGuardian)) {
       runtime.start(endgame, buff, ai, auctionExpiry, auctionExpiryIntervalSec);
       runtime.awaitShutdown();
     }
@@ -248,7 +265,7 @@ public final class ServerListenerRun implements AutoCloseable {
       return;
     }
     var createdConsole = org.jfzr.admin.AdminControlPlane.configured(
-        context.database(), context.sessions(), lane);
+        context.database(), context.sessions(), lane, sharedGuardian);
     if (!publishConsole(createdConsole)) {
       return;
     }

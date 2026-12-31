@@ -19,6 +19,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
@@ -88,7 +89,16 @@ public final class LiveGmOperator {
 
   public LiveGmOperator(Database db, SessionManager sessions, SqliteWriteBatchEngine sql)
       throws Exception {
-    this(db, sessions, sql, null, null);
+    this(db, sessions, sql, null, null, null);
+  }
+
+  public LiveGmOperator(
+      Database db,
+      SessionManager sessions,
+      SqliteWriteBatchEngine sql,
+      SaveGuardianService sharedGuardian)
+      throws Exception {
+    this(db, sessions, sql, null, null, sharedGuardian);
   }
 
   LiveGmOperator(
@@ -98,7 +108,7 @@ public final class LiveGmOperator {
       String bindHost,
       String adminHost)
       throws Exception {
-    this(db, sessions, sql, bindHost, adminHost, resolveAuditCooldownNanos(), null);
+    this(db, sessions, sql, bindHost, adminHost, resolveAuditCooldownNanos(), null, null);
   }
 
   LiveGmOperator(
@@ -109,7 +119,7 @@ public final class LiveGmOperator {
       String adminHost,
       long auditCooldownNanos)
       throws Exception {
-    this(db, sessions, sql, bindHost, adminHost, auditCooldownNanos, null);
+    this(db, sessions, sql, bindHost, adminHost, auditCooldownNanos, null, null);
   }
 
   LiveGmOperator(
@@ -120,7 +130,30 @@ public final class LiveGmOperator {
       String adminHost,
       AdminAuth adminAuth)
       throws Exception {
-    this(db, sessions, sql, bindHost, adminHost, resolveAuditCooldownNanos(), adminAuth);
+    this(db, sessions, sql, bindHost, adminHost, resolveAuditCooldownNanos(), adminAuth, null);
+  }
+
+  LiveGmOperator(
+      Database db,
+      SessionManager sessions,
+      SqliteWriteBatchEngine sql,
+      String bindHost,
+      String adminHost,
+      SaveGuardianService sharedGuardian)
+      throws Exception {
+    this(db, sessions, sql, bindHost, adminHost, resolveAuditCooldownNanos(), null, sharedGuardian);
+  }
+
+  LiveGmOperator(
+      Database db,
+      SessionManager sessions,
+      SqliteWriteBatchEngine sql,
+      String bindHost,
+      String adminHost,
+      AdminAuth adminAuth,
+      SaveGuardianService sharedGuardian)
+      throws Exception {
+    this(db, sessions, sql, bindHost, adminHost, resolveAuditCooldownNanos(), adminAuth, sharedGuardian);
   }
 
   LiveGmOperator(
@@ -130,7 +163,8 @@ public final class LiveGmOperator {
       String bindHost,
       String adminHost,
       long auditCooldownNanos,
-      AdminAuth adminAuth)
+      AdminAuth adminAuth,
+      SaveGuardianService sharedGuardian)
       throws Exception {
     this.db = db;
     this.sessions = sessions;
@@ -140,7 +174,7 @@ public final class LiveGmOperator {
     setProtectedBindHosts(bindHost, adminHost);
     var services = new GmOperationServices(db, sessions, sql, tuning, mailSeq,
         () -> noticeBroadcaster, () -> globalNoticeBroadcaster, AUDIT_SELECT,
-        LiveGmOperator::appendAudit, this::recordEnforcementDenial);
+        LiveGmOperator::appendAudit, this::recordEnforcementDenial, sharedGuardian);
     this.characters = new GmCharacterOperations(services);
     this.mail = new GmMailOperations(services);
     this.community = new GmCommunityOperations(services);

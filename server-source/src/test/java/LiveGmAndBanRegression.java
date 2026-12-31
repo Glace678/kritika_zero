@@ -11,6 +11,7 @@ import org.jfzr.admin.*;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.fairplay.*;
@@ -161,6 +162,9 @@ public final class LiveGmAndBanRegression {
       verifyConcurrentSameTargetBanDedupAndUpgrade(dir);
       verifyUnbanResetsRiskRegistryIsolated(dir);
       verifyUnicodeAccountKeyNormalizationAndGuards(dir, sessions);
+      verifyBackupWithSharedGuardianNoLockCollision(dir, sessions);
+      verifyConcurrentEphemeralBackupsSerialized(dir, sessions);
+      verifyBackupAuditFailClosedZeroDiskSideEffects(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -5582,6 +5586,118 @@ public final class LiveGmAndBanRegression {
     }
   }
 
+  private static Set<String> listGuardIdxFiles(Path guardDir) throws Exception {
+    if (!Files.isDirectory(guardDir)) {
+      return Set.of();
+    }
+    try (var stream = Files.list(guardDir)) {
+      var names = new TreeSet<String>();
+      for (Path p : stream.toList()) {
+        String name = p.getFileName().toString();
+        if (name.endsWith(".idx")) {
+          names.add(name);
+        }
+      }
+      return names;
+    }
+  }
+
+  private static void verifyBackupWithSharedGuardianNoLockCollision(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbFile = dir.resolve("shared-guardian-backup.db");
+    var client = HttpClient.newHttpClient();
+    try (Database backupDb = new Database(dbFile.toString())) {
+      backupDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(backupDb);
+      seedFixture(backupDb);
+      try (var sharedGuard = new SaveGuardianService(backupDb.file(), 5)) {
+        String firstManifest;
+        String secondManifest;
+        try (var plane =
+            new AdminControlPlane(
+                backupDb,
+                sessions,
+                0,
+                Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+                true,
+                sharedGuard)) {
+          String base = "http://127.0.0.1:" + plane.port();
+          var loginRes =
+              post(
+                  client,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+          ok(loginRes.statusCode() == 200, "shared guardian backup admin login 200");
+          String cookie = extractCookie(loginRes);
+          String csrf = extractJsonString(loginRes.body(), "csrf");
+
+          var res1 = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+          ok(
+              res1.statusCode() == 200 && res1.body().contains("\"ok\":true"),
+              "shared guardian manual backup #1 ok got=" + res1.statusCode() + " " + res1.body());
+          firstManifest = extractJsonString(res1.body(), "manifest");
+          long audit1 = extractJsonLong(res1.body(), "auditId");
+          ok(
+              firstManifest != null && firstManifest.endsWith(".idx") && audit1 > 0,
+              "shared guardian backup #1 manifest and auditId valid");
+
+          var res2 = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+          ok(
+              res2.statusCode() == 200 && res2.body().contains("\"ok\":true"),
+              "shared guardian manual backup #2 ok got=" + res2.statusCode() + " " + res2.body());
+          secondManifest = extractJsonString(res2.body(), "manifest");
+          long audit2 = extractJsonLong(res2.body(), "auditId");
+          ok(
+              secondManifest != null && secondManifest.endsWith(".idx") && audit2 > audit1,
+              "shared guardian backup #2 manifest and auditId valid");
+
+          long seq1 = Long.parseLong(firstManifest.substring(0, 16));
+          long seq2 = Long.parseLong(secondManifest.substring(0, 16));
+          ok(seq2 > seq1, "shared guardian manifests strictly increment seq1=" + seq1 + " seq2=" + seq2);
+
+          // Shared guardian remains open and usable immediately after manual backups
+          String directManifest1 = sharedGuard.snapshot().getFileName().toString();
+          long seq3 = Long.parseLong(directManifest1.substring(0, 16));
+          ok(seq3 > seq2, "shared guardian still holds lock and snapshots after manual backup");
+
+          try (var conn = backupDb.open()) {
+            var reqRows =
+                AdminSupport.rows(
+                    conn,
+                    "SELECT id,target,after_json FROM p9_admin_audit_log "
+                        + "WHERE action='backup_requested' ORDER BY id");
+            var doneRows =
+                AdminSupport.rows(
+                    conn,
+                    "SELECT id,target,after_json FROM p9_admin_audit_log "
+                        + "WHERE action='backup' ORDER BY id");
+            ok(reqRows.size() == 2 && doneRows.size() == 2, "two paired backup_requested and backup rows");
+            ok(
+                "guardian:shared".equals(reqRows.get(0).get("target"))
+                    && firstManifest.equals(doneRows.get(0).get("target"))
+                    && secondManifest.equals(doneRows.get(1).get("target")),
+                "shared guardian audit targets recorded");
+            String reqId1 = extractJsonString(String.valueOf(reqRows.get(0).get("after_json")), "requestId");
+            String doneReqId1 = extractJsonString(String.valueOf(doneRows.get(0).get("after_json")), "requestId");
+            long startId1 = ((Number) reqRows.get(0).get("id")).longValue();
+            long linkedStartId1 = extractJsonLong(String.valueOf(doneRows.get(0).get("after_json")), "startAuditId");
+            ok(
+                reqId1 != null && reqId1.equals(doneReqId1) && startId1 == linkedStartId1,
+                "backup audit linked to backup_requested via requestId and startAuditId");
+            ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after shared guardian backups");
+          }
+        }
+        // Closing AdminControlPlane must NOT close the shared SaveGuardianService
+        String directManifestAfterClose = sharedGuard.snapshot().getFileName().toString();
+        ok(
+            directManifestAfterClose.endsWith(".idx"),
+            "shared guardian remains open after AdminControlPlane.close()");
+      }
+    }
+  }
+
   private static void verifyUnicodeAccountKeyNormalizationAndGuards(
       Path dir, SessionManager sessions) throws Exception {
     verifyUnicodeSuperAdminProtectionAndUnban(dir, sessions);
@@ -6092,6 +6208,214 @@ public final class LiveGmAndBanRegression {
                       + "AND name='idx_p9_gm_mail_dispatches_actor_sent_exact'")
               == 1L,
           "应创建精确索引 idx_p9_gm_mail_dispatches_actor_sent_exact");
+    }
+  }
+
+  private static void verifyConcurrentEphemeralBackupsSerialized(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbFile = dir.resolve("ephemeral-concurrent-backup.db");
+    var client = HttpClient.newHttpClient();
+    try (Database concurrentDb = new Database(dbFile.toString())) {
+      concurrentDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(concurrentDb);
+      seedFixture(concurrentDb);
+      try (var plane =
+          new AdminControlPlane(
+              concurrentDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "concurrent backup admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        var startGate = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+          Callable<HttpResponse<String>> task =
+              () -> {
+                startGate.await(5, TimeUnit.SECONDS);
+                return post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+              };
+          Future<HttpResponse<String>> f1 = pool.submit(task);
+          Future<HttpResponse<String>> f2 = pool.submit(task);
+          startGate.countDown();
+          HttpResponse<String> r1 = f1.get(30, TimeUnit.SECONDS);
+          HttpResponse<String> r2 = f2.get(30, TimeUnit.SECONDS);
+          ok(
+              r1.statusCode() == 200 && r1.body().contains("\"ok\":true"),
+              "concurrent ephemeral backup #1 ok got=" + r1.statusCode() + " " + r1.body());
+          ok(
+              r2.statusCode() == 200 && r2.body().contains("\"ok\":true"),
+              "concurrent ephemeral backup #2 ok got=" + r2.statusCode() + " " + r2.body());
+          String m1 = extractJsonString(r1.body(), "manifest");
+          String m2 = extractJsonString(r2.body(), "manifest");
+          ok(
+              m1 != null && m2 != null && m1.endsWith(".idx") && m2.endsWith(".idx") && !m1.equals(m2),
+              "concurrent ephemeral backups produced two distinct manifests");
+        } finally {
+          pool.shutdownNow();
+        }
+        try (var conn = concurrentDb.open()) {
+          long reqCount =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='backup_requested' AND target='guardian:ephemeral'");
+          long doneCount =
+              AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_admin_audit_log WHERE action='backup'");
+          ok(reqCount == 2 && doneCount == 2, "concurrent ephemeral backups audited 2+2 rows");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after concurrent backups");
+        }
+      }
+    }
+  }
+
+  private static void verifyBackupAuditFailClosedZeroDiskSideEffects(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbFile = dir.resolve("audit-failclosed-backup.db");
+    Path guardDir = dbFile.resolveSibling(dbFile.getFileName() + ".guard");
+    var client = HttpClient.newHttpClient();
+    try (Database fcDb = new Database(dbFile.toString())) {
+      fcDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(fcDb);
+      seedFixture(fcDb);
+      try (var plane =
+          new AdminControlPlane(
+              fcDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "fail-closed backup admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        // Baseline backup so .guard/ already has an existing .idx file
+        var baseRes = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+        ok(baseRes.statusCode() == 200, "baseline backup before trigger ok");
+        Set<String> idxBefore = listGuardIdxFiles(guardDir);
+        ok(idxBefore.size() == 1, "baseline .guard/ has 1 .idx file");
+
+        try (var conn = fcDb.open()) {
+          AdminSupport.update(
+              conn,
+              "CREATE TRIGGER test_fail_backup_requested "
+                  + "BEFORE INSERT ON p9_admin_audit_log "
+                  + "WHEN NEW.action = 'backup_requested' "
+                  + "BEGIN SELECT RAISE(ABORT, 'injected_backup_requested_failure'); END");
+        }
+        try {
+          var failRes = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+          ok(
+              failRes.statusCode() >= 500,
+              "backup fails closed when backup_requested audit fails got=" + failRes.statusCode());
+          Set<String> idxAfterFail = listGuardIdxFiles(guardDir);
+          ok(
+              idxAfterFail.equals(idxBefore),
+              "zero disk .idx changes when Phase 1 audit fails before="
+                  + idxBefore
+                  + " after="
+                  + idxAfterFail);
+        } finally {
+          try (var conn = fcDb.open()) {
+            AdminSupport.update(conn, "DROP TRIGGER IF EXISTS test_fail_backup_requested");
+          }
+        }
+
+        // After removing trigger, normal backup succeeds and writes chained backup_requested + backup
+        var recoverRes = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+        ok(
+            recoverRes.statusCode() == 200 && recoverRes.body().contains("\"ok\":true"),
+            "backup recovers after trigger removed got=" + recoverRes.statusCode());
+        String recoveredManifest = extractJsonString(recoverRes.body(), "manifest");
+        Set<String> idxAfterRecover = listGuardIdxFiles(guardDir);
+        ok(
+            idxAfterRecover.size() == idxBefore.size() + 1 && idxAfterRecover.contains(recoveredManifest),
+            "new .idx manifest written after trigger removed");
+        try (var conn = fcDb.open()) {
+          var reqRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT id,after_json FROM p9_admin_audit_log "
+                      + "WHERE action='backup_requested' ORDER BY id DESC LIMIT 1");
+          var doneRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT id,target,after_json FROM p9_admin_audit_log "
+                      + "WHERE action='backup' ORDER BY id DESC LIMIT 1");
+          ok(!reqRows.isEmpty() && !doneRows.isEmpty(), "recovered backup wrote both audit rows");
+          String reqId = extractJsonString(String.valueOf(reqRows.getFirst().get("after_json")), "requestId");
+          String doneReqId = extractJsonString(String.valueOf(doneRows.getFirst().get("after_json")), "requestId");
+          long reqIdNum = ((Number) reqRows.getFirst().get("id")).longValue();
+          long linkedStartId = extractJsonLong(String.valueOf(doneRows.getFirst().get("after_json")), "startAuditId");
+          ok(
+              reqId != null
+                  && reqId.equals(doneReqId)
+                  && reqIdNum == linkedStartId
+                  && recoveredManifest.equals(doneRows.getFirst().get("target")),
+              "recovered backup_requested and backup records are linked");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after fail-closed recovery");
+        }
+      }
+
+      // Verify Phase 2 snapshot failure writes backup_failed linked to backup_requested
+      SaveGuardianService closedGuard = new SaveGuardianService(fcDb.file(), 5);
+      closedGuard.close();
+      try (var plane =
+          new AdminControlPlane(
+              fcDb,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true,
+              closedGuard)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "backup_failed admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+        var snapFailRes = post(client, base + "/api/gm", cookie, csrf, form("action", "backup"));
+        ok(snapFailRes.statusCode() >= 500, "closed shared guardian snapshot fails with 500");
+        try (var conn = fcDb.open()) {
+          var failedRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT target,after_json FROM p9_admin_audit_log "
+                      + "WHERE action='backup_failed' ORDER BY id DESC LIMIT 1");
+          ok(
+              !failedRows.isEmpty()
+                  && "guardian:shared".equals(failedRows.getFirst().get("target"))
+                  && String.valueOf(failedRows.getFirst().get("after_json"))
+                      .contains("IllegalStateException"),
+              "Phase 2 snapshot failure persisted backup_failed audit");
+          ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after backup_failed");
+        }
+      }
     }
   }
 }
