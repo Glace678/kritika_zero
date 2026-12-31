@@ -659,11 +659,12 @@ public final class TradeEscrowBook {
     updateInt(md, row.isBound());
     updateString(md, row.expireTime());
     updateInt(md, row.equipped());
-    hashExtensionMetadata(md, conn, ownerId, row.rowId());
+    hashExtensionMetadata(md, conn, ownerId, row.rowId(), row.canonicalUid());
   }
 
   private static void hashExtensionMetadata(
-      MessageDigest md, Connection conn, int ownerId, long rowId) throws SQLException {
+      MessageDigest md, Connection conn, int ownerId, long rowId, long canonicalUid)
+      throws SQLException {
     for (String[] entry : EXT_META_QUERIES) {
       if (!TradeModels.tableExists(conn, entry[0])) {
         continue;
@@ -675,14 +676,64 @@ public final class TradeEscrowBook {
         hashResultRows(md, stmt);
       }
     }
-    if (TradeModels.tableExists(conn, "equipment_instance_status")) {
-      updateString(md, "equipment_instance_status");
-      String sql = "SELECT kind,status_key,value,source FROM equipment_instance_status "
-          + "WHERE instance_id=? ORDER BY kind,status_key";
-      try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-        stmt.setLong(1, rowId);
-        hashResultRows(md, stmt);
+    hashRowIdExtTable(
+        md, conn, "equipment_instance_status",
+        "SELECT kind,status_key,value,source FROM equipment_instance_status "
+            + "WHERE instance_id=? ORDER BY kind,status_key",
+        rowId);
+    hashRowIdExtTable(
+        md, conn, "p3_dye",
+        "SELECT channel,color FROM p3_dye WHERE instance=? ORDER BY channel,color",
+        rowId);
+    hashGivenNameMetadata(md, conn, ownerId, canonicalUid);
+    hashLedgerPityMetadata(md, conn, rowId, canonicalUid);
+  }
+
+  private static void hashRowIdExtTable(
+      MessageDigest md, Connection conn, String table, String sql, long rowId) throws SQLException {
+    if (!TradeModels.tableExists(conn, table)) {
+      return;
+    }
+    updateString(md, table);
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, rowId);
+      hashResultRows(md, stmt);
+    }
+  }
+
+  private static void hashGivenNameMetadata(
+      MessageDigest md, Connection conn, int ownerId, long canonicalUid) throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_equipment_given_name")) {
+      return;
+    }
+    updateString(md, "p12_equipment_given_name");
+    String sql = "SELECT given_name FROM p12_equipment_given_name "
+        + "WHERE item_serial=? AND character_id=? ORDER BY given_name";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, canonicalUid);
+      stmt.setInt(2, ownerId);
+      hashResultRows(md, stmt);
+    }
+  }
+
+  private static void hashLedgerPityMetadata(
+      MessageDigest md, Connection conn, long rowId, long canonicalUid) throws SQLException {
+    if (!TradeModels.tableExists(conn, "economy_enhance_pity")) {
+      return;
+    }
+    updateString(md, "economy_enhance_pity");
+    boolean hasFullCols = TradeModels.columnExists(conn, "economy_enhance_pity", "item_uid")
+        && TradeModels.columnExists(conn, "economy_enhance_pity", "level");
+    String sql = hasFullCols
+        ? "SELECT level,misses FROM economy_enhance_pity "
+            + "WHERE instance_id=? AND item_uid=? ORDER BY level,misses"
+        : "SELECT misses FROM economy_enhance_pity WHERE instance_id=? ORDER BY misses";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, rowId);
+      if (hasFullCols) {
+        stmt.setLong(2, canonicalUid);
       }
+      hashResultRows(md, stmt);
     }
   }
 
