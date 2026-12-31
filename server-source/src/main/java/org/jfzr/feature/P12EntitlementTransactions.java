@@ -76,7 +76,12 @@ final class P12EntitlementTransactions {
     }
   }
 
-  record QuotaRule(String quotaKey, int defaultMaxCount, boolean rejectWhileActive) {}
+  record QuotaRule(
+      String quotaKey, int defaultMaxCount, boolean rejectWhileActive, boolean accountScoped) {
+    QuotaRule(String quotaKey, int defaultMaxCount, boolean rejectWhileActive) {
+      this(quotaKey, defaultMaxCount, rejectWhileActive, false);
+    }
+  }
 
   record QuotaState(String quotaKey, int usedCount, int maxCount, long expiresAt) {}
 
@@ -490,7 +495,7 @@ final class P12EntitlementTransactions {
     }
     QuotaState current = readQuotaRow(connection, characterId, quotaRule.quotaKey());
     boolean expired = current.expiresAt() > 0L && current.expiresAt() <= now;
-    int currentUsed = expired ? 0 : current.usedCount();
+    int currentUsed = effectiveUsedCount(current, now);
     int nextRenewalIndex = currentUsed + 1;
     if (quotaRule.defaultMaxCount() > 0 && currentUsed >= quotaRule.defaultMaxCount()) {
       throw new BusinessRejectionException("Character quota limit reached");
@@ -861,8 +866,7 @@ final class P12EntitlementTransactions {
     if (isIntrusion) {
       String quotaKey = rule != null ? rule.quotaKey() : "intrusion_shop_renew";
       QuotaState rawState = readQuotaRowIfExists(session, characterId, quotaKey);
-      int effectiveUsed =
-          rawState.expiresAt() > 0L && rawState.expiresAt() <= session.nowMillis ? 0 : rawState.usedCount();
+      int effectiveUsed = effectiveUsedCount(rawState, session.nowMillis);
       offer = P12EntitlementCatalogGuard.lookupIntrusionRenewOffer(session.connection, effectiveUsed + 1);
       if (offer == null) {
         long remainDays = rawState.expiresAt() > session.nowMillis
@@ -924,7 +928,7 @@ final class P12EntitlementTransactions {
     long quotaRemainDays = 0L;
     QuotaState quotaState = null;
     if (rule != null) {
-      quotaState = readQuotaRowIfExists(session, characterId, rule.quotaKey());
+      quotaState = readQuotaForRuleIfExists(session, characterId, rule);
       quotaRemainDays = computeRemainDays(quotaState.expiresAt(), session.nowMillis);
     }
     if (row.limitProductCount() < 0
@@ -1085,10 +1089,7 @@ final class P12EntitlementTransactions {
     }
     if (rule != null) {
       boolean isIntrusion = opcode == P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
-      int effectiveUsed =
-          isIntrusion && quotaState.expiresAt() > 0L && quotaState.expiresAt() <= session.nowMillis
-              ? 0
-              : quotaState.usedCount();
+      int effectiveUsed = effectiveUsedCount(quotaState, session.nowMillis);
       if (isIntrusion
           && row.oidProduct() == P12EntitlementCatalogGuard.INTRUSION_RENEW_FREE_OID
           && effectiveUsed > 0) {
@@ -1097,7 +1098,7 @@ final class P12EntitlementTransactions {
       }
       int maxCount = effectiveMaxCount(rule.defaultMaxCount(), row.purchaseLimit());
       if (maxCount > 0) {
-        int quotaRemain = maxCount - effectiveUsed;
+        int quotaRemain = Math.max(0, maxCount - effectiveUsed);
         if (quotaRemain <= 0) {
           return new PrecheckResult(
               row.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, quotaRemainDays, 0);
@@ -1156,6 +1157,14 @@ final class P12EntitlementTransactions {
       return new QuotaState(quotaKey, 0, 0, 0L);
     }
     return readQuotaRow(session.connection, characterId, quotaKey);
+  }
+
+  private static QuotaState readQuotaForRuleIfExists(
+      PrecheckSession session, int characterId, QuotaRule quotaRule) throws SQLException {
+    if (!session.hasQuotaTable) {
+      return new QuotaState(quotaRule.quotaKey(), 0, 0, 0L);
+    }
+    return readQuotaForRule(session.connection, session.buyer.accountId(), characterId, quotaRule);
   }
 
   private static final class PrecheckSession implements AutoCloseable {
@@ -1391,8 +1400,19 @@ final class P12EntitlementTransactions {
     return stateDao.runAtomic(false, connection -> readQuotaRow(connection, characterId, quotaKey));
   }
 
+  private static int effectiveUsedCount(QuotaState quotaState, long nowMillis) {
+    if (quotaState == null) {
+      return 0;
+    }
+    if (quotaState.expiresAt() > 0L && quotaState.expiresAt() <= nowMillis) {
+      return 0;
+    }
+    return quotaState.usedCount();
+  }
+
   private static void enforceQuotaInTx(
       Connection connection,
+      long accountId,
       int characterId,
       CatalogOffer offer,
       QuotaRule quotaRule,
@@ -1401,13 +1421,47 @@ final class P12EntitlementTransactions {
     if (quotaRule == null) {
       return;
     }
-    QuotaState current = readQuotaRow(connection, characterId, quotaRule.quotaKey());
+    QuotaState current = readQuotaForRule(connection, accountId, characterId, quotaRule);
+    int effectiveUsed = effectiveUsedCount(current, now);
     int maxCount = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
-    if (maxCount > 0 && current.usedCount() >= maxCount) {
+    if (maxCount > 0 && effectiveUsed >= maxCount) {
       throw new BusinessRejectionException("Character quota limit reached");
     }
     if (quotaRule.rejectWhileActive() && current.expiresAt() > now) {
       throw new BusinessRejectionException("Period entitlement already active");
+    }
+  }
+
+  private static QuotaState readQuotaForRule(
+      Connection connection, long accountId, int characterId, QuotaRule quotaRule)
+      throws SQLException {
+    if (quotaRule.accountScoped()) {
+      return readAccountQuotaRow(connection, accountId, quotaRule.quotaKey());
+    }
+    return readQuotaRow(connection, characterId, quotaRule.quotaKey());
+  }
+
+  private static QuotaState readAccountQuotaRow(
+      Connection connection, long accountId, String quotaKey) throws SQLException {
+    if (accountId <= 0L || !TradeModels.tableExists(connection, "game_character")) {
+      return new QuotaState(quotaKey, 0, 0, 0L);
+    }
+    String sql =
+        "SELECT COALESCE(SUM(q.used_count), 0), COALESCE(MAX(q.max_count), 0),"
+            + " COALESCE(MAX(q.expires_at), 0)"
+            + " FROM p12_cashshop_quota q"
+            + " JOIN game_character c ON c.id = q.character_id"
+            + " WHERE c.account_id = ? AND q.quota_key = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      stmt.setString(2, quotaKey);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return new QuotaState(quotaKey, 0, 0, 0L);
+        }
+        return new QuotaState(
+            quotaKey, Math.max(0, rows.getInt(1)), Math.max(0, rows.getInt(2)), rows.getLong(3));
+      }
     }
   }
 
@@ -1671,7 +1725,7 @@ final class P12EntitlementTransactions {
     P12EntitlementCatalogGuard.validateOfferConstraints(
         connection, buyer, characterId, opcode, entitlementKey, offer);
     enforceAccountPlayerSlotLimitInTx(connection, buyer.accountId(), opcode, offer, quotaRule);
-    enforceQuotaInTx(connection, characterId, offer, quotaRule, now);
+    enforceQuotaInTx(connection, buyer.accountId(), characterId, offer, quotaRule, now);
     long customPackageOid = offer.fromDirectCatalog() ? offer.oidProduct() : oidProduct;
     List<CashShopStore.CustomPackageItem> customPackageItems =
         requireCustomPackageItemsInTx(connection, opcode, offer, customPackageOid);
@@ -1690,6 +1744,9 @@ final class P12EntitlementTransactions {
             durationMs,
             now);
     int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, effectiveExpiresAt);
+    if (quotaRule != null && quotaRule.accountScoped()) {
+      quantity = sumAccountEntitlementQuantityInTx(connection, buyer.accountId(), entitlementKey);
+    }
     if (quotaRule != null) {
       int effectiveMax = effectiveMaxCount(quotaRule.defaultMaxCount(), offer.purchaseLimit());
       upsertQuotaInTx(
@@ -1776,6 +1833,11 @@ final class P12EntitlementTransactions {
 
   private static int countAccountPlayerSlotsInTx(Connection connection, long accountId)
       throws SQLException {
+    return sumAccountEntitlementQuantityInTx(connection, accountId, "premium_player_slot");
+  }
+
+  private static int sumAccountEntitlementQuantityInTx(
+      Connection connection, long accountId, String productKey) throws SQLException {
     if (accountId <= 0L
         || !TradeModels.tableExists(connection, "p12_cashshop_entitlement")
         || !TradeModels.tableExists(connection, "game_character")) {
@@ -1784,9 +1846,10 @@ final class P12EntitlementTransactions {
     String sql =
         "SELECT COALESCE(SUM(e.quantity), 0) FROM p12_cashshop_entitlement e"
             + " JOIN game_character c ON c.id = e.character_id"
-            + " WHERE c.account_id = ? AND e.product_key = 'premium_player_slot'";
+            + " WHERE c.account_id = ? AND e.product_key = ?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
+      stmt.setString(2, productKey);
       try (ResultSet rows = stmt.executeQuery()) {
         return rows.next() ? Math.max(0, rows.getInt(1)) : 0;
       }
