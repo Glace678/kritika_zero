@@ -14,6 +14,9 @@ import java.util.List;
  * invalid affine projections are discarded and their boundary subsets still compete.
  */
 final class SimplexProjection {
+    private static final double SAFE_SCALE_MIN = 1e-70;
+    private static final double SAFE_SCALE_MAX = 1e70;
+
     record Result(Vec3 point, List<Vec3> feature) {
     }
 
@@ -21,11 +24,25 @@ final class SimplexProjection {
     }
 
     static Result closest(List<Vec3> vertices) {
+        if (vertices.isEmpty()) {
+            throw new IllegalArgumentException("empty simplex");
+        }
+        double scale = maxScale(vertices);
+        if (scale == 0) {
+            return new Result(Vec3.ZERO, List.of(vertices.getFirst()));
+        }
+        if (scale >= SAFE_SCALE_MIN && scale <= SAFE_SCALE_MAX) {
+            return closestOn(vertices, vertices, 1.0);
+        }
+        return closestOn(vertices, scaleVertices(vertices, scale), scale);
+    }
+
+    private static Result closestOn(List<Vec3> original, List<Vec3> working, double scale) {
         Vec3 closestPoint = null;
         int closestMask = 0;
         double bestSquared = Double.POSITIVE_INFINITY;
-        for (int mask = 1; mask < (1 << vertices.size()); mask++) {
-            List<Vec3> feature = feature(vertices, mask);
+        for (int mask = 1; mask < (1 << working.size()); mask++) {
+            List<Vec3> feature = feature(working, mask);
             Vec3 candidate = projectAffineInterior(feature);
             if (candidate == null) {
                 continue;
@@ -40,7 +57,43 @@ final class SimplexProjection {
         if (closestPoint == null) {
             throw new ArithmeticException("no finite simplex projection");
         }
-        return new Result(closestPoint, feature(vertices, closestMask));
+        Vec3 resultPoint = scale == 1.0 ? closestPoint : unscalePoint(closestPoint, scale);
+        return new Result(resultPoint, feature(original, closestMask));
+    }
+
+    private static double maxScale(List<Vec3> vertices) {
+        double scale = 0;
+        for (Vec3 vertex : vertices) {
+            scale = Math.max(scale, vertex.maxAbsComponent());
+        }
+        return scale;
+    }
+
+    private static List<Vec3> scaleVertices(List<Vec3> vertices, double scale) {
+        List<Vec3> scaled = new ArrayList<>(vertices.size());
+        for (Vec3 vertex : vertices) {
+            scaled.add(scaleDown(vertex, scale));
+        }
+        return scaled;
+    }
+
+    private static Vec3 scaleDown(Vec3 vertex, double scale) {
+        return new Vec3(vertex.x() / scale, vertex.y() / scale, vertex.z() / scale);
+    }
+
+    private static Vec3 unscalePoint(Vec3 point, double scale) {
+        double x = unscaleCoord(point.x(), scale);
+        double y = unscaleCoord(point.y(), scale);
+        double z = unscaleCoord(point.z(), scale);
+        return new Vec3(x, y, z);
+    }
+
+    private static double unscaleCoord(double coord, double scale) {
+        double value = coord * scale;
+        if (!Double.isFinite(value)) {
+            return Math.copySign(scale, coord);
+        }
+        return value;
     }
 
     private static List<Vec3> feature(List<Vec3> vertices, int mask) {
@@ -66,15 +119,19 @@ final class SimplexProjection {
     private static Vec3 projectLine(Vec3 anchor, Vec3 other) {
         Vec3 edge = other.minus(anchor);
         double squared = edge.normSquared();
-        if (!(squared > 0)) {
+        if (!(squared > 0) || !Double.isFinite(squared)) {
+            return null;
+        }
+        double invSquared = 1 / squared;
+        if (!Double.isFinite(invSquared)) {
             return null;
         }
         double weight = -anchor.dot(edge) / squared;
-        if (weight <= 0 || weight >= 1) {
+        if (!(weight > 0 && weight < 1)) {
             return null;
         }
         // (edge × (anchor × edge)) / |edge|² is the perpendicular part of anchor.
-        return edge.cross(anchor.cross(edge)).times(1 / squared);
+        return edge.cross(anchor.cross(edge)).times(invSquared);
     }
 
     private static Vec3 projectPlane(Vec3 anchor, Vec3 second, Vec3 third) {
@@ -82,16 +139,20 @@ final class SimplexProjection {
         Vec3 edgeTwo = third.minus(anchor);
         Vec3 normal = edgeOne.cross(edgeTwo);
         double squared = normal.normSquared();
-        if (!(squared > 0)) {
+        if (!(squared > 0) || !Double.isFinite(squared)) {
             return null;
         }
         Vec3 toZero = anchor.times(-1);
         double weightOne = toZero.cross(edgeTwo).dot(normal) / squared;
         double weightTwo = edgeOne.cross(toZero).dot(normal) / squared;
-        if (weightOne <= 0 || weightTwo <= 0 || weightOne + weightTwo >= 1) {
+        if (!(weightOne > 0 && weightTwo > 0 && weightOne + weightTwo < 1)) {
             return null;
         }
-        return normal.times(anchor.dot(normal) / squared);
+        double factor = anchor.dot(normal) / squared;
+        if (!Double.isFinite(factor)) {
+            return null;
+        }
+        return normal.times(factor);
     }
 
     private static Vec3 projectVolume(Vec3 anchor, Vec3 second, Vec3 third, Vec3 fourth) {
@@ -113,13 +174,25 @@ final class SimplexProjection {
 
     /** Minimum barycentric coefficient; negative infinity denotes a singular tetrahedron. */
     static double interiorMargin(Vec3 anchor, Vec3 second, Vec3 third, Vec3 fourth) {
+        double scale = Math.max(
+                Math.max(anchor.maxAbsComponent(), second.maxAbsComponent()),
+                Math.max(third.maxAbsComponent(), fourth.maxAbsComponent()));
+        if (scale == 0) {
+            return Double.NEGATIVE_INFINITY;
+        }
+        if (scale < SAFE_SCALE_MIN || scale > SAFE_SCALE_MAX) {
+            anchor = scaleDown(anchor, scale);
+            second = scaleDown(second, scale);
+            third = scaleDown(third, scale);
+            fourth = scaleDown(fourth, scale);
+        }
         Vec3 edgeOne = second.minus(anchor);
         Vec3 edgeTwo = third.minus(anchor);
         Vec3 edgeThree = fourth.minus(anchor);
         Vec3 toZero = anchor.times(-1);
         Vec3 twoCrossThree = edgeTwo.cross(edgeThree);
         double determinant = edgeOne.dot(twoCrossThree);
-        if (determinant == 0) {
+        if (determinant == 0 || !Double.isFinite(determinant)) {
             return Double.NEGATIVE_INFINITY;
         }
         // Cramer's rule writes 0 as the weighted sum of the four tetrahedron corners.

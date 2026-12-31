@@ -9,6 +9,8 @@ package org.jfzr.physics.geometry;
 public record Vec3(double x, double y, double z) {
     public static final Vec3 ZERO = new Vec3(0, 0, 0);
     public static final Vec3 X = new Vec3(1, 0, 0);
+    private static final double SAFE_NORM_SQ_MIN = 1e-150;
+    private static final double SAFE_NORM_SQ_MAX = 1e150;
 
     public Vec3 {
         if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(z)) {
@@ -40,16 +42,39 @@ public record Vec3(double x, double y, double z) {
         return dot(this);
     }
 
+    double maxAbsComponent() {
+        return Math.max(Math.abs(x), Math.max(Math.abs(y), Math.abs(z)));
+    }
+
     public double norm() {
-        return Math.sqrt(normSquared());
+        double squared = normSquared();
+        if (squared >= SAFE_NORM_SQ_MIN && squared <= SAFE_NORM_SQ_MAX) {
+            return Math.sqrt(squared);
+        }
+        double scale = maxAbsComponent();
+        if (scale == 0) {
+            return 0;
+        }
+        double sx = x / scale;
+        double sy = y / scale;
+        double sz = z / scale;
+        return scale * Math.sqrt((sx * sx + sy * sy) + sz * sz);
     }
 
     public Vec3 normalized() {
-        double length = norm();
-        if (!(length > 0)) {
+        double squared = normSquared();
+        if (squared >= SAFE_NORM_SQ_MIN && squared <= SAFE_NORM_SQ_MAX) {
+            return times(1 / Math.sqrt(squared));
+        }
+        double scale = maxAbsComponent();
+        if (scale == 0) {
             throw new IllegalArgumentException("zero direction");
         }
-        return times(1 / length);
+        double sx = x / scale;
+        double sy = y / scale;
+        double sz = z / scale;
+        double inv = 1 / Math.sqrt((sx * sx + sy * sy) + sz * sz);
+        return new Vec3(sx * inv, sy * inv, sz * inv);
     }
 
     public double coordinate(int axis) {

@@ -66,7 +66,7 @@ public final class Gjk {
                 return new Result(State.NEAR_OR_INTERSECTING, upper, 0,
                         Vec3.ZERO, projected.feature(), iteration);
             }
-            Vec3 normal = point.times(1 / upper);
+            Vec3 normal = point.normalized();
             Vec3 next = support.sample(normal.times(-1));
             double gap = normal.dot(next);
             if (gap > bestLower) {
