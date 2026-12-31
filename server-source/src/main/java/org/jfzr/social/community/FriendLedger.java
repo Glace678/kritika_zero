@@ -19,6 +19,8 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
 
 public final class FriendLedger {
   static final String BEST = "BEST_FRIEND";
@@ -553,6 +555,102 @@ public final class FriendLedger {
   Optional<FriendQueries.RelationMeta> findRelationMeta(String targetName, String kind)
       throws SQLException {
     return FriendQueries.findRelationMeta(connection, actor.characterId(), targetName, kind);
+  }
+
+  int accountStackAnchor() throws SQLException {
+    if (CommunityIdentity.hasTables(connection, "p12_best_friend_relation")) {
+      String bestSql = """
+          SELECT MIN(rel.character_id) FROM p12_best_friend_relation rel
+          JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+          WHERE ch.account_id=?
+          """;
+      int bestAnchor = queryInt(bestSql, actor.accountId());
+      if (bestAnchor > 0) {
+        return bestAnchor;
+      }
+    }
+    String charSql = "SELECT MIN(id) FROM game_character WHERE account_id=? AND delete_at IS NULL";
+    int minChar = queryInt(charSql, actor.accountId());
+    return minChar > 0 ? minChar : actor.characterId();
+  }
+
+  int readAccountStackProgress(int scopeId, String accountKey, String legacyKey)
+      throws SQLException {
+    int accountValue = readProgress(scopeId, accountKey);
+    String legacySql = """
+        SELECT COALESCE(MAX(p.progress_value), 0) FROM p12_event_progress p
+        JOIN game_character ch ON ch.id=p.character_id
+        WHERE ch.account_id=? AND p.event_key=?
+        """;
+    int legacyValue = queryInt(legacySql, actor.accountId(), legacyKey);
+    return Math.max(accountValue, legacyValue);
+  }
+
+  void writeProgress(int characterId, String key, int value) throws SQLException {
+    String sql = """
+        INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
+        VALUES(?,?,?,?)
+        ON CONFLICT(character_id,event_key) DO UPDATE SET
+          progress_value=excluded.progress_value,updated_at=excluded.updated_at
+        """;
+    executeUpdate(sql, characterId, key, value, System.currentTimeMillis());
+  }
+
+  boolean hasAccountProgress(String legacyKey) throws SQLException {
+    String sql = """
+        SELECT 1 FROM p12_event_progress p
+        JOIN game_character ch ON ch.id=p.character_id
+        WHERE ch.account_id=? AND p.event_key=? AND p.progress_value>0
+        LIMIT 1
+        """;
+    return exists(sql, actor.accountId(), legacyKey);
+  }
+
+  boolean claimProgressOnce(int characterId, String key) throws SQLException {
+    String sql = """
+        INSERT OR IGNORE INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
+        VALUES(?,?,1,?)
+        """;
+    return executeUpdate(sql, characterId, key, System.currentTimeMillis()) == 1;
+  }
+
+  Set<Integer> listAccountClaimedStackTiers(
+      int scopeId, String accountPrefix, String legacyPrefix) throws SQLException {
+    Set<Integer> tiers = new TreeSet<>();
+    String acctSql = """
+        SELECT event_key FROM p12_event_progress
+        WHERE character_id=? AND progress_value>0 AND substr(event_key,1,?)=?
+        """;
+    collectPositiveTiers(acctSql, accountPrefix, tiers, scopeId, accountPrefix.length(), accountPrefix);
+    String legacySql = """
+        SELECT p.event_key FROM p12_event_progress p
+        JOIN game_character ch ON ch.id=p.character_id
+        WHERE ch.account_id=? AND p.progress_value>0 AND substr(p.event_key,1,?)=?
+        """;
+    collectPositiveTiers(
+        legacySql, legacyPrefix, tiers, actor.accountId(), legacyPrefix.length(), legacyPrefix);
+    return tiers;
+  }
+
+  private void collectPositiveTiers(
+      String sql, String prefix, Set<Integer> tiers, Object... arguments) throws SQLException {
+    try (PreparedStatement statement = prepare(sql, arguments);
+        ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        parsePositiveTier(rows.getString(1).substring(prefix.length()), tiers);
+      }
+    }
+  }
+
+  private static void parsePositiveTier(String suffix, Set<Integer> tiers) {
+    try {
+      int tier = Integer.parseInt(suffix);
+      if (tier > 0) {
+        tiers.add(tier);
+      }
+    } catch (NumberFormatException ignored) {
+      // 忽略旧数据中非数字档位后缀的键。
+    }
   }
 
   int readProgress(int characterId, String key) throws SQLException {
