@@ -73,5 +73,27 @@
     "tcp_packets_per_s": null,
     "tcp_p99_ms": null
   },
-  "qualification": "No three matched before/after rounds or full original XML here. Null means unmeasured, not zero."
+  "qualification": "No three matched before/after rounds or full original XML here. Null means unmeasured, not zero.",
+  "static_registry_observations": {
+    "source": "563-table static-only projection, not raw XML",
+    "warp_link_parents": 1314,
+    "warp_endpoint_rows": 2622,
+    "matching_stage_source_file_count": 397,
+    "classifications": {
+      "ordinary_two_distinct_nonblank": 1306,
+      "single_named_endpoint": 6,
+      "one_named_endpoint_and_ReturnChannel_without_sector_or_gate": 2,
+      "duplicate_pairs": 0,
+      "unowned_groups": 0
+    },
+    "endpoint_fields_sha256": "3284dfe2c9ac3aed4d9aaf490eafabf24cfa24ce113ece07059f2a4833fb8814",
+    "artifact": "cp006-stage-graph-real-sqlite.json"
+  },
+  "resource_root_resolution": {
+    "project_default_absolute": "D:/Resource",
+    "default_exists": false,
+    "runtime_override_has_full_xml": false,
+    "owned_minimal_has_trials_xml": false,
+    "record": "cp006-current-authorized-roots.json"
+  }
 }
