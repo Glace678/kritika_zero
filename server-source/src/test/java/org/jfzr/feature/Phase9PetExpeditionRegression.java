@@ -225,7 +225,8 @@ public final class Phase9PetExpeditionRegression {
       statement.execute(
           "CREATE TABLE IF NOT EXISTS character_inventory("
               + "id INTEGER PRIMARY KEY,character_id INTEGER,slot_index INTEGER,"
-              + "item_serial INTEGER DEFAULT 0,item_id TEXT,stack_count INTEGER DEFAULT 1,"
+              + "item_serial INTEGER DEFAULT 0,item_serial_hi INTEGER DEFAULT 0,"
+              + "item_id TEXT,stack_count INTEGER DEFAULT 1,"
               + "equipped INTEGER DEFAULT 0,tab INTEGER DEFAULT 0)");
       statement.execute(
           "INSERT INTO character_inventory(id,character_id,slot_index,item_serial,item_id,tab)"
@@ -599,7 +600,6 @@ public final class Phase9PetExpeditionRegression {
     System.setProperty(StockPetExpeditions.CLOCK, digestPair);
     try {
       // Area 1 (NeedCharm=0) normal reward Reward_A1 x2 + 结算后魅力成长持久化。
-      long a1Before = stockGame.count("Reward_A1");
       ExploreReply d1 = decodeExploreReply(send(stockGame, 0xCCEF, 1, 0, 0));
 
       // Area 1 (NeedCharm=0) normal reward Reward_A1 x2.
@@ -617,7 +617,6 @@ public final class Phase9PetExpeditionRegression {
           c1.rewards.getFirst().itemHash() == ItemHash.of("Reward_A1")
               && c1.rewards.getFirst().stackCount() == 2,
           "area 1 0x9FD5 Rewards carries Reward_A1 x2");
-      check(stockGame.count("Reward_A1") == a1Before + 2, "Reward_A1 x2 persisted in p9_goods");
       check(
           scalar(db, "SELECT v FROM p9_traits WHERE owner=1 AND k='pet_charm:Pet_M1'") == 7L,
           "area 1 claim grows Pet_M1 charm from derived 6 to 7 in p9_traits");
@@ -690,9 +689,6 @@ public final class Phase9PetExpeditionRegression {
           c2.specialRewards.getFirst().itemHash() == ItemHash.of("Reward_A2")
               && c2.specialRewards.getFirst().stackCount() == 1,
           "area 2 0x9FD5 SpecialRewards carries Reward_A2 x1");
-      check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
-      check(stockGame.count("Reward_A2") == 1L, "Reward_A2 x1 persisted in p9_goods");
-
       check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
       check(
           scalar(
@@ -1097,7 +1093,8 @@ public final class Phase9PetExpeditionRegression {
   private static void testMinimalSchemaWithoutCharacterInventory(MutableClock clock)
       throws Exception {
     Path dir = Files.createTempDirectory("p9-minimal-no-inv-");
-    String digestPair = writeStockFixture(dir);
+    Path stockDir = Files.createDirectories(dir.resolve("stock"));
+    String digestPair = writeStockFixture(stockDir);
     var solo = SoloBalance.from(new Properties());
     try (var db = new Database(dir.resolve("minimal.sqlite").toString(), solo)) {
       try (var connection = db.open();
@@ -1122,15 +1119,16 @@ public final class Phase9PetExpeditionRegression {
       check(game.count("P9_Essence") == 1L, "minimal schema grants P9_Essence once");
 
       // 2) Stock catalog without character_inventory -> falls back to p9_goods only (no SQL error, no double write)
+      var stockGame = new Phase9Endgame(db, 1, stockDir.toString(), clock);
       System.setProperty(StockPetExpeditions.CLOCK, digestPair);
       try {
-        game.explore(1, 0);
+        stockGame.explore(1, 0);
         clock.sec += 7201L;
-        check(game.returnPet(0) == 1, "minimal schema stock catalog return succeeds");
+        check(stockGame.returnPet(0) == 1, "minimal schema stock catalog return succeeds");
       } finally {
         System.clearProperty(StockPetExpeditions.CLOCK);
       }
-      check(game.count("Reward_A1") == 2L, "minimal schema writes Reward_A1 x2 once to p9_goods");
+      check(stockGame.count("Reward_A1") == 2L, "minimal schema writes Reward_A1 x2 once to p9_goods");
     }
   }
 

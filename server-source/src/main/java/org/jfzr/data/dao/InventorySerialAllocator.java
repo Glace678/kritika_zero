@@ -26,6 +26,8 @@ public final class InventorySerialAllocator {
       SELECT COALESCE(MAX(item_serial), 0) FROM character_inventory
       WHERE COALESCE(item_serial_hi, 0) = 0
       """;
+  private static final String MAX_INVENTORY_NO_HI =
+      "SELECT COALESCE(MAX(item_serial), 0) FROM character_inventory";
   private static final String MAX_SALVAGE = """
       SELECT COALESCE(MAX(item_serial), 0) FROM p14_salvage_recovery
       WHERE COALESCE(item_serial_hi, 0) = 0
@@ -53,6 +55,8 @@ public final class InventorySerialAllocator {
       """;
   private static final String INVENTORY_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
+  private static final String INVENTORY_UID_EXISTS_NO_HI_SQL =
+      "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE item_serial=?)";
   private static final String SALVAGE_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM p14_salvage_recovery WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
   private static final String MERCHANT_SALE_UID_EXISTS_SQL =
@@ -134,7 +138,7 @@ public final class InventorySerialAllocator {
   public static boolean isUidOccupied(
       Connection connection, long serialHi, long serialLo, long excludeMerchantSaleId)
       throws SQLException {
-    if (existsByPair(connection, "character_inventory", INVENTORY_UID_EXISTS_SQL, serialHi, serialLo)
+    if (existsInInventory(connection, serialHi, serialLo)
         || existsByPair(connection, "p14_salvage_recovery", SALVAGE_UID_EXISTS_SQL, serialHi, serialLo)
         || existsInMerchantSale(connection, serialHi, serialLo, excludeMerchantSaleId)) {
       return true;
@@ -144,6 +148,20 @@ public final class InventorySerialAllocator {
         || existsByUid(connection, "mail_attachments", MAIL_ATTACHMENT_UID_EXISTS_SQL, uid)
         || existsByUid(connection, "trade_escrow_items", TRADE_ESCROW_UID_EXISTS_SQL, uid)
         || existsByUid(connection, "auction_listings", AUCTION_LISTING_UID_EXISTS_SQL, uid);
+  }
+
+  private static boolean existsInInventory(Connection connection, long serialHi, long serialLo)
+      throws SQLException {
+    if (!StockIdentity.table(connection, "character_inventory")) {
+      return false;
+    }
+    if (hasColumn(connection, "character_inventory", "item_serial_hi")) {
+      return existsByPair(connection, "character_inventory", INVENTORY_UID_EXISTS_SQL, serialHi, serialLo);
+    }
+    if (serialHi != 0L) {
+      return false;
+    }
+    return existsByUid(connection, "character_inventory", INVENTORY_UID_EXISTS_NO_HI_SQL, serialLo);
   }
 
   private static boolean existsByPair(
@@ -207,7 +225,7 @@ public final class InventorySerialAllocator {
 
   private static long computeLiveNext(Connection connection) throws SQLException {
     long maxExisting = 0L;
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "character_inventory", MAX_INVENTORY));
+    maxExisting = Math.max(maxExisting, maxInventory(connection));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "p14_salvage_recovery", MAX_SALVAGE));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "economy_auction_escrow", MAX_AUCTION));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "mail_attachments", MAX_MAIL_ATTACHMENTS));
@@ -218,6 +236,30 @@ public final class InventorySerialAllocator {
       return MAX_LOW_SERIAL + 1L;
     }
     return maxExisting + 1L;
+  }
+
+  private static long maxInventory(Connection connection) throws SQLException {
+    if (!StockIdentity.table(connection, "character_inventory")) {
+      return 0L;
+    }
+    String sql =
+        hasColumn(connection, "character_inventory", "item_serial_hi")
+            ? MAX_INVENTORY
+            : MAX_INVENTORY_NO_HI;
+    return queryMax(connection, sql);
+  }
+
+  private static boolean hasColumn(Connection connection, String table, String column)
+      throws SQLException {
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rows.next()) {
+        if (column.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
   }
 
   private static long maxIfTableExists(Connection connection, String table, String sql)
