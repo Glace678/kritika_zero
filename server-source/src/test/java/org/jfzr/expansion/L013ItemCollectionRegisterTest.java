@@ -21,6 +21,8 @@ import org.jfzr.feature.EquipmentCollectionSupport.MilestoneRule;
 import org.jfzr.feature.Phase3Gear;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -65,9 +67,27 @@ public final class L013ItemCollectionRegisterTest {
     return new Packet(0xE990, framed);
   }
 
-  private static int statusOf0x39E2(Packet reply) {
+  private static int statusOf0x39E2(Packet reply, String expectedCollectionId) {
     check(reply != null && reply.opcode() == 0x39E2, "reply opcode is 0x39E2");
-    return (int) new PacketReader(reply.body()).u32();
+    PacketReader reader = new PacketReader(reply.body());
+    int status = (int) reader.u32();
+    long updateIndex = reader.u32();
+    long collectionHash = reader.u32();
+    check(reader.remaining() == 0, "0x39E2 body exact length");
+    check(updateIndex == (status == 0 ? 1L : 0L), "0x39E2 updateIndex matches status");
+    if (expectedCollectionId == null || expectedCollectionId.isEmpty()) {
+      check(collectionHash == 0L, "0x39E2 empty collectionId hash falls back to 0L");
+    } else {
+      long expected = Integer.toUnsignedLong(ItemHash.of(expectedCollectionId));
+      long wrongOpcodeHash = OpcodeHash.hash(expectedCollectionId);
+      check(
+          collectionHash == expected,
+          "0x39E2 collectionIdHash equals ItemHash.of(" + expectedCollectionId + ")");
+      check(
+          collectionHash != wrongOpcodeHash,
+          "0x39E2 collectionIdHash must not equal OpcodeHash.hash(" + expectedCollectionId + ")");
+    }
+    return status;
   }
 
   private static long scalar(Database db, String sql, Object... args) throws Exception {
@@ -218,7 +238,14 @@ public final class L013ItemCollectionRegisterTest {
             db, root, 1L, wire0xE990("Col_Normal1", "Item_Normal1", "PET", "", 99, 999), 0, List.of(), 1000L);
     check(!forged.accepted() && "invalid_slot_bounds".equals(forged.rejectReason()),
         "forged (99,999) rejected: " + forged.rejectReason());
-    check(statusOf0x39E2(forged.toReplyPacket()) == 1, "forged slot reply status=1");
+    check(statusOf0x39E2(forged.toReplyPacket(), "Col_Normal1") == 1, "forged slot reply status=1");
+
+    // Malformed / blank collectionId reply falls back to hash=0L
+    RegisterResult blankId =
+        L013ItemCollectionRegisterHandler.handlePacket(
+            db, root, 1L, wire0xE990("", "", "PET", "", 0, 1), 0, List.of(), 1000L);
+    check(!blankId.accepted(), "blank collectionId rejected");
+    check(statusOf0x39E2(blankId.toReplyPacket(), "") == 1, "blank collectionId hash=0L");
 
     // Empty valid-bounds slot (0, 50) rejected
     RegisterResult emptySlot =
@@ -333,7 +360,7 @@ public final class L013ItemCollectionRegisterTest {
         L013ItemCollectionRegisterHandler.handlePacket(
             db, root, 1L, wire0xE990("Col_Normal1", "Item_Normal1", "PET", "", 0, 1), 0, List.of(m25, m50), 2000L);
     check(ok1.accepted(), "valid registration accepted: " + ok1.rejectReason());
-    check(statusOf0x39E2(ok1.toReplyPacket()) == 0, "valid reply status=0");
+    check(statusOf0x39E2(ok1.toReplyPacket(), "Col_Normal1") == 0, "valid reply status=0");
     check(ok1.remainingStack() == 0 && ok1.consumedItemUid() == 50001L, "consumed UID=50001 remaining=0");
     check(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=1001") == 0,
         "stack=1 item deleted from character_inventory");
@@ -385,6 +412,7 @@ public final class L013ItemCollectionRegisterTest {
         L013ItemCollectionRegisterHandler.handlePacket(
             db, root, 1L, wire0xE990("Col_Stack3", "Item_Stack3", "", "Item_Stack3", 1, 2), 0, List.of(m25, m50), 2003L);
     check(okStack.accepted() && okStack.remainingStack() == 2, "stack 3 -> 2 accepted");
+    check(statusOf0x39E2(okStack.toReplyPacket(), "Col_Stack3") == 0, "stack reply hash verified");
     check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=1011") == 2,
         "character_inventory stack_count decremented to 2");
     check(okStack.grantedMilestones().equals(List.of("PET_50")), "50% milestone granted once");
@@ -398,6 +426,7 @@ public final class L013ItemCollectionRegisterTest {
         L013ItemCollectionRegisterHandler.handlePacket(
             db, root, 1L, wire0xE990("Col_Enhance7", "Item_Enhance7", "PET", "", 0, 9), 0, List.of(), 2004L);
     check(okEnhance.accepted(), "enhance level +7 >= +7 accepted");
+    check(statusOf0x39E2(okEnhance.toReplyPacket(), "Col_Enhance7") == 0, "enhance reply hash verified");
     check(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=1009") == 0,
         "enhanced item consumed after registration");
   }

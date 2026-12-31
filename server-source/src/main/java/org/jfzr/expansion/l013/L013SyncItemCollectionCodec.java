@@ -55,7 +55,7 @@ public final class L013SyncItemCollectionCodec {
       String cleanId = Objects.requireNonNull(collectionId, "collectionId").trim();
       String key = cleanCategory.isEmpty() ? cleanId : cleanCategory + ":" + cleanId;
       return new ItemCollectionEntry(
-          key, cleanCategory, cleanId, OpcodeHash.hash(cleanId), registered, bookmarked);
+          key, cleanCategory, cleanId, L013CollectionHash.of(cleanId), registered, bookmarked);
     }
   }
 
@@ -236,7 +236,12 @@ public final class L013SyncItemCollectionCodec {
 
     ItemCollectionEntry toRecord() {
       return new ItemCollectionEntry(
-          storageKey, category, collectionId, OpcodeHash.hash(collectionId), registered, bookmarked);
+          storageKey,
+          category,
+          collectionId,
+          L013CollectionHash.of(collectionId),
+          registered,
+          bookmarked);
     }
   }
 

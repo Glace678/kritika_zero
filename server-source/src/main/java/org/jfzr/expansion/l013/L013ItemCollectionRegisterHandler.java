@@ -25,7 +25,6 @@ import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.NativeRequestEnvelope;
-import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -64,7 +63,7 @@ public final class L013ItemCollectionRegisterHandler {
     public Packet toReplyPacket() {
       int status = accepted ? 0 : 1;
       int updateIndex = accepted ? 1 : 0;
-      long hash = collectionId == null ? 0L : OpcodeHash.hash(collectionId);
+      long hash = L013CollectionHash.of(collectionId);
       return buildReply(status, updateIndex, hash);
     }
   }

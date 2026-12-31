@@ -24,12 +24,14 @@ import org.jfzr.data.Database;
 import org.jfzr.expansion.l013.L013BookmarkGuardHandler;
 import org.jfzr.expansion.l013.L013BookmarkGuardHandler.Outcome;
 import org.jfzr.expansion.l013.L013BookmarkGuardHandler.RejectReason;
+import org.jfzr.expansion.l013.L013CollectionHash;
 import org.jfzr.expansion.l013.L013PartialCrestSnapshotBuilder;
 import org.jfzr.expansion.l013.L013PartialCrestSnapshotBuilder.CrestInfo;
 import org.jfzr.expansion.l013.L013SyncItemCollectionCodec;
 import org.jfzr.expansion.l013.L013SyncItemCollectionCodec.ItemCollectionEntry;
 import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.Phase9Endgame;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -69,6 +71,19 @@ public final class L013BookmarkAndSyncTest {
       throw new AssertionError("L013 assertion failed: " + label);
     }
     assertions++;
+  }
+
+  private static void assertCollectionIdHash(long actualHash, String collectionId, String label) {
+    if (collectionId == null || collectionId.isEmpty()) {
+      check(actualHash == 0L, label + " empty/null falls back to 0L");
+      return;
+    }
+    long expected = Integer.toUnsignedLong(ItemHash.of(collectionId));
+    long wrongOpcodeHash = OpcodeHash.hash(collectionId);
+    check(actualHash == expected, label + " hash equals ItemHash.of(" + collectionId + ")");
+    check(
+        actualHash != wrongOpcodeHash,
+        label + " hash must not equal OpcodeHash.hash(" + collectionId + ")");
   }
 
   private static void prepareCatalog(Path root) throws Exception {
@@ -134,8 +149,30 @@ public final class L013BookmarkAndSyncTest {
     PacketReader rr = new PacketReader(reply.body());
     check(rr.u32() == 1L, "fake packet status=1");
     check(rr.u8() == 1, "fake packet isBookMark=1");
-    check(rr.u32() == OpcodeHash.hash("NoSuchCollection_999"), "fake packet hash");
+    assertCollectionIdHash(rr.u32(), "NoSuchCollection_999", "0x16D2 fake packet");
     check(rr.remaining() == 0, "fake packet exact length");
+
+    // Valid packet 0x16D2 returns status=0 and ItemHash.of("Pet_2")
+    byte[] c2sPet2On =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Pet_2")).u8(1).toByteArray();
+    Packet pet2Reply = handler.handlePacket(db, 1L, root, c2sPet2On);
+    check(pet2Reply.opcode() == 0x16D2, "Pet_2 reply opcode 0x16D2");
+    PacketReader pr2 = new PacketReader(pet2Reply.body());
+    check(pr2.u32() == 0L, "Pet_2 packet status=0");
+    check(pr2.u8() == 1, "Pet_2 packet isBookMark=1");
+    assertCollectionIdHash(pr2.u32(), "Pet_2", "0x16D2 Pet_2");
+    check(pr2.remaining() == 0, "Pet_2 packet exact length");
+    check(handler.mark(db, 1L, root, "Pet_2", false).accepted(), "clean up Pet_2");
+
+    // Empty and null IDs safely fall back to hash=0L without throwing
+    Packet emptyReply = L013BookmarkGuardHandler.encodeReply(1, false, "");
+    PacketReader er = new PacketReader(emptyReply.body());
+    check(er.u32() == 1L && er.u8() == 0, "empty 0x16D2 header");
+    assertCollectionIdHash(er.u32(), "", "0x16D2 empty id");
+    Packet nullReply = L013BookmarkGuardHandler.encodeReply(1, false, null);
+    PacketReader nr = new PacketReader(nullReply.body());
+    check(nr.u32() == 1L && nr.u8() == 0, "null 0x16D2 header");
+    assertCollectionIdHash(nr.u32(), null, "0x16D2 null id");
 
     // Cross-category collision: unqualified SharedId is ambiguous and rejected
     Outcome ambig = handler.mark(db, 1L, root, "SharedId", true);
@@ -169,6 +206,61 @@ public final class L013BookmarkAndSyncTest {
             .accepted(),
         "unmark TRANSFORM:SharedId");
     check(L013BookmarkGuardHandler.listBookmarks(db, 1L).isEmpty(), "cleaned up");
+  }
+
+  private static void insertRawBookmark(Database db, long accountId, String key) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("INSERT OR IGNORE INTO p9_book(account,k) VALUES(?,?)")) {
+      ps.setLong(1, accountId);
+      ps.setString(2, key);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void testLegacyBareKeyMigrationAndDualKeyCleanup(Database db, String root)
+      throws Exception {
+    MutableClock clock = new MutableClock();
+    L013BookmarkGuardHandler handler = new L013BookmarkGuardHandler(50, 100, 1000L, clock);
+
+    // 1. Legacy bare key migrated in-place to CATEGORY:id without consuming 2 cap slots
+    insertRawBookmark(db, 1L, "Pet_120");
+    Outcome migrated = handler.mark(db, 1L, root, "Pet_120", true);
+    check(
+        migrated.accepted() && migrated.activeCount() == 1,
+        "legacy bare key migrated in-place with count=1");
+    check(
+        L013BookmarkGuardHandler.listBookmarks(db, 1L).equals(List.of("PET:Pet_120")),
+        "bare Pet_120 replaced by PET:Pet_120");
+
+    // 2. Dual-key coexistence (both bare and prefixed) cleaned completely on unmark
+    insertRawBookmark(db, 1L, "Pet_120");
+    check(
+        L013BookmarkGuardHandler.listBookmarks(db, 1L).equals(List.of("PET:Pet_120", "Pet_120")),
+        "seeded dual keys");
+    Outcome dualUnmark = handler.mark(db, 1L, root, "Pet_120", false);
+    check(dualUnmark.accepted() && dualUnmark.activeCount() == 0, "dual-key unmark clears both");
+    check(L013BookmarkGuardHandler.listBookmarks(db, 1L).isEmpty(), "0 residual rows after dual unmark");
+
+    // 3. Bare-only legacy row cleaned cleanly on unmark
+    insertRawBookmark(db, 1L, "Pet_121");
+    Outcome bareUnmark = handler.mark(db, 1L, root, "Pet_121", false);
+    check(bareUnmark.accepted() && bareUnmark.activeCount() == 0, "bare-only unmark clears row");
+    check(L013BookmarkGuardHandler.listBookmarks(db, 1L).isEmpty(), "0 residual rows after bare unmark");
+
+    // 4. Orphan bare key missing from current catalog can still be released on unmark
+    insertRawBookmark(db, 1L, "LegacyRemoved_777");
+    Outcome orphanUnmark = handler.mark(db, 1L, root, "LegacyRemoved_777", false);
+    check(
+        orphanUnmark.accepted() && orphanUnmark.activeCount() == 0,
+        "orphan legacy bare key released on unmark");
+    check(L013BookmarkGuardHandler.listBookmarks(db, 1L).isEmpty(), "orphan row removed");
+
+    // Absent unknown ID still rejected on unmark
+    Outcome unknownUnmark = handler.mark(db, 1L, root, "LegacyRemoved_777", false);
+    check(
+        !unknownUnmark.accepted() && unknownUnmark.reason() == RejectReason.UNKNOWN_COLLECTION_ID,
+        "absent unknown id rejected on unmark");
   }
 
   private static void testCap50AndUnmarkRelease(Database db, String root) throws Exception {
@@ -307,6 +399,16 @@ public final class L013BookmarkAndSyncTest {
     check(pet100 != null && pet100.registered() && !pet100.bookmarked(), "Pet_100 registered only");
     check(pet3 != null && !pet3.registered() && pet3.bookmarked(), "Pet_3 bookmarked only");
 
+    // Verify all 0x9FB5 entries use ItemHash.of rather than OpcodeHash.hash
+    for (ItemCollectionEntry entry : decoded) {
+      assertCollectionIdHash(
+          entry.collectionIdHash(), entry.collectionId(), "0x9FB5 " + entry.storageKey());
+    }
+    ItemCollectionEntry emptyEntry = ItemCollectionEntry.of("PET", "", false, false);
+    assertCollectionIdHash(emptyEntry.collectionIdHash(), "", "0x9FB5 empty collectionId");
+    assertCollectionIdHash(L013CollectionHash.of(null), null, "L013CollectionHash.of(null)");
+    assertCollectionIdHash(L013CollectionHash.of(""), "", "L013CollectionHash.of(empty)");
+
     // Tight packet size cap forces chunking; every chunk <= 512 bytes, union == full list
     List<Packet> chunks = L013SyncItemCollectionCodec.buildPackets(db, 1L, 512);
     check(chunks.size() > 1, "chunked into multiple packets under 512B limit");
@@ -408,6 +510,7 @@ public final class L013BookmarkAndSyncTest {
     Database db = openTestDb(dbPath);
 
     testFictionalIdAndCategoryIsolation(db, root);
+    testLegacyBareKeyMigrationAndDualKeyCleanup(db, root);
     testCap50AndUnmarkRelease(db, root);
     testRateLimitSlidingWindow(db, root);
     seedCollectionAndCrestState(db);

@@ -1,6 +1,6 @@
 // 【模块职责】为 0x12A6 图鉴收藏提供静态目录校验、单账号上限封顶、滑动窗口频控与分类隔离存储。
-// 【上下游】上游接入 0x12A6 收藏请求；下游读写 p9_book 表并编码 0x16D2 回复帧。
-// 【线程模型与不变量】频控窗口按账号加锁，写库走 BEGIN IMMEDIATE 事务；超限或虚构 ID 绝不落盘。
+// 【上下游】上线接线后由本处理器独家接管 0x12A6（严禁与旧 Phase9CollectionActivities.bookmark 并发混跑）；下游读写 p9_book 表并编码 0x16D2 回复帧。
+// 【线程模型与不变量】频控窗口按账号加锁，写库走事务；超限或虚构 ID 绝不落盘，取消收藏兼容清理前缀键与历史裸键。
 // 【修改后的验证入口】编译 server-source/build.py 后运行 org.jfzr.expansion.L013BookmarkAndSyncTest。
 
 package org.jfzr.expansion.l013;
@@ -19,7 +19,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.CollectionPassiveService;
-import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -154,12 +153,11 @@ public final class L013BookmarkGuardHandler {
   }
 
   public static Packet encodeReply(int status, boolean bookmarked, String collectionId) {
-    String safeId = collectionId == null ? "" : collectionId;
     byte[] body =
         new PacketWriter()
             .u32(status)
             .u8(bookmarked ? 1 : 0)
-            .u32(OpcodeHash.hash(safeId))
+            .u32(L013CollectionHash.of(collectionId))
             .toByteArray();
     return new Packet(OP_MARKING_ITEM_COLLECTION_S2C, body);
   }
@@ -202,9 +200,15 @@ public final class L013BookmarkGuardHandler {
     if (!allowRate(accountId)) {
       return rejected(RejectReason.RATE_LIMITED, "", rawId.trim(), bookmarked, 0);
     }
-    Resolution resolved = resolveEntry(resourceRoot, explicitCategory, rawId.trim());
+    String trimmedId = rawId.trim();
+    Resolution resolved = resolveEntry(resourceRoot, explicitCategory, trimmedId);
     if (resolved.entry == null) {
-      return rejected(resolved.reason, "", rawId.trim(), bookmarked, 0);
+      if (!bookmarked
+          && explicitCategory == null
+          && resolved.reason == RejectReason.UNKNOWN_COLLECTION_ID) {
+        return deleteOrphanLegacyKeyIfPresent(db, accountId, trimmedId);
+      }
+      return rejected(resolved.reason, "", trimmedId, bookmarked, 0);
     }
     String key = storageKey(resolved.entry.category(), resolved.entry.id());
     String legacyKey = resolved.uniqueRawId ? resolved.entry.id() : null;
@@ -334,6 +338,28 @@ public final class L013BookmarkGuardHandler {
     }
     int remaining = countKeys(conn, accountId);
     return new Outcome(true, RejectReason.NONE, key, collectionId, false, remaining);
+  }
+
+  private Outcome deleteOrphanLegacyKeyIfPresent(Database db, long accountId, String legacyKey)
+      throws SQLException {
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      try {
+        if (!TradeModels.tableExists(conn, "p9_book") || !existsKey(conn, accountId, legacyKey)) {
+          conn.rollback();
+          return rejected(RejectReason.UNKNOWN_COLLECTION_ID, "", legacyKey, false, 0);
+        }
+        deleteKey(conn, accountId, legacyKey);
+        int remaining = countKeys(conn, accountId);
+        conn.commit();
+        return new Outcome(true, RejectReason.NONE, legacyKey, legacyKey, false, remaining);
+      } catch (SQLException failure) {
+        rollbackQuietly(conn, failure);
+        throw failure;
+      } finally {
+        conn.setAutoCommit(true);
+      }
+    }
   }
 
   private static void ensureBookmarkTable(Connection conn) throws SQLException {
