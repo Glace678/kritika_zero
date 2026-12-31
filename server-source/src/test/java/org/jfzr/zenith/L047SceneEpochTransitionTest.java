@@ -26,8 +26,11 @@ import org.jfzr.session.Stage;
 
 public final class L047SceneEpochTransitionTest {
   private static final int[] VANILLA_LOADING_ALLOWED = {
-    65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761,
-    0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C
+    65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C
+  };
+
+  private static final int[] LOADING_TIGHTENED_OUT = {
+    4761, 0xD102, 0xF707, 46725, 58300, 0x97DB
   };
 
   private static final int OP_STAGE_CLEAR = 15295;
@@ -173,13 +176,23 @@ public final class L047SceneEpochTransitionTest {
     check(loadingToken.transitioning(), "token marks transitioning");
     check(loadingToken.phase() == ScenePhase.LOADING, "phase is LOADING during transition");
 
-    // 1) All 14 vanilla loading-allowed opcodes must pass with current loading epoch.
-    check(VANILLA_LOADING_ALLOWED.length == 14, "vanilla loading allowlist has exactly 14 opcodes");
+    // 1) All 8 core loading-allowed opcodes must pass with current loading epoch.
+    check(VANILLA_LOADING_ALLOWED.length == 8, "core loading allowlist has exactly 8 opcodes");
     for (int op : VANILLA_LOADING_ALLOWED) {
       check(SceneTransitionGate.isLoadingAllowedOpcode(op), "vanilla loading opcode recognized: " + op);
       TransitionDecision allowed =
           gate.validateInFlight(session, loadingToken.epoch(), ScenePolicy.forOpcode(op, true));
       check(allowed.allowed(), "vanilla loading opcode must pass during LOADING: " + op);
+    }
+
+    // 1b) Channel-switch and gateway opcodes tightened out of loading allowlist must be rejected.
+    for (int op : LOADING_TIGHTENED_OUT) {
+      check(!SceneTransitionGate.isLoadingAllowedOpcode(op), "removed opcode must not be loading-allowed: " + op);
+      TransitionDecision denied =
+          gate.validateInFlight(session, loadingToken.epoch(), ScenePolicy.forOpcode(op, true));
+      check(
+          !denied.allowed() && denied.reason() == DenyReason.TRANSITION_IN_PROGRESS,
+          "removed opcode must fail TRANSITION_IN_PROGRESS during LOADING: " + op);
     }
 
     // 2) Smuggled dungeon clear, reward, pickup, and town trade/enhance must be 100% rejected.

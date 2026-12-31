@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import org.jfzr.gateway.SceneTransitionGate;
 import org.jfzr.protocol.P12BinaryWireCodec;
 
 final class OpcodeCatalog {
@@ -173,9 +174,7 @@ final class OpcodeCatalog {
           OP_CHANGE_SECOND_PWD,
           OP_AUTH_SECOND_PWD,
           OP_DELETE_SECOND_PWD,
-          OP_GATEWAY_COMMAND,
           OP_LOGOFF,
-          OP_CASH_PRODUCT_LIST,
           0x80EA -> true;
       default -> false;
     };
@@ -202,7 +201,6 @@ final class OpcodeCatalog {
           OP_DELETE_SECOND_PWD,
           OP_SWAP_SELECT_SLOT,
           OP_SORT_SELECT_SLOT,
-          OP_GATEWAY_COMMAND,
           OP_LOGOFF,
           0x80EA -> true;
       default -> false;
@@ -210,17 +208,7 @@ final class OpcodeCatalog {
   }
 
   static boolean isAllowedDuringLoading(int opcode) {
-    return switch (opcode) {
-      case OP_STAGE_LOAD_REQUEST,
-          OP_STAGE_LOAD_REPORT,
-          OP_ACTORS_LOADED,
-          OP_SYNC_PROGRESS,
-          OP_STAGE_ENTER_MID,
-          OP_RETURN_VILLAGE,
-          OP_REQUEST_SERVER_TIME,
-          OP_LOGOFF -> true;
-      default -> false;
-    };
+    return SceneTransitionGate.isLoadingAllowedOpcode(opcode);
   }
 
   static ScenePolicy scenePolicyFor(int opcode, String routeName) {

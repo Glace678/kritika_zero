@@ -17,6 +17,7 @@ import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.gateway.SceneTransitionGate;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
@@ -62,7 +63,7 @@ public final class ZenithDispatchRegression {
       4761, 0xD102, 0xF707, 46725, 58300, 52247, 36015, 27262, 14686, 43611, 48859,
       0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B,
       0x3E07, 0xE411,
-      0x97DB, 0x7B9C, 30099, 0x80EA);
+      0x7B9C, 0x80EA);
   private static final BitSet LOADING_ALLOWED = codes(
       65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C);
   private static final int SPACE = 65536;
@@ -537,6 +538,20 @@ public final class ZenithDispatchRegression {
       if (!OpcodeCatalog.isPreCharacterAllowed(op)
           || INDEX.resolve(op, true, false).requiresCharacter()) {
         throw new AssertionError("pre-character gate must allow op=0x" + Integer.toHexString(op));
+      }
+    }
+    int[] secondPasswordBlocked = {0x97DB, 0x7593};
+    for (int op : secondPasswordBlocked) {
+      if (OpcodeCatalog.isAllowedBeforeSecondPassword(op)) {
+        throw new AssertionError("second-password gate must block op=0x" + Integer.toHexString(op));
+      }
+    }
+    for (int op = 0; op < SPACE; op++) {
+      if (OpcodeCatalog.isAllowedDuringLoading(op)
+          != SceneTransitionGate.isLoadingAllowedOpcode(op)) {
+        throw new AssertionError(
+            "loading allowlist drift between OpcodeCatalog and SceneTransitionGate op=0x"
+                + Integer.toHexString(op));
       }
     }
   }
