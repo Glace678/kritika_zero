@@ -120,6 +120,8 @@ public final class GuildExpeditionService {
   public static final int DEFAULT_MAX_SIEGE_ZONE_ID = 1_000;
   public static final int DEFAULT_MAX_SIEGE_BID_POINT = 10_000_000;
   private static final int MAX_SINGLE_DONATE_POINT = DEFAULT_MAX_WEEKLY_DONATE_POINT;
+  public static final long SIEGE_DONATE_GOLD_PER_POINT = 100L;
+  public static final int MAX_WEEKLY_DONATE_POINT = 10_000;
   private static final int MAX_BANNED_SKILLS = 10;
   private static final int SIEGE_AUTHORITY_BIT = 1;
   private static final int NATIVE_TRAILER_BYTES = 3;
@@ -193,7 +195,12 @@ public final class GuildExpeditionService {
         + "boss_point INTEGER NOT NULL DEFAULT 0, rewarded_level INTEGER NOT NULL DEFAULT 0, "
         + "highest_cleared_stage_level INTEGER NOT NULL DEFAULT 0, "
         + "last_reward_reacquisitionable INTEGER NOT NULL DEFAULT 0, "
-        + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, character_id))"
+        + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, character_id))",
+    "CREATE TABLE IF NOT EXISTS guild_boss_character_weekly_reward ("
+        + "character_id INTEGER NOT NULL, week_key TEXT NOT NULL, "
+        + "max_rewarded_level INTEGER NOT NULL DEFAULT 0, "
+        + "last_guild_id INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (character_id, week_key))"
   };
 
   private record GuildActor(
@@ -255,7 +262,8 @@ public final class GuildExpeditionService {
         + "attack_win_count INTEGER NOT NULL DEFAULT 0, "
         + "defence_win_count INTEGER NOT NULL DEFAULT 0, "
         + "weekly_donate_war_point INTEGER NOT NULL DEFAULT 0, "
-        + "weekly_donate_war_point_time INTEGER NOT NULL DEFAULT 0)",
+        + "weekly_donate_war_point_time INTEGER NOT NULL DEFAULT 0, "
+        + "weekly_donate_week_key TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS guild_siege_member_progress ("
         + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
         + "siege_coin INTEGER NOT NULL DEFAULT 0, "
@@ -263,6 +271,7 @@ public final class GuildExpeditionService {
         + "weekly_siege_point INTEGER NOT NULL DEFAULT 0, "
         + "weekly_donate_coin INTEGER NOT NULL DEFAULT 0, "
         + "weekly_cycle_key TEXT NOT NULL DEFAULT '', "
+        + "weekly_week_key TEXT NOT NULL DEFAULT '', "
         + "attended_zones TEXT NOT NULL DEFAULT '', PRIMARY KEY (guild_id, character_id))",
     "CREATE TABLE IF NOT EXISTS guild_siege_ban_skill ("
         + "guild_id INTEGER NOT NULL, cycle_key TEXT NOT NULL, "
@@ -349,6 +358,18 @@ public final class GuildExpeditionService {
     }
     try (Statement stmt = conn.createStatement()) {
       stmt.execute("ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + columnDef);
+    }
+    ensureColumn(conn, "guild_siege_stats", "weekly_donate_week_key", "TEXT NOT NULL DEFAULT ''");
+    ensureColumn(conn, "guild_siege_member_progress", "weekly_week_key", "TEXT NOT NULL DEFAULT ''");
+  }
+
+  private static void ensureColumn(
+      Connection conn, String table, String column, String definition) throws SQLException {
+    if (hasColumn(conn, table, column)) {
+      return;
+    }
+    try (Statement stmt = conn.createStatement()) {
+      stmt.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
     }
   }
 
@@ -2287,6 +2308,7 @@ public final class GuildExpeditionService {
         }
         upsertGuildSiegeBid(conn, cycleKey, zoneId, ctx.guildId(), bidPoint, now / 1000L);
         syncedGuildId[0] = ctx.guildId();
+        refundOutbidGuilds(conn, cycleKey, zoneId, ctx.guildId(), bidPoint);
         return null;
       });
       overrides.put("Result", 0);
@@ -2311,8 +2333,49 @@ public final class GuildExpeditionService {
     return 2;
   }
 
+  public static long refundSiegeBids(
+      P12WaveStateDao dao, String cycleKey, int zoneId, int winnerGuildId) {
+    if (dao == null || cycleKey == null || cycleKey.isBlank() || zoneId <= 0) {
+      return 0L;
+    }
+    return dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      List<long[]> toRefund = new ArrayList<>();
+      String query = winnerGuildId > 0
+          ? "SELECT guild_id, bid_point FROM guild_siege_bid "
+              + "WHERE cycle_key=? AND zone_id=? AND guild_id!=?"
+          : "SELECT guild_id, bid_point FROM guild_siege_bid WHERE cycle_key=? AND zone_id=?";
+      try (PreparedStatement ps = conn.prepareStatement(query)) {
+        ps.setString(1, cycleKey);
+        ps.setInt(2, zoneId);
+        if (winnerGuildId > 0) {
+          ps.setInt(3, winnerGuildId);
+        }
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            toRefund.add(new long[] {rs.getInt(1), rs.getLong(2)});
+          }
+        }
+      }
+      long totalRefunded = 0L;
+      for (long[] row : toRefund) {
+        int guildId = (int) row[0];
+        long amount = row[1];
+        if (amount > 0L) {
+          creditGuildSiegePoint(conn, guildId, amount);
+          totalRefunded += amount;
+        }
+        deleteSiegeBid(conn, cycleKey, zoneId, guildId);
+      }
+      return totalRefunded;
+    });
+  }
+
   private static boolean debitGuildSiegePoint(Connection conn, int guildId, long delta)
       throws SQLException {
+    if (delta <= 0L) {
+      return false;
+    }
     String sql = "UPDATE guild_siege_stats SET point=point-? WHERE guild_id=? AND point>=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, delta);
@@ -2322,18 +2385,54 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static void upsertGuildSiegeBid(
-      Connection conn, String cycleKey, int zoneId, int guildId, int bidPoint, long nowSec)
+  private static void creditGuildSiegePoint(Connection conn, int guildId, long delta)
       throws SQLException {
-    String sql = "INSERT INTO guild_siege_bid(cycle_key,zone_id,guild_id,bid_point,updated_at) "
-        + "VALUES(?,?,?,?,?) ON CONFLICT(cycle_key,zone_id,guild_id) "
-        + "DO UPDATE SET bid_point=excluded.bid_point, updated_at=excluded.updated_at";
+    if (delta <= 0L) {
+      return;
+    }
+    String sql = "INSERT INTO guild_siege_stats(guild_id,point) VALUES(?,?) "
+        + "ON CONFLICT(guild_id) DO UPDATE SET point=point+excluded.point";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setLong(2, delta);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void refundOutbidGuilds(
+      Connection conn, String cycleKey, int zoneId, int bidderGuildId, int bidPoint)
+      throws SQLException {
+    List<long[]> outbid = new ArrayList<>();
+    String sql = "SELECT guild_id, bid_point FROM guild_siege_bid "
+        + "WHERE cycle_key=? AND zone_id=? AND guild_id!=? AND bid_point<?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, cycleKey);
+      ps.setInt(2, zoneId);
+      ps.setInt(3, bidderGuildId);
+      ps.setInt(4, bidPoint);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          outbid.add(new long[] {rs.getInt(1), rs.getLong(2)});
+        }
+      }
+    }
+    for (long[] row : outbid) {
+      int otherGuildId = (int) row[0];
+      long refund = row[1];
+      if (refund > 0L) {
+        creditGuildSiegePoint(conn, otherGuildId, refund);
+      }
+      deleteSiegeBid(conn, cycleKey, zoneId, otherGuildId);
+    }
+  }
+
+  private static void deleteSiegeBid(
+      Connection conn, String cycleKey, int zoneId, int guildId) throws SQLException {
+    String sql = "DELETE FROM guild_siege_bid WHERE cycle_key=? AND zone_id=? AND guild_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, cycleKey);
       ps.setInt(2, zoneId);
       ps.setInt(3, guildId);
-      ps.setInt(4, bidPoint);
-      ps.setLong(5, nowSec);
       ps.executeUpdate();
     }
   }
@@ -2386,6 +2485,8 @@ public final class GuildExpeditionService {
     long now = System.currentTimeMillis();
     long nowSec = now / 1000L;
     String cycleKey = siegeCycleKey(now);
+    String weekKey = cycleKey;
+    long goldCost = (long) amount * SIEGE_DONATE_GOLD_PER_POINT;
     try {
       long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
@@ -2411,6 +2512,8 @@ public final class GuildExpeditionService {
         GuildRankStore.addMemberWeeklyWarPointAtomic(
             conn, GuildRankStore.currentWeekKey(), ctx.guildId(), characterId, amount, nowSec * 1000L);
         syncedGuildId[0] = ctx.guildId();
+  public static final long SIEGE_DONATE_GOLD_PER_POINT = 100L;
+  public static final int MAX_WEEKLY_DONATE_POINT = 10_000;
         return null;
       });
       overrides.put("Result", 0);
@@ -2615,6 +2718,8 @@ public final class GuildExpeditionService {
         overrides.put("Result", 4);
       } else if ("NOT_ATTENDED".equals(reason)) {
         overrides.put("Result", 3);
+      } else if ("ZONE_NOT_OCCUPIED".equals(reason)) {
+        overrides.put("Result", 5);
       } else {
         overrides.put("Result", 2);
       }
@@ -3169,16 +3274,9 @@ public final class GuildExpeditionService {
 
   private static void propagateGuildClearLevel(
       Connection conn, int guildId, int clearedStage, long nowMs) throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "guild_member")) {
-      return;
-    }
-    String sql = "INSERT INTO guild_boss_member_progress("
-        + "guild_id,character_id,boss_point,rewarded_level,highest_cleared_stage_level,"
-        + "last_reward_reacquisitionable,updated_at) "
-        + "SELECT guild_id, character_id, 0, 0, ?, 0, ? FROM guild_member WHERE guild_id=? "
-        + "ON CONFLICT(guild_id,character_id) DO UPDATE SET "
-        + "highest_cleared_stage_level=MAX(highest_cleared_stage_level,excluded.highest_cleared_stage_level), "
-        + "updated_at=excluded.updated_at";
+    String sql = "UPDATE guild_boss_member_progress "
+        + "SET highest_cleared_stage_level=MAX(highest_cleared_stage_level,?), "
+        + "updated_at=? WHERE guild_id=? AND boss_point>0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, clearedStage);
       ps.setLong(2, nowMs);
@@ -3419,28 +3517,36 @@ public final class GuildExpeditionService {
     overrides.put("BossPoint", 0L);
     overrides.put("HighestClearedStageLevel", 0L);
     overrides.put("LastRewardReacquisitionable", false);
+    String weekKey = siegeCycleKey(System.currentTimeMillis());
     try (Connection conn = dao.database().open()) {
       GuildActor actor = loadGuildActor(conn, characterId, "");
       overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
-      if (actor == null || actor.novice()
-          || !PvpMatchService.hasTable(conn, "guild_boss_member_progress")) {
+      if (actor == null || actor.novice()) {
         return;
       }
-      String sql = "SELECT rewarded_level, boss_point, highest_cleared_stage_level, "
-          + "last_reward_reacquisitionable FROM guild_boss_member_progress "
-          + "WHERE guild_id=? AND character_id=?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, actor.guildId());
-        ps.setInt(2, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            overrides.put("RewardedLevel", Math.max(0L, rs.getLong(1)));
-            overrides.put("BossPoint", Math.max(0L, rs.getLong(2)));
-            overrides.put("HighestClearedStageLevel", Math.max(0L, rs.getLong(3)));
-            overrides.put("LastRewardReacquisitionable", rs.getInt(4) != 0);
+      long rewardedLevel = 0L;
+      if (PvpMatchService.hasTable(conn, "guild_boss_member_progress")) {
+        String sql = "SELECT rewarded_level, boss_point, highest_cleared_stage_level, "
+            + "last_reward_reacquisitionable FROM guild_boss_member_progress "
+            + "WHERE guild_id=? AND character_id=?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setInt(1, actor.guildId());
+          ps.setInt(2, characterId);
+          try (ResultSet rs = ps.executeQuery()) {
+            if (rs.next()) {
+              rewardedLevel = Math.max(0L, rs.getLong(1));
+              overrides.put("BossPoint", Math.max(0L, rs.getLong(2)));
+              overrides.put("HighestClearedStageLevel", Math.max(0L, rs.getLong(3)));
+              overrides.put("LastRewardReacquisitionable", rs.getInt(4) != 0);
+            }
           }
         }
       }
+      if (PvpMatchService.hasTable(conn, "guild_boss_character_weekly_reward")) {
+        rewardedLevel = Math.max(rewardedLevel,
+            loadCharacterWeeklyBossRewardedLevel(conn, characterId, weekKey));
+      }
+      overrides.put("RewardedLevel", rewardedLevel);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read guild boss reward info", failure);
     }
@@ -3450,44 +3556,47 @@ public final class GuildExpeditionService {
       P12WaveStateDao dao, int characterId, byte[] body, long nowMs, Map<String, Object> overrides) {
     int requestedLevel = readOptionalU32(body);
     long[] syncedGuildId = {0L};
-    boolean claimed = dao.runAtomic(true, conn -> {
-      GuildActor actor = loadGuildActor(conn, characterId, "");
-      overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
-      if (actor == null || actor.novice()) {
-        return false;
-      }
-      ensureGuildBossSchema(conn);
-      int[] progress = loadMemberRewardLevels(conn, actor.guildId(), characterId);
-      int rewarded = progress[0];
-      int highestCleared = progress[1];
-      int nextLevel = rewarded + 1;
-      if (requestedLevel > 0 && requestedLevel != nextLevel) {
-        return false;
-      }
-      BossStageSpec spec = bossStageSpec(nextLevel);
-      if (spec == null || nextLevel > highestCleared) {
-        return false;
-      }
-      String sql = "UPDATE guild_boss_member_progress "
-          + "SET rewarded_level=?, last_reward_reacquisitionable=0, updated_at=? "
-          + "WHERE guild_id=? AND character_id=? AND rewarded_level=? "
-          + "AND highest_cleared_stage_level>=?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, nextLevel);
-        ps.setLong(2, nowMs);
-        ps.setInt(3, actor.guildId());
-        ps.setInt(4, characterId);
-        ps.setInt(5, rewarded);
-        ps.setInt(6, nextLevel);
-        if (ps.executeUpdate() != 1) {
+    String weekKey = siegeCycleKey(nowMs);
+    boolean claimed;
+    try {
+      claimed = dao.runAtomic(true, conn -> {
+        GuildActor actor = loadGuildActor(conn, characterId, "");
+        overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
+        if (actor == null || actor.novice()) {
           return false;
         }
-      }
-      PvpMatchStore.creditWalletIfPresent(conn, characterId, spec.rewardGold(), 0L);
-      overrides.put("RewardedLevel", (long) nextLevel);
-      syncedGuildId[0] = actor.guildId();
-      return true;
-    });
+        ensureGuildBossSchema(conn);
+        long[] progress = loadMemberBossProgress(conn, actor.guildId(), characterId);
+        int guildRewarded = (int) progress[0];
+        int highestCleared = (int) progress[1];
+        long bossPoint = progress[2];
+        if (bossPoint <= 0L) {
+          return false;
+        }
+        int weeklyRewarded = loadCharacterWeeklyBossRewardedLevel(conn, characterId, weekKey);
+        int effectiveRewarded = Math.max(guildRewarded, weeklyRewarded);
+        int nextLevel = effectiveRewarded + 1;
+        if (requestedLevel > 0 && requestedLevel != nextLevel) {
+          return false;
+        }
+        BossStageSpec spec = bossStageSpec(nextLevel);
+        if (spec == null || nextLevel > highestCleared) {
+          return false;
+        }
+        if (!advanceCharacterWeeklyBossReward(conn, characterId, weekKey, nextLevel, actor.guildId(), nowMs)) {
+          return false;
+        }
+        if (!advanceMemberBossRewardLevel(conn, actor.guildId(), characterId, nextLevel, nowMs)) {
+          throw new BusinessRejectionException("MEMBER_BOSS_REWARD_CONFLICT");
+        }
+        PvpMatchStore.creditWalletIfPresent(conn, characterId, spec.rewardGold(), 0L);
+        overrides.put("RewardedLevel", (long) nextLevel);
+        syncedGuildId[0] = actor.guildId();
+        return true;
+      });
+    } catch (BusinessRejectionException rejected) {
+      claimed = false;
+    }
     if (claimed) {
       overrides.put("Result", 0);
       if (syncedGuildId[0] > 0L) {
@@ -3499,16 +3608,69 @@ public final class GuildExpeditionService {
     overrides.put("zenith.suppressUnresolvedReply", true);
   }
 
-  private static int[] loadMemberRewardLevels(Connection conn, int guildId, int characterId)
+  private static long[] loadMemberBossProgress(Connection conn, int guildId, int characterId)
       throws SQLException {
-    String sql = "SELECT rewarded_level, highest_cleared_stage_level "
+    String sql = "SELECT rewarded_level, highest_cleared_stage_level, boss_point "
         + "FROM guild_boss_member_progress WHERE guild_id=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, guildId);
       ps.setInt(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? new int[] {rs.getInt(1), rs.getInt(2)} : new int[] {0, 0};
+        return rs.next()
+            ? new long[] {rs.getInt(1), rs.getInt(2), rs.getLong(3)}
+            : new long[] {0L, 0L, 0L};
       }
+    }
+  }
+
+  private static int loadCharacterWeeklyBossRewardedLevel(
+      Connection conn, int characterId, String weekKey) throws SQLException {
+    String sql = "SELECT max_rewarded_level FROM guild_boss_character_weekly_reward "
+        + "WHERE character_id=? AND week_key=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, weekKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
+      }
+    }
+  }
+
+  private static boolean advanceCharacterWeeklyBossReward(
+      Connection conn, int characterId, String weekKey, int nextLevel, int guildId, long nowMs)
+      throws SQLException {
+    String sql = "INSERT INTO guild_boss_character_weekly_reward("
+        + "character_id,week_key,max_rewarded_level,last_guild_id,updated_at) "
+        + "VALUES(?,?,?,?,?) ON CONFLICT(character_id,week_key) DO UPDATE SET "
+        + "max_rewarded_level=excluded.max_rewarded_level, "
+        + "last_guild_id=excluded.last_guild_id, "
+        + "updated_at=excluded.updated_at "
+        + "WHERE guild_boss_character_weekly_reward.max_rewarded_level < excluded.max_rewarded_level";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, weekKey);
+      ps.setInt(3, nextLevel);
+      ps.setInt(4, guildId);
+      ps.setLong(5, nowMs);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  private static boolean advanceMemberBossRewardLevel(
+      Connection conn, int guildId, int characterId, int nextLevel, long nowMs)
+      throws SQLException {
+    String sql = "UPDATE guild_boss_member_progress "
+        + "SET rewarded_level=?, last_reward_reacquisitionable=0, updated_at=? "
+        + "WHERE guild_id=? AND character_id=? AND boss_point>0 "
+        + "AND rewarded_level<? AND highest_cleared_stage_level>=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, nextLevel);
+      ps.setLong(2, nowMs);
+      ps.setInt(3, guildId);
+      ps.setInt(4, characterId);
+      ps.setInt(5, nextLevel);
+      ps.setInt(6, nextLevel);
+      return ps.executeUpdate() == 1;
     }
   }
 
