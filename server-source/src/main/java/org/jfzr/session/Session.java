@@ -50,6 +50,8 @@ public final class Session {
   private final Object ownershipLock = new Object();
   private SessionManager ownedManager;
   private String ownedAccountKey;
+  SessionManager pendingCleanupManager;
+  String pendingCleanupAccountKey;
   private final AtomicBoolean sharedStateCleaned = new AtomicBoolean(false);
   private final Object detachLock = new Object();
   private final AtomicBoolean characterDetachClaimed = new AtomicBoolean(true);
@@ -356,6 +358,8 @@ public final class Session {
           keyToRelease = this.ownedAccountKey;
           this.ownedManager = null;
           this.ownedAccountKey = null;
+          this.pendingCleanupManager = null;
+          this.pendingCleanupAccountKey = null;
         }
         this.account = next;
       }
@@ -509,12 +513,10 @@ public final class Session {
         discardAccountMana();
         managerToRelease = this.ownedManager;
         keyToRelease = this.ownedAccountKey;
-        this.ownedManager = null;
-        this.ownedAccountKey = null;
       }
     }
     if (managerToRelease != null && keyToRelease != null) {
-      managerToRelease.releaseAccountOwnershipKey(keyToRelease, this);
+      managerToRelease.releaseAccountOwnershipOnRevoke(keyToRelease, this);
     }
   }
 
@@ -539,27 +541,61 @@ public final class Session {
             : null;
     this.ownedManager = manager;
     this.ownedAccountKey = normalizedKey;
+    this.pendingCleanupManager = null;
+    this.pendingCleanupAccountKey = null;
     return previous;
   }
 
   void clearOwnership(SessionManager manager, String normalizedKey) {
     synchronized (this.ownershipLock) {
-      if (this.ownedManager == manager && normalizedKey.equals(this.ownedAccountKey)) {
-        this.ownedManager = null;
-        this.ownedAccountKey = null;
-      }
+      clearAllOwnershipLocked(manager, normalizedKey);
     }
   }
 
-  String detachOwnedKey(SessionManager manager) {
-    synchronized (this.ownershipLock) {
-      if (this.ownedManager != manager) {
-        return null;
-      }
-      String key = this.ownedAccountKey;
+  void transitionOwnedToPendingCleanup(SessionManager manager, String normalizedKey) {
+    if (this.ownedManager == manager && normalizedKey.equals(this.ownedAccountKey)) {
       this.ownedManager = null;
       this.ownedAccountKey = null;
-      return key;
+      this.pendingCleanupManager = manager;
+      this.pendingCleanupAccountKey = normalizedKey;
+    }
+  }
+
+  boolean consumePendingCleanupLocked(SessionManager manager, String normalizedKey) {
+    if (this.pendingCleanupManager == manager
+        && normalizedKey.equals(this.pendingCleanupAccountKey)) {
+      this.pendingCleanupManager = null;
+      this.pendingCleanupAccountKey = null;
+      return true;
+    }
+    return false;
+  }
+
+  void clearAllOwnershipLocked(SessionManager manager, String normalizedKey) {
+    clearOwnedLocked(manager, normalizedKey);
+    if (this.pendingCleanupManager == manager
+        && normalizedKey.equals(this.pendingCleanupAccountKey)) {
+      this.pendingCleanupManager = null;
+      this.pendingCleanupAccountKey = null;
+    }
+  }
+
+  void clearOwnedLocked(SessionManager manager, String normalizedKey) {
+    if (this.ownedManager == manager && normalizedKey.equals(this.ownedAccountKey)) {
+      this.ownedManager = null;
+      this.ownedAccountKey = null;
+    }
+  }
+
+  String ownershipKeyFor(SessionManager manager) {
+    synchronized (this.ownershipLock) {
+      if (this.ownedManager == manager && this.ownedAccountKey != null) {
+        return this.ownedAccountKey;
+      }
+      if (this.pendingCleanupManager == manager && this.pendingCleanupAccountKey != null) {
+        return this.pendingCleanupAccountKey;
+      }
+      return null;
     }
   }
 

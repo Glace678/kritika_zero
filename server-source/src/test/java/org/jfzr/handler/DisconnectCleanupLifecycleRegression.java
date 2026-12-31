@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -34,6 +35,7 @@ import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 
 public final class DisconnectCleanupLifecycleRegression {
@@ -59,6 +61,10 @@ public final class DisconnectCleanupLifecycleRegression {
       testConcurrentDisconnectVsTakeoverRace(ctx, handler, dao);
       testMiniGameThreePlayerDisconnectBroadcasts(dao);
       testThreePlayerMiniGameHostDisconnectHandover(ctx, handler, dao);
+      testLogOffDisconnectCleansOnlineModesAndPersistsVillage(ctx, handler, dao);
+      testRevokeAccountSessionsAndReapInactiveDisconnectCleanup(ctx, handler, dao);
+      testDirectSessionManagerRevokeOwnershipAndTakeoverIsolation();
+      testRevokedOldSessionDelayedDisconnectAfterTakeoverPreservesNewSession(ctx, handler, dao);
       System.out.println("PASS DisconnectCleanupLifecycleRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -316,6 +322,227 @@ public final class DisconnectCleanupLifecycleRegression {
       ctx.sessions().remove(hostSession);
       ch.finishAndReleaseAll();
     }
+  }
+
+  private static void testLogOffDisconnectCleansOnlineModesAndPersistsVillage(
+      GameContext ctx, GameHandler handler, P12WaveStateDao dao) throws Exception {
+    String account = "acct_logoff_cleanup";
+    var ch = new EmbeddedChannel();
+    Session s = registerGameSession(ctx, "logoff1", ch);
+    try {
+      handler.onPacket(s, issueSwitchPacket(ctx, account));
+      int charId = Math.toIntExact(
+          ctx.characters().create(account, 0, "LogOffHero", 1, 1, null, null).id());
+      int oppId = 1702;
+      s.characterId(charId);
+      seedVillageProgress(dao, charId, "Village_BeforeLogOff");
+      s.villageEntry(true);
+      s.currentStage("Village_AfterLogOff");
+      int pvpRoom = startRankedPvpMatch(dao, charId, oppId);
+      int raidSerial = startInProgressRaid(dao, charId, 17010L, "R_LOGOFF");
+      long miniGameId = startTwoPlayerMiniGame(dao, charId, oppId, 23);
+      seedAutoBattleRoom(dao, 603, oppId, 17020L, charId, 17010L);
+
+      handler.onPacket(s, new Packet(OpcodeCatalog.OP_LOGOFF, new byte[0]));
+      check(s.isRevoked(), "OP_LOGOFF revokes session");
+      check(!ctx.sessions().isActiveAccountOwner(s), "OP_LOGOFF immediately clears active owner");
+      check(ctx.sessions().activeAccountOwner(account) == null, "OP_LOGOFF clears activeAccountOwner");
+
+      handler.onDisconnect(s);
+      assertFourModesCleanedOnRevokeDisconnect(dao, pvpRoom, charId, oppId, raidSerial, miniGameId, 603);
+      check("Village_AfterLogOff".equals(
+              queryStr(dao, "SELECT current_village FROM character_progress WHERE character_id=" + charId)),
+          "OP_LOGOFF disconnect persists village stage");
+
+      handler.onDisconnect(s);
+      check(queryInt(dao, "SELECT count(*) FROM pvp_match_history WHERE room_serial=" + pvpRoom) == 1,
+          "duplicate disconnect after OP_LOGOFF does not double-settle");
+    } finally {
+      ctx.sessions().remove(s);
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void testRevokeAccountSessionsAndReapInactiveDisconnectCleanup(
+      GameContext ctx, GameHandler handler, P12WaveStateDao dao) throws Exception {
+    String banAccount = "acct_ban_revoke_dc";
+    var chBan = new EmbeddedChannel();
+    Session sBan = registerGameSession(ctx, "ban-dc-1", chBan);
+    String reapAccount = "acct_reap_inactive_dc";
+    var chReap = new EmbeddedChannel();
+    Session sReap = registerGameSession(ctx, "reap-dc-1", chReap);
+    try {
+      handler.onPacket(sBan, issueSwitchPacket(ctx, banAccount));
+      int banChar = 1801;
+      int banOpp = 1802;
+      sBan.characterId(banChar);
+      int banPvp = startRankedPvpMatch(dao, banChar, banOpp);
+      int banRaid = startInProgressRaid(dao, banChar, 18010L, "R_BAN_DC");
+      long banMini = startTwoPlayerMiniGame(dao, banChar, banOpp, 24);
+      seedAutoBattleRoom(dao, 604, banOpp, 18020L, banChar, 18010L);
+
+      int revoked = ctx.sessions().revokeAccountSessions(banAccount);
+      check(revoked >= 1, "revokeAccountSessions revokes target session");
+      check(sBan.isRevoked(), "revokeAccountSessions marks session revoked");
+      check(!ctx.sessions().isActiveAccountOwner(sBan), "revokeAccountSessions clears isActiveAccountOwner");
+      check(ctx.sessions().activeAccountOwner(banAccount) == null, "revokeAccountSessions clears activeAccountOwner");
+
+      handler.onDisconnect(sBan);
+      assertFourModesCleanedOnRevokeDisconnect(dao, banPvp, banChar, banOpp, banRaid, banMini, 604);
+
+      handler.onPacket(sReap, issueSwitchPacket(ctx, reapAccount));
+      int reapChar = 1811;
+      int reapOpp = 1812;
+      sReap.characterId(reapChar);
+      int reapPvp = startRankedPvpMatch(dao, reapChar, reapOpp);
+      int reapRaid = startInProgressRaid(dao, reapChar, 18110L, "R_REAP_DC");
+      long reapMini = startTwoPlayerMiniGame(dao, reapChar, reapOpp, 25);
+      seedAutoBattleRoom(dao, 605, reapOpp, 18120L, reapChar, 18110L);
+
+      List<Session> reaped = ctx.sessions().reapInactive(Duration.ZERO);
+      check(reaped.contains(sReap), "reapInactive reaps idle session");
+      check(sReap.isRevoked(), "reapInactive marks session revoked");
+      check(!ctx.sessions().isActiveAccountOwner(sReap), "reapInactive clears isActiveAccountOwner");
+      check(ctx.sessions().activeAccountOwner(reapAccount) == null, "reapInactive clears activeAccountOwner");
+
+      handler.onDisconnect(sReap);
+      assertFourModesCleanedOnRevokeDisconnect(dao, reapPvp, reapChar, reapOpp, reapRaid, reapMini, 605);
+    } finally {
+      ctx.sessions().remove(sBan);
+      ctx.sessions().remove(sReap);
+      chBan.finishAndReleaseAll();
+      chReap.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertFourModesCleanedOnRevokeDisconnect(
+      P12WaveStateDao dao, int pvpRoom, int charId, int opponentId,
+      int raidSerial, long miniGameId, int autoRoomId) throws Exception {
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + pvpRoom)),
+        "PvP room settled");
+    check(queryInt(dao, "SELECT winner_id FROM pvp_match_history WHERE room_serial=" + pvpRoom) == opponentId,
+        "PvP opponent awarded win");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + opponentId) > 1500
+            && queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + charId) < 1500,
+        "PvP ranked rating settled");
+    check(queryInt(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raidSerial
+            + " AND character_id=" + charId) == 1,
+        "in-progress raid member marked delayed");
+    check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + miniGameId)),
+        "minigame ended");
+    check(queryInt(dao, "SELECT reward_granted FROM minigame_match WHERE match_id=" + miniGameId) == 1,
+        "minigame marked reward_granted");
+    check(queryInt(dao, "SELECT count(*) FROM p14_auto_seat WHERE character_id=" + charId) == 0,
+        "autobattle seat freed");
+    check("WAITING".equals(queryStr(dao, "SELECT state FROM p14_auto_seat WHERE character_id=" + opponentId)),
+        "autobattle opponent reset to WAITING");
+    check(queryInt(dao, "SELECT count(*) FROM p14_auto_battle_log WHERE room_id=" + autoRoomId
+            + " AND winner_id=" + opponentId + " AND loser_id=" + charId
+            + " AND seed_hex='FORFEIT_DISCONNECT'") == 1,
+        "autobattle forfeit recorded");
+    check("IDLE".equals(P12ProgressionMiscService.currentAutoBattleState(charId)),
+        "autobattle memory state cleared");
+  }
+
+  private static void testDirectSessionManagerRevokeOwnershipAndTakeoverIsolation() {
+    SessionManager mgr = new SessionManager();
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    var ch3 = new EmbeddedChannel();
+    try {
+      Session s1 = new Session("dm-1", ch1, Stage.GAME);
+      s1.account("direct_revoke_acct");
+      check(mgr.claimAccountOwnership(s1) == null, "s1 claims ownership cleanly");
+      check(mgr.isActiveAccountOwner(s1), "s1 is active owner before revoke");
+      s1.revoke();
+      check(!mgr.isActiveAccountOwner(s1), "s1 is no longer active owner after revoke");
+      check(mgr.activeAccountOwner("direct_revoke_acct") == null, "activeAccountOwner is null after revoke");
+      check(mgr.releaseAccountOwnership(s1), "releaseAccountOwnership returns true once after revoke");
+      check(!mgr.releaseAccountOwnership(s1), "second releaseAccountOwnership returns false");
+
+      Session sOld = new Session("dm-old", ch2, Stage.GAME);
+      Session sNew = new Session("dm-new", ch3, Stage.GAME);
+      sOld.account("direct_takeover_acct");
+      sNew.account("direct_takeover_acct");
+      check(mgr.claimAccountOwnership(sOld) == null, "sOld claims ownership");
+      sOld.revoke();
+      check(mgr.activeAccountOwner("direct_takeover_acct") == null, "activeAccountOwner is null after sOld revoke");
+      check(mgr.claimAccountOwnership(sNew) == null, "sNew claims ownership after sOld revoke");
+      check(mgr.isActiveAccountOwner(sNew), "sNew is active owner");
+      check(!mgr.releaseAccountOwnership(sOld), "releaseAccountOwnership(sOld) returns false after sNew takeover");
+      check(mgr.isActiveAccountOwner(sNew) && mgr.activeAccountOwner("direct_takeover_acct") == sNew,
+          "releaseAccountOwnership(sOld) does not disturb sNew");
+      check(mgr.releaseAccountOwnership(sNew), "releaseAccountOwnership(sNew) returns true");
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+      ch3.finishAndReleaseAll();
+    }
+  }
+
+  private static void testRevokedOldSessionDelayedDisconnectAfterTakeoverPreservesNewSession(
+      GameContext ctx, GameHandler handler, P12WaveStateDao dao) throws Exception {
+    String account = "acct_revoked_takeover_dc";
+    var ch1 = new EmbeddedChannel();
+    var ch2 = new EmbeddedChannel();
+    Session s1 = registerGameSession(ctx, "rt1", ch1);
+    Session s2 = registerGameSession(ctx, "rt2", ch2);
+    try {
+      handler.onPacket(s1, issueSwitchPacket(ctx, account));
+      int charOld = Math.toIntExact(
+          ctx.characters().create(account, 0, "RevokedOldHero", 1, 1, null, null).id());
+      s1.characterId(charOld);
+      seedVillageProgress(dao, charOld, "Village_OldInit");
+      s1.villageEntry(true);
+      s1.currentStage("Village_OldExit");
+
+      s1.revoke();
+      check(!ctx.sessions().isActiveAccountOwner(s1), "revoked s1 is not active owner");
+      check(ctx.sessions().activeAccountOwner(account) == null, "active owner cleared on s1 revoke");
+
+      handler.onPacket(s2, issueSwitchPacket(ctx, account));
+      int charNew = Math.toIntExact(
+          ctx.characters().create(account, 1, "RevokedNewHero", 1, 1, null, null).id());
+      int oppNew = 1903;
+      s2.characterId(charNew);
+      seedVillageProgress(dao, charNew, "Village_NewInit");
+      s2.villageEntry(true);
+      s2.currentStage("Village_NewExit");
+      int pvpRoomNew = startRankedPvpMatch(dao, charNew, oppNew);
+
+      handler.onDisconnect(s1);
+      check(ctx.sessions().isActiveAccountOwner(s2), "delayed onDisconnect(s1) preserves s2 ownership");
+      check(s2.characterId() == charNew, "delayed onDisconnect(s1) preserves s2 characterId");
+      check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + pvpRoomNew)),
+          "delayed onDisconnect(s1) keeps s2 PvP room PLAYING");
+      check(queryInt(dao, "SELECT count(*) FROM pvp_match_history WHERE room_serial=" + pvpRoomNew) == 0,
+          "delayed onDisconnect(s1) writes no PvP history for s2");
+      check("Village_NewInit".equals(
+              queryStr(dao, "SELECT current_village FROM character_progress WHERE character_id=" + charNew)),
+          "delayed onDisconnect(s1) does not touch s2 village progress");
+
+      handler.onDisconnect(s2);
+      check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + pvpRoomNew)),
+          "normal onDisconnect(s2) settles s2 PvP room");
+      check("Village_NewExit".equals(
+              queryStr(dao, "SELECT current_village FROM character_progress WHERE character_id=" + charNew)),
+          "normal onDisconnect(s2) persists s2 village progress");
+    } finally {
+      ctx.sessions().remove(s1);
+      ctx.sessions().remove(s2);
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+  }
+
+  private static void seedVillageProgress(P12WaveStateDao dao, int charId, String village) {
+    dao.runAtomic(true, conn -> {
+      try (Statement st = conn.createStatement()) {
+        st.execute("INSERT OR REPLACE INTO character_progress(character_id, current_village) VALUES("
+            + charId + ", '" + village + "')");
+      }
+      return null;
+    });
   }
 
   private static Thread runAtBarrier(
