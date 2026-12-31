@@ -5,14 +5,21 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.Channel;
+import io.netty.channel.EventLoop;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.WeekFields;
+import java.util.List;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
@@ -29,7 +36,10 @@ public final class DailyTimer {
   private DailyTimer() {}
 
   static Runnable start(GameContext context, FeatureHandler features) {
-    return schedule(() -> fire(context, features), () -> sweepExpiredTitles(context));
+    return scheduleAt(
+        now -> fireSafely(context, features, now),
+        () -> sweepExpiredTitles(context),
+        Instant::now);
   }
 
   static Runnable schedule(Runnable fire) {
@@ -37,6 +47,11 @@ public final class DailyTimer {
   }
 
   static Runnable schedule(Runnable fire, Runnable titleSweep) {
+    return scheduleAt(ignored -> fire.run(), titleSweep, Instant::now);
+  }
+
+  static Runnable scheduleAt(
+      Consumer<Instant> fireAt, Runnable titleSweep, Supplier<Instant> nowSupplier) {
     ScheduledExecutorService timer =
         Executors.newSingleThreadScheduledExecutor(
             task -> {
@@ -44,9 +59,17 @@ public final class DailyTimer {
               thread.setDaemon(true);
               return thread;
             });
+    AtomicBoolean stopped = new AtomicBoolean(false);
     try {
-      timer.scheduleAtFixedRate(
-          fire, delayToNextCut(), TimeUnit.DAYS.toSeconds(1), TimeUnit.SECONDS);
+      Instant initialNow = nowSupplier.get();
+      LocalDate initialTarget = DailyGrants.businessDay(initialNow).plusDays(1);
+      scheduleNextDaily(
+          timer,
+          stopped,
+          fireAt,
+          nowSupplier,
+          initialTarget,
+          delayMillisToDayStart(initialNow, initialTarget));
       if (titleSweep != null) {
         timer.scheduleWithFixedDelay(
             titleSweep,
@@ -54,11 +77,71 @@ public final class DailyTimer {
             TITLE_EXPIRY_SWEEP_INTERVAL_SECONDS,
             TimeUnit.SECONDS);
       }
-      return timer::shutdownNow;
+      return () -> {
+        stopped.set(true);
+        timer.shutdownNow();
+      };
     } catch (RuntimeException ex) {
+      stopped.set(true);
       timer.shutdownNow();
       throw ex;
     }
+  }
+
+  private static void scheduleNextDaily(
+      ScheduledExecutorService timer,
+      AtomicBoolean stopped,
+      Consumer<Instant> fireAt,
+      Supplier<Instant> nowSupplier,
+      LocalDate targetDay,
+      long delayMillis) {
+    if (stopped.get() || timer.isShutdown()) {
+      return;
+    }
+    try {
+      timer.schedule(
+          () -> runDailyTick(timer, stopped, fireAt, nowSupplier, targetDay),
+          Math.max(1L, delayMillis),
+          TimeUnit.MILLISECONDS);
+    } catch (RejectedExecutionException ex) {
+      if (!stopped.get() && !timer.isShutdown()) {
+        log.warn("[daily] 定时重排失败 targetDay={}: {}", targetDay, ex.toString());
+      }
+    }
+  }
+
+  private static void runDailyTick(
+      ScheduledExecutorService timer,
+      AtomicBoolean stopped,
+      Consumer<Instant> fireAt,
+      Supplier<Instant> nowSupplier,
+      LocalDate targetDay) {
+    if (stopped.get() || timer.isShutdown()) {
+      return;
+    }
+    Instant now = nowSupplier.get();
+    LocalDate currentDay = DailyGrants.businessDay(now);
+    if (currentDay.isBefore(targetDay)) {
+      scheduleNextDaily(
+          timer, stopped, fireAt, nowSupplier, targetDay, delayMillisToDayStart(now, targetDay));
+      return;
+    }
+    try {
+      fireAt.accept(now);
+    } catch (Throwable failure) {
+      log.warn("[daily] \u5b9a\u65f6\u8865\u53d1\u5931\u8d25: {}", failure.toString());
+    }
+    LocalDate completedDay = currentDay.isAfter(targetDay) ? currentDay : targetDay;
+    LocalDate nextTarget = completedDay.plusDays(1);
+    Instant afterFire = nowSupplier.get();
+    long nextCutMillis = DailyGrants.nextDayStartEpochSecond(completedDay) * 1000L;
+    long nextDelayMillis = Math.max(1L, nextCutMillis - afterFire.toEpochMilli());
+    scheduleNextDaily(timer, stopped, fireAt, nowSupplier, nextTarget, nextDelayMillis);
+  }
+
+  static long delayMillisToDayStart(Instant now, LocalDate targetDay) {
+    long targetMillis = DailyGrants.dayStartEpochSecond(targetDay) * 1000L;
+    return Math.max(1L, targetMillis - now.toEpochMilli());
   }
 
   static long delayToNextCut() {
@@ -75,9 +158,10 @@ public final class DailyTimer {
     return Math.max(1L, nextCut - now.getEpochSecond());
   }
 
-  private static void fire(GameContext gameContext, FeatureHandler featureHandler) {
+  private static void fireSafely(
+      GameContext gameContext, FeatureHandler featureHandler, Instant now) {
     try {
-      fire(gameContext, featureHandler, Instant.now());
+      fire(gameContext, featureHandler, now);
     } catch (Throwable failure) {
       log.warn("[daily] \u5b9a\u65f6\u8865\u53d1\u5931\u8d25: {}", failure.toString());
     }
@@ -95,7 +179,7 @@ public final class DailyTimer {
         continue;
       }
       try {
-        if (!clientSession.channel().isActive()) {
+        if (clientSession.channel() == null || !clientSession.channel().isActive()) {
           continue;
         }
         long characterId = (long) clientSession.characterId();
@@ -162,7 +246,9 @@ public final class DailyTimer {
         featureHandler.service(),
         featureHandler.db(),
         clientSession.accountId(),
-        characterId);
+        characterId,
+        clock,
+        false);
     GoldSender.sendField(
         gameContext, clientSession, 7, featureHandler.db().reviveStone(characterId));
     GoldSender.sendField(
@@ -206,7 +292,8 @@ public final class DailyTimer {
 
   private static boolean sweepSessionTitle(
       GameContext gameContext, Session clientSession, long nowEpochSec) {
-    if (clientSession.channel() == null || !clientSession.channel().isActive()) {
+    Channel channel = clientSession.channel();
+    if (channel == null || !channel.isActive()) {
       return false;
     }
     long characterId = clientSession.characterId();
@@ -218,12 +305,53 @@ public final class DailyTimer {
     if (expired.isEmpty()) {
       return false;
     }
+    EventLoop eventLoop = channel.eventLoop();
+    if (eventLoop == null || eventLoop.inEventLoop()) {
+      publishPrunedTitle(gameContext, clientSession, channel, characterId, nowEpochSec, expired);
+    } else {
+      eventLoop.execute(
+          () ->
+              publishPrunedTitleSafely(
+                  gameContext, clientSession, channel, characterId, nowEpochSec, expired));
+    }
+    return true;
+  }
+
+  private static void publishPrunedTitleSafely(
+      GameContext gameContext,
+      Session clientSession,
+      Channel channel,
+      long characterId,
+      long nowEpochSec,
+      List<String> expired) {
+    try {
+      publishPrunedTitle(gameContext, clientSession, channel, characterId, nowEpochSec, expired);
+    } catch (Throwable failure) {
+      log.warn(
+          "[daily] 单会话过期称号巡检失败 session={} character={}: {}",
+          clientSession.id(),
+          characterId,
+          failure.toString());
+    }
+  }
+
+  private static void publishPrunedTitle(
+      GameContext gameContext,
+      Session clientSession,
+      Channel channel,
+      long characterId,
+      long nowEpochSec,
+      List<String> expired) {
+    if (clientSession.channel() != channel
+        || !channel.isActive()
+        || clientSession.characterId() != characterId) {
+      return;
+    }
     TitleSelectionSync.publishSelectedAndStatus(gameContext, clientSession, nowEpochSec);
     log.info(
         "[daily] 在线角色过期称号已卸载 session={} character={} expired={}",
         clientSession.id(),
         characterId,
         expired);
-    return true;
   }
 }
