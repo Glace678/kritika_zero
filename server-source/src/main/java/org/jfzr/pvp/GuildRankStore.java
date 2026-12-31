@@ -29,7 +29,14 @@ public final class GuildRankStore {
       long guildId, String guildName, int stageHash, String stageId,
       long bestDurationMs, String players, long achievedAt) {}
 
-  public record MemberWarRankRow(long characterId, long weeklyWarPoint) {}
+  public record StageClearRankPage(
+      List<StageClearRankRow> topRows, long myGuildRank, long myGuildDurationMs) {}
+
+  public record MemberWarRankRow(long characterId, long weeklyWarPoint, String playerName) {
+    public MemberWarRankRow(long characterId, long weeklyWarPoint) {
+      this(characterId, weeklyWarPoint, "");
+    }
+  }
 
   public static String currentWeekKey() {
     return RaidInstanceService.weekKey(Instant.now());
@@ -104,7 +111,7 @@ public final class GuildRankStore {
     String sql = hasGuild
         ? "SELECT r.guild_id, COALESCE(g.guild_id,''), r.stage_hash, r.stage_id, "
             + "r.best_duration_ms, r.players, r.achieved_at "
-            + "FROM guild_stage_clear_record r LEFT JOIN game_guild g ON g.id = r.guild_id "
+            + "FROM guild_stage_clear_record r INNER JOIN game_guild g ON g.id = r.guild_id "
             + "ORDER BY r.stage_hash ASC, r.best_duration_ms ASC, r.achieved_at ASC, r.guild_id ASC"
         : "SELECT guild_id, '', stage_hash, stage_id, best_duration_ms, players, achieved_at "
             + "FROM guild_stage_clear_record "
@@ -121,32 +128,64 @@ public final class GuildRankStore {
 
   public static List<StageClearRankRow> loadStageClearRanks(
       Connection conn, int stageHashFilter, String stageIdFilter) throws SQLException {
+    return loadStageClearRankPage(conn, stageHashFilter, stageIdFilter, 0L).topRows();
+  }
+
+  public static StageClearRankPage loadStageClearRankPage(
+      Connection conn, int stageHashFilter, String stageIdFilter, long myGuildId)
+      throws SQLException {
     if (!PvpMatchService.hasTable(conn, TABLE_STAGE_CLEAR)) {
-      return List.of();
+      return new StageClearRankPage(List.of(), 0L, 0L);
     }
     boolean hasGuild = PvpMatchService.hasTable(conn, "game_guild");
-    boolean filterByHash = stageHashFilter != 0;
-    boolean filterById = !filterByHash && stageIdFilter != null && !stageIdFilter.isBlank();
+    boolean filterById = stageHashFilter == 0 && stageIdFilter != null && !stageIdFilter.isBlank();
+    int resolvedHash = stageHashFilter;
+    if (resolvedHash == 0 && !filterById) {
+      Integer latest = resolveLatestStageHash(conn, hasGuild);
+      if (latest == null) {
+        return new StageClearRankPage(List.of(), 0L, 0L);
+      }
+      resolvedHash = latest;
+    }
+    List<StageClearRankRow> topRows = queryTopStageClearRows(
+        conn, hasGuild, !filterById, resolvedHash, stageIdFilter);
+    if (myGuildId <= 0L) {
+      return new StageClearRankPage(topRows, 0L, 0L);
+    }
+    for (int i = 0; i < topRows.size(); i++) {
+      StageClearRankRow row = topRows.get(i);
+      if (row.guildId() == myGuildId) {
+        return new StageClearRankPage(topRows, i + 1L, row.bestDurationMs());
+      }
+    }
+    return queryFullGuildRank(conn, hasGuild, !filterById, resolvedHash, stageIdFilter, myGuildId, topRows);
+  }
+
+  private static Integer resolveLatestStageHash(Connection conn, boolean hasGuild)
+      throws SQLException {
+    String join = hasGuild ? "INNER JOIN game_guild g ON g.id = r.guild_id " : "";
+    String sql = "SELECT r.stage_hash FROM guild_stage_clear_record r " + join
+        + "ORDER BY r.achieved_at DESC, r.stage_hash ASC LIMIT 1";
+    try (Statement stmt = conn.createStatement(); ResultSet rs = stmt.executeQuery(sql)) {
+      return rs.next() ? rs.getInt(1) : null;
+    }
+  }
+
+  private static List<StageClearRankRow> queryTopStageClearRows(
+      Connection conn, boolean hasGuild, boolean filterByHash, int stageHash, String stageId)
+      throws SQLException {
     String base = hasGuild
         ? "SELECT r.guild_id, COALESCE(g.guild_id,''), r.stage_hash, r.stage_id, "
             + "r.best_duration_ms, r.players, r.achieved_at "
-            + "FROM guild_stage_clear_record r LEFT JOIN game_guild g ON g.id = r.guild_id "
+            + "FROM guild_stage_clear_record r INNER JOIN game_guild g ON g.id = r.guild_id "
         : "SELECT r.guild_id, '', r.stage_hash, r.stage_id, "
             + "r.best_duration_ms, r.players, r.achieved_at FROM guild_stage_clear_record r ";
-    String where = "";
-    if (filterByHash) {
-      where = "WHERE r.stage_hash=? ";
-    } else if (filterById) {
-      where = "WHERE r.stage_id=? ";
-    }
-    String sql = base + where + "ORDER BY r.best_duration_ms ASC, r.achieved_at ASC, r.guild_id ASC LIMIT 100";
+    String where = filterByHash ? "WHERE r.stage_hash=? " : "WHERE r.stage_id=? ";
+    String sql = base + where
+        + "ORDER BY r.best_duration_ms ASC, r.achieved_at ASC, r.guild_id ASC LIMIT 100";
     List<StageClearRankRow> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      if (filterByHash) {
-        ps.setInt(1, stageHashFilter);
-      } else if (filterById) {
-        ps.setString(1, stageIdFilter);
-      }
+      bindStageFilter(ps, 1, filterByHash, stageHash, stageId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           rows.add(readStageRow(rs));
@@ -154,6 +193,55 @@ public final class GuildRankStore {
       }
     }
     return rows;
+  }
+
+  private static StageClearRankPage queryFullGuildRank(
+      Connection conn, boolean hasGuild, boolean filterByHash, int stageHash, String stageId,
+      long myGuildId, List<StageClearRankRow> topRows) throws SQLException {
+    String join = hasGuild ? "INNER JOIN game_guild g ON g.id = r.guild_id " : "";
+    String stageCond = filterByHash ? "r.stage_hash=?" : "r.stage_id=?";
+    String selfSql = "SELECT r.best_duration_ms, r.achieved_at FROM guild_stage_clear_record r "
+        + join + "WHERE " + stageCond + " AND r.guild_id=? LIMIT 1";
+    long myDuration;
+    long myAchievedAt;
+    try (PreparedStatement ps = conn.prepareStatement(selfSql)) {
+      bindStageFilter(ps, 1, filterByHash, stageHash, stageId);
+      ps.setLong(2, myGuildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new StageClearRankPage(topRows, 0L, 0L);
+        }
+        myDuration = rs.getLong(1);
+        myAchievedAt = rs.getLong(2);
+      }
+    }
+    String rankSql = "SELECT COUNT(*) + 1 FROM guild_stage_clear_record r " + join
+        + "WHERE " + stageCond + " AND (r.best_duration_ms < ? "
+        + "OR (r.best_duration_ms = ? AND r.achieved_at < ?) "
+        + "OR (r.best_duration_ms = ? AND r.achieved_at = ? AND r.guild_id < ?))";
+    try (PreparedStatement ps = conn.prepareStatement(rankSql)) {
+      bindStageFilter(ps, 1, filterByHash, stageHash, stageId);
+      ps.setLong(2, myDuration);
+      ps.setLong(3, myDuration);
+      ps.setLong(4, myAchievedAt);
+      ps.setLong(5, myDuration);
+      ps.setLong(6, myAchievedAt);
+      ps.setLong(7, myGuildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        long rank = rs.next() ? rs.getLong(1) : 0L;
+        return new StageClearRankPage(topRows, rank, myDuration);
+      }
+    }
+  }
+
+  private static void bindStageFilter(
+      PreparedStatement ps, int index, boolean filterByHash, int stageHash, String stageId)
+      throws SQLException {
+    if (filterByHash) {
+      ps.setInt(index, stageHash);
+    } else {
+      ps.setString(index, stageId);
+    }
   }
 
   private static StageClearRankRow readStageRow(ResultSet rs) throws SQLException {
@@ -164,19 +252,30 @@ public final class GuildRankStore {
 
   public static List<MemberWarRankRow> loadMemberWeeklyWarRanks(
       Connection conn, String weekKey, long guildId) throws SQLException {
-    if (guildId <= 0L || !PvpMatchService.hasTable(conn, TABLE_WEEKLY_WAR)) {
+    if (guildId <= 0L || !PvpMatchService.hasTable(conn, TABLE_WEEKLY_WAR)
+        || !PvpMatchService.hasTable(conn, "guild_member")) {
       return List.of();
     }
-    String sql = "SELECT character_id, weekly_contribution_war_point FROM guild_member_weekly_war "
-        + "WHERE week_key=? AND guild_id=? "
-        + "ORDER BY weekly_contribution_war_point DESC, character_id ASC LIMIT 100";
+    boolean hasChar = PvpMatchService.hasTable(conn, "game_character");
+    String sql = hasChar
+        ? "SELECT w.character_id, w.weekly_contribution_war_point, COALESCE(c.name, '') "
+            + "FROM guild_member_weekly_war w "
+            + "INNER JOIN guild_member m ON m.guild_id = w.guild_id AND m.character_id = w.character_id "
+            + "INNER JOIN game_character c ON c.id = w.character_id AND c.delete_at IS NULL "
+            + "WHERE w.week_key=? AND w.guild_id=? "
+            + "ORDER BY w.weekly_contribution_war_point DESC, w.character_id ASC LIMIT 100"
+        : "SELECT w.character_id, w.weekly_contribution_war_point, '' "
+            + "FROM guild_member_weekly_war w "
+            + "INNER JOIN guild_member m ON m.guild_id = w.guild_id AND m.character_id = w.character_id "
+            + "WHERE w.week_key=? AND w.guild_id=? "
+            + "ORDER BY w.weekly_contribution_war_point DESC, w.character_id ASC LIMIT 100";
     List<MemberWarRankRow> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, weekKey);
       ps.setLong(2, guildId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          rows.add(new MemberWarRankRow(rs.getLong(1), rs.getLong(2)));
+          rows.add(new MemberWarRankRow(rs.getLong(1), rs.getLong(2), rs.getString(3)));
         }
       }
     }
