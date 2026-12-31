@@ -1,6 +1,6 @@
 /* 【模块职责】提供练功房秒伤/受击帧遥测、毫秒级配装快照切换、高价值词条防误分解与零重载重开令牌。
  * 【上游入口与下游输出】供游戏会话与管理端调用，返回防误拆保护判定、配装预设快照与 DPS 统计，支持 SQLite 持久化。
- * 【线程模型与不变量】按 characterId 隔离状态，内存缓存采用同步保护的有界 LRU；写库经 WriteTxn 提交，只读查询零 DDL。
+ * 【线程模型与不变量】纯内存重载按 characterId 使用同步有界 LRU，带 Connection 路径以数据库为单一真源；自动提交写库经 WriteTxn 锁内建表提交，外部事务直接复用，只读查询零 DDL。
  * 【安全修改指南（供人类与轻量 AI 阅读）】防误拆规则只收紧不放松，绝不绕过服务端装备归属校验或对只读库执行建表。
  */
 
@@ -118,17 +118,31 @@ public final class DojoAndQolService {
       throw new IllegalArgumentException("Non-negative nowMs required");
     }
     LoadoutPreset preset = buildValidatedPreset(characterId, slotIndex, name, items, skills);
+    if (conn.getAutoCommit()) {
+      try (var txn = WriteTxn.withFiveSecondWait(conn)) {
+        ensureSchema(conn);
+        upsertPreset(conn, characterId, slotIndex, preset, nowMs);
+        txn.commit();
+      }
+      return preset;
+    }
     ensureSchema(conn);
-    try (var txn = WriteTxn.withFiveSecondWait(conn);
-        var ps = conn.prepareStatement(
-            "INSERT INTO " + PRESET_TABLE
-                + "(character_id, slot_index, name, equipped_item_uids, skill_ids, updated_at_ms) "
-                + "VALUES (?, ?, ?, ?, ?, ?) "
-                + "ON CONFLICT(character_id, slot_index) DO UPDATE SET "
-                + "name = excluded.name, "
-                + "equipped_item_uids = excluded.equipped_item_uids, "
-                + "skill_ids = excluded.skill_ids, "
-                + "updated_at_ms = excluded.updated_at_ms")) {
+    upsertPreset(conn, characterId, slotIndex, preset, nowMs);
+    return preset;
+  }
+
+  private static void upsertPreset(
+      Connection conn, long characterId, int slotIndex, LoadoutPreset preset, long nowMs)
+      throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "INSERT INTO " + PRESET_TABLE
+            + "(character_id, slot_index, name, equipped_item_uids, skill_ids, updated_at_ms) "
+            + "VALUES (?, ?, ?, ?, ?, ?) "
+            + "ON CONFLICT(character_id, slot_index) DO UPDATE SET "
+            + "name = excluded.name, "
+            + "equipped_item_uids = excluded.equipped_item_uids, "
+            + "skill_ids = excluded.skill_ids, "
+            + "updated_at_ms = excluded.updated_at_ms")) {
       ps.setLong(1, characterId);
       ps.setInt(2, slotIndex);
       ps.setString(3, preset.name());
@@ -136,10 +150,7 @@ public final class DojoAndQolService {
       ps.setString(5, encodeInts(preset.skillIds()));
       ps.setLong(6, nowMs);
       ps.executeUpdate();
-      txn.commit();
     }
-    cachePreset(characterId, preset);
-    return preset;
   }
 
   public LoadoutPreset swapPreset(long characterId, int slotIndex) {
@@ -170,13 +181,11 @@ public final class DojoAndQolService {
         if (!rs.next()) {
           throw new IllegalArgumentException("Preset slot empty: " + slotIndex);
         }
-        LoadoutPreset preset = new LoadoutPreset(
+        return new LoadoutPreset(
             slotIndex,
             rs.getString(1),
             decodeLongs(rs.getString(2)),
             decodeInts(rs.getString(3)));
-        cachePreset(characterId, preset);
-        return preset;
       }
     }
   }
