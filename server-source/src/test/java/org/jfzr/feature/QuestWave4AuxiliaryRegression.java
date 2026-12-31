@@ -66,7 +66,10 @@ public final class QuestWave4AuxiliaryRegression {
   private void runAll() throws Exception {
     testFailurePushRoundTripCodecs();
     testRegetAcceptRewardPositiveAndNegative();
+    testRegetAcceptRewardPossessionAndDeficitGuards();
     testRequestAcceptingItemPositiveAndNegative();
+    testRequestAcceptingItemEligibilityAndFallbackGuards();
+    testNonDailyOnceCycleAndDailyCycleIdempotency();
     testDailyPvpRewardPositiveAndNegative();
     testDailyPvpFallbackWithoutHistoryTable();
     testTeleportToVillagePositiveAndNegative();
@@ -145,6 +148,173 @@ public final class QuestWave4AuxiliaryRegression {
         countRows("SELECT count(*) FROM p12_progression_state WHERE state_key LIKE 'quest_aux_%'")
             == 0,
         "zero quest_aux_* rows after 0x32B1");
+  }
+
+  private void testRegetAcceptRewardPossessionAndDeficitGuards() throws Exception {
+    Session s201 = offlineSession(201);
+    byte[] qAccepted = encodeWString("Q_REGET_OK");
+    // Verify one-time MAIN quest recorded ONCE cycle
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=201 AND quest_id='Q_REGET_OK' "
+                    + "AND event='REGET_ACCEPT' AND cycle='ONCE'")
+            == 1,
+        "one-time 0x32B1 recorded cycle='ONCE'");
+
+    // Clear prior receipt to simulate next-day or reset attempt while still holding 2x potion
+    executeSql(
+        "DELETE FROM character_quest_reward_event "
+            + "WHERE character_id=201 AND quest_id='Q_REGET_OK' AND event='REGET_ACCEPT'");
+    check(itemCount(201, "Quest_Accept_Potion") == 2, "201 still holds 2 Quest_Accept_Potion");
+    Map<String, Object> alreadyFull = invokeQuestAux(s201, OP_REGET_REWARD, qAccepted);
+    check(intVal(alreadyFull, "Result") == 1, "already-held 0x32B1 rejected even without receipt");
+    assertFailurePush1860(alreadyFull, "already-held 0x32B1 produces 0x1860");
+    check(
+        itemCount(201, "Quest_Accept_Potion") == 2,
+        "already-held 0x32B1 does not double inventory to 4");
+
+    // Partial deficit grant: character 205 holds 1 of 2 required Quest_Accept_Potion -> grants only 1
+    Session s205 = offlineSession(205);
+    executeSql(
+        "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+            + "VALUES(205,0,0,2001,0,'Quest_Accept_Potion',2,'NORMAL',0,1,0,3)");
+    executeSql(
+        "INSERT INTO character_quest(character_id,quest_id,state) "
+            + "VALUES(205,'Q_REGET_OK','ACCEPTED')");
+    Map<String, Object> deficitOk = invokeQuestAux(s205, OP_REGET_REWARD, qAccepted);
+    check(intVal(deficitOk, "Result") == 0, "partial deficit 0x32B1 succeeds");
+    check(
+        itemCount(205, "Quest_Accept_Potion") == 2,
+        "partial deficit 0x32B1 tops up to 2 (not 3)");
+  }
+
+  private void testRequestAcceptingItemEligibilityAndFallbackGuards() throws Exception {
+    Session s206 = offlineSession(206); // level 1 character
+    // 1. Level 1 character on COMPLETED level 70 quest with only AcceptReward.ItemsToGive
+    Map<String, Object> lv1Completed =
+        invokeQuestAux(s206, OP_ACCEPTING_ITEM, encodeWString("Q_LV70_COMPLETED_REWARD_ONLY"));
+    check(intVal(lv1Completed, "Result") == 1, "lv1 0x64AD on completed lv70 quest rejected");
+    Object rawPush = lv1Completed.get(QuestWave4AuxiliaryService.FAILURE_PUSH_PACKET_KEY);
+    check(rawPush instanceof Packet, "lv1 0x64AD emits 0x0CE1 failure push");
+    Map<String, Object> decoded =
+        P12BinaryWireCodec.decodeS2c(((Packet) rawPush).opcode(), ((Packet) rawPush).body());
+    int failType = ((Number) decoded.get("ResultType")).intValue();
+    check(
+        failType == QuestWave4AuxiliaryService.FAIL_INVALID_REQUEST
+            || failType == QuestWave4AuxiliaryService.FAIL_NO_ACCEPTING_ITEM,
+        "lv1 completed lv70 0x64AD failCode is FAIL_INVALID_REQUEST or FAIL_NO_ACCEPTING_ITEM");
+    check(
+        itemCount(206, "Quest_Accept_Potion") == 0,
+        "lv1 completed lv70 0x64AD grants 0 items");
+
+    // 2. Eligible level 50 character on quest with ONLY AcceptReward (no AcceptCondition.Items)
+    Session s205 = offlineSession(205);
+    Map<String, Object> noAcceptItem =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_REWARD_ONLY_NO_ACCEPT_ITEM"));
+    check(intVal(noAcceptItem, "Result") == 1, "0x64AD does not fallback to AcceptReward");
+    assertFailurePush0ce1(
+        noAcceptItem,
+        QuestWave4AuxiliaryService.FAIL_NO_ACCEPTING_ITEM,
+        "0x64AD without AcceptCondition.Items returns FAIL_NO_ACCEPTING_ITEM");
+    check(
+        itemCount(205, "Quest_Trigger_Scroll") == 0,
+        "0x64AD without AcceptCondition.Items grants 0 items");
+
+    // 3. Level 1 character on unaccepted level 70 quest WITH AcceptCondition.Items
+    Map<String, Object> lv1Low =
+        invokeQuestAux(s206, OP_ACCEPTING_ITEM, encodeWString("Q_LV70_ACCEPT_ITEM"));
+    check(intVal(lv1Low, "Result") == 1, "lv1 0x64AD on lv70 quest rejected");
+    assertFailurePush0ce1(
+        lv1Low,
+        QuestWave4AuxiliaryService.FAIL_INVALID_REQUEST,
+        "lv1 0x64AD on lv70 quest returns FAIL_INVALID_REQUEST");
+    check(itemCount(206, "Quest_Trigger_Scroll") == 0, "lv1 0x64AD grants 0 items");
+
+    // 4. Eligible level 50 character missing PrecedingQuests -> rejected, then succeeds after completion
+    Map<String, Object> missingPrior =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_NEEDS_PRIOR"));
+    check(intVal(missingPrior, "Result") == 1, "0x64AD without preceding quest rejected");
+    assertFailurePush0ce1(
+        missingPrior,
+        QuestWave4AuxiliaryService.FAIL_INVALID_REQUEST,
+        "0x64AD without preceding quest returns FAIL_INVALID_REQUEST");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 0, "missing prior 0x64AD grants 0 items");
+
+    executeSql(
+        "INSERT INTO character_quest(character_id,quest_id,state) "
+            + "VALUES(205,'Q_PRIOR_DONE','COMPLETED')");
+    Map<String, Object> withPrior =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_NEEDS_PRIOR"));
+    check(intVal(withPrior, "Result") == 0, "0x64AD with completed preceding quest succeeds");
+    check(itemCount(205, "Quest_Trigger_Scroll") == 1, "0x64AD with prior granted 1 scroll");
+
+    // 5. Exclusive quest active -> rejected
+    executeSql("DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Trigger_Scroll'");
+    Map<String, Object> exclusiveBlocked =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_EXCLUSIVE_BLOCKED"));
+    check(intVal(exclusiveBlocked, "Result") == 1, "0x64AD blocked by active InacceptableQuests");
+    assertFailurePush0ce1(
+        exclusiveBlocked,
+        QuestWave4AuxiliaryService.FAIL_INVALID_REQUEST,
+        "0x64AD exclusive quest returns FAIL_INVALID_REQUEST");
+
+    // 6. Class mismatch -> rejected (205 has class_id=1 -> WARRIOR, quest requires MAGE)
+    Map<String, Object> wrongClass =
+        invokeQuestAux(s205, OP_ACCEPTING_ITEM, encodeWString("Q_MAGE_ONLY"));
+    check(intVal(wrongClass, "Result") == 1, "0x64AD with wrong class rejected");
+    assertFailurePush0ce1(
+        wrongClass,
+        QuestWave4AuxiliaryService.FAIL_INVALID_REQUEST,
+        "0x64AD wrong class returns FAIL_INVALID_REQUEST");
+  }
+
+  private void testNonDailyOnceCycleAndDailyCycleIdempotency() throws Exception {
+    // Verify Q_ACCEPT_ITEM_OK (SUB, repeatCount=0) recorded cycle='ONCE'
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=203 AND quest_id='Q_ACCEPT_ITEM_OK' "
+                    + "AND event='ACCEPTING_ITEM' AND cycle='ONCE'")
+            == 1,
+        "one-time 0x64AD recorded cycle='ONCE'");
+
+    // Simulate cross-day attempt: even if a date-stamped receipt is also present, ONCE blocks re-claim
+    Session s203 = offlineSession(203);
+    executeSql("DELETE FROM character_inventory WHERE character_id=203 AND item_id='Quest_Trigger_Scroll'");
+    executeSql(
+        "INSERT OR IGNORE INTO character_quest_reward_event"
+            + "(character_id,quest_id,event,cycle,selected_item) "
+            + "VALUES(203,'Q_ACCEPT_ITEM_OK','ACCEPTING_ITEM','2020-01-01','')");
+    Map<String, Object> crossDayOnce =
+        invokeQuestAux(s203, OP_ACCEPTING_ITEM, encodeWString("Q_ACCEPT_ITEM_OK"));
+    check(intVal(crossDayOnce, "Result") == 1, "one-time 0x64AD stays blocked across days via ONCE");
+    assertFailurePush0ce1(
+        crossDayOnce,
+        QuestWave4AuxiliaryService.FAIL_ALREADY_CLAIMED,
+        "one-time 0x64AD cross-day returns FAIL_ALREADY_CLAIMED");
+
+    // Verify DAILY quest uses businessDay cycle and allows re-claim after aging cycle to yesterday
+    String today = DailyGrants.businessDay().toString();
+    String yesterday = DailyGrants.businessDay().minusDays(1).toString();
+    Map<String, Object> dailyOk =
+        invokeQuestAux(s203, OP_ACCEPTING_ITEM, encodeWString("Q_DAILY_ACCEPT_ITEM"));
+    check(intVal(dailyOk, "Result") == 0, "DAILY 0x64AD succeeds");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=203 AND quest_id='Q_DAILY_ACCEPT_ITEM' "
+                    + "AND event='ACCEPTING_ITEM' AND cycle='" + today + "'")
+            == 1,
+        "DAILY 0x64AD recorded businessDay cycle");
+    executeSql("DELETE FROM character_inventory WHERE character_id=203 AND item_id='Quest_Trigger_Scroll'");
+    executeSql(
+        "UPDATE character_quest_reward_event SET cycle='" + yesterday + "' "
+            + "WHERE character_id=203 AND quest_id='Q_DAILY_ACCEPT_ITEM' AND event='ACCEPTING_ITEM'");
+    Map<String, Object> dailyNextDay =
+        invokeQuestAux(s203, OP_ACCEPTING_ITEM, encodeWString("Q_DAILY_ACCEPT_ITEM"));
+    check(intVal(dailyNextDay, "Result") == 0, "DAILY 0x64AD succeeds on next business day");
   }
 
   private void testRequestAcceptingItemPositiveAndNegative() throws Exception {
@@ -562,6 +732,11 @@ public final class QuestWave4AuxiliaryRegression {
               + "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
               + "PRIMARY KEY(character_id, quest_id, event, cycle))");
       st.execute(
+          "CREATE TABLE IF NOT EXISTS ClassInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");
+      st.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1')");
+      st.execute("INSERT OR IGNORE INTO ClassInfo VALUES(2,'MAGE','2')");
+      st.execute(
           "CREATE TABLE IF NOT EXISTS pvp_match_history("
               + "match_id INTEGER PRIMARY KEY AUTOINCREMENT, room_serial INTEGER NOT NULL, "
               + "season_id INTEGER NOT NULL, mode TEXT NOT NULL, winner_id INTEGER NOT NULL, "
@@ -588,9 +763,13 @@ public final class QuestWave4AuxiliaryRegression {
       for (int id = 201; id <= 205; id++) {
         st.execute("INSERT INTO account(id,login,cash_point) VALUES(" + id + ",'q_user_" + id + "',0)");
         st.execute(
-            "INSERT INTO game_character(id,account_id,slot_index,name,level,gold) VALUES("
-                + id + "," + id + ",0,'QuestHero" + id + "',50,10000)");
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES("
+                + id + "," + id + ",0,'QuestHero" + id + "',1,50,10000)");
       }
+      st.execute("INSERT INTO account(id,login,cash_point) VALUES(206,'q_user_206',0)");
+      st.execute(
+          "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+              + "VALUES(206,206,0,'LowLvHero206',1,1,1000)");
       st.execute(
           "INSERT INTO quest_rule_definition VALUES('Q_REGET_OK','MAIN',10,"
               + "'<Quest><AcceptReward><ItemsToGive>"
@@ -612,11 +791,50 @@ public final class QuestWave4AuxiliaryRegression {
               + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
               + "</Items></AcceptCondition></Quest>','test')");
       st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_LV70_COMPLETED_REWARD_ONLY','MAIN',70,"
+              + "'<Quest><AcceptCondition><Level value=\"70,70\"/></AcceptCondition>"
+              + "<AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Quest_Accept_Potion\"/><value value=\"2\"/></Element>"
+              + "</ItemsToGive></AcceptReward></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_REWARD_ONLY_NO_ACCEPT_ITEM','SUB',10,"
+              + "'<Quest><AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</ItemsToGive></AcceptReward></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_LV70_ACCEPT_ITEM','SUB',70,"
+              + "'<Quest><AcceptCondition><Level value=\"70,70\"/><Items>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_NEEDS_PRIOR','SUB',10,"
+              + "'<Quest><AcceptCondition><PrecedingQuests><Element value=\"Q_PRIOR_DONE\"/></PrecedingQuests>"
+              + "<Items><Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_EXCLUSIVE_BLOCKED','SUB',10,"
+              + "'<Quest><AcceptCondition><InacceptableQuests><Element value=\"Q_REGET_OK\"/></InacceptableQuests>"
+              + "<Items><Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_MAGE_ONLY','SUB',10,"
+              + "'<Quest><AcceptCondition><Classes><Element value=\"MAGE\"/></Classes>"
+              + "<Items><Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_DAILY_ACCEPT_ITEM','DAILY',10,"
+              + "'<Quest><AcceptCondition><Items>"
+              + "<Element type=\"pair\"><key value=\"Quest_Trigger_Scroll\"/><value value=\"1\"/></Element>"
+              + "</Items></AcceptCondition></Quest>','test')");
+      st.execute(
           "INSERT INTO character_quest(character_id,quest_id,state) VALUES(201,'Q_REGET_OK','ACCEPTED')");
       st.execute(
           "INSERT INTO character_quest(character_id,quest_id,state) VALUES(201,'Q_NOT_ACCEPTED','AVAILABLE')");
       st.execute(
           "INSERT INTO character_quest(character_id,quest_id,state) VALUES(202,'Q_REGET_LIMIT','ACCEPTED')");
+      st.execute(
+          "INSERT INTO character_quest(character_id,quest_id,state) "
+              + "VALUES(206,'Q_LV70_COMPLETED_REWARD_ONLY','COMPLETED')");
     }
   }
 
