@@ -1152,7 +1152,7 @@ public final class P12EconomyService {
     if (opcode == OP_LUCKY_CHANGE_NUMBER) {
       return verifyWriteEnvelope(clientSession, packet, 4, 4);
     }
-    if (opcode == OP_LUCKY_FIX_AFFIX) {
+    if (opcode == OP_LUCKY_FIX_AFFIX || opcode == OP_LUCKY_REROLL_AFFIX) {
       byte[] body = verifyWriteEnvelope(clientSession, packet, 0, 4);
       return body != null && (body.length == 0 || body.length == 4) ? body : null;
     }
