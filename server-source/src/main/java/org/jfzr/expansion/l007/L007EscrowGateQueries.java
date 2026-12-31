@@ -59,6 +59,94 @@ final class L007EscrowGateQueries {
     }
   }
 
+  static int queryGrantedTileStones(Connection conn, long matchId, int charId)
+      throws SQLException {
+    if (matchId <= 0L || charId <= 0
+        || !hasTable(conn, "minigame_player")
+        || !hasColumn(conn, "minigame_player", "granted_tile_stones")) {
+      return 0;
+    }
+    String sql = "SELECT granted_tile_stones FROM minigame_player "
+        + "WHERE match_id=? AND character_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, matchId);
+      ps.setInt(2, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
+      }
+    }
+  }
+
+  static boolean hasManualActionEligibility(Connection conn, long matchId, int charId)
+      throws SQLException {
+    if (matchId <= 0L || charId <= 0 || !hasTable(conn, "minigame_round_log")) {
+      return true;
+    }
+    if (!isMatchTrackedInMainline(conn, matchId, charId)) {
+      return true;
+    }
+    String sql = "SELECT COUNT(*) FROM minigame_round_log "
+        + "WHERE match_id=? AND character_id=? AND is_auto_timeout=0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, matchId);
+      ps.setInt(2, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) > 0;
+      }
+    }
+  }
+
+  private static boolean isMatchTrackedInMainline(Connection conn, long matchId, int charId)
+      throws SQLException {
+    if (hasTable(conn, "minigame_match")
+        && existsBySingleLong(conn, "SELECT 1 FROM minigame_match WHERE match_id=? LIMIT 1", matchId)) {
+      return true;
+    }
+    if (hasTable(conn, "minigame_player")
+        && existsByMatchAndChar(
+            conn, "SELECT 1 FROM minigame_player WHERE match_id=? AND character_id=? LIMIT 1",
+            matchId, charId)) {
+      return true;
+    }
+    return existsBySingleLong(
+        conn, "SELECT 1 FROM minigame_round_log WHERE match_id=? LIMIT 1", matchId);
+  }
+
+  private static boolean existsBySingleLong(Connection conn, String sql, long param)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, param);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean existsByMatchAndChar(
+      Connection conn, String sql, long matchId, int charId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, matchId);
+      ps.setInt(2, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasColumn(Connection conn, String tableName, String columnName)
+      throws SQLException {
+    String sql = "PRAGMA table_info(" + tableName + ")";
+    try (PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
   static boolean hasTable(Connection conn, String tableName) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {

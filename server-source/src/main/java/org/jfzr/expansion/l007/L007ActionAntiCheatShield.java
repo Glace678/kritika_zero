@@ -10,9 +10,14 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.PacketReader;
@@ -32,6 +37,8 @@ public final class L007ActionAntiCheatShield {
   public static final long DEFAULT_MIN_ACTION_INTERVAL_MS = 400L;
   public static final long DEFAULT_WINDOW_MS = 10_000L;
   public static final int DEFAULT_WINDOW_MAX_REQUESTS = 10;
+  public static final int DEFAULT_MAX_RATE_BUCKETS = 16_384;
+  public static final long DEFAULT_BUCKET_IDLE_TTL_MS = 10L * 60L * 1000L;
 
   public enum RejectReason {
     NONE,
@@ -63,6 +70,7 @@ public final class L007ActionAntiCheatShield {
 
   private static final class CharacterRateBucket {
     long lastActionMs = Long.MIN_VALUE;
+    volatile long lastAccessMs = Long.MIN_VALUE;
     final Deque<Long> windowTimestamps = new ArrayDeque<>();
   }
 
@@ -72,13 +80,18 @@ public final class L007ActionAntiCheatShield {
   private final long minActionIntervalMs;
   private final long windowMs;
   private final int windowMaxRequests;
+  private final int maxRateBuckets;
+  private final long bucketIdleTtlMs;
+  private final Object evictionLock = new Object();
+  private final AtomicLong lastSweepMs = new AtomicLong(Long.MIN_VALUE);
   private final ConcurrentHashMap<Integer, Long> activeMatchIndex = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<Integer, CharacterRateBucket> rateBuckets =
       new ConcurrentHashMap<>();
 
   public L007ActionAntiCheatShield() {
     this(new SecureRandom(), DEFAULT_MIN_ACTION_INTERVAL_MS,
-        DEFAULT_WINDOW_MS, DEFAULT_WINDOW_MAX_REQUESTS);
+        DEFAULT_WINDOW_MS, DEFAULT_WINDOW_MAX_REQUESTS,
+        DEFAULT_MAX_RATE_BUCKETS, DEFAULT_BUCKET_IDLE_TTL_MS);
   }
 
   public L007ActionAntiCheatShield(
@@ -86,10 +99,27 @@ public final class L007ActionAntiCheatShield {
       long minActionIntervalMs,
       long windowMs,
       int windowMaxRequests) {
+    this(diceRng, minActionIntervalMs, windowMs, windowMaxRequests,
+        DEFAULT_MAX_RATE_BUCKETS, DEFAULT_BUCKET_IDLE_TTL_MS);
+  }
+
+  public L007ActionAntiCheatShield(
+      RandomGenerator diceRng,
+      long minActionIntervalMs,
+      long windowMs,
+      int windowMaxRequests,
+      int maxRateBuckets,
+      long bucketIdleTtlMs) {
     this.diceRng = diceRng == null ? new SecureRandom() : diceRng;
     this.minActionIntervalMs = Math.max(0L, minActionIntervalMs);
     this.windowMs = Math.max(1L, windowMs);
     this.windowMaxRequests = Math.max(1, windowMaxRequests);
+    this.maxRateBuckets = Math.max(1, maxRateBuckets);
+    this.bucketIdleTtlMs = Math.max(1L, bucketIdleTtlMs);
+  }
+
+  public int rateBucketSize() {
+    return rateBuckets.size();
   }
 
   public static L007ActionAntiCheatShield shared() {
@@ -213,10 +243,15 @@ public final class L007ActionAntiCheatShield {
   }
 
   private ShieldDecision checkRateLimit(int characterId, int opcode, long nowMillis) {
+    maybeSweepExpiredBuckets(nowMillis);
+    if (!rateBuckets.containsKey(characterId) && rateBuckets.size() >= maxRateBuckets) {
+      enforceBucketCapacity(nowMillis);
+    }
     CharacterRateBucket bucket = rateBuckets.computeIfAbsent(
         characterId, ignored -> new CharacterRateBucket());
     synchronized (bucket) {
-      if (opcode == OP_ACTION && bucket.lastActionMs != Long.MIN_VALUE) {
+      bucket.lastAccessMs = nowMillis;
+      if (GUARDED_OPCODES.contains(opcode) && bucket.lastActionMs != Long.MIN_VALUE) {
         long elapsed = nowMillis - bucket.lastActionMs;
         if (elapsed < minActionIntervalMs) {
           return ShieldDecision.reject(
@@ -233,23 +268,69 @@ public final class L007ActionAntiCheatShield {
             RejectReason.RATE_LIMIT_EXCEEDED, "windowCount=" + bucket.windowTimestamps.size());
       }
       bucket.windowTimestamps.addLast(nowMillis);
-      if (opcode == OP_ACTION) {
+      if (GUARDED_OPCODES.contains(opcode)) {
         bucket.lastActionMs = nowMillis;
       }
       return ShieldDecision.allow(0L, 0);
     }
   }
 
+  private void maybeSweepExpiredBuckets(long nowMillis) {
+    long prev = lastSweepMs.get();
+    long interval = Math.min(bucketIdleTtlMs, 60_000L);
+    if (prev != Long.MIN_VALUE && nowMillis - prev < interval) {
+      return;
+    }
+    if (lastSweepMs.compareAndSet(prev, nowMillis)) {
+      evictExpiredBuckets(nowMillis);
+    }
+  }
+
+  private void enforceBucketCapacity(long nowMillis) {
+    synchronized (evictionLock) {
+      if (rateBuckets.size() < maxRateBuckets) {
+        return;
+      }
+      evictExpiredBuckets(nowMillis);
+      if (rateBuckets.size() < maxRateBuckets) {
+        return;
+      }
+      int evictBatch = Math.max(1, maxRateBuckets / 16);
+      int targetSize = Math.max(0, maxRateBuckets - evictBatch);
+      evictOldestBuckets(targetSize);
+    }
+  }
+
+  private void evictExpiredBuckets(long nowMillis) {
+    rateBuckets.entrySet().removeIf(entry -> {
+      long lastAccess = entry.getValue().lastAccessMs;
+      return lastAccess != Long.MIN_VALUE && nowMillis - lastAccess >= bucketIdleTtlMs;
+    });
+  }
+
+  private void evictOldestBuckets(int targetSize) {
+    List<Map.Entry<Integer, Long>> snapshot = new ArrayList<>(rateBuckets.size());
+    for (Map.Entry<Integer, CharacterRateBucket> entry : rateBuckets.entrySet()) {
+      snapshot.add(Map.entry(entry.getKey(), entry.getValue().lastAccessMs));
+    }
+    snapshot.sort(Comparator.comparingLong(Map.Entry::getValue));
+    for (Map.Entry<Integer, Long> victim : snapshot) {
+      if (rateBuckets.size() <= targetSize) {
+        break;
+      }
+      rateBuckets.remove(victim.getKey());
+    }
+  }
+
   public long resolveActiveMatchReadOnly(P12WaveStateDao dao, int characterId) {
-    if (characterId <= 0) {
+    if (characterId <= 0 || dao == null) {
       return 0L;
     }
     Long cached = activeMatchIndex.get(characterId);
     if (cached != null && cached > 0L) {
-      return cached;
-    }
-    if (dao == null) {
-      return 0L;
+      long verified = dao.runRead(conn -> verifyOrRefreshActiveMatch(conn, characterId, cached));
+      syncActiveMatchCache(characterId, cached, verified);
+      return verified;
     }
     long matchId = dao.runRead(conn -> queryActiveMatchId(conn, characterId));
     if (matchId > 0L) {
@@ -258,12 +339,48 @@ public final class L007ActionAntiCheatShield {
     return matchId;
   }
 
+  private void syncActiveMatchCache(int characterId, long cachedMatchId, long verifiedMatchId) {
+    if (verifiedMatchId == cachedMatchId) {
+      return;
+    }
+    if (verifiedMatchId > 0L) {
+      activeMatchIndex.put(characterId, verifiedMatchId);
+      return;
+    }
+    activeMatchIndex.remove(characterId, cachedMatchId);
+  }
+
+  private static long verifyOrRefreshActiveMatch(
+      Connection conn, int characterId, long cachedMatchId) throws SQLException {
+    if (isMatchPlayingForCharacter(conn, cachedMatchId, characterId)) {
+      return cachedMatchId;
+    }
+    return queryActiveMatchId(conn, characterId);
+  }
+
+  private static boolean isMatchPlayingForCharacter(
+      Connection conn, long matchId, int characterId) throws SQLException {
+    if (!hasTable(conn, "minigame_match") || !hasTable(conn, "minigame_player")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM minigame_match m JOIN minigame_player p "
+        + "ON p.match_id=m.match_id WHERE m.match_id=? AND p.character_id=? "
+        + "AND m.state='PLAYING' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, matchId);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   private static long queryActiveMatchId(Connection conn, int characterId) throws SQLException {
     if (!hasTable(conn, "minigame_match") || !hasTable(conn, "minigame_player")) {
       return 0L;
     }
     String sql = "SELECT m.match_id FROM minigame_match m JOIN minigame_player p "
-        + "ON p.match_id=m.match_id WHERE p.character_id=? AND m.state<>'ENDED' "
+        + "ON p.match_id=m.match_id WHERE p.character_id=? AND m.state='PLAYING' "
         + "ORDER BY m.match_id DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
