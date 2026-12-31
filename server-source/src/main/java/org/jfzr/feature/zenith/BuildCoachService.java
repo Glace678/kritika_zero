@@ -68,13 +68,19 @@ public final class BuildCoachService {
       throws SQLException {
     GuideDocument.require(rule != null, "valid archetype rule required");
     GuideDocument.require(catalog != null, "stock build catalog required");
+    Set<String> normalizedItems =
+        BuildcraftSynergyService.normalizeIds(
+            equippedItems, BuildcraftSynergyService.MAX_EQUIPPED_ITEMS, "equippedItems");
+    Set<String> normalizedSkills =
+        BuildcraftSynergyService.normalizeIds(
+            equippedSkills, BuildcraftSynergyService.MAX_EQUIPPED_SKILLS, "equippedSkills");
     GuideDocument.require(
         BuildcraftSynergyService.isValidNativeId(role) && catalog.isClassRegistered(role),
         "unknown or ambiguous original class");
     GuideDocument.require(characterLevel >= 1 && characterLevel <= 150, "invalid character level");
     Set<String> authItems =
-        catalog.filterAuthoritativeItemsForClass(role, characterLevel, equippedItems);
-    Set<String> authSkills = catalog.filterAuthoritativeSkillsForClass(role, equippedSkills);
+        catalog.filterAuthoritativeItemsForClass(role, characterLevel, normalizedItems);
+    Set<String> authSkills = catalog.filterAuthoritativeSkillsForClass(role, normalizedSkills);
     boolean classMatched =
         rule.requiredClassId() == null || rule.requiredClassId().equals(role);
     return buildDiagnosis(rule, authItems, authSkills, classMatched);
