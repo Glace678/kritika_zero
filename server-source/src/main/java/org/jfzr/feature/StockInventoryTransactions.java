@@ -59,15 +59,21 @@ final class StockInventoryTransactions {
       throws SQLException {
     boolean hasItemInfo = TradeModels.tableExists(connection, "ItemInfo");
     boolean hasExpireTime = TradeModels.columnExists(connection, "character_inventory", "expire_time");
+    boolean hasIsBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
+    boolean hasEnhanceLevel = TradeModels.columnExists(connection, "character_inventory", "enhance_level");
     String filter = withTab ? "AND v.tab=? " : "";
     String expireCol = hasExpireTime ? ",v.expire_time" : ",NULL";
     String itemCols = hasItemInfo ? ",i.BindType,i.InventoryTab" : ",NULL,NULL";
+    String isBoundCol = hasIsBound ? ",COALESCE(v.is_bound,0)" : ",0";
+    String enhanceCol = hasEnhanceLevel ? ",COALESCE(v.enhance_level,0)" : ",0";
     String joinItemInfo =
         hasItemInfo ? "LEFT JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id " : "";
     String sql =
         "SELECT v.id,v.item_serial,COALESCE(v.item_serial_hi,0)"
             + expireCol
             + itemCols
+            + isBoundCol
+            + enhanceCol
             + " FROM character_inventory v "
             + joinItemInfo
             + "WHERE v.character_id=? "
@@ -102,7 +108,14 @@ final class StockInventoryTransactions {
         return false;
       }
     }
-    return !hasItemInfo || TradeModels.isTradable(rows.getString(5), rows.getString(6));
+    String bindType = rows.getString(5);
+    String inventoryTab = rows.getString(6);
+    boolean instanceBound =
+        TradeModels.isInstanceBoundForTrade(bindType, rows.getInt(7), rows.getInt(8));
+    if (instanceBound) {
+      return false;
+    }
+    return !hasItemInfo || TradeModels.isTradable(bindType, inventoryTab, instanceBound);
   }
 
   private static long readInventoryUid(ResultSet rows) throws SQLException {
