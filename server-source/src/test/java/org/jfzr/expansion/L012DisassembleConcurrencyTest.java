@@ -16,6 +16,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.LoginProtocolMigration;
+import org.jfzr.expansion.l012.L012AccountPointLedger;
+import org.jfzr.expansion.l012.L012AccountPointLedger.PointBalance;
 import org.jfzr.expansion.l012.L012CardDisassembleGuard;
 import org.jfzr.expansion.l012.L012CardProtocolRouter;
 import org.jfzr.feature.Phase9Endgame;
@@ -149,6 +152,7 @@ public final class L012DisassembleConcurrencyTest {
         "reject out-of-bounds gradeIndex");
     check(readPoints(db, 101L) == pointsBefore, "invalid inputs must not change points");
 
+    long goldPointsBefore = readGoldPoints(db, 1L);
     execSql(
         db,
         "INSERT OR REPLACE INTO account_login_card(account_id,card_id,count,level,win_count)"
@@ -163,7 +167,7 @@ public final class L012DisassembleConcurrencyTest {
         scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Batch_B'")
             == 1,
         "0xF3B8 keeps count=1 for Card_Batch_B");
-    check(readPoints(db, 101L) == pointsBefore + 3, "0xF3B8 grants 3 points");
+    check(readGoldPoints(db, 1L) == goldPointsBefore + 3, "0xF3B8 RARE grants 3 gold points");
 
     rejects(
         () -> L012CardProtocolRouter.dispatch(db, 101L, wireRequest(0xF3B8, 3), root),
@@ -177,7 +181,7 @@ public final class L012DisassembleConcurrencyTest {
             + " VALUES(1,'Card_Rollback',3,0)");
     execSql(
         db,
-        "CREATE TRIGGER abort_l012_points BEFORE UPDATE ON p9_traits"
+        "CREATE TRIGGER abort_l012_points BEFORE UPDATE ON account_login_profile"
             + " BEGIN SELECT RAISE(ABORT,'simulated points failure'); END");
     try {
       rejects(
@@ -197,8 +201,8 @@ public final class L012DisassembleConcurrencyTest {
       throws Exception {
     ExecutorService pool = Executors.newFixedThreadPool(2);
     try {
-      runConcurrentScenario(db, root, pool, "Card_Race_Lv0", 2, 0, 1, 1, 50);
-      runConcurrentScenario(db, root, pool, "Card_Race_Lv1", 3, 1, 2, 2, 50);
+      runConcurrentScenario(db, root, pool, "Card_Race_Lv0", 2, 0, 1, 1, 1, 50);
+      runConcurrentScenario(db, root, pool, "Card_Race_Lv1", 3, 1, 2, 2, 5, 50);
     } finally {
       pool.shutdownNow();
     }
@@ -213,6 +217,7 @@ public final class L012DisassembleConcurrencyTest {
       int initialLevel,
       int upgradeConsume,
       int disassembleCount,
+      int yieldPerCard,
       int rounds)
       throws Exception {
     int upgradeWins = 0;
@@ -305,7 +310,7 @@ public final class L012DisassembleConcurrencyTest {
       } else {
         disassembleWins++;
         check(
-            finalLevel == initialLevel && pointsDelta == disassembleCount,
+            finalLevel == initialLevel && pointsDelta == (long) disassembleCount * yieldPerCard,
             "round " + round + " disassemble winner must keep level and grant exact points");
       }
     }
@@ -351,9 +356,11 @@ public final class L012DisassembleConcurrencyTest {
             + " win_count INTEGER NOT NULL DEFAULT 0, draw_count INTEGER NOT NULL DEFAULT 0,"
             + " lose_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,card_id))");
     execSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
+    LoginProtocolMigration.apply(db, "local-world");
     Phase9Endgame.install(db);
     execSql(db, "INSERT INTO account VALUES (1,'alice')");
     execSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000)");
+    execSql(db, "INSERT OR IGNORE INTO account_login_profile(account_id) VALUES (1)");
     execSql(
         db,
         "INSERT INTO RandomCardInfo VALUES"
@@ -367,11 +374,12 @@ public final class L012DisassembleConcurrencyTest {
   }
 
   private static long readPoints(Database db, long ownerCharacterId) throws Exception {
-    return scalar(
-        db,
-        "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner="
-            + ownerCharacterId
-            + " AND k='points'");
+    PointBalance balance = L012AccountPointLedger.readBalanceForCharacter(db, ownerCharacterId);
+    return balance.normalPoint();
+  }
+
+  private static long readGoldPoints(Database db, long accountId) throws Exception {
+    return L012AccountPointLedger.readBalance(db, accountId).goldPoint();
   }
 
   private static long scalar(Database db, String sql) throws Exception {

@@ -80,6 +80,32 @@ public final class L012UseCardItemHandler {
         db, accountId, characterId, slotIndex, DEFAULT_CARD_ITEM_TAB, count, ctx, session);
   }
 
+  /** In-transaction result for 0x4FBB before post-commit sync hook runs. */
+  public record UseCardTxnResult(String itemId, String resolvedCardId, int count) {}
+
+  /** Executes {@code 0x4FBB} inside an existing write transaction without post-commit sync. */
+  public static UseCardTxnResult useCardItemInTxn(
+      Connection connection,
+      long accountId,
+      long characterId,
+      int slotIndex,
+      int tab,
+      int count,
+      Instant nowUtc)
+      throws SQLException {
+    if (connection == null) {
+      throw new IllegalArgumentException("Connection must not be null for 0x4FBB");
+    }
+    validateOwnerAndBounds(accountId, characterId, slotIndex, count);
+    Instant effectiveNow = nowUtc == null ? Instant.now() : nowUtc;
+    InventorySlotRow chosen = loadUniqueInventorySlot(connection, characterId, slotIndex, tab, count);
+    validateNotExpired(chosen.expireTime(), effectiveNow);
+    String resolvedCardId = resolveTargetCardId(connection, chosen.itemId());
+    consumeInventoryStack(connection, chosen.rowId(), characterId, count);
+    mintCard(connection, accountId, resolvedCardId, count);
+    return new UseCardTxnResult(chosen.itemId(), resolvedCardId, count);
+  }
+
   /** Executes {@code 0x4FBB} atomically with expiration guard, ItemInfo mapping, and post-sync. */
   public UseCardResult useCardItem(
       Database db,
@@ -91,27 +117,25 @@ public final class L012UseCardItemHandler {
       GameContext ctx,
       Session session)
       throws SQLException {
-    validateInputs(db, accountId, characterId, slotIndex, count);
+    if (db == null) {
+      throw new IllegalArgumentException("Invalid database or owner identifiers for 0x4FBB");
+    }
+    validateOwnerAndBounds(accountId, characterId, slotIndex, count);
     Instant nowUtc = clock.instant();
-    InventorySlotRow chosen;
-    String resolvedCardId;
+    UseCardTxnResult txnResult;
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
-      chosen = loadUniqueInventorySlot(connection, characterId, slotIndex, tab, count);
-      validateNotExpired(chosen.expireTime(), nowUtc);
-      resolvedCardId = resolveTargetCardId(connection, chosen.itemId());
-      consumeInventoryStack(connection, chosen.rowId(), characterId, count);
-      mintCard(connection, accountId, resolvedCardId, count);
+      txnResult = useCardItemInTxn(connection, accountId, characterId, slotIndex, tab, count, nowUtc);
       tx.commit();
     }
     L012CardSyncAndCacheHook.SyncOutcome outcome =
         syncHook.onCardWriteCommitted(accountId, OPCODE_USE_CARD_ITEM, true, ctx, session);
-    return new UseCardResult(chosen.itemId(), resolvedCardId, count, outcome);
+    return new UseCardResult(txnResult.itemId(), txnResult.resolvedCardId(), count, outcome);
   }
 
-  private static void validateInputs(
-      Database db, long accountId, long characterId, int slotIndex, int count) {
-    if (db == null || accountId <= 0 || characterId <= 0) {
+  private static void validateOwnerAndBounds(
+      long accountId, long characterId, int slotIndex, int count) {
+    if (accountId <= 0 || characterId <= 0) {
       throw new IllegalArgumentException("Invalid database or owner identifiers for 0x4FBB");
     }
     if (slotIndex < 0 || slotIndex >= MAX_SLOT_EXCLUSIVE) {

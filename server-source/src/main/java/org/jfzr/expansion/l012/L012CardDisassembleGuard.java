@@ -1,9 +1,10 @@
-// 【模块职责】统一 0x9510 单卡分解、0xF3B8 批量分解与 0x544F 升星的底卡保底守卫与原子事务扣减。
-// 【上下游】由 L012CardProtocolRouter 或测试入口调用；读写 account_login_card、p9_traits 与 p9_card_deck_summary。
+// 【模块职责】统一 0x9510 单卡分解、0xF3B8 批量分解与 0x544F 升星的底卡保底守卫、三轨入账与原子事务扣减。
+// 【上下游】由 L012CardProtocolRouter 或测试入口调用；读写 account_login_card、account_login_profile 与 p9_card_deck_summary。
 // 【线程模型与不变量】所有写路径在 WriteTxn(BEGIN IMMEDIATE) 串行写锁内执行；始终强制 count>n 保留至少 1 张图鉴底卡，禁止归零 DELETE。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更后执行 L012DisassembleConcurrencyTest 与 LoopG07CollectionSoulRegression。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更后执行 L012DisassembleConcurrencyTest 与 L012EndToEndClosureTest。
 package org.jfzr.expansion.l012;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -66,6 +67,9 @@ public final class L012CardDisassembleGuard {
         requestedCount >= 1 && requestedCount <= MAX_SINGLE_OPERATION_COUNT,
         "Disassemble count out of range");
 
+    String grade = L012CardCatalog.findCardGrade(connection, cardId);
+    L012CardEconomyGuard.GradeRule rule = guardFor(resourceRoot).ruleForGrade(grade);
+
     // 无论目标卡是否已装配，统一强制 count > requestedCount（至少保留 1 张图鉴底卡），彻底移除归零 DELETE。
     int updated =
         exec(
@@ -78,7 +82,8 @@ public final class L012CardDisassembleGuard {
             requestedCount);
     require(updated == 1, "Insufficient duplicate cards to preserve base copy");
 
-    creditPoints(connection, ownerCharacterId, requestedCount);
+    int yield = Math.multiplyExact(rule.disassembleYield(), requestedCount);
+    L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), yield);
     refreshDeckSummaryIfPresent(connection, accountId, resourceRoot);
     return requestedCount;
   }
@@ -109,6 +114,7 @@ public final class L012CardDisassembleGuard {
     require(gradeIndex >= 0 && gradeIndex < CARD_GRADES.length, "Invalid card grade index");
 
     String grade = CARD_GRADES[gradeIndex];
+    L012CardEconomyGuard.GradeRule rule = guardFor(resourceRoot).ruleForGrade(grade);
     int totalExcess = sumExcessCopies(connection, accountId, grade);
     require(totalExcess > 0, "No duplicate cards available for batch disassemble");
 
@@ -118,7 +124,8 @@ public final class L012CardDisassembleGuard {
             + " AND card_id IN(SELECT Id FROM RandomCardInfo WHERE Grade=?)",
         accountId,
         grade);
-    creditPoints(connection, ownerCharacterId, totalExcess);
+    int yield = Math.multiplyExact(rule.disassembleYield(), totalExcess);
+    L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), yield);
     refreshDeckSummaryIfPresent(connection, accountId, resourceRoot);
     return totalExcess;
   }
@@ -179,18 +186,14 @@ public final class L012CardDisassembleGuard {
     return total;
   }
 
-  private static void creditPoints(Connection connection, long ownerCharacterId, int delta)
-      throws SQLException {
-    require(delta > 0, "Points delta must be positive");
-    exec(
-        connection,
-        "INSERT INTO p9_traits(owner,k,v) VALUES(?,'points',?)"
-            + " ON CONFLICT(owner,k) DO UPDATE SET v=v+excluded.v",
-        ownerCharacterId,
-        delta);
+  private static L012CardEconomyGuard guardFor(String resourceRoot) {
+    if (resourceRoot == null || resourceRoot.isBlank()) {
+      return L012CardEconomyGuard.defaultGuard();
+    }
+    return L012CardEconomyGuard.fromResourceRoot(Path.of(resourceRoot));
   }
 
-  private static void refreshDeckSummaryIfPresent(
+  static void refreshDeckSummaryIfPresent(
       Connection connection, long accountId, String resourceRoot) throws SQLException {
     if (!tableExists(connection, "p9_card_deck_slot")
         || !tableExists(connection, "p9_card_deck_summary")) {

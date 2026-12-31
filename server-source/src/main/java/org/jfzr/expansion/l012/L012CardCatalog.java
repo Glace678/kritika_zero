@@ -10,12 +10,13 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Random;
+import java.util.random.RandomGenerator;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.jfzr.expansion.l012.L012AccountPointLedger.PointTrack;
 import org.jfzr.expansion.l012.L012CardEconomyGuard.GradeRule;
@@ -26,7 +27,7 @@ import org.w3c.dom.NodeList;
 
 /** Read-only grade rule catalog and card SQL helpers for {@link L012CardEconomyGuard}. */
 final class L012CardCatalog {
-  record PendingCard(long cardHash, int redrawCount) {}
+  record PendingCard(long cardHash, String expirationTime, int redrawCount) {}
 
   private L012CardCatalog() {}
 
@@ -84,19 +85,26 @@ final class L012CardCatalog {
     target.put(grade, new GradeRule(grade, track, yield, redraw, make, makeRandom));
   }
 
-  static PendingCard loadPendingCard(Connection connection, long accountId, long oidCard)
-      throws SQLException {
+  static PendingCard loadPendingCard(
+      Connection connection, long accountId, long oidCard, Instant now) throws SQLException {
+    String nowIso = L012CardExpirationCodec.formatUtcIso(now);
     String sql =
-        "SELECT card_hash, redraw_count FROM account_login_redraw_card"
-            + " WHERE account_id=? AND oid_card=? AND expiration_time IS NULL";
+        "SELECT card_hash, expiration_time, redraw_count FROM account_login_redraw_card"
+            + " WHERE account_id=? AND oid_card=? AND "
+            + L012CardExpirationCodec.SQL_ACTIVE_FILTER;
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, accountId);
       ps.setLong(2, oidCard);
+      ps.setString(3, nowIso);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new IllegalArgumentException("Pending redraw card not found: " + oidCard);
         }
-        return new PendingCard(rs.getLong(1), rs.getInt(2));
+        String rawExpiration = rs.getString(2);
+        if (!L012CardExpirationCodec.isActive(rawExpiration, now)) {
+          throw new IllegalArgumentException("Pending redraw card expired: " + oidCard);
+        }
+        return new PendingCard(Integer.toUnsignedLong(rs.getInt(1)), rawExpiration, rs.getInt(3));
       }
     }
   }
@@ -135,7 +143,11 @@ final class L012CardCatalog {
   }
 
   static String pickSameGradeCard(
-      Map<String, String> cardGrades, String grade, String excludeCardId, Random rng) {
+      Map<String, String> cardGrades,
+      String grade,
+      String excludeCardId,
+      RandomGenerator rng,
+      boolean requireAlternative) {
     List<String> allInGrade = new ArrayList<>();
     List<String> alternatives = new ArrayList<>();
     for (Map.Entry<String, String> entry : cardGrades.entrySet()) {
@@ -149,6 +161,10 @@ final class L012CardCatalog {
     }
     if (allInGrade.isEmpty()) {
       throw new IllegalStateException("No cards configured in RandomCardInfo for grade " + grade);
+    }
+    if (requireAlternative && alternatives.isEmpty()) {
+      throw new IllegalStateException(
+          "No alternative card available in RandomCardInfo for grade " + grade);
     }
     List<String> pool = alternatives.isEmpty() ? allInGrade : alternatives;
     return pool.get(rng.nextInt(pool.size()));
@@ -172,16 +188,24 @@ final class L012CardCatalog {
   }
 
   static int updateRedrawRow(
-      Connection connection, long accountId, long oidCard, long newHash, int maxRedraw)
+      Connection connection,
+      long accountId,
+      long oidCard,
+      long newHash,
+      int maxRedraw,
+      Instant now)
       throws SQLException {
+    String nowIso = L012CardExpirationCodec.formatUtcIso(now);
     String sql =
         "UPDATE account_login_redraw_card SET card_hash=?, redraw_count=redraw_count+1"
-            + " WHERE account_id=? AND oid_card=? AND redraw_count<? AND expiration_time IS NULL";
+            + " WHERE account_id=? AND oid_card=? AND redraw_count<? AND "
+            + L012CardExpirationCodec.SQL_ACTIVE_FILTER;
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, newHash);
       ps.setLong(2, accountId);
       ps.setLong(3, oidCard);
       ps.setInt(4, maxRedraw);
+      ps.setString(5, nowIso);
       return ps.executeUpdate();
     }
   }
@@ -201,26 +225,16 @@ final class L012CardCatalog {
 
   static void decrementOwnedCard(Connection connection, long accountId, String cardId, int count)
       throws SQLException {
-    boolean equipped = isCardEquipped(connection, accountId, cardId);
-    String guard = equipped ? " AND count>?" : " AND count>=?";
+    // INV-06: 无论卡牌是否装配，统一强制 count > count，保留至少 1 张底卡且禁止归零 DELETE。
     String sql =
-        "UPDATE account_login_card SET count=count-? WHERE account_id=? AND card_id=?" + guard;
+        "UPDATE account_login_card SET count=count-? WHERE account_id=? AND card_id=? AND count>?";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, count);
       ps.setLong(2, accountId);
       ps.setString(3, cardId);
       ps.setInt(4, count);
       if (ps.executeUpdate() != 1) {
-        throw new IllegalStateException("Insufficient owned cards to disassemble: " + cardId);
-      }
-    }
-    if (!equipped) {
-      try (PreparedStatement del =
-          connection.prepareStatement(
-              "DELETE FROM account_login_card WHERE account_id=? AND card_id=? AND count=0")) {
-        del.setLong(1, accountId);
-        del.setString(2, cardId);
-        del.executeUpdate();
+        throw new IllegalStateException("Insufficient owned cards to preserve base copy: " + cardId);
       }
     }
   }
@@ -255,18 +269,66 @@ final class L012CardCatalog {
     }
   }
 
-  private static boolean isCardEquipped(Connection connection, long accountId, String cardId)
-      throws SQLException {
-    if (!L012AccountPointLedger.tableExists(connection, "p9_card_deck_slot")) {
-      return false;
+  static List<String> loadStrictGradePool(Connection connection, String grade) throws SQLException {
+    String normalized = grade == null ? "" : grade.trim().toUpperCase(Locale.ROOT);
+    if (normalized.isEmpty()) {
+      throw new IllegalArgumentException("Card grade must not be blank");
     }
-    try (PreparedStatement ps =
-        connection.prepareStatement(
-            "SELECT count(*) FROM p9_card_deck_slot WHERE account_id=? AND card_id=?")) {
-      ps.setLong(1, accountId);
-      ps.setString(2, cardId);
+    String sql = "SELECT DISTINCT Id FROM RandomCardInfo WHERE upper(trim(Grade))=? ORDER BY Id";
+    List<String> pool = new ArrayList<>();
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, normalized);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() && rs.getInt(1) > 0;
+        while (rs.next()) {
+          String id = rs.getString(1);
+          if (id != null && !id.isBlank()) {
+            pool.add(id);
+          }
+        }
+      }
+    }
+    return pool;
+  }
+
+  static Map<Long, String> loadCardHashMap(Connection connection, String grade)
+      throws SQLException {
+    String sql = "SELECT DISTINCT Id FROM RandomCardInfo WHERE ? IS NULL OR upper(trim(Grade))=?";
+    Map<Long, String> map = new LinkedHashMap<>();
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, grade);
+      ps.setString(2, grade);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String id = rs.getString(1);
+          if (id != null && !id.isBlank()) {
+            if (map.put(OpcodeHash.hash(id), id) != null) {
+              throw new IllegalStateException("Duplicate card hash in RandomCardInfo: " + id);
+            }
+          }
+        }
+      }
+    }
+    return map;
+  }
+
+  static long maxPendingOid(Connection connection, long accountId) throws SQLException {
+    String sql = "SELECT coalesce(max(oid_card),0) FROM account_login_redraw_card WHERE account_id=?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  static void deletePending(Connection connection, long accountId, long oidCard)
+      throws SQLException {
+    String sql = "DELETE FROM account_login_redraw_card WHERE account_id=? AND oid_card=?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setLong(2, oidCard);
+      if (ps.executeUpdate() != 1) {
+        throw new IllegalArgumentException("Pending redraw card not found to delete: " + oidCard);
       }
     }
   }

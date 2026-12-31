@@ -1,9 +1,10 @@
-// 【模块职责】实现 L012 持久化待定抽卡状态机，接管 0x135B/0xB5E2/0x9077/0x1CDC 的原子事务流转。
-// 【上下游】由 L012CardProtocolRouter_PR994 调用，复用既有 account_login_redraw_card/account_login_card/p9_traits/RandomCardInfo 表。
-// 【线程模型与不变量】所有写操作在单一 WriteTxn 或 SqliteWriteBatchEngine 即时写事务内完成；定卡前绝不写入正式图鉴表。
-// 【安全修改指南（供人类与轻量 AI 阅读）】严禁新增 DDL 或信任客户端卡牌 ID；变更后须跑 L012PendingDrawClosureTest。
+// 【模块职责】实现 L012 统一权威待定抽卡状态机，在三轨账本与同品级隔离下接管 0x135B/0xB5E2/0x9077/0x1CDC。
+// 【上下游】由 L012CardProtocolRouter 与 L012CardEconomyGuard 调用，复用 account_login_redraw_card/account_login_card/account_login_profile。
+// 【线程模型与不变量】所有写操作在单一 WriteTxn 或调用方事务内完成；严格白名单品级、活跃池上限 64、同品级重抽隔离与定卡前零入库。
+// 【安全修改指南（供人类与轻量 AI 阅读）】严禁新增 DDL、回退全池或双写 p9_traits；变更后运行 L012PendingDrawClosureTest 与 L012EndToEndClosureTest。
 package org.jfzr.expansion.l012;
 
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -11,32 +12,44 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.random.RandomGenerator;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l012.L012AccountPointLedger.PointBalance;
+import org.jfzr.expansion.l012.L012CardEconomyGuard.GradeRule;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.OpcodeHash;
 
 public final class L012CardDrawStateMachine {
   public static final int MAX_DRAW_COUNT = 50;
   public static final int MAX_REDRAW_COUNT = 5;
-  public static final int DRAW_POINT_COST = 3;
-  public static final int REDRAW_POINT_COST = 1;
+  public static final int MAX_ACTIVE_PENDING_CARDS = 64;
 
   private static final List<String> ORDERED_GRADES =
       List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH");
-  private static final Set<String> VALID_GRADES = Set.copyOf(ORDERED_GRADES);
 
   public record PendingCard(long oidCard, int cardHash, String expirationTime, int redrawCount) {}
 
   public record OwnedCard(String cardId, int count, int level) {}
+
+  public record DrawOutcome(
+      List<PendingCard> created,
+      String firstCardId,
+      GradeRule rule,
+      int totalCost,
+      PointBalance balance) {}
+
+  public record RedrawOutcome(
+      PendingCard updated,
+      String previousCardId,
+      String newCardId,
+      GradeRule rule,
+      PointBalance balance) {}
 
   @FunctionalInterface
   private interface SqlWork<T> {
@@ -48,85 +61,189 @@ public final class L012CardDrawStateMachine {
   public static List<PendingCard> makeRandomCard(
       Database db, SqliteWriteBatchEngine lane, long characterId, String requestedGrade,
       int count, Clock clock, RandomGenerator rng) throws Exception {
-    require(db != null && characterId > 0 && count > 0 && count <= MAX_DRAW_COUNT);
-    RandomGenerator effectiveRng = rng == null ? ThreadLocalRandom.current() : rng;
-    String expirationIso = L012CardExpirationCodec.defaultExpirationIso(clock);
-    int totalCost = Math.multiplyExact(count, DRAW_POINT_COST);
+    return makeRandomCard(db, lane, characterId, requestedGrade, count, clock, rng, null);
+  }
 
-    return runWrite(db, lane, connection -> {
-      long accountId = resolveAccountId(connection, characterId);
-      List<String> pool = loadCardPool(connection, requestedGrade);
-      require(!pool.isEmpty());
-      deductPoints(connection, characterId, totalCost);
-      long baseOid = maxPendingOid(connection, accountId);
-      return insertPendingDraws(
-          connection, accountId, baseOid, count, pool, expirationIso, effectiveRng);
-    });
+  public static List<PendingCard> makeRandomCard(
+      Database db, SqliteWriteBatchEngine lane, long characterId, String requestedGrade,
+      int count, Clock clock, RandomGenerator rng, String resourceRoot) throws Exception {
+    require(db != null && characterId > 0 && count > 0 && count <= MAX_DRAW_COUNT);
+    return runWrite(
+        db,
+        lane,
+        connection -> {
+          long accountId = L012AccountPointLedger.resolveAccountId(connection, characterId);
+          return makeRandomCardInTxn(
+                  connection, accountId, requestedGrade, count, clock, rng, resourceRoot)
+              .created();
+        });
+  }
+
+  public static DrawOutcome makeRandomCardInTxn(
+      Connection connection,
+      long accountId,
+      String requestedGrade,
+      int count,
+      Clock clock,
+      RandomGenerator rng,
+      String resourceRoot)
+      throws SQLException {
+    require(connection != null && accountId > 0 && count > 0 && count <= MAX_DRAW_COUNT);
+    L012CardEconomyGuard guard = guardFor(resourceRoot);
+    GradeRule rule = guard.ruleForGrade(requestedGrade);
+    RandomGenerator effectiveRng = rng == null ? ThreadLocalRandom.current() : rng;
+    Instant now = utcNow(clock);
+    String expirationIso = L012CardExpirationCodec.defaultExpirationIso(clock);
+
+    int activeCount = pruneExpiredAndCountActive(connection, accountId, now);
+    require(activeCount + count <= MAX_ACTIVE_PENDING_CARDS);
+
+    List<String> pool = L012CardCatalog.loadStrictGradePool(connection, rule.grade());
+    require(!pool.isEmpty());
+
+    int totalCost = Math.multiplyExact(count, rule.makeRandomCost());
+    PointBalance balance =
+        L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), -totalCost);
+    long baseOid = L012CardCatalog.maxPendingOid(connection, accountId);
+    List<String> chosenIds = pickIndependentCards(pool, count, effectiveRng);
+    List<PendingCard> created =
+        insertPendingDraws(connection, accountId, baseOid, chosenIds, expirationIso);
+    return new DrawOutcome(created, chosenIds.getFirst(), rule, totalCost, balance);
   }
 
   public static PendingCard redrawCard(
       Database db, SqliteWriteBatchEngine lane, long characterId, long oidCard,
       Clock clock, RandomGenerator rng) throws Exception {
+    return redrawCard(db, lane, characterId, oidCard, clock, rng, null);
+  }
+
+  public static PendingCard redrawCard(
+      Database db, SqliteWriteBatchEngine lane, long characterId, long oidCard,
+      Clock clock, RandomGenerator rng, String resourceRoot) throws Exception {
     require(db != null && characterId > 0 && oidCard > 0);
+    return runWrite(
+        db,
+        lane,
+        connection -> {
+          long accountId = L012AccountPointLedger.resolveAccountId(connection, characterId);
+          return redrawCardInTxn(connection, accountId, oidCard, clock, rng, resourceRoot)
+              .updated();
+        });
+  }
+
+  public static RedrawOutcome redrawCardInTxn(
+      Connection connection,
+      long accountId,
+      long oidCard,
+      Clock clock,
+      RandomGenerator rng,
+      String resourceRoot)
+      throws SQLException {
+    require(connection != null && accountId > 0 && oidCard > 0);
     RandomGenerator effectiveRng = rng == null ? ThreadLocalRandom.current() : rng;
     Instant now = utcNow(clock);
-    String nowIso = L012CardExpirationCodec.formatUtcIso(now);
+    L012CardEconomyGuard guard = guardFor(resourceRoot);
 
-    return runWrite(db, lane, connection -> {
-      long accountId = resolveAccountId(connection, characterId);
-      PendingCard existing = findActivePending(connection, accountId, oidCard, now, nowIso);
-      require(existing != null && existing.redrawCount() < MAX_REDRAW_COUNT);
-      List<String> pool = loadCardPool(connection, null);
-      require(!pool.isEmpty());
-      String nextCardId = pool.get(effectiveRng.nextInt(pool.size()));
-      int nextHash = Math.toIntExact(OpcodeHash.hash(nextCardId));
-      deductPoints(connection, characterId, REDRAW_POINT_COST);
-      updatePendingHash(connection, accountId, oidCard, nextHash, nowIso);
-      return new PendingCard(
-          oidCard, nextHash, existing.expirationTime(), existing.redrawCount() + 1);
-    });
+    L012CardCatalog.PendingCard existing =
+        L012CardCatalog.loadPendingCard(connection, accountId, oidCard, now);
+    if (existing.redrawCount() >= MAX_REDRAW_COUNT) {
+      throw new IllegalStateException("Redraw limit reached for oid_card=" + oidCard);
+    }
+
+    Map<String, String> cardGrades = L012CardCatalog.loadRandomCardGrades(connection);
+    String previousCardId = L012CardCatalog.resolveCardIdByHash(cardGrades, existing.cardHash());
+    String grade = cardGrades.get(previousCardId);
+    GradeRule rule = guard.ruleForGrade(grade);
+    String nextCardId =
+        L012CardCatalog.pickSameGradeCard(cardGrades, grade, previousCardId, effectiveRng, true);
+
+    PointBalance balance =
+        L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), -rule.redrawCost());
+    long nextHash = OpcodeHash.hash(nextCardId);
+    int updatedRows =
+        L012CardCatalog.updateRedrawRow(
+            connection, accountId, oidCard, nextHash, MAX_REDRAW_COUNT, now);
+    if (updatedRows != 1) {
+      throw new IllegalStateException("Failed to update redraw card row: " + oidCard);
+    }
+    PendingCard updated =
+        new PendingCard(
+            oidCard, Math.toIntExact(nextHash), existing.expirationTime(), existing.redrawCount() + 1);
+    return new RedrawOutcome(updated, previousCardId, nextCardId, rule, balance);
   }
 
   public static int decisionCard(
       Database db, SqliteWriteBatchEngine lane, long characterId, long oidCard, Clock clock)
       throws Exception {
-    require(db != null && characterId > 0 && oidCard > 0);
-    Instant now = utcNow(clock);
-    String nowIso = L012CardExpirationCodec.formatUtcIso(now);
+    return decisionCard(db, lane, characterId, oidCard, clock, null);
+  }
 
-    return runWrite(db, lane, connection -> {
-      long accountId = resolveAccountId(connection, characterId);
-      PendingCard pending = findActivePending(connection, accountId, oidCard, now, nowIso);
-      require(pending != null);
-      Map<Long, String> knownCards = loadCardHashMap(connection, null);
-      String cardId = knownCards.get(Integer.toUnsignedLong(pending.cardHash()));
-      require(cardId != null);
-      deletePending(connection, accountId, oidCard);
-      mintOwnedCard(connection, accountId, cardId, 1);
-      return 1;
-    });
+  public static int decisionCard(
+      Database db, SqliteWriteBatchEngine lane, long characterId, long oidCard,
+      Clock clock, String resourceRoot) throws Exception {
+    require(db != null && characterId > 0 && oidCard > 0);
+    return runWrite(
+        db,
+        lane,
+        connection -> {
+          long accountId = L012AccountPointLedger.resolveAccountId(connection, characterId);
+          return decisionCardInTxn(connection, accountId, oidCard, clock, resourceRoot);
+        });
+  }
+
+  public static int decisionCardInTxn(
+      Connection connection, long accountId, long oidCard, Clock clock, String resourceRoot)
+      throws SQLException {
+    require(connection != null && accountId > 0 && oidCard > 0);
+    Instant now = utcNow(clock);
+    L012CardCatalog.PendingCard pending =
+        L012CardCatalog.loadPendingCard(connection, accountId, oidCard, now);
+    Map<Long, String> knownCards = L012CardCatalog.loadCardHashMap(connection, null);
+    String cardId = knownCards.get(pending.cardHash());
+    require(cardId != null);
+    L012CardCatalog.deletePending(connection, accountId, oidCard);
+    mintOwnedCard(connection, accountId, cardId, 1);
+    L012CardDisassembleGuard.refreshDeckSummaryIfPresent(connection, accountId, resourceRoot);
+    return 1;
   }
 
   public static int decisionAllCard(
       Database db, SqliteWriteBatchEngine lane, long characterId, int gradeIndex, Clock clock)
       throws Exception {
+    return decisionAllCard(db, lane, characterId, gradeIndex, clock, null);
+  }
+
+  public static int decisionAllCard(
+      Database db, SqliteWriteBatchEngine lane, long characterId, int gradeIndex,
+      Clock clock, String resourceRoot) throws Exception {
     require(db != null && characterId > 0 && gradeIndex >= 0 && gradeIndex < ORDERED_GRADES.size());
+    return runWrite(
+        db,
+        lane,
+        connection -> {
+          long accountId = L012AccountPointLedger.resolveAccountId(connection, characterId);
+          return decisionAllCardInTxn(connection, accountId, gradeIndex, clock, resourceRoot);
+        });
+  }
+
+  public static int decisionAllCardInTxn(
+      Connection connection, long accountId, int gradeIndex, Clock clock, String resourceRoot)
+      throws SQLException {
+    require(connection != null && accountId > 0
+        && gradeIndex >= 0 && gradeIndex < ORDERED_GRADES.size());
     String grade = ORDERED_GRADES.get(gradeIndex);
     Instant now = utcNow(clock);
     String nowIso = L012CardExpirationCodec.formatUtcIso(now);
-
-    return runWrite(db, lane, connection -> {
-      long accountId = resolveAccountId(connection, characterId);
-      Map<Long, String> knownCards = loadCardHashMap(connection, grade);
-      Map<Long, String> matched =
-          collectMatchingPending(connection, accountId, now, nowIso, knownCards);
-      require(!matched.isEmpty());
-      for (var entry : matched.entrySet()) {
-        deletePending(connection, accountId, entry.getKey());
-        mintOwnedCard(connection, accountId, entry.getValue(), 1);
-      }
-      return matched.size();
-    });
+    Map<Long, String> knownCards = L012CardCatalog.loadCardHashMap(connection, grade);
+    Map<Long, String> matched =
+        collectMatchingPending(connection, accountId, now, nowIso, knownCards);
+    require(!matched.isEmpty());
+    for (var entry : matched.entrySet()) {
+      L012CardCatalog.deletePending(connection, accountId, entry.getKey());
+      mintOwnedCard(connection, accountId, entry.getValue(), 1);
+    }
+    L012CardDisassembleGuard.refreshDeckSummaryIfPresent(connection, accountId, resourceRoot);
+    return matched.size();
   }
 
   public static List<PendingCard> listActivePendingCards(
@@ -140,7 +257,7 @@ public final class L012CardDrawStateMachine {
           "SELECT oid_card,card_hash,expiration_time,redraw_count FROM account_login_redraw_card"
               + " WHERE account_id=(SELECT account_id FROM game_character WHERE id=?) AND "
               + L012CardExpirationCodec.SQL_ACTIVE_FILTER
-              + " ORDER BY oid_card LIMIT 64";
+              + " ORDER BY oid_card LIMIT " + MAX_ACTIVE_PENDING_CARDS;
       List<PendingCard> rows = new ArrayList<>();
       try (PreparedStatement ps = connection.prepareStatement(sql)) {
         ps.setLong(1, characterId);
@@ -176,18 +293,84 @@ public final class L012CardDrawStateMachine {
     });
   }
 
-  public static long readPoints(Database db, SqliteWriteBatchEngine lane, long characterId)
-      throws Exception {
+  public static PointBalance readPointBalance(
+      Database db, SqliteWriteBatchEngine lane, long characterId) throws Exception {
     require(db != null && characterId > 0);
     return runRead(db, lane, connection -> {
-      String sql = "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=? AND k='points'";
-      try (PreparedStatement ps = connection.prepareStatement(sql)) {
-        ps.setLong(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next() ? rs.getLong(1) : 0L;
+      long accountId = L012AccountPointLedger.resolveAccountId(connection, characterId);
+      return L012AccountPointLedger.readBalanceInTxn(connection, accountId);
+    });
+  }
+
+  public static long readPoints(Database db, SqliteWriteBatchEngine lane, long characterId)
+      throws Exception {
+    return readPointBalance(db, lane, characterId).normalPoint();
+  }
+
+  private static L012CardEconomyGuard guardFor(String resourceRoot) {
+    if (resourceRoot == null || resourceRoot.isBlank()) {
+      return L012CardEconomyGuard.defaultGuard();
+    }
+    return L012CardEconomyGuard.fromResourceRoot(Path.of(resourceRoot));
+  }
+
+  private static int pruneExpiredAndCountActive(
+      Connection connection, long accountId, Instant now) throws SQLException {
+    List<Long> expiredOids = new ArrayList<>();
+    int activeCount = 0;
+    String sql =
+        "SELECT oid_card, expiration_time FROM account_login_redraw_card WHERE account_id=?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          if (L012CardExpirationCodec.isActive(rs.getString(2), now)) {
+            activeCount++;
+          } else {
+            expiredOids.add(rs.getLong(1));
+          }
         }
       }
-    });
+    }
+    for (long expiredOid : expiredOids) {
+      L012CardCatalog.deletePending(connection, accountId, expiredOid);
+    }
+    return activeCount;
+  }
+
+  private static List<String> pickIndependentCards(
+      List<String> pool, int count, RandomGenerator rng) {
+    List<String> chosen = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      chosen.add(pool.get(rng.nextInt(pool.size())));
+    }
+    return chosen;
+  }
+
+  private static List<PendingCard> insertPendingDraws(
+      Connection connection,
+      long accountId,
+      long baseOid,
+      List<String> chosenIds,
+      String expirationIso)
+      throws SQLException {
+    String sql =
+        "INSERT INTO account_login_redraw_card"
+            + "(account_id,oid_card,card_hash,expiration_time,redraw_count) VALUES(?,?,?,?,0)";
+    List<PendingCard> created = new ArrayList<>(chosenIds.size());
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      for (int i = 0; i < chosenIds.size(); i++) {
+        long oid = Math.addExact(baseOid, i + 1L);
+        int cardHash = Math.toIntExact(OpcodeHash.hash(chosenIds.get(i)));
+        ps.setLong(1, accountId);
+        ps.setLong(2, oid);
+        ps.setInt(3, cardHash);
+        ps.setString(4, expirationIso);
+        require(ps.executeUpdate() == 1);
+        created.add(new PendingCard(oid, cardHash, expirationIso, 0));
+      }
+    }
+    return List.copyOf(created);
   }
 
   private static void addIfActive(List<PendingCard> rows, ResultSet rs, Instant now)
@@ -225,131 +408,6 @@ public final class L012CardDrawStateMachine {
     }
   }
 
-  private static long resolveAccountId(Connection connection, long characterId) throws SQLException {
-    try (PreparedStatement ps =
-        connection.prepareStatement("SELECT account_id FROM game_character WHERE id=?")) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        require(rs.next());
-        long accountId = rs.getLong(1);
-        require(accountId > 0);
-        return accountId;
-      }
-    }
-  }
-
-  private static List<String> loadCardPool(Connection connection, String requestedGrade)
-      throws SQLException {
-    boolean filterByGrade = requestedGrade != null && VALID_GRADES.contains(requestedGrade);
-    String sql =
-        filterByGrade
-            ? "SELECT DISTINCT Id FROM RandomCardInfo WHERE Grade=? ORDER BY Id"
-            : "SELECT DISTINCT Id FROM RandomCardInfo ORDER BY Id";
-    List<String> pool = new ArrayList<>();
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      if (filterByGrade) {
-        ps.setString(1, requestedGrade);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String id = rs.getString(1);
-          if (id != null && !id.isBlank()) {
-            pool.add(id);
-          }
-        }
-      }
-    }
-    return pool;
-  }
-
-  private static Map<Long, String> loadCardHashMap(Connection connection, String grade)
-      throws SQLException {
-    String sql = "SELECT DISTINCT Id FROM RandomCardInfo WHERE ? IS NULL OR Grade=?";
-    Map<Long, String> map = new HashMap<>();
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setString(1, grade);
-      ps.setString(2, grade);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          String id = rs.getString(1);
-          if (id != null && !id.isBlank()) {
-            require(map.put(OpcodeHash.hash(id), id) == null);
-          }
-        }
-      }
-    }
-    return map;
-  }
-
-  private static void deductPoints(Connection connection, long characterId, int cost)
-      throws SQLException {
-    require(cost > 0);
-    String sql = "UPDATE p9_traits SET v=v-? WHERE owner=? AND k='points' AND v>=?";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setInt(1, cost);
-      ps.setLong(2, characterId);
-      ps.setInt(3, cost);
-      require(ps.executeUpdate() == 1);
-    }
-  }
-
-  private static long maxPendingOid(Connection connection, long accountId) throws SQLException {
-    String sql = "SELECT coalesce(max(oid_card),0) FROM account_login_redraw_card WHERE account_id=?";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, accountId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static List<PendingCard> insertPendingDraws(
-      Connection connection, long accountId, long baseOid, int count,
-      List<String> pool, String expirationIso, RandomGenerator rng) throws SQLException {
-    String sql =
-        "INSERT INTO account_login_redraw_card"
-            + "(account_id,oid_card,card_hash,expiration_time,redraw_count) VALUES(?,?,?,?,0)";
-    List<PendingCard> created = new ArrayList<>(count);
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      for (int i = 0; i < count; i++) {
-        long oid = Math.addExact(baseOid, i + 1L);
-        String cardId = pool.get(rng.nextInt(pool.size()));
-        int cardHash = Math.toIntExact(OpcodeHash.hash(cardId));
-        ps.setLong(1, accountId);
-        ps.setLong(2, oid);
-        ps.setInt(3, cardHash);
-        ps.setString(4, expirationIso);
-        require(ps.executeUpdate() == 1);
-        created.add(new PendingCard(oid, cardHash, expirationIso, 0));
-      }
-    }
-    return List.copyOf(created);
-  }
-
-  private static PendingCard findActivePending(
-      Connection connection, long accountId, long oidCard, Instant now, String nowIso)
-      throws SQLException {
-    String sql =
-        "SELECT oid_card,card_hash,expiration_time,redraw_count FROM account_login_redraw_card"
-            + " WHERE account_id=? AND oid_card=? AND "
-            + L012CardExpirationCodec.SQL_ACTIVE_FILTER;
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, accountId);
-      ps.setLong(2, oidCard);
-      ps.setString(3, nowIso);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        String expiry = rs.getString(3);
-        if (!L012CardExpirationCodec.isActive(expiry, now)) {
-          return null;
-        }
-        return new PendingCard(rs.getLong(1), rs.getInt(2), expiry, rs.getInt(4));
-      }
-    }
-  }
-
   private static Map<Long, String> collectMatchingPending(
       Connection connection, long accountId, Instant now, String nowIso,
       Map<Long, String> knownCards) throws SQLException {
@@ -374,46 +432,11 @@ public final class L012CardDrawStateMachine {
     return matched;
   }
 
-  private static void updatePendingHash(
-      Connection connection, long accountId, long oidCard, int nextHash, String nowIso)
-      throws SQLException {
-    String sql =
-        "UPDATE account_login_redraw_card SET card_hash=?,redraw_count=redraw_count+1"
-            + " WHERE account_id=? AND oid_card=? AND redraw_count<? AND "
-            + L012CardExpirationCodec.SQL_ACTIVE_FILTER;
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setInt(1, nextHash);
-      ps.setLong(2, accountId);
-      ps.setLong(3, oidCard);
-      ps.setInt(4, MAX_REDRAW_COUNT);
-      ps.setString(5, nowIso);
-      require(ps.executeUpdate() == 1);
-    }
-  }
-
-  private static void deletePending(Connection connection, long accountId, long oidCard)
-      throws SQLException {
-    String sql = "DELETE FROM account_login_redraw_card WHERE account_id=? AND oid_card=?";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, accountId);
-      ps.setLong(2, oidCard);
-      require(ps.executeUpdate() == 1);
-    }
-  }
-
   private static void mintOwnedCard(
       Connection connection, long accountId, String cardId, int count) throws SQLException {
     Objects.requireNonNull(cardId, "cardId");
     require(accountId > 0 && !cardId.isBlank() && count >= 1 && count <= 999);
-    String sql =
-        "INSERT INTO account_login_card(account_id,card_id,count) VALUES(?,?,?)"
-            + " ON CONFLICT(account_id,card_id) DO UPDATE SET count=count+excluded.count";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, accountId);
-      ps.setString(2, cardId);
-      ps.setInt(3, count);
-      ps.executeUpdate();
-    }
+    L012CardCatalog.mintCardInTxn(connection, accountId, cardId, count);
   }
 
   private static void require(boolean condition) {

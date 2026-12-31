@@ -10,6 +10,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.Database;
@@ -17,6 +19,7 @@ import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
+import org.jfzr.protocol.Phase9Wire;
 
 /**
  * Authoritative account-scoped three-track card point ledger backed directly by
@@ -29,12 +32,20 @@ public final class L012AccountPointLedger {
   public static final int OPCODE_MAKE_CARD = 0x7151;
   public static final int OPCODE_MAKE_RANDOM_CARD = 0x135B;
   public static final int OPCODE_REDRAW_CARD = 0xB5E2;
+  public static final int OPCODE_DECISION_CARD = 0x9077;
+  public static final int OPCODE_DECISION_ALL_CARD = 0x1CDC;
+  public static final int OPCODE_CARD_LEVEL_UP = 0x544F;
+  public static final int OPCODE_USE_CARD_ITEM = 0x4FBB;
 
   public static final int RESP_DISASSEMBLE_CARD = 0x7D12;
   public static final int RESP_DISASSEMBLE_ALL_CARD = 0x9E36;
   public static final int RESP_MAKE_CARD = 0x1DF1;
   public static final int RESP_MAKE_RANDOM_CARD = 0x9888;
   public static final int RESP_REDRAW_CARD = 0xC5C5;
+  public static final int RESP_DECISION_CARD = 0x59CC;
+  public static final int RESP_DECISION_ALL_CARD = 0xEBB3;
+  public static final int RESP_CARD_LEVEL_UP = 0xEFE9;
+  public static final int RESP_USE_CARD_ITEM = 0x6FF0;
 
   public enum PointTrack {
     NORMAL("card_collection_point"),
@@ -208,20 +219,59 @@ public final class L012AccountPointLedger {
 
   public static Packet encodeCardPointReply(
       Connection connection, long accountId, int requestOpcode, int status) throws SQLException {
+    return encodeCardPointReply(connection, accountId, requestOpcode, status, Clock.systemUTC());
+  }
+
+  public static Packet encodeCardPointReply(
+      Connection connection, long accountId, int requestOpcode, int status, Clock clock)
+      throws SQLException {
     int responseOpcode = responseOpcodeFor(requestOpcode);
+    Instant now = (clock == null ? Clock.systemUTC() : clock).instant();
     PacketWriter writer = new PacketWriter();
     writer.u32(status);
     if (requestOpcode == OPCODE_REDRAW_CARD) {
-      writeRedrawArray(connection, accountId, writer, "Cards", status == 0);
+      writeRedrawArray(connection, accountId, writer, "Cards", status == 0, now);
       return new Packet(responseOpcode, writer.toByteArray());
     }
     writeCardsMap(connection, accountId, writer, status == 0);
-    if (requestOpcode == OPCODE_MAKE_CARD || requestOpcode == OPCODE_MAKE_RANDOM_CARD) {
-      writeRedrawArray(connection, accountId, writer, "RedrawCardCollectionCards", status == 0);
+    if (requestOpcode == OPCODE_MAKE_CARD
+        || requestOpcode == OPCODE_MAKE_RANDOM_CARD
+        || requestOpcode == OPCODE_USE_CARD_ITEM) {
+      writeRedrawArray(
+          connection, accountId, writer, "RedrawCardCollectionCards", status == 0, now);
     }
-    PointBalance balance = readBalanceInTxn(connection, accountId);
-    writePointTriplet(writer, balance);
+    if (includesPointTriplet(requestOpcode)) {
+      PointBalance balance = readBalanceInTxn(connection, accountId);
+      writePointTriplet(writer, balance);
+    }
     return new Packet(responseOpcode, writer.toByteArray());
+  }
+
+  public static Packet encodeCardReply(
+      Connection connection, long accountId, Phase9Wire.Request request, int status, Clock clock)
+      throws SQLException {
+    if (connection == null || accountId <= 0 || request == null || request.shape() == null) {
+      throw new IllegalArgumentException("Invalid card reply encoding arguments");
+    }
+    int op = request.shape().opcode();
+    if (op != OPCODE_DECISION_CARD && op != OPCODE_DECISION_ALL_CARD) {
+      return encodeCardPointReply(connection, accountId, op, status, clock);
+    }
+    PacketWriter writer = new PacketWriter().u32(status);
+    if (op == OPCODE_DECISION_ALL_CARD) {
+      writer.u32(request.i(0));
+    } else {
+      writer.u64(request.oid(0));
+    }
+    writeCardsMap(connection, accountId, writer, status == 0);
+    return new Packet(responseOpcodeFor(op), writer.toByteArray());
+  }
+
+  private static boolean includesPointTriplet(int requestOpcode) {
+    return requestOpcode == OPCODE_DISASSEMBLE_CARD
+        || requestOpcode == OPCODE_DISASSEMBLE_ALL_CARD
+        || requestOpcode == OPCODE_MAKE_CARD
+        || requestOpcode == OPCODE_MAKE_RANDOM_CARD;
   }
 
   private static int responseOpcodeFor(int requestOpcode) {
@@ -231,6 +281,10 @@ public final class L012AccountPointLedger {
       case OPCODE_MAKE_CARD -> RESP_MAKE_CARD;
       case OPCODE_MAKE_RANDOM_CARD -> RESP_MAKE_RANDOM_CARD;
       case OPCODE_REDRAW_CARD -> RESP_REDRAW_CARD;
+      case OPCODE_DECISION_CARD -> RESP_DECISION_CARD;
+      case OPCODE_DECISION_ALL_CARD -> RESP_DECISION_ALL_CARD;
+      case OPCODE_CARD_LEVEL_UP -> RESP_CARD_LEVEL_UP;
+      case OPCODE_USE_CARD_ITEM -> RESP_USE_CARD_ITEM;
       default -> throw new IllegalArgumentException("Unsupported card opcode: 0x"
           + Integer.toHexString(requestOpcode));
     };
@@ -252,9 +306,14 @@ public final class L012AccountPointLedger {
   }
 
   private static void writeRedrawArray(
-      Connection connection, long accountId, PacketWriter writer, String fieldName, boolean include)
+      Connection connection,
+      long accountId,
+      PacketWriter writer,
+      String fieldName,
+      boolean include,
+      Instant now)
       throws SQLException {
-    List<RedrawRow> rows = include ? loadRedrawCards(connection, accountId) : List.of();
+    List<RedrawRow> rows = include ? loadRedrawCards(connection, accountId, now) : List.of();
     writer.fieldTag(fieldName).u16(Phase8EconomyCodec.ARRAY_TAG).u32(rows.size());
     int index = 0;
     for (RedrawRow row : rows) {
@@ -287,17 +346,26 @@ public final class L012AccountPointLedger {
     return rows;
   }
 
-  private static List<RedrawRow> loadRedrawCards(Connection connection, long accountId)
-      throws SQLException {
+  private static List<RedrawRow> loadRedrawCards(
+      Connection connection, long accountId, Instant now) throws SQLException {
     List<RedrawRow> rows = new ArrayList<>();
+    String nowIso = L012CardExpirationCodec.formatUtcIso(now);
     String sql =
         "SELECT oid_card, card_hash, expiration_time, redraw_count"
-            + " FROM account_login_redraw_card WHERE account_id=? ORDER BY oid_card LIMIT 64";
+            + " FROM account_login_redraw_card WHERE account_id=? AND "
+            + L012CardExpirationCodec.SQL_ACTIVE_FILTER
+            + " ORDER BY oid_card LIMIT 64";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, accountId);
+      ps.setString(2, nowIso);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          rows.add(new RedrawRow(rs.getLong(1), rs.getInt(2), rs.getLong(3), rs.getInt(4)));
+          String rawExpiration = rs.getString(3);
+          if (!L012CardExpirationCodec.isActive(rawExpiration, now)) {
+            continue;
+          }
+          long micros = L012CardExpirationCodec.toAppleMicroseconds(rawExpiration);
+          rows.add(new RedrawRow(rs.getLong(1), rs.getInt(2), micros, rs.getInt(4)));
         }
       }
     }

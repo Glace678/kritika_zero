@@ -7,12 +7,15 @@ package org.jfzr.expansion.l012;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Instant;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l012.L012AccountPointLedger.PointBalance;
 import org.jfzr.expansion.l012.L012AccountPointLedger.PointTrack;
@@ -99,13 +102,19 @@ public final class L012CardEconomyGuard {
 
   public RedrawResult redrawCard(Database db, long accountId, long oidCard, Random rng)
       throws SQLException {
+    return redrawCard(db, accountId, oidCard, rng, Clock.systemUTC());
+  }
+
+  public RedrawResult redrawCard(
+      Database db, long accountId, long oidCard, RandomGenerator rng, Clock clock)
+      throws SQLException {
     requireDbAndAccount(db, accountId);
     if (oidCard <= 0 || rng == null) {
       throw new IllegalArgumentException("Invalid redraw arguments");
     }
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
-      RedrawResult result = redrawCardInTxn(connection, accountId, oidCard, rng);
+      RedrawResult result = redrawCardInTxn(connection, accountId, oidCard, rng, clock);
       tx.commit();
       return result;
     }
@@ -113,8 +122,15 @@ public final class L012CardEconomyGuard {
 
   public RedrawResult redrawCardInTxn(
       Connection connection, long accountId, long oidCard, Random rng) throws SQLException {
+    return redrawCardInTxn(connection, accountId, oidCard, rng, Clock.systemUTC());
+  }
+
+  public RedrawResult redrawCardInTxn(
+      Connection connection, long accountId, long oidCard, RandomGenerator rng, Clock clock)
+      throws SQLException {
+    Instant now = (clock == null ? Clock.systemUTC() : clock).instant();
     L012CardCatalog.PendingCard pending =
-        L012CardCatalog.loadPendingCard(connection, accountId, oidCard);
+        L012CardCatalog.loadPendingCard(connection, accountId, oidCard, now);
     if (pending.redrawCount() >= MAX_REDRAW_COUNT) {
       throw new IllegalStateException("Redraw limit reached for oid_card=" + oidCard);
     }
@@ -122,12 +138,13 @@ public final class L012CardEconomyGuard {
     String previousCardId = L012CardCatalog.resolveCardIdByHash(cardGrades, pending.cardHash());
     String grade = cardGrades.get(previousCardId);
     GradeRule rule = ruleForGrade(grade);
-    String replacement = L012CardCatalog.pickSameGradeCard(cardGrades, grade, previousCardId, rng);
+    String replacement =
+        L012CardCatalog.pickSameGradeCard(cardGrades, grade, previousCardId, rng, true);
     PointBalance balance =
         L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), -rule.redrawCost());
     int updated =
         L012CardCatalog.updateRedrawRow(
-            connection, accountId, oidCard, OpcodeHash.hash(replacement), MAX_REDRAW_COUNT);
+            connection, accountId, oidCard, OpcodeHash.hash(replacement), MAX_REDRAW_COUNT, now);
     if (updated != 1) {
       throw new IllegalStateException("Failed to update redraw card row: " + oidCard);
     }
@@ -184,14 +201,27 @@ public final class L012CardEconomyGuard {
   public MakeCardResult makeRandomCardInTxn(
       Connection connection, long accountId, String grade, int count, Random rng)
       throws SQLException {
-    GradeRule rule = ruleForGrade(grade);
-    Map<String, String> cardGrades = L012CardCatalog.loadRandomCardGrades(connection);
-    String chosen = L012CardCatalog.pickSameGradeCard(cardGrades, rule.grade(), null, rng);
-    int totalCost = Math.multiplyExact(rule.makeRandomCost(), count);
-    PointBalance balance =
-        L012AccountPointLedger.adjustInTxn(connection, accountId, rule.track(), -totalCost);
-    L012CardCatalog.mintCardInTxn(connection, accountId, chosen, count);
-    return new MakeCardResult(chosen, rule.grade(), count, rule.track(), totalCost, balance);
+    return makeRandomCardInTxn(connection, accountId, grade, count, rng, Clock.systemUTC());
+  }
+
+  public MakeCardResult makeRandomCardInTxn(
+      Connection connection,
+      long accountId,
+      String grade,
+      int count,
+      RandomGenerator rng,
+      Clock clock)
+      throws SQLException {
+    L012CardDrawStateMachine.DrawOutcome outcome =
+        L012CardDrawStateMachine.makeRandomCardInTxn(
+            connection, accountId, grade, count, clock, rng, null);
+    return new MakeCardResult(
+        outcome.firstCardId(),
+        outcome.rule().grade(),
+        count,
+        outcome.rule().track(),
+        outcome.totalCost(),
+        outcome.balance());
   }
 
   public DisassembleResult disassembleCard(Database db, long accountId, String cardId, int count)
@@ -255,29 +285,47 @@ public final class L012CardEconomyGuard {
    */
   public Packet dispatchWire(Database db, long characterId, Phase9Wire.Request request)
       throws SQLException {
+    return dispatchWire(db, characterId, request, Clock.systemUTC());
+  }
+
+  public Packet dispatchWire(
+      Database db, long characterId, Phase9Wire.Request request, Clock clock)
+      throws SQLException {
     if (db == null || characterId <= 0 || request == null || request.shape() == null) {
       throw new IllegalArgumentException("Invalid dispatchWire arguments");
     }
     int opcode = request.shape().opcode();
+    Clock effectiveClock = clock == null ? Clock.systemUTC() : clock;
     try (Connection connection = db.open()) {
       long accountId = L012AccountPointLedger.resolveAccountId(connection, characterId);
-      int status = executeWireInTxn(connection, accountId, opcode, request);
-      return L012AccountPointLedger.encodeCardPointReply(connection, accountId, opcode, status);
+      int status = executeWireInTxn(connection, accountId, opcode, request, effectiveClock);
+      return L012AccountPointLedger.encodeCardPointReply(
+          connection, accountId, opcode, status, effectiveClock);
     }
   }
 
   private int executeWireInTxn(
-      Connection connection, long accountId, int opcode, Phase9Wire.Request request)
+      Connection connection,
+      long accountId,
+      int opcode,
+      Phase9Wire.Request request,
+      Clock clock)
       throws SQLException {
     try (WriteTxn tx = new WriteTxn(connection)) {
       switch (opcode) {
         case L012AccountPointLedger.OPCODE_REDRAW_CARD ->
-            redrawCardInTxn(connection, accountId, request.oid(0), ThreadLocalRandom.current());
+            redrawCardInTxn(
+                connection, accountId, request.oid(0), ThreadLocalRandom.current(), clock);
         case L012AccountPointLedger.OPCODE_MAKE_CARD ->
             makeCardInTxn(connection, accountId, request.text(0), request.i(1));
         case L012AccountPointLedger.OPCODE_MAKE_RANDOM_CARD ->
             makeRandomCardInTxn(
-                connection, accountId, request.text(0), request.i(1), ThreadLocalRandom.current());
+                connection,
+                accountId,
+                request.text(0),
+                request.i(1),
+                ThreadLocalRandom.current(),
+                clock);
         case L012AccountPointLedger.OPCODE_DISASSEMBLE_CARD ->
             disassembleCardInTxn(connection, accountId, request.text(0), request.i(1));
         case L012AccountPointLedger.OPCODE_DISASSEMBLE_ALL_CARD ->
