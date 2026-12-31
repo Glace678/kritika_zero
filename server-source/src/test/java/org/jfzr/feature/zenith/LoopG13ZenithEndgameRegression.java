@@ -6,6 +6,7 @@
 
 package org.jfzr.feature.zenith;
 
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -18,6 +19,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.Packet;
@@ -50,6 +52,7 @@ public final class LoopG13ZenithEndgameRegression {
         testEndlessRiftBlessingsAndResume(db);
         testEndlessRiftAtomicRewardAndLeaderboard(db);
         testEndlessRiftSessionHardening(db);
+        testEndlessRiftCharacterLockCleanupAndConcurrency(db);
       }
       testBossAvatarPhasesMechanicsAndQuota();
       testBossAvatarPersistenceAndGuards(dbPath);
@@ -330,6 +333,98 @@ public final class LoopG13ZenithEndgameRegression {
         "Blessing retry after DB recovery succeeds and clears pending offer");
     check(queryLong(db, "SELECT count(*) FROM rift_session_blessings WHERE character_id=103") == 1L,
         "Blessing retry persisted exactly one row");
+  }
+
+  private static void testEndlessRiftCharacterLockCleanupAndConcurrency(Database db) throws Exception {
+    EndlessRiftSessionService rift = new EndlessRiftSessionService();
+    // 1. 大量从未入局角色断线，走快路径且不得残留锁条目
+    for (long cid = 800_000L; cid < 800_600L; cid++) {
+      rift.disconnectSession(cid);
+    }
+    check(characterLockCount(rift) == 0,
+        "Disconnecting never-entered characters must leave characterLocks empty");
+
+    // 2. 不存在的幽灵角色尝试 OP_RIFT_ENTER 拒入后不得残留锁条目
+    for (long ghostId = 900_000L; ghostId < 900_050L; ghostId++) {
+      Packet rejected = rift.handlePacket(db, ghostId,
+          new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new byte[0]));
+      check(new PacketReader(rejected.body()).u32() == 1L,
+          "Ghost character enter must be rejected");
+    }
+    check(characterLockCount(rift) == 0,
+        "Rejected ghost character OP_RIFT_ENTER must leave characterLocks empty");
+
+    // 3. 正常入局（含嵌套锁）后断线与退出均须回收锁条目
+    Packet enterOk = rift.handlePacket(db, 101L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new byte[0]));
+    check(new PacketReader(enterOk.body()).u32() == 0L, "Character 101 enter succeeded");
+    check(characterLockCount(rift) == 1, "Active session retains exactly one character lock");
+    rift.disconnectSession(101L);
+    check(characterLockCount(rift) == 0, "disconnectSession must reclaim idle character lock");
+
+    Packet exitOk = rift.handlePacket(db, 101L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_EXIT, new byte[0]));
+    check(new PacketReader(exitOk.body()).u32() == 0L, "Character 101 exit after disconnect succeeded");
+    check(characterLockCount(rift) == 0, "OP_RIFT_EXIT must leave characterLocks empty");
+
+    // 4. 同角色并发 handleEnter + disconnectSession / handleExit 无死锁无竞态且结束后锁表归零
+    verifyConcurrentCharacterLockLifecycle(db, rift);
+  }
+
+  private static void verifyConcurrentCharacterLockLifecycle(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    int workers = 6;
+    int iterations = 40;
+    CountDownLatch startGate = new CountDownLatch(1);
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    ExecutorService pool = Executors.newFixedThreadPool(workers);
+    try {
+      for (int i = 0; i < workers; i++) {
+        int workerId = i;
+        pool.submit(() -> runConcurrentLockWorker(db, rift, workerId, iterations, startGate, failure));
+      }
+      startGate.countDown();
+      pool.shutdown();
+      check(pool.awaitTermination(20, TimeUnit.SECONDS),
+          "Concurrent enter/disconnect/exit workers must finish without deadlock");
+    } finally {
+      pool.shutdownNow();
+    }
+    check(failure.get() == null, "Concurrent lock lifecycle threw unexpected error: " + failure.get());
+    rift.handleExit(db, 102L);
+    rift.disconnectSession(102L);
+    check(characterLockCount(rift) == 0,
+        "characterLocks must be empty after concurrent enter/disconnect/exit storm");
+  }
+
+  private static void runConcurrentLockWorker(
+      Database db,
+      EndlessRiftSessionService rift,
+      int workerId,
+      int iterations,
+      CountDownLatch startGate,
+      AtomicReference<Throwable> failure) {
+    try {
+      startGate.await();
+      for (int round = 0; round < iterations && failure.get() == null; round++) {
+        int op = (workerId + round) % 3;
+        if (op == 0) {
+          rift.handleEnter(db, 102L, 50_000L + round, 4001L);
+        } else if (op == 1) {
+          rift.disconnectSession(102L);
+        } else {
+          rift.handleExit(db, 102L);
+        }
+      }
+    } catch (Throwable err) {
+      failure.compareAndSet(null, err);
+    }
+  }
+
+  private static int characterLockCount(EndlessRiftSessionService rift) throws Exception {
+    Field locksField = EndlessRiftSessionService.class.getDeclaredField("characterLocks");
+    locksField.setAccessible(true);
+    return ((Map<?, ?>) locksField.get(rift)).size();
   }
 
   private static void testBossAvatarPhasesMechanicsAndQuota() {
