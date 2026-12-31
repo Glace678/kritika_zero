@@ -309,6 +309,8 @@ public final class AdminControlPlaneRegression {
           verifyLoginAuditFailureDoesNotLeakCookieOrSession(sessions);
           verifyCidrEarlyRejectWithoutSlotConsumption(db, sessions);
           verifyStaticUnauthPerIpAndTotalQuotas(db, sessions);
+          verifyReadOnlyBansActiveFilter(sessions);
+          verifyBackupsRotationResilience(sessions);
         }
         try (var currentConnection = db.open()) {
           check(
@@ -1419,6 +1421,162 @@ public final class AdminControlPlaneRegression {
               + beforeActiveCount
               + " got "
               + active.size());
+    } finally {
+      base = savedBase;
+    }
+  }
+
+  private static void verifyReadOnlyBansActiveFilter(SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    secrets.put("viewer", TEST_PASSWORD.toCharArray());
+    Path tempDir = Files.createTempDirectory("p9-readonly-bans-");
+    URI savedBase = base;
+    try (var tempDb = new Database(tempDir.resolve("bans.db").toString())) {
+      try (var conn = tempDb.open()) {
+        org.jfzr.fairplay.FairPlayBanStore.ensureSchema(conn);
+        org.jfzr.fairplay.FairPlayBanStore.ban(
+            conn, "ACCOUNT", "active_target", 3600, "active_ban_reason", "admin");
+        long inactiveId =
+            org.jfzr.fairplay.FairPlayBanStore.ban(
+                conn, "ACCOUNT", "inactive_target", 3600, "inactive_ban_reason", "admin");
+        check(
+            org.jfzr.fairplay.FairPlayBanStore.unban(conn, inactiveId, "admin"),
+            "seed inactive ban");
+      }
+
+      try (var plane = new AdminControlPlane(tempDb, sessions, 0, secrets)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var admin = login("admin", "SUPER_ADMIN");
+        var viewer = login("viewer", "VIEWER");
+
+        get("/api/view?view=bans&active=true", viewer, 403);
+
+        String activeOnlyBody = get("/api/view?view=bans&active=true", admin, 200).body();
+        check(
+            activeOnlyBody.contains("\"target_value\":\"active_target\"")
+                && !activeOnlyBody.contains("\"target_value\":\"inactive_target\"")
+                && countOccurrences(activeOnlyBody, "\"target_value\":") == 1,
+            "read-only bans active=true returns only active ban");
+
+        String allBody = get("/api/view?view=bans&active=false", admin, 200).body();
+        check(
+            allBody.contains("\"target_value\":\"active_target\"")
+                && allBody.contains("\"target_value\":\"inactive_target\"")
+                && countOccurrences(allBody, "\"target_value\":") == 2,
+            "read-only bans active=false returns both active and inactive bans");
+
+        String defaultBody = get("/api/view?view=bans", admin, 200).body();
+        check(
+            countOccurrences(defaultBody, "\"target_value\":") == 2,
+            "read-only bans without active param defaults to all bans");
+
+        String invalidBody = get("/api/view?view=bans&active=invalid", admin, 200).body();
+        check(
+            countOccurrences(invalidBody, "\"target_value\":") == 2,
+            "read-only bans invalid active param defaults to all bans");
+      }
+    } finally {
+      base = savedBase;
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyBackupsRotationResilience(SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    Path tempDir = Files.createTempDirectory("p9-backups-rotate-");
+    URI savedBase = base;
+    try (var tempDb = new Database(tempDir.resolve("backups.db").toString())) {
+      Path guardDir = tempDb.file().resolveSibling(tempDb.file().getFileName() + ".guard");
+      Files.createDirectories(guardDir);
+
+      byte[] keepBytes = "stable-manifest-payload\n".getBytes();
+      String keepHash = AdminSupport.sha(new String(keepBytes));
+      String keepName = "0000000000000001-" + keepHash + ".idx";
+      Path keepFile = guardDir.resolve(keepName);
+      Files.write(keepFile, keepBytes);
+
+      try (var plane = new AdminControlPlane(tempDb, sessions, 0, secrets)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var admin = login("admin", "SUPER_ADMIN");
+
+        Field dataField = AdminControlPlane.class.getDeclaredField("data");
+        dataField.setAccessible(true);
+        Object consoleData = dataField.get(plane);
+        Method scanMethod = consoleData.getClass().getDeclaredMethod("scanBackups");
+        scanMethod.setAccessible(true);
+
+        var stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+        var writerError = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        byte[] transientBytes = "rotating-manifest-payload\n".getBytes();
+        String transientHash = AdminSupport.sha(new String(transientBytes));
+        Thread rotator =
+            new Thread(
+                () -> {
+                  try {
+                    long seq = 2L;
+                    while (!stop.get()) {
+                      List<Path> created = new ArrayList<>();
+                      for (int i = 0; i < 8; i++) {
+                        String name =
+                            String.format("%016d-%s.idx", seq++, transientHash);
+                        Path p = guardDir.resolve(name);
+                        Files.write(p, transientBytes);
+                        created.add(p);
+                      }
+                      for (Path p : created) {
+                        Files.deleteIfExists(p);
+                      }
+                    }
+                  } catch (Throwable t) {
+                    writerError.set(t);
+                  }
+                },
+                "backup-rotation-sim");
+        rotator.start();
+        try {
+          for (int i = 0; i < 200; i++) {
+            List<Map<String, Object>> rows =
+                (List<Map<String, Object>>) scanMethod.invoke(consoleData);
+            boolean sawKeep =
+                rows.stream()
+                    .anyMatch(
+                        row ->
+                            keepName.equals(row.get("manifest"))
+                                && Boolean.TRUE.equals(row.get("indexVerified"))
+                                && Long.valueOf(keepBytes.length).equals(row.get("size")));
+            check(sawKeep, "scanBackups retains valid manifest during concurrent rotation");
+          }
+        } finally {
+          stop.set(true);
+          rotator.join(5000);
+        }
+        check(writerError.get() == null, "rotation simulator finished cleanly");
+
+        String httpBody = get("/api/view?view=backups", admin, 200).body();
+        check(
+            httpBody.contains(keepName) && httpBody.contains("\"size\":" + keepBytes.length),
+            "backups endpoint returns 200 and valid manifest after rotation");
+      }
+
+      // Also verify removing the .guard directory returns HTTP 200 with empty rows (not 500).
+      try (var stream = Files.list(guardDir)) {
+        for (Path p : stream.toList()) {
+          Files.deleteIfExists(p);
+        }
+      }
+      Files.deleteIfExists(guardDir);
+      var emptySecrets = new HashMap<String, char[]>();
+      emptySecrets.put("admin", TEST_PASSWORD.toCharArray());
+      try (var plane = new AdminControlPlane(tempDb, sessions, 0, emptySecrets)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var admin = login("admin", "SUPER_ADMIN");
+        String emptyBody = get("/api/view?view=backups", admin, 200).body();
+        check(
+            emptyBody.contains("\"rows\":[]"),
+            "backups endpoint returns 200 with empty rows when .guard directory is removed");
+      }
     } finally {
       base = savedBase;
     }
