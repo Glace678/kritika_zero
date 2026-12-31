@@ -140,11 +140,37 @@ final class GuildGovernance {
     return null;
   }
 
+  private static final List<String> OPTIONAL_GUILD_ID_TABLES = List.of(
+      "guild_skill_state",
+      "guild_rename_cooldown",
+      "guild_boss_member_progress",
+      "guild_boss_spawn",
+      "guild_expedition_claim_lock",
+      "guild_expedition_run",
+      "guild_dia_distribution",
+      "guild_treasury_dia",
+      "guild_management_authority",
+      "guild_siege_bid",
+      "guild_siege_stats",
+      "guild_siege_member_progress",
+      "guild_siege_ban_skill",
+      "guild_siege_reward_claim",
+      "guild_comp_round",
+      "guild_comp_entry",
+      "guild_stage_clear_record",
+      "guild_member_weekly_war",
+      "pvp_guild_siege_entry",
+      "pvp_guild_siege_result");
+
   private static void dissolveGuild(Connection connection, long guildId) throws SQLException {
-    for (String table : List.of("guild_member", "guild_application", "guild_invitation")) {
+    for (String table : List.of("guild_member", "guild_application")) {
       deleteGuildRows(connection, table, "guild_id", guildId);
     }
-    for (String optionalTable : List.of("guild_skill_state", "guild_rename_cooldown")) {
+    if (GuildDao.hasColumn(connection, "guild_invitation", "guild_id")) {
+      deleteGuildRows(connection, "guild_invitation", "guild_id", guildId);
+    }
+    cleanSpecialExtensionTables(connection, guildId);
+    for (String optionalTable : OPTIONAL_GUILD_ID_TABLES) {
       if (GuildDao.hasTable(connection, optionalTable)) {
         deleteGuildRows(connection, optionalTable, "guild_id", guildId);
       }
@@ -153,40 +179,83 @@ final class GuildGovernance {
     requireDissolved(connection, guildId);
   }
 
+  private static void cleanSpecialExtensionTables(Connection connection, long guildId)
+      throws SQLException {
+    if (GuildDao.hasTable(connection, "guild_expedition_contrib")
+        && GuildDao.hasTable(connection, "guild_expedition_run")) {
+      executeGuildUpdate(
+          connection,
+          "DELETE FROM guild_expedition_contrib WHERE run_id IN "
+              + "(SELECT run_id FROM guild_expedition_run WHERE guild_id=?)",
+          guildId);
+    }
+    if (GuildDao.hasTable(connection, "guild_siege_zone")) {
+      executeGuildUpdate(
+          connection,
+          "UPDATE guild_siege_zone SET owner_guild_id=0, occupied_at=0, state='WITHDRAWN'"
+              + " WHERE owner_guild_id=?",
+          guildId);
+    }
+    if (GuildDao.hasColumn(connection, "guild_comp_entry", "opponent_guild_id")) {
+      executeGuildUpdate(
+          connection,
+          "UPDATE guild_comp_entry SET opponent_guild_id=0, is_no_opponent=1"
+              + " WHERE opponent_guild_id=?",
+          guildId);
+    }
+    if (GuildDao.hasColumn(connection, "guild_comp_round", "opponent_guild_id")) {
+      executeGuildUpdate(
+          connection,
+          "UPDATE guild_comp_round SET opponent_guild_id=0 WHERE opponent_guild_id=?",
+          guildId);
+    }
+  }
+
+  private static void executeGuildUpdate(Connection connection, String sql, long guildId)
+      throws SQLException {
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, guildId);
+      stmt.executeUpdate();
+    }
+  }
+
   private static void deleteGuildRows(Connection connection, String table, String column, long id)
       throws SQLException {
-    try (PreparedStatement delete = connection.prepareStatement(
-        "DELETE FROM " + table + " WHERE " + column + "=?")) {
-      delete.setLong(1, id);
-      delete.executeUpdate();
-    }
+    executeGuildUpdate(connection, "DELETE FROM " + table + " WHERE " + column + "=?", id);
   }
 
   private static void requireDissolved(Connection connection, long id) throws SQLException {
-    String sql = "SELECT EXISTS(SELECT 1 FROM game_guild WHERE id=?)"
-        + " OR EXISTS(SELECT 1 FROM guild_member WHERE guild_id=?)"
-        + " OR EXISTS(SELECT 1 FROM guild_application WHERE guild_id=?)"
-        + " OR EXISTS(SELECT 1 FROM guild_invitation WHERE guild_id=?)";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      for (int parameter = 1; parameter <= 4; parameter++) {
-        query.setLong(parameter, id);
-      }
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next() || rows.getBoolean(1)) {
-          throw new SQLException("Guild dissolution left persisted rows");
-        }
-      }
+    if (hasGuildRowByColumn(connection, "game_guild", "id", id)
+        || hasGuildRowByColumn(connection, "guild_member", "guild_id", id)
+        || hasGuildRowByColumn(connection, "guild_application", "guild_id", id)
+        || (GuildDao.hasColumn(connection, "guild_invitation", "guild_id")
+            && hasGuildRowByColumn(connection, "guild_invitation", "guild_id", id))) {
+      throw new SQLException("Guild dissolution left persisted rows");
     }
-    for (String optionalTable : List.of("guild_skill_state", "guild_rename_cooldown")) {
-      if (GuildDao.hasTable(connection, optionalTable) && hasGuildRow(connection, optionalTable, id)) {
+    for (String optionalTable : OPTIONAL_GUILD_ID_TABLES) {
+      if (GuildDao.hasTable(connection, optionalTable)
+          && hasGuildRowByColumn(connection, optionalTable, "guild_id", id)) {
         throw new SQLException("Guild dissolution left persisted rows in " + optionalTable);
       }
     }
+    if (GuildDao.hasTable(connection, "guild_siege_zone")
+        && hasGuildRowByColumn(connection, "guild_siege_zone", "owner_guild_id", id)) {
+      throw new SQLException("Guild dissolution left persisted rows in guild_siege_zone");
+    }
+    if (GuildDao.hasColumn(connection, "guild_comp_entry", "opponent_guild_id")
+        && hasGuildRowByColumn(connection, "guild_comp_entry", "opponent_guild_id", id)) {
+      throw new SQLException("Guild dissolution left opponent link in guild_comp_entry");
+    }
+    if (GuildDao.hasColumn(connection, "guild_comp_round", "opponent_guild_id")
+        && hasGuildRowByColumn(connection, "guild_comp_round", "opponent_guild_id", id)) {
+      throw new SQLException("Guild dissolution left opponent link in guild_comp_round");
+    }
   }
 
-  private static boolean hasGuildRow(Connection connection, String table, long id) throws SQLException {
+  private static boolean hasGuildRowByColumn(
+      Connection connection, String table, String column, long id) throws SQLException {
     try (PreparedStatement query = connection.prepareStatement(
-        "SELECT 1 FROM " + table + " WHERE guild_id=? LIMIT 1")) {
+        "SELECT 1 FROM " + table + " WHERE " + column + "=? LIMIT 1")) {
       query.setLong(1, id);
       try (ResultSet rows = query.executeQuery()) {
         return rows.next();
@@ -601,7 +670,7 @@ final class GuildGovernance {
     if ("MASTER".equals(grade)) {
       return true;
     }
-    if (!hasAuthorityTable(connection)) {
+    if (!GuildDao.hasTable(connection, "guild_management_authority")) {
       return defaultManagerAllowed && "MANAGER".equals(grade);
     }
     String sql =
@@ -617,15 +686,6 @@ final class GuildGovernance {
         int bit = gradeBit(grade);
         return bit != 0 && (mask & bit) != 0;
       }
-    }
-  }
-
-  private static boolean hasAuthorityTable(Connection connection) throws SQLException {
-    String sql =
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guild_management_authority'";
-    try (PreparedStatement query = connection.prepareStatement(sql);
-        ResultSet rows = query.executeQuery()) {
-      return rows.next();
     }
   }
 

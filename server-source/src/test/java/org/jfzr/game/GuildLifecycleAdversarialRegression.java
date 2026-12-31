@@ -19,6 +19,8 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.protocol.WaveSpawner;
+import org.jfzr.pvp.GuildCompetitionStore;
+import org.jfzr.pvp.GuildExpeditionService;
 
 public final class GuildLifecycleAdversarialRegression {
   private GuildLifecycleAdversarialRegression() {}
@@ -37,9 +39,13 @@ public final class GuildLifecycleAdversarialRegression {
 
   private static int rawCount(Database db, String table, long guildId) throws Exception {
     String col = "game_guild".equals(table) ? "id" : "guild_id";
+    return rawCountByColumn(db, table, col, guildId);
+  }
+
+  private static int rawCountByColumn(Database db, String table, String col, long id) throws Exception {
     try (Connection conn = db.open();
         PreparedStatement q = conn.prepareStatement("SELECT count(*) FROM " + table + " WHERE " + col + "=?")) {
-      q.setLong(1, guildId);
+      q.setLong(1, id);
       try (ResultSet rows = q.executeQuery()) {
         require(rows.next(), "missing raw count");
         return rows.getInt(1);
@@ -311,6 +317,138 @@ public final class GuildLifecycleAdversarialRegression {
     System.out.println("PASS Case E: 72h grace-period isolation & restore membership preservation");
   }
 
+  // Case F: Full 26-table guild dissolution cleanup & rival/zone isolation
+  private static void verifyCaseFDissolveAll26Tables(Database db, GuildDao dao) throws Exception {
+    addChar(db, 601, 50, "CaseFMaster");
+    addChar(db, 602, 51, "CaseFMember");
+    addChar(db, 603, 52, "CaseFApplicant");
+    addChar(db, 604, 53, "CaseFInvitee");
+    addChar(db, 605, 54, "CaseFRivalMaster");
+    ensureAll26GuildSchemas(db);
+    seedGuild26Data(db, 6001L, "CaseFGuild", 601L, 602L, 603L, 604L, 6002L, 701L, 91);
+    seedGuild26Data(db, 6002L, "CaseFRival", 605L, 605L, 0L, 0L, 6001L, 702L, 92);
+
+    GuildDao.Change broken = dao.breakup(601L, "CaseFGuild");
+    require(broken.result() == 0 && broken.changed(), "Case F: breakup must succeed");
+
+    List<String> guildIdTables = List.of(
+        "guild_member", "guild_application", "guild_invitation",
+        "guild_skill_state", "guild_rename_cooldown",
+        "guild_boss_spawn", "guild_boss_member_progress",
+        "guild_expedition_run", "guild_expedition_claim_lock",
+        "guild_treasury_dia", "guild_dia_distribution",
+        "guild_management_authority",
+        "guild_siege_bid", "guild_siege_stats", "guild_siege_member_progress",
+        "guild_siege_ban_skill", "guild_siege_reward_claim",
+        "guild_comp_entry", "guild_comp_round",
+        "guild_stage_clear_record", "guild_member_weekly_war",
+        "pvp_guild_siege_entry", "pvp_guild_siege_result");
+    require(rawCount(db, "game_guild", 6001L) == 0, "Case F: game_guild row must be deleted");
+    for (String table : guildIdTables) {
+      require(rawCount(db, table, 6001L) == 0, "Case F: residual row in " + table);
+    }
+    require(rawCountByColumn(db, "guild_expedition_contrib", "run_id", 701L) == 0,
+        "Case F: guild_expedition_contrib must be cleaned for dissolved guild run");
+    require(rawCountByColumn(db, "guild_siege_zone", "owner_guild_id", 6001L) == 0,
+        "Case F: guild_siege_zone owner_guild_id must be reset");
+    require(rawCountByColumn(db, "guild_siege_zone", "zone_id", 91L) == 1,
+        "Case F: guild_siege_zone row itself must be preserved");
+    verifyCaseFRivalPreserved(db);
+    System.out.println("PASS Case F: full 26-table dissolve cleanup & rival/zone isolation");
+  }
+
+  private static void verifyCaseFRivalPreserved(Database db) throws Exception {
+    require(rawCount(db, "game_guild", 6002L) == 1, "Case F: rival game_guild must remain");
+    require(rawCount(db, "guild_member", 6002L) == 1, "Case F: rival member must remain");
+    require(rawCountByColumn(db, "guild_expedition_contrib", "run_id", 702L) == 1,
+        "Case F: rival expedition contrib must remain");
+    require(rawCountByColumn(db, "guild_siege_zone", "owner_guild_id", 6002L) == 1,
+        "Case F: rival siege zone ownership must remain");
+    require(rawCountByColumn(db, "guild_comp_entry", "opponent_guild_id", 6001L) == 0,
+        "Case F: rival comp_entry opponent_guild_id must be cleared");
+    require(rawCountByColumn(db, "guild_comp_round", "opponent_guild_id", 6001L) == 0,
+        "Case F: rival comp_round opponent_guild_id must be cleared");
+    require(rawCount(db, "guild_comp_entry", 6002L) == 1,
+        "Case F: rival comp_entry row must remain");
+  }
+
+  private static void ensureAll26GuildSchemas(Database db) throws Exception {
+    try (Connection conn = db.open()) {
+      GuildDao.ensureLifecycleSchema(conn);
+      GuildExpeditionService.ensureGuildBossSchema(conn);
+      GuildExpeditionService.ensureSchema(conn);
+      GuildCompetitionStore.ensureSchema(conn);
+    }
+    exec(db, "CREATE TABLE IF NOT EXISTS pvp_guild_siege_entry ("
+        + "zone_index INTEGER NOT NULL, guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+        + "player_name TEXT NOT NULL, state TEXT NOT NULL, room_serial INTEGER NOT NULL DEFAULT 0, "
+        + "is_watch INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (zone_index, character_id))");
+    exec(db, "CREATE TABLE IF NOT EXISTS pvp_guild_siege_result ("
+        + "zone_index INTEGER NOT NULL, guild_id INTEGER NOT NULL, score INTEGER NOT NULL DEFAULT 0, "
+        + "is_winner INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'ACTIVE', "
+        + "step INTEGER NOT NULL DEFAULT 1, step_started_at INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY (zone_index, guild_id))");
+  }
+
+  private static void seedGuild26Data(
+      Database db, long gid, String gName, long masterId, long memberId, long appId, long inviteeId,
+      long opponentGid, long runId, int zoneId) throws Exception {
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES("
+        + gid + ",'" + gName + "'," + masterId + ",20)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES("
+        + masterId + "," + gid + ",'MASTER',1)");
+    if (memberId != masterId) {
+      exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES("
+          + memberId + "," + gid + ",'NORMAL',2)");
+    }
+    if (appId > 0L) {
+      exec(db, "INSERT INTO guild_application VALUES(" + gid + "," + appId + ",'apply',10)");
+    }
+    if (inviteeId > 0L) {
+      exec(db, "INSERT INTO guild_invitation VALUES(" + gid + "," + inviteeId + "," + masterId + ",10)");
+    }
+    seedGuild26Extensions(db, gid, gName, masterId, opponentGid, runId, zoneId);
+  }
+
+  private static void seedGuild26Extensions(
+      Database db, long gid, String gName, long masterId, long opponentGid, long runId, int zoneId)
+      throws Exception {
+    for (String sql : List.of(
+        "INSERT INTO guild_skill_state VALUES(" + gid + ",'GUILD_ATK_01',1,1,9999999,1,100)",
+        "INSERT INTO guild_rename_cooldown VALUES(" + gid + ",100,9999999)",
+        "INSERT INTO guild_boss_spawn VALUES(" + gid + ",1,'Boss1',1000,500,'ACTIVE',0,'',0,100)",
+        "INSERT INTO guild_boss_member_progress VALUES(" + gid + "," + masterId + ",50,1,1,0,100)",
+        "INSERT INTO guild_expedition_run(run_id,guild_id,guild_name,stage_hash,boss_max_hp,"
+            + "boss_remaining_hp,state,started_at) VALUES(" + runId + "," + gid + ",'" + gName
+            + "',1234,1000,500,'ACTIVE',100)",
+        "INSERT INTO guild_expedition_contrib VALUES(" + runId + "," + masterId + ",'M',500,10,0,100)",
+        "INSERT INTO guild_expedition_claim_lock VALUES(" + masterId + ",1234,'2026-W52',"
+            + runId + "," + gid + ",100)",
+        "INSERT INTO guild_treasury_dia VALUES(" + gid + ",500,100)",
+        "INSERT INTO guild_dia_distribution(request_key,guild_id,actor_character_id,"
+            + "target_character_id,amount,created_at) VALUES('req-" + gid + "'," + gid + ","
+            + masterId + "," + masterId + ",10,100)",
+        "INSERT INTO guild_management_authority VALUES(" + gid + ",'RECRUIT',2,100)",
+        "INSERT INTO guild_siege_zone VALUES(" + zoneId + "," + gid + ",100,'OCCUPIED')",
+        "INSERT INTO guild_siege_bid VALUES('2026-W52'," + zoneId + "," + gid + ",100,100)",
+        "INSERT INTO guild_siege_stats VALUES(" + gid + ",100,1,1,50,100)",
+        "INSERT INTO guild_siege_member_progress VALUES(" + gid + "," + masterId + ",10,20,5,5,'')",
+        "INSERT INTO guild_siege_ban_skill VALUES(" + gid + ",'2026-W52','[]',100)",
+        "INSERT INTO guild_siege_reward_claim VALUES(" + masterId + ",'2026-W52'," + zoneId + "," + gid + ",100)",
+        "INSERT INTO guild_comp_entry VALUES('2026-S1'," + gid + ",1,1050,20,'[]',"
+            + opponentGid + ",0,1,100)",
+        "INSERT INTO guild_comp_round(season_key,guild_id,opponent_guild_id,round_no,stage_id,updated_at)"
+            + " VALUES('2026-S1'," + gid + "," + opponentGid + ",1,'Stage1',100)",
+        "INSERT INTO guild_stage_clear_record VALUES(" + gid + ",1234,'Stage1',5000,'M',100)",
+        "INSERT INTO guild_member_weekly_war VALUES('2026-W52'," + gid + "," + masterId + ",30,100)",
+        "INSERT INTO pvp_guild_siege_entry VALUES(" + zoneId + "," + gid + "," + masterId
+            + ",'M','READY',0,0,100)",
+        "INSERT INTO pvp_guild_siege_result VALUES(" + zoneId + "," + gid + ",10,0,'ACTIVE',1,100,100)")) {
+      exec(db, sql);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("guild-lifecycle-adversarial-");
     ServerConfig cfg = new ServerConfig("127.0.0.1", 39138, 39136, 39135,
@@ -327,8 +465,9 @@ public final class GuildLifecycleAdversarialRegression {
         verifyCaseCMasterSelfHeal(db, dao, ctx);
         verifyCaseDSoftDeletedTwinName(db, dao);
         verifyCaseEGracePeriodRestore(db, dao);
+        verifyCaseFDissolveAll26Tables(db, dao);
       }
     }
-    System.out.println("PASS GuildLifecycleAdversarialRegression: all cases A-E verified");
+    System.out.println("PASS GuildLifecycleAdversarialRegression: all cases A-F verified");
   }
 }

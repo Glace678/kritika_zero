@@ -91,42 +91,32 @@ final class GuildMembership {
   }
 
   static void pruneOrphanRows(Connection connection, long guildId) throws SQLException {
-    if (guildId <= 0L) {
+    if (guildId <= 0L || !GuildDao.hasTable(connection, "game_character")) {
       return;
     }
-    String[][] tableStatements = {
-      {
-        "guild_member",
-        "DELETE FROM guild_member WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)"
-      },
-      {
-        "guild_application",
-        "DELETE FROM guild_application WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)"
-      },
-      {
-        "guild_invitation",
-        "DELETE FROM guild_invitation WHERE guild_id=? AND (character_id NOT IN (SELECT id FROM game_character)"
-            + " OR inviter_id NOT IN (SELECT id FROM game_character))"
-      }
-    };
-    for (String[] entry : tableStatements) {
-      if (!tableExists(connection, entry[0])) {
+    for (String table : List.of("guild_member", "guild_application")) {
+      if (!GuildDao.hasTable(connection, table)) {
         continue;
       }
-      try (PreparedStatement delete = connection.prepareStatement(entry[1])) {
-        delete.setLong(1, guildId);
-        delete.executeUpdate();
-      }
+      String sql = "DELETE FROM " + table + " WHERE guild_id=?"
+          + " AND character_id NOT IN (SELECT id FROM game_character)";
+      executeGuildDelete(connection, sql, guildId);
+    }
+    if (GuildDao.hasTable(connection, "guild_invitation")
+        && GuildDao.hasColumn(connection, "guild_invitation", "guild_id")) {
+      String inviteSql = GuildDao.hasColumn(connection, "guild_invitation", "inviter_id")
+          ? "DELETE FROM guild_invitation WHERE guild_id=? AND (character_id NOT IN (SELECT id FROM game_character)"
+              + " OR inviter_id NOT IN (SELECT id FROM game_character))"
+          : "DELETE FROM guild_invitation WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)";
+      executeGuildDelete(connection, inviteSql, guildId);
     }
   }
 
-  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
-    try (PreparedStatement query = connection.prepareStatement(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      query.setString(1, tableName);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next();
-      }
+  private static void executeGuildDelete(Connection connection, String sql, long guildId)
+      throws SQLException {
+    try (PreparedStatement delete = connection.prepareStatement(sql)) {
+      delete.setLong(1, guildId);
+      delete.executeUpdate();
     }
   }
 
@@ -386,8 +376,10 @@ final class GuildMembership {
   }
 
   static int count(Connection connection, String countKey, long countId) throws Exception {
-    String sql = "SELECT count(*) FROM " + countKey + " t JOIN game_character ch ON ch.id=t.character_id"
-        + " WHERE t.guild_id=? AND " + GuildDao.alivePredicate(connection, "ch");
+    String sql = GuildDao.hasTable(connection, "game_character")
+        ? "SELECT count(*) FROM " + countKey + " t JOIN game_character ch ON ch.id=t.character_id"
+            + " WHERE t.guild_id=? AND " + GuildDao.alivePredicate(connection, "ch")
+        : "SELECT count(*) FROM " + countKey + " t WHERE t.guild_id=?";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, countId);
       try (ResultSet rows = statement.executeQuery()) {
@@ -434,13 +426,17 @@ final class GuildMembership {
           }
           long identifier = 0L;
 
+          String findApplicationSql = GuildDao.hasTable(connection, "game_character")
+              ? "SELECT a.character_id FROM guild_application a"
+                  + " JOIN game_character ch ON ch.id=a.character_id"
+                  + " LEFT JOIN character_protocol_identity ri ON ri.character_id=a.character_id"
+                  + " WHERE a.guild_id=? AND COALESCE(ri.player_serial,a.character_id)=? AND "
+                  + GuildDao.alivePredicate(connection, "ch")
+              : "SELECT a.character_id FROM guild_application a"
+                  + " LEFT JOIN character_protocol_identity ri ON ri.character_id=a.character_id"
+                  + " WHERE a.guild_id=? AND COALESCE(ri.player_serial,a.character_id)=?";
           try (PreparedStatement findGuildApplication =
-              connection.prepareStatement(
-                  "SELECT a.character_id FROM guild_application a"
-                      + " JOIN game_character ch ON ch.id=a.character_id"
-                      + " LEFT JOIN character_protocol_identity ri ON ri.character_id=a.character_id"
-                      + " WHERE a.guild_id=? AND COALESCE(ri.player_serial,a.character_id)=? AND "
-                      + GuildDao.alivePredicate(connection, "ch"))) {
+              connection.prepareStatement(findApplicationSql)) {
             findGuildApplication.setLong(1, currentGuild.oid());
             findGuildApplication.setLong(2, inputApproveId);
 
