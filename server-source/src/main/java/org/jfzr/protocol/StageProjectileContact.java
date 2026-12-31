@@ -176,7 +176,12 @@ final class StageProjectileContact {
         attackerSerial, fromPlayer, npcSerial, npc, player, airborne, rng, now);
   }
 
-  private static boolean isTargetAirborne(
+  /**
+   * 只读浮空判定契约：结合目标属性与服务端观测高度判断目标是否处于浮空状态。
+   * 当前仅用于命中可达性检查与 0xCC65 的 {@link #FLAG_AIRBORNE} 标志位；
+   * 浮空增伤系数与原生击退/浮空向量广播需分别由边界外公式组（DamageFormulaEngine）与协议组协同接入。
+   */
+  static boolean isTargetAirborne(
       StageCombatState room, boolean fromPlayer, int npcSerial,
       DamageFormulaEngine.Actor target, long now) {
     if (target.stats().getOrDefault("Airborne", 0d) > 0) {
