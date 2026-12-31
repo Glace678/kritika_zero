@@ -174,14 +174,57 @@ class RootCmdContractTests(unittest.TestCase):
             self.assertIn(expected_cmd, text, f"{name} missing standardized PowerShell call")
             self.assertNotIn("server-source/manage-server.ps1", text)
 
+    def test_rotate_logs_cmd_hardening_contracts(self):
+        text = (REPO_ROOT / "rotate-logs.cmd").read_text(encoding="ascii")
+        self.assertIn("setlocal DisableDelayedExpansion", text)
+        self.assertLess(
+            text.index("setlocal DisableDelayedExpansion"),
+            text.index('cd /d "%~dp0" || exit /b 1'),
+        )
+        expected_cmd = (
+            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass "
+            r'-File "%~dp0tools\rotate-local-log.ps1"'
+        )
+        self.assertIn(expected_cmd, text)
+        self.assertIn("if not [%1]==[]", text)
+        self.assertNotIn("%*", text)
+        self.assertNotIn("%~1", text)
+
     def test_legacy_cmd_hardening_contracts(self):
         text = (REPO_ROOT / "start-server-legacy.cmd").read_text(encoding="ascii")
+        self.assertIn("setlocal DisableDelayedExpansion", text)
+        self.assertNotIn("EnableDelayedExpansion", text)
+        self.assertLess(
+            text.index("setlocal DisableDelayedExpansion"),
+            text.index('cd /d "%~dp0" || exit /b 1'),
+        )
         self.assertIn('if not exist "server-source\\run" mkdir "server-source\\run"', text)
         for allowed_flag in ("--schema-only", "--localize", "--relink"):
             self.assertIn(f'"{allowed_flag}"', text)
+            self.assertIn(f"if [%1]==[{allowed_flag}]", text)
+        self.assertIn("if not [%2]==[]", text)
+        self.assertNotIn("%~1", text)
+        self.assertNotIn('if "%1"', text)
+        self.assertNotIn("\nshift", text.lower())
+        self.assertNotIn("goto :parse_args", text.lower())
         self.assertIn("KRITIKA_NONINTERACTIVE", text)
         self.assertIn("SESSIONNAME", text)
         self.assertNotIn("org.jfzr.Bootstrap %*", text)
+
+    def test_import_sdb_cmd_hardening_contracts(self):
+        text = (REPO_ROOT / "import-sdb.cmd").read_text(encoding="ascii")
+        self.assertIn("setlocal DisableDelayedExpansion", text)
+        self.assertLess(
+            text.index("setlocal DisableDelayedExpansion"),
+            text.index('cd /d "%~dp0" || exit /b 1'),
+        )
+        self.assertIn("-Djfzr.log.dir=server-source/logs", text)
+        self.assertIn('if not exist "server-source\\logs" mkdir "server-source\\logs"', text)
+        self.assertIn('if not exist "runtime\\bin\\java.exe"', text)
+        self.assertIn('"runtime\\bin\\java.exe"', text)
+        self.assertNotIn('set "JAVA=java"', text)
+        self.assertNotIn("set JAVA=java", text)
+        self.assertNotIn("%~1", text)
 
 
 if __name__ == "__main__":
