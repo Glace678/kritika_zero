@@ -61,6 +61,14 @@ public final class PhaseDEconomyRegression {
     Path dbPath = dir.resolve("test.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
       initSchema(db);
+      if (args.length == 1 && "--ordinary-legacy-mail-trigger".equals(args[0])) {
+        verifyLegacyQuantityMailTrigger(db, 1L);
+        return;
+      }
+      if (args.length == 1 && "--ordinary-trade-mail-refund".equals(args[0])) {
+        testSoftDeletedTradeRefundMailKindAndGuards();
+        return;
+      }
       if (args.length == 1 && args[0].startsWith("--ordinary-mail-receipt-")) {
         OrdinaryMailReceiptRegression.run(db, args[0].substring("--ordinary-mail-receipt-".length()));
         return;
@@ -4024,35 +4032,39 @@ public final class PhaseDEconomyRegression {
           && scalar(db, "SELECT count(*) FROM game_character WHERE id=205") == 0L,
           "Scenario C: bidder purged after outbid and mail liquidation");
 
-      // Scenario D: Legacy trigger migration adds OLD.quantity > 0 protection
-      exec(db, "DROP TRIGGER IF EXISTS tr_track2_mail_protect_unclaimed");
-      exec(db, "CREATE TRIGGER tr_track2_mail_protect_unclaimed "
-          + "BEFORE DELETE ON track2_mail "
-          + "WHEN OLD.claimed = 0 AND OLD.deleted = 0 AND ("
-          + "OLD.gold > 0 "
-          + "OR EXISTS (SELECT 1 FROM mail_currency_meta m WHERE m.mail_id = OLD.id "
-          + "AND (m.dia > 0 OR m.quartz > 0)) "
-          + "OR EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id = OLD.id "
-          + "AND a.state = 'HELD')) "
-          + "BEGIN SELECT RAISE(ABORT, 'UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED'); END");
-      try (Connection conn = db.open()) {
-        MailService.ensureSchema(conn);
-      }
-      exec(db, "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity,claimed,deleted) "
-          + "VALUES(99001,201,-99001,'LegacyItem','5 potions',1,0,'Potion_01',5,0,0)");
-      boolean triggerBlocked = false;
-      try {
-        exec(db, "DELETE FROM track2_mail WHERE id=99001");
-      } catch (java.sql.SQLException expected) {
-        triggerBlocked = expected.getMessage() != null
-            && expected.getMessage().contains("UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED");
-      }
-      check(triggerBlocked,
-          "Scenario D: migrated tr_track2_mail_protect_unclaimed blocks OLD.quantity > 0 delete");
-      TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, 201L));
-      exec(db, "DELETE FROM track2_mail WHERE id=99001");
-      check(scalar(db, "SELECT count(*) FROM track2_mail WHERE id=99001") == 0L,
-          "Scenario D: delete succeeds after returnUnclaimedPlayerMailForCharacter liquidation");
+      verifyLegacyQuantityMailTrigger(db, 201L);
     }
+  }
+
+  private static void verifyLegacyQuantityMailTrigger(Database db, long owner) throws Exception {
+    // Scenario D: Legacy trigger migration adds OLD.quantity > 0 protection
+    exec(db, "DROP TRIGGER IF EXISTS tr_track2_mail_protect_unclaimed");
+    exec(db, "CREATE TRIGGER tr_track2_mail_protect_unclaimed "
+        + "BEFORE DELETE ON track2_mail "
+        + "WHEN OLD.claimed = 0 AND OLD.deleted = 0 AND ("
+        + "OLD.gold > 0 "
+        + "OR EXISTS (SELECT 1 FROM mail_currency_meta m WHERE m.mail_id = OLD.id "
+        + "AND (m.dia > 0 OR m.quartz > 0)) "
+        + "OR EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id = OLD.id "
+        + "AND a.state = 'HELD')) "
+        + "BEGIN SELECT RAISE(ABORT, 'UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED'); END");
+    try (Connection conn = db.open()) {
+      MailService.ensureSchema(conn);
+    }
+    exec(db, "INSERT INTO track2_mail(id,owner,milestone,title,message,sent_at,gold,item,quantity,claimed,deleted) "
+        + "VALUES(99001," + owner + ",-99001,'LegacyItem','5 potions',1,0,'Potion_01',5,0,0)");
+    boolean triggerBlocked = false;
+    try {
+      exec(db, "DELETE FROM track2_mail WHERE id=99001");
+    } catch (java.sql.SQLException expected) {
+      triggerBlocked = expected.getMessage() != null
+          && expected.getMessage().contains("UNCLAIMED_ESCROW_MAIL_DELETE_BLOCKED");
+    }
+    check(triggerBlocked,
+        "Scenario D: migrated tr_track2_mail_protect_unclaimed blocks OLD.quantity > 0 delete");
+    TradeModels.runImmediate(db, conn -> MailService.returnUnclaimedPlayerMailForCharacter(conn, owner));
+    exec(db, "DELETE FROM track2_mail WHERE id=99001");
+    check(scalar(db, "SELECT count(*) FROM track2_mail WHERE id=99001") == 0L,
+        "Scenario D: delete succeeds after returnUnclaimedPlayerMailForCharacter liquidation");
   }
 }

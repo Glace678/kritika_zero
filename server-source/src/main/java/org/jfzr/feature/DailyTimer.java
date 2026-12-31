@@ -82,14 +82,14 @@ public final class DailyTimer {
   private static void fire(GameContext gameContext, FeatureHandler featureHandler) {
     try {
       fire(gameContext, featureHandler, Instant.now());
-    } catch (Throwable failure) {
-      log.warn("[daily] \u5b9a\u65f6\u8865\u53d1\u5931\u8d25: {}", failure.toString());
+    } catch (RuntimeException failure) {
+      log.warn("[daily] 定时补发失败", failure);
     }
   }
 
   static int fire(GameContext gameContext, FeatureHandler featureHandler, Instant now) {
-    boolean weeklyReset =
-        DailyGrants.businessDay(now).getDayOfWeek() == DailyGrants.WEEKLY_RESET_DAY;
+    LocalDate businessDay = DailyGrants.businessDay(now);
+    boolean weeklyReset = businessDay.getDayOfWeek() == DailyGrants.WEEKLY_RESET_DAY;
     Clock clock = Clock.fixed(now, ZoneOffset.UTC);
     int succeeded = 0;
     int failed = 0;
@@ -118,9 +118,8 @@ public final class DailyTimer {
       }
     }
 
-    if (weeklyReset && gameContext != null && gameContext.database() != null) {
-      archiveSeasonForBusinessDay(
-          gameContext.database(), DailyGrants.businessDay(now).minusDays(1));
+    if (weeklyReset) {
+      archiveSeasonForBusinessDay(gameContext.database(), businessDay.minusDays(1));
     }
 
     log.info(
@@ -141,15 +140,10 @@ public final class DailyTimer {
     int weekYear = completedBusinessDay.get(iso.weekBasedYear());
     int weekNumber = completedBusinessDay.get(iso.weekOfWeekBasedYear());
     String seasonKey = String.format("%04d-W%02d", weekYear, weekNumber);
-    try {
-      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
-      int archived = RankingPersistenceService.archiveCurrentSeason(dao, seasonKey);
-      log.info("[daily] ranking season archived season={} rows={}", seasonKey, archived);
-      return archived;
-    } catch (RuntimeException failure) {
-      log.warn("[daily] ranking season archive failed season={}: {}", seasonKey, failure.getMessage());
-      return 0;
-    }
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    int archived = RankingPersistenceService.archiveCurrentSeason(dao, seasonKey);
+    log.info("[daily] ranking season archived season={} rows={}", seasonKey, archived);
+    return archived;
   }
 
   private static void refreshSession(

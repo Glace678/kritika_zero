@@ -37,6 +37,10 @@ public final class L137ContextLifecycleTest {
   public static void main(String[] args) throws Exception {
     Path workDir = Files.createTempDirectory("jfzr-l137-context-lifecycle-");
     try {
+      if (args.length == 1 && "--constructor-rollback".equals(args[0])) {
+        testConstructorFailureRollsBackAndNeverPublishes(workDir);
+        return;
+      }
       testNormalConstructionAndClose(workDir);
       testConstructorFailureRollsBackAndNeverPublishes(workDir);
       testOpenGameDataConcurrentPrewarmFailureClosesCompletedContext(workDir);
@@ -119,6 +123,9 @@ public final class L137ContextLifecycleTest {
       } catch (InvocationTargetException wrapped) {
         Throwable cause = wrapped.getCause();
         threw = cause instanceof IllegalStateException;
+        check(java.util.Arrays.stream(cause.getSuppressed())
+                .noneMatch(error -> error instanceof NullPointerException),
+            "ctor-fail: 不得尝试关闭未完成构造的 FeatureHandler");
       }
       check(threw, "ctor-fail: 构造末尾损坏配置必须抛出 IllegalStateException");
       check(!CreateReplyBuilder.available(),

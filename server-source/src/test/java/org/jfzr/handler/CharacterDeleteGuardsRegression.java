@@ -43,6 +43,10 @@ public final class CharacterDeleteGuardsRegression {
   private CharacterDeleteGuardsRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args.length == 2 && "--legacy-name-migration".equals(args[0])) {
+      verifyLegacyCaseConflictMigrationSafety(Path.of(args[1]));
+      return;
+    }
     Path workDir = Files.createTempDirectory("character-delete-guards-");
     Path dbPath = workDir.resolve("guards.db");
     String prevDb = System.getProperty("jfzr.db.path");

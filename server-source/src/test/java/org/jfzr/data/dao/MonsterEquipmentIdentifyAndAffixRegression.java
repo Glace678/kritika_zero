@@ -44,6 +44,10 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("monster_equip_identify_affix_");
     try {
+      if (args.length == 1 && "--legacy-source-migration".equals(args[0])) {
+        verifyLegacyGroundStatusMigrationAddsSourceColumn(tempDir.resolve("legacy"));
+        return;
+      }
       verifyUnidentifiedDropHasZeroConflictOnIdentify(tempDir.resolve("case1_unidentified"));
       verifyMissingIdentifiedColumnDefaultsToSafeUnidentified(tempDir.resolve("case1b_no_col"));
       verifyIdentifiedHighGradeDropRollsSdbAffixes(tempDir.resolve("case2_sdb_affix"));

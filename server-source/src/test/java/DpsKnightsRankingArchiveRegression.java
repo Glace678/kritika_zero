@@ -38,6 +38,19 @@ public final class DpsKnightsRankingArchiveRegression {
     Database db = new Database(dbPath.toString());
     try {
       P12WaveStateDao dao = new P12WaveStateDao(db);
+      if (args.length == 1 && "--weekly-archive".equals(args[0])) {
+        verifyWeeklyArchiveRollbackAndRetry(db, dao);
+        return;
+      }
+      try (Database weekly = new Database(tempDir.resolve("weekly.db").toString())) {
+        try {
+          verifyWeeklyArchiveRollbackAndRetry(weekly, new P12WaveStateDao(weekly));
+        } finally {
+          org.jfzr.feature.P12WaveRouter.shutdownBatchEngine(weekly);
+        }
+      } finally {
+        Files.deleteIfExists(tempDir.resolve("weekly.db"));
+      }
       verifyEmptyBoardsHonestZero(dao);
       seedMultiClassStageAndKirenos(dao);
       verifyNormalDpsRoutes(dao);
@@ -50,10 +63,44 @@ public final class DpsKnightsRankingArchiveRegression {
       System.out.println("{\"dpsKnightsArchiveAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       RankingPersistenceService.resetCombatReportThrottleForTest();
+      org.jfzr.feature.P12WaveRouter.shutdownBatchEngine(db);
       db.close();
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(tempDir);
     }
+  }
+
+  // 日切只有真实写入数为零才可报告“没有新增”；SQL 故障不得伪装成重复归档。
+  private static void verifyWeeklyArchiveRollbackAndRetry(Database db, P12WaveStateDao dao)
+      throws Exception {
+    String global = RankingPersistenceService.STAGE_GROUP_GLOBAL;
+    String kirenos = RankingPersistenceService.STAGE_GROUP_KIRENOS;
+    RankingPersistenceService.recordDps(dao, 8101, "A", 1, 20, global, "", 2200, 3000, false);
+    RankingPersistenceService.recordDps(dao, 8102, "B", 2, 21, kirenos, "", 3300, 4000, true);
+    LocalDate day = LocalDate.of(2027, 1, 1); // ISO 周年仍为 2026。
+    try (Connection conn = db.open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("CREATE TRIGGER fixture_archive_failure BEFORE INSERT ON rank_dps_record "
+          + "WHEN NEW.season_key='2026-W53' AND NEW.character_id=8102 "
+          + "BEGIN SELECT RAISE(ABORT,'fixture archive write failed'); END");
+      boolean failed = false;
+      try {
+        DailyTimer.archiveSeasonForBusinessDay(db, day);
+      } catch (RuntimeException expected) {
+        for (Throwable cause = expected; cause != null; cause = cause.getCause()) {
+          if (cause instanceof java.sql.SQLException) {
+            failed = true;
+            break;
+          }
+        }
+      }
+      check(failed, "weekly archive keeps the SQLite failure cause");
+      check(RankingPersistenceService.listArchivedSeasons(dao).isEmpty(), "no partial archive");
+      stmt.execute("DROP TRIGGER fixture_archive_failure");
+    }
+    check(DailyTimer.archiveSeasonForBusinessDay(db, day) == 2, "retry archives both original rows");
+    check(DailyTimer.archiveSeasonForBusinessDay(db, day) == 0, "successful repeat is idempotent");
+    check(List.of("2026-W53").equals(RankingPersistenceService.listArchivedSeasons(dao)),
+        "ISO week-year preserved across New Year");
   }
 
   private static void verifyEmptyBoardsHonestZero(P12WaveStateDao dao) {

@@ -446,7 +446,10 @@ public final class GameContext implements AutoCloseable {
   }
 
   private void closeOwnedResources(Throwable primaryFailure) {
-    runCleanupStep(() -> this.features.close(), primaryFailure);
+    // 配置读取失败时 FeatureHandler 可能还未构造，不得给真实错误添加伪清理异常。
+    if (features != null) {
+      runCleanupStep(features::close, primaryFailure);
+    }
     runCleanupStep(() -> players.guides.close(), primaryFailure);
     runCleanupStep(() -> players.closeReturneeTracking(), primaryFailure);
     runCleanupStep(journal::close, primaryFailure);
