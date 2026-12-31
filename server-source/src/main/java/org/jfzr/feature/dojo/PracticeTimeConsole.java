@@ -1,12 +1,14 @@
 package org.jfzr.feature.dojo;
 
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.admin.AdminSupport;
 import org.jfzr.feature.zenith.TimeTravelBlackboxService;
 import org.jfzr.pvp.arena.*;
@@ -20,6 +22,8 @@ public final class PracticeTimeConsole implements AutoCloseable {
   private long lastView, ghostAt, expected, missed;
   private int x, z, action;
   private static final long STEP = 1_000_000_000L / 60;
+  public static final int MAX_LINE_CHARS = 256;
+  private static final String LINE_TOO_LONG = "local dojo command too long";
 
   PracticeTimeConsole(Path dir) throws Exception {
     gallery = new PracticeGhostStore(dir);
@@ -147,11 +151,30 @@ public final class PracticeTimeConsole implements AutoCloseable {
   }
 
   Object call(String line) throws Exception {
-    var f = clock.submit(() -> command(line.trim().split("\\s+")));
+    if (line == null) {
+      throw new IllegalArgumentException("unknown local dojo command");
+    }
+    if (line.length() > MAX_LINE_CHARS) {
+      throw new IllegalArgumentException(LINE_TOO_LONG);
+    }
+    var pending = new AtomicBoolean(true);
+    var f =
+        clock.submit(
+            () -> {
+              if (!pending.compareAndSet(true, false)) {
+                return null;
+              }
+              return command(line.trim().split("\\s+"));
+            });
     try {
       return f.get(2, TimeUnit.SECONDS);
     } catch (TimeoutException e) {
-      f.cancel(true);
+      pending.set(false);
+      f.cancel(false);
+      throw e;
+    } catch (InterruptedException e) {
+      pending.set(false);
+      f.cancel(false);
       throw e;
     } catch (ExecutionException e) {
       if (e.getCause() instanceof Exception cause) {
@@ -161,15 +184,63 @@ public final class PracticeTimeConsole implements AutoCloseable {
     }
   }
 
+  private static String readBoundedLine(BufferedReader in) throws IOException {
+    var buf = new StringBuilder();
+    boolean tooLong = false;
+    int ch;
+    while ((ch = in.read()) != -1) {
+      if (ch == '\n') {
+        break;
+      }
+      if (ch == '\r') {
+        consumeLf(in);
+        break;
+      }
+      if (buf.length() < MAX_LINE_CHARS) {
+        buf.append((char) ch);
+      } else {
+        tooLong = true;
+      }
+    }
+    if (ch == -1 && buf.isEmpty() && !tooLong) {
+      return null;
+    }
+    if (tooLong) {
+      throw new IllegalArgumentException(LINE_TOO_LONG);
+    }
+    return buf.toString();
+  }
+
+  private static void consumeLf(BufferedReader in) throws IOException {
+    in.mark(1);
+    int next = in.read();
+    if (next != '\n' && next != -1) {
+      in.reset();
+    }
+  }
+
+  private static String errorJson(String message) {
+    var payload = new LinkedHashMap<String, Object>();
+    payload.put("ok", false);
+    payload.put("error", message);
+    return AdminSupport.json(payload);
+  }
+
   public static void main(String[] args) throws Exception {
     if (args.length != 1) {
       throw new IllegalArgumentException("provide one dedicated ghost directory");
     }
     try (var svc = new PracticeTimeConsole(Path.of(args[0]));
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
-      String line;
-      while ((line = in.readLine()) != null) {
+      while (true) {
         try {
+          String line = readBoundedLine(in);
+          if (line == null) {
+            break;
+          }
+          if (line.isBlank()) {
+            continue;
+          }
           System.out.println(AdminSupport.json(Map.of("ok", true, "value", svc.call(line))));
         } catch (IllegalArgumentException
             | IllegalStateException
@@ -179,7 +250,7 @@ public final class PracticeTimeConsole implements AutoCloseable {
           if (message == null || message.isBlank()) {
             message = e.getClass().getSimpleName();
           }
-          System.out.println(AdminSupport.json(Map.of("ok", false, "error", message)));
+          System.out.println(errorJson(message));
         }
         System.out.flush();
       }
