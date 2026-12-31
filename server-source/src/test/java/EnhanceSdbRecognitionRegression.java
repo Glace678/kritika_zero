@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.random.RandomGenerator;
+import org.jfzr.balance.EnhanceItemCatalog;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
@@ -44,6 +45,7 @@ public final class EnhanceSdbRecognitionRegression {
     Path dir = Files.createTempDirectory("enhance-sdb-reg-");
     try {
       testFullSdbRecognition(dir);
+      testFailClosedAndRateUnitMonotonicity(dir);
       testMinimalSchemaFallback(dir);
       testStaticFallbackClassification();
       System.out.println("ALL ENHANCE SDB RECOGNITION REGRESSION CHECKS PASSED");
@@ -138,7 +140,7 @@ public final class EnhanceSdbRecognitionRegression {
             List.of());
     check(
         rubyOk.bonusBps() == 1000 && rubyOk.attempt().improved() && rubyOk.attempt().level() == 16,
-        "RubyRune reads 0.10 -> 1000 bps from SDB and upgrades +15->+16");
+        "RubyRune reads 10.0% -> 1000 bps from SDB and upgrades +15->+16");
 
     var cnRubyOk =
         EnhanceSync.applyWithRunes(
@@ -194,6 +196,141 @@ public final class EnhanceSdbRecognitionRegression {
     check(
         queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore,
         "all rejected attempts leave character gold untouched");
+  }
+
+  private static void testFailClosedAndRateUnitMonotonicity(Path dir) throws Exception {
+    Path dbPath = dir.resolve("fail-closed-rates.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      exec(
+          db,
+          "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+              + " EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT,"
+              + " UsableInfo_UseEffect TEXT, UsableInfo_Params_key TEXT,"
+              + " UsableInfo_Params_value TEXT, UsableInfo_TargetLimitItemLevel TEXT)");
+      exec(db, "CREATE TABLE EnhanceInfo(EnhanceLevel INTEGER PRIMARY KEY, SuccessRate REAL)");
+      exec(
+          db,
+          "INSERT INTO ItemInfo VALUES"
+              + "(101,'EnhanceStone_BadRange','CONSUME_TAB','','','40','ENHANCE','','','10'),"
+              + "(102,'EnhanceStone_NanRange','CONSUME_TAB','','','40','ENHANCE','','','abc,def'),"
+              + "(103,'EnhanceStone_ZeroRange','CONSUME_TAB','','','40','ENHANCE','','','(0, 0)'),"
+              + "(104,'EnhanceStone_FalseFlag','CONSUME_TAB','','','40','','EnhanceStone','false','(0, 0)'),"
+              + "(105,'EnhanceStone_ZeroFlag','CONSUME_TAB','','','40','','EnhanceStone','0','(0, 0)'),"
+              + "(106,'Custom_Stone_True','CONSUME_TAB','','','40','','EnhanceStone','true','(0, 0)'),"
+              + "(107,'Sub_Stone_Part','CONSUME_TAB','','','40','ENHANCE','TargetEquipPart','SUB_WEAPON','(0, 0)'),"
+              + "(108,'Rune_BadRange','CONSUME_TAB','','','40','ENHANCE_ADD_RATE',"
+              + "'AddSuccessRate|EnhanceLevelRange','5.0|10','(0, 0)'),"
+              + "(109,'Rune_BadMin','CONSUME_TAB','','','40','ENHANCE_ADD_RATE',"
+              + "'AddSuccessRate|MinEnhanceLevel','5.0|bad','(0, 0)'),"
+              + "(110,'Rune_Part','CONSUME_TAB','','','40','ENHANCE_ADD_RATE',"
+              + "'AddSuccessRate|TargetEquipPart','5.0|MAIN_WEAPON','(0, 0)'),"
+              + "(111,'Prot_BadRange','CONSUME_TAB','','','40','ENHANCE_PROTECT',"
+              + "'EnhanceLevelRange','10','(0, 0)'),"
+              + "(112,'Prot_Part','CONSUME_TAB','','','40','ENHANCE_PROTECT',"
+              + "'TargetEquipPart','MAIN_WEAPON','(0, 0)'),"
+              + "(120,'Rune_Rate1','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','1.0','(0, 0)'),"
+              + "(121,'Rune_Rate2','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','2.0','(0, 0)'),"
+              + "(122,'Rune_Rate50','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','50.0','(0, 0)'),"
+              + "(123,'Rune_Rate100','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','100.0','(0, 0)'),"
+              + "(124,'Rune_Rate150','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','150.0','(0, 0)'),"
+              + "(125,'Rune_Bps750','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','BonusBps','750','(0, 0)')");
+      exec(
+          db,
+          "INSERT INTO EnhanceInfo VALUES(1, 1.0), (2, 2.0), (3, 50.0), (4, 100.0), (5, 150.0)");
+
+      try (Connection conn = db.open()) {
+        check(
+            !EnhanceItemCatalog.isEnhanceStone(conn, 101, "EnhanceStone_BadRange", 40, "MAIN_WEAPON"),
+            "malformed range '10' must fail-closed for stone");
+        check(
+            !EnhanceItemCatalog.isEnhanceStone(conn, 102, "EnhanceStone_NanRange", 40, "MAIN_WEAPON"),
+            "non-numeric range 'abc,def' must fail-closed for stone");
+        check(
+            EnhanceItemCatalog.isEnhanceStone(conn, 103, "EnhanceStone_ZeroRange", 40, "MAIN_WEAPON"),
+            "(0, 0) range remains unbounded for stone");
+        check(
+            !EnhanceItemCatalog.isEnhanceStone(conn, 104, "EnhanceStone_FalseFlag", 40, "MAIN_WEAPON"),
+            "EnhanceStone=false must be rejected even if ID matches stone pattern");
+        check(
+            !EnhanceItemCatalog.isEnhanceStone(conn, 105, "EnhanceStone_ZeroFlag", 40, "MAIN_WEAPON"),
+            "EnhanceStone=0 must be rejected even if ID matches stone pattern");
+        check(
+            EnhanceItemCatalog.isEnhanceStone(conn, 106, "Custom_Stone_True", 40, "MAIN_WEAPON"),
+            "EnhanceStone=true must be accepted");
+        check(
+            !EnhanceItemCatalog.isEnhanceStone(conn, 107, "Sub_Stone_Part", 40, ""),
+            "empty targetEquipPart must fail-closed for part-restricted stone");
+        check(
+            !EnhanceItemCatalog.isEnhanceStone(conn, 107, "Sub_Stone_Part", 40, null),
+            "null targetEquipPart must fail-closed for part-restricted stone");
+        check(
+            EnhanceItemCatalog.isEnhanceStone(conn, 107, "Sub_Stone_Part", 40, "SUB_WEAPON"),
+            "matching targetEquipPart accepted for part-restricted stone");
+        check(
+            EnhanceItemCatalog.runeBonusBps(conn, 108, "Rune_BadRange", 40, 10, "MAIN_WEAPON") == 0,
+            "malformed EnhanceLevelRange '10' must fail-closed for rune");
+        check(
+            EnhanceItemCatalog.runeBonusBps(conn, 109, "Rune_BadMin", 40, 10, "MAIN_WEAPON") == 0,
+            "non-numeric MinEnhanceLevel must fail-closed for rune");
+        check(
+            EnhanceItemCatalog.runeBonusBps(conn, 110, "Rune_Part", 40, 10, "") == 0
+                && EnhanceItemCatalog.runeBonusBps(conn, 110, "Rune_Part", 40, 10, null) == 0
+                && EnhanceItemCatalog.runeBonusBps(conn, 110, "Rune_Part", 40, 10, "MAIN_WEAPON") == 500,
+            "part-restricted rune must fail-closed on blank/null part and pass on MAIN_WEAPON");
+        check(
+            !EnhanceItemCatalog.isProtectionItem(conn, 111, "Prot_BadRange", 40, 10, "MAIN_WEAPON"),
+            "malformed EnhanceLevelRange '10' must fail-closed for protection item");
+        check(
+            !EnhanceItemCatalog.isProtectionItem(conn, 112, "Prot_Part", 40, 10, "")
+                && EnhanceItemCatalog.isProtectionItem(conn, 112, "Prot_Part", 40, 10, "MAIN_WEAPON"),
+            "part-restricted protection item must fail-closed on blank part");
+        check(
+            !EnhanceItemCatalog.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 40, "MAIN_WEAPON"),
+            "mismatched item_row_id must fail-closed for stone when ItemInfo exists");
+        check(
+            EnhanceItemCatalog.runeBonusBps(conn, 9999, "RubyRune", 65, 15, "MAIN_WEAPON") == 0,
+            "mismatched item_row_id must fail-closed for rune when ItemInfo exists");
+        check(
+            !EnhanceItemCatalog.isProtectionItem(conn, 9999, "Event_Bind_ProtectScroll", 40, 10, "MAIN_WEAPON"),
+            "mismatched item_row_id must fail-closed for protection item when ItemInfo exists");
+
+        int r1 = EnhanceItemCatalog.runeBonusBps(conn, 120, "Rune_Rate1", 40, 10, "MAIN_WEAPON");
+        int r2 = EnhanceItemCatalog.runeBonusBps(conn, 121, "Rune_Rate2", 40, 10, "MAIN_WEAPON");
+        int r50 = EnhanceItemCatalog.runeBonusBps(conn, 122, "Rune_Rate50", 40, 10, "MAIN_WEAPON");
+        int r100 = EnhanceItemCatalog.runeBonusBps(conn, 123, "Rune_Rate100", 40, 10, "MAIN_WEAPON");
+        int r150 = EnhanceItemCatalog.runeBonusBps(conn, 124, "Rune_Rate150", 40, 10, "MAIN_WEAPON");
+        int rBps = EnhanceItemCatalog.runeBonusBps(conn, 125, "Rune_Bps750", 40, 10, "MAIN_WEAPON");
+        check(
+            r1 == 100 && r2 == 200 && r50 == 5000 && r100 == 10000 && r150 == 10000 && rBps == 750,
+            "rune bonus bps must follow explicit percentage/bps units without 1.0 inversion");
+        check(r1 < r2 && r2 < r50 && r50 < r100, "rune bonus bps must be strictly monotonic");
+
+        int s1 = EnhanceService.vanillaChanceBps(conn, 1);
+        int s2 = EnhanceService.vanillaChanceBps(conn, 2);
+        int s50 = EnhanceService.vanillaChanceBps(conn, 3);
+        int s100 = EnhanceService.vanillaChanceBps(conn, 4);
+        int s150 = EnhanceService.vanillaChanceBps(conn, 5);
+        check(
+            s1 == 100 && s2 == 200 && s50 == 5000 && s100 == 10000 && s150 == 10000,
+            "SDB EnhanceInfo SuccessRate must follow explicit percentage units without 1.0 inversion");
+        check(s1 < s2 && s2 < s50 && s50 < s100, "SDB EnhanceInfo rates must be strictly monotonic");
+      }
+    }
+
+    Path noTablePath = dir.resolve("no-iteminfo.db");
+    try (Database db = new Database(noTablePath.toString(), SoloBalance.from(new Properties()));
+        Connection conn = db.open()) {
+      check(
+          EnhanceItemCatalog.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 40, "MAIN_WEAPON"),
+          "missing ItemInfo table still allows built-in stone fallback");
+      check(
+          EnhanceItemCatalog.runeBonusBps(conn, 9999, "RubyRune", 65, 15, "MAIN_WEAPON") == 1000,
+          "missing ItemInfo table still allows built-in rune fallback");
+      check(
+          EnhanceItemCatalog.isProtectionItem(conn, 9999, "Event_Bind_ProtectScroll", 40, 10, "MAIN_WEAPON"),
+          "missing ItemInfo table still allows built-in protection fallback");
+    }
+    System.out.println("PASS fail-closed validation and monotonic percentage/bps unit conversion");
   }
 
   private static void testMinimalSchemaFallback(Path dir) throws Exception {
@@ -336,7 +473,7 @@ public final class EnhanceSdbRecognitionRegression {
             + "(24,'Enhance_DestroyShiled_All_Bind','CONSUME_TAB','','','40',"
             + "'PREVENT_ENHANCE_DESTROY','PreventDestroy','1','(0, 0)'),"
             + "(25,'RubyRune','CONSUME_TAB','','','65','ENHANCE_ADD_RATE',"
-            + "'AddSuccessRate|EnhanceLevelRange','0.10|(15, 16)','(0, 0)'),"
+            + "'AddSuccessRate|EnhanceLevelRange','10.0|(15, 16)','(0, 0)'),"
             + "(26,'CN_Cash_RubyRune_01_Bind','CONSUME_TAB','','','65','ENHANCE_LUCKY_RUNE',"
             + "'AddSuccessRate|MinEnhanceLevel|MaxEnhanceLevel','12|15|17','(0, 0)'),"
             + "(27,'Item_Avatar_Shield','CONSUME_TAB','SUB_WEAPON','','40','ENHANCE_PROTECT','','',''),"

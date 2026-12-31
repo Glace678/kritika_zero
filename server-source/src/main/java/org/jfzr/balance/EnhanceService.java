@@ -177,8 +177,8 @@ public final class EnhanceService {
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next()) {
             double raw = rs.getDouble(1);
-            if (!rs.wasNull()) {
-              return parseSdbEnhanceChanceBps(raw, level);
+            if (!rs.wasNull() && Double.isFinite(raw) && raw > 0.0) {
+              return Math.max(1, EnhanceItemCatalog.rateToBps(col, raw));
             }
           }
         }

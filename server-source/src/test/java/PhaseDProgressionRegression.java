@@ -91,7 +91,10 @@ public final class PhaseDProgressionRegression {
         + "(7,'Event_Bind_ProtectScroll','CONSUME_TAB',99,0,'RARE',0.0,'','40','','0','0',''),"
         + "(8,'Material_Ore','MATERIAL_TAB',99,0,'LOW',0.0,'','10','','0','0',''),"
         + "(9,'Sword_NoEnhance','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','','0','0','false'),"
-        + "(10,'Cheap_Potion','CONSUME_TAB',99,0,'LOW',0.0,'','1','','0','0','')");
+        + "(10,'Cheap_Potion','CONSUME_TAB',99,0,'LOW',0.0,'','1','','0','0',''),"
+        + "(12,'Cash_Enhance_DestroyShiled_Rune','CONSUME_TAB',99,0,'RARE',0.0,'','40','','0','0',''),"
+        + "(13,'GoldRune','CONSUME_TAB',99,0,'LEGENDARY',0.0,'','49','','0','0',''),"
+        + "(14,'WhiteRune','CONSUME_TAB',99,0,'LOW',0.0,'','49','','0','0','')");
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
         + "(10,1,0,0,5001,0,'Sword_Test',1,'RARE',100.0,1,0,0,11),"
         + "(11,1,1,1,5002,0,'Enchant_Attack_Rare',2,'RARE',0.0,2,0,1,0),"
@@ -251,7 +254,7 @@ public final class PhaseDProgressionRegression {
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
         + "(118,1,7,7,5021,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,3,0),"
         + "(119,1,8,8,5022,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0),"
-        + "(120,1,9,9,5023,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
+        + "(120,1,9,9,5023,0,'Cash_Enhance_DestroyShiled_Rune',12,'RARE',0.0,2,0,1,0),"
         + "(121,1,9,9,5024,0,'Material_Ore',8,'LOW',0.0,4,0,3,0),"
         + "(122,1,10,10,5025,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,4,0),"
         + "(123,1,11,11,5026,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,2,0,4,0)");
@@ -394,11 +397,11 @@ public final class PhaseDProgressionRegression {
 
   private static void testRuneCapAndProtectLimit(Database db) throws Exception {
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
-        + "(201,1,20,20,5101,0,'GoldRune',6,'LEGENDARY',0.0,10,0,1,0),"
-        + "(202,1,21,21,5102,0,'WhiteRune',6,'LOW',0.0,12,0,1,0),"
+        + "(201,1,20,20,5101,0,'GoldRune',13,'LEGENDARY',0.0,10,0,1,0),"
+        + "(202,1,21,21,5102,0,'WhiteRune',14,'LOW',0.0,12,0,1,0),"
         + "(203,1,22,22,5103,0,'Event_Bind_ProtectScroll',7,'RARE',0.0,5,0,1,0),"
-        + "(204,1,23,23,5104,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
-        + "(205,1,24,24,5105,0,'GoldRune',6,'LEGENDARY',0.0,2147483647,0,1,0)");
+        + "(204,1,23,23,5104,0,'Cash_Enhance_DestroyShiled_Rune',12,'RARE',0.0,2,0,1,0),"
+        + "(205,1,24,24,5105,0,'GoldRune',13,'LEGENDARY',0.0,2147483647,0,1,0)");
     long prevLevel = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10");
     exec(db, "UPDATE character_inventory SET enhance_level=19 WHERE id=10");
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");

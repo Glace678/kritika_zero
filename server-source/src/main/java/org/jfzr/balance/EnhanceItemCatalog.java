@@ -80,9 +80,12 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return false;
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, false);
-    if (meta == null) {
+    if (!hasItemInfoTable(conn)) {
       return isOfficialEnhanceStoneId(itemId);
+    }
+    ItemMeta meta = readItemMeta(conn, itemRowId, itemId);
+    if (meta == null) {
+      return false;
     }
     if (!meta.equipPart().isEmpty()) {
       return false;
@@ -104,7 +107,8 @@ public final class EnhanceItemCatalog {
       return ENHANCE_STONE_EFFECTS.contains(meta.effect());
     }
     if (meta.params().containsKey("enhancestone") || meta.params().containsKey("enhancematerial")) {
-      return true;
+      return isTruthyParam(meta.params().get("enhancestone"))
+          || isTruthyParam(meta.params().get("enhancematerial"));
     }
     if (meta.params().containsKey("itempackageid")
         || hasProtectionParam(meta.params())
@@ -125,9 +129,12 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return 0;
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
+    if (!hasItemInfoTable(conn)) {
       return runeBonusBps(itemId);
+    }
+    ItemMeta meta = readItemMeta(conn, itemRowId, itemId);
+    if (meta == null) {
+      return 0;
     }
     if (!isConsumableMeta(meta, targetItemLevel, curEnh, targetPart)) {
       return 0;
@@ -157,9 +164,12 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return false;
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
+    if (!hasItemInfoTable(conn)) {
       return isProtectionItem(itemId);
+    }
+    ItemMeta meta = readItemMeta(conn, itemRowId, itemId);
+    if (meta == null) {
+      return false;
     }
     if (!isConsumableMeta(meta, targetItemLevel, curEnh, targetPart)) {
       return false;
@@ -265,11 +275,12 @@ public final class EnhanceItemCatalog {
     return false;
   }
 
-  private static ItemMeta readItemMeta(
-      Connection conn, long itemRowId, String itemId, boolean fallbackById) throws SQLException {
-    if (conn == null || !TradeModels.tableExists(conn, "ItemInfo")) {
-      return null;
-    }
+  private static boolean hasItemInfoTable(Connection conn) throws SQLException {
+    return conn != null && TradeModels.tableExists(conn, "ItemInfo");
+  }
+
+  private static ItemMeta readItemMeta(Connection conn, long itemRowId, String itemId)
+      throws SQLException {
     boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
     boolean useId = hasId && itemId != null;
     String cols = buildMetaColumns(conn);
@@ -370,12 +381,24 @@ public final class EnhanceItemCatalog {
 
   private static boolean hasProtectionParam(Map<String, String> params) {
     for (String key : PROTECTION_PARAM_KEYS) {
-      String val = params.get(key);
-      if (val != null && !val.isEmpty() && !"false".equalsIgnoreCase(val) && !"0".equals(val)) {
+      if (isTruthyParam(params.get(key))) {
         return true;
       }
     }
     return false;
+  }
+
+  private static boolean isTruthyParam(String val) {
+    return val != null && !val.isEmpty() && !"false".equalsIgnoreCase(val) && !"0".equals(val);
+  }
+
+  static int rateToBps(String key, double val) {
+    if (!Double.isFinite(val) || val <= 0.0) {
+      return 0;
+    }
+    String normKey = key == null ? "" : key.trim().toLowerCase(Locale.ROOT);
+    double scaled = normKey.endsWith("bps") ? val : val * 100.0;
+    return (int) Math.clamp(Math.round(scaled), 0L, 10000L);
   }
 
   private static int parseBonusBps(Map<String, String> params) {
@@ -385,15 +408,7 @@ public final class EnhanceItemCatalog {
         continue;
       }
       try {
-        double val = Double.parseDouble(raw);
-        if (!Double.isFinite(val) || val <= 0.0) {
-          return 0;
-        }
-        if (key.endsWith("bps") || val > 100.0) {
-          return (int) Math.min(10000L, Math.round(val));
-        }
-        double scaled = val <= 1.0 ? val * 10000.0 : val * 100.0;
-        return (int) Math.min(10000L, Math.round(scaled));
+        return rateToBps(key, Double.parseDouble(raw));
       } catch (NumberFormatException ex) {
         return 0;
       }
@@ -464,7 +479,7 @@ public final class EnhanceItemCatalog {
       return true;
     }
     if (targetEquipPart == null || targetEquipPart.isBlank()) {
-      return true;
+      return false;
     }
     String normTarget = targetEquipPart.trim().toUpperCase(Locale.ROOT);
     for (String part : allowedPart.split("[,;/]")) {
