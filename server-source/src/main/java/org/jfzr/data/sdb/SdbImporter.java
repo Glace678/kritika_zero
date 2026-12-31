@@ -164,7 +164,7 @@ public final class SdbImporter {
       return;
     }
 
-    var statementsByShape = new LinkedHashMap<String, PreparedStatement>();
+    var statementsByShape = new LinkedHashMap<String, PreparedStatement>(16, 0.75f, true);
     var reader = createSourceReader(factory, new ByteArrayInputStream(bytes), bytes);
     try (AutoCloseable statements = () -> closeStatements(statementsByShape.values());
         AutoCloseable source = reader::close) {
@@ -416,27 +416,29 @@ public final class SdbImporter {
     if (separator >= 0) {
       text = text.substring(separator + 2);
     }
-
     String table = colName(text);
-    return table.isEmpty() ? "unknown" : table;
+    String resolved = table.isEmpty() ? "unknown" : table;
+    SdbImportRows.validateTargetTableName(resolved);
+    return resolved;
+  }
+
+  static boolean isAsciiIdentChar(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+        || (ch >= '0' && ch <= '9') || ch == '_';
   }
 
   static String colName(String rawName) {
     StringBuilder name = new StringBuilder(rawName.length());
-
-    for (char character : rawName.toCharArray()) {
-      name.append(
-          !Character.isLetterOrDigit(character) && character != '_' ? '_' : character);
+    for (int i = 0; i < rawName.length(); i++) {
+      char ch = rawName.charAt(i);
+      name.append(isAsciiIdentChar(ch) ? ch : '_');
     }
-
     if (name.length() == 0) {
       name.append('_');
     }
-
-    if (Character.isDigit(name.charAt(0))) {
+    if (name.charAt(0) >= '0' && name.charAt(0) <= '9') {
       name.insert(0, '_');
     }
-
     return name.toString();
   }
 
@@ -445,5 +447,4 @@ public final class SdbImporter {
   }
 
   public static record TableResult(String table, String sourceFile, int rows, int columns) {}
-
 }
