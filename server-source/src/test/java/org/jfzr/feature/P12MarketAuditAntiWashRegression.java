@@ -27,6 +27,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.redteam.guards.L068_MarketAntiWashGuard;
 import org.jfzr.session.Session;
 
 public final class P12MarketAuditAntiWashRegression {
@@ -145,11 +146,14 @@ public final class P12MarketAuditAntiWashRegression {
         + " grade TEXT DEFAULT 'RARE', item_level INTEGER DEFAULT 1,"
         + " sell_price INTEGER NOT NULL, buy_price INTEGER NOT NULL DEFAULT 0,"
         + " can_sell INTEGER NOT NULL DEFAULT 1)");
-    exec(db, "INSERT INTO account VALUES(1,'AccAlice',5000,0),(2,'AccBob',5000,0)");
+    exec(db, "INSERT INTO account VALUES(1,'AccAlice',5000,0),(2,'AccBob',5000,0),"
+        + "(3,'AccCarol',5000,0),(4,'AccDave',5000,0)");
     exec(db, "INSERT INTO game_character VALUES"
         + "(101,1,'AliceMain',100000,5000,60,NULL,'now'),"
         + "(102,1,'AliceAlt',100000,5000,60,NULL,'now'),"
-        + "(201,2,'BobMain',100000,5000,60,NULL,'now')");
+        + "(201,2,'BobMain',100000,5000,60,NULL,'now'),"
+        + "(301,3,'CarolMain',100000,5000,60,NULL,'now'),"
+        + "(401,4,'DaveMain',100000,5000,60,NULL,'now')");
     exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) VALUES"
         + "(10,'Equip_Blade_01','NONE','EQUIPMENT_TAB','010101',60,'RARE',1),"
         + "(11,'Equip_Cold_01','NONE','EQUIPMENT_TAB','010101',60,'RARE',1),"
@@ -347,37 +351,55 @@ public final class P12MarketAuditAntiWashRegression {
     Path dbPath = dir.resolve("abnormal-price.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
       seedFullSchema(db);
+      exec(db, "UPDATE game_character SET gold=1000000 WHERE id IN (101, 201, 301, 401)");
       exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
           + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
           + "(101,0,0,8001,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
           + "(101,1,1,8002,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
-          + "(101,2,2,8003,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0)");
+          + "(101,2,2,8003,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,3,3,8004,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,4,4,8005,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,5,5,8006,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,6,6,8007,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0)");
 
-      // Cold start: first deal establishes baseline without false alarm
-      var cold = Phase9Auction.listItem(db, 101L, 0, 0, 1, 1000L, 100L, 1, 3000L);
-      Phase9Auction.buyout(db, 201L, cold.listingId(), 3001L);
+      // 1. Cold start: 3 distinct buyers establish 1000G baseline without false alarm
+      var cold1 = Phase9Auction.listItem(db, 101L, 0, 0, 1, 1000L, 100L, 1, 3000L);
+      Phase9Auction.buyout(db, 201L, cold1.listingId(), 3001L);
+      var cold2 = Phase9Auction.listItem(db, 101L, 0, 1, 1, 1000L, 100L, 1, 3002L);
+      Phase9Auction.buyout(db, 301L, cold2.listingId(), 3003L);
+      var cold3 = Phase9Auction.listItem(db, 101L, 0, 2, 1, 1000L, 100L, 1, 3004L);
+      Phase9Auction.buyout(db, 401L, cold3.listingId(), 3005L);
       check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'") == 0L,
-          "cold start deal does not trigger false-positive abnormal price alert");
+          "cold start baseline deals do not trigger false-positive abnormal price alert");
 
-      // 8x deviation with default warn-only mode: allowed but logged
-      var warn = Phase9Auction.listItem(db, 101L, 0, 1, 1, 8000L, 100L, 1, 3002L);
-      Phase9Auction.buyout(db, 201L, warn.listingId(), 3003L);
+      // 2. Cold-start hard cap: unseeded item with 600000G (>= 500000G cap) is hard-blocked by default
+      var coldCapListing = Phase9Auction.listItem(db, 101L, 0, 6, 1, 600_000L, 100L, 1, 3006L);
+      expectThrows(
+          P12MarketAudit.AbnormalPriceBlockedException.class,
+          () -> Phase9Auction.buyout(db, 201L, coldCapListing.listingId(), 3007L),
+          "cold-start item >= 500000G hard-blocked by default");
+
+      // 3. Normal price (3x <= 5x) allowed without alert
+      var normal = Phase9Auction.listItem(db, 101L, 0, 3, 1, 3000L, 100L, 1, 3008L);
+      Phase9Auction.buyout(db, 201L, normal.listingId(), 3009L);
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+          + " AND item_id='Equip_Cold_01'") == 0L,
+          "3x normal price passes without abnormal price alert");
+
+      // 4. 8x deviation (5x <= ratio < 10x): allowed with warning audit log
+      var warn = Phase9Auction.listItem(db, 101L, 0, 4, 1, 8000L, 100L, 1, 3010L);
+      Phase9Auction.buyout(db, 201L, warn.listingId(), 3011L);
       check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
           + " AND item_id='Equip_Cold_01' AND blocked=0") == 1L,
-          "8x price deviation recorded in audit log without blocking by default");
+          "8x price deviation recorded in audit log without blocking");
 
-      // Hard-block mode enabled: 50000 vs avg(1000,8000)=4500 -> 11.1x >= 10.0 -> blocked!
-      var extreme = Phase9Auction.listItem(db, 101L, 0, 2, 1, 50000L, 100L, 1, 3004L);
+      // 5. Default hard-block (no system properties): 100000G (100x) vs 1000G median -> blocked!
+      var extreme = Phase9Auction.listItem(db, 101L, 0, 5, 1, 100_000L, 100L, 1, 3012L);
       long bobGoldBefore = wallet(db, 201L)[0];
-      System.setProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, "10.0");
-      try {
-        expectThrows(
-            P12MarketAudit.AbnormalPriceBlockedException.class,
-            () -> Phase9Auction.buyout(db, 201L, extreme.listingId(), 3005L),
-            "extreme price deviation hard-blocked when configured");
-      } finally {
-        System.clearProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
-      }
+      expectThrows(
+          P12MarketAudit.AbnormalPriceBlockedException.class,
+          () -> Phase9Auction.buyout(db, 201L, extreme.listingId(), 3013L),
+          "100x abnormal price hard-blocked by default without system properties");
       check(wallet(db, 201L)[0] == bobGoldBefore,
           "hard-blocked abnormal price buyout leaves buyer gold unchanged");
       check("ACTIVE".equals(Phase9Auction.getListing(db, extreme.listingId()).status()),
@@ -385,6 +407,27 @@ public final class P12MarketAuditAntiWashRegression {
       check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
           + " AND item_id='Equip_Cold_01' AND blocked=1") == 1L,
           "hard-blocked abnormal price event persisted with blocked=1");
+
+      // 6. Setting hardBlockPriceRatio=0.0 without unsafe switch cannot disable hard block
+      System.setProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, "0.0");
+      try {
+        check(P12MarketAudit.hardBlockPriceRatio() == L068_MarketAntiWashGuard.DEFAULT_HARD_BLOCK_RATIO,
+            "hardBlockPriceRatio=0.0 without unsafe switch falls back to 10.0");
+        expectThrows(
+            P12MarketAudit.AbnormalPriceBlockedException.class,
+            () -> Phase9Auction.buyout(db, 201L, extreme.listingId(), 3014L),
+            "100x abnormal price still hard-blocked when hardBlockPriceRatio=0.0 without unsafe switch");
+      } finally {
+        System.clearProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
+      }
+
+      // 7. Trimmed median anti-poisoning: injecting 1 extreme outlier (1,000,000G) still blocks 100x
+      exec(db, "INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,"
+          + "seller_id,buyer_id,settled_at) VALUES('AUCTION_BUYOUT',999,'Equip_Cold_01',1000000,1,101,501,3015)");
+      expectThrows(
+          P12MarketAudit.AbnormalPriceBlockedException.class,
+          () -> Phase9Auction.buyout(db, 201L, extreme.listingId(), 3016L),
+          "100x abnormal price still hard-blocked after 1 extreme outlier poison sample");
     }
   }
 
@@ -532,7 +575,14 @@ public final class P12MarketAuditAntiWashRegression {
       check(!P12MarketAudit.enforceRuntimeArbitrageGuard(dao, t0 + 1_000L),
           "arbitrage guard recomputes and blocks immediately after online equipment buyout");
 
-      // 4. 装备拍卖 100 倍异常高价硬拦截（在线 0x3356）：回滚且补写 blocked=1 审计
+      // 4. 装备拍卖 100 倍异常高价默认硬拦截（在线 0x3356，未配系统属性）：回滚且精准补写 1 条 blocked=1 审计
+      // 补齐另外 2 位独立买家成交样本，满足 minDistinctBuyers=3 门槛
+      exec(db, "INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,"
+          + "seller_id,buyer_id,settled_at) VALUES"
+          + "('AUCTION_BUYOUT',9001,'Equip_Cold_01',1000,1,101,301,4998),"
+          + "('AUCTION_BUYOUT',9002,'Equip_Cold_01',1000,1,101,401,4999),"
+          + "('AUCTION_ESCROW',9003,'Material_Ore_01',200,1,101,301,4998),"
+          + "('AUCTION_ESCROW',9004,'Material_Ore_01',200,1,101,401,4999)");
       var extremeEquip = Phase9Auction.listItem(db, 101L, 0, 2, 1, 100_000L, 100L, 1, fixedEpoch);
       long extremeEquipOid = -AuctionMarket.FULL_LISTING_OFFSET - extremeEquip.listingId();
       // 同步建立 Material_Ore_01 基准价 (200) 并准备 100 倍异常高价材料托管单 (20000)
@@ -548,45 +598,40 @@ public final class P12MarketAuditAntiWashRegression {
 
       long aliceGoldBeforeHard = wallet(db, 101L)[0];
       long bobGoldBeforeHard = wallet(db, 201L)[0];
-      System.setProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, "10.0");
-      try {
-        expectThrows(
-            P12MarketAudit.AbnormalPriceBlockedException.class,
-            () -> new Phase9Expansion(bobMain)
-                .execute(onlineBuyRequest(extremeEquipOid, 1), null, 201, 5L),
-            "online 0x3356 100x abnormal equipment price hard-blocked");
-        check(wallet(db, 101L)[0] == aliceGoldBeforeHard && wallet(db, 201L)[0] == bobGoldBeforeHard,
-            "online hard-blocked equipment buyout leaves gold unchanged");
-        check("ACTIVE".equals(Phase9Auction.getListing(db, extremeEquip.listingId()).status()),
-            "online hard-blocked equipment listing stays ACTIVE");
-        check(queryLong(db,
-            "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
-                + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101 AND buyer_id=201"
-                + " AND item_id='Equip_Cold_01' AND unit_price=100000 AND reference_price=1000"
-                + " AND deviation_ratio>=99.9 AND blocked=1",
-            extremeEquip.listingId()) == 1L,
-            "online hard-blocked equipment buyout persisted with full price details");
+      expectThrows(
+          P12MarketAudit.AbnormalPriceBlockedException.class,
+          () -> new Phase9Expansion(bobMain)
+              .execute(onlineBuyRequest(extremeEquipOid, 1), null, 201, 5L),
+          "online 0x3356 100x abnormal equipment price hard-blocked by default");
+      check(wallet(db, 101L)[0] == aliceGoldBeforeHard && wallet(db, 201L)[0] == bobGoldBeforeHard,
+          "online hard-blocked equipment buyout leaves gold unchanged");
+      check("ACTIVE".equals(Phase9Auction.getListing(db, extremeEquip.listingId()).status()),
+          "online hard-blocked equipment listing stays ACTIVE");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+              + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101 AND buyer_id=201"
+              + " AND item_id='Equip_Cold_01' AND unit_price=100000 AND reference_price=1000"
+              + " AND deviation_ratio>=99.9 AND blocked=1",
+          extremeEquip.listingId()) == 1L,
+          "online hard-blocked equipment buyout persisted with full price details");
 
-        // 5. 材料托管 100 倍异常高价硬拦截（在线 0x3356）：回滚且补写 blocked=1 审计
-        expectThrows(
-            P12MarketAudit.AbnormalPriceBlockedException.class,
-            () -> new Phase9Expansion(bobMain)
-                .execute(onlineBuyRequest(-extremeEscrowOrder, 2), null, 201, 6L),
-            "online 0x3356 100x abnormal escrow price hard-blocked");
-        check(wallet(db, 101L)[0] == aliceGoldBeforeHard && wallet(db, 201L)[0] == bobGoldBeforeHard,
-            "online hard-blocked escrow buyout leaves gold unchanged");
-        check(queryLong(db, "SELECT qty FROM economy_auction_escrow WHERE oid=?", extremeEscrowOrder) == 5L,
-            "online hard-blocked escrow quantity unchanged");
-        check(queryLong(db,
-            "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
-                + " AND channel='AUCTION_ESCROW' AND ref_id=? AND seller_id=101 AND buyer_id=201"
-                + " AND item_id='Material_Ore_01' AND unit_price=20000 AND reference_price=200"
-                + " AND deviation_ratio>=99.9 AND blocked=1",
-            extremeEscrowOrder) == 1L,
-            "online hard-blocked escrow buyout persisted with full price details");
-      } finally {
-        System.clearProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
-      }
+      // 5. 材料托管 100 倍异常高价默认硬拦截（在线 0x3356，未配系统属性）：回滚且精准补写 1 条 blocked=1 审计
+      expectThrows(
+          P12MarketAudit.AbnormalPriceBlockedException.class,
+          () -> new Phase9Expansion(bobMain)
+              .execute(onlineBuyRequest(-extremeEscrowOrder, 2), null, 201, 6L),
+          "online 0x3356 100x abnormal escrow price hard-blocked by default");
+      check(wallet(db, 101L)[0] == aliceGoldBeforeHard && wallet(db, 201L)[0] == bobGoldBeforeHard,
+          "online hard-blocked escrow buyout leaves gold unchanged");
+      check(queryLong(db, "SELECT qty FROM economy_auction_escrow WHERE oid=?", extremeEscrowOrder) == 5L,
+          "online hard-blocked escrow quantity unchanged");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+              + " AND channel='AUCTION_ESCROW' AND ref_id=? AND seller_id=101 AND buyer_id=201"
+              + " AND item_id='Material_Ore_01' AND unit_price=20000 AND reference_price=200"
+              + " AND deviation_ratio>=99.9 AND blocked=1",
+          extremeEscrowOrder) == 1L,
+          "online hard-blocked escrow buyout persisted with full price details");
 
       check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1") == 4L,
           "all 4 online 0x3356 market blocks persisted in p12_market_audit_log");

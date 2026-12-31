@@ -106,6 +106,12 @@ public final class L145AuctionOnlineAuditRollbackTest {
       check(
           "SOLD".equals(Phase9Auction.getListing(db, listing1.listingId()).status()),
           "正常成交后挂单应变为 SOLD");
+      exec(
+          db,
+          "INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,"
+              + "seller_id,buyer_id,settled_at) VALUES"
+              + "('AUCTION_BUYOUT',9001,'Equip_Blade_01',2000,1,101,301,1739999998),"
+              + "('AUCTION_BUYOUT',9002,'Equip_Blade_01',2000,1,101,401,1739999999)");
 
       var extremeListing =
           Phase9Auction.listItem(db, 101L, 0, 1, 1, 20000L, 1000L, 1, FIXED_EPOCH_SEC);
@@ -199,6 +205,12 @@ public final class L145AuctionOnlineAuditRollbackTest {
           Phase9GameplayRouter.dispatch(
               bobGame, wirePacket(0x3356, -normalOrder, 1), null, 201, 21L);
       check(statusOf(baselineReply) == 0L, "跨账号正常在线购买材料托管单应成功建立基线");
+      exec(
+          db,
+          "INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,"
+              + "seller_id,buyer_id,settled_at) VALUES"
+              + "('AUCTION_ESCROW',9003,'Material_Ore_01',200,1,101,301,1739999998),"
+              + "('AUCTION_ESCROW',9004,'Material_Ore_01',200,1,101,401,1739999999)");
 
       long bobGoldBefore = goldOf(db, 201L);
       long aliceGoldBefore = goldOf(db, 101L);
