@@ -245,10 +245,8 @@ public final class P12BingoEventService {
     String itemId = "P12_Bingo_Stack_Reward_" + threshold;
     P12BingoBoardStore.recordRewardLedgerInTx(
         connection, characterId, eventId, board.boardNumber(), "stack:" + threshold, itemId, 1, nowMillis);
-    if (P12BingoBoardStore.hasStockInventory(connection)) {
-      return P12BingoBoardStore.grantRewardItemInTx(connection, characterId, itemId, 2000L + threshold);
-    }
-    return List.of();
+    return P12EventRewardBridge.grantRewardItemInTx(
+        connection, characterId, itemId, 1, null, "Inventory full for bingo stack reward");
   }
 
   private static void handleResetBoard(

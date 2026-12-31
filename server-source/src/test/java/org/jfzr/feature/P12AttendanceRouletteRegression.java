@@ -116,6 +116,7 @@ public final class P12AttendanceRouletteRegression {
     P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
     int actorId = 5001;
     try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
       P12WaveStateDao dao = new P12WaveStateDao(db);
 
       // 1. Read-only queries before any attendance return zeros without creating rows.
@@ -306,6 +307,11 @@ public final class P12AttendanceRouletteRegression {
   }
 
   private static void seedStockTables(Database db, int actorId) throws SQLException {
+    seedStockTables(db, actorId, 1);
+  }
+
+  private static void seedStockTables(Database db, int actorId, int maxPossessionLimit)
+      throws SQLException {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
       st.execute(
@@ -342,9 +348,10 @@ public final class P12AttendanceRouletteRegression {
               + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
               + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
               + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
-      // MaxPossessionLimit = 1 allows Day 1 (count=1) and triggers RewardInventory.Full on Day 2.
       st.execute(
-          "INSERT INTO ItemInfo VALUES (101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, 1, 'RARE', 100.0)");
+          "INSERT INTO ItemInfo VALUES (101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, "
+              + maxPossessionLimit
+              + ", 'RARE', 100.0)");
     }
   }
 
@@ -352,6 +359,7 @@ public final class P12AttendanceRouletteRegression {
     Path dbPath = tempDir.resolve("roulette-wire.db");
     try (Database db = new Database(dbPath.toString())) {
       try {
+        seedStockTables(db, 7701, 999);
         Session session = new Session("roulette-wire", null, null);
         session.characterId(7701);
         session.playerSerial(17701);
@@ -418,6 +426,7 @@ public final class P12AttendanceRouletteRegression {
     P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
     int actorId = 8101;
     try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
 
@@ -498,6 +507,7 @@ public final class P12AttendanceRouletteRegression {
     int actorId = 8201;
     int threads = 6;
     try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
       P12AttendanceRouletteService.ensureSchema(dao);
@@ -699,6 +709,48 @@ public final class P12AttendanceRouletteRegression {
     Files.deleteIfExists(Path.of(dbPath + "-shm"));
   }
 
+  private static void verifyMissingStockAndCatalogFailClosed(Path tempDir) throws Exception {
+    Path noStockDb = tempDir.resolve("roulette-nostock.db");
+    Path missingItemDb = tempDir.resolve("roulette-noitem.db");
+    MutableClock clock = new MutableClock(LocalDate.of(2026, 6, 1), ZoneOffset.UTC);
+    P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
+    int actorId = 9101;
+    try (Database db = new Database(noStockDb.toString())) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
+      assertSpinRejected(service, dao, actorId, "missing stock tables");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette") == 0,
+          "missing stock tables rolls back p12_attendance_roulette");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 0,
+          "missing stock tables rolls back reward log");
+    } finally {
+      deleteDbFiles(noStockDb);
+    }
+    try (Database db = new Database(missingItemDb.toString())) {
+      seedStockTables(db, actorId, 999);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM ItemInfo WHERE Id = 'Event_Bind_EnhanceStone'");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
+      assertSpinRejected(service, dao, actorId, "missing ItemInfo catalog row");
+      check(
+          scalarInt(db, "SELECT gold FROM game_character WHERE id=" + actorId) == 1000,
+          "missing ItemInfo rolls back gold");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette") == 0,
+          "missing ItemInfo rolls back p12_attendance_roulette");
+      check(
+          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 0,
+          "missing ItemInfo rolls back reward log");
+    } finally {
+      deleteDbFiles(missingItemDb);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-attendance-roulette-");
     try {
@@ -708,6 +760,7 @@ public final class P12AttendanceRouletteRegression {
       verifyBusinessDayBoundaryRollbackAndCorruptedDate(tempDir);
       verifyConcurrentSameDaySpinsGrantOnce(tempDir);
       verifyEventWindowFailClosed(tempDir);
+      verifyMissingStockAndCatalogFailClosed(tempDir);
       System.out.println(
           "{\"p12AttendanceRouletteAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {

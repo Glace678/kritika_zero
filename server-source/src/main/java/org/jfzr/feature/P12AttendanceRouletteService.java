@@ -21,7 +21,6 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.social.community.SocialBody;
@@ -448,66 +447,18 @@ public final class P12AttendanceRouletteService {
       RouletteReward reward,
       long nowMillis)
       throws SQLException {
-    boolean stockGoldUpdated = false;
-    String deliveryMode = "LEDGER_ONLY";
-    if (hasStockCharacter(connection, characterId)) {
-      if (reward.gold() > 0L) {
-        StockLedgerRows.adjustCharacterWallet(connection, characterId, reward.gold(), 0L);
-        stockGoldUpdated = true;
-      }
-      deliveryMode = deliverStockItemIfAvailable(connection, characterId, reward);
-    }
+    P12EventRewardBridge.RewardBundleSync granted =
+        P12EventRewardBridge.grantRewardBundleStrictInTx(
+            connection,
+            characterId,
+            reward.gold(),
+            reward.itemId(),
+            reward.count(),
+            "inventory full for attendance reward");
+    String deliveryMode = "STOCK_INVENTORY_AND_WALLET";
     insertRewardLedger(
         connection, characterId, eventId, attendDate, roulettePosition, reward, deliveryMode, nowMillis);
-    return new GrantOutcome(deliveryMode, stockGoldUpdated);
-  }
-
-  private static boolean hasStockCharacter(Connection connection, int characterId) throws SQLException {
-    return P12StockSaveBridge.isEnabled()
-        && TradeModels.tableExists(connection, "game_character")
-        && TradeModels.columnExists(connection, "game_character", "gold")
-        && StockLedgerRows.hasStockCharacter(connection, characterId);
-  }
-
-  private static String deliverStockItemIfAvailable(
-      Connection connection, int characterId, RouletteReward reward) throws SQLException {
-    if (!canGrantStockItem(connection, reward.itemId())) {
-      return "STOCK_WALLET";
-    }
-    try {
-      RewardInventory.give(connection, characterId, reward.itemId(), reward.count());
-      return "STOCK_INVENTORY_AND_WALLET";
-    } catch (RewardInventory.Full full) {
-      throw new BusinessRejectionException("inventory full for attendance reward");
-    } catch (SQLException sqlFailure) {
-      throw sqlFailure;
-    } catch (Exception failure) {
-      throw new BusinessRejectionException("attendance reward grant failed: " + failure.getMessage());
-    }
-  }
-
-  private static boolean canGrantStockItem(Connection connection, String itemId) throws SQLException {
-    if (itemId == null || itemId.isBlank()) {
-      return false;
-    }
-    if (!TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.tableExists(connection, "character_inventory_expansion")
-        || !TradeModels.tableExists(connection, "InventoryExtendLevelInfo")
-        || !TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.tableExists(connection, "inventory_tab_map")) {
-      return false;
-    }
-    String sql = """
-        SELECT 1 FROM ItemInfo i
-        JOIN inventory_tab_map m ON m.code = i.InventoryTab AND m.code <> 'PENDING'
-        WHERE i.Id = ? LIMIT 1
-        """;
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setString(1, itemId);
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next();
-      }
-    }
+    return new GrantOutcome(deliveryMode, granted.goldUpdated());
   }
 
   private static void insertRewardLedger(

@@ -782,7 +782,8 @@ public final class P12BingoEventRegression {
     try (Connection connection = db.open();
         Statement statement = connection.createStatement()) {
       statement.execute(
-          "CREATE TABLE IF NOT EXISTS game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT)");
+          "CREATE TABLE IF NOT EXISTS game_character("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, level INTEGER NOT NULL DEFAULT 60)");
       statement.execute(
           "CREATE TABLE IF NOT EXISTS character_inventory("
               + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -797,10 +798,37 @@ public final class P12BingoEventRegression {
               + "durability REAL NOT NULL DEFAULT 100.0,"
               + "stack_count INTEGER NOT NULL DEFAULT 1,"
               + "equipped INTEGER NOT NULL DEFAULT 0,"
+              + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+              + "option_choice TEXT NOT NULL DEFAULT '',"
               + "tab INTEGER NOT NULL DEFAULT 0)");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+      statement.execute(
+          "INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml', 1, 24, 0)");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+              + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+      statement.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES ('MATERIAL', 2, 'ROLE')");
+      statement.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+              + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+              + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      for (int threshold = 1; threshold <= P12BingoEventService.LINE_COUNT; threshold++) {
+        statement.execute(
+            "INSERT OR IGNORE INTO ItemInfo VALUES ("
+                + (2000 + threshold)
+                + ", 'P12_Bingo_Stack_Reward_"
+                + threshold
+                + "', 'MATERIAL', 99, 99, 'RARE', 100.0)");
+      }
       try (PreparedStatement insertChar =
           connection.prepareStatement(
-              "INSERT OR IGNORE INTO game_character VALUES (?, 1001, 'BingoHero')")) {
+              "INSERT OR IGNORE INTO game_character(id, account_id, name) VALUES (?, 1001, 'BingoHero')")) {
         insertChar.setInt(1, characterId);
         insertChar.executeUpdate();
       }
@@ -857,6 +885,39 @@ public final class P12BingoEventRegression {
             queryInt(db, "SELECT count(*) FROM p12_bingo_reward_ledger WHERE event_id='EVT_NO_INV'")
                 == 0,
             "missing character_inventory creates 0 reward ledger rows");
+
+        // Pre-seed a board with 1 completed line and verify 0x20C3 fails closed without mutating mask/ledger.
+        try (Connection connection = db.open();
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "INSERT INTO p12_bingo_board "
+                  + "(character_id, event_id, board_number, opened_mask, claimed_line_mask, stack_reward_mask, reset_count, updated_at) "
+                  + "VALUES (7004, 'EVT_NO_INV', 1, 31, 1, 0, 0, 1000)");
+        }
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        boolean stackRejected = false;
+        try {
+          P12BingoEventService.handle(
+              dao,
+              session.characterId(),
+              P12EventSessionService.OP_EVENT_BINGO_STACK_REWARD,
+              encodeStackRewardReq("EVT_NO_INV", 1),
+              new HashMap<>());
+        } catch (P12WaveStateDao.BusinessRejectionException expected) {
+          stackRejected = true;
+        }
+        check(stackRejected, "missing character_inventory rejects 0x20C3 stack reward");
+        check(
+            queryInt(
+                    db,
+                    "SELECT stack_reward_mask FROM p12_bingo_board "
+                        + "WHERE character_id=7004 AND event_id='EVT_NO_INV'")
+                == 0,
+            "missing character_inventory rolls back stack_reward_mask");
+        check(
+            queryInt(db, "SELECT count(*) FROM p12_bingo_reward_ledger WHERE event_id='EVT_NO_INV'")
+                == 0,
+            "missing character_inventory rolls back 0x20C3 reward ledger");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }

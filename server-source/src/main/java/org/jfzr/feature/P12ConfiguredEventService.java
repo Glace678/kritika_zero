@@ -1,6 +1,6 @@
 /* 【模块职责】接管校园签到 V1/V2(0xD634/0x8E56)、活动幸运抽(0x6008)、礼物准备(0x1E9B)与疲劳活动(0x0F7C)的配置驱动发奖。
  * 【上游入口与下游输出】由 P12EventSessionService 活动分支委派，读 P12EventConfigStore 并在单事务内写库存、钱包、去重表与台账。
- * 【线程模型与不变量】严格按东八区 06:00 CST 业务日去重；禁止静默 LEDGER_ONLY(qty=0)；背包满或无合法配置时整单回滚。
+ * 【线程模型与不变量】严格按东八区 06:00 CST 业务日去重；禁止只记账不发奖；背包满或无合法配置时整单回滚。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更五条活动路由规则后运行 P12ConfiguredEventServiceRegression 与 P12AllWavesRegression。
  */
 
@@ -19,7 +19,6 @@ import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
@@ -215,34 +214,27 @@ public final class P12ConfiguredEventService {
     int dayTier = ((attendCount - 1) % 7) + 1;
     int itemQty = dayTier == 7 ? 3 : 1;
     long goldReward = 500L * dayTier;
-    List<FeatureDb.InventoryChange> changes = List.of();
-    String grantedItem = "";
-    int grantedQty = 0;
-    String usableItem =
-        P12EventRewardSupport.findFirstUsableItem(
-            connection, P12EventRewardSupport.DEFAULT_REWARD_ITEM);
-    if (!usableItem.isEmpty()) {
-      changes = P12EventRewardSupport.grantItemStrict(connection, characterId, usableItem, itemQty);
-      grantedItem = usableItem;
-      grantedQty = itemQty;
-    }
-    boolean goldUpdated =
-        P12EventRewardSupport.grantGoldIfSupported(connection, characterId, goldReward);
-    if (!changes.isEmpty() || goldUpdated) {
-      String eventKey = eventId.isEmpty() ? SCHOOL_DEFAULT_KEY : SCHOOL_KEY_PREFIX + eventId;
-      P12EventRewardSupport.insertRewardLedger(
-          connection,
-          characterId,
-          opcode,
-          eventKey,
-          0L,
-          1,
-          grantedItem,
-          grantedQty,
-          P12EventRewardSupport.STATUS_GRANTED,
-          nowMillis);
-    }
-    return new SchoolOutcome(attendCount, changes, goldUpdated);
+    P12EventRewardBridge.RewardBundleSync granted =
+        P12EventRewardBridge.grantRewardBundleStrictInTx(
+            connection,
+            characterId,
+            goldReward,
+            P12EventRewardSupport.DEFAULT_REWARD_ITEM,
+            itemQty,
+            "inventory full for school attendance reward");
+    String eventKey = eventId.isEmpty() ? SCHOOL_DEFAULT_KEY : SCHOOL_KEY_PREFIX + eventId;
+    P12EventRewardSupport.insertRewardLedger(
+        connection,
+        characterId,
+        opcode,
+        eventKey,
+        0L,
+        1,
+        P12EventRewardSupport.DEFAULT_REWARD_ITEM,
+        itemQty,
+        P12EventRewardSupport.STATUS_GRANTED,
+        nowMillis);
+    return new SchoolOutcome(attendCount, granted.changes(), granted.goldUpdated());
   }
 
   private LuckyDrawOutcome executeLuckyDrawInTx(
@@ -253,14 +245,11 @@ public final class P12ConfiguredEventService {
       String businessDay,
       long nowMillis)
       throws SQLException {
-    require(
-        P12EventRewardSupport.hasFullInventorySchema(connection)
-            && P12EventRewardSupport.hasStockCharacter(connection, characterId),
-        "lucky draw reward inventory unavailable");
-    String usableItem =
-        P12EventRewardSupport.findFirstUsableItem(
-            connection, P12EventRewardSupport.DEFAULT_REWARD_ITEM);
-    require(!usableItem.isEmpty(), "lucky draw reward item missing in catalog");
+    P12EventRewardBridge.requireFullRewardSchemaInTx(connection);
+    P12EventRewardBridge.requireStockCharacterInTx(connection, characterId);
+    P12EventRewardBridge.requireUsableItemInTx(
+        connection, P12EventRewardSupport.DEFAULT_REWARD_ITEM);
+    String usableItem = P12EventRewardSupport.DEFAULT_REWARD_ITEM;
     int usedToday =
         P12EventRewardSupport.loadDailyPlayCount(connection, characterId, eventKey, businessDay);
     int remaining = Math.max(0, DEFAULT_LUCKY_DRAW_DAILY_LIMIT - usedToday);
@@ -302,7 +291,7 @@ public final class P12ConfiguredEventService {
       totalGold += entry.gold();
     }
     boolean goldUpdated =
-        P12EventRewardSupport.grantGoldIfSupported(connection, characterId, totalGold);
+        P12EventRewardBridge.grantGoldStrictInTx(connection, characterId, totalGold);
     P12EventRewardSupport.insertRewardLedger(
         connection,
         characterId,
@@ -358,28 +347,7 @@ public final class P12ConfiguredEventService {
       int grantCount,
       long nowMillis)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "game_character")) {
-      P12EventRewardSupport.insertRewardLedger(
-          connection,
-          characterId,
-          P12EventSessionService.OP_EVENT_PRESENT_READY,
-          PRESENT_READY_EVENT_KEY,
-          recipientOid,
-          grantCount,
-          "",
-          0,
-          P12EventRewardSupport.STATUS_CODEC_ONLY,
-          nowMillis);
-      return new PresentOutcome(grantCount, List.of(), targetOwner);
-    }
-    require(
-        P12EventRewardSupport.hasFullInventorySchema(connection)
-            && P12EventRewardSupport.hasStockCharacter(connection, targetOwner),
-        "present recipient or inventory schema unavailable");
-    String itemId =
-        P12EventRewardSupport.findFirstUsableItem(
-            connection, P12EventRewardSupport.DEFAULT_REWARD_ITEM);
-    require(!itemId.isEmpty(), "present reward item missing in catalog");
+    String itemId = P12EventRewardSupport.DEFAULT_REWARD_ITEM;
     List<FeatureDb.InventoryChange> changes =
         P12EventRewardSupport.grantItemStrict(connection, targetOwner, itemId, grantCount);
     P12EventRewardSupport.insertRewardLedger(
@@ -431,7 +399,7 @@ public final class P12ConfiguredEventService {
       grantedQty = 1;
     }
     boolean goldUpdated =
-        P12EventRewardSupport.grantGoldIfSupported(connection, characterId, FATIGUE_SUPPLY_GOLD);
+        P12EventRewardBridge.grantGoldStrictInTx(connection, characterId, FATIGUE_SUPPLY_GOLD);
     if (changes.isEmpty() && !goldUpdated) {
       throw new BusinessRejectionException("fatigue event reward catalog unavailable");
     }
