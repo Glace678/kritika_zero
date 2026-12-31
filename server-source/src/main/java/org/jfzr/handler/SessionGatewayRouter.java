@@ -65,7 +65,6 @@ final class SessionGatewayRouter {
       return;
     }
     clientSession.shutdownRequested(true);
-    clientSession.revoke();
     clientSession.secondPasswordAuthenticated(false);
     clientSession.switchPending(false);
     if (clientSession.account() != null && !clientSession.account().isEmpty()) {
@@ -80,11 +79,12 @@ final class SessionGatewayRouter {
         clientSession.characterId());
     if (clientSession.channel() != null) {
       game.ctx.sendPacketAndClose(clientSession, reply);
+      game.onDisconnect(clientSession);
       clientSession.revoke();
       return;
     }
-    clientSession.revoke();
     game.onDisconnect(clientSession);
+    clientSession.revoke();
   }
 
   static void onGatewaySelection(GameHandler game, Session clientSession, Packet packet) {

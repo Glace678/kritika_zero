@@ -147,6 +147,7 @@ public final class GatewayHandler
   @Override
   public void onPacket(Session clientSession, Packet packet) {
     if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
       return;
     }
@@ -157,6 +158,7 @@ public final class GatewayHandler
 
   private void handlePacket(Session clientSession, Packet packet) {
     if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
       return;
     }
@@ -233,6 +235,7 @@ public final class GatewayHandler
       clientLogon = ClientLogon.read(packet);
     } catch (RuntimeException failure) {
       log.warn("[Gateway] LogOn 解析失败: {}", failure.toString());
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
       return;
     }
