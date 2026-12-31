@@ -15,6 +15,8 @@ import static org.jfzr.admin.AdminSupport.*;
 import java.net.InetSocketAddress;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
@@ -24,6 +26,8 @@ import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 
 public final class LiveGmOperator {
+  public static final String AUDIT_COOLDOWN_MS_PROP = "jfzr.p9.gmAuditCooldownMs";
+  private static final long DEFAULT_AUDIT_COOLDOWN_NS = TimeUnit.SECONDS.toNanos(30L);
   private static final String AUDIT_SELECT =
       "SELECT id,at,actor,role,action,target,before_json,after_json,rollback_token,previous,digest "
           + "FROM p9_admin_audit_log";
@@ -39,8 +43,10 @@ public final class LiveGmOperator {
   private final SqliteWriteBatchEngine sql;
   private final LiveGmOperator previousActive;
   private final ServerTuning tuning = new ServerTuning();
-  private final java.util.concurrent.atomic.AtomicLong mailSeq =
-      new java.util.concurrent.atomic.AtomicLong();
+  private final AtomicLong mailSeq = new AtomicLong();
+  private final long auditCooldownNanos;
+  private final long auditEpochNs = System.nanoTime();
+  private final AtomicLong lastAuditScanNs = new AtomicLong();
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(LiveGmOperator.class);
   private final GmDataOperations.DeniedAuditThrottle deniedThrottle =
@@ -91,9 +97,21 @@ public final class LiveGmOperator {
       String bindHost,
       String adminHost)
       throws Exception {
+    this(db, sessions, sql, bindHost, adminHost, resolveAuditCooldownNanos());
+  }
+
+  LiveGmOperator(
+      Database db,
+      SessionManager sessions,
+      SqliteWriteBatchEngine sql,
+      String bindHost,
+      String adminHost,
+      long auditCooldownNanos)
+      throws Exception {
     this.db = db;
     this.sessions = sessions;
     this.sql = sql;
+    this.auditCooldownNanos = Math.max(0L, auditCooldownNanos);
     setProtectedBindHosts(bindHost, adminHost);
     var services = new GmOperationServices(db, sessions, sql, tuning, mailSeq,
         () -> noticeBroadcaster, () -> globalNoticeBroadcaster, AUDIT_SELECT,
@@ -633,25 +651,121 @@ public final class LiveGmOperator {
       case "kick" -> community.handleGmKick(login, parts);
       case "status" -> community.handleGmStatus(login);
       case "reload" -> community.handleGmReload(login);
-      case "audit" -> handleGmAudit();
+      case "audit" -> handleGmAudit(login);
       default -> Map.of("ok", false, "error", "unknown_gm_subcommand", "subcommand", sub);
     };
   }
 
-  private Map<String, Object> handleGmAudit() {
+  private record AuditSlotAttempt(boolean acquired, long previousSlotNs, long remainingNs) {}
+
+  private static long resolveAuditCooldownNanos() {
+    Long configuredMs = Long.getLong(AUDIT_COOLDOWN_MS_PROP);
+    if (configuredMs == null || configuredMs < 0L) {
+      return DEFAULT_AUDIT_COOLDOWN_NS;
+    }
+    return TimeUnit.MILLISECONDS.toNanos(configuredMs);
+  }
+
+  private AuditSlotAttempt tryAcquireAuditSlot(long nowElapsedNs) {
+    if (auditCooldownNanos <= 0L) {
+      long prev = lastAuditScanNs.getAndSet(nowElapsedNs);
+      return new AuditSlotAttempt(true, prev, 0L);
+    }
+    while (true) {
+      long prev = lastAuditScanNs.get();
+      if (prev != 0L) {
+        long elapsed = nowElapsedNs - prev;
+        if (elapsed < auditCooldownNanos) {
+          return new AuditSlotAttempt(false, prev, auditCooldownNanos - elapsed);
+        }
+      }
+      if (lastAuditScanNs.compareAndSet(prev, nowElapsedNs)) {
+        return new AuditSlotAttempt(true, prev, 0L);
+      }
+    }
+  }
+
+  private Map<String, Object> recordAuditCooldownDenial(AdminAuth.Login login, long remainingNs)
+      throws Exception {
+    long retryAfterMs = Math.max(1L, (remainingNs + 999_999L) / 1_000_000L);
+    long deniedAuditId =
+        sql.write(
+            true,
+            conn -> {
+              ensureSchema(conn);
+              return appendAudit(
+                  conn,
+                  login,
+                  "gm_audit_denied",
+                  "inventory_snapshot",
+                  Map.of(),
+                  Map.of("denied", true, "reason", "audit_cooldown", "retryAfterMs", retryAfterMs),
+                  null);
+            });
+    return Map.of(
+        "ok", false,
+        "action", "audit",
+        "error", "audit_cooldown",
+        "retryAfterMs", retryAfterMs,
+        "auditId", deniedAuditId);
+  }
+
+  private long recordAuditStart(AdminAuth.Login login) throws Exception {
+    return sql.write(
+        true,
+        conn -> {
+          ensureSchema(conn);
+          return appendAudit(
+              conn,
+              login,
+              "gm_audit_start",
+              "inventory_snapshot",
+              Map.of(),
+              Map.of("phase", "start"),
+              null);
+        });
+  }
+
+  private Map<String, Object> handleGmAudit(AdminAuth.Login login) throws Exception {
+    long nowElapsedNs = Math.max(1L, System.nanoTime() - auditEpochNs);
+    AuditSlotAttempt slot = tryAcquireAuditSlot(nowElapsedNs);
+    if (!slot.acquired()) {
+      return recordAuditCooldownDenial(login, slot.remainingNs());
+    }
+    long startAuditId;
+    try {
+      startAuditId = recordAuditStart(login);
+    } catch (Exception ex) {
+      lastAuditScanNs.compareAndSet(nowElapsedNs, slot.previousSlotNs());
+      throw ex;
+    }
     var collisions = org.jfzr.fairplay.FairPlayReportBridge.auditInventorySnapshot(db);
     var telemetry = org.jfzr.fairplay.FairPlayReportBridge.reviewActiveTelemetry();
+    long auditId =
+        sql.write(
+            true,
+            conn -> {
+              ensureSchema(conn);
+              return appendAudit(
+                  conn,
+                  login,
+                  "gm_audit",
+                  "inventory_snapshot",
+                  Map.of("startAuditId", startAuditId),
+                  Map.of(
+                      "startAuditId", startAuditId,
+                      "duplicateOids", collisions.size(),
+                      "telemetryStreams", telemetry.streams(),
+                      "telemetryReviewStreams", telemetry.reviewStreams()),
+                  null);
+            });
     return Map.of(
-        "ok",
-        true,
-        "action",
-        "audit",
-        "duplicateOids",
-        collisions.size(),
-        "telemetryStreams",
-        telemetry.streams(),
-        "telemetryReviewStreams",
-        telemetry.reviewStreams());
+        "ok", true,
+        "action", "audit",
+        "duplicateOids", collisions.size(),
+        "telemetryStreams", telemetry.streams(),
+        "telemetryReviewStreams", telemetry.reviewStreams(),
+        "auditId", auditId);
   }
 
   private static boolean isGmCommandPrefix(String trimmed) {
