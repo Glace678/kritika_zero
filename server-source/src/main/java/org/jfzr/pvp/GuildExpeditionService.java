@@ -200,7 +200,15 @@ public final class GuildExpeditionService {
         + "character_id INTEGER NOT NULL, week_key TEXT NOT NULL, "
         + "max_rewarded_level INTEGER NOT NULL DEFAULT 0, "
         + "last_guild_id INTEGER NOT NULL DEFAULT 0, "
-        + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (character_id, week_key))"
+        + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (character_id, week_key))",
+    "CREATE TABLE IF NOT EXISTS guild_boss_cycle_progress ("
+        + "guild_id INTEGER NOT NULL, cycle_key TEXT NOT NULL, "
+        + "highest_cleared_stage INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (guild_id, cycle_key))",
+    "CREATE TABLE IF NOT EXISTS guild_boss_reward_claim_lock ("
+        + "character_id INTEGER NOT NULL, stage_level INTEGER NOT NULL, "
+        + "cycle_key TEXT NOT NULL, guild_id INTEGER NOT NULL, "
+        + "claimed_at INTEGER NOT NULL, PRIMARY KEY (character_id, stage_level, cycle_key))"
   };
 
   private record GuildActor(
@@ -3244,6 +3252,7 @@ public final class GuildExpeditionService {
     creditBossProgress(conn, guildId, characterId, deltaPts, defeated ? spawn.stageLevel() : 0, nowMs);
     if (defeated) {
       propagateGuildClearLevel(conn, guildId, spawn.stageLevel(), nowMs);
+      recordGuildBossCycleClear(conn, guildId, siegeCycleKey(nowMs), spawn.stageLevel(), nowMs);
     }
     return new BossBattleOutcome(guildId, spawn.stageLevel(), nextHp, defeated, deltaPts);
   }
@@ -3293,6 +3302,23 @@ public final class GuildExpeditionService {
     }
   }
 
+  private static void recordGuildBossCycleClear(
+      Connection conn, int guildId, String cycleKey, int clearedStage, long nowMs)
+      throws SQLException {
+    String sql = "INSERT INTO guild_boss_cycle_progress("
+        + "guild_id,cycle_key,highest_cleared_stage,updated_at) VALUES(?,?,?,?) "
+        + "ON CONFLICT(guild_id,cycle_key) DO UPDATE SET "
+        + "highest_cleared_stage=MAX(highest_cleared_stage,excluded.highest_cleared_stage), "
+        + "updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setString(2, cycleKey);
+      ps.setInt(3, clearedStage);
+      ps.setLong(4, nowMs);
+      ps.executeUpdate();
+    }
+  }
+
   private static void handleGuildBossPacket(
       P12WaveStateDao dao, int characterId, Session session, Packet packet,
       Map<String, Object> overrides) {
@@ -3330,25 +3356,33 @@ public final class GuildExpeditionService {
       if (!hasAuthority(conn, actor.guildId(), actor.grade(), AUTH_KEY_SIEGE)) {
         return 5;
       }
+      if (requestedStage > 0 && bossStageSpec(requestedStage) == null) {
+        return RESULT_NO_GUILD;
+      }
       ensureGuildBossSchema(conn);
       BossSpawnRow existing = loadBossSpawn(conn, actor.guildId());
       if (existing != null && "ACTIVE".equals(existing.state()) && existing.remainingHp() > 0L) {
-        return 6;
+        return RESULT_INVALID_STATE;
       }
-      int stageLevel = resolveSummonStage(requestedStage, existing, actor.guildLevel());
+      String cycleKey = siegeCycleKey(nowMs);
+      int highestCleared = loadGuildBossCycleClearedStage(conn, actor.guildId(), cycleKey, existing);
+      int stageLevel = resolveSummonStage(requestedStage, highestCleared);
+      if (stageLevel <= 0) {
+        return RESULT_INVALID_STATE;
+      }
       BossStageSpec spec = bossStageSpec(stageLevel);
       if (spec == null) {
-        return 1;
+        return RESULT_INVALID_STATE;
       }
       if (actor.guildLevel() < spec.minGuildLevel()) {
-        return 3;
+        return RESULT_GUILD_LEVEL_TOO_LOW;
       }
       if (!debitCharacterGold(conn, characterId, spec.summonGoldCost())) {
-        return 4;
+        return RESULT_ALREADY_ACTIVE;
       }
       upsertActiveBossSpawn(conn, actor.guildId(), spec, nowMs);
       syncedGuildId[0] = actor.guildId();
-      return 0;
+      return RESULT_OK;
     });
     overrides.put("Result", result);
     if (result == 0 && syncedGuildId[0] > 0L) {
@@ -3356,19 +3390,36 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static int resolveSummonStage(
-      int requestedStage, BossSpawnRow existing, int guildLevel) {
-    if (requestedStage > 0) {
-      return requestedStage;
-    }
-    if (existing != null && "CLEARED".equals(existing.state())) {
-      int next = existing.stageLevel() + 1;
-      BossStageSpec nextSpec = bossStageSpec(next);
-      if (nextSpec != null && guildLevel >= nextSpec.minGuildLevel()) {
-        return next;
+  private static int loadGuildBossCycleClearedStage(
+      Connection conn, int guildId, String cycleKey, BossSpawnRow existing) throws SQLException {
+    int cleared = 0;
+    String sql = "SELECT highest_cleared_stage FROM guild_boss_cycle_progress "
+        + "WHERE guild_id=? AND cycle_key=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, guildId);
+      ps.setString(2, cycleKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          cleared = Math.max(0, rs.getInt(1));
+        }
       }
     }
-    return 1;
+    if (cleared == 0 && existing != null && "CLEARED".equals(existing.state())
+        && existing.spawnedAt() > 0L && cycleKey.equals(siegeCycleKey(existing.spawnedAt()))) {
+      cleared = Math.max(0, existing.stageLevel());
+    }
+    return cleared;
+  }
+
+  private static int resolveSummonStage(int requestedStage, int highestClearedInCycle) {
+    int expectedStage = Math.max(0, highestClearedInCycle) + 1;
+    if (bossStageSpec(expectedStage) == null) {
+      return 0;
+    }
+    if (requestedStage > 0) {
+      return requestedStage == expectedStage ? expectedStage : 0;
+    }
+    return expectedStage;
   }
 
   private static boolean debitCharacterGold(Connection conn, int characterId, long cost)
@@ -3591,8 +3642,11 @@ public final class GuildExpeditionService {
         if (spec == null || nextLevel > highestCleared) {
           return false;
         }
-        if (!advanceCharacterWeeklyBossReward(conn, characterId, weekKey, nextLevel, actor.guildId(), nowMs)) {
+        if (!claimGuildBossRewardLock(conn, characterId, nextLevel, weekKey, actor.guildId(), nowMs)) {
           return false;
+        }
+        if (!advanceCharacterWeeklyBossReward(conn, characterId, weekKey, nextLevel, actor.guildId(), nowMs)) {
+          throw new BusinessRejectionException("WEEKLY_BOSS_REWARD_CONFLICT");
         }
         if (!advanceMemberBossRewardLevel(conn, actor.guildId(), characterId, nextLevel, nowMs)) {
           throw new BusinessRejectionException("MEMBER_BOSS_REWARD_CONFLICT");
@@ -3641,6 +3695,21 @@ public final class GuildExpeditionService {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
       }
+    }
+  }
+
+  private static boolean claimGuildBossRewardLock(
+      Connection conn, int characterId, int stageLevel, String cycleKey, int guildId, long nowMs)
+      throws SQLException {
+    String sql = "INSERT OR IGNORE INTO guild_boss_reward_claim_lock("
+        + "character_id,stage_level,cycle_key,guild_id,claimed_at) VALUES(?,?,?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setInt(2, stageLevel);
+      ps.setString(3, cycleKey);
+      ps.setInt(4, guildId);
+      ps.setLong(5, nowMs);
+      return ps.executeUpdate() == 1;
     }
   }
 
