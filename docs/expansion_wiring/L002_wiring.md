@@ -20,13 +20,13 @@
 
 ## 2. 一键挂载接入示例
 
-在 `FeatureCommandRouter.bindFeatures(UnifiedOpcodeDispatcher.Builder<GameHandler> index)` 中挂载 `DevEnvGuardRouter`：
+唯一推荐挂载方式为在 `GameHandler.buildRoutes()`（或 `FeatureCommandRouter.bindFeatures(UnifiedOpcodeDispatcher.Builder<GameHandler> index)`）中通过 `UnifiedOpcodeDispatcher.Builder` 直绑：
 
 ```java
-org.jfzr.expansion.l002.DevEnvGuardRouter.register((name, scope, request, codes) ->
-    index.register(scope, name, Preparation.IMMEDIATE,
-        (h, s, p) -> requireDispatch(h, s, request.handle(h.ctx, s, p), p), codes));
+org.jfzr.expansion.l002.DevEnvGuardRouter.register(index, h -> h.ctx);
 ```
+
+> **禁止经 `RequestGroup.Compatibility.run` 调用**：`DevEnvGuardRouter.register(RequestGroup.Registrar)` 仅作为 `FeatureCommandRouter` 适配器保留，不可挂载到 `RequestGroup.Compatibility` 调用；`dev_env.memory_profile` 未列入 `RequestGroup.DOMAIN_POLICIES` 白名单，经 `Compatibility.run` 会固定命中 `ScenePolicy.DENY_ALL`。
 
 挂载后：
 1. 全部 5 条 `*MemoryProfile` 协议（`0x084B` / `0x0BE1` / `0x1659` / `0x1CDE` / `0xC323`）在落入 `noteUnroutedInput` 前即被 `DevEnvGuardRouter.tryHandle(...)` 截获并返回 `true`。
@@ -72,27 +72,19 @@ LC_ALL=C.UTF-8 java -Xmx512m \
 | `0x88D2` / `35026` | `ToServer::DevEnvSystem::CheatOptionList` | 非 GM 硬拒 + FairPlay 取证与按策略封禁断连；GM 仅在显式调试开关开启时返回只读 `0x39E5` |
 | `0xB0DA` / `45274` | `ToServer::DevEnvSystem::CheatCommandList` | 非 GM 硬拒 + FairPlay 取证与按策略封禁断连；GM 仅在显式调试开关开启时返回只读 `0x82C5` |
 
-## 2. 次日一键接线（2 行挂载）
+## 2. 次日一键接线（`UnifiedOpcodeDispatcher.Builder` 直绑）
 
-### 方式 A：挂载到 `GameHandler.buildRoutes()`（推荐，1-2 行）
+### 唯一推荐方式：直绑到 `UnifiedOpcodeDispatcher.Builder`（1-2 行）
 
-在 `server-source/src/main/java/org/jfzr/handler/GameHandler.java` 的 `buildRoutes()` 中新增：
+在 `server-source/src/main/java/org/jfzr/handler/GameHandler.java` 的 `buildRoutes()` 中（`index.freeze(...)` 之前）追加：
 
 ```java
-import org.jfzr.expansion.l002.DevEnvGuardRouter;
+import org.jfzr.expansion.l002.DevEnvGuardRouter_PR975;
 // 在 GameHandler.buildRoutes() 中 index.freeze(...) 之前追加 1 行：
-DevEnvGuardRouter.register(index, h -> h.ctx);
+DevEnvGuardRouter_PR975.register(index, h -> h.ctx);
 ```
 
-### 方式 B：挂载到 `FeatureCommandRouter.bindFeatures(index)`（复用 `RequestGroup.Registrar` 风格）
-
-在 `server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java` 的 `bindFeatures(index)` 中新增：
-
-```java
-org.jfzr.expansion.l002.DevEnvGuardRouter.register((name, scope, request, codes) ->
-    index.register(scope, name, Preparation.IMMEDIATE,
-        (h, s, p) -> requireDispatch(h, s, request.handle(h.ctx, s, p), p), codes));
-```
+> **关于 `RequestGroup.Registrar` 适配器重载的限制**：`DevEnvGuardRouter_PR975.register(RequestGroup.Registrar)` 仅用于 `FeatureCommandRouter.bindFeatures(index)` 将 `RequestGroup.Registrar` 适配为 `UnifiedOpcodeDispatcher.Builder.register(...)` 的历史桥接，**严禁**挂载到 `RequestGroup.Compatibility` 并经 `Compatibility.run(...)` 调用——`RequestGroup.DOMAIN_POLICIES` 仅放行 10 个核心域，未登记域 `security.devEnvGuard` 一律命中 `ScenePolicy.DENY_ALL` 且要求非空 `context`/`session`。
 
 ## 3. 运行时 JVM 开关
 

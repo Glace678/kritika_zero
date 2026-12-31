@@ -21,7 +21,9 @@ import org.jfzr.expansion.l002.L002MemoryProfileGuard.GuardOutcome;
 import org.jfzr.expansion.l002.L002MemoryProfileGuard.RejectReason;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
-import org.jfzr.gateway.RequestGroup;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.gateway.UnifiedOpcodeDispatcher;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
@@ -75,16 +77,38 @@ public final class L002MemoryProfileGuardTest {
     }
   }
 
-  private static void testRouterRegistrationAndAllOpcodes() {
-    RequestGroup.Compatibility compat = new RequestGroup.Compatibility();
-    DevEnvGuardRouter.register(compat);
+  private static void testRouterRegistrationAndAllOpcodes() throws Exception {
+    var builder = new UnifiedOpcodeDispatcher.Builder<Object>(P12WaveRouter::isRedlineOpcode);
+    DevEnvGuardRouter.register(builder, host -> null);
+    var dispatcher =
+        builder.freeze(
+            P12BinaryWireCodec::supportsC2s,
+            new UnifiedOpcodeDispatcher.Target<>(
+                "binary", UnifiedOpcodeDispatcher.Preparation.SESSION, (h, s, p) -> {}),
+            new UnifiedOpcodeDispatcher.Target<>(
+                "unregistered", UnifiedOpcodeDispatcher.Preparation.UNREGISTERED, (h, s, p) -> {}));
     int[] expected = {0x084B, 0x0BE1, 0x1659, 0x1CDE, 0xC323};
     check(DevEnvGuardRouter.MEMORY_PROFILE_OPCODES.length == 5, "exact 5 memory profile opcodes");
+    Object host = new Object();
     for (int opcode : expected) {
       check(DevEnvGuardRouter.isMemoryProfileOpcode(opcode), "recognized opcode " + opcode);
       check(!DevEnvGuardRouter.opcodeName(opcode).equals("Unknown"), "named opcode " + opcode);
+      var target = dispatcher.resolve(opcode, false, false);
+      check(
+          target != null && DevEnvGuardRouter.ROUTE_NAME.equals(target.name()),
+          "dispatcher bound opcode " + opcode);
+      target.action().run(host, null, new Packet(opcode, new byte[0]));
     }
+    var unrelated = dispatcher.resolve(0x1234, false, false);
+    check(
+        unrelated != null
+            && !DevEnvGuardRouter.ROUTE_NAME.equals(unrelated.name())
+            && "unregistered".equals(unrelated.name()),
+        "unrelated opcode not intercepted by dispatcher");
     check(!DevEnvGuardRouter.isMemoryProfileOpcode(0x1234), "unrelated opcode ignored");
+    check(
+        !DevEnvGuardRouter.tryHandle(null, null, new Packet(0x1234, new byte[0])),
+        "unrelated opcode ignored by tryHandle");
   }
 
   private static void testRedTeamOversizePayload(Database db) throws Exception {

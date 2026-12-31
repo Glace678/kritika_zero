@@ -1,5 +1,5 @@
 // 【模块职责】统一收口 DevEnvSystem 三条高危上行协议，执行零信任前置鉴权、FairPlay 斩杀与受控 GM 回执。
-// 【上游入口与下游输出】经 RequestGroup 或 UnifiedOpcodeDispatcher 挂载；下游调用 L002GmRoleLookup_PR975、L002FairPlayBridge_PR975 与 L002DevEnvCodec。
+// 【上游入口与下游输出】推荐经 UnifiedOpcodeDispatcher.Builder 直绑（保留 RequestGroup.Registrar 仅作 FeatureCommandRouter 适配器，禁经 Compatibility.run 调用）；下游调用 L002GmRoleLookup_PR975、L002FairPlayBridge_PR975 与 L002DevEnvCodec。
 // 【线程模型与不变量】无会话可变字段；先鉴权后解码，默认生产关闭，绝不下发 0x3BCE 或任何经济/战斗改写效果。
 // 【安全修改指南（供人类与轻量 AI 阅读）】保持默认关闭与先鉴权后解码顺序，改后运行 L002DevEnvCheatGuardTest。
 
@@ -60,13 +60,10 @@ public final class DevEnvGuardRouter_PR975 {
     return Boolean.parseBoolean(System.getProperty(DEBUG_ENABLE_PROP, "false").trim());
   }
 
-  /** Registers the three guarded opcodes via {@link RequestGroup.Registrar}. */
-  public static void register(RequestGroup.Registrar target) {
-    Objects.requireNonNull(target, "target");
-    target.bind(ROUTE_NAME, Scope.ALL, DevEnvGuardRouter_PR975::handle, GUARDED_OPCODES);
-  }
-
-  /** Registers the three guarded opcodes directly on a {@link UnifiedOpcodeDispatcher.Builder}. */
+  /**
+   * Primary recommended registration entry point: binds the three guarded opcodes directly onto a
+   * {@link UnifiedOpcodeDispatcher.Builder}.
+   */
   public static <T> void register(
       UnifiedOpcodeDispatcher.Builder<T> index, Function<T, GameContext> contextExtractor) {
     Objects.requireNonNull(index, "index");
@@ -77,6 +74,19 @@ public final class DevEnvGuardRouter_PR975 {
         Preparation.IMMEDIATE,
         (host, session, packet) -> handle(contextExtractor.apply(host), session, packet),
         GUARDED_OPCODES);
+  }
+
+  /**
+   * Adapter-only overload for {@code FeatureCommandRouter} wiring via {@link
+   * RequestGroup.Registrar}.
+   *
+   * <p>Do <strong>not</strong> invoke via {@link RequestGroup.Compatibility#run}: {@link
+   * #ROUTE_NAME} is outside {@code RequestGroup.DOMAIN_POLICIES} and always hits {@code
+   * ScenePolicy.DENY_ALL}. Prefer {@link #register(UnifiedOpcodeDispatcher.Builder, Function)}.
+   */
+  public static void register(RequestGroup.Registrar target) {
+    Objects.requireNonNull(target, "target");
+    target.bind(ROUTE_NAME, Scope.ALL, DevEnvGuardRouter_PR975::handle, GUARDED_OPCODES);
   }
 
   public static boolean handle(GameContext ctx, Session session, Packet packet) {
