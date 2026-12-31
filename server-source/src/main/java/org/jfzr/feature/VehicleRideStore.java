@@ -65,21 +65,36 @@ final class VehicleRideStore {
   static Optional<String> resolveOwnedVehicleId(
       Connection connection, long characterId, int vehicleHash, long nowEpochSeconds)
       throws SQLException {
+    return resolveOwnedVehicleId(connection, characterId, vehicleHash, nowEpochSeconds, false);
+  }
+
+  static Optional<String> resolveOwnedVehicleId(
+      Connection connection,
+      long characterId,
+      int vehicleHash,
+      long nowEpochSeconds,
+      boolean requireCharacterTable)
+      throws SQLException {
     if (connection == null || characterId <= 0 || vehicleHash == 0) {
+      return Optional.empty();
+    }
+    if (!requireCharacterTable && !hasTable(connection, "game_character")) {
       return Optional.empty();
     }
     long accountId = lookupAccountId(connection, characterId);
     if (accountId <= 0) {
       return Optional.empty();
     }
-    Optional<String> permanent =
-        findMatchingId(
-            connection,
-            "SELECT vehicle_id FROM p14_permanent_vehicle WHERE account_id=?",
-            accountId,
-            vehicleHash);
-    if (permanent.isPresent()) {
-      return permanent;
+    if (hasTable(connection, "p14_permanent_vehicle")) {
+      Optional<String> permanent =
+          findMatchingId(
+              connection,
+              "SELECT vehicle_id FROM p14_permanent_vehicle WHERE account_id=?",
+              accountId,
+              vehicleHash);
+      if (permanent.isPresent()) {
+        return permanent;
+      }
     }
     if (hasTable(connection, "p4_account_collection")) {
       Optional<String> collected =
@@ -91,6 +106,9 @@ final class VehicleRideStore {
       if (collected.isPresent()) {
         return collected;
       }
+    }
+    if (!hasTable(connection, "p14_character_vehicle")) {
+      return Optional.empty();
     }
     return findMatchingCharacterVehicleId(connection, characterId, vehicleHash, nowEpochSeconds);
   }
