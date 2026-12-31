@@ -317,6 +317,7 @@ public final class AdminControlPlaneRegression {
           verifyReadOnlyBansActiveFilter(sessions);
           verifyBackupsRotationResilience(sessions);
           verifyReadOnlyDenialThrottleIsolationAndSuppressed(db, sessions);
+          verifyAuthRbacCategorizationAndRoleIsolation(sessions);
 
         }
         try (var currentConnection = db.open()) {
@@ -1896,6 +1897,149 @@ public final class AdminControlPlaneRegression {
       }
     } finally {
       base = savedBase;
+    }
+  }
+
+  private static void verifyAuthRbacCategorizationAndRoleIsolation(SessionManager sessions)
+      throws Exception {
+    verifyReadWriteRbacCategorizationAndRoleIsolation(sessions);
+    verifyReadOnlyRbacCategorizationAndRoleIsolation(sessions);
+  }
+
+  private static void verifyReadWriteRbacCategorizationAndRoleIsolation(SessionManager sessions)
+      throws Exception {
+    Path tempDir = Files.createTempDirectory("p9-rbac-isolation-rw-");
+    URI savedBase = base;
+    try (var tempDb = new Database(tempDir.resolve("rbac-rw.db").toString())) {
+      tempDb.applySchema();
+      var secrets = new HashMap<String, char[]>();
+      for (var name : List.of("admin", "operator", "viewer")) {
+        secrets.put(name, TEST_PASSWORD.toCharArray());
+      }
+      try (var plane = new AdminControlPlane(tempDb, sessions, 0, secrets, true)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var viewer = login("viewer", "VIEWER");
+        var operator = login("operator", "GM_OPERATOR");
+
+        // R01: VIEWER 连续探测 60 个不同未知视图名，应归类为 view:unknown 且落库 <= 10
+        for (int i = 0; i < 60; i++) {
+          get("/api/view?view=probe" + i, viewer, 403);
+        }
+        // 紧随其后 operator 越权调用 backup(403)，必须 100% 落库
+        post("/api/gm", operator, "action=backup", 403);
+
+        try (var conn = tempDb.open()) {
+          long unknownViewRows =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='viewer' AND target='view:unknown:403'");
+          check(
+              unknownViewRows >= 1L && unknownViewRows <= 10L,
+              "viewer 60 次未知视图探测应归类限流 <= 10 条，实际=" + unknownViewRows);
+          var rawViewRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT after_json FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='viewer' AND target='view:unknown:403' "
+                      + "ORDER BY id ASC LIMIT 1");
+          check(
+              !rawViewRows.isEmpty()
+                  && String.valueOf(rawViewRows.getFirst().get("after_json"))
+                      .contains("\"rawAction\":\"view:probe0\""),
+              "未知视图拒绝审计详情应保留截断清洗后的原始摘要");
+          long opBackupRows =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='operator' AND target='backup:403'");
+          check(opBackupRows == 1L, "viewer 刷屏后 operator 越权 backup 应稳定存在 1 条审计，实际=" + opBackupRows);
+        }
+
+        // 未知 POST 路径 /api/p0..p59 同样触发 unknown_post_path 归类限流且不阻塞 operator 越权审计
+        for (int i = 0; i < 60; i++) {
+          post("/api/p" + i, viewer, "x=1", 403);
+        }
+        post("/api/gm", operator, "action=rollback&token=FakeTokR01", 403);
+
+        try (var conn = tempDb.open()) {
+          long unknownPostRows =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='viewer' AND target='unknown_post_path:403'");
+          check(
+              unknownPostRows >= 1L && unknownPostRows <= 10L,
+              "viewer 60 次未知 POST 路径探测应归类限流 <= 10 条，实际=" + unknownPostRows);
+          var rawPostRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT after_json FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='viewer' AND target='unknown_post_path:403' "
+                      + "ORDER BY id ASC LIMIT 1");
+          check(
+              !rawPostRows.isEmpty()
+                  && String.valueOf(rawPostRows.getFirst().get("after_json"))
+                      .contains("\"rawAction\":\"/api/p0\""),
+              "未知 POST 路径拒绝审计详情应保留原始路径摘要");
+          long opRollbackRows =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_admin_audit_log "
+                      + "WHERE action='access_denied' AND actor='operator' AND target='rollback:403'");
+          check(
+              opRollbackRows == 1L,
+              "未知 POST 路径刷屏后 operator 越权 rollback 应稳定存在 1 条审计，实际=" + opRollbackRows);
+          check(LiveGmOperator.verifyAuditChain(conn), "RBAC 隔离回归后审计哈希链应完整");
+        }
+      }
+    } finally {
+      base = savedBase;
+      deleteTree(tempDir);
+    }
+  }
+
+  private static void verifyReadOnlyRbacCategorizationAndRoleIsolation(SessionManager sessions)
+      throws Exception {
+    Path tempDir = Files.createTempDirectory("p9-rbac-isolation-ro-");
+    URI savedBase = base;
+    try (var tempDb = new Database(tempDir.resolve("rbac-ro.db").toString())) {
+      var secrets = new HashMap<String, char[]>();
+      for (var name : List.of("admin", "operator", "viewer")) {
+        secrets.put(name, TEST_PASSWORD.toCharArray());
+      }
+      try (var plane = new AdminControlPlane(tempDb, sessions, 0, secrets, false)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var viewer = login("viewer", "VIEWER");
+        var operator = login("operator", "GM_OPERATOR");
+        var admin = login("admin", "SUPER_ADMIN");
+
+        for (int i = 0; i < 60; i++) {
+          get("/api/view?view=ro_probe" + i, viewer, 403);
+        }
+        for (int i = 0; i < 60; i++) {
+          post("/api/ro_p" + i, viewer, "x=1", 403);
+        }
+        // 只读模式下 operator 的未知 POST 拒绝审计不得被 viewer 耗尽配额阻塞
+        post("/api/op_ro_denied", operator, "x=1", 403);
+
+        String auditBody = get("/api/view?view=audit", admin, 200).body();
+        int viewUnknownCount = countOccurrences(auditBody, "\"target\":\"view:unknown:403\"");
+        check(
+            viewUnknownCount >= 1 && viewUnknownCount <= 10,
+            "只读模式 viewer 未知视图应归类限流 <= 10 条，实际=" + viewUnknownCount);
+        check(
+            auditBody.contains("\"rawAction\":\"view:ro_probe0\""),
+            "只读模式未知视图拒绝审计应保留 rawAction");
+        check(
+            auditBody.contains("\"actor\":\"operator\"")
+                && auditBody.contains("\"target\":\"unknown_post_path:403\"")
+                && auditBody.contains("\"rawAction\":\"/api/op_ro_denied\""),
+            "只读模式 viewer 刷屏后 operator 拒绝审计仍应独立记录");
+      }
+    } finally {
+      base = savedBase;
+      deleteTree(tempDir);
     }
   }
 }

@@ -62,8 +62,8 @@ public final class LiveGmOperator {
       new GmDataOperations.DeniedAuditThrottle();
   private final GmDataOperations.DeniedAuditThrottle unauthWebDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(3, 20);
-  private final GmDataOperations.DeniedAuditThrottle authRbacDeniedThrottle =
-      new GmDataOperations.DeniedAuditThrottle(10, 60);
+  private final EnumMap<AdminAuth.Role, GmDataOperations.DeniedAuditThrottle>
+      authRbacDeniedThrottles = GmDataOperations.newAuthRbacThrottlesByRole();
   private final java.util.concurrent.atomic.AtomicLong lastAuthRbacThrottleWarnNs =
       new java.util.concurrent.atomic.AtomicLong();
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
@@ -785,33 +785,36 @@ public final class LiveGmOperator {
       int status) {
     GmDataOperations.DenialTier effectiveTier =
         tier == null ? GmDataOperations.DenialTier.UNAUTH : tier;
+    AdminAuth.Role safeRole = role == null ? AdminAuth.Role.VIEWER : role;
     String safeIp = GmDataOperations.sanitizeLabel(ip, 45);
     String safeActor = GmDataOperations.sanitizeActor(actor);
     String safeAction = GmDataOperations.sanitizeLabel(actionName, 40);
     if (safeAction.isEmpty()) {
       safeAction = "unknown";
     }
+    boolean isAuthRbac = effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC;
+    String auditAction = isAuthRbac ? GmDataOperations.authRbacCategory(safeAction) : safeAction;
     String throttleKey =
         GmDataOperations.denialThrottleKey(effectiveTier, safeIp, safeActor, safeAction, status);
     GmDataOperations.DeniedAuditThrottle throttle =
-        effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
-            ? authRbacDeniedThrottle
-            : unauthWebDeniedThrottle;
+        isAuthRbac ? authRbacDeniedThrottles.get(safeRole) : unauthWebDeniedThrottle;
     long nowNs = System.nanoTime();
     long suppressed = throttle.acquire(throttleKey, nowNs);
     if (suppressed < 0L) {
-      if (effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC) {
-        warnAuthRbacThrottled(nowNs, safeActor, safeAction, status);
+      if (isAuthRbac) {
+        warnAuthRbacThrottled(nowNs, safeActor, auditAction, status);
       }
       return;
     }
-    AdminAuth.Role safeRole = role == null ? AdminAuth.Role.VIEWER : role;
     String event = status == 403 ? "access_denied" : "auth_denied";
-    String target = safeAction + ":" + status;
+    String target = auditAction + ":" + status;
     Map<String, Object> after = new LinkedHashMap<>();
     after.put("source", "console");
     after.put("ip", safeIp);
-    after.put("action", safeAction);
+    after.put("action", auditAction);
+    if (!auditAction.equals(safeAction)) {
+      after.put("rawAction", safeAction);
+    }
     after.put("status", status);
     if (suppressed > 0L) {
       after.put("suppressed", suppressed);
@@ -825,7 +828,7 @@ public final class LiveGmOperator {
             return appendAudit(conn, login, event, target, Map.of(), after, null);
           });
     } catch (Exception err) {
-      log.warn("Failed to persist {} audit status={} action={}", event, status, safeAction, err);
+      log.warn("Failed to persist {} audit status={} action={}", event, status, auditAction, err);
     }
   }
 
