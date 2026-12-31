@@ -80,7 +80,11 @@ public final class Phase9Auction {
       return 0L;
     }
     int safeBps = Math.min(MAX_FEE_BPS, bps);
-    return (gross / 10_000L) * safeBps + (gross % 10_000L) * safeBps / 10_000L;
+    long q = gross / 10_000L;
+    long r = gross % 10_000L;
+    long remNum = r * safeBps;
+    long fee = q * safeBps + (remNum + 9_999L) / 10_000L;
+    return Math.min(gross, Math.max(1L, fee));
   }
 
   static void requireEnabled() {
@@ -577,9 +581,11 @@ public final class Phase9Auction {
         conn, listing.currentBidderId(), "auction:win:" + listing.listingId(), "竞拍成功",
         "恭喜您赢得竞拍，请查收附件物品。", 0, 0L, 0L, AUCTION_SENDER, "AUCTION", spec);
     if (sellerExists) {
-      MailService.deliverCurrencyMail(
-          conn, listing.sellerId(), "auction:proceeds:" + listing.listingId(), "拍卖售出结算",
-          "您的物品已成交，扣除手续费后收益已随信寄出。", Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
+      if (net > 0L) {
+        MailService.deliverCurrencyMail(
+            conn, listing.sellerId(), "auction:proceeds:" + listing.listingId(), "拍卖售出结算",
+            "您的物品已成交，扣除手续费后收益已随信寄出。", Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
+      }
     } else {
       if (net > 0L && UnifiedGameLedgerRepository.enabled()) {
         var ledger = new UnifiedGameLedgerRepository(
