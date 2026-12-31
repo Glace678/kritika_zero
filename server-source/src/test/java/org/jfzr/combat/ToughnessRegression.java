@@ -676,6 +676,105 @@ public final class ToughnessRegression {
     check(
         !Double.isFinite(HitFeedbackValidator.travel(0, Double.NaN, 0)),
         "unknown vertical movement has no bonus");
+    verifyEncounterGeometryGuardrails();
+  }
+
+  private static Packet simplePositionPacket(int serial, float x, float y, float z) {
+    var buf = java.nio.ByteBuffer.allocate(20).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(serial);
+    buf.putFloat(x);
+    buf.putFloat(y);
+    buf.putFloat(z);
+    buf.putInt(0);
+    return new Packet(0xA8B2, buf.array());
+  }
+
+  private static void verifyEncounterGeometryGuardrails() {
+    check(
+        !new EncounterGeometry.Pose(1e308, -1e308, 1, 0).valid(),
+        "extreme cancelling coordinates must fail Pose.valid()");
+    check(
+        !new EncounterGeometry.Pose(0, 0, 1e308, 0).valid(),
+        "extreme direction vector must fail Pose.valid()");
+    check(
+        !HitFeedbackValidator.behind(
+            new EncounterGeometry.Pose(1e308, -1e308, 1, 0),
+            new EncounterGeometry.Pose(0, 0, 1, 0),
+            600,
+            -.5),
+        "HitFeedbackValidator.behind rejects invalid cancelling pose");
+    check(
+        !HitFeedbackValidator.airborne(1e308, -1e308, Double.MAX_VALUE),
+        "HitFeedbackValidator.airborne rejects extreme cancelling Y");
+
+    Session session = new Session("geometry-guardrail-test", null, Stage.GAME);
+    session.playerSerial(101);
+    session.identityFrameSent(true);
+    session.villageEntry(false);
+    session.scenePosition(new float[] {100f, 0f, 0f});
+    session.sceneDirection(new float[] {1f, 0f, 0f});
+
+    EncounterGeometry geo = new EncounterGeometry();
+    long t0 = 10_000_000_000L;
+    geo.observe(session, simplePositionPacket(101, 100f, 0f, 0f), t0);
+    geo.observe(session, simplePositionPacket(101, 110f, 0f, 0f), t0 + 100_000_000L);
+
+    // 1. Extreme Y coordinate must be rejected without polluting playerHeight
+    geo.observe(session, simplePositionPacket(101, 111f, 5_000_000f, 0f), t0 + 200_000_000L);
+    var acceptedPos = geo.latestAcceptedPosition(t0 + 200_000_000L, 2_000_000_000L);
+    check(acceptedPos != null && acceptedPos.y() == 0.0, "extreme Y must not pollute playerHeight");
+
+    // 2. Default vertical travel credit blocks huge Y teleport within world bounds
+    geo.observe(session, simplePositionPacket(101, 111f, 800f, 0f), t0 + 210_000_000L);
+    acceptedPos = geo.latestAcceptedPosition(t0 + 210_000_000L, 2_000_000_000L);
+    check(
+        acceptedPos != null && acceptedPos.y() == 0.0,
+        "default useVerticalTravel rejects 800-unit vertical jump exceeding credit");
+
+    // 3. Front-facing NPC at (200, 0) facing -X toward player at (110, 0) facing +X
+    int npcSerial = 202;
+    geo.npc(npcSerial, new EncounterGeometry.Pose(1e308, -1e308, 1, 0));
+    check(
+        !geo.behind(npcSerial, t0 + 210_000_000L),
+        "extreme cancelling NPC pose rejected and cannot yield behind");
+
+    geo.npc(npcSerial, new EncounterGeometry.Pose(200, 0, -1, 0), t0 + 210_000_000L);
+    check(!geo.behind(npcSerial, t0 + 210_000_000L), "front-facing NPC is not behind");
+
+    // 4. In-place instant 180-degree facing flip (both timestamped and legacy 2-arg) rejected
+    geo.npc(npcSerial, new EncounterGeometry.Pose(200, 0, 1, 0), t0 + 220_000_000L);
+    check(
+        !geo.behind(npcSerial, t0 + 220_000_000L),
+        "in-place instant 180-degree NPC flip rejected by timestamped npc()");
+    int legacyNpcSerial = 203;
+    geo.npc(legacyNpcSerial, new EncounterGeometry.Pose(200, 0, -1, 0));
+    geo.npc(legacyNpcSerial, new EncounterGeometry.Pose(200, 0, 1, 0));
+    check(
+        !geo.behind(legacyNpcSerial, t0 + 220_000_000L),
+        "in-place instant 180-degree NPC flip rejected by legacy npc()");
+
+    // 5. Over-step NPC teleport and rapid speed-budget overflow rejected (preserve old pose)
+    geo.npc(npcSerial, new EncounterGeometry.Pose(650, 0, 1, 0), t0 + 5_000_000_000L);
+    geo.observe(session, simplePositionPacket(101, 112f, 0f, 0f), t0 + 5_000_000_000L);
+    check(
+        !geo.behind(npcSerial, t0 + 5_000_000_000L),
+        "over-step NPC teleport rejected and keeps original front-facing pose");
+    int speedNpcSerial = 204;
+    geo.npc(speedNpcSerial, new EncounterGeometry.Pose(200, 0, -1, 0), t0 + 5_000_000_000L);
+    geo.npc(speedNpcSerial, new EncounterGeometry.Pose(380, 0, -1, 0), t0 + 5_001_000_000L);
+    geo.npc(speedNpcSerial, new EncounterGeometry.Pose(560, 0, 1, 0), t0 + 5_002_000_000L);
+    check(
+        !geo.behind(speedNpcSerial, t0 + 5_002_000_000L),
+        "rapid speed-budget-exceeding NPC move rejected");
+
+    // 6. Legitimate smooth NPC movement & player flanking behind NPC -> behind() == true
+    long tMove = t0 + 5_300_000_000L;
+    geo.npc(npcSerial, new EncounterGeometry.Pose(180, 0, -1, 0), tMove);
+    geo.observe(session, simplePositionPacket(101, 260f, 0f, 0f), tMove + 100_000_000L);
+    geo.observe(session, simplePositionPacket(101, 240f, 0f, 0f), tMove + 200_000_000L);
+    check(
+        geo.behind(npcSerial, tMove + 200_000_000L),
+        "legitimate smooth NPC chase and player rear flank earns back attack");
   }
 
   private static void verifyReplacementGauge(
