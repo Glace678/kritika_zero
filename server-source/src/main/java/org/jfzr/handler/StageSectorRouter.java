@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Arrays;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.MonsterExperienceSync;
@@ -23,9 +24,13 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.util.Hex;
+import org.jfzr.world.stage.StagePortals;
 import static org.jfzr.handler.GameHandler.log;
 
 public final class StageSectorRouter {
+  public static final double PORTAL_REACH_TOLERANCE = 2.5;
+  private static final String PORTAL_REACH_TOLERANCE_PROP = "jfzr.stage.portalReachTolerance";
+  private static final String REQUIRE_WARP_PRESENCE_PROP = "jfzr.stage.requireWarpPresence";
   private static final int F_STEP_IN_WARP_GATE = 25479;
   private static final int MAX_WARP_GATE_CHARS = 256;
 
@@ -39,6 +44,8 @@ public final class StageSectorRouter {
       long updatedAtMillis) {}
 
   private record StepInEvent(String playerId, boolean stepIn, String warpGateId) {}
+
+  private record PortalContext(String stageId, String sectorId) {}
 
   public static WarpGateState activeWarpGateState(long characterId, String stageId, String sectorId) {
     return StageWarpPresence.active(characterId, stageId, sectorId);
@@ -126,6 +133,10 @@ public final class StageSectorRouter {
           clientSession.characterId(), stageId, sectorId, gateId);
       return;
     }
+    if (event.stepIn()
+        && !withinPortalReach(game, clientSession, stageId, sectorId, gateId, "0x75AA")) {
+      return;
+    }
     long charId = clientSession.characterId();
     String effect = resolveLocationEffect(game, stageId, sectorId, gateId);
     WarpGateState state = new WarpGateState(
@@ -141,24 +152,83 @@ public final class StageSectorRouter {
     game.ctx.sendPacket(clientSession, new Packet(F_STEP_IN_WARP_GATE, reply));
   }
 
-  private static boolean isValidWarpGate(
-      GameHandler game, Session clientSession, String stageId, String sectorId, String gateId) {
-    String lookupStage = stageId;
-    String lookupSector = sectorId;
+  private static PortalContext resolvePortalContext(
+      Session clientSession, String stageId, String sectorId) {
     var room = clientSession.stageRoom().combat();
     if (room.hasTower()) {
       var source = room.tower().source();
-      lookupStage = source.stage();
-      lookupSector = source.sector();
+      return new PortalContext(source.stage(), source.sector());
     }
-    if (lookupStage == null || lookupStage.isBlank() || lookupSector == null || lookupSector.isBlank()) {
+    return new PortalContext(stageId, sectorId);
+  }
+
+  private static double portalReachTolerance() {
+    String raw = System.getProperty(PORTAL_REACH_TOLERANCE_PROP);
+    if (raw == null || raw.isBlank()) {
+      return PORTAL_REACH_TOLERANCE;
+    }
+    try {
+      double parsed = Double.parseDouble(raw.trim());
+      if (Double.isFinite(parsed) && parsed >= 0.0) {
+        return parsed;
+      }
+    } catch (NumberFormatException ex) {
+      log.warn("[Game] Invalid {}='{}': {}", PORTAL_REACH_TOLERANCE_PROP, raw, ex.getMessage());
+    }
+    return PORTAL_REACH_TOLERANCE;
+  }
+
+  private static boolean withinPortalReach(
+      GameHandler game, Session session, String stageId, String sectorId, String gateId, String op) {
+    PortalContext ctx = resolvePortalContext(session, stageId, sectorId);
+    if (ctx.stageId() == null || ctx.stageId().isBlank()
+        || ctx.sectorId() == null || ctx.sectorId().isBlank()) {
       return false;
     }
-    var stageGraph = game.ctx.stageInfos().catalog().stage(lookupStage);
-    if (org.jfzr.world.stage.StagePortals.hasGate(stageGraph, lookupSector, gateId)) {
+    var stageGraph = game.ctx.stageInfos().catalog().stage(ctx.stageId());
+    if (!StagePortals.hasGatePosition(stageGraph, ctx.sectorId(), gateId)) {
+      log.debug("[Game] Portal {} fallback (no StageGraph position): char={} {}/{}/{}",
+          op, session.characterId(), ctx.stageId(), ctx.sectorId(), gateId);
       return true;
     }
-    return hasStaticWarpGate(game, lookupStage, lookupSector, gateId);
+    float[] pos = session.scenePosition();
+    double tolerance = portalReachTolerance();
+    if (pos == null || pos.length < 3
+        || !StagePortals.withinGateReach(stageGraph, ctx.sectorId(), gateId, pos[0], pos[2], tolerance)) {
+      log.debug("[Game] Rejected {} out-of-reach char={} {}/{}/{} pos={} tol={}",
+          op, session.characterId(), ctx.stageId(), ctx.sectorId(), gateId,
+          Arrays.toString(pos), tolerance);
+      return false;
+    }
+    return true;
+  }
+
+  private static boolean passesWarpPresenceGuard(
+      Session session, String stageId, String sectorId, String gateId, boolean crossStage) {
+    if (!Boolean.getBoolean(REQUIRE_WARP_PRESENCE_PROP) || session.villageEntry() || crossStage) {
+      return true;
+    }
+    WarpGateState active = activeWarpGateState(session.characterId(), stageId, sectorId);
+    if (active != null && active.stepIn() && gateId.equals(active.gateId())) {
+      return true;
+    }
+    log.debug("[Game] Rejected 0xD753 without active warp presence: char={} {}/{}/{}",
+        session.characterId(), stageId, sectorId, gateId);
+    return false;
+  }
+
+  private static boolean isValidWarpGate(
+      GameHandler game, Session clientSession, String stageId, String sectorId, String gateId) {
+    PortalContext ctx = resolvePortalContext(clientSession, stageId, sectorId);
+    if (ctx.stageId() == null || ctx.stageId().isBlank()
+        || ctx.sectorId() == null || ctx.sectorId().isBlank()) {
+      return false;
+    }
+    var stageGraph = game.ctx.stageInfos().catalog().stage(ctx.stageId());
+    if (StagePortals.hasGate(stageGraph, ctx.sectorId(), gateId)) {
+      return true;
+    }
+    return hasStaticWarpGate(game, ctx.stageId(), ctx.sectorId(), gateId);
   }
 
   private static boolean hasStaticWarpGate(
@@ -278,7 +348,7 @@ public final class StageSectorRouter {
     }
     String stage = session.currentStage();
     String sector = session.combatSector();
-    String gate = org.jfzr.world.stage.StagePortals.requestedGate(packet);
+    String gate = StagePortals.requestedGate(packet);
     if (stage == null || sector == null || gate == null) {
       log.debug("[Game] Ignoring incomplete sector request: stage={}, sector={}, gate={}", stage, sector, gate);
       return;
@@ -305,7 +375,14 @@ public final class StageSectorRouter {
       log.warn("[Game] No portal link: {}/{}/{}", stage, sector, gate);
       return;
     }
-    if (!stage.equals(destination.stageId())) {
+    if (!withinPortalReach(game, session, stage, sector, gate, "0xD753")) {
+      return;
+    }
+    boolean crossStage = !stage.equals(destination.stageId());
+    if (!passesWarpPresenceGuard(session, stage, sector, gate, crossStage)) {
+      return;
+    }
+    if (crossStage) {
       CrossStageTransfer.useCrossStageLink(game, session, stage, sector, gate, destination);
       return;
     }
@@ -324,7 +401,16 @@ public final class StageSectorRouter {
 
   private static void advanceTower(GameHandler game, Session clientSession,
       org.jfzr.protocol.StageCombatState room, org.jfzr.combat.ChaosTower tower, String gateName) {
-    if (!room.towerMayAdvance() || !tower.advance(gateName)) {
+    if (!room.towerMayAdvance()) {
+      return;
+    }
+    String stageId = clientSession.currentStage();
+    String sectorId = clientSession.combatSector();
+    if (!withinPortalReach(game, clientSession, stageId, sectorId, gateName, "0xD753/tower")
+        || !passesWarpPresenceGuard(clientSession, stageId, sectorId, gateName, false)) {
+      return;
+    }
+    if (!tower.advance(gateName)) {
       return;
     }
 

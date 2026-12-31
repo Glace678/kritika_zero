@@ -19,6 +19,22 @@ public final class StagePortals {
 
   private StagePortals() {}
 
+  /** 判断指定传送门在 StageGraph 中是否具备有效二维几何坐标。 */
+  public static boolean hasGatePosition(StageGraph stage, String sectorId, String gateId) {
+    if (stage == null || sectorId == null || gateId == null) {
+      return false;
+    }
+    var sector = stage.sectors().get(sectorId);
+    if (sector == null) {
+      return false;
+    }
+    var gate = sector.gates().get(gateId);
+    if (gate == null || gate.position() == null) {
+      return false;
+    }
+    return Double.isFinite(gate.position().x()) && Double.isFinite(gate.position().z());
+  }
+
   /** 校验坐标是否位于指定传送门的可达二维半径（门半径与容差之和）内；缺省或零半径按安全正容差兜底。 */
   public static boolean withinGateReach(
       StageGraph stage, String sectorId, String gateId, double x, double z, double tolerance) {
