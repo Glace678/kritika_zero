@@ -601,6 +601,23 @@ public final class StageEventLimitStore {
     }
   }
 
+  static boolean abortActiveHuntingSessionIfPresent(
+      P12WaveStateDao dao, int characterId, long nowMs) {
+    if (dao == null || dao.database() == null || characterId <= 0) {
+      return false;
+    }
+    long effectiveNow = nowMs > 0L ? nowMs : currentMillis();
+    return Boolean.TRUE.equals(
+        dao.runAtomic(
+            true,
+            conn -> {
+              if (!tableExists(conn, "g12_npc_hunting_session")) {
+                return false;
+              }
+              return archiveHuntingSessionState(conn, characterId, STATE_ENDED, effectiveNow);
+            }));
+  }
+
   private static boolean archiveHuntingSessionState(
       Connection conn, int characterId, String targetState, long nowMs) throws SQLException {
     String sql =
