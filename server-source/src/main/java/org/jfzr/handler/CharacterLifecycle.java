@@ -26,6 +26,10 @@ final class CharacterLifecycle {
   static final int MIN_CHARACTER_NAME_LENGTH = 2;
   static final int MAX_CHARACTER_NAME_LENGTH = 16;
   static void onCreatePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_CREATE_PLAYER, packet)) {
+      return;
+    }
     if (clientSession.characterId() > 0) {
       log.warn(
           "[Game]   创建被拒：会话已绑定活跃角色 characterId={} account='{}'",
@@ -325,6 +329,10 @@ final class CharacterLifecycle {
   }
 
   static void onDeletePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_DELETE_PLAYER, packet)) {
+      return;
+    }
     String currentAccount = clientSession.account();
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
     log.info(
@@ -451,6 +459,10 @@ final class CharacterLifecycle {
   }
 
   static void onRestorePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_RESTORE_PLAYER, packet)) {
+      return;
+    }
     String currentAccount = clientSession.account();
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
     if (clientSession.characterId() > 0) {

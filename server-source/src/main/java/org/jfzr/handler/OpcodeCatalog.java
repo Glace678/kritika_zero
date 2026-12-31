@@ -48,6 +48,7 @@ final class OpcodeCatalog {
   static final int F_DELETE_PLAYER = 43570;
   static final int F_RESTORE_PLAYER = 11629;
   static final int OP_SELECT_PLAYER = 36015;
+  static final int F_SELECT_PLAYER = 5564;
   static final int OP_RETURN_VILLAGE = 37951;
   static final int F_RETURN_VILLAGE = 41973;
   static final int OP_STAGE_CLEAR = 15295;
@@ -155,6 +156,29 @@ final class OpcodeCatalog {
 
   static boolean isPreCharacterBinaryAllowed(int opcode) {
     return isPreCharacterSecondPassword(opcode) || isPreCharacterSelectSlot(opcode);
+  }
+
+  static boolean isAllowedBeforeSecondPassword(int opcode) {
+    return switch (opcode) {
+      case OP_REQUEST_SWITCH_CHANNEL,
+          OP_GATEWAY_SELECTION_D102,
+          OP_GATEWAY_SELECTION_F707,
+          OP_SWITCH_CHANNEL,
+          OP_LIST_PLAYERS,
+          OP_REQUEST_SERVER_TIME,
+          OP_SECOND_PASSWORD,
+          OP_CREATE_SECOND_PWD,
+          OP_DELETE_SECOND_PWD_RESET,
+          OP_RESET_SECOND_PWD,
+          OP_CHANGE_SECOND_PWD,
+          OP_AUTH_SECOND_PWD,
+          OP_DELETE_SECOND_PWD,
+          OP_GATEWAY_COMMAND,
+          OP_LOGOFF,
+          OP_CASH_PRODUCT_LIST,
+          0x80EA -> true;
+      default -> false;
+    };
   }
 
   static boolean isPreCharacterAllowed(int opcode) {

@@ -30,6 +30,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.LoginProtocolCodec;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -39,6 +40,22 @@ import org.jfzr.session.Stage;
 
 public final class P12SecondPasswordRegression {
   private static final int OP_P12_NON_SECOND_PWD = 0xA177;
+  private static final int OP_REQUEST_SERVER_TIME = 43611;
+  private static final int OP_SECOND_PASSWORD = 48859;
+  private static final int OP_LIST_PLAYERS = 58300;
+  private static final int OP_SELECT_PLAYER = 0x8CAF;
+  private static final int OP_CREATE_PLAYER = 0xCC17;
+  private static final int OP_DELETE_PLAYER = 0x395E;
+  private static final int OP_RESTORE_PLAYER = 0x6A7E;
+  private static final int OP_SWAP_SELECT_SLOT = 0x3E07;
+  private static final int OP_SORT_SELECT_SLOT = 0xE411;
+  private static final int OP_STAGE_ENTER = 26606;
+  private static final int OP_SYNC_PROGRESS = 2828;
+  private static final int F_SELECT_PLAYER = 5564;
+  private static final int F_CREATE_PLAYER = 1230;
+  private static final int F_DELETE_PLAYER = 43570;
+  private static final int F_RESTORE_PLAYER = 11629;
+  private static final int F_SECOND_PASSWORD_STATE = 61336;
   private static final AtomicInteger CHECKS = new AtomicInteger();
 
   private P12SecondPasswordRegression() {}
@@ -75,10 +92,14 @@ public final class P12SecondPasswordRegression {
               + "second_password_reset TEXT)");
       st.execute(
           "CREATE TABLE IF NOT EXISTS ClassInfo("
-              + "row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, DefaultStage TEXT)");
+              + "row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, DefaultStage TEXT,"
+              + " IsCreateableClass TEXT)");
       st.execute(
-          "INSERT OR IGNORE INTO ClassInfo(ClassType, Id, DefaultStage)"
-              + " VALUES ('11', 'WARRIOR', 'FixtureStage')");
+          "INSERT OR IGNORE INTO ClassInfo(ClassType, Id, DefaultStage, IsCreateableClass)"
+              + " VALUES ('11', 'WARRIOR', 'FixtureStage', 'true')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS Skill("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassId TEXT)");
       st.execute(
           "CREATE TABLE IF NOT EXISTS StageInfo("
               + "row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT, StageType TEXT,"
@@ -792,6 +813,320 @@ public final class P12SecondPasswordRegression {
     }
   }
 
+  private static byte[] buildCreatePacketBody(String name, int classType) {
+    PacketWriter writer = new PacketWriter();
+    writer.bytes(RoleListBuilder.wstr(name));
+    writer.u32(0L);
+    writer.u32(classType);
+    writer.u16(OpcodeHash.hash16("CustomizingData"));
+    writer.u16(OpcodeHash.hash16("Apple::CustomizingData"));
+    writer.u16(OpcodeHash.hash16("CustomizingPartDatas"));
+    writer.u16(14652);
+    writer.u32(0L);
+    writer.u32(0L);
+    return writer.toByteArray();
+  }
+
+  private static int readU32LE(byte[] body, int offset) {
+    return (body[offset] & 0xFF)
+        | ((body[offset + 1] & 0xFF) << 8)
+        | ((body[offset + 2] & 0xFF) << 16)
+        | ((body[offset + 3] & 0xFF) << 24);
+  }
+
+  private static boolean hasReplyResult(List<Packet> packets, int opcode, boolean expectZero) {
+    for (Packet packet : packets) {
+      if (packet.opcode() == opcode && packet.body().length >= 4) {
+        int result = readU32LE(packet.body(), 0);
+        if (expectZero ? result == 0 : result != 0) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasOpcode(List<Packet> packets, int opcode) {
+    for (Packet packet : packets) {
+      if (packet.opcode() == opcode) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void verifySecondPasswordGateEnforcement(
+      GameContext ctx,
+      GameHandler handler,
+      Database db,
+      long unconfAccountId,
+      String unconfLogin,
+      long confAccountId,
+      String confLogin)
+      throws Exception {
+    SessionValuesDao spDao = new SessionValuesDao(db);
+    CharacterDao charDao = ctx.characters();
+
+    // 1. Unconfigured account can directly create, select, delete, and restore without 2nd pwd.
+    check(
+        spDao.secondPasswordState(unconfAccountId)
+            == SessionValuesDao.SECOND_PASSWORD_STATE_NOT_CONFIGURED,
+        "unconf account starts without second password");
+    EmbeddedChannel unconfChannel = new EmbeddedChannel();
+    try {
+      Session unconfSession = new Session("gate-unconf", unconfChannel, Stage.GAME);
+      unconfSession.account(unconfLogin);
+      unconfSession.accountId(unconfAccountId);
+      unconfSession.secondPasswordRequired(false);
+      ctx.sessions().add(unconfSession);
+      ctx.sessions().claimAccountOwnership(unconfSession);
+
+      drainPackets(unconfChannel);
+      handler.onPacket(
+          unconfSession, new Packet(OP_CREATE_PLAYER, buildCreatePacketBody("UnconfHero", 11)));
+      check(
+          charDao.findByName(unconfLogin, "UnconfHero") != null,
+          "unconfigured account can directly create character");
+
+      drainPackets(unconfChannel);
+      handler.onPacket(
+          unconfSession, new Packet(OP_SELECT_PLAYER, RoleListBuilder.wstr("UnconfHero")));
+      check(
+          unconfSession.characterId() > 0,
+          "unconfigured account can directly select character");
+
+      drainPackets(unconfChannel);
+      handler.onPacket(
+          unconfSession, new Packet(OP_DELETE_PLAYER, RoleListBuilder.wstr("UnconfHero")));
+      check(
+          charDao.isDeletePending(unconfLogin, "UnconfHero"),
+          "unconfigured account can directly delete character");
+
+      drainPackets(unconfChannel);
+      handler.onPacket(
+          unconfSession, new Packet(OP_RESTORE_PLAYER, RoleListBuilder.wstr("UnconfHero")));
+      check(
+          !charDao.isDeletePending(unconfLogin, "UnconfHero"),
+          "unconfigured account can directly restore character");
+
+      // In-session 0x22E7 create immediately enables secondPasswordRequired without reconnecting.
+      Map<String, Object> inSessionCreate =
+          sendAndDecode(
+              handler,
+              unconfChannel,
+              unconfSession,
+              P12EventSessionService.OP_CREATE_SECOND_PWD,
+              RoleListBuilder.wstr("314159"));
+      check(
+          ((Number) inSessionCreate.get("Result")).intValue() == 0,
+          "in-session 0x22E7 create succeeds");
+      check(
+          unconfSession.secondPasswordRequired() && !unconfSession.secondPasswordAuthenticated(),
+          "in-session 0x22E7 immediately sets secondPasswordRequired=true, authenticated=false");
+      drainPackets(unconfChannel);
+      handler.onPacket(
+          unconfSession, new Packet(OP_DELETE_PLAYER, RoleListBuilder.wstr("UnconfHero")));
+      check(
+          !charDao.isDeletePending(unconfLogin, "UnconfHero"),
+          "in-session 0x22E7 immediately blocks 0x395E without reconnecting");
+
+      // In-session 0xD30B delete immediately clears secondPasswordRequired without reconnecting.
+      Map<String, Object> inSessionDelete =
+          sendAndDecode(
+              handler,
+              unconfChannel,
+              unconfSession,
+              P12EventSessionService.OP_DELETE_SECOND_PWD,
+              RoleListBuilder.wstr("314159"));
+      check(
+          ((Number) inSessionDelete.get("Result")).intValue() == 0,
+          "in-session 0xD30B delete succeeds");
+      check(
+          !unconfSession.secondPasswordRequired() && !unconfSession.secondPasswordAuthenticated(),
+          "in-session 0xD30B immediately clears secondPasswordRequired");
+      drainPackets(unconfChannel);
+      handler.onPacket(
+          unconfSession, new Packet(OP_DELETE_PLAYER, RoleListBuilder.wstr("UnconfHero")));
+      check(
+          charDao.isDeletePending(unconfLogin, "UnconfHero"),
+          "in-session 0xD30B immediately unblocks 0x395E without reconnecting");
+    } finally {
+      unconfChannel.finishAndReleaseAll();
+    }
+
+    // 2. Configured account: configure second password, sync via OP_SECOND_PASSWORD / session state,
+    // verify all lifecycle & gameplay packets are blocked before 0x9E2C auth.
+    check(spDao.createSecondPassword(confAccountId, "246810").success(), "configure 2nd pwd for gate test");
+    CharacterDao.Character activeChar = charDao.create(confAccountId, 0, "ConfActive", 11);
+    CharacterDao.Character pendingChar = charDao.create(confAccountId, 1, "ConfPending", 11);
+    check(activeChar != null && pendingChar != null, "seed characters for configured account");
+    check(charDao.markDeleted(confLogin, "ConfPending"), "mark ConfPending delete-pending");
+
+    EmbeddedChannel confChannel = new EmbeddedChannel();
+    try {
+      Session confSession = new Session("gate-conf", confChannel, Stage.GAME);
+      confSession.account(confLogin);
+      confSession.accountId(confAccountId);
+      ctx.sessions().add(confSession);
+      ctx.sessions().claimAccountOwnership(confSession);
+
+      // Whitelisted OP_SECOND_PASSWORD syncs secondPasswordRequired=true and replies 61336.
+      drainPackets(confChannel);
+      handler.onPacket(confSession, new Packet(OP_SECOND_PASSWORD, new byte[0]));
+      List<Packet> stateReplies = drainPackets(confChannel);
+      check(hasOpcode(stateReplies, F_SECOND_PASSWORD_STATE), "OP_SECOND_PASSWORD allowed before auth");
+      check(confSession.secondPasswordRequired(), "OP_SECOND_PASSWORD syncs secondPasswordRequired=true");
+      check(!confSession.secondPasswordAuthenticated(), "session starts unauthenticated for 2nd pwd");
+
+      // Whitelisted OP_REQUEST_SERVER_TIME and OP_LIST_PLAYERS remain allowed.
+      drainPackets(confChannel);
+      handler.onPacket(confSession, new Packet(OP_REQUEST_SERVER_TIME, new byte[0]));
+      check(!drainPackets(confChannel).isEmpty(), "OP_REQUEST_SERVER_TIME allowed before 2nd pwd auth");
+
+      drainPackets(confChannel);
+      handler.onPacket(confSession, new Packet(OP_LIST_PLAYERS, new byte[0]));
+      check(!drainPackets(confChannel).isEmpty(), "OP_LIST_PLAYERS allowed before 2nd pwd auth");
+
+      // Blocked OP_SELECT_PLAYER (0x8CAF) -> emits F_SELECT_PLAYER NG, characterId stays -1.
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_SELECT_PLAYER, RoleListBuilder.wstr("ConfActive")));
+      List<Packet> selectBlocked = drainPackets(confChannel);
+      check(
+          hasReplyResult(selectBlocked, F_SELECT_PLAYER, false),
+          "blocked 0x8CAF emits F_SELECT_PLAYER NG reply");
+      check(confSession.characterId() == -1, "blocked 0x8CAF must not select character");
+
+      // Blocked OP_CREATE_PLAYER (0xCC17) -> emits F_CREATE_PLAYER NG, no DB row created.
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_CREATE_PLAYER, buildCreatePacketBody("BlockedHero", 11)));
+      List<Packet> createBlocked = drainPackets(confChannel);
+      check(
+          hasReplyResult(createBlocked, F_CREATE_PLAYER, false),
+          "blocked 0xCC17 emits F_CREATE_PLAYER NG reply");
+      check(
+          charDao.findByName(confLogin, "BlockedHero") == null,
+          "blocked 0xCC17 must not insert into game_character");
+
+      // Blocked OP_DELETE_PLAYER (0x395E) -> emits F_DELETE_PLAYER NG, DB untouched.
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_DELETE_PLAYER, RoleListBuilder.wstr("ConfActive")));
+      List<Packet> deleteBlocked = drainPackets(confChannel);
+      check(
+          hasReplyResult(deleteBlocked, F_DELETE_PLAYER, false),
+          "blocked 0x395E emits F_DELETE_PLAYER NG reply");
+      check(
+          !charDao.isDeletePending(confLogin, "ConfActive"),
+          "blocked 0x395E must not mark character deleted");
+
+      // Blocked OP_RESTORE_PLAYER (0x6A7E) -> emits F_RESTORE_PLAYER NG, DB untouched.
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_RESTORE_PLAYER, RoleListBuilder.wstr("ConfPending")));
+      List<Packet> restoreBlocked = drainPackets(confChannel);
+      check(
+          hasReplyResult(restoreBlocked, F_RESTORE_PLAYER, false),
+          "blocked 0x6A7E emits F_RESTORE_PLAYER NG reply");
+      check(
+          charDao.isDeletePending(confLogin, "ConfPending"),
+          "blocked 0x6A7E must not clear delete_at");
+
+      // Blocked slot mutation (0x3E07 / 0xE411) and gameplay packets produce zero outbound frames.
+      drainPackets(confChannel);
+      handler.onPacket(confSession, new Packet(OP_SWAP_SELECT_SLOT, new byte[0]));
+      handler.onPacket(confSession, new Packet(OP_SORT_SELECT_SLOT, new byte[0]));
+      handler.onPacket(confSession, new Packet(OP_STAGE_ENTER, new byte[0]));
+      handler.onPacket(confSession, new Packet(OP_SYNC_PROGRESS, new byte[4]));
+      handler.onPacket(confSession, new Packet(OP_P12_NON_SECOND_PWD, new byte[0]));
+      check(
+          drainPackets(confChannel).isEmpty(),
+          "blocked slot and gameplay packets before 2nd pwd auth must produce zero outbound frames");
+
+      // 3. Authenticate via 0x9E2C -> secondPasswordAuthenticated=true, all operations allowed.
+      Map<String, Object> authOk =
+          sendAndDecode(
+              handler,
+              confChannel,
+              confSession,
+              P12EventSessionService.OP_AUTH_SECOND_PWD,
+              RoleListBuilder.wstr("246810"));
+      check(((Number) authOk.get("Result")).intValue() == 0, "0x9E2C valid password succeeds");
+      check(confSession.secondPasswordAuthenticated(), "0x9E2C sets secondPasswordAuthenticated=true");
+
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_CREATE_PLAYER, buildCreatePacketBody("AllowedHero", 11)));
+      check(
+          charDao.findByName(confLogin, "AllowedHero") != null,
+          "0xCC17 allowed after 0x9E2C auth");
+
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_DELETE_PLAYER, RoleListBuilder.wstr("AllowedHero")));
+      check(
+          charDao.isDeletePending(confLogin, "AllowedHero"),
+          "0x395E allowed after 0x9E2C auth");
+
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_RESTORE_PLAYER, RoleListBuilder.wstr("AllowedHero")));
+      check(
+          !charDao.isDeletePending(confLogin, "AllowedHero"),
+          "0x6A7E allowed after 0x9E2C auth");
+
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_SELECT_PLAYER, RoleListBuilder.wstr("ConfActive")));
+      check(
+          confSession.characterId() == activeChar.id(),
+          "0x8CAF allowed after 0x9E2C auth");
+
+      drainPackets(confChannel);
+      handler.onPacket(confSession, new Packet(OP_SYNC_PROGRESS, new byte[4]));
+      check(!drainPackets(confChannel).isEmpty(), "in-game OP_SYNC_PROGRESS allowed after 0x9E2C auth");
+
+      // 4. Account switch and revoke clear secondPasswordAuthenticated and re-block unauthenticated requests.
+      confSession.account(unconfLogin);
+      check(
+          !confSession.secondPasswordAuthenticated() && !confSession.secondPasswordRequired(),
+          "account switch clears both secondPasswordAuthenticated and secondPasswordRequired");
+      confSession.account(confLogin);
+      confSession.accountId(confAccountId);
+      confSession.secondPasswordRequired(true);
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_DELETE_PLAYER, RoleListBuilder.wstr("ConfActive")));
+      check(
+          !charDao.isDeletePending(confLogin, "ConfActive"),
+          "after account switch without re-auth, 0x395E is blocked again");
+
+      // Authenticate, then revoke -> clears flags and blocks all packets.
+      Map<String, Object> reAuth =
+          sendAndDecode(
+              handler,
+              confChannel,
+              confSession,
+              P12EventSessionService.OP_AUTH_SECOND_PWD,
+              RoleListBuilder.wstr("246810"));
+      check(((Number) reAuth.get("Result")).intValue() == 0, "re-auth succeeds");
+      check(confSession.secondPasswordAuthenticated(), "re-auth sets authenticated=true");
+      confSession.revoke();
+      check(
+          !confSession.secondPasswordAuthenticated() && !confSession.secondPasswordRequired(),
+          "revoke clears secondPasswordAuthenticated and secondPasswordRequired");
+      drainPackets(confChannel);
+      handler.onPacket(
+          confSession, new Packet(OP_DELETE_PLAYER, RoleListBuilder.wstr("ConfActive")));
+      check(
+          !charDao.isDeletePending(confLogin, "ConfActive"),
+          "revoked session cannot execute 0x395E");
+    } finally {
+      confChannel.finishAndReleaseAll();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("p12-second-pwd-");
     Path dbPath = tempDir.resolve("second-pwd.db");
@@ -803,12 +1138,17 @@ public final class P12SecondPasswordRegression {
     try (Database db = new Database(dbPath.toString(), config.soloBalance())) {
       db.applySchema();
       bootstrapTables(db);
+      org.jfzr.data.EquipmentMigration.apply(db, config.resourceRoot());
       try (GameContext ctx = openTestContext(config, db)) {
         AccountDao accountDao = new AccountDao(db);
         var acc1 = accountDao.findOrCreate("sp_acc_one", "");
         var acc2 = accountDao.findOrCreate("sp_acc_two", "");
+        var accUnconf = accountDao.findOrCreate("sp_gate_unconf", "");
+        var accConf = accountDao.findOrCreate("sp_gate_conf", "");
         seedAccountRows(db, acc1.id());
         seedAccountRows(db, acc2.id());
+        seedAccountRows(db, accUnconf.id());
+        seedAccountRows(db, accConf.id());
 
         CharacterDao charDao = new CharacterDao(db);
         CharacterDao.Character char1 = charDao.create(acc1.id(), 0, "SpHeroOne", 11);
@@ -821,6 +1161,8 @@ public final class P12SecondPasswordRegression {
           verifyPreCharacterFullLifecycleAndGuards(
               ctx, handler, db, acc1.id(), acc1.login(), char1, char2);
           verifyLiveChannelNativeEnvelopeEnforcement(ctx, handler, db, acc1.id(), acc1.login());
+          verifySecondPasswordGateEnforcement(
+              ctx, handler, db, accUnconf.id(), accUnconf.login(), accConf.id(), accConf.login());
           P12WaveRouter.flushBatchEngine(db);
           check(
               P12WaveRouter.batchEngineFor(db).errors() == 0L,

@@ -10,6 +10,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -35,10 +36,13 @@ import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.net.aoi.VillagePositionStream;
+import org.jfzr.protocol.CreateReplyBuilder;
 import org.jfzr.protocol.GameBatch;
+import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.protocol.PlayerManagement;
 import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.pvp.PvpMatchService;
@@ -819,6 +823,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       closeChannelQuietly(session);
       return;
     }
+    if (!OpcodeCatalog.isAllowedBeforeSecondPassword(op)
+        && rejectIfSecondPasswordRequired(this, session, op, packet)) {
+      return;
+    }
     if (target.requiresCharacter() && session.characterId() <= 0) {
       log.warn(
           "[Game] blocked pre-character packet route={} op={} session={} account={}",
@@ -877,6 +885,47 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return !hasStage && !hasRunId && !hasTower;
     }
     return false;
+  }
+
+  static boolean rejectIfSecondPasswordRequired(
+      GameHandler game, Session session, int opcode, Packet packet) {
+    if (session == null
+        || !session.secondPasswordRequired()
+        || session.secondPasswordAuthenticated()) {
+      return false;
+    }
+    log.warn(
+        "[Game] blocked packet before second password auth op=0x{} session={} account={}",
+        Integer.toHexString(opcode).toUpperCase(),
+        sessionId(session),
+        sessionAccount(session));
+    sendSecondPasswordRejectedReply(game, session, opcode, packet);
+    return true;
+  }
+
+  private static void sendSecondPasswordRejectedReply(
+      GameHandler game, Session session, int opcode, Packet packet) {
+    if (game == null || game.ctx == null) {
+      return;
+    }
+    byte[] body = packet == null ? null : packet.body();
+    switch (opcode) {
+      case OP_SELECT_PLAYER -> {
+        String playerId = RoleSelection.firstWString(body);
+        Packet reply =
+            NativeScalarCodec.encode(
+                F_SELECT_PLAYER,
+                Map.of("Result", 1L, "PlayerId", playerId, "BlockExpiration", 0L));
+        game.ctx.sendPacket(session, reply);
+      }
+      case OP_CREATE_PLAYER ->
+          game.ctx.sendPacket(session, new Packet(F_CREATE_PLAYER, CreateReplyBuilder.buildNg(6)));
+      case OP_DELETE_PLAYER -> CharacterLifecycle.replyDelete(game, session, false, null);
+      case OP_RESTORE_PLAYER ->
+          CharacterLifecycle.replyRestore(
+              game, session, false, PlayerManagement.readLeadingWString(body));
+      default -> {}
+    }
   }
 
   private void logRouteFailure(
