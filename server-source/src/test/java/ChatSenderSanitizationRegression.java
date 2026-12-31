@@ -17,12 +17,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.economy.ChatSync;
 import org.jfzr.economy.ChatSync.Channel;
 import org.jfzr.economy.ChatSync.ChatRequest;
 import org.jfzr.economy.ChatSync.Status;
+import org.jfzr.fairplay.EconomyAndProtocolValidator.Scene;
+import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -73,7 +77,8 @@ public final class ChatSenderSanitizationRegression {
       st.execute(
           "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, slot_index INTEGER, name TEXT, class_id INTEGER, level INTEGER, exp INTEGER, gold INTEGER, dia INTEGER,"
               + "part_head INTEGER, part_upper INTEGER, part_lower INTEGER, part_hand INTEGER, part_foot INTEGER, part_face INTEGER, part_eye INTEGER,"
-              + "color_head INTEGER, color_upper INTEGER, color_lower INTEGER, color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER)");
+              + "color_head INTEGER, color_upper INTEGER, color_lower INTEGER, color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER,"
+              + "delete_at TEXT)");
     }
   }
 
@@ -85,7 +90,7 @@ public final class ChatSenderSanitizationRegression {
                 "INSERT INTO account(id,login,password_hash,publisher) VALUES(?,?,'h','t')");
         PreparedStatement ch =
             conn.prepareStatement(
-                "INSERT INTO game_character VALUES(?,?,0,?,1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)")) {
+                "INSERT INTO game_character VALUES(?,?,0,?,1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)")) {
       acc.setInt(1, id);
       acc.setString(2, login);
       acc.executeUpdate();
@@ -439,6 +444,88 @@ public final class ChatSenderSanitizationRegression {
     }
   }
 
+  private static void testEscapedLengthAndFairPlayGuard(Database db) throws Exception {
+    SessionManager sm = new SessionManager();
+    insertPlayer(db, 200, "len_sender_acc", "LenHero");
+    insertPlayer(db, 201, "len_rate_acc", "RateHero");
+    Session sender = makeSession(sm, 200, "len_sender_acc");
+    Session rateSender = makeSession(sm, 201, "len_rate_acc");
+    Session listener = makeSession(sm, 1, "listener_acc");
+    FairPlayReportBridge.clear(sender);
+    FairPlayReportBridge.clear(rateSender);
+    try {
+      List<String> received = new ArrayList<>();
+      ChatSync.ChannelDelivery sink = (peer, ch, name, text, design) -> received.add(text);
+
+      // ① 96 个 '&'（转义后恰好 480 字符）正常返回 OK、成功投递且 highRisk=false
+      var amp96 = ChatSync.sendChat(db, sm, sender, new ChatRequest(Channel.GLOBAL, "", "&".repeat(96), ""), sink);
+      drain(sender, rateSender, listener);
+      check(amp96.status() == Status.OK && amp96.delivered() == 3 && amp96.safeText().length() == 480,
+          "96 个 & 转义后 480 字符应正常投递");
+      check(received.size() == 3 && !FairPlayReportBridge.isHighRisk(sender)
+          && FairPlayReportBridge.lastSignal(sender).equals(Signal.OK),
+          "96 个 & 合法投递不得触发 FairPlay highRisk");
+
+      // ② 97 与 100 个 '&'（转义后 485/500 字符）返回 INVALID_TEXT、0 投递且不触发 highRisk
+      received.clear();
+      for (int count : new int[] {97, 100}) {
+        var over = ChatSync.sendChat(db, sm, sender, new ChatRequest(Channel.GLOBAL, "", "&".repeat(count), ""), sink);
+        drain(sender, rateSender, listener);
+        check(over.status() == Status.INVALID_TEXT && over.delivered() == 0 && received.isEmpty(),
+            count + " 个 & 转义后超 480 必须在 GLOBAL 返回 INVALID_TEXT 且零投递");
+        check(!FairPlayReportBridge.isHighRisk(sender),
+            count + " 个 & 被长度策略拒绝后不得触发 FairPlay highRisk");
+      }
+
+      // ③ 100 个 '&' 通过 OP_USE_MEGAPHONE (0xFE79) 返回 INVALID_TEXT、不广播 0x4E4A 且不消耗喇叭道具
+      List<Packet> megaOut = new ArrayList<>();
+      AtomicInteger consumeCalls = new AtomicInteger();
+      Packet overMegaPkt = ChatSync.encodeUseMegaphone(1, 0, "&".repeat(100), "standard");
+      var overMegaRes = ChatSync.handleUseMegaphone(db, sm, sender, overMegaPkt,
+          (s, t, sl) -> {
+            consumeCalls.incrementAndGet();
+            return true;
+          },
+          (peer, pkt) -> megaOut.add(pkt));
+      drain(sender, rateSender, listener);
+      check(overMegaRes.status() == Status.INVALID_TEXT && overMegaRes.delivered() == 0,
+          "100 个 & 全服喇叭必须返回 INVALID_TEXT 且零投递");
+      check(megaOut.isEmpty() && consumeCalls.get() == 0,
+          "100 个 & 全服喇叭被拒时不得广播 0x4E4A 且不得消耗喇叭道具");
+
+      // ④ 常规 120 码点中英文及少量 <&> 文本正常通过
+      received.clear();
+      String mixed120 = "欢迎来到疾风之刃HelloWorld<A&B>" + "测".repeat(97);
+      check(mixed120.codePointCount(0, mixed120.length()) == ChatSync.MAX_CODE_POINTS,
+          "对照组文本应恰好 120 码点");
+      var ok120 = ChatSync.sendChat(db, sm, sender, new ChatRequest(Channel.GLOBAL, "", mixed120, ""), sink);
+      drain(sender, rateSender, listener);
+      check(ok120.status() == Status.OK && ok120.delivered() == 3
+          && ok120.safeText().contains("&lt;A&amp;B&gt;")
+          && ok120.safeText().length() <= ChatSync.MAX_RAW_LENGTH
+          && !FairPlayReportBridge.isHighRisk(sender),
+          "常规 120 码点中英文及少量 <&> 文本应正常转义通过且不触发 highRisk");
+
+      // ⑤ FairPlay 返回非允许信号（RATE）时，route() 必须拦截并返回 INVALID_TEXT、零投递
+      received.clear();
+      for (int i = 0; i < 80; i++) {
+        FairPlayReportBridge.checkProtocolMessage(db, rateSender, Scene.TOWN, Scene.ANY, 1, ChatSync.MAX_RAW_LENGTH);
+      }
+      var blockedByFairPlay = ChatSync.sendChat(db, sm, rateSender,
+          new ChatRequest(Channel.GLOBAL, "", "hello after rate exhaust", ""), sink);
+      drain(sender, rateSender, listener);
+      check(blockedByFairPlay.status() == Status.INVALID_TEXT
+          && blockedByFairPlay.delivered() == 0
+          && received.isEmpty()
+          && !FairPlayReportBridge.lastSignal(rateSender).allowedEvent(),
+          "FairPlay 返回非允许信号时 route() 必须拦截且零投递");
+    } finally {
+      FairPlayReportBridge.clear(sender);
+      FairPlayReportBridge.clear(rateSender);
+      closeSessions(sender, rateSender, listener);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tmpDir = Files.createTempDirectory("chat-sender-sanitization-");
     Path dbPath = tmpDir.resolve("chat-sec.db");
@@ -448,6 +535,7 @@ public final class ChatSenderSanitizationRegression {
       testMalformedNamesSanitizedWithoutCrash(db);
       testRuntimeExceptionIsolationAndVerifierContract(db);
       testNormalNamesAndBuiltinSlashReplies(tmpDir);
+      testEscapedLengthAndFairPlayGuard(db);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(tmpDir);

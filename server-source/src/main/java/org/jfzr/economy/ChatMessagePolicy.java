@@ -145,6 +145,9 @@ final class ChatMessagePolicy {
     }
     TextSanitizer.validateText(value, MAX_CODE_POINTS, MAX_UTF8_BYTES);
     String escaped = escapeMarkup(maskProfanity(value));
+    if (escaped.length() > MAX_RAW_LENGTH) {
+      throw new IllegalArgumentException("Chat is too long");
+    }
     if (TextSanitizer.utf8Length(escaped) > MAX_UTF8_BYTES) {
       throw new IllegalArgumentException("Chat exceeds UTF-8 byte limit");
     }

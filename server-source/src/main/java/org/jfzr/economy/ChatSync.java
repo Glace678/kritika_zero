@@ -18,6 +18,7 @@ import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.EconomyAndProtocolValidator.Scene;
 import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -307,19 +308,10 @@ public final class ChatSync {
       if (isAccountSilenced(db, owner)) {
         return new Result(Status.MUTED, 0, senderName, "");
       }
-      observeProtocolMessage(db, sender, rawLength);
-      // Chat is allowed in all scenes (Scene.ANY checks length/rate only; scene-restricted routes check PHASE in GameHandler).
-      org.jfzr.fairplay.EconomyAndProtocolValidator.Scene scene =
-          (!sender.villageEntry() && sender.stageRoom() != null)
-              ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE
-              : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
-      org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
-          db,
-          sender,
-          scene,
-          org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.ANY,
-          message.length(),
-          MAX_RAW_LENGTH);
+      Signal signal = observeProtocolMessage(db, sender, message.length());
+      if (!signal.allowedEvent()) {
+        return new Result(Status.INVALID_TEXT, 0, "", "");
+      }
       if (!ChatMessagePolicy.allow(sessions, rateAccount(sender, owner), req.channel(), System.nanoTime())) {
         return new Result(Status.RATE_LIMITED, 0, "", message);
       }
@@ -330,10 +322,11 @@ public final class ChatSync {
     }
   }
 
-  private static void observeProtocolMessage(Database db, Session sender, int rawLength) {
-    Scene scene = sender.stageRoom() != null ? Scene.STAGE : Scene.TOWN;
-    FairPlayReportBridge.checkProtocolMessage(
-        db, sender, scene, Scene.ANY, rawLength, MAX_RAW_LENGTH);
+  private static Signal observeProtocolMessage(Database db, Session sender, int length) {
+    // Chat is allowed in all scenes (Scene.ANY checks length/rate only; scene-restricted routes check PHASE in GameHandler).
+    Scene scene = (!sender.villageEntry() && sender.stageRoom() != null) ? Scene.STAGE : Scene.TOWN;
+    return FairPlayReportBridge.checkProtocolMessage(
+        db, sender, scene, Scene.ANY, length, MAX_RAW_LENGTH);
   }
 
   public static MegaphoneRequest decodeUseMegaphone(byte[] body) {
