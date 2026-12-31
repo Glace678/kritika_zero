@@ -1,7 +1,7 @@
-// 【模块职责】只读查询角色在拍卖、点券、交易、未领邮件与个人银行中的在途托管状态。
+// 【模块职责】只读查询角色在拍卖、点券、交易、未领邮件、个人银行、竞猜押注、商城保管箱、团本待领战利品与小游戏托管奖励中的在途托管状态。
 // 【上游入口与下游输出】供角色生命周期删角校验或运维审计调用；传入现有事务连接，返回在途来源列表。
 // 【线程模型与不变量】严格只读、不吞异常、不开启额外事务，依赖调用方连接保证一致性快照。
-// 【安全修改指南（供人类与轻量 AI 阅读）】新增托管表时同步补充检查项，并运行 PhaseDEconomyRegression。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增托管表时同步补充检查项，并运行 PhaseDEconomyRegression 与 L133PersonalBankEscrowGuardTest。
 
 package org.jfzr.economy;
 
@@ -14,8 +14,8 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * Read-only escrow occupancy guard across auction, cash exchange, bilateral trade, mail, and
- * personal bank.
+ * Read-only escrow occupancy guard across auction, cash exchange, bilateral trade, mail, personal
+ * bank, betting tickets, cash storage, raid pending loot, and minigame tile reward escrow.
  */
 public final class EscrowGuard {
   private EscrowGuard() {}
@@ -86,7 +86,24 @@ public final class EscrowGuard {
     checkSingleKey(conn, "p8_bank_item",
         "SELECT 1 FROM p8_bank_item WHERE owner_id=? AND category=0 LIMIT 1",
         characterId, sources);
-    return List.copyOf(sources);
+    collectFeatureAndExpansionEscrowSources(conn, characterId, sources);
+    return sources;
+  }
+
+  private static void collectFeatureAndExpansionEscrowSources(
+      Connection conn, long characterId, List<String> sources) throws SQLException {
+    checkSingleKey(conn, "p12_betting_ticket",
+        "SELECT 1 FROM p12_betting_ticket WHERE character_id=? AND status='PLACED' LIMIT 1",
+        characterId, sources);
+    checkSingleKey(conn, "character_cash_storage",
+        "SELECT 1 FROM character_cash_storage WHERE character_id=? AND status='STORED' LIMIT 1",
+        characterId, sources);
+    checkSingleKey(conn, "l008_raid_pending_loot",
+        "SELECT 1 FROM l008_raid_pending_loot WHERE character_id=? AND status='PENDING' LIMIT 1",
+        characterId, sources);
+    checkSingleKey(conn, "l007_minigame_tile_escrow",
+        "SELECT 1 FROM l007_minigame_tile_escrow WHERE character_id=? AND status='PENDING' LIMIT 1",
+        characterId, sources);
   }
 
   private static boolean hasActiveP12TradeEscrow(Connection conn, long characterId)

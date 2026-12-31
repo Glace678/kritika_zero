@@ -3419,6 +3419,45 @@ public final class PhaseDEconomyRegression {
       }
     }
 
+    // 3f. Betting ticket, cash storage, raid pending loot, and minigame tile reward escrow
+    try (Connection conn = db.open()) {
+      org.jfzr.expansion.l008.L008PendingLootVault.ensureSchema(conn);
+      org.jfzr.expansion.l007.L007TileRewardEscrow.ensureSchema(conn);
+    }
+    exec(db, "CREATE TABLE IF NOT EXISTS character_cash_storage("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+        + "item_row_id INTEGER NOT NULL,item_id TEXT,product_id TEXT,"
+        + "status TEXT NOT NULL DEFAULT 'STORED',purchased_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+        + "claimed_at TEXT,tab TEXT NOT NULL DEFAULT 'PURCHASE',"
+        + "slot_index INTEGER NOT NULL DEFAULT -1,stack_count INTEGER NOT NULL DEFAULT 1)");
+    exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at) "
+        + "VALUES(27,1,1,100,'PLACED',1000)");
+    exec(db, "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,status) "
+        + "VALUES(27,10,'Equip_Blade_01','PROD_1','STORED')");
+    exec(db, "INSERT INTO l008_raid_pending_loot(raid_serial,region_id,week_key,character_id,"
+        + "gold_reward,dia_reward,item_id,item_qty,status,created_at,expires_at) "
+        + "VALUES(9001,'R1','2026-W52',27,500,0,'Equip_Blade_01',1,'PENDING',1000,999999)");
+    exec(db, "INSERT INTO l007_minigame_tile_escrow(match_id,character_id,tile_pos,item_id,count,"
+        + "status,created_at) VALUES(9001,27,0,'Equip_Blade_01',1,'PENDING',1000)");
+    try (Connection conn = db.open()) {
+      var nonMail = EscrowGuard.listActiveNonMailEscrowSources(conn, 27L);
+      var all = EscrowGuard.listActiveEscrowSources(conn, 27L);
+      var expected = List.of("p12_betting_ticket", "character_cash_storage",
+          "l008_raid_pending_loot", "l007_minigame_tile_escrow");
+      check(EscrowGuard.hasActiveNonMailEscrow(conn, 27L)
+          && nonMail.equals(expected) && all.equals(expected),
+          "EscrowGuard detects all four feature/expansion escrow sources: " + nonMail);
+    }
+    exec(db, "UPDATE p12_betting_ticket SET status='SETTLED' WHERE character_id=27");
+    exec(db, "UPDATE character_cash_storage SET status='CLAIMED' WHERE character_id=27");
+    exec(db, "UPDATE l008_raid_pending_loot SET status='EXPIRED' WHERE character_id=27");
+    exec(db, "UPDATE l007_minigame_tile_escrow SET status='CLAIMED' WHERE character_id=27");
+    try (Connection conn = db.open()) {
+      check(!EscrowGuard.hasActiveNonMailEscrow(conn, 27L)
+          && !EscrowGuard.hasActiveEscrow(conn, 27L),
+          "EscrowGuard clears all four feature/expansion escrow sources after terminal states");
+    }
+
     // 4. Unclaimed asset mail
     var mailSvc = new MailService(db);
     mailSvc.sendMail(28L, "Guard27", "GuardMail", "gold", 100L, 0L, 0L, List.of());
