@@ -106,6 +106,15 @@ public final class L046AoiFanoutStormTest {
     return (Boolean) m.invoke(grid, viewerSlot);
   }
 
+  private static void forceRawScenePosition(Session session, float[] raw) throws Exception {
+    Field villageField = Session.class.getDeclaredField("village");
+    villageField.setAccessible(true);
+    Object village = villageField.get(session);
+    Field posField = village.getClass().getDeclaredField("scenePosition");
+    posField.setAccessible(true);
+    posField.set(village, raw);
+  }
+
   private static void introducePair(VillagePositionStream stream, Session viewer, Session peer) {
     stream.introduced(
         viewer, peer, peer.sceneIdentity(), peer.scenePosition(), peer.sceneDirection());
@@ -139,9 +148,8 @@ public final class L046AoiFanoutStormTest {
       require(gridFollows(grid, aliceSlot, bobSlot), "alice must initially follow bob at 10m");
       require(gridWatching(grid, aliceSlot), "alice must initially be watching at 10m");
 
-      // Move bob to 500m (5000 world units at unitsPerMetre = 10.0)
-      bob.scenePosition(new float[] {5000f, 0f, 0f});
-      stream.changed(bob);
+      // Move bob to 500m (5000 world units at unitsPerMetre = 10.0) via server-authoritative teleport
+      stream.syncAuthoritativePosition(bob, new float[] {5000f, 0f, 0f});
 
       boolean stillFollowsAt500m = gridFollows(grid, aliceSlot, bobSlot);
       boolean stillWatchingAt500m = gridWatching(grid, aliceSlot);
@@ -388,7 +396,7 @@ public final class L046AoiFanoutStormTest {
       // Finite out-of-bounds (±1e9) set directly on session and pushed through changed()
       Session victim = peers.get(0);
       float[] victimPrev = victim.scenePosition().clone();
-      victim.scenePosition(new float[] {1e9f, 0f, -1e9f});
+      forceRawScenePosition(victim, new float[] {1e9f, 0f, -1e9f});
       stream.changed(victim);
       victim.scenePosition(victimPrev);
       stream.changed(victim);
@@ -411,7 +419,7 @@ public final class L046AoiFanoutStormTest {
               stream.onMovementUplink(peer, badPos);
               stream.syncAuthoritativePosition(peer, bad);
               if (Float.isFinite(bad[0]) && Float.isFinite(bad[1]) && Float.isFinite(bad[2])) {
-                peer.scenePosition(bad);
+                forceRawScenePosition(peer, bad);
                 stream.changed(peer);
               }
               sm.remove(peer);
@@ -446,11 +454,95 @@ public final class L046AoiFanoutStormTest {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private static long lastWakeNanosOf(VillagePositionStream stream, Session session) throws Exception {
+    Field field = VillagePositionStream.class.getDeclaredField("fanoutThrottles");
+    field.setAccessible(true);
+    Map<Session, ?> throttles = (Map<Session, ?>) field.get(stream);
+    Object throttle = throttles.get(session);
+    if (throttle == null) {
+      return Long.MIN_VALUE;
+    }
+    Field wakeField = throttle.getClass().getDeclaredField("lastWakeNanos");
+    wakeField.setAccessible(true);
+    return wakeField.getLong(throttle);
+  }
+
+  /**
+   * 5. 5 次间隔 5ms 的 0xA8B2/0x66DC 高频移动走 prepareMovementFanout 触发 canWakeChanged 节流，
+   *    超过窗口后正常低频移动恢复唤醒。
+   */
+  private static void test5msMovementTriggersCanWakeChangedThrottle() throws Exception {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (target, pkt) -> ((EmbeddedChannel) target.channel()).writeOutbound(pkt),
+            clock::get,
+            10.0);
+    try {
+      Session alice = makeVillageSession(sm, 1, 0f, 0f);
+      Session bob = makeVillageSession(sm, 2, 100f, 0f);
+      all.add(alice);
+      all.add(bob);
+      introducePair(stream, alice, bob);
+      introducePair(stream, bob, alice);
+
+      long firstMoveNanos = clock.get();
+      for (int i = 0; i < 5; i++) {
+        if (i > 0) {
+          clock.addAndGet(5L * MS);
+        }
+        float x = 100f + (i + 1) * 1.0f;
+        Packet pos = VillagePositionStream.encodePositionSync(
+            bob.playerSerial(), new float[] {x, 0f, 0f}, 100 + i);
+        int delivered = stream.onMovementUplink(bob, pos);
+        if (i == 0) {
+          require(delivered == 1, "first 0xA8B2 move must fan out to alice, got " + delivered);
+        } else {
+          require(delivered == 0, "5ms 0xA8B2 move #" + i + " must be throttled, got " + delivered);
+        }
+      }
+
+      long wakeAfterPosBurst = lastWakeNanosOf(stream, bob);
+      require(wakeAfterPosBurst == firstMoveNanos,
+          "canWakeChanged must record first move timestamp without unthrottled re-wake: " + wakeAfterPosBurst);
+
+      // Cross-opcode 0x66DC within 50ms window has remaining fanout budget but must still be wake-throttled
+      clock.addAndGet(5L * MS);
+      Packet act = VillagePositionStream.encodeActionSync(
+          bob.playerSerial(),
+          new ActionSync(
+              bob.playerSerial(), 200, 777, Map.of("k", "v"),
+              106f, 0f, 0f, (short) 1, (short) 0, (short) 0, (short) 1,
+              200, 123, 199, 50, false));
+      require(stream.onMovementUplink(bob, act) == 1, "cross-opcode 0x66DC within budget must fan out");
+      require(lastWakeNanosOf(stream, bob) == firstMoveNanos,
+          "0x66DC within 50ms window must not bypass canWakeChanged wake throttle");
+
+      // After 55ms window elapses, normal movement resumes updating lastWakeNanos
+      clock.addAndGet(55L * MS);
+      long resumedNanos = clock.get();
+      Packet resumed = VillagePositionStream.encodePositionSync(
+          bob.playerSerial(), new float[] {107f, 0f, 0f}, 300);
+      require(stream.onMovementUplink(bob, resumed) == 1, "0xA8B2 after 55ms must resume fanout");
+      require(lastWakeNanosOf(stream, bob) == resumedNanos,
+          "canWakeChanged must advance lastWakeNanos after cooldown window");
+
+      System.out.println("PASS: test5msMovementTriggersCanWakeChangedThrottle (canWakeChangedUsed=true)");
+    } finally {
+      closeAll(all);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testEvictAt500m();
     test100PlayersBoundedDrainIn1Tick();
     test1msInterleavedPosDirActNo3xAmplification();
     testExtremeCoordsAndConcurrentDisconnectZeroGhosts();
-    System.out.println("PASS: L046AoiFanoutStormTest all 4 scenarios verified");
+    test5msMovementTriggersCanWakeChangedThrottle();
+    System.out.println("PASS: L046AoiFanoutStormTest all 5 scenarios verified");
   }
 }

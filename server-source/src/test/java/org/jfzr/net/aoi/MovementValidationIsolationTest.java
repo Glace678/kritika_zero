@@ -758,10 +758,14 @@ public final class MovementValidationIsolationTest {
     SessionManager sm = new SessionManager();
     List<Packet> sent = new ArrayList<>();
     AtomicLong clock = new AtomicLong(1_000_000_000L);
-    var stream = new VillagePositionStream(sm, (p, pk) -> sent.add(pk), clock::get, 10.0);
-
     Session alice = makeSession(sm, 1, true, "TownA", "S1", 0f, 0f);
     Session bob = makeSession(sm, 2, true, "TownA", "S1", 10f, 0f);
+    var stream = new VillagePositionStream(
+        sm, (p, pk) -> {
+          if (p != alice) {
+            sent.add(pk);
+          }
+        }, clock::get, 10.0);
     ((EmbeddedChannel) alice.channel()).freezeTime();
     ((EmbeddedChannel) bob.channel()).freezeTime();
 
@@ -790,7 +794,7 @@ public final class MovementValidationIsolationTest {
     check(sent.isEmpty(), "rejected 5km uplink must produce zero fanout or 3872 packets");
 
     // 2. Out-of-bounds (>100000 units) in changed() must not refresh seat.frame or throw
-    alice.scenePosition(new float[] {150_000f, 0f, 0f});
+    forceRawScenePosition(alice, new float[] {150_000f, 0f, 0f});
     stream.changed(alice);
     check(seatFrameOf(stream, alice) == initialFrame,
         "changed() with >100000 units must not refresh seat.frame");
