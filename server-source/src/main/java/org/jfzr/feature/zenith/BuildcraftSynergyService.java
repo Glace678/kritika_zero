@@ -240,6 +240,13 @@ public final class BuildcraftSynergyService {
     if (catalog == null) {
       throw new IllegalArgumentException("StockBuildCatalog must not be null");
     }
+    if (rules != null && rules.size() > MAX_RULES) {
+      throw new IllegalArgumentException("rules exceeds max size " + MAX_RULES);
+    }
+    Set<String> normalizedItems =
+        normalizeIds(equippedItemIds, MAX_EQUIPPED_ITEMS, "equippedItemIds");
+    Set<String> normalizedSkills =
+        normalizeIds(equippedSkillIds, MAX_EQUIPPED_SKILLS, "equippedSkillIds");
     if (!isValidNativeId(role) || !catalog.isClassRegistered(role)) {
       throw new IllegalArgumentException("unknown or ambiguous original class");
     }
@@ -250,8 +257,8 @@ public final class BuildcraftSynergyService {
       return List.of();
     }
     Set<String> authItems =
-        catalog.filterAuthoritativeItemsForClass(role, characterLevel, equippedItemIds);
-    Set<String> authSkills = catalog.filterAuthoritativeSkillsForClass(role, equippedSkillIds);
+        catalog.filterAuthoritativeItemsForClass(role, characterLevel, normalizedItems);
+    Set<String> authSkills = catalog.filterAuthoritativeSkillsForClass(role, normalizedSkills);
     return evaluateNormalizedRules(authItems, authSkills, rules, role);
   }
 

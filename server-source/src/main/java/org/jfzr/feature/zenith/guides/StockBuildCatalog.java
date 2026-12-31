@@ -12,6 +12,9 @@ import java.util.*;
 import org.jfzr.admin.AdminSupport;
 
 public final class StockBuildCatalog implements AutoCloseable {
+  public static final int MAX_FILTER_ITEMS = 64;
+  public static final int MAX_FILTER_SKILLS = 128;
+  public static final int MAX_FILTER_ID_LENGTH = 128;
   private final Connection db;
 
   public StockBuildCatalog(Path source, String expected) throws IOException, SQLException {
@@ -175,9 +178,9 @@ public final class StockBuildCatalog implements AutoCloseable {
 
   public Set<String> filterAuthoritativeItemsForClass(String role, int level, Set<String> itemIds)
       throws SQLException {
+    List<String> candidates = normalizedSortedIds(itemIds, MAX_FILTER_ITEMS, "itemIds");
     requireValidRole(role);
     GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
-    List<String> candidates = normalizedSortedIds(itemIds);
     if (candidates.isEmpty()) {
       return Set.of();
     }
@@ -194,8 +197,8 @@ public final class StockBuildCatalog implements AutoCloseable {
 
   public Set<String> filterAuthoritativeSkillsForClass(String role, Set<String> skillIds)
       throws SQLException {
+    List<String> candidates = normalizedSortedIds(skillIds, MAX_FILTER_SKILLS, "skillIds");
     requireValidRole(role);
-    List<String> candidates = normalizedSortedIds(skillIds);
     if (candidates.isEmpty()) {
       return Set.of();
     }
@@ -208,15 +211,24 @@ public final class StockBuildCatalog implements AutoCloseable {
     return accepted.isEmpty() ? Set.of() : Collections.unmodifiableSet(accepted);
   }
 
-  private static List<String> normalizedSortedIds(Set<String> raw) {
+  private static List<String> normalizedSortedIds(Set<String> raw, int maxSize, String label) {
     if (raw == null || raw.isEmpty()) {
       return List.of();
     }
+    if (raw.size() > maxSize) {
+      throw new IllegalArgumentException(label + " exceeds max size " + maxSize);
+    }
     Set<String> unique = new TreeSet<>();
     for (String id : raw) {
-      if (id != null && !id.isBlank()) {
-        unique.add(id.strip());
+      if (id == null || id.isBlank()) {
+        continue;
       }
+      String stripped = id.strip();
+      if (stripped.length() > MAX_FILTER_ID_LENGTH) {
+        throw new IllegalArgumentException(
+            label + " contains id exceeding max length " + MAX_FILTER_ID_LENGTH);
+      }
+      unique.add(stripped);
     }
     return unique.isEmpty() ? List.of() : List.copyOf(unique);
   }
