@@ -4,7 +4,12 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -146,6 +151,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         closeChannelQuietly(clientSession);
         return;
       }
+      resolveCanonicalAccount(clientSession);
       if (rejectSuspendedSwitch(clientSession)) {
         return;
       }
@@ -203,15 +209,49 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return locks;
   }
 
+  static String normalizeAccountKey(String account) {
+    return account == null ? "" : account.toLowerCase(Locale.ROOT);
+  }
+
+  private void resolveCanonicalAccount(Session session) {
+    if (session == null
+        || session.accountId() <= 0L
+        || this.ctx == null
+        || this.ctx.database() == null) {
+      return;
+    }
+    long accountId = session.accountId();
+    try (Connection connection = this.ctx.database().open();
+        PreparedStatement select =
+            connection.prepareStatement("SELECT login FROM account WHERE id = ? LIMIT 1")) {
+      select.setLong(1, accountId);
+      try (ResultSet rows = select.executeQuery()) {
+        if (rows.next()) {
+          String canonicalLogin = rows.getString(1);
+          if (canonicalLogin != null && !canonicalLogin.isBlank()) {
+            session.account(canonicalLogin);
+            session.accountId(accountId);
+          }
+        }
+      }
+    } catch (SQLException failure) {
+      log.warn(
+          "[Game] canonical account lookup failed accountId={}: {}",
+          accountId,
+          failure.getMessage());
+    }
+  }
+
   private Object accountLock(String account) {
-    return this.accountLocks[Math.floorMod(account.hashCode(), this.accountLocks.length)];
+    String key = normalizeAccountKey(account);
+    return this.accountLocks[Math.floorMod(key.hashCode(), this.accountLocks.length)];
   }
 
   Session activeGameSession(String account) {
     if (account == null || account.isEmpty()) {
       return null;
     }
-    return this.activeGameSessions.get(account);
+    return this.activeGameSessions.get(normalizeAccountKey(account));
   }
 
   private boolean claimAccountSession(Session clientSession) {
@@ -219,8 +259,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (account == null || account.isEmpty()) {
       return true;
     }
+    String accountKey = normalizeAccountKey(account);
     Set<Session> evicted;
-    synchronized (accountLock(account)) {
+    synchronized (accountLock(accountKey)) {
       if (clientSession.isRevoked()) {
         closeChannelQuietly(clientSession);
         return false;
@@ -231,7 +272,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         closeChannelQuietly(clientSession);
         return false;
       }
-      this.activeGameSessions.put(account, clientSession);
+      this.activeGameSessions.put(accountKey, clientSession);
       Session displaced = this.ctx.sessions().claimAccountOwnership(clientSession);
       if (displaced != null && displaced != clientSession && evicted.add(displaced)) {
         displaced.revoke();
@@ -251,7 +292,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   private Set<Session> collectDuplicateSessions(String account, Session clientSession) {
     Set<Session> evicted = new LinkedHashSet<>();
-    Session tracked = this.activeGameSessions.get(account);
+    String accountKey = normalizeAccountKey(account);
+    Session tracked = this.activeGameSessions.get(accountKey);
     if (tracked != null && tracked != clientSession) {
       evicted.add(tracked);
     }
@@ -259,18 +301,31 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (owned != null && owned != clientSession) {
       evicted.add(owned);
     }
+    long accountId = clientSession.accountId();
     for (Session other : this.ctx.sessions().byStage(Stage.GAME)) {
-      if (other != clientSession && account.equals(other.account())) {
+      if (other != clientSession && isSameAccount(account, accountId, other)) {
         evicted.add(other);
       }
     }
     return evicted;
   }
 
+  private static boolean isSameAccount(String account, long accountId, Session other) {
+    if (account.equalsIgnoreCase(other.account())) {
+      return true;
+    }
+    return accountId > 0L && accountId == other.accountId();
+  }
+
   private void evictAndCleanSessions(String account, Set<Session> evicted) {
+    String accountKey = normalizeAccountKey(account);
     for (Session oldSession : evicted) {
       oldSession.revoke();
-      this.activeGameSessions.remove(account, oldSession);
+      this.activeGameSessions.remove(accountKey, oldSession);
+      String oldKey = normalizeAccountKey(oldSession.account());
+      if (!oldKey.isEmpty() && !oldKey.equals(accountKey)) {
+        this.activeGameSessions.remove(oldKey, oldSession);
+      }
       this.ctx.sessions().releaseAccountOwnership(oldSession);
       cleanEvictedSharedState(oldSession);
     }
@@ -744,8 +799,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       SessionGatewayRouter.onDisconnect(this, session, owned);
       return;
     }
-    synchronized (accountLock(account)) {
-      this.activeGameSessions.remove(account, session);
+    String accountKey = normalizeAccountKey(account);
+    synchronized (accountLock(accountKey)) {
+      this.activeGameSessions.remove(accountKey, session);
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
       boolean shouldCleanSharedState = owned && session.tryMarkSharedStateCleaned();
       if (shouldCleanSharedState) {
