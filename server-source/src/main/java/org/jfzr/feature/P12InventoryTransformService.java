@@ -200,6 +200,9 @@ public final class P12InventoryTransformService {
     }
     overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, stock.syncedSlots());
+    if (online && visibleNpc != null && !visibleNpc.isBlank()) {
+      overrides.put(P12StockSaveBridge.STOCK_REBUY_VENDOR_SYNC_KEY, visibleNpc);
+    }
   }
 
   private static boolean isOnlineOrMissing(Session session) {
