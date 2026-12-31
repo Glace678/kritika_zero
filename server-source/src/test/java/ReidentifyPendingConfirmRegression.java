@@ -174,8 +174,14 @@ public final class ReidentifyPendingConfirmRegression {
                         "",
                         List.of(Map.entry(0L, "AttackPower")))))) {
           var replies = dispatchAndDrain(ctx, session, channel, bad);
-          req(findReidentifyResult(replies) == 1,
-              "armor catalyst on weapon must return 0x3234 result=1");
+          if (bad.opcode() == 0xD73C) {
+            var decoded = findReidentifyAllInOneResult(replies);
+            req(decoded != null && decoded.result() == 1,
+                "armor catalyst on weapon via 0xD73C must return 0xE45E result=1");
+          } else {
+            req(findReidentifyResult(replies) == 1,
+                "armor catalyst on weapon via 0xDAFF must return 0x3234 result=1");
+          }
           req(stackCount(db, 5107L) == armorBefore, "armor catalyst must roll back on reject");
           req(stackCount(db, 5103L) == lockBefore, "lock stone must roll back on reject");
           req(stackCount(db, 5104L) == protectBefore, "protector must roll back on reject");
@@ -273,8 +279,9 @@ public final class ReidentifyPendingConfirmRegression {
                     0xD73C,
                     buildReidentifyPayload(
                         "Reidentify_All_01", "Reidentify_Protect_01", 0L, 0, "", List.of())));
-        req(findReidentifyResult(stagedNormal) == 0,
-            "normal catalyst + protector 0xD73C must succeed");
+        var stagedNormalDecoded = findReidentifyAllInOneResult(stagedNormal);
+        req(stagedNormalDecoded != null && stagedNormalDecoded.result() == 0,
+            "normal catalyst + protector 0xD73C must succeed with 0xE45E result=0");
         req(pendingCount(db, 101L, 5101L) == 1, "protector 0xD73C must stage pending row");
         String normalJson = queryString(
             db, "SELECT candidate_options_json FROM pending_reidentify_options WHERE character_id=101 AND instance_id=5101");
@@ -1094,35 +1101,14 @@ public final class ReidentifyPendingConfirmRegression {
       st.execute("DELETE FROM ShopInfo");
       st.execute("INSERT INTO ShopInfo VALUES(1,'Test_Craft_Shop',1)");
       st.execute(
-          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
-              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
-              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
-      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,64,0,'GeneralInfo_CN.xml')");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, scope TEXT, tab_value INTEGER)");
-      st.execute("DELETE FROM inventory_tab_map");
-      st.execute(
-          "INSERT INTO inventory_tab_map VALUES"
-              + "('EQUIPMENT_TAB','ROLE',0),('CONSUME_TAB','ROLE',1),('MATERIAL_TAB','ROLE',2)");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT DEFAULT '')");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS DisassemblyOutput("
-              + "row_id INTEGER PRIMARY KEY, _parent_row_id TEXT, _parent_table TEXT, "
-              + "_ordinal TEXT, ItemId TEXT, QuantityRange TEXT)");
-      st.execute("INSERT INTO ItemDisassemblyInfo VALUES(1,'Mat','')");
-      st.execute("INSERT INTO DisassemblyOutput VALUES(1,'1','ItemDisassemblyInfo','0','Mat','(1,1)')");
-      st.execute(
           "INSERT INTO ItemInfo VALUES"
-              + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'',''),"
-              + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(103,'Reidentify_Lock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(106,'Reidentify_All_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(107,'Reidentify_Armor_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ARMOR','(0,0)','(0,0)','(0,0)','RARE',99,0,'','')");
+              + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'','','true'),"
+              + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(103,'Reidentify_Lock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(106,'Reidentify_All_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true'),"
+              + "(107,'Reidentify_Armor_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ARMOR','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','true')");
       st.execute(
           "INSERT INTO character_inventory(id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
               + "(5101,101,0,95101,101,'Weapon_Reid_01',0,0,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
