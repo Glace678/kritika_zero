@@ -31,8 +31,8 @@ final class ConsoleData {
   private final LiveGmOperator gm;
   private final GmDataOperations.DeniedAuditThrottle readOnlyUnauthThrottle =
       new GmDataOperations.DeniedAuditThrottle(3, 20);
-  private final GmDataOperations.DeniedAuditThrottle readOnlyAuthRbacThrottle =
-      new GmDataOperations.DeniedAuditThrottle(10, 60);
+  private final EnumMap<AdminAuth.Role, GmDataOperations.DeniedAuditThrottle>
+      readOnlyAuthRbacThrottles = GmDataOperations.newRoleAuthRbacThrottles();
   private final Semaphore verifying = new Semaphore(1);
   private final Object backupsLock = new Object();
   private volatile BackupsSnapshot backupsCache;
@@ -100,11 +100,12 @@ final class ConsoleData {
     if (safeAction.isEmpty()) {
       safeAction = "unknown";
     }
+    AdminAuth.Role safeRole = role == null ? AdminAuth.Role.VIEWER : role;
     String key =
         GmDataOperations.denialThrottleKey(effectiveTier, safeIp, safeActor, safeAction, status);
     GmDataOperations.DeniedAuditThrottle throttle =
         effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
-            ? readOnlyAuthRbacThrottle
+            ? readOnlyAuthRbacThrottles.get(safeRole)
             : readOnlyUnauthThrottle;
     long suppressed = throttle.acquire(key, System.nanoTime());
     if (suppressed < 0L) {
