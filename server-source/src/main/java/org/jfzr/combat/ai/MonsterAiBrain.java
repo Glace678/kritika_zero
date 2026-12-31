@@ -291,10 +291,11 @@ public final class MonsterAiBrain {
     }
     Map<Integer, MonsterAiScheduler.TargetSnapshot> valid = collectValidCandidates(candidates);
     double maxRange = activeTargetRange();
-    pruneInvalidThreats(valid, maxRange);
+    double pruneRange = allowDamagedFallback ? Double.POSITIVE_INFINITY : maxRange;
+    pruneInvalidThreats(valid, pruneRange);
     MonsterAiScheduler.TargetSnapshot best = pickBestInRange(valid, maxRange);
     if (best == null && allowDamagedFallback) {
-      best = pickClosestValid(valid);
+      best = pickBestInRange(valid, Double.POSITIVE_INFINITY);
     }
     if (best == null) {
       currentTargetSerial = 0;
@@ -373,20 +374,6 @@ public final class MonsterAiBrain {
       }
     }
     return bestThreat != null ? bestThreat : closest;
-  }
-
-  private MonsterAiScheduler.TargetSnapshot pickClosestValid(
-      Map<Integer, MonsterAiScheduler.TargetSnapshot> valid) {
-    MonsterAiScheduler.TargetSnapshot closest = null;
-    double closestDist = Double.POSITIVE_INFINITY;
-    for (MonsterAiScheduler.TargetSnapshot candidate : valid.values()) {
-      double dist = distanceTo(candidate);
-      if (isCloserCandidate(dist, candidate.serial(), closest, closestDist)) {
-        closest = candidate;
-        closestDist = dist;
-      }
-    }
-    return closest;
   }
 
   private static boolean isBetterThreatCandidate(
