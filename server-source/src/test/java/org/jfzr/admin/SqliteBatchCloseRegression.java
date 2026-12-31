@@ -32,6 +32,7 @@ public final class SqliteBatchCloseRegression {
     checkCallback(folder);
     checkWriterRecovery(folder);
     checkReaderRecovery(folder);
+    checkReaderAutoCommitRecovery(folder);
     checkPostCommitCleanup(folder);
     checkWorkerFatalNoHang(folder);
     checkBusyRetry(folder);
@@ -53,6 +54,7 @@ public final class SqliteBatchCloseRegression {
       case "callback" -> checkCallback(folder);
       case "recovery" -> checkWriterRecovery(folder);
       case "reader-recovery" -> checkReaderRecovery(folder);
+      case "reader-autocommit" -> checkReaderAutoCommitRecovery(folder);
       case "post-commit-cleanup" -> checkPostCommitCleanup(folder);
       case "worker-fatal" -> checkWorkerFatalNoHang(folder);
       case "busy" -> checkBusyRetry(folder);
@@ -509,6 +511,82 @@ public final class SqliteBatchCloseRegression {
       Files.deleteIfExists(path);
     }
     System.out.println("WAL_READER_RECOVERY closed reader rebuilt with query_only=ON");
+  }
+
+  private static void checkReaderAutoCommitRecovery(Path folder) throws Exception {
+    Path path = folder.resolve("batch-reader-autocommit.db");
+    try (Database db = new Database(path.toString());
+        var engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      assertDirtyReadRestoresAutoCommit(engine, false);
+      assertDirtyReadRestoresAutoCommit(engine, true);
+      assertUnrecoverableDirtyReaderRetired(engine);
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_READER_AUTOCOMMIT dirty reader restored or retired cleanly");
+  }
+
+  private static void assertDirtyReadRestoresAutoCommit(
+      SqliteWriteBatchEngine engine, boolean openReadTxn) throws Exception {
+    try {
+      engine.read(link -> {
+        link.setAutoCommit(false);
+        if (openReadTxn) {
+          scalar(link, "SELECT 1");
+        }
+        throw new IllegalStateException("simulated reader failure");
+      });
+      throw new AssertionError("expected simulated reader failure");
+    } catch (IllegalStateException expected) {
+      if (!"simulated reader failure".equals(expected.getMessage())) {
+        throw expected;
+      }
+    }
+    if (!engine.read(Connection::getAutoCommit)
+        || engine.read(link -> scalar(link, "PRAGMA query_only")) != 1) {
+      throw new AssertionError("reader pool returned connection with autoCommit=false");
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertUnrecoverableDirtyReaderRetired(SqliteWriteBatchEngine engine)
+      throws Exception {
+    Field readersField = SqliteWriteBatchEngine.class.getDeclaredField("readers");
+    readersField.setAccessible(true);
+    var readers = (java.util.Queue<Connection>) readersField.get(engine);
+    Connection realReader = readers.poll();
+    var proxyClosed = new AtomicBoolean();
+    Connection brokenReader = (Connection) Proxy.newProxyInstance(
+        Connection.class.getClassLoader(),
+        new Class<?>[] {Connection.class},
+        (proxy, method, args) -> {
+          String name = method.getName();
+          if ("rollback".equals(name)) {
+            throw new SQLException("simulated rollback failure");
+          }
+          if ("close".equals(name)) {
+            proxyClosed.set(true);
+          }
+          return invokeUnwrapped(realReader, method, args);
+        });
+    readers.add(brokenReader);
+    try {
+      engine.read(link -> {
+        link.setAutoCommit(false);
+        throw new IllegalStateException("primary business exception");
+      });
+      throw new AssertionError("expected primary business exception");
+    } catch (IllegalStateException expected) {
+      if (!"primary business exception".equals(expected.getMessage())) {
+        throw expected;
+      }
+    }
+    Connection replacement = engine.read(link -> link);
+    if (!proxyClosed.get() || !realReader.isClosed() || replacement == brokenReader
+        || replacement == realReader || !engine.read(Connection::getAutoCommit)
+        || engine.read(link -> scalar(link, "PRAGMA query_only")) != 1) {
+      throw new AssertionError("unrecoverable dirty reader was not retired and replaced");
+    }
   }
 
   private static void checkPostCommitCleanup(Path folder) throws Exception {
