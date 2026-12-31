@@ -295,6 +295,92 @@ public final class PvpScoringLedgerRegression {
         "history loser_id must be real opponent 5302, not low-id spectator 100");
   }
 
+  @SuppressWarnings("unchecked")
+  private static void verifyMultiSeasonMvpAndRankList(Path dir) throws Exception {
+    Path dbPath = dir.resolve("multi-season-ledger.sqlite");
+    Database db = new Database(dbPath.toString());
+    try {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, class_type INTEGER NOT NULL DEFAULT 0)");
+        st.execute("INSERT INTO game_character(id, account_id, class_type) VALUES "
+            + "(5401, 54010, 5), (5402, 54020, 9)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session p1 = makeSession(5401, "SeasonAce");
+      long now = System.currentTimeMillis();
+
+      // Season 1: 5401 wins 2 ranked matches -> Season 1 wins=2, streak=2
+      for (int i = 0; i < 2; i++) {
+        var q1 = PvpMatchService.enqueue(dao, 5401, "SeasonAce", "RANKED_1V1");
+        var q2 = PvpMatchService.enqueue(dao, 5402, "SeasonFoe", "RANKED_1V1");
+        check(!q1.matched() && q2.matched(), "S1 ranked match " + (i + 1) + " paired");
+        int room = q2.roomSerial();
+        for (int k = 0; k < 3; k++) {
+          PvpMatchService.recordCombatKill(dao, room, 5401, 5402, List.of(), now + i * 1000L + k);
+        }
+      }
+      var s1Rating = PvpMatchService.playerSeasonRating(dao, 5401, 1);
+      check(s1Rating != null && s1Rating.wins() == 2 && s1Rating.streak() == 2,
+          "Season 1 stats seeded: " + s1Rating);
+
+      // Rotate to Season 2
+      var rot = PvpMatchService.rotateSeason(dao, now + 10_000L);
+      check(rot.rotated() && rot.newSeasonId() == 2, "rotated to Season 2");
+
+      // Settled Season 1 match MVP must align with h.season_id=1 (streak=2, wins=2), not Season 2 (0, 0)
+      Map<String, Object> s1SettledMvp = dispatchDecoded(db, p1, PvpMatchService.OP_MVP);
+      check(((Number) s1SettledMvp.get("Result")).intValue() == 0
+          && ((Number) s1SettledMvp.get("WinningStreak")).intValue() == 2
+          && ((Number) s1SettledMvp.get("WinCount")).intValue() == 2,
+          "Settled Season 1 OP_MVP uses h.season_id=1 stats: " + s1SettledMvp);
+
+      // Start Season 2 live ranked match: live OP_MVP must use active season 2 (streak=0, wins=0)
+      var s2q1 = PvpMatchService.enqueue(dao, 5401, "SeasonAce", "RANKED_1V1");
+      var s2q2 = PvpMatchService.enqueue(dao, 5402, "SeasonFoe", "RANKED_1V1");
+      check(!s2q1.matched() && s2q2.matched(), "S2 ranked match paired");
+      int s2Room = s2q2.roomSerial();
+      PvpMatchService.recordCombatKill(dao, s2Room, 5401, 5402, List.of(), now + 20_000L);
+      Map<String, Object> s2LiveMvp = dispatchDecoded(db, p1, PvpMatchService.OP_MVP);
+      check(((Number) s2LiveMvp.get("Result")).intValue() == 0
+          && ((Number) s2LiveMvp.get("WinningStreak")).intValue() == 0
+          && ((Number) s2LiveMvp.get("WinCount")).intValue() == 0,
+          "Live Season 2 OP_MVP uses active season 2 stats: " + s2LiveMvp);
+
+      // Finish Season 2 ranked match -> OP_MVP & OP_RANK_LIST reflect Season 2 (streak=1, wins=1)
+      PvpMatchService.recordCombatKill(dao, s2Room, 5401, 5402, List.of(), now + 21_000L);
+      var finalKill = PvpMatchService.recordCombatKill(dao, s2Room, 5401, 5402, List.of(), now + 22_000L);
+      check(finalKill.settled() && finalKill.settlement() != null, "S2 ranked match settled");
+
+      var s2Rating = PvpMatchService.playerSeasonRating(dao, 5401, 2);
+      check(s2Rating != null && s2Rating.rating() != s1Rating.rating(), "S2 rating distinct from S1");
+
+      Map<String, Object> s2SettledMvp = dispatchDecoded(db, p1, PvpMatchService.OP_MVP);
+      check(((Number) s2SettledMvp.get("Result")).intValue() == 0
+          && ((Number) s2SettledMvp.get("WinningStreak")).intValue() == 1
+          && ((Number) s2SettledMvp.get("WinCount")).intValue() == 1,
+          "Settled Season 2 OP_MVP uses Season 2 stats: " + s2SettledMvp);
+
+      Map<String, Object> s2Rank = dispatchDecoded(db, p1, PvpMatchService.OP_RANK_LIST);
+      List<PvpRankRow> topList = (List<PvpRankRow>) s2Rank.get("TopRankList");
+      List<PvpRankRow> myList = (List<PvpRankRow>) s2Rank.get("MyRankList");
+      Map<String, PvpModeRecord> recMap = (Map<String, PvpModeRecord>) s2Rank.get("PvpRecordInfos");
+      check(!topList.isEmpty() && topList.getFirst().characterId() == 5401
+          && topList.getFirst().rating() == s2Rating.rating() && topList.getFirst().wins() == 1,
+          "Season 2 TopRankList reflects Season 2: " + topList);
+      check(myList.size() == 1 && myList.getFirst().rating() == s2Rating.rating()
+          && myList.getFirst().wins() == 1,
+          "Season 2 MyRankList reflects Season 2: " + myList);
+      check(recMap.containsKey("RANKED") && recMap.get("RANKED").wins() == 1
+          && recMap.get("RANKED").maxStreak() == 1,
+          "Season 2 PvpRecordInfos reflects Season 2: " + recMap);
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
   private static String queryStr(Database db, String sql, Object... args) throws Exception {
     try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
@@ -316,7 +402,8 @@ public final class PvpScoringLedgerRegression {
       verifyRankedMatchFullLifecycle(db, dao);
       verifyTeamSubstageWinAndMvpSelection(db, dao);
       verifySpectatorNotSelectedAsLoser(db, dao);
-      System.out.println("PASS: PvpScoringLedgerRegression (ledger, ScoreBoard, MVP, Revive, RankList, anti-cheat)");
+      verifyMultiSeasonMvpAndRankList(dir);
+      System.out.println("PASS: PvpScoringLedgerRegression (ledger, ScoreBoard, MVP, Revive, RankList, anti-cheat, multi-season)");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       db.close();

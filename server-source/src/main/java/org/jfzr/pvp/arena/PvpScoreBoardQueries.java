@@ -90,7 +90,8 @@ public final class PvpScoreBoardQueries {
       return null;
     }
     String sql = "SELECT h.mvp_id, h.winner_id, h.loser_id, h.winner_rating_before, "
-        + "h.winner_rating_after, h.loser_rating_before, h.loser_rating_after, r.is_ranked "
+        + "h.winner_rating_after, h.loser_rating_before, h.loser_rating_after, r.is_ranked, "
+        + "h.season_id "
         + "FROM pvp_match_history h JOIN pvp_room r ON r.room_serial=h.room_serial "
         + "WHERE h.room_serial=? AND r.state='SETTLED' ORDER BY h.match_id DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -103,10 +104,12 @@ public final class PvpScoreBoardQueries {
         int loserId = rs.getInt(3);
         int mvpId = rs.getInt(1) > 0 ? rs.getInt(1) : winnerId;
         boolean ranked = rs.getInt(8) != 0;
+        int historySeasonId = rs.getInt(9);
+        int seasonId = historySeasonId > 0 ? historySeasonId : PvpMatchService.activeSeasonId(conn);
         long delta = mvpId == loserId
             ? Math.max(0L, (long) (rs.getInt(7) - rs.getInt(6)))
             : Math.max(0L, (long) (rs.getInt(5) - rs.getInt(4)));
-        return assembleMvpSnapshot(conn, roomSerial, mvpId, delta, ranked);
+        return assembleMvpSnapshot(conn, roomSerial, seasonId, mvpId, delta, ranked);
       }
     }
   }
@@ -120,15 +123,16 @@ public final class PvpScoreBoardQueries {
     if (mvpId <= 0) {
       return MvpSnapshot.empty();
     }
-    return assembleMvpSnapshot(conn, roomSerial, mvpId, 0L, room.ranked());
+    int seasonId = PvpMatchService.activeSeasonId(conn);
+    return assembleMvpSnapshot(conn, roomSerial, seasonId, mvpId, 0L, room.ranked());
   }
 
   private static MvpSnapshot assembleMvpSnapshot(
-      Connection conn, int roomSerial, int mvpId, long deltaPoint, boolean ranked)
+      Connection conn, int roomSerial, int seasonId, int mvpId, long deltaPoint, boolean ranked)
       throws SQLException {
     MemberTeam member = PvpCombatLedger.loadMember(conn, roomSerial, mvpId);
     String name = member != null ? member.playerName() : "";
-    int[] ratingStats = loadPlayerRatingStats(conn, mvpId);
+    int[] ratingStats = loadPlayerRatingStats(conn, seasonId, mvpId);
     int winningStreak = ratingStats[0];
     int winCount = ratingStats[1];
     if (!ranked && winningStreak == 0) {
@@ -183,11 +187,11 @@ public final class PvpScoreBoardQueries {
     }
   }
 
-  private static int[] loadPlayerRatingStats(Connection conn, int characterId) throws SQLException {
+  private static int[] loadPlayerRatingStats(Connection conn, int seasonId, int characterId)
+      throws SQLException {
     if (!PvpMatchService.hasTable(conn, "pvp_player_rating")) {
       return new int[] {0, 0};
     }
-    int seasonId = PvpMatchService.activeSeasonId(conn);
     try (PreparedStatement ps = conn.prepareStatement(
         "SELECT streak, wins FROM pvp_player_rating WHERE season_id=? AND character_id=?")) {
       ps.setInt(1, seasonId);
