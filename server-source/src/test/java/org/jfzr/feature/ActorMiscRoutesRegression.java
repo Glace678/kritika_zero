@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,8 +18,11 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -28,6 +32,7 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageLicenseCodec;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.jfzr.social.community.SocialBody;
 
 public final class ActorMiscRoutesRegression {
@@ -271,6 +276,80 @@ public final class ActorMiscRoutesRegression {
     assertZeroFakeCounters("read-only queries");
   }
 
+  private void verifyDualTabOldSkillsIsolation() throws Exception {
+    Session alice = makeSession(101, ACCOUNT_A, "Alice", null);
+    var dao = new org.jfzr.data.dao.P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    dao.runAtomic(
+        true,
+        conn -> {
+          P12ProgressionMiscService.grantExtendSkillTab(conn, 101, System.currentTimeMillis());
+          return null;
+        });
+
+    // 切至页签 1，配置独立技能集 B 与快捷栏 B
+    dispatch(alice, P12ProgressionMiscService.OP_CHANGE_SKILL_TAB,
+        new PacketWriter().u16(1).toByteArray());
+    dao.flush();
+    dao.runAtomic(
+        true,
+        conn -> {
+          try (Statement st = conn.createStatement()) {
+            st.execute("DELETE FROM character_skill WHERE character_id=101");
+            st.execute(
+                "INSERT INTO character_skill(character_id,skill_id,level,source,slot_order) VALUES"
+                    + "(101,'Skill_Arena_Dash',9,'learned',3),"
+                    + "(101,'Skill_Arena_Burst',6,'learned',1)");
+          }
+          return null;
+        });
+
+    // 切回页签 0 -> 停留在页签 0 时，0x4009(0) 返回配置 A，0x4009(1) 返回配置 B
+    dispatch(alice, P12ProgressionMiscService.OP_CHANGE_SKILL_TAB,
+        new PacketWriter().u16(0).toByteArray());
+    dao.flush();
+
+    List<Packet> tab0Reply = dispatch(
+        alice, P12ProgressionMiscService.OP_OLD_SKILLS_AND_QUICK_SLOTS,
+        new PacketWriter().u32(0).toByteArray());
+    check(tab0Reply.size() == 1, "0x4009(tab=0) must emit 1 reply");
+    Map<String, Integer> tab0Skills = decodeOldSkillsMap(tab0Reply.getFirst().body(), 2);
+    check(tab0Skills.equals(Map.of("Skill_Slash", 5, "Skill_Whirl", 3, "Skill_Passive", 2)),
+        "0x4009(tab=0) must return config A, got " + tab0Skills);
+
+    List<Packet> tab1Reply = dispatch(
+        alice, P12ProgressionMiscService.OP_OLD_SKILLS_AND_QUICK_SLOTS,
+        new PacketWriter().u32(1).toByteArray());
+    check(tab1Reply.size() == 1, "0x4009(tab=1) must emit 1 reply");
+    Map<String, Integer> tab1Skills = decodeOldSkillsMap(tab1Reply.getFirst().body(), 2);
+    check(tab1Skills.equals(Map.of("Skill_Arena_Burst", 6, "Skill_Arena_Dash", 9)),
+        "0x4009(tab=1) must return config B, got " + tab1Skills);
+    assertZeroFakeCounters("dual-tab 0x4009 isolation");
+  }
+
+  private Map<String, Integer> decodeOldSkillsMap(byte[] body, int expectedSlots) {
+    SocialBody r = new SocialBody(new Packet(0, body));
+    check(r.number() == 0, "OldSkillsAndQuickSlots Result must be 0");
+    check(r.u16() == OpcodeHash.hash16("OldSkills"), "OldSkills tag mismatch");
+    check(r.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "OldSkills array type mismatch");
+    int skillCount = r.number();
+    Map<String, Integer> skills = new java.util.LinkedHashMap<>();
+    for (int i = 0; i < skillCount; i++) {
+      check(r.u16() == P12BinaryWireCodec.itemTag16(i), "OldSkills item tag mismatch");
+      check(r.u16() == ActorQueryRoutesService.SKILL_LEVEL_DATA_TYPE16, "SkillLevelData type mismatch");
+      skills.put(r.id(), r.positive());
+    }
+    check(r.u16() == OpcodeHash.hash16("OldSkillQuickSlots"), "OldSkillQuickSlots tag mismatch");
+    check(r.u16() == P12BinaryWireCodec.MAP_TYPE_TAG, "OldSkillQuickSlots map type mismatch");
+    int slotCount = r.number();
+    check(slotCount == expectedSlots, "expected " + expectedSlots + " quick slots, got " + slotCount);
+    for (int i = 0; i < slotCount; i++) {
+      check(r.positive() > 0, "quick slot key must be positive");
+      r.id();
+    }
+    r.done();
+    return skills;
+  }
+
   private void verifyPracticeAndCombatRoutes() throws Exception {
     Session alice = makeSession(101, ACCOUNT_A, "Alice", null);
     bindCombatPlayer(alice);
@@ -426,6 +505,150 @@ public final class ActorMiscRoutesRegression {
     return ((value << 8) & 0xFFFF) ^ table[(value >>> 8) ^ (input & 0xFF)];
   }
 
+  private static GameContext openTestContext(ServerConfig config, Database database) throws Exception {
+    var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, database);
+  }
+
+  private static void bootstrapGatewayTables(Database database) throws Exception {
+    database.applySchema();
+    try (Connection conn = database.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO account(id,login) VALUES(9001,'Alice'),(9002,'Bob')");
+      st.execute(
+          "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level) VALUES"
+              + "(101,9001,0,'Zephyr',1,45),"
+              + "(102,9001,2,'Blaze',2,60),"
+              + "(103,9001,4,'Aegis',1,30),"
+              + "(201,9002,0,'OtherHero',1,50)");
+      st.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, DefaultStage TEXT)");
+      st.execute("INSERT OR IGNORE INTO ClassInfo(ClassType, Id, DefaultStage) VALUES ('1','WARRIOR','FixtureStage')");
+      st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT, StageType TEXT, DefaultSector TEXT, ClearExp INTEGER, ClearGold INTEGER)");
+      st.execute("CREATE TABLE IF NOT EXISTS Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, src_file TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+      st.execute("INSERT OR IGNORE INTO gameplay_setting(key, value) VALUES ('default_village','FixtureVillage')");
+      st.execute("CREATE TABLE IF NOT EXISTS class_skill(class_code TEXT, skill_id TEXT, source TEXT, sort_idx INTEGER)");
+    }
+  }
+
+  private List<Packet> drainOutbound(EmbeddedChannel channel) {
+    List<Packet> packets = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int offset = 0;
+          while (offset < raw.length) {
+            var verdict = FrameCodec.validate(raw, offset, raw.length - offset);
+            check(verdict.ok(), "valid outbound gateway frame");
+            int end = offset + verdict.header().totalLength();
+            byte[] body = Arrays.copyOfRange(raw, offset + FrameCodec.HEADER_LEN, end);
+            packets.add(new Packet(verdict.header().opcode(), body));
+            offset = end;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return packets;
+  }
+
+  private String scalarOn(Database targetDb, String sql) throws Exception {
+    try (Connection conn = targetDb.open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery(sql)) {
+      check(rs.next(), "query returned no row: " + sql);
+      return rs.getString(1);
+    }
+  }
+
+  private void verifyGatewayPreCharacterSelectSlots() throws Exception {
+    Path gwDir = Files.createTempDirectory("jfzr-actor-gw-reg-");
+    Path gwDbPath = gwDir.resolve("actor-gw.db");
+    System.setProperty("jfzr.db.path", gwDbPath.toString());
+    System.setProperty("jfzr.resource.root", Path.of("resource-minimal").toAbsolutePath().toString());
+    System.setProperty("jfzr.keepalive.enabled", "false");
+    ServerConfig config = ServerConfig.load();
+    try (Database gwDb = new Database(gwDbPath.toString(), config.soloBalance())) {
+      bootstrapGatewayTables(gwDb);
+      try (GameContext ctx = openTestContext(config, gwDb)) {
+        GameHandler handler = new GameHandler(ctx);
+        EmbeddedChannel authCh = new EmbeddedChannel();
+        EmbeddedChannel unauthCh = new EmbeddedChannel();
+        try {
+          Session preChar = new Session("gw-pre-char-auth", authCh, Stage.GAME);
+          preChar.account("Alice");
+          preChar.accountId(ACCOUNT_A);
+          preChar.characterId(0);
+          ctx.sessions().add(preChar);
+          ctx.sessions().claimAccountOwnership(preChar);
+
+          // 1. Authenticated pre-character 0x3E07 swap via GameHandler -> FeatureCommandRouter.binaryRequest
+          byte[] swapNative = wrapNative(
+              P12ProgressionMiscService.OP_SWAP_SELECT_SLOT,
+              new PacketWriter().u32(0).u32(2).toByteArray());
+          handler.onPacket(preChar, new Packet(P12ProgressionMiscService.OP_SWAP_SELECT_SLOT, swapNative));
+          List<Packet> swapReplies = drainOutbound(authCh);
+          check(swapReplies.size() == 1, "gateway pre-char 0x3E07 must emit 1 reply");
+          check(List.of("Blaze@0", "Zephyr@2", "Aegis@4").equals(decodeSelectSlotNames(swapReplies.getFirst().body())),
+              "gateway pre-char 0x3E07 SelectSlotList mismatch");
+          check("0".equals(scalarOn(gwDb, "SELECT slot_index FROM game_character WHERE id=102")),
+              "gateway 0x3E07 persisted Blaze at slot 0");
+          check("2".equals(scalarOn(gwDb, "SELECT slot_index FROM game_character WHERE id=101")),
+              "gateway 0x3E07 persisted Zephyr at slot 2");
+
+          // 2. Authenticated pre-character 0xE411 sort via GameHandler -> FeatureCommandRouter.binaryRequest
+          byte[] sortNative = wrapNative(
+              P12ProgressionMiscService.OP_SORT_SELECT_SLOT,
+              new PacketWriter().u32(ActorSelectSlotService.SORT_BY_LEVEL_DESC).toByteArray());
+          handler.onPacket(preChar, new Packet(P12ProgressionMiscService.OP_SORT_SELECT_SLOT, sortNative));
+          List<Packet> sortReplies = drainOutbound(authCh);
+          check(sortReplies.size() == 1, "gateway pre-char 0xE411 must emit 1 reply");
+          check(List.of("Blaze@0", "Zephyr@1", "Aegis@2").equals(decodeSelectSlotNames(sortReplies.getFirst().body())),
+              "gateway pre-char 0xE411 SelectSlotList mismatch");
+          check("1".equals(scalarOn(gwDb, "SELECT slot_index FROM game_character WHERE id=101")),
+              "gateway 0xE411 persisted Zephyr at slot 1");
+          check("2".equals(scalarOn(gwDb, "SELECT slot_index FROM game_character WHERE id=103")),
+              "gateway 0xE411 persisted Aegis at slot 2");
+
+          // 3. Non-whitelisted binary opcode remains blocked pre-character by GameHandler.dispatchTarget
+          handler.onPacket(preChar, new Packet(
+              P12ProgressionMiscService.OP_OLD_SKILLS_AND_QUICK_SLOTS,
+              new PacketWriter().u32(0).toByteArray()));
+          check(drainOutbound(authCh).isEmpty(), "non-whitelisted binary opcode must remain blocked pre-character");
+
+          // 4. Unauthenticated pre-character (accountId == 0, characterId == 0) blocked by FeatureCommandRouter.binaryRequest
+          String slotsBeforeUnauth = scalarOn(gwDb,
+              "SELECT group_concat(slot_index, ',') FROM (SELECT slot_index FROM game_character WHERE account_id=9001 ORDER BY id)");
+          check("1,0,2".equals(slotsBeforeUnauth), "unexpected pre-unauth slot snapshot: " + slotsBeforeUnauth);
+          Session unauth = new Session("gw-pre-char-unauth", unauthCh, Stage.GAME);
+          unauth.account("Alice");
+          unauth.accountId(0L);
+          unauth.characterId(0);
+          ctx.sessions().add(unauth);
+          ctx.sessions().claimAccountOwnership(unauth);
+          handler.onPacket(unauth, new Packet(P12ProgressionMiscService.OP_SWAP_SELECT_SLOT, swapNative));
+          handler.onPacket(unauth, new Packet(P12ProgressionMiscService.OP_SORT_SELECT_SLOT, sortNative));
+          check(drainOutbound(unauthCh).isEmpty(), "unauthenticated pre-char 0x3E07/0xE411 must emit 0 frames");
+          check(slotsBeforeUnauth.equals(scalarOn(gwDb,
+              "SELECT group_concat(slot_index, ',') FROM (SELECT slot_index FROM game_character WHERE account_id=9001 ORDER BY id)")),
+              "unauthenticated pre-char 0x3E07/0xE411 must not mutate DB");
+        } finally {
+          authCh.finishAndReleaseAll();
+          unauthCh.finishAndReleaseAll();
+          P12WaveRouter.shutdownBatchEngine(gwDb);
+        }
+      }
+    } finally {
+      Files.deleteIfExists(gwDbPath);
+      Files.deleteIfExists(Path.of(gwDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(gwDbPath + "-shm"));
+      Files.deleteIfExists(gwDir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-actor-misc-reg-");
     Path dbPath = tempDir.resolve("actor-misc.db");
@@ -435,7 +658,9 @@ public final class ActorMiscRoutesRegression {
       test.verifyEmptyAndQuestRejections();
       test.verifySwapAndSortSelectSlots();
       test.verifyReadOnlyQueryRoutes();
+      test.verifyDualTabOldSkillsIsolation();
       test.verifyPracticeAndCombatRoutes();
+      test.verifyGatewayPreCharacterSelectSlots();
       System.out.println("{\"actorMiscRoutesAssertions\":" + test.checks.get() + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(database);

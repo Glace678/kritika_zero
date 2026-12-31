@@ -23,6 +23,7 @@ public final class PartyModels {
   public static final int MAX_PASSWORD_LENGTH = 32;
   public static final int MAX_WSTRING_CHARS = 512;
   public static final int MAX_LIST_PER_PAGE = 20;
+  public static final int MAX_INVITE_CANDIDATES = 100;
   public static final int MAX_LIST_FRAME_BYTES = 60_000;
   public static final long INVITE_TTL_NS = 60_000_000_000L;
   public static final long JOIN_REQUEST_TTL_NS = 60_000_000_000L;
@@ -495,16 +496,32 @@ public final class PartyModels {
   }
 
   public static Packet encodePlayerListForInviteResult(List<MemberSnapshot> candidates) {
+    List<MemberSnapshot> safeCandidates = candidates == null ? List.of() : candidates;
+    List<byte[]> encodedItems = new ArrayList<>(safeCandidates.size());
+    int usedBytes = 8;
+    for (int i = 0; i < safeCandidates.size(); i++) {
+      byte[] itemBytes = encodeInviteCandidateEntry(i, safeCandidates.get(i));
+      if (usedBytes + itemBytes.length > MAX_LIST_FRAME_BYTES) {
+        break;
+      }
+      encodedItems.add(itemBytes);
+      usedBytes += itemBytes.length;
+    }
     PacketWriter w = new PacketWriter();
-    w.u16(TAG_PLAYER_LIST_FIELD).u16(TAG_ARRAY_TYPE).u32(candidates.size());
-    for (int i = 0; i < candidates.size(); i++) {
-      MemberSnapshot m = candidates.get(i);
-      w.u16(OpcodeHash.hash16("item_" + i)).u16(TAG_PLAYER_INFO_FOR_INVITE_TYPE);
-      writeWString(w, m.name());
-      w.u32(m.classType()).u32(m.level());
-      writeWString(w, m.villageId());
+    w.u16(TAG_PLAYER_LIST_FIELD).u16(TAG_ARRAY_TYPE).u32(encodedItems.size());
+    for (byte[] itemBytes : encodedItems) {
+      w.bytes(itemBytes);
     }
     return new Packet(OP_S2C_PLAYER_LIST_FOR_INVITE_RESULT, w.toByteArray());
+  }
+
+  private static byte[] encodeInviteCandidateEntry(int index, MemberSnapshot m) {
+    PacketWriter item = new PacketWriter();
+    item.u16(OpcodeHash.hash16("item_" + index)).u16(TAG_PLAYER_INFO_FOR_INVITE_TYPE);
+    writeWString(item, m.name());
+    item.u32(m.classType()).u32(m.level());
+    writeWString(item, m.villageId());
+    return item.toByteArray();
   }
 
   public static Packet encodeMemberSyncPosition(String playerId, float x, float y, float z) {

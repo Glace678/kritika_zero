@@ -29,23 +29,30 @@ final class DailyReviveStore {
   }
 
   private static LocalDate parseDayOrNull(String raw) {
-    if (raw == null || raw.isBlank()) {
+    if (raw == null) {
+      return null;
+    }
+    String trimmed = raw.trim();
+    if (trimmed.isEmpty()) {
       return null;
     }
     try {
-      return LocalDate.parse(raw);
+      return LocalDate.parse(trimmed);
     } catch (DateTimeParseException ignored) {
       return null;
     }
   }
 
   private static boolean shouldSkipRefresh(String requestedDay, String recordedDay) {
-    if (requestedDay == null || requestedDay.equals(recordedDay)) {
+    LocalDate requested = parseDayOrNull(requestedDay);
+    if (requested == null) {
       return true;
     }
-    LocalDate requested = parseDayOrNull(requestedDay);
+    if (requested.toString().equals(recordedDay) || requestedDay.equals(recordedDay)) {
+      return true;
+    }
     LocalDate recorded = parseDayOrNull(recordedDay);
-    return requested != null && recorded != null && !requested.isAfter(recorded);
+    return recorded != null && !requested.isAfter(recorded);
   }
 
   static long refreshDailyRevive(FeatureDb owner, long role, int grant, String day) {
@@ -58,16 +65,18 @@ final class DailyReviveStore {
         tx.commit();
         return previous.daily();
       }
+      String normalizedDay = LocalDate.parse(day.trim()).toString();
       int amount = Math.max(0, grant);
       try (var update = connection.prepareStatement(
           "UPDATE game_character SET revive_stone_daily=?, revive_daily_date=? WHERE id=?")) {
         update.setInt(1, amount);
-        update.setString(2, day);
+        update.setString(2, normalizedDay);
         update.setLong(3, role);
         update.executeUpdate();
       }
       tx.commit();
-      FeatureDb.log.info("[revive] daily grant={} day={} character={}", amount, day, role);
+      FeatureDb.log.info(
+          "[revive] daily grant={} day={} character={}", amount, normalizedDay, role);
       return amount;
     } catch (SQLException failure) {
       FeatureDb.log.warn("[revive] daily refresh rolled back", failure);
@@ -219,9 +228,38 @@ final class DailyReviveStore {
     }
   }
 
+  private static final String SELECT_ACCOUNT_DAILY_TIME_SQL =
+      "SELECT daily_time FROM account WHERE id=?";
+  private static final String SELECT_CHARACTER_DAILY_TIME_SQL =
+      "SELECT daily_time FROM game_character WHERE id=?";
+  private static final String UPDATE_ACCOUNT_DAILY_TIME_SQL =
+      "UPDATE account SET daily_time=? WHERE id=?";
+  private static final String UPDATE_CHARACTER_DAILY_TIME_SQL =
+      "UPDATE game_character SET daily_time=? WHERE id=?";
+
+  private static String selectDailyTimeSql(String table) {
+    if ("account".equals(table)) {
+      return SELECT_ACCOUNT_DAILY_TIME_SQL;
+    }
+    if ("game_character".equals(table)) {
+      return SELECT_CHARACTER_DAILY_TIME_SQL;
+    }
+    throw new IllegalArgumentException("Unsupported daily_time table: " + table);
+  }
+
+  private static String updateDailyTimeSql(String table) {
+    if ("account".equals(table)) {
+      return UPDATE_ACCOUNT_DAILY_TIME_SQL;
+    }
+    if ("game_character".equals(table)) {
+      return UPDATE_CHARACTER_DAILY_TIME_SQL;
+    }
+    throw new IllegalArgumentException("Unsupported daily_time table: " + table);
+  }
+
   static String dailyTime(Connection connection, String table, long id) throws SQLException {
-    try (PreparedStatement statement =
-        connection.prepareStatement("SELECT daily_time FROM " + table + " WHERE id=?")) {
+    String sql = selectDailyTimeSql(table);
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, id);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() ? rows.getString(1) : null;
@@ -243,8 +281,8 @@ final class DailyReviveStore {
 
   static void setDailyTime(Connection connection, String table, long id, String time)
       throws SQLException {
-    try (PreparedStatement statement =
-        connection.prepareStatement("UPDATE " + table + " SET daily_time=? WHERE id=?")) {
+    String sql = updateDailyTimeSql(table);
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setString(1, time);
       statement.setLong(2, id);
       statement.executeUpdate();

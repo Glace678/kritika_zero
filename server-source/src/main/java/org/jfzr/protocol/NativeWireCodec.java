@@ -14,7 +14,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 
 public final class NativeWireCodec {
@@ -49,6 +48,7 @@ public final class NativeWireCodec {
   }
 
   static final class Wire {
+    private static final int MAX_LIST_SIZE = 65535;
     final byte[] body;
     final ByteArrayOutputStream out;
     final boolean reading;
@@ -60,13 +60,35 @@ public final class NativeWireCodec {
     int pos;
     int index;
 
+    static Wire reader(byte[] inputBody) {
+      if (inputBody == null) {
+        throw new IllegalArgumentException("Payload must not be null");
+      }
+      return new Wire(true, inputBody, null);
+    }
+
+    static Wire writer(Map<String, Object> lookup) {
+      if (lookup == null) {
+        throw new IllegalArgumentException("Lookup must not be null");
+      }
+      return new Wire(false, null, lookup);
+    }
+
     Wire(byte[] inputBody, Map<String, Object> lookup) {
-      this.reading = inputBody != null;
+      this(inputBody != null, inputBody, lookup);
+    }
+
+    private Wire(boolean reading, byte[] inputBody, Map<String, Object> lookup) {
+      if (reading && inputBody == null) {
+        throw new IllegalArgumentException("Payload must not be null");
+      }
+      if (!reading && lookup == null) {
+        throw new IllegalArgumentException("Lookup must not be null");
+      }
+      this.reading = reading;
       this.body = inputBody;
-      this.out = this.reading ? null : new ByteArrayOutputStream();
-      this.values =
-          (Map<String, Object>)
-              (this.reading ? new LinkedHashMap<>() : Objects.requireNonNull(lookup));
+      this.out = reading ? null : new ByteArrayOutputStream();
+      this.values = reading ? new LinkedHashMap<>() : lookup;
       this.fields = new ArrayList<>();
       this.path = "";
       this.root = this;
@@ -209,6 +231,9 @@ public final class NativeWireCodec {
 
     long bool8(String bool8Key) {
       long currentInteger = this.integer(bool8Key, 1, false);
+      if (currentInteger != 0L && currentInteger != 1L) {
+        throw this.error("Invalid bool8 " + bool8Key);
+      }
       NativeWireCodec.Field currentField = this.fields.remove(this.fields.size() - 1);
       this.fields.add(
           new NativeWireCodec.Field(
@@ -331,21 +356,38 @@ public final class NativeWireCodec {
     }
 
     void list(String listKey, int listIndex, NativeWireCodec.Structure structure) {
-      this.list(listKey, listKey, listIndex, structure);
+      this.list(listKey, listKey, listIndex, 1, structure);
+    }
+
+    void list(
+        String listKey, int listIndex, int minElementBytes, NativeWireCodec.Structure structure) {
+      this.list(listKey, listKey, listIndex, minElementBytes, structure);
     }
 
     void list(
         String listKey, String inputListKey, int listIndex, NativeWireCodec.Structure structure) {
+      this.list(listKey, inputListKey, listIndex, 1, structure);
+    }
+
+    void list(
+        String listKey,
+        String inputListKey,
+        int listIndex,
+        int minElementBytes,
+        NativeWireCodec.Structure structure) {
+      if (minElementBytes < 0) {
+        throw this.error("Invalid min element bytes");
+      }
       this.header(listKey, inputListKey, listIndex);
       int currentPosition = this.position();
       int currentNumber;
       List entries;
       if (this.reading) {
         long currentRaw = this.raw(4, 0L);
-        if (currentRaw > 65535L || currentRaw > (long) (this.body.length - this.root.pos)) {
+        long remaining = (long) (this.body.length - this.root.pos);
+        if (currentRaw > MAX_LIST_SIZE || currentRaw * (long) minElementBytes > remaining) {
           throw this.error("Invalid container size");
         }
-
         currentNumber = (int) currentRaw;
         entries = new ArrayList();
         this.values.put(listKey, entries);
@@ -354,27 +396,21 @@ public final class NativeWireCodec {
         if (!(currentInput instanceof List)) {
           throw this.error("Expected list " + listKey);
         }
-
         entries = (List) currentInput;
         currentNumber = entries.size();
-        if (currentNumber > 65535) {
+        if (currentNumber > MAX_LIST_SIZE) {
           throw this.error("Oversized list");
         }
-
         this.raw(4, (long) currentNumber);
       }
 
       this.field(listKey + ".size", "u32", currentPosition, currentNumber);
 
       for (int currentIndex = 0; currentIndex < currentNumber; currentIndex++) {
-        Object currentValue;
+        Object currentValue = this.reading ? new LinkedHashMap() : (Map) entries.get(currentIndex);
         if (this.reading) {
-          currentValue = new LinkedHashMap();
           entries.add(currentValue);
-        } else {
-          currentValue = (Map) entries.get(currentIndex);
         }
-
         NativeWireCodec.Wire currentWire =
             new NativeWireCodec.Wire(
                 this,
@@ -387,13 +423,22 @@ public final class NativeWireCodec {
     }
 
     void strings(String stringsKey) {
-      this.list(stringsKey, 14652, inputWire -> inputWire.string("Value"));
+      this.list(stringsKey, 14652, 4, inputWire -> inputWire.string("Value"));
     }
 
     void objects(String objectsKey, String inputObjectsKey, NativeWireCodec.Structure structure) {
+      this.objects(objectsKey, inputObjectsKey, 4, structure);
+    }
+
+    void objects(
+        String objectsKey,
+        String inputObjectsKey,
+        int minElementBytes,
+        NativeWireCodec.Structure structure) {
       this.list(
           objectsKey,
           14652,
+          minElementBytes,
           inputWire ->
               inputWire.object(
                   "Value",

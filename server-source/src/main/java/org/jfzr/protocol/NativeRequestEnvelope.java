@@ -1,7 +1,7 @@
 /* 【模块职责】提取有原生应用层校验尾的负载，不处理身份认证。
- * 【上游入口与下游输出】P4ReadOnlyQueries 等入口传入 Packet，检查帧头、序号和两字节校验。
+ * 【上游入口与下游输出】P4ReadOnlyQueries 等入口传入 Packet，校验帧长度边界与覆盖帧头、负载及序号字节的 CRC16；不执行有状态序号单调性校验或会话鉴权。
  * 【线程模型与不变量】校验表只初始化一次，返回负载副本；业务方另验会话权限。
- * 【安全修改指南（供人类与轻量 AI 阅读）】改校验时跑 WorldBossWireRegression 和 ZenithCastBoundaryRegression 的负例。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】改校验时跑 NativeRequestEnvelopeRegression、WorldBossWireRegression 和 ZenithCastBoundaryRegression 的负例。
  */
 
 package org.jfzr.protocol;
@@ -12,8 +12,6 @@ import java.util.Arrays;
 public final class NativeRequestEnvelope {
   private static final int TRAILER_BYTES = 3;
   private static final int[] CHECKSUM = checksumTable();
-  private static final boolean SYNTHETIC_FIXTURE_MODE =
-      Boolean.getBoolean("jfzr.test.legacyUplinks");
 
   private NativeRequestEnvelope() {}
 
@@ -21,15 +19,22 @@ public final class NativeRequestEnvelope {
     if (minimum < 0 || maximum < minimum || maximum > 65526) {
       throw new IllegalArgumentException("Invalid native payload bounds");
     }
+    if (packet == null) {
+      throw new IllegalArgumentException("Native request packet must not be null");
+    }
     byte[] body = packet.body();
+    if (body == null) {
+      throw new IllegalArgumentException("Native request body must not be null");
+    }
+    int opcode = packet.opcode();
+    if (opcode < 0 || opcode > 0xFFFF) {
+      throw new IllegalArgumentException("Invalid native request opcode: " + opcode);
+    }
     int length = body.length;
-    if (length >= minimum + TRAILER_BYTES && length <= maximum + TRAILER_BYTES) {
-      if (validChecksum(packet.opcode(), body)
-          || SYNTHETIC_FIXTURE_MODE
-              && body[length - 2] == (byte) 0xaa
-              && body[length - 1] == 0x55) {
-        return Arrays.copyOf(body, length - TRAILER_BYTES);
-      }
+    if (length >= minimum + TRAILER_BYTES
+        && length <= maximum + TRAILER_BYTES
+        && validChecksum(opcode, body)) {
+      return Arrays.copyOf(body, length - TRAILER_BYTES);
     }
     throw new IllegalArgumentException("Native request has an invalid length or checksum");
   }

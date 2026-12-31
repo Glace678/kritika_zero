@@ -1,0 +1,230 @@
+{
+  "schema_version": "1.0.0",
+  "description": "10 synthetic ABI/endianness/padding vulnerability classes and 10 clean control fixtures for L105 struct alignment checker.",
+  "vulnerable_cases": [
+    {
+      "id": "vuln_01_endianness_reversal",
+      "expected_category": "endianness_reversal",
+      "audit_kind": "java_source",
+      "filename": "SyntheticEndianCodec.java",
+      "source": "package org.jfzr.protocol;\nimport java.nio.ByteBuffer;\nimport java.nio.ByteOrder;\nfinal class SyntheticEndianCodec {\n  int readU32(byte[] body, int pos) {\n    return ByteBuffer.wrap(body, pos, 4).order(ByteOrder.BIG_ENDIAN).getInt();\n  }\n}\n"
+    },
+    {
+      "id": "vuln_02_padding_offset_drift_plus_1",
+      "expected_category": "padding_offset_drift_plus_1",
+      "audit_kind": "wire_layout",
+      "name": "SyntheticPlusOneDrift",
+      "fields": [
+        {"name": "Flag", "kind": "scalar", "type": "bool8"},
+        {"name": "Code", "kind": "scalar", "type": "u16"}
+      ],
+      "observed_fields": [
+        {"name": "Flag", "wire_offset": 0, "wire_bytes": 1},
+        {"name": "Code", "wire_offset": 3, "wire_bytes": 2}
+      ]
+    },
+    {
+      "id": "vuln_03_padding_offset_drift_minus_1",
+      "expected_category": "padding_offset_drift_minus_1",
+      "audit_kind": "wire_layout",
+      "name": "SyntheticMinusOneDrift",
+      "fields": [
+        {"name": "StageHash", "kind": "scalar", "type": "u32"},
+        {"name": "Difficulty", "kind": "scalar", "type": "u32"}
+      ],
+      "observed_fields": [
+        {"name": "StageHash", "wire_offset": 0, "wire_bytes": 4},
+        {"name": "Difficulty", "wire_offset": 3, "wire_bytes": 4}
+      ]
+    },
+    {
+      "id": "vuln_04_signed_extension_bug",
+      "expected_category": "signed_extension_bug",
+      "audit_kind": "java_source",
+      "filename": "SyntheticSignedShiftCodec.java",
+      "source": "package org.jfzr.protocol;\nimport java.io.ByteArrayOutputStream;\nfinal class SyntheticSignedShiftCodec {\n  int readU16(byte[] body, int pos) {\n    return (body[pos] & 0xFF) | (body[pos + 1] << 8);\n  }\n  void writeU16(ByteArrayOutputStream out, int v) {\n    out.write(v & 0xFF);\n    out.write(v >> 8);\n  }\n}\n"
+    },
+    {
+      "id": "vuln_05_non_finite_float",
+      "expected_category": "non_finite_float",
+      "audit_kind": "java_source",
+      "filename": "SyntheticUncheckedFloatCodec.java",
+      "source": "package org.jfzr.protocol;\nfinal class SyntheticUncheckedFloatCodec {\n  float decodeF32(int rawBits) {\n    return Float.intBitsToFloat(rawBits);\n  }\n}\n"
+    },
+    {
+      "id": "vuln_06_boolean_domain_violation",
+      "expected_category": "boolean_domain_violation",
+      "audit_kind": "java_source",
+      "filename": "SyntheticBoolDomainCodec.java",
+      "source": "package org.jfzr.protocol;\nfinal class SyntheticBoolDomainCodec {\n  boolean readBool(PacketReader reader) {\n    return reader.u8() != 0;\n  }\n}\n"
+    },
+    {
+      "id": "vuln_07_wstring_nul_or_charset_violation",
+      "expected_category": "wstring_nul_or_charset_violation",
+      "audit_kind": "java_source",
+      "filename": "SyntheticWstringCharsetCodec.java",
+      "source": "package org.jfzr.protocol;\nimport java.nio.charset.StandardCharsets;\nfinal class SyntheticWstringCharsetCodec {\n  String decode(byte[] bytes) {\n    return new String(bytes, 0, bytes.length, StandardCharsets.UTF_16BE);\n  }\n}\n"
+    },
+    {
+      "id": "vuln_08_msvc_x86_implicit_padding_leak",
+      "expected_category": "msvc_x86_implicit_padding_leak",
+      "audit_kind": "wire_layout",
+      "name": "SyntheticMsvcPaddingLeak",
+      "fields": [
+        {"name": "IsPcCafe", "kind": "scalar", "type": "bool8"},
+        {"name": "PasswordRandomNumber", "kind": "scalar", "type": "u64"}
+      ],
+      "observed_fields": [
+        {"name": "IsPcCafe", "wire_offset": 0, "wire_bytes": 1},
+        {"name": "PasswordRandomNumber", "wire_offset": 8, "wire_bytes": 8}
+      ]
+    },
+    {
+      "id": "vuln_09_schema_cross_table_mismatch",
+      "expected_category": "schema_cross_table_mismatch",
+      "audit_kind": "schema_cross_check",
+      "scalar_records": [
+        {
+          "opcode": 61256,
+          "class_name": "Apple::Protocol::FromServer::CashShopSystem::RequestCashInfo",
+          "fields": [
+            {"name": "Result", "kind": "scalar", "type": "i32"},
+            {"name": "KPoint", "kind": "scalar", "type": "i32"}
+          ]
+        }
+      ],
+      "structured_records": [
+        {
+          "opcode": 61256,
+          "native_class": "Apple::Protocol::FromServer::CashShopSystem::RequestCashInfo",
+          "fields": [
+            {"name": "Result", "kind": "scalar", "type": "u32"},
+            {"name": "KPoint", "kind": "scalar", "type": "i32"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vuln_10_date_type_tag_or_width_drift",
+      "expected_category": "date_type_tag_or_width_drift",
+      "audit_kind": "wire_layout",
+      "name": "SyntheticDateDrift",
+      "fields": [
+        {"name": "IsNewbie", "kind": "scalar", "type": "bool8"},
+        {"name": "NewbieExpiration", "kind": "date", "type_tag": "30425"}
+      ],
+      "observed_fields": [
+        {"name": "IsNewbie", "wire_offset": 0, "wire_bytes": 1},
+        {"name": "NewbieExpiration", "wire_offset": 1, "wire_bytes": 8, "type_tag": 0}
+      ]
+    }
+  ],
+  "clean_cases": [
+    {
+      "id": "clean_01_little_endian",
+      "audit_kind": "java_source",
+      "filename": "CleanEndianCodec.java",
+      "source": "package org.jfzr.protocol;\nfinal class CleanEndianCodec {\n  int readU16(byte[] body, int pos) {\n    return (body[pos] & 0xFF) | ((body[pos + 1] & 0xFF) << 8);\n  }\n}\n"
+    },
+    {
+      "id": "clean_02_compact_wire_offset_plus",
+      "audit_kind": "wire_layout",
+      "name": "CleanCompactStructA",
+      "fields": [
+        {"name": "Flag", "kind": "scalar", "type": "bool8"},
+        {"name": "Code", "kind": "scalar", "type": "u16"}
+      ],
+      "observed_fields": [
+        {"name": "Flag", "wire_offset": 0, "wire_bytes": 1},
+        {"name": "Code", "wire_offset": 1, "wire_bytes": 2}
+      ]
+    },
+    {
+      "id": "clean_03_compact_wire_offset_u32",
+      "audit_kind": "wire_layout",
+      "name": "CleanCompactStructB",
+      "fields": [
+        {"name": "StageHash", "kind": "scalar", "type": "u32"},
+        {"name": "Difficulty", "kind": "scalar", "type": "u32"}
+      ],
+      "observed_fields": [
+        {"name": "StageHash", "wire_offset": 0, "wire_bytes": 4},
+        {"name": "Difficulty", "wire_offset": 4, "wire_bytes": 4}
+      ]
+    },
+    {
+      "id": "clean_04_unsigned_shift_and_mask",
+      "audit_kind": "java_source",
+      "filename": "CleanUnsignedShiftCodec.java",
+      "source": "package org.jfzr.protocol;\nimport java.io.ByteArrayOutputStream;\nimport java.util.List;\nimport java.util.Map;\nfinal class CleanUnsignedShiftCodec {\n  private static final Map<Integer, List<String>> INDEX = Map.of();\n  void writeU16(ByteArrayOutputStream out, int v) {\n    out.write(v & 0xFF);\n    out.write((v >>> 8) & 0xFF);\n  }\n}\n"
+    },
+    {
+      "id": "clean_05_finite_float_guard",
+      "audit_kind": "java_source",
+      "filename": "CleanFloatCodec.java",
+      "source": "package org.jfzr.protocol;\nfinal class CleanFloatCodec {\n  float decodeF32(int rawBits) {\n    float v = Float.intBitsToFloat(rawBits);\n    if (!Float.isFinite(v)) { throw new IllegalArgumentException(\"Nonfinite\"); }\n    return v;\n  }\n}\n"
+    },
+    {
+      "id": "clean_06_canonical_bool",
+      "audit_kind": "java_source",
+      "filename": "CleanBoolCodec.java",
+      "source": "package org.jfzr.protocol;\nfinal class CleanBoolCodec {\n  boolean readBool(PacketReader reader) {\n    int v = reader.u8();\n    if (v > 1) { throw new IllegalArgumentException(\"Invalid bool\"); }\n    return v == 1;\n  }\n}\n"
+    },
+    {
+      "id": "clean_07_utf16le_nul_terminated",
+      "audit_kind": "java_source",
+      "filename": "CleanWstringCodec.java",
+      "source": "package org.jfzr.protocol;\nimport java.nio.charset.StandardCharsets;\nfinal class CleanWstringCodec {\n  String decode(byte[] bytes) {\n    return new String(bytes, 0, bytes.length - 2, StandardCharsets.UTF_16LE);\n  }\n}\n"
+    },
+    {
+      "id": "clean_08_no_msvc_padding_leak",
+      "audit_kind": "wire_layout",
+      "name": "CleanCompactBoolU64",
+      "fields": [
+        {"name": "IsPcCafe", "kind": "scalar", "type": "bool8"},
+        {"name": "PasswordRandomNumber", "kind": "scalar", "type": "u64"}
+      ],
+      "observed_fields": [
+        {"name": "IsPcCafe", "wire_offset": 0, "wire_bytes": 1},
+        {"name": "PasswordRandomNumber", "wire_offset": 1, "wire_bytes": 8}
+      ]
+    },
+    {
+      "id": "clean_09_schema_cross_table_match",
+      "audit_kind": "schema_cross_check",
+      "scalar_records": [
+        {
+          "opcode": 62132,
+          "class_name": "Apple::Protocol::FromServer::SessionSystem::OnUpdateNewbie",
+          "fields": [
+            {"name": "IsNewbie", "kind": "scalar", "type": "bool"},
+            {"name": "NewbieExpiration", "kind": "date", "type_tag": "30425"}
+          ]
+        }
+      ],
+      "structured_records": [
+        {
+          "opcode": 62132,
+          "native_class": "Apple::Protocol::FromServer::SessionSystem::OnUpdateNewbie",
+          "fields": [
+            {"name": "IsNewbie", "kind": "scalar", "type": "bool8"},
+            {"name": "NewbieExpiration", "kind": "date", "type_tag": "30425"}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "clean_10_date_header_and_width",
+      "audit_kind": "wire_layout",
+      "name": "CleanDateStruct",
+      "fields": [
+        {"name": "IsNewbie", "kind": "scalar", "type": "bool8"},
+        {"name": "NewbieExpiration", "kind": "date", "type_tag": "30425"}
+      ],
+      "observed_fields": [
+        {"name": "IsNewbie", "wire_offset": 0, "wire_bytes": 1},
+        {"name": "NewbieExpiration", "wire_offset": 1, "wire_bytes": 12, "type_tag": 30425}
+      ]
+    }
+  ]
+}

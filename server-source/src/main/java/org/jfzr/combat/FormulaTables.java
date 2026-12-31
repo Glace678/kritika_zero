@@ -143,6 +143,9 @@ public final class FormulaTables {
   }
 
   public double npc(String stat, int level, String role, String rank) {
+    if (level < 1) {
+      throw new IllegalArgumentException("Invalid NPC level: " + level);
+    }
     String lev = Integer.toString(level);
     String rate =
         switch (rank) {
@@ -166,6 +169,9 @@ public final class FormulaTables {
       value *= number(npc, stat.equals("MaxHp") ? key(stat, lev, rate) : key(stat, rate));
     }
 
+    if (!Double.isFinite(value) || value < 0) {
+      throw new IllegalArgumentException("Invalid NPC stat value: " + stat);
+    }
     return value;
   }
 
@@ -179,19 +185,35 @@ public final class FormulaTables {
   }
 
   public double armorBasis(int level) {
-    return number(required, key("RequiredArmorList", Integer.toString(level)));
+    double basis = number(required, key("RequiredArmorList", Integer.toString(level)));
+    if (!Double.isFinite(basis) || basis <= 0) {
+      throw new IllegalArgumentException("Invalid armor basis for level: " + level);
+    }
+    return basis;
   }
 
   public double rating(String kind, double rating, int opposingLevel) {
+    if (!Double.isFinite(rating)) {
+      throw new IllegalArgumentException("Non-finite rating");
+    }
     double threshold =
         number(required, key("Required" + kind + "List", Integer.toString(opposingLevel)));
     if (threshold <= 0) {
       throw new IllegalArgumentException("Invalid threshold");
     }
 
+    double min = number(required, kind + "_Min");
+    double max = number(required, kind + "_Max");
+    if (min > max) {
+      throw new IllegalArgumentException("Invalid rating bounds for kind: " + kind);
+    }
+
     double v =
         number(required, kind + "_BaseProbability")
             + (rating / threshold - 1) * number(required, kind + "_DeltaPerValueDiff");
-    return Math.clamp(v, number(required, kind + "_Min"), number(required, kind + "_Max"));
+    if (!Double.isFinite(v)) {
+      throw new IllegalArgumentException("Non-finite rating result");
+    }
+    return Math.clamp(v, min, max);
   }
 }

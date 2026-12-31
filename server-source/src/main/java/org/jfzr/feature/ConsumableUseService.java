@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.util.List;
 import org.jfzr.data.dao.ConsumableUseDao;
 import org.jfzr.data.dao.PermanentVehicleCollection;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ConsumableUseCodec;
 import org.jfzr.protocol.Packet;
@@ -70,6 +71,16 @@ public final class ConsumableUseService {
       gameContext.sendPacket(
           clientSession,
           new Packet(60812, ConsumableUseCodec.used(outcome.before(), outcome.remaining())));
+
+      for (RewardInventory.Removed removed : outcome.consumedItems()) {
+        int remaining = removed.after() == null ? 0 : removed.after().count();
+        gameContext.sendPacket(
+            clientSession, new Packet(60812, ConsumableUseCodec.used(removed.before(), remaining)));
+      }
+
+      if (outcome.walletGoldAfter() != null) {
+        GoldSender.send(gameContext, clientSession, outcome.walletGoldAfter());
+      }
 
       for (FeatureDb.InventoryChange inventoryChange : outcome.rewards()) {
         gameContext.sendPacket(

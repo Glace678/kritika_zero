@@ -1,7 +1,7 @@
 /* 【模块职责】验证 RelationBuilder 视图前置缺表跳过、缺列失败拦截、单视图回滚隔离与 ViewSpec 元数据完整性。
  * 【上游入口与下游输出】独立 main 入口在临时 SQLite 库中调用 RelationBuilder.build / buildStrict。
  * 【线程模型与不变量】单线程离线回归；每次校验后数据库连接租约必须归零。
- * 【安全修改指南（供人类与轻量 AI 阅读）】运行 RelationBuilderViewFailureRegression 核验全部 4 类视图场景。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】运行 RelationBuilderViewFailureRegression 核验全部 5 类视图场景。
  */
 package org.jfzr.data.sdb;
 
@@ -27,6 +27,7 @@ public final class RelationBuilderViewFailureRegression {
     Path workspace = Files.createTempDirectory("sdb-view-precheck-");
     verifyMissingColumnBlockedByStrict(workspace.resolve("missing-column.db"));
     verifyPartialCatalogSkipsMissingTables(workspace.resolve("partial-catalog.db"));
+    verifyDanglingViewDroppedWhenRequiredTableRemoved(workspace.resolve("dangling-view.db"));
     verifySingleViewFailureIsolationAndOldViewPreserved(workspace.resolve("isolation.db"));
     verifyViewSpecMetadataIntegrity();
     System.out.println("PASS RelationBuilderViewFailureRegression");
@@ -58,6 +59,43 @@ public final class RelationBuilderViewFailureRegression {
       require(report.views() == 0, "部分库缺表应跳过全部视图: " + report);
       require(report.failedStages() == 0 && !report.hasFailures(),
           "部分库缺表不应计入失败阶段: " + report);
+    }
+  }
+
+  private static void verifyDanglingViewDroppedWhenRequiredTableRemoved(Path dbPath)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE FixedNpcInfo ("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT, Name_cn TEXT, VillageId TEXT)");
+        stmt.execute("INSERT INTO FixedNpcInfo VALUES (1, 'NPC_VILLAGE_1', '村长', 'STAGE_1')");
+        stmt.execute("CREATE TABLE StageInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Name_cn TEXT)");
+        stmt.execute("INSERT INTO StageInfo VALUES (10, 'STAGE_1', '新手村')");
+      }
+
+      var initialReport = new RelationBuilder(db).buildStrict();
+      requireZeroLeases(db, "dangling-view seed buildStrict");
+      require(initialReport.views() == 1, "初始全表应提交 v_npc_village: " + initialReport);
+      require(
+          scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='view' AND name='v_npc_village'")
+              == 1L,
+          "初始构建后 sqlite_master 应存在 v_npc_village");
+
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("DROP TABLE StageInfo");
+      }
+
+      var rebuildReport = new RelationBuilder(db).buildStrict();
+      requireZeroLeases(db, "dangling-view rebuild buildStrict");
+      require(rebuildReport.views() == 0, "缺少 StageInfo 后不应重新提交任何视图: " + rebuildReport);
+      require(
+          rebuildReport.failedStages() == 0 && !rebuildReport.hasFailures(),
+          "缺表跳过并清理悬空视图不应计入失败阶段: " + rebuildReport);
+      require(
+          scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='view' AND name='v_npc_village'")
+              == 0L,
+          "缺少 StageInfo 重建后 sqlite_master 不应残留悬空视图 v_npc_village");
     }
   }
 

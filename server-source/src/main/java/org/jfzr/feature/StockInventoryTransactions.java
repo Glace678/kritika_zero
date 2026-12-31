@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
@@ -453,47 +454,18 @@ final class StockInventoryTransactions {
 
   private static long countOwnedItemInTx(Connection connection, int characterId, String itemId)
       throws SQLException {
-    long bagCount = countBagItemInTx(connection, characterId, itemId);
-    if (!TradeModels.tableExists(connection, "p8_bank_item")) {
-      return bagCount;
-    }
-    long bankCount = countPersonalBankItemInTx(connection, characterId, itemId);
     try {
-      return Math.addExact(bagCount, bankCount);
+      return RewardInventory.totalCount(connection, characterId, itemId);
     } catch (ArithmeticException overflow) {
       throw new BusinessRejectionException("Possession limit arithmetic overflow");
+    } catch (SQLException failure) {
+      throw failure;
+    } catch (Exception failure) {
+      throw new SQLException("Failed to count owned items for item " + itemId, failure);
     }
   }
 
-  private static long countBagItemInTx(Connection connection, int characterId, String itemId)
-      throws SQLException {
-    String sql =
-        "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
-            + "WHERE character_id = ? AND item_id = ?";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setInt(1, characterId);
-      query.setString(2, itemId);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static long countPersonalBankItemInTx(
-      Connection connection, int characterId, String itemId) throws SQLException {
-    String sql =
-        "SELECT COALESCE(SUM(stack_count), 0) FROM p8_bank_item "
-            + "WHERE owner_id = ? AND category = 0 AND item_id = ?";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setInt(1, characterId);
-      query.setString(2, itemId);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next() ? rows.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static int resolveTabCapacityInTx(Connection connection, int characterId, int tab)
+  static int resolveTabCapacityInTx(Connection connection, int characterId, int tab)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "inventory_tab_map")) {
       return InventoryDao.SLOT_COUNT;
@@ -536,13 +508,35 @@ final class StockInventoryTransactions {
     }
   }
 
+  private static final String[] ESCROW_UID_TABLES = {
+    "economy_auction_escrow",
+    "auction_listings",
+    "mail_attachments",
+    "trade_escrow_items",
+    "economy_escrow_enchants",
+    "economy_escrow_pity",
+    "economy_escrow_dye",
+    "economy_escrow_instance_status",
+    "economy_escrow_jewel_sockets",
+    "economy_escrow_star_engrave",
+    "economy_escrow_star_engrave_pieces",
+    "economy_escrow_base_status",
+    "economy_escrow_dice_reforge"
+  };
+
   private static long queryMaxEscrowUid(Connection connection) throws SQLException {
-    if (!TradeModels.tableExists(connection, "economy_auction_escrow")) {
-      return 0L;
+    long maxUid = 0L;
+    for (String table : ESCROW_UID_TABLES) {
+      if (TradeModels.tableExists(connection, table)) {
+        maxUid = Math.max(maxUid, queryMaxItemUid(connection, table));
+      }
     }
+    return maxUid;
+  }
+
+  private static long queryMaxItemUid(Connection connection, String table) throws SQLException {
     String sql =
-        "SELECT COALESCE(MAX(item_uid), 0) FROM economy_auction_escrow "
-            + "WHERE item_uid > 0 AND item_uid < ?";
+        "SELECT COALESCE(MAX(item_uid), 0) FROM " + table + " WHERE item_uid > 0 AND item_uid < ?";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, SPLIT_UID_FLOOR);
       try (ResultSet rows = query.executeQuery()) {

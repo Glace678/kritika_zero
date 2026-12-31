@@ -350,6 +350,97 @@ public final class VillageFanoutTest {
     }
   }
 
+  private static void testGatewayDisconnectOffsetByNewGameSession() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    Map<Integer, Integer> rxCounts = new HashMap<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (peer, pkt) -> rxCounts.merge(peer.characterId(), 1, Integer::sum),
+            clock::get,
+            10.0);
+    try {
+      Session alice = makeSession(sm, 1, "V01", "Square", 0f, 0f, true);
+      Session gateway = new Session("gw-1", new EmbeddedChannel(), Stage.GATEWAY);
+      sm.add(gateway);
+      all.add(alice);
+      all.add(gateway);
+
+      Packet warmup = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {1f, 0f, 0f}, 1);
+      require(stream.onMovementUplink(alice, warmup) == 0, "warmup with only gateway peer delivers 0");
+      require(sm.size() == 2, "expected total session count 2 before churn");
+
+      // CASE-2A: GATEWAY disconnects and stationary GAME viewer connects (total sm.size() stays 2)
+      sm.remove(gateway);
+      Session viewer = makeSession(sm, 2, "V01", "Square", 20f, 0f, true);
+      all.add(viewer);
+      require(sm.size() == 2, "total session count must remain 2 after GATEWAY/GAME offset");
+
+      clock.addAndGet(60L * MS);
+      Packet move = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {2f, 0f, 0f}, 2);
+      int delivered = stream.onMovementUplink(alice, move);
+      int viewerReceived = rxCounts.getOrDefault(2, 0);
+      require(
+          delivered == 1 && viewerReceived == 1,
+          "CASE-2A failed: delivered=" + delivered + " viewerReceived=" + viewerReceived);
+      System.out.println("PASS: CASE-2A GATEWAY disconnect + new GAME connect delivered=1 viewerReceived=1");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  private static void testTownSwitchWithoutMoveReindexesMovementGrid() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    Map<Integer, Integer> rxCounts = new HashMap<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (peer, pkt) -> rxCounts.merge(peer.characterId(), 1, Integer::sum),
+            clock::get,
+            10.0);
+    try {
+      Session v01Mover = makeSession(sm, 1, "V01", "Square", 0f, 0f, true);
+      Session viewer = makeSession(sm, 2, "V01", "Square", 15f, 0f, true);
+      Session v02Mover = makeSession(sm, 3, "V02", "Square", 10f, 0f, true);
+      all.add(v01Mover);
+      all.add(viewer);
+      all.add(v02Mover);
+
+      // Warm up movementGrid so all three sessions are indexed in their initial towns
+      Packet v01Warm = VillagePositionStream.encodePositionSync(
+          v01Mover.playerSerial(), new float[] {1f, 0f, 0f}, 1);
+      require(stream.onMovementUplink(v01Mover, v01Warm) == 1, "initial V01 move must reach viewer");
+      require(rxCounts.getOrDefault(2, 0) == 1, "viewer must receive initial V01 move");
+      rxCounts.clear();
+
+      // CASE-2C: viewer switches from V01 to V02 without moving or calling changed/forget
+      viewer.currentStage("V02");
+
+      clock.addAndGet(60L * MS);
+      Packet v02Move = VillagePositionStream.encodePositionSync(
+          v02Mover.playerSerial(), new float[] {11f, 0f, 0f}, 1);
+      int deliveredV02 = stream.onMovementUplink(v02Mover, v02Move);
+      int viewerReceived = rxCounts.getOrDefault(2, 0);
+      require(
+          deliveredV02 == 1 && viewerReceived == 1,
+          "CASE-2C failed: delivered=" + deliveredV02 + " viewerReceived=" + viewerReceived);
+
+      Packet v01After = VillagePositionStream.encodePositionSync(
+          v01Mover.playerSerial(), new float[] {2f, 0f, 0f}, 2);
+      int deliveredV01 = stream.onMovementUplink(v01Mover, v01After);
+      require(deliveredV01 == 0, "old town V01 mover must no longer reach switched viewer, got " + deliveredV01);
+      System.out.println("PASS: CASE-2C V01->V02 switch without move delivered=1 viewerReceived=1");
+    } finally {
+      closeAll(all);
+    }
+  }
+
   public static void main(String[] args) {
     testSpatialGridRadiusAndContains();
     test200CrowdFanoutCap();
@@ -359,7 +450,135 @@ public final class VillageFanoutTest {
     testPropertyOverrides();
     testUnreadySessionsDoNotThrashColdSyncAndPromoteWhenReady();
     testZeroIntervalActionSyncBurstThrottle();
+    testCrossTownStationaryPeerAndLazyCleanup();
+    testGatewayCloseAndNewGameSessionSameTotalCount();
+    testGatewayDisconnectOffsetByNewGameSession();
+    testTownSwitchWithoutMoveReindexesMovementGrid();
     System.out.println("PASS: VillageFanoutTest all assertions verified");
+  }
+
+  private static void testCrossTownStationaryPeerAndLazyCleanup() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    Map<Integer, Integer> rxCounts = new HashMap<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (peer, pkt) -> rxCounts.merge(peer.characterId(), 1, Integer::sum),
+            clock::get,
+            10.0);
+    try {
+      Session alice = makeSession(sm, 1, "TownA", "Square", 0f, 0f, true);
+      Session bob = makeSession(sm, 2, "TownA", "Square", 20f, 0f, true);
+      Session carol = makeSession(sm, 3, "TownA", "Square", 40f, 0f, true);
+      Session dave = makeSession(sm, 4, "TownA", "Square", 60f, 0f, true);
+      all.add(alice);
+      all.add(bob);
+      all.add(carol);
+      all.add(dave);
+
+      Packet warm = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {1f, 0f, 0f}, 1);
+      require(stream.onMovementUplink(alice, warm) == 3, "initial TownA move must reach bob, carol, dave");
+
+      // Both alice and bob move to TownB without calling forget(); bob stays stationary.
+      alice.currentStage("TownB");
+      bob.currentStage("TownB");
+      clock.addAndGet(60L * MS);
+      Packet townBMove1 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {2f, 0f, 0f}, 2);
+      int sentTownB = stream.onMovementUplink(alice, townBMove1);
+      require(sentTownB == 1, "stationary bob in TownB must immediately receive alice's move, got " + sentTownB);
+      require(rxCounts.getOrDefault(2, 0) == 2, "bob must have received TownA + TownB moves");
+      require(rxCounts.getOrDefault(3, 0) == 1, "carol in TownA must not receive TownB move");
+
+      // Steady-state moves in TownB must not trigger additional cold syncs.
+      int syncAfterTownB = stream.coldSyncCount();
+      for (int step = 3; step <= 12; step++) {
+        clock.addAndGet(60L * MS);
+        Packet pkt = VillagePositionStream.encodePositionSync(
+            alice.playerSerial(), new float[] {2f + (step % 3), 0f, 0f}, step);
+        require(stream.onMovementUplink(alice, pkt) == 1, "steady TownB move must reach bob");
+      }
+      require(stream.coldSyncCount() == syncAfterTownB, "steady TownB moves must trigger 0 cold syncs");
+      require(rxCounts.getOrDefault(2, 0) == 12, "stationary bob must receive 100% of TownB fanout");
+
+      // Lazy cleanup: dave switches from TownA to TownB without forget(); carol moves in TownA.
+      dave.currentStage("TownB");
+      clock.addAndGet(60L * MS);
+      Packet carolMove = VillagePositionStream.encodePositionSync(
+          carol.playerSerial(), new float[] {41f, 0f, 0f}, 1);
+      require(stream.onMovementUplink(carol, carolMove) == 0,
+          "carol alone in TownA must deliver 0 and lazily migrate dave to TownB");
+
+      clock.addAndGet(60L * MS);
+      Packet townBMove2 = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {3f, 0f, 0f}, 13);
+      int afterLazy = stream.onMovementUplink(alice, townBMove2);
+      require(afterLazy == 2, "lazily migrated dave + bob in TownB must both receive alice's move, got " + afterLazy);
+      require(rxCounts.getOrDefault(4, 0) == 2, "dave must receive TownB move after lazy migration");
+      System.out.println("PASS: cross-town stationary fanout & lazy neighbor migration verified");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  private static void testGatewayCloseAndNewGameSessionSameTotalCount() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    Map<Integer, Integer> rxCounts = new HashMap<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            sm,
+            (peer, pkt) -> rxCounts.merge(peer.characterId(), 1, Integer::sum),
+            clock::get,
+            10.0);
+    try {
+      Session alice = makeSession(sm, 1, "TownA", "Square", 0f, 0f, true);
+      Session bob = makeSession(sm, 2, "TownA", "Square", 20f, 0f, true);
+      Session gateway = new Session("s-gw-1", new EmbeddedChannel(), Stage.GATEWAY);
+      sm.add(gateway);
+      all.add(alice);
+      all.add(bob);
+      all.add(gateway);
+
+      Packet warm = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {1f, 0f, 0f}, 1);
+      require(stream.onMovementUplink(alice, warm) == 1, "initial move must reach bob");
+      int syncAfterWarm = stream.coldSyncCount();
+
+      clock.addAndGet(60L * MS);
+      Packet steady = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {2f, 0f, 0f}, 2);
+      require(stream.onMovementUplink(alice, steady) == 1, "steady move with gateway present must reach bob");
+      require(stream.coldSyncCount() == syncAfterWarm, "steady move with unchanged gateway must not rescan");
+
+      // Close GATEWAY session and add a new GAME session so total sm.size() stays 3.
+      sm.remove(gateway);
+      Session charlie = makeSession(sm, 3, "TownA", "Square", 30f, 0f, true);
+      all.add(charlie);
+      require(sm.size() == 3, "total session count must remain unchanged at 3");
+
+      clock.addAndGet(60L * MS);
+      Packet afterSwap = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {3f, 0f, 0f}, 3);
+      int delivered = stream.onMovementUplink(alice, afterSwap);
+      require(delivered == 2,
+          "new GAME session charlie must be indexed on first move after GATEWAY close, got " + delivered);
+      require(rxCounts.getOrDefault(3, 0) == 1, "charlie must receive first fanout immediately");
+
+      int syncAfterSwap = stream.coldSyncCount();
+      clock.addAndGet(60L * MS);
+      Packet steadyAfterSwap = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {4f, 0f, 0f}, 4);
+      require(stream.onMovementUplink(alice, steadyAfterSwap) == 2, "steady move after swap must reach bob & charlie");
+      require(stream.coldSyncCount() == syncAfterSwap, "steady move after swap must return to O(1) fast path");
+      System.out.println("PASS: GATEWAY close + new GAME session (same total count) immediate index verified");
+    } finally {
+      closeAll(all);
+    }
   }
 
   private static void testZeroIntervalActionSyncBurstThrottle() {

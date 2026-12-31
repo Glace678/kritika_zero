@@ -119,6 +119,7 @@ public final class StageRoomIntegrationRegression {
     var frames = drain(channel);
     long count = frames.stream().filter(p -> p.opcode() == 0xF704 || p.opcode() == 0x6D54).count();
     require(count == base.size(), "initial actors not delivered");
+    session.loadRound(1);
     return session;
   }
 

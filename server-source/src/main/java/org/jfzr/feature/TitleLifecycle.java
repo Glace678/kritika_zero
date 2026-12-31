@@ -15,9 +15,10 @@ import java.util.TreeMap;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.data.dao.QuestRulesDao;
 
-final class TitleLifecycle {
+public final class TitleLifecycle {
   private static final long EPOCH_THRESHOLD_SEC = 1_000_000_000L;
   static final long MISSING_TIMED_EXPIRY = -1L;
+  public static final long MAX_SAFE_EXPIRES_AT_SEC = Long.MAX_VALUE / 1000L;
 
   private TitleLifecycle() {}
 
@@ -84,13 +85,17 @@ final class TitleLifecycle {
     }
     long days = periodNode.number("Days", 0L);
     if (days > 0L) {
-      long seconds = days > Long.MAX_VALUE / 86400L ? Long.MAX_VALUE : days * 86400L;
+      long seconds =
+          days > MAX_SAFE_EXPIRES_AT_SEC / 86400L ? MAX_SAFE_EXPIRES_AT_SEC : days * 86400L;
       return new long[] {seconds, 0L};
     }
     String text = periodNode.text().trim();
     if (text.matches("[1-9][0-9]*")) {
       long raw = Long.parseLong(text);
-      return raw > EPOCH_THRESHOLD_SEC ? new long[] {0L, raw} : new long[] {raw, 0L};
+      if (raw > EPOCH_THRESHOLD_SEC) {
+        return new long[] {0L, Math.min(raw, MAX_SAFE_EXPIRES_AT_SEC)};
+      }
+      return new long[] {raw, 0L};
     }
     return new long[] {0L, 0L};
   }
@@ -104,10 +109,13 @@ final class TitleLifecycle {
 
   static long resolveExpiresAt(MetaRow meta, ParsedDefinition definition) {
     if (meta.present()) {
-      return meta.expiresAt() < 0L ? MISSING_TIMED_EXPIRY : meta.expiresAt();
+      if (meta.expiresAt() < 0L) {
+        return MISSING_TIMED_EXPIRY;
+      }
+      return Math.min(meta.expiresAt(), MAX_SAFE_EXPIRES_AT_SEC);
     }
     if (definition.fixedExpiryEpochSec() > 0L) {
-      return definition.fixedExpiryEpochSec();
+      return Math.min(definition.fixedExpiryEpochSec(), MAX_SAFE_EXPIRES_AT_SEC);
     }
     if (definition.isTimedDefinition()) {
       return MISSING_TIMED_EXPIRY;
@@ -135,7 +143,7 @@ final class TitleLifecycle {
     return Map.copyOf(merged);
   }
 
-  static long stackedExpiry(long currentExpiresAt, long durationSeconds, long nowEpochSec) {
+  public static long stackedExpiry(long currentExpiresAt, long durationSeconds, long nowEpochSec) {
     if (durationSeconds < 0L) {
       throw new IllegalArgumentException("Invalid title duration");
     }
@@ -143,8 +151,14 @@ final class TitleLifecycle {
       return 0L;
     }
     long base = currentExpiresAt < 0L ? nowEpochSec : Math.max(currentExpiresAt, nowEpochSec);
-    if (base > Long.MAX_VALUE - durationSeconds) {
-      return Long.MAX_VALUE;
+    if (base >= MAX_SAFE_EXPIRES_AT_SEC) {
+      return MAX_SAFE_EXPIRES_AT_SEC;
+    }
+    if (base < 0L) {
+      return Math.min(base + durationSeconds, MAX_SAFE_EXPIRES_AT_SEC);
+    }
+    if (durationSeconds >= MAX_SAFE_EXPIRES_AT_SEC - base) {
+      return MAX_SAFE_EXPIRES_AT_SEC;
     }
     return base + durationSeconds;
   }
@@ -182,12 +196,13 @@ final class TitleLifecycle {
     }
   }
 
-  static void upsertMeta(
+  public static void upsertMeta(
       Connection connection, long owner, String titleId, List<String> eventOptions, long expiresAt)
       throws SQLException {
     if (expiresAt < 0L) {
       throw new IllegalArgumentException("Invalid title expiry: " + expiresAt);
     }
+    long safeExpiresAt = Math.min(expiresAt, MAX_SAFE_EXPIRES_AT_SEC);
     QuestAuxiliaryDao.ensureExtSchema(connection);
     String sql =
         "INSERT INTO character_quest_title_meta(character_id,title_id,event_options,expires_at)"
@@ -197,7 +212,7 @@ final class TitleLifecycle {
       statement.setLong(1, owner);
       statement.setString(2, titleId);
       statement.setString(3, String.join("|", eventOptions));
-      statement.setLong(4, expiresAt);
+      statement.setLong(4, safeExpiresAt);
       statement.executeUpdate();
     }
   }

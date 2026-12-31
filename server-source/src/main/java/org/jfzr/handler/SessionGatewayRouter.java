@@ -10,7 +10,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.RejectedExecutionException;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
@@ -63,7 +65,12 @@ final class SessionGatewayRouter {
       return;
     }
     clientSession.shutdownRequested(true);
+    clientSession.revoke();
     clientSession.secondPasswordAuthenticated(false);
+    clientSession.switchPending(false);
+    if (clientSession.account() != null && !clientSession.account().isEmpty()) {
+      game.ctx.loginFrames().revokeSwitchTickets(clientSession.account());
+    }
     P12WaveRouter.flushBatchEngine(game.ctx.database());
     Packet reply = P12BinaryWireCodec.encodeS2c(F_LOGOFF, Map.of("Result", 0));
     log.info(
@@ -73,8 +80,10 @@ final class SessionGatewayRouter {
         clientSession.characterId());
     if (clientSession.channel() != null) {
       game.ctx.sendPacketAndClose(clientSession, reply);
+      clientSession.revoke();
       return;
     }
+    clientSession.revoke();
     game.onDisconnect(clientSession);
   }
 
@@ -86,7 +95,35 @@ final class SessionGatewayRouter {
     SessionSelectionSync.onPacket(game.ctx, clientSession, packet);
   }
 
+  private static boolean rejectIfBanned(GameHandler game, Session session, String entry) {
+    if (session == null || game == null || game.ctx == null) {
+      return true;
+    }
+    if (game.ctx.loginFrames().resolveActiveAccount(session) != null) {
+      return false;
+    }
+    String account = session.account();
+    log.warn(
+        "[Game] rejected banned/revoked session at {} account='{}' session={}",
+        entry,
+        account,
+        session.id());
+    detachCharacterRuntime(game, session, false);
+    session.revoke();
+    if (account != null && !account.isBlank()) {
+      game.ctx.loginFrames().revokeSwitchTickets(account);
+      game.ctx.sessions().revokeAccountSessions(account);
+    }
+    if (session.channel() != null) {
+      session.channel().close();
+    }
+    return true;
+  }
+
   static void requestChannel(GameHandler game, Session session, Packet packet) throws Exception {
+    if (rejectIfBanned(game, session, "requestChannel")) {
+      return;
+    }
     if (!SessionSelectionSync.onPacket(game.ctx, session, packet)) {
       SessionPreparation.prepareSession(game, session, packet);
       onRequestSwitchChannel(game, session, packet);
@@ -94,7 +131,11 @@ final class SessionGatewayRouter {
   }
 
   static void onSwitchChannel(GameHandler game, Session clientSession, Packet packet) {
+    if (rejectIfBanned(game, clientSession, "onSwitchChannel")) {
+      return;
+    }
     log.info("[Game] Accepted channel handoff");
+    syncSecondPasswordRequirement(game, clientSession);
     if (!StagePresentationFrames.legacyReplayFallback()) {
       sendDynamicChannelHandoff(game, clientSession);
       FeatureCommandRouter.registerAvailableQuests(game, clientSession, false);
@@ -121,6 +162,9 @@ final class SessionGatewayRouter {
   }
 
   static void onRequestSwitchChannel(GameHandler game, Session clientSession, Packet packet) {
+    if (clientSession == null || clientSession.isRevoked()) {
+      return;
+    }
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
     log.info(
         "[Game] RequestSwitchChannel channelId='{}' body={}",
@@ -140,6 +184,9 @@ final class SessionGatewayRouter {
   }
 
   static void onSecondPassword(GameHandler game, Session clientSession, Packet packet) {
+    if (rejectIfBanned(game, clientSession, "onSecondPassword")) {
+      return;
+    }
     if (StagePresentationFrames.legacyReplayFallback()) {
       Packet legacy = legacyFramePacket(game, clientSession, 6);
       if (legacy != null) {
@@ -149,8 +196,21 @@ final class SessionGatewayRouter {
     }
     long accountId = StagePresentationFrames.resolveDbAccountId(game, clientSession);
     int state = accountId > 0L ? new SessionValuesDao(game.ctx.database()).secondPasswordState(accountId) : 3;
+    clientSession.secondPasswordRequired(state == SessionValuesDao.SECOND_PASSWORD_STATE_CONFIGURED);
     Packet reply = NativeScalarCodec.encode(61336, Map.of("SecondPasswordState", state));
     game.ctx.sendPacket(clientSession, reply);
+  }
+
+  static void syncSecondPasswordRequirement(GameHandler game, Session clientSession) {
+    if (clientSession == null) {
+      return;
+    }
+    long accountId = StagePresentationFrames.resolveDbAccountId(game, clientSession);
+    boolean required =
+        accountId > 0L
+            && new SessionValuesDao(game.ctx.database()).secondPasswordState(accountId)
+                == SessionValuesDao.SECOND_PASSWORD_STATE_CONFIGURED;
+    clientSession.secondPasswordRequired(required);
   }
 
   private static Packet legacyFramePacket(GameHandler game, Session session, int frameIndex) {
@@ -159,6 +219,9 @@ final class SessionGatewayRouter {
   }
 
   static void onListPlayers(GameHandler game, Session clientSession, Packet packet) {
+    if (rejectIfBanned(game, clientSession, "onListPlayers")) {
+      return;
+    }
     unbindActiveCharacter(game, clientSession);
     String currentAccount = clientSession.account();
     log.info(
@@ -179,7 +242,7 @@ final class SessionGatewayRouter {
             : game.ctx.characters().listByLogin(loginId);
     List<CharacterDao.Character> visibleCharacters = new java.util.ArrayList<>();
     for (CharacterDao.Character inputCharacter : characterList) {
-      if (game.ctx.characters().isDeleteExpired(loginId, inputCharacter.name())) {
+      if (game.ctx.characters().isDeleteExpiredById(inputCharacter.id())) {
         org.jfzr.game.MonsterLootSync.purgeCharacterSafely(game.ctx, inputCharacter.id());
       } else {
         visibleCharacters.add(inputCharacter);
@@ -200,14 +263,41 @@ final class SessionGatewayRouter {
     sendRoleListPreamble(game, clientSession, loginId);
 
     RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
-    for (CharacterDao.Character currentCharacter : visibleCharacters) {
-      sendCharacterListFrames(
-          game, clientSession, roleBusinessFrames, loginId, currentCharacter);
-    }
+    EquipmentSnapshot previousSnapshot = clientSession.equipmentSnapshot();
+    boolean completed = false;
+    try {
+      for (CharacterDao.Character currentCharacter : visibleCharacters) {
+        sendCharacterListFrames(
+            game, clientSession, roleBusinessFrames, loginId, currentCharacter);
+      }
 
-    sendRoleListTail(game, clientSession, loginId, visibleCharacters.isEmpty());
-    log.info("[Game] role list constructed dynamically ({} chars)", visibleCharacters.size());
-    finishRoleList(game, clientSession);
+      sendRoleListTail(game, clientSession, loginId, visibleCharacters.isEmpty());
+      log.info("[Game] role list constructed dynamically ({} chars)", visibleCharacters.size());
+      finishRoleList(game, clientSession);
+      completed = true;
+    } finally {
+      if (!completed) {
+        restoreEquipmentSnapshot(game, clientSession, previousSnapshot);
+      }
+    }
+  }
+
+  private static void restoreEquipmentSnapshot(
+      GameHandler game, Session clientSession, EquipmentSnapshot previousSnapshot) {
+    if (clientSession.characterId() <= 0) {
+      clientSession.equipmentSnapshot(null);
+      return;
+    }
+    try {
+      CharacterDao.Character localCharacter = CombatActionRouter.charOf(game, clientSession);
+      clientSession.equipmentSnapshot(
+          localCharacter == null ? null : game.ctx.equipment().snapshot(localCharacter.id()));
+    } catch (RuntimeException restoreFailure) {
+      log.warn("[Game] pushRoleList 异常后回读当前角色装备快照失败: {}", restoreFailure.getMessage());
+      boolean sameOwner =
+          previousSnapshot != null && previousSnapshot.characterId() == clientSession.characterId();
+      clientSession.equipmentSnapshot(sameOwner ? previousSnapshot : null);
+    }
   }
 
   private static void sendRoleListPreamble(
@@ -347,6 +437,9 @@ final class SessionGatewayRouter {
   }
 
   static void onRequestServerTime(GameHandler game, Session clientSession, Packet packet) {
+    if (rejectIfBanned(game, clientSession, "onRequestServerTime")) {
+      return;
+    }
     game.ctx.sendPacket(clientSession, new StageBusinessFrames(game.ctx).clock());
   }
 
@@ -361,26 +454,52 @@ final class SessionGatewayRouter {
     }
     synchronized (session.detachLock()) {
       if (persistSharedState && session.tryClaimCharacterDetach()) {
-        MonsterExperienceSync.drain(game.ctx, session);
-        persistVillageOnExit(game, session);
-        game.partyService.onDisconnect(session);
-        P12SocialService.onCharacterDisconnect(game.ctx.database(), session.characterId());
-        game.cleanupOnlineModesOnDisconnect(session);
-        org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
-            game.ctx, session.characterId(), session.dungeonRunId(), null);
+        runDetachStep("experience_drain", session, () -> MonsterExperienceSync.drain(game.ctx, session));
+        runDetachStep("persist_village", session, () -> persistVillageOnExit(game, session));
+        runDetachStep("party_disconnect", session, () -> game.partyService.onDisconnect(session));
+        runDetachStep(
+            "social_disconnect",
+            session,
+            () -> P12SocialService.onCharacterDisconnect(game.ctx.database(), session.characterId()));
+        runDetachStep("online_modes", session, () -> game.cleanupOnlineModesOnDisconnect(session));
+        runDetachStep(
+            "loot_purge",
+            session,
+            () -> org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
+                game.ctx, session.characterId(), session.dungeonRunId(), null));
       } else if (!persistSharedState && session.characterId() > 0) {
-        game.partyService.onDisconnect(session);
+        runDetachStep("party_disconnect", session, () -> game.partyService.onDisconnect(session));
       }
-      StageWarpPresence.forget(session);
+      runDetachStep("warp_presence", session, () -> StageWarpPresence.forget(session));
       if (game.villagePositions != null) {
-        game.villagePositions.forget(session);
+        runDetachStep("village_positions", session, () -> game.villagePositions.forget(session));
       }
       if (game.aoi != null) {
-        game.aoi.forget(session);
+        runDetachStep("aoi", session, () -> game.aoi.forget(session));
       }
-      session.leaveStageRoom();
-      P12CombatReports.clearState(session);
-      Phase8GameplayRouter.clearAwakeningState(session.characterId());
+      runDetachStep("leave_stage_room", session, session::leaveStageRoom);
+      runDetachStep("combat_reports", session, () -> P12CombatReports.clearState(session));
+      runDetachStep(
+          "awakening_state",
+          session,
+          () -> Phase8GameplayRouter.clearAwakeningState(session.characterId()));
+      runDetachStep(
+          "stage_entry_state",
+          session,
+          () -> StageLifecycleRouter.clearSessionEntryState(session));
+    }
+  }
+
+  private static void runDetachStep(String step, Session session, Runnable action) {
+    try {
+      action.run();
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] detach step failed step={} session={} characterId={} error={}",
+          step,
+          session.id(),
+          session.characterId(),
+          failure.getMessage());
     }
   }
 
@@ -390,7 +509,37 @@ final class SessionGatewayRouter {
     }
     synchronized (session.detachLock()) {
       detachCharacterRuntime(game, session, true);
-      SessionSelectionSync.reset(session);
+      session.characterId(-1);
+      session.playerSelected(false);
+    }
+    resetSelectionViewOnEventLoop(session);
+  }
+
+  private static void resetSelectionViewOnEventLoop(Session session) {
+    Runnable resetTask =
+        () -> {
+          synchronized (session.detachLock()) {
+            SessionSelectionSync.reset(session);
+          }
+        };
+    var channel = session.channel();
+    if (channel == null || !channel.isRegistered() || channel.eventLoop() == null) {
+      resetTask.run();
+      return;
+    }
+    var loop = channel.eventLoop();
+    if (loop.inEventLoop()) {
+      resetTask.run();
+      return;
+    }
+    try {
+      loop.execute(resetTask);
+    } catch (RejectedExecutionException rejected) {
+      log.debug(
+          "[Game] event loop rejected selection reset for session={}, running synchronously",
+          session.id(),
+          rejected);
+      resetTask.run();
     }
   }
 

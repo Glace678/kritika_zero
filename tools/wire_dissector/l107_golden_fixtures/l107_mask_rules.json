@@ -1,0 +1,3688 @@
+{
+  "schema_version": "l107.mask_rules.v1",
+  "source_catalog": "server-source/src/main/resources/p12_s2c_catalog.tsv",
+  "summary": {
+    "total_rules": 213,
+    "catalog_datetime_opcodes": 145,
+    "catalog_datetime_fields": 205,
+    "catalog_item_serial_opcodes": 3,
+    "catalog_random_opcodes": 7
+  },
+  "rules": [
+    {
+      "rule_id": "core_0xB685_SwitchChannel_C2S_sessionKey",
+      "direction": "C2S",
+      "opcode_id": 46725,
+      "opcode_hex": "0xB685",
+      "message_name": "SwitchChannel",
+      "kind": "positional_wstring",
+      "prefix_layout": [
+        "wstring",
+        "wstring"
+      ],
+      "required": true,
+      "guard": {
+        "type": "uuid_utf16le",
+        "allow_nil": false
+      },
+      "action": "zero",
+      "reason": "C2S SwitchChannel echoes dynamic 36-char UUID sessionKey backfilled from 0x706C"
+    },
+    {
+      "rule_id": "cat_0x004F_dt_CurrentServerDate_47310",
+      "direction": "S2C",
+      "opcode_id": 79,
+      "opcode_hex": "0x004F",
+      "message_name": "RequestProductList",
+      "kind": "datetime_tag",
+      "tag16": 47310,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestProductList.CurrentServerDate (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x0432_dt_ClearLimitTime_45820",
+      "direction": "S2C",
+      "opcode_id": 1074,
+      "opcode_hex": "0x0432",
+      "message_name": "SetRaidInfo",
+      "kind": "datetime_tag",
+      "tag16": 45820,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SetRaidInfo.ClearLimitTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x0474_dt_NewClearLimitTime_27806",
+      "direction": "S2C",
+      "opcode_id": 1140,
+      "opcode_hex": "0x0474",
+      "message_name": "RaidStageClear",
+      "kind": "datetime_tag",
+      "tag16": 27806,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RaidStageClear.NewClearLimitTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x0474_dt_StageStateStartTime_22719",
+      "direction": "S2C",
+      "opcode_id": 1140,
+      "opcode_hex": "0x0474",
+      "message_name": "RaidStageClear",
+      "kind": "datetime_tag",
+      "tag16": 22719,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RaidStageClear.StageStateStartTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x050D_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 1293,
+      "opcode_hex": "0x050D",
+      "message_name": "StartStageFailed",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv StartStageFailed.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x0591_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 1425,
+      "opcode_hex": "0x0591",
+      "message_name": "RequestPurchaseProduct",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestPurchaseProduct.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x074C_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 1868,
+      "opcode_hex": "0x074C",
+      "message_name": "GetAttachments",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv GetAttachments.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x082B_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 2091,
+      "opcode_hex": "0x082B",
+      "message_name": "RequestAccept",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestAccept.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x082B_dt_Joined_46026",
+      "direction": "S2C",
+      "opcode_id": 2091,
+      "opcode_hex": "0x082B",
+      "message_name": "RequestAccept",
+      "kind": "datetime_tag",
+      "tag16": 46026,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestAccept.Joined (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x082B_dt_LatestLogOutTime_10880",
+      "direction": "S2C",
+      "opcode_id": 2091,
+      "opcode_hex": "0x082B",
+      "message_name": "RequestAccept",
+      "kind": "datetime_tag",
+      "tag16": 10880,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestAccept.LatestLogOutTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x08F3_dt_LastPlayedDate_12186",
+      "direction": "S2C",
+      "opcode_id": 2291,
+      "opcode_hex": "0x08F3",
+      "message_name": "SyncMonsterWaveInfo",
+      "kind": "datetime_tag",
+      "tag16": 12186,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SyncMonsterWaveInfo.LastPlayedDate (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x0B3F_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 2879,
+      "opcode_hex": "0x0B3F",
+      "message_name": "JoinRoomResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv JoinRoomResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x0D97_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 3479,
+      "opcode_hex": "0x0D97",
+      "message_name": "RequestKick",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestKick.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x0DD6_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 3542,
+      "opcode_hex": "0x0DD6",
+      "message_name": "CreateRoomFailed",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv CreateRoomFailed.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x12A8_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 4776,
+      "opcode_hex": "0x12A8",
+      "message_name": "ChangeEquipmentGivenName",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ChangeEquipmentGivenName.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x15BC_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 5564,
+      "opcode_hex": "0x15BC",
+      "message_name": "SelectPlayer",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SelectPlayer.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x1622_dt_PenaltyExpireTime_58073",
+      "direction": "S2C",
+      "opcode_id": 5666,
+      "opcode_hex": "0x1622",
+      "message_name": "BreakMentor",
+      "kind": "datetime_tag",
+      "tag16": 58073,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv BreakMentor.PenaltyExpireTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x1724_dt_UpdateDateTime_22279",
+      "direction": "S2C",
+      "opcode_id": 5924,
+      "opcode_hex": "0x1724",
+      "message_name": "Top100DpsStageRankListResult",
+      "kind": "datetime_tag",
+      "tag16": 22279,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv Top100DpsStageRankListResult.UpdateDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x180A_dt_PvpRankUpdataTime_18285",
+      "direction": "S2C",
+      "opcode_id": 6154,
+      "opcode_hex": "0x180A",
+      "message_name": "PvpRankListResult",
+      "kind": "datetime_tag",
+      "tag16": 18285,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PvpRankListResult.PvpRankUpdataTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x186C_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 6252,
+      "opcode_hex": "0x186C",
+      "message_name": "RequestChangeGuildId",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestChangeGuildId.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x18AE_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 6318,
+      "opcode_hex": "0x18AE",
+      "message_name": "Enhance",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv Enhance.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x1A63_PasswordRandomNumber_ReturnChannelResult",
+      "direction": "S2C",
+      "opcode_id": 6755,
+      "opcode_hex": "0x1A63",
+      "message_name": "ReturnChannelResult",
+      "kind": "positional_scalar",
+      "prefix_layout": [
+        "i32",
+        "wstring",
+        "wstring",
+        "u32",
+        "bool",
+        "wstring",
+        "wstring"
+      ],
+      "width": 8,
+      "required": false,
+      "guard": {
+        "type": "fixed_scalar",
+        "width": 8
+      },
+      "action": "zero",
+      "reason": "ReturnChannelResult PasswordRandomNumber (i64) is per-session random"
+    },
+    {
+      "rule_id": "cat_0x1BC4_dt_LogoutTime_9145",
+      "direction": "S2C",
+      "opcode_id": 7108,
+      "opcode_hex": "0x1BC4",
+      "message_name": "AnswerJoinRaidRequester",
+      "kind": "datetime_tag",
+      "tag16": 9145,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv AnswerJoinRaidRequester.LogoutTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x27C8_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 10184,
+      "opcode_hex": "0x27C8",
+      "message_name": "RequestCreate",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestCreate.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x27C8_dt_ModifiedDateTimeOfNotice_50584",
+      "direction": "S2C",
+      "opcode_id": 10184,
+      "opcode_hex": "0x27C8",
+      "message_name": "RequestCreate",
+      "kind": "datetime_tag",
+      "tag16": 50584,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestCreate.ModifiedDateTimeOfNotice (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x27C8_dt_SkillExpirationTime_15121",
+      "direction": "S2C",
+      "opcode_id": 10184,
+      "opcode_hex": "0x27C8",
+      "message_name": "RequestCreate",
+      "kind": "datetime_tag",
+      "tag16": 15121,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestCreate.SkillExpirationTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x27C8_dt_WeeklyDonateWarPointTime_54120",
+      "direction": "S2C",
+      "opcode_id": 10184,
+      "opcode_hex": "0x27C8",
+      "message_name": "RequestCreate",
+      "kind": "datetime_tag",
+      "tag16": 54120,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestCreate.WeeklyDonateWarPointTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x2887_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 10375,
+      "opcode_hex": "0x2887",
+      "message_name": "RegisterProduct",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RegisterProduct.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x29A8_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 10664,
+      "opcode_hex": "0x29A8",
+      "message_name": "RequestLeave",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestLeave.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x2BF9_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 11257,
+      "opcode_hex": "0x2BF9",
+      "message_name": "StartPvp",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv StartPvp.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x2EB7_dt_CompletedTime_46619",
+      "direction": "S2C",
+      "opcode_id": 11959,
+      "opcode_hex": "0x2EB7",
+      "message_name": "OnSpecialTimeAttackChange",
+      "kind": "datetime_tag",
+      "tag16": 46619,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv OnSpecialTimeAttackChange.CompletedTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x2EB7_dt_EndTime_21771",
+      "direction": "S2C",
+      "opcode_id": 11959,
+      "opcode_hex": "0x2EB7",
+      "message_name": "OnSpecialTimeAttackChange",
+      "kind": "datetime_tag",
+      "tag16": 21771,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv OnSpecialTimeAttackChange.EndTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3105_dt_StageStateStartTime_22719",
+      "direction": "S2C",
+      "opcode_id": 12549,
+      "opcode_hex": "0x3105",
+      "message_name": "UpdateRaidStageState",
+      "kind": "datetime_tag",
+      "tag16": 22719,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv UpdateRaidStageState.StageStateStartTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x34F5_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 13557,
+      "opcode_hex": "0x34F5",
+      "message_name": "AcceptFailed",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv AcceptFailed.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x36F4_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 14068,
+      "opcode_hex": "0x36F4",
+      "message_name": "PutGoldIntoBank",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PutGoldIntoBank.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x36FF_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 14079,
+      "opcode_hex": "0x36FF",
+      "message_name": "RequestRenameResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestRenameResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x37DA_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 14298,
+      "opcode_hex": "0x37DA",
+      "message_name": "AvatarUpgrade",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv AvatarUpgrade.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x37E3_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 14307,
+      "opcode_hex": "0x37E3",
+      "message_name": "RequestInvite",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestInvite.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3869_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 14441,
+      "opcode_hex": "0x3869",
+      "message_name": "RequestJoinChannelResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestJoinChannelResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3A53_dt_ServerDateTime_17281",
+      "direction": "S2C",
+      "opcode_id": 14931,
+      "opcode_hex": "0x3A53",
+      "message_name": "RequestProductStorageList",
+      "kind": "datetime_tag",
+      "tag16": 17281,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestProductStorageList.ServerDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3B88_dt_CreatedDateTime_58343",
+      "direction": "S2C",
+      "opcode_id": 15240,
+      "opcode_hex": "0x3B88",
+      "message_name": "PartialListPlayersStaticInfo",
+      "kind": "datetime_tag",
+      "tag16": 58343,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersStaticInfo.CreatedDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3B88_dt_DeletedDateTime_42008",
+      "direction": "S2C",
+      "opcode_id": 15240,
+      "opcode_hex": "0x3B88",
+      "message_name": "PartialListPlayersStaticInfo",
+      "kind": "datetime_tag",
+      "tag16": 42008,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersStaticInfo.DeletedDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_ItemSerial_PetExplorationInfo",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "struct_field_offset",
+      "struct_tag16": 36083,
+      "struct_type16": 21775,
+      "after_header_layout": [],
+      "target_kind": "scalar",
+      "width": 8,
+      "required": false,
+      "guard": {
+        "type": "item_serial_i64",
+        "allow_zero": true
+      },
+      "action": "normalize_item_serial",
+      "reason": "PetExplorationInfo.ItemSerial (i64) normalized by base-offset sequence"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_AvatarQuickSlotCoolTime_1388",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 1388,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.AvatarQuickSlotCoolTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_BlockChatExpiration_57752",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 57752,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.BlockChatExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_BlockItemTransferExpiration_22047",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 22047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.BlockItemTransferExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_BlockSendMailExpiration_23008",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 23008,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.BlockSendMailExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_BlockStageExpiration_14849",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 14849,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.BlockStageExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_CompleteTime_6152",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 6152,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.CompleteTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_CompletedTime_46619",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 46619,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.CompletedTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_EloMatchingBlockExpiration_26839",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 26839,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.EloMatchingBlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_EndTime_21771",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 21771,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.EndTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_ExpSupportReceiveRewardTime_57457",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 57457,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.ExpSupportReceiveRewardTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_ExpireTime_14542",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 14542,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.ExpireTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_LastPenaltyTime_3618",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 3618,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.LastPenaltyTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_LastPlayTime_3130",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 3130,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.LastPlayTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_LastReceivedDailyLevelUpRewardTime_57918",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 57918,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.LastReceivedDailyLevelUpRewardTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_LastUpdateTime_50607",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 50607,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.LastUpdateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_PlayerSelectTime_40717",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 40717,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.PlayerSelectTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_PrevAttendTime_27229",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 27229,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.PrevAttendTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_ReceiveDpsStageRankRewardDateTime_8822",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 8822,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.ReceiveDpsStageRankRewardDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_ResetDaily_18282",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 18282,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.ResetDaily (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_StackKeepConnectionUpdateTime_38183",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 38183,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.StackKeepConnectionUpdateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_StartTime_45298",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 45298,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.StartTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x3D6C_dt_UpdateTime_61304",
+      "direction": "S2C",
+      "opcode_id": 15724,
+      "opcode_hex": "0x3D6C",
+      "message_name": "PartialListPlayersDynamicInfo",
+      "kind": "datetime_tag",
+      "tag16": 61304,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersDynamicInfo.UpdateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x40DF_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 16607,
+      "opcode_hex": "0x40DF",
+      "message_name": "BuyItemResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv BuyItemResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x414A_dt_AccountAttendTime_13176",
+      "direction": "S2C",
+      "opcode_id": 16714,
+      "opcode_hex": "0x414A",
+      "message_name": "CompleteAttend",
+      "kind": "datetime_tag",
+      "tag16": 13176,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv CompleteAttend.AccountAttendTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x419F_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 16799,
+      "opcode_hex": "0x419F",
+      "message_name": "NewSkillLearned",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv NewSkillLearned.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x460C_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 17932,
+      "opcode_hex": "0x460C",
+      "message_name": "UnequipItemResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv UnequipItemResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x4637_dt_Expiration_20336",
+      "direction": "S2C",
+      "opcode_id": 17975,
+      "opcode_hex": "0x4637",
+      "message_name": "UpdateMembershipExpiration",
+      "kind": "datetime_tag",
+      "tag16": 20336,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv UpdateMembershipExpiration.Expiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x487D_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 18557,
+      "opcode_hex": "0x487D",
+      "message_name": "ChangeVillage",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ChangeVillage.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x4A56_dt_CreatedDateTime_58343",
+      "direction": "S2C",
+      "opcode_id": 19030,
+      "opcode_hex": "0x4A56",
+      "message_name": "MyDpsRankListResult",
+      "kind": "datetime_tag",
+      "tag16": 58343,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv MyDpsRankListResult.CreatedDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x4BD5_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 19413,
+      "opcode_hex": "0x4BD5",
+      "message_name": "Disassembly",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv Disassembly.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x4F25_dt_Expiration_20336",
+      "direction": "S2C",
+      "opcode_id": 20261,
+      "opcode_hex": "0x4F25",
+      "message_name": "SetItemEffectPeriodResult",
+      "kind": "datetime_tag",
+      "tag16": 20336,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SetItemEffectPeriodResult.Expiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x5075_dt_ResetDaily_18282",
+      "direction": "S2C",
+      "opcode_id": 20597,
+      "opcode_hex": "0x5075",
+      "message_name": "SetRandomQuestIdTable",
+      "kind": "datetime_tag",
+      "tag16": 18282,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SetRandomQuestIdTable.ResetDaily (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x5075_dt_ServerDateTime_17281",
+      "direction": "S2C",
+      "opcode_id": 20597,
+      "opcode_hex": "0x5075",
+      "message_name": "SetRandomQuestIdTable",
+      "kind": "datetime_tag",
+      "tag16": 17281,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SetRandomQuestIdTable.ServerDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x5244_dt_ModifiedDateTimeOfNotice_50584",
+      "direction": "S2C",
+      "opcode_id": 21060,
+      "opcode_hex": "0x5244",
+      "message_name": "RequestMyGuildInfo",
+      "kind": "datetime_tag",
+      "tag16": 50584,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestMyGuildInfo.ModifiedDateTimeOfNotice (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x5244_dt_SkillExpirationTime_15121",
+      "direction": "S2C",
+      "opcode_id": 21060,
+      "opcode_hex": "0x5244",
+      "message_name": "RequestMyGuildInfo",
+      "kind": "datetime_tag",
+      "tag16": 15121,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestMyGuildInfo.SkillExpirationTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x5244_dt_WeeklyDonateWarPointTime_54120",
+      "direction": "S2C",
+      "opcode_id": 21060,
+      "opcode_hex": "0x5244",
+      "message_name": "RequestMyGuildInfo",
+      "kind": "datetime_tag",
+      "tag16": 54120,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestMyGuildInfo.WeeklyDonateWarPointTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x52BF_dt_EndTime_21771",
+      "direction": "S2C",
+      "opcode_id": 21183,
+      "opcode_hex": "0x52BF",
+      "message_name": "OnResetPreventLeaving",
+      "kind": "datetime_tag",
+      "tag16": 21771,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv OnResetPreventLeaving.EndTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x52BF_dt_StartTime_45298",
+      "direction": "S2C",
+      "opcode_id": 21183,
+      "opcode_hex": "0x52BF",
+      "message_name": "OnResetPreventLeaving",
+      "kind": "datetime_tag",
+      "tag16": 45298,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv OnResetPreventLeaving.StartTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x5380_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 21376,
+      "opcode_hex": "0x5380",
+      "message_name": "BuyProduct",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv BuyProduct.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x5584_dt_CompletedTime_46619",
+      "direction": "S2C",
+      "opcode_id": 21892,
+      "opcode_hex": "0x5584",
+      "message_name": "DailyTodoComplete",
+      "kind": "datetime_tag",
+      "tag16": 46619,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv DailyTodoComplete.CompletedTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "core_0x57B6_VipInfo_vipPointUpdateTime",
+      "direction": "S2C",
+      "opcode_id": 22454,
+      "opcode_hex": "0x57B6",
+      "message_name": "LogOn",
+      "kind": "struct_field_offset",
+      "struct_tag16": 38190,
+      "struct_type16": 5778,
+      "after_header_layout": [
+        "u32",
+        "u32",
+        "wstring"
+      ],
+      "target_kind": "wstring",
+      "canonical_char_len": 19,
+      "required": true,
+      "guard": {
+        "type": "iso_datetime_utf16le"
+      },
+      "action": "zero",
+      "reason": "LobbyAccountViews.readVip formats LocalDateTime.now() as ISO_LOCAL_DATE_TIME"
+    },
+    {
+      "rule_id": "core_0x57B6_dt_AttendTime",
+      "direction": "S2C",
+      "opcode_id": 22454,
+      "opcode_hex": "0x57B6",
+      "message_name": "LogOn",
+      "kind": "datetime_tag",
+      "tag16": 62665,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "Attendance timestamp(s) in 0x57B6 LogOn"
+    },
+    {
+      "rule_id": "core_0x57B6_dt_BlockExpiration",
+      "direction": "S2C",
+      "opcode_id": 22454,
+      "opcode_hex": "0x57B6",
+      "message_name": "LogOn",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "Account block expiration timestamp in 0x57B6 LogOn"
+    },
+    {
+      "rule_id": "core_0x57B6_dt_BlockGradeExpiration",
+      "direction": "S2C",
+      "opcode_id": 22454,
+      "opcode_hex": "0x57B6",
+      "message_name": "LogOn",
+      "kind": "datetime_tag",
+      "tag16": 19354,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "Block grade expiration timestamp in 0x57B6 LogOn"
+    },
+    {
+      "rule_id": "core_0x57B6_dt_Created",
+      "direction": "S2C",
+      "opcode_id": 22454,
+      "opcode_hex": "0x57B6",
+      "message_name": "LogOn",
+      "kind": "datetime_tag",
+      "tag16": 61994,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "Account creation timestamp in 0x57B6 LogOn"
+    },
+    {
+      "rule_id": "core_0x57B6_dt_ExpirationTime",
+      "direction": "S2C",
+      "opcode_id": 22454,
+      "opcode_hex": "0x57B6",
+      "message_name": "LogOn",
+      "kind": "datetime_tag",
+      "tag16": 38558,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "Redraw card expiration timestamp(s) in 0x57B6 LogOn"
+    },
+    {
+      "rule_id": "core_0x57B6_dt_MembershipExpiration",
+      "direction": "S2C",
+      "opcode_id": 22454,
+      "opcode_hex": "0x57B6",
+      "message_name": "LogOn",
+      "kind": "datetime_tag",
+      "tag16": 15175,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "Membership expiration timestamp in 0x57B6 LogOn"
+    },
+    {
+      "rule_id": "core_0x57B6_dt_ReturnExpiration",
+      "direction": "S2C",
+      "opcode_id": 22454,
+      "opcode_hex": "0x57B6",
+      "message_name": "LogOn",
+      "kind": "datetime_tag",
+      "tag16": 61409,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "ReturneeInfo expiration timestamp in 0x57B6 LogOn"
+    },
+    {
+      "rule_id": "core_0x57B6_dt_SecondPasswordResetDateTime",
+      "direction": "S2C",
+      "opcode_id": 22454,
+      "opcode_hex": "0x57B6",
+      "message_name": "LogOn",
+      "kind": "datetime_tag",
+      "tag16": 25565,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "Second password reset timestamp in 0x57B6 LogOn"
+    },
+    {
+      "rule_id": "cat_0x5863_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 22627,
+      "opcode_hex": "0x5863",
+      "message_name": "RequestExpand",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestExpand.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "core_0x5BC5_ServerTime",
+      "direction": "S2C",
+      "opcode_id": 23493,
+      "opcode_hex": "0x5BC5",
+      "message_name": "ConfigurationEnd_PeriodEventInfos",
+      "kind": "datetime_tag",
+      "tag16": 63730,
+      "type16": 30425,
+      "required": true,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": false
+      },
+      "action": "zero",
+      "reason": "LoginBusinessFrames.byIndex(7) emits live LobbyAccountViews.now() ServerTime"
+    },
+    {
+      "rule_id": "cat_0x5C07_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 23559,
+      "opcode_hex": "0x5C07",
+      "message_name": "_BuyGold",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv _BuyGold.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x5CA0_RandomNumber_RollDice",
+      "direction": "S2C",
+      "opcode_id": 23712,
+      "opcode_hex": "0x5CA0",
+      "message_name": "RollDice",
+      "kind": "fixed_offset",
+      "offset": 4,
+      "length": 4,
+      "guard": {
+        "type": "fixed_scalar",
+        "width": 4
+      },
+      "action": "zero",
+      "reason": "RollDice emits non-deterministic RandomNumber (u32) after Result (i32)"
+    },
+    {
+      "rule_id": "cat_0x5FA1_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 24481,
+      "opcode_hex": "0x5FA1",
+      "message_name": "CreateRoomResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv CreateRoomResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x6724_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 26404,
+      "opcode_hex": "0x6724",
+      "message_name": "TakeGoldOutOfBank",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv TakeGoldOutOfBank.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x687D_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 26749,
+      "opcode_hex": "0x687D",
+      "message_name": "BeginResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv BeginResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x6923_dt_BoostExpiredTime_22000",
+      "direction": "S2C",
+      "opcode_id": 26915,
+      "opcode_hex": "0x6923",
+      "message_name": "RequestPurchaseVipBoostResult",
+      "kind": "datetime_tag",
+      "tag16": 22000,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestPurchaseVipBoostResult.BoostExpiredTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x6A3B_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 27195,
+      "opcode_hex": "0x6A3B",
+      "message_name": "ReassignItemOption",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ReassignItemOption.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x6C97_dt_ClearLimitTime_45820",
+      "direction": "S2C",
+      "opcode_id": 27799,
+      "opcode_hex": "0x6C97",
+      "message_name": "StartRaid",
+      "kind": "datetime_tag",
+      "tag16": 45820,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv StartRaid.ClearLimitTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x6D54_RandomSeed_CreateNpc",
+      "direction": "S2C",
+      "opcode_id": 27988,
+      "opcode_hex": "0x6D54",
+      "message_name": "CreateNpc",
+      "kind": "positional_scalar",
+      "prefix_layout": [
+        "wstring",
+        "wstring",
+        "wstring",
+        "wstring",
+        "i32",
+        "i32",
+        "i32",
+        "i32",
+        "u64",
+        "u32",
+        "u64",
+        "u32"
+      ],
+      "width": 4,
+      "required": false,
+      "guard": {
+        "type": "fixed_scalar",
+        "width": 4
+      },
+      "action": "zero",
+      "reason": "CreateNpc emits non-deterministic RandomSeed (i32) after NPC vital header"
+    },
+    {
+      "rule_id": "cat_0x6E21_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 28193,
+      "opcode_hex": "0x6E21",
+      "message_name": "CreatePartyResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv CreatePartyResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x6E24_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 28196,
+      "opcode_hex": "0x6E24",
+      "message_name": "TakeItemOutOfBank",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv TakeItemOutOfBank.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "core_0x706C_AllowSwitchChannel_sessionKey",
+      "direction": "S2C",
+      "opcode_id": 28780,
+      "opcode_hex": "0x706C",
+      "message_name": "AllowSwitchChannel",
+      "kind": "positional_wstring",
+      "prefix_layout": [
+        "u32",
+        "wstring",
+        "wstring"
+      ],
+      "required": true,
+      "guard": {
+        "type": "uuid_utf16le",
+        "allow_nil": false
+      },
+      "action": "zero",
+      "reason": "AccountRegistry.issue generates random 36-char UUID sessionKey per switch"
+    },
+    {
+      "rule_id": "core_0x706C_AllowSwitchChannel_stagePort",
+      "direction": "S2C",
+      "opcode_id": 28780,
+      "opcode_hex": "0x706C",
+      "message_name": "AllowSwitchChannel",
+      "kind": "struct_field_offset",
+      "struct_tag16": 21346,
+      "struct_type16": 60227,
+      "after_header_layout": [
+        "narrow"
+      ],
+      "target_kind": "scalar",
+      "width": 2,
+      "required": false,
+      "guard": {
+        "type": "port_u16"
+      },
+      "action": "zero",
+      "reason": "Sandbox launcher allocates random free -Djfzr.port.game per isolated run"
+    },
+    {
+      "rule_id": "cat_0x71DB_dt_StartTime_45298",
+      "direction": "S2C",
+      "opcode_id": 29147,
+      "opcode_hex": "0x71DB",
+      "message_name": "RequestPvpTournamentFinalsRoomInfo",
+      "kind": "datetime_tag",
+      "tag16": 45298,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestPvpTournamentFinalsRoomInfo.StartTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7264_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 29284,
+      "opcode_hex": "0x7264",
+      "message_name": "MentorBoardPosting",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv MentorBoardPosting.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x73DA_dt_CoolDownEndTime_53438",
+      "direction": "S2C",
+      "opcode_id": 29658,
+      "opcode_hex": "0x73DA",
+      "message_name": "RegisterAppearanceChangeSlot",
+      "kind": "datetime_tag",
+      "tag16": 53438,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RegisterAppearanceChangeSlot.CoolDownEndTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x73E7_dt_LastUpdateTime_50607",
+      "direction": "S2C",
+      "opcode_id": 29671,
+      "opcode_hex": "0x73E7",
+      "message_name": "PuzzleEventInfo",
+      "kind": "datetime_tag",
+      "tag16": 50607,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PuzzleEventInfo.LastUpdateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x74DD_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 29917,
+      "opcode_hex": "0x74DD",
+      "message_name": "ResetCashOption",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ResetCashOption.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7548_dt_ResetDateTime_46958",
+      "direction": "S2C",
+      "opcode_id": 30024,
+      "opcode_hex": "0x7548",
+      "message_name": "RequestResetSecondPassword",
+      "kind": "datetime_tag",
+      "tag16": 46958,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestResetSecondPassword.ResetDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7ACE_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 31438,
+      "opcode_hex": "0x7ACE",
+      "message_name": "PutItemIntoBank",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PutItemIntoBank.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7B05_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 31493,
+      "opcode_hex": "0x7B05",
+      "message_name": "RegisterGold",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RegisterGold.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7C04_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 31748,
+      "opcode_hex": "0x7C04",
+      "message_name": "AddFriend",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv AddFriend.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7C04_dt_DeletedDateTime_42008",
+      "direction": "S2C",
+      "opcode_id": 31748,
+      "opcode_hex": "0x7C04",
+      "message_name": "AddFriend",
+      "kind": "datetime_tag",
+      "tag16": 42008,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv AddFriend.DeletedDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7D9C_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 32156,
+      "opcode_hex": "0x7D9C",
+      "message_name": "RemoveBankItem",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RemoveBankItem.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7E04_dt_CreatedDateTime_58343",
+      "direction": "S2C",
+      "opcode_id": 32260,
+      "opcode_hex": "0x7E04",
+      "message_name": "Top100DpsRankListResult",
+      "kind": "datetime_tag",
+      "tag16": 58343,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv Top100DpsRankListResult.CreatedDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7E04_dt_UpdateDateTime_22279",
+      "direction": "S2C",
+      "opcode_id": 32260,
+      "opcode_hex": "0x7E04",
+      "message_name": "Top100DpsRankListResult",
+      "kind": "datetime_tag",
+      "tag16": 22279,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv Top100DpsRankListResult.UpdateDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7E74_dt_CoolDownEndTime_53438",
+      "direction": "S2C",
+      "opcode_id": 32372,
+      "opcode_hex": "0x7E74",
+      "message_name": "ChangeAppearance",
+      "kind": "datetime_tag",
+      "tag16": 53438,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ChangeAppearance.CoolDownEndTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x7E74_dt_ExpireTime_14542",
+      "direction": "S2C",
+      "opcode_id": 32372,
+      "opcode_hex": "0x7E74",
+      "message_name": "ChangeAppearance",
+      "kind": "datetime_tag",
+      "tag16": 14542,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ChangeAppearance.ExpireTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x8055_dt_ExpirationTime_38558",
+      "direction": "S2C",
+      "opcode_id": 32853,
+      "opcode_hex": "0x8055",
+      "message_name": "SetContractResult",
+      "kind": "datetime_tag",
+      "tag16": 38558,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SetContractResult.ExpirationTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x8073_dt_UpdateDateTime_22279",
+      "direction": "S2C",
+      "opcode_id": 32883,
+      "opcode_hex": "0x8073",
+      "message_name": "MonsterWaveRankList",
+      "kind": "datetime_tag",
+      "tag16": 22279,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv MonsterWaveRankList.UpdateDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x814D_dt_RequestTime_46207",
+      "direction": "S2C",
+      "opcode_id": 33101,
+      "opcode_hex": "0x814D",
+      "message_name": "VipRankListResult",
+      "kind": "datetime_tag",
+      "tag16": 46207,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv VipRankListResult.RequestTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x8175_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 33141,
+      "opcode_hex": "0x8175",
+      "message_name": "ChangePartyInfoResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ChangePartyInfoResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x8210_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 33296,
+      "opcode_hex": "0x8210",
+      "message_name": "RequestAvatarQuickSlotExpand",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestAvatarQuickSlotExpand.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x82E7_dt_Expiration_20336",
+      "direction": "S2C",
+      "opcode_id": 33511,
+      "opcode_hex": "0x82E7",
+      "message_name": "BlockTrade",
+      "kind": "datetime_tag",
+      "tag16": 20336,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv BlockTrade.Expiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x841F_dt_ExpiredTime_60949",
+      "direction": "S2C",
+      "opcode_id": 33823,
+      "opcode_hex": "0x841F",
+      "message_name": "RequestApplyMentor",
+      "kind": "datetime_tag",
+      "tag16": 60949,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestApplyMentor.ExpiredTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x861D_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 34333,
+      "opcode_hex": "0x861D",
+      "message_name": "ApplyCashOption",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ApplyCashOption.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x8714_dt_ExpireDate_54703",
+      "direction": "S2C",
+      "opcode_id": 34580,
+      "opcode_hex": "0x8714",
+      "message_name": "DamageFontInfoChanged",
+      "kind": "datetime_tag",
+      "tag16": 54703,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv DamageFontInfoChanged.ExpireDate (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x8A17_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 35351,
+      "opcode_hex": "0x8A17",
+      "message_name": "SellItemResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SellItemResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x8A57_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 35415,
+      "opcode_hex": "0x8A57",
+      "message_name": "RequestMoveToInventory",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestMoveToInventory.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x8AA0_dt_ExpirationTime_38558",
+      "direction": "S2C",
+      "opcode_id": 35488,
+      "opcode_hex": "0x8AA0",
+      "message_name": "UpdateTitlePeriodOption",
+      "kind": "datetime_tag",
+      "tag16": 38558,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv UpdateTitlePeriodOption.ExpirationTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x9174_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 37236,
+      "opcode_hex": "0x9174",
+      "message_name": "ChangeBaseStatusResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ChangeBaseStatusResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x930F_dt_CurrentServerDate_47310",
+      "direction": "S2C",
+      "opcode_id": 37647,
+      "opcode_hex": "0x930F",
+      "message_name": "RequestMyProductList",
+      "kind": "datetime_tag",
+      "tag16": 47310,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestMyProductList.CurrentServerDate (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x9371_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 37745,
+      "opcode_hex": "0x9371",
+      "message_name": "RequestChangePR",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestChangePR.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x945D_dt_ServerTime_63730",
+      "direction": "S2C",
+      "opcode_id": 37981,
+      "opcode_hex": "0x945D",
+      "message_name": "WhoAreYou",
+      "kind": "datetime_tag",
+      "tag16": 63730,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv WhoAreYou.ServerTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "core_0x945D_WhoAreYou_ServerTime",
+      "direction": "S2C",
+      "opcode_id": 37981,
+      "opcode_hex": "0x945D",
+      "message_name": "WhoAreYou",
+      "kind": "fixed_offset",
+      "offset": 14,
+      "length": 8,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": false
+      },
+      "action": "zero",
+      "reason": "WhoAreYou handshake carries 8-byte ServerTime at fixed body offset 14"
+    },
+    {
+      "rule_id": "cat_0x962F_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 38447,
+      "opcode_hex": "0x962F",
+      "message_name": "RequestChangeMemberMemo",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestChangeMemberMemo.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x979D_dt_ServerTime_63730",
+      "direction": "S2C",
+      "opcode_id": 38813,
+      "opcode_hex": "0x979D",
+      "message_name": "DisplayCurrentTime",
+      "kind": "datetime_tag",
+      "tag16": 63730,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv DisplayCurrentTime.ServerTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x9B5E_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 39774,
+      "opcode_hex": "0x9B5E",
+      "message_name": "IdentifyResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv IdentifyResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x9E89_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 40585,
+      "opcode_hex": "0x9E89",
+      "message_name": "UseForItemResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv UseForItemResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x9F71_dt_OldSecondPasswordResetDateTime_32916",
+      "direction": "S2C",
+      "opcode_id": 40817,
+      "opcode_hex": "0x9F71",
+      "message_name": "RequestDeleteSecondPasswordByReset",
+      "kind": "datetime_tag",
+      "tag16": 32916,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestDeleteSecondPasswordByReset.OldSecondPasswordResetDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x9F96_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 40854,
+      "opcode_hex": "0x9F96",
+      "message_name": "SendPresent",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SendPresent.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x9FD5_ItemSerial_SyncExplorePet",
+      "direction": "S2C",
+      "opcode_id": 40917,
+      "opcode_hex": "0x9FD5",
+      "message_name": "SyncExplorePet",
+      "kind": "struct_field_offset",
+      "struct_tag16": 16655,
+      "struct_type16": 21775,
+      "after_header_layout": [],
+      "target_kind": "scalar",
+      "width": 8,
+      "required": true,
+      "guard": {
+        "type": "item_serial_i64",
+        "allow_zero": true
+      },
+      "action": "normalize_item_serial",
+      "reason": "SyncExplorePet Info.ItemSerial (i64) normalized by base-offset sequence"
+    },
+    {
+      "rule_id": "cat_0x9FD5_dt_CompleteTime_6152",
+      "direction": "S2C",
+      "opcode_id": 40917,
+      "opcode_hex": "0x9FD5",
+      "message_name": "SyncExplorePet",
+      "kind": "datetime_tag",
+      "tag16": 6152,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SyncExplorePet.CompleteTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xA085_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 41093,
+      "opcode_hex": "0xA085",
+      "message_name": "RequestChangeGuildMemberInfoResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestChangeGuildMemberInfoResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xA1D7_dt_UpdateTime_61304",
+      "direction": "S2C",
+      "opcode_id": 41431,
+      "opcode_hex": "0xA1D7",
+      "message_name": "GetWorldBossResult",
+      "kind": "datetime_tag",
+      "tag16": 61304,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv GetWorldBossResult.UpdateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xA7F6_dt_FirstOrderTime_20492",
+      "direction": "S2C",
+      "opcode_id": 42998,
+      "opcode_hex": "0xA7F6",
+      "message_name": "ChangeLimitedNpcShopItem",
+      "kind": "datetime_tag",
+      "tag16": 20492,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ChangeLimitedNpcShopItem.FirstOrderTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xA80C_dt_ExpiredTime_60949",
+      "direction": "S2C",
+      "opcode_id": 43020,
+      "opcode_hex": "0xA80C",
+      "message_name": "RegistMentor",
+      "kind": "datetime_tag",
+      "tag16": 60949,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RegistMentor.ExpiredTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xAE27_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 44583,
+      "opcode_hex": "0xAE27",
+      "message_name": "ChangeRoomInfoResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ChangeRoomInfoResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xB03F_PasswordRandomNumber_JoinChannelResult",
+      "direction": "S2C",
+      "opcode_id": 45119,
+      "opcode_hex": "0xB03F",
+      "message_name": "JoinChannelResult",
+      "kind": "positional_scalar",
+      "prefix_layout": [
+        "i32",
+        "wstring",
+        "wstring",
+        "u32",
+        "bool",
+        "wstring",
+        "wstring"
+      ],
+      "width": 8,
+      "required": false,
+      "guard": {
+        "type": "fixed_scalar",
+        "width": 8
+      },
+      "action": "zero",
+      "reason": "JoinChannelResult PasswordRandomNumber (i64) is per-session random"
+    },
+    {
+      "rule_id": "cat_0xB23D_dt_DpsUpdatedDateTime_64177",
+      "direction": "S2C",
+      "opcode_id": 45629,
+      "opcode_hex": "0xB23D",
+      "message_name": "KirenosTop100RankListResult",
+      "kind": "datetime_tag",
+      "tag16": 64177,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv KirenosTop100RankListResult.DpsUpdatedDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xB23D_dt_UpdateDateTime_22279",
+      "direction": "S2C",
+      "opcode_id": 45629,
+      "opcode_hex": "0xB23D",
+      "message_name": "KirenosTop100RankListResult",
+      "kind": "datetime_tag",
+      "tag16": 22279,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv KirenosTop100RankListResult.UpdateDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xB55B_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 46427,
+      "opcode_hex": "0xB55B",
+      "message_name": "CompleteQuest",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv CompleteQuest.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xB6A8_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 46760,
+      "opcode_hex": "0xB6A8",
+      "message_name": "CreateRaid",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv CreateRaid.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xB6A8_dt_ClearLimitTime_45820",
+      "direction": "S2C",
+      "opcode_id": 46760,
+      "opcode_hex": "0xB6A8",
+      "message_name": "CreateRaid",
+      "kind": "datetime_tag",
+      "tag16": 45820,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv CreateRaid.ClearLimitTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xBB4E_RandomSeed_AddBuff",
+      "direction": "S2C",
+      "opcode_id": 47950,
+      "opcode_hex": "0xBB4E",
+      "message_name": "AddBuff",
+      "kind": "fixed_offset",
+      "offset": 26,
+      "length": 4,
+      "guard": {
+        "type": "fixed_scalar",
+        "width": 4
+      },
+      "action": "zero",
+      "reason": "AddBuff emits non-deterministic RandomSeed (i32) at fixed body offset 26"
+    },
+    {
+      "rule_id": "cat_0xBBA0_dt_UpdatedTime_3243",
+      "direction": "S2C",
+      "opcode_id": 48032,
+      "opcode_hex": "0xBBA0",
+      "message_name": "SyncEventMission",
+      "kind": "datetime_tag",
+      "tag16": 3243,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SyncEventMission.UpdatedTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xBCA0_dt_ExpireDate_54703",
+      "direction": "S2C",
+      "opcode_id": 48288,
+      "opcode_hex": "0xBCA0",
+      "message_name": "TotalMentoringInfoChange",
+      "kind": "datetime_tag",
+      "tag16": 54703,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv TotalMentoringInfoChange.ExpireDate (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xBCA0_dt_ExpiredTime_60949",
+      "direction": "S2C",
+      "opcode_id": 48288,
+      "opcode_hex": "0xBCA0",
+      "message_name": "TotalMentoringInfoChange",
+      "kind": "datetime_tag",
+      "tag16": 60949,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv TotalMentoringInfoChange.ExpiredTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xBCA0_dt_GraduateDateTime_4521",
+      "direction": "S2C",
+      "opcode_id": 48288,
+      "opcode_hex": "0xBCA0",
+      "message_name": "TotalMentoringInfoChange",
+      "kind": "datetime_tag",
+      "tag16": 4521,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv TotalMentoringInfoChange.GraduateDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xBCA0_dt_PenaltyExpireDateTime_45544",
+      "direction": "S2C",
+      "opcode_id": 48288,
+      "opcode_hex": "0xBCA0",
+      "message_name": "TotalMentoringInfoChange",
+      "kind": "datetime_tag",
+      "tag16": 45544,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv TotalMentoringInfoChange.PenaltyExpireDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xBF8A_PasswordRandomNumber_SwitchChannel",
+      "direction": "S2C",
+      "opcode_id": 49034,
+      "opcode_hex": "0xBF8A",
+      "message_name": "SwitchChannel",
+      "kind": "positional_scalar",
+      "prefix_layout": [
+        "i32",
+        "wstring",
+        "wstring",
+        "u32",
+        "bool",
+        "wstring",
+        "wstring"
+      ],
+      "width": 8,
+      "required": false,
+      "guard": {
+        "type": "fixed_scalar",
+        "width": 8
+      },
+      "action": "zero",
+      "reason": "SwitchChannel PasswordRandomNumber (i64) is per-session random"
+    },
+    {
+      "rule_id": "cat_0xC044_dt_ResetTime_64351",
+      "direction": "S2C",
+      "opcode_id": 49220,
+      "opcode_hex": "0xC044",
+      "message_name": "ResetRankInfo",
+      "kind": "datetime_tag",
+      "tag16": 64351,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ResetRankInfo.ResetTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xC562_dt_UpdateTime_61304",
+      "direction": "S2C",
+      "opcode_id": 50530,
+      "opcode_hex": "0xC562",
+      "message_name": "RerollAffixBoard",
+      "kind": "datetime_tag",
+      "tag16": 61304,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RerollAffixBoard.UpdateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xC809_dt_DpsUpdatedDateTime_64177",
+      "direction": "S2C",
+      "opcode_id": 51209,
+      "opcode_hex": "0xC809",
+      "message_name": "KirenosMyRankListResult",
+      "kind": "datetime_tag",
+      "tag16": 64177,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv KirenosMyRankListResult.DpsUpdatedDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xC811_dt_StartTime_45298",
+      "direction": "S2C",
+      "opcode_id": 51217,
+      "opcode_hex": "0xC811",
+      "message_name": "OnPreventLeavingChange",
+      "kind": "datetime_tag",
+      "tag16": 45298,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv OnPreventLeavingChange.StartTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xC854_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 51284,
+      "opcode_hex": "0xC854",
+      "message_name": "Upgrade",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv Upgrade.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xC8AD_ItemSerial_PickUpItem",
+      "direction": "S2C",
+      "opcode_id": 51373,
+      "opcode_hex": "0xC8AD",
+      "message_name": "PickUpItem",
+      "kind": "fixed_offset",
+      "offset": 0,
+      "length": 4,
+      "guard": {
+        "type": "item_serial_i32",
+        "allow_zero": true
+      },
+      "action": "normalize_item_serial",
+      "reason": "PickUpItem leading ItemSerial (i32) normalized by base-offset sequence"
+    },
+    {
+      "rule_id": "cat_0xC989_dt_LogoutTime_9145",
+      "direction": "S2C",
+      "opcode_id": 51593,
+      "opcode_hex": "0xC989",
+      "message_name": "AnswerJoinRaid",
+      "kind": "datetime_tag",
+      "tag16": 9145,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv AnswerJoinRaid.LogoutTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xCA37_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 51767,
+      "opcode_hex": "0xCA37",
+      "message_name": "ResponseAddFriend",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ResponseAddFriend.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xCA37_dt_LastUpdateDate_25232",
+      "direction": "S2C",
+      "opcode_id": 51767,
+      "opcode_hex": "0xCA37",
+      "message_name": "ResponseAddFriend",
+      "kind": "datetime_tag",
+      "tag16": 25232,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ResponseAddFriend.LastUpdateDate (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xCA37_dt_PresentSendDateTime_26403",
+      "direction": "S2C",
+      "opcode_id": 51767,
+      "opcode_hex": "0xCA37",
+      "message_name": "ResponseAddFriend",
+      "kind": "datetime_tag",
+      "tag16": 26403,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ResponseAddFriend.PresentSendDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xCB66_dt_SendDate_47992",
+      "direction": "S2C",
+      "opcode_id": 52070,
+      "opcode_hex": "0xCB66",
+      "message_name": "MailContents",
+      "kind": "datetime_tag",
+      "tag16": 47992,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv MailContents.SendDate (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xCD5F_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 52575,
+      "opcode_hex": "0xCD5F",
+      "message_name": "EquipItemResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv EquipItemResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xCE79_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 52857,
+      "opcode_hex": "0xCE79",
+      "message_name": "EditRaid",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv EditRaid.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xCEF6_dt_LastReceivedDailyLevelUpRewardTime_57918",
+      "direction": "S2C",
+      "opcode_id": 52982,
+      "opcode_hex": "0xCEF6",
+      "message_name": "RequestLevelUpDailyReward",
+      "kind": "datetime_tag",
+      "tag16": 57918,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestLevelUpDailyReward.LastReceivedDailyLevelUpRewardTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xD2B4_dt_UpdateDateTime_22279",
+      "direction": "S2C",
+      "opcode_id": 53940,
+      "opcode_hex": "0xD2B4",
+      "message_name": "ArenaRankList",
+      "kind": "datetime_tag",
+      "tag16": 22279,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ArenaRankList.UpdateDateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xD2E4_dt_UpdateTime_61304",
+      "direction": "S2C",
+      "opcode_id": 53988,
+      "opcode_hex": "0xD2E4",
+      "message_name": "FixAffixBoard",
+      "kind": "datetime_tag",
+      "tag16": 61304,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv FixAffixBoard.UpdateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xD471_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 54385,
+      "opcode_hex": "0xD471",
+      "message_name": "UnsealResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv UnsealResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xD7A8_dt_NewClearLimitTime_27806",
+      "direction": "S2C",
+      "opcode_id": 55208,
+      "opcode_hex": "0xD7A8",
+      "message_name": "RaidStageFail",
+      "kind": "datetime_tag",
+      "tag16": 27806,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RaidStageFail.NewClearLimitTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xD82A_dt_Joined_46026",
+      "direction": "S2C",
+      "opcode_id": 55338,
+      "opcode_hex": "0xD82A",
+      "message_name": "MemberAdded",
+      "kind": "datetime_tag",
+      "tag16": 46026,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv MemberAdded.Joined (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xD82A_dt_LatestLogOutTime_10880",
+      "direction": "S2C",
+      "opcode_id": 55338,
+      "opcode_hex": "0xD82A",
+      "message_name": "MemberAdded",
+      "kind": "datetime_tag",
+      "tag16": 10880,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv MemberAdded.LatestLogOutTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xD8C9_dt_UpdatedTime_3243",
+      "direction": "S2C",
+      "opcode_id": 55497,
+      "opcode_hex": "0xD8C9",
+      "message_name": "GuildExpeditionStageTopRecordListResult",
+      "kind": "datetime_tag",
+      "tag16": 3243,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv GuildExpeditionStageTopRecordListResult.UpdatedTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xDAAF_dt_LastPenaltyTime_3618",
+      "direction": "S2C",
+      "opcode_id": 55983,
+      "opcode_hex": "0xDAAF",
+      "message_name": "SyncArenaInfo",
+      "kind": "datetime_tag",
+      "tag16": 3618,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SyncArenaInfo.LastPenaltyTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xDAAF_dt_LastPlayTime_3130",
+      "direction": "S2C",
+      "opcode_id": 55983,
+      "opcode_hex": "0xDAAF",
+      "message_name": "SyncArenaInfo",
+      "kind": "datetime_tag",
+      "tag16": 3130,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SyncArenaInfo.LastPlayTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xDE1C_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 56860,
+      "opcode_hex": "0xDE1C",
+      "message_name": "AcceptQuestResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv AcceptQuestResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xE0D1_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 57553,
+      "opcode_hex": "0xE0D1",
+      "message_name": "MailRemove",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv MailRemove.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xE5EA_dt_CoolDownEndTime_53438",
+      "direction": "S2C",
+      "opcode_id": 58858,
+      "opcode_hex": "0xE5EA",
+      "message_name": "RegisterAppearanceChangeSlotByUseItem",
+      "kind": "datetime_tag",
+      "tag16": 53438,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RegisterAppearanceChangeSlotByUseItem.CoolDownEndTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xE5EA_dt_ExpireTime_14542",
+      "direction": "S2C",
+      "opcode_id": 58858,
+      "opcode_hex": "0xE5EA",
+      "message_name": "RegisterAppearanceChangeSlotByUseItem",
+      "kind": "datetime_tag",
+      "tag16": 14542,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RegisterAppearanceChangeSlotByUseItem.ExpireTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xE628_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 58920,
+      "opcode_hex": "0xE628",
+      "message_name": "MailSend",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv MailSend.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xE727_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 59175,
+      "opcode_hex": "0xE727",
+      "message_name": "OpenItemPackageResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv OpenItemPackageResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xE876_dt_LastUpdateTime_50607",
+      "direction": "S2C",
+      "opcode_id": 59510,
+      "opcode_hex": "0xE876",
+      "message_name": "SyncLuckyLanternInfo",
+      "kind": "datetime_tag",
+      "tag16": 50607,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SyncLuckyLanternInfo.LastUpdateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xE8C4_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 59588,
+      "opcode_hex": "0xE8C4",
+      "message_name": "RequestChangeNotice",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestChangeNotice.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xE96B_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 59755,
+      "opcode_hex": "0xE96B",
+      "message_name": "RequestJoin",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestJoin.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xE9DF_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 59871,
+      "opcode_hex": "0xE9DF",
+      "message_name": "RequestExpandSoul",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestExpandSoul.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xEB45_dt_ServerTime_63730",
+      "direction": "S2C",
+      "opcode_id": 60229,
+      "opcode_hex": "0xEB45",
+      "message_name": "SetServerTime",
+      "kind": "datetime_tag",
+      "tag16": 63730,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SetServerTime.ServerTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xEE32_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 60978,
+      "opcode_hex": "0xEE32",
+      "message_name": "DeleteFriend",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv DeleteFriend.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xF363_dt_LastUpdateDate_25232",
+      "direction": "S2C",
+      "opcode_id": 62307,
+      "opcode_hex": "0xF363",
+      "message_name": "PartialListPlayersFriends",
+      "kind": "datetime_tag",
+      "tag16": 25232,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv PartialListPlayersFriends.LastUpdateDate (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "core_0xF6BC_ServerTime",
+      "direction": "S2C",
+      "opcode_id": 63164,
+      "opcode_hex": "0xF6BC",
+      "message_name": "ConfigurationEnd_EventNoticeInfos",
+      "kind": "datetime_tag",
+      "tag16": 63730,
+      "type16": 30425,
+      "required": true,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": false
+      },
+      "action": "zero",
+      "reason": "LoginBusinessFrames.byIndex(9) emits live LobbyAccountViews.now() ServerTime"
+    },
+    {
+      "rule_id": "cat_0xF95E_dt_SeasonExpiry_34328",
+      "direction": "S2C",
+      "opcode_id": 63838,
+      "opcode_hex": "0xF95E",
+      "message_name": "SyncBattlePass",
+      "kind": "datetime_tag",
+      "tag16": 34328,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SyncBattlePass.SeasonExpiry (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xF970_dt_ReturnExpiration_61409",
+      "direction": "S2C",
+      "opcode_id": 63856,
+      "opcode_hex": "0xF970",
+      "message_name": "OnAccountChangeReturneeInfo",
+      "kind": "datetime_tag",
+      "tag16": 61409,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv OnAccountChangeReturneeInfo.ReturnExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xFA8B_dt_LogoutTime_9145",
+      "direction": "S2C",
+      "opcode_id": 64139,
+      "opcode_hex": "0xFA8B",
+      "message_name": "NotifyDelayRaidMemberInfo",
+      "kind": "datetime_tag",
+      "tag16": 9145,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv NotifyDelayRaidMemberInfo.LogoutTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xFA99_dt_ExpirationTime_38558",
+      "direction": "S2C",
+      "opcode_id": 64153,
+      "opcode_hex": "0xFA99",
+      "message_name": "ExtendGuildSkillExpiration",
+      "kind": "datetime_tag",
+      "tag16": 38558,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ExtendGuildSkillExpiration.ExpirationTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xFB9B_dt_StageStateStartTime_22719",
+      "direction": "S2C",
+      "opcode_id": 64411,
+      "opcode_hex": "0xFB9B",
+      "message_name": "UpdateAllRaidStageState",
+      "kind": "datetime_tag",
+      "tag16": 22719,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv UpdateAllRaidStageState.StageStateStartTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xFBCE_dt_BlockExpiration_38047",
+      "direction": "S2C",
+      "opcode_id": 64462,
+      "opcode_hex": "0xFBCE",
+      "message_name": "ItemRemoveResult",
+      "kind": "datetime_tag",
+      "tag16": 38047,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv ItemRemoveResult.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xFD7D_dt_LogoutTime_9145",
+      "direction": "S2C",
+      "opcode_id": 64893,
+      "opcode_hex": "0xFD7D",
+      "message_name": "LeaveRaid",
+      "kind": "datetime_tag",
+      "tag16": 9145,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv LeaveRaid.LogoutTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0xFE88_dt_LastUpdateTime_50607",
+      "direction": "S2C",
+      "opcode_id": 65160,
+      "opcode_hex": "0xFE88",
+      "message_name": "SyncAccountInfo",
+      "kind": "datetime_tag",
+      "tag16": 50607,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv SyncAccountInfo.LastUpdateTime (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "core_0xFF7A_ServerTime",
+      "direction": "S2C",
+      "opcode_id": 65402,
+      "opcode_hex": "0xFF7A",
+      "message_name": "ConfigurationEnd_EventInfos",
+      "kind": "datetime_tag",
+      "tag16": 63730,
+      "type16": 30425,
+      "required": true,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": false
+      },
+      "action": "zero",
+      "reason": "LoginBusinessFrames.byIndex(5) emits live LobbyAccountViews.now() ServerTime"
+    }
+  ]
+}

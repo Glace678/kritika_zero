@@ -74,7 +74,7 @@ public final class Phase18PetClockProof {
     var solo = SoloBalance.from(new Properties());
     try (var db = new Database(file.toString(), solo)) {
       seed(db);
-      System.clearProperty(StockPetExpeditions.CLOCK);
+      System.setProperty(StockPetExpeditions.CLOCK, "off");
       var before = new Phase9Endgame(db, 101, args[1], FIXED);
       before.explore(1, 0);
       check(ready(db, 101) == START + 600);
@@ -84,6 +84,8 @@ public final class Phase18PetClockProof {
       check(ready(db, 202) == START + 72_000 && ready(db, 101) == START + 600);
       rejectBeforeReady(nativeGame);
       check(ready(db, 202) == START + 72_000 && gold(db) == 300);
+    } finally {
+      System.clearProperty(StockPetExpeditions.CLOCK);
     }
     try (var reopened = new Database(file.toString(), solo)) {
       check(ready(reopened, 101) == START + 600 && ready(reopened, 202) == START + 72_000);

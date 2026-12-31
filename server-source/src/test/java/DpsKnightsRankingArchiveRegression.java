@@ -7,17 +7,25 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.LocalDate;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.DailyTimer;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.RankingPersistenceService;
+import org.jfzr.session.Session;
 
 public final class DpsKnightsRankingArchiveRegression {
   private static int assertions;
@@ -37,6 +45,8 @@ public final class DpsKnightsRankingArchiveRegression {
       verifyKirenosRoutes(dao);
       verifyArchiveAndPastRoutes(dao);
       verifyCombatReportDelegation(dao);
+      verifyProductionUplinkAndDailyArchiveE2E(db, dao);
+      verifyConcurrentThrottleSafety(dao);
       System.out.println("{\"dpsKnightsArchiveAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       RankingPersistenceService.resetCombatReportThrottleForTest();
@@ -312,6 +322,111 @@ public final class DpsKnightsRankingArchiveRegression {
     var afterZeroTime = RankingPersistenceService.dpsLeaderboard(dao, "COMBAT_TEST", 10);
     check(afterZeroTime.get(0).clearTimeMs() == 28_000L && afterZeroTime.get(0).overcome(),
         "zero clear_time_ms did not overwrite positive clear_time_ms");
+  }
+
+  private static void verifyProductionUplinkAndDailyArchiveE2E(Database db, P12WaveStateDao dao)
+      throws Exception {
+    RankingPersistenceService.resetCombatReportThrottleForTest();
+    try (Connection conn = db.open(); Statement stmt = conn.createStatement()) {
+      stmt.execute("INSERT OR REPLACE INTO game_character VALUES(8801,'UplinkHero',2,88)");
+      stmt.execute("INSERT OR REPLACE INTO game_character VALUES(8802,'KnightUplink',3,90)");
+    }
+
+    // 1. Normal stage OP_UPDATE_DPS -> populates both GLOBAL (0xDBB2/0x0492) and stage (0x26F3/0x21C4)
+    Session normalSession = new Session("dps-e2e-normal", null, null);
+    normalSession.characterId(8801);
+    normalSession.account("UplinkHero");
+    normalSession.currentStage("STAGE_E2E_01");
+    normalSession.dungeonDifficulty(5);
+    byte[] normalBody = new PacketWriter()
+        .u64(3_500_000L)
+        .u32(Float.floatToRawIntBits(10.0F))
+        .toByteArray();
+    check(
+        P12CombatReports.handle(db, normalSession, new Packet(P12CombatReports.OP_UPDATE_DPS, normalBody), null, null),
+        "OP_UPDATE_DPS normal stage handled");
+
+    Map<String, Object> globalMy = dispatchAndEncode(
+        dao, 8801, RankingPersistenceService.OP_MY_DPS, new PacketWriter().u32(0).toByteArray());
+    check(Long.valueOf(350_000L).equals(globalMy.get("Dps"))
+        && ((Long) globalMy.get("RankNumber")) > 0L,
+        "0x0492 reflects OP_UPDATE_DPS GLOBAL write");
+
+    byte[] stageReq = new PacketWriter()
+        .u32(0)
+        .bytes(RoleListBuilder.wstr("STAGE_E2E_01"))
+        .u32(1)
+        .toByteArray();
+    Map<String, Object> stageTop = dispatchAndEncode(
+        dao, 8801, RankingPersistenceService.OP_TOP100_DPS_STAGE, stageReq);
+    check(arraySize(stageTop.get("RankList")) == 1
+        && Long.valueOf(350_000L).equals(stageTop.get("DpsInStage")),
+        "0x26F3 reflects OP_UPDATE_DPS single-stage write");
+
+    // 2. Kirenos stage OP_UPDATE_DPS -> populates KIRENOS (0x9F43/0xA521)
+    Session kirenosSession = new Session("dps-e2e-kirenos", null, null);
+    kirenosSession.characterId(8802);
+    kirenosSession.account("KnightUplink");
+    kirenosSession.currentStage("Kirenos_Trial_01");
+    kirenosSession.dungeonDifficulty(4);
+    byte[] kirenosBody = new PacketWriter()
+        .u64(9_500_000L)
+        .u32(Float.floatToRawIntBits(10.0F))
+        .toByteArray();
+    check(
+        P12CombatReports.handle(db, kirenosSession, new Packet(P12CombatReports.OP_UPDATE_DPS, kirenosBody), null, null),
+        "OP_UPDATE_DPS kirenos stage handled");
+
+    Map<String, Object> kirenosMy = dispatchAndEncode(
+        dao, 8802, RankingPersistenceService.OP_KIRENOS_MY, new byte[0]);
+    check(Long.valueOf(950_000L).equals(kirenosMy.get("KnightsDps"))
+        && Long.valueOf(1L).equals(kirenosMy.get("RankNumber")),
+        "0xA521 reflects OP_UPDATE_DPS KIRENOS write at rank 1");
+
+    // 3. Weekly archive via DailyTimer -> readable via 0xEDAE and 0xB8FA
+    int archived = DailyTimer.archiveSeasonForBusinessDay(db, LocalDate.of(2026, 12, 20));
+    check(archived > 0, "DailyTimer.archiveSeasonForBusinessDay archived CURRENT rows");
+    byte[] pastReq = new PacketWriter()
+        .bytes(RoleListBuilder.wstr("2026-W51"))
+        .u32(1)
+        .toByteArray();
+    Map<String, Object> pastGlobal = dispatchAndEncode(
+        dao, 8801, RankingPersistenceService.OP_PAST_DPS, pastReq);
+    check(arraySize(pastGlobal.get("Ranks")) > 0, "0xEDAE reads DailyTimer archived 2026-W51");
+    Map<String, Object> pastKirenos = dispatchAndEncode(
+        dao, 8802, RankingPersistenceService.OP_KIRENOS_PAST, pastReq);
+    check(arraySize(pastKirenos.get("Ranks")) > 0, "0xB8FA reads DailyTimer archived 2026-W51");
+  }
+
+  private static void verifyConcurrentThrottleSafety(P12WaveStateDao dao) throws Exception {
+    RankingPersistenceService.resetCombatReportThrottleForTest();
+    int threads = 8;
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    CountDownLatch done = new CountDownLatch(threads);
+    AtomicInteger accepted = new AtomicInteger();
+    AtomicInteger errors = new AtomicInteger();
+    for (int i = 0; i < threads; i++) {
+      final long dps = 50_000L + i * 1_000L;
+      pool.submit(() -> {
+        try {
+          start.await();
+          if (RankingPersistenceService.recordDpsFromCombatReport(
+              dao, null, 7701, "CONCURRENT_STAGE", dps, 15_000L, false, 9_000_000L, 1_000L)) {
+            accepted.incrementAndGet();
+          }
+        } catch (Throwable ex) {
+          errors.incrementAndGet();
+        } finally {
+          done.countDown();
+        }
+      });
+    }
+    start.countDown();
+    done.await();
+    pool.shutdownNow();
+    check(errors.get() == 0, "concurrent combat report throttle throws zero exceptions");
+    check(accepted.get() == 1, "concurrent combat report throttle allows exactly 1 write, got " + accepted.get());
   }
 
   private static Map<String, Object> dispatchAndEncode(

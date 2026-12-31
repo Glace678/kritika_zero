@@ -1,4 +1,4 @@
-// 【模块职责】只读查询角色在拍卖、点券、交易与未领邮件中的在途托管状态。
+// 【模块职责】只读查询角色在拍卖、点券、交易、未领邮件与个人银行中的在途托管状态。
 // 【上游入口与下游输出】供角色生命周期删角校验或运维审计调用；传入现有事务连接，返回在途来源列表。
 // 【线程模型与不变量】严格只读、不吞异常、不开启额外事务，依赖调用方连接保证一致性快照。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增托管表时同步补充检查项，并运行 PhaseDEconomyRegression。
@@ -13,7 +13,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-/** Read-only escrow occupancy guard across auction, cash exchange, bilateral trade, and mail. */
+/**
+ * Read-only escrow occupancy guard across auction, cash exchange, bilateral trade, mail, and
+ * personal bank.
+ */
 public final class EscrowGuard {
   private EscrowGuard() {}
 
@@ -21,8 +24,27 @@ public final class EscrowGuard {
     return !listActiveEscrowSources(conn, characterId).isEmpty();
   }
 
+  public static boolean hasActiveNonMailEscrow(Connection conn, long characterId)
+      throws SQLException {
+    return !listActiveNonMailEscrowSources(conn, characterId).isEmpty();
+  }
+
+  public static List<String> listActiveNonMailEscrowSources(Connection conn, long characterId)
+      throws SQLException {
+    return List.copyOf(collectActiveNonMailEscrowSources(conn, characterId));
+  }
+
   public static List<String> listActiveEscrowSources(Connection conn, long characterId)
       throws SQLException {
+    var sources = collectActiveNonMailEscrowSources(conn, characterId);
+    if (hasUnclaimedAssetMail(conn, characterId)) {
+      sources.add("track2_mail");
+    }
+    return List.copyOf(sources);
+  }
+
+  private static List<String> collectActiveNonMailEscrowSources(
+      Connection conn, long characterId) throws SQLException {
     Objects.requireNonNull(conn, "connection");
     if (characterId <= 0L) {
       throw new IllegalArgumentException("Invalid character id: " + characterId);
@@ -55,10 +77,32 @@ public final class EscrowGuard {
     checkSingleKey(conn, "trade_escrow_currency",
         "SELECT 1 FROM trade_escrow_currency WHERE owner_id=? AND state='HELD' LIMIT 1",
         characterId, sources);
-    if (hasUnclaimedAssetMail(conn, characterId)) {
-      sources.add("track2_mail");
+    if (hasActiveP12TradeEscrow(conn, characterId)) {
+      sources.add("p12_trade_escrow");
     }
+    checkSingleKey(conn, "p8_bank_account",
+        "SELECT 1 FROM p8_bank_account WHERE owner_id=? AND category=0 AND gold>0 LIMIT 1",
+        characterId, sources);
+    checkSingleKey(conn, "p8_bank_item",
+        "SELECT 1 FROM p8_bank_item WHERE owner_id=? AND category=0 LIMIT 1",
+        characterId, sources);
     return List.copyOf(sources);
+  }
+
+  private static boolean hasActiveP12TradeEscrow(Connection conn, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_trade_escrow")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM p12_trade_escrow WHERE (initiator_id=? OR partner_id=?) "
+        + "AND state NOT IN ('COMMITTED','ROLLED_BACK','CONSERVATION_ERROR') LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, characterId);
+      stmt.setLong(2, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   private static void checkSingleKey(

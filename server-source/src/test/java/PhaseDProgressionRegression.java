@@ -22,6 +22,8 @@ import org.jfzr.economy.DisassembleService;
 import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.RepairAndOptionService;
 import org.jfzr.economy.SalvageFormulas;
+import org.jfzr.economy.zenith.ReforgeCatalystJournal;
+import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.ProgressionRewardGrantor;
 import org.jfzr.game.EnhanceSync;
@@ -89,7 +91,10 @@ public final class PhaseDProgressionRegression {
         + "(7,'Event_Bind_ProtectScroll','CONSUME_TAB',99,0,'RARE',0.0,'','40','','0','0',''),"
         + "(8,'Material_Ore','MATERIAL_TAB',99,0,'LOW',0.0,'','10','','0','0',''),"
         + "(9,'Sword_NoEnhance','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','','0','0','false'),"
-        + "(10,'Cheap_Potion','CONSUME_TAB',99,0,'LOW',0.0,'','1','','0','0','')");
+        + "(10,'Cheap_Potion','CONSUME_TAB',99,0,'LOW',0.0,'','1','','0','0',''),"
+        + "(12,'Cash_Enhance_DestroyShiled_Rune','CONSUME_TAB',99,0,'RARE',0.0,'','40','','0','0',''),"
+        + "(13,'GoldRune','CONSUME_TAB',99,0,'LEGENDARY',0.0,'','49','','0','0',''),"
+        + "(14,'WhiteRune','CONSUME_TAB',99,0,'LOW',0.0,'','49','','0','0','')");
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
         + "(10,1,0,0,5001,0,'Sword_Test',1,'RARE',100.0,1,0,0,11),"
         + "(11,1,1,1,5002,0,'Enchant_Attack_Rare',2,'RARE',0.0,2,0,1,0),"
@@ -249,7 +254,7 @@ public final class PhaseDProgressionRegression {
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
         + "(118,1,7,7,5021,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,3,0,3,0),"
         + "(119,1,8,8,5022,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,3,0),"
-        + "(120,1,9,9,5023,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
+        + "(120,1,9,9,5023,0,'Cash_Enhance_DestroyShiled_Rune',12,'RARE',0.0,2,0,1,0),"
         + "(121,1,9,9,5024,0,'Material_Ore',8,'LOW',0.0,4,0,3,0),"
         + "(122,1,10,10,5025,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,4,0),"
         + "(123,1,11,11,5026,0,'Event_Bind_GoldRune',6,'LEGENDARY',0.0,2,0,4,0)");
@@ -275,8 +280,8 @@ public final class PhaseDProgressionRegression {
     check(!materialTabStone.attempt().improved() && materialTabStone.protectedApplied()
         && materialTabStone.attempt().materialTab() == 3
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 4
-        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1,
-        "stone in MATERIAL_TAB (tab=3) must work in rune enhance consistently with EnhanceService");
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 2,
+        "stone in MATERIAL_TAB (tab=3) must work in rune enhance consistently with EnhanceService (solo keeps protection scroll)");
     exec(db, "UPDATE character_inventory SET stack_count=2 WHERE id=120");
     goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
     expectIllegalArg(() -> applyUnchecked(db, 4, "Event_Bind_EnhanceStone", Map.of(4, 1), false),
@@ -293,9 +298,9 @@ public final class PhaseDProgressionRegression {
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(9, 1), true, new FixedRng(9999), List.of());
     check(!officialFuse.attempt().improved() && officialFuse.protectedApplied()
         && !officialFuse.downgraded() && officialFuse.bonusBps() == 0
-        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 1
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 2
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=121") == 4,
-        "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot");
+        "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot or wasting scroll in solo mode");
     testAvatarAndQuestStoneAndStackBounds(db);
     exec(db, "DELETE FROM character_inventory WHERE id IN (118,119,120,121,122,123)");
   }
@@ -392,11 +397,11 @@ public final class PhaseDProgressionRegression {
 
   private static void testRuneCapAndProtectLimit(Database db) throws Exception {
     exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES"
-        + "(201,1,20,20,5101,0,'GoldRune',6,'LEGENDARY',0.0,10,0,1,0),"
-        + "(202,1,21,21,5102,0,'WhiteRune',6,'LOW',0.0,12,0,1,0),"
+        + "(201,1,20,20,5101,0,'GoldRune',13,'LEGENDARY',0.0,10,0,1,0),"
+        + "(202,1,21,21,5102,0,'WhiteRune',14,'LOW',0.0,12,0,1,0),"
         + "(203,1,22,22,5103,0,'Event_Bind_ProtectScroll',7,'RARE',0.0,5,0,1,0),"
-        + "(204,1,23,23,5104,0,'Cash_Enhance_DestroyShiled_Rune',7,'RARE',0.0,2,0,1,0),"
-        + "(205,1,24,24,5105,0,'GoldRune',6,'LEGENDARY',0.0,2147483647,0,1,0)");
+        + "(204,1,23,23,5104,0,'Cash_Enhance_DestroyShiled_Rune',12,'RARE',0.0,2,0,1,0),"
+        + "(205,1,24,24,5105,0,'GoldRune',13,'LEGENDARY',0.0,2147483647,0,1,0)");
     long prevLevel = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10");
     exec(db, "UPDATE character_inventory SET enhance_level=19 WHERE id=10");
     long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
@@ -431,8 +436,8 @@ public final class PhaseDProgressionRegression {
         && !validCombined.downgraded()
         && validCombined.attempt().level() == 19
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == 9
-        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=203") == 4,
-        "1x GoldRune + 1x ProtectScroll must succeed and consume exactly 1 of each");
+        && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=203") == 5,
+        "1x GoldRune + 1x ProtectScroll in solo mode consumes GoldRune and preserves ProtectScroll");
 
     exec(db, "UPDATE character_inventory SET enhance_level=" + prevLevel + " WHERE id=10");
     exec(db, "DELETE FROM character_inventory WHERE id IN (201,202,203,204,205)");
@@ -593,11 +598,12 @@ public final class PhaseDProgressionRegression {
         """);
     check(actualRunes == ledgerRunes, "gold rune balance_after matches stack_count");
     long actualProt = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16");
-    long ledgerProt = queryLong(db, """
-        SELECT balance_after FROM economy_double_entry_journal
-        WHERE asset_type='ITEM:Event_Bind_ProtectScroll' AND side=-1 ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+    long protJournalRows = queryLong(db, """
+        SELECT COUNT(*) FROM economy_double_entry_journal
+        WHERE asset_type='ITEM:Event_Bind_ProtectScroll'
         """);
-    check(actualProt == ledgerProt, "protect scroll balance_after matches stack_count");
+    check(actualProt == 5 && protJournalRows == 0,
+        "solo mode must neither deduct protect scroll nor record a protect scroll journal debit");
   }
 
   private static void verifyDuplicateUidRejected(Database db) throws Exception {
@@ -831,7 +837,7 @@ public final class PhaseDProgressionRegression {
             .equals(ovDenied.get("Result"))
         && !ovDenied.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
         "battle-pass rejects unlocked grade before server entitlement");
-    stateDao.grantEntitlement(1, "battle_pass:phase_d", 1, 0L);
+    stateDao.grantEntitlement(1, "battle_pass:S1:phase_d", 1, System.currentTimeMillis() + 3_600_000L);
     org.jfzr.feature.BattlePassRewardService.unlockGrade(
         stateDao, 1, org.jfzr.feature.BattlePassRewardService.DEFAULT_SEASON, 2, true);
     org.jfzr.feature.BattlePassRewardService.advanceProgress(
@@ -850,7 +856,88 @@ public final class PhaseDProgressionRegression {
         && !ov2.containsKey(org.jfzr.feature.P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
         "battle-pass grants real reward once with sync key and blocks dup");
     check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") > goldBefore, "gold increased from real grants");
+    verifyBattlePassCrossSeasonAndPurchaseGating(db, stateDao, session, bpPkt);
     System.out.println("PASS real level/daily/point/battle-pass item & gold grants + duplicate prevention");
+  }
+
+  private static void verifyBattlePassCrossSeasonAndPurchaseGating(
+      Database db, P12WaveStateDao stateDao, Session session, Packet bpPkt) throws Exception {
+    exec(db, "CREATE TABLE IF NOT EXISTS account("
+        + "id INTEGER PRIMARY KEY, login TEXT, cash_point INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "ALTER TABLE game_character ADD COLUMN account_id INTEGER NOT NULL DEFAULT 1");
+    exec(db, "ALTER TABLE game_character ADD COLUMN delete_at INTEGER");
+    exec(db, "CREATE TABLE IF NOT EXISTS cash_product("
+        + "product_id TEXT PRIMARY KEY, oid_product INTEGER NOT NULL DEFAULT 0,"
+        + " category TEXT NOT NULL DEFAULT '', price_point INTEGER NOT NULL DEFAULT 0,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, on_shelf INTEGER NOT NULL DEFAULT 1,"
+        + " is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0,"
+        + " purchase_limit INTEGER NOT NULL DEFAULT 0, account_max_quantity INTEGER NOT NULL DEFAULT 0,"
+        + " limit_product_count INTEGER NOT NULL DEFAULT 0, sold_count INTEGER NOT NULL DEFAULT 0)");
+    exec(db, "CREATE TABLE IF NOT EXISTS cash_purchase_log("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER,"
+        + " character_id INTEGER, product_id TEXT, price_point INTEGER,"
+        + " cash_point_after INTEGER, result TEXT)");
+    exec(db, "INSERT OR REPLACE INTO account(id,login,cash_point) VALUES(1,'phase_d_user',2000)");
+    exec(db, "INSERT OR REPLACE INTO cash_product("
+        + "product_id,oid_product,category,price_point,on_shelf,is_cash_usable) "
+        + "VALUES('bp_phase_d_9101',9101,'BATTLE_PASS',500,1,1)");
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S1", true, 50, 2);
+    byte[] buyBody = new PacketWriter().u32(9101).toByteArray();
+    Packet buyPkt = new Packet(org.jfzr.feature.P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody);
+    Map<String, Object> buyS1 = new java.util.LinkedHashMap<>();
+    org.jfzr.feature.P12EconomyService.handleWave2(stateDao, 1, session, "CashShopSystem", buyPkt, buyS1);
+    check(Integer.valueOf(9101).equals(buyS1.get("OidProduct"))
+        && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1500L,
+        "S1 0xE58D purchase succeeds and deducts 500");
+
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S1", false, 50, 2);
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S2", true, 50, 2);
+    org.jfzr.feature.BattlePassRewardService.advanceProgress(stateDao, 1, "S2", 5);
+    Packet royalPkt = new Packet(P12ProgressionMiscService.OP_SELECT_BP_ROYAL, new byte[0]);
+    Map<String, Object> s2RoyalDenied = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", royalPkt, s2RoyalDenied);
+    Map<String, Object> s2ClaimDenied = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", bpPkt, s2ClaimDenied);
+    check(Integer.valueOf(1).equals(s2RoyalDenied.get("Result"))
+        && queryLong(db, "SELECT royal_unlocked FROM battle_pass_progress WHERE character_id=1 AND season_id='S2'") == 0L
+        && Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_GRADE_LOCKED)
+            .equals(s2ClaimDenied.get("Result")),
+        "S1 battle pass entitlement must not unlock S2 royal or paid claims");
+
+    long beforeS2Buy = System.currentTimeMillis();
+    Map<String, Object> buyS2 = new java.util.LinkedHashMap<>();
+    org.jfzr.feature.P12EconomyService.handleWave2(stateDao, 1, session, "CashShopSystem", buyPkt, buyS2);
+    Map<String, Object> s2ClaimOk = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", bpPkt, s2ClaimOk);
+    check(Integer.valueOf(9101).equals(buyS2.get("OidProduct"))
+        && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1000L
+        && queryLong(db, "SELECT expires_at FROM p12_cashshop_entitlement "
+            + "WHERE character_id=1 AND product_key='battle_pass:S2:9101'") > beforeS2Buy
+        && Integer.valueOf(0).equals(s2ClaimOk.get("Result"))
+        && Boolean.TRUE.equals(s2ClaimOk.get("RewardGranted")),
+        "S2 repurchase with same productId succeeds and unlocks S2 paid claim");
+
+    exec(db, "UPDATE p12_cashshop_entitlement SET expires_at=" + (System.currentTimeMillis() - 60_000L)
+        + " WHERE character_id=1 AND product_key='battle_pass:S2:9101'");
+    org.jfzr.feature.BattlePassRewardService.advanceProgress(stateDao, 1, "S2", 6);
+    Map<String, Object> s2RoyalExpired = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", royalPkt, s2RoyalExpired);
+    Packet bpStep6Pkt = new Packet(
+        P12ProgressionMiscService.OP_REWARD_BATTLE_PASS, new PacketWriter().u32(2).u32(6).toByteArray());
+    Map<String, Object> s2ClaimExpired = new java.util.LinkedHashMap<>();
+    P12ProgressionMiscService.handleWave4(stateDao, 1, session, "DailyTodoSystem", bpStep6Pkt, s2ClaimExpired);
+    check(Integer.valueOf(1).equals(s2RoyalExpired.get("Result"))
+        && Integer.valueOf(org.jfzr.feature.BattlePassRewardService.RESULT_GRADE_LOCKED)
+            .equals(s2ClaimExpired.get("Result")),
+        "expired S2 entitlement rejects 0xF250 and 0x9ECF paid claim");
+
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S2", false, 50, 2);
+    Map<String, Object> buyInactive = new java.util.LinkedHashMap<>();
+    org.jfzr.feature.P12EconomyService.handleWave2(stateDao, 1, session, "CashShopSystem", buyPkt, buyInactive);
+    check(Integer.valueOf(1).equals(buyInactive.get("Result"))
+        && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1000L,
+        "0xE58D rejected with zero debit when no active season exists");
+    org.jfzr.feature.BattlePassRewardService.configureSeason(stateDao, "S1", true, 50, 2);
   }
 
   private static void verifyWaveStorage(Path folder, boolean batched) throws Exception {
@@ -1189,8 +1276,8 @@ public final class PhaseDProgressionRegression {
           Map.of(8, 1), true, new FixedRng(9999), List.of());
       check(!validProt.attempt().improved() && validProt.protectedApplied() && !validProt.downgraded()
           && validProt.attempt().level() == 12
-          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=18") == 1,
-          "unexpired 7-day protection scroll must still prevent downgrade");
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=18") == 2,
+          "unexpired 7-day protection scroll is accepted without wasting stack in solo mode");
       var validTimed = svc.apply(1, 0, 2, 6, org.jfzr.balance.EnhanceService.MATERIAL);
       check(validTimed.improved() && validTimed.level() == 2
           && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 9,
@@ -1311,6 +1398,10 @@ public final class PhaseDProgressionRegression {
       exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
       exec(db, "CREATE TABLE character_item_enchants(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, inventory_id INT, slot_index INT, enchant_id TEXT)");
       exec(db, "CREATE TABLE p12_item_jewel_sockets(character_id INT, item_row_id INT, socket_count INT, PRIMARY KEY(character_id, item_row_id))");
+      exec(db, "CREATE TABLE p12_item_star_engrave(character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, star_level INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))");
+      exec(db, "CREATE TABLE p12_item_star_engrave_pieces(character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, piece_slot INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 0, attempt_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id, piece_slot))");
+      exec(db, "CREATE TABLE p12_base_status_state(character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, base_status_id TEXT NOT NULL, current_value REAL NOT NULL DEFAULT 0, increase_steps INTEGER NOT NULL DEFAULT 0, override_count INTEGER NOT NULL DEFAULT 0, block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id))");
+      exec(db, "CREATE TABLE p12_dice_reforge_state(character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL, reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id, option_slot))");
       exec(db, "INSERT INTO game_character VALUES(1, 40, 50000)");
       exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
       exec(db, "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
@@ -1322,9 +1413,14 @@ public final class PhaseDProgressionRegression {
           + "(3,'Event_Bind_EnhanceStone','CONSUME_TAB',99,0,'MIDDLE',0.0)");
       exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,expire_time) VALUES"
           + "(201,1,0,0,9101,0,'Material_Ore',2,'LOW',0.0,5,0,3,'2020-01-01 00:00:00'),"
-          + "(202,1,0,0,9102,0,'Sword_CraftIn',1,'RARE',100.0,1,0,0,NULL)");
-      exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id) VALUES(1,202,0,'Enchant_Attack_Rare')");
-      exec(db, "INSERT INTO p12_item_jewel_sockets VALUES(1,202,1)");
+          + "(202,1,0,0,9102,0,'Sword_CraftIn',1,'RARE',100.0,1,0,0,NULL),"
+          + "(204,1,1,1,9104,0,'Sword_CraftIn',1,'RARE',100.0,1,0,0,NULL)");
+      exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id) VALUES(1,202,0,'Enchant_Attack_Rare'),(1,204,0,'Enchant_Attack_Sibling')");
+      exec(db, "INSERT INTO p12_item_jewel_sockets VALUES(1,202,1),(1,204,2)");
+      exec(db, "INSERT INTO p12_item_star_engrave VALUES(1,202,4,1700000200),(1,204,5,1700000200)");
+      exec(db, "INSERT INTO p12_item_star_engrave_pieces VALUES(1,202,0,1,3,1700000201),(1,204,0,1,2,1700000201)");
+      exec(db, "INSERT INTO p12_base_status_state VALUES(1,202,'BASE_ATK',88.5,2,1,0,1700000202),(1,204,'BASE_ATK',99.0,3,1,0,1700000202)");
+      exec(db, "INSERT INTO p12_dice_reforge_state VALUES(1,202,0,'DICE_OPT_1',2,1700000203),(1,204,0,'DICE_OPT_2',1,1700000203)");
       CraftingService crafting = new CraftingService(db, res);
       long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
       expectIllegalArg(() -> {
@@ -1344,8 +1440,20 @@ public final class PhaseDProgressionRegression {
       crafting.craft(1, "NPC_Smith", 2, 1, 0.0);
       check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=202") == 0
           && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=202") == 0
-          && queryLong(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=202") == 0,
-          "craft consuming equipment must delete enchant and jewel socket orphans");
+          && queryLong(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=202") == 0
+          && queryLong(db, "SELECT count(*) FROM p12_item_star_engrave WHERE character_id=1 AND item_row_id=202") == 0
+          && queryLong(db, "SELECT count(*) FROM p12_item_star_engrave_pieces WHERE character_id=1 AND item_row_id=202") == 0
+          && queryLong(db, "SELECT count(*) FROM p12_base_status_state WHERE character_id=1 AND instance_id=202") == 0
+          && queryLong(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=1 AND instance_id=202") == 0,
+          "合成消耗装备后必须清理附魔及全部五张 P12 扩展表孤儿记录");
+      check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=204") == 1
+          && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=204") == 1
+          && queryLong(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=204") == 1
+          && queryLong(db, "SELECT count(*) FROM p12_item_star_engrave WHERE character_id=1 AND item_row_id=204") == 1
+          && queryLong(db, "SELECT count(*) FROM p12_item_star_engrave_pieces WHERE character_id=1 AND item_row_id=204") == 1
+          && queryLong(db, "SELECT count(*) FROM p12_base_status_state WHERE character_id=1 AND instance_id=204") == 1
+          && queryLong(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=1 AND instance_id=204") == 1,
+          "合成清理不得误删同角色未消耗伴生装备的附魔及 P12 扩展表记录");
     } finally {
       Files.deleteIfExists(dbPath);
     }
@@ -1453,6 +1561,137 @@ public final class PhaseDProgressionRegression {
     }
   }
 
+  private static void assertJournalRejected(
+      Database db, FeatureDb.InvRow row, String label) throws Exception {
+    boolean rejected = false;
+    try (Connection conn = db.open()) {
+      ReforgeCatalystJournal.begin(conn, 1L, row, 0xDAFF);
+    } catch (IllegalArgumentException | P12WaveStateDao.BusinessRejectionException expected) {
+      rejected = true;
+    }
+    check(rejected, label + " 必须被 ReforgeCatalystJournal 拒绝");
+  }
+
+  private static void testReforgeBagTxAndConsumeTabGuards(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("reforge-bag-tx-guards.db");
+    Path res = writeReforgeFixtureResources(tempDir);
+    SoloBalance solo = SoloBalance.from(new Properties());
+    try (Database db = new Database(dbPath.toString(), solo)) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+          + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, EquipInfo_MaxDurability REAL, "
+          + "EquipInfo_Identified TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
+          + "EquipInfo_SpecificIdentifyTableId TEXT, UsableInfo_UseEffect TEXT, "
+          + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT, "
+          + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+          + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
+          + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
+          + "option_choice TEXT, expire_time TEXT)");
+      exec(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
+      exec(db, "CREATE TABLE item_detail(equip_id INT, attack_power REAL)");
+      exec(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      exec(db, "CREATE TABLE equipment_level_status(level INT, status_key TEXT, factor REAL)");
+      exec(db, "INSERT INTO equipment_level_status VALUES(40,'AttackPower',1.0),(40,'Critical',1.0)");
+      exec(db, "INSERT INTO game_character VALUES(1, 50000)");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_Reforge','EQUIPMENT_TAB','MAIN_WEAPON','40',100.0,'true',NULL,NULL,'','','','','','',''),"
+          + "(2,'Catalyst_Reforge','CONSUME_TAB','','40',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(10,1,0,0,6201,1,'Sword_Reforge',1,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
+          + "(12,1,1,-1,6202,1,'Sword_Reforge',1,'RARE',100.0,1,1,0,'p3:SDB-identify',NULL),"
+          + "(20,1,2,2,7201,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,0,NULL,'2099-01-01 00:00:00'),"
+          + "(21,1,3,0,7202,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2020-01-01 00:00:00'),"
+          + "(22,1,4,1,7203,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00')");
+      exec(db, "INSERT INTO character_equipment VALUES(1,'MAIN_WEAPON',12)");
+      exec(db, "INSERT INTO equipment_instance_status VALUES"
+          + "(10,'STATUS','AttackPower',15.0,'p3:SDB-identify'),"
+          + "(12,'STATUS','AttackPower',18.0,'p3:SDB-identify')");
+
+      var service = new RepairAndOptionService(db, res);
+      String stats10Before = queryEquipmentStatusSnapshot(db, 10L);
+      String stats12Before = queryEquipmentStatusSnapshot(db, 12L);
+
+      // 1. 非消耗页签(tab=0)催化剂必须被洗练与重铸账本同时拒绝
+      expectIllegalArg(() -> {
+        try { service.identify(1L, 10L, 20L, 11L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "tab=0 催化剂显式洗练必须被拒绝");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 2
+          && stats10Before.equals(queryEquipmentStatusSnapshot(db, 10L))
+          && queryLong(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_ledger_tx'") == 0,
+          "tab=0 催化剂拒绝后数量、词条与账本必须完整回滚");
+      assertJournalRejected(db,
+          new FeatureDb.InvRow(20L, 2, 0, 2L, "Catalyst_Reforge", 2, false, null),
+          "tab=0 催化剂");
+      assertJournalRejected(db,
+          new FeatureDb.InvRow(21L, 0, 1, 2L, "Catalyst_Reforge", 2, false, null),
+          "已过期催化剂");
+
+      // 2. 按物品标识洗练跳过更早过期行(slot=0)与非消耗页签行(tab=0)，命中合法消耗页签行(slot=1)
+      var reid = service.reidentifyBag(1L, 0, 0, null, "Catalyst_Reforge", 12L);
+      check(reid.instance() == 10L
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 2
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=21") == 2
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=22") == 1
+          && queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xDAFF) == 1,
+          "按 itemId 洗练必须跳过过期行与非消耗页签行并扣减合法消耗页签催化剂");
+
+      // 按消耗页签槽位重洗固有属性成功
+      var reassign = service.reassignNativeBag(1L, 0, 0, 1, null, 13L);
+      check(reassign.instance() == 10L
+          && queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=22") == 0
+          && queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xCA0C) == 1,
+          "按消耗页签槽位重洗必须扣光最后一枚催化剂并记录 0xCA0C 账本");
+
+      // 3. 已穿戴装备与槽位变更装备必须被事务拒绝且不扣料、不改词条
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(23,1,5,2,7204,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00')");
+      String stats10AfterReforge = queryEquipmentStatusSnapshot(db, 10L);
+      long txBeforeRejects = queryLong(db, "SELECT count(*) FROM economy_ledger_tx");
+
+      expectIllegalArg(() -> {
+        try { service.identify(1L, 12L, 23L, 14L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "已穿戴装备显式洗练必须被拒绝");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=23") == 2
+          && stats12Before.equals(queryEquipmentStatusSnapshot(db, 12L))
+          && queryLong(db, "SELECT count(*) FROM economy_ledger_tx") == txBeforeRejects,
+          "已穿戴装备拒绝后必须保持催化剂与词条不变");
+
+      exec(db, "UPDATE character_inventory SET slot_index=5 WHERE id=10");
+      expectIllegalArg(() -> {
+        try { service.reidentifyBag(1L, 0, 0, null, "Catalyst_Reforge", 15L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "槽位已变更目标发起洗练必须被拒绝");
+
+      exec(db, "UPDATE character_inventory SET equipped=1 WHERE id=10");
+      exec(db, "INSERT INTO character_equipment VALUES(1,'SUB_WEAPON',10)");
+      expectIllegalArg(() -> {
+        try { service.reidentifyBag(1L, 0, 5, null, "Catalyst_Reforge", 16L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "并发穿戴后按原槽位洗练必须被拒绝");
+      expectIllegalArg(() -> {
+        try { service.reassignNativeBag(1L, 0, 5, 2, null, 17L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "并发穿戴后按原槽位重洗必须被拒绝");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=23") == 2
+          && stats10AfterReforge.equals(queryEquipmentStatusSnapshot(db, 10L))
+          && queryLong(db, "SELECT count(*) FROM economy_ledger_tx") == txBeforeRejects,
+          "移位/穿戴拒绝后必须完整回滚，催化剂与装备词条不变");
+      System.out.println("PASS reforge bag atomic tx, worn/moved target rejection, expired skip & consume-tab guards");
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase-d-reg-");
     if (runStorageCase(args, tempDir)) {
@@ -1485,12 +1724,207 @@ public final class PhaseDProgressionRegression {
       testRewardsAndBattlePass(db);
       testReforgeCatalystJournal(tempDir);
       testProgressionExpiryAndDisassembleHardening(tempDir);
+      testReforgeBagTxAndConsumeTabGuards(tempDir);
       org.jfzr.feature.ProgressionReaderRegression.verifyImprintingExpiryGuards(tempDir);
       org.jfzr.feature.ProgressionReaderRegression.walletFailureAndRetry(db);
       System.out.println("ALL PHASE D1 REGRESSION CHECKS PASSED");
     } finally {
       db.close();
       EnchantService.clearDefaultDatabase();
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void testSoftDeletedCharacterProgressionBlocked(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("soft-delete-progression.db");
+    Path res = writeReforgeFixtureResources(tempDir.resolve("soft-delete-res"));
+    Path dbDir = res.resolve("Common/Database");
+    Files.writeString(dbDir.resolve("GeneralInfo_CN.xml"),
+        "<root><item><MaxCraftAndBuyCount value=\"10\"/>"
+            + "<RepairFeeRateOfEquipmentPrice value=\"0.1\"/>"
+            + "<WeaponDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<ArmorDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
+    Files.writeString(dbDir.resolve("ShopInfoList.xml"),
+        "<root><list><item value=\"/Database/ShopSoftDelete.xml\"/></list></root>");
+    Files.writeString(dbDir.resolve("ShopSoftDelete.xml"),
+        "<root><list><item><Id type=\"wstring\" value=\"SHOP_SD\"/><CraftItems type=\"array\">"
+            + "<item><key type=\"int\" value=\"1\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
+            + "<OutputItemId value=\"Event_Bind_EnhanceStone\"/><OutputItemStackCount value=\"1\"/>"
+            + "<RequiredGold value=\"500\"/><RequiredLevelRange value=\"(0, 100)\"/>"
+            + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
+            + "<RequiredItems type=\"associative_array\"><item><key value=\"Material_Ore\"/><value value=\"1\"/></item></RequiredItems>"
+            + "</value></item></CraftItems></item></list></root>");
+    Files.writeString(dbDir.resolve("Item/IdentifyUnsealCostInfo.xml"),
+        "<root><item><IdentifyCost type=\"array\"><item><CostType value=\"IDENTIFY\"/>"
+            + "<Grade value=\"RARE\"/><LevelRange value=\"(1, 100)\"/><Gold value=\"100\"/>"
+            + "<Materials type=\"associative_array\"><item><key value=\"Material_Ore\"/><value value=\"1\"/></item></Materials>"
+            + "</item></IdentifyCost></item></root>");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, gold INT, delete_at TEXT)");
+      exec(db, "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
+      exec(db, "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+      exec(db, "CREATE TABLE FixedNpcInfo(Id TEXT, Shop_table TEXT, Shop_row_id INT)");
+      exec(db, "CREATE TABLE ShopInfo(row_id INT, Id TEXT, IsCanonical INT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+          + "MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL, "
+          + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, UsableInfo_UseEffect TEXT, "
+          + "EquipInfo_InitialEnhanceLevel TEXT, EnhanceInfo_InitialEnhanceLevel TEXT, "
+          + "EnhanceInfo_Enable TEXT, EquipInfo_Identified TEXT, EquipInfo_Status_key TEXT, "
+          + "EquipInfo_Status_value TEXT, EquipInfo_SpecificIdentifyTableId TEXT, "
+          + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT, "
+          + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+          + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
+          + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
+          + "enhance_level INT DEFAULT 0, option_choice TEXT)");
+      exec(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
+      exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
+      exec(db, "CREATE TABLE item_detail(equip_id INT, attack_power REAL)");
+      exec(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      exec(db, "CREATE TABLE equipment_level_status(level INT, status_key TEXT, factor REAL)");
+      exec(db, "CREATE TABLE EnchantInfo(row_id INTEGER PRIMARY KEY, Id TEXT, AvailableEquipPartInfos TEXT)");
+      exec(db, "CREATE TABLE IncreaseStatus(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, IncreaseType TEXT, Value TEXT)");
+      exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      exec(db, "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
+      exec(db, "INSERT INTO FixedNpcInfo VALUES('NPC_Smith','ShopInfo',1)");
+      exec(db, "INSERT INTO ShopInfo VALUES(1,'SHOP_SD',1)");
+      exec(db, "INSERT INTO equipment_level_status VALUES(40,'AttackPower',1.0),(40,'Critical',1.0)");
+      exec(db, "INSERT INTO EnchantInfo VALUES(1,'Enchant_Attack_Rare','MAIN_WEAPON')");
+      exec(db, "INSERT INTO IncreaseStatus VALUES(1,'EnchantInfo','1','0','AttackPower','ADD','120.0')");
+      exec(db, "INSERT INTO game_character VALUES(1, 40, 50000, NULL), (2, 40, 50000, '2026-01-01 00:00:00')");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_Test','EQUIPMENT_TAB',1,0,'RARE',100.0,'MAIN_WEAPON','40','','0','0','true','false',NULL,NULL,'',NULL,NULL,'','',''),"
+          + "(2,'Event_Bind_EnhanceStone','CONSUME_TAB',99,0,'MIDDLE',0.0,'','18','','0','0','','',NULL,NULL,'',NULL,NULL,'','',''),"
+          + "(3,'Event_Bind_GoldRune','CONSUME_TAB',99,0,'LEGENDARY',0.0,'','49','','0','0','','',NULL,NULL,'',NULL,NULL,'','',''),"
+          + "(4,'Material_Ore','MATERIAL_TAB',99,0,'LOW',0.0,'','10','','0','0','','',NULL,NULL,'',NULL,NULL,'','',''),"
+          + "(5,'Enchant_Attack_Rare','CONSUME_TAB',10,0,'RARE',0.0,'','40','ENCHANT','0','0','','',NULL,NULL,'',NULL,NULL,'','','')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES"
+          + "(10,1,0,0,8001,0,'Sword_Test',1,'RARE',50.0,1,0,0,0,NULL),"
+          + "(11,1,1,1,8002,0,'Event_Bind_EnhanceStone',2,'MIDDLE',0.0,5,0,1,0,NULL),"
+          + "(12,1,0,0,8003,0,'Material_Ore',4,'LOW',0.0,5,0,3,0,NULL),"
+          + "(13,1,2,2,8004,0,'Enchant_Attack_Rare',5,'RARE',0.0,2,0,1,0,NULL),"
+          + "(20,2,0,0,8101,0,'Sword_Test',1,'RARE',50.0,1,0,0,5,NULL),"
+          + "(21,2,1,1,8102,0,'Event_Bind_EnhanceStone',2,'MIDDLE',0.0,5,0,1,0,NULL),"
+          + "(22,2,2,2,8103,0,'Event_Bind_GoldRune',3,'LEGENDARY',0.0,2,0,1,0,NULL),"
+          + "(23,2,0,0,8104,0,'Material_Ore',4,'LOW',0.0,5,0,3,0,NULL),"
+          + "(24,2,3,3,8105,0,'Enchant_Attack_Rare',5,'RARE',0.0,2,0,1,0,NULL)");
+      EnchantService enchantSvc = new EnchantService(db);
+      try (Connection conn = db.open()) {
+        EnchantService.ensureSchema(conn);
+      }
+      exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,applied_at) "
+          + "VALUES(2,20,0,'Enchant_Attack_Rare','Enchant_Attack_Rare','RARE','AttackPower','ADD',120.0,0.0,1)");
+
+      var enhanceSvc = new org.jfzr.balance.EnhanceService(db, new FixedRng(0));
+      var repairSvc = new RepairAndOptionService(db, res);
+      var craftSvc = new CraftingService(db, res);
+
+      expectIllegalArg(() -> {
+        try { enhanceSvc.apply(2L, 0, 0, 1, org.jfzr.balance.EnhanceService.MATERIAL); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "soft-deleted character must be rejected by EnhanceService.apply");
+      expectIllegalArg(() -> {
+        try {
+          EnhanceSync.applyWithRunes(db, 2L, 0, 0, 1, org.jfzr.balance.EnhanceService.MATERIAL,
+              Map.of(2, 1), false, new FixedRng(0), List.of());
+        } catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "soft-deleted character must be rejected by EnhanceSync.applyWithRunes");
+      expectIllegalArg(() -> {
+        try { repairSvc.repairAll(2L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "soft-deleted character must be rejected by RepairAndOptionService.repairAll");
+      expectIllegalArg(() -> {
+        try { repairSvc.identify(2L, 20L, (Long) null, 77L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "soft-deleted character must be rejected by RepairAndOptionService.identify");
+      expectIllegalArg(() -> {
+        try { craftSvc.craft(2L, "NPC_Smith", 1, 1, 0.0); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "soft-deleted character must be rejected by CraftingService.craft");
+      expectIllegalArg(() -> {
+        try { enchantSvc.applyEnchant(2L, 20L, 24L, 1, new Random(7)); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "soft-deleted character must be rejected by EnchantService.applyEnchant");
+      expectIllegalArg(() -> {
+        try { enchantSvc.removeEnchant(2L, 20L, 0); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "soft-deleted character must be rejected by EnchantService.removeEnchant");
+
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=2") == 50000
+          && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=20") == 5
+          && queryLong(db, "SELECT CAST(durability AS INTEGER) FROM character_inventory WHERE id=20") == 50
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=21") == 5
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=22") == 2
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=23") == 5
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=24") == 2
+          && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE character_id=2 AND inventory_id=20") == 1,
+          "soft-deleted character rejection must leave gold, enhance_level, durability, materials, and enchants untouched");
+
+      // Active character (delete_at IS NULL) must still succeed across progression services.
+      var activeEnh = enhanceSvc.apply(1L, 0, 0, 1, org.jfzr.balance.EnhanceService.MATERIAL);
+      check(activeEnh.improved() && activeEnh.level() == 1, "active character enhance must succeed");
+      var activeRepair = repairSvc.repairAll(1L);
+      check(activeRepair.repaired().size() == 1, "active character repairAll must succeed");
+      var activeCraft = craftSvc.craft(1L, "NPC_Smith", 1, 1, 0.0);
+      check(activeCraft.fee() == 500, "active character craft must succeed");
+      var activeEnchant = enchantSvc.applyEnchant(1L, 10L, 13L, 0, new Random(11));
+      check(activeEnchant.remainingScrolls() == 1, "active character enchant must succeed");
+      verifyEconomySessionBlocksSoftDeleted(tempDir);
+      System.out.println("PASS soft-deleted character blocked across enhance/rune/repair/identify/craft/enchant/session");
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void verifyEconomySessionBlocksSoftDeleted(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("soft-delete-session.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(props))) {
+      db.applySchema();
+      exec(db, "INSERT INTO account(id,login,password_hash) VALUES(1,'sd_user','')");
+      exec(db, "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) "
+          + "VALUES(101,1,0,'ActiveHero',1,40,1000,NULL),"
+          + "(102,1,1,'DeletedHero',1,40,1000,'2026-01-01 00:00:00')");
+      var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      var ownerMethod = Class.forName("org.jfzr.economy.EconomySession")
+          .getDeclaredMethod("owner", org.jfzr.game.GameContext.class, Session.class, boolean.class, boolean.class);
+      ownerMethod.setAccessible(true);
+      var channel = new io.netty.channel.embedded.EmbeddedChannel();
+      try (var ctx = ctor.newInstance(org.jfzr.config.ServerConfig.load(), db)) {
+        Session session = new Session("sd-1", channel, Stage.GAME);
+        session.account("sd_user");
+        session.accountId(1L);
+        session.selectCharacter(ctx.characters().findById(101));
+        session.villageEntry(true);
+        session.combatPlayerHp(100);
+        check(Integer.valueOf(101).equals(ownerMethod.invoke(null, ctx, session, true, true)),
+            "EconomySession.owner must accept active character");
+        session.selectCharacter(ctx.characters().findById(102));
+        session.villageEntry(true);
+        session.combatPlayerHp(100);
+        boolean rejected = false;
+        try {
+          ownerMethod.invoke(null, ctx, session, true, true);
+        } catch (java.lang.reflect.InvocationTargetException expected) {
+          rejected = expected.getCause() instanceof IllegalArgumentException;
+        }
+        check(rejected, "EconomySession.owner must reject soft-deleted character");
+      } finally {
+        channel.finishAndReleaseAll();
+      }
+    } finally {
       Files.deleteIfExists(dbPath);
     }
   }

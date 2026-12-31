@@ -23,8 +23,8 @@ public final class SdbScalarOverridesValidationRegression {
   };
 
   private static final String[] NON_FINITE_LITERALS = {
-    "NaNf", "Infinityf", "-Infinityf", "1e999f", "1e999.0", "-1e999f", "-1e999.0", "NaN", "Infinity",
-    "-Infinity"
+    "NaNf", "Infinityf", "-Infinityf", "1e999f", "1e999.0", "1e999", "-1e999f", "-1e999.0",
+    "-1e999", "NaN", "Infinity", "-Infinity"
   };
 
   private SdbScalarOverridesValidationRegression() {}
@@ -237,6 +237,52 @@ public final class SdbScalarOverridesValidationRegression {
     require(
         SdbScalarOverrides.decodeSkillOverrideExtra2(0x7F800000) == 0x7F800000,
         "Extra2 i32 must remain unaffected");
+    verifyNegativeSmallIntValues();
+    verifyScientificNotationValues();
+  }
+
+  private static void verifyNegativeSmallIntValues() {
+    requireNormalized("SkillBounsEffectInfo", "BloodDeltaValue", "-1", "-1.0");
+    requireNormalized("SkillBounsEffectInfo", "BloodDeltaValue", "-100", "-100.0");
+    requireNormalized("SkillBounsEffectInfo", "BloodDeltaValue", "-1000000", "-1000000.0");
+    expectIllegalArgument(
+        () ->
+            SdbScalarOverrides.normalizeImportedValue(
+                "SkillBounsEffectInfo", "BloodDeltaValue", "-1000001"),
+        "BloodDeltaValue 超出负小整数下界 -1000001 应按 NaN 拒绝");
+    expectIllegalArgument(
+        () -> SdbScalarOverrides.normalizeImportedValue("OverrideSkillInfo", "Extra0", "-1"),
+        "Extra0 未启用小整数分支，-1 应按 NaN 拒绝");
+
+    String negPointSixBits = Integer.toString(Float.floatToRawIntBits(-0.6f));
+    requireNormalized("SkillBounsEffectInfo", "BloodDeltaValue", negPointSixBits, "-0.6");
+  }
+
+  private static void verifyScientificNotationValues() {
+    requireNormalized("SkillBounsEffectInfo", "BloodDeltaValue", "1e-3", "0.001");
+    requireNormalized("SkillBounsEffectInfo", "BloodDeltaValue", "5E2", "500.0");
+    requireNormalized("OverrideSkillInfo", "Extra0", "1e-3", "0.001");
+    requireNormalized("OverrideSkillInfo", "Extra0", "5E2", "500.0");
+    requireNormalized("OverrideSkillInfo", "Extra0", "1e-3f", "0.001");
+
+    for (String bad : new String[] {"1e999", "-1e999", "1e", "e5"}) {
+      expectIllegalArgument(
+          () -> SdbScalarOverrides.normalizeImportedValue("OverrideSkillInfo", "Extra0", bad),
+          "Extra0 非法或溢出科学计数法 " + bad);
+      expectIllegalArgument(
+          () ->
+              SdbScalarOverrides.normalizeImportedValue(
+                  "SkillBounsEffectInfo", "BloodDeltaValue", bad),
+          "BloodDeltaValue 非法或溢出科学计数法 " + bad);
+    }
+  }
+
+  private static void requireNormalized(
+      String table, String column, String rawValue, String expected) {
+    String actual = SdbScalarOverrides.normalizeImportedValue(table, column, rawValue);
+    require(
+        expected.equals(actual),
+        table + "." + column + " 输入 " + rawValue + " 期望归一化为 " + expected + "，实际为 " + actual);
   }
 
   private static void expectIllegalArgument(Runnable action, String label) {

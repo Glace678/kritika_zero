@@ -100,22 +100,63 @@ public final class SessionManaRegression {
     reject(() -> session.selectCharacter(role(78, 0, 3, 1)));
     reject(() -> session.selectCharacter(role(78, 31, -1, 1)));
     reject(() -> session.selectCharacter(role(78, 31, CharacterDao.MAX_ROLE_PER_ACCOUNT, 1)));
-    reject(() -> session.selectCharacter(role(77, 31, 3, 1)));
     reject(() -> session.selectCharacter(role(78, 32, 2, 1)));
     reject(() -> session.sceneMp("foreign", actor, 43));
     reject(() -> session.sceneMp(LOGIN, other, 43));
     reject(() -> session.sceneMp(LOGIN, role(77, 33, 4, 1), 43));
-    reject(() -> session.sceneMp(LOGIN, role(77, 31, 6, 1), 43));
     reject(() -> session.sceneMp(LOGIN, actor, 56));
     reject(() -> session.sceneMp(LOGIN, actor, 0));
     checkActive(session, actor, 18.5);
     session.selectCharacter(other);
     session.playerSerial(44);
-    reject(() -> session.selectCharacter(role(77, 31, 7, 1)));
     checkActive(session, other, -1.0);
     session.selectCharacter(actor);
     session.playerSerial(45);
     checkActive(session, actor, 18.5);
+  }
+
+  private static void slotSwapPreservesManaByCharacterId() {
+    Session session = connection();
+    var charASlot0 = role(301, 41, 0, 10);
+    var charBSlot1 = role(302, 41, 1, 12);
+    session.selectCharacter(charASlot0);
+    session.playerSerial(71);
+    checkActive(session, charASlot0, -1.0);
+    session.combatPlayerMp(44.5);
+    checkActive(session, charASlot0, 44.5);
+
+    // 返回选角，随后将角色 A 交换到槽位 1、角色 B 交换到槽位 0
+    SessionSelectionSync.reset(session);
+    reject(() -> session.sceneMp(LOGIN, charASlot0, 71));
+
+    var charASlot1 = role(301, 41, 1, 10);
+    var charBSlot0 = role(302, 41, 0, 12);
+    session.selectCharacter(charASlot1);
+    session.playerSerial(72);
+    checkActive(session, charASlot1, 44.5);
+    // sceneMp 按 characterId 校验，不受槽位变更影响
+    check(
+        session.sceneMp(LOGIN, role(301, 41, 2, 10), 72) == 44.5,
+        "sceneMp 应按 characterId 返回准确蓝量");
+
+    // 切到原槽位 0 的角色 B，不得继承角色 A 的蓝量
+    session.selectCharacter(charBSlot0);
+    session.playerSerial(73);
+    checkActive(session, charBSlot0, -1.0);
+    session.combatPlayerMp(22.0);
+
+    // 再次切回槽位 1 的角色 A，蓝量仍准确保留
+    session.selectCharacter(charASlot1);
+    session.playerSerial(74);
+    checkActive(session, charASlot1, 44.5);
+
+    // revoke() 应清空按 characterId 缓存的蓝量，防止残留
+    session.revoke();
+    check(session.combatPlayerMp() == -1.0, "revoke() 后 combatPlayerMp 应重置为 -1.0");
+    reject(() -> session.sceneMp(LOGIN, charASlot1, 74));
+    session.selectCharacter(charASlot1);
+    session.playerSerial(75);
+    checkActive(session, charASlot1, -1.0);
   }
 
   private static void allSeats() {
@@ -162,6 +203,7 @@ public final class SessionManaRegression {
   public static void main(String[] args) {
     switches();
     invalidActors();
+    slotSwapPreservesManaByCharacterId();
     allSeats();
     System.out.println("SessionManaRegression: " + checks + " checks passed");
   }

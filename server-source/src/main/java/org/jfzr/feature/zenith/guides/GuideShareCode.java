@@ -6,6 +6,7 @@ package org.jfzr.feature.zenith.guides;
 
 import java.io.*;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.zip.*;
@@ -14,6 +15,7 @@ public final class GuideShareCode {
   static final int LIMIT = 16000;
 
   public static String encode(String json) throws IOException {
+    GuideDocument.require(json != null, "guide input required");
     byte[] raw = json.getBytes(StandardCharsets.UTF_8);
     GuideDocument.require(raw.length <= LIMIT, "guide input too long");
     var out = new ByteArrayOutputStream();
@@ -27,7 +29,7 @@ public final class GuideShareCode {
     GuideDocument.require(
         code != null && code.startsWith("KRB1-") && code.length() <= 24000,
         "not a bounded KRB1 code");
-    byte[] input = Base64.getUrlDecoder().decode(code.substring(5));
+    byte[] input = decodeCanonicalPayload(code.substring(5));
     var stream = new Inflater();
     try {
       stream.setInput(input);
@@ -47,9 +49,32 @@ public final class GuideShareCode {
           .toString();
     } catch (DataFormatException e) {
       throw new IllegalArgumentException("invalid guide compression", e);
+    } catch (CharacterCodingException e) {
+      throw new IllegalArgumentException("invalid guide UTF-8", e);
     } finally {
       stream.end();
     }
+  }
+
+  private static byte[] decodeCanonicalPayload(String payload) {
+    int len = payload.length();
+    GuideDocument.require(len >= 2 && len % 4 != 1, "invalid guide base64");
+    for (int i = 0; i < len; i++) {
+      GuideDocument.require(isBase64UrlChar(payload.charAt(i)), "invalid guide base64");
+    }
+    byte[] input = Base64.getUrlDecoder().decode(payload);
+    GuideDocument.require(
+        Base64.getUrlEncoder().withoutPadding().encodeToString(input).equals(payload),
+        "non-canonical guide base64");
+    return input;
+  }
+
+  private static boolean isBase64UrlChar(char c) {
+    return (c >= 'A' && c <= 'Z')
+        || (c >= 'a' && c <= 'z')
+        || (c >= '0' && c <= '9')
+        || c == '-'
+        || c == '_';
   }
 
   private GuideShareCode() {}

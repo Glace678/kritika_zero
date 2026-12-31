@@ -932,6 +932,96 @@ public final class LoopG11BettingClosureRegression {
     verifyJournalBalanced(db);
   }
 
+  private static void verifyCrossPathUnifiedPoolFallbackAndIdempotency(Database db, P12WaveStateDao dao)
+      throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+    System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
+    try {
+      // 1. Bridge stake + Service settle/payout cross-path conservation on betting:round:206
+      long aliceBefore = goldOf(db, 101);
+      long bobBefore = goldOf(db, 102);
+      P12EconomyService.openBettingRound(dao, 206, System.currentTimeMillis() + 60_000L, 0);
+      var aliceStake = P12StockSaveBridge.placeBettingStakeAtomic(dao, 101, 206, 1, 1200L);
+      var bobStake = P12StockSaveBridge.placeBettingStakeAtomic(dao, 102, 206, 2, 1800L);
+      check(aliceStake.applied() && bobStake.applied(),
+          "P12StockSaveBridge stakes committed for round 206");
+      P12EconomyService.settleBettingRound(dao, 206, 1, "CrossPathChamp");
+      check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+          .get("IsSucceeded")), "P12EconomyService payout succeeds against bridge-funded betting:round:206");
+      check(goldOf(db, 101) == aliceBefore - 1200L + 3000L, "Alice receives exact 3000 cross-path payout");
+      check(goldOf(db, 102) == bobBefore - 1800L, "Bob reflects 1800 lost stake");
+      long round206Net = queryLong(db,
+          "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+              + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+              + " FROM economy_double_entry_journal",
+          "betting:round:206", "betting:round:206");
+      check(round206Net == 0L, "betting:round:206 net balance returns to 0 after cross-path settlement");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM economy_double_entry_journal"
+              + " WHERE source_account = 'system:betting' OR sink_account = 'system:betting'") == 0L,
+          "zero system:betting ledger entries across both betting paths");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key = ?",
+          "bet:stake:206:" + aliceStake.primaryId()) == 1L,
+          "bridge stake recorded deterministic request_key bet:stake:206:<ticketId>");
+
+      // 2. Duplicate request_key triggers idempotency rejection
+      boolean dupRejected = false;
+      try {
+        dao.runAtomic(true, conn -> {
+          new UnifiedGameLedgerRepository(
+              conn, P12EconomyService.OP_BETTING_REQUEST, "bet:stake:206:" + aliceStake.primaryId());
+          return null;
+        });
+      } catch (BusinessRejectionException expected) {
+        dupRejected = true;
+      }
+      check(dupRejected, "duplicate betting request_key rejected idempotently");
+
+      // 3. Bridge claimBettingRewardAtomic overdraft hard-rejects and rolls back wallet & ticket
+      long aliceOverdraftBefore = goldOf(db, 101);
+      long journalBeforeOverdraft = journalRowCount(db);
+      exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+          + " VALUES(101, 207, 1, 700, 'PLACED', 1)");
+      var overdraft = P12StockSaveBridge.claimBettingRewardAtomic(dao, 101);
+      check(overdraft.rejected(), "bridge claimBettingRewardAtomic rejects insufficient round pool balance");
+      check(goldOf(db, 101) == aliceOverdraftBefore, "bridge overdraft rejection rolls back player wallet");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 207 AND status = 'PLACED'") == 1L,
+          "bridge overdraft rejection rolls back ticket status to PLACED");
+      check(journalRowCount(db) == journalBeforeOverdraft, "bridge overdraft rejection writes 0 journal rows");
+      exec(db, "DELETE FROM p12_betting_ticket WHERE round_id = 207");
+
+      // 4. -Djfzr.ledger.legacyFallback=true writes 0 ledger rows
+      String prevFallback = System.getProperty("jfzr.ledger.legacyFallback");
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        long journalBeforeFallback = journalRowCount(db);
+        P12EconomyService.openBettingRound(dao, 208, System.currentTimeMillis() + 60_000L, 0);
+        check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+            new PacketWriter().u32(1).u32(100).toByteArray())) == 1,
+            "legacyFallback=true rejects service betting request with 0 ledger writes");
+        check(P12StockSaveBridge.placeBettingStakeAtomic(dao, 101, 208, 1, 100L).outcome()
+            == P12StockSaveBridge.Outcome.NOT_APPLICABLE,
+            "legacyFallback=true disables bridge betting stake");
+        check(journalRowCount(db) == journalBeforeFallback,
+            "legacyFallback=true writes 0 ledger rows");
+      } finally {
+        if (prevFallback == null) {
+          System.clearProperty("jfzr.ledger.legacyFallback");
+        } else {
+          System.setProperty("jfzr.ledger.legacyFallback", prevFallback);
+        }
+      }
+      verifyJournalBalanced(db);
+    } finally {
+      if (prevStockSync == null) {
+        System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+      } else {
+        System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
+      }
+    }
+  }
+
   private static void verifyRoundImmutabilityAndSoftDeleteGuard(Database db, P12WaveStateDao dao)
       throws Exception {
     boolean reopenRejected = false;
@@ -985,6 +1075,7 @@ public final class LoopG11BettingClosureRegression {
         verifyConcurrentOpenAndSettledTicketExclusion(db, dao);
         verifyPoolOverdraftHardRejectRollback(db, dao);
         verifyOnlineEnvelopeAndReplayProtection(db, dao);
+        verifyCrossPathUnifiedPoolFallbackAndIdempotency(db, dao);
         verifyRoundImmutabilityAndSoftDeleteGuard(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);

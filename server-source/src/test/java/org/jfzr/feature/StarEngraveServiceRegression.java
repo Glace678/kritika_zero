@@ -6,6 +6,8 @@
 
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,17 +16,25 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorInventoryNativeCodec;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class StarEngraveServiceRegression {
   private static final int CHAR_A = 1001;
@@ -45,6 +55,7 @@ public final class StarEngraveServiceRegression {
       verifyPieceMissSuccessLevelUpAndRelogin();
       verifyRejectionsAndAtomicRollback();
       verifyIsolatedDbSafeFallback();
+      verifyInventorySlotSyncAndWire60812();
       verifyExpiredMaterialsAndMixedStacks();
       verifyTargetEquipmentAndExpiryGuards();
       verifyCircuitBreakerSessionMismatchAndZeroGoldUnknownChar();
@@ -557,6 +568,106 @@ public final class StarEngraveServiceRegression {
     }
   }
 
+  private static void verifyInventorySlotSyncAndWire60812() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-star-sync60812-");
+    Path dbFile = dir.resolve("star-sync.db");
+    StarEngraveRuleCatalog.setTestOverride(sampleRuleSet());
+    StarEngraveService.setRandomRollSupplierForTest(() -> 0.0);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbFile.toString());
+        GameContext ctx = openGameContext(dbFile, db)) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1, slot_index INTEGER NOT NULL DEFAULT 0, "
+            + "name TEXT DEFAULT 'StarSyncHero', class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60, "
+            + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+            + "part_head INTEGER DEFAULT 0, part_upper INTEGER DEFAULT 0, part_lower INTEGER DEFAULT 0, "
+            + "part_hand INTEGER DEFAULT 0, part_foot INTEGER DEFAULT 0, part_face INTEGER DEFAULT 0, part_eye INTEGER DEFAULT 0, "
+            + "color_head INTEGER DEFAULT 0, color_upper INTEGER DEFAULT 0, color_lower INTEGER DEFAULT 0, "
+            + "color_hand INTEGER DEFAULT 0, color_foot INTEGER DEFAULT 0, color_face INTEGER DEFAULT 0, color_eye INTEGER DEFAULT 0, "
+            + "updated_at TEXT)");
+        st.execute("CREATE TABLE character_inventory("
+            + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+            + "tab INTEGER NOT NULL DEFAULT 0, item_row_id INTEGER DEFAULT 0, item_id TEXT NOT NULL, "
+            + "grade TEXT DEFAULT 'RARE', durability REAL DEFAULT 100.0, enhance_level INTEGER NOT NULL DEFAULT 0, "
+            + "expire_time TEXT, stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, ItemLevel INTEGER, EquipInfo_EquipPart TEXT, "
+            + "src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, EquipInfo_MaxDurability TEXT)");
+        st.execute("INSERT INTO ItemInfo(row_id, Id, InventoryTab, ItemLevel, EquipInfo_EquipPart) "
+            + "VALUES (1, 'TEST_WEAPON_A', 'EQUIPMENT_TAB', 60, 'WEAPON')");
+        st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
+            + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
+            + "value REAL NOT NULL, source TEXT NOT NULL)");
+        st.execute("INSERT INTO game_character(id, gold, dia, updated_at) VALUES (1001, 20000, 0, datetime('now'))");
+        st.execute("INSERT INTO character_inventory(id, character_id, slot_index, tab, item_row_id, item_id, stack_count, equipped) VALUES "
+            + "(50001, 1001, -1, 0, 1, 'TEST_WEAPON_A', 1, 1),"
+            + "(60001, 1001, 0, 1, 2, 'TEST_STAR_PIECE_MAT', 1, 0),"
+            + "(60002, 1001, 1, 1, 2, 'TEST_STAR_PIECE_MAT', 3, 0),"
+            + "(60003, 1001, 2, 1, 3, 'TEST_STAR_UP_MAT', 3, 0)");
+      }
+      Session online = new Session("star-online-1001", channel, Stage.GAME);
+      online.characterId(CHAR_A);
+      online.account("StarSyncHero");
+
+      // 1. 0x1BF1 piece 0 spans 2 stacks: slot 0 (1->deleted) and slot 1 (3->2)
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, signed(
+          P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+          StarEngraveService.encodeMakePieceRequest(GEAR_A_ID, 0))),
+          "online 0x1BF1 cross-slot tryHandle succeeds");
+      List<Packet> piece0Frames = drainPackets(channel);
+      check(piece0Frames.stream().anyMatch(p -> p.opcode() == 9317), "online 0x1BF1 emits gold sync 9317");
+      List<Packet> piece0Inv = piece0Frames.stream().filter(p -> p.opcode() == 60812).toList();
+      check(piece0Inv.size() == 2, "online 0x1BF1 cross-slot emits 2 60812 frames");
+      assertSlotSync60812(piece0Inv.get(0), 1, 0, 0);
+      assertSlotSync60812(piece0Inv.get(1), 1, 1, 2);
+
+      // 2. 0x1BF1 piece 1 depletes slot 1 (2->deleted)
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Map<String, Object> piece1Overrides = new LinkedHashMap<>();
+      StarEngraveService.makePiece(dao, CHAR_A, online, signed(
+          P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+          StarEngraveService.encodeMakePieceRequest(GEAR_A_ID, 1)), piece1Overrides);
+      check(Integer.valueOf(0).equals(piece1Overrides.get("Result")), "piece 1 succeeds");
+      check(List.of(new InventorySlotSync(1, 1, 0))
+          .equals(piece1Overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
+          "piece 1 writes exact STOCK_INVENTORY_SYNC_KEY");
+
+      // 3. 0xD7DA levelUp depletes slot 2 (3->deleted) via P12WaveRouter.tryHandle
+      drainPackets(channel);
+      check(P12WaveRouter.tryHandle(ctx, online, signed(
+          P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+          StarEngraveService.encodeLevelUpRequest(GEAR_A_ID))),
+          "online 0xD7DA tryHandle succeeds");
+      List<Packet> lvlInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
+      check(lvlInv.size() == 1, "online 0xD7DA emits 1 60812 empty frame");
+      assertSlotSync60812(lvlInv.get(0), 1, 2, 0);
+
+      // 4. Failure rollback emits no STOCK_INVENTORY_SYNC_KEY and zero 60812 frames
+      Map<String, Object> failOverrides = new LinkedHashMap<>();
+      StarEngraveService.makePiece(dao, CHAR_A, online, signed(
+          P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+          StarEngraveService.encodeMakePieceRequest(GEAR_A_ID, 0)), failOverrides);
+      check(Integer.valueOf(1).equals(failOverrides.get("Result")), "failed 0x1BF1 returns Result=1");
+      check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+          "failed 0x1BF1 omits STOCK_INVENTORY_SYNC_KEY");
+      drainPackets(channel);
+      P12WaveRouter.tryHandle(ctx, online, signed(
+          P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+          StarEngraveService.encodeLevelUpRequest(GEAR_A_ID)));
+      check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
+          "failed 0xD7DA emits zero 60812 frames");
+      P12WaveRouter.shutdownBatchEngine(db);
+    } finally {
+      channel.finishAndReleaseAll();
+      StarEngraveRuleCatalog.clearTestOverride();
+      StarEngraveService.resetRandomRollSupplierForTest();
+      deleteTree(dir);
+    }
+  }
+
   private static void seedFullStockSchema(Database db) throws Exception {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
@@ -676,6 +787,42 @@ public final class StarEngraveServiceRegression {
       StarEngraveRuleCatalog.clearTestOverride();
       StarEngraveService.resetRandomRollSupplierForTest();
       deleteTree(dir);
+    }
+  }
+
+  private static Packet signed(int opcode, byte[] body) {
+    byte[] wire = Arrays.copyOf(body, body.length + 3);
+    byte[] frame = new PacketWriter().u16(FrameCodec.HEADER_LEN + wire.length)
+        .u16(FrameCodec.HASH_NETSTREAM).u16(opcode).bytes(body).u8(0).toByteArray();
+    int crc = 0;
+    for (byte part : frame) {
+      crc ^= (part & 255) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = (crc << 1 ^ ((crc & 32768) == 0 ? 0 : 0x8005)) & 65535;
+      }
+    }
+    wire[wire.length - 2] = (byte) (crc >>> 8);
+    wire[wire.length - 1] = (byte) crc;
+    return new Packet(opcode, wire);
+  }
+
+  private static GameContext openGameContext(Path dbPath, Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS character_quest("
+          + "character_id INTEGER, quest_id TEXT, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER)");
+    }
+    String prevDb = System.getProperty("jfzr.db.path");
+    System.setProperty("jfzr.db.path", dbPath.toString());
+    try {
+      var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      return ctor.newInstance(ServerConfig.load(), db);
+    } finally {
+      if (prevDb == null) {
+        System.clearProperty("jfzr.db.path");
+      } else {
+        System.setProperty("jfzr.db.path", prevDb);
+      }
     }
   }
 
@@ -829,6 +976,43 @@ public final class StarEngraveServiceRegression {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
+    }
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel ch) {
+    ch.runPendingTasks();
+    List<Packet> out = new ArrayList<>();
+    Object msg;
+    while ((msg = ch.readOutbound()) != null) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int pos = 0;
+          while (pos + FrameCodec.HEADER_LEN <= raw.length) {
+            int len = (raw[pos] & 0xFF) | ((raw[pos + 1] & 0xFF) << 8);
+            int op = (raw[pos + 4] & 0xFF) | ((raw[pos + 5] & 0xFF) << 8);
+            out.add(new Packet(op, Arrays.copyOfRange(raw, pos + FrameCodec.HEADER_LEN, pos + len)));
+            pos += len;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return out;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertSlotSync60812(Packet packet, int expectedTab, int expectedSlot, int expectedStack) {
+    Map<String, Object> decoded = ActorInventoryNativeCodec.decode(60812, packet.body()).values();
+    check(((Number) decoded.get("TabIndex")).intValue() == expectedTab, "60812 TabIndex=" + expectedTab);
+    check(((Number) decoded.get("SlotIndex")).intValue() == expectedSlot, "60812 SlotIndex=" + expectedSlot);
+    Map<String, Object> itemInfo = (Map<String, Object>) decoded.get("ItemInfo");
+    if (expectedStack == 0) {
+      check(((Number) itemInfo.get("ItemHash")).longValue() == 0L, "60812 empty slot ItemHash=0");
+    } else {
+      check(((Number) itemInfo.get("StackCount")).intValue() == expectedStack, "60812 StackCount=" + expectedStack);
     }
   }
 

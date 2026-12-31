@@ -17,6 +17,7 @@ import org.jfzr.combat.SkillCast;
 import org.jfzr.fairplay.CombatConsistencyValidator;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
@@ -26,6 +27,8 @@ final class StageProjectileContact {
   static final int FLAG_COUNTER = 1 << 1;
   static final int FLAG_AIRBORNE = 1 << 2;
   static final int FLAG_TOUGHNESS_BROKEN = 1 << 3;
+  static final String ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP =
+      "jfzr.combat.allowLegacy22bProjectileHit";
   private static final long POSITION_MAX_AGE_NANOS = 2_000_000_000L;
   private static final double AIRBORNE_MIN_LIFT = 20.0;
   private static final double AIRBORNE_VERTICAL_REACH = 400.0;
@@ -59,6 +62,7 @@ final class StageProjectileContact {
   }
 
   private static final class ContactLedger {
+    long entryGeneration;
     final Map<CastKey, CastRecord> casts =
         new LinkedHashMap<>(16, 0.75f, true) {
           @Override
@@ -69,6 +73,18 @@ final class StageProjectileContact {
     int meleePlayerSerial;
     long meleeWindowStartNanos;
     int meleeWindowHits;
+
+    ContactLedger(long entryGeneration) {
+      this.entryGeneration = entryGeneration;
+    }
+
+    void resetSector(long nextGeneration) {
+      entryGeneration = nextGeneration;
+      casts.clear();
+      meleePlayerSerial = 0;
+      meleeWindowStartNanos = 0L;
+      meleeWindowHits = 0;
+    }
   }
 
   static int onHitReport(StageCombatState room,
@@ -174,7 +190,12 @@ final class StageProjectileContact {
         attackerSerial, fromPlayer, npcSerial, npc, player, airborne, rng, now);
   }
 
-  private static boolean isTargetAirborne(
+  /**
+   * 只读浮空判定契约：结合目标属性与服务端观测高度判断目标是否处于浮空状态。
+   * 当前仅用于命中可达性检查与 0xCC65 的 {@link #FLAG_AIRBORNE} 标志位；
+   * 浮空增伤系数与原生击退/浮空向量广播需分别由边界外公式组（DamageFormulaEngine）与协议组协同接入。
+   */
+  static boolean isTargetAirborne(
       StageCombatState room, boolean fromPlayer, int npcSerial,
       DamageFormulaEngine.Actor target, long now) {
     if (target.stats().getOrDefault("Airborne", 0d) > 0) {
@@ -209,7 +230,9 @@ final class StageProjectileContact {
       BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
       boolean fromPlayer, int npcSerial, NpcCombatStatsResolver.Stats npc,
       DamageFormulaEngine.Actor player, boolean airborne, ThreadLocalRandom rng, long now) {
+    long exBefore = room.casts.exContactsTaken();
     var skill = fromPlayer ? room.casts.take(now) : null;
+    boolean exHit = fromPlayer && room.casts.exContactsTaken() > exBefore;
     boolean back = fromPlayer && room.geometry.behind(npcSerial, now);
     var attack = projectileAttack(room, npcSerial, npc, skill, back, now);
     DamageFormulaEngine.Damage rolled =
@@ -242,14 +265,15 @@ final class StageProjectileContact {
     }
     String skillId = skill == null ? null : skill.skillId();
     if (!projectileContactAllowed(
-            room, clientSession, fromPlayer, npcSerial, authoritativeDamage, skillId)
+            room, clientSession, fromPlayer, npcSerial, authoritativeDamage, skillId, now)
         || !verifyProjectileAuthority(
             room, clientSession, fromPlayer, targetSerial, npcSerial, skill, now)) {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
       return false;
     }
     return finishProjectileContact(room, clientSession, sendPacket, targetSerial, attackerSerial,
-        fromPlayer, npcSerial, skill, critical, back, counter, airborne, now, authoritativeDamage);
+        fromPlayer, exHit, npcSerial, skill, critical, back, counter, airborne, now,
+        authoritativeDamage);
   }
 
   static DamageFormulaEngine.Attack projectileAttack(StageCombatState room, int npcSerial,
@@ -286,42 +310,36 @@ final class StageProjectileContact {
       int npcSerial,
       double authoritativeDamage,
       long now) {
-    if (!Double.isFinite(authoritativeDamage) || authoritativeDamage < 0.0) {
-      return false;
-    }
-    if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
-      return true;
-    }
-    Vec origin = room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
-    Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
-    if (origin == null || targetPos == null) {
-      return false;
-    }
-    var rangeSignal =
-        CombatConsistencyValidator.range(
-            origin, targetPos, 0, 0, MAX_PROJECTILE_RANGE, 1200.0, 300L);
-    if (!rangeSignal.allowedEvent()) {
-      recordIntegrityViolation(room, clientSession, rangeSignal);
-      return false;
-    }
-    return true;
+    return projectileContactAllowed(
+        room, clientSession, fromPlayer, npcSerial, authoritativeDamage, null, now);
   }
 
   static boolean projectileContactAllowed(
       StageCombatState room, Session clientSession, boolean fromPlayer, int npcSerial, double authoritativeDamage) {
-    return projectileContactAllowed(room, clientSession, fromPlayer, npcSerial, authoritativeDamage, (String) null);
+    return projectileContactAllowed(
+        room, clientSession, fromPlayer, npcSerial, authoritativeDamage, null, System.nanoTime());
   }
 
   static boolean projectileContactAllowed(
       StageCombatState room, Session clientSession, boolean fromPlayer, int npcSerial,
       double authoritativeDamage, String skillId) {
+    return projectileContactAllowed(
+        room, clientSession, fromPlayer, npcSerial, authoritativeDamage, skillId, System.nanoTime());
+  }
+
+  static boolean projectileContactAllowed(
+      StageCombatState room, Session clientSession, boolean fromPlayer, int npcSerial,
+      double authoritativeDamage, String skillId, long now) {
     if (!Double.isFinite(authoritativeDamage) || authoritativeDamage < 0.0) {
       return false;
     }
     if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
       return true;
     }
-    Vec origin = finitePosition(clientSession.scenePosition());
+    Vec origin =
+        room == null
+            ? null
+            : room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
     if (origin == null) {
       return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
     }
@@ -350,8 +368,20 @@ final class StageProjectileContact {
   }
 
   private static ContactLedger ledgerFor(StageCombatState room) {
+    ContactLedger ledger;
     synchronized (LEDGERS) {
-      return LEDGERS.computeIfAbsent(room, unused -> new ContactLedger());
+      ledger = LEDGERS.computeIfAbsent(room, r -> new ContactLedger(r.sectors.entryGeneration));
+    }
+    synchronized (ledger) {
+      syncLedgerGeneration(room, ledger);
+    }
+    return ledger;
+  }
+
+  private static void syncLedgerGeneration(StageCombatState room, ContactLedger ledger) {
+    long generation = room.sectors.entryGeneration;
+    if (ledger.entryGeneration != generation) {
+      ledger.resetSector(generation);
     }
   }
 
@@ -366,10 +396,17 @@ final class StageProjectileContact {
     if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null || !projectileAuthorityEnabled()) {
       return true;
     }
-    Vec origin = rawPosition(clientSession.scenePosition());
+    Vec origin =
+        room == null
+            ? null
+            : room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
+    if (origin == null) {
+      return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
+    }
     Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
     ContactLedger ledger = ledgerFor(room);
     synchronized (ledger) {
+      syncLedgerGeneration(room, ledger);
       if (skill == null) {
         return verifyUnregisteredMelee(room, clientSession, targetSerial, origin, targetPos, ledger, now);
       }
@@ -562,29 +599,26 @@ final class StageProjectileContact {
       return;
     }
     long owner = clientSession.characterId();
-    var policy =
-        new org.jfzr.fairplay.FairPlayEnforcementEngine.Policy(
-            org.jfzr.admin.ServerTuning.factor(room.combatDb, "observe"),
-            org.jfzr.admin.ServerTuning.factor(room.combatDb, "correct"),
-            org.jfzr.admin.ServerTuning.factor(room.combatDb, "quarantine"),
-            org.jfzr.admin.ServerTuning.factor(room.combatDb, "suspend"),
-            30000);
+    Map<String, Double> tuningSnapshot = org.jfzr.admin.ServerTuning.snapshot(room.combatDb);
+    var policy = FairPlayReportBridge.policyFromSnapshot(tuningSnapshot);
     String remoteIp = extractRemoteIp(clientSession);
     org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision = null;
+    boolean shouldKick = false;
     try {
       var scorer =
           org.jfzr.fairplay.FairPlayRiskRegistry.engineFor(
               room.combatDb, clientSession.account(), owner, policy);
       decision = scorer.assessMonotonic(owner, System.currentTimeMillis(), event);
-      boolean enforce = resolveEnforcement(room, decision, owner);
+      boolean enforce = resolveEnforcement(tuningSnapshot, decision, owner);
+      shouldKick =
+          enforce
+              && (decision.grade() == org.jfzr.fairplay.FairPlayEnforcementEngine.Grade.QUARANTINE
+                  || decision.grade() == org.jfzr.fairplay.FairPlayEnforcementEngine.Grade.AUTO_SUSPEND);
       long banId =
           org.jfzr.fairplay.FairPlayBanStore.enforceDecision(
               room.combatDb, null, decision, clientSession.account(), remoteIp, enforce);
-      if (banId > 0) {
-        clientSession.revoke();
-        if (clientSession.channel() != null) {
-          clientSession.channel().close();
-        }
+      if (banId > 0 || shouldKick) {
+        kickSession(clientSession);
       }
     } catch (Exception failure) {
       // enforceDecision records SessionObservations only after WriteTxn commits, so this
@@ -599,13 +633,25 @@ final class StageProjectileContact {
               fallbackFailure.getMessage());
         }
       }
+      if (shouldKick) {
+        kickSession(clientSession);
+      }
+    }
+  }
+
+  private static void kickSession(Session clientSession) {
+    clientSession.revoke();
+    if (clientSession.channel() != null) {
+      clientSession.channel().close();
     }
   }
 
   private static boolean resolveEnforcement(
-      StageCombatState room, org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision, long owner) {
+      Map<String, Double> tuningSnapshot,
+      org.jfzr.fairplay.FairPlayEnforcementEngine.Decision decision,
+      long owner) {
     String enforceProp = System.getProperty("jfzr.p9.fairplayEnforce");
-    boolean tuningEnforce = org.jfzr.admin.ServerTuning.factor(room.combatDb, "enforce") >= 0.5;
+    boolean tuningEnforce = tuningSnapshot.getOrDefault("enforce", 1.0) >= 0.5;
     if (enforceProp != null) {
       return Boolean.parseBoolean(enforceProp) && tuningEnforce;
     }
@@ -638,15 +684,23 @@ final class StageProjectileContact {
       boolean fromPlayer, int npcSerial, org.jfzr.combat.SkillCast.Contact skill,
       boolean critical, boolean back, boolean counter, boolean airborne,
       long now, double authoritativeDamage) {
+    return finishProjectileContact(room, clientSession, sendPacket, targetSerial, attackerSerial,
+        fromPlayer, false, npcSerial, skill, critical, back, counter, airborne, now,
+        authoritativeDamage);
+  }
+
+  static boolean finishProjectileContact(StageCombatState room, Session clientSession,
+      BiConsumer<Integer, byte[]> sendPacket, int targetSerial, int attackerSerial,
+      boolean fromPlayer, boolean exHit, int npcSerial, org.jfzr.combat.SkillCast.Contact skill,
+      boolean critical, boolean back, boolean counter, boolean airborne,
+      long now, double authoritativeDamage) {
     double hpBefore = clientSession.combatPlayerHp();
     boolean applyToughness =
         fromPlayer
             && willApplyMonsterDamage(
                 room, clientSession, targetSerial, attackerSerial, authoritativeDamage);
-    org.jfzr.combat.ToughnessEngine.Snapshot toughnessBefore = null;
     org.jfzr.combat.ToughnessEngine.Snapshot toughnessAfter = null;
     if (applyToughness) {
-      toughnessBefore = room.toughness.snapshot(npcSerial, now);
       room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
       toughnessAfter = room.toughness.snapshot(npcSerial, now);
     }
@@ -659,11 +713,14 @@ final class StageProjectileContact {
     if (fromPlayer) {
       toughnessBroken =
           (toughnessAfter != null && toughnessAfter.broken()) || isBroken(room, npcSerial, now);
-      emitToughnessEdgeAndCleanup(
-          room, npcSerial, toughnessBefore, toughnessAfter, remainingHealth, sendPacket);
+      emitToughnessEdgeAndCleanup(room, npcSerial, toughnessAfter, remainingHealth, sendPacket);
       StageCombatCoordinator.recordPlayerHit(room, now);
       if (remainingHealth == 0.0) {
         StageCombatCoordinator.updateNpcCounterWindow(room, npcSerial, false, 0L);
+      }
+      if (!exHit && clientSession.characterId() > 0) {
+        room.casts.recordAuthoritativeHits(clientSession.characterId(), 1);
+        Phase8GameplayRouter.chargeServerAwakeningGauge(clientSession.characterId(), 10L);
       }
     } else if (targetSerial == clientSession.playerSerial()
         && (hpBefore < 0.0 || remainingHealth < hpBefore)) {
@@ -673,7 +730,7 @@ final class StageProjectileContact {
     byte[] healthReply = StageCombatWire.buildChangeHpResult(
         targetSerial, remainingHealth, true, StageCombatState.OUTPUT.showUi(), attackerSerial);
     sendPacket.accept(59254, healthReply);
-    if (StageCombatState.OUTPUT.projectileHit()) {
+    if (StageCombatState.OUTPUT.projectileHit() && isLegacy22bProjectileHitAllowed()) {
       int hitFlags = encodeHitFlags(remainingHealth == 0.0, counter, airborne, toughnessBroken);
       Packet hitPacket = P12ConditionalS2cCodec.encodeProjectileHit(
           new P12ConditionalS2cCodec.ProjectileHitData(java.util.List.of(
@@ -688,6 +745,10 @@ final class StageProjectileContact {
       sendPacket.accept(ReviveCodec.PLAYER_DEAD, ReviveCodec.dead(targetSerial));
     }
     return true;
+  }
+
+  private static boolean isLegacy22bProjectileHitAllowed() {
+    return Boolean.parseBoolean(System.getProperty(ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, "false"));
   }
 
   private static int encodeHitFlags(
@@ -735,19 +796,18 @@ final class StageProjectileContact {
   private static void emitToughnessEdgeAndCleanup(
       StageCombatState room,
       int npcSerial,
-      org.jfzr.combat.ToughnessEngine.Snapshot before,
       org.jfzr.combat.ToughnessEngine.Snapshot after,
       double remainingHealth,
       BiConsumer<Integer, byte[]> sendPacket) {
-    boolean breakEdge = (before == null || !before.broken()) && after != null && after.broken();
-    if (sendPacket != null && after != null && (breakEdge || remainingHealth == 0.0)) {
+    if (remainingHealth != 0.0) {
+      return;
+    }
+    if (sendPacket != null && after != null) {
       for (Packet frame : org.jfzr.combat.CombatFeedbackSync.frames(after)) {
         sendPacket.accept(frame.opcode(), frame.body());
       }
     }
-    if (remainingHealth == 0.0) {
-      room.toughness.remove(npcSerial);
-    }
+    room.toughness.remove(npcSerial);
   }
 
   static int onPlayerStatusDelta(StageCombatState room,

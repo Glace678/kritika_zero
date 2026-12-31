@@ -17,6 +17,7 @@ public final class PacketReaderBoundsRegression {
     verifyScalarBounds();
     verifyBytesBounds();
     verifyLenPrefixedUtf8Bounds();
+    verifyWriterBoundsAndOverflow();
     verifyTruncatedCodecRegressions();
     verifyValidReadsAndBoundaries();
     System.out.println("packet_reader_bounds: all checks passed");
@@ -133,21 +134,86 @@ public final class PacketReaderBoundsRegression {
   }
 
   private static void verifyLenPrefixedUtf8Bounds() {
-    byte[] truncatedBody = new byte[] {0x10, 0x00, 'a', 'b'};
-    expectIllegalArg(
-        "lenPrefixedUtf8 declared length exceeds remaining",
-        () -> new PacketReader(truncatedBody).lenPrefixedUtf8());
+    PacketReader truncated = new PacketReader(new byte[] {0x10, 0x00, 'a', 'b'});
+    expectIllegalArg("lenPrefixedUtf8 declared length exceeds remaining", truncated::lenPrefixedUtf8);
+    assertEquals(0, truncated.position(), "position unchanged after truncated lenPrefixedUtf8");
+    assertEquals(4, truncated.remaining(), "remaining unchanged after truncated lenPrefixedUtf8");
 
-    byte[] hugeDeclaredLength = new byte[] {(byte) 0xFF, (byte) 0xFF, 'x'};
+    PacketReader hugeDeclared = new PacketReader(new byte[] {(byte) 0xFF, (byte) 0xFF, 'x'});
+    expectIllegalArg("lenPrefixedUtf8 max u16 on short buffer", hugeDeclared::lenPrefixedUtf8);
+    assertEquals(0, hugeDeclared.position(), "position unchanged after max u16 lenPrefixedUtf8");
+    assertEquals(3, hugeDeclared.remaining(), "remaining unchanged after max u16 lenPrefixedUtf8");
+
+    PacketReader midCursor = new PacketReader(new byte[] {0x7F, 0x05, 0x00, 'a', 'b'});
+    assertEquals(0x7F, midCursor.u8(), "advance midCursor to 1");
+    expectIllegalArg("lenPrefixedUtf8 truncated at mid cursor", midCursor::lenPrefixedUtf8);
+    assertEquals(1, midCursor.position(), "mid-cursor position unchanged after truncated utf8");
+    assertEquals(4, midCursor.remaining(), "mid-cursor remaining unchanged after truncated utf8");
+
+    PacketReader embeddedNul = new PacketReader(new byte[] {0x03, 0x00, 'a', 0x00, 'b'});
+    expectIllegalArg("lenPrefixedUtf8 embedded NUL rejected", embeddedNul::lenPrefixedUtf8);
+    assertEquals(0, embeddedNul.position(), "position unchanged after embedded NUL utf8");
+    assertEquals(5, embeddedNul.remaining(), "remaining unchanged after embedded NUL utf8");
+
+    PacketReader empty = new PacketReader(new byte[0]);
+    expectIllegalArg("lenPrefixedUtf8 on empty buffer", empty::lenPrefixedUtf8);
+    assertEquals(0, empty.position(), "position unchanged on empty lenPrefixedUtf8");
+
+    PacketReader oneByte = new PacketReader(new byte[] {0x01});
+    expectIllegalArg("lenPrefixedUtf8 on 1-byte buffer", oneByte::lenPrefixedUtf8);
+    assertEquals(0, oneByte.position(), "position unchanged on 1-byte lenPrefixedUtf8");
+    assertEquals(1, oneByte.remaining(), "remaining unchanged on 1-byte lenPrefixedUtf8");
+  }
+
+  private static void verifyWriterBoundsAndOverflow() {
+    PacketWriter guarded = new PacketWriter().u8(0x5A);
     expectIllegalArg(
-        "lenPrefixedUtf8 max u16 on short buffer",
-        () -> new PacketReader(hugeDeclaredLength).lenPrefixedUtf8());
+        "lenPrefixedUtf8 65536 bytes overflow", () -> guarded.lenPrefixedUtf8("a".repeat(65536)));
+    assertEquals(1, guarded.size(), "writer size unchanged after 65536B lenPrefixedUtf8");
+
+    expectIllegalArg("lenPrefixedUtf8 embedded NUL", () -> guarded.lenPrefixedUtf8("a\0b"));
+    assertEquals(1, guarded.size(), "writer size unchanged after embedded NUL lenPrefixedUtf8");
+
+    expectIllegalArg("fixedBytes(-1)", () -> guarded.fixedBytes(new byte[4], -1));
+    assertEquals(1, guarded.size(), "writer size unchanged after fixedBytes(-1)");
 
     expectIllegalArg(
-        "lenPrefixedUtf8 on empty buffer", () -> new PacketReader(new byte[0]).lenPrefixedUtf8());
+        "fixedBytes(Integer.MIN_VALUE)",
+        () -> guarded.fixedBytes(new byte[4], Integer.MIN_VALUE));
+    assertEquals(1, guarded.size(), "writer size unchanged after fixedBytes(MIN_VALUE)");
+
+    expectIllegalArg("fixedUtf16(-10)", () -> guarded.fixedUtf16("abc", -10));
+    assertEquals(1, guarded.size(), "writer size unchanged after fixedUtf16(-10)");
+
+    expectIllegalArg("fixedUtf16(0x40000001)", () -> guarded.fixedUtf16("abc", 0x40000001));
+    assertEquals(1, guarded.size(), "writer size unchanged after fixedUtf16(0x40000001)");
+
     expectIllegalArg(
-        "lenPrefixedUtf8 on 1-byte buffer",
-        () -> new PacketReader(new byte[] {0x01}).lenPrefixedUtf8());
+        "fixedUtf16(Integer.MAX_VALUE)", () -> guarded.fixedUtf16("abc", Integer.MAX_VALUE));
+    assertEquals(1, guarded.size(), "writer size unchanged after fixedUtf16(MAX_VALUE)");
+
+    guarded.fixedBytes(new byte[4], 0).fixedUtf16("abc", 0);
+    assertEquals(1, guarded.size(), "zero-length fixedBytes/fixedUtf16 write 0 bytes");
+
+    String maxUtf8 = "a".repeat(65535);
+    byte[] maxEncoded = new PacketWriter().lenPrefixedUtf8(maxUtf8).toByteArray();
+    assertEquals(65537, maxEncoded.length, "65535B lenPrefixedUtf8 total length");
+    assertEquals(0xFF, maxEncoded[0] & 0xFF, "65535B lenPrefixedUtf8 prefix low byte");
+    assertEquals(0xFF, maxEncoded[1] & 0xFF, "65535B lenPrefixedUtf8 prefix high byte");
+    PacketReader maxReader = new PacketReader(maxEncoded);
+    if (!maxUtf8.equals(maxReader.lenPrefixedUtf8()) || maxReader.remaining() != 0) {
+      throw new AssertionError("65535B lenPrefixedUtf8 round-trip mismatch");
+    }
+
+    byte[] nullEncoded = new PacketWriter().lenPrefixedUtf8(null).toByteArray();
+    if (!Arrays.equals(new byte[] {0x00, 0x00}, nullEncoded)) {
+      throw new AssertionError("null lenPrefixedUtf8 should write two zero bytes");
+    }
+
+    byte[] fixedWide = new PacketWriter().fixedUtf16("AB", 4).toByteArray();
+    if (!Arrays.equals(new byte[] {'A', 0, 'B', 0, 0, 0, 0, 0}, fixedWide)) {
+      throw new AssertionError("fixedUtf16(\"AB\", 4) zero-padding mismatch");
+    }
   }
 
   private static void verifyValidReadsAndBoundaries() {

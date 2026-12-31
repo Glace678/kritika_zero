@@ -7,11 +7,17 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 
 final class ReforgeDiceSchema {
   private static final String DICE_REFORGE_TABLE_DDL =
@@ -62,5 +68,32 @@ final class ReforgeDiceSchema {
     try (Statement statement = connection.createStatement()) {
       statement.execute(DICE_REFORGE_TABLE_DDL);
     }
+  }
+
+  static Map<Long, Map<Integer, String>> loadCharacterDiceEventOptions(
+      Connection connection, int characterId) throws SQLException {
+    if (connection == null || characterId <= 0
+        || !TradeModels.tableExists(connection, "p12_dice_reforge_state")) {
+      return Map.of();
+    }
+    String sql =
+        "SELECT instance_id, option_slot, event_option_id FROM p12_dice_reforge_state "
+            + "WHERE character_id = ? ORDER BY instance_id ASC, option_slot ASC";
+    LinkedHashMap<Long, LinkedHashMap<Integer, String>> grouped = new LinkedHashMap<>();
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          grouped
+              .computeIfAbsent(rows.getLong(1), ignored -> new LinkedHashMap<>())
+              .put(rows.getInt(2), rows.getString(3));
+        }
+      }
+    }
+    LinkedHashMap<Long, Map<Integer, String>> result = new LinkedHashMap<>(grouped.size() * 2);
+    for (Map.Entry<Long, LinkedHashMap<Integer, String>> entry : grouped.entrySet()) {
+      result.put(entry.getKey(), Collections.unmodifiableMap(entry.getValue()));
+    }
+    return Collections.unmodifiableMap(result);
   }
 }

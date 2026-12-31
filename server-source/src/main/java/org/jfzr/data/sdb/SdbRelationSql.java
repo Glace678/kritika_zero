@@ -15,9 +15,14 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import org.jfzr.feature.WriteTxn;
 
-final class SdbRelationSql {
+public final class SdbRelationSql {
+  private static final Set<String> ALLOWED_COLUMN_TYPES =
+      Set.of("TEXT", "INTEGER", "REAL", "BLOB", "NUMERIC");
+
   private SdbRelationSql() {}
 
   static int indexIds(Connection connection) throws SQLException {
@@ -98,8 +103,43 @@ final class SdbRelationSql {
     }
   }
 
-  static String quote(String name) {
+  public static String quote(String name) {
+    if (name == null || name.isEmpty() || name.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("SQL 标识符不能为空且不能包含 NUL 字符");
+    }
     return "\"" + name.replace("\"", "\"\"") + "\"";
+  }
+
+  public static String quoteLiteral(String value) {
+    if (value == null || value.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("SQL 字符串字面量不能为 null 或包含 NUL 字符");
+    }
+    return "'" + value.replace("'", "''") + "'";
+  }
+
+  static boolean hasAllColumns(Connection connection, String table, String... required)
+      throws SQLException {
+    if (!tableExists(connection, table)) {
+      return false;
+    }
+    List<String> columns = columnsOf(connection, table);
+    for (String column : required) {
+      if (!hasColumn(columns, column)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static String positiveParentRowIdSql(String expr) {
+    return expr
+        + " IS NOT NULL AND CAST("
+        + expr
+        + " AS INTEGER) > 0 AND CAST(CAST("
+        + expr
+        + " AS INTEGER) AS TEXT) = CAST("
+        + expr
+        + " AS TEXT)";
   }
 
   static boolean hasColumn(Collection<String> columns, String target) {
@@ -147,23 +187,35 @@ final class SdbRelationSql {
     return ch >= 'A' && ch <= 'Z' ? (char) (ch + ('a' - 'A')) : ch;
   }
 
-  static void addColumn(
+  public static void addColumn(
       Connection connection,
-      String addColumnKey,
-      String inputAddColumnKey,
-      String localAddColumnKey)
+      String table,
+      String column,
+      String columnType)
       throws Exception {
-    if (!hasColumn(connection, addColumnKey, inputAddColumnKey)) {
+    String normalizedType = validateColumnType(columnType);
+    if (!hasColumn(connection, table, column)) {
       try (Statement statement = connection.createStatement()) {
         statement.executeUpdate(
             "ALTER TABLE "
-                + quote(addColumnKey)
+                + quote(table)
                 + " ADD COLUMN "
-                + quote(inputAddColumnKey)
+                + quote(column)
                 + " "
-                + localAddColumnKey);
+                + normalizedType);
       }
     }
+  }
+
+  private static String validateColumnType(String columnType) {
+    if (columnType == null) {
+      throw new IllegalArgumentException("SQLite 列类型不能为空");
+    }
+    String normalized = columnType.trim().toUpperCase(Locale.ROOT);
+    if (!ALLOWED_COLUMN_TYPES.contains(normalized)) {
+      throw new IllegalArgumentException("不支持的 SQLite 列类型: " + columnType);
+    }
+    return normalized;
   }
 
 }

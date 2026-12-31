@@ -333,7 +333,8 @@ final class RaidInstanceStore {
     }
   }
 
-  private record MemberReadiness(int characterId, boolean ready, boolean inWaitingVillage) {}
+  private record MemberReadiness(
+      int characterId, boolean ready, boolean inWaitingVillage, boolean delayed) {}
 
   static boolean startRaid(
       Connection conn, int raidSerial, int actorId, String weekKey, long now) throws SQLException {
@@ -442,6 +443,17 @@ final class RaidInstanceStore {
     }
     boolean checkNonLeaderReady = members.size() > 1;
     for (MemberReadiness member : members) {
+      if (member.delayed()) {
+        return RaidInstanceService.RaidActionResult.fail(
+            raidSerial, RaidInstanceService.COND_INVALID_STATE,
+            "Member " + member.characterId() + " is delayed");
+      }
+      RaidInstanceService.RaidActionResult entryCheck = validateEntryRequirements(
+          conn, member.characterId(), region, RaidInstanceService.EntryPolicy.STRICT);
+      if (!entryCheck.success()) {
+        return RaidInstanceService.RaidActionResult.fail(
+            raidSerial, entryCheck.conditionResult(), entryCheck.message());
+      }
       if (isLockedOut(conn, member.characterId(), region, weekKey)) {
         return RaidInstanceService.RaidActionResult.fail(
             raidSerial, RaidInstanceService.COND_MEMBER_LOCKED_OUT,
@@ -467,13 +479,14 @@ final class RaidInstanceStore {
   private static List<MemberReadiness> loadMemberReadiness(Connection conn, int raidSerial)
       throws SQLException {
     List<MemberReadiness> members = new ArrayList<>();
-    String sql = "SELECT character_id, is_ready, in_waiting_village FROM raid_member "
+    String sql = "SELECT character_id, is_ready, in_waiting_village, is_delayed FROM raid_member "
         + "WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          members.add(new MemberReadiness(rs.getInt(1), rs.getInt(2) != 0, rs.getInt(3) != 0));
+          members.add(new MemberReadiness(
+              rs.getInt(1), rs.getInt(2) != 0, rs.getInt(3) != 0, rs.getInt(4) != 0));
         }
       }
     }
@@ -517,6 +530,9 @@ final class RaidInstanceStore {
       ps.setInt(1, raidSerial);
       ps.executeUpdate();
     }
+    if (PvpMatchService.hasTable(conn, "raid_kick_vote")) {
+      deleteKickVote(conn, raidSerial);
+    }
   }
 
   static boolean retryFailedRaid(Connection conn, int raidSerial, int leaderId, long now)
@@ -532,10 +548,24 @@ final class RaidInstanceStore {
       }
     }
     String resetSql = "UPDATE raid_member SET damage_dealt=0, is_ready=0, in_waiting_village=0, "
-        + "member_state=1 WHERE raid_serial=?";
+        + "member_state=1, is_delayed=0, logout_time_ms=0 WHERE raid_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(resetSql)) {
       ps.setInt(1, raidSerial);
       ps.executeUpdate();
+    }
+    if (PvpMatchService.hasTable(conn, "raid_stage_state")) {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "DELETE FROM raid_stage_state WHERE raid_serial=?")) {
+        ps.setInt(1, raidSerial);
+        ps.executeUpdate();
+      }
+    }
+    if (PvpMatchService.hasTable(conn, "raid_kick_vote")) {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "DELETE FROM raid_kick_vote WHERE raid_serial=?")) {
+        ps.setInt(1, raidSerial);
+        ps.executeUpdate();
+      }
     }
     return true;
   }
@@ -667,7 +697,8 @@ final class RaidInstanceStore {
     if (removed == 0 || info == null) {
       return;
     }
-    NextLeader next = findNextMember(conn, raidSerial);
+    pruneKickVoteOnMemberExit(conn, raidSerial, characterId);
+    NextLeader next = findNextOnlineMember(conn, raidSerial);
     if (next == null) {
       if ("IN_PROGRESS".equals(info.state())) {
         failRaidInTx(conn, raidSerial, now);
@@ -695,7 +726,7 @@ final class RaidInstanceStore {
 
   private static void transferLeaderOrDisband(Connection conn, int raidSerial, long now)
       throws SQLException {
-    NextLeader next = findNextMember(conn, raidSerial);
+    NextLeader next = findNextOnlineMember(conn, raidSerial);
     if (next != null) {
       transferLeader(conn, raidSerial, next, now);
       return;
@@ -715,7 +746,8 @@ final class RaidInstanceStore {
   record RaidSnapshot(
       int raidSerial, String title, String regionId, int leaderId, long leaderAccountId,
       String state, int currentPhase, int maxPhases, boolean isRecruit, int progressPoint,
-      List<Integer> memberIds) {}
+      List<Integer> memberIds, List<MemberRow> members, List<StageStateRecord> stageStates,
+      long createdAt) {}
 
   record MemberProfile(
       int characterId, long accountId, String playerName, int classType, int level) {}
@@ -737,7 +769,7 @@ final class RaidInstanceStore {
 
   static RaidSnapshot loadRaidSnapshot(Connection conn, int raidSerial) throws SQLException {
     String sql = "SELECT title, region_id, leader_id, leader_account_id, state, "
-        + "current_phase, max_phases, is_recruit, progress_point "
+        + "current_phase, max_phases, is_recruit, progress_point, created_at "
         + "FROM raid_instance WHERE raid_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
@@ -745,11 +777,13 @@ final class RaidInstanceStore {
         if (!rs.next()) {
           return null;
         }
-        List<Integer> members = loadMemberIds(conn, raidSerial);
+        List<MemberRow> members = loadMembers(conn, raidSerial);
+        List<Integer> memberIds = members.stream().map(MemberRow::characterId).toList();
+        List<StageStateRecord> stageStates = loadStageStates(conn, raidSerial);
         return new RaidSnapshot(
             raidSerial, rs.getString(1), rs.getString(2), rs.getInt(3), rs.getLong(4),
             rs.getString(5), rs.getInt(6), rs.getInt(7), rs.getInt(8) != 0, rs.getInt(9),
-            members);
+            memberIds, List.copyOf(members), List.copyOf(stageStates), rs.getLong(10));
       }
     }
   }
@@ -813,7 +847,10 @@ final class RaidInstanceStore {
       boolean inWaitingVillage,
       int memberState,
       long damageDealt,
-      long joinedAt) {
+      long joinedAt,
+      long villageDps,
+      int overPower,
+      long logoutTimeMs) {
     int wireMemberState() {
       if (memberState <= 0) {
         return 0;
@@ -890,14 +927,15 @@ final class RaidInstanceStore {
   static RequesterRow loadRequester(Connection conn, int raidSerial, int characterId) throws SQLException {
     String sql = raidSerial > 0
         ? "SELECT raid_serial,character_id,account_id,player_name,region_id,level,class_type,requested_at "
-            + "FROM raid_join_requester WHERE character_id=? AND (raid_serial=? OR raid_serial=0) "
-            + "ORDER BY raid_serial DESC LIMIT 1"
+            + "FROM raid_join_requester WHERE raid_serial=? AND character_id=? LIMIT 1"
         : "SELECT raid_serial,character_id,account_id,player_name,region_id,level,class_type,requested_at "
             + "FROM raid_join_requester WHERE character_id=? ORDER BY requested_at DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, characterId);
       if (raidSerial > 0) {
-        ps.setInt(2, raidSerial);
+        ps.setInt(1, raidSerial);
+        ps.setInt(2, characterId);
+      } else {
+        ps.setInt(1, characterId);
       }
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? readRequesterRow(rs) : null;
@@ -1039,10 +1077,21 @@ final class RaidInstanceStore {
         rs.getLong(11), rs.getLong(12), rs.getInt(13));
   }
 
+  private static String memberSelectColumns(Connection conn) throws SQLException {
+    String dpsCol = org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", "village_dps")
+        ? "village_dps" : "0";
+    String opCol = org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", "over_power")
+        ? "over_power" : "0";
+    String logoutCol = org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", "logout_time_ms")
+        ? "logout_time_ms" : "0";
+    return "raid_serial,character_id,account_id,player_name,class_type,level,"
+        + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at,"
+        + dpsCol + "," + opCol + "," + logoutCol;
+  }
+
   static List<MemberRow> loadMembers(Connection conn, int raidSerial) throws SQLException {
-    String sql = "SELECT raid_serial,character_id,account_id,player_name,class_type,level,"
-        + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at "
-        + "FROM raid_member WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
+    String sql = "SELECT " + memberSelectColumns(conn)
+        + " FROM raid_member WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
     List<MemberRow> members = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
@@ -1056,9 +1105,8 @@ final class RaidInstanceStore {
   }
 
   static MemberRow loadMember(Connection conn, int raidSerial, int characterId) throws SQLException {
-    String sql = "SELECT raid_serial,character_id,account_id,player_name,class_type,level,"
-        + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at "
-        + "FROM raid_member WHERE raid_serial=? AND character_id=?";
+    String sql = "SELECT " + memberSelectColumns(conn)
+        + " FROM raid_member WHERE raid_serial=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       ps.setInt(2, characterId);
@@ -1072,14 +1120,15 @@ final class RaidInstanceStore {
     return new MemberRow(
         rs.getInt(1), rs.getInt(2), rs.getLong(3), rs.getString(4), rs.getInt(5), rs.getInt(6),
         rs.getInt(7), rs.getInt(8) != 0, rs.getInt(9) != 0, rs.getInt(10), rs.getLong(11),
-        rs.getLong(12));
+        rs.getLong(12), rs.getLong(13), rs.getInt(14), rs.getLong(15));
   }
 
   static boolean updateRaidMeta(
       Connection conn, int raidSerial, int leaderId, String title, boolean isRecruit, long now)
       throws SQLException {
+    String stateFilter = isRecruit ? "state='RECRUITING'" : "state IN ('RECRUITING','IN_PROGRESS')";
     String sql = "UPDATE raid_instance SET title=?, is_recruit=?, updated_at=? "
-        + "WHERE raid_serial=? AND leader_id=? AND state IN ('RECRUITING','IN_PROGRESS')";
+        + "WHERE raid_serial=? AND leader_id=? AND " + stateFilter;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, title);
       ps.setInt(2, isRecruit ? 1 : 0);
@@ -1113,11 +1162,13 @@ final class RaidInstanceStore {
   static long changeLeaderByTarget(
       Connection conn, int raidSerial, int actorLeaderId, long targetIdOrAccount, long now)
       throws SQLException {
-    if (!isLeader(conn, raidSerial, actorLeaderId)) {
+    RaidStateInfo stateInfo = loadRaidStateInfo(conn, raidSerial);
+    if (stateInfo == null || stateInfo.leaderId() != actorLeaderId
+        || (!"RECRUITING".equals(stateInfo.state()) && !"IN_PROGRESS".equals(stateInfo.state()))) {
       return 0L;
     }
     String sql = "SELECT character_id, account_id FROM raid_member WHERE raid_serial=? "
-        + "AND (account_id=? OR character_id=?) AND character_id<>? LIMIT 1";
+        + "AND (account_id=? OR character_id=?) AND character_id<>? AND is_delayed=0 LIMIT 1";
     int nextChar = 0;
     long nextAcc = 0L;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -1183,7 +1234,12 @@ final class RaidInstanceStore {
   static LeaveOutcome leaveRaidWithOutcome(
       Connection conn, int raidSerial, int characterId, long now) throws SQLException {
     RaidStateInfo stateInfo = loadRaidStateInfo(conn, raidSerial);
-    boolean wasLeader = stateInfo != null && stateInfo.leaderId() == characterId;
+    if (stateInfo == null
+        || "CLEARED".equals(stateInfo.state())
+        || "DISBANDED".equals(stateInfo.state())) {
+      return new LeaveOutcome(false, 0L);
+    }
+    boolean wasLeader = stateInfo.leaderId() == characterId;
     int removed;
     try (PreparedStatement ps = conn.prepareStatement(
         "DELETE FROM raid_member WHERE raid_serial=? AND character_id=?")) {
@@ -1194,7 +1250,8 @@ final class RaidInstanceStore {
     if (removed == 0) {
       return new LeaveOutcome(false, 0L);
     }
-    NextLeader next = findNextMember(conn, raidSerial);
+    pruneKickVoteOnMemberExit(conn, raidSerial, characterId);
+    NextLeader next = findNextOnlineMember(conn, raidSerial);
     if (next != null) {
       if (wasLeader) {
         transferLeader(conn, raidSerial, next, now);
@@ -1223,6 +1280,17 @@ final class RaidInstanceStore {
   static NextLeader findNextMember(Connection conn, int raidSerial) throws SQLException {
     String sql = "SELECT character_id, account_id FROM raid_member "
         + "WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? new NextLeader(rs.getInt(1), rs.getLong(2)) : null;
+      }
+    }
+  }
+
+  static NextLeader findNextOnlineMember(Connection conn, int raidSerial) throws SQLException {
+    String sql = "SELECT character_id, account_id FROM raid_member "
+        + "WHERE raid_serial=? ORDER BY is_delayed ASC, joined_at ASC, character_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       try (ResultSet rs = ps.executeQuery()) {
@@ -1456,16 +1524,7 @@ final class RaidInstanceStore {
   static boolean editRaid(
       Connection conn, int raidSerial, int leaderId, String title, boolean isRecruit, long now)
       throws SQLException {
-    String sql = "UPDATE raid_instance SET title=?, is_recruit=?, updated_at=? "
-        + "WHERE raid_serial=? AND leader_id=? AND state IN ('RECRUITING','IN_PROGRESS')";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, title);
-      ps.setInt(2, isRecruit ? 1 : 0);
-      ps.setLong(3, now);
-      ps.setInt(4, raidSerial);
-      ps.setInt(5, leaderId);
-      return ps.executeUpdate() == 1;
-    }
+    return updateRaidMeta(conn, raidSerial, leaderId, title, isRecruit, now);
   }
 
   static boolean setMemberParty(Connection conn, int raidSerial, int targetId, int partyIndex)
@@ -1523,9 +1582,50 @@ final class RaidInstanceStore {
     }
   }
 
+  static void pruneKickVoteOnMemberExit(Connection conn, int raidSerial, int characterId)
+      throws SQLException {
+    if (raidSerial <= 0 || characterId <= 0 || !PvpMatchService.hasTable(conn, "raid_kick_vote")) {
+      return;
+    }
+    KickVoteRecord vote = loadKickVote(conn, raidSerial);
+    if (vote == null) {
+      return;
+    }
+    if (vote.targetId() == characterId) {
+      deleteKickVote(conn, raidSerial);
+      return;
+    }
+    String nextYes = removeVoterId(vote.yesVoters(), characterId);
+    String nextNo = removeVoterId(vote.noVoters(), characterId);
+    if (!nextYes.equals(vote.yesVoters()) || !nextNo.equals(vote.noVoters())) {
+      upsertKickVote(
+          conn, raidSerial, vote.initiatorId(), vote.targetId(),
+          nextYes, nextNo, vote.startedAt(), vote.expiresAt());
+    }
+  }
+
+  private static String removeVoterId(String raw, int characterId) {
+    if (raw == null || raw.isBlank()) {
+      return "";
+    }
+    String target = String.valueOf(characterId);
+    StringBuilder sb = new StringBuilder();
+    for (String part : raw.split(",")) {
+      String trimmed = part.trim();
+      if (trimmed.isEmpty() || target.equals(trimmed)) {
+        continue;
+      }
+      if (sb.length() > 0) {
+        sb.append(',');
+      }
+      sb.append(trimmed);
+    }
+    return sb.toString();
+  }
+
   static boolean markMemberDelayed(
       Connection conn, int raidSerial, int characterId, long logoutTimeMs) throws SQLException {
-    String sql = "UPDATE raid_member SET is_delayed=1, logout_time_ms=?, member_state=2 "
+    String sql = "UPDATE raid_member SET is_delayed=1, logout_time_ms=?, member_state=0 "
         + "WHERE raid_serial=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, logoutTimeMs);
@@ -1651,6 +1751,39 @@ final class RaidInstanceStore {
       }
     }
     return stages;
+  }
+
+  static boolean isStageReadableByMember(Connection conn, int raidSerial, int characterId)
+      throws SQLException {
+    if (raidSerial <= 0 || characterId <= 0) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM raid_instance r JOIN raid_member m ON m.raid_serial=r.raid_serial "
+        + "WHERE r.raid_serial=? AND m.character_id=? "
+        + "AND r.state IN ('IN_PROGRESS','FAILED','CLEARED') LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static int findLatestStageReadableRaid(Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0) {
+      return 0;
+    }
+    String sql = "SELECT r.raid_serial FROM raid_instance r "
+        + "JOIN raid_member m ON m.raid_serial=r.raid_serial "
+        + "WHERE m.character_id=? AND r.state IN ('IN_PROGRESS','FAILED','CLEARED') "
+        + "ORDER BY r.raid_serial DESC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
   }
 
   static boolean hasLeaderStageProgress(Connection conn, int raidSerial, int actorId)

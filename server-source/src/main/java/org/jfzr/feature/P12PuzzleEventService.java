@@ -21,6 +21,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
@@ -215,16 +216,16 @@ public final class P12PuzzleEventService {
         "inactive puzzle attendance event: " + eventId);
     ensureSchema(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
-    stateDao.runAtomic(
-        true,
-        connection -> {
-          claimPuzzleAttendanceInTx(connection, characterId, eventId, businessDay, nowMillis);
-          return Boolean.TRUE;
-        });
+    List<InventorySlotSync> syncedSlots =
+        stateDao.runAtomic(
+            true,
+            connection ->
+                claimPuzzleAttendanceInTx(connection, characterId, eventId, businessDay, nowMillis));
     overrides.put("Result", 0);
+    P12EventRewardBridge.markInventorySync(overrides, syncedSlots);
   }
 
-  private static void claimPuzzleAttendanceInTx(
+  private static List<InventorySlotSync> claimPuzzleAttendanceInTx(
       Connection connection, int characterId, String eventId, String businessDay, long nowMillis)
       throws SQLException {
     String sql =
@@ -242,8 +243,9 @@ public final class P12PuzzleEventService {
       }
     }
     if (TradeModels.tableExists(connection, "character_inventory")) {
-      grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
+      return grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
     }
+    return List.of();
   }
 
   private static String parseInfoEventId(Packet packet) {
@@ -563,7 +565,7 @@ public final class P12PuzzleEventService {
     if (freeSlot < 0) {
       throw new BusinessRejectionException("Inventory full for puzzle reward");
     }
-    long nextSerial = nextInventorySerialInTx(connection);
+    long nextSerial = InventorySerialAllocator.nextLowSerial(connection);
     String insertSql =
         "INSERT INTO character_inventory "
             + "(character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, "
@@ -599,13 +601,5 @@ public final class P12PuzzleEventService {
       }
     }
     return used;
-  }
-
-  private static long nextInventorySerialInTx(Connection connection) throws SQLException {
-    String sql = "SELECT COALESCE(MAX(item_serial), 0) + 1 FROM character_inventory";
-    try (PreparedStatement stmt = connection.prepareStatement(sql);
-        ResultSet rows = stmt.executeQuery()) {
-      return rows.next() ? rows.getLong(1) : 1L;
-    }
   }
 }

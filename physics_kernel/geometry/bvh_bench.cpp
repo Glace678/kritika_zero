@@ -216,9 +216,13 @@ void runSize(int size, bool local, bool cpuClock) {
     auto p99 = static_cast<std::size_t>(std::ceil(count * .99) - 1);
     double treeMicros = times.tree[p99];
     double linearMicros = times.linear[p99];
+    double speedup = 0.0;
+    if (treeMicros > 0) {
+        speedup = linearMicros / treeMicros;
+    }
     std::cout << size << ',' << times.tree.size() << ',' << times.hits << ',' << buildMs << ','
               << times.nodeTests / count << ',' << times.leafTests / count << ','
-              << treeMicros << ',' << linearMicros << ',' << linearMicros / treeMicros << '\n';
+              << treeMicros << ',' << linearMicros << ',' << speedup << '\n';
 }
 }
 

@@ -11,32 +11,58 @@ import java.net.UnknownHostException;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Locale;
 import java.util.Set;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 
 final class GmEnforcementGuards {
+  static final long SUPER_ADMIN_IP_TTL_SECONDS = 30L * 86_400L;
   private static final String TABLE_EXISTS_SQL =
       "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?";
 
   private GmEnforcementGuards() {}
 
-  static boolean isProtectedAccount(Connection connection, String account) throws SQLException {
-    if (account == null || account.isBlank()) {
+  private static String normalizeAccount(String account) {
+    return account.strip().toLowerCase(Locale.ROOT);
+  }
+
+  private static boolean hasGmRole(Connection connection, String normalizedAccount, String role)
+      throws SQLException {
+    if (!tableExists(connection, "p9_gm_roles")) {
       return false;
     }
-    String normalized = account.trim();
-    if ("admin".equalsIgnoreCase(normalized)) {
+    if (scalar(
+            connection,
+            "SELECT COUNT(*) FROM p9_gm_roles WHERE account=? AND role=?",
+            normalizedAccount,
+            role)
+        > 0) {
+      return true;
+    }
+    var candidates = rows(connection, "SELECT account FROM p9_gm_roles WHERE role=?", role);
+    for (var row : candidates) {
+      Object raw = row.get("account");
+      if (raw != null && normalizeAccount(String.valueOf(raw)).equals(normalizedAccount)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static boolean isProtectedAccount(Connection connection, String account) throws SQLException {
+    String normalized = normalizeAccountKey(account);
+    if (normalized.isEmpty()) {
+      return false;
+    }
+    if ("admin".equals(normalized)) {
       return true;
     }
     if (!tableExists(connection, "p9_gm_roles")) {
       return false;
     }
-    return scalar(
-            connection,
-            "SELECT COUNT(*) FROM p9_gm_roles WHERE LOWER(account)=LOWER(?) AND role='SUPER_ADMIN'",
-            normalized)
-        > 0;
+    return hasRole(connection, normalized, "SUPER_ADMIN");
   }
 
   static boolean isProtectedCharacter(
@@ -67,41 +93,139 @@ final class GmEnforcementGuards {
   static boolean isProtectedTarget(
       Connection connection, SessionManager sessions, String targetType, String targetValue)
       throws SQLException {
+    return isProtectedTarget(connection, sessions, null, targetType, targetValue);
+  }
+
+  static boolean isProtectedTarget(
+      Connection connection,
+      SessionManager sessions,
+      AdminAuth adminAuth,
+      String targetType,
+      String targetValue)
+      throws SQLException {
     if (targetType == null || targetValue == null || targetValue.isBlank()) {
       return false;
     }
-    String trimmed = targetValue.trim();
+    String trimmed = targetValue.strip();
     return switch (targetType) {
       case "ACCOUNT" -> isProtectedAccount(connection, trimmed);
       case "CHARACTER" -> isProtectedCharacterTarget(connection, sessions, trimmed);
-      case "IP" -> hasProtectedIpSession(connection, sessions, trimmed);
+      case "IP" -> isProtectedIp(connection, sessions, adminAuth, trimmed);
       default -> false;
     };
   }
 
+  static boolean isProtectedIp(
+      Connection connection, SessionManager sessions, AdminAuth adminAuth, String ipTarget)
+      throws SQLException {
+    if (ipTarget == null || ipTarget.isBlank()) {
+      return false;
+    }
+    String trimmed = ipTarget.trim();
+    return hasProtectedIpSession(connection, sessions, trimmed)
+        || hasProtectedWebSession(adminAuth, trimmed)
+        || hasKnownSuperAdminIp(connection, trimmed);
+  }
+
+  static String canonicalIpLiteral(String raw) {
+    InetAddress addr = parseIpLiteral(raw);
+    return addr == null ? null : addr.getHostAddress();
+  }
+
+  static Set<String> loadProtectedSuperAdminAccounts(Connection connection) throws SQLException {
+    Set<String> accounts = new HashSet<>();
+    accounts.add("admin");
+    if (!tableExists(connection, "p9_gm_roles")) {
+      return Set.copyOf(accounts);
+    }
+    for (var row :
+        rows(
+            connection,
+            "SELECT LOWER(account) AS account FROM p9_gm_roles WHERE role='SUPER_ADMIN'")) {
+      Object acc = row.get("account");
+      if (acc != null) {
+        String normalized = String.valueOf(acc).trim().toLowerCase(Locale.ROOT);
+        if (!normalized.isEmpty()) {
+          accounts.add(normalized);
+        }
+      }
+    }
+    return Set.copyOf(accounts);
+  }
+
+  static int kickNonProtectedIpSessions(
+      SessionManager sessions, String ipTarget, Set<String> protectedAccounts) {
+    if (sessions == null || ipTarget == null || ipTarget.isBlank()) {
+      return 0;
+    }
+    String trimmed = ipTarget.trim();
+    InetAddress targetAddr = parseIpLiteral(trimmed);
+    int kicked = 0;
+    for (Session clientSession : sessions.all()) {
+      if (clientSession == null || !matchesSessionIp(clientSession, trimmed, targetAddr)) {
+        continue;
+      }
+      if (isProtectedSessionAccount(clientSession.account(), protectedAccounts)) {
+        continue;
+      }
+      clientSession.revoke();
+      if (clientSession.channel() != null) {
+        clientSession.channel().close();
+      }
+      kicked++;
+    }
+    return kicked;
+  }
+
+  private static boolean isProtectedSessionAccount(String account, Set<String> protectedAccounts) {
+    if (account == null || account.isBlank()) {
+      return false;
+    }
+    String normalized = account.trim().toLowerCase(Locale.ROOT);
+    return "admin".equals(normalized)
+        || (protectedAccounts != null && protectedAccounts.contains(normalized));
+  }
+
   static boolean canOperatorUnban(Connection connection, AdminAuth.Login user, String issuer)
       throws SQLException {
-    if (issuer == null || issuer.isBlank()) {
+    String normalizedIssuer = normalizeAccountKey(issuer);
+    if (normalizedIssuer.isEmpty()) {
       return false;
     }
-    String who = issuer.trim();
-    if ("fairplay-engine".equalsIgnoreCase(who) || "system".equalsIgnoreCase(who)) {
+    if ("fairplay-engine".equals(normalizedIssuer) || "system".equals(normalizedIssuer)) {
       return false;
     }
-    if (isProtectedAccount(connection, who)) {
+    if (isProtectedAccount(connection, normalizedIssuer)) {
       return false;
     }
-    if (who.equalsIgnoreCase(user.user()) || "operator".equalsIgnoreCase(who)) {
+    String normalizedUser = user == null ? "" : normalizeAccountKey(user.user());
+    if (normalizedIssuer.equals(normalizedUser) || "operator".equals(normalizedIssuer)) {
       return true;
     }
     if (!tableExists(connection, "p9_gm_roles")) {
       return false;
     }
-    return scalar(
+    return hasRole(connection, normalizedIssuer, "GM_OPERATOR");
+  }
+
+  private static boolean hasRole(
+      Connection connection, String normalizedAccount, String role) throws SQLException {
+    if (scalar(
             connection,
-            "SELECT COUNT(*) FROM p9_gm_roles WHERE LOWER(account)=LOWER(?) AND role='GM_OPERATOR'",
-            who)
-        > 0;
+            "SELECT COUNT(*) FROM p9_gm_roles WHERE account = ? AND role = ?",
+            normalizedAccount,
+            role)
+        > 0) {
+      return true;
+    }
+    for (var row : rows(connection, "SELECT account FROM p9_gm_roles WHERE role = ?", role)) {
+      Object rawAccount = row.get("account");
+      if (rawAccount != null
+          && normalizedAccount.equals(normalizeAccountKey(String.valueOf(rawAccount)))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static String validateBanIp(String targetValue, Set<String> adminBindHosts) {
@@ -149,13 +273,18 @@ final class GmEnforcementGuards {
     }
   }
 
+  static String canonicalizeIpLiteral(String raw) {
+    InetAddress addr = parseIpLiteral(raw);
+    return addr == null ? null : addr.getHostAddress();
+  }
+
   private static String stripBracketsAndZone(String text) {
     String value = text;
     if (value.startsWith("[") && value.endsWith("]") && value.length() >= 2) {
-      value = value.substring(1, value.length() - 1);
+      value = value.substring(1, value.length() - 1).trim();
     }
     int zone = value.indexOf('%');
-    return zone >= 0 ? value.substring(0, zone) : value;
+    return zone >= 0 ? value.substring(0, zone).trim() : value;
   }
 
   private static boolean matchesAnyBindHost(InetAddress target, Set<String> bindHosts) {
@@ -215,20 +344,70 @@ final class GmEnforcementGuards {
     return false;
   }
 
-  private static boolean matchesSessionIp(
-      Session session, String ipTarget, InetAddress targetAddr) {
-    if (session.channel() == null) {
+  private static boolean hasProtectedWebSession(AdminAuth adminAuth, String ipTarget) {
+    if (adminAuth == null) {
       return false;
     }
-    if (!(session.channel().remoteAddress() instanceof InetSocketAddress isa)
-        || isa.getAddress() == null) {
+    InetAddress targetAddr = parseIpLiteral(ipTarget);
+    for (String addr : adminAuth.activeSuperAdminAddresses()) {
+      if (matchesIpAddress(addr, ipTarget, targetAddr)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean hasKnownSuperAdminIp(Connection connection, String ipTarget)
+      throws SQLException {
+    if (!tableExists(connection, "p9_super_admin_ips")) {
       return false;
     }
-    if (ipTarget.equals(isa.getAddress().getHostAddress())) {
+    long cutoff = now() - SUPER_ADMIN_IP_TTL_SECONDS;
+    InetAddress targetAddr = parseIpLiteral(ipTarget);
+    for (var row :
+        rows(connection, "SELECT ip FROM p9_super_admin_ips WHERE last_seen_at >= ?", cutoff)) {
+      Object rawIp = row.get("ip");
+      if (rawIp != null && matchesIpAddress(String.valueOf(rawIp), ipTarget, targetAddr)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static boolean matchesIpAddress(
+      String candidateIp, String ipTarget, InetAddress targetAddr) {
+    if (candidateIp == null || candidateIp.isBlank()) {
+      return false;
+    }
+    String trimmedCandidate = candidateIp.trim();
+    if (ipTarget != null && ipTarget.equals(trimmedCandidate)) {
+      return true;
+    }
+    InetAddress candidateAddr = parseIpLiteral(trimmedCandidate);
+    return targetAddr != null
+        && candidateAddr != null
+        && Arrays.equals(targetAddr.getAddress(), candidateAddr.getAddress());
+  }
+
+  static boolean matchesSessionIp(Session session, String ipTarget, InetAddress targetAddr) {
+    if (session == null || session.channel() == null) {
+      return false;
+    }
+    if (!(session.channel().remoteAddress() instanceof InetSocketAddress isa)) {
+      return false;
+    }
+    InetAddress sessionAddr = isa.getAddress();
+    if (sessionAddr == null) {
+      sessionAddr = parseIpLiteral(isa.getHostString());
+    }
+    if (sessionAddr == null) {
+      return false;
+    }
+    if (ipTarget != null && ipTarget.equals(sessionAddr.getHostAddress())) {
       return true;
     }
     return targetAddr != null
-        && Arrays.equals(targetAddr.getAddress(), isa.getAddress().getAddress());
+        && Arrays.equals(targetAddr.getAddress(), sessionAddr.getAddress());
   }
 
   private static boolean tableExists(Connection connection, String tableName) throws SQLException {

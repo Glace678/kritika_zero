@@ -8,19 +8,24 @@ import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.FeatureDb.InvRow;
 
 public final class ReforgeCatalystJournal {
   private static final int REASSIGN = 0xCA0C;
   private static final int REIDENTIFY = 0xDAFF;
+  private static final int REIDENTIFY_ALL_IN_ONE = 0xD73C;
   private static final String ASSIGNED = """
       SELECT (COALESCE(v.item_serial_hi,0)<<32)|(v.item_serial&4294967295)
         FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
-       WHERE v.id=? AND v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.item_id=?
+       WHERE v.id=? AND v.character_id=? AND v.equipped=0 AND v.tab=1 AND v.slot_index>=0
+         AND v.item_id=? AND i.InventoryTab='CONSUME_TAB'
       """;
   private static final String HELD = """
-      SELECT coalesce(sum(stack_count),0) FROM character_inventory
-       WHERE character_id=? AND item_id=? AND equipped=0 AND slot_index>=0
+      SELECT coalesce(sum(v.stack_count),0)
+        FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
+       WHERE v.character_id=? AND v.item_id=? AND v.equipped=0 AND v.tab=1 AND v.slot_index>=0
+         AND i.InventoryTab='CONSUME_TAB'
       """;
 
   private final UnifiedGameLedgerRepository ledger;
@@ -29,14 +34,28 @@ public final class ReforgeCatalystJournal {
   private final long uid;
   private final int count;
   private final long held;
+  private final String expireFilter;
 
-  private ReforgeCatalystJournal(UnifiedGameLedgerRepository ledger, long owner, InvRow row, long uid, long held) {
+  private ReforgeCatalystJournal(
+      UnifiedGameLedgerRepository ledger,
+      long owner,
+      InvRow row,
+      long uid,
+      long held,
+      String expireFilter) {
     this.ledger = ledger;
     this.owner = owner;
     this.item = row.itemId();
     this.uid = uid;
     this.count = row.count();
     this.held = held;
+    this.expireFilter = expireFilter;
+  }
+
+  private static String expireFilter(Connection db) throws SQLException {
+    return TradeModels.columnExists(db, "character_inventory", "expire_time")
+        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+        : "";
   }
 
   public static ReforgeCatalystJournal begin(Connection db, long owner, InvRow row) throws SQLException {
@@ -45,13 +64,14 @@ public final class ReforgeCatalystJournal {
 
   public static ReforgeCatalystJournal begin(Connection db, long owner, InvRow row, int opcode)
       throws SQLException {
-    if (opcode != REASSIGN && opcode != REIDENTIFY) {
+    if (opcode != REASSIGN && opcode != REIDENTIFY && opcode != REIDENTIFY_ALL_IN_ONE) {
       throw new IllegalArgumentException("Unsupported reforge catalyst opcode: " + opcode);
     }
     if (!StockIdentity.hasIdentityColumns(db)) {
       throw new IllegalArgumentException("Missing assigned reforge catalyst identity");
     }
-    long uid = scalar(db, ASSIGNED, row.id(), owner, row.itemId());
+    String expire = expireFilter(db);
+    long uid = scalar(db, ASSIGNED + expire, row.id(), owner, row.itemId());
     if (uid == 0) {
       throw new IllegalArgumentException("Missing assigned reforge catalyst serial");
     }
@@ -60,11 +80,12 @@ public final class ReforgeCatalystJournal {
       throw new SQLException("Reforge catalyst identity diverged");
     }
     StockIdentity.assertStack(db, owner, uid, row.itemId(), row.count());
-    return new ReforgeCatalystJournal(ledger, owner, row, uid, scalar(db, HELD, owner, row.itemId()));
+    return new ReforgeCatalystJournal(
+        ledger, owner, row, uid, scalar(db, HELD + expire, owner, row.itemId()), expire);
   }
 
   public void consumed(Connection db, int remaining) throws SQLException {
-    if (remaining != count - 1 || scalar(db, HELD, owner, item) != held - 1) {
+    if (remaining != count - 1 || scalar(db, HELD + expireFilter, owner, item) != held - 1) {
       throw new SQLException("Reforge catalyst stock did not fall by one");
     }
     StockIdentity.assertStack(db, owner, uid, item, remaining);

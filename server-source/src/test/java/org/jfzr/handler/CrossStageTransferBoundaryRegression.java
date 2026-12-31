@@ -18,9 +18,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.combat.ChaosTower;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.StageInfoDao;
+import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
@@ -50,7 +52,12 @@ public final class CrossStageTransferBoundaryRegression {
       testRandomSectorPrecheckRejected(handler, ctx, channel, db);
       testSameNamedSectorResetsRuntimeState(handler, ctx, channel, db);
       testCrossStageReturnVillageLeavesRoomAndClearsPending(handler, ctx, channel, db);
+      testReturnVillagePersistFailureRollsBackWarpTransition(handler, ctx, channel, db);
       testZeroCostCrossStagePersistFailureRollsBackEntry(handler, ctx, channel, db);
+      testFindCrossStageWarpGateStrictTwoEndpointsAndMembership(handler);
+      testChaosTowerTemplateTargetRejected(handler, ctx, channel, db);
+      testMissingTargetWarpGateRejected(handler, ctx, channel, db);
+      testMissingSpawnAndStartingPositionFailClosed(handler, ctx, channel, db);
       System.out.println("PASS CrossStageTransferBoundaryRegression checks=" + checks);
     } finally {
       channel.finishAndReleaseAll();
@@ -126,6 +133,10 @@ public final class CrossStageTransferBoundaryRegression {
     session.combatSector("Sector01");
     session.villageEntry(false);
     session.dungeonRunId("run-stage-a");
+    session.entrySector("OldEntrySector");
+    session.nextStageEntry(true);
+    session.pendingVillageReturn(
+        new StageLicenseDao.ReturnPoint(1L, "VillageUnlocked", "Sector01", 3.0F, 0.0F, 4.0F));
     session.clearedSectors().add("StageA/Sector01");
     session.pendingSectorTail(new int[] {1, 2, 3, 4, 0, -1});
 
@@ -156,7 +167,10 @@ public final class CrossStageTransferBoundaryRegression {
     check("StageB".equals(session.currentStage()), "transitioned to StageB");
     check("Sector01".equals(session.combatSector()), "entered same-named Sector01");
     check("StageB".equals(session.sectorResetStage()), "sectorResetStage updated to StageB");
-    check("Sector01".equals(session.pendingSectorName()), "pendingSectorName set for dungeon cross-stage");
+    check(session.pendingSectorName() == null, "pendingSectorName cleared for dungeon cross-stage");
+    check("Sector01".equals(session.entrySector()), "entrySector updated to destination Sector01");
+    check(!session.nextStageEntry(), "nextStageEntry cleared for dungeon cross-stage");
+    check(session.pendingVillageReturn() == null, "pendingVillageReturn cleared for dungeon cross-stage");
     check(newCombat.sectorEntryGeneration() > 0, "new room entryGeneration initialized > 0");
     check(!readSectorCleared(newCombat), "same-named sector cleared reset to false");
     check(!newCombat.settlementDone(), "same-named sector settlementDone reset to false");
@@ -172,16 +186,29 @@ public final class CrossStageTransferBoundaryRegression {
     channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0xFE97, new byte[0])));
     channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0x9033, new byte[0])));
     List<Integer> postLoadOps = drainOpcodes(channel);
+    check(session.round1TailSent(), "first 0x9033 sets round1TailSent=true without changedSector misdetection");
+    check(session.postEnterSent(), "first 0x9033 sets postEnterSent=true");
     check(!postLoadOps.contains(0xF704), "cross-stage dungeon load does not replay gated 0xF704: " + postLoadOps);
+
+    channel.eventLoop().execute(() -> handler.onPacket(session, new Packet(0x9033, new byte[0])));
+    List<Integer> replayOps = drainOpcodes(channel);
+    check(session.round1TailSent(), "replayed 0x9033 keeps round1TailSent=true");
+    check(session.pendingSectorName() == null, "replayed 0x9033 keeps pendingSectorName=null");
+    check(!replayOps.contains(0xF704), "replayed 0x9033 does not replay gated 0xF704: " + replayOps);
   }
 
   private static void testCrossStageReturnVillageLeavesRoomAndClearsPending(
       GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    int enterCountBefore = queryInt(db, "SELECT enter_count FROM character_progress WHERE character_id=1");
     Session session = newSelectedSession(ctx, channel, 1L);
     session.currentStage("StageB");
     session.combatSector("Sector01");
     session.villageEntry(false);
     session.dungeonRunId("run-stage-b");
+    session.entrySector("OldEntrySector");
+    session.nextStageEntry(true);
+    session.pendingVillageReturn(
+        new StageLicenseDao.ReturnPoint(1L, "VillageUnlocked", "Sector01", 3.0F, 0.0F, 4.0F));
     session.availableAllScanned(true);
     session.pendingSectorName("Sector01");
     session.pendingSectorTail(new int[] {1, 2, 3, 4, 0, -1});
@@ -196,13 +223,20 @@ public final class CrossStageTransferBoundaryRegression {
 
     check("VillageUnlocked".equals(session.currentStage()), "transitioned to VillageUnlocked");
     check(session.villageEntry(), "villageEntry set to true");
+    check("Sector01".equals(session.entrySector()), "entrySector updated to destination Sector01 on return village");
+    check(session.pendingVillageReturn() == null, "pendingVillageReturn cleared on return village");
+    check(!session.nextStageEntry(), "nextStageEntry cleared on return village");
     check(session.stageRoom() != oldRoom, "old dungeon StageRoom retired via leaveStageRoom");
     check(!session.gate().isOpen(), "cross-stage village transfer discards LoadingGate");
     check(session.pendingSectorName() == null, "pendingSectorName cleared on return village");
     check(session.pendingSectorTail() == null, "pendingSectorTail cleared on return village");
     check(warpOps.contains(42021) && warpOps.contains(60229), "emitted JoinVillage and clock: " + warpOps);
+    check("VillageUnlocked".equals(queryString(db, "SELECT to_stage FROM character_warp_transition WHERE character_id=1")),
+        "persisted village warp transition");
     check("VillageUnlocked".equals(queryString(db, "SELECT current_village FROM character_progress WHERE character_id=1")),
         "persisted village enter");
+    check(queryInt(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == enterCountBefore + 1,
+        "village enter_count incremented by 1");
 
     StageLoadRouter.onStageLoaded(handler, session, new Packet(0x9033, new byte[0]));
     List<Integer> loadedOps = drainOpcodes(channel);
@@ -210,6 +244,40 @@ public final class CrossStageTransferBoundaryRegression {
     check(loadedOps.contains(12378), "VillageLoadEnd emitted on village StageLoaded: " + loadedOps);
     check(!loadedOps.contains(0xF704), "no gated 0xF704 replayed on village StageLoaded: " + loadedOps);
     check(!loadedOps.contains(0x15F7), "no dungeon AllLoadEnd emitted on village StageLoaded: " + loadedOps);
+  }
+
+  private static void testReturnVillagePersistFailureRollsBackWarpTransition(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    int enterCountBefore = queryInt(db, "SELECT enter_count FROM character_progress WHERE character_id=1");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM character_warp_transition WHERE character_id=1");
+      st.execute(
+          "CREATE TRIGGER trg_boundary_progress_fail BEFORE UPDATE ON character_progress "
+              + "BEGIN SELECT RAISE(ABORT, 'injected_progress_fail'); END");
+    }
+    try {
+      Session session = newSelectedSession(ctx, channel, 1L);
+      session.currentStage("StageB");
+      session.combatSector("Sector01");
+      session.villageEntry(false);
+
+      var villageDest = new StageInfoDao.Destination("VillageUnlocked", "Sector01", "WarpGate01");
+      CrossStageTransfer.useCrossStageLink(handler, session, "StageB", "Sector01", "WarpGate01", villageDest);
+      List<Integer> ops = drainOpcodes(channel);
+      check(ops.isEmpty(), "return village persist failure emits no outbound packets: " + ops);
+      check(!ops.contains(42021) && !ops.contains(60229),
+          "return village persist failure emits no JoinVillage or clock: " + ops);
+      check("StageB".equals(session.currentStage()) && !session.villageEntry(),
+          "return village persist failure keeps session stage and villageEntry unchanged");
+      check(queryInt(db, "SELECT COUNT(*) FROM character_warp_transition WHERE character_id=1") == 0,
+          "return village persist failure rolls back character_warp_transition");
+      check(queryInt(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == enterCountBefore,
+          "return village persist failure keeps character_progress unchanged");
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TRIGGER IF EXISTS trg_boundary_progress_fail");
+      }
+    }
   }
 
   private static void testZeroCostCrossStagePersistFailureRollsBackEntry(
@@ -242,6 +310,93 @@ public final class CrossStageTransferBoundaryRegression {
     } finally {
       try (Connection conn = db.open(); Statement st = conn.createStatement()) {
         st.execute("DROP TRIGGER IF EXISTS trg_boundary_warp_fail");
+      }
+    }
+  }
+
+  private static void testFindCrossStageWarpGateStrictTwoEndpointsAndMembership(GameHandler handler) {
+    StageInfoDao.Destination valid =
+        CrossStageTransfer.findCrossStageWarpGate(handler, "StageA", "Sector01", "WarpGate01");
+    check(
+        valid != null
+            && "StageB".equals(valid.stageId())
+            && "Sector01".equals(valid.sectorId())
+            && "WarpGate01".equals(valid.gateId()),
+        "valid 2-endpoint cross-stage link resolves uniquely to StageB/Sector01/WarpGate01");
+
+    StageInfoDao.Destination threeEndpoint =
+        CrossStageTransfer.findCrossStageWarpGate(handler, "StageA", "Sector01", "WarpGate3");
+    check(threeEndpoint == null, "3-endpoint malformed link (2 same-stage + 1 cross-stage) rejected");
+
+    StageInfoDao.Destination missingTargetGate =
+        CrossStageTransfer.findCrossStageWarpGate(handler, "StageA", "Sector01", "WarpGateGhost");
+    check(missingTargetGate == null, "2-endpoint link with missing target sector gate rejected");
+  }
+
+  private static void testChaosTowerTemplateTargetRejected(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    clearWarpTransitions(db);
+    int entriesBefore = entryCount(db, 1L);
+    Session session = newSelectedSession(ctx, channel, 1L);
+    session.currentStage("StageA");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+
+    var towerDest = new StageInfoDao.Destination(ChaosTower.ID, "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", towerDest);
+    check("StageA".equals(session.currentStage()), "ChaosTower_Rank target keeps currentStage");
+    check("Sector01".equals(session.combatSector()), "ChaosTower_Rank target keeps combatSector");
+    check(drainOpcodes(channel).isEmpty(), "ChaosTower_Rank target emits no packets");
+    check(warpTransitionCount(db) == 0, "ChaosTower_Rank target writes no warp transition");
+    check(entryCount(db, 1L) == entriesBefore, "ChaosTower_Rank target writes no dungeon entry");
+  }
+
+  private static void testMissingTargetWarpGateRejected(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    clearWarpTransitions(db);
+    int entriesBefore = entryCount(db, 1L);
+    Session session = newSelectedSession(ctx, channel, 1L);
+    session.currentStage("StageA");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+
+    var missingGateDest = new StageInfoDao.Destination("StageB", "Sector01", "WarpGateMissing");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", missingGateDest);
+    check("StageA".equals(session.currentStage()), "missing target gate keeps currentStage");
+    check("Sector01".equals(session.combatSector()), "missing target gate keeps combatSector");
+    check(drainOpcodes(channel).isEmpty(), "missing target gate emits no packets");
+    check(warpTransitionCount(db) == 0, "missing target gate writes no warp transition");
+    check(entryCount(db, 1L) == entriesBefore, "missing target gate writes no dungeon entry");
+  }
+
+  private static void testMissingSpawnAndStartingPositionFailClosed(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    clearWarpTransitions(db);
+    int entriesBefore = entryCount(db, 1L);
+    Session session = newSelectedSession(ctx, channel, 1L);
+    session.currentStage("StageA");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+    session.scenePosition(new float[] {7.0F, 0.0F, 9.0F});
+
+    var noSpawnDest = new StageInfoDao.Destination("StageNoSpawn", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", noSpawnDest);
+    float[] pos = session.scenePosition();
+    check("StageA".equals(session.currentStage()), "missing spawn keeps currentStage");
+    check("Sector01".equals(session.combatSector()), "missing spawn keeps combatSector");
+    check(pos != null && pos.length == 3 && pos[0] == 7.0F && pos[1] == 0.0F && pos[2] == 9.0F,
+        "missing spawn does not overwrite session scenePosition with origin");
+    check(drainOpcodes(channel).isEmpty(), "missing spawn emits no packets");
+    check(warpTransitionCount(db) == 0, "missing spawn writes no warp transition");
+    check(entryCount(db, 1L) == entriesBefore, "missing spawn writes no dungeon entry");
+  }
+
+  private static void clearWarpTransitions(Database db) throws Exception {
+    try (Connection conn = db.open()) {
+      if (StageSectorRouter.tableExists(conn, "character_warp_transition")) {
+        try (Statement st = conn.createStatement()) {
+          st.execute("DELETE FROM character_warp_transition");
+        }
       }
     }
   }
@@ -365,13 +520,34 @@ public final class CrossStageTransferBoundaryRegression {
     s.execute("INSERT OR IGNORE INTO StageInfo VALUES(5,'StageRandom','STAGE','Sector01','(0,0)','(0,0,4,4)','100','100','5','false','true','0','1','false','(1,60)','','')");
     s.execute("INSERT OR IGNORE INTO StageInfo VALUES(6,'VillageUnlocked','VILLAGE','Sector01','(3,4)','(0,0,8,8)','0','0','1','false','false','0','1','false','','','')");
     s.execute("INSERT OR IGNORE INTO StageInfo VALUES(7,'VillageLocked','VILLAGE','Sector01','(3,4)','(0,0,8,8)','0','0','30','false','false','0','30','false','','','')");
-    for (int i = 1; i <= 7; i++) {
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(8,'StageNoSpawn','STAGE','Sector01','','','100','100','5','false','false','0','1','false','(1,60)','','')");
+    s.execute("INSERT OR IGNORE INTO StageInfo VALUES(9,'" + ChaosTower.ID + "','STAGE','Sector01','(1,2)','(0,0,4,4)','100','100','5','false','false','0','1','false','(1,60)','','')");
+    for (int i = 1; i <= 9; i++) {
       s.execute("INSERT OR IGNORE INTO Sector VALUES(" + i + ",'StageInfo','" + i + "','0','Sector01','(0,0,0)','sector_" + i + "','false')");
     }
-    for (int i = 1; i <= 5; i++) {
+    s.execute("INSERT OR IGNORE INTO Sector VALUES(10,'StageInfo','1','1','Sector02','(0,0,0)','sector_10','false')");
+    for (int i = 1; i <= 7; i++) {
+      s.execute("INSERT OR IGNORE INTO WarpGate VALUES(" + (100 + i) + ",'Sector','" + i + "','0','WarpGate01','(1,2)','(0,0,1)','','','')");
+    }
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(108,'Sector','8','0','WarpGate01','','','','','')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(109,'Sector','9','0','WarpGate01','(1,2)','(0,0,1)','','','')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(110,'Sector','1','1','WarpGate3','(2,2)','(0,0,1)','','','')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(111,'Sector','10','0','WarpGate3','(3,3)','(0,0,1)','','','')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(112,'Sector','1','2','WarpGateGhost','(4,4)','(0,0,1)','','','')");
+    s.execute("INSERT OR IGNORE INTO WarpGateLinkInfo VALUES(201,'StageInfo','1','0')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(301,'WarpGateLinkInfo','201','0','','','','StageA','Sector01','WarpGate01')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(302,'WarpGateLinkInfo','201','1','','','','StageB','Sector01','WarpGate01')");
+    s.execute("INSERT OR IGNORE INTO WarpGateLinkInfo VALUES(202,'StageInfo','1','1')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(303,'WarpGateLinkInfo','202','0','','','','StageA','Sector01','WarpGate3')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(304,'WarpGateLinkInfo','202','1','','','','StageA','Sector02','WarpGate3')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(305,'WarpGateLinkInfo','202','2','','','','StageB','Sector01','WarpGate01')");
+    s.execute("INSERT OR IGNORE INTO WarpGateLinkInfo VALUES(203,'StageInfo','1','2')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(306,'WarpGateLinkInfo','203','0','','','','StageA','Sector01','WarpGateGhost')");
+    s.execute("INSERT OR IGNORE INTO WarpGate VALUES(307,'WarpGateLinkInfo','203','1','','','','StageB','Sector01','WarpGateMissing')");
+    for (int i : List.of(1, 2, 3, 4, 5, 8, 9)) {
       s.execute("INSERT OR IGNORE INTO PopInfo VALUES(" + i + ",'Sector','" + i + "','Apple::Sdb::Sector','0','TestGoblin','(2,0,2)','(0,0,1)','','1')");
     }
-    for (String stage : List.of("StageA", "StageB", "StageHighLevel", "StageUnlicensed", "StageRandom")) {
+    for (String stage : List.of("StageA", "StageB", "StageHighLevel", "StageUnlicensed", "StageRandom", "StageNoSpawn", ChaosTower.ID)) {
       s.execute("INSERT OR IGNORE INTO stage_difficulty_rule VALUES('" + stage + "','NORMAL')");
     }
     s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point) VALUES(1,'boundaryUser','x',0)");
@@ -381,6 +557,8 @@ public final class CrossStageTransferBoundaryRegression {
     s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'StageB','NORMAL',2,0,'TEST')");
     s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'StageHighLevel','NORMAL',3,0,'TEST')");
     s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'StageRandom','NORMAL',4,0,'TEST')");
+    s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'StageNoSpawn','NORMAL',5,0,'TEST')");
+    s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'" + ChaosTower.ID + "','NORMAL',6,0,'TEST')");
   }
 
   private static ServerConfig buildConfig(Path dbPath, String resourceRoot) {
@@ -442,6 +620,12 @@ public final class CrossStageTransferBoundaryRegression {
   private static String queryString(Database db, String sql) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
       return rs.next() ? rs.getString(1) : null;
+    }
+  }
+
+  private static int queryInt(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getInt(1) : 0;
     }
   }
 

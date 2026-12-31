@@ -1,0 +1,119 @@
+{
+  "schema_version": "l114.drop_condition_dilution.v1",
+  "default_samples": 200000,
+  "default_alpha": 0.001,
+  "fixtures": {
+    "shared_settlement_pool": {
+      "description": "多关卡共享副本结算池：含本关与他关条目，复现后过滤空掉率抬升与概率静默稀释",
+      "stage_id": "StageA",
+      "stage_level": 15,
+      "samples": 200000,
+      "alpha": 0.001,
+      "seed_post_filter": 114001,
+      "seed_pre_filter": 114002,
+      "base_weights": {
+        "Nothing": 20.0,
+        "Gold": 30.0,
+        "Equip": 20.0
+      },
+      "drop_infos": [
+        {
+          "id": "StageA",
+          "weight": 15.0,
+          "stage_ids": ["StageA"],
+          "level_range": [10, 20]
+        },
+        {
+          "id": "StageB",
+          "weight": 15.0,
+          "stage_ids": ["StageB"],
+          "level_range": [10, 20]
+        }
+      ]
+    },
+    "all_unmatched_base_pool": {
+      "description": "边缘场景：DropInfos 全部不匹配，有效池仅剩 DropNothing/Gold/Equipable 基础池",
+      "stage_id": "StageA",
+      "stage_level": 15,
+      "samples": 200000,
+      "alpha": 0.001,
+      "seed_post_filter": 114011,
+      "seed_pre_filter": 114012,
+      "base_weights": {
+        "Nothing": 20.0,
+        "Gold": 30.0,
+        "Equip": 20.0
+      },
+      "drop_infos": [
+        {
+          "id": "StageB",
+          "weight": 15.0,
+          "stage_ids": ["StageB"],
+          "level_range": [10, 20]
+        },
+        {
+          "id": "StageC",
+          "weight": 15.0,
+          "stage_ids": ["StageA"],
+          "level_range": [50, 60]
+        }
+      ]
+    },
+    "all_unmatched_empty_pool": {
+      "description": "边缘场景：基础池权重均为 0 且 DropInfos 全部不匹配，有效候选池全空防除零",
+      "stage_id": "StageA",
+      "stage_level": 15,
+      "samples": 10000,
+      "alpha": 0.001,
+      "seed_post_filter": 114021,
+      "seed_pre_filter": 114022,
+      "base_weights": {
+        "Nothing": 0.0,
+        "Gold": 0.0,
+        "Equip": 0.0
+      },
+      "drop_infos": [
+        {
+          "id": "StageB",
+          "weight": 50.0,
+          "stage_ids": ["StageB"],
+          "level_range": [10, 20]
+        },
+        {
+          "id": "StageC",
+          "weight": 50.0,
+          "stage_ids": ["StageC"],
+          "level_range": [30, 40]
+        }
+      ]
+    },
+    "category_partial_mismatch": {
+      "description": "分类共享池场景（sampleSingleCategory）：仅含 Gold 与 DropInfos，部分不匹配产生意外空掉",
+      "stage_id": "StageA",
+      "stage_level": 15,
+      "samples": 200000,
+      "alpha": 0.001,
+      "seed_post_filter": 114031,
+      "seed_pre_filter": 114032,
+      "base_weights": {
+        "Nothing": 0.0,
+        "Gold": 30.0,
+        "Equip": 0.0
+      },
+      "drop_infos": [
+        {
+          "id": "StageA",
+          "weight": 15.0,
+          "stage_ids": ["StageA"],
+          "level_range": [10, 20]
+        },
+        {
+          "id": "StageB",
+          "weight": 15.0,
+          "stage_ids": ["StageB"],
+          "level_range": [10, 20]
+        }
+      ]
+    }
+  }
+}

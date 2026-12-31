@@ -135,6 +135,10 @@ public final class SpatialAoiGridUnitTest {
     require(rawGrid.nearby("a").size() == 1, "raw grid should recall nearby peer");
     rawGrid.put("b", "Town", "Square", Double.NaN, 0.0);
     require(rawGrid.nearby("a").isEmpty(), "NaN coordinate must remove peer from grid");
+    rawGrid.put("b", "Town", "Square", 10.0, 0.0);
+    require(rawGrid.nearby("a").size() == 1, "raw grid should re-admit valid peer");
+    rawGrid.put("b", "Town", "Square", 2e7, 0.0);
+    require(rawGrid.nearby("a").isEmpty(), "raw grid coordinate exceeding 1e7 must remove peer");
 
     var manager = new SessionManager();
     var scenes = new SpatialAoiGrid.Scenes();
@@ -145,10 +149,23 @@ public final class SpatialAoiGridUnitTest {
       scenes.update(peer);
       require(scenes.candidates(viewer, manager).size() == 1, "initial peer should be present");
 
-      peer.scenePosition(new float[] {2e8f, 0f, 0f});
-      scenes.update(peer);
+      boolean rejectedExtreme = false;
+      try {
+        peer.scenePosition(new float[] {2e8f, 0f, 0f});
+      } catch (IllegalArgumentException expected) {
+        rejectedExtreme = true;
+      }
+      require(rejectedExtreme, "SessionVillagePose must reject coordinate exceeding maxWorldCoord");
       require(
-          scenes.candidates(viewer, manager).isEmpty(),
+          scenes.candidates(viewer, manager).size() == 1,
+          "rejected extreme coordinate must not evict peer from grid");
+
+      var fineScenes = new SpatialAoiGrid.Scenes(1e-3);
+      fineScenes.update(viewer);
+      peer.scenePosition(new float[] {20_000f, 0f, 0f});
+      fineScenes.update(peer);
+      require(
+          fineScenes.candidates(viewer, manager).isEmpty(),
           "coordinate exceeding 1e7 metres must remove peer from grid");
 
       peer.scenePosition(new float[] {100f, 0f, 0f});
@@ -171,12 +188,102 @@ public final class SpatialAoiGridUnitTest {
     }
   }
 
+  private static void verifyMatchesSpace() {
+    var grid = new SpatialAoiGrid<String>(24);
+    require(!grid.matchesSpace("a", "TownA", "Square"), "unindexed peer must not match space");
+
+    grid.put("a", "TownA", "Square", 10.0, 20.0);
+    require(grid.matchesSpace("a", "TownA", "Square"), "indexed peer must match exact space");
+    require(!grid.matchesSpace("a", "TownB", "Square"), "mismatched region must return false");
+    require(!grid.matchesSpace("a", "TownA", "Market"), "mismatched room must return false");
+    require(!grid.matchesSpace("a", null, "Square"), "null region must return false");
+    require(!grid.matchesSpace("a", "TownA", null), "null room must return false when room non-null");
+
+    grid.put("a", "TownB", null, 10.0, 20.0);
+    require(grid.matchesSpace("a", "TownB", null), "updated peer must match new space with null room");
+    require(!grid.matchesSpace("a", "TownA", "Square"), "old space must no longer match");
+
+    grid.remove("a");
+    require(!grid.matchesSpace("a", "TownB", null), "removed peer must not match space");
+  }
+
+  private static void verifyMatchesSpaceContract() {
+    var grid = new SpatialAoiGrid<String>(24);
+    require(!grid.matchesSpace("missing", "V01", "S1"), "unknown id must not match space");
+    grid.put("p1", "V01", "S1", 0.0, 0.0);
+    require(grid.matchesSpace("p1", "V01", "S1"), "indexed id must match its current space");
+    require(!grid.matchesSpace("p1", "V02", "S1"), "wrong region must not match space");
+    require(!grid.matchesSpace("p1", "V01", "S2"), "wrong room must not match space");
+    require(!grid.matchesSpace("p1", null, "S1"), "null region must not match space");
+    grid.put("p2", "V01", null, 5.0, 0.0);
+    require(grid.matchesSpace("p2", "V01", null), "null room must match null room");
+    require(!grid.matchesSpace("p2", "V01", "S1"), "null room must not match non-null room");
+    grid.remove("p1");
+    require(!grid.matchesSpace("p1", "V01", "S1"), "removed id must not match space");
+  }
+
+  private static void verifyCrossTownSpaceDriftFilteredAndSwept() {
+    var manager = new SessionManager();
+    var scenes = new SpatialAoiGrid.Scenes();
+    Session v01Viewer = villageSession(manager, 31, 0f, 0f);
+    Session mover = villageSession(manager, 32, 50f, 0f);
+    Session v02Viewer = villageSession(manager, 33, 40f, 0f);
+    Session farDrifted = villageSession(manager, 34, 1000f, 1000f);
+    v01Viewer.currentStage("V01");
+    mover.currentStage("V01");
+    v02Viewer.currentStage("V02");
+    farDrifted.currentStage("V01");
+    try {
+      scenes.update(v01Viewer);
+      scenes.update(mover);
+      scenes.update(v02Viewer);
+      scenes.update(farDrifted);
+      require(scenes.candidates(v01Viewer, manager).contains(mover), "same-town peer must be returned initially");
+
+      // CASE-2B: mover switches V01 -> V02 without calling scenes.update(mover)
+      mover.currentStage("V02");
+      Collection<Session> v01AfterSwitch = scenes.candidates(v01Viewer, manager);
+      require(
+          v01AfterSwitch.isEmpty(),
+          "CASE-2B: cross-town drifted peer must not be returned in V01, got " + v01AfterSwitch.size());
+
+      Collection<Session> v02Candidates = scenes.candidates(v02Viewer, manager);
+      require(
+          v02Candidates.size() == 1 && v02Candidates.contains(mover),
+          "drifted peer must be migrated to V02 on detection");
+
+      // Sector drift inside V02 must also be filtered and migrated
+      mover.combatSector("East");
+      require(
+          scenes.candidates(v02Viewer, manager).isEmpty(),
+          "cross-sector drifted peer must not be returned in old sector");
+
+      // Periodic sweep must remove far-cell drifted peer whose matchesSpace is false
+      farDrifted.currentStage("V02");
+      int sizeBeforeSweep = scenes.size();
+      for (int i = 0; i < 64; i++) {
+        scenes.candidates(v01Viewer, manager);
+      }
+      require(
+          scenes.size() < sizeBeforeSweep,
+          "periodic sweep must evict far-cell drifted entry, before="
+              + sizeBeforeSweep
+              + " after="
+              + scenes.size());
+    } finally {
+      closeAll(v01Viewer, mover, v02Viewer, farDrifted);
+    }
+  }
+
   public static void main(String[] args) {
     verifyDefaultScaleRecallAndFiltering();
     verifyExplicitOneToOneScale();
     verifyInvalidScaleRejected();
     verifySystemPropertyScale();
     verifyInvalidPositionAndNonVillageRemoval();
+    verifyMatchesSpace();
+    verifyMatchesSpaceContract();
+    verifyCrossTownSpaceDriftFilteredAndSwept();
     System.out.println("SpatialAoiGridUnitTest OK");
   }
 }

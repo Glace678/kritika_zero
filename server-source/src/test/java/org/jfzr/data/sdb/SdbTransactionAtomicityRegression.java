@@ -27,9 +27,12 @@ public final class SdbTransactionAtomicityRegression {
     verifyStatusDefsBatchRollbackAndRecovery(workspace.resolve("status-defs.db"));
     verifyMissingStatusDefsTable(workspace.resolve("missing-status-defs.db"));
     verifyMetadataTablesExcludedFromLocalization(workspace.resolve("metadata-filter.db"));
+    verifyLikeWildcardEscapePreservesSdbPrefixedBusinessTables(
+        workspace.resolve("like-escape-filter.db"));
     verifySdbImporterRollbackCleansMemoryCache(workspace);
     verifyRelationBuilderRollbackAndRecovery(workspace.resolve("relation-builder.db"));
     verifyIndexIdsRollbackAndPointerDecoupling(workspace.resolve("index-ids-rollback.db"));
+    verifyPipedLocalizationRefreshOnDictUpdate(workspace, resourceRoot);
 
     System.out.println("PASS SdbTransactionAtomicityRegression");
   }
@@ -174,6 +177,47 @@ public final class SdbTransactionAtomicityRegression {
           scalar(db, "SELECT COUNT(*) FROM item_demo WHERE Name_cn = '测试键值'") == 1,
           "item_demo should still be localized");
       requireZeroLeases(db, "metadata exclusion");
+    }
+  }
+
+  private static void verifyLikeWildcardEscapePreservesSdbPrefixedBusinessTables(Path dbPath)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE sdb_meta (Name TEXT)");
+        stmt.execute("INSERT INTO sdb_meta VALUES ('KEY_TEST')");
+        stmt.execute("CREATE TABLE SDB_extra (Name TEXT)");
+        stmt.execute("INSERT INTO SDB_extra VALUES ('KEY_TEST')");
+        stmt.execute("CREATE TABLE SdbDemo (Name TEXT)");
+        stmt.execute("INSERT INTO SdbDemo VALUES ('KEY_TEST')");
+        stmt.execute("CREATE TABLE SqliteDemo (Name TEXT)");
+        stmt.execute("INSERT INTO SqliteDemo VALUES ('KEY_TEST')");
+        stmt.execute(
+            "CREATE TABLE NormalDemo (id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT)");
+        stmt.execute("INSERT INTO NormalDemo (Name) VALUES ('KEY_TEST')");
+      }
+      var report = new LocalizeImporter(db).localizeAll();
+      require(
+          report.tables() == 3,
+          "预期仅 SdbDemo、SqliteDemo 与 NormalDemo 参与本地化，实际: " + report);
+      require(
+          hasColumn(db, "SdbDemo", "Name_cn")
+              && scalar(db, "SELECT COUNT(*) FROM SdbDemo WHERE Name_cn = '测试键值'") == 1,
+          "SdbDemo 应生成并填充 Name_cn 列");
+      require(
+          hasColumn(db, "SqliteDemo", "Name_cn")
+              && scalar(db, "SELECT COUNT(*) FROM SqliteDemo WHERE Name_cn = '测试键值'") == 1,
+          "SqliteDemo 应生成并填充 Name_cn 列");
+      require(
+          hasColumn(db, "NormalDemo", "Name_cn")
+              && scalar(db, "SELECT COUNT(*) FROM NormalDemo WHERE Name_cn = '测试键值'") == 1,
+          "NormalDemo 应生成并填充 Name_cn 列");
+      require(!hasColumn(db, "sdb_meta", "Name_cn"), "内部元数据表 sdb_meta 不应生成 Name_cn 列");
+      require(!hasColumn(db, "SDB_extra", "Name_cn"), "大小写混合元数据表 SDB_extra 不应生成 Name_cn 列");
+      require(
+          !hasColumn(db, "sqlite_sequence", "name_cn"),
+          "SQLite 内部表 sqlite_sequence 不应生成 name_cn 列");
+      requireZeroLeases(db, "like wildcard escape filter");
     }
   }
 
@@ -408,6 +452,74 @@ public final class SdbTransactionAtomicityRegression {
       stmt.execute("CREATE TABLE ExchangeItem (row_id INTEGER PRIMARY KEY, ItemId TEXT)");
       stmt.execute("INSERT INTO ExchangeItem VALUES (1, 'ITEM_OK')");
     }
+  }
+
+  private static void verifyPipedLocalizationRefreshOnDictUpdate(
+      Path workspace, Path baselineResourceRoot) throws Exception {
+    Path dictRoot = Files.createDirectories(workspace.resolve("piped-refresh-locale"));
+    Path dictFile =
+        Files.createDirectories(dictRoot.resolve("Common/Database"))
+            .resolve("FontConfig_zh-Hans.txt");
+    Files.writeString(
+        dictFile,
+        "tr \"KEY_SINGLE\" = \"单列旧译\"\n"
+            + "tr \"KEY_A\" = \"甲旧\"\n"
+            + "tr \"KEY_B\" = \"乙旧\"\n"
+            + "tr \"KEY_A|KEY_EXACT\" = \"整串直译旧\"\n"
+            + "tr \"KEY_EXACT\" = \"拆分误译旧\"\n");
+    try (var db = new Database(workspace.resolve("piped-refresh.db").toString())) {
+      seedPipedRefreshTable(db);
+      Locale.reloadLocale(dictRoot.toString(), "zh-Hans");
+      new LocalizeImporter(db).localizeAll();
+      assertPipedRefreshValues(db, "单列旧译", "甲旧|乙旧", "整串直译旧");
+
+      Files.writeString(
+          dictFile,
+          "tr \"KEY_SINGLE\" = \"单列新译\"\n"
+              + "tr \"KEY_A\" = \"甲新\"\n"
+              + "tr \"KEY_B\" = \"乙新\"\n"
+              + "tr \"KEY_A|KEY_EXACT\" = \"整串直译新\"\n"
+              + "tr \"KEY_EXACT\" = \"拆分误译新\"\n");
+      Locale.reloadLocale(dictRoot.toString(), "zh-Hans");
+      new LocalizeImporter(db).localizeAll();
+      assertPipedRefreshValues(db, "单列新译", "甲新|乙新", "整串直译新");
+      requireZeroLeases(db, "piped localization rerun refresh");
+    } finally {
+      Locale.load(baselineResourceRoot.toString());
+    }
+  }
+
+  private static void seedPipedRefreshTable(Database db) throws SQLException {
+    try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE piped_probe (row_id INTEGER PRIMARY KEY, Name TEXT, Desc TEXT)");
+      stmt.execute("INSERT INTO piped_probe VALUES (1, 'KEY_SINGLE', 'KEY_A|KEY_B')");
+      stmt.execute("INSERT INTO piped_probe VALUES (2, 'KEY_SINGLE', 'KEY_A|KEY_B')");
+      stmt.execute("INSERT INTO piped_probe VALUES (3, 'KEY_SINGLE', 'KEY_A|KEY_EXACT')");
+    }
+  }
+
+  private static void assertPipedRefreshValues(
+      Database db, String expectedName, String expectedPiped, String expectedDirect)
+      throws SQLException {
+    require(
+        scalar(db, "SELECT COUNT(*) FROM piped_probe WHERE Name_cn = '" + expectedName + "'") == 3,
+        "普通列未刷新为预期译文: " + expectedName);
+    require(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM piped_probe WHERE row_id IN (1, 2) AND Desc_cn = '"
+                    + expectedPiped
+                    + "'")
+            == 2,
+        "管道多值列未同步刷新为预期译文: " + expectedPiped);
+    require(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM piped_probe WHERE row_id = 3 AND Desc_cn = '"
+                    + expectedDirect
+                    + "'")
+            == 1,
+        "整串精确命中管道列被误覆盖，预期: " + expectedDirect);
   }
 
   private static void requireBuildStrictThrows(Database db) {

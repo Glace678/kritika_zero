@@ -3,11 +3,17 @@
 // 【线程模型与不变量】所有测试在隔离临时目录执行，绝不读取或修改真实存档数据库。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增安全修复时补充正反两例并保持临时库清理完整。
 
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import io.netty.channel.embedded.EmbeddedChannel;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import org.slf4j.LoggerFactory;
 import io.netty.buffer.ByteBuf;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -16,6 +22,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.stream.Stream;
 import java.security.MessageDigest;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -34,6 +41,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
@@ -59,10 +67,14 @@ import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.session.SessionManager;
+import org.slf4j.LoggerFactory;
+import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -107,6 +119,7 @@ public final class PhaseASecurityRegression {
       testCombatCheatFlags(db);
       testAdminDbConsoleSqli(db);
       testAdminDbConsoleFileIo(db);
+      testAdminDbConsoleBlobBoundsAndErrorAudit();
       testSwitchChannelClaimAndBanCheck(db, dbPath);
 
       testAccountSessionExclusivity(dir);
@@ -487,7 +500,7 @@ public final class PhaseASecurityRegression {
     check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 250L) == 250L, "charge accumulates");
     check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 900L) == 1000L, "charge caps at 1000");
 
-    // 2) applyAuthoritativeDeadlyGaugeReport rejects forged oldGauge and > 1000L
+    // 2) applyAuthoritativeDeadlyGaugeReport rejects zero-hit stepping, forged old/new, and only allows downward reconciliation
     Phase8GameplayRouter.clearAwakeningState(charId);
     check(
         Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 900L, 950L, 100L) == -1L,
@@ -496,27 +509,66 @@ public final class PhaseASecurityRegression {
         Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 1050L, 2000L) == -1L,
         "deadly gauge above 1000 rejected");
     check(
-        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 80L, 100L) == 80L,
-        "valid authoritative deadly gauge step accepted");
-    check(Phase8GameplayRouter.serverAwakeningGauge(charId) == 80L, "server gauge updated to 80");
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, -1L, 0L, 100L) == -1L,
+        "negative reportedOld rejected");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 1001L, 0L, 100L) == -1L,
+        "reportedOld above max rejected");
 
-    // P12CombatReports 0x7F54 delegates to authoritative check and counts spikes
+    // Zero-hit 10-step 0x7F54 flood (0->100->...->1000) all rejected
+    for (int step = 0; step < 10; step++) {
+      long oldVal = step * 100L;
+      long newVal = (step + 1) * 100L;
+      check(
+          Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, oldVal, newVal, 100L)
+              == -1L,
+          "zero-hit stepping report rejected step=" + step);
+    }
+    check(
+        Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
+        "server gauge stays 0 after 10 stepping reports without combat hits");
+
+    // P12CombatReports 0x7F54 delegates to authoritative check and counts all 10 stepping spikes
     Session reportSess = new Session("awk-report-" + charId, null, null);
     reportSess.characterId(charId);
     reportSess.playerSerial(8801);
-    P12CombatReports.handle(
-        reportSess,
-        new Packet(
-            P12CombatReports.OP_DEADLY_GAUGE,
-            new PacketWriter().u32(8801).u32(900).u32(950).toByteArray()),
-        null,
-        null);
+    for (int step = 0; step < 10; step++) {
+      int oldVal = step * 100;
+      int newVal = (step + 1) * 100;
+      P12CombatReports.handle(
+          reportSess,
+          new Packet(
+              P12CombatReports.OP_DEADLY_GAUGE,
+              new PacketWriter().u32(8801).u32(oldVal).u32(newVal).toByteArray()),
+          null,
+          null);
+    }
     check(
-        P12CombatReports.stateOf(reportSess).rejectedGaugeSpikes == 1,
-        "P12CombatReports 0x7F54 rejects forged oldGauge");
+        P12CombatReports.stateOf(reportSess).rejectedGaugeSpikes == 10,
+        "P12CombatReports 0x7F54 rejects all 10 zero-hit stepping packets");
+    check(
+        Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
+        "server gauge remains 0 after P12CombatReports 10-packet flood");
     P12CombatReports.clearState(reportSess);
 
-    // 3) handleDeadlySkillMode room guard, broadcast to same-stage peer, deactivation, expiry
+    // Server combat charge -> downward reconcile accepted, upward forge rejected
+    check(
+        Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 200L) == 200L,
+        "server combat charge raises gauge to 200");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 200L, 250L, 100L) == -1L,
+        "upward 0x7F54 report above server gauge rejected");
+    check(
+        Phase8GameplayRouter.serverAwakeningGauge(charId) == 200L,
+        "server gauge unchanged after upward report rejection");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 200L, 150L, 100L) == 150L,
+        "downward 0x7F54 reconciliation accepted");
+    check(
+        Phase8GameplayRouter.serverAwakeningGauge(charId) == 150L,
+        "server gauge reconciled downward to 150");
+
+    // 3) handleDeadlySkillMode room/village guard, broadcast to same-stage peer, active-mode guard, concurrency, deactivation, expiry
     EmbeddedChannel senderCh = new EmbeddedChannel();
     EmbeddedChannel samePeerCh = new EmbeddedChannel();
     EmbeddedChannel otherPeerCh = new EmbeddedChannel();
@@ -553,6 +605,38 @@ public final class PhaseASecurityRegression {
                       ctx, townSess, buildDeadlyModePacket(0, 1, 1000L, 0L, 1000L, 1000L), 1000L),
               "town activation without bound combat room rejected");
 
+          // Village session with positive playerSerial and default stageRoom must still be rejected
+          Session villageBypassSess = new Session("awk-village-bypass", senderCh, Stage.GAME);
+          villageBypassSess.characterId(charId);
+          villageBypassSess.villageEntry(true);
+          villageBypassSess.playerSerial(8801);
+          villageBypassSess.currentStage("Village_01");
+          villageBypassSess.stageRoom();
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx,
+                      villageBypassSess,
+                      buildDeadlyModePacket(8801, 1, 1000L, 0L, 1000L, 1000L),
+                      1000L),
+              "village session with playerSerial and default stageRoom rejected");
+          check(
+              Phase8GameplayRouter.serverAwakeningGauge(charId) == 1000L,
+              "gauge not consumed on rejected village activation");
+
+          // Non-village session without dungeonRunId must be rejected
+          Session noRunSess = new Session("awk-no-run", senderCh, Stage.GAME);
+          noRunSess.characterId(charId);
+          noRunSess.villageEntry(false);
+          noRunSess.playerSerial(8801);
+          noRunSess.currentStage("Dungeon_A");
+          noRunSess.stageRoom();
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx, noRunSess, buildDeadlyModePacket(8801, 1, 1000L, 0L, 1000L, 1000L), 1000L),
+              "activation without dungeonRunId rejected");
+
           Session combatSess = new Session("awk-combat", senderCh, Stage.GAME);
           combatSess.characterId(charId);
           combatSess.playerSerial(8801);
@@ -574,7 +658,7 @@ public final class PhaseASecurityRegression {
           ctx.sessions().add(samePeer);
           ctx.sessions().add(otherPeer);
 
-          long t0 = 10_000L;
+          long t0 = System.currentTimeMillis();
           Phase8GameplayRouter.handleDeadlySkillMode(
               ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), t0);
           check(
@@ -584,6 +668,23 @@ public final class PhaseASecurityRegression {
           check(drainOpcodes(senderCh).contains(0x4DF6), "sender received 0x4DF6 activate");
           check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received 0x4DF6 broadcast");
           check(drainOpcodes(otherPeerCh).isEmpty(), "different-stage peer did not receive broadcast");
+
+          // While active: chargeServerAwakeningGauge and applyAuthoritativeDeadlyGaugeReport refuse to raise gauge
+          check(
+              Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 100L) == 0L,
+              "chargeServerAwakeningGauge blocked during active awakening mode");
+          check(
+              Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 0L, 100L) == -1L,
+              "applyAuthoritativeDeadlyGaugeReport rejected during active awakening mode");
+          // Re-entrant activation while active rejected
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx,
+                      combatSess,
+                      buildDeadlyModePacket(8801, 1, 1000L, 1L, 0L, 1000L),
+                      t0 + 1000L),
+              "re-entrant activation rejected while awakening mode active");
 
           // Valid manual deactivation broadcasts close
           Phase8GameplayRouter.handleDeadlySkillMode(
@@ -618,6 +719,54 @@ public final class PhaseASecurityRegression {
           check(drainOpcodes(senderCh).contains(0x4DF6), "sender received expiry close 0x4DF6");
           check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received expiry close");
 
+          // 8-thread concurrent activation on full gauge must allow exactly 1 success and 7 rejections
+          Phase8GameplayRouter.clearAwakeningState(charId);
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          int threads = 8;
+          CountDownLatch ready = new CountDownLatch(threads);
+          CountDownLatch start = new CountDownLatch(1);
+          CountDownLatch done = new CountDownLatch(threads);
+          AtomicInteger successCount = new AtomicInteger();
+          AtomicInteger failureCount = new AtomicInteger();
+          long tConcurrent = tExpired + 1000L;
+          for (int i = 0; i < threads; i++) {
+            Thread worker =
+                new Thread(
+                    () -> {
+                      ready.countDown();
+                      try {
+                        start.await();
+                        Phase8GameplayRouter.handleDeadlySkillMode(
+                            ctx,
+                            combatSess,
+                            buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L),
+                            tConcurrent);
+                        successCount.incrementAndGet();
+                      } catch (IllegalArgumentException expected) {
+                        failureCount.incrementAndGet();
+                      } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                      } finally {
+                        done.countDown();
+                      }
+                    });
+            worker.start();
+          }
+          ready.await();
+          start.countDown();
+          done.await();
+          check(
+              successCount.get() == 1 && failureCount.get() == threads - 1,
+              "concurrent 8-thread awakening activation allows exactly 1 success (got "
+                  + successCount.get()
+                  + " ok, "
+                  + failureCount.get()
+                  + " rejected)");
+          check(
+              Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L
+                  && Phase8GameplayRouter.isAwakeningModeActive(charId, tConcurrent + 100L),
+              "post-concurrency gauge consumed to 0 and mode active");
+
           // 4) clearAwakeningState removes state cleanly
           Phase8GameplayRouter.setServerAwakeningGauge(charId, 777L);
           Phase8GameplayRouter.clearAwakeningState(charId);
@@ -625,6 +774,147 @@ public final class PhaseASecurityRegression {
               Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L
                   && !Phase8GameplayRouter.isAwakeningModeActive(charId, tExpired),
               "clearAwakeningState resets gauge and mode");
+
+          // 5) Linear decay projection + 15s boundary client Activated=0 broadcasts to sender & peer
+          long tDecay0 = tExpired + 1_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tDecay0);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          drainOpcodes(otherPeerCh);
+          long g0 = Phase8GameplayRouter.serverAwakeningGauge(charId, tDecay0);
+          long g5 = Phase8GameplayRouter.serverAwakeningGauge(charId, tDecay0 + 5_000L);
+          long g10 = Phase8GameplayRouter.serverAwakeningGauge(charId, tDecay0 + 10_000L);
+          long g15 =
+              Phase8GameplayRouter.serverAwakeningGauge(
+                  charId, tDecay0 + Phase8GameplayRouter.AWAKENING_MODE_DURATION_MS);
+          check(
+              g0 == 1000L && g0 > g5 && g5 > g10 && g10 > g15 && g15 == 0L,
+              "awakening effective gauge decays monotonically over 15s window");
+
+          long tBoundary = tDecay0 + Phase8GameplayRouter.AWAKENING_MODE_DURATION_MS;
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 0, 1000L, 1L, 0L, 1000L), tBoundary);
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tBoundary),
+              "15s boundary client close converged mode to inactive");
+          List<Integer> boundarySenderOps = drainOpcodes(senderCh);
+          List<Integer> boundaryPeerOps = drainOpcodes(samePeerCh);
+          check(
+              boundarySenderOps.size() == 1 && boundarySenderOps.get(0) == 0x4DF6,
+              "15s boundary client close sent 1x 0x4DF6 to sender");
+          check(
+              boundaryPeerOps.size() == 1 && boundaryPeerOps.get(0) == 0x4DF6,
+              "15s boundary client close broadcast 1x 0x4DF6 to same-stage peer");
+          check(drainOpcodes(otherPeerCh).isEmpty(), "15s boundary close skipped other-stage peer");
+
+          // 6) Real Netty EventLoop scheduled expiry + stale timer token isolation
+          long tSched0 = tBoundary + 1_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tSched0);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          senderCh.advanceTimeBy(7_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              Phase8GameplayRouter.isAwakeningModeActive(charId, tSched0 + 7_000L)
+                  && drainOpcodes(senderCh).isEmpty()
+                  && drainOpcodes(samePeerCh).isEmpty(),
+              "scheduled expiry does not fire before 15s");
+          senderCh.advanceTimeBy(8_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tSched0 + 15_000L),
+              "Netty EventLoop timer automatically converged expired awakening mode");
+          check(
+              drainOpcodes(senderCh).contains(0x4DF6) && drainOpcodes(samePeerCh).contains(0x4DF6),
+              "Netty EventLoop timer broadcast 0x4DF6 close to sender and same-stage peer");
+          check(drainOpcodes(otherPeerCh).isEmpty(), "Netty EventLoop timer skipped other-stage peer");
+
+          // Manual cancel + re-activate must not be closed prematurely by old timer
+          long tReAct1 = tSched0 + 20_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tReAct1);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          senderCh.advanceTimeBy(2_000L, TimeUnit.MILLISECONDS);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx,
+              combatSess,
+              buildDeadlyModePacket(8801, 0, 1000L, 1L, 0L, 1000L),
+              tReAct1 + 2_000L);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          long tReAct2 = tReAct1 + 5_000L;
+          senderCh.advanceTimeBy(3_000L, TimeUnit.MILLISECONDS);
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tReAct2);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          senderCh.advanceTimeBy(11_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              Phase8GameplayRouter.isAwakeningModeActive(charId, tReAct2 + 11_000L)
+                  && drainOpcodes(senderCh).isEmpty()
+                  && drainOpcodes(samePeerCh).isEmpty(),
+              "cancelled/stale timer cannot close newer activation");
+          senderCh.advanceTimeBy(4_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tReAct2 + 15_000L)
+                  && drainOpcodes(senderCh).contains(0x4DF6)
+                  && drainOpcodes(samePeerCh).contains(0x4DF6),
+              "new activation timer converges at its own 15s deadline");
+
+          // 7) Cross-run and village scene changes silently clear state without mis-broadcast
+          long tScene = tReAct2 + 20_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tScene);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          combatSess.dungeonRunId("run-awk-new");
+          senderCh.advanceTimeBy(15_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tScene + 15_000L)
+                  && drainOpcodes(senderCh).isEmpty()
+                  && drainOpcodes(samePeerCh).isEmpty(),
+              "expiry after dungeonRunId change clears state silently without mis-broadcast");
+
+          long tVillage = tScene + 20_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tVillage);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          combatSess.villageEntry(true);
+          senderCh.advanceTimeBy(15_000L, TimeUnit.MILLISECONDS);
+          senderCh.runScheduledPendingTasks();
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tVillage + 15_000L)
+                  && drainOpcodes(senderCh).isEmpty()
+                  && drainOpcodes(samePeerCh).isEmpty(),
+              "expiry after returning to village clears state silently without mis-broadcast");
+
+          // 8) onSceneLeave clears awakening state and cancels timer
+          combatSess.villageEntry(false);
+          combatSess.dungeonRunId("run-awk-leave");
+          long tLeave = tVillage + 20_000L;
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          Phase8GameplayRouter.handleDeadlySkillMode(
+              ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), tLeave);
+          drainOpcodes(senderCh);
+          drainOpcodes(samePeerCh);
+          Phase8GameplayRouter.onSceneLeave(awkDb, combatSess, tLeave + 1_000L);
+          check(
+              !Phase8GameplayRouter.isAwakeningModeActive(charId, tLeave + 1_000L)
+                  && Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
+              "onSceneLeave clears active awakening state");
         }
       }
     } catch (Exception e) {
@@ -870,26 +1160,116 @@ public final class PhaseASecurityRegression {
         check(!AdminDbConsole.processCommandFile(db, cmd, linkedDirOut), "symlink parent OUT rejected");
         check(Files.notExists(realSubdir.resolve("admin_out.txt"), LinkOption.NOFOLLOW_LINKS),
             "symlink parent OUT target not created");
+
+        // 6b. Symlink ancestor directory with regular direct parent is rejected, while regular multi-level path succeeds.
+        Path nestedReal = Files.createDirectory(realSubdir.resolve("nested"));
+        Path nestedRegularCmd = nestedReal.resolve("regular_cmd.txt");
+        Path nestedRegularOut = nestedReal.resolve("regular_out.txt");
+        Files.writeString(nestedRegularCmd, baseQuery, StandardCharsets.UTF_8);
+        check(AdminDbConsole.processCommandFile(db, nestedRegularCmd, nestedRegularOut),
+            "nested regular multi-level path succeeds");
+        check(Files.readString(nestedRegularOut, StandardCharsets.UTF_8).contains("OK rows=1"),
+            "nested regular multi-level path produced expected output");
+
+        Path ancestorCmdTarget = nestedReal.resolve("ancestor_cmd.txt");
+        Path ancestorOutTarget = nestedReal.resolve("ancestor_out.txt");
+        Files.writeString(ancestorCmdTarget, baseQuery, StandardCharsets.UTF_8);
+        Path ancestorLinkedCmd = linkSubdir.resolve("nested").resolve("ancestor_cmd.txt");
+        Path ancestorLinkedOut = linkSubdir.resolve("nested").resolve("ancestor_out.txt");
+        Files.deleteIfExists(out);
+        check(!AdminDbConsole.processCommandFile(db, ancestorLinkedCmd, out),
+            "symlink ancestor CMD rejected even when direct parent is regular dir");
+        check(Files.exists(ancestorCmdTarget, LinkOption.NOFOLLOW_LINKS),
+            "symlink ancestor CMD target left untouched");
+        check(Files.notExists(out, LinkOption.NOFOLLOW_LINKS),
+            "OUT not created for symlink ancestor CMD");
+
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        check(!AdminDbConsole.processCommandFile(db, cmd, ancestorLinkedOut),
+            "symlink ancestor OUT rejected even when direct parent is regular dir");
+        check(Files.notExists(ancestorOutTarget, LinkOption.NOFOLLOW_LINKS),
+            "symlink ancestor OUT target not created");
       }
 
-      // 7. Closed database failure writes sanitized error code without leaking exception details or paths.
-      Path closedDbPath = workDir.resolve("closed-secret-path.db");
-      Database closedDb = new Database(closedDbPath.toString());
-      closedDb.close();
-      Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
-      Exception caughtClosed = null;
+      // 7. Closed database failure writes sanitized error code and emits [admin-audit] status=ERROR.
+      ch.qos.logback.classic.Logger auditLogger =
+          (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(AdminDbConsole.class);
+      ListAppender<ILoggingEvent> auditAppender = new ListAppender<>();
+      auditAppender.start();
+      auditLogger.addAppender(auditAppender);
       try {
-        AdminDbConsole.processCommandFile(closedDb, cmd, out);
-      } catch (Exception ex) {
-        caughtClosed = ex;
+        Path closedDbPath = workDir.resolve("closed-secret-path.db");
+        Database closedDb = new Database(closedDbPath.toString());
+        closedDb.close();
+        Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+        Exception caughtClosed = null;
+        try {
+          AdminDbConsole.processCommandFile(closedDb, cmd, out);
+        } catch (Exception ex) {
+          caughtClosed = ex;
+        }
+        check(caughtClosed instanceof SQLException, "closed DB throws SQLException");
+        check(hasAdminAuditError(auditAppender.list, "local-file", "account", "query_failed"),
+            "closed DB processCommandFile emits [admin-audit] status=ERROR code=query_failed");
+        AdminDbConsole.recordFailedCommand(out, caughtClosed);
+        String errOut = Files.readString(out, StandardCharsets.UTF_8);
+        check("ERROR query_failed\n".equals(errOut), "closed DB writes sanitized ERROR query_failed, got: " + errOut);
+        check(!errOut.contains("SQLException") && !errOut.contains("Database is closed")
+            && !errOut.contains(closedDbPath.toString()),
+            "error output does not leak exception class, message, or file path");
+
+        auditAppender.list.clear();
+        Exception caughtDirect = null;
+        try {
+          AdminDbConsole.execute(closedDb, baseQuery);
+        } catch (Exception ex) {
+          caughtDirect = ex;
+        }
+        check(caughtDirect instanceof SQLException, "closed DB direct execute throws SQLException");
+        check(hasAdminAuditError(auditAppender.list, "direct", "account", "query_failed"),
+            "closed DB direct execute emits [admin-audit] status=ERROR code=query_failed");
+
+        // 7b. SQLite busy/lock timeout maps to query_timeout and emits [admin-audit] status=ERROR code=query_timeout.
+        AdminDbConsole.recordFailedCommand(
+            out,
+            new SQLiteException("[SQLITE_BUSY] The database file is locked (database is locked)",
+                SQLiteErrorCode.SQLITE_BUSY));
+        check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+            "SQLiteException(SQLITE_BUSY) writes ERROR query_timeout");
+        AdminDbConsole.recordFailedCommand(
+            out,
+            new SQLiteException("[SQLITE_BUSY_TIMEOUT] busy timeout", SQLiteErrorCode.SQLITE_BUSY_TIMEOUT));
+        check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+            "SQLiteException(SQLITE_BUSY_TIMEOUT) writes ERROR query_timeout");
+
+        auditAppender.list.clear();
+        Path lockedDbPath = workDir.resolve("locked-timeout.db");
+        try (Database lockedDb = new Database(lockedDbPath.toString())) {
+          seedSchema(lockedDb);
+          try (Connection locker = DriverManager.getConnection("jdbc:sqlite:" + lockedDbPath);
+              Statement lockStmt = locker.createStatement()) {
+            lockStmt.execute("PRAGMA locking_mode = EXCLUSIVE");
+            lockStmt.execute("BEGIN EXCLUSIVE");
+            Files.writeString(cmd, baseQuery, StandardCharsets.UTF_8);
+            Exception caughtLocked = null;
+            try {
+              AdminDbConsole.processCommandFile(lockedDb, cmd, out);
+            } catch (Exception ex) {
+              caughtLocked = ex;
+            }
+            lockStmt.execute("ROLLBACK");
+            check(caughtLocked instanceof SQLException, "locked SQLite DB throws SQLException");
+            check(hasAdminAuditError(auditAppender.list, "local-file", "account", "query_timeout"),
+                "locked SQLite DB emits [admin-audit] status=ERROR table=account code=query_timeout");
+            AdminDbConsole.recordFailedCommand(out, caughtLocked);
+            check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
+                "locked SQLite DB recordFailedCommand writes ERROR query_timeout");
+          }
+        }
+      } finally {
+        auditLogger.detachAppender(auditAppender);
+        auditAppender.stop();
       }
-      check(caughtClosed instanceof SQLException, "closed DB throws SQLException");
-      AdminDbConsole.recordFailedCommand(out, caughtClosed);
-      String errOut = Files.readString(out, StandardCharsets.UTF_8);
-      check("ERROR query_failed\n".equals(errOut), "closed DB writes sanitized ERROR query_failed, got: " + errOut);
-      check(!errOut.contains("SQLException") && !errOut.contains("Database is closed")
-          && !errOut.contains(closedDbPath.toString()),
-          "error output does not leak exception class, message, or file path");
 
       AdminDbConsole.recordFailedCommand(out, new SQLTimeoutException("slow query on /secret/path.db"));
       check("ERROR query_timeout\n".equals(Files.readString(out, StandardCharsets.UTF_8)),
@@ -916,6 +1296,180 @@ public final class PhaseASecurityRegression {
     }
   }
 
+  private static void testAdminDbConsoleBlobBoundsAndErrorAudit() throws Exception {
+    Path workDir = Files.createTempDirectory("admin-db-console-bounds-");
+    Path dbPath = workDir.resolve("bounds.db");
+    try (Database db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+                + " name TEXT NOT NULL)");
+        st.execute("CREATE TABLE feature_state(k TEXT PRIMARY KEY, v TEXT, bin_col BLOB)");
+
+        byte[] largeBlob = new byte[32_768];
+        Arrays.fill(largeBlob, (byte) 0x41);
+        byte[] tailMarker = "BLOB_END_SENTINEL".getBytes(StandardCharsets.UTF_8);
+        System.arraycopy(tailMarker, 0, largeBlob, largeBlob.length - tailMarker.length, tailMarker.length);
+
+        try (PreparedStatement ins =
+            conn.prepareStatement("INSERT INTO feature_state(k,v,bin_col) VALUES(?,?,?)")) {
+          ins.setString(1, "blob_large");
+          ins.setString(2, "BlobHero");
+          ins.setBytes(3, largeBlob);
+          ins.executeUpdate();
+
+          ins.setString(1, "blob_empty");
+          ins.setString(2, "EmptyBlobHero");
+          ins.setBytes(3, new byte[0]);
+          ins.executeUpdate();
+
+          ins.setString(1, "blob_null");
+          ins.setString(2, "NullBlobHero");
+          ins.setObject(3, null);
+          ins.executeUpdate();
+
+          ins.setString(1, "blob_text");
+          ins.setString(2, "TextInBlobHero");
+          ins.setString(3, "plain_text_in_blob_col");
+          ins.executeUpdate();
+
+          ins.setString(1, "ctrl_row");
+          ins.setString(2, "line1\r\nline2\tline3");
+          ins.setObject(3, null);
+          ins.executeUpdate();
+
+          // 508 'a' + 2-char surrogate pair emoji + extra tail -> must not split surrogate pair at MAX_CELL_CHARS - 3.
+          String surrogateLong = "a".repeat(AdminDbConsole.MAX_CELL_CHARS - 4) + "\uD83D\uDE80" + "TAIL_SENTINEL";
+          ins.setString(1, "surrogate_row");
+          ins.setString(2, surrogateLong);
+          ins.setObject(3, null);
+          ins.executeUpdate();
+
+          String wideUtf8Value = "汉".repeat(AdminDbConsole.MAX_CELL_CHARS + 50);
+          for (int i = 0; i < 200; i++) {
+            ins.setString(1, String.format("wide_%03d", i));
+            ins.setString(2, wideUtf8Value);
+            ins.setObject(3, null);
+            ins.executeUpdate();
+          }
+        }
+      }
+
+      // 1. BLOB column placeholder, zero-byte BLOB, NULL, and dynamic-typed text in BLOB column.
+      String blobOut =
+          AdminDbConsole.execute(db, "SELECT k, v, bin_col FROM feature_state WHERE k = 'blob_large' LIMIT 5");
+      check(blobOut.contains("bin_col=<binary omitted>"), "32 KiB BLOB formatted as <binary omitted>");
+      check(!blobOut.contains("BLOB_END_SENTINEL"), "32 KiB BLOB raw bytes not leaked");
+      check(blobOut.endsWith("OK rows=1\n"), "BLOB query preserves OK rows=1 footer");
+
+      String emptyBlobOut =
+          AdminDbConsole.execute(db, "SELECT k, bin_col FROM feature_state WHERE k = 'blob_empty' LIMIT 5");
+      check(emptyBlobOut.contains("bin_col=<binary omitted>"), "zero-byte BLOB formatted as <binary omitted>");
+
+      String nullBlobOut =
+          AdminDbConsole.execute(db, "SELECT k, bin_col FROM feature_state WHERE k = 'blob_null' LIMIT 5");
+      check(nullBlobOut.contains("bin_col=null"), "NULL in BLOB column formatted as null");
+
+      String textBlobOut =
+          AdminDbConsole.execute(db, "SELECT k, bin_col FROM feature_state WHERE k = 'blob_text' LIMIT 5");
+      check(
+          textBlobOut.contains("bin_col=plain_text_in_blob_col"),
+          "SQLite dynamic TEXT in BLOB column not misclassified as BLOB");
+
+      // 2. Control character sanitization and surrogate-safe MAX_CELL_CHARS truncation.
+      String ctrlOut =
+          AdminDbConsole.execute(db, "SELECT k, v FROM feature_state WHERE k = 'ctrl_row' LIMIT 5");
+      check(ctrlOut.contains("v=line1  line2 line3"), "control chars replaced with spaces");
+      check(ctrlOut.split("\n").length == 2, "control chars do not break single-row output format");
+
+      String surrogateOut =
+          AdminDbConsole.execute(db, "SELECT k, v FROM feature_state WHERE k = 'surrogate_row' LIMIT 5");
+      check(surrogateOut.contains("a".repeat(AdminDbConsole.MAX_CELL_CHARS - 4) + "..."),
+          "over-limit surrogate-boundary cell truncated cleanly with ellipsis");
+      check(surrogateOut.contains("OK rows=1 truncated=true\n"), "surrogate truncation sets truncated=true");
+      check(!surrogateOut.contains("TAIL_SENTINEL"), "truncated tail not emitted");
+      String surrogateValueLine = surrogateOut.split("\n")[0];
+      for (int i = 0; i < surrogateValueLine.length(); i++) {
+        char ch = surrogateValueLine.charAt(i);
+        check(!Character.isHighSurrogate(ch), "no orphan high surrogate after MAX_CELL_CHARS truncation");
+        check(!Character.isLowSurrogate(ch), "no orphan low surrogate after MAX_CELL_CHARS truncation");
+      }
+
+      // 3. Total output UTF-8 byte limit (MAX_OUTPUT_BYTES) with OK rows=... truncated=true footer.
+      String wideOut = AdminDbConsole.execute(db, "SELECT k, v FROM feature_state LIMIT 200");
+      int totalBytes = wideOut.getBytes(StandardCharsets.UTF_8).length;
+      check(totalBytes > 0 && totalBytes <= AdminDbConsole.MAX_OUTPUT_BYTES,
+          "emitted UTF-8 output stays within MAX_OUTPUT_BYTES, got " + totalBytes);
+      check(wideOut.length() <= AdminDbConsole.MAX_OUTPUT_CHARS,
+          "emitted output stays within MAX_OUTPUT_CHARS, got " + wideOut.length());
+      String[] wideLines = wideOut.split("\n");
+      int emittedLines = wideLines.length - 1;
+      check(emittedLines > 0 && emittedLines < 200,
+          "oversized multi-row UTF-8 output truncated before 200 rows, got " + emittedLines);
+      check(
+          wideOut.endsWith("OK rows=" + emittedLines + " truncated=true\n"),
+          "truncated UTF-8 output preserves OK rows=" + emittedLines + " truncated=true footer");
+    }
+
+    // 4. SQL exception audit logging.
+    Path closedDbPath = workDir.resolve("closed.db");
+    Database closedDb = new Database(closedDbPath.toString());
+    closedDb.close();
+
+    Logger consoleLogger = (Logger) LoggerFactory.getLogger(AdminDbConsole.class);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    consoleLogger.addAppender(appender);
+    try {
+      boolean threwSql = false;
+      try {
+        AdminDbConsole.execute(closedDb, "SELECT id FROM game_character LIMIT 1");
+      } catch (SQLException expected) {
+        threwSql = true;
+      }
+      check(threwSql, "closed DB query still propagates SQLException");
+      boolean foundErrorAudit =
+          appender.list.stream()
+              .map(ILoggingEvent::getFormattedMessage)
+              .anyMatch(
+                  msg ->
+                      msg.contains("[admin-audit]")
+                          && msg.contains("source=direct")
+                          && msg.contains("status=ERROR")
+                          && msg.contains("table=game_character")
+                          && msg.contains("error=SQLException"));
+      check(foundErrorAudit, "SQLException emits [admin-audit] status=ERROR log");
+    } finally {
+      consoleLogger.detachAppender(appender);
+      appender.stop();
+    }
+
+    try (Stream<Path> walk = Files.walk(workDir)) {
+      List<Path> paths = walk.sorted((a, b) -> b.compareTo(a)).toList();
+      for (Path p : paths) {
+        Files.deleteIfExists(p);
+      }
+    }
+  }
+
+  private static boolean hasAdminAuditError(
+      List<ILoggingEvent> events, String source, String table, String code) {
+    for (ILoggingEvent event : events) {
+      String msg = event.getFormattedMessage();
+      if (msg != null
+          && msg.contains("[admin-audit]")
+          && msg.contains("source=" + source)
+          && msg.contains("operator=")
+          && msg.contains("status=ERROR")
+          && msg.contains("table=" + table)
+          && msg.contains("code=" + code)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static void testP12EntitlementSecurity() throws Exception {
     Path dir = Files.createTempDirectory("phase-a-p12-ent-");
     Path dbPath = dir.resolve("ent.db");
@@ -932,6 +1486,7 @@ public final class PhaseASecurityRegression {
       verifyP12VipDriftAndMinimalSchema(db, dao, bob);
       verifyP12IntervalAndTimezoneBoundary(db, dao, alice);
       verifyP12ConcurrentBattlePassReplay(db, dao, alice);
+      verifyDirectPurchaseFailClosedGuards(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -1590,7 +2145,9 @@ public final class PhaseASecurityRegression {
     handler.onPacket(lobby, new Packet(43611, new byte[0]));
     check(drainOpcodes(channel).contains(60229), "unselected OP_REQUEST_SERVER_TIME allowed");
     handler.onPacket(lobby, new Packet(30099, new byte[0]));
-    check(drainOpcodes(channel).contains(46965), "unselected OP_CASH_PRODUCT_LIST allowed");
+    check(drainOpcodes(channel).isEmpty(), "unselected OP_CASH_PRODUCT_LIST blocked");
+    handler.onPacket(lobby, new Packet(0x97DB, new byte[0]));
+    check(drainOpcodes(channel).isEmpty(), "unselected OP_GATEWAY_COMMAND blocked");
     handler.onPacket(lobby, new Packet(0x80EA, signedEmptyEnvelope(0x80EA)));
     check(!drainOpcodes(channel).isEmpty(), "unselected gateway.settings 0x80EA allowed");
   }
@@ -1749,8 +2306,12 @@ public final class PhaseASecurityRegression {
       ctor.setAccessible(true);
       ctx = ctor.newInstance(config, gwDb);
       GatewayHandler gateway = new GatewayHandler(ctx);
-      verifyUnauthenticatedGatewayRejected(ctx, gateway);
-      verifyAuthenticatedGatewayAndRelogonBlocked(gateway, 1L);
+      try {
+        verifyUnauthenticatedGatewayRejected(ctx, gateway);
+        verifyAuthenticatedGatewayAndRelogonBlocked(gateway, 1L);
+      } finally {
+        gateway.close();
+      }
     } finally {
       if (ctx != null) {
         ctx.close();
@@ -1761,6 +2322,23 @@ public final class PhaseASecurityRegression {
       Files.deleteIfExists(Path.of(gwDbPath + "-wal"));
       Files.deleteIfExists(Path.of(gwDbPath + "-shm"));
     }
+  }
+
+  private static void awaitEmbeddedLogon(EmbeddedChannel ch, Session session) {
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline) {
+      ch.runPendingTasks();
+      if (!session.account().isEmpty() || session.isRevoked() || !ch.isOpen()) {
+        return;
+      }
+      try {
+        Thread.sleep(10L);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+    ch.runPendingTasks();
   }
 
   private static void verifyUnauthenticatedGatewayRejected(GameContext ctx, GatewayHandler gateway) {
@@ -1790,11 +2368,14 @@ public final class PhaseASecurityRegression {
     try {
       Session ok = new Session("gw-auth-ok", okCh, Stage.GATEWAY);
       gateway.onPacket(ok, buildLogonPacket("alice", "AlicePass1!"));
+      awaitEmbeddedLogon(okCh, ok);
       check(okCh.isOpen() && !ok.isRevoked(), "valid OP_LOGON keeps gateway channel open");
       check("alice".equals(ok.account()) && ok.accountId() == aliceId, "valid OP_LOGON binds account and id");
       check(ok.keepAliveStarted(), "valid OP_LOGON starts keepAlive");
       gateway.onPacket(ok, new Packet(58185, new byte[0]));
-      check(ok.shutdownRequested() && !ok.isRevoked(), "authenticated gateway session handles 58185 normally");
+      check(
+          ok.shutdownRequested() && ok.isRevoked() && !okCh.isOpen(),
+          "authenticated gateway session revokes and closes on 58185");
     } finally {
       okCh.finishAndReleaseAll();
     }
@@ -1805,6 +2386,7 @@ public final class PhaseASecurityRegression {
       try {
         Session sess = new Session("gw-relogon-" + target, ch, Stage.GATEWAY);
         gateway.onPacket(sess, buildLogonPacket("alice", "AlicePass1!"));
+        awaitEmbeddedLogon(ch, sess);
         check("alice".equals(sess.account()) && sess.accountId() == aliceId && ch.isOpen(),
             "initial OP_LOGON succeeds before duplicate logon check");
         gateway.onPacket(sess, buildLogonPacket(target, password));
@@ -2051,6 +2633,165 @@ public final class PhaseASecurityRegression {
         "0x4977 renewal increments used_count to 2");
     long renewedExpiresAt = queryLong(db, "SELECT expires_at FROM p12_cashshop_quota WHERE character_id=201 AND quota_key='vip_boost'");
     check(renewedExpiresAt >= beforeRenew + 30L * 86400_000L - 5_000L, "0x4977 renewal refreshes expires_at");
+  }
+
+  private static void verifyDirectPurchaseFailClosedGuards(Path dir) throws Exception {
+    Path guardDbPath = dir.resolve("p12-direct-fail-closed.db");
+    try (Database guardDb = new Database(guardDbPath.toString())) {
+      seedDirectFailClosedSecurityDb(guardDb);
+      P12WaveStateDao dao = new P12WaveStateDao(guardDb);
+      Session alice = makeSession("sec_direct_alice", 1L, 301);
+
+      // 正例：0x2184 首次免费刷新（104100801）放行且不扣费
+      Map<String, Object> freeOut = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 301, alice, "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]), freeOut);
+      check(Integer.valueOf(0).equals(freeOut.get("Result"))
+              && Integer.valueOf(1).equals(freeOut.get("RenewalCount")),
+          "security 0x2184 free 1st renewal succeeds");
+      check(queryInt(guardDb, "SELECT cash_point FROM account WHERE id=1") == 50000,
+          "security 0x2184 free 1st renewal deducts 0");
+
+      // 反例 1：过期 sale_period_micros 拒绝 0x2263/0xA2CB/0x4977(含104100402)/0x2184
+      LocalDateTime shanghaiNow = ZonedDateTime.now(ZoneId.of("Asia/Shanghai")).toLocalDateTime();
+      long expiredMicros = RoleProtocolDefaults.micros(shanghaiNow.minusHours(1));
+      execSql(guardDb, "UPDATE direct_purchase_product SET sale_period_micros=" + expiredMicros
+          + " WHERE oid_product IN(105000023,104100501,104100401,104100802)");
+      assertDirectOffersFailClosed(guardDb, dao, alice, 50000, "expired sale_period_micros");
+
+      // 反例 2：全服售罄 limit_product_count=1, sold_count=1（104100402 校验父行 104100401）
+      execSql(guardDb, "UPDATE direct_purchase_product SET sale_period_micros=0,"
+          + " limit_product_count=1, sold_count=1"
+          + " WHERE oid_product IN(105000023,104100501,104100401,104100802)");
+      assertDirectOffersFailClosed(guardDb, dao, alice, 50000, "sold-out limit_product_count");
+
+      // 反例 3：异常折扣 discount_price = price + 100 按 fail-closed 拒绝
+      execSql(guardDb, "UPDATE direct_purchase_product SET limit_product_count=5, sold_count=0,"
+          + " discount_price=price+100 WHERE oid_product IN(105000023,104100501,104100401,104100802)");
+      execSql(guardDb, "UPDATE direct_purchase_relation SET discount_price=price+100 WHERE oid_product=104100402");
+      assertDirectOffersFailClosed(guardDb, dao, alice, 50000, "invalid discount_price > price");
+
+      // 正例：恢复合法折扣、有效档期与库存后全部协议正常成交
+      verifyDirectOffersHappyPath(guardDb, dao, alice);
+    } finally {
+      Files.deleteIfExists(guardDbPath);
+      Files.deleteIfExists(Path.of(guardDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(guardDbPath + "-shm"));
+    }
+  }
+
+  private static void seedDirectFailClosedSecurityDb(Database db) throws Exception {
+    execSql(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL,"
+        + " password_hash TEXT NOT NULL DEFAULT '', cash_point INTEGER NOT NULL DEFAULT 0)");
+    execSql(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0,"
+        + " vip_step INTEGER NOT NULL DEFAULT 1, membership_expire TEXT DEFAULT '')");
+    execSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+        + " name TEXT NOT NULL, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60,"
+        + " gold INTEGER NOT NULL DEFAULT 0, delete_at TEXT)");
+    execSql(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER NOT NULL DEFAULT 0,"
+        + " category TEXT NOT NULL DEFAULT '', price_point INTEGER NOT NULL DEFAULT 0,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, on_shelf INTEGER NOT NULL DEFAULT 1,"
+        + " is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0)");
+    execSql(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER,"
+        + " character_id INTEGER, product_id TEXT, price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+    execSql(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+        + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, price INTEGER NOT NULL,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+        + " is_gold_usable INTEGER NOT NULL DEFAULT 0, usable_class INTEGER NOT NULL DEFAULT 0,"
+        + " min_level INTEGER NOT NULL DEFAULT 0, max_level INTEGER NOT NULL DEFAULT 0,"
+        + " is_buyable_vip INTEGER NOT NULL DEFAULT 0, sale_period_start TEXT NOT NULL DEFAULT '',"
+        + " sale_period_end TEXT NOT NULL DEFAULT '', sale_period_micros INTEGER NOT NULL DEFAULT 0,"
+        + " limit_week TEXT NOT NULL DEFAULT '', limit_time TEXT NOT NULL DEFAULT '',"
+        + " purchase_limit INTEGER NOT NULL DEFAULT 0, account_max_quantity INTEGER NOT NULL DEFAULT 0,"
+        + " purchase_interval INTEGER NOT NULL DEFAULT 0, limit_product_count INTEGER NOT NULL DEFAULT 0,"
+        + " sold_count INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1)");
+    execSql(db, "CREATE TABLE direct_purchase_relation(parent_oid_product INTEGER NOT NULL,"
+        + " ordinal INTEGER NOT NULL, oid_product INTEGER NOT NULL, product_id TEXT NOT NULL,"
+        + " product_name TEXT NOT NULL, expire_product INTEGER NOT NULL DEFAULT 0,"
+        + " item_count INTEGER NOT NULL DEFAULT 1, price INTEGER NOT NULL,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, discount_rate INTEGER NOT NULL DEFAULT 0,"
+        + " PRIMARY KEY(parent_oid_product, ordinal))");
+    execSql(db, "INSERT INTO account(id,login,cash_point) VALUES(1,'sec_direct_alice',50000)");
+    execSql(db, "INSERT INTO game_character(id,account_id,name,class_id,level,gold)"
+        + " VALUES(301,1,'SecDirectAlice',1,60,5000)");
+    for (int i = 1; i <= 8; i++) {
+      execSql(db, "INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable)"
+          + " VALUES('sec_cand_" + i + "'," + (92000 + i) + ",'GENERAL'," + (100 * i) + ",1,1)");
+    }
+    execSql(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+        + "discount_price,is_cash_usable,enabled) VALUES"
+        + "(105000023,'CN_Membership30days_01_Bind','疾风贵族（30天）',1500,1200,1,1),"
+        + "(104100501,'#direct#','疾风贵族白银座升级券',5800,5000,1,1),"
+        + "(104100401,'#direct#','疾风贵族加速秘药（3天）',450,400,1,1),"
+        + "(104100801,'#direct#','刷新列表（第1次）',0,0,1,1),"
+        + "(104100802,'#direct#','刷新列表（第2次）',100,80,1,1)");
+    execSql(db, "INSERT INTO direct_purchase_relation(parent_oid_product,ordinal,oid_product,"
+        + "product_id,product_name,price,discount_price) VALUES"
+        + "(104100401,1,104100402,'#direct#','疾风贵族加速秘药（7天）',1050,900)");
+  }
+
+  private static void assertDirectOffersFailClosed(
+      Database db, P12WaveStateDao dao, Session alice, int expectedCash, String label) throws Exception {
+    int[][] ops = {
+      {P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, 105000023},
+      {P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, 104100501},
+      {P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100401},
+      {P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100402},
+      {P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, 0}
+    };
+    for (int[] pair : ops) {
+      byte[] body = pair[1] > 0 ? new PacketWriter().u32(pair[1]).toByteArray() : new byte[0];
+      Map<String, Object> out = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 301, alice, "CashShopSystem", new Packet(pair[0], body), out);
+      check(Integer.valueOf(1).equals(out.get("Result")),
+          "security " + label + " rejects 0x" + Integer.toHexString(pair[0]) + "(" + pair[1] + ")");
+    }
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == expectedCash,
+        "security " + label + " leaves cash untouched");
+  }
+
+  private static void verifyDirectOffersHappyPath(
+      Database db, P12WaveStateDao dao, Session alice) throws Exception {
+    LocalDateTime shanghaiNow = ZonedDateTime.now(ZoneId.of("Asia/Shanghai")).toLocalDateTime();
+    long validMicros = RoleProtocolDefaults.micros(shanghaiNow.plusHours(2));
+    execSql(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=1200 WHERE oid_product=105000023");
+    execSql(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=5000 WHERE oid_product=104100501");
+    execSql(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=400 WHERE oid_product=104100401");
+    execSql(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=80 WHERE oid_product=104100802");
+    execSql(db, "UPDATE direct_purchase_relation SET discount_price=900 WHERE oid_product=104100402");
+
+    int[][] ops = {
+      {P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, 105000023},
+      {P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, 104100501},
+      {P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100401},
+      {P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100402},
+      {P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, 0}
+    };
+    for (int[] pair : ops) {
+      byte[] body = pair[1] > 0 ? new PacketWriter().u32(pair[1]).toByteArray() : new byte[0];
+      Map<String, Object> out = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 301, alice, "CashShopSystem", new Packet(pair[0], body), out);
+      check(Integer.valueOf(0).equals(out.get("Result")),
+          "security happy path succeeds 0x" + Integer.toHexString(pair[0]) + "(" + pair[1] + ")");
+    }
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1")
+            == 50000 - 1200 - 5000 - 400 - 900 - 80,
+        "security happy path deducted exact discount prices");
+    check(queryInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100401") == 2,
+        "security happy path parent 104100401 sold_count=2");
+    check(queryInt(db, "SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=301"
+            + " AND product_id='direct_104100402' AND result='OK'") == 1,
+        "security happy path logged child direct_104100402");
+  }
+
+  private static void execSql(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
   }
 
   private static long queryLong(Database db, String sql) throws Exception {

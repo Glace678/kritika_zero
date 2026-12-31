@@ -14,8 +14,12 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.balance.EnhanceService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class EnhancementJournal {
+  private static final Logger log = LoggerFactory.getLogger(EnhancementJournal.class);
+
   public record ConsumedItem(long rowId, String itemId, int usedCount, int remaining) {}
 
   private record TrackedRune(long uid, String itemId, int usedCount, int remaining) {}
@@ -28,6 +32,7 @@ public final class EnhancementJournal {
   private final long stoneUid;
   private final String stoneItemId;
   private final int quantity;
+  private final long goldBefore;
   private final List<TrackedRune> runes;
 
   public EnhancementJournal(Connection connection, long owner, long row, long material, int quantity)
@@ -52,6 +57,7 @@ public final class EnhancementJournal {
     ledger = new UnifiedGameLedgerRepository(connection, 0xE61E, null);
     gearUid = StockIdentity.owned(connection, owner, row);
     stoneUid = StockIdentity.owned(connection, owner, material);
+    goldBefore = scalar(connection, "SELECT gold FROM game_character WHERE id=?", owner);
     List<TrackedRune> tracked = new ArrayList<>();
     for (ConsumedItem rune : consumedRunes) {
       long runeUid = StockIdentity.owned(connection, owner, rune.rowId());
@@ -61,17 +67,40 @@ public final class EnhancementJournal {
   }
 
   public int prior(int level, int legacy) throws SQLException {
+    if (level < 0 || level > 20 || legacy < 0 || legacy > 10) {
+      throw new IllegalArgumentException("Inconsistent pity progress");
+    }
     long value = scalar(connection, """
         SELECT coalesce((SELECT misses FROM economy_enhance_pity
           WHERE instance_id=? AND item_uid=? AND level=?),?)
         """, row, gearUid, level, legacy);
-    if (value < 0 || value > 100 || Math.min(value, 10) != legacy) {
+    if (value < 0 || value > 100) {
       throw new IllegalArgumentException("Inconsistent pity progress");
     }
+    if (Math.min(value, 10) == legacy) {
+      return (int) value;
+    }
+    if (value < legacy) {
+      int maxMisses = level < 15 ? EnhancementPrd.profile(level).cap() - 1 : 100;
+      int reconciled = Math.min((int) Math.max(value, legacy), maxMisses);
+      writePity(level, reconciled);
+      log.warn(
+          "Reconciled enhancement pity upward: owner={}, instanceId={}, itemUid={}, level={}, "
+              + "pity={}, legacy={}, reconciled={}",
+          owner, row, gearUid, level, value, legacy, reconciled);
+      return reconciled;
+    }
+    log.warn(
+        "Preserving enhancement pity without downgrade: owner={}, instanceId={}, itemUid={}, "
+            + "level={}, pity={}, legacy={}",
+        owner, row, gearUid, level, value, legacy);
     return (int) value;
   }
 
   public void apply(int level, int misses, int fee, long goldAfter) throws SQLException {
+    if (fee < 0 || goldBefore < fee || Math.subtractExact(goldBefore, fee) != goldAfter) {
+      throw new IllegalArgumentException("Divergent enhancement receipt");
+    }
     if (StockIdentity.owned(connection, owner, row) != gearUid
         || scalar(connection, "SELECT gold FROM game_character WHERE id=?", owner) != goldAfter
         || scalar(connection, "SELECT enhance_level FROM character_inventory WHERE id=?", row) != level) {
@@ -81,13 +110,8 @@ public final class EnhancementJournal {
     for (TrackedRune rune : runes) {
       StockIdentity.assertStack(connection, owner, rune.uid(), rune.itemId(), rune.remaining());
     }
-    if (update(connection, """
-        INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES(?,?,?,?)
-        ON CONFLICT(instance_id) DO UPDATE SET
-          item_uid=excluded.item_uid,level=excluded.level,misses=excluded.misses
-        """, row, gearUid, level, misses) != 1) {
-      throw new SQLException("Enhancement progress write failed");
-    }
+    writePity(level, misses);
+    syncLegacyBlessing(misses);
     ledger.consume(owner, "enhance", "GOLD", 0, fee, goldAfter);
     ledger.consume(owner, "enhance", UnifiedGameLedgerRepository.item(stoneItemId), stoneUid, 1, quantity - 1);
     for (TrackedRune rune : runes) {
@@ -98,6 +122,34 @@ public final class EnhancementJournal {
           rune.uid(),
           rune.usedCount(),
           rune.remaining());
+    }
+  }
+
+  private void writePity(int level, int misses) throws SQLException {
+    if (update(connection, """
+        INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES(?,?,?,?)
+        ON CONFLICT(instance_id) DO UPDATE SET
+          item_uid=excluded.item_uid,level=excluded.level,misses=excluded.misses
+        """, row, gearUid, level, misses) != 1) {
+      throw new SQLException("Enhancement progress write failed");
+    }
+  }
+
+  private void syncLegacyBlessing(int misses) throws SQLException {
+    if (!StockIdentity.table(connection, "solo_enhance_blessing")) {
+      return;
+    }
+    int legacyMirror = Math.min(Math.max(misses, 0), 10);
+    long currentLegacy = scalar(connection, """
+        SELECT coalesce((SELECT misses FROM solo_enhance_blessing
+          WHERE instance_id=? AND character_id=?),-1)
+        """, row, owner);
+    if (currentLegacy != legacyMirror) {
+      update(connection, """
+          INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES(?,?,?)
+          ON CONFLICT(instance_id) DO UPDATE SET
+            misses=excluded.misses,character_id=excluded.character_id
+          """, row, owner, legacyMirror);
     }
   }
 }
