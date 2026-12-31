@@ -19,6 +19,7 @@ public final class EconomyPlan {
     public static final double ESSENTIAL_SHOP_SHARE = 0.15;
     private static final double TARGET_NET_SHARE = 0.0325;
     private static final double PRIMAL_CERTIFICATE_LIMIT = 1e-10;
+    private static final double PMF_SUM_TOLERANCE = 1e-6;
     private static final int[] LOOT_PITY_CEILINGS = {8, 9, 10, 10};
     private static final int LOWEST_LOOT_PITY = 5;
     private static final double NATURAL_HIT_QUOTA = 0.40;
@@ -40,16 +41,35 @@ public final class EconomyPlan {
                          int clears, int stones, int seconds,
                          int worstAttempts, int worstEnhancementGold, double preferredRepair,
                          double preferredShop) {
+        public Anchor {
+            if (band < 0 || band >= CareerInputs.BRACKETS || gear == null || chain == null || moments == null) {
+                throw new IllegalArgumentException("Anchor band and collaborators must be valid and non-null");
+            }
+            if (!isFinitePositive(sourceGold) || !isFinitePositive(moments.gold())
+                || !isFiniteRatio(minimumPayoutRatio) || !isFiniteRatio(lowerTotalPayoutRatio)
+                || !isFiniteNonNegative(preferredRepair) || !isFiniteNonNegative(preferredShop)
+                || clears < 1 || stones < 0 || seconds < 1 || worstAttempts < 1 || worstEnhancementGold < 0) {
+                throw new IllegalArgumentException("Anchor numeric fields violate finite domain bounds");
+            }
+        }
     }
 
     public record Band(Anchor anchor, double inflow, double shop, double enhance, double repair,
                        double dropRate, int lootPity) {
+        public Band {
+            if (anchor == null || !isFinitePositive(inflow) || !isFiniteNonNegative(shop)
+                || !isFiniteNonNegative(enhance) || !isFiniteNonNegative(repair)
+                || !isFiniteRatio(dropRate) || lootPity < 1) {
+                throw new IllegalArgumentException("Band fields violate finite domain bounds");
+            }
+        }
+
         public double payoutMultiplier() {
-            return inflow / anchor.sourceGold();
+            return checkedRatio(inflow, anchor.sourceGold(), "payoutMultiplier");
         }
 
         public double feeMultiplier() {
-            return enhance / anchor.moments().gold();
+            return checkedRatio(enhance, anchor.moments().gold(), "feeMultiplier");
         }
 
         public double plannedSink() {
@@ -196,6 +216,7 @@ public final class EconomyPlan {
     }
 
     private static Tail evaluateTail(Band band, double[] enhancementGoldPmf) {
+        validateTailInputs(band, enhancementGoldPmf);
         double lowerPayout = band.anchor().lowerTotalPayoutRatio() * band.inflow();
         double fixedSpending = band.shop() + band.repair() + band.anchor().gear().salvageGold();
         double minimumFixedShortfall = fixedSpending - lowerPayout;
@@ -210,7 +231,53 @@ public final class EconomyPlan {
         }
         double upperElectiveShortfall = minimumFixedShortfall * activeMass + feeMultiplier * activeGold;
         double expectedNet = band.inflow() - band.plannedSink() + upperElectiveShortfall;
-        return new Tail(activeMass, activeGold, expectedNet / band.inflow());
+        double expectedNetShare = expectedNet / band.inflow();
+        if (!Double.isFinite(expectedNetShare)) {
+            throw new IllegalArgumentException("Upper expected net share must be finite");
+        }
+        return new Tail(activeMass, activeGold, expectedNetShare);
+    }
+
+    private static void validateTailInputs(Band band, double[] enhancementGoldPmf) {
+        if (band == null || !isFinitePositive(band.inflow())) {
+            throw new IllegalArgumentException("Band must be non-null with finite positive inflow");
+        }
+        if (enhancementGoldPmf == null || enhancementGoldPmf.length == 0) {
+            throw new IllegalArgumentException("Enhancement gold PMF must be non-null and non-empty");
+        }
+        double totalMass = 0.0;
+        for (double probability : enhancementGoldPmf) {
+            if (!isFiniteNonNegative(probability)) {
+                throw new IllegalArgumentException("Enhancement gold PMF entries must be finite and non-negative");
+            }
+            totalMass += probability;
+        }
+        if (!Double.isFinite(totalMass) || Math.abs(totalMass - 1.0) > PMF_SUM_TOLERANCE) {
+            throw new IllegalArgumentException("Enhancement gold PMF must sum to 1.0");
+        }
+    }
+
+    private static boolean isFinitePositive(double value) {
+        return Double.isFinite(value) && value > 0.0;
+    }
+
+    private static boolean isFiniteNonNegative(double value) {
+        return Double.isFinite(value) && value >= 0.0;
+    }
+
+    private static boolean isFiniteRatio(double value) {
+        return Double.isFinite(value) && value >= 0.0 && value <= 1.0;
+    }
+
+    private static double checkedRatio(double numerator, double denominator, String label) {
+        if (!isFinitePositive(denominator)) {
+            throw new IllegalArgumentException(label + " denominator must be finite and positive");
+        }
+        double ratio = numerator / denominator;
+        if (!Double.isFinite(ratio)) {
+            throw new IllegalArgumentException(label + " must be finite");
+        }
+        return ratio;
     }
 
     private static void addTailCut(Program program, Band band, Tail tail) {
