@@ -111,7 +111,7 @@ public final class WorldBossBoardRegression {
   private static void verifyRankClaims(Connection connection) throws Exception {
     var board = WorldBossService.leaderboard(connection, 1, 10003);
     Instant now = Instant.ofEpochSecond(2);
-    WorldBossCatalog catalog = minimalEnabledCatalog();
+    WorldBossCatalog catalog = minimalPracticeCatalog();
     if (board.size() != 10003) {
       throw new AssertionError("practice rank boundary fixture mismatch");
     }
@@ -168,7 +168,7 @@ public final class WorldBossBoardRegression {
       }
       Packet wb2Preview = WorldBossQueries.rewardPacket(db, 101L, afterWb2);
       var wb2Claim = WorldBossService.claimReward(
-          db, wb2.instanceId(), 101L, minimalEnabledCatalog(), afterWb2);
+          db, wb2.instanceId(), 101L, minimalPracticeCatalog(), afterWb2);
       check(wb2Claim.claimed() && wb2Claim.rewardPoints() == readLeInt(wb2Preview.body(), 12),
           "claimTx lazily expires overdue ACTIVE and matches preview points");
       try (Connection conn = db.open()) {
@@ -217,7 +217,7 @@ public final class WorldBossBoardRegression {
       }
       Instant now = Instant.ofEpochSecond(25);
       Packet preview = WorldBossQueries.rewardPacket(db, 10002L, now);
-      var claim = WorldBossService.claimReward(db, 1L, 10002L, minimalEnabledCatalog(), now);
+      var claim = WorldBossService.claimReward(db, 1L, 10002L, minimalPracticeCatalog(), now);
       check(claim.claimed() && claim.rank() == 10002 && claim.finishBonusPoints() == 500
           && claim.rewardPoints() == readLeInt(preview.body(), 12),
           "rank >10000 finisher claim and preview parity");
@@ -496,20 +496,13 @@ public final class WorldBossBoardRegression {
   private static void expectIgnoredClaim(
       Connection connection, WorldBossCatalog catalog, Instant now) throws Exception {
     try {
-      WorldBossRewards.claimTx(connection, 1, 7, minimalEnabledCatalog(), now);
+      WorldBossRewards.claimTx(connection, 1, 7, catalog, now);
       throw new AssertionError("unwritten reward was reported as an existing receipt");
     } catch (SQLException failure) {
       if (!failure.getMessage().contains("receipt was not written")) {
         throw failure;
       }
     }
-  }
-
-  private static WorldBossCatalog minimalEnabledCatalog() {
-    return new WorldBossCatalog(
-        new WorldBossXml.Tables(
-            true, List.of(), Map.of(), Map.of(), Map.of(), Map.of(), 0, 1, 1.0, 1.0, 1),
-        "minimal-enabled");
   }
 
   private static void verifyCatalogFailClosedGuard() throws Exception {
