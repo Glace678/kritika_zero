@@ -12,6 +12,7 @@ import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
 import static org.jfzr.net.aoi.VillagePositionStream.ActionSync;
 import static org.jfzr.net.aoi.VillagePositionStream.DirectionSync;
@@ -31,6 +32,7 @@ public final class VillageMotionFields {
     String stage;
     String sector;
     Object stageRoom;
+    RoleBusinessFrames.Scene sceneIdentity;
     long lastAcceptedNanos;
     float[] lastAcceptedPos;
     long lastPullbackNanos = Long.MIN_VALUE;
@@ -50,7 +52,8 @@ public final class VillageMotionFields {
           && villageEntry == session.villageEntry()
           && Objects.equals(stage, session.currentStage())
           && Objects.equals(sector, session.combatSector())
-          && stageRoom == session.stageRoom();
+          && stageRoom == session.stageRoom()
+          && sceneIdentity == session.sceneIdentity();
     }
 
     void resetContext(Session session, MotionLimits limits) {
@@ -59,6 +62,7 @@ public final class VillageMotionFields {
       stage = session.currentStage();
       sector = session.combatSector();
       stageRoom = session.stageRoom();
+      sceneIdentity = session.sceneIdentity();
       lastAcceptedPos = null;
       lastPullbackNanos = Long.MIN_VALUE;
       rejectedStreak = 0;
