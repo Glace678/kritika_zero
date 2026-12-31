@@ -742,6 +742,111 @@ public final class MentorSecurityRegression {
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
   }
 
+  private static void assertBannedPairBlocked(
+      Database db,
+      P12WaveStateDao dao,
+      long bindingId,
+      long mentorId,
+      long apprenticeId,
+      long expectedMentorGold,
+      long expectedApprenticeGold,
+      String label)
+      throws Exception {
+    expectRejectCode(
+        () -> MentorGraduation.claimMilestoneReward(dao, bindingId, "MS_BAN_50", 50, 1000L, 2),
+        "mentor_character_not_found",
+        label + ": claimMilestoneReward rejected");
+    check(
+        !P12FriendMentorService.claimGraduation(dao, bindingId),
+        label + ": claimGraduation returns false");
+    check(
+        !MentorGraduation.autoGraduateOnLevelUp(dao, apprenticeId, 60),
+        label + ": autoGraduateOnLevelUp returns false");
+    check(
+        !MentorGraduation.checkAutoGraduation(dao, apprenticeId),
+        label + ": checkAutoGraduation returns false");
+    check(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0",
+                bindingId)
+            == 1L,
+        label + ": binding remains ACTIVE");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_reward_claim WHERE apprentice_id=?", apprenticeId)
+            == 0L,
+        label + ": no reward claim rows persisted");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=?", mentorId) == expectedMentorGold
+            && scalar(db, "SELECT gold FROM game_character WHERE id=?", apprenticeId)
+                == expectedApprenticeGold,
+        label + ": neither character received gold");
+    check(
+        scalar(db, "SELECT COALESCE(SUM(n),0) FROM p9_goods WHERE owner IN (?,?) AND item='P9_Essence'",
+                mentorId, apprenticeId)
+            == 0L,
+        label + ": neither character received essence");
+  }
+
+  private static void testBannedAccountBlockedFromMilestoneAndGraduation(
+      Database db, P12WaveStateDao dao) throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(30,'ban_mentor_acc','',0),(31,'ban_pupil_acc','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(30,30,0,'BanMentor',1,70,10000,NULL),"
+            + "(31,31,0,'BanPupil',2,59,5000,NULL)");
+
+    long regId = P12FriendMentorService.registerMentor(dao, 30L, "BanMentor", 0, "BM", "Hi");
+    long bindingId = P12FriendMentorService.applyMentor(dao, regId, 30L, 31L);
+    check(P12FriendMentorService.replyMentor(dao, 30L, bindingId, true), "ban test binding active");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=31");
+    P12FriendMentorService.recordMilestone(dao, bindingId, P12FriendMentorService.GRADUATION_POINTS);
+
+    long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=30");
+    long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=31");
+
+    // Ban mentor -> all milestone & graduation paths blocked
+    exec(db, "UPDATE account SET banned=1 WHERE id=30");
+    assertBannedPairBlocked(db, dao, bindingId, 30L, 31L, mGold0, pGold0, "mentor banned");
+
+    // Unban mentor, ban apprentice -> all milestone & graduation paths blocked
+    exec(db, "UPDATE account SET banned=0 WHERE id=30");
+    exec(db, "UPDATE account SET banned=1 WHERE id=31");
+    assertBannedPairBlocked(db, dao, bindingId, 30L, 31L, mGold0, pGold0, "apprentice banned");
+
+    // Unban apprentice -> milestone & graduation recover cleanly without claim-table pollution
+    exec(db, "UPDATE account SET banned=0 WHERE id=31");
+    check(
+        MentorGraduation.claimMilestoneReward(dao, bindingId, "MS_BAN_50", 50, 1000L, 2),
+        "unbanned pair can claim milestone reward");
+    check(
+        P12FriendMentorService.claimGraduation(dao, bindingId),
+        "unbanned pair can claim graduation");
+    check(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1",
+                bindingId)
+            == 1L,
+        "unbanned pair binding transitioned to GRADUATED");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=30")
+                == mGold0 + 1000L + P12FriendMentorService.GRADUATION_GOLD
+            && scalar(db, "SELECT gold FROM game_character WHERE id=31")
+                == pGold0 + 1000L + P12FriendMentorService.GRADUATION_GOLD,
+        "unbanned pair received milestone and graduation gold");
+    check(
+        scalar(db, "SELECT n FROM p9_goods WHERE owner=30 AND item='P9_Essence'")
+                == 2L + P12FriendMentorService.GRADUATION_ESSENCE
+            && scalar(db, "SELECT n FROM p9_goods WHERE owner=31 AND item='P9_Essence'")
+                == 2L + P12FriendMentorService.GRADUATION_ESSENCE,
+        "unbanned pair received milestone and graduation essence");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -756,6 +861,7 @@ public final class MentorSecurityRegression {
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
         testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
+        testBannedAccountBlockedFromMilestoneAndGraduation(db, dao);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
