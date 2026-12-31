@@ -137,11 +137,11 @@ public final class AdminDbConsole {
       return null;
     }
     if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
-      log.warn("[admin] 拒绝读取非法命令文件(非常规文件或符号链接): {}", cmdPath);
+      auditDenied("unsafe_command_file");
       return null;
     }
     if (attrs.size() > MAX_CMD_BYTES) {
-      log.warn("[admin] 拒绝读取超大命令文件({} > {} 字节): {}", attrs.size(), MAX_CMD_BYTES, cmdPath);
+      auditDenied("command_too_large");
       safeDeleteCommandFile(cmdPath);
       return null;
     }
@@ -151,7 +151,7 @@ public final class AdminDbConsole {
     }
     safeDeleteCommandFile(cmdPath);
     if (rawBytes == null) {
-      log.warn("[admin] 拒绝读取超过 {} 字节上限的命令文件: {}", MAX_CMD_BYTES, cmdPath);
+      auditDenied("command_too_large");
       return null;
     }
     return new String(rawBytes, StandardCharsets.UTF_8);
@@ -236,21 +236,38 @@ public final class AdminDbConsole {
 
   private static boolean isSafeParentDirectory(Path path) throws IOException {
     Path parent = path.getParent() == null ? Paths.get(".") : path.getParent();
-    BasicFileAttributes attrs = readNoFollowAttributes(parent);
-    if (attrs == null || attrs.isSymbolicLink() || !attrs.isDirectory()) {
-      log.warn("[admin] 拒绝访问非法父目录(不存在、非常规目录或符号链接): {}", parent);
+    Path normalized = parent.toAbsolutePath().normalize();
+    Path cursor = normalized.getRoot();
+    if (cursor == null || !isSafeDirectoryNode(cursor)) {
+      auditDenied("unsafe_parent_directory");
       return false;
     }
+    for (Path part : normalized) {
+      cursor = cursor.resolve(part);
+      if (!isSafeDirectoryNode(cursor)) {
+        auditDenied("unsafe_parent_directory");
+        return false;
+      }
+    }
     return true;
+  }
+
+  private static boolean isSafeDirectoryNode(Path node) throws IOException {
+    BasicFileAttributes attrs = readNoFollowAttributes(node);
+    return attrs != null && !attrs.isSymbolicLink() && attrs.isDirectory();
   }
 
   private static boolean isSafeOutputTarget(Path outPath) throws IOException {
     BasicFileAttributes attrs = readNoFollowAttributes(outPath);
     if (attrs != null && (attrs.isSymbolicLink() || !attrs.isRegularFile())) {
-      log.warn("[admin] 拒绝覆盖非法输出路径(非常规文件或符号链接): {}", outPath);
+      auditDenied("unsafe_output_target");
       return false;
     }
     return true;
+  }
+
+  private static void auditDenied(String reason) {
+    log.warn("[admin-audit] source=local-file status=DENIED reason={}", reason);
   }
 
   private static void recordFailedCommand(Exception failure) {
@@ -259,12 +276,18 @@ public final class AdminDbConsole {
 
   public static void recordFailedCommand(Path outPath, Exception failure) {
     String errorCode = mapFailureToErrorCode(failure);
+    String exceptionType = failure == null ? "none" : failure.getClass().getSimpleName();
     try {
       writeOutputSafely(outPath, "ERROR " + errorCode + "\n");
     } catch (IOException ioException) {
-      log.warn("[admin] 写入错误结果失败: {}", ioException.toString());
+      log.warn(
+          "[admin-audit] source=local-file status=ERROR error_code=write_failed exception={}",
+          ioException.getClass().getSimpleName());
     }
-    log.warn("[admin] \u6267\u884c\u5931\u8d25 ({}): {}", errorCode, failure == null ? "null" : failure.toString());
+    log.warn(
+        "[admin-audit] source=local-file status=ERROR error_code={} exception={}",
+        errorCode,
+        exceptionType);
   }
 
   private static String mapFailureToErrorCode(Exception failure) {

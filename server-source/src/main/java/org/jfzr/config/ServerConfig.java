@@ -4,13 +4,18 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改配置字段先核对旧配置加载与有效资源路径。
 package org.jfzr.config;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -46,6 +51,9 @@ public record ServerConfig(
   private static final Set<String> VALID_LOG_LEVELS =
       Set.of("TRACE", "DEBUG", "INFO", "WARN", "ERROR", "OFF");
   private static final ThreadLocal<Boolean> LOAD_ALLOW_NON_LOOPBACK = new ThreadLocal<>();
+  private static final long MAX_CONFIG_BYTES = 1_048_576L;
+  private static final String ALLOW_NON_LOOPBACK_PROP = "jfzr.allowNonLoopbackBind";
+  private static final Set<String> ALLOWED_LOG_LEVELS = VALID_LOG_LEVELS;
 
   public ServerConfig {
     validatePorts(worldStatusPort, gatewayPort, gamePort);
@@ -55,7 +63,10 @@ public record ServerConfig(
     validateRoleListRange(roleListFrom, roleListTo);
     requireRange("worldstatus.reply.op", worldStatusReplyOp, 0, 0xFFFF);
     validateHostToken("bind.address", bindAddress);
+    validateBindAddressPolicy(bindAddress);
     validateHostToken("gateway.advertise.host", advertiseHost);
+    logLevel = validateLogLevel(logLevel);
+    validateReplyIndices(loginBatchReplyIndices);
     validateHexPayload("worldstatus.push.hex", worldStatusPushHex);
     if (frameMode == null) {
       throw new IllegalArgumentException("frame.mode must not be null");
@@ -87,11 +98,7 @@ public record ServerConfig(
 
     try {
       if (property != null && !property.isBlank()) {
-        try (InputStream input = Files.newInputStream(Path.of(property));
-            InputStreamReader inputStreamReader =
-                new InputStreamReader(input, StandardCharsets.UTF_8); ) {
-          properties.load(inputStreamReader);
-        }
+        loadExternalProperties(Path.of(property), properties);
       } else {
         try (InputStream currentInput =
             ServerConfig.class.getResourceAsStream("/config.properties")) {
@@ -175,6 +182,43 @@ public record ServerConfig(
       indices.add(index);
     }
     return indices;
+  }
+
+  private static void loadExternalProperties(Path configPath, Properties properties)
+      throws IOException {
+    BasicFileAttributes attrs =
+        Files.readAttributes(configPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+      throw new IllegalArgumentException("config_file_must_be_regular_file");
+    }
+    if (attrs.size() > MAX_CONFIG_BYTES) {
+      throw new IllegalArgumentException("config_file_too_large");
+    }
+    byte[] rawBytes;
+    try (InputStream input = Files.newInputStream(configPath, LinkOption.NOFOLLOW_LINKS)) {
+      rawBytes = readBoundedConfigBytes(input);
+    }
+    try (InputStreamReader reader =
+        new InputStreamReader(new ByteArrayInputStream(rawBytes), StandardCharsets.UTF_8)) {
+      properties.load(reader);
+    }
+  }
+
+  private static byte[] readBoundedConfigBytes(InputStream input) throws IOException {
+    ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
+    byte[] buffer = new byte[4096];
+    long total = 0L;
+    while (true) {
+      int read = input.read(buffer);
+      if (read < 0) {
+        return out.toByteArray();
+      }
+      total += read;
+      if (total > MAX_CONFIG_BYTES) {
+        throw new IllegalArgumentException("config_file_too_large");
+      }
+      out.write(buffer, 0, read);
+    }
   }
 
   public static int sectorClearRemain(String sectorKey) {
@@ -340,6 +384,46 @@ public record ServerConfig(
         throw new IllegalArgumentException(
             name + " must not contain whitespace or control characters");
       }
+    }
+  }
+
+  private static String validateLogLevel(String value) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException("log.level must not be blank");
+    }
+    for (int i = 0; i < value.length(); i++) {
+      char ch = value.charAt(i);
+      if (Character.isWhitespace(ch) || Character.isISOControl(ch)) {
+        throw new IllegalArgumentException(
+            "log.level must not contain whitespace or control characters");
+      }
+    }
+    String normalized = value.toUpperCase(Locale.ROOT);
+    if (!ALLOWED_LOG_LEVELS.contains(normalized)) {
+      throw new IllegalArgumentException("Unsupported log.level: " + normalized);
+    }
+    return normalized;
+  }
+
+  private static void validateReplyIndices(String rawIndices) {
+    parseReplyIndices(rawIndices);
+  }
+
+  private static void validateBindAddressPolicy(String bindAddress) {
+    if ("localhost".equalsIgnoreCase(bindAddress)) {
+      return;
+    }
+    boolean allowNonLoopback = "true".equals(System.getProperty(ALLOW_NON_LOOPBACK_PROP));
+    try {
+      InetAddress resolved = InetAddress.getByName(bindAddress);
+      if (!resolved.isLoopbackAddress() && !allowNonLoopback) {
+        throw new IllegalArgumentException("non_loopback_bind_requires_opt_in");
+      }
+    } catch (UnknownHostException ex) {
+      if (!allowNonLoopback) {
+        throw new IllegalArgumentException("non_loopback_bind_requires_opt_in", ex);
+      }
+      throw new IllegalArgumentException("Invalid bind.address", ex);
     }
   }
 

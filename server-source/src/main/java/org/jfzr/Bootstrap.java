@@ -151,11 +151,11 @@ public final class Bootstrap {
 
   private static void runServeOnce(ServerConfig serverConfig, List<String> options)
       throws Exception {
-    boolean protect = Boolean.getBoolean("jfzr.p9.guardian");
+    boolean protect = boolProp("jfzr.p9.guardian", false);
+    int keepCount = guardianKeepCount();
     var rawGuard =
         protect
-            ? new org.jfzr.data.SaveGuardianService(
-                Path.of(serverConfig.databasePath()), guardianKeep)
+            ? new org.jfzr.data.SaveGuardianService(Path.of(serverConfig.databasePath()), keepCount)
             : null;
     try (AutoCloseable guardClose = idempotentClose(rawGuard)) {
       if (rawGuard != null && rawGuard.recoverIfNeeded()) {
@@ -284,12 +284,54 @@ public final class Bootstrap {
     };
   }
 
+  static int guardianKeepCount() {
+    String raw = System.getProperty("jfzr.p9.keep");
+    if (raw == null) {
+      return 5;
+    }
+    String trimmed = raw.trim();
+    if (trimmed.isEmpty() || !isAsciiDigits(trimmed)) {
+      throw new IllegalArgumentException("Invalid integer for jfzr.p9.keep");
+    }
+    int value;
+    try {
+      value = Integer.parseInt(trimmed);
+    } catch (NumberFormatException ex) {
+      throw new IllegalArgumentException("Invalid integer for jfzr.p9.keep", ex);
+    }
+    if (value < 1 || value > 365) {
+      throw new IllegalArgumentException("jfzr.p9.keep must be between 1 and 365");
+    }
+    return value;
+  }
+
+  private static boolean isAsciiDigits(String text) {
+    for (int i = 0; i < text.length(); i++) {
+      char ch = text.charAt(i);
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private static boolean endgameEnabled() {
-    return Boolean.parseBoolean(System.getProperty("jfzr.p9.endgame", "true"));
+    return boolProp("jfzr.p9.endgame", true);
   }
 
   private static boolean boolProp(String key, boolean fallback) {
-    return Boolean.parseBoolean(System.getProperty(key, String.valueOf(fallback)));
+    String raw = System.getProperty(key);
+    if (raw == null) {
+      return fallback;
+    }
+    String trimmed = raw.trim();
+    if ("true".equals(trimmed)) {
+      return true;
+    }
+    if ("false".equals(trimmed)) {
+      return false;
+    }
+    throw new IllegalArgumentException("Invalid boolean for " + key);
   }
 
   static void run(
