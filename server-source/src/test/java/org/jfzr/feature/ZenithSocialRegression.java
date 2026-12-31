@@ -877,6 +877,7 @@ public final class ZenithSocialRegression {
       st.executeUpdate("UPDATE game_character SET level=65 WHERE id=101");
       st.executeUpdate("UPDATE p12_mentor_binding SET status='BROKEN' WHERE mentor_id=101 AND apprentice_id=102 AND status='ACTIVE'");
       st.executeUpdate("DELETE FROM p12_mentor_cooldown");
+      st.executeUpdate("DELETE FROM p12_mentor_penalty");
     }
     try {
       long aliceReg = number(expect(alice, P12FriendMentorService.OP_REGIST_MENTOR, mentorRegist(1, "AliceM", "Hi"), true), "OidRegist");
@@ -898,6 +899,11 @@ public final class ZenithSocialRegression {
       check("GRADUATED".equals(scalar("SELECT status FROM p12_mentor_binding WHERE id=" + graduatedId)),
           "historical GRADUATED mentor binding must remain untouched");
       expect(bob, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Wind"), true);
+      expect(bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAlice, false);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("DELETE FROM p12_mentor_cooldown");
+        st.executeUpdate("DELETE FROM p12_mentor_penalty");
+      }
 
       long activeId2 = number(expect(bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAlice, true), "OidApply");
       expect(alice, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(activeId2).u8(1).toByteArray(), true);

@@ -742,6 +742,179 @@ public final class MentorSecurityRegression {
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
   }
 
+  private static void testBlockBreakMentorPenaltyAndCooldown(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(30,'wind_acc','',0),(31,'snow_acc','',0),(32,'leaf_acc','',0),"
+            + "(34,'cloud_acc','',0),(35,'mist_acc','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(30,30,0,'Wind',1,70,10000,NULL),"
+            + "(31,31,0,'Snow',2,30,5000,NULL),"
+            + "(32,32,0,'Leaf',1,70,10000,NULL),"
+            + "(33,31,1,'SnowAlt',2,20,5000,NULL),"
+            + "(34,34,0,'Cloud',1,70,10000,NULL),"
+            + "(35,35,0,'Mist',2,25,5000,NULL)");
+    Session wind = makeSession(30, 30L, "wind_acc");
+    Session snow = makeSession(31, 31L, "snow_acc");
+    Session snowAlt = makeSession(33, 31L, "snow_acc");
+    Session cloud = makeSession(34, 34L, "cloud_acc");
+
+    // Scenario A: ACTIVE binding broken via OP_ADD_BLOCKING writes 24h penalty + bilateral cooldown
+    long windReg = P12FriendMentorService.registerMentor(dao, 30L, "Wind", 0, "WindM", "Hi");
+    long leafReg = P12FriendMentorService.registerMentor(dao, 32L, "Leaf", 0, "LeafM", "Hi");
+    long activeBind = P12FriendMentorService.applyMentor(dao, windReg, 30L, 31L);
+    check(P12FriendMentorService.replyMentor(dao, 30L, activeBind, true), "Wind accepts Snow");
+    check(
+        accepted(
+            dispatch(
+                db,
+                wind,
+                P12FriendMentorService.OP_BREAK_MENTOR,
+                new PacketWriter()
+                    .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
+                    .u64(activeBind)
+                    .toByteArray())),
+        "Wind initiates negotiated break before Snow blocks");
+    long blockTimeA = clock.epochSec;
+    check(
+        accepted(
+            dispatch(
+                db, snow, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Wind"))),
+        "Scenario A: Snow OP_ADD_BLOCKING Wind accepted");
+    check(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN' "
+                    + "AND break_requester_id=0 AND break_requested_at=0 AND break_expires_at=0",
+                activeBind)
+            == 1L,
+        "Scenario A: binding set to BROKEN with negotiate fields cleared");
+    check(
+        scalar(
+                db,
+                "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=31 AND reason='FORCE_BREAK'")
+            == blockTimeA + P12FriendMentorService.FORCE_BREAK_PENALTY_SECONDS,
+        "Scenario A: Snow receives 24h FORCE_BREAK penalty");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id=30") == 0L,
+        "Scenario A: Wind (blocked side) receives no force-break penalty");
+    long expectedCooldownA = blockTimeA + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS;
+    check(
+        scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=30")
+                == expectedCooldownA
+            && scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=31")
+                == expectedCooldownA,
+        "Scenario A: both Wind and Snow receive 24h unbind cooldown");
+
+    // Unblock Wind -> immediate apply/reply to new mentor Leaf rejected during 24h window
+    check(
+        accepted(
+            dispatch(
+                db, snow, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Wind"))),
+        "Scenario A: Snow unblocks Wind");
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, leafReg, 32L, 31L),
+        "mentor_unbind_cooldown_active",
+        "Scenario A: immediate re-apply to Leaf rejected after block+unblock");
+    exec(
+        db,
+        "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+            + "VALUES(" + leafReg + ",32,31,'PENDING',0,0," + blockTimeA + ")");
+    long leafPending =
+        scalar(
+            db,
+            "SELECT id FROM p12_mentor_binding WHERE mentor_id=32 AND apprentice_id=31 AND status='PENDING'");
+    expectRejectCode(
+        () -> P12FriendMentorService.replyMentor(dao, 32L, leafPending, true),
+        "mentor_unbind_cooldown_active",
+        "Scenario A: replyMentor to Leaf rejected during cooldown/penalty");
+    check(
+        P12FriendMentorService.replyMentor(dao, 32L, leafPending, false),
+        "Scenario A: cleanup Leaf pending binding");
+
+    // Advance clock past 24h -> Snow can bind to Leaf
+    clock.epochSec += P12FriendMentorService.FORCE_BREAK_PENALTY_SECONDS;
+    long leafActive = P12FriendMentorService.applyMentor(dao, leafReg, 32L, 31L);
+    check(
+        P12FriendMentorService.replyMentor(dao, 32L, leafActive, true),
+        "Scenario A: Snow re-binds to Leaf after 24h");
+
+    // Scenario B: Same-account alt (SnowAlt, acc 31) blocks Leaf -> penalty written to bound Snow (31)
+    clock.epochSec += 60;
+    long blockTimeB = clock.epochSec;
+    check(
+        accepted(
+            dispatch(
+                db, snowAlt, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Leaf"))),
+        "Scenario B: SnowAlt OP_ADD_BLOCKING Leaf accepted");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", leafActive)
+            == 1L,
+        "Scenario B: Leaf-Snow ACTIVE binding broken by SnowAlt block");
+    check(
+        scalar(
+                db,
+                "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=31 AND reason='FORCE_BREAK'")
+            == blockTimeB + P12FriendMentorService.FORCE_BREAK_PENALTY_SECONDS,
+        "Scenario B: bound character Snow receives 24h penalty");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id=33") == 0L,
+        "Scenario B: unbound alt SnowAlt receives no penalty");
+    long expectedCooldownB = blockTimeB + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS;
+    check(
+        scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=32")
+                == expectedCooldownB
+            && scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=31")
+                == expectedCooldownB,
+        "Scenario B: both Leaf and Snow receive 24h unbind cooldown");
+    check(
+        accepted(
+            dispatch(
+                db,
+                snowAlt,
+                P12FriendMentorService.OP_DELETE_BLOCKING,
+                RoleListBuilder.wstr("Leaf"))),
+        "Scenario B: SnowAlt unblocks Leaf");
+
+    // Scenario C: PENDING-only application broken via block writes 0 penalty and 0 cooldown rows
+    long cloudReg = P12FriendMentorService.registerMentor(dao, 34L, "Cloud", 0, "CloudM", "Hi");
+    long pendingOnly = P12FriendMentorService.applyMentor(dao, cloudReg, 34L, 35L);
+    check(
+        accepted(
+            dispatch(
+                db, cloud, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Mist"))),
+        "Scenario C: Cloud OP_ADD_BLOCKING Mist accepted");
+    check(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'",
+                pendingOnly)
+            == 1L,
+        "Scenario C: PENDING application transitioned to BROKEN");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (34,35)") == 0L,
+        "Scenario C: PENDING block writes 0 penalty rows");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_cooldown WHERE character_id IN (34,35)") == 0L,
+        "Scenario C: PENDING block writes 0 cooldown rows");
+    check(
+        accepted(
+            dispatch(
+                db,
+                cloud,
+                P12FriendMentorService.OP_DELETE_BLOCKING,
+                RoleListBuilder.wstr("Mist"))),
+        "Scenario C: Cloud unblocks Mist");
+    long reapplied = P12FriendMentorService.applyMentor(dao, cloudReg, 34L, 35L);
+    check(
+        P12FriendMentorService.replyMentor(dao, 34L, reapplied, true),
+        "Scenario C: immediate re-apply and accept succeeds after PENDING-only block");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -756,6 +929,7 @@ public final class MentorSecurityRegression {
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
         testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
+        testBlockBreakMentorPenaltyAndCooldown(db, dao, clock);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);

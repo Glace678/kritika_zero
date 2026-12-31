@@ -120,6 +120,9 @@ public final class P12FriendMentorService {
 
   private record BreakTarget(long mentorId, long apprenticeId, String status) {}
 
+  private record AccountBreakBinding(
+      long id, long mentorId, long apprenticeId, long actorCharacterId) {}
+
   public static final int BREAK_REQUEST_NEGOTIATE = 1;
   public static final int BREAK_REQUEST_FORCE = 2;
   public static final int S2C_TOTAL_MENTORING_INFO_CHANGE = 48288;
@@ -550,17 +553,7 @@ public final class P12FriendMentorService {
                       target.bindingId());
               SocialBody.require(updated == 1, "active_binding_not_found");
               long penaltyExpireAt = now + FORCE_BREAK_PENALTY_SECONDS;
-              exec(
-                  conn,
-                  "INSERT INTO p12_mentor_penalty(character_id,penalty_expire_at,reason,updated_at) "
-                      + "VALUES(?,?,?,?) "
-                      + "ON CONFLICT(character_id) DO UPDATE SET "
-                      + "penalty_expire_at=excluded.penalty_expire_at,"
-                      + "reason=excluded.reason,updated_at=excluded.updated_at",
-                  oid,
-                  penaltyExpireAt,
-                  "FORCE_BREAK",
-                  now);
+              recordForceBreakPenalty(conn, oid, penaltyExpireAt, now);
               long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
               recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
               recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
@@ -880,6 +873,21 @@ public final class P12FriendMentorService {
     }
   }
 
+  private static void recordForceBreakPenalty(
+      Connection conn, long characterId, long penaltyExpireAt, long now) throws SQLException {
+    exec(
+        conn,
+        "INSERT INTO p12_mentor_penalty(character_id,penalty_expire_at,reason,updated_at) "
+            + "VALUES(?,?,?,?) "
+            + "ON CONFLICT(character_id) DO UPDATE SET "
+            + "penalty_expire_at=MAX(penalty_expire_at,excluded.penalty_expire_at),"
+            + "reason=excluded.reason,updated_at=excluded.updated_at",
+        characterId,
+        penaltyExpireAt,
+        "FORCE_BREAK",
+        now);
+  }
+
   private static void recordUnbindCooldown(Connection conn, long characterId, long cooldownUntil)
       throws SQLException {
     exec(
@@ -888,6 +896,76 @@ public final class P12FriendMentorService {
             + "ON CONFLICT(character_id) DO UPDATE SET cooldown_until=MAX(cooldown_until,excluded.cooldown_until)",
         characterId,
         cooldownUntil);
+  }
+
+  public static void breakMentorBindingsOnBlock(
+      Connection conn, long actorAccountId, long targetAccountId) throws SQLException {
+    if (scalar(
+            conn,
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name='p12_mentor_binding'")
+        == 0L) {
+      return;
+    }
+    List<AccountBreakBinding> activeBindings =
+        queryActiveBindingsBetweenAccounts(conn, actorAccountId, targetAccountId);
+    long now = nowEpochSecond();
+    if (!activeBindings.isEmpty()) {
+      ensureMentorSchema(conn);
+      long penaltyExpireAt = now + FORCE_BREAK_PENALTY_SECONDS;
+      long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
+      for (AccountBreakBinding binding : activeBindings) {
+        recordForceBreakPenalty(conn, binding.actorCharacterId(), penaltyExpireAt, now);
+        recordUnbindCooldown(conn, binding.mentorId(), cooldownUntil);
+        recordUnbindCooldown(conn, binding.apprenticeId(), cooldownUntil);
+      }
+    } else {
+      ensureBindingColumns(conn);
+    }
+    String updateSql =
+        """
+        UPDATE p12_mentor_binding
+        SET status='BROKEN', break_requester_id=0, break_requested_at=0, break_expires_at=0, updated_at=?
+        WHERE status IN ('PENDING','ACTIVE','BREAK_PENDING')
+          AND (
+            (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
+              AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
+            OR
+            (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
+              AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
+          )
+        """;
+    exec(conn, updateSql, now, actorAccountId, targetAccountId, targetAccountId, actorAccountId);
+  }
+
+  private static List<AccountBreakBinding> queryActiveBindingsBetweenAccounts(
+      Connection conn, long actorAccountId, long targetAccountId) throws SQLException {
+    String sql =
+        """
+        SELECT b.id, b.mentor_id, b.apprentice_id,
+               CASE WHEN m.account_id=? THEN b.mentor_id ELSE b.apprentice_id END
+        FROM p12_mentor_binding b
+        JOIN game_character m ON m.id=b.mentor_id
+        JOIN game_character a ON a.id=b.apprentice_id
+        WHERE b.status IN ('ACTIVE','BREAK_PENDING')
+          AND ((m.account_id=? AND a.account_id=?) OR (m.account_id=? AND a.account_id=?))
+        ORDER BY b.id ASC
+        """;
+    List<AccountBreakBinding> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, actorAccountId);
+      ps.setLong(2, actorAccountId);
+      ps.setLong(3, targetAccountId);
+      ps.setLong(4, targetAccountId);
+      ps.setLong(5, actorAccountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(
+              new AccountBreakBinding(
+                  rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(4)));
+        }
+      }
+    }
+    return out;
   }
 
   private static void requireActiveMentorRegistration(

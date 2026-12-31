@@ -13,7 +13,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -23,6 +22,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import org.jfzr.feature.P12FriendMentorService;
 
 public final class FriendLedger {
   static final String BEST = "BEST_FRIEND";
@@ -416,23 +416,8 @@ public final class FriendLedger {
   }
 
   void breakMentorBindings(long targetAccountId) throws SQLException {
-    if (!exists("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='p12_mentor_binding' LIMIT 1")) {
-      return;
-    }
-    String sql = """
-        UPDATE p12_mentor_binding
-        SET status='BROKEN', updated_at=?
-        WHERE status IN ('PENDING','ACTIVE','BREAK_PENDING')
-          AND (
-            (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
-              AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
-            OR
-            (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
-              AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
-          )
-        """;
-    executeUpdate(sql, Instant.now().getEpochSecond(),
-        actor.accountId(), targetAccountId, targetAccountId, actor.accountId());
+    P12FriendMentorService.breakMentorBindingsOnBlock(
+        connection, actor.accountId(), targetAccountId);
   }
 
   long memo(String name, String kind, String value) throws SQLException {
