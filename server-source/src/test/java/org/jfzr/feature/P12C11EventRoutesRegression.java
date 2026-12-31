@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -81,6 +82,7 @@ public final class P12C11EventRoutesRegression {
         verifyPuzzleAttendance0xA5C7(database);
         verifyGenericMinigame0xBFD4And0x3458(database);
         verifyBuildingReward0xBF01(database);
+        verifyRewardClaimLegacyMigration();
         verifyPowerRanking0xD347(database);
         verifyLevelReserve0x69A9(database);
         verifyParkingVillage0x1B0B(database);
@@ -338,8 +340,12 @@ public final class P12C11EventRoutesRegression {
     check(
         readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC) == itemsBefore + 1,
         "0x3458 granted item");
+    check(
+        !P12MinigameEventService.loadState(dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC)
+            .activeSession(),
+        "0x3458 round 1 resets active_session=0");
 
-    // Grant a generic minigame ticket and verify ticket-funded 0xBFD4 play does not set gold sync.
+    // Round 2: ticket-funded 0xBFD4 play does not set gold sync, and 0x3458 succeeds with claim_seq=2.
     grantEventProgress(database, CHAR_HERO, P12MinigameEventService.TICKET_GENERIC, 1);
     long goldBeforeTicketPlay = readGold(database, CHAR_HERO);
     Map<String, Object> play2 = P12WaveHandlers.applyBusinessLogic(
@@ -355,9 +361,69 @@ public final class P12C11EventRoutesRegression {
     check(
         !play2.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
         "0xBFD4 with ticket does not set STOCK_INVENTORY_SYNC_KEY");
-    Map<String, Object> dupReward = dispatchReply(
+
+    int itemsBeforeR2 = readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC);
+    Map<String, Object> reward2 = dispatchReply(
         database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900));
-    check(intVal(dupReward, "Result") == 1, "0x3458 same-day duplicate reward rejected");
+    check(intVal(reward2, "Result") == 0, "0x3458 round 2 reward succeeds");
+    check(
+        readGold(database, CHAR_HERO) == goldBeforeTicketPlay + P12MinigameEventService.GENERIC_GOLD_REWARD,
+        "0x3458 round 2 granted gold");
+    check(
+        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC) == itemsBeforeR2 + 1,
+        "0x3458 round 2 granted item");
+    check(
+        !P12MinigameEventService.loadState(dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC)
+            .activeSession(),
+        "0x3458 round 2 resets active_session=0");
+
+    Map<String, Object> duplicateUnstarted = dispatchReply(
+        database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900));
+    check(intVal(duplicateUnstarted, "Result") == 1, "0x3458 without active session rejected");
+
+    // Rounds 3..5: gold-funded 0xBFD4 -> 0x3458 all succeed and reset active_session=0.
+    for (int round = 3; round <= P12MinigameEventService.GENERIC_DAILY_LIMIT; round++) {
+      long roundGoldBefore = readGold(database, CHAR_HERO);
+      int roundItemsBefore = readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC);
+      Map<String, Object> roundPlay = dispatchReply(
+          database, hero, P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1));
+      check(intVal(roundPlay, "Result") == 0, "0xBFD4 round " + round + " succeeds");
+      check(
+          readGold(database, CHAR_HERO) == roundGoldBefore - P12MinigameEventService.GENERIC_GOLD_COST,
+          "0xBFD4 round " + round + " deducted gold");
+
+      Map<String, Object> roundReward = dispatchReply(
+          database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(700 + round * 10));
+      check(intVal(roundReward, "Result") == 0, "0x3458 round " + round + " succeeds");
+      check(
+          readGold(database, CHAR_HERO)
+              == roundGoldBefore
+                  - P12MinigameEventService.GENERIC_GOLD_COST
+                  + P12MinigameEventService.GENERIC_GOLD_REWARD,
+          "0x3458 round " + round + " granted gold");
+      check(
+          readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC)
+              == roundItemsBefore + 1,
+          "0x3458 round " + round + " granted item");
+      check(
+          !P12MinigameEventService.loadState(dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC)
+              .activeSession(),
+          "0x3458 round " + round + " resets active_session=0");
+    }
+
+    List<Integer> claimSeqs = readClaimSeqs(database, CHAR_HERO, P12MinigameEventService.GAME_GENERIC);
+    check(claimSeqs.equals(List.of(1, 2, 3, 4, 5)), "p12_minigame_reward_claim recorded claim_seq 1..5");
+
+    // Round 6: rejected before charging gold.
+    long goldBeforeRound6 = readGold(database, CHAR_HERO);
+    Map<String, Object> round6Play = dispatchReply(
+        database, hero, P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1));
+    check(intVal(round6Play, "Result") == 1, "0xBFD4 round 6 rejected at daily limit");
+    check(readGold(database, CHAR_HERO) == goldBeforeRound6, "0xBFD4 round 6 does not deduct gold");
+    check(
+        !P12MinigameEventService.loadState(dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC)
+            .activeSession(),
+        "0xBFD4 round 6 keeps active_session=0");
   }
 
   private static void verifyBuildingReward0xBF01(Database database) throws Exception {
@@ -401,6 +467,142 @@ public final class P12C11EventRoutesRegression {
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_BUILDING_REWARD),
         new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY));
     check(intVal(dup, "Result") == 1, "0xBF01 same-day duplicate rejected");
+
+    // Next business day (after 06:00 CST): 0xBF01 without same-day 0xA3D1 must be rejected.
+    long nextDayMs = ZonedDateTime.now(SHANGHAI).plusDays(1).withHour(7).toInstant().toEpochMilli();
+    long goldBeforeNextDayNoBuild = readGold(database, CHAR_HERO);
+    int itemsBeforeNextDayNoBuild =
+        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_BUILDING);
+    boolean nextDayNoBuildRejected = false;
+    try {
+      P12MinigameEventService.handleBuildingEventReward(
+          dao,
+          CHAR_HERO,
+          new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY),
+          new LinkedHashMap<>(),
+          nextDayMs);
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      nextDayNoBuildRejected = true;
+    }
+    check(nextDayNoBuildRejected, "0xBF01 next-day without 0xA3D1 rejected");
+    check(
+        readGold(database, CHAR_HERO) == goldBeforeNextDayNoBuild,
+        "0xBF01 next-day without 0xA3D1 grants zero gold");
+    check(
+        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_BUILDING)
+            == itemsBeforeNextDayNoBuild,
+        "0xBF01 next-day without 0xA3D1 grants zero items");
+
+    // Next business day: after participating via 0xA3D1, 0xBF01 succeeds once and rejects duplicate.
+    Map<String, Object> nextDayBuild = new LinkedHashMap<>();
+    P12MinigameEventService.handleBuilding(
+        dao,
+        CHAR_HERO,
+        new Packet(P12EventSessionService.OP_EVENT_BUILDING, u32Body(1)),
+        nextDayBuild,
+        nextDayMs);
+    check(intVal(nextDayBuild, "Result") == 0, "0xA3D1 next-day build succeeds");
+
+    long goldBeforeNextDayReward = readGold(database, CHAR_HERO);
+    int itemsBeforeNextDayReward =
+        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_BUILDING);
+    Map<String, Object> nextDayReward = new LinkedHashMap<>();
+    P12MinigameEventService.handleBuildingEventReward(
+        dao,
+        CHAR_HERO,
+        new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY),
+        nextDayReward,
+        nextDayMs);
+    check(intVal(nextDayReward, "Result") == 0, "0xBF01 next-day after 0xA3D1 succeeds");
+    check(
+        readGold(database, CHAR_HERO)
+            == goldBeforeNextDayReward + P12MinigameEventService.BUILDING_EVENT_BONUS_GOLD,
+        "0xBF01 next-day granted 700 gold");
+    check(
+        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_BUILDING)
+            == itemsBeforeNextDayReward + 1,
+        "0xBF01 next-day granted 1 enhance stone");
+
+    boolean nextDayDupRejected = false;
+    try {
+      P12MinigameEventService.handleBuildingEventReward(
+          dao,
+          CHAR_HERO,
+          new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY),
+          new LinkedHashMap<>(),
+          nextDayMs);
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      nextDayDupRejected = true;
+    }
+    check(nextDayDupRejected, "0xBF01 next-day duplicate rejected");
+  }
+
+  private static void verifyRewardClaimLegacyMigration() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-p12-claim-migrate-");
+    Path dbPath = tempDir.resolve("legacy-claim.db");
+    try (Database legacyDb = new Database(dbPath.toString())) {
+      try (Connection conn = legacyDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE p12_minigame_reward_claim ("
+                + "character_id INTEGER NOT NULL, "
+                + "game_type TEXT NOT NULL, "
+                + "business_day TEXT NOT NULL, "
+                + "milestone_value INTEGER NOT NULL DEFAULT 0, "
+                + "reward_item_id TEXT NOT NULL, "
+                + "reward_count INTEGER NOT NULL CHECK(reward_count > 0), "
+                + "gold_granted INTEGER NOT NULL DEFAULT 0 CHECK(gold_granted >= 0), "
+                + "claimed_at INTEGER NOT NULL, "
+                + "PRIMARY KEY (character_id, game_type, business_day))");
+        st.execute(
+            "INSERT INTO p12_minigame_reward_claim VALUES "
+                + "(8101, 'GENERIC_MINIGAME', '2026-06-09', 777, 'Event_Bind_EnhanceStone', 1, 600, 1717900000000)");
+      }
+      P12WaveStateDao legacyDao = new P12WaveStateDao(legacyDb);
+      legacyDao.runAtomic(
+          true,
+          conn -> {
+            P12MinigameEventService.ensureSchema(conn);
+            return null;
+          });
+      // Re-run ensureSchema to confirm idempotency.
+      legacyDao.runAtomic(
+          true,
+          conn -> {
+            P12MinigameEventService.ensureSchema(conn);
+            return null;
+          });
+      try (Connection conn = legacyDb.open()) {
+        check(
+            TradeModels.columnExists(conn, "p12_minigame_reward_claim", "claim_seq"),
+            "legacy migration added claim_seq column");
+        try (PreparedStatement ps =
+                conn.prepareStatement(
+                    "SELECT claim_seq, milestone_value, gold_granted FROM p12_minigame_reward_claim "
+                        + "WHERE character_id = 8101 AND game_type = 'GENERIC_MINIGAME' "
+                        + "AND business_day = '2026-06-09'");
+            ResultSet rs = ps.executeQuery()) {
+          check(rs.next(), "legacy reward claim row preserved after migration");
+          check(rs.getInt(1) == 1, "legacy reward claim migrated with claim_seq=1");
+          check(rs.getInt(2) == 777 && rs.getLong(3) == 600L, "legacy reward claim data intact");
+        }
+        try (Statement st = conn.createStatement()) {
+          st.executeUpdate(
+              "INSERT INTO p12_minigame_reward_claim "
+                  + "(character_id, game_type, business_day, claim_seq, milestone_value, "
+                  + "reward_item_id, reward_count, gold_granted, claimed_at) VALUES "
+                  + "(8101, 'GENERIC_MINIGAME', '2026-06-09', 2, 888, 'Event_Bind_EnhanceStone', 1, 600, 1717900005000)");
+        }
+        check(
+            readClaimSeqs(legacyDb, 8101, P12MinigameEventService.GAME_GENERIC).equals(List.of(1, 2)),
+            "migrated table accepts claim_seq=2 for same business_day");
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
   }
 
   private static void verifyPowerRanking0xD347(Database database) throws Exception {
@@ -656,6 +858,24 @@ public final class P12C11EventRoutesRegression {
       ps.setLong(4, System.currentTimeMillis());
       ps.executeUpdate();
     }
+  }
+
+  private static List<Integer> readClaimSeqs(
+      Database database, int characterId, String gameType) throws Exception {
+    List<Integer> seqs = new ArrayList<>();
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT claim_seq FROM p12_minigame_reward_claim "
+                + "WHERE character_id = ? AND game_type = ? ORDER BY claim_seq")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, gameType);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          seqs.add(rs.getInt(1));
+        }
+      }
+    }
+    return seqs;
   }
 
   private static int readItemCount(Database database, int characterId, String itemId) throws Exception {
