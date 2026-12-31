@@ -14,6 +14,7 @@ import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.FairPlayRiskRegistry;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,22 +37,67 @@ public final class L002FairPlayBridge_PR997 {
       int sessionViolationCount,
       boolean disconnected) {}
 
+  public static boolean isEnforceActive(Database db) {
+    return L002FairPlayBridge_PR975.isEnforceActive(db);
+  }
+
   public static ReportOutcome recordUnauthorizedWatchProbe(
       Database db, Session session, int opcode, String reason) {
+    return recordUnauthorizedWatchProbe(
+        db, null, L002WatchModeRegistry.shared(), session, opcode, reason);
+  }
+
+  public static ReportOutcome recordUnauthorizedWatchProbe(
+      Database db,
+      SessionManager sessions,
+      L002WatchModeRegistry registry,
+      Session session,
+      int opcode,
+      String reason) {
     Signal signal = new Signal(Signal.Kind.PHASE, WEIGHT_UNAUTHORIZED_WATCH, opcode, 0.0, false);
-    return record(db, session, signal, "watch_probe:" + reason);
+    return record(db, sessions, registry, session, signal, "watch_probe:" + reason);
   }
 
   public static ReportOutcome recordSpectatorWriteViolation(
       Database db, Session session, int opcode) {
-    Signal signal = new Signal(Signal.Kind.SEQUENCE, WEIGHT_SPECTATOR_WRITE, opcode, 0.0, false);
-    return record(db, session, signal, "spectator_write:0x" + Integer.toHexString(opcode));
+    return recordSpectatorWriteViolation(db, null, L002WatchModeRegistry.shared(), session, opcode);
+  }
+
+  public static ReportOutcome recordSpectatorWriteViolation(
+      Database db,
+      SessionManager sessions,
+      L002WatchModeRegistry registry,
+      Session session,
+      int opcode) {
+    Signal signal = new Signal(Signal.Kind.SEQUENCE, WEIGHT_SPECTATOR_WRITE, opcode, 0.0, true);
+    return record(
+        db,
+        sessions,
+        registry,
+        session,
+        signal,
+        "spectator_write:0x" + Integer.toHexString(opcode));
   }
 
   public static ReportOutcome recordMalformedDevEnvPacket(
       Database db, Session session, int opcode) {
+    return recordMalformedDevEnvPacket(db, null, L002WatchModeRegistry.shared(), session, opcode);
+  }
+
+  public static ReportOutcome recordMalformedDevEnvPacket(
+      Database db,
+      SessionManager sessions,
+      L002WatchModeRegistry registry,
+      Session session,
+      int opcode) {
     Signal signal = new Signal(Signal.Kind.SEQUENCE, WEIGHT_MALFORMED_DEVENV, opcode, 0.0, false);
-    return record(db, session, signal, "malformed_devenv:0x" + Integer.toHexString(opcode));
+    return record(
+        db,
+        sessions,
+        registry,
+        session,
+        signal,
+        "malformed_devenv:0x" + Integer.toHexString(opcode));
   }
 
   public static int violationCount(Session session) {
@@ -77,7 +123,12 @@ public final class L002FairPlayBridge_PR997 {
   }
 
   private static ReportOutcome record(
-      Database db, Session session, Signal signal, String reasonTag) {
+      Database db,
+      SessionManager sessions,
+      L002WatchModeRegistry registry,
+      Session session,
+      Signal signal,
+      String reasonTag) {
     long owner = resolveOwner(session);
     String account = resolveAccount(session);
     String key = sessionKey(session);
@@ -85,10 +136,10 @@ public final class L002FairPlayBridge_PR997 {
     FairPlayEnforcementEngine engine = resolveEngine(db, account, owner, key);
     FairPlayEnforcementEngine.Decision decision =
         engine.assessMonotonic(owner, System.currentTimeMillis(), signal);
-    persistEvidence(db, session, decision, account, reasonTag);
+    persistEvidence(db, sessions, session, decision, account, reasonTag);
     boolean disconnect = shouldDisconnect(decision, violations);
     if (disconnect && session != null) {
-      disconnectSession(session, reasonTag, decision.score(), violations);
+      disconnectSession(registry, session, reasonTag, decision.score(), violations);
     }
     return new ReportOutcome(decision, violations, disconnect);
   }
@@ -105,6 +156,7 @@ public final class L002FairPlayBridge_PR997 {
 
   private static void persistEvidence(
       Database db,
+      SessionManager sessions,
       Session session,
       FairPlayEnforcementEngine.Decision decision,
       String account,
@@ -112,9 +164,10 @@ public final class L002FairPlayBridge_PR997 {
     if (db == null) {
       return;
     }
+    boolean enforceActive = isEnforceActive(db);
     try {
       FairPlayBanStore.enforceDecision(
-          db, null, decision, account, extractRemoteIp(session), false);
+          db, sessions, decision, account, extractRemoteIp(session), enforceActive);
     } catch (Exception ex) {
       log.warn("[L002-FairPlay] failed to persist evidence reason={} error={}",
           reasonTag, ex.getMessage());
@@ -131,7 +184,11 @@ public final class L002FairPlayBridge_PR997 {
   }
 
   private static void disconnectSession(
-      Session session, String reasonTag, double score, int violations) {
+      L002WatchModeRegistry registry,
+      Session session,
+      String reasonTag,
+      double score,
+      int violations) {
     log.warn(
         "[L002-FairPlay] disconnecting session={} account={} reason={} score={} violations={}",
         session.id(),
@@ -143,6 +200,14 @@ public final class L002FairPlayBridge_PR997 {
     if (session.channel() != null && session.channel().isActive()) {
       session.channel().close();
     }
+    if (registry != null) {
+      registry.unbindSpectator(session);
+    }
+    L002WatchModeRegistry shared = L002WatchModeRegistry.shared();
+    if (shared != registry) {
+      shared.unbindSpectator(session);
+    }
+    clearSession(session);
   }
 
   private static long resolveOwner(Session session) {

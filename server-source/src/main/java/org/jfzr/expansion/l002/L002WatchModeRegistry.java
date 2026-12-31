@@ -7,10 +7,6 @@ package org.jfzr.expansion.l002;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -19,14 +15,12 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.StageRoom;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public final class L002WatchModeRegistry {
-  private static final Logger log = LoggerFactory.getLogger(L002WatchModeRegistry.class);
   private static final L002WatchModeRegistry SHARED = new L002WatchModeRegistry();
 
   private final ConcurrentHashMap<String, WatchBinding> spectatorBindings = new ConcurrentHashMap<>();
@@ -141,23 +135,30 @@ public final class L002WatchModeRegistry {
   }
 
   public boolean isAuthorizedWatcher(Database db, Session spectator) {
-    if (spectator == null || spectator.isRevoked()) {
+    if (spectator == null || spectator.isRevoked() || spectator.characterId() <= 0) {
       return false;
     }
-    String account = spectator.account();
-    if (account == null || account.isBlank()) {
+    String normalized = L002GmRoleLookup_PR975.normalizeAccount(spectator.account());
+    if (normalized.isEmpty() || db == null) {
       return false;
     }
-    String normalized = account.trim().toLowerCase(Locale.ROOT);
+    String remoteIp = L002GmRoleLookup.extractRemoteIp(spectator);
+    if (FairPlayBanStore.isBanned(db, normalized, spectator.characterId(), remoteIp)) {
+      return false;
+    }
     if (refereeWhitelist.contains(normalized)) {
       return true;
     }
-    return hasGmWatchRole(db, normalized);
+    L002GmRoleLookup.Role role = L002GmRoleLookup.lookupRole(db, normalized);
+    return role == L002GmRoleLookup.Role.SUPER_ADMIN || role == L002GmRoleLookup.Role.GM_OPERATOR;
   }
 
   public AccessDecision validateWatchAccess(
       Database db, Session spectator, int targetSerial, String suppliedPassword) {
-    if (spectator == null || spectator.isRevoked() || targetSerial <= 0) {
+    if (spectator == null
+        || spectator.isRevoked()
+        || spectator.characterId() <= 0
+        || targetSerial <= 0) {
       return AccessDecision.deny(RejectReason.INVALID_SESSION, false);
     }
     if (!isAuthorizedWatcher(db, spectator)) {
@@ -347,38 +348,6 @@ public final class L002WatchModeRegistry {
   private RoomWatchPolicy findPolicyBySerial(int targetSerial) {
     String roomKey = hostSerialToRoom.get(targetSerial);
     return roomKey == null ? null : hostRooms.get(roomKey);
-  }
-
-  private boolean hasGmWatchRole(Database db, String normalizedAccount) {
-    if (db == null) {
-      return false;
-    }
-    try (Connection conn = db.open()) {
-      if (!gmRolesTableExists(conn)) {
-        return false;
-      }
-      String sql =
-          "SELECT COUNT(*) FROM p9_gm_roles "
-              + "WHERE LOWER(account)=LOWER(?) AND role IN ('SUPER_ADMIN','GM_OPERATOR')";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setString(1, normalizedAccount);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next() && rs.getInt(1) > 0;
-        }
-      }
-    } catch (SQLException ex) {
-      log.warn("[L002-Watch] GM role lookup failed-closed account={} error={}",
-          normalizedAccount, ex.getMessage());
-      return false;
-    }
-  }
-
-  private static boolean gmRolesTableExists(Connection conn) throws SQLException {
-    String sql = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_gm_roles'";
-    try (PreparedStatement ps = conn.prepareStatement(sql);
-        ResultSet rs = ps.executeQuery()) {
-      return rs.next() && rs.getInt(1) > 0;
-    }
   }
 
   private static boolean constantTimeEquals(String expected, String supplied) {
