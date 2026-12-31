@@ -502,6 +502,7 @@ public final class TradeModels {
     long escrowUid = count == row.held() ? uid : allocateSplitUid(connection);
     if (count == row.held()) {
       EscrowMetadataSnapshot.capture(connection, ownerId, row.rowId(), escrowUid);
+      EquipmentIdentificationValues.deletePending(connection, ownerId, row.rowId());
     }
     deductInventoryRow(connection, ownerId, row.rowId(), row.held(), count);
     return new EscrowedItemSpec(
