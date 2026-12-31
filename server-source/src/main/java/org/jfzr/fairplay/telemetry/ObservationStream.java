@@ -42,6 +42,7 @@ public final class ObservationStream {
       long epochNanos) {
     this.dynamics = dynamics;
     profession = calibration.profession();
+    this.dynamics = dynamics;
     monitor = new SequentialMonitor(calibration);
     filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
     lastEventNanos = epochNanos;
@@ -53,7 +54,7 @@ public final class ObservationStream {
   }
 
   public Optional<Innovation> add(Frame frame, Window sample) {
-    if (monitor.observations() == SequentialMonitor.HORIZON || sample == null) {
+    if (monitor.observations() >= SequentialMonitor.HORIZON || sample == null) {
       throw new IllegalStateException("Missing window or exhausted error budget");
     }
     if (frame == null) {
@@ -86,6 +87,10 @@ public final class ObservationStream {
       droppedFrames++;
     }
     return update;
+  }
+
+  public Optional<Innovation> addMotionOnly(Frame frame, double intervalSec) {
+    return addMotion(frame, intervalSec);
   }
 
   public Optional<Innovation> observeMotionOnly(Frame frame) {
@@ -126,6 +131,10 @@ public final class ObservationStream {
   public void resyncFilter(Vec origin, Vec velocity, long epochNanos) {
     filter = new MotionFilter(dynamics, origin, velocity, epochNanos);
     lastEventNanos = epochNanos;
+  }
+
+  public void recordExtremeMotionTail() {
+    monitor.recordExtremeMotionTail(profession);
   }
 
   public long droppedFrames() {

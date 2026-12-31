@@ -62,6 +62,26 @@ public final class SequentialMonitor {
       return Math.min(1.0, Math.max(Double.MIN_NORMAL, union));
     }
 
+    void triggerExtremeTail(int tick) {
+      wald = Math.max(wald, UPPER);
+      topWald = Math.max(topWald, wald);
+      page = Math.max(page, CHANGE);
+      topPage = Math.max(topPage, page);
+      if (firstReview == 0) {
+        firstReview = tick;
+      }
+    }
+
+    Side copy() {
+      Side clone = new Side();
+      clone.wald = wald;
+      clone.page = page;
+      clone.topWald = topWald;
+      clone.topPage = topPage;
+      clone.firstReview = firstReview;
+      return clone;
+    }
+
     Trace trace(Metric metric, boolean upper) {
       return new Trace(metric, upper, wald, page, firstReview, anytimeP());
     }
@@ -70,16 +90,28 @@ public final class SequentialMonitor {
   private final SplitCalibration calibration;
   private final Side[] minus = new Side[CHANNELS.length];
   private final Side[] plus = new Side[CHANNELS.length];
+  private final boolean frozen;
   private int count;
 
   public SequentialMonitor(SplitCalibration calibration) {
     this.calibration = Objects.requireNonNull(calibration);
+    this.frozen = false;
     Arrays.setAll(minus, ignored -> new Side());
     Arrays.setAll(plus, ignored -> new Side());
   }
 
+  private SequentialMonitor(SequentialMonitor source) {
+    this.calibration = source.calibration;
+    this.frozen = true;
+    this.count = source.count;
+    for (int index = 0; index < CHANNELS.length; index++) {
+      this.minus[index] = source.minus[index].copy();
+      this.plus[index] = source.plus[index].copy();
+    }
+  }
+
   public void add(String profession, Reading reading) {
-    if (!calibration.profession().equals(profession) || count >= HORIZON || reading == null) {
+    if (frozen || !calibration.profession().equals(profession) || count >= HORIZON || reading == null) {
       throw new IllegalStateException("Start a separately budgeted class epoch");
     }
     count++;
@@ -102,7 +134,7 @@ public final class SequentialMonitor {
 
   public void addWindowOnly(
       String profession, double interval, double damageRate, double goldRate) {
-    if (!calibration.profession().equals(profession) || count >= HORIZON) {
+    if (frozen || !calibration.profession().equals(profession) || count >= HORIZON) {
       throw new IllegalStateException("Start a separately budgeted class epoch");
     }
     if (!(interval >= 0 && damageRate >= 0 && goldRate >= 0)
@@ -116,7 +148,7 @@ public final class SequentialMonitor {
   }
 
   public void addMotionOnly(String profession, double motion, double interval) {
-    if (!calibration.profession().equals(profession) || count >= HORIZON) {
+    if (frozen || !calibration.profession().equals(profession) || count >= HORIZON) {
       throw new IllegalStateException("Start a separately budgeted class epoch");
     }
     if (!(motion >= 0 && interval >= 0) || !Double.isFinite(motion + interval)) {
@@ -128,7 +160,7 @@ public final class SequentialMonitor {
   }
 
   public void addMotionOnly(String profession, double motion) {
-    if (!calibration.profession().equals(profession) || count >= HORIZON) {
+    if (frozen || !calibration.profession().equals(profession) || count >= HORIZON) {
       throw new IllegalStateException("Start a separately budgeted class epoch");
     }
     if (!(motion >= 0) || !Double.isFinite(motion)) {
@@ -140,7 +172,7 @@ public final class SequentialMonitor {
 
   public void addExtremeMotion(
       String profession, double interval, double damageRate, double goldRate) {
-    if (!calibration.profession().equals(profession) || count >= HORIZON) {
+    if (frozen || !calibration.profession().equals(profession) || count >= HORIZON) {
       throw new IllegalStateException("Start a separately budgeted class epoch");
     }
     if (!(interval >= 0 && damageRate >= 0 && goldRate >= 0)
@@ -154,6 +186,18 @@ public final class SequentialMonitor {
     recordChannel(Metric.INTERVAL, interval);
     recordChannel(Metric.DPS, damageRate);
     recordChannel(Metric.YIELD, goldRate);
+  }
+
+  public void recordExtremeMotionTail(String profession) {
+    if (frozen || !calibration.profession().equals(profession) || count >= HORIZON) {
+      throw new IllegalStateException("Start a separately budgeted class epoch");
+    }
+    count++;
+    plus[Metric.MOTION.ordinal()].triggerExtremeTail(count);
+  }
+
+  public SequentialMonitor snapshot() {
+    return new SequentialMonitor(this);
   }
 
   private void recordChannel(Metric metric, double observation) {
