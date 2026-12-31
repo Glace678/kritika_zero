@@ -122,7 +122,7 @@ public final class DisassembleService {
     }
     consumeEquipment(connection, owner, inputs);
     if (journal != null) {
-      journal.settle(fee, wallet, rewards, grants);
+      journal.settle(fee, wallet, rewards, grants, vault);
     }
     return new Result(wallet, fee, slots, List.copyOf(grants));
   }

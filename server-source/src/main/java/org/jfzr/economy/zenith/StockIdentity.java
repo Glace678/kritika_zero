@@ -34,6 +34,11 @@ public final class StockIdentity {
           "((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295)) = ?1"),
       new CustodyTable("track2_merchant_sale",
           "was_full = 1 AND ((COALESCE(serial_hi,0)<<32) | (serial_lo & 4294967295)) = ?1"));
+  private static final String SALVAGE_TABLE = "p14_salvage_recovery";
+  private static final String MERCHANT_SALE_TABLE = "track2_merchant_sale";
+  private static final String MERCHANT_NOT_IN_SALVAGE =
+      " AND NOT EXISTS (SELECT 1 FROM p14_salvage_recovery r"
+          + " WHERE ((COALESCE(r.item_serial_hi,0)<<32) | (r.item_serial & 4294967295)) = ?1)";
   private static final String EXISTING_TABLES_SQL = """
       SELECT name FROM sqlite_master WHERE type='table' AND name IN (
         'character_inventory','economy_auction_escrow','auction_listings',
@@ -44,6 +49,8 @@ public final class StockIdentity {
       + " FROM character_inventory WHERE id=? AND character_id=?";
   private static final String CHECK_ROW = "SELECT count(*) FROM character_inventory "
       + "WHERE character_id=? AND " + SERIAL + "=? AND stack_count=? AND item_id=?";
+  private static final String CHECK_INVENTORY_UID = "SELECT count(*) FROM character_inventory "
+      + "WHERE " + SERIAL + "=?";
 
   private StockIdentity() {}
 
@@ -58,6 +65,7 @@ public final class StockIdentity {
     if (!existing.contains(REQUIRED_TABLE)) {
       throw new SQLException("Missing required table: " + REQUIRED_TABLE);
     }
+    boolean hasSalvage = existing.contains(SALVAGE_TABLE);
     var sql = new StringBuilder("SELECT ");
     boolean first = true;
     for (CustodyTable entry : CUSTODY_TABLES) {
@@ -68,7 +76,11 @@ public final class StockIdentity {
         sql.append(" + ");
       }
       sql.append("(SELECT count(*) FROM ").append(entry.name())
-          .append(" WHERE ").append(entry.predicate()).append(')');
+          .append(" WHERE ").append(entry.predicate());
+      if (hasSalvage && MERCHANT_SALE_TABLE.equals(entry.name())) {
+        sql.append(MERCHANT_NOT_IN_SALVAGE);
+      }
+      sql.append(')');
       first = false;
     }
     return scalar(connection, sql.toString(), uid);
@@ -77,6 +89,13 @@ public final class StockIdentity {
   public static void verify(Connection connection, long uid, int expected) throws SQLException {
     if (uid == 0 || countActiveCustody(connection, uid) != expected) {
       throw new BusinessRejectionException("Non-unique or absent stock identity");
+    }
+  }
+
+  public static void assertCustodyTransfer(Connection connection, long uid) throws SQLException {
+    verify(connection, uid, 1);
+    if (scalar(connection, CHECK_INVENTORY_UID, uid) != 0) {
+      throw new BusinessRejectionException("Stock count or owner diverged");
     }
   }
 

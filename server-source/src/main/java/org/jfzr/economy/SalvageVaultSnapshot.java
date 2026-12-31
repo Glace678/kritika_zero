@@ -321,6 +321,16 @@ final class SalvageVaultSnapshot {
     }
   }
 
+  static void restore(Connection connection, SalvageVaultArchive.Snapshot archived) throws SQLException {
+    boolean hasExpireTime = hasExpireTime(connection);
+    SalvageVaultArchive.restoreRows(connection, archived, hasExpireTime);
+    var stored = archived.ticket();
+    StockIdentity.assertStack(connection, stored.owner(), stored.uid(), stored.item().itemId(), 1);
+    if (!Arrays.equals(stored.nativeBytes(), nativeEncoding(connection, stored.item(), hasExpireTime))) {
+      throw new IllegalArgumentException("Native inventory encoding changed; restore rolled back");
+    }
+  }
+
   static void restore(Connection connection, Ticket stored) throws SQLException {
     boolean hasExpireTime = hasExpireTime(connection);
     String restoreFields = hasExpireTime ? FIELDS : LEGACY_FIELDS;

@@ -111,23 +111,24 @@ public final class SalvageRecoveryVault {
     if (MerchantRecoveryVault.isMerchant(connection, id)) {
       throw new IllegalArgumentException("Merchant recovery needs its matching purchase");
     }
-    var ticket = SalvageVaultSnapshot.stored(connection, owner, id);
+    var archived = SalvageVaultArchive.load(connection, owner, id);
+    var ticket = archived.ticket();
+    Map<String, Integer> materialsDue = due(connection, id);
+    SalvageVaultArchive.deleteTicket(connection, owner, id);
     SalvageVaultSnapshot.checkDestination(connection, ticket);
     String request = "salvage-return:" + owner + ":" + id;
     var ledger = new UnifiedGameLedgerRepository(connection, ORIGINAL_SALVAGE_REASON, request);
     var changed = new ArrayList<RewardInventory.Removed>();
-    for (var material : due(connection, id).entrySet()) {
+    for (var material : materialsDue.entrySet()) {
       changed.addAll(returnMaterial(connection, ledger, owner, material.getKey(), material.getValue()));
     }
     long gold = EconomyTransaction.gold(connection, owner, ticket.fee());
     if (ticket.fee() > 0) {
       ledger.grant(owner, LEDGER_ACCOUNT, "GOLD", 0, ticket.fee(), gold);
     }
-    SalvageVaultSnapshot.restore(connection, ticket);
+    SalvageVaultSnapshot.restore(connection, archived);
     String asset = UnifiedGameLedgerRepository.item(ticket.item().itemId());
     ledger.grant(owner, LEDGER_ACCOUNT, asset, ticket.uid(), 1, 1);
-    SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
-        "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", id, owner));
     return new Recovered(ticket.item(), gold, changed);
   }
 
