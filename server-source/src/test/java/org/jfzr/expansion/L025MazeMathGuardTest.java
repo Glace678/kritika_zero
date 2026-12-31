@@ -20,7 +20,8 @@ public final class L025MazeMathGuardTest {
     verifySaturatingAddNormal();
     verifySaturatingAddOverflowAndCap();
     verifySaturatingAddRejectsInvalidInputs();
-    verifySafeDrawGroupWithEmptyBuffPool();
+    verifyConstructorRejectsRollableEmptyBuffPool();
+    verifySafeDrawGroupWithLegalEmptyBuffPool();
     verifySafeDrawGroupMatchesOriginalWhenBuffsPresent();
     verifySafeDrawGroupNullChecks();
     System.out.println("l025_maze_math_guard: all checks passed");
@@ -74,23 +75,41 @@ public final class L025MazeMathGuardTest {
         () -> L025MazeMathGuard.saturatingAddPoints(10, 5, -10));
   }
 
-  private static void verifySafeDrawGroupWithEmptyBuffPool() {
-    ParallelMazeRules emptyBuffRules = buildSampleRules(List.of());
+  private static void verifyConstructorRejectsRollableEmptyBuffPool() {
     expectIllegalArg(
-        "baseline drawGroup throws on empty buffs with buffChance=1.0",
-        () -> emptyBuffRules.drawGroup(new Random(42L)));
+        "ParallelMazeRules.<init> must reject empty buffs when rank can roll buffs",
+        () -> buildSampleRules(List.of(), 1.0, new ParallelMazeRules.Range(1, 2)));
+  }
 
-    List<ParallelMazeRules.Draw> draws =
-        L025MazeMathGuard.safeDrawGroup(emptyBuffRules, new Random(42L));
-    if (draws.isEmpty()) {
-      throw new AssertionError("expected non-empty draws for empty buff pool");
-    }
-    for (ParallelMazeRules.Draw draw : draws) {
-      if (!draw.buffs().isEmpty()) {
-        throw new AssertionError("expected empty buffs list, got " + draw.buffs());
+  private static void verifySafeDrawGroupWithLegalEmptyBuffPool() {
+    ParallelMazeRules zeroChanceRules =
+        buildSampleRules(List.of(), 0.0, new ParallelMazeRules.Range(1, 2));
+    assertEmptyBuffDrawsMatchOriginal(zeroChanceRules, "buffChance=0.0");
+
+    ParallelMazeRules zeroCountRules =
+        buildSampleRules(List.of(), 1.0, new ParallelMazeRules.Range(0, 0));
+    assertEmptyBuffDrawsMatchOriginal(zeroCountRules, "buffCount=[0,0]");
+  }
+
+  private static void assertEmptyBuffDrawsMatchOriginal(ParallelMazeRules rules, String label) {
+    for (long seed = 1L; seed <= 10L; seed++) {
+      List<ParallelMazeRules.Draw> expected = rules.drawGroup(new Random(seed));
+      List<ParallelMazeRules.Draw> actual =
+          L025MazeMathGuard.safeDrawGroup(rules, new Random(seed));
+      if (actual.isEmpty()) {
+        throw new AssertionError("expected non-empty draws for " + label);
       }
-      if (!emptyBuffRules.ranks().containsKey(draw.rank().id())) {
-        throw new AssertionError("unexpected rank: " + draw.rank().id());
+      if (!expected.equals(actual)) {
+        throw new AssertionError(
+            "safeDrawGroup diverged from rules.drawGroup for " + label + " seed=" + seed);
+      }
+      for (ParallelMazeRules.Draw draw : actual) {
+        if (!draw.buffs().isEmpty()) {
+          throw new AssertionError("expected empty buffs list for " + label + ", got " + draw.buffs());
+        }
+        if (!rules.ranks().containsKey(draw.rank().id())) {
+          throw new AssertionError("unexpected rank: " + draw.rank().id());
+        }
       }
     }
   }
@@ -120,6 +139,11 @@ public final class L025MazeMathGuardTest {
   }
 
   private static ParallelMazeRules buildSampleRules(List<String> buffs) {
+    return buildSampleRules(buffs, 1.0, new ParallelMazeRules.Range(1, 2));
+  }
+
+  private static ParallelMazeRules buildSampleRules(
+      List<String> buffs, double buffChance, ParallelMazeRules.Range buffCount) {
     Map<Integer, ParallelMazeRules.Step> levels = new LinkedHashMap<>();
     levels.put(
         1, new ParallelMazeRules.Step(70, 1000, "Boss_1", 1000L, 0L, Map.of(), Map.of()));
@@ -132,8 +156,8 @@ public final class L025MazeMathGuardTest {
             "NORMAL",
             10,
             80,
-            new ParallelMazeRules.Range(1, 2),
-            1.0,
+            buffCount,
+            buffChance,
             "Bundle_N",
             null,
             Map.of()));
@@ -143,8 +167,8 @@ public final class L025MazeMathGuardTest {
             "ELITE",
             20,
             20,
-            new ParallelMazeRules.Range(1, 2),
-            1.0,
+            buffCount,
+            buffChance,
             "Bundle_E",
             null,
             Map.of()));

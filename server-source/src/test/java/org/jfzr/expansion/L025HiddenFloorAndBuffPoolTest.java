@@ -1,4 +1,4 @@
-package org.jfzr.expansion.l025;
+package org.jfzr.expansion;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
@@ -14,6 +14,9 @@ import java.util.Set;
 import org.jfzr.combat.ChaosTower;
 import org.jfzr.combat.CombatModifiers;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l025.L025ChaosHiddenFloorEngine;
+import org.jfzr.expansion.l025.L025SyncChaosTowerGuard;
+import org.jfzr.expansion.l025.L025TowerBuffPoolStore;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.session.Session;

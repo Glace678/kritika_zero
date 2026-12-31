@@ -3,7 +3,7 @@
 // 【线程模型与不变量】单 JVM 隔离临时目录，测试结束删除临时库，不修改生产数据或既有回归行为。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 L025 排行榜逻辑后运行本测试与 StageRankingHardeningRegression。
 
-package org.jfzr.expansion.l025;
+package org.jfzr.expansion;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -17,6 +17,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l025.L025ChaosTowerRankService;
 import org.jfzr.expansion.l025.L025ChaosTowerRankService.ChaosTowerRankEntry;
 import org.jfzr.expansion.l025.L025ChaosTowerRankService.ChaosTowerRankPage;
 import org.jfzr.expansion.l025.L025ChaosTowerRankService.ChaosTowerRankRequest;
