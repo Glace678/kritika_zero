@@ -16,6 +16,7 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.feature.dojo.SparringRoom;
 import org.jfzr.runtime.p18.ArenaPacketPool;
@@ -28,6 +29,7 @@ public final class L033DojoReplayCaptureTest {
   private static final Method ABORT;
   private static final Field CAPTURE_FRAMES;
   private static final Field CAPTURE_POOL;
+  private static final Field CAPTURE_QUEUE;
   private static final Field CAPTURE_WORKER;
   private static final Field ROOM_TICK;
   private static final Field ROOM_PLAYER;
@@ -52,6 +54,8 @@ public final class L033DojoReplayCaptureTest {
       CAPTURE_FRAMES.setAccessible(true);
       CAPTURE_POOL = CAPTURE_CLASS.getDeclaredField("framesPool");
       CAPTURE_POOL.setAccessible(true);
+      CAPTURE_QUEUE = CAPTURE_CLASS.getDeclaredField("queue");
+      CAPTURE_QUEUE.setAccessible(true);
       CAPTURE_WORKER = CAPTURE_CLASS.getDeclaredField("worker");
       CAPTURE_WORKER.setAccessible(true);
       Field maxFramesField = CAPTURE_CLASS.getDeclaredField("MAX_DOJO_FRAMES");
@@ -328,7 +332,8 @@ public final class L033DojoReplayCaptureTest {
     }
 
     Path briefZstd =
-        writeScript(root.resolve("brief-zstd.sh"), "#!/bin/sh\nsleep 0.15\nprintf 'ZSTD'\n");
+        writeScript(
+            root.resolve("brief-zstd.sh"), "#!/bin/sh\nsleep 0.15\nprintf '\\050\\265\\057\\375'\n");
     Path drainTarget = dir.resolve("drain-cancel.kd2");
     var room3 = new SparringRoom(70, SparringRoom.Mode.AUTHORED_PRACTICE);
     Object capture3 = newCapture(room3, drainTarget, briefZstd);
@@ -346,6 +351,60 @@ public final class L033DojoReplayCaptureTest {
     assertAllPoolSlotsReturned(capture3, "drain-cancel");
     if (countTempRecordDirs(dir) != 0) {
       throw new AssertionError("drain-cancel: leaked .p18-record-* temp dir");
+    }
+  }
+
+  private static void waitForIdleWorker(Object capture, Thread worker) throws Exception {
+    BlockingQueue<?> queue = (BlockingQueue<?>) CAPTURE_QUEUE.get(capture);
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+    while (System.nanoTime() < deadline) {
+      if (queue.isEmpty() && worker.getState() == Thread.State.WAITING) {
+        return;
+      }
+      Thread.sleep(5);
+    }
+    throw new AssertionError(
+        "worker did not reach idle wait state (queueSize="
+            + queue.size()
+            + ", state="
+            + worker.getState()
+            + ")");
+  }
+
+  private static void testIdleQueueFailureWakesWorkerWithoutAbort(Path root, Path fastZstd)
+      throws Exception {
+    Path dir = Files.createDirectory(root.resolve("idle-fail"));
+    Path target = dir.resolve("idle-fail.kd2");
+    var room = new SparringRoom(70, SparringRoom.Mode.AUTHORED_PRACTICE);
+    Object capture = newCapture(room, target, fastZstd);
+    Thread worker = (Thread) CAPTURE_WORKER.get(capture);
+    room.advance();
+    observe(capture, room);
+    waitForIdleWorker(capture, worker);
+
+    observe(capture, room);
+    worker.join(1_000);
+    if (worker.isAlive()) {
+      abort(capture);
+      throw new AssertionError("idle-fail: worker stayed alive after observe() failure");
+    }
+    assertAllPoolSlotsReturned(capture, "idle-fail");
+    if (countTempRecordDirs(dir) != 0) {
+      throw new AssertionError("idle-fail: leaked .p18-record-* temp dir");
+    }
+    if (Files.exists(target)) {
+      throw new AssertionError("idle-fail: failed recording must not publish " + target);
+    }
+    try {
+      finish(capture);
+      throw new AssertionError("idle-fail: expected IOException from finish()");
+    } catch (IOException expected) {
+      Throwable cause = expected.getCause();
+      if (cause == null
+          || cause.getMessage() == null
+          || !cause.getMessage().contains("non-monotonic dojo replay tick")) {
+        throw new AssertionError("idle-fail: root cause overwritten: " + cause, expected);
+      }
     }
   }
 
@@ -369,7 +428,8 @@ public final class L033DojoReplayCaptureTest {
   public static void main(String[] args) throws Exception {
     Path root = Files.createTempDirectory("l033-dojo-replay-capture-");
     try {
-      Path fastZstd = writeScript(root.resolve("fast-zstd.sh"), "#!/bin/sh\nprintf 'ZSTD'\n");
+      Path fastZstd =
+          writeScript(root.resolve("fast-zstd.sh"), "#!/bin/sh\nprintf '\\050\\265\\057\\375'\n");
       Path slowZstd = writeScript(root.resolve("slow-zstd.sh"), "#!/bin/sh\nexec sleep 30\n");
       testConstructorValidation(root, fastZstd);
       testMidMatchStartSucceeds(root, fastZstd);
@@ -378,6 +438,7 @@ public final class L033DojoReplayCaptureTest {
       testUnsafeSamplesAndUnknownCollision(root, fastZstd);
       testMaxDojoFramesLimit(root, fastZstd);
       testCancelDrainAndFastFinishOnFullQueue(root, slowZstd);
+      testIdleQueueFailureWakesWorkerWithoutAbort(root, fastZstd);
       System.out.println("L033_DOJO_REPLAY_CAPTURE_OK");
     } finally {
       deleteTree(root);

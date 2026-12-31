@@ -92,6 +92,10 @@ final class DojoReplayCapture {
       failed = new IOException(message);
     }
     cancel = true;
+    queue.offer(END);
+    if (worker != null && worker.isAlive() && Thread.currentThread() != worker) {
+      worker.interrupt();
+    }
   }
 
   private void releaseQueuedFrames() {
