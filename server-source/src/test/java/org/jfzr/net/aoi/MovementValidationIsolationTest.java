@@ -248,14 +248,17 @@ public final class MovementValidationIsolationTest {
       check(stream.onMovementUplink(alice, actHighBack) == 0, "high-half 0x66DC regression rejected");
       check(Arrays.equals(alice.scenePosition(), new float[] {3f, 0f, 0.5f}), "pos unchanged after high-half regression");
 
-      int[] wrapSeq = {0xFFFF_FFFE, 0xFFFF_FFFF, 0x0000_0000, 0x0000_0001, 0x0000_0005};
-      for (int stamp : wrapSeq) {
+      int[] wrapSeqPos = {0xFFFF_FFFE, 0xFFFF_FFFF, 0x0000_0000, 0x0000_0001, 0x0000_0005};
+      int[] wrapSeqAct = {0xFF7F_FFFE, 0xFF7F_FFFF, 0x0000_0000, 0x0000_0001, 0x0000_0005};
+      for (int i = 0; i < wrapSeqPos.length; i++) {
         clock.addAndGet(100_000_000L);
-        Packet pos = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {stepX, 0f, 0f}, stamp);
-        check(stream.onMovementUplink(alice, pos) == 1, "wraparound 0xA8B2 accepted: 0x" + Integer.toHexString(stamp));
+        int posStamp = wrapSeqPos[i];
+        int actStamp = wrapSeqAct[i];
+        Packet pos = VillagePositionStream.encodePositionSync(alice.playerSerial(), new float[] {stepX, 0f, 0f}, posStamp);
+        check(stream.onMovementUplink(alice, pos) == 1, "wraparound 0xA8B2 accepted: 0x" + Integer.toHexString(posStamp));
         Packet act = VillagePositionStream.encodeActionSync(
-            alice.playerSerial(), sampleAction(alice.playerSerial(), stepX, 0f, 0.5f, stamp));
-        check(stream.onMovementUplink(alice, act) == 1, "wraparound 0x66DC accepted: 0x" + Integer.toHexString(stamp));
+            alice.playerSerial(), sampleAction(alice.playerSerial(), stepX, 0f, 0.5f, actStamp));
+        check(stream.onMovementUplink(alice, act) == 1, "wraparound 0x66DC accepted: 0x" + Integer.toHexString(actStamp));
         stepX += 1f;
       }
 
@@ -264,7 +267,7 @@ public final class MovementValidationIsolationTest {
           alice.playerSerial(), new float[] {stepX, 0f, 0f}, 0xFFFF_FFFE);
       check(stream.onMovementUplink(alice, posWrapBack) == 0, "cross-wrap 0xA8B2 regression rejected");
       Packet actWrapBack = VillagePositionStream.encodeActionSync(
-          alice.playerSerial(), sampleAction(alice.playerSerial(), stepX, 0f, 0.5f, 0xFFFF_FFFE));
+          alice.playerSerial(), sampleAction(alice.playerSerial(), stepX, 0f, 0.5f, 0xFF7F_FFFE));
       check(stream.onMovementUplink(alice, actWrapBack) == 0, "cross-wrap 0x66DC regression rejected");
       check(Arrays.equals(alice.scenePosition(), lastAcceptedPos), "pos unchanged after cross-wrap regression");
     } finally {
@@ -596,7 +599,8 @@ public final class MovementValidationIsolationTest {
       stream.changed(alice);
       check(stream.onMovementUplink(alice, spoofPos) == 0, "pre-hook spoofed 0xA8B2 teleport rejected");
       check(Arrays.equals(alice.scenePosition(), origin), "scenePosition rolled back after spoofed 0xA8B2");
-      check(rx.isEmpty(), "observer received zero packets for spoofed 0xA8B2");
+      check(!rx.containsKey(2), "observer received zero packets for spoofed 0xA8B2");
+      check(rx.get(1) != null && rx.get(1).size() == 1, "sender received 1 pullback frame after spoofed 0xA8B2");
 
       clock.addAndGet(10_000_000L);
       Packet spoofDir = VillagePositionStream.encodeDirectionSync(
@@ -605,7 +609,8 @@ public final class MovementValidationIsolationTest {
       stream.changed(alice);
       check(stream.onMovementUplink(alice, spoofDir) == 0, "pre-hook spoofed 0x1379 teleport rejected");
       check(Arrays.equals(alice.scenePosition(), origin), "scenePosition rolled back after spoofed 0x1379");
-      check(rx.isEmpty(), "observer received zero packets for spoofed 0x1379");
+      check(!rx.containsKey(2), "observer received zero packets for spoofed 0x1379");
+      check(rx.get(1).size() == 1, "pullback rate-limited within 200ms after spoofed 0x1379");
 
       clock.addAndGet(10_000_000L);
       Packet spoofAct = VillagePositionStream.encodeActionSync(
@@ -614,7 +619,8 @@ public final class MovementValidationIsolationTest {
       stream.changed(alice);
       check(stream.onMovementUplink(alice, spoofAct) == 0, "pre-hook spoofed 0x66DC teleport rejected");
       check(Arrays.equals(alice.scenePosition(), origin), "scenePosition rolled back after spoofed 0x66DC");
-      check(rx.isEmpty(), "observer received zero packets for spoofed 0x66DC");
+      check(!rx.containsKey(2), "observer received zero packets for spoofed 0x66DC");
+      check(rx.get(1).size() == 1, "pullback rate-limited within 200ms after spoofed 0x66DC");
 
       // Legitimate move to (2, 0, 2) still succeeds after rollback
       clock.addAndGet(50_000_000L);

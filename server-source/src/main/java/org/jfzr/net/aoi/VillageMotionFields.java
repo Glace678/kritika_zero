@@ -33,6 +33,8 @@ public final class VillageMotionFields {
     Object stageRoom;
     long lastAcceptedNanos;
     float[] lastAcceptedPos;
+    long lastPullbackNanos = Long.MIN_VALUE;
+    int rejectedStreak;
     int lastPositionTimestamp;
     int lastActionClientTime;
     boolean hasPositionTimestamp;
@@ -58,6 +60,8 @@ public final class VillageMotionFields {
       sector = session.combatSector();
       stageRoom = session.stageRoom();
       lastAcceptedPos = null;
+      lastPullbackNanos = Long.MIN_VALUE;
+      rejectedStreak = 0;
       lastPositionTimestamp = 0;
       lastActionClientTime = 0;
       hasPositionTimestamp = false;
@@ -268,7 +272,7 @@ public final class VillageMotionFields {
     writer.f32(action.x()).f32(action.y()).f32(action.z());
     writer.u16(action.dirX()).u16(action.dirY()).u16(action.moveX()).u16(action.moveY());
     writer.u32(action.clientTime()).u32(action.randomSeed()).u32(action.prevActionSerial()).u32(action.prevActionPlayTime());
-    writer.u8(action.skipValidation() ? 1 : 0);
+    writer.u8(0);
     return new Packet(OP_ACTION_SYNC, writer.toByteArray());
   }
 
@@ -309,9 +313,27 @@ public final class VillageMotionFields {
     short dy = (short) reader.u16();
     short mx = (short) reader.u16();
     short my = (short) reader.u16();
+    int clientTime = (int) reader.u32();
+    int randomSeed = (int) reader.u32();
+    int prevActionSerial = (int) reader.u32();
+    int prevActionPlayTime = (int) reader.u32();
+    boolean skipValidation = reader.u8() != 0;
+    requireFiniteTimeBits(clientTime, "clientTime");
+    requireFiniteTimeBits(prevActionPlayTime, "prevActionPlayTime");
     return new ActionSync(
         serial, actionSerial, actionHash, params, x, y, z, dx, dy, mx, my,
-        (int) reader.u32(), (int) reader.u32(), (int) reader.u32(), (int) reader.u32(), reader.u8() != 0);
+        clientTime, randomSeed, prevActionSerial, prevActionPlayTime, skipValidation);
+  }
+
+  static boolean validFiniteTimeBits(int bits) {
+    return Float.isFinite(Float.intBitsToFloat(bits));
+  }
+
+  private static void requireFiniteTimeBits(int bits, String fieldName) {
+    if (!validFiniteTimeBits(bits)) {
+      throw new IllegalArgumentException(
+          "Nonfinite ActionSync " + fieldName + ": 0x" + Integer.toHexString(bits));
+    }
   }
 
   private static float f32(PacketReader reader) {

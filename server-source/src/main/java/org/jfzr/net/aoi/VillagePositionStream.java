@@ -44,6 +44,7 @@ public final class VillagePositionStream {
   private static final int DEFAULT_MAX_DRAIN_ENTRIES = 20;
   private static final long DEFAULT_FANOUT_MIN_INTERVAL_MS = 50L;
   private static final long DEFAULT_ACTION_MIN_INTERVAL_MS = 50L;
+  private static final long DEFAULT_PULLBACK_MIN_INTERVAL_MS = 200L;
   private static final long MILLIS_TO_NANOS = 1_000_000L;
   private static final long SECOND = 1_000_000_000L;
   private static final int PENDING_FAST_CHECK_LIMIT = 16;
@@ -58,6 +59,7 @@ public final class VillagePositionStream {
   private final int maxDrainEntries;
   private final long fanoutMinIntervalNanos;
   private final long actionMinIntervalNanos;
+  private final long pullbackMinIntervalNanos;
   private final TieredInterestGrid grid;
   private final SpatialAoiGrid<Session> movementGrid = new SpatialAoiGrid<>(FANOUT_CELL_METRES);
   private final IdentityHashMap<Session, long[]> fanoutTimestamps = new IdentityHashMap<>();
@@ -187,6 +189,9 @@ public final class VillagePositionStream {
             * MILLIS_TO_NANOS;
     actionMinIntervalNanos =
         readLongProp("jfzr.p14.aoi.fanout.actionMinIntervalMs", DEFAULT_ACTION_MIN_INTERVAL_MS, 0L)
+            * MILLIS_TO_NANOS;
+    pullbackMinIntervalNanos =
+        readLongProp("jfzr.p14.aoi.pullback.minIntervalMs", DEFAULT_PULLBACK_MIN_INTERVAL_MS, 0L)
             * MILLIS_TO_NANOS;
   }
 
@@ -490,14 +495,14 @@ public final class VillagePositionStream {
       return 0;
     }
     if (!canBroadcast(sender)) {
-      rollbackToLastAccepted(sender);
+      rollbackToLastAccepted(sender, "cannot_broadcast", null);
       return 0;
     }
     try {
       if (packet.opcode() == OP_POSITION_SYNC) {
         PositionSync p = decodePositionSync(packet.body());
         if (p.serial() != sender.playerSerial()) {
-          rollbackToLastAccepted(sender);
+          rollbackToLastAccepted(sender, "position_serial_mismatch", new float[] {p.x(), p.y(), p.z()});
           return 0;
         }
         return broadcastPositionSync(sender, new float[] {p.x(), p.y(), p.z()}, p.timeStamp());
@@ -505,7 +510,7 @@ public final class VillagePositionStream {
       if (packet.opcode() == OP_DIRECTION_SYNC) {
         DirectionSync d = decodeDirectionSync(packet.body());
         if (d.serial() != sender.playerSerial()) {
-          rollbackToLastAccepted(sender);
+          rollbackToLastAccepted(sender, "direction_serial_mismatch", new float[] {d.x(), d.y(), d.z()});
           return 0;
         }
         return broadcastDirectionSync(
@@ -513,19 +518,27 @@ public final class VillagePositionStream {
       }
       ActionSync a = decodeActionSync(packet.body());
       if (a.serial() != sender.playerSerial()) {
-        rollbackToLastAccepted(sender);
+        rollbackToLastAccepted(sender, "action_serial_mismatch", new float[] {a.x(), a.y(), a.z()});
         return 0;
       }
       return broadcastActionSync(sender, a);
     } catch (IllegalArgumentException badWire) {
-      rollbackToLastAccepted(sender);
+      rollbackToLastAccepted(sender, "bad_wire:" + badWire.getMessage(), null);
       return 0;
     }
   }
 
   public int broadcastPositionSync(Session sender, float[] pos, int timeStamp) {
-    if (!canBroadcast(sender) || !validPoint(pos) || !acceptMotion(sender, pos, StampKind.POSITION, timeStamp)) {
-      rollbackToLastAccepted(sender);
+    if (!canBroadcast(sender)) {
+      rollbackToLastAccepted(sender, "position_cannot_broadcast", pos);
+      return 0;
+    }
+    if (!validPoint(pos)) {
+      rollbackToLastAccepted(sender, "position_invalid_point", pos);
+      return 0;
+    }
+    if (!acceptMotion(sender, pos, StampKind.POSITION, timeStamp)) {
+      rollbackToLastAccepted(sender, "position_motion_rejected", pos);
       return 0;
     }
     sender.scenePosition(pos);
@@ -542,8 +555,16 @@ public final class VillagePositionStream {
 
   public int broadcastDirectionSync(
       Session sender, float[] pos, short dirX, short dirY, short moveX, short moveY) {
-    if (!canBroadcast(sender) || !validPoint(pos) || !acceptMotion(sender, pos, StampKind.NONE, 0)) {
-      rollbackToLastAccepted(sender);
+    if (!canBroadcast(sender)) {
+      rollbackToLastAccepted(sender, "direction_cannot_broadcast", pos);
+      return 0;
+    }
+    if (!validPoint(pos)) {
+      rollbackToLastAccepted(sender, "direction_invalid_point", pos);
+      return 0;
+    }
+    if (!acceptMotion(sender, pos, StampKind.NONE, 0)) {
+      rollbackToLastAccepted(sender, "direction_motion_rejected", pos);
       return 0;
     }
     sender.scenePosition(pos);
@@ -565,13 +586,19 @@ public final class VillagePositionStream {
   public int broadcastActionSync(Session sender, ActionSync action) {
     if (action == null
         || !canBroadcast(sender)
-        || !VillageMotionFields.validActionParams(action.params())) {
-      rollbackToLastAccepted(sender);
+        || !VillageMotionFields.validActionParams(action.params())
+        || !VillageMotionFields.validFiniteTimeBits(action.clientTime())
+        || !VillageMotionFields.validFiniteTimeBits(action.prevActionPlayTime())) {
+      rollbackToLastAccepted(sender, "action_invalid_fields", null);
       return 0;
     }
     float[] pos = new float[] {action.x(), action.y(), action.z()};
-    if (!validPoint(pos) || !acceptMotion(sender, pos, StampKind.ACTION, action.clientTime())) {
-      rollbackToLastAccepted(sender);
+    if (!validPoint(pos)) {
+      rollbackToLastAccepted(sender, "action_invalid_point", pos);
+      return 0;
+    }
+    if (!acceptMotion(sender, pos, StampKind.ACTION, action.clientTime())) {
+      rollbackToLastAccepted(sender, "action_motion_rejected", pos);
       return 0;
     }
     sender.scenePosition(pos);
@@ -582,27 +609,13 @@ public final class VillagePositionStream {
     if (budget <= 0) {
       return 0;
     }
-    return fanoutMovement(
-        sender, OP_ACTION_SYNC, pos, encodeActionSync(sender.playerSerial(), action), budget);
+    ActionSync sanitized = action.skipValidation() ? new ActionSync(action.serial(), action.actionSerial(), action.actionHash(), action.params(), action.x(), action.y(), action.z(), action.dirX(), action.dirY(), action.moveX(), action.moveY(), action.clientTime(), action.randomSeed(), action.prevActionSerial(), action.prevActionPlayTime(), false) : action;
+    return fanoutMovement(sender, OP_ACTION_SYNC, pos, encodeActionSync(sender.playerSerial(), sanitized), budget);
   }
 
   private static void recordVillageReturnPosition(Session sender, float[] pos) {
-    if (sender.villageEntry()
-        && sender.identityFrameSent()
-        && sender.playerSerial() != 0
-        && sender.characterId() > 0
-        && sender.currentStage() != null
-        && !sender.currentStage().isBlank()
-        && sender.combatSector() != null
-        && !sender.combatSector().isBlank()) {
-      sender.recordVillagePosition(
-          new StageLicenseDao.ReturnPoint(
-              (long) sender.characterId(),
-              sender.currentStage(),
-              sender.combatSector(),
-              pos[0],
-              pos[1],
-              pos[2]));
+    if (sender.villageEntry() && sender.identityFrameSent() && sender.playerSerial() != 0 && sender.characterId() > 0 && sender.currentStage() != null && !sender.currentStage().isBlank() && sender.combatSector() != null && !sender.combatSector().isBlank()) {
+      sender.recordVillagePosition(new StageLicenseDao.ReturnPoint((long) sender.characterId(), sender.currentStage(), sender.combatSector(), pos[0], pos[1], pos[2]));
     }
   }
 
@@ -622,6 +635,7 @@ public final class VillagePositionStream {
     float[] anchor = copyPoint(pos);
     state.lastAcceptedPos = anchor;
     state.lastAcceptedNanos = clock.getAsLong();
+    state.rejectedStreak = 0;
     session.scenePosition(anchor.clone());
     indexMovementPeer(session);
     Seat actor = existing(session);
@@ -630,9 +644,20 @@ public final class VillagePositionStream {
     }
   }
 
-  synchronized void rollbackToLastAccepted(Session sender) {
-    if (sender == null) {
-      return;
+  void rollbackToLastAccepted(Session sender) {
+    rollbackToLastAccepted(sender, "rejected", null);
+  }
+
+  private void rollbackToLastAccepted(Session sender, String reason, float[] attemptedPos) {
+    Packet pullback = prepareRollback(sender, reason, attemptedPos);
+    if (pullback != null) {
+      send.accept(sender, pullback);
+    }
+  }
+
+  private synchronized Packet prepareRollback(Session sender, String reason, float[] attemptedPos) {
+    if (sender == null || !canBroadcast(sender)) {
+      return null;
     }
     MotionState state = motionStates.get(sender);
     float[] anchor = rollbackAnchor(sender, state);
@@ -645,6 +670,33 @@ public final class VillagePositionStream {
     if (actor != null) {
       refresh(actor);
     }
+    state.rejectedStreak++;
+    long now = clock.getAsLong();
+    boolean pullbackDue = state.lastPullbackNanos == Long.MIN_VALUE
+        || now - state.lastPullbackNanos >= pullbackMinIntervalNanos;
+    if (!pullbackDue) {
+      return null;
+    }
+    state.lastPullbackNanos = now;
+    int pullbackStamp = state.hasPositionTimestamp ? state.lastPositionTimestamp : 0;
+    log.warn(
+        "Village movement rejected & pullback sent: charId={} serial={} stage={} sector={} reason={} streak={} anchor=({}, {}, {}) attempted={}",
+        sender.characterId(),
+        sender.playerSerial(),
+        sender.currentStage(),
+        sender.combatSector(),
+        reason,
+        state.rejectedStreak,
+        anchor[0], anchor[1], anchor[2],
+        formatAttemptedPos(attemptedPos));
+    return encodePositionSync(sender.playerSerial(), anchor, pullbackStamp);
+  }
+
+  private static String formatAttemptedPos(float[] pos) {
+    if (pos == null || pos.length < 3) {
+      return "n/a";
+    }
+    return "(" + pos[0] + ", " + pos[1] + ", " + pos[2] + ")";
   }
 
   private static boolean sameStageContext(MotionState state, Session sender) {
@@ -737,6 +789,7 @@ public final class VillagePositionStream {
       state = ensureMotionState(sender, state, sameCtx);
     }
     state.lastAcceptedPos = copyPoint(pos);
+    state.rejectedStreak = 0;
     recordAcceptedStamp(state, now, kind, stamp);
     return true;
   }
