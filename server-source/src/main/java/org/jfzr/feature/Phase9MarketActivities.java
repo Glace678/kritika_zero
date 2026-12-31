@@ -174,6 +174,7 @@ final class Phase9MarketActivities {
       String mailContent)
       throws Exception {
     Phase9Endgame.require(owner > 0 && item != null && !item.isBlank() && n > 0);
+    enforceMaxPossessionLimit(connection, owner, item, n);
     if (hasRewardInventorySchema(connection)) {
       if (!tryGiveRewardInventory(connection, owner, item, n)) {
         deliverItemByMail(connection, owner, sourceKey, item, n, mailTitle, mailContent);
@@ -187,6 +188,85 @@ final class Phase9MarketActivities {
       return;
     }
     deliverItemByMail(connection, owner, sourceKey, item, n, mailTitle, mailContent);
+  }
+
+  private static void enforceMaxPossessionLimit(
+      Connection connection, long owner, String item, int quantity) throws Exception {
+    int limit = readMaxPossessionLimit(connection, item);
+    if (limit <= 0) {
+      return;
+    }
+    long owned = ownedCount(connection, owner, item);
+    if (owned > (long) limit - quantity) {
+      throw new IllegalArgumentException(
+          "MAX_POSSESSION_LIMIT_EXCEEDED: item=" + item + " owned=" + owned
+              + " buy=" + quantity + " limit=" + limit);
+    }
+  }
+
+  private static int readMaxPossessionLimit(Connection connection, String item)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "ItemInfo")
+        || !TradeModels.columnExists(connection, "ItemInfo", "MaxPossessionLimit")) {
+      return 0;
+    }
+    String sql = hasRewardInventorySchema(connection)
+        ? "SELECT COALESCE(i.MaxPossessionLimit,0) FROM ItemInfo i "
+            + "JOIN inventory_tab_map m ON m.code=i.InventoryTab AND m.code<>'PENDING' "
+            + "WHERE i.Id=? ORDER BY i.row_id LIMIT 1"
+        : "SELECT COALESCE(MaxPossessionLimit,0) FROM ItemInfo WHERE Id=? LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, item);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static long ownedCount(Connection connection, long owner, String item) throws Exception {
+    long held = TradeModels.tableExists(connection, "character_inventory")
+        ? RewardInventory.totalCount(connection, owner, item)
+        : 0L;
+    return Math.addExact(held, pendingMailItemCount(connection, owner, item));
+  }
+
+  private static long pendingMailItemCount(Connection connection, long owner, String item)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "track2_mail")
+        || !TradeModels.columnExists(connection, "track2_mail", "owner")
+        || !TradeModels.columnExists(connection, "track2_mail", "claimed")
+        || !TradeModels.columnExists(connection, "track2_mail", "deleted")) {
+      return 0L;
+    }
+    long total = 0L;
+    boolean hasAttachments = TradeModels.tableExists(connection, "mail_attachments");
+    if (hasAttachments) {
+      String attachSql = "SELECT COALESCE(SUM(a.stack_count),0) FROM mail_attachments a "
+          + "JOIN track2_mail m ON m.id=a.mail_id "
+          + "WHERE m.owner=? AND m.claimed=0 AND m.deleted=0 AND a.item_id=? AND a.state='HELD'";
+      total = Math.addExact(total, queryOwnerItemSum(connection, attachSql, owner, item));
+    }
+    if (TradeModels.columnExists(connection, "track2_mail", "item")
+        && TradeModels.columnExists(connection, "track2_mail", "quantity")) {
+      String legacySql = "SELECT COALESCE(SUM(m.quantity),0) FROM track2_mail m "
+          + "WHERE m.owner=? AND m.claimed=0 AND m.deleted=0 AND m.item=? AND m.quantity>0"
+          + (hasAttachments
+              ? " AND NOT EXISTS (SELECT 1 FROM mail_attachments a WHERE a.mail_id=m.id AND a.state='HELD')"
+              : "");
+      total = Math.addExact(total, queryOwnerItemSum(connection, legacySql, owner, item));
+    }
+    return total;
+  }
+
+  private static long queryOwnerItemSum(
+      Connection connection, String sql, long owner, String item) throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setString(2, item);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
   }
 
   private static boolean tryGiveRewardInventory(
