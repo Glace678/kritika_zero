@@ -445,11 +445,18 @@ public final class L033GhostStoreIntegrityTest {
       insertRawWithValidHashes(conn, "legacy_ok", tape);
     }
     try (var legacyStore = new StoreHandle(legacyDir)) {
+      try (var s = legacyStore.db().createStatement();
+          var r = s.executeQuery("PRAGMA user_version")) {
+        int upgradedVersion = r.next() ? r.getInt(1) : -1;
+        if (upgradedVersion != 2) {
+          throw new AssertionError("旧库打开时应自动升级至 user_version=2，实际为: " + upgradedVersion);
+        }
+      }
       PracticeDlrTape loaded = legacyStore.load("legacy_ok");
       if (!Arrays.equals(loaded.dlr(), tape.dlr())) {
         throw new AssertionError("旧库合法记录应无损读取");
       }
-      // 写入新记录后自动升级辅助表并保留旧记录可读，同时防篡改生效
+      // 写入新记录后保留旧记录可读，同时防篡改生效
       legacyStore.save("after_upgrade", tape);
       legacyStore.load("legacy_ok");
       legacyStore.load("after_upgrade");
@@ -458,6 +465,118 @@ public final class L033GhostStoreIntegrityTest {
       }
       assertLoadRejected(legacyStore, "stolen_legacy", "升级后旧记录篡改 label 必须拦截");
     }
+  }
+
+  private static void verifyResidualSchemaAndPhysicsGuards(Path root) throws Exception {
+    // PG-R1: DROP TABLE p18_ghost_meta 后改写 label，当前连接与重开连接均须拒收
+    Path r1Dir = Files.createDirectory(root.resolve("pg-r1-drop-meta"));
+    var box = new PracticeTimebox();
+    for (int i = 0; i < 45; i++) {
+      int leftInput = i % 10 == 0
+          ? DuelTimeline.input(1, 0, DuelTimeline.SKILL, 0, 0)
+          : DuelTimeline.input(1, 0, 0, 0, 0);
+      box.step(leftInput, DuelTimeline.input(-1, 0, 0, 0, 0));
+    }
+    PracticeDlrTape multi = box.save(8);
+    try (var store = new StoreHandle(r1Dir)) {
+      try (var s = store.db().createStatement();
+          var r = s.executeQuery("PRAGMA user_version")) {
+        int createdVersion = r.next() ? r.getInt(1) : -1;
+        if (createdVersion != 2) {
+          throw new AssertionError("新建库应初始化 user_version=2，实际为: " + createdVersion);
+        }
+      }
+      store.save("orig", multi);
+      try (var s = store.db().createStatement()) {
+        s.execute("DROP TABLE p18_ghost_meta");
+        s.executeUpdate("UPDATE p18_ghost_tapes SET label='forged' WHERE label='orig'");
+      }
+      assertLoadRejected(store, "forged", "PG-R1: 删除 p18_ghost_meta 后 load() 必须拒收");
+      boolean saveRejected = false;
+      try {
+        store.save("after_drop", multi);
+      } catch (SQLException expected) {
+        saveRejected = true;
+      }
+      if (!saveRejected) {
+        throw new AssertionError("PG-R1: 删除 p18_ghost_meta 后 save() 必须拒收");
+      }
+    }
+    boolean reopenRejected = false;
+    try (var ignored = new StoreHandle(r1Dir)) {
+      // expected failure
+    } catch (SQLException expected) {
+      reopenRejected = true;
+    }
+    if (!reopenRejected) {
+      throw new AssertionError("PG-R1: 缺失 p18_ghost_meta 的 v2 库重开必须拒收");
+    }
+
+    // PG-R2 / PG-R3 / PG-R4 与合法 BURST 往返
+    Path r234Dir = Files.createDirectory(root.resolve("pg-r234"));
+    PracticeDlrTape warmSmall = box.save(5); // first=41, last=45, base=30, history=10, warm=1
+    try (var store = new StoreHandle(r234Dir)) {
+      // PG-R2: 多帧投影 i>=1 帧间 24m/tick 跨场瞬移
+      byte[] teleportProj = multi.projection().clone();
+      ByteBuffer tpBuf = ByteBuffer.wrap(teleportProj).order(ByteOrder.LITTLE_ENDIAN);
+      tpBuf.putDouble(PracticeDlrTape.TRACK_BYTES, 12.0);
+      tpBuf.putDouble(PracticeDlrTape.TRACK_BYTES * 2, -12.0);
+      assertRejectedBothEnds(
+          store,
+          "pgr2_teleport",
+          new PracticeDlrTape(multi.first(), multi.last(), multi.dlr(), teleportProj));
+
+      // PG-R3: warm > 0 首帧脱锚瞬移
+      byte[] warmDecoupled = warmSmall.projection().clone();
+      ByteBuffer wdBuf = ByteBuffer.wrap(warmDecoupled).order(ByteOrder.LITTLE_ENDIAN);
+      wdBuf.putDouble(0, 11.5);
+      wdBuf.putDouble(16, -11.5);
+      assertRejectedBothEnds(
+          store,
+          "pgr3_warm_decoupled",
+          new PracticeDlrTape(warmSmall.first(), warmSmall.last(), warmSmall.dlr(), warmDecoupled));
+
+      // PG-R4: dlr 输入字位域非法 (0xFFFFFFFF)
+      int history = ByteBuffer.wrap(multi.dlr()).order(ByteOrder.LITTLE_ENDIAN).getInt(20);
+      int firstInputOffset = DUEL_FRAME_OFFSET + history * DuelTimeline.BYTES;
+      byte[] badWordDlr = patchInt(multi.dlr(), firstInputOffset, 0xFFFFFFFF);
+      assertRejectedBothEnds(
+          store,
+          "pgr4_bad_word",
+          new PracticeDlrTape(multi.first(), multi.last(), badWordDlr, multi.projection()));
+
+      // 合法 BURST 脱身复位帧往返（覆盖 i>=1 与 warm>0）
+      PracticeDlrTape burstTape = captureBurstEscapeTape();
+      store.save("valid_burst", burstTape);
+      PracticeDlrTape loadedBurst = store.load("valid_burst");
+      if (!Arrays.equals(loadedBurst.dlr(), burstTape.dlr())
+          || !Arrays.equals(loadedBurst.projection(), burstTape.projection())) {
+        throw new AssertionError("合法 BURST 脱身磁带回环读写失败");
+      }
+    }
+  }
+
+  private static PracticeDlrTape captureBurstEscapeTape() {
+    var box = new PracticeTimebox();
+    boolean escaped = false;
+    for (int i = 0; i < 120; i++) {
+      int leftInput = DuelTimeline.input(1, 0, DuelTimeline.SKILL, 0, 0);
+      int rightInput = DuelTimeline.input(-1, 0, DuelTimeline.BURST, 0, 0);
+      box.step(leftInput, rightInput);
+      if (i >= 40) {
+        PracticeDlrTape probe = box.save(2);
+        double[] prev = probe.at(0);
+        double[] cur = probe.at(1);
+        if (Math.abs(cur[0] - prev[0]) > 1.0 && cur[0] == -2.0 && cur[2] == 2.0) {
+          escaped = true;
+          break;
+        }
+      }
+    }
+    if (!escaped) {
+      throw new AssertionError("未能构造触发 BURST 脱身复位的合法演练磁带");
+    }
+    return box.save(12);
   }
 
   private static void verifyConcurrentCapacityLimit(Path root) throws Exception {
@@ -553,6 +672,7 @@ public final class L033GhostStoreIntegrityTest {
       verifyProjectionForgeries(root);
       verifyDlrTimelineAndPayloadForgeries(root);
       verifyMetadataTamperingAndLegacyCompat(root);
+      verifyResidualSchemaAndPhysicsGuards(root);
       verifyConcurrentCapacityLimit(root);
       System.out.println("L033_GHOST_STORE_INTEGRITY_OK");
     } finally {
