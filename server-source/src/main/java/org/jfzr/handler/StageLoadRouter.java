@@ -217,6 +217,13 @@ final class StageLoadRouter {
 
   private static boolean canProcessStageLoaded(Session clientSession, int opcode) {
     if (clientSession.villageEntry()) {
+      if (!clientSession.villageASent()) {
+        log.warn(
+            "[Game]   忽略乱序主城 StageLoaded(0x{})：0xFE97 尚未完成主城初始化段 stage={}",
+            Integer.toHexString(opcode).toUpperCase(),
+            clientSession.currentStage());
+        return false;
+      }
       if (clientSession.villageCSent()) {
         log.info(
             "[Game]   忽略重复主城 StageLoaded(0x{})：本次进城尾段已下发 stage={}",

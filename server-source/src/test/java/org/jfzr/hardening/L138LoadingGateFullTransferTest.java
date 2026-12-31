@@ -134,20 +134,22 @@ public final class L138LoadingGateFullTransferTest {
     session.combatSector("Sector01");
     session.villageEntry(false);
     session.dungeonRunId("run-return-village");
-    suspendStalePacket(session, "stale-before-0x943F");
 
     List<Integer> ops = dispatch(handler, session, channel, new Packet(OP_RETURN_VILLAGE, new byte[0]));
     check(ops.contains(OP_RETURN_VILLAGE_OK), "0x943F emits 0x2B67 ReturnVillage ok: " + ops);
     check(session.villageEntry() && "VillageUnlocked".equals(session.currentStage()),
         "0x943F transitions session to VillageUnlocked");
-    check(session.gate().isOpen(), "0x943F reopens LoadingGate after discarding old dungeon gate");
+    check(session.gate().isOpen(), "0x943F opens LoadingGate for village return");
 
     assertNonWhitelistedBlocked(handler, session, channel, "0x943F");
 
+    List<Integer> loadReqOps = dispatch(
+        handler, session, channel, new Packet(OP_STAGE_LOAD_REQUEST, new byte[0]));
     List<Integer> loadedOps = dispatch(
         handler, session, channel, new Packet(OP_ACTORS_LOADED, new byte[0]));
-    check(!session.gate().isOpen(), "0x9033 closes LoadingGate after 0x943F");
-    check(!loadedOps.contains(OP_GATED_STALE), "0x943F discards stale 0xF704 without replay");
+    check(!session.gate().isOpen(), "0xFE97/0x9033 closes LoadingGate after 0x943F");
+    check(!loadReqOps.contains(OP_GATED_STALE) && !loadedOps.contains(OP_GATED_STALE),
+        "0x943F does not replay stale 0xF704");
   }
 
   private static void testCrossStageDungeonDiscardsStaleReopensGateAndClosesOnLoad(
@@ -197,10 +199,12 @@ public final class L138LoadingGateFullTransferTest {
 
     assertNonWhitelistedBlocked(handler, session, channel, "0x16B4-village");
 
+    List<Integer> loadReqOps = dispatch(
+        handler, session, channel, new Packet(OP_STAGE_LOAD_REQUEST, new byte[0]));
     List<Integer> loadedOps = dispatch(
         handler, session, channel, new Packet(OP_ACTORS_LOADED, new byte[0]));
-    check(!session.gate().isOpen(), "0x9033 closes LoadingGate after cross-stage village");
-    check(!loadedOps.contains(OP_GATED_STALE),
+    check(!session.gate().isOpen(), "0xFE97/0x9033 closes LoadingGate after cross-stage village");
+    check(!loadReqOps.contains(OP_GATED_STALE) && !loadedOps.contains(OP_GATED_STALE),
         "0x16B4 cross-stage village discards stale 0xF704 without replay");
   }
 

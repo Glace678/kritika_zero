@@ -145,6 +145,9 @@ public final class TutorialProgressSync {
     if (character == null) {
       return new ReturnGate(true, false, "no-character");
     }
+    if (session != null && session.villageEntry()) {
+      return new ReturnGate(false, false, "already-in-village");
+    }
     CharacterProgressDao.Progress progress = ctx.progress().find(character.id());
     if (progress != null && progress.tutorialDone()) {
       return new ReturnGate(true, false, "already-done");
@@ -159,9 +162,6 @@ public final class TutorialProgressSync {
     boolean clearedInDb = hasTutorialClear(ctx, character.id(), tutorialStage);
     if (settledInSession || clearedInDb) {
       return new ReturnGate(true, true, "tutorial-cleared");
-    }
-    if (session.villageEntry()) {
-      return new ReturnGate(true, false, "already-in-village");
     }
     if (progress != null
         && progress.enterCount() > 0

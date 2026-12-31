@@ -163,6 +163,14 @@ final class TownServiceRouter {
     log.info(
         "[Game] \u2605ReturnVillage(0x943F) \u6536\u5230 body={}",
         Hex.toHex(packet.body(), 0, Math.min(packet.bodyLength(), 40)));
+    boolean gateOpen = clientSession.gate() != null && clientSession.gate().isOpen();
+    if (clientSession.villageEntry() || gateOpen) {
+      log.debug(
+          "[dungeon-return] ignored 0x943F ReturnVillage: villageEntry={} villageASent={} villageCSent={} gateOpen={} stage={}",
+          clientSession.villageEntry(), clientSession.villageASent(), clientSession.villageCSent(),
+          gateOpen, clientSession.currentStage());
+      return;
+    }
     CharacterDao.Character currentCharacter =
         clientSession.characterId() > 0
             ? game.ctx.characters().findById((long) clientSession.characterId())
@@ -188,18 +196,13 @@ final class TownServiceRouter {
     String text = returnVillageFor(game, currentCharacter);
 
     StageLicenseDao.ReturnPoint returnPoint =
-        currentCharacter == null
-            ? null
-            : game.ctx.stageLicenses().latestOriginPoint(currentCharacter.id(), text);
+        game.ctx.stageLicenses().latestOriginPoint(currentCharacter.id(), text);
     String currentText =
         returnPoint == null ? game.ctx.stageInfos().startingSector(text) : returnPoint.sector();
     clientSession.pendingVillageReturn(returnPoint);
     log.info(
-        "[dungeon-return] \u56de\u57ce\u76ee\u7684\u5730={} \uff08\u6765\u6e90={}\uff09",
-        text,
-        currentCharacter == null
-            ? "\u914d\u7f6e\u9ed8\u8ba4"
-            : "origin_village/current_village \u94fe");
+        "[dungeon-return] \u56de\u57ce\u76ee\u7684\u5730={} \uff08\u6765\u6e90=origin_village/current_village \u94fe\uff09",
+        text);
     recordReturnVillageProgress(game, clientSession, currentCharacter, text, gate.completeTutorial());
 
     String previousRunId = clientSession.dungeonRunId();
@@ -217,7 +220,9 @@ final class TownServiceRouter {
     if (clientSession.gate() != null) {
       clientSession.gate().open("ReturnVillage(0x943F)");
     }
-    byte[] success = VillageReturnCodec.success(text, currentText, System.currentTimeMillis());
+    byte[] success =
+        VillageReturnCodec.success(
+            text, currentText, System.currentTimeMillis() & VillageReturnCodec.MAX_TIMESTAMP_U32);
     game.ctx.sendPacket(clientSession, new Packet(11111, success));
     log.info(
         "[dungeon-return] 0x2B67 ReturnVillage village={} sector={} bytes={} acknowledges=0x943F",

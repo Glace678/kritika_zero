@@ -216,7 +216,6 @@ final class OpcodeCatalog {
           OP_ACTORS_LOADED,
           OP_SYNC_PROGRESS,
           OP_STAGE_ENTER_MID,
-          OP_RETURN_VILLAGE,
           OP_REQUEST_SERVER_TIME,
           OP_LOGOFF -> true;
       default -> false;
@@ -225,7 +224,6 @@ final class OpcodeCatalog {
 
   static ScenePolicy scenePolicyFor(int opcode, String routeName) {
     if (opcode == OP_STAGE_ENTER_MID
-        || opcode == OP_RETURN_VILLAGE
         || opcode == OP_TOWN_SERVICE
         || opcode == OP_CHARACTER_CONSUMABLE) {
       return ScenePolicy.ANY;
@@ -248,7 +246,7 @@ final class OpcodeCatalog {
 
   private static ScenePolicy scenePolicyByOpcode(int opcode) {
     return switch (opcode) {
-      case 0x4DF6 -> ScenePolicy.DUNGEON_ONLY;
+      case OP_RETURN_VILLAGE, 0x4DF6 -> ScenePolicy.DUNGEON_ONLY;
       case 0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A -> ScenePolicy.TOWN_ONLY;
       default -> null;
     };

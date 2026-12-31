@@ -26,9 +26,11 @@ import org.jfzr.session.Stage;
 
 public final class L047SceneEpochTransitionTest {
   private static final int[] VANILLA_LOADING_ALLOWED = {
-    65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761,
+    65175, 36188, 36915, 2828, 53775, 43611, 4761,
     0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C
   };
+
+  private static final int OP_RETURN_VILLAGE = 37951;
 
   private static final int OP_STAGE_CLEAR = 15295;
   private static final int OP_STAGE_REWARD = 0x1B1D;
@@ -173,8 +175,8 @@ public final class L047SceneEpochTransitionTest {
     check(loadingToken.transitioning(), "token marks transitioning");
     check(loadingToken.phase() == ScenePhase.LOADING, "phase is LOADING during transition");
 
-    // 1) All 14 vanilla loading-allowed opcodes must pass with current loading epoch.
-    check(VANILLA_LOADING_ALLOWED.length == 14, "vanilla loading allowlist has exactly 14 opcodes");
+    // 1) All 13 vanilla loading-allowed opcodes must pass with current loading epoch.
+    check(VANILLA_LOADING_ALLOWED.length == 13, "vanilla loading allowlist has exactly 13 opcodes");
     for (int op : VANILLA_LOADING_ALLOWED) {
       check(SceneTransitionGate.isLoadingAllowedOpcode(op), "vanilla loading opcode recognized: " + op);
       TransitionDecision allowed =
@@ -182,8 +184,9 @@ public final class L047SceneEpochTransitionTest {
       check(allowed.allowed(), "vanilla loading opcode must pass during LOADING: " + op);
     }
 
-    // 2) Smuggled dungeon clear, reward, pickup, and town trade/enhance must be 100% rejected.
+    // 2) Smuggled dungeon clear, reward, pickup, return-village, and town trade/enhance must be 100% rejected.
     int[] smuggledOps = {
+      OP_RETURN_VILLAGE,
       OP_STAGE_CLEAR,
       OP_STAGE_REWARD,
       OP_INVENTORY_PICKUP,
