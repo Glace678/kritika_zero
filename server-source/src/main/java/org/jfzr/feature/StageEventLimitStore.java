@@ -301,7 +301,7 @@ public final class StageEventLimitStore {
     return ContainerPayload.mapOf(entries);
   }
 
-  static void handleNpcHuntingEnd(
+  static boolean handleNpcHuntingEnd(
       P12WaveStateDao dao,
       int characterId,
       Session clientSession,
@@ -309,22 +309,22 @@ public final class StageEventLimitStore {
       Map<String, Object> overrides) {
     if (dao == null || characterId <= 0) {
       overrides.put("EndType", END_TYPE_FAIL);
-      return;
+      return false;
     }
     Packet business = unwrapRequestPacket(clientSession, characterId, packet);
     if (business == null) {
       overrides.put("EndType", END_TYPE_FAIL);
-      return;
+      return false;
     }
     byte[] body = business.body() == null ? new byte[0] : business.body();
     if (body.length < 4) {
       overrides.put("EndType", END_TYPE_FAIL);
-      return;
+      return false;
     }
     int requestedEndType = P12WireDecoders.readIntAt(body, 0);
     if (requestedEndType < END_TYPE_CLEAR || requestedEndType > END_TYPE_ABORT) {
       overrides.put("EndType", END_TYPE_FAIL);
-      return;
+      return false;
     }
     long nowMs = clock.millis();
     OnlineClearSnapshot clearSnapshot = captureOnlineClearSnapshot(clientSession);
@@ -345,6 +345,7 @@ public final class StageEventLimitStore {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       }
     }
+    return outcome.closed();
   }
 
   private static Packet unwrapRequestPacket(Session clientSession, int characterId, Packet packet) {
