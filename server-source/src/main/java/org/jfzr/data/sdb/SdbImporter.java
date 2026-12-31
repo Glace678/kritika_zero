@@ -71,6 +71,7 @@ public final class SdbImporter {
       connection.setAutoCommit(false);
       try {
         createImportMetadataTables(connection);
+        SdbParentTables.repair(connection);
         var factory = sourceFactory();
         for (Path file : files) {
           sourceName = root.relativize(file).toString().replace('\\', '/');
@@ -94,6 +95,8 @@ public final class SdbImporter {
     return factory;
   }
 
+  // Resource adapters are intentionally only used for deterministic close.
+  @SuppressWarnings("try")
   private void importFile(Connection connection, Path file, String sourceFile, XMLInputFactory factory)
       throws Exception {
     byte[] bytes = Files.readAllBytes(file);

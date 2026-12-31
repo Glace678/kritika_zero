@@ -353,6 +353,7 @@ public final class Database implements AutoCloseable {
         statement.execute(sql);
       }
 
+      org.jfzr.data.sdb.SdbParentTables.repair(connection);
       installCatalogIndexes(connection, statement);
     }
   }

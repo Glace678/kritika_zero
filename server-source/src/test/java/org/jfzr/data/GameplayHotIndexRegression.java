@@ -16,6 +16,14 @@ public final class GameplayHotIndexRegression {
   private GameplayHotIndexRegression() {}
 
   public static void main(String[] args) throws Exception {
+    if (args[0].equals("stage-prepare")) {
+      StageIdentityIndexRegression.prepare(Path.of(args[1]));
+      return;
+    }
+    if (args[0].equals("stage-actual")) {
+      StageIdentityIndexRegression.measure(Path.of(args[1]), args[2]);
+      return;
+    }
     if (args[0].equals("real-static")) {
       realStatic(Path.of(args[1]));
       return;

@@ -112,6 +112,7 @@ public final class GameplayMigration {
           {"class_skill", "idx_class_skill_code_src", "class_code,source,sort_idx"},
           {"Skill", "idx_skill_owner_class", "OwnerClassType"},
           {"StageInfo", "idx_stageinfo_type", "StageType"},
+          {"StageInfo", "idx_p22_stageinfo_identity", "Id,row_id"},
           {"Npc", "idx_npc_rank", "Rank"}
         };
     try (Connection connection = db.open()) {
