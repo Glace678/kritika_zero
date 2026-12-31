@@ -1038,6 +1038,136 @@ public final class P12CombatReportRegression {
           "outgoing hit after incoming reset does not falsely alert");
     } finally {
       CombatActionRouter.clearHitDropAudit(session);
+      FairPlayReportBridge.clear(session);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyVerifiedHitDropAuditAndFairPlayEnforcement() throws Exception {
+    Path dir = Files.createTempDirectory("p12-verified-hit-drop-");
+    Path dbPath = dir.resolve("verified-hit-drop.sqlite");
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    int playerSerial = 708;
+    int monsterSerial = 9201;
+    int fakeAttackerSerial = 999999;
+    Session session = new Session("p12-verified-hit-drop", null, Stage.GAME);
+    session.characterId(308);
+    session.account("hit_drop_tester");
+    session.playerSerial(playerSerial);
+    session.villageEntry(false);
+    session.actorStatusValues(Map.of("MaxHp", 1000.0, "AttackPower", 100.0));
+    session.combatPlayerHp(1000.0);
+
+    byte[] fakeMixedPacket = projectileHitEntriesBody(new int[][] {
+        {monsterSerial, playerSerial},
+        {playerSerial, fakeAttackerSerial}
+    });
+    byte[] pureOutgoingPacket = projectileHitEntriesBody(new int[][] {{monsterSerial, playerSerial}});
+    byte[] incomingPacket = projectileHitEntriesBody(new int[][] {{playerSerial, monsterSerial}});
+
+    try (Database db = new Database(dbPath.toString());
+        MonsterAiScheduler scheduler = new MonsterAiScheduler(
+            () -> new MonsterAiScheduler.TargetSnapshot(playerSerial, 80.0, 0.0, true), null, null)) {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+      scheduler.register(new MonsterAiBrain(monsterSerial, MonsterAiBrain.Tier.ELITE, 0, 0, 5000, 0));
+
+      long nowMs = 0L;
+      while (nowMs < 40_000L) {
+        nowMs += 100L;
+        scheduler.tickOnce(nowMs);
+        var snap = scheduler.attackWindowSnapshot(playerSerial);
+        if (snap.hitWindowCount() >= CombatActionRouter.HIT_DROP_MIN_ATTACK_WINDOWS
+            && snap.lastWindowMs() - snap.firstWindowMs()
+                >= CombatActionRouter.HIT_DROP_MIN_WINDOW_SPAN_MS) {
+          break;
+        }
+      }
+
+      // 1. 夹带无效攻击者 999999 的假 toPlayer 经 CombatHandler.onHitReport 结算后 hits 增量为 0，无法重置审计基线
+      var rawCounts = CombatActionRouter.parseProjectileHitCounts(fakeMixedPacket, playerSerial);
+      check(rawCounts.fromPlayer() == 1 && rawCounts.toPlayer() == 1,
+          "fake mixed 0xA6B8 raw counts contain 1 outgoing and 1 fake toPlayer");
+      long hitsBeforeFake = session.stageRoom().metrics().questEvidence().hits();
+      org.jfzr.protocol.CombatHandler.onHitReport(session, fakeMixedPacket, (op, out) -> {});
+      long hitsAfterFake = session.stageRoom().metrics().questEvidence().hits();
+      int verifiedFake = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, hitsAfterFake - hitsBeforeFake));
+      check(hitsAfterFake - hitsBeforeFake == 0L && verifiedFake == 0,
+          "invalid attackerSerial 999999 yields 0 questEvidence hits delta");
+
+      var alerted = CombatActionRouter.auditProjectileHit(
+          db, session, rawCounts.fromPlayer(), verifiedFake,
+          MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+      check(alerted.alertCount() == 1L
+          && alerted.reportedToPlayer() == 0L
+          && alerted.unreportedAttackWindows() >= CombatActionRouter.HIT_DROP_MIN_ATTACK_WINDOWS,
+          "fake toPlayer does not reset baselineAttackCount and triggers drop alert");
+      check(FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.PHASE,
+          "hit drop alert records Signal.Kind.PHASE via FairPlayReportBridge");
+      check(hasCategory(db, Signal.Kind.PHASE),
+          "hit drop PHASE signal persisted in SessionObservations");
+      check(FairPlayRiskRegistry.size(db) >= 1,
+          "hit drop PHASE signal routed to FairPlayRiskRegistry");
+      check(CombatActionRouter.isHitDropBlocked(session),
+          "enforceReports=true marks session as hit-drop blocked");
+
+      // 2. 冻结态下开启 enforceReports=true：纯打怪包(toPlayer==0)被前置拦截，含 toPlayer>0 的包放行以便真实受击解冻
+      Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
+      buildRoutes.setAccessible(true);
+      UnifiedOpcodeDispatcher<GameHandler> routes =
+          (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
+      var contactTarget = routes.resolve(42680, false, false);
+      check(contactTarget != null && "combat.contact".equals(contactTarget.name()),
+          "0xA6B8 routes to combat.contact");
+
+      // 传 null GameHandler：若被前置拦截则直接返回不抛 NPE
+      contactTarget.action().run(null, session, new Packet(42680, pureOutgoingPacket));
+
+      // 含 toPlayer>0 的包必须放行进入结算路径（传 null GameHandler 会触及 game.ctx 抛出 NPE）
+      boolean passedGateForToPlayer = false;
+      try {
+        contactTarget.action().run(null, session, new Packet(42680, incomingPacket));
+      } catch (NullPointerException expectedPastPreGate) {
+        passedGateForToPlayer = true;
+      }
+      check(passedGateForToPlayer,
+          "enforced hit-drop freeze allows packets with toPlayer > 0 to enter settlement");
+
+      // 3. 真实扣血使 questEvidence().hits() 递增后，verifiedToPlayer > 0 立即重置基线并解除冻结态
+      long hitsBeforeReal = session.stageRoom().metrics().questEvidence().hits();
+      session.stageRoom().metrics().hitTaken(false);
+      long hitsAfterReal = session.stageRoom().metrics().questEvidence().hits();
+      int verifiedReal = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, hitsAfterReal - hitsBeforeReal));
+      check(verifiedReal == 1, "real hitTaken increments questEvidence hits by 1");
+
+      var unfrozen = CombatActionRouter.auditProjectileHit(
+          db, session, 0, verifiedReal,
+          MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+      check(unfrozen.reportedToPlayer() == 1L
+          && unfrozen.unreportedAttackWindows() == 0L
+          && !CombatActionRouter.isHitDropBlocked(session),
+          "verifiedToPlayer > 0 resets baseline and clears hit-drop block");
+
+      // 解冻后纯打怪包不再被前置拦截（使用不同目标序列号避免命中同目标高频节流窗）
+      byte[] postUnfreezeOutgoing =
+          projectileHitEntriesBody(new int[][] {{monsterSerial + 1, playerSerial}});
+      boolean unblockedPureOutgoing = false;
+      try {
+        contactTarget.action().run(null, session, new Packet(42680, postUnfreezeOutgoing));
+      } catch (NullPointerException expectedPastPreGate) {
+        unblockedPureOutgoing = true;
+      }
+      check(unblockedPureOutgoing,
+          "pure outgoing packet passes gate again after verified hit unfreezes session");
+    } finally {
+      CombatActionRouter.clearHitDropAudit(session);
+      FairPlayReportBridge.clear(session);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
     }
   }
 
@@ -1083,6 +1213,7 @@ public final class P12CombatReportRegression {
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyProjectileHitDropAudit();
+    verifyVerifiedHitDropAuditAndFairPlayEnforcement();
     verifyHitRateLimitEvictionAndRangeFailClosed();
     verifyDeathRebirthOwnershipAndRadiusHardening();
     verifySectorRenewAndCrossPlayerBuffFloorIsolation();
