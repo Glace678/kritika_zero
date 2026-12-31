@@ -21,6 +21,8 @@ public final class L043BossLeashAntiCheeseTest {
     verifyEnrageTargetDeathDisengagesAndReturnsHome();
     verifyTelegraphTargetLossDisengagesAndReturnsHome();
     verifyCooldownDamagePreservedBeforeHomeReset();
+    verifyHighDpsRangedCannotKillReturningBoss();
+    verifyReturnHomeSuppressesAndClearsThreat();
     System.out.println("{\"status\":\"PASS\",\"suite\":\"L043BossLeashAntiCheeseTest\",\"assertions\":"
         + assertions + "}");
   }
@@ -178,5 +180,95 @@ public final class L043BossLeashAntiCheeseTest {
         "applyDamage still deducts HP during LEASH_DISENGAGE_COOLDOWN_MS");
     check(boss.state() == MonsterAiBrain.State.IDLE && boss.isReturningHome(),
         "boss remains IDLE and returningHome during leash cooldown hits");
+  }
+
+  private static void verifyHighDpsRangedCannotKillReturningBoss() {
+    MonsterAiBrain boss = new MonsterAiBrain(4306, MonsterAiBrain.Tier.BOSS, 0.0, 0.0, 1000.0, 0L);
+    long t = 0L;
+    int attacker = 7701;
+    int fullHealResets = 0;
+
+    // 60 seconds of out-of-leash ranged kiting with 200 DPS pressure during return-home windows.
+    for (int step = 1; step <= 600; step++) {
+      t += 100L;
+      boolean wasReturning = boss.isReturningHome();
+      if (wasReturning) {
+        boss.applyDamage(attacker, 20.0, t); // 200 DPS while returning home
+      } else if (step % 10 == 1) {
+        boss.applyDamage(attacker, 20.0, t); // pull boss toward leash boundary
+      }
+      boss.tick(t, 1800.0, 0.0, true);
+      check(!boss.isDead(), "boss must survive 200 DPS out-of-leash return-home attack (step=" + step + ")");
+      if (wasReturning && !boss.isReturningHome()) {
+        check(Math.abs(boss.hp() - 1000.0) < 1e-6 && boss.phase() == 1,
+            "boss restores full HP and phase 1 after surviving 200 DPS return");
+        check(boss.threatOf(attacker) == 0.0 && boss.currentTargetSerial() == 0,
+            "boss has zero threat and no target after completing return home");
+        fullHealResets++;
+      }
+    }
+    check(fullHealResets >= 3,
+        "boss completed multiple full-heal return resets under 200 DPS harassment (count=" + fullHealResets + ")");
+
+    // Verify lethal burst during 1500ms leash cooldown clamps HP to 1.0, then post-cooldown is immune.
+    MonsterAiBrain lethalTest = new MonsterAiBrain(4307, MonsterAiBrain.Tier.BOSS, 0.0, 0.0, 1000.0, 0L);
+    long now = 0L;
+    lethalTest.applyDamage(attacker, 20.0, now += 100L);
+    lethalTest.tick(now += 250L, 1800.0, 0.0, true);
+    for (int i = 0; i < 80 && !lethalTest.isReturningHome(); i++) {
+      lethalTest.tick(now += 100L, 1800.0, 0.0, true);
+    }
+    check(lethalTest.isReturningHome(), "boss entered returningHome for lethal-clamp check");
+    MonsterAiBrain.AiEvent cooldownHit = lethalTest.applyDamage(attacker, 5000.0, now += 200L);
+    check(cooldownHit == null && !lethalTest.isDead() && Math.abs(lethalTest.hp() - 1.0) < 1e-6,
+        "lethal damage during leash cooldown clamps HP to 1.0 without killing returning boss");
+    for (int i = 0; i < 16; i++) {
+      lethalTest.tick(now += 100L, 1800.0, 0.0, true);
+    }
+    check(lethalTest.isReturningHome(), "boss is still returning home after 1500ms cooldown");
+    double hpAfterCooldown = lethalTest.hp();
+    MonsterAiBrain.AiEvent immuneHit = lethalTest.applyDamage(attacker, 500.0, now += 100L);
+    check(immuneHit == null && Math.abs(lethalTest.hp() - hpAfterCooldown) < 1e-6,
+        "damage after leash cooldown is completely ignored while returningHome");
+  }
+
+  private static void verifyReturnHomeSuppressesAndClearsThreat() {
+    MonsterAiBrain boss = new MonsterAiBrain(4308, MonsterAiBrain.Tier.BOSS, 0.0, 0.0, 1000.0, 0L);
+    long t = 0L;
+    int attacker = 7702;
+    int injectedAttacker = 7703;
+    boss.applyDamage(attacker, 50.0, t += 100L);
+    check(Math.abs(boss.threatOf(attacker) - 50.0) < 1e-6,
+        "normal engagement records attacker threat");
+    boss.tick(t += 250L, 1800.0, 0.0, true);
+    for (int i = 0; i < 80 && !boss.isReturningHome(); i++) {
+      boss.tick(t += 100L, 1800.0, 0.0, true);
+    }
+    check(boss.isReturningHome() && boss.threatOf(attacker) == 0.0,
+        "disengaging at leash boundary clears existing threat");
+
+    // Hits during leash cooldown and post-cooldown return must not add threat.
+    boss.applyDamage(attacker, 100.0, t += 200L);
+    check(boss.threatOf(attacker) == 0.0 && boss.threatTableSize() == 0,
+        "applyDamage during leash cooldown does not record threat");
+    for (int i = 0; i < 16; i++) {
+      boss.tick(t += 100L, 1800.0, 0.0, true);
+    }
+    boss.applyDamage(attacker, 100.0, t += 100L);
+    check(boss.threatOf(attacker) == 0.0 && boss.threatTableSize() == 0,
+        "applyDamage during post-cooldown returnHome does not record threat");
+
+    // Even if threat was injected directly before arriving home, completeReturnHomeReset clears it.
+    boss.addThreat(injectedAttacker, 250.0);
+    check(Math.abs(boss.threatOf(injectedAttacker) - 250.0) < 1e-6,
+        "direct addThreat populates threat table before home reset");
+    for (int i = 0; i < 100 && boss.isReturningHome(); i++) {
+      boss.tick(t += 100L, 1800.0, 0.0, true);
+    }
+    check(!boss.isReturningHome() && Math.abs(boss.hp() - 1000.0) < 1e-6,
+        "boss completed return-home full heal reset");
+    check(boss.threatOf(attacker) == 0.0 && boss.threatOf(injectedAttacker) == 0.0
+            && boss.threatTableSize() == 0 && boss.currentTargetSerial() == 0,
+        "completeReturnHomeReset clears threatTable and currentTargetSerial");
   }
 }
