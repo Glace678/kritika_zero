@@ -10,7 +10,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12FriendMentorService.MentorBinding;
@@ -41,12 +43,32 @@ final class MentorGraduation {
             milestone_id TEXT NOT NULL,
             binding_id INTEGER NOT NULL,
             claimed_at INTEGER NOT NULL,
+            mentor_account_id BIGINT,
             PRIMARY KEY (mentor_id, apprentice_id, milestone_id)
           )
           """);
       st.execute(
           "CREATE UNIQUE INDEX IF NOT EXISTS idx_p12_mentor_apprentice_milestone "
               + "ON p12_mentor_reward_claim(apprentice_id, milestone_id)");
+    }
+    ensureClaimAccountColumnAndIndex(conn);
+  }
+
+  private static void ensureClaimAccountColumnAndIndex(Connection conn) throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info(p12_mentor_reward_claim)")) {
+      while (rs.next()) {
+        cols.add(rs.getString("name"));
+      }
+    }
+    try (Statement st = conn.createStatement()) {
+      if (!cols.contains("mentor_account_id")) {
+        st.execute("ALTER TABLE p12_mentor_reward_claim ADD COLUMN mentor_account_id BIGINT");
+      }
+      st.execute(
+          "CREATE INDEX IF NOT EXISTS idx_p12_mentor_claim_account_time "
+              + "ON p12_mentor_reward_claim(mentor_account_id, claimed_at)");
     }
   }
 
@@ -194,16 +216,10 @@ final class MentorGraduation {
       }
     }
     long now = nowEpochSecond();
+    long mentorAccountId = queryCharacterAccountId(conn, b.mentorId());
     if (GRADUATION_MILESTONE_ID.equals(milestoneId)) {
       long windowStart = now - MENTOR_GRADUATION_WINDOW_SECONDS;
-      long recentClaims =
-          scalar(
-              conn,
-              "SELECT COUNT(*) FROM p12_mentor_reward_claim "
-                  + "WHERE mentor_id=? AND UPPER(milestone_id)=? AND claimed_at>?",
-              b.mentorId(),
-              GRADUATION_MILESTONE_ID,
-              windowStart);
+      long recentClaims = countRecentGraduations(conn, mentorAccountId, b.mentorId(), windowStart);
       if (recentClaims >= MAX_MENTOR_GRADUATIONS_PER_WINDOW) {
         throw new BusinessRejectionException("mentor_graduation_rate_limit_reached");
       }
@@ -212,13 +228,48 @@ final class MentorGraduation {
         exec(
             conn,
             "INSERT OR IGNORE INTO p12_mentor_reward_claim("
-                + "mentor_id,apprentice_id,milestone_id,binding_id,claimed_at) VALUES(?,?,?,?,?)",
+                + "mentor_id,apprentice_id,milestone_id,binding_id,claimed_at,mentor_account_id) "
+                + "VALUES(?,?,?,?,?,?)",
             b.mentorId(),
             b.apprenticeId(),
             milestoneId,
             b.bindingId(),
-            now);
+            now,
+            mentorAccountId > 0 ? mentorAccountId : null);
     return inserted == 1;
+  }
+
+  private static long countRecentGraduations(
+      Connection conn, long mentorAccountId, long mentorId, long windowStart) throws SQLException {
+    if (mentorAccountId > 0) {
+      return scalar(
+          conn,
+          "SELECT COUNT(*) FROM p12_mentor_reward_claim c "
+              + "LEFT JOIN game_character ch ON ch.id=c.mentor_id "
+              + "WHERE COALESCE(c.mentor_account_id, ch.account_id)=? "
+              + "AND UPPER(c.milestone_id)=? AND c.claimed_at>?",
+          mentorAccountId,
+          GRADUATION_MILESTONE_ID,
+          windowStart);
+    }
+    return scalar(
+        conn,
+        "SELECT COUNT(*) FROM p12_mentor_reward_claim "
+            + "WHERE mentor_id=? AND UPPER(milestone_id)=? AND claimed_at>?",
+        mentorId,
+        GRADUATION_MILESTONE_ID,
+        windowStart);
+  }
+
+  private static long queryCharacterAccountId(Connection conn, long characterId)
+      throws SQLException {
+    try (PreparedStatement ps =
+        conn.prepareStatement("SELECT account_id FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
   }
 
   private static void validateMentorPair(MentorBinding b) {

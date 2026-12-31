@@ -877,7 +877,9 @@ public final class ZenithSocialRegression {
       st.executeUpdate("UPDATE game_character SET level=65 WHERE id=101");
       st.executeUpdate("UPDATE p12_mentor_binding SET status='BROKEN' WHERE mentor_id=101 AND apprentice_id=102 AND status='ACTIVE'");
       st.executeUpdate("DELETE FROM p12_mentor_cooldown");
+      st.executeUpdate("DELETE FROM p12_mentor_penalty");
     }
+    java.time.Clock originalClock = P12FriendMentorService.clock;
     try {
       long aliceReg = number(expect(alice, P12FriendMentorService.OP_REGIST_MENTOR, mentorRegist(1, "AliceM", "Hi"), true), "OidRegist");
       byte[] applyAlice = new PacketWriter().u64(aliceReg).u64(101L).toByteArray();
@@ -899,6 +901,11 @@ public final class ZenithSocialRegression {
           "historical GRADUATED mentor binding must remain untouched");
       expect(bob, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Wind"), true);
 
+      // Block-breaking an ACTIVE binding imposes 24h penalty & cooldown; advance clock before re-binding
+      P12FriendMentorService.clock =
+          java.time.Clock.offset(
+              originalClock,
+              java.time.Duration.ofSeconds(P12FriendMentorService.UNBIND_COOLDOWN_SECONDS + 1L));
       long activeId2 = number(expect(bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAlice, true), "OidApply");
       expect(alice, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(activeId2).u8(1).toByteArray(), true);
       expect(alice, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
@@ -921,8 +928,11 @@ public final class ZenithSocialRegression {
       expect(alice, P12FriendMentorService.OP_DELETE_MENTOR,
           new PacketWriter().u64(aliceReg).u64(0L).toByteArray(), true);
     } finally {
+      P12FriendMentorService.clock = originalClock;
       try (Connection conn = db.open(); Statement st = conn.createStatement()) {
         st.executeUpdate("UPDATE game_character SET level=47 WHERE id=101");
+        st.executeUpdate("DELETE FROM p12_mentor_cooldown");
+        st.executeUpdate("DELETE FROM p12_mentor_penalty");
       }
     }
   }
