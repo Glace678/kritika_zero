@@ -358,12 +358,7 @@ public final class CraftingService {
       throws SQLException {
     EconomyTransaction.change(connection, "DELETE FROM equipment_instance_status WHERE instance_id=?", instanceId);
     EconomyTransaction.change(connection, "DELETE FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?", instanceId, owner);
-    if (TradeModels.tableExists(connection, "character_item_enchants")) {
-      EconomyTransaction.change(connection, "DELETE FROM character_item_enchants WHERE inventory_id=?", instanceId);
-    }
-    if (TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
-      EconomyTransaction.change(connection, "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?", owner, instanceId);
-    }
+    DisassembleService.cleanupExtendedAttributes(connection, owner, instanceId);
   }
 
   static List<RewardInventory.Removed> removeUnexpiredMaterials(
