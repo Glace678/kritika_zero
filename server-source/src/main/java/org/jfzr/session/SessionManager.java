@@ -234,7 +234,6 @@ public final class SessionManager {
       } catch (RuntimeException failure) {
         log.debug("Failed to close revoked session channel {}: {}", session.id(), failure.getMessage());
       }
->>>>>>> refs/remotes/pr/737
     }
   }
 

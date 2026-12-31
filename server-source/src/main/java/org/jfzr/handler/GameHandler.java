@@ -97,6 +97,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unroutedDetailLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter nonOwnerLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   static final int NOTICE_LIST_TAG = 960289610;
   static final int QUEST_STATE_FIELD_TAG = 57287;
   static final int QUEST_STATE_CONTAINER_TAG = 52878;
@@ -171,7 +173,18 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (!claimAccountSession(clientSession, packet)) {
         return;
       }
-      this.ctx.observeReturneeLogin(clientSession);
+      try {
+        this.ctx.observeReturneeLogin(clientSession);
+      } catch (RuntimeException failure) {
+        log.warn(
+            "[Game] returnee login observation failed session={} account={}",
+            sessionId(clientSession),
+            sessionAccount(clientSession),
+            failure);
+        clientSession.revoke();
+        closeChannelQuietly(clientSession);
+        return;
+      }
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
       closeChannelQuietly(clientSession);
       return;
@@ -769,7 +782,30 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   public void handleSlashOrGmCommand(Session session, String raw) {
-    if (session == null || raw == null || raw.isBlank()) {
+    if (session == null) {
+      return;
+    }
+    if (!ensureActiveOwner(session, "command", null)) {
+      return;
+    }
+    if (raw == null || raw.isBlank()) {
+      return;
+    }
+    if (session.characterId() <= 0) {
+      log.warn(
+          "[Game] blocked pre-character command session={} account={}",
+          session.id(),
+          session.account());
+      return;
+    }
+    if (session.gate() != null && session.gate().isOpen()) {
+      if (this.loadingGateLogLimiter.tryAcquire(
+          -1, System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+        log.warn(
+            "[Game] blocked command during loading gate session={} account={}",
+            session.id(),
+            session.account());
+      }
       return;
     }
     if (raw.trim().startsWith("/gm")) {
@@ -786,6 +822,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   private void handlePacket(Session session, Packet packet) {
+    if (!ensureActiveOwner(session, "packet", packet)) {
+      return;
+    }
     int op = packet.opcode();
     boolean solo = ctx.database().solo().enabled();
     boolean expansion =
@@ -815,20 +854,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   private boolean blockNonOwner(Session session, Packet packet, Target<GameHandler> target) {
-    if (session != null
-        && !session.isRevoked()
-        && !session.shutdownRequested()
-        && this.ctx.sessions().isActiveAccountOwner(session)) {
-      return false;
-    }
-    log.warn(
-        "[Game] blocked non-owner packet route={} op={} session={} account={}",
-        target.name(),
-        packet.opcodeHex(),
-        sessionId(session),
-        sessionAccount(session));
-    closeChannelQuietly(session);
-    return true;
+    return !ensureActiveOwner(session, target.name(), packet);
   }
 
   private boolean blockDuringLoading(Session session, Packet packet, Target<GameHandler> target) {
@@ -839,10 +865,33 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return false;
   }
 
+  private boolean ensureActiveOwner(Session session, String routeName, Packet packet) {
+    if (session != null
+        && !session.isRevoked()
+        && !session.shutdownRequested()
+        && this.ctx.sessions().isActiveAccountOwner(session)) {
+      return true;
+    }
+    int op = packet == null ? -1 : packet.opcode();
+    if (this.nonOwnerLogLimiter.tryAcquire(op, System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+      log.warn(
+          "[Game] blocked non-owner packet route={} op={} session={} account={}",
+          routeName,
+          packet == null ? "none" : packet.opcodeHex(),
+          sessionId(session),
+          sessionAccount(session));
+    }
+    if (session != null) {
+      session.revoke();
+      closeChannelQuietly(session);
+    }
+    return false;
+  }
+
   void dispatchTarget(
       Session session, Packet packet, Target<GameHandler> target, boolean solo) {
     int op = packet.opcode();
-    if (blockNonOwner(session, packet, target)) {
+    if (!ensureActiveOwner(session, target.name(), packet)) {
       return;
     }
     if (!OpcodeCatalog.isAllowedBeforeSecondPassword(op)
