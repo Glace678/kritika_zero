@@ -106,7 +106,7 @@ public final class StageWaveRuntime {
       // 已完成的扇区不因拾取、观察而再次超时；死亡限额和护送对象仍然有效。
       var graph = state.binding().definition();
       if (graph.fatalPlayerDeaths() > 0 || !graph.defendedObjects().isEmpty()) {
-        var reason = StageWaveEngine.failure(graph, sector, 0, room.metrics().deathCount(),
+        var reason = StageWaveEngine.failureWithoutDeadline(graph, room.metrics().deathCount(),
             combat.defeatedWaveNpcCounts(session));
         if (reason != StageWaveEngine.Reason.READY) {
           return Passage.RUN_CONDITION;
@@ -167,8 +167,12 @@ public final class StageWaveRuntime {
   private void refresh(Binding bound) {
     Set<String> retired = objects == null ? Set.of() : objects.scripted();
     var fronts = engine.fronts();
-    int totalLocations = bound.definition().sectors().get(bound.sector()).locations().size();
-    int remaining = Math.max(0, totalLocations - emittedLocations.size());
+    int remaining = 0;
+    for (var event : bound.definition().sectors().get(bound.sector()).locations()) {
+      if (event.users() == 1 && event.monsters() == 0 && !emittedLocations.contains(event.id())) {
+        remaining++;
+      }
+    }
     snapshot = new ClearSnapshot(bound, fronts, retired, objects != null && objects.waiting(fronts), remaining);
   }
 
