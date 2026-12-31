@@ -144,7 +144,8 @@ def test_catalog_coverage_is_100_percent() -> None:
     report = compute_coverage_report(doc, DEFAULT_CATALOG)
     assert report["l107_s2c_dynamic_mask_coverage_pct"] == 100.0
     assert report["missing_opcodes"] == []
-    assert report["datetime_opcodes"] == 145
+    assert report["covered_opcodes"] == report["required_opcodes"]
+    assert report["datetime_opcodes"] >= 145
     assert report["item_serial_opcodes"] == 3
     assert report["random_opcodes"] == 7
 

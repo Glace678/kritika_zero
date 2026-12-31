@@ -2,9 +2,9 @@
   "schema_version": "l107.mask_rules.v1",
   "source_catalog": "server-source/src/main/resources/p12_s2c_catalog.tsv",
   "summary": {
-    "total_rules": 213,
-    "catalog_datetime_opcodes": 145,
-    "catalog_datetime_fields": 205,
+    "total_rules": 214,
+    "catalog_datetime_opcodes": 146,
+    "catalog_datetime_fields": 207,
     "catalog_item_serial_opcodes": 3,
     "catalog_random_opcodes": 7
   },
@@ -146,6 +146,23 @@
       },
       "action": "zero",
       "reason": "p12_s2c_catalog.tsv GetAttachments.BlockExpiration (date_time, type16=30425)"
+    },
+    {
+      "rule_id": "cat_0x07F6_dt_LastUpdateDate_25232",
+      "direction": "S2C",
+      "opcode_id": 2038,
+      "opcode_hex": "0x07F6",
+      "message_name": "RequestFriendInfos",
+      "kind": "datetime_tag",
+      "tag16": 25232,
+      "type16": 30425,
+      "required": false,
+      "guard": {
+        "type": "apple_datetime_u64",
+        "allow_zero": true
+      },
+      "action": "zero",
+      "reason": "p12_s2c_catalog.tsv RequestFriendInfos.LastUpdateDate (date_time, type16=30425)"
     },
     {
       "rule_id": "cat_0x082B_dt_BlockExpiration_38047",
