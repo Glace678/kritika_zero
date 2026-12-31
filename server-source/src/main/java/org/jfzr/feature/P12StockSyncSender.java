@@ -28,6 +28,7 @@ final class P12StockSyncSender {
     private boolean cashDirty;
     private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
+    private P12EventRewardSupport.TargetInventorySync targetAcquiredItems;
     private CharacterProgressionDao.Change progressionChange;
     private P12StockSaveBridge.VillageTravelSync villageTravel;
     private long equipStatusRefreshTargetId;
@@ -56,6 +57,12 @@ final class P12StockSyncSender {
           }
         }
       }
+      if (overrides.get(P12EventRewardSupport.TARGET_STOCK_ITEMS_SYNC_KEY)
+          instanceof P12EventRewardSupport.TargetInventorySync targetSync
+          && targetSync.targetOwner() > 0L
+          && !targetSync.changes().isEmpty()) {
+        targetAcquiredItems = targetSync;
+      }
       if (overrides.get(P12StockSaveBridge.PROGRESSION_SYNC_KEY)
           instanceof CharacterProgressionDao.Change change
           && change.applied()) {
@@ -81,6 +88,9 @@ final class P12StockSyncSender {
       if (!acquiredItems.isEmpty()) {
         P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
       }
+      if (targetAcquiredItems != null && context != null) {
+        syncTargetOnlineInventory(context, clientSession, targetAcquiredItems);
+      }
       if (progressionChange != null && clientSession.characterId() > 0) {
         ProgressionSync.publish(context, clientSession, progressionChange);
       }
@@ -91,6 +101,25 @@ final class P12StockSyncSender {
       if (villageTravel != null && context != null && clientSession != null) {
         TownTravelSync.completeVillageTravel(
             context, clientSession, villageTravel.targetVillage(), villageTravel.startingSector());
+      }
+    }
+  }
+
+  private static void syncTargetOnlineInventory(
+      GameContext context,
+      Session senderSession,
+      P12EventRewardSupport.TargetInventorySync sync) {
+    if (context.sessions() == null) {
+      return;
+    }
+    for (Session candidate : context.sessions().all()) {
+      if (candidate == null || candidate == senderSession || candidate.isRevoked()) {
+        continue;
+      }
+      var channel = candidate.channel();
+      if (candidate.characterId() == sync.targetOwner() && channel != null && channel.isActive()) {
+        P12WaveHandlers.syncStockAssets(context, candidate, false, sync.changes());
+        return;
       }
     }
   }

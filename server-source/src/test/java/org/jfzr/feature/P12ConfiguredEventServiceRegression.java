@@ -19,6 +19,9 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -104,12 +107,16 @@ public final class P12ConfiguredEventServiceRegression {
     exec(db, "CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
     exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL)");
     exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, option_choice TEXT, UNIQUE(character_id, tab, slot_index))");
+    exec(db, "CREATE TABLE p12_friend_relation(character_id INTEGER NOT NULL, target_name TEXT NOT NULL, relation_type TEXT NOT NULL, memo TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, target_name, relation_type))");
     exec(db, "INSERT INTO account(id,login,banned) VALUES(1001,'Alice',0),(1002,'Bob',0),(1003,'Charlie',0)");
     exec(db, "INSERT INTO game_character(id,account_id,name,level,gold,dia,delete_at,updated_at) VALUES"
         + "(101,1001,'AliceMain',40,10000,0,NULL,'2026-04-01 00:00:00'),"
         + "(104,1001,'AliceAlt',35,5000,0,NULL,'2026-04-01 00:00:00'),"
         + "(102,1002,'BobMain',35,5000,0,NULL,'2026-04-01 00:00:00'),"
         + "(103,1003,'CharlieFull',30,5000,0,NULL,'2026-04-01 00:00:00')");
+    exec(db, "INSERT INTO p12_friend_relation VALUES"
+        + "(101,'BobMain','FRIEND','',1),(102,'AliceMain','FRIEND','',1),"
+        + "(102,'CharlieFull','FRIEND','',1),(103,'BobMain','FRIEND','',1)");
     exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
     exec(db, "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
     exec(db, "INSERT INTO ItemInfo VALUES(5, 'Event_Bind_EnhanceStone', 'CONSUME_TAB', 99, 5, 'MIDDLE', 0.0)");
@@ -368,6 +375,147 @@ public final class P12ConfiguredEventServiceRegression {
     check(((Number) disabled.get("Result")).intValue() != 0, "0x1E9B disabled event rejected");
   }
 
+  private static void testPresentReadyHardening(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
+
+    exec(db, "INSERT INTO account(id,login,banned) VALUES"
+        + "(1004,'FarmerAcct',0),(1005,'FriendA',0),(1006,'FriendB',0),"
+        + "(1007,'RecipientAcct',0),(1008,'StrangerAcct',0),(1009,'RaceAcct',0)");
+    exec(db, "INSERT INTO game_character(id,account_id,name,level,gold,dia,delete_at,updated_at) VALUES"
+        + "(111,1004,'FarmLv1A',1,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(112,1004,'FarmLv1B',1,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(113,1004,'FarmLv1C',1,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(114,1004,'FarmLv1D',1,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(115,1004,'FarmMain',40,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(116,1005,'FriendAChar',40,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(117,1006,'FriendBChar',40,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(118,1007,'TargetHero',40,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(119,1008,'StrangerChar',40,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(120,1009,'RaceCharA',40,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(121,1009,'RaceCharB',40,1000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(122,1009,'RaceTarget',40,1000,0,NULL,'2026-04-01 00:00:00')");
+    exec(db, "INSERT INTO p12_friend_relation VALUES"
+        + "(116,'TargetHero','FRIEND','',1),(118,'FriendAChar','FRIEND','',1),"
+        + "(117,'TargetHero','FRIEND','',1),(118,'FriendBChar','FRIEND','',1)");
+
+    // 1. Lv1 split-request tier cap: daily total cap is 1; second requestedCount=1 rejected.
+    Session farmLv1A = makeSession(111, 1004L, "FarmerAcct");
+    byte[] toFarmMain1 = new PacketWriter().u64(115L).u32(1).toByteArray();
+    Map<String, Object> lv1First = dispatchAndDecode(
+        db, farmLv1A, P12EventSessionService.OP_EVENT_PRESENT_READY, toFarmMain1);
+    check(((Number) lv1First.get("Result")).intValue() == 0
+        && ((Number) lv1First.get("ReceiveCount")).intValue() == 1,
+        "0x1E9B Lv1 first request grants 1");
+    Map<String, Object> lv1Second = dispatchAndDecode(
+        db, farmLv1A, P12EventSessionService.OP_EVENT_PRESENT_READY, toFarmMain1);
+    check(((Number) lv1Second.get("Result")).intValue() != 0,
+        "0x1E9B Lv1 second split request rejected by daily tier cap");
+
+    // 2. Same-account multi-alt farming cap: 3 alts succeed (1 each), 4th alt rejected by account/recipient cap 3.
+    Session farmLv1B = makeSession(112, 1004L, "FarmerAcct");
+    Session farmLv1C = makeSession(113, 1004L, "FarmerAcct");
+    Session farmLv1D = makeSession(114, 1004L, "FarmerAcct");
+    check(((Number) dispatchAndDecode(db, farmLv1B, P12EventSessionService.OP_EVENT_PRESENT_READY, toFarmMain1).get("Result")).intValue() == 0,
+        "0x1E9B alt B grants 1 (total 2)");
+    check(((Number) dispatchAndDecode(db, farmLv1C, P12EventSessionService.OP_EVENT_PRESENT_READY, toFarmMain1).get("Result")).intValue() == 0,
+        "0x1E9B alt C grants 1 (total 3)");
+    check(((Number) dispatchAndDecode(db, farmLv1D, P12EventSessionService.OP_EVENT_PRESENT_READY, toFarmMain1).get("Result")).intValue() != 0,
+        "0x1E9B alt D rejected at account/recipient daily cap 3");
+    check(invTotal(db, 115) == 3, "0x1E9B FarmMain received strictly 3 items");
+
+    // 3. Multi-account friends to same recipient: recipient daily cap 3 enforced across distinct accounts.
+    Session friendA = makeSession(116, 1005L, "FriendA");
+    Session friendB = makeSession(117, 1006L, "FriendB");
+    Map<String, Object> friendAReply = dispatchAndDecode(
+        db, friendA, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(118L).u32(2).toByteArray());
+    check(((Number) friendAReply.get("Result")).intValue() == 0
+        && ((Number) friendAReply.get("ReceiveCount")).intValue() == 2,
+        "0x1E9B FriendA grants 2 to TargetHero");
+    // Direct service call verifies TARGET_STOCK_ITEMS_SYNC_KEY is emitted for cross-character online sync.
+    Map<String, Object> syncOverrides = new LinkedHashMap<>();
+    P12ConfiguredEventService.defaultInstance().handlePresentReady(
+        dao,
+        117,
+        new Packet(P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(118L).u32(3).toByteArray()),
+        syncOverrides);
+    check(((Number) syncOverrides.get("ReceiveCount")).intValue() == 1,
+        "0x1E9B FriendB clamped to remaining recipient cap 1");
+    Object targetSyncObj = syncOverrides.get(P12EventRewardSupport.TARGET_STOCK_ITEMS_SYNC_KEY);
+    check(targetSyncObj instanceof P12EventRewardSupport.TargetInventorySync targetSync
+        && targetSync.targetOwner() == 118L
+        && !targetSync.changes().isEmpty(),
+        "0x1E9B cross-character gift emits target online inventory sync payload");
+    Map<String, Object> friendBExtra = dispatchAndDecode(
+        db, friendB, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(118L).u32(1).toByteArray());
+    check(((Number) friendBExtra.get("Result")).intValue() != 0,
+        "0x1E9B recipient daily cap 3 blocks further gifts");
+    check(invTotal(db, 118) == 3, "0x1E9B TargetHero total received strictly 3");
+
+    // 4. Stranger injection blocked (including one-way non-reciprocal friend and blocked friend).
+    Session stranger = makeSession(119, 1008L, "StrangerAcct");
+    long targetBeforeStranger = invTotal(db, 118);
+    Map<String, Object> strangerReply = dispatchAndDecode(
+        db, stranger, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(118L).u32(1).toByteArray());
+    check(((Number) strangerReply.get("Result")).intValue() != 0, "0x1E9B stranger injection rejected");
+    exec(db, "INSERT INTO p12_friend_relation VALUES(119,'TargetHero','FRIEND','',1)");
+    Map<String, Object> oneWayReply = dispatchAndDecode(
+        db, stranger, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(118L).u32(1).toByteArray());
+    check(((Number) oneWayReply.get("Result")).intValue() != 0, "0x1E9B one-way friend rejected");
+    exec(db, "INSERT INTO p12_friend_relation VALUES(118,'StrangerChar','FRIEND','',1),(118,'StrangerChar','BLOCKED','',1)");
+    Map<String, Object> blockedReply = dispatchAndDecode(
+        db, stranger, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(118L).u32(1).toByteArray());
+    check(((Number) blockedReply.get("Result")).intValue() != 0, "0x1E9B blocked friend rejected");
+    check(invTotal(db, 118) == targetBeforeStranger, "0x1E9B stranger/blocked left target inventory unchanged");
+    check(queryLong(db, "SELECT count(*) FROM p12_event_reward_ledger WHERE character_id=119") == 0,
+        "0x1E9B stranger/blocked wrote 0 ledger rows");
+
+    // 4b. Same-account daily cap across distinct recipients (AliceAlt 104 blocked after AliceMain 101 sent 3).
+    Session aliceAlt = makeSession(104, 1001L, "Alice");
+    Map<String, Object> altAcrossRecipients = dispatchAndDecode(
+        db, aliceAlt, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(104L).u32(1).toByteArray());
+    check(((Number) altAcrossRecipients.get("Result")).intValue() != 0,
+        "0x1E9B same-account alt rejected across different recipients after account cap 3");
+
+    // 5. Concurrent replay across 8 threads (two same-account senders targeting RaceTarget 122).
+    Session raceA = makeSession(120, 1009L, "RaceAcct");
+    Session raceB = makeSession(121, 1009L, "RaceAcct");
+    int threads = 8;
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    var pool = Executors.newFixedThreadPool(threads);
+    try {
+      List<Future<Integer>> futures = new ArrayList<>();
+      for (int i = 0; i < threads; i++) {
+        Session actor = (i % 2 == 0) ? raceA : raceB;
+        futures.add(pool.submit(() -> {
+          ready.countDown();
+          start.await();
+          Map<String, Object> res = dispatchAndDecode(
+              db, actor, P12EventSessionService.OP_EVENT_PRESENT_READY,
+              new PacketWriter().u64(122L).u32(2).toByteArray());
+          return ((Number) res.get("Result")).intValue() == 0
+              ? ((Number) res.get("ReceiveCount")).intValue()
+              : 0;
+        }));
+      }
+      ready.await();
+      start.countDown();
+      int totalGranted = 0;
+      for (Future<Integer> future : futures) {
+        totalGranted += future.get();
+      }
+      check(totalGranted == 3, "0x1E9B concurrent total ReceiveCount == 3, got " + totalGranted);
+      check(invTotal(db, 122) == 3, "0x1E9B concurrent RaceTarget inventory == 3");
+      check(queryLong(db, "SELECT COALESCE(SUM(reward_qty),0) FROM p12_event_reward_ledger WHERE recipient_oid=122") == 3,
+          "0x1E9B concurrent ledger total == 3");
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
   private static void testFatigueEventReadOnly(Database db) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
     Instant beforeCut = Instant.parse("2026-04-01T21:59:59Z"); // 2026-04-02 05:59:59 CST
@@ -450,6 +598,7 @@ public final class P12ConfiguredEventServiceRegression {
         testSchoolAttendance(db);
         testLuckyDraw(db);
         testPresentReady(db);
+        testPresentReadyHardening(db);
         testFatigueEventReadOnly(db);
         P12WaveRouter.flushBatchEngine(db);
         check(P12WaveRouter.batchEngineFor(db).errors() == 0L, "batchEngine errors()==0");

@@ -19,11 +19,17 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.social.community.FriendLedger;
 
 /** Shared schema, config-window, daily-quota, and real inventory/gold helpers for P12 events. */
 final class P12EventRewardSupport {
   static final String STATUS_GRANTED = "GRANTED";
   static final String DEFAULT_REWARD_ITEM = "Event_Bind_EnhanceStone";
+  static final String TARGET_STOCK_ITEMS_SYNC_KEY = "_p12TargetStockItemsSync";
+
+  record TargetInventorySync(long targetOwner, List<FeatureDb.InventoryChange> changes) {}
+
+  record PresentParticipant(long characterId, long accountId, String name, int level) {}
 
   private static final String DDL_SCHOOL_ATTENDANCE = """
       CREATE TABLE IF NOT EXISTS p14_school_attendance(
@@ -109,13 +115,13 @@ final class P12EventRewardSupport {
   }
 
   static int loadDailyPlayCount(
-      Connection connection, int characterId, String eventKey, String businessDay)
+      Connection connection, long entityId, String eventKey, String businessDay)
       throws SQLException {
     String sql =
         "SELECT play_count FROM p12_event_daily_participation "
             + "WHERE character_id = ? AND event_key = ? AND business_day = ?";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setInt(1, characterId);
+      stmt.setLong(1, entityId);
       stmt.setString(2, eventKey);
       stmt.setString(3, businessDay);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -126,7 +132,7 @@ final class P12EventRewardSupport {
 
   static boolean consumeDailyQuota(
       Connection connection,
-      int characterId,
+      long entityId,
       String eventKey,
       String businessDay,
       int amount,
@@ -137,7 +143,7 @@ final class P12EventRewardSupport {
       return false;
     }
     try (PreparedStatement stmt = connection.prepareStatement(SQL_DAILY_CONSUME)) {
-      stmt.setInt(1, characterId);
+      stmt.setLong(1, entityId);
       stmt.setString(2, eventKey);
       stmt.setString(3, businessDay);
       stmt.setInt(4, amount);
@@ -175,16 +181,127 @@ final class P12EventRewardSupport {
     return P12EventRewardBridge.hasStockCharacter(connection, ownerId);
   }
 
-  static int readCharacterLevel(Connection connection, int characterId) throws SQLException {
-    if (!TradeModels.tableExists(connection, "game_character")
-        || !TradeModels.columnExists(connection, "game_character", "level")) {
-      return 0;
+  static PresentParticipant loadActivePresentParticipant(Connection connection, long characterId)
+      throws SQLException {
+    if (characterId <= 0L
+        || !TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.columnExists(connection, "game_character", "account_id")) {
+      throw new BusinessRejectionException("present participant schema unavailable");
+    }
+    String nameExpr = TradeModels.columnExists(connection, "game_character", "name") ? "name" : "''";
+    String levelExpr = TradeModels.columnExists(connection, "game_character", "level") ? "level" : "0";
+    String deleteFilter =
+        TradeModels.columnExists(connection, "game_character", "delete_at")
+            ? " AND delete_at IS NULL"
+            : "";
+    String sql =
+        "SELECT account_id, " + nameExpr + ", " + levelExpr
+            + " FROM game_character WHERE id = ?" + deleteFilter + " LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("present participant unavailable: " + characterId);
+        }
+        long accountId = rows.getLong(1);
+        String name = rows.getString(2);
+        int level = Math.max(0, rows.getInt(3));
+        if (accountId <= 0L) {
+          throw new BusinessRejectionException("present participant missing account: " + characterId);
+        }
+        requireAccountNotBanned(connection, accountId);
+        return new PresentParticipant(characterId, accountId, name == null ? "" : name, level);
+      }
+    }
+  }
+
+  private static void requireAccountNotBanned(Connection connection, long accountId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "account")
+        || !TradeModels.columnExists(connection, "account", "banned")) {
+      return;
     }
     try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT level FROM game_character WHERE id = ? LIMIT 1")) {
-      stmt.setInt(1, characterId);
+        connection.prepareStatement("SELECT banned FROM account WHERE id = ? LIMIT 1")) {
+      stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next() ? Math.max(0, rows.getInt(1)) : 0;
+        if (!rows.next() || rows.getInt(1) != 0) {
+          throw new BusinessRejectionException("present participant account unavailable");
+        }
+      }
+    }
+  }
+
+  static void requireValidPresentRelation(
+      Connection connection, PresentParticipant sender, PresentParticipant target)
+      throws SQLException {
+    if (sender.characterId() == target.characterId() || sender.accountId() == target.accountId()) {
+      return;
+    }
+    boolean hasFriendTable =
+        TradeModels.tableExists(connection, "p12_friend_relation")
+            && TradeModels.columnExists(connection, "game_character", "name");
+    if (hasFriendTable
+        && FriendLedger.isBlockedBetweenAccounts(
+            connection, sender.accountId(), target.accountId())) {
+      throw new BusinessRejectionException("present recipient blocked");
+    }
+    if (isReciprocalFriend(connection, hasFriendTable, sender, target)
+        || isReciprocalBestFriend(connection, sender, target)) {
+      return;
+    }
+    throw new BusinessRejectionException("present recipient must be same account or friend");
+  }
+
+  private static boolean isReciprocalFriend(
+      Connection connection,
+      boolean hasFriendTable,
+      PresentParticipant sender,
+      PresentParticipant target)
+      throws SQLException {
+    if (!hasFriendTable || sender.name().isBlank() || target.name().isBlank()) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM p12_friend_relation me "
+            + "JOIN p12_friend_relation peer "
+            + "  ON peer.character_id = ? AND peer.target_name = ? AND peer.relation_type = 'FRIEND' "
+            + "WHERE me.character_id = ? AND me.target_name = ? AND me.relation_type = 'FRIEND' "
+            + "LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, target.characterId());
+      stmt.setString(2, sender.name());
+      stmt.setLong(3, sender.characterId());
+      stmt.setString(4, target.name());
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean isReciprocalBestFriend(
+      Connection connection, PresentParticipant sender, PresentParticipant target)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_best_friend_relation")
+        || !TradeModels.tableExists(connection, "account")
+        || !TradeModels.columnExists(connection, "account", "login")) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM p12_best_friend_relation me "
+            + "JOIN game_character meCh ON meCh.id = me.character_id "
+            + "JOIN account targetAcc ON targetAcc.id = ? AND me.target_login = targetAcc.login "
+            + "JOIN p12_best_friend_relation peer ON 1 = 1 "
+            + "JOIN game_character peerCh ON peerCh.id = peer.character_id AND peerCh.account_id = ? "
+            + "JOIN account senderAcc ON senderAcc.id = ? AND peer.target_login = senderAcc.login "
+            + "WHERE meCh.account_id = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, target.accountId());
+      stmt.setLong(2, target.accountId());
+      stmt.setLong(3, sender.accountId());
+      stmt.setLong(4, sender.accountId());
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
       }
     }
   }

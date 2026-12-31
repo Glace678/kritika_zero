@@ -30,6 +30,8 @@ public final class P12ConfiguredEventService {
   public static final String SCHOOL_DEFAULT_KEY = "school:default";
   public static final String LUCKY_DRAW_KEY_PREFIX = "lucky_draw:";
   public static final String PRESENT_READY_EVENT_KEY = "event_present_ready";
+  public static final String PRESENT_READY_ACCOUNT_KEY = "event_present_ready:acct";
+  public static final String PRESENT_READY_RECIPIENT_KEY = "event_present_ready:recv";
 
   private static final int MAX_CLIENT_REQUEST_COUNT = 5;
   private static final int DEFAULT_LUCKY_DRAW_DAILY_LIMIT = 3;
@@ -163,6 +165,11 @@ public final class P12ConfiguredEventService {
     overrides.put("ReceiveCount", outcome.receiveCount());
     if (outcome.targetOwner() == characterId) {
       P12EventRewardSupport.applyStockSyncOverrides(overrides, outcome.changes(), false);
+    } else if (!outcome.changes().isEmpty()) {
+      overrides.put(
+          P12EventRewardSupport.TARGET_STOCK_ITEMS_SYNC_KEY,
+          new P12EventRewardSupport.TargetInventorySync(
+              outcome.targetOwner(), List.copyOf(outcome.changes())));
     }
   }
 
@@ -312,29 +319,94 @@ public final class P12ConfiguredEventService {
     require(
         P12EventConfigStore.isEventActiveInTx(connection, PRESENT_READY_EVENT_KEY, nowMillis),
         "present ready event inactive");
-    int usedToday =
+    P12EventRewardSupport.PresentParticipant sender =
+        P12EventRewardSupport.loadActivePresentParticipant(connection, characterId);
+    long targetOwner = recipientOid > 0L ? recipientOid : characterId;
+    P12EventRewardSupport.PresentParticipant target =
+        targetOwner == characterId
+            ? sender
+            : P12EventRewardSupport.loadActivePresentParticipant(connection, targetOwner);
+    P12EventRewardSupport.requireValidPresentRelation(connection, sender, target);
+    int senderDailyCap = resolvePresentTierCap(sender.level());
+    int grantCount =
+        resolvePresentGrantCount(
+            connection, sender, targetOwner, requestedCount, senderDailyCap, businessDay);
+    consumePresentQuotasInTx(
+        connection, sender, targetOwner, businessDay, grantCount, senderDailyCap, nowMillis);
+    P12EventRewardSupport.incrementProgress(
+        connection, characterId, PRESENT_READY_EVENT_KEY, grantCount, nowMillis);
+    return deliverPresentRewardInTx(
+        connection, characterId, recipientOid, targetOwner, grantCount, nowMillis);
+  }
+
+  private int resolvePresentGrantCount(
+      Connection connection,
+      P12EventRewardSupport.PresentParticipant sender,
+      long targetOwner,
+      int requestedCount,
+      int senderDailyCap,
+      String businessDay)
+      throws SQLException {
+    int senderUsed =
         P12EventRewardSupport.loadDailyPlayCount(
-            connection, characterId, PRESENT_READY_EVENT_KEY, businessDay);
-    int remaining = Math.max(0, DEFAULT_PRESENT_DAILY_LIMIT - usedToday);
-    require(remaining > 0, "daily event limit reached");
-    int tierCap = resolvePresentTierCap(connection, characterId);
-    int grantCount = Math.min(requestedCount, Math.min(remaining, tierCap));
+            connection, sender.characterId(), PRESENT_READY_EVENT_KEY, businessDay);
+    int senderRemaining = Math.max(0, senderDailyCap - senderUsed);
+    require(senderRemaining > 0, "daily event limit reached");
+    int accountUsed =
+        P12EventRewardSupport.loadDailyPlayCount(
+            connection, sender.accountId(), PRESENT_READY_ACCOUNT_KEY, businessDay);
+    int accountRemaining = Math.max(0, DEFAULT_PRESENT_DAILY_LIMIT - accountUsed);
+    require(accountRemaining > 0, "daily account present limit reached");
+    int recipientUsed =
+        P12EventRewardSupport.loadDailyPlayCount(
+            connection, targetOwner, PRESENT_READY_RECIPIENT_KEY, businessDay);
+    int recipientRemaining = Math.max(0, DEFAULT_PRESENT_DAILY_LIMIT - recipientUsed);
+    require(recipientRemaining > 0, "daily recipient present limit reached");
+    int cap = Math.min(senderRemaining, Math.min(accountRemaining, recipientRemaining));
+    int grantCount = Math.min(requestedCount, cap);
     require(grantCount > 0, "no claimable present tier");
+    return grantCount;
+  }
+
+  private void consumePresentQuotasInTx(
+      Connection connection,
+      P12EventRewardSupport.PresentParticipant sender,
+      long targetOwner,
+      String businessDay,
+      int grantCount,
+      int senderDailyCap,
+      long nowMillis)
+      throws SQLException {
     require(
         P12EventRewardSupport.consumeDailyQuota(
             connection,
-            characterId,
+            sender.characterId(),
             PRESENT_READY_EVENT_KEY,
+            businessDay,
+            grantCount,
+            senderDailyCap,
+            nowMillis),
+        "daily event limit reached");
+    require(
+        P12EventRewardSupport.consumeDailyQuota(
+            connection,
+            sender.accountId(),
+            PRESENT_READY_ACCOUNT_KEY,
             businessDay,
             grantCount,
             DEFAULT_PRESENT_DAILY_LIMIT,
             nowMillis),
-        "daily event limit reached");
-    P12EventRewardSupport.incrementProgress(
-        connection, characterId, PRESENT_READY_EVENT_KEY, grantCount, nowMillis);
-    long targetOwner = recipientOid > 0L ? recipientOid : characterId;
-    return deliverPresentRewardInTx(
-        connection, characterId, recipientOid, targetOwner, grantCount, nowMillis);
+        "daily account present limit reached");
+    require(
+        P12EventRewardSupport.consumeDailyQuota(
+            connection,
+            targetOwner,
+            PRESENT_READY_RECIPIENT_KEY,
+            businessDay,
+            grantCount,
+            DEFAULT_PRESENT_DAILY_LIMIT,
+            nowMillis),
+        "daily recipient present limit reached");
   }
 
   private PresentOutcome deliverPresentRewardInTx(
@@ -362,8 +434,7 @@ public final class P12ConfiguredEventService {
     return new PresentOutcome(grantCount, changes, targetOwner);
   }
 
-  private int resolvePresentTierCap(Connection connection, int characterId) throws SQLException {
-    int level = P12EventRewardSupport.readCharacterLevel(connection, characterId);
+  private int resolvePresentTierCap(int level) {
     if (level <= 0) {
       return DEFAULT_PRESENT_DAILY_LIMIT;
     }

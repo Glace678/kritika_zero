@@ -169,6 +169,14 @@ final class P12EventDailyLimitProof {
         "present ready consumes daily quota cap of 3");
     need(!isSuccess(dispatchReply(db, heroA, P12EventSessionService.OP_EVENT_PRESENT_READY, validPresent)),
         "second present ready on same business day must be rejected");
+    Session heroB = actor(602, 501L, "UtcTester");
+    byte[] altPresent = new PacketWriter().u64(601L).u32(1).toByteArray();
+    need(!isSuccess(dispatchReply(db, heroB, P12EventSessionService.OP_EVENT_PRESENT_READY, altPresent)),
+        "same-account alt must be rejected after account daily present quota is exhausted");
+    Session heroC = actor(603, 502L, "RaceTester");
+    byte[] strangerPresent = new PacketWriter().u64(602L).u32(1).toByteArray();
+    need(!isSuccess(dispatchReply(db, heroC, P12EventSessionService.OP_EVENT_PRESENT_READY, strangerPresent)),
+        "stranger present ready to non-friend different account must be rejected");
   }
 
   private static void verifyConcurrentAttendRoulette(Database db) throws Exception {
