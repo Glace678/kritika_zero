@@ -1356,14 +1356,6 @@ public final class P12FriendMentorService {
     overrides.put(listField, payload);
   }
 
-  private static void fillPageOverrides(Map<String, Object> overrides, PageResult<Long> page) {
-    overrides.put("Page", page.page());
-    overrides.put("PageSize", page.pageSize());
-    overrides.put("TotalPageCount", page.totalPages());
-    overrides.put("TotalCount", page.totalCount());
-    overrides.put("ResultIds", page.items());
-  }
-
   static int exec(Connection conn, String sql, Object... args) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       for (int i = 0; i < args.length; i++) {
@@ -1385,11 +1377,5 @@ public final class P12FriendMentorService {
         return rs.getLong(1);
       }
     }
-  }
-
-  static long readLongAt(byte[] body, int offset) {
-    long lo = Integer.toUnsignedLong(P12WireDecoders.readIntAt(body, offset));
-    long hi = Integer.toUnsignedLong(P12WireDecoders.readIntAt(body, offset + 4));
-    return lo | (hi << 32);
   }
 }

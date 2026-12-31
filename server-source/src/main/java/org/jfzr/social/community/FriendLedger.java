@@ -340,7 +340,7 @@ public final class FriendLedger {
     String sql = """
         UPDATE p12_mentor_binding
         SET status='BROKEN', updated_at=?
-        WHERE status IN ('PENDING','ACTIVE','BREAK_PENDING')
+        WHERE status IN ('PENDING','ACTIVE')
           AND (
             (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
               AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
