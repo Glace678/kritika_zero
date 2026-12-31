@@ -85,6 +85,26 @@ public final class L014HiddenAchievementConcurrencyTest {
             + ", 0, 'GeneralInfo_CN.xml')");
     exec(
         db,
+        "CREATE TABLE quest_title_definition("
+            + "title_id TEXT PRIMARY KEY,"
+            + "definition_xml TEXT NOT NULL)");
+    String permXml =
+        "<item><Status type=\"associative_array\">"
+            + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"50\"/></item>"
+            + "</Status></item>";
+    for (String titleId :
+        List.of("TitleB_4_6", "TitleB_5_1", "TitleB_6_1", "ACBind_Title_Rare_OBT7")) {
+      try (Connection conn = db.open();
+          var ps =
+              conn.prepareStatement(
+                  "INSERT INTO quest_title_definition(title_id, definition_xml) VALUES(?,?)")) {
+        ps.setString(1, titleId);
+        ps.setString(2, permXml);
+        ps.executeUpdate();
+      }
+    }
+    exec(
+        db,
         "CREATE TABLE character_quest_title("
             + "oid INTEGER PRIMARY KEY AUTOINCREMENT,"
             + "character_id INTEGER NOT NULL,"

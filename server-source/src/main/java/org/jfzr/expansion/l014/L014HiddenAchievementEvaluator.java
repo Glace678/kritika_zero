@@ -1,10 +1,11 @@
 // 【模块职责】接收服务端权威副本结算、图鉴变更与活动窗口事件，判定隐藏成就并驱动原子发奖与帧生成。
 // 【上游入口与下游输出】上游为副本权威结算/图鉴/活动调度入口；下游调用 L014HiddenAchievementLedger 落库及 L014TitleSubGroupNotifier 出帧。
-// 【线程模型与不变量】无共享可变状态，线程安全；严禁消费客户端自报战斗指标，绝版称号逾期无 GM 审计必拒绝。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整事件边界或校验规则后运行 L014HiddenAchievementConcurrencyTest 验证反作弊拦截。
+// 【线程模型与不变量】无共享可变状态，线程安全；严禁消费客户端自报战斗指标或调用方时间戳，纪念活动窗口与到期计算强制以服务端权威 Clock 为准。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整事件边界或校验规则后运行 L014HiddenAchievementConcurrencyTest 与 L014HiddenAchievementAndSubGroupTest。
 
 package org.jfzr.expansion.l014;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -88,17 +89,31 @@ public final class L014HiddenAchievementEvaluator {
   }
 
   private final L014HiddenAchievementCatalog catalog;
+  private final Clock clock;
 
   public L014HiddenAchievementEvaluator() {
-    this(L014HiddenAchievementCatalog.loadDefault());
+    this(L014HiddenAchievementCatalog.loadDefault(), Clock.systemUTC());
   }
 
   public L014HiddenAchievementEvaluator(L014HiddenAchievementCatalog catalog) {
+    this(catalog, Clock.systemUTC());
+  }
+
+  public L014HiddenAchievementEvaluator(Clock clock) {
+    this(L014HiddenAchievementCatalog.loadDefault(), clock);
+  }
+
+  public L014HiddenAchievementEvaluator(L014HiddenAchievementCatalog catalog, Clock clock) {
     this.catalog = Objects.requireNonNull(catalog, "catalog");
+    this.clock = Objects.requireNonNull(clock, "clock");
   }
 
   public L014HiddenAchievementCatalog catalog() {
     return catalog;
+  }
+
+  public Clock clock() {
+    return clock;
   }
 
   public EvaluationOutcome onAuthoritativeStageClear(
@@ -112,7 +127,8 @@ public final class L014HiddenAchievementEvaluator {
         matched.add(rule);
       }
     }
-    return commitAndNotify(db, event.characterId(), matched, event.occurredAtEpochSec(), null);
+    long authoritativeNowSec = clock.instant().getEpochSecond();
+    return commitAndNotify(db, event.characterId(), matched, authoritativeNowSec, null);
   }
 
   public EvaluationOutcome onAuthoritativeCodexChange(
@@ -126,7 +142,8 @@ public final class L014HiddenAchievementEvaluator {
         matched.add(rule);
       }
     }
-    return commitAndNotify(db, event.characterId(), matched, event.occurredAtEpochSec(), null);
+    long authoritativeNowSec = clock.instant().getEpochSecond();
+    return commitAndNotify(db, event.characterId(), matched, authoritativeNowSec, null);
   }
 
   public EvaluationOutcome onAuthoritativeMemorialEvent(
@@ -134,14 +151,15 @@ public final class L014HiddenAchievementEvaluator {
     if (!isValidMemorialEvent(db, event)) {
       return EvaluationOutcome.rejected();
     }
+    long authoritativeNowSec = clock.instant().getEpochSecond();
     List<HiddenAchievementRule> matched = new ArrayList<>();
     for (HiddenAchievementRule rule : catalog.rulesByKind(ConditionKind.MEMORIAL_EVENT_WINDOW)) {
-      if (matchesMemorialRule(rule, event)) {
+      if (matchesMemorialRule(rule, event, authoritativeNowSec)) {
         matched.add(rule);
       }
     }
     return commitAndNotify(
-        db, event.characterId(), matched, event.occurredAtEpochSec(), event.gmAudit());
+        db, event.characterId(), matched, authoritativeNowSec, event.gmAudit());
   }
 
   private EvaluationOutcome commitAndNotify(
@@ -241,7 +259,7 @@ public final class L014HiddenAchievementEvaluator {
   }
 
   private static boolean matchesMemorialRule(
-      HiddenAchievementRule rule, AuthoritativeMemorialEvent event) {
+      HiddenAchievementRule rule, AuthoritativeMemorialEvent event, long authoritativeNowSec) {
     if (!rule.eventId().equalsIgnoreCase(event.eventId().trim())) {
       return false;
     }
@@ -251,8 +269,8 @@ public final class L014HiddenAchievementEvaluator {
     boolean withinWindow =
         rule.windowStartEpochSec() > 0L
             && rule.windowEndEpochSec() >= rule.windowStartEpochSec()
-            && event.occurredAtEpochSec() >= rule.windowStartEpochSec()
-            && event.occurredAtEpochSec() <= rule.windowEndEpochSec();
+            && authoritativeNowSec >= rule.windowStartEpochSec()
+            && authoritativeNowSec <= rule.windowEndEpochSec();
     if (withinWindow) {
       return true;
     }
