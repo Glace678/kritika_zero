@@ -1,270 +1,326 @@
 {
   "phase": 23,
-  "checkpoint": "CP022",
+  "checkpoint": "CP023",
   "status": "IN_PROGRESS_NOT_FINAL",
-  "station": "DESKTOP-A3D0FEB",
-  "utc": "2026-12-31T16:57:21.724857+00:00",
-  "source_parents": {
-    "kritika_zero": "ba5118712a7804380703c90bf8e9c83cd8a5e87d",
-    "kritika123": "593c8184a09410ff825330ac502ed81674b97425"
+  "machine": "DESKTOP-A3D0FEB",
+  "utc": "2026-12-31T17:22:45.422359+00:00",
+  "parents": {
+    "kritika_zero": "96b67d21a6566820b9ee3e04f161707897f53509",
+    "kritika123": "619e7020cfbb8b78d93852fec1a077946bbd4068"
   },
-  "baseline": {
+  "previous_index": {
+    "server_commit": "96b67d21a6566820b9ee3e04f161707897f53509",
+    "path": "docs/PHASE23_EVIDENCE.json",
+    "sha256": "9010c4bf54ce5cea076dfe276cf9166bee2ff642c771ec2ae1a9a0c840c841e1"
+  },
+  "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
     "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
-  "scope": "Checkpoint delta evidence, not final acceptance. No original third-party executable or physical-device claims. Missing gates are not passes.",
-  "gates": {
+  "scope": "Current checkpoint deltas; all earlier results remain accessible at their immutable evidence refs. Unlisted gates are not passed. No JFZR, third-party game launch, production player data or physical device claims.",
+  "current": {
     "M04_M05_M08_M09": {
       "frozen_main_sloc": 476354,
+      "maximum_main_sloc": 357265,
       "frozen_test_sloc": 503301,
-      "maximum_sloc_main_test": {
-        "main": 357265,
-        "test": 201320
-      },
-      "maximum_java_test_files": 180,
-      "server_java": {
+      "maximum_test_sloc": 201320,
+      "maximum_test_files": 180,
+      "committed_parent_main_over_450": 144,
+      "prospective_java": {
         "main": {
-          "files": 1882,
+          "files": 1883,
           "sloc": 478950,
-          "physical_lines": 540449,
-          "over_450_sloc": 144,
-          "ordered_count_list_sha256": "b12cea0aeee0f2f539d58c0c8efad41d6792da28acf07b89ba13a6232f8663db"
+          "physical_lines": 540459,
+          "over_450_sloc": 143,
+          "ordered_count_list_sha256": "b62367739a56829dd8c27c4f1ca789519c54d42bf357f73b1c70b1f2cfa84e1d"
         },
         "test": {
-          "files": 1427,
-          "sloc": 513979,
-          "physical_lines": 577100,
+          "files": 1428,
+          "sloc": 513892,
+          "physical_lines": 577018,
           "over_450_sloc": 255,
-          "ordered_count_list_sha256": "cc8ae7249690d5824a771468525cbda35ccfcfd05f3a97313459509c7c8d236a"
+          "ordered_count_list_sha256": "f05ac3dfcb727122824b96e4359c06671fd9e4325c6ae6b2290c67eda6e57227"
         }
       },
-      "cp021_main_over450": 145,
-      "cp022_main_over450": 144,
-      "mentor_original_physical_lines": 1396,
-      "mentor_current_physical_lines": {
-        "P12FriendMentorService": 355,
-        "MentorApplications": 291,
-        "MentorBreaks": 354,
-        "MentorPartyProgress": 187,
-        "MentorRequests": 315,
-        "MentorSchema": 145
+      "character_lifecycle_old_physical": 557,
+      "character_lifecycle_new_physical": 436,
+      "character_creation_input_physical": 131,
+      "three_original_quest_suites": "All original scenarios retained. One named SQL fixture adds one test .java; aggregate Java test SLOC falls 87. Six independently written real SQLite schemas have the same ordered sqlite_schema (including storage roots and exact SQL) across stock/feature, 76/76/73 entries for the three scopes. No deletion or collapsing of assertions.",
+      "name_parity": "For each of 1,114,112 Unicode code points in a two-code-point name, identical public decision. Null, UTF-16 and length edge replies identical. 136,786 valid in both variants.",
+      "normal_name_logging_allocated_B_per_120000": {
+        "stock": [
+          13920000,
+          13920000,
+          13920064
+        ],
+        "feature": [
+          0,
+          0,
+          0
+        ]
       },
-      "status": "All global gates open. One fewer >450 main file; this split and rollback fixes increased SLOC. Both architecture maps updated."
+      "scope": "Allocation on the calling JDK thread only, not process working set. Neither global SLOC nor file-count goals are met."
     },
-    "M10": {
-      "status": "FAIL; non-default trained archive only. Same migrated DB per side; no snapshot copying between warm restarts. Mapping/priming excluded.",
-      "medians_seconds": {
-        "cmd_s": {
-          "stock": 3.130531,
-          "candidate": 2.658957
+    "M12_and_M23": {
+      "verified": "Ten independent, properly registered synthetic accounts with ten separate held game sockets. Final ordinary JAR: create own role, authenticate again, select it, and receive two fresh server-clock responses on each still-open connection. Closed-state SQLite = ten distinct accounts/ten character owners. All ten connections closed normally.",
+      "final_jar_sha256": "668e9cd0afebc5d49972fe28ae5e0f9ac47a27c7112dcc640f3273c63cdf374f",
+      "normal_build": "BUILD OK: 1883 sources, 5666 classes",
+      "separate_initial_scene": {
+        "accepted_first_scene_replies": 10,
+        "returned_scene": [
+          "Ep01Stage01"
+        ],
+        "boundary": "Ep01Stage01 is the initial stage, not proven main town or 3D rendering. Repeating an enter-scene action is not a heartbeat; this earlier attempt timed out."
+      },
+      "ordinary_client_fixes": "Uses supplied legitimately registered credentials, no pre-character shop request, and waits for the actual live roster tail rather than a legacy replay frame. No account/session guards weakened. Earlier failures preserved.",
+      "duplicate_create": "Old test helper reused the pre-existing character row even when the normal server rejected a repeated name. New helper checks the u32 result=6 first; one original row remained, and successful creation still passes.",
+      "steady_measurement": {
+        "status": "IN_PROGRESS; no ten-session steady RSS or old-gen slope yet",
+        "identical_fixture_sha256": "07f40f8c3ab1ad02741284365965c8569201a13a01c230d1da86321b3e5d4a6a",
+        "sides": {
+          "baseline": {
+            "jar_sha256": "4b5e622d56baac1e94d753429684d0cb927c6e498572531d1641a56258c794bd",
+            "config_sha256": "5248b52b2d5b123f667a58a4b632ff3668e0dd41a22085676988147ef3fafca0",
+            "start_sha256": "280b24cd21b27fee2661c53257afa5948bd7f53644c62fa005d9db6ef0dadf94",
+            "manage_sha256": "7bc85cdc90232fed79566305b7df262618dc89bc1184d4b87b289f1cf9247a30",
+            "account_character_counts": [
+              10,
+              10
+            ]
+          },
+          "candidate": {
+            "jar_sha256": "d41cd26644f80f5570fff91cd2cd68975a42ab6f539c596e18e341562fa628c6",
+            "config_sha256": "5248b52b2d5b123f667a58a4b632ff3668e0dd41a22085676988147ef3fafca0",
+            "start_sha256": "280b24cd21b27fee2661c53257afa5948bd7f53644c62fa005d9db6ef0dadf94",
+            "manage_sha256": "7bc85cdc90232fed79566305b7df262618dc89bc1184d4b87b289f1cf9247a30",
+            "account_character_counts": [
+              10,
+              10
+            ]
+          }
         },
-        "jvm_s": {
-          "stock": 2.796603,
-          "candidate": 2.385755
+        "method": "Canonical A-prime stage compatibility versus default CP022, not latest CP023 or a raw main. 300–330s natural memory; separate 300s post-FullGC slope diagnostic. No GC to lower natural RSS."
+      },
+      "M23_status": "Functional selected-role connectivity is not the seven-domain gameplay or restart acceptance."
+    },
+    "M19": {
+      "status": "FAIL overall: not 0/288 in every mandatory run. No first-frame filtering.",
+      "historic_stock_first_frame": {
+        "runs": 16,
+        "all_spikes": 29,
+        "spikes_at_frame_zero": 14
+      },
+      "discarded_recomputing_grid_centers": {
+        "slot_object_bytes": [
+          1560,
+          544
+        ],
+        "reason": "Memory reduced, but dense P50/P95 regressed in both stages: not adopted.",
+        "timing": {
+          "primary": {
+            "stock": {
+              "spikes": [
+                3,
+                1,
+                1
+              ],
+              "median_p95_us": 5.5,
+              "median_p50_us": 3.5
+            },
+            "candidate": {
+              "spikes": [
+                1,
+                2,
+                0
+              ],
+              "median_p95_us": 5.8,
+              "median_p50_us": 3.9
+            }
+          },
+          "confirmation": {
+            "stock": {
+              "spikes": [
+                0,
+                5,
+                1,
+                0,
+                0
+              ],
+              "median_p95_us": 5.3,
+              "median_p50_us": 3.3
+            },
+            "candidate": {
+              "spikes": [
+                1,
+                4,
+                0,
+                1,
+                2
+              ],
+              "median_p95_us": 5.8,
+              "median_p50_us": 3.9
+            }
+          }
         }
       },
-      "warm_runs": [
-        {
-          "pair": 1,
-          "side": "stock",
-          "cmd_s": 3.134232,
-          "jvm_s": 2.86516
+      "adopted": "Only sparse pair-force scratch now occupies its own stack frame, not the dense layout path. Public ABI, 64-label workload, collision checks and numerical operations unchanged.",
+      "MinGW_static_stack_bytes": {
+        "dense_adjust": [
+          4096,
+          1824
+        ],
+        "public_entry": [
+          3760,
+          3760
+        ],
+        "sparse_pair_function_feature": 2384
+      },
+      "official_3_plus_5_dense_pairs": {
+        "primary": {
+          "stock": {
+            "spikes": [
+              1,
+              1,
+              1
+            ],
+            "median_p95_us": 5.4,
+            "median_p50_us": 3.3
+          },
+          "candidate": {
+            "spikes": [
+              1,
+              0,
+              0
+            ],
+            "median_p95_us": 4.4,
+            "median_p50_us": 3.3
+          }
         },
-        {
-          "pair": 1,
-          "side": "candidate",
-          "cmd_s": 2.603369,
-          "jvm_s": 2.326964
-        },
-        {
-          "pair": 2,
-          "side": "candidate",
-          "cmd_s": 2.658957,
-          "jvm_s": 2.385755
-        },
-        {
-          "pair": 2,
-          "side": "stock",
-          "cmd_s": 3.130531,
-          "jvm_s": 2.769703
-        },
-        {
-          "pair": 3,
-          "side": "stock",
-          "cmd_s": 3.055463,
-          "jvm_s": 2.796603
-        },
-        {
-          "pair": 3,
-          "side": "candidate",
-          "cmd_s": 3.123169,
-          "jvm_s": 2.847111
+        "confirmation": {
+          "stock": {
+            "spikes": [
+              2,
+              1,
+              1,
+              0,
+              1
+            ],
+            "median_p95_us": 5.4,
+            "median_p50_us": 3.4
+          },
+          "candidate": {
+            "spikes": [
+              1,
+              1,
+              0,
+              1,
+              2
+            ],
+            "median_p95_us": 5.5,
+            "median_p50_us": 3.45
+          }
         }
-      ],
-      "trained_archive_bytes": 21364736,
-      "trained_archive_sha256": "8f6803b79fba854c5a210101b4b57adcc40b63202cd027dfe28dbe37790feeda",
-      "source": "CP021 normal launcher and JAR. Separate instrumented JVM proved that the specific dynamic archive regions were mapped."
-    },
-    "M12": {
-      "status": "OPEN",
-      "authenticated_roles_initial_preflight": 0,
-      "note": "Existing first-party QA client was refused at ordinary credential validation; no check disabled, no ten-role RSS or leakage pass. Running zero-session idle measurement is separate."
-    },
-    "M13": {
-      "status": "FAIL; no javac flags adopted",
-      "tier1_median_seconds": {
-        "stock": 29.969884499994805,
-        "feature": 38.0801855000027
       },
-      "parallel_gc_median_seconds": {
-        "stock": 30.86416520000057,
-        "feature": 29.93239999999787
-      },
-      "scope": "Three pairs, equivalent full class/archive member manifests. Not the immutable original-main comparison."
-    },
-    "M14": {
-      "status": "PASS for public mentor stage-clear only; global M14 open.",
-      "three_pair_raw_counts": [
-        {
-          "pair": 1,
-          "version": "stock",
-          "public_calls": 48,
-          "schema_metadata": 96,
-          "ddl": 432,
-          "points": 25,
-          "receipts": 25
+      "all_non_timing_scene_fields_identical": true,
+      "overlap_or_outside": 0,
+      "extra_sparse_6_pairs": {
+        "stock": {
+          "p50_ns": 6600.0,
+          "p95_ns": 11350.0
         },
-        {
-          "pair": 1,
-          "version": "feature",
-          "public_calls": 48,
-          "schema_metadata": 0,
-          "ddl": 0,
-          "points": 25,
-          "receipts": 25
-        },
-        {
-          "pair": 2,
-          "version": "feature",
-          "public_calls": 48,
-          "schema_metadata": 0,
-          "ddl": 0,
-          "points": 25,
-          "receipts": 25
-        },
-        {
-          "pair": 2,
-          "version": "stock",
-          "public_calls": 48,
-          "schema_metadata": 96,
-          "ddl": 432,
-          "points": 25,
-          "receipts": 25
-        },
-        {
-          "pair": 3,
-          "version": "stock",
-          "public_calls": 48,
-          "schema_metadata": 96,
-          "ddl": 432,
-          "points": 25,
-          "receipts": 25
-        },
-        {
-          "pair": 3,
-          "version": "feature",
-          "public_calls": 48,
-          "schema_metadata": 0,
-          "ddl": 0,
-          "points": 25,
-          "receipts": 25
+        "candidate": {
+          "p50_ns": 6600.0,
+          "p95_ns": 10700.0
         }
-      ],
-      "integrated_jar_sha256": "d41cd26644f80f5570fff91cd2cd68975a42ab6f539c596e18e341562fa628c6",
-      "independent_integrated_schema_ddl_points_receipts": [
-        0,
-        0,
-        25,
-        25
-      ],
-      "notes": "Real prior false-success on zero-row credit and missing persisted receipt now rolls back. Successful retry credits once. Fresh standalone and batch-WAL migration rollback/retry passed. Existing guild/mentor suite passed 80 assertions."
-    },
-    "M17": "Not complete; original XML untouched.",
-    "M19_M20_M21": {
-      "status": "New cloth evidence is functional only. No new G19/G54 timing or GPU/native acoustic claim. CP016 original M21 proof remains in baseline.",
-      "fps": [
-        30,
-        60,
-        120,
-        144,
-        240
-      ],
-      "frames_per_launch": 1188,
-      "native_processes": 12,
-      "full_trajectories_equal": true,
-      "changed_one_state_returncodes": {
-        "stock-normal": 1,
-        "stock-optimized": 0,
-        "feature-normal": 1,
-        "feature-optimized": 1
       },
-      "dll_sha256": {
-        "native": "a8356be02b17dcd2361ff6564a38d5ffb9b81738f4009e73a3841998c087389f",
-        "candidate": "7631242ece6dcf7b49e1d1b819d555695b164f85d4ff02141c89b6eafa1daa6d"
-      }
+      "extra_sparse_frames_per_run": 1152,
+      "all_sparse_numeric_outputs_hash": "8175646261554292510",
+      "scope": "Compiler stack estimate vs measured clock latency distinguished; not a claim of lower process RSS."
     },
-    "M24": "Each completed checkpoint has checkpoints/CPnnn/pair-receipt.json. This pre-commit index does not claim a future push."
+    "M24": "CP023 named staged files, current checkpoint not a completed final delivery. Paired bundles and exact remote refs are separately verified under checkpoints/CPnnn."
   },
   "raw_artifact_root": "D:/KritikaWork/p23-validation",
   "receipts": {
-    "cp022-mentor/milestones.json": {
-      "sha256": "2c876dd3b940867f35106e0eaf4f1313fa7205d5bab43b03c203372760c5030b",
-      "bytes": 588
+    "cp023-character-input/parity.json": {
+      "sha256": "365c82fe3bbc8ab86a4ce7a8146dac66a03be459a06f1fbdad3424669490e661",
+      "bytes": 2588
     },
-    "cp022-mentor/cold-migrations/result.json": {
-      "sha256": "1adcbc9a617b7668ba040880ee3d880851840e547ac4325888c24b951248a7da",
-      "bytes": 941
+    "cp023-character-input/native-build.json": {
+      "sha256": "a6f25532f7b1c98d79c9302aecde087df346be40946ec252365b257949799396",
+      "bytes": 497
     },
-    "cp022-mentor/trace/counts.json": {
-      "sha256": "682aed51913401cf678a52037952bab4deb002c3d25a925431fe17141bb636ab",
-      "bytes": 1544
+    "cp023-quest-fixture/stock.json": {
+      "sha256": "2af0b38c43f056a602f0206055add8f2481696435d00b5b275e618594c33e7ae",
+      "bytes": 993
     },
-    "cp022-mentor/trace/final-integrated.json": {
-      "sha256": "672d5c5009cc407f08eff3635c9bd4788729411a9aa575288ea6ac092293b4c9",
-      "bytes": 390
+    "cp023-quest-fixture/feature.json": {
+      "sha256": "0403699d7101c518e08e6a339942880ee8eea46cbf6ca7aa284b38d05ac227f7",
+      "bytes": 899
     },
-    "cp022-mentor/integrated/result.json": {
-      "sha256": "45f313c53b1c40a5ddf708df1c66d1d2d647c32e232de85ec7f478efff7ae1eb",
-      "bytes": 2864
+    "cp023-quest-fixture/actual-catalogs.json": {
+      "sha256": "4ef86fadab8bf878229e1bf36ef8d106ebe5f26d49f3c3e118affc5247e679b0",
+      "bytes": 1614
     },
-    "cp022-ownedsrc-sloc/current.json": {
-      "sha256": "a86fc7e241dbc7b34c9ac074dbf29d39e97602ae7d09f0668472f997b992792e",
+    "cp023-owned-sloc/current.json": {
+      "sha256": "cc0dfcb4d5518b65928820f6d623ab74089cba72266129f898210e11304c9fe0",
       "bytes": 863
     },
-    "cp022-fabric-windows/proof.json": {
-      "sha256": "b85515f410f5185ca62cd787342b83e74b7148bd148f1d5bdfec8c745660df00",
-      "bytes": 3367
+    "cp023-authenticated-roles/result.json": {
+      "sha256": "7256d78a1a6bec712d7deb93db719433d0375fa217af4a257f5c89f9e55fc273",
+      "bytes": 1286
     },
-    "cp022-fabric-windows/optimized.json": {
-      "sha256": "a0e3739321e477c603fa6a5f319ff1d897eb98f7e00c3f4d6ee9597b4fe3d96e",
-      "bytes": 525
+    "cp023-normal-roster/result.json": {
+      "sha256": "f80c35f49f6672ff169f9ae291e1a917da096ccf768b279715bd2b48e6c9f3f4",
+      "bytes": 1286
     },
-    "cp022-cds-verified/run.json": {
-      "sha256": "dda7d3328fed6e22ebf7d493ec065c2543e5ae4666c79f516862a79d9b26c0aa",
-      "bytes": 12714
+    "cp023-live-role-burst/result.json": {
+      "sha256": "8bc02b7af4f63b9329301e929c7de3f620fdee013e4d0c3cbb589d6b48bbd68b",
+      "bytes": 2978
     },
-    "cp022-javac-tier1/full.json": {
-      "sha256": "9153768c2e8f30778e2f5dce2ae12780df75be5baa6d4c20d7256df841940322",
-      "bytes": 4578
+    "cp023-confirmed-sessions/result.json": {
+      "sha256": "abd54c463219ffcd5e24a8b3e65c070539cac44dfa95a0a48453eb35d23ce1a4",
+      "bytes": 3044
     },
-    "cp022-javac-throughput/full.json": {
-      "sha256": "5e66dc1e22fe37d71aede6e9bec3e2ac99017bf3bf61d34941191a8e137a7a0c",
-      "bytes": 4600
+    "cp023-final-normal-roles/result.json": {
+      "sha256": "0ad93844c2cff1f6720c39a83035c487c5f0fedd47fba4db8814fe7ef9bcc3b0",
+      "bytes": 3045
     },
-    "cp022-ten-normal-roles/result.json": {
-      "sha256": "f03ad4eead8f522a26ee3071cf1bb88d04012a8decf83be351276dc1725ec7b1",
-      "bytes": 621
+    "cp023-create-reply/result.json": {
+      "sha256": "5a639f32c2b19688d030da40a0f1ecc3bd20ad5719947c4e562d43fe1aea34d7",
+      "bytes": 1727
+    },
+    "cp023-ten-session-rss-retry/prepared-inputs.json": {
+      "sha256": "e9b4d6a7bc5c7718bb1bdee15fbece982c0e82b48922c08a429712d15478904f",
+      "bytes": 1640
+    },
+    "cp023-caption-compact/build.json": {
+      "sha256": "cb88e27cad910840a861917e8f62ef777019eb1b59c60a853d525339d3d45df8",
+      "bytes": 2159
+    },
+    "cp023-caption-compact/pairs.json": {
+      "sha256": "e150f32ae0b3a7476ddb076768afb58a074fa6a16baa6f764e7c52b04976be25",
+      "bytes": 9480
+    },
+    "cp023-caption-sparse-stack/build.json": {
+      "sha256": "d4feea9469ec74b16facea5b9cebd22d2977e28267afa362f4236278b37c9782",
+      "bytes": 2195
+    },
+    "cp023-caption-sparse-stack/pairs.json": {
+      "sha256": "493f7b24410f484e5ff6a9729717bbb9fce4c73b3f4bd3868caff47e01f31f4f",
+      "bytes": 9481
+    },
+    "cp023-caption-sparse-stack/sparse-workload.json": {
+      "sha256": "1112526a1fe95f2aa789ee0eb60b4051dcd98779e51ffb8ad09aee521144ba98",
+      "bytes": 2199
+    },
+    "cp023-caption-sparse-stack/selection.json": {
+      "sha256": "30dd6eb0e848b0430b275c350fedfe8a5f20f10f87cb0dbc73e3e8e7099933d8",
+      "bytes": 2481
+    },
+    "cp023-caption-sparse-stack/historic-first-frame.json": {
+      "sha256": "e1f5ca6034243d99b33f8f5545dbf273595865b225134bbc51773d7c18f7bfec",
+      "bytes": 3850
     }
   }
 }

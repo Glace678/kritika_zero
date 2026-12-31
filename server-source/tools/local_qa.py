@@ -19,13 +19,14 @@ from gameplay_e2e import (
 
 
 class LocalServer:
-    def __init__(self, jar, db, resource_root, work, *, clone=True):
+    def __init__(self, jar, db, resource_root, work, *, clone=True, credentials=()):
         self.jar, self.seed, self.root, self.work = (
             Path(jar).resolve(),
             Path(db).resolve(),
             resolve_resource_root(resource_root),
             Path(work).resolve(),
         )
+        self.credentials = dict(credentials)
         self.clone = clone
         self.db = self.work / "test-only.db"
         if self.seed == self.db:
@@ -116,7 +117,8 @@ class LocalServer:
             raise
 
     def login(self, account):
-        return login_game(*self.ciphers, account, *self.ports)
+        credential = self.credentials.get(account, "")
+        return login_game(*self.ciphers, account, *self.ports, credential=credential)
 
     def __exit__(self, typ, value, tb):
         try:
@@ -159,6 +161,11 @@ def new_role(server, account, name, class_code=27, gender=1):
     try:
         peer.send(0xCC17, build_create_player(name, gender, class_code))
         result, _ = peer.until(0x04CE, timeout=20)
+        if len(result) < 4:
+            raise AssertionError("CreatePlayer returned a truncated result")
+        (status,) = struct.unpack_from("<I", result)
+        if status != 0:
+            raise AssertionError(f"CreatePlayer rejected the requested role: result={status}")
         rows = server.query(
             "SELECT ch.id FROM game_character ch JOIN account a ON a.id=ch.account_id WHERE a.login=? AND ch.name=?",
             (account, name),

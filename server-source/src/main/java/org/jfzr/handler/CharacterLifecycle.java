@@ -5,9 +5,7 @@
 package org.jfzr.handler;
 
 import java.io.ByteArrayOutputStream;
-import java.util.Arrays;
 import org.jfzr.data.dao.CharacterDao;
-import org.jfzr.feature.AppearanceWireCheck;
 import org.jfzr.protocol.CreateReplyBuilder;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -23,8 +21,6 @@ import static org.jfzr.handler.GameHandler.log;
 final class CharacterLifecycle {
   private static final int MAX_CHARACTER_NAME_CODE_POINTS = 32;
   private static final int MAX_CHARACTER_NAME_UTF8_BYTES = 96;
-  static final int MIN_CHARACTER_NAME_LENGTH = 2;
-  static final int MAX_CHARACTER_NAME_LENGTH = 16;
   static void onCreatePlayer(GameHandler game, Session clientSession, Packet packet) {
     if (GameHandler.rejectIfSecondPasswordRequired(
         game, clientSession, OpcodeCatalog.OP_CREATE_PLAYER, packet)) {
@@ -47,12 +43,12 @@ final class CharacterLifecycle {
     int[] appearanceColors = PlayerManagement.parseAppearanceColors(creationBytes, requestedName);
     PlayerManagement.Customizing customizing =
         PlayerManagement.parseCustomizing(creationBytes, requestedName);
-    if (!validateCreateGenderAndCustomizing(
+    if (!CharacterCreationInput.acceptAppearance(
         game, clientSession, loginName, requestedName, playerGender, customizing)) {
       return;
     }
     String classCode = classType > 0 ? game.ctx.classCodeOf(classType) : null;
-    logCreationRequest(
+    CharacterCreationInput.logRequest(
         loginName,
         requestedName,
         classType,
@@ -76,79 +72,6 @@ final class CharacterLifecycle {
         appearance,
         appearanceColors,
         customizing);
-  }
-
-  private static boolean validateCreateGenderAndCustomizing(
-      GameHandler game,
-      Session clientSession,
-      String loginName,
-      String requestedName,
-      int playerGender,
-      PlayerManagement.Customizing customizing) {
-    if (!AppearanceWireCheck.isValidCreateGender(playerGender)) {
-      log.warn(
-          "[Game]   创建被拒：非法性别 账号='{}' 角色名='{}' playerGender={}",
-          loginName,
-          requestedName,
-          playerGender);
-      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
-      return false;
-    }
-    if (!AppearanceWireCheck.isValidCreateCustomizing(customizing)) {
-      if (customizing == null) {
-        log.warn(
-            "[Game]   创建被拒：自定义外观解析失败 账号='{}' 角色名='{}'",
-            loginName,
-            requestedName);
-      } else {
-        int partCount = customizing.parts() == null ? -1 : customizing.parts().size();
-        log.warn(
-            "[Game]   创建被拒：非法自定义外观值域 账号='{}' 角色名='{}' parts={} skinIndex={}",
-            new Object[] {loginName, requestedName, partCount, customizing.skinIndex()});
-      }
-      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
-      return false;
-    }
-    return true;
-  }
-
-  static void logCreationRequest(
-      String loginName,
-      String requestedName,
-      int classType,
-      String classCode,
-      int playerGender,
-      byte[] creationBytes,
-      int[] appearance,
-      int[] appearanceColors) {
-    String genderLabel;
-    if (playerGender == 1) {
-      genderLabel = "\u7537";
-    } else {
-      if (playerGender == 2) {
-        genderLabel = "\u5973";
-      } else {
-        genderLabel = "?";
-      }
-    }
-    log.info(
-        "[Game] ★CreatePlayer 账号='{}' 角色名='{}' ClassType={} ({}) 性别={} bodyLen={} body={}",
-        new Object[] {
-          loginName,
-          sanitizeForLog(requestedName),
-          classType,
-          classCode,
-          genderLabel,
-          creationBytes.length,
-          Hex.toHex(creationBytes, 0, Math.min(creationBytes.length, 96))
-        });
-    if (appearance != null) {
-      log.info("[Game]   \u5916\u89c2\u90e8\u4ef6 hash={}", Arrays.toString(appearance));
-    }
-
-    if (appearanceColors != null) {
-      log.info("[Game]   \u914d\u8272(c1,c2)={}", Arrays.toString(appearanceColors));
-    }
   }
 
   static void createAtFreeSlot(GameHandler game,
@@ -252,55 +175,11 @@ final class CharacterLifecycle {
   }
 
   public static boolean isValidCharacterName(String name) {
-    if (name == null || name.isEmpty() || !name.equals(name.trim())) {
-      return false;
-    }
-    int codePoints = name.codePointCount(0, name.length());
-    if (codePoints < MIN_CHARACTER_NAME_LENGTH || codePoints > MAX_CHARACTER_NAME_LENGTH) {
-      return false;
-    }
-    for (int i = 0; i < name.length(); ) {
-      int cp = name.codePointAt(i);
-      if (!isAllowedCharacterNameCodePoint(cp)) {
-        return false;
-      }
-      i += Character.charCount(cp);
-    }
-    return true;
-  }
-
-  private static boolean isAllowedCharacterNameCodePoint(int cp) {
-    if (Character.isISOControl(cp)) {
-      return false;
-    }
-    if (cp == '_' || cp == '-') {
-      return true;
-    }
-    int type = Character.getType(cp);
-    if (type == Character.FORMAT
-        || type == Character.SURROGATE
-        || type == Character.PRIVATE_USE
-        || type == Character.UNASSIGNED) {
-      return false;
-    }
-    return Character.isLetter(cp) || type == Character.DECIMAL_DIGIT_NUMBER;
+    return CharacterCreationInput.validName(name);
   }
 
   static String sanitizeForLog(String value) {
-    if (value == null) {
-      return null;
-    }
-    StringBuilder out = new StringBuilder(value.length());
-    for (int i = 0; i < value.length(); ) {
-      int cp = value.codePointAt(i);
-      if (Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT) {
-        out.append(String.format("\\u%04X", cp));
-      } else {
-        out.appendCodePoint(cp);
-      }
-      i += Character.charCount(cp);
-    }
-    return out.toString();
+    return CharacterCreationInput.sanitizeForLog(value);
   }
 
   private static boolean isCreatableBaseClass(

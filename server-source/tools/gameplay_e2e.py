@@ -252,14 +252,14 @@ def backup_sqlite(src: Path, dst: Path):
         scon.close()
 
 
-def login_game(enc_tab, dec_tab, account, ws=4333, gw=4332, gm=4331):
+def login_game(enc_tab, dec_tab, account, ws=4333, gw=4332, gm=4331, *, credential=""):
     w = Peer(ws, enc_tab, dec_tab)
     op, body = w.read()
     assert op == 0xFF6D
     w.close()
 
     g = Peer(gw, enc_tab, dec_tab, stage=1)
-    g.send(0x712B, wstr(account) + wstr("") + narrow("") + b"\x00\x00" + narrow(""), with_trailer=False)
+    g.send(0x712B, wstr(account) + wstr("") + narrow(credential) + b"\x00\x00" + narrow(""), with_trailer=False)
     g.until(0x57B6)
     g.send(0xF707, b"")
     g.until(0x7E0B)
@@ -276,10 +276,10 @@ def login_game(enc_tab, dec_tab, account, ws=4333, gw=4332, gm=4331):
     game.until(0xBF8A)
     game.send(0xBEDB, b"")
     game.until(0xEF98)
-    game.send(0x7593, b"")
-    game.until(0xB775)
+    # Select from the authenticated account roster first; shop requests belong to a selected role.
     game.send(0xE3BC, b"")
-    _, tail_frames = game.until(0xF512, timeout=40)
+    # ResetTransformNpc ends the live login burst; SyncPlantInfos was replay-only.
+    _, tail_frames = game.until(0x63E2, timeout=40)
     return game, tail_frames
 
 
