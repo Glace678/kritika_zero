@@ -51,7 +51,13 @@ final class ClassSkillSlots {
         java.sql.Statement tx = connection.createStatement()) {
       tx.execute("BEGIN IMMEDIATE");
       try {
-        Integer currentNumber = readPreviousSlotOrder(connection, setSlotOrderId, setSlotOrderKey);
+        SkillSlotState targetSkill =
+            readTargetSkillSlot(connection, setSlotOrderId, setSlotOrderKey);
+        if (targetSkill == null || targetSkill.level() <= 0) {
+          tx.execute("COMMIT");
+          return;
+        }
+        Integer currentNumber = targetSkill.slotOrder();
         String text = findSlotOccupant(connection, setSlotOrderId, setSlotOrderKey, number);
         try (PreparedStatement updateCharacterSkill =
             connection.prepareStatement(
@@ -244,25 +250,26 @@ final class ClassSkillSlots {
     return text;
   }
 
-  private static Integer readPreviousSlotOrder(
+  private record SkillSlotState(Integer slotOrder, int level) {}
+
+  private static SkillSlotState readTargetSkillSlot(
       Connection connection, long setSlotOrderId, String setSlotOrderKey)
       throws java.sql.SQLException {
-    Integer currentNumber = null;
-
     try (PreparedStatement findCharacterSkill =
         connection.prepareStatement(
-            "SELECT slot_order FROM character_skill WHERE character_id = ? AND skill_id"
+            "SELECT slot_order, level FROM character_skill WHERE character_id = ? AND skill_id"
                 + " = ?")) {
       findCharacterSkill.setLong(1, setSlotOrderId);
       findCharacterSkill.setString(2, setSlotOrderKey);
 
       try (ResultSet rows = findCharacterSkill.executeQuery()) {
-        if (rows.next()) {
-          currentNumber = (Integer) rows.getObject(1);
+        if (!rows.next()) {
+          return null;
         }
+        int slotValue = rows.getInt(1);
+        Integer slotOrder = rows.wasNull() ? null : slotValue;
+        return new SkillSlotState(slotOrder, rows.getInt(2));
       }
     }
-
-    return currentNumber;
   }
 }
