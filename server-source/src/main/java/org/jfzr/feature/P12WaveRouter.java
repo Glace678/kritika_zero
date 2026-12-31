@@ -21,6 +21,7 @@ import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.handler.OpcodeCatalog;
 import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -151,13 +152,16 @@ public final class P12WaveRouter {
         || packet == null
         || clientSession.isRevoked()
         || !context.sessions().isActiveAccountOwner(clientSession)
-        || (clientSession.gate() != null && clientSession.gate().isOpen())
-        || clientSession.characterId() <= 0) {
+        || (clientSession.gate() != null && clientSession.gate().isOpen())) {
       return false;
     }
     int opcode = packet.opcode();
     P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
-    if (isRedlineOpcode(opcode) || isDirectOwnedOverlap(opcode) || routeSchema == null) {
+    if (isRedlineOpcode(opcode)
+        || isDirectOwnedOverlap(opcode)
+        || routeSchema == null
+        || (clientSession.characterId() <= 0
+            && !isPreCharacterDispatchAllowed(opcode, clientSession, false))) {
       return false;
     }
     if (!isSceneAllowed(routeSchema, clientSession)) {
@@ -244,7 +248,9 @@ public final class P12WaveRouter {
       return false;
     }
     P12BinaryWireCodec.RouteSchema routeSchema = resolveRouteSchema(clientSession, packet);
-    if (routeSchema == null || clientSession.characterId() <= 0) {
+    if (routeSchema == null
+        || (clientSession.characterId() <= 0
+            && !isPreCharacterDispatchAllowed(opcode, clientSession, context == null))) {
       return false;
     }
     if (clientSession.channel() != null && !isSceneAllowed(routeSchema, clientSession)) {
@@ -551,6 +557,18 @@ public final class P12WaveRouter {
       return;
     }
     P12RaidQueries.respond(new P12WaveStateDao(database, null), schema, replySink);
+  }
+
+  private static boolean isPreCharacterDispatchAllowed(
+      int opcode, Session clientSession, boolean offlineDirectDispatch) {
+    if (!OpcodeCatalog.isPreCharacterBinaryAllowed(opcode)) {
+      return false;
+    }
+    if (offlineDirectDispatch && clientSession.channel() == null) {
+      return true;
+    }
+    return clientSession.accountId() > 0L
+        || (clientSession.account() != null && !clientSession.account().isBlank());
   }
 
   private static boolean isSceneAllowed(
