@@ -28,6 +28,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
 
 public final class AbilityLedger {
@@ -55,11 +56,11 @@ public final class AbilityLedger {
     String effectId = body.id();
     body.done();
     requireValidEffectId(effectId);
-    long ownerId = session.accountId();
-    require(characterId > 0 && ownerId > 0 && characterId == session.characterId(), "no actor");
+    requireSessionIdentity(session, characterId);
     Map<String, Object> receipt = dao.runAtomic(true, connection -> {
+      verifyCharacterOwner(connection, session, characterId);
       int maxLevel = resolveMaxAbilityLevel(connection, effectId);
-      int remaining = spend(connection, characterId, ownerId, effectId);
+      int remaining = spend(connection, characterId, effectId);
       int level = advance(connection, characterId, "ability:" + effectId, effectId, maxLevel);
       advance(connection, characterId, "ability_level", effectId, Integer.MAX_VALUE);
       return Map.of("EffectId", effectId, "Level", level, "AbilityPoint", remaining);
@@ -77,6 +78,7 @@ public final class AbilityLedger {
     require(claimKey != null && !claimKey.isBlank(), "blank claim key");
     String normalizedKey = claimKey.trim();
     require(normalizedKey.length() <= MAX_CLAIM_KEY_LENGTH, "claim key too long");
+    verifyActiveCharacter(conn, characterId);
 
     long nowMillis = System.currentTimeMillis();
     if (!recordPointClaim(conn, characterId, normalizedKey, delta, nowMillis)) {
@@ -95,10 +97,9 @@ public final class AbilityLedger {
   public static void equip(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> reply) {
     TreeMap<Integer, String> requested = parseEquipRequest(packet);
-    long ownerId = session.accountId();
-    require(characterId > 0 && ownerId > 0 && characterId == session.characterId(), "no actor");
+    requireSessionIdentity(session, characterId);
     List<EquippedAbility> equipped = dao.runAtomic(true, connection ->
-        replaceEquippedSlots(connection, characterId, ownerId, requested));
+        replaceEquippedSlots(connection, session, characterId, requested));
     reply.put("Result", 0);
     reply.put("EquipAbilityInfos", encodeEquipInfos(equipped));
   }
@@ -162,9 +163,9 @@ public final class AbilityLedger {
   }
 
   private static List<EquippedAbility> replaceEquippedSlots(
-      Connection connection, int characterId, long ownerId, TreeMap<Integer, String> requested)
+      Connection connection, Session session, int characterId, TreeMap<Integer, String> requested)
       throws SQLException {
-    verifyCharacterOwner(connection, characterId, ownerId);
+    verifyCharacterOwner(connection, session, characterId);
     List<EquippedAbility> resolved = new ArrayList<>(requested.size());
     for (Map.Entry<Integer, String> entry : requested.entrySet()) {
       int unlockedLevel = queryUnlockedLevel(connection, characterId, entry.getValue());
@@ -178,21 +179,32 @@ public final class AbilityLedger {
     return List.copyOf(resolved);
   }
 
-  private static void verifyCharacterOwner(Connection connection, int characterId, long accountId)
+  private static void requireSessionIdentity(Session session, int characterId) {
+    require(
+        session != null
+            && characterId > 0
+            && session.accountId() > 0L
+            && session.account() != null
+            && !session.account().isBlank()
+            && characterId == session.characterId(),
+        "no actor");
+  }
+
+  private static void verifyCharacterOwner(Connection connection, Session session, int characterId)
       throws SQLException {
-    String available = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_character'";
-    try (PreparedStatement statement = connection.prepareStatement(available);
-        ResultSet rows = statement.executeQuery()) {
-      require(rows.next(), "missing character directory");
-    }
-    String ownerSql = "SELECT 1 FROM game_character WHERE id=? AND account_id=?";
-    try (PreparedStatement statement = connection.prepareStatement(ownerSql)) {
-      statement.setInt(1, characterId);
-      statement.setLong(2, accountId);
-      try (ResultSet rows = statement.executeQuery()) {
-        require(rows.next(), "character not owned by session");
-      }
-    }
+    requireSessionIdentity(session, characterId);
+    CommunityIdentity actor = CommunityIdentity.owner(connection, session);
+    require(
+        actor.characterId() == characterId && actor.accountId() == session.accountId(),
+        "character not owned by session");
+  }
+
+  private static void verifyActiveCharacter(Connection connection, int characterId)
+      throws SQLException {
+    CommunityIdentity.requireDirectory(connection);
+    require(
+        CommunityIdentity.findByCharacterId(connection, characterId).isPresent(),
+        "character unavailable");
   }
 
   private static int queryUnlockedLevel(Connection connection, int characterId, String effectId)
@@ -306,9 +318,8 @@ public final class AbilityLedger {
     return ContainerPayload.arrayOf(items, EQUIP_ABILITY_INFO_TYPE_TAG);
   }
 
-  private static int spend(Connection connection, int characterId, long accountId, String effectId)
+  private static int spend(Connection connection, int characterId, String effectId)
       throws SQLException {
-    verifyCharacterOwner(connection, characterId, accountId);
     long nowMillis = System.currentTimeMillis();
     Integer remaining =
         trySpend(connection, characterId, POINTS_POOL_KEY, POINTS_POOL_VALUE, nowMillis);

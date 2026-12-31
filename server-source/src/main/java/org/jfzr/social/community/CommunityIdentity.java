@@ -26,9 +26,10 @@ public record CommunityIdentity(
   }
 
   public static CommunityIdentity owner(Connection connection, Session session) throws SQLException {
+    require(session != null, "missing selected identity");
     int selected = session.characterId();
     String boundLogin = session.account();
-    require(selected > 0 && !boundLogin.isBlank(), "missing selected identity");
+    require(selected > 0 && boundLogin != null && !boundLogin.isBlank(), "missing selected identity");
     requireDirectory(connection);
     // LoginBusinessFrames 的公开归属查询以已绑定登录名取 account.id；
     // Session.accountId 是协议值，并非这个库主键。角色、登录名、有效帐号必须同时对应。
@@ -140,7 +141,7 @@ public record CommunityIdentity(
     String classExpr = classNameExpression(connection, "ch");
     return "SELECT ch.id, ch.account_id, a.login, ch.name, ch.level, " + classExpr
         + " FROM game_character ch JOIN account a ON a.id=ch.account_id"
-        + " WHERE ch.delete_at IS NULL AND " + filter;
+        + " WHERE ch.delete_at IS NULL AND a.banned=0 AND " + filter;
   }
 
   private static CommunityIdentity unique(Connection connection, String sql, Object parameter)
