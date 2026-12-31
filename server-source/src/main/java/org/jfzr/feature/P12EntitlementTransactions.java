@@ -60,6 +60,27 @@ final class P12EntitlementTransactions {
   static final int STATUS_CLAIMED = 1;
   static final int STATUS_CLAIM_PAYOUT = 2;
   static final int STATUS_VOIDED = 3;
+  private static final int BANK_PERSONAL_CATEGORY = 0;
+  private static final int BANK_DEFAULT_CAPACITY = 48;
+  private static final int BANK_MAX_CAPACITY = 288;
+  private static final int GARDEN_DEFAULT_FREE_SLOTS = 2;
+  private static final int GARDEN_MAX_SLOTS = 6;
+  private static final String BANK_ACCOUNT_DDL =
+      """
+      CREATE TABLE IF NOT EXISTS p8_bank_account (
+          owner_id INTEGER NOT NULL,
+          category INTEGER NOT NULL,
+          gold INTEGER NOT NULL DEFAULT 0 CHECK(gold >= 0 AND gold <= 2147483647),
+          capacity INTEGER NOT NULL DEFAULT 48 CHECK(capacity BETWEEN 48 AND 288),
+          PRIMARY KEY (owner_id, category)
+      )
+      """;
+  private static final String GARDEN_SLOTS_DDL =
+      "CREATE TABLE IF NOT EXISTS p9_garden_slots("
+          + "owner INTEGER PRIMARY KEY,"
+          + "unlocked_slots INTEGER NOT NULL CHECK(unlocked_slots>=1 AND unlocked_slots<="
+          + GARDEN_MAX_SLOTS
+          + "))";
   private static final Map<Database, Boolean> QUOTA_SCHEMA_READY =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final Map<Database, Boolean> POINT_LEDGER_SCHEMA_READY =
@@ -1495,6 +1516,77 @@ final class P12EntitlementTransactions {
     upsertPreferenceInTx(
         connection, characterId, "soul_capacity_block_expiration", Long.toString(blockExpiration));
     syncOptionalSoulCapacityColumnsInTx(connection, characterId, baseCapacity, finalCapacity);
+  }
+
+  static void syncBankCapacityInTx(Connection connection, int characterId, int deltaSlots)
+      throws SQLException {
+    if (deltaSlots <= 0) {
+      throw new BusinessRejectionException("Invalid bank expansion delta");
+    }
+    if (!TradeModels.tableExists(connection, "p8_bank_account")) {
+      try (Statement st = connection.createStatement()) {
+        st.execute(BANK_ACCOUNT_DDL);
+      }
+    }
+    int currentCapacity = BANK_DEFAULT_CAPACITY;
+    String querySql =
+        "SELECT capacity FROM p8_bank_account WHERE owner_id = ? AND category = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(querySql)) {
+      stmt.setLong(1, characterId);
+      stmt.setInt(2, BANK_PERSONAL_CATEGORY);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          currentCapacity = rows.getInt(1);
+        }
+      }
+    }
+    if (currentCapacity >= BANK_MAX_CAPACITY) {
+      throw new BusinessRejectionException("Bank capacity already at maximum");
+    }
+    int nextCapacity = Math.min(BANK_MAX_CAPACITY, Math.max(BANK_DEFAULT_CAPACITY, currentCapacity + deltaSlots));
+    String upsertSql =
+        "INSERT INTO p8_bank_account(owner_id, category, gold, capacity) VALUES(?, ?, 0, ?)"
+            + " ON CONFLICT(owner_id, category) DO UPDATE SET capacity = excluded.capacity";
+    try (PreparedStatement stmt = connection.prepareStatement(upsertSql)) {
+      stmt.setLong(1, characterId);
+      stmt.setInt(2, BANK_PERSONAL_CATEGORY);
+      stmt.setInt(3, nextCapacity);
+      stmt.executeUpdate();
+    }
+  }
+
+  static void syncGardenSlotsInTx(Connection connection, int characterId, int deltaSlots)
+      throws SQLException {
+    if (deltaSlots <= 0) {
+      throw new BusinessRejectionException("Invalid garden slot expansion delta");
+    }
+    if (!TradeModels.tableExists(connection, "p9_garden_slots")) {
+      try (Statement st = connection.createStatement()) {
+        st.execute(GARDEN_SLOTS_DDL);
+      }
+    }
+    int currentSlots = GARDEN_DEFAULT_FREE_SLOTS;
+    String querySql = "SELECT unlocked_slots FROM p9_garden_slots WHERE owner = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(querySql)) {
+      stmt.setLong(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          currentSlots = rows.getInt(1);
+        }
+      }
+    }
+    if (currentSlots >= GARDEN_MAX_SLOTS) {
+      throw new BusinessRejectionException("Garden slots already at maximum");
+    }
+    int nextSlots = Math.min(GARDEN_MAX_SLOTS, Math.max(1, currentSlots + deltaSlots));
+    String upsertSql =
+        "INSERT INTO p9_garden_slots(owner, unlocked_slots) VALUES(?, ?)"
+            + " ON CONFLICT(owner) DO UPDATE SET unlocked_slots = excluded.unlocked_slots";
+    try (PreparedStatement stmt = connection.prepareStatement(upsertSql)) {
+      stmt.setLong(1, characterId);
+      stmt.setInt(2, nextSlots);
+      stmt.executeUpdate();
+    }
   }
 
   private static int readProgressionLevelInTx(
