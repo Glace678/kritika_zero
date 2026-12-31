@@ -12,6 +12,7 @@ import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -42,6 +43,42 @@ public final class L030ArchetypeAuthorityTest {
         "FAIL (" + msg + "): expected " + expected.getSimpleName() + " but succeeded");
   }
 
+  private static void checkThrowsMessage(
+      Class<? extends Throwable> expected,
+      String expectedMessageContains,
+      String forbiddenMessageContains,
+      ThrowingRunnable action,
+      String msg) {
+    try {
+      action.run();
+    } catch (Throwable t) {
+      if (!expected.isInstance(t)) {
+        throw new AssertionError(
+            "FAIL (" + msg + "): expected " + expected.getSimpleName() + ", got " + t, t);
+      }
+      String actual = t.getMessage() == null ? "" : t.getMessage();
+      check(
+          actual.contains(expectedMessageContains),
+          msg + ": expected message containing \"" + expectedMessageContains + "\", got \"" + actual + "\"");
+      if (forbiddenMessageContains != null) {
+        check(
+            !actual.contains(forbiddenMessageContains),
+            msg + ": unexpected message containing \"" + forbiddenMessageContains + "\", got \"" + actual + "\"");
+      }
+      return;
+    }
+    throw new AssertionError(
+        "FAIL (" + msg + "): expected " + expected.getSimpleName() + " but succeeded");
+  }
+
+  private static Set<String> buildIdSet(String prefix, int count) {
+    Set<String> ids = new LinkedHashSet<>(count);
+    for (int i = 0; i < count; i++) {
+      ids.add(prefix + i);
+    }
+    return ids;
+  }
+
   @FunctionalInterface
   private interface ThrowingRunnable {
     void run() throws Exception;
@@ -63,6 +100,7 @@ public final class L030ArchetypeAuthorityTest {
         verifyLevelBoundsFiltering(synergy, coach, catalog);
         verifyRuleRequiredClassBinding(synergy, coach, catalog);
         verifyInputValidation(synergy, coach, catalog);
+        verifyArchetypeRuleSinglePassBounds();
       }
       System.out.println("L030_ARCHETYPE_AUTHORITY_TEST_PASSED");
     } finally {
@@ -300,6 +338,78 @@ public final class L030ArchetypeAuthorityTest {
             "VALID_ID", "Bad Class", Set.of("Equip_Sword_Myth"), 1, Set.of(), 0, bonus, "BAD CLASS!"),
         "Malformed requiredClassId must be rejected");
     System.out.println("[PASS] Authoritative input and native ID validation");
+  }
+
+  private static void verifyArchetypeRuleSinglePassBounds() {
+    var bonus = new BuildcraftSynergyService.StatDelta(100.0, 0.01, 0.05, 100.0);
+    Set<String> items65 = buildIdSet("Item_", BuildcraftSynergyService.MAX_RULE_REQUIRED_IDS + 1);
+    Set<String> items129 = buildIdSet("Item_", BuildcraftSynergyService.MAX_EQUIPPED_SKILLS + 1);
+    String expectedItemErr =
+        "requiredItems exceeds max size " + BuildcraftSynergyService.MAX_RULE_REQUIRED_IDS;
+    String expectedSkillErr =
+        "requiredSkills exceeds max size " + BuildcraftSynergyService.MAX_RULE_REQUIRED_IDS;
+    String wrongErr = "ids exceeds max size " + BuildcraftSynergyService.MAX_EQUIPPED_SKILLS;
+
+    checkThrowsMessage(
+        IllegalArgumentException.class,
+        expectedItemErr,
+        wrongErr,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "OVER_65", "Over 65", items65, 1, Set.of(), 0, bonus),
+        "65 requiredItems must report requiredItems exceeds max size 64");
+    checkThrowsMessage(
+        IllegalArgumentException.class,
+        expectedItemErr,
+        wrongErr,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "OVER_129", "Over 129", items129, 1, Set.of(), 0, bonus),
+        "129 requiredItems must report requiredItems exceeds max size 64 instead of ids 128");
+    checkThrowsMessage(
+        IllegalArgumentException.class,
+        expectedSkillErr,
+        wrongErr,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "OVER_SKILLS_65", "Over 65", Set.of(), 0, items65, 1, bonus),
+        "65 requiredSkills must report requiredSkills exceeds max size 64");
+    checkThrowsMessage(
+        IllegalArgumentException.class,
+        expectedSkillErr,
+        wrongErr,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "OVER_SKILLS_129", "Over 129", Set.of(), 0, items129, 1, bonus),
+        "129 requiredSkills must report requiredSkills exceeds max size 64 instead of ids 128");
+
+    Set<String> items64 = buildIdSet("Item_", BuildcraftSynergyService.MAX_RULE_REQUIRED_IDS);
+    var exactMaxRule =
+        new BuildcraftSynergyService.ArchetypeRule(
+            " EXACT_64 ", "Exact 64", items64, 64, null, 0, bonus, " WARRIOR ");
+    check("EXACT_64".equals(exactMaxRule.archetypeId()), "archetypeId whitespace must be stripped");
+    check("WARRIOR".equals(exactMaxRule.requiredClassId()), "requiredClassId whitespace must be stripped");
+    check(exactMaxRule.requiredItems().size() == 64, "64 valid requiredItems must be preserved");
+    check(exactMaxRule.requiredSkills().isEmpty(), "null requiredSkills must normalize to empty set");
+
+    var unrestricted =
+        new BuildcraftSynergyService.ArchetypeRule("ANY_CLASS", "Any", null, 0, Set.of(), 0, bonus, null);
+    check(unrestricted.requiredClassId() == null && unrestricted.requiredItems().isEmpty(),
+        "null requiredClassId and null requiredItems must be allowed");
+
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "BAD_ITEM", "Bad", Set.of("DROP TABLE;"), 1, Set.of(), 0, bonus),
+        "Invalid format ID in requiredItems must be rejected");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> new BuildcraftSynergyService.ArchetypeRule(
+            "BAD_SKILL", "Bad", Set.of(), 0, Set.of("BAD SKILL!"), 1, bonus),
+        "Invalid format ID in requiredSkills must be rejected");
+    check(
+        BuildcraftSynergyService.isValidId("Equip_Sword.01")
+            && BuildcraftSynergyService.isValidNativeId("Equip_Sword.01")
+            && !BuildcraftSynergyService.isValidId("BAD ID!")
+            && !BuildcraftSynergyService.isValidId(null),
+        "isValidId must delegate consistently to isValidNativeId");
+    System.out.println("[PASS] ArchetypeRule single-pass bounds and ID validation");
   }
 
   private static BuildCoachService createCoach(Path dir) throws Exception {

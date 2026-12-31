@@ -27,11 +27,8 @@ public final class BuildcraftSynergyService {
     return id != null && SAFE_ID_PATTERN.matcher(id).matches();
   }
 
-  private static final Pattern VALID_ID_PATTERN =
-      Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
-
   public static boolean isValidId(String id) {
-    return id != null && VALID_ID_PATTERN.matcher(id).matches();
+    return isValidNativeId(id);
   }
   public static final double MAX_TOTAL_ATTACK_POWER = 1_000_000_000.0;
   public static final double MAX_TOTAL_CRIT_DAMAGE = 100.0;
@@ -107,12 +104,17 @@ public final class BuildcraftSynergyService {
     }
 
     public ArchetypeRule {
-      if (archetypeId == null || archetypeId.isBlank() || !isValidId(archetypeId.strip())) {
+      if (archetypeId == null || archetypeId.isBlank()) {
         throw new IllegalArgumentException("ArchetypeRule archetypeId must be a valid original ID");
       }
       archetypeId = archetypeId.strip();
+      if (archetypeId.length() > MAX_ID_LENGTH) {
+        throw new IllegalArgumentException(
+            "ArchetypeRule archetypeId exceeds max length " + MAX_ID_LENGTH);
+      }
       if (!isValidNativeId(archetypeId)) {
-        throw new IllegalArgumentException("ArchetypeRule archetypeId has invalid format: " + archetypeId);
+        throw new IllegalArgumentException(
+            "ArchetypeRule archetypeId has invalid format: " + archetypeId);
       }
       if (requiredClassId != null) {
         requiredClassId = requiredClassId.strip();
@@ -120,31 +122,21 @@ public final class BuildcraftSynergyService {
           throw new IllegalArgumentException("ArchetypeRule requiredClassId has invalid format");
         }
       }
-      if (archetypeId.strip().length() > MAX_ID_LENGTH) {
-        throw new IllegalArgumentException(
-            "ArchetypeRule archetypeId exceeds max length " + MAX_ID_LENGTH);
-      }
       if (minRequiredItems < 0 || minRequiredSkills < 0) {
-        throw new IllegalArgumentException("ArchetypeRule minRequiredItems and minRequiredSkills must be >= 0");
+        throw new IllegalArgumentException(
+            "ArchetypeRule minRequiredItems and minRequiredSkills must be >= 0");
       }
-      requiredItems = normalizeAndValidateIds(requiredItems, "requiredItems");
-      requiredSkills = normalizeAndValidateIds(requiredSkills, "requiredSkills");
-      requiredItems = normalizeValidatedIds(requiredItems, "requiredItems");
-      requiredSkills = normalizeValidatedIds(requiredSkills, "requiredSkills");
-      requiredItems = normalizeIds(requiredItems, MAX_RULE_REQUIRED_IDS, "requiredItems");
-      requiredSkills = normalizeIds(requiredSkills, MAX_RULE_REQUIRED_IDS, "requiredSkills");
+      requiredItems =
+          normalizeAndValidateIds(requiredItems, MAX_RULE_REQUIRED_IDS, "requiredItems");
+      requiredSkills =
+          normalizeAndValidateIds(requiredSkills, MAX_RULE_REQUIRED_IDS, "requiredSkills");
       if (minRequiredItems > requiredItems.size()) {
-        throw new IllegalArgumentException("minRequiredItems exceeds deduplicated requiredItems size");
+        throw new IllegalArgumentException(
+            "minRequiredItems exceeds deduplicated requiredItems size");
       }
       if (minRequiredSkills > requiredSkills.size()) {
-        throw new IllegalArgumentException("minRequiredSkills exceeds deduplicated requiredSkills size");
-      }
-      if (requiredClassId != null) {
-        String trimmedClass = requiredClassId.strip();
-        if (!isValidId(trimmedClass)) {
-          throw new IllegalArgumentException("ArchetypeRule requiredClassId must be a valid original ID");
-        }
-        requiredClassId = trimmedClass;
+        throw new IllegalArgumentException(
+            "minRequiredSkills exceeds deduplicated requiredSkills size");
       }
       if (activationBonus == null
           || !isWithinBonusBound(activationBonus.attackPower(), MAX_TOTAL_ATTACK_POWER)
@@ -361,17 +353,6 @@ public final class BuildcraftSynergyService {
     return new StatDelta(atk, crit, critDmg, hp);
   }
 
-  private static Set<String> normalizeValidatedIds(Set<String> raw, String fieldName) {
-    Set<String> normalized = normalizeIds(raw);
-    for (String id : normalized) {
-      if (!isValidId(id)) {
-        throw new IllegalArgumentException(
-            "ArchetypeRule " + fieldName + " contains invalid original ID: " + id);
-      }
-    }
-    return normalized;
-  }
-
   static Set<String> normalizeIds(Set<String> raw) {
     return normalizeIds(raw, MAX_EQUIPPED_SKILLS, "ids");
   }
@@ -398,11 +379,13 @@ public final class BuildcraftSynergyService {
     return out.isEmpty() ? Set.of() : Collections.unmodifiableSet(out);
   }
 
-  private static Set<String> normalizeAndValidateIds(Set<String> raw, String fieldName) {
-    Set<String> normalized = normalizeIds(raw);
+  private static Set<String> normalizeAndValidateIds(
+      Set<String> raw, int maxSize, String fieldName) {
+    Set<String> normalized = normalizeIds(raw, maxSize, fieldName);
     for (String id : normalized) {
       if (!isValidNativeId(id)) {
-        throw new IllegalArgumentException("ArchetypeRule " + fieldName + " contains invalid ID: " + id);
+        throw new IllegalArgumentException(
+            "ArchetypeRule " + fieldName + " contains invalid ID: " + id);
       }
     }
     return normalized;
