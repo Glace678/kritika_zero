@@ -445,7 +445,20 @@ public final class OrdinaryMailJournal {
       long goldAfter,
       long diaAfter)
       throws SQLException {
+    claimed(connection, recipient, mail, booked, goldAfter, diaAfter, Map.of());
+  }
+
+  public static void claimed(
+      Connection connection,
+      long recipient,
+      Message mail,
+      BookedEscrow booked,
+      long goldAfter,
+      long diaAfter,
+      Map<Long, Long> uidRemaps)
+      throws SQLException {
     require(booked != null && escrow(recipient, mail.id()).equals(booked.account()));
+    Map<Long, Long> safeRemaps = uidRemaps == null ? Map.of() : uidRemaps;
     String requestKey = key("claim", recipient, mail.id());
     requireUnsettledBeforeWrite(connection, requestKey, booked.account());
     var ledger = new UnifiedGameLedgerRepository(connection, CLAIM, requestKey);
@@ -457,7 +470,12 @@ public final class OrdinaryMailJournal {
       ledger.transfer(booked.account(), sink, "DIA", 0L, booked.dia(), 0L, diaAfter);
     }
     for (BookedItem item : booked.items()) {
-      ledger.transfer(booked.account(), sink, item.asset(), item.itemUid(), item.units(), 0L, item.units());
+      Long remapped = safeRemaps.get(item.itemUid());
+      if (remapped != null && remapped != item.itemUid()) {
+        ledger.remapEscrowUid(booked.account(), sink, item.asset(), item.itemUid(), remapped, item.units());
+      } else {
+        ledger.transfer(booked.account(), sink, item.asset(), item.itemUid(), item.units(), 0L, item.units());
+      }
     }
   }
 

@@ -242,10 +242,18 @@ public final class MailService {
     long goldAfter = EconomyTransaction.gold(conn, owner, mail.gold());
     long diaAfter = TradeModels.adjustCharacterCurrency(conn, owner, "dia", meta[0]);
     long quartzAfter = adjustQuartz(conn, owner, meta[1]);
-    List<FeatureDb.InventoryChange> grants = heldItems.isEmpty()
-        ? grantLegacyItem(conn, owner, mail)
-        : restoreEscrowedItems(conn, owner, id, heldItems);
-    recordClaimJournals(conn, owner, mail, before, goldAfter, diaAfter, heldCount, milestone, escrow, grants);
+    List<FeatureDb.InventoryChange> grants;
+    Map<Long, Long> uidRemaps;
+    if (heldItems.isEmpty()) {
+      grants = grantLegacyItem(conn, owner, mail);
+      uidRemaps = Map.of();
+    } else {
+      MailEscrow.RestoreResult restore = restoreEscrowedItems(conn, owner, id, heldItems);
+      grants = restore.grants();
+      uidRemaps = restore.uidRemaps();
+    }
+    recordClaimJournals(
+        conn, owner, mail, before, goldAfter, diaAfter, heldCount, milestone, escrow, grants, uidRemaps);
     EconomyTransaction.change(
         conn, "UPDATE mail_currency_meta SET claimed_at=unixepoch() WHERE mail_id=?", id);
     return new ClaimDetail(goldAfter, diaAfter, quartzAfter, List.copyOf(grants));
