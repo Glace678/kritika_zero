@@ -54,6 +54,7 @@ public final class GuildBossEndToEndRegression {
       try (Database db = new Database(dbPath.toString())) {
         try {
           verifyCrossGuildWeeklyLockAndZeroContribution(db);
+          verifySequentialUnlockAndAntiResummon(db);
         } finally {
           P12WaveRouter.shutdownBatchEngine(db);
         }
@@ -88,6 +89,8 @@ public final class GuildBossEndToEndRegression {
       check(guildDao.bossPoint(100L, 1L) == 0L, "empty db bossPoint returns 0L");
       check(!hasTable(db, "guild_boss_member_progress"), "bossPoint must not create tables");
       check(!hasTable(db, "guild_boss_spawn"), "boss_spawn must not be created on empty db");
+      check(!hasTable(db, "guild_boss_cycle_progress"), "cycle_progress must not be created on empty db");
+      check(!hasTable(db, "guild_boss_reward_claim_lock"), "reward_claim_lock must not be created on empty db");
     }
   }
 
@@ -405,6 +408,93 @@ public final class GuildBossEndToEndRegression {
     dispatchNoReply(db, hopper, GuildExpeditionService.OP_REWARD_GUILD_BOSS, new byte[0]);
     check(gold(db, 101) == hopperGoldBefore + 40_000L,
         "hopper cannot re-claim stage 2 reward");
+
+    // Verify per-stage cross-guild claim lock table recorded both stage 1 (guild 777) and stage 2 (guild 779)
+    check(queryLong(db,
+        "SELECT COUNT(*) FROM guild_boss_reward_claim_lock WHERE character_id=101 AND stage_level=1 AND guild_id=777") == 1L,
+        "claim lock recorded for character 101 stage 1 in guild 777");
+    check(queryLong(db,
+        "SELECT COUNT(*) FROM guild_boss_reward_claim_lock WHERE character_id=101 AND stage_level=2 AND guild_id=779") == 1L,
+        "claim lock recorded for character 101 stage 2 in guild 779");
+  }
+
+  private static void verifySequentialUnlockAndAntiResummon(Database db) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    exec(db, "INSERT INTO account(id,login) VALUES(7,'acc_lv10')");
+    exec(db, "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold,dia) "
+        + "VALUES(107,7,0,'GuildMasterLv10',1,70,0,2000000,10)");
+    exec(db, "INSERT INTO character_protocol_identity VALUES(107,10007)");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,level,capacity,novice) "
+        + "VALUES(780,'ObsidianCitadel',107,10,30,0)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) "
+        + "VALUES(107,780,'MASTER',1004)");
+
+    Session lv10Master = session(107, "acc_lv10");
+    byte[] reqStage1 = new PacketWriter().u32(1).toByteArray();
+    byte[] reqStage2 = new PacketWriter().u32(2).toByteArray();
+    byte[] reqStage3 = new PacketWriter().u32(3).toByteArray();
+    byte[] reqStage5 = new PacketWriter().u32(5).toByteArray();
+
+    // 1. Level-10 guild before clearing stage 1 cannot skip directly to stage 5
+    long goldStart = gold(db, 107);
+    Map<String, Object> skipStage5 =
+        dispatchDecode(db, lv10Master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, reqStage5);
+    check(((Number) skipStage5.get("Result")).intValue() == 6,
+        "skipping directly to stage 5 before clearing stage 1 is rejected");
+    check(gold(db, 107) == goldStart, "officer gold unchanged when stage 5 skip is rejected");
+    check(queryLong(db,
+        "SELECT COUNT(*) FROM guild_boss_spawn WHERE guild_id=780 AND state='ACTIVE'") == 0L,
+        "no active stage 5 boss spawned on rejected skip");
+
+    // 2. Summon and clear stage 1
+    Map<String, Object> summon1 =
+        dispatchDecode(db, lv10Master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, reqStage1);
+    check(((Number) summon1.get("Result")).intValue() == 0, "stage 1 summon succeeds");
+    long goldAfterStage1 = gold(db, 107);
+    check(goldAfterStage1 == goldStart - 100_000L, "stage 1 summon debits 100000 gold");
+    var kill1 = GuildExpeditionService.recordGuildBossBattleResult(
+        dao, 780, 107, 1_000_000L, System.currentTimeMillis());
+    check(kill1.defeated(), "guild 780 stage 1 defeated");
+
+    // 3. Same-cycle re-summon of cleared stage 1 is rejected without charging gold
+    Map<String, Object> resummon1 =
+        dispatchDecode(db, lv10Master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, reqStage1);
+    check(((Number) resummon1.get("Result")).intValue() == 6,
+        "same-cycle re-summon of cleared stage 1 is rejected");
+    check(gold(db, 107) == goldAfterStage1, "gold unchanged on rejected stage 1 re-summon");
+
+    // 4. Skipping stage 2 to summon stage 3 is also rejected
+    Map<String, Object> skipStage3 =
+        dispatchDecode(db, lv10Master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, reqStage3);
+    check(((Number) skipStage3.get("Result")).intValue() == 6,
+        "skipping stage 2 to stage 3 is rejected");
+    check(gold(db, 107) == goldAfterStage1, "gold unchanged on rejected stage 3 skip");
+
+    // 5. Explicit stage 2 summon succeeds and spawns GuildBoss_Stage02
+    Map<String, Object> summon2 =
+        dispatchDecode(db, lv10Master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, reqStage2);
+    check(((Number) summon2.get("Result")).intValue() == 0, "explicit stage 2 summon succeeds");
+    check(gold(db, 107) == goldAfterStage1 - 200_000L, "stage 2 summon debits 200000 gold");
+    DecodedBossInfos stage2Infos = decodeBossInfos(
+        dispatchRaw(db, lv10Master, GuildExpeditionService.OP_GET_GUILD_BOSS_INFOS, new byte[0]).body());
+    check(stage2Infos.stageLevel() == 2 && "GuildBoss_Stage02".equals(stage2Infos.bossId()),
+        "explicit stage 2 active boss reflected in 0x9186");
+
+    // 6. After clearing all 5 stages in this cycle, further summons (parameterless or explicit) are rejected
+    var kill2 = GuildExpeditionService.recordGuildBossBattleResult(
+        dao, 780, 107, 2_500_000L, System.currentTimeMillis());
+    check(kill2.defeated(), "guild 780 stage 2 defeated");
+    exec(db, "UPDATE guild_boss_cycle_progress SET highest_cleared_stage=5 WHERE guild_id=780");
+    long goldAfterAllClear = gold(db, 107);
+    Map<String, Object> afterAllClearAuto =
+        dispatchDecode(db, lv10Master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, new byte[0]);
+    check(((Number) afterAllClearAuto.get("Result")).intValue() == 6,
+        "parameterless summon rejected after clearing all 5 stages in cycle");
+    Map<String, Object> afterAllClearExplicit =
+        dispatchDecode(db, lv10Master, GuildExpeditionService.OP_SUMMON_GUILD_BOSS, reqStage1);
+    check(((Number) afterAllClearExplicit.get("Result")).intValue() == 6,
+        "explicit stage 1 summon rejected after clearing all 5 stages in cycle");
+    check(gold(db, 107) == goldAfterAllClear, "gold unchanged after all-clear summon rejections");
   }
 
   private record DecodedBossInfos(
