@@ -1,5 +1,5 @@
 /* 【模块职责】读取原版 ReturneeInfo.xml 并持久化管理回归玩家加成与目标装备心愿单保底。
- * 【上游入口与下游输出】读取 Common/Database/ReturneeInfo.xml，读写幂等表 p14_returnee_wishlist。
+ * 【上游入口与下游输出】读取 Common/Database/ReturneeInfo.xml，读写幂等表 p14_returnee_wishlist 与 p14_returnee_account_window。
  * 【线程模型与不变量】策略不可变；数据库写操作走显式连接，达到保底次数必出目标装备并清零进度。
  * 【安全修改指南（供人类与轻量 AI 阅读）】严禁对线上 jfzr.db 跑测试；表结构变更须保持向后兼容。
  */
@@ -34,6 +34,7 @@ public final class ReturneeWishlistService {
   private static final Pattern ITEM_ID_PATTERN = Pattern.compile("[A-Za-z0-9_]{1,160}");
   private static final Pattern CANONICAL_UINT = Pattern.compile("[0-9]{1,6}");
   private static final Pattern GIFT_ID_PATTERN = Pattern.compile("[A-Za-z0-9_]{1,160}");
+  public static final long MILLIS_PER_DAY = 86_400_000L;
 
   public record ReturneeGrade(
       int gradeId, int absentDays, int benefitDays, String giftItemId, int giftCount) {}
@@ -62,6 +63,10 @@ public final class ReturneeWishlistService {
     public boolean matchesCharacter(int classType, int level) {
       boolean classOk = allowedClasses.isEmpty() || allowedClasses.contains(classType);
       return classOk && level >= minLevel && level <= maxLevel;
+  public record ReturneeAccountWindow(
+      long accountId, int gradeId, long lastOfflineAtMs, long activatedAtMs, long expiresAtMs) {
+    public boolean isActiveAt(long nowMs) {
+      return nowMs >= activatedAtMs && nowMs < expiresAtMs;
     }
   }
 
@@ -160,21 +165,101 @@ public final class ReturneeWishlistService {
 
   public void ensureSchema(Connection conn) throws SQLException {
     try (var st = conn.createStatement()) {
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS p14_returnee_wishlist ("
-              + "character_id INTEGER PRIMARY KEY, "
-              + "target_item_id TEXT NOT NULL, "
-              + "clears INTEGER NOT NULL DEFAULT 0, "
-              + "threshold INTEGER NOT NULL DEFAULT 10, "
-              + "updated_at_ms INTEGER NOT NULL)");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS p14_returnee_wishlist_claim ("
-              + "claim_token TEXT PRIMARY KEY, "
-              + "character_id INTEGER NOT NULL, "
-              + "target_item_id TEXT NOT NULL, "
-              + "clears_consumed INTEGER NOT NULL, "
-              + "claimed_at_ms INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS p14_returnee_wishlist ("
+          + "character_id INTEGER PRIMARY KEY, target_item_id TEXT NOT NULL, "
+          + "clears INTEGER NOT NULL DEFAULT 0, threshold INTEGER NOT NULL DEFAULT 10, "
+          + "updated_at_ms INTEGER NOT NULL, account_id INTEGER)");
+      if (!columnExists(conn, "p14_returnee_wishlist", "account_id")) {
+        st.execute("ALTER TABLE p14_returnee_wishlist ADD COLUMN account_id INTEGER");
+      }
+      st.execute("CREATE TABLE IF NOT EXISTS p14_returnee_wishlist_claim ("
+          + "claim_token TEXT PRIMARY KEY, character_id INTEGER NOT NULL, "
+          + "target_item_id TEXT NOT NULL, clears_consumed INTEGER NOT NULL, claimed_at_ms INTEGER NOT NULL)");
+      st.execute("CREATE TABLE IF NOT EXISTS p14_returnee_account_window ("
+          + "account_id INTEGER PRIMARY KEY, grade_id INTEGER NOT NULL, "
+          + "last_offline_at_ms INTEGER NOT NULL, activated_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL)");
     }
+  }
+
+  public ReturneeAccountWindow activateReturneeWindow(
+      Connection conn, long accountId, long authoritativeOfflineAtMs, long nowMs) throws SQLException {
+    if (accountId <= 0 || authoritativeOfflineAtMs < 0 || nowMs < 0 || nowMs < authoritativeOfflineAtMs) {
+      throw new IllegalArgumentException("Invalid returnee window parameters or negative offline delta");
+    }
+    int absentDays = (int) Math.min(Integer.MAX_VALUE, (nowMs - authoritativeOfflineAtMs) / MILLIS_PER_DAY);
+    ReturneeGrade grade = evaluateGrade(absentDays);
+    if (grade == null || grade.benefitDays() <= 0) {
+      throw new IllegalStateException("Account not eligible for returnee window: absentDays=" + absentDays);
+    }
+    long expiresAtMs;
+    try {
+      expiresAtMs = Math.addExact(nowMs, Math.multiplyExact((long) grade.benefitDays(), MILLIS_PER_DAY));
+    } catch (ArithmeticException overflow) {
+      throw new IllegalArgumentException("Returnee window expiry overflow", overflow);
+    }
+    return inWriteTxn(conn, () -> {
+      ensureSchema(conn);
+      validateNewWindowTransition(readAccountWindow(conn, accountId), accountId, authoritativeOfflineAtMs, nowMs);
+      upsertAccountWindow(conn, accountId, grade.gradeId(), authoritativeOfflineAtMs, nowMs, expiresAtMs);
+      return new ReturneeAccountWindow(accountId, grade.gradeId(), authoritativeOfflineAtMs, nowMs, expiresAtMs);
+    });
+  }
+
+  private static void validateNewWindowTransition(
+      ReturneeAccountWindow existing, long accountId, long offlineAtMs, long nowMs) {
+    if (existing == null) {
+      return;
+    }
+    if (nowMs < existing.activatedAtMs()) {
+      throw new IllegalArgumentException("Timestamp rollback on returnee window activation");
+    }
+    if (offlineAtMs <= existing.lastOfflineAtMs()
+        || offlineAtMs < existing.activatedAtMs()
+        || nowMs < existing.expiresAtMs()) {
+      throw new IllegalStateException("Returnee window already active or cycle reused for account: " + accountId);
+    }
+  }
+
+  private static void upsertAccountWindow(
+      Connection conn, long accountId, int gradeId, long offlineAtMs, long activatedAtMs, long expiresAtMs)
+      throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "INSERT OR REPLACE INTO p14_returnee_account_window"
+            + "(account_id,grade_id,last_offline_at_ms,activated_at_ms,expires_at_ms) VALUES(?,?,?,?,?)")) {
+      ps.setLong(1, accountId);
+      ps.setInt(2, gradeId);
+      ps.setLong(3, offlineAtMs);
+      ps.setLong(4, activatedAtMs);
+      ps.setLong(5, expiresAtMs);
+      ps.executeUpdate();
+    }
+  }
+
+  public ReturneeAccountWindow readAccountWindow(Connection conn, long accountId) throws SQLException {
+    if (accountId <= 0) {
+      throw new IllegalArgumentException("Positive accountId required");
+    }
+    if (!tableExists(conn, "p14_returnee_account_window")) {
+      return null;
+    }
+    try (var ps = conn.prepareStatement(
+        "SELECT grade_id, last_offline_at_ms, activated_at_ms, expires_at_ms "
+            + "FROM p14_returnee_account_window WHERE account_id = ?")) {
+      ps.setLong(1, accountId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next()
+            ? new ReturneeAccountWindow(accountId, rs.getInt(1), rs.getLong(2), rs.getLong(3), rs.getLong(4))
+            : null;
+      }
+    }
+  }
+
+  public boolean isReturneeWindowActive(Connection conn, long accountId, long nowMs) throws SQLException {
+    if (accountId <= 0 || nowMs < 0) {
+      throw new IllegalArgumentException("Invalid returnee window query parameters");
+    }
+    ReturneeAccountWindow window = readAccountWindow(conn, accountId);
+    return policy.enabled() && window != null && window.isActiveAt(nowMs);
   }
 
   @FunctionalInterface
@@ -336,25 +421,63 @@ public final class ReturneeWishlistService {
     }
   }
 
+  public WishlistStatus recordStageClearForAccount(
+      Connection conn, long accountId, long characterId, long nowMs) throws SQLException {
+    if (accountId <= 0 || characterId <= 0 || nowMs < 0) {
+      throw new IllegalArgumentException("Invalid stage clear parameters");
+    }
+    return applyStageClear(conn, accountId, characterId, null, nowMs);
+  }
+
+  @Deprecated
   public WishlistStatus recordStageClear(
       Connection conn, long characterId, boolean isReturnee, long nowMs) throws SQLException {
     if (characterId <= 0 || nowMs < 0) {
       throw new IllegalArgumentException("Invalid stage clear parameters");
     }
-    int increment = isReturnee && policy.enabled() ? 2 : 1;
+    return applyStageClear(conn, null, characterId, isReturnee, nowMs);
+  }
+
+  private WishlistStatus applyStageClear(
+      Connection conn, Long accountId, long characterId, Boolean legacyReturnee, long nowMs)
+      throws SQLException {
     return inWriteTxn(conn, () -> {
       ensureSchema(conn);
+      verifyWishlistClearPreconditions(conn, characterId, accountId, nowMs);
+      boolean boosted = legacyReturnee != null
+          ? (legacyReturnee && policy.enabled())
+          : isReturneeWindowActive(conn, accountId, nowMs);
       try (var ps = conn.prepareStatement(
-          "UPDATE p14_returnee_wishlist SET clears = clears + ?, updated_at_ms = ? WHERE character_id = ?")) {
-        ps.setInt(1, increment);
+          "UPDATE p14_returnee_wishlist SET clears = clears + ?, updated_at_ms = ?, "
+              + "account_id = COALESCE(account_id, ?) WHERE character_id = ?")) {
+        ps.setInt(1, boosted ? 2 : 1);
         ps.setLong(2, nowMs);
-        ps.setLong(3, characterId);
-        if (ps.executeUpdate() == 0) {
-          throw new IllegalStateException("Wishlist not set for character: " + characterId);
-        }
+        ps.setObject(3, accountId);
+        ps.setLong(4, characterId);
+        ps.executeUpdate();
       }
       return readStatus(conn, characterId);
     });
+  }
+
+  private static void verifyWishlistClearPreconditions(
+      Connection conn, long characterId, Long expectedAccountId, long nowMs) throws SQLException {
+    try (var ps = conn.prepareStatement(
+        "SELECT updated_at_ms, account_id FROM p14_returnee_wishlist WHERE character_id = ?")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalStateException("Wishlist not set for character: " + characterId);
+        }
+        if (nowMs < rs.getLong(1)) {
+          throw new IllegalArgumentException("Timestamp rollback: nowMs=" + nowMs + " < updatedAtMs=" + rs.getLong(1));
+        }
+        Object bound = rs.getObject(2);
+        if (expectedAccountId != null && bound != null && ((Number) bound).longValue() != expectedAccountId) {
+          throw new IllegalArgumentException("Character wishlist bound to another account: " + characterId);
+        }
+      }
+    }
   }
 
   public String claimGuaranteedItem(Connection conn, long characterId, long nowMs) throws SQLException {
@@ -506,6 +629,17 @@ public final class ReturneeWishlistService {
         int clears = rs.getInt(2);
         int threshold = rs.getInt(3);
         return new WishlistStatus(characterId, item, clears, threshold, clears >= threshold);
+      }
+    }
+  }
+
+  private static boolean columnExists(Connection conn, String tableName, String columnName)
+      throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")) {
+      ps.setString(1, tableName);
+      ps.setString(2, columnName);
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
       }
     }
   }
