@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,16 +15,20 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class ReforgeDiceRegression {
   private static final int OP_REFORGE_DICE = P12InventoryTransformService.OP_REFORGE_DICE;
@@ -77,6 +82,7 @@ public final class ReforgeDiceRegression {
         Map<Integer, String> firstRoll = verifyPositiveReforgeAndReload(db, dbPath, player1);
         verifyLockPreservation(db, player1, firstRoll);
         verifyRejectionAndRollbackCases(db, player1);
+        verifyOnlineTownAliveCircuitBreakerAndSessionMismatch(db, player1);
         verifyExpiryAndZeroStackGuards(dbPath.getParent().resolve("dice-expiry-test.db"));
         verifyMissingXmlFailClosed(db, resourceDir, player1);
         verifyCashExchange0xC843Intact(db, player1);
@@ -167,6 +173,111 @@ public final class ReforgeDiceRegression {
 
     // Restore material count for missing-XML test
     updateMaterialCount(db, 2001L, matBefore);
+  }
+
+  private static void verifyOnlineTownAliveCircuitBreakerAndSessionMismatch(
+      Database db, Session offlinePlayer1) throws Exception {
+    long goldBefore = readGold(db, 101);
+    int matBefore = readMaterialCount(db, 101, "Mat_Dice_Stone");
+    int countBefore = readReforgeCount(db, 101, 1001L);
+    Map<Integer, String> optsBefore = loadOptions(db, 101, 1001L);
+    byte[] rawBody = new PacketWriter().u32(0).u32(19).u64(1001L).toByteArray();
+    byte[] envBody = wrapNativeEnvelope(OP_REFORGE_DICE, rawBody, 1);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+    try {
+      Session online = new Session("dice-online-101", channel, Stage.GAME);
+      online.characterId(101);
+      online.playerSerial(10001);
+      online.account("DiceTester1");
+
+      // 1. Online dungeon (non-town) and dead states rejected with zero mutations.
+      online.villageEntry(false);
+      online.combatPlayerHp(100.0);
+      DecodedReforgeReply dungeonReply = sendRawReforge(db, online, envBody);
+      check(dungeonReply.result() == 1 && dungeonReply.options().isEmpty(),
+          "online dungeon 0xC844 returns Result=1");
+
+      online.villageEntry(true);
+      online.combatPlayerHp(0.0);
+      DecodedReforgeReply deadReply = sendRawReforge(db, online, envBody);
+      check(deadReply.result() == 1 && deadReply.options().isEmpty(),
+          "online dead 0xC844 returns Result=1");
+
+      online.villageEntry(false);
+      online.combatPlayerHp(0.0);
+      DecodedReforgeReply dungeonDeadReply = sendRawReforge(db, online, envBody);
+      check(dungeonDeadReply.result() == 1 && dungeonDeadReply.options().isEmpty(),
+          "online dungeon+dead 0xC844 returns Result=1");
+
+      // 2. Circuit breaker jfzr.p12.stockSync=false rejects both online and offline 0xC844.
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
+      System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
+      DecodedReforgeReply breakerOnline = sendRawReforge(db, online, envBody);
+      check(breakerOnline.result() == 1 && breakerOnline.options().isEmpty(),
+          "stockSync=false rejects online 0xC844");
+      DecodedReforgeReply breakerOffline = sendReforge(db, offlinePlayer1, 0, 19, 1001L);
+      check(breakerOffline.result() == 1 && breakerOffline.options().isEmpty(),
+          "stockSync=false rejects offline 0xC844");
+      restoreSystemProp(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
+
+      // 3. Session characterId mismatch rejected directly at ReforgeDiceService entry.
+      Session player2 = makeSession(102, 10002, "DiceTester2");
+      Map<String, Object> mismatchOverrides = new LinkedHashMap<>();
+      ReforgeDiceService.handleReforgeDice(
+          new P12WaveStateDao(db), 101, player2, new Packet(OP_REFORGE_DICE, rawBody), mismatchOverrides);
+      check(Integer.valueOf(1).equals(mismatchOverrides.get("Result")),
+          "session characterId mismatch rejects 0xC844");
+
+      // Verify zero gold/material/option mutations across all negative checks.
+      check(readGold(db, 101) == goldBefore, "guard rejections leave gold unchanged");
+      check(readMaterialCount(db, 101, "Mat_Dice_Stone") == matBefore,
+          "guard rejections leave material unchanged");
+      check(readReforgeCount(db, 101, 1001L) == countBefore,
+          "guard rejections leave reforge_count unchanged");
+      check(loadOptions(db, 101, 1001L).equals(optsBefore),
+          "guard rejections leave dice options unchanged");
+
+      // 4. Online alive-in-town with stockSync enabled still succeeds.
+      DecodedReforgeReply aliveTownOk = sendRawReforge(db, online, envBody);
+      check(aliveTownOk.result() == 0 && aliveTownOk.options().size() == 3,
+          "online alive-in-town 0xC844 succeeds");
+      check(readGold(db, 101) == goldBefore - 5000L, "online alive-in-town deducts gold");
+      check(readMaterialCount(db, 101, "Mat_Dice_Stone") == matBefore - 3,
+          "online alive-in-town deducts material");
+      check(readReforgeCount(db, 101, 1001L) == countBefore + 1,
+          "online alive-in-town increments reforge_count");
+    } finally {
+      restoreSystemProp(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
+  }
+
+  private static void restoreSystemProp(String key, String prev) {
+    if (prev == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, prev);
+    }
   }
 
   private static void verifyExpiryAndZeroStackGuards(Path expiryDbPath) throws Exception {

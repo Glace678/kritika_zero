@@ -502,9 +502,49 @@ public final class JewelSocketServiceRegression {
           "online dead 0x2483 rejected");
       check(queryGold(db, 501) == 10_000L, "non-town/dead 0xCC18 leaves gold unchanged");
 
-      // 3. Alive in town: unvalidated write routes fail closed with zero progression writes
+      // 2b. Online dungeon+dead session rejects unimplemented InventorySystem 0x2A78 and 6 growth routes
+      online.villageEntry(false);
+      online.combatPlayerHp(0.0);
+      check(intVal(dispatchReply(db, online, 0x2A78, new byte[0]), "Result") == 1,
+          "online dungeon+dead unimplemented 0x2A78 returns Result=1");
+      byte[] envMakeSocket = wrapNativeEnvelope(
+          P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0), 1);
+      byte[] envUpgradeSocket = wrapNativeEnvelope(
+          P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0), 2);
+      byte[] envInsertJewel = wrapNativeEnvelope(
+          P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 0), 3);
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET, envMakeSocket),
+              "Result") == 1,
+          "online dungeon+dead 0x0459 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET, envUpgradeSocket),
+              "Result") == 1,
+          "online dungeon+dead 0x8CA4 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_INSERT_JEWEL_ITEM, envInsertJewel),
+              "Result") == 1,
+          "online dungeon+dead 0xF1D8 rejected");
+      Map<String, Object> deadStarPiece = dispatchReply(
+          db, online, P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+          StarEngraveService.encodeMakePieceRequest(1L, 0));
+      check(intVal(deadStarPiece, "Result") == 1
+              && Boolean.FALSE.equals(deadStarPiece.get("IsMakeSuccess")),
+          "online dungeon+dead 0x1BF1 rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+              StarEngraveService.encodeLevelUpRequest(1L)), "Result") == 1,
+          "online dungeon+dead 0xD7DA rejected");
+      check(intVal(dispatchReply(db, online, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT,
+              new PacketWriter().u32(0).toByteArray()), "Result") == 1,
+          "online dungeon+dead 0x951F rejected");
+      check(countProgressionRows(db, 501) == 0,
+          "online dungeon+dead 0x2A78 and growth routes wrote zero progression rows");
+
+      // 3. Alive in town: unvalidated write routes (including unimplemented InventorySystem 0x2A78) fail closed
+      online.villageEntry(true);
       online.combatPlayerHp(100.0);
       int[] blockedOpcodes = {
+        0x2A78,
         P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
         P12InventoryTransformService.OP_UNLOCK_BANK_EXPIRED,
         P12InventoryTransformService.OP_SHOP_TELEPORT_VILLAGE,

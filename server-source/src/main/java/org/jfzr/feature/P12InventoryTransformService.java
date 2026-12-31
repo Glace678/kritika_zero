@@ -226,9 +226,25 @@ public final class P12InventoryTransformService {
     return !stock.applied() && session.channel() != null && P12StockSaveBridge.isEnabled();
   }
 
+  private static boolean isTownAliveItemTransform(int opcode) {
+    return opcode == OP_REFORGE_DICE
+        || opcode == OP_STAR_ENGRAVE_PIECE
+        || opcode == OP_STAR_ENGRAVE_LEVELUP
+        || opcode == OP_MAKE_JEWEL_SOCKET
+        || opcode == OP_UPGRADE_JEWEL_SOCKET
+        || opcode == OP_INSERT_JEWEL_ITEM;
+  }
+
   private static void handleItemTransform(P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
     int opcode = packet.opcode();
+    if (isTownAliveItemTransform(opcode) && !isOnlineTownAlive(clientSession)) {
+      overrides.put("Result", 1);
+      if (opcode == OP_STAR_ENGRAVE_PIECE) {
+        overrides.put("IsMakeSuccess", false);
+      }
+      return;
+    }
     if (opcode == OP_REFORGE_DICE) {
       ReforgeDiceService.handleReforgeDice(stateDao, characterId, clientSession, packet, overrides);
       return;
@@ -335,6 +351,10 @@ public final class P12InventoryTransformService {
         stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
     }
+    if (isOnlineOrMissing(clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
     stateDao.incrementProgressionLevel(
         characterId, "inventory_op_" + Integer.toHexString(opcode), "OK", 1);
   }
@@ -362,6 +382,10 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_EQUIP_AVATAR_QUICKSLOT) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       P12TownConvenienceService.handleEquipAvatarQuickSlot(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
