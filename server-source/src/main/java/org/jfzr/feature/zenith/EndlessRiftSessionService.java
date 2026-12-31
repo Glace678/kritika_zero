@@ -405,7 +405,7 @@ public final class EndlessRiftSessionService {
         s.deathCount++;
         updatedDeaths = s.deathCount;
       }
-      persistSession(db, s, true, false);
+      persistSessionOrEvict(db, characterId, s, true, false);
       return updatedDeaths;
     });
   }
@@ -567,8 +567,8 @@ public final class EndlessRiftSessionService {
       }
       long resolvedSeed = resolveRunSeed(db, characterId, seed, authoritativeWeekId);
       RiftFloorState state = startRun(characterId, resolvedSeed, authoritativeWeekId);
+      persistSessionOrEvict(db, characterId, sessions.get(characterId), true, true);
       unclearedExitedSeeds.remove(characterId);
-      persistSession(db, sessions.get(characterId), true, true);
       return statusPacket(S2C_RIFT_ENTER, 0, state);
     });
   }
@@ -643,7 +643,7 @@ public final class EndlessRiftSessionService {
           resumeRunLocked(db, characterId);
         }
         RiftFloorState state = moveDirection(characterId, dir);
-        persistSession(db, sessions.get(characterId), true, false);
+        persistSessionOrEvict(db, characterId, sessions.get(characterId), true, false);
         return statusPacket(S2C_RIFT_MOVE, 0, state);
       } catch (IllegalArgumentException | IllegalStateException rejected) {
         return statusPacket(S2C_RIFT_MOVE, 1, null);
@@ -658,7 +658,7 @@ public final class EndlessRiftSessionService {
           resumeRunLocked(db, characterId);
         }
         RiftFloorState state = observePlayerDodgeAndAdvance(characterId, dodgeLane, bossDefeated);
-        persistSession(db, sessions.get(characterId), true, false);
+        persistSessionOrEvict(db, characterId, sessions.get(characterId), true, false);
         return statusPacket(S2C_RIFT_PROGRESS, 0, state);
       } catch (IllegalArgumentException | IllegalStateException rejected) {
         return statusPacket(S2C_RIFT_PROGRESS, 1, null);
@@ -894,6 +894,19 @@ public final class EndlessRiftSessionService {
     }
     persistSession(db, removed, false, false);
     return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(0).u32(maxCleared).toByteArray());
+  }
+
+  private void persistSessionOrEvict(
+      Database db, long characterId, MutableSession s, boolean active, boolean resetRun) {
+    if (db == null || s == null) {
+      return;
+    }
+    try {
+      persistSession(db, s, active, resetRun);
+    } catch (RuntimeException | Error failure) {
+      sessions.remove(characterId);
+      throw failure;
+    }
   }
 
   private void persistSession(Database db, MutableSession s, boolean active, boolean resetRun) {
