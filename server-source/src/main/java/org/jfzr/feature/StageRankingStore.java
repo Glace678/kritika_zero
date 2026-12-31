@@ -19,6 +19,7 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
 
 public final class StageRankingStore {
@@ -249,29 +250,59 @@ public final class StageRankingStore {
     }
   }
 
+  @FunctionalInterface
+  private interface SqlReadWork<T> {
+    T execute(Connection conn) throws SQLException;
+  }
+
+  private static <T> T runReadSnapshot(P12WaveStateDao dao, SqlReadWork<T> work, String label) {
+    try (Connection conn = dao.database().open()) {
+      try (Statement tx = conn.createStatement()) {
+        tx.execute("BEGIN DEFERRED");
+      }
+      try {
+        T result = work.execute(conn);
+        try (Statement tx = conn.createStatement()) {
+          tx.execute("COMMIT");
+        }
+        return result;
+      } catch (SQLException | RuntimeException failure) {
+        try (Statement tx = conn.createStatement()) {
+          tx.execute("ROLLBACK");
+        } catch (SQLException suppressed) {
+          failure.addSuppressed(suppressed);
+        }
+        throw failure;
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to " + label, failure);
+    }
+  }
+
   public static StageRankPage queryPage(
       P12WaveStateDao dao, String boardType, int characterId, int requestedPage, int requestedSize) {
     int pageSize = clampPageSize(requestedSize);
     if (dao == null || boardType == null || boardType.isBlank()) {
       return new StageRankPage(0, 0, 0, List.of(), null, false);
     }
-    try (Connection conn = dao.database().open()) {
-      if (!hasRankTable(conn)) {
-        return new StageRankPage(0, 0, 0, List.of(), null, false);
-      }
-      int total = countBoardRows(conn, boardType);
-      if (total == 0) {
-        return new StageRankPage(0, 0, 0, List.of(), null, false);
-      }
-      int pageCount = (total + pageSize - 1) / pageSize;
-      int pageIndex = Math.clamp(requestedPage <= 0 ? 1 : requestedPage, 1, pageCount);
-      int offset = (pageIndex - 1) * pageSize;
-      List<StageRankEntry> entries = readRankedPage(conn, boardType, pageSize, offset);
-      StageRankEntry mine = loadRankedSelf(conn, boardType, characterId);
-      return new StageRankPage(total, pageIndex, pageCount, entries, mine, mine != null);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to query stage rank page " + boardType, failure);
-    }
+    return runReadSnapshot(
+        dao,
+        conn -> {
+          if (!hasRankTable(conn)) {
+            return new StageRankPage(0, 0, 0, List.of(), null, false);
+          }
+          int total = countBoardRows(conn, boardType);
+          if (total == 0) {
+            return new StageRankPage(0, 0, 0, List.of(), null, false);
+          }
+          int pageCount = (total + pageSize - 1) / pageSize;
+          int pageIndex = Math.clamp(requestedPage <= 0 ? 1 : requestedPage, 1, pageCount);
+          int offset = (pageIndex - 1) * pageSize;
+          List<StageRankEntry> entries = readRankedPage(conn, boardType, pageSize, offset);
+          StageRankEntry mine = loadRankedSelf(conn, boardType, characterId);
+          return new StageRankPage(total, pageIndex, pageCount, entries, mine, mine != null);
+        },
+        "query stage rank page " + boardType);
   }
 
   public static StageRankPage searchPlayer(
@@ -280,29 +311,30 @@ public final class StageRankingStore {
     if (dao == null || boardType == null || boardType.isBlank()) {
       return new StageRankPage(0, 0, 0, List.of(), null, false);
     }
-    try (Connection conn = dao.database().open()) {
-      if (!hasRankTable(conn)) {
-        return new StageRankPage(0, 0, 0, List.of(), null, false);
-      }
-      int total = countBoardRows(conn, boardType);
-      if (total == 0) {
-        return new StageRankPage(0, 0, 0, List.of(), null, false);
-      }
-      int pageCount = (total + pageSize - 1) / pageSize;
-      StageRankEntry target = loadSearchTarget(conn, boardType, characterId, targetPlayerName);
-      if (target == null) {
-        return new StageRankPage(total, 0, pageCount, List.of(), null, false);
-      }
-      RankPosition position = queryRankPosition(conn, boardType, target);
-      int pageIndex = (position.matchIndex() / pageSize) + 1;
-      int offset = (pageIndex - 1) * pageSize;
-      List<StageRankEntry> entries = readRankedPage(conn, boardType, pageSize, offset);
-      StageRankEntry matched = withRank(target, position.rank());
-      boolean isSelf = matched.characterId() == characterId;
-      return new StageRankPage(total, pageIndex, pageCount, entries, matched, isSelf);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to search stage rank " + boardType, failure);
-    }
+    return runReadSnapshot(
+        dao,
+        conn -> {
+          if (!hasRankTable(conn)) {
+            return new StageRankPage(0, 0, 0, List.of(), null, false);
+          }
+          int total = countBoardRows(conn, boardType);
+          if (total == 0) {
+            return new StageRankPage(0, 0, 0, List.of(), null, false);
+          }
+          int pageCount = (total + pageSize - 1) / pageSize;
+          StageRankEntry target = loadSearchTarget(conn, boardType, characterId, targetPlayerName);
+          if (target == null) {
+            return new StageRankPage(total, 0, pageCount, List.of(), null, false);
+          }
+          RankPosition position = queryRankPosition(conn, boardType, target);
+          int pageIndex = (position.matchIndex() / pageSize) + 1;
+          int offset = (pageIndex - 1) * pageSize;
+          List<StageRankEntry> entries = readRankedPage(conn, boardType, pageSize, offset);
+          StageRankEntry matched = withRank(target, position.rank());
+          boolean isSelf = matched.characterId() == characterId;
+          return new StageRankPage(total, pageIndex, pageCount, entries, matched, isSelf);
+        },
+        "search stage rank " + boardType);
   }
 
   static void handleStageRank(
@@ -411,7 +443,8 @@ public final class StageRankingStore {
     overrides.put("IsOvercome", target != null && target.overcome());
     overrides.put("IsMyRank", page.targetIsSelf());
     overrides.put("ClassType", target == null ? 0 : target.classType());
-    overrides.put("UpdateDateTime", target == null ? 0L : target.updatedAt());
+    overrides.put("UpdateDateTime",
+        target == null ? 0L : RankingPersistenceService.toDateTimeTicks(target.updatedAt()));
     if (!page.entries().isEmpty()) {
       overrides.put("Top100RankList", encodeRankList(page, isMonsterWave));
     }

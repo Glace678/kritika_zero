@@ -26,7 +26,10 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
+import org.jfzr.feature.P12FriendMentorService;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.feature.StageGradedRewardStore;
 import org.jfzr.feature.StageRankingStore;
 import org.jfzr.game.GameContext;
@@ -954,8 +957,9 @@ public final class StageRankingHardeningRegression {
         "0x3E93 WhaleA MyRank exact");
     reader.u16();
     reader.u16();
-    check(reader.u64() > 0L && reader.remaining() == 0,
-        "0x3E93 RequestTime > 0 and no trailing bytes");
+    long reqTime = reader.u64();
+    check(reqTime >= 600_000_000_000_000_000L && reader.remaining() == 0,
+        "0x3E93 RequestTime uses date_time ticks and no trailing bytes");
   }
 
   public static void main(String[] args) throws Exception {
@@ -972,6 +976,7 @@ public final class StageRankingHardeningRegression {
       verifyLegacyGuildCompetitionSchemaMigration(dir);
       verifyP4WeeklyDpsAndWorldBossBoundary(dir);
       verifyRankWireAndPersistence(dir);
+      verifyChaosTowerVipAndMentorE2E(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -1161,5 +1166,107 @@ public final class StageRankingHardeningRegression {
     String second = new String(secondRaw, 0, Math.max(0, secondRaw.length - 2), StandardCharsets.UTF_16LE);
     check(reader.remaining() == 0, "no trailing bytes in 0xCD04 TopRankersName");
     return new String[] {first, second};
+  }
+
+  private static void verifyChaosTowerVipAndMentorE2E(Path dir) throws Exception {
+    Path e2eDbPath = dir.resolve("chaos_vip_mentor_e2e.db");
+    try (Database db = new Database(e2eDbPath.toString())) {
+      db.applySchema();
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT OR IGNORE INTO account(id,login,password_hash) VALUES "
+                + "(9001,'chaos_acc',''),(9002,'vip_acc',''),(9003,'mentor_acc',''),(9004,'pupil_acc','')");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
+                + "(901,9001,0,'ChaosHero',2,80,10000),"
+                + "(902,9002,0,'VipBuyer',3,75,10000),"
+                + "(903,9003,0,'MasterMentor',1,70,10000),"
+                + "(904,9004,0,'JuniorPupil',2,45,10000)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS stage_clear_commit("
+                + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, "
+                + "difficulty TEXT NOT NULL, clear_time_sec REAL NOT NULL, clear_exp INTEGER NOT NULL, "
+                + "clear_gold INTEGER NOT NULL, body_hash TEXT NOT NULL, "
+                + "committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                + "PRIMARY KEY(character_id, run_id))");
+        st.execute(
+            "INSERT INTO stage_clear_commit "
+                + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) VALUES "
+                + "(901, 'ct-run-1', 'ChaosTower_Stage01', 'INFINITE_6', 32.0, 5000, 3000, 'ct1'), "
+                + "(901, 'ct-run-2', 'ChaosTower_Stage01', 'INFINITE_6', 45.0, 5000, 3000, 'ct2'), "
+                + "(901, 'ct-run-3', 'ChaosTower_Stage01', 'INFINITE_6', 25.0, 5000, 3000, 'ct3')");
+      }
+
+      // 1. Chaos Tower sync via StageG12LifecycleBridge -> 0x5E0B and 0x86CA
+      Session chaosSession = makeSession(901, "ChaosHero");
+      int synced = StageG12LifecycleBridge.syncPendingClearsForCharacter(dao, 901, chaosSession);
+      check(synced == 3, "StageG12LifecycleBridge synced 3 chaos tower clears");
+      StageRankingStore.StageRankPage chaosPage =
+          StageRankingStore.queryPage(dao, StageRankingStore.BOARD_CHAOS_TOWER, 901, 1, 10);
+      check(chaosPage.totalRankCount() == 1
+          && chaosPage.targetEntry() != null
+          && chaosPage.targetEntry().clearSectorCount() == 6
+          && chaosPage.targetEntry().clearTimeMs() == 25_000L,
+          "Chaos Tower board keeps highest floor and shortest clear time (25000ms)");
+
+      Map<String, Object> chaosTopOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 901, chaosSession, new Packet(RankingPersistenceService.OP_CHAOS_TOP100, new byte[0]), chaosTopOv);
+      check(chaosTopOv.get("Ranks") instanceof P12BinaryWireCodec.ContainerPayload cp
+          && cp.arrayItems().size() == 1,
+          "0x5E0B returns 1 Chaos Tower entry");
+      Map<String, Object> chaosMyOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 901, chaosSession, new Packet(RankingPersistenceService.OP_CHAOS_MY, new byte[0]), chaosMyOv);
+      check(chaosMyOv.get("Rank") instanceof P12BinaryWireCodec.ContainerPayload cpMy
+          && cpMy.arrayItems().size() == 1,
+          "0x86CA returns self Chaos Tower entry");
+
+      // 2. VIP cash usage with blank playerName resolves from game_character and is idempotent by txKey
+      check(RankingPersistenceService.recordVipCashUsage(dao, 902, "", 2500L, "vip-e2e-tx-1"),
+          "recordVipCashUsage first tx succeeds");
+      check(!RankingPersistenceService.recordVipCashUsage(dao, 902, "", 2500L, "vip-e2e-tx-1"),
+          "recordVipCashUsage duplicate txKey is idempotent");
+      Map<String, Object> vipOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 902, null, new Packet(RankingPersistenceService.OP_VIP_RANK, new byte[0]), vipOv);
+      check(Long.valueOf(1L).equals(vipOv.get("RankNumber"))
+          && "VipBuyer".equals(vipOv.get("PlayerName"))
+          && Long.valueOf(2500L).equals(vipOv.get("UseCashAmount"))
+          && ((Long) vipOv.get("RequestTime")) >= 600_000_000_000_000_000L,
+          "0x3E93 resolves PlayerName, exact cash amount, and date_time ticks RequestTime");
+
+      // 3. Mentor party stage clear + level-60 graduation -> 0x2671 and 0x7FA3
+      long regId = P12FriendMentorService.registerMentor(dao, 903L, "MasterMentor", 0, "Carry", "Hi");
+      long bindId = P12FriendMentorService.applyMentor(dao, regId, 903L, 904L);
+      check(P12FriendMentorService.replyMentor(dao, 903L, bindId, true), "mentor binding active");
+      check(P12SocialService.onPartyStageCleared(dao, List.of(903L, 904L), 100, "e2e-party-clear-1") == 1,
+          "onPartyStageCleared advances mentor milestone");
+      check(P12SocialService.onPartyStageCleared(dao, List.of(903L, 904L), 100, "e2e-party-clear-1") == 0,
+          "duplicate clearKey does not double-count mentor milestone");
+      check(!P12SocialService.onApprenticeLevelUp(dao, 904L, 55),
+          "low-level apprentice cannot auto-graduate");
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET level=60 WHERE id=904");
+      }
+      check(P12SocialService.onApprenticeLevelUp(dao, 904L, 60),
+          "level-60 apprentice with 100 milestone points auto-graduates");
+
+      Map<String, Object> mentorTopOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 903, null, new Packet(RankingPersistenceService.OP_MENTOR_TOP100, new byte[0]), mentorTopOv);
+      check(mentorTopOv.get("Top100Rank") instanceof P12BinaryWireCodec.ContainerPayload mTop
+          && !mTop.arrayItems().isEmpty(),
+          "0x2671 mentor top100 non-empty after party clear & graduation");
+      Map<String, Object> mentorMyOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 903, null, new Packet(RankingPersistenceService.OP_MENTOR_MY, new byte[0]), mentorMyOv);
+      check(mentorMyOv.get("Rank") instanceof P12BinaryWireCodec.ContainerPayload mMy
+          && mMy.arrayItems().size() == 1,
+          "0x7FA3 mentor my-rank contains graduated mentor entry");
+    } finally {
+      Files.deleteIfExists(e2eDbPath);
+    }
   }
 }

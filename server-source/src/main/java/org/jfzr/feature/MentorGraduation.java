@@ -155,7 +155,8 @@ final class MentorGraduation {
     validateMentorPair(b);
     int mentorLevel = queryCharacterLevel(conn, b.mentorId());
     boolean eligible =
-        mentorLevel >= GRADUATION_LEVEL
+        apprenticeLevel >= GRADUATION_LEVEL
+            && mentorLevel >= GRADUATION_LEVEL
             && b.milestonePoints() >= MIN_GRADUATION_MILESTONE_POINTS;
     if (!"ACTIVE".equals(b.status()) || b.graduated() || !eligible) {
       return false;

@@ -332,27 +332,40 @@ final class P12EntitlementTransactions {
     ensureQuotaSchema(stateDao);
     ensurePointLedgerSchema(stateDao);
     long now = System.currentTimeMillis();
+    long[] vipReceipt = new long[2];
+    EntitlementPurchase committed;
     try {
-      return stateDao.runAtomic(
-          true,
-          connection ->
-              executePurchaseInTx(
-                  connection,
-                  characterId,
-                  opcode,
-                  oidProduct,
-                  entitlementKey,
-                  expiresAt,
-                  durationMs,
-                  progKey,
-                  progDelta,
-                  preference,
-                  quotaRule,
-                  now,
-                  postHook));
+      committed =
+          stateDao.runAtomic(
+              true,
+              connection ->
+                  executePurchaseInTx(
+                      connection,
+                      characterId,
+                      opcode,
+                      oidProduct,
+                      entitlementKey,
+                      expiresAt,
+                      durationMs,
+                      progKey,
+                      progDelta,
+                      preference,
+                      quotaRule,
+                      now,
+                      postHook,
+                      vipReceipt));
     } catch (BusinessRejectionException rejected) {
       return null;
     }
+    if (committed != null && vipReceipt[0] > 0L) {
+      String txKey =
+          vipReceipt[1] > 0L
+              ? "cashshop:entitlement:" + vipReceipt[1]
+              : "cashshop:entitlement:" + characterId + ":" + opcode + ":" + now;
+      CashShopStore.recordVipCashUsagePostCommit(
+          stateDao.database(), characterId, vipReceipt[0], txKey);
+    }
+    return committed;
   }
 
   static EntitlementPurchase renewIntrusionShopAtomic(
@@ -365,16 +378,31 @@ final class P12EntitlementTransactions {
     }
     ensureQuotaSchema(stateDao);
     long now = System.currentTimeMillis();
+    long[] vipReceipt = new long[2];
+    EntitlementPurchase committed;
     try {
-      return stateDao.runAtomic(
-          true, connection -> executeIntrusionRenewInTx(connection, characterId, quotaRule, now));
+      committed =
+          stateDao.runAtomic(
+              true,
+              connection ->
+                  executeIntrusionRenewInTx(connection, characterId, quotaRule, now, vipReceipt));
     } catch (BusinessRejectionException rejected) {
       return null;
     }
+    if (committed != null && vipReceipt[0] > 0L) {
+      String txKey =
+          vipReceipt[1] > 0L
+              ? "cashshop:intrusion:" + vipReceipt[1]
+              : "cashshop:intrusion:" + characterId + ":" + now;
+      CashShopStore.recordVipCashUsagePostCommit(
+          stateDao.database(), characterId, vipReceipt[0], txKey);
+    }
+    return committed;
   }
 
   private static EntitlementPurchase executeIntrusionRenewInTx(
-      Connection connection, int characterId, QuotaRule quotaRule, long now) throws SQLException {
+      Connection connection, int characterId, QuotaRule quotaRule, long now, long[] vipReceipt)
+      throws SQLException {
     if (!TradeModels.tableExists(connection, "cash_product")
         || !TradeModels.tableExists(connection, "game_character")
         || !TradeModels.tableExists(connection, "account")) {
@@ -422,13 +450,18 @@ final class P12EntitlementTransactions {
         offer.base().cashCurrency()
             ? balanceAfter
             : readAccountCashPoint(connection, buyer.accountId());
-    logCashPurchaseInTx(
-        connection,
-        buyer.accountId(),
-        characterId,
-        offer.base().productId(),
-        offer.base().price(),
-        cashPointAfter);
+    long purchaseLogId =
+        logCashPurchaseInTx(
+            connection,
+            buyer.accountId(),
+            characterId,
+            offer.base().productId(),
+            offer.base().price(),
+            cashPointAfter);
+    if (vipReceipt != null && offer.base().cashCurrency() && offer.base().price() > 0L) {
+      vipReceipt[0] = offer.base().price();
+      vipReceipt[1] = purchaseLogId;
+    }
     return new EntitlementPurchase(quantity, nextRenewalIndex, cycleExpiresAt);
   }
 
@@ -1442,6 +1475,39 @@ final class P12EntitlementTransactions {
       long now,
       PurchasePostHook postHook)
       throws SQLException {
+    return executePurchaseInTx(
+        connection,
+        characterId,
+        opcode,
+        oidProduct,
+        entitlementKey,
+        expiresAt,
+        durationMs,
+        progKey,
+        progDelta,
+        preference,
+        quotaRule,
+        now,
+        postHook,
+        null);
+  }
+
+  private static EntitlementPurchase executePurchaseInTx(
+      Connection connection,
+      int characterId,
+      int opcode,
+      long oidProduct,
+      String entitlementKey,
+      long expiresAt,
+      long durationMs,
+      String progKey,
+      int progDelta,
+      PreferenceWrite preference,
+      QuotaRule quotaRule,
+      long now,
+      PurchasePostHook postHook,
+      long[] vipReceipt)
+      throws SQLException {
     if ((!TradeModels.tableExists(connection, "cash_product")
             && !TradeModels.tableExists(connection, "direct_purchase_product"))
         || !TradeModels.tableExists(connection, "game_character")
@@ -1502,6 +1568,10 @@ final class P12EntitlementTransactions {
           effectiveOid,
           offer.base().price(),
           now);
+    }
+    if (vipReceipt != null && offer.base().cashCurrency() && offer.base().price() > 0L) {
+      vipReceipt[0] = offer.base().price();
+      vipReceipt[1] = purchaseLogId;
     }
     return new EntitlementPurchase(quantity, progressed, effectiveExpiresAt);
   }

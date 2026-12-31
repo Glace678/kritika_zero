@@ -426,6 +426,8 @@ public final class MentorSecurityRegression {
     long bD = P12FriendMentorService.applyMentor(dao, reg70Id, 4L, 9L);
     check(P12FriendMentorService.replyMentor(dao, 4L, bD, true), "accept PupilD");
 
+    // Level apprentices to 60 so they satisfy GRADUATION_LEVEL before testing 24h rolling window cap
+    exec(db, "UPDATE game_character SET level=60 WHERE id IN (7, 8, 9)");
     // Graduate 3 apprentices within 24h window -> all 3 succeed
     for (long bid : new long[] {bB, bC, bD}) {
       P12FriendMentorService.recordMilestone(dao, bid, P12FriendMentorService.GRADUATION_POINTS);
@@ -435,6 +437,7 @@ public final class MentorSecurityRegression {
     // 4th apprentice within same 24h window -> rejected and binding/rewards rolled back
     long bE = P12FriendMentorService.applyMentor(dao, reg70Id, 4L, 10L);
     check(P12FriendMentorService.replyMentor(dao, 4L, bE, true), "accept PupilE");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=10");
     P12FriendMentorService.recordMilestone(dao, bE, P12FriendMentorService.GRADUATION_POINTS);
     long mentorGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=4");
     long pupilEGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=10");
