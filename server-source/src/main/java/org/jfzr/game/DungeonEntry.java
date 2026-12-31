@@ -119,6 +119,10 @@ public final class DungeonEntry {
     if (!licenses.allowed(character.id(), stage.id(), difficulty)) {
       return reject(gameContext, clientSession, character, 9, "stage difficulty not unlocked");
     }
+    if (org.jfzr.combat.ChaosTower.ID.equals(stage.id())
+        && resolveChaosTowerDifficulty(gameContext, (int) character.id(), inputResult.difficulty()) <= 0) {
+      return reject(gameContext, clientSession, character, 9, "chaos tower difficulty not unlocked");
+    }
     if (!inRange(stage.enterLevels(), character.level())) {
       return reject(gameContext, clientSession, character, 15, "outside configured entry level range");
     }
@@ -128,7 +132,7 @@ public final class DungeonEntry {
           "random-sector stage requires persisted route plan");
     }
     var pose = practiceEntry(gameContext, clientSession, inputResult, character, stage.id(), difficulty);
-    if (pose == null && !hasEntry(gameContext, stage.id(), inputResult.difficulty())) {
+    if (pose == null && !hasEntry(gameContext, stage.id(), (int) character.id(), inputResult.difficulty())) {
       return reject(gameContext, clientSession, character, 15,
           "no frame binding and content not synthesizable");
     }
@@ -285,7 +289,7 @@ public final class DungeonEntry {
           character.id(), stage.id(), character.level(), stage.enterLevels());
       return false;
     }
-    if (!hasEntry(game, stage.id(), difficultyWire)) {
+    if (!hasEntry(game, stage.id(), (int) character.id(), difficultyWire)) {
       log.warn("[dungeon-entry] cross-stage denied char={} stage={} reason=missing usable entry",
           character.id(), stage.id());
       return false;
@@ -514,12 +518,30 @@ public final class DungeonEntry {
     }
   }
 
-  private static boolean hasEntry(GameContext gameContext, String stage, int difficulty) {
+  private static int resolveChaosTowerDifficulty(
+      GameContext gameContext, int characterId, int requested) {
+    try {
+      var resources = java.nio.file.Path.of(gameContext.config().effectiveResourceRoot());
+      var plan = org.jfzr.combat.ChaosTower.plan(resources);
+      return org.jfzr.combat.ChaosTowerPlanFiles.resolveAuthorizedDifficulty(
+          gameContext.database(), plan, characterId, requested);
+    } catch (IllegalArgumentException | IllegalStateException failure) {
+      log.warn("[dungeon-entry] chaos tower difficulty resolution failed char={} requested={}: {}",
+          characterId, requested, failure.getMessage());
+      return -1;
+    }
+  }
+
+  private static boolean hasEntry(
+      GameContext gameContext, String stage, int characterId, int difficulty) {
     if (!org.jfzr.combat.ChaosTower.ID.equals(stage)) {
       return hasUsableEntry(gameContext, stage);
     }
     var resources = java.nio.file.Path.of(gameContext.config().effectiveResourceRoot());
-    return org.jfzr.combat.ChaosTower.plan(resources).floors().containsKey(difficulty);
+    var plan = org.jfzr.combat.ChaosTower.plan(resources);
+    int resolved = org.jfzr.combat.ChaosTowerPlanFiles.resolveAuthorizedDifficulty(
+        gameContext.database(), plan, characterId, difficulty);
+    return resolved > 0 && plan.floors().containsKey(resolved);
   }
 
   private static boolean hasUsableEntry(GameContext game, String stage) {
