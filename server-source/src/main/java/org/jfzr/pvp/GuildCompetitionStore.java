@@ -24,6 +24,10 @@ public final class GuildCompetitionStore {
   public static final int DEFAULT_MIN_GUILD_LEVEL = 2;
   public static final int DEFAULT_MIN_GUILD_MEMBERS = 2;
   public static final int MAX_STAGE_ATTEMPTS = 3;
+  public static final int DEFAULT_MAX_ROUNDS = 10;
+  public static final int MAX_STAGE_ID_LENGTH = 64;
+  public static final int MAX_SEASON_ROUND_ROWS = 64;
+  private static final int MAX_ROUNDS_HARD_CAP = 100;
 
   private static final String TABLE_ENTRY = "guild_comp_entry";
   private static final String TABLE_ROUND = "guild_comp_round";
@@ -239,16 +243,15 @@ public final class GuildCompetitionStore {
   public static boolean recordStageAttempt(
       Connection conn, String seasonKey, long guildId, int roundNo, String stageId)
       throws SQLException {
-    if (stageId == null || stageId.isBlank()) {
+    if (roundNo < 1 || !GuildCompetitionWire.isValidStageId(stageId)) {
       return false;
     }
     ensureSchema(conn);
     CompEntry entry = loadEntry(conn, seasonKey, guildId);
-    if (!canStartStage(entry)) {
+    if (!canRecordAttempt(conn, entry, seasonKey, guildId, roundNo, stageId)) {
       return false;
     }
     long now = System.currentTimeMillis();
-    int safeRound = Math.max(1, roundNo);
     String sql = "INSERT INTO guild_comp_round(season_key,guild_id,opponent_guild_id,round_no,"
         + "stage_id,stage_hash,clear_time_ms,my_score,opponent_score,result_code,"
         + "victory_guild,history_note,attempt_count,updated_at) "
@@ -262,7 +265,7 @@ public final class GuildCompetitionStore {
       ps.setString(1, seasonKey);
       ps.setLong(2, guildId);
       ps.setLong(3, entry.opponentGuildId());
-      ps.setInt(4, safeRound);
+      ps.setInt(4, roundNo);
       ps.setString(5, stageId);
       ps.setInt(6, OpcodeHash.hash16(stageId));
       ps.setLong(7, now);
@@ -281,6 +284,57 @@ public final class GuildCompetitionStore {
       up.executeUpdate();
     }
     return true;
+  }
+
+  private static boolean canRecordAttempt(
+      Connection conn, CompEntry entry, String seasonKey, long guildId, int roundNo, String stageId)
+      throws SQLException {
+    int maxRounds = Math.min(
+        MAX_ROUNDS_HARD_CAP,
+        Math.max(1, readRuleInt(conn, "GuildCompetitionMaxRounds", DEFAULT_MAX_ROUNDS)));
+    return canStartStage(entry)
+        && roundNo <= maxRounds
+        && isStageAllowedByRule(conn, stageId)
+        && withinSeasonRowLimit(conn, seasonKey, guildId, roundNo, stageId);
+  }
+
+  private static boolean isStageAllowedByRule(Connection conn, String stageId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_rule")) {
+      return true;
+    }
+    try (PreparedStatement ps = conn.prepareStatement(
+            "SELECT value FROM guild_rule WHERE key = 'GuildCompetitionAllowedStages'");
+        ResultSet rs = ps.executeQuery()) {
+      String raw = rs.next() ? rs.getString(1) : null;
+      if (raw == null || raw.isBlank()) {
+        return true;
+      }
+      for (String part : raw.split(",")) {
+        if (stageId.equals(part.trim())) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static boolean withinSeasonRowLimit(
+      Connection conn, String seasonKey, long guildId, int roundNo, String stageId)
+      throws SQLException {
+    String sql = "SELECT EXISTS(SELECT 1 FROM guild_comp_round "
+        + "WHERE season_key=? AND guild_id=? AND round_no=? AND stage_id=?), "
+        + "(SELECT COUNT(*) FROM guild_comp_round WHERE season_key=? AND guild_id=?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, seasonKey);
+      ps.setLong(2, guildId);
+      ps.setInt(3, roundNo);
+      ps.setString(4, stageId);
+      ps.setString(5, seasonKey);
+      ps.setLong(6, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && (rs.getInt(1) != 0 || rs.getInt(2) < MAX_SEASON_ROUND_ROWS);
+      }
+    }
   }
 
   private static boolean canStartStage(CompEntry entry) {
@@ -410,11 +464,12 @@ public final class GuildCompetitionStore {
     String sql = "SELECT round_no, stage_id, stage_hash, clear_time_ms, my_score, "
         + "opponent_score, result_code, victory_guild, history_note, " + attemptExpr + ", updated_at "
         + "FROM guild_comp_round WHERE season_key=? AND guild_id=? "
-        + "ORDER BY round_no ASC, round_id ASC";
+        + "ORDER BY round_no ASC, round_id ASC LIMIT ?";
     List<CompRound> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, seasonKey);
       ps.setLong(2, guildId);
+      ps.setInt(3, MAX_SEASON_ROUND_ROWS);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           rows.add(new CompRound(
