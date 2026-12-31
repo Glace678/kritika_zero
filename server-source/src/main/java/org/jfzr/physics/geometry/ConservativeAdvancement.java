@@ -131,4 +131,14 @@ public final class ConservativeAdvancement {
         return nextTime - time <= minTimeStep
                 || distance - clearance <= effectiveDistanceTolerance;
     }
+
+    private static Result initialContact(Convex.Motion first, Convex.Motion second,
+                                         double clearance, double distanceTolerance) {
+        Vec3 centerGap = first.origin().minus(second.origin());
+        Gjk.Support support = direction -> centerGap.plus(
+                first.offsetSupport(direction, 0).minus(second.offsetSupport(direction.times(-1), 0)));
+        Gjk.Result gap = Gjk.distance(support, distanceTolerance);
+        State state = gap.distance() <= clearance ? State.CONTACT : State.POTENTIAL_CONTACT;
+        return new Result(state, 0, gap.distance(), 1);
+    }
 }

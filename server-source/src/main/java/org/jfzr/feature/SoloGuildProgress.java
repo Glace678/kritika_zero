@@ -385,7 +385,6 @@ public final class SoloGuildProgress {
       if (catalog(database) == null || !database.solo().enabled()) {
         return Map.of();
       }
-      var currentProgress = get(database, gid);
       return currentProgress.rank == 0
           ? Map.of()
           : rankedGuildBonuses(connection, currentProgress);

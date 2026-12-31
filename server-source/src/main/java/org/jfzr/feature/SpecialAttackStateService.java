@@ -376,7 +376,7 @@ public final class SpecialAttackStateService {
 
   private static TransitionOutcome applyTransition(
       Connection conn, int characterId, int opcode, int requestedTarget,
-      StageCombatState combat, String currentRunId, long nowMs) throws SQLException {
+      StageCombatState combat, String currentRunId, long nowMs, long runtimeGauge) throws SQLException {
     ensureRowExists(conn, characterId, nowMs);
     SessionSnapshot current = readRow(conn, characterId);
     if (isSceneChanged(current, currentRunId, false)) {

@@ -334,7 +334,7 @@ public final class RepairAndOptionService {
     boolean journal = UnifiedGameLedgerRepository.enabled();
     try {
       var selected = EquipmentIdentificationValues.findCatalyst(
-          connection, owner, gear, details, null, catalystItemId);
+          connection, owner, gear, details, null, null, catalystItemId);
       var locked = EquipmentIdentificationValues.consumeReidentifyBundle(
           connection, owner, selected.before(), protectorId, evaluationId,
           existing, changeOptions, journal, lockedIndices, consumed);

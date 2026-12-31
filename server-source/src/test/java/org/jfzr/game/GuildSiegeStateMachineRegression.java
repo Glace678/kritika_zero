@@ -178,6 +178,7 @@ public final class GuildSiegeStateMachineRegression {
           "higher re-bid debits only delta 300 (remaining 200)");
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(101, 1200)) == 4, "re-bid exceeding remaining point rejected");
+      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(101, 500)) == 4, "zero-point guild rejected on BidSiege(500)");
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(101, Integer.MAX_VALUE)) == 4, "zero-point guild rejected on BidSiege(MAX_VALUE)");

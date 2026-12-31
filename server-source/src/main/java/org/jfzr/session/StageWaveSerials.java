@@ -95,11 +95,4 @@ public final class StageWaveSerials {
       publishedCount = 0;
     }
   }
-
-  void retire() {
-    synchronized (spawned) {
-      spawned.clear();
-      publishedCount = 0;
-    }
-  }
 }

@@ -2012,10 +2012,6 @@ public final class GuildExpeditionService {
     }
   }
 
-      rejectAuthorityUpdate(dao, actorCharacterId, overrides);
-    }
-  }
-
   private static void rejectAuthorityUpdate(
       P12WaveStateDao dao, int actorCharacterId, Map<String, Object> overrides) {
     Map<Integer, Integer> current = readCurrentAuthorityMapReadOnly(dao, actorCharacterId);
@@ -2385,6 +2381,22 @@ public final class GuildExpeditionService {
     }
   }
 
+  private static void upsertGuildSiegeBid(
+      Connection conn, String cycleKey, int zoneId, int guildId, int bidPoint, long nowSec)
+      throws SQLException {
+    String sql = "INSERT INTO guild_siege_bid(cycle_key,zone_id,guild_id,bid_point,updated_at) "
+        + "VALUES(?,?,?,?,?) ON CONFLICT(cycle_key,zone_id,guild_id) "
+        + "DO UPDATE SET bid_point=excluded.bid_point, updated_at=excluded.updated_at";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, cycleKey);
+      ps.setInt(2, zoneId);
+      ps.setInt(3, guildId);
+      ps.setInt(4, bidPoint);
+      ps.setLong(5, nowSec);
+      ps.executeUpdate();
+    }
+  }
+
   private static void creditGuildSiegePoint(Connection conn, int guildId, long delta)
       throws SQLException {
     if (delta <= 0L) {
@@ -2485,8 +2497,6 @@ public final class GuildExpeditionService {
     long now = System.currentTimeMillis();
     long nowSec = now / 1000L;
     String cycleKey = siegeCycleKey(now);
-    String weekKey = cycleKey;
-    long goldCost = (long) amount * SIEGE_DONATE_GOLD_PER_POINT;
     try {
       long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
@@ -2512,8 +2522,6 @@ public final class GuildExpeditionService {
         GuildRankStore.addMemberWeeklyWarPointAtomic(
             conn, GuildRankStore.currentWeekKey(), ctx.guildId(), characterId, amount, nowSec * 1000L);
         syncedGuildId[0] = ctx.guildId();
-  public static final long SIEGE_DONATE_GOLD_PER_POINT = 100L;
-  public static final int MAX_WEEKLY_DONATE_POINT = 10_000;
         return null;
       });
       overrides.put("Result", 0);

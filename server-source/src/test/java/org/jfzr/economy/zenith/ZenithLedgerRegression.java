@@ -2449,6 +2449,7 @@ public final class ZenithLedgerRegression {
       P12PetTransformBridge.resetRulesForTest();
       P12PetTransformBridge.resetPercentageRollerForTest();
     }
+  }
 
   private static int luckyRewardLedgerAndShopSaleClosure() throws Exception {
     try (var fx = new LedgerFixture()) {

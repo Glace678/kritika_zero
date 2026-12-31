@@ -64,7 +64,6 @@ public final class VillagePositionStream {
   private final SpatialAoiGrid<Session> movementGrid = new SpatialAoiGrid<>(FANOUT_CELL_METRES);
   private final IdentityHashMap<Session, long[]> fanoutTimestamps = new IdentityHashMap<>();
   private final IdentityHashMap<Session, FanoutThrottle> fanoutThrottles = new IdentityHashMap<>();
-  private final SpatialAoiGrid.Scenes spatial;
   private final IdentityHashMap<Session, Seat> active = new IdentityHashMap<>();
   private final IdentityHashMap<Session, MotionState> motionStates = new IdentityHashMap<>();
   private final Seat[] members;
@@ -363,8 +362,6 @@ public final class VillagePositionStream {
         || !Float.isFinite(direction[0]) || !Float.isFinite(direction[1]) || !Float.isFinite(direction[2])) {
       return false;
     }
-    double x = position[0] / unitsPerMetre;
-    double z = position[2] / unitsPerMetre;
     if (!seat.current(sessions)) {
       forget(seat.session);
       return false;
@@ -684,7 +681,7 @@ public final class VillagePositionStream {
       }
     }
     if (anchor == null) {
-      return;
+      return null;
     }
     sender.scenePosition(anchor.clone());
     indexMovementPeer(sender);
@@ -968,16 +965,6 @@ public final class VillagePositionStream {
     }
   }
 
-  private boolean canReuseMovementGridSync(int currentTotalCount) {
-    if (!allGameSessionsIndexed
-        || movementGrid.size() <= 0
-        || currentTotalCount != lastSyncedSessionCount
-        || movementGrid.size() + pendingGameSessions.size() != lastSyncedGameCount) {
-      return false;
-    }
-    return !nonGameSessionsChanged();
-  }
-
   private boolean nonGameSessionsChanged() {
     for (int i = 0; i < trackedNonGameSessions.size(); i++) {
       Session peer = trackedNonGameSessions.get(i);
@@ -1035,15 +1022,12 @@ public final class VillagePositionStream {
     pendingGameSessions.clear();
     trackedNonGameSessions.clear();
     Collection<Session> snapshot = sessions.all();
+    int indexedGameCount = 0;
     boolean allIndexed = true;
     for (Session peer : gameSessions) {
-      if (movementGrid.contains(peer)
-          && movementGrid.matchesSpace(peer, peer.currentStage(), movementRoomKey(peer))) {
-        continue;
-      }
-      gameCount++;
       MovementRoomKey roomKey = movementRoomKey(peer);
-      if (movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
+      if (movementGrid.contains(peer)
+          && movementGrid.matchesSpace(peer, peer.currentStage(), roomKey)) {
         indexedGameCount++;
         continue;
       }

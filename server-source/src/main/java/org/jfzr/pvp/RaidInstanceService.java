@@ -130,7 +130,6 @@ public final class RaidInstanceService {
 
   private RaidInstanceService() {}
 
-  private static final long DOTNET_EPOCH_OFFSET_MS = 62_135_596_800_000L;
   private static final int MAX_MEMBER_LEVEL = 200;
   private static final long MAX_VILLAGE_DPS = 1_000_000_000_000L;
   private static final int MAX_OVER_POWER = 100_000_000;
@@ -160,13 +159,6 @@ public final class RaidInstanceService {
       RaidInstanceStore.RaidSnapshot snapshot) {}
 
   private record AutoJoinOutcome(int raidSerial, RaidInstanceStore.RaidSnapshot snapshot) {}
-
-  private static long toDotNetTicks(long epochMs) {
-    if (epochMs <= 0L) {
-      return 0L;
-    }
-    return (epochMs + DOTNET_EPOCH_OFFSET_MS) * 10_000L;
-  }
 
   static boolean hasActiveSession(int characterId) {
     return characterId > 0 && ACTIVE_SESSIONS.containsKey(characterId);
@@ -715,7 +707,7 @@ public final class RaidInstanceService {
         up.setInt(4, raidSerial);
         up.setInt(5, current);
         if (up.executeUpdate() != 1) {
-          return new AdvanceResult(-1, List.of());
+          return new AdvanceResult(-1, 0, 0, 0L, List.of(), List.of());
         }
       }
       int completedPhase = Math.max(1, current);
@@ -1138,10 +1130,6 @@ public final class RaidInstanceService {
       if (!reqCheck.success()) {
         return reqCheck;
       }
-      if (!RaidInstanceStore.validateEntryRequirements(
-          conn, characterId, regionId, EntryPolicy.STRICT).success()) {
-        return false;
-      }
       int lvl = RaidInstanceStore.loadMemberLevel(conn, characterId);
       RaidInstanceStore.upsertJoinRequester(
           conn, 0, characterId, accountId, account, regionId, lvl, classType, System.currentTimeMillis());
@@ -1407,19 +1395,10 @@ public final class RaidInstanceService {
       overrides.put("AnswerPlayerId", account);
       return;
     }
-    String wk = weekKey(Instant.now());
-    RaidActionResult action = joinRaidWithPolicy(
-        dao, raidSerial, characterId, accountId, account, classHolder[0], wk, EntryPolicy.STRICT);
-    if (!action.success()) {
-      overrides.put("Result", 1);
-      overrides.put("ConditionResult", action.conditionResult());
-      overrides.put("RaidSerial", raidSerial);
-      if (!action.message().isEmpty()) {
-        overrides.put("BlockReason", action.message());
-        overrides.put("Message", action.message());
-        overrides.put("RaidSystemMessage", action.message());
-      }
-      return;
+    RaidInstanceStore.MemberRow added = addedOut[0];
+    if (snapOut[0] != null) {
+      broadcastToMembers(snapOut[0].memberIds(), 0, encodeSetRaidInfo(snapOut[0]));
+      emitEvent(RaidEventType.JOINED, raidSerial, characterId, characterId, account);
     }
     overrides.put("Result", 0);
     overrides.put("AnswerType", 1);

@@ -1842,7 +1842,6 @@ final class PvpMatchStore {
       ps.setLong(5, guildId);
       return ps.executeUpdate() > 0;
     }
-    return zoneIndexOrNeg < 0 || active.zoneIndex() == zoneIndexOrNeg;
   }
 
   static boolean joinWatchRoom(

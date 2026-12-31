@@ -80,23 +80,6 @@ public final class LoopG12StageRankingEventRegression {
     return session;
   }
 
-  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
-    byte[] body = Arrays.copyOf(payload, payload.length + 3);
-    body[payload.length] = (byte) sequence;
-    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
-    int checksum = 0;
-    for (int offset = 0; offset < frame.length - 2; offset++) {
-      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
-      for (int bit = 0; bit < Byte.SIZE; bit++) {
-        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
-        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
-      }
-    }
-    body[payload.length + 1] = (byte) (checksum >>> 8);
-    body[payload.length + 2] = (byte) checksum;
-    return body;
-  }
-
   private static Map<String, Object> dispatchAndDecode(
       Database db, Session session, int opcode, byte[] body) {
     List<Packet> sink = new ArrayList<>();

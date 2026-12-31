@@ -287,7 +287,8 @@ public final class Phase8GameplayRouter {
                   prev.activatedAtMs(),
                   prev.expiresAtMs(),
                   prev.gaugeIndex(),
-                  prev.boundStage());
+                  prev.boundStage(),
+                  prev.boundRunId());
             });
     return updated == null ? 0L : updated.gaugePoint();
   }

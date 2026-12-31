@@ -219,7 +219,7 @@ final class ContractLuckyEngine {
       boolean windowOpen = !hasWindow
           || P12EventConfigStore.isEventActiveInTx(
               conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, nowMillis);
-      LuckyConfig cfg = windowOpen ? resolveLuckyConfig(conn, hasWindow) : loadActiveLuckyConfig(conn);
+      cfg = windowOpen ? resolveLuckyConfig(conn, hasWindow) : cfg;
       int expiredRound = cfg != null ? cfg.roundId() : -1;
       int currentActive = readInt(conn, "SELECT event_active FROM e2_lucky_state WHERE character_id=?", characterId);
       int prevExpiredRound = readInt(
@@ -811,9 +811,9 @@ final class ContractLuckyEngine {
     }
     StockInventoryTransactions.GrantedItem grantedItem =
         StockInventoryTransactions.grantInventoryItemWithSlotInTx(
-            conn, characterId, reward.itemId(), reward.fallbackRowId(), "RARE", reward.quantity());
+            conn, characterId, reward.itemId(), meta.rowId(), "RARE", reward.quantity());
     FeatureDb.InvRow invRow = new FeatureDb.InvRow(
-        grantedItem.uid(), grantedItem.slot(), grantedItem.tab(), reward.fallbackRowId(),
+        grantedItem.uid(), grantedItem.slot(), grantedItem.tab(), meta.rowId(),
         reward.itemId(), reward.quantity(), false, null);
     List<FeatureDb.InventoryChange> granted =
         List.of(new FeatureDb.InventoryChange(invRow, reward.quantity()));
@@ -821,6 +821,21 @@ final class ContractLuckyEngine {
     recordRewardLedgerInTx(
         conn, characterId, roundId, opcode, drawnNumber, reward, "STOCK_INVENTORY", nowEpoch);
     return granted;
+  }
+
+  private static boolean hasItemDefinitionInTx(Connection conn, String itemId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "ItemInfo")
+        || !TradeModels.tableExists(conn, "inventory_tab_map")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM ItemInfo i JOIN inventory_tab_map m ON m.code = i.InventoryTab"
+        + " AND m.code <> 'PENDING' WHERE i.Id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static void recordLuckyRewardGrantInTx(

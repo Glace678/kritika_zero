@@ -459,12 +459,6 @@ final class RaidInstanceStore {
             raidSerial, RaidInstanceService.COND_MEMBER_LOCKED_OUT,
             "Member " + member.characterId() + " already locked out for week " + weekKey);
       }
-      RaidInstanceService.RaidActionResult entryCheck = validateEntryRequirements(
-          conn, member.characterId(), region, RaidInstanceService.EntryPolicy.STRICT);
-      if (!entryCheck.success()) {
-        return RaidInstanceService.RaidActionResult.fail(
-            raidSerial, entryCheck.conditionResult(), entryCheck.message());
-      }
       if (!checkNonLeaderReady || member.characterId() == leaderId) {
         continue;
       }

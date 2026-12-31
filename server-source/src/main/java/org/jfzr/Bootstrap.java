@@ -155,7 +155,7 @@ public final class Bootstrap {
     var rawGuard =
         protect
             ? new org.jfzr.data.SaveGuardianService(
-                Path.of(serverConfig.databasePath()), guardianKeep)
+                Path.of(serverConfig.databasePath()), resolveGuardianKeep())
             : null;
     try (AutoCloseable guardClose = idempotentClose(rawGuard)) {
       if (rawGuard != null && rawGuard.recoverIfNeeded()) {

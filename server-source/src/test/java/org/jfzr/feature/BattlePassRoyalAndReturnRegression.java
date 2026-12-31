@@ -1083,6 +1083,8 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows("SELECT count(*) FROM battle_pass_progress WHERE character_id=125") == 0,
         "inactive-season 0xE58D writes no battle_pass_progress row");
+  }
+
   private void testCrossSeasonEntitlementAndDailyPointsIsolation() throws Exception {
     ensureDailyMissionTable();
     long nowSec = System.currentTimeMillis() / 1000L;

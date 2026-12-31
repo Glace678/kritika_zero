@@ -497,18 +497,8 @@ public final class BattlePassRewardService {
   }
 
   static SeasonConfig resolveActiveSeason(Connection conn) throws SQLException {
-    String escapedSeason = escapeLikeLiteral(seasonId.trim());
-    String cleanSeason = seasonId.trim();
-    String sql =
-        "SELECT 1 FROM p12_cashshop_entitlement "
-            + "WHERE character_id = ? "
-            + "AND (product_key LIKE ? ESCAPE '\\' OR product_key = 'battle_pass:' || ?) "
-            + "AND quantity > 0 AND (expires_at = 0 OR expires_at > ?) LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      ps.setString(2, "battle_pass:" + escapedSeason + ":%");
-      ps.setString(3, cleanSeason);
-      ps.setLong(4, nowMillis);
+    return org.jfzr.redteam.guards.L069_BattlePassGuard.resolveActiveUnexpiredSeason(
+        conn, System.currentTimeMillis() / 1000L);
   }
 
   private static int readClaimedDailyPoints(

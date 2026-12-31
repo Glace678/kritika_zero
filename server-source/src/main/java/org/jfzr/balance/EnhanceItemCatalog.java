@@ -84,10 +84,6 @@ public final class EnhanceItemCatalog {
     if (meta == null) {
       return isOfficialEnhanceStoneId(itemId);
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId);
-    if (meta == null) {
-      return false;
-    }
     if (!meta.equipPart().isEmpty()) {
       return false;
     }
@@ -286,21 +282,12 @@ public final class EnhanceItemCatalog {
 
   private static ItemMeta readItemMeta(Connection conn, long itemRowId, String itemId)
       throws SQLException {
-    boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
-    boolean useId = hasId && itemId != null;
-    String cols = buildMetaColumns(conn);
-    if (itemRowId >= 0) {
-      String where = useId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
-      String idArg = useId ? itemId : null;
-      ItemMeta byRow = queryItemMeta(
-          conn, "SELECT " + cols + " FROM ItemInfo WHERE " + where, true, itemRowId, idArg);
-      if (byRow != null) {
-        return byRow;
-      }
-    }
-    if (!fallbackById || !useId) {
-      return null;
-    }
+    return readItemMeta(conn, itemRowId, itemId, true);
+  }
+
+  private static ItemMeta readItemMeta(
+      Connection conn, long itemRowId, String itemId, boolean fallbackById)
+      throws SQLException {
     boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
     String cols = buildMetaColumns(conn);
     if (itemRowId > 0) {
@@ -408,7 +395,6 @@ public final class EnhanceItemCatalog {
     } catch (NumberFormatException ex) {
       return false;
     }
-    return min <= max && curEnh >= min && curEnh <= max;
   }
 
   private static boolean hasProtectionParam(Map<String, String> params) {
@@ -478,14 +464,6 @@ public final class EnhanceItemCatalog {
     if (parts.length != 2) {
       return false;
     }
-    return value >= min && value <= max;
-  }
-
-  private static int parseNonNegativeInt(String raw) {
-    String trimmed = raw == null ? "" : raw.trim();
-    if (trimmed.isEmpty() || !trimmed.chars().allMatch(c -> c >= '0' && c <= '9')) {
-      return -1;
-    }
     try {
       int min = Integer.parseInt(parts[0]);
       int max = Integer.parseInt(parts[1]);
@@ -498,6 +476,18 @@ public final class EnhanceItemCatalog {
       return value >= min && (max <= 0 || value <= max);
     } catch (NumberFormatException ex) {
       return false;
+    }
+  }
+
+  private static int parseNonNegativeInt(String raw) {
+    String trimmed = raw == null ? "" : raw.trim();
+    if (trimmed.isEmpty() || !trimmed.chars().allMatch(c -> c >= '0' && c <= '9')) {
+      return -1;
+    }
+    try {
+      return Integer.parseInt(trimmed);
+    } catch (NumberFormatException ex) {
+      return -1;
     }
   }
 

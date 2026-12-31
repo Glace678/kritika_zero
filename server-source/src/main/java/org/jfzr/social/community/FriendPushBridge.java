@@ -359,7 +359,7 @@ public final class FriendPushBridge {
       return encodeBlockingInfos(blocking);
     });
     overrides.put("Result", 0);
-    overrides.put("BlockingLists", blockingPayload);
+    overrides.put("BlockingLists", rows);
   }
 
   private static ContainerPayload encodeFriendInfos(

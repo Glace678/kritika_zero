@@ -788,7 +788,6 @@ public final class DatabaseLeaseLifecycleRegression {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
-      }
     }
   }
 

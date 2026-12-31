@@ -43,6 +43,7 @@ public final class PetAndServantLifecycleService {
    */
   public static final int DEFAULT_AUTO_FEED_SATIETY_PERCENT = 50;
   public static final int DEFAULT_AUTO_FEED_SATIETY_GAIN = 30;
+  private static final int MAX_SHAPE_ID_LENGTH = 128;
 
 
   private static final String TABLE_PET_INSTANCE = "p19_pet_instance";

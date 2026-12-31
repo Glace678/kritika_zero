@@ -71,8 +71,6 @@ final class ClassSkillSlots {
           updateCharacterSkill.setString(2, setSlotOrderKey);
           updateCharacterSkill.executeUpdate();
         }
-        Integer currentNumber = target.slotOrder();
-        String text = findSlotOccupant(connection, setSlotOrderId, setSlotOrderKey, number);
         clearTargetSlot(connection, setSlotOrderId, setSlotOrderKey);
 
         if (text != null) {

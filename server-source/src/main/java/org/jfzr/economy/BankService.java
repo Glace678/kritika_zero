@@ -88,8 +88,6 @@ public final class BankService {
 
   public record BankState(int category, long gold, int capacity, int totalItems) {}
 
-  public record ExpandResult(BankState state, long walletGold) {}
-
   public record GoldTransfer(long walletGold, long bankGold) {}
 
   public record ExpandResult(BankState state, long walletGold) {}
