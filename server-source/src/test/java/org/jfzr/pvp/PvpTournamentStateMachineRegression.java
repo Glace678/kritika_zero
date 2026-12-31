@@ -17,6 +17,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
 public final class PvpTournamentStateMachineRegression {
@@ -33,6 +34,7 @@ public final class PvpTournamentStateMachineRegression {
         seedWalletCharacters(db);
         testUnregisteredAndWindowRejections(dao);
         testFullTournamentLifecycle(dao);
+        testSystemRoomGenericJoinRejected(dao);
       }
       try (Database legacyDb = new Database(legacyDbPath.toString())) {
         testLegacyTableCompatibility(legacyDb);
@@ -189,6 +191,8 @@ public final class PvpTournamentStateMachineRegression {
     check(arraySize(alphaJoin.get("PlayerList")) == 1, "finals room has 1 member");
     verifyReplyEncodes(PvpMatchService.OP_JOIN_FINALS_ROOM, alphaJoin);
 
+    assertGenericJoinRejected(dao, finalsRoom, 1099, "Ghost", "waiting TOURNAMENT_FINALS");
+
     Map<String, Object> gammaJoin = send(dao, 1003, "Gamma", PvpMatchService.OP_JOIN_FINALS_ROOM);
     check(Integer.valueOf(0).equals(gammaJoin.get("Result")), "Gamma joins finals room");
     check(Boolean.FALSE.equals(gammaJoin.get("IsCreate")), "Gamma joins existing room");
@@ -296,6 +300,7 @@ public final class PvpTournamentStateMachineRegression {
     check(Integer.valueOf(0).equals(j2.get("Result")), loseName + " prelim join");
     int roomSerial = ((Number) j2.get("RoomSerial")).intValue();
     check(roomSerial > 0, "prelim room matched");
+    assertGenericJoinRejected(dao, roomSerial, 1099, "Ghost", "playing TOURNAMENT_PRELIM");
     check(Integer.valueOf(1).equals(send(dao, winId, winName, PvpMatchService.OP_CANCEL_PRELIM).get("Result")),
         "cancel prelim blocked while in active prelim room");
     PvpMatchService.settleMatch(dao, roomSerial, winId, loseId, false);
@@ -308,6 +313,47 @@ public final class PvpTournamentStateMachineRegression {
     check("SETTLED".equals(roomState(dao, roomSerial)), "prelim room stays SETTLED after return-room");
     check(countMatchHistory(dao, roomSerial) == historyBefore,
         "prelim match history unchanged after return-room rejection");
+  }
+
+  private static void testSystemRoomGenericJoinRejected(P12WaveStateDao dao) throws Exception {
+    var q1 = PvpMatchService.enqueue(dao, 1101, "RankedA", "RANKED_1V1");
+    var q2 = PvpMatchService.enqueue(dao, 1102, "RankedB", "RANKED_1V1");
+    check(!q1.matched() && q2.matched() && q2.roomSerial() > 0, "ranked room matched");
+    assertGenericJoinRejected(dao, q2.roomSerial(), 1199, "RankedIntruder", "playing ranked");
+
+    byte[] siegeBody = new PacketWriter().u32(1).u64(9001L).u8(0).toByteArray();
+    Map<String, Object> siegeJoin = sendBody(dao, 1201, "SiegeHost", PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeBody);
+    int siegeRoom = ((Number) siegeJoin.get("RoomNumber")).intValue();
+    check(Integer.valueOf(0).equals(siegeJoin.get("Result")) && siegeRoom > 0, "siege room created: " + siegeJoin);
+    assertGenericJoinRejected(dao, siegeRoom, 1299, "SiegeIntruder", "GUILD_SIEGE");
+  }
+
+  private static void assertGenericJoinRejected(
+      P12WaveStateDao dao, int roomSerial, int intruderId, String intruderName, String label) {
+    for (boolean watch : new boolean[] {false, true}) {
+      byte[] body = new PacketWriter().u32(roomSerial).u16(0).u8(watch ? 1 : 0).toByteArray();
+      Map<String, Object> reply = sendBody(dao, intruderId, intruderName, PvpMatchService.OP_JOIN_ROOM, body);
+      check("FAIL".equals(reply.get("Result")),
+          label + " OP_JOIN_ROOM(watch=" + watch + ") must return FAIL: " + reply);
+      try {
+        check(memberCount(dao, roomSerial, intruderId) == 0,
+            label + " intruder must not be inserted into pvp_room_member (watch=" + watch + ")");
+      } catch (Exception e) {
+        throw new AssertionError(e);
+      }
+    }
+  }
+
+  private static int memberCount(P12WaveStateDao dao, int roomSerial, int characterId) throws Exception {
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?")) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
   }
 
   private static void testLegacyTableCompatibility(Database db) throws Exception {
@@ -327,11 +373,16 @@ public final class PvpTournamentStateMachineRegression {
   }
 
   private static Map<String, Object> send(P12WaveStateDao dao, int id, String name, int op) {
+    return sendBody(dao, id, name, op, new byte[0]);
+  }
+
+  private static Map<String, Object> sendBody(
+      P12WaveStateDao dao, int id, String name, int op, byte[] body) {
     Session session = new Session("tourn-" + id, null, null);
     session.characterId(id);
     session.account(name);
     Map<String, Object> out = new LinkedHashMap<>();
-    PvpMatchService.handlePacket(dao, id, session, new Packet(op, new byte[0]), out);
+    PvpMatchService.handlePacket(dao, id, session, new Packet(op, body), out);
     return out;
   }
 
