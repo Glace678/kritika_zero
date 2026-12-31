@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 
 public final class InventorySerialAllocator {
@@ -25,10 +26,20 @@ public final class InventorySerialAllocator {
   private static final String MAX_INVENTORY = """
       SELECT COALESCE(MAX(item_serial), 0) FROM character_inventory
       WHERE COALESCE(item_serial_hi, 0) = 0
+        AND item_serial BETWEEN 0 AND 4294967295
+      """;
+  private static final String MAX_INVENTORY_LEGACY = """
+      SELECT COALESCE(MAX(item_serial), 0) FROM character_inventory
+      WHERE item_serial BETWEEN 0 AND 4294967295
       """;
   private static final String MAX_SALVAGE = """
       SELECT COALESCE(MAX(item_serial), 0) FROM p14_salvage_recovery
       WHERE COALESCE(item_serial_hi, 0) = 0
+        AND item_serial BETWEEN 0 AND 4294967295
+      """;
+  private static final String MAX_SALVAGE_LEGACY = """
+      SELECT COALESCE(MAX(item_serial), 0) FROM p14_salvage_recovery
+      WHERE item_serial BETWEEN 0 AND 4294967295
       """;
   private static final String MAX_AUCTION = """
       SELECT COALESCE(MAX(item_uid), 0) FROM economy_auction_escrow
@@ -51,10 +62,18 @@ public final class InventorySerialAllocator {
       WHERE was_full = 1 AND COALESCE(serial_hi, 0) = 0
         AND serial_lo BETWEEN 0 AND 4294967295
       """;
+  private static final String MAX_PERMANENT_VEHICLE = """
+      SELECT COALESCE(MAX(source_uid), 0) FROM p14_permanent_vehicle
+      WHERE source_uid BETWEEN 0 AND 4294967295
+      """;
   private static final String INVENTORY_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
+  private static final String INVENTORY_UID_EXISTS_LEGACY_SQL =
+      "SELECT EXISTS(SELECT 1 FROM character_inventory WHERE item_serial=?)";
   private static final String SALVAGE_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM p14_salvage_recovery WHERE COALESCE(item_serial_hi,0)=? AND item_serial=?)";
+  private static final String SALVAGE_UID_EXISTS_LEGACY_SQL =
+      "SELECT EXISTS(SELECT 1 FROM p14_salvage_recovery WHERE item_serial=?)";
   private static final String MERCHANT_SALE_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM track2_merchant_sale WHERE was_full=1 AND COALESCE(serial_hi,0)=? AND serial_lo=?)";
   private static final String MERCHANT_SALE_UID_EXISTS_EXCLUDING_SQL =
@@ -67,6 +86,8 @@ public final class InventorySerialAllocator {
       "SELECT EXISTS(SELECT 1 FROM trade_escrow_items WHERE state='HELD' AND item_uid=?)";
   private static final String AUCTION_LISTING_UID_EXISTS_SQL =
       "SELECT EXISTS(SELECT 1 FROM auction_listings WHERE status='ACTIVE' AND item_uid=?)";
+  private static final String PERMANENT_VEHICLE_UID_EXISTS_SQL =
+      "SELECT EXISTS(SELECT 1 FROM p14_permanent_vehicle WHERE source_uid=?)";
 
   private InventorySerialAllocator() {}
 
@@ -134,25 +155,40 @@ public final class InventorySerialAllocator {
   public static boolean isUidOccupied(
       Connection connection, long serialHi, long serialLo, long excludeMerchantSaleId)
       throws SQLException {
-    if (existsByPair(connection, "character_inventory", INVENTORY_UID_EXISTS_SQL, serialHi, serialLo)
-        || existsByPair(connection, "p14_salvage_recovery", SALVAGE_UID_EXISTS_SQL, serialHi, serialLo)
-        || existsInMerchantSale(connection, serialHi, serialLo, excludeMerchantSaleId)) {
+    long normalizedLo = serialLo & MAX_LOW_SERIAL;
+    if (existsByPair(connection, "character_inventory", INVENTORY_UID_EXISTS_SQL,
+            INVENTORY_UID_EXISTS_LEGACY_SQL, serialHi, normalizedLo)
+        || existsByPair(connection, "p14_salvage_recovery", SALVAGE_UID_EXISTS_SQL,
+            SALVAGE_UID_EXISTS_LEGACY_SQL, serialHi, normalizedLo)
+        || existsInMerchantSale(connection, serialHi, normalizedLo, excludeMerchantSaleId)) {
       return true;
     }
-    long uid = (serialHi << 32) | (serialLo & MAX_LOW_SERIAL);
+    long uid = (serialHi << 32) | normalizedLo;
     return existsByUid(connection, "economy_auction_escrow", ESCROW_UID_EXISTS_SQL, uid)
         || existsByUid(connection, "mail_attachments", MAIL_ATTACHMENT_UID_EXISTS_SQL, uid)
         || existsByUid(connection, "trade_escrow_items", TRADE_ESCROW_UID_EXISTS_SQL, uid)
-        || existsByUid(connection, "auction_listings", AUCTION_LISTING_UID_EXISTS_SQL, uid);
+        || existsByUid(connection, "auction_listings", AUCTION_LISTING_UID_EXISTS_SQL, uid)
+        || existsByUid(connection, "p14_permanent_vehicle", PERMANENT_VEHICLE_UID_EXISTS_SQL, uid);
   }
 
   private static boolean existsByPair(
-      Connection connection, String table, String sql, long serialHi, long serialLo)
+      Connection connection,
+      String table,
+      String sqlWithHi,
+      String legacySql,
+      long serialHi,
+      long serialLo)
       throws SQLException {
     if (!StockIdentity.table(connection, table)) {
       return false;
     }
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+    if (!TradeModels.columnExists(connection, table, "item_serial_hi")) {
+      if (serialHi != 0L) {
+        return false;
+      }
+      return existsBySingleLong(connection, legacySql, serialLo);
+    }
+    try (PreparedStatement statement = connection.prepareStatement(sqlWithHi)) {
       statement.setLong(1, serialHi);
       statement.setLong(2, serialLo);
       try (ResultSet rows = statement.executeQuery()) {
@@ -186,8 +222,13 @@ public final class InventorySerialAllocator {
     if (!StockIdentity.table(connection, table)) {
       return false;
     }
+    return existsBySingleLong(connection, sql, uid);
+  }
+
+  private static boolean existsBySingleLong(Connection connection, String sql, long value)
+      throws SQLException {
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setLong(1, uid);
+      statement.setLong(1, value);
       try (ResultSet rows = statement.executeQuery()) {
         return rows.next() && rows.getInt(1) != 0;
       }
@@ -207,17 +248,30 @@ public final class InventorySerialAllocator {
 
   private static long computeLiveNext(Connection connection) throws SQLException {
     long maxExisting = 0L;
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "character_inventory", MAX_INVENTORY));
-    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "p14_salvage_recovery", MAX_SALVAGE));
+    maxExisting = Math.max(maxExisting,
+        maxPairTableIfExists(connection, "character_inventory", MAX_INVENTORY, MAX_INVENTORY_LEGACY));
+    maxExisting = Math.max(maxExisting,
+        maxPairTableIfExists(connection, "p14_salvage_recovery", MAX_SALVAGE, MAX_SALVAGE_LEGACY));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "economy_auction_escrow", MAX_AUCTION));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "mail_attachments", MAX_MAIL_ATTACHMENTS));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "trade_escrow_items", MAX_TRADE_ESCROW));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "auction_listings", MAX_AUCTION_LISTINGS));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "track2_merchant_sale", MAX_MERCHANT_SALE));
+    maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "p14_permanent_vehicle", MAX_PERMANENT_VEHICLE));
     if (maxExisting < 0L || maxExisting >= MAX_LOW_SERIAL) {
       return MAX_LOW_SERIAL + 1L;
     }
     return maxExisting + 1L;
+  }
+
+  private static long maxPairTableIfExists(
+      Connection connection, String table, String sqlWithHi, String legacySql)
+      throws SQLException {
+    if (!StockIdentity.table(connection, table)) {
+      return 0L;
+    }
+    String sql = TradeModels.columnExists(connection, table, "item_serial_hi") ? sqlWithHi : legacySql;
+    return queryMax(connection, sql);
   }
 
   private static long maxIfTableExists(Connection connection, String table, String sql)
