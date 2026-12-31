@@ -31,8 +31,8 @@ final class ConsoleData {
   private final LiveGmOperator gm;
   private final GmDataOperations.DeniedAuditThrottle readOnlyUnauthThrottle =
       new GmDataOperations.DeniedAuditThrottle(3, 20);
-  private final GmDataOperations.DeniedAuditThrottle readOnlyAuthRbacThrottle =
-      new GmDataOperations.DeniedAuditThrottle(10, 60);
+  private final EnumMap<AdminAuth.Role, GmDataOperations.DeniedAuditThrottle>
+      readOnlyAuthRbacThrottles = GmDataOperations.newAuthRbacThrottlesByRole();
   private final Semaphore verifying = new Semaphore(1);
   private final Object backupsLock = new Object();
   private volatile BackupsSnapshot backupsCache;
@@ -94,28 +94,42 @@ final class ConsoleData {
       gm.recordSecurityDenial(effectiveTier, ip, actor, role, actionName, status);
       return;
     }
+    AdminAuth.Role safeRole = role == null ? AdminAuth.Role.VIEWER : role;
     String safeIp = GmDataOperations.sanitizeLabel(ip, 45);
     String safeActor = GmDataOperations.sanitizeActor(actor);
     String safeAction = GmDataOperations.sanitizeLabel(actionName, 40);
     if (safeAction.isEmpty()) {
       safeAction = "unknown";
     }
+    boolean isAuthRbac = effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC;
+    String auditAction = isAuthRbac ? GmDataOperations.authRbacCategory(safeAction) : safeAction;
     String key =
         GmDataOperations.denialThrottleKey(effectiveTier, safeIp, safeActor, safeAction, status);
     GmDataOperations.DeniedAuditThrottle throttle =
-        effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
-            ? readOnlyAuthRbacThrottle
-            : readOnlyUnauthThrottle;
+        isAuthRbac ? readOnlyAuthRbacThrottles.get(safeRole) : readOnlyUnauthThrottle;
     long suppressed = throttle.acquire(key, System.nanoTime());
     if (suppressed < 0L) {
       return;
     }
     String event = status == 403 ? "access_denied" : "auth_denied";
-    appendHistory(safeActor, event, safeAction + ":" + status, safeIp, status, suppressed);
+    String rawDetail = auditAction.equals(safeAction) ? null : safeAction;
+    appendHistory(safeActor, event, auditAction + ":" + status, safeIp, status, suppressed, rawDetail);
   }
 
   private synchronized void appendHistory(
       String actor, String action, String target, String ip, int status, long suppressed)
+      throws Exception {
+    appendHistory(actor, action, target, ip, status, suppressed, null);
+  }
+
+  private synchronized void appendHistory(
+      String actor,
+      String action,
+      String target,
+      String ip,
+      int status,
+      long suppressed,
+      String rawAction)
       throws Exception {
     var row = new LinkedHashMap<String, Object>();
     row.put("id", ++sequence);
@@ -123,6 +137,9 @@ final class ConsoleData {
     row.put("actor", actor);
     row.put("event", action);
     row.put("target", target);
+    if (rawAction != null) {
+      row.put("rawAction", rawAction);
+    }
     if (ip != null) {
       row.put("ip", ip);
     }

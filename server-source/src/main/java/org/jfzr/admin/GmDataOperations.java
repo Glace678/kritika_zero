@@ -452,6 +452,68 @@ final class GmDataOperations {
     AUTH_RBAC
   }
 
+  static final Set<String> KNOWN_VIEWS =
+      Set.of(
+          "live",
+          "telemetry",
+          "world",
+          "players",
+          "characters",
+          "inventory",
+          "tuning",
+          "audit",
+          "bans",
+          "catalog",
+          "mail",
+          "backups",
+          "inspect",
+          "fairplay",
+          "patches",
+          "zenith");
+  static final Set<String> KNOWN_POST_PATHS =
+      Set.of("/api/login", "/api/logout", "/api/gm", "/api/lab");
+  static final Set<String> KNOWN_GM_ACTIONS =
+      Set.of(
+          "gm",
+          "rates",
+          "edit_character",
+          "send_mail",
+          "recall_mail",
+          "kick",
+          "mute",
+          "ban",
+          "unban",
+          "broadcast",
+          "backup",
+          "rollback");
+  static final int AUTH_RBAC_PER_KEY_LIMIT = 10;
+  static final int AUTH_RBAC_PER_ROLE_LIMIT = 20;
+
+  static EnumMap<AdminAuth.Role, DeniedAuditThrottle> newAuthRbacThrottlesByRole() {
+    EnumMap<AdminAuth.Role, DeniedAuditThrottle> map = new EnumMap<>(AdminAuth.Role.class);
+    for (AdminAuth.Role role : AdminAuth.Role.values()) {
+      map.put(role, new DeniedAuditThrottle(AUTH_RBAC_PER_KEY_LIMIT, AUTH_RBAC_PER_ROLE_LIMIT));
+    }
+    return map;
+  }
+
+  static String authRbacCategory(String safeAction) {
+    if (safeAction == null || safeAction.isEmpty()) {
+      return "unknown";
+    }
+    if (safeAction.startsWith("view:")) {
+      String viewName = safeAction.substring(5);
+      return KNOWN_VIEWS.contains(viewName) ? safeAction : "view:unknown";
+    }
+    if (safeAction.startsWith("/")) {
+      return KNOWN_POST_PATHS.contains(safeAction) ? safeAction : "unknown_post_path";
+    }
+    if (KNOWN_GM_ACTIONS.contains(safeAction)) {
+      return safeAction;
+    }
+    return "unknown_action";
+  }
+
   static String unauthCategory(String safeAction) {
     if (safeAction == null) {
       return "unauth_path";
@@ -465,7 +527,7 @@ final class GmDataOperations {
   static String denialThrottleKey(
       DenialTier tier, String safeIp, String safeActor, String safeAction, int status) {
     if (tier == DenialTier.AUTH_RBAC) {
-      return safeActor + ":" + safeAction + ":" + status;
+      return safeActor + ":" + authRbacCategory(safeAction) + ":" + status;
     }
     return safeIp + ":" + unauthCategory(safeAction) + ":" + status;
   }
