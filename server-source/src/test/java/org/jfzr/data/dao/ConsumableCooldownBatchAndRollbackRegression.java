@@ -33,6 +33,8 @@ public final class ConsumableCooldownBatchAndRollbackRegression {
       verifyZeroAndNoCooldownPackagesStillAllowBatchOpen(db);
       verifyNegativeCooldownRollsBackAndReusesConnection(db);
       verifyOverflowCooldownRollsBackAndReusesConnection(db);
+      verifyNullEmptyAndNonNumericCooldownsFailClosedAndReuseConnection(db);
+      verifyFractionalCooldownEnforcesBatchRejectAndPersistsMillis(db);
       verifyPositiveCooldownMegaphoneEnforcesInterval(db);
       System.out.println("PASS ConsumableCooldownBatchAndRollbackRegression");
     } finally {
@@ -60,8 +62,8 @@ public final class ConsumableCooldownBatchAndRollbackRegression {
         "INSERT INTO InventoryExtendLevelInfo VALUES(1,32,0,'GeneralInfo_CN.xml')",
         "INSERT INTO gameplay_setting VALUES('consumable.max_package_open','10')",
         "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB','ROLE',1),('REWARD_TAB','ROLE',2)",
-        "INSERT INTO ItemCooldownInfo VALUES(1,'CD_60S',60,'Item/ItemCooldown_CN.xml'),(2,'CD_ZERO',0,'Item/ItemCooldown_CN.xml'),(3,'CD_NEG',-5,'Item/ItemCooldown_CN.xml'),(4,'CD_MIN',-9223372036854775808,'Item/ItemCooldown_CN.xml'),(5,'CD_OVERFLOW',9223372036854775807,'Item/ItemCooldown_CN.xml')",
-        "INSERT INTO ItemInfo VALUES(1,'BOX_CD_60','CONSUME_TAB',20,0,'NORMAL',0),(2,'BOX_NO_CD','CONSUME_TAB',20,0,'NORMAL',0),(3,'BOX_BLANK_CD','CONSUME_TAB',20,0,'NORMAL',0),(4,'BOX_ZERO_CD','CONSUME_TAB',20,0,'NORMAL',0),(5,'BOX_NEG_CD','CONSUME_TAB',20,0,'NORMAL',0),(6,'BOX_OVERFLOW_CD','CONSUME_TAB',20,0,'NORMAL',0),(7,'MEGA_NEG','CONSUME_TAB',20,0,'NORMAL',0),(8,'MEGA_MIN','CONSUME_TAB',20,0,'NORMAL',0),(9,'MEGA_NONE','CONSUME_TAB',20,0,'NORMAL',0),(10,'MEGA_60S','CONSUME_TAB',20,0,'NORMAL',0),(11,'MEGA_OVERFLOW','CONSUME_TAB',20,0,'NORMAL',0),(12,'REWARD_GEM','REWARD_TAB',100,0,'NORMAL',0)");
+        "INSERT INTO ItemCooldownInfo VALUES(1,'CD_60S',60,'Item/ItemCooldown_CN.xml'),(2,'CD_ZERO',0,'Item/ItemCooldown_CN.xml'),(3,'CD_NEG',-5,'Item/ItemCooldown_CN.xml'),(4,'CD_MIN',-9223372036854775808,'Item/ItemCooldown_CN.xml'),(5,'CD_OVERFLOW',9223372036854775807,'Item/ItemCooldown_CN.xml'),(6,'CD_ADD_OVERFLOW',9223372036854775,'Item/ItemCooldown_CN.xml'),(7,'CD_NULL',NULL,'Item/ItemCooldown_CN.xml'),(8,'CD_EMPTY','','Item/ItemCooldown_CN.xml'),(9,'CD_TEXT','abc','Item/ItemCooldown_CN.xml'),(10,'CD_INF','Infinity','Item/ItemCooldown_CN.xml'),(11,'CD_FRAC_HALF','0.5','Item/ItemCooldown_CN.xml'),(12,'CD_FRAC_TINY','0.0001','Item/ItemCooldown_CN.xml')",
+        "INSERT INTO ItemInfo VALUES(1,'BOX_CD_60','CONSUME_TAB',20,0,'NORMAL',0),(2,'BOX_NO_CD','CONSUME_TAB',20,0,'NORMAL',0),(3,'BOX_BLANK_CD','CONSUME_TAB',20,0,'NORMAL',0),(4,'BOX_ZERO_CD','CONSUME_TAB',20,0,'NORMAL',0),(5,'BOX_NEG_CD','CONSUME_TAB',20,0,'NORMAL',0),(6,'BOX_OVERFLOW_CD','CONSUME_TAB',20,0,'NORMAL',0),(7,'MEGA_NEG','CONSUME_TAB',20,0,'NORMAL',0),(8,'MEGA_MIN','CONSUME_TAB',20,0,'NORMAL',0),(9,'MEGA_NONE','CONSUME_TAB',20,0,'NORMAL',0),(10,'MEGA_60S','CONSUME_TAB',20,0,'NORMAL',0),(11,'MEGA_OVERFLOW','CONSUME_TAB',20,0,'NORMAL',0),(12,'REWARD_GEM','REWARD_TAB',100,0,'NORMAL',0),(13,'BOX_ADD_OVERFLOW_CD','CONSUME_TAB',20,0,'NORMAL',0),(14,'BOX_NULL_CD','CONSUME_TAB',20,0,'NORMAL',0),(15,'BOX_EMPTY_CD','CONSUME_TAB',20,0,'NORMAL',0),(16,'BOX_TEXT_CD','CONSUME_TAB',20,0,'NORMAL',0),(17,'BOX_INF_CD','CONSUME_TAB',20,0,'NORMAL',0),(18,'MEGA_NULL','CONSUME_TAB',20,0,'NORMAL',0),(19,'BOX_FRAC_HALF','CONSUME_TAB',20,0,'NORMAL',0),(20,'BOX_FRAC_TINY','CONSUME_TAB',20,0,'NORMAL',0)");
     seedDefinitions(db);
   }
 
@@ -73,17 +75,32 @@ public final class ConsumableCooldownBatchAndRollbackRegression {
         pkgItemSql("BOX_ZERO_CD", "CD_ZERO"),
         pkgItemSql("BOX_NEG_CD", "CD_NEG"),
         pkgItemSql("BOX_OVERFLOW_CD", "CD_OVERFLOW"),
+        pkgItemSql("BOX_ADD_OVERFLOW_CD", "CD_ADD_OVERFLOW"),
+        pkgItemSql("BOX_NULL_CD", "CD_NULL"),
+        pkgItemSql("BOX_EMPTY_CD", "CD_EMPTY"),
+        pkgItemSql("BOX_TEXT_CD", "CD_TEXT"),
+        pkgItemSql("BOX_INF_CD", "CD_INF"),
+        pkgItemSql("BOX_FRAC_HALF", "CD_FRAC_HALF"),
+        pkgItemSql("BOX_FRAC_TINY", "CD_FRAC_TINY"),
         megaItemSql("MEGA_NEG", "CD_NEG"),
         megaItemSql("MEGA_MIN", "CD_MIN"),
         megaItemSql("MEGA_NONE", "NONE"),
         megaItemSql("MEGA_60S", "CD_60S"),
         megaItemSql("MEGA_OVERFLOW", "CD_OVERFLOW"),
+        megaItemSql("MEGA_NULL", "CD_NULL"),
         pkgRuleSql("BOX_CD_60"),
         pkgRuleSql("BOX_NO_CD"),
         pkgRuleSql("BOX_BLANK_CD"),
         pkgRuleSql("BOX_ZERO_CD"),
         pkgRuleSql("BOX_NEG_CD"),
-        pkgRuleSql("BOX_OVERFLOW_CD"));
+        pkgRuleSql("BOX_OVERFLOW_CD"),
+        pkgRuleSql("BOX_ADD_OVERFLOW_CD"),
+        pkgRuleSql("BOX_NULL_CD"),
+        pkgRuleSql("BOX_EMPTY_CD"),
+        pkgRuleSql("BOX_TEXT_CD"),
+        pkgRuleSql("BOX_INF_CD"),
+        pkgRuleSql("BOX_FRAC_HALF"),
+        pkgRuleSql("BOX_FRAC_TINY"));
   }
 
   private static String pkgItemSql(String id, String category) {
@@ -245,15 +262,93 @@ public final class ConsumableCooldownBatchAndRollbackRegression {
     exec(db,
         "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab) VALUES"
             + "(500,3,9,9,500,'BOX_OVERFLOW_CD',6,2,0,1),"
-            + "(501,3,10,10,501,'MEGA_OVERFLOW',11,2,0,1)");
+            + "(501,3,10,10,501,'MEGA_OVERFLOW',11,2,0,1),"
+            + "(502,3,12,12,502,'BOX_ADD_OVERFLOW_CD',13,2,0,1)");
 
-    expectOverflow(() -> dao.open(3, 1, 9, true, false, "BOX_OVERFLOW_CD", 1, Map.of()));
-    expectOverflow(() -> dao.consumeMegaphone(3, 1, 10, true, false));
+    var mulPkg = dao.open(3, 1, 9, true, false, "BOX_OVERFLOW_CD", 1, Map.of());
+    require("UNKNOWN_COOLDOWN".equals(mulPkg.code()), "multiply overflow pkg must fail closed: " + mulPkg.code());
+    var mulMega = dao.consumeMegaphone(3, 1, 10, true, false);
+    require("UNKNOWN_COOLDOWN".equals(mulMega.code()), "multiply overflow mega must fail closed: " + mulMega.code());
+    var addPkg = dao.open(3, 1, 12, true, false, "BOX_ADD_OVERFLOW_CD", 1, Map.of());
+    require("UNKNOWN_COOLDOWN".equals(addPkg.code()), "addExact overflow pkg must fail closed: " + addPkg.code());
+
     require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=500") == 2, "overflow pkg debited");
     require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=501") == 2, "overflow mega debited");
+    require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=502") == 2, "add overflow pkg debited");
 
     var followup = dao.consumeMegaphone(3, 1, 8, true, false);
     require(followup.ok() && followup.remaining() == 1, "database must remain writable after overflow rollback");
+  }
+
+  private static void verifyNullEmptyAndNonNumericCooldownsFailClosedAndReuseConnection(Database db)
+      throws Exception {
+    var dao = new ConsumableUseDao(db);
+    exec(db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab) VALUES"
+            + "(700,3,13,13,700,'BOX_NULL_CD',14,5,0,1),"
+            + "(701,3,14,14,701,'BOX_EMPTY_CD',15,5,0,1),"
+            + "(702,3,15,15,702,'BOX_TEXT_CD',16,5,0,1),"
+            + "(703,3,16,16,703,'BOX_INF_CD',17,5,0,1),"
+            + "(704,3,17,17,704,'MEGA_NULL',18,2,0,1)");
+
+    require("UNKNOWN_COOLDOWN".equals(dao.open(3, 1, 13, true, false, "BOX_NULL_CD", 5, Map.of()).code()),
+        "NULL cooldown must return UNKNOWN_COOLDOWN");
+    require("UNKNOWN_COOLDOWN".equals(dao.open(3, 1, 14, true, false, "BOX_EMPTY_CD", 5, Map.of()).code()),
+        "empty cooldown must return UNKNOWN_COOLDOWN");
+    require("UNKNOWN_COOLDOWN".equals(dao.open(3, 1, 15, true, false, "BOX_TEXT_CD", 5, Map.of()).code()),
+        "non-numeric cooldown must return UNKNOWN_COOLDOWN");
+    require("UNKNOWN_COOLDOWN".equals(dao.open(3, 1, 16, true, false, "BOX_INF_CD", 1, Map.of()).code()),
+        "non-finite Infinity cooldown must return UNKNOWN_COOLDOWN");
+    require("UNKNOWN_COOLDOWN".equals(dao.consumeMegaphone(3, 1, 17, true, false).code()),
+        "NULL cooldown megaphone must return UNKNOWN_COOLDOWN");
+
+    require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=700") == 5, "null pkg debited");
+    require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=701") == 5, "empty pkg debited");
+    require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=702") == 5, "text pkg debited");
+    require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=703") == 5, "inf pkg debited");
+    require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=704") == 2, "null mega debited");
+
+    var followup = dao.consumeMegaphone(3, 1, 8, true, false);
+    require(followup.ok() && followup.remaining() == 0,
+        "connection must remain reusable after NULL/empty/text cooldown rollbacks");
+  }
+
+  private static void verifyFractionalCooldownEnforcesBatchRejectAndPersistsMillis(Database db)
+      throws Exception {
+    var dao = new ConsumableUseDao(db);
+    exec(db,
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab) VALUES"
+            + "(800,3,18,18,800,'BOX_FRAC_HALF',19,5,0,1),"
+            + "(801,3,19,19,801,'BOX_FRAC_TINY',20,5,0,1)");
+
+    var halfBatch = dao.open(3, 1, 18, true, false, "BOX_FRAC_HALF", 5, Map.of());
+    require("INVALID_OPEN_COUNT".equals(halfBatch.code()),
+        "0.5s cooldown batch open must be rejected: " + halfBatch.code());
+    require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=800") == 5,
+        "rejected 0.5s batch must not debit stack");
+    require(scalar(db, "SELECT count(*) FROM character_item_cooldown WHERE character_id=3 AND category='CD_FRAC_HALF'") == 0,
+        "rejected 0.5s batch must not write cooldown");
+
+    long beforeHalf = System.currentTimeMillis();
+    var halfSingle = dao.open(3, 1, 18, true, false, "BOX_FRAC_HALF", 1, Map.of());
+    long afterHalf = System.currentTimeMillis();
+    require(halfSingle.ok() && halfSingle.remaining() == 4, "0.5s single open must succeed: " + halfSingle.code());
+    long halfExpires = scalar(db,
+        "SELECT expires_ms FROM character_item_cooldown WHERE character_id=3 AND category='CD_FRAC_HALF'");
+    require(halfExpires >= beforeHalf + 500L && halfExpires <= afterHalf + 500L,
+        "0.5s cooldown expires_ms must equal startedAt + 500, got delta=" + (halfExpires - beforeHalf));
+
+    var tinyBatch = dao.open(3, 1, 19, true, false, "BOX_FRAC_TINY", 5, Map.of());
+    require("INVALID_OPEN_COUNT".equals(tinyBatch.code()),
+        "sub-ms positive cooldown batch open must be rejected: " + tinyBatch.code());
+    long beforeTiny = System.currentTimeMillis();
+    var tinySingle = dao.open(3, 1, 19, true, false, "BOX_FRAC_TINY", 1, Map.of());
+    long afterTiny = System.currentTimeMillis();
+    require(tinySingle.ok() && tinySingle.remaining() == 4, "0.0001s single open must succeed: " + tinySingle.code());
+    long tinyExpires = scalar(db,
+        "SELECT expires_ms FROM character_item_cooldown WHERE character_id=3 AND category='CD_FRAC_TINY'");
+    require(tinyExpires >= beforeTiny + 1L && tinyExpires <= afterTiny + 1L,
+        "0.0001s cooldown must round up to 1ms, got delta=" + (tinyExpires - beforeTiny));
   }
 
   private static void verifyPositiveCooldownMegaphoneEnforcesInterval(Database db) throws Exception {
@@ -267,16 +362,6 @@ public final class ConsumableCooldownBatchAndRollbackRegression {
     var second = dao.consumeMegaphone(3, 1, 11, true, false);
     require("COOLDOWN_NOT_FINISHED".equals(second.code()), "second cooldown megaphone must fail: " + second.code());
     require(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=600") == 1, "megaphone stack must stay 1");
-  }
-
-  private static void expectOverflow(Runnable action) {
-    try {
-      action.run();
-      throw new AssertionError("expected overflow IllegalStateException");
-    } catch (IllegalStateException expected) {
-      require(expected.getCause() instanceof ArithmeticException,
-          "expected ArithmeticException cause, got " + expected.getCause());
-    }
   }
 
   private static void exec(Database db, String... sqls) throws Exception {

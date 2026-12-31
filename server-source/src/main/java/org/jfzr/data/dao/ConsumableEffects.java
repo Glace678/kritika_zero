@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改动时同时验证无效品、冷却、称号和原库存账本。
 package org.jfzr.data.dao;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -20,6 +22,11 @@ import static org.jfzr.data.dao.ConsumableUseDao.reject;
 import static org.jfzr.data.dao.PackageClaims.readConsumablePackage;
 
 final class ConsumableEffects {
+  private static final BigDecimal MILLIS_PER_SECOND = BigDecimal.valueOf(1000L);
+  private static final BigDecimal ONE_MILLISECOND_SECONDS = new BigDecimal("0.001");
+  private static final BigDecimal MAX_COOLDOWN_SECONDS =
+      BigDecimal.valueOf(Long.MAX_VALUE / 1000L + 1L);
+
   private ConsumableEffects() {}
 
   static Outcome applyVerifiedConsumable(Connection conn, Statement tx, long owner, String explicitItem,
@@ -109,11 +116,10 @@ final class ConsumableEffects {
         if (!rows.next()) {
           return new ItemCooldown(now, 0, reject(tx, "UNKNOWN_COOLDOWN"));
         }
-        long seconds = rows.getLong(1);
-        if (seconds < 0L) {
+        duration = parseCooldownDurationMs(rows.getString(1), now);
+        if (duration < 0L) {
           return new ItemCooldown(now, 0, reject(tx, "UNKNOWN_COOLDOWN"));
         }
-        duration = Math.multiplyExact(seconds, 1000L);
       }
     }
     String clock = "SELECT expires_ms FROM character_item_cooldown WHERE character_id=? AND category=?";
@@ -124,6 +130,31 @@ final class ConsumableEffects {
         boolean active = rows.next() && rows.getLong(1) > now;
         return new ItemCooldown(now, duration, active ? reject(tx, "COOLDOWN_NOT_FINISHED") : null);
       }
+    }
+  }
+
+  private static long parseCooldownDurationMs(String raw, long now) {
+    if (raw == null || raw.isBlank()) {
+      return -1L;
+    }
+    try {
+      BigDecimal seconds = new BigDecimal(raw.trim());
+      int sign = seconds.signum();
+      if (sign < 0 || seconds.compareTo(MAX_COOLDOWN_SECONDS) >= 0) {
+        return -1L;
+      }
+      if (sign == 0) {
+        return 0L;
+      }
+      long duration = seconds.compareTo(ONE_MILLISECOND_SECONDS) <= 0
+          ? 1L
+          : seconds.multiply(MILLIS_PER_SECOND)
+              .setScale(0, RoundingMode.CEILING)
+              .longValueExact();
+      Math.addExact(now, duration);
+      return duration;
+    } catch (NumberFormatException | ArithmeticException invalid) {
+      return -1L;
     }
   }
 
