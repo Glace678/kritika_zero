@@ -1817,16 +1817,72 @@ final class PvpMatchStore {
   }
 
   static boolean refreshSiegeState(
-      Connection conn, int zoneIndexOrNeg, int characterId) throws SQLException {
-    if (conn == null || characterId <= 0
-        || !PvpMatchService.hasTable(conn, "pvp_guild_siege_entry")) {
+      Connection conn, int zoneIndexOrNeg, long guildIdOrZero, int characterId)
+      throws SQLException {
+    if (conn == null || characterId <= 0 || guildIdOrZero < 0L
+        || !PvpMatchService.hasTable(conn, "pvp_guild_siege_entry")
+        || !PvpMatchService.hasTable(conn, "pvp_guild_siege_result")) {
       return false;
     }
-    SiegeEntryRow active = findActiveSiegeEntry(conn, zoneIndexOrNeg, characterId, true);
+    SiegeEntryRow active =
+        findUniqueActiveSiegeEntry(conn, zoneIndexOrNeg, guildIdOrZero, characterId);
     if (active == null) {
       return false;
     }
-    return zoneIndexOrNeg < 0 || active.zoneIndex() == zoneIndexOrNeg;
+    GuildExpeditionService.GuildMemberContext member =
+        GuildExpeditionService.loadGuildMemberContext(conn, characterId);
+    if (member == null || member.novice() || member.guildId() != active.guildId()) {
+      return false;
+    }
+    return hasSiegeResultRow(conn, active.zoneIndex(), active.guildId());
+  }
+
+  private static SiegeEntryRow findUniqueActiveSiegeEntry(
+      Connection conn, int zoneIndexOrNeg, long guildIdOrZero, int characterId)
+      throws SQLException {
+    StringBuilder sql = new StringBuilder(
+        "SELECT zone_index, guild_id, character_id, player_name, state, room_serial "
+            + "FROM pvp_guild_siege_entry WHERE character_id=? AND state='JOINED'");
+    if (hasColumn(conn, "pvp_guild_siege_entry", "is_watch")) {
+      sql.append(" AND is_watch=0");
+    }
+    if (zoneIndexOrNeg >= 0) {
+      sql.append(" AND zone_index=?");
+    }
+    if (guildIdOrZero > 0L) {
+      sql.append(" AND guild_id=?");
+    }
+    sql.append(" LIMIT 2");
+    try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+      int idx = 1;
+      ps.setInt(idx++, characterId);
+      if (zoneIndexOrNeg >= 0) {
+        ps.setInt(idx++, zoneIndexOrNeg);
+      }
+      if (guildIdOrZero > 0L) {
+        ps.setLong(idx, guildIdOrZero);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        SiegeEntryRow row = new SiegeEntryRow(rs.getInt(1), rs.getLong(2), rs.getInt(3),
+            rs.getString(4), rs.getString(5), rs.getInt(6));
+        return rs.next() ? null : row;
+      }
+    }
+  }
+
+  private static boolean hasSiegeResultRow(
+      Connection conn, int zoneIndex, long guildId) throws SQLException {
+    String sql = "SELECT 1 FROM pvp_guild_siege_result WHERE zone_index=? AND guild_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, zoneIndex);
+      ps.setLong(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static boolean verifySiegeGuildMembership(
@@ -1871,31 +1927,6 @@ final class PvpMatchStore {
         String grade = rs.getString(1);
         return "MASTER".equalsIgnoreCase(grade) || "MANAGER".equalsIgnoreCase(grade);
       }
-    }
-  }
-
-  static boolean refreshSiegeState(
-      Connection conn, int zoneIndexOrNeg, long guildIdOrZero, int characterId, long now)
-      throws SQLException {
-    if (characterId <= 0) {
-      return false;
-    }
-    SiegeEntryRow active = findActiveSiegeEntry(conn, zoneIndexOrNeg, characterId);
-    if (active == null) {
-      return false;
-    }
-    if (guildIdOrZero > 0L && active.guildId() != guildIdOrZero) {
-      return false;
-    }
-    if (!verifySiegeGuildMembership(conn, active.guildId(), characterId)) {
-      return false;
-    }
-    String sql = "UPDATE pvp_guild_siege_result SET updated_at=? WHERE zone_index=? AND guild_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, now);
-      ps.setInt(2, active.zoneIndex());
-      ps.setLong(3, active.guildId());
-      return ps.executeUpdate() > 0;
     }
   }
 

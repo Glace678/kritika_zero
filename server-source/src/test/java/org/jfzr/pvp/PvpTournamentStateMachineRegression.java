@@ -411,6 +411,19 @@ public final class PvpTournamentStateMachineRegression {
     check(!q1.matched() && q2.matched() && q2.roomSerial() > 0, "ranked room matched");
     assertGenericJoinRejected(dao, q2.roomSerial(), 1199, "RankedIntruder", "playing ranked");
 
+    try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_guild ("
+          + "id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL UNIQUE, "
+          + "master_character_id INTEGER, level INTEGER NOT NULL DEFAULT 1, "
+          + "capacity INTEGER NOT NULL DEFAULT 50, novice INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS guild_member ("
+          + "character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, "
+          + "grade TEXT NOT NULL, joined_at INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR IGNORE INTO game_guild(id,guild_id,master_character_id,level,capacity,novice) "
+          + "VALUES(9001,'TournSiegeGuild',1201,5,50,0)");
+      st.execute("INSERT OR IGNORE INTO guild_member(character_id,guild_id,grade,joined_at) "
+          + "VALUES(1201,9001,'MASTER',1)");
+    }
     byte[] siegeBody = new PacketWriter().u32(1).u64(9001L).u8(0).toByteArray();
     Map<String, Object> siegeJoin = sendBody(dao, 1201, "SiegeHost", PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeBody);
     int siegeRoom = ((Number) siegeJoin.get("RoomNumber")).intValue();

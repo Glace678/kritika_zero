@@ -759,11 +759,20 @@ final class PvpPacketHandler {
 
   private static void handleRefreshSiege(
       P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
-    int zoneIndex = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : -1;
+    int zoneIndex = -1;
+    long guildId = 0L;
+    byte[] body = packet.body();
+    if (body.length >= 4) {
+      PacketReader reader = new PacketReader(body);
+      zoneIndex = (int) reader.u32();
+      if (reader.remaining() >= 8) {
+        guildId = reader.u64();
+      }
+    }
     boolean ok = false;
-    if (characterId > 0) {
+    if (characterId > 0 && guildId >= 0L) {
       try (Connection conn = dao.database().open()) {
-        ok = PvpMatchStore.refreshSiegeState(conn, zoneIndex, characterId);
+        ok = PvpMatchStore.refreshSiegeState(conn, zoneIndex, guildId, characterId);
       } catch (SQLException failure) {
         throw new IllegalStateException("Failed to refresh guild siege state", failure);
       }
