@@ -150,9 +150,6 @@ public final class InventoryActionDao {
         return new Removal("INVALID_QUANTITY", row, row.count());
       }
       int remaining = row.count() - quantity;
-      if (remaining == 0) {
-        deleteItemAuxRowsInTx(connection, characterId, row.id());
-      }
       updateDiscardedStack(connection, remaining, row.id(), characterId, tab.number());
       tx.commit();
       return new Removal("SUCCESS", row, remaining);
@@ -175,23 +172,19 @@ public final class InventoryActionDao {
 
   private static void updateDiscardedStack(Connection connection, int remaining, long rowId,
       long characterId, int tab) throws SQLException {
+    int changed;
     if (remaining == 0) {
-      cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
+      InventoryItemMetadata.remove(connection, characterId, rowId);
+      changed = execUpdate(connection,
+          "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=? AND equipped=0",
+          rowId, characterId, tab);
+    } else {
+      changed = execUpdate(connection,
+          "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=? AND tab=? AND equipped=0",
+          remaining, rowId, characterId, tab);
     }
-    String sql = remaining == 0
-        ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=? AND equipped=0"
-        : "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=? AND tab=? AND equipped=0";
-    try (var update = connection.prepareStatement(sql)) {
-      int field = 1;
-      if (remaining > 0) {
-        update.setInt(field++, remaining);
-      }
-      update.setLong(field++, rowId);
-      update.setLong(field++, characterId);
-      update.setInt(field, tab);
-      if (update.executeUpdate() != 1) {
-        throw new IllegalStateException("Removal row changed");
-      }
+    if (changed != 1) {
+      throw new IllegalStateException("Removal row changed");
     }
   }
 
@@ -220,69 +213,11 @@ public final class InventoryActionDao {
 
   /**
    * Deletes all auxiliary item-instance rows for a full-stack removal inside an active transaction,
-   * guarding each table with {@link TradeModels#tableExists} for minimal SQLite fixtures.
+   * including only tables present in legacy standalone SQLite fixtures.
    */
   public static void deleteItemAuxRowsInTx(Connection connection, long characterId, long rowId)
       throws SQLException {
-    cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
-    deleteEquipGivenNameRow(connection, characterId, rowId);
-  }
-
-  private static void deleteEquipGivenNameRow(
-      Connection connection, long characterId, long rowId) throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_equipment_given_name")
-        || !TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
-      return;
-    }
-    boolean hasSerialHi =
-        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
-    String selectSql =
-        "SELECT item_serial, "
-            + (hasSerialHi ? "COALESCE(item_serial_hi, 0)" : "0")
-            + " FROM character_inventory WHERE id = ? AND character_id = ? LIMIT 1";
-    long fullSerial;
-    try (PreparedStatement query = connection.prepareStatement(selectSql)) {
-      query.setLong(1, rowId);
-      query.setLong(2, characterId);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          return;
-        }
-        fullSerial = (rows.getLong(1) & 0xFFFFFFFFL) | (rows.getLong(2) << 32);
-      }
-    }
-    String deleteSql =
-        "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND item_serial = ?";
-    try (PreparedStatement clean = connection.prepareStatement(deleteSql)) {
-      clean.setLong(1, characterId);
-      clean.setLong(2, fullSerial);
-      clean.executeUpdate();
-    }
-  }
-
-  private static void deleteAuxRowByKey(
-      Connection connection, String table, String sql, long rowId) throws SQLException {
-    if (!TradeModels.tableExists(connection, table)) {
-      return;
-    }
-    try (var clean = connection.prepareStatement(sql)) {
-      clean.setLong(1, rowId);
-      clean.executeUpdate();
-    }
-  }
-
-  private static void deleteBlessingRow(Connection connection, long characterId, long rowId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "solo_enhance_blessing")) {
-      return;
-    }
-    String sql = "DELETE FROM solo_enhance_blessing WHERE instance_id = ? AND character_id = ?";
-    try (var clean = connection.prepareStatement(sql)) {
-      clean.setLong(1, rowId);
-      clean.setLong(2, characterId);
-      clean.executeUpdate();
-    }
+    InventoryItemMetadata.remove(connection, characterId, rowId);
   }
 
   private record DiscardableSlot(FeatureDb.InvRow row, String discardable, String inventoryTab) {
@@ -293,21 +228,6 @@ public final class InventoryActionDao {
   }
 
   public static final String CASH_OPTION_STATUS_SOURCE = "p12:cash_option";
-  private static final String[][] AUX_BY_ID = {
-    {"equipment_instance_status", "DELETE FROM equipment_instance_status WHERE instance_id = ?"},
-    {"economy_enhance_pity", "DELETE FROM economy_enhance_pity WHERE instance_id = ?"},
-    {"p3_dye", "DELETE FROM p3_dye WHERE instance = ?"},
-    {"character_item_enchants", "DELETE FROM character_item_enchants WHERE inventory_id = ?"}
-  };
-  private static final String[][] AUX_BY_OWNER = {
-    {"solo_enhance_blessing", "DELETE FROM solo_enhance_blessing WHERE character_id = ? AND instance_id = ?"},
-    {"p12_item_jewel_sockets", "DELETE FROM p12_item_jewel_sockets WHERE character_id = ? AND item_row_id = ?"},
-    {"p12_item_star_engrave", "DELETE FROM p12_item_star_engrave WHERE character_id = ? AND item_row_id = ?"},
-    {"p12_item_star_engrave_pieces", "DELETE FROM p12_item_star_engrave_pieces WHERE character_id = ? AND item_row_id = ?"},
-    {"p12_base_status_state", "DELETE FROM p12_base_status_state WHERE character_id = ? AND instance_id = ?"},
-    {"p12_dice_reforge_state", "DELETE FROM p12_dice_reforge_state WHERE character_id = ? AND instance_id = ?"}
-  };
-
   public record ConsumedItem(long rowId, String itemId, int tab, int slot, int remaining) {}
 
   public record CashOptionTarget(
@@ -487,7 +407,7 @@ public final class InventoryActionDao {
           "Concurrent stack mutation on row " + rowId,
           quantity, rowId, characterId, quantity);
     } else {
-      cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
+      InventoryItemMetadata.remove(connection, characterId, rowId);
       execSingleUpdate(
           connection,
           "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0",
@@ -497,115 +417,14 @@ public final class InventoryActionDao {
     return new ConsumedItem(rowId, itemId, tab, slot, remaining);
   }
 
-  private static void cleanupInventoryAuxTablesInTx(
-      Connection connection, long characterId, long rowId) throws SQLException {
-    for (String[] spec : AUX_BY_ID) {
-      if (TradeModels.tableExists(connection, spec[0])) {
-        execUpdate(connection, spec[1], rowId);
-      }
-    }
-    for (String[] spec : AUX_BY_OWNER) {
-      if (TradeModels.tableExists(connection, spec[0])) {
-        execUpdate(connection, spec[1], characterId, rowId);
-      }
-    }
-    deleteEquipGivenNameRow(connection, characterId, rowId);
-    cleanupOrphanEquipGivenNamesInTx(connection, characterId);
-  }
-
-  private static void cleanupOrphanEquipGivenNamesInTx(Connection connection, long characterId)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_equipment_given_name")
-        || !TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
-      return;
-    }
-    boolean hasSerialHi =
-        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
-    String serialExpr =
-        hasSerialHi
-            ? "((v.item_serial & 4294967295) | (COALESCE(v.item_serial_hi, 0) << 32))"
-            : "(v.item_serial & 4294967295)";
-    String sql =
-        "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND NOT EXISTS ("
-            + "SELECT 1 FROM character_inventory v "
-            + "WHERE v.character_id = p12_equipment_given_name.character_id "
-            + "AND "
-            + serialExpr
-            + " = p12_equipment_given_name.item_serial)";
-    execUpdate(connection, sql, characterId);
-  }
-
   public static CashOptionTarget applyCashOptionStatusInTx(
-      Connection connection,
-      int characterId,
-      long targetInstanceId,
-      String cashOptionId,
-      String statusKey,
-      double statusValue)
-      throws SQLException {
-    if (characterId <= 0 || targetInstanceId <= 0L || cashOptionId == null || cashOptionId.isBlank()
-        || statusKey == null || statusKey.isBlank() || !Double.isFinite(statusValue)
-        || !TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.tableExists(connection, "equipment_instance_status")) {
-      throw new BusinessRejectionException("Invalid cash option persistence state");
-    }
-    CashOptionTarget target = loadOwnedInventoryTarget(connection, characterId, targetInstanceId);
-    execSingleUpdate(
-        connection,
-        "UPDATE character_inventory SET option_choice = ? WHERE id = ? AND character_id = ?",
-        "Cash option target changed concurrently",
-        cashOptionId, targetInstanceId, characterId);
-    execUpdate(
-        connection,
-        "DELETE FROM equipment_instance_status WHERE instance_id = ? AND kind = 'STATUS' AND source = ?",
-        targetInstanceId, CASH_OPTION_STATUS_SOURCE);
-    ensureCashOptionStatusKeyUnoccupied(connection, targetInstanceId, statusKey);
-    execSingleUpdate(
-        connection,
-        "INSERT INTO equipment_instance_status(instance_id, kind, status_key, value, source) "
-            + "VALUES (?, 'STATUS', ?, ?, ?)",
-        "Cash option status failed to persist",
-        targetInstanceId, statusKey, statusValue, CASH_OPTION_STATUS_SOURCE);
-    return target;
+      Connection connection, int characterId, long targetInstanceId,
+      String cashOptionId, String statusKey, double statusValue) throws SQLException {
+    return InventoryItemMetadata.applyCashOption(
+        connection, characterId, targetInstanceId, cashOptionId, statusKey, statusValue);
   }
 
-  private static void ensureCashOptionStatusKeyUnoccupied(
-      Connection connection, long instanceId, String statusKey) throws SQLException {
-    String sql =
-        "SELECT source FROM equipment_instance_status "
-            + "WHERE instance_id = ? AND kind = 'STATUS' AND status_key = ? LIMIT 1";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setLong(1, instanceId);
-      query.setString(2, statusKey);
-      try (ResultSet rows = query.executeQuery()) {
-        if (rows.next()) {
-          throw new BusinessRejectionException(
-              "Cash option status key occupied by another subsystem: " + rows.getString(1));
-        }
-      }
-    }
-  }
-
-  private static CashOptionTarget loadOwnedInventoryTarget(
-      Connection connection, int characterId, long instanceId) throws SQLException {
-    String sql =
-        "SELECT id, item_id, tab, slot_index, equipped FROM character_inventory "
-            + "WHERE id = ? AND character_id = ? LIMIT 1";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setLong(1, instanceId);
-      query.setInt(2, characterId);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Target equipment not owned by character");
-        }
-        return new CashOptionTarget(
-            rows.getLong(1), rows.getString(2), rows.getInt(3), rows.getInt(4), rows.getInt(5) != 0);
-      }
-    }
-  }
-
-  private static void execSingleUpdate(
+  static void execSingleUpdate(
       Connection connection, String sql, String rejectionMessage, Object... params)
       throws SQLException {
     if (execUpdate(connection, sql, params) != 1) {
@@ -613,7 +432,7 @@ public final class InventoryActionDao {
     }
   }
 
-  private static int execUpdate(Connection connection, String sql, Object... params)
+  static int execUpdate(Connection connection, String sql, Object... params)
       throws SQLException {
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       for (int i = 0; i < params.length; i++) {

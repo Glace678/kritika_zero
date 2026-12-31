@@ -32,12 +32,9 @@ public final class EconomyTransaction {
     List<CurrencyAuditEvent> staged = new ArrayList<>(4);
     PENDING_AUDITS.set(staged);
     T result;
-    boolean committed = false;
-    try (Connection connection = db.open();
-        Statement tx = connection.createStatement()) {
-      tx.execute("BEGIN IMMEDIATE");
-      result = commitOrRollback(connection, tx, work);
-      committed = true;
+    try (Connection connection = db.open(); Statement tx = connection.createStatement()) {
+      // Ready handles queue in process; SQLite still arbitrates writers from other processes.
+      result = db.inWriteTurn(() -> beginAndCommit(connection, tx, work));
     } finally {
       if (previous == null) {
         PENDING_AUDITS.remove();
@@ -45,7 +42,7 @@ public final class EconomyTransaction {
         PENDING_AUDITS.set(previous);
       }
     }
-    if (committed && !staged.isEmpty()) {
+    if (!staged.isEmpty()) {
       if (previous != null) {
         previous.addAll(staged);
       } else {
@@ -79,8 +76,9 @@ public final class EconomyTransaction {
     }
   }
 
-  private static <T> T commitOrRollback(Connection connection, Statement tx, Work<T> work)
+  private static <T> T beginAndCommit(Connection connection, Statement tx, Work<T> work)
       throws Exception {
+    tx.execute("BEGIN IMMEDIATE");
     try {
       T result = work.run(connection);
       tx.execute("COMMIT");
@@ -157,8 +155,6 @@ public final class EconomyTransaction {
   }
 
   private EconomyTransaction() {}
-
-
 
   public static String activeCharacterClause(Connection connection, String alias)
       throws SQLException {

@@ -4,10 +4,16 @@
 // 【修改后的验证入口】编译后运行 java org.jfzr.feature.DailyBoxWireClaimRegression。
 package org.jfzr.feature;
 
-import io.netty.buffer.ByteBuf;
+import static org.jfzr.feature.DailyRewardFixture.buildClaimPacket;
+import static org.jfzr.feature.DailyRewardFixture.drain;
+import static org.jfzr.feature.DailyRewardFixture.expect;
+import static org.jfzr.feature.DailyRewardFixture.findPacket;
+import static org.jfzr.feature.DailyRewardFixture.itemCount;
+import static org.jfzr.feature.DailyRewardFixture.readGold;
+import static org.jfzr.feature.DailyRewardFixture.removeDir;
+import static org.jfzr.feature.DailyRewardFixture.restoreProperty;
+
 import io.netty.channel.embedded.EmbeddedChannel;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -15,19 +21,16 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
-import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.QuestCodec;
-import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -47,7 +50,7 @@ public final class DailyBoxWireClaimRegression {
       DailyMissionRules rules)
       implements AutoCloseable {
     @Override
-    public void close() throws Exception {
+    public void close() throws java.io.IOException {
       channel.finishAndReleaseAll();
       context.close();
       db.close();
@@ -284,49 +287,6 @@ public final class DailyBoxWireClaimRegression {
     return DailyMissionRules.load(home);
   }
 
-  private static Packet buildClaimPacket(int missionType, List<String> ids) {
-    var writer = new PacketWriter().u32(missionType).fieldTag("CompleteIds").u16(14652).u32(ids.size());
-    for (String id : ids) {
-      writer.bytes(RoleListBuilder.wstr(id));
-    }
-    return checkedEnvelope(0xD3DA, writer.toByteArray());
-  }
-
-  private static Packet checkedEnvelope(int opcode, byte[] payload) {
-    var body = ByteBuffer.allocate(payload.length + 3).order(ByteOrder.LITTLE_ENDIAN);
-    body.put(payload).put((byte) 40);
-    int length = FrameCodec.HEADER_LEN + body.capacity();
-    var input = ByteBuffer.allocate(length - 2).order(ByteOrder.LITTLE_ENDIAN);
-    input.putShort((short) length).putShort((short) FrameCodec.HASH_NETSTREAM).putShort((short) opcode);
-    input.put(body.array(), 0, body.position());
-    int check = 0;
-    for (byte data : input.array()) {
-      check ^= (data & 255) << 8;
-      for (int i = 0; i < 8; i++) {
-        check = ((check << 1) ^ ((check & 32768) == 0 ? 0 : 0x8005)) & 65535;
-      }
-    }
-    body.put((byte) (check >>> 8)).put((byte) check);
-    return new Packet(opcode, body.array());
-  }
-
-  private static List<Packet> drain(EmbeddedChannel channel) {
-    var out = new ArrayList<Packet>();
-    for (ByteBuf data = channel.readOutbound(); data != null; data = channel.readOutbound()) {
-      try {
-        int length = data.readUnsignedShortLE();
-        data.readUnsignedShortLE();
-        int opcode = data.readUnsignedShortLE();
-        byte[] body = new byte[length - FrameCodec.HEADER_LEN];
-        data.readBytes(body);
-        out.add(new Packet(opcode, body));
-      } finally {
-        data.release();
-      }
-    }
-    return out;
-  }
-
   private static CompleteReply decodeComplete(Packet pkt) {
     expect(pkt != null && pkt.opcode() == 0x5584, "0x5584 packet present");
     var reader = new PacketReader(pkt.body());
@@ -346,49 +306,8 @@ public final class DailyBoxWireClaimRegression {
     return new PacketReader(new PacketWriter().fieldTag(name).toByteArray()).u16();
   }
 
-  private static Packet findPacket(List<Packet> packets, int opcode) {
-    return packets.stream().filter(p -> p.opcode() == opcode).findFirst().orElse(null);
-  }
-
   private static long countPackets(List<Packet> packets, int opcode) {
     return packets.stream().filter(p -> p.opcode() == opcode).count();
   }
 
-  private static long readGold(Database db, long owner) throws Exception {
-    try (var conn = db.open(); var st = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
-      st.setLong(1, owner);
-      try (var rs = st.executeQuery()) {
-        rs.next();
-        return rs.getLong(1);
-      }
-    }
-  }
-
-  private static long itemCount(Database db, long owner, String itemId) throws Exception {
-    try (var conn = db.open()) {
-      return RewardInventory.count(conn, owner, itemId);
-    }
-  }
-
-  private static void restoreProperty(String key, String prev) {
-    if (prev == null) {
-      System.clearProperty(key);
-    } else {
-      System.setProperty(key, prev);
-    }
-  }
-
-  private static void expect(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError("Failed assertion: " + label);
-    }
-  }
-
-  private static void removeDir(Path dir) throws Exception {
-    try (var walk = Files.walk(dir)) {
-      for (var path : walk.sorted(Comparator.reverseOrder()).toList()) {
-        Files.delete(path);
-      }
-    }
-  }
 }

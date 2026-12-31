@@ -1,59 +1,165 @@
 {
   "phase": 23,
-  "checkpoint": "CP025",
+  "checkpoint": "CP026",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2026-12-31T18:04:19.239683+00:00",
+  "utc": "2026-12-31T18:25:08.404592+00:00",
   "parents": {
-    "kritika_zero": "4cdd63540dc0498f0c0f1cedd70a3523c3644465",
-    "kritika123": "642d5eff9ccfe6b08612588e4e0828fde1d85932"
+    "kritika_zero": "e25b56298aeb590831acb2361a631226796b1732",
+    "kritika123": "f321de3394eccb06b9805df12155d16dd8efa77e"
   },
   "previous_index": {
-    "server_commit": "4cdd63540dc0498f0c0f1cedd70a3523c3644465",
+    "server_commit": "e25b56298aeb590831acb2361a631226796b1732",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "1b74411cbc22cfe04e2be64882049e336c6d9af01460fbc93325ef9578c66149"
+    "sha256": "802f79723ddfd8a1a30a3e53e81ad40febd150a36a542482837780420b9c39b7"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
     "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
-  "scope": "Incremental acceptance evidence. Historical gates retain their frozen denominators; no original third-party client or new main commit. No M01–M24 completion claim.",
+  "scope": "Incremental first-party scope. Candidate JAR compiled from all production sources. Previous unresolved gates and frozen measurements remain; no third-party client launched or main changed.",
   "current": {
-    "equipment_recovery": {
-      "before": "Both unchanged original suites reject the first ordinary transfer. Two retained physical representations (exact normal merchant sale projection and recovery snapshot) were incorrectly expected to have zero references.",
-      "after": "Validate each complete expected representation and continued global custody checks; return bag, attachments and store ticket in one SQL transaction.",
-      "scenarios": {
-        "original_clis": [
-          4,
-          5
-        ],
-        "deduplicated_clis": [
-          4,
-          5
-        ],
-        "cutover_SQLite_error_rollback_and_normal_retry": 2
+    "M15": {
+      "scope": "50 local transfer workers, 16 full gold/diamond debit-credit and UID allocations per worker on 100 owned synthetic accounts. 3 alternating pairs of full JARs; no claim of mixed TCP here.",
+      "jars": [
+        "0f7629dca5fd2f69fcef53f13875b3e3afb5ce1b72cd2720d07a296c4b912a3c",
+        "f19d0358d6859a01a3083348fab9d589b7f3445898835f90fc6698564ba17178"
+      ],
+      "stock_median_ms": {
+        "p50_ms": 1.2084,
+        "p95_ms": 360.2525,
+        "p99_ms": 2032.8113,
+        "wall_ms": 3191.8382
       },
-      "build": "0f7629dca5fd2f69fcef53f13875b3e3afb5ce1b72cd2720d07a296c4b912a3c"
+      "selected_median_ms": {
+        "p50_ms": 29.7861,
+        "p95_ms": 72.4537,
+        "p99_ms": 108.6455,
+        "wall_ms": 667.9333
+      },
+      "conservation": "All 6 runs: 800/800 completed, final per-owner balances exactly initial, 800 monotone unique IDs, no terminal busy error. P50 regressed under fair queueing.",
+      "old_red_new_green_cancellation": [
+        [
+          "old",
+          1
+        ],
+        [
+          "new",
+          0
+        ],
+        [
+          "new",
+          0
+        ],
+        [
+          "old",
+          1
+        ],
+        [
+          "old",
+          1
+        ],
+        [
+          "new",
+          0
+        ]
+      ],
+      "additional_controls": "3/3 rollback+retry, canceled waiter releasing handle, unrelated DB progress and no uncommitted read. Before-open lock rejected for worse wall time. Nonfair did not establish a large stable gain.",
+      "gate": "P99 <=15ms still FAIL; no global fairness or no-deadlock proof"
     },
-    "M04_M05": {
-      "frozen_counter_before": {
-        "main": {
-          "files": 1886,
-          "sloc": 479012,
-          "physical_lines": 540560,
-          "over_450_sloc": 142,
-          "ordered_count_list_sha256": "842eaec0d730e85be1dffa82a18cf77e9a8304db80f07d218db2482cea6bf2c8"
+    "M14": {
+      "route": "InventoryActionDao deletion of full stacks and item-instance metadata; not all hot routes. Redundant per-row surname/metadata cleanup removed, unreferenced SQL wrappers deleted.",
+      "metadata_SQL_statements_per_cleanup": [
+        22,
+        1
+      ],
+      "metadata_sources_in_selected_statement": [
+        "sqlite_master",
+        "pragma_table_info(character_inventory)"
+      ],
+      "350_cleanup_rollback_ms_median_by_split_serial": {
+        "true": {
+          "stock": 266.0766,
+          "candidate": 126.7043
         },
-        "test": {
-          "files": 1428,
-          "sloc": 513941,
-          "physical_lines": 577056,
-          "over_450_sloc": 255,
-          "ordered_count_list_sha256": "2d07dea36475f1ad14fe77572750565b2a457c016db4d5e8baa4ce8a9a66dc9c"
+        "false": {
+          "stock": 130.0353,
+          "candidate": 69.7126
         }
       },
-      "working_tree_after": {
+      "scope_and_invariants": "Exact owned and foreign rows, high/low IDs including legacy low-only schema, late SQLite fault rolled back all earlier deletes then retry. The normal stock sorter/discard and 163-assertion town rename/real relog fixture separately run.",
+      "gate": "Partial; one statement with two metadata sources is NOT zero."
+    },
+    "M17": {
+      "full_cli": {
+        "scope": "Every source, output length, SHA, normalization and strict refusal reason is compared row-for-row to CP024; no completed overlay claimed when any source fails.",
+        "exact_rows": 4653,
+        "different": [],
+        "old_sha256": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
+        "new_sha256": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
+        "counts": {
+          "persisted_readback": 4125,
+          "failed": 522,
+          "keep_plain_xml": 6
+        },
+        "same_consumed_tree": true,
+        "full_exit": 1,
+        "published": false,
+        "elapsed_s": 233.027647,
+        "input_bytes": 2186356632,
+        "positive_output_bytes": 586726280,
+        "timestamp": "2026-12-31T18:19:41.011191+00:00"
+      },
+      "sampled_25_files": {
+        "stock": {
+          "seconds": 1.103778,
+          "sampled_peak_group_private_B": 71061504,
+          "sampled_peak_group_working_set_B": 92250112
+        },
+        "candidate": {
+          "seconds": 1.097264,
+          "sampled_peak_group_private_B": 72482816,
+          "sampled_peak_group_working_set_B": 92975104
+        }
+      },
+      "three_independent_verifier_files": {
+        "Item/Equipment_Coredis.xml": {
+          "wall_s": {
+            "stock": 0.5800652000034461,
+            "candidate": 0.5174747999990359
+          },
+          "peak_bytes": {
+            "stock": 47923447,
+            "candidate": 44489044
+          }
+        },
+        "Projectile/PetProjectile.xml": {
+          "wall_s": {
+            "stock": 0.45801949999440694,
+            "candidate": 0.40678149999439484
+          },
+          "peak_bytes": {
+            "stock": 40870150,
+            "candidate": 38151475
+          }
+        },
+        "Item/ItemExchangeInfo.xml": {
+          "wall_s": {
+            "stock": 0.359765499997593,
+            "candidate": 0.3152498000054038
+          },
+          "peak_bytes": {
+            "stock": 28459223,
+            "candidate": 26529514
+          }
+        }
+      },
+      "independent_scope": "Live Windows Python; uninstrumented clock separate from traced allocations, neither is a whole-process RSS claim. The mixed 25-file batch was roughly flat and its sampled group private bytes increased. Not an all-file paired speed claim.",
+      "gate": "522 strict rejections remain and no entire overlay published."
+    },
+    "M04_M05": {
+      "previous": {
         "main": {
           "files": 1886,
           "sloc": 479032,
@@ -69,164 +175,192 @@
           "ordered_count_list_sha256": "edec71f834fe749f78edb62b7bbec3ba1e7f92d2d27c5b44ea0da634e0f47d63"
         }
       },
-      "main_SLOC_delta": 20,
-      "test_SLOC_delta": -71,
-      "status": "partial, no finish claim; nine byte-for-byte shared domain fixture methods consolidated, nine business scenarios retained."
-    },
-    "M18": {
-      "queue_arch": "real PE32 i386/WOW64 (0x14c,0x10b)",
-      "stock_port": "POSIX-only heap meter failed to link on Windows. No valid stock queue speed to compare.",
-      "frames_each_run": [
-        1000,
-        1000,
-        1000
-      ],
-      "rays_per_frame": 2048,
-      "visible_heap_calls": [
-        0,
-        0,
-        0
-      ],
-      "controls_ordinary_aligned_C": [
-        2,
-        2,
-        5
-      ],
-      "queue_RSS_bytes": [
-        5402624,
-        5001216,
-        5009408
-      ],
-      "queue_largest_free_bytes": [
-        1916272640,
-        1919746048,
-        1914896384
-      ],
-      "address_probe_each": "separate Windows x86 probe reserved 256 MiB, committed/touched/read 16 MiB (4096 pages), released",
-      "background_window": "three alternating pairs: old launcher remained BelowNormal after its minimized window was destroyed; repaired port returns to hot loading AboveNormal, initial loading and physically minimized BelowNormal still correct",
-      "policy": "3 complete genuine C# process runs, 60/60 authored hardware cases and 17 temperature inputs; original shorthand labels (missing manufacturer) were a rejected input comparison, 21/60 mismatches, not canonical",
-      "scope": "Native authored queue/own-process addressing, loading foreground branch, genuinely minimized background and thermal policy. Not foreground gameplay FPS, watts, or physical mobile hardware; no fabricated null-to-zero in unmetered mode."
+      "prospective": {
+        "main": {
+          "files": 1887,
+          "sloc": 479017,
+          "physical_lines": 540581,
+          "over_450_sloc": 141,
+          "ordered_count_list_sha256": "bba0cd71beb2b07f1d53d833c21723f47c9e96443db8917f4f52781711c746fa"
+        },
+        "test": {
+          "files": 1431,
+          "sloc": 513862,
+          "physical_lines": 576985,
+          "over_450_sloc": 255,
+          "ordered_count_list_sha256": "55010c37575a3928baf1fabbe8925f677edf8702a2b119b09b78822e3b7e0858"
+        }
+      },
+      "delta_SLOC": {
+        "main": -15,
+        "test": -8
+      },
+      "source_decomposition": "625 physical lines in InventoryActionDao → 444 there plus 182 in InventoryItemMetadata. Whole-repo net change, including helper/test files, is shown separately.",
+      "coverage": "Five ordinary daily/weekly reward regressions share 9 original fixtures; strengthened canceled-queue-entry coverage retained. No test behavior or thresholds removed.",
+      "gate": "NOT met. Frozen production <=357265 SLOC and test <=201320 SLOC, <=180 test files."
     },
     "M12": {
-      "progress": "One of three ten-session pairs finished; the other two are still outstanding at the checkpoint. A-prime versus CP022 image, not CP025.",
-      "first_pair": [
-        {
-          "pair": 1,
-          "side": "baseline",
-          "natural_steady_rss_MiB": 192.171875,
-          "natural_steady_private_MiB": 169.88671875,
-          "verified_clock_rounds": 33,
-          "post_collection_live_object_KiB_per_min": -130.40994727626023,
-          "same_ten_connections_still_open": true,
-          "stop_rc": 0,
-          "closed_utc": "2026-12-31T17:50:12.882442+00:00",
-          "persisted_roles_and_owners": [
-            10,
-            10
-          ]
-        },
-        {
-          "pair": 1,
-          "side": "candidate",
-          "natural_steady_rss_MiB": 109.53515625,
-          "natural_steady_private_MiB": 169.83203125,
-          "verified_clock_rounds": 33,
-          "post_collection_live_object_KiB_per_min": -128.8229848054139,
-          "same_ten_connections_still_open": true,
-          "stop_rc": 0,
-          "closed_utc": "2026-12-31T18:01:10.015491+00:00",
-          "persisted_roles_and_owners": [
-            10,
-            10
-          ]
-        }
+      "scope": "First two whole CP024 paired ten-authenticated-role canonical A-prime/CP022 baseline/feature samples. Pair two reverses the RSS direction; no whole-gate claim. Different from post-collection retained heap and not old-gen or CPU conclusions.",
+      "complete_pairs": 2,
+      "natural_RSS_MiB": [
+        [
+          1,
+          "baseline",
+          192.171875
+        ],
+        [
+          1,
+          "candidate",
+          109.53515625
+        ],
+        [
+          2,
+          "candidate",
+          197.83203125
+        ],
+        [
+          2,
+          "baseline",
+          180.5546875
+        ]
       ],
-      "old_generation": null
+      "remaining": "Pair three continues. Pair two reverses RSS direction. No overall result."
     },
-    "W23_real_journey": {
-      "fresh_owner_registration": "Official localhost /register, /login, /ticket then normal three gameplay service ports; explicit/supplied-credential path unchanged.",
-      "positive_final_jar": "Two different fresh accounts created roles, selected and reconnected to the same opening level/SQLite owner through normal entry. Private secret removed and child stopped normally.",
-      "next_obstacle": {
-        "official_registration_and_ticket": true,
-        "authored_tutorial": "Ep01Stage01",
-        "spawn_count": 8,
-        "authoritative_hostile_troll_count": 6,
-        "combat_first_report": 1,
-        "authoritative_hp_events_from_report": 0,
-        "stopped_at": "normal hit did not reduce HP",
-        "complete": false,
-        "sha256": "9c277daeeb57873f59825eb0cb3c8e4c8a22fc9b3138ca5c1440807d08bde5ca"
-      },
-      "status": "partial, neither main town nor full dungeon chain nor settlement has passed."
-    },
-    "M23": "feature code in progress, CP025 refs/bundles recorded by the subsequent immutable paired receipt",
-    "M24": "not completed; keep original honest red/unknown gates."
+    "ordinary_regressions": {
+      "green": [
+        "GuildExpeditionLifecycleRegression",
+        "GuildSettlementBridgeRegression",
+        "MerchantRecoveryEnchantSocketRegression",
+        "SalvageVaultEnchantSocketRegression",
+        "TownRenameAndEquipGivenNameRegression",
+        "InventoryCreditRegression",
+        "DailyBoxWireClaimRegression",
+        "L010DailyTodoWorkflowTest",
+        "DailyPeriodicActivationRegression",
+        "DailyPointEligibilityRegression",
+        "DailyWeeklyMissionRewardsRegression"
+      ],
+      "other_control": "A separate batch-sell fixture failed Werror in its existing resource contracts; corrected real handle types and bound the DAO to its actual context. The original unmodified gameplay assertion still fails.",
+      "batch_sell_stock": [
+        [
+          1,
+          [
+            "Exception in thread \"main\" java.lang.AssertionError: online batch sell handled"
+          ]
+        ]
+      ],
+      "batch_sell_selected": [
+        [
+          1,
+          [
+            "Exception in thread \"main\" java.lang.AssertionError: online batch sell handled"
+          ]
+        ]
+      ],
+      "M02_8_group_claim": false
+    }
   },
-  "raw_artifact_root": "D:/KritikaWork/p23-validation",
+  "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
   "receipts": {
-    "cp025-merchant-salvage/pairs.json": {
-      "sha256": "02b4f07cb9fa465590cb14d9be28c9f7ee6952ce83f6c7830f97078d8ddcc747",
-      "bytes": 2908
+    "cp026-ship-published/build.log": {
+      "bytes": 112,
+      "sha256": "96ae18bb64baad47692a4bcf94d1edf4fd0cad4eb50971f045fea6288d4200ef"
     },
-    "cp025-merchant-salvage/production-pairs.json": {
-      "sha256": "35b74837c4a43cb12f365c41a5dc246d5d2688a46dfe3999b1830c357b9c037e",
-      "bytes": 1661
+    "cp026-shipping-runs/inventory/pairs.json": {
+      "bytes": 4414,
+      "sha256": "80f6a0c3ec7f07e20e1d3d4e63e794f537ef8d9b1bd0be5d9b0a023d211edcf5"
     },
-    "cp025-merchant-salvage/cutover-results.json": {
-      "sha256": "e08e05a53fb4e2f34fc9dc7b0ad22e8a2eb186fc4ee8c619a7ffb77b281b016e",
-      "bytes": 3052
+    "cp026-inventory-metadata/OwnedMetadataProfile.java": {
+      "bytes": 5005,
+      "sha256": "d592a05119fb0d4771d00f4e7f63845bf3ca48ce314e23b4fc121b6817e822f2"
     },
-    "cp025-published-build/build-receipt.json": {
-      "sha256": "6e5b19c253814d8acee14972df181813a98485483674f84b7641ebcea6ce63d9",
-      "bytes": 526
+    "cp026-shipping-runs/writers/pairs.json": {
+      "bytes": 7008,
+      "sha256": "8870389ac0874699d81ba293e43bce40a6684cd75f1c62fe55574604480ef8da"
     },
-    "cp025-gameplay-journey/journey-result.json": {
-      "sha256": "9439ebeba237721d62604d031179845b714cb3fd91f7801f858b49966a0c8919",
-      "bytes": 1124
+    "cp026-shipping-runs/writers/src/OwnedMixedLedgerProfile.java": {
+      "bytes": 4996,
+      "sha256": "10dfec89704423bb0d3a92fa00b14567b9a7656ebf23ec47d9c1648036ef4781"
     },
-    "cp025-gameplay-journey/lobby-result.json": {
-      "sha256": "3a7266f3075bee37eb8f3f4cf74f46af39abea15537a0f67e8c3b48ee67fd4b7",
-      "bytes": 1091
+    "cp026-shipping-runs/writers/src/OwnedWriterBoundary.java": {
+      "bytes": 3625,
+      "sha256": "b1ce2f081bf36c87e524274097f9016412f65055460ba474f5a88dc7472be391"
     },
-    "cp025-job-queue-pe32/stock-build.log": {
-      "sha256": "0b976e9742510c99984ffd9f90fe45ecc0b192b7728f11e535e1c0c495dbfd12",
-      "bytes": 758
+    "cp026-writer-cancel-red-green/pairs.json": {
+      "bytes": 1578,
+      "sha256": "512fda3c2b1a842890265c2140094723cf2ed79c5684f077a97cbca3ffe140c2"
     },
-    "cp025-job-queue-pe32/registered-result.json": {
-      "sha256": "80ca72fbd93fb39a5094ec7da23750bbb68c4e113460ff01c457a47228347342",
-      "bytes": 14128
+    "cp026-shipping-runs/ordinary/results.json": {
+      "bytes": 4444,
+      "sha256": "df18b14c3718a9866defd9d85f6d1c7dbe78ae136629b98810549236cf15168a"
     },
-    "cp025-job-queue-pe32/normal-make/entrypoint.json": {
-      "sha256": "fa868f4a8cb78d8fc9f0f1d6ec823f5a94288193e970ba966d3939aa803a1dc2",
-      "bytes": 947
+    "cp026-business-suites/results.json": {
+      "bytes": 4275,
+      "sha256": "b93c10062877461b512e4decac79d89169eeffeabc5b7ec0442578bb9bcd92e5"
     },
-    "cp025-pacing/alternating-native.json": {
-      "sha256": "ff78ca3acb64795da229b670281614425872b43aaa39117d7b781398002fd66f",
-      "bytes": 2831
+    "cp026-daily-fixtures/results.json": {
+      "bytes": 1205,
+      "sha256": "b35a74f06e5250eee4ad59c62ba8a01cbdb528bdf1c3968e9765c3d0bf8c7108"
     },
-    "cp025-pacing/thermal-policy.json": {
-      "sha256": "c30a6a570ce3f6dc6b8fbaad20f48697316efdd47c0536587c54221dcb1d2c10",
-      "bytes": 752
+    "cp026-daily-calendar/results.json": {
+      "bytes": 1494,
+      "sha256": "c9a3dd879859da60965912df7f1b0231dc610ebaedcd22b7f37713ad3fc51db1"
     },
-    "cp025-pacing/canonical-thermal.json": {
-      "sha256": "2aec461b6fd4b29b6faaadfe200ed6d1ad9a308ce59eff0ea06a0a7e8a66c823",
-      "bytes": 633
+    "cp026-batch-merchant/results.json": {
+      "bytes": 1182,
+      "sha256": "e0b73641d4a2a69bb3a628a8f2b579a4b458a981a038e9d50f75ddf6a1387f4f"
     },
-    "cp025-pacing/retained-contract.json": {
-      "sha256": "6403f3704f08063b4f1f572eed8c440be7dab59291ca4fcb28baf672491ccb58",
-      "bytes": 742
+    "cp026-batch-merchant-before/results.json": {
+      "bytes": 797,
+      "sha256": "f6fbaaf928ee946e4e33b2f456d032095fa1583b1e7976af150a277e40647913"
     },
-    "cp025-owned-sloc/current.json": {
-      "sha256": "bdbee46a2146373e5f4a8b3f6b8e6a8437580b5e749b8e3c47b7505472a30dee",
-      "bytes": 863
+    "cp026-batch-merchant-final/results.json": {
+      "bytes": 796,
+      "sha256": "0f4e47eed7bb3e669b3bb69f8e679f520479ada373941f7bfc572293d11d05d0"
     },
-    "cp024-owned-sloc/after-immutable.json": {
-      "sha256": "c8fc772ac562f5f282af88857e0f4e03bed10dbb90cd927a87d697e4236d19e4",
-      "bytes": 767
+    "cp026-owned-writes/fair-pairs.json": {
+      "bytes": 6142,
+      "sha256": "8ff33e79d3c57e1aa98cb67cca4b375b661440badf47ad8e61b4ce6427556f11"
     },
-    "cp025-ten-session-snapshot/first-pair.json": {
-      "sha256": "cfcb851c946ad2a6564afa457e14928f9400812ee2ab443645942110da4c522e",
-      "bytes": 1235
+    "cp026-open-first-writes/pairs.json": {
+      "bytes": 6126,
+      "sha256": "0a0ff7c31dda8d7794c2b8e55641e61762790606160ce5f3f80e863c494c3bbd"
+    },
+    "cp026-barging-writes/pairs.json": {
+      "bytes": 6212,
+      "sha256": "be129be561881fe3d3371eeffd6ad70dc653af4701bb185f010bb91314bdfcea"
+    },
+    "cp026-sbf4-verifier/readback-pairs.json": {
+      "bytes": 15566,
+      "sha256": "dc3d8c744cf73e07c2ee04996990fa96deb4ae267e10a065b7813e9f2fc50c65"
+    },
+    "cp026-sbf4-verifier/run.json": {
+      "bytes": 7066,
+      "sha256": "515122e2dd3901da76bd276bc1332cce0d9de620eabc7abb09be17314dac6244"
+    },
+    "cp026-sbf4-all-real/run.json": {
+      "bytes": 2181,
+      "sha256": "c140706ec716f16837098834e58b004ae31e21b00f49df444a7bc85dfb0f82e8"
+    },
+    "cp026-sbf4-all-real/full-parity.json": {
+      "bytes": 712,
+      "sha256": "489a6958fbb7dac3318ac7ca8d20a6ae263638b7a157f1e3df0d8f278f656bcc"
+    },
+    "cp026-sbf4-all-real/file-receipt.json": {
+      "bytes": 1916764,
+      "sha256": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add"
+    },
+    "cp026-sbf4-all-real/constituent-tests.json": {
+      "bytes": 2072,
+      "sha256": "8b55c943cbece4736663402eb1b80fc50dcba88588f4d3e10afeade4c79ecf09"
+    },
+    "cp026-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "bfaf176df5e141d95334480f409de5675021afc5711b7f2e454dfc25902f9c7d"
+    },
+    "cp026-ten-session-snapshot/two-pairs.json": {
+      "bytes": 2174,
+      "sha256": "649d407554223761db5a0cda621abc494fd5de6637d630d8116997becc3038a1"
     }
   }
 }

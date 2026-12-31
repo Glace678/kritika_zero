@@ -169,7 +169,7 @@ public final class P12TownConvenienceBatchSellRegression {
         Session online = makeOnlineSession("case2", ch, 1);
         System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
         Map<String, Object> overrides = new HashMap<>();
-        var stateDao = new P12WaveStateDao(fx.db);
+        var stateDao = new P12WaveStateDao(ctx.database());
         P12InventoryTransformService.handle(
             stateDao,
             1,

@@ -19,6 +19,21 @@ import org.slf4j.LoggerFactory;
 
 public final class Database implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(Database.class);
+  // Queue ready local writers just before BEGIN; other processes still contend through SQLite.
+  private final java.util.concurrent.locks.ReentrantLock writerTurn =
+      new java.util.concurrent.locks.ReentrantLock(true);
+
+  public <T> T inWriteTurn(java.util.concurrent.Callable<T> action) throws Exception {
+    if (!writerTurn.tryLock(5, java.util.concurrent.TimeUnit.SECONDS)) {
+      throw new SQLException("Timed out waiting for the local SQLite writer", null, 5);
+    }
+    try {
+      return action.call();
+    } finally {
+      writerTurn.unlock();
+    }
+  }
+
   private final String jdbcUrl;
   private final Path file;
   private final boolean readOnlySnapshot;
@@ -63,19 +78,9 @@ public final class Database implements AutoCloseable {
       this.initialized = true;
       log.info("SQLite \u5c31\u7eea: {}", this.file);
     } catch (Exception currentFailure) {
-      closeOnInitFailure(currentFailure);
+      closeAfterFailure(this, currentFailure);
       throw new IllegalStateException(
           "\u6253\u5f00\u6570\u636e\u5e93\u5931\u8d25: " + text, currentFailure);
-    }
-  }
-
-  private void closeOnInitFailure(Exception primary) {
-    try {
-      close();
-    } catch (Throwable closeFailure) {
-      if (closeFailure != primary) {
-        primary.addSuppressed(closeFailure);
-      }
     }
   }
 
@@ -191,7 +196,7 @@ public final class Database implements AutoCloseable {
   public Connection open() throws SQLException {
     io.netty.util.concurrent.EventExecutor executor =
         io.netty.util.internal.ThreadExecutorMap.currentExecutor();
-    ReadTurn turn = null;
+    ReadTurn turn;
     Connection physical = null;
     synchronized (this) {
       if (closed) {
@@ -244,7 +249,7 @@ public final class Database implements AutoCloseable {
         verifyReadOnlyPragma(statement, "trusted_schema", 0);
       }
     } catch (Throwable failure) {
-      closeQuietly(physical, failure);
+      closeAfterFailure(physical, failure);
       throw failure;
     }
   }
@@ -258,9 +263,9 @@ public final class Database implements AutoCloseable {
     }
   }
 
-  private static void closeQuietly(Connection inputConnection, Throwable primary) {
+  private static void closeAfterFailure(AutoCloseable resource, Throwable primary) {
     try {
-      inputConnection.close();
+      resource.close();
     } catch (Throwable closeFailure) {
       if (closeFailure != primary) {
         primary.addSuppressed(closeFailure);
@@ -332,13 +337,7 @@ public final class Database implements AutoCloseable {
       closePhysical(inputConnection);
       return;
     }
-    try {
-      closePhysical(inputConnection);
-    } catch (Throwable closeFailure) {
-      if (closeFailure != primary) {
-        primary.addSuppressed(closeFailure);
-      }
-    }
+    closeAfterFailure(() -> closePhysical(inputConnection), primary);
   }
 
   private static void closeCachedStatement(java.sql.PreparedStatement statement) {

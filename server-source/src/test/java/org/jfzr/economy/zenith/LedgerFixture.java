@@ -253,13 +253,10 @@ final class LedgerFixture implements AutoCloseable {
   }
 
   @Override
-  public void close() throws Exception {
-    P12WaveRouter.shutdownBatchEngine(db);
-    P12EconomyService.clearArbitrageCache(db);
-    if (lane != null) {
-      lane.close();
+  public void close() throws SQLException {
+    try (db; observer; lane) {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
     }
-    observer.close();
-    db.close();
   }
 }

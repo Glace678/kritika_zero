@@ -15,6 +15,8 @@
 | 角色槽位、删除冷静期与恢复 | [角色 DAO](../server-source/src/main/java/org/jfzr/data/dao/CharacterDao.java) → [槽位与落盘](../server-source/src/main/java/org/jfzr/data/dao/CharacterCreationStore.java)、[软删与到期清理](../server-source/src/main/java/org/jfzr/data/dao/CharacterDeletion.java)、[恢复](../server-source/src/main/java/org/jfzr/data/dao/CharacterRestoration.java) | 截止时刻本身不能恢复；按 ID 和按名同一规则。已购槽位来自实际权益，不因数据库读错而冒充免费档。 |
 | 师徒申请、解除、通关加分 | [对外入口](../server-source/src/main/java/org/jfzr/feature/P12FriendMentorService.java) → [请求分发](../server-source/src/main/java/org/jfzr/feature/MentorRequests.java)、[登记与申请](../server-source/src/main/java/org/jfzr/feature/MentorApplications.java)、[解除](../server-source/src/main/java/org/jfzr/feature/MentorBreaks.java)、[通关回执](../server-source/src/main/java/org/jfzr/feature/MentorPartyProgress.java) | 首次表结构成功提交后才复用。每名师徒每次通关的积分与回执同进同退；重复通知不能再发。 |
 | 商店赎回 / 分解找回 | `MerchantRecoveryVault`、`SalvageVaultSnapshot` → `StockIdentity`；共同夹具 `GearRecoveryFixture` | 售出可能同时有一个合法商店窗口投影和一个保险箱快照。还原背包后，在同一事务移除快照，再校验背包唯一身份；失败须整笔回滚。 |
+| 同库经济写入排队、取消 | [事务与提交后审计](../server-source/src/main/java/org/jfzr/economy/EconomyTransaction.java) → [单库写轮次](../server-source/src/main/java/org/jfzr/data/Database.java)；[中断回归](../server-source/src/test/java/org/jfzr/economy/EconomyWriterTurnRegression.java) | 准备好连接后才排队；只把 BEGIN 到 COMMIT/ROLLBACK 放在写轮次内。不改变外部进程的 SQLite 仲裁、事务持久化或提交后审计。 |
+| 丢弃整堆后的附属状态、现金选项 | [库存业务入口](../server-source/src/main/java/org/jfzr/data/dao/InventoryActionDao.java) → [道具实例元数据](../server-source/src/main/java/org/jfzr/data/dao/InventoryItemMetadata.java) | 只有最后一件丢弃时清一次，和删主行共用事务。兼容缺表与旧低位序号；同一条 SQL 含目录与列信息两种元数据来源，绝非零扫描。 |
 
 ## 怎么验证
 

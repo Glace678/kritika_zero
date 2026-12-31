@@ -4,6 +4,9 @@
 // 【修改后的验证入口】编译后运行 java org.jfzr.feature.DailyWeeklyMissionRewardsRegression，并联动既有日常回归。
 package org.jfzr.feature;
 
+import static org.jfzr.feature.DailyRewardFixture.expect;
+import static org.jfzr.feature.DailyRewardFixture.removeDir;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -11,7 +14,6 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.balance.SoloBalance;
@@ -325,17 +327,4 @@ public final class DailyWeeklyMissionRewardsRegression {
     throw new AssertionError(label + ": expected " + expected.getSimpleName() + " but succeeded");
   }
 
-  private static void expect(boolean ok, String label) {
-    if (!ok) {
-      throw new AssertionError("Failed assertion: " + label);
-    }
-  }
-
-  private static void removeDir(Path dir) throws Exception {
-    try (var walk = Files.walk(dir)) {
-      for (var path : walk.sorted(Comparator.reverseOrder()).toList()) {
-        Files.delete(path);
-      }
-    }
-  }
 }
