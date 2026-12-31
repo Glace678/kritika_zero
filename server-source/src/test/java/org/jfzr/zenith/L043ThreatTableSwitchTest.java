@@ -28,6 +28,7 @@ public final class L043ThreatTableSwitchTest {
     verifyAllTargetsLostDisengagesReturnsHomeAndClearsThreat();
     verifyThreatTableBoundedCapacity();
     verifyMultiTargetSchedulerSwitchAndAttackWindow();
+    verifyDamagedPursuitPreservesRangedThreatAndPrioritizesThreat();
     System.out.println("{\"status\":\"PASS\",\"suite\":\"L043ThreatTableSwitchTest\",\"assertions\":"
         + assertions + "}");
   }
@@ -240,5 +241,38 @@ public final class L043ThreatTableSwitchTest {
       check(normal.state() == MonsterAiBrain.State.IDLE && normal.threatTableSize() == 0,
           "setTargetsSupplier empty list disengages and clears threat");
     }
+  }
+
+  private static void verifyDamagedPursuitPreservesRangedThreatAndPrioritizesThreat() {
+    // NORMAL aggroRange=500, disengage maxRange=700; 双方均在超距区，主攻手 101 更远但有 500 仇恨
+    MonsterAiBrain mob = new MonsterAiBrain(7001, MonsterAiBrain.Tier.NORMAL, 0, 0, 2000, 0);
+    TargetSnapshot tank = new TargetSnapshot(101, 1300.0, 0.0, true);
+    TargetSnapshot bystander = new TargetSnapshot(102, 1100.0, 0.0, true);
+    TargetSnapshot deadTarget = new TargetSnapshot(103, 900.0, 0.0, false);
+
+    mob.addThreat(103, 900.0);
+    mob.applyDamage(101, 500.0, 100);
+    check(mob.state() == MonsterAiBrain.State.AGGRO && mob.threatOf(101) == 500.0,
+        "ranged damage triggers AGGRO with 500 threat on attacker 101");
+
+    // 受击追击宽限期内：剔除死亡/离线目标 103，保留存活远程主攻手 101 仇恨并优先锁定 101
+    mob.tick(200, List.of(bystander, tank, deadTarget));
+    check(mob.threatOf(101) == 500.0 && mob.currentTargetSerial() == 101,
+        "damaged pursuit preserves ranged threat 500.0 and locks onto tank 101 over closer bystander 102");
+    check(mob.threatOf(103) == 0.0,
+        "damaged pursuit still prunes dead/invalid target 103 in same tick");
+
+    mob.tick(400, List.of(bystander, tank)); // 进入 APPROACH 仍保持主攻手仇恨与锁定
+    check(mob.state() == MonsterAiBrain.State.APPROACH
+        && mob.threatOf(101) == 500.0
+        && mob.currentTargetSerial() == 101,
+        "APPROACH during damaged pursuit keeps tank 101 threat and target lock");
+
+    // 受击追击宽限期（4000ms）结束后，超距目标仇恨正常清理并脱战
+    MonsterAiBrain.AiEvent disengaged = mob.tick(4500, List.of(bystander, tank));
+    check(disengaged != null && disengaged.toState() == MonsterAiBrain.State.IDLE,
+        "after damaged pursuit grace expires, out-of-range targets disengage to IDLE");
+    check(mob.threatOf(101) == 0.0 && mob.threatTableSize() == 0 && mob.currentTargetSerial() == 0,
+        "after damaged pursuit grace expires, out-of-range threat is pruned");
   }
 }
