@@ -84,11 +84,11 @@ final class L007EscapeLedgerStore {
         ? "SELECT COUNT(*) FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
             + "JOIN game_character gc ON gc.id=p.character_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 "
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
             + "AND m.ended_at>=? AND m.ended_at<? AND gc.account_id=?"
         : "SELECT COUNT(*) FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 "
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
             + "AND m.ended_at>=? AND m.ended_at<? AND p.character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, dayStartMs);

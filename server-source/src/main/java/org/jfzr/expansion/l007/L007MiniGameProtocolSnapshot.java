@@ -1,11 +1,12 @@
 // 【模块职责】构造并校验 L007 组队小游戏每日次数快照、0x52B8 结算奖励包与 0xE230 跨日重置帧。
-// 【上游入口与下游输出】只读引用 DailyGrants.businessDay(Asia/Shanghai 06:00)、P12BinaryWireCodec 与 NativeStructuredCodec。
-// 【线程模型与不变量】DailyCountLedger 基于 ConcurrentHashMap 线程安全；不修改 DailyTimer 或任何存量协议编解码器。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变更线格式或切日逻辑后运行 L007MiniGameModesAndSnapshotTest。
+// 【上游入口与下游输出】对齐主线 UTC 00:00 日边界，只读查询 SQLite minigame_player/minigame_match 并复用 P12BinaryWireCodec 与 NativeStructuredCodec。
+// 【线程模型与不变量】优先以 SQLite 领奖记录为权威来源（内存 ConcurrentHashMap 仅作无 DB 单测兜底）；0x52B8 默认安全空数组兼容原生客户端。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更线格式、SQL 统计口径或切日逻辑后运行 L007MiniGameModesAndSnapshotTest。
 package org.jfzr.expansion.l007;
 
 import java.nio.charset.StandardCharsets;
-import java.time.Instant;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -14,10 +15,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l007.L007MiniGameEasterEggSettler.ChestGrant;
 import org.jfzr.expansion.l007.L007MiniGameEasterEggSettler.MatchSettlement;
 import org.jfzr.expansion.l007.L007MiniGameEasterEggSettler.PlayerSettlement;
-import org.jfzr.feature.DailyGrants;
+import org.jfzr.expansion.l007.L007MiniGameModeCatalog.ModeConfig;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.OpcodeHash;
@@ -30,6 +32,8 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.PartyMiniGameBroadcaster;
 
 public final class L007MiniGameProtocolSnapshot {
+  public static final long UTC_DAY_MS = 86_400_000L;
+  public static final boolean DEFAULT_EXPERIMENTAL_END_REWARD_LAYOUT = false;
   public static final int S2C_END = PartyMiniGameBroadcaster.S2C_END; // 0x52B8 (21176)
   public static final int S2C_RESET = 0xE230; // 57904
   public static final int COUNT_INFO_LIST_FIELD_TAG =
@@ -53,9 +57,18 @@ public final class L007MiniGameProtocolSnapshot {
   public record DecodedEndPayload(int endType, List<PlayerEndRewardEntry> rewards) {}
 
   public static final class DailyCountLedger {
+    private final P12WaveStateDao dao;
     private final ConcurrentHashMap<Integer, CharacterDayBucket> buckets = new ConcurrentHashMap<>();
 
     private record CharacterDayBucket(LocalDate businessDay, Map<Integer, Integer> countsByHash) {}
+
+    public DailyCountLedger() {
+      this(null);
+    }
+
+    public DailyCountLedger(P12WaveStateDao dao) {
+      this.dao = dao;
+    }
 
     public int recordPlay(int characterId, int modeHash, long nowMs) {
       if (characterId <= 0) {
@@ -79,6 +92,9 @@ public final class L007MiniGameProtocolSnapshot {
     }
 
     public Map<Integer, Integer> queryCounts(int characterId, long nowMs) {
+      if (dao != null) {
+        return queryDailyCountsFromDb(dao, characterId, nowMs);
+      }
       LocalDate today = businessDayOf(nowMs);
       CharacterDayBucket bucket = buckets.get(characterId);
       if (bucket == null || !today.equals(bucket.businessDay())) {
@@ -107,16 +123,59 @@ public final class L007MiniGameProtocolSnapshot {
 
   private L007MiniGameProtocolSnapshot() {}
 
+  public static long dayStartMillis(long nowMillis) {
+    return nowMillis - Math.floorMod(nowMillis, UTC_DAY_MS);
+  }
+
   public static LocalDate businessDayOf(long nowMs) {
-    return DailyGrants.businessDay(Instant.ofEpochMilli(nowMs));
+    return LocalDate.ofEpochDay(Math.floorDiv(nowMs, UTC_DAY_MS));
   }
 
   public static long businessDayStartMs(long nowMs) {
-    return DailyGrants.dayStartEpochSecond(businessDayOf(nowMs)) * 1000L;
+    return dayStartMillis(nowMs);
   }
 
   public static boolean crossedBusinessDay(long previousMs, long currentMs) {
-    return !businessDayOf(previousMs).equals(businessDayOf(currentMs));
+    return dayStartMillis(previousMs) != dayStartMillis(currentMs);
+  }
+
+  public static Map<Integer, Integer> queryDailyCountsFromDb(
+      P12WaveStateDao dao, int characterId, long nowMs) {
+    if (dao == null || characterId <= 0) {
+      return Map.of();
+    }
+    return dao.runRead(conn -> queryDailyCountsFromDb(conn, characterId, nowMs));
+  }
+
+  public static Map<Integer, Integer> queryDailyCountsFromDb(
+      Connection conn, int characterId, long nowMs) throws SQLException {
+    if (conn == null || characterId <= 0) {
+      return Map.of();
+    }
+    long dayStartMs = dayStartMillis(nowMs);
+    long dayEndMs = dayStartMs + UTC_DAY_MS;
+    Map<Integer, Integer> byModeType =
+        L007EscrowGateQueries.queryDailyCountsByModeType(conn, characterId, dayStartMs, dayEndMs);
+    if (byModeType.isEmpty()) {
+      return Map.of();
+    }
+    Map<Integer, Integer> byModeHash = new LinkedHashMap<>(byModeType.size() * 2);
+    for (Map.Entry<Integer, Integer> entry : byModeType.entrySet()) {
+      int modeHash =
+          L007MiniGameModeCatalog.findByModeType(entry.getKey())
+              .map(ModeConfig::modeHash)
+              .orElse(entry.getKey());
+      byModeHash.merge(modeHash, Math.max(0, entry.getValue()), Integer::sum);
+    }
+    return Collections.unmodifiableMap(byModeHash);
+  }
+
+  public static int queryDailyTotalPlaysFromDb(P12WaveStateDao dao, int characterId, long nowMs) {
+    int total = 0;
+    for (int count : queryDailyCountsFromDb(dao, characterId, nowMs).values()) {
+      total += count;
+    }
+    return total;
   }
 
   public static List<Map<String, Object>> toDynamicSnapshotEntries(
@@ -175,8 +234,16 @@ public final class L007MiniGameProtocolSnapshot {
   }
 
   public static Packet encodeEndPacket(int endType, MatchSettlement settlement) {
+    return encodeEndPacket(endType, settlement, DEFAULT_EXPERIMENTAL_END_REWARD_LAYOUT);
+  }
+
+  public static Packet encodeEndPacket(
+      int endType, MatchSettlement settlement, boolean experimentalRewardLayout) {
     if (settlement == null) {
       throw new IllegalArgumentException("MatchSettlement must not be null");
+    }
+    if (!experimentalRewardLayout) {
+      return PartyMiniGameBroadcaster.encodeEnd(endType);
     }
     List<PlayerEndRewardEntry> entries = new ArrayList<>(settlement.rankings().size());
     for (PlayerSettlement row : settlement.rankings()) {
@@ -196,10 +263,18 @@ public final class L007MiniGameProtocolSnapshot {
               chestId,
               chestCount));
     }
-    return encodeEndEntries(endType, entries);
+    return encodeEndEntries(endType, entries, true);
   }
 
   public static Packet encodeEndEntries(int endType, List<PlayerEndRewardEntry> entries) {
+    return encodeEndEntries(endType, entries, DEFAULT_EXPERIMENTAL_END_REWARD_LAYOUT);
+  }
+
+  public static Packet encodeEndEntries(
+      int endType, List<PlayerEndRewardEntry> entries, boolean experimentalRewardLayout) {
+    if (!experimentalRewardLayout) {
+      return PartyMiniGameBroadcaster.encodeEnd(endType);
+    }
     List<byte[]> encodedItems = new ArrayList<>(entries == null ? 0 : entries.size());
     if (entries != null) {
       for (PlayerEndRewardEntry entry : entries) {

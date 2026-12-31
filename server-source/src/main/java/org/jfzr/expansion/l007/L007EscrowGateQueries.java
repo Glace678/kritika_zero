@@ -9,12 +9,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 final class L007EscrowGateQueries {
-  private static final long DAY_MS = 86_400_000L;
-
   private L007EscrowGateQueries() {}
 
   static boolean isPlayerGateEligible(
@@ -24,9 +24,43 @@ final class L007EscrowGateQueries {
     if (lastRewardAt > 0L && nowMillis - lastRewardAt < L007TileRewardEscrow.REWARD_COOLDOWN_MS) {
       return false;
     }
-    long dayStart = nowMillis - Math.floorMod(nowMillis, DAY_MS);
+    long dayStart = L007MiniGameProtocolSnapshot.dayStartMillis(nowMillis);
     int dailyCount = queryDailyRewardedMatches(conn, charId, accountId, dayStart, currentMatchId);
     return dailyCount < L007TileRewardEscrow.DAILY_REWARD_MATCH_LIMIT;
+  }
+
+  static Map<Integer, Integer> queryDailyCountsByModeType(
+      Connection conn, int charId, long dayStartMs, long dayEndMs) throws SQLException {
+    if (conn == null || charId <= 0
+        || !hasTable(conn, "minigame_match") || !hasTable(conn, "minigame_player")) {
+      return Map.of();
+    }
+    long accountId = resolveAccountId(conn, charId);
+    boolean byAccount = accountId > 0L && hasTable(conn, "game_character");
+    String sql = byAccount
+        ? "SELECT m.mode_type, COUNT(DISTINCT m.match_id) FROM minigame_player p "
+            + "JOIN minigame_match m ON m.match_id=p.match_id "
+            + "JOIN game_character gc ON gc.id=p.character_id "
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND m.ended_at>=? AND m.ended_at<? AND gc.account_id=? "
+            + "GROUP BY m.mode_type ORDER BY m.mode_type ASC"
+        : "SELECT m.mode_type, COUNT(DISTINCT m.match_id) FROM minigame_player p "
+            + "JOIN minigame_match m ON m.match_id=p.match_id "
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND m.ended_at>=? AND m.ended_at<? AND p.character_id=? "
+            + "GROUP BY m.mode_type ORDER BY m.mode_type ASC";
+    Map<Integer, Integer> out = new LinkedHashMap<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, dayStartMs);
+      ps.setLong(2, dayEndMs);
+      ps.setLong(3, byAccount ? accountId : charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.put(rs.getInt(1), rs.getInt(2));
+        }
+      }
+    }
+    return out;
   }
 
   static boolean hasSameAccountPlayers(Connection conn, List<Integer> players) throws SQLException {
@@ -99,10 +133,12 @@ final class L007EscrowGateQueries {
         ? "SELECT COALESCE(MAX(m.ended_at), 0) FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
             + "JOIN game_character gc ON gc.id=p.character_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND m.match_id<>? AND gc.account_id=?"
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND m.match_id<>? AND gc.account_id=?"
         : "SELECT COALESCE(MAX(m.ended_at), 0) FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND m.match_id<>? AND p.character_id=?";
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND m.match_id<>? AND p.character_id=?";
     return querySingleLong(conn, sql, excludeMatchId, byAccount ? accountId : charId);
   }
 
@@ -138,12 +174,12 @@ final class L007EscrowGateQueries {
         ? "SELECT DISTINCT m.match_id FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
             + "JOIN game_character gc ON gc.id=p.character_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND m.ended_at>=? "
-            + "AND m.match_id<>? AND gc.account_id=?"
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND m.ended_at>=? AND m.match_id<>? AND gc.account_id=?"
         : "SELECT DISTINCT m.match_id FROM minigame_player p "
             + "JOIN minigame_match m ON m.match_id=p.match_id "
-            + "WHERE m.state='ENDED' AND p.reward_gold>0 AND m.ended_at>=? "
-            + "AND m.match_id<>? AND p.character_id=?";
+            + "WHERE m.state='ENDED' AND (p.reward_gold>0 OR p.granted_tile_stones>0) "
+            + "AND m.ended_at>=? AND m.match_id<>? AND p.character_id=?";
     collectMatchIds(conn, sql, dayStart, excludeMatchId, byAccount ? accountId : charId, out);
   }
 
