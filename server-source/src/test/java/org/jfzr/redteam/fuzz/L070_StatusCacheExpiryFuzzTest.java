@@ -29,6 +29,7 @@ public final class L070_StatusCacheExpiryFuzzTest {
     try {
       testPositiveActiveTimedAvatarAndPet(work.resolve("positive.db"));
       testRedTeamClockFastForwardAndZeroing(work.resolve("redteam-clock.db"));
+      testLookTab2IsolationAndProdParity(work.resolve("tab2-isolation-parity.db"));
       testPermanentMixedAndBaseExpiryPrecedence(work.resolve("mixed-bounds.db"));
       testEmptyAndMissingSchemaFallback(work.resolve("schema-fallback.db"));
       System.out.println("PASS L070_StatusCacheExpiryFuzzTest checks=" + checks);
@@ -154,6 +155,84 @@ public final class L070_StatusCacheExpiryFuzzTest {
     require(
         L070_StatusCacheExpiryGuard.hasExpiredActiveP3Worn(db, 1L, clock),
         "无法解析的 expire_time 应被 hasExpiredActiveP3Worn 判定为异常驻留");
+
+    sql(
+        db,
+        "UPDATE character_inventory SET expire_time='" + pastUtc + "' WHERE id=201",
+        "UPDATE character_inventory SET expire_time='corrupt-pet-date' WHERE id=203");
+    require(
+        L070_StatusCacheExpiryGuard.earliestP3WornExpiryMs(db, 1L, clock) == clock.millis(),
+        "tab=3 限时宠物写入非法 expire_time 时也应 fail-closed 返回 nowMs");
+  }
+
+  private static void testLookTab2IsolationAndProdParity(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedWardrobeSchema(db);
+      Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+      var clock = new MutableClock(now);
+      long baseFinite = now.plusSeconds(1800).toEpochMilli();
+
+      sql(
+          db,
+          "INSERT INTO character_inventory VALUES"
+              + "(401,1,0,-1,401,0,1,'PermAvatar',4,1,'RARE',100.0,0,NULL),"
+              + "(402,1,0,-1,402,0,2,'CorruptLookAvatar',4,1,'RARE',100.0,0,'corrupt-date-value')",
+          "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES"
+              + "(1,1,1,401,1),(1,2,1,402,1)");
+
+      require(
+          L070_StatusCacheExpiryGuard.earliestP3WornExpiryMs(db, 1L, clock) == Long.MAX_VALUE,
+          "tab=2 外观栏含损坏 expire_time 时 earliestP3WornExpiryMs 应返回 Long.MAX_VALUE");
+      require(
+          L070_StatusCacheExpiryGuard.tightenNextExpiryEpochMs(db, 1L, Long.MAX_VALUE, clock)
+              == Long.MAX_VALUE,
+          "tab=2 损坏时间戳不应压低 Long.MAX_VALUE 基线");
+      require(
+          L070_StatusCacheExpiryGuard.tightenNextExpiryEpochMs(db, 1L, baseFinite, clock)
+              == baseFinite,
+          "tab=2 损坏时间戳不应覆盖既有更早基线");
+      require(
+          !L070_StatusCacheExpiryGuard.hasExpiredActiveP3Worn(db, 1L, clock),
+          "tab=2 损坏时间戳时 hasExpiredActiveP3Worn 应返回 false");
+      require(
+          WardrobeStatusBonuses.earliestActiveExpiryMs(db, 1L) == Long.MAX_VALUE,
+          "生产方法 earliestActiveExpiryMs 在仅 tab=2 脏数据时应返回 Long.MAX_VALUE");
+
+      verifyProdParityWithTab2Noise(db, now, clock);
+    }
+  }
+
+  private static void verifyProdParityWithTab2Noise(Database db, Instant now, MutableClock clock)
+      throws Exception {
+    Instant lookSoonExpire = now.plusSeconds(300);
+    Instant petExpire = now.plusSeconds(3600);
+    Instant avatarExpire = now.plusSeconds(7200);
+    sql(
+        db,
+        "INSERT INTO character_inventory VALUES"
+            + "(403,1,0,-1,403,0,3,'LookSoonExpire',4,1,'RARE',100.0,0,'"
+            + SQLITE_UTC_FMT.format(lookSoonExpire)
+            + "'),"
+            + "(404,1,0,-1,404,0,4,'TimedAvatarLater',4,1,'RARE',100.0,0,'"
+            + SQLITE_UTC_FMT.format(avatarExpire)
+            + "'),"
+            + "(405,1,0,-1,405,0,5,'TimedPetEarlier',5,1,'RARE',100.0,0,'"
+            + SQLITE_UTC_FMT.format(petExpire)
+            + "')",
+        "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES"
+            + "(1,2,4,403,1),(1,1,4,404,1),(1,3,0,405,1)");
+
+    long guardExpiry = L070_StatusCacheExpiryGuard.earliestP3WornExpiryMs(db, 1L, clock);
+    long prodExpiry = WardrobeStatusBonuses.earliestActiveExpiryMs(db, 1L);
+    require(
+        guardExpiry == petExpire.toEpochMilli(),
+        "tab=1 与 tab=3 共存且 tab=2 含更早/损坏到期时，守卫应精确取 tab=3 宠物最早到期毫秒");
+    require(
+        Math.abs(prodExpiry - guardExpiry) <= 1L,
+        "常规未来时间戳下 WardrobeStatusBonuses.earliestActiveExpiryMs 应与守卫输出一致: prod="
+            + prodExpiry
+            + " guard="
+            + guardExpiry);
   }
 
   private static void testPermanentMixedAndBaseExpiryPrecedence(Path dbPath) throws Exception {

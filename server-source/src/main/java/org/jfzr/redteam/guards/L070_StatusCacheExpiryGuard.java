@@ -27,7 +27,7 @@ public final class L070_StatusCacheExpiryGuard {
   private static final String P3_WORN_EXPIRY_SQL =
       "SELECT v.expire_time FROM p3_worn f JOIN character_inventory v ON"
           + " v.id=f.instance AND v.character_id=f.character_id WHERE f.character_id=? AND"
-          + " v.equipped=1 AND"
+          + " f.tab IN (1, 3) AND v.equipped=1 AND"
           + " trim(coalesce(v.expire_time,''), ' ' || char(9) || char(10) || char(13))<>''";
 
   private L070_StatusCacheExpiryGuard() {}
