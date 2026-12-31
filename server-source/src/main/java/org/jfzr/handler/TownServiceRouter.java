@@ -353,7 +353,9 @@ final class TownServiceRouter {
   }
 
   private static boolean isVisibleOtherPlayer(Session viewer, Session other) {
-    return other != viewer
+    return other != null
+        && other != viewer
+        && other.channel() != null
         && other.channel().isActive()
         && other.identityFrameSent()
         && other.characterId() > 0
@@ -366,7 +368,6 @@ final class TownServiceRouter {
   static void sendActualOtherPlayers(GameHandler game, Session clientSession) {
     RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
     List<Map<String, Object>> entries = new ArrayList<>();
-
     for (Session currentClientSession :
         game.aoi == null
             ? game.ctx.sessions().byStage(Stage.GAME)
@@ -374,34 +375,37 @@ final class TownServiceRouter {
       if (!isVisibleOtherPlayer(clientSession, currentClientSession)) {
         continue;
       }
-      RoleBusinessFrames.Scene scene = currentClientSession.sceneIdentity();
-      float[] floatArray = currentClientSession.scenePosition();
-      float[] currentFloatArray = currentClientSession.sceneDirection();
-      if (scene == null
-          || floatArray == null
-          || currentFloatArray == null
-          || scene.actorSerial() != currentClientSession.playerSerial()) {
-        continue;
+      try {
+        RoleBusinessFrames.Scene scene = currentClientSession.sceneIdentity();
+        float[] floatArray = currentClientSession.scenePosition();
+        float[] currentFloatArray = currentClientSession.sceneDirection();
+        if (scene == null
+            || floatArray == null
+            || currentFloatArray == null
+            || scene.actorSerial() != currentClientSession.playerSerial()) {
+          continue;
+        }
+        CharacterDao.Character currentCharacter =
+            game.ctx.characters().findById((long) currentClientSession.characterId());
+        if (currentCharacter == null) {
+          continue;
+        }
+        RoleBusinessFrames.Scene currentScene = sceneAt(scene, floatArray, currentFloatArray);
+        game.ctx.sendPacket(
+            clientSession,
+            roleBusinessFrames.otherPlayer(
+                roleBusinessFrames.snapshot(
+                    currentClientSession.account(), currentCharacter, currentClientSession.villageEntry()),
+                currentScene));
+        entries.add(VillagePositionStream.entry(scene.actorSerial(), floatArray, currentFloatArray));
+        subscribePosition(game, clientSession, currentClientSession, scene, floatArray, currentFloatArray);
+      } catch (RuntimeException failure) {
+        log.warn(
+            "[Game] failed to sync other player viewer={} peer={} characterId={}: {}",
+            clientSession.id(), currentClientSession.id(), currentClientSession.characterId(),
+            failure.getMessage(), failure);
       }
-      CharacterDao.Character currentCharacter =
-          game.ctx.characters().findById((long) currentClientSession.characterId());
-      if (currentCharacter == null) {
-        continue;
-      }
-      RoleBusinessFrames.Scene currentScene = sceneAt(scene, floatArray, currentFloatArray);
-      game.ctx.sendPacket(
-          clientSession,
-          roleBusinessFrames.otherPlayer(
-              roleBusinessFrames.snapshot(
-                  currentClientSession.account(),
-                  currentCharacter,
-                  currentClientSession.villageEntry()),
-              currentScene));
-      entries.add(VillagePositionStream.entry(scene.actorSerial(), floatArray, currentFloatArray));
-      subscribePosition(game, clientSession, currentClientSession, scene, floatArray,
-          currentFloatArray);
     }
-
     if (!entries.isEmpty()) {
       game.ctx.sendPacket(
           clientSession,
