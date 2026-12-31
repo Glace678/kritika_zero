@@ -812,18 +812,23 @@ public final class PvpMatchService {
     List<Integer> winners = orderWithPrimaryFirst(rawWinners, primaryWinnerId);
     List<Integer> losers = orderWithPrimaryFirst(rawLosers, primaryLoserId);
     int seasonId = PvpMatchStore.activeSeasonId(conn);
-    boolean sameAccount = hasCrossTeamSameAccount(conn, winners, losers);
+    PvpMatchStore.RoomMeta roomMeta = PvpMatchStore.loadRoomMeta(conn, roomSerial);
     int leadWinner = winners.isEmpty() ? primaryWinnerId : winners.getFirst();
     int leadLoser = losers.isEmpty() ? primaryLoserId : losers.getFirst();
-    if (ranked && sameAccount) {
-      int wRating = PvpMatchStore.readRatingPoints(conn, seasonId, leadWinner);
-      int lRating = PvpMatchStore.readRatingPoints(conn, seasonId, leadLoser);
-      PvpMatchStore.markRoomSettled(conn, roomSerial, now);
-      return new MatchSettlement(0L, roomSerial, leadWinner, leadLoser, draw,
-          wRating, wRating, lRating, lRating, tierForRating(wRating), tierForRating(lRating));
+    if (isDuplicateSettlement(conn, roomSerial, ranked, roomMeta)) {
+      return rejectedSettlement(conn, seasonId, roomSerial, leadWinner, leadLoser, draw, now, roomMeta);
+    }
+    boolean trialOrMissing = roomMeta == null || roomMeta.trial();
+    boolean effectiveRanked = ranked && !trialOrMissing;
+    if (trialOrMissing) {
+      return rejectedSettlement(conn, seasonId, roomSerial, leadWinner, leadLoser, draw, now, roomMeta);
+    }
+    boolean sameAccount = hasCrossTeamSameAccount(conn, winners, losers);
+    if (effectiveRanked && sameAccount) {
+      return rejectedSettlement(conn, seasonId, roomSerial, leadWinner, leadLoser, draw, now, roomMeta);
     }
     Map<Integer, int[]> ratingChanges = settleTeamRatings(
-        conn, roomSerial, seasonId, ranked, winners, losers, draw, now);
+        conn, roomSerial, seasonId, effectiveRanked, winners, losers, draw, now);
     long primaryMatchId = insertTeamMatchHistory(
         conn, roomSerial, seasonId, winners, losers, ratingChanges, draw, now);
     if (!sameAccount) {
