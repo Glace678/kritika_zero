@@ -184,8 +184,11 @@ final class StageLoadRouter {
         && !pendingReopenGate.isBlank()
         && pendingReopenGate.equals(clientSession.combatSector())) {
       clientSession.pendingReopenGate(null);
-      CombatActionRouter.sendWarpGateOpen(game,
-          clientSession, "\u8fd4\u56de\u5df2\u6e05\u6247\u533a " + pendingReopenGate);
+      CombatActionRouter.sendWarpGateOpen(
+          game,
+          clientSession,
+          "\u8fd4\u56de\u5df2\u6e05\u6247\u533a " + pendingReopenGate,
+          false);
     }
     return true;
   }
