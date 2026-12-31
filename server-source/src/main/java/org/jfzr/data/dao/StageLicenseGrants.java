@@ -108,7 +108,9 @@ final class StageLicenseGrants {
       query.setLong(2, characterId);
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
-          String source = "QUEST:" + rows.getString(3) + ":" + rows.getString(4);
+          String questId = rows.getString(3);
+          String event = rows.getString(4);
+          String source = "ACCEPT".equals(event) ? "quest:" + questId : "QUEST:" + questId + ":" + event;
           grants.add(new Grant(rows.getString(1), rows.getString(2), source));
         }
       }

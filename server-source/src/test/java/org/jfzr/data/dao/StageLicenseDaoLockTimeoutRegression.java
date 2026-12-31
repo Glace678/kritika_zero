@@ -24,6 +24,11 @@ import org.jfzr.data.Database;
 public final class StageLicenseDaoLockTimeoutRegression {
   private static final String STAGE_A = "LockStageA";
   private static final String STAGE_B = "LockStageB";
+  private static final String STAGE_QUEST_ACCEPT = "LockStageQuestAccept";
+  private static final String STAGE_QUEST_COMPLETE = "LockStageQuestComplete";
+  private static final String QUEST_TOCTOU = "QUEST_TOCTOU_ABANDON";
+  private static final String QUEST_ACCEPT_REVOKE = "QUEST_ACCEPT_REVOKE";
+  private static final String QUEST_COMPLETE_HISTORY = "QUEST_COMPLETE_HISTORY";
 
   private StageLicenseDaoLockTimeoutRegression() {}
 
@@ -39,8 +44,10 @@ public final class StageLicenseDaoLockTimeoutRegression {
       verifyReadOnlyRefreshAndAllowedDoNotAcquireWriteLock(dbPath, dao);
       verifyConcurrentRefreshGrantIsIdempotent(db, dao);
       verifyRecordClearValidationAndIdempotency(dao);
+      verifyRefreshDoesNotResurrectAbandonedQuestLicense(dbPath, db, dao);
+      verifyQuestAcceptSourceAlignmentAndRevoke(db, dao);
 
-      System.out.println("PASS StageLicenseDaoLockTimeoutRegression all 5 scenarios verified");
+      System.out.println("PASS StageLicenseDaoLockTimeoutRegression all 7 scenarios verified");
     } finally {
       deleteRecursively(root);
     }
@@ -178,6 +185,82 @@ public final class StageLicenseDaoLockTimeoutRegression {
         "UNCONFIGURED recordClear must fail with IllegalArgumentException cause");
   }
 
+  private static void verifyRefreshDoesNotResurrectAbandonedQuestLicense(
+      Path dbPath, Database db, StageLicenseDao dao) throws Exception {
+    // Character 4 already holds default LockStageA/NORMAL and has QUEST_TOCTOU in ACCEPTED state
+    // with missing LockStageQuestAccept/NORMAL. Hold an external BEGIN IMMEDIATE lock while
+    // refresh() computes candidates outside the write txn, then abandon the quest and commit.
+    require(!hasLicenseRow(db, 4L, STAGE_QUEST_ACCEPT, "NORMAL"),
+        "precondition: char 4 has no quest accept license before refresh");
+    CountDownLatch refreshStarted = new CountDownLatch(1);
+    long[] elapsedMs = new long[1];
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try (Connection external = openRawConnection(dbPath);
+        Statement stmt = external.createStatement()) {
+      stmt.execute("BEGIN IMMEDIATE");
+      Future<List<StageLicenseDao.License>> refreshFuture = pool.submit(() -> {
+        refreshStarted.countDown();
+        long start = System.currentTimeMillis();
+        List<StageLicenseDao.License> result = dao.refresh(4L);
+        elapsedMs[0] = System.currentTimeMillis() - start;
+        return result;
+      });
+      require(refreshStarted.await(5, TimeUnit.SECONDS), "refresh worker should start");
+      Thread.sleep(300L);
+      stmt.execute("UPDATE character_quest SET state='GIVEN_UP'"
+          + " WHERE character_id=4 AND quest_id='" + QUEST_TOCTOU + "'");
+      stmt.execute("COMMIT");
+
+      List<StageLicenseDao.License> refreshed = refreshFuture.get(5, TimeUnit.SECONDS);
+      require(elapsedMs[0] >= 200L && elapsedMs[0] < 4500L,
+          "refresh should have waited on WriteTxn after seeing stale candidate, elapsedMs="
+              + elapsedMs[0]);
+      require(refreshed.stream().noneMatch(l -> STAGE_QUEST_ACCEPT.equals(l.stageId())),
+          "refresh return value must not contain license from concurrently abandoned quest");
+      require(!hasLicenseRow(db, 4L, STAGE_QUEST_ACCEPT, "NORMAL"),
+          "abandoned quest license must not be resurrected in character_stage_license");
+      require(!dao.allowed(4L, STAGE_QUEST_ACCEPT, "NORMAL"),
+          "allowed must return false for concurrently abandoned quest license");
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void verifyQuestAcceptSourceAlignmentAndRevoke(
+      Database db, StageLicenseDao dao) throws Exception {
+    // Character 5 has ACCEPTED quest QUEST_ACCEPT_REVOKE and history quest QUEST_COMPLETE_HISTORY,
+    // both initially missing from character_stage_license.
+    require(!hasLicenseRow(db, 5L, STAGE_QUEST_ACCEPT, "NORMAL"),
+        "precondition: char 5 has no ACCEPT quest license yet");
+    require(!hasLicenseRow(db, 5L, STAGE_QUEST_COMPLETE, "NORMAL"),
+        "precondition: char 5 has no COMPLETE quest license yet");
+
+    dao.refresh(5L);
+
+    String acceptSource = licenseSource(db, 5L, STAGE_QUEST_ACCEPT, "NORMAL");
+    String completeSource = licenseSource(db, 5L, STAGE_QUEST_COMPLETE, "NORMAL");
+    require(("quest:" + QUEST_ACCEPT_REVOKE).equals(acceptSource),
+        "ACCEPT quest license source must match quest:<questId>, actual=" + acceptSource);
+    require(("QUEST:" + QUEST_COMPLETE_HISTORY + ":COMPLETE").equals(completeSource),
+        "COMPLETE quest history license source must remain QUEST:<questId>:COMPLETE, actual="
+            + completeSource);
+    require(dao.allowed(5L, STAGE_QUEST_ACCEPT, "NORMAL"),
+        "ACCEPT quest license must be allowed after refresh");
+    require(dao.allowed(5L, STAGE_QUEST_COMPLETE, "NORMAL"),
+        "COMPLETE quest license must be allowed after refresh");
+
+    int deleted = abandonAndRevokeAcceptLicense(db, 5L, QUEST_ACCEPT_REVOKE);
+    require(deleted == 1, "revoking quest:<questId> must delete exactly 1 row, deleted=" + deleted);
+    require(!hasLicenseRow(db, 5L, STAGE_QUEST_ACCEPT, "NORMAL"),
+        "revoked ACCEPT quest license row must be removed");
+    require(!dao.allowed(5L, STAGE_QUEST_ACCEPT, "NORMAL"),
+        "allowed must return false after revoking ACCEPT quest license");
+    require(hasLicenseRow(db, 5L, STAGE_QUEST_COMPLETE, "NORMAL"),
+        "COMPLETE quest history license must not be affected by quest abandon");
+    require(dao.allowed(5L, STAGE_QUEST_COMPLETE, "NORMAL"),
+        "COMPLETE quest history license must remain allowed after abandon");
+  }
+
   private static void holdWriteLock(Path dbPath, CountDownLatch lockHeld, long holdMs)
       throws Exception {
     try (Connection conn = openRawConnection(dbPath);
@@ -224,13 +307,26 @@ public final class StageLicenseDaoLockTimeoutRegression {
       s.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1,'test'),('CHALLENGE',2,'test')");
       s.execute("INSERT OR IGNORE INTO StageInfo VALUES(1,'LockStageA','STAGE','1','false','1-10')");
       s.execute("INSERT OR IGNORE INTO StageInfo VALUES(2,'LockStageB','STAGE','1','false','1-10')");
-      s.execute("INSERT OR IGNORE INTO stage_difficulty_rule VALUES('LockStageA','NORMAL'),('LockStageA','CHALLENGE')");
+      s.execute("INSERT OR IGNORE INTO StageInfo VALUES(3,'LockStageQuestAccept','STAGE','1','false','1-10')");
+      s.execute("INSERT OR IGNORE INTO StageInfo VALUES(4,'LockStageQuestComplete','STAGE','1','false','1-10')");
+      s.execute("INSERT OR IGNORE INTO stage_difficulty_rule VALUES('LockStageA','NORMAL'),('LockStageA','CHALLENGE'),"
+          + "('LockStageQuestAccept','NORMAL'),('LockStageQuestComplete','NORMAL')");
       s.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1')");
       s.execute("INSERT OR IGNORE INTO stage_default_license VALUES('WARRIOR','LockStageA','NORMAL','STARTER')");
+      s.execute("INSERT OR IGNORE INTO quest_stage_license_reward VALUES"
+          + "('LockStageQuestAccept','NORMAL','" + QUEST_TOCTOU + "','ACCEPT'),"
+          + "('LockStageQuestAccept','NORMAL','" + QUEST_ACCEPT_REVOKE + "','ACCEPT'),"
+          + "('LockStageQuestComplete','NORMAL','" + QUEST_COMPLETE_HISTORY + "','COMPLETE')");
       s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point) VALUES(1,'lockUser','x',0)");
       s.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold)"
-          + " VALUES(1,1,0,'Hero1',1,10,0,0),(2,1,1,'Hero2',1,10,0,0),(3,1,2,'Hero3',1,10,0,0)");
-      s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'LockStageA','NORMAL',1,0,'TEST')");
+          + " VALUES(1,1,0,'Hero1',1,10,0,0),(2,1,1,'Hero2',1,10,0,0),(3,1,2,'Hero3',1,10,0,0),"
+          + "(4,1,3,'Hero4',1,10,0,0),(5,1,4,'Hero5',1,10,0,0)");
+      s.execute("INSERT OR IGNORE INTO character_stage_license VALUES"
+          + "(1,'LockStageA','NORMAL',1,0,'TEST'),(4,'LockStageA','NORMAL',2,0,'TEST')");
+      s.execute("INSERT OR IGNORE INTO character_quest(character_id,quest_id,state) VALUES"
+          + "(4,'" + QUEST_TOCTOU + "','ACCEPTED'),(5,'" + QUEST_ACCEPT_REVOKE + "','ACCEPTED')");
+      s.execute("INSERT OR IGNORE INTO character_quest_history(character_id,quest_id) VALUES"
+          + "(5,'" + QUEST_COMPLETE_HISTORY + "')");
     }
   }
 
@@ -245,6 +341,36 @@ public final class StageLicenseDaoLockTimeoutRegression {
       try (var rs = ps.executeQuery()) {
         return rs.next();
       }
+    }
+  }
+
+  private static String licenseSource(Database db, long charId, String stageId, String difficulty)
+      throws Exception {
+    try (Connection c = db.open();
+        var ps = c.prepareStatement(
+            "SELECT source FROM character_stage_license WHERE character_id=? AND stage_id=? AND difficulty=?")) {
+      ps.setLong(1, charId);
+      ps.setString(2, stageId);
+      ps.setString(3, difficulty);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static int abandonAndRevokeAcceptLicense(Database db, long charId, String questId)
+      throws Exception {
+    try (Connection c = db.open();
+        var update = c.prepareStatement(
+            "UPDATE character_quest SET state='GIVEN_UP' WHERE character_id=? AND quest_id=?");
+        var delete = c.prepareStatement(
+            "DELETE FROM character_stage_license WHERE character_id=? AND source=?")) {
+      update.setLong(1, charId);
+      update.setString(2, questId);
+      update.executeUpdate();
+      delete.setLong(1, charId);
+      delete.setString(2, "quest:" + questId);
+      return delete.executeUpdate();
     }
   }
 
