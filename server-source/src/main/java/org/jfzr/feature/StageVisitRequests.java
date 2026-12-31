@@ -239,6 +239,9 @@ final class StageVisitRequests {
       Packet packet,
       Map<String, Object> overrides) {
     StageLobbyStateStore.observeSession(clientSession);
+    if (StageLobbyStateStore.isInTownAndNotDungeon(clientSession)) {
+      StageLobbyStateStore.closeActiveRoomsForHost(stateDao, characterId);
+    }
     if (opcode == OP_SELECT_CHAOS_DIFFICULTY) {
       StageLobbyStateStore.handleSelectChaosDifficulty(stateDao, characterId, packet);
       return;
