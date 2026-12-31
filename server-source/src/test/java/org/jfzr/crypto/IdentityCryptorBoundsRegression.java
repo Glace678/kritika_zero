@@ -171,13 +171,44 @@ public final class IdentityCryptorBoundsRegression {
   }
 
   private static void verifySboxExceptionParity() {
-    SboxCryptor sbox = SboxCryptor.forClientUplink(0);
+    SboxCryptor enc = SboxCryptor.forServerDownlink(0);
+    SboxCryptor dec = SboxCryptor.forClientUplink(0);
     byte[] buf = new byte[8];
-    expectBounds("sbox encode OOB", () -> sbox.encode(buf, 0, 1024));
-    expectBounds("sbox encode overflow", () -> sbox.encode(buf, 4, Integer.MAX_VALUE));
-    expectBounds("sbox encodeInPlace overflow", () -> sbox.encodeInPlace(buf, 4, Integer.MAX_VALUE));
-    expectNull("sbox encode null", () -> sbox.encode(null, 0, 0));
-    expectNull("sbox encodeInPlace null", () -> sbox.encodeInPlace(null, 0, 0));
+
+    expectBounds("sbox encode OOB", () -> enc.encode(buf, 0, 1024));
+    expectBounds("sbox encodeInPlace OOB", () -> enc.encodeInPlace(buf, 0, 1024));
+    expectBounds("sbox encode overflow", () -> enc.encode(buf, 4, Integer.MAX_VALUE));
+    expectBounds("sbox encodeInPlace overflow", () -> enc.encodeInPlace(buf, 4, Integer.MAX_VALUE));
+    expectNull("sbox encode null", () -> enc.encode(null, 0, 0));
+    expectNull("sbox encodeInPlace null", () -> enc.encodeInPlace(null, 0, 0));
+
+    expectBounds("sbox decode OOB", () -> dec.decode(buf, 0, 1024));
+    expectBounds("sbox decodeInPlace OOB", () -> dec.decodeInPlace(buf, 0, 1024));
+    expectBounds("sbox decode overflow", () -> dec.decode(buf, 4, Integer.MAX_VALUE));
+    expectBounds("sbox decodeInPlace overflow", () -> dec.decodeInPlace(buf, 4, Integer.MAX_VALUE));
+    expectNull("sbox decode null", () -> dec.decode(null, 0, 0));
+    expectNull("sbox decodeInPlace null", () -> dec.decodeInPlace(null, 0, 0));
+
+    verifySboxDirectionGuardPriority(enc, dec, buf);
+  }
+
+  private static void verifySboxDirectionGuardPriority(
+      SboxCryptor enc, SboxCryptor dec, byte[] buf) {
+    expectIllegalState("sbox uplink encode OOB direction guard", () -> dec.encode(buf, 0, 1024));
+    expectIllegalState("sbox uplink encode null direction guard", () -> dec.encode(null, 0, 0));
+    expectIllegalState(
+        "sbox uplink encodeInPlace overflow direction guard",
+        () -> dec.encodeInPlace(buf, 4, Integer.MAX_VALUE));
+    expectIllegalState(
+        "sbox uplink encodeInPlace null direction guard", () -> dec.encodeInPlace(null, 0, 0));
+
+    expectIllegalState("sbox downlink decode OOB direction guard", () -> enc.decode(buf, 0, 1024));
+    expectIllegalState("sbox downlink decode null direction guard", () -> enc.decode(null, 0, 0));
+    expectIllegalState(
+        "sbox downlink decodeInPlace overflow direction guard",
+        () -> enc.decodeInPlace(buf, 4, Integer.MAX_VALUE));
+    expectIllegalState(
+        "sbox downlink decodeInPlace null direction guard", () -> enc.decodeInPlace(null, 0, 0));
   }
 
   private static void expectBounds(String label, Runnable action) {
@@ -186,6 +217,10 @@ public final class IdentityCryptorBoundsRegression {
 
   private static void expectNull(String label, Runnable action) {
     expectException(label, NullPointerException.class, action);
+  }
+
+  private static void expectIllegalState(String label, Runnable action) {
+    expectException(label, IllegalStateException.class, action);
   }
 
   private static void expectException(
