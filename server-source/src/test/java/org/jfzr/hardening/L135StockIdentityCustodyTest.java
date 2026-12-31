@@ -27,6 +27,7 @@ public final class L135StockIdentityCustodyTest {
     testDuplicateCustodyRejectedAcrossAllSixExternalTables();
     testSingleCustodyInExternalTableAndAbsentZeroCheck();
     testReleasedRecordsDoNotTriggerFalsePositive();
+    testMerchantAndSalvageDualRecordDeduplicatedAndCustodyTransfer();
     System.out.println("PASS L135StockIdentityCustodyTest checks=" + checks);
   }
 
@@ -149,6 +150,39 @@ public final class L135StockIdentityCustodyTest {
       check(StockIdentity.owned(conn, OWNER_ID, 30L) == BASE_UID, "存在已释放记录时 owned 应正常返回 UID");
       StockIdentity.verify(conn, BASE_UID, 1);
       checks++;
+    }
+  }
+
+  private static void testMerchantAndSalvageDualRecordDeduplicatedAndCustodyTransfer() throws Exception {
+    try (Connection conn = openMemoryDb()) {
+      createCharacterInventory(conn);
+      createAllOptionalCustodyTables(conn);
+      long serialHi = BASE_UID >>> 32;
+      long serialLo = BASE_UID & 0xFFFFFFFFL;
+
+      exec(conn, "INSERT INTO p14_salvage_recovery(ticket, item_serial, item_serial_hi) VALUES(1, "
+          + serialLo + ", " + serialHi + ")");
+      exec(conn, "INSERT INTO track2_merchant_sale(id, was_full, serial_lo, serial_hi) VALUES(1, 1, "
+          + serialLo + ", " + serialHi + ")");
+
+      check(StockIdentity.countActiveCustody(conn, BASE_UID) == 1L,
+          "p14_salvage_recovery 与 track2_merchant_sale(was_full=1) 同 UID 并存时必须去重计数为 1");
+      StockIdentity.assertCustodyTransfer(conn, BASE_UID);
+      checks++;
+
+      insertInventoryRow(conn, 40L, OWNER_ID, serialLo, serialHi, "Blade_Dup_Vault", 1);
+      check(StockIdentity.countActiveCustody(conn, BASE_UID) == 2L,
+          "背包与双托管表同时持有同一 UID 时计数应为 2");
+      expectRejected(() -> StockIdentity.verify(conn, BASE_UID, 1),
+          "背包与双托管表冲突时 verify(1) 必须拒绝");
+      expectRejected(() -> StockIdentity.assertCustodyTransfer(conn, BASE_UID),
+          "背包仍存在该 UID 时 assertCustodyTransfer 必须拒绝");
+
+      exec(conn, "DELETE FROM p14_salvage_recovery");
+      exec(conn, "DELETE FROM track2_merchant_sale");
+      check(StockIdentity.countActiveCustody(conn, BASE_UID) == 1L, "仅背包持有时计数应为 1");
+      expectRejected(() -> StockIdentity.assertCustodyTransfer(conn, BASE_UID),
+          "未从背包移除时 assertCustodyTransfer 必须拒绝");
     }
   }
 

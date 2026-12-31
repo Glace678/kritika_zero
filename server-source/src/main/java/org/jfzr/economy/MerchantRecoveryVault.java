@@ -95,7 +95,7 @@ public final class MerchantRecoveryVault {
         || Math.addExact(EconomyTransaction.wallet(connection, sale.owner()), sale.price()) != wallet) {
       throw new SQLException("Merchant recovery sale projection or balance diverged");
     }
-    StockIdentity.assertStack(connection, sale.owner(), saved.uid(), saved.item().itemId(), 0);
+    StockIdentity.assertCustodyTransfer(connection, saved.uid());
     cleanupSoldCompanionRows(connection, sale.owner(), saved.item().id());
     SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection, """
         INSERT INTO p14_merchant_recovery(ticket,legacy_sale,vendor,price) VALUES(?,?,?,?)
@@ -228,7 +228,8 @@ public final class MerchantRecoveryVault {
   private static BuyBackService.Restored restoreLocked(Connection connection, long owner, Entry entry)
       throws Exception {
     SalvageVaultSnapshot.verifySchema(connection);
-    var item = SalvageVaultSnapshot.stored(connection, owner, entry.ticket());
+    var archived = SalvageVaultArchive.load(connection, owner, entry.ticket());
+    var item = archived.ticket();
     // A present projection must be the same sale. A rotated projection need not exist.
     if (projectionExists(connection, entry)) {
       if (!matchesProjection(connection, item, entry)) {
@@ -238,16 +239,15 @@ public final class MerchantRecoveryVault {
           "DELETE FROM track2_merchant_sale WHERE id=? AND owner=? AND vendor=?",
           entry.legacy(), owner, entry.vendor()));
     }
+    SalvageVaultArchive.deleteTicket(connection, owner, entry.ticket());
     SalvageVaultSnapshot.checkDestination(connection, item);
     long wallet = EconomyTransaction.gold(connection, owner, -entry.price());
-    SalvageVaultSnapshot.restore(connection, item);
+    SalvageVaultSnapshot.restore(connection, archived);
     String itemAsset = UnifiedGameLedgerRepository.item(item.item().itemId());
     String key = "merchant-return:" + owner + ":" + entry.ticket();
     var ledger = new UnifiedGameLedgerRepository(connection, REBUY, key);
     ledger.consume(owner, ACCOUNT, "GOLD", 0, entry.price(), wallet);
     ledger.grant(owner, ACCOUNT, itemAsset, item.uid(), 1, 1);
-    SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
-        "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", entry.ticket(), owner));
     return new BuyBackService.Restored(item.item().id(), item.item().tab(), item.item().slot(), wallet);
   }
 
