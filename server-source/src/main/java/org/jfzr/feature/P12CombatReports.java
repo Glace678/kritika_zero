@@ -897,26 +897,23 @@ public final class P12CombatReports {
     if (report == null) {
       return;
     }
-    if (report.deltaHp() > 0L && state.dead) {
-      FairPlayReportBridge.checkHeal(db, session, report.serial(), report.deltaHp(), true);
+    long deltaHp = report.deltaHp();
+    if (deltaHp == 0L) {
       return;
     }
-    if (report.deltaHp() <= 0L) {
+    if (deltaHp < 0L) {
+      FairPlayReportBridge.checkHeal(db, session, report.serial(), Long.MAX_VALUE, state.dead);
+      return;
+    }
+    if (state.dead) {
+      FairPlayReportBridge.checkHeal(db, session, report.serial(), deltaHp, true);
       return;
     }
     state.healReportCount++;
     if (session == null || report.serial() != (session.playerSerial() & 0xFFFFFFFFL)) {
       return;
     }
-    Signal signal = FairPlayReportBridge.checkHeal(db, session, report.serial(), report.deltaHp(), false);
-    if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
-      return;
-    }
-    double maxHp = session.actorStatusValues().getOrDefault("MaxHp", 0.0);
-    double curHp = session.combatPlayerHp();
-    if (maxHp > 0.0 && curHp > 0.0) {
-      session.combatPlayerHp(Math.min(maxHp, curHp + report.deltaHp()));
-    }
+    FairPlayReportBridge.checkHeal(db, session, report.serial(), deltaHp, false);
   }
 
   private static void applyRebirthPose(
@@ -1032,24 +1029,17 @@ public final class P12CombatReports {
       return;
     }
     int count = (int) rawCount;
-    state.mpBatchCount += count;
     if (session == null) {
       return;
     }
     boolean enforce = FairPlayReportBridge.enforceReportsEnabled();
-    long totalPlayerDelta = 0L;
     long totalPlayerPositiveDelta = 0L;
-    boolean hasPlayerEntry = false;
     int playerSerial = session.playerSerial();
     for (int i = 0; i < count; i++) {
       int serial = (int) r.u32();
       int deltaMp = (int) r.u32();
-      if (serial == playerSerial) {
-        totalPlayerDelta += deltaMp;
-        if (deltaMp > 0) {
-          totalPlayerPositiveDelta += deltaMp;
-        }
-        hasPlayerEntry = true;
+      if (serial == playerSerial && deltaMp > 0) {
+        totalPlayerPositiveDelta += deltaMp;
       }
     }
     if (totalPlayerPositiveDelta > 0L) {
@@ -1059,11 +1049,7 @@ public final class P12CombatReports {
         return;
       }
     }
-    double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
-    double curMp = session.combatPlayerMp();
-    if (hasPlayerEntry && maxMp > 0.0 && curMp >= 0.0) {
-      session.combatPlayerMp(Math.clamp(curMp + totalPlayerDelta, 0.0, maxMp));
-    }
+    state.mpBatchCount += count;
   }
 
   private static String sessionKey(Session session) {
