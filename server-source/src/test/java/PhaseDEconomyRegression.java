@@ -2725,6 +2725,10 @@ public final class PhaseDEconomyRegression {
           + "option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL,"
           + "reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY(character_id,instance_id,option_slot))");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_equipment_given_name("
+          + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+          + "given_name TEXT NOT NULL, updated_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(character_id,item_serial))");
     }
   }
 
@@ -2756,6 +2760,8 @@ public final class PhaseDEconomyRegression {
         + "event_option_id,reforge_count,updated_at) VALUES"
         + "(" + ownerId + "," + rowId + ",0,'EVT_OPT_CRIT_DMG',3,1700001006),"
         + "(" + ownerId + "," + rowId + ",1,'EVT_OPT_ATK_SPEED',5,1700001007)");
+    exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+        + "VALUES(" + ownerId + "," + uid + ",'Blade_" + uid + "',1700001008)");
     return rowId;
   }
 
@@ -2777,6 +2783,10 @@ public final class PhaseDEconomyRegression {
         phase + ": base status snapshot held");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 2L,
         phase + ": dice reforge snapshot held");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_given_name WHERE item_uid=" + uid) == 1L,
+        phase + ": given_name snapshot held");
+    check(scalar(db, "SELECT count(*) FROM p12_equipment_given_name WHERE item_serial=" + uid) == 0L,
+        phase + ": zero source given_name rows while escrowed");
     assertZeroSourceRowsForId(db, oldRowId, phase);
   }
 
@@ -2818,6 +2828,12 @@ public final class PhaseDEconomyRegression {
         + " AND ((option_slot=0 AND event_option_id='EVT_OPT_CRIT_DMG' AND reforge_count=3 AND updated_at=1700001006)"
         + " OR (option_slot=1 AND event_option_id='EVT_OPT_ATK_SPEED' AND reforge_count=5 AND updated_at=1700001007))") == 2L,
         phase + ": p12_dice_reforge_state restored");
+    check(scalar(db, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id=" + ownerId
+        + " AND item_serial=" + uid + " AND given_name='Blade_" + uid + "' AND updated_at=1700001008") == 1L,
+        phase + ": p12_equipment_given_name restored");
+    check(scalar(db, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id<>" + ownerId
+        + " AND item_serial=" + uid) == 0L,
+        phase + ": zero orphan p12_equipment_given_name rows");
     assertZeroSourceRowsForId(db, oldRowId, phase);
     assertZeroExtendedSnapshots(db, uid, phase);
     return newRowId;
@@ -2857,6 +2873,8 @@ public final class PhaseDEconomyRegression {
         phase + ": base status snapshot cleared");
     check(scalar(db, "SELECT count(*) FROM economy_escrow_dice_reforge WHERE item_uid=" + uid) == 0L,
         phase + ": dice reforge snapshot cleared");
+    check(scalar(db, "SELECT count(*) FROM economy_escrow_given_name WHERE item_uid=" + uid) == 0L,
+        phase + ": given_name snapshot cleared");
   }
 
   private static void testExtendedMetadataGuardrails(Database db, MailService mail)
