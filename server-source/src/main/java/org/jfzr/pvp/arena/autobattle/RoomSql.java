@@ -401,6 +401,16 @@ final class RoomSql {
     return findPendingReceipt(characterId) != null;
   }
 
+  boolean hasPendingReceiptForRoom(int characterId, int roomId) throws SQLException {
+    if (!hasTable("p14_auto_pending_receipt")) {
+      return false;
+    }
+    return !read(
+        "SELECT 1 FROM p14_auto_pending_receipt WHERE character_id=? AND room_id=? LIMIT 1",
+        rs -> rs.getInt(1),
+        characterId, roomId).isEmpty();
+  }
+
   void deletePendingReceipt(int characterId) throws SQLException {
     if (!hasTable("p14_auto_pending_receipt")) {
       return;
