@@ -53,6 +53,8 @@ public final class L003VoucherCatalog {
       int minLevel,
       int maxLevel) {}
 
+  private static final int UNBOUNDED_MIN_LEVEL = 1;
+
   private L003VoucherCatalog() {}
 
   public static VerifiedVoucher verifyInTx(
@@ -208,7 +210,10 @@ public final class L003VoucherCatalog {
   private static VoucherRule resolveVoucherRule(Connection conn, String itemId)
       throws SQLException {
     if (TradeModels.tableExists(conn, "ClassChangeItemInfo")) {
-      return resolveFromSdbTable(conn, itemId);
+      VoucherRule sdbRule = resolveFromSdbTable(conn, itemId);
+      if (sdbRule != null) {
+        return sdbRule;
+      }
     }
     L003VanillaLineageCatalog.VanillaVoucherRule fallback =
         L003VanillaLineageCatalog.parseVanillaVoucher(itemId);
@@ -243,9 +248,7 @@ public final class L003VoucherCatalog {
       ps.setString(1, itemId);
       try (ResultSet rows = ps.executeQuery()) {
         if (!rows.next()) {
-          throw new L003RejectionException(
-              L003ErrorCode.NOT_A_CLASS_CHANGE_VOUCHER,
-              "Item not found in ClassChangeItemInfo: " + itemId);
+          return null;
         }
         return parseSdbVoucherRow(
             rows.getString(1),
@@ -285,15 +288,16 @@ public final class L003VoucherCatalog {
 
   private static VoucherRule parseSdbVoucherRow(
       String rawKind, String rawTargets, String rawGroup, Object rawMin, Object rawMax) {
-    L003VanillaLineageCatalog.VoucherKind kind = parseVoucherKind(rawKind, rawTargets, rawGroup);
-    Set<String> allowed = parseAllowedBranches(kind, rawTargets, rawGroup);
+    Set<String> parsedTargets = parseTargetBranches(rawTargets);
+    L003VanillaLineageCatalog.VoucherKind kind = parseVoucherKind(rawKind, parsedTargets, rawGroup);
+    Set<String> allowed = resolveAllowedBranches(kind, parsedTargets, rawGroup);
     if (allowed.isEmpty()) {
       throw new L003RejectionException(
           L003ErrorCode.NOT_A_CLASS_CHANGE_VOUCHER, "SDB voucher defines no valid target class");
     }
-    int minLevel = parseBound(rawMin, L003VanillaLineageCatalog.DEFAULT_MIN_LEVEL);
+    int minLevel = parseBound(rawMin, UNBOUNDED_MIN_LEVEL);
     int maxLevel = parseBound(rawMax, L003VanillaLineageCatalog.UNBOUNDED_MAX_LEVEL);
-    if (minLevel < L003VanillaLineageCatalog.DEFAULT_MIN_LEVEL || maxLevel < minLevel) {
+    if (minLevel < UNBOUNDED_MIN_LEVEL || maxLevel < minLevel) {
       throw new L003RejectionException(
           L003ErrorCode.VOUCHER_LEVEL_OUT_OF_RANGE, "Invalid SDB voucher level range");
     }
@@ -301,7 +305,7 @@ public final class L003VoucherCatalog {
   }
 
   private static L003VanillaLineageCatalog.VoucherKind parseVoucherKind(
-      String rawKind, String rawTargets, String rawGroup) {
+      String rawKind, Set<String> parsedTargets, String rawGroup) {
     if (rawKind != null && !rawKind.isBlank()) {
       String norm = rawKind.trim().toUpperCase(Locale.ROOT);
       if ("GROUP".equals(norm)) {
@@ -313,23 +317,29 @@ public final class L003VoucherCatalog {
       throw new L003RejectionException(
           L003ErrorCode.NOT_A_CLASS_CHANGE_VOUCHER, "Unsupported SDB voucher kind: " + rawKind);
     }
-    if (rawGroup != null && !rawGroup.isBlank() && (rawTargets == null || rawTargets.isBlank())) {
+    if (parsedTargets.size() > 1 || (rawGroup != null && !rawGroup.isBlank())) {
       return L003VanillaLineageCatalog.VoucherKind.GROUP;
     }
     return L003VanillaLineageCatalog.VoucherKind.TARGET;
   }
 
-  private static Set<String> parseAllowedBranches(
-      L003VanillaLineageCatalog.VoucherKind kind, String rawTargets, String rawGroup) {
+  private static Set<String> parseTargetBranches(String rawTargets) {
     var result = new HashSet<String>();
-    if (rawTargets != null && !rawTargets.isBlank()) {
-      for (String token : rawTargets.split("[,|;\\s]+")) {
-        String branch = L003VanillaLineageCatalog.stripExSuffix(token);
-        if (!branch.isBlank()) {
-          result.add(branch);
-        }
+    if (rawTargets == null || rawTargets.isBlank()) {
+      return result;
+    }
+    for (String token : rawTargets.split("[,|;\\s]+")) {
+      String branch = L003VanillaLineageCatalog.stripExSuffix(token);
+      if (!branch.isBlank()) {
+        result.add(branch);
       }
     }
+    return result;
+  }
+
+  private static Set<String> resolveAllowedBranches(
+      L003VanillaLineageCatalog.VoucherKind kind, Set<String> parsedTargets, String rawGroup) {
+    var result = new HashSet<String>(parsedTargets);
     if (result.isEmpty() && kind == L003VanillaLineageCatalog.VoucherKind.GROUP && rawGroup != null) {
       result.addAll(L003VanillaLineageCatalog.branchesForFamily(rawGroup));
     }
@@ -344,19 +354,22 @@ public final class L003VoucherCatalog {
     if (rawValue == null) {
       return defaultValue;
     }
+    int parsed;
     if (rawValue instanceof Number num) {
-      return num.intValue();
+      parsed = num.intValue();
+    } else {
+      String text = rawValue.toString().trim();
+      if (text.isEmpty()) {
+        return defaultValue;
+      }
+      try {
+        parsed = Integer.parseInt(text);
+      } catch (NumberFormatException invalid) {
+        throw new L003RejectionException(
+            L003ErrorCode.VOUCHER_LEVEL_OUT_OF_RANGE, "Non-numeric voucher level bound: " + text);
+      }
     }
-    String text = rawValue.toString().trim();
-    if (text.isEmpty()) {
-      return defaultValue;
-    }
-    try {
-      return Integer.parseInt(text);
-    } catch (NumberFormatException invalid) {
-      throw new L003RejectionException(
-          L003ErrorCode.VOUCHER_LEVEL_OUT_OF_RANGE, "Non-numeric voucher level bound: " + text);
-    }
+    return parsed <= 0 ? defaultValue : parsed;
   }
 
   private static void verifyLevelAndTarget(

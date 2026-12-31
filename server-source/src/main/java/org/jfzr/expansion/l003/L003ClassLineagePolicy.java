@@ -10,10 +10,36 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.List;
+import java.util.Locale;
 import org.jfzr.data.dao.AwakeningProgressionDao;
 import org.jfzr.economy.TradeModels;
 
 public final class L003ClassLineagePolicy {
+  private static final List<String> PROMOTION_QUEST_PREFIXES =
+      List.of(
+          "Q_PROMO",
+          "Q_SECOND_PROMO",
+          "Q_AWAKEN",
+          "Q_CLASS_",
+          "Q_CHANGE_CLASS",
+          "PROMO_",
+          "PROMOTION_",
+          "AWAKEN_",
+          "AWAKENING_",
+          "CLASS_CHANGE_",
+          "CLASSCHANGE_");
+
+  private static final List<String> PROMOTION_QUEST_TOKENS =
+      List.of(
+          "_PROMO",
+          "_PROMOTION",
+          "_AWAKEN",
+          "_AWAKENING",
+          "CHANGECLASS",
+          "CLASSCHANGE",
+          "CHANGE_CLASS",
+          "CLASS_CHANGE");
   public record LineageDecision(
       long characterId,
       int characterLevel,
@@ -47,6 +73,7 @@ public final class L003ClassLineagePolicy {
     validateSameLineageAndDistinct(oldClass, nextClass);
     AwakeningProgressionDao.State awakening = AwakeningProgressionDao.read(conn, characterId);
     int tier = validateTierAndAwakening(oldClass, nextClass, awakening);
+    ensureNoActivePromotionQuest(conn, characterId);
     return new LineageDecision(
         character.id(),
         character.level(),
@@ -118,7 +145,10 @@ public final class L003ClassLineagePolicy {
     String id = L003VanillaLineageCatalog.normalizeId(rows.getString(1));
     int type = rows.getInt(2);
     String actionList = L003VanillaLineageCatalog.normalizeId(rows.getString(3));
-    boolean createable = "true".equalsIgnoreCase(rows.getString(4));
+    String rawCreateable = rows.getString(4);
+    String normalizedCreateable = rawCreateable == null ? "" : rawCreateable.trim();
+    boolean createable =
+        "true".equalsIgnoreCase(normalizedCreateable) || "1".equals(normalizedCreateable);
     return new ClassRow(id, type, actionList, createable);
   }
 
@@ -187,11 +217,113 @@ public final class L003ClassLineagePolicy {
           L003ErrorCode.TIER_MISMATCH_FORBIDDEN,
           "Promotion tier mismatch: tier " + oldTier + " -> tier " + nextTier);
     }
-    if (oldTier == 2 && !awakening.awakened()) {
-      throw new L003RejectionException(
-          L003ErrorCode.AWAKENING_STATE_MISMATCH,
-          "EX/2nd-tier class change requires awakened progression state");
-    }
     return oldTier;
+  }
+
+  private static void ensureNoActivePromotionQuest(Connection conn, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "character_quest")) {
+      return;
+    }
+    String sql = buildActiveQuestQuery(conn);
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rows = ps.executeQuery()) {
+        while (rows.next()) {
+          String questId = rows.getString(1);
+          String questType = rows.getString(2);
+          String ruleCategory = rows.getString(3);
+          String ruleXml = rows.getString(4);
+          if (isPromotionOrAwakeningQuest(questId, questType, ruleCategory, ruleXml)) {
+            throw new L003RejectionException(
+                L003ErrorCode.ACTIVE_PROMOTION_QUEST_FORBIDDEN,
+                "Active promotion or awakening quest blocks class change: " + questId);
+          }
+        }
+      }
+    }
+  }
+
+  private static String buildActiveQuestQuery(Connection conn) throws SQLException {
+    boolean hasQuestType = TradeModels.columnExists(conn, "character_quest", "quest_type");
+    boolean hasRuleDef =
+        TradeModels.tableExists(conn, "quest_rule_definition")
+            && TradeModels.columnExists(conn, "quest_rule_definition", "category")
+            && TradeModels.columnExists(conn, "quest_rule_definition", "definition_xml");
+    String questTypeCol = hasQuestType ? "q.quest_type" : "NULL";
+    String ruleCols = hasRuleDef ? "d.category, d.definition_xml" : "NULL, NULL";
+    String joinClause =
+        hasRuleDef ? " LEFT JOIN quest_rule_definition d ON d.quest_id = q.quest_id" : "";
+    return "SELECT q.quest_id, "
+        + questTypeCol
+        + ", "
+        + ruleCols
+        + " FROM character_quest q"
+        + joinClause
+        + " WHERE q.character_id = ?"
+        + " AND UPPER(TRIM(COALESCE(q.state, ''))) IN"
+        + " ('ACCEPTED', 'COMPLETABLE', 'IN_PROGRESS', 'ACTIVE')";
+  }
+
+  private static boolean isPromotionOrAwakeningQuest(
+      String questId, String questType, String ruleCategory, String ruleXml) {
+    return hasPromotionRewardXml(ruleXml)
+        || isPromotionCategory(ruleCategory)
+        || isPromotionQuestType(questType)
+        || isPromotionQuestId(questId);
+  }
+
+  private static boolean hasPromotionRewardXml(String ruleXml) {
+    if (ruleXml == null || ruleXml.isBlank()) {
+      return false;
+    }
+    String upper = ruleXml.toUpperCase(Locale.ROOT);
+    return upper.contains("<CHANGECLASS")
+        || upper.contains("<AWAKEN")
+        || upper.contains("<ISAWAKEN")
+        || upper.contains("<BEAWAKEN")
+        || upper.contains("<OVERCOME")
+        || upper.contains("<ISOVERCOME");
+  }
+
+  private static boolean isPromotionCategory(String category) {
+    if (category == null || category.isBlank()) {
+      return false;
+    }
+    String norm = category.trim().toUpperCase(Locale.ROOT);
+    return "CLASS".equals(norm)
+        || "CLASS_CHANGE".equals(norm)
+        || "PROMOTION".equals(norm)
+        || "AWAKEN".equals(norm)
+        || "AWAKENING".equals(norm);
+  }
+
+  private static boolean isPromotionQuestType(String questType) {
+    if (questType == null || questType.isBlank()) {
+      return false;
+    }
+    String trimmed = questType.trim();
+    if (trimmed.contains("转职") || trimmed.contains("觉醒")) {
+      return true;
+    }
+    return isPromotionCategory(trimmed);
+  }
+
+  private static boolean isPromotionQuestId(String questId) {
+    if (questId == null || questId.isBlank()) {
+      return false;
+    }
+    String upper = questId.trim().toUpperCase(Locale.ROOT);
+    for (String prefix : PROMOTION_QUEST_PREFIXES) {
+      if (upper.startsWith(prefix)) {
+        return true;
+      }
+    }
+    for (String token : PROMOTION_QUEST_TOKENS) {
+      if (upper.contains(token)) {
+        return true;
+      }
+    }
+    return false;
   }
 }
