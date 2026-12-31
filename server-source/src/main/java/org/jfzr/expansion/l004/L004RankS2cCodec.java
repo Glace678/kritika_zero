@@ -1,5 +1,5 @@
 /* 【模块职责】实现 L004 6 条冷门 RankSystem S2C 响应的逐字节编码与解码逻辑。
- * 【上游入口与下游输出】L004WireCodec_PR984 委派至此；字段顺序与标签严格对齐 p12_wire_schemas.tsv 与 RankingPersistenceService。
+ * 【上游入口与下游输出】L004WireCodec 委派至此；字段顺序与标签严格对齐 p12_wire_schemas.tsv 与 RankingPersistenceService。
  * 【线程模型与不变量】纯无状态编解码；所有数组/结构体标签与元素类型均按原版常量校验，不修改任何全局状态。
  * 【安全修改指南（供人类与轻量 AI 阅读）】严禁擅自调整字段顺序或字节序；修改后运行 L004ProtocolWireTest 校验双向逐字节一致。
  */

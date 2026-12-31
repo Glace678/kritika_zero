@@ -1,5 +1,5 @@
 // 【模块职责】实现公会 Boss 榜(0x6CDA)与公会争霸榜(0x73E9)的只读 SQL LIMIT/OFFSET 下推与当前页公会战积分批量补齐。
-// 【上游入口与下游输出】供 L004RankingRouter 或榜单服务调用；读取 game_guild/guild_member/p12_guild_competition，输出有界页数据与线协议覆写。
+// 【上游入口与下游输出】供 L004RankRouter 或榜单服务调用；读取 game_guild/guild_member/p12_guild_competition，输出有界页数据与线协议覆写。
 // 【线程模型与不变量】所有查询严格只读；公会列表受 LIMIT ? OFFSET ? 约束，战积分查询仅限 WHERE gm.guild_id IN (?,...) 最多 51 个 ID。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更公会排序或战积分聚合条件后运行 L004PaginationDosDefenseTest 核验堆边界与准确性。
 package org.jfzr.expansion.l004;

@@ -1,7 +1,9 @@
 // 【模块职责】构造 5200+ 模拟榜单行验证 L004 统一分页钳制器与 5 条榜单路由的防 DoS 边界、SQL LIMIT/OFFSET 下推与正常翻页。
-// 【上游入口与下游输出】在隔离临时 SQLite 库中驱动 L004PageGuard、L004RankingRouter 及 3 个只读查询器，输出全项断言结果。
+// 【上游入口与下游输出】在隔离临时 SQLite 库中驱动 L004PageGuard、L004RankRouter 及 3 个只读查询器，输出全项断言结果。
 // 【线程模型与不变量】单线程隔离临时库，结束后自动清理临时目录；不修改生产存档或共享源码。
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建后用 javac + java 执行，全部 5 条路由与极端值用例 PASS 方可交付。
+
+package org.jfzr.expansion;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -9,10 +11,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.time.Instant;
-import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -24,17 +25,24 @@ import org.jfzr.expansion.l004.L004MentorRankQuery.MentorRankPageResult;
 import org.jfzr.expansion.l004.L004PageGuard;
 import org.jfzr.expansion.l004.L004PageGuard.L004PageRequest;
 import org.jfzr.expansion.l004.L004PageGuard.PageWindow;
-import org.jfzr.expansion.l004.L004RankingRouter;
+import org.jfzr.expansion.l004.L004ProtocolModels.GuildBossRankListRes;
+import org.jfzr.expansion.l004.L004ProtocolModels.GuildCompetitionRankListRes;
+import org.jfzr.expansion.l004.L004ProtocolModels.L004DecodeResult;
+import org.jfzr.expansion.l004.L004ProtocolModels.MentorRankListRes;
+import org.jfzr.expansion.l004.L004ProtocolModels.WorldBossContributionRes;
+import org.jfzr.expansion.l004.L004RankRouter;
+import org.jfzr.expansion.l004.L004RankRouter.L004DispatchOutcome;
+import org.jfzr.expansion.l004.L004WireCodec;
 import org.jfzr.expansion.l004.L004WorldBossRankQuery;
 import org.jfzr.expansion.l004.L004WorldBossRankQuery.WbContributionPageResult;
 import org.jfzr.expansion.l004.L004WorldBossRankQuery.WbGuildPageResult;
 import org.jfzr.expansion.l004.L004WorldBossRankQuery.WbIndivPageResult;
 import org.jfzr.feature.P12FriendMentorService.MentorRankEntry;
-import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.pvp.RankingPersistenceService.GuildRankEntry;
+import org.jfzr.session.Session;
 
 public final class L004PaginationDosDefenseTest {
   private static final int TOTAL_ROWS = 5_200;
@@ -55,18 +63,20 @@ public final class L004PaginationDosDefenseTest {
     Path tempRoot = Files.createTempDirectory("l004-pagination-dos-");
     try {
       Path emptyDbPath = tempRoot.resolve("empty.sqlite");
-      Database emptyDb = new Database(emptyDbPath.toString());
-      testEmptyDatabaseFallback(new P12WaveStateDao(emptyDb));
+      try (Database emptyDb = new Database(emptyDbPath.toString())) {
+        testEmptyDatabaseFallback(emptyDb);
+      }
 
       Path seededDbPath = tempRoot.resolve("seeded.sqlite");
-      Database seededDb = new Database(seededDbPath.toString());
-      seedFiveThousandRows(seededDb);
-      P12WaveStateDao dao = new P12WaveStateDao(seededDb);
+      try (Database seededDb = new Database(seededDbPath.toString())) {
+        seedFiveThousandRows(seededDb);
+        P12WaveStateDao dao = new P12WaveStateDao(seededDb);
 
-      testExtremeInputsAcrossAllFiveRoutes(dao);
-      testNormalMultiPageConsistency(dao);
-      testGuildCompetitionScopedWarPoints(dao);
-      testMentorFullPaginationAndSelfRank(dao);
+        testExtremeInputsAcrossAllFiveRoutes(seededDb, dao);
+        testNormalMultiPageConsistency(dao);
+        testGuildCompetitionScopedWarPoints(dao);
+        testMentorFullPaginationAndSelfRank(seededDb, dao);
+      }
       System.out.println("L004_PAGINATION_DOS_DEFENSE_TEST OK");
     } finally {
       deleteRecursive(tempRoot);
@@ -96,25 +106,33 @@ public final class L004PaginationDosDefenseTest {
     check(maxCap.offset() == 9_950L && maxCap.rankStart() == 9_951, "max window math mismatch");
   }
 
-  private static void testEmptyDatabaseFallback(P12WaveStateDao dao) {
-    int[] opcodes = {
-      L004RankingRouter.OP_WB_INDIV_RANK,
-      L004RankingRouter.OP_WB_CONTRIB,
-      L004RankingRouter.OP_GUILD_BOSS_RANK,
-      L004RankingRouter.OP_GUILD_COMP_RANK,
-      L004RankingRouter.OP_MENTOR_RANK
+  private static void testEmptyDatabaseFallback(Database emptyDb) {
+    Session session = makeSession(SELF_CHAR_ID);
+    int[] pagedOps = {
+      L004RankRouter.OP_GUILD_BOSS_RANK,
+      L004RankRouter.OP_GUILD_COMP_RANK,
+      L004RankRouter.OP_MENTOR_RANK
     };
     byte[] body = pageBody(Integer.MAX_VALUE, 1_000_000);
-    for (int op : opcodes) {
-      Map<String, Object> overrides = new HashMap<>();
-      boolean handled = L004RankingRouter.handlePacket(dao, SELF_CHAR_ID, new Packet(op, body), overrides);
-      check(handled, "router must handle opcode 0x" + Integer.toHexString(op));
-      check(Integer.valueOf(0).equals(overrides.get("Result")), "empty DB result must be 0");
+    for (int op : pagedOps) {
+      List<Packet> sink = new ArrayList<>();
+      L004DispatchOutcome out = L004RankRouter.dispatchDetailed(
+          emptyDb, session, new Packet(op, body), sink::add);
+      check(out.handled() && sink.size() == 1, "router must handle opcode 0x" + Integer.toHexString(op));
     }
+    List<Packet> wbResSink = new ArrayList<>();
+    check(L004RankRouter.dispatchDetailed(
+        emptyDb, session, new Packet(L004RankRouter.OP_WB_RESULT, new byte[0]), wbResSink::add).handled()
+        && wbResSink.size() == 1, "router must handle 0x1018 on empty DB");
+    List<Packet> wbContribSink = new ArrayList<>();
+    check(L004RankRouter.dispatchDetailed(
+        emptyDb, session, new Packet(L004RankRouter.OP_WB_CONTRIB, new PacketWriter().u32(0).toByteArray()),
+        wbContribSink::add).handled() && wbContribSink.size() == 1, "router must handle 0x385F on empty DB");
   }
 
-  private static void testExtremeInputsAcrossAllFiveRoutes(P12WaveStateDao dao) {
+  private static void testExtremeInputsAcrossAllFiveRoutes(Database db, P12WaveStateDao dao) {
     Instant now = Instant.now();
+    Session session = makeSession(SELF_CHAR_ID);
     for (int page : EXTREME_PAGES) {
       for (int count : EXTREME_COUNTS) {
         L004PageRequest req = L004PageRequest.of(page, count);
@@ -123,7 +141,7 @@ public final class L004PaginationDosDefenseTest {
         verifyGuildBossExtreme(dao, req);
         verifyGuildCompExtreme(dao, req);
         verifyMentorExtreme(dao, req);
-        verifyRouterPacketsExtreme(dao, page, count);
+        verifyRouterPacketsExtreme(db, session, page, count);
       }
     }
   }
@@ -195,27 +213,45 @@ public final class L004PaginationDosDefenseTest {
     }
   }
 
-  private static void verifyRouterPacketsExtreme(P12WaveStateDao dao, int page, int count) {
+  private static void verifyRouterPacketsExtreme(Database db, Session session, int page, int count) {
     byte[] stdBody = pageBody(page, count);
-    byte[] contribBody = contribBody(0, page, count);
-    verifyRouterSingle(dao, L004RankingRouter.OP_WB_INDIV_RANK, stdBody, "Ranks");
-    verifyRouterSingle(dao, L004RankingRouter.OP_WB_CONTRIB, contribBody, "GuildRank");
-    verifyRouterSingle(dao, L004RankingRouter.OP_GUILD_BOSS_RANK, stdBody, "GuildRanks");
-    verifyRouterSingle(dao, L004RankingRouter.OP_GUILD_COMP_RANK, stdBody, "Infos");
-    verifyRouterSingle(dao, L004RankingRouter.OP_MENTOR_RANK, stdBody, "Rank");
-  }
 
-  private static void verifyRouterSingle(
-      P12WaveStateDao dao, int opcode, byte[] body, String payloadKey) {
-    Map<String, Object> overrides = new HashMap<>();
-    boolean handled = L004RankingRouter.handlePacket(dao, SELF_CHAR_ID, new Packet(opcode, body), overrides);
-    check(handled, "router failed to handle 0x" + Integer.toHexString(opcode));
-    check(Integer.valueOf(0).equals(overrides.get("Result")), "Result must be 0");
-    ContainerPayload payload = (ContainerPayload) overrides.get(payloadKey);
-    check(payload != null, "missing payload key " + payloadKey);
-    int size = payload.arrayItems().size();
-    check(size > 0 && size <= L004PageGuard.MAX_PAGE_SIZE,
-        "payload size out of bounds for 0x" + Integer.toHexString(opcode) + ": " + size);
+    List<Packet> gbSink = new ArrayList<>();
+    L004RankRouter.dispatchDetailed(
+        db, session, new Packet(L004RankRouter.OP_GUILD_BOSS_RANK, stdBody), gbSink::add);
+    L004DecodeResult<GuildBossRankListRes> gbDec =
+        L004WireCodec.decodeGuildBossRankListReply(gbSink.get(0).body());
+    check(gbDec.ok() && !gbDec.value().guildRanks().isEmpty()
+        && gbDec.value().guildRanks().size() <= L004PageGuard.MAX_PAGE_SIZE,
+        "0x6CDA router reply bounded by MAX_PAGE_SIZE");
+
+    List<Packet> gcSink = new ArrayList<>();
+    L004RankRouter.dispatchDetailed(
+        db, session, new Packet(L004RankRouter.OP_GUILD_COMP_RANK, stdBody), gcSink::add);
+    L004DecodeResult<GuildCompetitionRankListRes> gcDec =
+        L004WireCodec.decodeGuildCompetitionRankListReply(gcSink.get(0).body());
+    check(gcDec.ok() && !gcDec.value().infos().isEmpty()
+        && gcDec.value().infos().size() <= L004PageGuard.MAX_PAGE_SIZE,
+        "0x73E9 router reply bounded by MAX_PAGE_SIZE");
+
+    List<Packet> mSink = new ArrayList<>();
+    L004RankRouter.dispatchDetailed(
+        db, session, new Packet(L004RankRouter.OP_MENTOR_RANK, stdBody), mSink::add);
+    L004DecodeResult<MentorRankListRes> mDec =
+        L004WireCodec.decodeMentorRankListReply(mSink.get(0).body());
+    check(mDec.ok() && !mDec.value().ranks().isEmpty()
+        && mDec.value().ranks().size() <= L004PageGuard.MAX_PAGE_SIZE,
+        "0x1E48 router reply bounded by MAX_PAGE_SIZE");
+
+    List<Packet> wbSink = new ArrayList<>();
+    L004RankRouter.dispatchDetailed(
+        db, session, new Packet(L004RankRouter.OP_WB_CONTRIB, new PacketWriter().u32(0).toByteArray()),
+        wbSink::add);
+    L004DecodeResult<WorldBossContributionRes> wbDec =
+        L004WireCodec.decodeWorldBossContributionReply(wbSink.get(0).body());
+    check(wbDec.ok() && wbDec.value().guildRanks().size() <= L004PageGuard.MAX_PAGE_SIZE
+        && wbDec.value().playerRanks().size() <= L004PageGuard.MAX_PAGE_SIZE,
+        "0x385F router reply bounded by MAX_PAGE_SIZE");
   }
 
   private static void testNormalMultiPageConsistency(P12WaveStateDao dao) {
@@ -262,18 +298,18 @@ public final class L004PaginationDosDefenseTest {
         "self warPoint mismatch");
   }
 
-  private static void testMentorFullPaginationAndSelfRank(P12WaveStateDao dao) {
+  private static void testMentorFullPaginationAndSelfRank(Database db, P12WaveStateDao dao) {
     byte[] body = pageBody(2, 25);
-    Map<String, Object> overrides = new HashMap<>();
-    boolean handled = L004RankingRouter.handlePacket(
-        dao, SELF_CHAR_ID, new Packet(L004RankingRouter.OP_MENTOR_RANK, body), overrides);
-    check(handled, "router must handle 0x1E48");
-    ContainerPayload payload = (ContainerPayload) overrides.get("Rank");
-    check(payload != null && payload.arrayItems().size() == 25,
+    List<Packet> sink = new ArrayList<>();
+    L004DispatchOutcome out = L004RankRouter.dispatchDetailed(
+        db, makeSession(SELF_CHAR_ID), new Packet(L004RankRouter.OP_MENTOR_RANK, body), sink::add);
+    check(out.handled() && sink.size() == 1 && sink.get(0).opcode() == 0x2152, "router must handle 0x1E48");
+    L004DecodeResult<MentorRankListRes> decoded =
+        L004WireCodec.decodeMentorRankListReply(sink.get(0).body());
+    check(decoded.ok() && decoded.value().ranks().size() == 25,
         "0x1E48 must return full page of 25 mentors instead of 1 self row");
-    check(Long.valueOf(2L).equals(overrides.get("PageIndex")), "0x1E48 PageIndex must be 2");
-    check(Long.valueOf(TOTAL_ROWS).equals(overrides.get("TotalCount")), "0x1E48 TotalCount mismatch");
-    check(((Number) overrides.get("MyRank")).longValue() > 0L, "0x1E48 MyRank must be positive");
+    check(decoded.value().ranks().get(0).rank() == 26L && decoded.value().ranks().get(24).rank() == 50L,
+        "0x1E48 page 2 ranks must be 26..50");
 
     MentorRankPageResult typed = L004MentorRankQuery.queryMentorRankPage(
         dao, SELF_CHAR_ID, L004PageRequest.of(2, 25));
@@ -284,12 +320,15 @@ public final class L004PaginationDosDefenseTest {
         "typed mentor selfRank must be present");
   }
 
-  private static byte[] pageBody(int pageIndex, int pageCount) {
-    return new PacketWriter().u32(pageIndex).u32(pageCount).toByteArray();
+  private static Session makeSession(int charId) {
+    Session session = new Session("dos-" + charId, null, null);
+    session.characterId(charId);
+    session.accountId(charId);
+    return session;
   }
 
-  private static byte[] contribBody(int type, int pageIndex, int pageCount) {
-    return new PacketWriter().u32(type).u32(pageIndex).u32(pageCount).toByteArray();
+  private static byte[] pageBody(int pageIndex, int pageCount) {
+    return new PacketWriter().u32(pageIndex).u32(pageCount).toByteArray();
   }
 
   private static void seedFiveThousandRows(Database db) throws Exception {
@@ -312,6 +351,7 @@ public final class L004PaginationDosDefenseTest {
 
   private static void createTables(Connection conn) throws Exception {
     try (Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT, banned INTEGER DEFAULT 0)");
       st.execute("CREATE TABLE wb_instances(instance_id INTEGER PRIMARY KEY, boss_index INTEGER, "
           + "boss_level INTEGER, stage_id TEXT, npc_id TEXT, max_hp INTEGER, current_hp INTEGER, "
           + "status TEXT, window_start INTEGER, window_end INTEGER, "
@@ -322,31 +362,39 @@ public final class L004PaginationDosDefenseTest {
           + "hit_count INTEGER DEFAULT 1, updated_at INTEGER, PRIMARY KEY(instance_id, character_id))");
       st.execute("CREATE TABLE game_guild(id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER, "
           + "notice_writer TEXT)");
-      st.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
-      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT)");
+      st.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER, "
+          + "joined_at INTEGER DEFAULT 0)");
+      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, delete_at TEXT)");
       st.execute("CREATE TABLE p12_guild_competition(character_id INTEGER, mode TEXT, score INTEGER, "
           + "stage_cleared INTEGER, season_key TEXT, updated_at INTEGER, "
           + "PRIMARY KEY(character_id, mode, season_key))");
       st.execute("CREATE TABLE p12_mentor_registration(id INTEGER PRIMARY KEY, character_id INTEGER, "
           + "actor_name TEXT, active INTEGER)");
       st.execute("CREATE TABLE p12_mentor_binding(id INTEGER PRIMARY KEY, mentor_id INTEGER, "
-          + "apprentice_id INTEGER, status TEXT, milestone_points INTEGER, graduation_claimed INTEGER)");
+          + "apprentice_id INTEGER, status TEXT, milestone_points INTEGER, graduation_claimed INTEGER, "
+          + "updated_at INTEGER DEFAULT 0)");
     }
   }
 
   private static void seedWorldBossAndGuildRows(Connection conn, long nowSec) throws Exception {
-    try (PreparedStatement wb = conn.prepareStatement(
+    try (PreparedStatement acc = conn.prepareStatement(
+            "INSERT INTO account(id,login,banned) VALUES(?,?,0)");
+        PreparedStatement wb = conn.prepareStatement(
             "INSERT INTO wb_damage_log(instance_id,character_id,player_name,guild_id,class_type,total_damage,updated_at) VALUES(1,?,?,?,?,?,?)");
         PreparedStatement gg = conn.prepareStatement(
             "INSERT INTO game_guild(id,guild_id,level,notice_writer) VALUES(?,?,?,?)");
         PreparedStatement gm = conn.prepareStatement(
-            "INSERT INTO guild_member(character_id,guild_id) VALUES(?,?)");
+            "INSERT INTO guild_member(character_id,guild_id,joined_at) VALUES(?,?,0)");
         PreparedStatement gc = conn.prepareStatement(
-            "INSERT INTO game_character(id,name) VALUES(?,?)");
+            "INSERT INTO game_character(id,account_id,name,delete_at) VALUES(?,?,?,NULL)");
         PreparedStatement comp = conn.prepareStatement(
             "INSERT INTO p12_guild_competition(character_id,mode,score,stage_cleared,season_key,updated_at) VALUES(?,?,?,?,?,?)")) {
       for (int i = 1; i <= TOTAL_ROWS; i++) {
         long score = (long) (TOTAL_ROWS - i + 1) * 100L;
+        acc.setInt(1, i);
+        acc.setString(2, "acc_" + i);
+        acc.addBatch();
+
         wb.setInt(1, i);
         wb.setString(2, "Player_" + i);
         wb.setInt(3, i);
@@ -366,13 +414,15 @@ public final class L004PaginationDosDefenseTest {
         gm.addBatch();
 
         gc.setInt(1, i);
-        gc.setString(2, "Char_" + i);
+        gc.setInt(2, i);
+        gc.setString(3, "Char_" + i);
         gc.addBatch();
 
         addCompRow(comp, i, RankingPersistenceService.MODE_GUILD_COMPETITION, score, 0, nowSec);
         addCompRow(comp, i, RankingPersistenceService.MODE_GUILD_WAR_POINT, (long) i * 7L, 0, nowSec);
         addCompRow(comp, i, RankingPersistenceService.MODE_GUILD_BOSS, score, i % 10, nowSec);
       }
+      acc.executeBatch();
       wb.executeBatch();
       gg.executeBatch();
       gm.executeBatch();
@@ -397,7 +447,7 @@ public final class L004PaginationDosDefenseTest {
     try (PreparedStatement reg = conn.prepareStatement(
             "INSERT INTO p12_mentor_registration(id,character_id,actor_name,active) VALUES(?,?,?,1)");
         PreparedStatement bind = conn.prepareStatement(
-            "INSERT INTO p12_mentor_binding(id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed) VALUES(?,?,?,?,?,?)")) {
+            "INSERT INTO p12_mentor_binding(id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) VALUES(?,?,?,?,?,?,?)")) {
       for (int i = 1; i <= TOTAL_ROWS; i++) {
         reg.setInt(1, i);
         reg.setInt(2, i);
@@ -410,6 +460,7 @@ public final class L004PaginationDosDefenseTest {
         bind.setString(4, (i % 2 == 0) ? "GRADUATED" : "ACTIVE");
         bind.setInt(5, (TOTAL_ROWS - i + 1) * 10);
         bind.setInt(6, (i % 2 == 0) ? 1 : 0);
+        bind.setLong(7, nowSec + i);
         bind.addBatch();
       }
       reg.executeBatch();

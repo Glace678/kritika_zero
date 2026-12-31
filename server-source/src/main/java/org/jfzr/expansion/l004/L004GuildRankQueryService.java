@@ -12,6 +12,8 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l004.L004GuildScoreAttributionStore.ScoreSourcePlan;
+import org.jfzr.expansion.l004.L004PageGuard.L004PageRequest;
+import org.jfzr.expansion.l004.L004PageGuard.PageWindow;
 
 public final class L004GuildRankQueryService {
   private static final int MAX_LIMIT = 100;
@@ -65,6 +67,29 @@ public final class L004GuildRankQueryService {
       return executeGuildLeaderboard(conn, safeMode, safeSeason, safeLimit);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query L004 guild leaderboard", failure);
+    }
+  }
+
+  /** 分页公会榜只读查询：结合账本固化归属与 L004PageGuard SQL LIMIT/OFFSET 防 DoS 下推。 */
+  public static List<GuildRankRow> queryGuildLeaderboardPage(
+      P12WaveStateDao dao, String mode, String seasonKey, L004PageRequest request) {
+    if (dao == null) {
+      return List.of();
+    }
+    String safeMode = L004GuildScoreAttributionStore.normalizeMode(mode);
+    String safeSeason = L004GuildScoreAttributionStore.normalizeSeason(seasonKey);
+    try (Connection conn = dao.database().open()) {
+      if (!L004GuildScoreAttributionStore.hasTable(conn, "game_guild")) {
+        return List.of();
+      }
+      long totalCount = countGuilds(conn);
+      if (totalCount <= 0L) {
+        return List.of();
+      }
+      PageWindow window = L004PageGuard.resolve(request, totalCount);
+      return executeGuildLeaderboardPage(conn, safeMode, safeSeason, window);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query paginated L004 guild leaderboard", failure);
     }
   }
 
@@ -132,6 +157,36 @@ public final class L004GuildRankQueryService {
     return List.copyOf(rows);
   }
 
+  private static List<GuildRankRow> executeGuildLeaderboardPage(
+      Connection conn, String mode, String seasonKey, PageWindow window) throws SQLException {
+    ScoreSourcePlan plan = L004GuildScoreAttributionStore.buildReadOnlyScoreSource(conn);
+    String baseSql = buildGuildBaseSql(conn, plan);
+    String sql = baseSql + " ORDER BY total_score DESC, first_achieved_at ASC, g.id ASC LIMIT ? OFFSET ?";
+    List<GuildRankRow> rows = new ArrayList<>(window.pageSize());
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = 1;
+      if (plan.hasAnySource()) {
+        idx = L004GuildScoreAttributionStore.bindScoreSourceParams(ps, idx, plan, mode, seasonKey);
+      }
+      ps.setInt(idx++, window.pageSize());
+      ps.setLong(idx, window.offset());
+      try (ResultSet rs = ps.executeQuery()) {
+        int rank = window.rankStart();
+        while (rs.next()) {
+          rows.add(readGuildRankRow(rs, rank++));
+        }
+      }
+    }
+    return List.copyOf(rows);
+  }
+
+  private static long countGuilds(Connection conn) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM game_guild");
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
   private static GuildRankRow executeSelfGuildRank(
       Connection conn, int guildId, String mode, String seasonKey) throws SQLException {
     ScoreSourcePlan plan = L004GuildScoreAttributionStore.buildReadOnlyScoreSource(conn);
@@ -169,10 +224,14 @@ public final class L004GuildRankQueryService {
   private static List<GuildMemberRankRow> executeMemberRanks(
       Connection conn, ScoreSourcePlan plan, int guildId, String seasonKey, int limit)
       throws SQLException {
-    boolean hasChars = L004GuildScoreAttributionStore.hasTable(conn, "game_character");
-    boolean hasAccounts = L004GuildScoreAttributionStore.hasTable(conn, "account");
+    boolean hasChars = L004GuildScoreAttributionStore.hasTable(conn, "game_character")
+        && L004GuildScoreAttributionStore.hasColumn(conn, "game_character", "delete_at");
+    boolean hasAccounts = hasChars
+        && L004GuildScoreAttributionStore.hasTable(conn, "account")
+        && L004GuildScoreAttributionStore.hasColumn(conn, "account", "banned");
+    boolean hasCharTable = L004GuildScoreAttributionStore.hasTable(conn, "game_character");
     String activeJoin = buildActiveCharacterFilterJoin("src", hasChars, hasAccounts);
-    String nameExpr = hasChars ? "COALESCE(ch.name, '')" : "''";
+    String nameExpr = resolveMemberNameExpr(hasChars, hasCharTable);
     String sql =
         "SELECT src.character_id, " + nameExpr + " AS character_name, "
             + "SUM(src.score) AS score, MAX(src.stage_cleared) AS stage_cleared, "
@@ -207,8 +266,11 @@ public final class L004GuildRankQueryService {
 
   private static String buildGuildBaseSql(Connection conn, ScoreSourcePlan plan) throws SQLException {
     boolean hasMembers = L004GuildScoreAttributionStore.hasTable(conn, "guild_member");
-    boolean hasChars = L004GuildScoreAttributionStore.hasTable(conn, "game_character");
-    boolean hasAccounts = L004GuildScoreAttributionStore.hasTable(conn, "account");
+    boolean hasChars = L004GuildScoreAttributionStore.hasTable(conn, "game_character")
+        && L004GuildScoreAttributionStore.hasColumn(conn, "game_character", "delete_at");
+    boolean hasAccounts = hasChars
+        && L004GuildScoreAttributionStore.hasTable(conn, "account")
+        && L004GuildScoreAttributionStore.hasColumn(conn, "account", "banned");
     String scoreJoin = "";
     String scoreCol = "0";
     String achievedCol = "0";
@@ -283,6 +345,17 @@ public final class L004GuildRankQueryService {
         rs.getLong(5),
         rs.getLong(6),
         rs.getInt(7));
+  }
+
+  private static String resolveMemberNameExpr(boolean hasChars, boolean hasCharTable) {
+    if (hasChars) {
+      return "COALESCE(ch.name, '')";
+    }
+    if (hasCharTable) {
+      return "(SELECT COALESCE(ch2.name, '') FROM game_character ch2"
+          + " WHERE ch2.id = src.character_id LIMIT 1)";
+    }
+    return "''";
   }
 
   private static String nonNull(String value) {

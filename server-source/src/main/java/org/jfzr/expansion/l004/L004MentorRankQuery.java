@@ -1,5 +1,5 @@
 // 【模块职责】实现师徒榜(0x1E48)完整分页体解析、SQL LIMIT/OFFSET 下推分页列表与本人排名只读查询。
-// 【上游入口与下游输出】供 L004RankingRouter 或榜单服务调用；读取 p12_mentor_binding/p12_mentor_registration/game_character，输出分页列表与本人名次。
+// 【上游入口与下游输出】供 L004RankRouter 或榜单服务调用；读取 p12_mentor_binding/p12_mentor_registration/game_character，输出分页列表与本人名次。
 // 【线程模型与不变量】所有查询严格只读并检查表存在性；单次分页返回行数<=MAX_PAGE_SIZE，不再退化为仅返回本人单行。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更师徒积分排序规则后运行 L004PaginationDosDefenseTest 核验翻页与本人名次一致性。
 package org.jfzr.expansion.l004;

@@ -11,6 +11,8 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l004.L004PageGuard.L004PageRequest;
+import org.jfzr.expansion.l004.L004PageGuard.PageWindow;
 
 public final class L004MentorRankQueryService {
   private static final int MAX_LIMIT = 100;
@@ -45,6 +47,32 @@ public final class L004MentorRankQueryService {
       return executeTopQuery(conn, sql, safeLimit);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query L004 mentor leaderboard", failure);
+    }
+  }
+
+  /** 0x1E48：分页查询有效导师，结合封禁/删角过滤与 L004PageGuard SQL LIMIT/OFFSET 防 DoS 下推。 */
+  public static List<MentorRankRow> queryMentorRankPage(
+      P12WaveStateDao dao, L004PageRequest request) {
+    if (dao == null) {
+      return List.of();
+    }
+    try (Connection conn = dao.database().open()) {
+      String mentorTable = resolveMentorTable(conn);
+      if (mentorTable == null || !hasIdentityTables(conn)) {
+        return List.of();
+      }
+      long totalCount = countValidMentors(conn, mentorTable);
+      if (totalCount <= 0L) {
+        return List.of();
+      }
+      PageWindow window = L004PageGuard.resolve(request, totalCount);
+      boolean hasPoints = L004GuildScoreAttributionStore.hasColumn(conn, mentorTable, "milestone_points");
+      String sql = buildMentorAggregateSql(mentorTable, hasPoints)
+          + " ORDER BY graduated_count DESC, active_count DESC, achieved_at ASC, b.mentor_id ASC"
+          + " LIMIT ? OFFSET ?";
+      return executePagedQuery(conn, sql, window);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to query paginated L004 mentor leaderboard", failure);
     }
   }
 
@@ -111,6 +139,41 @@ public final class L004MentorRankQueryService {
       ps.setInt(1, limit);
       try (ResultSet rs = ps.executeQuery()) {
         int rank = 1;
+        while (rs.next()) {
+          rows.add(new MentorRankRow(
+              rank++,
+              rs.getLong(1),
+              nonNull(rs.getString(2)),
+              rs.getLong(3),
+              rs.getInt(4),
+              rs.getInt(5),
+              rs.getLong(6)));
+        }
+      }
+    }
+    return List.copyOf(rows);
+  }
+
+  private static long countValidMentors(Connection conn, String mentorTable) throws SQLException {
+    String sql = "SELECT COUNT(DISTINCT b.mentor_id) FROM " + mentorTable + " b "
+        + "INNER JOIN game_character c ON c.id = b.mentor_id "
+        + "INNER JOIN account a ON a.id = c.account_id "
+        + "WHERE b.status IN ('ACTIVE', 'GRADUATED') "
+        + "AND c.delete_at IS NULL AND a.banned = 0";
+    try (PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  private static List<MentorRankRow> executePagedQuery(
+      Connection conn, String sql, PageWindow window) throws SQLException {
+    List<MentorRankRow> rows = new ArrayList<>(window.pageSize());
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, window.pageSize());
+      ps.setLong(2, window.offset());
+      try (ResultSet rs = ps.executeQuery()) {
+        int rank = window.rankStart();
         while (rs.next()) {
           rows.add(new MentorRankRow(
               rank++,

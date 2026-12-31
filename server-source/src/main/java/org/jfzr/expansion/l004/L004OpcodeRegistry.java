@@ -1,5 +1,5 @@
 /* 【模块职责】登记 L004 6 条冷门 RankSystem 双哈希协议与 0x08EA 推送元数据，并执行启动期 OpcodeHash 自检。
- * 【上游入口与下游输出】L004RankRouter_PR984 与 L004WireCodec_PR984 查表解析 C2S/S2C 路由与 0xE727 冲突隔离规则。
+ * 【上游入口与下游输出】L004RankRouter 与 L004WireCodec 查表解析 C2S/S2C 路由与 0xE727 冲突隔离规则。
  * 【线程模型与不变量】静态初始化期完成全部 6+1 协议哈希校验并构建只读 O(1) 查找表，运行期无可变状态。
  * 【安全修改指南（供人类与轻量 AI 阅读）】禁止改写 OpcodeHash 算法或既有 opcodes.csv 映射；修改后运行 L004ProtocolWireTest。
  */
