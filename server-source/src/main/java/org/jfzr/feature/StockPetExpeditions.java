@@ -189,12 +189,15 @@ public final class StockPetExpeditions {
     if (repeatFactor < 0) {
       throw new IllegalArgumentException("invalid repeat factor");
     }
-    return new Catalog(
-        Map.copyOf(areas),
-        Map.copyOf(rewards),
-        field(rules, "ReceiveSpecialRewardNeedItem"),
-        costs(child(rules, "ReceiveSpecialRewardNeedItemCount")),
-        repeatFactor);
+    Catalog catalog =
+        new Catalog(
+            Map.copyOf(areas),
+            Map.copyOf(rewards),
+            field(rules, "ReceiveSpecialRewardNeedItem"),
+            costs(child(rules, "ReceiveSpecialRewardNeedItemCount")),
+            repeatFactor);
+    StockPetInspector.validate(catalog);
+    return catalog;
   }
 
   private static int integer(Element e, String name) {
