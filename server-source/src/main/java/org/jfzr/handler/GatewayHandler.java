@@ -385,8 +385,11 @@ public final class GatewayHandler
     }
   }
 
-  private static boolean isSessionActiveForLogOn(Session clientSession) {
-    if (clientSession == null || clientSession.isRevoked()) {
+  static boolean isSessionActiveForLogOn(Session clientSession) {
+    if (clientSession == null
+        || clientSession.isRevoked()
+        || clientSession.shutdownRequested()
+        || !clientSession.account().isEmpty()) {
       return false;
     }
     Channel channel = clientSession.channel();

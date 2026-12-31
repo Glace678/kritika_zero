@@ -7,6 +7,7 @@ package org.jfzr.handler;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -62,6 +63,7 @@ public final class GatewayDualBanRecheckRegression {
       testScenarioCAllowSwitchAndSessionGatewayRouterGuards(ctx, db);
       testScenarioDAccountLevelRevocationApis();
       testNormalUnbannedLoginAndSwitchFlow(ctx);
+      testIsSessionActiveForLogOnGuards(ctx);
       System.out.println("GATEWAY_DUAL_BAN_RECHECK_REGRESSION PASS assertions=" + assertions);
     } finally {
       if (ctx != null) {
@@ -190,6 +192,7 @@ public final class GatewayDualBanRecheckRegression {
       ctx.sessions().add(gw);
       try {
         gateway.onPacket(gw, buildLogonPacket("DbBanGateway01", "StrongPass#2026"));
+        awaitGatewayLogon(ch, gw);
         check(!gw.isRevoked() && ch.isOpen(), "Scenario B: logon succeeds before ban op=" + opcode);
         drainOutbound(ch);
 
@@ -210,6 +213,7 @@ public final class GatewayDualBanRecheckRegression {
         setAccountBanned(db, "DbBanGateway01", false);
       }
     }
+    gateway.close();
   }
 
   private static void testScenarioCAllowSwitchAndSessionGatewayRouterGuards(
@@ -336,7 +340,7 @@ public final class GatewayDualBanRecheckRegression {
     }
   }
 
-  private static void testNormalUnbannedLoginAndSwitchFlow(GameContext ctx) {
+  private static void testNormalUnbannedLoginAndSwitchFlow(GameContext ctx) throws Exception {
     GatewayHandler gateway = new GatewayHandler(ctx);
     GameHandler game = new GameHandler(ctx);
     EmbeddedChannel gwCh = new EmbeddedChannel();
@@ -347,6 +351,7 @@ public final class GatewayDualBanRecheckRegression {
     ctx.sessions().add(gameSession);
     try {
       gateway.onPacket(gwSession, buildLogonPacket("NormalPlayer01", "StrongPass#2026"));
+      awaitGatewayLogon(gwCh, gwSession);
       check(!gwSession.isRevoked() && gwCh.isOpen(), "Normal flow: logon succeeds");
       drainOutbound(gwCh);
 
@@ -369,9 +374,22 @@ public final class GatewayDualBanRecheckRegression {
       ctx.sessions().remove(gwSession);
       ctx.sessions().remove(gameSession);
       game.onDisconnect(gameSession);
+      gateway.close();
       gwCh.finishAndReleaseAll();
       gameCh.finishAndReleaseAll();
     }
+  }
+
+  private static void awaitGatewayLogon(EmbeddedChannel ch, Session session) throws Exception {
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline) {
+      ch.runPendingTasks();
+      if (!session.account().isEmpty() || session.isRevoked() || !ch.isOpen()) {
+        return;
+      }
+      Thread.sleep(10L);
+    }
+    ch.runPendingTasks();
   }
 
   private static void setAccountBanned(Database db, String login, boolean banned) throws Exception {
@@ -440,5 +458,59 @@ public final class GatewayDualBanRecheckRegression {
       count++;
     }
     return count;
+  }
+
+  private static void testIsSessionActiveForLogOnGuards(GameContext ctx) throws Exception {
+    EmbeddedChannel chFresh = new EmbeddedChannel();
+    EmbeddedChannel chShutdown = new EmbeddedChannel();
+    EmbeddedChannel chBound = new EmbeddedChannel();
+    try {
+      Session fresh = new Session("gw-guard-fresh", chFresh, Stage.GATEWAY);
+      check(
+          GatewayHandler.isSessionActiveForLogOn(fresh),
+          "Guard: active unrevoked unbound gateway session passes isSessionActiveForLogOn");
+
+      Session shuttingDown = new Session("gw-guard-shutdown", chShutdown, Stage.GATEWAY);
+      shuttingDown.shutdownRequested(true);
+      check(
+          !GatewayHandler.isSessionActiveForLogOn(shuttingDown),
+          "Guard: shutdownRequested=true must fail isSessionActiveForLogOn");
+
+      Session alreadyBound = new Session("gw-guard-bound", chBound, Stage.GATEWAY);
+      alreadyBound.account("NormalPlayer01");
+      check(
+          !GatewayHandler.isSessionActiveForLogOn(alreadyBound),
+          "Guard: non-empty account() must fail isSessionActiveForLogOn");
+
+      GatewayHandler gateway = new GatewayHandler(ctx);
+      try {
+        Method completeMethod =
+            GatewayHandler.class.getDeclaredMethod(
+                "completeAuthenticatedLogOn", Session.class, String.class, String.class, long.class);
+        completeMethod.setAccessible(true);
+
+        completeMethod.invoke(gateway, shuttingDown, "NormalPlayer01", "NormalPlayer01", 1004L);
+        check(
+            shuttingDown.account().isEmpty(),
+            "Guard: completeAuthenticatedLogOn aborts when shutdownRequested=true");
+        check(
+            drainOutbound(chShutdown) == 0,
+            "Guard: completeAuthenticatedLogOn emits no frames when shutdownRequested=true");
+
+        completeMethod.invoke(gateway, alreadyBound, "OtherAccount", "OtherAccount", 1001L);
+        check(
+            "NormalPlayer01".equals(alreadyBound.account()),
+            "Guard: completeAuthenticatedLogOn does not overwrite existing account binding");
+        check(
+            drainOutbound(chBound) == 0,
+            "Guard: completeAuthenticatedLogOn emits no frames when account already bound");
+      } finally {
+        gateway.close();
+      }
+    } finally {
+      chFresh.finishAndReleaseAll();
+      chShutdown.finishAndReleaseAll();
+      chBound.finishAndReleaseAll();
+    }
   }
 }

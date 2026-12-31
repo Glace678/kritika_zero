@@ -8,6 +8,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
@@ -80,6 +82,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   static final long AUDIT_LOG_WINDOW_MS =
       Math.max(0L, Long.getLong("jfzr.audit.logWindowMs", 5000L));
   private static final int MAX_TRACKED_AUDIT_OPCODES = 256;
+  static final int MAX_PENDING_HANDOVER_PACKETS = 16;
   static final String MAX_CONSECUTIVE_ROUTE_FAILURES_PROP =
       "jfzr.game.maxConsecutiveRouteFailures";
   private static final int DEFAULT_MAX_CONSECUTIVE_ROUTE_FAILURES = 5;
@@ -102,6 +105,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter nonOwnerLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter pendingHandoverOverflowLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   static final int NOTICE_LIST_TAG = 960289610;
   static final int QUEST_STATE_FIELD_TAG = 57287;
   static final int QUEST_STATE_CONTAINER_TAG = 52878;
@@ -119,6 +124,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private final ConcurrentHashMap<String, AtomicInteger> consecutiveRouteFailures =
       new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Session> pendingHandovers = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Session, Deque<Packet>> pendingHandoverPackets =
+      new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Set<Session>> drainingByAccount = new ConcurrentHashMap<>();
   private final Object[] accountLocks = createAccountLocks(64);
 
@@ -178,23 +185,90 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (!claimAccountSession(clientSession, packet)) {
         return;
       }
-      try {
-        this.ctx.observeReturneeLogin(clientSession);
-      } catch (RuntimeException failure) {
-        log.warn(
-            "[Game] returnee login observation failed session={} account={}",
-            sessionId(clientSession),
-            sessionAccount(clientSession),
-            failure);
-        clientSession.revoke();
-        closeChannelQuietly(clientSession);
+      if (!observeReturneeLoginOrRollback(
+          SessionManager.accountKey(clientSession.account()), clientSession)) {
         return;
       }
+    } else if (handlePendingHandoverPacket(clientSession, packet)) {
+      return;
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
       return;
     }
     dispatchPacketInBatch(clientSession, packet);
+  }
+
+  private boolean handlePendingHandoverPacket(Session clientSession, Packet packet) {
+    if (this.pendingHandovers.isEmpty()) {
+      return false;
+    }
+    String accountKey = SessionManager.accountKey(clientSession.account());
+    if (accountKey.isEmpty() || this.pendingHandovers.get(accountKey) != clientSession) {
+      return false;
+    }
+    if (packet.opcode() == OP_SWITCH_CHANNEL) {
+      abortPendingHandover(accountKey, clientSession);
+      return true;
+    }
+    boolean overflow = false;
+    synchronized (accountLock(accountKey)) {
+      if (this.pendingHandovers.get(accountKey) != clientSession) {
+        if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
+          closeChannelQuietly(clientSession);
+          return true;
+        }
+        return false;
+      }
+      Deque<Packet> queued =
+          this.pendingHandoverPackets.computeIfAbsent(
+              clientSession, ignored -> new ArrayDeque<>());
+      if (queued.size() >= MAX_PENDING_HANDOVER_PACKETS) {
+        overflow = true;
+      } else {
+        queued.addLast(packet);
+        return true;
+      }
+    }
+    if (overflow) {
+      if (this.pendingHandoverOverflowLogLimiter.tryAcquire(
+          packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+        log.warn(
+            "[Game] pending handover packet buffer overflow op={} session={} account={} limit={}",
+            packet.opcodeHex(),
+            sessionId(clientSession),
+            sessionAccount(clientSession),
+            MAX_PENDING_HANDOVER_PACKETS);
+      }
+      abortPendingHandover(accountKey, clientSession);
+    }
+    return true;
+  }
+
+  private boolean observeReturneeLoginOrRollback(String accountKey, Session session) {
+    try {
+      this.ctx.observeReturneeLogin(session);
+      return true;
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] returnee login observation failed session={} account={}",
+          sessionId(session),
+          sessionAccount(session),
+          failure);
+      rollbackRegisteredSession(accountKey, session);
+      return false;
+    }
+  }
+
+  private void rollbackRegisteredSession(String accountKey, Session session) {
+    synchronized (accountLock(accountKey)) {
+      this.activeGameSessions.remove(accountKey, session);
+      this.pendingHandovers.remove(accountKey, session);
+      this.pendingHandoverPackets.remove(session);
+      this.ctx.sessions().releaseAccountOwnership(session);
+    }
+    session.revoke();
+    closeChannelQuietly(session);
   }
 
   private void dispatchPacketInBatch(Session clientSession, Packet packet) {
@@ -321,6 +395,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         completeOwnershipRegistration(accountKey, clientSession, syncEvicted);
       } else {
         this.pendingHandovers.put(accountKey, clientSession);
+        if (clientSession.channel() != null) {
+          clientSession.channel().config().setAutoRead(false);
+        }
       }
       this.ctx.loginFrames().revokeSwitchTickets(account);
     }
@@ -392,7 +469,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           "remove_pending_handover",
           accountKey,
           oldSession,
-          () -> this.pendingHandovers.remove(accountKey, oldSession));
+          () -> {
+            this.pendingHandovers.remove(accountKey, oldSession);
+            this.pendingHandoverPackets.remove(oldSession);
+          });
       runEvictStep(
           "release_ownership",
           accountKey,
@@ -470,7 +550,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   private void scheduleFinishHandover(String account, Session newSession, Packet switchPacket) {
-    if (newSession.isRevoked() || !isChannelActive(newSession)) {
+    if (newSession.isRevoked() || newSession.shutdownRequested() || !isChannelActive(newSession)) {
       abortPendingHandover(account, newSession);
       return;
     }
@@ -492,9 +572,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   private void finishHandoverOnNewLoop(String account, Session newSession, Packet switchPacket) {
     Set<Session> displacedSessions = new LinkedHashSet<>();
+    Deque<Packet> buffered;
     boolean activated = false;
     synchronized (accountLock(account)) {
+      buffered = this.pendingHandoverPackets.remove(newSession);
       if (!newSession.isRevoked()
+          && !newSession.shutdownRequested()
           && this.pendingHandovers.get(account) == newSession
           && isChannelActive(newSession)) {
         completeOwnershipRegistration(account, newSession, displacedSessions);
@@ -509,13 +592,37 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return;
     }
     closeEvictedSessions(account, newSession, displacedSessions);
-    this.ctx.observeReturneeLogin(newSession);
-    dispatchPacketInBatch(newSession, switchPacket);
+    if (!observeReturneeLoginOrRollback(account, newSession)) {
+      return;
+    }
+    try {
+      dispatchPacketInBatch(newSession, switchPacket);
+      replayPendingHandoverPackets(newSession, buffered);
+    } finally {
+      if (!newSession.isRevoked()
+          && !newSession.shutdownRequested()
+          && isChannelActive(newSession)) {
+        newSession.channel().config().setAutoRead(true);
+      }
+    }
+  }
+
+  private void replayPendingHandoverPackets(Session session, Deque<Packet> buffered) {
+    if (buffered == null || buffered.isEmpty()) {
+      return;
+    }
+    for (Packet queuedPacket : buffered) {
+      if (session.isRevoked() || session.shutdownRequested() || !isChannelActive(session)) {
+        break;
+      }
+      dispatchPacketInBatch(session, queuedPacket);
+    }
   }
 
   private void abortPendingHandover(String account, Session newSession) {
     synchronized (accountLock(account)) {
       this.pendingHandovers.remove(account, newSession);
+      this.pendingHandoverPackets.remove(newSession);
     }
     newSession.revoke();
     closeChannelQuietly(newSession);
@@ -1291,6 +1398,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       SessionGatewayRouter.onDisconnect(this, null, false);
       return;
     }
+    this.pendingHandoverPackets.remove(session);
     String accountKey = SessionManager.accountKey(session.account());
     if (accountKey.isEmpty()) {
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
@@ -1299,6 +1407,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     }
     synchronized (accountLock(accountKey)) {
       this.pendingHandovers.remove(accountKey, session);
+      this.pendingHandoverPackets.remove(session);
       boolean removedActive = this.activeGameSessions.remove(accountKey, session);
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
       boolean shouldCleanSharedState = owned && session.tryMarkSharedStateCleaned();
