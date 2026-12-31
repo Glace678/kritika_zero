@@ -1693,16 +1693,18 @@ public final class PvpMatchService {
       Connection conn, int roomSerial, int winnerId, int loserId, boolean draw, long now)
       throws SQLException {
     PvpMatchStore.TournamentMatch match = PvpMatchStore.findFinalsMatchByRoom(conn, roomSerial);
-    if (match == null) {
+    if (match == null || "SETTLED".equals(match.state())) {
       return;
     }
     if (draw) {
       try (PreparedStatement ps = conn.prepareStatement(
           "UPDATE pvp_tournament_match SET room_serial=0, state='PENDING', updated_at=? "
-              + "WHERE match_id=?")) {
+              + "WHERE match_id=? AND state<>'SETTLED'")) {
         ps.setLong(1, now);
         ps.setLong(2, match.matchId());
-        ps.executeUpdate();
+        if (ps.executeUpdate() == 0) {
+          return;
+        }
       }
       PvpMatchStore.setTournamentRoomSerial(conn, match.seasonId(), match.redCharacterId(), 0, now);
       PvpMatchStore.setTournamentRoomSerial(conn, match.seasonId(), match.blueCharacterId(), 0, now);
@@ -1713,14 +1715,16 @@ public final class PvpMatchService {
     try (PreparedStatement ps = conn.prepareStatement(
         "UPDATE pvp_tournament_match SET winner_character_id=?, winner_player_name=?, "
             + "red_wins=red_wins+?, blue_wins=blue_wins+?, state='SETTLED', updated_at=? "
-            + "WHERE match_id=?")) {
+            + "WHERE match_id=? AND state<>'SETTLED'")) {
       ps.setInt(1, winnerId);
       ps.setString(2, winnerName);
       ps.setInt(3, redWon ? 1 : 0);
       ps.setInt(4, redWon ? 0 : 1);
       ps.setLong(5, now);
       ps.setLong(6, match.matchId());
-      ps.executeUpdate();
+      if (ps.executeUpdate() == 0) {
+        return;
+      }
     }
     int activeContenders = countQualifiedFinalists(conn, match.seasonId());
     int loserRank = Math.max(2, activeContenders);
