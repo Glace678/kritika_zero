@@ -1,7 +1,7 @@
-// 【模块职责】串联单击封顶、命中频率去重与 5 秒滑动窗口 DPS 限流的世界 Boss 伤害风控网关。
-// 【上游入口与下游输出】接入伤害请求前只读调用 CombatConsistencyValidator 与 HitFeedbackValidator，放行后调用 WorldBossService.recordDamage。
+// 【模块职责】串联单击封顶、命中频率去重与 5 秒滑动窗口 DPS 限流的世界 Boss 伤害风控网关（对外统一接线请使用 L017WorldBossCombatPipeline）。
+// 【上游入口与下游输出】供 L017WorldBossCombatPipeline 通过 evaluate 执行前置风控；历史直写入口 guardAndRecordDamage 仅保留向后兼容。
 // 【线程模型与不变量】按角色隔离命中与 DPS 状态，统计与审计有界同步；缺失属性或非有限数值一律 fail-closed 拒绝。
-// 【安全修改指南（供人类与轻量 AI 阅读）】禁止绕过校验直接扣血或吞错放行；修改后运行 build.py 与 L017AntiOneShotTest。
+// 【安全修改指南（供人类与轻量 AI 阅读）】禁止绕过校验直接扣血或吞错放行；修改后运行 build.py、L017AntiOneShotTest 与 L017CombatPipelineEndToEndTest。
 
 package org.jfzr.expansion.l017;
 

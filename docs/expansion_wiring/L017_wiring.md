@@ -1,4 +1,40 @@
-# L017 世界 Boss 伤害风控网关接线说明
+# L017 唯一权威世界 Boss 战斗伤害流水线接线说明（`L017WorldBossCombatPipeline`）
+
+> **重要收口说明**：`org.jfzr.expansion.l017.L017WorldBossCombatPipeline` 是 L017 世界 Boss 战斗伤害的**唯一对外权威接线入口**。
+> 原先分散的 `L017CombatDamageBridge.submitDamage`、`L017WorldBossDamageGuard.guardAndRecordDamage` 与 `L017AtomicFinisherArbiter.recordDamageAndArbitrate` 均为内部组件或历史兼容入口，集成窗口**禁止**直接挂接旧分支，以免绕过风控、CAS 尾刀仲裁或终态快照冻结。
+
+## 统一流水线执行顺序
+每一笔世界 Boss 伤害经 `L017WorldBossCombatPipeline.submitDamage(request)` 严格按以下顺序执行：
+1. **风控网关（`L017WorldBossDamageGuard.evaluate`）**：输入 fail-closed 校验、`HitFeedbackValidator` 普攻 100ms 频控（含 `castId=0`）与技能段重放去重、`CombatConsistencyValidator` 公式封顶与 Boss 血量占比安全阀、5 秒 `L017DpsWindowTracker` 滑动窗口 DPS 限流。被拒绝伤害零落库。
+2. **原子扣血与 CAS 唯一尾刀仲裁（`L017AtomicFinisherArbiter.recordDamageAndArbitrate`）**：在 `WriteTxn.withFiveSecondWait` 5 秒忙等待事务内完成条件守卫扣血与内存 CAS + `l017_wb_finisher_claims` 主键双保险尾刀仲裁；提交后严格触发 1 次 `GloryBroadcastHook`。
+3. **狂暴阶段与限频血量广播（`L017EnragePhaseTracker` + `L017WorldBossLifecycleEngine`）**：按 70%/40%/15% 单调递增推进狂暴阶段，按 `UpdateInterval` 节流推送共享血量（首推、狂暴跃迁、终态穿透节流必推）。
+4. **终态自动冻结排位快照（`L017RankSnapshotStore.freezeSnapshot`）**：进入 `KILLED` 或 `ESCAPED` 终态（含击杀、超时命中或 `tick` 超时）时，自动使用基于 `L017AntiLeechEligibilityGate` 构建的反划水过滤策略幂等冻结不可变个人与公会排位快照。
+
+## 单一 1 行伤害挂钩与心跳挂钩
+1. **单一 1 行战斗伤害挂钩**（在世界 Boss 场景伤害结算处调用）：
+```java
+L017WorldBossCombatPipeline.PipelineResult wbResult = l017CombatPipeline.submitDamage(damageRequest);
+```
+2. **周期心跳挂钩**（在服务端定时器中推进状态机，并在超时逃逸时自动冻结排位快照）：
+```java
+L017WorldBossLifecycleEngine.LifecycleSnapshot wbSnap = l017CombatPipeline.tick(now, onlinePlayerCount);
+```
+
+## 全链路端到端验证命令
+```bash
+JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+javac --release 21 -encoding UTF-8 -sourcepath server-source/src/test/java \
+  -cp "server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)" \
+  -d /tmp/l017-e2e-tc \
+  server-source/src/test/java/org/jfzr/expansion/L017CombatPipelineEndToEndTest.java
+LC_ALL=C.UTF-8 java -Xmx512m \
+  -cp "/tmp/l017-e2e-tc:server-source/build/server.jar:$(echo app/lib/*.jar | tr ' ' :)" \
+  org.jfzr.expansion.L017CombatPipelineEndToEndTest
+```
+
+---
+
+# L017 世界 Boss 伤害风控网关接线说明（内部组件参考）
 
 ## 1. 模块定位与文件边界
 - **新增业务文件**：
