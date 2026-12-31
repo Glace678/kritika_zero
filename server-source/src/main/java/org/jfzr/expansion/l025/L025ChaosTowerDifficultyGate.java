@@ -169,7 +169,7 @@ public final class L025ChaosTowerDifficultyGate {
 
     int maxUnlocked = loadMaxUnlockedDifficulty(db, characterId, configured);
     int persisted = loadProgressionLevel(db, characterId, STATE_KEY_SELECTED);
-    int resolved = resolveTargetDifficulty(requestedDifficulty, persisted);
+    int resolved = resolveTargetDifficulty(requestedDifficulty, persisted, configured, maxUnlocked);
     authorizeResolvedTier(characterId, requestedDifficulty, persisted, resolved, configured, maxUnlocked);
 
     ChaosTower tower = ChaosTower.create(db, resourceRoot, characterId, resolved, rng);
@@ -223,12 +223,21 @@ public final class L025ChaosTowerDifficultyGate {
     }
   }
 
-  private static int resolveTargetDifficulty(int requestedDifficulty, int persistedSelection) {
+  private static int resolveTargetDifficulty(
+      int requestedDifficulty,
+      int persistedSelection,
+      NavigableSet<Integer> configured,
+      int maxUnlocked) {
     boolean defaultRequest = requestedDifficulty == 0 || requestedDifficulty == 1;
-    if (defaultRequest && persistedSelection > 0) {
+    if (!defaultRequest) {
+      return requestedDifficulty;
+    }
+    if (persistedSelection > 0
+        && configured.contains(persistedSelection)
+        && persistedSelection <= maxUnlocked) {
       return persistedSelection;
     }
-    return requestedDifficulty;
+    return configured.first();
   }
 
   private static void authorizeResolvedTier(
