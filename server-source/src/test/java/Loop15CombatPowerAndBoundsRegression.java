@@ -60,6 +60,43 @@ public final class Loop15CombatPowerAndBoundsRegression {
           Math.abs(authoritative - 31860.0F) < 0.01F,
           "expected authoritative combat power 31860.0, got " + authoritative);
 
+      // 合法零攻击角色：rawTotal == 0.0 时 clamped 为 false，权威计算应返回 0.0F
+      Map<String, Double> zeroAttackStats = new HashMap<>(stats);
+      zeroAttackStats.put("AttackPower", 0.0);
+      var zeroBreakdown = calc.calculateBreakdown("WARRIOR", 70, zeroAttackStats);
+      check(!zeroBreakdown.usedFallback(), "zero attack breakdown must report usedFallback=false");
+      check(!zeroBreakdown.clamped(), "zero attack breakdown must report clamped=false");
+      check(
+          calc.calculateAuthoritative("WARRIOR", 70, zeroAttackStats) == 0.0F,
+          "zero attack authoritative combat power must return 0.0F");
+
+      // 溢出钳位场景：rawTotal > Float.MAX_VALUE 时 clamped 为 true，权威入口必须严格拒绝
+      Map<String, Double> overflowStats = new HashMap<>(stats);
+      overflowStats.put("AttackPower", 1.0E38);
+      overflowStats.put("AttackSpeed", 100.0);
+      var overflowBreakdown = calc.calculateBreakdown("WARRIOR", 70, overflowStats);
+      check(!overflowBreakdown.usedFallback(), "overflow breakdown must report usedFallback=false");
+      check(overflowBreakdown.clamped(), "overflow breakdown must report clamped=true");
+      check(
+          overflowBreakdown.totalCombatPower() == Float.MAX_VALUE,
+          "overflow breakdown totalCombatPower must be clamped to Float.MAX_VALUE");
+      expectIllegalState(
+          () -> calc.calculateAuthoritative("WARRIOR", 70, overflowStats),
+          "clamped",
+          "clamped overflow must reject calculateAuthoritative");
+      expectIllegalState(
+          () -> calc.calculateAuthoritative("WARRIOR", 70, overflowStats),
+          "classId=WARRIOR, level=70",
+          "clamped overflow exception must carry classId and level context");
+      expectIllegalState(
+          () -> calc.calculateAuthoritative("WARRIOR", 70, overflowStats),
+          String.valueOf(Float.MAX_VALUE),
+          "clamped overflow exception must carry clamped total context");
+      // 非权威展示入口 calculate() 保持原钳位行为不受影响
+      check(
+          calc.calculate("WARRIOR", 70, overflowStats) == Float.MAX_VALUE,
+          "non-authoritative calculate() must preserve clamped Float.MAX_VALUE display fallback");
+
       expectIllegalState(
           () -> calc.calculateAuthoritative("UNKNOWN_CLASS", 70, stats),
           "missing_class_info:UNKNOWN_CLASS",
