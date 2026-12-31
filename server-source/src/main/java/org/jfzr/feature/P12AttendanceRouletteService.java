@@ -185,9 +185,19 @@ public final class P12AttendanceRouletteService {
     }
   }
 
+  private static String normalizeEventId(String eventId) {
+    return eventId == null || eventId.isBlank() ? DEFAULT_EVENT_ID : eventId.trim();
+  }
+
   public static String eventKey(String eventId) {
-    String normalized = eventId == null || eventId.isBlank() ? DEFAULT_EVENT_ID : eventId.trim();
-    return EVENT_KEY_PREFIX + normalized;
+    return EVENT_KEY_PREFIX + normalizeEventId(eventId);
+  }
+
+  public static String progressKeyForEvent(String eventId) {
+    String normalized = normalizeEventId(eventId);
+    return DEFAULT_EVENT_ID.equals(normalized)
+        ? "continuous_attend"
+        : "continuous_attend:" + normalized;
   }
 
   public static void configureEventWindow(
@@ -233,11 +243,14 @@ public final class P12AttendanceRouletteService {
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     SocialBody.require(stateDao != null && characterId > 0 && packet != null, "invalid attendance request");
     String eventId = parseAttendanceEventId(packet);
+    long effectiveNowMillis = P12EventConfigStore.monotonicNowMillis(clock.millis());
+    if (!P12EventConfigStore.isEventActive(stateDao, eventKey(eventId), effectiveNowMillis)) {
+      throw new BusinessRejectionException("attendance roulette event is not active");
+    }
     ensureSchema(stateDao);
-    LocalDate today = DailyGrants.businessDay(clock.instant());
-    long nowMillis = clock.millis();
+    LocalDate today = DailyGrants.businessDay(Instant.ofEpochMilli(effectiveNowMillis));
     SpinOutcome outcome = stateDao.runAtomic(true, connection ->
-        executeSpinInTx(connection, characterId, eventId, today, nowMillis));
+        executeSpinInTx(connection, characterId, eventId, today, effectiveNowMillis));
     if (outcome.duplicate()) {
       throw new BusinessRejectionException("already attended today: " + eventId);
     }
@@ -261,15 +274,14 @@ public final class P12AttendanceRouletteService {
   public void playRoulette(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     validateRequest(stateDao, characterId, packet);
-    Instant now = clock.instant();
-    long nowMillis = now.toEpochMilli();
-    if (!P12EventConfigStore.isEventActive(stateDao, eventKey(DEFAULT_EVENT_ID), nowMillis)) {
+    long effectiveNowMillis = P12EventConfigStore.monotonicNowMillis(clock.instant().toEpochMilli());
+    if (!P12EventConfigStore.isEventActive(stateDao, eventKey(DEFAULT_EVENT_ID), effectiveNowMillis)) {
       throw new BusinessRejectionException("attendance roulette event is not active");
     }
     ensureSchema(stateDao);
-    LocalDate today = DailyGrants.businessDay(now);
+    LocalDate today = DailyGrants.businessDay(Instant.ofEpochMilli(effectiveNowMillis));
     SpinOutcome outcome = stateDao.runAtomic(true, connection ->
-        executeSpinInTx(connection, characterId, DEFAULT_EVENT_ID, today, nowMillis));
+        executeSpinInTx(connection, characterId, DEFAULT_EVENT_ID, today, effectiveNowMillis));
     if (outcome.duplicate()) {
       overrides.put("Result", RESULT_ALREADY_ATTENDED_TODAY);
       overrides.put("AttendRoulettePosition", outcome.roulettePosition());
@@ -341,12 +353,14 @@ public final class P12AttendanceRouletteService {
     int nextPosition = existing == null ? 1 : (existing.roulettePosition() + 1) % ROULETTE_SLOTS;
     upsertState(connection, characterId, eventId, todayKey, nextContinuous, nextTotal, nextPosition, nowMillis);
     if (TradeModels.tableExists(connection, "p12_event_progress")) {
+      String progressKey = progressKeyForEvent(eventId);
       try (PreparedStatement sync = connection.prepareStatement(
-          "INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) VALUES(?,'continuous_attend',?,?) "
+          "INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) VALUES(?,?,?,?) "
               + "ON CONFLICT(character_id,event_key) DO UPDATE SET progress_value=excluded.progress_value,updated_at=excluded.updated_at")) {
         sync.setInt(1, characterId);
-        sync.setInt(2, nextContinuous);
-        sync.setLong(3, nowMillis);
+        sync.setString(2, progressKey);
+        sync.setInt(3, nextContinuous);
+        sync.setLong(4, nowMillis);
         sync.executeUpdate();
       }
     }

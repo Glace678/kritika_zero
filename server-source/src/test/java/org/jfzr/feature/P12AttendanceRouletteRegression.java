@@ -33,6 +33,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 /** Targeted regression suite for {@link P12AttendanceRouletteService}. */
@@ -643,6 +644,7 @@ public final class P12AttendanceRouletteRegression {
         assertStockUnchanged(db, actorId, 1000, 0, "wire unconfigured");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
+        P12EventConfigStore.resetHighWaterForTesting();
       }
 
       // 2. Disabled window (enabled=false).
@@ -791,19 +793,186 @@ public final class P12AttendanceRouletteRegression {
     }
   }
 
+  private static void verifyMonotonicClockRollbackRejectsExpiredWindow(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("roulette-monotonic-rollback.db");
+    MutableClock clock = new MutableClock(LocalDate.of(2026, 7, 1), ZoneOffset.UTC);
+    P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
+    int actorRoulette = 9201;
+    int actorRegular = 9202;
+    P12EventConfigStore.resetHighWaterForTesting();
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorRoulette, 999);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO game_character(id, account_id, name, level, gold, dia) "
+                + "VALUES (" + actorRegular + ", 2, 'RegularHero', 60, 1000, 0)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long windowStart = clock.millis() - 60_000L;
+      long windowEnd = clock.millis() + 60_000L;
+      P12AttendanceRouletteService.configureEventWindow(dao, true, windowStart, windowEnd);
+      P12AttendanceRouletteService.configureEventWindow(
+          dao, P12AttendanceRouletteService.REGULAR_EVENT_ID, true, windowStart, windowEnd);
+
+      // Advance high-water mark past windowEnd (simulating server time moving past event end).
+      long pastEnd = windowEnd + 60_000L;
+      long jumped = P12EventConfigStore.monotonicNowMillis(pastEnd);
+      check(jumped >= pastEnd, "monotonic high-water advanced past window end");
+
+      // Clock is still inside [windowStart, windowEnd] (simulating clock rollback):
+      // un-attended characters must be rejected on both 0x06D8 and 0x4D29 with zero writes/DDL.
+      assertSpinRejected(service, dao, actorRoulette, "0x06D8 clock rollback past expired window");
+      boolean regularRejected = false;
+      try {
+        call(service, dao, actorRegular, P12EventSessionService.OP_EVENT_ATTENDANCE);
+      } catch (BusinessRejectionException expected) {
+        regularRejected = true;
+      }
+      check(regularRejected, "0x4D29 clock rollback past expired window throws BusinessRejectionException");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette'") == 0,
+          "clock rollback rejection creates no p12_attendance_roulette table");
+      assertStockUnchanged(db, actorRoulette, 1000, 0, "0x06D8 clock rollback");
+      assertStockUnchanged(db, actorRegular, 1000, 0, "0x4D29 clock rollback");
+    } finally {
+      P12EventConfigStore.resetHighWaterForTesting();
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyRegularAttendancePreDdlGateAndProgressKeyIsolation(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("roulette-0x4d29-gate-isolation.db");
+    MutableClock clock = new MutableClock(LocalDate.of(2026, 8, 1), ZoneOffset.UTC);
+    P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
+    int actorId = 9301;
+    P12EventConfigStore.resetHighWaterForTesting();
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE p12_event_progress("
+                + "character_id INTEGER NOT NULL,"
+                + "event_key TEXT NOT NULL,"
+                + "progress_value INTEGER NOT NULL DEFAULT 0,"
+                + "updated_at INTEGER NOT NULL DEFAULT 0,"
+                + "PRIMARY KEY(character_id, event_key))");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // 1. 0x4D29 with unconfigured window fails closed BEFORE ensureSchema (zero DDL).
+      boolean unconfiguredRejected = false;
+      try {
+        call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTENDANCE);
+      } catch (BusinessRejectionException expected) {
+        unconfiguredRejected = true;
+      }
+      check(unconfiguredRejected, "0x4D29 unconfigured window throws BusinessRejectionException");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette'") == 0,
+          "0x4D29 unconfigured rejection does not create p12_attendance_roulette");
+      check(
+          scalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p12_attendance_roulette_reward_log'") == 0,
+          "0x4D29 unconfigured rejection does not create p12_attendance_roulette_reward_log");
+      assertStockUnchanged(db, actorId, 1000, 0, "0x4D29 unconfigured window");
+
+      // 2. 0x06D8 (DEFAULT) builds a 2-day streak -> p12_event_progress('continuous_attend') = 2.
+      P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
+      P12AttendanceRouletteService.configureEventWindow(
+          dao, P12AttendanceRouletteService.REGULAR_EVENT_ID, true, 0L, 0L);
+      P12AttendanceRouletteService.configureEventWindow(dao, "EVT_CUSTOM_ATTEND", true, 0L, 0L);
+
+      Map<String, Object> day1 =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(intVal(day1, "Result") == P12AttendanceRouletteService.RESULT_OK, "isolation day1 0x06D8 ok");
+      clock.advanceDays(1);
+      Map<String, Object> day2 =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTEND_ROULETTE);
+      check(intVal(day2, "Result") == P12AttendanceRouletteService.RESULT_OK, "isolation day2 0x06D8 ok");
+      check(
+          scalarInt(
+                  db,
+                  "SELECT progress_value FROM p12_event_progress WHERE character_id="
+                      + actorId
+                      + " AND event_key='continuous_attend'")
+              == 2,
+          "0x06D8 day2 writes continuous_attend=2");
+
+      // 3. 0x4D29 (REGULAR_ATTENDANCE & custom eventId) must NOT overwrite continuous_attend=2.
+      Map<String, Object> regular =
+          call(service, dao, actorId, P12EventSessionService.OP_EVENT_ATTENDANCE);
+      check(intVal(regular, "Result") == P12AttendanceRouletteService.RESULT_OK, "isolation 0x4D29 REGULAR ok");
+
+      Map<String, Object> customOverrides = new LinkedHashMap<>();
+      boolean customHandled =
+          service.handle(
+              dao,
+              actorId,
+              P12EventSessionService.OP_EVENT_ATTENDANCE,
+              new Packet(
+                  P12EventSessionService.OP_EVENT_ATTENDANCE,
+                  RoleListBuilder.wstr("EVT_CUSTOM_ATTEND")),
+              customOverrides);
+      check(customHandled && intVal(customOverrides, "Result") == P12AttendanceRouletteService.RESULT_OK,
+          "isolation 0x4D29 custom event ok");
+
+      check(
+          scalarInt(
+                  db,
+                  "SELECT progress_value FROM p12_event_progress WHERE character_id="
+                      + actorId
+                      + " AND event_key='continuous_attend'")
+              == 2,
+          "0x4D29 does not overwrite DEFAULT continuous_attend=2");
+      check(
+          scalarInt(
+                  db,
+                  "SELECT progress_value FROM p12_event_progress WHERE character_id="
+                      + actorId
+                      + " AND event_key='continuous_attend:REGULAR_ATTENDANCE'")
+              == 1,
+          "0x4D29 writes isolated continuous_attend:REGULAR_ATTENDANCE=1");
+      check(
+          scalarInt(
+                  db,
+                  "SELECT progress_value FROM p12_event_progress WHERE character_id="
+                      + actorId
+                      + " AND event_key='continuous_attend:EVT_CUSTOM_ATTEND'")
+              == 1,
+          "0x4D29 writes isolated continuous_attend:EVT_CUSTOM_ATTEND=1");
+    } finally {
+      P12EventConfigStore.resetHighWaterForTesting();
+      deleteDbFiles(dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-attendance-roulette-");
     try {
+      P12EventConfigStore.resetHighWaterForTesting();
       verifyCoreStateMachineAndRollback(tempDir);
+      P12EventConfigStore.resetHighWaterForTesting();
       verifyStockInventoryGrantAndFullRollback(tempDir);
+      P12EventConfigStore.resetHighWaterForTesting();
       verifyWaveRouterWireRoundTrip(tempDir);
+      P12EventConfigStore.resetHighWaterForTesting();
       verifyBusinessDayBoundaryRollbackAndCorruptedDate(tempDir);
+      P12EventConfigStore.resetHighWaterForTesting();
       verifyConcurrentSameDaySpinsGrantOnce(tempDir);
+      P12EventConfigStore.resetHighWaterForTesting();
       verifyEventWindowFailClosed(tempDir);
+      P12EventConfigStore.resetHighWaterForTesting();
       verifyMissingStockAndCatalogFailClosed(tempDir);
+      P12EventConfigStore.resetHighWaterForTesting();
+      verifyMonotonicClockRollbackRejectsExpiredWindow(tempDir);
+      P12EventConfigStore.resetHighWaterForTesting();
+      verifyRegularAttendancePreDdlGateAndProgressKeyIsolation(tempDir);
       System.out.println(
           "{\"p12AttendanceRouletteAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
+      P12EventConfigStore.resetHighWaterForTesting();
       Files.deleteIfExists(tempDir);
     }
   }
