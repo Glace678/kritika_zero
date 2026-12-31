@@ -59,6 +59,17 @@ final class WaveStateSchema {
       }
       ensureEscrowDiaColumns(connection, statement);
       ensureGuildCompetitionColumns(connection, statement);
+      ensureBattlePassSeasonColumns(connection, statement);
+    }
+  }
+
+  private static void ensureBattlePassSeasonColumns(Connection connection, Statement statement)
+      throws SQLException {
+    if (!TradeModels.columnExists(connection, "battle_pass_season", "started_at")) {
+      statement.execute("ALTER TABLE battle_pass_season ADD COLUMN started_at INTEGER");
+    }
+    if (!TradeModels.columnExists(connection, "battle_pass_season", "ends_at")) {
+      statement.execute("ALTER TABLE battle_pass_season ADD COLUMN ends_at INTEGER");
     }
   }
 
@@ -205,6 +216,8 @@ final class WaveStateSchema {
         + "active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),"
         + "max_step INTEGER NOT NULL DEFAULT 1000 CHECK(max_step >= 1),"
         + "max_grade INTEGER NOT NULL DEFAULT 10 CHECK(max_grade >= 1),"
+        + "started_at INTEGER,"
+        + "ends_at INTEGER,"
         + "updated_at INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS battle_pass_progress ("
         + "character_id INTEGER NOT NULL,"

@@ -124,14 +124,21 @@ final class P12CashShop {
     return new P12EntitlementTransactions.QuotaRule("period_package:" + oidProduct, 0, true);
   }
 
+  private record BattlePassSeasonWindow(String seasonId, long expiryMillis) {}
+
   static String entitlementKeyForOpcode(int opcode, long oidProduct) {
+    return entitlementKeyForOpcode(opcode, oidProduct, BattlePassRewardService.DEFAULT_SEASON);
+  }
+
+  static String entitlementKeyForOpcode(int opcode, long oidProduct, String seasonId) {
     return switch (opcode) {
       case OP_CASHSHOP_ADD_PLAYER_SLOT -> "premium_player_slot";
       case OP_CASHSHOP_EXPAND_AVATAR_QS -> "avatar_quickslot_expand";
       case OP_CASHSHOP_EXPAND_SOUL -> "soul_capacity_expand";
       case OP_CASHSHOP_BUY_CUSTOM ->
           oidProduct > 0L ? "custom_package:" + oidProduct : "custom_package";
-      case OP_CASHSHOP_BUY_BATTLE_PASS -> "battle_pass:" + oidProduct;
+      case OP_CASHSHOP_BUY_BATTLE_PASS ->
+          BattlePassRewardService.entitlementKey(seasonId, oidProduct);
       case OP_CASHSHOP_PERIOD_PKG -> "period_package:" + oidProduct;
       default -> "entitlement_" + Integer.toHexString(opcode);
     };
@@ -1062,6 +1069,23 @@ final class P12CashShop {
     overrides.put("OidProduct", (int) productId);
     markWalletSync(overrides, purchased);
     return true;
+  }
+
+  private static BattlePassSeasonWindow resolveActiveBattlePassWindow(P12WaveStateDao stateDao) {
+    return stateDao.runAtomic(
+        false,
+        connection -> {
+          BattlePassRewardService.SeasonConfig active =
+              BattlePassRewardService.resolveActiveSeason(connection);
+          if (active == null) {
+            return null;
+          }
+          long expiryMillis =
+              BattlePassRewardService.resolveSeasonExpiryEpochSeconds(
+                      connection, active.seasonId())
+                  * 1000L;
+          return new BattlePassSeasonWindow(active.seasonId(), expiryMillis);
+        });
   }
 
   private static long currentBlockExpiration() {
