@@ -18,6 +18,8 @@ import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeTransactionService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12SocialService.OP_TRADE_CANCEL;
 import static org.jfzr.feature.P12SocialService.OP_TRADE_FIRST_CONFIRM;
 import static org.jfzr.feature.P12SocialService.OP_TRADE_SECOND_CONFIRM;
@@ -27,6 +29,7 @@ final class TradeSettlements {
   private static final int VERSION_INVALID = -1;
   private static final int VERSION_LEGACY = -2;
   static final long MIN_CONFIRM_COOLDOWN_MS = TradeTransactionService.MIN_CONFIRM_COOLDOWN_MS;
+  private static final Logger log = LoggerFactory.getLogger(TradeSettlements.class);
 
   private TradeSettlements() {}
 
@@ -112,6 +115,7 @@ final class TradeSettlements {
 
   private static void handleCancel(P12WaveStateDao stateDao, String tradeId,
       int partyId, Map<String, Object> overrides) {
+    healCharacterOrphansOnCancel(stateDao, partyId);
     if (tradeId == null || tradeId.isEmpty()) {
       overrides.put("Result", 1);
       return;
@@ -250,6 +254,21 @@ final class TradeSettlements {
     return null;
   }
 
+  private static void healCharacterOrphansOnCancel(P12WaveStateDao stateDao, int partyId) {
+    if (stateDao == null) {
+      return;
+    }
+    boolean recoveredNow = TradeEscrowBook.ensureRecoveredOnce(stateDao);
+    if (recoveredNow || partyId <= 0) {
+      return;
+    }
+    try {
+      TradeEscrowBook.recoverOrphanedEscrowsForCharacter(stateDao, partyId);
+    } catch (RuntimeException failure) {
+      log.warn("[trade] cancel orphan recovery failed char={}: {}", partyId, failure.getMessage());
+    }
+  }
+
   private static void finalizeTradeCommit(P12WaveStateDao stateDao, TradeEscrowState beforeSnap,
       TradeEscrowState outcome, int resultCode, Map<String, Object> overrides,
       Map<Long, Integer> quantities, String expectedHash) {
@@ -260,6 +279,21 @@ final class TradeSettlements {
     }
     P12StockSaveBridge.Outcome stockOutcome = commitWithSnapshotHash(
         stateDao, beforeSnap, outcome, quantities, expectedHash);
+    P12StockSaveBridge.Outcome stockOutcome;
+    try {
+      stockOutcome = P12StockSaveBridge.commitBilateralTradeAtomic(stateDao, beforeSnap, outcome,
+          TradeEscrowBook.joinUids(outcome.itemsA()), TradeEscrowBook.joinUids(outcome.itemsB()),
+          quantities);
+    } catch (RuntimeException | Error failure) {
+      overrides.put("Result", 1);
+      rollbackEscrowOnCommitFailure(stateDao, beforeSnap, failure);
+      if (failure instanceof Error error) {
+        throw error;
+      }
+      log.warn("[trade] atomic commit failed trade={}: {}",
+          beforeSnap.tradeId(), failure.getMessage(), failure);
+      return;
+    }
     if (stockOutcome == P12StockSaveBridge.Outcome.REJECTED) {
       TradeEscrowBook.persistEscrow(stateDao, TradeEscrowBook.withStatus(beforeSnap, "ROLLED_BACK"));
       overrides.put("Result", 1);
@@ -289,6 +323,16 @@ final class TradeSettlements {
           quantities);
     } finally {
       LOCKED_SNAPSHOT_HASH.remove(beforeSnap.tradeId(), expectedHash);
+  private static void rollbackEscrowOnCommitFailure(
+      P12WaveStateDao stateDao, TradeEscrowState beforeSnap, Throwable primaryFailure) {
+    try {
+      TradeEscrowBook.persistEscrow(stateDao, TradeEscrowBook.withStatus(beforeSnap, "ROLLED_BACK"));
+    } catch (RuntimeException | Error rollbackFailure) {
+      if (rollbackFailure != primaryFailure) {
+        primaryFailure.addSuppressed(rollbackFailure);
+      }
+      log.warn("[trade] failed to persist ROLLED_BACK after commit failure trade={}: {}",
+          beforeSnap.tradeId(), rollbackFailure.getMessage());
     }
   }
 }
