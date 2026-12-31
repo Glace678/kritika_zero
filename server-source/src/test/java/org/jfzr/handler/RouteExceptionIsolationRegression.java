@@ -71,6 +71,7 @@ public final class RouteExceptionIsolationRegression {
       verifyPreCharacterUnregisteredAndDisabledProtocolGating(ctx, handler, actor);
       verifyUnregisteredOwnerAndLoadingGateGating(ctx, handler, actor);
       verifyLoadingGateDefaultDeny(ctx, handler, actor);
+      verifyLoadingGateTimeoutAndOverflowDisconnect(ctx, handler, actor);
       verifyEconomyTransientFailureReplies(ctx, handler, actor);
     }
     System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D");
@@ -459,6 +460,42 @@ public final class RouteExceptionIsolationRegression {
       logger.detachAppender(appender);
       appender.stop();
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLoadingGateTimeoutAndOverflowDisconnect(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {
+    EmbeddedChannel timeoutChannel = new EmbeddedChannel();
+    try {
+      Session session = createSession(ctx, timeoutChannel, actor);
+      require(session.gate().open("timeout-regression"), "timeout gate must open");
+      require(session.gate().intercept(0xF704, new byte[] {1, 2}), "frame must buffer");
+      var openedAt = org.jfzr.protocol.LoadingGate.class.getDeclaredField("openedAt");
+      openedAt.setAccessible(true);
+      openedAt.setLong(
+          session.gate(),
+          System.currentTimeMillis() - org.jfzr.protocol.LoadingGate.TIMEOUT_MS - 50L);
+      handler.onPacket(session, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+      require(session.gate().expired(), "timed-out loading gate must mark expired");
+      require(session.isRevoked() && !timeoutChannel.isOpen(), "timeout must revoke and disconnect");
+    } finally {
+      timeoutChannel.finishAndReleaseAll();
+    }
+
+    EmbeddedChannel overflowChannel = new EmbeddedChannel();
+    try {
+      Session session = createSession(ctx, overflowChannel, actor);
+      require(session.gate().open("overflow-regression"), "overflow gate must open");
+      for (int i = 0; i <= org.jfzr.protocol.LoadingGate.MAX_BUFFERED_FRAMES; i++) {
+        session.gate().intercept(0xF704, new byte[] {1});
+      }
+      require(session.gate().overflowed(), "exceeding MAX_BUFFERED_FRAMES must mark overflowed");
+      handler.onPacket(session, new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]));
+      require(
+          session.isRevoked() && !overflowChannel.isOpen(),
+          "overflow must revoke and disconnect");
+    } finally {
+      overflowChannel.finishAndReleaseAll();
     }
   }
 
