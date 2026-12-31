@@ -22,6 +22,8 @@ import org.jfzr.economy.DisassembleService;
 import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.RepairAndOptionService;
 import org.jfzr.economy.SalvageFormulas;
+import org.jfzr.economy.zenith.ReforgeCatalystJournal;
+import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.ProgressionRewardGrantor;
 import org.jfzr.game.EnhanceSync;
@@ -1453,6 +1455,137 @@ public final class PhaseDProgressionRegression {
     }
   }
 
+  private static void assertJournalRejected(
+      Database db, FeatureDb.InvRow row, String label) throws Exception {
+    boolean rejected = false;
+    try (Connection conn = db.open()) {
+      ReforgeCatalystJournal.begin(conn, 1L, row, 0xDAFF);
+    } catch (IllegalArgumentException | P12WaveStateDao.BusinessRejectionException expected) {
+      rejected = true;
+    }
+    check(rejected, label + " 必须被 ReforgeCatalystJournal 拒绝");
+  }
+
+  private static void testReforgeBagTxAndConsumeTabGuards(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("reforge-bag-tx-guards.db");
+    Path res = writeReforgeFixtureResources(tempDir);
+    SoloBalance solo = SoloBalance.from(new Properties());
+    try (Database db = new Database(dbPath.toString(), solo)) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INT)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+          + "EquipInfo_EquipPart TEXT, ItemLevel TEXT, EquipInfo_MaxDurability REAL, "
+          + "EquipInfo_Identified TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
+          + "EquipInfo_SpecificIdentifyTableId TEXT, UsableInfo_UseEffect TEXT, "
+          + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT, "
+          + "UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+          + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
+          + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
+          + "option_choice TEXT, expire_time TEXT)");
+      exec(db, "CREATE TABLE character_equipment(character_id INT, slot TEXT, instance_id INT)");
+      exec(db, "CREATE TABLE item_detail(equip_id INT, attack_power REAL)");
+      exec(db, "CREATE TABLE equipment_instance_status(instance_id INT, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+      exec(db, "CREATE TABLE equipment_level_status(level INT, status_key TEXT, factor REAL)");
+      exec(db, "INSERT INTO equipment_level_status VALUES(40,'AttackPower',1.0),(40,'Critical',1.0)");
+      exec(db, "INSERT INTO game_character VALUES(1, 50000)");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_Reforge','EQUIPMENT_TAB','MAIN_WEAPON','40',100.0,'true',NULL,NULL,'','','','','','',''),"
+          + "(2,'Catalyst_Reforge','CONSUME_TAB','','40',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)')");
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(10,1,0,0,6201,1,'Sword_Reforge',1,'RARE',100.0,1,0,0,'p3:SDB-identify',NULL),"
+          + "(12,1,1,-1,6202,1,'Sword_Reforge',1,'RARE',100.0,1,1,0,'p3:SDB-identify',NULL),"
+          + "(20,1,2,2,7201,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,0,NULL,'2099-01-01 00:00:00'),"
+          + "(21,1,3,0,7202,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2020-01-01 00:00:00'),"
+          + "(22,1,4,1,7203,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00')");
+      exec(db, "INSERT INTO character_equipment VALUES(1,'MAIN_WEAPON',12)");
+      exec(db, "INSERT INTO equipment_instance_status VALUES"
+          + "(10,'STATUS','AttackPower',15.0,'p3:SDB-identify'),"
+          + "(12,'STATUS','AttackPower',18.0,'p3:SDB-identify')");
+
+      var service = new RepairAndOptionService(db, res);
+      String stats10Before = queryEquipmentStatusSnapshot(db, 10L);
+      String stats12Before = queryEquipmentStatusSnapshot(db, 12L);
+
+      // 1. 非消耗页签(tab=0)催化剂必须被洗练与重铸账本同时拒绝
+      expectIllegalArg(() -> {
+        try { service.identify(1L, 10L, 20L, 11L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "tab=0 催化剂显式洗练必须被拒绝");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 2
+          && stats10Before.equals(queryEquipmentStatusSnapshot(db, 10L))
+          && queryLong(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='economy_ledger_tx'") == 0,
+          "tab=0 催化剂拒绝后数量、词条与账本必须完整回滚");
+      assertJournalRejected(db,
+          new FeatureDb.InvRow(20L, 2, 0, 2L, "Catalyst_Reforge", 2, false, null),
+          "tab=0 催化剂");
+      assertJournalRejected(db,
+          new FeatureDb.InvRow(21L, 0, 1, 2L, "Catalyst_Reforge", 2, false, null),
+          "已过期催化剂");
+
+      // 2. 按物品标识洗练跳过更早过期行(slot=0)与非消耗页签行(tab=0)，命中合法消耗页签行(slot=1)
+      var reid = service.reidentifyBag(1L, 0, 0, null, "Catalyst_Reforge", 12L);
+      check(reid.instance() == 10L
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=20") == 2
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=21") == 2
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=22") == 1
+          && queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xDAFF) == 1,
+          "按 itemId 洗练必须跳过过期行与非消耗页签行并扣减合法消耗页签催化剂");
+
+      // 按消耗页签槽位重洗固有属性成功
+      var reassign = service.reassignNativeBag(1L, 0, 0, 1, null, 13L);
+      check(reassign.instance() == 10L
+          && queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=22") == 0
+          && queryLong(db, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=" + 0xCA0C) == 1,
+          "按消耗页签槽位重洗必须扣光最后一枚催化剂并记录 0xCA0C 账本");
+
+      // 3. 已穿戴装备与槽位变更装备必须被事务拒绝且不扣料、不改词条
+      exec(db, "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time) VALUES"
+          + "(23,1,5,2,7204,1,'Catalyst_Reforge',2,'RARE',0.0,2,0,1,NULL,'2099-01-01 00:00:00')");
+      String stats10AfterReforge = queryEquipmentStatusSnapshot(db, 10L);
+      long txBeforeRejects = queryLong(db, "SELECT count(*) FROM economy_ledger_tx");
+
+      expectIllegalArg(() -> {
+        try { service.identify(1L, 12L, 23L, 14L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "已穿戴装备显式洗练必须被拒绝");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=23") == 2
+          && stats12Before.equals(queryEquipmentStatusSnapshot(db, 12L))
+          && queryLong(db, "SELECT count(*) FROM economy_ledger_tx") == txBeforeRejects,
+          "已穿戴装备拒绝后必须保持催化剂与词条不变");
+
+      exec(db, "UPDATE character_inventory SET slot_index=5 WHERE id=10");
+      expectIllegalArg(() -> {
+        try { service.reidentifyBag(1L, 0, 0, null, "Catalyst_Reforge", 15L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "槽位已变更目标发起洗练必须被拒绝");
+
+      exec(db, "UPDATE character_inventory SET equipped=1 WHERE id=10");
+      exec(db, "INSERT INTO character_equipment VALUES(1,'SUB_WEAPON',10)");
+      expectIllegalArg(() -> {
+        try { service.reidentifyBag(1L, 0, 5, null, "Catalyst_Reforge", 16L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "并发穿戴后按原槽位洗练必须被拒绝");
+      expectIllegalArg(() -> {
+        try { service.reassignNativeBag(1L, 0, 5, 2, null, 17L); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "并发穿戴后按原槽位重洗必须被拒绝");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=23") == 2
+          && stats10AfterReforge.equals(queryEquipmentStatusSnapshot(db, 10L))
+          && queryLong(db, "SELECT count(*) FROM economy_ledger_tx") == txBeforeRejects,
+          "移位/穿戴拒绝后必须完整回滚，催化剂与装备词条不变");
+      System.out.println("PASS reforge bag atomic tx, worn/moved target rejection, expired skip & consume-tab guards");
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("phase-d-reg-");
     if (runStorageCase(args, tempDir)) {
@@ -1485,6 +1618,7 @@ public final class PhaseDProgressionRegression {
       testRewardsAndBattlePass(db);
       testReforgeCatalystJournal(tempDir);
       testProgressionExpiryAndDisassembleHardening(tempDir);
+      testReforgeBagTxAndConsumeTabGuards(tempDir);
       org.jfzr.feature.ProgressionReaderRegression.verifyImprintingExpiryGuards(tempDir);
       org.jfzr.feature.ProgressionReaderRegression.walletFailureAndRetry(db);
       System.out.println("ALL PHASE D1 REGRESSION CHECKS PASSED");

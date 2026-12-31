@@ -90,42 +90,61 @@ final class EquipmentIdentificationValues {
       RepairAndOptionService.Gear gear,
       Base details,
       Long catalyst,
+      Integer catalystSlot,
       String catalystItemId)
+      throws SQLException {
+    try (var find = prepareCatalystFind(connection, owner, catalyst, catalystSlot, catalystItemId);
+        var rows = find.executeQuery()) {
+      if (!rows.next()) {
+        throw new IllegalArgumentException("Missing eligible reforge catalyst");
+      }
+      var spec = new CatalystSpec(
+          rows.getString(8), rows.getString(9), rows.getString(10),
+          rows.getString(11), rows.getString(12), rows.getString(13));
+      boolean goodPool = validateCatalyst(connection, owner, gear, details, spec);
+      var before = new org.jfzr.feature.FeatureDb.InvRow(
+          rows.getLong(1), rows.getInt(4), rows.getInt(5), rows.getLong(6),
+          rows.getString(3), rows.getInt(2), false, rows.getString(7));
+      return new CatalystSelection(before, goodPool);
+    }
+  }
+
+  private static PreparedStatement prepareCatalystFind(
+      Connection connection, long owner, Long catalyst, Integer catalystSlot, String catalystItemId)
       throws SQLException {
     String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
         ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
         : "";
-    String selector = catalyst != null
-        ? " AND v.id=?"
-        : " AND v.item_id=? ORDER BY v.tab,v.slot_index,v.id LIMIT 1";
-    String sql =
+    String baseSql =
         "SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice,"
             + "i.UsableInfo_UseEffect,i.UsableInfo_Params_key,i.UsableInfo_Params_value,"
             + "i.UsableInfo_TargetLimitGrade,i.UsableInfo_TargetLimitItemLevel,i.UsableInfo_LimitLevel"
             + " FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
-            + " WHERE v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0"
-            + expireFilter + selector;
-    try (var find = connection.prepareStatement(sql)) {
-      find.setLong(1, owner);
-      if (catalyst != null) {
-        find.setLong(2, catalyst);
-      } else {
-        find.setString(2, catalystItemId);
-      }
-      try (var rows = find.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Missing eligible reforge catalyst");
-        }
-        var spec = new CatalystSpec(
-            rows.getString(8), rows.getString(9), rows.getString(10),
-            rows.getString(11), rows.getString(12), rows.getString(13));
-        boolean goodPool = validateCatalyst(connection, owner, gear, details, spec);
-        var before = new org.jfzr.feature.FeatureDb.InvRow(
-            rows.getLong(1), rows.getInt(4), rows.getInt(5), rows.getLong(6),
-            rows.getString(3), rows.getInt(2), false, rows.getString(7));
-        return new CatalystSelection(before, goodPool);
-      }
+            + " WHERE v.character_id=? AND v.equipped=0 AND v.tab=1 AND v.slot_index>=0"
+            + " AND v.stack_count>0 AND i.InventoryTab='CONSUME_TAB'"
+            + expireFilter;
+    if (catalyst != null) {
+      var stmt = connection.prepareStatement(baseSql + " AND v.id=?");
+      stmt.setLong(1, owner);
+      stmt.setLong(2, catalyst);
+      return stmt;
     }
+    if (catalystSlot != null) {
+      String itemClause = catalystItemId != null ? " AND v.item_id=?" : "";
+      var stmt = connection.prepareStatement(
+          baseSql + " AND v.slot_index=?" + itemClause + " ORDER BY v.id ASC LIMIT 1");
+      stmt.setLong(1, owner);
+      stmt.setInt(2, catalystSlot);
+      if (catalystItemId != null) {
+        stmt.setString(3, catalystItemId);
+      }
+      return stmt;
+    }
+    var stmt = connection.prepareStatement(
+        baseSql + " AND v.item_id=? ORDER BY v.slot_index ASC, v.id ASC LIMIT 1");
+    stmt.setLong(1, owner);
+    stmt.setString(2, catalystItemId);
+    return stmt;
   }
 
   static boolean validateCatalyst(
@@ -535,13 +554,14 @@ final class EquipmentIdentificationValues {
     String sql =
         "SELECT v.id,v.stack_count,v.item_id,v.slot_index,v.tab,v.item_row_id,v.option_choice "
             + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
-            + "WHERE v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0"
+            + "WHERE v.character_id=? AND v.equipped=0 AND v.tab=1 AND v.slot_index>=0"
+            + " AND v.stack_count>0 AND i.InventoryTab='CONSUME_TAB'"
             + itemFilter
             + " AND i.UsableInfo_UseEffect IN " + effectsSql
             + " AND COALESCE(replace(i.UsableInfo_TargetLimitGrade,' ',''),'(0,0)') IN ('','(0,0)')"
             + " AND COALESCE(replace(i.UsableInfo_TargetLimitItemLevel,' ',''),'(0,0)') IN ('','(0,0)')"
             + " AND COALESCE(replace(i.UsableInfo_LimitLevel,' ',''),'(0,0)') IN ('','(0,0)')"
-            + expireFilter + " ORDER BY v.tab, v.slot_index, v.id LIMIT 1";
+            + expireFilter + " ORDER BY v.slot_index ASC, v.id ASC LIMIT 1";
     try (var find = connection.prepareStatement(sql)) {
       find.setLong(1, owner);
       if (itemId != null) {

@@ -265,9 +265,12 @@ public final class RepairAndOptionService {
     }
   }
 
+  private record CatalystRef(Long id, Integer slot, String itemId) {}
+
   public Identification identify(long owner, long instance, Long catalyst, long seed)
       throws Exception {
-    return identify(owner, instance, null, null, catalyst, null, seed, false);
+    var ref = catalyst == null ? null : new CatalystRef(catalyst, null, null);
+    return identify(owner, instance, null, null, ref, seed, false);
   }
 
   public Identification identify(long owner, long instance, String catalystItemId, long seed)
@@ -275,20 +278,19 @@ public final class RepairAndOptionService {
     if (catalystItemId == null || catalystItemId.isBlank()) {
       throw new IllegalArgumentException("Missing reforge catalyst itemId");
     }
-    return identify(owner, instance, null, null, null, catalystItemId, seed, false);
+    return identify(owner, instance, null, null, new CatalystRef(null, null, catalystItemId), seed, false);
   }
 
   public Identification reassignNative(long owner, long instance, long catalyst, long seed)
       throws Exception {
-    return identify(owner, instance, null, null, catalyst, null, seed, true);
+    return identify(owner, instance, null, null, new CatalystRef(catalyst, null, null), seed, true);
   }
 
   public Identification identifyBag(long owner, int tab, int slot, long seed) throws Exception {
     if (tab < 0 || slot < 0) {
       throw new IllegalArgumentException("Invalid bag location");
     }
-
-    return identify(owner, 0L, tab, slot, null, null, seed, false);
+    return identify(owner, 0L, tab, slot, null, seed, false);
   }
 
   public Identification reidentifyBag(
@@ -296,8 +298,7 @@ public final class RepairAndOptionService {
     if (tab < 0 || slot < 0 || catalystItemId == null || catalystItemId.isBlank()) {
       throw new IllegalArgumentException("Invalid reidentify bag request");
     }
-
-    return identify(owner, 0L, tab, slot, null, catalystItemId, seed, false);
+    return identify(owner, 0L, tab, slot, new CatalystRef(null, null, catalystItemId), seed, false);
   }
 
   public PendingReidentify reidentifyWithModifiers(
@@ -321,8 +322,11 @@ public final class RepairAndOptionService {
       String protectorId, String evaluationId, Map<Integer, String> changeOptions, long seed)
       throws SQLException {
     Gear gear = one(connection, owner, equipmentInstance(connection, owner, 0L, tab, slot));
+    if (gear.worn != null) {
+      throw new IllegalArgumentException("Equipped gear cannot be reforged");
+    }
     var details = EquipmentIdentificationValues.read(connection, owner, gear.id);
-    assertIdentifiedState(details, true);
+    checkIdentifyState(details, true);
     var existing = EquipmentIdentificationValues.readIdentifiedOptions(connection, gear.id);
     var consumed = new ArrayList<RewardInventory.Removed>();
     var lockedIndices = new ArrayList<Integer>();
@@ -361,12 +365,7 @@ public final class RepairAndOptionService {
           Gear gear = one(connection, owner, pending.instanceId());
           if (confirm) {
             EquipmentIdentificationValues.writeResolved(connection, gear.id, pending.candidateOptions());
-            if (EconomyTransaction.change(
-                    connection,
-                    "UPDATE character_inventory SET option_choice=? WHERE id=? AND character_id=?",
-                    SOURCE, gear.id, owner) != 1) {
-              throw new SQLException("Identification state not persisted");
-            }
+            persistIdentifyFlag(connection, owner, gear.id);
           }
           if (EquipmentIdentificationValues.deletePending(connection, owner, gear.id) != 1) {
             throw new SQLException("Pending reidentify record not removed");
@@ -386,28 +385,53 @@ public final class RepairAndOptionService {
         });
   }
 
-  private static void assertIdentifiedState(EquipmentIdentificationValues.Base details, boolean good) {
-    String known = details.known();
-    boolean marked = SOURCE.equals(known) || "true".equalsIgnoreCase(details.flag());
-    if ((known != null && !known.isBlank() && !SOURCE.equals(known)) || marked != good) {
-      throw new IllegalArgumentException("Wrong identify state");
+  public Identification reidentifyBag(
+      long owner, int targetTab, int targetSlot, Integer catalystSlot,
+      String catalystItemId, long seed) throws Exception {
+    return reforgeBag(owner, targetTab, targetSlot, catalystSlot, catalystItemId, seed, false);
+  }
+
+  public Identification reassignNativeBag(
+      long owner, int targetTab, int targetSlot, Integer catalystSlot,
+      String catalystItemId, long seed) throws Exception {
+    return reforgeBag(owner, targetTab, targetSlot, catalystSlot, catalystItemId, seed, true);
+  }
+
+  private Identification reforgeBag(
+      long owner, int targetTab, int targetSlot, Integer catalystSlot,
+      String catalystItemId, long seed, boolean reassign) throws Exception {
+    if (targetTab < 0 || targetSlot < 0) {
+      throw new IllegalArgumentException("Invalid bag location");
     }
+    if (catalystSlot != null && catalystSlot < 0) {
+      throw new IllegalArgumentException("Invalid catalyst bag location");
+    }
+    boolean hasItemId = catalystItemId != null && !catalystItemId.isBlank();
+    if (catalystSlot == null && !hasItemId) {
+      throw new IllegalArgumentException("Missing eligible reforge catalyst");
+    }
+    var ref = new CatalystRef(null, catalystSlot, hasItemId ? catalystItemId : null);
+    return identify(owner, 0L, targetTab, targetSlot, ref, seed, reassign);
   }
 
   private Identification identify(
-      long owner, long instance, Integer tab, Integer slot, Long catalyst,
-      String catalystItemId, long seed, boolean reassign) throws Exception {
+      long owner, long instance, Integer tab, Integer slot,
+      CatalystRef catalyst, long seed, boolean reassign) throws Exception {
     return EconomyTransaction.write(
         db,
         connection -> {
           long target = equipmentInstance(connection, owner, instance, tab, slot);
           Gear currentGear = one(connection, owner, target);
-          boolean reforge = catalyst != null || catalystItemId != null;
+          boolean reforge = catalyst != null;
+          if (reforge && currentGear.worn != null) {
+            throw new IllegalArgumentException("Equipped gear cannot be reforged");
+          }
           var details = EquipmentIdentificationValues.read(connection, owner, currentGear.id);
           checkIdentifyState(details, reforge);
           var selected = reforge
               ? EquipmentIdentificationValues.findCatalyst(
-                  connection, owner, currentGear, details, catalyst, catalystItemId)
+                  connection, owner, currentGear, details,
+                  catalyst.id(), catalyst.slot(), catalyst.itemId())
               : null;
           var rolled = options.roll(
               currentGear.part, currentGear.grade, currentGear.level,
