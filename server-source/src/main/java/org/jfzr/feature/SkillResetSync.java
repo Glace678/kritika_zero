@@ -16,6 +16,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
+import org.jfzr.combat.SkillBlessings;
 import org.jfzr.data.dao.*;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
@@ -45,6 +47,7 @@ final class SkillResetSync {
       """;
 
   private static void publishSkillReset(GameContext ctx, Session clientSession, Result result) {
+    SkillBlessings.clearForCharacter(clientSession.characterId());
     FeatureDb.InvRow before = result.stone();
     ctx.sendPacket(
         clientSession, new Packet(60812, ConsumableUseCodec.used(before, before.count() - 1)));
@@ -146,7 +149,8 @@ final class SkillResetSync {
     }
     Result result;
     try (var connection = ctx.database().open()) {
-      result = applyIfReset(connection, clientSession, input, true);
+      result =
+          applyIfReset(connection, clientSession, input, true, () -> WearSync.selected(ctx, clientSession));
       if (result == null) {
         return false;
       }
@@ -173,14 +177,15 @@ final class SkillResetSync {
   /** Non-reset items fall through without competing for a writer. Recheck ownership after acquiring it. */
   static Result applyIfReset(Connection connection, Session owner, ConsumableUseCodec.Request input)
       throws Exception {
-    return applyIfReset(connection, owner, input, false);
+    return applyIfReset(connection, owner, input, false, () -> true);
   }
 
   private static Result applyIfReset(
       Connection connection,
       Session owner,
       ConsumableUseCodec.Request input,
-      boolean requireTownSafe)
+      boolean requireTownSafe,
+      BooleanSupplier ownedCheck)
       throws Exception {
     try (var item = connection.prepareStatement(INPUT)) {
       item.setLong(1, owner.characterId());
@@ -194,12 +199,19 @@ final class SkillResetSync {
       if (requireTownSafe && !isTownSafe(owner)) {
         throw new IllegalArgumentException("Skill reset is only allowed in town");
       }
+      if (!ownedCheck.getAsBoolean()) {
+        throw new IllegalArgumentException("No owned character");
+      }
       try (var transaction = new WriteTxn(connection)) {
         var result = reset(connection, item, owner, input);
         transaction.commit();
         return result;
       }
     }
+  }
+
+  static boolean hasLivingHp(double hp) {
+    return Double.isFinite(hp) && (hp > 0.0 || hp == -1.0);
   }
 
   private static FeatureDb.InvRow checkedResetStone(
@@ -461,7 +473,9 @@ final class SkillResetSync {
       ConsumableUseCodec.Request in)
       throws Exception {
     long characterId = clientSession.characterId();
-    if (clientSession.combatPlayerHp() == 0 || in.slot() < 0
+    if (!clientSession.villageEntry()
+        || !hasLivingHp(clientSession.combatPlayerHp())
+        || in.slot() < 0
         || in.slot() >= InventoryCapacityDao.capacity(connection, characterId, in.tab())) {
       throw new IllegalArgumentException("Invalid slot or actor");
     }
