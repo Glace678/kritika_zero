@@ -24,7 +24,7 @@ public final class CashStorageStacksMergeRegression {
     verifyModernSchemaCases(root.resolve("modern.sqlite"));
     verifyLegacySchemaWithoutExpireTime(root.resolve("legacy.sqlite"));
     System.out.println(
-        "PASS CashStorageStacksMergeRegression (timed/option/zero-count exclusion, full-bag, legacy DB, DML rollback)");
+        "PASS CashStorageStacksMergeRegression (timed/option/zero-count exclusion, full-bag, legacy DB, DML rollback, possession limit)");
   }
 
   private static void verifyModernSchemaCases(Path dbPath) throws Exception {
@@ -35,6 +35,9 @@ public final class CashStorageStacksMergeRegression {
       verifyOptionAndZeroCountSkippedAndAscendingMerge(db, featureDb);
       verifyFullBagWithOnlyExpiredStackRejects(db, featureDb);
       verifyZeroRowUpdateRollsBackTransaction(db, featureDb);
+      verifyPossessionLimitRejectsOverCapAndRollsBack(db, featureDb);
+      verifyPossessionLimitAllowsExactCap(db, featureDb);
+      verifyZeroAndNullPossessionLimitUnlimited(db, featureDb);
     }
   }
 
@@ -193,6 +196,108 @@ public final class CashStorageStacksMergeRegression {
     }
   }
 
+  private static void verifyPossessionLimitRejectsOverCapAndRollsBack(
+      Database db, FeatureDb featureDb) throws Exception {
+    long characterId = 105L;
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("INSERT INTO game_character VALUES(105,2),(106,2)");
+      sql.execute("""
+          INSERT INTO character_inventory(
+            id,character_id,slot_key,slot_index,item_serial,item_serial_hi,
+            item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time)
+          VALUES
+            (5101,105,0,0,8101,0,'LimitedPotion',2,'LOW',100,3,0,1,NULL,NULL),
+            (5102,105,1,1,8102,0,'LimitedPotion',2,'LOW',100,1,1,1,NULL,'2099-12-31 23:59:59'),
+            (5103,105,2,2,8103,0,'LimitedPotion',2,'LOW',100,5,0,1,NULL,'2020-01-01 00:00:00')
+          """);
+      sql.execute("""
+          INSERT INTO character_cash_storage(
+            id,character_id,item_row_id,item_id,product_id,status,purchased_at,claimed_at,tab,slot_index,stack_count)
+          VALUES
+            (9005,105,2,'LimitedPotion','P_LIM_OVER','STORED','',NULL,'PURCHASE',0,3),
+            (9007,106,2,'LimitedPotion','P_LIM_SINGLE','STORED','',NULL,'PURCHASE',0,6)
+          """);
+    }
+
+    var overClaim = featureDb.claimToInventory(characterId, 9005L, CATEGORY_ACCOUNT);
+    require("INVENTORY_FULL".equals(overClaim.code()),
+        "over possession limit (4+3 > 5) must reject with INVENTORY_FULL, got " + overClaim.code());
+    require(overClaim.changes().isEmpty(), "over-limit rejection must report no changes");
+    var rows = snapshotSlots(db, characterId, true);
+    require(rows.size() == 3 && rows.get(0).count() == 3 && rows.get(1).count() == 1
+        && rows.get(2).count() == 5,
+        "over-limit rejection must leave inventory unchanged: " + rows);
+    require("STORED".equals(storageStatus(db, 9005L)),
+        "over-limit rejection must keep cash storage STORED");
+
+    var singleOver = featureDb.claimToInventory(106L, 9007L, CATEGORY_ACCOUNT);
+    require("INVENTORY_FULL".equals(singleOver.code()),
+        "single claim exceeding cap (0+6 > 5) must reject, got " + singleOver.code());
+    require(snapshotSlots(db, 106L, true).isEmpty(),
+        "single claim rejection must leave empty bag untouched");
+    require("STORED".equals(storageStatus(db, 9007L)),
+        "single claim rejection must keep cash storage STORED");
+  }
+
+  private static void verifyPossessionLimitAllowsExactCap(
+      Database db, FeatureDb featureDb) throws Exception {
+    long characterId = 105L;
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("""
+          INSERT INTO character_cash_storage(
+            id,character_id,item_row_id,item_id,product_id,status,purchased_at,claimed_at,tab,slot_index,stack_count)
+          VALUES(9006,105,2,'LimitedPotion','P_LIM_EXACT','STORED','',NULL,'PURCHASE',1,1)
+          """);
+    }
+
+    var exactClaim = featureDb.claimToInventory(characterId, 9006L, CATEGORY_ACCOUNT);
+    require("OK".equals(exactClaim.code()),
+        "exact possession limit (4+1 == 5, excluding expired) must succeed, got " + exactClaim.code());
+    var rows = snapshotSlots(db, characterId, true);
+    require(rows.size() == 3 && rows.get(0).count() == 4 && rows.get(1).count() == 1
+        && rows.get(2).count() == 5,
+        "exact-cap claim must merge into slot 0 (3+1=4) without altering equipped/expired rows: " + rows);
+    require("CLAIMED".equals(storageStatus(db, 9006L)),
+        "exact-cap claim must mark cash storage CLAIMED");
+  }
+
+  private static void verifyZeroAndNullPossessionLimitUnlimited(
+      Database db, FeatureDb featureDb) throws Exception {
+    long characterId = 107L;
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("INSERT INTO game_character VALUES(107,2)");
+      sql.execute("""
+          INSERT INTO character_inventory(
+            id,character_id,slot_key,slot_index,item_serial,item_serial_hi,
+            item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time)
+          VALUES
+            (5201,107,0,0,8201,0,'Potion',1,'LOW',100,10,0,1,NULL,NULL),
+            (5202,107,1,1,8202,0,'NullLimitPotion',3,'LOW',100,5,0,1,NULL,NULL)
+          """);
+      sql.execute("""
+          INSERT INTO character_cash_storage(
+            id,character_id,item_row_id,item_id,product_id,status,purchased_at,claimed_at,tab,slot_index,stack_count)
+          VALUES
+            (9008,107,1,'Potion','P_UNLIM_ZERO','STORED','',NULL,'PURCHASE',0,15),
+            (9009,107,3,'NullLimitPotion','P_UNLIM_NULL','STORED','',NULL,'PURCHASE',1,8)
+          """);
+    }
+
+    var zeroLimitClaim = featureDb.claimToInventory(characterId, 9008L, CATEGORY_ACCOUNT);
+    require("OK".equals(zeroLimitClaim.code()),
+        "MaxPossessionLimit=0 must be unlimited, got " + zeroLimitClaim.code());
+    require("CLAIMED".equals(storageStatus(db, 9008L)), "zero-limit order must be CLAIMED");
+
+    var nullLimitClaim = featureDb.claimToInventory(characterId, 9009L, CATEGORY_ACCOUNT);
+    require("OK".equals(nullLimitClaim.code()),
+        "MaxPossessionLimit=NULL must be unlimited, got " + nullLimitClaim.code());
+    require("CLAIMED".equals(storageStatus(db, 9009L)), "null-limit order must be CLAIMED");
+
+    var rows = snapshotSlots(db, characterId, true);
+    int totalCount = rows.stream().mapToInt(SlotSnapshot::count).sum();
+    require(totalCount == 38, "unlimited claims must conserve total count (10+15+5+8=38), got " + totalCount);
+  }
+
   private static void verifyLegacySchemaWithoutExpireTime(Path dbPath) throws Exception {
     try (var db = new Database(dbPath.toString())) {
       seedBaseSchema(db, false);
@@ -225,9 +330,19 @@ public final class CashStorageStacksMergeRegression {
   private static void seedBaseSchema(Database db, boolean withExpireTime) throws SQLException {
     try (var conn = db.open(); var sql = conn.createStatement()) {
       sql.execute("PRAGMA journal_mode=WAL");
+      String limitColumn = withExpireTime ? ",MaxPossessionLimit INT" : "";
       sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INT,"
-          + "InventoryTab TEXT,Grade TEXT,EquipInfo_MaxDurability TEXT)");
-      sql.execute("INSERT INTO ItemInfo VALUES(1,'Potion',10,'BAG','LOW','100')");
+          + "InventoryTab TEXT,Grade TEXT,EquipInfo_MaxDurability TEXT" + limitColumn + ")");
+      if (withExpireTime) {
+        sql.execute("""
+            INSERT INTO ItemInfo VALUES
+              (1,'Potion',10,'BAG','LOW','100',0),
+              (2,'LimitedPotion',10,'BAG','LOW','100',5),
+              (3,'NullLimitPotion',10,'BAG','LOW','100',NULL)
+            """);
+      } else {
+        sql.execute("INSERT INTO ItemInfo VALUES(1,'Potion',10,'BAG','LOW','100')");
+      }
       sql.execute("CREATE TABLE inventory_tab_map(code TEXT,tab_value INT,scope TEXT)");
       sql.execute("INSERT INTO inventory_tab_map VALUES('BAG',1,'ROLE')");
       sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INT)");
