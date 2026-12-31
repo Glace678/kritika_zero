@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.function.Consumer;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.protocol.ItemHash;
@@ -25,6 +26,7 @@ import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
+import org.jfzr.world.stage.StageReferences;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -41,8 +43,26 @@ public final class DungeonEntry {
       int remainingDailyCount,
       String ticketId,
       boolean entryRecorded,
-      boolean dailyLimited) {
-    static final Consumption NONE = new Consumption(false, false, 0, "", false, false);
+      boolean dailyLimited,
+      ParallelMazeRules.Route mazeRoute) {
+    public Consumption(
+        boolean usedFatigueTicket,
+        boolean usedPlayCountTicket,
+        int remainingDailyCount,
+        String ticketId,
+        boolean entryRecorded,
+        boolean dailyLimited) {
+      this(
+          usedFatigueTicket,
+          usedPlayCountTicket,
+          remainingDailyCount,
+          ticketId,
+          entryRecorded,
+          dailyLimited,
+          null);
+    }
+
+    static final Consumption NONE = new Consumption(false, false, 0, "", false, false, null);
   }
 
   private record EntryReceipt(int characterId, String stageId, Consumption consumption) {}
@@ -181,7 +201,7 @@ public final class DungeonEntry {
       return null;
     }
     var maze = gameContext.stageInfos().catalog().references().maze();
-    var mazeCheck = ParallelMazeRules.verifyEntry(maze, stageId, 0, 0, false, 0L);
+    var mazeCheck = ParallelMazeRules.verifyEntry(maze, stageId, false, 0, 0, 0, false, 0L);
     if (!mazeCheck.allowed()) {
       reject(gameContext, clientSession, character, 15, mazeCheck.reason());
       return null;
@@ -390,7 +410,8 @@ public final class DungeonEntry {
     public StageLicenseDao.Stage stage() { return destination; }
     public boolean entryRecorded() { return consumption.entryRecorded(); }
     public Consumption consumption() { return consumption; }
-    int verifiedMazeStep() { return verifiedMazeStep; }
+    public int verifiedMazeStep() { return verifiedMazeStep; }
+    public ParallelMazeRules.Route verifiedMazeRoute() { return consumption.mazeRoute(); }
     int verifiedAffixLevel() { return verifiedAffixLevel; }
     boolean verifiedIntrusionItem() { return verifiedIntrusionItem; }
 
@@ -414,12 +435,64 @@ public final class DungeonEntry {
       GameContext game, Session session, CharacterDao.Character character,
       String stageId, StartStagePacket.Result request) {
     var maze = game.stageInfos().catalog().references().maze();
+    boolean isMazeStage = maze != null && stageId != null && maze.id().equals(stageId);
     long combatPower = 0L;
-    if (maze != null && maze.id().equals(stageId)) {
+    int maxUnlockedStep = 0;
+    if (isMazeStage) {
       combatPower = serverCombatPower(game, session, character);
+      maxUnlockedStep = queryMaxUnlockedMazeStep(game.database(), character.id(), maze);
     }
     return ParallelMazeRules.verifyEntry(
-        maze, stageId, request.parallelMazeStep(), request.affixLevel(), request.intrusionItem(), combatPower);
+        maze,
+        stageId,
+        isMazeStage,
+        maxUnlockedStep,
+        request.parallelMazeStep(),
+        request.affixLevel(),
+        request.intrusionItem(),
+        combatPower);
+  }
+
+  static int queryMaxUnlockedMazeStep(Database db, long characterId, StageReferences.Maze maze) {
+    int baseline = ParallelMazeRules.initialUnlockedStep(maze);
+    if (db == null || characterId <= 0L || maze == null) {
+      return baseline;
+    }
+    try (Connection conn = db.open()) {
+      if (!tableExists(conn, "party_maze_progress")) {
+        log.warn(
+            "[dungeon-entry] party_maze_progress table missing char={}, falling back to baseline={}",
+            characterId, baseline);
+        return baseline;
+      }
+      return readPersistedMazeStep(conn, characterId, baseline);
+    } catch (SQLException | RuntimeException failure) {
+      log.warn(
+          "[dungeon-entry] maze unlock lookup failed char={}, falling back to baseline={}: {}",
+          characterId, baseline, failure.getMessage());
+      return baseline;
+    }
+  }
+
+  private static int readPersistedMazeStep(Connection conn, long characterId, int baseline)
+      throws SQLException {
+    String sql = "SELECT max_unlocked_step FROM party_maze_progress WHERE character_id = ?";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(baseline, rs.getInt(1)) : baseline;
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, tableName);
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static long serverCombatPower(
@@ -466,7 +539,7 @@ public final class DungeonEntry {
       }
       var summary = new Consumption(
           out.usedFatigueTicket(), out.usedPlayCountTicket(), out.remainingDailyCount(),
-          out.ticketId(), out.entryRecorded(), out.dailyLimited());
+          out.ticketId(), out.entryRecorded(), out.dailyLimited(), out.mazeRoute());
       RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, summary));
       return summary;
     } catch (SQLException | RuntimeException failure) {

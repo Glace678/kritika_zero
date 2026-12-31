@@ -87,6 +87,7 @@ public final class DungeonEntryResourceLimitsRegression {
         testLoadingPeriodDuplicateD20FRejected(ctx);
         testBeforeCommitFailureRollsBackAllResources(ctx);
         testCommitPhaseFailurePreservesMemoryAndRollsBackAllResources(ctx);
+        testSoloParallelMazeUnlockGateAndClearClosure(ctx);
       }
       testMissingFatigueTableFailsClosed(tempRoot, resRoot);
       System.out.println("DUNGEON_ENTRY_RESOURCE_LIMITS_REGRESSION OK");
@@ -135,6 +136,12 @@ public final class DungeonEntryResourceLimitsRegression {
             + "<ArmorIcons><item><MaxToughnessGaugeValue value=\"100\"/></item></ArmorIcons>"
             + "</item></ToughnessGaugeInfo></allm>");
     Files.writeString(stageDir.resolve(STAGE_MAZE + ".xml"), minimalStageXml(STAGE_MAZE));
+    Files.writeString(
+        stageDir.resolve(STAGE_NORMAL + ".xml"),
+        minimalSingleSectorStageXml(STAGE_NORMAL, "n.sec", "WarpFromVillage", "WarpToCrossEndgame"));
+    Files.writeString(
+        stageDir.resolve(STAGE_DAILY + ".xml"),
+        minimalSingleSectorStageXml(STAGE_DAILY, "d.sec", "WarpToNormal"));
     Files.writeString(dbDir.resolve("ParallelMazeInfo.xml"), minimalMazeXml());
     Path buffDir = Files.createDirectories(dbDir.resolve("Buff"));
     Files.writeString(buffDir.resolve("StageBuff.xml"), "<allm><Buffs/></allm>");
@@ -178,6 +185,29 @@ public final class DungeonEntryResourceLimitsRegression {
         """.formatted(stageId);
   }
 
+  private static String minimalSingleSectorStageXml(
+      String stageId, String sectorPath, String... gateIds) {
+    StringBuilder gates = new StringBuilder();
+    for (String gateId : gateIds) {
+      gates.append("<item type=\"Apple::Sdb::SectorInfo::WarpGate\"><Id value=\"")
+          .append(gateId)
+          .append("\"/><Position value=\"(0, 0)\"/><Direction value=\"(0, 0, 1)\"/></item>");
+    }
+    return """
+        <allm><Stage><item type="Apple::Sdb::StageInfo">
+          <Id value="%s"/>
+          <StageType value="STAGE"/>
+          <StartingSectorId value="Sector01"/>
+          <Sectors>
+            <item type="Apple::Sdb::Sector"><Id value="Sector01"/><SectorPath value="%s"/><StartingPosition value="(0, 0, 0)"/><SectorCenterPosition value="(0, 0, 0)"/>
+              <WarpGates>%s</WarpGates>
+              <PopInfos><item type="Apple::Sdb::SectorInfo::PopInfo"><NpcId value="Mob01"/><Position value="(0, 0, 0)"/><Direction value="(0, 0, 1)"/><LocationId value="Loc1"/><TeamId value="Enemy"/></item></PopInfos>
+            </item>
+          </Sectors>
+        </item></Stage></allm>
+        """.formatted(stageId, sectorPath, gates.toString());
+  }
+
   private static String minimalMazeXml() {
     return """
         <allm><ParallelMazeInfo>
@@ -195,6 +225,11 @@ public final class DungeonEntryResourceLimitsRegression {
           <StepInfos>
             <item><key value="1"/><value>
               <NpcLevel value="10"/><StageClearExp value="100"/><BossItemBundleId value=""/>
+              <RequiredDPS value="0"/><EntranceFee value="100"/>
+              <RequireItems><item><key value="Item_Maze_Ticket_01"/><value value="1"/></item></RequireItems>
+            </value></item>
+            <item><key value="2"/><value>
+              <NpcLevel value="20"/><StageClearExp value="200"/><BossItemBundleId value=""/>
               <RequiredDPS value="0"/><EntranceFee value="100"/>
               <RequireItems><item><key value="Item_Maze_Ticket_01"/><value value="1"/></item></RequireItems>
             </value></item>
@@ -228,11 +263,13 @@ public final class DungeonEntryResourceLimitsRegression {
               + " MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT,"
               + " Level TEXT, IsStageLevelByPlayer TEXT, EnterLevelRange TEXT,"
               + " MaxDailyPlayCount TEXT, RandomSector_Enable TEXT, src_file TEXT,"
-              + " StartingSectorId TEXT DEFAULT 'Sector01', StartingPosition TEXT DEFAULT '(0,0)',"
-              + " StartingRectangle TEXT DEFAULT '(0,0,4,4)')");
+              + " StartingSectorId TEXT DEFAULT 'Sector01', StartingPosition TEXT DEFAULT '(0,0,0)',"
+              + " StartingRectangle TEXT DEFAULT '(0,0,4,4)',"
+              + " ClearExp INTEGER DEFAULT 0, ClearGold INTEGER DEFAULT 0)");
       st.execute(
           "CREATE TABLE Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
               + " _ordinal TEXT, Id TEXT, StartingPosition TEXT, SectorPath TEXT,"
+              + " SectorCenterPosition TEXT DEFAULT '(0,0,0)',"
               + " IsBossSector TEXT DEFAULT 'false')");
       st.execute(
           "CREATE TABLE PopInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
@@ -243,7 +280,8 @@ public final class DungeonEntryResourceLimitsRegression {
               + " _parent_row_id TEXT, Id TEXT)");
       st.execute(
           "CREATE TABLE WarpGate(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT,"
-              + " StageId TEXT, SectorId TEXT, WarpGateId TEXT)");
+              + " Id TEXT, StageId TEXT, SectorId TEXT, WarpGateId TEXT,"
+              + " Position TEXT DEFAULT '(0,0)', Direction TEXT DEFAULT '(0,0,1)')");
       st.execute(
           "CREATE TABLE Quest(row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT,"
               + " AcceptNpc TEXT, CompleteNpc TEXT, StageIds TEXT, src_file TEXT)");
@@ -260,6 +298,12 @@ public final class DungeonEntryResourceLimitsRegression {
       st.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
       st.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(quest_id TEXT, event TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
       st.execute("CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER, stage_id TEXT, difficulty TEXT, oid INTEGER UNIQUE, license_type TEXT, source TEXT, PRIMARY KEY(character_id, stage_id, difficulty))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_stage_clear("
+              + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL,"
+              + " difficulty TEXT NOT NULL, next_difficulty TEXT,"
+              + " cleared_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+              + " PRIMARY KEY(character_id, run_id))");
       st.execute("CREATE TABLE IF NOT EXISTS character_dungeon_entry(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, stage_id TEXT NOT NULL, difficulty TEXT NOT NULL, origin_village TEXT, return_x REAL, return_y REAL, return_z REAL, return_dir_x REAL, return_dir_z REAL, entered_at TEXT NOT NULL)");
       st.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, tab INTEGER NOT NULL DEFAULT 0, slot INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL, stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0)");
       st.execute("CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY, base_max INTEGER NOT NULL)");
@@ -305,8 +349,8 @@ public final class DungeonEntryResourceLimitsRegression {
             + " (7,'StageInfo','7','0','Sector01','0,0,0','e.sec'),(9,'StageInfo','8','0','Sector01','0,0,0','ec.sec')",
         "INSERT INTO PopInfo(row_id,_parent_table,_parent_row_id,_parent_type,_ordinal,NpcId,"
             + "Position,Direction,LocationId,TeamId) VALUES"
-            + " (1,'Sector','2','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy'),"
-            + " (2,'Sector','3','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy'),"
+            + " (1,'Sector','2','Apple::Sdb::Sector','0','Mob01','(0, 0, 0)','(0, 0, 1)','Loc1','Enemy'),"
+            + " (2,'Sector','3','Apple::Sdb::Sector','0','Mob01','(0, 0, 0)','(0, 0, 1)','Loc1','Enemy'),"
             + " (3,'Sector','4','Apple::Sdb::Sector','0','Mob01','(0, 0, 0)','(0, 0, 1)','Loc1','Enemy'),"
             + " (7,'Sector','8','Apple::Sdb::Sector','0','Mob01','(0, 0, 0)','(0, 0, 1)','Loc1','Enemy'),"
             + " (4,'Sector','5','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy'),"
@@ -314,23 +358,28 @@ public final class DungeonEntryResourceLimitsRegression {
             + " (6,'Sector','7','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy'),"
             + " (8,'Sector','9','Apple::Sdb::Sector','0','Mob01','0,0,0','0,0,1','Loc1','Enemy')",
         "INSERT INTO WarpGateLinkInfo(row_id, Id) VALUES(1, 'Link_V_to_N'),(2, 'Link_V_to_CrossEndgame')",
-        "INSERT INTO WarpGate(row_id,_parent_table,_parent_row_id,StageId,SectorId,WarpGateId) VALUES"
-            + " (1,'WarpGateLinkInfo','1','TestVillage','Sector01','WarpToNormal'),"
-            + " (2,'WarpGateLinkInfo','1','TestStageNormal','Sector01','WarpFromVillage'),"
-            + " (3,'WarpGateLinkInfo','2','TestVillage','Sector01','WarpToCrossEndgame'),"
-            + " (4,'WarpGateLinkInfo','2','WorldBoss_Cross_01','Sector01','WarpFromVillageCross')",
+        "INSERT INTO WarpGate(row_id,_parent_table,_parent_row_id,Id,StageId,SectorId,WarpGateId) VALUES"
+            + " (1,'WarpGateLinkInfo','1',NULL,'TestStageDaily','Sector01','WarpToNormal'),"
+            + " (2,'WarpGateLinkInfo','1',NULL,'TestStageNormal','Sector01','WarpFromVillage'),"
+            + " (3,'WarpGateLinkInfo','2',NULL,'TestStageNormal','Sector01','WarpToCrossEndgame'),"
+            + " (4,'WarpGateLinkInfo','2',NULL,'WorldBoss_Cross_01','Sector01','WarpFromVillageCross'),"
+            + " (5,'Sector','3','WarpToNormal',NULL,NULL,NULL),"
+            + " (6,'Sector','2','WarpFromVillage',NULL,NULL,NULL),"
+            + " (7,'Sector','2','WarpToCrossEndgame',NULL,NULL,NULL),"
+            + " (8,'Sector','9','WarpFromVillageCross',NULL,NULL,NULL)",
         "INSERT OR REPLACE INTO stage_difficulty_rule(stage_id, difficulty) "
             + "SELECT Id, 'NORMAL' FROM StageInfo",
         "INSERT OR REPLACE INTO gameplay_setting(key, value) VALUES"
             + " ('stage_license.level_unlock','true'),"
             + " ('dungeon_entry.enforce_fatigue_in_solo','true'),"
-            + " ('dungeon_entry.default_fatigue_cost','1')");
+            + " ('dungeon_entry.default_fatigue_cost','1'),"
+            + " ('warp_spawn_margin','2.0')");
     seedCharacters(ctx);
   }
 
   private static void seedCharacters(GameContext ctx) throws Exception {
     String today = DailyGrants.businessDay().toString();
-    for (int id = 1; id <= 11; id++) {
+    for (int id = 1; id <= 13; id++) {
       execSql(ctx,
           "INSERT INTO account(id, login, password_hash) VALUES(" + id + ", 'u" + id + "', 'h')",
           "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level, gold)"
@@ -360,7 +409,7 @@ public final class DungeonEntryResourceLimitsRegression {
         "UPDATE game_character SET gold=100 WHERE id=2",
         "INSERT INTO character_inventory(character_id, tab, slot, item_id, stack_count, equipped)"
             + " VALUES(2, 0, 0, '" + TICKET_ID + "', 1, 0)");
-    var req = stageReq(STAGE_MAZE, false, false, 1, 1);
+    var req = stageReq(STAGE_MAZE, false, false, 1, 0);
     var lastFrame = new DungeonEntry.FrameInput[1];
     int[] counts = runConcurrentEntriesCapture(ctx, 2, STAGE_VILLAGE, req, 8, lastFrame);
     check(counts[0] == 1 && counts[1] == 7,
@@ -452,16 +501,25 @@ public final class DungeonEntryResourceLimitsRegression {
       int fatigueAfter = queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=4");
       check(fatigueBefore == fatigueAfter, "random-sector rejection must happen before fatigue debit");
 
-      var spoofReq = stageReq(STAGE_NORMAL, false, true, 0, 9);
+      var spoofAffixReq = stageReq(STAGE_NORMAL, false, false, 0, 9);
+      check(DungeonEntry.authorize(ctx, session, spoofAffixReq) == null,
+          "non-maze spoofed affixLevel must be explicitly rejected");
+      var spoofIntrusionReq = stageReq(STAGE_NORMAL, false, true, 0, 0);
+      check(DungeonEntry.authorize(ctx, session, spoofIntrusionReq) == null,
+          "non-maze spoofed intrusionItem must be explicitly rejected");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=4") == fatigueBefore,
+          "rejected spoofed affix/intrusion must not deduct fatigue");
+
+      var cleanReq = stageReq(STAGE_NORMAL, false, false, 0, 0);
       Packet[] p36249 = new Packet[1];
-      var stage = DungeonEntry.authorize(ctx, session, spoofReq, accepted -> {
+      var stage = DungeonEntry.authorize(ctx, session, cleanReq, accepted -> {
         session.currentStage(STAGE_NORMAL);
         session.combatSector(SECTOR);
         session.dungeonDifficulty(1);
         session.villageEntry(false);
-        p36249[0] = new StageBusinessFrames(ctx, accepted).start(session, spoofReq);
+        p36249[0] = new StageBusinessFrames(ctx, accepted).start(session, cleanReq);
       });
-      check(stage != null && p36249[0] != null, "non-maze spoofed affix/intrusion should sanitize and enter");
+      check(stage != null && p36249[0] != null, "clean non-maze request should enter");
       Map<String, Object> decoded = StageLifecycleNativeCodec.decode(36249, p36249[0].body()).values();
       check(Long.valueOf(0L).equals(decoded.get("ParallelMazeStep")), "ParallelMazeStep must be 0");
       check(Long.valueOf(0L).equals(decoded.get("AffixLevel")), "AffixLevel must be 0");
@@ -480,13 +538,14 @@ public final class DungeonEntryResourceLimitsRegression {
     GameHandler handler = new GameHandler(ctx);
     var channel = new EmbeddedChannel();
     try {
-      Session session = makeSession(5, 5, STAGE_VILLAGE, true, channel);
+      Session session = makeSession(5, 5, STAGE_DAILY, false, channel);
       session.account("u5");
       ctx.sessions().claimAccountOwnership(session);
+      prepareCrossStagePassage(ctx, session);
       Packet warpPkt = buildSectorChangePacket("WarpToNormal");
       handler.onPacket(session, warpPkt);
       check(drainReceived1293(channel), "cross-stage warp with 0 fatigue must emit 1293");
-      check(STAGE_VILLAGE.equals(session.currentStage()) && session.villageEntry(),
+      check(STAGE_DAILY.equals(session.currentStage()) && !session.villageEntry(),
           "cross-stage warp with 0 fatigue must not alter session");
       check(queryInt(ctx, "SELECT COUNT(*) FROM character_dungeon_entry WHERE character_id=5") == 0,
           "rejected cross-stage warp must not write character_dungeon_entry");
@@ -519,15 +578,16 @@ public final class DungeonEntryResourceLimitsRegression {
     GameHandler handler = new GameHandler(ctx);
     var channel = new EmbeddedChannel();
     try {
-      Session session = makeSession(6, 6, STAGE_VILLAGE, true, channel);
+      Session session = makeSession(6, 6, STAGE_NORMAL, false, channel);
       session.account("u6");
       ctx.sessions().claimAccountOwnership(session);
+      prepareCrossStagePassage(ctx, session);
       handler.onPacket(session, buildSectorChangePacket("WarpToCrossEndgame"));
       List<Integer> ops = drainOpcodes(channel);
       check(ops.contains(1293), "cross-stage persist failure must emit 1293: " + ops);
       check(!ops.contains(36249) && !ops.contains(60229),
           "cross-stage persist failure must emit no business packets: " + ops);
-      check(STAGE_VILLAGE.equals(session.currentStage()) && session.villageEntry(),
+      check(STAGE_NORMAL.equals(session.currentStage()) && !session.villageEntry(),
           "cross-stage persist failure must keep session unchanged");
       check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=6") == 0,
           "cross-stage persist failure must roll back fatigue");
@@ -594,9 +654,10 @@ public final class DungeonEntryResourceLimitsRegression {
         futures.add(pool.submit(() -> {
           var channel = new EmbeddedChannel();
           try {
-            Session session = makeSession(8, 8, STAGE_VILLAGE, true, channel);
+            Session session = makeSession(8, 8, STAGE_NORMAL, false, channel);
             session.account("u8-" + workerIdx);
             ctx.sessions().claimAccountOwnership(session);
+            prepareCrossStagePassage(ctx, session);
             ready.countDown();
             go.await(5, TimeUnit.SECONDS);
             handler.onPacket(session, buildSectorChangePacket("WarpToCrossEndgame"));
@@ -606,7 +667,7 @@ public final class DungeonEntryResourceLimitsRegression {
                 && ops.contains(36249)
                 && ops.contains(60229)) {
               ok.incrementAndGet();
-            } else if (ops.contains(1293) && STAGE_VILLAGE.equals(session.currentStage())) {
+            } else if (ops.contains(1293) && STAGE_NORMAL.equals(session.currentStage())) {
               denied.incrementAndGet();
             }
           } catch (InterruptedException ie) {
@@ -698,7 +759,7 @@ public final class DungeonEntryResourceLimitsRegression {
       handler.onPacket(session, new Packet(0x9033, new byte[0]));
       drainOpcodes(channel);
 
-      byte[] mazeBody = encodeStartStageBody(STAGE_MAZE, false, 1, 1);
+      byte[] mazeBody = encodeStartStageBody(STAGE_MAZE, false, 1, 0);
       handler.onPacket(session, new Packet(53775, mazeBody));
       List<Integer> maze1Ops = drainOpcodes(channel);
       check(!maze1Ops.contains(1293), "first maze 0xD20F must succeed: " + maze1Ops);
@@ -735,7 +796,7 @@ public final class DungeonEntryResourceLimitsRegression {
 
       // 1. Injected beforeCommit exception on ParallelMaze (fatigue + gold + ticket).
       var mazeRes = DungeonEntry.authorize(
-          ctx, session, stageReq(STAGE_MAZE, false, false, 1, 1), null,
+          ctx, session, stageReq(STAGE_MAZE, false, false, 1, 0), null,
           (conn, recorded) -> {
             throw new IllegalStateException("injected maze beforeCommit failure");
           },
@@ -780,7 +841,7 @@ public final class DungeonEntryResourceLimitsRegression {
               + "BEGIN SELECT RAISE(ABORT, 'injected_entry_fail'); END");
       GameHandler handler = new GameHandler(ctx);
       try {
-        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 1)));
+        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 0)));
         List<Integer> failOps = drainOpcodes(channel);
         check(failOps.contains(1293) && !failOps.contains(36249),
             "onStageEnterMid beforeCommit DB failure must emit 1293 and no 36249: " + failOps);
@@ -830,7 +891,7 @@ public final class DungeonEntryResourceLimitsRegression {
 
       try {
         // 1. Maze entry: recordEntryInTxn succeeds inside beforeCommit, then SQLite COMMIT fails.
-        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 1)));
+        handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 0)));
         List<Integer> mazeOps = drainOpcodes(channel);
         check(mazeOps.contains(1293) && !mazeOps.contains(36249),
             "commit-phase maze failure must emit 1293 and no 36249: " + mazeOps);
@@ -895,6 +956,149 @@ public final class DungeonEntryResourceLimitsRegression {
     }
   }
 
+  private static void testSoloParallelMazeUnlockGateAndClearClosure(GameContext ctx)
+      throws Exception {
+    execSql(ctx,
+        "UPDATE game_character SET gold=500 WHERE id=12",
+        "INSERT INTO character_inventory(character_id, tab, slot, item_id, stack_count, equipped)"
+            + " VALUES(12, 0, 0, '" + TICKET_ID + "', 5, 0)",
+        "UPDATE game_character SET gold=500 WHERE id=13",
+        "INSERT INTO character_inventory(character_id, tab, slot, item_id, stack_count, equipped)"
+            + " VALUES(13, 0, 0, '" + TICKET_ID + "', 3, 0)");
+    var maze = ctx.stageInfos().catalog().references().maze();
+    check(maze != null, "fixture maze must be configured");
+    GameHandler handler = new GameHandler(ctx);
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = makeSession(12, 12, STAGE_VILLAGE, true, channel);
+      session.account("u12");
+      ctx.sessions().claimAccountOwnership(session);
+
+      // 1. Initial unlocked step is 1: requesting step 2 via 0xD20F must be rejected with 1293 and 0 resource debit.
+      handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 2, 0)));
+      List<Integer> lockedOps = drainOpcodes(channel);
+      check(lockedOps.contains(1293) && !lockedOps.contains(36249),
+          "locked maze step 2 must emit 1293 and no 36249: " + lockedOps);
+      check(queryInt(ctx, "SELECT gold FROM game_character WHERE id=12") == 500,
+          "locked maze step 2 rejection must not deduct gold");
+      check(queryInt(ctx,
+          "SELECT stack_count FROM character_inventory WHERE character_id=12 AND item_id='" + TICKET_ID + "'") == 5,
+          "locked maze step 2 rejection must not deduct ticket");
+      check(queryInt(ctx, "SELECT base_spent FROM character_fatigue WHERE character_id=12") == 0,
+          "locked maze step 2 rejection must not deduct fatigue");
+
+      // 2. Direct authorize on step 1 must pass through non-null mazeRoute on FrameInput & Consumption.
+      var routeHolder = new org.jfzr.world.stage.ParallelMazeRules.Route[1];
+      var directStage = DungeonEntry.authorize(
+          ctx, session, stageReq(STAGE_MAZE, false, false, 1, 0),
+          frame -> {
+            routeHolder[0] = frame.verifiedMazeRoute();
+            check(frame.verifiedMazeStep() == 1, "FrameInput verifiedMazeStep must be 1");
+            check(frame.consumption().mazeRoute() == frame.verifiedMazeRoute(),
+                "Consumption.mazeRoute must match FrameInput.verifiedMazeRoute");
+          });
+      check(directStage != null && routeHolder[0] != null,
+          "valid step 1 authorize must succeed and pass through non-null mazeRoute");
+      check(routeHolder[0].step() == 1, "passed mazeRoute.step must equal 1");
+
+      // 3. Full 0xD20F entry on step 1 -> boss settlement -> 0x3BBF clear advances party_maze_progress atomically.
+      handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 0)));
+      List<Integer> step1Ops = drainOpcodes(channel);
+      check(!step1Ops.contains(1293) && STAGE_MAZE.equals(session.currentStage()),
+          "valid step 1 0xD20F must enter maze: " + step1Ops);
+      String runId = session.dungeonRunId();
+      check(runId != null && !runId.isBlank(), "maze 0xD20F must allocate dungeonRunId");
+      handler.onPacket(session, new Packet(0xFE97, new byte[0]));
+      handler.onPacket(session, new Packet(0x9033, new byte[0]));
+      drainOpcodes(channel);
+
+      session.playerSerial(1012);
+      session.combatSector("SectorBoss");
+      session.combatBossSector(true);
+      session.stageRoom().waves().bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+      var combat = session.stageRoom().combat();
+      combat.setBossSerial(777);
+      check(combat.onMonsterDeath(session, 777) && combat.settlementDone(),
+          "authoritative boss death must mark settlementDone");
+
+      byte[] clearBody = new byte[8];
+      handler.onPacket(session, new Packet(0x3BBF, clearBody));
+      List<Integer> clearOps = drainOpcodes(channel);
+      check(clearOps.contains(0x2245), "first maze 0x3BBF clear must emit 0x2245 ack: " + clearOps);
+      int expectedNext = org.jfzr.world.stage.ParallelMazeRules.nextUnlockedStep(maze, 1, true);
+      int unlockedAfter = queryInt(ctx,
+          "SELECT max_unlocked_step FROM party_maze_progress WHERE character_id=12");
+      long updatedAtFirst = queryLong(ctx,
+          "SELECT updated_at FROM party_maze_progress WHERE character_id=12");
+      check(unlockedAfter == expectedNext && unlockedAfter >= 2,
+          "party_maze_progress must advance to " + expectedNext + ", got " + unlockedAfter);
+
+      // 4. Replaying same runId 0x3BBF must be idempotent and not update party_maze_progress again.
+      Thread.sleep(5L);
+      handler.onPacket(session, new Packet(0x3BBF, clearBody));
+      List<Integer> replayOps = drainOpcodes(channel);
+      check(replayOps.contains(0x2245), "replay 0x3BBF should still ack alreadyCleared: " + replayOps);
+      int unlockedAfterReplay = queryInt(ctx,
+          "SELECT max_unlocked_step FROM party_maze_progress WHERE character_id=12");
+      long updatedAtReplay = queryLong(ctx,
+          "SELECT updated_at FROM party_maze_progress WHERE character_id=12");
+      check(unlockedAfterReplay == unlockedAfter && updatedAtReplay == updatedAtFirst,
+          "replay 0x3BBF must not re-write party_maze_progress");
+
+      // 5. After unlocking step 2, requesting parallelMazeStep=2 via 0xD20F must now succeed.
+      handler.onPacket(session, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 2, 0)));
+      List<Integer> step2Ops = drainOpcodes(channel);
+      check(!step2Ops.contains(1293) && STAGE_MAZE.equals(session.currentStage()),
+          "unlocked step 2 0xD20F must succeed: " + step2Ops);
+
+      // 6. Rollback safety: if clear transaction aborts, party_maze_progress must NOT be written.
+      Session session13 = makeSession(13, 13, STAGE_VILLAGE, true, channel);
+      session13.account("u13");
+      ctx.sessions().claimAccountOwnership(session13);
+      handler.onPacket(session13, new Packet(53775, encodeStartStageBody(STAGE_MAZE, false, 1, 0)));
+      List<Integer> s13Ops = drainOpcodes(channel);
+      check(!s13Ops.contains(1293) && STAGE_MAZE.equals(session13.currentStage()),
+          "char 13 step 1 0xD20F must succeed: " + s13Ops);
+      handler.onPacket(session13, new Packet(0xFE97, new byte[0]));
+      handler.onPacket(session13, new Packet(0x9033, new byte[0]));
+      drainOpcodes(channel);
+      session13.playerSerial(1013);
+      session13.combatSector("SectorBoss");
+      session13.combatBossSector(true);
+      session13.stageRoom().waves().bind(session13, ctx.stageInfos().catalog(), System.nanoTime());
+      var combat13 = session13.stageRoom().combat();
+      combat13.setBossSerial(888);
+      check(combat13.onMonsterDeath(session13, 888) && combat13.settlementDone(),
+          "char 13 boss death must mark settlementDone");
+      execSql(ctx,
+          "CREATE TRIGGER trg_abort_maze_clear AFTER INSERT ON party_maze_progress "
+              + "WHEN NEW.character_id=13 BEGIN SELECT RAISE(ABORT, 'injected_clear_rollback'); END");
+      try {
+        handler.onPacket(session13, new Packet(0x3BBF, clearBody));
+        List<Integer> abortOps = drainOpcodes(channel);
+        check(!abortOps.contains(0x2245),
+            "rolled-back maze clear must not emit 0x2245 ack: " + abortOps);
+        check(queryInt(ctx,
+            "SELECT COUNT(*) FROM party_maze_progress WHERE character_id=13") == 0,
+            "rolled-back maze clear must not persist party_maze_progress");
+        check(queryInt(ctx,
+            "SELECT COUNT(*) FROM stage_clear_commit WHERE character_id=13") == 0,
+            "rolled-back maze clear must roll back stage_clear_commit");
+      } finally {
+        execSql(ctx, "DROP TRIGGER IF EXISTS trg_abort_maze_clear");
+      }
+      handler.onPacket(session13, new Packet(0x3BBF, clearBody));
+      List<Integer> recoveredClearOps = drainOpcodes(channel);
+      check(recoveredClearOps.contains(0x2245),
+          "maze clear retry after rollback must emit 0x2245 ack: " + recoveredClearOps);
+      check(queryInt(ctx,
+          "SELECT max_unlocked_step FROM party_maze_progress WHERE character_id=13") == expectedNext,
+          "maze clear retry after rollback must persist expected next unlocked step");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
   private static void testMissingFatigueTableFailsClosed(Path tempRoot, Path resRoot) throws Exception {
     Path isolatedDb = tempRoot.resolve("missing-fatigue.sqlite");
     prepareCatalogSchema(isolatedDb);
@@ -916,6 +1120,19 @@ public final class DungeonEntryResourceLimitsRegression {
         channel.finishAndReleaseAll();
       }
     }
+  }
+
+  private static void prepareCrossStagePassage(GameContext ctx, Session session) {
+    int serial = 1000 + session.characterId();
+    session.playerSerial(serial);
+    byte[] idFrame = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(4, serial).array();
+    session.stageRoom().combat().noteFrame(session, 0, 7641, idFrame);
+    if (session.dungeonRunId() == null || session.dungeonRunId().isBlank()) {
+      session.dungeonRunId("cross-run-" + session.characterId());
+    }
+    session.stageRoom().combat().enterSectorAfterGate(session, session.combatSector());
+    session.stageRoom().waves().bind(session, ctx.stageInfos().catalog(), System.nanoTime());
+    session.clearedSectors().add(session.currentStage() + "/" + session.combatSector());
   }
 
   private static void installDummyTower(Session session) throws Exception {
@@ -1078,6 +1295,15 @@ public final class DungeonEntryResourceLimitsRegression {
         ResultSet rs = ps.executeQuery()) {
       check(rs.next(), "query returned no rows: " + sql);
       return rs.getInt(1);
+    }
+  }
+
+  private static long queryLong(GameContext ctx, String sql) throws Exception {
+    try (Connection conn = ctx.database().open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      check(rs.next(), "query returned no rows: " + sql);
+      return rs.getLong(1);
     }
   }
 
