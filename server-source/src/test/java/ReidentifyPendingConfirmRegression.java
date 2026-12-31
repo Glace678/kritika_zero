@@ -118,7 +118,13 @@ public final class ReidentifyPendingConfirmRegression {
       verifyImmediateApplyWithoutProtector(dbPath);
       verifyProtectorStagedCancelAndRelogConfirm(dbPath);
       verifyAllInOneWithProtectorAnd328C(dbPath);
-      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (7/7)!");
+      verifyCaseAReassignInvalidatesPending(dbPath, resDir);
+      verifyCaseBUnmodifiedDaffAtomicClear(dbPath, resDir);
+      verifyCaseCOrphanHeadSelfHeal(dbPath);
+      verifyCaseDBaselineDriftRejected(dbPath);
+      verifyCaseEDisassembleAndCraftCleanup(dbPath, resDir);
+      verifyCaseFLegacySchemaUpgrade(tmpDir.resolve("legacy-reid.db"), resDir);
+      System.out.println("ALL REIDENTIFY PENDING CONFIRM REGRESSION CHECKS PASSED (13/13)!");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -174,8 +180,14 @@ public final class ReidentifyPendingConfirmRegression {
                         "",
                         List.of(Map.entry(0L, "AttackPower")))))) {
           var replies = dispatchAndDrain(ctx, session, channel, bad);
-          req(findReidentifyResult(replies) == 1,
-              "armor catalyst on weapon must return 0x3234 result=1");
+          if (bad.opcode() == 0xD73C) {
+            var res = findReidentifyAllInOneResult(replies);
+            req(res != null && res.result() == 1,
+                "armor catalyst on weapon via 0xD73C must return 0xE45E result=1");
+          } else {
+            req(findReidentifyResult(replies) == 1,
+                "armor catalyst on weapon via 0xDAFF must return 0x3234 result=1");
+          }
           req(stackCount(db, 5107L) == armorBefore, "armor catalyst must roll back on reject");
           req(stackCount(db, 5103L) == lockBefore, "lock stone must roll back on reject");
           req(stackCount(db, 5104L) == protectBefore, "protector must roll back on reject");
@@ -273,8 +285,9 @@ public final class ReidentifyPendingConfirmRegression {
                     0xD73C,
                     buildReidentifyPayload(
                         "Reidentify_All_01", "Reidentify_Protect_01", 0L, 0, "", List.of())));
-        req(findReidentifyResult(stagedNormal) == 0,
-            "normal catalyst + protector 0xD73C must succeed");
+        var stagedNormalRes = findReidentifyAllInOneResult(stagedNormal);
+        req(stagedNormalRes != null && stagedNormalRes.result() == 0,
+            "normal catalyst + protector 0xD73C must succeed with 0xE45E result=0");
         req(pendingCount(db, 101L, 5101L) == 1, "protector 0xD73C must stage pending row");
         String normalJson = queryString(
             db, "SELECT candidate_options_json FROM pending_reidentify_options WHERE character_id=101 AND instance_id=5101");
@@ -592,7 +605,7 @@ public final class ReidentifyPendingConfirmRegression {
         var svc = new RepairAndOptionService(db, resDir);
         svc.reassignNative(101L, 5101L, 5106L, 42L);
         String afterReassign = queryStats(db, 5101L);
-        req(afterReassign.equals("AttackPower=7.0;Defense=12.0;"),
+        req(afterReassign.equals("AttackPower=10.0;MaxHp=50.0;"),
             "Case A: 0xCA0C must write normal pool stats, got: " + afterReassign);
         req(pendingCount(db, 101L, 5101L) == 0,
             "Case A: 0xCA0C must atomically clear pending_reidentify_options in same txn");
@@ -604,7 +617,7 @@ public final class ReidentifyPendingConfirmRegression {
         channel.finishAndReleaseAll();
       }
     }
-    System.out.println("PASS [5/10]: Case A 0xCA0C atomically invalidates pending bookmark");
+    System.out.println("PASS [8/13]: Case A 0xCA0C atomically invalidates pending bookmark");
   }
 
   private static void verifyCaseBUnmodifiedDaffAtomicClear(Path dbPath, Path resDir)
@@ -633,7 +646,7 @@ public final class ReidentifyPendingConfirmRegression {
         req(pendingCount(db, 101L, 5101L) == 1, "Case B: pending row must exist");
 
         var svc = new RepairAndOptionService(db, resDir);
-        svc.reidentifyBag(101L, 0, 0, "Reidentify_Normal_01", 99L);
+        svc.reidentifyBag(101L, 0, 0, "Reidentify_All_01", 99L);
         req(pendingCount(db, 101L, 5101L) == 0,
             "Case B: unmodified reidentifyBag must clear pending in single txn without clearPendingIfExists");
         req(svc.confirmPendingReidentify(101L, null, true) == null,
@@ -642,16 +655,18 @@ public final class ReidentifyPendingConfirmRegression {
         channel.finishAndReleaseAll();
       }
     }
-    System.out.println("PASS [6/10]: Case B unmodified 0xDAFF clears pending in same transaction");
+    System.out.println("PASS [9/13]: Case B unmodified 0xDAFF clears pending in same transaction");
   }
 
   private static void verifyCaseCOrphanHeadSelfHeal(Path dbPath) throws Exception {
-    verifyOrphanHeadBranch(dbPath, true);
-    verifyOrphanHeadBranch(dbPath, false);
-    System.out.println("PASS [7/10]: Case C orphan head self-heals on confirm=true/false without overwriting gear A");
+    verifyOrphanHeadBranch(dbPath, true, false);
+    verifyOrphanHeadBranch(dbPath, false, false);
+    verifyOrphanHeadBranch(dbPath, false, true);
+    System.out.println("PASS [10/13]: Case C deleted/expired orphan head self-heals on confirm=true/false without overwriting gear A");
   }
 
-  private static void verifyOrphanHeadBranch(Path dbPath, boolean confirmFlag) throws Exception {
+  private static void verifyOrphanHeadBranch(Path dbPath, boolean confirmFlag, boolean expireInsteadOfDelete)
+      throws Exception {
     try (Database db = openDb(dbPath);
         GameContext ctx = newContext(db)) {
       resetWeapon5101(db, 123.5, 45.0);
@@ -674,27 +689,32 @@ public final class ReidentifyPendingConfirmRegression {
                         "",
                         List.of(Map.entry(0L, "AttackPower")))));
         req(findReidentifyResult(stageA) == 0, "Case C: stage gear A must succeed");
-        Thread.sleep(5L);
-        var stageB =
-            dispatchAndDrain(
-                ctx,
-                session,
-                channel,
-                nativePacket(
-                    0xDAFF,
-                    buildReidentifyPayload(
-                        "Reidentify_AllGood_01",
-                        "Reidentify_Protect_01",
-                        0L,
-                        1,
-                        "",
-                        List.of(Map.entry(0L, "AttackPower")))));
-        req(findReidentifyResult(stageB) == 0, "Case C: stage gear B must succeed");
+        long gearACreatedAt =
+            queryLong(
+                db,
+                "SELECT created_at_ms FROM pending_reidentify_options WHERE character_id=101 AND instance_id=5101");
+        // 插入一条更新的队头暂存记录模拟历史多挂起或边界外离包/过期场景
+        execSql(
+            db,
+            "INSERT INTO pending_reidentify_options("
+                + "character_id,instance_id,candidate_options_json,baseline_options_json,"
+                + "locked_indices_json,protector_item_id,evaluation_item_id,catalyst_item_id,created_at_ms) "
+                + "VALUES(101,5201,'{\"AttackPower\":200.0,\"CriticalDamage\":88.0}',"
+                + "'{\"AttackPower\":200.0,\"CriticalRating\":30.0}','[0]',"
+                + "'Reidentify_Protect_01','','Reidentify_AllGood_01',"
+                + (gearACreatedAt + 1000L)
+                + ")");
         req(pendingCount(db, 101L, 5101L) == 1 && pendingCount(db, 101L, 5201L) == 1,
             "Case C: both gear A and gear B must have pending rows");
 
-        // 模拟边界外离包（如丢弃/存仓/寄售）：直接从 character_inventory 删除装备 B
-        execSql(db, "DELETE FROM character_inventory WHERE id=5201 AND character_id=101");
+        if (expireInsteadOfDelete) {
+          execSql(
+              db,
+              "UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' "
+                  + "WHERE id=5201 AND character_id=101");
+        } else {
+          execSql(db, "DELETE FROM character_inventory WHERE id=5201 AND character_id=101");
+        }
 
         byte flagByte = confirmFlag ? (byte) 1 : (byte) 0;
         var healReplies =
@@ -768,7 +788,7 @@ public final class ReidentifyPendingConfirmRegression {
         channel.finishAndReleaseAll();
       }
     }
-    System.out.println("PASS [8/10]: Case D baseline drift rejects overwrite and clears stale pending");
+    System.out.println("PASS [11/13]: Case D baseline drift rejects overwrite and clears stale pending");
   }
 
   private static void verifyCaseEDisassembleAndCraftCleanup(Path dbPath, Path resDir)
@@ -828,7 +848,7 @@ public final class ReidentifyPendingConfirmRegression {
         channel.finishAndReleaseAll();
       }
     }
-    System.out.println("PASS [9/10]: Case E DisassembleService and CraftingService clean pending rows");
+    System.out.println("PASS [12/13]: Case E DisassembleService and CraftingService clean pending rows");
   }
 
   private static void verifyCaseFLegacySchemaUpgrade(Path legacyDbPath, Path resDir)
@@ -890,7 +910,7 @@ public final class ReidentifyPendingConfirmRegression {
               && cancelled.status() == RepairAndOptionService.PendingConfirmStatus.CANCELLED,
           "Case F: upgraded row cancel must return CANCELLED");
     }
-    System.out.println("PASS [10/10]: Case F legacy pending_reidentify_options schema auto-upgrades cleanly");
+    System.out.println("PASS [13/13]: Case F legacy pending_reidentify_options schema auto-upgrades cleanly");
   }
 
   private static void execSql(Database db, String sql) throws Exception {
@@ -922,7 +942,7 @@ public final class ReidentifyPendingConfirmRegression {
         "INSERT INTO character_inventory("
             + "id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,"
             + "stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
-            + "(5201,101,1,95201,107,'Weapon_CraftMat_01',0,1,1,0,0,'RARE',100.0,'p3:SDB-identify')");
+            + "(5201,101,1,95201,108,'Weapon_CraftMat_01',0,1,1,0,0,'RARE',100.0,'p3:SDB-identify')");
     execSql(
         db,
         "INSERT INTO equipment_instance_status VALUES"
@@ -1094,35 +1114,17 @@ public final class ReidentifyPendingConfirmRegression {
       st.execute("DELETE FROM ShopInfo");
       st.execute("INSERT INTO ShopInfo VALUES(1,'Test_Craft_Shop',1)");
       st.execute(
-          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
-              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
-              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
-      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,64,0,'GeneralInfo_CN.xml')");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, scope TEXT, tab_value INTEGER)");
-      st.execute("DELETE FROM inventory_tab_map");
-      st.execute(
-          "INSERT INTO inventory_tab_map VALUES"
-              + "('EQUIPMENT_TAB','ROLE',0),('CONSUME_TAB','ROLE',1),('MATERIAL_TAB','ROLE',2)");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT DEFAULT '')");
-      st.execute(
-          "CREATE TABLE IF NOT EXISTS DisassemblyOutput("
-              + "row_id INTEGER PRIMARY KEY, _parent_row_id TEXT, _parent_table TEXT, "
-              + "_ordinal TEXT, ItemId TEXT, QuantityRange TEXT)");
-      st.execute("INSERT INTO ItemDisassemblyInfo VALUES(1,'Mat','')");
-      st.execute("INSERT INTO DisassemblyOutput VALUES(1,'1','ItemDisassemblyInfo','0','Mat','(1,1)')");
-      st.execute(
           "INSERT INTO ItemInfo VALUES"
-              + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'',''),"
-              + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(103,'Reidentify_Lock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(106,'Reidentify_All_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'',''),"
-              + "(107,'Reidentify_Armor_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ARMOR','(0,0)','(0,0)','(0,0)','RARE',99,0,'','')");
+              + "(101,'Weapon_Reid_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'','','true'),"
+              + "(102,'Reidentify_AllGood_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false'),"
+              + "(103,'Reidentify_Lock_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false'),"
+              + "(104,'Reidentify_Protect_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false'),"
+              + "(105,'Reidentify_Eval_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_EVALUATION','','','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false'),"
+              + "(106,'Reidentify_All_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ALL','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false'),"
+              + "(107,'Reidentify_Armor_01','CONSUME_TAB','','1',0.0,'',NULL,NULL,'','REIDENTIFY_ALL','TargetItemType','ARMOR','(0,0)','(0,0)','(0,0)','RARE',99,0,'','','false'),"
+              + "(108,'Weapon_CraftMat_01','EQUIPMENT_TAB','MAIN_WEAPON','60',100.0,'true',NULL,NULL,'','','','','','','','RARE',1,0,'','','true'),"
+              + "(109,'Mat_Crafted_01','MATERIAL_TAB','','1',0.0,'',NULL,NULL,'','','','','','','','RARE',99,0,'','','false'),"
+              + "(110,'Event_Bind_EnhanceStone','CONSUME_TAB','','18',0.0,'',NULL,NULL,'','','','','','','','MIDDLE',99,0,'','','false')");
       st.execute(
           "INSERT INTO character_inventory(id,character_id,slot_key,item_serial,item_row_id,item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,option_choice) VALUES"
               + "(5101,101,0,95101,101,'Weapon_Reid_01',0,0,1,0,0,'RARE',100.0,'p3:SDB-identify'),"
