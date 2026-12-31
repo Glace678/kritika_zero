@@ -245,25 +245,51 @@ public final class P12GachaBoardService {
       Connection conn, int characterId, String eventId, int[] rejection) throws SQLException {
     long now = P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis());
     requireActiveEventInTx(conn, eventId, now, rejection);
+    BoardState existing = requireResettableBoardInTx(conn, characterId, eventId, rejection);
+    return commitResetBoardInTx(conn, existing, now);
+  }
+
+  static BoardState requireResettableBoardInTx(
+      Connection conn, int characterId, String eventId, int[] rejection) throws SQLException {
     BoardState existing = loadBoard(conn, characterId, eventId);
     if (existing == null) {
-      rejection[0] = ERR_RESET_CONDITION_NOT_MET;
-      rejection[1] = 0;
+      if (rejection != null) {
+        rejection[0] = ERR_RESET_CONDITION_NOT_MET;
+        rejection[1] = 0;
+      }
       throw new BusinessRejectionException("no board state to reset");
     }
-    rejection[1] = existing.resetCount();
-    if (existing.resetCount() >= existing.maxResetCount()) {
-      rejection[0] = ERR_RESET_LIMIT_REACHED;
+    if (rejection != null) {
+      rejection[1] = existing.resetCount();
+    }
+    if (existing.maxResetCount() <= 0
+        || existing.resetCount() < 0
+        || existing.resetCount() >= existing.maxResetCount()) {
+      if (rejection != null) {
+        rejection[0] = ERR_RESET_LIMIT_REACHED;
+      }
       throw new BusinessRejectionException("gacha board reset limit reached");
     }
     if (!canReset(existing)) {
-      rejection[0] = ERR_RESET_CONDITION_NOT_MET;
+      if (rejection != null) {
+        rejection[0] = ERR_RESET_CONDITION_NOT_MET;
+      }
       throw new BusinessRejectionException("reset condition not met");
     }
+    return existing;
+  }
+
+  static BoardState commitResetBoardInTx(Connection conn, BoardState existing, long nowMillis)
+      throws SQLException {
     int nextReset = existing.resetCount() + 1;
-    BoardState fresh = P12GachaBoardCodec.buildShuffledBoard(
-        characterId, eventId, existing.boardSize(), nextReset, existing.maxResetCount());
-    saveBoardInTx(conn, fresh, now);
+    BoardState fresh =
+        P12GachaBoardCodec.buildShuffledBoard(
+            existing.characterId(),
+            existing.eventId(),
+            existing.boardSize(),
+            nextReset,
+            existing.maxResetCount());
+    saveBoardInTx(conn, fresh, nowMillis);
     return fresh;
   }
 
