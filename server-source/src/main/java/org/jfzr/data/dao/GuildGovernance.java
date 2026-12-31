@@ -610,7 +610,7 @@ final class GuildGovernance {
       currentUpdateGuildMember.setLong(3, identifier);
       currentUpdateGuildMember.executeUpdate();
     }
-    if (nextGrade.equals("NORMAL")) {
+    if (!hasAuthority(connection, currentGuild.oid(), nextGrade, GuildDao.AUTH_KEY_RECRUIT, true)) {
       GuildInvitations.revokeByInviter(connection, currentGuild.oid(), identifier);
     }
     return new GuildDao.Change(0, currentGuild, identifier, true);
