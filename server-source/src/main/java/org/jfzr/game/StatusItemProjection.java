@@ -270,22 +270,38 @@ final class StatusItemProjection {
 
   private static long earliestEquippedExpiryMs(Database db, long characterId) throws Exception {
     try (Connection conn = db.open()) {
-      if (!TradeModels.tableExists(conn, "character_equipment")
-          || !TradeModels.tableExists(conn, "character_inventory")
+      if (!TradeModels.tableExists(conn, "character_inventory")
           || !TradeModels.columnExists(conn, "character_inventory", "expire_time")) {
         return Long.MAX_VALUE;
       }
-      String sql = "SELECT MIN(CAST((julianday(v.expire_time) - 2440587.5) * 86400000.0 AS"
-          + " INTEGER)) FROM character_equipment e JOIN character_inventory v ON"
-          + " v.id=e.instance_id AND v.character_id=e.character_id WHERE e.character_id=? AND"
-          + " v.equipped=1 AND coalesce(v.expire_time,'')<>'' AND"
-          + " julianday(v.expire_time)>julianday('now')";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, characterId);
-        try (ResultSet rows = ps.executeQuery()) {
-          if (rows.next() && rows.getObject(1) != null) {
-            return rows.getLong(1);
-          }
+      long earliest = Long.MAX_VALUE;
+      if (TradeModels.tableExists(conn, "character_equipment")) {
+        String equipSql = "SELECT MIN(CAST((julianday(v.expire_time) - 2440587.5) * 86400000.0 AS"
+            + " INTEGER)) FROM character_equipment e JOIN character_inventory v ON"
+            + " v.id=e.instance_id AND v.character_id=e.character_id WHERE e.character_id=? AND"
+            + " v.equipped=1 AND coalesce(trim(v.expire_time),'')<>'' AND"
+            + " julianday(v.expire_time)>julianday('now')";
+        earliest = Math.min(earliest, queryMinExpiryMs(conn, equipSql, characterId));
+      }
+      if (TradeModels.tableExists(conn, "p3_worn")) {
+        String wornSql = "SELECT MIN(CAST((julianday(v.expire_time) - 2440587.5) * 86400000.0 AS"
+            + " INTEGER)) FROM p3_worn w JOIN character_inventory v ON"
+            + " v.id=w.instance AND v.character_id=w.character_id WHERE w.character_id=? AND"
+            + " v.equipped=1 AND coalesce(trim(v.expire_time),'')<>'' AND"
+            + " julianday(v.expire_time)>julianday('now')";
+        earliest = Math.min(earliest, queryMinExpiryMs(conn, wornSql, characterId));
+      }
+      return earliest;
+    }
+  }
+
+  private static long queryMinExpiryMs(Connection conn, String sql, long characterId)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rows = ps.executeQuery()) {
+        if (rows.next() && rows.getObject(1) != null) {
+          return rows.getLong(1);
         }
       }
     }
