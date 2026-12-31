@@ -19,12 +19,8 @@ final class EquipmentIdentificationValues {
       Set.of("NECKLACE", "EARRING", "RING", "BRACELET", "BELT");
   private static final Set<String> AVATAR_EXTRA_PARTS =
       Set.of("WING", "BADGE", "WAPPEN", "EYE", "FACE", "HAIR");
-  static final String CATALYST_EFFECTS =
-      "('REIDENTIFY_ALL_GOOD','REIDENTIFY_ALL','REIDENTIFY_ALL_IN_ONE')";
   static final String PROTECTOR_EFFECTS =
       "('REIDENTIFY_PROTECT','REIDENTIFY_PROTECTOR','PROTECT_REIDENTIFY','REIDENTIFY_KEEP_OPTION','REIDENTIFY_SELECT_OPTION')";
-  static final String EVALUATION_EFFECTS =
-      "('REIDENTIFY_EVALUATION','REIDENTIFY_EVALUATE','REIDENTIFY_GRADE_UP','EVALUATE_REIDENTIFY','REIDENTIFY_QUALITY')";
   static final String LOCK_EFFECTS =
       "('REIDENTIFY_LOCK','REIDENTIFY_OPTION_LOCK','LOCK_IDENTIFY_OPTION','REIDENTIFY_SELECT_LOCK')";
 
@@ -599,24 +595,20 @@ final class EquipmentIdentificationValues {
   }
 
   static LinkedHashMap<String, Double> consumeReidentifyBundle(
-      Connection connection, long owner, String catalystItemId, String protectorId,
+      Connection connection, long owner, FeatureDb.InvRow catalystBefore, String protectorId,
       String evaluationId, Map<String, Double> existing, Map<Integer, String> changeOptions,
       boolean journal, List<Integer> lockedIndicesOut, List<RewardInventory.Removed> consumedOut)
       throws SQLException {
-    consumedOut.add(consumeEligibleItem(
-        connection, owner, catalystItemId, CATALYST_EFFECTS, journal, 0xDAFF,
-        "Missing eligible reforge catalyst"));
+    if (!evaluationId.isBlank()) {
+      throw new IllegalArgumentException("Reidentify evaluation item is not supported");
+    }
+    consumedOut.add(decrementRow(connection, owner, catalystBefore, journal, 0xDAFF));
     var locked = lockOptionsAndConsume(
         connection, owner, existing, changeOptions, lockedIndicesOut, consumedOut);
     if (!protectorId.isBlank()) {
       consumedOut.add(consumeEligibleItem(
           connection, owner, protectorId, PROTECTOR_EFFECTS, false, 0,
           "Missing eligible reidentify protector"));
-    }
-    if (!evaluationId.isBlank()) {
-      consumedOut.add(consumeEligibleItem(
-          connection, owner, evaluationId, EVALUATION_EFFECTS, false, 0,
-          "Missing eligible reidentify evaluation item"));
     }
     return locked;
   }

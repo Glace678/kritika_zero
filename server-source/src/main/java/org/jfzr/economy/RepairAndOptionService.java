@@ -49,7 +49,8 @@ public final class RepairAndOptionService {
       String worn,
       Map<String, Double> candidateOptions,
       List<Integer> lockedIndices,
-      List<RewardInventory.Removed> consumed) {}
+      List<RewardInventory.Removed> consumed,
+      boolean staged) {}
 
   public record PendingConfirm(
       long instance, String worn, boolean confirmed, Map<String, Double> appliedOptions) {}
@@ -332,22 +333,31 @@ public final class RepairAndOptionService {
     var lockedIndices = new ArrayList<Integer>();
     boolean journal = UnifiedGameLedgerRepository.enabled();
     try {
+      var selected = EquipmentIdentificationValues.findCatalyst(
+          connection, owner, gear, details, null, catalystItemId);
       var locked = EquipmentIdentificationValues.consumeReidentifyBundle(
-          connection, owner, catalystItemId, protectorId, evaluationId,
+          connection, owner, selected.before(), protectorId, evaluationId,
           existing, changeOptions, journal, lockedIndices, consumed);
       var rolledUnlocked = options.rollWithLocks(
           gear.part, gear.grade, gear.level, details.equipCategory(), details.specificTableId(),
-          true, seed, locked.keySet());
+          selected.goodPool(), seed, locked.keySet());
       var candidate = new LinkedHashMap<String, Double>(locked);
       candidate.putAll(EquipmentIdentificationValues.resolveValues(connection, gear, rolledUnlocked, details.stats()));
       long wallet = EconomyTransaction.gold(connection, owner, 0L);
-      EquipmentIdentificationValues.savePending(
-          connection, owner,
-          new EquipmentIdentificationValues.PendingRecord(
-              gear.id, candidate, lockedIndices, protectorId, evaluationId, catalystItemId, System.currentTimeMillis()));
+      boolean staged = !protectorId.isBlank();
+      if (staged) {
+        EquipmentIdentificationValues.savePending(
+            connection, owner,
+            new EquipmentIdentificationValues.PendingRecord(
+                gear.id, candidate, lockedIndices, protectorId, evaluationId, catalystItemId, System.currentTimeMillis()));
+      } else {
+        EquipmentIdentificationValues.writeResolved(connection, gear.id, candidate);
+        persistIdentifyFlag(connection, owner, gear.id);
+        EquipmentIdentificationValues.deletePending(connection, owner, gear.id);
+      }
       return new PendingReidentify(
           wallet, gear.id, gear.worn, Collections.unmodifiableMap(candidate),
-          List.copyOf(lockedIndices), List.copyOf(consumed));
+          List.copyOf(lockedIndices), List.copyOf(consumed), staged);
     } catch (P12WaveStateDao.BusinessRejectionException rejected) {
       throw new IllegalArgumentException(rejected.getMessage(), rejected);
     }
