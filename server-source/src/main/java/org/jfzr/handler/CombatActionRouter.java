@@ -548,6 +548,15 @@ public final class CombatActionRouter {
     out[offset + 3] = (byte) ((value >>> 24) & 0xFF);
   }
 
+  private static boolean isAppliedFromPlayerHpFrame(int playerSerial, int opcode, byte[] body) {
+    if (playerSerial <= 0 || opcode != 59254 || body == null || body.length < 18) {
+      return false;
+    }
+    int targetSerial = StageCombatState.readU32Static(body, 0);
+    int sourceSerial = StageCombatState.readU32Static(body, 14);
+    return sourceSerial == playerSerial && targetSerial != playerSerial;
+  }
+
   static void onProjectileHit(GameHandler game, Session clientSession, Packet packet) {
     byte[] payload = filterProjectileHitRate(clientSession, capProjectileHitBody(packet.body()), System.nanoTime());
     if (payload != null && payload.length >= PROJECTILE_HIT_HEADER_BYTES
@@ -555,28 +564,35 @@ public final class CombatActionRouter {
         && StageCombatState.readU32Static(payload, 4) == 0) {
       return;
     }
-    ProjectileHitCounts rawCounts = parseProjectileHitCounts(payload, clientSession.playerSerial());
+    int playerSerial = clientSession.playerSerial();
+    ProjectileHitCounts rawCounts = parseProjectileHitCounts(payload, playerSerial);
     if (FairPlayReportBridge.enforceReportsEnabled()
         && isHitDropBlocked(clientSession)
         && rawCounts.toPlayer() == 0) {
       return;
     }
+    int[] appliedFromPlayer = new int[1];
     long hitsBefore = clientSession.stageRoom().metrics().questEvidence().hits();
     org.jfzr.combat.CombatFeedbackSync.start(game.ctx, clientSession);
     int onHitReport =
         CombatHandler.onHitReport(
             clientSession,
             payload,
-            (number, out) ->
-                game.ctx.sendPacket(clientSession, new Packet(number, out)));
+            (number, out) -> {
+              if (isAppliedFromPlayerHpFrame(playerSerial, number, out)) {
+                appliedFromPlayer[0]++;
+              }
+              game.ctx.sendPacket(clientSession, new Packet(number, out));
+            });
     long hitsDelta = clientSession.stageRoom().metrics().questEvidence().hits() - hitsBefore;
     int verifiedToPlayer = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, hitsDelta));
+    int verifiedFromPlayer = Math.min(Math.max(0, onHitReport - verifiedToPlayer), appliedFromPlayer[0]);
     auditProjectileHit(
         game.ctx.database(),
         clientSession,
-        rawCounts.fromPlayer(),
+        verifiedFromPlayer,
         verifiedToPlayer,
-        MonsterAiScheduler.latestAttackWindowSnapshot(clientSession.playerSerial()));
+        MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
     org.jfzr.combat.CombatFeedbackSync.flush(game.ctx, clientSession);
     game.questSync.drainDeaths(clientSession);
     MonsterLootSync.drain(game.ctx, clientSession);

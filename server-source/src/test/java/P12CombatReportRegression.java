@@ -1484,7 +1484,20 @@ public final class P12CombatReportRegression {
         }
       }
 
-      // 1. 夹带无效攻击者 999999 的假 toPlayer 经 CombatHandler.onHitReport 结算后 hits 增量为 0，无法重置审计基线
+      // 1. 夹带无效攻击者 99999 / 999999 的假 toPlayer 经 CombatHandler.onHitReport 结算后 hits 增量为 0，无法重置审计基线
+      byte[] forged99999ToPlayer = projectileHitEntriesBody(new int[][] {{playerSerial, 99999}});
+      long hitsBefore99999 = session.stageRoom().metrics().questEvidence().hits();
+      org.jfzr.protocol.CombatHandler.onHitReport(session, forged99999ToPlayer, (op, out) -> {});
+      long hitsAfter99999 = session.stageRoom().metrics().questEvidence().hits();
+      int verified99999 = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, hitsAfter99999 - hitsBefore99999));
+      check(verified99999 == 0, "forged attackerSerial 99999 toPlayer yields 0 verified hits");
+      var afterForged99999 = CombatActionRouter.auditProjectileHit(
+          db, session, 0, verified99999,
+          MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial));
+      check(afterForged99999.unreportedAttackWindows() >= CombatActionRouter.HIT_DROP_MIN_ATTACK_WINDOWS
+          && afterForged99999.reportedToPlayer() == 0L,
+          "forged attackerSerial 99999 toPlayer does not reset unreportedAttackWindows");
+
       var rawCounts = CombatActionRouter.parseProjectileHitCounts(fakeMixedPacket, playerSerial);
       check(rawCounts.fromPlayer() == 1 && rawCounts.toPlayer() == 1,
           "fake mixed 0xA6B8 raw counts contain 1 outgoing and 1 fake toPlayer");

@@ -168,17 +168,20 @@ public final class MonsterAiBrain {
   }
 
   public void setHp(double newHp, double newMaxHp, long nowMs) {
+    syncHp(newHp, newMaxHp, nowMs);
+  }
+
+  public AiEvent syncHp(double newHp, double newMaxHp, long nowMs) {
     if (isDead() || !Double.isFinite(newHp) || !Double.isFinite(newMaxHp) || newMaxHp <= 0.0) {
-      return;
+      return null;
     }
     long eventNowMs = clampEventTime(nowMs);
     this.maxHp = newMaxHp;
     this.hp = Math.clamp(newHp, 0.0, newMaxHp);
     if (this.hp <= 0.0) {
-      transition(State.DEAD, eventNowMs);
-      return;
+      return transition(State.DEAD, eventNowMs);
     }
-    checkBossEnrage(eventNowMs);
+    return checkBossEnrage(eventNowMs);
   }
 
   public AiEvent applyDamage(double amount, long nowMs) {

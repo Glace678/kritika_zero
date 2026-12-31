@@ -406,6 +406,31 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return best.snapshot();
   }
 
+  public static AttackWindowSnapshot latestAttackWindowSnapshot(
+      MonsterAiScheduler preferredRoom, int targetSerial) {
+    if (targetSerial <= 0) {
+      return AttackWindowSnapshot.EMPTY;
+    }
+    if (preferredRoom != null) {
+      return preferredRoom.attackWindowSnapshot(targetSerial);
+    }
+    return latestAttackWindowSnapshot(targetSerial);
+  }
+
+  public static boolean isNewerWindow(
+      AttackWindowSnapshot candidate, AttackWindowSnapshot current) {
+    if (candidate == null || candidate.hitWindowCount() <= 0L) {
+      return false;
+    }
+    if (current == null || current.hitWindowCount() <= 0L) {
+      return true;
+    }
+    if (candidate.lastWindowMs() != current.lastWindowMs()) {
+      return candidate.lastWindowMs() > current.lastWindowMs();
+    }
+    return candidate.hitWindowCount() > current.hitWindowCount();
+  }
+
   private static boolean isPreferredWindow(
       TrackedWindow candidate, boolean candidateLiving, TrackedWindow current, boolean currentLiving) {
     if (current.snapshot().hitWindowCount() <= 0L) {
@@ -417,7 +442,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (candidate.seq() != current.seq()) {
       return candidate.seq() > current.seq();
     }
-    return candidate.snapshot().lastWindowMs() > current.snapshot().lastWindowMs();
+    return isNewerWindow(candidate.snapshot(), current.snapshot());
   }
 
   private void recordAttackWindow(int targetSerial, long nowMs) {
@@ -463,6 +488,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   public List<MonsterAiBrain.AiEvent> tickOnce(long nowMs) {
     if (!hasLivingActor()) {
+      pruneStaleAttackers();
       return List.of();
     }
     return tickLivingRoom(normalizeTickNowMs(nowMs));
@@ -477,6 +503,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
+    pruneStaleAttackers();
     recordMonotonicNowMs(nowMs);
     List<TargetSnapshot> candidates = filterValidTargets(targetsSupplier.get());
     TargetSnapshot target = candidates.isEmpty() ? TargetSnapshot.NONE : candidates.getFirst();
@@ -588,9 +615,41 @@ public final class MonsterAiScheduler implements AutoCloseable {
     }
   }
 
+  private void pruneStaleAttackers() {
+    List<Registration> snapshot;
+    synchronized (attackers) {
+      if (attackers.isEmpty()) {
+        return;
+      }
+      snapshot = new ArrayList<>(attackers);
+    }
+    for (var registration : snapshot) {
+      if (!current(registration)) {
+        freeWindup(registration);
+        continue;
+      }
+      var brain = registration.brain;
+      synchronized (brain) {
+        if (!current(registration) || brain.isDead() || !activeAttack(brain.state())) {
+          freeWindup(registration);
+        }
+      }
+    }
+  }
+
   private static boolean activeAttack(MonsterAiBrain.State state) {
     return state == MonsterAiBrain.State.TELEGRAPH || state == MonsterAiBrain.State.ATTACK
         || state == MonsterAiBrain.State.COMBO;
+  }
+
+  public MonsterAiBrain.AiEvent setHp(int serial, double newHp, double newMaxHp, long nowMs) {
+    var registration = brains.get(serial);
+    if (registration == null) {
+      return null;
+    }
+    long normalizedNowMs = normalizeExternalNowMs(nowMs, false);
+    recordMonotonicNowMs(normalizedNowMs);
+    return change(registration, false, brain -> brain.syncHp(newHp, newMaxHp, normalizedNowMs));
   }
 
   public MonsterAiBrain.AiEvent applyDamage(int serial, double amount, long nowMs) {
