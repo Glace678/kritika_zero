@@ -15,9 +15,12 @@ import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.util.Hex;
+import org.jfzr.util.TextSanitizer;
 import static org.jfzr.handler.GameHandler.log;
 
 final class CharacterLifecycle {
+  private static final int MAX_CHARACTER_NAME_CODE_POINTS = 32;
+  private static final int MAX_CHARACTER_NAME_UTF8_BYTES = 96;
   static void onCreatePlayer(GameHandler game, Session clientSession, Packet packet) {
     String loginName = clientSession.account();
     byte[] creationBytes = packet.body();
@@ -147,10 +150,11 @@ final class CharacterLifecycle {
 
   static int availableCreationSlot(GameHandler game,
       Session clientSession, String loginName, String requestedName, int classType) {
-    if (requestedName == null || requestedName.isBlank()) {
-      log.warn(
-          "[Game]  "
-              + " \u521b\u5efa\u88ab\u62d2\uff1a\u8bf7\u6c42\u91cc\u89e3\u6790\u4e0d\u51fa\u89d2\u8272\u540d");
+    if (requestedName == null
+        || requestedName.isBlank()
+        || !TextSanitizer.isValidText(
+            requestedName, MAX_CHARACTER_NAME_CODE_POINTS, MAX_CHARACTER_NAME_UTF8_BYTES)) {
+      log.warn("[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u540d\u975e\u6cd5\u6216\u8d85\u957f");
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return -1;
     }
