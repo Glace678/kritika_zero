@@ -69,7 +69,13 @@ public final class ConservativeAdvancement {
                 || !(distanceTolerance > 0)) {
             throw new IllegalArgumentException("invalid time or clearance");
         }
-        Vec3 velocity = first.velocity().minus(second.velocity());
+        double vx = first.velocity().x() - second.velocity().x();
+        double vy = first.velocity().y() - second.velocity().y();
+        double vz = first.velocity().z() - second.velocity().z();
+        if (!Double.isFinite(vx) || !Double.isFinite(vy) || !Double.isFinite(vz)) {
+            return initialContact(first, second, clearance, distanceTolerance);
+        }
+        Vec3 velocity = new Vec3(vx, vy, vz);
         double rotationalSpeed = tipSpeed(first) + tipSpeed(second);
         double time = 0;
         double distance = 0;
@@ -101,7 +107,7 @@ public final class ConservativeAdvancement {
             if (nextTime > duration || time == duration) {
                 return new Result(State.CLEAR, duration, distance, iteration);
             }
-            if (isStalled(time, nextTime, duration, distance, clearance, distanceTolerance)) {
+            if (!Double.isFinite(step) || !Double.isFinite(nextTime) || nextTime <= time || isStalled(time, nextTime, duration, distance, clearance, distanceTolerance)) {
                 return new Result(State.POTENTIAL_CONTACT, time, distance, iteration);
             }
             time = nextTime;
