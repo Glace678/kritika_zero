@@ -43,6 +43,9 @@ public final class L003EquipmentRollbackTest {
       verifyEquipmentTabShortByOneRollsBack(tempDir.resolve("eq_short.db"));
       verifyAvatarTabFullRollsBack(tempDir.resolve("avatar_full.db"));
       verifyExactFitJointUnequipAndReconnectPersistence(tempDir.resolve("exact_fit.db"));
+      verifyNoUnequipClassChangeBumpsStatusRevision(tempDir.resolve("no_unequip_rev.db"));
+      verifyImprintingSlotUnequipAndFullBagRollback(tempDir.resolve("imprinting.db"));
+      verifyItemRowIdDriftDetectedAndRollsBackWhenFull(tempDir.resolve("row_id_drift.db"));
       System.out.println("PASS L003EquipmentRollbackTest");
     } finally {
       deleteRecursively(tempDir);
@@ -102,6 +105,132 @@ public final class L003EquipmentRollbackTest {
     // Reopen Database on the same SQLite file to verify post-reconnect persistence & metadata.
     try (Database reconnected = new Database(dbPath.toString())) {
       assertReconnectAndMetadataIntact(reconnected);
+    }
+  }
+
+  private static void verifyNoUnequipClassChangeBumpsStatusRevision(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      seedBaseFixture(db, 8);
+      exec(
+          db,
+          "CREATE TABLE p3_status_revision(character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
+          "DELETE FROM character_equipment WHERE instance_id IN (101,102,103)",
+          "DELETE FROM p3_worn WHERE instance IN (105,107)",
+          "UPDATE character_inventory SET equipped=0, slot_index=0 WHERE id IN (101,102,103,105,107)",
+          "UPDATE character_inventory SET stack_count=2 WHERE id=500");
+
+      UnequipResult first = runSimulatedClassChange(db, CHAR_ID, CLASS_MAGE);
+      require(first.unequippedItems().isEmpty(), "expected zero unequipped items");
+      require(
+          scalar(db, "SELECT revision FROM p3_status_revision WHERE character_id=1001") == 1L,
+          "no-unequip class change must insert p3_status_revision=1");
+
+      UnequipResult second = runSimulatedClassChange(db, CHAR_ID, CLASS_WARRIOR);
+      require(second.unequippedItems().isEmpty(), "expected zero unequipped items on 2nd change");
+      require(
+          scalar(db, "SELECT revision FROM p3_status_revision WHERE character_id=1001") == 2L,
+          "second no-unequip class change must increment p3_status_revision to 2");
+    }
+  }
+
+  private static void verifyImprintingSlotUnequipAndFullBagRollback(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      seedBaseFixture(db, 8);
+      exec(
+          db,
+          "CREATE TABLE p3_status_revision(character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
+          "CREATE TABLE p8_imprinting_slot(character_id INTEGER NOT NULL, slot_type INTEGER NOT NULL,"
+              + " imprinting_id TEXT NOT NULL, imprinting_grade INTEGER NOT NULL,"
+              + " instance_id INTEGER, PRIMARY KEY(character_id, slot_type))",
+          "INSERT INTO inventory_tab_map VALUES(3,'ROLE','MATERIAL_TAB')",
+          "UPDATE ClassInfo SET EquipCategories = EquipCategories || '|WARRIOR_IMPRINT' WHERE ClassType=1",
+          "INSERT INTO ItemInfo VALUES"
+              + "(11,'WAR_IMPRINT_BLADE','MATERIAL_TAB','IMPRINT','WARRIOR_IMPRINT','','','',''),"
+              + "(12,'COMMON_IMPRINT_STONE','MATERIAL_TAB','IMPRINT','','','','','')",
+          "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,stack_count,equipped,enhance_level,tab) VALUES"
+              + "(201,1001,0,-1,900201,0,'WAR_IMPRINT_BLADE',11,1,1,3,3),"
+              + "(202,1001,0,-1,900202,0,'COMMON_IMPRINT_STONE',12,1,1,3,3)",
+          "INSERT INTO p8_imprinting_slot(character_id,slot_type,imprinting_id,imprinting_grade,instance_id) VALUES"
+              + "(1001,0,'WAR_IMPRINT_BLADE',3,201),"
+              + "(1001,1,'COMMON_IMPRINT_STONE',3,202)");
+
+      // Fill MATERIAL_TAB (tab 3) to capacity 8/8 -> full bag must roll back entire class change.
+      fillBagSlots(db, 3, 8, 9000L);
+      InsufficientInventorySpaceException caught =
+          expectInsufficientSpace(() -> runSimulatedClassChange(db, CHAR_ID, CLASS_MAGE));
+      require("MATERIAL_TAB".equals(caught.bagTabCode()), "expected MATERIAL_TAB failure, got " + caught.bagTabCode());
+      require(caught.requiredSlots() == 1, "expected requiredSlots=1");
+      require(caught.availableSlots() == 0, "expected availableSlots=0");
+      assertRollbackInvariants(db);
+      require(
+          scalar(db, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=1001") == 2,
+          "both p8_imprinting_slot rows must remain after rollback");
+      require(
+          scalar(db, "SELECT count(*) FROM character_inventory WHERE id=201 AND equipped=1 AND slot_index=-1") == 1,
+          "incompatible imprinting instance 201 must remain equipped on rollback");
+      require(
+          scalar(db, "SELECT count(*) FROM p3_status_revision WHERE character_id=1001") == 0,
+          "p3_status_revision must roll back on failure");
+
+      // Free slot 4 in MATERIAL_TAB -> exact-fit unequip succeeds for all 6 incompatible items.
+      exec(db, "DELETE FROM character_inventory WHERE character_id=1001 AND tab=3 AND slot_index=4");
+      UnequipResult result = runSimulatedClassChange(db, CHAR_ID, CLASS_MAGE);
+      require(result.unequippedItems().size() == 6, "expected 6 unequipped items including imprinting");
+      List<UnequippedItem> impMoved =
+          result.unequippedItems().stream()
+              .filter(item -> L003EquipmentCompatibilityService.SOURCE_IMPRINTING.equals(item.sourceTable()))
+              .toList();
+      require(impMoved.size() == 1, "expected 1 p8_imprinting_slot unequipped item");
+      require(impMoved.get(0).instanceId() == 201L, "expected imprinting instance 201");
+      require(impMoved.get(0).bagTabValue() == 3 && impMoved.get(0).bagSlotIndex() == 4,
+          "imprinting must return to MATERIAL_TAB slot 4");
+      require(impMoved.get(0).bagSlotKey() == SlotKey.of(4), "imprinting slot_key mismatch");
+      require(
+          scalar(db, "SELECT count(*) FROM p8_imprinting_slot WHERE character_id=1001") == 1,
+          "only universal imprinting 202 should remain in p8_imprinting_slot");
+      require(
+          scalar(db, "SELECT slot_index FROM character_inventory WHERE id=201 AND tab=3 AND equipped=0") == 4,
+          "imprinting 201 must be unequipped in MATERIAL_TAB slot 4");
+      require(
+          scalar(db, "SELECT revision FROM p3_status_revision WHERE character_id=1001") == 1L,
+          "p3_status_revision must increment to 1 on commit");
+    }
+  }
+
+  private static void verifyItemRowIdDriftDetectedAndRollsBackWhenFull(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      seedBaseFixture(db, 8);
+      exec(
+          db,
+          "CREATE TABLE p3_status_revision(character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
+          // Add duplicate ItemInfo.Id row to ensure COALESCE join never duplicates scan rows.
+          "INSERT INTO ItemInfo VALUES"
+              + "(99,'WAR_GREATSWORD','EQUIPMENT_TAB','MAIN_WEAPON','WARRIOR_SWORD','','','','')",
+          // Drift item_row_id on equipped weapon (101) and avatar (105).
+          "UPDATE character_inventory SET item_row_id=99999 WHERE id=101",
+          "UPDATE character_inventory SET item_row_id=0 WHERE id=105");
+
+      // Fill 6 of 8 slots in EQUIPMENT_TAB -> only 2 free slots, drifted weapon must still count as 3rd.
+      fillBagSlots(db, TAB_EQUIPMENT, 6, 9500L);
+      InsufficientInventorySpaceException caught =
+          expectInsufficientSpace(() -> runSimulatedClassChange(db, CHAR_ID, CLASS_MAGE));
+      require("EQUIPMENT_TAB".equals(caught.bagTabCode()), "expected EQUIPMENT_TAB failure with drifted row_id");
+      require(caught.requiredSlots() == 3, "drifted weapon must be counted: requiredSlots=3, got " + caught.requiredSlots());
+      assertRollbackInvariants(db);
+
+      // Clear filler slots -> drifted weapon & drifted avatar must both unequip cleanly once.
+      exec(db, "DELETE FROM character_inventory WHERE id >= 9500");
+      UnequipResult result = runSimulatedClassChange(db, CHAR_ID, CLASS_MAGE);
+      require(result.unequippedItems().size() == 5, "expected exactly 5 unequipped items with drifted row_ids");
+      require(
+          scalar(db, "SELECT equipped FROM character_inventory WHERE id=101") == 0,
+          "drifted weapon 101 must be unequipped");
+      require(
+          scalar(db, "SELECT equipped FROM character_inventory WHERE id=105") == 0,
+          "drifted avatar 105 must be unequipped");
+      require(
+          scalar(db, "SELECT count(*) FROM character_equipment WHERE character_id=1001") == 2,
+          "only 2 compatible regular items may remain equipped");
     }
   }
 

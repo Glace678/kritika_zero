@@ -1,5 +1,5 @@
-// 【模块职责】在单笔 SQLite 写事务内双表扫描不兼容常规装备与 p3_worn 时装/宠物，校验容量后原子卸回背包。
-// 【上游入口与下游输出】转职编排层在扣券与改职同一 WriteTxn 中调用 unequipIncompatibleInTxn；读写 character_equipment、p3_worn 与 character_inventory。
+// 【模块职责】在单笔 SQLite 写事务内三表扫描不兼容常规装备、p3_worn 时装/宠物与 p8_imprinting_slot 刻印，校验容量后原子卸回背包并递增 p3_status_revision。
+// 【上游入口与下游输出】转职编排层在扣券与改职同一 WriteTxn 中调用 unequipIncompatibleInTxn；读写 character_equipment、p3_worn、p8_imprinting_slot、character_inventory 与 p3_status_revision。
 // 【线程模型与不变量】所有读写共享调用方 Connection/WriteTxn；任一页签空槽不足立即抛 InsufficientInventorySpaceException 整笔回滚，绝不落库 slot_index=-1 且不触碰强化/镶嵌/附魔副表。
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改扫描、页签映射或槽位分配逻辑后运行 org.jfzr.expansion.L003EquipmentRollbackTest。
 
@@ -25,6 +25,7 @@ import org.jfzr.util.SlotKey;
 public final class L003EquipmentCompatibilityService {
   public static final String SOURCE_EQUIPMENT = "character_equipment";
   public static final String SOURCE_WORN = "p3_worn";
+  public static final String SOURCE_IMPRINTING = L003ImprintingScanSupport.SOURCE_IMPRINTING;
   private static final String DEFAULT_EQUIPMENT_TAB = "EQUIPMENT_TAB";
 
   private L003EquipmentCompatibilityService() {}
@@ -47,7 +48,7 @@ public final class L003EquipmentCompatibilityService {
     }
   }
 
-  private record PendingUnequip(
+  record PendingUnequip(
       String sourceTable,
       String equipSlot,
       int wornTab,
@@ -58,7 +59,13 @@ public final class L003EquipmentCompatibilityService {
       String bagTabCode,
       int bagTabValue) {
     String slotRef() {
-      return SOURCE_EQUIPMENT.equals(sourceTable) ? equipSlot : wornTab + ":" + wornSlot;
+      if (SOURCE_EQUIPMENT.equals(sourceTable)) {
+        return equipSlot;
+      }
+      if (SOURCE_IMPRINTING.equals(sourceTable)) {
+        return Integer.toString(wornSlot);
+      }
+      return wornTab + ":" + wornSlot;
     }
   }
 
@@ -102,12 +109,15 @@ public final class L003EquipmentCompatibilityService {
     if (TradeModels.tableExists(connection, SOURCE_WORN)) {
       scanWornGear(connection, characterId, allowedCategories, pending);
     }
+    L003ImprintingScanSupport.scanImprintingSlots(connection, characterId, allowedCategories, pending);
     if (pending.isEmpty()) {
+      L003StatusRevisionSupport.bumpStatusRevisionInTxn(connection, characterId);
       return new UnequipResult(characterId, targetClassId, List.of());
     }
 
     List<PlannedMove> plan = allocateBagSlots(connection, characterId, pending);
     List<UnequippedItem> moved = executePlan(connection, characterId, plan);
+    L003StatusRevisionSupport.bumpStatusRevisionInTxn(connection, characterId);
     return new UnequipResult(characterId, targetClassId, moved);
   }
 
@@ -141,7 +151,7 @@ public final class L003EquipmentCompatibilityService {
     return Set.copyOf(allowed);
   }
 
-  private static boolean isIncompatibleCategory(String category, Set<String> allowedCategories) {
+  static boolean isIncompatibleCategory(String category, Set<String> allowedCategories) {
     if (category == null || category.isBlank()) {
       return false;
     }
@@ -189,7 +199,7 @@ public final class L003EquipmentCompatibilityService {
           + " FROM character_equipment e"
           + " JOIN character_inventory v ON v.id=e.instance_id"
           + "   AND v.character_id=e.character_id AND v.equipped=1"
-          + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
+          + L003ImprintingScanSupport.ITEM_INFO_JOIN
           + " LEFT JOIN equipment_slot_map m ON m.slot=e.slot"
           + " WHERE e.character_id=?"
           + " ORDER BY e.slot, v.id";
@@ -198,7 +208,7 @@ public final class L003EquipmentCompatibilityService {
         + " FROM character_equipment e"
         + " JOIN character_inventory v ON v.id=e.instance_id"
         + "   AND v.character_id=e.character_id AND v.equipped=1"
-        + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
+        + L003ImprintingScanSupport.ITEM_INFO_JOIN
         + " WHERE e.character_id=?"
         + " ORDER BY e.slot, v.id";
   }
@@ -221,7 +231,7 @@ public final class L003EquipmentCompatibilityService {
             + " FROM p3_worn w"
             + " JOIN character_inventory v ON v.id=w.instance"
             + "   AND v.character_id=w.character_id AND v.equipped=1"
-            + " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id"
+            + L003ImprintingScanSupport.ITEM_INFO_JOIN
             + " WHERE w.character_id=?"
             + " ORDER BY w.tab, w.slot, v.id";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
@@ -326,6 +336,9 @@ public final class L003EquipmentCompatibilityService {
       PendingUnequip item = move.item();
       if (SOURCE_EQUIPMENT.equals(item.sourceTable())) {
         deleteEquipmentRow(connection, characterId, item.equipSlot(), item.instanceId());
+      } else if (SOURCE_IMPRINTING.equals(item.sourceTable())) {
+        L003ImprintingScanSupport.deleteImprintingRow(
+            connection, characterId, item.wornSlot(), item.instanceId());
       } else {
         deleteWornRow(connection, characterId, item.wornTab(), item.wornSlot(), item.instanceId());
       }
