@@ -23,6 +23,7 @@ import java.util.function.Predicate;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L060_BuffAuthorityGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -152,20 +153,34 @@ public final class BuffTickScheduler implements AutoCloseable {
   private final AtomicBoolean running = new AtomicBoolean(false);
   private volatile ScheduledExecutorService executor;
   private volatile ScheduledFuture<?> task;
+  private volatile Set<String> allowedBuffIds;
   private long lastObservedNowMs = Long.MIN_VALUE;
 
   public BuffTickScheduler(Consumer<Packet> packetEmitter, Consumer<TickEffect> hpDeltaListener) {
-    this(DEFAULT_TICK_MS, packetEmitter, hpDeltaListener);
+    this(DEFAULT_TICK_MS, packetEmitter, hpDeltaListener, null);
   }
 
   public BuffTickScheduler(
       long tickIntervalMs, Consumer<Packet> packetEmitter, Consumer<TickEffect> hpDeltaListener) {
+    this(tickIntervalMs, packetEmitter, hpDeltaListener, null);
+  }
+
+  public BuffTickScheduler(
+      long tickIntervalMs,
+      Consumer<Packet> packetEmitter,
+      Consumer<TickEffect> hpDeltaListener,
+      Set<String> allowedBuffIds) {
     if (tickIntervalMs < 10L) {
       throw new IllegalArgumentException("tickIntervalMs must be >= 10");
     }
     this.tickIntervalMs = tickIntervalMs;
     this.packetEmitter = packetEmitter;
     this.hpDeltaListener = hpDeltaListener;
+    this.allowedBuffIds = allowedBuffIds == null ? null : Set.copyOf(allowedBuffIds);
+  }
+
+  public void setAllowedBuffIds(Set<String> allowedBuffIds) {
+    this.allowedBuffIds = allowedBuffIds == null ? null : Set.copyOf(allowedBuffIds);
   }
 
   public synchronized void start() {
@@ -217,7 +232,13 @@ public final class BuffTickScheduler implements AutoCloseable {
       return;
     }
     double clamped = Math.clamp(Double.isFinite(hp) ? hp : 0.0, 0.0, maxHp);
-    actorHps.put(actorSerial, new ActorHp(clamped, maxHp));
+    synchronized (this) {
+      if (!L060_BuffAuthorityGuard.checkSchedulerCapacity(
+          0, 0, actorHps.size(), actorHps.containsKey(actorSerial)).allowed()) {
+        return;
+      }
+      actorHps.put(actorSerial, new ActorHp(clamped, maxHp));
+    }
   }
 
   public double actorHp(int actorSerial) {
@@ -227,9 +248,7 @@ public final class BuffTickScheduler implements AutoCloseable {
 
   public BuffSnapshot applyBuff(
       int actorSerial, int casterSerial, BuffSpec spec, long nowMs) {
-    if (spec == null || spec.buffId() == null || spec.buffId().isBlank()) {
-      throw new IllegalArgumentException("BuffSpec and buffId must not be null or blank");
-    }
+    validateBuffSpec(spec);
     P12ConditionalS2cCodec.BuffDurationEntry wireEntry;
     BuffSnapshot snapshot;
     synchronized (this) {
@@ -246,11 +265,22 @@ public final class BuffTickScheduler implements AutoCloseable {
         if (existing.stacks < existing.spec.maxStacks()) {
           existing.stacks++;
         }
-        if (existing.spec.refreshOnStack() && spec.durationMs() > 0L) {
-          existing.endTimeMs = saturatingAdd(nowMs, spec.durationMs());
+        long refreshedEnd =
+            L060_BuffAuthorityGuard.resolveRefreshEndTimeMs(
+                nowMs, existing.spec.durationMs(), existing.spec.refreshOnStack());
+        if (refreshedEnd != -1L) {
+          existing.endTimeMs = refreshedEnd;
         }
         target = existing;
       } else {
+        L060_BuffAuthorityGuard.BuffDecision capCheck =
+            L060_BuffAuthorityGuard.checkSchedulerCapacity(
+                map.size(), countGlobalBuffs(), 0, false);
+        if (!capCheck.allowed()) {
+          pruneEmptyActor(actorSerial, map);
+          throw new IllegalStateException(
+              "BuffTickScheduler capacity limit reached: " + capCheck.reasonCode());
+        }
         int serial = nextBuffSerial.getAndIncrement();
         target = new ActiveBuff(actorSerial, serial, casterSerial, spec, nowMs);
         map.put(serial, target);
@@ -260,6 +290,33 @@ public final class BuffTickScheduler implements AutoCloseable {
     }
     emitBuffChanges(actorSerial, List.of(wireEntry));
     return snapshot;
+  }
+
+  private void validateBuffSpec(BuffSpec spec) {
+    if (spec == null || spec.buffId() == null || spec.buffId().isBlank()) {
+      throw new IllegalArgumentException("BuffSpec and buffId must not be null or blank");
+    }
+    Set<String> configured = this.allowedBuffIds;
+    Set<String> effectiveAllowed = configured != null ? configured : Set.of(spec.buffId());
+    L060_BuffAuthorityGuard.BuffDecision specCheck =
+        L060_BuffAuthorityGuard.validateAndSanitizeBuffSpec(
+            spec.buffId(),
+            spec.level(),
+            spec.maxStacks(),
+            spec.durationMs(),
+            spec.global(),
+            effectiveAllowed);
+    if (!specCheck.allowed()) {
+      throw new IllegalArgumentException("Rejected BuffSpec: " + specCheck.reasonCode());
+    }
+  }
+
+  private int countGlobalBuffs() {
+    int total = 0;
+    for (Map<Integer, ActiveBuff> entries : actorBuffs.values()) {
+      total += entries.size();
+    }
+    return total;
   }
 
   public int detachAll(int actorSerial, boolean includeGlobal, long nowMs) {

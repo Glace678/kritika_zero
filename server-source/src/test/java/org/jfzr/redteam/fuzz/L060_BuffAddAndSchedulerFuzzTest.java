@@ -252,27 +252,84 @@ public final class L060_BuffAddAndSchedulerFuzzTest {
     System.out.println("Case D (refresh consistency & saturating addition) PASS");
   }
 
-  /** 用例 E：隔离 BuffTickScheduler 复现 C5 现状基线并核对 Case 8 地板防护阴性对照。 */
+  /** 用例 E：直调 BuffTickScheduler 验证 C5 拒绝（0 时长抛异常、500 条洪泛封顶 64、白名单/刷新/actorHps 封顶）与 Case 8 地板阴性对照。 */
   private static void runCaseE_BaselineReproductionAndNegativeControl() {
     long nowMs = 1_000_000L;
     try (BuffTickScheduler scheduler = new BuffTickScheduler(null, null)) {
       BuffTickScheduler.BuffSpec permSpec =
           new BuffTickScheduler.BuffSpec(
               "C5_PERM_ZERO", "debug", 1, 1, 0L, 0L, 0.0, 0.0, Map.of(), true, false);
-      BuffTickScheduler.BuffSnapshot permSnap =
-          scheduler.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, permSpec, nowMs);
-      boolean permZeroObserved = permSnap.endTimeMs() == Long.MAX_VALUE;
+      boolean permZeroRejected = false;
+      try {
+        scheduler.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, permSpec, nowMs);
+      } catch (IllegalArgumentException expected) {
+        permZeroRejected =
+            expected.getMessage() != null
+                && expected.getMessage().contains("PERMANENT_BUFF_DISALLOWED");
+      }
+      require(permZeroRejected, "wired C5 must reject durationMs=0 with PERMANENT_BUFF_DISALLOWED");
 
+      int floodRejected = 0;
       for (int i = 0; i < 500; i++) {
         BuffTickScheduler.BuffSpec floodSpec =
             new BuffTickScheduler.BuffSpec(
                 "C5_FLOOD_" + i, "debug", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of(), false, false);
-        scheduler.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, floodSpec, nowMs);
+        try {
+          scheduler.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, floodSpec, nowMs);
+        } catch (IllegalStateException expected) {
+          floodRejected++;
+        }
       }
       List<BuffTickScheduler.BuffSnapshot> active = scheduler.activeBuffs(PLAYER_SERIAL, nowMs);
       int activeCount = active.size();
-      require(permZeroObserved, "baseline C5 must reproduce perm(dur=0)=true prior to wiring");
-      require(activeCount == 501, "baseline C5 must reproduce flood_500_activeBuffs=501");
+      require(
+          activeCount == L060_BuffAuthorityGuard.MAX_BUFFS_PER_ACTOR,
+          "wired C5 must cap 500 flood at 64, got " + activeCount);
+      require(
+          floodRejected == 500 - L060_BuffAuthorityGuard.MAX_BUFFS_PER_ACTOR,
+          "wired C5 must reject 436 excess flood buffs, got " + floodRejected);
+
+      // 叠层刷新一致性：沿用 existing.spec.durationMs() 而非新入参 spec.durationMs()
+      BuffTickScheduler.BuffSpec baseSpec =
+          new BuffTickScheduler.BuffSpec(
+              "C5_REFRESH", "buff", 1, 3, 10_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      BuffTickScheduler.BuffSpec shorterSpec =
+          new BuffTickScheduler.BuffSpec(
+              "C5_REFRESH", "buff", 1, 3, 1_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      scheduler.applyBuff(VICTIM_SERIAL, PLAYER_SERIAL, baseSpec, nowMs);
+      BuffTickScheduler.BuffSnapshot refreshed =
+          scheduler.applyBuff(VICTIM_SERIAL, PLAYER_SERIAL, shorterSpec, nowMs + 2_000L);
+      require(
+          refreshed.endTimeMs() == nowMs + 12_000L,
+          "stack refresh must use existing.spec.durationMs(), got " + refreshed.endTimeMs());
+
+      // actorHps 8192 全局封顶
+      for (int i = 1; i <= 8200; i++) {
+        scheduler.setActorHp(100_000 + i, 500.0, 1000.0);
+      }
+      require(
+          scheduler.actorHp(100_000 + L060_BuffAuthorityGuard.MAX_GLOBAL_ACTOR_HPS) == 500.0,
+          "actorHps must accept up to 8192 distinct actors");
+      require(
+          scheduler.actorHp(100_000 + L060_BuffAuthorityGuard.MAX_GLOBAL_ACTOR_HPS + 1) == -1.0,
+          "actorHps must reject 8193rd distinct actor");
+
+      // 白名单显式启用时拒绝未登记 buffId
+      scheduler.setAllowedBuffIds(Set.of("BUFF_WHITELISTED"));
+      boolean whitelistRejected = false;
+      try {
+        scheduler.applyBuff(
+            VICTIM_SERIAL,
+            PLAYER_SERIAL,
+            new BuffTickScheduler.BuffSpec(
+                "GM_GOD_MODE", "buff", 1, 1, 5_000L, 0L, 0.0, 0.0, Map.of(), false, false),
+            nowMs);
+      } catch (IllegalArgumentException expected) {
+        whitelistRejected =
+            expected.getMessage() != null
+                && expected.getMessage().contains("BUFF_ID_NOT_WHITELISTED");
+      }
+      require(whitelistRejected, "explicit allowedBuffIds must reject non-whitelisted buffId");
 
       // Case 8 阴性对照：BuffTickScheduler.addFloor 既有 Long.MAX_VALUE 与 NaN 防护必须保持有效
       scheduler.addFloor(
@@ -285,8 +342,9 @@ public final class L060_BuffAddAndSchedulerFuzzTest {
       require(acceptedFloors == 0, "Case 8 negative control addFloor must reject invalid floors");
 
       System.out.println(
-          "Case E [baseline C5] perm(dur=0)=" + permZeroObserved
+          "Case E [wired C5] permZeroRejected=" + permZeroRejected
               + ", flood_500_activeBuffs=" + activeCount
+              + ", floodRejected=" + floodRejected
               + " | [negative C8] accepted=" + acceptedFloors + " PASS");
     }
   }
