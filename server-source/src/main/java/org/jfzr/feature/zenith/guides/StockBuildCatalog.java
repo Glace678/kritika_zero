@@ -237,27 +237,29 @@ public final class StockBuildCatalog implements AutoCloseable {
     var rows = AdminSupport.rows(db, "SELECT * FROM skill WHERE id=?", cleanId);
     GuideDocument.require(rows.size() == 1, "unknown or ambiguous original skill");
     var row = rows.getFirst();
-    Set<String> usable = usableClasses(cleanId, row.get("src"));
-    GuideDocument.require(usable.contains(cleanRole), "skill not registered for this class");
-    int max = field(row, "max_rank").intValue();
-    int hits = field(row, "hits").intValue();
-    int minLevel = field(row, "min_level").intValue();
-    int learnInterval = field(row, "learn_interval").intValue();
+    Set<String> usableClasses = usableClasses(cleanId, row.get("src"));
     GuideDocument.require(
-        max >= 1 && hits >= 1 && minLevel >= 0 && learnInterval >= 0,
-        "invalid native skill integer bounds");
+        usableClasses.contains(cleanRole), "skill not registered for this class");
+    int max = intField(row, "max_rank");
+    int minLevel = intField(row, "min_level");
+    int learnInterval = intField(row, "learn_interval");
+    int hits = intField(row, "hits");
+    GuideDocument.require(
+        max >= 1 && minLevel >= 0 && learnInterval >= 0 && hits >= 1,
+        "invalid native skill bounds");
+    GuideDocument.require(
+        rank >= 1 && rank <= max && level >= 1 && level <= 150, "invalid rank or level");
+    long minimum =
+        Math.addExact((long) minLevel, Math.multiplyExact(rank - 1L, (long) learnInterval));
+    GuideDocument.require(level >= minimum, "rank not available at this level");
     double powerRate = finiteField(row, "power_rate");
     double powerGrowth = finiteField(row, "power_growth");
     double mp = finiteField(row, "mp");
     double cooldown = finiteField(row, "cooldown");
     GuideDocument.require(
-        powerRate > 0.0 && mp >= 0.0 && cooldown >= 0.0, "invalid native skill numeric bounds");
-    GuideDocument.require(
-        rank >= 1 && rank <= max && level >= 1 && level <= 150, "invalid rank or level");
-    long minimum = (long) minLevel + (rank - 1L) * (long) learnInterval;
-    GuideDocument.require(level >= minimum, "rank not available at this level");
-    Object ownerRaw = row.get("owner");
-    String ownerClassType = ownerRaw == null ? "" : ownerRaw.toString();
+        powerRate > 0 && mp >= 0 && cooldown >= 0, "invalid native skill numeric values");
+    Object owner = row.get("owner");
+    String ownerClassType = owner == null ? "" : owner.toString();
     return new org.jfzr.combat.SkillCast.Definition(
         cleanId,
         max,
@@ -269,7 +271,7 @@ public final class StockBuildCatalog implements AutoCloseable {
         nativeAttr(row, "element"),
         nativeAttr(row, "physical"),
         ownerClassType,
-        usable,
+        usableClasses,
         minLevel,
         learnInterval);
   }
@@ -289,6 +291,14 @@ public final class StockBuildCatalog implements AutoCloseable {
   private static Number field(Map<String, Object> row, String key) {
     GuideDocument.require(row.get(key) instanceof Number, "missing native skill field: " + key);
     return (Number) row.get(key);
+  }
+
+  private static int intField(Map<String, Object> row, String key) {
+    long value = field(row, key).longValue();
+    GuideDocument.require(
+        value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE,
+        "native skill integer field out of range: " + key);
+    return (int) value;
   }
 
   private static double finiteField(Map<String, Object> row, String key) {
