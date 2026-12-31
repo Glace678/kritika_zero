@@ -284,6 +284,9 @@ public final class StageRankingHardeningRegression {
     check(asInt(wireHit, "Result") == 0 && asLong(wireHit, "RankNumber") == target.rank()
         && target.playerName().equals(wireHit.get("PlayerId")),
         "0x17F1 wire search case-insensitive hit");
+    long arenaTicks = asLong(wireHit, "UpdateDateTime");
+    check(isDotNetTicksRange(arenaTicks),
+        "0x17F1 UpdateDateTime uses .NET 100ns ticks magnitude: " + arenaTicks);
 
     StageRankingStore.StageRankPage miss = StageRankingStore.searchPlayer(
         dao, StageRankingStore.BOARD_ARENA, 10_001, "NoSuchHero_XYZ", 20);
@@ -293,8 +296,9 @@ public final class StageRankingHardeningRegression {
     Map<String, Object> wireMiss = dispatchAndDecode(
         db, caller, P12CombatStageService.OP_SEARCH_ARENA_RANK,
         RoleListBuilder.wstr("NoSuchHero_XYZ"));
-    check(asInt(wireMiss, "Result") == 1 && asLong(wireMiss, "RankNumber") == 0L,
-        "0x17F1 missing player returns Result=1 RankNumber=0");
+    check(asInt(wireMiss, "Result") == 1 && asLong(wireMiss, "RankNumber") == 0L
+        && asLong(wireMiss, "UpdateDateTime") == 0L,
+        "0x17F1 missing player returns Result=1 RankNumber=0 UpdateDateTime=0");
 
     // Monster wave search via 0xE252
     check(StageRankingStore.recordMonsterWaveClear(
@@ -305,6 +309,9 @@ public final class StageRankingHardeningRegression {
     check(asInt(waveHit, "Result") == 0 && asLong(waveHit, "RankNumber") == 1L
         && "WaveMaster".equals(waveHit.get("PlayerId")),
         "0xE252 wire search case-insensitive hit");
+    long waveTicks = asLong(waveHit, "UpdateDateTime");
+    check(isDotNetTicksRange(waveTicks),
+        "0xE252 UpdateDateTime uses .NET 100ns ticks magnitude: " + waveTicks);
   }
 
   private static void verifyRecordClearBoundsAndClearTimeSemantics(P12WaveStateDao dao) {
@@ -706,8 +713,9 @@ public final class StageRankingHardeningRegression {
         "empty 0x3E93 MyRank zeros");
     reader.u16();
     reader.u16();
-    check(reader.u64() > 0L && reader.remaining() == 0,
-        "empty 0x3E93 RequestTime > 0 and no trailing bytes");
+    long emptyRequestTime = reader.u64();
+    check(isDotNetTicksRange(emptyRequestTime) && reader.remaining() == 0,
+        "empty 0x3E93 RequestTime in .NET ticks range and no trailing bytes: " + emptyRequestTime);
   }
 
   private static void verifyPopulatedGuildCompAndBossWire(Database db, P12WaveStateDao dao)
@@ -954,8 +962,13 @@ public final class StageRankingHardeningRegression {
         "0x3E93 WhaleA MyRank exact");
     reader.u16();
     reader.u16();
-    check(reader.u64() > 0L && reader.remaining() == 0,
-        "0x3E93 RequestTime > 0 and no trailing bytes");
+    long popRequestTime = reader.u64();
+    check(isDotNetTicksRange(popRequestTime) && reader.remaining() == 0,
+        "0x3E93 RequestTime in .NET ticks range and no trailing bytes: " + popRequestTime);
+  }
+
+  private static boolean isDotNetTicksRange(long value) {
+    return value >= 600_000_000_000_000_000L && value < 700_000_000_000_000_000L;
   }
 
   public static void main(String[] args) throws Exception {

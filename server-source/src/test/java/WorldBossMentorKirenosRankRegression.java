@@ -50,6 +50,7 @@ public final class WorldBossMentorKirenosRankRegression {
       try {
         verifyEmptyDatabaseSafety(db);
         verifyWorldBossRoutesAndReward(db);
+        verifyWorldBossPageClampAndGuildTieBreak(dir);
         verifyMentorRankRoutes(db);
         verifyKirenosRewardIdempotency(db);
       } finally {
@@ -441,6 +442,110 @@ public final class WorldBossMentorKirenosRankRegression {
         "0x9914 missing game_character row rejected with Result=5");
     check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim WHERE character_id=203")
         == 0L, "0x9914 missing character rolls back without persisting receipt");
+  }
+
+  private static void verifyWorldBossPageClampAndGuildTieBreak(Path dir) throws Exception {
+    Path clampDbPath = dir.resolve("wb-clamp-tiebreak.db");
+    try (Database clampDb = new Database(clampDbPath.toString())) {
+      try {
+        WorldBossService.ensureSchema(clampDb);
+        long now = Instant.now().getEpochSecond();
+        try (Connection conn = clampDb.open(); Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE IF NOT EXISTS game_guild("
+              + "id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER, notice_writer TEXT)");
+          st.execute("CREATE TABLE IF NOT EXISTS guild_member("
+              + "character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
+          st.execute("INSERT INTO wb_instances(instance_id,boss_index,boss_level,stage_id,npc_id,"
+              + "max_hp,current_hp,status,window_start,window_end,finish_character_id,"
+              + "finish_player_name,finish_guild_id,finish_class_type,killed_at) VALUES("
+              + "10,7,70,'WB_S1','NPC_1',100000,0,'KILLED'," + (now - 120) + "," + (now + 3600)
+              + ",1001,'Player01',1,1," + now + ")");
+          for (int i = 1; i <= 25; i++) {
+            int charId = 1000 + i;
+            long dmg = (26 - i) * 1000L;
+            st.execute("INSERT INTO game_guild VALUES(" + i + ",'Guild" + i + "'," + (i % 10 + 1)
+                + ",'Lead" + i + "')");
+            st.execute("INSERT INTO guild_member VALUES(" + charId + "," + i + ")");
+            st.execute("INSERT INTO wb_damage_log VALUES(10," + charId + ",'Player" + i + "',"
+                + i + ",1," + dmg + ",1," + (1000 + i) + ")");
+          }
+        }
+        Session actor = makeSession(1001, "Player1");
+        byte[] page99Body = new PacketWriter().u32(99).u32(10).toByteArray();
+
+        PacketReader indivReader = new PacketReader(dispatchRaw(
+            clampDb, actor, RankingPersistenceService.OP_WB_INDIV_RANK, page99Body));
+        check(indivReader.u32() == 0L, "0x0547 clamp Result=0");
+        check(indivReader.u32() == 3L && indivReader.u32() == 3L && indivReader.u32() == 25L,
+            "0x0547 page=99 clamped to PageIndex=3 PageCount=3 TotalCount=25");
+        List<DecodedWbIndiv> indivLast = readWbIndivArray(indivReader);
+        check(indivReader.remaining() == 0 && indivLast.size() == 5,
+            "0x0547 clamped last page has 5 entries");
+        for (int i = 0; i < 5; i++) {
+          check(indivLast.get(i).rank() == 21L + i && indivLast.get(i).charId() == 1021L + i,
+              "0x0547 clamped entry rank=" + (21 + i));
+        }
+
+        PacketReader guildReader = new PacketReader(dispatchRaw(
+            clampDb, actor, RankingPersistenceService.OP_WB_GUILD_RANK, page99Body));
+        check(guildReader.u32() == 0L, "0x0806 clamp Result=0");
+        check(guildReader.u32() == 3L && guildReader.u32() == 3L && guildReader.u32() == 25L,
+            "0x0806 page=99 clamped to PageIndex=3 PageCount=3 TotalCount=25");
+        List<DecodedWbGuild> guildLast = readWbGuildArray(guildReader);
+        check(guildReader.remaining() == 0 && guildLast.size() == 5,
+            "0x0806 clamped last page has 5 entries");
+        for (int i = 0; i < 5; i++) {
+          check(guildLast.get(i).rank() == 21L + i && guildLast.get(i).guildId() == 21L + i,
+              "0x0806 clamped entry rank=" + (21 + i));
+        }
+
+        // Guild tie-break consistency between 0x0806 and 0xB010:
+        // Guild 100 (lower level=3, earlier updated_at=1000) vs Guild 200 (higher level=12, later updated_at=2000)
+        try (Connection conn = clampDb.open(); Statement st = conn.createStatement()) {
+          st.execute("INSERT INTO wb_instances(instance_id,boss_index,boss_level,stage_id,npc_id,"
+              + "max_hp,current_hp,status,window_start,window_end,finish_character_id,"
+              + "finish_player_name,finish_guild_id,finish_class_type,killed_at) VALUES("
+              + "11,7,70,'WB_S1','NPC_1',100000,0,'KILLED'," + (now - 30) + "," + (now + 3600)
+              + ",2001,'EarlyHero',100,1," + now + ")");
+          st.execute("INSERT INTO game_guild VALUES(100,'EarlyLowLvl',3,'LeadE'),(200,'LateHighLvl',12,'LeadL')");
+          st.execute("INSERT INTO guild_member VALUES(2001,100),(2002,100),(2003,200)");
+          st.execute("INSERT INTO wb_damage_log VALUES"
+              + "(11,2001,'EarlyHero',100,1,30000,2,1000),"
+              + "(11,2002,'EarlyMate',100,2,20000,2,3000),"
+              + "(11,2003,'LateHero',200,3,50000,3,2000)");
+        }
+        Session earlyActor = makeSession(2001, "EarlyHero");
+        Session lateActor = makeSession(2003, "LateHero");
+
+        PacketReader tieGuildReader = new PacketReader(dispatchRaw(
+            clampDb, earlyActor, RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]));
+        check(tieGuildReader.u32() == 0L && tieGuildReader.u32() == 1L
+            && tieGuildReader.u32() == 1L && tieGuildReader.u32() == 2L,
+            "0x0806 tie-break pagination");
+        List<DecodedWbGuild> tieGuilds = readWbGuildArray(tieGuildReader);
+        check(tieGuildReader.remaining() == 0 && tieGuilds.size() == 2,
+            "0x0806 tie-break 2 guilds");
+        check(tieGuilds.get(0).rank() == 1L && tieGuilds.get(0).guildId() == 100L
+            && "EarlyLowLvl".equals(tieGuilds.get(0).name()) && tieGuilds.get(0).damage() == 50000L,
+            "0x0806 tie-break rank1=EarlyLowLvl (MIN(updated_at)=1000)");
+        check(tieGuilds.get(1).rank() == 2L && tieGuilds.get(1).guildId() == 200L
+            && "LateHighLvl".equals(tieGuilds.get(1).name()) && tieGuilds.get(1).damage() == 50000L,
+            "0x0806 tie-break rank2=LateHighLvl (MIN(updated_at)=2000)");
+
+        Map<String, Object> earlyResult = dispatchAndDecode(
+            clampDb, earlyActor, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
+        Map<String, Object> lateResult = dispatchAndDecode(
+            clampDb, lateActor, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
+        check(asLong(earlyResult, "Rank_14") == 1L && asLong(lateResult, "Rank_14") == 2L,
+            "0xB010 guild rank matches 0x0806 on tie (EarlyLowLvl=1, LateHighLvl=2)");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(clampDb);
+      }
+    } finally {
+      Files.deleteIfExists(clampDbPath);
+      Files.deleteIfExists(dir.resolve("wb-clamp-tiebreak.db-wal"));
+      Files.deleteIfExists(dir.resolve("wb-clamp-tiebreak.db-shm"));
+    }
   }
 
   private static List<DecodedWbIndiv> readWbIndivArray(PacketReader reader) {

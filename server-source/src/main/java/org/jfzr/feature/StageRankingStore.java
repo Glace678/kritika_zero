@@ -19,6 +19,7 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
 
 public final class StageRankingStore {
@@ -411,7 +412,8 @@ public final class StageRankingStore {
     overrides.put("IsOvercome", target != null && target.overcome());
     overrides.put("IsMyRank", page.targetIsSelf());
     overrides.put("ClassType", target == null ? 0 : target.classType());
-    overrides.put("UpdateDateTime", target == null ? 0L : target.updatedAt());
+    overrides.put("UpdateDateTime",
+        target == null ? 0L : RankingPersistenceService.toDateTimeTicks(target.updatedAt()));
     if (!page.entries().isEmpty()) {
       overrides.put("Top100RankList", encodeRankList(page, isMonsterWave));
     }
