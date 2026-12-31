@@ -161,6 +161,7 @@ final class StageSectorProgress {
     room.roster.noteSummonedDeath(inputNpcSerial);
 
     alive.remove(inputNpcSerial);
+    room.roster.pendingAlive.remove(inputNpcSerial);
     room.roster.destroyed.put(inputNpcSerial, Boolean.TRUE);
     noteBossDeath(inputNpcSerial);
     return room.sendSectorClearProbe(clientSession, "HP\u5f52\u96f6");
@@ -177,6 +178,7 @@ final class StageSectorProgress {
     room.roster.noteSummonedDeath(actorSerial);
 
     alive.remove(actorSerial);
+    room.roster.pendingAlive.remove(actorSerial);
     room.roster.destroyed.put(actorSerial, Boolean.TRUE);
     noteBossDeath(actorSerial);
     return room.sendSectorClearProbe(clientSession, "0x8C56");
@@ -213,7 +215,7 @@ final class StageSectorProgress {
             clientSession, room.roster.defeatedWaveNpcCounts(clientSession))) {
       return false;
     }
-    if (room.isBossSector(clientSession)) {
+    if (isBossSector(clientSession)) {
       return checkBossClear(livingCount);
     }
     return checkOrdinarySectorClear(
@@ -250,6 +252,10 @@ final class StageSectorProgress {
     }
     if (classifiedCount <= 0) {
       log.info("[combat] 清图进度[{}]：已知NPC={} 但尚未分类任何怪（分类表未就绪）⇒ 暂不判清", reason, knownNpcCount);
+      return false;
+    }
+    if (!room.roster.pendingAlive.isEmpty()) {
+      log.info("[combat] 清图进度[{}]：仍有待判怪 {} 只未完成分类 ⇒ 暂不判清", reason, room.roster.pendingAlive.size());
       return false;
     }
     if (livingCount > clearThreshold) {
