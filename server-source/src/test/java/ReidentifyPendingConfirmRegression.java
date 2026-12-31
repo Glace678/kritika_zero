@@ -521,8 +521,12 @@ public final class ReidentifyPendingConfirmRegression {
                     0xD73C,
                     buildReidentifyPayload(
                         "Reidentify_AllGood_01", "Reidentify_Protect_01", 0L, 0, "", List.of())));
-        req(findReidentifyResult(replies) == 0,
-            "0xD73C ReidentifyAllInOne with protector must succeed with result=0");
+        req(findReidentifyResult(replies) == -1, "0xD73C success must NOT emit 0x3234");
+        var okDecoded = findReidentifyAllInOneResult(replies);
+        req(okDecoded != null && okDecoded.result() == 0,
+            "0xD73C ReidentifyAllInOne with protector must succeed with 0xE45E result=0");
+        req(okDecoded.item().serial() == 5101L,
+            "0xD73C 0xE45E RequestedItem must carry reidentified weapon serial 5101");
         req(pendingCount(db, 101L, 5101L) == 1, "protected 0xD73C must stage pending row");
         req(originalStats.equals(queryStats(db, 5101L)),
             "protected 0xD73C must not mutate active stats before confirm");
@@ -599,6 +603,17 @@ public final class ReidentifyPendingConfirmRegression {
       }
     }
     return -1;
+  }
+
+  private static P12ConditionalS2cCodec.ItemResultData findReidentifyAllInOneResult(
+      List<Packet> packets) {
+    for (Packet p : packets) {
+      if (p.opcode() == P12ConditionalS2cCodec.OP_REIDENTIFY_ALL_IN_ONE) {
+        return P12ConditionalS2cCodec.decodeItemResult(
+            P12ConditionalS2cCodec.OP_REIDENTIFY_ALL_IN_ONE, p.body());
+      }
+    }
+    return null;
   }
 
   private static long stackCount(Database db, long id) throws Exception {

@@ -610,7 +610,34 @@ final class EquipmentIdentificationValues {
           connection, owner, protectorId, PROTECTOR_EFFECTS, false, 0,
           "Missing eligible reidentify protector"));
     }
+    if (!evaluationId.isBlank()) {
+      rejectUnsupportedEvaluationScroll(connection, owner, evaluationId);
+    }
     return locked;
+  }
+
+  private static void rejectUnsupportedEvaluationScroll(
+      Connection connection, long owner, String evaluationId) throws SQLException {
+    String expireFilter = TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        ? " AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))"
+        : "";
+    String sql =
+        "SELECT i.UsableInfo_Params_key,i.UsableInfo_Params_value "
+            + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
+            + "WHERE v.character_id=? AND v.equipped=0 AND v.slot_index>=0 AND v.stack_count>0 "
+            + "AND v.item_id=? AND i.UsableInfo_UseEffect IN " + EVALUATION_EFFECTS
+            + expireFilter + " ORDER BY v.tab, v.slot_index, v.id LIMIT 1";
+    try (var find = connection.prepareStatement(sql)) {
+      find.setLong(1, owner);
+      find.setString(2, evaluationId);
+      try (var rows = find.executeQuery()) {
+        if (!rows.next()) {
+          throw new IllegalArgumentException("Missing eligible reidentify evaluation item");
+        }
+        // Fail-closed: no verified native SDB evaluation scroll rule is defined yet.
+        throw new IllegalArgumentException("Evaluation scroll effect unsupported without SDB rule");
+      }
+    }
   }
 
   static LinkedHashMap<String, Double> lockOptionsAndConsume(
