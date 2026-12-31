@@ -5,9 +5,15 @@
 package org.jfzr.util;
 
 public final class SlotKey {
+  public static final int MAX_SLOT_INDEX = 999;
+
   private SlotKey() {}
 
   public static int of(int ofIndex) {
+    if (ofIndex < 0 || ofIndex > MAX_SLOT_INDEX) {
+      throw new IllegalArgumentException(
+          "Slot index out of collision-free range [0, " + MAX_SLOT_INDEX + "]: " + ofIndex);
+    }
     String index = "item_" + ofIndex;
     int number = 0;
 
