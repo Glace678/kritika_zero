@@ -1931,6 +1931,126 @@ public final class LoopG11CashShopClosureRegression {
     }
   }
 
+  private static void verifyGachaResetCatalogGuardStockAndLedger(Path dir) throws Exception {
+    Path dbPath = dir.resolve("gacha_reset_guard_ledger.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
+          + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
+      exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+          + " price_point INTEGER, cash_point_after INTEGER, result TEXT,"
+          + " created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      exec(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+          + " product_id TEXT, price INTEGER, discount_price INTEGER, is_cash_usable INTEGER,"
+          + " is_gold_usable INTEGER DEFAULT 0, usable_class INTEGER DEFAULT 0,"
+          + " is_buyable_vip INTEGER DEFAULT 0, sale_period_start TEXT DEFAULT '',"
+          + " sale_period_end TEXT DEFAULT '', sale_period_micros INTEGER DEFAULT 0,"
+          + " limit_week TEXT DEFAULT '', limit_time TEXT DEFAULT '',"
+          + " purchase_limit INTEGER DEFAULT 0, account_max_quantity INTEGER DEFAULT 0,"
+          + " purchase_interval INTEGER DEFAULT 0, limit_product_count INTEGER DEFAULT 0,"
+          + " sold_count INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1)");
+      exec(db, "INSERT INTO account VALUES(1,'GachaGuardAlice',2000,0)");
+      exec(db, "INSERT INTO game_character VALUES(501,1,'GachaGuardAlice',1,10000,500,NULL,'now')");
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,price,discount_price,"
+          + "is_cash_usable,is_gold_usable,limit_product_count,sold_count,enabled) VALUES"
+          + "(104100901,'#direct#',500,500,1,0,2,0,0),"
+          + "(104100902,'#direct#',1000,1000,0,1,0,0,1)");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session alice = makeSession(501, 1L, "GachaGuardAlice");
+      byte[] tier1Req = new PacketWriter().u32(104100901).toByteArray();
+      byte[] tier2Req = new PacketWriter().u32(104100902).toByteArray();
+
+      // 1. 下架反例：enabled = 0
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝已下架(enabled=0)扭蛋重置档位");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 2000L,
+          "0x8A88 下架拦截不扣点券");
+      check(queryLong(db, "SELECT COALESCE(MAX(reset_count),0) FROM p12_gacha_board WHERE character_id=501") == 0L,
+          "0x8A88 下架拦截不刷新扭蛋盘");
+
+      // 2. 档期反例：sale_period_micros 为过去时间
+      long expiredMicros = RoleProtocolDefaults.micros(LocalDateTime.now(SERVER_ZONE).minusHours(1));
+      exec(db, "UPDATE direct_purchase_product SET enabled=1, sale_period_micros="
+          + expiredMicros + " WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝过期档期(sale_period_micros)扭蛋重置档位");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 2000L,
+          "0x8A88 过期档期拦截不扣点券");
+
+      // 3. 限量反例：limit_product_count = 1, sold_count = 1
+      exec(db, "UPDATE direct_purchase_product SET sale_period_micros=0,"
+          + " limit_product_count=1, sold_count=1 WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝售罄(limit_product_count=1,sold_count=1)扭蛋重置档位");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 2000L,
+          "0x8A88 售罄拦截不扣点券");
+
+      // 4. 非点券反例：is_cash_usable = 0, is_gold_usable = 1
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier2Req) == 1,
+          "0x8A88 拒绝非点券支付档位");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 2000L,
+          "0x8A88 非点券拦截不扣点券");
+
+      // 5. 正例与账本核验：启售且有库存
+      exec(db, "UPDATE direct_purchase_product SET limit_product_count=2, sold_count=0,"
+          + " account_max_quantity=1 WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 0,
+          "0x8A88 启售有库存档位重置成功");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1500L,
+          "0x8A88 正常重置扣除 500 点券");
+      check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=501") == 1L,
+          "0x8A88 正常重置刷新扭蛋盘 reset_count=1");
+      check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
+          "0x8A88 正常重置递增 direct_purchase_product.sold_count=1");
+      check(queryLong(db, "SELECT COUNT(*) FROM cash_purchase_log WHERE account_id=1"
+              + " AND character_id=501 AND product_id='direct_104100901'"
+              + " AND price_point=500 AND result='OK'") == 1L,
+          "0x8A88 购买流水写入归一化 product_id=direct_104100901");
+      if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+                + " WHERE reason_opcode=? AND source_account='account:1'"
+                + " AND sink_account='system:p12_cashshop' AND asset_type='CASH'"
+                + " AND delta_amount=-500 AND balance_after=1500 AND side=-1",
+                P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD) == 1L,
+            "0x8A88 写入 CashPointJournal 点券消耗借方分录(-500)");
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
+                + " WHERE reason_opcode=? AND source_account='account:1'"
+                + " AND sink_account='system:p12_cashshop' AND asset_type='CASH'"
+                + " AND delta_amount=500 AND side=1",
+                P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD) == 1L,
+            "0x8A88 写入 CashPointJournal 点券消耗贷方分录(+500)");
+      }
+
+      // 6. 账号限购键一致性反例：account_max_quantity=1 已购 1 次，再次重置必须被拦截
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 复用 direct_104100901 统计拦截超账号限购重置");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1500L,
+          "0x8A88 账号限购拦截不扣点券");
+      check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
+          "0x8A88 账号限购拦截不递增 sold_count");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static int dispatchWave2Result(
+      P12WaveStateDao dao, Session actor, int opcode, byte[] body) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(
+        dao, actor.characterId(), actor, "CashShopSystem", new Packet(opcode, body), overrides);
+    return ((Number) overrides.get("Result")).intValue();
+  }
+
   private static void seedOfficialDirectCatalog(Database db) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute(
@@ -2105,6 +2225,7 @@ public final class LoopG11CashShopClosureRegression {
       verifyContractExtendAndVipStepUp(db);
       verifyDirectCatalogClosure(dir);
       verifyStockDiscountAndWindowGuards(dir);
+      verifyGachaResetCatalogGuardStockAndLedger(dir);
       verifyPointRebateLedgerClosure(dir);
       verifyBattlePassDirectOfferWhitelist(dir);
 

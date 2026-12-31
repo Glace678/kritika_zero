@@ -2452,15 +2452,35 @@ final class P12EntitlementTransactions {
         || !TradeModels.tableExists(connection, "game_character")) {
       throw new BusinessRejectionException("Economy tables unavailable");
     }
-    EntitlementOffer offer =
+    CatalogOffer offer =
         P12EntitlementCatalogGuard.lookupDirectPurchaseGachaResetOffer(connection, oidProduct);
-    if (offer == null || offer.price() <= 0L) {
+    if (offer == null || offer.base().price() <= 0L || !offer.base().cashCurrency()) {
       throw new BusinessRejectionException("Unknown or unconfigured gacha reset tier");
     }
     BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
-    long cashAfter = deductCurrency(connection, buyer.accountId(), characterId, offer);
+    P12EntitlementCatalogGuard.validateOfferConstraints(
+        connection,
+        buyer,
+        characterId,
+        P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
+        offer.base().productId(),
+        offer);
+    P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
+    long cashAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
+    recordGoldLedgerInTx(
+        connection,
+        buyer.accountId(),
+        characterId,
+        P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
+        offer.base(),
+        cashAfter);
     logCashPurchaseInTx(
-        connection, buyer.accountId(), characterId, offer.productId(), offer.price(), cashAfter);
+        connection,
+        buyer.accountId(),
+        characterId,
+        offer.base().productId(),
+        offer.base().price(),
+        cashAfter);
     incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
     refreshGachaBoardRowInTx(connection, characterId, eventId, now);
     return true;
