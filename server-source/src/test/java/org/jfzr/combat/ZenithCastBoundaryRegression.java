@@ -745,6 +745,7 @@ public final class ZenithCastBoundaryRegression {
     require(actor.combatPlayerMp() == 480.0, "first skill cast debits MP");
     SkillCast.Contact firstPaid = cast.paidContact();
     require(firstPaid != null && WARRIOR_SKILL.equals(firstPaid.skillId()), "first window opened");
+    require(firstPaid.castStartNanos() == now, "first paid contact must record castStartNanos");
 
     require(
         !cast.start(db, root, actor, genericBody, now + 1_000_000L),
@@ -762,6 +763,7 @@ public final class ZenithCastBoundaryRegression {
     require(
         takenFirst != null && WARRIOR_SKILL.equals(takenFirst.skillId()),
         "first cast window must remain consumable after rejected recast");
+    require(takenFirst.castStartNanos() == now, "taken contact must preserve castStartNanos");
 
     require(
         cast.start(db, root, actor, genericBody, now + SkillCast.GLOBAL_COOLDOWN_NANOS),
@@ -770,6 +772,9 @@ public final class ZenithCastBoundaryRegression {
     require(
         cast.paidContact() != null && GENERIC_SKILL.equals(cast.paidContact().skillId()),
         "second skill opens its own window after GCD");
+    require(
+        cast.paidContact().castStartNanos() == now + SkillCast.GLOBAL_COOLDOWN_NANOS,
+        "second cast must record its own castStartNanos");
 
     cast.reset();
     clearPersistedSkillState(db);
@@ -1123,12 +1128,76 @@ public final class ZenithCastBoundaryRegression {
     }
   }
 
+  private static void checkProjectileSpecAndCastStartNanos() throws Exception {
+    require(
+        new SkillCast.Contact(1.0, "Fire", "Slash").castStartNanos() == 0L,
+        "3-arg Contact constructor defaults castStartNanos to 0");
+    require(
+        new SkillCast.Contact(1.0, "Fire", "Slash", "SK_SNIPE", 1L, 0).castStartNanos() == 0L,
+        "6-arg Contact constructor defaults castStartNanos to 0");
+
+    Path scratch = Files.createTempDirectory("proj-spec-boundary-");
+    try {
+      Path missingDir = scratch.resolve("does-not-exist");
+      require(
+          RegisteredProjectileCatalog.spec(missingDir, "SK_SNIPE")
+              .equals(RegisteredProjectileCatalog.ProjectileSpec.CONSERVATIVE),
+          "missing root directory must return CONSERVATIVE spec");
+
+      Path badManifest = scratch.resolve("bad-manifest");
+      Files.createDirectories(badManifest.resolve("Common/Database"));
+      Files.writeString(
+          badManifest.resolve("Common/Database/ProjectileList.xml"),
+          "<allm><broken",
+          StandardCharsets.UTF_8);
+      require(
+          RegisteredProjectileCatalog.spec(badManifest, "SK_SNIPE")
+              .equals(RegisteredProjectileCatalog.ProjectileSpec.CONSERVATIVE),
+          "broken ProjectileList.xml must not throw ISE and must return CONSERVATIVE spec");
+
+      Path malformedRoot = skillRoot(scratch, "spec-malformed", "<allm><broken");
+      require(
+          RegisteredProjectileCatalog.spec(malformedRoot, "SK_SNIPE")
+              .equals(RegisteredProjectileCatalog.ProjectileSpec.CONSERVATIVE),
+          "malformed projectile XML must return CONSERVATIVE spec");
+
+      String untrustedXml =
+          "<allm><item type='Test::Projectile'><Id value='BadRate'/><SkillIds value='SK_SNIPE'/>"
+              + "<AttackPowerRate value='0'/><MaxHitCount value='16'/><Range value='3000'/></item></allm>";
+      Path untrustedRoot = skillRoot(scratch, "spec-untrusted", untrustedXml);
+      require(
+          RegisteredProjectileCatalog.spec(untrustedRoot, "SK_SNIPE")
+              .equals(RegisteredProjectileCatalog.ProjectileSpec.CONSERVATIVE),
+          "untrusted skill must return CONSERVATIVE spec");
+
+      String snipeXml =
+          "<allm>"
+              + "<item type='Test::Projectile'><Id value='SnipeMain'/><SkillIds value='SK_SNIPE'/>"
+              + "<AttackPowerRate value='100'/><MaxHitCount value='1'/>"
+              + "<Range value='500'/><LifeTime value='1.0'/></item>"
+              + "<item type='Test::Projectile'><Id value='SnipeAux'/><SkillIds value='SK_SNIPE'/>"
+              + "<AttackPowerRate value='100'/></item>"
+              + "</allm>";
+      Path snipeRoot = skillRoot(scratch, "spec-snipe", snipeXml);
+      var snipeSpec = RegisteredProjectileCatalog.spec(snipeRoot, "SK_SNIPE");
+      require(
+          snipeSpec.maxPierce() == 1
+              && snipeSpec.maxRange() == 500.0
+              && snipeSpec.lifeTime() == 1.0
+              && snipeSpec.speed() == 0.0,
+          "auxiliary projectile omitting fields must not inflate main spec, got " + snipeSpec);
+    } finally {
+      deleteTree(scratch);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     require(!Boolean.getBoolean("jfzr.test.legacyUplinks"), "native mode required");
     checkEnvelope();
     checkMap();
     checkZenithDamageBoundaries();
     checkFallbackAndPulse();
+    checkProjectileSpecAndCastStartNanos();
     checkCastGuards();
     System.out.println("PASS ZenithCastBoundaryRegression: all cast, damage, pulse, and guard boundaries");
   }
