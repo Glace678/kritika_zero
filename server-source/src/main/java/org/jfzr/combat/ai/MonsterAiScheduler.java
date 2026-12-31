@@ -96,13 +96,30 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private long lastMonotonicMs = Long.MIN_VALUE;
   private static final class Registration {
     final MonsterAiBrain brain;
+    private volatile long deadSeq;
 
-    Registration(MonsterAiBrain brain) {
+    Registration(MonsterAiBrain brain, long deadSeq) {
       this.brain = brain;
+      this.deadSeq = deadSeq;
+    }
+
+    boolean isDead() {
+      return deadSeq > 0L;
+    }
+
+    long deadSeq() {
+      return deadSeq;
+    }
+
+    void markDead(long seq) {
+      if (this.deadSeq == 0L) {
+        this.deadSeq = seq;
+      }
     }
   }
 
   private final ConcurrentSkipListMap<Integer, Registration> brains = new ConcurrentSkipListMap<>();
+  private final AtomicLong deathSeq = new AtomicLong();
   private static final int MAX_ATTACKERS = 4;
   private final Set<Registration> attackers = new HashSet<>();
   private volatile int lastGranted;
@@ -251,13 +268,52 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return prior;
   }
 
+  private boolean isRegistrationDead(Registration registration) {
+    if (registration.isDead()) {
+      return true;
+    }
+    var brain = registration.brain;
+    synchronized (brain) {
+      if (!brain.isDead()) {
+        return false;
+      }
+    }
+    registration.markDead(deathSeq.incrementAndGet());
+    return true;
+  }
+
+  private int countLivingAndSyncDead() {
+    int living = 0;
+    for (var registration : brains.values()) {
+      if (!isRegistrationDead(registration)) {
+        living++;
+      }
+    }
+    return living;
+  }
+
+  private boolean evictOldestDeadLocked() {
+    Registration oldestDead = null;
+    for (var registration : brains.values()) {
+      if (!registration.isDead()) {
+        continue;
+      }
+      if (oldestDead == null || registration.deadSeq() < oldestDead.deadSeq()) {
+        oldestDead = registration;
+      }
+    }
+    if (oldestDead == null) {
+      return false;
+    }
+    brains.remove(oldestDead.brain.serial(), oldestDead);
+    attackers.remove(oldestDead);
+    return true;
+  }
+
   private boolean hasLivingActor() {
     for (var registration : brains.values()) {
-      var brain = registration.brain;
-      synchronized (brain) {
-        if (!brain.isDead()) {
-          return true;
-        }
+      if (!isRegistrationDead(registration)) {
+        return true;
       }
     }
     return false;
@@ -290,7 +346,9 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (brain == null) {
       return false;
     }
-    if (brains.get(brain.serial()) == null && brains.size() >= maxActors) {
+    if (brains.get(brain.serial()) == null
+        && brains.size() >= maxActors
+        && countLivingAndSyncDead() >= maxActors) {
       warnCapacityReached(brain.serial());
       return false;
     }
@@ -303,16 +361,9 @@ public final class MonsterAiScheduler implements AutoCloseable {
       }
       alive = !brain.isDead();
     }
-    synchronized (attackers) {
-      var previous = brains.get(brain.serial());
-      if (previous == null && brains.size() >= maxActors) {
-        warnCapacityReached(brain.serial());
-        return false;
-      }
-      if (previous == null || previous.brain != brain) {
-        brains.put(brain.serial(), new Registration(brain));
-        attackers.remove(previous);
-      }
+    if (!insertRegistration(brain, alive)) {
+      warnCapacityReached(brain.serial());
+      return false;
     }
     if (alive) {
       attachActiveSchedulerIfTracked();
@@ -321,6 +372,28 @@ public final class MonsterAiScheduler implements AutoCloseable {
       startWhenPopulated();
     }
     return true;
+  }
+
+  private boolean insertRegistration(MonsterAiBrain brain, boolean alive) {
+    synchronized (attackers) {
+      var previous = brains.get(brain.serial());
+      if (previous == null) {
+        if (brains.size() >= maxActors && !evictOldestDeadLocked()) {
+          return false;
+        }
+        long initialDeadSeq = alive ? 0L : deathSeq.incrementAndGet();
+        brains.put(brain.serial(), new Registration(brain, initialDeadSeq));
+        return true;
+      }
+      if (previous.brain != brain) {
+        long initialDeadSeq = alive ? 0L : deathSeq.incrementAndGet();
+        brains.put(brain.serial(), new Registration(brain, initialDeadSeq));
+        attackers.remove(previous);
+      } else if (!alive) {
+        previous.markDead(deathSeq.incrementAndGet());
+      }
+      return true;
+    }
   }
 
   private void warnCapacityReached(int serial) {
@@ -478,8 +551,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
     recordMonotonicNowMs(nowMs);
-    List<TargetSnapshot> candidates = filterValidTargets(targetsSupplier.get());
-    TargetSnapshot target = candidates.isEmpty() ? TargetSnapshot.NONE : candidates.getFirst();
+    List<TargetSnapshot> candidates = resolveTargetSnapshots();
     List<MonsterAiBrain.AiEvent> events = new ArrayList<>();
     int cursor = resumeFromCursor ? tickCursor : lastGranted;
     TickFrame frame = new TickFrame();
@@ -506,21 +578,23 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return valid;
   }
 
-  private TargetSnapshot resolveTargetSnapshot() {
+  private List<TargetSnapshot> resolveTargetSnapshots() {
     try {
-      TargetSnapshot provided = targetSupplier.get();
-      return provided == null ? TargetSnapshot.NONE : provided;
+      return filterValidTargets(targetsSupplier.get());
     } catch (RuntimeException failure) {
       if (shouldWarn(lastSupplierWarnNanos)) {
         log.warn("[ai] Target supplier failed; degrading to TargetSnapshot.NONE", failure);
       }
-      return TargetSnapshot.NONE;
+      return List.of();
     }
   }
 
   private void tickGroup(Collection<Registration> group, long nowMs,
       List<TargetSnapshot> candidates, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
     for (var registration : group) {
+      if (isRegistrationDead(registration)) {
+        continue;
+      }
       tickSingleActor(registration, nowMs, candidates, events, frame);
       frame.processed++;
       frame.lastSerial = registration.brain.serial();
@@ -632,16 +706,21 @@ public final class MonsterAiScheduler implements AutoCloseable {
     var brain = registration.brain;
     MonsterAiBrain.AiEvent event;
     boolean deliver;
+    boolean deadAfterAction;
     int hitTargetSerial = 0;
     synchronized (brain) {
       if (!current(registration)) {
         return null;
       }
       event = action.apply(brain);
-      if ((event != null || brain.isDead()) && !activeAttack(brain.state())) {
+      deadAfterAction = brain.isDead();
+      if ((event != null || deadAfterAction) && !activeAttack(brain.state())) {
         freeWindup(registration);
       }
       if (event == null || !current(registration)) {
+        if (deadAfterAction) {
+          registration.markDead(deathSeq.incrementAndGet());
+        }
         return null;
       }
       if (trackAttackWindow
@@ -654,8 +733,14 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (hitTargetSerial > 0) {
       recordAttackWindow(hitTargetSerial, event.timestampMs());
     }
-    if (deliver) {
-      outbox.drain();
+    try {
+      if (deliver) {
+        outbox.drain();
+      }
+    } finally {
+      if (deadAfterAction) {
+        registration.markDead(deathSeq.incrementAndGet());
+      }
     }
     return event;
   }
