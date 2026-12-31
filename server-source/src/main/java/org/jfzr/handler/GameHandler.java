@@ -276,8 +276,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       this.activeGameSessions.put(accountKey, clientSession);
       Session displaced = this.ctx.sessions().claimAccountOwnership(clientSession);
       if (displaced != null && displaced != clientSession && evicted.add(displaced)) {
-        displaced.revoke();
-        cleanEvictedSharedState(displaced);
+        runEvictStep("revoke_displaced", account, displaced, displaced::revoke);
+        runEvictStep(
+            "clean_displaced_state", account, displaced, () -> cleanEvictedSharedState(displaced));
       }
     }
     for (Session oldSession : evicted) {
@@ -286,7 +287,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           account,
           clientSession.id(),
           oldSession.id());
-      closeChannelQuietly(oldSession);
+      runEvictStep("close_channel", account, oldSession, () -> closeChannelQuietly(oldSession));
     }
     return true;
   }
@@ -321,14 +322,25 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private void evictAndCleanSessions(String account, Set<Session> evicted) {
     String accountKey = normalizeAccountKey(account);
     for (Session oldSession : evicted) {
-      oldSession.revoke();
-      this.activeGameSessions.remove(accountKey, oldSession);
-      String oldKey = normalizeAccountKey(oldSession.account());
-      if (!oldKey.isEmpty() && !oldKey.equals(accountKey)) {
-        this.activeGameSessions.remove(oldKey, oldSession);
-      }
-      this.ctx.sessions().releaseAccountOwnership(oldSession);
-      cleanEvictedSharedState(oldSession);
+      runEvictStep("revoke", account, oldSession, oldSession::revoke);
+      runEvictStep(
+          "remove_active_session",
+          account,
+          oldSession,
+          () -> {
+            this.activeGameSessions.remove(accountKey, oldSession);
+            String oldKey = normalizeAccountKey(oldSession.account());
+            if (!oldKey.isEmpty() && !oldKey.equals(accountKey)) {
+              this.activeGameSessions.remove(oldKey, oldSession);
+            }
+          });
+      runEvictStep(
+          "release_ownership",
+          account,
+          oldSession,
+          () -> this.ctx.sessions().releaseAccountOwnership(oldSession));
+      runEvictStep(
+          "clean_shared_state", account, oldSession, () -> cleanEvictedSharedState(oldSession));
     }
   }
 
@@ -336,8 +348,32 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (!oldSession.tryMarkSharedStateCleaned()) {
       return;
     }
-    cleanupOnlineModesOnDisconnect(oldSession);
-    SessionGatewayRouter.unbindActiveCharacter(this, oldSession);
+    String account = sessionAccount(oldSession);
+    runEvictStep(
+        "cleanup_online_modes",
+        account,
+        oldSession,
+        () -> cleanupOnlineModesOnDisconnect(oldSession));
+    runEvictStep(
+        "unbind_active_character",
+        account,
+        oldSession,
+        () -> SessionGatewayRouter.unbindActiveCharacter(this, oldSession));
+  }
+
+  private static void runEvictStep(
+      String step, String account, Session session, Runnable action) {
+    try {
+      action.run();
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] eviction step failed step={} account={} session={} characterId={} error={}",
+          step,
+          account,
+          sessionId(session),
+          session == null ? -1 : session.characterId(),
+          failure.getMessage());
+    }
   }
 
   static void closeChannelQuietly(Session clientSession) {
@@ -822,24 +858,47 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         ? this.endgameLane
         : P12WaveRouter.batchEngineFor(this.ctx.database());
     P12WaveStateDao dao = new P12WaveStateDao(this.ctx.database(), lane);
-    runDisconnectCleanup("pvp", characterId, () -> PvpMatchService.onDisconnect(dao, characterId));
-    runDisconnectCleanup("raid", characterId, () -> RaidInstanceService.onDisconnect(dao, characterId));
-    runDisconnectCleanup("minigame", characterId, () -> PartyMiniGameService.onDisconnect(dao, characterId));
-    runDisconnectCleanup("autobattle", characterId, () -> AutoBattleRooms.onDisconnect(dao, characterId));
+    runDisconnectCleanup("pvp", session, characterId, () -> PvpMatchService.onDisconnect(dao, characterId));
+    runDisconnectCleanup("raid", session, characterId, () -> RaidInstanceService.onDisconnect(dao, characterId));
+    runDisconnectCleanup("minigame", session, characterId, () -> PartyMiniGameService.onDisconnect(dao, characterId));
+    runDisconnectCleanup("autobattle", session, characterId, () -> AutoBattleRooms.onDisconnect(dao, characterId));
     runDisconnectCleanup(
         "special_attack",
+        session,
         characterId,
         () -> SpecialAttackStateService.resetActiveSession(dao, characterId, System.currentTimeMillis()));
-    P12ProgressionMiscService.clearAutoBattleState(characterId);
-    Phase8GameplayRouter.clearAwakeningState(characterId);
+    if (this.endlessRift != null) {
+      runDisconnectCleanup(
+          "endless_rift", session, characterId, () -> this.endlessRift.disconnectSession(characterId));
+    }
+    runDisconnectCleanup(
+        "interactive_npc",
+        session,
+        characterId,
+        () -> org.jfzr.feature.InteractiveNpcService.onDisconnect(session));
+    runDisconnectCleanup(
+        "auto_battle_state",
+        session,
+        characterId,
+        () -> P12ProgressionMiscService.clearAutoBattleState(characterId));
+    runDisconnectCleanup(
+        "awakening_state",
+        session,
+        characterId,
+        () -> Phase8GameplayRouter.clearAwakeningState(characterId));
   }
 
-  private static void runDisconnectCleanup(String module, int characterId, Runnable action) {
+  private static void runDisconnectCleanup(
+      String module, Session session, int characterId, Runnable action) {
     try {
       action.run();
     } catch (RuntimeException failure) {
-      log.warn("[Game] disconnect cleanup failed module={} characterId={} error={}",
-          module, characterId, failure.getMessage());
+      log.warn(
+          "[Game] disconnect cleanup failed module={} session={} characterId={} error={}",
+          module,
+          sessionId(session),
+          characterId,
+          failure.getMessage());
     }
   }
 

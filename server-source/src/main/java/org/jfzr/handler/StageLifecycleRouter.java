@@ -118,6 +118,16 @@ final class StageLifecycleRouter {
     }
   }
 
+  static void clearSessionEntryState(Session clientSession) {
+    if (clientSession == null) {
+      return;
+    }
+    clearEntryInProgress(clientSession);
+    RUN_START_NANOS.remove(clientSession);
+    StageLoadRouter.clearLoadedMark(clientSession);
+    DungeonEntry.clearReceipt(clientSession);
+  }
+
   static boolean isSessionChannelActive(Session clientSession) {
     return clientSession != null
         && !clientSession.isRevoked()
