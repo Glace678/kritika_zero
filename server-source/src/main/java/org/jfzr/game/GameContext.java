@@ -13,6 +13,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.crypto.SboxCryptor;
@@ -62,6 +63,7 @@ import org.slf4j.LoggerFactory;
 
 public final class GameContext implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(GameContext.class);
+  private final AtomicBoolean closed = new AtomicBoolean();
   private final GameMessageDelivery delivery = new GameMessageDelivery(this);
   private final GameRolePresentation presentation = new GameRolePresentation(this);
   private final GameFrameJournal journal = new GameFrameJournal();
@@ -441,11 +443,15 @@ public final class GameContext implements AutoCloseable {
 
   @Override
   public void close() {
+    if (!closed.compareAndSet(false, true)) {
+      return;
+    }
     log.info("\u5173\u95ed\u4e0a\u4e0b\u6587");
     closeOwnedResources(null);
   }
 
   private void closeOwnedResources(Throwable primaryFailure) {
+    CreateReplyBuilder.release(this);
     // 配置读取失败时 FeatureHandler 可能还未构造，不得给真实错误添加伪清理异常。
     if (features != null) {
       runCleanupStep(features::close, primaryFailure);
@@ -474,14 +480,6 @@ public final class GameContext implements AutoCloseable {
       } else {
         log.warn("关闭上下文子资源失败", closeFailure);
       }
-    }
-  }
-
-  private void closeQuietly(String label, Runnable step) {
-    try {
-      step.run();
-    } catch (RuntimeException | Error failure) {
-      log.warn("关闭步骤 {} 失败: {}", label, failure.getMessage(), failure);
     }
   }
 }

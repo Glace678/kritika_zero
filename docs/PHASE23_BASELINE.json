@@ -67,13 +67,13 @@
     "server_cold_start_s": null,
     "server_warm_start_s": null,
     "steady_rss_mib": null,
-    "compile_time_s": null,
+    "compile_time_s": 44.218154,
     "sqlite_write_tps": null,
     "sqlite_write_p99_ms": null,
     "tcp_packets_per_s": null,
     "tcp_p99_ms": null
   },
-  "qualification": "Pristine frozen main fails before listening on the real single-ended Stage declarations; null is not zero. Three pairs of the separately labeled compatible control and the integration candidate now exist. Early empty-server working set is not a 10-session, 5-minute RSS acceptance. The first resource root also lacks optional SDB input; full-feature timing must be remeasured with matching native catalogs. See compatible_comparison.",
+  "qualification": "Unmodified frozen main does not become ready with the original single-ended Stage declarations. A-prime is not that main. Completed same-host 3-pair A-prime/B data both with/without native SDB. With real native SDB the feature remains outside the 1.8 s hot/40% cold/180 MiB gates. Empty RSS measured at 30–40 seconds is not a 10-session five-minute test; no UI/game client was started.",
   "static_registry_observations": {
     "source": "563-table static-only projection, not raw XML",
     "warp_link_parents": 1314,
@@ -311,7 +311,7 @@
     "feature_scope": "D:/Resource contains all original XML/Lua but not Common/Database/Sdb. Startup warns it cannot load the native skill-blessing catalog on the candidate. Do not certify full-gameplay or Phase23 RSS/time gates with a silently empty skill catalog."
   },
   "phase1_integration_status": {
-    "cut": "CP014",
+    "cut": "CP015",
     "git_ancestry": "Both feature trees descend from their Phase22 CP355. Server also descends from the original #74/#75/#76 heads; original PRs are not asserted merged to main.",
     "recovery_pr_groups": {
       "pr74": {
@@ -340,8 +340,16 @@
             "test": "lease",
             "exit": 0,
             "log_sha256": "6acdeddc60651db0ff60dc8be5dd87ed2eeb114fc5c98978a8de2cee73c56c56"
+          },
+          {
+            "test": "schema-owned",
+            "exit": 0,
+            "log_sha256": "c454baf9b745f53fed46e7163f2c38f8a2a3a735377cb2ee7db6d924f3f2a865"
           }
-        ]
+        ],
+        "original_pr_head": "b939d3aac89cdd7f25889d8711b12d2f6e99d715",
+        "head_is_ancestor_of_frozen_main": true,
+        "head_is_ancestor_of_feature": true
       },
       "1534": {
         "source_scoped_patch_sha256": "7e1db6ac01b761f578689a9bfe765aaab9356818749458818370fb112335c8c5",
@@ -356,8 +364,16 @@
             "test": "rollback-new",
             "exit": 0,
             "log_sha256": "e7150d87412a74115475a60ae909500bdc8149af7e6fa260ada65b2fd4efd6ca"
+          },
+          {
+            "test": "schema-owned",
+            "exit": 0,
+            "log_sha256": "c454baf9b745f53fed46e7163f2c38f8a2a3a735377cb2ee7db6d924f3f2a865"
           }
-        ]
+        ],
+        "original_pr_head": "916f590d33c73d9e928716ca6d41860a23c3e851",
+        "head_is_ancestor_of_frozen_main": true,
+        "head_is_ancestor_of_feature": true
       },
       "1702": {
         "source_scoped_patch_sha256": "e9a5e4aaeb432af9c136cb8e8b50a090455f9e204d42f95de0d5a09b85e11369",
@@ -368,7 +384,10 @@
             "exit": 0,
             "log_sha256": "3861d172f2c8e9909f625f27b989682b793afab123f38b2bad9cd9ed36ebf5f4"
           }
-        ]
+        ],
+        "original_pr_head": "122f23ded4c31bcf8824364045811268cc8f1639",
+        "head_is_ancestor_of_frozen_main": true,
+        "head_is_ancestor_of_feature": true
       },
       "1654": {
         "source_scoped_patch_sha256": "34edae7c48b4e490aa07850cb4e6dce8d07ebb58a2113ffd96d1f26bd3e4a7be",
@@ -379,7 +398,10 @@
             "exit": 0,
             "log_sha256": "be711d97feec150df413b4ee248cd1ec181adfb8384ebdd64262c5842678eba4"
           }
-        ]
+        ],
+        "original_pr_head": "d341ee5699ab37a848a8ae25ac72411e4c143b1c",
+        "head_is_ancestor_of_frozen_main": true,
+        "head_is_ancestor_of_feature": true
       },
       "1696": {
         "source_scoped_patch_sha256": "45c90aba8bc48e9eaec6983e20a9672e3fd3a3ce51e054758f25d5ab79b626df",
@@ -390,7 +412,10 @@
             "exit": 0,
             "log_sha256": "e56b44d8c7d8f364aa9d5ec0ef58fc39e480fada678ece1332bc5cf1ba5667e2"
           }
-        ]
+        ],
+        "original_pr_head": "5f41c13a31b3224c0267bc6f68483a18e24d2b1c",
+        "head_is_ancestor_of_frozen_main": true,
+        "head_is_ancestor_of_feature": true
       },
       "1782": {
         "source_scoped_patch_sha256": "701131b1322b918cbeda3f994c67120c25d6e77e564bd4e4ca743843cf5cf8a4",
@@ -401,7 +426,10 @@
             "exit": 0,
             "log_sha256": "6cd9f6a1bc1ec9e18093d1e35b155a45619c124847e12eb5431ad9d13e5c3af7"
           }
-        ]
+        ],
+        "original_pr_head": "6972cc55c33654f66b9fa4945aa55c5d51e8a315",
+        "head_is_ancestor_of_frozen_main": true,
+        "head_is_ancestor_of_feature": true
       },
       "1816": {
         "source_scoped_patch_sha256": "2cb58e99d8f3f88b81c355bf664ac603bd18d631ca5e17ec2e63b9ff6487592b",
@@ -412,7 +440,10 @@
             "exit": 0,
             "log_sha256": "7904f8740c8c4616d7499cf5b8a9897c8e3bc0072bd0c93245d1796f0c68b632"
           }
-        ]
+        ],
+        "original_pr_head": "c56eb7c91dc620dd4bc5c3edfb391d286e56fad5",
+        "head_is_ancestor_of_frozen_main": true,
+        "head_is_ancestor_of_feature": true
       },
       "1817": {
         "source_scoped_patch_sha256": "cb46c19cad4eb897ff57f0b16f7d4a6b88560951edeb5f89d41cb0f6336caec6",
@@ -423,11 +454,14 @@
             "exit": 0,
             "log_sha256": "1b6404dd01e141b659c84d96c7faa8e3ec7e35ddd98538db83ab8374e54f0f47"
           }
-        ]
+        ],
+        "original_pr_head": "7d5ae96cd204e1e90dd399bd0892dc8ca7202f18",
+        "head_is_ancestor_of_frozen_main": true,
+        "head_is_ancestor_of_feature": true
       },
       "1836": {
         "source_scoped_patch_sha256": "5ad544688993b1d995906d3cf64f52a9f1995938cbcc37d60abc39fd6ddf6132",
-        "verified_behavior": "ContractAndLuckyService normal draw and expired-round paths; pending source-scoped Wave2 dispatch receipt",
+        "verified_behavior": "True dispatch through P12WaveRouter, P12WaveHandlers and ContractAndLuckyService: eight ordinary routes, native response fields, award or full-bag mail, spent currency, expiry/restart and parity; 280 assertions.",
         "evidence": [
           {
             "test": "contract-life",
@@ -438,15 +472,554 @@
             "test": "contract-roll",
             "exit": 0,
             "log_sha256": "fa1417109e520a77f33444225ac70fb440b315d0d210ec7e4ab38857ee616d3b"
+          },
+          {
+            "test": "lucky-wave2-owned",
+            "exit": 0,
+            "log_sha256": "3cc55195995aad28aa281f32b07c9c61d34cd07d8ff2a5c428fdd50b7aae1136"
           }
-        ]
+        ],
+        "original_pr_head": "5e70eeb73f85e48d919927935309c0de9341e90c",
+        "head_is_ancestor_of_frozen_main": true,
+        "head_is_ancestor_of_feature": true
       }
     },
     "open": [
-      "#1836 still needs canonical Wave2 route verification.",
-      "PhaseB whole replay and legacy affix full-path production test still red. Individual green receipts do not close all eight groups or M01/M02.",
-      "Pristine main startup metrics remain null, as the unmodified executable exits before any listener."
+      "The nine named shield behaviors have individual receipts; not a blanket pass for all retained R4 or Phase22 groups.",
+      "Original PhaseB full suite has not passed; only its proper owned business scenarios are being verified.",
+      "Unmodified frozen main still cannot produce startup metrics on authentic Stage resources."
     ],
-    "input_projection": "Private physical input prepared using all identical frozen server XML/Lua plus 137 native SDB. The ten differing mirror Lua files are not substituted; the continuing comparison is independent of the no-SDB comparison below."
+    "input_projection": "Private physical input prepared using all identical frozen server XML/Lua plus 137 native SDB. The ten differing mirror Lua files are not substituted; the continuing comparison is independent of the no-SDB comparison below.",
+    "ordinary_jdk_cp015": {
+      "receipt": "D:\\KritikaWork\\p23-validation\\cp015-final-ordinary-jdk\\run.json",
+      "receipt_sha256": "3300ae4d9ea4d6ec32eb359df2c00765bdcb54c684a54a3698cdbeec7918ae49",
+      "production_jar": "ca70c628050b99d2cfe07e7c3e7ffd9868b87a3db83191cd46d81cf2187fdd67",
+      "rc": {
+        "build-entire-production": 0,
+        "javac-all-owned": 0,
+        "stage-login-catalog": 0,
+        "stage-hp-reset": 0,
+        "drop-before": 1,
+        "drop-after": 0,
+        "binding-before": 1,
+        "binding-after": 0,
+        "constructor-rollback": 0,
+        "wave2-routing": 0,
+        "schema-life": 0,
+        "weekly-dps": 0
+      },
+      "result": "Two real red→green controls: rolled monster loot preserves distinct SDB/base sources for immediate or protected re-identification; closing a two-owner server sequence no longer retains a stopped context or double-closes it. Owned selected-role catalog, combat HP reset, schema lifecycle, Wave2 280 checks and weekly DPS exercised; not broad TCP or all named suites."
+    },
+    "normal_tcp_baseline_cp015": {
+      "receipt": "D:\\KritikaWork\\p23-validation\\cp015-ordinary-tcp\\run.json",
+      "eligible_sessions": 0,
+      "result": "Seven audited static tables added to the disposable synthetic-owner seed. Unchanged normal gateway correctly declined the outdated QA client which sent no issued credential; no login throughput, acceptance, or real account was measured."
+    }
+  },
+  "compatible_native_comparison": {
+    "receipt": "cp014-frozen-native-pairs/run.json",
+    "receipt_sha256": "87a1987809c275fffb002eef9f051b0c20cf561788b44f2a58aa50a63474c7e5",
+    "completed_utc": "2026-12-31T14:19:20.708050+00:00",
+    "input_sha256": "7c1b3bcf2f12b3fdfa68b69cb340589e2a1dc6f3791abae23e298bcd1203f90c",
+    "original_xml_lua_files": 6597,
+    "native_db_files": 137,
+    "native_bytes": 417059840,
+    "native_sha256": "a8764091a8a689a88b267c54228b73acd59e45970e0ba174bcb9dd4d1fab48be",
+    "supplements_verified": [
+      {
+        "path": "AppleMain/UI2/InputCommand.xml",
+        "size": 57954,
+        "sha256": "2cf9d5324647754dc9fbaab673868ddc2c75f978c53bf571c891fbf5bc24d8a7"
+      },
+      {
+        "path": "Common/Database/FontConfig.txt",
+        "size": 30634106,
+        "sha256": "69c87a113450f830e90b937b2172aa68b8d4ad57364b3f1c39991dab5cddb33c"
+      },
+      {
+        "path": "Common/Database/FontConfig_zh-Hans.txt",
+        "size": 35528943,
+        "sha256": "9f1dc8c1c6980110180caaf0334969329fd8964a6ca3dd43f439c024f8516a07"
+      }
+    ],
+    "A_source": "frozen c76e293b plus ONLY the six real single-ended Stage declarations compatibility fix; NOT pristine main and NOT a substitute for a pristine measured baseline",
+    "B_source": "integrated Phase23 Stage/equipment fixes plus tested GameContext partial cleanup and DailyTimer archive error handoff",
+    "B_tree": "1b13e9d6ae8f7532287142c2d48a638065b51b7e",
+    "pristine_start_exit": 1,
+    "pristine_startup_metrics": null,
+    "versions": {
+      "A": {
+        "cold_launcher_s": 19.261983,
+        "cold_jvm_s": 18.989329,
+        "warm_launcher_s": 9.38232,
+        "warm_jvm_s": 9.095507,
+        "early_empty_rss_mib": 351.310546875
+      },
+      "B": {
+        "cold_launcher_s": 16.893292,
+        "cold_jvm_s": 16.60642,
+        "warm_launcher_s": 10.653167,
+        "warm_jvm_s": 10.368861,
+        "early_empty_rss_mib": 388.916015625
+      }
+    },
+    "cold_reduction_fraction": 0.12297233363771543,
+    "warm_change_fraction": 0.13999813314419973,
+    "normal_runs_accepted": 12,
+    "observed_game_assets": [
+      {
+        "pair": 1,
+        "version": "A",
+        "mode": "cold",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "full",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "fd1b8b1e69d6c3ae3bd9ad4b229a6100d06f1d5400de7edb8af0cb6fa608f1b3"
+      },
+      {
+        "pair": 1,
+        "version": "A",
+        "mode": "warm",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "unchanged/skip",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "1a7d370a579d703dce0d895e4e5926c1e9f02cb3afd21c89cb59183e5e3e8002"
+      },
+      {
+        "pair": 1,
+        "version": "B",
+        "mode": "cold",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "full",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "e0b4194b81746c7f8c4ded214ee94a01db69967a56640048405dadc1b0cd690c"
+      },
+      {
+        "pair": 1,
+        "version": "B",
+        "mode": "warm",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "unchanged/skip",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "46727cb6fb62e27d4a80032c51d35800931db1daf2c9e18277384b83aa96f21e"
+      },
+      {
+        "pair": 2,
+        "version": "B",
+        "mode": "cold",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "full",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "088ada048f49379d111a4f45a8fd62d6a248949d369c2cfe5cab7516443aabe2"
+      },
+      {
+        "pair": 2,
+        "version": "B",
+        "mode": "warm",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "unchanged/skip",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "7ba1625fe9fcced0162791eea8066428af13a7a6f751637a939625f943cfc2c4"
+      },
+      {
+        "pair": 2,
+        "version": "A",
+        "mode": "cold",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "full",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "1ab1b84ffd8a446529b996df66fbce869e3b86d60ef533fbeeb6778830fb70f2"
+      },
+      {
+        "pair": 2,
+        "version": "A",
+        "mode": "warm",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "unchanged/skip",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "e5db6ca9f0cc444b12eba162e4a7be6c91184f78d28c9e9b829a81a3e6669bd2"
+      },
+      {
+        "pair": 3,
+        "version": "A",
+        "mode": "cold",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "full",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "2bdccd49bd494f474270b52637dcd77be67a55f729c289ca345ba9dbfe0ed165"
+      },
+      {
+        "pair": 3,
+        "version": "A",
+        "mode": "warm",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "unchanged/skip",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "e7f2cd4619dcd035b374d1d15ba100544e872a2788e4fb20d4a2d067a9097213"
+      },
+      {
+        "pair": 3,
+        "version": "B",
+        "mode": "cold",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "full",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "e2aa6769840e5ecc7258581bb26ca283b3c48452c48f0f0f4ed3ee43e3291b0e"
+      },
+      {
+        "pair": 3,
+        "version": "B",
+        "mode": "warm",
+        "stages": [
+          "587"
+        ],
+        "quests": [
+          [
+            "2067",
+            "2067"
+          ]
+        ],
+        "catalog": [
+          [
+            "unchanged/skip",
+            "48500"
+          ]
+        ],
+        "blessings": [
+          [
+            "1",
+            "1"
+          ]
+        ],
+        "launch": [
+          [
+            "3",
+            "3"
+          ]
+        ],
+        "missing_sdb": false,
+        "log_sha256": "ccca205d5d3efb79c67a0645675562b62db69a9533c79d5d7324049a7a865cf5"
+      }
+    ],
+    "scope": "A/B, B/A, A/B; fresh isolated file copy for cold; exact same warmed DB for warm; OS filesystem cache NOT flushed, no hardware cold boot claimed. Normal start/stop cmd, no special Java flags, original stock config identical except resource.root points to one isolated byte-verified projection: frozen original server XML/Lua + verified native static Sdb from the read-only client. No client formula substitution. CPU/PS startup separately from process-to-three-real-loopback-connects. Steady empty-RSS samples at 30–40 seconds after warm listener readiness; no 10-session or 5-minute claim here. Source database has no account rows, but six preexisting game_character rows; no personal row contents were queried, and idle means no online sessions."
+  },
+  "paired_clean_builds": {
+    "receipt": "cp015-build-3pairs/run.json",
+    "receipt_sha256": "6c40d6cb63fe653d2a874e4aa7f1c4cbd1f0e45ec72a26e8e2c0e4b2eef67653",
+    "method": "Normal server-source/build.py JDK 21 clean full build with unique initially nonexistent output dirs and no special compiler/JVM/ZIP flags. Filesystem caches not flushed. All source/class/resource payload hashes checked independently; raw ZIP timestamps may differ. Uninstrumented wall timer includes all compilation and packaging, not hash verification.",
+    "java": "javac 21.0.13.1",
+    "trees": {
+      "P": "c76e293b7c4418ee9f28afb345869eede2877633",
+      "B": "1b13e9d6ae8f7532287142c2d48a638065b51b7e"
+    },
+    "source": {
+      "P": {
+        "main_java_count": 1849,
+        "source_and_lib_files": 1896,
+        "manifest_sha256": "d3aa09ff594dd99cadef8262ffd1beb6e2743b9bc76a5d27c18cd4224dd082db"
+      },
+      "B": {
+        "main_java_count": 1869,
+        "source_and_lib_files": 1916,
+        "manifest_sha256": "4a88b96bbabe2ac7e7096e27b202e8c36347162303330d9c198e9cfd3c458619"
+      }
+    },
+    "durations_s": {
+      "P": [
+        44.218154,
+        47.969985,
+        42.836091
+      ],
+      "B": [
+        39.423516,
+        38.865757,
+        45.827261
+      ]
+    },
+    "medians_s": {
+      "P": 44.218154,
+      "B": 39.423516
+    },
+    "median_reduction_fraction": 0.10843143745892236,
+    "reproducible_jar_member_content": {
+      "P": true,
+      "B": true
+    },
+    "M13_pass": false
   }
 }

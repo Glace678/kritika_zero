@@ -47,6 +47,11 @@ public final class DatabaseLeaseLifecycleRegression {
         verifyApplySchemaRollbackAndLeaseCleanupOnFailure(root.resolve("apply-schema-rollback.db"));
         return;
       }
+      if (args.length == 1 && args[0].equals("--ordinary-schema-lifecycle")) {
+        verifySchemaLifecycle(root);
+        System.out.println("Ordinary schema and SQLite connection lifecycle passed");
+        return;
+      }
       verifyNormalEventLoopReuse(root.resolve("reuse.db"));
       verifyConcurrentOpenCloseRace(root, true);
       verifyConcurrentOpenCloseRace(root, false);
@@ -57,15 +62,19 @@ public final class DatabaseLeaseLifecycleRegression {
       verifyClosedDatabaseCollectibleOnLiveEventLoop(root);
       verifyReadOnlySnapshotPragmasAndWriteTxnGuard(root.resolve("readonly-snapshot.db"));
       verifyPrepareStatementNullRetiresLease(root.resolve("null-sql.db"));
-      verifyApplySchemaWaitsForConcurrentWriteLock(root.resolve("apply-schema-lock.db"));
-      verifyApplySchemaRollbackAndLeaseCleanupOnFailure(root.resolve("apply-schema-rollback.db"));
+      verifySchemaLifecycle(root);
       verifyApplySchemaRejectedOnReadOnlySnapshot(root.resolve("apply-schema-ro.db"));
-      verifyCorruptConstructorDoesNotLeakTerminationListener(root.resolve("corrupt-ctor.db"));
-      verifyFailedOpenDoesNotLeakTurnOrTerminationListener(root);
       System.out.println("DatabaseLeaseLifecycleRegression passed");
     } finally {
       deleteTree(root);
     }
+  }
+
+  private static void verifySchemaLifecycle(Path root) throws Exception {
+    verifyApplySchemaWaitsForConcurrentWriteLock(root.resolve("apply-schema-lock.db"));
+    verifyApplySchemaRollbackAndLeaseCleanupOnFailure(root.resolve("apply-schema-rollback.db"));
+    verifyCorruptConstructorDoesNotLeakTerminationListener(root.resolve("corrupt-ctor.db"));
+    verifyFailedOpenDoesNotLeakTurnOrTerminationListener(root);
   }
 
   private static void verifyNormalEventLoopReuse(Path dbFile) throws Exception {

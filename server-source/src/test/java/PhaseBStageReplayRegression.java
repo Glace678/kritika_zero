@@ -30,6 +30,7 @@ import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 public final class PhaseBStageReplayRegression {
+  private static final int OP_SELECT_PLAYER = 0x8CAF;
   private static int checks;
 
   private PhaseBStageReplayRegression() {}
@@ -69,7 +70,10 @@ public final class PhaseBStageReplayRegression {
       var role = ctx.characters().findById(1L);
       check(role != null, "seeded character exists");
       session.selectCharacter(role);
-      if (args.length == 1 && PhaseBOrdinaryCases.runTargeted(args[0], ctx, handler, session, channel, db)) {
+      if (args.length == 1 && args[0].startsWith("--ordinary-")) {
+        if (!PhaseBOrdinaryCases.runTargeted(args[0], ctx, handler, session, channel, db)) {
+          throw new IllegalArgumentException("Unknown Phase B ordinary mode: " + args[0]);
+        }
         return;
       }
       testDynamicFrames(ctx, handler, session, channel);
@@ -91,56 +95,6 @@ public final class PhaseBStageReplayRegression {
       }
       deleteTempDb(dir);
     }
-  }
-
-  private static boolean runTargeted(String mode, GameContext ctx, GameHandler handler,
-      Session session, EmbeddedChannel channel, Database db) throws Exception {
-    if (mode.equals("--ordinary-quest-death-batch") || mode.startsWith("--ordinary-quest-death-mixed-")) {
-      copyStaticTables(db,
-          List.of("NpcCondition", "quest_category_zh", "character_quest_counter",
-              "AdditionalNpcPopInfosType", "AdditionalNpcPopInfo", "PopGroupInfo"), false);
-      if (mode.equals("--ordinary-quest-death-batch")) {
-        org.jfzr.game.QuestDeathBatchRegression.run(ctx, session, db);
-      } else {
-        org.jfzr.game.QuestDeathBatchRegression.mixed(ctx, session, db, mode.substring("--ordinary-quest-death-mixed-".length()));
-      }
-      return true;
-    }
-    if (mode.startsWith("--ordinary-wardrobe-")) {
-      org.jfzr.feature.WardrobeCommitRegression.run(mode, ctx, session, channel, db);
-      return true;
-    }
-    if ("--ordinary-guild-application".equals(mode)) {
-      copyStaticTables(db, List.of("guild_application", "guild_invitation"), false);
-      org.jfzr.game.ZenithGuildStageRegression.applicationRoute(
-          ctx, handler, session, db, () -> drainOpcodes(channel));
-      return true;
-    }
-    if ("--ordinary-clear-read-retry".equals(mode)) {
-      StageClearPublicationCases.verify(handler, session, channel, db);
-      System.out.println("PASS ordinary role-read failure, credit, and replay; checks=" + checks);
-      return true;
-    }
-    if (mode.startsWith("--ordinary-warp-")) {
-      StageWarpPresenceCases.testStepInWarpGate(handler, session, channel, db);
-      if ("--ordinary-warp-order".equals(mode)) {
-        StageWarpPresenceCases.gateExitOrder(handler, session, channel);
-      } else if ("--ordinary-warp-retry".equals(mode)) {
-        StageWarpPresenceCases.gatePersistenceRetry(handler, session, channel, db);
-      } else if ("--ordinary-warp-cross".equals(mode)) {
-        testCrossMapWarpGate(handler, session, channel, db);
-      } else {
-        throw new IllegalArgumentException("unknown ordinary gate check");
-      }
-      System.out.println("PASS ordinary warp state checks=" + checks);
-      return true;
-    }
-    if ("--ordinary-combat-hp-reset".equals(mode)) {
-      testDeathHpResetAndTownSelfHeal(ctx, handler, session, channel, db);
-      System.out.println("PASS ordinary combat HP reset & town self-heal checks=" + checks);
-      return true;
-    }
-    return false;
   }
 
   static int checkCount() {
@@ -256,13 +210,15 @@ public final class PhaseBStageReplayRegression {
         "role_protocol_status_type", "guild_rule", "p3_guild_level", "p3_guild_rule",
         "stage_combat_power_setting", "stage_combat_power_critical_requirement", "InventoryExtendLevelInfo",
         "vip_level_rule", "vip_fatigue_rule", "vip_scene_step_enum", "fatigue_rule", "ui_tutorial_notice_policy",
-        "quest_equip_part_enum", "skill_level_growth_rule", "direct_purchase_product",
+        "quest_equip_part_enum", "skill_level_growth_rule", "promotion_default_quick_slot",
+        "Skill", "EventOptionInfo", "direct_purchase_product",
         "direct_purchase_catalog_entry", "direct_purchase_package", "direct_purchase_relation"), true);
     copyStaticTables(db, List.of(
-        "account_login_profile", "Skill", "Npc", "Quest", "ItemInfo", "FixedNpc", "FixedNpcByQuest", "PopInfo",
+        "account_login_profile", "Npc", "Quest", "ItemInfo", "FixedNpc", "FixedNpcByQuest", "PopInfo",
         "stage_default_license", "quest_stage_license_reward", "character_stage_clear",
         "character_dungeon_entry", "character_skill_growth_event", "character_progression",
-        "character_exp_event", "account_item_package_fever", "account_secondary_password_state",
+        "character_exp_event", "character_skill_event", "account_item_package_fever",
+        "account_secondary_password_state",
         "character_quest", "character_quest_history", "character_equipment", "character_inventory",
         "stage_frame_segment", "sector_frame_segment", "quest_frame_segment", "p3_status_revision", "p3_worn",
         "p3_dye", "AvatarDyePaletteInfo", "p4_avatar_visibility", "p4_hidden_equipment",
@@ -280,13 +236,12 @@ public final class PhaseBStageReplayRegression {
         "equipment_slot_map", "p4_account_collection"), false);
     try (Connection c = db.open(); Statement s = c.createStatement()) {
       s.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseClass TEXT, BaseStatusId TEXT)");
-      try {
-        s.execute("ALTER TABLE ClassInfo ADD COLUMN BaseClass TEXT");
-      } catch (java.sql.SQLException ignored) {
+      var classFields = new java.util.HashSet<String>();
+      try (ResultSet fields = s.executeQuery("PRAGMA table_info(ClassInfo)")) {
+        while (fields.next()) classFields.add(fields.getString("name"));
       }
-      try {
-        s.execute("ALTER TABLE ClassInfo ADD COLUMN BaseStatusId TEXT");
-      } catch (java.sql.SQLException ignored) {
+      for (String field : List.of("BaseClass", "BaseStatusId")) {
+        if (!classFields.contains(field)) s.execute("ALTER TABLE ClassInfo ADD COLUMN " + field + " TEXT");
       }
       s.execute("CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT, stage_id TEXT, difficulty TEXT, source TEXT)");
       s.execute("CREATE TABLE IF NOT EXISTS quest_stage_license_reward(stage_id TEXT, difficulty TEXT, quest_id TEXT, event TEXT)");
@@ -383,7 +338,7 @@ public final class PhaseBStageReplayRegression {
     s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'Ep01Stage01','NORMAL',1,0,'TEST')");
   }
 
-  private static void testDynamicFrames(
+  static void testDynamicFrames(
       GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
     check(!Boolean.parseBoolean(System.getProperty("jfzr.replay.legacyFallback", "false")), "legacy fallback defaults false");
     EmbeddedChannel swCh = new EmbeddedChannel();
@@ -429,6 +384,12 @@ public final class PhaseBStageReplayRegression {
         "dynamic role list & login tail emitted: " + roleOps);
     check(roleOps.containsAll(List.of(15240, 15724, 56648, 16326, 48117)), "role five frames emitted");
 
+    // 角色列表会撤下旧选择。沿真实选角请求重新进入，而不是篡改会话位来跳过认领。
+    dispatch(handler, session, OP_SELECT_PLAYER,
+        RoleListBuilder.wstr("HeroB2"));
+    List<Integer> selectionFrames = drainOpcodes(channel);
+    check(session.characterId() == 1 && ctx.sessions().isActiveAccountOwner(session)
+        && !selectionFrames.isEmpty(), "own role selected and acknowledged before catalog");
     dispatch(handler, session, 30099, new byte[0]);
     List<Integer> cashOps = drainOpcodes(channel);
     check(cashOps.contains(46965) && cashOps.contains(44858), "dynamic cash catalog & dye change emitted: " + cashOps);
@@ -508,7 +469,7 @@ public final class PhaseBStageReplayRegression {
     check(seen.equals(List.of(2522, 16108, 18750)), "CombatReportListener received forwarded reports: " + seen);
   }
 
-  private static void testDeathHpResetAndTownSelfHeal(
+  static void testDeathHpResetAndTownSelfHeal(
       GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel, Database db)
       throws Exception {
     var ep01Graph = ctx.stageInfos().catalog().stage("Ep01Stage01");

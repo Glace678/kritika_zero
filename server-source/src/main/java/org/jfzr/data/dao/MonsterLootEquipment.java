@@ -1,7 +1,7 @@
-// 【模块职责】读取物品定义，按照原有属性、强化及金币规则生成掉落。
+// 【模块职责】读取物品定义，按照原有属性、强化及金币规则生成掉落；保留每项数值的来源。
 // 【上游入口与下游输出】同一原版业务接口读取原有 SQLite 表；不改变表结构、返回码或客户端协议。
 // 【线程模型与不变量】沿用每次调用的数据库连接和事务边界，不能越过角色与账号归属。
-// 【安全修改指南（供人类与轻量 AI 阅读）】改结算或查询同时检查成功、拒绝和回滚路径，不使用真实存档。
+// 【安全修改指南（供人类与轻量 AI 阅读）】掉落与重鉴都要保留底值、识别词条来源与一次掷骰顺序；复跑 MonsterEquipmentIdentifyAndAffixRegression。
 package org.jfzr.data.dao;
 
 import java.nio.file.Files;
@@ -134,30 +134,21 @@ final class MonsterLootEquipment {
       return null;
     }
     String item = candidates.get(owner.random.nextInt(candidates.size()));
-    Map<String, Double> statuses = Map.of();
-    Map<String, String> statusSources = Map.of();
+    MonsterLootDao.Item drop;
     if (randomTemplate) {
-      var baseStatuses = new TreeMap<String, Double>();
-      var rolledAffixes = new TreeMap<String, Double>();
-      statuses = resolveIdentifiedTemplateStatuses(
-          owner, connection, item, part, grade, levels[0], null);
-      if (statuses == null) {
+      drop = identifiedDrop(owner, connection, item, part, grade, levels[0], Map.of());
+      if (drop == null) {
         log.warn("[monster-loot] skipping template equipment {} ({}) due to missing SDB status factors",
             item, grade);
         return null;
       }
-      var src = new TreeMap<String, String>();
-      for (String key : statuses.keySet()) {
-        src.put(key, MonsterLootDao.Item.DEFAULT_STATUS_SOURCE);
-      }
-      statusSources = Map.copyOf(src);
+    } else {
+      drop = new MonsterLootDao.Item(item, 1, 0, grade, Map.of());
     }
-    var drop = new MonsterLootDao.Item(
-        item, 1, 0L, grade, statuses, 0, statusSources);
     return enhance(owner, connection, drop, inputValue.value("RandomEnhanceInfoId"));
   }
 
-  static Map<String, Double> resolveIdentifiedTemplateStatuses(
+  static MonsterLootDao.Item identifiedDrop(
       MonsterLootDao owner,
       Connection connection,
       String itemId,
@@ -168,18 +159,17 @@ final class MonsterLootEquipment {
       throws Exception {
     EquipmentMeta meta = readEquipmentMeta(connection, itemId, fallbackPart, fallbackLevel);
     if (!meta.identified()) {
-      return Map.of();
+      return new MonsterLootDao.Item(itemId, 1, 0, grade, Map.of());
     }
     var statuses = new TreeMap<String, Double>();
-    if (baseStats != null && !baseStats.isEmpty()) {
-      copyValidStatuses(baseStats, statuses);
-    }
+    copyValidStatuses(baseStats, statuses);
     if (statuses.isEmpty()
         && !mergeSettlementTemplateStatuses(connection, grade, itemId, statuses)) {
       return null;
     }
-    mergeRandomIdentifyAffixes(owner, connection, meta, grade, statuses);
-    return Map.copyOf(statuses);
+    var sources = new HashMap<String, String>();
+    mergeRandomIdentifyAffixes(owner, connection, meta, grade, statuses, sources);
+    return new MonsterLootDao.Item(itemId, 1, 0, grade, statuses, 0, sources);
   }
 
   private static void copyValidStatuses(
@@ -410,7 +400,7 @@ final class MonsterLootEquipment {
 
   private static void mergeRandomIdentifyAffixes(
       MonsterLootDao owner, Connection connection, EquipmentMeta meta, String grade,
-      TreeMap<String, Double> statuses) throws Exception {
+      TreeMap<String, Double> statuses, Map<String, String> sources) throws Exception {
     Path sdbRoot = resolveIdentifyOptionRoot(owner.db.file());
     if (sdbRoot == null) {
       log.debug("[monster-loot] IdentifyOptionList.xml not found near {}; keeping base statuses",
@@ -443,11 +433,13 @@ final class MonsterLootEquipment {
       return;
     }
     for (var option : rolled) {
-      applyRolledOption(connection, meta.itemLevel(), option, statuses);
+      if (applyRolledOption(connection, meta.itemLevel(), option, statuses)) {
+        sources.put(option.id(), IDENTIFY_STATUS_SOURCE);
+      }
     }
   }
 
-  private static void applyRolledOption(
+  private static boolean applyRolledOption(
       Connection connection,
       int itemLevel,
       NativeEquipmentOptions.RolledOption option,
@@ -457,16 +449,15 @@ final class MonsterLootEquipment {
     String type = option.increaseType();
     if ("ADD".equals(type) || "PLUS".equals(type)) {
       double delta = option.value() * factor;
-      if (Double.isFinite(delta)) {
-        statuses.merge(option.id(), delta, Double::sum);
-      }
-      return;
+      if (!Double.isFinite(delta)) return false;
+      statuses.merge(option.id(), delta, Double::sum);
+      return true;
     }
-    double baseVal = statuses.getOrDefault(option.id(), 0d);
-    double resolved = resolveNonAddValue(type, baseVal, option.value(), factor);
-    if (Double.isFinite(resolved)) {
-      statuses.put(option.id(), resolved);
-    }
+    double base = statuses.getOrDefault(option.id(), 0d);
+    double resolved = resolveNonAddValue(type, base, option.value(), factor);
+    if (!Double.isFinite(resolved)) return false;
+    statuses.put(option.id(), resolved);
+    return true;
   }
 
   private static double resolveNonAddValue(

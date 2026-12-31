@@ -19,8 +19,14 @@ public final class CreateReplyBuilder {
 
   private CreateReplyBuilder() {}
 
-  public static void bind(GameContext gameContext) {
+  public static synchronized void bind(GameContext gameContext) {
     context = gameContext;
+  }
+
+  public static synchronized void release(GameContext owner) {
+    if (context == owner) {
+      context = null;
+    }
   }
 
   public static boolean available() {
@@ -44,31 +50,22 @@ public final class CreateReplyBuilder {
     if (gameContext == null || okKey == null || inputOkKey == null) {
       return null;
     }
-    try {
-      Object value;
-      try (Connection connection = gameContext.database().open();
-          PreparedStatement findGameCharacter =
-              connection.prepareStatement(
-                  "SELECT ch.id,a.login,ch.class_id FROM game_character ch JOIN account a ON"
-                      + " a.id=ch.account_id WHERE ch.name=?"); ) {
-        findGameCharacter.setString(1, okKey);
-
-        try (ResultSet rows = findGameCharacter.executeQuery()) {
-          if (!rows.next()) {
-            return null;
-          }
-
-          long identifier = rows.getLong(1);
-          String text = rows.getString(2);
-          if (gameContext.classCodeOf(rows.getInt(3)).equals(inputOkKey) && !rows.next()) {
-            return buildOk(gameContext, text, gameContext.characters().findById(identifier));
-          }
-
-          value = null;
+    String sql = "SELECT ch.id,a.login,ch.class_id FROM game_character ch JOIN account a"
+        + " ON a.id=ch.account_id WHERE ch.name=?";
+    try (Connection connection = gameContext.database().open();
+        PreparedStatement find = connection.prepareStatement(sql)) {
+      find.setString(1, okKey);
+      try (ResultSet rows = find.executeQuery()) {
+        if (!rows.next()) {
+          return null;
         }
+        long characterId = rows.getLong(1);
+        String login = rows.getString(2);
+        if (!gameContext.classCodeOf(rows.getInt(3)).equals(inputOkKey) || rows.next()) {
+          return null;
+        }
+        return buildOk(gameContext, login, gameContext.characters().findById(characterId));
       }
-
-      return (byte[]) value;
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Resolve created character failed", sqlFailure);
     }

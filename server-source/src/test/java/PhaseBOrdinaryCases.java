@@ -58,6 +58,14 @@ final class PhaseBOrdinaryCases {
           + PhaseBStageReplayRegression.checkCount());
       return true;
     }
+    if ("--ordinary-login-catalog".equals(mode)) {
+      PhaseBStageReplayRegression.testDynamicFrames(ctx, handler, session, channel);
+      return true;
+    }
+    if ("--ordinary-combat-hp-reset".equals(mode)) {
+      PhaseBStageReplayRegression.testDeathHpResetAndTownSelfHeal(ctx, handler, session, channel, db);
+      return true;
+    }
     if (mode.startsWith("--ordinary-cross-stage-atomic-")) {
       PhaseBCrossStageAtomicityCases.run(mode, handler, session, channel, db);
       return true;

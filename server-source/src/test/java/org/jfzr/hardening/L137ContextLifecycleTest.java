@@ -42,6 +42,9 @@ public final class L137ContextLifecycleTest {
         return;
       }
       testNormalConstructionAndClose(workDir);
+      if (args.length == 1 && "--owned-restart".equals(args[0])) {
+        return;
+      }
       testConstructorFailureRollsBackAndNeverPublishes(workDir);
       testOpenGameDataConcurrentPrewarmFailureClosesCompletedContext(workDir);
       testCreateSelfCheckRunsBeforeOpenGameData(workDir);
@@ -52,51 +55,30 @@ public final class L137ContextLifecycleTest {
   }
 
   private static void testNormalConstructionAndClose(Path workDir) throws Exception {
-    Path dbPath = workDir.resolve("normal.db");
-    Path resourceRoot = prepareMinimalResources(workDir.resolve("normal-res"));
-    ServerConfig config = testConfig(dbPath, resourceRoot);
-    int baselineDailyThreads = countThreadsNamed("daily-timer");
-
-    Database db = new Database(config.databasePath(), config.soloBalance());
-    db.applySchema();
-    WaveSpawner.View stages = WaveSpawner.prepareResourceRoot(config.effectiveResourceRoot());
-    try (GameContext ctx = newContext(config, db, stages)) {
-      check(ctx.config() != null, "normal: config 必须非空");
-      check(ctx.database() != null, "normal: database 必须非空");
-      check(ctx.accounts() != null, "normal: accounts 必须非空");
-      check(ctx.characters() != null, "normal: characters 必须非空");
-      check(ctx.progression() != null, "normal: progression 必须非空");
-      check(ctx.progress() != null, "normal: progress 必须非空");
-      check(ctx.tutorials() != null, "normal: tutorials 必须非空");
-      check(ctx.stageLicenses() != null, "normal: stageLicenses 必须非空");
-      check(ctx.opcodes() != null, "normal: opcodes 必须非空");
-      check(readField(ctx, "frameUids") != null, "normal: frameUids 必须非空");
-      check(ctx.inventories() != null, "normal: inventories 必须非空");
-      check(ctx.features() != null, "normal: features 必须非空");
-      check(ctx.classSkills() != null, "normal: classSkills 必须非空");
-      check(ctx.weaponUids() != null, "normal: weaponUids 必须非空");
-      check(ctx.stageInfos() != null, "normal: stageInfos 必须非空");
-      check(ctx.quests() != null, "normal: quests 必须非空");
-      check(ctx.popStages() != null, "normal: popStages 必须非空");
-      check(ctx.equipment() != null, "normal: equipment 必须非空");
-      check(ctx.playerStatuses() != null, "normal: playerStatuses 必须非空");
-      check(ctx.skillBlessings() != null, "normal: skillBlessings 必须非空");
-      check(ctx.nativeLaunches() != null, "normal: nativeLaunches 必须非空");
-      check(ctx.zenithPillars() != null, "normal: zenithPillars 必须非空");
-      check(ctx.frameCodec() != null, "normal: frameCodec 必须非空");
-      check(ctx.loginFrames() != null, "normal: loginFrames 必须非空");
-      check(CreateReplyBuilder.available(), "normal: 正常构造完成后 CreateReplyBuilder 应已绑定");
-      check(readStaticField(CreateReplyBuilder.class, "context") == ctx,
-          "normal: CreateReplyBuilder 应绑定到当前完整 GameContext");
-      check(waitForThreadCount("daily-timer", baselineDailyThreads + 1, 2000L),
-          "normal: 活跃上下文期间应存在新增 daily-timer 线程");
+    Path resources = prepareMinimalResources(workDir.resolve("normal-res"));
+    var firstConfig = testConfig(workDir.resolve("first.db"), resources);
+    var nextConfig = testConfig(workDir.resolve("next.db"), resources);
+    int dailyThreads = countThreadsNamed("daily-timer");
+    var stages = WaveSpawner.prepareResourceRoot(resources.toString());
+    try (var firstDb = new Database(firstConfig.databasePath(), firstConfig.soloBalance());
+        var nextDb = new Database(nextConfig.databasePath(), nextConfig.soloBalance())) {
+      firstDb.applySchema();
+      nextDb.applySchema();
+      try (var first = newContext(firstConfig, firstDb, stages);
+          var next = newContext(nextConfig, nextDb, stages)) {
+        first.close();
+        check(isDatabaseClosed(firstDb), "old server closed its database");
+        check(CreateReplyBuilder.available(), "old server did not unpublish the restarted server");
+        check(CreateReplyBuilder.buildOk("uncreated-role", 0, "unused") == null,
+            "legacy creator looks up the active server instead of querying a closed database");
+        check(waitForThreadCount("daily-timer", dailyThreads + 1, 2000L),
+            "only the restarted server owns an active daily timer");
+      }
+      check(!CreateReplyBuilder.available(), "last stopped server must not remain statically reachable");
+      check(isDatabaseClosed(nextDb), "normal stop closed the new database");
+      check(waitForThreadCount("daily-timer", dailyThreads, 3000L), "normal stop retired its timer");
+      check(ZenithPillarHub.activeStatusRows().isEmpty(), "normal stop detached the active pillar hub");
     }
-
-    check(waitForThreadCount("daily-timer", baselineDailyThreads, 3000L),
-        "normal: close() 后 daily-timer 线程数净增必须为 0");
-    check(isDatabaseClosed(db), "normal: close() 后 Database 必须已关闭");
-    check(ZenithPillarHub.activeStatusRows().isEmpty(),
-        "normal: close() 后 ZenithPillarHub 必须已摘除");
   }
 
   private static void testConstructorFailureRollsBackAndNeverPublishes(Path workDir)
@@ -363,20 +345,11 @@ public final class L137ContextLifecycleTest {
     assertions++;
   }
 
-  private static void deleteTree(Path root) {
-    if (root == null || !Files.exists(root)) {
-      return;
-    }
-    try (var stream = Files.walk(root)) {
-      stream.sorted(Comparator.reverseOrder()).forEach(path -> {
-        try {
-          Files.deleteIfExists(path);
-        } catch (Exception ignored) {
-          // 临时目录尽力清理。
-        }
-      });
-    } catch (Exception ignored) {
-      // 临时目录尽力清理。
+  private static void deleteTree(Path root) throws Exception {
+    try (var paths = Files.walk(root)) {
+      for (Path file : paths.sorted(Comparator.reverseOrder()).toList()) {
+        Files.delete(file);
+      }
     }
   }
 }

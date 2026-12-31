@@ -906,6 +906,11 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
   }
 
   private static void verifyLockedOptionReidentifyOnIdentifiedDrop(Path dir) throws Exception {
+    verifyLockedOptionReidentify(dir.resolve("immediate"), false);
+    verifyLockedOptionReidentify(dir.resolve("protected"), true);
+  }
+
+  private static void verifyLockedOptionReidentify(Path dir, boolean useProtector) throws Exception {
     Path resDir = Files.createDirectories(dir.resolve("Resource"));
     writeReidentifySupportResources(resDir);
     writeIdentifyPoolXml(
@@ -923,6 +928,9 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
     Path dbPath = dir.resolve("locked_reidentify.db");
     try (var db = new Database(dbPath.toString())) {
       seedE2eReidentifySchema(db);
+      if (useProtector) {
+        seedTestProtector(db);
+      }
       NpcClassifier.bindDatabase(db);
       double baseAtk = BASE_WEIGHT * BASE_ATTACK_FACTOR;
       var lootDao = new MonsterLootDao(db, new Random(505));
@@ -937,14 +945,24 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       var serviceLock = new RepairAndOptionService(db, resDir);
       var pending = serviceLock.reidentifyWithModifiers(
           11L, 0, lockSlot, "Cat_Good_01",
-          new RepairAndOptionService.ReidentifyModifiers("", "", Map.of(0, "Lock_Stone_01")),
+          new RepairAndOptionService.ReidentifyModifiers(
+              useProtector ? "Reidentify_Protect_01" : "", "", Map.of(0, "Lock_Stone_01")),
           2001L);
       check(pending.lockedIndices().equals(List.of(0)),
           "Case C: expected lockedIndices=[0], got " + pending.lockedIndices());
       check(Math.abs(pending.candidateOptions().get("AttackSpeed") - origSpeed) < 1e-6,
           "Case C: locked AttackSpeed must keep original value " + origSpeed);
+      check(pending.pending() == useProtector, "Only a protector stages the result for confirmation");
       var confirmed = serviceLock.confirmPendingReidentify(11L, lockInstId, true);
-      check(confirmed != null && confirmed.confirmed(), "Case C: confirm must succeed");
+      if (useProtector) {
+        check(confirmed != null && confirmed.confirmed(), "Case C: protected confirmation must succeed");
+        check(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=102") == 1,
+            "Case C: exactly one protector was consumed");
+      } else {
+        check(confirmed == null, "Case C: unprotected roll already applied, no second confirmation");
+      }
+      check(scalar(db, "SELECT sum(stack_count) FROM character_inventory WHERE id IN (100,101)") == 18,
+          "Case C: exactly one catalyst and one lock stone were consumed");
       check(Math.abs(scalarDouble(db,
               "SELECT value FROM equipment_instance_status WHERE instance_id=" + lockInstId
                   + " AND status_key='AttackSpeed'") - origSpeed) < 1e-6,
@@ -961,6 +979,17 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
           "Case C: base AttackPower must remain intact");
       System.out.println("  [OK] Case C: locked option reidentify & confirm preserved locked affix and base stat");
     }
+  }
+
+  private static void seedTestProtector(Database db) throws Exception {
+    // 本地合约夹具，与 ReidentifyPendingConfirmRegression 的消耗品定义相同；不是原版物品清单。
+    exec(db,
+        "INSERT INTO ItemInfo(row_id,Id,ItemLevel,UsableInfo_UseEffect,UsableInfo_TargetLimitGrade,"
+            + "UsableInfo_TargetLimitItemLevel,UsableInfo_LimitLevel,MaxStackCount,Grade,InventoryTab)"
+            + " VALUES(4,'Reidentify_Protect_01',1,'REIDENTIFY_PROTECT','(0,0)','(0,0)','(0,0)',99,'RARE','CONSUME_TAB')",
+        "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level)"
+            + " VALUES(102,11,3,2,9003,0,'Reidentify_Protect_01',4,'RARE',0,2,0,1,'',0)");
   }
 
   private static void verifyLegacyGroundStatusMigrationAddsSourceColumn(Path dir) throws Exception {

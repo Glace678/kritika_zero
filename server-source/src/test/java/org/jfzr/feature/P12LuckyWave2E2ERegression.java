@@ -423,6 +423,12 @@ public final class P12LuckyWave2E2ERegression {
         check(queryLong(db, "SELECT event_active FROM e2_lucky_state WHERE character_id=101") == 1L,
             "round 51 write resets e2_lucky_state.event_active=1");
 
+        if (args.length == 1 && "--ordinary-routes".equals(args[0])) {
+          verifySingleEngineParity(db, alice);
+          System.out.println("Ordinary Lucky Wave2 routes passed (" + assertions + " checks)");
+          return;
+        }
+
         // 9. Targeted acceptance cases: empty DB auto-schema + fail-closed, 0-byte 0xC15E no-free-lock, 06:00 CST reset, single-engine parity
         verifyEmptyDbSchemaAndFailClosed(tempDir);
         verifyZeroByteFixNotFreeAndDailyReset(tempDir);
