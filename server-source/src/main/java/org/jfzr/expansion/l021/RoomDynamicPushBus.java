@@ -20,21 +20,34 @@ import java.util.function.Consumer;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
-/**
- * Room-scoped authoritative dynamic event bus.
- *
- * <p>Enforces hard pre-send invariants: every frame is stamped with a room-scoped strictly
- * monotonic sequence number and delivered only to members whose authoritative current room
- * binding matches {@code roomInstanceId}, whose member epoch matches, and while the room is not
- * retired.
- */
 public final class RoomDynamicPushBus {
+  public static final int DEFAULT_MAX_RETIRED_TOMBSTONES = 8192;
+
   private final AtomicLong roomIdGenerator = new AtomicLong(0L);
   private final AtomicLong memberEpochGenerator = new AtomicLong(0L);
   private final AtomicLong droppedFrameCount = new AtomicLong(0L);
   private final ConcurrentHashMap<String, RoomChannel> rooms = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, SessionBinding> sessionBindings =
       new ConcurrentHashMap<>();
+  private final Map<String, Boolean> retiredRoomTombstones;
+
+  public RoomDynamicPushBus() {
+    this(DEFAULT_MAX_RETIRED_TOMBSTONES);
+  }
+
+  public RoomDynamicPushBus(int maxRetiredTombstones) {
+    if (maxRetiredTombstones <= 0) {
+      throw new IllegalArgumentException(
+          "maxRetiredTombstones must be positive: " + maxRetiredTombstones);
+    }
+    this.retiredRoomTombstones =
+        new LinkedHashMap<>(16, 0.75F, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+            return size() > maxRetiredTombstones;
+          }
+        };
+  }
 
   @FunctionalInterface
   public interface MemberPacketSink {
@@ -115,6 +128,9 @@ public final class RoomDynamicPushBus {
 
   public long createRoom(String roomInstanceId) {
     validateRoomId(roomInstanceId);
+    if (isTombstoned(roomInstanceId)) {
+      throw new IllegalStateException("Room already retired: " + roomInstanceId);
+    }
     RoomChannel channel = new RoomChannel(roomInstanceId);
     RoomChannel existing = rooms.putIfAbsent(roomInstanceId, channel);
     if (existing != null) {
@@ -131,6 +147,24 @@ public final class RoomDynamicPushBus {
   public boolean isRetired(String roomInstanceId) {
     RoomChannel room = rooms.get(roomInstanceId);
     return room == null || room.retired.get();
+  }
+
+  public boolean isRoomRetired(String roomInstanceId) {
+    if (roomInstanceId == null) {
+      return false;
+    }
+    RoomChannel room = rooms.get(roomInstanceId);
+    return (room != null && room.retired.get()) || isTombstoned(roomInstanceId);
+  }
+
+  public int activeRoomCount() {
+    return rooms.size();
+  }
+
+  public int retiredTombstoneCount() {
+    synchronized (retiredRoomTombstones) {
+      return retiredRoomTombstones.size();
+    }
   }
 
   public long currentEventSeq(String roomInstanceId) {
@@ -163,10 +197,6 @@ public final class RoomDynamicPushBus {
     }
   }
 
-  /**
-   * Binds a member to {@code roomInstanceId}. If the member is currently bound to a different
-   * room, detaches them from the old room first without holding nested room locks.
-   */
   public long joinMember(String roomInstanceId, MemberEndpoint member) {
     validateRoomId(roomInstanceId);
     Objects.requireNonNull(member, "member must not be null");
@@ -183,10 +213,6 @@ public final class RoomDynamicPushBus {
     }
   }
 
-  /**
-   * Immediately removes the member from {@code roomInstanceId}, clears their authoritative room
-   * binding (moving them to village/unbound), and bumps member epoch so stale callbacks drop.
-   */
   public boolean leaveMember(String roomInstanceId, String sessionId) {
     if (roomInstanceId == null || sessionId == null) {
       return false;
@@ -201,7 +227,6 @@ public final class RoomDynamicPushBus {
       if (removed == null) {
         return false;
       }
-      memberEpochGenerator.incrementAndGet();
       sessionBindings.computeIfPresent(
           sessionId,
           (ignored, current) ->
@@ -212,10 +237,6 @@ public final class RoomDynamicPushBus {
     }
   }
 
-  /**
-   * Retires a room instance immediately: marks {@code retired = true}, bumps room generation,
-   * clears all member bindings belonging to this room, and prevents any subsequent frame delivery.
-   */
   public void retireRoom(String roomInstanceId) {
     if (roomInstanceId == null) {
       return;
@@ -237,32 +258,22 @@ public final class RoomDynamicPushBus {
                 roomInstanceId.equals(current.roomInstanceId()) ? null : current);
       }
       room.members.clear();
+      recordRetiredTombstone(roomInstanceId);
+      rooms.remove(roomInstanceId, room);
     } finally {
       room.dispatchLock.unlock();
     }
   }
 
-  /**
-   * Broadcasts a dynamic frame to all eligible members currently bound to {@code roomInstanceId}.
-   */
   public DispatchResult broadcastToRoom(String roomInstanceId, Packet packet) {
     return broadcastInternal(roomInstanceId, -1L, packet);
   }
 
-  /**
-   * Guarded broadcast for delayed room timers ({@code 0x08F3}, {@code 0x6D54}, {@code 0xDF84}).
-   * Silently drops if the room is retired or its generation no longer matches.
-   */
   public DispatchResult broadcastGuarded(
       String sourceRoomId, long expectedRoomGeneration, Packet packet) {
     return broadcastInternal(sourceRoomId, expectedRoomGeneration, packet);
   }
 
-  /**
-   * Atomically re-registers a reconnecting member, captures the room state snapshot under the
-   * room serialization lock, and delivers all snapshot frames in strict monotonic sequence order
-   * without interleaving with live broadcasts.
-   */
   public RejoinDeliveryReceipt onMemberRejoin(
       String roomInstanceId,
       MemberEndpoint member,
@@ -384,11 +395,6 @@ public final class RoomDynamicPushBus {
     return epoch;
   }
 
-  /**
-   * Hard pre-send invariant: never deliver unless the room is active, the session's authoritative
-   * room binding equals {@code room.roomInstanceId}, the member epoch matches, and the endpoint
-   * is active.
-   */
   private boolean isEligibleMember(RoomChannel room, BoundMember bound) {
     if (room.retired.get() || !bound.endpoint().isActive()) {
       return false;
@@ -409,9 +415,24 @@ public final class RoomDynamicPushBus {
   private RoomChannel requireActiveRoom(String roomInstanceId) {
     RoomChannel room = rooms.get(roomInstanceId);
     if (room == null) {
+      if (isTombstoned(roomInstanceId)) {
+        throw new IllegalStateException("Cannot join retired room: " + roomInstanceId);
+      }
       throw new IllegalStateException("Room not found: " + roomInstanceId);
     }
     return room;
+  }
+
+  private void recordRetiredTombstone(String roomInstanceId) {
+    synchronized (retiredRoomTombstones) {
+      retiredRoomTombstones.put(roomInstanceId, Boolean.TRUE);
+    }
+  }
+
+  private boolean isTombstoned(String roomInstanceId) {
+    synchronized (retiredRoomTombstones) {
+      return retiredRoomTombstones.containsKey(roomInstanceId);
+    }
   }
 
   private static void validateRoomId(String roomInstanceId) {

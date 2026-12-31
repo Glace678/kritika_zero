@@ -30,7 +30,8 @@ public final class L021TimeAttackGuardTest {
     verifyLateClearWithoutPriorTickTriggersCloseAndRejects();
     verifyInTimeClearSucceedsAndPreventsPostClearTimeout();
     verifyNanoWrapAroundSafety();
-    System.out.println("L021_TIME_ATTACK_GUARD_TEST passed=true all_checks=6");
+    verifySingleTickCrossingMultipleMilestonesEmitsOneFrame();
+    System.out.println("L021_TIME_ATTACK_GUARD_TEST passed=true all_checks=7");
   }
 
   private static void verifyCatalogAndWireCodecExactBytes() {
@@ -283,6 +284,44 @@ public final class L021TimeAttackGuardTest {
     nano.set(controller.deadlineNanos());
     require(!controller.canAcceptClear(), "at wrapped deadline must reject clear");
     require(controller.isClosedByTimeout(), "wrapped deadline must latch timeout");
+  }
+
+  private static void verifySingleTickCrossingMultipleMilestonesEmitsOneFrame() {
+    AtomicLong nano = new AtomicLong(3_000L * SEC);
+    AtomicLong wall = new AtomicLong(1_760_000_000_000L);
+    List<Packet> sent = new ArrayList<>();
+    var controller =
+        new AuthoritativeTimeAttackController(
+            "Stage_MultiMilestone",
+            "TA_COALESCE_01",
+            120L,
+            AuthoritativeTimeAttackController.DEFAULT_MILESTONES_SECONDS,
+            nano::get,
+            wall::get,
+            sent::add);
+
+    controller.start();
+    // 70s remaining -> before 60s milestone
+    nano.set(controller.deadlineNanos() - 70L * SEC);
+    require(controller.tick().isEmpty(), "70s remaining must emit 0 milestone frames");
+
+    // Jump in a single tick from 70s remaining directly to 8s remaining (crossing 60s/30s/10s)
+    nano.set(controller.deadlineNanos() - 8L * SEC);
+    List<Packet> coalesced = controller.tick();
+    require(coalesced.size() == 1, "crossing 60s/30s/10s in one tick must emit exactly 1 frame");
+    require(coalesced.get(0).opcode() == 0x2EB7, "coalesced milestone frame must be 0x2EB7");
+    SpecialTimeAttackChange decoded =
+        StageDynamicEventPushCodec_PR858.decodeSpecialTimeAttackChange(coalesced.get(0).body());
+    require(
+        decoded.changeType() == AuthoritativeTimeAttackController.CHANGE_TYPE_MILESTONE,
+        "coalesced frame must be CHANGE_TYPE_MILESTONE");
+
+    // Repeating tick at 8s remaining must not re-emit; 5s milestone must still fire next
+    require(controller.tick().isEmpty(), "repeat tick at 8s remaining must emit nothing");
+    nano.set(controller.deadlineNanos() - 5L * SEC);
+    List<Packet> nextMilestone = controller.tick();
+    require(nextMilestone.size() == 1 && nextMilestone.get(0).opcode() == 0x2EB7,
+        "next uncrossed 5s milestone must still emit 1 frame");
   }
 
   private static void expectTimeoutException(Runnable action, String message) {

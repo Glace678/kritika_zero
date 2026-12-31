@@ -6,7 +6,9 @@
 
 package org.jfzr.expansion.l021;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -18,6 +20,10 @@ import java.util.function.LongSupplier;
 
 public final class HiddenWaveWarningScheduler {
   public static final long WARNING_LEAD_NANOS = 3_000_000_000L;
+  public static final int DEFAULT_MAX_RETIRED_ROOMS = 8192;
+
+  public record PendingWarning(
+      WaveSlotKey slotKey, long waveIndex, long warningAtNanos, long spawnAtNanos) {}
 
   @FunctionalInterface
   public interface CancelHandle {
@@ -51,6 +57,7 @@ public final class HiddenWaveWarningScheduler {
     private final long scheduledAtNanos;
     private final long warningAtNanos;
     private final long spawnAtNanos;
+    private final PendingWarning pendingWarning;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private final AtomicBoolean warningDispatched = new AtomicBoolean(false);
     private final AtomicBoolean spawnDispatched = new AtomicBoolean(false);
@@ -58,11 +65,16 @@ public final class HiddenWaveWarningScheduler {
     private volatile CancelHandle spawnCancel;
 
     private ScheduledTaskHandle(
-        WaveSlotKey slotKey, long scheduledAtNanos, long warningAtNanos, long spawnAtNanos) {
+        WaveSlotKey slotKey,
+        long scheduledAtNanos,
+        long warningAtNanos,
+        long spawnAtNanos,
+        PendingWarning pendingWarning) {
       this.slotKey = slotKey;
       this.scheduledAtNanos = scheduledAtNanos;
       this.warningAtNanos = warningAtNanos;
       this.spawnAtNanos = spawnAtNanos;
+      this.pendingWarning = pendingWarning;
     }
 
     public WaveSlotKey slotKey() {
@@ -131,14 +143,32 @@ public final class HiddenWaveWarningScheduler {
   private final Set<WaveSlotKey> claimedSlots = ConcurrentHashMap.newKeySet();
   private final ConcurrentHashMap<String, Set<ScheduledTaskHandle>> roomTasks =
       new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, PendingWarning> pendingWarnings =
+      new ConcurrentHashMap<>();
+  private final Map<String, Boolean> retiredRooms;
 
   public HiddenWaveWarningScheduler(ScheduledExecutorService executor) {
-    this(fromExecutor(executor), System::nanoTime);
+    this(fromExecutor(executor), System::nanoTime, DEFAULT_MAX_RETIRED_ROOMS);
   }
 
   public HiddenWaveWarningScheduler(DelayScheduler scheduler, LongSupplier nanoClock) {
+    this(scheduler, nanoClock, DEFAULT_MAX_RETIRED_ROOMS);
+  }
+
+  public HiddenWaveWarningScheduler(
+      DelayScheduler scheduler, LongSupplier nanoClock, int maxRetiredRooms) {
     this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
     this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock must not be null");
+    if (maxRetiredRooms <= 0) {
+      throw new IllegalArgumentException("maxRetiredRooms must be positive: " + maxRetiredRooms);
+    }
+    this.retiredRooms =
+        new LinkedHashMap<>(16, 0.75F, true) {
+          @Override
+          protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+            return size() > maxRetiredRooms;
+          }
+        };
   }
 
   public static DelayScheduler fromExecutor(ScheduledExecutorService executor) {
@@ -158,23 +188,65 @@ public final class HiddenWaveWarningScheduler {
     if (spawnDelayNanos < 0L) {
       throw new IllegalArgumentException("spawnDelayNanos must not be negative: " + spawnDelayNanos);
     }
-    if (!claimedSlots.add(slotKey)) {
+    String roomId = slotKey.roomInstanceId();
+    if (isRoomRetired(roomId) || !claimedSlots.add(slotKey)) {
       return ScheduleResult.rejected();
     }
     long nowNanos = nanoClock.getAsLong();
     long spawnAtNanos = nowNanos + spawnDelayNanos;
     long warningAtNanos = computeWarningAtNanos(nowNanos, spawnAtNanos, spawnDelayNanos);
+    PendingWarning pending =
+        new PendingWarning(slotKey, slotKey.sectorEpoch(), warningAtNanos, spawnAtNanos);
     ScheduledTaskHandle handle =
-        new ScheduledTaskHandle(slotKey, nowNanos, warningAtNanos, spawnAtNanos);
+        new ScheduledTaskHandle(slotKey, nowNanos, warningAtNanos, spawnAtNanos, pending);
     registerRoomTask(handle);
+    pendingWarnings.put(roomId, pending);
+    if (isRoomRetired(roomId)) {
+      rollbackRetiredTask(handle);
+      return ScheduleResult.rejected();
+    }
     dispatchPlan(handle, spawnDelayNanos, warningAtNanos - nowNanos, warningPush, spawnPush);
     return new ScheduleResult(true, handle);
+  }
+
+  public int retireRoom(String roomInstanceId) {
+    if (roomInstanceId == null || roomInstanceId.isBlank()) {
+      return 0;
+    }
+    markRoomRetired(roomInstanceId);
+    int cancelledCount = cancelRoom(roomInstanceId);
+    claimedSlots.removeIf(slot -> roomInstanceId.equals(slot.roomInstanceId()));
+    pendingWarnings.remove(roomInstanceId);
+    return cancelledCount;
+  }
+
+  public boolean isRoomRetired(String roomInstanceId) {
+    if (roomInstanceId == null || roomInstanceId.isBlank()) {
+      return false;
+    }
+    synchronized (retiredRooms) {
+      return retiredRooms.containsKey(roomInstanceId);
+    }
+  }
+
+  public int retiredRoomCount() {
+    synchronized (retiredRooms) {
+      return retiredRooms.size();
+    }
+  }
+
+  public PendingWarning pendingWarning(String roomInstanceId) {
+    if (roomInstanceId == null || roomInstanceId.isBlank() || isRoomRetired(roomInstanceId)) {
+      return null;
+    }
+    return pendingWarnings.get(roomInstanceId);
   }
 
   public int cancelRoom(String roomInstanceId) {
     if (roomInstanceId == null || roomInstanceId.isBlank()) {
       return 0;
     }
+    pendingWarnings.remove(roomInstanceId);
     Set<ScheduledTaskHandle> handles = roomTasks.remove(roomInstanceId);
     if (handles == null || handles.isEmpty()) {
       return 0;
@@ -233,7 +305,7 @@ public final class HiddenWaveWarningScheduler {
   }
 
   private void runWarningOnce(ScheduledTaskHandle handle, Runnable warningPush) {
-    if (handle.isCancelled()) {
+    if (handle.isCancelled() || isRoomRetired(handle.roomInstanceId())) {
       return;
     }
     if (handle.warningDispatched.compareAndSet(false, true)) {
@@ -243,8 +315,9 @@ public final class HiddenWaveWarningScheduler {
 
   private void runSpawnOnce(
       ScheduledTaskHandle handle, Runnable warningPush, Runnable spawnPush) {
-    if (handle.isCancelled()) {
+    if (handle.isCancelled() || isRoomRetired(handle.roomInstanceId())) {
       unregisterRoomTask(handle);
+      pendingWarnings.remove(handle.roomInstanceId(), handle.pendingWarning);
       return;
     }
     try {
@@ -254,7 +327,21 @@ public final class HiddenWaveWarningScheduler {
       }
     } finally {
       unregisterRoomTask(handle);
+      pendingWarnings.remove(handle.roomInstanceId(), handle.pendingWarning);
     }
+  }
+
+  private void markRoomRetired(String roomInstanceId) {
+    synchronized (retiredRooms) {
+      retiredRooms.put(roomInstanceId, Boolean.TRUE);
+    }
+  }
+
+  private void rollbackRetiredTask(ScheduledTaskHandle handle) {
+    handle.cancel();
+    unregisterRoomTask(handle);
+    claimedSlots.remove(handle.slotKey());
+    pendingWarnings.remove(handle.roomInstanceId(), handle.pendingWarning);
   }
 
   private void registerRoomTask(ScheduledTaskHandle handle) {

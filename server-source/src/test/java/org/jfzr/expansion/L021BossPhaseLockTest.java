@@ -39,6 +39,7 @@ public final class L021BossPhaseLockTest {
     verifyInvincibleWindowBlocksDamageAndNeverRegresses();
     verifySequentialPhasesAndHealReplayMonotonicity();
     verifyToughnessBreakWindowEmitsBuffAndStageState();
+    verifyToughnessBreakRejectedDuringInvincibleWindow();
     verifyAllSevenS2cCodecsByteForByteAgainstCatalog();
     verifyRoomIsolationAndCustomThresholds();
     System.out.println("L021BossPhaseLockTest: all checks passed");
@@ -190,6 +191,30 @@ public final class L021BossPhaseLockTest {
 
     BossPhaseSnapshot snap = machine.snapshot(7005, now + SEC);
     assertTrue(snap.toughnessBroken(), "snapshot must report toughnessBroken inside window");
+  }
+
+  private static void verifyToughnessBreakRejectedDuringInvincibleWindow() {
+    BossPhaseStateMachine machine = new BossPhaseStateMachine(1006L);
+    long t0 = 200L * SEC;
+    DamageDecision phaseLock =
+        machine.evaluateIncomingDamage(7006, 10_000.0D, 10_000.0D, 5_000.0D, t0);
+    assertEquals(Outcome.PHASE_LOCKED, phaseLock.outcome(), "boss must enter invincible phase lock");
+
+    long duringInvuln = t0 + SEC;
+    BreakWindowDecision rejected = machine.onToughnessBroken(7006, 4L * SEC, duringInvuln);
+    assertTrue(!rejected.applied(), "onToughnessBroken during invincibility must return applied == false");
+    assertTrue(!rejected.vulnerable(), "onToughnessBroken during invincibility must not mark vulnerable");
+    assertTrue(rejected.frames().isEmpty(), "onToughnessBroken during invincibility must emit 0 frames");
+
+    BossPhaseSnapshot snap = machine.snapshot(7006, duringInvuln);
+    assertTrue(
+        snap.invincible() && !snap.toughnessBroken(),
+        "snapshot must remain invincible and not toughnessBroken");
+
+    long afterInvuln = t0 + BossPhaseStateMachine.DEFAULT_INVINCIBLE_NANOS + 1L;
+    BreakWindowDecision accepted = machine.onToughnessBroken(7006, 4L * SEC, afterInvuln);
+    assertTrue(accepted.applied(), "onToughnessBroken after invincibility must succeed");
+    assertEquals(2, accepted.frames().size(), "post-invincibility break must emit 2 frames");
   }
 
   private static void verifyAllSevenS2cCodecsByteForByteAgainstCatalog() {

@@ -112,7 +112,11 @@ public final class BossPhaseStateMachine {
       int triggeredPhaseMask,
       long toughnessBrokenUntilNanos,
       boolean vulnerable,
-      List<Packet> frames) {}
+      List<Packet> frames) {
+    public boolean applied() {
+      return vulnerable;
+    }
+  }
 
   public record BossPhaseSnapshot(
       long roomInstanceId,
@@ -218,8 +222,17 @@ public final class BossPhaseStateMachine {
       long nowNanos,
       int buffSerial,
       int buffIdHash) {
-    long effectiveDuration = durationNanos > 0L ? durationNanos : DEFAULT_BREAK_WINDOW_NANOS;
     BossState state = stateFor(roomInstanceId, bossSerial);
+    if (state.isInvincible(nowNanos)) {
+      return new BreakWindowDecision(
+          bossSerial,
+          state.currentPhaseIndex,
+          state.triggeredPhaseMask,
+          state.toughnessBrokenUntilNanos,
+          false,
+          List.of());
+    }
+    long effectiveDuration = durationNanos > 0L ? durationNanos : DEFAULT_BREAK_WINDOW_NANOS;
     long candidateUntil = nowNanos + effectiveDuration;
     if (!state.breakActive || (candidateUntil - state.toughnessBrokenUntilNanos) > 0L) {
       state.toughnessBrokenUntilNanos = candidateUntil;

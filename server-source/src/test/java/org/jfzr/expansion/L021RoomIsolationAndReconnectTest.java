@@ -39,6 +39,7 @@ public final class L021RoomIsolationAndReconnectTest {
     testDepartureAndRoomSwitchZeroGhostFrames();
     testMonotonicEventSequenceUnderConcurrency();
     testReconnectSnapshotDeliveryAndNonInterleaving();
+    testTenThousandRoomRetirementEvictionAndSilentDrop();
     System.out.println("L021RoomIsolationAndReconnectTest PASSED (" + checks + " checks)");
   }
 
@@ -361,6 +362,53 @@ public final class L021RoomIsolationAndReconnectTest {
       check(ev.eventSeq() > prevSeq, "live events after snapshot must be strictly monotonic");
       prevSeq = ev.eventSeq();
     }
+  }
+
+  private static void testTenThousandRoomRetirementEvictionAndSilentDrop() {
+    RoomDynamicPushBus bus = new RoomDynamicPushBus();
+    Packet dummyNpc = new Packet(RoomReconnectSnapshot.OP_CREATE_NPC, new byte[] {4, 2});
+    List<RoomPushedEvent> strayInbox = new ArrayList<>();
+    long firstGen = -1L;
+    long lastGen = -1L;
+
+    for (int i = 0; i < 10_000; i++) {
+      String roomId = "ephemeral-room-" + i;
+      long gen = bus.createRoom(roomId);
+      if (i == 0) {
+        firstGen = gen;
+      }
+      if (i == 9_999) {
+        lastGen = gen;
+      }
+      if (i % 100 == 0) {
+        bus.joinMember(roomId, MemberEndpoint.of("sess-turnover", strayInbox::add));
+      }
+      bus.retireRoom(roomId);
+    }
+
+    check(bus.activeRoomCount() == 0, "active rooms count must be 0 after retiring 10,000 rooms");
+    check(
+        bus.retiredTombstoneCount() == RoomDynamicPushBus.DEFAULT_MAX_RETIRED_TOMBSTONES,
+        "tombstone cache must be bounded to DEFAULT_MAX_RETIRED_TOMBSTONES");
+    check(bus.isRoomRetired("ephemeral-room-9999"), "recent retired room must be in tombstone cache");
+    check(bus.isRetired("ephemeral-room-9999"), "isRetired must remain true for retired room");
+    check(bus.currentRoomOf("sess-turnover") == null, "member binding must be cleared on retire");
+
+    boolean joinRejected = false;
+    try {
+      bus.joinMember("ephemeral-room-9999", MemberEndpoint.of("sess-late", strayInbox::add));
+    } catch (IllegalStateException expected) {
+      joinRejected = true;
+    }
+    check(joinRejected, "joinMember into retired room must throw IllegalStateException");
+
+    var dropOldest = bus.broadcastGuarded("ephemeral-room-0", firstGen, dummyNpc);
+    var dropNewest = bus.broadcastGuarded("ephemeral-room-9999", lastGen, dummyNpc);
+    check(dropOldest.deliveredCount() == 0 && dropOldest.droppedCount() == 1,
+        "evicted old room generation callback must be silently dropped");
+    check(dropNewest.deliveredCount() == 0 && dropNewest.droppedCount() == 1,
+        "tombstoned room generation callback must be silently dropped");
+    check(strayInbox.isEmpty(), "no frames may be delivered to retired room members");
   }
 
   private static void awaitLatch(CountDownLatch latch) {
