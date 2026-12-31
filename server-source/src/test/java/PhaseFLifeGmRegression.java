@@ -259,6 +259,9 @@ public final class PhaseFLifeGmRegression {
     var m1 = P12FriendMentorService.recordMilestone(dao, applyId, 60);
     check(m1.milestonePoints() == 60 && !P12FriendMentorService.claimGraduation(dao, applyId), "cannot graduate early");
     P12FriendMentorService.recordMilestone(dao, applyId, 40);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE game_character SET level=60 WHERE id=2");
+    }
     requireMentorGoldRoom(db, dao, applyId, mentorGoldBefore, pupilGoldBefore);
     check(P12FriendMentorService.claimGraduation(dao, applyId), "graduate once milestone reached");
     check(!P12FriendMentorService.claimGraduation(dao, applyId), "cannot double-claim graduation");

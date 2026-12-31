@@ -994,6 +994,9 @@ public final class P12AllWavesRegression {
     check(P12FriendMentorService.replyMentor(dao, 7001L, b1, true), "accept first mentor binding");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "duplicate active pair");
     P12FriendMentorService.recordMilestone(dao, b1, P12FriendMentorService.GRADUATION_POINTS);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE game_character SET level=60 WHERE id=8001");
+    }
     check(P12FriendMentorService.claimGraduation(dao, b1), "graduate pair once");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, r7001, 7001L, 8001L), "rebind graduated pair");
     expectBusinessRejection(() -> P12FriendMentorService.applyMentor(dao, 0L, 8001L, 7001L), "reverse graduated pair");

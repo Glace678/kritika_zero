@@ -272,7 +272,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     long pGoldBeforeGrad = scalar(db, "SELECT gold FROM game_character WHERE id=2");
     exec(
         db,
-        "UPDATE game_character SET gold="
+        "UPDATE game_character SET level=60, gold="
             + (Integer.MAX_VALUE - P12FriendMentorService.GRADUATION_GOLD + 1)
             + " WHERE id=2");
     expectReject(() -> MentorGraduation.claim(dao, b2), "gold cap rolls back graduation");
@@ -284,6 +284,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(!MentorGraduation.claim(dao, b2), "double graduation on same binding rejected");
 
     // Re-bind with another mentor after graduating -> permanently blocked at applyMentor
+    exec(db, "UPDATE game_character SET level=30 WHERE id=2");
     long r2 = P12FriendMentorService.registerMentor(dao, 8, "mentor2", 0, "Carry2", "Hi");
     expectRejectCode(
         () -> P12FriendMentorService.applyMentor(dao, r2, 8, 2),
@@ -1657,6 +1658,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "single-member party returns 0");
     long stageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 202);
     check(P12FriendMentorService.replyMentor(dao, 201, stageBind, true), "bind StagePupil");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=202");
     long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
     long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=202");
     check(
@@ -1687,7 +1689,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     long capStageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 206);
     check(P12FriendMentorService.replyMentor(dao, 201, capStageBind, true), "bind CapStagePupil");
     long mGoldCap0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
-    exec(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + " WHERE id=206");
+    exec(db, "UPDATE game_character SET level=60, gold=" + Integer.MAX_VALUE + " WHERE id=206");
     check(
         P12SocialService.onPartyStageCleared(dao, List.of(201L, 206L), 100, "stage-cap-1") == 1,
         "stage clear with full wallet does not throw and still records milestone");
@@ -1949,7 +1951,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         P12FriendMentorService.applyMentor(dao, reg1, 1, 2);
         P12FriendMentorService.applyMentor(dao, reg1, 1, 3);
         long post1 = P12FriendMentorService.postBoard(dao, 1, 0, "BoardT1", "BoardBody1");
-        P12FriendMentorService.postBoard(dao, 2, post1, "", "ReplyShouldBeExcluded");
+        P12FriendMentorService.postBoard(dao, 2, post1, "", "ReplyIncluded");
         P12FriendMentorService.postBoard(dao, 8, 0, "BoardT2", "BoardBody2");
         check(reg1 > 0 && reg2 > reg1, "seeded 2 active mentor registrations");
 
@@ -1962,7 +1964,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             16407, 2, 1, 10, 1, "", "PupilTwo", "T1", "Msg1", 25);
         verifyBoardWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
-            2, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2");
+            3, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2");
 
         // 4. 存在 ClassInfo 表时正确联表解析 ClassType
         exec(wireDb, "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");

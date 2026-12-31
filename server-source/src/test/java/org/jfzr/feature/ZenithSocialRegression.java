@@ -579,21 +579,16 @@ public final class ZenithSocialRegression {
     expect(alice, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(altRegistId).u64(104L).toByteArray(), false);
     expect(alice, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(0L).u64(103L).toByteArray(), false);
 
-    // Valid apply, short/unauthorized reply rejected, valid reply accepted, duplicate reply rejected
+    // Valid apply, check PENDING apply list (OidApply == applyId), then reply accepted and duplicate rejected
     byte[] applyBob = new PacketWriter().u64(bobRegistId).u64(102L).toByteArray();
     long applyId = number(expect(alice, P12FriendMentorService.OP_APPLY_MENTOR, applyBob, true), "OidApply");
-    expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(applyId).toByteArray(), false);
-    byte[] replyBob = new PacketWriter().u64(applyId).u8(1).toByteArray();
-    expect(casey, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, false);
-    expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, true);
-    expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, false);
     SocialBody applyList =
         new SocialBody(new Packet(24248, raw(alice, P12FriendMentorService.OP_MENTOR_APPLY_LIST, EMPTY)));
     check(applyList.number() == 0 && applyList.u16() == 16407 && applyList.u16() == 14652,
         "mentor apply list header");
     check(applyList.number() == 1 && applyList.u16() == P12BinaryWireCodec.itemTag16(0)
         && applyList.u16() == 9249, "mentor apply list item header");
-    check(applyList.oid() == bobRegistId && applyList.oid() == 101L, "mentor apply ids");
+    check(applyList.oid() == applyId && applyList.oid() == 101L, "mentor apply ids");
     check(applyList.text().isEmpty() && "Wind".equals(applyList.id()), "mentor apply class and name");
     check("Snow Mentor".equals(applyList.text()) && "Welcome".equals(applyList.text()), "mentor apply title/msg");
     check(applyList.number() == 47 && applyList.u16() == 1, "mentor apply level/timeType");
@@ -602,9 +597,14 @@ public final class ZenithSocialRegression {
     applyList.u16();
     applyList.u16();
     check(!applyList.bit() && applyList.u16() == 60949 && applyList.u16() == 30425, "mentor apply tail");
-    check(applyList.oid() > 0L, "mentor apply expired time");
+    check(applyList.oid() > 10_000_000_000_000_000L, "mentor apply expired time apple micros");
     check(applyList.u16() == 1 && applyList.u16() == 10 && applyList.number() == 1, "mentor apply page");
     applyList.done();
+    expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(applyId).toByteArray(), false);
+    byte[] replyBob = new PacketWriter().u64(applyId).u8(1).toByteArray();
+    expect(casey, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, false);
+    expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, true);
+    expect(bob, P12FriendMentorService.OP_REPLY_MENTOR, replyBob, false);
     // Negotiated break + agree (no penalty) & delete own registration
     expect(alice, P12FriendMentorService.OP_BREAK_MENTOR,
         new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE).u64(applyId).toByteArray(), true);
