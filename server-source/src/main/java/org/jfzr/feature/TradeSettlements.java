@@ -93,13 +93,13 @@ final class TradeSettlements {
         overrides.put("CooldownMs", remainingMs);
         return existing;
       }
-      TradeEscrowState nextLocked = TradeEscrowBook.withStatus(existing, "LOCKED");
-      TradeEscrowBook.persistEscrow(stateDao, nextLocked);
       String snapshotHash = computeSnapshotHashForLock(stateDao, existing, QUANTITIES.get(id));
       if (snapshotHash == null) {
         overrides.put("Result", 1);
         return existing;
       }
+      TradeEscrowState nextLocked = TradeEscrowBook.withStatus(existing, "LOCKED");
+      TradeEscrowBook.persistEscrow(stateDao, nextLocked);
       LOCKED_SNAPSHOT_HASH.put(id, snapshotHash);
       FIRST_APPROVER.put(id, partyId);
       TradeEscrowBook.bumpVersion(id);

@@ -677,8 +677,11 @@ public final class TradeEscrowBook {
     }
     if (TradeModels.tableExists(conn, "equipment_instance_status")) {
       updateString(md, "equipment_instance_status");
-      String sql = "SELECT kind,status_key,value,source FROM equipment_instance_status "
-          + "WHERE instance_id=? ORDER BY kind,status_key";
+      String sourceExpr = TradeModels.columnExists(conn, "equipment_instance_status", "source")
+          ? "source"
+          : "''";
+      String sql = "SELECT kind,status_key,value," + sourceExpr
+          + " FROM equipment_instance_status WHERE instance_id=? ORDER BY kind,status_key";
       try (PreparedStatement stmt = conn.prepareStatement(sql)) {
         stmt.setLong(1, rowId);
         hashResultRows(md, stmt);
