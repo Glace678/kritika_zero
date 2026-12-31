@@ -66,6 +66,9 @@ public final class LoopG12StageRankingEventRegression {
       return Map.of();
     }
     check(sink.size() == 1, "single reply for op=0x" + Integer.toHexString(opcode));
+    check(
+        sink.get(0).opcode() == schema.s2cOpcode(),
+        "reply s2c opcode matches schema for op=0x" + Integer.toHexString(opcode));
     byte[] replyBody = sink.get(0).body();
     if (isContainerBearingStageOp(opcode)) {
       return decodeContainerReply(opcode, schema, replyBody);
@@ -271,16 +274,22 @@ public final class LoopG12StageRankingEventRegression {
         && asLong(arenaPage2Entries.get(1), "ClearSectorCount") == 10L,
         "0xF27F entry[1] matches Delta");
 
+    check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_ARENA_RANK).s2cOpcode() == 2884,
+        "0x17F1 maps to native S2C 2884");
     Map<String, Object> searchBeta = dispatchAndDecode(
         db, s103, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr("Beta"));
-    check(asLong(searchBeta, "RankNumber") == 1L && "Beta".equals(searchBeta.get("PlayerId")), "search Beta tie rank=1");
-    check(Boolean.FALSE.equals(searchBeta.get("IsMyRank")), "searching other player IsMyRank=false");
-    List<Map<String, Object>> searchArenaEntries = asRankList(searchBeta, "Top100RankList");
-    check(searchArenaEntries.size() == 4
-        && "Alpha".equals(searchArenaEntries.get(0).get("PlayerId"))
-        && "Beta".equals(searchArenaEntries.get(1).get("PlayerId"))
-        && Boolean.TRUE.equals(searchArenaEntries.get(1).get("IsOvercome")),
-        "0x17F1 Top100RankList contains full matched page");
+    check(asInt(searchBeta, "Result") == 0
+        && "10381:26330".equals(searchBeta.get("Rank"))
+        && asLong(searchBeta, "RankNumber") == 1L
+        && asLong(searchBeta, "OidPlayer") == 102L
+        && "Beta".equals(searchBeta.get("PlayerId"))
+        && asLong(searchBeta, "ClearSectorCount") == 12L
+        && asLong(searchBeta, "TotalCount") == 4L
+        && Boolean.TRUE.equals(searchBeta.get("IsOvercome"))
+        && asInt(searchBeta, "ClassType") == 2,
+        "0x17F1 S2C 2884 single Rank decodes Beta tie rank=1");
+    check(!searchBeta.containsKey("Top100RankList") && !searchBeta.containsKey("IsMyRank"),
+        "0x17F1 S2C 2884 omits Top100RankList and IsMyRank");
 
     Map<String, Object> unrankedArena =
         dispatchAndDecode(db, unranked, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
@@ -290,9 +299,10 @@ public final class LoopG12StageRankingEventRegression {
         "unranked player still receives populated Top100RankList");
     Map<String, Object> missingSearch = dispatchAndDecode(
         db, unranked, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr("GhostPlayer"));
-    check(asLong(missingSearch, "RankNumber") == 0L && asInt(missingSearch, "Result") == 1,
-        "missing player search returns RankNumber=0 Result=1");
-    check(asRankList(missingSearch, "Top100RankList").isEmpty(), "missing search Top100RankList empty");
+    check(asLong(missingSearch, "RankNumber") == 0L && asInt(missingSearch, "Result") == 1
+        && "10381:26330".equals(missingSearch.get("Rank"))
+        && !missingSearch.containsKey("Top100RankList"),
+        "missing player search returns S2C 2884 RankNumber=0 Result=1 without Top100RankList");
 
     // Monster Wave board (isolated from Arena)
     check(StageRankingStore.recordMonsterWaveClear(dao, 201, "WaveA", 5, 70, 20, 15000, 90000L, 40000L, true), "mw 201");
@@ -310,12 +320,20 @@ public final class LoopG12StageRankingEventRegression {
         && asLong(mwEntries.get(1), "RankNumber") == 2L
         && "WaveA".equals(mwEntries.get(1).get("PlayerId")),
         "0xC215 MonsterWave Top100RankList decodes WaveB then WaveA");
+    check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK).s2cOpcode() == 12051,
+        "0xE252 maps to native S2C 12051");
     Map<String, Object> mwSearch = dispatchAndDecode(
         db, s201, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("WaveB"));
-    check(asLong(mwSearch, "RankNumber") == 1L && "WaveB".equals(mwSearch.get("PlayerId")), "mw search WaveB rank=1");
-    List<Map<String, Object>> mwSearchEntries = asRankList(mwSearch, "Top100RankList");
-    check(mwSearchEntries.size() == 2 && "WaveB".equals(mwSearchEntries.get(0).get("PlayerId")),
-        "0xE252 MonsterWave search Top100RankList populated");
+    check(asInt(mwSearch, "Result") == 0
+        && "10381:12713".equals(mwSearch.get("Rank"))
+        && asLong(mwSearch, "RankNumber") == 1L
+        && asLong(mwSearch, "OidPlayer") == 202L
+        && "WaveB".equals(mwSearch.get("PlayerId"))
+        && asLong(mwSearch, "Point") == 15000L
+        && asInt(mwSearch, "ClassType") == 6,
+        "0xE252 S2C 12051 single Rank decodes WaveB rank=1");
+    check(!mwSearch.containsKey("Top100RankList") && !mwSearch.containsKey("IsMyRank"),
+        "0xE252 S2C 12051 omits Top100RankList and IsMyRank");
     Map<String, Object> mwUnranked =
         dispatchAndDecode(db, unranked, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
     check(asLong(mwUnranked, "RankNumber") == 0L, "unranked monster wave returns 0");
@@ -1734,6 +1752,109 @@ public final class LoopG12StageRankingEventRegression {
     }
   }
 
+  private static void verifyBridgePaginationFailureRetryAndRealWaveMetrics() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-loop-g12-bridge-hardening-");
+    Path dbPath = dir.resolve("g12-bridge-hardening.db");
+    Database bdb = new Database(dbPath.toString());
+    try {
+      P12WaveStateDao bdao = new P12WaveStateDao(bdb, P12WaveRouter.batchEngineFor(bdb));
+      try (Connection conn = bdb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS game_character ("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, class_id INTEGER, level INTEGER)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS stage_clear_commit("
+                + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, "
+                + "difficulty TEXT NOT NULL, clear_time_sec REAL NOT NULL, clear_exp INTEGER NOT NULL, "
+                + "clear_gold INTEGER NOT NULL, body_hash TEXT NOT NULL, "
+                + "cleared_waves INTEGER NOT NULL DEFAULT 0, "
+                + "score_point INTEGER NOT NULL DEFAULT 0, "
+                + "dps INTEGER NOT NULL DEFAULT 0, "
+                + "committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                + "PRIMARY KEY(character_id, run_id))");
+        // 1. Seed 260 (> SYNC_BATCH_LIMIT=128) pending clears: 130 arena + 130 monster wave
+        for (int i = 1; i <= 130; i++) {
+          int cid = 5000 + i;
+          st.execute("INSERT INTO game_character VALUES (" + cid + ", " + cid + ", 'PagedHero_" + i + "', 2, 70)");
+          st.execute(
+              "INSERT INTO stage_clear_commit "
+                  + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) VALUES "
+                  + "(" + cid + ", 'run-pg-a-" + i + "', 'Arena_Stage01', 'INFINITE_5', 25.0, 2000, 1000, 'ha" + i + "'), "
+                  + "(" + cid + ", 'run-pg-mw-" + i + "', 'MonsterWave_Stage01', 'INFINITE_7', 30.0, 3000, 1500, 'hm" + i + "')");
+        }
+      }
+      int syncedPaged = StageG12LifecycleBridge.syncPendingClears(bdao, null);
+      check(syncedPaged == 260, "bridge bounded pagination syncs all 260 rows (>128) in one run");
+      check(StageRankingStore.loadRankedBoard(bdao, StageRankingStore.BOARD_ARENA).size() == 130,
+          "bridge pagination populated all 130 arena entries");
+      check(StageRankingStore.loadRankedBoard(bdao, StageRankingStore.BOARD_MONSTER_WAVE).size() == 130,
+          "bridge pagination populated all 130 monster wave entries");
+
+      // 2. Simulate write failure on g12_stage_wave_rank -> cursor must NOT advance; retry after recovery succeeds
+      try (Connection conn = bdb.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO game_character VALUES (6001, 6001, 'RetryArena', 3, 70), (6002, 6002, 'RetryWave', 4, 70)");
+        st.execute(
+            "INSERT INTO stage_clear_commit "
+                + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash) VALUES "
+                + "(6001, 'run-retry-a', 'Arena_Stage01', 'INFINITE_9', 20.0, 5000, 4000, 'hra'), "
+                + "(6002, 'run-retry-mw', 'MonsterWave_Stage01', 'INFINITE_9', 22.0, 5000, 4000, 'hrmw')");
+        st.execute(
+            "CREATE TRIGGER trg_fail_rank_insert BEFORE INSERT ON g12_stage_wave_rank "
+                + "BEGIN SELECT RAISE(ABORT, 'simulated_rank_write_failure'); END");
+      }
+      int syncedDuringFailure = StageG12LifecycleBridge.syncPendingClears(bdao, null);
+      check(syncedDuringFailure == 0, "write failure aborts sync without claiming cursor");
+      try (Connection conn = bdb.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT COUNT(*) FROM g12_clear_sync_cursor WHERE run_id IN ('run-retry-a', 'run-retry-mw')");
+          ResultSet rs = ps.executeQuery()) {
+        check(rs.next() && rs.getInt(1) == 0, "failed rows have no g12_clear_sync_cursor entries");
+      }
+      check(StageRankingStore.searchPlayer(bdao, StageRankingStore.BOARD_ARENA, 6001, "RetryArena", 10).targetEntry() == null,
+          "failed arena row absent before recovery");
+
+      try (Connection conn = bdb.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TRIGGER trg_fail_rank_insert");
+      }
+      int syncedAfterRecovery = StageG12LifecycleBridge.syncPendingClears(bdao, null);
+      check(syncedAfterRecovery == 2, "failed rows retry and sync cleanly after storage recovery");
+      check(StageRankingStore.searchPlayer(bdao, StageRankingStore.BOARD_ARENA, 6001, "RetryArena", 10).targetEntry() != null,
+          "recovered arena row ranked after retry");
+      check(StageRankingStore.searchPlayer(bdao, StageRankingStore.BOARD_MONSTER_WAVE, 6002, "RetryWave", 10).targetEntry() != null,
+          "recovered monster wave row ranked after retry");
+
+      // 3. Real persisted wave/score/dps metrics take priority over difficulty heuristic; 0 falls back cleanly
+      try (Connection conn = bdb.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO game_character VALUES (6003, 6003, 'RealWaveHero', 5, 70), (6004, 6004, 'FallbackWaveHero', 6, 70)");
+        st.execute(
+            "INSERT INTO stage_clear_commit "
+                + "(character_id, run_id, stage_id, difficulty, clear_time_sec, clear_exp, clear_gold, body_hash, cleared_waves, score_point, dps) VALUES "
+                + "(6003, 'run-real-mw', 'MonsterWave_Stage01', 'NORMAL', 40.0, 500, 300, 'hreal', 18, 42500, 85000), "
+                + "(6004, 'run-fb-mw', 'MonsterWave_Stage01', 'INFINITE_6', 40.0, 500, 300, 'hfb', 0, 0, 0)");
+      }
+      int syncedMetrics = StageG12LifecycleBridge.syncPendingClears(bdao, null);
+      check(syncedMetrics == 2, "real and fallback wave rows both synced");
+      StageRankingStore.StageRankEntry realEntry =
+          StageRankingStore.searchPlayer(bdao, StageRankingStore.BOARD_MONSTER_WAVE, 6003, "RealWaveHero", 10).targetEntry();
+      check(realEntry != null
+          && realEntry.clearSectorCount() == 18
+          && realEntry.scorePoint() == 42500
+          && realEntry.dps() == 85000L,
+          "real persisted wave count, score, and dps preserved instead of NORMAL difficulty fallback");
+      StageRankingStore.StageRankEntry fbEntry =
+          StageRankingStore.searchPlayer(bdao, StageRankingStore.BOARD_MONSTER_WAVE, 6004, "FallbackWaveHero", 10).targetEntry();
+      check(fbEntry != null && fbEntry.clearSectorCount() == 6 && fbEntry.scorePoint() == 6000,
+          "zero real metric columns cleanly fall back to difficulty-derived values");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(bdb);
+      bdb.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-loop-g12-");
     Path dbPath = dir.resolve("g12.db");
@@ -1746,6 +1867,7 @@ public final class LoopG12StageRankingEventRegression {
       verifyStageEventLimitHardening(db, dao);
       verifyLobbySpectateCombatChaosDiceAndDps(db, dao);
       verifyLifecycleBridgeEndToEnd();
+      verifyBridgePaginationFailureRetryAndRealWaveMetrics();
       verifyDiceRoundAndVillageDpsGuards(db, dao);
       verifyTransformRechallengeAndLobbyReady(db, dao);
       verifyHuntingSessionTtlWhitelistAndAuthoritativeRewards();

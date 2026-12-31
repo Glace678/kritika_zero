@@ -306,7 +306,7 @@
 6947	0	4	SpecialAttackSystem	StartSpecialAttack	NONE	stateful_ack	none	none	NONE
 16927	44270	4	SpecialAttackSystem	InactivateSpecialAttack	InactivateSpecialAttack	reply	0x0165AE70	0x00944ee0	Serial|i32|0|0;TargetSerial|i32|0|0
 27313	57144	4	SpecialAttackSystem	ActivateSpecialAttack	ActivateSpecialAttack	reply	0x0165ADD0	0x00944ee0	Serial|i32|0|0;TargetSerial|i32|0|0
-6129	53940	1	StageSystem	SearchPlayerFromArenaRank	ArenaRankList	reply	0x0143D750	0x01e827c0	TotalRankCount|u32|0|0;Top100RankList|array|59783|14652;MyRank|struct_hdr|31738|26330;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;ClearSectorCount|u32|0|0;TotalCount|u32|0|0;IsOvercome|bool|0|0;Result|i32|0|0;PageIndex|u32|0|0;PageCount|u32|0|0;UpdateDateTime|date_time|22279|30425;IsMyRank|bool|0|0;ClassType|i32|0|0
+6129	2884	1	StageSystem	SearchPlayerFromArenaRank	SearchPlayerFromArenaRank	reply	0x0143A2A0	0x01e82e20	Result|i32|0|0;Rank|struct_hdr|10381|26330;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;ClearSectorCount|u32|0|0;TotalCount|u32|0|0;IsOvercome|bool|0|0;ClassType|i32|0|0
 6181	12545	1	StageSystem	RequestAvailableStartStage	AvailableStartStageResult	reply	0x01439610	0x01e69790	PlayerId|wstring|0|0;Result|i32|0|0
 7069	35291	1	StageSystem	RequestRoleChangeReady	RoleChangeReadyResult	reply	0x014393A0	0x01e6aae0	Result|i32|0|0;ActorSerial|i32|0|0;IsReady|bool|0|0
 9150	39807	1	StageSystem	RequestTeleportByGuidePopup	TeleportByGuidePopup	reply	0x014397E0	0x01e6b050	Result|i32|0|0
@@ -330,7 +330,7 @@
 54537	14622	1	StageSystem	RequestTransformMonster	TransformMonster	reply	0x01438D20	0x01e831d0	IsValiationPass|bool|0|0;IsMovePosition|bool|0|0;NpcId|wstring|0|0
 55772	28868	1	StageSystem	ListAccountStageLimit	ListAccountStageLimit	reply	0x0143D9B0	0x01ea0e40	Index|u32|0|0;DailyList|map|46330|52878;WeeklyList|map|10497|52878
 56269	28149	1	StageSystem	RenewPractice	RenewPractice	reply	0x01438BE0	0x01bb8290	EMPTY
-57938	32883	1	StageSystem	SearchPlayerFromMonsterWaveRank	MonsterWaveRankList	reply	0x0143D610	0x01e81cd0	TotalRankCount|u32|0|0;Top100RankList|array|59783|14652;MyRank|struct_hdr|31738|12713;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;IsOvercome|bool|0|0;Result|i32|0|0;PageIndex|u32|0|0;PageCount|u32|0|0;UpdateDateTime|date_time|22279|30425;IsMyRank|bool|0|0;ClassType|i32|0|0
+57938	12051	1	StageSystem	SearchPlayerFromMonsterWaveRank	SearchPlayerFromMonsterWaveRank	reply	0x0143A140	0x01e82390	Result|i32|0|0;Rank|struct_hdr|10381|12713;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;IsOvercome|bool|0|0;ClassType|i32|0|0
 60278	11961	1	StageSystem	NpcHuntingEnd	NpcHuntingEnd	reply	0x01439460	0x01e68d00	EndType|i32|0|0
 62079	53940	1	StageSystem	RequestArenaRankList	ArenaRankList	reply	0x0143D750	0x01e827c0	TotalRankCount|u32|0|0;Top100RankList|array|59783|14652;MyRank|struct_hdr|31738|26330;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;ClearSectorCount|u32|0|0;TotalCount|u32|0|0;IsOvercome|bool|0|0;Result|i32|0|0;PageIndex|u32|0|0;PageCount|u32|0|0;UpdateDateTime|date_time|22279|30425;IsMyRank|bool|0|0;ClassType|i32|0|0
 5132	5132	1	StatusSystem	ChangeVillageDps	ChangeVillageDps	reply	0x016568E0	0x0196ef70	Value|u64|0|0

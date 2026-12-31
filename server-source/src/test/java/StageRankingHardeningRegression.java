@@ -71,6 +71,9 @@ public final class StageRankingHardeningRegression {
     check(handled, "dispatched op=0x" + Integer.toHexString(opcode));
     P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
     check(sink.size() == 1, "single reply for op=0x" + Integer.toHexString(opcode));
+    check(
+        sink.get(0).opcode() == schema.s2cOpcode(),
+        "reply s2c opcode matches schema for op=0x" + Integer.toHexString(opcode));
     byte[] replyBody = sink.get(0).body();
     if (!StageRankingStore.supportsStageRank(opcode)
         && opcode != P12CombatStageService.OP_REQUEST_GRADED_REWARD) {
@@ -279,11 +282,14 @@ public final class StageRankingHardeningRegression {
         "searchPlayer returns exact competition rank");
 
     Session caller = makeSession(10_001, "Hero_1");
+    check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_ARENA_RANK).s2cOpcode() == 2884,
+        "0x17F1 maps to native S2C 2884");
     Map<String, Object> wireHit = dispatchAndDecode(
         db, caller, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr(mixedCase));
     check(asInt(wireHit, "Result") == 0 && asLong(wireHit, "RankNumber") == target.rank()
-        && target.playerName().equals(wireHit.get("PlayerId")),
-        "0x17F1 wire search case-insensitive hit");
+        && target.playerName().equals(wireHit.get("PlayerId"))
+        && !wireHit.containsKey("Top100RankList"),
+        "0x17F1 S2C 2884 wire search case-insensitive hit");
 
     StageRankingStore.StageRankPage miss = StageRankingStore.searchPlayer(
         dao, StageRankingStore.BOARD_ARENA, 10_001, "NoSuchHero_XYZ", 20);
@@ -293,18 +299,22 @@ public final class StageRankingHardeningRegression {
     Map<String, Object> wireMiss = dispatchAndDecode(
         db, caller, P12CombatStageService.OP_SEARCH_ARENA_RANK,
         RoleListBuilder.wstr("NoSuchHero_XYZ"));
-    check(asInt(wireMiss, "Result") == 1 && asLong(wireMiss, "RankNumber") == 0L,
-        "0x17F1 missing player returns Result=1 RankNumber=0");
+    check(asInt(wireMiss, "Result") == 1 && asLong(wireMiss, "RankNumber") == 0L
+        && !wireMiss.containsKey("Top100RankList"),
+        "0x17F1 S2C 2884 missing player returns Result=1 RankNumber=0");
 
     // Monster wave search via 0xE252
+    check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK).s2cOpcode() == 12051,
+        "0xE252 maps to native S2C 12051");
     check(StageRankingStore.recordMonsterWaveClear(
         dao, 20_001, "WaveMaster", 2, 70, 30, 25_000, 12_000L, 45_000L, true), "seed wave");
     Map<String, Object> waveHit = dispatchAndDecode(
         db, caller, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK,
         RoleListBuilder.wstr("wavemaster"));
     check(asInt(waveHit, "Result") == 0 && asLong(waveHit, "RankNumber") == 1L
-        && "WaveMaster".equals(waveHit.get("PlayerId")),
-        "0xE252 wire search case-insensitive hit");
+        && "WaveMaster".equals(waveHit.get("PlayerId"))
+        && !waveHit.containsKey("Top100RankList"),
+        "0xE252 S2C 12051 wire search case-insensitive hit");
   }
 
   private static void verifyRecordClearBoundsAndClearTimeSemantics(P12WaveStateDao dao) {

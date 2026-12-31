@@ -96,6 +96,13 @@ public final class StageRankingStore {
       boolean overcome,
       long updatedAt) {}
 
+  public enum RecordOutcome {
+    RECORDED,
+    SKIPPED_NOT_BETTER,
+    SKIPPED_INVALID,
+    WRITE_FAILED
+  }
+
   public record StageRankPage(
       int totalRankCount,
       int pageIndex,
@@ -122,7 +129,15 @@ public final class StageRankingStore {
   public static boolean recordArenaClear(
       P12WaveStateDao dao, int characterId, String playerName, int classType, int level,
       int clearSectorCount, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
-    return recordClear(
+    return recordArenaClearOutcome(
+        dao, characterId, playerName, classType, level,
+        clearSectorCount, scorePoint, clearTimeMs, dps, overcome) == RecordOutcome.RECORDED;
+  }
+
+  public static RecordOutcome recordArenaClearOutcome(
+      P12WaveStateDao dao, int characterId, String playerName, int classType, int level,
+      int clearSectorCount, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
+    return recordClearOutcome(
         dao, BOARD_ARENA, characterId, playerName, classType, level,
         clearSectorCount, scorePoint, clearTimeMs, dps, overcome);
   }
@@ -130,7 +145,15 @@ public final class StageRankingStore {
   public static boolean recordMonsterWaveClear(
       P12WaveStateDao dao, int characterId, String playerName, int classType, int level,
       int waveCount, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
-    return recordClear(
+    return recordMonsterWaveClearOutcome(
+        dao, characterId, playerName, classType, level,
+        waveCount, scorePoint, clearTimeMs, dps, overcome) == RecordOutcome.RECORDED;
+  }
+
+  public static RecordOutcome recordMonsterWaveClearOutcome(
+      P12WaveStateDao dao, int characterId, String playerName, int classType, int level,
+      int waveCount, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
+    return recordClearOutcome(
         dao, BOARD_MONSTER_WAVE, characterId, playerName, classType, level,
         waveCount, scorePoint, clearTimeMs, dps, overcome);
   }
@@ -138,9 +161,9 @@ public final class StageRankingStore {
   public static boolean recordChaosTowerClear(
       P12WaveStateDao dao, int characterId, String playerName, int classType, int level,
       int highestFloor, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
-    return recordClear(
+    return recordClearOutcome(
         dao, BOARD_CHAOS_TOWER, characterId, playerName, classType, level,
-        highestFloor, scorePoint, clearTimeMs, dps, overcome);
+        highestFloor, scorePoint, clearTimeMs, dps, overcome) == RecordOutcome.RECORDED;
   }
 
   public static byte[] encodeChaosTowerEntry(StageRankEntry entry) {
@@ -155,7 +178,7 @@ public final class StageRankingStore {
         .toByteArray();
   }
 
-  private static boolean recordClear(
+  private static RecordOutcome recordClearOutcome(
       P12WaveStateDao dao, String boardType, int characterId, String playerName, int classType,
       int level, int clearSectorCount, int scorePoint, long clearTimeMs, long dps, boolean overcome) {
     if (dao == null || characterId <= 0
@@ -167,14 +190,14 @@ public final class StageRankingStore {
         || dps < 0L || dps > MAX_DPS
         || level < 1 || level > MAX_LEVEL
         || classType < 0 || classType > MAX_CLASS_TYPE) {
-      return false;
+      return RecordOutcome.SKIPPED_INVALID;
     }
     if (clearSectorCount == 0 && scorePoint == 0) {
-      return false;
+      return RecordOutcome.SKIPPED_INVALID;
     }
     String safeName = playerName == null ? "" : playerName.trim();
     if (safeName.length() > MAX_PLAYER_NAME_LEN) {
-      return false;
+      return RecordOutcome.SKIPPED_INVALID;
     }
     long now = System.currentTimeMillis();
     return dao.runAtomic(true, conn -> {
@@ -182,12 +205,12 @@ public final class StageRankingStore {
       StageRankEntry current = loadSingleRow(conn, boardType, characterId);
       if (current != null
           && !isBetterRecord(clearSectorCount, scorePoint, clearTimeMs, dps, current)) {
-        return false;
+        return RecordOutcome.SKIPPED_NOT_BETTER;
       }
-      upsertRow(
+      int updated = upsertRow(
           conn, boardType, characterId, safeName, classType, level,
           clearSectorCount, scorePoint, clearTimeMs, dps, overcome, now);
-      return true;
+      return updated > 0 ? RecordOutcome.RECORDED : RecordOutcome.WRITE_FAILED;
     });
   }
 
@@ -206,7 +229,7 @@ public final class StageRankingStore {
     return dps > current.dps();
   }
 
-  private static void upsertRow(
+  private static int upsertRow(
       Connection conn, String boardType, int characterId, String playerName, int classType,
       int level, int sectors, int point, long clearTimeMs, long dps, boolean overcome, long now)
       throws SQLException {
@@ -231,7 +254,7 @@ public final class StageRankingStore {
       ps.setLong(9, dps);
       ps.setInt(10, overcome ? 1 : 0);
       ps.setLong(11, now);
-      ps.executeUpdate();
+      return ps.executeUpdate();
     }
   }
 
@@ -323,10 +346,14 @@ public final class StageRankingStore {
             || opcode == P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK;
     String boardType = isMonsterWave ? BOARD_MONSTER_WAVE : BOARD_ARENA;
     byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
-    StageRankPage page = isSearch
-        ? resolveSearchPage(dao, boardType, characterId, body)
-        : resolveListPage(dao, boardType, characterId, body);
-    writeRankOverrides(overrides, page, isMonsterWave, isSearch, body);
+    if (isSearch) {
+      String targetName = P12WireDecoders.tryReadWideStringAt(body, 0).trim();
+      StageRankPage page = searchPlayer(dao, boardType, characterId, targetName, DEFAULT_PAGE_SIZE);
+      writeSearchRankOverrides(overrides, page, isMonsterWave, !targetName.isEmpty());
+      return;
+    }
+    StageRankPage page = resolveListPage(dao, boardType, characterId, body);
+    writeListRankOverrides(overrides, page, isMonsterWave);
   }
 
   static void handleArenaInfo(
@@ -381,40 +408,46 @@ public final class StageRankingStore {
     return queryPage(dao, boardType, characterId, requestedPage, requestedSize);
   }
 
-  private static StageRankPage resolveSearchPage(
-      P12WaveStateDao dao, String boardType, int characterId, byte[] body) {
-    String targetName = P12WireDecoders.tryReadWideStringAt(body, 0).trim();
-    return searchPlayer(dao, boardType, characterId, targetName, DEFAULT_PAGE_SIZE);
-  }
-
-  private static void writeRankOverrides(
+  private static void writeSearchRankOverrides(
       Map<String, Object> overrides,
       StageRankPage page,
       boolean isMonsterWave,
-      boolean isSearch,
-      byte[] body) {
+      boolean hasExplicitQuery) {
     StageRankEntry target = page.targetEntry();
-    boolean explicitSearchMiss =
-        isSearch && !P12WireDecoders.tryReadWideStringAt(body, 0).trim().isEmpty() && target == null;
+    boolean explicitSearchMiss = hasExplicitQuery && target == null;
     overrides.put("Result", explicitSearchMiss ? 1 : 0);
+    writeRankEntryFields(overrides, target, page.totalRankCount(), isMonsterWave);
+  }
+
+  private static void writeListRankOverrides(
+      Map<String, Object> overrides, StageRankPage page, boolean isMonsterWave) {
+    StageRankEntry target = page.targetEntry();
+    overrides.put("Result", 0);
     overrides.put("TotalRankCount", (long) page.totalRankCount());
-    overrides.put("TotalCount", (long) page.totalRankCount());
     overrides.put("PageIndex", (long) page.pageIndex());
     overrides.put("PageCount", (long) page.pageCount());
+    writeRankEntryFields(overrides, target, page.totalRankCount(), isMonsterWave);
+    overrides.put("IsMyRank", page.targetIsSelf());
+    overrides.put("UpdateDateTime", target == null ? 0L : target.updatedAt());
+    if (!page.entries().isEmpty()) {
+      overrides.put("Top100RankList", encodeRankList(page, isMonsterWave));
+    }
+  }
+
+  private static void writeRankEntryFields(
+      Map<String, Object> overrides, StageRankEntry target, int totalRankCount, boolean isMonsterWave) {
     overrides.put("RankNumber", target == null ? 0L : (long) target.rank());
     overrides.put("OidPlayer", target == null ? 0L : (long) target.characterId());
     overrides.put("PlayerId", target == null ? "" : target.playerName());
     overrides.put("Level", target == null ? 0L : (long) target.level());
     overrides.put("AttackPowerForSecond", target == null ? 0L : target.dps());
     overrides.put("Point", target == null ? 0L : (long) target.scorePoint());
-    overrides.put("ClearSectorCount", target == null ? 0L : (long) target.clearSectorCount());
-    overrides.put("IsOvercome", target != null && target.overcome());
-    overrides.put("IsMyRank", page.targetIsSelf());
-    overrides.put("ClassType", target == null ? 0 : target.classType());
-    overrides.put("UpdateDateTime", target == null ? 0L : target.updatedAt());
-    if (!page.entries().isEmpty()) {
-      overrides.put("Top100RankList", encodeRankList(page, isMonsterWave));
+    if (!isMonsterWave) {
+      overrides.put("ClearSectorCount", target == null ? 0L : (long) target.clearSectorCount());
+      overrides.put("TotalCount", (long) totalRankCount);
     }
+    overrides.put("IsOvercome", target != null && target.overcome());
+    overrides.put("ClassType", target == null ? 0 : target.classType());
   }
 
   private static ContainerPayload encodeRankList(StageRankPage page, boolean isMonsterWave) {
