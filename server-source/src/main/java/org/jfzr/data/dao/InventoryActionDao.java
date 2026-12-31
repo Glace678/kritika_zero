@@ -13,7 +13,9 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
@@ -216,6 +218,150 @@ public final class InventoryActionDao {
         return item;
       }
     }
+  }
+
+  private static final int DEFAULT_QUEST_TAB = 4;
+  private static final Set<String> FORBIDDEN_SELL_TABS = Set.of("QUEST_TAB", "PENDING");
+  private static final Set<String> SELL_UNLOCKED_VALUES =
+      Set.of("", "0", "false", "no", "n", "unlocked");
+  private static final List<String> SELL_LOCK_COLUMNS =
+      List.of("is_locked", "locked", "lock_state");
+
+  /**
+   * Enforces NPC sell eligibility (tab, {@code ItemInfo.InventoryTab}, and lock columns) inside an
+   * active transaction without taking over pricing. Missing tables/columns are skipped safely.
+   */
+  public static void assertNpcSellEligibleInTx(
+      Connection connection,
+      long characterId,
+      long inventoryRowId,
+      int tab,
+      long itemRowId,
+      String itemId)
+      throws SQLException {
+    if (connection == null) {
+      throw new BusinessRejectionException("Missing database connection for NPC sell eligibility");
+    }
+    assertSellableTabInTx(connection, tab);
+    assertSellableItemTabInTx(connection, itemRowId, itemId);
+    assertInventoryRowUnlockedInTx(connection, characterId, inventoryRowId);
+  }
+
+  private static void assertSellableTabInTx(Connection connection, int tab) throws SQLException {
+    if (tab < 0) {
+      throw new BusinessRejectionException("Invalid inventory tab for NPC sale: " + tab);
+    }
+    String mappedCode = lookupInventoryTabCode(connection, tab);
+    if (isForbiddenSellTabCode(mappedCode)) {
+      throw new BusinessRejectionException("Forbidden inventory tab for NPC sale: " + mappedCode);
+    }
+    if (tab == DEFAULT_QUEST_TAB && (mappedCode == null || mappedCode.isBlank())) {
+      throw new BusinessRejectionException("Default QUEST_TAB (tab=4) cannot be sold");
+    }
+  }
+
+  private static String lookupInventoryTabCode(Connection connection, int tab) throws SQLException {
+    if (!TradeModels.tableExists(connection, "inventory_tab_map")
+        || !TradeModels.columnExists(connection, "inventory_tab_map", "tab_value")
+        || !TradeModels.columnExists(connection, "inventory_tab_map", "code")) {
+      return null;
+    }
+    String sql = "SELECT code FROM inventory_tab_map WHERE tab_value = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setInt(1, tab);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  private static void assertSellableItemTabInTx(
+      Connection connection, long itemRowId, String itemId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "ItemInfo")
+        || !TradeModels.columnExists(connection, "ItemInfo", "InventoryTab")) {
+      return;
+    }
+    String itemTab = lookupItemInfoInventoryTab(connection, itemRowId, itemId);
+    if (isForbiddenSellTabCode(itemTab)) {
+      throw new BusinessRejectionException("Item InventoryTab cannot be sold to NPC: " + itemTab);
+    }
+  }
+
+  private static String lookupItemInfoInventoryTab(
+      Connection connection, long itemRowId, String itemId) throws SQLException {
+    if (itemRowId > 0L && TradeModels.columnExists(connection, "ItemInfo", "row_id")) {
+      String sql = "SELECT InventoryTab FROM ItemInfo WHERE row_id = ? LIMIT 1";
+      try (PreparedStatement query = connection.prepareStatement(sql)) {
+        query.setLong(1, itemRowId);
+        try (ResultSet rows = query.executeQuery()) {
+          if (rows.next()) {
+            return rows.getString(1);
+          }
+        }
+      }
+    }
+    if (itemId == null || itemId.isBlank()
+        || !TradeModels.columnExists(connection, "ItemInfo", "Id")) {
+      return null;
+    }
+    String sql = "SELECT InventoryTab FROM ItemInfo WHERE Id = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  private static void assertInventoryRowUnlockedInTx(
+      Connection connection, long characterId, long inventoryRowId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "character_inventory")) {
+      return;
+    }
+    List<String> lockCols = new ArrayList<>(SELL_LOCK_COLUMNS.size());
+    for (String column : SELL_LOCK_COLUMNS) {
+      if (TradeModels.columnExists(connection, "character_inventory", column)) {
+        lockCols.add(column);
+      }
+    }
+    if (lockCols.isEmpty()) {
+      return;
+    }
+    StringBuilder select = new StringBuilder("SELECT ");
+    for (int i = 0; i < lockCols.size(); i++) {
+      if (i > 0) {
+        select.append(", ");
+      }
+      select.append("COALESCE(CAST(").append(lockCols.get(i)).append(" AS TEXT), '')");
+    }
+    select.append(" FROM character_inventory WHERE id = ? AND character_id = ? LIMIT 1");
+    try (PreparedStatement query = connection.prepareStatement(select.toString())) {
+      query.setLong(1, inventoryRowId);
+      query.setLong(2, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return;
+        }
+        for (int i = 1; i <= lockCols.size(); i++) {
+          if (isLockedSellValue(rows.getString(i))) {
+            throw new BusinessRejectionException("Locked item cannot be sold to NPC");
+          }
+        }
+      }
+    }
+  }
+
+  private static boolean isForbiddenSellTabCode(String tabCode) {
+    return tabCode != null
+        && !tabCode.isBlank()
+        && FORBIDDEN_SELL_TABS.contains(tabCode.trim().toUpperCase(Locale.ROOT));
+  }
+
+  private static boolean isLockedSellValue(String value) {
+    if (value == null) {
+      return false;
+    }
+    return !SELL_UNLOCKED_VALUES.contains(value.trim().toLowerCase(Locale.ROOT));
   }
 
   /**

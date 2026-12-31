@@ -79,6 +79,8 @@ public final class TownShopRejectionBoundaryRegression {
           verifyConcurrentSellAndRepurchase(db);
           verifyLedgerInsertFailureRollsBack(ctx, db, session, channel);
           verifyContentShopPetNpcOwnershipAndEligibility(ctx, db, session, channel);
+          verifyNpcSellEligibilityGuard(db, handler, session, channel);
+          verifyFullSellElevenAuxCleanupAndPartialPreserve(db, handler, session, channel);
         } finally {
           P12WaveRouter.shutdownBatchEngine(db);
           channel.finishAndReleaseAll();
@@ -798,6 +800,207 @@ public final class TownShopRejectionBoundaryRegression {
       }
       updateGold(db, INITIAL_GOLD);
       P12EconomyService.clearArbitrageCache(db);
+    }
+  }
+
+  private static void verifyNpcSellEligibilityGuard(
+      Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      ensureColumn(connection, "character_inventory", "is_locked", "is_locked INTEGER NOT NULL DEFAULT 0");
+      sql.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES"
+          + "(8,'ROLE','QUEST_TAB','任务',''),(9,'ROLE','PENDING','待领','')");
+      sql.execute("INSERT INTO ItemInfo(row_id, Id, SellPrice, PriceCategory, Grade, ItemLevel, "
+          + "CanSellTotheShop, MaxStackCount, InventoryTab) VALUES"
+          + "(105, 'Boundary_QuestMeta_Item', 150, 'NORMAL', 'COMMON', 1, 'true', 99, 'QUEST_TAB'),"
+          + "(106, 'Boundary_PendingMeta_Item', 150, 'NORMAL', 'COMMON', 1, 'true', 99, 'PENDING')");
+      sql.execute("INSERT INTO character_inventory(id, character_id, item_row_id, item_id, tab, "
+          + "slot_key, slot_index, item_serial, item_serial_hi, stack_count, grade, durability, "
+          + "enhance_level, equipped, is_locked) VALUES"
+          + "(41, 1, 102, '" + ITEM_NORMAL + "', 8, 524288, 0, 41001, 1, 1, 'COMMON', 100.0, 0, 0, 0),"
+          + "(42, 1, 102, '" + ITEM_NORMAL + "', 9, 589824, 0, 41002, 1, 1, 'COMMON', 100.0, 0, 0, 0),"
+          + "(43, 1, 102, '" + ITEM_NORMAL + "', 4, 262144, 0, 41003, 1, 1, 'COMMON', 100.0, 0, 0, 0),"
+          + "(44, 1, 105, 'Boundary_QuestMeta_Item', 3, 196620, 12, 41004, 1, 1, 'COMMON', 100.0, 0, 0, 0),"
+          + "(45, 1, 106, 'Boundary_PendingMeta_Item', 3, 196621, 13, 41005, 1, 1, 'COMMON', 100.0, 0, 0, 0),"
+          + "(46, 1, 102, '" + ITEM_NORMAL + "', 0, 1, 1, 41006, 1, 1, 'COMMON', 100.0, 0, 0, 1),"
+          + "(47, 1, 102, '" + ITEM_NORMAL + "', 3, 196622, 14, 41007, 1, 1, 'COMMON', 100.0, 0, 0, 0)");
+    }
+    try {
+      String before = snapshot(db);
+      long salesBefore = scalar(db, "SELECT count(*) FROM track2_merchant_sale");
+      long journalBefore = journalCount(db);
+      int[][] forbidden = {{8, 0}, {9, 0}, {4, 0}, {3, 12}, {3, 13}, {0, 1}};
+      String[] labels = {
+        "mapped QUEST_TAB", "mapped PENDING", "default tab=4",
+        "ItemInfo QUEST_TAB", "ItemInfo PENDING", "is_locked=1"
+      };
+      for (int i = 0; i < forbidden.length; i++) {
+        int tab = forbidden[i][0];
+        int slot = forbidden[i][1];
+        handler.onPacket(session, sellPacket(tab, slot, 1));
+        assertSingleRejection(drain(channel), "0xBE87 " + labels[i]);
+        expectDirectFailure(BusinessRejectionException.class,
+            () -> TownShopSync.sell(db, 1, VENDOR, tab, slot, 1),
+            "direct 0xBE87 " + labels[i]);
+      }
+      need(before.equals(snapshot(db)), "rejected eligibility sales mutated wallet or inventory");
+      need(scalar(db, "SELECT count(*) FROM track2_merchant_sale") == salesBefore,
+          "rejected eligibility sales wrote buyback rows");
+      need(journalCount(db) == journalBefore, "rejected eligibility sales wrote journal rows");
+
+      handler.onPacket(session, sellPacket(3, 14, 1));
+      List<Packet> okFrames = drain(channel);
+      need(okFrames.stream().anyMatch(p -> p.opcode() == 0x8A17),
+          "unlocked normal item 0xBE87 sell must succeed");
+      need(scalar(db, "SELECT gold FROM game_character WHERE id=1") == INITIAL_GOLD + 100L,
+          "unlocked normal item sell must credit 100 gold");
+      need(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=47") == 0L,
+          "unlocked normal item row must be deleted after full sell");
+    } finally {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM character_inventory WHERE id BETWEEN 41 AND 47");
+        sql.execute("DELETE FROM ItemInfo WHERE row_id IN (105, 106)");
+        sql.execute("DELETE FROM inventory_tab_map WHERE tab_value IN (8, 9)");
+        sql.execute("DELETE FROM track2_merchant_sale WHERE owner=1 AND original_instance=47");
+      }
+      updateGold(db, INITIAL_GOLD);
+    }
+  }
+
+  private static void verifyFullSellElevenAuxCleanupAndPartialPreserve(
+      Database db, GameHandler handler, Session session, EmbeddedChannel channel) throws Exception {
+    long fullRow = 50L;
+    long partialRow = 51L;
+    long fullSerial = (50050L & 0xFFFFFFFFL) | (2L << 32);
+    long partialSerial = (50051L & 0xFFFFFFFFL) | (2L << 32);
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("CREATE TABLE IF NOT EXISTS economy_enhance_pity("
+          + "instance_id INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL, level INTEGER NOT NULL, misses INTEGER NOT NULL)");
+      sql.execute("CREATE TABLE IF NOT EXISTS p3_dye("
+          + "instance INTEGER NOT NULL, channel INTEGER NOT NULL, color INTEGER NOT NULL, PRIMARY KEY(instance, channel))");
+      sql.execute("CREATE TABLE IF NOT EXISTS character_item_enchants("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, inventory_id INTEGER NOT NULL, "
+          + "slot_index INTEGER NOT NULL, enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL, "
+          + "grade TEXT NOT NULL DEFAULT '', stat_key TEXT NOT NULL DEFAULT '', "
+          + "increase_type TEXT NOT NULL DEFAULT 'PLUS', stat_value REAL NOT NULL DEFAULT 0.0, "
+          + "relative_rate REAL NOT NULL DEFAULT 0.0, market_product_id INTEGER NOT NULL DEFAULT 0, "
+          + "applied_at INTEGER NOT NULL, UNIQUE(inventory_id, slot_index))");
+      sql.execute("CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets("
+          + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, socket_count INTEGER NOT NULL DEFAULT 1, "
+          + "primary_socket_shape_id TEXT NOT NULL DEFAULT '', secondary_socket_shape_id TEXT NOT NULL DEFAULT '', "
+          + "primary_jewel_id TEXT NOT NULL DEFAULT '', secondary_jewel_id TEXT NOT NULL DEFAULT '', "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))");
+      sql.execute("CREATE TABLE IF NOT EXISTS p12_item_star_engrave("
+          + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, star_level INTEGER NOT NULL DEFAULT 1, "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))");
+      sql.execute("CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces("
+          + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, piece_slot INTEGER NOT NULL, "
+          + "active INTEGER NOT NULL DEFAULT 1, attempt_count INTEGER NOT NULL DEFAULT 1, "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id, piece_slot))");
+      sql.execute("CREATE TABLE IF NOT EXISTS p12_base_status_state("
+          + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, base_status_id TEXT NOT NULL, "
+          + "current_value REAL NOT NULL DEFAULT 10.0, increase_steps INTEGER NOT NULL DEFAULT 1, "
+          + "override_count INTEGER NOT NULL DEFAULT 0, block_expiration_ms INTEGER NOT NULL DEFAULT 0, "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id))");
+      sql.execute("CREATE TABLE IF NOT EXISTS p12_dice_reforge_state("
+          + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, option_slot INTEGER NOT NULL, "
+          + "event_option_id TEXT NOT NULL, reforge_count INTEGER NOT NULL DEFAULT 1, "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id, option_slot))");
+      sql.execute("CREATE TABLE IF NOT EXISTS p12_equipment_given_name("
+          + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, given_name TEXT NOT NULL, "
+          + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(character_id, item_serial))");
+      sql.execute("INSERT INTO character_inventory(id, character_id, item_row_id, item_id, tab, "
+          + "slot_key, slot_index, item_serial, item_serial_hi, stack_count, grade, durability, "
+          + "enhance_level, equipped) VALUES"
+          + "(" + fullRow + ", 1, 102, '" + ITEM_NORMAL + "', 3, 196623, 15, 50050, 2, 1, 'COMMON', 100.0, 0, 0),"
+          + "(" + partialRow + ", 1, 102, '" + ITEM_NORMAL + "', 3, 196624, 16, 50051, 2, 5, 'COMMON', 100.0, 0, 0)");
+      seedAllElevenAuxForRow(sql, fullRow, fullSerial);
+      seedAllElevenAuxForRow(sql, partialRow, partialSerial);
+    }
+    try {
+      // Partial stack sell must preserve all 11 aux tables for partialRow
+      handler.onPacket(session, sellPacket(3, 16, 2));
+      need(drain(channel).stream().anyMatch(p -> p.opcode() == 0x8A17),
+          "partial stack 0xBE87 sell must succeed");
+      need(scalar(db, "SELECT stack_count FROM character_inventory WHERE id=" + partialRow) == 3L,
+          "partial stack count must drop from 5 to 3");
+      assertElevenAuxCount(db, partialRow, partialSerial, 1L, "partial 0xBE87 sell preserves aux");
+
+      // Full stack sell must clean all 11 aux tables for fullRow while keeping buyback intact
+      handler.onPacket(session, sellPacket(3, 15, 1));
+      need(drain(channel).stream().anyMatch(p -> p.opcode() == 0x8A17),
+          "full stack 0xBE87 sell must succeed");
+      need(scalar(db, "SELECT count(*) FROM character_inventory WHERE id=" + fullRow) == 0L,
+          "full stack row must be deleted");
+      assertElevenAuxCount(db, fullRow, fullSerial, 0L, "full 0xBE87 sell cleans all 11 aux tables");
+      assertElevenAuxCount(db, partialRow, partialSerial, 1L, "full sell must not touch sibling aux");
+
+      var buyBack = new BuyBackService(db);
+      var offers = buyBack.list(1L, VENDOR);
+      need(!offers.isEmpty(), "full 0xBE87 sell must preserve buyback offer");
+      BuyBackService.Offer fullOffer = offers.stream()
+          .filter(o -> o.count() == 1 && ITEM_NORMAL.equals(o.item()))
+          .findFirst().orElseThrow();
+      BuyBackService.Restored restored = buyBack.restore(1L, VENDOR, fullOffer.ticket());
+      need(restored.instance() == fullRow, "buyback restore must recover original full-sold instance");
+      need(scalar(db, "SELECT count(*) FROM p3_dye WHERE instance=" + fullRow) == 1L,
+          "buyback restore must recover captured dye snapshot");
+      need(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + fullRow) == 1L,
+          "buyback restore must recover captured status snapshot");
+    } finally {
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM track2_merchant_sale WHERE owner=1 AND original_instance IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM character_inventory WHERE id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM equipment_instance_status WHERE instance_id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM economy_enhance_pity WHERE instance_id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM p3_dye WHERE instance IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM character_item_enchants WHERE inventory_id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM solo_enhance_blessing WHERE instance_id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM p12_item_jewel_sockets WHERE item_row_id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM p12_item_star_engrave WHERE item_row_id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM p12_item_star_engrave_pieces WHERE item_row_id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM p12_base_status_state WHERE instance_id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM p12_dice_reforge_state WHERE instance_id IN (" + fullRow + ", " + partialRow + ")");
+        sql.execute("DELETE FROM p12_equipment_given_name WHERE item_serial IN (" + fullSerial + ", " + partialSerial + ")");
+      }
+      updateGold(db, INITIAL_GOLD);
+    }
+  }
+
+  private static void seedAllElevenAuxForRow(java.sql.Statement sql, long rowId, long fullSerial)
+      throws SQLException {
+    sql.execute("INSERT INTO equipment_instance_status VALUES (" + rowId + ",'OPTION','ATK',55.0,'ROLL')");
+    sql.execute("INSERT INTO economy_enhance_pity VALUES (" + rowId + "," + fullSerial + ",7,3)");
+    sql.execute("INSERT INTO p3_dye VALUES (" + rowId + ",0,1122867)");
+    sql.execute("INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,applied_at) "
+        + "VALUES (1," + rowId + ",0,'ENCH_ATK','Scroll_01',1000)");
+    sql.execute("INSERT INTO solo_enhance_blessing VALUES (" + rowId + ",1,2)");
+    sql.execute("INSERT INTO p12_item_jewel_sockets VALUES (1," + rowId + ",1,'CIRCLE','','Jewel_01','',1000)");
+    sql.execute("INSERT INTO p12_item_star_engrave VALUES (1," + rowId + ",3,1000)");
+    sql.execute("INSERT INTO p12_item_star_engrave_pieces VALUES (1," + rowId + ",0,1,2,1000)");
+    sql.execute("INSERT INTO p12_base_status_state VALUES (1," + rowId + ",'ATK',24.5,2,0,0,1000)");
+    sql.execute("INSERT INTO p12_dice_reforge_state VALUES (1," + rowId + ",0,'OPT_CRIT',1,1000)");
+    sql.execute("INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+        + "VALUES (1," + fullSerial + ",'HeroBlade',1000)");
+  }
+
+  private static void assertElevenAuxCount(
+      Database db, long rowId, long fullSerial, long expected, String label) throws SQLException {
+    String[][] queries = {
+      {"equipment_instance_status", "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + rowId},
+      {"economy_enhance_pity", "SELECT count(*) FROM economy_enhance_pity WHERE instance_id=" + rowId},
+      {"p3_dye", "SELECT count(*) FROM p3_dye WHERE instance=" + rowId},
+      {"character_item_enchants", "SELECT count(*) FROM character_item_enchants WHERE inventory_id=" + rowId},
+      {"solo_enhance_blessing", "SELECT count(*) FROM solo_enhance_blessing WHERE character_id=1 AND instance_id=" + rowId},
+      {"p12_item_jewel_sockets", "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=" + rowId},
+      {"p12_item_star_engrave", "SELECT count(*) FROM p12_item_star_engrave WHERE character_id=1 AND item_row_id=" + rowId},
+      {"p12_item_star_engrave_pieces", "SELECT count(*) FROM p12_item_star_engrave_pieces WHERE character_id=1 AND item_row_id=" + rowId},
+      {"p12_base_status_state", "SELECT count(*) FROM p12_base_status_state WHERE character_id=1 AND instance_id=" + rowId},
+      {"p12_dice_reforge_state", "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=1 AND instance_id=" + rowId},
+      {"p12_equipment_given_name", "SELECT count(*) FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=" + fullSerial}
+    };
+    for (String[] q : queries) {
+      long actual = scalar(db, q[1]);
+      need(actual == expected, label + ": table=" + q[0] + " expected=" + expected + " actual=" + actual);
     }
   }
 

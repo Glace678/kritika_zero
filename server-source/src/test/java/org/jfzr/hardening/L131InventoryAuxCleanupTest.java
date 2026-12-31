@@ -47,6 +47,7 @@ public final class L131InventoryAuxCleanupTest {
     verifyPartialDiscardPreservesAllTenAuxTables();
     verifyDeleteItemAuxRowsAndBatchSellCleanAllTenAuxTables();
     verifyMinimalSchemaSkipsMissingAuxTablesSafely();
+    verifyStockInventoryTransactionsFullAndPartialAuxCleanup();
     System.out.println("PASS L131InventoryAuxCleanupTest checks=" + checks);
   }
 
@@ -170,6 +171,62 @@ public final class L131InventoryAuxCleanupTest {
             discardRow, directRow) == 0L, "精简库已存在的 equipment_instance_status 行应清零");
         check(scalar(conn, "SELECT count(*) FROM p12_base_status_state WHERE instance_id IN (?,?)",
             discardRow, directRow) == 0L, "精简库已存在的 p12_base_status_state 行应清零");
+      }
+    } finally {
+      cleanupDir(dir);
+    }
+  }
+
+  private static void verifyStockInventoryTransactionsFullAndPartialAuxCleanup() throws Exception {
+    Path dir = Files.createTempDirectory("l131-stock-tx-cleanup-");
+    try (Database db = openTempDb(dir)) {
+      initCoreSchema(db);
+      initAllTenAuxTables(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE ItemInfo ADD COLUMN Grade TEXT DEFAULT 'COMMON'");
+        st.execute("ALTER TABLE ItemInfo ADD COLUMN ItemLevel INTEGER DEFAULT 1");
+        st.execute("ALTER TABLE ItemInfo ADD COLUMN BuyPrice INTEGER DEFAULT 0");
+        st.execute(
+            "CREATE TABLE p12_equipment_given_name("
+                + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, "
+                + "given_name TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0, "
+                + "PRIMARY KEY(character_id, item_serial))");
+        new P12WaveStateDao(db).ensureSchema(conn);
+      }
+      long fullRow = insertItem(db, 1L, 0, 0, 6001L, 1, "TestBlade", 1);
+      long partialRow = insertItem(db, 1L, 1, 0, 6002L, 2, "TestPotion", 5);
+      long siblingRow = insertItem(db, 1L, 0, 1, 6003L, 1, "TestBlade", 1);
+      seedAllTenAuxRows(db, 1L, fullRow);
+      seedAllTenAuxRows(db, 1L, partialRow);
+      seedAllTenAuxRows(db, 1L, siblingRow);
+      exec(db, "INSERT INTO p12_equipment_given_name VALUES (1,6001,'FullBlade',1000)");
+      exec(db, "INSERT INTO p12_equipment_given_name VALUES (1,6002,'PartialPotion',1000)");
+      exec(db, "INSERT INTO p12_equipment_given_name VALUES (1,6003,'SiblingBlade',1000)");
+
+      var stateDao = new P12WaveStateDao(db);
+      var result = P12StockSaveBridge.sellInventoryItemsAtomic(
+          stateDao,
+          1,
+          List.of(
+              new P12StockSaveBridge.SellItemRequest(0, 0, 1),
+              new P12StockSaveBridge.SellItemRequest(1, 0, 2)));
+      check(result.applied() && result.primaryId() == 1700L,
+          "StockInventoryTransactions 全格+部分扣减应成功并结算 1700 金币");
+
+      try (Connection conn = db.open()) {
+        check(scalar(conn, "SELECT count(*) FROM character_inventory WHERE id = ?", fullRow) == 0L,
+            "StockInventoryTransactions 全格扣减后主表行应已删除");
+        check(scalar(conn, "SELECT stack_count FROM character_inventory WHERE id = ?", partialRow) == 3L,
+            "StockInventoryTransactions 部分扣减后主表堆叠应为 3");
+        assertAllTenAuxCounts(conn, 1L, fullRow, 0L, "StockInventoryTransactions 全格扣减");
+        check(scalar(conn, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id = 1 AND item_serial = 6001") == 0L,
+            "StockInventoryTransactions 全格扣减应清理第 11 表 p12_equipment_given_name");
+        assertAllTenAuxCounts(conn, 1L, partialRow, 1L, "StockInventoryTransactions 部分扣减保留扩展表");
+        check(scalar(conn, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id = 1 AND item_serial = 6002") == 1L,
+            "StockInventoryTransactions 部分扣减应保留第 11 表 p12_equipment_given_name");
+        assertAllTenAuxCounts(conn, 1L, siblingRow, 1L, "StockInventoryTransactions 不影响同角色其他实例");
+        check(scalar(conn, "SELECT count(*) FROM p12_equipment_given_name WHERE character_id = 1 AND item_serial = 6003") == 1L,
+            "StockInventoryTransactions 不影响同角色其他实例 p12_equipment_given_name");
       }
     } finally {
       cleanupDir(dir);

@@ -50,6 +50,7 @@ public final class P12TownConvenienceBatchSellRegression {
     total += verifyCase2OnlineStockSyncDisabledRejectsFakeCount();
     total += verifyCase3InvalidInputsAndInsufficientStackAtomicRollback();
     total += verifyCase4MissingEnhancePityTableCompatibility();
+    total += verifyCase5SellEligibilityGuardBlocksForbiddenTabsAndLockedItems();
     System.out.println("PASS P12TownConvenienceBatchSellRegression checks=" + total);
   }
 
@@ -271,6 +272,63 @@ public final class P12TownConvenienceBatchSellRegression {
       Files.deleteIfExists(dir.resolve("minimal.db-wal"));
       Files.deleteIfExists(dir.resolve("minimal.db-shm"));
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static int verifyCase5SellEligibilityGuardBlocksForbiddenTabsAndLockedItems()
+      throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareFullBuyBackSchema(fx);
+      fx.exec("ALTER TABLE character_inventory ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0");
+      fx.exec("INSERT INTO inventory_tab_map(tab_value,code,scope) VALUES (8,'QUEST_TAB','ROLE'),(9,'PENDING','ROLE')");
+      fx.exec("INSERT INTO ItemInfo(row_id,Id,InventoryTab,SellPrice,CanSellTotheShop) VALUES "
+          + "(51,'QuestMetaItem','QUEST_TAB',200,'true'),(52,'PendingMetaItem','PENDING',200,'true')");
+      fx.insert(1, 1, 0, 8501L, 2, 5); // valid normal unlocked Potion x5
+      fx.insert(1, 8, 0, 8502L, 2, 1); // mapped QUEST_TAB
+      fx.insert(1, 9, 0, 8503L, 2, 1); // mapped PENDING
+      fx.insert(1, 4, 0, 8504L, 2, 1); // unmapped default tab=4
+      fx.insert(1, 1, 4, 8505L, 51, 1); // ItemInfo.InventoryTab=QUEST_TAB
+      fx.insert(1, 1, 5, 8506L, 52, 1); // ItemInfo.InventoryTab=PENDING
+      long lockedId = fx.insert(1, 0, 0, 8507L, 3, 1);
+      fx.exec("UPDATE ItemInfo SET SellPrice=1200, CanSellTotheShop='true' WHERE row_id=3");
+      fx.exec("UPDATE character_inventory SET is_locked=1 WHERE id=?", lockedId);
+
+      int vendorHash = ItemHash.of(VENDOR);
+      List<int[][]> forbiddenBatches = List.of(
+          new int[][] {{1, 0, 1}, {8, 0, 1}}, // mapped QUEST_TAB
+          new int[][] {{1, 0, 1}, {9, 0, 1}}, // mapped PENDING
+          new int[][] {{1, 0, 1}, {4, 0, 1}}, // default tab=4
+          new int[][] {{1, 0, 1}, {1, 4, 1}}, // ItemInfo.InventoryTab=QUEST_TAB
+          new int[][] {{1, 0, 1}, {1, 5, 1}}, // ItemInfo.InventoryTab=PENDING
+          new int[][] {{1, 0, 1}, {0, 0, 1}}  // is_locked=1
+      );
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = makeOnlineSession("case5", ch, 1);
+        ctx.sessions().claimAccountOwnership(online);
+        for (int[][] batch : forbiddenBatches) {
+          assertRejectedNoMutation(fx, ctx, ch, online, buildBatchSell(vendorHash, batch), 1_000_000L);
+        }
+        // Normal unlocked sellable item still succeeds
+        drainPackets(ch);
+        fx.check(
+            P12WaveRouter.tryHandle(
+                ctx,
+                online,
+                LedgerFixture.signed(
+                    P12InventoryTransformService.OP_SHOP_SELL_ITEMS,
+                    buildBatchSell(vendorHash, new int[][] {{1, 0, 1}}))),
+            "unlocked normal item 0xFA1F batch sell must succeed");
+        fx.wallet(1, 1_000_250L, 10_000L);
+        fx.check(
+            fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=0") == 4,
+            "unlocked normal item stack reduced from 5 to 4");
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
     }
   }
 
