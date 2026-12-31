@@ -6,8 +6,12 @@
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import io.netty.channel.embedded.EmbeddedChannel;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import org.slf4j.LoggerFactory;
 import io.netty.buffer.ByteBuf;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -107,6 +111,7 @@ public final class PhaseASecurityRegression {
       testCombatCheatFlags(db);
       testAdminDbConsoleSqli(db);
       testAdminDbConsoleFileIo(db);
+      testAdminDbConsoleBlobBoundsAndErrorAudit();
       testSwitchChannelClaimAndBanCheck(db, dbPath);
 
       testAccountSessionExclusivity(dir);
@@ -912,6 +917,163 @@ public final class PhaseASecurityRegression {
         for (Path p : paths) {
           Files.deleteIfExists(p);
         }
+      }
+    }
+  }
+
+  private static void testAdminDbConsoleBlobBoundsAndErrorAudit() throws Exception {
+    Path workDir = Files.createTempDirectory("admin-db-console-bounds-");
+    Path dbPath = workDir.resolve("bounds.db");
+    try (Database db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+                + " name TEXT NOT NULL)");
+        st.execute("CREATE TABLE feature_state(k TEXT PRIMARY KEY, v TEXT, bin_col BLOB)");
+
+        byte[] largeBlob = new byte[32_768];
+        Arrays.fill(largeBlob, (byte) 0x41);
+        byte[] tailMarker = "BLOB_END_SENTINEL".getBytes(StandardCharsets.UTF_8);
+        System.arraycopy(tailMarker, 0, largeBlob, largeBlob.length - tailMarker.length, tailMarker.length);
+
+        try (PreparedStatement ins =
+            conn.prepareStatement("INSERT INTO feature_state(k,v,bin_col) VALUES(?,?,?)")) {
+          ins.setString(1, "blob_large");
+          ins.setString(2, "BlobHero");
+          ins.setBytes(3, largeBlob);
+          ins.executeUpdate();
+
+          ins.setString(1, "blob_empty");
+          ins.setString(2, "EmptyBlobHero");
+          ins.setBytes(3, new byte[0]);
+          ins.executeUpdate();
+
+          ins.setString(1, "blob_null");
+          ins.setString(2, "NullBlobHero");
+          ins.setObject(3, null);
+          ins.executeUpdate();
+
+          ins.setString(1, "blob_text");
+          ins.setString(2, "TextInBlobHero");
+          ins.setString(3, "plain_text_in_blob_col");
+          ins.executeUpdate();
+
+          ins.setString(1, "ctrl_row");
+          ins.setString(2, "line1\r\nline2\tline3");
+          ins.setObject(3, null);
+          ins.executeUpdate();
+
+          // 508 'a' + 2-char surrogate pair emoji + extra tail -> must not split surrogate pair at MAX_CELL_CHARS - 3.
+          String surrogateLong = "a".repeat(AdminDbConsole.MAX_CELL_CHARS - 4) + "\uD83D\uDE80" + "TAIL_SENTINEL";
+          ins.setString(1, "surrogate_row");
+          ins.setString(2, surrogateLong);
+          ins.setObject(3, null);
+          ins.executeUpdate();
+
+          String wideUtf8Value = "汉".repeat(AdminDbConsole.MAX_CELL_CHARS + 50);
+          for (int i = 0; i < 200; i++) {
+            ins.setString(1, String.format("wide_%03d", i));
+            ins.setString(2, wideUtf8Value);
+            ins.setObject(3, null);
+            ins.executeUpdate();
+          }
+        }
+      }
+
+      // 1. BLOB column placeholder, zero-byte BLOB, NULL, and dynamic-typed text in BLOB column.
+      String blobOut =
+          AdminDbConsole.execute(db, "SELECT k, v, bin_col FROM feature_state WHERE k = 'blob_large' LIMIT 5");
+      check(blobOut.contains("bin_col=<binary omitted>"), "32 KiB BLOB formatted as <binary omitted>");
+      check(!blobOut.contains("BLOB_END_SENTINEL"), "32 KiB BLOB raw bytes not leaked");
+      check(blobOut.endsWith("OK rows=1\n"), "BLOB query preserves OK rows=1 footer");
+
+      String emptyBlobOut =
+          AdminDbConsole.execute(db, "SELECT k, bin_col FROM feature_state WHERE k = 'blob_empty' LIMIT 5");
+      check(emptyBlobOut.contains("bin_col=<binary omitted>"), "zero-byte BLOB formatted as <binary omitted>");
+
+      String nullBlobOut =
+          AdminDbConsole.execute(db, "SELECT k, bin_col FROM feature_state WHERE k = 'blob_null' LIMIT 5");
+      check(nullBlobOut.contains("bin_col=null"), "NULL in BLOB column formatted as null");
+
+      String textBlobOut =
+          AdminDbConsole.execute(db, "SELECT k, bin_col FROM feature_state WHERE k = 'blob_text' LIMIT 5");
+      check(
+          textBlobOut.contains("bin_col=plain_text_in_blob_col"),
+          "SQLite dynamic TEXT in BLOB column not misclassified as BLOB");
+
+      // 2. Control character sanitization and surrogate-safe MAX_CELL_CHARS truncation.
+      String ctrlOut =
+          AdminDbConsole.execute(db, "SELECT k, v FROM feature_state WHERE k = 'ctrl_row' LIMIT 5");
+      check(ctrlOut.contains("v=line1  line2 line3"), "control chars replaced with spaces");
+      check(ctrlOut.split("\n").length == 2, "control chars do not break single-row output format");
+
+      String surrogateOut =
+          AdminDbConsole.execute(db, "SELECT k, v FROM feature_state WHERE k = 'surrogate_row' LIMIT 5");
+      check(surrogateOut.contains("a".repeat(AdminDbConsole.MAX_CELL_CHARS - 4) + "..."),
+          "over-limit surrogate-boundary cell truncated cleanly with ellipsis");
+      check(surrogateOut.contains("OK rows=1 truncated=true\n"), "surrogate truncation sets truncated=true");
+      check(!surrogateOut.contains("TAIL_SENTINEL"), "truncated tail not emitted");
+      String surrogateValueLine = surrogateOut.split("\n")[0];
+      for (int i = 0; i < surrogateValueLine.length(); i++) {
+        char ch = surrogateValueLine.charAt(i);
+        check(!Character.isHighSurrogate(ch), "no orphan high surrogate after MAX_CELL_CHARS truncation");
+        check(!Character.isLowSurrogate(ch), "no orphan low surrogate after MAX_CELL_CHARS truncation");
+      }
+
+      // 3. Total output UTF-8 byte limit (MAX_OUTPUT_BYTES) with OK rows=... truncated=true footer.
+      String wideOut = AdminDbConsole.execute(db, "SELECT k, v FROM feature_state LIMIT 200");
+      int totalBytes = wideOut.getBytes(StandardCharsets.UTF_8).length;
+      check(totalBytes > 0 && totalBytes <= AdminDbConsole.MAX_OUTPUT_BYTES,
+          "emitted UTF-8 output stays within MAX_OUTPUT_BYTES, got " + totalBytes);
+      check(wideOut.length() <= AdminDbConsole.MAX_OUTPUT_CHARS,
+          "emitted output stays within MAX_OUTPUT_CHARS, got " + wideOut.length());
+      String[] wideLines = wideOut.split("\n");
+      int emittedLines = wideLines.length - 1;
+      check(emittedLines > 0 && emittedLines < 200,
+          "oversized multi-row UTF-8 output truncated before 200 rows, got " + emittedLines);
+      check(
+          wideOut.endsWith("OK rows=" + emittedLines + " truncated=true\n"),
+          "truncated UTF-8 output preserves OK rows=" + emittedLines + " truncated=true footer");
+    }
+
+    // 4. SQL exception audit logging.
+    Path closedDbPath = workDir.resolve("closed.db");
+    Database closedDb = new Database(closedDbPath.toString());
+    closedDb.close();
+
+    Logger consoleLogger = (Logger) LoggerFactory.getLogger(AdminDbConsole.class);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    consoleLogger.addAppender(appender);
+    try {
+      boolean threwSql = false;
+      try {
+        AdminDbConsole.execute(closedDb, "SELECT id FROM game_character LIMIT 1");
+      } catch (SQLException expected) {
+        threwSql = true;
+      }
+      check(threwSql, "closed DB query still propagates SQLException");
+      boolean foundErrorAudit =
+          appender.list.stream()
+              .map(ILoggingEvent::getFormattedMessage)
+              .anyMatch(
+                  msg ->
+                      msg.contains("[admin-audit]")
+                          && msg.contains("source=direct")
+                          && msg.contains("status=ERROR")
+                          && msg.contains("table=game_character")
+                          && msg.contains("error=SQLException"));
+      check(foundErrorAudit, "SQLException emits [admin-audit] status=ERROR log");
+    } finally {
+      consoleLogger.detachAppender(appender);
+      appender.stop();
+    }
+
+    try (Stream<Path> walk = Files.walk(workDir)) {
+      List<Path> paths = walk.sorted((a, b) -> b.compareTo(a)).toList();
+      for (Path p : paths) {
+        Files.deleteIfExists(p);
       }
     }
   }

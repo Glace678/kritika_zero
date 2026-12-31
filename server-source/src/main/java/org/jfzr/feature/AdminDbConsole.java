@@ -50,6 +50,7 @@ public final class AdminDbConsole {
   public static final int MAX_SELECTED_COLUMNS = 32;
   public static final int MAX_CELL_CHARS = 512;
   public static final int MAX_OUTPUT_CHARS = 262_144;
+  public static final int MAX_OUTPUT_BYTES = 262_144;
   public static final int QUERY_TIMEOUT_SECONDS = 5;
   private static final String BINARY_PLACEHOLDER = "<binary omitted>";
   private static final int TRUNCATED_FOOTER_RESERVE = 32;
@@ -301,14 +302,19 @@ public final class AdminDbConsole {
       int columnCount = metadata.getColumnCount();
       boolean truncated = false;
       int index = 0;
+      int totalBytes = 0;
       while (index < MAX_ROWS && currentRows.next()) {
         StringBuilder rowBuilder = new StringBuilder();
         boolean rowCellTruncated = formatRow(currentRows, metadata, columnCount, rowBuilder);
-        if (textBuilder.length() + rowBuilder.length() + TRUNCATED_FOOTER_RESERVE > MAX_OUTPUT_CHARS) {
+        String rowLine = rowBuilder.toString();
+        int rowBytes = rowLine.getBytes(StandardCharsets.UTF_8).length;
+        if (textBuilder.length() + rowLine.length() + TRUNCATED_FOOTER_RESERVE > MAX_OUTPUT_CHARS
+            || totalBytes + rowBytes + TRUNCATED_FOOTER_RESERVE > MAX_OUTPUT_BYTES) {
           truncated = true;
           break;
         }
-        textBuilder.append(rowBuilder);
+        textBuilder.append(rowLine);
+        totalBytes += rowBytes;
         truncated = truncated || rowCellTruncated;
         index++;
       }
@@ -330,28 +336,49 @@ public final class AdminDbConsole {
         rowBuilder.append(" | ");
       }
       rowBuilder.append(metadata.getColumnLabel(col)).append('=');
-      String value = formatCellValue(currentRows, metadata, col);
-      if (value.length() > MAX_CELL_CHARS) {
-        rowBuilder.append(value, 0, MAX_CELL_CHARS - 3).append("...");
+      if (appendCellValue(currentRows, metadata, col, rowBuilder)) {
         cellTruncated = true;
-      } else {
-        rowBuilder.append(value);
       }
     }
     rowBuilder.append('\n');
     return cellTruncated;
   }
 
-  private static String formatCellValue(
-      ResultSet currentRows, ResultSetMetaData metadata, int col) throws SQLException {
-    if (isBinaryType(metadata.getColumnType(col))) {
-      return BINARY_PLACEHOLDER;
-    }
+  private static boolean appendCellValue(
+      ResultSet currentRows, ResultSetMetaData metadata, int col, StringBuilder rowBuilder)
+      throws SQLException {
     Object value = currentRows.getObject(col);
-    if (value instanceof byte[]) {
-      return BINARY_PLACEHOLDER;
+    if (value == null) {
+      rowBuilder.append("null");
+      return false;
     }
-    return value == null ? "null" : value.toString();
+    if (value instanceof byte[]) {
+      rowBuilder.append(BINARY_PLACEHOLDER);
+      return false;
+    }
+    if (isBinaryType(metadata.getColumnType(col))
+        && !(value instanceof CharSequence)
+        && !(value instanceof Number)) {
+      rowBuilder.append(BINARY_PLACEHOLDER);
+      return false;
+    }
+    return appendSanitizedText(value.toString(), rowBuilder);
+  }
+
+  private static boolean appendSanitizedText(String text, StringBuilder rowBuilder) {
+    boolean truncated = text.length() > MAX_CELL_CHARS;
+    int limit = truncated ? MAX_CELL_CHARS - 3 : text.length();
+    if (truncated && limit > 0 && Character.isHighSurrogate(text.charAt(limit - 1))) {
+      limit--;
+    }
+    for (int i = 0; i < limit; i++) {
+      char ch = text.charAt(i);
+      rowBuilder.append(Character.isISOControl(ch) ? ' ' : ch);
+    }
+    if (truncated) {
+      rowBuilder.append("...");
+    }
+    return truncated;
   }
 
   private static boolean isBinaryType(int sqlType) {
@@ -396,6 +423,14 @@ public final class AdminDbConsole {
         log.info("[admin-audit] source={} operator={} status=OK table={} columns=[{}] rows={}",
             source, operator, query.table(), formatColumnSummary(query, validColumns), rowCount);
       }
+    } catch (SQLException failure) {
+      log.info(
+          "[admin-audit] source={} operator={} status=ERROR table={} error={}",
+          source,
+          operator,
+          query.table(),
+          failure.getClass().getSimpleName());
+      throw failure;
     }
     return out.toString();
   }
