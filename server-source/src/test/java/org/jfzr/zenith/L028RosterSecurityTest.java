@@ -61,6 +61,8 @@ public final class L028RosterSecurityTest {
       verifyFairPlayAccountBans(tempDir, svc);
       verifyFairPlayCharacterBans(tempDir, svc);
       verifyNonPositiveLevelRejected(tempDir, svc);
+      verifyOverCapCompanionLevelRejected(tempDir, svc);
+      verifyInvalidLeaderLevelRejected(tempDir, svc);
       verifyTableUniqueConstraintAndAtomicRollback(tempDir, svc);
       verifyLoadSquadDedupCapDirtyRoleAndSelfGuard(tempDir, svc);
       verifyReadOnlyZeroDdlAndPragma(tempDir, svc);
@@ -337,6 +339,130 @@ public final class L028RosterSecurityTest {
           "loadSquad must skip level <= 0 companions, got " + loadedIds);
     }
     System.out.println("[PASS] level <= 0 rejection across list/save/load");
+  }
+
+  private static void verifyOverCapCompanionLevelRejected(Path dir, AltSquadCompanionService svc)
+      throws Exception {
+    String url = "jdbc:sqlite:" + dir.resolve("over_cap_companion.db").toAbsolutePath();
+    try (Connection conn = DriverManager.getConnection(url);
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character ("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, "
+              + "level INTEGER NOT NULL, class_id INTEGER NOT NULL, delete_at TEXT)");
+      st.execute(
+          "INSERT INTO game_character VALUES "
+              + "(101, 10, 'Main', 70, 1, NULL),"
+              + "(102, 10, 'ValidMax', 70, 2, NULL),"
+              + "(103, 10, 'Over71', 71, 3, NULL),"
+              + "(104, 10, 'Over99999', 99999, 4, NULL)");
+
+      List<Long> eligibleIds =
+          svc.listEligibleCompanions(conn, 10L, 101L).stream()
+              .map(CompanionMember::characterId)
+              .toList();
+      check(
+          eligibleIds.equals(List.of(102L)),
+          "listEligibleCompanions 必须过滤超过 MAX_COMPANION_LEVEL 的小号, got " + eligibleIds);
+
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.saveSquad(conn, 10L, 101L, List.of(103L), List.of(TacticalRole.ROLE_ATTACKER_NEAR)),
+          "level=71 小号必须被 saveSquad 拒绝");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.saveSquad(conn, 10L, 101L, List.of(104L), List.of(TacticalRole.ROLE_ATTACKER_NEAR)),
+          "level=99999 小号必须被 saveSquad 拒绝");
+
+      // 合法小号入队后若数据库被异常篡改为 level=99999：loadSquad/computeSquadBonus 平滑过滤，triggerAssist 拒绝
+      svc.saveSquad(conn, 10L, 101L, List.of(102L), List.of(TacticalRole.ROLE_ATTACKER_NEAR));
+      st.execute("UPDATE game_character SET level = 99999 WHERE id = 102");
+      check(
+          svc.loadSquad(conn, 10L, 101L).isEmpty(),
+          "loadSquad 必须平滑过滤被篡改为 level=99999 的存量小号");
+      check(
+          svc.computeSquadBonus(conn, 10L, 101L).activeCompanions() == 0,
+          "computeSquadBonus 对 level=99999 存量小号必须返回 activeCompanions=0");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(conn, 10L, 101L, 102L, ActionDecision.SYNERGY_BURST, 1_000L, 5_000L),
+          "triggerAssist 必须拒绝 level=99999 的小号");
+    }
+    System.out.println("[PASS] over-cap companion (71/99999) filtered in list/load and rejected in save/trigger");
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void verifyInvalidLeaderLevelRejected(Path dir, AltSquadCompanionService svc)
+      throws Exception {
+    String url = "jdbc:sqlite:" + dir.resolve("invalid_leader_level.db").toAbsolutePath();
+    try (Connection conn = DriverManager.getConnection(url);
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character ("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, "
+              + "level INTEGER NOT NULL, class_id INTEGER NOT NULL, delete_at TEXT)");
+      st.execute(
+          "INSERT INTO game_character VALUES "
+              + "(101, 10, 'MainLv1', 1, 1, NULL),"
+              + "(102, 10, 'ValidAlt', 70, 2, NULL),"
+              + "(103, 10, 'ZeroLeader', 0, 1, NULL),"
+              + "(104, 10, 'NegLeader', -5, 1, NULL),"
+              + "(105, 10, 'OverLeader', 99999, 1, NULL)");
+
+      // 合法 1 级主号全链路可用
+      check(
+          svc.saveSquad(conn, 10L, 101L, List.of(102L), List.of(TacticalRole.ROLE_SUPPORTER)).size() == 1,
+          "level=1 合法主号应允许保存编队");
+      check(
+          svc.triggerAssist(conn, 10L, 101L, 102L, ActionDecision.BASIC_COMBO, 1_000L, 5_000L)
+                  .nextReadyAtMs()
+              == 6_000L,
+          "level=1 合法主号应允许触发助战");
+
+      // level=0 / -5 / 99999 主号必须在全部读写与触发入口被拒绝
+      for (long badLeaderId : new long[] {103L, 104L, 105L}) {
+        checkThrows(
+            IllegalArgumentException.class,
+            () -> svc.listEligibleCompanions(conn, 10L, badLeaderId),
+            "异常等级主号必须被 listEligibleCompanions 拒绝: " + badLeaderId);
+        checkThrows(
+            IllegalArgumentException.class,
+            () -> svc.saveSquad(conn, 10L, badLeaderId, List.of(102L), List.of(TacticalRole.ROLE_SUPPORTER)),
+            "异常等级主号必须被 saveSquad 拒绝: " + badLeaderId);
+        checkThrows(
+            IllegalArgumentException.class,
+            () -> svc.loadSquad(conn, 10L, badLeaderId),
+            "异常等级主号必须被 loadSquad 拒绝: " + badLeaderId);
+        checkThrows(
+            IllegalArgumentException.class,
+            () -> svc.clearSquad(conn, 10L, badLeaderId),
+            "异常等级主号必须被 clearSquad 拒绝: " + badLeaderId);
+        checkThrows(
+            IllegalArgumentException.class,
+            () -> svc.triggerAssist(conn, 10L, badLeaderId, 102L, ActionDecision.BASIC_COMBO, 10_000L, 5_000L),
+            "异常等级主号必须被 triggerAssist 拒绝: " + badLeaderId);
+        checkThrows(
+            IllegalArgumentException.class,
+            () -> svc.remainingCooldownMs(conn, 10L, badLeaderId, 102L, 10_000L),
+            "异常等级主号必须被 5 参 remainingCooldownMs 拒绝: " + badLeaderId);
+        checkThrows(
+            IllegalArgumentException.class,
+            () -> svc.remainingCooldownMs(conn, badLeaderId, 102L, 10_000L),
+            "异常等级主号必须被 4 参 remainingCooldownMs 拒绝: " + badLeaderId);
+      }
+
+      // 合法主号保存编队后若主号等级被篡改为 0，后续 loadSquad 与 triggerAssist 同样拒绝
+      st.execute("UPDATE game_character SET level = 0 WHERE id = 101");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.loadSquad(conn, 10L, 101L),
+          "等级变为 0 的主号必须被 loadSquad 拒绝");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(conn, 10L, 101L, 102L, ActionDecision.BASIC_COMBO, 20_000L, 5_000L),
+          "等级变为 0 的主号必须被 triggerAssist 拒绝");
+    }
+    System.out.println("[PASS] invalid leader level (0/-5/99999) rejected across all squad APIs");
   }
 
   private static void verifyTableUniqueConstraintAndAtomicRollback(

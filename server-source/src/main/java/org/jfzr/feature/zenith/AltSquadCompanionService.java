@@ -158,13 +158,14 @@ public final class AltSquadCompanionService {
     CharacterSchema schema = inspectCharacterSchema(conn);
     requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
     String sql = "SELECT id, name, level, " + schema.classColumn()
-        + " FROM game_character WHERE account_id = ? AND id <> ? AND level > 0"
+        + " FROM game_character WHERE account_id = ? AND id <> ? AND level > 0 AND level <= ?"
         + activeFilterClause(schema)
         + " ORDER BY id ASC";
     List<CompanionMember> out = new ArrayList<>();
     try (var ps = conn.prepareStatement(sql)) {
       ps.setLong(1, accountId);
       ps.setLong(2, leaderId);
+      ps.setInt(3, MAX_COMPANION_LEVEL);
       try (var rs = ps.executeQuery()) {
         while (rs.next()) {
           long companionId = rs.getLong(1);
@@ -658,9 +659,11 @@ public final class AltSquadCompanionService {
   private long requireActiveCharacterAccountId(
       Connection conn, CharacterSchema schema, long characterId, String label)
       throws SQLException {
-    String sql = "SELECT account_id FROM game_character WHERE id = ?" + schema.activeClause();
+    String sql = "SELECT account_id FROM game_character WHERE id = ? AND level > 0 AND level <= ?"
+        + schema.activeClause();
     try (var ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
+      ps.setInt(2, MAX_COMPANION_LEVEL);
       try (var rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new IllegalArgumentException(label + " does not exist or is inactive: " + characterId);
@@ -702,11 +705,12 @@ public final class AltSquadCompanionService {
     if (isCharacterBanned(conn, characterId)) {
       throw new IllegalArgumentException(label + " is banned: " + characterId);
     }
-    String sql = "SELECT 1 FROM game_character WHERE id = ? AND account_id = ?"
+    String sql = "SELECT 1 FROM game_character WHERE id = ? AND account_id = ? AND level > 0 AND level <= ?"
         + activeFilterClause(schema);
     try (var ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, accountId);
+      ps.setInt(3, MAX_COMPANION_LEVEL);
       try (var rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new IllegalArgumentException(label + " does not belong to same account: " + characterId);
@@ -732,11 +736,12 @@ public final class AltSquadCompanionService {
       return null;
     }
     String sql = "SELECT id, name, level, " + schema.classColumn()
-        + " FROM game_character WHERE id = ? AND account_id = ? AND level > 0"
+        + " FROM game_character WHERE id = ? AND account_id = ? AND level > 0 AND level <= ?"
         + activeFilterClause(schema);
     try (var ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, accountId);
+      ps.setInt(3, MAX_COMPANION_LEVEL);
       try (var rs = ps.executeQuery()) {
         if (!rs.next()) {
           return null;
