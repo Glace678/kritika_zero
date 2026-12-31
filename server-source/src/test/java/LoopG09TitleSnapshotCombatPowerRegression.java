@@ -3,6 +3,7 @@
 // 【线程模型与不变量】单线程隔离临时库，不修改生产存档，结束后自动清理临时目录。
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建后用 javac + java 直接执行，全项 PASS 方可交付。
 
+import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,13 +22,20 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
+import org.jfzr.data.dao.VipEffectsDao;
 import org.jfzr.feature.Phase3Gear;
 import org.jfzr.feature.TitleSelection;
+import org.jfzr.game.GameContext;
 import org.jfzr.game.StageCombatPowerCalculator;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RolePartialNativeCodec;
 import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.protocol.RoleSnapshotProjector;
@@ -1264,6 +1272,328 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     return summaryRef.get();
   }
 
+  private static ServerConfig buildTestConfig(Path dbPath, Path resDir, SoloBalance solo) {
+    ServerConfig base = ServerConfig.load();
+    return new ServerConfig(
+        base.bindAddress(),
+        base.worldStatusPort(),
+        base.gatewayPort(),
+        base.gamePort(),
+        dbPath.toString(),
+        resDir.toAbsolutePath().toString(),
+        base.frameMode(),
+        base.frameDumpLimit(),
+        base.worldName(),
+        base.worldStatusText(),
+        base.advertiseHost(),
+        base.logLevel(),
+        base.worldStatusReplyEnabled(),
+        base.worldStatusReplyOp(),
+        base.handshakeReplyEnabled(),
+        base.loginBatchReplayEnabled(),
+        base.loginBatchReplyIndices(),
+        base.autoAdvanceEnabled(),
+        base.autoAdvanceSec(),
+        base.roleListFrom(),
+        base.roleListTo(),
+        base.keepAliveSec(),
+        base.keepAliveEnabled(),
+        base.worldStatusPushHex(),
+        solo);
+  }
+
+  private static GameContext createTestGameContext(ServerConfig config, Database db)
+      throws Exception {
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static void writeMinimalFormulaFixtures(Path resRoot, int baseAttackPower)
+      throws Exception {
+    Path formulaDir = Files.createDirectories(resRoot.resolve("Common/Script/Formula"));
+    Files.writeString(
+        formulaDir.resolve("PlayerStatus.lua"),
+        "PlayerStatus[\"WARRIOR\"][\"MaxHp\"].Basis = 100;\n"
+            + "PlayerStatus[\"WARRIOR\"][\"MaxHp\"].Increment = 10;\n"
+            + "PlayerStatus[\"WARRIOR\"][\"AttackPower\"].Basis = "
+            + baseAttackPower
+            + ";\n"
+            + "PlayerStatus[\"WARRIOR\"][\"AttackPower\"].Increment = 0;\n"
+            + "PlayerStatus[\"WARRIOR\"][\"AttackSpeed\"].Basis = 1;\n"
+            + "PlayerStatus[\"WARRIOR\"][\"AttackSpeed\"].Increment = 0;\n"
+            + "PlayerStatus[\"WARRIOR\"][\"Strength\"].Basis = 20;\n"
+            + "PlayerStatus[\"WARRIOR\"][\"Strength\"].Increment = 0;\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        formulaDir.resolve("UpdateStatus.lua"),
+        "local hasFloatStatusList = { \"AttackPower\", \"AttackSpeed\", \"Strength\", \"CriticalRating\" }\n"
+            + "function CommonStatusInit(actor)\n"
+            + "actor:SetFloat(\"AttackPower\", "
+            + baseAttackPower
+            + ");\n"
+            + "actor:SetFloat(\"AttackSpeed\", 1.0);\n"
+            + "end\n"
+            + "function CalculatePlayerStatus(actor)\n"
+            + "actor:SetFloat(\"AttackPower\", "
+            + baseAttackPower
+            + ");\n"
+            + "end\n",
+        StandardCharsets.UTF_8);
+  }
+
+  private static void seedCombatPowerContextDb(Database db, long futureExpiry) throws Exception {
+    db.applySchema();
+    for (String sql :
+        List.of(
+            "CREATE TABLE IF NOT EXISTS p3_status_revision("
+                + "character_id INTEGER PRIMARY KEY REFERENCES game_character(id) ON DELETE CASCADE,"
+                + "revision INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS quest_title_definition("
+                + "title_id TEXT PRIMARY KEY, definition_xml TEXT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS character_quest_title("
+                + "oid INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "character_id INTEGER NOT NULL,"
+                + "title_id TEXT NOT NULL,"
+                + "source_quest TEXT NOT NULL,"
+                + "UNIQUE(character_id, title_id))",
+            "CREATE TABLE IF NOT EXISTS p4_selected_title("
+                + "character_id INTEGER NOT NULL,"
+                + "slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 4),"
+                + "oid INTEGER NOT NULL REFERENCES character_quest_title(oid) ON DELETE CASCADE,"
+                + "PRIMARY KEY(character_id, slot),"
+                + "UNIQUE(character_id, oid))",
+            "CREATE TRIGGER IF NOT EXISTS p4_rev_title_DELETE AFTER DELETE ON p4_selected_title"
+                + " BEGIN INSERT INTO p3_status_revision SELECT old.character_id,1"
+                + " WHERE EXISTS(SELECT 1 FROM game_character WHERE id=old.character_id)"
+                + " ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END",
+            "CREATE TRIGGER IF NOT EXISTS p4_rev_title_INSERT AFTER INSERT ON p4_selected_title"
+                + " BEGIN INSERT INTO p3_status_revision SELECT new.character_id,1"
+                + " WHERE EXISTS(SELECT 1 FROM game_character WHERE id=new.character_id)"
+                + " ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END",
+            "CREATE TABLE IF NOT EXISTS TitleSubGroupInfo(row_id INT, Id TEXT, TitleList TEXT, src_file TEXT)",
+            "CREATE TABLE IF NOT EXISTS TitleGroupInfo(row_id INT, Id TEXT, TitleSubGroupList TEXT, src_file TEXT)",
+            "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT, BaseStatusId TEXT)",
+            "CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)",
+            "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER,"
+                + "item_id TEXT, stack_count INTEGER, equipped INTEGER DEFAULT 0, tab INTEGER DEFAULT 0,"
+                + "slot_index INTEGER DEFAULT 0, expire_time TEXT DEFAULT '', item_row_id INTEGER DEFAULT 0,"
+                + "item_serial INTEGER DEFAULT 0, item_serial_hi INTEGER DEFAULT 0, grade INTEGER DEFAULT 0,"
+                + "durability INTEGER DEFAULT 0, enhance_level INTEGER DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER, slot TEXT, equip_id INTEGER, instance_id INTEGER)",
+            "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER, status_key TEXT, value INTEGER)",
+            "CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER, membership_expire TEXT, vip_point INTEGER)",
+            "CREATE TABLE IF NOT EXISTS vip_effect_status(status_key TEXT, status_value REAL, vip_step TEXT, step_level INTEGER)",
+            "CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)",
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)")) {
+      exec(db, sql);
+    }
+    try (Connection conn = db.open()) {
+      QuestAuxiliaryDao.ensureExtSchema(conn);
+    }
+    exec(
+        db,
+        "INSERT OR REPLACE INTO stage_combat_power_setting VALUES"
+            + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
+            + "('primary_step_bonus',0.03),('attack_factor',1.0),"
+            + "('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
+            + "('critical_Min',0.0),('critical_Max',6.0)");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO stage_combat_power_critical_requirement VALUES(1,1000.0),(60,1800.0)");
+    exec(db, "INSERT OR REPLACE INTO ClassInfo VALUES(1, 1, 'WARRIOR', 'Strength')");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO DefaultStatusData VALUES"
+            + "(1,'AttackPower','Float',''),(2,'MaxHp','Int64',''),"
+            + "(3,'AttackSpeed','Float',''),(4,'Strength','Float',''),"
+            + "(5,'CriticalRating','Float','')");
+    exec(db, "INSERT OR REPLACE INTO account(id, login, password_hash) VALUES(1, 'g09_user', 'x')");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO game_character(id, account_id, slot_index, name, class_id, level, exp, gold)"
+            + " VALUES(1, 1, 0, 'G09Hero', 1, 60, 0, 1000)");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO TitleSubGroupInfo VALUES(1,'SG_1','Title_Perm|Title_Timed','Title/TitleSubGroupInfo_CN.xml')");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO TitleGroupInfo VALUES(1,'G_1','SG_1','Title/TitleGroupInfo_CN.xml')");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO quest_title_definition VALUES('Title_Perm',"
+            + "'<item><Status type=\"associative_array\">"
+            + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"120\"/></item>"
+            + "</Status></item>')");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO quest_title_definition VALUES('Title_Timed',"
+            + "'<item><PeriodOption><Days value=\"3\"/>"
+            + "<Status type=\"associative_array\">"
+            + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"800\"/></item>"
+            + "<item type=\"pair\"><key value=\"CriticalRating\"/><value value=\"400\"/></item>"
+            + "</Status></PeriodOption>"
+            + "<Status type=\"associative_array\">"
+            + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"200\"/></item>"
+            + "</Status></item>')");
+    exec(
+        db,
+        "INSERT INTO character_quest_title(character_id, title_id, source_quest) VALUES"
+            + "(1, 'Title_Perm', 'Q1'), (1, 'Title_Timed', 'Q2')");
+    exec(
+        db,
+        "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
+            + " VALUES(1, 'Title_Timed', '', "
+            + futureExpiry
+            + ")");
+  }
+
+  private static RoleBusinessFrames.Snapshot snapshotWithVillageDps(
+      CharacterDao.Character character, Object villageDps) {
+    Map<String, Object> dynamic = new LinkedHashMap<>();
+    if (villageDps != null) {
+      dynamic.put("VillageDps", villageDps);
+      if (villageDps instanceof Number num && Double.isFinite(num.doubleValue())) {
+        dynamic.put("MaxVillageDps", Math.max(0L, num.longValue()));
+      }
+    }
+    return new RoleBusinessFrames.Snapshot(
+        "g09_user",
+        character,
+        new EquipmentSnapshot(character.id(), List.of(), "equip-0", Map.of()),
+        "WARRIOR",
+        "",
+        "",
+        1001L,
+        Map.of(),
+        java.util.Collections.unmodifiableMap(dynamic),
+        Map.of(),
+        Map.of(),
+        List.of(),
+        List.of(),
+        Map.of(),
+        new VipEffectsDao.Active(0, "", false, Map.of()));
+  }
+
+  private static void testSharedSnapshotCombatPowerAfterTitleExpiry(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("shared-snapshot-cp.db");
+    Path resDir = tempDir.resolve("shared-snapshot-res");
+    writeMinimalFormulaFixtures(resDir, 1000);
+    long now = Instant.now().getEpochSecond();
+    long futureExpiry = now + 3600L;
+    var character =
+        new CharacterDao.Character(
+            1L, 1L, 0, "G09Hero", 1, 60, 0L, 1000L, 0L, new int[0], new int[0]);
+
+    try (Database db = openSoloDb(dbPath)) {
+      seedCombatPowerContextDb(db, futureExpiry);
+      TitleSelection.setAt(db, 1L, 0, "Title_Perm", now);
+      TitleSelection.setAt(db, 1L, 1, "Title_Timed", now);
+      ServerConfig cfg = buildTestConfig(dbPath, resDir, db.solo());
+      GameContext ctx = createTestGameContext(cfg, db);
+      try {
+        long beforeExpiryDps = RoleSnapshotProjector.combatPower(ctx, null, character);
+        check(beforeExpiryDps > 0L, "active timed title combat power must be positive");
+        // 构造携带过期前 VillageDps 的共享不可变快照，模拟进城/换区帧序列复用同一 view.role。
+        RoleBusinessFrames.Snapshot sharedSnapshot =
+            snapshotWithVillageDps(character, beforeExpiryDps);
+
+        // 场景 A：称号到期后依次调用 enrichDynamicInfo（模拟 15724）与 combatPower（模拟 5132/0x140C）。
+        exec(
+            db,
+            "UPDATE character_quest_title_meta SET expires_at="
+                + (now - 60L)
+                + " WHERE character_id=1 AND title_id='Title_Timed'");
+        Map<String, Object> dynamic15724 =
+            RoleSnapshotProjector.enrichDynamicInfo(ctx, sharedSnapshot);
+        long dps15724 = ((Number) dynamic15724.get("VillageDps")).longValue();
+        long dps5132 = RoleSnapshotProjector.combatPower(ctx, sharedSnapshot, character);
+        long dpsRepeat = RoleSnapshotProjector.combatPower(ctx, sharedSnapshot, character);
+        check(
+            dps15724 > 0L && dps15724 < beforeExpiryDps,
+            "15724 enrichDynamicInfo must drop below pre-expiry combat power, before="
+                + beforeExpiryDps
+                + ", after="
+                + dps15724);
+        check(
+            dps5132 == dps15724 && dpsRepeat == dps15724,
+            "subsequent 5132 combatPower on shared snapshot must match post-expiry 15724 without bouncing back, expected="
+                + dps15724
+                + ", got 5132="
+                + dps5132
+                + ", repeat="
+                + dpsRepeat);
+        check(
+            Long.valueOf(beforeExpiryDps).equals(sharedSnapshot.dynamicInfo().get("VillageDps")),
+            "shared snapshot dynamicInfo must remain unmutated");
+
+        // 场景 B：重新佩戴限时称号并再次到期，先调用 selectedTitlesPacket（模拟 8002）清理过期槽位，
+        // 再对同一共享快照调用 enrichDynamicInfo（15724）与 combatPower（5132/0x140C）。
+        TitleSelection.renewAt(db, 1L, "Title_Timed", 3600L, now);
+        TitleSelection.setAt(db, 1L, 1, "Title_Timed", now);
+        long reEquippedDps = RoleSnapshotProjector.combatPower(ctx, sharedSnapshot, character);
+        check(
+            reEquippedDps == beforeExpiryDps,
+            "re-equipped active timed title must restore pre-expiry combat power, expected="
+                + beforeExpiryDps
+                + ", got="
+                + reEquippedDps);
+        exec(
+            db,
+            "UPDATE character_quest_title_meta SET expires_at="
+                + (now - 120L)
+                + " WHERE character_id=1 AND title_id='Title_Timed'");
+        var pkt8002 = RoleSnapshotProjector.selectedTitlesPacket(ctx, sharedSnapshot);
+        check(pkt8002.opcode() == 8002, "selectedTitlesPacket must emit opcode 8002");
+        Map<String, Object> dynamicAfter8002 =
+            RoleSnapshotProjector.enrichDynamicInfo(ctx, sharedSnapshot);
+        long dpsAfter8002Enrich = ((Number) dynamicAfter8002.get("VillageDps")).longValue();
+        long dpsAfter8002Packet =
+            RoleSnapshotProjector.combatPower(ctx, sharedSnapshot, character);
+        check(
+            dpsAfter8002Enrich == dps15724 && dpsAfter8002Packet == dps15724,
+            "8002 -> 15724 -> 5132 on shared snapshot must consistently report post-expiry combat power, expected="
+                + dps15724
+                + ", got 15724="
+                + dpsAfter8002Enrich
+                + ", 5132="
+                + dpsAfter8002Packet);
+      } finally {
+        ctx.close();
+        NpcClassifier.bindDatabase(null);
+      }
+    }
+
+    // 场景 C：裸库/零攻击计算路径返回 0.0F 时，保留对共享快照非负有限 VillageDps 的回退能力。
+    Path zeroDbPath = tempDir.resolve("shared-snapshot-zero-cp.db");
+    Path zeroResDir = tempDir.resolve("shared-snapshot-zero-res");
+    writeMinimalFormulaFixtures(zeroResDir, 0);
+    try (Database zeroDb = openSoloDb(zeroDbPath)) {
+      seedCombatPowerContextDb(zeroDb, futureExpiry);
+      ServerConfig zeroCfg = buildTestConfig(zeroDbPath, zeroResDir, zeroDb.solo());
+      GameContext zeroCtx = createTestGameContext(zeroCfg, zeroDb);
+      try {
+        var fallbackSnap = snapshotWithVillageDps(character, 12345L);
+        check(
+            RoleSnapshotProjector.combatPower(zeroCtx, fallbackSnap, character) == 12345L,
+            "zero computed combat power must fall back to finite non-negative snapshot VillageDps");
+        var negativeSnap = snapshotWithVillageDps(character, -50L);
+        var nanSnap = snapshotWithVillageDps(character, Double.NaN);
+        check(
+            RoleSnapshotProjector.combatPower(zeroCtx, negativeSnap, character) == 0L
+                && RoleSnapshotProjector.combatPower(zeroCtx, nanSnap, character) == 0L,
+            "negative or non-finite snapshot VillageDps fallback must clamp to 0L");
+      } finally {
+        zeroCtx.close();
+        NpcClassifier.bindDatabase(null);
+      }
+    }
+    System.out.println(
+        "PASS shared snapshot combatPower: 15724->5132 and 8002->15724->5132 stay consistent after title expiry, zero-compute fallback preserved");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("loop-g09-reg-");
     try {
@@ -1275,6 +1605,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       testSnapshotProjectionAndReloginParity(tempDir);
       testExpiryClampAndMissingMetaFallback(tempDir);
       testDailyTodoBusinessDayAndWeeklyRewardsProjection(tempDir);
+      testSharedSnapshotCombatPowerAfterTitleExpiry(tempDir);
       System.out.println("ALL LOOP G09 REGRESSION CHECKS PASSED");
     } finally {
       try (var stream = Files.walk(tempDir)) {

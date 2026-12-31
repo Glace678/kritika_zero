@@ -296,24 +296,28 @@ public final class RoleSnapshotProjector {
 
   public static long combatPower(
       GameContext context, RoleBusinessFrames.Snapshot role, CharacterDao.Character character) {
-    boolean pruned = !TitleSelection.pruneExpired(context.database(), character.id()).isEmpty();
-    Number cached =
-        !pruned && role != null ? (Number) role.dynamicInfo().get("VillageDps") : null;
-    if (cached != null && Double.isFinite(cached.doubleValue()) && cached.longValue() >= 0L) {
+    TitleSelection.pruneExpired(context.database(), character.id());
+    if (context.equipment() != null && context.playerStatuses() != null) {
+      var gear = context.equipment().snapshot(character.id());
+      String cls = context.classCodeOf(character.classId());
+      float computed =
+          new StageCombatPowerCalculator(context.database())
+              .calculate(
+                  cls,
+                  character.level(),
+                  context.playerStatuses().calculate(cls, character.level(), gear).values());
+      if (Float.isFinite(computed) && computed > 0.0F) {
+        return (long) computed;
+      }
+    }
+    Object rawCached =
+        role != null && role.dynamicInfo() != null ? role.dynamicInfo().get("VillageDps") : null;
+    if (rawCached instanceof Number cached
+        && Double.isFinite(cached.doubleValue())
+        && cached.longValue() >= 0L) {
       return cached.longValue();
     }
-    var gear = context.equipment().snapshot(character.id());
-    String cls = context.classCodeOf(character.classId());
-    float computed =
-        new StageCombatPowerCalculator(context.database())
-            .calculate(
-                cls,
-                character.level(),
-                context.playerStatuses().calculate(cls, character.level(), gear).values());
-    if (!Float.isFinite(computed) || computed <= 0.0F) {
-      return 0L;
-    }
-    return (long) computed;
+    return 0L;
   }
 
   public static List<Map<String, Object>> stageLicenses(GameContext context, long characterId) {
