@@ -422,13 +422,9 @@ public final class Session {
     dungeon.resetForCharacterSwitch();
     actors.resetQuestActors();
     actors.combatPlayerHp(-1.0);
-    equipment.pendingInventoryRestore(0);
-    village.pendingVillageReturn(null);
-    village.villageEntry(false);
-    village.villageASent(false);
-    village.villageCSent(false);
-    village.enter151Pending(false);
-    this.clearVillagePositionReports();
+    actors.combatHits(0);
+    equipment.resetForCharacterSwitch();
+    village.resetForCharacterSwitch();
   }
 
   public boolean handshakeDone() {
