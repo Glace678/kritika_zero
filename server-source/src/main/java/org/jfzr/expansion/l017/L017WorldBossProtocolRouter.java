@@ -1,6 +1,6 @@
-/* 【模块职责】统一承接世界 Boss 7 条权威协议路由（兼容 3 条历史旧码），隔离 L004 负责的 0x1018/0x385F。
- * 【上游入口与下游输出】供次日 P12WaveRouter/P4ReadOnlyQueries 挂载；调用 WorldBossQueries/WorldBossService/L017CatalogGuard/L017WorldBossRankCodec。
- * 【线程模型与不变量】无共享可变状态；空库查询严格只读零建表；领奖经 L017CatalogGuard 前置校验，严禁空目录假成功。
+/* 【模块职责】统一承接世界 Boss 7 条权威协议路由（兼容 3 条历史旧码），收敛冻结排位快照、反划水门控与三通道幂等领奖账本，隔离 L004 0x1018/0x385F。
+ * 【上游入口与下游输出】供次日 P12WaveRouter/P4ReadOnlyQueries 挂载；调用 L017WorldBossRankStore/L017IdempotentRewardLedger/L017CatalogGuard/L017WorldBossRankCodec。
+ * 【线程模型与不变量】无共享可变状态；空库查询严格只读零建表；0xB3CB/0xE45A 领奖经 L017CatalogGuard 与反划水门控后走 5 秒忙等待三通道账本。
  * 【安全修改指南（供人类与轻量 AI 阅读）】严禁拦截 0x1018/0x385F；支持 -Djfzr.l017.router=false 一键回滚；改动后运行 L017ProtocolRoutingTest。
  */
 
@@ -12,12 +12,15 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l017.L017IdempotentRewardLedger.ClaimResult;
+import org.jfzr.expansion.l017.L017IdempotentRewardLedger.RewardChannel;
 import org.jfzr.expansion.l017.L017WorldBossRankCodec.GuildRankPage;
 import org.jfzr.expansion.l017.L017WorldBossRankCodec.IndividualRankPage;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.Phase8EconomyCodec;
 import org.jfzr.session.Session;
 import org.jfzr.world.zenithboss.WorldBossCatalog;
 import org.jfzr.world.zenithboss.WorldBossQueries;
@@ -131,7 +134,10 @@ public final class L017WorldBossProtocolRouter {
     if (!supportsReadOnlyQueryOpcode(packet.opcode()) || !context.database().solo().enabled()) {
       return false;
     }
-    RouteResult res = route(context.database(), session.characterId(), packet, null, Instant.now());
+    WorldBossCatalog catalog = needsCatalogForReadOnly(packet)
+        ? L017CatalogGuard.loadConfiguredCatalog().orElse(null)
+        : null;
+    RouteResult res = route(context.database(), session.characterId(), packet, catalog, Instant.now());
     return sendOutbound(context, session, res);
   }
 
@@ -163,7 +169,7 @@ public final class L017WorldBossProtocolRouter {
     return switch (canonical) {
       case C2S_GET_INFO -> RouteResult.handled(
           C2S_GET_INFO, WorldBossQueries.infoPacket(db, Math.max(0L, characterId), clock));
-      case C2S_GET_REWARD -> handleGetReward(db, characterId, packet, clock);
+      case C2S_GET_REWARD -> handleGetReward(db, characterId, packet, catalog, clock);
       case C2S_INDIV_RANK -> handleIndividualRank(db, packet, clock);
       case C2S_GUILD_RANK -> handleGuildRank(db, packet, clock);
       case C2S_INDIV_MY_RANK -> handleIndividualMyRank(db, characterId, packet, clock);
@@ -184,13 +190,59 @@ public final class L017WorldBossProtocolRouter {
   }
 
   private static RouteResult handleGetReward(
-      Database db, int characterId, Packet packet, Instant now) {
+      Database db, int characterId, Packet packet, WorldBossCatalog catalog, Instant now) {
     byte[] body = packet.body();
     if (body != null && body.length > 0 && (body.length > 1 || (body[0] & 0xFF) > 1)) {
       throw new IllegalArgumentException("Invalid WorldBoss IsSync flag");
     }
-    Packet reply = WorldBossQueries.rewardPacket(db, Math.max(0L, characterId), now);
-    return RouteResult.handled(C2S_GET_REWARD, reply);
+    if (!isRankClaimRequest(body)) {
+      return queryRewardStatus(db, characterId, now);
+    }
+    return handleRankSettlementClaim(db, characterId, catalog, now);
+  }
+
+  private static RouteResult queryRewardStatus(Database db, int characterId, Instant now) {
+    try {
+      Packet reply = L017WorldBossRankStore.buildRewardStatusPacket(db, Math.max(0L, characterId), now);
+      return RouteResult.handled(C2S_GET_REWARD, reply);
+    } catch (SQLException failure) {
+      log.warn("L017 reward status query failed char={}", characterId, failure);
+      return RouteResult.handled(C2S_GET_REWARD, Phase8EconomyCodec.worldBossRewardEmpty());
+    }
+  }
+
+  private static RouteResult handleRankSettlementClaim(
+      Database db, int characterId, WorldBossCatalog catalog, Instant now) {
+    try {
+      Optional<WorldBossService.BossInstance> opt = L017WorldBossRankStore
+          .findTargetInstanceForClaimReadOnly(db, characterId, RewardChannel.RANK_SETTLEMENT, now);
+      if (opt.isEmpty()) {
+        return RouteResult.handled(C2S_GET_REWARD, Phase8EconomyCodec.worldBossRewardEmpty());
+      }
+      WorldBossService.BossInstance inst = opt.get();
+      long hpEncoded = L017WorldBossRankStore.encodeBossHpU32(inst.currentHp(), inst.maxHp());
+      int preErr = precheckClaimError(
+          db, inst, characterId, RewardChannel.RANK_SETTLEMENT, catalog, now);
+      if (preErr != WorldBossQueries.RESULT_OK) {
+        boolean claimed = preErr == WorldBossQueries.ERR_ALREADY_CLAIMED;
+        return rewardReply(preErr, hpEncoded, inst.bossLevel(), 0, false, claimed);
+      }
+      L017EffectiveContributionFilter_PR901 filter =
+          L017WorldBossRankStore.buildAntiLeechFilter(inst, L017AntiLeechEligibilityGate.DEFAULT);
+      ClaimResult res = L017IdempotentRewardLedger.claimReward(
+          db, inst.instanceId(), characterId, RewardChannel.RANK_SETTLEMENT, catalog, filter, now);
+      if (res.claimed()) {
+        return rewardReply(
+            WorldBossQueries.RESULT_OK, hpEncoded, inst.bossLevel(), res.rewardPoints(), false, true);
+      }
+      int code = res.alreadyClaimed()
+          ? WorldBossQueries.ERR_ALREADY_CLAIMED
+          : mapClaimErrorCode(res.reason());
+      return rewardReply(code, hpEncoded, inst.bossLevel(), 0, false, res.alreadyClaimed());
+    } catch (SQLException | IllegalArgumentException failure) {
+      log.warn("L017 rank settlement claim failed char={}", characterId, failure);
+      return rewardReply(WorldBossQueries.ERR_INTERNAL, 0L, 0, 0, false, false);
+    }
   }
 
   private static RouteResult handleIndividualRank(Database db, Packet packet, Instant now) {
@@ -201,22 +253,8 @@ public final class L017WorldBossProtocolRouter {
       if (opt.isEmpty()) {
         return emptyIndividualReply(C2S_INDIV_RANK, S2C_INDIV_RANK, WorldBossQueries.RESULT_OK);
       }
-      long instanceId = opt.get().instanceId();
-      WorldBossService.PageResult<WorldBossService.DamageEntry> first =
-          WorldBossService.leaderboardPage(db, instanceId, requestedPage, pageSize);
-      if (first.totalCount() <= 0L) {
-        return emptyIndividualReply(C2S_INDIV_RANK, S2C_INDIV_RANK, WorldBossQueries.RESULT_OK);
-      }
-      int clampedPage = Math.min(requestedPage, Math.max(1, first.pageCount()));
-      WorldBossService.PageResult<WorldBossService.DamageEntry> page = clampedPage == requestedPage
-          ? first
-          : WorldBossService.leaderboardPage(db, instanceId, clampedPage, pageSize);
-      IndividualRankPage wirePage = new IndividualRankPage(
-          WorldBossQueries.RESULT_OK,
-          page.pageIndex(),
-          page.pageCount(),
-          page.totalCount(),
-          L017WorldBossRankStore.toIndividualEntries(page.items()));
+      IndividualRankPage wirePage = L017WorldBossRankStore.queryIndividualPageReadOnly(
+          db, opt.get(), requestedPage, pageSize, now);
       return RouteResult.handled(
           C2S_INDIV_RANK, L017WorldBossRankCodec.encodeIndividualRankPacket(S2C_INDIV_RANK, wirePage));
     } catch (SQLException failure) {
@@ -233,23 +271,8 @@ public final class L017WorldBossProtocolRouter {
       if (opt.isEmpty()) {
         return emptyGuildReply(WorldBossQueries.RESULT_OK);
       }
-      long instanceId = opt.get().instanceId();
-      WorldBossService.PageResult<WorldBossService.GuildDamageEntry> first =
-          WorldBossService.guildLeaderboardPage(db, instanceId, requestedPage, pageSize);
-      if (first.totalCount() <= 0L) {
-        return emptyGuildReply(WorldBossQueries.RESULT_OK);
-      }
-      int clampedPage = Math.min(requestedPage, Math.max(1, first.pageCount()));
-      WorldBossService.PageResult<WorldBossService.GuildDamageEntry> page =
-          clampedPage == requestedPage
-              ? first
-              : WorldBossService.guildLeaderboardPage(db, instanceId, clampedPage, pageSize);
-      GuildRankPage wirePage = new GuildRankPage(
-          WorldBossQueries.RESULT_OK,
-          page.pageIndex(),
-          page.pageCount(),
-          page.totalCount(),
-          L017WorldBossRankStore.toGuildEntries(db, page.items()));
+      GuildRankPage wirePage = L017WorldBossRankStore.queryGuildPageReadOnly(
+          db, opt.get(), requestedPage, pageSize, now);
       return RouteResult.handled(
           C2S_GUILD_RANK, L017WorldBossRankCodec.encodeGuildRankPacket(wirePage));
     } catch (SQLException failure) {
@@ -266,26 +289,8 @@ public final class L017WorldBossProtocolRouter {
       if (opt.isEmpty()) {
         return emptyIndividualReply(C2S_INDIV_MY_RANK, S2C_INDIV_MY_RANK, WorldBossQueries.RESULT_OK);
       }
-      long instanceId = opt.get().instanceId();
-      int myRank = L017WorldBossRankStore.queryIndividualRankReadOnly(db, instanceId, characterId);
-      if (myRank <= 0) {
-        WorldBossService.PageResult<WorldBossService.DamageEntry> summary =
-            WorldBossService.leaderboardPage(db, instanceId, 1, pageSize);
-        IndividualRankPage wirePage = new IndividualRankPage(
-            WorldBossQueries.RESULT_OK, 0L, summary.pageCount(), summary.totalCount(), List.of());
-        return RouteResult.handled(
-            C2S_INDIV_MY_RANK,
-            L017WorldBossRankCodec.encodeIndividualRankPacket(S2C_INDIV_MY_RANK, wirePage));
-      }
-      int myPage = ((myRank - 1) / pageSize) + 1;
-      WorldBossService.PageResult<WorldBossService.DamageEntry> page =
-          WorldBossService.leaderboardPage(db, instanceId, myPage, pageSize);
-      IndividualRankPage wirePage = new IndividualRankPage(
-          WorldBossQueries.RESULT_OK,
-          myPage,
-          page.pageCount(),
-          page.totalCount(),
-          L017WorldBossRankStore.toIndividualEntries(page.items()));
+      IndividualRankPage wirePage = L017WorldBossRankStore.queryIndividualMyRankReadOnly(
+          db, opt.get(), characterId, pageSize, now);
       return RouteResult.handled(
           C2S_INDIV_MY_RANK,
           L017WorldBossRankCodec.encodeIndividualRankPacket(S2C_INDIV_MY_RANK, wirePage));
@@ -305,19 +310,23 @@ public final class L017WorldBossProtocolRouter {
       return damageRewardReply(baseCheck.errorCode(), 0L);
     }
     try {
-      Optional<WorldBossService.BossInstance> opt = L017WorldBossRankStore.findLatestReadOnly(db, now);
+      Optional<WorldBossService.BossInstance> opt = L017WorldBossRankStore
+          .findTargetInstanceForClaimReadOnly(db, characterId, RewardChannel.DAMAGE_TIER, now);
       if (opt.isEmpty()) {
         return damageRewardReply(WorldBossQueries.ERR_NOT_FOUND, 0L);
       }
       WorldBossService.BossInstance inst = opt.get();
-      L017CatalogGuard.ValidationResult tierCheck =
-          L017CatalogGuard.validateForBossLevel(catalog, inst.bossLevel());
-      if (!tierCheck.allowed()) {
-        return damageRewardReply(tierCheck.errorCode(), 0L);
-      }
-      WorldBossService.RewardClaimResult res =
-          WorldBossService.claimReward(db, inst.instanceId(), characterId, catalog, now);
       long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
+      int preErr = precheckClaimError(
+          db, inst, characterId, RewardChannel.DAMAGE_TIER, catalog, now);
+      if (preErr != WorldBossQueries.RESULT_OK) {
+        long replyHp = preErr == WorldBossQueries.ERR_NOT_FINISHED ? clampedHp : 0L;
+        return damageRewardReply(preErr, replyHp);
+      }
+      L017EffectiveContributionFilter_PR901 filter =
+          L017WorldBossRankStore.buildAntiLeechFilter(inst, L017AntiLeechEligibilityGate.DEFAULT);
+      ClaimResult res = L017IdempotentRewardLedger.claimReward(
+          db, inst.instanceId(), characterId, RewardChannel.DAMAGE_TIER, catalog, filter, now);
       if (res.claimed()) {
         return damageRewardReply(WorldBossQueries.RESULT_OK, clampedHp);
       }
@@ -327,6 +336,41 @@ public final class L017WorldBossProtocolRouter {
       log.warn("L017 damage reward claim failed char={}", characterId, failure);
       return damageRewardReply(WorldBossQueries.ERR_INTERNAL, 0L);
     }
+  }
+
+  private static int precheckClaimError(
+      Database db,
+      WorldBossService.BossInstance inst,
+      int characterId,
+      RewardChannel channel,
+      WorldBossCatalog catalog,
+      Instant now)
+      throws SQLException {
+    if (characterId <= 0) {
+      return WorldBossQueries.ERR_INVALID_CHARACTER;
+    }
+    if (!inst.claimableAt(now)) {
+      return WorldBossQueries.ERR_NOT_FINISHED;
+    }
+    if (L017IdempotentRewardLedger.hasClaimed(db, inst.instanceId(), characterId, channel)) {
+      return WorldBossQueries.ERR_ALREADY_CLAIMED;
+    }
+    L017CatalogGuard.ValidationResult tierCheck =
+        L017CatalogGuard.validateForBossLevel(catalog, inst.bossLevel());
+    if (!tierCheck.allowed()) {
+      return tierCheck.errorCode();
+    }
+    if (L017WorldBossRankStore.isSupersededReadOnly(db, inst, now)) {
+      return WorldBossQueries.ERR_WINDOW_SUPERSEDED;
+    }
+    if (!L017RankSnapshotStore.isFrozen(db, inst.instanceId())) {
+      var decision = L017WorldBossRankStore.evaluateCharacterReadOnly(
+          db, inst.instanceId(), characterId, L017AntiLeechEligibilityGate.DEFAULT);
+      if (!decision.eligible()) {
+        return mapClaimErrorCode(decision.reason());
+      }
+    }
+    return WorldBossQueries.RESULT_OK;
   }
 
   private static RouteResult handleRefresh(Database db, int characterId, Instant now) {
@@ -339,8 +383,34 @@ public final class L017WorldBossProtocolRouter {
     }
     long cid = Math.max(0L, characterId);
     Packet info = WorldBossQueries.infoPacket(db, cid, now);
-    Packet reward = WorldBossQueries.rewardPacket(db, cid, now);
+    Packet reward = buildRefreshRewardPacket(db, cid, now);
     return RouteResult.handled(C2S_REFRESH, List.of(info, reward));
+  }
+
+  private static Packet buildRefreshRewardPacket(Database db, long characterId, Instant now) {
+    try {
+      return L017WorldBossRankStore.buildRewardStatusPacket(db, characterId, now);
+    } catch (SQLException failure) {
+      log.warn("L017 refresh reward status query failed char={}", characterId, failure);
+      return Phase8EconomyCodec.worldBossRewardEmpty();
+    }
+  }
+
+  private static boolean needsCatalogForReadOnly(Packet packet) {
+    return canonicalizeOpcode(packet.opcode()) == C2S_GET_REWARD
+        && isRankClaimRequest(packet.body());
+  }
+
+  private static boolean isRankClaimRequest(byte[] body) {
+    return body != null && body.length == 1 && (body[0] & 0xFF) == 0;
+  }
+
+  private static RouteResult rewardReply(
+      int result, long bossHpEncoded, int bossLevel, int points, boolean receivable, boolean claimed) {
+    return RouteResult.handled(
+        C2S_GET_REWARD,
+        L017WorldBossRankStore.encodeRewardPacket(
+            result, bossHpEncoded, bossLevel, points, receivable, claimed));
   }
 
   private static RouteResult emptyIndividualReply(int c2sOpcode, int s2cOpcode, int result) {
@@ -364,13 +434,14 @@ public final class L017WorldBossProtocolRouter {
       return WorldBossQueries.ERR_INTERNAL;
     }
     return switch (reason) {
-      case "invalid_character" -> WorldBossQueries.ERR_INVALID_CHARACTER;
+      case "invalid_character", "invalid_request" -> WorldBossQueries.ERR_INVALID_CHARACTER;
       case "not_found" -> WorldBossQueries.ERR_NOT_FOUND;
       case "not_finished" -> WorldBossQueries.ERR_NOT_FINISHED;
-      case "no_contribution" -> WorldBossQueries.ERR_NO_CONTRIBUTION;
+      case "no_contribution", "insufficient_contribution" -> WorldBossQueries.ERR_NO_CONTRIBUTION;
       case "already_claimed" -> WorldBossQueries.ERR_ALREADY_CLAIMED;
       case "inventory_full" -> WorldBossQueries.ERR_INVENTORY_FULL;
       case "window_superseded" -> WorldBossQueries.ERR_WINDOW_SUPERSEDED;
+      case "catalog_unavailable", "tier_not_found" -> WorldBossQueries.ERR_CATALOG_UNAVAILABLE;
       default -> WorldBossQueries.ERR_INTERNAL;
     };
   }

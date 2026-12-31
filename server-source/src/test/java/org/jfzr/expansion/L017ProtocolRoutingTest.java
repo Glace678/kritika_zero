@@ -17,10 +17,15 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l017.L017CatalogGuard;
 import org.jfzr.expansion.l017.L017WorldBossProtocolRouter;
@@ -52,6 +57,9 @@ public final class L017ProtocolRoutingTest {
       verifyRankCodecAndRoutingRoundTrip(tmpDir);
       verifyCatalogGuardAndZeroFalseSuccess(tmpDir);
       verifyFeatureFlagRollback(tmpDir.resolve("empty.db"));
+      verifyFiftyLeechersExcludedAndRejected(tmpDir);
+      verifyDualChannelIndependentConcurrentAndCrossRestartIdempotency(tmpDir);
+      verifyFrozenSnapshotImmuneToPostFreezeWritesAndUnfrozenFallback(tmpDir);
       System.out.println("PASS L017ProtocolRoutingTest: assertions=" + assertions);
     } finally {
       deleteTree(tmpDir);
@@ -145,10 +153,14 @@ public final class L017ProtocolRoutingTest {
       check(!L017WorldBossProtocolRouter.route(
           db, 101, new Packet(0x385F, new byte[0]), null, now).handled(), "route(0x385F) unhandled");
 
-      // 断言零建表
+      // 断言零建表（含存量表与全部 L017 扩展表）
       check(!tableExists(db, "wb_instances"), "empty DB must not create wb_instances");
       check(!tableExists(db, "wb_damage_log"), "empty DB must not create wb_damage_log");
       check(!tableExists(db, "wb_reward_claims"), "empty DB must not create wb_reward_claims");
+      check(!tableExists(db, "l017_wb_rank_snapshot_meta"), "empty DB must not create snapshot meta");
+      check(!tableExists(db, "l017_wb_rank_snapshots"), "empty DB must not create snapshots");
+      check(!tableExists(db, "l017_wb_reward_ledger"), "empty DB must not create reward ledger");
+      check(!tableExists(db, "l017_wb_finisher_claims"), "empty DB must not create finisher claims");
     }
     System.out.println("Case 2 (empty DB read-only zero-table & all 7 protocols): PASS");
   }
@@ -161,11 +173,11 @@ public final class L017ProtocolRoutingTest {
       WorldBossService.BossInstance inst = WorldBossService.spawnInstance(
           db, 0, 1, "WB_S", "WB_N", 10_000L, now.minusSeconds(60), now.plusSeconds(600), now);
 
-      // 4 名玩家分布在 3 个公会，便于验证 3+ 玩家、2+ 公会与分页定位
-      WorldBossService.recordDamage(db, inst.instanceId(), 1001L, "Alpha", 10L, 1, 1200L, now);
-      WorldBossService.recordDamage(db, inst.instanceId(), 1002L, "Beta", 20L, 2, 2500L, now.plusSeconds(1));
-      WorldBossService.recordDamage(db, inst.instanceId(), 1003L, "Gamma", 10L, 3, 1800L, now.plusSeconds(2));
-      WorldBossService.recordDamage(db, inst.instanceId(), 1004L, "Delta", 30L, 4, 900L, now.plusSeconds(3));
+      // 4 名正常玩家分布在 3 个公会（每人 >=3 次有效命中），便于验证 3+ 玩家、2+ 公会与分页定位
+      hitMulti(db, inst.instanceId(), 1001L, "Alpha", 10L, 1, 1200L, 3, now);
+      hitMulti(db, inst.instanceId(), 1002L, "Beta", 20L, 2, 2500L, 3, now.plusSeconds(1));
+      hitMulti(db, inst.instanceId(), 1003L, "Gamma", 10L, 3, 1800L, 3, now.plusSeconds(2));
+      hitMulti(db, inst.instanceId(), 1004L, "Delta", 30L, 4, 900L, 3, now.plusSeconds(3));
 
       // 0xB804 实时血量与个人伤害校验
       RouteResult infoRes = L017WorldBossProtocolRouter.route(
@@ -299,26 +311,50 @@ public final class L017ProtocolRoutingTest {
           && missingTier.errorCode() == WorldBossQueries.ERR_CATALOG_UNAVAILABLE,
           "missing bossLevel tier rejected with ERR_CATALOG_UNAVAILABLE=8");
 
-      // 4) 恢复有效 catalog 后，0xB3CB 正常领奖成功，wb_reward_claims 写入 1 行，道具入包
+      // 4) 恢复有效 catalog 后，0xB3CB 正常领奖成功，l017_wb_reward_ledger 写入 DAMAGE_TIER 1 行，道具入包
       RouteResult okClaim = L017WorldBossProtocolRouter.route(
           db, charId, new Packet(0xB3CB, new byte[0]), validCatalog, now.plusSeconds(10));
       check(readU32(okClaim.outboundPackets().get(0).body(), 0) == WorldBossQueries.RESULT_OK,
           "valid catalog 0xB3CB returns RESULT_OK=0");
-      check(claimRowCount(db, inst.instanceId(), charId) == 1, "valid claim wrote 1 row");
-      check(inventoryItemCount(db, charId, "Item_WB_L017") == 1, "valid claim granted item");
+      check(ledgerRowCount(db, inst.instanceId(), charId, "DAMAGE_TIER") == 1,
+          "valid 0xB3CB wrote 1 DAMAGE_TIER ledger row");
+      int afterDamageItems = inventoryTotalStack(db, charId, "Item_WB_L017");
+      check(afterDamageItems >= 1, "valid 0xB3CB granted damage-tier item");
 
       // 5) 重复领取（使用历史兼容码 0x7C2B）返回 ERR_ALREADY_CLAIMED(5) 且不重复发道具
       RouteResult dupClaim = L017WorldBossProtocolRouter.route(
           db, charId, new Packet(0x7C2B, new byte[0]), validCatalog, now.plusSeconds(11));
       check(readU32(dupClaim.outboundPackets().get(0).body(), 0)
           == WorldBossQueries.ERR_ALREADY_CLAIMED, "duplicate 0x7C2B -> ERR_ALREADY_CLAIMED=5");
-      check(inventoryItemCount(db, charId, "Item_WB_L017") == 1, "duplicate granted 0 extra items");
+      check(inventoryTotalStack(db, charId, "Item_WB_L017") == afterDamageItems,
+          "duplicate 0x7C2B granted 0 extra items");
 
-      // 6) 领奖后 0xE45A 与 0x1ABF 均正确反映 IsReceivable=0, IsRankRewardReceived=1
-      RouteResult postReward = L017WorldBossProtocolRouter.route(
-          db, charId, new Packet(0xE45A, new byte[] {0}), validCatalog, now.plusSeconds(12));
-      byte[] rBody = postReward.outboundPackets().get(0).body();
-      check(rBody[16] == 0 && rBody[17] == 1, "post-claim 0x9ED3 receivable=0 claimed=1");
+      // 6) 仅领完 DAMAGE_TIER 时，0xE45A(IsSync=1) 仍显示 RANK_SETTLEMENT 可领；执行 0xE45A(IsSync=0) 领取后置为已领
+      RouteResult preRankStatus = L017WorldBossProtocolRouter.route(
+          db, charId, new Packet(0xE45A, new byte[] {1}), validCatalog, now.plusSeconds(12));
+      byte[] preBody = preRankStatus.outboundPackets().get(0).body();
+      check(readU32(preBody, 0) == WorldBossQueries.RESULT_OK && preBody[16] == 1 && preBody[17] == 0,
+          "before RANK_SETTLEMENT claim 0x9ED3 receivable=1 claimed=0");
+
+      RouteResult rankClaim = L017WorldBossProtocolRouter.route(
+          db, charId, new Packet(0xE45A, new byte[] {0}), validCatalog, now.plusSeconds(13));
+      byte[] rankBody = rankClaim.outboundPackets().get(0).body();
+      check(readU32(rankBody, 0) == WorldBossQueries.RESULT_OK && rankBody[16] == 0 && rankBody[17] == 1,
+          "0xE45A(IsSync=0) RANK_SETTLEMENT claim returns RESULT_OK receivable=0 claimed=1");
+      check(ledgerRowCount(db, inst.instanceId(), charId, "RANK_SETTLEMENT") == 1,
+          "0xE45A(IsSync=0) wrote 1 RANK_SETTLEMENT ledger row");
+      check(inventoryTotalStack(db, charId, "Item_WB_L017") > afterDamageItems,
+          "RANK_SETTLEMENT granted independent reward items");
+
+      RouteResult postStatus = L017WorldBossProtocolRouter.route(
+          db, charId, new Packet(0xE45A, new byte[] {1}), validCatalog, now.plusSeconds(14));
+      byte[] postBody = postStatus.outboundPackets().get(0).body();
+      check(postBody[16] == 0 && postBody[17] == 1, "post-claim 0x9ED3 receivable=0 claimed=1");
+      RouteResult postRefresh = L017WorldBossProtocolRouter.route(
+          db, charId, new Packet(0x1ABF, new byte[0]), validCatalog, now.plusSeconds(14));
+      byte[] refreshRewardBody = postRefresh.outboundPackets().get(1).body();
+      check(refreshRewardBody[16] == 0 && refreshRewardBody[17] == 1,
+          "post-claim 0x1ABF 0x9ED3 receivable=0 claimed=1");
     }
     System.out.println("Case 4 (L017CatalogGuard null/disabled/missing-tier zero-write & valid claim): PASS");
   }
@@ -339,6 +375,304 @@ public final class L017ProtocolRoutingTest {
       }
     }
     System.out.println("Case 5 (feature-flag rollback -Djfzr.l017.router=false): PASS");
+  }
+
+  private static void verifyFiftyLeechersExcludedAndRejected(Path tmpDir) throws Exception {
+    Path dbPath = tmpDir.resolve("fifty_leechers.db");
+    Path resDir = tmpDir.resolve("res_leech");
+    writeCatalogXml(resDir, true, 1);
+    WorldBossCatalog catalog = L017CatalogGuard.loadCatalog(resDir).orElseThrow();
+    Instant now = Instant.parse("2026-06-06T13:46:00Z");
+
+    try (Database db = new Database(dbPath.toString())) {
+      db.applySchema();
+      seedInventoryCatalog(db);
+      seedGuildMetadata(db);
+      WorldBossService.BossInstance inst = WorldBossService.spawnInstance(
+          db, 0, 1, "WB_S", "WB_N", 10_000_000L, now.minusSeconds(60), now.plusSeconds(600), now);
+
+      // 50 个 1 伤害划水号（前 25 个在公会 999，后 25 个无公会）
+      for (int i = 1; i <= 50; i++) {
+        long altId = 5000L + i;
+        long guildId = i <= 25 ? 999L : 0L;
+        WorldBossService.recordDamage(db, inst.instanceId(), altId, "Alt_" + i, guildId, 1, 1L, now.plusSeconds(i));
+      }
+      // 5 名正常玩家（每人 4 次命中），先打掉 9,000,000 验证活跃期过滤，再补刀击杀验证终态过滤与拒领
+      long[] damages = {4_000_000L, 3_000_000L, 1_500_000L, 1_000_000L, 499_950L};
+      long[] guilds = {10L, 10L, 20L, 20L, 20L};
+      for (int i = 0; i < 4; i++) {
+        hitMulti(db, inst.instanceId(), 100L + i, "Hero_" + i, guilds[i], i + 1, damages[i], 4,
+            now.plusSeconds(60 + i));
+      }
+      // 活跃期验证：0x0547 / 0x0806 / 0x1032 不含 50 个划水号与划水公会 999
+      IndividualRankPage activeIndiv = L017WorldBossRankCodec.decodeIndividualRankPacket(
+          L017WorldBossProtocolRouter.route(
+              db, 100, new Packet(0x0547, new PacketWriter().u32(1).u32(100).toByteArray()),
+              catalog, now.plusSeconds(70)).outboundPackets().get(0));
+      check(activeIndiv.totalCount() == 4 && activeIndiv.ranks().size() == 4,
+          "active 0x0547 must exclude all 50 leechers");
+      GuildRankPage activeGuild = L017WorldBossRankCodec.decodeGuildRankPacket(
+          L017WorldBossProtocolRouter.route(
+              db, 100, new Packet(0x0806, new PacketWriter().u32(1).u32(100).toByteArray()),
+              catalog, now.plusSeconds(70)).outboundPackets().get(0));
+      check(activeGuild.totalCount() == 2 && activeGuild.ranks().stream().noneMatch(g -> g.guildId() == 999L),
+          "active 0x0806 must exclude leech-only guild 999");
+
+      // 第 5 名正常玩家击杀 Boss 进入终态
+      hitMulti(db, inst.instanceId(), 104L, "Hero_4", guilds[4], 5, damages[4], 4, now.plusSeconds(80));
+      Instant afterKill = now.plusSeconds(90);
+
+      IndividualRankPage termIndiv = L017WorldBossRankCodec.decodeIndividualRankPacket(
+          L017WorldBossProtocolRouter.route(
+              db, 100, new Packet(0x0547, new PacketWriter().u32(1).u32(100).toByteArray()),
+              catalog, afterKill).outboundPackets().get(0));
+      check(termIndiv.totalCount() == 5 && termIndiv.ranks().size() == 5,
+          "terminal 0x0547 must only list 5 effective contributors");
+      GuildRankPage termGuild = L017WorldBossRankCodec.decodeGuildRankPacket(
+          L017WorldBossProtocolRouter.route(
+              db, 100, new Packet(0x0806, new PacketWriter().u32(1).u32(100).toByteArray()),
+              catalog, afterKill).outboundPackets().get(0));
+      check(termGuild.totalCount() == 2 && termGuild.ranks().stream().noneMatch(g -> g.guildId() == 999L),
+          "terminal 0x0806 must exclude guild 999");
+
+      // 全部 50 个划水号：0x1032 不上榜，0xE45A(IsSync=1) receivable=0，0xB3CB 与 0xE45A(IsSync=0) 均非 0 拒绝
+      for (int i = 1; i <= 50; i++) {
+        int altId = 5000 + i;
+        IndividualRankPage myPage = L017WorldBossRankCodec.decodeIndividualRankPacket(
+            L017WorldBossProtocolRouter.route(
+                db, altId, new Packet(0x1032, new PacketWriter().u32(10).toByteArray()),
+                catalog, afterKill).outboundPackets().get(0));
+        check(myPage.pageIndex() == 0 && myPage.ranks().isEmpty() && myPage.totalCount() == 5,
+            "leecher " + altId + " must not appear in 0x1032");
+
+        byte[] syncBody = L017WorldBossProtocolRouter.route(
+            db, altId, new Packet(0xE45A, new byte[] {1}), catalog, afterKill)
+            .outboundPackets().get(0).body();
+        check(syncBody[16] == 0 && syncBody[17] == 0, "leecher " + altId + " 0xE45A receivable=0");
+
+        byte[] dmgBody = L017WorldBossProtocolRouter.route(
+            db, altId, new Packet(0xB3CB, new byte[0]), catalog, afterKill)
+            .outboundPackets().get(0).body();
+        check(readU32(dmgBody, 0) == WorldBossQueries.ERR_NO_CONTRIBUTION,
+            "leecher " + altId + " 0xB3CB must reject with ERR_NO_CONTRIBUTION");
+
+        byte[] rankBody = L017WorldBossProtocolRouter.route(
+            db, altId, new Packet(0xE45A, new byte[] {0}), catalog, afterKill)
+            .outboundPackets().get(0).body();
+        check(readU32(rankBody, 0) == WorldBossQueries.ERR_NO_CONTRIBUTION
+            && rankBody[16] == 0 && rankBody[17] == 0,
+            "leecher " + altId + " 0xE45A(claim) must reject with ERR_NO_CONTRIBUTION");
+      }
+      check(!tableExists(db, "l017_wb_reward_ledger"),
+          "50 rejected leechers must leave zero ledger rows/tables");
+    }
+    System.out.println("Case 6 (50 leechers excluded from 0x0547/0x0806/0x1032 & rejected on 0xB3CB/0xE45A): PASS");
+  }
+
+  private static void verifyDualChannelIndependentConcurrentAndCrossRestartIdempotency(Path tmpDir)
+      throws Exception {
+    Path dbPath = tmpDir.resolve("dual_channel_idempotent.db");
+    Path resDir = tmpDir.resolve("res_dual");
+    writeCatalogXml(resDir, true, 1);
+    WorldBossCatalog catalog = L017CatalogGuard.loadCatalog(resDir).orElseThrow();
+    Instant now = Instant.parse("2026-06-06T13:46:00Z");
+
+    int charId;
+    long instanceId;
+    try (Database db = new Database(dbPath.toString())) {
+      db.applySchema();
+      seedInventoryCatalog(db);
+      long acctId = new org.jfzr.data.dao.AccountDao(db).findOrCreate("l017_dual", "").id();
+      charId = Math.toIntExact(
+          new org.jfzr.data.dao.CharacterDao(db).create(acctId, 0, "DualHero", 1).id());
+      WorldBossService.BossInstance inst = WorldBossService.spawnInstance(
+          db, 0, 1, "WB_S", "WB_N", 10_000L, now.minusSeconds(60), now.plusSeconds(600), now);
+      instanceId = inst.instanceId();
+      hitMulti(db, instanceId, charId, "DualHero", 10L, 1, 10_000L, 4, now);
+
+      // 10 线程并发重放 0xB3CB (DAMAGE_TIER) 与 0xE45A(IsSync=0) (RANK_SETTLEMENT)
+      int threads = 10;
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      try {
+        int dmgOk = runConcurrentClaims(pool, threads, db, charId, new Packet(0xB3CB, new byte[0]),
+            catalog, now.plusSeconds(5));
+        check(dmgOk == 1, "concurrent 0xB3CB must succeed exactly once, got " + dmgOk);
+        int afterDmgStack = inventoryTotalStack(db, charId, "Item_WB_L017");
+        check(afterDmgStack == 1, "DAMAGE_TIER must grant exactly 1 item, got " + afterDmgStack);
+
+        int rankOk = runConcurrentClaims(pool, threads, db, charId, new Packet(0xE45A, new byte[] {0}),
+            catalog, now.plusSeconds(6));
+        check(rankOk == 1, "concurrent 0xE45A(claim) must succeed exactly once, got " + rankOk);
+        int afterRankStack = inventoryTotalStack(db, charId, "Item_WB_L017");
+        check(afterRankStack > afterDmgStack, "RANK_SETTLEMENT must independently grant items");
+        check(ledgerRowCount(db, instanceId, charId, "DAMAGE_TIER") == 1
+            && ledgerRowCount(db, instanceId, charId, "RANK_SETTLEMENT") == 1,
+            "both DAMAGE_TIER and RANK_SETTLEMENT must be recorded independently");
+      } finally {
+        pool.shutdownNow();
+      }
+    }
+
+    // 模拟跨重启：重新打开 SQLite 连接，重放 0xB3CB/0x7C2B 与 0xE45A/0x4BB9 必须 100% 幂等拒发
+    try (Database reopened = new Database(dbPath.toString())) {
+      int stackBefore = inventoryTotalStack(reopened, charId, "Item_WB_L017");
+      for (int op : new int[] {0xB3CB, 0x7C2B}) {
+        byte[] body = L017WorldBossProtocolRouter.route(
+            reopened, charId, new Packet(op, new byte[0]), catalog, now.plusSeconds(20))
+            .outboundPackets().get(0).body();
+        check(readU32(body, 0) == WorldBossQueries.ERR_ALREADY_CLAIMED,
+            "cross-restart 0x" + Integer.toHexString(op) + " must return ERR_ALREADY_CLAIMED");
+      }
+      for (int op : new int[] {0xE45A, 0x4BB9}) {
+        byte[] body = L017WorldBossProtocolRouter.route(
+            reopened, charId, new Packet(op, new byte[] {0}), catalog, now.plusSeconds(21))
+            .outboundPackets().get(0).body();
+        check(readU32(body, 0) == WorldBossQueries.ERR_ALREADY_CLAIMED
+            && body[16] == 0 && body[17] == 1,
+            "cross-restart 0x" + Integer.toHexString(op) + " must return ERR_ALREADY_CLAIMED");
+      }
+      check(inventoryTotalStack(reopened, charId, "Item_WB_L017") == stackBefore,
+          "cross-restart replay must grant 0 extra items");
+    }
+    System.out.println("Case 7 (independent DAMAGE_TIER & RANK_SETTLEMENT + 10-thread concurrency + cross-restart): PASS");
+  }
+
+  private static void verifyFrozenSnapshotImmuneToPostFreezeWritesAndUnfrozenFallback(Path tmpDir)
+      throws Exception {
+    Path dbPath = tmpDir.resolve("frozen_snapshot_router.db");
+    Path resDir = tmpDir.resolve("res_frozen");
+    writeCatalogXml(resDir, true, 1);
+    WorldBossCatalog catalog = L017CatalogGuard.loadCatalog(resDir).orElseThrow();
+    Instant now = Instant.parse("2026-06-06T13:46:00Z");
+
+    try (Database db = new Database(dbPath.toString())) {
+      db.applySchema();
+      seedInventoryCatalog(db);
+      seedGuildMetadata(db);
+      long acctId = new org.jfzr.data.dao.AccountDao(db).findOrCreate("l017_snap", "").id();
+      int heroA = Math.toIntExact(
+          new org.jfzr.data.dao.CharacterDao(db).create(acctId, 0, "SnapAlpha", 1).id());
+      int heroB = Math.toIntExact(
+          new org.jfzr.data.dao.CharacterDao(db).create(acctId, 1, "SnapBeta", 2).id());
+
+      WorldBossService.BossInstance inst = WorldBossService.spawnInstance(
+          db, 0, 1, "WB_S", "WB_N", 10_000L, now.minusSeconds(60), now.plusSeconds(600), now);
+      hitMulti(db, inst.instanceId(), heroA, "SnapAlpha", 10L, 1, 6_000L, 3, now);
+      hitMulti(db, inst.instanceId(), heroB, "SnapBeta", 20L, 2, 4_000L, 3, now.plusSeconds(1));
+      Instant settledAt = now.plusSeconds(5);
+
+      // 1) 终态尚未冻结前，0x0547/0x0806/0x1032 平滑回退至实时过滤视图，且零建表
+      IndividualRankPage preFreeze = L017WorldBossRankCodec.decodeIndividualRankPacket(
+          L017WorldBossProtocolRouter.route(
+              db, heroA, new Packet(0x0547, new PacketWriter().u32(1).u32(10).toByteArray()),
+              catalog, settledAt).outboundPackets().get(0));
+      check(preFreeze.totalCount() == 2 && preFreeze.ranks().get(0).characterId() == heroA,
+          "unfrozen terminal 0x0547 falls back cleanly");
+      check(!tableExists(db, "l017_wb_rank_snapshot_meta"),
+          "unfrozen terminal read-only query must not create snapshot tables");
+
+      // 2) 通过 0xB3CB 首次领奖触发不可变快照冻结
+      RouteResult firstClaim = L017WorldBossProtocolRouter.route(
+          db, heroA, new Packet(0xB3CB, new byte[0]), catalog, settledAt);
+      check(readU32(firstClaim.outboundPackets().get(0).body(), 0) == WorldBossQueries.RESULT_OK,
+          "SnapAlpha 0xB3CB freezes snapshot and succeeds");
+
+      // 3) 冻结后向 wb_damage_log 恶意补写入侵者并篡改 SnapAlpha 伤害为 1
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO wb_damage_log VALUES(" + inst.instanceId()
+            + ", 9999, 'Intruder', 30, 1, 9999999, 10, " + settledAt.plusSeconds(5).toEpochMilli() + ")");
+        st.execute("UPDATE wb_damage_log SET total_damage=1 WHERE instance_id="
+            + inst.instanceId() + " AND character_id=" + heroA);
+      }
+
+      // 4) 0x0547 / 0x0806 / 0x1032 必须严格读取冻结快照，完全不受补写影响
+      IndividualRankPage frozenIndiv = L017WorldBossRankCodec.decodeIndividualRankPacket(
+          L017WorldBossProtocolRouter.route(
+              db, heroA, new Packet(0x0547, new PacketWriter().u32(1).u32(10).toByteArray()),
+              catalog, settledAt.plusSeconds(10)).outboundPackets().get(0));
+      check(frozenIndiv.totalCount() == 2 && frozenIndiv.ranks().size() == 2,
+          "frozen 0x0547 must ignore post-freeze intruder");
+      check(frozenIndiv.ranks().get(0).characterId() == heroA
+          && frozenIndiv.ranks().get(0).totalDamage() == 6_000L,
+          "frozen 0x0547 rank 1 must remain SnapAlpha with 6000 damage");
+
+      GuildRankPage frozenGuild = L017WorldBossRankCodec.decodeGuildRankPacket(
+          L017WorldBossProtocolRouter.route(
+              db, heroA, new Packet(0x0806, new PacketWriter().u32(1).u32(10).toByteArray()),
+              catalog, settledAt.plusSeconds(10)).outboundPackets().get(0));
+      check(frozenGuild.totalCount() == 2
+          && frozenGuild.ranks().get(0).guildId() == 10L
+          && frozenGuild.ranks().stream().noneMatch(g -> g.guildId() == 30L),
+          "frozen 0x0806 must remain guild 10 #1 and ignore guild 30 intruder");
+
+      IndividualRankPage intruderMyRank = L017WorldBossRankCodec.decodeIndividualRankPacket(
+          L017WorldBossProtocolRouter.route(
+              db, 9999, new Packet(0x1032, new PacketWriter().u32(10).toByteArray()),
+              catalog, settledAt.plusSeconds(10)).outboundPackets().get(0));
+      check(intruderMyRank.pageIndex() == 0 && intruderMyRank.ranks().isEmpty()
+          && intruderMyRank.totalCount() == 2,
+          "frozen 0x1032 must exclude post-freeze intruder");
+    }
+    System.out.println("Case 8 (frozen snapshot immune to post-freeze wb_damage_log writes & unfrozen fallback): PASS");
+  }
+
+  private static int runConcurrentClaims(
+      ExecutorService pool,
+      int threads,
+      Database db,
+      int charId,
+      Packet req,
+      WorldBossCatalog catalog,
+      Instant now)
+      throws Exception {
+    CountDownLatch ready = new CountDownLatch(threads);
+    CountDownLatch start = new CountDownLatch(1);
+    List<Future<Long>> futures = new ArrayList<>(threads);
+    for (int i = 0; i < threads; i++) {
+      futures.add(pool.submit(() -> {
+        ready.countDown();
+        start.await();
+        RouteResult r = L017WorldBossProtocolRouter.route(db, charId, req, catalog, now);
+        return readU32(r.outboundPackets().get(0).body(), 0);
+      }));
+    }
+    ready.await();
+    start.countDown();
+    int okCount = 0;
+    int dupCount = 0;
+    for (Future<Long> f : futures) {
+      long code = f.get();
+      if (code == WorldBossQueries.RESULT_OK) {
+        okCount++;
+      } else if (code == WorldBossQueries.ERR_ALREADY_CLAIMED) {
+        dupCount++;
+      } else {
+        throw new AssertionError("Unexpected concurrent claim error code=" + code);
+      }
+    }
+    check(okCount == 1 && dupCount == threads - 1,
+        "expected 1 OK + " + (threads - 1) + " ALREADY_CLAIMED, got ok=" + okCount + " dup=" + dupCount);
+    return okCount;
+  }
+
+  private static void hitMulti(
+      Database db,
+      long instanceId,
+      long charId,
+      String name,
+      long guildId,
+      int classType,
+      long totalDamage,
+      int hits,
+      Instant start)
+      throws SQLException {
+    long perHit = totalDamage / hits;
+    long rem = totalDamage - perHit * hits;
+    for (int i = 0; i < hits; i++) {
+      long dmg = perHit + (i == hits - 1 ? rem : 0L);
+      WorldBossService.recordDamage(
+          db, instanceId, charId, name, guildId, classType, dmg, start.plusMillis(i * 10L));
+    }
   }
 
   private static void seedGuildMetadata(Database db) throws SQLException {
@@ -432,10 +766,27 @@ public final class L017ProtocolRoutingTest {
     }
   }
 
-  private static int inventoryItemCount(Database db, long charId, String itemId) throws SQLException {
+  private static int ledgerRowCount(
+      Database db, long instanceId, long charId, String channel) throws SQLException {
+    if (!tableExists(db, "l017_wb_reward_ledger")) {
+      return 0;
+    }
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(
-            "SELECT COUNT(*) FROM character_inventory WHERE character_id=? AND item_id=?")) {
+            "SELECT COUNT(*) FROM l017_wb_reward_ledger WHERE instance_id=? AND character_id=? AND channel=?")) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, charId);
+      ps.setString(3, channel);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int inventoryTotalStack(Database db, long charId, String itemId) throws SQLException {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory WHERE character_id=? AND item_id=?")) {
       ps.setLong(1, charId);
       ps.setString(2, itemId);
       try (ResultSet rs = ps.executeQuery()) {
