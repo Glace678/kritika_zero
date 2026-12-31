@@ -16,13 +16,16 @@ import java.util.Collections;
 import java.util.OptionalLong;
 import java.util.function.Function;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.ChatSync;
+import org.jfzr.session.Session;
 import org.jfzr.social.community.FriendLedger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public final class L009BlacklistSilentGate {
   private static final Logger log = LoggerFactory.getLogger(L009BlacklistSilentGate.class);
+  public static final String MASTER_ENABLED_PROPERTY = "jfzr.l009.enabled";
   public static final String ENABLED_PROPERTY = "jfzr.l009.silentGate.enabled";
   public static final String AUDIT_PROPERTY = "jfzr.l009.silentGate.audit";
   public static final String AUDIT_TABLE = "l009_silent_gate_audit";
@@ -103,14 +106,74 @@ public final class L009BlacklistSilentGate {
     this.auditEnabled = auditEnabled;
   }
 
+  public static boolean isMasterEnabled() {
+    return Boolean.parseBoolean(System.getProperty(MASTER_ENABLED_PROPERTY, "true"));
+  }
+
+  public static boolean isSubSwitchEnabled() {
+    return Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+  }
+
   public static L009BlacklistSilentGate fromSystemProperties() {
-    boolean gateOn = Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
+    boolean gateOn = isMasterEnabled() && isSubSwitchEnabled();
     boolean auditOn = Boolean.parseBoolean(System.getProperty(AUDIT_PROPERTY, "true"));
     return new L009BlacklistSilentGate(gateOn, auditOn);
   }
 
+  public static void invalidateBlacklistCache(long accountA, long accountB) {
+    L009PrivacyPresenceFilter.invalidateAccountPair(accountA, accountB);
+  }
+
+  public static void clearSharedBlacklistCache() {
+    L009PrivacyPresenceFilter.shared().clearAllState();
+  }
+
+  public static GateDecision gateWhisper(
+      Database db, int senderCharId, String targetName, boolean targetOnline) {
+    return fromSystemProperties().evaluateWhisper(db, senderCharId, targetName, targetOnline);
+  }
+
+  public static GateDecision gatePartyInvite(
+      Database db, Session inviter, Collection<Integer> partyMemberCharIds, String inviteeName) {
+    long inviterCharId = inviter == null ? 0L : inviter.characterId();
+    return fromSystemProperties()
+        .evaluatePartyInvite(db, inviterCharId, partyMemberCharIds, inviteeName);
+  }
+
+  public static GateDecision gatePartyJoin(
+      Database db, Session requester, Collection<Integer> partyMemberCharIds) {
+    long requesterCharId = requester == null ? 0L : requester.characterId();
+    return fromSystemProperties().evaluatePartyJoin(db, requesterCharId, partyMemberCharIds);
+  }
+
+  public static GateDecision gatePartyJoin(
+      Database db, int requesterCharId, Collection<Integer> partyMemberCharIds) {
+    return fromSystemProperties().evaluatePartyJoin(db, requesterCharId, partyMemberCharIds);
+  }
+
+  public static GateDecision gateTradeBegin(
+      Connection conn, long initiatorCharId, String targetName) {
+    return fromSystemProperties().evaluateTradeRequest(conn, initiatorCharId, targetName);
+  }
+
+  public static GateDecision gateTradeBegin(
+      P12WaveStateDao stateDao, int initiatorCharId, String targetName) {
+    Database db = stateDao == null ? null : stateDao.database();
+    return fromSystemProperties().evaluateTradeRequest(db, initiatorCharId, targetName);
+  }
+
+  public static GateDecision gateTradeByIds(
+      Connection conn, long initiatorCharId, long partnerCharId) {
+    return fromSystemProperties().evaluateTradeRequestByIds(conn, initiatorCharId, partnerCharId);
+  }
+
+  public static GateDecision gateSocialApply(
+      Connection conn, long requesterAccountId, long targetAccountId) {
+    return fromSystemProperties().evaluateSocialApply(conn, requesterAccountId, targetAccountId);
+  }
+
   public boolean isEnabled() {
-    return enabled;
+    return enabled && isMasterEnabled() && isSubSwitchEnabled();
   }
 
   public boolean isAuditEnabled() {
@@ -152,7 +215,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateWhisper(
       Database db, long senderCharId, String targetName, boolean targetOnline) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return whisperWhenDisabled(targetOnline);
     }
     return withDatabase(db, Channel.WHISPER,
@@ -161,7 +224,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateWhisper(
       Connection conn, long senderCharId, String targetName, boolean targetOnline) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return whisperWhenDisabled(targetOnline);
     }
     if (conn == null || senderCharId <= 0L || targetName == null || targetName.isBlank()) {
@@ -206,7 +269,7 @@ public final class L009BlacklistSilentGate {
       long inviterCharId,
       Collection<Integer> partyMemberCharIds,
       String inviteeName) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.PARTY_INVITE);
     }
     if (conn == null || inviterCharId <= 0L) {
@@ -237,7 +300,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluatePartyJoin(
       Connection conn, long requesterCharId, Collection<Integer> partyMemberCharIds) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.PARTY_JOIN);
     }
     if (conn == null || requesterCharId <= 0L) {
@@ -264,7 +327,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateTradeRequest(
       Connection conn, long initiatorCharId, String targetName) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.TRADE_REQUEST);
     }
     if (conn == null || initiatorCharId <= 0L) {
@@ -297,7 +360,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateTradeRequestByIds(
       Connection conn, long initiatorCharId, long targetCharId) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.TRADE_REQUEST);
     }
     if (conn == null || initiatorCharId <= 0L || targetCharId <= 0L) {
@@ -323,7 +386,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateSocialApply(
       Connection conn, long requesterAccountId, long targetAccountId) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.SOCIAL_APPLY);
     }
     if (conn == null || requesterAccountId <= 0L || targetAccountId <= 0L) {
@@ -344,7 +407,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateSocialApplyByCharIds(
       Connection conn, long requesterCharId, long targetCharId) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.SOCIAL_APPLY);
     }
     if (conn == null || requesterCharId <= 0L || targetCharId <= 0L) {
@@ -365,7 +428,7 @@ public final class L009BlacklistSilentGate {
 
   public GateDecision evaluateSocialApplyByCharName(
       Connection conn, long requesterCharId, String targetName) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(Channel.SOCIAL_APPLY);
     }
     if (conn == null || requesterCharId <= 0L || targetName == null || targetName.isBlank()) {
@@ -386,7 +449,7 @@ public final class L009BlacklistSilentGate {
 
   private GateDecision withDatabase(
       Database db, Channel channel, Function<Connection, GateDecision> evaluator) {
-    if (!enabled) {
+    if (!isEnabled()) {
       return GateDecision.allow(channel);
     }
     if (db == null) {
