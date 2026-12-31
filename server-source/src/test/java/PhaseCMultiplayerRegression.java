@@ -3403,9 +3403,13 @@ public final class PhaseCMultiplayerRegression {
         && nonMazeRes.message().startsWith("MAZE_ENTRY_DENIED:"),
         "non-maze stage rejected non-zero parallelMazeStep");
     check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on non-maze rejection");
-    check(rx.getOrDefault(1, List.of()).stream()
-        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
-        "leader received S2C rejection block on non-maze step");
+    List<Packet> nonMazeLeaderPkts = rx.getOrDefault(1, List.of());
+    check(nonMazeLeaderPkts.stream()
+        .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+        "leader must NOT receive 0xBF48 on non-maze rejection");
+    check(nonMazeLeaderPkts.stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "leader received 0-byte 0x79B2 cancel waiting frame on non-maze step");
 
     // Switch to parallel maze stage.
     check(parties.changePartyInfo(alice, serial, "MazeGate", "TownA", 30001, 1, 4, "", false)
@@ -3428,12 +3432,13 @@ public final class PhaseCMultiplayerRegression {
         "low DPS member Bob rejected with clear reason: " + lowDps.message());
     check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting stayed false on low DPS");
     List<Packet> leaderPkts = rx.getOrDefault(1, List.of());
+    check(leaderPkts.stream()
+        .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+        "leader must NOT receive 0xBF48 on low DPS rejection");
     check(!leaderPkts.isEmpty()
-        && leaderPkts.get(leaderPkts.size() - 1).opcode() == PartyModels.OP_S2C_START_ENTER_WAITING,
-        "leader received S2C error packet on low DPS");
-    PacketReader errReader = new PacketReader(leaderPkts.get(leaderPkts.size() - 1).body());
-    check(errReader.u32() == 9L && PartyModels.readWString(errReader).contains("Bob"),
-        "S2C error packet payload carries code=9 and failing member Bob");
+        && leaderPkts.get(leaderPkts.size() - 1).opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING
+        && leaderPkts.get(leaderPkts.size() - 1).body().length == 0,
+        "leader received 0-byte 0x79B2 cancel waiting frame on low DPS");
 
     // Step 10 requires unlock step 10: Bob has DPS 60000 but maxUnlockedStep=2 -> rejected.
     eligMap.put(2, new PartyRuntimeService.MemberMazeEligibility(60_000L, 2));
