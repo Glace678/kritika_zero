@@ -73,9 +73,20 @@ public final class SkillCast {
   }
 
   public record Contact(
-      double rate, String element, String physical, String skillId, long castId, int segment) {
+      double rate,
+      String element,
+      String physical,
+      String skillId,
+      long castId,
+      int segment,
+      long castStartNanos) {
     public Contact(double rate, String element, String physical) {
-      this(rate, element, physical, "", 0, 0);
+      this(rate, element, physical, "", 0, 0, 0L);
+    }
+
+    public Contact(
+        double rate, String element, String physical, String skillId, long castId, int segment) {
+      this(rate, element, physical, skillId, castId, segment, 0L);
     }
   }
 
@@ -871,7 +882,8 @@ public final class SkillCast {
               named(definition.physical),
               definition.id,
               acceptedCast,
-              i));
+              i,
+              now));
     }
 
     lastMp = mp - cost;
