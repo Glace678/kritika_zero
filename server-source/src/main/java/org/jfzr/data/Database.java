@@ -452,6 +452,7 @@ public final class Database implements AutoCloseable {
           java.util.Set.of("name", "delete_at"),
           "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name"
               + " ON game_character(name) WHERE delete_at IS NULL");
+      ensureCaseInsensitiveActiveCharacterNameIndex(connection);
       ensureCatalogIndex(
           connection,
           "ClassInfo",
@@ -471,6 +472,30 @@ public final class Database implements AutoCloseable {
         ensureQuestMembershipIndex(statement, questColumns,
             "AcceptCondition_PrecedingQuests", "idx_quest_prerequisite_members");
       }
+    }
+  }
+
+  private static void ensureCaseInsensitiveActiveCharacterNameIndex(Connection connection)
+      throws SQLException {
+    if (!catalogColumns(connection, "game_character").containsAll(java.util.Set.of("name", "delete_at"))) {
+      return;
+    }
+    String conflictSql =
+        "SELECT LOWER(name), COUNT(*) FROM game_character WHERE delete_at IS NULL "
+            + "GROUP BY LOWER(name) HAVING COUNT(*) > 1 LIMIT 1";
+    try (Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery(conflictSql)) {
+      if (rows.next()) {
+        log.warn(
+            "跳过创建 idx_character_active_name_nocase：检测到存量活跃角色大小写重名冲突"
+                + " (sample='{}', count={})，增量冲突仍由应用层 LOWER(name) 查重拦截",
+            rows.getString(1),
+            rows.getInt(2));
+        return;
+      }
+      statement.execute(
+          "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name_nocase"
+              + " ON game_character(LOWER(name)) WHERE delete_at IS NULL");
     }
   }
 

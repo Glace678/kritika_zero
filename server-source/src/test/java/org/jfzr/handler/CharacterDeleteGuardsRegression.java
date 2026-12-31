@@ -55,11 +55,14 @@ public final class CharacterDeleteGuardsRegression {
       verifyLazyPurgeInCreationAndRoleList(ctx, game);
       verifyCreateClassValidation(ctx, game);
       verifyCreateGenderAndCustomizingValidation(ctx, game);
+      verifyCreateNameValidation(ctx, game);
       verifyCrossAccountActiveNameUniqueness(ctx, game);
+      verifyCaseInsensitiveUniquenessAndRestore(ctx, game);
+      verifyLegacyCaseConflictMigrationSafety(workDir);
       verifyConcurrentCrossAccountCreationRace(ctx);
       verifySameAccountCooldownRejectionAndShadowingHandlers(ctx, game);
       System.out.println(
-          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, create-gender-customizing-validation, cross-account-unique-name, concurrent-create-race, same-account-cooldown-shadowing");
+          "CHARACTER_DELETE_GUARDS_OK: select-pending, select-expired, delete-expired, restore-expired, create-purge, rolelist-purge, create-class-validation, create-gender-customizing-validation, create-name-validation, cross-account-unique-name, case-insensitive-unique-restore, legacy-case-conflict-migration, concurrent-create-race, same-account-cooldown-shadowing");
     } finally {
       restoreProp("jfzr.db.path", prevDb);
       restoreProp("jfzr.resource.root", prevRes);
@@ -1113,5 +1116,178 @@ public final class CharacterDeleteGuardsRegression {
       rejected = true;
     }
     require(rejected, "idx_character_active_name must reject raw duplicate active insert");
+  }
+
+  private static void verifyCreateNameValidation(GameContext ctx, GameHandler game)
+      throws Exception {
+    String login = "name_guard_acc";
+    long accountId = ctx.accounts().findOrCreate(login, "").id();
+    CharacterDao dao = ctx.characters();
+    byte[] expectedNg = CreateReplyBuilder.buildNg(6);
+    String[] invalidNames = {
+      "Hero\nFAKE LOG",
+      "Hero\rFAKE",
+      "Hero\tTab",
+      "Hero\u001B[31mRed",
+      "Hero\u200B",
+      "Hero\u202Eabc",
+      " Hero",
+      "Hero ",
+      " Hero ",
+      "A",
+      "12345678901234567",
+      "Hero!@#",
+      "Hero Name"
+    };
+    String[] validNames = {
+      "Hero_01",
+      "Hero-99",
+      "剑魂01",
+      "ヒーロー",
+      "영웅1",
+      "Ab",
+      "1234567890123456"
+    };
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("name-guard-session", channel, Stage.GAME);
+      session.account(login);
+      session.accountId(accountId);
+
+      for (String bad : invalidNames) {
+        require(!CharacterLifecycle.isValidCharacterName(bad), "expected invalid name: " + bad);
+        assertCreateRejected(game, session, channel, dao, login, bad, 1, expectedNg);
+      }
+      require(
+          !CharacterLifecycle.sanitizeForLog("Hero\nFAKE\u001B\u200B").contains("\n"),
+          "sanitizeForLog must escape newlines");
+
+      for (String good : validNames) {
+        require(CharacterLifecycle.isValidCharacterName(good), "expected valid name: " + good);
+        drainPackets(channel);
+        int slot = CharacterLifecycle.availableCreationSlot(game, session, login, good, 1);
+        require(slot == 0, "valid name must be accepted: " + good + ", got slot " + slot);
+        require(drainPackets(channel).isEmpty(), "valid name must not emit NG reply: " + good);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyCaseInsensitiveUniquenessAndRestore(GameContext ctx, GameHandler game)
+      throws Exception {
+    String loginA = "nocase_acc_a";
+    String loginB = "nocase_acc_b";
+    long accAId = ctx.accounts().findOrCreate(loginA, "").id();
+    long accBId = ctx.accounts().findOrCreate(loginB, "").id();
+    CharacterDao dao = ctx.characters();
+
+    CharacterDao.Character heroA = dao.create(loginA, 0, "Hero", 1, 1, null, null);
+    require(heroA != null, "account A must create Hero");
+    require(dao.nameExists("hero"), "nameExists must detect lowercase hero");
+    require(dao.nameExists("HERO"), "nameExists must detect uppercase HERO");
+    require(
+        dao.create(accBId, 0, "hero", 1) == null,
+        "CharacterDao.create(long) must reject lowercase hero");
+    require(
+        dao.create(loginB, 0, "HERO", 1, 1, null, null) == null,
+        "CharacterDao.create(login) must reject uppercase HERO");
+    assertRawDuplicateActiveInsertFails(ctx.database(), accBId, "hero");
+    assertRawDuplicateActiveInsertFails(ctx.database(), accBId, "HERO");
+
+    EmbeddedChannel chB = new EmbeddedChannel();
+    EmbeddedChannel chA = new EmbeddedChannel();
+    try {
+      Session sessionB = new Session("nocase-b-session", chB, Stage.GAME);
+      sessionB.account(loginB);
+      sessionB.accountId(accBId);
+      int slotLower = CharacterLifecycle.availableCreationSlot(game, sessionB, loginB, "hero", 1);
+      require(slotLower == -1, "availableCreationSlot must reject lowercase hero");
+      require(
+          hasExactPayload(drainPackets(chB), OP_CREATE_REPLY, CreateReplyBuilder.buildNg(6)),
+          "lowercase hero creation must reply NG(6)");
+
+      // Account B creates soft-deleted "hero" while A is soft-deleted, then A restores "Hero":
+      // B restoring "hero" must be rejected while active "Hero" exists.
+      require(dao.markDeleted(loginA, "Hero"), "account A markDeleted Hero must succeed");
+      CharacterDao.Character heroB = dao.create(loginB, 0, "hero", 1, 1, null, null);
+      require(heroB != null, "account B must create hero while Hero is soft-deleted");
+      require(dao.markDeleted(loginB, "hero"), "account B markDeleted hero must succeed");
+      require(dao.restore(loginA, "Hero"), "account A restore Hero must succeed");
+
+      require(
+          !dao.restore(loginB, "hero"),
+          "CharacterDao.restore(hero) must fail when active Hero exists");
+      Session sessionB2 = new Session("nocase-b-restore", chA, Stage.GAME);
+      sessionB2.account(loginB);
+      sessionB2.accountId(accBId);
+      drainPackets(chA);
+      CharacterLifecycle.onRestorePlayer(game, sessionB2, new Packet(0, wstrPacket("hero")));
+      List<Packet> restoreReplies = drainPackets(chA);
+      require(
+          hasReplyCode(restoreReplies, OP_RESTORE_REPLY, 1),
+          "RestorePlayer for soft-deleted hero must reply NG(1) when active Hero exists");
+      require(
+          rawDeleteAt(ctx.database(), loginB, "hero") != null,
+          "rejected case-conflict restore must keep delete_at intact");
+    } finally {
+      chB.finishAndReleaseAll();
+      chA.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLegacyCaseConflictMigrationSafety(Path workDir) throws Exception {
+    Path legacyDbPath = workDir.resolve("legacy-case-conflict.db");
+    try (Database db = new Database(legacyDbPath.toString())) {
+      try (var conn = db.open();
+          var stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE account (id INTEGER PRIMARY KEY AUTOINCREMENT, login TEXT NOT NULL UNIQUE,"
+                + " password_hash TEXT NOT NULL DEFAULT '', publisher TEXT NOT NULL DEFAULT 'tencent',"
+                + " banned INTEGER NOT NULL DEFAULT 0, cash_point INTEGER NOT NULL DEFAULT 0,"
+                + " created_at TEXT NOT NULL DEFAULT (datetime('now')), last_login_at TEXT)");
+        stmt.execute(
+            "CREATE TABLE game_character (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + " account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,"
+                + " slot_index INTEGER NOT NULL, name TEXT NOT NULL, class_id INTEGER NOT NULL DEFAULT 0,"
+                + " level INTEGER NOT NULL DEFAULT 1, exp INTEGER NOT NULL DEFAULT 0,"
+                + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, raw_blob BLOB,"
+                + " part_head INTEGER NOT NULL DEFAULT 0, part_upper INTEGER NOT NULL DEFAULT 0,"
+                + " part_lower INTEGER NOT NULL DEFAULT 0, part_hand INTEGER NOT NULL DEFAULT 0,"
+                + " part_foot INTEGER NOT NULL DEFAULT 0, part_face INTEGER NOT NULL DEFAULT 0,"
+                + " part_eye INTEGER NOT NULL DEFAULT 0, color_head INTEGER NOT NULL DEFAULT 0,"
+                + " color_upper INTEGER NOT NULL DEFAULT 0, color_lower INTEGER NOT NULL DEFAULT 0,"
+                + " color_hand INTEGER NOT NULL DEFAULT 0, color_foot INTEGER NOT NULL DEFAULT 0,"
+                + " color_face INTEGER NOT NULL DEFAULT 0, color_eye INTEGER NOT NULL DEFAULT 0,"
+                + " gender INTEGER NOT NULL DEFAULT 0, delete_at TEXT,"
+                + " created_at TEXT NOT NULL DEFAULT (datetime('now')),"
+                + " updated_at TEXT NOT NULL DEFAULT (datetime('now')),"
+                + " UNIQUE(account_id, slot_index))");
+        stmt.execute("INSERT INTO account(id, login) VALUES (1, 'legacy_a'), (2, 'legacy_b'), (3, 'legacy_c')");
+        stmt.execute("INSERT INTO game_character(account_id, slot_index, name) VALUES (1, 0, 'LegacyDup')");
+        stmt.execute("INSERT INTO game_character(account_id, slot_index, name) VALUES (2, 0, 'legacydup')");
+      }
+
+      // Must not throw even with existing case-variant duplicates.
+      db.applySchema();
+
+      try (var conn = db.open();
+          var ps =
+              conn.prepareStatement(
+                  "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_character_active_name_nocase'");
+          var rs = ps.executeQuery()) {
+        require(!rs.next(), "nocase unique index must be skipped when legacy conflicts exist");
+      }
+
+      CharacterDao dao = new CharacterDao(db);
+      require(dao.nameExists("LEGACYDUP"), "nameExists must still block new case variant");
+      require(
+          dao.create(3L, 0, "LEGACYDUP", 1) == null,
+          "CharacterDao.create must still block new case variant on legacy conflict DB");
+    } finally {
+      Files.deleteIfExists(legacyDbPath);
+      Files.deleteIfExists(Path.of(legacyDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(legacyDbPath + "-shm"));
+    }
   }
 }
