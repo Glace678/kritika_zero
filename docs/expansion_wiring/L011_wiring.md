@@ -7,9 +7,22 @@
 | 文件 | 职责 |
 | --- | --- |
 | `server-source/src/main/java/org/jfzr/expansion/l011/L011Opcode0x4498Disambiguator.java` | `0x4498` 入口按载荷结构无损消歧 `UseSoulStone(II, 8B)` 与 `RequestProductList(IISIIIIISIAB, >=45B)`，向下兼容 `0x4496` |
-| `server-source/src/main/java/org/jfzr/expansion/l011/L011SoulOptionStore.java` | `l011_soul_options` 建表、按品阶抽取 1–3 条词条落库、按角色查询已装备灵魂与词条 |
+| `server-source/src/main/java/org/jfzr/expansion/l011/L011SoulOptionStore.java` | `l011_soul_options` 权威建表与 `PRAGMA table_info` 自动列迁移、按品阶抽取 1–3 条原生属性词条落库、按角色查询已装备灵魂与生效词条 |
 | `server-source/src/main/java/org/jfzr/expansion/l011/L011SoulWireCodec.java` | S2C `ChangeSoulEquipSets (0x08E5)`、`PartialListPlayersEquipSouls (0xE61A)`、`IdentifySoul (0xF460)` 真实投影编解码与对称反向解码器 |
 | `server-source/src/test/java/org/jfzr/expansion/L011SoulProtocolWireTest.java` | 消歧、落库、线格式往返与字节兼容性回归测试 |
+| `server-source/src/test/java/org/jfzr/expansion/L011SoulOptionsSchemaAndStatDictTest.java` | 双向建表顺序、旧库 `opt_index` 自动迁移、8 个原生属性键量纲精度与 `MAX_OPTIONS = 3`/去重守卫集成回归测试 |
+
+### 1.1 `l011_soul_options` 权威表结构、自动迁移与原生属性词典契约
+
+- **权威 DDL（单一真相源：`L011SoulOptionStore.install`，`L011SoulEquipSetStore.ensureSchema` 委托调用）**：
+  - 列定义：`owner INTEGER NOT NULL`、`oid INTEGER NOT NULL`、`option_index INTEGER NOT NULL CHECK(option_index >= 0 AND option_index < 3)`、`stat_key TEXT NOT NULL`、`stat_value REAL NOT NULL`、`active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1))`。
+  - 约束与索引：`PRIMARY KEY(owner, oid, option_index)`、`UNIQUE(owner, oid, stat_key)`、`idx_l011_soul_options_owner ON l011_soul_options(owner, oid)`。
+  - 启动顺序无关：先调用 `L011SoulOptionStore.install` 或先调用 `L011SoulEquipSetStore.ensureSchema` 均幂等安全。
+- **旧库自动迁移**：`L011SoulOptionStore.install(Connection)` 通过 `PRAGMA table_info` 与 `PRAGMA index_list`/`PRAGMA index_info` 检测旧列 `opt_index`、缺失 `option_index`/`active` 列或缺失 `UNIQUE(owner, oid, stat_key)` 时，在单一事务内（复用外层事务或独立事务）重建表并按 `(owner, oid, COALESCE(option_index, opt_index))` 顺序去重、最多保留前 `MAX_OPTIONS = 3` 条、重排 `option_index = 0..k-1`、缺失 `active` 补齐 `1`，随后重建索引与 `p3_status_revision` 触发器。
+- **8 个原生属性词典（对齐 `DefaultStatusData` / `PlayerStatusCalculator` / `StageCombatPowerCalculator`）**：
+  - 整型直加（整数精度）：`AttackPower`（12–36，2.0x 上限 72）、`MagicAttackPower`（12–36，2.0x 上限 72）、`CriticalRating`（20–80，2.0x 上限 160）、`MaxHp`（120–480，2.0x 上限 960）、`Armor`（15–60，2.0x 上限 120）。
+  - 浮点比率/倍率增量（保留 4 位小数且保证 `> 0.0`）：`CriticalDamageRate`（0.010–0.040，2.0x 上限 0.080）、`AttackSpeed`（0.010–0.035，2.0x 上限 0.070）、`DamagePlusRate`（0.010–0.035，2.0x 上限 0.070）。
+- **词条上限与去重守卫**：`L011SoulOptionStore.saveOptions` 与 `L011SoulEquipSetStore.upsertSoulOption` 统一强制 `0 <= optionIndex < MAX_OPTIONS (3)` 与同 `(owner, oid)` 下 `stat_key` 唯一；越界或重复直接抛出 `IllegalArgumentException` 并回滚事务；`identifyAndPersistOptions(Database, ...)` 提交后同步调用 `L011SoulBonusCache.invalidateForCharacter(db, owner)`。
 
 ## 2. 功能开关与回滚
 
