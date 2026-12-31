@@ -1,6 +1,6 @@
-/* 【模块职责】解析并执行 SDB 静态 XML 的外部 SHA-256 基线清单核验，支持自动清单与强制模式。
- * 【上游入口与下游输出】SdbImporter.importAll 在导入前解析清单，逐文件核验相对路径与小写 64 位摘要。
- * 【线程模型与不变量】实例构建后不可变；清单启用时拒绝清单外文件与任何哈希失配，不写入数据库。
+/* 【模块职责】解析并执行 SDB 静态 XML 的外部 SHA-256 基线清单完备性预检与核验，支持自动清单与强制模式。
+ * 【上游入口与下游输出】SdbImporter.importAll 在写库前解析清单并预检全量文件集合与摘要，逐文件二次核验。
+ * 【线程模型与不变量】实例构建后不可变；清单启用时拒绝空清单、缺文件、清单外文件与任何哈希失配，不写入数据库。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更清单格式或严格模式属性后需复跑 L048SdbXmlIntegrityTest。
  */
 
@@ -11,8 +11,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 final class SdbManifestVerifier {
@@ -30,7 +35,10 @@ final class SdbManifestVerifier {
   }
 
   static SdbManifestVerifier resolve(Path realRoot, Map<String, String> explicitManifest) {
-    if (explicitManifest != null && !explicitManifest.isEmpty()) {
+    if (explicitManifest != null) {
+      if (explicitManifest.isEmpty()) {
+        throw new IllegalArgumentException("显式 SDB 基线清单不能为空");
+      }
       return new SdbManifestVerifier(true, normalizeExplicitMap(explicitManifest));
     }
     Path manifestPath = realRoot.resolve(MANIFEST_FILE_NAME);
@@ -41,6 +49,65 @@ final class SdbManifestVerifier {
       throw new IllegalStateException("强制清单模式下缺少基线清单文件: " + manifestPath);
     }
     return INACTIVE;
+  }
+
+  void verifyBeforeImport(Path realRoot, List<Path> files, SdbImportLimits limits) {
+    if (!active) {
+      return;
+    }
+    Map<String, Path> actualBySource = indexCandidateFiles(realRoot, files);
+    verifyCompleteness(actualBySource);
+    for (var entry : actualBySource.entrySet()) {
+      String digest = computeSafeSha256(realRoot, entry.getValue(), entry.getKey(), limits);
+      verify(entry.getKey(), digest);
+    }
+  }
+
+  private static Map<String, Path> indexCandidateFiles(Path realRoot, List<Path> files) {
+    Map<String, Path> actualBySource = new LinkedHashMap<>();
+    for (Path file : files) {
+      String sourceFile = realRoot.relativize(file).toString().replace('\\', '/');
+      actualBySource.put(sourceFile, file);
+    }
+    return actualBySource;
+  }
+
+  private void verifyCompleteness(Map<String, Path> actualBySource) {
+    List<String> missing = new ArrayList<>();
+    for (String expectedFile : expectedByFile.keySet()) {
+      if (!actualBySource.containsKey(expectedFile)) {
+        missing.add(expectedFile);
+      }
+    }
+    List<String> unlisted = new ArrayList<>();
+    for (String actualFile : actualBySource.keySet()) {
+      if (!expectedByFile.containsKey(actualFile)) {
+        unlisted.add(actualFile);
+      }
+    }
+    if (!missing.isEmpty() && !unlisted.isEmpty()) {
+      throw new IllegalStateException(
+          "SDB 基线清单完备性校验失败: 缺失文件=" + missing + ", 清单外文件=" + unlisted);
+    }
+    if (!missing.isEmpty()) {
+      throw new IllegalStateException("SDB 基线清单缺失受保护文件: " + missing);
+    }
+    if (!unlisted.isEmpty()) {
+      throw new IllegalStateException("SDB 基线清单存在未登记文件: " + unlisted);
+    }
+  }
+
+  private static String computeSafeSha256(
+      Path realRoot, Path file, String sourceFile, SdbImportLimits limits) {
+    try {
+      Path safeFile = SdbImportLimits.verifySafeFile(realRoot, file);
+      byte[] bytes = SdbImportLimits.readRegularFileBytes(safeFile, limits.maxFileBytes());
+      return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    } catch (IOException failure) {
+      throw new IllegalStateException("预检读取 SDB 文件失败: " + sourceFile, failure);
+    } catch (NoSuchAlgorithmException failure) {
+      throw new IllegalStateException("缺少 SHA-256 算法实现", failure);
+    }
   }
 
   void verify(String sourceFile, String actualSha256) {
@@ -74,7 +141,11 @@ final class SdbManifestVerifier {
       Path safeManifest = verifySafeManifestPath(realRoot, manifestPath);
       byte[] bytes = SdbImportLimits.readRegularFileBytes(safeManifest, MAX_MANIFEST_BYTES);
       String content = new String(bytes, StandardCharsets.UTF_8);
-      return parseManifestText(content);
+      Map<String, String> entries = parseManifestText(content);
+      if (entries.isEmpty()) {
+        throw new IllegalStateException("SDB 基线清单内容为空: " + manifestPath);
+      }
+      return entries;
     } catch (IOException failure) {
       throw new IllegalStateException("读取 SDB 基线清单失败: " + manifestPath, failure);
     }
