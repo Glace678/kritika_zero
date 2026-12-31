@@ -298,11 +298,16 @@ final class ShallowWaterFlux {
     }
 
     private static double wallPressure(double depth, double outwardVelocity, double scale) {
-        if (outwardVelocity == 0.0) {
+        if (outwardVelocity == 0.0 || depth <= 0.0 || !Double.isFinite(depth)
+                || !Double.isFinite(outwardVelocity) || !Double.isFinite(scale)) {
             return 0.0;
         }
         double waveSpeed = Math.abs(outwardVelocity) + Math.sqrt(GRAVITY * depth);
-        return scale * depth * outwardVelocity * (outwardVelocity + waveSpeed);
+        if (!Double.isFinite(waveSpeed)) {
+            return 0.0;
+        }
+        double pressure = scale * depth * outwardVelocity * (outwardVelocity + waveSpeed);
+        return Double.isFinite(pressure) ? pressure : 0.0;
     }
 
 }

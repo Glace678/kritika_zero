@@ -54,8 +54,16 @@ public final class WaterInteraction {
     /** Negative free-surface slopes yield a renderer-friendly, up-facing unit normal. */
     public static Normal normal(ShallowWater patch, int cellX, int cellY) {
         ShallowWater.Gradient gradient = patch.gradient(cellX, cellY);
-        double length = Math.hypot(1.0, Math.hypot(gradient.x(), gradient.y()));
-        return new Normal(-gradient.x() / length, 1.0 / length, -gradient.y() / length);
+        double gx = gradient.x();
+        double gy = gradient.y();
+        if (!Double.isFinite(gx) || !Double.isFinite(gy)) {
+            return new Normal(0.0, 1.0, 0.0);
+        }
+        double length = Math.hypot(1.0, Math.hypot(gx, gy));
+        if (!Double.isFinite(length) || length == 0.0) {
+            return new Normal(0.0, 1.0, 0.0);
+        }
+        return new Normal(-gx / length, 1.0 / length, -gy / length);
     }
 
     public static Exchange contact(ShallowWater patch, int cellX, int cellY, Action action,
