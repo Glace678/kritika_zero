@@ -75,13 +75,18 @@ public final class SpecialAttackStateService {
       long activatedAtMs, long expiresAtMs, long cooldownUntilMs, int triggerCount, long updatedAt,
       long sectorGeneration, String boundRunId) {}
 
-  private record TransitionOutcome(boolean accepted, String rejectReason, int resolvedTargetSerial) {
+  private record TransitionOutcome(
+      boolean accepted, String rejectReason, int resolvedTargetSerial, boolean consumeRuntimeGauge) {
     static TransitionOutcome accept(int targetSerial) {
-      return new TransitionOutcome(true, "", targetSerial);
+      return new TransitionOutcome(true, "", targetSerial, false);
+    }
+
+    static TransitionOutcome acceptAndConsumeRuntime(int targetSerial) {
+      return new TransitionOutcome(true, "", targetSerial, true);
     }
 
     static TransitionOutcome reject(String reason) {
-      return new TransitionOutcome(false, reason, 0);
+      return new TransitionOutcome(false, reason, 0, false);
     }
   }
 
@@ -123,10 +128,14 @@ public final class SpecialAttackStateService {
     }
 
     ensureSchemaPreCommitted(stateDao);
+    long runtimeGauge = Phase8GameplayRouter.serverAwakeningGauge(characterId);
     TransitionOutcome outcome = stateDao.runAtomic(
-        true, conn -> applyTransition(conn, characterId, opcode, requestedTarget, combat, currentRunId, nowMs));
+        true, conn -> applyTransition(conn, characterId, opcode, requestedTarget, combat, currentRunId, nowMs, runtimeGauge));
     if (!outcome.accepted()) {
       throw new BusinessRejectionException(outcome.rejectReason());
+    }
+    if (outcome.consumeRuntimeGauge()) {
+      Phase8GameplayRouter.consumeServerAwakeningGauge(characterId, REQUIRED_GAUGE);
     }
     if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE
         || opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE) {
@@ -386,10 +395,10 @@ public final class SpecialAttackStateService {
       current = expireToIdle(conn, current, nowMs);
     }
     if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE) {
-      return handleActivate(conn, current, requestedTarget, combat, sectorGeneration, currentRunId, nowMs);
+      return handleActivate(conn, current, requestedTarget, combat, sectorGeneration, currentRunId, nowMs, runtimeGauge);
     }
     if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_START) {
-      return handleStart(conn, current, requestedTarget, combat, sectorGeneration, nowMs, expired, sectorChanged);
+      return handleStart(conn, current, requestedTarget, combat, sectorGeneration, nowMs, expired, sectorChanged, runtimeGauge);
     }
     return handleInactivate(
         conn, current, requestedTarget, nowMs, expired, sectorChanged, previousState,
@@ -398,7 +407,7 @@ public final class SpecialAttackStateService {
 
   private static TransitionOutcome handleActivate(
       Connection conn, SessionSnapshot current, int requestedTarget,
-      StageCombatState combat, long sectorGeneration, String currentRunId, long nowMs) throws SQLException {
+      StageCombatState combat, long sectorGeneration, String currentRunId, long nowMs, long runtimeGauge) throws SQLException {
     Map<Integer, String> monsters = combat.monsterSerials();
     if (requestedTarget < 0) {
       return TransitionOutcome.reject("negative special attack target");
@@ -418,7 +427,8 @@ public final class SpecialAttackStateService {
     if (nowMs < current.cooldownUntilMs()) {
       return TransitionOutcome.reject("special attack on cooldown");
     }
-    if (current.gaugeValue() < REQUIRED_GAUGE) {
+    int effectiveGauge = Math.max(current.gaugeValue(), clampGauge(runtimeGauge));
+    if (effectiveGauge < REQUIRED_GAUGE) {
       return TransitionOutcome.reject("insufficient special attack gauge");
     }
     updateSession(
@@ -431,7 +441,7 @@ public final class SpecialAttackStateService {
   private static TransitionOutcome handleStart(
       Connection conn, SessionSnapshot current, int requestedTarget,
       StageCombatState combat, long sectorGeneration, long nowMs,
-      boolean expired, boolean sectorChanged) throws SQLException {
+      boolean expired, boolean sectorChanged, long runtimeGauge) throws SQLException {
     if (expired) {
       return TransitionOutcome.reject("special attack expired");
     }
@@ -447,17 +457,27 @@ public final class SpecialAttackStateService {
     if (current.targetSerial() > 0 && requestedTarget != current.targetSerial()) {
       return TransitionOutcome.reject("mismatched special attack target");
     }
-    if (current.gaugeValue() < REQUIRED_GAUGE) {
+    int effectiveGauge = Math.max(current.gaugeValue(), clampGauge(runtimeGauge));
+    if (effectiveGauge < REQUIRED_GAUGE) {
       return TransitionOutcome.reject("insufficient special attack gauge");
     }
-    int nextGauge = current.gaugeValue() - REQUIRED_GAUGE;
+    int nextGauge = Math.max(0, current.gaugeValue() - REQUIRED_GAUGE);
     int nextTriggers = current.triggerCount() + 1;
     updateSession(
         conn, current.characterId(), State.STARTED, requestedTarget, nextGauge,
         current.activatedAtMs(), nowMs + ACTIVE_DURATION_MS, nowMs + COOLDOWN_MS, nextTriggers,
         nowMs, sectorGeneration, normalizeRunId(current.boundRunId()));
     mirrorProgressionState(conn, current.characterId(), State.STARTED.name(), nextTriggers, nowMs);
-    return TransitionOutcome.accept(requestedTarget);
+    return runtimeGauge > 0L
+        ? TransitionOutcome.acceptAndConsumeRuntime(requestedTarget)
+        : TransitionOutcome.accept(requestedTarget);
+  }
+
+  private static int clampGauge(long value) {
+    if (value <= 0L) {
+      return 0;
+    }
+    return (int) Math.min(MAX_GAUGE, value);
   }
 
   private static TransitionOutcome handleInactivate(

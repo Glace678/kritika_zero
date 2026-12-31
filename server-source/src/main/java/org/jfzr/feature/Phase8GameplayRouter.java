@@ -271,6 +271,27 @@ public final class Phase8GameplayRouter {
     return updated.gaugePoint();
   }
 
+  public static long consumeServerAwakeningGauge(int characterId, long cost) {
+    if (characterId <= 0 || cost <= 0L) {
+      return serverAwakeningGauge(characterId);
+    }
+    AwakeningRuntimeState updated =
+        AWAKENING_GAUGES.computeIfPresent(
+            characterId,
+            (id, prev) -> {
+              long cur = prev.gaugePoint();
+              long next = cur - Math.min(cur, cost);
+              return new AwakeningRuntimeState(
+                  next,
+                  prev.modeActive(),
+                  prev.activatedAtMs(),
+                  prev.expiresAtMs(),
+                  prev.gaugeIndex(),
+                  prev.boundStage());
+            });
+    return updated == null ? 0L : updated.gaugePoint();
+  }
+
   public static long applyAuthoritativeDeadlyGaugeReport(
       int characterId, long reportedOld, long reportedNew, long maxStep) {
     if (characterId <= 0

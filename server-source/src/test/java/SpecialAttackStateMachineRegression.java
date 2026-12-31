@@ -19,13 +19,16 @@ import org.jfzr.feature.ContractAndLuckyService;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12WaveHandlers;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.feature.SpecialAttackStateService;
 import org.jfzr.feature.SpecialAttackStateService.SessionSnapshot;
 import org.jfzr.feature.SpecialAttackStateService.State;
+import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -63,6 +66,9 @@ public final class SpecialAttackStateMachineRegression {
       verifyLegacyContractDirectCallCompat(db);
       verifyEndToEndViaWaveRouter(db, stateDao);
       verifyCrossRunAndVillageSessionIsolation(stateDao, tempDir);
+      verifyPhase8AwakeningGaugeBridge(stateDao);
+      verifyAwakeningDoubleSpendAndRollbackGuards(stateDao);
+      verifyCombatHitReportEndToEndBridge(db, stateDao);
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
     }
@@ -1275,6 +1281,344 @@ public final class SpecialAttackStateMachineRegression {
         session.stageRoom().combat().playerSerial() == playerSerial
             && session.stageRoom().combat().monsterSerials().containsKey(monsterSerial),
         "combat room bound with player and monster serial");
+  }
+
+  private static void verifyPhase8AwakeningGaugeBridge(P12WaveStateDao stateDao) {
+    int charId = 301;
+    long t0 = 1_700_003_000_000L;
+    Phase8GameplayRouter.clearAwakeningState(charId);
+    try {
+      Session session = boundSession(charId, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, charId, true);
+
+      // 9 non-EX hits (90L) without calling chargeGauge -> rejected
+      Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 90L);
+      expectRejectedWithReason(
+          stateDao,
+          charId,
+          session,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          t0,
+          "insufficient special attack gauge",
+          "90L runtime gauge rejected on 0x6AB1");
+
+      // 10th non-EX hit (+10L -> 100L) -> 0x6AB1 -> 0x1B23 -> 0x421F all succeed
+      Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 10L);
+      check(Phase8GameplayRouter.serverAwakeningGauge(charId) == 100L, "runtime gauge reached 100L");
+
+      Map<String, Object> actOverrides = new LinkedHashMap<>();
+      SpecialAttackStateService.handle(
+          stateDao,
+          charId,
+          session,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          actOverrides,
+          t0);
+      SessionSnapshot afterAct = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      check(
+          afterAct.state() == State.ACTIVATED && afterAct.gaugeValue() == 0,
+          "0x6AB1 activated via runtime gauge without inflating persisted gauge_value");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(charId) == 100L,
+          "0x6AB1 does not prematurely consume runtime gauge");
+
+      SpecialAttackStateService.handle(
+          stateDao,
+          charId,
+          session,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 500L);
+      SessionSnapshot afterStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      check(
+          afterStart.state() == State.STARTED && afterStart.triggerCount() == 1,
+          "0x1B23 transitioned to STARTED and incremented trigger_count");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
+          "0x1B23 atomically consumed 100L from Phase8 runtime awakening gauge");
+
+      SpecialAttackStateService.handle(
+          stateDao,
+          charId,
+          session,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 1_000L);
+      check(
+          SpecialAttackStateService.loadSnapshot(stateDao, charId).state() == State.IDLE,
+          "0x421F transitioned back to IDLE");
+
+      // consumeServerAwakeningGauge boundary checks
+      check(
+          Phase8GameplayRouter.consumeServerAwakeningGauge(0, 100L) == 0L,
+          "consumeServerAwakeningGauge ignores invalid characterId");
+      Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 40L);
+      check(
+          Phase8GameplayRouter.consumeServerAwakeningGauge(charId, 0L) == 40L,
+          "consumeServerAwakeningGauge with non-positive cost keeps current gauge");
+      check(
+          Phase8GameplayRouter.consumeServerAwakeningGauge(charId, 100L) == 0L,
+          "consumeServerAwakeningGauge clamps to 0 when cost exceeds current gauge");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(charId);
+    }
+  }
+
+  private static void verifyAwakeningDoubleSpendAndRollbackGuards(P12WaveStateDao stateDao) {
+    int doubleSpendChar = 302;
+    int rollbackChar = 303;
+    long t0 = 1_700_004_000_000L;
+    Phase8GameplayRouter.clearAwakeningState(doubleSpendChar);
+    Phase8GameplayRouter.clearAwakeningState(rollbackChar);
+    try {
+      // 1) Anti-double-spend: 1000L consumed by 0x4DF6 -> 0x6AB1 rejected
+      Session dsSession = boundSession(doubleSpendChar, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, doubleSpendChar, true);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(doubleSpendChar, 1000L);
+      long afterDeadly =
+          Phase8GameplayRouter.validateAndConsumeAwakeningGauge(
+              doubleSpendChar, true, 1000L, 0L, 1000L, 1000L);
+      check(afterDeadly == 0L, "0x4DF6 validateAndConsumeAwakeningGauge zeroed runtime gauge");
+      expectRejectedWithReason(
+          stateDao,
+          doubleSpendChar,
+          dsSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          t0,
+          "insufficient special attack gauge",
+          "0x6AB1 rejected after 0x4DF6 consumed runtime gauge");
+
+      // Also verify no stale persisted mirror after a 1000L -> 900L special attack + 0x4DF6 drain
+      Phase8GameplayRouter.chargeServerAwakeningGauge(doubleSpendChar, 1000L);
+      SpecialAttackStateService.handle(
+          stateDao,
+          doubleSpendChar,
+          dsSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0);
+      SpecialAttackStateService.handle(
+          stateDao,
+          doubleSpendChar,
+          dsSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 200L);
+      SpecialAttackStateService.handle(
+          stateDao,
+          doubleSpendChar,
+          dsSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 400L);
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(doubleSpendChar) == 900L,
+          "runtime gauge dropped from 1000L to 900L after 0x1B23");
+      Phase8GameplayRouter.chargeServerAwakeningGauge(doubleSpendChar, 100L);
+      Phase8GameplayRouter.validateAndConsumeAwakeningGauge(
+          doubleSpendChar, true, 1000L, 0L, 1000L, 1000L);
+      expectRejectedWithReason(
+          stateDao,
+          doubleSpendChar,
+          dsSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          t0 + SpecialAttackStateService.COOLDOWN_MS + 1_000L,
+          "insufficient special attack gauge",
+          "no stale persisted mirror allows double-spend after 0x4DF6");
+
+      // 2) Rejection/failure does not deduct runtime gauge
+      Session rbSession = boundSession(rollbackChar, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, rollbackChar, true);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(rollbackChar, 100L);
+
+      expectRejected(
+          stateDao,
+          rollbackChar,
+          rbSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          t0,
+          "0x1B23 without 0x6AB1 rejected");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(rollbackChar) == 100L,
+          "rejected 0x1B23 without 0x6AB1 preserves 100L runtime gauge");
+
+      SpecialAttackStateService.handle(
+          stateDao,
+          rollbackChar,
+          rbSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(0)),
+          new LinkedHashMap<>(),
+          t0);
+      expectRejected(
+          stateDao,
+          rollbackChar,
+          rbSession,
+          new Packet(
+              P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(FORGED_MONSTER_SERIAL)),
+          t0 + 200L,
+          "0x1B23 with forged target rejected");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(rollbackChar) == 100L,
+          "rejected 0x1B23 with forged target preserves 100L runtime gauge");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(doubleSpendChar);
+      Phase8GameplayRouter.clearAwakeningState(rollbackChar);
+    }
+  }
+
+  private static void verifyCombatHitReportEndToEndBridge(Database db, P12WaveStateDao stateDao)
+      throws Exception {
+    int charId = 304;
+    Phase8GameplayRouter.clearAwakeningState(charId);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Path combatResources = createMinimalCombatResourceRoot();
+    try {
+      Session live = new Session("special-attack-online-" + charId, channel, Stage.GAME);
+      live.characterId(charId);
+      live.account("TestPlayer" + charId);
+      live.playerSerial(PLAYER_SERIAL);
+      live.villageEntry(false);
+      live.combatPlayerHp(1000.0);
+      live.scenePosition(new float[] {100.0f, 0.0f, 0.0f});
+      live.actorStatusValues(
+          Map.of("MaxHp", 1000.0, "AttackPower", 10.0, "Armor", 10.0, "HitRating", 100.0));
+      live.stageRoom().combat().bindCombat(db, combatResources, live, 1, 1, "NORMAL");
+      bindCombatRoom(live, PLAYER_SERIAL, MONSTER_SERIAL);
+      registerTestOpponent(live.stageRoom().combat(), MONSTER_SERIAL, 10_000L);
+      live.lootPosition(MONSTER_SERIAL, new float[] {150.0f, 0.0f, 0.0f});
+      SpecialAttackStateService.setAwakened(stateDao, charId, true);
+
+      byte[] hitPayload = buildSingleHitReportPayload(PLAYER_SERIAL, MONSTER_SERIAL);
+      int totalHits = 0;
+      for (int i = 0; i < 10; i++) {
+        if (i > 0 && i % 3 == 0) {
+          Thread.sleep(115L);
+        }
+        totalHits += CombatHandler.onHitReport(live, hitPayload, (op, body) -> {});
+      }
+      check(totalHits == 10, "CombatHandler.onHitReport applied 10 non-EX hits");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(charId) == 100L,
+          "10 non-EX hits via CombatHandler.onHitReport charged runtime gauge to 100L");
+
+      assertLiveWireReply(
+          db, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, 1, "hit-bridge 0xDF38");
+      Packet startPacket =
+          livePacket(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL), 2);
+      check(
+          dispatchViaRouter(db, live, startPacket).isEmpty(),
+          "hit-bridge 0x1B23 emits 0 replies");
+      SessionSnapshot afterStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      check(
+          afterStart.state() == State.STARTED && afterStart.triggerCount() == 1,
+          "hit-bridge 0x1B23 transitioned to STARTED and incremented trigger_count");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
+          "hit-bridge 0x1B23 deducted runtime gauge back to 0L");
+
+      assertLiveWireReply(
+          db, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, 3, "hit-bridge 0xACEE");
+      check(
+          SpecialAttackStateService.loadSnapshot(stateDao, charId).state() == State.IDLE,
+          "hit-bridge 0x421F returned state to IDLE");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(charId);
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void registerTestOpponent(
+      StageCombatState room, int monsterSerial, long maxHp) throws Exception {
+    var rosterField = StageCombatState.class.getDeclaredField("roster");
+    rosterField.setAccessible(true);
+    Object roster = rosterField.get(room);
+    var opponentsField = roster.getClass().getDeclaredField("opponents");
+    opponentsField.setAccessible(true);
+    Map<Integer, Object> opponents = (Map<Integer, Object>) opponentsField.get(roster);
+    Class<?> opponentClass = Class.forName("org.jfzr.protocol.StageMonsterRoster$Opponent");
+    var opponentCtor =
+        opponentClass.getDeclaredConstructor(
+            String.class, org.jfzr.combat.NpcCombatStatsResolver.Stats.class);
+    opponentCtor.setAccessible(true);
+    var npcActor =
+        new org.jfzr.combat.DamageFormulaEngine.Actor(
+            1, false, "NORMAL", Map.of("AttackPower", 10.0, "Armor", 10.0, "HitRating", 100.0));
+    var npcStats = new org.jfzr.combat.NpcCombatStatsResolver.Stats(maxHp, npcActor);
+    opponents.put(monsterSerial, opponentCtor.newInstance("GoblinFrontier_Soldier", npcStats));
+    room.monsterHp(monsterSerial, (double) maxHp);
+  }
+
+  private static Path createMinimalCombatResourceRoot() throws Exception {
+    Path root = Files.createTempDirectory("jfzr-sa-combat-res-");
+    Path formulaDir = Files.createDirectories(root.resolve("Common/Script/Formula"));
+    Files.writeString(
+        formulaDir.resolve("NpcStatus.lua"), "NpcStatus[\"MaxHp\"][1].Basis = 100;\n");
+    Files.writeString(
+        formulaDir.resolve("RequiredValueTable.lua"),
+        String.join(
+            "\n",
+            "RequiredArmorList[1] = 100;",
+            "Armor_BaseProbability = 0.2;",
+            "Armor_DeltaPerValueDiff = 0.1;",
+            "Armor_Min = 0.0;",
+            "Armor_Max = 0.8;",
+            "RequiredHitRatingList[1] = 100;",
+            "HitRating_BaseProbability = 1.0;",
+            "HitRating_DeltaPerValueDiff = 0.0;",
+            "HitRating_Min = 1.0;",
+            "HitRating_Max = 1.0;",
+            "RequiredEvadeRatingList[1] = 100;",
+            "EvadeRating_BaseProbability = 0.0;",
+            "EvadeRating_DeltaPerValueDiff = 0.0;",
+            "EvadeRating_Min = 0.0;",
+            "EvadeRating_Max = 0.0;",
+            "RequiredCriticalRatingList[1] = 100;",
+            "CriticalRating_BaseProbability = 0.0;",
+            "CriticalRating_DeltaPerValueDiff = 0.0;",
+            "CriticalRating_Min = 0.0;",
+            "CriticalRating_Max = 0.0;",
+            "RequiredEvadeCriticalRatingList[1] = 100;",
+            "EvadeCriticalRating_BaseProbability = 0.0;",
+            "EvadeCriticalRating_DeltaPerValueDiff = 0.0;",
+            "EvadeCriticalRating_Min = 0.0;",
+            "EvadeCriticalRating_Max = 0.0;\n"));
+    Path stageDir = Files.createDirectories(root.resolve("Common/Database/Stage"));
+    Files.writeString(
+        stageDir.resolve("StageDifficultySettings.xml"),
+        "<allm><StageDifficultySettings><item><Id value='NORMAL'/>"
+            + "<StatusIncreaseRate><item><key value='MaxHp'/><value value='1.0'/></item>"
+            + "</StatusIncreaseRate></item></StageDifficultySettings></allm>");
+    return root;
+  }
+
+  private static byte[] buildSingleHitReportPayload(int attackerSerial, int targetSerial) {
+    ByteBuffer buf = ByteBuffer.allocate(8 + 109 + 3).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(StageCombatState.HIT_MAGIC);
+    buf.putInt(1);
+    buf.putInt(8 + 8, targetSerial);
+    buf.putInt(8 + 12, attackerSerial);
+    return buf.array();
+  }
+
+  private static void expectRejectedWithReason(
+      P12WaveStateDao stateDao,
+      int charId,
+      Session session,
+      Packet packet,
+      long nowMs,
+      String expectedReason,
+      String context) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    try {
+      SpecialAttackStateService.handle(stateDao, charId, session, packet, overrides, nowMs);
+      throw new AssertionError("Expected BusinessRejectionException: " + context);
+    } catch (BusinessRejectionException expected) {
+      check(
+          expectedReason.equals(expected.getMessage()),
+          context + " (reason=" + expected.getMessage() + ")");
+      SocialBody.reject(packet, overrides);
+    }
   }
 
   private static byte[] u32(int value) {
