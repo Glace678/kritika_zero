@@ -540,30 +540,15 @@ public final class P12FriendMentorService {
                 SocialBody.require(updated == 1, "active_binding_not_found");
                 return 0L;
               }
-              int updated =
-                  exec(
+              long penaltyExpireAt =
+                  closeActiveBindingInTx(
                       conn,
-                      "UPDATE p12_mentor_binding SET status='BROKEN',break_requester_id=0,"
-                          + "break_requested_at=0,break_expires_at=0,updated_at=? "
-                          + "WHERE id=? AND status='ACTIVE'",
-                      now,
-                      target.bindingId());
-              SocialBody.require(updated == 1, "active_binding_not_found");
-              long penaltyExpireAt = now + FORCE_BREAK_PENALTY_SECONDS;
-              exec(
-                  conn,
-                  "INSERT INTO p12_mentor_penalty(character_id,penalty_expire_at,reason,updated_at) "
-                      + "VALUES(?,?,?,?) "
-                      + "ON CONFLICT(character_id) DO UPDATE SET "
-                      + "penalty_expire_at=excluded.penalty_expire_at,"
-                      + "reason=excluded.reason,updated_at=excluded.updated_at",
-                  oid,
-                  penaltyExpireAt,
-                  "FORCE_BREAK",
-                  now);
-              long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
-              recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
-              recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
+                      target.bindingId(),
+                      target.mentorId(),
+                      target.apprenticeId(),
+                      oid,
+                      "FORCE_BREAK",
+                      now);
               return toAppleMicros(penaltyExpireAt);
             });
     overrides.put("RequestType", requestType);
@@ -591,15 +576,14 @@ public final class P12FriendMentorService {
                       && target.breakExpiresAt() > now,
                   "break_request_not_pending");
               if (agree) {
-                int updated =
-                    exec(
-                        conn,
-                        "UPDATE p12_mentor_binding SET status='BROKEN',break_requester_id=0,"
-                            + "break_requested_at=0,break_expires_at=0,updated_at=? "
-                            + "WHERE id=? AND status='ACTIVE'",
-                        now,
-                        bindingId);
-                SocialBody.require(updated == 1, "active_binding_not_found");
+                closeActiveBindingInTx(
+                    conn,
+                    target.bindingId(),
+                    target.mentorId(),
+                    target.apprenticeId(),
+                    0L,
+                    null,
+                    now);
                 return 0L;
               }
               int updated =
@@ -670,6 +654,14 @@ public final class P12FriendMentorService {
 
   private record ActiveBreakTarget(
       long bindingId, long mentorId, long apprenticeId, long breakRequesterId, long breakExpiresAt) {}
+
+  private record AccountPairBinding(
+      long bindingId,
+      long mentorId,
+      long apprenticeId,
+      String status,
+      long mentorAccountId,
+      long apprenticeAccountId) {}
 
   private static long readNonNegativeLong(SocialBody body, String reason) {
     long lo = Integer.toUnsignedLong(body.number());
@@ -890,6 +882,134 @@ public final class P12FriendMentorService {
         cooldownUntil);
   }
 
+  private static long recordForceBreakPenalty(
+      Connection conn, long characterId, String reason, long now) throws SQLException {
+    long penaltyExpireAt = now + FORCE_BREAK_PENALTY_SECONDS;
+    exec(
+        conn,
+        "INSERT INTO p12_mentor_penalty(character_id,penalty_expire_at,reason,updated_at) "
+            + "VALUES(?,?,?,?) "
+            + "ON CONFLICT(character_id) DO UPDATE SET "
+            + "penalty_expire_at=MAX(penalty_expire_at,excluded.penalty_expire_at),"
+            + "reason=excluded.reason,updated_at=excluded.updated_at",
+        characterId,
+        penaltyExpireAt,
+        reason,
+        now);
+    return penaltyExpireAt;
+  }
+
+  static long closeActiveBindingInTx(
+      Connection conn,
+      long bindingId,
+      long mentorId,
+      long apprenticeId,
+      long penaltyCharacterId,
+      String penaltyReason,
+      long now)
+      throws SQLException {
+    int updated =
+        exec(
+            conn,
+            "UPDATE p12_mentor_binding SET status='BROKEN',break_requester_id=0,"
+                + "break_requested_at=0,break_expires_at=0,updated_at=? "
+                + "WHERE id=? AND status='ACTIVE'",
+            now,
+            bindingId);
+    SocialBody.require(updated == 1, "active_binding_not_found");
+    long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
+    recordUnbindCooldown(conn, mentorId, cooldownUntil);
+    recordUnbindCooldown(conn, apprenticeId, cooldownUntil);
+    if (penaltyCharacterId > 0L && penaltyReason != null && !penaltyReason.isEmpty()) {
+      return recordForceBreakPenalty(conn, penaltyCharacterId, penaltyReason, now);
+    }
+    return 0L;
+  }
+
+  public static void breakBindingsBetweenAccounts(
+      Connection conn, long actorAccountId, long targetAccountId) throws SQLException {
+    if (actorAccountId <= 0L || targetAccountId <= 0L || actorAccountId == targetAccountId) {
+      return;
+    }
+    if (!tableExists(conn, "p12_mentor_binding")) {
+      return;
+    }
+    ensureMentorSchema(conn);
+    List<AccountPairBinding> bindings =
+        queryAccountPairBindings(conn, actorAccountId, targetAccountId);
+    if (bindings.isEmpty()) {
+      return;
+    }
+    long now = nowEpochSecond();
+    for (AccountPairBinding row : bindings) {
+      if ("ACTIVE".equals(row.status())) {
+        long penaltyCharId = 0L;
+        if (row.mentorAccountId() == actorAccountId) {
+          penaltyCharId = row.mentorId();
+        } else if (row.apprenticeAccountId() == actorAccountId) {
+          penaltyCharId = row.apprenticeId();
+        }
+        closeActiveBindingInTx(
+            conn,
+            row.bindingId(),
+            row.mentorId(),
+            row.apprenticeId(),
+            penaltyCharId,
+            "BLOCK_FORCE_BREAK",
+            now);
+      } else {
+        exec(
+            conn,
+            "UPDATE p12_mentor_binding SET status='BROKEN',break_requester_id=0,"
+                + "break_requested_at=0,break_expires_at=0,updated_at=? "
+                + "WHERE id=? AND status='PENDING'",
+            now,
+            row.bindingId());
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static List<AccountPairBinding> queryAccountPairBindings(
+      Connection conn, long actorAccountId, long targetAccountId) throws SQLException {
+    String sql =
+        "SELECT b.id, b.mentor_id, b.apprentice_id, b.status, m.account_id, a.account_id "
+            + "FROM p12_mentor_binding b "
+            + "JOIN game_character m ON m.id=b.mentor_id "
+            + "JOIN game_character a ON a.id=b.apprentice_id "
+            + "WHERE b.status IN ('PENDING','ACTIVE') "
+            + "AND ((m.account_id=? AND a.account_id=?) OR (m.account_id=? AND a.account_id=?))";
+    List<AccountPairBinding> out = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, actorAccountId);
+      ps.setLong(2, targetAccountId);
+      ps.setLong(3, targetAccountId);
+      ps.setLong(4, actorAccountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          out.add(
+              new AccountPairBinding(
+                  rs.getLong(1),
+                  rs.getLong(2),
+                  rs.getLong(3),
+                  rs.getString(4),
+                  rs.getLong(5),
+                  rs.getLong(6)));
+        }
+      }
+    }
+    return out;
+  }
+
   private static void requireActiveMentorRegistration(
       Connection conn, long registId, long mentorId) throws SQLException {
     long matched = registId > 0
@@ -1035,21 +1155,22 @@ public final class P12FriendMentorService {
           ensureMentorSchema(conn);
           BreakTarget target = findBreakTarget(conn, actorId, bindingId);
           long now = nowEpochSecond();
+          if ("ACTIVE".equals(target.status())) {
+            closeActiveBindingInTx(
+                conn, bindingId, target.mentorId(), target.apprenticeId(), 0L, null, now);
+            return null;
+          }
           int updated =
               exec(
                   conn,
-                  "UPDATE p12_mentor_binding SET status='BROKEN',updated_at=? "
-                      + "WHERE id=? AND (mentor_id=? OR apprentice_id=?) AND status IN ('PENDING','ACTIVE')",
+                  "UPDATE p12_mentor_binding SET status='BROKEN',break_requester_id=0,"
+                      + "break_requested_at=0,break_expires_at=0,updated_at=? "
+                      + "WHERE id=? AND (mentor_id=? OR apprentice_id=?) AND status='PENDING'",
                   now,
                   bindingId,
                   actorId,
                   actorId);
           SocialBody.require(updated == 1, "mentor_binding_not_found");
-          if ("ACTIVE".equals(target.status())) {
-            long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
-            recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
-            recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
-          }
           return null;
         });
   }

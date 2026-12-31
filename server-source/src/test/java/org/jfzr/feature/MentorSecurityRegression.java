@@ -106,6 +106,18 @@ public final class MentorSecurityRegression {
     }
   }
 
+  private static String scalarText(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
   private static void exec(Database db, String sql) throws Exception {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
@@ -742,6 +754,177 @@ public final class MentorSecurityRegression {
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
   }
 
+  private static void testNegotiatedBreakCooldownAndBlockUnbindContract(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(30,'neg_mentor_acc','',0),(31,'neg_pupil_acc','',0),"
+            + "(32,'blk_mentor_acc','',0),(33,'blk_pupil_acc','',0),"
+            + "(34,'pend_mentor_acc','',0),(35,'pend_pupil_acc','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(30,30,0,'NegMentor',1,70,10000,NULL),"
+            + "(31,31,0,'NegPupil',2,30,5000,NULL),"
+            + "(32,32,0,'BlkMentor',1,70,10000,NULL),"
+            + "(33,33,0,'BlkPupil',2,30,5000,NULL),"
+            + "(34,34,0,'PendMentor',1,70,10000,NULL),"
+            + "(35,35,0,'PendPupil',2,30,5000,NULL)");
+
+    // 场景 1：协商解除（OP_BREAK_MENTOR + OP_BREAK_MENTOR_AGREE）写入双方 24h 解绑冷却且不施加惩罚
+    Session negMentor = makeSession(30, 30L, "neg_mentor_acc");
+    Session negPupil = makeSession(31, 31L, "neg_pupil_acc");
+    long negRegId = P12FriendMentorService.registerMentor(dao, 30L, "NegMentor", 0, "NM", "Open");
+    long negBindingId = P12FriendMentorService.applyMentor(dao, negRegId, 30L, 31L);
+    check(P12FriendMentorService.replyMentor(dao, 30L, negBindingId, true), "neg pair bound ACTIVE");
+
+    check(
+        accepted(
+            dispatch(
+                db,
+                negPupil,
+                P12FriendMentorService.OP_BREAK_MENTOR,
+                new PacketWriter()
+                    .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
+                    .u64(negBindingId)
+                    .toByteArray())),
+        "negotiate break request accepted");
+    long agreeNow = clock.epochSec;
+    check(
+        accepted(
+            dispatch(
+                db,
+                negMentor,
+                P12FriendMentorService.OP_BREAK_MENTOR_AGREE,
+                new PacketWriter().u64(negBindingId).u8(1).toByteArray())),
+        "negotiate break agree accepted");
+    check(
+        "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", negBindingId)),
+        "negotiated break transitions binding to BROKEN");
+    check(
+        scalar(
+                db,
+                "SELECT break_requester_id + break_requested_at + break_expires_at "
+                    + "FROM p12_mentor_binding WHERE id=?",
+                negBindingId)
+            == 0L,
+        "negotiated break clears break negotiation fields");
+    long expectedNegCooldown = agreeNow + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS;
+    check(
+        scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=30")
+                == expectedNegCooldown
+            && scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=31")
+                == expectedNegCooldown,
+        "negotiated break writes 24h cooldown for both mentor and apprentice");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (30,31)") == 0L,
+        "negotiated break writes no mentor penalty");
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, negRegId, 30L, 31L),
+        "mentor_unbind_cooldown_active",
+        "re-apply during negotiated break cooldown rejected");
+    clock.epochSec += P12FriendMentorService.UNBIND_COOLDOWN_SECONDS + 1;
+    long negRebindId = P12FriendMentorService.applyMentor(dao, negRegId, 30L, 31L);
+    check(
+        P12FriendMentorService.replyMentor(dao, 30L, negRebindId, true),
+        "re-apply succeeds after negotiated break cooldown expires");
+
+    // 场景 2：拉黑解除活跃师徒后立即取消拉黑，双方写入 24h 冷却，发起方写入 24h BLOCK_FORCE_BREAK 惩罚
+    Session blkMentor = makeSession(32, 32L, "blk_mentor_acc");
+    Session blkPupil = makeSession(33, 33L, "blk_pupil_acc");
+    long blkRegId = P12FriendMentorService.registerMentor(dao, 32L, "BlkMentor", 0, "BM", "Open");
+    long blkBindingId = P12FriendMentorService.applyMentor(dao, blkRegId, 32L, 33L);
+    check(P12FriendMentorService.replyMentor(dao, 32L, blkBindingId, true), "blk pair bound ACTIVE");
+    // 先挂起协商解除字段，验证拉黑联动会一并清零
+    check(
+        accepted(
+            dispatch(
+                db,
+                blkPupil,
+                P12FriendMentorService.OP_BREAK_MENTOR,
+                new PacketWriter()
+                    .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
+                    .u64(blkBindingId)
+                    .toByteArray())),
+        "blk pair negotiate break seeded before block");
+    long blockNow = clock.epochSec;
+    check(
+        accepted(
+            dispatch(
+                db,
+                blkMentor,
+                P12FriendMentorService.OP_ADD_BLOCKING,
+                RoleListBuilder.wstr("BlkPupil"))),
+        "OP_ADD_BLOCKING accepted on active mentor pair");
+    check(
+        accepted(
+            dispatch(
+                db,
+                blkMentor,
+                P12FriendMentorService.OP_DELETE_BLOCKING,
+                RoleListBuilder.wstr("BlkPupil"))),
+        "OP_DELETE_BLOCKING accepted immediately after block");
+    check(
+        "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", blkBindingId)),
+        "blocking transitions ACTIVE mentor binding to BROKEN");
+    check(
+        scalar(
+                db,
+                "SELECT break_requester_id + break_requested_at + break_expires_at "
+                    + "FROM p12_mentor_binding WHERE id=?",
+                blkBindingId)
+            == 0L,
+        "blocking clears pending break negotiation fields");
+    long expectedBlkCooldown = blockNow + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS;
+    long expectedBlkPenalty = blockNow + P12FriendMentorService.FORCE_BREAK_PENALTY_SECONDS;
+    check(
+        scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=32")
+                == expectedBlkCooldown
+            && scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=33")
+                == expectedBlkCooldown,
+        "blocking ACTIVE binding writes 24h cooldown for both sides");
+    check(
+        scalar(db, "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=32")
+                == expectedBlkPenalty
+            && "BLOCK_FORCE_BREAK"
+                .equals(scalarText(db, "SELECT reason FROM p12_mentor_penalty WHERE character_id=32")),
+        "blocking ACTIVE binding writes 24h BLOCK_FORCE_BREAK penalty for blocker character");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id=33") == 0L,
+        "blocking ACTIVE binding does not penalize blocked counterpart");
+    expectRejectCode(
+        () -> P12FriendMentorService.registerMentor(dao, 32L, "BlkMentor", 0, "BM2", "Retry"),
+        "mentor_penalty_active",
+        "blocker registerMentor rejected during BLOCK_FORCE_BREAK penalty");
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, blkRegId, 32L, 33L),
+        "mentor_unbind_cooldown_active",
+        "re-apply after block+unblock rejected during 24h cooldown");
+
+    // 场景 3：仅有 PENDING 拜师申请时拉黑对方，记录转为 BROKEN 但双方均无冷却与惩罚
+    Session pendMentor = makeSession(34, 34L, "pend_mentor_acc");
+    long pendRegId = P12FriendMentorService.registerMentor(dao, 34L, "PendMentor", 0, "PM", "Open");
+    long pendBindingId = P12FriendMentorService.applyMentor(dao, pendRegId, 34L, 35L);
+    check(
+        accepted(
+            dispatch(
+                db,
+                pendMentor,
+                P12FriendMentorService.OP_ADD_BLOCKING,
+                RoleListBuilder.wstr("PendPupil"))),
+        "OP_ADD_BLOCKING accepted on pending mentor apply");
+    check(
+        "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", pendBindingId)),
+        "blocking transitions PENDING mentor apply to BROKEN");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_cooldown WHERE character_id IN (34,35)") == 0L,
+        "blocking PENDING apply writes no mentor cooldown");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (34,35)") == 0L,
+        "blocking PENDING apply writes no mentor penalty");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -756,6 +939,7 @@ public final class MentorSecurityRegression {
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
         testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
+        testNegotiatedBreakCooldownAndBlockUnbindContract(db, dao, clock);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
