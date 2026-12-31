@@ -45,6 +45,10 @@ public final class InventorySerialAllocationRegression {
     checks += scenarioDTownShopBusinessRejectionPacket();
     checks += scenarioECrossTableEscrowAndSalvageScan();
     checks += scenarioFSalvageOccupiedAndMerchantSaleFloor();
+    checks += scenarioGHighSerialAntiDos();
+    checks += scenarioHLegacySchemaWithoutSerialHi();
+    checks += scenarioIPermanentVehicleOccupancyAndFloor();
+    checks += scenarioJUnsignedLowMaskConsistency();
     System.out.printf("PASS InventorySerialAllocationRegression checks=%d%n", checks);
   }
 
@@ -293,6 +297,132 @@ public final class InventorySerialAllocationRegression {
         tx.commit();
       }
       checks += 1;
+    }
+    return checks;
+  }
+
+  private static int scenarioGHighSerialAntiDos() throws Exception {
+    int checks = 0;
+    try (var fx = new ShopFixture(false)) {
+      fx.exec("""
+          CREATE TABLE p14_salvage_recovery(
+            ticket INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_serial INTEGER NOT NULL,
+            item_serial_hi INTEGER DEFAULT 0
+          )
+          """);
+      long pollutedSerial = 0x1_0000_0001L;
+      fx.exec("""
+          INSERT INTO character_inventory(character_id,tab,slot_index,slot_key,item_serial,
+            item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped)
+          VALUES(1,3,0,?, ?,0,'Material_Accessory_01',1,'MIDDLE',80.25,1,0),
+                (1,3,1,?, 120,0,'Material_Accessory_01',1,'MIDDLE',80.25,1,0)
+          """, SlotKey.of(0), pollutedSerial, SlotKey.of(1));
+      fx.exec("INSERT INTO p14_salvage_recovery(item_serial,item_serial_hi) VALUES(?,0),(240,0)",
+          pollutedSerial);
+      long first = allocateSerial(fx);
+      require(first == 241L, "存在 0x1_0000_0001L 高位污染记录时应跳过并分配 241，实际=" + first);
+      long second = allocateSerial(fx);
+      require(second == 242L, "后续发号应严格递增至 242，实际=" + second);
+      checks += 2;
+    }
+    return checks;
+  }
+
+  private static int scenarioHLegacySchemaWithoutSerialHi() throws Exception {
+    int checks = 0;
+    Path dir = Files.createTempDirectory("serial-legacy-");
+    try (Database db = new Database(dir.resolve("legacy.db").toString(), SoloBalance.from(new Properties()));
+        Connection conn = db.open();
+        var stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, item_serial INTEGER NOT NULL)");
+      stmt.execute("CREATE TABLE p14_salvage_recovery(ticket INTEGER PRIMARY KEY AUTOINCREMENT, item_serial INTEGER NOT NULL)");
+      stmt.execute("INSERT INTO character_inventory(item_serial) VALUES(500),(4294967297)");
+      stmt.execute("INSERT INTO p14_salvage_recovery(item_serial) VALUES(650),(4294967298)");
+      try (var tx = new WriteTxn(conn)) {
+        InventorySerialAllocator.ensureSchema(conn);
+        long next = InventorySerialAllocator.nextLowSerial(conn);
+        require(next == 651L, "旧库缺 item_serial_hi 列时应跳过超 32 位记录并分配 651，实际=" + next);
+        tx.commit();
+      }
+      require(InventorySerialAllocator.isUidOccupied(conn, 0L, 500L),
+          "旧库缺 item_serial_hi 列时应命中背包低位 UID 500");
+      require(InventorySerialAllocator.isUidOccupied(conn, 0L, 650L),
+          "旧库缺 item_serial_hi 列时应命中回收表低位 UID 650");
+      require(!InventorySerialAllocator.isUidOccupied(conn, 0L, 651L),
+          "旧库未占用低位 UID 应返回 false");
+      require(!InventorySerialAllocator.isUidOccupied(conn, 1L, 500L),
+          "旧库缺 item_serial_hi 列时高位 serialHi!=0 应返回 false");
+      checks += 5;
+    }
+    return checks;
+  }
+
+  private static int scenarioIPermanentVehicleOccupancyAndFloor() throws Exception {
+    int checks = 0;
+    try (var fx = new ShopFixture(false)) {
+      long voucherSerial = 8400L;
+      long bagRow = fx.insert(1, 1, 0, voucherSerial, 2, 1);
+      fx.exec("""
+          CREATE TABLE p14_permanent_vehicle(
+            account_id INTEGER NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+            vehicle_id TEXT NOT NULL,
+            source_uid INTEGER NOT NULL UNIQUE,
+            PRIMARY KEY(account_id, vehicle_id)
+          )
+          """);
+      fx.exec("DELETE FROM character_inventory WHERE id=?", bagRow);
+      fx.exec("INSERT INTO p14_permanent_vehicle(account_id,vehicle_id,source_uid) VALUES(101,'V_Mount_01',?)",
+          voucherSerial);
+      long highVehicleUid = (1L << 32) | MAX_LOW;
+      fx.exec("INSERT INTO p14_permanent_vehicle(account_id,vehicle_id,source_uid) VALUES(102,'V_Mount_02',?)",
+          highVehicleUid);
+
+      require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, voucherSerial),
+          "永久坐骑表持有 source_uid 且背包原行已删时 isUidOccupied 必须返回 true");
+      require(InventorySerialAllocator.isUidOccupied(fx.observer, 1L, MAX_LOW),
+          "永久坐骑表高位 source_uid 必须被 isUidOccupied 检出");
+      long next = allocateSerial(fx);
+      require(next == voucherSerial + 1L,
+          "永久坐骑表 source_uid 不得被 nextLowSerial 复用且高位不应阻塞发号，期望 8401 实际=" + next);
+      checks += 3;
+    }
+    return checks;
+  }
+
+  private static int scenarioJUnsignedLowMaskConsistency() throws Exception {
+    int checks = 0;
+    try (var fx = new ShopFixture(false)) {
+      long unsignedLow = 0x80000001L;
+      long signExtendedLow = (long) (int) unsignedLow;
+      require(signExtendedLow < 0L, "测试前置条件：有符号扩展低位必须为负数");
+
+      fx.insert(1, 3, 0, unsignedLow, 1, 1);
+      require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, signExtendedLow),
+          "背包存有无符号低位 0x80000001L 时，传入有符号扩展负值必须命中占用");
+
+      fx.exec("""
+          CREATE TABLE p14_salvage_recovery(
+            ticket INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_serial INTEGER NOT NULL,
+            item_serial_hi INTEGER DEFAULT 0
+          )
+          """);
+      long salvageUnsigned = 0x80000002L;
+      fx.exec("INSERT INTO p14_salvage_recovery(item_serial,item_serial_hi) VALUES(?,0)", salvageUnsigned);
+      require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, (long) (int) salvageUnsigned),
+          "回收表存有无符号低位 0x80000002L 时，传入有符号扩展负值必须命中占用");
+
+      long saleUnsigned = 0x80000003L;
+      fx.exec("""
+          INSERT INTO track2_merchant_sale(owner,vendor,sold_for,original_instance,was_full,
+            original_tab,original_slot,item_id,item_row_id,serial_lo,serial_hi,grade,durability,
+            enhance_level,amount,option_choice,expire_time,created_at,misses)
+          VALUES(2,?,100,92001,1,3,0,'Material_Accessory_01',1,?,0,'MIDDLE',80.25,0,1,NULL,NULL,0,0)
+          """, VENDOR, saleUnsigned);
+      require(InventorySerialAllocator.isUidOccupied(fx.observer, 0L, (long) (int) saleUnsigned),
+          "商店回售表存有无符号低位 0x80000003L 时，传入有符号扩展负值必须命中占用");
+      checks += 4;
     }
     return checks;
   }
