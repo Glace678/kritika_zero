@@ -105,10 +105,6 @@ public final class StageBusinessFrames {
 
     checkRoute(currentStage);
     int effectiveStageLevel = bindEntry(clientSession, currentStage, request);
-    if (enabled) {
-      // GameHandler has opened a new run. Drop delayed gate and loot state from the old one.
-      clientSession.stageRoom().transfers().resetRun(clientSession);
-    }
     var fields =
         startFields(
             clientSession,

@@ -217,7 +217,9 @@ final class TownServiceRouter {
     if (clientSession.gate() != null) {
       clientSession.gate().open("ReturnVillage(0x943F)");
     }
-    byte[] success = VillageReturnCodec.success(text, currentText, System.currentTimeMillis());
+    byte[] success =
+        VillageReturnCodec.success(
+            text, currentText, System.currentTimeMillis() & VillageReturnCodec.MAX_TIMESTAMP_U32);
     game.ctx.sendPacket(clientSession, new Packet(11111, success));
     log.info(
         "[dungeon-return] 0x2B67 ReturnVillage village={} sector={} bytes={} acknowledges=0x943F",
