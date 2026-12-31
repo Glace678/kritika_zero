@@ -157,6 +157,9 @@ public final class LiveGmAndBanRegression {
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
+      verifyNativeIpv6Rfc5952AndLegacyExpanded(dir);
+      verifyConcurrentSameTargetBanDedupAndUpgrade(dir);
+      verifyUnbanResetsRiskRegistryIsolated(dir);
     } finally {
       cleanFixture(dir);
     }
@@ -5022,6 +5025,279 @@ public final class LiveGmAndBanRegression {
                 form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
         ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
       }
+    }
+  }
+
+  private static void verifyNativeIpv6Rfc5952AndLegacyExpanded(Path dir) throws Exception {
+    Path dbPath = dir.resolve("ipv6-rfc5952.db");
+    try (Database isolatedDb = new Database(dbPath.toString())) {
+      long ipv6BanId;
+      long hexMappedBanId;
+      long singleZeroBanId;
+      long tieZeroBanId;
+      try (var conn = isolatedDb.open()) {
+        ipv6BanId = FairPlayBanStore.ban(conn, "IP", "2001:db8::1", 3600, "ipv6_inv8", "gm");
+        ok(ipv6BanId > 0, "native IPv6 ban persisted");
+
+        hexMappedBanId =
+            FairPlayBanStore.ban(conn, "IP", "::ffff:c0a8:0135", 3600, "hex_mapped", "gm");
+        var storedHexMapped =
+            AdminSupport.rows(
+                conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", hexMappedBanId);
+        ok(
+            !storedHexMapped.isEmpty()
+                && "192.168.1.53".equals(storedHexMapped.getFirst().get("target_value")),
+            "hex IPv4-mapped IPv6 normalized to IPv4 dotted decimal");
+
+        singleZeroBanId =
+            FairPlayBanStore.ban(conn, "IP", "2001:0DB8:0000:1:1:1:1:1", 3600, "rfc5952_single", "gm");
+        var storedSingle =
+            AdminSupport.rows(
+                conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", singleZeroBanId);
+        ok(
+            !storedSingle.isEmpty()
+                && "2001:db8:0:1:1:1:1:1".equals(storedSingle.getFirst().get("target_value")),
+            "RFC 5952 does not compress a single zero group");
+
+        tieZeroBanId =
+            FairPlayBanStore.ban(conn, "IP", "2001:db8:0:0:1:0:0:1", 3600, "rfc5952_tie", "gm");
+        var storedTie =
+            AdminSupport.rows(
+                conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", tieZeroBanId);
+        ok(
+            !storedTie.isEmpty()
+                && "2001:db8::1:0:0:1".equals(storedTie.getFirst().get("target_value")),
+            "RFC 5952 compresses leftmost zero run on tie");
+
+        // Direct-insert legacy expanded IPv6 row (2001:db8:0:0:0:0:0:2)
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active)"
+                + " VALUES(?,0,'IP','2001:db8:0:0:0:0:0:2','legacy_expanded_ipv6','gm',1)",
+            AdminSupport.now());
+      }
+
+      Map<String, Object> hitExpanded =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8:0:0:0:0:0:1");
+      Map<String, Object> hitPadded =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:0DB8::0001");
+      Map<String, Object> hitBracketZone =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "[2001:db8::1%eth0]");
+      ok(
+          hitExpanded != null
+              && hitPadded != null
+              && hitBracketZone != null
+              && ((Number) hitExpanded.get("id")).longValue() == ipv6BanId
+              && ((Number) hitPadded.get("id")).longValue() == ipv6BanId
+              && ((Number) hitBracketZone.get("id")).longValue() == ipv6BanId,
+          "INV-8: expanded, padded, and bracket+zone IPv6 queries all hit same canonical banId");
+
+      Map<String, Object> hitLegacyExpanded =
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8::2");
+      ok(
+          hitLegacyExpanded != null
+              && "legacy_expanded_ipv6".equals(hitLegacyExpanded.get("reason")),
+          "INV-8: compressed IPv6 query hits legacy expanded DB row");
+
+      // Malformed IPv6 strings degrade cleanly without throwing
+      ok(
+          FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8:::1") == null
+              && FairPlayBanStore.activeBan(isolatedDb, "", 0L, "2001:db8::1::2") == null,
+          "malformed IPv6 literals degrade safely without exception");
+
+      // Online session kickMatching with Java Inet6Address.getHostAddress() expanded form
+      SessionManager sm = new SessionManager();
+      byte[] ipv6Bytes =
+          new byte[] {0x20, 0x01, 0x0d, (byte) 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+      InetAddress ipv6Addr = InetAddress.getByAddress(ipv6Bytes);
+      ok(
+          "2001:db8:0:0:0:0:0:1".equals(ipv6Addr.getHostAddress()),
+          "Java Inet6Address.getHostAddress() emits expanded form");
+      EmbeddedChannel chIpv6 = channelWithRemote(new InetSocketAddress(ipv6Addr, 40010));
+      try {
+        Session sIpv6 = new Session("ipv6-kick-1", chIpv6, Stage.GAME);
+        sm.add(sIpv6);
+        int kicked = FairPlayBanStore.kickMatching(sm, "IP", "2001:db8::1");
+        ok(
+            kicked == 1 && sIpv6.isRevoked() && !chIpv6.isOpen(),
+            "INV-8: kickMatching(2001:db8::1) kicks session with expanded IPv6 remoteAddress");
+      } finally {
+        chIpv6.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static void verifyConcurrentSameTargetBanDedupAndUpgrade(Path dir) throws Exception {
+    Path dbPath = dir.resolve("ban-dedup-inv9.db");
+    try (Database isolatedDb = new Database(dbPath.toString())) {
+      int threads = 4;
+      var startGate = new CountDownLatch(1);
+      var banIds = new ConcurrentLinkedQueue<Long>();
+      var errors = new ConcurrentLinkedQueue<Throwable>();
+      var pool = Executors.newFixedThreadPool(threads);
+      var futures = new ArrayList<Future<?>>();
+      for (int t = 0; t < threads; t++) {
+        int worker = t;
+        futures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    startGate.await(10, TimeUnit.SECONDS);
+                    var fp =
+                        new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+                    var sig = CombatConsistencyValidator.damage(50_000 + worker * 100, 1_000);
+                    var dec = fp.assess(30_001L, 80_000L + worker * 10L, sig);
+                    long id =
+                        FairPlayBanStore.enforceDecision(
+                            isolatedDb, null, dec, "DupCheater", "2001:0db8::0009", true);
+                    banIds.add(id);
+                  } catch (Throwable failure) {
+                    errors.add(failure);
+                  }
+                }));
+      }
+      startGate.countDown();
+      for (var future : futures) {
+        future.get(30, TimeUnit.SECONDS);
+      }
+      pool.shutdown();
+
+      ok(errors.isEmpty(), "INV-9 concurrent same-target enforceDecision errors: " + errors);
+      ok(banIds.size() == threads, "INV-9 all 4 threads returned banId");
+      var uniqueIds = new HashSet<>(banIds);
+      ok(
+          uniqueIds.size() == 1,
+          "INV-9 concurrent same-target enforceDecision returns identical banId got=" + banIds);
+      long onlyBanId = uniqueIds.iterator().next();
+      ok(onlyBanId > 0, "INV-9 deduplicated banId > 0");
+
+      try (var conn = isolatedDb.open()) {
+        long activeCount =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_fairplay_bans "
+                    + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)='dupcheater'");
+        ok(activeCount == 1, "INV-9 exactly 1 active ban row exists got=" + activeCount);
+
+        boolean unbanned = FairPlayBanStore.unban(conn, onlyBanId, "gm");
+        ok(unbanned, "INV-9 single unban succeeds");
+      }
+      ok(
+          !FairPlayBanStore.isBanned(isolatedDb, "DupCheater", 30_001L, ""),
+          "INV-9 single unban completely clears ban");
+
+      // QUARANTINE (1800s) -> AUTO_SUSPEND (0 = permanent) upgrades in place without adding row
+      var policy = FairPlayEnforcementEngine.Policy.standard();
+      var engine = new FairPlayEnforcementEngine(policy);
+      var soft = new Signal(Signal.Kind.DAMAGE, 40, 1300, 1000, false);
+      FairPlayEnforcementEngine.Decision quarDec = null;
+      for (int i = 0; i < 6; i++) {
+        quarDec = engine.assess(30_002L, 100_000L + i * 30_000L, soft);
+      }
+      ok(
+          quarDec != null && quarDec.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE,
+          "INV-9 setup reaches QUARANTINE");
+      long quarBanId =
+          FairPlayBanStore.enforceDecision(isolatedDb, null, quarDec, "UpgradeAcct", "", true);
+      ok(quarBanId > 0, "INV-9 QUARANTINE ban persisted");
+
+      var hardSig = CombatConsistencyValidator.damage(50_000, 1_000);
+      var suspDec = engine.assess(30_002L, 300_000L, hardSig);
+      ok(
+          suspDec.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND,
+          "INV-9 setup reaches AUTO_SUSPEND");
+      long upgradedBanId =
+          FairPlayBanStore.enforceDecision(isolatedDb, null, suspDec, "UpgradeAcct", "", true);
+      ok(
+          upgradedBanId == quarBanId,
+          "INV-9 QUARANTINE->AUTO_SUSPEND upgrades in place keeping same banId");
+
+      // Re-applying QUARANTINE must not downgrade permanent ban
+      long afterQuarId =
+          FairPlayBanStore.enforceDecision(isolatedDb, null, quarDec, "UpgradeAcct", "", true);
+      ok(afterQuarId == quarBanId, "INV-9 subsequent QUARANTINE reuses permanent banId");
+
+      try (var conn = isolatedDb.open()) {
+        long activeCount =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_fairplay_bans "
+                    + "WHERE active=1 AND target_type='ACCOUNT' AND LOWER(target_value)='upgradeacct'");
+        ok(activeCount == 1, "INV-9 upgrade keeps active count == 1 got=" + activeCount);
+        var row =
+            AdminSupport.rows(
+                conn, "SELECT expires_at FROM p9_fairplay_bans WHERE id=?", upgradedBanId);
+        ok(
+            !row.isEmpty() && ((Number) row.getFirst().get("expires_at")).longValue() == 0L,
+            "INV-9 upgraded ban has permanent expires_at=0");
+      }
+    }
+  }
+
+  private static void verifyUnbanResetsRiskRegistryIsolated(Path dir) throws Exception {
+    Path dbAPath = dir.resolve("fp4-reset-a.db");
+    Path dbBPath = dir.resolve("fp4-reset-b.db");
+    try (Database dbA = new Database(dbAPath.toString());
+        Database dbB = new Database(dbBPath.toString())) {
+      var policy = FairPlayEnforcementEngine.Policy.standard();
+      long baseMs = System.currentTimeMillis();
+
+      // Accumulate account "fp4_player" in dbA to AUTO_SUSPEND (12 soft signals)
+      var lowSpeed = new Signal(Signal.Kind.SPEED, 34, 1200, 1000, false);
+      FairPlayEnforcementEngine.Decision suspendDecision = null;
+      for (int i = 0; i < 12; i++) {
+        var engA = FairPlayRiskRegistry.engineFor(dbA, "fp4_player", 40_001L, policy);
+        suspendDecision = engA.assessMonotonic(40_001L, baseMs + i * 5_000L, lowSpeed);
+      }
+      ok(
+          suspendDecision != null
+              && suspendDecision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND,
+          "FP-4 setup reaches AUTO_SUSPEND after 12 violations");
+      long banIdA =
+          FairPlayBanStore.enforceDecision(dbA, null, suspendDecision, "fp4_player", "", true);
+      ok(banIdA > 0, "FP-4 AUTO_SUSPEND ban persisted in dbA");
+      ok(FairPlayRiskRegistry.size(dbA) == 1, "FP-4 dbA risk registry has 1 entry before unban");
+
+      // Populate same account in independent dbB to verify isolation
+      var engB = FairPlayRiskRegistry.engineFor(dbB, "fp4_player", 40_001L, policy);
+      engB.assessMonotonic(40_001L, baseMs, lowSpeed);
+      ok(FairPlayRiskRegistry.size(dbB) == 1, "FP-4 dbB risk registry has 1 entry");
+
+      // GM unbans fp4_player in dbA
+      try (var connA = dbA.open()) {
+        ok(FairPlayBanStore.unban(connA, banIdA, "gm"), "FP-4 unban succeeds in dbA");
+      }
+      ok(
+          FairPlayRiskRegistry.size(dbA) == 0,
+          "FP-4 unban clears dbA FairPlayRiskRegistry entry");
+      ok(
+          FairPlayRiskRegistry.size(dbB) == 1,
+          "FP-4 unban in dbA does not affect independent dbB risk registry");
+
+      // 2 minutes later, single SPEED(34) signal in dbA must be OBSERVE, not QUARANTINE/AUTO_SUSPEND
+      var engAfterUnban = FairPlayRiskRegistry.engineFor(dbA, "fp4_player", 40_001L, policy);
+      var afterDecision =
+          engAfterUnban.assessMonotonic(40_001L, baseMs + 12 * 5_000L + 120_000L, lowSpeed);
+      ok(
+          afterDecision.grade() == FairPlayEnforcementEngine.Grade.OBSERVE,
+          "FP-4 post-unban single SPEED(34) grades OBSERVE got=" + afterDecision.grade());
+      long secondaryBanId =
+          FairPlayBanStore.enforceDecision(dbA, null, afterDecision, "fp4_player", "", true);
+      ok(
+          secondaryBanId == 0L && !FairPlayBanStore.isBanned(dbA, "fp4_player", 40_001L, ""),
+          "FP-4 post-unban low-risk signal does not trigger secondary ban");
+
+      // Also verify CHARACTER target unban resets char:<id> in FairPlayRiskRegistry
+      var charEng = FairPlayRiskRegistry.engineFor(dbA, "", 40_002L, policy);
+      var charDec = charEng.assessMonotonic(40_002L, baseMs, CombatConsistencyValidator.damage(50_000, 1_000));
+      long charBanId = FairPlayBanStore.enforceDecision(dbA, null, charDec, "", "", true);
+      ok(charBanId > 0 && FairPlayRiskRegistry.size(dbA) == 2, "FP-4 char ban & registry active");
+      try (var connA = dbA.open()) {
+        ok(FairPlayBanStore.unban(connA, charBanId, "gm"), "FP-4 char unban succeeds");
+      }
+      ok(
+          FairPlayRiskRegistry.size(dbA) == 1,
+          "FP-4 char unban resets char:<id> entry while preserving other account entry");
     }
   }
 }
