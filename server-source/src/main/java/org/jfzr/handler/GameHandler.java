@@ -12,6 +12,8 @@ import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.EconomyPacketRouter;
@@ -102,6 +104,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       new org.jfzr.feature.zenith.EndlessRiftSessionService();
   final org.jfzr.party.PartyRuntimeService partyService;
   private final ConcurrentHashMap<String, Session> activeGameSessions = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Session> pendingHandovers = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Set<Session>> drainingByAccount = new ConcurrentHashMap<>();
   private final Object[] accountLocks = createAccountLocks(64);
 
   public GameHandler(GameContext inputCtx) {
@@ -157,7 +161,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (rejectSuspendedSwitch(clientSession)) {
         return;
       }
-      if (!claimAccountSession(clientSession)) {
+      if (!claimAccountSession(clientSession, packet)) {
         return;
       }
       this.ctx.observeReturneeLogin(clientSession);
@@ -165,6 +169,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       closeChannelQuietly(clientSession);
       return;
     }
+    dispatchPacketInBatch(clientSession, packet);
+  }
+
+  private void dispatchPacketInBatch(Session clientSession, Packet packet) {
     try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
       this.handlePacket(clientSession, packet);
       if (org.jfzr.session.StageRoom.observationEnabled()) {
@@ -257,42 +265,45 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return this.activeGameSessions.get(key);
   }
 
-  private boolean claimAccountSession(Session clientSession) {
+  boolean isActiveAccountOwner(Session session) {
+    return session != null
+        && !session.isRevoked()
+        && this.ctx != null
+        && this.ctx.sessions() != null
+        && this.ctx.sessions().isActiveAccountOwner(session);
+  }
+
+  private boolean claimAccountSession(Session clientSession, Packet switchPacket) {
     String account = clientSession.account();
     String accountKey = SessionManager.accountKey(account);
     if (accountKey.isEmpty()) {
       return true;
     }
-    String accountKey = normalizeAccountKey(account);
-    Set<Session> evicted;
+    Set<Session> syncEvicted = new LinkedHashSet<>();
+    Set<Session> asyncEvicted = new LinkedHashSet<>();
     synchronized (accountLock(accountKey)) {
       if (clientSession.isRevoked()) {
         closeChannelQuietly(clientSession);
         return false;
       }
-      evicted = collectDuplicateSessions(accountKey, clientSession);
-      evictAndCleanSessions(accountKey, evicted);
+      Set<Session> evicted = collectDuplicateSessions(accountKey, clientSession);
+      partitionAndRevokeSessions(accountKey, evicted, syncEvicted, asyncEvicted);
       if (clientSession.isRevoked()) {
         closeChannelQuietly(clientSession);
         return false;
       }
-      this.activeGameSessions.put(accountKey, clientSession);
-      Session displaced = this.ctx.sessions().claimAccountOwnership(clientSession);
-      if (displaced != null && displaced != clientSession && evicted.add(displaced)) {
-        runEvictStep("revoke_displaced", account, displaced, displaced::revoke);
-        runEvictStep(
-            "clean_displaced_state", account, displaced, () -> cleanEvictedSharedState(displaced));
+      if (asyncEvicted.isEmpty()) {
+        completeOwnershipRegistration(accountKey, clientSession, syncEvicted);
+      } else {
+        this.pendingHandovers.put(accountKey, clientSession);
       }
     }
-    for (Session oldSession : evicted) {
-      log.info(
-          "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
-          account,
-          clientSession.id(),
-          oldSession.id());
-      runEvictStep("close_channel", account, oldSession, () -> closeChannelQuietly(oldSession));
+    closeEvictedSessions(accountKey, clientSession, syncEvicted);
+    if (asyncEvicted.isEmpty()) {
+      return true;
     }
-    return true;
+    dispatchAsyncEvictionDrain(accountKey, clientSession, switchPacket, asyncEvicted);
+    return false;
   }
 
   private Set<Session> collectDuplicateSessions(String accountKey, Session clientSession) {
@@ -300,6 +311,18 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     Session tracked = this.activeGameSessions.get(accountKey);
     if (tracked != null && tracked != clientSession) {
       evicted.add(tracked);
+    }
+    Session pending = this.pendingHandovers.get(accountKey);
+    if (pending != null && pending != clientSession) {
+      evicted.add(pending);
+    }
+    Set<Session> draining = this.drainingByAccount.get(accountKey);
+    if (draining != null) {
+      for (Session other : draining) {
+        if (other != clientSession) {
+          evicted.add(other);
+        }
+      }
     }
     Session owned = this.ctx.sessions().activeAccountOwner(accountKey);
     if (owned != null && owned != clientSession) {
@@ -321,7 +344,11 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return accountId > 0L && accountId == other.accountId();
   }
 
-  private void evictAndCleanSessions(String accountKey, Set<Session> evicted) {
+  private void partitionAndRevokeSessions(
+      String accountKey,
+      Set<Session> evicted,
+      Set<Session> syncEvicted,
+      Set<Session> asyncEvicted) {
     for (Session oldSession : evicted) {
       runEvictStep("revoke", accountKey, oldSession, oldSession::revoke);
       runEvictStep(
@@ -336,13 +363,176 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
             }
           });
       runEvictStep(
+          "remove_pending_handover",
+          accountKey,
+          oldSession,
+          () -> this.pendingHandovers.remove(accountKey, oldSession));
+      runEvictStep(
           "release_ownership",
           accountKey,
           oldSession,
           () -> this.ctx.sessions().releaseAccountOwnership(oldSession));
-      runEvictStep(
-          "clean_shared_state", accountKey, oldSession, () -> cleanEvictedSharedState(oldSession));
+      if (shouldDrainOnOwnerEventLoop(oldSession)) {
+        asyncEvicted.add(oldSession);
+        this.drainingByAccount
+            .computeIfAbsent(accountKey, ignored -> new LinkedHashSet<>())
+            .add(oldSession);
+      } else {
+        syncEvicted.add(oldSession);
+        runEvictStep(
+            "clean_shared_state", accountKey, oldSession, () -> cleanEvictedSharedState(oldSession));
+      }
     }
+  }
+
+  private void completeOwnershipRegistration(
+      String account, Session clientSession, Set<Session> syncEvicted) {
+    this.pendingHandovers.remove(account, clientSession);
+    this.activeGameSessions.put(account, clientSession);
+    Session displaced = this.ctx.sessions().claimAccountOwnership(clientSession);
+    if (displaced != null && displaced != clientSession && syncEvicted.add(displaced)) {
+      displaced.revoke();
+      cleanEvictedSharedState(displaced);
+    }
+  }
+
+  private void dispatchAsyncEvictionDrain(
+      String account, Session newSession, Packet switchPacket, Set<Session> asyncEvicted) {
+    AtomicInteger remaining = new AtomicInteger(asyncEvicted.size());
+    Runnable onOneDrained =
+        () -> {
+          if (remaining.decrementAndGet() == 0) {
+            scheduleFinishHandover(account, newSession, switchPacket);
+          }
+        };
+    for (Session oldSession : asyncEvicted) {
+      log.info(
+          "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
+          account,
+          newSession.id(),
+          oldSession.id());
+      submitDrainOnOwnerLoop(account, oldSession, onOneDrained);
+    }
+  }
+
+  private void submitDrainOnOwnerLoop(String account, Session oldSession, Runnable onDrained) {
+    Runnable drainTask =
+        () -> {
+          try {
+            cleanEvictedSharedState(oldSession);
+            closeChannelQuietly(oldSession);
+          } finally {
+            clearDrainingSession(account, oldSession);
+            onDrained.run();
+          }
+        };
+    var channel = oldSession.channel();
+    var loop = channel == null ? null : channel.eventLoop();
+    if (channel == null
+        || !channel.isRegistered()
+        || loop == null
+        || loop.isShuttingDown()
+        || loop.inEventLoop()) {
+      drainTask.run();
+      return;
+    }
+    try {
+      loop.execute(drainTask);
+    } catch (RejectedExecutionException closing) {
+      drainTask.run();
+    }
+  }
+
+  private void scheduleFinishHandover(String account, Session newSession, Packet switchPacket) {
+    if (newSession.isRevoked() || !isChannelActive(newSession)) {
+      abortPendingHandover(account, newSession);
+      return;
+    }
+    var loop = newSession.channel().eventLoop();
+    if (loop == null || loop.isShuttingDown()) {
+      abortPendingHandover(account, newSession);
+      return;
+    }
+    if (loop.inEventLoop()) {
+      finishHandoverOnNewLoop(account, newSession, switchPacket);
+      return;
+    }
+    try {
+      loop.execute(() -> finishHandoverOnNewLoop(account, newSession, switchPacket));
+    } catch (RejectedExecutionException closing) {
+      abortPendingHandover(account, newSession);
+    }
+  }
+
+  private void finishHandoverOnNewLoop(String account, Session newSession, Packet switchPacket) {
+    Set<Session> displacedSessions = new LinkedHashSet<>();
+    boolean activated = false;
+    synchronized (accountLock(account)) {
+      if (!newSession.isRevoked()
+          && this.pendingHandovers.get(account) == newSession
+          && isChannelActive(newSession)) {
+        completeOwnershipRegistration(account, newSession, displacedSessions);
+        activated = true;
+      } else {
+        this.pendingHandovers.remove(account, newSession);
+      }
+    }
+    if (!activated) {
+      newSession.revoke();
+      closeChannelQuietly(newSession);
+      return;
+    }
+    closeEvictedSessions(account, newSession, displacedSessions);
+    this.ctx.observeReturneeLogin(newSession);
+    dispatchPacketInBatch(newSession, switchPacket);
+  }
+
+  private void abortPendingHandover(String account, Session newSession) {
+    synchronized (accountLock(account)) {
+      this.pendingHandovers.remove(account, newSession);
+    }
+    newSession.revoke();
+    closeChannelQuietly(newSession);
+  }
+
+  private void clearDrainingSession(String account, Session oldSession) {
+    synchronized (accountLock(account)) {
+      Set<Session> draining = this.drainingByAccount.get(account);
+      if (draining != null) {
+        draining.remove(oldSession);
+        if (draining.isEmpty()) {
+          this.drainingByAccount.remove(account, draining);
+        }
+      }
+    }
+  }
+
+  private static void closeEvictedSessions(
+      String account, Session newSession, Set<Session> evicted) {
+    for (Session oldSession : evicted) {
+      log.info(
+          "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
+          account,
+          newSession.id(),
+          oldSession.id());
+      closeChannelQuietly(oldSession);
+    }
+  }
+
+  private static boolean shouldDrainOnOwnerEventLoop(Session oldSession) {
+    if (oldSession == null) {
+      return false;
+    }
+    var channel = oldSession.channel();
+    if (channel == null || !channel.isRegistered() || !channel.isActive()) {
+      return false;
+    }
+    var loop = channel.eventLoop();
+    return loop != null && !loop.isShuttingDown() && !loop.inEventLoop();
+  }
+
+  private static boolean isChannelActive(Session session) {
+    return session != null && session.channel() != null && session.channel().isActive();
   }
 
   private void cleanEvictedSharedState(Session oldSession) {
@@ -839,6 +1029,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return;
     }
     synchronized (accountLock(accountKey)) {
+      this.pendingHandovers.remove(accountKey, session);
       this.activeGameSessions.remove(accountKey, session);
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
       boolean shouldCleanSharedState = owned && session.tryMarkSharedStateCleaned();

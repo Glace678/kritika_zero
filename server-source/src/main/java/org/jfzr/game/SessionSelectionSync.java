@@ -31,15 +31,16 @@ public final class SessionSelectionSync {
         return true;
       case 53506:
         requireEmpty(packet.body());
-        if (beforeReset != null) {
-          beforeReset.run();
-        } else if (clientSession.characterId() > 0) {
-          MonsterExperienceSync.drain(gameContext, clientSession);
-          MonsterLootSync.purgeRunIfChanged(
-              gameContext, clientSession.characterId(), clientSession.dungeonRunId(), null);
+        synchronized (clientSession.detachLock()) {
+          if (beforeReset != null) {
+            beforeReset.run();
+          } else if (clientSession.characterId() > 0) {
+            MonsterExperienceSync.drain(gameContext, clientSession);
+            MonsterLootSync.purgeRunIfChanged(
+                gameContext, clientSession.characterId(), clientSession.dungeonRunId(), null);
+          }
+          reset(clientSession);
         }
-
-        reset(clientSession);
         gameContext.sendPacket(
             clientSession, new Packet(9558, new PacketWriter().u32(0L).toByteArray()));
         return true;
