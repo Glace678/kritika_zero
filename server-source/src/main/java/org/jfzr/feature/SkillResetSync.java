@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import org.jfzr.combat.SkillBlessings;
+import org.jfzr.data.SkillActionsMigration;
 import org.jfzr.data.dao.*;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
@@ -246,19 +247,25 @@ final class SkillResetSync {
   private record SpendingHistory(
       int before,
       int refund,
+      int awakeningBefore,
+      int awakeningRefund,
       long high,
       Map<String, Integer> levels,
       Map<String, Integer> previous) {}
 
   private static SpendingHistory readSpendingHistory(Connection connection, long characterId)
       throws Exception {
+    SkillActionsMigration.ensureAwakeningPointCostColumn(connection);
     int before = CharacterProgressionDao.state(connection, characterId).skillPoints();
+    int awakeningBefore = AwakeningProgressionDao.read(connection, characterId).awakeningPoints();
     int refund = 0;
+    int awakeningRefund = 0;
     long high = 0;
     var levels = new LinkedHashMap<String, Integer>();
     var previous = new HashMap<String, Integer>();
     String select = """
-        SELECT id,skill_id,old_level,new_level,sp_cost FROM character_skill_spending WHERE character_id=?
+        SELECT id,skill_id,old_level,new_level,sp_cost,awakening_point_cost
+        FROM character_skill_spending WHERE character_id=?
         AND id>coalesce((SELECT last_id FROM character_skill_reset_mark WHERE character_id=?),0) ORDER BY id
         """;
     try (var query = connection.prepareStatement(select)) {
@@ -271,16 +278,20 @@ final class SkillResetSync {
           int old = rows.getInt(3);
           int next = rows.getInt(4);
           int cost = rows.getInt(5);
-          if (old < 0 || next <= old || cost < 0 || previous.getOrDefault(skill, old) != old) {
+          int apCost = rows.getInt(6);
+          if (old < 0 || next <= old || cost < 0 || apCost < 0
+              || previous.getOrDefault(skill, old) != old) {
             throw new IllegalArgumentException("Ambiguous spending history");
           }
           levels.putIfAbsent(skill, old);
           previous.put(skill, next);
           refund = Math.addExact(refund, cost);
+          awakeningRefund = Math.addExact(awakeningRefund, apCost);
         }
       }
     }
-    return new SpendingHistory(before, refund, high, levels, previous);
+    return new SpendingHistory(
+        before, refund, awakeningBefore, awakeningRefund, high, levels, previous);
   }
 
   private static boolean matchesAutoGrowth(
@@ -397,7 +408,13 @@ final class SkillResetSync {
     }
   }
 
-  private static void recordRefund(Connection connection, long characterId, int after, long high)
+  private static void recordRefund(
+      Connection connection,
+      long characterId,
+      int after,
+      int awakeningRefund,
+      int expectedAwakeningPoints,
+      long high)
       throws SQLException {
     String points = "UPDATE character_progression SET skill_points=? WHERE character_id=?";
     String mark = """
@@ -416,6 +433,9 @@ final class SkillResetSync {
         throw new SQLException("Skill reset cursor was not recorded");
       }
     }
+    if (awakeningRefund > 0) {
+      AwakeningProgressionDao.addAwakeningPoints(connection, characterId, awakeningRefund);
+    }
     String receipt = """
         SELECT 1 FROM character_progression p JOIN character_skill_reset_mark m
           ON m.character_id=p.character_id
@@ -430,6 +450,10 @@ final class SkillResetSync {
           throw new SQLException("Skill reset receipt differs from recorded refund");
         }
       }
+    }
+    if (AwakeningProgressionDao.read(connection, characterId).awakeningPoints()
+        != expectedAwakeningPoints) {
+      throw new SQLException("Awakening points receipt differs from recorded refund");
     }
   }
 
@@ -488,7 +512,15 @@ final class SkillResetSync {
     restorePaidSkillLevels(connection, characterId, history, cleared);
     synchronizedLevels(connection, characterId, history.levels());
     int after = Math.addExact(history.before(), history.refund());
-    recordRefund(connection, characterId, after, history.high());
+    int expectedAwakeningPoints =
+        Math.addExact(history.awakeningBefore(), history.awakeningRefund());
+    recordRefund(
+        connection,
+        characterId,
+        after,
+        history.awakeningRefund(),
+        expectedAwakeningPoints,
+        history.high());
     consumeStone(connection, characterId, stone);
     return new Result(stone, history.before(), after, history.levels(), cleared);
   }
