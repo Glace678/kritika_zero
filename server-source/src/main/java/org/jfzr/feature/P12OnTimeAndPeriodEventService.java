@@ -20,7 +20,6 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -326,28 +325,15 @@ public final class P12OnTimeAndPeriodEventService {
 
   private static GrantSync deliverRewardInTx(
       Connection conn, int characterId, EventRewardConfig reward) throws SQLException {
-    boolean goldUpdated = false;
-    List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
-    if (reward.goldAmount() > 0L && hasStockCharacter(conn, characterId)) {
-      StockLedgerRows.adjustCharacterWallet(conn, characterId, reward.goldAmount(), 0L);
-      goldUpdated = true;
-    }
-    if (reward.itemCount() > 0 && !reward.itemId().isEmpty() && hasStockInventory(conn)) {
-      try {
-        for (FeatureDb.InventoryChange change :
-            RewardInventory.give(conn, characterId, reward.itemId(), reward.itemCount())) {
-          syncedSlots.add(new P12StockSaveBridge.InventorySlotSync(
-              change.item().tab(), change.item().slot(), change.added()));
-        }
-      } catch (RewardInventory.Full full) {
-        throw new BusinessRejectionException("inventory full for event reward");
-      } catch (SQLException sqlFailure) {
-        throw sqlFailure;
-      } catch (Exception failure) {
-        throw new BusinessRejectionException("event reward grant failed: " + failure.getMessage());
-      }
-    }
-    return new GrantSync(goldUpdated, List.copyOf(syncedSlots));
+    P12EventRewardBridge.RewardBundleSync granted =
+        P12EventRewardBridge.grantRewardBundleStrictInTx(
+            conn,
+            characterId,
+            reward.goldAmount(),
+            reward.itemId(),
+            reward.itemCount(),
+            "inventory full for event reward");
+    return new GrantSync(granted.goldUpdated(), granted.syncedSlots());
   }
 
   private static boolean removeStateInTx(Connection conn, int characterId, String eventKey, long now)
@@ -474,22 +460,6 @@ public final class P12OnTimeAndPeriodEventService {
     long elapsed = ("ACTIVE".equals(state.status()) && state.startedAtMs() > 0L)
         ? Math.max(0L, (now - state.startedAtMs()) / 1000L) : 0L;
     return Math.addExact(state.accumulatedSeconds(), elapsed);
-  }
-
-  private static boolean hasStockCharacter(Connection conn, int characterId) throws SQLException {
-    return P12StockSaveBridge.isEnabled()
-        && TradeModels.tableExists(conn, "game_character")
-        && TradeModels.columnExists(conn, "game_character", "gold")
-        && StockLedgerRows.hasStockCharacter(conn, characterId);
-  }
-
-  private static boolean hasStockInventory(Connection conn) throws SQLException {
-    return P12StockSaveBridge.isEnabled()
-        && TradeModels.tableExists(conn, "character_inventory")
-        && TradeModels.tableExists(conn, "character_inventory_expansion")
-        && TradeModels.tableExists(conn, "InventoryExtendLevelInfo")
-        && TradeModels.tableExists(conn, "ItemInfo")
-        && TradeModels.tableExists(conn, "inventory_tab_map");
   }
 
   private static void applySyncOverrides(Map<String, Object> overrides, GrantSync sync) {

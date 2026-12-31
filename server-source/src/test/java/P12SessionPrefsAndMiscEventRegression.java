@@ -1087,20 +1087,15 @@ public final class P12SessionPrefsAndMiscEventRegression {
     byte[] present = new PacketWriter().u64(556677L).u32(3).toByteArray();
     Map<String, Object> presentReply =
         dispatchAndDecode(db, actor, P12EventSessionService.OP_EVENT_PRESENT_READY, present);
-    check(((Number) presentReply.get("Result")).intValue() == 0, "minimal 0x1E9B Result=0");
+    check(((Number) presentReply.get("Result")).intValue() != 0, "minimal 0x1E9B fails closed");
+    check(dao.loadEventProgress(301, "event_present_ready") == 0, "minimal 0x1E9B progress stays 0");
     check(
-        ((Number) presentReply.get("TargetOidPlayer")).longValue() == 556677L
-            && ((Number) presentReply.get("ReceiveCount")).intValue() == 3,
-        "minimal 0x1E9B TargetOidPlayer=556677 & ReceiveCount=3");
-    check(dao.loadEventProgress(301, "event_present_ready") == 3, "minimal 0x1E9B progress=3");
-    check(
-        "CODEC_ONLY"
-            .equals(
-                queryString(
-                    db,
-                    "SELECT grant_status FROM p12_event_reward_ledger "
-                        + "WHERE character_id=301 AND event_key='event_present_ready'")),
-        "minimal 0x1E9B records CODEC_ONLY");
+        queryLong(
+                db,
+                "SELECT count(*) FROM p12_event_reward_ledger "
+                    + "WHERE character_id=301 AND event_key='event_present_ready'")
+            == 0,
+        "minimal 0x1E9B writes no CODEC_ONLY row");
   }
 
   private static void testSessionBoundaryAndEventEnvelopes(Database db) throws Exception {

@@ -18,13 +18,11 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
 
 /** Shared schema, config-window, daily-quota, and real inventory/gold helpers for P12 events. */
 final class P12EventRewardSupport {
   static final String STATUS_GRANTED = "GRANTED";
-  static final String STATUS_CODEC_ONLY = "CODEC_ONLY";
   static final String DEFAULT_REWARD_ITEM = "Event_Bind_EnhanceStone";
 
   private static final String DDL_SCHOOL_ATTENDANCE = """
@@ -170,25 +168,11 @@ final class P12EventRewardSupport {
   }
 
   static boolean hasFullInventorySchema(Connection connection) throws SQLException {
-    return TradeModels.tableExists(connection, "game_character")
-        && TradeModels.tableExists(connection, "character_inventory")
-        && TradeModels.tableExists(connection, "ItemInfo")
-        && TradeModels.tableExists(connection, "inventory_tab_map")
-        && TradeModels.tableExists(connection, "InventoryExtendLevelInfo")
-        && TradeModels.tableExists(connection, "character_inventory_expansion");
+    return P12EventRewardBridge.hasFullRewardSchema(connection);
   }
 
   static boolean hasStockCharacter(Connection connection, long ownerId) throws SQLException {
-    if (ownerId <= 0L || !TradeModels.tableExists(connection, "game_character")) {
-      return false;
-    }
-    try (PreparedStatement stmt =
-        connection.prepareStatement("SELECT 1 FROM game_character WHERE id = ? LIMIT 1")) {
-      stmt.setLong(1, ownerId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        return rows.next();
-      }
-    }
+    return P12EventRewardBridge.hasStockCharacter(connection, ownerId);
   }
 
   static int readCharacterLevel(Connection connection, int characterId) throws SQLException {
@@ -207,7 +191,7 @@ final class P12EventRewardSupport {
 
   static String findFirstUsableItem(Connection connection, String... candidates)
       throws SQLException {
-    if (!hasFullInventorySchema(connection)) {
+    if (!P12EventRewardBridge.hasFullRewardSchema(connection)) {
       return "";
     }
     String sql =
@@ -234,45 +218,13 @@ final class P12EventRewardSupport {
     if (ownerId <= 0L || itemId == null || itemId.isBlank() || quantity <= 0) {
       throw new BusinessRejectionException("invalid event item reward parameters");
     }
-    try {
-      return RewardInventory.give(connection, ownerId, itemId, quantity);
-    } catch (RewardInventory.Full | IllegalArgumentException rejected) {
-      throw new BusinessRejectionException(
-          "event reward inventory rejected: " + rejected.getMessage());
-    } catch (SQLException sqlFailure) {
-      throw sqlFailure;
-    } catch (Exception unexpected) {
-      throw new IllegalStateException("event reward inventory grant failed", unexpected);
-    }
+    return P12EventRewardBridge.grantRewardItemChangesInTx(
+        connection, ownerId, itemId, quantity, null, "event reward inventory rejected: full");
   }
 
-  static boolean grantGoldIfSupported(Connection connection, int characterId, long goldDelta)
+  static boolean grantGoldStrict(Connection connection, int characterId, long goldDelta)
       throws SQLException {
-    if (goldDelta <= 0L
-        || !P12StockSaveBridge.isEnabled()
-        || !TradeModels.tableExists(connection, "game_character")
-        || !TradeModels.columnExists(connection, "game_character", "gold")
-        || !hasStockCharacter(connection, characterId)) {
-      return false;
-    }
-    if (TradeModels.columnExists(connection, "game_character", "dia")
-        && TradeModels.columnExists(connection, "game_character", "updated_at")) {
-      StockLedgerRows.adjustCharacterWallet(connection, characterId, goldDelta, 0L);
-      return true;
-    }
-    long ceiling = Integer.MAX_VALUE - goldDelta;
-    String sql =
-        "UPDATE game_character SET gold = gold + ? "
-            + "WHERE id = ? AND typeof(gold) = 'integer' AND gold BETWEEN 0 AND ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, goldDelta);
-      stmt.setInt(2, characterId);
-      stmt.setLong(3, ceiling);
-      if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("wallet ceiling exceeded for event reward");
-      }
-      return true;
-    }
+    return P12EventRewardBridge.grantGoldStrictInTx(connection, characterId, goldDelta);
   }
 
   static void insertRewardLedger(
