@@ -44,6 +44,8 @@ public final class L147PetServiceGoldAndTalentGuardTest {
 
   public static void main(String[] args) throws Exception {
     verifyPositiveGoldDeductionAndRollback();
+    verifyPureGoldWithoutMaterialRules();
+    verifyZeroCostUnauthorizedFailClosed();
     verifyZeroGoldCostSkipsGoldColumn();
     verifyMissingGoldColumnAndSoftDeletedFailClosed();
     verifySetPetTalentGuards();
@@ -174,6 +176,119 @@ public final class L147PetServiceGoldAndTalentGuardTest {
     require(rerolled.statusPercentage() == 125, "changePetStatusPercentage 应更新属性百分比");
     require(getGold(db, CHAR_A) == 0L, "changePetStatusPercentage 应扣减 250 金币");
     require(countMaterial(db, CHAR_A, REROLL_MAT) == 0, "changePetStatusPercentage 应扣减材料");
+  }
+
+  private static void verifyPureGoldWithoutMaterialRules() throws Exception {
+    withTempDb("l147-pure-gold-", db -> {
+      initTables(db, true);
+      insertCharacter(db, CHAR_A, 7001L, 0L, null);
+      PetAndServantLifecycleService svc = newService(db, pureGoldRules());
+      PetAndServantLifecycleService.ensureSchema(db);
+
+      svc.hatchOrAdoptPet(CHAR_A, PET_1, "Pet_Wolf_A", 50, 100, "Shape_Base_A");
+      svc.hatchOrAdoptPet(CHAR_A, PET_2, "Pet_Fox_B", 50, 100, "Shape_Base_B");
+      svc.setPetTalent(CHAR_A, PET_1, "Talent_PureGold");
+
+      // 换形：纯金币无材料，金币不足拒绝且无副作用，充足时扣减成功
+      setGold(db, CHAR_A, 199L);
+      expectFailure(
+          () -> svc.changePetShape(CHAR_A, PET_1, "Shape_PureGold"),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "纯金币换形金币不足应抛 TRANSFORM_REQUIREMENT_NOT_MET");
+      require(getGold(db, CHAR_A) == 199L, "纯金币换形失败后金币不变");
+      require("Shape_Base_A".equals(svc.getPet(CHAR_A, PET_1).orElseThrow().shapeId()), "外观不变");
+
+      setGold(db, CHAR_A, 250L);
+      PetInstance changed = svc.changePetShape(CHAR_A, PET_1, "Shape_PureGold");
+      require("Shape_PureGold".equals(changed.shapeId()), "纯金币无材料换形应放行");
+      require(getGold(db, CHAR_A) == 50L, "纯金币换形应扣减 200 金币");
+
+      // 恢复原形：纯金币无材料
+      setGold(db, CHAR_A, 149L);
+      expectFailure(
+          () -> svc.restorePetShape(CHAR_A, PET_1),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "纯金币恢复原形金币不足应抛 TRANSFORM_REQUIREMENT_NOT_MET");
+      require(getGold(db, CHAR_A) == 149L, "纯金币恢复原形失败后金币不变");
+
+      setGold(db, CHAR_A, 200L);
+      PetInstance restored = svc.restorePetShape(CHAR_A, PET_1);
+      require("Shape_Base_A".equals(restored.shapeId()), "纯金币无材料恢复原形应放行");
+      require(getGold(db, CHAR_A) == 50L, "纯金币恢复原形应扣减 150 金币");
+
+      // 转移天赋：纯金币无材料
+      setGold(db, CHAR_A, 299L);
+      expectFailure(
+          () -> svc.transferPetTalent(CHAR_A, PET_1, PET_2),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "纯金币转移天赋金币不足应抛 TRANSFORM_REQUIREMENT_NOT_MET");
+      require(getGold(db, CHAR_A) == 299L, "纯金币转移天赋失败后金币不变");
+      require("Talent_PureGold".equals(svc.getPet(CHAR_A, PET_1).orElseThrow().talentData()), "源天赋不变");
+
+      setGold(db, CHAR_A, 350L);
+      PetInstance transferred = svc.transferPetTalent(CHAR_A, PET_1, PET_2);
+      require("Talent_PureGold".equals(transferred.talentData()), "纯金币无材料转移天赋应放行");
+      require(getGold(db, CHAR_A) == 50L, "纯金币转移天赋应扣减 300 金币");
+
+      // 洗属性百分比：纯金币无材料
+      setGold(db, CHAR_A, 249L);
+      expectFailure(
+          () -> svc.changePetStatusPercentage(CHAR_A, PET_2, 130),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "纯金币洗百分比金币不足应抛 TRANSFORM_REQUIREMENT_NOT_MET");
+      require(getGold(db, CHAR_A) == 249L, "纯金币洗百分比失败后金币不变");
+      require(svc.getPet(CHAR_A, PET_2).orElseThrow().statusPercentage() == 100, "百分比不变");
+
+      setGold(db, CHAR_A, 250L);
+      PetInstance rerolled = svc.changePetStatusPercentage(CHAR_A, PET_2, 130);
+      require(rerolled.statusPercentage() == 130, "纯金币无材料洗百分比应放行");
+      require(getGold(db, CHAR_A) == 0L, "纯金币洗百分比应扣减 250 金币");
+    });
+  }
+
+  private static void verifyZeroCostUnauthorizedFailClosed() throws Exception {
+    withTempDb("l147-zero-unauthorized-", db -> {
+      // 不建 gold 列，验证未授权全零规则在触碰 game_character.gold 前即失败关闭
+      initTables(db, false);
+      insertCharacterNoGold(db, CHAR_A, 7001L, null);
+      PetAndServantLifecycleService svc = newService(db, zeroCostUnauthorizedRules());
+      PetAndServantLifecycleService.ensureSchema(db);
+
+      svc.hatchOrAdoptPet(CHAR_A, PET_1, "Pet_Wolf_A", 50, 100, "Shape_Base_A");
+      svc.hatchOrAdoptPet(CHAR_A, PET_2, "Pet_Fox_B", 50, 100, "Shape_Base_B");
+      svc.setPetTalent(CHAR_A, PET_1, "Talent_Unauthorized");
+
+      // 构造已换形状态以覆盖 restorePetShape 的未授权校验路径
+      try (Connection conn = db.open();
+          PreparedStatement ps =
+              conn.prepareStatement(
+                  "UPDATE p19_pet_instance SET shape_id = ? WHERE pet_serial = ?")) {
+        ps.setString(1, "Shape_Other");
+        ps.setLong(2, PET_2);
+        ps.executeUpdate();
+      }
+
+      expectFailure(
+          () -> svc.changePetShape(CHAR_A, PET_1, "Shape_New"),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "未授权全零 changePetShape 应失败关闭");
+      expectFailure(
+          () -> svc.restorePetShape(CHAR_A, PET_2),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "未授权全零 restorePetShape 应失败关闭");
+      expectFailure(
+          () -> svc.transferPetTalent(CHAR_A, PET_1, PET_2),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "未授权全零 transferPetTalent 应失败关闭");
+      expectFailure(
+          () -> svc.reidentifyPet(CHAR_A, PET_1, "Talent_New"),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "未授权全零 reidentifyPet 应失败关闭");
+      expectFailure(
+          () -> svc.changePetStatusPercentage(CHAR_A, PET_1, 120),
+          Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          "未授权全零 changePetStatusPercentage 应失败关闭");
+    });
   }
 
   private static void verifyZeroGoldCostSkipsGoldColumn() throws Exception {
@@ -314,7 +429,33 @@ public final class L147PetServiceGoldAndTalentGuardTest {
         tr);
   }
 
-  private static LifecycleRules zeroGoldRules() {
+  private static LifecycleRules pureGoldRules() {
+    TransformRules tr =
+        new TransformRules(
+            50,
+            150,
+            100,
+            MAX_TALENT_LEN,
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            Optional.empty(),
+            300L,
+            200L,
+            150L,
+            250L);
+    return new LifecycleRules(
+        5,
+        List.of(100L, 200L, 300L, 400L),
+        100,
+        60,
+        2,
+        Map.of(1, new EvolveRule(1, 2, EVOLVE_MAT, 2, 0L)),
+        tr);
+  }
+
+  private static LifecycleRules zeroCostUnauthorizedRules() {
     TransformRules tr =
         new TransformRules(
             50,
@@ -330,6 +471,33 @@ public final class L147PetServiceGoldAndTalentGuardTest {
             0L,
             0L,
             0L);
+    return new LifecycleRules(
+        5,
+        List.of(100L, 200L, 300L, 400L),
+        100,
+        60,
+        2,
+        Map.of(1, new EvolveRule(1, 2, EVOLVE_MAT, 2, 0L)),
+        tr);
+  }
+
+  private static LifecycleRules zeroGoldRules() {
+    TransformRules tr =
+        new TransformRules(
+                50,
+                150,
+                100,
+                MAX_TALENT_LEN,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                0L,
+                0L,
+                0L,
+                0L)
+            .withZeroCostAllowed(true);
     return new LifecycleRules(
         5,
         List.of(100L, 200L, 300L, 400L),
