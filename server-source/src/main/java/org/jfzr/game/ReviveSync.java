@@ -22,7 +22,7 @@ public final class ReviveSync {
         || clientSession.playerSerial() == 0
         || clientSession.combatPlayerHp() != 0
         || clientSession.stageRoom().combat().settlementDone()
-        || P12CombatReports.stateOf(clientSession).stageFailed) {
+        || P12CombatReports.isStageFailedForCurrentRun(clientSession)) {
       return;
     }
 

@@ -17,6 +17,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.feature.VehicleValidationService;
@@ -363,12 +364,16 @@ final class StageLifecycleRouter {
     boolean leavingDungeon =
         !clientSession.villageEntry() || clientSession.dungeonRunId() != null;
     StageRoom previousRoom = clientSession.stageRoom();
-    TownServiceRouter.onReturnVillage(game, clientSession, packet);
-    if (leavingDungeon
-        && clientSession.villageEntry()
-        && clientSession.dungeonRunId() == null) {
-      clientSession.combatPlayerHp(-1.0);
-      clientSession.combatHits(0);
+    try {
+      TownServiceRouter.onReturnVillage(game, clientSession, packet);
+    } finally {
+      if (leavingDungeon
+          && clientSession.villageEntry()
+          && clientSession.dungeonRunId() == null) {
+        clientSession.combatPlayerHp(-1.0);
+        clientSession.combatHits(0);
+        P12CombatReports.resetDungeonRunState(clientSession);
+      }
     }
     if (!clientSession.villageEntry()
         || clientSession.dungeonRunId() != null
@@ -412,6 +417,7 @@ final class StageLifecycleRouter {
       recordRunStartNanos(clientSession, null, 0L);
       DungeonEntry.clearReceipt(clientSession);
     }
+    P12CombatReports.resetDungeonRunState(clientSession);
   }
 
   private static void resetRunState(Session clientSession) {
