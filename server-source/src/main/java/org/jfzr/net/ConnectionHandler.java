@@ -45,6 +45,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private boolean unwritableLogged;
   private boolean closed;
   private boolean disconnectDelivered;
+  private boolean pumpScheduled;
 
   public ConnectionHandler(GameContext gameContext, Stage inputStage, StageHandler stageHandler) {
     this(
@@ -66,7 +67,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this(null, inputSessions, inputFrameCodec, inputOpcodes, inputStage, stageHandler, System::nanoTime);
   }
 
-  ConnectionHandler(
+  public ConnectionHandler(
       SessionManager sessionManager,
       FrameCodec codec,
       OpcodeRegistry opcodeRegistry,
@@ -97,6 +98,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   public void channelActive(ChannelHandlerContext channelContext) {
     this.closed = false;
     this.disconnectDelivered = false;
+    this.pumpScheduled = false;
     this.unwritableLogged = false;
     this.idleWarned = false;
     this.additionalHeaderWarned = false;
@@ -224,25 +226,71 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private boolean allowDispatch(int dispatchedInPump, long nowNanos) {
-    if (dispatchedInPump >= this.rateLimiter.maxFramesPerRead()) {
-      log.warn(
-          "[{}] 单次读派发帧数超限 ({}/{}) —— 断开连接",
-          this.session,
-          dispatchedInPump + 1,
-          this.rateLimiter.maxFramesPerRead());
-      this.c_close("单次读帧超限");
+    boolean unauth = this.isUnauthenticatedStage();
+    int perReadLimit = this.effectivePerReadLimit(unauth);
+    if (dispatchedInPump >= perReadLimit) {
+      if (unauth) {
+        log.warn(
+            "[{}] 未认证阶段单次读派发帧数超限 ({}/{}) —— 断开连接",
+            this.session,
+            dispatchedInPump + 1,
+            perReadLimit);
+        this.c_close("单次读帧超限");
+      } else {
+        this.compactIfNeeded();
+        this.scheduleDeferredPump();
+      }
       return false;
     }
     if (!this.rateLimiter.tryConsumeFrame(nowNanos)) {
       log.warn(
-          "[{}] 入站帧速率超限 ({}/{} fps) —— 断开连接",
-          this.session,
-          this.rateLimiter.windowFrames() + 1,
-          this.rateLimiter.maxFramesPerSec());
+          "[{}] 入站帧速率超限 (1s={}/{}, 100ms={}/{}) —— 断开连接",
+          new Object[] {
+            this.session,
+            this.rateLimiter.windowFrames() + 1,
+            this.rateLimiter.maxFramesPerSec(),
+            this.rateLimiter.subWindowFrames() + 1,
+            this.rateLimiter.maxBurstFramesPer100Ms()
+          });
       this.c_close("帧速率超限");
       return false;
     }
     return true;
+  }
+
+  private boolean isUnauthenticatedStage() {
+    if (this.stage == Stage.WORLD_STATUS || this.stage == Stage.GATEWAY) {
+      return true;
+    }
+    return this.session == null || this.session.account().isEmpty();
+  }
+
+  private int effectivePerReadLimit(boolean unauth) {
+    int configured = this.rateLimiter.maxFramesPerRead();
+    if (unauth) {
+      return Math.min(configured, InboundRateLimiter.DEFAULT_MAX_FRAMES_PER_READ_UNAUTH);
+    }
+    return configured;
+  }
+
+  private void scheduleDeferredPump() {
+    if (this.pumpScheduled || !this.isDispatchOpen()) {
+      return;
+    }
+    this.pumpScheduled = true;
+    this.session
+        .channel()
+        .eventLoop()
+        .schedule(this::resumeDeferredPump, 1L, TimeUnit.MILLISECONDS);
+  }
+
+  private void resumeDeferredPump() {
+    this.pumpScheduled = false;
+    if (!this.isDispatchOpen()) {
+      this.discardBuffered();
+      return;
+    }
+    this.pump();
   }
 
   private void updateIdleWatch(long now) {
@@ -459,7 +507,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.accLen = 0;
   }
 
-  int bufferedBytes() {
+  public int bufferedBytes() {
     return this.acc == null ? 0 : this.accLen - this.accPos;
   }
 
@@ -487,6 +535,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   private void c_close(ChannelHandlerContext channelContext, String reason) {
     this.closed = true;
+    this.pumpScheduled = false;
     this.discardBuffered();
     if (this.session != null) {
       log.warn("[{}] 主动断开（{}）| {}", new Object[] {this.session, reason, this.session.stats()});
@@ -500,6 +549,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   public void channelInactive(ChannelHandlerContext channelContext) {
     this.closed = true;
+    this.pumpScheduled = false;
     this.discardBuffered();
     this.acc = null;
     if (this.session != null && !this.disconnectDelivered) {
