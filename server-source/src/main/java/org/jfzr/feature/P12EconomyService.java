@@ -96,6 +96,7 @@ public final class P12EconomyService {
   private static final int MAX_BET_TICKETS_PER_ROUND = 10;
   private static final long MAX_BET_STAKE = 10_000_000L;
   private static final int MAX_BETTING_PAYLOAD_BYTES = 4096;
+  private static final int MAX_BETTING_OPTION_ID = 63;
   private static final String VALID_TICKET_STATUS_SQL = "('PLACED','CLAIMED','LOST','REFUNDED')";
   public static final int BETTING_CASE_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::BettingCaseInfo");
   public static final int GUILD_COMP_BETTING_INFO_TYPE16 =
@@ -320,7 +321,14 @@ public final class P12EconomyService {
     });
   }
 
+  private static boolean isValidBettingOption(int optionId) {
+    return optionId >= 0 && optionId <= MAX_BETTING_OPTION_ID;
+  }
+
   public static void settleBettingRound(P12WaveStateDao stateDao, int roundId, int winningOption, String winPlayer) {
+    if (!isValidBettingOption(winningOption)) {
+      throw new BusinessRejectionException("Invalid betting winningOption: " + winningOption);
+    }
     ensureBettingSchema(stateDao);
     stateDao.runAtomic(true, conn -> {
       long[] pools = readPendingRoundPools(conn, roundId, winningOption);
@@ -665,6 +673,10 @@ public final class P12EconomyService {
       return true;
     }
     int bettingType = (int) new PacketReader(body).u32();
+    if (!isValidBettingOption(bettingType)) {
+      overrides.put("Result", 1);
+      return true;
+    }
     long stake = readBettingStake(body);
     if (stake <= 0L) {
       overrides.put("Result", 1);
@@ -682,23 +694,27 @@ public final class P12EconomyService {
 
   private static boolean placeBettingStakeAtomic(
       P12WaveStateDao stateDao, int characterId, int optionId, long stake) {
-    if (stateDao == null || characterId <= 0 || stake <= 0L || stake > Integer.MAX_VALUE) {
+    if (stateDao == null
+        || characterId <= 0
+        || !isValidBettingOption(optionId)
+        || stake <= 0L
+        || stake > Integer.MAX_VALUE) {
       return false;
     }
     if (!enforceRuntimeArbitrageGuard(stateDao)) {
       return false;
     }
-    long now = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(true, conn ->
-          placeBettingStakeInTx(conn, characterId, optionId, stake, now));
+          placeBettingStakeInTx(conn, characterId, optionId, stake));
     } catch (BusinessRejectionException rejected) {
       return false;
     }
   }
 
   private static boolean placeBettingStakeInTx(
-      Connection conn, int characterId, int optionId, long stake, long now) throws SQLException {
+      Connection conn, int characterId, int optionId, long stake) throws SQLException {
+    long now = System.currentTimeMillis();
     if (!hasStockWallet(conn, characterId)) {
       return false;
     }
@@ -820,7 +836,7 @@ public final class P12EconomyService {
           return 0L;
         }
         BettingRound round = loadBettingRoundById(conn, roundId);
-        if (round == null || !"SETTLED".equals(round.state())) {
+        if (round == null || !"SETTLED".equals(round.state()) || round.winningOption() < 0) {
           return 0L;
         }
         long[] pools = resolveSettledRoundPools(conn, round);
@@ -984,7 +1000,8 @@ public final class P12EconomyService {
   private static int findClaimableSettledRound(Connection conn, int characterId) throws SQLException {
     String sql = "SELECT t.round_id FROM p12_betting_ticket t JOIN p12_betting_round r ON r.round_id = t.round_id"
         + " WHERE t.character_id = ? AND t.status = 'PLACED' AND r.state = 'SETTLED'"
-        + " ORDER BY CASE WHEN t.option_id = r.winning_option THEN 0 ELSE 1 END ASC, t.ticket_id ASC LIMIT 1";
+        + " ORDER BY CASE WHEN (r.winning_option >= 0 AND t.option_id = r.winning_option)"
+        + " OR (r.settled_win_pool = 0 AND r.settled_total_pool > 0) THEN 0 ELSE 1 END ASC, t.ticket_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -1191,12 +1208,12 @@ public final class P12EconomyService {
       long rawStake = reader.u32();
       return rawStake > 0L && rawStake <= MAX_BET_STAKE ? rawStake : 0L;
     }
-    if (body.length != 12 && body.length != 16) {
+    if (body.length < 12) {
       return 0L;
     }
     int tag16 = reader.u16();
     int type16 = reader.u16();
-    if (body.length == 12 && type16 == 14652 && tag16 > 0) {
+    if (type16 == 14652 && tag16 > 0) {
       long count = reader.u32();
       if (count <= 0L || count > 1000L) {
         return 0L;
@@ -1205,7 +1222,8 @@ public final class P12EconomyService {
       if (rem != 0 && rem != count * 4L && rem != count * 8L) {
         return 0L;
       }
-      return count * 100L;
+      long arrayStake = count * 100L;
+      return arrayStake <= MAX_BET_STAKE ? arrayStake : 0L;
     }
     if (tag16 != 0 || type16 != 0) {
       return 0L;
@@ -1214,7 +1232,10 @@ public final class P12EconomyService {
       long stake32 = reader.u32();
       return stake32 > 0L && stake32 <= MAX_BET_STAKE ? stake32 : 0L;
     }
-    long stake64 = reader.u64();
-    return stake64 > 0L && stake64 <= MAX_BET_STAKE ? stake64 : 0L;
+    if (body.length == 16) {
+      long stake64 = reader.u64();
+      return stake64 > 0L && stake64 <= MAX_BET_STAKE ? stake64 : 0L;
+    }
+    return 0L;
   }
 }
