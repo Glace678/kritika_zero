@@ -24,6 +24,7 @@ import static org.jfzr.protocol.P12BinaryWireCodec.s2cSchema;
 
 final class P12ValueFields {
   private static final int MAX_CONTAINER_ELEMENTS = 65535;
+  private static final int MAX_WIRE_STRING_LENGTH = 65534;
   private P12ValueFields() {}
 
   static Packet encodeFields(
@@ -73,7 +74,7 @@ final class P12ValueFields {
       case "u64", "i64" -> writer.u64(asLong(supplied));
       case "f32" -> writer.f32(asFloat(supplied));
       case "f64" -> writer.f64(asDouble(supplied));
-      case "wstring" -> writer.bytes(RoleListBuilder.wstr(asString(supplied)));
+      case "wstring" -> writeWideString(writer, asString(supplied));
       case "string" -> writeNarrowString(writer, asString(supplied));
       case "vec2f" -> writeVec(writer, 2, supplied);
       case "vec3f" -> writeVec(writer, 3, supplied);
@@ -90,6 +91,10 @@ final class P12ValueFields {
     writer.u16(fieldSpec.tag16()).u16(ARRAY_TYPE_TAG);
     if (supplied instanceof ContainerPayload payload && !payload.arrayItems().isEmpty()) {
       List<byte[]> items = payload.arrayItems();
+      if (items.size() > MAX_CONTAINER_ELEMENTS) {
+        throw new IllegalArgumentException(
+            "Array container element count out of bounds: " + items.size());
+      }
       writer.u32(items.size());
       for (int index = 0; index < items.size(); index++) {
         if (payload.elemType16() > 0) {
@@ -106,6 +111,10 @@ final class P12ValueFields {
     writer.u16(fieldSpec.tag16()).u16(MAP_TYPE_TAG);
     if (supplied instanceof ContainerPayload payload && !payload.mapEntries().isEmpty()) {
       List<Map.Entry<byte[], byte[]>> entries = payload.mapEntries();
+      if (entries.size() > MAX_CONTAINER_ELEMENTS) {
+        throw new IllegalArgumentException(
+            "Map container element count out of bounds: " + entries.size());
+      }
       writer.u32(entries.size());
       for (int index = 0; index < entries.size(); index++) {
         Map.Entry<byte[], byte[]> entry = entries.get(index);
@@ -153,7 +162,24 @@ final class P12ValueFields {
     return rawValue == 1;
   }
 
+  private static void writeWideString(PacketWriter writer, String text) {
+    if (text.length() > MAX_WIRE_STRING_LENGTH || text.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("Invalid wide string");
+    }
+    writer.u16(text.length() + 1);
+    writer.bytes(text.getBytes(StandardCharsets.UTF_16LE));
+    writer.u16(0);
+  }
+
   private static void writeNarrowString(PacketWriter writer, String text) {
+    if (text.length() > MAX_WIRE_STRING_LENGTH || text.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("Invalid narrow string");
+    }
+    for (int index = 0; index < text.length(); index++) {
+      if (text.charAt(index) > 0xFF) {
+        throw new IllegalArgumentException("Non-ISO-8859-1 character in narrow string");
+      }
+    }
     byte[] asciiBytes = text.getBytes(StandardCharsets.ISO_8859_1);
     writer.u16(asciiBytes.length + 1);
     writer.bytes(asciiBytes);
@@ -169,7 +195,11 @@ final class P12ValueFields {
     if (raw[count - 1] != 0) {
       throw new IllegalArgumentException("Unterminated narrow string");
     }
-    return new String(raw, 0, count - 1, StandardCharsets.ISO_8859_1);
+    String decoded = new String(raw, 0, count - 1, StandardCharsets.ISO_8859_1);
+    if (decoded.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("Embedded narrow string NUL");
+    }
+    return decoded;
   }
 
   private static String readWideString(PacketReader reader) {
@@ -181,7 +211,11 @@ final class P12ValueFields {
     if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
       throw new IllegalArgumentException("Unterminated wide string");
     }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    String decoded = new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    if (decoded.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("Embedded wide string NUL");
+    }
+    return decoded;
   }
 
   private static void writeVec(PacketWriter writer, int dims, Object supplied) {
@@ -239,12 +273,16 @@ final class P12ValueFields {
     if (elemByteSize < 0) {
       throw new IllegalArgumentException("Negative element size: " + elemByteSize);
     }
+    long minBytesPerItem = (long) elemByteSize + (hasElemType16 ? 4L : 0L);
+    if (minBytesPerItem <= 0L) {
+      throw new IllegalArgumentException("Array element size must be positive: " + minBytesPerItem);
+    }
     FieldSpec field = schema.fields().get(0);
     PacketReader reader = new PacketReader(body);
     if (reader.u16() != field.tag16() || reader.u16() != ARRAY_TYPE_TAG) {
       throw new IllegalArgumentException("Array container header mismatch");
     }
-    int count = validateElementCount(reader.u32(), reader.remaining(), elemByteSize + (hasElemType16 ? 4 : 0));
+    int count = validateElementCount(reader.u32(), reader.remaining(), minBytesPerItem);
     List<byte[]> items = new ArrayList<>(count);
     for (int index = 0; index < count; index++) {
       if (hasElemType16) {
@@ -269,35 +307,28 @@ final class P12ValueFields {
 
   /** Decodes a single-field non-empty map S2C body with optional object key/value tags. */
   static List<Map.Entry<byte[], byte[]>> decodeFixedMapS2c(
-      int s2cOpcode,
-      byte[] body,
-      int keyByteSize,
-      int valByteSize,
-      boolean hasKeyType16,
-      boolean hasValType16) {
+      int s2cOpcode, byte[] body, int keyByteSize, int valByteSize,
+      boolean hasKeyType16, boolean hasValType16) {
     S2cSchema schema = s2cSchema(s2cOpcode);
-    if (schema == null
-        || schema.fields().size() != 1
+    if (schema == null || schema.fields().size() != 1
         || !"map".equals(schema.fields().get(0).type())) {
       throw new IllegalArgumentException("Opcode is not a single-map S2C: " + s2cOpcode);
     }
     if (keyByteSize < 0 || valByteSize < 0) {
       throw new IllegalArgumentException("Negative map entry size");
     }
+    long keyOverhead = hasKeyType16 ? 4L : 0L;
+    long valOverhead = hasValType16 ? 4L : 0L;
+    long minBytesPerItem = (long) keyByteSize + (long) valByteSize + keyOverhead + valOverhead;
+    if (minBytesPerItem <= 0L) {
+      throw new IllegalArgumentException("Map entry size must be positive: " + minBytesPerItem);
+    }
     FieldSpec field = schema.fields().get(0);
     PacketReader reader = new PacketReader(body);
     if (reader.u16() != field.tag16() || reader.u16() != MAP_TYPE_TAG) {
       throw new IllegalArgumentException("Map container header mismatch");
     }
-    int entryOverhead = 0;
-    if (hasKeyType16) {
-      entryOverhead += 4;
-    }
-    if (hasValType16) {
-      entryOverhead += 4;
-    }
-    int count =
-        validateElementCount(reader.u32(), reader.remaining(), keyByteSize + valByteSize + entryOverhead);
+    int count = validateElementCount(reader.u32(), reader.remaining(), minBytesPerItem);
     List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(count);
     for (int index = 0; index < count; index++) {
       if (hasKeyType16) {
@@ -322,11 +353,17 @@ final class P12ValueFields {
     return List.copyOf(entries);
   }
 
-  private static int validateElementCount(long count, int remainingBytes, int minBytesPerItem) {
+  private static int validateElementCount(long count, int remainingBytes, long minBytesPerItem) {
+    if (minBytesPerItem <= 0L) {
+      throw new IllegalArgumentException("Non-positive minimum item size: " + minBytesPerItem);
+    }
+    if (remainingBytes < 0) {
+      throw new IllegalArgumentException("Negative remaining bytes: " + remainingBytes);
+    }
     if (count < 0L || count > MAX_CONTAINER_ELEMENTS) {
       throw new IllegalArgumentException("Container element count out of bounds: " + count);
     }
-    if (minBytesPerItem > 0 && count * (long) minBytesPerItem > remainingBytes) {
+    if (count > (long) remainingBytes / minBytesPerItem) {
       throw new IllegalArgumentException(
           "Container element count exceeds remaining bytes: count=" + count);
     }
