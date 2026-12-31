@@ -199,7 +199,11 @@ public final class P12PuzzleEventService {
   public static void handleActivePuzzleAttendance(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     handleActivePuzzleAttendance(
-        stateDao, characterId, packet, overrides, System.currentTimeMillis());
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleActivePuzzleAttendance(
@@ -211,23 +215,34 @@ public final class P12PuzzleEventService {
     SocialBody.require(stateDao != null && stateDao.database() != null, "missing database");
     SocialBody.require(characterId > 0 && packet != null, "missing character");
     String eventId = parseInfoEventId(packet);
+    long effectiveNowMillis = P12EventConfigStore.monotonicNowMillis(nowMillis);
+    String configKey = eventConfigKey(eventId);
     SocialBody.require(
-        P12EventConfigStore.isEventActive(stateDao, eventId, nowMillis),
+        P12EventConfigStore.isEventActive(stateDao, configKey, effectiveNowMillis),
         "inactive puzzle attendance event: " + eventId);
     ensureSchema(stateDao);
-    String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
     List<InventorySlotSync> syncedSlots =
         stateDao.runAtomic(
             true,
             connection ->
-                claimPuzzleAttendanceInTx(connection, characterId, eventId, businessDay, nowMillis));
+                claimPuzzleAttendanceInTx(
+                    connection, characterId, eventId, configKey, effectiveNowMillis));
     overrides.put("Result", 0);
     P12EventRewardBridge.markInventorySync(overrides, syncedSlots);
   }
 
   private static List<InventorySlotSync> claimPuzzleAttendanceInTx(
-      Connection connection, int characterId, String eventId, String businessDay, long nowMillis)
+      Connection connection, int characterId, String eventId, String configKey, long nowMillis)
       throws SQLException {
+    long txNowMillis = P12EventConfigStore.monotonicNowMillis(nowMillis);
+    if (!P12EventConfigStore.isEventActiveInTx(connection, configKey, txNowMillis)) {
+      throw new BusinessRejectionException("inactive puzzle attendance event: " + eventId);
+    }
+    String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(txNowMillis)).toString();
+    String lastBusinessDay = loadLatestAttendanceBusinessDayInTx(connection, characterId, eventId);
+    if (lastBusinessDay != null && businessDay.compareTo(lastBusinessDay) <= 0) {
+      throw new BusinessRejectionException("puzzle attendance already claimed for business day");
+    }
     String sql =
         "INSERT OR IGNORE INTO p12_puzzle_attendance "
             + "(character_id, event_id, business_day, reward_item_id, reward_count, claimed_at) "
@@ -237,15 +252,29 @@ public final class P12PuzzleEventService {
       stmt.setString(2, eventId);
       stmt.setString(3, businessDay);
       stmt.setString(4, ATTENDANCE_REWARD_ITEM_ID);
-      stmt.setLong(5, nowMillis);
+      stmt.setLong(5, txNowMillis);
       if (stmt.executeUpdate() != 1) {
         throw new BusinessRejectionException("puzzle attendance already claimed today");
       }
     }
-    if (TradeModels.tableExists(connection, "character_inventory")) {
-      return grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
+    if (!TradeModels.tableExists(connection, "character_inventory")) {
+      throw new BusinessRejectionException("Inventory table unavailable");
     }
-    return List.of();
+    return grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
+  }
+
+  private static String loadLatestAttendanceBusinessDayInTx(
+      Connection connection, int characterId, String eventId) throws SQLException {
+    String sql =
+        "SELECT MAX(business_day) FROM p12_puzzle_attendance "
+            + "WHERE character_id = ? AND event_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setString(2, eventId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
   }
 
   private static String parseInfoEventId(Packet packet) {
