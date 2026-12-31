@@ -31,9 +31,12 @@ import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12CombatStageService;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.feature.P12WaveHandlers;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageEventLimitStore;
 import org.jfzr.feature.StageG12LifecycleBridge;
@@ -48,6 +51,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.world.stage.UniversalStageCatalog;
@@ -2655,6 +2659,360 @@ public final class LoopG12StageRankingEventRegression {
     }
   }
 
+  private static void verifyHuntingClearAuthorityProgressionSyncAndConditionalRoomClose()
+      throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-loop-g12-hunt-verify-");
+    Path dbPath = dir.resolve("hunt-verify.db");
+    Database db = new Database(dbPath.toString());
+    Instant baseTime = Instant.parse("2026-12-28T16:00:00Z");
+    StageEventLimitStore.useClock(Clock.fixed(baseTime, ZoneOffset.UTC));
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY, account_id INTEGER, class_id INTEGER, "
+                + "level INTEGER NOT NULL, exp INTEGER NOT NULL DEFAULT 0, "
+                + "gold INTEGER NOT NULL DEFAULT 0, updated_at TEXT)");
+        st.execute(
+            "CREATE TABLE character_progression("
+                + "character_id INTEGER PRIMARY KEY, skill_points INTEGER NOT NULL DEFAULT 0, "
+                + "updated_at TEXT)");
+        st.execute(
+            "CREATE TABLE character_exp_event("
+                + "character_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, "
+                + "source TEXT NOT NULL, old_level INTEGER NOT NULL, new_level INTEGER NOT NULL, "
+                + "old_exp INTEGER NOT NULL, new_exp INTEGER NOT NULL, old_sp INTEGER NOT NULL, "
+                + "new_sp INTEGER NOT NULL, base_amount INTEGER, multiplier INTEGER NOT NULL DEFAULT 1, "
+                + "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                + "PRIMARY KEY(character_id, event_key))");
+        st.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        st.execute(
+            "CREATE TABLE character_exp_curve(level INTEGER PRIMARY KEY, required_exp INTEGER NOT NULL)");
+        st.execute("CREATE TABLE skill_level_growth_rule(skill_id TEXT, enabled INTEGER)");
+        st.execute(
+            "CREATE TABLE Skill(Id TEXT, OwnerClassType INT, UsableClassTypeList TEXT, SkillType TEXT, "
+                + "SkillDetailInfo_MinLevelToLearn INT, SkillDetailInfo_LearnInterval INT, "
+                + "SkillDetailInfo_MaxLevel INT, SkillDetailInfo_AutoLearnSkillLevel INT, "
+                + "SkillDetailInfo_LimitedLevel INT, SkillDetailInfo_SpToLearn INT)");
+        st.execute("CREATE TABLE ClassInfo(Id TEXT, ClassType INT)");
+        st.execute("CREATE TABLE SkillPointInfo(row_id INT, Id TEXT)");
+        st.execute(
+            "CREATE TABLE SkillPointPerLevelInfo("
+                + "row_id INT, LevelRange TEXT, GainSkillPoint INT, _parent_table TEXT, _parent_row_id TEXT)");
+        st.execute("CREATE TABLE StageInfo(Id TEXT PRIMARY KEY, StageType TEXT)");
+        st.execute(
+            "INSERT INTO gameplay_setting VALUES"
+                + "('progression.max_level', '70'), ('progression.experience_multiplier', '1')");
+        for (int lv = 1; lv <= 70; lv++) {
+          st.execute("INSERT INTO character_exp_curve VALUES(" + lv + ", 2500)");
+        }
+        st.execute("INSERT INTO ClassInfo VALUES('HuntFixtureClass', 1)");
+        st.execute("INSERT INTO SkillPointInfo VALUES(1, 'HuntFixtureClass')");
+        st.execute("INSERT INTO SkillPointPerLevelInfo VALUES(1, '(2, 70)', 3, 'SkillPointInfo', '1')");
+        st.execute("INSERT INTO StageInfo VALUES('Ep04Stage01', 'STAGE')");
+        st.execute("INSERT INTO game_character VALUES(901, 9901, 1, 25, 500, 1000, NULL)");
+        st.execute("INSERT INTO character_progression VALUES(901, 10, NULL)");
+      }
+      StageEventLimitStore.configureStageLimitRule(dao, "Event_RewardTrial", 10, 20, true, 25);
+
+      Session hero = new Session("g12-hunt-verify-901", channel, null);
+      hero.characterId(901);
+      hero.accountId(9901L);
+      hero.playerSerial(9010);
+      hero.account("HuntVerifyOnline");
+      long hostRoom = StageG12LifecycleBridge.resolveWatchableRoomNumber(hero, 901);
+
+      byte[] rewardBody = RoleListBuilder.wstr("Event_RewardTrial");
+      byte[] clearBody = new PacketWriter().u32(0).toByteArray();
+      byte[] abortBody = new PacketWriter().u32(2).toByteArray();
+      int seq = 1;
+
+      // 0. Empty / 2-byte truncated 0xEB76 packets return EndType=1 and keep active session + watchable room OPEN
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(
+                  db,
+                  hero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, seq++))
+              .get("IsValidationPass")),
+          "hero registers Event_RewardTrial for truncated packet & room-guard test");
+      StageLobbyStateStore.registerWatchableRoom(
+          dao, hostRoom, 901, 0x1111, "Sector01", 1, 0, false, List.of(1));
+      hero.currentStage("Event_RewardTrial");
+      StageEventLimitStore.useClock(Clock.fixed(baseTime.plusSeconds(10), ZoneOffset.UTC));
+
+      Map<String, Object> emptyEnd = dispatchAndDecode(
+          db,
+          hero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, new byte[0], seq++));
+      check(asInt(emptyEnd, "EndType") == 1
+          && "ACTIVE".equals(readHuntingSessionState(db, 901))
+          && "ACTIVE".equals(readWatchRoomState(db, hostRoom))
+          && countHuntingRewardLedgerRows(db, 901) == 0,
+          "empty 0xEB76 returns EndType=1 and preserves ACTIVE hunting session and ACTIVE watchable room");
+
+      Map<String, Object> shortEnd = dispatchAndDecode(
+          db,
+          hero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, new byte[] {0, 0}, seq++));
+      check(asInt(shortEnd, "EndType") == 1
+          && "ACTIVE".equals(readHuntingSessionState(db, 901))
+          && "ACTIVE".equals(readWatchRoomState(db, hostRoom))
+          && countHuntingRewardLedgerRows(db, 901) == 0,
+          "2-byte truncated 0xEB76 returns EndType=1 and preserves ACTIVE hunting session and ACTIVE watchable room");
+
+      // 1. Cross-stage exploit interception: switch to Ep04Stage01 -> rejected, watchable room stays ACTIVE
+      hero.currentStage("Ep04Stage01");
+      Map<String, Object> crossStageEnd = dispatchAndDecode(
+          db,
+          hero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, clearBody, seq++));
+      check(asInt(crossStageEnd, "EndType") == 1
+          && readCharacterLongColumn(db, 901, "exp") == 500L
+          && readCharacterLongColumn(db, 901, "gold") == 1000L
+          && countHuntingRewardLedgerRows(db, 901) == 0
+          && "FAILED".equals(readHuntingSessionState(db, 901))
+          && "ACTIVE".equals(readWatchRoomState(db, hostRoom)),
+          "cross-stage 0xEB76(0) rejected without rewards and does not close host watchable room");
+
+      // Switching back to Event_RewardTrial after cross-stage cheat must still be rejected without closing room
+      hero.currentStage("Event_RewardTrial");
+      Map<String, Object> retryAfterCrossCheat = dispatchAndDecode(
+          db,
+          hero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, clearBody, seq++));
+      check(asInt(retryAfterCrossCheat, "EndType") == 1
+          && countHuntingRewardLedgerRows(db, 901) == 0
+          && "ACTIVE".equals(readWatchRoomState(db, hostRoom)),
+          "retry after cross-stage cheat rejected and keeps watchable room ACTIVE");
+
+      // 2. Un-cleared monster interception & soft-reject cap (watchable room stays ACTIVE on all rejects)
+      Instant run2Start = baseTime.plusSeconds(20);
+      StageEventLimitStore.useClock(Clock.fixed(run2Start, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(
+                  db,
+                  hero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, seq++))
+              .get("IsValidationPass")),
+          "hero re-registers Event_RewardTrial for un-cleared monster test");
+      hero.currentStage("Event_RewardTrial");
+      hero.dungeonRunId("run-hunt-uncleared-901");
+      hero.combatSector("Sector01");
+      hero.combatBossSector(true);
+      hero.stageRoom().combat().resetSectorClear();
+      hero.stageRoom().combat().noteFrame(
+          hero, 0, 0x1DD9, new PacketWriter().u32(0).u32(9010).toByteArray());
+      WaveSpawner.WaveNpc aliveMob =
+          new WaveSpawner.WaveNpc(
+              "GoblinFrontier_Soldier", 1, 0, 0, 0, 1, 1, "", 1, 1, 1, 10_000L);
+      hero.stageRoom().combat().noteFrame(
+          hero, 1, 0x6D54, WaveSpawner.buildCreateNpc(aliveMob, 5501, 9010));
+      hero.stageRoom().combat().setBossSerial(5501);
+      check((hero.stageRoom().combat().aliveSerials().length > 0
+              || hero.stageRoom().combat().pendingAliveCount() > 0)
+          && hero.stageRoom().combat().monsterSerials().containsKey(5501)
+          && !hero.stageRoom().combat().settlementDone(),
+          "combat room has alive monster and is not settled");
+
+      StageEventLimitStore.useClock(Clock.fixed(run2Start.plusSeconds(10), ZoneOffset.UTC));
+      for (int attempt = 1; attempt <= StageEventLimitStore.MAX_ONLINE_SOFT_REJECTS; attempt++) {
+        Map<String, Object> blocked = dispatchAndDecode(
+            db,
+            hero,
+            P12CombatStageService.OP_NPC_HUNTING_END,
+            wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, clearBody, seq++));
+        check(asInt(blocked, "EndType") == 1
+            && readCharacterLongColumn(db, 901, "exp") == 500L
+            && readCharacterLongColumn(db, 901, "gold") == 1000L
+            && countHuntingRewardLedgerRows(db, 901) == 0
+            && "ACTIVE".equals(readHuntingSessionState(db, 901))
+            && "ACTIVE".equals(readWatchRoomState(db, hostRoom)),
+            "un-cleared combat room soft-rejected on attempt " + attempt + " without closing watchable room");
+      }
+      Map<String, Object> exceededCap = dispatchAndDecode(
+          db,
+          hero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, clearBody, seq++));
+      check(asInt(exceededCap, "EndType") == 1
+          && "FAILED".equals(readHuntingSessionState(db, 901))
+          && "ACTIVE".equals(readWatchRoomState(db, hostRoom))
+          && countHuntingRewardLedgerRows(db, 901) == 0,
+          "exceeding soft-reject cap archives hunting session as FAILED without closing watchable room");
+
+      // 3. Legitimate clear with settlementDone() == true -> progression curve level-up, SP, sync keys, and closes room
+      UniversalStageCatalog minimalCatalog = buildMinimalHuntingCatalog(dir, "Event_RewardTrial", "Sector01");
+      Instant run3Start = baseTime.plusSeconds(40);
+      StageEventLimitStore.useClock(Clock.fixed(run3Start, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(
+                  db,
+                  hero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, seq++))
+              .get("IsValidationPass")),
+          "hero starts Event_RewardTrial for settled clear test");
+      hero.currentStage("Event_RewardTrial");
+      hero.dungeonRunId("run-hunt-settled-901");
+      hero.stageRoom().combat().resetSectorClear();
+      hero.combatSector("Sector01");
+      hero.combatBossSector(true);
+      hero.stageRoom().waves().bind(hero, minimalCatalog, System.nanoTime());
+      hero.stageRoom().combat().setBossSerial(5502);
+      check(hero.stageRoom().combat().onMonsterDeath(hero, 5502)
+          && hero.stageRoom().combat().settlementDone(),
+          "boss defeat marks combat room settlementDone");
+
+      StageEventLimitStore.useClock(Clock.fixed(run3Start.plusSeconds(10), ZoneOffset.UTC));
+      P12BinaryWireCodec.RouteSchema huntingEndSchema =
+          P12BinaryWireCodec.route(P12CombatStageService.OP_NPC_HUNTING_END);
+      Map<String, Object> syncOverrides = P12WaveHandlers.applyBusinessLogic(
+          dao,
+          hero,
+          huntingEndSchema,
+          new Packet(
+              P12CombatStageService.OP_NPC_HUNTING_END,
+              wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, clearBody, seq++)));
+      // minLevel=25 -> tier 3 -> exp=6000, gold=15000. Starting lv=25 exp=500 -> +6000 = 6500:
+      // lv25->26 (-2500 -> 4000), lv26->27 (-2500 -> 1500): level=27, exp=1500, sp=10 + 2*3 = 16
+      check(Integer.valueOf(0).equals(syncOverrides.get("EndType")),
+          "settled online hunting clear returns EndType=0");
+      check(Boolean.TRUE.equals(syncOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "settled hunting clear injects STOCK_GOLD_SYNC_KEY=true");
+      Object rawProg = syncOverrides.get(P12StockSaveBridge.PROGRESSION_SYNC_KEY);
+      check(rawProg instanceof CharacterProgressionDao.Change prog
+          && prog.applied()
+          && prog.before().level() == 25
+          && prog.after().level() == 27
+          && prog.after().exp() == 1500L
+          && prog.after().skillPoints() == 16,
+          "settled hunting clear injects applied PROGRESSION_SYNC_KEY with level-up & SP");
+      check(readCharacterLongColumn(db, 901, "level") == 27L
+          && readCharacterLongColumn(db, 901, "exp") == 1500L
+          && readCharacterLongColumn(db, 901, "gold") == 16000L
+          && countHuntingRewardLedgerRows(db, 901) == 1,
+          "DB game_character level/exp/gold and ledger updated atomically");
+      check("CLOSED".equals(readWatchRoomState(db, hostRoom)),
+          "settled hunting clear closes host watchable room");
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT skill_points FROM character_progression WHERE character_id = 901");
+          ResultSet rs = ps.executeQuery()) {
+        check(rs.next() && rs.getInt(1) == 16,
+            "character_progression.skill_points incremented along curve");
+      }
+
+      // 4. Duplicate 0xEB76 with no active session does not close a newly registered ACTIVE watchable room
+      StageLobbyStateStore.registerWatchableRoom(
+          dao, hostRoom, 901, 0x2222, "Sector01", 1, 0, false, List.of(1));
+      Map<String, Object> dupNoActive = dispatchAndDecode(
+          db,
+          hero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, clearBody, seq++));
+      check(asInt(dupNoActive, "EndType") == 1
+          && "ACTIVE".equals(readWatchRoomState(db, hostRoom)),
+          "duplicate 0xEB76 without active hunting session returns EndType=1 and keeps new room ACTIVE");
+
+      // 5. Legitimate clear via clearedSectors + zero alive + combatHits > 0 closes watchable room
+      Instant run4Start = baseTime.plusSeconds(60);
+      StageEventLimitStore.useClock(Clock.fixed(run4Start, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(
+                  db,
+                  hero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, seq++))
+              .get("IsValidationPass")),
+          "hero starts Event_RewardTrial for clearedSectors + combatHits proof test");
+      hero.currentStage("Event_RewardTrial");
+      hero.dungeonRunId("run-hunt-hits-901");
+      hero.stageRoom().combat().resetSectorClear();
+      hero.clearedSectors().clear();
+      hero.clearedSectors().add("Sector01");
+      hero.combatHits(5);
+      StageEventLimitStore.useClock(Clock.fixed(run4Start.plusSeconds(10), ZoneOffset.UTC));
+      Map<String, Object> hitsClear = dispatchAndDecode(
+          db,
+          hero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, clearBody, seq++));
+      check(asInt(hitsClear, "EndType") == 0
+          && countHuntingRewardLedgerRows(db, 901) == 2
+          && "CLOSED".equals(readWatchRoomState(db, hostRoom)),
+          "clearedSectors + zero alive + combatHits > 0 authorizes clear and closes watchable room");
+
+      // 6. Valid 0xEB76(ABORT) closes active hunting session and closes watchable room
+      Instant run5Start = baseTime.plusSeconds(80);
+      StageEventLimitStore.useClock(Clock.fixed(run5Start, ZoneOffset.UTC));
+      check(Boolean.TRUE.equals(
+          dispatchAndDecode(
+                  db,
+                  hero,
+                  P12CombatStageService.OP_START_EVENT_STAGE,
+                  wrapNativeEnvelope(P12CombatStageService.OP_START_EVENT_STAGE, rewardBody, seq++))
+              .get("IsValidationPass")),
+          "hero starts Event_RewardTrial for abort room-close test");
+      StageLobbyStateStore.registerWatchableRoom(
+          dao, hostRoom, 901, 0x3333, "Sector01", 1, 0, false, List.of(1));
+      Map<String, Object> abortRes = dispatchAndDecode(
+          db,
+          hero,
+          P12CombatStageService.OP_NPC_HUNTING_END,
+          wrapNativeEnvelope(P12CombatStageService.OP_NPC_HUNTING_END, abortBody, seq++));
+      check(asInt(abortRes, "EndType") == 2
+          && "ENDED".equals(readHuntingSessionState(db, 901))
+          && "CLOSED".equals(readWatchRoomState(db, hostRoom)),
+          "valid 0xEB76(ABORT) closes active hunting session and watchable room");
+    } finally {
+      StageEventLimitStore.resetClock();
+      StageLobbyStateStore.forgetSession(901);
+      channel.finishAndReleaseAll();
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      try (var walk = Files.walk(dir)) {
+        walk.sorted(Comparator.reverseOrder()).forEach(path -> {
+          try {
+            Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
+      }
+    }
+  }
+
+  private static UniversalStageCatalog buildMinimalHuntingCatalog(
+      Path root, String stageId, String sectorId) throws Exception {
+    Path catalogRoot = root.resolve("catalog");
+    Path dbDir = catalogRoot.resolve("Common/Database");
+    Files.createDirectories(dbDir.resolve("Stage"));
+    Files.writeString(
+        dbDir.resolve("Stage/" + stageId + ".xml"),
+        "<allm><Stage><item type=\"Apple::Sdb::StageInfo\">"
+            + "<Id value=\"" + stageId + "\"/><StageType value=\"Normal\"/>"
+            + "<StartingSectorId value=\"" + sectorId + "\"/><StartingPosition value=\"(0,0)\"/>"
+            + "<Level value=\"1\"/><Sectors><item type=\"Apple::Sdb::Sector\">"
+            + "<Id value=\"" + sectorId + "\"/><SectorPath value=\"/Test/S1\"/>"
+            + "<SectorCenterPosition value=\"(0,0,0)\"/><IsBossSector value=\"true\"/>"
+            + "</item></Sectors></item></Stage></allm>");
+    Files.writeString(
+        dbDir.resolve("StageList.xml"),
+        "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/"
+            + stageId + ".xml\"/></StageList></allm>");
+    return UniversalStageCatalog.load(catalogRoot);
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-loop-g12-");
     Path dbPath = dir.resolve("g12.db");
@@ -2673,6 +3031,7 @@ public final class LoopG12StageRankingEventRegression {
       verifyTestCommandPermissionAndInputSanitization(db, dao);
       verifyRateLimitingAndOnlineEnvelopeGuards(db, dao);
       verifyHuntingSessionTtlWhitelistAndAuthoritativeRewards();
+      verifyHuntingClearAuthorityProgressionSyncAndConditionalRoomClose();
       verifyRechallengeFatigueResetWatchCleanupAndGuidePopup();
       verifyWatchLifecycleAdmissionAndLoadEnd();
       System.out.println("{\"loopG12Assertions\":" + assertions + ",\"status\":\"PASS\"}");
