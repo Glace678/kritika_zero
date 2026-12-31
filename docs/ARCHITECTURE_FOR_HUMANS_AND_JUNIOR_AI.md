@@ -770,3 +770,8 @@ CP340历史正式控制器23步22 exit0，W07失败和消费孤缺保留。CP341
 
  原01–10、30、G01–G60/W01–W10四级证据保持，未达硬门照实留，原版W10未运行，无最终结项。
 正式冻结CP344（dd8fd4008788 / 4b2dc313ad5c），原WIN11_ONECLICK_VERIFY quick=false完整23步骤22 exit0，总exit2；同目录environment/verification实际绑定，W10未运行，逐文件D持久SHA已验证。原W状态W01=partial, W02=passed, W03=partial, W04=partial, W05=not_run, W06=partial, W07=failed, W08=partial, W09=failed, W10=not_run。 同P21原固定AST服务端569→555（另历史缺件1）、生产Java 937物理>450=0；剩余AST未清零。CP344真实普通满血SQLite两布局修复已发布；热启此前合格7.015→6.511s但RSS上升4.39%，<2.5s及更低稳态仍不达，原游戏/全18系统50–100负载未冒称通过。
+
+### CP346 实际普通生产修复与真实原静态查询
+
+ 原CP345全矩阵22/23、W07 4125/6/522、Edge P95 .140ms仍不达；W10明示未运行，原版/母本/main未动，不结项。
+CP346 新独立零玩家普通静态数据来自原218份逐文件SHA绑定XML：原生产SdbImporter实导21表、Npc4976行/4973ID/137实际定义文件（扫描216份Npc XML）；原生产NpcVitalMigration真实导入正常生命规则，15张已建玩家表均0、其余98张未建，不读母库。 原生产SQL同4976个键（含正负控）完整查询投影SHA完全同一 e3784056…；旧实际SCAN+TEMP B-TREE排序，新实际SEARCH idx_p22_npc_vital_identity且无临时排序。 原计划充分交错合格查询组件8+8，中位 21277.390→181.299 ms，未改查询字段/顺序，严格JDK21与原W03 12/12回执一致；正常热启动<2.5s仍未实证。

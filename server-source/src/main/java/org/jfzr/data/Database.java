@@ -360,6 +360,10 @@ public final class Database implements AutoCloseable {
   private static void installCatalogIndexes(Connection connection, Statement statement)
       throws SQLException {
     // Fresh/minimal probe databases may not have imported SDB tables yet.
+    ensureCatalogIndex(connection, "Npc",
+        java.util.Set.of("id", "_parent_type", "row_id"),
+        "CREATE INDEX IF NOT EXISTS idx_p22_npc_vital_identity ON Npc"
+            + "(Id,CASE WHEN COALESCE(_parent_type,'')='' THEN 0 ELSE 1 END,row_id)");
     ensureCatalogIndex(
         connection,
         "ClassInfo",
