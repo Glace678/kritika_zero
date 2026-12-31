@@ -79,6 +79,9 @@ public final class ActorClassCodec {
     requireClassCode(promotedClassKey);
     requireClassCode(inputPromotedClassKey);
     if (promotedClassKey.equals(inputPromotedClassKey)) {
+      if (classTypeOffset(payload, promotedClassKey) < 0) {
+        throw new IllegalArgumentException("Missing actor runtime ClassType");
+      }
       return payload;
     }
     int currentClassTypeOffset = classTypeOffset(payload, promotedClassKey);

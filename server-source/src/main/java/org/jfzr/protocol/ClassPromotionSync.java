@@ -122,6 +122,13 @@ public final class ClassPromotionSync {
               + ", newSp="
               + change.newSp());
     }
+    if (change.oldType() < 0 || change.newType() < 0) {
+      throw new IllegalArgumentException(
+          "Promotion class type must be non-negative: oldType="
+              + change.oldType()
+              + ", newType="
+              + change.newType());
+    }
     if (change.oldType() == change.newType()) {
       throw new IllegalArgumentException(
           "Promotion class type must change: " + change.oldType());
@@ -157,23 +164,34 @@ public final class ClassPromotionSync {
     }
   }
 
+  private static Packet quickSlotPacket(Integer slot, String skillId) {
+    if (slot == null) {
+      return null;
+    }
+    byte[] payload = QuickSlotBuilder.build(slot, QuickSlotBuilder.TYPE_SKILL, skillId);
+    return payload == null ? null : new Packet(6267, payload);
+  }
+
+  private static void sendQuickSlot(
+      GameContext gameContext, Session clientSession, Integer slot, String skillId) {
+    Packet packet = quickSlotPacket(slot, skillId);
+    if (packet != null) {
+      gameContext.sendPacket(clientSession, packet);
+    }
+  }
+
   private static void publishQuickSlots(
       GameContext gameContext, Session clientSession, long characterId, List<Integer> oldSlots) {
     if (oldSlots != null) {
-      for (int slot : oldSlots) {
-        gameContext.sendPacket(
-            clientSession, new Packet(6267, QuickSlotBuilder.build(slot, "SKILL", null)));
+      for (Integer slot : oldSlots) {
+        sendQuickSlot(gameContext, clientSession, slot, null);
       }
     }
     SkillGrowthSync.publish(gameContext, clientSession);
     gameContext
         .classSkills()
         .slotOrderMap(characterId)
-        .forEach(
-            (slot, skillId) ->
-                gameContext.sendPacket(
-                    clientSession,
-                    new Packet(6267, QuickSlotBuilder.build(slot, "SKILL", skillId))));
+        .forEach((slot, skillId) -> sendQuickSlot(gameContext, clientSession, slot, skillId));
   }
 
   private static void requireWireToken(String value, String label, int maxChars) {
