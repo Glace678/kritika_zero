@@ -143,6 +143,25 @@ public final class P12ProgressionMiscService {
     return new SkillTabState(selected == 1 ? 1 : 0, true);
   }
 
+  /** 事务内幂等授予角色扩展技能页权益，供上游商城或消耗品核销模块统一调用。 */
+  public static void grantExtendSkillTab(Connection connection, int characterId, long nowMillis)
+      throws SQLException {
+    SocialBody.require(connection != null && characterId > 0, "invalid extend skill tab target");
+    String upsertSql =
+        "INSERT INTO p12_progression_state "
+            + "(character_id, state_key, state_value, level_value, updated_at) "
+            + "VALUES (?, ?, 'UNLOCKED', 1, ?) "
+            + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
+            + "state_value = excluded.state_value, level_value = 1, "
+            + "updated_at = excluded.updated_at";
+    try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, STATE_EXTEND_SKILL_TAB);
+      statement.setLong(3, nowMillis);
+      statement.executeUpdate();
+    }
+  }
+
   public static AggroTargetState currentAggroTarget(StageRoom room) {
     if (room == null) {
       return null;
@@ -302,6 +321,10 @@ public final class P12ProgressionMiscService {
                 hasExtendSkillTab(connection, characterId, nowMillis),
                 "extend skill tab not unlocked");
           }
+          int currentTab = querySkillTabIndex(connection, characterId) == 1 ? 1 : 0;
+          if (currentTab != tabIndex) {
+            SkillTabSnapshotStore.swapOnTabChange(connection, characterId, currentTab, tabIndex);
+          }
           upsertSkillTabIndex(connection, characterId, tabIndex, nowMillis);
           return null;
         });
@@ -314,7 +337,7 @@ public final class P12ProgressionMiscService {
         ResultSet rows = statement.executeQuery()) {
       SocialBody.require(rows.next(), "missing character directory");
     }
-    String ownerSql = "SELECT 1 FROM game_character WHERE id=? AND account_id=?";
+    String ownerSql = "SELECT 1 FROM game_character WHERE id=? AND account_id=? AND delete_at IS NULL";
     try (PreparedStatement statement = connection.prepareStatement(ownerSql)) {
       statement.setInt(1, characterId);
       statement.setLong(2, accountId);

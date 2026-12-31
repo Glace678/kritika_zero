@@ -87,7 +87,12 @@ final class ActorQueryRoutesService {
     List<SkillEntry> skills = stateDao.runRead(conn -> {
       requireCharacterProfile(conn, characterId, accountId);
       require(tableExists(conn, "character_skill"), "missing character_skill table");
-      return loadCharacterSkills(conn, characterId);
+      int activeTab =
+          P12ProgressionMiscService.loadSkillTabState(conn, characterId).selectedTabIndex();
+      if (skillTab == activeTab) {
+        return loadCharacterSkills(conn, characterId);
+      }
+      return loadSnapshotSkills(conn, characterId, skillTab);
     });
 
     overrides.put("Result", 0);
@@ -177,6 +182,29 @@ final class ActorQueryRoutesService {
     List<SkillEntry> entries = new ArrayList<>();
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setInt(1, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          Integer slotOrder = rows.getObject(3) == null ? null : rows.getInt(3);
+          entries.add(new SkillEntry(rows.getString(1), rows.getInt(2), slotOrder));
+        }
+      }
+    }
+    return entries;
+  }
+
+  private static List<SkillEntry> loadSnapshotSkills(
+      Connection conn, int characterId, int skillTab) throws SQLException {
+    if (!tableExists(conn, SkillTabSnapshotStore.TABLE_NAME)) {
+      return List.of();
+    }
+    String sql =
+        "SELECT skill_id, level, slot_order FROM " + SkillTabSnapshotStore.TABLE_NAME
+            + " WHERE character_id = ? AND skill_tab_index = ? AND level > 0 "
+            + "ORDER BY COALESCE(slot_order, 999999), skill_id";
+    List<SkillEntry> entries = new ArrayList<>();
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setInt(2, skillTab);
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next()) {
           Integer slotOrder = rows.getObject(3) == null ? null : rows.getInt(3);

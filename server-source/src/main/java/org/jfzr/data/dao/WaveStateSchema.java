@@ -237,6 +237,15 @@ final class WaveStateSchema {
     "CREATE INDEX IF NOT EXISTS idx_p12_trade_escrow_partner_state"
         + " ON p12_trade_escrow (partner_id, state)",
     "CREATE INDEX IF NOT EXISTS idx_p12_party_roster_leader"
-        + " ON p12_party_roster (leader_id)"
+        + " ON p12_party_roster (leader_id)",
+    "CREATE TABLE IF NOT EXISTS p12_character_skill_tab_snapshot ("
+        + "character_id INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+        + "skill_tab_index INTEGER NOT NULL CHECK(skill_tab_index IN (0, 1)),"
+        + "skill_id TEXT NOT NULL,"
+        + "level INTEGER NOT NULL,"
+        + "source TEXT NOT NULL,"
+        + "slot_order INTEGER,"
+        + "updated_at TEXT,"
+        + "PRIMARY KEY (character_id, skill_tab_index, skill_id))"
   };
 }
