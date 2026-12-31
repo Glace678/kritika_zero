@@ -61,6 +61,53 @@ public final class WriteTxn implements AutoCloseable {
     return true;
   }
 
+  /** Returns the current rollback callback count as a savepoint scope cursor. */
+  public int rollbackCallbackMark() {
+    return rollbackCallbacks == null ? 0 : rollbackCallbacks.size();
+  }
+
+  /** Detaches and returns rollback callbacks registered at or after the given savepoint mark. */
+  public List<SqlConnectionConsumer> drainRollbackCallbacksFrom(int mark) {
+    int from = Math.max(0, mark);
+    if (rollbackCallbacks == null || from >= rollbackCallbacks.size()) {
+      return List.of();
+    }
+    List<SqlConnectionConsumer> slice = rollbackCallbacks.subList(from, rollbackCallbacks.size());
+    List<SqlConnectionConsumer> detached = new ArrayList<>(slice);
+    slice.clear();
+    if (rollbackCallbacks.isEmpty()) {
+      rollbackCallbacks = null;
+    }
+    return detached;
+  }
+
+  /** Discards rollback callbacks registered at or after the given savepoint mark. */
+  public void discardRollbackCallbacksFrom(int mark) {
+    int from = Math.max(0, mark);
+    if (rollbackCallbacks == null || from >= rollbackCallbacks.size()) {
+      return;
+    }
+    rollbackCallbacks.subList(from, rollbackCallbacks.size()).clear();
+    if (rollbackCallbacks.isEmpty()) {
+      rollbackCallbacks = null;
+    }
+  }
+
+  /** Runs detached post-rollback callbacks on an open auto-commit connection without masking errors. */
+  public static void runRollbackCallbacks(
+      Connection connection, List<SqlConnectionConsumer> callbacks) {
+    if (connection == null || callbacks == null || callbacks.isEmpty()) {
+      return;
+    }
+    for (SqlConnectionConsumer callback : callbacks) {
+      try {
+        callback.accept(connection);
+      } catch (Throwable failure) {
+        LOG.warn("WriteTxn post-rollback callback failed", failure);
+      }
+    }
+  }
+
   private void execute(String sql) throws SQLException {
     try (Statement statement = connection.createStatement()) {
       statement.execute(sql);
@@ -81,16 +128,6 @@ public final class WriteTxn implements AutoCloseable {
     List<SqlConnectionConsumer> callbacks = rollbackCallbacks;
     rollbackCallbacks = null;
     return callbacks;
-  }
-
-  private void runRollbackCallbacks(List<SqlConnectionConsumer> callbacks) {
-    for (SqlConnectionConsumer callback : callbacks) {
-      try {
-        callback.accept(connection);
-      } catch (Throwable failure) {
-        LOG.warn("WriteTxn post-rollback callback failed", failure);
-      }
-    }
   }
 
   public void commit() throws SQLException {
@@ -118,7 +155,7 @@ public final class WriteTxn implements AutoCloseable {
       restoreCurrent();
     }
     if (rolledBack && callbacks != null) {
-      runRollbackCallbacks(callbacks);
+      runRollbackCallbacks(connection, callbacks);
     }
   }
 

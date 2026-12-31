@@ -20,14 +20,17 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 
 public final class SqliteBatchCloseRegression {
   private SqliteBatchCloseRegression() {}
 
   public static void check(Path folder) throws Exception {
     checkSavepoint(folder);
+    checkSavepointRollbackCallbacks(folder);
     checkTwoClosers(folder);
     checkCallback(folder);
     checkWriterRecovery(folder);
@@ -49,6 +52,7 @@ public final class SqliteBatchCloseRegression {
     Path folder = Path.of(args[0]);
     switch (args[1]) {
       case "savepoint" -> checkSavepoint(folder);
+      case "rollback-callbacks" -> checkSavepointRollbackCallbacks(folder);
       case "close" -> checkTwoClosers(folder);
       case "callback" -> checkCallback(folder);
       case "recovery" -> checkWriterRecovery(folder);
@@ -79,6 +83,182 @@ public final class SqliteBatchCloseRegression {
       Files.deleteIfExists(path);
     }
     System.out.println("WAL_SAVEPOINT primary error, independent rejection, empty rollback and retry");
+  }
+
+  private static void checkSavepointRollbackCallbacks(Path folder) throws Exception {
+    Path path = folder.resolve("batch-savepoint-rollback-callbacks.db");
+    try (Database db = new Database(path.toString());
+        var engine = new SqliteWriteBatchEngine(db, 15, 1)) {
+      engine.write(true, link -> execute(link, "CREATE TABLE biz(v INTEGER)"));
+      engine.write(true, link -> execute(link, "CREATE TABLE audit(tag TEXT)"));
+      checkSingleTaskRollbackCallback(engine);
+      checkMixedBatchRollbackCallbacks(engine);
+      checkFailingRollbackCallbackIsolation(engine);
+      checkOuterBatchFailureDetachedCallbackOnce(engine);
+    } finally {
+      Files.deleteIfExists(path);
+    }
+    System.out.println("WAL_SAVEPOINT_CALLBACKS single, mixed, failing-callback isolation, and outer-abort verified");
+  }
+
+  private static void checkSingleTaskRollbackCallback(SqliteWriteBatchEngine engine) throws Exception {
+    var fired = new AtomicInteger();
+    var expected = new IllegalStateException("single-task-reject");
+    try {
+      engine.write(true, link -> {
+        execute(link, "INSERT INTO biz VALUES(10)");
+        boolean registered = WriteTxn.onRollback(conn -> {
+          execute(conn, "INSERT INTO audit VALUES('single')");
+          fired.incrementAndGet();
+        });
+        if (!registered) {
+          throw new AssertionError("WriteTxn.onRollback returned false inside batch job");
+        }
+        throw expected;
+      });
+      throw new AssertionError("single failed write unexpectedly succeeded");
+    } catch (IllegalStateException caught) {
+      if (caught != expected) {
+        throw new AssertionError("unexpected exception from single failed write", caught);
+      }
+    }
+    if (fired.get() != 1
+        || engine.read(link -> scalar(link, "SELECT count(*) FROM biz")) != 0
+        || engine.read(link -> scalar(link, "SELECT count(*) FROM audit WHERE tag='single'")) != 1) {
+      throw new AssertionError("single task rollback callback did not run once or persist audit");
+    }
+  }
+
+  private static void checkMixedBatchRollbackCallbacks(SqliteWriteBatchEngine engine) throws Exception {
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var holding = engine.submit(true, link -> {
+      started.countDown();
+      await(release);
+      return 0;
+    });
+    await(started);
+    var strayFired = new AtomicInteger();
+    var mixedFired = new AtomicInteger();
+    var commitA = new AtomicInteger();
+    var commitC = new AtomicInteger();
+    var expectedB = new IllegalStateException("mixed-task-b-reject");
+    var taskA = engine.submit(false, link -> {
+      execute(link, "INSERT INTO biz VALUES(100)");
+      WriteTxn.onRollback(conn -> strayFired.incrementAndGet());
+      return 100;
+    }, v -> commitA.incrementAndGet());
+    var taskB = engine.submit(false, link -> {
+      execute(link, "INSERT INTO biz VALUES(200)");
+      WriteTxn.onRollback(conn -> {
+        execute(conn, "INSERT INTO audit VALUES('mixed-b')");
+        mixedFired.incrementAndGet();
+      });
+      throw expectedB;
+    });
+    var taskC = engine.submit(true, link -> {
+      execute(link, "INSERT INTO biz VALUES(300)");
+      return 300;
+    }, v -> commitC.incrementAndGet());
+    release.countDown();
+    holding.get(5, TimeUnit.SECONDS);
+    Throwable causeB = failure(taskB);
+    int firedAtDone = mixedFired.get();
+    if (taskA.get(5, TimeUnit.SECONDS) != 100
+        || taskC.get(5, TimeUnit.SECONDS) != 300
+        || causeB != expectedB
+        || firedAtDone != 1
+        || strayFired.get() != 0
+        || commitA.get() != 1
+        || commitC.get() != 1
+        || engine.read(link -> scalar(link, "SELECT sum(v) FROM biz")) != 400
+        || engine.read(link -> scalar(link, "SELECT count(*) FROM audit WHERE tag='mixed-b'")) != 1) {
+      throw new AssertionError("mixed batch rollback callback or commit isolation failed", causeB);
+    }
+  }
+
+  private static void checkFailingRollbackCallbackIsolation(SqliteWriteBatchEngine engine)
+      throws Exception {
+    var started = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var holding = engine.submit(true, link -> {
+      started.countDown();
+      await(release);
+      return 0;
+    });
+    await(started);
+    var sameTaskAfterBoom = new AtomicInteger();
+    var nextTaskFired = new AtomicInteger();
+    var biz1 = new IllegalStateException("biz-failure-1");
+    var biz2 = new IllegalStateException("biz-failure-2");
+    var task1 = engine.submit(false, link -> {
+      WriteTxn.onRollback(conn -> {
+        throw new SQLException("simulated rollback callback failure");
+      });
+      WriteTxn.onRollback(conn -> {
+        execute(conn, "INSERT INTO audit VALUES('after-boom-same-task')");
+        sameTaskAfterBoom.incrementAndGet();
+      });
+      throw biz1;
+    });
+    var task2 = engine.submit(true, link -> {
+      WriteTxn.onRollback(conn -> {
+        execute(conn, "INSERT INTO audit VALUES('subsequent-task')");
+        nextTaskFired.incrementAndGet();
+      });
+      throw biz2;
+    });
+    release.countDown();
+    holding.get(5, TimeUnit.SECONDS);
+    Throwable cause1 = failure(task1);
+    Throwable cause2 = failure(task2);
+    if (cause1 != biz1
+        || cause2 != biz2
+        || sameTaskAfterBoom.get() != 1
+        || nextTaskFired.get() != 1
+        || engine.read(link -> scalar(link, "SELECT count(*) FROM audit WHERE tag='after-boom-same-task'")) != 1
+        || engine.read(link -> scalar(link, "SELECT count(*) FROM audit WHERE tag='subsequent-task'")) != 1) {
+      throw new AssertionError("failing rollback callback blocked sibling callbacks or masked cause");
+    }
+  }
+
+  private static void checkOuterBatchFailureDetachedCallbackOnce(SqliteWriteBatchEngine engine)
+      throws Exception {
+    engine.write(true, link -> execute(link, "CREATE TRIGGER abort_outer BEFORE INSERT ON biz "
+        + "WHEN new.v=999 BEGIN SELECT RAISE(ROLLBACK,'outer-abort'); END"));
+    try {
+      var started = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      var holding = engine.submit(true, link -> {
+        started.countDown();
+        await(release);
+        return 0;
+      });
+      await(started);
+      var outerDetachedFired = new AtomicInteger();
+      var earlierBiz = new IllegalStateException("earlier-savepoint-failure");
+      var earlier = engine.submit(false, link -> {
+        execute(link, "INSERT INTO biz VALUES(55)");
+        WriteTxn.onRollback(conn -> {
+          execute(conn, "INSERT INTO audit VALUES('outer-detached')");
+          outerDetachedFired.incrementAndGet();
+        });
+        throw earlierBiz;
+      });
+      var aborter = engine.submit(true, link -> execute(link, "INSERT INTO biz VALUES(999)"));
+      release.countDown();
+      holding.get(5, TimeUnit.SECONDS);
+      Throwable earlierCause = failure(earlier);
+      Throwable abortCause = failure(aborter);
+      if (earlierCause != earlierBiz
+          || !abortCause.getMessage().contains("outer-abort")
+          || outerDetachedFired.get() != 1
+          || engine.read(link -> scalar(link, "SELECT count(*) FROM audit WHERE tag='outer-detached'")) != 1) {
+        throw new AssertionError("detached rollback callback did not execute once after outer batch failure");
+      }
+    } finally {
+      engine.write(true, link -> execute(link, "DROP TRIGGER abort_outer"));
+    }
   }
 
   private static void checkRejectedBatch(SqliteWriteBatchEngine engine) throws Exception {
@@ -120,7 +300,7 @@ public final class SqliteBatchCloseRegression {
     }
   }
 
-  private static int execute(Connection link, String command) throws Exception {
+  private static int execute(Connection link, String command) throws SQLException {
     try (var sql = link.createStatement()) {
       return sql.executeUpdate(command);
     }
