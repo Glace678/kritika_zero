@@ -223,6 +223,21 @@ final class AdminAuth {
     return user;
   }
 
+  List<String> activeSuperAdminAddresses() {
+    long currentTime = now();
+    List<String> addresses = new ArrayList<>();
+    for (Login session : active.values()) {
+      if (session != null
+          && session.role() == Role.SUPER_ADMIN
+          && session.expires() > currentTime
+          && session.address() != null
+          && !session.address().isBlank()) {
+        addresses.add(session.address());
+      }
+    }
+    return addresses;
+  }
+
   void logout(String token) {
     String id = token.substring(0, 43);
     active.remove(id);
