@@ -17,7 +17,11 @@ final class GmMailOperations {
   private static final String IDEMPOTENCY_KEY_PATTERN = "^[A-Za-z0-9_.:-]{1,64}$";
   private static final String REQUIRE_IDEMPOTENCY_KEY_PROP = "jfzr.p9.requireMailIdempotencyKey";
 
-  private record SendOutcome(Map<String, Object> response, String quotaError) {}
+  private record DeniedMailAudit(
+      String target, int recipients, String reason, long totalGold, long totalQty) {}
+
+  private record SendOutcome(
+      Map<String, Object> response, String quotaError, DeniedMailAudit deniedAudit) {}
 
   private final GmOperationServices services;
 
@@ -386,7 +390,7 @@ final class GmMailOperations {
       Map<String, Object> replay =
           findIdempotentReplay(connection, user, idempotencyKey, payloadHash);
       if (replay != null) {
-        return new SendOutcome(replay, null);
+        return new SendOutcome(replay, null, null);
       }
     }
     requireKnownItem(connection, item);
@@ -400,19 +404,10 @@ final class GmMailOperations {
     long at = now();
     String quotaReason = checkMailQuota(connection, user, recipients.size(), totalGold, totalQty, at);
     if (quotaReason != null) {
-      services.audit().append(
-          connection,
-          user,
-          "send_mail_denied",
-          target,
-          Map.of("recipients", recipients.size()),
-          Map.of(
-              "error", "mail_quota_exceeded",
-              "reason", quotaReason,
-              "totalGold", totalGold,
-              "totalQty", totalQty),
-          null);
-      return new SendOutcome(null, "mail_quota_exceeded");
+      return new SendOutcome(
+          null,
+          "mail_quota_exceeded",
+          new DeniedMailAudit(target, recipients.size(), quotaReason, totalGold, totalQty));
     }
     long batchToken = allocateBatchToken(connection, at);
     long batchMilestone = -batchToken;
@@ -449,7 +444,7 @@ final class GmMailOperations {
           mailIds.size(),
           at);
     }
-    return new SendOutcome(mailResponse(mailIds, auditId, batchId), null);
+    return new SendOutcome(mailResponse(mailIds, auditId, batchId), null, null);
   }
 
   Map<String, Object> sendMail(AdminAuth.Login user, Map<String, String> args)
@@ -483,6 +478,19 @@ final class GmMailOperations {
                     idempotencyKey,
                     payloadHash));
     if (outcome.quotaError() != null) {
+      DeniedMailAudit denied = outcome.deniedAudit();
+      if (denied != null) {
+        services.deniedAudit().record(
+            user,
+            "send_mail_denied",
+            denied.target(),
+            Map.of("recipients", denied.recipients()),
+            Map.of(
+                "error", "mail_quota_exceeded",
+                "reason", denied.reason(),
+                "totalGold", denied.totalGold(),
+                "totalQty", denied.totalQty()));
+      }
       throw new IllegalArgumentException(outcome.quotaError());
     }
     return outcome.response();

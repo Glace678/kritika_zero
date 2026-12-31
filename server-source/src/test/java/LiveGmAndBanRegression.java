@@ -2412,6 +2412,8 @@ public final class LiveGmAndBanRegression {
         auditView.statusCode() == 200 && auditView.body().contains("\"event\":\"rates\""),
         "recentAudit still retains real rates record after flood");
 
+    verifyEnforcementDeniedAuditFlood(db, adminClient, base, aCookie, csrf);
+
     // Denied audit must strip ISO control chars from sub and truncate target to <= 32 chars
     Session subAttacker = new Session(sessions.nextId(), null, Stage.GAME);
     subAttacker.account("sub_ctrl_attacker");
@@ -3200,6 +3202,108 @@ public final class LiveGmAndBanRegression {
             !after.contains("Adm1n-Strong") && !after.contains("Oper-Strong"),
             "denied audit does not leak credentials");
       }
+      long enforcementDeniedTotal =
+          AdminSupport.scalar(
+              conn,
+              "SELECT COUNT(*) FROM p9_admin_audit_log "
+                  + "WHERE action IN ('ban_denied','unban_denied','kick_denied','mute_denied','send_mail_denied')");
+      ok(
+          enforcementDeniedTotal > 20,
+          "expected > 20 enforcement denied rows in DB to test recentAudit quota, got="
+              + enforcementDeniedTotal);
+      var recent = LiveGmOperator.activeInstance().recentAudit();
+      long recentDenied =
+          recent.stream()
+              .filter(r -> String.valueOf(r.get("event")).endsWith("_denied"))
+              .count();
+      long recentReal = recent.size() - recentDenied;
+      boolean hasRates =
+          recent.stream().anyMatch(r -> "rates".equals(String.valueOf(r.get("event"))));
+      ok(
+          recentDenied <= 20,
+          "recentAudit caps all *_denied events at <= 20, got=" + recentDenied);
+      ok(
+          recentReal <= 180 && hasRates,
+          "recentAudit preserves real ops quota (<= 180) and retains rates, real=" + recentReal);
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after quota isolation check");
+    }
+  }
+
+  private static void verifyEnforcementDeniedAuditFlood(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    var rateRes =
+        post(
+            adminClient,
+            base + "/api/gm",
+            aCookie,
+            csrf,
+            form("action", "rates", "key", "gold", "value", "2.6"));
+    ok(rateRes.statusCode() == 200 && rateRes.body().contains("\"ok\":true"), "rates update ok");
+
+    long banDeniedBefore = countAuditByAction(db, "ban_denied");
+    for (int i = 0; i < 190; i++) {
+      var res =
+          post(
+              adminClient,
+              base + "/api/gm",
+              aCookie,
+              csrf,
+              form(
+                  "action",
+                  "ban",
+                  "target_type",
+                  "IP",
+                  "target_value",
+                  "127.0.0.99",
+                  "duration",
+                  "3600",
+                  "reason",
+                  "flood_ban_denied"));
+      ok(res.statusCode() == 400, "reserved IP ban flood rejected 400 at i=" + i);
+    }
+    long banDeniedAdded = countAuditByAction(db, "ban_denied") - banDeniedBefore;
+    ok(
+        banDeniedAdded >= 1 && banDeniedAdded <= 3,
+        "190 repeated ban_denied attempts throttled to <= 3 rows, got=" + banDeniedAdded);
+
+    var opClient = HttpClient.newHttpClient();
+    var opLogin =
+        post(
+            opClient,
+            base + "/api/login",
+            null,
+            null,
+            form("user", "operator", "password", "Oper-Strong#2026!LiveGM"));
+    ok(opLogin.statusCode() == 200, "operator login 200 for send_mail_denied flood");
+    String opCookie = extractCookie(opLogin);
+    String opCsrf = extractJsonString(opLogin.body(), "csrf");
+
+    long mailDeniedBefore = countAuditByAction(db, "send_mail_denied");
+    for (int i = 0; i < 20; i++) {
+      var res =
+          post(
+              opClient,
+              base + "/api/gm",
+              opCookie,
+              opCsrf,
+              form("action", "send_mail", "owner", "10", "title", "洪泛超配额" + i, "gold", "10"));
+      ok(res.statusCode() == 400, "over-quota send_mail flood rejected 400 at i=" + i);
+    }
+    long mailDeniedAdded = countAuditByAction(db, "send_mail_denied") - mailDeniedBefore;
+    ok(
+        mailDeniedAdded <= 3,
+        "20 repeated send_mail_denied attempts throttled to <= 3 rows, got=" + mailDeniedAdded);
+
+    var recent = LiveGmOperator.activeInstance().recentAudit();
+    long recentDenied =
+        recent.stream().filter(r -> String.valueOf(r.get("event")).endsWith("_denied")).count();
+    boolean hasRates =
+        recent.stream().anyMatch(r -> "rates".equals(String.valueOf(r.get("event"))));
+    ok(recentDenied <= 20, "recentAudit denied entries <= 20 after enforcement flood, got=" + recentDenied);
+    ok(hasRates, "recentAudit still retains real rates record after enforcement flood");
+    try (var conn = db.open()) {
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after enforcement flood");
     }
   }
 

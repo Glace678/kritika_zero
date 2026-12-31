@@ -383,14 +383,14 @@ final class GmDataOperations {
               rows(
                   connection,
                   RECENT_AUDIT_COLUMNS
-                      + "WHERE action NOT IN ('gm_denied','auth_denied','access_denied') "
+                      + "WHERE action NOT LIKE '%\\_denied' ESCAPE '\\' "
                       + "ORDER BY id DESC LIMIT ?",
                   RECENT_AUDIT_REAL_QUOTA);
           List<Map<String, Object>> deniedOps =
               rows(
                   connection,
                   RECENT_AUDIT_COLUMNS
-                      + "WHERE action IN ('gm_denied','auth_denied','access_denied') "
+                      + "WHERE action LIKE '%\\_denied' ESCAPE '\\' "
                       + "ORDER BY id DESC LIMIT ?",
                   RECENT_AUDIT_DENIED_QUOTA);
           List<Map<String, Object>> merged = new ArrayList<>(realOps.size() + deniedOps.size());

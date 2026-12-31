@@ -60,24 +60,21 @@ final class GmCommunityOperations {
 
   private boolean denyKickIfProtected(
       AdminAuth.Login user, String targetType, String targetValue) throws Exception {
-    return services.sql().write(
-        true,
-        connection -> {
-          GmDataOperations.ensureSchema(connection);
-          if (!GmEnforcementGuards.isProtectedTarget(
-              connection, services.sessions(), targetType, targetValue)) {
-            return false;
-          }
-          services.audit().append(
-              connection,
-              user,
-              "kick_denied",
-              targetType + ":" + targetValue,
-              Map.of(),
-              Map.of("denied", true, "reason", "protected_super_admin_target"),
-              null);
-          return true;
-        });
+    boolean isProtected =
+        services.sql().read(
+            connection ->
+                GmEnforcementGuards.isProtectedTarget(
+                    connection, services.sessions(), targetType, targetValue));
+    if (!isProtected) {
+      return false;
+    }
+    services.deniedAudit().record(
+        user,
+        "kick_denied",
+        targetType + ":" + targetValue,
+        Map.of(),
+        Map.of("denied", true, "reason", "protected_super_admin_target"));
+    return true;
   }
 
   private static void persistMute(
@@ -133,14 +130,6 @@ final class GmCommunityOperations {
               if (user.role() != AdminAuth.Role.SUPER_ADMIN
                   && GmEnforcementGuards.isProtectedCharacter(
                       connection, services.sessions(), charId)) {
-                services.audit().append(
-                    connection,
-                    user,
-                    "mute_denied",
-                    "char:" + charId,
-                    Map.of("mute_until", prev),
-                    Map.of("denied", true, "reason", "protected_super_admin_target"),
-                    null);
                 return new MuteResult(-1L, charId, prev, true);
               }
               long nowTs = now();
@@ -163,6 +152,12 @@ final class GmCommunityOperations {
               }
             });
     if (result.denied()) {
+      services.deniedAudit().record(
+          user,
+          "mute_denied",
+          "char:" + charId,
+          Map.of("mute_until", result.until()),
+          Map.of("denied", true, "reason", "protected_super_admin_target"));
       throw new AdminAuth.Denied(403);
     }
     return Map.of(

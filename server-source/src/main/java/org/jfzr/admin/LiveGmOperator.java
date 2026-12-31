@@ -48,6 +48,8 @@ public final class LiveGmOperator {
   private volatile Set<String> protectedBindHosts = defaultProtectedBindHosts();
   private final GmDataOperations.DeniedAuditThrottle webDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle();
+  private final GmDataOperations.DeniedAuditThrottle enforcementDeniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle();
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
 
   // Player fields, normal rate configuration and catalog reads.
@@ -94,7 +96,8 @@ public final class LiveGmOperator {
     this.sql = sql;
     setProtectedBindHosts(bindHost, adminHost);
     var services = new GmOperationServices(db, sessions, sql, tuning, mailSeq,
-        () -> noticeBroadcaster, () -> globalNoticeBroadcaster, AUDIT_SELECT, LiveGmOperator::appendAudit);
+        () -> noticeBroadcaster, () -> globalNoticeBroadcaster, AUDIT_SELECT,
+        LiveGmOperator::appendAudit, this::recordEnforcementDenial);
     this.characters = new GmCharacterOperations(services);
     this.mail = new GmMailOperations(services);
     this.community = new GmCommunityOperations(services);
@@ -298,7 +301,12 @@ public final class LiveGmOperator {
     if ("IP".equals(targetType)) {
       String ipRejection = GmEnforcementGuards.validateBanIp(targetValue, protectedBindHosts);
       if (ipRejection != null) {
-        recordDeniedEnforcement(user, "ban_denied", "IP:" + targetValue, ipRejection);
+        recordEnforcementDenial(
+            user,
+            "ban_denied",
+            "IP:" + targetValue,
+            Map.of(),
+            Map.of("denied", true, "reason", ipRejection));
         throw new IllegalArgumentException(ipRejection);
       }
     }
@@ -309,6 +317,12 @@ public final class LiveGmOperator {
             connection ->
                 persistBanOrDeny(connection, user, targetType, targetValue, duration, finalReason));
     if (banId < 0) {
+      recordEnforcementDenial(
+          user,
+          "ban_denied",
+          targetType + ":" + targetValue,
+          Map.of("active", 0),
+          Map.of("denied", true, "reason", "protected_super_admin_target"));
       throw new AdminAuth.Denied(403);
     }
     int kicked = FairPlayBanStore.kickMatching(sessions, targetType, targetValue);
@@ -332,14 +346,6 @@ public final class LiveGmOperator {
     ensureSchema(connection);
     if (user.role() != AdminAuth.Role.SUPER_ADMIN
         && GmEnforcementGuards.isProtectedTarget(connection, sessions, targetType, targetValue)) {
-      appendAudit(
-          connection,
-          user,
-          "ban_denied",
-          targetType + ":" + targetValue,
-          Map.of("active", 0),
-          Map.of("denied", true, "reason", "protected_super_admin_target"),
-          null);
       return -1L;
     }
     long id = FairPlayBanStore.ban(connection, targetType, targetValue, duration, reason, user.user());
@@ -354,35 +360,53 @@ public final class LiveGmOperator {
     return id;
   }
 
-  private void recordDeniedEnforcement(
-      AdminAuth.Login user, String action, String target, String reasonCode) throws Exception {
-    sql.write(
-        true,
-        connection -> {
-          ensureSchema(connection);
-          return appendAudit(
-              connection,
-              user,
-              action,
-              target,
-              Map.of(),
-              Map.of("denied", true, "reason", reasonCode),
-              null);
-        });
+  private void recordEnforcementDenial(
+      AdminAuth.Login user,
+      String action,
+      String target,
+      Map<String, Object> before,
+      Map<String, Object> after) {
+    String safeActor = GmDataOperations.sanitizeLabel(user == null ? "" : user.user(), 64);
+    String safeAction = GmDataOperations.sanitizeLabel(action, 40);
+    String safeTarget = GmDataOperations.sanitizeLabel(target, 120);
+    String throttleKey = safeActor + ":" + safeAction + ":" + safeTarget;
+    long suppressed = enforcementDeniedThrottle.acquire(throttleKey, System.nanoTime());
+    if (suppressed < 0L) {
+      return;
+    }
+    Map<String, Object> payload = new LinkedHashMap<>(after == null ? Map.of() : after);
+    if (suppressed > 0L) {
+      payload.put("suppressed", suppressed);
+    }
+    Map<String, Object> beforeMap = before == null ? Map.of() : before;
+    try {
+      sql.write(
+          false,
+          conn -> {
+            ensureSchema(conn);
+            return appendAudit(conn, user, action, target, beforeMap, payload, null);
+          });
+    } catch (Exception err) {
+      log.warn("Failed to persist {} audit target={}", safeAction, safeTarget, err);
+    }
   }
+
+  private record UnbanOutcome(Map<String, Object> response, boolean denied, String issuer) {}
 
   private Map<String, Object> unbanTarget(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     long banId = number(args, "ban_id", 1, Integer.MAX_VALUE);
-    Map<String, Object> result =
+    UnbanOutcome outcome =
         sql.write(
             true,
             connection -> {
               ensureSchema(connection);
               FairPlayBanStore.ensureSchema(connection);
-              if (user.role() != AdminAuth.Role.SUPER_ADMIN
-                  && denyUnbanIfProtectedIssuer(connection, user, banId)) {
-                return null;
+              if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
+                String deniedIssuer = protectedUnbanIssuer(connection, user, banId);
+                if (deniedIssuer != null) {
+                  return new UnbanOutcome(null, true, deniedIssuer);
+                }
               }
               boolean ok = FairPlayBanStore.unban(connection, banId, user.user());
               check(ok, "ban_not_active");
@@ -395,38 +419,36 @@ public final class LiveGmOperator {
                       Map.of("active", 1),
                       Map.of("active", 0),
                       null);
-              return Map.of("ok", true, "action", "unban", "banId", banId, "auditId", auditId);
+              return new UnbanOutcome(
+                  Map.of("ok", true, "action", "unban", "banId", banId, "auditId", auditId),
+                  false,
+                  null);
             });
-    if (result == null) {
+    if (outcome.denied()) {
+      recordEnforcementDenial(
+          user,
+          "unban_denied",
+          "ban:" + banId,
+          Map.of("active", 1),
+          Map.of("denied", true, "reason", "protected_ban_issuer", "issuer", outcome.issuer()));
       throw new AdminAuth.Denied(403);
     }
-    return result;
+    return outcome.response();
   }
 
-  private static boolean denyUnbanIfProtectedIssuer(
+  private static String protectedUnbanIssuer(
       Connection connection, AdminAuth.Login user, long banId) throws Exception {
     var existing =
         rows(connection, "SELECT actor, active FROM p9_fairplay_bans WHERE id=?", banId);
     if (existing.isEmpty()) {
-      return false;
+      return null;
     }
     var row = existing.getFirst();
     if (((Number) row.get("active")).intValue() != 1) {
-      return false;
+      return null;
     }
     String issuer = row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim();
-    if (GmEnforcementGuards.canOperatorUnban(connection, user, issuer)) {
-      return false;
-    }
-    appendAudit(
-        connection,
-        user,
-        "unban_denied",
-        "ban:" + banId,
-        Map.of("active", 1),
-        Map.of("denied", true, "reason", "protected_ban_issuer", "issuer", issuer),
-        null);
-    return true;
+    return GmEnforcementGuards.canOperatorUnban(connection, user, issuer) ? null : issuer;
   }
 
   static String normalizeGmAccount(String account) {
