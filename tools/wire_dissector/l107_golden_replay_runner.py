@@ -200,41 +200,127 @@ def _parse_int(value: int | str) -> int:
     return int(value, 0) if isinstance(value, str) else int(value)
 
 
-def load_jsonl_fixture(path: Path, opcode_names: dict[int, str]) -> list[SessionFrame]:
+def _first_present(row: dict, *keys: str):
+    for key in keys:
+        value = row.get(key)
+        if value is not None:
+            return value
+    return None
+
+
+def _extract_session_ports(session_id: str) -> list[int]:
+    base = session_id.split("#", 1)[0].strip()
+    endpoints = base.split("-")
+    if len(endpoints) != 2:
+        return []
+    ports: list[int] = []
+    for endpoint in endpoints:
+        if ":" not in endpoint:
+            continue
+        _, port_str = endpoint.rsplit(":", 1)
+        if port_str.isdigit():
+            ports.append(int(port_str))
+    return ports
+
+
+def _infer_role_from_row(row: dict, line_no: int, role_ports: dict[int, str] = DEFAULT_ROLE_PORTS) -> str:
+    explicit_role = row.get("role") or row.get("stage")
+    if explicit_role:
+        return str(explicit_role).lower()
+    port = row.get("port")
+    if port is not None:
+        try:
+            return _role_from_port(port, role_ports)
+        except ValueError as exc:
+            raise ValueError(f"Line {line_no}: {exc}") from exc
+    session_id = row.get("session_id")
+    if isinstance(session_id, str) and session_id.strip():
+        for candidate in _extract_session_ports(session_id):
+            if candidate in role_ports:
+                return role_ports[candidate]
+        raise ValueError(f"Line {line_no}: cannot infer session role from session_id={session_id!r}")
+    raise ValueError(f"Line {line_no}: cannot infer session role (missing role/stage/port/session_id)")
+
+
+def _extract_opcode_and_body(row: dict, line_no: int, stream_hash: int) -> tuple[int, int, bytes]:
+    if "raw_hex" in row or "frame_hex" in row:
+        raw = bytes.fromhex(row.get("raw_hex") or row["frame_hex"])
+        _, parsed_hash, opcode = struct.unpack_from("<HHH", raw, 0)
+        return parsed_hash, opcode, raw[HEADER_LEN:]
+    raw_opcode = _first_present(row, "opcode", "opcode_hex")
+    if raw_opcode is None or (isinstance(raw_opcode, str) and not raw_opcode.strip()):
+        raise ValueError(f"Line {line_no}: missing required field 'opcode'/'opcode_hex'")
+    opcode = _parse_int(raw_opcode)
+    body_hex = _first_present(row, "body_hex", "payload_hex")
+    return stream_hash, opcode, bytes.fromhex("" if body_hex is None else str(body_hex))
+
+
+def _parse_jsonl_row(
+    row: dict,
+    line_no: int,
+    default_index: int,
+    opcode_names: dict[int, str],
+    strict_anomalies: bool,
+) -> SessionFrame | None:
+    raw_dir = _first_present(row, "direction", "dir")
+    direction = str(raw_dir).strip().upper() if raw_dir is not None else ""
+    if direction == "ANOMALY" or row.get("error_code") is not None:
+        if strict_anomalies:
+            raise ValueError(
+                f"Line {line_no}: ANOMALY record encountered (dir={direction!r}, error_code={row.get('error_code')!r})"
+            )
+        return None
+    if not direction:
+        raise ValueError(f"Line {line_no}: missing required field 'direction'/'dir'")
+    stream_hash = _parse_int(row.get("stream_hash", HASH_NETSTREAM))
+    stream_hash, opcode, body = _extract_opcode_and_body(row, line_no, stream_hash)
+    role = _infer_role_from_row(row, line_no)
+    trailer_flag = row.get("has_trailer")
+    if trailer_flag is None:
+        trailer_flag = direction == "C2S" and has_valid_trailer(opcode, body, stream_hash)
+    raw_index = _first_present(row, "index", "seq")
+    frame_index = int(raw_index) if raw_index is not None else default_index
+    return SessionFrame(
+        index=frame_index,
+        role=role,
+        direction=direction,
+        opcode=opcode,
+        body=body,
+        stream_hash=stream_hash,
+        opcode_name=row.get("opcode_name") or opcode_names.get(opcode, f"0x{opcode:04X}"),
+        has_trailer=bool(trailer_flag),
+        encrypted=bool(row.get("encrypted", opcode not in (OP_WORLD_INFO, OP_WHO_ARE_YOU))),
+        mask_ranges=list(row.get("mask_ranges") or row.get("dynamic_masks") or []),
+        phase=str(row.get("phase", "")),
+    )
+
+
+def load_jsonl_fixture(
+    path: Path,
+    opcode_names: dict[int, str],
+    *,
+    strict_anomalies: bool = False,
+    stats: dict[str, int] | None = None,
+) -> list[SessionFrame]:
     frames: list[SessionFrame] = []
+    skipped_anomalies = 0
     for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         text = raw_line.strip()
         if not text or text.startswith("#"):
             continue
-        row = json.loads(text)
-        stream_hash = _parse_int(row.get("stream_hash", HASH_NETSTREAM))
-        if "raw_hex" in row or "frame_hex" in row:
-            raw = bytes.fromhex(row.get("raw_hex") or row["frame_hex"])
-            _, stream_hash, opcode = struct.unpack_from("<HHH", raw, 0)
-            body = raw[HEADER_LEN:]
-        else:
-            opcode = _parse_int(row["opcode"])
-            body = bytes.fromhex(row.get("body_hex") or row.get("payload_hex", ""))
-        direction = str(row["direction"]).upper()
-        role = str(row.get("role") or row.get("stage") or _role_from_port(row.get("port"))).lower()
-        trailer_flag = row.get("has_trailer")
-        if trailer_flag is None:
-            trailer_flag = direction == "C2S" and has_valid_trailer(opcode, body, stream_hash)
-        frames.append(
-            SessionFrame(
-                index=int(row.get("index", len(frames) + 1)),
-                role=role,
-                direction=direction,
-                opcode=opcode,
-                body=body,
-                stream_hash=stream_hash,
-                opcode_name=row.get("opcode_name") or opcode_names.get(opcode, f"0x{opcode:04X}"),
-                has_trailer=bool(trailer_flag),
-                encrypted=bool(row.get("encrypted", opcode not in (OP_WORLD_INFO, OP_WHO_ARE_YOU))),
-                mask_ranges=list(row.get("mask_ranges") or row.get("dynamic_masks") or []),
-                phase=str(row.get("phase", "")),
-            )
-        )
+        try:
+            row = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Line {line_no}: invalid JSONL record: {exc.msg}") from exc
+        if not isinstance(row, dict):
+            raise ValueError(f"Line {line_no}: expected JSON object in JSONL fixture")
+        frame = _parse_jsonl_row(row, line_no, len(frames) + 1, opcode_names, strict_anomalies)
+        if frame is None:
+            skipped_anomalies += 1
+            continue
+        frames.append(frame)
+    if stats is not None:
+        stats["skipped_anomalies"] = skipped_anomalies
     if not frames:
         raise ValueError(f"Empty JSONL fixture: {path}")
     return frames
@@ -450,10 +536,17 @@ def load_pcap_fixture(
     return frames
 
 
-def load_fixture(path: Path, opcode_names: dict[int, str], dec_table: bytes) -> list[SessionFrame]:
+def load_fixture(
+    path: Path,
+    opcode_names: dict[int, str],
+    dec_table: bytes,
+    *,
+    strict_anomalies: bool = False,
+    stats: dict[str, int] | None = None,
+) -> list[SessionFrame]:
     if path.suffix.lower() in (".pcap", ".pcapng", ".cap"):
         return load_pcap_fixture(path, opcode_names, dec_table)
-    return load_jsonl_fixture(path, opcode_names)
+    return load_jsonl_fixture(path, opcode_names, strict_anomalies=strict_anomalies, stats=stats)
 
 
 def mask_body(body: bytes, mask_ranges: list[list[int]]) -> bytes:
@@ -982,7 +1075,7 @@ def _resolve_server_mode(args: argparse.Namespace) -> str:
     return "mock"
 
 
-def run_cli(argv: list[str] | None = None) -> int:
+def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="L107 Dual-Mode Golden Protocol Replay Engine")
     parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE)
     parser.add_argument("--mock-server", action="store_true")
@@ -995,11 +1088,23 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--gateway-port", type=int, default=0)
     parser.add_argument("--game-port", type=int, default=0)
     parser.add_argument("--update-golden", action="store_true")
-    args = parser.parse_args(argv)
+    parser.add_argument("--strict-anomalies", action="store_true")
+    return parser
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    args = _build_cli_parser().parse_args(argv)
     started = time.perf_counter()
     enc_table, dec_table = load_sboxes()
     opcode_names = load_opcode_names()
-    frames = load_fixture(args.fixture, opcode_names, dec_table)
+    load_stats: dict[str, int] = {}
+    frames = load_fixture(
+        args.fixture,
+        opcode_names,
+        dec_table,
+        strict_anomalies=args.strict_anomalies,
+        stats=load_stats,
+    )
     expected_s2c = [f for f in frames if f.direction == "S2C"]
     mode = _resolve_server_mode(args)
     if mode == "mock":
@@ -1023,6 +1128,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         report["server_errors"] = mock_errors
     report["mode"] = mode
     report["total_frames"] = len(frames)
+    if load_stats.get("skipped_anomalies", 0) > 0:
+        report["skipped_anomalies"] = load_stats["skipped_anomalies"]
     report["elapsed_s"] = round(time.perf_counter() - started, 4)
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if ok else 1

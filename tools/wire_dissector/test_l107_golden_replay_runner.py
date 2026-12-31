@@ -345,3 +345,113 @@ def test_sandbox_tempdir_isolation_and_cleanup(tmp_path: Path) -> None:
             pass
     assert seed_db.read_bytes() == before_bytes
     assert srv.tmp_ctx is not None and not Path(srv.tmp_ctx.name).exists()
+
+
+def test_l102_reconstructor_jsonl_direct_load_e2e(tmp_path: Path) -> None:
+    """验证 L102 从合成 PCAP 重建的真实 1,018 帧 JSONL 可直接被 L107 无损加载。"""
+    pcap_path = Path(__file__).resolve().parent / "fixtures" / "l101_synthetic_golden.pcap"
+    reconstructor = Path(__file__).resolve().parent / "l102_pcap_reconstructor.py"
+    out_jsonl = tmp_path / "l102_golden.jsonl"
+    subprocess.run(
+        [sys.executable, str(reconstructor), str(pcap_path), "--out", str(out_jsonl)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    opcodes = runner.load_opcode_names()
+    stats: dict[str, int] = {}
+    frames = runner.load_jsonl_fixture(out_jsonl, opcodes, stats=stats)
+
+    assert len(frames) == 1018
+    assert stats["skipped_anomalies"] == 0
+    assert {f.role for f in frames} == {"gateway", "game"}
+    assert {f.direction for f in frames} == {"C2S", "S2C"}
+    assert frames[0].role == "gateway"
+    assert frames[0].direction == "S2C"
+    assert frames[0].opcode == runner.OP_WHO_ARE_YOU
+    assert frames[0].index == 1
+    assert len(frames[0].body) == 24
+
+
+def test_l102_session_id_role_inference_and_port_order_invariance(tmp_path: Path) -> None:
+    """验证 session_id 客户端与服务端端口对调时仍可正确推断角色，并兼容 seq/opcode_hex/dir。"""
+    rows = [
+        {"session_id": "10.10.1.1:23333-10.10.1.10:51000#1", "seq": 10, "dir": "S2C", "opcode_hex": "0xFF6D", "payload_hex": "0102"},
+        {"session_id": "10.10.1.10:51001-10.10.1.1:23332#2", "seq": 20, "dir": "C2S", "opcode_hex": "0x712B", "payload_hex": "aabb"},
+        {"session_id": "10.10.1.10:51002-10.10.1.1:23331#3", "seq": 30, "dir": "S2C", "opcode_hex": "0xBF8A", "payload_hex": ""},
+    ]
+    fixture = tmp_path / "l102_roles.jsonl"
+    fixture.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    frames = runner.load_jsonl_fixture(fixture, runner.load_opcode_names())
+    assert [(f.role, f.direction, f.opcode, f.index, f.body) for f in frames] == [
+        ("worldstatus", "S2C", 0xFF6D, 10, b"\x01\x02"),
+        ("gateway", "C2S", 0x712B, 20, b"\xaa\xbb"),
+        ("game", "S2C", 0xBF8A, 30, b""),
+    ]
+
+
+def test_l102_anomaly_skip_strict_and_empty_guard(tmp_path: Path) -> None:
+    """验证 ANOMALY 行默认过滤并计数、严格模式报错，以及全 ANOMALY 文件触发空夹具异常。"""
+    mixed = tmp_path / "l102_mixed_anomaly.jsonl"
+    mixed.write_text(
+        "\n".join(
+            [
+                json.dumps({"session_id": "10.10.1.1:23332-10.10.1.10:51001#1", "seq": 1, "dir": "ANOMALY", "opcode_hex": "0x0000", "payload_hex": "dead"}),
+                json.dumps({"session_id": "10.10.1.1:23332-10.10.1.10:51001#1", "seq": 2, "dir": "S2C", "opcode_hex": "0x945D", "payload_hex": "0102"}),
+                json.dumps({"session_id": "10.10.1.1:23332-10.10.1.10:51001#1", "seq": 3, "dir": "C2S", "opcode_hex": "0x0000", "error_code": "INVALID_FRAME_LEN", "payload_hex": "00"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    opcodes = runner.load_opcode_names()
+    stats: dict[str, int] = {}
+    frames = runner.load_jsonl_fixture(mixed, opcodes, stats=stats)
+    assert len(frames) == 1
+    assert frames[0].opcode == 0x945D
+    assert stats["skipped_anomalies"] == 2
+
+    with pytest.raises(ValueError, match=r"Line 1:.*ANOMALY"):
+        runner.load_jsonl_fixture(mixed, opcodes, strict_anomalies=True)
+
+    only_anomaly = tmp_path / "l102_only_anomaly.jsonl"
+    only_anomaly.write_text(
+        "# comment line\n\n"
+        + json.dumps({"session_id": "10.10.1.1:23332-10.10.1.10:51001#1", "seq": 1, "dir": "ANOMALY", "opcode_hex": "0x0000", "payload_hex": ""})
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Empty JSONL fixture"):
+        runner.load_jsonl_fixture(only_anomaly, opcodes)
+
+
+def test_jsonl_missing_fields_and_unknown_session_ports_raise_clear_errors(tmp_path: Path) -> None:
+    """验证缺失核心字段或未知 session_id 端口时抛出携带行号与上下文的明确 ValueError。"""
+    opcodes = runner.load_opcode_names()
+
+    unknown_port = tmp_path / "unknown_port.jsonl"
+    unknown_port.write_text(
+        json.dumps({"session_id": "10.10.1.1:49999-10.10.1.10:51001#1", "seq": 1, "dir": "S2C", "opcode_hex": "0x945D", "payload_hex": ""}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"Line 1:.*10\.10\.1\.1:49999-10\.10\.1\.10:51001#1"):
+        runner.load_jsonl_fixture(unknown_port, opcodes)
+
+    missing_opcode = tmp_path / "missing_opcode.jsonl"
+    missing_opcode.write_text(
+        "# header\n" + json.dumps({"session_id": "10.10.1.1:23332-10.10.1.10:51001#1", "dir": "S2C", "payload_hex": ""}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"Line 2:.*opcode"):
+        runner.load_jsonl_fixture(missing_opcode, opcodes)
+
+    missing_dir = tmp_path / "missing_dir.jsonl"
+    missing_dir.write_text(
+        json.dumps({"session_id": "10.10.1.1:23332-10.10.1.10:51001#1", "opcode_hex": "0x945D", "payload_hex": ""}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"Line 1:.*direction"):
+        runner.load_jsonl_fixture(missing_dir, opcodes)
+
