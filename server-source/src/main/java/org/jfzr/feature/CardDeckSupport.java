@@ -254,6 +254,13 @@ public final class CardDeckSupport {
 
   static void persistSummary(Connection connection, long accountId, String resourceRoot)
       throws SQLException {
+    exec(
+        connection,
+        "DELETE FROM p9_card_deck_slot WHERE account_id=?"
+            + " AND NOT EXISTS (SELECT 1 FROM account_login_card c"
+            + " WHERE c.account_id=p9_card_deck_slot.account_id"
+            + " AND c.card_id=p9_card_deck_slot.card_id AND c.count>0)",
+        accountId);
     List<DeckSlot> slots = readDeckSlots(connection, accountId);
     int totalLevel = 0;
     int totalWins = 0;
@@ -328,7 +335,7 @@ public final class CardDeckSupport {
         "SELECT s.slot_index, s.card_id, c.count, c.level, c.win_count, c.draw_count, c.lose_count"
             + " FROM p9_card_deck_slot s JOIN account_login_card c"
             + " ON c.account_id=s.account_id AND c.card_id=s.card_id"
-            + " WHERE s.account_id=? ORDER BY s.slot_index";
+            + " WHERE s.account_id=? AND c.count>0 ORDER BY s.slot_index";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, accountId);
       try (ResultSet rs = ps.executeQuery()) {
