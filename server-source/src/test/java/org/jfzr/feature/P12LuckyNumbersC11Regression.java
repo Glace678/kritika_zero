@@ -19,6 +19,8 @@ import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.MailService;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.ContractAndLuckyService.ActionResult;
 import org.jfzr.feature.ContractAndLuckyService.LuckyRankRow;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -58,6 +60,7 @@ public final class P12LuckyNumbersC11Regression {
       verifyAffixLockAndReroll(db, now);
       verifyMultiCharacterRanks(db, now);
       verifyCustomConfigAndInventoryFullRollback(db, now);
+      verifyUnifiedLedgerGoldAndMailFallback(db, now);
       verifyEventExpiredBlocking(db, now);
       verifyUnsupportedAndPacketDispatch(db, now);
       verifyWindowDeactivationGuard(db, dao, now);
@@ -316,6 +319,84 @@ public final class P12LuckyNumbersC11Regression {
 
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute("DELETE FROM e2_lucky_config WHERE config_key='DRAW'");
+    }
+  }
+
+  private static void verifyUnifiedLedgerGoldAndMailFallback(Database db, long now) throws Exception {
+    check(UnifiedGameLedgerRepository.enabled(), "unified ledger must be enabled for ledger assertions");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      st.execute("CREATE TABLE IF NOT EXISTS track2_mail("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, milestone INTEGER NOT NULL,"
+          + " title TEXT NOT NULL, message TEXT NOT NULL, sent_at INTEGER NOT NULL,"
+          + " gold INTEGER NOT NULL DEFAULT 0, item TEXT NOT NULL DEFAULT '',"
+          + " quantity INTEGER NOT NULL DEFAULT 0, is_read INTEGER NOT NULL DEFAULT 0,"
+          + " claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+          + "owner INTEGER NOT NULL, source_key TEXT NOT NULL, mail_id INTEGER NOT NULL UNIQUE,"
+          + " PRIMARY KEY(owner, source_key))");
+      MailService.ensureSchema(conn);
+      st.execute("INSERT OR REPLACE INTO e2_lucky_config VALUES('DRAW','"
+          + ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID + "',2,'Event_Lucky_Limited_Box',1,500)");
+    }
+    long goldBefore = readGold(db, 102L);
+    ActionResult mailDraw = ContractAndLuckyService.handleLuckyOp(
+        db, 102L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 37);
+    check(mailDraw.accepted(), "inventory-full draw with mail tables succeeds via MAIL_FALLBACK");
+    long goldAfter = readGold(db, 102L);
+    long goldDelta = goldAfter - goldBefore;
+    check(goldDelta >= 500L, "mail fallback draw still grants gold reward");
+
+    try (Connection conn = db.open()) {
+      long mailItemUid = queryLong(conn,
+          "SELECT item_uid FROM mail_attachments WHERE item_id='Event_Lucky_Limited_Box'"
+              + " ORDER BY attach_id DESC LIMIT 1");
+      check(mailItemUid > 0L, "mail_attachments records escrowed item_uid");
+      check(queryLong(conn,
+          "SELECT COUNT(*) FROM e2_lucky_reward_ledger WHERE character_id=102 AND grant_mode='MAIL_FALLBACK'") >= 1L,
+          "e2_lucky_reward_ledger records MAIL_FALLBACK");
+      assertPairedGrant(conn, "lucky:reward:gold:102:%", "character:102", "GOLD", 0L, goldDelta, goldAfter);
+      assertPairedGrant(conn, "lucky:reward:mail:102:%", "character:102",
+          UnifiedGameLedgerRepository.item("Event_Lucky_Limited_Box"), mailItemUid, 1L, 1L);
+    }
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM e2_lucky_config WHERE config_key='DRAW'");
+    }
+  }
+
+  private static void assertPairedGrant(
+      Connection conn, String keyLike, String sinkAccount, String assetType,
+      long expectedUid, long expectedDelta, long expectedBalanceAfter) throws Exception {
+    long txId = queryLong(conn,
+        "SELECT tx_id FROM economy_ledger_tx WHERE request_key LIKE ? ORDER BY tx_id DESC LIMIT 1", keyLike);
+    check(txId > 0L, "ledger tx exists for " + keyLike);
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT side, source_account, sink_account, asset_type, item_uid, delta_amount, balance_after"
+            + " FROM economy_double_entry_journal WHERE tx_id=? ORDER BY side ASC")) {
+      ps.setLong(1, txId);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next() && rs.getInt(1) == -1 && "system:sink:lucky".equals(rs.getString(2))
+            && sinkAccount.equals(rs.getString(3)) && assetType.equals(rs.getString(4))
+            && rs.getLong(5) == expectedUid && rs.getLong(6) == -expectedDelta,
+            "debit leg matches for " + keyLike);
+        check(rs.next() && rs.getInt(1) == 1 && "system:sink:lucky".equals(rs.getString(2))
+            && sinkAccount.equals(rs.getString(3)) && assetType.equals(rs.getString(4))
+            && rs.getLong(5) == expectedUid && rs.getLong(6) == expectedDelta
+            && rs.getLong(7) == expectedBalanceAfter,
+            "credit leg matches for " + keyLike);
+        check(!rs.next(), "exactly two journal legs for " + keyLike);
+      }
+    }
+  }
+
+  private static long queryLong(Connection conn, String sql, Object... args) throws Exception {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
     }
   }
 
