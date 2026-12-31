@@ -450,7 +450,7 @@ public final class SoloRaidDirector {
     if (xmlPhases == null) {
       throw new BusinessRejectionException("unknown_solo_raid_region");
     }
-    return startRun(dao, characterId, key.regionId(), xmlPhases, key.weekKey());
+    return startRunInternal(dao, characterId, key, xmlPhases);
   }
 
   public static RunState startRun(
@@ -468,7 +468,7 @@ public final class SoloRaidDirector {
     if (maxPhases != xmlPhases) {
       throw new BusinessRejectionException("solo_raid_phases_mismatch");
     }
-    return startRun(dao, characterId, key.regionId(), xmlPhases, key.weekKey());
+    return startRunInternal(dao, characterId, key, xmlPhases);
   }
 
   public static RunState startRun(
@@ -489,6 +489,14 @@ public final class SoloRaidDirector {
           throw new BusinessRejectionException("solo_raid_phases_mismatch");
         }
       }
+    }
+    return startRunInternal(dao, characterId, key, maxPhases);
+  }
+
+  private static RunState startRunInternal(
+      P12WaveStateDao dao, long characterId, NormalizedKey key, int maxPhases) {
+    if (maxPhases < 1 || maxPhases > 16) {
+      throw new BusinessRejectionException("invalid_solo_raid_phases");
     }
     return dao.runAtomic(true, conn -> {
       ensureSoloRaidSchema(conn);
