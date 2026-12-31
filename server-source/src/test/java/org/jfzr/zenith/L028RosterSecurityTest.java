@@ -156,6 +156,7 @@ public final class L028RosterSecurityTest {
     System.out.println("[PASS] account.banned=1 enforcement");
   }
 
+  @SuppressWarnings("deprecation")
   private static void verifyFairPlayAccountBans(Path dir, AltSquadCompanionService svc)
       throws Exception {
     String url = "jdbc:sqlite:" + dir.resolve("fp_acct_bans.db").toAbsolutePath();
@@ -201,6 +202,18 @@ public final class L028RosterSecurityTest {
           IllegalArgumentException.class,
           () -> svc.saveSquad(conn, 11L, 111L, List.of(112L), List.of(TacticalRole.ROLE_DEFENDER_NEAR)),
           "Active temp FairPlay ACCOUNT ban must block saveSquad");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 101L, 102L, 1_000L),
+          "Permanent FairPlay ACCOUNT ban must block 4-arg remainingCooldownMs");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 10L, 101L, 102L, 1_000L),
+          "Permanent FairPlay ACCOUNT ban must block 5-arg remainingCooldownMs");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 111L, 112L, 1_000L),
+          "Active temp FairPlay ACCOUNT ban must block 4-arg remainingCooldownMs");
 
       // Expired and inactive bans must allow normal operation
       check(
@@ -212,10 +225,27 @@ public final class L028RosterSecurityTest {
       check(
           svc.saveSquad(conn, 13L, 131L, List.of(132L), List.of(TacticalRole.ROLE_ATTACKER_FAR)).size() == 1,
           "Inactive FairPlay ACCOUNT ban must allow saveSquad");
+      check(
+          svc.remainingCooldownMs(conn, 121L, 122L, 1_000L) == 0L,
+          "Expired FairPlay ACCOUNT ban must allow 4-arg remainingCooldownMs");
+      check(
+          svc.remainingCooldownMs(conn, 131L, 132L, 1_000L) == 0L,
+          "Inactive FairPlay ACCOUNT ban must allow 4-arg remainingCooldownMs");
+
+      // FairPlay ACCOUNT ban: loadSquad rejects while computeSquadBonus returns zero bonus
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.loadSquad(conn, 10L, 101L),
+          "Permanent FairPlay ACCOUNT ban must block loadSquad");
+      var zeroBonus = svc.computeSquadBonus(conn, 10L, 101L);
+      check(
+          zeroBonus.activeCompanions() == 0 && zeroBonus.attackBonusRate() == 0.0,
+          "Permanent FairPlay ACCOUNT ban must yield zero computeSquadBonus, got " + zeroBonus);
     }
     System.out.println("[PASS] p9_fairplay_bans ACCOUNT permanent/temp/expired/inactive");
   }
 
+  @SuppressWarnings("deprecation")
   private static void verifyFairPlayCharacterBans(Path dir, AltSquadCompanionService svc)
       throws Exception {
     String url = "jdbc:sqlite:" + dir.resolve("fp_char_bans.db").toAbsolutePath();
@@ -242,6 +272,7 @@ public final class L028RosterSecurityTest {
 
       st.execute(
           "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) VALUES "
+              + "(" + NOW_SEC + ", 0, 'CHARACTER', '102', 'revoked_alt', 'gm', 0),"
               + "(" + NOW_SEC + ", 0, 'CHARACTER', '103', 'perm_alt', 'gm', 1),"
               + "(" + NOW_SEC + ", " + (NOW_SEC + 1800) + ", 'CHARACTER', '104', 'temp_alt', 'gm', 1),"
               + "(" + (NOW_SEC - 3600) + ", " + (NOW_SEC - 30) + ", 'CHARACTER', '105', 'exp_alt', 'gm', 1),"
@@ -282,6 +313,26 @@ public final class L028RosterSecurityTest {
       check(
           loadedIds.equals(List.of(102L, 105L)),
           "loadSquad must skip banned companion 103, got " + loadedIds);
+
+      // 4-arg remainingCooldownMs must block active FairPlay CHARACTER bans and allow expired/inactive
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 101L, 103L, 1_000L),
+          "4-arg remainingCooldownMs must reject permanently banned companion");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 101L, 104L, 1_000L),
+          "4-arg remainingCooldownMs must reject temporarily banned companion");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.remainingCooldownMs(conn, 106L, 102L, 1_000L),
+          "4-arg remainingCooldownMs must reject permanently banned leader");
+      check(
+          svc.remainingCooldownMs(conn, 101L, 102L, 1_000L) == 0L,
+          "4-arg remainingCooldownMs must allow inactive (active=0) CHARACTER ban");
+      check(
+          svc.remainingCooldownMs(conn, 101L, 105L, 1_000L) == 0L,
+          "4-arg remainingCooldownMs must allow expired CHARACTER ban");
 
       // triggerAssist rejects banned companion 103, succeeds for 102 and expired-ban 105
       checkThrows(

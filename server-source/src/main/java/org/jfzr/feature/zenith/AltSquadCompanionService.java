@@ -159,7 +159,7 @@ public final class AltSquadCompanionService {
     requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
     String sql = "SELECT id, name, level, " + schema.classColumn()
         + " FROM game_character WHERE account_id = ? AND id <> ? AND level > 0"
-        + activeFilterClause(schema)
+        + schema.activeClause()
         + " ORDER BY id ASC";
     List<CompanionMember> out = new ArrayList<>();
     try (var ps = conn.prepareStatement(sql)) {
@@ -188,10 +188,6 @@ public final class AltSquadCompanionService {
     }
     CharacterSchema schema = inspectCharacterSchema(conn);
     requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
-    if (isAccountBanned(conn, accountId)) {
-      return List.of();
-    }
-    List<CompanionMember> out = new ArrayList<>();
     try (var ps = conn.prepareStatement(
         "SELECT companion_character_id, tactical_role FROM p14_alt_squad_preset "
             + "WHERE leader_character_id = ? ORDER BY slot ASC")) {
@@ -410,6 +406,12 @@ public final class AltSquadCompanionService {
         throw new IllegalArgumentException("Leader and companion do not belong to same account");
       }
       requireActiveAccount(conn, leaderAccountId);
+      if (isCharacterBanned(conn, leaderId)) {
+        throw new IllegalArgumentException("Leader is banned: " + leaderId);
+      }
+      if (isCharacterBanned(conn, companionId)) {
+        throw new IllegalArgumentException("Companion is banned: " + companionId);
+      }
     }
     return queryRemainingCooldownMs(conn, companionId, nowMs);
   }
@@ -425,6 +427,13 @@ public final class AltSquadCompanionService {
 
   public SquadStatBonus computeSquadBonus(Connection conn, long accountId, long leaderId)
       throws SQLException {
+    if (conn == null) {
+      throw new IllegalArgumentException("Connection required");
+    }
+    validateAccountAndLeader(accountId, leaderId);
+    if (isAccountBanned(conn, accountId) || isCharacterBanned(conn, leaderId)) {
+      return new SquadStatBonus(0, 0, 0.0, 0.0, 0.0, 0.0);
+    }
     return computeSquadBonus(loadSquad(conn, accountId, leaderId));
   }
 
@@ -589,17 +598,6 @@ public final class AltSquadCompanionService {
     return new CharacterSchema(classCol, hasDeleteAt, hasBanned);
   }
 
-  private static String activeFilterClause(CharacterSchema schema) {
-    StringBuilder clause = new StringBuilder();
-    if (schema.hasDeleteAt()) {
-      clause.append(ACTIVE_DELETE_AT_CLAUSE);
-    }
-    if (schema.hasBanned()) {
-      clause.append(ACTIVE_BANNED_CLAUSE);
-    }
-    return clause.toString();
-  }
-
   private boolean isAccountBanned(Connection conn, long accountId) throws SQLException {
     if (tableExists(conn, "account") && tableHasColumn(conn, "account", "banned")) {
       try (var ps = conn.prepareStatement("SELECT banned FROM account WHERE id = ? LIMIT 1")) {
@@ -615,16 +613,8 @@ public final class AltSquadCompanionService {
   }
 
   private void requireActiveAccount(Connection conn, long accountId) throws SQLException {
-    if (!tableExists(conn, "account") || !accountHasBannedColumn(conn)) {
-      return;
-    }
-    try (var ps = conn.prepareStatement("SELECT COALESCE(banned, 0) FROM account WHERE id = ?")) {
-      ps.setLong(1, accountId);
-      try (var rs = ps.executeQuery()) {
-        if (rs.next() && rs.getInt(1) != 0) {
-          throw new IllegalArgumentException("Account is banned: " + accountId);
-        }
-      }
+    if (isAccountBanned(conn, accountId)) {
+      throw new IllegalArgumentException("Account is banned: " + accountId);
     }
   }
 
@@ -641,18 +631,6 @@ public final class AltSquadCompanionService {
         return false;
       }
     }
-  }
-
-  private boolean accountHasBannedColumn(Connection conn) throws SQLException {
-    try (var ps = conn.prepareStatement("SELECT name FROM pragma_table_info('account')");
-        var rs = ps.executeQuery()) {
-      while (rs.next()) {
-        if ("banned".equalsIgnoreCase(rs.getString(1))) {
-          return true;
-        }
-      }
-    }
-    return false;
   }
 
   private long requireActiveCharacterAccountId(
@@ -696,14 +674,12 @@ public final class AltSquadCompanionService {
   private void requireOwnedCharacter(
       Connection conn, CharacterSchema schema, long accountId, long characterId, String label)
       throws SQLException {
-    if (isAccountBanned(conn, accountId)) {
-      throw new IllegalArgumentException("Account is banned: " + accountId);
-    }
+    requireActiveAccount(conn, accountId);
     if (isCharacterBanned(conn, characterId)) {
       throw new IllegalArgumentException(label + " is banned: " + characterId);
     }
     String sql = "SELECT 1 FROM game_character WHERE id = ? AND account_id = ?"
-        + activeFilterClause(schema);
+        + schema.activeClause();
     try (var ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, accountId);
@@ -733,7 +709,7 @@ public final class AltSquadCompanionService {
     }
     String sql = "SELECT id, name, level, " + schema.classColumn()
         + " FROM game_character WHERE id = ? AND account_id = ? AND level > 0"
-        + activeFilterClause(schema);
+        + schema.activeClause();
     try (var ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, accountId);
