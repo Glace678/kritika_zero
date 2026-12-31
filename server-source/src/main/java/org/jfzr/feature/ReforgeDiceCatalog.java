@@ -35,6 +35,7 @@ final class ReforgeDiceCatalog {
   private final Map<String, DiceRule> exactRules;
   private final List<DiceRule> prefixRules;
   private final Set<String> validEventOptions;
+  private final Map<String, Map<String, Float>> optionBonuses;
 
   record WeightedOption(String eventOptionId, int weight) {}
 
@@ -57,14 +58,20 @@ final class ReforgeDiceCatalog {
   private ReforgeDiceCatalog(
       Map<String, DiceRule> exactRules,
       List<DiceRule> prefixRules,
-      Set<String> validEventOptions) {
+      Set<String> validEventOptions,
+      Map<String, Map<String, Float>> optionBonuses) {
     this.exactRules = Map.copyOf(exactRules);
     this.prefixRules = List.copyOf(prefixRules);
     this.validEventOptions = Set.copyOf(validEventOptions);
+    this.optionBonuses = Map.copyOf(optionBonuses);
   }
 
   static ReforgeDiceCatalog loadConfigured(P12WaveStateDao stateDao) {
-    Path root = resolveResourceRoot(stateDao);
+    return loadConfigured(stateDao == null ? null : stateDao.database());
+  }
+
+  static ReforgeDiceCatalog loadConfigured(Database database) {
+    Path root = resolveResourceRoot(database);
     if (root == null || !Files.isDirectory(root)) {
       return null;
     }
@@ -116,7 +123,14 @@ final class ReforgeDiceCatalog {
     return eventOptionId != null && validEventOptions.contains(eventOptionId);
   }
 
-  private static Path resolveResourceRoot(P12WaveStateDao stateDao) {
+  Map<String, Float> optionStatusBonuses(String eventOptionId) {
+    if (eventOptionId == null || eventOptionId.isEmpty()) {
+      return Map.of();
+    }
+    return optionBonuses.getOrDefault(eventOptionId, Map.of());
+  }
+
+  private static Path resolveResourceRoot(Database db) {
     String configured = firstNonBlank(
         System.getProperty("jfzr.resourceRoot"),
         System.getProperty("jfzr.resource.root"),
@@ -124,7 +138,6 @@ final class ReforgeDiceCatalog {
     if (configured != null) {
       return Path.of(configured).toAbsolutePath().normalize();
     }
-    Database db = stateDao == null ? null : stateDao.database();
     if (db != null && db.file() != null && db.file().getParent() != null) {
       Path derived = db.file().getParent().resolve("../../Resource").toAbsolutePath().normalize();
       if (Files.isDirectory(derived)) {
@@ -174,12 +187,14 @@ final class ReforgeDiceCatalog {
   private static ReforgeDiceCatalog parseCatalog(Path dicePath, Path optionPath) {
     try {
       Element optionRoot = parseXml(optionPath);
-      Set<String> validOptions = parseEventOptionWhitelist(optionRoot);
+      Set<String> validOptions = new HashSet<>();
+      Map<String, Map<String, Float>> bonuses = new HashMap<>();
+      collectOptionIdsAndBonuses(optionRoot, validOptions, bonuses);
       if (validOptions.isEmpty()) {
         return null;
       }
       Element diceRoot = parseXml(dicePath);
-      return parseDiceRules(diceRoot, validOptions);
+      return parseDiceRules(diceRoot, validOptions, bonuses);
     } catch (Exception failure) {
       log.warn("Failed to parse external dice XML config", failure);
       return null;
@@ -199,13 +214,8 @@ final class ReforgeDiceCatalog {
     return factory.newDocumentBuilder().parse(new ByteArrayInputStream(raw)).getDocumentElement();
   }
 
-  private static Set<String> parseEventOptionWhitelist(Element root) {
-    Set<String> ids = new HashSet<>();
-    collectOptionIds(root, ids);
-    return ids;
-  }
-
-  private static void collectOptionIds(Element parent, Set<String> ids) {
+  private static void collectOptionIdsAndBonuses(
+      Element parent, Set<String> ids, Map<String, Map<String, Float>> bonuses) {
     for (Node node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
       if (!(node instanceof Element element)) {
         continue;
@@ -213,13 +223,50 @@ final class ReforgeDiceCatalog {
       String id = readField(element, "EventOptionId", "OptionId", "Id", "id");
       if (!id.isEmpty()) {
         ids.add(id);
+        Map<String, Float> parsed = parseOptionStatusBonuses(element);
+        if (!parsed.isEmpty()) {
+          bonuses.put(id, parsed);
+        }
       } else {
-        collectOptionIds(element, ids);
+        collectOptionIdsAndBonuses(element, ids, bonuses);
       }
     }
   }
 
-  private static ReforgeDiceCatalog parseDiceRules(Element root, Set<String> validOptions) {
+  private static Map<String, Float> parseOptionStatusBonuses(Element element) {
+    Map<String, Float> out = new java.util.LinkedHashMap<>();
+    String singleKey = readField(element, "StatusKey");
+    String singleVal = readField(element, "StatusValue");
+    putFiniteOptionBonus(out, singleKey, singleVal);
+    for (Element child : directElements(element)) {
+      String tag = child.getTagName();
+      if ("Status".equals(tag)) {
+        putFiniteOptionBonus(out, readField(child, "Key", "StatusKey"), readField(child, "Value", "StatusValue"));
+      } else if ("Statuses".equals(tag) || "StatusBonuses".equals(tag)) {
+        for (Element item : directElements(child)) {
+          putFiniteOptionBonus(out, readField(item, "Key", "StatusKey"), readField(item, "Value", "StatusValue"));
+        }
+      }
+    }
+    return out.isEmpty() ? Map.of() : Map.copyOf(out);
+  }
+
+  private static void putFiniteOptionBonus(Map<String, Float> out, String key, String raw) {
+    if (key == null || key.isEmpty() || raw == null || raw.isEmpty()) {
+      return;
+    }
+    try {
+      float val = Float.parseFloat(raw);
+      if (Float.isFinite(val)) {
+        out.merge(key, val, Float::sum);
+      }
+    } catch (NumberFormatException ignored) {
+      // ignore unparseable optional status value
+    }
+  }
+
+  private static ReforgeDiceCatalog parseDiceRules(
+      Element root, Set<String> validOptions, Map<String, Map<String, Float>> bonuses) {
     Map<String, DiceRule> exact = new HashMap<>();
     List<DiceRule> prefixes = new ArrayList<>();
     for (Element entry : directElements(root)) {
@@ -236,7 +283,7 @@ final class ReforgeDiceCatalog {
     if (exact.isEmpty() && prefixes.isEmpty()) {
       return null;
     }
-    return new ReforgeDiceCatalog(exact, prefixes, validOptions);
+    return new ReforgeDiceCatalog(exact, prefixes, validOptions, bonuses);
   }
 
   private static DiceRule parseDiceRule(Element entry, Set<String> validOptions) {

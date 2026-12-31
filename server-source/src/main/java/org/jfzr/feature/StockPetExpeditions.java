@@ -1,5 +1,5 @@
 // 【模块职责】按 DBList 原位登记加载五区远征时长、魅力阈值、奖励权重与领取凭证配置。
-// 【上下游】既有单机业务可显式选择仅原版时钟；界面可预览条目，但此处永不发奖。
+// 【上下游】默认自动发现合法资源目录并校验原版结构，也支持显式 SHA-256 摘要锁定或 off 回退占位。
 // 【不变量】分钟换秒只做一次；保留原版微小权重舍入与缺省布尔，不推断 RNG 或角色魅力。
 // 【修改指南】不可把占位金币或代币写入本目录；改计时只影响新建和续派，不追改已存截止时间。
 package org.jfzr.feature;
@@ -7,8 +7,12 @@ package org.jfzr.feature;
 import static org.jfzr.feature.StockLifeXml.*;
 
 import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +20,7 @@ import org.w3c.dom.Element;
 
 public final class StockPetExpeditions {
   public static final String CLOCK = "kritika.phase18.petClockDigests";
+  private static final long MAX_AUTO_SOURCE_BYTES = 512_000L;
 
   public record Area(
       int id, int durationMinutes, int needCharm, String rewardTable, String nameKey) {
@@ -76,19 +81,29 @@ public final class StockPetExpeditions {
     }
   }
 
-  private record Cache(Path root, String hashes, Catalog value) {}
+  private record Cache(Path root, String key, Catalog value) {}
 
   private static Cache current;
 
   private StockPetExpeditions() {}
 
-  static synchronized Catalog selected(String root) {
-    String hashes = System.getProperty(CLOCK, "");
-    if (hashes.isEmpty()) {
-      return null;
+  private static boolean isDisabledToken(String value) {
+    return "off".equalsIgnoreCase(value) || "legacy".equalsIgnoreCase(value);
+  }
+
+  private static String sha256File(Path file) throws Exception {
+    if (Files.isSymbolicLink(file)
+        || !Files.isRegularFile(file)
+        || Files.size(file) > MAX_AUTO_SOURCE_BYTES) {
+      throw new IllegalArgumentException("expected small authorized life/DBList source");
     }
-    Path base = Path.of(root).toAbsolutePath().normalize();
-    if (current != null && current.root.equals(base) && current.hashes.equals(hashes)) {
+    byte[] raw = Files.readAllBytes(file);
+    return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(raw));
+  }
+
+  private static Catalog selectExplicit(Path base, String hashes) {
+    String key = "explicit:" + hashes;
+    if (current != null && current.root.equals(base) && current.key.equals(key)) {
       return current.value;
     }
     String[] pair = hashes.split(":", -1);
@@ -97,12 +112,63 @@ public final class StockPetExpeditions {
     }
     try {
       Catalog value = load(base, pair[0], pair[1]);
-      current = new Cache(base, hashes, value);
+      current = new Cache(base, key, value);
       return value;
     } catch (Exception failure) {
       throw new IllegalArgumentException(
           "Could not activate explicit original expedition clock", failure);
     }
+  }
+
+  private static Catalog selectAuto(Path base) {
+    Path database = base.resolve("Common/Database");
+    Path regFile = database.resolve(REG);
+    Path petFile = database.resolve(PET);
+    if (!Files.exists(regFile, LinkOption.NOFOLLOW_LINKS)
+        || !Files.exists(petFile, LinkOption.NOFOLLOW_LINKS)) {
+      return null;
+    }
+    try {
+      String key =
+          "auto:"
+              + Files.getLastModifiedTime(regFile, LinkOption.NOFOLLOW_LINKS).toMillis()
+              + ":"
+              + Files.size(regFile)
+              + ":"
+              + Files.getLastModifiedTime(petFile, LinkOption.NOFOLLOW_LINKS).toMillis()
+              + ":"
+              + Files.size(petFile);
+      if (current != null && current.root.equals(base) && current.key.equals(key)) {
+        return current.value;
+      }
+      Catalog value = loadAuto(base);
+      current = new Cache(base, key, value);
+      return value;
+    } catch (Exception failure) {
+      throw new IllegalArgumentException(
+          "Could not auto-activate original expedition catalog", failure);
+    }
+  }
+
+  static synchronized Catalog selected(String root) {
+    String hashes = System.getProperty(CLOCK, "").strip();
+    if (!hashes.isEmpty()) {
+      if (isDisabledToken(hashes)) {
+        return null;
+      }
+      return selectExplicit(Path.of(root).toAbsolutePath().normalize(), hashes);
+    }
+    if (root == null || root.isBlank()) {
+      return null;
+    }
+    return selectAuto(Path.of(root).toAbsolutePath().normalize());
+  }
+
+  public static Catalog loadAuto(Path resources) throws Exception {
+    Path database = resources.resolve("Common/Database");
+    String regHash = sha256File(database.resolve(REG));
+    String petHash = sha256File(database.resolve(PET));
+    return load(resources, regHash, petHash);
   }
 
   public static Catalog load(Path resources, String registryHash, String petHash) throws Exception {

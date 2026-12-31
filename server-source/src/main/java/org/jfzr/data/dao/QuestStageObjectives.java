@@ -145,11 +145,16 @@ final class QuestStageObjectives {
         if (rule == null || !difficulty(connection, rule, wireDifficulty)) {
           continue;
         }
-        if (!recordStageEventOnce(connection, character, normalizedRun, quest, cleared)) {
+        String baseEvent = cleared ? "CLEAR" : "ENTER";
+        boolean baseRecorded =
+            recordStageEventOnce(connection, character, normalizedRun, quest, baseEvent);
+        boolean clearAllRecorded = cleared && allSectorsCleared
+            && recordStageEventOnce(connection, character, normalizedRun, quest, CLEAR_ALL_SECTOR);
+        if (!baseRecorded && !clearAllRecorded) {
           continue;
         }
-        applyVerifiedStageObjectives(
-            connection, character, rule, cleared, allSectorsCleared, evidence, stage, quest);
+        applyVerifiedStageObjectives(connection, character, rule, cleared,
+            baseRecorded, clearAllRecorded, evidence, stage, quest);
       }
       tx.commit();
     } catch (Exception failure) {
@@ -161,21 +166,23 @@ final class QuestStageObjectives {
       long stageEventId,
       QuestRulesDao.Rule currentRule,
       boolean enabled,
-      boolean allSectorsCleared,
+      boolean baseRecorded,
+      boolean clearAllRecorded,
       org.jfzr.balance.RunMetrics.QuestEvidence evidence,
       String stageEventKey,
       String currentText)
       throws Exception {
     QuestAvailabilityRegistrar.initialize(currentConnection, stageEventId, currentRule);
-    if (enabled && evidence != null) {
-      applyChainObjectives(currentConnection, stageEventId, currentRule, evidence, stageEventKey);
-      applyPerformanceObjectives(currentConnection, stageEventId, currentRule,
-          evidence, stageEventKey, currentText);
+    if (baseRecorded) {
+      if (enabled && evidence != null) {
+        applyChainObjectives(currentConnection, stageEventId, currentRule, evidence, stageEventKey);
+        applyPerformanceObjectives(currentConnection, stageEventId, currentRule,
+            evidence, stageEventKey, currentText);
+      }
+      decrementCounter(
+          currentConnection, stageEventId, currentText, enabled ? "CLEAR" : "ENTER", stageEventKey);
     }
-
-    decrementCounter(
-        currentConnection, stageEventId, currentText, enabled ? "CLEAR" : "ENTER", stageEventKey);
-    if (enabled && allSectorsCleared) {
+    if (clearAllRecorded) {
       decrementCounter(
           currentConnection, stageEventId, currentText, CLEAR_ALL_SECTOR, stageEventKey);
     }
@@ -327,13 +334,12 @@ final class QuestStageObjectives {
   }
 
   private static boolean recordStageEventOnce(Connection connection, long character,
-      String run, String quest, boolean cleared) throws SQLException {
+      String run, String quest, String event) throws SQLException {
     try (var schema = connection.createStatement()) {
       schema.execute("CREATE TABLE IF NOT EXISTS p3_quest_stage_event(character_id INTEGER NOT"
           + " NULL,run_id TEXT NOT NULL,quest_id TEXT NOT NULL,event TEXT NOT"
           + " NULL,PRIMARY KEY(character_id,run_id,quest_id,event))");
     }
-    String event = cleared ? "CLEAR" : "ENTER";
     if (stageEventExists(connection, character, run, quest, event)) {
       return false;
     }

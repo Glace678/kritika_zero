@@ -4,6 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】以 java -ea P12MinigameLoopRegression 运行全部 3 组专项回归用例。
  */
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -35,12 +36,15 @@ public final class P12MinigameLoopRegression {
   private static final String QUIZ_REWARD_ID = "Item_Quiz_Prize_Jackpot";
   private static final String QUIZ_ID = "QUIZ_CN_0001";
   private static final String QUIZ_ANSWER = "2";
+  private static final String QUIZ_TTL_PROP = "jfzr.quiz.sessionTtlMs";
+  private static final long SLOT_REWARD_ROW_ID = 42001L;
   private static int assertions;
 
   private P12MinigameLoopRegression() {}
 
   public static void main(String[] args) throws Exception {
     String previousDir = System.getProperty(P12TownConvenienceService.RESOURCE_DIR_PROP);
+    String previousTtl = System.getProperty(QUIZ_TTL_PROP);
     Path tempDir = Files.createTempDirectory("jfzr-minigame-loop-");
     Path resourceDir = tempDir.resolve("resources");
     Files.createDirectories(resourceDir.resolve("Common/Database"));
@@ -50,9 +54,14 @@ public final class P12MinigameLoopRegression {
       System.setProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, resourceDir.toString());
       verifyCase2PositiveLoopAndRelogin(tempDir.resolve("case2-positive.db"));
       verifyCase3InvalidAndRollback(tempDir.resolve("case3-rollback.db"));
+      verifyCase4MalformedPackets(tempDir.resolve("case4-malformed.db"));
+      verifyCase5MetadataStackMergeAndGold(tempDir.resolve("case5-meta-gold.db"), tempDir.resolve("resources-gold"));
+      System.setProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, resourceDir.toString());
+      verifyCase6QuizTtlAndOnlineTownAliveGate(tempDir.resolve("case6-ttl-gate.db"));
       System.out.println("{\"minigameLoopAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       restoreProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, previousDir);
+      restoreProperty(QUIZ_TTL_PROP, previousTtl);
       deleteRecursively(tempDir);
     }
   }
@@ -232,6 +241,202 @@ public final class P12MinigameLoopRegression {
     }
   }
 
+  private static void verifyCase4MalformedPackets(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 2)) {
+      try {
+        seedStockDatabase(db);
+        Session session = makeSession(CHAR_ID);
+        int[] badLengths = {5, 7, 9};
+        for (int len : badLengths) {
+          byte[] payload = new byte[len];
+          Map<String, Object> slotReply =
+              dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, payload);
+          check(intField(slotReply, "ValidateResult") != 0 && intField(slotReply, "Result") != 0,
+              "Case4: 0x5D04 must safely reject malformed payload length=" + len);
+
+          Map<String, Object> openReply =
+              dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, payload);
+          check(intField(openReply, "Result") != 0
+                  && "".equals(openReply.get("QuizId"))
+                  && Boolean.FALSE.equals(openReply.get("IsJackpot")),
+              "Case4: 0x9869 must safely reject malformed payload length=" + len);
+        }
+        check(countItem(db, CHAR_ID, SLOT_TOKEN_ID) == 3, "Case4: malformed packets must not deduct slot tokens");
+        check(countItem(db, CHAR_ID, QUIZ_BOX_ID) == 2, "Case4: malformed packets must not deduct quiz boxes");
+        check(engine.errors() == 0L, "Case4: shared WAL engine errors must be 0");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyCase5MetadataStackMergeAndGold(Path dbPath, Path goldResourceDir) throws Exception {
+    Files.createDirectories(goldResourceDir.resolve("Common/Database"));
+    writeGoldAndMergeSdbXmls(goldResourceDir);
+    System.setProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, goldResourceDir.toString());
+    try (Database db = new Database(dbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 2)) {
+      try {
+        seedFullMetadataStockDatabase(db);
+        Session session = makeSession(CHAR_ID);
+        P12WaveStateDao dao = new P12WaveStateDao(db, engine);
+        P12BinaryWireCodec.RouteSchema slotSchema =
+            P12BinaryWireCodec.route(P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME);
+
+        // 5a) First slot play: real ItemInfo.row_id + Gold sync key + wallet update.
+        Map<String, Object> firstPlay =
+            P12WaveHandlers.applyBusinessLogic(
+                dao, session, slotSchema, new Packet(slotSchema.c2sOpcode(), encodeSlot(0, 0)));
+        check(intField(firstPlay, "ValidateResult") == 0 && intField(firstPlay, "Result") == 0,
+            "Case5a: 0x5D04 with ItemInfo + Gold must succeed");
+        check(Boolean.TRUE.equals(firstPlay.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+            "Case5a: 0x5D04 with Gold reward must set STOCK_GOLD_SYNC_KEY");
+        check(queryItemRowId(db, CHAR_ID, SLOT_REWARD_ID) == SLOT_REWARD_ROW_ID,
+            "Case5a: granted reward must persist real ItemInfo.row_id");
+        check(countItem(db, CHAR_ID, SLOT_REWARD_ID) == 2, "Case5a: reward count must be 2");
+        check(countItemRows(db, CHAR_ID, SLOT_REWARD_ID) == 1, "Case5a: single reward stack row created");
+        check(queryGold(db, CHAR_ID) == 51500L, "Case5a: wallet gold must increase 50000 -> 51500");
+
+        // 5b) Fill all remaining slots in tab 0 (0..79 full), then play again -> stack merge must succeed!
+        fillRemainingSlots(db, CHAR_ID, 3, 80);
+        Map<String, Object> mergedPlay =
+            P12WaveHandlers.applyBusinessLogic(
+                dao, session, slotSchema, new Packet(slotSchema.c2sOpcode(), encodeSlot(0, 0)));
+        check(intField(mergedPlay, "ValidateResult") == 0 && intField(mergedPlay, "Result") == 0,
+            "Case5b: full bag must still succeed when merging into existing stack with spare room");
+        check(countItem(db, CHAR_ID, SLOT_REWARD_ID) == 4, "Case5b: merged reward stack count must be 4");
+        check(countItemRows(db, CHAR_ID, SLOT_REWARD_ID) == 1, "Case5b: merged reward must stay in 1 slot");
+        check(queryGold(db, CHAR_ID) == 53000L, "Case5b: wallet gold must increase 51500 -> 53000");
+
+        // 5c) Reach MaxPossessionLimit (6), then exceed (6 + 2 > 6) -> reject & rollback token + gold.
+        Map<String, Object> limitPlay =
+            P12WaveHandlers.applyBusinessLogic(
+                dao, session, slotSchema, new Packet(slotSchema.c2sOpcode(), encodeSlot(0, 0)));
+        check(intField(limitPlay, "Result") == 0 && countItem(db, CHAR_ID, SLOT_REWARD_ID) == 6,
+            "Case5c: play reaching exact MaxPossessionLimit=6 must succeed");
+        int tokensBeforeOverflow = countItem(db, CHAR_ID, SLOT_TOKEN_ID);
+        long goldBeforeOverflow = queryGold(db, CHAR_ID);
+        Map<String, Object> overflowPlay =
+            P12WaveHandlers.applyBusinessLogic(
+                dao, session, slotSchema, new Packet(slotSchema.c2sOpcode(), encodeSlot(0, 0)));
+        check(intField(overflowPlay, "ValidateResult") != 0 && intField(overflowPlay, "Result") != 0,
+            "Case5c: exceeding MaxPossessionLimit must reject 0x5D04");
+        check(countItem(db, CHAR_ID, SLOT_TOKEN_ID) == tokensBeforeOverflow,
+            "Case5c: token deduction must roll back on MaxPossessionLimit rejection");
+        check(queryGold(db, CHAR_ID) == goldBeforeOverflow,
+            "Case5c: gold reward must not be applied on MaxPossessionLimit rejection");
+
+        // 5d) Pure-gold quiz reward (no RewardItemId): succeeds even with full bag, sets STOCK_GOLD_SYNC_KEY.
+        Map<String, Object> openReply =
+            dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
+        check(intField(openReply, "Result") == 0 && QUIZ_ID.equals(openReply.get("QuizId")),
+            "Case5d: open quiz box for pure-gold reward succeeds");
+        P12BinaryWireCodec.RouteSchema answerSchema =
+            P12BinaryWireCodec.route(P12InventoryTransformService.OP_ANSWER_QUIZ);
+        Map<String, Object> answerOverrides =
+            P12WaveHandlers.applyBusinessLogic(
+                dao, session, answerSchema, new Packet(answerSchema.c2sOpcode(), encodeAnswer(QUIZ_ID, QUIZ_ANSWER)));
+        check(intField(answerOverrides, "Result") == 0 && Boolean.TRUE.equals(answerOverrides.get("IsJackpot")),
+            "Case5d: pure-gold quiz answer succeeds");
+        check(Boolean.TRUE.equals(answerOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+            "Case5d: pure-gold quiz reward must set STOCK_GOLD_SYNC_KEY");
+        check(!answerOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "Case5d: pure-gold quiz reward must not emit inventory slot sync");
+        check(queryGold(db, CHAR_ID) == goldBeforeOverflow + 2500L,
+            "Case5d: wallet gold must increase by 2500 on pure-gold quiz reward");
+        check(engine.errors() == 0L, "Case5: shared WAL engine errors must be 0");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyCase6QuizTtlAndOnlineTownAliveGate(Path dbPath) throws Exception {
+    System.setProperty(QUIZ_TTL_PROP, "5000");
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 2)) {
+      try {
+        seedStockDatabase(db);
+        execSql(db, "UPDATE character_inventory SET stack_count = 4 WHERE character_id = " + CHAR_ID + " AND slot_index = 1");
+        Session offlineSession = makeSession(CHAR_ID);
+
+        // 6a) Expired OPEN session: answerQuiz rejects and marks EXPIRED; openQuizBox allows new box.
+        Map<String, Object> open1 =
+            dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
+        check(intField(open1, "Result") == 0 && QUIZ_ID.equals(open1.get("QuizId")), "Case6a: first open succeeds");
+        execSql(db, "UPDATE p12_quiz_session SET updated_at = updated_at - 10000 WHERE character_id = " + CHAR_ID);
+        Map<String, Object> expiredAnswer =
+            dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_ANSWER_QUIZ, encodeAnswer(QUIZ_ID, QUIZ_ANSWER));
+        check(intField(expiredAnswer, "Result") != 0 && "".equals(expiredAnswer.get("QuizId")),
+            "Case6a: answering expired OPEN session must be rejected");
+        check("EXPIRED".equals(queryQuizStatus(db, CHAR_ID)),
+            "Case6a: answering expired OPEN session must mark status=EXPIRED");
+        check(countItem(db, CHAR_ID, QUIZ_REWARD_ID) == 0, "Case6a: expired session grants no reward");
+
+        // Open new box after EXPIRED -> succeeds, then backdate while OPEN and verify 0x9869 overwrites it.
+        Map<String, Object> open2 =
+            dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
+        check(intField(open2, "Result") == 0 && countItem(db, CHAR_ID, QUIZ_BOX_ID) == 2,
+            "Case6a: opening new box after EXPIRED succeeds (4->3->2)");
+        execSql(db, "UPDATE p12_quiz_session SET updated_at = updated_at - 10000 WHERE character_id = " + CHAR_ID);
+        Map<String, Object> open3 =
+            dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
+        check(intField(open3, "Result") == 0 && countItem(db, CHAR_ID, QUIZ_BOX_ID) == 1,
+            "Case6a: expired OPEN session allows overwriting with new box (2->1)");
+        // Unexpired wrong answer still keeps session OPEN.
+        Map<String, Object> wrongFresh =
+            dispatchAndDecode(db, engine, offlineSession, P12InventoryTransformService.OP_ANSWER_QUIZ, encodeAnswer(QUIZ_ID, "999"));
+        check(intField(wrongFresh, "Result") != 0 && "OPEN".equals(queryQuizStatus(db, CHAR_ID)),
+            "Case6a: unexpired wrong answer still keeps session OPEN");
+
+        // 6b) Online town-alive gate: reject when not in town or dead, allow when alive in town.
+        Session onlineSession = makeOnlineSession(CHAR_ID, channel, false, 500.0);
+        assertOnlineGateRejected(db, engine, onlineSession, "not-in-town");
+
+        onlineSession.villageEntry(true);
+        onlineSession.combatPlayerHp(0.0);
+        assertOnlineGateRejected(db, engine, onlineSession, "dead");
+
+        onlineSession.combatPlayerHp(500.0);
+        Map<String, Object> aliveSlot =
+            dispatchAndDecode(db, engine, onlineSession, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
+        check(intField(aliveSlot, "ValidateResult") == 0 && intField(aliveSlot, "Result") == 0,
+            "Case6b: alive online town session must pass 0x5D04 gate");
+        check(engine.errors() == 0L, "Case6: shared WAL engine errors must be 0");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertOnlineGateRejected(
+      Database db, SqliteWriteBatchEngine engine, Session session, String label) throws Exception {
+    int tokensBefore = countItem(db, CHAR_ID, SLOT_TOKEN_ID);
+    int boxesBefore = countItem(db, CHAR_ID, QUIZ_BOX_ID);
+    Map<String, Object> slotReply =
+        dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
+    check(intField(slotReply, "ValidateResult") == 1 && intField(slotReply, "Result") == 1,
+        "Case6b(" + label + "): 0x5D04 must reject with ValidateResult=1, Result=1");
+    Map<String, Object> openReply =
+        dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
+    check(intField(openReply, "Result") == 1
+            && "".equals(openReply.get("QuizId"))
+            && Boolean.FALSE.equals(openReply.get("IsJackpot")),
+        "Case6b(" + label + "): 0x9869 must reject with Result=1, QuizId='', IsJackpot=false");
+    Map<String, Object> ansReply =
+        dispatchAndDecode(db, engine, session, P12InventoryTransformService.OP_ANSWER_QUIZ, encodeAnswer(QUIZ_ID, QUIZ_ANSWER));
+    check(intField(ansReply, "Result") == 1
+            && "".equals(ansReply.get("QuizId"))
+            && Boolean.FALSE.equals(ansReply.get("IsJackpot")),
+        "Case6b(" + label + "): 0x6DC1 must reject with Result=1, QuizId='', IsJackpot=false");
+    check(countItem(db, CHAR_ID, SLOT_TOKEN_ID) == tokensBefore && countItem(db, CHAR_ID, QUIZ_BOX_ID) == boxesBefore,
+        "Case6b(" + label + "): gated requests must not mutate inventory");
+  }
+
   private static void writeTestExternalSdbXmls(Path resourceDir) throws Exception {
     Path dbDir = resourceDir.resolve("Common/Database");
     Files.writeString(
@@ -295,6 +500,83 @@ public final class P12MinigameLoopRegression {
             + "  </QuizTableLevelInfo>\n"
             + "</allm>\n",
         StandardCharsets.UTF_8);
+  }
+
+  private static void writeGoldAndMergeSdbXmls(Path resourceDir) throws Exception {
+    writeTestExternalSdbXmls(resourceDir);
+    Path dbDir = resourceDir.resolve("Common/Database");
+    Files.writeString(
+        dbDir.resolve("MiniSlotGameInfo.xml"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            + "<allm version=\"(0,0)\">\n"
+            + "  <MiniSlotGameInfo>\n"
+            + "    <ItemId value=\"" + SLOT_TOKEN_ID + "\"/>\n"
+            + "    <ConsumeCount value=\"1\"/>\n"
+            + "    <Rewards>\n"
+            + "      <Reward RewardItemId=\"" + SLOT_REWARD_ID + "\" Count=\"2\" Weight=\"100\" Grade=\"RARE\" Tab=\"0\" Gold=\"1500\"/>\n"
+            + "    </Rewards>\n"
+            + "  </MiniSlotGameInfo>\n"
+            + "</allm>\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        dbDir.resolve("QuizBoxRewardInfo.xml"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            + "<allm version=\"(0,0)\">\n"
+            + "  <QuizBoxRewardInfo>\n"
+            + "    <RewardId value=\"QUIZ_REWARD_01\"/>\n"
+            + "    <Gold value=\"2500\"/>\n"
+            + "    <IsJackpot value=\"true\"/>\n"
+            + "  </QuizBoxRewardInfo>\n"
+            + "</allm>\n",
+        StandardCharsets.UTF_8);
+  }
+
+  private static void seedFullMetadataStockDatabase(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS game_character ("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1, name TEXT NOT NULL DEFAULT 'Hero', "
+              + "level INTEGER NOT NULL DEFAULT 60, gold INTEGER NOT NULL DEFAULT 10000, dia INTEGER NOT NULL DEFAULT 0, "
+              + "updated_at TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+              + "slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+              + "item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0, "
+              + "item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0, "
+              + "grade TEXT NOT NULL DEFAULT 'COMMON', durability REAL NOT NULL DEFAULT 100.0, "
+              + "stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0, "
+              + "tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo ("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+              + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+              + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_tab_map ("
+              + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion ("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo ("
+              + "src_file TEXT NOT NULL, ExpandLevel INTEGER NOT NULL, "
+              + "SlotSize INTEGER NOT NULL, CashInventoryNumber INTEGER NOT NULL)");
+      st.execute("INSERT INTO inventory_tab_map(code, tab_value, scope) VALUES ('NORMAL', 0, 'ROLE')");
+      st.execute(
+          "INSERT INTO InventoryExtendLevelInfo(src_file, ExpandLevel, SlotSize, CashInventoryNumber) "
+              + "VALUES ('GeneralInfo_CN.xml', 1, 80, 0)");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, MaxStackCount, MaxPossessionLimit, Grade, EquipInfo_MaxDurability) "
+              + "VALUES (" + SLOT_REWARD_ROW_ID + ", '" + SLOT_REWARD_ID + "', 'NORMAL', 10, 6, 'RARE', 100.0)");
+      st.execute("INSERT INTO game_character(id, name, level, gold, dia) VALUES (" + CHAR_ID + ", 'MiniHero', 60, 50000, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+              + "VALUES (" + CHAR_ID + ", 1, 0, 1001, '" + SLOT_TOKEN_ID + "', 10, 0, 0)");
+      st.execute(
+          "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+              + "VALUES (" + CHAR_ID + ", 2, 1, 1002, '" + QUIZ_BOX_ID + "', 2, 0, 0)");
+    }
   }
 
   private static void seedStockDatabase(Database db) throws Exception {
@@ -367,6 +649,52 @@ public final class P12MinigameLoopRegression {
     s.characterId(charId);
     s.playerSerial(charId);
     return s;
+  }
+
+  private static Session makeOnlineSession(int charId, EmbeddedChannel channel, boolean inTown, double hp) {
+    Session s = new Session("minigame-online-" + charId, channel, null);
+    s.account("minigame_tester");
+    s.characterId(charId);
+    s.playerSerial(charId);
+    s.villageEntry(inTown);
+    s.combatPlayerHp(hp);
+    return s;
+  }
+
+  private static long queryItemRowId(Database db, int charId, String itemId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT item_row_id FROM character_inventory WHERE character_id = ? AND item_id = ? LIMIT 1")) {
+      ps.setInt(1, charId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
+  }
+
+  private static int countItemRows(Database db, int charId, String itemId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COUNT(*) FROM character_inventory WHERE character_id = ? AND item_id = ? AND equipped = 0")) {
+      ps.setInt(1, charId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static long queryGold(Database db, int charId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id = ?")) {
+      ps.setInt(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
   }
 
   private static int countItem(Database db, int charId, String itemId) throws Exception {

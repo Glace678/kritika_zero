@@ -16,8 +16,12 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
+import org.jfzr.util.TextSanitizer;
 
 public final class SocialBody {
+  public static final int MAX_ID_CODE_POINTS = 64;
+  public static final int MAX_ID_RAW_UNITS = 128;
+  public static final int MAX_ID_UTF8_BYTES = 256;
   public static final int MAX_MEMO_CODE_POINTS = 120;
   public static final int MAX_MEMO_RAW_UNITS = 480;
   public static final int MAX_STORED_MEMO_CODE_POINTS = MAX_MEMO_CODE_POINTS * 5;
@@ -85,9 +89,11 @@ public final class SocialBody {
   }
 
   public String id() {
-    String value = text();
+    String value = readText(MAX_ID_RAW_UNITS);
     require(!value.isBlank() && value.equals(value.strip()), "missing or padded identity");
-    require(value.chars().noneMatch(Character::isISOControl), "control character in identity");
+    require(value.codePointCount(0, value.length()) <= MAX_ID_CODE_POINTS, "identity too long");
+    require(TextSanitizer.utf8Length(value) <= MAX_ID_UTF8_BYTES, "identity too long");
+    require(!TextSanitizer.hasDisallowedCodePoint(value), "invalid identity characters");
     return value;
   }
 
@@ -103,7 +109,7 @@ public final class SocialBody {
     require(raw != null, "missing memo");
     require(raw.length() <= MAX_MEMO_RAW_UNITS, "memo too long");
     require(raw.codePointCount(0, raw.length()) <= MAX_MEMO_CODE_POINTS, "memo too long");
-    require(!hasControlOrFormat(raw), "invalid memo characters");
+    require(!TextSanitizer.hasDisallowedCodePoint(raw), "invalid memo characters");
     return escapeMarkup(raw);
   }
 
@@ -111,7 +117,7 @@ public final class SocialBody {
     require(value != null, "missing memo");
     require(
         value.codePointCount(0, value.length()) <= MAX_STORED_MEMO_CODE_POINTS, "memo too long");
-    require(!hasControlOrFormat(value), "invalid memo characters");
+    require(!TextSanitizer.hasDisallowedCodePoint(value), "invalid memo characters");
     require(value.indexOf('<') < 0 && value.indexOf('>') < 0, "unescaped memo markup");
   }
 
@@ -129,18 +135,6 @@ public final class SocialBody {
     } catch (CharacterCodingException malformed) {
       throw new BusinessRejectionException("malformed UTF-16");
     }
-  }
-
-  private static boolean hasControlOrFormat(String value) {
-    return value
-        .codePoints()
-        .anyMatch(
-            c ->
-                Character.isISOControl(c)
-                    || Character.getType(c) == Character.FORMAT
-                    || Character.getType(c) == Character.SURROGATE
-                    || c == 0x2028
-                    || c == 0x2029);
   }
 
   private static String escapeMarkup(String value) {

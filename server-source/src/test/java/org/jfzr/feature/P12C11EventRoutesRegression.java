@@ -166,15 +166,22 @@ public final class P12C11EventRoutesRegression {
     MutableClock clock = new MutableClock(beforeCut);
     P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
 
+    Map<String, Object> inactiveOverrides = new LinkedHashMap<>();
     boolean inactiveRejected = false;
     try {
       service.handle(
           dao, CHAR_HERO, P12EventSessionService.OP_EVENT_ATTENDANCE,
-          new Packet(P12EventSessionService.OP_EVENT_ATTENDANCE, EMPTY), new LinkedHashMap<>());
+          new Packet(P12EventSessionService.OP_EVENT_ATTENDANCE, EMPTY), inactiveOverrides);
     } catch (P12WaveStateDao.BusinessRejectionException expected) {
       inactiveRejected = true;
     }
     check(inactiveRejected, "0x4D29 rejected when event window unconfigured");
+    check(
+        !inactiveOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "0x4D29 inactive does not set STOCK_INVENTORY_SYNC_KEY");
+    check(
+        !inactiveOverrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        "0x4D29 inactive does not set STOCK_GOLD_SYNC_KEY");
 
     P12AttendanceRouletteService.configureEventWindow(
         dao, P12AttendanceRouletteService.REGULAR_EVENT_ID, true, 0L, 0L);
@@ -190,18 +197,31 @@ public final class P12C11EventRoutesRegression {
         "0x4D29 handled");
     check(intVal(first, "Result") == 0, "0x4D29 first claim Result=0");
     check(Boolean.TRUE.equals(first.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "0x4D29 gold sync");
+    check(
+        totalAcquiredDelta(first) == P12AttendanceRouletteService.rewardForPosition(1).count(),
+        "0x4D29 first claim sets non-empty STOCK_INVENTORY_SYNC_KEY");
+    check(
+        !first.containsKey(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY),
+        "0x4D29 does not set duplicate STOCK_ITEMS_SYNC_KEY");
     check(readGold(database, CHAR_HERO) > goldBefore, "0x4D29 granted gold");
     check(readItemCount(database, CHAR_HERO, "Event_Bind_EnhanceStone") > itemsBefore, "0x4D29 granted item");
 
+    Map<String, Object> dupOverrides = new LinkedHashMap<>();
     boolean dupRejected = false;
     try {
       service.handle(
           dao, CHAR_HERO, P12EventSessionService.OP_EVENT_ATTENDANCE,
-          new Packet(P12EventSessionService.OP_EVENT_ATTENDANCE, EMPTY), new LinkedHashMap<>());
+          new Packet(P12EventSessionService.OP_EVENT_ATTENDANCE, EMPTY), dupOverrides);
     } catch (P12WaveStateDao.BusinessRejectionException expected) {
       dupRejected = true;
     }
     check(dupRejected, "0x4D29 same-day duplicate rejected");
+    check(
+        !dupOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "0x4D29 duplicate does not set STOCK_INVENTORY_SYNC_KEY");
+    check(
+        !dupOverrides.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        "0x4D29 duplicate does not set STOCK_GOLD_SYNC_KEY");
 
     clock.set(afterCut);
     Map<String, Object> nextDay = new LinkedHashMap<>();
@@ -209,6 +229,7 @@ public final class P12C11EventRoutesRegression {
         dao, CHAR_HERO, P12EventSessionService.OP_EVENT_ATTENDANCE,
         new Packet(P12EventSessionService.OP_EVENT_ATTENDANCE, EMPTY), nextDay);
     check(intVal(nextDay, "Result") == 0, "0x4D29 after 06:00 CST rollover succeeds");
+    check(totalAcquiredDelta(nextDay) > 0, "0x4D29 next-day claim sets STOCK_INVENTORY_SYNC_KEY");
 
     // Also verify live P12WaveHandlers route registration for 0x4D29.
     Session hero = makeSession(CHAR_HERO, 2001L, "HeroAcc");
@@ -216,6 +237,10 @@ public final class P12C11EventRoutesRegression {
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_ATTENDANCE),
         new Packet(P12EventSessionService.OP_EVENT_ATTENDANCE, RoleListBuilder.wstr("EVT_JUNE")));
     check(intVal(liveOverrides, "Result") == 0, "0x4D29 via P12WaveHandlers Result=0");
+    check(totalAcquiredDelta(liveOverrides) > 0, "0x4D29 via P12WaveHandlers sets STOCK_INVENTORY_SYNC_KEY");
+    check(
+        !liveOverrides.containsKey(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY),
+        "0x4D29 via P12WaveHandlers does not set duplicate STOCK_ITEMS_SYNC_KEY");
   }
 
   private static void verifyPuzzleAttendance0xA5C7(Database database) throws Exception {
@@ -223,22 +248,35 @@ public final class P12C11EventRoutesRegression {
     Session hero = makeSession(CHAR_HERO, 2001L, "HeroAcc");
     byte[] eventBody = RoleListBuilder.wstr("PUZZLE_C11");
 
-    Map<String, Object> inactive = dispatchReply(
-        database, hero, P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, eventBody);
+    Map<String, Object> inactive = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE),
+        new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, eventBody));
     check(intVal(inactive, "Result") == 1, "0xA5C7 rejected when inactive");
+    check(
+        !inactive.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "0xA5C7 inactive does not set STOCK_INVENTORY_SYNC_KEY");
 
     P12EventConfigStore.configureWindow(dao, "PUZZLE_C11", true, 0L, 0L);
     int piecesBefore = readItemCount(database, CHAR_HERO, P12PuzzleEventService.ATTENDANCE_REWARD_ITEM_ID);
-    Map<String, Object> first = dispatchReply(
-        database, hero, P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, eventBody);
+    Map<String, Object> first = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE),
+        new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, eventBody));
     check(intVal(first, "Result") == 0, "0xA5C7 active claim Result=0");
+    check(totalAcquiredDelta(first) == 1, "0xA5C7 active claim sets STOCK_INVENTORY_SYNC_KEY delta=1");
+    check(
+        !first.containsKey(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY),
+        "0xA5C7 does not set duplicate STOCK_ITEMS_SYNC_KEY");
     check(
         readItemCount(database, CHAR_HERO, P12PuzzleEventService.ATTENDANCE_REWARD_ITEM_ID) == piecesBefore + 1,
         "0xA5C7 granted Event_Puzzle_Piece");
 
-    Map<String, Object> dup = dispatchReply(
-        database, hero, P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, eventBody);
+    Map<String, Object> dup = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE),
+        new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, eventBody));
     check(intVal(dup, "Result") == 1, "0xA5C7 same-day duplicate rejected");
+    check(
+        !dup.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "0xA5C7 duplicate does not set STOCK_INVENTORY_SYNC_KEY");
 
     long nextDayMs = ZonedDateTime.now(SHANGHAI).plusDays(1).withHour(7).toInstant().toEpochMilli();
     Map<String, Object> nextDay = new LinkedHashMap<>();
@@ -246,6 +284,7 @@ public final class P12C11EventRoutesRegression {
         dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE, eventBody),
         nextDay, nextDayMs);
     check(intVal(nextDay, "Result") == 0, "0xA5C7 next 06:00 CST day succeeds");
+    check(totalAcquiredDelta(nextDay) == 1, "0xA5C7 next-day claim sets STOCK_INVENTORY_SYNC_KEY delta=1");
   }
 
   private static void verifyGenericMinigame0xBFD4And0x3458(Database database) throws Exception {
@@ -258,13 +297,28 @@ public final class P12C11EventRoutesRegression {
         database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(500));
     check(intVal(noPlayReward, "Result") == 1, "0x3458 rejected without prior 0xBFD4 play");
 
-    Map<String, Object> play = dispatchReply(
-        database, hero, P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1));
+    long goldBeforePlay = readGold(database, CHAR_HERO);
+    Map<String, Object> play = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
+        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
     check(intVal(play, "Result") == 0, "0xBFD4 play Result=0");
+    check(
+        readGold(database, CHAR_HERO) == goldBeforePlay - P12MinigameEventService.GENERIC_GOLD_COST,
+        "0xBFD4 without ticket deducted GENERIC_GOLD_COST");
+    check(
+        Boolean.TRUE.equals(play.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "0xBFD4 gold deduction sets STOCK_GOLD_SYNC_KEY");
+    check(
+        !play.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "0xBFD4 does not set STOCK_INVENTORY_SYNC_KEY");
 
-    Map<String, Object> doublePlay = dispatchReply(
-        database, hero, P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1));
+    Map<String, Object> doublePlay = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
+        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
     check(intVal(doublePlay, "Result") == 1, "0xBFD4 rejects overlapping active session");
+    check(
+        !doublePlay.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        "0xBFD4 rejected overlapping session does not set STOCK_GOLD_SYNC_KEY");
 
     long goldBefore = readGold(database, CHAR_HERO);
     int itemsBefore = readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC);
@@ -285,10 +339,22 @@ public final class P12C11EventRoutesRegression {
         readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC) == itemsBefore + 1,
         "0x3458 granted item");
 
-    // Second play + reward on same business day must reject duplicate reward claim.
-    Map<String, Object> play2 = dispatchReply(
-        database, hero, P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1));
-    check(intVal(play2, "Result") == 0, "0xBFD4 second play succeeds");
+    // Grant a generic minigame ticket and verify ticket-funded 0xBFD4 play does not set gold sync.
+    grantEventProgress(database, CHAR_HERO, P12MinigameEventService.TICKET_GENERIC, 1);
+    long goldBeforeTicketPlay = readGold(database, CHAR_HERO);
+    Map<String, Object> play2 = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
+        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
+    check(intVal(play2, "Result") == 0, "0xBFD4 second play with ticket succeeds");
+    check(
+        readGold(database, CHAR_HERO) == goldBeforeTicketPlay,
+        "0xBFD4 with ticket does not deduct gold");
+    check(
+        !play2.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        "0xBFD4 with ticket does not set STOCK_GOLD_SYNC_KEY");
+    check(
+        !play2.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+        "0xBFD4 with ticket does not set STOCK_INVENTORY_SYNC_KEY");
     Map<String, Object> dupReward = dispatchReply(
         database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900));
     check(intVal(dupReward, "Result") == 1, "0x3458 same-day duplicate reward rejected");
@@ -559,6 +625,36 @@ public final class P12C11EventRoutesRegression {
         check(rs.next(), "gold row exists for " + characterId);
         return rs.getLong(1);
       }
+    }
+  }
+
+  private static int totalAcquiredDelta(Map<String, Object> overrides) {
+    if (!(overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots)) {
+      return 0;
+    }
+    int total = 0;
+    for (Object entry : slots) {
+      if (entry instanceof P12StockSaveBridge.InventorySlotSync sync) {
+        total += sync.acquiredDelta();
+      }
+    }
+    return total;
+  }
+
+  private static void grantEventProgress(
+      Database database, int characterId, String eventKey, int delta) throws Exception {
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO p12_event_progress(character_id, event_key, progress_value, updated_at) "
+                + "VALUES (?, ?, ?, ?) "
+                + "ON CONFLICT(character_id, event_key) DO UPDATE SET "
+                + "progress_value = progress_value + excluded.progress_value, "
+                + "updated_at = excluded.updated_at")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, eventKey);
+      ps.setInt(3, delta);
+      ps.setLong(4, System.currentTimeMillis());
+      ps.executeUpdate();
     }
   }
 

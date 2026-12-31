@@ -36,6 +36,9 @@ public final class PvpRoomLifecycleRegression {
     try {
       testFullMultiPlayerLifecycleAndPush(dir);
       testTrialRoomAndLegacyMigration(dir);
+      testReturnRoomRankedAndSiegeBlocked(dir);
+      testReturnRoomBusyMemberPruneAndResidueCleanup(dir);
+      testReturnRoomBlockedWhileQueued(dir);
       System.out.println("PASS: PvpRoomLifecycleRegression (all 12 routes, push, guards, return-room, migration)");
     } finally {
       Files.deleteIfExists(dir);
@@ -307,6 +310,185 @@ public final class PvpRoomLifecycleRegression {
       db.close();
       Files.deleteIfExists(dbFile);
     }
+  }
+
+  private static void testReturnRoomRankedAndSiegeBlocked(Path dir) throws Exception {
+    Path dbFile = dir.resolve("return_ranked_siege_guard.db");
+    Database db = new Database(dbFile.toString());
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session p1 = makeSession(8301, "RankAlpha", null);
+      Session p2 = makeSession(8302, "RankBeta", null);
+
+      // 用例 A：排位房结算后禁止通过 OP_RETURN_ROOM 复活
+      var q1 = PvpMatchService.enqueue(dao, 8301, "RankAlpha", "RANKED_1V1");
+      check(!q1.matched(), "p1 queued for ranked");
+      var q2 = PvpMatchService.enqueue(dao, 8302, "RankBeta", "RANKED_1V1");
+      check(q2.matched() && q2.roomSerial() > 0, "p1 and p2 matched into ranked room");
+      int rankedRoom = q2.roomSerial();
+      var settled = PvpMatchService.settleMatch(dao, rankedRoom, 8301, 8302, false);
+      check(settled.matchId() > 0L, "ranked match settled");
+      int p1RatingBefore = queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8301);
+      int p2RatingBefore = queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8302);
+      int historyBefore = queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", rankedRoom);
+
+      Map<String, Object> ret1 = sendDirect(dao, p1, PvpMatchService.OP_RETURN_ROOM, EMPTY);
+      Map<String, Object> ret2 = sendDirect(dao, p2, PvpMatchService.OP_RETURN_ROOM, EMPTY);
+      check(((Number) ret1.get("Result")).intValue() == 1, "ranked winner OP_RETURN_ROOM rejected");
+      check(((Number) ret2.get("Result")).intValue() == 1, "ranked loser OP_RETURN_ROOM rejected");
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", rankedRoom)),
+          "ranked room remains SETTLED");
+      check(queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8301) == p1RatingBefore
+          && queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8302) == p2RatingBefore,
+          "ranked ratings unchanged");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", rankedRoom) == historyBefore,
+          "ranked match history unchanged");
+
+      // 纵深防重：即使强行改回 PLAYING，recordResult 仍依据已有历史拒绝重复入账
+      try (Connection conn = db.open()) {
+        try (PreparedStatement ps = conn.prepareStatement(
+            "UPDATE pvp_room SET state='PLAYING', is_playing=1 WHERE room_serial=?")) {
+          ps.setInt(1, rankedRoom);
+          ps.executeUpdate();
+        }
+        var dup = PvpMatchService.recordResult(
+            conn, rankedRoom, true, 8301, 8302, false, System.currentTimeMillis());
+        check(dup.matchId() == 0L, "recordResult rejects duplicate ranked settlement");
+      }
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", rankedRoom)),
+          "duplicate ranked room re-settled");
+      check(queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8301) == p1RatingBefore,
+          "duplicate ranked settlement leaves rating unchanged");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", rankedRoom) == historyBefore,
+          "duplicate ranked settlement leaves history unchanged");
+
+      // 公会攻城房结算后同样禁止 OP_RETURN_ROOM 复活
+      Session siegePlayer = makeSession(8303, "SiegeHero", null);
+      int siegeRoom;
+      try (Connection conn = db.open()) {
+        long now = System.currentTimeMillis();
+        siegeRoom = PvpMatchStore.insertRoom(conn, "GuildSiege-1", 8303, "GUILD_SIEGE", "GUILD_SIEGE",
+            "Arena01", 2, 3, false, false, now);
+        PvpMatchStore.upsertRoomMember(conn, siegeRoom, 8303, "SiegeHero", 1, 0, false, 0, now);
+        PvpMatchStore.markRoomSettled(conn, siegeRoom, now);
+      }
+      Map<String, Object> siegeRet = sendDirect(dao, siegePlayer, PvpMatchService.OP_RETURN_ROOM, EMPTY);
+      check(((Number) siegeRet.get("Result")).intValue() == 1, "GUILD_SIEGE OP_RETURN_ROOM rejected");
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", siegeRoom)),
+          "GUILD_SIEGE room remains SETTLED");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void testReturnRoomBusyMemberPruneAndResidueCleanup(Path dir) throws Exception {
+    Path dbFile = dir.resolve("return_prune_residue.db");
+    Database db = new Database(dbFile.toString());
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session host = makeSession(8401, "CustomHost", null);
+      Session opp = makeSession(8402, "CustomOpp", null);
+
+      Map<String, Object> c1 = sendRouted(db, host, PvpMatchService.OP_CREATE_ROOM, EMPTY);
+      int r1 = ((Number) c1.get("RoomSerial")).intValue();
+      sendRouted(db, opp, PvpMatchService.OP_JOIN_ROOM, new PacketWriter().u32(r1).toByteArray());
+      sendRouted(db, opp, PvpMatchService.OP_READY, EMPTY);
+      sendRouted(db, host, PvpMatchService.OP_START_PVP, EMPTY);
+      sendRouted(db, opp, PvpMatchService.OP_GIVE_UP, EMPTY);
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", r1)),
+          "R1 settled");
+
+      // 写入三张残局状态表模拟上一局残留数据
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO pvp_match_member_stats(room_serial,character_id,kills,damage_dealt) "
+            + "VALUES(" + r1 + ",8401,3,12000),(" + r1 + ",8402,1,4500)");
+        st.execute("INSERT OR REPLACE INTO pvp_room_round_state("
+            + "room_serial,round_number,stage_hash,started_at_sec,countdown_completed,combat_started_at,updated_at) "
+            + "VALUES(" + r1 + ",2,12345,100,1,200,300)");
+        st.execute("INSERT INTO pvp_room_countdown(room_serial,round_number,character_id,completed_at) "
+            + "VALUES(" + r1 + ",2,8401,200),(" + r1 + ",2,8402,201)");
+      }
+
+      // 用例 C：历史对手进入新房 R2，原房主发送 OP_RETURN_ROOM
+      Map<String, Object> c2 = sendRouted(db, opp, PvpMatchService.OP_CREATE_ROOM, EMPTY);
+      int r2 = ((Number) c2.get("RoomSerial")).intValue();
+      check(r2 > 0 && r2 != r1, "opponent created new room R2");
+
+      Map<String, Object> retR1 = sendDirect(dao, host, PvpMatchService.OP_RETURN_ROOM, EMPTY);
+      check(((Number) retR1.get("Result")).intValue() == 0, "host returned to custom room R1");
+      check("WAITING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", r1)),
+          "R1 reset to WAITING");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?", r1, 8402) == 0,
+          "busy opponent pruned from R1");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room r JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+          + "WHERE m.character_id=? AND r.state<>'SETTLED'", 8402) == 1,
+          "opponent belongs to only one active room (R2)");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_member_stats WHERE room_serial=?", r1) == 0,
+          "pvp_match_member_stats cleared for R1");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_round_state WHERE room_serial=?", r1) == 0,
+          "pvp_room_round_state cleared for R1");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_countdown WHERE room_serial=?", r1) == 0,
+          "pvp_room_countdown cleared for R1");
+
+      // 原房主离开进入新房后，由另一历史成员返房应同步移交 host_id
+      Session guest2 = makeSession(8403, "CustomGuest2", null);
+      sendRouted(db, guest2, PvpMatchService.OP_JOIN_ROOM, new PacketWriter().u32(r1).toByteArray());
+      sendRouted(db, guest2, PvpMatchService.OP_READY, EMPTY);
+      sendRouted(db, host, PvpMatchService.OP_START_PVP, EMPTY);
+      sendRouted(db, guest2, PvpMatchService.OP_GIVE_UP, EMPTY);
+      Map<String, Object> c3 = sendRouted(db, host, PvpMatchService.OP_CREATE_ROOM, EMPTY);
+      check(((Number) c3.get("RoomSerial")).intValue() > 0, "old host entered new room R3");
+      Map<String, Object> guestRet = sendDirect(dao, guest2, PvpMatchService.OP_RETURN_ROOM, EMPTY);
+      check(((Number) guestRet.get("Result")).intValue() == 0, "guest2 returned to R1");
+      check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", r1) == 8403,
+          "host_id transferred to guest2 when old host was pruned");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?", r1, 8401) == 0,
+          "old host pruned from R1");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void testReturnRoomBlockedWhileQueued(Path dir) throws Exception {
+    Path dbFile = dir.resolve("return_queued_guard.db");
+    Database db = new Database(dbFile.toString());
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session host = makeSession(8501, "QueueHost", null);
+      Session opp = makeSession(8502, "QueueOpp", null);
+
+      Map<String, Object> created = sendRouted(db, host, PvpMatchService.OP_CREATE_ROOM, EMPTY);
+      int roomSerial = ((Number) created.get("RoomSerial")).intValue();
+      sendRouted(db, opp, PvpMatchService.OP_JOIN_ROOM, new PacketWriter().u32(roomSerial).toByteArray());
+      sendRouted(db, opp, PvpMatchService.OP_READY, EMPTY);
+      sendRouted(db, host, PvpMatchService.OP_START_PVP, EMPTY);
+      sendRouted(db, opp, PvpMatchService.OP_GIVE_UP, EMPTY);
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+          "custom room settled before queue test");
+
+      // 用例 D：调用者入队后发送 OP_RETURN_ROOM 被拒绝
+      var queued = PvpMatchService.enqueue(dao, 8501, "QueueHost", "RANKED_1V1");
+      check(!queued.matched() && "QUEUED".equals(queued.status()), "caller entered match queue");
+      Map<String, Object> ret = sendDirect(dao, host, PvpMatchService.OP_RETURN_ROOM, EMPTY);
+      check(((Number) ret.get("Result")).intValue() == 1, "queued caller OP_RETURN_ROOM rejected");
+      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+          "room remains SETTLED when caller is queued");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static Map<String, Object> sendDirect(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Map<String, Object> out = new java.util.LinkedHashMap<>();
+    PvpMatchService.handlePacket(dao, session.characterId(), session, new Packet(opcode, body), out);
+    return out;
   }
 
   private static Session makeSession(int charId, String account, EmbeddedChannel channel) {

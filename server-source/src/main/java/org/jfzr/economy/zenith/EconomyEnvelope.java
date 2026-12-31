@@ -14,7 +14,7 @@ public final class EconomyEnvelope {
   private EconomyEnvelope() {}
 
   public static byte[] body(Session session, Packet packet, int min, int max) {
-    if (session == null || session.characterId() <= 0 || packet.body() == null) {
+    if (session == null || session.characterId() <= 0 || packet == null || packet.body() == null) {
       return null;
     }
     if (session.channel() == null && packet.bodyLength() >= min && packet.bodyLength() <= max) {

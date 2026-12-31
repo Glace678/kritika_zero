@@ -73,20 +73,9 @@ public final class RebuyWire {
       return;
     }
 
-    var rows = new ArrayList<Ref>();
-    try (var db = gameContext.database().open();
-        var findTrack =
-            db.prepareStatement(
-                """
-                SELECT s.id,p.item,s.sold_for FROM track2_merchant_sale s JOIN track2_merchant_preview p ON p.sale=s.id
-                WHERE s.owner=? AND s.vendor=? ORDER BY s.id""")) {
-      findTrack.setLong(1, owner);
-      findTrack.setString(2, vendor);
-      try (var currentRows = findTrack.executeQuery()) {
-        while (currentRows.next()) {
-          rows.add(new Ref(currentRows.getLong(1), currentRows.getBytes(2), currentRows.getInt(3)));
-        }
-      }
+    List<Ref> rows;
+    try (var db = gameContext.database().open()) {
+      rows = loadVisibleOffers(db, owner, vendor);
     }
     var packetWriter =
         new PacketWriter()
@@ -110,6 +99,43 @@ public final class RebuyWire {
 
     VIEW.put(clientSession, new Shown(owner, vendor, rows.stream().map(Ref::ticket).toList()));
     gameContext.sendPacket(clientSession, new Packet(0x1561, packetWriter.toByteArray()));
+  }
+
+  private static List<Ref> loadVisibleOffers(Connection db, int owner, String vendor)
+      throws SQLException {
+    String expireFilter = hasSaleExpireColumn(db) ? BuyBackService.UNEXPIRED_SALE_S : "";
+    String sql =
+        "SELECT id,item,sold_for FROM ("
+            + "SELECT s.id,p.item,s.sold_for FROM track2_merchant_sale s "
+            + "JOIN track2_merchant_preview p ON p.sale=s.id "
+            + "WHERE s.owner=? AND s.vendor=?"
+            + expireFilter
+            + " ORDER BY s.id DESC LIMIT "
+            + BuyBackService.LIMIT
+            + ") ORDER BY id";
+    var rows = new ArrayList<Ref>();
+    try (var findTrack = db.prepareStatement(sql)) {
+      findTrack.setLong(1, owner);
+      findTrack.setString(2, vendor);
+      try (var currentRows = findTrack.executeQuery()) {
+        while (currentRows.next()) {
+          rows.add(new Ref(currentRows.getLong(1), currentRows.getBytes(2), currentRows.getInt(3)));
+        }
+      }
+    }
+    return rows;
+  }
+
+  private static boolean hasSaleExpireColumn(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement();
+        var rows = statement.executeQuery("PRAGMA table_info(track2_merchant_sale)")) {
+      while (rows.next()) {
+        if ("expire_time".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
   }
 
   static void clear(Session clientSession) {

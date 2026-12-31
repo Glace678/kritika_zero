@@ -195,12 +195,19 @@ final class StageSpawnQueries {
     }
     if (!this.bossNpc(localBossNpcKey)) {
       return false;
-    } else {
-      boolean enabled;
-      try (Connection connection = this.db.open();
-          PreparedStatement findAdditionalNpcPopInfo =
-              connection.prepareStatement(
-                  "SELECT 1 FROM AdditionalNpcPopInfo i JOIN AdditionalNpcPopInfosType t ON i._parent_table='AdditionalNpcPopInfosType' AND i._parent_row_id=CAST(t.row_id AS TEXT) JOIN Sector s ON t._parent_table='Sector' AND t._parent_row_id=CAST(s.row_id AS TEXT) JOIN StageInfo stage ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(stage.row_id AS TEXT) JOIN PopGroupInfo g ON g._parent_table='AdditionalNpcPopInfo' AND g._parent_row_id=CAST(i.row_id AS TEXT) JOIN PopInfo p ON p._parent_table='PopGroupInfo' AND p._parent_row_id=CAST(g.row_id AS TEXT) WHERE stage.Id=? AND s.Id=? AND i.Condition_DestroyedNpcId=? AND (EXISTS(SELECT 1 FROM Npc n WHERE n.Id=p.NpcId AND upper(n.Rank)='BOSS') OR EXISTS(SELECT 1 FROM NamedNpc n WHERE n.Id=p.NpcId AND upper(n.Rank)='BOSS')) LIMIT 1"); ) {
+    }
+    boolean enabled;
+    try (Connection connection = this.db.open()) {
+      boolean hasNamed = StageStartPositions.hasTable(connection, "NamedNpc");
+      String bossExistsClause =
+          hasNamed
+              ? "(EXISTS(SELECT 1 FROM Npc n WHERE n.Id=p.NpcId AND upper(n.Rank)='BOSS') OR EXISTS(SELECT 1 FROM NamedNpc n WHERE n.Id=p.NpcId AND upper(n.Rank)='BOSS'))"
+              : "EXISTS(SELECT 1 FROM Npc n WHERE n.Id=p.NpcId AND upper(n.Rank)='BOSS')";
+      String sql =
+          "SELECT 1 FROM AdditionalNpcPopInfo i JOIN AdditionalNpcPopInfosType t ON i._parent_table='AdditionalNpcPopInfosType' AND i._parent_row_id=CAST(t.row_id AS TEXT) JOIN Sector s ON t._parent_table='Sector' AND t._parent_row_id=CAST(s.row_id AS TEXT) JOIN StageInfo stage ON s._parent_table='StageInfo' AND s._parent_row_id=CAST(stage.row_id AS TEXT) JOIN PopGroupInfo g ON g._parent_table='AdditionalNpcPopInfo' AND g._parent_row_id=CAST(i.row_id AS TEXT) JOIN PopInfo p ON p._parent_table='PopGroupInfo' AND p._parent_row_id=CAST(g.row_id AS TEXT) WHERE stage.Id=? AND s.Id=? AND i.Condition_DestroyedNpcId=? AND "
+              + bossExistsClause
+              + " LIMIT 1";
+      try (PreparedStatement findAdditionalNpcPopInfo = connection.prepareStatement(sql)) {
         findAdditionalNpcPopInfo.setString(1, bossNpcKey);
         findAdditionalNpcPopInfo.setString(2, inputBossNpcKey);
         findAdditionalNpcPopInfo.setString(3, localBossNpcKey);
@@ -208,11 +215,11 @@ final class StageSpawnQueries {
         try (ResultSet rows = findAdditionalNpcPopInfo.executeQuery()) {
           enabled = !rows.next();
         }
-      } catch (Exception failure) {
-        throw new IllegalStateException("Read boss phase graph failed", failure);
       }
-      return enabled;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Read boss phase graph failed", failure);
     }
+    return enabled;
   }
 
   WaveSpawner.WaveGroup waveGroup(String stage, String sector, int group) {

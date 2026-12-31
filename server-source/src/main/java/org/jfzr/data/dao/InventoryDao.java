@@ -9,9 +9,11 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.Database;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -78,6 +80,57 @@ public final class InventoryDao {
       deleteCharacterInventory.executeUpdate();
     } catch (Exception failure) {
       throw new IllegalStateException("\u6e05\u7a7a\u80cc\u5305\u5931\u8d25: " + clearId, failure);
+    }
+  }
+
+  public static int purgeCharacterAssetsInTx(Connection connection, long characterId)
+      throws SQLException {
+    if (connection == null) {
+      throw new IllegalArgumentException("\u6570\u636e\u5e93\u8fde\u63a5\u4e0d\u80fd\u4e3a\u7a7a");
+    }
+    if (characterId <= 0L) {
+      throw new IllegalArgumentException(
+          "\u89d2\u8272\u7f16\u53f7\u5fc5\u987b\u4e3a\u6b63\u6574\u6570: " + characterId);
+    }
+    boolean hasInventory = StockIdentity.table(connection, "character_inventory");
+    int deleted = 0;
+    if (hasInventory && StockIdentity.table(connection, "equipment_instance_status")) {
+      deleted +=
+          deleteByCharacterId(
+              connection,
+              "DELETE FROM equipment_instance_status WHERE instance_id IN"
+                  + " (SELECT id FROM character_inventory WHERE character_id = ?)",
+              characterId);
+    }
+    if (StockIdentity.table(connection, "p8_imprinting_slot")) {
+      deleted +=
+          deleteByCharacterId(
+              connection,
+              "DELETE FROM p8_imprinting_slot WHERE character_id = ?",
+              characterId);
+    }
+    if (StockIdentity.table(connection, "character_equipment")) {
+      deleted +=
+          deleteByCharacterId(
+              connection,
+              "DELETE FROM character_equipment WHERE character_id = ?",
+              characterId);
+    }
+    if (hasInventory) {
+      deleted +=
+          deleteByCharacterId(
+              connection,
+              "DELETE FROM character_inventory WHERE character_id = ?",
+              characterId);
+    }
+    return deleted;
+  }
+
+  private static int deleteByCharacterId(Connection connection, String sql, long characterId)
+      throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, characterId);
+      return statement.executeUpdate();
     }
   }
 

@@ -169,14 +169,11 @@ final class StageSectorProgress {
   boolean onActorDestroyed(Session clientSession, int actorSerial) {
     // Live scene acknowledgements may remove visual objects, but cannot credit XP,
     // award loot, open a gate or settle a boss. Authoritative HP=0 does that once.
-    if (clientSession != null && room.formulas != null) {
+    if (clientSession != null) {
       return false;
     }
 
     room.settlement.requireWriter();
-    if (clientSession != null) {
-      clientSession.noteQuestDeath(actorSerial);
-    }
     room.roster.noteSummonedDeath(actorSerial);
 
     alive.remove(actorSerial);

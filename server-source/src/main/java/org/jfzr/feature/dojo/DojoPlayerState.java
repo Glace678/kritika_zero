@@ -28,17 +28,26 @@ final class DojoPlayerState {
   }
 
   void step(long tick, DojoSpace space) {
+    if (hp <= 0) {
+      side = 0;
+      dodgeUntil = 0;
+      guard = false;
+      controls = DojoSpace.ZERO;
+      velocity = DojoSpace.ZERO;
+      return;
+    }
     Point old = at;
     if (side != 0 && tick > dodgeUntil) {
       habits.completed(side);
       side = 0;
     }
-    Point move = controls.times(.05);
-    if (tick < stunUntil || hp == 0) {
-      move = DojoSpace.ZERO;
-    }
+    Point move;
     if (side != 0) {
-      move = move.add(new Point(side * .14, 0, 0));
+      move = new Point(side * .14, 0, 0);
+    } else if (tick < stunUntil) {
+      move = DojoSpace.ZERO;
+    } else {
+      move = controls.times(.05).limited(.20);
     }
     Point candidate = at.add(move);
     if (space.free(at, candidate, .28)) {
@@ -48,7 +57,7 @@ final class DojoPlayerState {
   }
 
   String defense(long tick) {
-    if (hp == 0) {
+    if (hp <= 0) {
       return "down";
     }
     if (side != 0 && tick <= dodgeUntil) {
@@ -61,11 +70,25 @@ final class DojoPlayerState {
   }
 
   void hurt(int damage, Point from, long tick, DojoSpace space) {
-    hp = Math.max(0, hp - damage);
+    if (damage <= 0) {
+      throw new IllegalArgumentException("positive damage required");
+    }
+    if (hp <= 0) {
+      hp = 0;
+      return;
+    }
+    hp = Math.max(0, Math.min(100, hp - damage));
     stunUntil = tick + 3;
     Point recoil = at.minus(from).floorUnit().times(.27);
     if (space.free(at, at.add(recoil), .28)) {
       at = at.add(recoil);
+    }
+    if (hp == 0) {
+      side = 0;
+      dodgeUntil = 0;
+      guard = false;
+      controls = DojoSpace.ZERO;
+      velocity = DojoSpace.ZERO;
     }
   }
 }

@@ -28,7 +28,10 @@ final class P12TownBankTeleportService {
 
   private record CashOptionRule(String cashOptionId, String statusKey, double statusValue, String equipPart) {}
 
-  private record CashOptionOutcome(List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
+  private record CashOptionOutcome(
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots,
+      boolean targetEquipped,
+      long targetInstanceId) {}
 
   /** Phase A packet gate for 0x2D13 BankSystem::UnlockBankItemExpired (C2S wire layout unverified). */
   public static void handleUnlockBankExpired(
@@ -137,8 +140,10 @@ final class P12TownBankTeleportService {
       TeleportPlan plan =
           stateDao.runAtomic(
               true, connection -> executeShopTeleportInTx(connection, characterId, visibleNpc));
-      clientSession.beginVillageTravel(plan.targetVillage(), plan.startingSector());
       overrides.put("Result", 0);
+      overrides.put(
+          P12StockSaveBridge.TELEPORT_VILLAGE_SYNC_KEY,
+          new P12StockSaveBridge.VillageTravelSync(plan.targetVillage(), plan.startingSector()));
       return true;
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
@@ -171,6 +176,10 @@ final class P12TownBankTeleportService {
       overrides.put("Result", 0);
       overrides.put("BlockExpiration", 0L);
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
+      if (outcome.targetEquipped()) {
+        overrides.put(
+            P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY, outcome.targetInstanceId());
+      }
       return true;
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
@@ -363,7 +372,7 @@ final class P12TownBankTeleportService {
     if (!target.equipped()) {
       synced.add(new P12StockSaveBridge.InventorySlotSync(target.tab(), target.slot(), 0));
     }
-    return new CashOptionOutcome(List.copyOf(synced));
+    return new CashOptionOutcome(List.copyOf(synced), target.equipped(), target.instanceId());
   }
 
   private static CashOptionRule loadCashOptionRule(

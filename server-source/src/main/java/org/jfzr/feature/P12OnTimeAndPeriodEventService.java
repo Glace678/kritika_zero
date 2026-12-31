@@ -20,9 +20,10 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleListBuilder;
 
 /** Independent state machine and reward service for the 9 Wave 5 OnTime/Period/Effective event routes. */
 public final class P12OnTimeAndPeriodEventService {
@@ -244,7 +245,7 @@ public final class P12OnTimeAndPeriodEventService {
     }
     List<String> registered = queryActiveOnTimeKeysReadOnly(stateDao, characterId, filterKey, clock.millis());
     overrides.put("Result", RESULT_OK);
-    overrides.put("RegistOnTimeEvent", registered);
+    overrides.put("RegistOnTimeEvent", encodeStringArray(registered));
   }
 
   private void handleRemove(
@@ -324,28 +325,15 @@ public final class P12OnTimeAndPeriodEventService {
 
   private static GrantSync deliverRewardInTx(
       Connection conn, int characterId, EventRewardConfig reward) throws SQLException {
-    boolean goldUpdated = false;
-    List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
-    if (reward.goldAmount() > 0L && hasStockCharacter(conn, characterId)) {
-      StockLedgerRows.adjustCharacterWallet(conn, characterId, reward.goldAmount(), 0L);
-      goldUpdated = true;
-    }
-    if (reward.itemCount() > 0 && !reward.itemId().isEmpty() && hasStockInventory(conn)) {
-      try {
-        for (FeatureDb.InventoryChange change :
-            RewardInventory.give(conn, characterId, reward.itemId(), reward.itemCount())) {
-          syncedSlots.add(new P12StockSaveBridge.InventorySlotSync(
-              change.item().tab(), change.item().slot(), change.added()));
-        }
-      } catch (RewardInventory.Full full) {
-        throw new BusinessRejectionException("inventory full for event reward");
-      } catch (SQLException sqlFailure) {
-        throw sqlFailure;
-      } catch (Exception failure) {
-        throw new BusinessRejectionException("event reward grant failed: " + failure.getMessage());
-      }
-    }
-    return new GrantSync(goldUpdated, List.copyOf(syncedSlots));
+    P12EventRewardBridge.RewardBundleSync granted =
+        P12EventRewardBridge.grantRewardBundleStrictInTx(
+            conn,
+            characterId,
+            reward.goldAmount(),
+            reward.itemId(),
+            reward.itemCount(),
+            "inventory full for event reward");
+    return new GrantSync(granted.goldUpdated(), granted.syncedSlots());
   }
 
   private static boolean removeStateInTx(Connection conn, int characterId, String eventKey, long now)
@@ -474,22 +462,6 @@ public final class P12OnTimeAndPeriodEventService {
     return Math.addExact(state.accumulatedSeconds(), elapsed);
   }
 
-  private static boolean hasStockCharacter(Connection conn, int characterId) throws SQLException {
-    return P12StockSaveBridge.isEnabled()
-        && TradeModels.tableExists(conn, "game_character")
-        && TradeModels.columnExists(conn, "game_character", "gold")
-        && StockLedgerRows.hasStockCharacter(conn, characterId);
-  }
-
-  private static boolean hasStockInventory(Connection conn) throws SQLException {
-    return P12StockSaveBridge.isEnabled()
-        && TradeModels.tableExists(conn, "character_inventory")
-        && TradeModels.tableExists(conn, "character_inventory_expansion")
-        && TradeModels.tableExists(conn, "InventoryExtendLevelInfo")
-        && TradeModels.tableExists(conn, "ItemInfo")
-        && TradeModels.tableExists(conn, "inventory_tab_map");
-  }
-
   private static void applySyncOverrides(Map<String, Object> overrides, GrantSync sync) {
     if (sync.goldUpdated()) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
@@ -502,10 +474,18 @@ public final class P12OnTimeAndPeriodEventService {
   private static void rejectOpcode(int opcode, Map<String, Object> overrides) {
     overrides.put("Result", RESULT_REJECTED);
     if (opcode == OP_REQUEST_ONTIME_EVENT) {
-      overrides.put("RegistOnTimeEvent", List.of());
+      overrides.put("RegistOnTimeEvent", P12BinaryWireCodec.ContainerPayload.arrayOf(List.of(), 0));
     } else if (opcode == OP_REMOVE_EFFECTIVE_EVENT) {
       overrides.put("EventId", "");
     }
+  }
+
+  private static P12BinaryWireCodec.ContainerPayload encodeStringArray(List<String> keys) {
+    List<byte[]> items = new ArrayList<>(keys.size());
+    for (String key : keys) {
+      items.add(RoleListBuilder.wstr(key));
+    }
+    return P12BinaryWireCodec.ContainerPayload.arrayOf(items, 0);
   }
 
   private static EventRequest parseRequest(byte[] body, boolean allowTier) {

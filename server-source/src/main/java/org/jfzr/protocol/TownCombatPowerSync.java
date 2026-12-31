@@ -32,18 +32,31 @@ public final class TownCombatPowerSync {
 
   public static OptionalLong computeAuthoritativeCombatPower(
       GameContext gameContext, Session clientSession, CharacterDao.Character character) {
-    if (gameContext == null || character == null || character.level() < 1) {
+    if (gameContext == null
+        || character == null
+        || character.level() < 1
+        || gameContext.database() == null
+        || gameContext.playerStatuses() == null
+        || gameContext.equipment() == null) {
       return OptionalLong.empty();
     }
-    String classCode = gameContext.classCodeOf(character.classId());
-    EquipmentSnapshot snapshot = gameContext.equipment().snapshot(character.id());
-    return computeAuthoritativeCombatPower(
-        gameContext.database(),
-        gameContext.playerStatuses(),
-        clientSession,
-        classCode,
-        character.level(),
-        snapshot);
+    try {
+      String classCode = gameContext.classCodeOf(character.classId());
+      EquipmentSnapshot snapshot = gameContext.equipment().snapshot(character.id());
+      return computeAuthoritativeCombatPower(
+          gameContext.database(),
+          gameContext.playerStatuses(),
+          clientSession,
+          classCode,
+          character.level(),
+          snapshot);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[town-combat-power] authoritative calculation unavailable char={}: {}",
+          character.id(),
+          failure.getMessage());
+      return OptionalLong.empty();
+    }
   }
 
   public static OptionalLong computeAuthoritativeCombatPower(

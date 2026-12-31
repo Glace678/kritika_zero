@@ -60,6 +60,9 @@ double Vec::axis(int index) const {
 }
 
 Shape Shape::box(Vec halfExtent) {
+    if (!isFinite(halfExtent)) {
+        throw std::invalid_argument("non-finite half extent");
+    }
     if (halfExtent.x < 0 || halfExtent.y < 0 || halfExtent.z < 0) {
         throw std::invalid_argument("negative half extent");
     }
@@ -67,6 +70,9 @@ Shape Shape::box(Vec halfExtent) {
 }
 
 Shape Shape::capsule(Vec start, Vec end, double radius) {
+    if (!isFinite(start) || !isFinite(end)) {
+        throw std::invalid_argument("non-finite capsule endpoints");
+    }
     if (!std::isfinite(radius) || radius < 0) {
         throw std::invalid_argument("invalid capsule radius");
     }
@@ -76,6 +82,11 @@ Shape Shape::capsule(Vec start, Vec end, double radius) {
 Shape Shape::hull(std::vector<Vec> vertices) {
     if (vertices.empty()) {
         throw std::invalid_argument("empty hull");
+    }
+    for (const Vec& vertex : vertices) {
+        if (!isFinite(vertex)) {
+            throw std::invalid_argument("non-finite hull vertex");
+        }
     }
     return {Kind::hull, {}, {}, 0, std::move(vertices)};
 }
@@ -88,6 +99,9 @@ static double corner(double extent, double component) {
 }
 
 Vec Shape::support(Vec direction) const {
+    if (!isFinite(direction)) {
+        throw std::invalid_argument("non-finite direction");
+    }
     if (kind == Kind::box) {
         return {corner(first.x, direction.x), corner(first.y, direction.y), corner(first.z, direction.z)};
     }
@@ -100,6 +114,9 @@ Vec Shape::support(Vec direction) const {
             return endpoint;
         }
         return endpoint + direction.unit() * thickness;
+    }
+    if (points.empty()) {
+        throw std::invalid_argument("empty hull");
     }
     Vec best = points.front();
     double bestProjection = best.dot(direction);
@@ -264,12 +281,30 @@ static bool contains(const std::vector<Vec>& vertices, Vec point) {
     });
 }
 
+static Vec sampleSupport(const Support& support, Vec direction) {
+    Vec point = support(direction);
+    if (!isFinite(point)) {
+        throw std::invalid_argument("non-finite support point");
+    }
+    return point;
+}
+
+static void validateMotion(const Motion& motion) {
+    if (!isFinite(motion.origin) || !isFinite(motion.velocity) || !isFinite(motion.axis)
+            || !std::isfinite(motion.angle) || !std::isfinite(motion.angularSpeed)) {
+        throw std::invalid_argument("non-finite motion");
+    }
+}
+
 GjkResult distance(const Support& support, double tolerance) {
+    if (!support) {
+        throw std::invalid_argument("null support");
+    }
     if (!(tolerance > 0) || !std::isfinite(tolerance)) {
         throw std::invalid_argument("invalid distance tolerance");
     }
     constexpr int maxIterations = 64;
-    std::vector<Vec> candidates{support(axisX)};
+    std::vector<Vec> candidates{sampleSupport(support, axisX)};
     std::vector<Vec> visited(candidates);
     double previousDistance = infinity;
     double bestLower = 0;
@@ -281,7 +316,7 @@ GjkResult distance(const Support& support, double tolerance) {
             return {GjkState::nearOrIntersecting, upper, 0, {}, std::move(projected.feature), iteration};
         }
         Vec normal = projected.point * (1 / upper);
-        Vec next = support(normal * -1);
+        Vec next = sampleSupport(support, normal * -1);
         double gap = normal.dot(next);
         if (gap > bestLower) {
             bestLower = gap;
@@ -304,6 +339,8 @@ GjkResult distance(const Support& support, double tolerance) {
 
 CcdResult firstContact(const Motion& first, const Motion& second, double duration,
                        double clearance, double distanceTolerance) {
+    validateMotion(first);
+    validateMotion(second);
     if (!std::isfinite(duration) || duration < 0 || !std::isfinite(clearance)
             || !std::isfinite(distanceTolerance) || !(clearance > distanceTolerance)
             || !(distanceTolerance > 0)) {

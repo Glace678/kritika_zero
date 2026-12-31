@@ -152,14 +152,34 @@ public final class StagePracticeControl {
     room.skillCooldownReadyMs.clear();
     room.modifiers.clear();
     StageCombatCoordinator.clearBlessings(room);
+    restorePracticePlayerVitals(room, actor);
     restorePracticeMonsters(room, actor);
     return true;
+  }
+
+  private static void restorePracticePlayerVitals(StageCombatState room, Session actor) {
+    Map<String, Double> stats = actor.actorStatusValues();
+    if (stats == null || stats.isEmpty()) {
+      return;
+    }
+    double maxHp = stats.getOrDefault("MaxHp", 0.0);
+    if (Double.isFinite(maxHp) && maxHp > 0.0) {
+      actor.combatPlayerHp(maxHp);
+    }
+    double maxMp = stats.getOrDefault("MaxMp", 0.0);
+    if (Double.isFinite(maxMp) && maxMp > 0.0) {
+      room.casts.syncAuthoritativeMp(actor, maxMp);
+    }
   }
 
   private static void restorePracticeMonsters(StageCombatState room, Session actor) {
     Set<Integer> serials = new HashSet<>(room.roster.namesBySerial.keySet());
     serials.addAll(room.roster.opponents.keySet());
+    int playerSerial = actor.playerSerial();
     for (int serial : serials) {
+      if (serial == playerSerial) {
+        continue;
+      }
       double maxHp = room.monsterHealth.maximum(serial);
       StageMonsterRoster.Opponent opponent = room.roster.opponents.get(serial);
       if ((!Double.isFinite(maxHp) || maxHp <= 0.0) && opponent != null) {
@@ -169,6 +189,11 @@ public final class StagePracticeControl {
       if (Double.isFinite(maxHp) && maxHp > 0.0) {
         room.monsterHealth.setRemaining(serial, maxHp);
         actor.combatMonsterHp(serial, maxHp);
+      }
+      room.roster.destroyed.remove(serial);
+      if (opponent != null
+          || room.sectors.classified.get(serial) == NpcClassifier.Kind.HOSTILE) {
+        room.sectors.alive.put(serial, Boolean.TRUE);
       }
       if (opponent != null) {
         room.toughness.register(serial, opponent.npcId(), opponent.stats());

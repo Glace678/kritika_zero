@@ -35,6 +35,9 @@ final class StageTowerSession {
   void configureEntryTower(Session owner, org.jfzr.combat.ChaosTower route) {
     StageCombatCoordinator.requireLiveRoomOwner(room, owner);
     if (room.detached || route != null || hasTower()) {
+      if (route != null) {
+        route.bindOwnerDifficulty(owner);
+      }
       room.tower(route);
       if (route != null) {
         ownerSession = owner;
@@ -79,9 +82,10 @@ final class StageTowerSession {
       clientSession.clearedSectors().add(org.jfzr.combat.ChaosTower.ID + "/Floor" + current.number());
     }
     current.markFloorCleared(System.currentTimeMillis());
-    current.syncSnapshot(clientSession, org.jfzr.combat.ChaosTower.SYNC_CLEAR);
     if (current.last()) {
       room.settlement.publish();
+    } else {
+      current.syncSnapshot(clientSession, org.jfzr.combat.ChaosTower.SYNC_CLEAR);
     }
 
     return true;

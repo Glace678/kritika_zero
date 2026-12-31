@@ -96,12 +96,30 @@ public final class StarEngraveRuleCatalog {
     }
   }
 
-  public record RuleSet(int maxLevel, Map<Integer, LevelRule> levels) {
+  public record RuleSet(
+      int maxLevel,
+      Map<Integer, LevelRule> levels,
+      Map<Integer, Map<String, Float>> statusBonusesByLevel) {
+    public RuleSet(int maxLevel, Map<Integer, LevelRule> levels) {
+      this(maxLevel, levels, Map.of());
+    }
+
     public RuleSet {
       if (maxLevel <= 0 || levels == null || levels.isEmpty()) {
         throw new IllegalArgumentException("Invalid StarEngrave rule set");
       }
       levels = Collections.unmodifiableMap(new LinkedHashMap<>(levels));
+      if (statusBonusesByLevel == null || statusBonusesByLevel.isEmpty()) {
+        statusBonusesByLevel = Map.of();
+      } else {
+        Map<Integer, Map<String, Float>> copied = new LinkedHashMap<>();
+        for (Map.Entry<Integer, Map<String, Float>> entry : statusBonusesByLevel.entrySet()) {
+          if (entry.getKey() != null && entry.getValue() != null && !entry.getValue().isEmpty()) {
+            copied.put(entry.getKey(), Collections.unmodifiableMap(new LinkedHashMap<>(entry.getValue())));
+          }
+        }
+        statusBonusesByLevel = Collections.unmodifiableMap(copied);
+      }
     }
 
     public Optional<LevelRule> ruleForLevel(int currentLevel) {
@@ -109,6 +127,13 @@ public final class StarEngraveRuleCatalog {
         return Optional.empty();
       }
       return Optional.ofNullable(levels.get(currentLevel));
+    }
+
+    public Map<String, Float> statusBonusesForLevel(int starLevel) {
+      if (starLevel <= 0) {
+        return Map.of();
+      }
+      return statusBonusesByLevel.getOrDefault(starLevel, Map.of());
     }
   }
 
@@ -232,7 +257,63 @@ public final class StarEngraveRuleCatalog {
     if (maxLevel <= highestLevel) {
       return Optional.empty();
     }
-    return Optional.of(new RuleSet(maxLevel, levels));
+    Map<Integer, Map<String, Float>> levelBonuses = parseLevelStatusBonuses(scope, levelNodes);
+    return Optional.of(new RuleSet(maxLevel, levels, levelBonuses));
+  }
+
+  private static Map<Integer, Map<String, Float>> parseLevelStatusBonuses(
+      Element scope, List<Element> levelNodes) {
+    Map<Integer, Map<String, Float>> bonusesByLevel = new LinkedHashMap<>();
+    for (Element node : levelNodes) {
+      int level = readRequiredInt(node, "StarLevel", "Level");
+      Map<String, Float> parsed = parseStatusElements(node);
+      if (!parsed.isEmpty()) {
+        bonusesByLevel.put(level, parsed);
+      }
+    }
+    Element bonusContainer = findChild(scope, "StatusBonuses");
+    if (bonusContainer != null) {
+      for (Element child : childElements(bonusContainer)) {
+        String lvlRaw = readValue(child, "StarLevel", "Level");
+        if (!lvlRaw.isEmpty()) {
+          int level = Integer.parseInt(lvlRaw);
+          Map<String, Float> parsed = parseStatusElements(child);
+          if (!parsed.isEmpty()) {
+            bonusesByLevel.put(level, parsed);
+          }
+        }
+      }
+    }
+    return bonusesByLevel;
+  }
+
+  private static Map<String, Float> parseStatusElements(Element parent) {
+    Map<String, Float> out = new LinkedHashMap<>();
+    for (Element child : childElements(parent)) {
+      String tag = child.getTagName();
+      if ("Status".equals(tag)) {
+        putFiniteStatus(out, readValue(child, "Key", "StatusKey"), readValue(child, "Value", "StatusValue"));
+      } else if ("Statuses".equals(tag) || "StatusBonuses".equals(tag)) {
+        for (Element item : childElements(child)) {
+          putFiniteStatus(out, readValue(item, "Key", "StatusKey"), readValue(item, "Value", "StatusValue"));
+        }
+      }
+    }
+    return out;
+  }
+
+  private static void putFiniteStatus(Map<String, Float> out, String key, String rawValue) {
+    if (key == null || key.isEmpty() || rawValue == null || rawValue.isEmpty()) {
+      return;
+    }
+    try {
+      float parsed = Float.parseFloat(rawValue);
+      if (Float.isFinite(parsed)) {
+        out.merge(key, parsed, Float::sum);
+      }
+    } catch (NumberFormatException ignored) {
+      // ignore unparseable optional status value
+    }
   }
 
   private static List<Element> collectLevelElements(Element scope) {

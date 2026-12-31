@@ -276,11 +276,57 @@ public final class AoiStaleCleanupRegression {
     }
   }
 
+  private static void spatialScenesCrossTownEviction() {
+    SessionManager registry = new SessionManager();
+    SpatialAoiGrid.Scenes scenes = new SpatialAoiGrid.Scenes();
+    List<Session> all = new ArrayList<>();
+    try {
+      Session viewer = villageSession(registry, 1, 10f, 2f, 10f);
+      Session stayPeer = villageSession(registry, 2, 20f, 2f, 10f);
+      Session townSwitcher = villageSession(registry, 3, 30f, 2f, 10f);
+      Session sectorSwitcher = villageSession(registry, 4, 40f, 2f, 10f);
+      Session farTownSwitcher = villageSession(registry, 5, 1000f, 2f, 1000f);
+      all.add(viewer);
+      all.add(stayPeer);
+      all.add(townSwitcher);
+      all.add(sectorSwitcher);
+      all.add(farTownSwitcher);
+      for (Session s : all) {
+        scenes.update(s);
+      }
+      require(scenes.size() == 5, "expected initial grid size 5, got " + scenes.size());
+
+      townSwitcher.currentStage("TownB");
+      sectorSwitcher.combatSector("Market");
+      farTownSwitcher.currentStage("TownB");
+
+      Collection<Session> first = scenes.candidates(viewer, registry);
+      require(
+          first.size() == 1 && first.contains(stayPeer),
+          "candidates must exclude peers whose town or combatSector changed, got " + first.size());
+      require(
+          scenes.size() == 3,
+          "same-cell cross-town and cross-sector peers must be evicted immediately (size=3), got "
+              + scenes.size());
+
+      for (int call = 2; call <= 64; call++) {
+        Collection<Session> peers = scenes.candidates(viewer, registry);
+        require(peers.size() == 1 && peers.contains(stayPeer), "expected only stayPeer on call " + call);
+      }
+      require(
+          scenes.size() == 2,
+          "periodic sweep must evict far-cell cross-town peer (size=2), got " + scenes.size());
+    } finally {
+      closeChannels(all);
+    }
+  }
+
   public static void main(String[] args) {
     reclaimAfter512StaleLeave();
     multiRoundStaleChurn();
     active512CapacityProtection();
     spatialScenesReadAndPeriodicSweep();
-    System.out.println("PASS: AoiStaleCleanupRegression (512 reclaim + 3x256 churn + 512 active guard + Scenes sweep)");
+    spatialScenesCrossTownEviction();
+    System.out.println("PASS: AoiStaleCleanupRegression (512 reclaim + 3x256 churn + 512 active guard + Scenes sweep + cross-town eviction)");
   }
 }

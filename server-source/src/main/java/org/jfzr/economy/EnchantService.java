@@ -26,6 +26,7 @@ import org.jfzr.util.InventoryTabIndex;
 /** Persistent enchant service backed by SQLite character_item_enchants. */
 public final class EnchantService {
   public static final int MAX_ENCHANT_SLOTS = 4;
+  private static final int ALLOWED_EQUIP_ENCHANT_SLOTS = 1;
 
   private static final Set<String> AVATAR_ONLY_PARTS =
       Set.of("AVATAR", "COSTUME", "AVATAR_WEAPON", "AVATAR_HEAD", "AVATAR_UPPER",
@@ -179,6 +180,7 @@ public final class EnchantService {
         characterId, targetTab, targetSlot, worn, scrollTab, scrollSlot, enchantSlot, rng);
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
+      EconomyTransaction.requireActiveCharacter(conn, characterId);
       TargetRef target = resolveTargetRef(conn, characterId, targetTab, targetSlot, worn);
       long scrollId = resolveBagInventoryId(conn, characterId, scrollTab, scrollSlot, "Enchant scroll");
       if (target.inventoryId() == scrollId) {
@@ -208,7 +210,7 @@ public final class EnchantService {
         || scrollTab < 0 || scrollTab >= InventoryTabIndex.TAB_COUNT) {
       throw new IllegalArgumentException("Invalid enchant inventory tab");
     }
-    if (enchantSlot < 0 || enchantSlot >= MAX_ENCHANT_SLOTS) {
+    if (enchantSlot < 0 || enchantSlot >= ALLOWED_EQUIP_ENCHANT_SLOTS) {
       throw new IllegalArgumentException("Invalid enchant slot index: " + enchantSlot);
     }
     if (!worn && targetTab == scrollTab && targetSlot == scrollSlot) {
@@ -230,7 +232,7 @@ public final class EnchantService {
     String sql =
         "SELECT v.id, m.slot FROM character_inventory v "
             + "JOIN character_equipment e ON e.character_id=v.character_id AND e.instance_id=v.id "
-            + "JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab='BASIC' "
+            + "JOIN equipment_slot_map m ON m.slot=e.slot AND m.enabled=1 AND m.equip_tab IN ('BASIC', 'AVATAR') "
             + "WHERE v.character_id=? AND m.tab_index=? AND m.slot_index=? AND v.equipped=1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
@@ -291,7 +293,9 @@ public final class EnchantService {
       return List.of();
     }
     try (Connection conn = db.open()) {
-      ensureSchema(conn);
+      if (!TradeModels.tableExists(conn, "character_item_enchants")) {
+        return List.of();
+      }
       return EnchantWireQueries.loadEnchants(conn, characterId, targetInventoryId);
     }
   }
@@ -320,7 +324,7 @@ public final class EnchantService {
     if (characterId <= 0 || targetId <= 0 || scrollId <= 0 || targetId == scrollId) {
       throw new IllegalArgumentException("Invalid enchant item identifiers");
     }
-    if (slotIndex < 0 || slotIndex >= MAX_ENCHANT_SLOTS || rng == null) {
+    if (slotIndex < 0 || slotIndex >= ALLOWED_EQUIP_ENCHANT_SLOTS || rng == null) {
       throw new IllegalArgumentException("Invalid enchant slot index: " + slotIndex);
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
@@ -342,7 +346,9 @@ public final class EnchantService {
         EnchantSdbResolver.resolve(
             conn, scroll.itemId(), scroll.paramsKey(), scroll.paramsVal(),
             scroll.statusKey(), scroll.statusVal(), resourceRoot);
-    validateCompatibility(target, scroll, spec);
+    validateCompatibility(conn, characterId, target, scroll, spec, slotIndex);
+    ensureNotMarketEscrowed(conn, target.id());
+    ensureNoCrossSlotDuplicate(conn, target.id(), slotIndex, spec);
     String previous = findExistingEnchantId(conn, target.id(), slotIndex);
     if (requireExisting && previous == null) {
       throw new IllegalArgumentException("No existing enchant to replace at slot " + slotIndex);
@@ -360,10 +366,21 @@ public final class EnchantService {
     return new ApplyResult(entry, previous, scroll.id(), remaining, target.equipped());
   }
 
+  private static int allowedEnchantSlots(EnchantWireQueries.ItemSnap target) {
+    return ALLOWED_EQUIP_ENCHANT_SLOTS;
+  }
+
   private static void validateCompatibility(
+      Connection conn,
+      long characterId,
       EnchantWireQueries.ItemSnap target,
       EnchantWireQueries.ItemSnap scroll,
-      EnchantSdbResolver.EnchantSpec spec) {
+      EnchantSdbResolver.EnchantSpec spec,
+      int slotIndex)
+      throws SQLException {
+    if (slotIndex < 0 || slotIndex >= allowedEnchantSlots(target)) {
+      throw new IllegalArgumentException("Invalid enchant slot index: " + slotIndex);
+    }
     if (target.stackCount() != 1) {
       throw new IllegalArgumentException("Enchant target must be a single equipment instance");
     }
@@ -396,6 +413,53 @@ public final class EnchantService {
       throw new IllegalArgumentException(
           "Enchant scroll " + scroll.itemId() + " incompatible with part: " + target.equipPart());
     }
+    if (isUnidentifiedTarget(target)) {
+      throw new IllegalArgumentException(
+          "Cannot enchant unidentified equipment: " + target.itemId());
+    }
+    validateScrollLimits(conn, characterId, target, scroll);
+  }
+
+  private static boolean isUnidentifiedTarget(EnchantWireQueries.ItemSnap target) {
+    String identifiedFlag = target.equipIdentified() == null ? "" : target.equipIdentified().trim();
+    boolean requiresIdentify =
+        "false".equalsIgnoreCase(identifiedFlag) || "0".equals(identifiedFlag);
+    if (!requiresIdentify) {
+      return false;
+    }
+    String optionChoice = target.optionChoice();
+    return optionChoice == null || optionChoice.isBlank();
+  }
+
+  private static void validateScrollLimits(
+      Connection conn,
+      long characterId,
+      EnchantWireQueries.ItemSnap target,
+      EnchantWireQueries.ItemSnap scroll)
+      throws SQLException {
+    var gradeRange = EquipmentIdentificationValues.parseLimitRange(scroll.targetLimitGrade());
+    if (!EquipmentIdentificationValues.isUnlimited(gradeRange)
+        && !gradeRange.has(EquipmentIdentificationValues.gradeRank(target.grade()))) {
+      throw new IllegalArgumentException(
+          "Enchant target grade " + target.grade()
+              + " out of scroll limit " + scroll.targetLimitGrade());
+    }
+    var itemLevelRange =
+        EquipmentIdentificationValues.parseLimitRange(scroll.targetLimitItemLevel());
+    if (!EquipmentIdentificationValues.isUnlimited(itemLevelRange)
+        && !itemLevelRange.has(target.level())) {
+      throw new IllegalArgumentException(
+          "Enchant target item level " + target.level()
+              + " out of scroll limit " + scroll.targetLimitItemLevel());
+    }
+    var charLevelRange = EquipmentIdentificationValues.parseLimitRange(scroll.limitLevel());
+    if (!EquipmentIdentificationValues.isUnlimited(charLevelRange)) {
+      Integer charLevel = EnchantWireQueries.readCharacterLevel(conn, characterId);
+      if (charLevel != null && !charLevelRange.has(charLevel)) {
+        throw new IllegalArgumentException(
+            "Character level " + charLevel + " out of scroll limit " + scroll.limitLevel());
+      }
+    }
   }
 
   private static String findExistingEnchantId(Connection conn, long inventoryId, int slotIndex)
@@ -408,6 +472,51 @@ public final class EnchantService {
         return rs.next() ? rs.getString(1) : null;
       }
     }
+  }
+
+  private static void ensureNotMarketEscrowed(Connection conn, long inventoryId)
+      throws SQLException {
+    String sql =
+        "SELECT 1 FROM character_item_enchants WHERE inventory_id=? AND market_product_id!=0 LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, inventoryId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          throw new IllegalStateException("Item is market-escrowed and read-only: " + inventoryId);
+        }
+      }
+    }
+  }
+
+  private static void ensureNoCrossSlotDuplicate(
+      Connection conn, long inventoryId, int slotIndex, EnchantSdbResolver.EnchantSpec spec)
+      throws SQLException {
+    String sql =
+        "SELECT slot_index, enchant_id, stat_key FROM character_item_enchants "
+            + "WHERE inventory_id=? AND slot_index<>?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, inventoryId);
+      ps.setInt(2, slotIndex);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          if (isDuplicateEnchant(rs.getString(2), rs.getString(3), spec)) {
+            throw new IllegalArgumentException(
+                "Duplicate enchant across slots on item " + inventoryId
+                    + " (conflicts with slot " + rs.getInt(1) + ")");
+          }
+        }
+      }
+    }
+  }
+
+  private static boolean isDuplicateEnchant(
+      String existingEnchantId, String existingStatKey, EnchantSdbResolver.EnchantSpec spec) {
+    return equalsIgnoreCaseNonBlank(existingEnchantId, spec.enchantId())
+        || equalsIgnoreCaseNonBlank(existingStatKey, spec.statKey());
+  }
+
+  private static boolean equalsIgnoreCaseNonBlank(String a, String b) {
+    return a != null && b != null && !a.isBlank() && !b.isBlank() && a.equalsIgnoreCase(b);
   }
 
   private static int consumeScroll(Connection conn, long characterId, long scrollId, int stackCount)
@@ -460,6 +569,7 @@ public final class EnchantService {
 
   private static boolean deleteOwnedEnchant(Connection conn, long characterId, long inventoryId, int slotIndex)
       throws SQLException {
+    EconomyTransaction.requireActiveCharacter(conn, characterId);
     String sql =
         "DELETE FROM character_item_enchants "
             + "WHERE character_id=? AND inventory_id=? AND slot_index=? AND market_product_id=0";

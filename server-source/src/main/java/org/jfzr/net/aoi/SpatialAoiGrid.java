@@ -13,6 +13,10 @@ import org.jfzr.session.*;
  * Per-instance identity is part of the key. Unknown or stale positions never create a new audience.
  */
 public final class SpatialAoiGrid<T> {
+  public static final int MAX_CELL_RADIUS = 16;
+  private static final double MAX_HYSTERESIS_MARGIN = 2.0;
+  private static final double HYSTERESIS_RATIO = 0.1;
+
   private record Space(String region, Object room) {}
 
   private record Loc(Space space, int x, int z, long cellKey) {}
@@ -20,6 +24,8 @@ public final class SpatialAoiGrid<T> {
   private final Map<Space, Map<Long, LinkedHashSet<T>>> spaces = new HashMap<>();
   private final Map<T, Loc> location = new HashMap<>();
   private final double width;
+  private final double hysteresisMargin;
+  private long cellChanges;
 
   public SpatialAoiGrid(double width) {
     if (!(width >= 1 && width <= 2048)) {
@@ -27,31 +33,55 @@ public final class SpatialAoiGrid<T> {
     }
 
     this.width = width;
+    this.hysteresisMargin = Math.min(MAX_HYSTERESIS_MARGIN, width * HYSTERESIS_RATIO);
+  }
+
+  public double hysteresisMargin() {
+    return hysteresisMargin;
+  }
+
+  public synchronized long cellChanges() {
+    return cellChanges;
   }
 
   private static long pack(int x, int z) {
     return ((long) x << 32) | Integer.toUnsignedLong(z);
   }
 
+  private boolean withinHysteresis(Loc cur, double x, double z) {
+    double minX = cur.x * width - hysteresisMargin;
+    double maxX = (cur.x + 1) * width + hysteresisMargin;
+    double minZ = cur.z * width - hysteresisMargin;
+    double maxZ = (cur.z + 1) * width + hysteresisMargin;
+    return x >= minX && x < maxX && z >= minZ && z < maxZ;
+  }
+
   public synchronized void put(T id, String region, Object room, double x, double z) {
-    if (region == null || !Double.isFinite(x + z) || Math.abs(x) > 1e7 || Math.abs(z) > 1e7) {
+    if (region == null
+        || !Double.isFinite(x)
+        || !Double.isFinite(z)
+        || Math.abs(x) > 1e7
+        || Math.abs(z) > 1e7) {
       remove(id);
       return;
     }
-    int cx = (int) Math.floor(x / width), cz = (int) Math.floor(z / width);
-    long ck = pack(cx, cz);
     Loc cur = location.get(id);
-    if (cur != null
-        && cur.cellKey == ck
-        && cur.space.region.equals(region)
-        && Objects.equals(cur.space.room, room)) {
+    boolean sameSpace =
+        cur != null && cur.space.region.equals(region) && Objects.equals(cur.space.room, room);
+    if (sameSpace && withinHysteresis(cur, x, z)) {
+      return;
+    }
+    int cx = (int) Math.floor(x / width);
+    int cz = (int) Math.floor(z / width);
+    long ck = pack(cx, cz);
+    if (sameSpace && cur.cellKey == ck) {
       return;
     }
 
-    Space sp =
-        (cur != null && cur.space.region.equals(region) && Objects.equals(cur.space.room, room))
-            ? cur.space
-            : new Space(region, room);
+    Space sp = sameSpace ? cur.space : new Space(region, room);
+    if (cur != null) {
+      cellChanges++;
+    }
     remove(id);
     spaces
         .computeIfAbsent(sp, inputSpace -> new HashMap<>())
@@ -87,14 +117,19 @@ public final class SpatialAoiGrid<T> {
     return location.containsKey(id);
   }
 
+  public synchronized boolean matchesSpace(T id, String region, Object room) {
+    Loc cur = location.get(id);
+    return cur != null
+        && Objects.equals(cur.space.region, region)
+        && Objects.equals(cur.space.room, room);
+  }
+
   public synchronized List<T> nearby(T id) {
     return nearby(id, 1);
   }
 
   public synchronized List<T> nearby(T id, int cellRadius) {
-    if (cellRadius < 1) {
-      throw new IllegalArgumentException("cell radius");
-    }
+    int clampedRadius = Math.max(0, Math.min(cellRadius, MAX_CELL_RADIUS));
     Loc loc = location.get(id);
     if (loc == null) {
       return List.of();
@@ -107,8 +142,8 @@ public final class SpatialAoiGrid<T> {
 
     ArrayList<T> neighbours = new ArrayList<>(8);
     // Visit cells and peers in insertion order; observers depend on stable snapshots.
-    for (int x = loc.x - cellRadius; x <= loc.x + cellRadius; x++) {
-      for (int z = loc.z - cellRadius; z <= loc.z + cellRadius; z++) {
+    for (int x = loc.x - clampedRadius; x <= loc.x + clampedRadius; x++) {
+      for (int z = loc.z - clampedRadius; z <= loc.z + clampedRadius; z++) {
         var cell = grid.get(pack(x, z));
         if (cell == null) {
           continue;
@@ -153,6 +188,7 @@ public final class SpatialAoiGrid<T> {
     private final AtomicInteger queryCount = new AtomicInteger();
 
     private final double unitsPerMetre;
+    private final double maxWorldCoord;
 
     public Scenes() {
       this(VillagePositionStream.configuredUnitsPerMetre());
@@ -163,14 +199,29 @@ public final class SpatialAoiGrid<T> {
         throw new IllegalArgumentException("a positive world-units-per-metre scale is required");
       }
       this.unitsPerMetre = unitsPerMetre;
+      this.maxWorldCoord =
+          VillageMotionFields.MotionLimits.fromProperties(unitsPerMetre).maxWorldCoord();
     }
 
     public void update(Session clientSession) {
+      if (clientSession == null) {
+        return;
+      }
       float[] position = clientSession.scenePosition();
       if (position == null
-          || position.length < 3
           || clientSession.characterId() <= 0
-          || !clientSession.villageEntry()) {
+          || !clientSession.villageEntry()
+          || !VillageMotionFields.validPoint(position, maxWorldCoord)) {
+        grid.remove(clientSession);
+        return;
+      }
+      double mx = position[0] / unitsPerMetre;
+      double mz = position[2] / unitsPerMetre;
+      double maxMetres = maxWorldCoord / unitsPerMetre;
+      if (!Double.isFinite(mx)
+          || !Double.isFinite(mz)
+          || Math.abs(mx) > maxMetres
+          || Math.abs(mz) > maxMetres) {
         grid.remove(clientSession);
         return;
       }
@@ -178,8 +229,8 @@ public final class SpatialAoiGrid<T> {
           clientSession,
           clientSession.currentStage(),
           clientSession.combatSector(),
-          position[0] / unitsPerMetre,
-          position[2] / unitsPerMetre);
+          mx,
+          mz);
     }
 
     public void forget(Session clientSession) {
@@ -190,7 +241,7 @@ public final class SpatialAoiGrid<T> {
       return grid.size();
     }
 
-    private static boolean isLiveVillageSession(Session session, SessionManager manager) {
+    private boolean isLiveVillageSession(Session session, SessionManager manager) {
       return session != null
           && session.channel().isActive()
           && manager.get(session.id()) == session
@@ -198,7 +249,13 @@ public final class SpatialAoiGrid<T> {
           && session.villageEntry()
           && session.characterId() > 0
           && session.currentStage() != null
-          && !session.currentStage().isBlank();
+          && !session.currentStage().isBlank()
+          && grid.matchesSpace(session, session.currentStage(), session.combatSector());
+    }
+
+    private static boolean sameVillageSpace(Session first, Session second) {
+      return Objects.equals(first.currentStage(), second.currentStage())
+          && Objects.equals(first.combatSector(), second.combatSector());
     }
 
     public Collection<Session> candidates(Session clientSession, SessionManager manager) {
@@ -210,14 +267,19 @@ public final class SpatialAoiGrid<T> {
       List<Session> nearby = grid.nearby(clientSession);
       List<Session> live = new ArrayList<>(nearby.size());
       for (Session peer : nearby) {
-        if (isLiveVillageSession(peer, manager)) {
-          live.add(peer);
-        } else {
+        if (!isLiveVillageSession(peer, manager)) {
           grid.remove(peer);
+        } else if (!sameVillageSpace(peer, clientSession)) {
+          update(peer);
+        } else {
+          live.add(peer);
         }
       }
       if ((queryCount.incrementAndGet() & (SWEEP_INTERVAL - 1)) == 0) {
-        grid.removeIf(session -> !isLiveVillageSession(session, manager));
+        grid.removeIf(
+            session ->
+                !isLiveVillageSession(session, manager)
+                    || !grid.matchesSpace(session, session.currentStage(), session.combatSector()));
       }
       return live;
     }

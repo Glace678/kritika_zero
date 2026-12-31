@@ -133,7 +133,7 @@ public final class P12LuckyNumbersC11Regression {
     };
     for (int op : guarded) {
       ActionResult res = ContractAndLuckyService.handleLuckyOp(db, 101L, op, 7, now);
-      check(!res.accepted() && "event_expired".equals(res.reason()),
+      check(!res.accepted() && "unconfigured".equals(res.reason()),
           "unconfigured event rejects op=0x" + Integer.toHexString(op));
     }
   }
@@ -158,7 +158,7 @@ public final class P12LuckyNumbersC11Regression {
   private static void verifyChangeNumberAndDraws(Database db, long now) throws Exception {
     ActionResult change = ContractAndLuckyService.handleLuckyOp(
         db, 101L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 42, now);
-    check(change.accepted() && Integer.valueOf(42).equals(change.fields().get("Number")), "0x1D57 sets 42");
+    check(change.accepted() && Long.valueOf(42L).equals(change.fields().get("Number")), "0x1D57 sets 42");
     check(change.fields().get("LuckyNumbersRanks") instanceof ContainerPayload, "0x1D57 native ranks payload");
     Packet changeWire = P12BinaryWireCodec.encodeReply(
         P12BinaryWireCodec.route(ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER), change.fields());
@@ -174,6 +174,8 @@ public final class P12LuckyNumbersC11Regression {
     check(Boolean.TRUE.equals(draw.fields().get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "gold sync flag set");
     check(draw.fields().get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> items && !items.isEmpty(),
         "items sync list populated");
+    check(draw.fields().get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> invSlots && !invSlots.isEmpty(),
+        "removed token slots sync list populated");
     checkNonEmptyArray(draw.fields().get("Numbers"), "0xB48E Numbers non-empty");
     checkNonEmptyArray(draw.fields().get("LuckyNumbersHistroys"), "0xB48E LuckyNumbersHistroys non-empty");
     checkNonEmptyArray(draw.fields().get("LuckyNumbersRanks"), "0xB48E LuckyNumbersRanks non-empty");
@@ -189,7 +191,7 @@ public final class P12LuckyNumbersC11Regression {
     check(countItem(db, 101L, ContractAndLuckyService.DEFAULT_LANTERN_REWARD_ITEM_ID) == 1L,
         "lantern reward granted");
     check(readGold(db, 101L) > goldBeforeLantern, "lantern gold credited");
-    check(Integer.valueOf(1).equals(lantern.fields().get("LuckyCount")), "0x87E1 LuckyCount=1");
+    check(Long.valueOf(1L).equals(lantern.fields().get("LuckyCount")), "0x87E1 LuckyCount=1");
     checkNonEmptyArray(lantern.fields().get("SuccessCounts"), "0x87E1 SuccessCounts non-empty");
     checkNonEmptyArray(lantern.fields().get("DrawResults"), "0x87E1 DrawResults non-empty");
     checkNonEmptyArray(lantern.fields().get("Ranks"), "0x87E1 Ranks non-empty");
@@ -208,7 +210,8 @@ public final class P12LuckyNumbersC11Regression {
     check(Boolean.TRUE.equals(fix.fields().get("IsFixed")), "0xD2E4 IsFixed=true");
     check(Integer.valueOf(lockMask).equals(fix.fields().get("AffixLockMask")), "lock mask persisted=5");
     check(fix.fields().get("BoardInfo") instanceof Map<?, ?>, "0xD2E4 BoardInfo present");
-    check(((Number) fix.fields().get("UpdateTime")).longValue() > 0L, "0xD2E4 UpdateTime > 0");
+    check(((Number) fix.fields().get("UpdateTime")).longValue() >= 1_000_000_000_000_000L,
+        "0xD2E4 UpdateTime in microseconds");
     List<Integer> slotsBefore = (List<Integer>) fix.fields().get("AffixSlots");
     check(slotsBefore != null && slotsBefore.size() == 4, "4 affix slots initialized");
     Packet fixWire = P12BinaryWireCodec.encodeReply(
@@ -222,7 +225,9 @@ public final class P12LuckyNumbersC11Regression {
         "reroll token deducted");
     check(Boolean.TRUE.equals(reroll.fields().get("IsFixed")), "0xC562 preserves IsFixed=true");
     check(Integer.valueOf(lockMask).equals(reroll.fields().get("AffixLockMask")), "0xC562 preserves mask=5");
-    check(Integer.valueOf(1).equals(reroll.fields().get("RerollCount")), "0xC562 RerollCount=1");
+    check(Long.valueOf(1L).equals(reroll.fields().get("RerollCount")), "0xC562 RerollCount=1");
+    check(((Number) reroll.fields().get("UpdateTime")).longValue() >= 1_000_000_000_000_000L,
+        "0xC562 UpdateTime in microseconds");
     check(reroll.fields().get("BoardInfo") instanceof Map<?, ?>, "0xC562 BoardInfo present");
     checkNonEmptyMap(reroll.fields().get("BoardData"), "0xC562 BoardData non-empty");
     checkNonEmptyMap(reroll.fields().get("RewardData"), "0xC562 RewardData non-empty");
@@ -354,10 +359,9 @@ public final class P12LuckyNumbersC11Regression {
     ActionResult unsupported = ContractAndLuckyService.handlePacket(db, 101L, new Packet(0xFFFF, new byte[0]), now);
     check(!unsupported.accepted() && "unsupported".equals(unsupported.reason()), "unsupported opcode rejected");
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_config(round_id INTEGER PRIMARY KEY,"
-          + " min_number INTEGER, max_number INTEGER, draw_cost_gold INTEGER,"
-          + " fix_cost_gold INTEGER, active INTEGER)");
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(50, 1, 100, 100, 200, 1)");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config"
+          + "(round_id, min_number, max_number, draw_cost_gold, fix_cost_gold, active)"
+          + " VALUES(50, 1, 100, 100, 200, 1)");
     }
     byte[] argBody = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(77).array();
     ActionResult viaPacket = ContractAndLuckyService.handlePacket(

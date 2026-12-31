@@ -6,7 +6,9 @@
 package org.jfzr.physics.navigation;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.jfzr.physics.navigation.NavigationMesh.Edge;
 import org.jfzr.physics.navigation.NavigationMesh.Triangle;
@@ -21,9 +23,7 @@ public final class Funnel {
     }
 
     public static List<Point2> pull(List<Triangle> corridor, Point2 start, Point2 finish) {
-        if (corridor.isEmpty() || !corridor.getFirst().contains(start) || !corridor.getLast().contains(finish)) {
-            throw new IllegalArgumentException("Path endpoints are outside the corridor");
-        }
+        validateCorridor(corridor, start, finish);
         List<Portal> portals = new ArrayList<>(corridor.size() + 1);
         for (int index = 1; index < corridor.size(); index++) {
             portals.add(between(corridor.get(index - 1), corridor.get(index)));
@@ -32,9 +32,41 @@ public final class Funnel {
         return pullPortals(portals, start, finish);
     }
 
+    private static void validateCorridor(List<Triangle> corridor, Point2 start, Point2 finish) {
+        if (corridor == null || start == null || finish == null) {
+            throw new IllegalArgumentException("Funnel corridor and endpoints must not be null");
+        }
+        if (corridor.isEmpty()) {
+            throw new IllegalArgumentException("Path endpoints are outside the corridor");
+        }
+        Set<Set<Point2>> seen = HashSet.newHashSet(corridor.size());
+        for (Triangle face : corridor) {
+            if (face == null) {
+                throw new IllegalArgumentException("Funnel corridor must not contain null triangles");
+            }
+            if (!seen.add(faceKey(face))) {
+                throw new IllegalArgumentException("Funnel corridor must be simple without repeated triangles");
+            }
+        }
+        if (!corridor.getFirst().contains(start) || !corridor.getLast().contains(finish)) {
+            throw new IllegalArgumentException("Path endpoints are outside the corridor");
+        }
+    }
+
+    private static Set<Point2> faceKey(Triangle face) {
+        return Set.of(face.first(), face.second(), face.third());
+    }
+
     private static Portal between(Triangle previous, Triangle next) {
+        if (previous == null || next == null) {
+            throw new IllegalArgumentException("Corridor faces must not be null");
+        }
+        if (previous.equals(next) || faceKey(previous).equals(faceKey(next))) {
+            throw new IllegalArgumentException("Corridor faces must be distinct");
+        }
+        List<Edge> nextEdges = next.edges();
         for (Edge edge : previous.edges()) {
-            if (!next.edges().contains(edge)) {
+            if (!nextEdges.contains(edge)) {
                 continue;
             }
             int side = ExactPredicates.orient2d(edge.first(), edge.second(), previous.opposite(edge));

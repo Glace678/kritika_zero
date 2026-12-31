@@ -28,6 +28,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
 
 public final class AbilityLedger {
@@ -38,6 +39,7 @@ public final class AbilityLedger {
   public static final int EQUIP_ABILITY_INFO_TYPE_TAG =
       OpcodeHash.hash16("Apple::Protocol::FromServer::ActorSystem::EquipAbilities::EquipAbilityInfo");
   private static final String EFFECT_POINTS_PREFIX = "ability_points:";
+  private static final String EFFECT_POINTS_LIKE = "ability\\_points:%";
   private static final String CLAIM_KEY_PREFIX = "ability_point_claim:";
   private static final String EQUIP_SLOT_PREFIX = "ability_equip_slot:";
   private static final String EQUIP_SLOT_LIKE = "ability\\_equip\\_slot:%";
@@ -55,13 +57,14 @@ public final class AbilityLedger {
     String effectId = body.id();
     body.done();
     requireValidEffectId(effectId);
-    long ownerId = session.accountId();
-    require(characterId > 0 && ownerId > 0 && characterId == session.characterId(), "no actor");
+    requireSessionIdentity(session, characterId);
     Map<String, Object> receipt = dao.runAtomic(true, connection -> {
+      verifyCharacterOwner(connection, session, characterId);
       int maxLevel = resolveMaxAbilityLevel(connection, effectId);
-      int remaining = spend(connection, characterId, ownerId, effectId);
+      int remaining = spend(connection, characterId, effectId);
       int level = advance(connection, characterId, "ability:" + effectId, effectId, maxLevel);
       advance(connection, characterId, "ability_level", effectId, Integer.MAX_VALUE);
+      syncEquippedSlotLevel(connection, characterId, effectId, level, System.currentTimeMillis());
       return Map.of("EffectId", effectId, "Level", level, "AbilityPoint", remaining);
     });
     reply.putAll(receipt);
@@ -77,13 +80,15 @@ public final class AbilityLedger {
     require(claimKey != null && !claimKey.isBlank(), "blank claim key");
     String normalizedKey = claimKey.trim();
     require(normalizedKey.length() <= MAX_CLAIM_KEY_LENGTH, "claim key too long");
+    verifyActiveCharacter(conn, characterId);
 
+    int currentPool = readPoolPoints(conn, characterId);
     long nowMillis = System.currentTimeMillis();
     if (!recordPointClaim(conn, characterId, normalizedKey, delta, nowMillis)) {
-      return readPoolPoints(conn, characterId);
+      return currentPool;
     }
-    int currentPool = readPoolPoints(conn, characterId);
-    long totalEarned = (long) currentPool + readTotalAbilityLevels(conn, characterId);
+    long totalEarned = saturatingAdd(
+        readTotalSpendablePoints(conn, characterId), readTotalAbilityLevels(conn, characterId));
     long headroom = Math.max(0L, (long) maxPointsCap - totalEarned);
     int granted = (int) Math.min(delta, headroom);
     if (granted <= 0) {
@@ -95,10 +100,9 @@ public final class AbilityLedger {
   public static void equip(
       P12WaveStateDao dao, int characterId, Session session, Packet packet, Map<String, Object> reply) {
     TreeMap<Integer, String> requested = parseEquipRequest(packet);
-    long ownerId = session.accountId();
-    require(characterId > 0 && ownerId > 0 && characterId == session.characterId(), "no actor");
+    requireSessionIdentity(session, characterId);
     List<EquippedAbility> equipped = dao.runAtomic(true, connection ->
-        replaceEquippedSlots(connection, characterId, ownerId, requested));
+        replaceEquippedSlots(connection, session, characterId, requested));
     reply.put("Result", 0);
     reply.put("EquipAbilityInfos", encodeEquipInfos(equipped));
   }
@@ -112,12 +116,24 @@ public final class AbilityLedger {
 
   public static List<EquippedAbility> loadEquipped(Connection connection, int characterId)
       throws SQLException {
-    if (connection == null
-        || characterId <= 0
-        || !TradeModels.tableExists(connection, "p12_progression_state")) {
+    if (!hasProgressionState(connection, characterId)) {
       return List.of();
     }
     return readEquippedSlots(connection, characterId);
+  }
+
+  public static int loadPoolPoints(Connection connection, int characterId) throws SQLException {
+    if (!hasProgressionState(connection, characterId)) {
+      return 0;
+    }
+    return readPoolPoints(connection, characterId);
+  }
+
+  private static boolean hasProgressionState(Connection connection, int characterId)
+      throws SQLException {
+    return connection != null
+        && characterId > 0
+        && TradeModels.tableExists(connection, "p12_progression_state");
   }
 
   /**
@@ -153,6 +169,7 @@ public final class AbilityLedger {
     for (int index = 0; index < count; index++) {
       int slotIndex = body.number();
       String effectId = body.id();
+      requireValidEffectId(effectId);
       require(slotIndex >= 0 && slotIndex < MAX_EQUIP_SLOTS, "slot index out of bounds");
       require(requested.put(slotIndex, effectId) == null, "duplicate equip slot");
       require(seenEffects.add(effectId), "duplicate ability effect");
@@ -162,9 +179,9 @@ public final class AbilityLedger {
   }
 
   private static List<EquippedAbility> replaceEquippedSlots(
-      Connection connection, int characterId, long ownerId, TreeMap<Integer, String> requested)
+      Connection connection, Session session, int characterId, TreeMap<Integer, String> requested)
       throws SQLException {
-    verifyCharacterOwner(connection, characterId, ownerId);
+    verifyCharacterOwner(connection, session, characterId);
     List<EquippedAbility> resolved = new ArrayList<>(requested.size());
     for (Map.Entry<Integer, String> entry : requested.entrySet()) {
       int unlockedLevel = queryUnlockedLevel(connection, characterId, entry.getValue());
@@ -178,21 +195,32 @@ public final class AbilityLedger {
     return List.copyOf(resolved);
   }
 
-  private static void verifyCharacterOwner(Connection connection, int characterId, long accountId)
+  private static void requireSessionIdentity(Session session, int characterId) {
+    require(
+        session != null
+            && characterId > 0
+            && session.accountId() > 0L
+            && session.account() != null
+            && !session.account().isBlank()
+            && characterId == session.characterId(),
+        "no actor");
+  }
+
+  private static void verifyCharacterOwner(Connection connection, Session session, int characterId)
       throws SQLException {
-    String available = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_character'";
-    try (PreparedStatement statement = connection.prepareStatement(available);
-        ResultSet rows = statement.executeQuery()) {
-      require(rows.next(), "missing character directory");
-    }
-    String ownerSql = "SELECT 1 FROM game_character WHERE id=? AND account_id=?";
-    try (PreparedStatement statement = connection.prepareStatement(ownerSql)) {
-      statement.setInt(1, characterId);
-      statement.setLong(2, accountId);
-      try (ResultSet rows = statement.executeQuery()) {
-        require(rows.next(), "character not owned by session");
-      }
-    }
+    requireSessionIdentity(session, characterId);
+    CommunityIdentity actor = CommunityIdentity.owner(connection, session);
+    require(
+        actor.characterId() == characterId && actor.accountId() == session.accountId(),
+        "character not owned by session");
+  }
+
+  private static void verifyActiveCharacter(Connection connection, int characterId)
+      throws SQLException {
+    CommunityIdentity.requireDirectory(connection);
+    require(
+        CommunityIdentity.findByCharacterId(connection, characterId).isPresent(),
+        "character unavailable");
   }
 
   private static int queryUnlockedLevel(Connection connection, int characterId, String effectId)
@@ -244,12 +272,32 @@ public final class AbilityLedger {
     }
   }
 
+  private static void syncEquippedSlotLevel(
+      Connection connection, int characterId, String effectId, int level, long nowMillis)
+      throws SQLException {
+    String sql = "UPDATE p12_progression_state SET level_value=?, updated_at=? "
+        + "WHERE character_id=? AND state_key LIKE ? ESCAPE '\\' AND state_value=?";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, level);
+      statement.setLong(2, nowMillis);
+      statement.setInt(3, characterId);
+      statement.setString(4, EQUIP_SLOT_LIKE);
+      statement.setString(5, effectId);
+      statement.executeUpdate();
+    }
+  }
+
   private static List<EquippedAbility> readEquippedSlots(Connection connection, int characterId)
       throws SQLException {
     String sql = """
-        SELECT state_key, state_value, level_value FROM p12_progression_state
-        WHERE character_id=? AND state_key LIKE ? ESCAPE '\\'
-          AND typeof(level_value)='integer' AND level_value > 0
+        SELECT slot.state_key, slot.state_value,
+               CASE WHEN typeof(auth.level_value)='integer' THEN auth.level_value
+                    WHEN typeof(slot.level_value)='integer' THEN slot.level_value
+                    ELSE 0 END
+        FROM p12_progression_state slot
+        LEFT JOIN p12_progression_state auth
+          ON auth.character_id = slot.character_id AND auth.state_key = 'ability:' || slot.state_value
+        WHERE slot.character_id=? AND slot.state_key LIKE ? ESCAPE '\\'
         """;
     List<EquippedAbility> slots = new ArrayList<>();
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -259,8 +307,9 @@ public final class AbilityLedger {
         while (rows.next()) {
           int slotIndex = parseSlotIndex(rows.getString(1));
           String effectId = rows.getString(2);
-          if (slotIndex >= 0 && effectId != null && !effectId.isBlank()) {
-            slots.add(new EquippedAbility(slotIndex, effectId, rows.getInt(3)));
+          int level = rows.getInt(3);
+          if (slotIndex >= 0 && effectId != null && !effectId.isBlank() && level > 0) {
+            slots.add(new EquippedAbility(slotIndex, effectId, level));
           }
         }
       }
@@ -306,9 +355,8 @@ public final class AbilityLedger {
     return ContainerPayload.arrayOf(items, EQUIP_ABILITY_INFO_TYPE_TAG);
   }
 
-  private static int spend(Connection connection, int characterId, long accountId, String effectId)
+  private static int spend(Connection connection, int characterId, String effectId)
       throws SQLException {
-    verifyCharacterOwner(connection, characterId, accountId);
     long nowMillis = System.currentTimeMillis();
     Integer remaining =
         trySpend(connection, characterId, POINTS_POOL_KEY, POINTS_POOL_VALUE, nowMillis);
@@ -435,16 +483,44 @@ public final class AbilityLedger {
   }
 
   private static int readPoolPoints(Connection conn, int characterId) throws SQLException {
-    String sql = "SELECT level_value FROM p12_progression_state WHERE character_id=? "
-        + "AND state_key=? AND state_value=? AND typeof(level_value)='integer' AND level_value>0";
+    String sql = "SELECT state_value, typeof(level_value), level_value FROM p12_progression_state "
+        + "WHERE character_id=? AND state_key=?";
     try (PreparedStatement statement = conn.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, POINTS_POOL_KEY);
-      statement.setString(3, POINTS_POOL_VALUE);
       try (ResultSet rows = statement.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : 0;
+        if (!rows.next()) {
+          return 0;
+        }
+        String stateValue = rows.getString(1);
+        require("integer".equals(rows.getString(2)), "corrupted ability point pool");
+        long value = rows.getLong(3);
+        require(value >= 0L && value <= Integer.MAX_VALUE, "corrupted ability point pool");
+        return POINTS_POOL_VALUE.equals(stateValue) ? (int) value : 0;
       }
     }
+  }
+
+  private static long readTotalSpendablePoints(Connection conn, int characterId)
+      throws SQLException {
+    String sql = "SELECT COALESCE(SUM(level_value), 0) FROM p12_progression_state "
+        + "WHERE character_id=? AND (state_key=? OR state_key LIKE ? ESCAPE '\\') "
+        + "AND typeof(level_value)='integer' AND level_value>0";
+    try (PreparedStatement statement = conn.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, POINTS_POOL_KEY);
+      statement.setString(3, EFFECT_POINTS_LIKE);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long saturatingAdd(long left, long right) {
+    if (right > 0L && left > Long.MAX_VALUE - right) {
+      return Long.MAX_VALUE;
+    }
+    return left + right;
   }
 
   private static long readTotalAbilityLevels(Connection conn, int characterId) throws SQLException {
@@ -461,11 +537,16 @@ public final class AbilityLedger {
 
   private static int creditPoolPoints(
       Connection conn, int characterId, int granted, long nowMillis) throws SQLException {
+    require(granted > 0, "invalid ability point grant");
+    int currentPool = readPoolPoints(conn, characterId);
+    require((long) currentPool + granted <= Integer.MAX_VALUE, "ability point pool overflow");
     String sql = "INSERT INTO p12_progression_state"
         + "(character_id,state_key,state_value,level_value,updated_at) VALUES(?,?,?,?,?) "
         + "ON CONFLICT(character_id,state_key) DO UPDATE SET state_value=excluded.state_value,"
         + "level_value=CASE WHEN state_value=? THEN level_value+excluded.level_value "
-        + "ELSE excluded.level_value END, updated_at=excluded.updated_at RETURNING level_value";
+        + "ELSE excluded.level_value END, updated_at=excluded.updated_at "
+        + "WHERE typeof(level_value)='integer' AND level_value>=0 "
+        + "AND level_value<=2147483647-excluded.level_value RETURNING level_value";
     try (PreparedStatement statement = conn.prepareStatement(sql)) {
       statement.setInt(1, characterId);
       statement.setString(2, POINTS_POOL_KEY);

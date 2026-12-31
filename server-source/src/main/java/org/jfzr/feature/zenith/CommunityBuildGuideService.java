@@ -18,6 +18,7 @@ import org.jfzr.feature.zenith.guides.*;
 
 public final class CommunityBuildGuideService implements AutoCloseable {
   public static final int MAX_PAGE_SIZE = 50;
+  public static final int MAX_GUIDES_PER_ROLE = 50;
   private static final int APP = 0x50313847;
   private final StockBuildCatalog stock;
   private final Connection shelf;
@@ -130,17 +131,32 @@ public final class CommunityBuildGuideService implements AutoCloseable {
 
   private String put(String id, GuideDocument g) throws SQLException {
     String data = g.canonical();
-    AdminSupport.update(
-        shelf,
-        "INSERT INTO p18_community_builds(role,id,title,card,created) VALUES(?,?,?,?,unixepoch())"
-            + " ON CONFLICT(role,id) DO NOTHING",
-        g.role(),
-        id,
-        g.title(),
-        data);
-    require(
-        stored(g.role(), id).equals(data), "guide reference collision; no existing entry changed");
-    return id;
+    try (var tx = WriteTxn.withFiveSecondWait(shelf)) {
+      var existing = AdminSupport.rows(
+          shelf, "SELECT card FROM p18_community_builds WHERE role=? AND id=?", g.role(), id);
+      if (!existing.isEmpty()) {
+        require(data.equals(existing.get(0).get("card")),
+            "guide reference collision; no existing entry changed");
+        tx.commit();
+        return id;
+      }
+      if (!"stock".equals(id)) {
+        var cntRows = AdminSupport.rows(
+            shelf, "SELECT COUNT(*) AS cnt FROM p18_community_builds WHERE role=? AND id<>'stock'",
+            g.role());
+        int count = cntRows.isEmpty() ? 0 : ((Number) cntRows.get(0).get("cnt")).intValue();
+        require(count < MAX_GUIDES_PER_ROLE, "guide collection quota reached for role");
+      }
+      AdminSupport.update(
+          shelf,
+          "INSERT INTO p18_community_builds(role,id,title,card,created) VALUES(?,?,?,?,unixepoch())"
+              + " ON CONFLICT(role,id) DO NOTHING",
+          g.role(), id, g.title(), data);
+      require(stored(g.role(), id).equals(data),
+          "guide reference collision; no existing entry changed");
+      tx.commit();
+      return id;
+    }
   }
 
   private static String id(String canonical) {
@@ -220,23 +236,20 @@ public final class CommunityBuildGuideService implements AutoCloseable {
     requireRole(role);
     try (var tx = WriteTxn.withFiveSecondWait(shelf)) {
       stored(role, id);
-      AdminSupport.update(
-          shelf,
-          "UPDATE p18_community_builds SET liked=? WHERE role=? AND id=?",
-          liked ? 1 : 0,
-          role,
-          id);
-      if (liked) {
+      if (liked && countReactions("p18_build_likes", role, id) == 0) {
         AdminSupport.update(
             shelf,
             "INSERT OR IGNORE INTO p18_build_likes(role,id,actor_id,created_at_ms)"
                 + " VALUES(?,?,0,unixepoch()*1000)",
-            role,
-            id);
-      } else {
+            role, id);
+      } else if (!liked) {
         AdminSupport.update(
             shelf, "DELETE FROM p18_build_likes WHERE role=? AND id=? AND actor_id=0", role, id);
       }
+      int likeCount = countReactions("p18_build_likes", role, id);
+      AdminSupport.update(
+          shelf, "UPDATE p18_community_builds SET liked=? WHERE role=? AND id=?",
+          likeCount, role, id);
       tx.commit();
       return liked;
     }
@@ -257,25 +270,29 @@ public final class CommunityBuildGuideService implements AutoCloseable {
       throws SQLException {
     requireRole(role);
     require(actorId > 0 && nowMs >= 0, "positive actorId and non-negative timestamp required");
+    boolean isLikes = "p18_build_likes".equals(table);
     try (var tx = WriteTxn.withFiveSecondWait(shelf)) {
       stored(role, id);
+      if (isLikes) {
+        AdminSupport.update(
+            shelf, "DELETE FROM p18_build_likes WHERE role=? AND id=? AND actor_id=0", role, id);
+      }
       if (active) {
         AdminSupport.update(
             shelf,
             "INSERT OR IGNORE INTO " + table + "(role,id,actor_id,created_at_ms) VALUES(?,?,?,?)",
-            role,
-            id,
-            actorId,
-            nowMs);
+            role, id, actorId, nowMs);
       } else {
         AdminSupport.update(
-            shelf,
-            "DELETE FROM " + table + " WHERE role=? AND id=? AND actor_id=?",
-            role,
-            id,
-            actorId);
+            shelf, "DELETE FROM " + table + " WHERE role=? AND id=? AND actor_id=?",
+            role, id, actorId);
       }
       var summary = readReactionSummary(role, id, actorId);
+      if (isLikes) {
+        AdminSupport.update(
+            shelf, "UPDATE p18_community_builds SET liked=? WHERE role=? AND id=?",
+            summary.likeCount(), role, id);
+      }
       tx.commit();
       return summary;
     }
@@ -298,9 +315,9 @@ public final class CommunityBuildGuideService implements AutoCloseable {
   }
 
   private int countReactions(String table, String role, String id) throws SQLException {
-    var rows =
-        AdminSupport.rows(
-            shelf, "SELECT COUNT(*) AS cnt FROM " + table + " WHERE role=? AND id=?", role, id);
+    var rows = AdminSupport.rows(
+        shelf, "SELECT COUNT(DISTINCT actor_id) AS cnt FROM " + table + " WHERE role=? AND id=?",
+        role, id);
     return rows.isEmpty() ? 0 : ((Number) rows.get(0).get("cnt")).intValue();
   }
 
@@ -318,22 +335,22 @@ public final class CommunityBuildGuideService implements AutoCloseable {
 
   private static final String BUILD_LIST_SELECT =
       "SELECT b.id,b.title,"
-          + "MAX(b.liked,COALESCE(lc.cnt,0)) AS like_count,"
-          + "MAX(b.liked,COALESCE(lc.cnt,0)) AS liked,"
+          + "COALESCE(lc.cnt,0) AS like_count,"
+          + "COALESCE(lc.cnt,0) AS liked,"
           + "b.id=? AS pinned "
           + "FROM p18_community_builds b "
-          + "LEFT JOIN (SELECT role,id,COUNT(*) AS cnt FROM p18_build_likes "
+          + "LEFT JOIN (SELECT role,id,COUNT(DISTINCT actor_id) AS cnt FROM p18_build_likes "
           + "WHERE role=? GROUP BY role,id) lc ON lc.role=b.role AND lc.id=b.id "
           + "WHERE b.role=? ORDER BY pinned DESC,like_count DESC,b.title,b.id";
 
   private static final String FAVORITE_LIST_SELECT =
       "SELECT b.id,b.title,"
-          + "MAX(b.liked,COALESCE(lc.cnt,0)) AS like_count,"
-          + "MAX(b.liked,COALESCE(lc.cnt,0)) AS liked,"
+          + "COALESCE(lc.cnt,0) AS like_count,"
+          + "COALESCE(lc.cnt,0) AS liked,"
           + "b.id=? AS pinned,f.created_at_ms AS favorited_at_ms "
           + "FROM p18_build_favorites f JOIN p18_community_builds b "
           + "ON f.role=b.role AND f.id=b.id "
-          + "LEFT JOIN (SELECT role,id,COUNT(*) AS cnt FROM p18_build_likes "
+          + "LEFT JOIN (SELECT role,id,COUNT(DISTINCT actor_id) AS cnt FROM p18_build_likes "
           + "WHERE role=? GROUP BY role,id) lc ON lc.role=b.role AND lc.id=b.id "
           + "WHERE f.role=? AND f.actor_id=? ORDER BY f.created_at_ms DESC,b.id ASC";
 

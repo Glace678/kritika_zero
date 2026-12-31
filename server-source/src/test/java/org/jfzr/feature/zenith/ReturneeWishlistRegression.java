@@ -131,9 +131,12 @@ public final class ReturneeWishlistRegression {
       check(svc.readStatus(conn, 701L).clears() == 2,
           "Persisted clears must remain 2 for same target");
 
-      var lowerThreshold = svc.setWishlist(conn, 701L, "Equip_A", 2, 250L);
-      check(lowerThreshold.clears() == 2 && lowerThreshold.guaranteedReady(),
-          "Lowering threshold on same target reflects real guaranteedReady=true");
+      checkThrows(IllegalArgumentException.class,
+          () -> svc.setWishlist(conn, 701L, "Equip_A", 2, 250L),
+          "Lowering threshold on same target must be rejected");
+      var afterReject = svc.readStatus(conn, 701L);
+      check(afterReject.clears() == 2 && afterReject.threshold() == 4 && !afterReject.guaranteedReady(),
+          "Rejected threshold downgrade must preserve clears=2 and threshold=4");
 
       var switched = svc.setWishlist(conn, 701L, "Equip_B", 4, 300L);
       check(switched.clears() == 0 && !switched.guaranteedReady(),

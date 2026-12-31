@@ -5,6 +5,11 @@
 
 package org.jfzr.party;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -17,7 +22,13 @@ import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import java.util.function.ToLongFunction;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.StageCombatPowerCalculator;
@@ -31,12 +42,14 @@ import org.jfzr.party.PartyModels.Status;
 import org.jfzr.party.PartyState.LeaderReconcile;
 import org.jfzr.party.PartyState.MutableMember;
 import org.jfzr.party.PartyState.MutableParty;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageEntryResourceTxn;
 import org.jfzr.world.stage.StageGraph;
 import org.jfzr.world.stage.StageReferences;
 import org.jfzr.world.stage.UniversalStageCatalog;
@@ -44,12 +57,28 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Live 17-op PartySystem runtime bridged to RoomInviteLobbyService and PartyDungeonSync. */
-public final class PartyRuntimeService {
+public final class PartyRuntimeService implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(PartyRuntimeService.class);
   public static final long DEFAULT_DISCONNECT_GRACE_MS = 120_000L;
+  public static final long DEFAULT_OFFLINE_LEADER_HANDOVER_MS = 0L;
 
   public record MemberMazeEligibility(long combatPower, int maxUnlockedStep) {
     public static final int UNLIMITED_STEP = Integer.MAX_VALUE;
+  }
+
+  public record EntryPrereqResult(boolean allowed, String reason) {
+    public static final EntryPrereqResult OK = new EntryPrereqResult(true, "");
+
+    public static EntryPrereqResult deny(String reason) {
+      String safe = (reason == null || reason.isBlank()) ? "ENTRY_PREREQ_FAILED" : reason;
+      return new EntryPrereqResult(false, safe);
+    }
+  }
+
+  @FunctionalInterface
+  public interface MemberEntryValidator {
+    EntryPrereqResult validate(
+        Session memberSession, String stageId, int stageHash, int difficulty, int parallelMazeStep);
   }
 
   public record RejoinResult(
@@ -74,11 +103,25 @@ public final class PartyRuntimeService {
     }
   }
 
+  private record ActiveRunDisconnectOutcome(
+      PartySnapshot graceSnap, PartyDungeonSync.RunTermination runTermination) {}
+
+  private record MazeAdvanceTask(int partySerial, String nextSector, long nowMs) {}
+
+  private record MazeSettleTask(int partySerial, boolean cleared, long nowMs) {}
+
   private final PartyState state;
   private final BiPredicate<Session, String> warpGateValidator;
   private final Function<Session, MemberMazeEligibility> memberEligibility;
+  private final MemberEntryValidator memberEntryValidator;
+  private final PartyMazeProgressStore mazeProgressStore;
+  private final PartyRunLifecycleObserver lifecycleObserver;
 
   public PartyRuntimeService(GameContext ctx) {
+    this(ctx, new PartyMazeProgressStore(ctx == null ? null : ctx.database()));
+  }
+
+  private PartyRuntimeService(GameContext ctx, PartyMazeProgressStore progressStore) {
     this(
         ctx.sessions(),
         ctx.roomInvites(),
@@ -88,11 +131,14 @@ public final class PartyRuntimeService {
         buildStageHashToId(ctx),
         extractMaze(ctx),
         buildStageGraphLookup(ctx),
-        buildDefaultEligibility(ctx),
+        buildDefaultEligibility(ctx, progressStore),
+        buildDefaultEntryValidator(ctx),
         DEFAULT_DISCONNECT_GRACE_MS,
         System::nanoTime,
         System::currentTimeMillis,
-        createContextProfileResolver(ctx));
+        createContextProfileResolver(ctx),
+        progressStore,
+        PartyRunLifecycleObserver.isEnabledByProperty());
   }
 
   public PartyRuntimeService(
@@ -184,6 +230,77 @@ public final class PartyRuntimeService {
       LongSupplier clockNs,
       LongSupplier clockMs,
       Function<Session, MemberProfile> profileResolver) {
+    this(
+        sessions,
+        roomInvites,
+        knownStage,
+        sink,
+        warpGateValidator,
+        stageHashToId,
+        maze,
+        stageGraphLookup,
+        memberEligibility,
+        null,
+        disconnectGraceMs,
+        clockNs,
+        clockMs,
+        profileResolver,
+        null,
+        false);
+  }
+
+  PartyRuntimeService(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      BiPredicate<Session, String> warpGateValidator,
+      Map<Integer, String> stageHashToId,
+      StageReferences.Maze maze,
+      Function<String, StageGraph> stageGraphLookup,
+      Function<Session, MemberMazeEligibility> memberEligibility,
+      long disconnectGraceMs,
+      LongSupplier clockNs,
+      LongSupplier clockMs,
+      Function<Session, MemberProfile> profileResolver,
+      PartyMazeProgressStore mazeProgressStore,
+      boolean startObserver) {
+    this(
+        sessions,
+        roomInvites,
+        knownStage,
+        sink,
+        warpGateValidator,
+        stageHashToId,
+        maze,
+        stageGraphLookup,
+        memberEligibility,
+        null,
+        disconnectGraceMs,
+        clockNs,
+        clockMs,
+        profileResolver,
+        mazeProgressStore,
+        startObserver);
+  }
+
+  public PartyRuntimeService(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      BiPredicate<Session, String> warpGateValidator,
+      Map<Integer, String> stageHashToId,
+      StageReferences.Maze maze,
+      Function<String, StageGraph> stageGraphLookup,
+      Function<Session, MemberMazeEligibility> memberEligibility,
+      MemberEntryValidator memberEntryValidator,
+      long disconnectGraceMs,
+      LongSupplier clockNs,
+      LongSupplier clockMs,
+      Function<Session, MemberProfile> profileResolver,
+      PartyMazeProgressStore mazeProgressStore,
+      boolean startObserver) {
     this.state =
         new PartyState(
             Objects.requireNonNull(sessions),
@@ -204,6 +321,46 @@ public final class PartyRuntimeService {
                 this.state.knownStage.test(session.currentStage())
                     && PartyModels.isValidWarpGateId(gateId);
     this.memberEligibility = memberEligibility;
+    this.memberEntryValidator = memberEntryValidator;
+    this.mazeProgressStore = mazeProgressStore;
+    if (this.mazeProgressStore != null && this.state.maze != null) {
+      this.state.dungeonSync.addListener(createMazeProgressListener());
+    }
+    this.lifecycleObserver = startObserver ? new PartyRunLifecycleObserver(this) : null;
+  }
+
+  public void setOfflineLeaderHandoverMs(long handoverMs) {
+    synchronized (state) {
+      state.offlineLeaderHandoverMs = Math.max(0L, Math.min(handoverMs, state.disconnectGraceMs));
+    }
+  }
+
+  public long offlineLeaderHandoverMs() {
+    synchronized (state) {
+      return state.offlineLeaderHandoverMs;
+    }
+  }
+
+  private PartyDungeonSync.DungeonEventListener createMazeProgressListener() {
+    return new PartyDungeonSync.DungeonEventListener() {
+      @Override
+      public void onRunCompleted(PartyDungeonSync.RunSnapshot run) {
+        if (run == null || mazeProgressStore == null || state.maze == null) {
+          return;
+        }
+        PartyDungeonSync.MazeRunSnapshot mazeSnap =
+            state.dungeonSync.getMazeRunSnapshot(run.partySerial());
+        if (mazeSnap == null || !mazeSnap.cleared()) {
+          return;
+        }
+        boolean withinTimeLimit = mazeSnap.rewardRate() >= 1.0;
+        long nowMs = state.nowMs();
+        for (int charId : run.memberVitals().keySet()) {
+          mazeProgressStore.recordClear(
+              charId, state.maze, mazeSnap.parallelMazeStep(), withinTimeLimit, nowMs);
+        }
+      }
+    };
   }
 
   private static Map<Integer, String> buildStageHashToId(GameContext ctx) {
@@ -240,14 +397,348 @@ public final class PartyRuntimeService {
     return catalog::stage;
   }
 
-  private static Function<Session, MemberMazeEligibility> buildDefaultEligibility(GameContext ctx) {
+  private static Function<Session, MemberMazeEligibility> buildDefaultEligibility(
+      GameContext ctx, PartyMazeProgressStore progressStore) {
     if (ctx == null) {
       return null;
     }
+    return buildMazeEligibility(
+        extractMaze(ctx), progressStore, session -> resolveSessionCombatPower(ctx, session));
+  }
+
+  static Function<Session, MemberMazeEligibility> buildMazeEligibility(
+      StageReferences.Maze maze,
+      PartyMazeProgressStore progressStore,
+      ToLongFunction<Session> combatPowerResolver) {
     return session -> {
-      long power = resolveSessionCombatPower(ctx, session);
-      return new MemberMazeEligibility(power, MemberMazeEligibility.UNLIMITED_STEP);
+      long power = combatPowerResolver == null ? 0L : combatPowerResolver.applyAsLong(session);
+      int charId = session == null ? 0 : session.characterId();
+      int unlockedStep =
+          progressStore != null
+              ? progressStore.maxUnlockedStep(charId, maze)
+              : ParallelMazeRules.initialUnlockedStep(maze);
+      return new MemberMazeEligibility(power, unlockedStep);
     };
+  }
+
+  private static int resolveMaxUnlockedMazeStep(GameContext ctx, Session session) {
+    if (ctx == null || session == null || session.characterId() <= 0) {
+      return 0;
+    }
+    int persisted = readPersistedMazeUnlockedStep(ctx.database(), session.characterId());
+    if (persisted > 0) {
+      return persisted;
+    }
+    StageReferences.Maze maze = extractMaze(ctx);
+    if (maze == null || maze.steps().isEmpty()) {
+      return 0;
+    }
+    int baseStep = maze.rules().baseClearStep();
+    if (baseStep > 0 && maze.steps().contains(baseStep)) {
+      return baseStep;
+    }
+    return maze.steps().stream().mapToInt(Integer::intValue).min().orElse(0);
+  }
+
+  private static int readPersistedMazeUnlockedStep(Database db, long characterId) {
+    if (db == null || characterId <= 0) {
+      return 0;
+    }
+    String sql =
+        "SELECT state_key, level_value FROM p12_progression_state WHERE character_id=? "
+            + "AND state_key IN ('parallel_maze_unlocked_step','parallel_maze_max_step',"
+            + "'parallel_maze_max_clear_step')";
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "p12_progression_state")) {
+        return 0;
+      }
+      int best = 0;
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            String key = rs.getString(1);
+            int val = Math.max(0, rs.getInt(2));
+            int unlocked = "parallel_maze_max_clear_step".equals(key) ? val + 1 : val;
+            best = Math.max(best, unlocked);
+          }
+        }
+      }
+      return best;
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[party-maze] unlocked step lookup failed char={}: {}", characterId, ex.getMessage());
+      return 0;
+    }
+  }
+
+  private static MemberEntryValidator buildDefaultEntryValidator(GameContext ctx) {
+    if (ctx == null) {
+      return null;
+    }
+    return (session, stageId, stageHash, difficultyWire, parallelMazeStep) ->
+        validateDefaultMemberEntry(ctx, session, stageId, stageHash, difficultyWire, parallelMazeStep);
+  }
+
+  private static EntryPrereqResult validateDefaultMemberEntry(
+      GameContext ctx,
+      Session session,
+      String stageId,
+      int stageHash,
+      int difficultyWire,
+      int parallelMazeStep) {
+    if (!PartyState.isActiveGameSession(session)) {
+      return EntryPrereqResult.deny("MEMBER_OFFLINE");
+    }
+    StageLicenseDao licenses = ctx.stageLicenses();
+    if (licenses == null) {
+      return EntryPrereqResult.OK;
+    }
+    StageLicenseDao.Stage stage = resolveStageSafely(licenses, stageHash, stageId);
+    if (stage == null || !"STAGE".equalsIgnoreCase(stage.type())) {
+      return EntryPrereqResult.OK;
+    }
+    CharacterDao.Character character = findCharacterSafely(ctx.characters(), session.characterId());
+    if (character == null) {
+      return EntryPrereqResult.deny("CHARACTER_NOT_FOUND");
+    }
+    if (!isLevelInRange(stage.enterLevels(), character.level())) {
+      return EntryPrereqResult.deny("LEVEL_OUT_OF_RANGE:" + character.level() + ":" + stage.enterLevels());
+    }
+    EntryPrereqResult licenseCheck = checkStageLicenseReadOnly(licenses, character.id(), stage.id(), difficultyWire);
+    if (!licenseCheck.allowed()) {
+      return licenseCheck;
+    }
+    EntryPrereqResult fatigueCheck = checkFatigueReadOnly(ctx, character.id(), stage.id());
+    if (!fatigueCheck.allowed()) {
+      return fatigueCheck;
+    }
+    return checkDailyAndMazeTicketsReadOnly(ctx, character, stage.id(), parallelMazeStep);
+  }
+
+  private static StageLicenseDao.Stage resolveStageSafely(
+      StageLicenseDao licenses, int stageHash, String stageId) {
+    try {
+      if (stageHash != 0) {
+        StageLicenseDao.Stage byHash = licenses.stageByHash(stageHash);
+        if (byHash != null) {
+          return byHash;
+        }
+      }
+      if (stageId != null && !stageId.isBlank()) {
+        return licenses.stageByHash(ItemHash.of(stageId));
+      }
+      return null;
+    } catch (RuntimeException ex) {
+      log.debug("[party-entry] stage lookup skipped hash={} stageId={}: {}", stageHash, stageId, ex.getMessage());
+      return null;
+    }
+  }
+
+  private static EntryPrereqResult checkStageLicenseReadOnly(
+      StageLicenseDao licenses, long characterId, String stageId, int difficultyWire) {
+    try {
+      String difficultyName = licenses.difficulty(difficultyWire);
+      if (difficultyName == null || difficultyName.isBlank()) {
+        return EntryPrereqResult.deny("INVALID_DIFFICULTY:" + difficultyWire);
+      }
+      if (!licenses.allowed(characterId, stageId, difficultyName)) {
+        return EntryPrereqResult.deny("STAGE_LICENSE_DENIED:" + stageId + ":" + difficultyName);
+      }
+      return EntryPrereqResult.OK;
+    } catch (RuntimeException ex) {
+      log.warn("[party-entry] license check failed char={} stage={}: {}", characterId, stageId, ex.getMessage());
+      return EntryPrereqResult.deny("STAGE_LICENSE_CHECK_ERROR");
+    }
+  }
+
+  private static EntryPrereqResult checkFatigueReadOnly(
+      GameContext ctx, long characterId, String stageId) {
+    Database db = ctx.database();
+    if (db == null || ctx.stageInfos() == null) {
+      return EntryPrereqResult.OK;
+    }
+    boolean enforceFatigue = !db.solo().enabled() || StageEntryResourceTxn.enforceFatigueInSolo(ctx.stageInfos());
+    if (!enforceFatigue) {
+      return EntryPrereqResult.OK;
+    }
+    int fatigueCost = StageEntryResourceTxn.fatigueCostForStage(ctx.stageInfos(), stageId);
+    if (fatigueCost <= 0) {
+      return EntryPrereqResult.OK;
+    }
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "character_fatigue")
+          || !TradeModels.tableExists(conn, "fatigue_rule")) {
+        return EntryPrereqResult.deny("INSUFFICIENT_FATIGUE:0<" + fatigueCost);
+      }
+      long available = readAvailableFatigue(conn, db, characterId, DailyGrants.businessDay());
+      if (available < fatigueCost) {
+        return EntryPrereqResult.deny("INSUFFICIENT_FATIGUE:" + available + "<" + fatigueCost);
+      }
+      return EntryPrereqResult.OK;
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[party-entry] fatigue check failed char={} stage={}: {}", characterId, stageId, ex.getMessage());
+      return EntryPrereqResult.deny("FATIGUE_CHECK_ERROR");
+    }
+  }
+
+  private static long readAvailableFatigue(
+      Connection conn, Database db, long characterId, LocalDate today) throws SQLException {
+    String sql =
+        "SELECT r.base_max, f.base_spent, f.membership_spent, f.business_day "
+            + "FROM fatigue_rule r LEFT JOIN character_fatigue f ON f.character_id=? WHERE r.id=1";
+    int baseMax;
+    int baseSpent = 0;
+    int memberSpent = 0;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return 0L;
+        }
+        baseMax = rs.getInt(1);
+        String day = rs.getString(4);
+        if (day != null && day.compareTo(today.toString()) >= 0) {
+          baseSpent = rs.getInt(2);
+          memberSpent = rs.getInt(3);
+        }
+      }
+    }
+    int memberMax = readVipBonusFatigueReadOnly(conn, db, characterId);
+    long baseAvail = Math.max(0, baseMax - baseSpent);
+    long memberAvail = memberMax < 0 ? 0L : Math.max(0, memberMax - memberSpent);
+    return baseAvail + memberAvail;
+  }
+
+  private static int readVipBonusFatigueReadOnly(
+      Connection conn, Database db, long characterId) throws SQLException {
+    VipEffectsDao.Active vip = new VipEffectsDao(db).activeForCharacter(characterId);
+    if (vip == null || !vip.membership()) {
+      return -1;
+    }
+    if (!TradeModels.tableExists(conn, "vip_fatigue_rule")
+        || !TradeModels.tableExists(conn, "vip_level_rule")) {
+      return -1;
+    }
+    String sql =
+        "SELECT f.bonus FROM vip_fatigue_rule f JOIN vip_level_rule r "
+            + "ON r.tier=f.vip_step AND r.sub=f.step_level WHERE r.level=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, vip.level());
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
+  }
+
+  private static EntryPrereqResult checkDailyAndMazeTicketsReadOnly(
+      GameContext ctx, CharacterDao.Character character, String stageId, int parallelMazeStep) {
+    Database db = ctx.database();
+    if (db == null) {
+      return EntryPrereqResult.OK;
+    }
+    int maxDaily = readMaxDailyPlayCountSafely(db, stageId);
+    if (maxDaily > 0) {
+      int used = readDailyEntriesSafely(db, character.id(), stageId, DailyGrants.businessDay());
+      if (used >= maxDaily) {
+        return EntryPrereqResult.deny("DAILY_PLAY_LIMIT_REACHED:" + used + "/" + maxDaily);
+      }
+    }
+    StageReferences.Maze maze = extractMaze(ctx);
+    if (parallelMazeStep <= 0 || maze == null || !maze.id().equals(stageId)) {
+      return EntryPrereqResult.OK;
+    }
+    ParallelMazeRules.Step step = maze.rules().levels().get(parallelMazeStep);
+    if (step == null) {
+      return EntryPrereqResult.OK;
+    }
+    if (step.entranceFee() > 0 && character.gold() < step.entranceFee()) {
+      return EntryPrereqResult.deny("INSUFFICIENT_ENTRANCE_FEE");
+    }
+    return checkRequiredItemsReadOnly(db, character.id(), step.items());
+  }
+
+  private static int readMaxDailyPlayCountSafely(Database db, String stageId) {
+    try {
+      return StageEntryResourceTxn.parsePositiveInt(
+          StageEntryResourceTxn.readStageColumn(db, "MaxDailyPlayCount", stageId));
+    } catch (RuntimeException ex) {
+      return 0;
+    }
+  }
+
+  private static int readDailyEntriesSafely(
+      Database db, long characterId, String stageId, LocalDate day) {
+    String sql =
+        "SELECT COUNT(*) FROM character_dungeon_entry "
+            + "WHERE character_id=? AND stage_id=? AND substr(entered_at,1,10)=?";
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "character_dungeon_entry")) {
+        return 0;
+      }
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        ps.setString(2, stageId);
+        ps.setString(3, day.toString());
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getInt(1) : 0;
+        }
+      }
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[party-entry] daily entry lookup failed char={} stage={}: {}", characterId, stageId, ex.getMessage());
+      return Integer.MAX_VALUE;
+    }
+  }
+
+  private static EntryPrereqResult checkRequiredItemsReadOnly(
+      Database db, long characterId, Map<String, Integer> requiredItems) {
+    if (requiredItems == null || requiredItems.isEmpty()) {
+      return EntryPrereqResult.OK;
+    }
+    String sql =
+        "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+            + "WHERE character_id=? AND item_id=? AND equipped=0 AND stack_count>0";
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "character_inventory")) {
+        return EntryPrereqResult.deny("MISSING_ENTRY_TICKET");
+      }
+      for (Map.Entry<String, Integer> entry : requiredItems.entrySet()) {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setLong(1, characterId);
+          ps.setString(2, entry.getKey());
+          try (ResultSet rs = ps.executeQuery()) {
+            long have = rs.next() ? rs.getLong(1) : 0L;
+            if (have < entry.getValue()) {
+              return EntryPrereqResult.deny("MISSING_ENTRY_TICKET:" + entry.getKey());
+            }
+          }
+        }
+      }
+      return EntryPrereqResult.OK;
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[party-entry] ticket check failed char={}: {}", characterId, ex.getMessage());
+      return EntryPrereqResult.deny("TICKET_CHECK_ERROR");
+    }
+  }
+
+  private static boolean isLevelInRange(String range, int level) {
+    if (range == null || range.isBlank()) {
+      return true;
+    }
+    String text = range.trim();
+    if (!text.startsWith("(") || !text.endsWith(")")) {
+      return false;
+    }
+    String[] bounds = text.substring(1, text.length() - 1).split(",");
+    if (bounds.length != 2) {
+      return false;
+    }
+    try {
+      int min = Integer.parseInt(bounds[0].trim());
+      int max = Integer.parseInt(bounds[1].trim());
+      return level >= min && level <= max;
+    } catch (NumberFormatException invalidRange) {
+      return false;
+    }
   }
 
   private static long resolveSessionCombatPower(GameContext ctx, Session session) {
@@ -366,6 +857,39 @@ public final class PartyRuntimeService {
     state.dungeonSync.setListener(listener);
   }
 
+  public void addDungeonEventListener(PartyDungeonSync.DungeonEventListener listener) {
+    state.dungeonSync.addListener(listener);
+  }
+
+  public void removeDungeonEventListener(PartyDungeonSync.DungeonEventListener listener) {
+    state.dungeonSync.removeListener(listener);
+  }
+
+  boolean hasWorkForObserver() {
+    if (state.dungeonSync.hasAnyActiveRun()) {
+      return true;
+    }
+    synchronized (state) {
+      for (MutableParty p : state.parties.values()) {
+        if (p.enterWaiting) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  boolean isLifecycleObserverRunning() {
+    return lifecycleObserver != null && lifecycleObserver.isRunning();
+  }
+
+  @Override
+  public void close() {
+    if (lifecycleObserver != null) {
+      lifecycleObserver.close();
+    }
+  }
+
   public Set<Integer> memberIdsOf(int characterId) {
     synchronized (state) {
       MutableParty p = state.byMember.get(characterId);
@@ -380,9 +904,21 @@ public final class PartyRuntimeService {
     if (!PartyState.isActiveGameSession(sender)) {
       return true;
     }
+    if (packet.opcode() != PartyModels.OP_C2S_LEAVE && needsActiveRunRejoin(sender.characterId())) {
+      tryRejoinActiveRun(sender);
+    }
     PartyWireDispatcher.dispatch(this, sender, packet.opcode(), new PacketReader(packet.body()),
         state.sink);
     return true;
+  }
+
+  private boolean needsActiveRunRejoin(int charId) {
+    synchronized (state) {
+      MutableParty p = state.byMember.get(charId);
+      return p != null
+          && p.disconnectedMembers.containsKey(charId)
+          && state.dungeonSync.hasActiveRun(p.serial);
+    }
   }
 
   public ActionResult createParty(
@@ -519,21 +1055,27 @@ public final class PartyRuntimeService {
     PartySnapshot snap = null;
     MemberSnapshot added = null;
     ActionResult failure = null;
+    PartySnapshot timedOutWaiting = null;
     PartyDungeonSync.RunTermination staleRun = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
     synchronized (state) {
       inv = state.pendingInvites.remove(key);
       if (inv != null) {
-        MutableParty invParty = state.parties.get(inv.partySerial());
-        reconcile = state.purgeExpiredDisconnectedLocked(invParty, state.nowMs());
+        long nowNs = state.nowNs();
         if (result != 0) {
           MutableParty p = state.parties.get(inv.partySerial());
-          snap = p == null ? null : p.snapshot();
+          reconcile = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+          MutableParty after = state.parties.get(inv.partySerial());
+          snap = after == null ? null : after.snapshot();
+        } else if (PartyState.isExpired(inv.createdAtNs(), nowNs, PartyModels.INVITE_TTL_NS)) {
+          failure = new ActionResult(Status.NO_PENDING_INVITE, 1, "INVITE_EXPIRED", null);
         } else {
-          long nowNs = state.nowNs();
+          MutableParty p = state.parties.get(inv.partySerial());
+          reconcile = reconcileLeaderIfOfflineLocked(p);
           failure = state.validateInviteAcceptLocked(inv, invitee.characterId(), nowNs);
           if (failure == null) {
-            MutableParty p = state.parties.get(inv.partySerial());
+            p = state.parties.get(inv.partySerial());
+            timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
             staleRun = reconcileActiveRunLocked(p, nowNs);
             if (state.dungeonSync.hasActiveRun(p.serial)) {
               failure = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
@@ -542,7 +1084,7 @@ public final class PartyRuntimeService {
             }
           }
           if (failure == null) {
-            MutableParty p = state.parties.get(inv.partySerial());
+            p = state.parties.get(inv.partySerial());
             MutableMember m = state.memberFromProfile(invitee, inviteeProfile);
             p.members.put(m.charId, m);
             state.byMember.put(m.charId, p);
@@ -556,6 +1098,7 @@ public final class PartyRuntimeService {
     }
     state.broadcastLeaderReconcile(reconcile);
     state.dungeonSync.notifyRunTermination(staleRun);
+    broadcastWaitingTimeout(timedOutWaiting);
     if (inv == null) {
       state.sink.accept(
           invitee, PartyModels.encodeAccept(1, "", state.displayName(invitee)));
@@ -598,6 +1141,7 @@ public final class PartyRuntimeService {
     EnterCompletion completed = null;
     MutableMember removed = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
+    PartySnapshot timedOutWaiting = null;
     PartyDungeonSync.RunTermination runTermination = null;
     ActionResult error = null;
     synchronized (state) {
@@ -608,6 +1152,7 @@ public final class PartyRuntimeService {
       reconcile = reconcileLeaderIfOfflineLocked(p);
       error = requireLeaderLocked(p, leader.characterId());
       if (error == null) {
+        timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, state.nowNs());
         removed = PartyState.findMemberByName(p, targetName);
         if (removed == null || removed.charId == leader.characterId()) {
           error = new ActionResult(Status.INVALID_TARGET, 6, "INVALID_TARGET", p.snapshot());
@@ -630,6 +1175,7 @@ public final class PartyRuntimeService {
     }
     state.broadcastLeaderReconcile(reconcile);
     state.dungeonSync.notifyRunTermination(runTermination);
+    broadcastWaitingTimeout(timedOutWaiting);
     if (error != null) {
       return error;
     }
@@ -644,70 +1190,91 @@ public final class PartyRuntimeService {
   }
 
   private ActionResult leaveInternal(Session member, boolean disconnectGuard) {
-    PartySnapshot before;
+    PartySnapshot before = null;
     PartySnapshot after = null;
     PartySnapshot graceSnap = null;
     EnterCompletion completed = null;
     MutableMember removed = null;
     List<MemberSnapshot> pruned = List.of();
     LeaderReconcile expired = LeaderReconcile.NONE;
+    PartySnapshot timedOutWaiting = null;
     String nextLeader = "";
     boolean leaderChanged = false;
+    boolean reconnected = false;
     PartyDungeonSync.RunTermination runTermination = null;
     int charId = member.characterId();
     synchronized (state) {
       if (disconnectGuard) {
         Session replacement = state.findOtherActiveSessionForChar(member, charId);
         if (replacement != null) {
-          refreshReconnectedMemberLocked(charId, replacement);
-          return new ActionResult(Status.OK, 0, "RECONNECTED", null);
-        }
-        state.clearPendingInvitesForChar(charId);
-        state.clearPendingJoinsForChar(charId);
-      }
-      MutableParty p = state.byMember.get(charId);
-      if (p == null) {
-        return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
-      }
-      expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
-      if (!p.members.containsKey(charId)) {
-        before = null;
-      } else if (disconnectGuard && state.dungeonSync.hasActiveRun(p.serial)) {
-        before = null;
-        graceSnap = handleActiveRunDisconnectLocked(p, charId);
-      } else {
-        state.byMember.remove(charId, p);
-        p.disconnectedMembers.remove(charId);
-        state.dungeonSync.removeDisconnectedMember(p.serial, charId);
-        before = p.snapshot();
-        removed = p.members.remove(charId);
-        state.bridgeLeaveRoom(charId);
-        if (p.leaderCharId == charId || state.findSessionByCharId(p.leaderCharId) == null) {
-          pruned = state.pruneInactiveMembers(p, -1);
-        }
-        if (p.members.isEmpty()) {
-          state.parties.remove(p.serial);
-          state.clearPendingForParty(p.serial);
-          runTermination = state.dungeonSync.abortRunLocked(p.serial, "PARTY_EMPTY");
+          runTermination = refreshReconnectedMemberLocked(charId, replacement);
+          reconnected = true;
         } else {
-          if (p.leaderCharId == charId || !p.members.containsKey(p.leaderCharId)) {
-            int oldLeaderCharId = p.leaderCharId;
-            p.leaderCharId = state.pickNextLeaderLocked(p);
-            leaderChanged = true;
-            state.clearPendingInvitesByInviter(p.serial, oldLeaderCharId);
+          state.clearPendingInvitesForChar(charId);
+          state.clearPendingJoinsForChar(charId);
+        }
+      }
+      if (!reconnected) {
+        MutableParty p = state.byMember.get(charId);
+        if (p == null) {
+          return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
+        }
+        expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+        if (!p.members.containsKey(charId)) {
+          before = null;
+        } else if (disconnectGuard && state.dungeonSync.hasActiveRun(p.serial)) {
+          before = null;
+          ActiveRunDisconnectOutcome outcome = handleActiveRunDisconnectLocked(p, charId);
+          graceSnap = outcome.graceSnap();
+          runTermination = outcome.runTermination();
+        } else {
+          timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, state.nowNs());
+          state.byMember.remove(charId, p);
+          p.disconnectedMembers.remove(charId);
+          state.dungeonSync.removeDisconnectedMember(p.serial, charId);
+          before = p.snapshot();
+          removed = p.members.remove(charId);
+          state.bridgeLeaveRoom(charId);
+          if (p.leaderCharId == charId || state.findSessionByCharId(p.leaderCharId) == null) {
+            pruned = state.pruneInactiveMembers(p, -1);
           }
-          completed = tryCompleteEnterWaitingLocked(p);
-          after = completed != null && completed.party() != null ? completed.party() : p.snapshot();
-          nextLeader = after.leaderName();
-          if (completed == null || !completed.launched()) {
-            state.dungeonSync.syncPartyState(p.serial, after);
-            runTermination = state.dungeonSync.reconcileRunIfStaleLocked(p.serial, state.nowNs(), 0L);
+          boolean allDisconnected = !p.members.isEmpty()
+              && p.members.keySet().stream().allMatch(p.disconnectedMembers::containsKey);
+          if (p.members.isEmpty() || allDisconnected) {
+            for (MutableMember rem : p.members.values()) {
+              state.byMember.remove(rem.charId, p);
+              state.bridgeLeaveRoom(rem.charId);
+            }
+            p.members.clear();
+            p.disconnectedMembers.clear();
+            state.parties.remove(p.serial);
+            state.clearPendingForParty(p.serial);
+            runTermination = state.dungeonSync.abortRunLocked(
+                p.serial, allDisconnected ? "ALL_MEMBERS_DISCONNECTED" : "PARTY_EMPTY");
+          } else {
+            if (p.leaderCharId == charId || !p.members.containsKey(p.leaderCharId)) {
+              int oldLeaderCharId = p.leaderCharId;
+              p.leaderCharId = state.pickNextLeaderLocked(p);
+              leaderChanged = true;
+              state.clearPendingInvitesByInviter(p.serial, oldLeaderCharId);
+            }
+            completed = tryCompleteEnterWaitingLocked(p);
+            after = completed != null && completed.party() != null ? completed.party() : p.snapshot();
+            nextLeader = after.leaderName();
+            if (completed == null || !completed.launched()) {
+              state.dungeonSync.syncPartyState(p.serial, after);
+              runTermination = state.dungeonSync.reconcileRunIfStaleLocked(p.serial, state.nowNs(), 0L);
+            }
           }
         }
       }
     }
     state.broadcastLeaderReconcile(expired);
     state.dungeonSync.notifyRunTermination(runTermination);
+    broadcastWaitingTimeout(timedOutWaiting);
+    if (reconnected) {
+      return new ActionResult(Status.OK, 0, "RECONNECTED", null);
+    }
     if (graceSnap != null) {
       state.broadcast(graceSnap, PartyModels.encodePartyInfoResult(graceSnap, true), charId);
       return new ActionResult(Status.OK, 0, "DISCONNECTED_GRACE", graceSnap);
@@ -730,7 +1297,7 @@ public final class PartyRuntimeService {
     return new ActionResult(Status.OK, 0, "LEFT", after);
   }
 
-  private PartySnapshot handleActiveRunDisconnectLocked(MutableParty p, int charId) {
+  private ActiveRunDisconnectOutcome handleActiveRunDisconnectLocked(MutableParty p, int charId) {
     long deadlineMs = state.nowMs() + state.disconnectGraceMs;
     p.disconnectedMembers.put(charId, deadlineMs);
     state.dungeonSync.markMemberDisconnected(p.serial, charId, deadlineMs);
@@ -744,10 +1311,11 @@ public final class PartyRuntimeService {
       p.disconnectedMembers.clear();
       state.parties.remove(p.serial);
       state.clearPendingForParty(p.serial);
-      state.dungeonSync.endRun(p.serial);
-      return null;
+      PartyDungeonSync.RunTermination aborted =
+          state.dungeonSync.abortRunLocked(p.serial, "ALL_MEMBERS_DISCONNECTED");
+      return new ActiveRunDisconnectOutcome(null, aborted);
     }
-    return p.snapshot();
+    return new ActiveRunDisconnectOutcome(p.snapshot(), null);
   }
 
   public RejoinResult tryRejoinActiveRun(Session session) {
@@ -759,30 +1327,35 @@ public final class PartyRuntimeService {
     PartySnapshot partySnap = null;
     PartyDungeonSync.RunSnapshot runSnap = null;
     PartyDungeonSync.MazeRunSnapshot mazeSnap = null;
+    PartyDungeonSync.RunTermination runTermination = null;
     synchronized (state) {
       MutableParty p = state.byMember.get(charId);
       if (p == null) {
         return new RejoinResult(Status.PARTY_NOT_FOUND, "NO_ACTIVE_RUN_SLOT", null, null, null);
       }
-      expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+      long nowMs = state.nowMs();
+      expired = state.purgeExpiredDisconnectedLocked(p, nowMs, charId);
+      Long deadline = p.disconnectedMembers.get(charId);
+      boolean runActive = state.dungeonSync.hasActiveRun(p.serial);
       if (!state.parties.containsKey(p.serial)
           || !p.members.containsKey(charId)
-          || !p.disconnectedMembers.containsKey(charId)
-          || !state.dungeonSync.hasActiveRun(p.serial)) {
+          || deadline == null
+          || !runActive
+          || nowMs >= deadline) {
+        if (deadline != null && (!runActive || nowMs >= deadline)) {
+          p.disconnectedMembers.remove(charId);
+          state.dungeonSync.removeDisconnectedMember(p.serial, charId);
+        }
         partySnap = null;
       } else {
-        p.disconnectedMembers.remove(charId);
-        MutableMember m = p.members.get(charId);
-        if (session.currentStage() != null && !session.currentStage().isBlank()) {
-          m.villageId = session.currentStage();
-        }
-        state.dungeonSync.markMemberReconnected(p.serial, charId);
+        runTermination = convergeReconnectedMemberLocked(p, charId, session, false);
         partySnap = p.snapshot();
         runSnap = state.dungeonSync.snapshot(p.serial);
         mazeSnap = state.dungeonSync.getMazeRunSnapshot(p.serial);
       }
     }
     state.broadcastLeaderReconcile(expired);
+    state.dungeonSync.notifyRunTermination(runTermination);
     if (partySnap == null) {
       return new RejoinResult(
           Status.INVALID_STATE, "REJOIN_EXPIRED_OR_UNAVAILABLE", null, null, null);
@@ -854,62 +1427,203 @@ public final class PartyRuntimeService {
     return new ActionResult(Status.OK, 0, "READY_UPDATED", snap);
   }
 
+  private record MazeSample(int partySerial, String stageId, List<Session> memberSessions) {}
+
+  private record StartEnterOutcome(
+      PartySnapshot snap,
+      List<MemberSnapshot> pruned,
+      EnterCompletion completed,
+      ActionResult error,
+      boolean mazeRejected,
+      int partySerial) {}
+
   public ActionResult startEnterWaiting(Session leader, int parallelMazeStep) {
-    PartySnapshot snap = null;
-    List<MemberSnapshot> pruned = List.of();
-    EnterCompletion completed = null;
+    MazeSample mazeSample = null;
+    StartEnterOutcome outcome = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
     PartySnapshot timedOutWaiting = null;
     PartyDungeonSync.RunTermination staleRun = null;
-    ActionResult error = null;
-    boolean emitMazeRejection = false;
     synchronized (state) {
       MutableParty p = state.byMember.get(leader.characterId());
       if (p == null) {
         return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       }
       reconcile = reconcileLeaderIfOfflineLocked(p);
-      error = requireLeaderLocked(p, leader.characterId());
-      if (error == null) {
+      ActionResult leaderError = requireLeaderLocked(p, leader.characterId());
+      if (leaderError != null) {
+        outcome = new StartEnterOutcome(null, List.of(), null, leaderError, false, p.serial);
+      } else {
         long nowNs = state.nowNs();
         timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
         staleRun = reconcileActiveRunLocked(p, nowNs);
         if (state.dungeonSync.hasActiveRun(p.serial)) {
-          error = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+          ActionResult runErr = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+          outcome = new StartEnterOutcome(null, List.of(), null, runErr, false, p.serial);
+        } else if (requiresLockFreeMazeEligibility(p, parallelMazeStep)) {
+          mazeSample = new MazeSample(p.serial, p.stageId, collectMemberSessionsLocked(p));
         } else {
-          error = validateMazeEntryLocked(p, parallelMazeStep);
-          if (error != null) {
-            emitMazeRejection = true;
-          } else {
-            pruned = state.pruneInactiveMembers(p, leader.characterId());
-            if (!validateAllMembersForEnterLocked(p)) {
-              error = new ActionResult(Status.INVALID_STATE, 9, "STAGE_MISMATCH", p.snapshot());
-            } else {
-              p.enterWaiting = true;
-              p.enterWaitingStartedAtNs = nowNs;
-              p.parallelMazeStep = parallelMazeStep;
-              completed = tryCompleteEnterWaitingLocked(p);
-              snap = completed != null && completed.party() != null ? completed.party() : p.snapshot();
-            }
-          }
+          outcome = commitStartEnterWaitingLocked(p, leader, parallelMazeStep, nowNs, Map.of());
         }
       }
     }
     state.broadcastLeaderReconcile(reconcile);
     state.dungeonSync.notifyRunTermination(staleRun);
     broadcastWaitingTimeout(timedOutWaiting);
-    if (error != null) {
-      if (emitMazeRejection) {
-        state.emitBlock(leader, PartyModels.OP_S2C_START_ENTER_WAITING, error.code(), error.message());
-      }
-      return error;
+    if (mazeSample != null) {
+      outcome = completeMazeStartEnterWaiting(leader, parallelMazeStep, mazeSample);
     }
-    for (MemberSnapshot removed : pruned) {
+    return finishStartEnterWaiting(leader, parallelMazeStep, outcome);
+  }
+
+  private boolean requiresLockFreeMazeEligibility(MutableParty p, int parallelMazeStep) {
+    return parallelMazeStep >= 0
+        && memberEligibility != null
+        && state.maze != null
+        && state.maze.id().equals(p.stageId);
+  }
+
+  private StartEnterOutcome completeMazeStartEnterWaiting(
+      Session leader, int parallelMazeStep, MazeSample initialSample) {
+    Map<Integer, MemberMazeEligibility> precomputed = new LinkedHashMap<>();
+    Set<Integer> evaluatedCharIds = new LinkedHashSet<>();
+    evaluateEligibilityUnlocked(initialSample.memberSessions(), precomputed, evaluatedCharIds);
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+      LeaderReconcile reconcile = LeaderReconcile.NONE;
+      PartySnapshot timedOutWaiting = null;
+      PartyDungeonSync.RunTermination staleRun = null;
+      List<Session> missingSessions = List.of();
+      StartEnterOutcome outcome = null;
+      synchronized (state) {
+        MutableParty p = state.byMember.get(leader.characterId());
+        if (p == null) {
+          outcome = new StartEnterOutcome(
+              null, List.of(), null, new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null), false, 0);
+        } else {
+          reconcile = reconcileLeaderIfOfflineLocked(p);
+          ActionResult leaderError = requireLeaderLocked(p, leader.characterId());
+          if (leaderError != null) {
+            outcome = new StartEnterOutcome(null, List.of(), null, leaderError, false, p.serial);
+          } else {
+            long nowNs = state.nowNs();
+            timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
+            staleRun = reconcileActiveRunLocked(p, nowNs);
+            if (p.serial != initialSample.partySerial()
+                || !Objects.equals(p.stageId, initialSample.stageId())) {
+              ActionResult changed =
+                  new ActionResult(Status.INVALID_STATE, 9, "PARTY_STATE_CHANGED", p.snapshot());
+              outcome = new StartEnterOutcome(null, List.of(), null, changed, false, p.serial);
+            } else if (state.dungeonSync.hasActiveRun(p.serial)) {
+              ActionResult runErr =
+                  new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+              outcome = new StartEnterOutcome(null, List.of(), null, runErr, false, p.serial);
+            } else {
+              missingSessions = collectMissingOnlineSessionsLocked(p, evaluatedCharIds);
+              if (missingSessions.isEmpty()) {
+                outcome = commitStartEnterWaitingLocked(p, leader, parallelMazeStep, nowNs, precomputed);
+              } else if (attempt > 0) {
+                ActionResult changed =
+                    new ActionResult(Status.INVALID_STATE, 9, "PARTY_STATE_CHANGED", p.snapshot());
+                outcome = new StartEnterOutcome(null, List.of(), null, changed, false, p.serial);
+              }
+            }
+          }
+        }
+      }
+      state.broadcastLeaderReconcile(reconcile);
+      state.dungeonSync.notifyRunTermination(staleRun);
+      broadcastWaitingTimeout(timedOutWaiting);
+      if (outcome != null) {
+        return outcome;
+      }
+      evaluateEligibilityUnlocked(missingSessions, precomputed, evaluatedCharIds);
+    }
+    return new StartEnterOutcome(
+        null, List.of(), null, new ActionResult(Status.INVALID_STATE, 9, "PARTY_STATE_CHANGED", null), false,
+        initialSample.partySerial());
+  }
+
+  private void evaluateEligibilityUnlocked(
+      List<Session> sessions,
+      Map<Integer, MemberMazeEligibility> precomputed,
+      Set<Integer> evaluatedCharIds) {
+    if (sessions == null || sessions.isEmpty() || memberEligibility == null) {
+      return;
+    }
+    for (Session session : sessions) {
+      if (session == null || !evaluatedCharIds.add(session.characterId())) {
+        continue;
+      }
+      MemberMazeEligibility elig = memberEligibility.apply(session);
+      if (elig != null) {
+        precomputed.put(session.characterId(), elig);
+      }
+    }
+  }
+
+  private List<Session> collectMissingOnlineSessionsLocked(
+      MutableParty p, Set<Integer> evaluatedCharIds) {
+    List<Session> missing = new ArrayList<>();
+    for (int memberCharId : p.members.keySet()) {
+      if (evaluatedCharIds.contains(memberCharId)) {
+        continue;
+      }
+      Session s = state.findSessionByCharId(memberCharId);
+      if (s != null) {
+        missing.add(s);
+      }
+    }
+    return missing;
+  }
+
+  private StartEnterOutcome commitStartEnterWaitingLocked(
+      MutableParty p,
+      Session leader,
+      int parallelMazeStep,
+      long nowNs,
+      Map<Integer, MemberMazeEligibility> precomputed) {
+    ActionResult mazeError = validateMazeEntryLocked(p, parallelMazeStep, precomputed);
+    if (mazeError == null) {
+      mazeError = validateAllMembersEntryPrereqsLocked(p, parallelMazeStep);
+    }
+    if (mazeError != null) {
+      return new StartEnterOutcome(null, List.of(), null, mazeError, true, p.serial);
+    }
+    List<MemberSnapshot> pruned = state.pruneInactiveMembers(p, leader.characterId());
+    if (!validateAllMembersForEnterLocked(p)) {
+      ActionResult stageErr = new ActionResult(Status.INVALID_STATE, 9, "STAGE_MISMATCH", p.snapshot());
+      return new StartEnterOutcome(null, List.of(), null, stageErr, false, p.serial);
+    }
+    p.enterWaiting = true;
+    p.enterWaitingStartedAtNs = nowNs;
+    p.parallelMazeStep = parallelMazeStep;
+    EnterCompletion completed = tryCompleteEnterWaitingLocked(p);
+    PartySnapshot snap = completed != null && completed.party() != null ? completed.party() : p.snapshot();
+    return new StartEnterOutcome(snap, pruned, completed, null, false, p.serial);
+  }
+
+  private ActionResult finishStartEnterWaiting(
+      Session leader, int parallelMazeStep, StartEnterOutcome outcome) {
+    if (outcome.error() != null) {
+      if (outcome.mazeRejected()) {
+        log.info(
+            "[party-maze] entry denied partySerial={} leaderCharId={} step={} reason={}",
+            outcome.partySerial(),
+            leader.characterId(),
+            parallelMazeStep,
+            outcome.error().message());
+        state.sink.accept(leader, PartyModels.encodeCancelWaiting());
+      }
+      return outcome.error();
+    }
+    PartySnapshot snap = outcome.snap();
+    for (MemberSnapshot removed : outcome.pruned()) {
       state.broadcast(snap, PartyModels.encodeLeave(removed.name(), removed.actorSerial(),
           snap.leaderName(), false), -1);
     }
     state.broadcast(snap, PartyModels.encodeStepU32(PartyModels.OP_S2C_START_ENTER_WAITING,
         parallelMazeStep), -1);
+    EnterCompletion completed = outcome.completed();
     if (completed != null) {
       finishEnterWaiting(completed);
       if (completed.launched()) {
@@ -919,7 +1633,8 @@ public final class PartyRuntimeService {
     return new ActionResult(Status.NOT_READY, 7, "WAITING", snap);
   }
 
-  private ActionResult validateMazeEntryLocked(MutableParty p, int parallelMazeStep) {
+  private ActionResult validateMazeEntryLocked(
+      MutableParty p, int parallelMazeStep, Map<Integer, MemberMazeEligibility> precomputed) {
     if (parallelMazeStep < 0) {
       return new ActionResult(Status.INVALID_STATE, 9, "MAZE_ENTRY_DENIED:negative_step", p.snapshot());
     }
@@ -940,9 +1655,10 @@ public final class PartyRuntimeService {
     for (MutableMember m : p.members.values()) {
       Session memberSession = state.findSessionByCharId(m.charId);
       if (memberSession == null) {
-        continue;
+        return new ActionResult(
+            Status.INVALID_STATE, 9, "MAZE_MEMBER_OFFLINE:" + m.name, p.snapshot());
       }
-      MemberMazeEligibility elig = resolveMemberEligibility(memberSession, m);
+      MemberMazeEligibility elig = resolveMemberEligibility(m, precomputed);
       ParallelMazeRules.EntryCheck check =
           ParallelMazeRules.verifyEntry(maze, p.stageId, parallelMazeStep, 0, false, elig.combatPower());
       if (!check.allowed()) {
@@ -959,12 +1675,32 @@ public final class PartyRuntimeService {
     return null;
   }
 
-  private MemberMazeEligibility resolveMemberEligibility(Session session, MutableMember member) {
-    if (memberEligibility != null) {
-      MemberMazeEligibility provided = memberEligibility.apply(session);
-      if (provided != null) {
-        return provided;
+  private ActionResult validateAllMembersEntryPrereqsLocked(MutableParty p, int parallelMazeStep) {
+    if (memberEntryValidator == null) {
+      return null;
+    }
+    for (MutableMember m : p.members.values()) {
+      Session memberSession = state.findSessionByCharId(m.charId);
+      if (memberSession == null) {
+        return new ActionResult(
+            Status.INVALID_STATE, 9, "ENTRY_PREREQ_DENIED:" + m.name + ":MEMBER_OFFLINE", p.snapshot());
       }
+      EntryPrereqResult check =
+          memberEntryValidator.validate(memberSession, p.stageId, p.stageHash, p.difficulty, parallelMazeStep);
+      if (check == null || !check.allowed()) {
+        String reason = check == null ? "ENTRY_PREREQ_FAILED" : check.reason();
+        return new ActionResult(
+            Status.INVALID_STATE, 9, "ENTRY_PREREQ_DENIED:" + m.name + ":" + reason, p.snapshot());
+      }
+    }
+    return null;
+  }
+
+  private MemberMazeEligibility resolveMemberEligibility(
+      MutableMember member, Map<Integer, MemberMazeEligibility> precomputed) {
+    MemberMazeEligibility provided = precomputed == null ? null : precomputed.get(member.charId);
+    if (provided != null) {
+      return provided;
     }
     return new MemberMazeEligibility(member.dps, MemberMazeEligibility.UNLIMITED_STEP);
   }
@@ -984,6 +1720,13 @@ public final class PartyRuntimeService {
     return reconcileActiveRunLocked(state, p, nowNs);
   }
 
+  static PartyDungeonSync.SessionActivityDigest captureActivityDigest(Session session) {
+    Set<String> cleared = session.clearedSectors();
+    int clearedCount = cleared == null ? 0 : cleared.size();
+    return new PartyDungeonSync.SessionActivityDigest(
+        session.receivedFrames(), session.combatHits(), session.combatSector(), clearedCount);
+  }
+
   static PartyDungeonSync.RunTermination reconcileActiveRunLocked(
       PartyState state, MutableParty p, long nowNs) {
     if (p == null || !state.dungeonSync.hasActiveRun(p.serial)) {
@@ -991,25 +1734,47 @@ public final class PartyRuntimeService {
     }
     String launchVillage = state.dungeonSync.launchVillage(p.serial);
     int onlineCount = 0;
+    int offlineGraceCount = 0;
     boolean anyInDungeon = false;
     boolean anyHasRunId = false;
+    boolean anyActivityProgressed = false;
     for (MutableMember m : p.members.values()) {
       Session session = state.findSessionByCharId(m.charId);
       if (session == null) {
+        if (p.disconnectedMembers.containsKey(m.charId)) {
+          offlineGraceCount++;
+        }
         continue;
       }
       onlineCount++;
-      String runId = session.dungeonRunId();
-      if (runId != null && !runId.isBlank()) {
+      boolean inDungeon = isMemberSessionInDungeon(session, launchVillage);
+      if (hasActiveDungeonRun(session)) {
         anyHasRunId = true;
+      }
+      if (inDungeon) {
         anyInDungeon = true;
-      } else if (!session.villageEntry() && leftOriginVillage(session.currentStage(), launchVillage)) {
-        anyInDungeon = true;
+        if (state.dungeonSync.observeMemberActivity(
+            p.serial, m.charId, captureActivityDigest(session), nowNs)) {
+          anyActivityProgressed = true;
+        }
       }
     }
-    int activeMembers = onlineCount + p.disconnectedMembers.size();
+    int activeMembers = onlineCount + offlineGraceCount;
     return state.dungeonSync.reconcileActiveRun(
-        p.serial, activeMembers, anyInDungeon, anyHasRunId, nowNs, PartyModels.RUN_MAX_IDLE_TTL_NS);
+        p.serial,
+        activeMembers,
+        anyInDungeon,
+        anyHasRunId,
+        anyActivityProgressed,
+        nowNs,
+        PartyModels.RUN_MAX_IDLE_TTL_NS);
+  }
+
+  private static boolean isMemberSessionInDungeon(Session session, String launchVillage) {
+    if (hasActiveDungeonRun(session)) {
+      return true;
+    }
+    return !session.villageEntry() && leftOriginVillage(session.currentStage(), launchVillage);
   }
 
   private static boolean leftOriginVillage(String currentStage, String launchVillage) {
@@ -1018,7 +1783,7 @@ public final class PartyRuntimeService {
         && (launchVillage.isEmpty() || !currentStage.equals(launchVillage));
   }
 
-  private ActionResult requireLeaderLocked(MutableParty p, int actorCharId) {
+  static ActionResult requireLeaderLocked(MutableParty p, int actorCharId) {
     if (!p.members.containsKey(actorCharId)) {
       return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
     }
@@ -1036,23 +1801,36 @@ public final class PartyRuntimeService {
     if (p == null) {
       return LeaderReconcile.NONE;
     }
-    LeaderReconcile expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+    long nowMs = state.nowMs();
+    LeaderReconcile expired = state.purgeExpiredDisconnectedLocked(p, nowMs);
     if (p.members.isEmpty() || state.findSessionByCharId(p.leaderCharId) != null) {
       return expired;
     }
     if (state.dungeonSync.hasActiveRun(p.serial) && p.disconnectedMembers.containsKey(p.leaderCharId)) {
-      return expired;
+      return reconcileGraceLeaderLocked(state, p, nowMs, expired);
     }
     List<MemberSnapshot> pruned = state.pruneInactiveMembers(p, -1);
-    if (p.members.isEmpty()) {
+    boolean allDisconnected = !p.members.isEmpty()
+        && p.members.keySet().stream().allMatch(p.disconnectedMembers::containsKey);
+    if (p.members.isEmpty() || allDisconnected) {
+      for (MutableMember rem : p.members.values()) {
+        state.byMember.remove(rem.charId, p);
+        state.bridgeLeaveRoom(rem.charId);
+      }
+      p.members.clear();
+      p.disconnectedMembers.clear();
       state.parties.remove(p.serial);
       state.clearPendingForParty(p.serial);
-      var aborted = state.dungeonSync.abortRunLocked(p.serial, "PARTY_EMPTY");
+      var aborted = state.dungeonSync.abortRunLocked(
+          p.serial, allDisconnected ? "ALL_MEMBERS_DISCONNECTED" : "PARTY_EMPTY");
       return PartyState.mergeReconcile(expired, new LeaderReconcile(null, pruned, false, aborted));
     }
     int oldLeaderId = p.leaderCharId;
     int nextLeaderId = state.pickNextLeaderLocked(p);
     boolean leaderChanged = nextLeaderId != oldLeaderId;
+    if (pruned.isEmpty() && !leaderChanged) {
+      return expired;
+    }
     p.leaderCharId = nextLeaderId;
     if (leaderChanged) {
       state.clearPendingInvitesByInviter(p.serial, oldLeaderId);
@@ -1061,6 +1839,27 @@ public final class PartyRuntimeService {
     state.dungeonSync.syncPartyState(p.serial, reconciledSnap);
     return PartyState.mergeReconcile(
         expired, new LeaderReconcile(reconciledSnap, pruned, leaderChanged, null));
+  }
+
+  private static LeaderReconcile reconcileGraceLeaderLocked(
+      PartyState state, MutableParty p, long nowMs, LeaderReconcile expired) {
+    long deadlineMs = p.disconnectedMembers.get(p.leaderCharId);
+    long disconnectedAtMs = deadlineMs - state.disconnectGraceMs;
+    long effectiveThresholdMs = Math.min(state.offlineLeaderHandoverMs, state.disconnectGraceMs);
+    if (nowMs - disconnectedAtMs < effectiveThresholdMs) {
+      return expired;
+    }
+    int nextLeaderId = state.pickNextLeaderLocked(p);
+    if (nextLeaderId == p.leaderCharId || state.findSessionByCharId(nextLeaderId) == null) {
+      return expired;
+    }
+    int oldLeaderId = p.leaderCharId;
+    p.leaderCharId = nextLeaderId;
+    state.clearPendingInvitesByInviter(p.serial, oldLeaderId);
+    PartySnapshot reconciledSnap = p.snapshot();
+    state.dungeonSync.syncPartyState(p.serial, reconciledSnap);
+    return PartyState.mergeReconcile(
+        expired, new LeaderReconcile(reconciledSnap, List.of(), true, null));
   }
 
   static PartySnapshot reconcileEnterWaitingTimeoutLocked(
@@ -1087,43 +1886,157 @@ public final class PartyRuntimeService {
   }
 
   public int tickMaintenance() {
-    long nowNs;
     List<PartySnapshot> timedOutParties = new ArrayList<>();
+    List<LeaderReconcile> reconciles = new ArrayList<>();
+    List<PartyDungeonSync.RunTermination> terminatedRuns = new ArrayList<>();
+    List<MazeAdvanceTask> mazeAdvances = new ArrayList<>();
+    List<MazeSettleTask> mazeSettlements = new ArrayList<>();
+    long nowNs;
     synchronized (state) {
       nowNs = state.nowNs();
-      for (MutableParty p : state.parties.values()) {
-        PartySnapshot timedOut = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
-        if (timedOut != null) {
-          timedOutParties.add(timedOut);
+      long nowMs = state.nowMs();
+      for (MutableParty p : new ArrayList<>(state.parties.values())) {
+        LeaderReconcile expired = state.purgeExpiredDisconnectedLocked(p, nowMs);
+        LeaderReconcile leaderRec = LeaderReconcile.NONE;
+        if (state.parties.get(p.serial) == p && !p.members.isEmpty()) {
+          leaderRec = reconcileLeaderIfOfflineLocked(state, p);
         }
+        LeaderReconcile merged = PartyState.mergeReconcile(expired, leaderRec);
+        if (merged.hasChanges()) {
+          reconciles.add(merged);
+        }
+        if (state.parties.get(p.serial) == p && !p.members.isEmpty()) {
+          PartySnapshot timedOut = reconcileEnterWaitingTimeoutLocked(state, p, nowNs);
+          if (timedOut != null) {
+            timedOutParties.add(timedOut);
+          }
+        }
+        collectActiveRunMaintenanceLocked(
+            p, nowNs, nowMs, terminatedRuns, mazeAdvances, mazeSettlements);
       }
+    }
+    for (LeaderReconcile reconcile : reconciles) {
+      state.broadcastLeaderReconcile(reconcile);
     }
     for (PartySnapshot snap : timedOutParties) {
       state.broadcast(snap, PartyModels.encodeCancelWaiting(), -1);
     }
+    for (MazeAdvanceTask adv : mazeAdvances) {
+      state.dungeonSync.advanceMazeStage(adv.partySerial(), adv.nextSector(), 0, adv.nowMs());
+    }
+    int settledCount = 0;
+    for (MazeSettleTask settle : mazeSettlements) {
+      if (state.dungeonSync.settleMazeRun(settle.partySerial(), settle.cleared(), settle.nowMs())
+          != null) {
+        settledCount++;
+      }
+    }
+    for (PartyDungeonSync.RunTermination termination : terminatedRuns) {
+      state.dungeonSync.notifyRunTermination(termination);
+    }
     List<PartyDungeonSync.RunSnapshot> closedRuns =
         state.dungeonSync.reconcileStaleRuns(nowNs, PartyModels.RUN_MAX_IDLE_TTL_NS);
-    return timedOutParties.size() + closedRuns.size();
+    return reconciles.size() + timedOutParties.size() + terminatedRuns.size() + settledCount + closedRuns.size();
   }
 
-  private void refreshReconnectedMemberLocked(int charId, Session replacement) {
-    MutableParty p = state.byMember.get(charId);
-    if (p == null) {
+  private void collectActiveRunMaintenanceLocked(
+      MutableParty p,
+      long nowNs,
+      long nowMs,
+      List<PartyDungeonSync.RunTermination> terminatedRuns,
+      List<MazeAdvanceTask> mazeAdvances,
+      List<MazeSettleTask> mazeSettlements) {
+    if (!state.dungeonSync.hasActiveRun(p.serial)) {
       return;
     }
+    if (state.dungeonSync.isActiveMazeRun(p.serial)) {
+      if (observeMazeRunLocked(p, nowMs, mazeAdvances, mazeSettlements)) {
+        return;
+      }
+    }
+    PartyDungeonSync.RunTermination termination = reconcileActiveRunLocked(state, p, nowNs);
+    if (termination != null) {
+      terminatedRuns.add(termination);
+    }
+  }
+
+  private boolean observeMazeRunLocked(
+      MutableParty p,
+      long nowMs,
+      List<MazeAdvanceTask> mazeAdvances,
+      List<MazeSettleTask> mazeSettlements) {
+    String launchVillage = state.dungeonSync.launchVillage(p.serial);
+    String bossSectorId = state.dungeonSync.mazeBossSectorId(p.serial);
+    PartyDungeonSync.MazeRunSnapshot mazeSnap = state.dungeonSync.getMazeRunSnapshot(p.serial);
+    boolean anyInDungeon = false;
+    boolean bossCleared = state.dungeonSync.isMazeBossClearedObserved(p.serial);
+    String observedSector = null;
+    for (MutableMember m : p.members.values()) {
+      Session session = state.findSessionByCharId(m.charId);
+      if (session == null) {
+        continue;
+      }
+      Set<String> cleared = session.clearedSectors();
+      if (bossSectorId != null && cleared != null && cleared.contains(bossSectorId)) {
+        state.dungeonSync.markMazeBossClearedObserved(p.serial);
+        bossCleared = true;
+      }
+      if (isMemberSessionInDungeon(session, launchVillage)) {
+        anyInDungeon = true;
+        String sector = session.combatSector();
+        if (observedSector == null
+            && sector != null
+            && !sector.isBlank()
+            && (mazeSnap == null || !sector.equals(mazeSnap.currentSectorId()))) {
+          observedSector = sector;
+        }
+      }
+    }
+    if (anyInDungeon) {
+      if (observedSector != null) {
+        mazeAdvances.add(new MazeAdvanceTask(p.serial, observedSector, nowMs));
+      }
+      return false;
+    }
+    if (state.dungeonSync.isObservedInDungeon(p.serial)) {
+      mazeSettlements.add(new MazeSettleTask(p.serial, bossCleared, nowMs));
+      return true;
+    }
+    return false;
+  }
+
+  private PartyDungeonSync.RunTermination refreshReconnectedMemberLocked(
+      int charId, Session replacement) {
+    MutableParty p = state.byMember.get(charId);
+    if (p == null) {
+      return null;
+    }
+    return convergeReconnectedMemberLocked(p, charId, replacement, true);
+  }
+
+  private PartyDungeonSync.RunTermination convergeReconnectedMemberLocked(
+      MutableParty p, int charId, Session session, boolean removeIfNotInActiveRun) {
     MutableMember m = p.members.get(charId);
     if (m != null) {
-      m.syncFromSession(replacement);
-      m.ready = false;
-      m.inWarpGate = false;
-      m.warpGateId = "";
-      state.bridgeReadyRoom(charId, false);
+      m.syncFromSession(session);
+      if (removeIfNotInActiveRun) {
+        m.ready = false;
+        m.inWarpGate = false;
+        m.warpGateId = "";
+        state.bridgeReadyRoom(charId, false);
+      }
+    }
+    p.disconnectedMembers.remove(charId);
+    state.dungeonSync.markMemberReconnected(p.serial, charId);
+    if (!removeIfNotInActiveRun) {
+      return null;
     }
     PartyDungeonSync.RunSnapshot activeRun = state.dungeonSync.snapshot(p.serial);
     if (activeRun != null && !activeRun.completed()
-        && !isSessionInActiveRun(replacement, activeRun)) {
-      state.dungeonSync.removeMemberFromActiveRun(p.serial, charId);
+        && !isSessionInActiveRun(session, activeRun)) {
+      return state.dungeonSync.removeMemberFromActiveRun(p.serial, charId);
     }
+    return null;
   }
 
   private static boolean hasActiveDungeonRun(Session session) {
@@ -1190,6 +2103,10 @@ public final class PartyRuntimeService {
     if (!p.enterWaiting || p.members.isEmpty()) {
       return null;
     }
+    PartySnapshot timedOut = reconcileEnterWaitingTimeoutLocked(state, p, state.nowNs());
+    if (timedOut != null) {
+      return new EnterCompletion(timedOut, null, List.of(), false, true);
+    }
     List<MemberSnapshot> pruned = state.pruneInactiveMembers(p, -1);
     if (p.members.isEmpty()) {
       state.parties.remove(p.serial);
@@ -1200,7 +2117,7 @@ public final class PartyRuntimeService {
     boolean leaderChanged = false;
     if (!p.members.containsKey(p.leaderCharId)) {
       int oldLeaderCharId = p.leaderCharId;
-      p.leaderCharId = p.members.keySet().iterator().next();
+      p.leaderCharId = state.pickNextLeaderLocked(p);
       leaderChanged = true;
       state.clearPendingInvitesByInviter(p.serial, oldLeaderCharId);
     }
@@ -1210,7 +2127,9 @@ public final class PartyRuntimeService {
       }
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, false);
     }
-    if (!validateAllMembersForEnterLocked(p)) {
+    if (!validateAllMembersForEnterLocked(p)
+        || validateMazeEntryLocked(p, p.parallelMazeStep, Map.of()) != null
+        || validateAllMembersEntryPrereqsLocked(p, p.parallelMazeStep) != null) {
       resetEnterWaitingLocked(p);
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, true);
     }
@@ -1222,6 +2141,13 @@ public final class PartyRuntimeService {
         return null;
       }
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, false);
+    }
+    for (MutableMember m : p.members.values()) {
+      Session memberSession = state.findSessionByCharId(m.charId);
+      if (memberSession != null) {
+        state.dungeonSync.seedMemberActivity(
+            p.serial, m.charId, captureActivityDigest(memberSession));
+      }
     }
     state.bridgeLaunchRoom(p.leaderCharId);
     resetEnterWaitingLocked(p);
@@ -1371,7 +2297,7 @@ public final class PartyRuntimeService {
     ActionResult error = null;
     synchronized (state) {
       MutableParty p = state.byMember.get(leader.characterId());
-      if (p == null || (partySerial > 0 && p.serial != partySerial)) {
+      if (p == null || partySerial <= 0 || p.serial != partySerial) {
         error = new ActionResult(Status.PARTY_NOT_FOUND, 1, "PARTY_NOT_FOUND", null);
       } else {
         reconcile = reconcileLeaderIfOfflineLocked(p);
@@ -1386,6 +2312,8 @@ public final class PartyRuntimeService {
           String resolvedStageId = null;
           if (state.dungeonSync.hasActiveRun(p.serial)) {
             error = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+          } else if (p.enterWaiting) {
+            error = new ActionResult(Status.INVALID_STATE, 9, "ENTER_WAITING", p.snapshot());
           } else if (stageHash != 0 && !state.stageHashToId.isEmpty()) {
             resolvedStageId = state.resolveStageId(stageHash);
             if (resolvedStageId == null || resolvedStageId.isBlank()) {

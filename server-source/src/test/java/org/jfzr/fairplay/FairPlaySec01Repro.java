@@ -59,8 +59,8 @@ public final class FairPlaySec01Repro {
           AdminSupport.rows(conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", banId);
       check(
           !stored.isEmpty()
-              && "2001:db8:0:0:0:0:0:1".equals(stored.getFirst().get("target_value")),
-          "IPv6 stored in canonical expanded form");
+              && "2001:db8::1".equals(stored.getFirst().get("target_value")),
+          "IPv6 stored in canonical RFC 5952 form");
       // Direct-insert legacy compressed IPv6 row
       AdminSupport.update(
           conn,

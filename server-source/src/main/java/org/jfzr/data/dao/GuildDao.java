@@ -13,14 +13,33 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 
 public final class GuildDao {
   public static final long DEFAULT_SKILL_DURATION_MS = 30L * 24L * 60L * 60L * 1000L;
   public static final long DEFAULT_RENAME_COOLDOWN_MS = 7L * 24L * 60L * 60L * 1000L;
+  public static final int AUTH_MASK_MASTER = 1;
+  public static final int AUTH_MASK_MANAGER = 2;
+  public static final int AUTH_MASK_NORMAL = 4;
+  public static final int AUTH_MASK_ALL = AUTH_MASK_MASTER | AUTH_MASK_MANAGER | AUTH_MASK_NORMAL;
+  public static final String AUTH_KEY_KICK = "KICK";
+  public static final String AUTH_KEY_NOTICE = "NOTICE";
+  public static final String AUTH_KEY_PROMOTION = "PROMOTION";
+  public static final String AUTH_KEY_RECRUIT = "RECRUIT";
+  public static final String AUTH_KEY_SIEGE = "SIEGE";
+  public static final String AUTH_KEY_DISTRIBUTE_DIA = "DISTRIBUTE_DIA";
+  public static final String AUTH_KEY_MEMO = "MEMO";
+  public static final String RULE_SKILL_EXTEND_GOLD_COST = "GuildSkillExtendGoldCost";
+  public static final String RULE_SKILL_RESET_GOLD_COST = "GuildSkillResetGoldCost";
+  public static final String RULE_RENAME_GOLD_COST = "GuildRenameGoldCost";
   private static final int DEFAULT_MAX_GUILD_ID_LENGTH = 12;
-  static final String ALIVE_CHARACTER_PREDICATE =
-      "(delete_at IS NULL OR trim(delete_at) = '')";
+  static final String ALIVE_CHARACTER_PREDICATE = "delete_at IS NULL";
+  private static final WeakHashMap<Database, Boolean> DELETE_AT_COLUMN_CACHE =
+      new WeakHashMap<>();
+  private static final ThreadLocal<Database> ACTIVE_DATABASE = new ThreadLocal<>();
+  private static final AtomicLong DELETE_AT_PROBE_COUNT = new AtomicLong();
   private static final String DDL_SKILL_STATE =
       "CREATE TABLE IF NOT EXISTS guild_skill_state("
           + "guild_id INTEGER NOT NULL, skill_id TEXT NOT NULL, "
@@ -39,16 +58,40 @@ public final class GuildDao {
   }
 
   static String alivePredicate(Connection connection, String alias) throws SQLException {
-    if (!hasDeleteAtColumn(connection)) {
+    return alivePredicate(ACTIVE_DATABASE.get(), connection, alias);
+  }
+
+  static String alivePredicate(Database database, Connection connection, String alias)
+      throws SQLException {
+    if (!hasDeleteAtColumn(database, connection)) {
       return "1=1";
     }
     if (alias == null || alias.isEmpty()) {
       return ALIVE_CHARACTER_PREDICATE;
     }
-    return "(" + alias + ".delete_at IS NULL OR trim(" + alias + ".delete_at) = '')";
+    return alias + ".delete_at IS NULL";
+  }
+
+  private static boolean hasDeleteAtColumn(Database database, Connection connection)
+      throws SQLException {
+    if (database != null) {
+      synchronized (DELETE_AT_COLUMN_CACHE) {
+        if (Boolean.TRUE.equals(DELETE_AT_COLUMN_CACHE.get(database))) {
+          return true;
+        }
+      }
+    }
+    boolean exists = hasDeleteAtColumn(connection);
+    if (exists && database != null) {
+      synchronized (DELETE_AT_COLUMN_CACHE) {
+        DELETE_AT_COLUMN_CACHE.put(database, Boolean.TRUE);
+      }
+    }
+    return exists;
   }
 
   private static boolean hasDeleteAtColumn(Connection connection) throws SQLException {
+    DELETE_AT_PROBE_COUNT.incrementAndGet();
     try (PreparedStatement query = connection.prepareStatement("PRAGMA table_info(game_character)");
         ResultSet rows = query.executeQuery()) {
       while (rows.next()) {
@@ -58,6 +101,10 @@ public final class GuildDao {
       }
       return false;
     }
+  }
+
+  static long deleteAtProbeCount() {
+    return DELETE_AT_PROBE_COUNT.get();
   }
 
   static boolean hasValidMaster(Connection connection, long guildId, long masterId)
@@ -122,12 +169,20 @@ public final class GuildDao {
   }
 
   <T> T transaction(GuildDao.Work<T> work) {
+    Database previous = ACTIVE_DATABASE.get();
+    ACTIVE_DATABASE.set(db);
     try (Connection connection = db.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
       T value = work.run(connection);
       tx.commit();
       return value;
     } catch (Exception failure) {
       throw new IllegalStateException("Guild transaction failed", failure);
+    } finally {
+      if (previous == null) {
+        ACTIVE_DATABASE.remove();
+      } else {
+        ACTIVE_DATABASE.set(previous);
+      }
     }
   }
 
@@ -155,8 +210,8 @@ public final class GuildDao {
       default -> "g.guild_id";
     };
     try (Connection connection = db.open()) {
-      String aliveCh = alivePredicate(connection, "ch");
-      String aliveMember = alivePredicate(connection, "gc");
+      String aliveCh = alivePredicate(db, connection, "ch");
+      String aliveMember = alivePredicate(db, connection, "gc");
       String countSubquery =
           "(SELECT count(*) FROM guild_member gm JOIN game_character gc ON gc.id=gm.character_id"
               + " WHERE gm.guild_id=g.id AND " + aliveMember + ")";
@@ -204,7 +259,7 @@ public final class GuildDao {
       var labels = new ArrayList<FloatingLabel>();
       for (int start = 0; start < names.size(); start += 200) {
         int end = Math.min(names.size(), start + 200);
-        appendLabels(connection, names.subList(start, end), labels);
+        appendLabels(db, connection, names.subList(start, end), labels);
       }
       connection.commit();
       return List.copyOf(labels);
@@ -214,12 +269,13 @@ public final class GuildDao {
   }
 
   private static void appendLabels(
-      Connection connection, List<String> names, List<FloatingLabel> labels) throws Exception {
+      Database database, Connection connection, List<String> names, List<FloatingLabel> labels)
+      throws Exception {
     var values = new java.util.StringJoiner(",");
     for (int index = 0; index < names.size(); index++) {
       values.add("(" + index + ",?)");
     }
-    String alive = alivePredicate(connection, "");
+    String alive = alivePredicate(database, connection, "");
     String sql = "WITH requested(seq,name) AS (VALUES " + values + ") "
         + "SELECT r.name, g.id, g.guild_id, g.novice, m.title "
         + "FROM requested r JOIN game_character c ON c.id=("
@@ -237,6 +293,7 @@ public final class GuildDao {
 
   private static void readLabels(
       Connection connection, PreparedStatement query, List<FloatingLabel> labels) throws Exception {
+    int maxTitle = GuildTextPolicy.maxMemberTitle(connection);
     String noviceName = null;
     try (var rows = query.executeQuery()) {
       while (rows.next()) {
@@ -252,7 +309,9 @@ public final class GuildDao {
           }
           guild = noviceName;
         }
-        labels.add(new FloatingLabel(player, guild, rows.getString(5)));
+        labels.add(
+            new FloatingLabel(
+                player, guild, GuildTextPolicy.clampForWire(rows.getString(5), maxTitle)));
       }
     }
   }
@@ -260,7 +319,7 @@ public final class GuildDao {
   public int memberCount(long guildId) {
     try (var connection = db.open()) {
       String sql = "SELECT count(*) FROM guild_member m JOIN game_character c ON c.id=m.character_id"
-          + " WHERE m.guild_id=? AND " + alivePredicate(connection, "c");
+          + " WHERE m.guild_id=? AND " + alivePredicate(db, connection, "c");
       try (var query = connection.prepareStatement(sql)) {
         query.setLong(1, guildId);
         try (var rows = query.executeQuery()) {
@@ -301,8 +360,10 @@ public final class GuildDao {
               + " FROM guild_member m JOIN game_character ch ON ch.id=m.character_id"
               + " LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
               + " LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id"
-              + " WHERE m.guild_id=? AND " + alivePredicate(connection, "ch")
+              + " WHERE m.guild_id=? AND " + alivePredicate(db, connection, "ch")
               + " GROUP BY ch.id ORDER BY CASE m.grade WHEN 'MASTER' THEN 0 WHEN 'MANAGER' THEN 1 ELSE 2 END,ch.id";
+      int maxTitle = GuildTextPolicy.maxMemberTitle(connection);
+      int maxMemo = GuildTextPolicy.maxMemberMemo(connection);
       try (PreparedStatement findGuildMember = connection.prepareStatement(sql)) {
         findGuildMember.setLong(1, membersId);
         var matches = new ArrayList<GuildDao.Member>();
@@ -311,7 +372,9 @@ public final class GuildDao {
             matches.add(new GuildDao.Member(
                 rows.getLong("character_id"), rows.getLong("guild_id"),
                 rows.getString("name"), rows.getInt("level"), rows.getString("class_code"),
-                rows.getString("grade"), rows.getString("title"), rows.getString("memo"),
+                rows.getString("grade"),
+                GuildTextPolicy.clampForWire(rows.getString("title"), maxTitle),
+                GuildTextPolicy.clampForWire(rows.getString("memo"), maxMemo),
                 rows.getLong("joined_at"), rows.getLong("contribution"),
                 rows.getLong("coin"), rows.getLong("oid_player")));
           }
@@ -330,8 +393,9 @@ public final class GuildDao {
               + " FROM guild_application a JOIN game_character ch ON ch.id=a.character_id"
               + " LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id"
               + " LEFT JOIN character_protocol_identity ri ON ri.character_id=ch.id"
-              + " WHERE a.guild_id=? AND " + alivePredicate(connection, "ch")
+              + " WHERE a.guild_id=? AND " + alivePredicate(db, connection, "ch")
               + " GROUP BY ch.id ORDER BY a.created_at,ch.id";
+      int maxMemo = GuildTextPolicy.maxApplicationMemo(connection);
       try (PreparedStatement findGuildApplication = connection.prepareStatement(sql)) {
         findGuildApplication.setLong(1, applicantsId);
         var matches = new ArrayList<GuildDao.Applicant>();
@@ -339,7 +403,8 @@ public final class GuildDao {
           while (rows.next()) {
             matches.add(new GuildDao.Applicant(
                 rows.getLong(1), rows.getString(2), rows.getString(4),
-                rows.getInt(3), rows.getString(5), rows.getLong(6)));
+                rows.getInt(3), GuildTextPolicy.clampForWire(rows.getString(5), maxMemo),
+                rows.getLong(6)));
           }
         }
         return matches;
@@ -371,7 +436,7 @@ public final class GuildDao {
     return GuildGovernance.leave(this, leaveId, leaveKey);
   }
 
-  public GuildDao.Change breakup(long breakupId, String breakupKey) {
+  public GuildDao.Dissolution breakup(long breakupId, String breakupKey) {
     return GuildGovernance.breakup(this, breakupId, breakupKey);
   }
 
@@ -396,7 +461,7 @@ public final class GuildDao {
   public long character(String characterKey) {
     try (Connection connection = db.open()) {
       String sql = "SELECT id FROM game_character WHERE name=? AND "
-          + alivePredicate(connection, "") + " ORDER BY id ASC LIMIT 1";
+          + alivePredicate(db, connection, "") + " ORDER BY id ASC LIMIT 1";
       try (PreparedStatement findGameCharacter = connection.prepareStatement(sql)) {
         findGameCharacter.setString(1, characterKey);
         try (ResultSet rows = findGameCharacter.executeQuery()) {
@@ -410,14 +475,130 @@ public final class GuildDao {
 
   public GuildDao.Change invite(
       long inviteId, String inviteKey, String inputInviteKey, String localInviteKey) {
+    GuildDao.Change denied = precheckInviteAuthority(inviteId, inviteKey);
+    if (denied != null) {
+      return denied;
+    }
     return GuildInvitations.invite(this, inviteId, inviteKey, inputInviteKey, localInviteKey);
   }
 
   public GuildDao.Change acceptInvite(long acceptInviteId, String acceptInviteKey,
       long inputAcceptInviteId, String inputAcceptInviteKey, long localAcceptInviteId,
       String localAcceptInviteKey, boolean enabled) {
+    GuildDao.Change denied =
+        precheckAcceptInviteAuthority(acceptInviteId, acceptInviteKey, inputAcceptInviteId);
+    if (denied != null) {
+      return denied;
+    }
     return GuildInvitations.acceptInvite(this, acceptInviteId, acceptInviteKey, inputAcceptInviteId,
         inputAcceptInviteKey, localAcceptInviteId, localAcceptInviteKey, enabled);
+  }
+
+  private GuildDao.Change precheckInviteAuthority(long inviteId, String inviteKey) {
+    try (Connection connection = db.open()) {
+      GuildDao.Guild guild = GuildDirectory.current(connection, inviteId);
+      if (guild == null || guild.novice() || !guild.id().equals(inviteKey)) {
+        return null;
+      }
+      String grade = GuildMembership.grade(connection, inviteId, guild.oid());
+      if (!hasAuthority(connection, guild.oid(), grade, AUTH_KEY_RECRUIT, true)) {
+        return new GuildDao.Change(5, guild, 0L, false);
+      }
+      return null;
+    } catch (Exception failure) {
+      throw new IllegalStateException("Guild invite authority check failed", failure);
+    }
+  }
+
+  private GuildDao.Change precheckAcceptInviteAuthority(
+      long acceptInviteId, String acceptInviteKey, long inputAcceptInviteId) {
+    return transaction(connection -> {
+      GuildDao.Guild guild = GuildDirectory.find(connection, inputAcceptInviteId, acceptInviteKey);
+      if (guild == null || guild.novice() || !guild.id().equals(acceptInviteKey)) {
+        return null;
+      }
+      long inviterId = lookupInvitationInviter(connection, guild.oid(), acceptInviteId);
+      if (inviterId <= 0L) {
+        return null;
+      }
+      String inviterGrade = GuildMembership.grade(connection, inviterId, guild.oid());
+      if (hasAuthority(connection, guild.oid(), inviterGrade, AUTH_KEY_RECRUIT, true)) {
+        return null;
+      }
+      try (PreparedStatement delete = connection.prepareStatement(
+          "DELETE FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
+        delete.setLong(1, guild.oid());
+        delete.setLong(2, acceptInviteId);
+        delete.executeUpdate();
+      }
+      return new GuildDao.Change(5, guild, acceptInviteId, false);
+    });
+  }
+
+  private static long lookupInvitationInviter(
+      Connection connection, long guildId, long inviteeId) throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(
+        "SELECT inviter_id FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
+      query.setLong(1, guildId);
+      query.setLong(2, inviteeId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  public boolean hasAuthority(long guildId, String grade, String authorityKey) {
+    try (Connection connection = db.open()) {
+      return hasAuthority(connection, guildId, grade, authorityKey);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Cannot read guild management authority", failure);
+    }
+  }
+
+  public static boolean hasAuthority(
+      Connection connection, long guildId, String grade, String authorityKey) throws SQLException {
+    boolean defaultManagerAllowed = !AUTH_KEY_DISTRIBUTE_DIA.equals(authorityKey);
+    return hasAuthority(connection, guildId, grade, authorityKey, defaultManagerAllowed);
+  }
+
+  public static boolean hasAuthority(
+      Connection connection,
+      long guildId,
+      String grade,
+      String authorityKey,
+      boolean defaultManagerAllowed) throws SQLException {
+    if ("MASTER".equalsIgnoreCase(grade)) {
+      return true;
+    }
+    int bit = authorityGradeBit(grade);
+    if (bit == 0) {
+      return false;
+    }
+    if (guildId <= 0L || !hasTable(connection, "guild_management_authority")) {
+      return defaultManagerAllowed && bit == AUTH_MASK_MANAGER;
+    }
+    String sql =
+        "SELECT granted_mask FROM guild_management_authority WHERE guild_id=? AND authority_key=?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, guildId);
+      query.setString(2, authorityKey);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return defaultManagerAllowed && bit == AUTH_MASK_MANAGER;
+        }
+        return (rows.getInt(1) & bit) != 0;
+      }
+    }
+  }
+
+  private static int authorityGradeBit(String grade) {
+    if ("MANAGER".equalsIgnoreCase(grade)) {
+      return AUTH_MASK_MANAGER;
+    }
+    if ("NORMAL".equalsIgnoreCase(grade)) {
+      return AUTH_MASK_NORMAL;
+    }
+    return 0;
   }
 
   public GuildDao.Change delegate(
@@ -486,6 +667,10 @@ public final class GuildDao {
     if (guildNameExists(conn, newGuildId)) {
       return new RenameResult(4, actor.id(), existingBlock);
     }
+    long renameCost = renameGoldCost(conn);
+    if (renameCost > 0L && !debitCharacterGold(conn, characterId, renameCost)) {
+      return new RenameResult(6, actor.id(), existingBlock);
+    }
     try (PreparedStatement up = conn.prepareStatement("UPDATE game_guild SET guild_id=? WHERE id=?")) {
       up.setString(1, newGuildId);
       up.setLong(2, actor.oid());
@@ -506,14 +691,20 @@ public final class GuildDao {
 
   public static ActorGuild loadOfficerGuild(
       Connection conn, long characterId, String requestedGuildId) throws SQLException {
+    return loadOfficerGuild(conn, characterId, requestedGuildId, AUTH_KEY_PROMOTION);
+  }
+
+  public static ActorGuild loadOfficerGuild(
+      Connection conn, long characterId, String requestedGuildId, String authorityKey)
+      throws SQLException {
     ActorGuild actor = loadActorGuild(conn, characterId);
     if (actor == null || actor.novice()) {
       return null;
     }
-    if (!"MASTER".equals(actor.grade()) && !"MANAGER".equals(actor.grade())) {
+    if (requestedGuildId != null && !requestedGuildId.isBlank() && !actor.id().equals(requestedGuildId)) {
       return null;
     }
-    if (requestedGuildId != null && !requestedGuildId.isBlank() && !actor.id().equals(requestedGuildId)) {
+    if (!hasAuthority(conn, actor.oid(), actor.grade(), authorityKey)) {
       return null;
     }
     return actor;
@@ -585,6 +776,72 @@ public final class GuildDao {
     return days > 0 ? days * 86_400_000L : DEFAULT_RENAME_COOLDOWN_MS;
   }
 
+  public static long skillExtendGoldCost(Connection conn) throws SQLException {
+    return readRuleLong(conn, 0L, RULE_SKILL_EXTEND_GOLD_COST, "CostToExtendGuildSkill");
+  }
+
+  public static long skillResetGoldCost(Connection conn) throws SQLException {
+    return readRuleLong(conn, 0L, RULE_SKILL_RESET_GOLD_COST, "CostToResetGuildSkill");
+  }
+
+  public static long renameGoldCost(Connection conn) throws SQLException {
+    return readRuleLong(
+        conn, 0L, RULE_RENAME_GOLD_COST, "CostToChangeGuildId", "CostToRenameGuild");
+  }
+
+  public static boolean debitCharacterGold(Connection conn, long characterId, long cost)
+      throws SQLException {
+    if (cost <= 0L) {
+      return true;
+    }
+    if (characterId <= 0L || !hasTable(conn, "game_character")
+        || !hasColumn(conn, "game_character", "gold")) {
+      return false;
+    }
+    String sql = "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, cost);
+      ps.setLong(2, characterId);
+      ps.setLong(3, cost);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  static boolean hasColumn(Connection conn, String table, String column)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + table + ")");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static long readRuleLong(Connection conn, long fallback, String... keys)
+      throws SQLException {
+    if (!hasTable(conn, "guild_rule")) {
+      return fallback;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("SELECT value FROM guild_rule WHERE key=?")) {
+      for (String key : keys) {
+        ps.setString(1, key);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            try {
+              return Math.max(0L, Long.parseLong(rs.getString(1).trim()));
+            } catch (NumberFormatException ignored) {
+              return fallback;
+            }
+          }
+        }
+      }
+    }
+    return fallback;
+  }
+
   private static int readRuleInt(Connection conn, String key, int fallback) throws SQLException {
     if (!hasTable(conn, "guild_rule")) {
       return fallback;
@@ -645,6 +902,12 @@ public final class GuildDao {
       long character, String name, String classCode, int level, String memo, long oidPlayer) {}
 
   public static record Change(int result, GuildDao.Guild guild, long target, boolean changed) {}
+
+  public static record DissolvedMember(long character, String name) {}
+
+  public static record Dissolution(
+      int result, GuildDao.Guild guild, long target, boolean changed,
+      List<DissolvedMember> members) {}
 
   public static record Guild(long oid, String id, String promotion, long master, int level,
       int capacity, boolean novice, boolean hidden, String noticeTitle, String noticeContent,

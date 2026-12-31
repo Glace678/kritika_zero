@@ -11,6 +11,60 @@ import org.jfzr.protocol.*;
 
 /** Tests only: independently consume complete native TCP bodies saved by the loopback client. */
 public final class AppearanceWireCheck {
+  public static final int MAX_CREATE_PART_INDEX = 127;
+  public static final int MAX_CREATE_SKIN_INDEX = 63;
+  private static final Set<String> VALID_APPEARANCE_SLOTS =
+      Set.of(PlayerManagement.APPEARANCE_SLOTS);
+
+  public static boolean isValidCreateGender(int playerGender) {
+    return playerGender == 1 || playerGender == 2;
+  }
+
+  public static boolean isValidCreateCustomizing(PlayerManagement.Customizing customizing) {
+    if (customizing == null || customizing.parts() == null) {
+      return false;
+    }
+    List<Map<String, Object>> parts = customizing.parts();
+    if (parts.isEmpty() || parts.size() > PlayerManagement.APPEARANCE_SLOTS.length) {
+      return false;
+    }
+    int skinIndex = customizing.skinIndex();
+    if (skinIndex < 0 || skinIndex > MAX_CREATE_SKIN_INDEX) {
+      return false;
+    }
+    Set<String> seenParts = new HashSet<>(parts.size());
+    for (Map<String, Object> part : parts) {
+      if (!isValidCreatePart(part, seenParts)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean isValidCreatePart(Map<String, Object> part, Set<String> seenParts) {
+    if (part == null) {
+      return false;
+    }
+    Object rawPartType = part.get("PartType");
+    if (!(rawPartType instanceof String partType) || partType.isEmpty()) {
+      return false;
+    }
+    if (!VALID_APPEARANCE_SLOTS.contains(partType) || !seenParts.add(partType)) {
+      return false;
+    }
+    return isValidCreatePartIndex(part.get("SelectedMeshInfoIndex"))
+        && isValidCreatePartIndex(part.get("SelectedPart1ColorIndex"))
+        && isValidCreatePartIndex(part.get("SelectedPart2ColorIndex"));
+  }
+
+  private static boolean isValidCreatePartIndex(Object raw) {
+    if (!(raw instanceof Number number)) {
+      return false;
+    }
+    long value = number.longValue();
+    return value >= 0L && value <= MAX_CREATE_PART_INDEX;
+  }
+
   private static void check(boolean ok, String message) {
     if (!ok) {
       throw new AssertionError(message);

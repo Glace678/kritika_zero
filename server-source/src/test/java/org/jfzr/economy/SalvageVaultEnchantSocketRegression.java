@@ -42,9 +42,10 @@ public final class SalvageVaultEnchantSocketRegression {
     verifyUnsupportedExtensionRejection(tempDir.resolve("reject-ext.db"), resource);
     verifyNoOrphansOnDirectDisassemble(tempDir.resolve("direct-clean.db"), resource);
     verifyLegacyMinimalSchemaCompatibility(tempDir.resolve("legacy-minimal.db"), resource);
+    verifyRestoreSkipsLeadingExpiredMaterial(tempDir.resolve("expired-material.db"), resource);
     System.out.println(
         "PASS SalvageVaultEnchantSocketRegression enchantSocketRestore=true "
-            + "unsupportedRejected=true directCleanup=true legacyCompat=true");
+            + "unsupportedRejected=true directCleanup=true legacyCompat=true expiredMaterialSkipped=true");
   }
 
   private static void verifyEnchantAndSocketRestore(Path dbFile, Path resource) throws Exception {
@@ -165,6 +166,47 @@ public final class SalvageVaultEnchantSocketRegression {
       var recovered = vault.restore(OWNER, vault.offers(OWNER).getFirst().ticket());
       require(recovered.item().id() == targetId, "legacy restore row mismatch");
       require(Arrays.equals(wireBefore, encodeGearAt(db, 0, 5)), "legacy restore wire mismatch");
+    }
+  }
+
+  private static void verifyRestoreSkipsLeadingExpiredMaterial(Path dbFile, Path resource) throws Exception {
+    System.setProperty("jfzr.p14.salvageRecoveryVault", "true");
+    try (Database db = openSeededDb(dbFile, resource, true)) {
+      long targetId = itemIdAt(db, 0, 5);
+      byte[] wireBefore = encodeGearAt(db, 0, 5);
+      exec(db, """
+          INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,
+            item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,expire_time,tab)
+          VALUES(1,0,0,200020,0,'material_Lapisium_Shard',2,'LOW',100.0,5,0,0,'2020-01-01 00:00:00',3)
+          """);
+      var service = new DisassembleService(db, new SalvageFormulas(resource), new SplittableRandom(0));
+      service.execute(OWNER, List.of(new DisassembleService.Slot(0, 5)));
+      require(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=1")
+          == 2, "expected granted unexpired shard stack at trailing slot");
+
+      var vault = new SalvageRecoveryVault(db);
+      var recovered = vault.restore(OWNER, vault.offers(OWNER).getFirst().ticket());
+      require(recovered.item().id() == targetId, "restored gear id mismatch with leading expired shard");
+      require(recovered.wallet() == START_GOLD, "gold not restored to start balance");
+      require(Arrays.equals(wireBefore, encodeGearAt(db, 0, 5)), "wire bytes changed after expired-skip restore");
+      require(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=0")
+          == 5, "leading expired shard stack must remain untouched");
+      require(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=1")
+          == 0, "trailing valid shard stack must be consumed");
+
+      service.execute(OWNER, List.of(new DisassembleService.Slot(0, 6)));
+      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=1");
+      long ticket = vault.offers(OWNER).getFirst().ticket();
+      long goldBeforeFail = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+      expectRejected(() -> vault.restore(OWNER, ticket), "Missing granted materials to return");
+      require(scalar(db, "SELECT count(*) FROM p14_salvage_recovery WHERE ticket=?", ticket) == 1,
+          "ticket must remain after expired-only rejection");
+      require(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeFail,
+          "gold must roll back after expired-only rejection");
+      require(scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=0")
+          == 5, "expired shard stack must remain intact after rejection");
+      require(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=0 AND slot_index=6")
+          == 0, "gear must not be restored on expired-only rejection");
     }
   }
 

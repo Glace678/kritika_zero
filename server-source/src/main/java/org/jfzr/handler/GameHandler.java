@@ -4,9 +4,17 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.EconomyPacketRouter;
@@ -28,15 +36,20 @@ import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.net.aoi.VillagePositionStream;
+import org.jfzr.protocol.CreateReplyBuilder;
 import org.jfzr.protocol.GameBatch;
+import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.protocol.PlayerManagement;
+import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.pvp.arena.autobattle.AutoBattleRooms;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -67,16 +80,27 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   static final long AUDIT_LOG_WINDOW_MS =
       Math.max(0L, Long.getLong("jfzr.audit.logWindowMs", 5000L));
   private static final int MAX_TRACKED_AUDIT_OPCODES = 256;
+  static final String MAX_CONSECUTIVE_ROUTE_FAILURES_PROP =
+      "jfzr.game.maxConsecutiveRouteFailures";
+  private static final int DEFAULT_MAX_CONSECUTIVE_ROUTE_FAILURES = 5;
   private final AtomicLong isolatedOpcodeHits = new AtomicLong();
   private final AtomicLong unregisteredOpcodeHits = new AtomicLong();
   private final AtomicLong loadingGateBlockedHits = new AtomicLong();
+  private final AtomicLong sceneBlockedHits = new AtomicLong();
+  private final AtomicLong loadingGateViolations = new AtomicLong();
   private final OpcodeRateLimiter isolatedLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unregisteredLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter loadingGateLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter sceneGateLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter loadingGateViolationLogLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   private final OpcodeRateLimiter unroutedDetailLimiter =
+      new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
+  private final OpcodeRateLimiter nonOwnerLogLimiter =
       new OpcodeRateLimiter(MAX_TRACKED_AUDIT_OPCODES);
   static final int NOTICE_LIST_TAG = 960289610;
   static final int QUEST_STATE_FIELD_TAG = 57287;
@@ -92,6 +116,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       new org.jfzr.feature.zenith.EndlessRiftSessionService();
   final org.jfzr.party.PartyRuntimeService partyService;
   private final ConcurrentHashMap<String, Session> activeGameSessions = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, AtomicInteger> consecutiveRouteFailures =
+      new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Session> pendingHandovers = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, Set<Session>> drainingByAccount = new ConcurrentHashMap<>();
   private final Object[] accountLocks = createAccountLocks(64);
 
   public GameHandler(GameContext inputCtx) {
@@ -115,6 +143,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     org.jfzr.fairplay.FairPlayReportBridge.bindCaptchaIssuer(
         inputCtx.database(),
         session -> org.jfzr.feature.P12EventSessionService.issueCaptchaChallenge(inputCtx, session));
+    SocialRuntimeBridge.bind(this);
   }
 
   @Override
@@ -130,7 +159,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onPacket(Session clientSession, Packet packet) {
-    if (clientSession.isRevoked()) {
+    if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
       closeChannelQuietly(clientSession);
       return;
     }
@@ -142,20 +171,36 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         closeChannelQuietly(clientSession);
         return;
       }
+      resolveCanonicalAccount(clientSession);
       if (rejectSuspendedSwitch(clientSession)) {
         return;
       }
-      if (!claimAccountSession(clientSession)) {
+      if (!claimAccountSession(clientSession, packet)) {
         return;
       }
-      this.ctx.observeReturneeLogin(clientSession);
+      try {
+        this.ctx.observeReturneeLogin(clientSession);
+      } catch (RuntimeException failure) {
+        log.warn(
+            "[Game] returnee login observation failed session={} account={}",
+            sessionId(clientSession),
+            sessionAccount(clientSession),
+            failure);
+        clientSession.revoke();
+        closeChannelQuietly(clientSession);
+        return;
+      }
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
       closeChannelQuietly(clientSession);
       return;
     }
+    dispatchPacketInBatch(clientSession, packet);
+  }
+
+  private void dispatchPacketInBatch(Session clientSession, Packet packet) {
     try (GameBatch.Scope scope = GameBatch.forSession(this.ctx, clientSession)) {
-      this.handlePacket(clientSession, packet);
-      if (org.jfzr.session.StageRoom.observationEnabled()) {
+      boolean succeeded = this.handlePacket(clientSession, packet);
+      if (succeeded && org.jfzr.session.StageRoom.observationEnabled()) {
         clientSession.stageRoom().enableObservation();
       }
     }
@@ -199,85 +244,354 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return locks;
   }
 
+  static String normalizeAccountKey(String account) {
+    return account == null ? "" : account.toLowerCase(Locale.ROOT);
+  }
+
+  private void resolveCanonicalAccount(Session session) {
+    if (session == null
+        || session.accountId() <= 0L
+        || this.ctx == null
+        || this.ctx.database() == null) {
+      return;
+    }
+    long accountId = session.accountId();
+    try (Connection connection = this.ctx.database().open();
+        PreparedStatement select =
+            connection.prepareStatement("SELECT login FROM account WHERE id = ? LIMIT 1")) {
+      select.setLong(1, accountId);
+      try (ResultSet rows = select.executeQuery()) {
+        if (rows.next()) {
+          String canonicalLogin = rows.getString(1);
+          if (canonicalLogin != null && !canonicalLogin.isBlank()) {
+            session.account(canonicalLogin);
+            session.accountId(accountId);
+          }
+        }
+      }
+    } catch (SQLException failure) {
+      log.warn(
+          "[Game] canonical account lookup failed accountId={}: {}",
+          accountId,
+          failure.getMessage());
+    }
+  }
+
   private Object accountLock(String account) {
-    return this.accountLocks[Math.floorMod(account.hashCode(), this.accountLocks.length)];
+    String key = SessionManager.accountKey(account);
+    return this.accountLocks[Math.floorMod(key.hashCode(), this.accountLocks.length)];
   }
 
   Session activeGameSession(String account) {
-    if (account == null || account.isEmpty()) {
+    String key = SessionManager.accountKey(account);
+    if (key.isEmpty()) {
       return null;
     }
-    return this.activeGameSessions.get(account);
+    return this.activeGameSessions.get(key);
   }
 
-  private boolean claimAccountSession(Session clientSession) {
+  boolean isActiveAccountOwner(Session session) {
+    return session != null
+        && !session.isRevoked()
+        && this.ctx != null
+        && this.ctx.sessions() != null
+        && this.ctx.sessions().isActiveAccountOwner(session);
+  }
+
+  private boolean claimAccountSession(Session clientSession, Packet switchPacket) {
     String account = clientSession.account();
-    if (account == null || account.isEmpty()) {
+    String accountKey = SessionManager.accountKey(account);
+    if (accountKey.isEmpty()) {
       return true;
     }
-    Set<Session> evicted;
-    synchronized (accountLock(account)) {
+    Set<Session> syncEvicted = new LinkedHashSet<>();
+    Set<Session> asyncEvicted = new LinkedHashSet<>();
+    synchronized (accountLock(accountKey)) {
       if (clientSession.isRevoked()) {
         closeChannelQuietly(clientSession);
         return false;
       }
-      evicted = collectDuplicateSessions(account, clientSession);
-      evictAndCleanSessions(account, evicted);
+      Set<Session> evicted = collectDuplicateSessions(accountKey, clientSession);
+      partitionAndRevokeSessions(accountKey, evicted, syncEvicted, asyncEvicted);
       if (clientSession.isRevoked()) {
         closeChannelQuietly(clientSession);
         return false;
       }
-      this.activeGameSessions.put(account, clientSession);
-      Session displaced = this.ctx.sessions().claimAccountOwnership(clientSession);
-      if (displaced != null && displaced != clientSession && evicted.add(displaced)) {
-        displaced.revoke();
-        cleanEvictedSharedState(displaced);
+      if (asyncEvicted.isEmpty()) {
+        completeOwnershipRegistration(accountKey, clientSession, syncEvicted);
+      } else {
+        this.pendingHandovers.put(accountKey, clientSession);
       }
+      this.ctx.loginFrames().revokeSwitchTickets(account);
     }
-    for (Session oldSession : evicted) {
-      log.info(
-          "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
-          account,
-          clientSession.id(),
-          oldSession.id());
-      closeChannelQuietly(oldSession);
+    closeEvictedSessions(accountKey, clientSession, syncEvicted);
+    if (asyncEvicted.isEmpty()) {
+      return true;
     }
-    return true;
+    dispatchAsyncEvictionDrain(accountKey, clientSession, switchPacket, asyncEvicted);
+    return false;
   }
 
-  private Set<Session> collectDuplicateSessions(String account, Session clientSession) {
+  private Set<Session> collectDuplicateSessions(String accountKey, Session clientSession) {
     Set<Session> evicted = new LinkedHashSet<>();
-    Session tracked = this.activeGameSessions.get(account);
+    Session tracked = this.activeGameSessions.get(accountKey);
     if (tracked != null && tracked != clientSession) {
       evicted.add(tracked);
     }
-    Session owned = this.ctx.sessions().activeAccountOwner(account);
+    Session pending = this.pendingHandovers.get(accountKey);
+    if (pending != null && pending != clientSession) {
+      evicted.add(pending);
+    }
+    Set<Session> draining = this.drainingByAccount.get(accountKey);
+    if (draining != null) {
+      for (Session other : draining) {
+        if (other != clientSession) {
+          evicted.add(other);
+        }
+      }
+    }
+    Session owned = this.ctx.sessions().activeAccountOwner(accountKey);
     if (owned != null && owned != clientSession) {
       evicted.add(owned);
     }
+    long accountId = clientSession.accountId();
     for (Session other : this.ctx.sessions().byStage(Stage.GAME)) {
-      if (other != clientSession && account.equals(other.account())) {
+      if (other != clientSession && isSameAccount(accountKey, accountId, other)) {
         evicted.add(other);
       }
     }
     return evicted;
   }
 
-  private void evictAndCleanSessions(String account, Set<Session> evicted) {
+  private static boolean isSameAccount(String account, long accountId, Session other) {
+    if (account.equalsIgnoreCase(other.account())) {
+      return true;
+    }
+    return accountId > 0L && accountId == other.accountId();
+  }
+
+  private void partitionAndRevokeSessions(
+      String accountKey,
+      Set<Session> evicted,
+      Set<Session> syncEvicted,
+      Set<Session> asyncEvicted) {
     for (Session oldSession : evicted) {
-      oldSession.revoke();
-      this.activeGameSessions.remove(account, oldSession);
-      this.ctx.sessions().releaseAccountOwnership(oldSession);
-      cleanEvictedSharedState(oldSession);
+      runEvictStep("revoke", accountKey, oldSession, oldSession::revoke);
+      runEvictStep(
+          "remove_active_session",
+          accountKey,
+          oldSession,
+          () -> {
+            this.activeGameSessions.remove(accountKey, oldSession);
+            String oldKey = SessionManager.accountKey(oldSession.account());
+            if (!oldKey.isEmpty() && !oldKey.equals(accountKey)) {
+              this.activeGameSessions.remove(oldKey, oldSession);
+            }
+          });
+      runEvictStep(
+          "remove_pending_handover",
+          accountKey,
+          oldSession,
+          () -> this.pendingHandovers.remove(accountKey, oldSession));
+      runEvictStep(
+          "release_ownership",
+          accountKey,
+          oldSession,
+          () -> this.ctx.sessions().releaseAccountOwnership(oldSession));
+      if (shouldDrainOnOwnerEventLoop(oldSession)) {
+        asyncEvicted.add(oldSession);
+        this.drainingByAccount
+            .computeIfAbsent(accountKey, ignored -> new LinkedHashSet<>())
+            .add(oldSession);
+      } else {
+        syncEvicted.add(oldSession);
+        runEvictStep(
+            "clean_shared_state", accountKey, oldSession, () -> cleanEvictedSharedState(oldSession));
+      }
     }
   }
 
+  private void completeOwnershipRegistration(
+      String account, Session clientSession, Set<Session> syncEvicted) {
+    this.pendingHandovers.remove(account, clientSession);
+    this.activeGameSessions.put(account, clientSession);
+    Session displaced = this.ctx.sessions().claimAccountOwnership(clientSession);
+    if (displaced != null && displaced != clientSession && syncEvicted.add(displaced)) {
+      displaced.revoke();
+      cleanEvictedSharedState(displaced);
+    }
+  }
+
+  private void dispatchAsyncEvictionDrain(
+      String account, Session newSession, Packet switchPacket, Set<Session> asyncEvicted) {
+    AtomicInteger remaining = new AtomicInteger(asyncEvicted.size());
+    Runnable onOneDrained =
+        () -> {
+          if (remaining.decrementAndGet() == 0) {
+            scheduleFinishHandover(account, newSession, switchPacket);
+          }
+        };
+    for (Session oldSession : asyncEvicted) {
+      log.info(
+          "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
+          account,
+          newSession.id(),
+          oldSession.id());
+      submitDrainOnOwnerLoop(account, oldSession, onOneDrained);
+    }
+  }
+
+  private void submitDrainOnOwnerLoop(String account, Session oldSession, Runnable onDrained) {
+    Runnable drainTask =
+        () -> {
+          try {
+            cleanEvictedSharedState(oldSession);
+            closeChannelQuietly(oldSession);
+          } finally {
+            clearDrainingSession(account, oldSession);
+            onDrained.run();
+          }
+        };
+    var channel = oldSession.channel();
+    var loop = channel == null ? null : channel.eventLoop();
+    if (channel == null
+        || !channel.isRegistered()
+        || loop == null
+        || loop.isShuttingDown()
+        || loop.inEventLoop()) {
+      drainTask.run();
+      return;
+    }
+    try {
+      loop.execute(drainTask);
+    } catch (RejectedExecutionException closing) {
+      drainTask.run();
+    }
+  }
+
+  private void scheduleFinishHandover(String account, Session newSession, Packet switchPacket) {
+    if (newSession.isRevoked() || !isChannelActive(newSession)) {
+      abortPendingHandover(account, newSession);
+      return;
+    }
+    var loop = newSession.channel().eventLoop();
+    if (loop == null || loop.isShuttingDown()) {
+      abortPendingHandover(account, newSession);
+      return;
+    }
+    if (loop.inEventLoop()) {
+      finishHandoverOnNewLoop(account, newSession, switchPacket);
+      return;
+    }
+    try {
+      loop.execute(() -> finishHandoverOnNewLoop(account, newSession, switchPacket));
+    } catch (RejectedExecutionException closing) {
+      abortPendingHandover(account, newSession);
+    }
+  }
+
+  private void finishHandoverOnNewLoop(String account, Session newSession, Packet switchPacket) {
+    Set<Session> displacedSessions = new LinkedHashSet<>();
+    boolean activated = false;
+    synchronized (accountLock(account)) {
+      if (!newSession.isRevoked()
+          && this.pendingHandovers.get(account) == newSession
+          && isChannelActive(newSession)) {
+        completeOwnershipRegistration(account, newSession, displacedSessions);
+        activated = true;
+      } else {
+        this.pendingHandovers.remove(account, newSession);
+      }
+    }
+    if (!activated) {
+      newSession.revoke();
+      closeChannelQuietly(newSession);
+      return;
+    }
+    closeEvictedSessions(account, newSession, displacedSessions);
+    this.ctx.observeReturneeLogin(newSession);
+    dispatchPacketInBatch(newSession, switchPacket);
+  }
+
+  private void abortPendingHandover(String account, Session newSession) {
+    synchronized (accountLock(account)) {
+      this.pendingHandovers.remove(account, newSession);
+    }
+    newSession.revoke();
+    closeChannelQuietly(newSession);
+  }
+
+  private void clearDrainingSession(String account, Session oldSession) {
+    synchronized (accountLock(account)) {
+      Set<Session> draining = this.drainingByAccount.get(account);
+      if (draining != null) {
+        draining.remove(oldSession);
+        if (draining.isEmpty()) {
+          this.drainingByAccount.remove(account, draining);
+        }
+      }
+    }
+  }
+
+  private static void closeEvictedSessions(
+      String account, Session newSession, Set<Session> evicted) {
+    for (Session oldSession : evicted) {
+      log.info(
+          "[Game] 账号顶号踢旧 account={} newSession={} previousSession={}",
+          account,
+          newSession.id(),
+          oldSession.id());
+      closeChannelQuietly(oldSession);
+    }
+  }
+
+  private static boolean shouldDrainOnOwnerEventLoop(Session oldSession) {
+    if (oldSession == null) {
+      return false;
+    }
+    var channel = oldSession.channel();
+    if (channel == null || !channel.isRegistered() || !channel.isActive()) {
+      return false;
+    }
+    var loop = channel.eventLoop();
+    return loop != null && !loop.isShuttingDown() && !loop.inEventLoop();
+  }
+
+  private static boolean isChannelActive(Session session) {
+    return session != null && session.channel() != null && session.channel().isActive();
+  }
+
   private void cleanEvictedSharedState(Session oldSession) {
+    clearConsecutiveRouteFailures(oldSession);
     if (!oldSession.tryMarkSharedStateCleaned()) {
       return;
     }
-    cleanupOnlineModesOnDisconnect(oldSession);
-    SessionGatewayRouter.unbindActiveCharacter(this, oldSession);
+    String account = sessionAccount(oldSession);
+    runEvictStep(
+        "cleanup_online_modes",
+        account,
+        oldSession,
+        () -> cleanupOnlineModesOnDisconnect(oldSession));
+    runEvictStep(
+        "unbind_active_character",
+        account,
+        oldSession,
+        () -> SessionGatewayRouter.unbindActiveCharacter(this, oldSession));
+  }
+
+  private static void runEvictStep(
+      String step, String account, Session session, Runnable action) {
+    try {
+      action.run();
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] eviction step failed step={} account={} session={} characterId={} error={}",
+          step,
+          account,
+          sessionId(session),
+          session == null ? -1 : session.characterId(),
+          failure.getMessage());
+    }
   }
 
   static void closeChannelQuietly(Session clientSession) {
@@ -474,7 +788,30 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   public void handleSlashOrGmCommand(Session session, String raw) {
-    if (session == null || raw == null || raw.isBlank()) {
+    if (session == null) {
+      return;
+    }
+    if (!ensureActiveOwner(session, "command", null)) {
+      return;
+    }
+    if (raw == null || raw.isBlank()) {
+      return;
+    }
+    if (session.characterId() <= 0) {
+      log.warn(
+          "[Game] blocked pre-character command session={} account={}",
+          session.id(),
+          session.account());
+      return;
+    }
+    if (session.gate() != null && session.gate().isOpen()) {
+      if (this.loadingGateLogLimiter.tryAcquire(
+          -1, System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+        log.warn(
+            "[Game] blocked command during loading gate session={} account={}",
+            session.id(),
+            session.account());
+      }
       return;
     }
     if (raw.trim().startsWith("/gm")) {
@@ -490,7 +827,10 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
             org.jfzr.economy.ChatSync.encodeBroadcastToWorld(channel.name(), author, text, design, 0)));
   }
 
-  private void handlePacket(Session session, Packet packet) {
+  private boolean handlePacket(Session session, Packet packet) {
+    if (!ensureActiveOwner(session, "packet", packet)) {
+      return false;
+    }
     int op = packet.opcode();
     boolean solo = ctx.database().solo().enabled();
     boolean expansion =
@@ -499,37 +839,87 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
             && Phase9GameplayRouter.isEnabled();
     var target = UPLINKS.resolve(op, solo, expansion);
     if (target == null) {
-      return;
+      return true;
     }
     if (target.preparation() == Preparation.ISOLATED) {
       recordIsolatedOpcode(session, packet);
-      return;
+      return true;
     }
     if ("binary".equals(target.name()) && !P12WaveRouter.isEnabled()) {
       recordIsolatedOpcode(session, packet);
-      return;
+      return true;
     }
     if (target.preparation() == Preparation.UNREGISTERED) {
-      recordUnregisteredOpcode(session, packet, target);
-      return;
+      if (blockNonOwner(session, packet, target)) {
+        return false;
+      }
+      if (blockDuringLoading(session, packet, target)) {
+        return true;
+      }
+      return recordUnregisteredOpcode(session, packet, target);
     }
-    dispatchTarget(session, packet, target, solo);
+    return dispatchTarget(session, packet, target, solo);
   }
 
-  void dispatchTarget(
-      Session session, Packet packet, Target<GameHandler> target, boolean solo) {
-    int op = packet.opcode();
-    if (session == null
-        || session.isRevoked()
-        || !this.ctx.sessions().isActiveAccountOwner(session)) {
+  private boolean blockNonOwner(Session session, Packet packet, Target<GameHandler> target) {
+    return !ensureActiveOwner(session, target.name(), packet);
+  }
+
+  private boolean blockDuringLoading(Session session, Packet packet, Target<GameHandler> target) {
+    if (session.gate() != null && session.gate().isOpen() && !target.allowDuringLoading()) {
+      recordLoadingGateBlocked(session, packet, target);
+      return true;
+    }
+    return false;
+  }
+
+  private boolean ensureActiveOwner(Session session, String routeName, Packet packet) {
+    if (session != null
+        && !session.isRevoked()
+        && !session.shutdownRequested()
+        && this.ctx.sessions().isActiveAccountOwner(session)) {
+      return true;
+    }
+    int op = packet == null ? -1 : packet.opcode();
+    if (this.nonOwnerLogLimiter.tryAcquire(op, System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
       log.warn(
           "[Game] blocked non-owner packet route={} op={} session={} account={}",
-          target.name(),
-          packet.opcodeHex(),
+          routeName,
+          packet == null ? "none" : packet.opcodeHex(),
           sessionId(session),
           sessionAccount(session));
+    }
+    if (session != null) {
+      session.revoke();
       closeChannelQuietly(session);
-      return;
+    }
+    return false;
+  }
+
+  boolean dispatchTarget(
+      Session session, Packet packet, Target<GameHandler> target, boolean solo) {
+    int op = packet.opcode();
+    if (!ensureActiveOwner(session, target.name(), packet)) {
+      return false;
+    }
+    if (!OpcodeCatalog.isAllowedBeforeSecondPassword(op)
+        && rejectIfSecondPasswordRequired(this, session, op, packet)) {
+      return true;
+    }
+    var activeBan =
+        org.jfzr.fairplay.FairPlayBanStore.checkLiveSessionBan(this.ctx.database(), session);
+    if (activeBan != null) {
+      log.warn(
+          "[FairPlay] disconnected banned game session account={} charId={} route={} op={} banId={} reason={}",
+          session.account(),
+          session.characterId(),
+          target.name(),
+          packet.opcodeHex(),
+          activeBan.get("id"),
+          activeBan.get("reason"));
+      session.revoke();
+      closeChannelQuietly(session);
+      return false;
     }
     if (target.requiresCharacter() && session.characterId() <= 0) {
       log.warn(
@@ -538,29 +928,180 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           packet.opcodeHex(),
           session.id(),
           session.account());
-      return;
+      return true;
     }
-    if (session.gate() != null && session.gate().isOpen() && !target.allowDuringLoading()) {
-      recordLoadingGateBlocked(session, packet, target);
-      return;
+    boolean loadingOpen = session.gate() != null && session.gate().isOpen();
+    if (blockOrDisconnectLoadingGate(session, packet, target)) {
+      return !session.isRevoked();
     }
+    if (blockDuringLoading(session, packet, target)) {
+      return true;
+    }
+    ScenePolicy scenePolicy = OpcodeCatalog.scenePolicyFor(op, target.name());
+    if (!scenePolicy.allows(session.villageEntry())) {
+      recordSceneBlocked(session, packet, target, scenePolicy);
+      return true;
+    }
+    checkRouteProtocolMessage(session, packet, target.name());
     try {
-      if (target.preparation() != Preparation.IMMEDIATE) {
+      if (target.preparation() != Preparation.IMMEDIATE
+          && session.characterId() > 0
+          && !loadingOpen) {
         TownServiceRouter.notePosition(this, session, packet);
       }
-      if (solo && (op == 0xd20f || op == 0x67ee)) {
+      if (solo && shouldClearRebuyBeforeStage(session, packet)) {
         EconomyPacketRouter.beforeStage(session);
       }
       if (target.preparation() == Preparation.SESSION) {
         SessionPreparation.prepareSession(this, session, packet);
       }
       target.action().run(this, session, packet);
+      clearConsecutiveRouteFailures(session);
+      return true;
     } catch (Exception failure) {
-      logRouteFailure(session, packet, target, failure);
-      if (session.isRevoked()) {
-        closeChannelQuietly(session);
-      }
+      handleRouteFailure(session, packet, target, loadingOpen, failure);
+      return false;
     }
+  }
+
+  private void handleRouteFailure(
+      Session session,
+      Packet packet,
+      Target<GameHandler> target,
+      boolean gateWasOpen,
+      Exception failure) {
+    if (!gateWasOpen && session.gate() != null && session.gate().isOpen()) {
+      session.gate().discard("route exception rollback");
+    }
+    logRouteFailure(session, packet, target, failure);
+    int failures = recordConsecutiveRouteFailure(session);
+    int threshold = maxConsecutiveRouteFailures();
+    if (failures >= threshold) {
+      log.warn(
+          "[Game] route failure circuit breaker tripped route={} op={} session={} account={} failures={} threshold={}",
+          target.name(),
+          packet.opcodeHex(),
+          session.id(),
+          session.account(),
+          failures,
+          threshold);
+      session.revoke();
+    }
+    if (session.isRevoked()) {
+      clearConsecutiveRouteFailures(session);
+      closeChannelQuietly(session);
+    }
+  }
+
+  static int maxConsecutiveRouteFailures() {
+    return Math.max(
+        1,
+        Integer.getInteger(
+            MAX_CONSECUTIVE_ROUTE_FAILURES_PROP, DEFAULT_MAX_CONSECUTIVE_ROUTE_FAILURES));
+  }
+
+  int consecutiveRouteFailures(Session session) {
+    if (session == null || session.id() == null) {
+      return 0;
+    }
+    AtomicInteger counter = this.consecutiveRouteFailures.get(session.id());
+    return counter == null ? 0 : counter.get();
+  }
+
+  private int recordConsecutiveRouteFailure(Session session) {
+    if (session == null || session.id() == null) {
+      return 0;
+    }
+    return this.consecutiveRouteFailures
+        .computeIfAbsent(session.id(), ignored -> new AtomicInteger())
+        .incrementAndGet();
+  }
+
+  private void clearConsecutiveRouteFailures(Session session) {
+    if (session != null && session.id() != null) {
+      this.consecutiveRouteFailures.remove(session.id());
+    }
+  }
+
+  private static boolean shouldClearRebuyBeforeStage(Session session, Packet packet) {
+    if (session.characterId() <= 0) {
+      return false;
+    }
+    int op = packet.opcode();
+    if (op == OP_STAGE_ENTER_MID) {
+      return StartStagePacket.parse(packet.body()) != null;
+    }
+    if (op == OP_STAGE_ENTER) {
+      boolean hasStage = session.currentStage() != null && !session.currentStage().isBlank();
+      boolean hasRunId = session.dungeonRunId() != null && !session.dungeonRunId().isBlank();
+      boolean hasTower =
+          session.stageRoom() != null
+              && session.stageRoom().combat() != null
+              && session.stageRoom().combat().hasTower();
+      return !hasStage && !hasRunId && !hasTower;
+    }
+    return false;
+  }
+
+  static boolean rejectIfSecondPasswordRequired(
+      GameHandler game, Session session, int opcode, Packet packet) {
+    if (session == null
+        || !session.secondPasswordRequired()
+        || session.secondPasswordAuthenticated()) {
+      return false;
+    }
+    log.warn(
+        "[Game] blocked packet before second password auth op=0x{} session={} account={}",
+        Integer.toHexString(opcode).toUpperCase(),
+        sessionId(session),
+        sessionAccount(session));
+    sendSecondPasswordRejectedReply(game, session, opcode, packet);
+    return true;
+  }
+
+  private static void sendSecondPasswordRejectedReply(
+      GameHandler game, Session session, int opcode, Packet packet) {
+    if (game == null || game.ctx == null) {
+      return;
+    }
+    byte[] body = packet == null ? null : packet.body();
+    switch (opcode) {
+      case OP_SELECT_PLAYER -> {
+        String playerId = RoleSelection.firstWString(body);
+        Packet reply =
+            NativeScalarCodec.encode(
+                F_SELECT_PLAYER,
+                Map.of("Result", 1L, "PlayerId", playerId, "BlockExpiration", 0L));
+        game.ctx.sendPacket(session, reply);
+      }
+      case OP_CREATE_PLAYER ->
+          game.ctx.sendPacket(session, new Packet(F_CREATE_PLAYER, CreateReplyBuilder.buildNg(6)));
+      case OP_DELETE_PLAYER -> CharacterLifecycle.replyDelete(game, session, false, null);
+      case OP_RESTORE_PLAYER ->
+          CharacterLifecycle.replyRestore(
+              game, session, false, PlayerManagement.readLeadingWString(body));
+      default -> {}
+    }
+  }
+
+  private void checkRouteProtocolMessage(Session session, Packet packet, String routeName) {
+    org.jfzr.fairplay.EconomyAndProtocolValidator.Scene required =
+        switch (routeName) {
+          case "economy.order", "character.bank" ->
+              org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
+          case "combat.statusBuffAction", "endgame.rift" ->
+              org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE;
+          default -> null;
+        };
+    if (required == null) {
+      return;
+    }
+    org.jfzr.fairplay.EconomyAndProtocolValidator.Scene actual =
+        (session.villageEntry() || session.stageRoom() == null)
+            ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN
+            : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE;
+    org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
+        this.ctx.database(), session, actual, required, packet.bodyLength(), 4096L);
   }
 
   private void logRouteFailure(
@@ -586,6 +1127,67 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   long loadingGateBlockedHits() {
     return this.loadingGateBlockedHits.get();
+  }
+
+  long sceneBlockedHits() {
+    return this.sceneBlockedHits.get();
+  }
+
+  private void recordSceneBlocked(
+      Session session, Packet packet, Target<GameHandler> target, ScenePolicy policy) {
+    long hits = this.sceneBlockedHits.incrementAndGet();
+    if (this.sceneGateLogLimiter.tryAcquire(
+        packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+      log.warn(
+          "[Game] blocked wrong-scene packet route={} op={} policy={} inTown={} session={} account={} hits={}",
+          target.name(),
+          packet.opcodeHex(),
+          policy,
+          session.villageEntry(),
+          sessionId(session),
+          sessionAccount(session),
+          hits);
+    }
+  }
+
+  long loadingGateViolations() {
+    return this.loadingGateViolations.get();
+  }
+
+  private boolean blockOrDisconnectLoadingGate(
+      Session session, Packet packet, Target<GameHandler> target) {
+    var gate = session.gate();
+    if (gate == null) {
+      return false;
+    }
+    boolean gateOpen = gate.isOpen();
+    if (gate.expired() || gate.overflowed()) {
+      closeLoadingGateViolation(session, packet, target, gate.overflowed() ? "overflow" : "timeout");
+      return true;
+    }
+    if (gateOpen && !target.allowDuringLoading()) {
+      recordLoadingGateBlocked(session, packet, target);
+      return true;
+    }
+    return false;
+  }
+
+  private void closeLoadingGateViolation(
+      Session session, Packet packet, Target<GameHandler> target, String reason) {
+    long hits = this.loadingGateViolations.incrementAndGet();
+    if (this.loadingGateViolationLogLimiter.tryAcquire(
+        packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+      log.warn(
+          "[Game] closing session due to loading gate {} route={} op={} session={} account={} hits={}",
+          reason,
+          target.name(),
+          packet.opcodeHex(),
+          sessionId(session),
+          sessionAccount(session),
+          hits);
+    }
+    session.revoke();
+    closeChannelQuietly(session);
   }
 
   private void recordLoadingGateBlocked(
@@ -621,7 +1223,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     }
   }
 
-  private void recordUnregisteredOpcode(
+  private boolean recordUnregisteredOpcode(
       Session session, Packet packet, Target<GameHandler> target) {
     long hits = this.unregisteredOpcodeHits.incrementAndGet();
     if (this.unregisteredLogLimiter.tryAcquire(
@@ -634,12 +1236,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           hits);
     }
     if (session == null || session.characterId() <= 0) {
-      return;
+      return true;
     }
     try {
       target.action().run(this, session, packet);
+      return true;
     } catch (Exception failure) {
       logRouteFailure(session, packet, target, failure);
+      return false;
     }
   }
 
@@ -681,20 +1285,26 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   @Override
   public void onDisconnect(Session session) {
+    clearConsecutiveRouteFailures(session);
+    org.jfzr.fairplay.FairPlayBanStore.clearSessionRecheck(session);
     if (session == null) {
       SessionGatewayRouter.onDisconnect(this, null, false);
       return;
     }
-    String account = session.account();
-    if (account == null || account.isEmpty()) {
+    String accountKey = SessionManager.accountKey(session.account());
+    if (accountKey.isEmpty()) {
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
       SessionGatewayRouter.onDisconnect(this, session, owned);
       return;
     }
-    synchronized (accountLock(account)) {
-      this.activeGameSessions.remove(account, session);
+    synchronized (accountLock(accountKey)) {
+      this.pendingHandovers.remove(accountKey, session);
+      boolean removedActive = this.activeGameSessions.remove(accountKey, session);
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
       boolean shouldCleanSharedState = owned && session.tryMarkSharedStateCleaned();
+      if ((removedActive || owned) && !session.switchPending()) {
+        this.ctx.loginFrames().revokeSwitchTickets(session.account());
+      }
       if (shouldCleanSharedState) {
         cleanupOnlineModesOnDisconnect(session);
       }
@@ -711,25 +1321,52 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         ? this.endgameLane
         : P12WaveRouter.batchEngineFor(this.ctx.database());
     P12WaveStateDao dao = new P12WaveStateDao(this.ctx.database(), lane);
-    runDisconnectCleanup("pvp", characterId, () -> PvpMatchService.onDisconnect(dao, characterId));
-    runDisconnectCleanup("raid", characterId, () -> RaidInstanceService.onDisconnect(dao, characterId));
-    runDisconnectCleanup("minigame", characterId, () -> PartyMiniGameService.onDisconnect(dao, characterId));
-    runDisconnectCleanup("autobattle", characterId, () -> AutoBattleRooms.onDisconnect(dao, characterId));
+    runDisconnectCleanup("pvp", session, characterId, () -> PvpMatchService.onDisconnect(dao, characterId));
+    runDisconnectCleanup("raid", session, characterId, () -> RaidInstanceService.onDisconnect(dao, characterId));
+    runDisconnectCleanup("minigame", session, characterId, () -> PartyMiniGameService.onDisconnect(dao, characterId));
+    runDisconnectCleanup("autobattle", session, characterId, () -> AutoBattleRooms.onDisconnect(dao, characterId));
     runDisconnectCleanup(
         "special_attack",
+        session,
         characterId,
         () -> SpecialAttackStateService.resetActiveSession(dao, characterId, System.currentTimeMillis()));
-    P12ProgressionMiscService.clearAutoBattleState(characterId);
-    Phase8GameplayRouter.clearAwakeningState(characterId);
+    if (this.endlessRift != null) {
+      runDisconnectCleanup(
+          "endless_rift", session, characterId, () -> this.endlessRift.disconnectSession(characterId));
+    }
+    runDisconnectCleanup(
+        "interactive_npc",
+        session,
+        characterId,
+        () -> org.jfzr.feature.InteractiveNpcService.onDisconnect(session));
+    runDisconnectCleanup(
+        "auto_battle_state",
+        session,
+        characterId,
+        () -> P12ProgressionMiscService.clearAutoBattleState(characterId));
+    runDisconnectCleanup(
+        "awakening_state",
+        session,
+        characterId,
+        () -> Phase8GameplayRouter.clearAwakeningState(characterId));
   }
 
-  private static void runDisconnectCleanup(String module, int characterId, Runnable action) {
+  private static void runDisconnectCleanup(
+      String module, Session session, int characterId, Runnable action) {
     try {
       action.run();
     } catch (RuntimeException failure) {
-      log.warn("[Game] disconnect cleanup failed module={} characterId={} error={}",
-          module, characterId, failure.getMessage());
+      log.warn(
+          "[Game] disconnect cleanup failed module={} session={} characterId={} error={}",
+          module,
+          sessionId(session),
+          characterId,
+          failure.getMessage());
     }
+  }
+
+  public static void clearStageLoadedMark(Session session) {
+    StageLoadRouter.clearLoadedMark(session);
   }
 
   static record EntryRoute(String stage, String sector, boolean village) {}

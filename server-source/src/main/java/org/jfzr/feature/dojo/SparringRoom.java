@@ -106,7 +106,8 @@ public final class SparringRoom {
     if (mode != Mode.AUTHORED_PRACTICE
         || tick < player.readyCounter
         || tick < player.stunUntil
-        || player.hp <= 0) {
+        || player.hp <= 0
+        || player.side != 0) {
       return false;
     }
     if (serial < 1 || serial > mobs.size()) {
@@ -237,7 +238,7 @@ public final class SparringRoom {
     }
     Point aim = m.policy.aim(player.at, player.velocity, player.habits.bias());
     var cue = m.nativeCues.get(choice);
-    long windup = cue == null ? m.policy.windup() : cue.launchTicks(STEP_NANOS);
+    long windup = Math.max(1L, cue == null ? m.policy.windup() : cue.launchTicks(STEP_NANOS));
     var plan = new TieredMonsterBrain.Plan(tick, tick + windup, choice, aim);
     m.plan = plan;
     event(m, "telegraph", "ring_and_chime_requested", plan, player.hp, player.hp);

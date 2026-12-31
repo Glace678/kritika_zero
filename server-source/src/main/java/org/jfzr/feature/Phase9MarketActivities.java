@@ -9,7 +9,6 @@ import static org.jfzr.feature.Phase9Endgame.*;
 import java.nio.charset.StandardCharsets;
 import java.sql.*;
 import java.util.*;
-import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
@@ -17,7 +16,7 @@ import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.util.InventoryTabIndex;
 
 final class Phase9MarketActivities {
-  static final long ONLINE_IDEMPOTENCY_BUCKET_SECONDS = 5L;
+  static final long ONLINE_IDEMPOTENCY_BUCKET_SECONDS = 1L;
   private static final String MARKET_MAIL_SENDER = "拍卖行";
   private static final String MARKET_MAIL_KIND = "AUCTION";
   private static final String BUY_MAIL_TITLE = "市场购买到货";
@@ -146,20 +145,6 @@ final class Phase9MarketActivities {
               BUY_MAIL_CONTENT);
           return true;
         });
-  }
-
-  /** 在线 0x3356 原子购买兼容入口。 */
-  static void buyDirect(Phase9Endgame ctx, long id, int n, UUID nonce) throws Exception {
-    buy(ctx, id, n, nonce);
-  }
-
-  /** 在当前事务内直接入包；背包满或超过持有上限时抛出受控异常触发外层事务回滚。 */
-  static void giveDirect(Connection connection, long owner, String item, int n) throws Exception {
-    try {
-      RewardInventory.give(connection, owner, item, n);
-    } catch (RewardInventory.Full full) {
-      throw new P12WaveStateDao.BusinessRejectionException(full.getMessage());
-    }
   }
 
   private static Offer loadActiveOffer(Connection connection, long id, long epoch, int n)

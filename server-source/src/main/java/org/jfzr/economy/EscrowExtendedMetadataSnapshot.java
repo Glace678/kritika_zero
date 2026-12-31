@@ -16,14 +16,16 @@ final class EscrowExtendedMetadataSnapshot {
       String sourceTable,
       String rowIdColumn,
       boolean hasOwnerColumn,
+      boolean keyByItemUid,
       String dataColumns) {}
 
   private static final List<TableSpec> SPECS = List.of(
-      new TableSpec("economy_escrow_dye", "p3_dye", "instance", false, "channel,color"),
+      new TableSpec("economy_escrow_dye", "p3_dye", "instance", false, false, "channel,color"),
       new TableSpec(
           "economy_escrow_instance_status",
           "equipment_instance_status",
           "instance_id",
+          false,
           false,
           "kind,status_key,value,source"),
       new TableSpec(
@@ -31,6 +33,7 @@ final class EscrowExtendedMetadataSnapshot {
           "p12_item_jewel_sockets",
           "item_row_id",
           true,
+          false,
           "socket_count,primary_socket_shape_id,secondary_socket_shape_id,"
               + "primary_jewel_id,secondary_jewel_id,updated_at"),
       new TableSpec(
@@ -38,18 +41,21 @@ final class EscrowExtendedMetadataSnapshot {
           "p12_item_star_engrave",
           "item_row_id",
           true,
+          false,
           "star_level,updated_at"),
       new TableSpec(
           "economy_escrow_star_engrave_pieces",
           "p12_item_star_engrave_pieces",
           "item_row_id",
           true,
+          false,
           "piece_slot,active,attempt_count,updated_at"),
       new TableSpec(
           "economy_escrow_base_status",
           "p12_base_status_state",
           "instance_id",
           true,
+          false,
           "base_status_id,current_value,increase_steps,override_count,"
               + "block_expiration_ms,updated_at"),
       new TableSpec(
@@ -57,7 +63,15 @@ final class EscrowExtendedMetadataSnapshot {
           "p12_dice_reforge_state",
           "instance_id",
           true,
-          "option_slot,event_option_id,reforge_count,updated_at"));
+          false,
+          "option_slot,event_option_id,reforge_count,updated_at"),
+      new TableSpec(
+          "economy_escrow_given_name",
+          "p12_equipment_given_name",
+          "item_serial",
+          true,
+          true,
+          "given_name,updated_at"));
 
   private EscrowExtendedMetadataSnapshot() {}
 
@@ -143,6 +157,13 @@ final class EscrowExtendedMetadataSnapshot {
           PRIMARY KEY(item_uid, option_slot)
         ) STRICT
         """);
+    stmt.execute("""
+        CREATE TABLE IF NOT EXISTS economy_escrow_given_name (
+          item_uid INTEGER PRIMARY KEY,
+          given_name TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        ) STRICT
+        """);
   }
 
   static boolean hasSnapshot(Connection connection, long itemUid) throws SQLException {
@@ -212,12 +233,13 @@ final class EscrowExtendedMetadataSnapshot {
     if (!TradeModels.tableExists(connection, spec.sourceTable())) {
       return;
     }
-    if (spec.hasOwnerColumn()) {
+    long sourceKey = spec.keyByItemUid() ? escrowUid : rowId;
+    if (spec.hasOwnerColumn() && !spec.keyByItemUid()) {
       rejectMismatchedOwner(connection, spec, ownerId, rowId);
     }
-    int copied = copyToSnapshot(connection, spec, ownerId, rowId, escrowUid);
+    int copied = copyToSnapshot(connection, spec, ownerId, sourceKey, escrowUid);
     if (copied > 0) {
-      int deleted = deleteFromSource(connection, spec, ownerId, rowId);
+      int deleted = deleteFromSource(connection, spec, ownerId, sourceKey);
       if (deleted != copied) {
         throw new SQLException(
             "Escrow " + spec.sourceTable() + " snapshot count mismatch for row: " + rowId);
@@ -304,23 +326,24 @@ final class EscrowExtendedMetadataSnapshot {
   private static int copyToSource(
       Connection connection, TableSpec spec, long ownerId, long newRowId, long itemUid)
       throws SQLException {
+    long targetKey = spec.keyByItemUid() ? itemUid : newRowId;
     if ("equipment_instance_status".equals(spec.sourceTable())
         && !TradeModels.columnExists(connection, spec.sourceTable(), "source")) {
       String sql = "INSERT INTO equipment_instance_status(instance_id,kind,status_key,value) "
           + "SELECT ?,kind,status_key,value FROM economy_escrow_instance_status WHERE item_uid=?";
-      return EconomyTransaction.change(connection, sql, newRowId, itemUid);
+      return EconomyTransaction.change(connection, sql, targetKey, itemUid);
     }
     if (spec.hasOwnerColumn()) {
       String sql = "INSERT INTO " + spec.sourceTable()
           + "(character_id," + spec.rowIdColumn() + "," + spec.dataColumns() + ") "
           + "SELECT ?,?," + spec.dataColumns() + " FROM " + spec.snapshotTable()
           + " WHERE item_uid=?";
-      return EconomyTransaction.change(connection, sql, ownerId, newRowId, itemUid);
+      return EconomyTransaction.change(connection, sql, ownerId, targetKey, itemUid);
     }
     String sql = "INSERT INTO " + spec.sourceTable()
         + "(" + spec.rowIdColumn() + "," + spec.dataColumns() + ") "
         + "SELECT ?," + spec.dataColumns() + " FROM " + spec.snapshotTable()
         + " WHERE item_uid=?";
-    return EconomyTransaction.change(connection, sql, newRowId, itemUid);
+    return EconomyTransaction.change(connection, sql, targetKey, itemUid);
   }
 }

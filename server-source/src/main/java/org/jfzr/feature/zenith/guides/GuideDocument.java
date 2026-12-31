@@ -7,6 +7,7 @@ package org.jfzr.feature.zenith.guides;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.*;
+import java.util.regex.Pattern;
 import org.jfzr.admin.AdminSupport;
 
 public record GuideDocument(String role, String title, List<Step> stages) {
@@ -42,6 +43,12 @@ public record GuideDocument(String role, String title, List<Step> stages) {
       throw new IllegalArgumentException(message);
     }
   }
+
+  private static final int MAX_TITLE_CODE_POINTS = 48;
+  private static final int MAX_CONSECUTIVE_COMBINING_MARKS = 2;
+  private static final int MAX_TOTAL_COMBINING_MARKS = 8;
+  private static final Pattern DANGEROUS_PROTOCOL =
+      Pattern.compile("(?:javascript|vbscript|asfunction|data)\\s*:", Pattern.CASE_INSENSITIVE);
 
   public static String safeId(String key) {
     require(key != null && key.matches("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}"), "invalid original ID");
@@ -100,23 +107,73 @@ public record GuideDocument(String role, String title, List<Step> stages) {
 
   public static GuideDocument parse(Connection db, String source) throws SQLException {
     require(source != null && source.length() <= 16000, "guide JSON too long");
+    require(
+        source.codePoints().noneMatch(cp -> Character.getType(cp) == Character.SURROGATE),
+        "invalid title: lone surrogate");
     var v = shape(db, source, 4);
     require(v.get(0).integer() == 1, "unrecognized guide version");
     String role = v.get(1).id(), title = v.get(2).text("text");
-    require(
-        !title.isBlank()
-            && title.codePointCount(0, title.length()) <= 48
-            && title
-                .codePoints()
-                .noneMatch(
-                    ch -> Character.isISOControl(ch) || Character.getType(ch) == Character.FORMAT),
-        "invalid title");
+    validateTitle(title);
     var items = shape(db, v.get(3).text("array"), 3);
     List<Step> stages = new ArrayList<>();
     for (var i : items) {
       stages.add(step(db, i));
     }
     return new GuideDocument(role, title, List.copyOf(stages));
+  }
+
+  private static void validateTitle(String title) {
+    require(
+        title != null && !title.strip().isEmpty() && title.equals(title.strip()),
+        "invalid title: blank or untrimmed");
+    require(
+        title.codePointCount(0, title.length()) <= MAX_TITLE_CODE_POINTS,
+        "invalid title: exceeds 48 code points");
+    require(
+        !DANGEROUS_PROTOCOL.matcher(title).find(),
+        "invalid title: disallowed protocol prefix");
+    int consecutiveMarks = 0;
+    int totalMarks = 0;
+    for (int i = 0; i < title.length(); ) {
+      int cp = title.codePointAt(i);
+      i += Character.charCount(cp);
+      require(!isDisallowedTitleCodePoint(cp), "invalid title: disallowed character");
+      if (isCombiningMark(cp)) {
+        consecutiveMarks++;
+        totalMarks++;
+        require(
+            consecutiveMarks <= MAX_CONSECUTIVE_COMBINING_MARKS
+                && totalMarks <= MAX_TOTAL_COMBINING_MARKS,
+            "invalid title: excessive combining marks");
+      } else {
+        consecutiveMarks = 0;
+      }
+    }
+  }
+
+  private static boolean isDisallowedTitleCodePoint(int cp) {
+    if (cp == '<' || cp == '>' || cp == '"' || cp == '\'' || cp == '&'
+        || cp == 0x2028 || cp == 0x2029 || cp == 0xFFFD
+        || cp == 0x3164 || cp == 0x2800 || cp == 0xFFA0
+        || cp == 0x115F || cp == 0x1160 || cp == 0x180E
+        || Character.isISOControl(cp)) {
+      return true;
+    }
+    int type = Character.getType(cp);
+    return type == Character.FORMAT
+        || type == Character.SURROGATE
+        || type == Character.PRIVATE_USE
+        || type == Character.UNASSIGNED
+        || type == Character.LINE_SEPARATOR
+        || type == Character.PARAGRAPH_SEPARATOR
+        || (type == Character.SPACE_SEPARATOR && cp != ' ');
+  }
+
+  private static boolean isCombiningMark(int cp) {
+    int type = Character.getType(cp);
+    return type == Character.NON_SPACING_MARK
+        || type == Character.COMBINING_SPACING_MARK
+        || type == Character.ENCLOSING_MARK;
   }
 
   public String canonical() {
