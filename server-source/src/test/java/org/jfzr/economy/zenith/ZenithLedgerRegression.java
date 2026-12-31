@@ -85,6 +85,10 @@ public final class ZenithLedgerRegression {
       int nonSoloChecks = nonSoloFourModulesAndLedgerGaps();
       System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
           fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloChecks,
+
+      int nonSoloGuildChecks = nonSoloGuildCreationLedger();
+      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
+          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloGuildChecks,
           fx.value(JOURNAL));
     }
   }
@@ -2482,5 +2486,102 @@ public final class ZenithLedgerRegression {
             "超过 3 秒窗口后 0xE036 可再次正常购买");
       }
     }
+
+  private static int nonSoloGuildCreationLedger() throws Exception {
+    int[] checks = {0};
+    Path dir = Files.createTempDirectory("zenith-nonsolo-guild-");
+    try (var db = new Database(dir.resolve("guild.db").toString(), SoloBalance.VANILLA)) {
+      assertCashCheck(checks, !db.solo().enabled() && UnifiedGameLedgerRepository.enabled(),
+          "non-solo guild creation test requires solo=false and unified ledger enabled");
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_guild(id INTEGER PRIMARY KEY,guild_id TEXT UNIQUE,promotion,"
+            + "master_character_id,level DEFAULT 1,capacity,novice DEFAULT 0,hidden DEFAULT 0,"
+            + "notice_title DEFAULT '',notice_content DEFAULT '',notice_writer DEFAULT '',notice_time DEFAULT 0)");
+        st.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER,grade,joined_at)");
+        st.execute("CREATE TABLE guild_application(guild_id INTEGER,character_id INTEGER,memo,created_at,"
+            + "PRIMARY KEY(guild_id,character_id))");
+        st.execute("CREATE TABLE guild_invitation(character_id INTEGER)");
+        st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,level INTEGER,gold INTEGER)");
+        st.execute("CREATE TABLE guild_rule(key,value)");
+        st.execute("INSERT INTO game_character VALUES(101,30,1000),(102,30,800),(103,30,50),(104,30,600)");
+        st.execute("INSERT INTO guild_rule VALUES('MaxGuildIdLength','12'),('MaxPromotion','32'),"
+            + "('GuildCreatableLevel','20'),('CostToCreateGuild','250'),"
+            + "('DefaultMaxGuildMember','8'),('MaxApplicantCount','8')");
+      }
+      var guilds = new org.jfzr.data.dao.GuildDao(db);
+      var created = guilds.create(101L, "VanillaPaid", "memo");
+      assertCashCheck(checks, created.changed() && created.result() == 0 && created.guild() != null,
+          "non-solo paid guild creation succeeded");
+      String reqKey = "guild:creation:gold:" + created.guild().oid();
+      // Duplicate name and insufficient gold must not write any ledger rows
+      var duplicate = guilds.create(102L, "VanillaPaid", "memo");
+      var poor = guilds.create(103L, "TooPoor", "memo");
+      assertCashCheck(checks, !duplicate.changed() && duplicate.result() == 4, "duplicate guild name rejected");
+      assertCashCheck(checks, !poor.changed() && poor.result() == 5, "insufficient gold rejected");
+      // Legacy fallback disabled ledger skips GuildGoldJournal while still debiting gold
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        assertCashCheck(checks, !UnifiedGameLedgerRepository.enabled(), "legacyFallback disables unified ledger");
+        var legacy = guilds.create(104L, "LegacyPaid", "memo");
+        assertCashCheck(checks, legacy.changed() && legacy.result() == 0,
+            "non-solo paid guild creation succeeds when ledger disabled");
+      } finally {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      }
+      // Free creation (CostToCreateGuild == 0) must succeed without writing ledger rows
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("UPDATE guild_rule SET value='0' WHERE key='CostToCreateGuild'");
+      }
+      var free = guilds.create(102L, "VanillaFree", "memo");
+      assertCashCheck(checks, free.changed() && free.result() == 0, "non-solo free guild creation succeeded");
+
+      try (var conn = db.open()) {
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT gold FROM game_character WHERE id=101") == 750L, "paid creator gold debited by 250");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT gold FROM game_character WHERE id=102") == 800L, "free creator gold unchanged");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT gold FROM game_character WHERE id=103") == 50L, "rejected creator gold unchanged");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT gold FROM game_character WHERE id=104") == 350L, "legacy creator gold debited by 250");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_ledger_tx") == 1L, "exactly one guild creation ledger tx");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=4224 AND request_key=?", reqKey) == 1L,
+            "guild creation tx has opcode 0x1080 and request_key");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM economy_double_entry_journal") == 2L,
+            "exactly two journal rows (no entries for free or failed creations)");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_double_entry_journal j
+            JOIN economy_ledger_tx t ON t.tx_id=j.tx_id
+            WHERE t.request_key=? AND j.reason_opcode=4224
+              AND j.source_account='character:101' AND j.sink_account='system:guild_creation'
+              AND j.asset_type='GOLD' AND j.item_uid=0
+              AND j.side=-1 AND j.delta_amount=-250 AND j.balance_after=750
+            """, reqKey) == 1L, "non-solo guild creation debit leg matches wallet");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM economy_double_entry_journal j
+            JOIN economy_ledger_tx t ON t.tx_id=j.tx_id
+            WHERE t.request_key=? AND j.reason_opcode=4224
+              AND j.source_account='character:101' AND j.sink_account='system:guild_creation'
+              AND j.asset_type='GOLD' AND j.item_uid=0
+              AND j.side=1 AND j.delta_amount=250 AND j.balance_after=250
+            """, reqKey) == 1L, "non-solo guild creation credit leg matches system account");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT balance FROM economy_system_account WHERE account='system:guild_creation' AND asset='GOLD'") == 250L,
+            "system:guild_creation GOLD balance conserved");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT count(*) FROM (
+              SELECT tx_id,pair_no FROM economy_double_entry_journal
+              GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0 OR sum(side)<>0
+            )
+            """) == 0L, "non-solo guild creation double-entry pairs balanced");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM pragma_foreign_key_check") == 0L,
+            "clean foreign keys after non-solo guild creation ledger checks");
+      }
+    }
+    return checks[0];
   }
 }
