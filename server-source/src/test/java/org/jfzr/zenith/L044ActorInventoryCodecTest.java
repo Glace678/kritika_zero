@@ -6,13 +6,18 @@
 
 package org.jfzr.zenith;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.protocol.ActorInventoryNativeCodec;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.NativeItemCodec;
 import org.jfzr.protocol.NativeWireCodec;
+import org.jfzr.protocol.P12ItemWireHelper;
 
 public final class L044ActorInventoryCodecTest {
   private L044ActorInventoryCodecTest() {}
@@ -22,6 +27,10 @@ public final class L044ActorInventoryCodecTest {
     verifyBool8StrictValidation();
     verifyMinElementBytesPrecheck();
     verifyAllOpcodesRoundTripAndMinWidths();
+    verifyActorBuffDuration30112();
+    verifyNativeItemExtendCountsAndRoundTrip();
+    verifyNativeItemContainerMinWidthsAndPrecheck();
+    verifyWireListWriteElementTypeGuard();
     System.out.println("l044_actor_inventory_codec: all checks passed");
   }
 
@@ -186,6 +195,307 @@ public final class L044ActorInventoryCodecTest {
             3L,
             "OldItemId",
             ""));
+  }
+
+  private static void verifyActorBuffDuration30112() {
+    Map<String, Object> actorWithZero = droppedActorWithBuff(0.0F);
+    byte[] zeroBytes = assertRoundTrip(30112, Map.of("Items", List.of(Map.of("Value", actorWithZero))));
+    assertRoundTrip(30112, Map.of("Items", List.of(Map.of("Value", droppedActorWithBuff(12.5F)))));
+
+    IllegalArgumentException encodeEx =
+        expectIllegalArg(
+            "30112 encode negative BuffInstance.Duration",
+            () ->
+                ActorInventoryNativeCodec.encode(
+                    30112, Map.of("Items", List.of(Map.of("Value", droppedActorWithBuff(-0.5F))))));
+    assertContains(encodeEx.getMessage(), "Negative Duration", "30112 encode negative duration");
+
+    NativeWireCodec.Decoded decoded = ActorInventoryNativeCodec.decode(30112, zeroBytes);
+    byte[] forged =
+        patchFloatField(zeroBytes, decoded, "Items[0].Value.Buffs.List[0].Value.Duration", -1.0F);
+    IllegalArgumentException decodeEx =
+        expectIllegalArg(
+            "30112 decode negative BuffInstance.Duration",
+            () -> ActorInventoryNativeCodec.decode(30112, forged));
+    assertContains(decodeEx.getMessage(), "Negative Duration", "30112 decode negative duration");
+  }
+
+  private static void verifyNativeItemExtendCountsAndRoundTrip() {
+    Map<String, Object> fullItem = fullItemWithExtend(0L, 0L, 0L, 0L, 0L, -1L, -2L, -3L);
+    byte[] encoded = assertItemRoundTrip(fullItem);
+    NativeWireCodec.Decoded decoded = NativeItemCodec.decode(encoded);
+    NativeItemCodec.Parsed parsed = NativeItemCodec.decodePrefix(encoded, 0);
+    assertEquals(encoded.length, parsed.end(), "NativeItemCodec full extend decodePrefix");
+
+    for (String field :
+        List.of(
+            "UnBindCount",
+            "ReidentifyCount",
+            "EventOptionChangeCount",
+            "EnhancePoint",
+            "EnhanceRate")) {
+      Map<String, Object> badItem = fullItemWithExtend(0L, 0L, 0L, 0L, 0L, 1L, 0L, 0L);
+      @SuppressWarnings("unchecked")
+      Map<String, Object> extendInfo = (Map<String, Object>) badItem.get("ExtendInfo");
+      extendInfo.put(field, -1L);
+      IllegalArgumentException encodeEx =
+          expectIllegalArg(
+              "NativeItemCodec extend encode negative " + field,
+              () -> NativeItemCodec.encode(badItem));
+      assertContains(encodeEx.getMessage(), "Negative " + field, "extend encode " + field);
+
+      byte[] forged = patchIntField(encoded, decoded, "ExtendInfo." + field, -1);
+      IllegalArgumentException decodeEx =
+          expectIllegalArg(
+              "NativeItemCodec extend decode negative " + field,
+              () -> NativeItemCodec.decode(forged));
+      assertContains(decodeEx.getMessage(), "Negative " + field, "extend decode " + field);
+    }
+  }
+
+  private static void verifyNativeItemContainerMinWidthsAndPrecheck() {
+    Map<String, Object> baseItem = nonEmptyBaseItem();
+    byte[] baseBytes = assertItemRoundTrip(baseItem);
+    NativeWireCodec.Decoded baseDecoded = NativeItemCodec.decode(baseBytes);
+
+    NativeWireCodec.Field statusSize = findField(baseDecoded, "Status.size");
+    byte[] forgedStatus = forgeListCountWithPadding(baseBytes, statusSize.offset(), 50, 50);
+    IllegalArgumentException statusEx =
+        expectIllegalArg(
+            "NativeItemCodec Status.size=50 with 50B remaining",
+            () -> NativeItemCodec.decode(forgedStatus));
+    assertContains(statusEx.getMessage(), "Invalid container size", "Status precheck");
+    if (statusEx.getMessage().contains("Status[0]")) {
+      throw new AssertionError("Status precheck entered element: " + statusEx.getMessage());
+    }
+
+    NativeWireCodec.Field incSize = findField(baseDecoded, "IncreaseStatusList.size");
+    byte[] forgedEmpty = forgeListCountWithPadding(baseBytes, incSize.offset(), 1, 0);
+    IllegalArgumentException emptyDecodeEx =
+        expectIllegalArg(
+            "NativeItemCodec empty() non-zero count decode",
+            () -> NativeItemCodec.decode(forgedEmpty));
+    assertContains(
+        emptyDecodeEx.getMessage(),
+        "Nonempty IncreaseStatusList needs a proven element codec",
+        "empty decode");
+    if (emptyDecodeEx.getMessage().contains("IncreaseStatusList[0]")) {
+      throw new AssertionError("empty() entered element: " + emptyDecodeEx.getMessage());
+    }
+
+    Map<String, Object> badEmptyItem = nonEmptyBaseItem();
+    badEmptyItem.put("IncreaseStatusList", List.of("invalid"));
+    IllegalArgumentException emptyEncodeEx =
+        expectIllegalArg(
+            "NativeItemCodec empty() non-empty encode", () -> NativeItemCodec.encode(badEmptyItem));
+    assertContains(
+        emptyEncodeEx.getMessage(),
+        "Nonempty IncreaseStatusList needs a proven element codec",
+        "empty encode");
+
+    Map<String, Object> withStatus = nonEmptyBaseItem();
+    withStatus.put("Status", List.of(Map.of("Key", "", "Value", 1.0F)));
+    assertEquals(8, assertItemRoundTrip(withStatus).length - baseBytes.length, "Status min bytes");
+
+    Map<String, Object> withCategory = nonEmptyBaseItem();
+    withCategory.put("Categories", List.of(Map.of("Key", "", "Value", "")));
+    assertEquals(
+        8, assertItemRoundTrip(withCategory).length - baseBytes.length, "Categories min bytes");
+
+    Map<String, Object> withEvent = nonEmptyBaseItem();
+    withEvent.put("EventOptions", List.of(Map.of("Value", minimalEventOption())));
+    assertEquals(
+        41, assertItemRoundTrip(withEvent).length - baseBytes.length, "EventOptions min bytes");
+
+    Map<String, Object> withEnchant = nonEmptyBaseItem();
+    withEnchant.put("Enchants", List.of(Map.of("Key", 1L, "Value", minimalEnchantData(List.of()))));
+    byte[] enchantBytes = assertItemRoundTrip(withEnchant);
+    assertEquals(28, enchantBytes.length - baseBytes.length, "Enchants min bytes");
+
+    Map<String, Object> withEnchantStatus = nonEmptyBaseItem();
+    withEnchantStatus.put(
+        "Enchants",
+        List.of(
+            Map.of(
+                "Key",
+                1L,
+                "Value",
+                minimalEnchantData(List.of(Map.of("Value", minimalIncreaseStatus()))))));
+    assertEquals(
+        20,
+        assertItemRoundTrip(withEnchantStatus).length - enchantBytes.length,
+        "EnchantData.Statuses min bytes");
+
+    Map<String, Object> withDye = nonEmptyBaseItem();
+    withDye.put("DyePartColors", List.of(Map.of("Key", 1L, "Value", 2L)));
+    assertEquals(
+        8, assertItemRoundTrip(withDye).length - baseBytes.length, "DyePartColors min bytes");
+
+    Map<String, Object> withStarEmpty = nonEmptyBaseItem();
+    withStarEmpty.put("OptionalFlags", P12ItemWireHelper.FLAG_STAR_ENGRAVE);
+    withStarEmpty.put("StarEngraveInfo", Map.of("Level", 1L, "Pieces", List.of()));
+    byte[] starEmptyBytes = assertItemRoundTrip(withStarEmpty);
+
+    Map<String, Object> withStarPiece = nonEmptyBaseItem();
+    withStarPiece.put("OptionalFlags", P12ItemWireHelper.FLAG_STAR_ENGRAVE);
+    withStarPiece.put(
+        "StarEngraveInfo",
+        Map.of(
+            "Level",
+            1L,
+            "Pieces",
+            List.of(Map.of("Key", 0L, "Value", Map.of("Active", 1L, "AttemptCount", 2L)))));
+    assertEquals(
+        13,
+        assertItemRoundTrip(withStarPiece).length - starEmptyBytes.length,
+        "StarEngraveInfo.Pieces min bytes");
+  }
+
+  private static void verifyWireListWriteElementTypeGuard() {
+    IllegalArgumentException nonMapEx =
+        expectIllegalArg(
+            "Wire.list write non-Map element",
+            () -> ActorInventoryNativeCodec.encode(43787, Map.of("Buffs", List.of("not-a-map"))));
+    assertContains(nonMapEx.getMessage(), "Expected object element in Buffs", "non-Map message");
+
+    List<Object> nullList = new ArrayList<>();
+    nullList.add(null);
+    IllegalArgumentException nullEx =
+        expectIllegalArg(
+            "Wire.list write null element",
+            () -> ActorInventoryNativeCodec.encode(43787, Map.of("Buffs", nullList)));
+    assertContains(nullEx.getMessage(), "Expected object element in Buffs", "null element message");
+
+    Map<String, Object> badStatusItem = nonEmptyBaseItem();
+    badStatusItem.put("Status", List.of(123));
+    IllegalArgumentException itemNonMapEx =
+        expectIllegalArg(
+            "NativeItemCodec Wire.list write non-Map element",
+            () -> NativeItemCodec.encode(badStatusItem));
+    assertContains(
+        itemNonMapEx.getMessage(), "Expected object element in Status", "item non-Map message");
+  }
+
+  private static byte[] assertItemRoundTrip(Map<String, Object> item) {
+    byte[] encoded = NativeItemCodec.encode(item);
+    NativeWireCodec.Decoded decoded = NativeItemCodec.decode(encoded);
+    byte[] reencoded = NativeItemCodec.encode(decoded.values());
+    if (!Arrays.equals(encoded, reencoded)) {
+      throw new AssertionError("NativeItemCodec round-trip byte mismatch");
+    }
+    return encoded;
+  }
+
+  private static Map<String, Object> droppedActorWithBuff(float duration) {
+    Map<String, Object> buff = new LinkedHashMap<>();
+    buff.put("BuffId", "BUFF_TEST");
+    buff.put("Level", 1L);
+    buff.put("Serial", 2L);
+    buff.put("CasterSerial", 3L);
+    buff.put("CasterOwnerSerial", 4L);
+    buff.put("TargetSerial", 5L);
+    buff.put("EndTime", 0L);
+    buff.put("Duration", duration);
+    buff.put("RandomSeed", 7L);
+    Map<String, Object> actor = droppedActor(false);
+    actor.put("Buffs", Map.of("List", List.of(Map.of("Value", buff)), "NextSerial", 2L));
+    return actor;
+  }
+
+  private static Map<String, Object> nonEmptyBaseItem() {
+    return new LinkedHashMap<>(
+        NativeItemCodec.basic(
+            ItemHash.of("L044_ITEM_GUARD"),
+            1001L,
+            1,
+            "COMMON",
+            10.0F,
+            10.0F,
+            Map.of(),
+            0L,
+            0L,
+            List.of()));
+  }
+
+  private static Map<String, Object> fullItemWithExtend(
+      long unbindCount,
+      long reidentifyCount,
+      long eventOptionChangeCount,
+      long enhancePoint,
+      long enhanceRate,
+      long version,
+      long addBonusLevel,
+      long rebalanceVersion) {
+    Map<String, Object> item = nonEmptyBaseItem();
+    item.put("OptionalFlags", P12ItemWireHelper.FLAG_EXTEND);
+    Map<String, Object> extend = new LinkedHashMap<>();
+    extend.put("Flags", 1L | 2L | 4L | 8L | 128L | 131072L | 524288L);
+    extend.put("Version", version);
+    extend.put("UnBindCount", unbindCount);
+    extend.put("ReidentifyCount", reidentifyCount);
+    extend.put("EventOptionChangeCount", eventOptionChangeCount);
+    extend.put("AddBonusLevel", addBonusLevel);
+    extend.put("RebalanceVersion", rebalanceVersion);
+    extend.put("EnhancePoint", enhancePoint);
+    extend.put("EnhanceRate", enhanceRate);
+    item.put("ExtendInfo", extend);
+    return item;
+  }
+
+  private static Map<String, Object> minimalEventOption() {
+    Map<String, Object> map = new LinkedHashMap<>();
+    map.put("Hash", 0L);
+    map.put("SkillId", "");
+    map.put("SkillLevel", 0L);
+    map.put("Params", List.of());
+    map.put("ParentType", "");
+    map.put("Serial", 0L);
+    map.put("UseInPvp", 0L);
+    map.put("AbilityEffect", "");
+    map.put("AbilityIncreaseValue", 0.0F);
+    return map;
+  }
+
+  private static Map<String, Object> minimalIncreaseStatus() {
+    Map<String, Object> map = new LinkedHashMap<>();
+    map.put("Id", "");
+    map.put("IncreaseType", "");
+    map.put("Value", 0.0F);
+    map.put("RelativeRate", 0.0F);
+    return map;
+  }
+
+  private static Map<String, Object> minimalEnchantData(List<Map<String, Object>> statuses) {
+    Map<String, Object> map = new LinkedHashMap<>();
+    map.put("Id", "");
+    map.put("Statuses", statuses);
+    map.put("EventOptions", List.of());
+    return map;
+  }
+
+  private static NativeWireCodec.Field findField(NativeWireCodec.Decoded decoded, String name) {
+    for (NativeWireCodec.Field field : decoded.fields()) {
+      if (field.name().equals(name)) {
+        return field;
+      }
+    }
+    throw new AssertionError("Missing wire field " + name);
+  }
+
+  private static byte[] patchFloatField(
+      byte[] source, NativeWireCodec.Decoded decoded, String name, float value) {
+    NativeWireCodec.Field field = findField(decoded, name);
+    byte[] copy = source.clone();
+    ByteBuffer.wrap(copy, field.offset(), 4).order(ByteOrder.LITTLE_ENDIAN).putFloat(value);
+    return copy;
+  }
+
+  private static byte[] patchIntField(
+      byte[] source, NativeWireCodec.Decoded decoded, String name, int value) {
+    NativeWireCodec.Field field = findField(decoded, name);
+    byte[] copy = source.clone();
+    ByteBuffer.wrap(copy, field.offset(), 4).order(ByteOrder.LITTLE_ENDIAN).putInt(value);
+    return copy;
   }
 
   private static byte[] assertRoundTrip(int opcode, Map<String, Object> input) {

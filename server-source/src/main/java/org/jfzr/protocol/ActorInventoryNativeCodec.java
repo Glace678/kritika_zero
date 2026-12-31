@@ -310,7 +310,7 @@ public final class ActorInventoryNativeCodec {
                 }
 
                 wire2.date("EndTime");
-                wire2.f32("Duration");
+                nonNegativeF32(wire2, "Duration");
                 wire2.u32("RandomSeed");
               });
           localWire.u32("NextSerial");

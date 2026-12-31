@@ -6,12 +6,21 @@
 
 package org.jfzr.protocol;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 public final class NativeItemCodec {
+  private static final int MIN_STRING_FLOAT_ENTRY_BYTES = 8;
+  private static final int MIN_STRING_MAP_ENTRY_BYTES = 8;
+  private static final int MIN_EVENT_OPTION_BYTES = 41;
+  private static final int MIN_INCREASE_STATUS_BYTES = 20;
+  private static final int MIN_ENCHANT_ENTRY_BYTES = 28;
+  private static final int MIN_STAR_ENGRAVE_PIECE_BYTES = 13;
+  private static final int MIN_DYE_PART_COLOR_BYTES = 8;
+
   private NativeItemCodec() {}
 
   public static NativeItemCodec.Parsed decodePrefix(byte[] payload, int pos) {
@@ -60,18 +69,32 @@ public final class NativeItemCodec {
   }
 
   static void empty(NativeWireCodec.Wire wire, String emptyKey, int emptyIndex) {
-    wire.list(
-        emptyKey,
-        emptyIndex,
-        inputWire -> {
-          throw inputWire.error("Nonempty " + emptyKey + " needs a proven element codec");
-        });
+    wire.header(emptyKey, emptyKey, emptyIndex);
+    int currentPosition = wire.position();
+    if (wire.reading) {
+      long count = wire.raw(4, 0L);
+      if (count != 0L) {
+        throw wire.error("Nonempty " + emptyKey + " needs a proven element codec");
+      }
+      wire.values.put(emptyKey, new ArrayList<>());
+    } else {
+      Object currentInput = wire.input(emptyKey);
+      if (!(currentInput instanceof List)) {
+        throw wire.error("Expected list " + emptyKey);
+      }
+      if (!((List<?>) currentInput).isEmpty()) {
+        throw wire.error("Nonempty " + emptyKey + " needs a proven element codec");
+      }
+      wire.raw(4, 0L);
+    }
+    wire.field(emptyKey + ".size", "u32", currentPosition, 0);
   }
 
   static void stringFloatMap(NativeWireCodec.Wire wire, String stringFloatMapKey) {
     wire.list(
         stringFloatMapKey,
         52878,
+        MIN_STRING_FLOAT_ENTRY_BYTES,
         inputWire -> {
           inputWire.string("Key");
           inputWire.f32("Value");
@@ -82,6 +105,7 @@ public final class NativeItemCodec {
     wire.list(
         stringMapKey,
         52878,
+        MIN_STRING_MAP_ENTRY_BYTES,
         inputWire -> {
           inputWire.string("Key");
           inputWire.string("Value");
@@ -92,6 +116,7 @@ public final class NativeItemCodec {
     wire.objects(
         eventsKey,
         "Apple::EventOption",
+        MIN_EVENT_OPTION_BYTES,
         inputWire -> {
           inputWire.u32("Hash");
           inputWire.string("SkillId");
@@ -110,6 +135,7 @@ public final class NativeItemCodec {
     wire.objects(
         "Statuses",
         "Apple::IncreaseStatus",
+        MIN_INCREASE_STATUS_BYTES,
         statusWire -> {
           statusWire.string("Id");
           statusWire.string("IncreaseType");
@@ -123,6 +149,7 @@ public final class NativeItemCodec {
     wire.list(
         enchantsKey,
         52878,
+        MIN_ENCHANT_ENTRY_BYTES,
         entryWire -> {
           entryWire.u32("Key");
           entryWire.object(
@@ -138,6 +165,7 @@ public final class NativeItemCodec {
     wire.list(
         "Pieces",
         52878,
+        MIN_STAR_ENGRAVE_PIECE_BYTES,
         entryWire -> {
           entryWire.u32("Key");
           entryWire.object(
@@ -196,6 +224,7 @@ public final class NativeItemCodec {
         wire.list(
             "DyePartColors",
             52878,
+            MIN_DYE_PART_COLOR_BYTES,
             inputWire -> {
               inputWire.i32("Key");
               inputWire.i32("Value");
@@ -222,15 +251,15 @@ public final class NativeItemCodec {
     } else {
       wire.i32("Version");
       if ((u32 & 1L) != 0L) {
-        wire.i32("UnBindCount");
+        nonNegativeI32(wire, "UnBindCount");
       }
 
       if ((u32 & 2L) != 0L) {
-        wire.i32("ReidentifyCount");
+        nonNegativeI32(wire, "ReidentifyCount");
       }
 
       if ((u32 & 4L) != 0L) {
-        wire.i32("EventOptionChangeCount");
+        nonNegativeI32(wire, "EventOptionChangeCount");
       }
 
       if ((u32 & 32L) != 0L) {
@@ -282,11 +311,11 @@ public final class NativeItemCodec {
       }
 
       if ((u32 & 131072L) != 0L) {
-        wire.i32("EnhancePoint");
+        nonNegativeI32(wire, "EnhancePoint");
       }
 
       if ((u32 & 524288L) != 0L) {
-        wire.i32("EnhanceRate");
+        nonNegativeI32(wire, "EnhanceRate");
       }
 
       if ((u32 & 4194304L) != 0L) {

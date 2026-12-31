@@ -375,7 +375,7 @@ public final class NativeWireCodec {
         int listIndex,
         int minElementBytes,
         NativeWireCodec.Structure structure) {
-      if (minElementBytes < 0) {
+      if (minElementBytes <= 0) {
         throw this.error("Invalid min element bytes");
       }
       this.header(listKey, inputListKey, listIndex);
@@ -407,15 +407,22 @@ public final class NativeWireCodec {
       this.field(listKey + ".size", "u32", currentPosition, currentNumber);
 
       for (int currentIndex = 0; currentIndex < currentNumber; currentIndex++) {
-        Object currentValue = this.reading ? new LinkedHashMap() : (Map) entries.get(currentIndex);
+        Map<String, Object> currentValue;
         if (this.reading) {
+          currentValue = new LinkedHashMap<>();
           entries.add(currentValue);
+        } else {
+          Object elem = entries.get(currentIndex);
+          if (!(elem instanceof Map)) {
+            throw this.error("Expected object element in " + listKey);
+          }
+          currentValue = (Map<String, Object>) elem;
         }
         NativeWireCodec.Wire currentWire =
             new NativeWireCodec.Wire(
                 this,
                 listKey + "[" + currentIndex + "]",
-                (Map<String, Object>) currentValue,
+                currentValue,
                 currentIndex);
         structure.apply(currentWire);
         currentWire.checkUsed();
