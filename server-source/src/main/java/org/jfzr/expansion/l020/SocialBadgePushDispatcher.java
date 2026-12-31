@@ -13,6 +13,8 @@ import java.util.Objects;
 import java.util.function.LongSupplier;
 import org.jfzr.expansion.l020.L020FramePrivacyGuard.OutgoingFrame;
 import org.jfzr.expansion.l020.L020FramePrivacyGuard.SessionAudience;
+import org.jfzr.expansion.l020.L020TitleCollectionCodec.ItemCollectionEntry;
+import org.jfzr.expansion.l020.L020TitleCollectionCodec.TitleEntry;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
@@ -122,26 +124,21 @@ public final class SocialBadgePushDispatcher {
       String accountId,
       String playerId,
       String groupId,
-      Map<String, String> titles) {
+      Map<String, TitleEntry> titles) {
     return coalescer.markActiveTitlesDirty(
         sessionId, accountOid, characterOid, accountId, playerId, groupId, titles);
   }
 
   public boolean markItemCollectionDirty(
-      String sessionId,
-      long accountOid,
-      int characterOid,
-      String collectionKey,
-      long collectionValue) {
-    return markItemCollectionDirty(
-        sessionId, accountOid, characterOid, Map.of(collectionKey, collectionValue));
+      String sessionId, long accountOid, int characterOid, ItemCollectionEntry entry) {
+    return coalescer.markItemCollectionDirty(sessionId, accountOid, characterOid, entry);
   }
 
   public boolean markItemCollectionDirty(
       String sessionId,
       long accountOid,
       int characterOid,
-      Map<String, Long> deltaEntries) {
+      Collection<ItemCollectionEntry> deltaEntries) {
     return coalescer.markItemCollectionDirty(sessionId, accountOid, characterOid, deltaEntries);
   }
 
