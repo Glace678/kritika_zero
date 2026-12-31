@@ -8,10 +8,13 @@ package org.jfzr.economy;
 import static org.jfzr.economy.ChatSync.*;
 import java.sql.*;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import org.jfzr.admin.AdminSupport;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
@@ -27,6 +30,8 @@ final class ChatAudience {
   record ScopeKey(boolean town, String area, Object room) {}
 
   private static volatile PartyMemberResolver partyResolver;
+  private static final Map<Database, Boolean> CHAR_HAS_DELETE_AT =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   static void setPartyResolver(PartyMemberResolver resolver) {
     partyResolver = resolver;
@@ -62,11 +67,42 @@ final class ChatAudience {
     if (selected == null) {
       return null;
     }
+    if (db != null && !hasDeleteAtColumn(db)) {
+      return isOwnedWithoutDeleteAt(db, sender.account(), owner) ? selected : null;
+    }
     var role = dao.findByLoginAndName(sender.account(), selected.name());
     if (role == null || role.id() != owner) {
       return null;
     }
     return role;
+  }
+
+  private static boolean hasDeleteAtColumn(Database db) {
+    Boolean cached = CHAR_HAS_DELETE_AT.get(db);
+    if (cached != null) {
+      return cached;
+    }
+    try (Connection conn = db.open()) {
+      return hasDeleteAtColumn(db, conn);
+    } catch (SQLException ex) {
+      return true;
+    }
+  }
+
+  private static boolean isOwnedWithoutDeleteAt(Database db, String login, int owner) {
+    String sql =
+        "SELECT 1 FROM game_character ch JOIN account a ON a.id = ch.account_id "
+            + "WHERE LOWER(a.login) = LOWER(?) AND ch.id = ? LIMIT 1";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, login);
+      ps.setInt(2, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    } catch (SQLException ex) {
+      throw new IllegalStateException("按账号校验角色归属失败: " + owner, ex);
+    }
   }
 
   private static CharacterDao resolveCharDao(GameContext ctx, Database db) {
@@ -209,33 +245,84 @@ final class ChatAudience {
       int owner,
       String targetName,
       List<Session> out) {
-    if (targetName == null || targetName.isBlank()) {
+    if (targetName == null || targetName.isBlank() || db == null) {
       return Status.TARGET_OFFLINE;
     }
     String wanted = targetName.strip();
-    CharacterDao dao = db == null ? null : new CharacterDao(db);
-    Session match = null;
-    for (Session peer : sessions.byStage(Stage.GAME)) {
-      if (scope(peer) == null || dao == null) {
-        continue;
+    int targetCharId;
+    try (Connection conn = db.open()) {
+      targetCharId = findActiveCharacterIdByName(db, conn, wanted);
+      if (targetCharId <= 0) {
+        return Status.TARGET_OFFLINE;
       }
-      var ch = dao.findById(peer.characterId());
-      if (ch != null && wanted.equals(ch.name())) {
-        match = peer;
-        break;
+      if (targetCharId != owner
+          && tableExists(conn, "p12_friend_relation")
+          && hasAccountBlockRelation(conn, targetCharId, owner)) {
+        return Status.BLOCKED;
       }
+    } catch (SQLException ex) {
+      log.warn(
+          "[Chat] Whisper target/blocklist lookup failed for target={}, sender={}: {}",
+          wanted,
+          owner,
+          ex.getMessage());
+      return Status.BLOCKED;
     }
+    Session match = findOnlineSessionByCharacterId(sessions, targetCharId);
     if (match == null) {
       return Status.TARGET_OFFLINE;
-    }
-    if (match != sender && isWhisperBlocked(db, match.characterId(), owner)) {
-      return Status.BLOCKED;
     }
     out.add(match);
     if (match != sender) {
       out.add(sender);
     }
     return Status.OK;
+  }
+
+  private static Session findOnlineSessionByCharacterId(SessionManager sessions, int targetCharId) {
+    for (Session peer : sessions.byStage(Stage.GAME)) {
+      if (scope(peer) != null && peer.characterId() == targetCharId) {
+        return peer;
+      }
+    }
+    return null;
+  }
+
+  private static int findActiveCharacterIdByName(Database db, Connection conn, String wanted)
+      throws SQLException {
+    String sql =
+        hasDeleteAtColumn(db, conn)
+            ? "SELECT id FROM game_character WHERE name = ? AND delete_at IS NULL LIMIT 1"
+            : "SELECT id FROM game_character WHERE name = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, wanted);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static boolean hasDeleteAtColumn(Database db, Connection conn) throws SQLException {
+    Boolean cached = CHAR_HAS_DELETE_AT.get(db);
+    if (cached != null) {
+      return cached;
+    }
+    boolean hasTable = false;
+    boolean hasDeleteAt = false;
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info(game_character)")) {
+      while (rs.next()) {
+        hasTable = true;
+        if ("delete_at".equalsIgnoreCase(rs.getString("name"))) {
+          hasDeleteAt = true;
+          break;
+        }
+      }
+    }
+    if (hasTable) {
+      CHAR_HAS_DELETE_AT.put(db, hasDeleteAt);
+    }
+    return hasDeleteAt;
   }
 
   private record BlockedTargets(Set<Integer> charIds, Set<Long> accountIds) {
@@ -327,25 +414,6 @@ final class ChatAudience {
       return BlockedTargets.EMPTY;
     }
     return new BlockedTargets(charIds, accountIds);
-  }
-
-  private static boolean isWhisperBlocked(Database db, int recipientCharId, int senderCharId) {
-    if (db == null || recipientCharId <= 0 || senderCharId <= 0) {
-      return false;
-    }
-    try (Connection conn = db.open()) {
-      if (!tableExists(conn, "p12_friend_relation")) {
-        return false;
-      }
-      return hasAccountBlockRelation(conn, recipientCharId, senderCharId);
-    } catch (SQLException ex) {
-      log.warn(
-          "[Chat] Blocklist lookup failed for recipient={}, sender={}: {}",
-          recipientCharId,
-          senderCharId,
-          ex.getMessage());
-      return true;
-    }
   }
 
   private static boolean hasAccountBlockRelation(
