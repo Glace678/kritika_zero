@@ -45,6 +45,7 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
       verifyConcurrentQuestSubmission(db);
       verifyBlankRunIdRejected(db);
       verifySameRunIdDeduplicatedAndConcurrent(db);
+      verifyClearAllSectorSameRunFollowupAndConcurrent(db);
       verifyStageEventPartialFailureRollback(db);
       verifyInacceptableWhenCompleted(db, file);
       verifyExclusiveCompletionSequential(db);
@@ -141,6 +142,10 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
     insertRule(conn, "Q_RUNID_TWO", "SIDE", stageXml(STAGE, 2, false));
     insertRule(conn, "Q_RUNID_CONC", "SIDE", stageXml(STAGE, 2, false));
     insertRule(conn, "Q_RUNID_ROLLBACK", "SIDE", stageXml(STAGE, 2, false));
+    insertRule(conn, "Q_ALL_FOLLOWUP", "SIDE", stageXml(STAGE, 1, true));
+    insertRule(conn, "Q_ALL_DUP_TWO", "SIDE", stageXml(STAGE, 2, true));
+    insertRule(conn, "Q_ORD_FOLLOWUP_TWO", "SIDE", stageXml(STAGE, 2, false));
+    insertRule(conn, "Q_ALL_CONC_TWO", "SIDE", stageXml(STAGE, 2, true));
     insertRule(conn, "Q_REP_ONCE", "REPEAT",
         "<Quest><AcceptCondition><RepeatCount value=\"5\"/>"
             + "<InacceptableWhenCompleted type=\"bool\" value=\"true\"/></AcceptCondition>"
@@ -340,16 +345,67 @@ public final class QuestClearAllSectorAndRepeatLimitRegression {
 
   private static Thread startConcurrentStageEvent(
       QuestRuntimeDao runtime, CountDownLatch start, AtomicReference<Throwable> failure, String runId) {
+    return startConcurrentStageEvent(runtime, start, failure, runId, false);
+  }
+
+  private static Thread startConcurrentStageEvent(
+      QuestRuntimeDao runtime, CountDownLatch start, AtomicReference<Throwable> failure,
+      String runId, boolean allSectorsCleared) {
     Thread worker = new Thread(() -> {
       try {
         start.await();
-        runtime.stageEvent(OWNER, STAGE, 1, true, runId, null, false);
+        runtime.stageEvent(OWNER, STAGE, 1, true, runId, null, allSectorsCleared);
       } catch (Throwable error) {
         failure.compareAndSet(null, error);
       }
     });
     worker.start();
     return worker;
+  }
+
+  private static void verifyClearAllSectorSameRunFollowupAndConcurrent(Database db) throws Exception {
+    var runtime = new QuestRuntimeDao(db, false);
+    // 场景 1：同 runId 先传 (true, false) 再传 (true, true)，全清任务正常扣减并转为 COMPLETABLE
+    check(runtime.accept(OWNER, "Q_ALL_FOLLOWUP").ok(), "accept Q_ALL_FOLLOWUP failed");
+    check(runtime.accept(OWNER, "Q_ORD_FOLLOWUP_TWO").ok(), "accept Q_ORD_FOLLOWUP_TWO failed");
+    runtime.stageEvent(OWNER, STAGE, 1, true, "run-followup-1", null, false);
+    checkCounter(db, "Q_ALL_FOLLOWUP", "CLEAR_ALL_SECTOR", STAGE, 1, 1);
+    checkState(db, "Q_ALL_FOLLOWUP", "ACCEPTED");
+    checkCounter(db, "Q_ORD_FOLLOWUP_TWO", "CLEAR", STAGE, 2, 1);
+    checkState(db, "Q_ORD_FOLLOWUP_TWO", "ACCEPTED");
+    runtime.stageEvent(OWNER, STAGE, 1, true, "run-followup-1", null, true);
+    checkCounter(db, "Q_ALL_FOLLOWUP", "CLEAR_ALL_SECTOR", STAGE, 1, 0);
+    checkState(db, "Q_ALL_FOLLOWUP", "COMPLETABLE");
+    checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_ALL_FOLLOWUP'"
+        + " AND run_id='run-followup-1' AND event IN ('CLEAR','CLEAR_ALL_SECTOR')", 2);
+    check(runtime.complete(OWNER, "Q_ALL_FOLLOWUP", "", false).ok(), "same-run followup must complete Q_ALL_FOLLOWUP");
+    // 场景 3：同 runId 先 (true, false) 后 (true, true) 时普通 CLEAR 任务不重复扣减
+    checkCounter(db, "Q_ORD_FOLLOWUP_TWO", "CLEAR", STAGE, 2, 1);
+    checkState(db, "Q_ORD_FOLLOWUP_TWO", "ACCEPTED");
+
+    // 场景 2：同 runId 连续两次传 (true, true) 不双扣 CLEAR_ALL_SECTOR
+    check(runtime.accept(OWNER, "Q_ALL_DUP_TWO").ok(), "accept Q_ALL_DUP_TWO failed");
+    runtime.stageEvent(OWNER, STAGE, 1, true, "run-dup-all-1", null, true);
+    runtime.stageEvent(OWNER, STAGE, 1, true, " run-dup-all-1 ", null, true);
+    checkCounter(db, "Q_ALL_DUP_TWO", "CLEAR_ALL_SECTOR", STAGE, 2, 1);
+    checkState(db, "Q_ALL_DUP_TWO", "ACCEPTED");
+    checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_ALL_DUP_TWO'"
+        + " AND run_id='run-dup-all-1' AND event IN ('CLEAR','CLEAR_ALL_SECTOR')", 2);
+
+    // 场景 4：并发混合 (true, false) 与 (true, true) 仅扣减 1 次 CLEAR_ALL_SECTOR
+    check(runtime.accept(OWNER, "Q_ALL_CONC_TWO").ok(), "accept Q_ALL_CONC_TWO failed");
+    var start = new CountDownLatch(1);
+    var failure = new AtomicReference<Throwable>();
+    Thread normalClear = startConcurrentStageEvent(runtime, start, failure, "run-conc-all-1", false);
+    Thread fullClear = startConcurrentStageEvent(runtime, start, failure, " run-conc-all-1 ", true);
+    start.countDown();
+    normalClear.join();
+    fullClear.join();
+    check(failure.get() == null, "concurrent mixed stageEvent failed: " + failure.get());
+    checkCounter(db, "Q_ALL_CONC_TWO", "CLEAR_ALL_SECTOR", STAGE, 2, 1);
+    checkState(db, "Q_ALL_CONC_TWO", "ACCEPTED");
+    checkCount(db, "SELECT COUNT(*) FROM p3_quest_stage_event WHERE character_id=? AND quest_id='Q_ALL_CONC_TWO'"
+        + " AND run_id='run-conc-all-1' AND event IN ('CLEAR','CLEAR_ALL_SECTOR')", 2);
   }
 
   private static void verifyStageEventPartialFailureRollback(Database db) throws Exception {

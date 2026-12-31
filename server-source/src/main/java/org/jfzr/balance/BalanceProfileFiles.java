@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicReference;
 import org.slf4j.Logger;
@@ -22,7 +23,7 @@ import org.jfzr.balance.SingleplayerBalanceProfile.FeedbackTuning;
 import static org.jfzr.balance.SingleplayerBalanceProfile.DEFAULT_PHASE4;
 import static org.jfzr.balance.SingleplayerBalanceProfile.VANILLA;
 
-final class BalanceProfileFiles {
+public final class BalanceProfileFiles {
   private BalanceProfileFiles() {}
 
   static final int MAX_PROFILE_BYTES = 256 * 1024;
@@ -60,6 +61,35 @@ final class BalanceProfileFiles {
     return fromProperties(System.getProperties(), DEFAULT_PHASE4);
   }
 
+  public static SingleplayerBalanceProfile resolveStrict(SoloBalance solo) throws IOException {
+    if (solo == null || !solo.enabled()) {
+      return VANILLA;
+    }
+
+    String fileProp = System.getProperty("singleplayer.rebalance.phase4.profile.file", "").trim();
+    if (!fileProp.isEmpty()) {
+      return loadStrict(Path.of(fileProp));
+    }
+    String enabledProp = System.getProperty(ENABLED_KEY);
+    if (enabledProp != null
+        && !enabledProp.isBlank()
+        && !parseStrictBoolean(enabledProp, ENABLED_KEY)) {
+      return VANILLA;
+    }
+
+    return fromProperties(System.getProperties(), DEFAULT_PHASE4);
+  }
+
+  public static SingleplayerBalanceProfile loadStrict(Path path) throws IOException {
+    Objects.requireNonNull(path, "path");
+    BasicFileAttributes attrs =
+        Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    if (!attrs.isRegularFile() || attrs.isSymbolicLink()) {
+      throw new IOException("Non-regular or symlink Phase 4 profile file: " + path);
+    }
+    return parseProfileBytes(readBoundedBytes(path));
+  }
+
   private static SingleplayerBalanceProfile loadHot(Path path) {
     long now = System.nanoTime();
     CachedFile prev = HOT_CACHE.get();
@@ -85,23 +115,28 @@ final class BalanceProfileFiles {
       }
 
       byte[] bytes = readBoundedBytes(path);
-      Properties props = new Properties();
-      props.load(new StringReader(new String(bytes, StandardCharsets.UTF_8)));
-      if (!"1".equals(props.getProperty("phase4.profile.version", "").trim())) {
-        throw new IllegalArgumentException("Missing or unsupported phase4.profile.version=1");
-      }
-      String explicit = props.getProperty(ENABLED_KEY);
-      if (explicit == null || explicit.isBlank()) {
-        throw new IllegalArgumentException("Profile file must explicitly set " + ENABLED_KEY);
-      }
-      boolean enabled = parseStrictBoolean(explicit, ENABLED_KEY);
-      SingleplayerBalanceProfile parsed = enabled ? fromProperties(props, DEFAULT_PHASE4) : VANILLA;
+      SingleplayerBalanceProfile parsed = parseProfileBytes(bytes);
       HOT_CACHE.set(new CachedFile(path, mtime, bytes.length, now, parsed));
       return parsed;
     } catch (Exception bad) {
       log.warn("[balance] Ignored invalid Phase 4 profile file {}: {}", path, bad.getMessage());
       return prev != null && prev.path.equals(path) ? prev.profile : null;
     }
+  }
+
+  private static SingleplayerBalanceProfile parseProfileBytes(byte[] bytes) throws IOException {
+    Properties props = new Properties();
+    props.load(new StringReader(new String(bytes, StandardCharsets.UTF_8)));
+    if (!"1".equals(props.getProperty("phase4.profile.version", "").trim())) {
+      throw new IllegalArgumentException("Missing or unsupported phase4.profile.version=1");
+    }
+    String explicit = props.getProperty(ENABLED_KEY);
+    if (explicit == null || explicit.isBlank()) {
+      throw new IllegalArgumentException("Profile file must explicitly set " + ENABLED_KEY);
+    }
+    boolean enabled = parseStrictBoolean(explicit, ENABLED_KEY);
+    SingleplayerBalanceProfile parsed = fromProperties(props, DEFAULT_PHASE4);
+    return enabled ? parsed : VANILLA;
   }
 
   private static byte[] readBoundedBytes(Path path) throws IOException {

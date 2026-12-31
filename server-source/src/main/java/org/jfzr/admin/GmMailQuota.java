@@ -4,7 +4,6 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】仅在隔离库验证超配额拒绝、回滚零误扣与重启持久生效。
 package org.jfzr.admin;
 
-import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 final class GmMailQuota {
@@ -94,8 +93,8 @@ final class GmMailQuota {
   }
 
   static String actorKey(AdminAuth.Login user) {
-    String raw = user == null || user.user() == null ? "" : user.user().strip();
-    return raw.isEmpty() ? "unknown" : raw.toLowerCase(Locale.ROOT);
+    String normalized = user == null ? "" : AdminSupport.normalizeAccountKey(user.user());
+    return normalized.isEmpty() ? "unknown" : normalized;
   }
 
   private static int clampInt(int value, int min, int max) {

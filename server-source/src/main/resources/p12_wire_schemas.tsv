@@ -103,7 +103,7 @@
 24584	58170	5	EventSystem	ChooseLuckyDraw	ChooseLuckyDraw	reply	0x01590F90	0x01b3acd0	Result|i32|0|0;EventId|wstring|0|0;RewardIndexes|array|43666|14652
 25382	31396	5	EventSystem	RequestCreateRecommendFriend	CreateRecommendFriendResult	reply	0x0158E0B0	0x01b18e60	Result|i32|0|0
 27049	533	5	EventSystem	RequestLevelReserve	LevelReserveUserInfoChange	reply	0x01590CB0	0x01b3a6f0	ReserveInfos|array|57257|14652
-30890	615	5	EventSystem	RequestOnTimeEvent	RegistOnTimeEvent	reply	0x0158DD60	0x01af2500	EMPTY
+30890	615	5	EventSystem	RequestOnTimeEvent	RegistOnTimeEvent	reply	0x0158DD60	0x01af2500	Result|i32|0|0;RegistOnTimeEvent|array|52503|14652
 32769	56111	5	EventSystem	PickGachaBoard	PickGachaBoard	reply	0x0158FA10	0x01b3cc30	Result|i32|0|0;OpenedCell|struct_hdr|21933|59843;Index|u32|0|0;RewardLevel|u32|0|0;IsOpened|bool|0|0;ItemId|wstring|0|0;ItemStackCount|u32|0|0
 36438	44047	5	EventSystem	RequestCheckSchoolAttendanceV2	RequestCheckSchoolAttendanceV2Result	reply	0x0158E4D0	0x01b4cdc0	Result|i32|0|0;AccountAttendCount|u32|0|0;EventId|wstring|0|0
 37386	43994	5	EventSystem	RemoveEffectiveEvent	RemoveEffectiveEvent	reply	0x0158DCC0	0x01b19cc0	EventId|wstring|0|0
@@ -123,7 +123,9 @@
 64546	12888	5	EventSystem	UsePuzzleItem	UsePuzzleItemResult	reply	0x0158E9F0	0x01b1d130	Result|i32|0|0;BoardNumber|u32|0|0;SelectedPieceNumber|u32|0|0;RewardItemId|wstring|0|0;RewardItemCount|u32|0|0
 3660	31748	3	FriendSystem	AddFriend	AddFriend	reply	0x02095FD0	0x01b9c510	Result|i32|0|0;TargetPlayerId|wstring|0|0;RequesterPlayerId|wstring|0|0;FriendApply|struct_hdr|38673|17668;OidFriend_Apply|i64|0|0;OidAccount|i64|0|0;OidPlayer|i64|0|0;CharacterName|wstring|0|0;ClassName|wstring|0|0;Level|u32|0|0;IsOvercome|bool|0|0;DeletedDateTime|date_time|42008|30425;BlockExpiration|date_time|38047|30425
 4496	19208	3	FriendSystem	DeleteMentorInfo	DeleteMentorInfo	reply	0x02095A80	0x01b87970	Result|i32|0|0;OidApply|i64|0|0;OidRegist|i64|0|0
+6147	21743	3	FriendSystem	RequestFriendApplyInfos	RequestFriendApplyInfos	reply	0x020971E0	0x01b9be50	Result|i32|0|0;SentRequests|array|59230|14652;ReceivedRequests|array|20711|14652
 6774	5666	3	FriendSystem	BreakMentor	BreakMentor	reply	0x02096330	0x01b86c80	Result|i32|0|0;RequestType|i32|0|0;PenaltyExpireTime|date_time|58073|30425
+9255	23943	3	FriendSystem	RequestBlockingList	RequestBlockingList	reply	0x02097240	0x01b9c180	Result|i32|0|0;BlockingLists|array|34785|14652
 10873	21369	3	FriendSystem	RequestDeleteBlockingInfo	RequestDeleteBlockingInfo	reply	0x02095400	0x01b84910	Result|i32|0|0;CharacterName|wstring|0|0
 11597	29284	3	FriendSystem	MentorBoardPosting	MentorBoardPosting	reply	0x02096810	0x01ba0440	Result|i32|0|0;BlockReason|wstring|0|0;BlockExpiration|date_time|38047|30425
 20404	2148	3	FriendSystem	ReceivePresentBestFriend	ReceivePresentBestFriend	reply	0x02095810	0x01b864c0	Result|i32|0|0;TargetAccountId|wstring|0|0
@@ -136,6 +138,7 @@
 39916	28296	3	FriendSystem	RequestBestFriendStackEventInfo	RequestBestFriendStackEventInfoResult	reply	0x02097340	0x01b9e570	Result|i32|0|0;BestFriendStackCount|u32|0|0;RewardStackList|array|17465|14652
 41662	50086	3	FriendSystem	GetMentorRegistList	GetMentorRegistList	reply	0x020973E0	0x01ba36c0	Result|i32|0|0;RegistLists|array|61792|14652;Page|u16|0|0;PageSize|u16|0|0;TotalPageCount|u32|0|0
 42626	6416	3	FriendSystem	ResponseAddBestFriend	ResponseAddBestFriend	reply	0x02095670	0x01b8dfa0	Result|i32|0|0;AcceptType|i32|0|0;TargetAccountId|wstring|0|0;TargetOidAccount|i64|0|0;RequesterAccountId|wstring|0|0;RequesterOidAccount|i64|0|0
+42678	2038	3	FriendSystem	RequestFriendInfos	RequestFriendInfos	reply	0x02097140	0x01b9b7d0	Result|i32|0|0;Friends|array|7383|14652;MyRankInfo|struct_hdr|61449|30264;RankValue1|i64|0|0;RankValue2|i64|0|0;LastUpdateDate|date_time|25232|30425
 42966	62174	3	FriendSystem	BreakMentorAgreeRequest	BreakMentorAgreeRequest	reply	0x02095960	0x01b872c0	Result|i32|0|0
 45762	24248	3	FriendSystem	GetMentorApplyList	GetMentorApplyList	reply	0x02097460	0x01b9edf0	Result|i32|0|0;ApplyInfos|array|16407|14652;Page|u16|0|0;PageSize|u16|0|0;TotalPageCount|u32|0|0
 48899	46325	3	FriendSystem	ReplyMentorApply	ReplyMentorApply	reply	0x02095B50	0x01b87b40	Result|i32|0|0
@@ -306,7 +309,7 @@
 6947	0	4	SpecialAttackSystem	StartSpecialAttack	NONE	stateful_ack	none	none	NONE
 16927	44270	4	SpecialAttackSystem	InactivateSpecialAttack	InactivateSpecialAttack	reply	0x0165AE70	0x00944ee0	Serial|i32|0|0;TargetSerial|i32|0|0
 27313	57144	4	SpecialAttackSystem	ActivateSpecialAttack	ActivateSpecialAttack	reply	0x0165ADD0	0x00944ee0	Serial|i32|0|0;TargetSerial|i32|0|0
-6129	53940	1	StageSystem	SearchPlayerFromArenaRank	ArenaRankList	reply	0x0143D750	0x01e827c0	TotalRankCount|u32|0|0;Top100RankList|array|59783|14652;MyRank|struct_hdr|31738|26330;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;ClearSectorCount|u32|0|0;TotalCount|u32|0|0;IsOvercome|bool|0|0;Result|i32|0|0;PageIndex|u32|0|0;PageCount|u32|0|0;UpdateDateTime|date_time|22279|30425;IsMyRank|bool|0|0;ClassType|i32|0|0
+6129	2884	1	StageSystem	SearchPlayerFromArenaRank	SearchPlayerFromArenaRank	reply	0x0143A2A0	0x01e82e20	Result|i32|0|0;Rank|struct_hdr|10381|26330;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;ClearSectorCount|u32|0|0;TotalCount|u32|0|0;IsOvercome|bool|0|0;ClassType|i32|0|0
 6181	12545	1	StageSystem	RequestAvailableStartStage	AvailableStartStageResult	reply	0x01439610	0x01e69790	PlayerId|wstring|0|0;Result|i32|0|0
 7069	35291	1	StageSystem	RequestRoleChangeReady	RoleChangeReadyResult	reply	0x014393A0	0x01e6aae0	Result|i32|0|0;ActorSerial|i32|0|0;IsReady|bool|0|0
 9150	39807	1	StageSystem	RequestTeleportByGuidePopup	TeleportByGuidePopup	reply	0x014397E0	0x01e6b050	Result|i32|0|0
@@ -330,7 +333,7 @@
 54537	14622	1	StageSystem	RequestTransformMonster	TransformMonster	reply	0x01438D20	0x01e831d0	IsValiationPass|bool|0|0;IsMovePosition|bool|0|0;NpcId|wstring|0|0
 55772	28868	1	StageSystem	ListAccountStageLimit	ListAccountStageLimit	reply	0x0143D9B0	0x01ea0e40	Index|u32|0|0;DailyList|map|46330|52878;WeeklyList|map|10497|52878
 56269	28149	1	StageSystem	RenewPractice	RenewPractice	reply	0x01438BE0	0x01bb8290	EMPTY
-57938	32883	1	StageSystem	SearchPlayerFromMonsterWaveRank	MonsterWaveRankList	reply	0x0143D610	0x01e81cd0	TotalRankCount|u32|0|0;Top100RankList|array|59783|14652;MyRank|struct_hdr|31738|12713;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;IsOvercome|bool|0|0;Result|i32|0|0;PageIndex|u32|0|0;PageCount|u32|0|0;UpdateDateTime|date_time|22279|30425;IsMyRank|bool|0|0;ClassType|i32|0|0
+57938	12051	1	StageSystem	SearchPlayerFromMonsterWaveRank	SearchPlayerFromMonsterWaveRank	reply	0x0143A140	0x01e82390	Result|i32|0|0;Rank|struct_hdr|10381|12713;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;IsOvercome|bool|0|0;ClassType|i32|0|0
 60278	11961	1	StageSystem	NpcHuntingEnd	NpcHuntingEnd	reply	0x01439460	0x01e68d00	EndType|i32|0|0
 62079	53940	1	StageSystem	RequestArenaRankList	ArenaRankList	reply	0x0143D750	0x01e827c0	TotalRankCount|u32|0|0;Top100RankList|array|59783|14652;MyRank|struct_hdr|31738|26330;RankNumber|u32|0|0;OidPlayer|i64|0|0;PlayerId|wstring|0|0;Level|u32|0|0;AttackPowerForSecond|u64|0|0;Point|u32|0|0;ClearSectorCount|u32|0|0;TotalCount|u32|0|0;IsOvercome|bool|0|0;Result|i32|0|0;PageIndex|u32|0|0;PageCount|u32|0|0;UpdateDateTime|date_time|22279|30425;IsMyRank|bool|0|0;ClassType|i32|0|0
 5132	5132	1	StatusSystem	ChangeVillageDps	ChangeVillageDps	reply	0x016568E0	0x0196ef70	Value|u64|0|0
@@ -407,6 +410,7 @@
 8429	21706	3	PvpSystem	GiveUpPvp	GiveUpPvp	reply	0x014B0D60	0x00c117a0	EMPTY
 9794	0	3	PvpSystem	RefreshCurrentGuildSiegeState	NONE	stateful_ack	none	none	NONE
 9969	36329	3	PvpSystem	RequestTeamBattleRoundStart	TeamBattleRoundStart	reply	0x014B1100	0x01c1fca0	RedTeamPlayerId|i32|0|0;BlueTeamPlayerId|i32|0|0;RedTeamPosition|vec3f|0|0;BlueTeamPosition|vec3f|0|0;RedTeamDirection|vec3f|0|0;BlueTeamDirection|vec3f|0|0
+12058	34069	3	PvpSystem	GetPvpTournamentFinalPlayerIds	GetPvpTournamentFinalPlayerIds	reply	0x014BBDB0	0x01bcc4b0	PrevFinalPlayerIds|struct_hdr|32084|45978;key|wstring|0|0;value|wstring|0|0
 12788	63562	3	PvpSystem	KickGuildSiegeEntry	KickGuildSiegeEntry	reply	0x014B20C0	0x01c1f230	Result|i32|0|0;OidGuild|i64|0|0;PlayerId|wstring|0|0
 14294	2879	3	PvpSystem	RequestJoinRoom	JoinRoomResult	reply	0x014B4760	0x01c390c0	RoomInfo|struct_hdr|45131|43611;RoomSerial|i32|0|0;RoomNumber|u32|0|0;RoomName|wstring|0|0;IsSecret|bool|0|0;IsPlaying|bool|0|0;RequestEntry|bool|0|0;RedTeamScore|u32|0|0;BlueTeamScore|u32|0|0;BattleType|wstring|0|0;FightEndScore|u32|0|0;RoomMaxPlayerCount|u32|0|0;RoomMaxTeamPlayerCount|u32|0|0;JoinPlayerCount|u32|0|0;TotalPlayerCount|u32|0|0;IsRankGame|bool|0|0;RankLimitLow|u32|0|0;RankLimitHigh|u32|0|0;MapId|wstring|0|0;RealMapId|wstring|0|0;PlayerList|array|62305|14652;WinningStreakInfo|struct_hdr|41184|32054;PlayerId|wstring|0|0;WinCount|u32|0|0;Type|i32|0|0;StaticEntryList|map|7364|52878;TimeAttackSeconds|u32|0|0;RedTeamTournamentWinCount|u32|0|0;BlueTeamTournamentWinCount|u32|0|0;GuildSiegeZoneIndex|u32|0|0;GuildSiegePvpType|i32|0|0;Result|wstring|0|0;IsWatchPlayingRoom|bool|0|0;BlockExpiration|date_time|38047|30425
 14546	39582	3	PvpSystem	RequestRoomList	RoomListResult	reply	0x014B0DA0	0x01c419d0	EMPTY
@@ -417,9 +421,12 @@
 23311	0	3	PvpSystem	RequestAddScore	NONE	stateful_ack	none	none	NONE
 23727	17375	3	PvpSystem	RequestPvpTournamentFinalsInfo	RequestPvpTournamentFinalsInfo	reply	0x014B4B50	0x01c3bd40	PlayerInfos|array|50885|14652;Round|u32|0|0
 24768	45162	3	PvpSystem	RequestPvpTournamentMatchList	RequestPvpTournamentMatchList	reply	0x014B4B00	0x01c3af10	FinalsTournamentInfo|map|57463|52878;IsPrevMatchList|bool|0|0
+25998	38744	3	PvpSystem	GetPvpTournamentWinner	GetPvpTournamentWinner	reply	0x014B1480	0x01c1ee00	WinnerPlayerId|wstring|0|0
+26100	11186	3	PvpSystem	UpdatePvpTournamentCancel	UpdatePvpTournamentCancel	reply	0x014B14C0	none	IsCancel|bool|0|0
 26678	59027	3	PvpSystem	RequestPvpTournamentRankingList	RequestPvpTournamentRankingList	reply	0x014B4C60	0x01c3d270	FinalPlayerList|map|63033|52878;PrevRankList|array|16800|14652;TotalCount|u32|0|0;RankingListType|i32|0|0
 26775	6154	3	PvpSystem	RequestPvpRankList	PvpRankListResult	reply	0x014C6ED0	0x01c1db80	Result|i32|0|0;TopRankList|array|21731|14652;MyRankList|array|15353|14652;ListCount|u32|0|0;PvpRecordInfos|map|53545|52878;PvpGradeInfo|struct_hdr|22172|21432;PvpGradeNumber|u32|0|0;BattlePoint|u32|0|0;BattlePointOnline|u32|0|0;PvpRankUpdataTime|date_time|18285|30425
 27587	11257	3	PvpSystem	StartPvp	StartPvp	reply	0x014B2470	0x0091e990	StageHash|i32|0|0;TimeStamp|i32|0|0;SpecialStageType|i32|0|0;Result|i32|0|0;BlockExpiration|date_time|38047|30425
+28089	0	3	PvpSystem	RequestSetPvpAwaiting	NONE	stateful_ack	none	none	NONE
 28515	14109	3	PvpSystem	CancelApplyPvpTournament	CancelApplyPvpTournament	reply	0x014B1BF0	0x01c1e630	Result|i32|0|0
 29689	11438	3	PvpSystem	RequestRevive	ReviveResult	reply	0x014B1910	0x01c36410	Result|i32|0|0;RevivePlayerId|wstring|0|0;RevivePositionIndex|u32|0|0
 31865	0	3	PvpSystem	RequestReady	NONE	stateful_ack	none	none	NONE

@@ -107,15 +107,28 @@ final class ShallowWaterFlux {
     private double prepareCell(State state, int index) {
         double depth = state.depth[index];
         surface[index] = depth + bed[index];
-        velocityX[index] = 0.0;
-        velocityY[index] = 0.0;
-        if (depth > DRY_TOLERANCE) {
-            velocityX[index] = state.qx[index] / depth;
-            velocityY[index] = state.qy[index] / depth;
+        double vx = 0.0;
+        double vy = 0.0;
+        double wave = depth > 0.0 ? Math.sqrt(GRAVITY * depth) : 0.0;
+        if (!Double.isFinite(wave)) {
+            wave = 0.0;
         }
-        double wave = Math.sqrt(GRAVITY * depth);
-        double xSpeed = Math.abs(velocityX[index]) + wave;
-        double ySpeed = Math.abs(velocityY[index]) + wave;
+        if (depth > DRY_TOLERANCE) {
+            vx = state.qx[index] / depth;
+            vy = state.qy[index] / depth;
+            if (!Double.isFinite(vx) || !Double.isFinite(vy)
+                    || !Double.isFinite(Math.abs(vx) + wave)
+                    || !Double.isFinite(Math.abs(vy) + wave)) {
+                state.qx[index] = 0.0;
+                state.qy[index] = 0.0;
+                vx = 0.0;
+                vy = 0.0;
+            }
+        }
+        velocityX[index] = vx;
+        velocityY[index] = vy;
+        double xSpeed = Math.abs(vx) + wave;
+        double ySpeed = Math.abs(vy) + wave;
         if (symmetricHll) {
             signalX[index] = xSpeed;
             signalY[index] = ySpeed;

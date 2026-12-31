@@ -12,6 +12,7 @@ import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
 import static org.jfzr.net.aoi.VillagePositionStream.ActionSync;
 import static org.jfzr.net.aoi.VillagePositionStream.DirectionSync;
@@ -20,7 +21,7 @@ import static org.jfzr.net.aoi.VillagePositionStream.OP_ACTION_SYNC;
 import static org.jfzr.net.aoi.VillagePositionStream.OP_DIRECTION_SYNC;
 import static org.jfzr.net.aoi.VillagePositionStream.OP_POSITION_SYNC;
 
-final class VillageMotionFields {
+public final class VillageMotionFields {
   private VillageMotionFields() {}
 
   enum StampKind { NONE, POSITION, ACTION }
@@ -31,8 +32,11 @@ final class VillageMotionFields {
     String stage;
     String sector;
     Object stageRoom;
+    RoleBusinessFrames.Scene sceneIdentity;
     long lastAcceptedNanos;
     float[] lastAcceptedPos;
+    long lastPullbackNanos = Long.MIN_VALUE;
+    int rejectedStreak;
     int lastPositionTimestamp;
     int lastActionClientTime;
     boolean hasPositionTimestamp;
@@ -48,7 +52,8 @@ final class VillageMotionFields {
           && villageEntry == session.villageEntry()
           && Objects.equals(stage, session.currentStage())
           && Objects.equals(sector, session.combatSector())
-          && stageRoom == session.stageRoom();
+          && stageRoom == session.stageRoom()
+          && sceneIdentity == session.sceneIdentity();
     }
 
     void resetContext(Session session, MotionLimits limits) {
@@ -57,7 +62,10 @@ final class VillageMotionFields {
       stage = session.currentStage();
       sector = session.combatSector();
       stageRoom = session.stageRoom();
+      sceneIdentity = session.sceneIdentity();
       lastAcceptedPos = null;
+      lastPullbackNanos = Long.MIN_VALUE;
+      rejectedStreak = 0;
       lastPositionTimestamp = 0;
       lastActionClientTime = 0;
       hasPositionTimestamp = false;
@@ -84,12 +92,21 @@ final class VillageMotionFields {
   private static final int ACTION_TAIL_BYTES = 37;
   private static final double DEFAULT_MAX_COORD_METRES = 10_000.0;
   private static final double MAX_SAFE_COORD_METRES = 1e7;
+  public static final double DEFAULT_UNITS_PER_METRE = 10.0;
+  public static final double DEFAULT_MAX_WORLD_COORD =
+      DEFAULT_MAX_COORD_METRES * DEFAULT_UNITS_PER_METRE;
   private static final double DEFAULT_BURST_METRES = 15.0;
   private static final double DEFAULT_MAX_SPEED_MPS = 35.0;
   private static final double DEFAULT_CLIMB_BURST_METRES = 6.0;
   private static final double DEFAULT_MAX_CLIMB_SPEED_MPS = 12.0;
   private static final double DEFAULT_FALL_BURST_METRES = 15.0;
   private static final double DEFAULT_MAX_FALL_SPEED_MPS = 45.0;
+  private static final double MAX_AUX_HORIZ_UNITS =
+      DEFAULT_BURST_METRES * DEFAULT_UNITS_PER_METRE;
+  private static final double MAX_AUX_CLIMB_UNITS =
+      DEFAULT_CLIMB_BURST_METRES * DEFAULT_UNITS_PER_METRE;
+  private static final double MAX_AUX_FALL_UNITS =
+      DEFAULT_FALL_BURST_METRES * DEFAULT_UNITS_PER_METRE;
   static final double MAX_BURST_SECONDS = 2.0;
 
   record MotionLimits(
@@ -140,6 +157,34 @@ final class VillageMotionFields {
     } catch (NumberFormatException badNumber) {
       return fallback;
     }
+  }
+
+  public static boolean isWithinWorldBounds(float x, float y, float z) {
+    return Float.isFinite(x)
+        && Float.isFinite(y)
+        && Float.isFinite(z)
+        && Math.abs(x) <= DEFAULT_MAX_WORLD_COORD
+        && Math.abs(y) <= DEFAULT_MAX_WORLD_COORD
+        && Math.abs(z) <= DEFAULT_MAX_WORLD_COORD;
+  }
+
+  public static boolean isWithinWorldBounds(float[] pos) {
+    return validPoint(pos, DEFAULT_MAX_WORLD_COORD);
+  }
+
+  public static boolean isWithinAuxiliaryDisplacement(float[] anchor, float x, float y, float z) {
+    if (!isWithinWorldBounds(anchor) || !isWithinWorldBounds(x, y, z)) {
+      return false;
+    }
+    double horiz = Math.hypot((double) x - anchor[0], (double) z - anchor[2]);
+    double dy = (double) y - anchor[1];
+    double climb = Math.max(0.0, dy);
+    double fall = Math.max(0.0, -dy);
+    return Double.isFinite(horiz)
+        && Double.isFinite(dy)
+        && horiz <= MAX_AUX_HORIZ_UNITS
+        && climb <= MAX_AUX_CLIMB_UNITS
+        && fall <= MAX_AUX_FALL_UNITS;
   }
 
   static boolean validPoint(float[] pos, double maxWorldCoord) {
@@ -231,7 +276,7 @@ final class VillageMotionFields {
     writer.f32(action.x()).f32(action.y()).f32(action.z());
     writer.u16(action.dirX()).u16(action.dirY()).u16(action.moveX()).u16(action.moveY());
     writer.u32(action.clientTime()).u32(action.randomSeed()).u32(action.prevActionSerial()).u32(action.prevActionPlayTime());
-    writer.u8(action.skipValidation() ? 1 : 0);
+    writer.u8(0);
     return new Packet(OP_ACTION_SYNC, writer.toByteArray());
   }
 
@@ -272,9 +317,27 @@ final class VillageMotionFields {
     short dy = (short) reader.u16();
     short mx = (short) reader.u16();
     short my = (short) reader.u16();
+    int clientTime = (int) reader.u32();
+    int randomSeed = (int) reader.u32();
+    int prevActionSerial = (int) reader.u32();
+    int prevActionPlayTime = (int) reader.u32();
+    boolean skipValidation = reader.u8() != 0;
+    requireFiniteTimeBits(clientTime, "clientTime");
+    requireFiniteTimeBits(prevActionPlayTime, "prevActionPlayTime");
     return new ActionSync(
         serial, actionSerial, actionHash, params, x, y, z, dx, dy, mx, my,
-        (int) reader.u32(), (int) reader.u32(), (int) reader.u32(), (int) reader.u32(), reader.u8() != 0);
+        clientTime, randomSeed, prevActionSerial, prevActionPlayTime, skipValidation);
+  }
+
+  static boolean validFiniteTimeBits(int bits) {
+    return Float.isFinite(Float.intBitsToFloat(bits));
+  }
+
+  private static void requireFiniteTimeBits(int bits, String fieldName) {
+    if (!validFiniteTimeBits(bits)) {
+      throw new IllegalArgumentException(
+          "Nonfinite ActionSync " + fieldName + ": 0x" + Integer.toHexString(bits));
+    }
   }
 
   private static float f32(PacketReader reader) {

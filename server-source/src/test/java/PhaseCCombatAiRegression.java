@@ -64,6 +64,7 @@ public final class PhaseCCombatAiRegression {
     verifyUnavailableObserver();
     verifyBoundaryAndOutboxRecovery();
     verifyAttackHitWindowSignals();
+    verifyRetiredRoomSnapshotAndClockAlignment();
     verifyDamagedPursuitAndHomeLeash();
     if (args.length == 1 && "--ordinary-ai".equals(args[0])) {
       System.out.println("PASS ordinary tiered AI, lifecycle and event order: " + assertions);
@@ -465,6 +466,91 @@ public final class PhaseCCombatAiRegression {
         "stop/close clears attack windows and detaches scheduler");
   }
 
+  private static void verifyRetiredRoomSnapshotAndClockAlignment() throws Exception {
+    int playerSerial = 778;
+    var target = new MonsterAiScheduler.TargetSnapshot(playerSerial, 100.0, 0.0, true);
+    var beforeWorkers = aiWorkers();
+    try (var s1 = new MonsterAiScheduler(20L, 1, () -> target, null, null);
+        var s2 = new MonsterAiScheduler(() -> target, null, null);
+        var s3 = new MonsterAiScheduler(() -> target, null, null)) {
+      s1.register(new MonsterAiBrain(952, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      long s1Now = advanceAttackWindows(s1, playerSerial, 4L, 0L);
+      check(s1.attackWindowSnapshot(playerSerial).hitWindowCount() == 4L,
+          "s1 accumulated 4 attack windows");
+
+      s1.start();
+      var armed = aiWorkers();
+      armed.removeAll(beforeWorkers);
+      s1.applyDamage(952, 5000.0, s1Now + 100L);
+      for (Thread thread : Thread.getAllStackTraces().keySet()) {
+        if (armed.contains(thread.threadId())) {
+          thread.join(3000L);
+        }
+      }
+      check(s1.attackWindowSnapshot(playerSerial).hitWindowCount() == 4L,
+          "retired s1 retains instance attackWindowSnapshot for same-frame reads");
+
+      s2.register(new MonsterAiBrain(953, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      long s2Now = advanceAttackWindows(s2, playerSerial, 1L, 0L);
+      var latestAfterS2 = MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial);
+      check(latestAfterS2.equals(s2.attackWindowSnapshot(playerSerial))
+          && latestAfterS2.hitWindowCount() == 1L,
+          "retired s1 must not shadow live s2 snapshot (got=" + latestAfterS2.hitWindowCount() + ")");
+
+      // Non-started room cleared of all living mobs must also not shadow a newer live room
+      s2Now = advanceAttackWindows(s2, playerSerial, 2L, s2Now);
+      s2.applyDamage(953, 5000.0, s2Now + 100L);
+      s3.register(new MonsterAiBrain(954, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      advanceAttackWindows(s3, playerSerial, 1L, 0L);
+      var latestAfterS3 = MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial);
+      check(latestAfterS3.equals(s3.attackWindowSnapshot(playerSerial))
+          && latestAfterS3.hitWindowCount() == 1L,
+          "dead non-started s2 must not shadow live s3 snapshot");
+
+      // Re-registering a living mob in retired s1 re-attaches it without overriding newer s3 until s1 updates
+      s1.register(new MonsterAiBrain(955, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 1L,
+          "re-registered s1 with older sequence does not override newer active s3");
+      advanceAttackWindows(s1, playerSerial, 5L, s1Now + 200L);
+      check(MonsterAiScheduler.latestAttackWindowSnapshot(playerSerial).hitWindowCount() == 5L,
+          "re-registered s1 becomes latest again after producing a newer attack window");
+    }
+
+    // Verify tickOnce(future) followed by start() does not stall background scheduled ticks
+    var clockTarget = new AtomicReference<>(MonsterAiScheduler.TargetSnapshot.NONE);
+    var approached = new java.util.concurrent.CountDownLatch(1);
+    try (var futureRoom = new MonsterAiScheduler(
+        20L,
+        1,
+        clockTarget::get,
+        event -> {
+          if (event.serial() == 956 && event.toState() == MonsterAiBrain.State.APPROACH) {
+            approached.countDown();
+          }
+        },
+        null)) {
+      var mob = new MonsterAiBrain(956, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0L);
+      futureRoom.register(mob);
+      futureRoom.tickOnce(50_000L);
+      clockTarget.set(target);
+      futureRoom.start();
+      check(approached.await(1500L, java.util.concurrent.TimeUnit.MILLISECONDS),
+          "start() after tickOnce(50_000L) must advance scheduled clock without stalling (state="
+              + mob.state() + ")");
+    }
+  }
+
+  private static long advanceAttackWindows(
+      MonsterAiScheduler room, int playerSerial, long targetCount, long startMs) {
+    long nowMs = startMs;
+    long limitMs = startMs + 60_000L;
+    while (room.attackWindowSnapshot(playerSerial).hitWindowCount() < targetCount && nowMs < limitMs) {
+      nowMs += 100L;
+      room.tickOnce(nowMs);
+    }
+    return nowMs;
+  }
+
   private static void verifyDamagedPursuitAndHomeLeash() {
     // Case 1: Reproduce and verify fix for L14-PROBE-02-AI-LEASH-LOOP (NORMAL mob, target at 750)
     MonsterAiBrain normal = new MonsterAiBrain(960, MonsterAiBrain.Tier.NORMAL, 0, 0, 500.0, 0);
@@ -611,6 +697,7 @@ public final class PhaseCCombatAiRegression {
     }
     verifyBuffTickSchedulerHardening();
     verifyBuffTickSchedulerFloorGuards();
+    verifyBuffSchedulerStopSyncAndPermanentBuff();
   }
 
   private static void verifyBuffTickSchedulerFloorGuards() {
@@ -671,6 +758,122 @@ public final class PhaseCCombatAiRegression {
           "owner can add new floor after previous floors expire");
       check(buffs.activeFloors(25_000L).isEmpty(),
           "all floors pruned once real clock reaches expiry");
+    }
+  }
+
+  private static void verifyBuffSchedulerStopSyncAndPermanentBuff() throws Exception {
+    verifyBuffSchedulerConcurrentStopNoDeadlock();
+    verifyBuffSchedulerDeathIrreversibleUnderConcurrentHot();
+    verifyBuffSchedulerPermanentBuffAndClockSentinel();
+  }
+
+  private static void verifyBuffSchedulerConcurrentStopNoDeadlock() throws Exception {
+    var enteredCallback = new java.util.concurrent.CountDownLatch(1);
+    var stopStarted = new java.util.concurrent.CountDownLatch(1);
+    var packetCount = new java.util.concurrent.atomic.AtomicInteger();
+    var schedulerRef = new AtomicReference<BuffTickScheduler>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(
+        10L,
+        packet -> {
+          packetCount.incrementAndGet();
+          if (Thread.currentThread().getName().startsWith("jfzr-buff-tick-")
+              && enteredCallback.getCount() > 0) {
+            enteredCallback.countDown();
+            try {
+              stopStarted.await(500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+              Thread.currentThread().interrupt();
+            }
+            BuffTickScheduler s = schedulerRef.get();
+            if (s != null) {
+              s.activeBuffs(800, System.currentTimeMillis());
+            }
+          }
+        },
+        null)) {
+      schedulerRef.set(buffs);
+      buffs.setActorHp(800, 50.0, 100.0);
+      BuffTickScheduler.BuffSpec hot = new BuffTickScheduler.BuffSpec(
+          "StopRace_Hot", "HOT", 1, 1, 60_000L, 10L, 0.0, 1.0, Map.of(), true, false);
+      buffs.applyBuff(800, 1, hot, System.currentTimeMillis());
+      buffs.start();
+      check(enteredCallback.await(2L, java.util.concurrent.TimeUnit.SECONDS),
+          "background buff tick entered callback before stop");
+      long startNs = System.nanoTime();
+      stopStarted.countDown();
+      buffs.stop();
+      long stopMs = (System.nanoTime() - startNs) / 1_000_000L;
+      check(stopMs < 200L && !buffs.isRunning(),
+          "concurrent stop() completes in < 200ms without 2s deadlock (stopMs=" + stopMs + ")");
+      int countAfterStop = packetCount.get();
+      Thread.sleep(40L);
+      check(packetCount.get() == countAfterStop,
+          "no leaked scheduled ticks emitted after stop()");
+    }
+  }
+
+  private static void verifyBuffSchedulerDeathIrreversibleUnderConcurrentHot() throws Exception {
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, null, null)) {
+      BuffTickScheduler.BuffSpec hot = new BuffTickScheduler.BuffSpec(
+          "DeathRace_Hot", "HOT", 1, 1, 600_000L, 1L, 0.0, 25.0, Map.of(), true, false);
+      buffs.setActorHp(801, 50.0, 100.0);
+      buffs.applyBuff(801, 1, hot, 0L);
+      long clock = 10L;
+      for (int round = 0; round < 100; round++) {
+        buffs.setActorHp(801, 50.0, 100.0);
+        long baseClock = clock;
+        var startGate = new java.util.concurrent.CountDownLatch(1);
+        var ticker = java.util.concurrent.CompletableFuture.runAsync(() -> {
+          try {
+            startGate.await();
+          } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+          }
+          for (int step = 0; step < 30; step++) {
+            buffs.tickOnce(baseClock + step * 5L);
+          }
+        });
+        startGate.countDown();
+        Thread.yield();
+        buffs.setActorHp(801, 0.0, 100.0);
+        ticker.get(4L, java.util.concurrent.TimeUnit.SECONDS);
+        clock = baseClock + 200L;
+        buffs.tickOnce(clock);
+        check(buffs.actorHp(801) == 0.0,
+            "dead actor HP stays 0 under concurrent HoT tickOnce (round=" + round + ")");
+      }
+    }
+  }
+
+  private static void verifyBuffSchedulerPermanentBuffAndClockSentinel() {
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, null, null)) {
+      BuffTickScheduler.BuffSpec perm = new BuffTickScheduler.BuffSpec(
+          "Perm_Aura", "AURA", 1, 3, 0L, 0L, 0.0, 0.0, Map.of("AttackPower", 120.0), true, true);
+      BuffTickScheduler.BuffSpec finite = new BuffTickScheduler.BuffSpec(
+          "Temp_Shield", "DEF", 1, 1, 5_000L, 0L, 0.0, 0.0, Map.of("Defense", 30.0), true, false);
+      buffs.applyBuff(802, 1, perm, 1_000L);
+      buffs.applyBuff(802, 1, finite, 1_000L);
+
+      List<BuffTickScheduler.BuffSnapshot> atMax = buffs.activeBuffs(802, Long.MAX_VALUE);
+      check(atMax.size() == 1 && "Perm_Aura".equals(atMax.get(0).buffId()),
+          "activeBuffs(Long.MAX_VALUE) preserves permanent buff");
+      Map<String, Double> deltasAtMax = buffs.activeStatDeltas(802, Long.MAX_VALUE);
+      check(!deltasAtMax.isEmpty() && deltasAtMax.get("AttackPower") == 120.0,
+          "activeStatDeltas(Long.MAX_VALUE) retains permanent buff stats");
+
+      buffs.tickOnce(Long.MAX_VALUE);
+      List<BuffTickScheduler.BuffSnapshot> afterTick = buffs.activeBuffs(802, 2_000L);
+      check(afterTick.size() == 1 && "Perm_Aura".equals(afterTick.get(0).buffId()),
+          "tickOnce(Long.MAX_VALUE) does not remove permanent buff");
+
+      BuffTickScheduler.BuffSnapshot stackedPerm = buffs.applyBuff(802, 1, perm, Long.MAX_VALUE);
+      check(stackedPerm.stacks() == 2,
+          "reapplying permanent buff at Long.MAX_VALUE stacks instead of expiring");
+
+      buffs.applyBuff(802, 1, finite, 2_000L);
+      Map<String, Double> effectiveDeltas = buffs.activeStatDeltas(802);
+      check(effectiveDeltas.get("AttackPower") == 240.0 && effectiveDeltas.get("Defense") == 30.0,
+          "observeNow(Long.MAX_VALUE) does not lock lastObservedNowMs");
     }
   }
 
@@ -950,7 +1153,9 @@ public final class PhaseCCombatAiRegression {
       check(P12CombatReports.stateOf(s).deadlyGauge == 50, "valid deadly gauge updated");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_HEAL,
           new PacketWriter().u32(700).u64(250).u8(1).toByteArray()), buffs, null);
-      check(s.combatPlayerHp() == 750.0, "heal updated player HP");
+      check(
+          s.combatPlayerHp() == 500.0 && P12CombatReports.stateOf(s).healReportCount == 1,
+          "heal report audits without overwriting authoritative player HP");
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
       check(!P12CombatReports.stateOf(s).dead, "alive LocalPlayerDead rejected");
       check(buffs.activeBuffs(700, 100L).size() == 2, "alive LocalPlayerDead preserves buffs");
@@ -958,9 +1163,17 @@ public final class PhaseCCombatAiRegression {
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
       check(P12CombatReports.stateOf(s).dead, "LocalPlayerDead marks dead");
       check(buffs.activeBuffs(700, 100L).size() == 1, "death detached non-global buffs only");
+      buffs.applyBuff(700, 700, b1, 100L);
       P12CombatReports.handle(s, new Packet(P12CombatReports.OP_DETACH_ALL,
           new PacketWriter().u32(700).u8(1).toByteArray()), buffs, null);
-      check(buffs.activeBuffs(700, 100L).isEmpty(), "DetachAll global removed remaining");
+      List<BuffTickScheduler.BuffSnapshot> afterClientDetachAll = buffs.activeBuffs(700, 100L);
+      check(
+          afterClientDetachAll.size() == 1 && "B_Haste".equals(afterClientDetachAll.get(0).buffId()),
+          "client OP_DETACH_ALL detaches non-global buffs only and preserves global buff");
+      check(
+          buffs.detachAll(700, true, System.currentTimeMillis()) == 1
+              && buffs.activeBuffs(700, 100L).isEmpty(),
+          "server-side detachAll(includeGlobal=true) removes remaining global buff");
       for (int op : P12CombatReports.ALL_STATUS_BUFF_ACTION_OPCODES) {
         check(P12CombatReports.handle(s, new Packet(op, new byte[0]), buffs, null), "handled op=" + op);
       }
@@ -1031,15 +1244,19 @@ public final class PhaseCCombatAiRegression {
     mods.putPermanent("big_1", Map.of("AttackPower", 20.0, "DamagePlusRate", Double.MAX_VALUE * 0.75));
     mods.putPermanent("big_2", Map.of("DamagePlusRate", Double.MAX_VALUE * 0.75));
     var posOverflow = mods.apply(base, 500L);
-    check(posOverflow.equals(base) && posOverflow.values().stream().allMatch(Double::isFinite),
-        "positive infinity overflow falls back cleanly to finite base");
+    check(posOverflow.get("AttackPower") == 120.0
+        && posOverflow.values().stream().allMatch(Double::isFinite)
+        && posOverflow.get("DamagePlusRate") > 0.0,
+        "positive infinity overflow saturates only overflowing key while preserving valid deltas");
 
     mods.clear();
     mods.putPermanent("neg_1", Map.of("DamagePlusRate", -Double.MAX_VALUE * 0.75));
     mods.putPermanent("neg_2", Map.of("DamagePlusRate", -Double.MAX_VALUE * 0.75));
     var negOverflow = mods.apply(base, 500L);
-    check(negOverflow.equals(base) && negOverflow.values().stream().allMatch(Double::isFinite),
-        "negative infinity overflow falls back cleanly to finite base");
+    check(negOverflow.get("AttackPower") == 100.0
+        && negOverflow.values().stream().allMatch(Double::isFinite)
+        && negOverflow.get("DamagePlusRate") >= -0.99,
+        "negative infinity overflow saturates and clamps sensitive rate above -1.0");
   }
 
   private static void verifyCombatModifiersValidationAndCapacity() {
@@ -1068,6 +1285,24 @@ public final class PhaseCCombatAiRegression {
     mods.put("src_after_expiry", Map.of("AttackPower", 3.0), 5000L);
     check(mods.apply(Map.of("AttackPower", 0.0), 501L).get("AttackPower") == 130.0,
         "new source accepted after expired entry eviction");
+
+    var expiredFull = new CombatModifiers();
+    long monoNow = System.nanoTime();
+    for (int i = 0; i < 128; i++) {
+      expiredFull.put("exp_" + i, Map.of("AttackPower", 1.0), monoNow - 1_000_000L);
+    }
+    long futureDeadline = System.nanoTime() + 60_000_000_000L;
+    expiredFull.put("active_129", Map.of("AttackPower", 42.0), futureDeadline);
+    check(expiredFull.apply(Map.of("AttackPower", 0.0), System.nanoTime()).get("AttackPower") == 42.0,
+        "129th active modifier evicts 128 expired entries and takes effect");
+
+    var refClock = new CombatModifiers();
+    for (int i = 0; i < 128; i++) {
+      refClock.put("ref_exp_" + i, Map.of("AttackPower", 1.0), 1000L, 500L);
+    }
+    refClock.put("ref_active_129", Map.of("AttackPower", 77.0), 5000L, 2000L);
+    check(refClock.apply(Map.of("AttackPower", 0.0), 2000L).get("AttackPower") == 77.0,
+        "explicit reference time evicts 128 expired entries before capacity check");
   }
 
   private static void verifyCombatModifiersConcurrency() throws Exception {
@@ -1120,6 +1355,14 @@ public final class PhaseCCombatAiRegression {
     check(toughness.hit(51, new ToughnessEngine.Hit(4, 0, 1, 10, "   ", "", ToughnessEngine.HitType.BASIC, false), 130),
         "blank element/physical hit accepted");
     check(toughness.snapshot(51, 130).current() == 300.0, "blank element/physical hit depletes normally");
+
+    var armoredFireImmune = ToughnessEngine.fixture(
+        policy, 52, 500, true, Map.of("TG_ElementalDmgRate_FIRE", "0.0", "TG_SetArmor", "50"));
+    check(!armoredFireImmune.hit(
+            52, new ToughnessEngine.Hit(1, 0, 1, 10, "FIRE", "NONE", ToughnessEngine.HitType.SKILL, false), 100),
+        "immune hit with TG_SetArmor > 0 must not deal 0.1 floor toughness loss");
+    check(armoredFireImmune.snapshot(52, 100).current() == 500.0,
+        "immune target with TG_SetArmor=50 preserves full toughness");
 
     var tmpDir = java.nio.file.Files.createTempDirectory("phase-c-tower-weight-");
     var dbPath = tmpDir.resolve("npc.sqlite");

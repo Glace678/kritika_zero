@@ -146,7 +146,8 @@ public final class QuestCinematicDispatcher {
     if (cue.isPresent() && !cue.get().moviePath().isBlank()) {
       return cue.get().moviePath();
     }
-    return resolveMoviePath(rule, event);
+    return sectorItemMoviePath(
+        rule.root().child("CinematicDialogInfo").child("OnClearSector"), event);
   }
 
   public void dispatchAccepted(

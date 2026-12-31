@@ -16,10 +16,12 @@ import java.util.Objects;
 import java.util.WeakHashMap;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.MonsterLootDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.fairplay.FairPlayReportBridge;
-import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.StageLobbyStateStore;
+import org.jfzr.net.aoi.VillagePositionStream;
 import org.jfzr.protocol.GroundLootCodec;
 import org.jfzr.protocol.LootPositionCodec;
 import org.jfzr.protocol.NpcClassifier;
@@ -44,6 +46,7 @@ public final class MonsterLootSync {
   private static final double MAX_PLAYER_BURST_VERTICAL = 300.0;
   private static final double MAX_PLAYER_SPEED_VERTICAL = 600.0;
   private static final double MAX_MOTION_DT_SECONDS = 2.0;
+  private static final long MOVEMENT_VIOLATION_COOLDOWN_MS = 3000L;
 
   private static final Map<Session, SessionGuard> GUARDS =
       Collections.synchronizedMap(new WeakHashMap<>());
@@ -55,6 +58,8 @@ public final class MonsterLootSync {
     final Map<Integer, float[]> spawnAnchors = new HashMap<>();
     float[] lastPlayerPos;
     long lastPlayerMs;
+    double horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
+    double verticalBudget = MAX_PLAYER_BURST_VERTICAL;
   }
 
   private MonsterLootSync() {}
@@ -68,9 +73,12 @@ public final class MonsterLootSync {
     long nowMs = System.currentTimeMillis();
     seedPlayerBaselineIfMissing(guard, clientSession, nowMs);
     try {
+      boolean allowPlayerUpdate = isAuthorizedPlayerMovementOpcode(packet.opcode());
       for (LootPositionCodec.Position current : LootPositionCodec.read(packet.opcode(), packet.body())) {
         if (clientSession.playerSerial() > 0 && current.serial() == clientSession.playerSerial()) {
-          observePlayerPosition(guard, clientSession, current.vector(), nowMs);
+          if (allowPlayerUpdate) {
+            observePlayerPosition(guard, clientSession, current.vector(), nowMs);
+          }
         } else if (clientSession.questNpcId(current.serial()) != null) {
           observeMonsterPosition(guard, clientSession, current.serial(), current.vector());
         }
@@ -162,18 +170,30 @@ public final class MonsterLootSync {
     }
   }
 
+  public static String resolveAndConsumeIntrusionDrop(
+      org.jfzr.data.Database database, Session clientSession, String defeatedNpcId) {
+    if (database == null || clientSession == null || clientSession.characterId() <= 0) {
+      return "";
+    }
+    P12WaveStateDao stateDao = new P12WaveStateDao(database);
+    return StageLobbyStateStore.consumeRunIntrusionDrop(
+        stateDao, clientSession.characterId(), clientSession, defeatedNpcId);
+  }
+
   private static void publishLootDeath(GameContext gameContext, Session clientSession,
       MonsterLootDao monsterLootDao, int number, String questNpcId, float[] floatArray) {
     try {
+      String intrusionDropId =
+          resolveAndConsumeIntrusionDrop(gameContext.database(), clientSession, questNpcId);
       List currentEntries = monsterLootDao.death((long) clientSession.characterId(),
           clientSession.dungeonRunId(), clientSession.currentStage(),
           gameContext.stageLicenses().difficulty(clientSession.dungeonDifficulty()),
           clientSession.combatSector(), number, questNpcId,
           floatArray[0], floatArray[1], floatArray[2]);
       emit(gameContext, clientSession, currentEntries);
-      log.info("[loot] CN death run={} sector={} npc={} serial={} drops={}",
+      log.info("[loot] CN death run={} sector={} npc={} serial={} drops={} intrusionDrop={}",
           clientSession.dungeonRunId(), clientSession.combatSector(),
-          questNpcId, number, currentEntries.size());
+          questNpcId, number, currentEntries.size(), intrusionDropId);
     } catch (Exception failure) {
       log.error("[loot] CN drop configuration failed stage={} npc={}",
           clientSession.currentStage(), questNpcId, failure);
@@ -296,8 +316,12 @@ public final class MonsterLootSync {
 
     if (claim.result() == 0) {
       synchronized (guard) {
-        guard.lastPlayerPos = position.clone();
-        guard.lastPlayerMs = nowMs;
+        if (guard.lastPlayerPos == null) {
+          guard.lastPlayerPos = position.clone();
+          guard.lastPlayerMs = nowMs;
+          guard.horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
+          guard.verticalBudget = MAX_PLAYER_BURST_VERTICAL;
+        }
       }
     }
     publishPickupResult(gameContext, quests, clientSession, owner, number, claim);
@@ -317,6 +341,8 @@ public final class MonsterLootSync {
         guard.spawnAnchors.clear();
         guard.lastPlayerPos = null;
         guard.lastPlayerMs = 0L;
+        guard.horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
+        guard.verticalBudget = MAX_PLAYER_BURST_VERTICAL;
       }
     }
     return guard;
@@ -337,31 +363,36 @@ public final class MonsterLootSync {
 
   private static void seedPlayerBaselineIfMissing(SessionGuard guard, Session session, long nowMs) {
     float[] current = session.scenePosition();
-    if (!FairPlayReportBridge.isWithinBounds(current) || hasMovementViolation(session)) {
+    if (!FairPlayReportBridge.isWithinBounds(current) || hasMovementViolation(session, nowMs)) {
       return;
     }
     synchronized (guard) {
       if (guard.lastPlayerPos == null) {
         guard.lastPlayerPos = current.clone();
         guard.lastPlayerMs = nowMs;
+        guard.horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
+        guard.verticalBudget = MAX_PLAYER_BURST_VERTICAL;
       }
     }
   }
 
   private static void observePlayerPosition(
       SessionGuard guard, Session session, float[] candidate, long nowMs) {
-    if (!FairPlayReportBridge.isWithinBounds(candidate) || hasMovementViolation(session)) {
+    if (!FairPlayReportBridge.isWithinBounds(candidate) || hasMovementViolation(session, nowMs)) {
       return;
     }
     synchronized (guard) {
-      if (guard.lastPlayerPos != null
-          && !isPlayerStepPlausible(guard.lastPlayerPos, guard.lastPlayerMs, candidate, nowMs)) {
-        log.warn("[loot-position] Rejected player teleport observation char={} dist={}",
-            session.characterId(), planarDistance(guard.lastPlayerPos, candidate));
+      if (guard.lastPlayerPos == null) {
+        guard.lastPlayerPos = candidate.clone();
+        guard.lastPlayerMs = nowMs;
+        guard.horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
+        guard.verticalBudget = MAX_PLAYER_BURST_VERTICAL;
         return;
       }
-      guard.lastPlayerPos = candidate.clone();
-      guard.lastPlayerMs = nowMs;
+      if (!consumePlayerStep(guard, candidate, nowMs)) {
+        log.warn("[loot-position] Rejected player teleport observation char={} dist={}",
+            session.characterId(), planarDistance(guard.lastPlayerPos, candidate));
+      }
     }
   }
 
@@ -401,14 +432,21 @@ public final class MonsterLootSync {
 
   private static boolean isPickupMotionAuthorized(
       SessionGuard guard, Session session, int owner, int serial, float[] position, long nowMs) {
-    if (hasMovementViolation(session)) {
+    if (hasMovementViolation(session, nowMs)) {
       log.warn("[loot] pickup rejected fairplay movement violation character={} serial={} signal={}",
-          owner, serial, FairPlayReportBridge.lastSignal(session).kind());
+          owner, serial, FairPlayReportBridge.lastMovementSignal(session).kind());
       return false;
     }
     synchronized (guard) {
-      if (guard.lastPlayerPos != null
-          && !isPlayerStepPlausible(guard.lastPlayerPos, guard.lastPlayerMs, position, nowMs)) {
+      if (guard.lastPlayerPos == null) {
+        if (!FairPlayReportBridge.isWithinBounds(session.scenePosition())) {
+          log.warn("[loot] pickup rejected missing player baseline character={} serial={}",
+              owner, serial);
+          return false;
+        }
+        return true;
+      }
+      if (!consumePlayerStep(guard, position, nowMs)) {
         log.warn("[loot] pickup rejected teleport displacement character={} serial={} dist={}",
             owner, serial, planarDistance(guard.lastPlayerPos, position));
         return false;
@@ -417,25 +455,41 @@ public final class MonsterLootSync {
     return true;
   }
 
-  private static boolean hasMovementViolation(Session session) {
-    Signal signal = FairPlayReportBridge.lastSignal(session);
-    if (signal == null || signal.allowedEvent()) {
-      return false;
-    }
-    Signal.Kind kind = signal.kind();
-    return kind == Signal.Kind.DISCONTINUITY || kind == Signal.Kind.SPEED
-        || kind == Signal.Kind.GEOMETRY || kind == Signal.Kind.FLIGHT;
+  private static boolean isAuthorizedPlayerMovementOpcode(int opcode) {
+    return opcode == VillagePositionStream.OP_POSITION_SYNC
+        || opcode == VillagePositionStream.OP_ACTION_SYNC
+        || opcode == VillagePositionStream.OP_DIRECTION_SYNC;
   }
 
-  private static boolean isPlayerStepPlausible(
-      float[] previous, long previousMs, float[] current, long nowMs) {
-    double dtSec = Math.min(MAX_MOTION_DT_SECONDS, Math.max(0.0, (nowMs - previousMs) / 1000.0));
-    double maxHorizontal = MAX_PLAYER_BURST_HORIZONTAL + MAX_PLAYER_SPEED_HORIZONTAL * dtSec;
-    double maxVertical = MAX_PLAYER_BURST_VERTICAL + MAX_PLAYER_SPEED_VERTICAL * dtSec;
-    double horizontal = planarDistance(previous, current);
-    double vertical = Math.abs((double) current[1] - previous[1]);
-    return Double.isFinite(horizontal) && Double.isFinite(vertical)
-        && horizontal <= maxHorizontal && vertical <= maxVertical;
+  private static boolean hasMovementViolation(Session session, long nowMs) {
+    return FairPlayReportBridge.hasActiveMovementViolation(
+        session, nowMs, MOVEMENT_VIOLATION_COOLDOWN_MS);
+  }
+
+  private static boolean consumePlayerStep(SessionGuard guard, float[] current, long nowMs) {
+    double dtSec =
+        Math.min(MAX_MOTION_DT_SECONDS, Math.max(0.0, (nowMs - guard.lastPlayerMs) / 1000.0));
+    double nextHBudget =
+        Math.min(
+            MAX_PLAYER_BURST_HORIZONTAL,
+            guard.horizontalBudget + MAX_PLAYER_SPEED_HORIZONTAL * dtSec);
+    double nextVBudget =
+        Math.min(
+            MAX_PLAYER_BURST_VERTICAL,
+            guard.verticalBudget + MAX_PLAYER_SPEED_VERTICAL * dtSec);
+    double horizontal = planarDistance(guard.lastPlayerPos, current);
+    double vertical = Math.abs((double) current[1] - guard.lastPlayerPos[1]);
+    if (!Double.isFinite(horizontal)
+        || !Double.isFinite(vertical)
+        || horizontal > nextHBudget
+        || vertical > nextVBudget) {
+      return false;
+    }
+    guard.horizontalBudget = Math.max(0.0, nextHBudget - horizontal);
+    guard.verticalBudget = Math.max(0.0, nextVBudget - vertical);
+    guard.lastPlayerPos = current.clone();
+    guard.lastPlayerMs = Math.max(guard.lastPlayerMs, nowMs);
+    return true;
   }
 
   private static double planarDistance(float[] a, float[] b) {

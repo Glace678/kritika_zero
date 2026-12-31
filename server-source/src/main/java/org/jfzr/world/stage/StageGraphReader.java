@@ -111,6 +111,10 @@ final class StageGraphReader {
         endpoints.add(new Endpoint(
             required(gate, "StageId"), required(gate, "SectorId"), required(gate, "WarpGateId")));
       }
+      if (endpoints.size() != 2 || endpoints.get(0).equals(endpoints.get(1))) {
+        throw new IllegalArgumentException(
+            "Invalid warp gate link endpoints: expected 2 distinct endpoints, got " + endpoints.size());
+      }
       links.add(new Link(endpoints));
     }
     return links;

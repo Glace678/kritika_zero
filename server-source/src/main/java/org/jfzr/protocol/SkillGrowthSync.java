@@ -6,7 +6,10 @@
 
 package org.jfzr.protocol;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import org.jfzr.data.dao.SkillGrowthDao;
+import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
 
@@ -15,7 +18,7 @@ public final class SkillGrowthSync {
 
   public static void publish(GameContext gameContext, Session clientSession) {
     if (clientSession.characterId() > 0 && clientSession.playerSerial() != 0) {
-      int number = Integer.parseInt(gameContext.stageInfos().setting("promotion.skill_tab_index"));
+      int number = resolveSkillTabIndex(gameContext, clientSession.characterId());
       new SkillGrowthDao(gameContext.database())
           .learned((long) clientSession.characterId())
           .forEach(
@@ -32,5 +35,18 @@ public final class SkillGrowthSync {
                               clientSession.playerSerial(),
                               number))));
     }
+  }
+
+  static int resolveSkillTabIndex(GameContext gameContext, int characterId) {
+    try (Connection conn = gameContext.database().open()) {
+      P12ProgressionMiscService.SkillTabState state =
+          P12ProgressionMiscService.loadSkillTabState(conn, characterId);
+      if (state.extendSkillTab()) {
+        return state.selectedTabIndex();
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Read active skill tab failed", failure);
+    }
+    return Integer.parseInt(gameContext.stageInfos().setting("promotion.skill_tab_index"));
   }
 }

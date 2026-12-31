@@ -14,6 +14,7 @@ import java.io.PrintStream;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
@@ -26,6 +27,7 @@ public final class CoopCorrectionPreview {
   private static final int FIRST_LEVEL = 15;
   private static final int LAST_LEVEL = 75;
   private static final long MAX_XML = 2L << 20;
+  private static final int MAX_ARG_LENGTH = 256;
   private static final List<String> ATTRIBUTES = List.of(
       "AttackPower", "Armor", "MaxHp", "MaxMp", "CriticalRating", "CriticalDamageRatePlusToMonster",
       "CriticalDamageRate", "DamagePlus", "DamagePlusRate", "HitRating", "EvadeRating",
@@ -38,10 +40,14 @@ public final class CoopCorrectionPreview {
       String stageSha, String stage, String difficulty, int first, int second) {}
 
   public static void run(String[] args, PrintStream output) throws Exception {
-    require(args.length == 10 && "--preview-coop-correction".equals(args[0]),
+    require(output != null, "Output stream must not be null");
+    require(args != null && args.length == 10 && "--preview-coop-correction".equals(args[0]),
         "Expected --preview-coop-correction <Resource> <DBList SHA> <table SHA> <Stage-relative XML> "
             + "<Stage SHA> <stage-id> <difficulty> <first-level> <second-level>");
-    Path root = Path.of(args[1]).toAbsolutePath().normalize();
+    for (String arg : args) {
+      requireSafeArg(arg);
+    }
+    Path root = parsePath(args[1], "Invalid Resource directory path").toAbsolutePath().normalize();
     require(Files.isDirectory(root) && root.equals(root.toRealPath()), "Use a physical Resource directory");
     var request = new Request(root.resolve("Common/Database"), args[2], args[3], args[4], args[5], args[6],
         args[7], parseLevel(args[8]), parseLevel(args[9]));
@@ -129,14 +135,50 @@ public final class CoopCorrectionPreview {
   }
 
   private static StageNode pinned(StageXml xml, Path root, String relative, String expected) throws Exception {
-    require(expected.matches("[0-9a-f]{64}"), "Provide the reviewed SHA-256 for each original input");
-    Path file = root.resolve(relative).normalize();
+    require(expected != null && expected.matches("[0-9a-f]{64}"),
+        "Provide the reviewed SHA-256 for each original input");
+    Path relPath = requireSafeRelativePath(relative);
+    Path file = root.resolve(relPath).normalize();
     require(file.startsWith(root) && Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
         && file.equals(file.toRealPath()), "Input outside original catalog");
     require(Files.size(file) <= MAX_XML, "Original XML exceeds preview size bound");
     var parsed = xml.parse(file);
     require(parsed.digest().equals(expected), "Original XML digest mismatch");
     return parsed.root();
+  }
+
+  private static void requireSafeArg(String value) {
+    require(value != null && !value.isEmpty() && value.length() <= MAX_ARG_LENGTH && !hasControlChars(value),
+        "Invalid CLI argument");
+  }
+
+  private static Path requireSafeRelativePath(String relative) {
+    require(relative != null && !relative.isEmpty() && relative.length() <= MAX_ARG_LENGTH
+        && !hasControlChars(relative) && relative.indexOf('\\') < 0,
+        "Invalid relative catalog path");
+    Path relPath = parsePath(relative, "Invalid relative catalog path");
+    require(!relPath.isAbsolute(), "Relative catalog path must not be absolute");
+    for (Path segment : relPath) {
+      require(!"..".equals(segment.toString()), "Relative catalog path must not contain parent traversal");
+    }
+    return relPath;
+  }
+
+  private static Path parsePath(String raw, String reason) {
+    try {
+      return Path.of(raw);
+    } catch (InvalidPathException ex) {
+      throw new IllegalArgumentException(reason, ex);
+    }
+  }
+
+  private static boolean hasControlChars(String value) {
+    for (int i = 0; i < value.length(); i++) {
+      if (Character.isISOControl(value.charAt(i))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void require(boolean condition, String reason) {

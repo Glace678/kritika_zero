@@ -9,8 +9,13 @@ package org.jfzr.feature;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.TownTravelSync;
+import org.jfzr.protocol.ActorEquipmentStatusSync;
+import org.jfzr.protocol.EquipmentSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
@@ -20,9 +25,12 @@ final class P12StockSyncSender {
 
   static final class PostCommitSync {
     private boolean walletDirty;
+    private boolean cashDirty;
     private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
+    private P12StockSaveBridge.VillageTravelSync villageTravel;
+    private long equipStatusRefreshTargetId;
 
     void collect(Map<String, Object> overrides) {
       if (overrides == null) {
@@ -30,6 +38,9 @@ final class P12StockSyncSender {
       }
       if (Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))) {
         walletDirty = true;
+      }
+      if (Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_CASH_SYNC_KEY))) {
+        cashDirty = true;
       }
       if (overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots) {
         for (Object entry : slots) {
@@ -50,23 +61,82 @@ final class P12StockSyncSender {
           && change.applied()) {
         progressionChange = change;
       }
+      if (overrides.get(P12StockSaveBridge.TELEPORT_VILLAGE_SYNC_KEY)
+          instanceof P12StockSaveBridge.VillageTravelSync travel) {
+        villageTravel = travel;
+      }
+      collectEquipStatusRefresh(overrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY));
+    }
+
+    private void collectEquipStatusRefresh(Object refreshFlag) {
+      if (refreshFlag instanceof Number targetId && targetId.longValue() > 0L) {
+        equipStatusRefreshTargetId = targetId.longValue();
+      } else if (Boolean.TRUE.equals(refreshFlag)) {
+        equipStatusRefreshTargetId = -1L;
+      }
     }
 
     void flush(GameContext context, Session clientSession) {
-      syncAfterCommit(context, clientSession, walletDirty, syncedSlots);
+      syncAfterCommit(context, clientSession, walletDirty, cashDirty, syncedSlots);
       if (!acquiredItems.isEmpty()) {
         P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
       }
       if (progressionChange != null && clientSession.characterId() > 0) {
         ProgressionSync.publish(context, clientSession, progressionChange);
       }
+      if (equipStatusRefreshTargetId != 0L && context != null && clientSession != null
+          && clientSession.characterId() > 0) {
+        refreshEquippedStatus(context, clientSession, equipStatusRefreshTargetId);
+      }
+      if (villageTravel != null && context != null && clientSession != null) {
+        TownTravelSync.completeVillageTravel(
+            context, clientSession, villageTravel.targetVillage(), villageTravel.startingSector());
+      }
     }
+  }
+
+  private static void refreshEquippedStatus(
+      GameContext context, Session clientSession, long targetInstanceId) {
+    EquipmentSnapshot snap = context.equipment().snapshot(clientSession.characterId());
+    clientSession.equipmentSnapshot(snap);
+    if (targetInstanceId > 0L && clientSession.playerSerial() != 0) {
+      EquipmentSnapshot.Item worn = findWornItem(snap, targetInstanceId);
+      var role = worn == null ? null : context.characters().findById(clientSession.characterId());
+      if (worn != null && role != null) {
+        context.sendPacket(
+            clientSession,
+            EquipmentSync.delta(snap, role.name(), clientSession.playerSerial(), worn.slot(), true));
+        clientSession.equipmentPublishedRevision(snap.revision());
+      }
+    }
+    ActorEquipmentStatusSync.publish(context, clientSession);
+  }
+
+  private static EquipmentSnapshot.Item findWornItem(EquipmentSnapshot snap, long instanceId) {
+    if (snap == null) {
+      return null;
+    }
+    for (EquipmentSnapshot.Item item : snap.items()) {
+      if (item.inventoryId() == instanceId) {
+        return item;
+      }
+    }
+    return null;
   }
 
   static void syncAfterCommit(
       GameContext context,
       Session clientSession,
       boolean walletDirty,
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {
+    syncAfterCommit(context, clientSession, walletDirty, false, syncedSlots);
+  }
+
+  static void syncAfterCommit(
+      GameContext context,
+      Session clientSession,
+      boolean walletDirty,
+      boolean cashDirty,
       List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {
     if (!syncedSlots.isEmpty() && clientSession.characterId() > 0) {
       List<FeatureDb.InvRow> rows =
@@ -78,6 +148,32 @@ final class P12StockSyncSender {
     if (walletDirty) {
       GoldSender.sendVerbatim(context, clientSession);
     }
+    if (cashDirty) {
+      sendCashInfo(context, clientSession);
+    }
+  }
+
+  static void sendCashInfo(GameContext context, Session clientSession) {
+    if (context == null || clientSession == null) {
+      return;
+    }
+    long accountId = clientSession.accountId();
+    if (accountId <= 0L && clientSession.characterId() > 0) {
+      CharacterDao.Character character =
+          context.characters().findById((long) clientSession.characterId());
+      if (character != null) {
+        accountId = character.accountId();
+      }
+    }
+    if (accountId <= 0L) {
+      return;
+    }
+    FeatureDb featureDb = new FeatureDb(context.database());
+    int cashPoint = featureDb.cashPoint(accountId);
+    int boundCashPoint = featureDb.boundCashPoint(accountId);
+    context.sendPacket(
+        clientSession,
+        new Packet(FeaturePackets.OP_CASH_INFO, FeaturePackets.cashInfo(cashPoint, boundCashPoint)));
   }
 
   private static void sendSlot(

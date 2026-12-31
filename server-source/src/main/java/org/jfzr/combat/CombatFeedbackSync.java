@@ -128,7 +128,7 @@ public final class CombatFeedbackSync {
       java.util.function.BooleanSupplier active,
       Runnable publish,
       Runnable stopped) {
-    schedule(loop, active, publish, stopped, 100);
+    schedule(loop, active, publish, stopped, 100, 1);
   }
 
   private static final int MAX_CONSECUTIVE_FAILURES = 5;
@@ -139,6 +139,17 @@ public final class CombatFeedbackSync {
       Runnable publish,
       Runnable stopped,
       int millis) {
+    schedule(loop, active, publish, stopped, millis, MAX_CONSECUTIVE_FAILURES);
+  }
+
+  private static void schedule(
+      io.netty.util.concurrent.EventExecutor loop,
+      java.util.function.BooleanSupplier active,
+      Runnable publish,
+      Runnable stopped,
+      int millis,
+      int maxConsecutiveFailures) {
+    int failureLimit = Math.max(1, maxConsecutiveFailures);
     var holder =
         new java.util.concurrent.atomic.AtomicReference<
             io.netty.util.concurrent.ScheduledFuture<?>>();
@@ -151,7 +162,8 @@ public final class CombatFeedbackSync {
                 cancelScheduled(holder, cancelled);
                 return;
               }
-              runScheduledPublish(active, publish, holder, cancelled, consecutiveFailures);
+              runScheduledPublish(
+                  active, publish, holder, cancelled, consecutiveFailures, failureLimit);
             },
             0,
             millis,
@@ -176,7 +188,8 @@ public final class CombatFeedbackSync {
       java.util.concurrent.atomic.AtomicReference<io.netty.util.concurrent.ScheduledFuture<?>>
           holder,
       java.util.concurrent.atomic.AtomicBoolean cancelled,
-      java.util.concurrent.atomic.AtomicInteger consecutiveFailures) {
+      java.util.concurrent.atomic.AtomicInteger consecutiveFailures,
+      int failureLimit) {
     try {
       publish.run();
       consecutiveFailures.set(0);
@@ -188,7 +201,7 @@ public final class CombatFeedbackSync {
       int failures = consecutiveFailures.incrementAndGet();
       org.slf4j.LoggerFactory.getLogger(CombatFeedbackSync.class)
           .warn("Combat feedback flush failed (consecutive={})", failures, failure);
-      if (!active.getAsBoolean() || failures >= MAX_CONSECUTIVE_FAILURES) {
+      if (!active.getAsBoolean() || failures >= failureLimit) {
         cancelScheduled(holder, cancelled);
       }
     }

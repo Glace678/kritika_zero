@@ -60,12 +60,14 @@ public final class MerchantRecoveryVault {
   }
 
   private static boolean singleton(Connection connection, SaleIntent sale) throws SQLException {
+    String expireGuard = SalvageVaultSnapshot.hasExpireTime(connection)
+        ? " AND (v.expire_time IS NULL OR v.expire_time='')"
+        : "";
     return SalvageVaultSnapshot.count(connection, """
         SELECT count(*) FROM character_inventory v
         JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id
         WHERE v.id=? AND v.character_id=? AND v.stack_count=1 AND v.equipped=0
-          AND CAST(i.MaxStackCount AS INTEGER)=1
-        """, sale.instance(), sale.owner()) == 1;
+          AND CAST(i.MaxStackCount AS INTEGER)=1""" + expireGuard, sale.instance(), sale.owner()) == 1;
   }
 
   private static void makeTable(Connection connection) throws SQLException {
@@ -94,12 +96,31 @@ public final class MerchantRecoveryVault {
       throw new SQLException("Merchant recovery sale projection or balance diverged");
     }
     StockIdentity.assertStack(connection, sale.owner(), saved.uid(), saved.item().itemId(), 0);
+    cleanupSoldCompanionRows(connection, sale.owner(), saved.item().id());
     SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection, """
         INSERT INTO p14_merchant_recovery(ticket,legacy_sale,vendor,price) VALUES(?,?,?,?)
         """, entry.ticket(), entry.legacy(), entry.vendor(), entry.price()));
     String item = UnifiedGameLedgerRepository.item(saved.item().itemId());
     pending.ledger.consume(sale.owner(), ACCOUNT, item, saved.uid(), 1, 0);
     pending.ledger.grant(sale.owner(), ACCOUNT, "GOLD", 0, sale.price(), wallet);
+  }
+
+  private static void cleanupSoldCompanionRows(Connection connection, long owner, long instanceId)
+      throws SQLException {
+    if (SalvageVaultSnapshot.count(
+        connection, "SELECT count(*) FROM character_inventory WHERE id=?", instanceId) != 0) {
+      throw new SQLException("Sold equipment row still exists in character_inventory");
+    }
+    if (TradeModels.tableExists(connection, "character_item_enchants")) {
+      EconomyTransaction.change(connection,
+          "DELETE FROM character_item_enchants WHERE character_id=? AND inventory_id=?",
+          owner, instanceId);
+    }
+    if (TradeModels.tableExists(connection, "p12_item_jewel_sockets")) {
+      EconomyTransaction.change(connection,
+          "DELETE FROM p12_item_jewel_sockets WHERE character_id=? AND item_row_id=?",
+          owner, instanceId);
+    }
   }
 
   static boolean exists(Connection connection) throws SQLException {

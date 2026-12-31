@@ -4,24 +4,46 @@
 // 【修改指南】指向可信已安装 zstd，压缩等级改变不应影响读回的帧。
 package org.jfzr.feature.replay;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.*;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 final class ReplayCompression {
-  private final Path program, input, output;
+  static final int MAX_RAW_BLOCK_BYTES = 1048576;
+  static final int MAX_COMPRESSED_BLOCK_BYTES = 1100000;
+  static final int MIN_COMPRESSED_BLOCK_BYTES = 4;
+  static final int DEFAULT_MAX_EXPANSION_RATIO = 32;
+  static final int MIN_EXPANSION_FLOOR_BYTES = 4096;
+  private static final int STREAM_BUFFER_BYTES = 8192;
+  private static final long PROCESS_TIMEOUT_SECONDS = 6;
+
+  private final Path program, scratch, input, output;
 
   ReplayCompression(Path executable, Path scratch) throws IOException {
     program = executable.toRealPath();
     if (!Files.isRegularFile(program) || !Files.isExecutable(program)) {
       throw new IOException("standard zstd required");
     }
+    this.scratch = scratch;
     input = scratch.resolve("block.raw");
     output = scratch.resolve("block.zst");
   }
 
+  static boolean hasZstdMagic(byte[] data) {
+    return data != null
+        && data.length >= 4
+        && data[0] == 0x28
+        && data[1] == (byte) 0xB5
+        && data[2] == 0x2F
+        && data[3] == (byte) 0xFD;
+  }
+
   byte[] compress(byte[] data) throws IOException {
-    if (data.length < 1 || data.length > 1048576) {
+    if (data == null || data.length < 1 || data.length > MAX_RAW_BLOCK_BYTES) {
       throw new IOException("oversized replay block");
     }
     Files.write(input, data);
@@ -31,22 +53,140 @@ final class ReplayCompression {
             .redirectOutput(output.toFile())
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start();
+    waitProcess(process);
+    long size = Files.size(output);
+    if (size < MIN_COMPRESSED_BLOCK_BYTES || size > MAX_COMPRESSED_BLOCK_BYTES) {
+      throw new IOException("invalid compressed replay block");
+    }
+    byte[] compressed = Files.readAllBytes(output);
+    if (!hasZstdMagic(compressed)) {
+      throw new IOException("invalid zstd frame magic");
+    }
+    return compressed;
+  }
+
+  byte[] decompress(byte[] compressed, int expectedRawBytes) throws IOException {
+    validateDecompressArgs(compressed, expectedRawBytes);
+    long ratioLimit =
+        Math.max(
+            (long) MIN_EXPANSION_FLOOR_BYTES,
+            (long) compressed.length * DEFAULT_MAX_EXPANSION_RATIO);
+    int rawLimit = Math.min(expectedRawBytes, MAX_RAW_BLOCK_BYTES);
+    int hardLimit = (int) Math.min((long) rawLimit, ratioLimit);
+    Path decInput = Files.createTempFile(scratch, "dec-", ".zst");
     try {
-      if (!process.waitFor(6, TimeUnit.SECONDS) || process.exitValue() != 0) {
+      Files.write(decInput, compressed);
+      return runBoundedDecompress(decInput, expectedRawBytes, hardLimit, ratioLimit);
+    } finally {
+      Files.deleteIfExists(decInput);
+    }
+  }
+
+  private static void validateDecompressArgs(byte[] compressed, int expectedRawBytes)
+      throws IOException {
+    if (compressed == null
+        || compressed.length < MIN_COMPRESSED_BLOCK_BYTES
+        || compressed.length > MAX_COMPRESSED_BLOCK_BYTES) {
+      throw new IOException("invalid compressed replay block");
+    }
+    if (!hasZstdMagic(compressed)) {
+      throw new IOException("invalid zstd frame magic");
+    }
+    if (expectedRawBytes < 1 || expectedRawBytes > MAX_RAW_BLOCK_BYTES) {
+      throw new IOException("invalid expected raw block size");
+    }
+  }
+
+  private byte[] runBoundedDecompress(
+      Path decInput, int expectedRawBytes, int hardLimit, long ratioLimit) throws IOException {
+    var process =
+        new ProcessBuilder(program.toString(), "-q", "-d", "-c", "--", decInput.toString())
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start();
+    var done = new CountDownLatch(1);
+    var timedOut = new AtomicBoolean(false);
+    startWatchdog(process, done, timedOut);
+    try {
+      byte[] raw = readBoundedStream(process, hardLimit, ratioLimit, timedOut);
+      if (timedOut.get()) {
+        throw new IOException("Zstd decompression timed out");
+      }
+      waitProcess(process);
+      if (raw.length != expectedRawBytes) {
+        throw new IOException("zstd decompressed length mismatch");
+      }
+      return raw;
+    } finally {
+      done.countDown();
+      killProcessTree(process);
+    }
+  }
+
+  private static byte[] readBoundedStream(
+      Process process, int hardLimit, long ratioLimit, AtomicBoolean timedOut) throws IOException {
+    var out = new ByteArrayOutputStream(Math.min(hardLimit, 65536));
+    byte[] buf = new byte[STREAM_BUFFER_BYTES];
+    long total = 0;
+    try (InputStream in = process.getInputStream()) {
+      int n;
+      while ((n = in.read(buf)) != -1) {
+        total += n;
+        if (total > hardLimit) {
+          killProcessTree(process);
+          String reason =
+              total > ratioLimit
+                  ? "zstd expansion ratio exceeded"
+                  : "zstd decompressed output exceeded limit";
+          throw new IOException(reason);
+        }
+        out.write(buf, 0, n);
+      }
+    } catch (IOException e) {
+      if (timedOut.get()) {
+        throw new IOException("Zstd decompression timed out", e);
+      }
+      throw e;
+    }
+    return out.toByteArray();
+  }
+
+  private static void startWatchdog(
+      Process process, CountDownLatch done, AtomicBoolean timedOut) {
+    Thread watchdog =
+        new Thread(
+            () -> {
+              try {
+                if (!done.await(PROCESS_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                  timedOut.set(true);
+                  killProcessTree(process);
+                }
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+              }
+            },
+            "p18-zstd-watchdog");
+    watchdog.setDaemon(true);
+    watchdog.start();
+  }
+
+  private static void waitProcess(Process process) throws IOException {
+    try {
+      if (!process.waitFor(PROCESS_TIMEOUT_SECONDS, TimeUnit.SECONDS) || process.exitValue() != 0) {
         throw new IOException("Zstd did not finish");
       }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IOException("Zstd interrupted", e);
     } finally {
-      if (process.isAlive()) {
-        process.destroyForcibly();
-      }
+      killProcessTree(process);
     }
-    long size = Files.size(output);
-    if (size <= 0 || size > 1100000) {
-      throw new IOException("invalid compressed replay block");
+  }
+
+  private static void killProcessTree(Process process) {
+    if (!process.isAlive()) {
+      return;
     }
-    return Files.readAllBytes(output);
+    process.descendants().forEach(ProcessHandle::destroyForcibly);
+    process.destroyForcibly();
   }
 }

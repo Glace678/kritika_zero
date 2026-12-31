@@ -27,6 +27,9 @@ public final class PartyLimitsAndFrameBudgetRegression {
     testWStringReadAndWriteBounds();
     testPaginationClampingAndOverflowSafety();
     testEncodePartyInfoListResultFrameBudget();
+    testEncodePlayerListForInviteResultFrameBudget();
+    testListPlayersForInviteTruncatesToMaxCandidates();
+    testWireCreatePartyRejectsOversizedWString();
     System.out.println("PASS: PartyLimitsAndFrameBudgetRegression");
   }
 
@@ -252,6 +255,94 @@ public final class PartyLimitsAndFrameBudgetRegression {
         "frame budget must truncate oversized page cleanly, entryCount=" + decoded.entryCount);
     check(decoded.totalCount == massivePage.size(),
         "totalCount must remain unchanged after frame-budget truncation");
+  }
+
+  private static void testEncodePlayerListForInviteResultFrameBudget() {
+    Packet nullPkt = PartyModels.encodePlayerListForInviteResult(null);
+    check(nullPkt.body().length == 8 && decodeInviteCandidateList(nullPkt.body()) == 0,
+        "null candidate list must encode as valid 8-byte empty array");
+
+    List<MemberSnapshot> massiveCandidates = new ArrayList<>();
+    String longName = "InviteCandidateName_".repeat(12);
+    String longVillage = "Village_".repeat(20);
+    for (int i = 0; i < 200; i++) {
+      int charId = i + 1;
+      massiveCandidates.add(new MemberSnapshot(
+          charId, 2000 + charId, longName + charId, 1, 70, 5000L, 5000L, 1000, 1000,
+          longVillage, false, false, "", 12345L, 999, 100));
+    }
+
+    Packet pkt = PartyModels.encodePlayerListForInviteResult(massiveCandidates);
+    check(pkt.body().length <= PartyModels.MAX_LIST_FRAME_BYTES && pkt.body().length <= 65529,
+        "encoded invite list body must stay within MAX_LIST_FRAME_BYTES, got " + pkt.body().length);
+
+    byte[] wireFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, pkt.opcode(), pkt.body());
+    check(wireFrame.length == pkt.body().length + 6,
+        "FrameCodec.packetBuffer must succeed for invite list");
+
+    int decodedCount = decodeInviteCandidateList(pkt.body());
+    check(decodedCount > 0 && decodedCount < massiveCandidates.size(),
+        "frame budget must truncate oversized invite candidate list cleanly, count=" + decodedCount);
+  }
+
+  private static void testListPlayersForInviteTruncatesToMaxCandidates() {
+    SessionManager sessions = new SessionManager();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions, new RoomInviteLobbyService(), st -> true, (peer, pkt) -> {});
+    Session requester = makeSession(sessions, 1, "Requester");
+    int totalOthers = PartyModels.MAX_INVITE_CANDIDATES + 25;
+    for (int i = 0; i < totalOthers; i++) {
+      makeSession(sessions, 100 + i, "Candidate" + i);
+    }
+
+    List<MemberSnapshot> listed = parties.listPlayersForInvite(requester.characterId());
+    check(listed.size() == PartyModels.MAX_INVITE_CANDIDATES,
+        "listPlayersForInvite must truncate to MAX_INVITE_CANDIDATES="
+            + PartyModels.MAX_INVITE_CANDIDATES + ", got " + listed.size());
+  }
+
+  private static void testWireCreatePartyRejectsOversizedWString() {
+    SessionManager sessions = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sessions,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt));
+    Session alice = makeSession(sessions, 1, "Alice");
+
+    int oversizedLen = PartyModels.MAX_WSTRING_CHARS + 1;
+    PacketWriter rawCreate = new PacketWriter();
+    rawCreate.u16(oversizedLen + 1);
+    rawCreate.bytes("A".repeat(oversizedLen).getBytes(StandardCharsets.UTF_16LE));
+    rawCreate.u16(0);
+    PartyModels.writeWString(rawCreate, "TownA");
+    rawCreate.u32(101).u32(1).u32(4);
+    PartyModels.writeWString(rawCreate, "");
+    rawCreate.u8(0);
+
+    check(parties.handle(alice, new Packet(PartyModels.OP_C2S_REQUEST_CREATE_PARTY, rawCreate.toByteArray())),
+        "oversized wire createParty frame must be handled");
+    check(parties.getMyPartyInfo(alice.characterId()) == null,
+        "rejected oversized wire createParty must not create a party");
+    assertResultBlock(rx.get(1), PartyModels.OP_S2C_CREATE_PARTY_RESULT, 1, "MALFORMED_PACKET");
+  }
+
+  private static int decodeInviteCandidateList(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    check(r.u16() == PartyModels.TAG_PLAYER_LIST_FIELD, "invite list field tag");
+    check(r.u16() == PartyModels.TAG_ARRAY_TYPE, "invite list array type");
+    int count = (int) r.u32();
+    for (int i = 0; i < count; i++) {
+      check(r.u16() == OpcodeHash.hash16("item_" + i), "sequential invite item_" + i + " tag");
+      check(r.u16() == PartyModels.TAG_PLAYER_INFO_FOR_INVITE_TYPE, "invite candidate item type");
+      PartyModels.readWString(r); // name
+      r.u32(); // classType
+      r.u32(); // level
+      PartyModels.readWString(r); // villageId
+    }
+    check(r.remaining() == 0, "no trailing unread bytes in invite candidate list packet");
+    return count;
   }
 
   private record DecodedList(int entryCount, int totalCount) {}

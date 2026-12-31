@@ -1,0 +1,109 @@
+{
+  "schema_version": "1.0.0",
+  "rules": [
+    {
+      "id": "AC-001",
+      "name": "UncheckedAssetArithmetic",
+      "title": "无溢出校验资产算术",
+      "severity": "HIGH",
+      "level": "error",
+      "cwe": "CWE-190",
+      "enabled": true,
+      "description": "涉及金币、钻石、余额、库存、经验等核心资产变量的加、乘或累加运算缺少 Math.addExact/Math.multiplyExact、BigInteger/BigDecimal 或显式上界溢出守卫，可能被整数溢出刷取巨额资产。",
+      "remediation": "使用 Math.addExact / Math.multiplyExact 或 BigInteger / BigDecimal，或在运算前增加显式上界（如 Long.MAX_VALUE / Integer.MAX_VALUE 差值）校验。",
+      "params": {
+        "asset_keywords": [
+          "gold", "diamond", "diam", "balance", "currency", "coin", "coins",
+          "credit", "credits", "gem", "gems", "exp", "experience", "stock",
+          "inventory", "money", "fund", "funds", "silver", "cash", "zen",
+          "ticket", "tickets", "token", "tokens", "point", "points", "reward",
+          "wallet", "deposit", "totalCost", "totalPrice", "totalGold", "totalExp"
+        ]
+      }
+    },
+    {
+      "id": "AC-002",
+      "name": "UnauthenticatedOrUnguardedRoute",
+      "title": "未鉴权/缺态守卫路由",
+      "severity": "HIGH",
+      "level": "error",
+      "cwe": "CWE-862",
+      "enabled": true,
+      "description": "封包分发或请求处理入口在修改服务端核心状态前，缺少会话认证、权限角色检查或实体存活/阶段状态前置守卫，易被伪造封包越权调用。",
+      "remediation": "在修改服务端状态前强制校验会话认证（如 session.isAuthenticated()）、角色权限（hasPermission/hasRole）及实体存活或阶段状态守卫。",
+      "params": {
+        "handler_annotations": [
+          "PacketHandler", "RequestMapping", "PostMapping", "GetMapping",
+          "PutMapping", "DeleteMapping", "PatchMapping", "Handler",
+          "RpcMethod", "CommandHandler", "MessageHandler"
+        ]
+      }
+    },
+    {
+      "id": "AC-003",
+      "name": "ClientTrustedCombatParameter",
+      "title": "盲信客户端伤害/暴击/冷却/时间戳",
+      "severity": "HIGH",
+      "level": "error",
+      "cwe": "CWE-602",
+      "enabled": true,
+      "description": "直接信任客户端封包或请求 DTO 传入的 damage、crit、cooldown、timestamp 等战斗敏感字段用于扣血、结算或技能放行，未执行服务端权威重算或范围钳制。",
+      "remediation": "在服务端基于权威属性重算伤害、暴击与技能冷却，使用服务端单调时钟校验时间戳，并对允许的客户端辅助参数执行严格区间钳制。",
+      "params": {
+        "sensitive_fields": [
+          "damage", "dmg", "crit", "critical", "critRate", "critMultiplier",
+          "cooldown", "cd", "skillCooldown", "timestamp", "clientTime",
+          "attackPower", "hitDamage", "burstDamage"
+        ]
+      }
+    },
+    {
+      "id": "AC-004",
+      "name": "SqlStringConcatenation",
+      "title": "SQL 字符串拼接与非参数化查询",
+      "severity": "HIGH",
+      "level": "error",
+      "cwe": "CWE-89",
+      "enabled": true,
+      "description": "在 Statement.execute*、prepareStatement、JDBC 模板或字符串构建器中通过 +、String.format 或 StringBuilder.append 将变量拼接进 SQL 语句，存在 SQL 注入风险。",
+      "remediation": "改用 PreparedStatement 参数占位符（?）并调用 setString/setLong/setInt 等强类型绑定方法，严禁拼接变量构造 SQL。",
+      "params": {
+        "sql_keywords": ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"]
+      }
+    },
+    {
+      "id": "AC-005",
+      "name": "FloatNanInfNegativePenetration",
+      "title": "浮点 NaN/Inf/负数传参穿透",
+      "severity": "HIGH",
+      "level": "error",
+      "cwe": "CWE-20",
+      "enabled": true,
+      "description": "接受外部 float/double 参数（位置、速度、倍率、折扣、伤害系数等）用于比较或状态更新前，缺少 Float.isNaN/Double.isNaN/isFinite 及非负范围校验，NaN 会绕过 < 与 > 比较。",
+      "remediation": "在使用外部浮点参数前先校验 Double.isFinite(v) / Float.isFinite(v)（或 !isNaN && !isInfinite）并校验合法非负区间。",
+      "params": {
+        "float_param_keywords": [
+          "pos", "position", "speed", "velocity", "rate", "multiplier", "mult",
+          "discount", "damage", "scale", "ratio", "price", "coord", "factor",
+          "coef", "weight", "boost", "distance", "radius", "angle", "x", "y", "z"
+        ]
+      }
+    },
+    {
+      "id": "AC-006",
+      "name": "NegativeQuantityDeductionBypass",
+      "title": "负数数量绕过扣费逻辑",
+      "severity": "HIGH",
+      "level": "error",
+      "cwe": "CWE-20",
+      "enabled": true,
+      "description": "在消费、购买、扣减道具或货币流程中，接受 count/qty/quantity/amount 参数参与扣费计算或余额扣减前缺少 <= 0 或 < 1 的正数守卫，负数传参可反向刷钱或刷道具。",
+      "remediation": "在方法入口立即校验数量参数（如 if (count <= 0) throw new IllegalArgumentException(...)），确保扣费与扣减数量严格为正整数。",
+      "params": {
+        "quantity_keywords": [
+          "count", "qty", "quantity", "amount", "num", "units", "stacks", "delta"
+        ]
+      }
+    }
+  ]
+}

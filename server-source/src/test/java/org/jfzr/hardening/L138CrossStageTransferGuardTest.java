@@ -192,8 +192,9 @@ public final class L138CrossStageTransferGuardTest {
       check(!session.changeSectorLoadEndSent(), "changeSectorLoadEndSent reset to false");
       check(session.clearedSectors().isEmpty(), "clearedSectors cleared");
       check(!session.nextStageEntry(), "nextStageEntry reset to false");
-      check(readStaticMap(DungeonEntry.class, "RECEIPTS").get(session) == null,
-          "DungeonEntry receipt cleared");
+      Object stageBReceipt = readStaticMap(DungeonEntry.class, "RECEIPTS").get(session);
+      check(stageBReceipt != null && stageBReceipt.toString().contains("StageB"),
+          "DungeonEntry stale StageA receipt replaced with StageB receipt");
       check(readStaticMap(Class.forName("org.jfzr.handler.StageLoadRouter"), "LOADED_MARKS").get(session) == null,
           "StageLoadRouter LOADED_MARKS cleared");
       check(readStaticMap(RebuyWire.class, "VIEW").get(session) == null,
@@ -436,10 +437,10 @@ public final class L138CrossStageTransferGuardTest {
     session.account("guardUser");
     session.accountId(1L);
     ctx.sessions().claimAccountOwnership(session);
-    session.playerSerial(1001);
     var role = ctx.characters().findById(charId);
     check(role != null, "seeded character exists");
     session.selectCharacter(role);
+    session.playerSerial(1001);
     session.dungeonDifficulty(1);
     return session;
   }
@@ -493,6 +494,9 @@ public final class L138CrossStageTransferGuardTest {
       s.execute("INSERT OR IGNORE INTO WarpGateLinkInfo VALUES(1,'StageInfo','1','0')");
       s.execute("INSERT OR IGNORE INTO WarpGate VALUES(1,'WarpGateLinkInfo','1','0','WarpGate01','(0,0,0)','(0,0,1)','StageA','Sector01','WarpGate01')");
       s.execute("INSERT OR IGNORE INTO WarpGate VALUES(2,'WarpGateLinkInfo','1','1','WarpGate01','(1,0,2)','(0,0,1)','StageB','Sector01','WarpGate01')");
+      s.execute("INSERT OR IGNORE INTO WarpGate VALUES(11,'Sector','1','0','WarpGate01','(0,0,0)','(0,0,1)','StageA','Sector01','WarpGate01')");
+      s.execute("INSERT OR IGNORE INTO WarpGate VALUES(12,'Sector','2','0','WarpGate01','(1,0,2)','(0,0,1)','StageB','Sector01','WarpGate01')");
+      s.execute("INSERT OR IGNORE INTO WarpGate VALUES(13,'Sector','3','0','WarpGate01','(3,0,4)','(0,0,1)','VillageUnlocked','Sector01','WarpGate01')");
       s.execute("INSERT OR IGNORE INTO stage_difficulty_rule VALUES('StageA','NORMAL'),('StageB','NORMAL')");
       s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point) VALUES(1,'guardUser','x',0)");
       s.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES(1,1,0,'HeroGuard',1,5,0,100)");

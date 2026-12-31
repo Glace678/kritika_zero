@@ -338,6 +338,7 @@ public final class StageSectorRouter {
       return;
     }
 
+    StageLifecycleRouter.cancelActiveTradeOnSceneChange(game, clientSession, "tower-advance");
     StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
     room.enterSectorAfterGate(clientSession, tower.source().sector());
     clientSession.clearWaveAckCounts();
@@ -398,6 +399,7 @@ public final class StageSectorRouter {
       clientSession.pendingReopenGate(destination.sectorId());
     }
 
+    StageLifecycleRouter.cancelActiveTradeOnSceneChange(game, clientSession, "change-sector");
     StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
     game.questSync.drainDeaths(clientSession);
     MonsterExperienceSync.drain(game.ctx, clientSession);
@@ -428,6 +430,9 @@ public final class StageSectorRouter {
     clientSession.pendingLoadEndBody(
         CombatHandler.buildChangeSectorLoadEnd(
             clientSession.playerSerial(), spawn[0], spawn[1], spawn[2], spawn[3], 0.0F, spawn[4]));
+    if (!wasCleared && !clientSession.villageEntry()) {
+      game.questSync.dispatchSectorCinematic(clientSession, false);
+    }
     logTransfer(currentStage, combatSector, gateName, destination, wasCleared);
   }
 

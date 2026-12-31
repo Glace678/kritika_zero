@@ -17,6 +17,10 @@ import java.util.*;
 public final class AdminSupport {
   private AdminSupport() {}
 
+  static String normalizeAccountKey(String raw) {
+    return raw == null ? "" : raw.strip().toLowerCase(Locale.ROOT);
+  }
+
   public static void check(boolean ok, String code) {
     if (!ok) {
       throw new IllegalArgumentException(code);
@@ -117,6 +121,15 @@ public final class AdminSupport {
     return n;
   }
 
+  static long requiredNumber(Map<String, String> input, String key, long low, long high) {
+    check(input != null, "missing:" + key);
+    String raw = input.get(key);
+    check(raw != null && !raw.isBlank(), "missing:" + key);
+    long n = Long.parseLong(raw.strip());
+    check(n >= low && n <= high, "range:" + key);
+    return n;
+  }
+
   static String text(Map<String, String> input, String key, int length) {
     String currentText = input.getOrDefault(key, "").strip();
     check(
@@ -190,6 +203,129 @@ public final class AdminSupport {
     }
     String last = labels[labels.length - 1];
     return !last.matches("[0-9]+");
+  }
+
+  public record HostPort(String host, int port) {}
+
+  public record PublicOrigin(
+      String scheme, String host, int port, String canonicalOrigin, String canonicalAuthority) {
+    public boolean isDefaultPort() {
+      return ("https".equals(scheme) && port == 443) || ("http".equals(scheme) && port == 80);
+    }
+  }
+
+  private static int parsePort(String rawPort) {
+    if (rawPort == null || !rawPort.matches("[1-9][0-9]{0,4}")) {
+      return -1;
+    }
+    int port = Integer.parseInt(rawPort);
+    return port <= 65535 ? port : -1;
+  }
+
+  static HostPort parseHostPort(String rawHost) {
+    if (rawHost == null || rawHost.isEmpty()) {
+      return null;
+    }
+    int colon = rawHost.indexOf(':');
+    if (colon == -1) {
+      if (!isValidHost(rawHost)) {
+        return null;
+      }
+      return new HostPort(rawHost.toLowerCase(Locale.ROOT), -1);
+    }
+    if (rawHost.indexOf(':', colon + 1) != -1) {
+      return null;
+    }
+    String hostPart = rawHost.substring(0, colon);
+    String portPart = rawHost.substring(colon + 1);
+    if (!isValidHost(hostPart)) {
+      return null;
+    }
+    int port = parsePort(portPart);
+    if (port < 1) {
+      return null;
+    }
+    return new HostPort(hostPart.toLowerCase(Locale.ROOT), port);
+  }
+
+  public static String normalizeHost(String rawHost) {
+    HostPort parsed = parseHostPort(rawHost);
+    if (parsed == null) {
+      return null;
+    }
+    if (parsed.port() == -1) {
+      return parsed.host();
+    }
+    return parsed.host() + ":" + parsed.port();
+  }
+
+  static PublicOrigin parseOriginOrNull(String rawOrigin) {
+    if (rawOrigin == null || rawOrigin.isEmpty()) {
+      return null;
+    }
+    int sep = rawOrigin.indexOf("://");
+    if (sep <= 0) {
+      return null;
+    }
+    String scheme = rawOrigin.substring(0, sep).toLowerCase(Locale.ROOT);
+    if (!"http".equals(scheme) && !"https".equals(scheme)) {
+      return null;
+    }
+    HostPort hostPort = parseHostPort(rawOrigin.substring(sep + 3));
+    if (hostPort == null) {
+      return null;
+    }
+    int defaultPort = "https".equals(scheme) ? 443 : 80;
+    int effectivePort = hostPort.port() == -1 ? defaultPort : hostPort.port();
+    String canonicalAuthority =
+        effectivePort == defaultPort ? hostPort.host() : hostPort.host() + ":" + effectivePort;
+    String canonicalOrigin = scheme + "://" + canonicalAuthority;
+    return new PublicOrigin(
+        scheme, hostPort.host(), effectivePort, canonicalOrigin, canonicalAuthority);
+  }
+
+  public static PublicOrigin parsePublicOrigin(String rawOrigin, boolean secureCookie) {
+    PublicOrigin parsed = parseOriginOrNull(rawOrigin);
+    check(parsed != null, "admin_public_origin");
+    if (secureCookie) {
+      check("https".equals(parsed.scheme()), "admin_public_origin");
+    }
+    return parsed;
+  }
+
+  public static String extractForwardedClientIp(
+      List<String> forwardedForHeaders, Cidr trustedProxy, String fallbackPeer) {
+    if (trustedProxy == null
+        || fallbackPeer == null
+        || !trustedProxy.contains(fallbackPeer)
+        || forwardedForHeaders == null
+        || forwardedForHeaders.isEmpty()) {
+      return fallbackPeer;
+    }
+    for (int h = forwardedForHeaders.size() - 1; h >= 0; h--) {
+      String resolved = parseForwardedHeader(forwardedForHeaders.get(h), trustedProxy);
+      if (resolved != null) {
+        return resolved.isEmpty() ? fallbackPeer : resolved;
+      }
+    }
+    return fallbackPeer;
+  }
+
+  private static String parseForwardedHeader(String header, Cidr trustedProxy) {
+    if (header == null || header.isBlank()) {
+      return null;
+    }
+    String[] parts = header.split(",", -1);
+    for (int i = parts.length - 1; i >= 0; i--) {
+      String candidate = parts[i].strip();
+      if (!isValidIpv4(candidate)) {
+        return "";
+      }
+      if (!trustedProxy.contains(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
   public record Cidr(int network, int mask) {

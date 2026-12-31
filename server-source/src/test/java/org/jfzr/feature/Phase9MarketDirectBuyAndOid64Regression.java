@@ -307,9 +307,11 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     check(
         scalar(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore - 900L,
         "non-stock full-bag deducts buyer gold");
+    long expectedLegacyNet = 900L - Phase9Auction.calculateFee(900L, Phase9Auction.feeBps());
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=1") == sellerGoldBefore + 900L,
-        "non-stock full-bag credits seller gold");
+        scalar(db, "SELECT gold FROM game_character WHERE id=1")
+            == sellerGoldBefore + expectedLegacyNet,
+        "non-stock full-bag credits seller net gold after fee");
     check(
         scalar(db, "SELECT qty FROM p9_trades WHERE oid=55") == 6L,
         "non-stock full-bag decrements p9_trades qty");

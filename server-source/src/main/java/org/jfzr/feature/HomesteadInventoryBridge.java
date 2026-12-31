@@ -15,17 +15,211 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
+import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.MailService;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.util.InventoryTabIndex;
 import org.jfzr.util.SlotKey;
 
 final class HomesteadInventoryBridge {
   private static final int DEFAULT_MAX_STACK = 9999;
+  private static final String DEFAULT_MAIL_TITLE = "系统奖励发放";
+  private static final String DEFAULT_MAIL_CONTENT = "背包空间不足，奖励已通过系统邮件发送，请及时查收。";
+  private static final String SINGLE_SOURCE_SAVEPOINT = "p9_single_source_give";
 
   private record ItemMeta(long rowId, int maxStack, double durability, String inventoryTab) {}
+
+  private record RewardMailMeta(
+      long rowId, int tab, String scope, int maxStack, String grade, double durability) {}
 
   private record StackRow(long rowId, int stackCount) {}
 
   private HomesteadInventoryBridge() {}
+
+  static void grantSingleSourceItem(
+      Connection connection,
+      Phase9Endgame game,
+      long owner,
+      String itemId,
+      int count,
+      String fallbackTabCode,
+      String fallbackGrade,
+      String mailSourceKey,
+      String mailTitle,
+      String mailContent)
+      throws Exception {
+    Phase9Endgame.require(owner > 0 && itemId != null && !itemId.isBlank() && count > 0);
+    if (itemId.startsWith("P9_")) {
+      game.credit(connection, itemId, count);
+      return;
+    }
+    RewardMailMeta rewardMeta = resolveAuthoritativeRewardMeta(connection, itemId);
+    if (rewardMeta != null) {
+      grantViaRewardInventoryOrMail(
+          connection, owner, itemId, count, rewardMeta, mailSourceKey, mailTitle, mailContent);
+      return;
+    }
+    if (hasTable(connection, "character_inventory")) {
+      grantItem(connection, owner, itemId, fallbackTabCode, fallbackGrade, count);
+      return;
+    }
+    game.credit(connection, itemId, count);
+  }
+
+  private static void grantViaRewardInventoryOrMail(
+      Connection connection,
+      long owner,
+      String itemId,
+      int count,
+      RewardMailMeta meta,
+      String mailSourceKey,
+      String mailTitle,
+      String mailContent)
+      throws Exception {
+    execSavepoint(connection, "SAVEPOINT " + SINGLE_SOURCE_SAVEPOINT);
+    try {
+      RewardInventory.give(connection, owner, itemId, count);
+      execSavepoint(connection, "RELEASE SAVEPOINT " + SINGLE_SOURCE_SAVEPOINT);
+    } catch (RewardInventory.Full full) {
+      rollbackSavepoint(connection, SINGLE_SOURCE_SAVEPOINT);
+      deliverFallbackMail(
+          connection, owner, itemId, count, meta, mailSourceKey, mailTitle, mailContent, full);
+    } catch (Exception ex) {
+      rollbackSavepoint(connection, SINGLE_SOURCE_SAVEPOINT);
+      throw ex;
+    }
+  }
+
+  private static void deliverFallbackMail(
+      Connection connection,
+      long owner,
+      String itemId,
+      int count,
+      RewardMailMeta meta,
+      String mailSourceKey,
+      String mailTitle,
+      String mailContent,
+      RewardInventory.Full full)
+      throws Exception {
+    if (!hasTable(connection, "track2_mail")) {
+      throw full;
+    }
+    Phase9Endgame.require(mailSourceKey != null && !mailSourceKey.isBlank());
+    ensureMailDeliveryTable(connection);
+    String title = mailTitle == null || mailTitle.isBlank() ? DEFAULT_MAIL_TITLE : mailTitle;
+    String content =
+        mailContent == null || mailContent.isBlank() ? DEFAULT_MAIL_CONTENT : mailContent;
+    int maxStack = Math.max(1, meta.maxStack());
+    String grade = meta.grade() == null || meta.grade().isBlank() ? "LOW" : meta.grade().trim();
+    int remaining = count;
+    int part = 0;
+    while (remaining > 0) {
+      int chunk = Math.min(remaining, maxStack);
+      long uid = TradeModels.allocateSplitUid(connection);
+      EscrowedItemSpec spec =
+          new EscrowedItemSpec(
+              uid, uid, itemId, meta.rowId(), grade, meta.durability(), chunk, 0, null, meta.tab(), 0);
+      String key = part == 0 ? mailSourceKey : mailSourceKey + ":" + part;
+      MailService.deliverEscrowedItem(
+          connection, owner, key, title, content, 0, 0L, 0L, null, "SYSTEM", spec);
+      remaining -= chunk;
+      part++;
+    }
+  }
+
+  private static RewardMailMeta resolveAuthoritativeRewardMeta(Connection connection, String itemId)
+      throws SQLException {
+    if (!hasRewardInventorySchema(connection)) {
+      return null;
+    }
+    String sql =
+        "SELECT i.row_id,m.tab_value,m.scope,i.MaxStackCount,i.Grade,i.EquipInfo_MaxDurability"
+            + " FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab"
+            + " AND m.code<>'PENDING' WHERE i.Id=? ORDER BY i.row_id LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        String scope = rs.getString(3);
+        if ("ROLE".equals(scope)
+            && (!hasTable(connection, "InventoryExtendLevelInfo")
+                || !hasGeneralCapacityConfig(connection))) {
+          return null;
+        }
+        return new RewardMailMeta(
+            rs.getLong(1),
+            rs.getInt(2),
+            scope,
+            Math.max(1, rs.getInt(4)),
+            rs.getString(5),
+            rs.getDouble(6));
+      }
+    }
+  }
+
+  private static boolean hasRewardInventorySchema(Connection connection) throws SQLException {
+    if (!hasTable(connection, "ItemInfo")
+        || !hasTable(connection, "inventory_tab_map")
+        || !hasTable(connection, "character_inventory")
+        || !hasTable(connection, "character_inventory_expansion")) {
+      return false;
+    }
+    Set<String> invCols = tableColumns(connection, "character_inventory");
+    Set<String> itemCols = tableColumns(connection, "ItemInfo");
+    Set<String> tabCols = tableColumns(connection, "inventory_tab_map");
+    return invCols.containsAll(
+            Set.of(
+                "id",
+                "character_id",
+                "slot_key",
+                "slot_index",
+                "item_serial",
+                "item_serial_hi",
+                "item_id",
+                "item_row_id",
+                "grade",
+                "durability",
+                "stack_count",
+                "equipped",
+                "tab",
+                "option_choice"))
+        && itemCols.containsAll(
+            Set.of(
+                "row_id",
+                "id",
+                "inventorytab",
+                "maxstackcount",
+                "maxpossessionlimit",
+                "grade",
+                "equipinfo_maxdurability"))
+        && tabCols.containsAll(Set.of("code", "tab_value", "scope"));
+  }
+
+  private static void ensureMailDeliveryTable(Connection connection) throws SQLException {
+    try (Statement st = connection.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+              + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "source_key TEXT NOT NULL,"
+              + "mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+              + "PRIMARY KEY(owner,source_key))");
+    }
+  }
+
+  private static void execSavepoint(Connection connection, String sql) throws SQLException {
+    try (Statement st = connection.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static void rollbackSavepoint(Connection connection, String name) throws SQLException {
+    execSavepoint(connection, "ROLLBACK TO SAVEPOINT " + name);
+    execSavepoint(connection, "RELEASE SAVEPOINT " + name);
+  }
 
   static void grantItem(
       Connection connection, long owner, String itemId, String tabCode, String grade, int count)
@@ -433,11 +627,7 @@ final class HomesteadInventoryBridge {
     addOptional(cols, names, values, "slot_key", SlotKey.of(slot));
     addColumn(names, values, "slot_index", slot);
     if (cols.contains("item_serial")) {
-      long serial =
-          Math.max(
-              1L,
-              Phase9Endgame.one(
-                  connection, "SELECT coalesce(max(item_serial),0)+1 FROM character_inventory"));
+      long serial = InventorySerialAllocator.nextLowSerial(connection);
       addColumn(names, values, "item_serial", serial);
     }
     addOptional(cols, names, values, "item_serial_hi", 0);

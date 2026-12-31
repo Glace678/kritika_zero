@@ -1,6 +1,6 @@
 /* 【模块职责】处理选角槽位交换（0x3E07）与排序（0xE411）的原生信封校验与原子槽位更新。
  * 【上游入口与下游输出】P12ProgressionMiscService 派发；在单次 runAtomic 事务内安全更新 game_character.slot_index。
- * 【线程模型与不变量】允许已认证账号选角前会话（accountId > 0）；两阶段临时负槽位保证不违背 UNIQUE(account_id, slot_index)。
+ * 【线程模型与不变量】仅允许已认证账号选角前未进服会话（accountId > 0 且 characterId <= 0）且通过二次密码门禁；两阶段临时负槽位保证不违背 UNIQUE(account_id, slot_index)。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更槽位约束或编码后运行 ActorMiscRoutesRegression 与 P12AllWavesRegression。
  */
 
@@ -58,7 +58,7 @@ final class ActorSelectSlotService {
 
     long accountId = clientSession.accountId();
     List<SlotCharacter> updated = stateDao.runAtomic(
-        true, conn -> swapSlotsTx(conn, accountId, slotA, slotB));
+        true, conn -> swapSlotsTx(conn, clientSession, accountId, slotA, slotB));
     overrides.put("Result", 0);
     overrides.put("SelectSlotList", encodeSelectSlots(updated));
   }
@@ -76,13 +76,14 @@ final class ActorSelectSlotService {
 
     long accountId = clientSession.accountId();
     List<SlotCharacter> updated = stateDao.runAtomic(
-        true, conn -> sortSlotsTx(conn, accountId, sortType));
+        true, conn -> sortSlotsTx(conn, clientSession, accountId, sortType));
     overrides.put("Result", 0);
     overrides.put("SelectSlotList", encodeSelectSlots(updated));
   }
 
   static Packet accountBusinessPacket(Session session, Packet packet) {
     require(session != null && session.accountId() > 0L, "missing authenticated account");
+    require(session.characterId() <= 0, "character already selected");
     require(packet != null && packet.body() != null, "missing application payload");
     if (session.channel() == null) {
       return packet;
@@ -97,7 +98,9 @@ final class ActorSelectSlotService {
   }
 
   private static List<SlotCharacter> swapSlotsTx(
-      Connection conn, long accountId, int slotA, int slotB) throws SQLException {
+      Connection conn, Session clientSession, long accountId, int slotA, int slotB)
+      throws SQLException {
+    requireSecondPasswordGate(conn, clientSession, accountId);
     requireTableExists(conn, "game_character");
     Set<Integer> deletedSlots = loadDeletedSlots(conn, accountId);
     require(!deletedSlots.contains(slotA) && !deletedSlots.contains(slotB),
@@ -124,7 +127,8 @@ final class ActorSelectSlotService {
   }
 
   private static List<SlotCharacter> sortSlotsTx(
-      Connection conn, long accountId, int sortType) throws SQLException {
+      Connection conn, Session clientSession, long accountId, int sortType) throws SQLException {
+    requireSecondPasswordGate(conn, clientSession, accountId);
     requireTableExists(conn, "game_character");
     Set<Integer> deletedSlots = loadDeletedSlots(conn, accountId);
     List<SlotCharacter> active = new ArrayList<>(loadActiveCharacters(conn, accountId));
@@ -229,14 +233,36 @@ final class ActorSelectSlotService {
     return slot >= 0 && slot < CharacterDao.MAX_ROLE_PER_ACCOUNT;
   }
 
-  private static void requireTableExists(Connection conn, String tableName) throws SQLException {
+  private static void requireSecondPasswordGate(
+      Connection conn, Session clientSession, long accountId) throws SQLException {
+    if (clientSession.secondPasswordAuthenticated()) {
+      return;
+    }
+    if (!tableExists(conn, "account_secondary_password_state")) {
+      return;
+    }
+    String sql = "SELECT is_configured FROM account_secondary_password_state WHERE account_id = ?";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        boolean configured = rows.next() && rows.getInt(1) != 0;
+        require(!configured, "second password authentication required");
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
     String sql = "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setString(1, tableName);
       try (ResultSet rows = stmt.executeQuery()) {
-        require(rows.next(), "missing table: " + tableName);
+        return rows.next();
       }
     }
+  }
+
+  private static void requireTableExists(Connection conn, String tableName) throws SQLException {
+    require(tableExists(conn, tableName), "missing table: " + tableName);
   }
 
   private static ContainerPayload encodeSelectSlots(List<SlotCharacter> slots) {

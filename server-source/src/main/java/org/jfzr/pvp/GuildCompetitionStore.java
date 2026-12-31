@@ -23,6 +23,7 @@ public final class GuildCompetitionStore {
   public static final int DEFAULT_RATING_POINT = 1000;
   public static final int DEFAULT_MIN_GUILD_LEVEL = 2;
   public static final int DEFAULT_MIN_GUILD_MEMBERS = 2;
+  public static final int MAX_STAGE_ATTEMPTS = 3;
 
   private static final String TABLE_ENTRY = "guild_comp_entry";
   private static final String TABLE_ROUND = "guild_comp_round";
@@ -42,7 +43,8 @@ public final class GuildCompetitionStore {
         + "stage_hash INTEGER NOT NULL DEFAULT 0, clear_time_ms INTEGER NOT NULL DEFAULT 0, "
         + "my_score INTEGER NOT NULL DEFAULT 0, opponent_score INTEGER NOT NULL DEFAULT 0, "
         + "result_code INTEGER NOT NULL DEFAULT 0, victory_guild TEXT NOT NULL DEFAULT '', "
-        + "history_note TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, "
+        + "history_note TEXT NOT NULL DEFAULT '', attempt_count INTEGER NOT NULL DEFAULT 1, "
+        + "updated_at INTEGER NOT NULL, "
         + "UNIQUE (season_key, guild_id, round_no, stage_id))",
     "CREATE TABLE IF NOT EXISTS guild_stage_clear_record ("
         + "guild_id INTEGER NOT NULL, stage_hash INTEGER NOT NULL, "
@@ -68,14 +70,32 @@ public final class GuildCompetitionStore {
 
   public record CompRound(
       int roundNo, String stageId, int stageHash, long clearTimeMs, int myScore,
-      int opponentScore, int resultCode, String victoryGuild, String historyNote, long updatedAt) {}
+      int opponentScore, int resultCode, String victoryGuild, String historyNote,
+      int attemptCount, long updatedAt) {}
 
   public static void ensureSchema(Connection conn) throws SQLException {
     try (Statement stmt = conn.createStatement()) {
       for (String ddl : SCHEMA_DDL) {
         stmt.execute(ddl);
       }
+      if (!hasColumn(conn, TABLE_ROUND, "attempt_count")) {
+        stmt.execute(
+            "ALTER TABLE guild_comp_round ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 1");
+      }
     }
+  }
+
+  private static boolean hasColumn(Connection conn, String table, String column)
+      throws SQLException {
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   public static GuildActor loadActor(Connection conn, int characterId) throws SQLException {
@@ -219,26 +239,38 @@ public final class GuildCompetitionStore {
   public static boolean recordStageAttempt(
       Connection conn, String seasonKey, long guildId, int roundNo, String stageId)
       throws SQLException {
+    if (stageId == null || stageId.isBlank()) {
+      return false;
+    }
     ensureSchema(conn);
     CompEntry entry = loadEntry(conn, seasonKey, guildId);
-    if (entry == null || !entry.applied()
-        || (entry.state() != STATE_APPLIED && entry.state() != STATE_ACTIVE)) {
+    if (!canStartStage(entry)) {
       return false;
     }
     long now = System.currentTimeMillis();
+    int safeRound = Math.max(1, roundNo);
     String sql = "INSERT INTO guild_comp_round(season_key,guild_id,opponent_guild_id,round_no,"
         + "stage_id,stage_hash,clear_time_ms,my_score,opponent_score,result_code,"
-        + "victory_guild,history_note,updated_at) VALUES(?,?,?,?,?,?,0,0,0,0,'','STARTED',?) "
-        + "ON CONFLICT(season_key,guild_id,round_no,stage_id) DO UPDATE SET updated_at=excluded.updated_at";
+        + "victory_guild,history_note,attempt_count,updated_at) "
+        + "VALUES(?,?,?,?,?,?,0,0,0,0,'','STARTED',1,?) "
+        + "ON CONFLICT(season_key,guild_id,round_no,stage_id) DO UPDATE SET "
+        + "opponent_guild_id=excluded.opponent_guild_id, "
+        + "attempt_count=attempt_count+1, updated_at=excluded.updated_at "
+        + "WHERE attempt_count < ?";
+    int affected;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, seasonKey);
       ps.setLong(2, guildId);
       ps.setLong(3, entry.opponentGuildId());
-      ps.setInt(4, roundNo);
+      ps.setInt(4, safeRound);
       ps.setString(5, stageId);
       ps.setInt(6, OpcodeHash.hash16(stageId));
       ps.setLong(7, now);
-      ps.executeUpdate();
+      ps.setInt(8, MAX_STAGE_ATTEMPTS);
+      affected = ps.executeUpdate();
+    }
+    if (affected <= 0) {
+      return false;
     }
     try (PreparedStatement up = conn.prepareStatement(
         "UPDATE guild_comp_entry SET state=MAX(state,?), updated_at=? WHERE season_key=? AND guild_id=?")) {
@@ -251,6 +283,16 @@ public final class GuildCompetitionStore {
     return true;
   }
 
+  private static boolean canStartStage(CompEntry entry) {
+    if (entry == null || !entry.applied()) {
+      return false;
+    }
+    if (entry.isNoOpponent() || entry.opponentGuildId() <= 0L) {
+      return false;
+    }
+    return entry.state() == STATE_APPLIED || entry.state() == STATE_ACTIVE;
+  }
+
   public static void recordRoundResult(
       P12WaveStateDao dao, String seasonKey, long guildId, long opponentGuildId,
       int roundNo, String stageId, long clearTimeMs, int myScore, int opponentScore,
@@ -258,16 +300,31 @@ public final class GuildCompetitionStore {
     if (dao == null || guildId <= 0L || stageId == null || stageId.isBlank()) {
       return;
     }
-    String safeSeason = seasonKey == null || seasonKey.isBlank() ? DEFAULT_SEASON_KEY : seasonKey;
+    long now = System.currentTimeMillis();
     dao.runAtomic(true, conn -> {
-      ensureSchema(conn);
-      long now = System.currentTimeMillis();
-      upsertRoundResultRow(
-          conn, safeSeason, guildId, opponentGuildId, roundNo, stageId,
-          clearTimeMs, myScore, opponentScore, resultCode, victoryGuild, now);
-      updateEntryPoints(conn, safeSeason, guildId, ratingDelta, warPointDelta, now);
+      recordRoundResultAtomic(
+          conn, seasonKey, guildId, opponentGuildId, roundNo, stageId,
+          clearTimeMs, myScore, opponentScore, resultCode, victoryGuild,
+          ratingDelta, warPointDelta, now);
       return null;
     });
+  }
+
+  public static void recordRoundResultAtomic(
+      Connection conn, String seasonKey, long guildId, long opponentGuildId,
+      int roundNo, String stageId, long clearTimeMs, int myScore, int opponentScore,
+      int resultCode, String victoryGuild, int ratingDelta, int warPointDelta, long nowMs)
+      throws SQLException {
+    if (conn == null || guildId <= 0L || stageId == null || stageId.isBlank()) {
+      return;
+    }
+    String safeSeason = seasonKey == null || seasonKey.isBlank() ? DEFAULT_SEASON_KEY : seasonKey;
+    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    ensureSchema(conn);
+    upsertRoundResultRow(
+        conn, safeSeason, guildId, opponentGuildId, roundNo, stageId,
+        clearTimeMs, myScore, opponentScore, resultCode, victoryGuild, ts);
+    updateEntryPoints(conn, safeSeason, guildId, ratingDelta, warPointDelta, ts);
   }
 
   private static void upsertRoundResultRow(
@@ -348,8 +405,10 @@ public final class GuildCompetitionStore {
     if (guildId <= 0L || !PvpMatchService.hasTable(conn, TABLE_ROUND)) {
       return List.of();
     }
+    boolean hasAttempts = hasColumn(conn, TABLE_ROUND, "attempt_count");
+    String attemptExpr = hasAttempts ? "attempt_count" : "1";
     String sql = "SELECT round_no, stage_id, stage_hash, clear_time_ms, my_score, "
-        + "opponent_score, result_code, victory_guild, history_note, updated_at "
+        + "opponent_score, result_code, victory_guild, history_note, " + attemptExpr + ", updated_at "
         + "FROM guild_comp_round WHERE season_key=? AND guild_id=? "
         + "ORDER BY round_no ASC, round_id ASC";
     List<CompRound> rows = new ArrayList<>();
@@ -360,7 +419,8 @@ public final class GuildCompetitionStore {
         while (rs.next()) {
           rows.add(new CompRound(
               rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getLong(4), rs.getInt(5),
-              rs.getInt(6), rs.getInt(7), rs.getString(8), rs.getString(9), rs.getLong(10)));
+              rs.getInt(6), rs.getInt(7), rs.getString(8), rs.getString(9),
+              Math.max(1, rs.getInt(10)), rs.getLong(11)));
         }
       }
     }

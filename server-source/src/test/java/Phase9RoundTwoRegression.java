@@ -257,21 +257,21 @@ public final class Phase9RoundTwoRegression {
     send(0xB1CA, offer.id());
     send(0x3356, offer.id(), 2);
     check(
-        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'") == 8,
-        "online bot buy delivers directly to inventory");
+        scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'") == 9,
+        "online bot buy and pet storage claim deliver directly to inventory");
     send(0x7373, "DisplayName", 3, 8, 25L, 0, 2);
     send(0x3894);
     check(scalar("SELECT qty FROM p9_trades WHERE owner=1") == 2, "offer");
     check(
-        scalar("SELECT stack_count FROM character_inventory WHERE id=8") == 6,
+        scalar("SELECT stack_count FROM character_inventory WHERE id=8") == 7,
         "quantity, not slot");
     send(0x9E6C, -1L);
     check(scalar("SELECT count(*) FROM p9_trades") == 0, "escrow return");
     check(
         scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'")
-            == 8,
+            == 9,
         "real inventory count after buy and cancel");
-    check(game.count("Material_A") == 1, "p9_goods only from pet storage");
+    check(game.count("Material_A") == 0, "p9_goods empty after pet storage direct inventory grant");
   }
 
   private Packet submit(Phase9Endgame as, int op, Object... values) throws Exception {
@@ -325,10 +325,10 @@ public final class Phase9RoundTwoRegression {
     check(submit(game, 0x9E6C, lot).body()[0] == 1, "no duplicate recovery");
     check(
         scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_A'")
-                == 7
+                == 8
             && scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'")
                 == 1
-            && game.count("Material_A") == 1
+            && game.count("Material_A") == 0
             && second.count("Material_A") == 0,
         "no lost or duplicated goods");
   }

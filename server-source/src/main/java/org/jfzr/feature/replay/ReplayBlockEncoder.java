@@ -8,6 +8,9 @@ import java.io.ByteArrayOutputStream;
 
 final class ReplayBlockEncoder {
   static final int CHANNELS = 11;
+  static final int MIN_TRACKS = 1;
+  static final int MAX_TRACKS = 16;
+  static final int MAX_BLOCK_BYTES = ReplayCompression.MAX_RAW_BLOCK_BYTES;
   private final int tracks;
   private final int[][] previous;
   private final int[] changed;
@@ -15,34 +18,44 @@ final class ReplayBlockEncoder {
   private int count;
 
   ReplayBlockEncoder(int tracks) {
+    if (tracks < MIN_TRACKS || tracks > MAX_TRACKS) {
+      throw new IllegalArgumentException("replay tracks out of range: " + tracks);
+    }
     this.tracks = tracks;
     previous = new int[tracks][CHANNELS];
     changed = new int[tracks];
   }
 
+  private void writeBoundedByte(int value) {
+    if (out.size() >= MAX_BLOCK_BYTES) {
+      throw new IllegalStateException("replay block raw byte limit exceeded");
+    }
+    out.write(value);
+  }
+
   private void varint(long v) {
     while ((v & ~127L) != 0) {
-      out.write((int) (v & 127) | 128);
+      writeBoundedByte((int) (v & 127) | 128);
       v >>>= 7;
     }
-    out.write((int) v);
+    writeBoundedByte((int) v);
   }
 
   void add(int[][] sample) {
-    if (sample.length != tracks) {
+    if (sample == null || sample.length != tracks) {
       throw new IllegalArgumentException("replay track count changed");
     }
-    int mask = 0;
+    long mask = 0L;
     for (int t = 0; t < tracks; t++) {
-      if (sample[t].length != CHANNELS) {
+      if (sample[t] == null || sample[t].length != CHANNELS) {
         throw new IllegalArgumentException("invalid replay channels");
       }
       changed[t] = channelMask(sample[t], previous[t], count == 0);
       if (changed[t] != 0) {
-        mask |= 1 << t;
+        mask |= 1L << t;
       }
     }
-    varint(mask);
+    varint(mask & 0xFFFFFFFFL);
     for (int t = 0; t < tracks; t++) {
       if (changed[t] != 0) {
         emitTrack(t, sample[t]);

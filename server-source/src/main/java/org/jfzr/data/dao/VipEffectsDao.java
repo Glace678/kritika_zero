@@ -78,6 +78,9 @@ public final class VipEffectsDao {
   }
 
   private LinkedHashMap readActiveVipEffects(Connection connection, int number) throws Exception {
+    if (!hasTable(connection, "vip_effect_status")) {
+      return new LinkedHashMap<>();
+    }
     LinkedHashMap orderedLookup = new LinkedHashMap();
 
     try (PreparedStatement findVipEffectStatus =
@@ -95,23 +98,20 @@ public final class VipEffectsDao {
   }
 
   public Set<String> allStatusKeys() {
-    try {
-      Set members;
-      try (Connection connection = this.db.open();
-          Statement statement = connection.createStatement();
+    try (Connection connection = this.db.open()) {
+      if (!hasTable(connection, "vip_effect_status")) {
+        return Set.of();
+      }
+      TreeSet<String> sortedMembers = new TreeSet<>();
+      try (Statement statement = connection.createStatement();
           ResultSet rows =
               statement.executeQuery(
-                  "SELECT DISTINCT status_key FROM vip_effect_status ORDER BY status_key"); ) {
-        TreeSet sortedMembers = new TreeSet();
-
+                  "SELECT DISTINCT status_key FROM vip_effect_status ORDER BY status_key")) {
         while (rows.next()) {
           sortedMembers.add(rows.getString(1));
         }
-
-        members = Set.copyOf(sortedMembers);
       }
-
-      return members;
+      return Set.copyOf(sortedMembers);
     } catch (Exception failure) {
       throw new IllegalStateException("Read VIP status keys failed", failure);
     }

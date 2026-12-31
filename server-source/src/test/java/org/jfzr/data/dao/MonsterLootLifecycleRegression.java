@@ -49,6 +49,7 @@ public final class MonsterLootLifecycleRegression {
       verifyLegitimateComboPushAndWalkPickup(tempDir.resolve("case12_legit_flow"));
       verifyGroundLootStackGradeEnhanceAndStatusIsolation(
           tempDir.resolve("case13_stack_isolation.db"));
+      verifyCombinedBypassChainBlocked(tempDir.resolve("case14_combined_bypass"));
       System.out.println("PASS: MonsterLootLifecycleRegression all checks passed");
     } finally {
       NpcClassifier.bindDatabase(null);
@@ -1088,6 +1089,178 @@ public final class MonsterLootLifecycleRegression {
         .u32(Float.floatToRawIntBits(z))
         .u32(0);
     return new org.jfzr.protocol.Packet(43186, w.toByteArray());
+  }
+
+  private static org.jfzr.protocol.Packet positionPacket0968(int serial, float x, float y, float z) {
+    PacketWriter w = new PacketWriter();
+    w.u32(serial)
+        .u32(Float.floatToRawIntBits(x))
+        .u32(Float.floatToRawIntBits(y))
+        .u32(Float.floatToRawIntBits(z))
+        .u32(Float.floatToRawIntBits(0f))
+        .u32(Float.floatToRawIntBits(0f))
+        .u32(Float.floatToRawIntBits(1f));
+    return new org.jfzr.protocol.Packet(2408, w.toByteArray());
+  }
+
+  private static org.jfzr.protocol.Packet positionPacket3EEC(int serial, float x, float y, float z) {
+    PacketWriter w = new PacketWriter();
+    w.u32(serial)
+        .u32(0)
+        .u32(0)
+        .u8(0)
+        .u32(Float.floatToRawIntBits(x))
+        .u32(Float.floatToRawIntBits(y))
+        .u32(Float.floatToRawIntBits(z))
+        .u16(0)
+        .u16(0)
+        .u16(0)
+        .u16(0)
+        .u32(Float.floatToRawIntBits(0f))
+        .u32(0)
+        .u32(0)
+        .u32(Float.floatToRawIntBits(0f))
+        .u8(0)
+        .u32(0)
+        .u16(0)
+        .u8(0);
+    return new org.jfzr.protocol.Packet(16108, w.toByteArray());
+  }
+
+  private static void verifyCombinedBypassChainBlocked(Path dir) throws Exception {
+    Files.createDirectories(dir);
+    Path dbPath = dir.resolve("combined_bypass.db");
+    Path resDir = Files.createDirectories(dir.resolve("res"));
+    var db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+    var channelA = new io.netty.channel.embedded.EmbeddedChannel();
+    var channelB = new io.netty.channel.embedded.EmbeddedChannel();
+    var channelC = new io.netty.channel.embedded.EmbeddedChannel();
+    var channelD = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    org.jfzr.session.Session sessionC = null;
+    try {
+      check(!org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled(),
+          "default jfzr.p9.enforceReports must be false");
+      seedEntryContextSchema(db);
+      var farDrops = persistDropsAt(
+          db, 11L, "run-adv-combo", "sec1", 7001, 5000f, 5f, 100f,
+          List.of(new MonsterLootDao.Item("Gold", 1, 500L, "LOW", Map.of(), 0)));
+      var walkDrops = persistDropsAt(
+          db, 11L, "run-adv-combo", "sec1", 7002, 700f, 5f, 100f,
+          List.of(new MonsterLootDao.Item("Gold", 1, 75L, "LOW", Map.of(), 0)));
+      int farSerial = farDrops.get(0).serial();
+      int walkSerial = walkDrops.get(0).serial();
+      byte[] farReq = new PacketWriter().u32(farSerial).toByteArray();
+      byte[] walkReq = new PacketWriter().u32(walkSerial).toByteArray();
+
+      ctx = newGameContext(dbPath, resDir, db);
+      var quests = new org.jfzr.game.QuestSync(ctx);
+
+      // (a) Non-aoi.movement packets (0x3EEC / 0x0968) in 0ms cannot advance player baseline.
+      var sessionA = newCombatSession("adv-combo-nonaoi", channelA, 11, 2011, "run-adv-combo", "St1", "sec1");
+      sessionA.markLootActorSent(farSerial);
+      sessionA.scenePosition(new float[] {100f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.notePosition(sessionA, positionPacketA8B2(2011, 100f, 5f, 100f));
+      for (int step = 1; step <= 20; step++) {
+        float x = 100f + step * 245f;
+        org.jfzr.game.MonsterLootSync.notePosition(sessionA, positionPacket3EEC(2011, x, 5f, 100f));
+        org.jfzr.game.MonsterLootSync.notePosition(sessionA, positionPacket0968(2011, x, 5f, 100f));
+      }
+      sessionA.scenePosition(new float[] {5000f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionA, farReq);
+      checkRejectedFrame(channelA, farSerial, "0ms 0x3EEC/0x0968 non-aoi micro-step bypass");
+
+      // (b) 0ms multi-frame 0xA8B2 micro-stepping exhausts token bucket and is blocked.
+      var sessionB = newCombatSession("adv-combo-bucket", channelB, 11, 2012, "run-adv-combo", "St1", "sec1");
+      sessionB.markLootActorSent(farSerial);
+      sessionB.scenePosition(new float[] {100f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.notePosition(sessionB, positionPacketA8B2(2012, 100f, 5f, 100f));
+      for (int step = 1; step <= 20; step++) {
+        float x = 100f + step * 245f;
+        org.jfzr.game.MonsterLootSync.notePosition(sessionB, positionPacketA8B2(2012, x, 5f, 100f));
+      }
+      sessionB.scenePosition(new float[] {5000f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionB, farReq);
+      checkRejectedFrame(channelB, farSerial, "0ms 0xA8B2 micro-step token bucket bypass");
+
+      // (c) Remote 0xA8B2 triggers DISCONTINUITY; non-movement checks wash lastSignal=OK,
+      //     yet isolated movement violation & cooldown still block pickup.
+      sessionC = newCombatSession("adv-combo-wash", channelC, 11, 2013, "run-adv-combo", "St1", "sec1");
+      sessionC.markLootActorSent(farSerial);
+      sessionC.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
+      sessionC.combatPlayerHp(500.0);
+      sessionC.combatPlayerMp(200.0);
+      sessionC.scenePosition(new float[] {100f, 5f, 100f});
+      org.jfzr.fairplay.FairPlayReportBridge.checkPosition(db, sessionC, new float[] {100f, 5f, 100f}, 1000L);
+      org.jfzr.fairplay.FairPlayReportBridge.checkPosition(db, sessionC, new float[] {5000f, 5f, 100f}, 1050L);
+      check(org.jfzr.fairplay.FairPlayReportBridge.lastMovementSignal(sessionC).kind()
+          == org.jfzr.fairplay.Signal.Kind.DISCONTINUITY, "teleport must record lastMovementSignal=DISCONTINUITY");
+      org.jfzr.fairplay.FairPlayReportBridge.checkHeal(db, sessionC, 2013L, 100L, false);
+      org.jfzr.fairplay.FairPlayReportBridge.checkMpDelta(db, sessionC, 2013, 50);
+      org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(db, sessionC, 1, 100L, 10L);
+      org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
+          db, sessionC,
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE,
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE,
+          1L, 10L);
+      check(org.jfzr.fairplay.FairPlayReportBridge.lastSignal(sessionC) == org.jfzr.fairplay.Signal.OK,
+          "non-movement checks must preserve lastSignal=OK contract");
+      check(org.jfzr.fairplay.FairPlayReportBridge.lastMovementSignal(sessionC).kind()
+          == org.jfzr.fairplay.Signal.Kind.DISCONTINUITY,
+          "non-movement checks must not clear lastMovementSignal");
+      sessionC.scenePosition(new float[] {5000f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionC, farReq);
+      checkRejectedFrame(channelC, farSerial, "signal-washed teleport pickup");
+
+      // Even a subsequent valid position sync within cooldown must not clear active violation.
+      org.jfzr.fairplay.FairPlayReportBridge.checkPosition(db, sessionC, new float[] {110f, 5f, 100f}, 1100L);
+      check(org.jfzr.fairplay.FairPlayReportBridge.lastMovementSignal(sessionC) == org.jfzr.fairplay.Signal.OK,
+          "nearby valid sync resets lastMovementSignal to OK");
+      check(org.jfzr.fairplay.FairPlayReportBridge.hasActiveMovementViolation(
+          sessionC, System.currentTimeMillis(), 3000L),
+          "movement violation cooldown must remain active after valid sync");
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionC, farReq);
+      checkRejectedFrame(channelC, farSerial, "cooldown-active pickup after valid sync");
+
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 100L,
+          "combined bypass attempts must not mutate gold");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=11") == 0L,
+          "combined bypass attempts must not mutate inventory");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == 2L,
+          "all drops must remain GROUND after blocked bypasses");
+
+      // (d) Legitimate multi-step walk with reasonable elapsed time succeeds.
+      var sessionD = newCombatSession("adv-combo-legit", channelD, 11, 2014, "run-adv-combo", "St1", "sec1");
+      sessionD.markLootActorSent(walkSerial);
+      sessionD.scenePosition(new float[] {100f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.notePosition(sessionD, positionPacketA8B2(2014, 100f, 5f, 100f));
+      org.jfzr.game.MonsterLootSync.notePosition(sessionD, positionPacketA8B2(2014, 400f, 5f, 100f));
+      Thread.sleep(350L);
+      org.jfzr.game.MonsterLootSync.notePosition(sessionD, positionPacketA8B2(2014, 700f, 5f, 100f));
+      sessionD.scenePosition(new float[] {700f, 5f, 100f});
+      org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionD, walkReq);
+      var opcodes = drainOpcodes(channelD);
+      check(opcodes.contains(51373) && opcodes.contains(63424),
+          "legit timed walk pickup must emit 51373 and 63424, got " + opcodes);
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=11") == 175L,
+          "legit timed walk pickup must grant gold");
+      check(scalar(db, "SELECT count(*) FROM monster_ground_loot WHERE state='GROUND'") == 1L,
+          "only far drop should remain GROUND");
+      System.out.println("  [OK] Case 14: combined non-aoi/token-bucket/signal-wash bypass blocked & legit timed walk succeeds");
+    } finally {
+      if (sessionC != null) {
+        org.jfzr.fairplay.FairPlayReportBridge.clear(sessionC);
+      }
+      channelA.finishAndReleaseAll();
+      channelB.finishAndReleaseAll();
+      channelC.finishAndReleaseAll();
+      channelD.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
   }
 
   private static org.jfzr.protocol.Packet positionPacket1E82(int serial, float x, float y, float z) {

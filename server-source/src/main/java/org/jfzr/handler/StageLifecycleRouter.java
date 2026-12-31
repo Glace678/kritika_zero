@@ -7,7 +7,6 @@ package org.jfzr.handler;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -18,6 +17,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.DungeonEntry;
@@ -71,7 +71,6 @@ final class StageLifecycleRouter {
       Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
   private static final class EntryTxnState {
-    boolean roomPrepared;
     boolean resetApplied;
     boolean previousVillage;
     boolean targetVillage;
@@ -80,63 +79,53 @@ final class StageLifecycleRouter {
     long previousCharacterId;
   }
 
-  private record EntryStateSnapshot(
-      StageLicenseDao.ReturnPoint pendingVillageReturn, int loadRound,
-      boolean identityFrameSent, boolean tutorialASent, boolean round1TailSent,
-      boolean postEnterSent, String currentStage, boolean villageEntry,
-      boolean villageASent, boolean villageCSent, int dungeonDifficulty,
-      boolean nextStageEntry, String dungeonRunId, long dungeonRunStartedAtMillis,
-      String sectorResetStage, String combatSector, boolean combatBossSector,
-      List<String> clearedSectors, String pendingSectorName,
-      int[] pendingSectorTail, byte[] pendingLoadEndBody) {
-    static EntryStateSnapshot capture(Session s) {
-      return new EntryStateSnapshot(
-          s.pendingVillageReturn(), s.loadRound(), s.identityFrameSent(), s.tutorialASent(),
-          s.round1TailSent(), s.postEnterSent(), s.currentStage(), s.villageEntry(),
-          s.villageASent(), s.villageCSent(), s.dungeonDifficulty(), s.nextStageEntry(),
-          s.dungeonRunId(), s.dungeonRunStartedAtMillis(), s.sectorResetStage(),
-          s.combatSector(), s.combatBossSector(), new ArrayList<>(s.clearedSectors()),
-          s.pendingSectorName(), s.pendingSectorTail(), s.pendingLoadEndBody());
-    }
-
-    void restore(Session s) {
-      s.pendingVillageReturn(pendingVillageReturn);
-      s.loadRound(loadRound);
-      s.identityFrameSent(identityFrameSent);
-      s.tutorialASent(tutorialASent);
-      s.round1TailSent(round1TailSent);
-      s.postEnterSent(postEnterSent);
-      s.currentStage(currentStage);
-      s.villageEntry(villageEntry);
-      s.villageASent(villageASent);
-      s.villageCSent(villageCSent);
-      s.dungeonDifficulty(dungeonDifficulty);
-      s.nextStageEntry(nextStageEntry);
-      s.dungeonRunId(dungeonRunId);
-      s.dungeonRunStartedAtMillis(dungeonRunStartedAtMillis);
-      s.sectorResetStage(sectorResetStage);
-      s.combatSector(combatSector);
-      s.combatBossSector(combatBossSector);
-      s.clearedSectors().clear();
-      s.clearedSectors().addAll(clearedSectors);
-      s.pendingSectorName(pendingSectorName);
-      s.pendingSectorTail(pendingSectorTail);
-      s.pendingLoadEndBody(pendingLoadEndBody);
-    }
-  }
-
-  static boolean tryBeginEntry(Session clientSession) {
-    return clientSession != null && ENTRY_IN_PROGRESS.add(clientSession);
-  }
-
   static boolean isEntryInProgress(Session clientSession) {
     return clientSession != null && ENTRY_IN_PROGRESS.contains(clientSession);
+  }
+  static boolean tryAcquireEntry(Session clientSession) {
+    return clientSession != null && ENTRY_IN_PROGRESS.add(clientSession);
   }
 
   static void clearEntryInProgress(Session clientSession) {
     if (clientSession != null) {
       ENTRY_IN_PROGRESS.remove(clientSession);
     }
+  }
+
+  static void cancelActiveTradeOnSceneChange(GameHandler game, Session session, String reason) {
+    if (game == null || game.ctx == null || game.ctx.database() == null
+        || session == null || session.characterId() <= 0) {
+      return;
+    }
+    try {
+      var cancelled =
+          P12SocialService.tradeService(game.ctx.database())
+              .cancelActiveTradeForCharacter(session.characterId());
+      if (cancelled != null) {
+        log.info(
+            "[trade] scene-change rolled back trade={} char={} status={} reason={}",
+            cancelled.tradeId(),
+            session.characterId(),
+            cancelled.status(),
+            reason);
+      }
+    } catch (Exception failure) {
+      log.warn(
+          "[trade] scene-change cancel failed char={} reason={}: {}",
+          session.characterId(),
+          reason,
+          failure.getMessage());
+    }
+  }
+
+  static void clearSessionEntryState(Session clientSession) {
+    if (clientSession == null) {
+      return;
+    }
+    clearEntryInProgress(clientSession);
+    RUN_START_NANOS.remove(clientSession);
+    StageLoadRouter.clearLoadedMark(clientSession);
+    DungeonEntry.clearReceipt(clientSession);
   }
 
   static boolean isSessionChannelActive(Session clientSession) {
@@ -196,14 +185,14 @@ final class StageLifecycleRouter {
       rejectEntry(game, clientSession, "session channel inactive");
       return;
     }
-    if (!ENTRY_IN_PROGRESS.add(clientSession)) {
+    if (!tryAcquireEntry(clientSession)) {
       rejectEntry(game, clientSession, "stage entry already in progress");
       return;
     }
     boolean entered = false;
     try {
       org.jfzr.combat.ChaosTower[] preparedTower = new org.jfzr.combat.ChaosTower[1];
-      Runnable beforeDebit = buildChaosTowerPrebuilder(game, request, preparedTower);
+      Runnable beforeDebit = buildChaosTowerPrebuilder(game, clientSession, request, preparedTower);
       EntryTxnState state = new EntryTxnState();
       StageEntryResourceTxn.BeforeCommitHook beforeCommit =
           (conn, entryRecorded) ->
@@ -220,7 +209,10 @@ final class StageLifecycleRouter {
   }
 
   private static Runnable buildChaosTowerPrebuilder(
-      GameHandler game, StartStagePacket.Result request, org.jfzr.combat.ChaosTower[] preparedTower) {
+      GameHandler game,
+      Session clientSession,
+      StartStagePacket.Result request,
+      org.jfzr.combat.ChaosTower[] preparedTower) {
     if (request == null
         || request.handle() != org.jfzr.protocol.ItemHash.of(org.jfzr.combat.ChaosTower.ID)) {
       return null;
@@ -230,6 +222,7 @@ final class StageLifecycleRouter {
             org.jfzr.combat.ChaosTower.create(
                 game.ctx.database(),
                 Path.of(game.ctx.config().effectiveResourceRoot()),
+                clientSession.characterId(),
                 request.difficulty(),
                 ThreadLocalRandom.current());
   }
@@ -246,13 +239,15 @@ final class StageLifecycleRouter {
     if (currentStage == null || difficulty == null) {
       throw new IllegalStateException("Unknown stage or difficulty during commit preparation");
     }
-    state.previousRunId = clientSession.dungeonRunId();
-    state.previousCharacterId = clientSession.characterId();
-    EntryStateSnapshot snapshot = EntryStateSnapshot.capture(clientSession);
     boolean previousVillage = clientSession.villageEntry();
     String previousStage = clientSession.currentStage();
     boolean leavingVillage = previousVillage && "STAGE".equals(currentStage.type());
     boolean targetVillage = "VILLAGE".equals(currentStage.type());
+    if ("STAGE".equals(currentStage.type()) && route == null) {
+      game.ctx.stageInfos().startingSector(currentStage.id());
+    }
+    state.previousRunId = clientSession.dungeonRunId();
+    state.previousCharacterId = clientSession.characterId();
     state.previousVillage = previousVillage;
     state.previousStage = previousStage;
     state.targetVillage = targetVillage;
@@ -265,24 +260,12 @@ final class StageLifecycleRouter {
           previousVillage ? previousStage : null,
           leavingVillage ? VillageReturnSync.departure(clientSession) : null);
     }
-    try {
-      boolean reset = prepareStageEntry(game, clientSession, currentStage, request, route, true);
-      if (reset) {
-        resetRunState(clientSession);
-      }
-      configureStageSector(game, clientSession, clientSession.stageRoom().combat(), route, reset);
-      state.resetApplied = reset;
-      state.roomPrepared = true;
-    } catch (RuntimeException failure) {
-      snapshot.restore(clientSession);
-      throw failure;
-    }
   }
 
   private static void deliverCommittedEntry(
       GameHandler game, Session clientSession, StartStagePacket.Result request,
       DungeonEntry.FrameInput accepted, org.jfzr.combat.ChaosTower route, EntryTxnState state) {
-    if (!state.roomPrepared) {
+    try {
       state.previousRunId = clientSession.dungeonRunId();
       state.previousCharacterId = clientSession.characterId();
       state.previousVillage = clientSession.villageEntry();
@@ -294,21 +277,20 @@ final class StageLifecycleRouter {
       }
       configureStageSector(game, clientSession, clientSession.stageRoom().combat(), route, reset);
       state.resetApplied = reset;
-    }
-    dismountVehicleAfterEntryCommit(game, clientSession, state);
-    if (state.resetApplied) {
-      MonsterLootSync.purgeRunIfChanged(
-          game.ctx, state.previousCharacterId, state.previousRunId, clientSession.dungeonRunId());
-    }
-    StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
-    accepted.bindPractice(game.ctx, clientSession, request);
-    if (!isSessionChannelActive(clientSession)) {
-      log.error("[dungeon-entry] channel inactive after commit char={} stage={} runId={}",
-          clientSession.characterId(), clientSession.currentStage(), clientSession.dungeonRunId());
-      cleanupAfterSendFailure(clientSession);
-      throw new IllegalStateException("Session channel inactive after commit");
-    }
-    try {
+      dismountVehicleAfterEntryCommit(game, clientSession, state);
+      cancelActiveTradeOnSceneChange(game, clientSession, "stage-enter-mid");
+      if (state.resetApplied) {
+        MonsterLootSync.purgeRunIfChanged(
+            game.ctx, state.previousCharacterId, state.previousRunId, clientSession.dungeonRunId());
+      }
+      StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
+      accepted.bindPractice(game.ctx, clientSession, request);
+      if (!isSessionChannelActive(clientSession)) {
+        throw new IllegalStateException("Session channel inactive after commit");
+      }
+      if (clientSession.gate() != null) {
+        clientSession.gate().open("StageEnterMid(0xD20F)");
+      }
       RoleIdentityFrames.sendEnter151IfPending(game, clientSession);
       if (clientSession.villageEntry()) {
         for (int number : game.ctx.stageInfos().sequence("village.data")) {
@@ -320,7 +302,7 @@ final class StageLifecycleRouter {
       log.info("[Game] stage data generated from current business state stage={} difficulty={}",
           clientSession.currentStage(), clientSession.dungeonDifficulty());
     } catch (RuntimeException failure) {
-      log.error("[dungeon-entry] post-commit frame delivery failed char={} stage={} runId={}: {}",
+      log.error("[dungeon-entry] post-commit delivery failed char={} stage={} runId={}: {}",
           clientSession.characterId(), clientSession.currentStage(), clientSession.dungeonRunId(),
           failure.getMessage(), failure);
       cleanupAfterSendFailure(clientSession);
@@ -344,18 +326,33 @@ final class StageLifecycleRouter {
     game.ctx.sendPacket(clientSession, dismount);
     if (state.previousVillage && state.previousStage != null && !state.previousStage.isBlank()) {
       for (Session peer : game.ctx.sessions().byStage(Stage.GAME)) {
-        if (peer != clientSession
-            && peer.villageEntry()
-            && state.previousStage.equals(peer.currentStage())
-            && peer.channel() != null
-            && peer.channel().isActive()) {
+        if (peer == null
+            || peer == clientSession
+            || !peer.villageEntry()
+            || !state.previousStage.equals(peer.currentStage())
+            || peer.channel() == null
+            || !peer.channel().isActive()) {
+          continue;
+        }
+        try {
           game.ctx.sendPacket(peer, dismount);
+        } catch (RuntimeException failure) {
+          log.warn(
+              "[dungeon-entry] failed to broadcast dismount clientSession={} peer={} stage={}: {}",
+              clientSession.id(),
+              peer.id(),
+              state.previousStage,
+              failure.getMessage(),
+              failure);
         }
       }
     }
   }
 
   static void cleanupAfterSendFailure(Session clientSession) {
+    if (clientSession.gate() != null) {
+      clientSession.gate().discard("entry send failure");
+    }
     clientSession.leaveStageRoom();
     if (clientSession.channel() != null && clientSession.channel().isOpen()) {
       clientSession.channel().close();
@@ -381,6 +378,7 @@ final class StageLifecycleRouter {
     if (previousRoom != null) {
       previousRoom.transfers().cancel();
     }
+    cancelActiveTradeOnSceneChange(game, clientSession, "return-village");
     clientSession.monsterDeathOpenedDoor(false);
     clientSession.pendingSpawnBodies(null);
     clientSession.loadRound(0);
@@ -393,25 +391,33 @@ final class StageLifecycleRouter {
     StageLoadRouter.clearLoadedMark(clientSession);
     clearEntryInProgress(clientSession);
   }
-  private static void resetRunState(Session clientSession) {
+  static void resetRunCombatState(Session clientSession, boolean toVillage, String nextRunId) {
+    clientSession.resetQuestActors();
     clientSession.stageRoom().transfers().resetRun(clientSession);
     clientSession.leaveStageRoom();
     clientSession.pendingSpawnBodies(null);
     clientSession.monsterDeathOpenedDoor(false);
     StageLoadRouter.clearLoadedMark(clientSession);
-    if (!clientSession.villageEntry()) {
-      String runId = UUID.randomUUID().toString();
-      clientSession.dungeonRunId(runId);
+    clientSession.combatPlayerHp(-1.0);
+    clientSession.combatPlayerMp(-1.0);
+    clientSession.combatHits(0);
+    if (!toVillage) {
+      clientSession.pendingVillageReturn(null);
+      clientSession.dungeonRunId(nextRunId);
       clientSession.dungeonRunStartedAtMillis(System.currentTimeMillis());
-      recordRunStartNanos(clientSession, runId, System.nanoTime());
+      recordRunStartNanos(clientSession, nextRunId, System.nanoTime());
     } else {
       clientSession.dungeonRunId(null);
       clientSession.dungeonRunStartedAtMillis(0L);
-      RUN_START_NANOS.remove(clientSession);
+      recordRunStartNanos(clientSession, null, 0L);
       DungeonEntry.clearReceipt(clientSession);
     }
-    clientSession.combatPlayerHp(-1.0);
-    clientSession.combatHits(0);
+  }
+
+  private static void resetRunState(Session clientSession) {
+    boolean toVillage = clientSession.villageEntry();
+    String nextRunId = toVillage ? null : UUID.randomUUID().toString();
+    resetRunCombatState(clientSession, toVillage, nextRunId);
     clientSession.sectorResetStage(clientSession.currentStage());
     clientSession.stageRoom().combat().resetSectorClear();
     log.info("[Game]   ★进入关卡 {} ⇒ 已重置清场/怪物 Serial 状态（段下发前）", clientSession.currentStage());
@@ -627,6 +633,7 @@ final class StageLifecycleRouter {
     if (rejectIfAlreadyEntered(clientSession)) {
       return;
     }
+    cancelActiveTradeOnSceneChange(game, clientSession, "stage-enter");
 
     GameHandler.EntryRoute entryRoute = RoleSelection.resolveEntryRoute(game, currentCharacter);
     String currentStage = entryRoute.stage();
@@ -648,6 +655,9 @@ final class StageLifecycleRouter {
         });
     clientSession.entrySector(currentSector);
     clientSession.enter151Pending(true);
+    if (clientSession.gate() != null) {
+      clientSession.gate().open("StageEnter(0x67EE)");
+    }
     log.info(
         "[Game]   #151 0xA425 立即放行（官方时序：JoinVillage→124ms→StartStage）stage={} sector={}",
         currentStage,

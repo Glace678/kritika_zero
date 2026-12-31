@@ -189,40 +189,17 @@ public final class CraftingSync {
       GameContext gameContext, Session clientSession, int targetTab, int targetSlot, Integer catalystSlot,
       String catalystItemId, boolean reassign) throws Exception {
     int owner = EconomySession.owner(gameContext, clientSession, true);
-    var inv = new FeatureDb(gameContext.database()).inventory(owner);
-    var target =
-        inv.stream()
-            .filter(
-                invRow ->
-                    !invRow.equipped() && invRow.tab() == targetTab && invRow.slot() == targetSlot)
-            .findFirst()
-            .orElseThrow(() -> new IllegalArgumentException("Target equipment not found in bag"));
-    var catalyst =
-        inv.stream()
-            .filter(
-                inputInvRow ->
-                    !inputInvRow.equipped()
-                        && inputInvRow.count() > 0
-                        && ((catalystSlot != null
-                                && inputInvRow.tab() == 1
-                                && inputInvRow.slot() == catalystSlot)
-                            || (catalystItemId != null
-                                && !catalystItemId.isBlank()
-                                && catalystItemId.equals(inputInvRow.itemId()))))
-            .findFirst()
-            .orElseThrow(
-                () -> new IllegalArgumentException("Reidentify catalyst not found in bag"));
     var service = items(gameContext);
     long seed = ThreadLocalRandom.current().nextLong();
     var result = reassign
-        ? service.reassignNative(owner, target.id(), catalyst.id(), seed)
-        : service.identify(owner, target.id(), catalyst.id(), seed);
+        ? service.reassignNativeBag(owner, targetTab, targetSlot, catalystSlot, catalystItemId, seed)
+        : service.reidentifyBag(owner, targetTab, targetSlot, catalystSlot, catalystItemId, seed);
     publishIdentification(gameContext, clientSession, owner, result);
     return new FeatureDb(gameContext.database())
         .inventory(owner).stream()
-            .filter(localInvRow -> localInvRow.id() == target.id())
+            .filter(localInvRow -> localInvRow.id() == result.instance())
             .findFirst()
-            .orElse(target);
+            .orElseThrow(() -> new IllegalStateException("Reforged equipment missing after commit"));
   }
 
   private CraftingSync() {}

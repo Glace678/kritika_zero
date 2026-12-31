@@ -9,6 +9,9 @@ import java.util.*;
 import org.jfzr.physics.WaterZoneInteractionService.Zone;
 
 final class WaterZoneCatalogReader {
+  private static final int MAX_ZONE_VERTICES = 1024;
+  private static final int MAX_ZONES = 65536;
+
   private final WaterZoneJsonCursor input;
 
   private final Map<String, String> mapPool = new HashMap<>(32);
@@ -75,7 +78,11 @@ final class WaterZoneCatalogReader {
       input.cursor++;
       return out;
     }
+    int zoneEntries = 0;
     while (true) {
+      if (++zoneEntries > MAX_ZONES) {
+        throw new IllegalArgumentException("too many water zones");
+      }
       Zone currentZone = readZoneObject(points);
       if (currentZone != null) {
         out.add(currentZone);
@@ -200,6 +207,9 @@ final class WaterZoneCatalogReader {
       if (depthCount < vertexCount) {
         throw new SQLException("missing navigation field 7");
       }
+      if (depthCount > vertexCount) {
+        throw new IllegalArgumentException("excess depth entries");
+      }
 
       points.clear();
       for (int k = 0; k < vertexCount; k++) {
@@ -224,6 +234,9 @@ final class WaterZoneCatalogReader {
       return 0;
     }
     while (true) {
+      if (count >= MAX_ZONE_VERTICES) {
+        throw new IllegalArgumentException("too many polygon vertices");
+      }
       input.skipWs();
       if (input.cursor >= input.length || input.json.charAt(input.cursor) != '[') {
         throw new SQLException("missing navigation field 6");
@@ -241,12 +254,7 @@ final class WaterZoneCatalogReader {
         input.skipWs();
       }
       input.expect(']');
-      if (count >= horizontal.length) {
-        horizontal = Arrays.copyOf(horizontal, horizontal.length * 2);
-        vertical = Arrays.copyOf(vertical, vertical.length * 2);
-      }
-      horizontal[count] = x;
-      vertical[count] = z;
+      storeVertex(count, x, z);
       count++;
       input.skipWs();
       if (input.cursor >= input.length) {
@@ -264,6 +272,16 @@ final class WaterZoneCatalogReader {
     }
   }
 
+  private void storeVertex(int count, double x, double z) {
+    if (count >= horizontal.length) {
+      int nextCapacity = Math.min(MAX_ZONE_VERTICES, horizontal.length * 2);
+      horizontal = Arrays.copyOf(horizontal, nextCapacity);
+      vertical = Arrays.copyOf(vertical, nextCapacity);
+    }
+    horizontal[count] = x;
+    vertical[count] = z;
+  }
+
   private int readDepths() throws SQLException {
     input.skipWs();
     if (input.cursor >= input.length || input.json.charAt(input.cursor) != '[') {
@@ -278,9 +296,12 @@ final class WaterZoneCatalogReader {
       return 0;
     }
     while (true) {
+      if (count >= MAX_ZONE_VERTICES) {
+        throw new IllegalArgumentException("too many depth entries");
+      }
       double d = readRequiredDouble(7);
       if (count >= depths.length) {
-        depths = Arrays.copyOf(depths, depths.length * 2);
+        depths = Arrays.copyOf(depths, Math.min(MAX_ZONE_VERTICES, depths.length * 2));
       }
 
       depths[count++] = d;

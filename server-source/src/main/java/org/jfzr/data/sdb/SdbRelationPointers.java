@@ -8,7 +8,13 @@ package org.jfzr.data.sdb;
 import static org.jfzr.data.sdb.SdbRelationSql.*;
 
 import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import org.jfzr.data.sdb.SdbRelationLayout.Pointer;
 import org.jfzr.feature.WriteTxn;
 
@@ -38,6 +44,9 @@ final class SdbRelationPointers {
         }
       }
       if (hasTarget) {
+        if (hasSelfLookup(pointer)) {
+          verifyNoSelfReferenceCycle(connection, pointer);
+        }
         index(write, source, pointer.as());
         index(write, source, pointer.column());
       }
@@ -54,56 +63,132 @@ final class SdbRelationPointers {
   }
 
   private static String buildRemainingPointerSql(
-      Pointer pointer, String text, String currentText, String localText)
-      throws Exception {
-    StringBuilder textBuilder = new StringBuilder();
-
-    for (String text2 : pointer.ignore()) {
-      textBuilder
+      Pointer pointer, String targetTable, String targetColumn, String extraFilter) {
+    StringBuilder ignoreClause = new StringBuilder();
+    for (String ignored : pointer.ignore()) {
+      ignoreClause
           .append(" AND ")
           .append(quote(pointer.column()))
-          .append(" <> '")
-          .append(text2)
-          .append("'");
+          .append(" <> ")
+          .append(quoteLiteral(ignored));
     }
 
-    String text3 =
-        "UPDATE "
-            + quote(pointer.table())
-            + " SET "
+    String tableTagClause =
+        pointer.tableAs() != null
+            ? ", " + quote(pointer.tableAs()) + " = " + quoteLiteral(targetTable)
+            : "";
+    return "UPDATE "
+        + quote(pointer.table())
+        + " SET "
+        + quote(pointer.as())
+        + " = (SELECT z.row_id FROM "
+        + quote(targetTable)
+        + " z WHERE z."
+        + quote(targetColumn)
+        + " = "
+        + quote(pointer.table())
+        + "."
+        + quote(pointer.column())
+        + extraFilter
+        + " ORDER BY z.row_id LIMIT 1)"
+        + tableTagClause
+        + " WHERE "
+        + quote(pointer.column())
+        + " IS NOT NULL AND "
+        + quote(pointer.column())
+        + " <> ''"
+        + ignoreClause
+        + " AND "
+        + quote(pointer.as())
+        + " IS NULL AND EXISTS (SELECT 1 FROM "
+        + quote(targetTable)
+        + " z WHERE z."
+        + quote(targetColumn)
+        + " = "
+        + quote(pointer.table())
+        + "."
+        + quote(pointer.column())
+        + extraFilter
+        + ")";
+  }
+
+  private static boolean hasSelfLookup(Pointer pointer) {
+    for (String[] lookup : pointer.lookups()) {
+      if (pointer.table().equals(lookup[0])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static void verifyNoSelfReferenceCycle(Connection connection, Pointer pointer)
+      throws SQLException {
+    Map<Long, Long> edges = loadSelfEdges(connection, pointer);
+    detectCycles(pointer, edges);
+  }
+
+  private static Map<Long, Long> loadSelfEdges(Connection connection, Pointer pointer)
+      throws SQLException {
+    String sql =
+        "SELECT row_id, "
             + quote(pointer.as())
-            + " = (SELECT z.row_id FROM "
-            + quote(text)
-            + " z WHERE z."
-            + quote(currentText)
-            + " = "
+            + " FROM "
             + quote(pointer.table())
-            + "."
-            + quote(pointer.column())
-            + localText
-            + " ORDER BY z.row_id LIMIT 1)"
-            + (pointer.tableAs() != null
-                ? ", " + quote(pointer.tableAs()) + " = '" + text + "'"
-                : "")
             + " WHERE "
-            + quote(pointer.column())
-            + " IS NOT NULL AND "
-            + quote(pointer.column())
-            + " <> ''"
-            + textBuilder
-            + " AND "
             + quote(pointer.as())
-            + " IS NULL AND EXISTS (SELECT 1 FROM "
-            + quote(text)
-            + " z WHERE z."
-            + quote(currentText)
-            + " = "
-            + quote(pointer.table())
-            + "."
-            + quote(pointer.column())
-            + localText
-            + ")";
-    return text3;
+            + " IS NOT NULL"
+            + (pointer.tableAs() != null
+                ? " AND " + quote(pointer.tableAs()) + " = " + quoteLiteral(pointer.table())
+                : "");
+    var edges = new HashMap<Long, Long>();
+    try (Statement read = connection.createStatement();
+        ResultSet rows = read.executeQuery(sql)) {
+      while (rows.next()) {
+        edges.put(rows.getLong(1), rows.getLong(2));
+      }
+    }
+    return edges;
+  }
+
+  private static void detectCycles(Pointer pointer, Map<Long, Long> edges) {
+    var state = new HashMap<Long, Integer>(edges.size() * 2 + 1);
+    var path = new ArrayList<Long>();
+    for (Long start : edges.keySet()) {
+      if (state.getOrDefault(start, 0) == 0) {
+        walkAndCheckCycle(pointer, edges, state, path, start);
+      }
+    }
+  }
+
+  private static void walkAndCheckCycle(
+      Pointer pointer,
+      Map<Long, Long> edges,
+      Map<Long, Integer> state,
+      List<Long> path,
+      Long start) {
+    path.clear();
+    Long current = start;
+    while (current != null) {
+      int color = state.getOrDefault(current, 0);
+      if (color == 1) {
+        throw new IllegalStateException(
+            "检测到自引用指针环路: "
+                + pointer.table()
+                + "."
+                + pointer.column()
+                + " 环节点 row_id="
+                + current);
+      }
+      if (color == 2) {
+        break;
+      }
+      state.put(current, 1);
+      path.add(current);
+      current = edges.get(current);
+    }
+    for (Long node : path) {
+      state.put(node, 2);
+    }
   }
 
 }

@@ -132,10 +132,8 @@ public final class P12BingoEventService {
       P12WaveStateDao stateDao, int characterId, byte[] body, Map<String, Object> overrides) {
     boolean emptyProbe = body == null || body.length == 0;
     String eventId = emptyProbe ? DEFAULT_EVENT_ID : parseSingleEventId(body);
-    if (!emptyProbe) {
-      P12BingoBoardStore.requireActiveEvent(
-          stateDao, eventId, P12BingoBoardStore.currentEffectiveMillis());
-    }
+    P12BingoBoardStore.requireActiveEvent(
+        stateDao, eventId, P12BingoBoardStore.currentEffectiveMillis());
     BoardState board = P12BingoBoardStore.loadBoardReadOnly(stateDao.database(), characterId, eventId);
     overrides.put("Result", 0);
     overrides.put("EventId", board.eventId());
@@ -245,10 +243,8 @@ public final class P12BingoEventService {
     String itemId = "P12_Bingo_Stack_Reward_" + threshold;
     P12BingoBoardStore.recordRewardLedgerInTx(
         connection, characterId, eventId, board.boardNumber(), "stack:" + threshold, itemId, 1, nowMillis);
-    if (P12BingoBoardStore.hasStockInventory(connection)) {
-      return P12BingoBoardStore.grantRewardItemInTx(connection, characterId, itemId, 2000L + threshold);
-    }
-    return List.of();
+    return P12EventRewardBridge.grantRewardItemInTx(
+        connection, characterId, itemId, 1, null, "Inventory full for bingo stack reward");
   }
 
   private static void handleResetBoard(

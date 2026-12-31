@@ -5,14 +5,28 @@
 
 package org.jfzr.fairplay;
 
+import java.lang.ref.WeakReference;
 import java.net.InetSocketAddress;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.DoubleSupplier;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.telemetry.MotionFilter;
@@ -34,58 +48,306 @@ public final class FairPlayReportBridge {
   private static final Logger log = LoggerFactory.getLogger(FairPlayReportBridge.class);
   public static final String ENFORCE_REPORTS_PROP = "jfzr.p9.enforceReports";
   public static final String TELEMETRY_SAMPLING_PROP = "jfzr.p9.telemetrySampling";
+  public static final String COOLDOWN_JITTER_PROP = "jfzr.p9.cooldownJitterMs";
+  private static final long DEFAULT_COOLDOWN_JITTER_MS = 80L;
+  public static final String TELEMETRY_SAMPLING_ALIAS_PROP = "jfzr.fairplay.telemetrySampling";
+  public static final long MAX_MOBILITY_WINDOW_MS = 5_000L;
+  private static final double TELEMETRY_POSITION_SCALE = 0.01;
   private static final MotionFilter.Dynamics TELEMETRY_DYNAMICS =
-      new MotionFilter.Dynamics(32.0, 0.002, 1.0);
+      new MotionFilter.Dynamics(32.0, 0.0, 10.0);
+  private static final double DEFAULT_MOTION_UPPER_BOUND = 200_000.0;
+  private static final double DEFAULT_INTERVAL_MIN_SEC = 0.004;
+  private static final double DEFAULT_INTERVAL_MAX_SEC = 2.0;
   private static volatile SplitCalibration defaultTelemetryCalibration;
   private static final double MAX_SINGLE_HEAL_RATIO = 0.50;
   private static final double MAX_SINGLE_MP_RATIO = 0.50;
+  private static final long RECOVERY_BURST_WINDOW_MS = 1_000L;
+  private static final long RECOVERY_LONG_WINDOW_MS = 5_000L;
+  private static final double MAX_BURST_RECOVERY_RATIO = 0.60;
+  private static final double MAX_LONG_RECOVERY_RATIO = 1.00;
+  private static final int MAX_RECOVERY_SAMPLES = 64;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
           new Vec(-100_000.0, -10_000.0, -100_000.0), new Vec(100_000.0, 10_000.0, 100_000.0));
   private static final MovementConsistencyValidator.Authority DEFAULT_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L);
+      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
+  private static final MovementConsistencyValidator.Authority DASH_AUTHORITY =
+      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 600.0, 1000L);
+  private static final MovementConsistencyValidator.Authority KNOCKBACK_AUTHORITY =
+      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 1800.0, 3000L);
+
+  public enum MobilityKind {
+    DASH,
+    BLINK,
+    KNOCKBACK
+  }
   private static final ServerPhysicsWorld FALLBACK_WORLD =
       new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
+  public static final int MAX_STATES = 10_000;
+  public static final long STATE_IDLE_TTL_MS = 30L * 60L * 1000L;
   private static final ConcurrentHashMap<String, SessionState> STATES = new ConcurrentHashMap<>();
+  private static final long TELEMETRY_RETENTION_TTL_MS = 30L * 60L * 1000L;
+  private static final int TELEMETRY_RETENTION_MAX_ENTRIES = SequentialMonitor.MAX_PLAYERS;
+  private static final LinkedHashMap<String, RetainedStream> ACCOUNT_TELEMETRY =
+      new LinkedHashMap<>(64, 0.75f, true);
+  private static final LinkedHashMap<SequentialMonitor, ArchivedMonitor> ARCHIVED_REVIEW_MONITORS =
+      new LinkedHashMap<>(64, 0.75f, false);
+  private static final Object STATE_EVICT_LOCK = new Object();
+
+  private record RetainedStream(ObservationStream stream, long updatedAtMs) {}
+
+  private record ArchivedMonitor(SequentialMonitor monitor, long expiresAtMs) {}
+  private static final Object CHAR_ECONOMY_LOCK = new Object();
+  private static final Map<Database, ConcurrentHashMap<Long, CharacterEconomyState>>
+      CHARACTER_ECONOMY_STATES = new WeakHashMap<>();
   private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
       new ConcurrentHashMap<>();
+  private static final Map<Database, FairPlayEnforcementEngine.Policy> LAST_VALID_POLICIES =
+      Collections.synchronizedMap(new WeakHashMap<>());
+  private static final int POLICY_READ_MAX_ATTEMPTS = 3;
+  static final int STATE_MAX_ENTRIES = 16_384;
+  private static final long STATE_CLEANUP_INTERVAL_MS = 60L * 1000L;
+  private static final AtomicLong LAST_STATE_CLEANUP_MS = new AtomicLong();
+  private static final AtomicLong SIGNAL_RECORD_FAILURES = new AtomicLong();
 
   private static final double GROUND_CONTACT_EPSILON = 0.3;
+  private static final double GROUND_CONFIRM_DY_EPSILON = 0.05;
   private static final double MAX_SLOPE_STEP_Y = 2.0;
+  private static final double MAX_CONTINUOUS_SLOPE_GAIN_Y = 6.0;
+  private static final double MAX_UNSUPPORTED_AIR_HEIGHT = 50.0;
+
+  private record ResourceSample(long atMs, long amount) {}
+
+  private record RecoverySample(long atMs, long amount) {}
+
+  private static final class RecoveryWindow {
+    private final ArrayDeque<RecoverySample> samples = new ArrayDeque<>();
+    private long longTotal;
+
+    void prune(long nowMs) {
+      while (!samples.isEmpty() && nowMs - samples.peekFirst().atMs() > RECOVERY_LONG_WINDOW_MS) {
+        longTotal -= samples.removeFirst().amount();
+      }
+    }
+
+    long burstSum(long nowMs) {
+      long sum = 0L;
+      for (RecoverySample sample : samples) {
+        if (nowMs - sample.atMs() <= RECOVERY_BURST_WINDOW_MS) {
+          sum = saturatingAdd(sum, sample.amount());
+        }
+      }
+      return sum;
+    }
+
+    long longSum() {
+      return longTotal;
+    }
+
+    void clear() {
+      samples.clear();
+      longTotal = 0L;
+    }
+
+    void record(long nowMs, long amount) {
+      if (samples.size() >= MAX_RECOVERY_SAMPLES) {
+        longTotal -= samples.removeFirst().amount();
+      }
+      samples.addLast(new RecoverySample(nowMs, amount));
+      longTotal = saturatingAdd(longTotal, amount);
+    }
+  }
+
+  private static final class CharacterEconomyState {
+    final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
+    long lastServerMs;
+    volatile Signal lastSignal = Signal.OK;
+  }
 
   private static final class SessionState {
     MovementConsistencyValidator movement;
     ServerPhysicsWorld physicsWorld;
-    CombatConsistencyValidator combat = new CombatConsistencyValidator(INITIAL_CAST_ENERGY);
+    CombatConsistencyValidator combat =
+        CombatConsistencyValidator.withJitterBudget(INITIAL_CAST_ENERGY);
     final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
+    final EconomyAndProtocolValidator protocolPhaseRate = new EconomyAndProtocolValidator();
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
+    final RecoveryWindow healWindow = new RecoveryWindow();
+    final RecoveryWindow mpWindow = new RecoveryWindow();
     ObservationStream telemetry;
     long telemetrySeq;
     long telemetryLastEventNanos;
     long telemetryLastReceiptNanos;
+    long telemetryAnomalyCount;
+    long telemetryExtremeJumps;
     long protocolMessageSeq;
     long lastServerMs;
     long lastClientMs;
     long lastDecisionMs;
+    volatile long lastAccessMs;
+    volatile long lastTouchMs;
+    volatile WeakReference<Session> sessionRef;
+    MovementConsistencyValidator.Transition mobilityTransition =
+        MovementConsistencyValidator.Transition.NONE;
+    MovementConsistencyValidator.Authority mobilityAuthority;
+    long mobilityExpiresAtMs;
     volatile boolean highRisk;
     double lastGroundedY = Double.NaN;
+    double continuousSlopeGainY;
     volatile Signal lastSignal = Signal.OK;
+    volatile Signal lastMovementSignal = Signal.OK;
+    volatile long lastMovementViolationMs = 0L;
+
+    SessionState(long nowMs) {
+      this.lastAccessMs = nowMs;
+      this.lastTouchMs = nowMs;
+    }
+
+    SessionState(Session session, long nowMs) {
+      touch(session, nowMs);
+    }
+
+    void touch(Session session, long nowMs) {
+      this.lastAccessMs = nowMs;
+      this.lastTouchMs = nowMs;
+      if (session != null) {
+        WeakReference<Session> ref = this.sessionRef;
+        if (ref == null || ref.get() != session) {
+          this.sessionRef = new WeakReference<>(session);
+        }
+      }
+    }
+
+    boolean isClosedOrCollected() {
+      WeakReference<Session> ref = this.sessionRef;
+      if (ref == null) {
+        return false;
+      }
+      Session session = ref.get();
+      if (session == null) {
+        return true;
+      }
+      return session.channel() != null && !session.channel().isOpen();
+    }
   }
 
+  private record MonitorCandidate(
+      SequentialMonitor monitor, boolean review, double minP, int maxStat, boolean highRisk) {}
+
+  private record StateEvictCandidate(
+      String key, SessionState state, boolean highRisk, long lastAccessMs) {}
+
   private FairPlayReportBridge() {}
+
+  public static int activeStateCount() {
+    return STATES.size();
+  }
 
   public static boolean enforceReportsEnabled() {
     return Boolean.getBoolean(ENFORCE_REPORTS_PROP);
   }
 
   public static boolean telemetrySamplingEnabled() {
-    return Boolean.getBoolean(TELEMETRY_SAMPLING_PROP);
+    return Boolean.getBoolean(TELEMETRY_SAMPLING_PROP)
+        || Boolean.getBoolean(TELEMETRY_SAMPLING_ALIAS_PROP);
+  }
+
+  public static void grantMobilityWindow(Session session, MobilityKind kind, long durationMs) {
+    if (session == null || kind == null || durationMs <= 0L) {
+      return;
+    }
+    switch (kind) {
+      case DASH ->
+          grantMobilityWindow(
+              session, MovementConsistencyValidator.Transition.NONE, DASH_AUTHORITY, durationMs);
+      case BLINK ->
+          grantMobilityWindow(
+              session,
+              MovementConsistencyValidator.Transition.BLINK,
+              DEFAULT_AUTHORITY,
+              durationMs);
+      case KNOCKBACK ->
+          grantMobilityWindow(
+              session,
+              MovementConsistencyValidator.Transition.NONE,
+              KNOCKBACK_AUTHORITY,
+              durationMs);
+    }
+  }
+
+  public static void grantMobilityWindow(
+      Session session,
+      MovementConsistencyValidator.Transition transition,
+      MovementConsistencyValidator.Authority authority,
+      long durationMs) {
+    if (session == null || durationMs <= 0L) {
+      return;
+    }
+    long boundedMs = Math.min(durationMs, MAX_MOBILITY_WINDOW_MS);
+    SessionState state = stateOf(session);
+    synchronized (state) {
+      long nowMs = nextServerMs(state);
+      state.mobilityTransition =
+          transition == null ? MovementConsistencyValidator.Transition.NONE : transition;
+      state.mobilityAuthority = authority == null ? DEFAULT_AUTHORITY : authority;
+      state.mobilityExpiresAtMs = nowMs + boundedMs;
+    }
+  }
+
+  public static void clearMobilityWindow(Session session) {
+    if (session == null) {
+      return;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state == null) {
+      return;
+    }
+    synchronized (state) {
+      clearMobilityState(state);
+    }
+  }
+
+  private static void clearMobilityState(SessionState state) {
+    state.mobilityTransition = MovementConsistencyValidator.Transition.NONE;
+    state.mobilityAuthority = null;
+    state.mobilityExpiresAtMs = 0L;
   }
 
   public static void clear(Session session) {
-    STATES.remove(sessionKey(session));
+    SessionState removed = STATES.remove(sessionKey(session));
+    if (removed == null) {
+      return;
+    }
+    ObservationStream stream;
+    int observations;
+    boolean reviewed;
+    synchronized (removed) {
+      stream = removed.telemetry;
+      removed.telemetry = null;
+      if (stream == null) {
+        return;
+      }
+      observations = stream.monitor().observations();
+      reviewed = stream.monitor().review();
+    }
+    if (observations <= 0) {
+      return;
+    }
+    long nowMs = System.currentTimeMillis();
+    if (reviewed) {
+      archiveReviewedMonitor(stream.monitor().snapshot(), nowMs);
+    }
+    if (observations < SequentialMonitor.HORIZON) {
+      retainAccountTelemetry(telemetryAccountKey(session), stream, nowMs);
+    }
+  }
+
+  public static void clearArchivedTelemetry() {
+    synchronized (ARCHIVED_REVIEW_MONITORS) {
+      ARCHIVED_REVIEW_MONITORS.clear();
+    }
   }
 
   public static void bindCaptchaIssuer(Database db, Consumer<Session> issuer) {
@@ -122,6 +384,82 @@ public final class FairPlayReportBridge {
     return state == null ? Signal.OK : state.lastSignal;
   }
 
+  public static Signal lastMovementSignal(Session session) {
+    SessionState state = STATES.get(sessionKey(session));
+    return state == null ? Signal.OK : state.lastMovementSignal;
+  }
+
+  public static boolean hasActiveMovementViolation(Session session, long nowMs, long cooldownMs) {
+    if (session == null) {
+      return false;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state == null) {
+      return false;
+    }
+    if (isMovementViolationSignal(state.lastMovementSignal)) {
+      return true;
+    }
+    long violatedMs = state.lastMovementViolationMs;
+    return cooldownMs > 0L && violatedMs > 0L && (nowMs - violatedMs) < cooldownMs;
+  }
+
+  private static boolean isMovementViolationSignal(Signal signal) {
+    if (signal == null || signal.allowedEvent()) {
+      return false;
+    }
+    Signal.Kind kind = signal.kind();
+    return kind == Signal.Kind.DISCONTINUITY
+        || kind == Signal.Kind.SPEED
+        || kind == Signal.Kind.GEOMETRY
+        || kind == Signal.Kind.FLIGHT
+        || kind == Signal.Kind.CLOCK;
+  }
+
+  public static int telemetryObservations(Session session) {
+    if (session == null) {
+      return 0;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state == null) {
+      return 0;
+    }
+    synchronized (state) {
+      return state.telemetry == null ? 0 : state.telemetry.monitor().observations();
+    }
+  }
+
+  public static long telemetryAnomalyCount(Session session) {
+    if (session == null) {
+      return 0L;
+    }
+    SessionState state = STATES.get(sessionKey(session));
+    if (state == null) {
+      return 0L;
+    }
+    synchronized (state) {
+      return state.telemetryAnomalyCount;
+    }
+  }
+
+  public static Signal lastCharacterCurrencySignal(Database db, long characterId) {
+    if (characterId <= 0L) {
+      return Signal.OK;
+    }
+    Session online = FairPlayBanStore.findOnlineSession(db, characterId);
+    if (online != null) {
+      return lastSignal(online);
+    }
+    if (db == null) {
+      return Signal.OK;
+    }
+    synchronized (CHAR_ECONOMY_LOCK) {
+      ConcurrentHashMap<Long, CharacterEconomyState> byChar = CHARACTER_ECONOMY_STATES.get(db);
+      CharacterEconomyState state = byChar == null ? null : byChar.get(characterId);
+      return state == null ? Signal.OK : state.lastSignal;
+    }
+  }
+
   public static boolean isWithinBounds(float[] pos) {
     if (!validPosition(pos)) {
       return false;
@@ -133,6 +471,7 @@ public final class FairPlayReportBridge {
     if (session == null) {
       return Signal.OK;
     }
+    Signal bad = null;
     try {
       double distance = 1.0;
       float[] current = session.scenePosition();
@@ -142,14 +481,18 @@ public final class FairPlayReportBridge {
                 (double) pos[0] - current[0],
                 Math.hypot((double) pos[1] - current[1], (double) pos[2] - current[2]));
       }
-      Signal bad = Signal.issue(Signal.Kind.DISCONTINUITY, 85, Math.max(1.0, distance), 0);
+      bad = Signal.issue(Signal.Kind.DISCONTINUITY, 85, Math.max(1.0, distance), 0);
       SessionState state = stateOf(session);
-      state.lastSignal = bad;
+      synchronized (state) {
+        state.lastSignal = bad;
+        state.lastMovementSignal = bad;
+        state.lastMovementViolationMs = nextServerMs(state);
+      }
       recordSignal(db, session, state, bad);
       return bad;
     } catch (Exception ex) {
       log.warn("[fairplay] unauthorized rebirth record failed: {}", ex.getMessage());
-      return Signal.OK;
+      return bad != null ? bad : Signal.OK;
     }
   }
 
@@ -157,15 +500,19 @@ public final class FairPlayReportBridge {
     if (session == null) {
       return Signal.OK;
     }
+    Signal bad = Signal.issue(Signal.Kind.GEOMETRY, 85, 1, 0);
     try {
-      Signal bad = Signal.issue(Signal.Kind.GEOMETRY, 85, 1, 0);
       SessionState state = stateOf(session);
-      state.lastSignal = bad;
+      synchronized (state) {
+        state.lastSignal = bad;
+        state.lastMovementSignal = bad;
+        state.lastMovementViolationMs = nextServerMs(state);
+      }
       recordSignal(db, session, state, bad);
       return bad;
     } catch (Exception ex) {
       log.warn("[fairplay] geometry violation record failed: {}", ex.getMessage());
-      return Signal.OK;
+      return bad;
     }
   }
 
@@ -180,6 +527,9 @@ public final class FairPlayReportBridge {
         long nowMs = nextServerMs(state);
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
         state.lastGroundedY = vec.y();
+        state.continuousSlopeGainY = 0.0;
+        state.healWindow.clear();
+        state.mpWindow.clear();
         validator.observe(
             nowMs,
             state.lastClientMs,
@@ -187,6 +537,11 @@ public final class FairPlayReportBridge {
             vec.y(),
             DEFAULT_AUTHORITY,
             MovementConsistencyValidator.Transition.WARP);
+        if (state.telemetry != null) {
+          resyncTelemetryState(state, vec, Math.max(1L, nowMs) * 1_000_000L);
+        }
+        state.lastMovementSignal = Signal.OK;
+        state.lastMovementViolationMs = 0L;
       }
     } catch (Exception ex) {
       log.warn("[fairplay] warp baseline sync failed: {}", ex.getMessage());
@@ -197,12 +552,12 @@ public final class FairPlayReportBridge {
     if (session == null) {
       return Signal.OK;
     }
+    Signal signal = null;
     try {
       if (!validPosition(pos)) {
         return recordGeometryViolation(db, session);
       }
       SessionState state = stateOf(session);
-      Signal signal;
       synchronized (state) {
         MovementConsistencyValidator validator = movementOf(state, session);
         long nowMs = nextServerMs(state);
@@ -210,27 +565,41 @@ public final class FairPlayReportBridge {
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
         Vec prevAccepted = validator.lastAccepted();
         double ground = Double.isNaN(state.lastGroundedY) ? vec.y() : state.lastGroundedY;
-        signal =
-            validator.observe(
-                nowMs,
-                clientMs,
-                vec,
-                ground,
-                DEFAULT_AUTHORITY,
-                MovementConsistencyValidator.Transition.NONE);
+        MovementConsistencyValidator.Authority authority = resolveAuthority(state, nowMs);
+        MovementConsistencyValidator.Transition transition = resolveTransition(state, nowMs);
+        signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
+        if (signal.allowedEvent()
+            && state.continuousSlopeGainY >= MAX_CONTINUOUS_SLOPE_GAIN_Y
+            && vec.y() - ground > MAX_UNSUPPORTED_AIR_HEIGHT) {
+          signal =
+              Signal.issue(
+                  Signal.Kind.FLIGHT, 60, vec.y(), ground + MAX_UNSUPPORTED_AIR_HEIGHT);
+        }
         if (signal.allowedEvent()) {
           if (clientMs >= state.lastClientMs
               || MovementConsistencyValidator.isU32Wrap(state.lastClientMs, clientMs)) {
             state.lastClientMs = clientMs;
           }
-          updateGroundedY(state, prevAccepted, vec, ground);
+          if (transition == MovementConsistencyValidator.Transition.BLINK) {
+            state.lastGroundedY = vec.y();
+          } else {
+            updateGroundedY(state, prevAccepted, vec, ground);
+          }
         } else {
           state.highRisk = true;
         }
         if (telemetrySamplingEnabled() || state.highRisk) {
-          samplePositionTelemetry(state, vec, nowMs);
+          Signal telemetrySignal = samplePositionTelemetry(session, state, vec, nowMs);
+          if (!telemetrySignal.allowedEvent() && signal.allowedEvent()) {
+            signal = telemetrySignal;
+            state.highRisk = true;
+          }
         }
         state.lastSignal = signal;
+        state.lastMovementSignal = signal;
+        if (isMovementViolationSignal(signal)) {
+          state.lastMovementViolationMs = nowMs;
+        }
       }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
@@ -238,7 +607,7 @@ public final class FairPlayReportBridge {
       return signal;
     } catch (Exception ex) {
       log.warn("[fairplay] position check failed: {}", ex.getMessage());
-      return Signal.OK;
+      return signal != null ? signal : Signal.OK;
     }
   }
 
@@ -247,17 +616,21 @@ public final class FairPlayReportBridge {
     if (session == null || serial != (session.playerSerial() & 0xFFFFFFFFL)) {
       return Signal.OK;
     }
+    Signal signal = null;
     try {
-      Signal signal = evaluateHeal(session, deltaHp, dead);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        signal = evaluateHeal(session, state, nowMs, deltaHp, dead);
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
       return signal;
     } catch (Exception ex) {
       log.warn("[fairplay] heal check failed: {}", ex.getMessage());
-      return Signal.OK;
+      return signal != null ? signal : Signal.OK;
     }
   }
 
@@ -265,17 +638,21 @@ public final class FairPlayReportBridge {
     if (session == null || serial != session.playerSerial() || deltaMp <= 0) {
       return Signal.OK;
     }
+    Signal signal = null;
     try {
-      Signal signal = evaluateMp(session, deltaMp);
       SessionState state = stateOf(session);
-      state.lastSignal = signal;
+      synchronized (state) {
+        long nowMs = nextServerMs(state);
+        signal = evaluateMp(session, state, nowMs, deltaMp);
+        state.lastSignal = signal;
+      }
       if (!signal.allowedEvent()) {
         recordSignal(db, session, state, signal);
       }
       return signal;
     } catch (Exception ex) {
       log.warn("[fairplay] mp check failed: {}", ex.getMessage());
-      return Signal.OK;
+      return signal != null ? signal : Signal.OK;
     }
   }
 
@@ -284,9 +661,9 @@ public final class FairPlayReportBridge {
     if (session == null) {
       return Signal.OK;
     }
+    Signal signal = null;
     try {
       SessionState state = stateOf(session);
-      Signal signal;
       synchronized (state) {
         long nowMs = nextServerMs(state);
         long safeCooldown = Math.max(0L, cooldownMs);
@@ -294,7 +671,8 @@ public final class FairPlayReportBridge {
         if (safeCost > state.combat.energy()) {
           state.combat.replenishEnergy(INITIAL_CAST_ENERGY);
         }
-        signal = state.combat.cast(skillHash, nowMs, safeCooldown, safeCost);
+        long jitterMs = resolveCooldownJitterMs(safeCooldown);
+        signal = state.combat.cast(skillHash, nowMs, safeCooldown, safeCost, jitterMs);
         state.lastSignal = signal;
       }
       if (!signal.allowedEvent()) {
@@ -303,14 +681,33 @@ public final class FairPlayReportBridge {
       return signal;
     } catch (Exception ex) {
       log.warn("[fairplay] skill cast check failed: {}", ex.getMessage());
-      return Signal.OK;
+      return signal != null ? signal : Signal.OK;
     }
   }
 
+  private static long resolveCooldownJitterMs(long cooldownMs) {
+    if (cooldownMs <= 0L) {
+      return 0L;
+    }
+    long configured = DEFAULT_COOLDOWN_JITTER_MS;
+    String raw = System.getProperty(COOLDOWN_JITTER_PROP);
+    if (raw != null && !raw.isBlank()) {
+      try {
+        configured = Long.parseLong(raw.trim());
+      } catch (NumberFormatException ignored) {
+        configured = DEFAULT_COOLDOWN_JITTER_MS;
+      }
+    }
+    return Math.min(Math.max(0L, configured), cooldownMs / 4L);
+  }
+
   /**
-   * Read-only protocol frequency/sequence/phase observation hook backed by
-   * {@link EconomyAndProtocolValidator#message}. Non-OK signals are routed to the account-level
-   * {@link FairPlayRiskRegistry} and recorded without blocking or mutating business state.
+   * Read-only protocol PHASE/RATE observation hook backed by
+   * {@link EconomyAndProtocolValidator#message} using a server-incremented monotonic sequence.
+   * Because the sequence is server-assigned, this overload validates scene/payload bounds
+   * ({@code PHASE}) and frequency ({@code RATE}) only; call the 8-argument overload with a
+   * client-supplied sequence number whenever replay/out-of-order {@code SEQUENCE} checks are
+   * required.
    */
   public static Signal checkProtocolMessage(
       Database db,
@@ -322,16 +719,33 @@ public final class FairPlayReportBridge {
     if (session == null) {
       return Signal.OK;
     }
-    SessionState state = stateOf(session);
-    long atMs;
-    long serial;
-    synchronized (state) {
-      atMs = nextServerMs(state);
-      serial = ++state.protocolMessageSeq;
+    try {
+      SessionState state = stateOf(session);
+      Signal signal;
+      synchronized (state) {
+        long atMs = nextServerMs(state);
+        long serial = ++state.protocolMessageSeq;
+        signal = state.protocolPhaseRate.message(atMs, serial, actual, required, value, maximum);
+        state.lastSignal = signal;
+        if (!signal.allowedEvent()) {
+          state.highRisk = true;
+        }
+      }
+      if (!signal.allowedEvent()) {
+        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+      }
+      return signal;
+    } catch (Exception ex) {
+      log.warn("[fairplay] protocol phase/rate check failed: {}", ex.getMessage());
+      return Signal.OK;
     }
-    return checkProtocolMessage(db, session, atMs, serial, actual, required, value, maximum);
   }
 
+  /**
+   * Read-only protocol PHASE/SEQUENCE/RATE observation hook using a caller/client-supplied
+   * monotonic {@code serial}. Non-OK signals are routed to {@link FairPlayRiskRegistry} without
+   * blocking or mutating business state.
+   */
   public static Signal checkProtocolMessage(
       Database db,
       Session session,
@@ -344,9 +758,9 @@ public final class FairPlayReportBridge {
     if (session == null) {
       return Signal.OK;
     }
+    Signal signal = null;
     try {
       SessionState state = stateOf(session);
-      Signal signal;
       synchronized (state) {
         signal = state.economy.message(atMs, serial, actual, required, value, maximum);
         state.lastSignal = signal;
@@ -360,7 +774,7 @@ public final class FairPlayReportBridge {
       return signal;
     } catch (Exception ex) {
       log.warn("[fairplay] protocol message check failed: {}", ex.getMessage());
-      return Signal.OK;
+      return signal != null ? signal : Signal.OK;
     }
   }
 
@@ -397,9 +811,9 @@ public final class FairPlayReportBridge {
     if (session == null) {
       return Signal.OK;
     }
+    Signal signal = null;
     try {
       SessionState state = stateOf(session);
-      Signal signal;
       synchronized (state) {
         signal = state.economy.currency(atMs, source, before, delta, after);
         state.lastSignal = signal;
@@ -413,14 +827,60 @@ public final class FairPlayReportBridge {
       return signal;
     } catch (Exception ex) {
       log.warn("[fairplay] currency audit failed: {}", ex.getMessage());
-      return Signal.OK;
+      return signal != null ? signal : Signal.OK;
     }
   }
 
   /**
+   * Post-commit, read-only currency consistency observation hook keyed by {@code characterId}.
+   * Reuses the active online {@link Session} validator when bound in {@link FairPlayBanStore},
+   * or falls back to a lightweight per-character validator for offline settlements.
+   */
+  public static Signal auditCurrencyDelta(
+      Database db,
+      long characterId,
+      EconomyAndProtocolValidator.Source source,
+      long before,
+      long delta,
+      long after) {
+    if (characterId <= 0L) {
+      return Signal.OK;
+    }
+    Session online = FairPlayBanStore.findOnlineSession(db, characterId);
+    if (online != null) {
+      return auditCurrencyDelta(db, online, source, before, delta, after);
+    }
+    try {
+      CharacterEconomyState charState = characterEconomyState(db, characterId);
+      Signal signal;
+      synchronized (charState) {
+        long now = Math.max(0L, System.currentTimeMillis());
+        charState.lastServerMs = Math.max(charState.lastServerMs, now);
+        signal = charState.economy.currency(charState.lastServerMs, source, before, delta, after);
+        charState.lastSignal = signal;
+      }
+      if (!signal.allowedEvent()) {
+        recordReadOnlyRiskSignal(db, null, null, characterId, "", signal);
+      }
+      return signal;
+    } catch (Exception ex) {
+      log.warn("[fairplay] offline currency audit failed charId={}: {}", characterId, ex.getMessage());
+      return Signal.OK;
+    }
+  }
+
+  private static CharacterEconomyState characterEconomyState(Database db, long characterId) {
+    ConcurrentHashMap<Long, CharacterEconomyState> byChar;
+    synchronized (CHAR_ECONOMY_LOCK) {
+      byChar = CHARACTER_ECONOMY_STATES.computeIfAbsent(db, unused -> new ConcurrentHashMap<>());
+    }
+    return byChar.computeIfAbsent(characterId, unused -> new CharacterEconomyState());
+  }
+
+  /**
    * Read-only inventory OID collision audit backed by {@link EconomyAndProtocolValidator#inventory}.
-   * Queries {@code character_inventory} without mutating any rows and logs any duplicate OID
-   * signals to {@link FairPlayRiskRegistry} and read-only audit evidence.
+   * Queries {@code character_inventory} plus held {@code MAIL} and {@code ESCROW} containers when
+   * {@code other} is empty, without mutating any rows.
    */
   public static List<EconomyAndProtocolValidator.Collision> auditInventorySnapshot(Database db) {
     return auditInventorySnapshot(db, null, List.of());
@@ -436,31 +896,137 @@ public final class FairPlayReportBridge {
     if (db == null) {
       return List.of();
     }
-    Collection<EconomyAndProtocolValidator.Entry> extra = other == null ? List.of() : other;
-    try (Connection conn = db.open()) {
-      List<EconomyAndProtocolValidator.Collision> collisions =
-          EconomyAndProtocolValidator.inventory(conn, extra);
-      if (collisions.isEmpty()) {
-        return List.of();
-      }
-      SessionState state = session == null ? null : stateOf(session);
-      for (EconomyAndProtocolValidator.Collision collision : collisions) {
-        Signal signal = collision.signal();
-        long owner =
-            session != null && session.characterId() > 0
-                ? session.characterId()
-                : collision.first().owner();
-        String account = session != null ? accountOf(session) : "";
-        if (state != null) {
-          state.lastSignal = signal;
-          state.highRisk = true;
-        }
-        recordReadOnlyRiskSignal(db, session, state, owner, account, signal);
-      }
-      return collisions;
-    } catch (Exception ex) {
-      log.debug("[fairplay] inventory snapshot audit skipped: {}", ex.getMessage());
+    if (session != null && session.characterId() <= 0) {
+      log.warn(
+          "[fairplay] inventory snapshot audit skipped for session {} without bound characterId={}",
+          sessionKey(session),
+          session.characterId());
       return List.of();
+    }
+    try (Connection conn = db.open()) {
+      Collection<EconomyAndProtocolValidator.Entry> extra =
+          (other == null || other.isEmpty()) ? loadHeldContainerEntries(conn) : other;
+      if (session != null) {
+        return auditCharacterInventory(db, conn, session, extra);
+      }
+      return auditGlobalInventory(db, conn, extra);
+    } catch (Exception ex) {
+      String scope = session == null ? "global" : "characterId=" + session.characterId();
+      log.warn("[fairplay] inventory snapshot audit failed (scope={}): {}", scope, ex.getMessage());
+      return List.of();
+    }
+  }
+
+  private static List<EconomyAndProtocolValidator.Collision> auditCharacterInventory(
+      Database db,
+      Connection conn,
+      Session session,
+      Collection<EconomyAndProtocolValidator.Entry> extra)
+      throws Exception {
+    long targetCharId = session.characterId();
+    List<EconomyAndProtocolValidator.Collision> collisions =
+        EconomyAndProtocolValidator.inventoryForCharacter(conn, targetCharId, extra);
+    if (collisions.isEmpty()) {
+      return List.of();
+    }
+    SessionState state = stateOf(session);
+    String account = accountOf(session);
+    List<EconomyAndProtocolValidator.Collision> matched = new ArrayList<>(collisions.size());
+    for (EconomyAndProtocolValidator.Collision collision : collisions) {
+      if (collision.first().owner() != targetCharId && collision.second().owner() != targetCharId) {
+        continue;
+      }
+      Signal signal = collision.signal();
+      state.lastSignal = signal;
+      state.highRisk = true;
+      recordReadOnlyRiskSignal(db, session, state, targetCharId, account, signal);
+      matched.add(collision);
+    }
+    return List.copyOf(matched);
+  }
+
+  private static List<EconomyAndProtocolValidator.Collision> auditGlobalInventory(
+      Database db, Connection conn, Collection<EconomyAndProtocolValidator.Entry> extra)
+      throws Exception {
+    List<EconomyAndProtocolValidator.Collision> collisions =
+        EconomyAndProtocolValidator.inventory(conn, extra);
+    if (collisions.isEmpty()) {
+      return List.of();
+    }
+    for (EconomyAndProtocolValidator.Collision collision : collisions) {
+      Signal signal = collision.signal();
+      long firstOwner = collision.first().owner();
+      long secondOwner = collision.second().owner();
+      recordReadOnlyRiskSignal(db, null, null, firstOwner, "", signal);
+      if (secondOwner != firstOwner) {
+        recordReadOnlyRiskSignal(db, null, null, secondOwner, "", signal);
+      }
+    }
+    return collisions;
+  }
+
+  public record TelemetryAuditSnapshot(
+      ReviewFamily.Report report,
+      int totalActiveStreams,
+      int truncatedStreams,
+      int truncatedPriorityStreams,
+      long totalDroppedFrames,
+      long totalExtremeJumpRejections) {}
+
+  private static List<EconomyAndProtocolValidator.Entry> loadHeldContainerEntries(Connection conn)
+      throws SQLException {
+    List<EconomyAndProtocolValidator.Entry> entries = new ArrayList<>();
+    if (tableExists(conn, "mail_attachments") && tableExists(conn, "track2_mail")) {
+      try (PreparedStatement stmt =
+              conn.prepareStatement(
+                  "SELECT a.attach_id, m.owner, a.item_uid "
+                      + "FROM mail_attachments a JOIN track2_mail m ON m.id = a.mail_id "
+                      + "WHERE a.state='HELD' AND a.item_uid <> 0");
+          ResultSet rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          long rowId = rs.getLong(1);
+          long owner = rs.getLong(2);
+          long itemUid = rs.getLong(3);
+          if (owner > 0L && itemUid != 0L) {
+            entries.add(
+                new EconomyAndProtocolValidator.Entry(
+                    itemUid,
+                    new EconomyAndProtocolValidator.Position(
+                        owner, EconomyAndProtocolValidator.Container.MAIL, rowId)));
+          }
+        }
+      }
+    }
+    if (tableExists(conn, "trade_escrow_items")) {
+      try (PreparedStatement stmt =
+              conn.prepareStatement(
+                  "SELECT escrow_id, owner_id, item_uid "
+                      + "FROM trade_escrow_items WHERE state='HELD' AND item_uid <> 0");
+          ResultSet rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          long rowId = rs.getLong(1);
+          long owner = rs.getLong(2);
+          long itemUid = rs.getLong(3);
+          if (owner > 0L && itemUid != 0L) {
+            entries.add(
+                new EconomyAndProtocolValidator.Entry(
+                    itemUid,
+                    new EconomyAndProtocolValidator.Position(
+                        owner, EconomyAndProtocolValidator.Container.ESCROW, rowId)));
+          }
+        }
+      }
+    }
+    return entries;
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    try (PreparedStatement stmt =
+        conn.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")) {
+      stmt.setString(1, tableName);
+      try (ResultSet rs = stmt.executeQuery()) {
+        return rs.next();
+      }
     }
   }
 
@@ -475,16 +1041,43 @@ public final class FairPlayReportBridge {
     }
     try {
       SessionState state = stateOf(session);
+      Signal anomalySignal = null;
+      Optional<MotionFilter.Innovation> result = Optional.empty();
       synchronized (state) {
-        if (state.telemetry == null
-            || state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
-          long epochNanos = Math.max(0L, frame.eventNanos() - 16_666_667L);
+        long nowMs = System.currentTimeMillis();
+        long epochNanos = Math.max(0L, frame.eventNanos() - 16_666_667L);
+        if (state.telemetry == null) {
+          ObservationStream retained = takeAccountTelemetry(session, nowMs);
+          if (retained != null) {
+            retained.resyncFilter(frame.measured(), Vec.ZERO, epochNanos);
+            state.telemetry = retained;
+          } else {
+            state.telemetry =
+                new ObservationStream(
+                    defaultCalibration(), TELEMETRY_DYNAMICS, frame.measured(), Vec.ZERO, epochNanos);
+          }
+        } else if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
+          if (state.telemetry.monitor().review()) {
+            state.highRisk = true;
+          }
+          archiveReviewedMonitor(state.telemetry.monitor().snapshot(), nowMs);
           state.telemetry =
               new ObservationStream(
                   defaultCalibration(), TELEMETRY_DYNAMICS, frame.measured(), Vec.ZERO, epochNanos);
         }
-        return state.telemetry.add(frame, sample);
+        try {
+          result = state.telemetry.add(frame, sample);
+        } catch (ArithmeticException ex) {
+          recordExtremeMotion(
+              state, sample.interval(), sample.damageRate(), sample.goldRate(), ex);
+          handleExtremeMotionException(state, frame.measured(), frame.eventNanos(), ex);
+          anomalySignal = recordTelemetryArithmeticAnomaly(state, ex);
+        }
       }
+      if (anomalySignal != null) {
+        recordSignal(null, session, state, anomalySignal);
+      }
+      return result;
     } catch (Exception ex) {
       log.debug("[fairplay] telemetry sample skipped: {}", ex.getMessage());
       return Optional.empty();
@@ -493,27 +1086,137 @@ public final class FairPlayReportBridge {
 
   /**
    * Identity-free aggregate telemetry review over currently active sampled session streams via
-   * {@link FairPlayEnforcementEngine#reviewTelemetry(List)}.
+   * immutable {@link SequentialMonitor.Trace} snapshots captured under each session's lock via
+   * {@link FairPlayEnforcementEngine#reviewTelemetryTraces(List)}.
    */
   public static ReviewFamily.Report reviewActiveTelemetry() {
-    List<SequentialMonitor> monitors = new ArrayList<>();
+    return reviewActiveTelemetryDetailed().report();
+  }
+
+  /**
+   * Captures immutable per-session {@link SequentialMonitor.Trace} snapshots under each session
+   * lock (including retained/archived streams), prioritizes high-risk/review-flagged streams when
+   * exceeding {@link SequentialMonitor#MAX_PLAYERS}, and returns the BH/BY report with truncation
+   * and drop metrics.
+   */
+  public static TelemetryAuditSnapshot reviewActiveTelemetryDetailed() {
+    long nowMs = System.currentTimeMillis();
+    Set<SequentialMonitor> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+    List<List<SequentialMonitor.Trace>> priorityTraces = new ArrayList<>();
+    List<List<SequentialMonitor.Trace>> regularTraces = new ArrayList<>();
+    long totalDroppedFrames = 0L;
+    long totalExtremeJumpRejections = 0L;
     for (SessionState state : STATES.values()) {
       synchronized (state) {
-        if (state.telemetry != null && state.telemetry.monitor().observations() > 0) {
-          monitors.add(state.telemetry.monitor());
-          if (monitors.size() >= SequentialMonitor.MAX_PLAYERS) {
-            break;
+        totalExtremeJumpRejections += state.telemetryExtremeJumps;
+        if (state.telemetry != null) {
+          totalDroppedFrames += state.telemetry.droppedFrames();
+          SequentialMonitor monitor = state.telemetry.monitor();
+          if (monitor.observations() > 0 && seen.add(monitor)) {
+            boolean priority = state.highRisk || monitor.review();
+            (priority ? priorityTraces : regularTraces).add(monitor.snapshot().traces());
           }
         }
       }
     }
-    if (monitors.isEmpty()) {
-      return new ReviewFamily.Report(0, 0, 0, 0, 0, 0);
+    collectRetainedMonitorSnapshots(nowMs, seen, priorityTraces, regularTraces);
+    collectArchivedMonitorSnapshots(nowMs, seen, priorityTraces);
+    int totalActiveStreams = priorityTraces.size() + regularTraces.size();
+    if (totalActiveStreams == 0) {
+      ReviewFamily.Report emptyReport = new ReviewFamily.Report(0, 0, 0, 0, 0, 0);
+      logTelemetryAuditSummary(
+          emptyReport, 0, 0, 0, 0, totalDroppedFrames, totalExtremeJumpRejections);
+      return new TelemetryAuditSnapshot(
+          emptyReport, 0, 0, 0, totalDroppedFrames, totalExtremeJumpRejections);
     }
-    return FairPlayEnforcementEngine.reviewTelemetry(monitors);
+    int priorityLimit = Math.min(priorityTraces.size(), SequentialMonitor.MAX_PLAYERS);
+    int regularLimit =
+        Math.min(regularTraces.size(), SequentialMonitor.MAX_PLAYERS - priorityLimit);
+    List<List<SequentialMonitor.Trace>> selected = new ArrayList<>(priorityLimit + regularLimit);
+    for (int i = 0; i < priorityLimit; i++) {
+      selected.add(priorityTraces.get(i));
+    }
+    for (int i = 0; i < regularLimit; i++) {
+      selected.add(regularTraces.get(i));
+    }
+    int truncatedStreams = totalActiveStreams - selected.size();
+    int truncatedPriorityStreams = priorityTraces.size() - priorityLimit;
+    ReviewFamily.Report report = FairPlayEnforcementEngine.reviewTelemetryTraces(selected);
+    logTelemetryAuditSummary(
+        report,
+        totalActiveStreams,
+        selected.size(),
+        truncatedStreams,
+        truncatedPriorityStreams,
+        totalDroppedFrames,
+        totalExtremeJumpRejections);
+    return new TelemetryAuditSnapshot(
+        report,
+        totalActiveStreams,
+        truncatedStreams,
+        truncatedPriorityStreams,
+        totalDroppedFrames,
+        totalExtremeJumpRejections);
   }
 
-  private static Signal evaluateHeal(Session session, long deltaHp, boolean dead) {
+  private static void logTelemetryAuditSummary(
+      ReviewFamily.Report report,
+      int totalActiveStreams,
+      int sampledStreams,
+      int truncatedStreams,
+      int truncatedPriorityStreams,
+      long totalDroppedFrames,
+      long totalExtremeJumpRejections) {
+    if (truncatedStreams > 0) {
+      log.warn(
+          "[fairplay] telemetry audit truncated active streams: totalActive={}, sampled={},"
+              + " truncated={}, truncatedPriority={} (priority-biased sample, not full-population"
+              + " denominator)",
+          totalActiveStreams,
+          sampledStreams,
+          truncatedStreams,
+          truncatedPriorityStreams);
+    }
+    if (totalExtremeJumpRejections > 0L) {
+      log.warn(
+          "[fairplay] telemetry audit summary: activeStreams={}, reviewStreams={},"
+              + " droppedFrames={}, extremeJumpRejections={}",
+          totalActiveStreams,
+          report.reviewStreams(),
+          totalDroppedFrames,
+          totalExtremeJumpRejections);
+    } else if (totalDroppedFrames > 0L) {
+      log.info(
+          "[fairplay] telemetry audit summary: activeStreams={}, reviewStreams={},"
+              + " droppedFrames={}, extremeJumpRejections={}",
+          totalActiveStreams,
+          report.reviewStreams(),
+          totalDroppedFrames,
+          totalExtremeJumpRejections);
+    }
+  }
+
+  private static MonitorCandidate snapshotMonitorCandidate(SessionState state) {
+    synchronized (state) {
+      if (state.telemetry == null) {
+        return null;
+      }
+      SequentialMonitor monitor = state.telemetry.monitor();
+      if (monitor.observations() <= 0) {
+        return null;
+      }
+      double minP = 1.0;
+      int maxStat = Integer.MIN_VALUE;
+      for (SequentialMonitor.Trace trace : monitor.traces()) {
+        minP = Math.min(minP, trace.p());
+        maxStat = Math.max(maxStat, Math.max(trace.wald(), trace.page()));
+      }
+      return new MonitorCandidate(monitor, monitor.review(), minP, maxStat, state.highRisk);
+    }
+  }
+
+  private static Signal evaluateHeal(
+      Session session, SessionState state, long nowMs, long deltaHp, boolean dead) {
     if (dead || deltaHp <= 0L) {
       return CombatConsistencyValidator.health(0L, Math.max(1L, deltaHp), 0L, 0L, 0L, 0L, 0L);
     }
@@ -529,13 +1232,16 @@ public final class FairPlayReportBridge {
       return CombatConsistencyValidator.health(0L, deltaHp, 0L, 0L, 0L, 0L, 0L);
     }
     long maxAllowed = Math.max(1L, Math.round(maxHp * MAX_SINGLE_HEAL_RATIO));
-    long cur = Math.round(curHp);
-    long expected = Math.min(Math.round(maxHp), cur + Math.min(deltaHp, maxAllowed));
-    long after = deltaHp > maxAllowed ? expected + (deltaHp - maxAllowed) : expected;
-    return CombatConsistencyValidator.health(expected, after, 0L, 0L, 0L, 0L, 0L);
+    if (deltaHp > maxAllowed) {
+      long cur = Math.round(curHp);
+      long expected = Math.min(Math.round(maxHp), cur + maxAllowed);
+      return CombatConsistencyValidator.health(
+          expected, expected + (deltaHp - maxAllowed), 0L, 0L, 0L, 0L, 0L);
+    }
+    return evaluateRecoveryWindow(state.healWindow, nowMs, deltaHp, maxHp, Signal.Kind.HP, 85);
   }
 
-  private static Signal evaluateMp(Session session, int deltaMp) {
+  private static Signal evaluateMp(Session session, SessionState state, long nowMs, int deltaMp) {
     double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
     double curMp = session.combatPlayerMp();
     if (!Double.isFinite(maxMp) || !Double.isFinite(curMp)) {
@@ -551,7 +1257,36 @@ public final class FairPlayReportBridge {
     if (deltaMp > maxAllowed) {
       return Signal.issue(Signal.Kind.RESOURCE, 65, deltaMp, maxAllowed);
     }
+    return evaluateRecoveryWindow(state.mpWindow, nowMs, deltaMp, maxMp, Signal.Kind.RESOURCE, 65);
+  }
+
+  private static Signal evaluateRecoveryWindow(
+      RecoveryWindow window,
+      long nowMs,
+      long delta,
+      double maxPool,
+      Signal.Kind kind,
+      int weight) {
+    window.prune(nowMs);
+    long burstCap = Math.max(1L, Math.round(maxPool * MAX_BURST_RECOVERY_RATIO));
+    long projectedBurst = saturatingAdd(window.burstSum(nowMs), delta);
+    if (projectedBurst > burstCap) {
+      return Signal.issue(kind, weight, projectedBurst, burstCap);
+    }
+    long longCap = Math.max(1L, Math.round(maxPool * MAX_LONG_RECOVERY_RATIO));
+    long projectedLong = saturatingAdd(window.longSum(), delta);
+    if (projectedLong > longCap) {
+      return Signal.issue(kind, weight, projectedLong, longCap);
+    }
+    window.record(nowMs, delta);
     return Signal.OK;
+  }
+
+  private static long saturatingAdd(long a, long b) {
+    if (a > Long.MAX_VALUE - b) {
+      return Long.MAX_VALUE;
+    }
+    return a + b;
   }
 
   private static void recordSignal(
@@ -559,40 +1294,93 @@ public final class FairPlayReportBridge {
     if (signal == null || signal.allowedEvent()) {
       return;
     }
-    state.highRisk = true;
-    long owner = ownerOf(session);
-    long nowMs;
-    synchronized (state) {
-      nowMs = nextDecisionMs(state);
+    try {
+      state.highRisk = true;
+      long owner = ownerOf(session);
+      long nowMs;
+      synchronized (state) {
+        nowMs = nextDecisionMs(state);
+      }
+      if (db == null) {
+        var decision =
+            new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard())
+                .assessMonotonic(owner, nowMs, signal);
+        SessionObservations.add(null, decision);
+        return;
+      }
+      var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
+      FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
+      FairPlayRiskRegistry.persist(db, session.account(), owner, engine);
+      boolean enforceBan =
+          Boolean.getBoolean("jfzr.p9.fairplayEnforce")
+              && ServerTuning.factor(db, "enforce") >= 0.5;
+      String remoteIp = extractRemoteIp(session);
+      enforceOrFallback(db, session, owner, decision, remoteIp, enforceBan);
+    } catch (Exception ex) {
+      long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
+      log.warn(
+          "[fairplay] signal recording error (count={}): {}", count, ex.getMessage());
     }
-    if (db == null) {
-      var decision =
-          new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard())
-              .assessMonotonic(owner, nowMs, signal);
-      SessionObservations.add(null, decision);
-      return;
-    }
-    var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
-    FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
-    boolean enforceBan =
-        Boolean.getBoolean("jfzr.p9.fairplayEnforce")
-            && ServerTuning.factor(db, "enforce") >= 0.5;
-    String remoteIp = extractRemoteIp(session);
+  }
+
+  private static void enforceOrFallback(
+      Database db,
+      Session session,
+      long owner,
+      FairPlayEnforcementEngine.Decision decision,
+      String remoteIp,
+      boolean enforceBan) {
     try {
       long banId =
           FairPlayBanStore.enforceDecision(
               db, null, decision, session.account(), remoteIp, enforceBan);
       if (banId > 0) {
-        session.revoke();
-        if (session.channel() != null) {
-          session.channel().close();
-        }
+        kickSession(session);
       } else {
         maybeIssueCaptcha(db, session, decision);
       }
     } catch (Exception failure) {
-      log.warn("[fairplay] report enforcement fallback to observation: {}", failure.getMessage());
+      long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
+      if (enforceBan && isKickGrade(decision.grade())) {
+        log.error(
+            "[fairplay] ban store write failed during {} enforcement (account={}, owner={}, count={}); enforcing fail-closed disconnect: {}",
+            decision.grade(),
+            accountOf(session),
+            owner,
+            count,
+            failure.getMessage(),
+            failure);
+        kickSession(session);
+      } else {
+        log.warn(
+            "[fairplay] report enforcement fallback to observation (count={}): {}",
+            count,
+            failure.getMessage());
+      }
       SessionObservations.add(db, decision);
+    }
+  }
+
+  private static void revokeAndClose(Session session) {
+    session.revoke();
+    if (session.channel() != null) {
+      session.channel().close();
+    }
+  }
+
+  private static boolean isKickGrade(FairPlayEnforcementEngine.Grade grade) {
+    return grade == FairPlayEnforcementEngine.Grade.QUARANTINE
+        || grade == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND;
+  }
+
+  private static void kickSession(Session session) {
+    session.revoke();
+    if (session.channel() != null) {
+      try {
+        session.channel().close();
+      } catch (Exception closeFailure) {
+        log.warn("[fairplay] session channel close failed: {}", closeFailure.getMessage());
+      }
     }
   }
 
@@ -617,32 +1405,43 @@ public final class FairPlayReportBridge {
     if (signal == null || signal.allowedEvent()) {
       return;
     }
-    long safeOwner = owner > 0 ? owner : 1L;
-    String safeAccount = account == null ? "" : account;
-    FairPlayEnforcementEngine.Decision decision;
-    if (db != null) {
-      var engine =
-          FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
-      decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
-      try {
-        FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
-      } catch (Exception failure) {
-        log.warn("[fairplay] read-only evidence fallback to observation: {}", failure.getMessage());
-        SessionObservations.add(db, decision);
+    try {
+      long safeOwner = owner > 0 ? owner : 1L;
+      String safeAccount = account == null ? "" : account;
+      FairPlayEnforcementEngine.Decision decision;
+      if (db != null) {
+        var engine =
+            FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
+        decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+        FairPlayRiskRegistry.persist(db, safeAccount, safeOwner, engine);
+        try {
+          FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
+        } catch (Exception failure) {
+          long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
+          log.warn(
+              "[fairplay] read-only evidence fallback to observation (count={}): {}",
+              count,
+              failure.getMessage());
+          SessionObservations.add(db, decision);
+        }
+        maybeIssueCaptcha(db, session, decision);
+        return;
       }
-      maybeIssueCaptcha(db, session, decision);
-      return;
-    }
-    if (state != null) {
-      synchronized (state) {
-        decision = state.scorer.assessMonotonic(safeOwner, nextDecisionMs(state), signal);
+      if (state != null) {
+        synchronized (state) {
+          decision = state.scorer.assessMonotonic(safeOwner, nextDecisionMs(state), signal);
+        }
+      } else {
+        decision =
+            new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard())
+                .assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
       }
-    } else {
-      decision =
-          new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard())
-              .assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+      SessionObservations.add(null, decision);
+    } catch (Exception ex) {
+      long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
+      log.warn(
+          "[fairplay] read-only signal recording error (count={}): {}", count, ex.getMessage());
     }
-    SessionObservations.add(null, decision);
   }
 
   private static void maybeIssueCaptcha(
@@ -664,32 +1463,297 @@ public final class FairPlayReportBridge {
     }
   }
 
-  private static void samplePositionTelemetry(SessionState state, Vec pos, long serverMs) {
+  private static Signal recordTelemetryArithmeticAnomaly(
+      SessionState state, ArithmeticException ex) {
+    state.telemetryAnomalyCount++;
+    state.highRisk = true;
+    Signal anomaly =
+        Signal.issue(Signal.Kind.DISCONTINUITY, 85, state.telemetryAnomalyCount, 0);
+    state.lastSignal = anomaly;
+    log.warn(
+        "[fairplay] position telemetry filter anomaly escalated to DISCONTINUITY (count={}): {}",
+        state.telemetryAnomalyCount,
+        ex.getMessage());
+    return anomaly;
+  }
+
+  private static Signal samplePositionTelemetry(
+      Session session, SessionState state, Vec pos, long serverMs) {
+    long nowMs = Math.max(1L, serverMs);
+    long nowNanos = nowMs * 1_000_000L;
+    long eventNanos = nowNanos;
+    long receiptNanos = nowNanos;
     try {
-      long nowNanos = Math.max(1L, serverMs) * 1_000_000L;
-      if (state.telemetry == null
-          || state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON
-          || (state.telemetryLastEventNanos > 0
-              && (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L)) {
-        state.telemetry =
-            new ObservationStream(
-                defaultCalibration(), TELEMETRY_DYNAMICS, pos, Vec.ZERO, Math.max(0L, nowNanos - 16_666_667L));
-        state.telemetrySeq = 0L;
-        state.telemetryLastEventNanos = Math.max(0L, nowNanos - 16_666_667L);
-        state.telemetryLastReceiptNanos = state.telemetryLastEventNanos;
+      Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
+      if (state.telemetry == null) {
+        ObservationStream retained = takeAccountTelemetry(session, nowMs);
+        if (retained != null) {
+          state.telemetry = retained;
+          resyncTelemetryState(state, scaledPos, nowNanos);
+          return Signal.OK;
+        }
+        startNewTelemetryEpoch(state, scaledPos, nowNanos);
+      } else if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
+        if (state.telemetry.monitor().review()) {
+          state.highRisk = true;
+        }
+        archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
+        startNewTelemetryEpoch(state, scaledPos, nowNanos);
+      } else if (state.telemetryLastEventNanos <= 0L
+          || (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L) {
+        resyncTelemetryState(state, scaledPos, nowNanos);
+        return Signal.OK;
       }
-      long eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
-      long receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
+      eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
+      receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
       long seq = ++state.telemetrySeq;
       MotionFilter.Frame frame =
-          new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, pos, Vec.ZERO);
-      double intervalSec = Math.max(0.016, (eventNanos - state.telemetryLastEventNanos) * 1e-9);
-      state.telemetry.add(frame, new ObservationStream.Window(intervalSec, 0.0, 0.0));
+          new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, scaledPos, Vec.ZERO);
+      state.telemetry.observeMotionOnly(frame);
       state.telemetryLastEventNanos = eventNanos;
       state.telemetryLastReceiptNanos = receiptNanos;
-    } catch (Exception ex) {
-      log.debug("[fairplay] position telemetry sampling skipped: {}", ex.getMessage());
+      return Signal.OK;
+    } catch (ArithmeticException ex) {
+      double intervalSec = Math.max(0.016, (eventNanos - state.telemetryLastEventNanos) * 1e-9);
+      state.telemetryLastEventNanos = Math.max(state.telemetryLastEventNanos, eventNanos);
+      state.telemetryLastReceiptNanos = Math.max(state.telemetryLastReceiptNanos, receiptNanos);
+      recordExtremeMotion(state, intervalSec, 0.0, 0.0, ex);
+      return recordTelemetryArithmeticAnomaly(state, ex);
+    } catch (IllegalArgumentException ex) {
+      state.telemetryAnomalyCount++;
+      state.telemetryLastEventNanos = Math.max(state.telemetryLastEventNanos, eventNanos);
+      state.telemetryLastReceiptNanos = Math.max(state.telemetryLastReceiptNanos, receiptNanos);
+      log.warn(
+          "[fairplay] position telemetry anomaly (count={}): {}",
+          state.telemetryAnomalyCount,
+          ex.getMessage());
+      return Signal.OK;
+    } catch (RuntimeException ex) {
+      state.telemetryAnomalyCount++;
+      log.warn(
+          "[fairplay] position telemetry sampling error (count={}): {}",
+          state.telemetryAnomalyCount,
+          ex.getMessage());
+      return Signal.OK;
     }
+  }
+
+  private static void startNewTelemetryEpoch(SessionState state, Vec pos, long nowNanos) {
+    long epochNanos = Math.max(0L, nowNanos - 16_666_667L);
+    state.telemetry =
+        new ObservationStream(
+            defaultCalibration(), TELEMETRY_DYNAMICS, pos, Vec.ZERO, epochNanos);
+    resetTelemetryCursor(state, epochNanos);
+  }
+
+  private static void resetTelemetryCursor(SessionState state, long epochNanos) {
+    state.telemetrySeq = 0L;
+    state.telemetryLastEventNanos = epochNanos;
+    state.telemetryLastReceiptNanos = epochNanos;
+  }
+
+  private static void resyncTelemetryState(SessionState state, Vec pos, long nowNanos) {
+    long epochNanos = Math.max(0L, nowNanos - 16_666_667L);
+    state.telemetry.resetMotionEpoch(pos, Vec.ZERO, epochNanos);
+    resetTelemetryCursor(state, epochNanos);
+  }
+
+  private static String telemetryAccountKey(Session session) {
+    if (session == null) {
+      return "session:anonymous";
+    }
+    String account = accountOf(session);
+    long characterId = session.characterId();
+    if (!account.isBlank() || characterId > 0L) {
+      return FairPlayRiskRegistry.identityKey(account, characterId);
+    }
+    return "session:" + sessionKey(session);
+  }
+
+  private static ObservationStream takeAccountTelemetry(Session session, long nowMs) {
+    String key = telemetryAccountKey(session);
+    synchronized (ACCOUNT_TELEMETRY) {
+      evictAccountTelemetryLocked(nowMs, false);
+      RetainedStream retained = ACCOUNT_TELEMETRY.remove(key);
+      if (retained == null || nowMs - retained.updatedAtMs > TELEMETRY_RETENTION_TTL_MS) {
+        return null;
+      }
+      if (retained.stream.monitor().observations() >= SequentialMonitor.HORIZON) {
+        return null;
+      }
+      return retained.stream;
+    }
+  }
+
+  private static void retainAccountTelemetry(String key, ObservationStream stream, long nowMs) {
+    synchronized (ACCOUNT_TELEMETRY) {
+      evictAccountTelemetryLocked(nowMs, true);
+      ACCOUNT_TELEMETRY.put(key, new RetainedStream(stream, nowMs));
+    }
+  }
+
+  private static void evictAccountTelemetryLocked(long nowMs, boolean makeRoom) {
+    var it = ACCOUNT_TELEMETRY.entrySet().iterator();
+    while (it.hasNext()) {
+      RetainedStream entry = it.next().getValue();
+      boolean expired = nowMs - entry.updatedAtMs > TELEMETRY_RETENTION_TTL_MS;
+      boolean overflow = makeRoom && ACCOUNT_TELEMETRY.size() >= TELEMETRY_RETENTION_MAX_ENTRIES;
+      if (expired || overflow) {
+        it.remove();
+      } else {
+        break;
+      }
+    }
+  }
+
+  private static void archiveReviewedMonitor(SequentialMonitor monitor, long nowMs) {
+    if (monitor == null || !monitor.review()) {
+      return;
+    }
+    long expiresAtMs = nowMs + TELEMETRY_RETENTION_TTL_MS;
+    synchronized (ARCHIVED_REVIEW_MONITORS) {
+      evictArchivedMonitorsLocked(nowMs, true);
+      ARCHIVED_REVIEW_MONITORS.remove(monitor);
+      ARCHIVED_REVIEW_MONITORS.put(monitor, new ArchivedMonitor(monitor, expiresAtMs));
+    }
+  }
+
+  private static void evictArchivedMonitorsLocked(long nowMs, boolean makeRoom) {
+    var it = ARCHIVED_REVIEW_MONITORS.entrySet().iterator();
+    while (it.hasNext()) {
+      ArchivedMonitor entry = it.next().getValue();
+      boolean expired = entry.expiresAtMs <= nowMs;
+      boolean overflow =
+          makeRoom && ARCHIVED_REVIEW_MONITORS.size() >= TELEMETRY_RETENTION_MAX_ENTRIES;
+      if (expired || overflow) {
+        it.remove();
+      } else {
+        break;
+      }
+    }
+  }
+
+  private static void collectActiveMonitorSnapshots(
+      Set<SequentialMonitor> seen,
+      List<List<SequentialMonitor.Trace>> reviewed,
+      List<List<SequentialMonitor.Trace>> normal) {
+    for (SessionState state : STATES.values()) {
+      synchronized (state) {
+        if (state.telemetry == null) {
+          continue;
+        }
+        SequentialMonitor monitor = state.telemetry.monitor();
+        if (monitor.observations() > 0 && seen.add(monitor)) {
+          (monitor.review() ? reviewed : normal).add(monitor.traces());
+        }
+      }
+    }
+  }
+
+  private static void collectRetainedMonitorSnapshots(
+      long nowMs,
+      Set<SequentialMonitor> seen,
+      List<List<SequentialMonitor.Trace>> reviewed,
+      List<List<SequentialMonitor.Trace>> normal) {
+    synchronized (ACCOUNT_TELEMETRY) {
+      evictAccountTelemetryLocked(nowMs, false);
+      for (RetainedStream retained : ACCOUNT_TELEMETRY.values()) {
+        SequentialMonitor monitor = retained.stream.monitor();
+        if (monitor.observations() > 0 && seen.add(monitor)) {
+          (monitor.review() ? reviewed : normal).add(monitor.traces());
+        }
+      }
+    }
+  }
+
+  private static void collectArchivedMonitorSnapshots(
+      long nowMs,
+      Set<SequentialMonitor> seen,
+      List<List<SequentialMonitor.Trace>> reviewed) {
+    synchronized (ARCHIVED_REVIEW_MONITORS) {
+      evictArchivedMonitorsLocked(nowMs, false);
+      for (ArchivedMonitor archived : ARCHIVED_REVIEW_MONITORS.values()) {
+        SequentialMonitor monitor = archived.monitor;
+        if (monitor.observations() > 0 && seen.add(monitor)) {
+          reviewed.add(monitor.traces());
+        }
+      }
+    }
+  }
+
+  private static MovementConsistencyValidator.Authority resolveAuthority(
+      SessionState state, long nowMs) {
+    if (state.mobilityExpiresAtMs <= 0L) {
+      return DEFAULT_AUTHORITY;
+    }
+    if (nowMs > state.mobilityExpiresAtMs) {
+      clearMobilityState(state);
+      return DEFAULT_AUTHORITY;
+    }
+    return state.mobilityAuthority == null ? DEFAULT_AUTHORITY : state.mobilityAuthority;
+  }
+
+  private static MovementConsistencyValidator.Transition resolveTransition(
+      SessionState state, long nowMs) {
+    if (state.mobilityExpiresAtMs <= 0L) {
+      return MovementConsistencyValidator.Transition.NONE;
+    }
+    if (nowMs > state.mobilityExpiresAtMs) {
+      clearMobilityState(state);
+      return MovementConsistencyValidator.Transition.NONE;
+    }
+    return state.mobilityTransition == null
+        ? MovementConsistencyValidator.Transition.NONE
+        : state.mobilityTransition;
+  }
+
+  private static void recordExtremeMotion(
+      SessionState state,
+      double intervalSec,
+      double damageRate,
+      double goldRate,
+      ArithmeticException ex) {
+    state.highRisk = true;
+    long count = ++state.telemetryExtremeJumps;
+    if (state.telemetry != null
+        && state.telemetry.monitor().observations() < SequentialMonitor.HORIZON) {
+      state.telemetry
+          .monitor()
+          .addExtremeMotion(defaultCalibration().profession(), intervalSec, damageRate, goldRate);
+    }
+    if (count == 1L || count == 10L || count % 50L == 0L) {
+      log.warn(
+          "[fairplay] extreme motion rejected by EKF (count={}): {}", count, ex.getMessage());
+    }
+  }
+
+  private static void resetTelemetryClock(SessionState state, long epochNanos) {
+    resetTelemetryCursor(state, epochNanos);
+  }
+
+  private static void archiveIfReviewed(SessionState state) {
+    if (state == null || state.telemetry == null || !state.telemetry.monitor().review()) {
+      return;
+    }
+    archiveReviewedMonitor(state.telemetry.monitor().snapshot(), System.currentTimeMillis());
+  }
+
+  private static void handleExtremeMotionException(
+      SessionState state, Vec pos, long nowNanos, ArithmeticException ex) {
+    log.debug("[fairplay] extreme motion telemetry anomaly recorded: {}", ex.getMessage());
+    if (state.telemetry == null) {
+      return;
+    }
+    long safeNowNanos = Math.max(0L, nowNanos);
+    if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
+      archiveIfReviewed(state);
+      long epochNanos = Math.max(0L, safeNowNanos - 16_666_667L);
+      state.telemetry =
+          new ObservationStream(defaultCalibration(), TELEMETRY_DYNAMICS, pos, Vec.ZERO, epochNanos);
+    }
+    state.telemetry.recordExtremeMotionTail();
+    state.telemetry.resetMotionEpoch(pos, Vec.ZERO, safeNowNanos);
+    resetTelemetryClock(state, safeNowNanos);
   }
 
   private static SplitCalibration defaultCalibration() {
@@ -700,10 +1764,12 @@ public final class FairPlayReportBridge {
     synchronized (FairPlayReportBridge.class) {
       if (defaultTelemetryCalibration == null) {
         SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("default");
+        int innerSpan = SplitCalibration.SIZE - 2 * SplitCalibration.TAIL_RANK + 1;
         for (int i = 0; i < SplitCalibration.SIZE; i++) {
           double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
           trainer.add(
-              new SplitCalibration.Reading(u * 10.0, 0.016 + u * 2.0, u * 5000.0, u * 1000.0));
+              new SplitCalibration.Reading(
+                  calibratedMotion(i), calibratedInterval(i), u * 5000.0, u * 1000.0));
         }
         defaultTelemetryCalibration = trainer.freeze();
       }
@@ -711,17 +1777,103 @@ public final class FairPlayReportBridge {
     }
   }
 
+  private static double calibratedMotion(int index) {
+    int lowIndex = SplitCalibration.TAIL_RANK - 1;
+    int highIndex = SplitCalibration.SIZE - SplitCalibration.TAIL_RANK;
+    if (index <= lowIndex) {
+      return 0.0;
+    }
+    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * 10.0;
+  }
+
+  private static double calibratedInterval(int index) {
+    int lowIndex = SplitCalibration.TAIL_RANK - 1;
+    int highIndex = SplitCalibration.SIZE - SplitCalibration.TAIL_RANK;
+    if (index < lowIndex) {
+      return 0.001 + (index / (double) lowIndex) * 0.015;
+    }
+    if (index <= highIndex) {
+      return 0.016 + ((index - lowIndex) / (double) (highIndex - lowIndex)) * (2.0 - 0.016);
+    }
+    return 2.0 + ((index - highIndex) / (double) (SplitCalibration.SIZE - 1 - highIndex)) * 0.5;
+  }
+
   private static String accountOf(Session session) {
     return session == null || session.account() == null ? "" : session.account();
   }
 
-  private static FairPlayEnforcementEngine.Policy policyFor(Database db) {
-    return new FairPlayEnforcementEngine.Policy(
-        ServerTuning.factor(db, "observe"),
-        ServerTuning.factor(db, "correct"),
-        ServerTuning.factor(db, "quarantine"),
-        ServerTuning.factor(db, "suspend"),
-        30000);
+  public static FairPlayEnforcementEngine.Policy policyFor(Database db) {
+    if (db == null) {
+      return FairPlayEnforcementEngine.Policy.standard();
+    }
+    double observe = Double.NaN;
+    double correct = Double.NaN;
+    double quarantine = Double.NaN;
+    double suspend = Double.NaN;
+    for (int attempt = 0; attempt < POLICY_READ_MAX_ATTEMPTS; attempt++) {
+      try {
+        observe = ServerTuning.factor(db, "observe");
+        correct = ServerTuning.factor(db, "correct");
+        quarantine = ServerTuning.factor(db, "quarantine");
+        suspend = ServerTuning.factor(db, "suspend");
+      } catch (Exception ex) {
+        log.warn("[fairplay] policy threshold read error on attempt {}: {}", attempt + 1, ex.getMessage());
+        continue;
+      }
+      if (isValidPolicyThresholds(observe, correct, quarantine, suspend)) {
+        FairPlayEnforcementEngine.Policy policy =
+            new FairPlayEnforcementEngine.Policy(observe, correct, quarantine, suspend, 30000);
+        LAST_VALID_POLICIES.put(db, policy);
+        return policy;
+      }
+    }
+    FairPlayEnforcementEngine.Policy cached = LAST_VALID_POLICIES.get(db);
+    FairPlayEnforcementEngine.Policy fallback =
+        cached != null ? cached : FairPlayEnforcementEngine.Policy.standard();
+    log.warn(
+        "[fairplay] non-monotonic policy thresholds after {} attempts (observe={}, correct={}, quarantine={}, suspend={}); falling back to {}",
+        POLICY_READ_MAX_ATTEMPTS,
+        observe,
+        correct,
+        quarantine,
+        suspend,
+        cached != null ? "cached-policy" : "standard-policy");
+    return fallback;
+  }
+
+  public static FairPlayEnforcementEngine.Policy resolvePolicy(
+      DoubleSupplier observeReader,
+      DoubleSupplier correctReader,
+      DoubleSupplier quarantineReader,
+      DoubleSupplier suspendReader) {
+    for (int attempt = 0; attempt < POLICY_READ_MAX_ATTEMPTS; attempt++) {
+      try {
+        double watch = observeReader.getAsDouble();
+        double correct = correctReader.getAsDouble();
+        double quarantine = quarantineReader.getAsDouble();
+        double suspend = suspendReader.getAsDouble();
+        if (isValidPolicyThresholds(watch, correct, quarantine, suspend)) {
+          return new FairPlayEnforcementEngine.Policy(watch, correct, quarantine, suspend, 30000);
+        }
+      } catch (RuntimeException ex) {
+        log.debug("[fairplay] policy threshold read attempt {} failed: {}", attempt + 1, ex.getMessage());
+      }
+    }
+    log.warn("[fairplay] inconsistent policy thresholds after retries, falling back to Policy.standard()");
+    return FairPlayEnforcementEngine.Policy.standard();
+  }
+
+  private static boolean isValidPolicyThresholds(
+      double observe, double correct, double quarantine, double suspend) {
+    return Double.isFinite(observe)
+        && Double.isFinite(correct)
+        && Double.isFinite(quarantine)
+        && Double.isFinite(suspend)
+        && observe > 0
+        && observe < correct
+        && correct < quarantine
+        && quarantine < suspend
+        && suspend <= 1000;
   }
 
   private static ServerPhysicsWorld resolvePhysicsWorld(Session session) {
@@ -736,16 +1888,26 @@ public final class FairPlayReportBridge {
 
   private static void updateGroundedY(
       SessionState state, Vec prevAccepted, Vec current, double ground) {
-    if (Double.isNaN(state.lastGroundedY) || current.y() <= ground + GROUND_CONTACT_EPSILON) {
+    if (Double.isNaN(state.lastGroundedY) || prevAccepted == null) {
       state.lastGroundedY = current.y();
+      state.continuousSlopeGainY = 0.0;
       return;
     }
-    if (prevAccepted != null) {
-      double dy = current.y() - ground;
-      double planar = current.minus(prevAccepted).planar();
-      if (dy > 0.0 && dy <= MAX_SLOPE_STEP_Y && planar >= dy * 2.0) {
-        state.lastGroundedY = current.y();
-      }
+    double stepDy = current.y() - prevAccepted.y();
+    if (current.y() <= ground + GROUND_CONTACT_EPSILON && stepDy <= GROUND_CONFIRM_DY_EPSILON) {
+      state.lastGroundedY = current.y();
+      state.continuousSlopeGainY = 0.0;
+      return;
+    }
+    double dy = current.y() - ground;
+    double planar = current.minus(prevAccepted).planar();
+    if (stepDy > 0.0
+        && dy > 0.0
+        && dy <= MAX_SLOPE_STEP_Y
+        && planar >= dy * 2.0
+        && state.continuousSlopeGainY + stepDy <= MAX_CONTINUOUS_SLOPE_GAIN_Y) {
+      state.continuousSlopeGainY += stepDy;
+      state.lastGroundedY = current.y();
     }
   }
 
@@ -756,6 +1918,11 @@ public final class FairPlayReportBridge {
       state.physicsWorld = world;
       state.movement = new MovementConsistencyValidator(world, SAFE_BOUNDS);
       if (worldChanged) {
+        state.lastMovementSignal = Signal.OK;
+        state.lastMovementViolationMs = 0L;
+        state.continuousSlopeGainY = 0.0;
+        state.healWindow.clear();
+        state.mpWindow.clear();
         float[] authPos = session == null ? null : session.scenePosition();
         if (validPosition(authPos)) {
           Vec baseline = new Vec(authPos[0], authPos[1], authPos[2]);
@@ -805,10 +1972,83 @@ public final class FairPlayReportBridge {
   }
 
   private static SessionState stateOf(Session session) {
-    return STATES.computeIfAbsent(sessionKey(session), ignored -> new SessionState());
+    long nowMs = Math.max(0L, System.currentTimeMillis());
+    String key = sessionKey(session);
+    SessionState existing = STATES.get(key);
+    if (existing != null) {
+      existing.touch(session, nowMs);
+      if (STATES.size() > STATE_MAX_ENTRIES) {
+        evictStaleStates(nowMs, STATE_IDLE_TTL_MS, STATE_MAX_ENTRIES);
+      }
+      return existing;
+    }
+    maybeCleanupStates(nowMs);
+    SessionState created = STATES.computeIfAbsent(key, ignored -> new SessionState(session, nowMs));
+    created.touch(session, nowMs);
+    if (STATES.size() > STATE_MAX_ENTRIES) {
+      evictStaleStates(nowMs, STATE_IDLE_TTL_MS, STATE_MAX_ENTRIES);
+    }
+    return created;
+  }
+
+  private static void maybeCleanupStates(long nowMs) {
+    int size = STATES.size();
+    long lastCleanup = LAST_STATE_CLEANUP_MS.get();
+    boolean overCap = size >= STATE_MAX_ENTRIES;
+    boolean intervalElapsed = nowMs - lastCleanup >= STATE_CLEANUP_INTERVAL_MS && size > 0;
+    if (!overCap && !intervalElapsed) {
+      return;
+    }
+    if (overCap || LAST_STATE_CLEANUP_MS.compareAndSet(lastCleanup, nowMs)) {
+      LAST_STATE_CLEANUP_MS.set(nowMs);
+      evictStaleStates(nowMs, STATE_IDLE_TTL_MS, STATE_MAX_ENTRIES);
+    }
+  }
+
+  static void evictStaleStates(long nowMs, long idleTtlMs, int maxEntries) {
+    synchronized (STATE_EVICT_LOCK) {
+      for (var entry : STATES.entrySet()) {
+        SessionState state = entry.getValue();
+        if (nowMs - state.lastTouchMs > idleTtlMs || state.isClosedOrCollected()) {
+          STATES.remove(entry.getKey(), state);
+        }
+      }
+      if (STATES.size() <= maxEntries) {
+        return;
+      }
+      List<Map.Entry<String, SessionState>> snapshot = new ArrayList<>(STATES.entrySet());
+      snapshot.sort(
+          Comparator.comparing((Map.Entry<String, SessionState> e) -> e.getValue().highRisk)
+              .thenComparingLong(e -> e.getValue().lastTouchMs));
+      for (int i = 0; i < snapshot.size() && STATES.size() > maxEntries; i++) {
+        var victim = snapshot.get(i);
+        STATES.remove(victim.getKey(), victim.getValue());
+      }
+    }
+  }
+
+  static int stateCount() {
+    return STATES.size();
+  }
+
+  static void touchStateForTest(Session session, long touchMs) {
+    SessionState state = STATES.get(sessionKey(session));
+    if (state != null) {
+      state.lastAccessMs = touchMs;
+      state.lastTouchMs = touchMs;
+    }
   }
 
   private static String sessionKey(Session session) {
     return session == null ? "anonymous" : session.id();
+  }
+
+  public static FairPlayEnforcementEngine.Policy policyFromSnapshot(Map<String, Double> snapshot) {
+    return new FairPlayEnforcementEngine.Policy(
+        snapshot.getOrDefault("observe", 30.0),
+        snapshot.getOrDefault("correct", 60.0),
+        snapshot.getOrDefault("quarantine", 85.0),
+        snapshot.getOrDefault("suspend", 100.0),
+        30000);
   }
 }

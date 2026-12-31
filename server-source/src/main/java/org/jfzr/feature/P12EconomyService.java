@@ -712,18 +712,13 @@ public final class P12EconomyService {
     if (countCharacterRoundTickets(conn, characterId, roundId) >= MAX_BET_TICKETS_PER_ROUND) {
       return false;
     }
-    long nextGold = StockLedgerRows.adjustCharacterWallet(conn, characterId, -stake, 0L)[0];
+    long[] after = StockLedgerRows.adjustCharacterWallet(conn, characterId, -stake, 0L);
     long ticketId = StockLedgerRows.insertBettingTicketInTx(
         conn, characterId, roundId, optionId, stake, now);
     if (ticketId <= 0L) {
       throw new BusinessRejectionException("Failed to persist betting ticket");
     }
-    String poolAccount = bettingPoolAccount(roundId);
-    var ledger = new UnifiedGameLedgerRepository(
-        conn, OP_BETTING_REQUEST, "bet:stake:" + roundId + ":" + ticketId);
-    long poolAfter = Math.addExact(queryBettingPoolBalance(conn, poolAccount), stake);
-    ledger.transfer(
-        UnifiedGameLedgerRepository.player(characterId), poolAccount, "GOLD", 0L, stake, nextGold, poolAfter);
+    recordBettingStakeLedgerInTx(conn, roundId, ticketId, characterId, stake, after);
     return true;
   }
 
@@ -850,27 +845,79 @@ public final class P12EconomyService {
     }
   }
 
+  static void recordBettingStakeLedgerInTx(
+      Connection conn, int roundId, long ticketId, int characterId, long stake, long[] walletAfter)
+      throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    String poolAccount = bettingPoolAccount(roundId);
+    var ledger = new UnifiedGameLedgerRepository(
+        conn, OP_BETTING_REQUEST, "bet:stake:" + roundId + ":" + ticketId);
+    StockIdentity.assertWallet(conn, characterId, walletAfter[0], walletAfter[1]);
+    long poolAfter = Math.addExact(queryBettingPoolBalance(conn, poolAccount), stake);
+    ledger.transfer(
+        UnifiedGameLedgerRepository.player(characterId),
+        poolAccount,
+        "GOLD",
+        0L,
+        stake,
+        walletAfter[0],
+        poolAfter);
+  }
+
+  static void recordBettingPayoutLedgerInTx(
+      Connection conn,
+      int roundId,
+      String requestKey,
+      int characterId,
+      long payout,
+      long[] walletAfter)
+      throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    String poolAccount = bettingPoolAccount(roundId);
+    long poolAfter = queryBettingPoolBalance(conn, poolAccount) - payout;
+    if (poolAfter < 0L) {
+      throw new BusinessRejectionException("Insufficient betting pool balance");
+    }
+    var ledger = new UnifiedGameLedgerRepository(conn, OP_BETTING_REWARD, requestKey);
+    StockIdentity.assertWallet(conn, characterId, walletAfter[0], walletAfter[1]);
+    ledger.transfer(
+        poolAccount,
+        UnifiedGameLedgerRepository.player(characterId),
+        "GOLD",
+        0L,
+        payout,
+        poolAfter,
+        walletAfter[0]);
+  }
+
   private static void disburseBettingPayoutInTx(
       Connection conn, int roundId, int characterId, long payout) throws SQLException {
-    String poolAccount = bettingPoolAccount(roundId);
-    long poolBalance = queryBettingPoolBalance(conn, poolAccount);
-    if (poolBalance < payout) {
-      throw new BusinessRejectionException(
-          "Betting pool balance insufficient: roundId=" + roundId
-              + ", poolBalance=" + poolBalance + ", payout=" + payout);
-    }
-    var ledger = new UnifiedGameLedgerRepository(
-        conn, OP_BETTING_REWARD, "bet:payout:" + roundId + ":" + characterId);
+    String requestKey = "bet:payout:" + roundId + ":" + characterId;
     long currentGold = StockLedgerRows.readCharacterWallet(conn, characterId)[0];
     if (payout <= (long) Integer.MAX_VALUE - currentGold) {
       long[] after = StockLedgerRows.adjustCharacterWallet(conn, characterId, payout, 0L);
-      if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn)) {
-        StockIdentity.assertWallet(conn, characterId, after[0], after[1]);
-      }
-      long poolAfter = poolBalance - payout;
-      ledger.transfer(
-          poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, payout, poolAfter, after[0]);
+      recordBettingPayoutLedgerInTx(conn, roundId, requestKey, characterId, payout, after);
       return;
+    }
+    disburseBettingPayoutByMailInTx(conn, roundId, requestKey, characterId, payout);
+  }
+
+  private static void disburseBettingPayoutByMailInTx(
+      Connection conn, int roundId, String requestKey, int characterId, long payout)
+      throws SQLException {
+    String poolAccount = bettingPoolAccount(roundId);
+    long poolBalance = 0L;
+    UnifiedGameLedgerRepository ledger = null;
+    if (UnifiedGameLedgerRepository.enabled()) {
+      poolBalance = queryBettingPoolBalance(conn, poolAccount);
+      if (poolBalance < payout) {
+        throw new BusinessRejectionException("Insufficient betting pool balance");
+      }
+      ledger = new UnifiedGameLedgerRepository(conn, OP_BETTING_REWARD, requestKey);
     }
     long remaining = payout;
     int partIndex = 0;
@@ -879,9 +926,11 @@ public final class P12EconomyService {
       partIndex++;
       String sourceKey = "betting:payout:" + roundId + ":" + characterId + ":" + partIndex;
       long mailId = deliverBettingPayoutMailInTx(conn, characterId, sourceKey, chunk);
-      poolBalance -= chunk;
-      ledger.transfer(
-          poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, poolBalance, chunk);
+      if (ledger != null) {
+        poolBalance -= chunk;
+        ledger.transfer(
+            poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, poolBalance, chunk);
+      }
       remaining -= chunk;
     }
   }

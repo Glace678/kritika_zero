@@ -1,0 +1,80 @@
+{
+  "schema_version": "1.0.0",
+  "sarif_compatible": "2.1.0",
+  "rule_set": "l109-economy-numeric-audit",
+  "description": "基于 tree-sitter-java AST 与方法内守卫流的经济数值反外挂静态审计规则集（AC-001/AC-005/AC-006）。",
+  "rules": [
+    {
+      "id": "AC-001",
+      "name": "UncheckedAssetArithmeticOrSqlOverflow",
+      "short_description": "无溢出校验资产算术或无上限夹紧货币累加 SQL",
+      "full_description": "在涉及金币、钻石、点券、积分、碎片、经验、堆叠数量、价格或奖励的算术运算（+、*、+=、*=）或 SQL 累加更新（SET col = col + ?）中，未使用 Math.addExact/Math.multiplyExact/BigInteger.longValueExact()，且方法内缺少前置余量守卫或 SQL 上限夹紧，可能触发 32/64 位整数回绕刷资产。",
+      "default_severity": "HIGH",
+      "severity_by_visibility": {
+        "public": "HIGH",
+        "protected": "HIGH",
+        "package": "HIGH",
+        "private": "MEDIUM"
+      },
+      "cwe": "CWE-190",
+      "category": "anti-cheat/economy-overflow",
+      "tags": [
+        "security",
+        "anti-cheat",
+        "economy",
+        "integer-overflow",
+        "CWE-190"
+      ],
+      "remediation": "使用 Math.addExact / Math.multiplyExact 或 BigInteger.longValueExact() 执行资产计算；在数据库累加 SQL 中增加上限夹紧条件（如 AND gold BETWEEN 0 AND ?，参数传入 (long) Integer.MAX_VALUE - delta）或在更新前校验余量 delta <= MAX_VALUE - current。",
+      "help_uri": "https://cwe.mitre.org/data/definitions/190.html"
+    },
+    {
+      "id": "AC-005",
+      "name": "NonFiniteFloatPenetration",
+      "short_description": "浮点 NaN/Inf/非有限值传参穿透与无效区间守卫",
+      "full_description": "浮点解码入口（Float.intBitsToFloat、Double.longBitsToDouble、readF32、ByteBuffer.getFloat/getDouble、Float.parseFloat/Double.parseDouble）或公开/包级方法的浮点及浮点数组参数在进入强转、状态/坐标写入或 Math.max/Math.min 夹紧前，缺少 Float.isFinite/Double.isFinite/isFiniteVec3 或 IEEE-754 取反区间守卫（!(x >= lo && x <= hi)），或误用可被 NaN 绕过的 if (x < lo || x > hi) 判据。",
+      "default_severity": "HIGH",
+      "severity_by_visibility": {
+        "public": "HIGH",
+        "protected": "HIGH",
+        "package": "HIGH",
+        "private": "MEDIUM"
+      },
+      "cwe": "CWE-20",
+      "category": "anti-cheat/float-validation",
+      "tags": [
+        "security",
+        "anti-cheat",
+        "floating-point",
+        "nan-bypass",
+        "CWE-20"
+      ],
+      "remediation": "在浮点解析、强转、坐标写入及 Math.max/Math.min 夹紧前显式校验 Float.isFinite / Double.isFinite / isFiniteVec3，或采用 IEEE-754 安全的取反区间守卫 !(x >= lo && x <= hi) 拦截 NaN 与正负无穷。",
+      "help_uri": "https://cwe.mitre.org/data/definitions/20.html"
+    },
+    {
+      "id": "AC-006",
+      "name": "NegativeQuantityChargeBypass",
+      "short_description": "负数数量或金额绕过扣费逻辑",
+      "full_description": "扣费/消耗类方法或包含参数化减法 SQL（SET <asset_col> = <asset_col> - ?）的路径在执行扣减前，未对数量或金额参数进行 <= 0 / < 1 / require(x > 0) 拒绝守卫，或仅判 cost == 0 即放行，导致负数参数绕过余额条件并反向增发资产。",
+      "default_severity": "HIGH",
+      "severity_by_visibility": {
+        "public": "CRITICAL",
+        "protected": "HIGH",
+        "package": "HIGH",
+        "private": "MEDIUM"
+      },
+      "cwe": "CWE-20",
+      "category": "anti-cheat/negative-debit",
+      "tags": [
+        "security",
+        "anti-cheat",
+        "economy",
+        "negative-quantity",
+        "CWE-20"
+      ],
+      "remediation": "在扣费/扣减入口及 SQL 减法前强制校验 amount <= 0（或 count < 1）并拒绝非正数输入；禁止仅以 if (cost == 0) return 作为边界判断。",
+      "help_uri": "https://cwe.mitre.org/data/definitions/20.html"
+    }
+  ]
+}

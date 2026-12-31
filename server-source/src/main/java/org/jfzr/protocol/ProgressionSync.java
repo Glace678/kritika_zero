@@ -8,11 +8,17 @@ package org.jfzr.protocol;
 
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12SocialService;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.StageLicenseSync;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class ProgressionSync {
+  private static final Logger log = LoggerFactory.getLogger(ProgressionSync.class);
   public static final int LEVEL = 0;
   public static final int XP = 1;
   public static final int SP = 2;
@@ -211,7 +217,30 @@ public final class ProgressionSync {
         InventoryCapacitySync.publish(gameContext, clientSession);
         ActorEquipmentStatusSync.publish(gameContext, clientSession);
         StageLicenseSync.publish(gameContext, clientSession);
+        notifyMentorLevelUp(gameContext, character.id(), state.level(), currentState.level());
       }
+    }
+  }
+
+  private static void notifyMentorLevelUp(
+      GameContext gameContext, long characterId, int oldLevel, int newLevel) {
+    if (newLevel <= oldLevel
+        || !Boolean.parseBoolean(System.getProperty("jfzr.ranking.mentorHookWrite", "true"))
+        || gameContext == null
+        || gameContext.database() == null) {
+      return;
+    }
+    try {
+      P12WaveStateDao stateDao =
+          new P12WaveStateDao(
+              gameContext.database(), P12WaveRouter.batchEngineFor(gameContext.database()));
+      P12SocialService.onApprenticeLevelUp(stateDao, characterId, newLevel);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[mentor] level-up auto-graduation hook failed char={} level={}: {}",
+          characterId,
+          newLevel,
+          failure.getMessage());
     }
   }
 

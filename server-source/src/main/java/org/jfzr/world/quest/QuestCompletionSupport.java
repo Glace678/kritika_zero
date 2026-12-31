@@ -65,10 +65,16 @@ public final class QuestCompletionSupport {
   private static String unsupportedNpcConditions(QuestRulesDao.Rule rule, QuestRulesDao.Value field) {
     for (QuestRulesDao.Value objective : field.children()) {
       if (objective.number(QuestSummonRequirement.FIELD, 0L) > 0) {
+        if (QuestSummonRequirement.find(rule).isEmpty()) {
+          return "NpcConditions";
+        }
         continue;
       }
       String rawType = objective.value("Type");
       if (rawType.isBlank() || rawType.equalsIgnoreCase("NONE")) {
+        if (hasUnexpectedEmptyTypeField(objective)) {
+          return "NpcConditions";
+        }
         continue;
       }
       String kind = rawType.toUpperCase(Locale.ROOT);
@@ -77,6 +83,19 @@ public final class QuestCompletionSupport {
       }
     }
     return "";
+  }
+
+  private static boolean hasUnexpectedEmptyTypeField(QuestRulesDao.Value objective) {
+    for (QuestRulesDao.Value child : objective.children()) {
+      String name = child.name();
+      if ("Type".equals(name) || "ApprovedStages".equals(name)) {
+        continue;
+      }
+      if (meaningful(child)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean validNpcKey(String kind, String key) {

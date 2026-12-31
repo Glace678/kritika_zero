@@ -22,11 +22,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
+import org.jfzr.feature.P12ConfiguredEventService;
 import org.jfzr.feature.P12EventConfigStore;
 import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12SessionPreferenceStore;
 import org.jfzr.feature.P12WaveRouter;
-import org.jfzr.progression.social.EventRewardLedger;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -242,7 +242,9 @@ public final class P12SessionPrefsAndMiscEventRegression {
           new byte[0],
           new byte[] {0x01, 0x02},
           new byte[] {0x20, 0x00, 0x41, 0x00},
-          RoleListBuilder.wstr(""),
+          new byte[] {0x00, 0x00, 0x00, 0x00},
+          new byte[] {0x01, 0x00, 0x41, 0x00},
+          new byte[] {0x01, 0x00, 0x00, 0x00, 0x01},
           oversizedMenu
         };
     for (byte[] badMenu : badMenuPackets) {
@@ -255,7 +257,26 @@ public final class P12SessionPrefsAndMiscEventRegression {
     P12WaveRouter.flushBatchEngine(db);
     check(
         validMenu.equals(P12EventSessionService.loadCustomCutMenu(freshDao, 201)),
-        "0xC85B empty/short/malformed/oversized packets must preserve existing menu");
+        "0xC85B short/malformed/unterminated/oversized packets must preserve existing menu");
+
+    // Valid empty wide string RoleListBuilder.wstr("") clears custom_cut_menu and omits 0xE9D9.
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            actor,
+            new Packet(P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU, RoleListBuilder.wstr("")),
+            sink::add),
+        "0xC85B empty wide string clear dispatched");
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        P12EventSessionService.loadCustomCutMenu(freshDao, 201).isEmpty(),
+        "0xC85B valid empty wide string clears custom_cut_menu");
+    List<Packet> clearedEntryPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 201, "PrefHero");
+    check(
+        clearedEntryPackets.stream()
+            .noneMatch(p -> p.opcode() == P12EventSessionService.S2C_SYNC_CUSTOM_CUT_MENU),
+        "cleared custom_cut_menu must not emit 0xE9D9 on relogin");
 
     // 0x4D1E AllowDisplayPlayerInfo: default true, false/true round-trip, short packet ignored.
     check(
@@ -607,6 +628,265 @@ public final class P12SessionPrefsAndMiscEventRegression {
         "arbitrary non-framed 0xDEDD bytes degrade safely to List.of()");
   }
 
+  private static void testPlayerOptionNarrowStringUnwrap(Database db) throws Exception {
+    P12WaveStateDao freshDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    List<Packet> sink = new ArrayList<>();
+
+    byte[] pureOpt = new byte[] {0x78, (byte) 0x9C, 0x11, 0x22, 0x33, (byte) 0xFE, 0x55};
+    byte[] wrappedOpt =
+        new PacketWriter().u16(pureOpt.length + 1).bytes(pureOpt).u8(0).toByteArray();
+
+    // 1) Framed narrow-string 0x5C9F unwraps once and round-trips through 0xB554 without double framing.
+    Session hero = makeSession(270, "OptUnwrapHero");
+    check(
+        P12WaveRouter.dispatch(
+            db, hero, new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, wrappedOpt), sink::add),
+        "wrapped 0x5C9F dispatched");
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        Arrays.equals(pureOpt, P12EventSessionService.loadPlayerOption(freshDao, 270)),
+        "wrapped 0x5C9F stored unwrapped pure option bytes");
+    List<Packet> entryPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 270, "OptUnwrapHero");
+    check(entryPackets.size() == 1, "0x5C9F-only hero emits 1 entry packet");
+    Map<String, Object> decoded =
+        P12BinaryWireCodec.decodeS2c(
+            P12EventSessionService.S2C_PLAYER_OPTION, entryPackets.get(0).body());
+    byte[] decodedOptBytes =
+        ((String) decoded.get("CompressedOption")).getBytes(StandardCharsets.ISO_8859_1);
+    check(
+        Arrays.equals(pureOpt, decodedOptBytes),
+        "0xB554 CompressedOption matches pure option bytes with single narrow-string layer");
+
+    // Empty narrow string (u16(1) + u8(0)) and oversized wrapped payload must preserve saved options.
+    P12WaveRouter.dispatch(
+        db,
+        hero,
+        new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, new byte[] {0x01, 0x00, 0x00}),
+        sink::add);
+    byte[] oversizedWrapped = new byte[P12SessionPreferenceStore.MAX_RAW_PAYLOAD_BYTES + 1];
+    oversizedWrapped[0] = (byte) 0xFF;
+    oversizedWrapped[1] = (byte) 0xFF;
+    oversizedWrapped[oversizedWrapped.length - 1] = 0;
+    P12WaveRouter.dispatch(
+        db,
+        hero,
+        new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, oversizedWrapped),
+        sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        Arrays.equals(pureOpt, P12EventSessionService.loadPlayerOption(freshDao, 270)),
+        "empty narrow string and oversized wrapped 0x5C9F preserve existing option bytes");
+
+    // 2) Legacy DB record already holding a wrapped narrow string still normalizes on 0xB554 build.
+    check(
+        P12SessionPreferenceStore.saveRawPayload(
+            freshDao, 271, P12EventSessionService.OP_UPDATE_PLAYER_OPTION, wrappedOpt),
+        "seeded legacy wrapped 0x5C9F record");
+    List<Packet> legacyWrappedPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 271, "LegacyWrappedHero");
+    check(legacyWrappedPackets.size() == 1, "legacy wrapped record emits 0xB554");
+    Map<String, Object> legacyDecoded =
+        P12BinaryWireCodec.decodeS2c(
+            P12EventSessionService.S2C_PLAYER_OPTION, legacyWrappedPackets.get(0).body());
+    check(
+        Arrays.equals(
+            pureOpt,
+            ((String) legacyDecoded.get("CompressedOption")).getBytes(StandardCharsets.ISO_8859_1)),
+        "legacy wrapped DB record normalizes to single-layer 0xB554");
+
+    // 3) Legacy raw bare bytes without narrow-string header remain backward compatible.
+    Session rawHero = makeSession(272, "LegacyRawHero");
+    P12WaveRouter.dispatch(
+        db, rawHero, new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, pureOpt), sink::add);
+    P12WaveRouter.flushBatchEngine(db);
+    List<Packet> rawPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 272, "LegacyRawHero");
+    check(rawPackets.size() == 1, "legacy bare 0x5C9F emits 0xB554");
+    Map<String, Object> rawDecoded =
+        P12BinaryWireCodec.decodeS2c(
+            P12EventSessionService.S2C_PLAYER_OPTION, rawPackets.get(0).body());
+    check(
+        Arrays.equals(
+            pureOpt,
+            ((String) rawDecoded.get("CompressedOption")).getBytes(StandardCharsets.ISO_8859_1)),
+        "legacy bare 0x5C9F remains backward compatible");
+  }
+
+  private static void testSessionLifecycleAndTelemetryRoutes(Database db, Database cleanDb)
+      throws Exception {
+    P12EventSessionService.clearHeartbeatStateForTest();
+    try {
+      // Read-only queries on clean DB must return defaults and never create p12_player_preferences.
+      P12WaveStateDao cleanDao = new P12WaveStateDao(cleanDb);
+      check(!P12EventSessionService.loadNewbieExpired(cleanDao, 998), "cleanDb newbieExpired=false");
+      check(!P12EventSessionService.loadOtpLoggedOn(cleanDao, 998), "cleanDb otpLoggedOn=false");
+      check(P12EventSessionService.loadOtpLoggedOnAtMs(cleanDao, 998) == 0L, "cleanDb otpAtMs=0");
+      check(
+          P12EventSessionService.loadAccessedPlayerCount(cleanDao, 998) == 0L,
+          "cleanDb accessedPlayerCount=0");
+      check(
+          P12EventSessionService.loadAccessedPlayerCountReports(cleanDao, 998) == 0,
+          "cleanDb accessedPlayerCountReports=0");
+      check(
+          P12EventSessionService.loadUsageInfoRequestCount(cleanDao, 998) == 0,
+          "cleanDb usageInfoRequests=0");
+      check(
+          P12EventSessionService.loadUsageInfoLastBytes(cleanDao, 998) == 0,
+          "cleanDb usageInfoLastBytes=0");
+      check(
+          P12EventSessionService.loadUsageInfoLastAtMs(cleanDao, 998) == 0L,
+          "cleanDb usageInfoLastAtMs=0");
+      check(
+          queryLong(
+                  cleanDb,
+                  "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name='p12_player_preferences'")
+              == 0,
+          "read-only lifecycle queries must not create p12_player_preferences");
+
+      Session hero = makeSession(280, "SessionRouteHero");
+      P12WaveStateDao freshDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      List<Packet> sink = new ArrayList<>();
+
+      // 0x0A45 Alive: in-memory heartbeat tracking with payload length guard.
+      check(P12EventSessionService.aliveHeartbeatCount(280) == 0L, "initial alive count=0");
+      check(P12EventSessionService.lastAliveTimestampMs(280) == 0L, "initial alive ts=0");
+      check(
+          P12WaveRouter.dispatch(
+              db, hero, new Packet(P12EventSessionService.OP_ALIVE, new byte[0]), sink::add),
+          "0x0A45 empty dispatched");
+      check(sink.isEmpty(), "0x0A45 stateful_ack emits no reply");
+      check(P12EventSessionService.aliveHeartbeatCount(280) == 1L, "0x0A45 count=1");
+      check(P12EventSessionService.lastAliveTimestampMs(280) > 0L, "0x0A45 timestamp recorded");
+      check(
+          P12WaveRouter.dispatch(
+              db, hero, new Packet(P12EventSessionService.OP_ALIVE, new byte[8]), sink::add),
+          "0x0A45 8-byte payload dispatched");
+      check(P12EventSessionService.aliveHeartbeatCount(280) == 2L, "0x0A45 count=2");
+      P12WaveRouter.dispatch(
+          db,
+          hero,
+          new Packet(
+              P12EventSessionService.OP_ALIVE,
+              new byte[P12EventSessionService.MAX_ALIVE_PAYLOAD_BYTES + 1]),
+          sink::add);
+      check(
+          P12EventSessionService.aliveHeartbeatCount(280) == 2L,
+          "oversized 0x0A45 rejected without incrementing count");
+
+      // 0x7411 OnNewbieExpired: persists newbie_expired=true and rejects oversized payload.
+      P12WaveRouter.dispatch(
+          db,
+          hero,
+          new Packet(
+              P12EventSessionService.OP_ON_NEWBIE_EXPIRED,
+              new byte[P12EventSessionService.MAX_SESSION_SIGNAL_PAYLOAD_BYTES + 1]),
+          sink::add);
+      P12WaveRouter.flushBatchEngine(db);
+      check(
+          !P12EventSessionService.loadNewbieExpired(freshDao, 280),
+          "oversized 0x7411 rejected without persisting newbie_expired");
+      check(
+          P12WaveRouter.dispatch(
+              db,
+              hero,
+              new Packet(P12EventSessionService.OP_ON_NEWBIE_EXPIRED, new byte[0]),
+              sink::add),
+          "0x7411 dispatched");
+      P12WaveRouter.flushBatchEngine(db);
+      check(sink.isEmpty(), "0x7411 stateful_ack emits no reply");
+      check(
+          P12EventSessionService.loadNewbieExpired(freshDao, 280),
+          "0x7411 persisted newbie_expired=true");
+
+      // 0xADFC LogOTPOn: persists otp_logged_on + timestamp and rejects oversized payload.
+      P12WaveRouter.dispatch(
+          db,
+          hero,
+          new Packet(
+              P12EventSessionService.OP_LOG_OTP_ON,
+              new byte[P12EventSessionService.MAX_SESSION_SIGNAL_PAYLOAD_BYTES + 1]),
+          sink::add);
+      P12WaveRouter.flushBatchEngine(db);
+      check(
+          !P12EventSessionService.loadOtpLoggedOn(freshDao, 280)
+              && P12EventSessionService.loadOtpLoggedOnAtMs(freshDao, 280) == 0L,
+          "oversized 0xADFC rejected without persisting OTP audit state");
+      check(
+          P12WaveRouter.dispatch(
+              db, hero, new Packet(P12EventSessionService.OP_LOG_OTP_ON, new byte[] {1}), sink::add),
+          "0xADFC dispatched");
+      P12WaveRouter.flushBatchEngine(db);
+      check(sink.isEmpty(), "0xADFC stateful_ack emits no reply");
+      check(
+          P12EventSessionService.loadOtpLoggedOn(freshDao, 280)
+              && P12EventSessionService.loadOtpLoggedOnAtMs(freshDao, 280) > 0L,
+          "0xADFC persisted otp_logged_on=true and positive timestamp");
+
+      // 0xE98A AccessedPlayerCount: rejects truncated/oversized and records u32 count + report count.
+      P12WaveRouter.dispatch(
+          db,
+          hero,
+          new Packet(P12EventSessionService.OP_ACCESSED_PLAYER_COUNT, new byte[] {0x01, 0x02}),
+          sink::add);
+      P12WaveRouter.dispatch(
+          db,
+          hero,
+          new Packet(
+              P12EventSessionService.OP_ACCESSED_PLAYER_COUNT,
+              new byte[P12EventSessionService.MAX_SESSION_TELEMETRY_PAYLOAD_BYTES + 1]),
+          sink::add);
+      P12WaveRouter.flushBatchEngine(db);
+      check(
+          P12EventSessionService.loadAccessedPlayerCountReports(freshDao, 280) == 0,
+          "truncated/oversized 0xE98A rejected");
+      check(
+          P12WaveRouter.dispatch(
+              db,
+              hero,
+              new Packet(
+                  P12EventSessionService.OP_ACCESSED_PLAYER_COUNT,
+                  new PacketWriter().u32(42).toByteArray()),
+              sink::add),
+          "0xE98A u32(42) dispatched");
+      P12WaveRouter.flushBatchEngine(db);
+      check(sink.isEmpty(), "0xE98A stateful_ack emits no reply");
+      check(
+          P12EventSessionService.loadAccessedPlayerCount(freshDao, 280) == 42L
+              && P12EventSessionService.loadAccessedPlayerCountReports(freshDao, 280) == 1,
+          "0xE98A recorded reportedCount=42 and reports=1");
+
+      // 0xF4EF RequestUsageInfo: rejects oversized and records request count, last bytes, timestamp.
+      P12WaveRouter.dispatch(
+          db,
+          hero,
+          new Packet(
+              P12EventSessionService.OP_REQUEST_USAGE_INFO,
+              new byte[P12EventSessionService.MAX_SESSION_TELEMETRY_PAYLOAD_BYTES + 1]),
+          sink::add);
+      P12WaveRouter.flushBatchEngine(db);
+      check(
+          P12EventSessionService.loadUsageInfoRequestCount(freshDao, 280) == 0,
+          "oversized 0xF4EF rejected");
+      check(
+          P12WaveRouter.dispatch(
+              db,
+              hero,
+              new Packet(P12EventSessionService.OP_REQUEST_USAGE_INFO, new byte[12]),
+              sink::add),
+          "0xF4EF 12-byte payload dispatched");
+      P12WaveRouter.flushBatchEngine(db);
+      check(sink.isEmpty(), "0xF4EF stateful_ack emits no reply");
+      check(
+          P12EventSessionService.loadUsageInfoRequestCount(freshDao, 280) == 1
+              && P12EventSessionService.loadUsageInfoLastBytes(freshDao, 280) == 12
+              && P12EventSessionService.loadUsageInfoLastAtMs(freshDao, 280) > 0L,
+          "0xF4EF recorded usage_info request count, byte length, and timestamp");
+    } finally {
+      P12EventSessionService.clearHeartbeatStateForTest();
+    }
+  }
+
   private static void testFatigueEventWindow(Database db) throws Exception {
     Session actor = makeSession(201, "PrefHero");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
@@ -680,17 +960,19 @@ public final class P12SessionPrefsAndMiscEventRegression {
     // MaxPossessionLimit = 5 lets us deterministically trigger RewardInventory.Full to prove atomic rollback.
     exec(
         db,
-        "INSERT INTO ItemInfo VALUES(5, '"
-            + EventRewardLedger.DEFAULT_REWARD_ITEM
-            + "', 'CONSUME_TAB', 99, 5, 'MIDDLE', 0.0)");
+        "INSERT INTO ItemInfo VALUES(5, 'Event_Bind_EnhanceStone', 'CONSUME_TAB', 99, 5, 'MIDDLE', 0.0)");
   }
 
   private static void testEventRewardsFullDb(Database db) throws Exception {
     seedFullInventorySchema(db);
     Session alice = makeSession(101, "Alice");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(dao, "lucky_draw:record", true, now - 60_000L, now + 60_000L);
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
 
-    // 0x6008 LuckyDraw: whitelisted eventId draws up to daily limit (3) atomically.
+    // 0x6008 LuckyDraw: configured eventId draws up to daily limit (3) atomically.
     byte[] drawReq = new PacketWriter().bytes(RoleListBuilder.wstr("record")).u32(3).toByteArray();
     LuckyDrawWireReply drawReply = dispatchLuckyDraw(db, alice, drawReq);
     check(drawReply.result() == 0, "0x6008 grant Result=0");
@@ -701,9 +983,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
         queryLong(
                 db,
                 "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
-                    + "WHERE character_id=101 AND item_id='"
-                    + EventRewardLedger.DEFAULT_REWARD_ITEM
-                    + "'")
+                    + "WHERE character_id=101 AND item_id='Event_Bind_EnhanceStone'")
             == 3,
         "0x6008 real inventory granted 3 items");
     check(
@@ -725,9 +1005,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
         db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
-            + "option_choice) VALUES(103,1,0,9001,0,'"
-            + EventRewardLedger.DEFAULT_REWARD_ITEM
-            + "',5,'MIDDLE',0.0,5,0,1,'')");
+            + "option_choice) VALUES(103,1,0,9001,0,'Event_Bind_EnhanceStone',5,'MIDDLE',0.0,5,0,1,'')");
     LuckyDrawWireReply fullReply = dispatchLuckyDraw(db, fullChar, drawReq);
     check(fullReply.result() != 0, "0x6008 full inventory rejected");
     check(
@@ -788,6 +1066,10 @@ public final class P12SessionPrefsAndMiscEventRegression {
   private static void testEventRewardsMinimalDbDegradation(Database db) throws Exception {
     Session actor = makeSession(301, "MinimalHero");
     P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    long now = System.currentTimeMillis();
+    P12EventConfigStore.configureWindow(dao, "lucky_draw:record", true, now - 60_000L, now + 60_000L);
+    P12EventConfigStore.configureWindow(
+        dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
 
     // Minimal DB without stock inventory tables must fail closed on 0x6008 (no silent LEDGER_ONLY).
     byte[] draw3 = new PacketWriter().bytes(RoleListBuilder.wstr("record")).u32(3).toByteArray();
@@ -805,20 +1087,15 @@ public final class P12SessionPrefsAndMiscEventRegression {
     byte[] present = new PacketWriter().u64(556677L).u32(3).toByteArray();
     Map<String, Object> presentReply =
         dispatchAndDecode(db, actor, P12EventSessionService.OP_EVENT_PRESENT_READY, present);
-    check(((Number) presentReply.get("Result")).intValue() == 0, "minimal 0x1E9B Result=0");
+    check(((Number) presentReply.get("Result")).intValue() != 0, "minimal 0x1E9B fails closed");
+    check(dao.loadEventProgress(301, "event_present_ready") == 0, "minimal 0x1E9B progress stays 0");
     check(
-        ((Number) presentReply.get("TargetOidPlayer")).longValue() == 556677L
-            && ((Number) presentReply.get("ReceiveCount")).intValue() == 3,
-        "minimal 0x1E9B TargetOidPlayer=556677 & ReceiveCount=3");
-    check(dao.loadEventProgress(301, "event_present_ready") == 3, "minimal 0x1E9B progress=3");
-    check(
-        "CODEC_ONLY"
-            .equals(
-                queryString(
-                    db,
-                    "SELECT grant_status FROM p12_event_reward_ledger "
-                        + "WHERE character_id=301 AND event_key='event_present_ready'")),
-        "minimal 0x1E9B records CODEC_ONLY");
+        queryLong(
+                db,
+                "SELECT count(*) FROM p12_event_reward_ledger "
+                    + "WHERE character_id=301 AND event_key='event_present_ready'")
+            == 0,
+        "minimal 0x1E9B writes no CODEC_ONLY row");
   }
 
   private static void testSessionBoundaryAndEventEnvelopes(Database db) throws Exception {
@@ -1130,6 +1407,8 @@ public final class P12SessionPrefsAndMiscEventRegression {
         testSessionPreferenceRawPayloads(fullDb);
         testSessionPreferencesReadbackAndAnonymitySync(fullDb);
         testAllFivePreferencesReloginRestoration(fullDb, cleanDb);
+        testPlayerOptionNarrowStringUnwrap(fullDb);
+        testSessionLifecycleAndTelemetryRoutes(fullDb, cleanDb);
         testSessionBoundaryAndEventEnvelopes(fullDb);
         testCaptchaFailClosed(fullDb);
         testSecondPasswordFailClosed(fullDb);

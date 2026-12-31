@@ -46,11 +46,20 @@ public final class P12RaidQueries {
     }
   }
 
+  /**
+   * 3 参向后兼容重载（不携带请求体，分页与 regionId 筛选为空）。
+   * 边界外协作接线点：P12WaveRouter.java:L430 需将 {@code P12RaidQueries.respond(dao, schema, replySink)}
+   * 改为透传 {@code packet} 的 4 参调用 {@code respond(dao, schema, packet, replySink)}，
+   * 才能在实网主路由生效 RequestRaidList (0xA177) 的分页与 regionId 筛选。
+   */
   public static void respond(
       P12WaveStateDao stateDao, P12BinaryWireCodec.RouteSchema schema, Consumer<Packet> sink) {
     respond(stateDao, schema, null, sink);
   }
 
+  /**
+   * 4 参权威入口：透传 RequestRaidList (0xA177) 请求体以解析 regionId 筛选与分页参数。
+   */
   public static void respond(
       P12WaveStateDao stateDao, P12BinaryWireCodec.RouteSchema schema, Packet request,
       Consumer<Packet> sink) {

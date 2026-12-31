@@ -55,13 +55,35 @@ final class P12OtherPlayerDetailWire {
       List<Integer> unlockedSlots,
       List<String> selectedTitles,
       Map<String, Object> overrides) {
+    putContainers(
+        tolerances,
+        stats,
+        appearance,
+        equipment,
+        Map.of(),
+        customParts,
+        unlockedSlots,
+        selectedTitles,
+        overrides);
+  }
+
+  static void putContainers(
+      Map<Integer, Integer> tolerances,
+      Map<String, Double> stats,
+      AppearanceSnapshot appearance,
+      EquipmentSnapshot equipment,
+      Map<Long, String> givenNames,
+      List<CustomPart> customParts,
+      List<Integer> unlockedSlots,
+      List<String> selectedTitles,
+      Map<String, Object> overrides) {
     if (!tolerances.isEmpty()) {
       overrides.put("Tolerances", encodeIntMap(tolerances));
     }
     if (!stats.isEmpty()) {
       overrides.put("DefaultStatusData", encodeStringFloatMap(stats));
     }
-    ContainerPayload equipPayload = encodeEquipInfo(appearance, equipment);
+    ContainerPayload equipPayload = encodeEquipInfo(appearance, equipment, givenNames);
     if (equipPayload != null) {
       overrides.put("EquipInfo", equipPayload);
     }
@@ -81,16 +103,23 @@ final class P12OtherPlayerDetailWire {
 
   static ContainerPayload encodeEquipInfo(
       AppearanceSnapshot appearance, EquipmentSnapshot equipment) {
+    return encodeEquipInfo(appearance, equipment, Map.of());
+  }
+
+  static ContainerPayload encodeEquipInfo(
+      AppearanceSnapshot appearance, EquipmentSnapshot equipment, Map<Long, String> givenNames) {
+    Map<Long, String> safeGivenNames = givenNames == null ? Map.of() : givenNames;
     Map<String, Map.Entry<byte[], byte[]>> merged = new java.util.LinkedHashMap<>();
     if (equipment != null) {
       for (var item : equipment.items()) {
         int slot = equipment.slotIndices().getOrDefault(item.slot(), 0);
         byte[] key = new PacketWriter().u16(0).u16(slot).toByteArray();
         String grade = item.grade() == null ? "" : item.grade();
+        String givenName = safeGivenNames.getOrDefault(item.serial(), "");
         byte[] val =
             encodeRenderItem(
                 item.definitionId(), item.enhanceLevel(), item.durability(),
-                true, item.durability() <= 0.0F, grade, List.of(), "");
+                true, item.durability() <= 0.0F, grade, givenName, List.of(), "");
         merged.put("0:" + slot, new SimpleImmutableEntry<>(key, val));
       }
     }
@@ -100,7 +129,7 @@ final class P12OtherPlayerDetailWire {
         byte[] val =
             encodeRenderItem(
                 p.itemId(), p.enhanceLevel(), p.durability(), p.visible(),
-                p.broken(), p.gradeId(), p.channelColors(), p.petInfoId());
+                p.broken(), p.gradeId(), p.givenName(), p.channelColors(), p.petInfoId());
         merged.put(p.tab() + ":" + p.slot(), new SimpleImmutableEntry<>(key, val));
       }
     }
@@ -111,7 +140,7 @@ final class P12OtherPlayerDetailWire {
 
   private static byte[] encodeRenderItem(
       String itemId, int enhance, float durability, boolean visible, boolean broken,
-      String gradeId, List<RgbaColor> colors, String petInfoId) {
+      String gradeId, String givenName, List<RgbaColor> colors, String petInfoId) {
     PacketWriter w = new PacketWriter().bytes(RoleListBuilder.wstr(itemId));
     if (!itemId.isEmpty()) {
       int visByte = visible ? 1 : 0;
@@ -122,7 +151,7 @@ final class P12OtherPlayerDetailWire {
           .u8(visByte)
           .u8(brokenByte)
           .bytes(RoleListBuilder.wstr(gradeId))
-          .bytes(RoleListBuilder.wstr(""))
+          .bytes(RoleListBuilder.wstr(givenName == null ? "" : givenName))
           .u16(TAG_CHANNEL_COLORS)
           .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
           .u32(colors.size());

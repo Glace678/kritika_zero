@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -19,6 +20,7 @@ namespace phase10::fluid {
 class ShallowWater final {
 public:
     static constexpr double GRAVITY = 9.81;
+    static constexpr double MIN_CELL_SPACING = 1e-3;
     struct Cell {
         double elevation;
         double depth;
@@ -74,7 +76,7 @@ public:
               dx(spacingX), dy(spacingY), bed(elevations), activeMask(activeCells), symmetricHll(useSymmetricHll),
               current(count), intermediate(count), advanced(count), surface(count), baseWave(count),
               signalX(count), signalY(count), velocityX(count), velocityY(count) {
-        if (!std::isfinite(dx) || !std::isfinite(dy) || !(dx > 0.0) || !(dy > 0.0)) {
+        if (!isValidCellSpacing(dx, dy)) {
             throw std::invalid_argument("Invalid patch geometry");
         }
         if (!activeMask.empty() && activeMask.size() != bed.size()) {
@@ -138,6 +140,15 @@ private:
     }
 
 public:
+    static bool isValidCellSpacing(double spacingX, double spacingY) {
+        if (!std::isfinite(spacingX) || !std::isfinite(spacingY)
+                || !(spacingX >= MIN_CELL_SPACING) || !(spacingY >= MIN_CELL_SPACING)) {
+            return false;
+        }
+        double area = spacingX * spacingY;
+        return std::isfinite(area) && area > 0.0;
+    }
+
     int width() const {
         return columns;
     }
@@ -524,5 +535,18 @@ private:
         }
     }
 };
+
+static_assert(std::numeric_limits<double>::is_iec559,
+        "ShallowWater requires IEEE-754 binary64 double");
+static_assert(sizeof(ShallowWater::Cell) == 32,
+        "ShallowWater::Cell ABI size must be 32 bytes");
+static_assert(alignof(ShallowWater::Cell) == 8,
+        "ShallowWater::Cell ABI alignment must be 8 bytes");
+static_assert(std::is_standard_layout_v<ShallowWater::Cell>,
+        "ShallowWater::Cell must be standard-layout");
+static_assert(std::is_trivially_copyable_v<ShallowWater::Cell>,
+        "ShallowWater::Cell must be trivially copyable");
+static_assert(sizeof(ShallowWater::Gradient) == 16,
+        "ShallowWater::Gradient ABI size must be 16 bytes");
 
 } // namespace phase10::fluid

@@ -171,6 +171,7 @@ public final class QuestLegacyAliasRepairRegression {
       int difficulty, int serial) {
     session.currentStage(stage);
     session.dungeonDifficulty(difficulty);
+    session.dungeonRunId("run-alias-repair");
     session.questNpc(serial, npc);
     session.noteQuestDeath(serial);
     sync.drainDeaths(session);

@@ -23,11 +23,13 @@ import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
 import org.jfzr.pvp.RaidInstanceService;
@@ -37,6 +39,22 @@ import org.jfzr.session.Stage;
 import org.jfzr.util.SlotKey;
 
 public final class WorldBossP12RouteRegression {
+  private static final int RANKS_FIELD_TAG = 59689;
+  private static final int PLAYER_RANK_FIELD_TAG = 36591;
+  private static final int GUILD_RANK_FIELD_TAG = 41314;
+
+  private record DecodedIndivRow(
+      long rank, long charId, String name, long classType, long damage, long guildId) {}
+
+  private record DecodedGuildRow(
+      long rank, long guildId, String name, long level, long damage, long members) {}
+
+  private record DecodedRankPage<T>(
+      long result, long pageIndex, long pageCount, long totalCount, List<T> rows) {}
+
+  private record DecodedContrib(
+      long type, List<DecodedIndivRow> players, List<DecodedGuildRow> guilds) {}
+
   private WorldBossP12RouteRegression() {}
 
   public static void main(String[] args) throws Exception {
@@ -98,6 +116,8 @@ public final class WorldBossP12RouteRegression {
       check(kill.applied() && kill.killedNow(), "boss killed by HeroB");
 
       verifySettlementAndClaimScenario(context, db, inst.instanceId(), sA, sB, sD);
+      verifyConvergedRoutesAndGuildTieBreakWithoutGameGuild();
+      verifyScaledDamageAndEnsureWindowAt();
     } finally {
       chA.finishAndReleaseAll();
       chB.finishAndReleaseAll();
@@ -114,14 +134,19 @@ public final class WorldBossP12RouteRegression {
     check(Arrays.equals(refresh.get(1).body(), Phase8EconomyCodec.worldBossRewardEmpty().body()),
         "empty 0x1ABF reward body mismatch");
 
-    Map<String, Object> indiv = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_INDIV_RANK, new byte[0]);
-    check(Long.valueOf(0L).equals(indiv.get("TotalCount")), "empty 0x0547 TotalCount=0");
-    Map<String, Object> guild = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]);
-    check(Long.valueOf(0L).equals(guild.get("TotalCount")), "empty 0x0806 TotalCount=0");
-    Map<String, Object> myRank = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_INDIV_MY, new byte[0]);
-    check(Long.valueOf(0L).equals(myRank.get("TotalCount")), "empty 0x1032 TotalCount=0");
-    Map<String, Object> contrib = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_CONTRIB, new byte[0]);
-    check(Long.valueOf(0L).equals(contrib.get("Type")), "empty 0x8C25 Type=0");
+    DecodedRankPage<DecodedIndivRow> indiv = sendAndDecodeIndivPage(
+        context, sA, RankingPersistenceService.OP_WB_INDIV_RANK, new byte[0]);
+    check(indiv.totalCount() == 0L && indiv.rows().isEmpty(), "empty 0x0547 TotalCount=0");
+    DecodedRankPage<DecodedGuildRow> guild = sendAndDecodeGuildPage(
+        context, sA, RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]);
+    check(guild.totalCount() == 0L && guild.rows().isEmpty(), "empty 0x0806 TotalCount=0");
+    DecodedRankPage<DecodedIndivRow> myRank = sendAndDecodeIndivPage(
+        context, sA, RankingPersistenceService.OP_WB_INDIV_MY, new byte[0]);
+    check(myRank.totalCount() == 0L && myRank.rows().isEmpty(), "empty 0x1032 TotalCount=0");
+    DecodedContrib contrib = sendAndDecodeContrib(
+        context, sA, RankingPersistenceService.OP_WB_CONTRIB, new byte[0]);
+    check(contrib.type() == 0L && contrib.players().isEmpty() && contrib.guilds().isEmpty(),
+        "empty 0x8C25 Type=0");
     Map<String, Object> result = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
     check(Long.valueOf(0L).equals(result.get("Rank")) && Long.valueOf(0L).equals(result.get("Rank_14")),
         "empty 0xB010 ranks=0");
@@ -143,18 +168,42 @@ public final class WorldBossP12RouteRegression {
     check(refresh.get(1).body()[16] == 0 && refresh.get(1).body()[17] == 0,
         "active 0x9ED3 not receivable yet");
 
-    Map<String, Object> indiv = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_INDIV_RANK, new byte[0]);
-    check(Long.valueOf(3L).equals(indiv.get("TotalCount")) && Long.valueOf(1L).equals(indiv.get("PageIndex")),
-        "active 0x0547 TotalCount=3 PageIndex=1");
-    Map<String, Object> guild = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]);
-    check(Long.valueOf(2L).equals(guild.get("TotalCount")) && Long.valueOf(1L).equals(guild.get("PageCount")),
-        "active 0x0806 TotalCount=2 PageCount=1");
-    Map<String, Object> myRank = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_INDIV_MY, new byte[0]);
-    check(Long.valueOf(3L).equals(myRank.get("TotalCount")) && Long.valueOf(1L).equals(myRank.get("PageIndex")),
-        "active 0x1032 TotalCount=3 PageIndex=1");
-    Map<String, Object> contrib = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_CONTRIB,
+    DecodedRankPage<DecodedIndivRow> indiv = sendAndDecodeIndivPage(
+        context, sA, RankingPersistenceService.OP_WB_INDIV_RANK, new byte[0]);
+    check(indiv.result() == 0L && indiv.totalCount() == 3L && indiv.pageIndex() == 1L
+        && indiv.rows().size() == 3,
+        "active 0x0547 TotalCount=3 PageIndex=1 rows=3");
+    check(indiv.rows().get(0).rank() == 1L && "HeroB".equals(indiv.rows().get(0).name())
+        && indiv.rows().get(0).damage() == 600L, "active 0x0547 #1 HeroB 600");
+    check(indiv.rows().get(1).rank() == 2L && "HeroC".equals(indiv.rows().get(1).name())
+        && indiv.rows().get(1).damage() == 500L, "active 0x0547 #2 HeroC 500");
+    check(indiv.rows().get(2).rank() == 3L && "HeroA".equals(indiv.rows().get(2).name())
+        && indiv.rows().get(2).damage() == 400L, "active 0x0547 #3 HeroA 400");
+
+    DecodedRankPage<DecodedGuildRow> guild = sendAndDecodeGuildPage(
+        context, sA, RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]);
+    check(guild.result() == 0L && guild.totalCount() == 2L && guild.pageCount() == 1L
+        && guild.rows().size() == 2,
+        "active 0x0806 TotalCount=2 PageCount=1 rows=2");
+    check(guild.rows().get(0).rank() == 1L && guild.rows().get(0).guildId() == 10L
+        && guild.rows().get(0).damage() == 900L && guild.rows().get(0).members() == 2L,
+        "active 0x0806 #1 guild=10 dmg=900");
+    check(guild.rows().get(1).rank() == 2L && guild.rows().get(1).guildId() == 20L
+        && guild.rows().get(1).damage() == 600L && guild.rows().get(1).members() == 1L,
+        "active 0x0806 #2 guild=20 dmg=600");
+
+    DecodedRankPage<DecodedIndivRow> myRank = sendAndDecodeIndivPage(
+        context, sA, RankingPersistenceService.OP_WB_INDIV_MY, new byte[0]);
+    check(myRank.result() == 0L && myRank.totalCount() == 3L && myRank.pageIndex() == 1L
+        && myRank.rows().size() == 3 && myRank.rows().get(2).charId() == sA.characterId(),
+        "active 0x1032 TotalCount=3 PageIndex=1 contains HeroA at #3");
+
+    DecodedContrib contrib = sendAndDecodeContrib(
+        context, sA, RankingPersistenceService.OP_WB_CONTRIB,
         new PacketWriter().u32(2).toByteArray());
-    check(Long.valueOf(2L).equals(contrib.get("Type")), "active 0x8C25 echoes Type=2");
+    check(contrib.type() == 2L && contrib.players().isEmpty() && contrib.guilds().size() == 2
+        && contrib.guilds().get(0).guildId() == 10L && contrib.guilds().get(0).damage() == 900L,
+        "active 0x8C25 Type=2 guild payload verified");
 
     Map<String, Object> resA = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
     check(Long.valueOf(0L).equals(resA.get("Index")) && Long.valueOf(25L).equals(resA.get("HpPercent")),
@@ -176,8 +225,8 @@ public final class WorldBossP12RouteRegression {
         "active 0xB010 HeroB Guild rank=2 dmg=600");
 
     Map<String, Object> earlyClaim = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
-    check(Long.valueOf(3L).equals(earlyClaim.get("Result")) && Long.valueOf(500L).equals(earlyClaim.get("Hp")),
-        "active 0x7C2B rejected with Result=3 and Hp=500");
+    check(Long.valueOf(3L).equals(earlyClaim.get("Result")) && Long.valueOf(2500L).equals(earlyClaim.get("Hp")),
+        "active 0x7C2B rejected with Result=3 and basis-point Hp=2500");
     System.out.println("Case 2 (active window ranks, Individual vs Guild 0xB010, early 0x7C2B reject): PASS");
   }
 
@@ -195,17 +244,19 @@ public final class WorldBossP12RouteRegression {
         "killed 0xB010 HeroB Guild rank=1 dmg=1100");
 
     Map<String, Object> nonParticipant = sendAndDecode(context, sD, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
-    check(Long.valueOf(4L).equals(nonParticipant.get("Result")), "non-participant 0x7C2B Result=4");
+    check(Long.valueOf(WorldBossQueries.ERR_NO_CONTRIBUTION).equals(nonParticipant.get("Result")),
+        "non-participant 0x7C2B Result=4");
 
     fillInventorySlots(db, sA.characterId(), 4);
     Map<String, Object> fullClaim = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
-    check(Long.valueOf(5L).equals(fullClaim.get("Result")), "full-inventory 0x7C2B Result=5");
+    check(Long.valueOf(WorldBossQueries.ERR_INVENTORY_FULL).equals(fullClaim.get("Result")),
+        "full-inventory 0x7C2B Result=6");
     check(claimCount(db, instanceId, sA.characterId()) == 0, "full-inventory rolled back wb_reward_claims");
     check(inventoryItemCount(db, sA.characterId(), "Item_WB_E2E") == 0, "full-inventory granted 0 items");
 
     freeInventorySlot(db, sA.characterId(), 3);
     Map<String, Object> okClaim = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
-    check(Long.valueOf(0L).equals(okClaim.get("Result")), "valid 0x7C2B returns Result=0");
+    check(Long.valueOf(WorldBossQueries.RESULT_OK).equals(okClaim.get("Result")), "valid 0x7C2B returns Result=0");
     check(claimCount(db, instanceId, sA.characterId()) == 1, "wb_reward_claims written once");
     check(inventoryItemCount(db, sA.characterId(), "Item_WB_E2E") == 1, "RewardInventory granted item");
 
@@ -215,9 +266,183 @@ public final class WorldBossP12RouteRegression {
         "post-claim 0x9ED3 IsReceivable=0 IsRankRewardReceived=1");
 
     Map<String, Object> dupClaim = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
-    check(Long.valueOf(2L).equals(dupClaim.get("Result")), "duplicate 0x7C2B returns Result=2");
+    check(Long.valueOf(WorldBossQueries.ERR_ALREADY_CLAIMED).equals(dupClaim.get("Result")),
+        "duplicate 0x7C2B returns Result=5");
     check(inventoryItemCount(db, sA.characterId(), "Item_WB_E2E") == 1, "duplicate 0x7C2B grants no extra item");
-    System.out.println("Case 3 (killed settlement, non-participant, full rollback, real claim & duplicate): PASS");
+
+    // HeroB did not claim inst; spawn next window and verify 0x7C2B returns ERR_WINDOW_SUPERSEDED (7).
+    Instant nextStart = Instant.now().minusSeconds(10);
+    WorldBossService.spawnInstance(
+        db, 0, 1, "WB_S", "WB_N", 2000L, nextStart, nextStart.plusSeconds(600), Instant.now());
+    Map<String, Object> supersededClaim = sendAndDecode(
+        context, sB, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
+    check(Long.valueOf(WorldBossQueries.ERR_WINDOW_SUPERSEDED).equals(supersededClaim.get("Result")),
+        "superseded 0x7C2B returns Result=7");
+    System.out.println("Case 3 (killed settlement, non-participant, full rollback, real claim, duplicate & superseded): PASS");
+  }
+
+  private static void verifyConvergedRoutesAndGuildTieBreakWithoutGameGuild() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-converged-tie-");
+    try (Database db = new Database(
+        tmpDir.resolve("minimal.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Instant t0 = Instant.parse("2026-12-23T12:00:00Z");
+      var inst = WorldBossService.spawnInstance(
+          db, 0, 1, "WB_S", "WB_N", 5_000L, t0, t0.plusSeconds(600), t0);
+      long id = inst.instanceId();
+      // Guild 200: 300 + 300 = 600, MAX(updated_at) = t0+20s (MIN = t0+10s).
+      WorldBossService.recordDamage(db, id, 201L, "G200_A", 200L, 1, 300L, t0.plusSeconds(10));
+      WorldBossService.recordDamage(db, id, 202L, "G200_B", 200L, 2, 300L, t0.plusSeconds(20));
+      // Guild 100: 600, MAX(updated_at) = t0+15s -> earlier MAX(updated_at) beats Guild 200!
+      WorldBossService.recordDamage(db, id, 101L, "G100_A", 100L, 3, 600L, t0.plusSeconds(15));
+
+      try (Connection conn = db.open()) {
+        var list = WorldBossService.guildLeaderboard(conn, id, 10);
+        var page = WorldBossService.guildLeaderboardPage(conn, id, 1, 10);
+        var rank100 = WorldBossService.guildRankFor(conn, id, 100L);
+        var rank200 = WorldBossService.guildRankFor(conn, id, 200L);
+        check(list.size() == 2 && list.get(0).guildId() == 100L && list.get(1).guildId() == 200L,
+            "guildLeaderboard tie-break uses MAX(updated_at) ASC");
+        check(page.items().get(0).guildId() == 100L && page.items().get(1).guildId() == 200L,
+            "guildLeaderboardPage matches guildLeaderboard");
+        check(rank100 != null && rank100.rank() == 1 && rank200 != null && rank200.rank() == 2,
+            "guildRankFor matches MAX(updated_at) ASC");
+        check(WorldBossRewards.guildContributionRank(conn, id, 100L) == 1
+            && WorldBossRewards.guildContributionRank(conn, id, 200L) == 2,
+            "WorldBossRewards.guildContributionRank matches MAX(updated_at) ASC");
+      }
+
+      // Exercise converged WorldBossQueries.handleRankSystemPacket for all 6 opcodes without game_guild.
+      Instant qTime = t0.plusSeconds(30);
+      byte[] indivWire = encodeConverged(dao, 101, WorldBossQueries.OP_WB_INDIV_RANK,
+          new PacketWriter().u32(1).toByteArray(), null, qTime);
+      var indivPage = decodeIndivPage(indivWire);
+      check(indivPage.totalCount() == 3L && indivPage.rows().size() == 3
+          && indivPage.rows().get(0).charId() == 101L && indivPage.rows().get(0).damage() == 600L,
+          "converged 0x0547 non-empty wire verified");
+
+      byte[] guildWire = encodeConverged(dao, 101, WorldBossQueries.OP_WB_GUILD_RANK,
+          new PacketWriter().u32(1).toByteArray(), null, qTime);
+      var guildPage = decodeGuildPage(guildWire);
+      check(guildPage.totalCount() == 2L && guildPage.rows().size() == 2
+          && guildPage.rows().get(0).guildId() == 100L && guildPage.rows().get(0).rank() == 1L
+          && guildPage.rows().get(1).guildId() == 200L && guildPage.rows().get(1).rank() == 2L,
+          "converged 0x0806 tie-break without game_guild verified");
+
+      byte[] myWire = encodeConverged(dao, 202, WorldBossQueries.OP_WB_INDIV_MY,
+          new byte[0], null, qTime);
+      var myPage = decodeIndivPage(myWire);
+      check(myPage.pageIndex() == 1L && myPage.rows().size() == 3,
+          "converged 0x1032 non-empty wire verified");
+
+      byte[] contribWire = encodeConverged(dao, 101, WorldBossQueries.OP_WB_CONTRIB,
+          new PacketWriter().u32(0).toByteArray(), null, qTime);
+      var contrib = decodeContrib(contribWire);
+      check(contrib.players().size() == 3 && contrib.guilds().size() == 2
+          && contrib.guilds().get(0).guildId() == 100L && contrib.guilds().get(1).guildId() == 200L,
+          "converged 0x8C25 tie-break without game_guild verified");
+
+      byte[] resWire = encodeConverged(dao, 101, WorldBossQueries.OP_WB_RESULT,
+          new byte[0], null, qTime);
+      var resDec = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(WorldBossQueries.OP_WB_RESULT), resWire);
+      check(Long.valueOf(1L).equals(resDec.get("Rank_14"))
+          && Long.valueOf(600L).equals(resDec.get("Contribute_16")),
+          "converged 0xB010 Guild 100 rank=1 without game_guild");
+
+      byte[] claimWire = encodeConverged(dao, 101, WorldBossQueries.OP_WB_DMG_REWARD,
+          new byte[0], null, qTime);
+      var claimDec = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(WorldBossQueries.OP_WB_DMG_REWARD), claimWire);
+      check(Long.valueOf(WorldBossQueries.ERR_CATALOG_UNAVAILABLE).equals(claimDec.get("Result")),
+          "converged 0x7C2B null catalog -> Result=8");
+      System.out.println("Case 4 (converged 6 opcodes & guild tie-break without game_guild): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyScaledDamageAndEnsureWindowAt() throws Exception {
+    String xml = """
+        <allm><WorldBossInfo>
+          <Enable value='true'/>
+          <Schedules>
+            <item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>
+            <item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>
+            <item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>
+            <item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>
+              <PlayTime value='300'/><NeedMembers value='1'/></item></value></item>
+          </Schedules>
+          <BossList><item><key value='0'/><value>
+            <Name value='s'/><Cautions value='s'/><StageId value='WB_S'/><NpcId value='WB_N'/>
+            <BackImagePath value=''/><BossImagePath value=''/>
+          </value></item></BossList>
+          <HpPerLevel><item><key value='1'/><value value='2000'/></item></HpPerLevel>
+          <DamageDivideFactor value='200'/><ElementalBonusRate value='1.5'/><PhysicalBonusRate value='0.5'/>
+          <UpdateInterval value='1'/>
+          <RewardPerLevel><item>
+            <Range value='(1,1)'/><FinishRewardId value='R_Main'/>
+            <DamageRewards><item><key value='0'/><value value='R_Main'/></item></DamageRewards>
+            <GuildRankRewards><item><key value='1'/><value value='R_Main'/></item></GuildRankRewards>
+            <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='R_Main'/></item></PlayerRankRewards>
+            <PlayerRankPercentRewards><item><ConditionRange value='(0,100)'/><RewardId value='R_Main'/></item></PlayerRankPercentRewards>
+          </item></RewardPerLevel>
+          <RewardItems>
+            <item><key value='R_Main'/><value><key value='Item_WB_E2E'/><value value='1'/></value></item>
+          </RewardItems>
+        </WorldBossInfo></allm>
+        """;
+    WorldBossCatalog catalog = WorldBossXml.read(xml.getBytes(StandardCharsets.UTF_8));
+    check(WorldBossService.computeScaledDamage(catalog, 2000L, true) == 15L,
+        "elemental scaled damage 2000 * 1.5 / 200 == 15");
+    check(WorldBossService.computeScaledDamage(catalog, 2000L, false) == 5L,
+        "physical scaled damage 2000 * 0.5 / 200 == 5");
+    check(WorldBossService.computeScaledDamage(catalog, 0L, true) == 0L
+        && WorldBossService.computeScaledDamage(catalog, -500L, false) == 0L,
+        "zero and negative rawDamage return 0");
+    check(WorldBossService.computeScaledDamage(catalog, Long.MAX_VALUE, true) > 0L,
+        "large rawDamage safely bounded");
+
+    Path tmpDir = Files.createTempDirectory("wb-scaled-window-");
+    try (Database db = new Database(
+        tmpDir.resolve("scaled.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0));
+        Connection conn = db.open()) {
+      // Saturday 2026-12-26 21:46:00+08:00 == 2026-12-26T13:46:00Z (inside 21:45..21:50+08).
+      Instant outside = Instant.parse("2026-12-26T13:40:00Z");
+      Instant inside = Instant.parse("2026-12-26T13:46:00Z");
+      check(WorldBossService.ensureWindowAt(conn, catalog, outside).isEmpty(),
+          "ensureWindowAt outside schedule returns empty");
+      check(!WorldBossService.hasSchema(conn), "outside ensureWindowAt creates no tables");
+
+      var created = WorldBossService.ensureWindowAt(conn, catalog, inside).orElseThrow();
+      var idempotent = WorldBossService.ensureWindowAt(conn, catalog, inside.plusSeconds(10)).orElseThrow();
+      check(created.instanceId() == idempotent.instanceId(), "ensureWindowAt is idempotent");
+
+      var rejectedZero = WorldBossService.recordScaledDamage(
+          conn, catalog, created.instanceId(), "501", "77", 0L, true, inside);
+      var rejectedNeg = WorldBossService.recordScaledDamage(
+          conn, catalog, created.instanceId(), "501", "77", -100L, false, inside);
+      check(!rejectedZero.applied() && !rejectedNeg.applied(), "zero/negative scaled damage rejected");
+
+      var applied = WorldBossService.recordScaledDamage(
+          conn, catalog, created.instanceId(), "501", "77", 2000L, true, inside);
+      check(applied.applied() && applied.appliedDamage() == 15L && applied.remainingHp() == 1985L,
+          "recordScaledDamage applies scaled damage 15");
+      System.out.println("Case 5 (computeScaledDamage, recordScaledDamage & ensureWindowAt): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static byte[] encodeConverged(
+      P12WaveStateDao dao, int characterId, int opcode, byte[] reqBody,
+      WorldBossCatalog catalog, Instant now) {
+    Map<String, Object> ov = new java.util.LinkedHashMap<>();
+    WorldBossQueries.handleRankSystemPacket(
+        dao, characterId, null, new Packet(opcode, reqBody), ov, catalog, now);
+    var schema = P12BinaryWireCodec.route(opcode);
+    check(schema != null && schema.emitsReply(), "schema exists for 0x" + Integer.toHexString(opcode));
+    return P12BinaryWireCodec.encodeReply(schema, ov).body();
   }
 
   private static Session createPlayerSession(
@@ -256,12 +481,110 @@ public final class WorldBossP12RouteRegression {
 
   private static Map<String, Object> sendAndDecode(
       GameContext context, Session session, int opcode, byte[] body) {
+    Packet reply = sendSingleReply(context, session, opcode, body);
+    var schema = P12BinaryWireCodec.route(opcode);
+    return P12BinaryWireCodec.decodeReply(schema, reply.body());
+  }
+
+  private static Packet sendSingleReply(
+      GameContext context, Session session, int opcode, byte[] body) {
     List<Packet> replies = sendAndDrain(context, session, opcode, body);
     check(replies.size() == 1, "expected 1 S2C reply for 0x" + Integer.toHexString(opcode)
         + ", got " + replies.size());
     var schema = P12BinaryWireCodec.route(opcode);
-    check(replies.get(0).opcode() == schema.s2cOpcode(), "S2C opcode mismatch for 0x" + Integer.toHexString(opcode));
-    return P12BinaryWireCodec.decodeReply(schema, replies.get(0).body());
+    check(replies.get(0).opcode() == schema.s2cOpcode(),
+        "S2C opcode mismatch for 0x" + Integer.toHexString(opcode));
+    return replies.get(0);
+  }
+
+  private static DecodedRankPage<DecodedIndivRow> sendAndDecodeIndivPage(
+      GameContext context, Session session, int opcode, byte[] body) {
+    return decodeIndivPage(sendSingleReply(context, session, opcode, body).body());
+  }
+
+  private static DecodedRankPage<DecodedGuildRow> sendAndDecodeGuildPage(
+      GameContext context, Session session, int opcode, byte[] body) {
+    return decodeGuildPage(sendSingleReply(context, session, opcode, body).body());
+  }
+
+  private static DecodedContrib sendAndDecodeContrib(
+      GameContext context, Session session, int opcode, byte[] body) {
+    return decodeContrib(sendSingleReply(context, session, opcode, body).body());
+  }
+
+  private static DecodedRankPage<DecodedIndivRow> decodeIndivPage(byte[] wire) {
+    PacketReader reader = new PacketReader(wire);
+    long result = reader.u32();
+    long pageIndex = reader.u32();
+    long pageCount = reader.u32();
+    long totalCount = reader.u32();
+    List<DecodedIndivRow> rows = readIndivArray(reader, RANKS_FIELD_TAG);
+    check(reader.remaining() == 0, "indiv page trailing bytes: " + reader.remaining());
+    return new DecodedRankPage<>(result, pageIndex, pageCount, totalCount, rows);
+  }
+
+  private static DecodedRankPage<DecodedGuildRow> decodeGuildPage(byte[] wire) {
+    PacketReader reader = new PacketReader(wire);
+    long result = reader.u32();
+    long pageIndex = reader.u32();
+    long pageCount = reader.u32();
+    long totalCount = reader.u32();
+    List<DecodedGuildRow> rows = readGuildArray(reader, RANKS_FIELD_TAG);
+    check(reader.remaining() == 0, "guild page trailing bytes: " + reader.remaining());
+    return new DecodedRankPage<>(result, pageIndex, pageCount, totalCount, rows);
+  }
+
+  private static DecodedContrib decodeContrib(byte[] wire) {
+    PacketReader reader = new PacketReader(wire);
+    long type = reader.u32();
+    List<DecodedIndivRow> players = readIndivArray(reader, PLAYER_RANK_FIELD_TAG);
+    List<DecodedGuildRow> guilds = readGuildArray(reader, GUILD_RANK_FIELD_TAG);
+    check(reader.remaining() == 0, "contrib trailing bytes: " + reader.remaining());
+    return new DecodedContrib(type, players, guilds);
+  }
+
+  private static List<DecodedIndivRow> readIndivArray(PacketReader reader, int expectedTag) {
+    check(reader.u16() == expectedTag, "indiv array field tag mismatch");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "indiv array type tag mismatch");
+    int count = (int) reader.u32();
+    List<DecodedIndivRow> out = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      reader.u16();
+      check(reader.u16() == WorldBossRankRoutes.INDIV_RANK_ELEM_TYPE16, "indiv elem type16");
+      long rank = reader.u32();
+      long charId = reader.u64();
+      String name = readWstr(reader);
+      long classType = reader.u32();
+      long damage = reader.u64();
+      long guildId = reader.u64();
+      out.add(new DecodedIndivRow(rank, charId, name, classType, damage, guildId));
+    }
+    return out;
+  }
+
+  private static List<DecodedGuildRow> readGuildArray(PacketReader reader, int expectedTag) {
+    check(reader.u16() == expectedTag, "guild array field tag mismatch");
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "guild array type tag mismatch");
+    int count = (int) reader.u32();
+    List<DecodedGuildRow> out = new ArrayList<>(count);
+    for (int i = 0; i < count; i++) {
+      reader.u16();
+      check(reader.u16() == WorldBossRankRoutes.GUILD_RANK_ELEM_TYPE16, "guild elem type16");
+      long rank = reader.u32();
+      long guildId = reader.u64();
+      String name = readWstr(reader);
+      long level = reader.u32();
+      long damage = reader.u64();
+      long members = reader.u32();
+      out.add(new DecodedGuildRow(rank, guildId, name, level, damage, members));
+    }
+    return out;
+  }
+
+  private static String readWstr(PacketReader reader) {
+    int units = reader.u16();
+    byte[] raw = reader.bytes(units * 2);
+    return new String(raw, 0, Math.max(0, raw.length - 2), StandardCharsets.UTF_16LE);
   }
 
   private static void seedInventoryCatalog(Database db) throws SQLException {
@@ -286,6 +609,8 @@ public final class WorldBossP12RouteRegression {
       st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
           + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
       st.execute("INSERT OR REPLACE INTO ItemInfo VALUES(7101, 'Item_WB_E2E', 'CONSUME_TAB', 99, 0, 'HIGH', 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS game_guild("
+          + "id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL DEFAULT '', level INTEGER NOT NULL DEFAULT 0)");
     }
   }
 

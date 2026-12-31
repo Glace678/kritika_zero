@@ -52,6 +52,21 @@ final class P12SessionCaptchaStore {
     CHALLENGES.clear();
   }
 
+  static void clearCharacter(int characterId) {
+    if (characterId <= 0) {
+      return;
+    }
+    ChallengeState state = CHALLENGES.remove(characterId);
+    if (state != null) {
+      synchronized (state) {
+        state.expectedKey = "";
+        state.expiresAtMs = 0L;
+        state.failCount = 0;
+        state.cooldownUntilMs = 0L;
+      }
+    }
+  }
+
   static boolean hasPending(int characterId) {
     if (characterId <= 0) {
       return false;

@@ -18,12 +18,9 @@ public final class WearSync {
       return false;
     }
 
-    var ch = gameContext.characters().findById(clientSession.characterId());
-    if (ch == null) {
-      return false;
-    }
-    var owned = gameContext.characters().findByName(clientSession.account(), ch.name());
-    return owned != null && owned.id() == ch.id();
+    return gameContext
+        .characters()
+        .isActiveOwned(clientSession.account(), clientSession.characterId());
   }
 
   public static void publish(GameContext gameContext, Session clientSession) {

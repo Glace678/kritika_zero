@@ -180,11 +180,15 @@ final class P12TownOtherPlayerDetailService {
     overrides.put("CurrentVipStep", profile.vipStep());
     overrides.put("IsOvercome", profile.overcome());
     overrides.put("OverPower", Math.max(0L, overPower));
+    Map<Long, String> givenNames =
+        stateDao.runRead(
+            conn -> P12TownConvenienceService.loadEquipGivenNames(conn, profile.characterId()));
     P12OtherPlayerDetailWire.putContainers(
         profile.tolerances(),
         stats,
         appearance,
         equipment,
+        givenNames,
         profile.customParts(),
         profile.unlockedSlots(),
         profile.selectedTitles(),

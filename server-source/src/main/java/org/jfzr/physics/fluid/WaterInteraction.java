@@ -11,6 +11,8 @@ package org.jfzr.physics.fluid;
  * The SWE patch has unit-density conserved momentum; the action boundary uses SI impulse (N·s).
  */
 public final class WaterInteraction {
+    private static final double MAX_FLUID_REACTION_SPEED = 12.0;
+
     private WaterInteraction() {
     }
 
@@ -69,11 +71,30 @@ public final class WaterInteraction {
         double fluidMass = density * target.depth() * patch.cellWidth() * patch.cellHeight();
         // Reduced mass bounds relative-velocity reduction to the selected fraction of an inelastic contact.
         double reducedMass = 1.0 / (1.0 / actorMass + 1.0 / fluidMass);
-        double transferX = action.transfer * reducedMass * (vx - target.qx() / target.depth());
-        double transferY = action.transfer * reducedMass * (vy - target.qy() / target.depth());
+        double fluidVx = clampFluidVelocity(target.qx() / target.depth());
+        double fluidVy = clampFluidVelocity(target.qy() / target.depth());
+        double transferX = action.transfer * reducedMass * (vx - fluidVx);
+        double transferY = action.transfer * reducedMass * (vy - fluidVy);
+        double maxImpulse = actorMass * MAX_FLUID_REACTION_SPEED;
+        double impulseMag = Math.hypot(transferX, transferY);
+        if (!Double.isFinite(impulseMag)) {
+            return new Exchange(0.0, 0.0, 0.0, null);
+        }
+        if (impulseMag > maxImpulse) {
+            double scale = maxImpulse / impulseMag;
+            transferX *= scale;
+            transferY *= scale;
+        }
         double fluidWork = patch.impulse(cellX, cellY, transferX / density, transferY / density) * density;
         Splash splash = new Splash((cellX + 0.5) * patch.cellWidth(), target.elevation() + target.depth(),
                 (cellY + 0.5) * patch.cellHeight(), 0.5 * vx, 0.5 * vy, action.splashSpeed);
         return new Exchange(-transferX, -transferY, fluidWork, splash);
+    }
+
+    private static double clampFluidVelocity(double velocity) {
+        if (Double.isNaN(velocity)) {
+            return 0.0;
+        }
+        return Math.max(-MAX_FLUID_REACTION_SPEED, Math.min(MAX_FLUID_REACTION_SPEED, velocity));
     }
 }

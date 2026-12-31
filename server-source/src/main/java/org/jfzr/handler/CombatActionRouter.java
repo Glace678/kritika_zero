@@ -12,10 +12,14 @@ import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.combat.ai.MonsterAiScheduler;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.fairplay.EconomyAndProtocolValidator;
+import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.MonsterLootSync;
+import org.jfzr.game.QuestSceneSync;
 import org.jfzr.game.ReviveSync;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.protocol.CombatHandler;
@@ -82,20 +86,19 @@ public final class CombatActionRouter {
     } catch (IllegalArgumentException malformedFrame) {
       return;
     }
-    int skillHash = StageCombatState.readU32Static(payload, 0);
     GameContext ctx = game == null ? null : game.ctx;
-    long cooldownMs = resolveSkillCooldownMs(ctx, skillHash);
-    long mpCost = resolveSkillMpCost(ctx, skillHash);
-    org.jfzr.fairplay.Signal castSignal =
-        org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
-            ctx == null ? null : ctx.database(), clientSession, skillHash, cooldownMs, mpCost);
-    if (!castSignal.allowedEvent() && org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()) {
+    if (ctx == null || clientSession == null) {
       return;
     }
     double hpBefore = clientSession.combatPlayerHp();
     if (clientSession.stageRoom().combat().useSkill(
         clientSession, payload, ctx.nativeLaunches(), ctx.skillBlessings(),
         change -> ctx.sendPacket(clientSession, change))) {
+      int skillHash = StageCombatState.readU32Static(payload, 0);
+      long cooldownMs = resolveSkillCooldownMs(ctx, skillHash);
+      long mpCost = resolveSkillMpCost(ctx, clientSession, skillHash);
+      org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
+          ctx.database(), clientSession, skillHash, cooldownMs, mpCost);
       double mpAfter = clientSession.combatPlayerMp();
       double hpAfter = clientSession.combatPlayerHp();
       Map<String, Double> resourceSync;
@@ -128,7 +131,7 @@ public final class CombatActionRouter {
     return org.jfzr.combat.SkillCast.cooldownMillis(java.nio.file.Path.of(root), skillHash);
   }
 
-  static long resolveSkillMpCost(GameContext ctx, int skillHash) {
+  static long resolveSkillMpCost(GameContext ctx, Session clientSession, int skillHash) {
     if (ctx == null || ctx.config() == null) {
       return 0L;
     }
@@ -136,10 +139,21 @@ public final class CombatActionRouter {
     if (root == null || root.isBlank()) {
       return 0L;
     }
-    return org.jfzr.combat.SkillCast.mpCost(java.nio.file.Path.of(root), skillHash);
+    double maxMp = clientSession == null
+        ? 0d
+        : clientSession.actorStatusValues().getOrDefault("MaxMp", 0d);
+    return org.jfzr.combat.SkillCast.mpCost(java.nio.file.Path.of(root), skillHash, maxMp);
+  }
+
+  private static boolean isBlockedByDeath(Session clientSession) {
+    return clientSession == null
+        || (!clientSession.villageEntry() && clientSession.combatPlayerHp() == 0.0);
   }
 
   static void onStageReward(GameHandler game, Session clientSession, Packet packet) {
+    if (isBlockedByDeath(clientSession)) {
+      return;
+    }
     var tower = clientSession.stageRoom().combat().tower();
     if (tower != null) {
       tower.reserveServiceSlot(clientSession);
@@ -152,6 +166,9 @@ public final class CombatActionRouter {
   }
 
   static void onRequestAdditionalNpcPop(GameHandler game, Session clientSession, Packet packet) {
+    if (isBlockedByDeath(clientSession)) {
+      return;
+    }
     clientSession.stageRoom().waves().handle(game.ctx, clientSession, packet);
   }
 
@@ -251,6 +268,7 @@ public final class CombatActionRouter {
     long baselineAttackCount, baselineWindowMs, fromPlayerSinceReset;
     long reportedFromPlayer, reportedToPlayer, alertCount;
     long lastAlertMs = Long.MIN_VALUE;
+    boolean hitDropBlocked;
   }
 
   private static final Map<Session, IncomingHitAuditState> HIT_DROP_AUDITS =
@@ -285,11 +303,58 @@ public final class CombatActionRouter {
       return HitDropAuditSnapshot.EMPTY;
     }
     ProjectileHitCounts counts = parseProjectileHitCounts(payload, clientSession.playerSerial());
-    var window = attackWindow == null ? MonsterAiScheduler.AttackWindowSnapshot.EMPTY : attackWindow;
+    return auditProjectileHit(
+        null, clientSession, counts.fromPlayer(), counts.toPlayer(), attackWindow);
+  }
+
+  public static HitDropAuditSnapshot auditProjectileHit(
+      Database db,
+      Session clientSession,
+      int fromPlayer,
+      int verifiedToPlayer,
+      MonsterAiScheduler.AttackWindowSnapshot attackWindow) {
+    if (clientSession == null) {
+      return HitDropAuditSnapshot.EMPTY;
+    }
+    ProjectileHitCounts counts =
+        new ProjectileHitCounts(Math.max(0, fromPlayer), Math.max(0, verifiedToPlayer));
+    var window =
+        attackWindow == null ? MonsterAiScheduler.AttackWindowSnapshot.EMPTY : attackWindow;
     IncomingHitAuditState state =
         HIT_DROP_AUDITS.computeIfAbsent(clientSession, ignored -> new IncomingHitAuditState());
+    HitDropAuditSnapshot snapshot;
+    boolean alerted;
     synchronized (state) {
-      return updateHitDropAudit(clientSession, state, counts, window);
+      long alertsBefore = state.alertCount;
+      snapshot = updateHitDropAudit(clientSession, state, counts, window);
+      alerted = snapshot.alertCount() > alertsBefore;
+    }
+    if (alerted) {
+      FairPlayReportBridge.checkProtocolMessage(
+          db,
+          clientSession,
+          EconomyAndProtocolValidator.Scene.STAGE,
+          EconomyAndProtocolValidator.Scene.STAGE,
+          snapshot.unreportedAttackWindows(),
+          HIT_DROP_MIN_ATTACK_WINDOWS - 1L);
+    }
+    return snapshot;
+  }
+
+  public static boolean isHitDropBlocked(Session clientSession) {
+    if (clientSession == null) {
+      return false;
+    }
+    IncomingHitAuditState state = HIT_DROP_AUDITS.get(clientSession);
+    if (state == null) {
+      return false;
+    }
+    synchronized (state) {
+      if (state.roomRef.get() != clientSession.stageRoom()) {
+        state.hitDropBlocked = false;
+        return false;
+      }
+      return state.hitDropBlocked;
     }
   }
 
@@ -306,6 +371,7 @@ public final class CombatActionRouter {
       state.roomRef = new WeakReference<>(room);
       state.baselineAttackCount = state.baselineWindowMs = state.fromPlayerSinceReset = 0L;
       state.lastAlertMs = Long.MIN_VALUE;
+      state.hitDropBlocked = false;
     }
     state.reportedFromPlayer += counts.fromPlayer();
     state.reportedToPlayer += counts.toPlayer();
@@ -314,6 +380,7 @@ public final class CombatActionRouter {
       state.baselineWindowMs = window.lastWindowMs();
       state.fromPlayerSinceReset = 0L;
       state.lastAlertMs = Long.MIN_VALUE;
+      state.hitDropBlocked = false;
       return new HitDropAuditSnapshot(state.alertCount, state.reportedFromPlayer, state.reportedToPlayer, 0L);
     }
     state.fromPlayerSinceReset += counts.fromPlayer();
@@ -326,6 +393,9 @@ public final class CombatActionRouter {
         && spanMs >= HIT_DROP_MIN_WINDOW_SPAN_MS && cooled) {
       state.alertCount++;
       state.lastAlertMs = window.lastWindowMs();
+      if (FairPlayReportBridge.enforceReportsEnabled()) {
+        state.hitDropBlocked = true;
+      }
       log.warn(
           "[combat][audit] 0xA6B8 疑似受击掉包免伤 session={} charId={} serial={} attackWindows={} "
               + "fromPlayer={} toPlayer={} spanMs={} alerts={}",
@@ -375,13 +445,18 @@ public final class CombatActionRouter {
     synchronized (SESSION_HIT_GUARDS) {
       guard = SESSION_HIT_GUARDS.computeIfAbsent(session, ignored -> new HitFeedbackValidator());
     }
+    int playerSerial = session.playerSerial();
+    var room = session.stageRoom();
+    StageCombatState combat = room == null ? null : room.combat();
+    boolean hasRoomEntities = combat != null && combat.hasAnyKnownCombatEntity();
     boolean[] keep = new boolean[inspectHits];
     int keptHits = 0;
     for (int i = 0; i < inspectHits; i++) {
       int hitOffset = PROJECTILE_HIT_HEADER_BYTES + i * PROJECTILE_HIT_ENTRY_BYTES;
       int targetSerial = StageCombatState.readU32Static(body, hitOffset + 8);
       int attackerSerial = StageCombatState.readU32Static(body, hitOffset + 12);
-      if ((targetSerial == 0 && attackerSerial == 0) || guard.claimPair(attackerSerial, targetSerial, nowNanos)) {
+      if (isEligibleProjectileHitPair(combat, hasRoomEntities, playerSerial, attackerSerial, targetSerial)
+          && guard.claimPair(attackerSerial, targetSerial, nowNanos)) {
         keep[i] = true;
         keptHits++;
       }
@@ -391,6 +466,25 @@ public final class CombatActionRouter {
     }
     log.warn("[combat] 0xA6B8 会话同目标高频命中过滤 hits={} → 保留 {} 条", new Object[] {inspectHits, keptHits});
     return repackProjectileHits(body, inspectHits, keep, keptHits);
+  }
+
+  private static boolean isEligibleProjectileHitPair(
+      StageCombatState combat, boolean hasRoomEntities, int playerSerial, int attackerSerial, int targetSerial) {
+    if (attackerSerial <= 0 || targetSerial <= 0 || attackerSerial == targetSerial) {
+      return false;
+    }
+    if (playerSerial > 0) {
+      boolean fromPlayer = attackerSerial == playerSerial;
+      boolean toPlayer = targetSerial == playerSerial;
+      if (fromPlayer == toPlayer) {
+        return false;
+      }
+      int peerSerial = fromPlayer ? targetSerial : attackerSerial;
+      return !hasRoomEntities || combat.hasKnownCombatEntity(peerSerial);
+    }
+    return !hasRoomEntities
+        || combat.hasKnownCombatEntity(attackerSerial)
+        || combat.hasKnownCombatEntity(targetSerial);
   }
 
   private static byte[] dedupProjectileHitEntries(byte[] body, long claimedHits, int availableHits, int inspectHits) {
@@ -461,17 +555,28 @@ public final class CombatActionRouter {
         && StageCombatState.readU32Static(payload, 4) == 0) {
       return;
     }
+    ProjectileHitCounts rawCounts = parseProjectileHitCounts(payload, clientSession.playerSerial());
+    if (FairPlayReportBridge.enforceReportsEnabled()
+        && isHitDropBlocked(clientSession)
+        && rawCounts.toPlayer() == 0) {
+      return;
+    }
+    long hitsBefore = clientSession.stageRoom().metrics().questEvidence().hits();
     org.jfzr.combat.CombatFeedbackSync.start(game.ctx, clientSession);
-    auditProjectileHit(
-        clientSession,
-        payload,
-        MonsterAiScheduler.latestAttackWindowSnapshot(clientSession.playerSerial()));
     int onHitReport =
         CombatHandler.onHitReport(
             clientSession,
             payload,
             (number, out) ->
                 game.ctx.sendPacket(clientSession, new Packet(number, out)));
+    long hitsDelta = clientSession.stageRoom().metrics().questEvidence().hits() - hitsBefore;
+    int verifiedToPlayer = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, hitsDelta));
+    auditProjectileHit(
+        game.ctx.database(),
+        clientSession,
+        rawCounts.fromPlayer(),
+        verifiedToPlayer,
+        MonsterAiScheduler.latestAttackWindowSnapshot(clientSession.playerSerial()));
     org.jfzr.combat.CombatFeedbackSync.flush(game.ctx, clientSession);
     game.questSync.drainDeaths(clientSession);
     MonsterLootSync.drain(game.ctx, clientSession);
@@ -537,6 +642,11 @@ public final class CombatActionRouter {
   }
 
   static void sendWarpGateOpen(GameHandler game, Session clientSession, String trigger) {
+    sendWarpGateOpen(game, clientSession, trigger, true);
+  }
+
+  static void sendWarpGateOpen(
+      GameHandler game, Session clientSession, String trigger, boolean freshClear) {
     if (GameHandler.OFFICIAL_ONLY) {
       log.info(
           "[Game] \uff08Phase 1\uff1a\u8df3\u8fc7\u81ea\u52a0\u5e27"
@@ -545,22 +655,29 @@ public final class CombatActionRouter {
       return;
     }
 
+    String moviePath = QuestSceneSync.sectorClearMoviePath(game.ctx, clientSession, freshClear);
     game.ctx.sendPacket(
-        clientSession, new Packet(15710, CombatHandler.buildSectorClear(0, "", false)));
+        clientSession, new Packet(15710, CombatHandler.buildSectorClear(0, moviePath, false)));
     game.ctx.sendPacket(
         clientSession,
         new Packet(17361, CombatHandler.buildEnableWarpGate(CombatHandler.WARP_GATE_RESULT)));
-    String currentStage = clientSession.currentStage();
-    List<String> sectors =
-        currentStage == null ? List.of() : game.ctx.stageInfos().sectors(currentStage);
-    if (!sectors.isEmpty()
-        && sectors.stream()
-            .allMatch(
-                sectorId ->
-                    clientSession
-                        .clearedSectors()
-                        .contains(currentStage + "/" + sectorId))) {
-      game.questSync.stageEvent(clientSession, true, true);
+    if (freshClear) {
+      String currentStage = clientSession.currentStage();
+      List<String> sectors =
+          currentStage == null ? List.of() : game.ctx.stageInfos().sectors(currentStage);
+      boolean allCleared =
+          !sectors.isEmpty()
+              && sectors.stream()
+                  .allMatch(
+                      sectorId ->
+                          clientSession
+                              .clearedSectors()
+                              .contains(currentStage + "/" + sectorId));
+      if (allCleared) {
+        game.questSync.stageEvent(clientSession, true, true);
+      } else {
+        game.questSync.dispatchSectorCinematic(clientSession, true);
+      }
     }
 
     log.info(
