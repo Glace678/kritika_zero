@@ -31,7 +31,6 @@ public final class Phase9Auction {
   private static final int MAX_FEE_BPS = 5000;
   static final int MAX_ACTIVE_LISTINGS = 32;
   private static final int MATERIAL_EXPIRY_BATCH_LIMIT = 100;
-  private static final int PRICE_HISTORY_WINDOW = 20;
   private static final String AUCTION_SENDER = "拍卖行";
   private static final String[] ESCROW_METADATA_SNAPSHOT_TABLES = {
     "economy_escrow_enchants",
@@ -275,7 +274,9 @@ public final class Phase9Auction {
         ? Math.addExact(listing.currentBid(), 1L)
         : Math.max(1L, listing.startBid());
     require(bidAmount >= minBid);
-    checkBidAbnormalPrice(conn, listing, bidderId, bidAmount, nowSec);
+    P12MarketAudit.auditAuctionDealPrice(
+        conn, "AUCTION_BID", listingId, listing.sellerId(), bidderId,
+        listing.itemId(), bidAmount, listing.stackCount(), nowSec, true, false);
     collectPrice(conn, listing, bidderId, bidAmount);
     if (listing.currentBidderId() > 0L && listing.currentBid() > 0L) {
       exec(conn, "UPDATE auction_bids SET status='OUTBID' WHERE listing_id=? AND status='ACTIVE'", listingId);
@@ -364,7 +365,7 @@ public final class Phase9Auction {
         || !TradeModels.tableExists(conn, "p12_market_deal_history")) {
       return null;
     }
-    long referencePrice = queryReferenceUnitPrice(conn, itemId);
+    long referencePrice = P12MarketAudit.queryReferenceUnitPrice(conn, itemId);
     if (referencePrice <= 0L) {
       return null;
     }
@@ -392,51 +393,6 @@ public final class Phase9Auction {
           dev.unitPrice(), dev.referencePrice(), dev.ratio());
     }
     return null;
-  }
-
-  private static void checkBidAbnormalPrice(
-      Connection conn, Listing listing, long bidderId, long bidAmount, long nowSec)
-      throws SQLException {
-    PriceDeviation dev = inspectPriceDeviation(conn, listing.itemId(), bidAmount, listing.stackCount());
-    if (dev == null) {
-      return;
-    }
-    double blockThreshold = P12MarketAudit.hardBlockPriceRatio();
-    if (blockThreshold > 0.0 && dev.ratio() >= blockThreshold) {
-      log.warn(
-          "[market-audit] event=ABNORMAL_PRICE_BLOCK channel=AUCTION_BID refId={} item={} unit={} ref={} ratio={}",
-          listing.listingId(), listing.itemId(), dev.unitPrice(), dev.referencePrice(), dev.ratio());
-      throw new P12MarketAudit.AbnormalPriceBlockedException(
-          "AUCTION_BID", listing.listingId(), listing.sellerId(), bidderId,
-          listing.itemId(), dev.unitPrice(), dev.referencePrice(), dev.ratio());
-    }
-    double warnThreshold = P12MarketAudit.abnormalPriceRatio();
-    if (warnThreshold > 0.0 && dev.ratio() >= warnThreshold) {
-      log.warn(
-          "[market-audit] event=ABNORMAL_PRICE channel=AUCTION_BID refId={} item={} unit={} ref={} ratio={}",
-          listing.listingId(), listing.itemId(), dev.unitPrice(), dev.referencePrice(), dev.ratio());
-      P12MarketAudit.recordAuditEventInTx(
-          conn, "ABNORMAL_PRICE", "AUCTION_BID", listing.listingId(),
-          listing.sellerId(), bidderId, listing.itemId(),
-          dev.unitPrice(), dev.referencePrice(), dev.ratio(),
-          false, "price deviation exceeded warning threshold", nowSec);
-    }
-  }
-
-  private static long queryReferenceUnitPrice(Connection conn, String itemId) throws SQLException {
-    String sql =
-        "SELECT AVG(unit_price) FROM ("
-            + "SELECT unit_price FROM p12_market_deal_history WHERE item_id = ?"
-            + " ORDER BY deal_id DESC LIMIT " + PRICE_HISTORY_WINDOW + ")";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, itemId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next() || rs.getObject(1) == null) {
-          return 0L;
-        }
-        return Math.max(0L, Math.round(rs.getDouble(1)));
-      }
-    }
   }
 
   static Settlement executeBuyout(
