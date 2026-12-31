@@ -50,6 +50,16 @@ public final class ReviveSync {
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr("当前没有可用的复活次数或复活石。")));
       return;
     }
+    publishReviveSuccess(ctx, clientSession, role.name(), resources, receipt);
+  }
+
+  private static void publishReviveSuccess(
+      GameContext ctx,
+      Session clientSession,
+      String roleName,
+      ConsumableUseDao$Resources resources,
+      ReviveDao.Receipt receipt) {
+    P12CombatReports.authorizeRebirth(clientSession);
     long remaining = (long) receipt.freeLeft() + receipt.daily() + receipt.owned();
     P12CombatReports.authorizeRebirth(clientSession);
     ctx.sendRaw(
@@ -57,7 +67,7 @@ public final class ReviveSync {
         new Packet(
             ReviveCodec.RESULT,
             ReviveCodec.success(
-                role.name(), role.name(), (int) Math.min(Integer.MAX_VALUE, remaining))));
+                roleName, roleName, (int) Math.min(Integer.MAX_VALUE, remaining))));
     ConsumableResourceSync.publish(
         ctx,
         clientSession,

@@ -1310,6 +1310,7 @@ public final class P12CombatReportRegression {
     verifyHitRateLimitEvictionAndRangeFailClosed();
     verifyProjectileHitEntityWhitelistPreFilter();
     verifyDeathRebirthOwnershipAndRadiusHardening();
+    verifyReviveSyncAuthorizesRebirthPoseEndToEnd();
     verifySectorRenewAndCrossPlayerBuffFloorIsolation();
     verifyDeadlyGaugeAndCombatReportValuesHardening();
     verifyNativeFloorWireDecodingAndValidation();
@@ -2235,6 +2236,221 @@ public final class P12CombatReportRegression {
       P12CombatReports.clearState(session);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static byte[] reviveRequestBody(
+      String target, boolean instant, boolean event, boolean worldBoss) {
+    return new PacketWriter()
+        .bytes(RoleListBuilder.wstr(target))
+        .u8(instant ? 1 : 0)
+        .u8(event ? 1 : 0)
+        .u8(worldBoss ? 1 : 0)
+        .toByteArray();
+  }
+
+  private static void verifyReviveSyncAuthorizesRebirthPoseEndToEnd() throws Exception {
+    Path dir = Files.createTempDirectory("p12-revive-sync-e2e-");
+    Path dbPath = dir.resolve("revive-e2e.sqlite");
+    String prevRequireToken = System.getProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP);
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = new Session("p12-revive-sync-e2e", channel, Stage.GAME);
+    org.jfzr.config.ServerConfig base = org.jfzr.config.ServerConfig.load();
+    Path resDir =
+        Files.isDirectory(Path.of("resource-minimal"))
+            ? Path.of("resource-minimal")
+            : Path.of("../resource-minimal");
+    org.jfzr.config.ServerConfig cfg =
+        new org.jfzr.config.ServerConfig(
+            base.bindAddress(),
+            base.worldStatusPort(),
+            base.gatewayPort(),
+            base.gamePort(),
+            dbPath.toString(),
+            resDir.toAbsolutePath().toString(),
+            base.frameMode(),
+            base.frameDumpLimit(),
+            base.worldName(),
+            base.worldStatusText(),
+            base.advertiseHost(),
+            base.logLevel(),
+            base.worldStatusReplyEnabled(),
+            base.worldStatusReplyOp(),
+            base.handshakeReplyEnabled(),
+            base.loginBatchReplayEnabled(),
+            base.loginBatchReplyIndices(),
+            base.autoAdvanceEnabled(),
+            base.autoAdvanceSec(),
+            base.roleListFrom(),
+            base.roleListTo(),
+            base.keepAliveSec(),
+            base.keepAliveEnabled(),
+            base.worldStatusPushHex(),
+            org.jfzr.balance.SoloBalance.VANILLA);
+    try (Database db = new Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+        BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
+      db.applySchema();
+      var ctor =
+          org.jfzr.game.GameContext.class.getDeclaredConstructor(
+              org.jfzr.config.ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      try (org.jfzr.game.GameContext ctx = ctor.newInstance(cfg, db)) {
+        String roleName = "ReviveHero";
+        try (var conn = db.open();
+            var st = conn.createStatement()) {
+          st.execute("ALTER TABLE game_character ADD COLUMN revive_stone_daily INTEGER NOT NULL DEFAULT 0");
+          st.execute("ALTER TABLE game_character ADD COLUMN revive_stone INTEGER NOT NULL DEFAULT 0");
+          st.execute(
+              "CREATE TABLE IF NOT EXISTS ClassInfo("
+                  + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType INTEGER, ActionListId TEXT)");
+          st.execute(
+              "INSERT INTO ClassInfo(row_id, Id, ClassType, ActionListId) VALUES"
+                  + " (1, 'WARRIOR', 0, 'WARRIOR')");
+          st.execute(
+              "CREATE TABLE IF NOT EXISTS DefaultStatusData("
+                  + "row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+          st.execute(
+              "INSERT INTO DefaultStatusData(row_id, Key, StatusType, Range) VALUES"
+                  + " (1, 'MaxHp', 'Int64', NULL), (2, 'MaxMp', 'Int', NULL)");
+          st.execute(
+              "CREATE TABLE IF NOT EXISTS vip_effect_status("
+                  + "vip_step TEXT NOT NULL, step_level INTEGER NOT NULL,"
+                  + " source_min_point INTEGER NOT NULL, status_key TEXT NOT NULL,"
+                  + " status_value REAL NOT NULL, source TEXT NOT NULL,"
+                  + " PRIMARY KEY(vip_step, step_level, status_key))");
+          st.execute(
+              "CREATE TABLE IF NOT EXISTS vip_level_rule("
+                  + "level INTEGER PRIMARY KEY, tier TEXT NOT NULL, sub INTEGER NOT NULL,"
+                  + " min_point INTEGER NOT NULL DEFAULT 0)");
+          st.execute(
+              "CREATE TABLE IF NOT EXISTS account_vip("
+                  + "account_id INTEGER PRIMARY KEY, vip_point INTEGER, vip_step INTEGER,"
+                  + " last_daily_grant TEXT, noble_ticket_expire TEXT, membership_expire TEXT,"
+                  + " updated_at TEXT)");
+          st.execute(
+              "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat("
+                  + "character_id INTEGER NOT NULL, status_key TEXT NOT NULL,"
+                  + " value INTEGER NOT NULL)");
+          st.execute("INSERT INTO account(id, login, password_hash) VALUES(901, 'revive_e2e', 'h')");
+          st.execute(
+              "INSERT INTO game_character(id, account_id, slot_index, name, class_id, level,"
+                  + " revive_stone_daily, revive_stone) VALUES(902, 901, 0, 'ReviveHero', 0, 10, 1, 0)");
+        }
+        session.account("revive_e2e");
+        session.characterId(902);
+        session.playerSerial(1201);
+        session.dungeonRunId("run-revive-e2e-1");
+        session.equipmentSnapshot(new org.jfzr.data.dao.EquipmentSnapshot(902L, List.of(), "rev-1"));
+        session.scenePosition(new float[] {100.0F, 0.0F, 100.0F});
+
+        // 1. 副本内血量归零并经 OP_LOCAL_DEAD 标记死亡，随后通过 ReviveSync.handle 消耗有效复活石恢复满血
+        session.combatPlayerHp(0.0);
+        session.stageRoom().metrics().hitTaken(true);
+        P12CombatReports.handle(
+            db, session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+        check(P12CombatReports.stateOf(session).dead, "死亡上报后 state.dead 应为 true");
+
+        org.jfzr.game.ReviveSync.handle(
+            ctx, session, reviveRequestBody(roleName, false, false, false));
+        check(session.combatPlayerHp() > 0.0, "ReviveSync 成功后应恢复满血");
+        check(
+            P12CombatReports.stateOf(session).rebirthAuthorized,
+            "ReviveSync 成功后应签发一次性 rebirthAuthorized 令牌");
+
+        // 2. 立即投递 OP_REBIRTH_POS (0x0968)，应正常应用重生坐标、清零 dead、消费令牌且无风控
+        P12CombatReports.handle(
+            db,
+            session,
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 1200f, 0f, 800f)),
+            buffs,
+            null);
+        check(session.scenePosition()[0] == 1200.0F, "合法复活后的 0x0968 应应用重生 X 坐标");
+        check(session.scenePosition()[2] == 800.0F, "合法复活后的 0x0968 应应用重生 Z 坐标");
+        check(!P12CombatReports.stateOf(session).dead, "合法复活后的 0x0968 应清零 state.dead");
+        check(
+            !P12CombatReports.stateOf(session).rebirthAuthorized,
+            "合法复活后的 0x0968 应一次性消费 rebirthAuthorized 令牌");
+        check(
+            FairPlayReportBridge.lastSignal(session) == Signal.OK,
+            "合法复活后的 0x0968 不应触发 FairPlay 异常信号");
+        check(
+            !hasCategory(db, Signal.Kind.DISCONTINUITY),
+            "合法复活后的 0x0968 不应记录 DISCONTINUITY 风控");
+
+        // 3. 二次重放 0x0968 应被拦截并记录 DISCONTINUITY 风控
+        P12CombatReports.handle(
+            db,
+            session,
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 2400f, 0f, 900f)),
+            buffs,
+            null);
+        check(session.scenePosition()[0] == 1200.0F, "二次重放 0x0968 不应覆盖坐标");
+        check(
+            FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
+            "二次重放 0x0968 应记录 DISCONTINUITY 风控");
+        check(hasCategory(db, Signal.Kind.DISCONTINUITY), "二次重放 0x0968 应持久化 DISCONTINUITY");
+
+        // 4. 严格令牌模式下，合法 ReviveSync 签发的令牌同样放行 0x0968
+        try (var conn = db.open();
+            var st = conn.createStatement()) {
+          st.execute("UPDATE game_character SET revive_stone=1 WHERE id=902");
+        }
+        System.setProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP, "true");
+        session.combatPlayerHp(0.0);
+        session.stageRoom().metrics().hitTaken(true);
+        P12CombatReports.handle(
+            db, session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+        org.jfzr.game.ReviveSync.handle(
+            ctx, session, reviveRequestBody(roleName, false, false, false));
+        check(
+            P12CombatReports.stateOf(session).rebirthAuthorized,
+            "严格令牌模式下 ReviveSync 成功也应签发令牌");
+        P12CombatReports.handle(
+            db,
+            session,
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 1800f, 0f, 600f)),
+            buffs,
+            null);
+        check(session.scenePosition()[0] == 1800.0F, "严格令牌模式下合法 0x0968 应生效");
+        check(!P12CombatReports.stateOf(session).dead, "严格令牌模式下合法 0x0968 应清零 state.dead");
+        check(
+            !P12CombatReports.stateOf(session).rebirthAuthorized,
+            "严格令牌模式下合法 0x0968 应消费令牌");
+
+        // 5. ReviveDao.claim 拒绝（无复活次数与复活石）后，不签发令牌且 0x0968 被拦截记风控
+        session.combatPlayerHp(0.0);
+        session.stageRoom().metrics().hitTaken(true);
+        P12CombatReports.handle(
+            db, session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
+        FairPlayReportBridge.clear(session);
+        org.jfzr.game.ReviveSync.handle(
+            ctx, session, reviveRequestBody(roleName, false, false, false));
+        check(session.combatPlayerHp() == 0.0, "ReviveDao.claim 拒绝时血量应保持 0");
+        check(
+            !P12CombatReports.stateOf(session).rebirthAuthorized,
+            "ReviveDao.claim 拒绝时绝不能签发 rebirthAuthorized 令牌");
+        P12CombatReports.handle(
+            db,
+            session,
+            new Packet(P12CombatReports.OP_REBIRTH_POS, rebirthPoseBody(1201, 5000f, 0f, 5000f)),
+            buffs,
+            null);
+        check(P12CombatReports.stateOf(session).dead, "ReviveDao.claim 拒绝后的 0x0968 不应清零 dead");
+        check(session.scenePosition()[0] == 1800.0F, "ReviveDao.claim 拒绝后的 0x0968 不应更新坐标");
+        check(
+            FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
+            "ReviveDao.claim 拒绝后的 0x0968 应触发 DISCONTINUITY 风控");
+      }
+    } finally {
+      if (prevRequireToken == null) {
+        System.clearProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP);
+      } else {
+        System.setProperty(P12CombatReports.REBIRTH_REQUIRE_TOKEN_PROP, prevRequireToken);
+      }
+      P12CombatReports.clearState(session);
+      org.jfzr.protocol.NpcClassifier.bindDatabase(null);
+      channel.finishAndReleaseAll();
+      deleteTree(dir);
     }
   }
 
