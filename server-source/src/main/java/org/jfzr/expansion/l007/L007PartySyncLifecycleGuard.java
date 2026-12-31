@@ -5,6 +5,7 @@
 package org.jfzr.expansion.l007;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -111,20 +112,42 @@ public final class L007PartySyncLifecycleGuard {
     if (matchId <= 0L) {
       return new PartyEntryResult(false, "AUTO_MATCH_FAILED", 0L, check.partySerial(), Set.of());
     }
+    Map<Integer, Long> enteredByChar = new LinkedHashMap<>();
+    enteredByChar.put(leaderCharId, matchId);
     Set<Integer> joined = new LinkedHashSet<>();
     joined.add(leaderCharId);
+    boolean splitOrFailed = false;
     for (int memberId : check.memberIds()) {
       if (memberId == leaderCharId) {
         continue;
       }
       long joinedMatchId = PartyMiniGameService.autoMatch(
           dao, memberId, resolveMemberName(snapshot, memberId), modeType);
+      if (joinedMatchId > 0L) {
+        enteredByChar.put(memberId, joinedMatchId);
+      }
       if (joinedMatchId == matchId) {
         joined.add(memberId);
+      } else {
+        splitOrFailed = true;
+        break;
       }
+    }
+    if (splitOrFailed
+        || joined.size() < check.requiredMinPlayers()
+        || joined.size() != check.memberIds().size()) {
+      rollbackEnteredMembers(dao, enteredByChar);
+      return new PartyEntryResult(
+          false, "PARTY_SPLIT_OR_ROOM_FULL", 0L, check.partySerial(), Set.of());
     }
     bindMatchParty(matchId, check.partySerial(), joined);
     return new PartyEntryResult(true, "OK", matchId, check.partySerial(), Set.copyOf(joined));
+  }
+
+  private static void rollbackEnteredMembers(P12WaveStateDao dao, Map<Integer, Long> enteredByChar) {
+    for (int memberId : enteredByChar.keySet()) {
+      PartyMiniGameService.onDisconnect(dao, memberId);
+    }
   }
 
   public static void bindMatchParty(long matchId, int partySerial, Set<Integer> memberIds) {

@@ -192,8 +192,30 @@ org.jfzr.expansion.l007.L007PartySyncLifecycleGuard.onPartyMemberLeft(new org.jf
 ## 3. 验收与回滚
 
 - **编译验证**：`JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py --build-dir /tmp/build-l007`
-- **回归验证**：运行 `L007PartyMiniGameLifecycleTest` 与 `PhaseEPvpRaidRegression`
+- **回归验证**：运行 `org.jfzr.expansion.L007PartyMiniGameClosureTest` 与 `PhaseEPvpRaidRegression`
 - **回滚方案**：移除上述 2 行注册代码并调用 `L007PartyMiniGameBootstrap.shutdown()`，不影响存量 `minigame_*` 表结构与原版协议。
+
+## 4. 主结算读取钩子与防挂机测试契约演进说明
+
+### 4.1 主结算前统一领奖准入读取钩子（1 行）
+
+**挂载位置**：`server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java` 的 `applyRewardCaps(...)`（`isEligibleForMatchReward(...)` 判定前），调用 `L007EscapePenaltyLedger` 读取侧校验，确保逃逸账本 `l007_pmg_escape_ledger` 与 `minigame_match.ended_at` 60s 冷却、日上限在同一事务内生效：
+
+```java
+// 事务内直接调用（推荐，避免嵌套开启连接）：
+L007EscapePenaltyLedger.RewardEligibility eligibility =
+    org.jfzr.expansion.l007.L007EscapePenaltyLedger.evaluateRewardEligibility(conn, matchId, row.characterId(), nowMillis);
+// 或事务外快速判定入口：
+boolean allowed = org.jfzr.expansion.l007.L007EscapePenaltyLedger.canClaimReward(dao, row.characterId(), nowMillis);
+```
+
+- 同时校验 `l007_pmg_escape_ledger` 60s 逃逸惩罚冷却、`minigame_match.ended_at` 60s 全量领奖冷却以及 `DailyGrants.businessDay` 当日消耗次数上限。
+- 二人局留局保底结算 `trySettleTwoPlayerFloor` 已强制内置该准入校验、同账号多角色检测（`L007EscapeLedgerStore.hasSameAccountPlayersInMatch`）以及与 `PvpMatchStore:L1262-1263` 一致的 `gold + ? <= 2147483647` int32 封顶守卫。
+
+### 4.2 旧默认包测试 `L007PartyMiniGameLifecycleTest:165` 契约演进说明
+
+- 主线提交 `a3caef2ba` 在 `PartyMiniGameService`（`L1075-1076`, `L1091-1092`, `L789`）引入了防挂机零奖励契约：全程仅由超时调度自动推进（`is_auto_timeout = 1` 且 `score = 0`）的挂机玩家结算得 `0` 金币，且不再推送钱包同步帧。
+- 历史默认包测试 `server-source/src/test/java/L007PartyMiniGameLifecycleTest.java:165` 仍断言未手动操作的挂机玩家 `202` 收到钱包同步帧，属于主线契约演进前的旧断言；受 200 路零冲突写锁约束不改动默认包旧文件，已由规范写锁路径下的 `server-source/src/test/java/org/jfzr/expansion/L007PartyMiniGameClosureTest.java` 替代验证最新防挂机契约与全部风控闭环。
 
 ---
 
