@@ -36,6 +36,9 @@ public final class CashProductCodec {
   public CashProductCodec() {}
 
   public static int hash16(String index) {
+    if (index == null) {
+      throw new IllegalArgumentException("hash16Key must not be null");
+    }
     int number = 0;
 
     for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
@@ -198,6 +201,9 @@ public final class CashProductCodec {
 
   public static void writeElement(
       ByteArrayOutputStream payloadStream, CashProductCodec.Element element) {
+    if (payloadStream == null) {
+      throw new IllegalArgumentException("payloadStream must not be null");
+    }
     validateElement(element);
     u16(payloadStream, 39297);
     i32(payloadStream, (int) element.oidProduct);
@@ -245,6 +251,9 @@ public final class CashProductCodec {
 
   public static void writeProductList(
       ByteArrayOutputStream payloadStream, List<CashProductCodec.Element> elementList) {
+    if (payloadStream == null) {
+      throw new IllegalArgumentException("payloadStream must not be null");
+    }
     int size = elementList == null ? 0 : elementList.size();
     if (size > MAX_PRODUCT_LIST_SIZE) {
       throw new IllegalArgumentException(
@@ -294,6 +303,23 @@ public final class CashProductCodec {
     if (element.relationCount != 0) {
       throw new IllegalArgumentException("relationCount must be 0: " + element.relationCount);
     }
+    validateWstr("productId", element.productId);
+    validateWstr("productName", element.productName);
+    validateWstr("limitWeek", element.limitWeek);
+    validateWstr("limitTime", element.limitTime);
+  }
+
+  private static void validateWstr(String fieldName, String value) {
+    if (value == null) {
+      return;
+    }
+    if (value.indexOf('\u0000') >= 0) {
+      throw new IllegalArgumentException("Embedded NUL in " + fieldName);
+    }
+    if (value.length() > 32766) {
+      throw new IllegalArgumentException(
+          fieldName + " length exceeds 32766 code units: " + value.length());
+    }
   }
 
   private static void requireNonNegative(String fieldName, int value) {
@@ -307,6 +333,7 @@ public final class CashProductCodec {
       List<CashProductCodec.Element> elementList,
       String productListKey,
       int inputProductListIndex) {
+    requireNonNegative("totalCount", inputProductListIndex);
     ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(256);
     i32(payloadStream, productListIndex);
     writeProductList(payloadStream, elementList);
@@ -319,6 +346,7 @@ public final class CashProductCodec {
       int newProductListIndex,
       List<CashProductCodec.Element> elementList,
       int inputNewProductListIndex) {
+    requireNonNegative("totalCount", inputNewProductListIndex);
     ByteArrayOutputStream payloadStream = new ByteArrayOutputStream(256);
     i32(payloadStream, newProductListIndex);
     writeProductList(payloadStream, elementList);
@@ -366,13 +394,7 @@ public final class CashProductCodec {
     if (wstrKey == null) {
       wstrKey = "";
     }
-    if (wstrKey.indexOf('\u0000') >= 0) {
-      throw new IllegalArgumentException("Embedded NUL in native wstring");
-    }
-    if (wstrKey.length() > 32766) {
-      throw new IllegalArgumentException(
-          "Native wstring length exceeds 32766 code units: " + wstrKey.length());
-    }
+    validateWstr("native wstring", wstrKey);
 
     String text = wstrKey + "\u0000";
     byte[] payload = text.getBytes(StandardCharsets.UTF_16LE);
