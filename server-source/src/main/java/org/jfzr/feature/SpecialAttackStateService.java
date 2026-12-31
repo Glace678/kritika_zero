@@ -48,7 +48,8 @@ public final class SpecialAttackStateService {
           + "expires_at_ms INTEGER NOT NULL DEFAULT 0,"
           + "cooldown_until_ms INTEGER NOT NULL DEFAULT 0,"
           + "trigger_count INTEGER NOT NULL DEFAULT 0,"
-          + "updated_at INTEGER NOT NULL DEFAULT 0)";
+          + "updated_at INTEGER NOT NULL DEFAULT 0,"
+          + "bound_run_id TEXT NOT NULL DEFAULT '')";
 
   private static final WeakHashMap<Database, Boolean> SCHEMA_READY = new WeakHashMap<>();
 
@@ -70,7 +71,8 @@ public final class SpecialAttackStateService {
 
   public record SessionSnapshot(
       int characterId, State state, int targetSerial, int gaugeValue,
-      long activatedAtMs, long expiresAtMs, long cooldownUntilMs, int triggerCount, long updatedAt) {}
+      long activatedAtMs, long expiresAtMs, long cooldownUntilMs, int triggerCount, long updatedAt,
+      String boundRunId) {}
 
   private record TransitionOutcome(boolean accepted, String rejectReason, int resolvedTargetSerial) {
     static TransitionOutcome accept(int targetSerial) {
@@ -98,6 +100,19 @@ public final class SpecialAttackStateService {
     Packet business = SocialBody.businessPacket(clientSession, packet);
     SocialBody.require(clientSession.characterId() == characterId, "character mismatch");
 
+    String currentRunId = normalizeRunId(clientSession.dungeonRunId());
+    boolean inVillage = clientSession.villageEntry();
+    if (inVillage) {
+      ensureSchemaPreCommitted(stateDao);
+      stateDao.runAtomic(
+          true,
+          conn -> {
+            resetStaleSessionOnSceneChange(conn, characterId, currentRunId, true, nowMs);
+            return null;
+          });
+      throw new BusinessRejectionException("special attack unavailable in village");
+    }
+
     int playerSerial = clientSession.playerSerial();
     StageCombatState combat = requireBoundCombat(clientSession, playerSerial);
     int opcode = business.opcode();
@@ -106,7 +121,8 @@ public final class SpecialAttackStateService {
 
     ensureSchemaPreCommitted(stateDao);
     TransitionOutcome outcome = stateDao.runAtomic(
-        true, conn -> applyTransition(conn, characterId, opcode, requestedTarget, nowMs));
+        true,
+        conn -> applyTransition(conn, characterId, opcode, requestedTarget, currentRunId, nowMs));
     if (!outcome.accepted()) {
       throw new BusinessRejectionException(outcome.rejectReason());
     }
@@ -204,7 +220,7 @@ public final class SpecialAttackStateService {
       }
       updateSession(
           conn, characterId, State.IDLE, 0, current.gaugeValue(),
-          0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+          0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs, "");
       mirrorProgressionState(conn, characterId, State.IDLE.name(), current.triggerCount(), nowMs);
       return true;
     });
@@ -267,6 +283,20 @@ public final class SpecialAttackStateService {
     stateDao.runAtomic(true, conn -> {
       try (Statement st = conn.createStatement()) {
         st.execute(CREATE_TABLE_DDL);
+        boolean hasBoundRunId = false;
+        try (ResultSet rs = st.executeQuery("PRAGMA table_info(p12_special_attack_session)")) {
+          while (rs.next()) {
+            if ("bound_run_id".equalsIgnoreCase(rs.getString("name"))) {
+              hasBoundRunId = true;
+              break;
+            }
+          }
+        }
+        if (!hasBoundRunId) {
+          st.execute(
+              "ALTER TABLE p12_special_attack_session "
+                  + "ADD COLUMN bound_run_id TEXT NOT NULL DEFAULT ''");
+        }
       }
       return null;
     });
@@ -275,11 +305,44 @@ public final class SpecialAttackStateService {
     }
   }
 
+  private static String normalizeRunId(String runId) {
+    return runId == null ? "" : runId;
+  }
+
+  private static boolean isSceneChanged(
+      SessionSnapshot current, String currentRunId, boolean inVillage) {
+    if (current.state() != State.ACTIVATED && current.state() != State.STARTED) {
+      return false;
+    }
+    if (inVillage) {
+      return true;
+    }
+    return !normalizeRunId(current.boundRunId()).equals(normalizeRunId(currentRunId));
+  }
+
+  private static SessionSnapshot resetStaleSessionOnSceneChange(
+      Connection conn, int characterId, String currentRunId, boolean inVillage, long nowMs)
+      throws SQLException {
+    SessionSnapshot current = readRow(conn, characterId);
+    if (!isSceneChanged(current, currentRunId, inVillage)) {
+      return current;
+    }
+    return expireToIdle(conn, current, nowMs);
+  }
+
   private static TransitionOutcome applyTransition(
-      Connection conn, int characterId, int opcode, int requestedTarget, long nowMs)
+      Connection conn,
+      int characterId,
+      int opcode,
+      int requestedTarget,
+      String currentRunId,
+      long nowMs)
       throws SQLException {
     ensureRowExists(conn, characterId, nowMs);
     SessionSnapshot current = readRow(conn, characterId);
+    if (isSceneChanged(current, currentRunId, false)) {
+      current = expireToIdle(conn, current, nowMs);
+    }
     State previousState = current.state();
     int previousTargetSerial = current.targetSerial();
     boolean expired = current.expiresAtMs() > 0L && nowMs >= current.expiresAtMs();
@@ -287,7 +350,7 @@ public final class SpecialAttackStateService {
       current = expireToIdle(conn, current, nowMs);
     }
     if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE) {
-      return handleActivate(conn, current, requestedTarget, nowMs);
+      return handleActivate(conn, current, requestedTarget, currentRunId, nowMs);
     }
     if (opcode == P12ProgressionMiscService.OP_SPECIAL_ATTACK_START) {
       return handleStart(conn, current, requestedTarget, nowMs, expired);
@@ -297,7 +360,11 @@ public final class SpecialAttackStateService {
   }
 
   private static TransitionOutcome handleActivate(
-      Connection conn, SessionSnapshot current, int requestedTarget, long nowMs)
+      Connection conn,
+      SessionSnapshot current,
+      int requestedTarget,
+      String currentRunId,
+      long nowMs)
       throws SQLException {
     if (current.state() != State.IDLE) {
       return TransitionOutcome.reject("special attack already active");
@@ -313,7 +380,8 @@ public final class SpecialAttackStateService {
     }
     updateSession(
         conn, current.characterId(), State.ACTIVATED, requestedTarget, current.gaugeValue(),
-        nowMs, nowMs + ACTIVE_DURATION_MS, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+        nowMs, nowMs + ACTIVE_DURATION_MS, current.cooldownUntilMs(), current.triggerCount(),
+        nowMs, normalizeRunId(currentRunId));
     return TransitionOutcome.accept(requestedTarget);
   }
 
@@ -333,7 +401,8 @@ public final class SpecialAttackStateService {
     int nextTriggers = current.triggerCount() + 1;
     updateSession(
         conn, current.characterId(), State.STARTED, requestedTarget, nextGauge,
-        current.activatedAtMs(), nowMs + ACTIVE_DURATION_MS, nowMs + COOLDOWN_MS, nextTriggers, nowMs);
+        current.activatedAtMs(), nowMs + ACTIVE_DURATION_MS, nowMs + COOLDOWN_MS, nextTriggers,
+        nowMs, normalizeRunId(current.boundRunId()));
     mirrorProgressionState(conn, current.characterId(), State.STARTED.name(), nextTriggers, nowMs);
     return TransitionOutcome.accept(requestedTarget);
   }
@@ -360,7 +429,7 @@ public final class SpecialAttackStateService {
     int replyTarget = current.targetSerial() > 0 ? current.targetSerial() : requestedTarget;
     updateSession(
         conn, current.characterId(), State.IDLE, 0, current.gaugeValue(),
-        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs, "");
     mirrorProgressionState(
         conn, current.characterId(), State.IDLE.name(), current.triggerCount(), nowMs);
     return TransitionOutcome.accept(replyTarget);
@@ -370,12 +439,12 @@ public final class SpecialAttackStateService {
       Connection conn, SessionSnapshot current, long nowMs) throws SQLException {
     updateSession(
         conn, current.characterId(), State.IDLE, 0, current.gaugeValue(),
-        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs, "");
     mirrorProgressionState(
         conn, current.characterId(), State.IDLE.name(), current.triggerCount(), nowMs);
     return new SessionSnapshot(
         current.characterId(), State.IDLE, 0, current.gaugeValue(),
-        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs);
+        0L, 0L, current.cooldownUntilMs(), current.triggerCount(), nowMs, "");
   }
 
   private static boolean isAwakened(Connection conn, int characterId) throws SQLException {
@@ -408,13 +477,13 @@ public final class SpecialAttackStateService {
   private static SessionSnapshot readRow(Connection conn, int characterId) throws SQLException {
     String sql =
         "SELECT state, target_serial, gauge_value, activated_at_ms, expires_at_ms, "
-            + "cooldown_until_ms, trigger_count, updated_at "
+            + "cooldown_until_ms, trigger_count, updated_at, bound_run_id "
             + "FROM p12_special_attack_session WHERE character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
-          return new SessionSnapshot(characterId, State.IDLE, 0, 0, 0L, 0L, 0L, 0, 0L);
+          return new SessionSnapshot(characterId, State.IDLE, 0, 0, 0L, 0L, 0L, 0, 0L, "");
         }
         return new SessionSnapshot(
             characterId,
@@ -425,7 +494,8 @@ public final class SpecialAttackStateService {
             rs.getLong(5),
             rs.getLong(6),
             rs.getInt(7),
-            rs.getLong(8));
+            rs.getLong(8),
+            normalizeRunId(rs.getString(9)));
       }
     }
   }
@@ -440,12 +510,13 @@ public final class SpecialAttackStateService {
       long expiresAtMs,
       long cooldownUntilMs,
       int triggerCount,
-      long updatedAt)
+      long updatedAt,
+      String boundRunId)
       throws SQLException {
     String sql =
         "UPDATE p12_special_attack_session "
             + "SET state=?, target_serial=?, gauge_value=?, activated_at_ms=?, "
-            + "expires_at_ms=?, cooldown_until_ms=?, trigger_count=?, updated_at=? "
+            + "expires_at_ms=?, cooldown_until_ms=?, trigger_count=?, updated_at=?, bound_run_id=? "
             + "WHERE character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, state.name());
@@ -456,7 +527,8 @@ public final class SpecialAttackStateService {
       ps.setLong(6, cooldownUntilMs);
       ps.setInt(7, triggerCount);
       ps.setLong(8, updatedAt);
-      ps.setInt(9, characterId);
+      ps.setString(9, normalizeRunId(boundRunId));
+      ps.setInt(10, characterId);
       ps.executeUpdate();
     }
   }

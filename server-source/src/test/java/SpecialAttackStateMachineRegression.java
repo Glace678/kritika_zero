@@ -61,6 +61,7 @@ public final class SpecialAttackStateMachineRegression {
       verifyOfflineEmptyProbeViaRouter(db);
       verifyLegacyContractDirectCallCompat(db);
       verifyEndToEndViaWaveRouter(db, stateDao);
+      verifyCrossRunAndVillageSessionIsolation(stateDao, tempDir);
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
     }
@@ -641,6 +642,128 @@ public final class SpecialAttackStateMachineRegression {
     check(
         !SpecialAttackStateService.resetActiveSession(stateDao, charId, tCycle3 + 1_000L),
         "resetActiveSession is idempotent on IDLE session");
+  }
+
+  private static void verifyCrossRunAndVillageSessionIsolation(
+      P12WaveStateDao stateDao, Path tempDir) throws Exception {
+    int charId = 109;
+    long t0 = 1_700_005_000_000L;
+    Session session = boundSession(charId, PLAYER_SERIAL, MONSTER_SERIAL);
+    session.dungeonRunId("run-sa-1");
+    SpecialAttackStateService.setAwakened(stateDao, charId, true);
+    SpecialAttackStateService.chargeGauge(stateDao, charId, 400, t0);
+
+    // 1) Activate in run-sa-1 binds bound_run_id
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        t0);
+    SessionSnapshot snapRun1 = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    check(
+        snapRun1.state() == State.ACTIVATED && "run-sa-1".equals(snapRun1.boundRunId()),
+        "activate binds dungeonRunId to p12_special_attack_session");
+
+    // 2) Switching to run-sa-2 invalidates stale ACTIVATED session on START
+    session.dungeonRunId("run-sa-2");
+    expectRejected(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+        t0 + 1_000L,
+        "stale ACTIVATED session from run-sa-1 rejected in run-sa-2");
+    SessionSnapshot afterSwitchStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    check(
+        afterSwitchStart.state() == State.IDLE
+            && afterSwitchStart.targetSerial() == 0
+            && afterSwitchStart.boundRunId().isEmpty(),
+        "dungeonRunId mismatch resets stale ACTIVATED session to IDLE");
+
+    // 3) Fresh activate + start in run-sa-2, then switch to run-sa-3 resets STARTED & preserves cooldown
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        t0 + 2_000L);
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        t0 + 2_500L);
+    long expectedCooldown = t0 + 2_500L + SpecialAttackStateService.COOLDOWN_MS;
+    session.dungeonRunId("run-sa-3");
+    expectRejected(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(MONSTER_SERIAL)),
+        t0 + 3_000L,
+        "stale STARTED session from run-sa-2 rejected in run-sa-3");
+    SessionSnapshot afterRun3 = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    check(
+        afterRun3.state() == State.IDLE
+            && afterRun3.targetSerial() == 0
+            && afterRun3.boundRunId().isEmpty()
+            && afterRun3.cooldownUntilMs() == expectedCooldown
+            && afterRun3.triggerCount() == 1,
+        "cross-run reset clears active session while preserving cooldown_until_ms");
+
+    // 4) Returning to village resets active session and rejects village special attack
+    long tAfterCd = expectedCooldown + 1_000L;
+    SpecialAttackStateService.handle(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        tAfterCd);
+    check(
+        SpecialAttackStateService.loadSnapshot(stateDao, charId).state() == State.ACTIVATED,
+        "activated in run-sa-3 before returning to village");
+    session.villageEntry(true);
+    expectRejected(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+        tAfterCd + 500L,
+        "special attack rejected in village");
+    SessionSnapshot afterVillage = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    check(
+        afterVillage.state() == State.IDLE
+            && afterVillage.targetSerial() == 0
+            && afterVillage.boundRunId().isEmpty(),
+        "returning to village resets stale active special attack session to IDLE");
+
+    // 5) Idempotent migration adds bound_run_id column to legacy p12_special_attack_session table
+    Database legacyDb = new Database(tempDir.resolve("legacy_special_attack.db").toString());
+    legacyDb.applySchema();
+    try (Connection conn = legacyDb.open();
+        var st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE p12_special_attack_session ("
+              + "character_id INTEGER PRIMARY KEY,"
+              + "state TEXT NOT NULL DEFAULT 'IDLE',"
+              + "target_serial INTEGER NOT NULL DEFAULT 0,"
+              + "gauge_value INTEGER NOT NULL DEFAULT 0,"
+              + "activated_at_ms INTEGER NOT NULL DEFAULT 0,"
+              + "expires_at_ms INTEGER NOT NULL DEFAULT 0,"
+              + "cooldown_until_ms INTEGER NOT NULL DEFAULT 0,"
+              + "trigger_count INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at INTEGER NOT NULL DEFAULT 0)");
+    }
+    P12WaveStateDao legacyDao = new P12WaveStateDao(legacyDb);
+    SessionSnapshot migrated = SpecialAttackStateService.loadSnapshot(legacyDao, 501);
+    check(
+        migrated.state() == State.IDLE && migrated.boundRunId().isEmpty(),
+        "legacy table migrated with bound_run_id column idempotently");
   }
   private static void expectRejected(
       P12WaveStateDao stateDao,
