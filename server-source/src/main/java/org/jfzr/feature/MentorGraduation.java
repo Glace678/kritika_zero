@@ -141,6 +141,8 @@ final class MentorGraduation {
           if (!"ACTIVE".equals(b.status()) || b.milestonePoints() < requiredPoints) {
             return false;
           }
+          requireActiveCharacter(conn, b.mentorId());
+          requireActiveCharacter(conn, b.apprenticeId());
           if (!recordUniqueClaim(conn, b, normalizedId)) {
             return false;
           }
@@ -228,8 +230,10 @@ final class MentorGraduation {
   }
 
   private static int queryCharacterLevel(Connection conn, long characterId) throws SQLException {
-    try (PreparedStatement ps =
-        conn.prepareStatement("SELECT level FROM game_character WHERE id=? AND delete_at IS NULL")) {
+    String sql =
+        "SELECT ch.level FROM game_character ch JOIN account a ON a.id=ch.account_id "
+            + "WHERE ch.id=? AND ch.delete_at IS NULL AND a.banned=0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
@@ -239,7 +243,9 @@ final class MentorGraduation {
 
   private static void requireActiveCharacter(Connection conn, long characterId)
       throws SQLException {
-    String sql = "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL";
+    String sql =
+        "SELECT 1 FROM game_character ch JOIN account a ON a.id=ch.account_id "
+            + "WHERE ch.id=? AND ch.delete_at IS NULL AND a.banned=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -269,7 +275,8 @@ final class MentorGraduation {
       int credited =
           exec(
               conn,
-              "UPDATE game_character SET gold=gold+? WHERE id=? AND delete_at IS NULL AND gold+?<=2147483647",
+              "UPDATE game_character SET gold=gold+? WHERE id=? AND delete_at IS NULL AND gold+?<=2147483647 "
+                  + "AND EXISTS (SELECT 1 FROM account a WHERE a.id=game_character.account_id AND a.banned=0)",
               goldReward,
               characterId,
               goldReward);
