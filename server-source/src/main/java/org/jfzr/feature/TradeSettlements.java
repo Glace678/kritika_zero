@@ -6,13 +6,17 @@
 package org.jfzr.feature;
 
 import static org.jfzr.feature.TradeEscrowBook.FIRST_APPROVER;
+import static org.jfzr.feature.TradeEscrowBook.LOCKED_SNAPSHOT_HASH;
 import static org.jfzr.feature.TradeEscrowBook.OFFER_UPDATED_MS;
 import static org.jfzr.feature.TradeEscrowBook.QUANTITIES;
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeTransactionService;
 import static org.jfzr.feature.P12SocialService.OP_TRADE_CANCEL;
 import static org.jfzr.feature.P12SocialService.OP_TRADE_FIRST_CONFIRM;
@@ -22,6 +26,7 @@ import static org.jfzr.feature.P12SocialService.TradeEscrowState;
 final class TradeSettlements {
   private static final int VERSION_INVALID = -1;
   private static final int VERSION_LEGACY = -2;
+  static final long MIN_CONFIRM_COOLDOWN_MS = TradeTransactionService.MIN_CONFIRM_COOLDOWN_MS;
 
   private TradeSettlements() {}
 
@@ -87,6 +92,12 @@ final class TradeSettlements {
       }
       TradeEscrowState nextLocked = TradeEscrowBook.withStatus(existing, "LOCKED");
       TradeEscrowBook.persistEscrow(stateDao, nextLocked);
+      String snapshotHash = computeSnapshotHashForLock(stateDao, existing, QUANTITIES.get(id));
+      if (snapshotHash == null) {
+        overrides.put("Result", 1);
+        return existing;
+      }
+      LOCKED_SNAPSHOT_HASH.put(id, snapshotHash);
       FIRST_APPROVER.put(id, partyId);
       TradeEscrowBook.bumpVersion(id);
       locked[0] = nextLocked;
@@ -147,7 +158,21 @@ final class TradeSettlements {
     return elapsedMs < cooldownMs ? cooldownMs - elapsedMs : 0L;
   }
 
-  private static long resolveConfirmCooldownMs() {
+  private static String computeSnapshotHashForLock(
+      P12WaveStateDao stateDao, TradeEscrowState state, Map<Long, Integer> quantities) {
+    try {
+      if (stateDao == null || !P12StockSaveBridge.isEnabled()) {
+        return TradeEscrowBook.computeSnapshotHash(null, state, quantities);
+      }
+      try (Connection conn = stateDao.database().open()) {
+        return TradeEscrowBook.computeSnapshotHash(conn, state, quantities);
+      }
+    } catch (BusinessRejectionException | SQLException rejected) {
+      return null;
+    }
+  }
+
+  static long resolveConfirmCooldownMs() {
     String raw = System.getProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
     if (raw == null || raw.isBlank()) {
       return TradeTransactionService.DEFAULT_CONFIRM_COOLDOWN_MS;
@@ -175,6 +200,7 @@ final class TradeSettlements {
     Map<Long, Integer> quantities = QUANTITIES.get(tradeId);
     TradeEscrowState[] beforeSnap = new TradeEscrowState[1];
     TradeEscrowState[] outcome = new TradeEscrowState[1];
+    String[] expectedHash = new String[1];
     int[] resultCode = {1};
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
       Integer first = FIRST_APPROVER.get(id);
@@ -189,6 +215,7 @@ final class TradeSettlements {
         overrides.put("CooldownMs", remainingMs);
         return existing;
       }
+      expectedHash[0] = LOCKED_SNAPSHOT_HASH.get(id);
       return evaluateTradeCommit(existing, beforeSnap, outcome, resultCode);
     });
     if (outcome[0] == null) {
@@ -196,11 +223,12 @@ final class TradeSettlements {
       return;
     }
     finalizeTradeCommit(stateDao, beforeSnap[0], outcome[0], resultCode[0], overrides,
-        quantities == null ? Map.of() : Map.copyOf(quantities));
+        quantities == null ? Map.of() : Map.copyOf(quantities), expectedHash[0]);
   }
 
   private static TradeEscrowState evaluateTradeCommit(TradeEscrowState existing,
-      TradeEscrowState[] beforeSnap, TradeEscrowState[] outcome, int[] resultCode) {
+      String expectedHash, TradeEscrowState[] beforeSnap, TradeEscrowState[] outcome,
+      int[] resultCode) {
     if (!"LOCKED".equals(existing.status())) {
       return existing;
     }
@@ -208,9 +236,10 @@ final class TradeSettlements {
         existing.itemsA(), existing.itemsB(), existing.itemsB(), existing.itemsA());
     boolean nonNegative = existing.gold() >= 0L && existing.dia() >= 0L
         && existing.partnerGold() >= 0L && existing.partnerDia() >= 0L;
+    boolean hasSnapshotHash = expectedHash != null && !expectedHash.isBlank();
     TradeEscrowBook.removeTradeIndex(existing);
     beforeSnap[0] = existing;
-    if (!uidConserved || !nonNegative) {
+    if (!uidConserved || !nonNegative || !hasSnapshotHash) {
       outcome[0] = TradeEscrowBook.withStatus(existing, "ROLLED_BACK");
       return null;
     }
@@ -223,14 +252,14 @@ final class TradeSettlements {
 
   private static void finalizeTradeCommit(P12WaveStateDao stateDao, TradeEscrowState beforeSnap,
       TradeEscrowState outcome, int resultCode, Map<String, Object> overrides,
-      Map<Long, Integer> quantities) {
+      Map<Long, Integer> quantities, String expectedHash) {
     if (resultCode != 0 || beforeSnap == null) {
       TradeEscrowBook.persistEscrow(stateDao, outcome);
       overrides.put("Result", resultCode);
       return;
     }
-    P12StockSaveBridge.Outcome stockOutcome = P12StockSaveBridge.commitBilateralTradeAtomic(stateDao,
-        beforeSnap, outcome, TradeEscrowBook.joinUids(outcome.itemsA()), TradeEscrowBook.joinUids(outcome.itemsB()), quantities);
+    P12StockSaveBridge.Outcome stockOutcome = commitWithSnapshotHash(
+        stateDao, beforeSnap, outcome, quantities, expectedHash);
     if (stockOutcome == P12StockSaveBridge.Outcome.REJECTED) {
       TradeEscrowBook.persistEscrow(stateDao, TradeEscrowBook.withStatus(beforeSnap, "ROLLED_BACK"));
       overrides.put("Result", 1);
@@ -248,5 +277,18 @@ final class TradeSettlements {
     overrides.put("DiaFee", (int) Math.min(Integer.MAX_VALUE, totalDiaFee));
     overrides.put("DiaToGive", (int) Math.min(Integer.MAX_VALUE, Math.max(0L, totalGrossDia - totalDiaFee)));
     overrides.put("Result", 0);
+  }
+
+  private static P12StockSaveBridge.Outcome commitWithSnapshotHash(
+      P12WaveStateDao stateDao, TradeEscrowState beforeSnap, TradeEscrowState outcome,
+      Map<Long, Integer> quantities, String expectedHash) {
+    LOCKED_SNAPSHOT_HASH.put(beforeSnap.tradeId(), expectedHash);
+    try {
+      return P12StockSaveBridge.commitBilateralTradeAtomic(stateDao, beforeSnap, outcome,
+          TradeEscrowBook.joinUids(outcome.itemsA()), TradeEscrowBook.joinUids(outcome.itemsB()),
+          quantities);
+    } finally {
+      LOCKED_SNAPSHOT_HASH.remove(beforeSnap.tradeId(), expectedHash);
+    }
   }
 }
