@@ -157,8 +157,9 @@ public final class L049LauncherTicketAuthzTest {
 
     HttpResponse<String> postBanTicketResp =
         post(client, baseUrl + "/api/ticket", Map.of("session", session), null);
-    check(postBanTicketResp.statusCode() == 403,
-        "banned account /api/ticket must return 403, got " + postBanTicketResp.statusCode());
+    check(postBanTicketResp.statusCode() == 401,
+        "banned account /api/ticket must return 401 after proactive revocation, got "
+            + postBanTicketResp.statusCode());
 
     HttpResponse<String> afterRevokeTicketResp =
         post(client, baseUrl + "/api/ticket", Map.of("session", session), null);
