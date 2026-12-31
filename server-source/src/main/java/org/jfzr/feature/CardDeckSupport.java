@@ -23,6 +23,8 @@ public final class CardDeckSupport {
   public static final int MAX_DECK_SLOTS = 5;
   public static final int MAX_CARD_LEVEL = 15;
   private static final String SUMMARY_REV_TRIGGER_PREFIX = "p9_rev_card_deck_summary_";
+  private static final String PHASE9_SUMMARY_REV_TRIGGER_PREFIX = "p9_rev_p9_card_deck_summary_";
+  private static final List<String> REVISION_TRIGGER_OPS = List.of("INSERT", "UPDATE", "DELETE");
 
   public enum BattleOutcome {
     WIN,
@@ -71,7 +73,11 @@ public final class CardDeckSupport {
         || !tableExists(connection, "game_character")) {
       return;
     }
-    for (String operation : List.of("INSERT", "UPDATE", "DELETE")) {
+    if (hasPhase9SummaryTriggers(connection)) {
+      dropLegacySummaryTriggers(connection);
+      return;
+    }
+    for (String operation : REVISION_TRIGGER_OPS) {
       String subject = operation.equals("DELETE") ? "OLD" : "NEW";
       exec(
           connection,
@@ -86,6 +92,24 @@ public final class CardDeckSupport {
               + subject
               + ".account_id "
               + "ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
+    }
+  }
+
+  private static boolean hasPhase9SummaryTriggers(Connection connection) throws SQLException {
+    for (String operation : REVISION_TRIGGER_OPS) {
+      if (!triggerExists(connection, PHASE9_SUMMARY_REV_TRIGGER_PREFIX + operation)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static void dropLegacySummaryTriggers(Connection connection) throws SQLException {
+    for (String operation : REVISION_TRIGGER_OPS) {
+      String triggerName = SUMMARY_REV_TRIGGER_PREFIX + operation;
+      if (triggerExists(connection, triggerName)) {
+        exec(connection, "DROP TRIGGER IF EXISTS " + triggerName);
+      }
     }
   }
 
@@ -151,6 +175,7 @@ public final class CardDeckSupport {
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
       ensureSchema(connection);
+      pruneInvalidDeckSlots(connection, accountId);
       require(
           one(
                   connection,
@@ -254,6 +279,10 @@ public final class CardDeckSupport {
 
   static void persistSummary(Connection connection, long accountId, String resourceRoot)
       throws SQLException {
+    if (hasPhase9SummaryTriggers(connection)) {
+      dropLegacySummaryTriggers(connection);
+    }
+    pruneInvalidDeckSlots(connection, accountId);
     List<DeckSlot> slots = readDeckSlots(connection, accountId);
     int totalLevel = 0;
     int totalWins = 0;
@@ -283,9 +312,23 @@ public final class CardDeckSupport {
     }
     if (tableExists(connection, "p3_status_revision")
         && tableExists(connection, "game_character")
-        && !triggerExists(connection, SUMMARY_REV_TRIGGER_PREFIX + "INSERT")) {
+        && !triggerExists(connection, SUMMARY_REV_TRIGGER_PREFIX + "INSERT")
+        && !triggerExists(connection, PHASE9_SUMMARY_REV_TRIGGER_PREFIX + "INSERT")) {
       bumpAccountStatusRevision(connection, accountId);
     }
+  }
+
+  private static void pruneInvalidDeckSlots(Connection connection, long accountId)
+      throws SQLException {
+    exec(
+        connection,
+        "DELETE FROM p9_card_deck_slot WHERE account_id=?"
+            + " AND NOT EXISTS ("
+            + "SELECT 1 FROM account_login_card c"
+            + " WHERE c.account_id=p9_card_deck_slot.account_id"
+            + " AND c.card_id=p9_card_deck_slot.card_id"
+            + " AND c.count>0)",
+        accountId);
   }
 
   private static void mergeFinite(Map<String, Double> target, Map<String, Double> delta) {
@@ -328,7 +371,7 @@ public final class CardDeckSupport {
         "SELECT s.slot_index, s.card_id, c.count, c.level, c.win_count, c.draw_count, c.lose_count"
             + " FROM p9_card_deck_slot s JOIN account_login_card c"
             + " ON c.account_id=s.account_id AND c.card_id=s.card_id"
-            + " WHERE s.account_id=? ORDER BY s.slot_index";
+            + " WHERE s.account_id=? AND c.count>0 ORDER BY s.slot_index";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, accountId);
       try (ResultSet rs = ps.executeQuery()) {
