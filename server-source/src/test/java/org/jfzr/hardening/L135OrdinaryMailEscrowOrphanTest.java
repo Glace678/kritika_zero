@@ -31,7 +31,7 @@ public final class L135OrdinaryMailEscrowOrphanTest {
       }
       testAuctionReturnItemMailCleared(conn);
       testCashExchangeDiaOverflowMailCleared(conn);
-      testCashExchangeEscrowCashSourceCleared(conn);
+      testCashExchangeEscrowCashAndGoldRejected(conn);
       testLegacyGoldSystemMailStillRecognized(conn);
       testUnbookedLegacyAndGmMailReturnNull(conn);
       testInvalidOpcodeSourceOrMismatchRejected(conn);
@@ -92,21 +92,28 @@ public final class L135OrdinaryMailEscrowOrphanTest {
         "0xCB21 领取后存在出账分录，重复校验应拒绝");
   }
 
-  private static void testCashExchangeEscrowCashSourceCleared(Connection conn) throws SQLException {
+  private static void testCashExchangeEscrowCashAndGoldRejected(Connection conn) throws SQLException {
     long owner = 203L;
-    long mailId = 2002L;
-    String sink = "escrow:mail:" + owner + ":" + mailId;
-    var ledger = new UnifiedGameLedgerRepository(conn, 0xCB21, "settle:cash-escrow:99");
-    ledger.transfer("escrow:cash:99", sink, "GOLD", 0L, 800L, 0L, 800L);
-    ledger.transfer("escrow:cash:99", sink, "DIA", 0L, 120L, 0L, 120L);
+    String cashDiaSink = "escrow:mail:" + owner + ":2002";
+    new UnifiedGameLedgerRepository(conn, 0xCB21, "bad:cb21:escrow-cash-dia")
+        .transfer("escrow:cash:99", cashDiaSink, "DIA", 0L, 120L, 0L, 120L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(2002L, 0, "", 0), 120L, List.of()),
+        "0xCB21 虚构 escrow:cash:* 来源 DIA 应拒绝");
 
-    Message mail = mailRow(mailId, 800, "", 0);
-    BookedEscrow booked = OrdinaryMailJournal.bookedEscrow(conn, owner, mail, 120L, List.of());
-    check(booked != null && booked.gold() == 800 && booked.dia() == 120L && booked.items().isEmpty(),
-        "0xCB21 escrow:cash:* 转入的 GOLD/DIA 均应识别");
+    String cashGoldSink = "escrow:mail:" + owner + ":2003";
+    new UnifiedGameLedgerRepository(conn, 0xCB21, "bad:cb21:escrow-cash-gold")
+        .transfer("escrow:cash:99:1", cashGoldSink, "GOLD", 0L, 800L, 0L, 800L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(2003L, 800, "", 0), 0L, List.of()),
+        "0xCB21 虚构 escrow:cash:* 来源 GOLD 应拒绝");
 
-    OrdinaryMailJournal.claimed(conn, owner, mail, booked, 800L, 120L);
-    check(netEscrowBalance(conn, sink) == 0L, "escrow:cash:* 领取后净余额严格归 0");
+    String buyerGoldSink = "escrow:mail:" + owner + ":2004";
+    new UnifiedGameLedgerRepository(conn, 0xCB21, "bad:cb21:buyer-gold")
+        .transfer("character:204", buyerGoldSink, "GOLD", 0L, 500L, 0L, 500L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(2004L, 500, "", 0), 0L, List.of()),
+        "0xCB21 非收件人角色转出 GOLD 跨资产伪造应拒绝");
   }
 
   private static void testLegacyGoldSystemMailStillRecognized(Connection conn) throws SQLException {
@@ -172,7 +179,7 @@ public final class L135OrdinaryMailEscrowOrphanTest {
     expectReject(() -> OrdinaryMailJournal.bookedEscrow(
         conn, owner, mailRow(5004L, 0, "", 0), 50L, List.of()), "0xCB21 收件人自转应拒绝");
 
-    // 3) 邮件附件与账本不严格一致（多附件或数量不符）应拒绝
+    // 3) 邮件附件与账本不严格一致（多附件或数量不符、部分入账）应拒绝
     String mismatchSink = "escrow:mail:" + owner + ":5005";
     new UnifiedGameLedgerRepository(conn, 0x9E6C, "bad:9e6c:mismatch")
         .transfer("auction:11", mismatchSink, "ITEM:" + itemId, 900505L, 5, 0, 5);
@@ -180,6 +187,20 @@ public final class L135OrdinaryMailEscrowOrphanTest {
         conn, owner, mailRow(5005L, 0, itemId, 5), 0L,
         List.of(itemSpec(900505L, itemId, 5), itemSpec(900506L, itemId, 1))),
         "邮件附件多于账本贷记集合应拒绝");
+
+    String partialCurrencySink = "escrow:mail:" + owner + ":5006";
+    new UnifiedGameLedgerRepository(conn, 0x3356, "bad:3356:partial-dia")
+        .transfer("character:502", partialCurrencySink, "GOLD", 0L, 300L, 700L, 300L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(5006L, 300, "", 0), 100L, List.of()),
+        "仅入账金币但邮件夹带未入账 DIA 应拒绝");
+
+    String partialGoldItemSink = "escrow:mail:" + owner + ":5007";
+    new UnifiedGameLedgerRepository(conn, 0x3356, "bad:3356:partial-item")
+        .transfer("character:502", partialGoldItemSink, "GOLD", 0L, 300L, 400L, 300L);
+    expectReject(() -> OrdinaryMailJournal.bookedEscrow(
+        conn, owner, mailRow(5007L, 300, itemId, 2), 0L, List.of(itemSpec(900507L, itemId, 2))),
+        "仅入账金币但邮件夹带未入账 HELD 附件应拒绝");
   }
 
   private static Message mailRow(long id, int gold, String item, int count) {
