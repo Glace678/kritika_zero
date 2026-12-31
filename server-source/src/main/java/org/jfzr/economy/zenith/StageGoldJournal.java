@@ -119,12 +119,45 @@ public final class StageGoldJournal {
       long after,
       long expected)
       throws SQLException {
-    long actual = Math.subtractExact(after, before);
-    if (actual != expected || actual <= 0) {
+    if (accountId <= 0L || owner <= 0L || run == null || run.isBlank() || before < 0L || after < 0L) {
+      throw new SQLException("Invalid unified stage " + asset + " parameters");
+    }
+    long actual;
+    try {
+      actual = Math.subtractExact(after, before);
+    } catch (ArithmeticException overflow) {
+      throw new SQLException("Stage " + asset + " delta overflow", overflow);
+    }
+    if (actual != expected || actual <= 0L) {
       throw new SQLException("Unbalanced unified stage " + asset);
     }
-    var ledger = new UnifiedGameLedgerRepository(connection, opcode, keyPrefix + owner + ":" + run);
+    String requestKey = keyPrefix + owner + ":" + run;
+    if (StockIdentity.table(connection, "economy_ledger_tx")
+        && UnifiedGameLedgerRepository.scalar(
+            connection, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?", requestKey)
+            != 0L) {
+      throw new BusinessRejectionException("Duplicate settlement");
+    }
+    assertAccountBalance(connection, accountId, asset, after);
+    var ledger = new UnifiedGameLedgerRepository(connection, opcode, requestKey);
     ledger.grantAccount(accountId, "stage_clear", asset, actual, after);
+  }
+
+  private static void assertAccountBalance(
+      Connection connection, long accountId, String asset, long expectedBalance)
+      throws SQLException {
+    String sql;
+    if ("CASH_POINT".equals(asset)) {
+      sql = "SELECT count(*) FROM account WHERE id=? AND typeof(cash_point)='integer' AND cash_point=?";
+    } else if ("BOUND_CASH".equals(asset)) {
+      sql = "SELECT count(*) FROM account WHERE id=? AND typeof(bound_cash_point)='integer' AND bound_cash_point=?";
+    } else {
+      throw new SQLException("Unsupported unified stage account asset: " + asset);
+    }
+    long matched = UnifiedGameLedgerRepository.scalar(connection, sql, accountId, expectedBalance);
+    if (matched != 1L) {
+      throw new SQLException("Stage " + asset + " wallet postcondition mismatch");
+    }
   }
 
   private static void assertCharacterGold(Connection connection, long owner, long expectedGold)

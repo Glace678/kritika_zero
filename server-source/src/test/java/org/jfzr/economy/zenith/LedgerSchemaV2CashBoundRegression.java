@@ -65,8 +65,10 @@ public final class LedgerSchemaV2CashBoundRegression {
     int[] checks = {0};
     verifyV1ToV2MigrationAndImmutability(checks);
     verifyIllegalAssetsRejected(checks);
+    verifyAccountLedgerPrevalidationAndNoSystemPollution(checks);
     verifyP12AndFeatureShopCashPointLedger(checks);
     verifySoloStageSettlementCashAndBoundLedger(checks);
+    verifySoloStageAccountJournalGuards(checks);
     return checks[0];
   }
 
@@ -244,6 +246,69 @@ public final class LedgerSchemaV2CashBoundRegression {
     }
   }
 
+  private static void verifyAccountLedgerPrevalidationAndNoSystemPollution(int[] checks) throws Exception {
+    Path dir = Files.createTempDirectory("zenith-v2-account-preval-");
+    try (var db = new Database(dir.resolve("preval.db").toString(), SoloBalance.VANILLA);
+        var conn = db.open()) {
+      try (var tx = new WriteTxn(conn)) {
+        LedgerSchema.install(conn);
+        tx.commit();
+      }
+      expectAccountLedgerRejection(checks, conn, true, 1L, "cash_shop", "CASH_POINT", 0L, "consume units=0");
+      expectAccountLedgerRejection(checks, conn, true, 1L, "cash_shop", "CASH_POINT", -1L, "consume units=-1");
+      expectAccountLedgerRejection(checks, conn, true, 1L, "cash_shop", "CASH_POINT", Long.MIN_VALUE, "consume units=MIN_VALUE");
+      expectAccountLedgerRejection(checks, conn, true, 1L, "cash_shop", "CASH_POINT", (long) Integer.MAX_VALUE + 1L, "consume units>INT_MAX");
+      expectAccountLedgerRejection(checks, conn, true, 0L, "cash_shop", "CASH_POINT", 10L, "consume accountId=0");
+      expectAccountLedgerRejection(checks, conn, true, -5L, "cash_shop", "CASH_POINT", 10L, "consume accountId<0");
+      expectAccountLedgerRejection(checks, conn, true, 1L, null, "CASH_POINT", 10L, "consume null sink");
+      expectAccountLedgerRejection(checks, conn, true, 1L, "   ", "CASH_POINT", 10L, "consume blank sink");
+      expectAccountLedgerRejection(checks, conn, true, 1L, "cash_shop", null, 10L, "consume null asset");
+      expectAccountLedgerRejection(checks, conn, true, 1L, "cash_shop", "  ", 10L, "consume blank asset");
+
+      expectAccountLedgerRejection(checks, conn, false, 1L, "stage_clear", "CASH_POINT", 0L, "grant units=0");
+      expectAccountLedgerRejection(checks, conn, false, 1L, "stage_clear", "CASH_POINT", -1L, "grant units=-1");
+      expectAccountLedgerRejection(checks, conn, false, 1L, "stage_clear", "CASH_POINT", Long.MIN_VALUE, "grant units=MIN_VALUE");
+      expectAccountLedgerRejection(checks, conn, false, 1L, "stage_clear", "CASH_POINT", (long) Integer.MAX_VALUE + 1L, "grant units>INT_MAX");
+      expectAccountLedgerRejection(checks, conn, false, 0L, "stage_clear", "CASH_POINT", 10L, "grant accountId=0");
+      expectAccountLedgerRejection(checks, conn, false, -5L, "stage_clear", "CASH_POINT", 10L, "grant accountId<0");
+      expectAccountLedgerRejection(checks, conn, false, 1L, null, "CASH_POINT", 10L, "grant null source");
+      expectAccountLedgerRejection(checks, conn, false, 1L, "   ", "CASH_POINT", 10L, "grant blank source");
+      expectAccountLedgerRejection(checks, conn, false, 1L, "stage_clear", null, 10L, "grant null asset");
+      expectAccountLedgerRejection(checks, conn, false, 1L, "stage_clear", "  ", 10L, "grant blank asset");
+    }
+  }
+
+  private static void expectAccountLedgerRejection(
+      int[] checks,
+      Connection conn,
+      boolean consume,
+      long accountId,
+      String systemName,
+      String asset,
+      long units,
+      String label)
+      throws SQLException {
+    try (var tx = new WriteTxn(conn)) {
+      var ledger = new UnifiedGameLedgerRepository(conn, 0xC30D, null);
+      boolean rejected = false;
+      try {
+        if (consume) {
+          ledger.consumeAccount(accountId, systemName, asset, units, 100L);
+        } else {
+          ledger.grantAccount(accountId, systemName, asset, units, 100L);
+        }
+      } catch (BusinessRejectionException expected) {
+        rejected = true;
+      }
+      assertCheck(checks, rejected, label + " rejected with BusinessRejectionException");
+      assertCheck(checks, scalar(conn, "SELECT count(*) FROM economy_system_account") == 0L,
+          label + " wrote 0 rows to economy_system_account");
+      assertCheck(checks, scalar(conn, "SELECT count(*) FROM economy_double_entry_journal") == 0L,
+          label + " wrote 0 rows to economy_double_entry_journal");
+      tx.rollback();
+    }
+  }
+
   private static void expectCheckConstraint(
       int[] checks, Connection conn, String asset, long uid, String label) throws SQLException {
     try (var tx = new WriteTxn(conn)) {
@@ -406,6 +471,72 @@ public final class LedgerSchemaV2CashBoundRegression {
         assertCheck(checks, scalar(conn, "SELECT count(*) FROM economy_double_entry_journal") == rowsBeforeReplay,
             "duplicate solo request_key replays wrote 0 rows");
       }
+    }
+  }
+
+  private static void verifySoloStageAccountJournalGuards(int[] checks) throws Exception {
+    Path dir = Files.createTempDirectory("zenith-v2-stage-account-guards-");
+    try (var db = new Database(dir.resolve("guards.db").toString(), SoloBalance.VANILLA)) {
+      db.applySchema();
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        applyFeatureSchema(conn);
+        st.execute("INSERT INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES (11,'GuardAcc','h',150,75)");
+        try (var tx = new WriteTxn(conn)) {
+          LedgerSchema.install(conn);
+          tx.commit();
+        }
+        expectSoloAccountSqlError(checks, conn, true, 0L, 1L, "r1", 100L, 150L, 50L, "cash invalid accountId");
+        expectSoloAccountSqlError(checks, conn, true, 11L, 0L, "r2", 100L, 150L, 50L, "cash invalid owner");
+        expectSoloAccountSqlError(checks, conn, true, 11L, 1L, null, 100L, 150L, 50L, "cash null run");
+        expectSoloAccountSqlError(checks, conn, true, 11L, 1L, "  ", 100L, 150L, 50L, "cash blank run");
+        expectSoloAccountSqlError(checks, conn, true, 11L, 1L, "r3", -1L, 150L, 151L, "cash negative before");
+        expectSoloAccountSqlError(checks, conn, true, 11L, 1L, "r4", 100L, -1L, 50L, "cash negative after");
+        expectSoloAccountSqlError(checks, conn, true, 11L, 1L, "r5", -1L, Long.MAX_VALUE, 1L, "cash subtract overflow");
+        expectSoloAccountSqlError(checks, conn, true, 11L, 1L, "r6", 100L, 160L, 60L, "cash wallet mismatch");
+        expectSoloAccountSqlError(checks, conn, true, 999L, 1L, "r7", 100L, 150L, 50L, "cash missing account");
+
+        expectSoloAccountSqlError(checks, conn, false, 0L, 1L, "b1", 50L, 75L, 25L, "bound invalid accountId");
+        expectSoloAccountSqlError(checks, conn, false, 11L, 0L, "b2", 50L, 75L, 25L, "bound invalid owner");
+        expectSoloAccountSqlError(checks, conn, false, 11L, 1L, null, 50L, 75L, 25L, "bound null run");
+        expectSoloAccountSqlError(checks, conn, false, 11L, 1L, "  ", 50L, 75L, 25L, "bound blank run");
+        expectSoloAccountSqlError(checks, conn, false, 11L, 1L, "b3", -1L, 75L, 76L, "bound negative before");
+        expectSoloAccountSqlError(checks, conn, false, 11L, 1L, "b4", 50L, -1L, 25L, "bound negative after");
+        expectSoloAccountSqlError(checks, conn, false, 11L, 1L, "b5", Long.MIN_VALUE, 1L, 1L, "bound subtract overflow");
+        expectSoloAccountSqlError(checks, conn, false, 11L, 1L, "b6", 50L, 80L, 30L, "bound wallet mismatch");
+        expectSoloAccountSqlError(checks, conn, false, 999L, 1L, "b7", 50L, 75L, 25L, "bound missing account");
+      }
+    }
+  }
+
+  private static void expectSoloAccountSqlError(
+      int[] checks,
+      Connection conn,
+      boolean cash,
+      long accountId,
+      long owner,
+      String run,
+      long before,
+      long after,
+      long expected,
+      String label)
+      throws SQLException {
+    try (var tx = new WriteTxn(conn)) {
+      boolean rejected = false;
+      try {
+        if (cash) {
+          StageGoldJournal.recordSoloCash(conn, accountId, owner, run, before, after, expected);
+        } else {
+          StageGoldJournal.recordSoloBoundCash(conn, accountId, owner, run, before, after, expected);
+        }
+      } catch (SQLException expectedError) {
+        rejected = true;
+      }
+      assertCheck(checks, rejected, label + " rejected with SQLException");
+      assertCheck(checks, scalar(conn, "SELECT count(*) FROM economy_ledger_tx") == 0L,
+          label + " wrote 0 rows to economy_ledger_tx");
+      assertCheck(checks, scalar(conn, "SELECT count(*) FROM economy_double_entry_journal") == 0L,
+          label + " wrote 0 rows to economy_double_entry_journal");
+      tx.rollback();
     }
   }
 
