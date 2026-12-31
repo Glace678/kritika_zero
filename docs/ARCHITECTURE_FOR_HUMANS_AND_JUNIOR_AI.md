@@ -25,3 +25,7 @@
 3. 工具入口 [kritika_ctl.py](../tools/kritika_ctl.py)。[Phase 23 基线](PHASE23_BASELINE.json) 是分项证据，不是最终验收。Git 只推 `feat/p23-astra-ultimate-perf`，不动 main。
 
 [展开完整职责索引](ARCHITECTURE_MAP.md) · [原五分钟手册与截至 CP017 的逐项故障/证据，完整保留](ENGINEERING_NOTES_THROUGH_P23_CP017.md)
+
+### CP027：SQLite 队列取消与回执
+
+SqliteWriteBatchEngine 管理队列和事务批次，SqliteBatchReaders 管查询租约，SqliteBatchRequest 决定单条命令是否已领取。排队时可以取消，数据库和提交回调都不动；保存点开始后，中断不等于撤销，调用方等待真实提交结果并恢复中断标记，不中断公共写入线程。
