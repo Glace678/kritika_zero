@@ -126,10 +126,11 @@ final class FeatureShopPurchases {
       return;
     }
     catalog.onRequestCashInfo(clientSession);
-    if (!this.db.soloEnabled()) {
-      FeatureDb.Product localProduct = this.db.product(text);
-      if (localProduct != null && "MEMBERSHIP".equalsIgnoreCase(localProduct.category())) {
+    if ("MEMBERSHIP".equalsIgnoreCase(validated.product().category())) {
+      if (clientSession.playerSerial() != 0) {
         handler.pushMembership(clientSession);
+      } else {
+        handler.pushMembershipAccount(clientSession);
       }
     }
   }
