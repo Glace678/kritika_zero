@@ -643,6 +643,7 @@ public final class VillagePositionStream {
     }
     float[] anchor = copyPoint(pos);
     state.lastAcceptedPos = anchor;
+    state.acceptedAnchor = true;
     state.lastAcceptedNanos = clock.getAsLong();
     state.rejectedStreak = 0;
     session.scenePosition(anchor.clone());
@@ -669,26 +670,19 @@ public final class VillagePositionStream {
       return null;
     }
     MotionState state = motionStates.get(sender);
-    float[] anchor = null;
-    if (state != null && state.sameContext(sender) && validPoint(state.lastAcceptedPos)) {
-      anchor = state.lastAcceptedPos;
-    } else if (canBroadcast(sender)
-        && (state == null || state.sceneIdentity != sender.sceneIdentity())) {
-      float[] identityAnchor = sceneIdentityAnchor(sender);
-      if (identityAnchor != null) {
-        state = seedAnchor(sender, state, false, identityAnchor, clock.getAsLong());
-        anchor = state.lastAcceptedPos;
+    boolean sameCtx = state != null && state.sameContext(sender);
+    boolean hasAcceptedAnchor = sameCtx && state.acceptedAnchor && validPoint(state.lastAcceptedPos);
+    if (!hasAcceptedAnchor) {
+      float[] localAnchor = (sameCtx && validPoint(state.lastAcceptedPos))
+          ? state.lastAcceptedPos
+          : sceneIdentityAnchor(sender);
+      if (localAnchor != null && !Arrays.equals(sender.scenePosition(), localAnchor)) {
+        resetLocalPosition(sender, localAnchor);
       }
-    }
-    if (anchor == null) {
       return null;
     }
-    sender.scenePosition(anchor.clone());
-    indexMovementPeer(sender);
-    Seat actor = existing(sender);
-    if (actor != null) {
-      refresh(actor);
-    }
+    float[] anchor = state.lastAcceptedPos;
+    resetLocalPosition(sender, anchor);
     state.rejectedStreak++;
     long now = clock.getAsLong();
     boolean pullbackDue = state.lastPullbackNanos == Long.MIN_VALUE
@@ -709,6 +703,15 @@ public final class VillagePositionStream {
         anchor[0], anchor[1], anchor[2],
         formatAttemptedPos(attemptedPos));
     return encodePositionSync(sender.playerSerial(), anchor, pullbackStamp);
+  }
+
+  private void resetLocalPosition(Session sender, float[] anchor) {
+    sender.scenePosition(anchor.clone());
+    indexMovementPeer(sender);
+    Seat actor = existing(sender);
+    if (actor != null) {
+      refresh(actor);
+    }
   }
 
   private static String formatAttemptedPos(float[] pos) {
@@ -860,6 +863,7 @@ public final class VillagePositionStream {
       state = ensureMotionState(sender, state, sameCtx);
     }
     state.lastAcceptedPos = copyPoint(pos);
+    state.acceptedAnchor = true;
     state.rejectedStreak = 0;
     recordAcceptedStamp(state, now, kind, stamp);
     return true;

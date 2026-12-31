@@ -5,6 +5,7 @@
 package org.jfzr.net.aoi;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -123,6 +124,77 @@ public final class VillagePullbackAndCodecHardeningTest {
         alice.playerSerial(), new float[] {70_000f, 0f, 0f}, 300);
     check(stream.onMovementUplink(alice, unreadySpoof) == 0, "unready spoof rejected");
     check(rx.get(1).size() == 2, "no pullback sent when canBroadcast(sender) is false");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int motionStateCount(VillagePositionStream stream) throws Exception {
+    Field statesField = VillagePositionStream.class.getDeclaredField("motionStates");
+    statesField.setAccessible(true);
+    return ((Map<Session, ?>) statesField.get(stream)).size();
+  }
+
+  private static void testPreAnchorBadWireAndTownSwitchSuppressPullback() throws Exception {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    var stream = new VillagePositionStream(
+        sm, (p, pk) -> rx.computeIfAbsent(p.characterId(), k -> new ArrayList<>()).add(pk), clock::get, 10.0);
+
+    Session alice = makeSession(sm, 1, "TownA", "S1", 0f, 0f);
+    Session bob = makeSession(sm, 2, "TownA", "S1", 10f, 0f);
+
+    // 1. Truncated 3-byte 0x66DC bad_wire before anchor -> 0 frames sent, 0 motionStates allocated
+    Packet truncatedAction = new Packet(VillagePositionStream.OP_ACTION_SYNC, new byte[] {1, 2, 3});
+    check(stream.onMovementUplink(alice, truncatedAction) == 0, "truncated 0x66DC rejected");
+    check(rx.isEmpty(), "bad_wire before anchor must send 0 frames");
+    check(motionStateCount(stream) == 0, "bad_wire before anchor must not allocate MotionState");
+
+    // 2. Establish accepted anchor in TownA, then switch to TownB
+    Packet legitTownA = VillagePositionStream.encodePositionSync(
+        alice.playerSerial(), new float[] {10f, 0f, 10f}, 100);
+    check(stream.onMovementUplink(alice, legitTownA) == 1, "TownA anchor move accepted");
+    rx.clear();
+
+    float[] townBSpawn = new float[] {30f, 0f, 40f};
+    alice.currentStage("TownB");
+    alice.sceneIdentity(new RoleBusinessFrames.Scene(
+        alice.playerSerial(), 1, 1, "TownB", townBSpawn[0], townBSpawn[1], townBSpawn[2],
+        0f, 0f, 1f, 1f, 1f, 1f, alice.characterId(), false, true));
+    bob.currentStage("TownB");
+    bob.sceneIdentity(new RoleBusinessFrames.Scene(
+        bob.playerSerial(), 1, 1, "TownB", 35f, 0f, 40f,
+        0f, 0f, 1f, 1f, 1f, 1f, bob.characterId(), false, true));
+
+    // bad_wire in TownB before new anchor -> 0 pullbacks, local position stays at TownB spawn
+    alice.scenePosition(new float[] {500f, 0f, 500f});
+    check(stream.onMovementUplink(alice, truncatedAction) == 0, "post-switch bad_wire rejected");
+    check(rx.isEmpty(), "post-switch bad_wire before new anchor must send 0 pullbacks");
+    check(Arrays.equals(alice.scenePosition(), townBSpawn),
+        "post-switch bad_wire must locally reset drifted scenePosition to TownB spawn");
+
+    // First-packet teleport in TownB before new anchor -> 0 pullbacks, local position stays at TownB spawn
+    Packet townBSpoof = VillagePositionStream.encodePositionSync(
+        alice.playerSerial(), new float[] {50_000f, 0f, 40f}, 200);
+    check(stream.onMovementUplink(alice, townBSpoof) == 0, "post-switch first-packet teleport rejected");
+    check(rx.isEmpty(), "post-switch first-packet teleport before new anchor must send 0 pullbacks");
+    check(Arrays.equals(alice.scenePosition(), townBSpawn),
+        "post-switch first-packet teleport must keep scenePosition at TownB spawn");
+
+    // Establish new accepted anchor in TownB -> subsequent spoof triggers pullback to TownB anchor
+    clock.addAndGet(50 * MS);
+    float[] townBAnchor = new float[] {35f, 0f, 42f};
+    Packet legitTownB = VillagePositionStream.encodePositionSync(alice.playerSerial(), townBAnchor, 250);
+    check(stream.onMovementUplink(alice, legitTownB) == 1, "TownB anchor move accepted");
+    rx.clear();
+
+    clock.addAndGet(10 * MS);
+    Packet townBSpoof2 = VillagePositionStream.encodePositionSync(
+        alice.playerSerial(), new float[] {50_000f, 0f, 42f}, 260);
+    check(stream.onMovementUplink(alice, townBSpoof2) == 0, "post-anchor TownB spoof rejected");
+    check(rx.get(1) != null && rx.get(1).size() == 1, "post-anchor TownB spoof triggers 1 pullback");
+    PositionSync pb = VillagePositionStream.decodePositionSync(rx.get(1).get(0).body());
+    check(pb.x() == townBAnchor[0] && pb.y() == townBAnchor[1] && pb.z() == townBAnchor[2]
+        && pb.timeStamp() == 250, "pullback carries TownB accepted anchor and timestamp");
   }
 
   private static void testInv05ActionSyncFiniteTimesAndSkipValidationZeroed() {
@@ -311,8 +383,9 @@ public final class VillagePullbackAndCodecHardeningTest {
         "valid coordinates and times must round-trip intact");
   }
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws Exception {
     testInv04RateLimitedPullbackAndGuards();
+    testPreAnchorBadWireAndTownSwitchSuppressPullback();
     testInv05ActionSyncFiniteTimesAndSkipValidationZeroed();
     testInv06ConditionalMovementMessagesHardening();
     System.out.println("PASS: VillagePullbackAndCodecHardeningTest");
