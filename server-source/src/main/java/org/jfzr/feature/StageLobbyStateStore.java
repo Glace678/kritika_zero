@@ -33,6 +33,7 @@ import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.VipEffectsDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
+import org.jfzr.handler.StageLifecycleRouter;
 import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -609,6 +610,7 @@ public final class StageLobbyStateStore {
     handleRequestRechallenge(null, dao, characterId, clientSession, overrides);
   }
 
+  /** 生产重挑战（0xBDD4）唯一门禁入口：与 0xD20F/0x16B4 共享 StageLifecycleRouter 进场互斥锁并在 finally 释放。 */
   static void handleRequestRechallenge(
       GameContext context,
       P12WaveStateDao dao,
@@ -619,13 +621,23 @@ public final class StageLobbyStateStore {
       overrides.put("Result", 1);
       return;
     }
-    ReentrantLock lock =
-        RECHALLENGE_LOCKS.computeIfAbsent(characterId, ignored -> new ReentrantLock());
-    lock.lock();
+    if (clientSession != null && !StageLifecycleRouter.tryAcquireEntry(clientSession)) {
+      overrides.put("Result", 1);
+      return;
+    }
     try {
-      handleRequestRechallengeLocked(context, dao, characterId, clientSession, overrides);
+      ReentrantLock lock =
+          RECHALLENGE_LOCKS.computeIfAbsent(characterId, ignored -> new ReentrantLock());
+      lock.lock();
+      try {
+        handleRequestRechallengeLocked(context, dao, characterId, clientSession, overrides);
+      } finally {
+        lock.unlock();
+      }
     } finally {
-      lock.unlock();
+      if (clientSession != null) {
+        StageLifecycleRouter.clearEntryInProgress(clientSession);
+      }
     }
   }
 
@@ -713,9 +725,6 @@ public final class StageLobbyStateStore {
     SoloEndgamePolicy.Mode endgameMode = db.solo().enabled()
         ? SoloEndgamePolicy.modeForStage(stageContext, maze == null ? null : maze.id())
         : null;
-    if (precheck.cost() <= 0 && maxDaily <= 0 && endgameMode == null && mazeCheck.step() == null) {
-      return true;
-    }
     VipEffectsDao.Active vip = precheck.cost() > 0
         ? resolveVipForFatigue(dao, characterId, precheck.hasCharacterTable())
         : null;
@@ -736,8 +745,10 @@ public final class StageLobbyStateStore {
         resourceRoot,
         maze,
         mazeCheck);
+    StageEntryResourceTxn.BeforeCommitHook beforeCommit =
+        buildRechallengeBeforeCommitHook(characterId, clientSession, stageContext, req);
     try {
-      return StageEntryResourceTxn.execute(db, stageInfos, req, null) != null;
+      return StageEntryResourceTxn.execute(db, stageInfos, req, beforeCommit) != null;
     } catch (SQLException | RuntimeException failure) {
       log.warn(
           "[rechallenge] resource transaction rejected char={} stage={}: {}",
@@ -746,6 +757,20 @@ public final class StageLobbyStateStore {
           failure.getMessage());
       return false;
     }
+  }
+
+  private static StageEntryResourceTxn.BeforeCommitHook buildRechallengeBeforeCommitHook(
+      int characterId,
+      Session clientSession,
+      String stageContext,
+      StageEntryResourceTxn.Request req) {
+    return (conn, entryRecorded) -> {
+      StageEventLimitStore.enforceExplicitAccountStageLimitInTxn(
+          conn, characterId, clientSession, stageContext);
+      if (!entryRecorded && tableExists(conn, "character_dungeon_entry")) {
+        StageEntryResourceTxn.recordEntryInTxn(conn, req);
+      }
+    };
   }
 
   private static ParallelMazeRules.EntryCheck verifyRechallengeMaze(
@@ -909,6 +934,9 @@ public final class StageLobbyStateStore {
     }
     StageEventLimitStore.abortActiveHuntingSessionIfPresent(dao, characterId, nowMs);
     clearTransformStateForRechallenge(dao, characterId, oldRunKey);
+    if (clientSession != null && clientSession.gate() != null) {
+      clientSession.gate().open("RequestRechallenge(0xBDD4)");
+    }
   }
 
   private static void clearTransformStateForRechallenge(
@@ -939,6 +967,9 @@ public final class StageLobbyStateStore {
   private static void clearRechallengeTransfersAndGate(Session clientSession) {
     var room = clientSession.stageRoom();
     if (room == null) {
+      if (clientSession.gate() != null) {
+        clientSession.gate().discard("rechallenge reset");
+      }
       return;
     }
     var channel = clientSession.channel();

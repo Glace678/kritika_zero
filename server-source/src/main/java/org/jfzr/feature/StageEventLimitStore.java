@@ -589,7 +589,45 @@ public final class StageEventLimitStore {
     return true;
   }
 
-  private static LimitRule loadRule(Connection conn, String stageKey) throws SQLException {
+  static void enforceExplicitAccountStageLimitInTxn(
+      Connection conn, int characterId, Session clientSession, String stageKey)
+      throws SQLException {
+    if (stageKey == null || stageKey.isBlank()
+        || !tableExists(conn, "g12_account_stage_limit_rule")) {
+      return;
+    }
+    LimitRule rule = loadExplicitRule(conn, stageKey.trim());
+    if (rule == null) {
+      return;
+    }
+    if (!rule.enabled() || !meetsCharacterLevel(conn, characterId, rule.minLevel())) {
+      throw new BusinessRejectionException("event stage limit rule disabled or level unmet");
+    }
+    long accountId = resolveAccountId(conn, clientSession, characterId);
+    if (accountId <= 0L) {
+      throw new BusinessRejectionException("unresolved account for event stage limit");
+    }
+    if (!tableExists(conn, "g12_account_stage_limit_usage")) {
+      throw new BusinessRejectionException("missing g12_account_stage_limit_usage table");
+    }
+    Instant now = clock.instant();
+    String today = dayKey(now);
+    String thisWeek = weekKey(now);
+    String canonicalKey = rule.stageKey();
+    if (rule.dailyLimit() > 0
+        && loadUsageCount(conn, accountId, canonicalKey, PERIOD_DAILY, today) >= rule.dailyLimit()) {
+      throw new BusinessRejectionException("event stage daily limit reached");
+    }
+    if (rule.weeklyLimit() > 0
+        && loadUsageCount(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek) >= rule.weeklyLimit()) {
+      throw new BusinessRejectionException("event stage weekly limit reached");
+    }
+    long nowMs = now.toEpochMilli();
+    incrementUsage(conn, accountId, canonicalKey, PERIOD_DAILY, today, nowMs);
+    incrementUsage(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek, nowMs);
+  }
+
+  private static LimitRule loadExplicitRule(Connection conn, String stageKey) throws SQLException {
     String sql =
         "SELECT stage_key, daily_limit, weekly_limit, enabled, min_level "
             + "FROM g12_account_stage_limit_rule "
@@ -604,6 +642,14 @@ public final class StageEventLimitStore {
               rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getInt(4) != 0, rs.getInt(5));
         }
       }
+    }
+    return null;
+  }
+
+  private static LimitRule loadRule(Connection conn, String stageKey) throws SQLException {
+    LimitRule explicit = loadExplicitRule(conn, stageKey);
+    if (explicit != null) {
+      return explicit;
     }
     String stageInfoKey = lookupRegisteredStageInStageInfo(conn, stageKey);
     if (stageInfoKey != null) {

@@ -39,7 +39,7 @@ import org.jfzr.world.stage.StageEntryResourceTxn;
 import static org.jfzr.handler.GameHandler.log;
 import static org.jfzr.handler.OpcodeCatalog.*;
 
-final class StageLifecycleRouter {
+public final class StageLifecycleRouter {
   private record RunStartNanos(String runId, long startedAtNanos) {}
 
   private static final Map<Session, RunStartNanos> RUN_START_NANOS =
@@ -79,14 +79,14 @@ final class StageLifecycleRouter {
     long previousCharacterId;
   }
 
-  static boolean isEntryInProgress(Session clientSession) {
+  public static boolean isEntryInProgress(Session clientSession) {
     return clientSession != null && ENTRY_IN_PROGRESS.contains(clientSession);
   }
-  static boolean tryAcquireEntry(Session clientSession) {
+  public static boolean tryAcquireEntry(Session clientSession) {
     return clientSession != null && ENTRY_IN_PROGRESS.add(clientSession);
   }
 
-  static void clearEntryInProgress(Session clientSession) {
+  public static void clearEntryInProgress(Session clientSession) {
     if (clientSession != null) {
       ENTRY_IN_PROGRESS.remove(clientSession);
     }
