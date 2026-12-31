@@ -9,9 +9,10 @@ package org.jfzr.feature;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.zenith.CashPointJournal;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.InventoryCapacitySync;
 import org.jfzr.protocol.Packet;
@@ -22,19 +23,14 @@ import org.slf4j.LoggerFactory;
 
 final class FeatureShopPurchases {
   private static final Logger log = LoggerFactory.getLogger(FeatureHandler.class);
-  static final long EXPAND_REPLAY_WINDOW_MS = 3_000L;
-
-  private record ExpandReplayEntry(
-      String sessionId, String bodyHex, String requestKey, long expiresAtMs) {}
+  static final long EXPAND_REPLAY_WINDOW_MS = CashPointJournal.DEFAULT_REPLAY_WINDOW_MS;
 
   private final GameContext ctx;
   private final FeatureDb db;
   private final FeatureService service;
   private final FeatureHandler handler;
   private final FeatureCatalogRequests catalog;
-  private final LongSupplier clockMs;
-  private final ConcurrentHashMap<Long, ExpandReplayEntry> expandReplayByCharacter =
-      new ConcurrentHashMap<>();
+  private final CashPointJournal.ReplayKeyWindow replayWindow;
 
   FeatureShopPurchases(
       GameContext ctx,
@@ -57,7 +53,7 @@ final class FeatureShopPurchases {
     this.service = service;
     this.handler = handler;
     this.catalog = catalog;
-    this.clockMs = clockMs;
+    this.replayWindow = new CashPointJournal.ReplayKeyWindow(EXPAND_REPLAY_WINDOW_MS, clockMs);
   }
 
   private record ValidatedPurchase(FeatureDb.Product product, int type, boolean ok) {}
@@ -115,7 +111,9 @@ final class FeatureShopPurchases {
       return;
     }
     String text = validated.product().productId();
-    FeatureService.Result currentResult = this.service.purchase(accountId, characterId, text);
+    String requestKey = resolveShopRequestKey("shop-c30d", clientSession, currentBody);
+    FeatureService.Result currentResult =
+        purchaseWithRequestKey(accountId, characterId, text, 0xC30D, requestKey);
     log.info(
         "[shop] 0xC30D \u8d2d\u4e70 product={} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
         new Object[] {
@@ -136,32 +134,33 @@ final class FeatureShopPurchases {
   }
 
   String resolveExpandRequestKey(Session clientSession, byte[] body) {
-    long nowMs = this.clockMs.getAsLong();
-    if (this.expandReplayByCharacter.size() > 1024) {
-      this.expandReplayByCharacter
-          .entrySet()
-          .removeIf(entry -> nowMs >= entry.getValue().expiresAtMs());
-    }
+    return resolveShopRequestKey("expand", clientSession, body);
+  }
+
+  String resolveShopRequestKey(String prefix, Session clientSession, byte[] body) {
     long characterId = clientSession.characterId();
     String sessionId = clientSession.id() == null ? "" : clientSession.id();
     String bodyHex = Hex.toHex(body, 0, body.length);
-    long replayBucket = Math.floorDiv(nowMs, EXPAND_REPLAY_WINDOW_MS);
-    ExpandReplayEntry active =
-        this.expandReplayByCharacter.compute(
-            characterId,
-            (id, previous) -> {
-              if (previous != null
-                  && nowMs < previous.expiresAtMs()
-                  && previous.sessionId().equals(sessionId)
-                  && previous.bodyHex().equals(bodyHex)) {
-                return previous;
-              }
-              String key =
-                  "expand:" + sessionId + ":" + characterId + ":" + bodyHex + ":" + replayBucket;
-              return new ExpandReplayEntry(
-                  sessionId, bodyHex, key, nowMs + EXPAND_REPLAY_WINDOW_MS);
-            });
-    return active.requestKey();
+    return this.replayWindow.resolve(prefix, Long.toString(characterId), sessionId, bodyHex);
+  }
+
+  private FeatureService.Result purchaseWithRequestKey(
+      long accountId, long characterId, String productId, int opcode, String requestKey) {
+    if (!FeatureConfig.SHOP_ENABLED) {
+      return new FeatureService.Result(false, "DISABLED", "商城未启用", 0);
+    }
+    try {
+      if (this.db.soloEnabled()) {
+        var product = this.db.product(productId);
+        if (product != null && !"MEMBERSHIP".equalsIgnoreCase(product.category())) {
+          return CashShopStore.soloPurchase(this.db, accountId, characterId, productId, requestKey);
+        }
+      }
+      return FeatureLedger.purchase(this.db, accountId, characterId, productId, opcode, requestKey);
+    } catch (BusinessRejectionException rejected) {
+      log.warn("[shop] 0x{} 幂等拦截 product={}: {}", Integer.toHexString(opcode), productId, rejected.getMessage());
+      return new FeatureService.Result(false, "DUPLICATE", rejected.getMessage(), this.db.cashPoint(accountId));
+    }
   }
 
   void onExpandInventory(Session clientSession, Packet packet) {
@@ -366,8 +365,10 @@ final class FeatureShopPurchases {
         "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u8bf7\u6c42 tier={} pid={} body={}",
         new Object[] {number, text, Hex.toHex(currentBody, 0, Math.min(currentBody.length, 32))});
     long accountId = handler.resolveAccountId(clientSession);
+    String requestKey = resolveShopRequestKey("shop-16c3", clientSession, currentBody);
     FeatureService.Result currentResult =
-        this.service.purchase(accountId, (long) clientSession.characterId(), text);
+        purchaseWithRequestKey(
+            accountId, (long) clientSession.characterId(), text, 0x16C3, requestKey);
     log.info(
         "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70 {} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
         new Object[] {

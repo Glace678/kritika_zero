@@ -1754,6 +1754,7 @@ public final class ZenithLedgerRegression {
     int[] checks = {0};
     verifySoloCashShopAndStorageLedger(checks);
     verifyVanillaCashShopDirectPurchasesAndImmutability(checks);
+    verifyCashCreditCapAndShortWindowIdempotency(checks);
     return checks[0];
   }
 
@@ -2330,5 +2331,156 @@ public final class ZenithLedgerRegression {
       }
     }
     return checks;
+
+  private static void verifyCashCreditCapAndShortWindowIdempotency(int[] checks) throws Exception {
+    Path dir = Files.createTempDirectory("zenith-cash-credit-cap-");
+    Path dbPath = dir.resolve("cash-chain.db");
+    try (var db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      seedCashAndStorageSchema(db);
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("UPDATE cash_product SET is_refundable=1 WHERE product_id='prod_solo_mix'");
+      }
+      var featureDb = new org.jfzr.feature.FeatureDb(db);
+      var service = new org.jfzr.feature.FeatureService(featureDb);
+      var stateDao = new P12WaveStateDao(db);
+
+      // 1. 全链路对账守恒：0xC30D 购买 -> 0x5706 撤单退款 -> 0x1BAD 返利领取
+      long initCash = 1000L;
+      long initBound = 40L;
+      var buy = service.purchase(1L, 101L, "prod_solo_mix");
+      assertCashCheck(checks, buy.ok() && buy.cashAfter() == 932, "全链路 0xC30D 购买成功");
+
+      long storageId;
+      try (var conn = db.open()) {
+        storageId = UnifiedGameLedgerRepository.scalar(
+            conn, "SELECT id FROM character_cash_storage WHERE character_id=101 AND status='STORED'");
+      }
+      var cancelOut = new HashMap<String, Object>();
+      P12EconomyService.handleWave2(
+          stateDao,
+          101,
+          new Session("chain-sess", new EmbeddedChannel(), org.jfzr.session.Stage.GAME),
+          "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE, new PacketWriter().u64(storageId).toByteArray()),
+          cancelOut);
+      assertCashCheck(checks, Integer.valueOf(0).equals(cancelOut.get("Result")), "全链路 0x5706 撤单退款成功");
+
+      // 确保有待领取返利并执行 0x1BAD 返利领取
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        if (UnifiedGameLedgerRepository.scalar(
+            conn, "SELECT count(*) FROM p12_cashshop_point_ledger WHERE account_id=1 AND status='PENDING'") == 0L) {
+          st.execute("""
+              INSERT INTO p12_cashshop_point_ledger(account_id,character_id,purchase_log_id,oid_product,
+                spent_points,rebate_points,status,created_at)
+              VALUES (1,101,1,2001,68,25,'PENDING',1000)
+              """);
+        }
+      }
+      var rebate = P12EconomyService.claimCashShopPointRebates(stateDao, 101);
+      assertCashCheck(checks, rebate.claimed() && rebate.claimedPoints() > 0L, "全链路 0x1BAD 返利领取成功");
+
+      try (var conn = db.open()) {
+        long actualCash = UnifiedGameLedgerRepository.scalar(conn, "SELECT cash_point FROM account WHERE id=1");
+        long actualBound = UnifiedGameLedgerRepository.scalar(conn, "SELECT bound_cash_point FROM account WHERE id=1");
+        long netCash = UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT COALESCE(SUM(
+              CASE WHEN side=-1 AND source_account='account:1' THEN delta_amount
+                   WHEN side=1 AND sink_account='account:1' THEN delta_amount
+                   ELSE 0 END), 0)
+            FROM economy_cash_double_entry_journal WHERE asset_type='CASH'
+            """);
+        long netBound = UnifiedGameLedgerRepository.scalar(conn, """
+            SELECT COALESCE(SUM(
+              CASE WHEN side=-1 AND source_account='account:1' THEN delta_amount
+                   WHEN side=1 AND sink_account='account:1' THEN delta_amount
+                   ELSE 0 END), 0)
+            FROM economy_cash_double_entry_journal WHERE asset_type='BOUND_CASH'
+            """);
+        assertCashCheck(checks, netCash == actualCash - initCash,
+            "全链路 CASH 账本净变动与账户差额严格一致: net=" + netCash + " diff=" + (actualCash - initCash));
+        assertCashCheck(checks, netBound == actualBound - initBound,
+            "全链路 BOUND_CASH 账本净变动与账户差额严格一致: net=" + netBound + " diff=" + (actualBound - initBound));
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
+                + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
+            "全链路复式分录借贷严格配平");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT balance FROM economy_cash_system_account WHERE account='system:cash_shop_refund' AND asset='CASH'") < 0L,
+            "退款系统科目负余额合法入账");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn,
+            "SELECT balance FROM economy_cash_system_account WHERE account='system:cash_shop_rebate' AND asset='CASH'") < 0L,
+            "返利系统科目负余额合法入账");
+
+        // 2. 上限溢出拦截：cash_point = Integer.MAX_VALUE - 10，尝试退款 100 与领返利 100
+        long nearCap = Integer.MAX_VALUE - 10L;
+        long journalRowsBeforeCap = UnifiedGameLedgerRepository.scalar(
+            conn, "SELECT count(*) FROM economy_cash_double_entry_journal");
+        try (var st = conn.createStatement()) {
+          st.execute("UPDATE account SET cash_point=" + nearCap + " WHERE id=1");
+          st.execute("""
+              INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,status,tab,slot_index,stack_count)
+              VALUES (101,10,'Cash_Potion','prod_solo_mix','STORED','PURCHASE',1,3)
+              """);
+          st.execute("""
+              INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)
+              VALUES (1,101,'prod_solo_mix',100,900,'OK')
+              """);
+          st.execute("""
+              INSERT INTO p12_cashshop_point_ledger(account_id,character_id,purchase_log_id,oid_product,
+                spent_points,rebate_points,status,created_at)
+              VALUES (1,101,999,2001,1000,100,'PENDING',2000)
+              """);
+        }
+        long overflowStorageId = UnifiedGameLedgerRepository.scalar(
+            conn, "SELECT max(id) FROM character_cash_storage WHERE character_id=101 AND status='STORED'");
+        var capCancelOut = new HashMap<String, Object>();
+        P12EconomyService.handleWave2(
+            stateDao,
+            101,
+            new Session("cap-sess", new EmbeddedChannel(), org.jfzr.session.Stage.GAME),
+            "CashShopSystem",
+            new Packet(P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE, new PacketWriter().u64(overflowStorageId).toByteArray()),
+            capCancelOut);
+        assertCashCheck(checks, !Integer.valueOf(0).equals(capCancelOut.get("Result")), "溢出退款被原子拒绝");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, "SELECT cash_point FROM account WHERE id=1") == nearCap,
+            "溢出退款拒绝后余额保持 Integer.MAX_VALUE - 10");
+
+        var capRebate = P12EconomyService.claimCashShopPointRebates(stateDao, 101);
+        assertCashCheck(checks, !capRebate.claimed(), "溢出返利领取被原子拒绝");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, "SELECT cash_point FROM account WHERE id=1") == nearCap,
+            "溢出返利拒绝后余额保持 Integer.MAX_VALUE - 10");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(
+            conn, "SELECT count(*) FROM economy_cash_double_entry_journal") == journalRowsBeforeCap,
+            "溢出拒绝未产生任何脏分录");
+
+        // 3. 短窗 3 秒重复发包幂等拦截：0xE036 染色直购
+        try (var st = conn.createStatement()) {
+          st.execute("UPDATE account SET cash_point=1000 WHERE id=1");
+        }
+        var clockMs = new java.util.concurrent.atomic.AtomicLong(10_000L);
+        var window = new CashPointJournal.ReplayKeyWindow(CashPointJournal.DEFAULT_REPLAY_WINDOW_MS, clockMs::get);
+        var sessionDao = new org.jfzr.data.dao.SessionValuesDao(db);
+        String dyeKey1 = org.jfzr.data.dao.SessionValuesDao.resolveDyeRequestKey(window, 1L, 101L, 5001L);
+        var dyeFirst = sessionDao.buyDye(1L, 101L, 5001L, dyeKey1);
+        assertCashCheck(checks, dyeFirst.success() && dyeFirst.cash() == 920, "0xE036 首次购买成功");
+        clockMs.set(11_500L);
+        String dyeKey2 = org.jfzr.data.dao.SessionValuesDao.resolveDyeRequestKey(window, 1L, 101L, 5001L);
+        assertCashCheck(checks, dyeKey1.equals(dyeKey2), "3 秒窗口内 0xE036 生成相同 requestKey");
+        boolean dyeDupRejected = false;
+        try {
+          sessionDao.buyDye(1L, 101L, 5001L, dyeKey2);
+        } catch (BusinessRejectionException expected) {
+          dyeDupRejected = "Duplicate cash settlement".equals(expected.getMessage());
+        }
+        assertCashCheck(checks, dyeDupRejected, "0xE036 3 秒内重复发包被 Duplicate cash settlement 拒绝");
+        assertCashCheck(checks, UnifiedGameLedgerRepository.scalar(conn, "SELECT cash_point FROM account WHERE id=1") == 920L,
+            "0xE036 重复发包拦截后余额仅扣一次");
+        clockMs.set(13_000L);
+        String dyeKey3 = org.jfzr.data.dao.SessionValuesDao.resolveDyeRequestKey(window, 1L, 101L, 5001L);
+        var dyeAfterWindow = sessionDao.buyDye(1L, 101L, 5001L, dyeKey3);
+        assertCashCheck(checks, dyeAfterWindow.success() && dyeAfterWindow.cash() == 840,
+            "超过 3 秒窗口后 0xE036 可再次正常购买");
+      }
+    }
   }
 }

@@ -63,6 +63,7 @@ public final class P12ShopHardeningRegression {
     total += verifyScenarioGExpiredBatchSaleRejection();
     total += verifyScenarioGMultiSourceArbitrageAndHotReload();
     total += verifyScenarioGUnimplementedCashShopFailClosed();
+    total += verifyScenarioHCashRebateCreditCapAndP12Idempotency();
     return total;
   }
 
@@ -1179,6 +1180,141 @@ public final class P12ShopHardeningRegression {
           .u32(entries[i][2]);
     }
     return writer.toByteArray();
+  }
+
+  private static int verifyScenarioHCashRebateCreditCapAndP12Idempotency() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.exec("CREATE TABLE IF NOT EXISTS account(id INTEGER PRIMARY KEY, login TEXT, password_hash TEXT DEFAULT '',"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, bound_cash_point INTEGER NOT NULL DEFAULT 0)");
+      fx.exec("ALTER TABLE game_character ADD COLUMN class_id INTEGER DEFAULT 1");
+      fx.exec("ALTER TABLE game_character ADD COLUMN level INTEGER DEFAULT 60");
+      fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      fx.exec("UPDATE game_character SET account_id=101 WHERE id=1");
+      fx.exec("INSERT OR REPLACE INTO account(id,login,cash_point,bound_cash_point) VALUES (101,'LedgerAlice',5000,0)");
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS direct_purchase_product(
+            oid_product INTEGER PRIMARY KEY, product_id TEXT DEFAULT '#direct#',
+            price INTEGER NOT NULL, discount_price INTEGER NOT NULL DEFAULT 0,
+            is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1)
+          """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS cash_purchase_log(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL,
+            character_id INTEGER NOT NULL, product_id TEXT NOT NULL,
+            price_point INTEGER NOT NULL, cash_point_after INTEGER NOT NULL,
+            result TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)
+          """);
+      fx.exec("INSERT INTO direct_purchase_product(oid_product,price,discount_price) VALUES (104100301, 500, 500)");
+
+      var stateDao = new P12WaveStateDao(fx.db);
+      var clockMs = new java.util.concurrent.atomic.AtomicLong(20_000L);
+      var window = new CashPointJournal.ReplayKeyWindow(CashPointJournal.DEFAULT_REPLAY_WINDOW_MS, clockMs::get);
+      var txClass = Class.forName("org.jfzr.feature.P12EntitlementTransactions");
+      var ensureQuota = txClass.getDeclaredMethod("ensureQuotaSchema", P12WaveStateDao.class);
+      ensureQuota.setAccessible(true);
+      ensureQuota.invoke(null, stateDao);
+      var ensurePoint = txClass.getDeclaredMethod("ensurePointLedgerSchema", P12WaveStateDao.class);
+      ensurePoint.setAccessible(true);
+      ensurePoint.invoke(null, stateDao);
+      var resolveKey = txClass.getDeclaredMethod(
+          "resolvePurchaseRequestKey", CashPointJournal.ReplayKeyWindow.class, long.class, int.class, int.class, long.class);
+      resolveKey.setAccessible(true);
+      var execInTx = txClass.getDeclaredMethod(
+          "executePurchaseInTx",
+          java.sql.Connection.class,
+          int.class,
+          int.class,
+          long.class,
+          String.class,
+          long.class,
+          long.class,
+          String.class,
+          int.class,
+          Class.forName("org.jfzr.feature.P12EntitlementTransactions$PreferenceWrite"),
+          Class.forName("org.jfzr.feature.P12EntitlementTransactions$QuotaRule"),
+          long.class,
+          Class.forName("org.jfzr.feature.P12EntitlementTransactions$PurchasePostHook"),
+          String.class);
+      execInTx.setAccessible(true);
+
+      // 1. P12 点券消费 3 秒内重放被 Duplicate cash settlement 拒绝
+      String key1 = (String) resolveKey.invoke(
+          null, window, 101L, 1, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, 104100301L);
+      stateDao.runAtomic(true, conn -> {
+        try {
+          execInTx.invoke(
+              null, conn, 1, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, 104100301L,
+              "premium_player_slot", 0L, 0L, null, 0, null, null, clockMs.get(), null, key1);
+          return null;
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          if (ite.getCause() instanceof RuntimeException re) {
+            throw re;
+          }
+          throw new RuntimeException(ite.getCause());
+        } catch (ReflectiveOperationException roe) {
+          throw new RuntimeException(roe);
+        }
+      });
+      fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 4500L, "P12 首次点券消费扣款 500");
+
+      clockMs.set(21_000L);
+      String key2 = (String) resolveKey.invoke(
+          null, window, 101L, 1, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, 104100301L);
+      fx.check(key1.equals(key2), "P12 3 秒内生成相同 requestKey");
+      boolean dupBlocked = false;
+      try {
+        stateDao.runAtomic(true, conn -> {
+          try {
+            execInTx.invoke(
+                null, conn, 1, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, 104100301L,
+                "premium_player_slot", 0L, 0L, null, 0, null, null, clockMs.get(), null, key2);
+            return null;
+          } catch (java.lang.reflect.InvocationTargetException ite) {
+            if (ite.getCause() instanceof RuntimeException re) {
+              throw re;
+            }
+            throw new RuntimeException(ite.getCause());
+          } catch (ReflectiveOperationException roe) {
+            throw new RuntimeException(roe);
+          }
+        });
+      } catch (P12WaveStateDao.BusinessRejectionException expected) {
+        dupBlocked = "Duplicate cash settlement".equals(expected.getMessage());
+      }
+      fx.check(dupBlocked, "P12 3 秒内重复点券消费被 Duplicate cash settlement 拒绝");
+      fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == 4500L, "P12 重复消费拒绝后余额不变");
+
+      // 2. 0x1BAD 返利领取写入复式账本并在接近 Integer.MAX_VALUE 时原子拒绝
+      var claimOk = P12EconomyService.claimCashShopPointRebates(stateDao, 1);
+      fx.check(claimOk.claimed() && claimOk.claimedPoints() > 0L, "P12 返利领取成功");
+      long expectedAfterRebate = 4500L + claimOk.claimedPoints();
+      fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == expectedAfterRebate,
+          "P12 返利入账余额准确");
+      fx.check(fx.value("""
+          SELECT count(*) FROM economy_cash_double_entry_journal
+          WHERE source_account='system:cash_shop_rebate' AND sink_account='account:101'
+            AND asset_type='CASH' AND reason_opcode=0x1BAD AND side=1
+            AND delta_amount=? AND balance_after=?
+          """, claimOk.claimedPoints(), expectedAfterRebate) == 1L,
+          "0x1BAD 返利写入 system:cash_shop_rebate -> account:101 复式分录");
+
+      long nearCap = Integer.MAX_VALUE - 10L;
+      fx.exec("UPDATE account SET cash_point=? WHERE id=101", nearCap);
+      fx.exec("""
+          INSERT INTO p12_cashshop_point_ledger(account_id,character_id,purchase_log_id,oid_product,
+            spent_points,rebate_points,status,created_at)
+          VALUES (101,1,777,104100301,2000,100,'PENDING',25000)
+          """);
+      long cashRowsBefore = fx.value("SELECT count(*) FROM economy_cash_double_entry_journal");
+      var claimOverflow = P12EconomyService.claimCashShopPointRebates(stateDao, 1);
+      fx.check(!claimOverflow.claimed(), "接近 Integer.MAX_VALUE 的返利领取被原子拒绝");
+      fx.check(fx.value("SELECT cash_point FROM account WHERE id=101") == nearCap,
+          "溢出拒绝后账户余额保持 Integer.MAX_VALUE - 10");
+      fx.check(fx.value("SELECT count(*) FROM economy_cash_double_entry_journal") == cashRowsBefore,
+          "溢出拒绝后点券复式账本无脏分录");
+      return fx.checks();
+    }
   }
 
   private static GameContext openGameContext(Path dir, Database db) throws Exception {
