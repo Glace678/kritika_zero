@@ -12,15 +12,26 @@ import json
 from pathlib import Path
 import struct
 
-from l107_format_guards import MaskGuardViolation, run_guard
-from l107_wire_primitives import (
-    DATETIME_TYPE_TAG,
-    FRAME_HEADER_LEN,
-    build_frame,
-    parse_frame,
-    read_narrow_string,
-    read_wstring,
-)
+try:
+    from .l107_format_guards import MaskGuardViolation, run_guard
+    from .l107_wire_primitives import (
+        DATETIME_TYPE_TAG,
+        FRAME_HEADER_LEN,
+        build_frame,
+        parse_frame,
+        read_narrow_string,
+        read_wstring,
+    )
+except ImportError:
+    from l107_format_guards import MaskGuardViolation, run_guard
+    from l107_wire_primitives import (
+        DATETIME_TYPE_TAG,
+        FRAME_HEADER_LEN,
+        build_frame,
+        parse_frame,
+        read_narrow_string,
+        read_wstring,
+    )
 
 SCALAR_WIDTHS: dict[str, int] = {
     "bool": 1,

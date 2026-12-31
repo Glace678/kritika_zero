@@ -1,14 +1,17 @@
 # 【模块职责】解析 6 字节协议帧头并递归解包 0x73DE 容器流，自动剥离心跳子帧 0x73DE/0x0237。
 # 【上游入口与下游输出】对齐 FrameCodec.java 与 ConnectionHandler.java，向 RawLzma 解压与红蓝 Diff 管线输出规范化业务子帧。
 # 【线程模型与不变量】纯函数无共享可变状态；强制校验帧长、流哈希与递归深度，严禁静默丢弃损坏帧。
-# 【安全修改指南（供人类与轻量 AI 阅读）】修改容器拆包或心跳规则后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_*.py" -v。
+# 【安全修改指南（供人类与轻量 AI 阅读）】修改容器拆包或心跳规则后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_dissector.py" -v。
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 import struct
 
-from .l107_opcode_registry import OpcodeRegistry
+try:
+    from .l107_opcode_registry import OpcodeRegistry
+except ImportError:
+    from l107_opcode_registry import OpcodeRegistry
 
 HEADER_LEN = 6
 MAX_FRAME_U16 = 65535

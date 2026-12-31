@@ -1,7 +1,7 @@
 # 【模块职责】加载 opcodes.csv 并构建方向与端口感知的 Opcode 消歧索引，完整保留 18 组碰撞映射。
 # 【上游入口与下游输出】读取 server-source/src/main/resources/opcodes.csv，为容器解包器与红蓝 Diff 报告器提供精确名称解析。
 # 【线程模型与不变量】加载后只读不可变；主键为 (direction, opcode_id) 且以元组保留同方向全部候选，严禁字典覆盖丢项。
-# 【安全修改指南（供人类与轻量 AI 阅读）】修改解析或碰撞规则后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_*.py" -v。
+# 【安全修改指南（供人类与轻量 AI 阅读）】修改解析或碰撞规则后运行 python3 -m unittest discover -s tools/wire_dissector -p "l107_test_dissector.py" -v。
 
 from __future__ import annotations
 

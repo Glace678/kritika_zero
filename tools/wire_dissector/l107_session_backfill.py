@@ -9,18 +9,32 @@ from __future__ import annotations
 from dataclasses import dataclass
 import struct
 
-from l107_format_guards import validate_uuid_utf16le
-from l107_wire_primitives import (
-    TRAILER_BYTES,
-    append_c2s_trailer,
-    build_frame,
-    encode_wstring,
-    hash16,
-    parse_frame,
-    read_narrow_string,
-    read_wstring,
-    verify_c2s_trailer,
-)
+try:
+    from .l107_format_guards import validate_uuid_utf16le
+    from .l107_wire_primitives import (
+        TRAILER_BYTES,
+        append_c2s_trailer,
+        build_frame,
+        encode_wstring,
+        hash16,
+        parse_frame,
+        read_narrow_string,
+        read_wstring,
+        verify_c2s_trailer,
+    )
+except ImportError:
+    from l107_format_guards import validate_uuid_utf16le
+    from l107_wire_primitives import (
+        TRAILER_BYTES,
+        append_c2s_trailer,
+        build_frame,
+        encode_wstring,
+        hash16,
+        parse_frame,
+        read_narrow_string,
+        read_wstring,
+        verify_c2s_trailer,
+    )
 
 OP_ALLOW_SWITCH_CHANNEL = 0x706C  # 28780 (S2C)
 OP_SWITCH_CHANNEL_C2S = 0xB685  # 46725 (C2S)
