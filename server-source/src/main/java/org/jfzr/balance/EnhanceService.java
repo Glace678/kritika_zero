@@ -42,6 +42,37 @@ public final class EnhanceService {
       3.7, 4.9, 6.1, 7.3, 9.5, 11.7, 13.9, 16.1, 18.3, 20.5, 22.7, 24.9, 27.0
   };
   private static final long VANILLA_LIGHT_ENHANCE_FEE = 400L;
+  private static final EnhancementPrd.Profile[] HIGH_TIER_PRD_PROFILES = buildHighTierPrdProfiles();
+
+  private static EnhancementPrd.Profile[] buildHighTierPrdProfiles() {
+    int count = SoloEconomy.MAX_ENHANCE_LEVEL - SoloEconomy.HIGH_TIER_MIN_LEVEL;
+    EnhancementPrd.Profile[] profiles = new EnhancementPrd.Profile[count];
+    for (int i = 0; i < count; i++) {
+      SoloEconomy.HighTierPrdProfile p =
+          SoloEconomy.highTierPrdProfile(SoloEconomy.HIGH_TIER_MIN_LEVEL + i);
+      profiles[i] = new EnhancementPrd.Profile(p.target(), p.cap(), p.slope());
+    }
+    return profiles;
+  }
+
+  /** Unified solo PRD profile covering +0..+19 without modifying EnhancementPrd (+0..+14). */
+  public static EnhancementPrd.Profile soloPrdProfile(int curEnh) {
+    if (curEnh < 0 || curEnh >= SoloEconomy.MAX_ENHANCE_LEVEL) {
+      throw new IllegalArgumentException("Unsupported enhancement level for PRD: " + curEnh);
+    }
+    if (curEnh < SoloEconomy.HIGH_TIER_MIN_LEVEL) {
+      return EnhancementPrd.profile(curEnh);
+    }
+    return HIGH_TIER_PRD_PROFILES[curEnh - SoloEconomy.HIGH_TIER_MIN_LEVEL];
+  }
+
+  public static double soloPrdChance(int curEnh, int misses) {
+    return soloPrdProfile(curEnh).chance(misses);
+  }
+
+  public static int soloPrdChanceBps(int curEnh, int misses) {
+    return soloPrdProfile(curEnh).forecast(misses).chanceBps();
+  }
 
   public record Outcome(
       int nextLevel, int blessing, int legacyBlessing, boolean downgraded, boolean protectedApplied) {}
@@ -370,8 +401,8 @@ public final class EnhanceService {
       journal.apply(outcome.nextLevel(), outcome.blessing(), fee, target.gold() - fee);
     }
     EnhancementPrd.Forecast forecast = null;
-    if (soloEnabled && journal != null && !improved && outcome.nextLevel() < 15) {
-      forecast = EnhancementPrd.profile(outcome.nextLevel()).forecast(outcome.blessing());
+    if (soloEnabled && journal != null && !improved && outcome.nextLevel() < SoloEconomy.MAX_ENHANCE_LEVEL) {
+      forecast = soloPrdProfile(outcome.nextLevel()).forecast(outcome.blessing());
     }
     var changedQuests = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
         connection, id, target.item(), target.enhancement(), outcome.nextLevel(), questGrades);
@@ -387,8 +418,12 @@ public final class EnhanceService {
     if (!soloEnabled) {
       return random.nextInt(10000) < vanillaChanceBps(connection, curEnh);
     }
-    if (usePrd && curEnh < 15) {
-      return random.nextDouble() < EnhancementPrd.profile(curEnh).chance(misses);
+    if (curEnh < 0 || curEnh >= SoloEconomy.MAX_ENHANCE_LEVEL || misses < 0) {
+      throw new IllegalArgumentException(
+          "Invalid enhancement state: curEnh=" + curEnh + ", misses=" + misses);
+    }
+    if (usePrd) {
+      return random.nextDouble() < soloPrdChance(curEnh, misses);
     }
     return random.nextInt(10000) < SoloEconomy.enhanceChance(curEnh, misses);
   }
