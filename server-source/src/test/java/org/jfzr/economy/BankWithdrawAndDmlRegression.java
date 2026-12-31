@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Properties;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
@@ -45,11 +46,14 @@ public final class BankWithdrawAndDmlRegression {
       verifyWithdrawColumns(dbPath);
       verifyBankSyncSqlErrorReply(work.resolve("bank-sync-error.db"));
       verifyAllTenDmlChecks(work.resolve("bank-dml-10.db"));
-      System.out.println("PASS: BankWithdrawAndDmlRegression (columns + BankSync 0x6E24 + 10 DMLs)");
+      verifyWithdrawDoesNotCollideWithEscrowOrSalvage(work.resolve("bank-serial-collision.db"));
+      System.out.println(
+          "PASS: BankWithdrawAndDmlRegression (columns + BankSync 0x6E24 + 10 DMLs + escrow/salvage serial)");
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(work.resolve("bank-sync-error.db"));
       Files.deleteIfExists(work.resolve("bank-dml-10.db"));
+      Files.deleteIfExists(work.resolve("bank-serial-collision.db"));
       Files.deleteIfExists(work);
     }
   }
@@ -163,6 +167,88 @@ public final class BankWithdrawAndDmlRegression {
           () -> bank.removeItem(CHAR_ID, CAT, 0, 0, 2), "10/10 removeItem UPDATE");
       System.out.println("PASS [3/3]: all 10 single-row DML sites throw SQLException and roll back");
     }
+  }
+
+  private static void verifyWithdrawDoesNotCollideWithEscrowOrSalvage(Path dbPath)
+      throws Exception {
+    try (var db = openIsolatedDb(dbPath)) {
+      var bank = new BankService(db);
+      bank.initialize(CHAR_ID, CAT);
+      seedEscrowAndSalvageFixtures(db);
+
+      var first = bank.takeItem(CHAR_ID, CAT, 0, 0, 1, TAB, 5);
+      long serial1 = assertInventoryRow(db, first.bagAfter().id(), 5, 1, 7, "RARE", 82.5, "optA");
+      require(serial1 > 250000L, "withdraw must exceed salvage max serial 250000, got " + serial1);
+
+      exec(db, "INSERT INTO economy_auction_escrow(oid,item_uid) VALUES(2,300000)");
+      var second = bank.takeItem(CHAR_ID, CAT, 0, 0, 1, TAB, 6);
+      long serial2 = assertInventoryRow(db, second.bagAfter().id(), 6, 1, 7, "RARE", 82.5, "optA");
+      require(serial2 > 300000L, "withdraw must exceed escrow max serial 300000, got " + serial2);
+
+      try (var conn = db.open()) {
+        StockIdentity.verify(conn, 200000L, 1);
+        StockIdentity.verify(conn, 300000L, 1);
+        var stored = SalvageVaultSnapshot.stored(conn, CHAR_ID, 1L);
+        SalvageVaultSnapshot.checkDestination(conn, stored);
+      }
+      System.out.printf(
+          "PASS [4/4]: withdraw avoids escrow/salvage UID collision serial1=%d serial2=%d%n",
+          serial1, serial2);
+    }
+  }
+
+  private static void seedEscrowAndSalvageFixtures(Database db) throws Exception {
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, BindType TEXT DEFAULT 'NONE', "
+            + "InventoryTab TEXT DEFAULT 'MATERIAL_TAB', MaxStackCount INTEGER DEFAULT 999, "
+            + "MaxPossessionLimit INTEGER DEFAULT 0)");
+    exec(
+        db,
+        "INSERT OR IGNORE INTO ItemInfo(row_id,Id,BindType,InventoryTab,MaxStackCount,MaxPossessionLimit) "
+            + "VALUES(7560,'EQ_Sword_01','NONE','MATERIAL_TAB',999,0)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+            + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL)");
+    exec(
+        db,
+        "INSERT OR REPLACE INTO inventory_tab_map VALUES"
+            + "(0,'ROLE','EQUIPMENT_TAB'),(3,'ROLE','MATERIAL_TAB')");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+            + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+            + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+    exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS character_equipment("
+            + "character_id INTEGER NOT NULL, equip_slot INTEGER NOT NULL, instance_id INTEGER NOT NULL)");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS economy_auction_escrow("
+            + "oid INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL UNIQUE)");
+    exec(db, "INSERT INTO economy_auction_escrow(oid,item_uid) VALUES(1,200000)");
+    try (var conn = db.open()) {
+      SalvageVaultSnapshot.makeTables(conn);
+    }
+    exec(
+        db,
+        "INSERT INTO p14_salvage_recovery(ticket,uid,fee,native_bytes,id,character_id,slot_key,"
+            + "slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,"
+            + "stack_count,equipped,enhance_level,created_at,option_choice,expire_time,tab) "
+            + "VALUES(1,250000,100,X'01',9001,101," + SlotKey.of(2) + ",2,250000,0,'EQ_Sword_01',"
+            + "7560,'RARE',100.0,1,0,7,'2026-01-01','optA',NULL,0)");
+    exec(
+        db,
+        "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,"
+            + "enhance_level,grade,durability,option_choice) "
+            + "VALUES(101,0,0,0,7560,'EQ_Sword_01',2,7,'RARE',82.5,'optA')");
   }
 
   private static void seedDmlFixtures(Database db) throws Exception {

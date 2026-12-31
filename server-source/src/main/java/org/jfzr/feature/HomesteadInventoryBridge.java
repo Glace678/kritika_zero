@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.util.InventoryTabIndex;
 import org.jfzr.util.SlotKey;
 
@@ -433,11 +434,7 @@ final class HomesteadInventoryBridge {
     addOptional(cols, names, values, "slot_key", SlotKey.of(slot));
     addColumn(names, values, "slot_index", slot);
     if (cols.contains("item_serial")) {
-      long serial =
-          Math.max(
-              1L,
-              Phase9Endgame.one(
-                  connection, "SELECT coalesce(max(item_serial),0)+1 FROM character_inventory"));
+      long serial = InventorySerialAllocator.nextLowSerial(connection);
       addColumn(names, values, "item_serial", serial);
     }
     addOptional(cols, names, values, "item_serial_hi", 0);
