@@ -2636,7 +2636,7 @@ final class PvpMatchStore {
       throws SQLException {
     String findSql = "SELECT r.room_serial, r.host_id FROM pvp_room r "
         + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
-        + "WHERE m.character_id=? AND r.state='SETTLED' AND r.is_ranked=0 "
+        + "WHERE m.character_id=? AND m.list_type=0 AND r.state='SETTLED' AND r.is_ranked=0 "
         + "AND r.mode NOT IN ('TOURNAMENT_PRELIM','TOURNAMENT_FINALS','GUILD_SIEGE') "
         + "ORDER BY r.room_serial DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(findSql)) {
@@ -2652,16 +2652,20 @@ final class PvpMatchStore {
 
   private static boolean pruneBusyHistoricalMembers(
       Connection conn, int roomSerial, int actorId, int hostId) throws SQLException {
-    List<Integer> others;
+    List<int[]> others;
     try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT character_id FROM pvp_room_member WHERE room_serial=? AND character_id<>?")) {
+        "SELECT character_id, list_type FROM pvp_room_member WHERE room_serial=? AND character_id<>?")) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, actorId);
-      others = OrderedResults.read(ps, (rs, pos) -> rs.getInt(1));
+      others = OrderedResults.read(ps, (rs, pos) -> new int[] {rs.getInt(1), rs.getInt(2)});
     }
     boolean hostRemoved = false;
-    for (int memberId : others) {
-      if (hasActiveRoomOtherThan(conn, memberId, roomSerial) || isQueued(conn, memberId)) {
+    for (int[] member : others) {
+      int memberId = member[0];
+      int listType = member[1];
+      if (listType != 0
+          || hasActiveRoomOtherThan(conn, memberId, roomSerial)
+          || isQueued(conn, memberId)) {
         removeRoomMember(conn, roomSerial, memberId);
         if (memberId == hostId) {
           hostRemoved = true;

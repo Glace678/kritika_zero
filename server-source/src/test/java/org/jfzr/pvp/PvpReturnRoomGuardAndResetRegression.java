@@ -19,6 +19,8 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries.ScoreBoardEntry;
 import org.jfzr.pvp.arena.PvpWirePayloads;
 import org.jfzr.session.Session;
@@ -38,7 +40,8 @@ public final class PvpReturnRoomGuardAndResetRegression {
       verifyRankedRoomReturnBlocked(db, dao);
       verifyTournamentRoomsReturnBlocked(db, dao);
       verifyCustomRoomAtomicResetAndMvpIsolation(db, dao);
-      System.out.println("PASS: PvpReturnRoomGuardAndResetRegression (ranked/tournament guards, custom reset, MVP isolation)");
+      verifySpectatorReturnBlockedAndHistoricalSpectatorPruned(db, dao);
+      System.out.println("PASS: PvpReturnRoomGuardAndResetRegression (ranked/tournament guards, custom reset, MVP isolation, spectator guard)");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       db.close();
@@ -56,7 +59,8 @@ public final class PvpReturnRoomGuardAndResetRegression {
       st.execute("INSERT INTO game_character(id, account_id, class_type) VALUES "
           + "(7101, 71010, 1), (7102, 71020, 2), "
           + "(7201, 72010, 3), (7202, 72020, 4), (7203, 72030, 5), (7204, 72040, 6), "
-          + "(7301, 73010, 7), (7302, 73020, 8)");
+          + "(7301, 73010, 7), (7302, 73020, 8), "
+          + "(7401, 74010, 1), (7402, 74020, 2), (7403, 74030, 3)");
     }
   }
 
@@ -239,6 +243,80 @@ public final class PvpReturnRoomGuardAndResetRegression {
         "第二局结算后 OP_MVP 必须为 CustomBlue: " + settledMvp2);
     check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 2,
         "两局结算后 pvp_match_history 应保留 2 条历史记录");
+  }
+
+  private static void verifySpectatorReturnBlockedAndHistoricalSpectatorPruned(
+      Database db, P12WaveStateDao dao) throws Exception {
+    int hostId = 7401;
+    int opponentId = 7402;
+    int spectatorId = 7403;
+    Session host = makeSession(hostId, "SpecGuardHost");
+    Session opponent = makeSession(opponentId, "SpecGuardOpp");
+    Session spectator = makeSession(spectatorId, "SpecGuardWatch");
+
+    int room = PvpMatchService.createRoom(
+        dao, hostId, "SpecGuardHost", "SpecGuardRoom", "CUSTOM", "Arena01", 2, 2, false);
+    check(room > 0, "观战隔离回归自定义房创建成功");
+    check(PvpMatchService.joinRoom(dao, room, opponentId, "SpecGuardOpp", 2), "对手乙入房成功");
+
+    byte[] watchJoin = new PacketWriter()
+        .u32(room).bytes(RoleListBuilder.wstr("")).u8(1).toByteArray();
+    Map<String, Object> watchReply = invokePacket(dao, spectator, PvpMatchService.OP_JOIN_ROOM, watchJoin);
+    check("OK".equals(watchReply.get("Result")), "观战者丙入房应成功: " + watchReply);
+    check(queryInt(db, "SELECT list_type FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+        room, spectatorId) == 1, "观战者丙 list_type 应为 1");
+
+    startMatchWithCountdown(db, dao, room, host, opponent);
+    PvpMatchService.settleMatch(dao, room, hostId, opponentId, false, System.currentTimeMillis());
+    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "观战隔离房间结算后应为 SETTLED");
+    check(!PvpMatchService.enqueue(dao, hostId, "SpecGuardHost", "RANKED_1V1").matched(),
+        "原房主甲加入排位队列应处于排队态");
+
+    Map<String, Object> specReturn = invokeReturnRoom(dao, spectator);
+    check(((Number) specReturn.get("Result")).intValue() != 0,
+        "观战者丙调用 OP_RETURN_ROOM 必须返回非零错误码: " + specReturn);
+    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "观战者丙被拒回房后房间必须维持 SETTLED");
+    check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", room) == hostId,
+        "观战者丙被拒回房后 host_id 必须仍为原房主甲");
+
+    assertOpponentReturnPromotesAndPrunesSpectator(db, dao, room, hostId, opponent, spectatorId);
+  }
+
+  private static void assertOpponentReturnPromotesAndPrunesSpectator(
+      Database db, P12WaveStateDao dao, int room, int hostId, Session opponent, int spectatorId)
+      throws Exception {
+    int opponentId = opponent.characterId();
+    Map<String, Object> oppReturn = invokeReturnRoom(dao, opponent);
+    check(((Number) oppReturn.get("Result")).intValue() == 0,
+        "闲置参战对手乙调用 OP_RETURN_ROOM 应成功: " + oppReturn);
+    check("WAITING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "对手乙回房后房间应重置为 WAITING");
+    check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", room) == opponentId,
+        "原房主甲忙碌离场后新房主应继任为参战对手乙");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+        room, hostId) == 0, "忙碌的原房主甲应从 pvp_room_member 移除");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+        room, spectatorId) == 0, "历史观战者丙应从 pvp_room_member 移除");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+        room, opponentId) == 1, "参战对手乙应保留在重开的房间内");
+
+    try (Connection conn = db.open()) {
+      check(PvpMatchStore.findActiveRoom(conn, spectatorId) == 0,
+          "被清理的历史观战者丙 findActiveRoom 应返回 0");
+    }
+    int newRoom = PvpMatchService.createRoom(
+        dao, spectatorId, "SpecGuardWatch", "SpectatorFreeRoom", "CUSTOM", "Arena01", 2, 2, false);
+    check(newRoom > 0 && newRoom != room, "历史观战者丙被清理后应能自由创建新房间");
+  }
+
+  private static Map<String, Object> invokePacket(
+      P12WaveStateDao dao, Session session, int opcode, byte[] body) {
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    PvpMatchService.handlePacket(
+        dao, session.characterId(), session, new Packet(opcode, body), overrides);
+    return overrides;
   }
 
   private static Session makeSession(int charId, String name) {
