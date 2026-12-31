@@ -31,7 +31,24 @@ public final class L008SettlementClaimGuard {
    */
   public static boolean claim(
       GameContext ctx, StageSettlementSync settlementSync, Session session, byte[] payload) {
-    if (settlementSync == null || session == null) {
+    if (settlementSync == null || !checkAliveOrReject(ctx, session)) {
+      return false;
+    }
+    settlementSync.claim(session, payload);
+    return true;
+  }
+
+  /** Convenience overload for callers without a GameContext reference. */
+  public static boolean claim(StageSettlementSync settlementSync, Session session, byte[] payload) {
+    return claim(null, settlementSync, session, payload);
+  }
+
+  /**
+   * Checks whether the session is alive; if dead, increments rejection count, logs, and sends
+   * notice opcode 3695 when GameContext is provided.
+   */
+  public static boolean checkAliveOrReject(GameContext ctx, Session session) {
+    if (session == null) {
       return false;
     }
     if (!L008AliveStateGate.isSessionAlive(session)) {
@@ -45,7 +62,6 @@ public final class L008SettlementClaimGuard {
       }
       return false;
     }
-    settlementSync.claim(session, payload);
     return true;
   }
 

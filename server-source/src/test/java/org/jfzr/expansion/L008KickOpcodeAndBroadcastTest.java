@@ -232,7 +232,7 @@ public final class L008KickOpcodeAndBroadcastTest {
     L008RaidS2cBroadcaster.attachListener();
 
     String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-23T12:00:00Z"));
-    int raid = RaidInstanceService.createRaid(dao, 401, 401L, "Lead401", "BroadcastRaid", "SKY_RAID", 2);
+    int raid = RaidInstanceService.createRaid(dao, 401, 401L, "Lead401", "BroadcastRaid", "SKY_RAID", 3);
     check(RaidInstanceService.joinRaid(dao, raid, 402, 402L, "Mate402", 2, wk), "402 joined");
     check(RaidInstanceService.joinRaid(dao, raid, 403, 403L, "Mate403", 3, wk), "403 joined");
     check(RaidInstanceService.startRaid(dao, raid, 401, wk), "broadcast raid started");
@@ -267,7 +267,7 @@ public final class L008KickOpcodeAndBroadcastTest {
     check(hasOpcode(adv402, 0x3105), "402 received 0x3105 UpdateRaidStageState");
     Packet advInfo = findOpcode(adv402, 0x0432);
     check(advInfo != null, "402 received 0x0432 on stage advance");
-    verifySetRaidInfoHasMembersAndStages(advInfo.body(), 3, 2);
+    verifySetRaidInfoHasMembersAndStages(advInfo.body(), 3, 3);
     check(drainPackets((EmbeddedChannel) s403.channel()).isEmpty(), "revoked 403 received no broadcast");
 
     // Complete stage 2 and settle clear -> triggers 0x0474 RaidStageClear + 0x0432.

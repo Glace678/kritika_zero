@@ -273,6 +273,7 @@ public final class L008RaidReviveCoordinator {
     }
     updateCooldownAfterRevive(characterId, blockExpirationMs);
     if (clientSession != null) {
+      L008RebirthTokenRegistry.issueToken(clientSession);
       P12CombatReports.authorizeRebirth(clientSession);
     }
     long remaining = (long) receipt.freeLeft() + receipt.daily() + receipt.owned();

@@ -44,8 +44,65 @@ public final class L008AntiKickPolicyEngine {
 
   private L008AntiKickPolicyEngine() {}
 
+  public record PolicyCheckResult(boolean allowed, int resultCode, String blockedNotice) {
+    static PolicyCheckResult allow() {
+      return new PolicyCheckResult(true, 0, null);
+    }
+  }
+
   public static boolean isEnabled() {
     return Boolean.parseBoolean(System.getProperty(FLAG_ENABLED, "true"));
+  }
+
+  public static PolicyCheckResult checkKickPolicyBeforeWire(
+      P12WaveStateDao dao, int actorId, int opcode, byte[] body,
+      Consumer<Packet> noticeSink, long nowMs) {
+    if (!isEnabled() || dao == null || actorId <= 0) {
+      return PolicyCheckResult.allow();
+    }
+    if (opcode != RaidInstanceService.OP_KICK_MEMBER && opcode != OP_KICK_MEMBER_ALT
+        && opcode != RaidInstanceService.OP_ANSWER_KICK && opcode != OP_ANSWER_KICK_ALT) {
+      return PolicyCheckResult.allow();
+    }
+    L008RaidGuardStore.ensureSchema(dao);
+    long minContrib = L008RaidGuardStore.configuredMinContribDamage();
+    PolicyCheckResult res = dao.runAtomic(true, conn ->
+        evaluateKickPolicyInTx(conn, actorId, opcode, body, minContrib, nowMs));
+    emitNoticeIfBlocked(res.blockedNotice(), noticeSink);
+    return res;
+  }
+
+  private static PolicyCheckResult evaluateKickPolicyInTx(
+      Connection conn, int actorId, int opcode, byte[] body, long minContrib, long nowMs)
+      throws SQLException {
+    boolean isInitiate = opcode == RaidInstanceService.OP_KICK_MEMBER || opcode == OP_KICK_MEMBER_ALT;
+    int claimedSerial = isInitiate ? parseKickRequest(body).claimedRaidSerial() : 0;
+    RaidMeta meta = loadActorRaidMetaInTx(conn, actorId, claimedSerial);
+    if (meta == null || !"IN_PROGRESS".equals(meta.state())) {
+      return PolicyCheckResult.allow();
+    }
+    if (isAntiKickHardLockedInTx(conn, meta, nowMs)) {
+      int snapTarget = isInitiate ? parseKickRequest(body).targetId() : activeVoteTargetInTx(conn, meta.raidSerial());
+      if (snapTarget > 0) {
+        L008RaidGuardStore.snapshotMemberBeforeRemovalInTx(conn, meta.raidSerial(), snapTarget, minContrib, nowMs);
+      }
+      return new PolicyCheckResult(false, RaidInstanceService.COND_INVALID_STATE, MSG_ANTIKICK_PROTECTED);
+    }
+    if (isInitiate && L008TimeoutAndVoteCoordinator.countOnlineMembersInTx(conn, meta.raidSerial()) <= 2) {
+      return new PolicyCheckResult(false, RaidInstanceService.COND_INVALID_STATE, null);
+    }
+    if (!isInitiate) {
+      FullVoteRow vote = loadFullVoteInTx(conn, meta.raidSerial());
+      if (vote != null && isDuplicateVoterOrAccountInTx(conn, meta.raidSerial(), vote, actorId)) {
+        return new PolicyCheckResult(false, 1, null);
+      }
+    }
+    return PolicyCheckResult.allow();
+  }
+
+  private static int activeVoteTargetInTx(Connection conn, int raidSerial) throws SQLException {
+    FullVoteRow vote = loadFullVoteInTx(conn, raidSerial);
+    return vote == null ? 0 : vote.targetId();
   }
 
   public static boolean supports(int opcode) {

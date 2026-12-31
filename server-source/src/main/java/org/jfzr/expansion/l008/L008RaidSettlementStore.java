@@ -1,7 +1,7 @@
 // 【模块职责】封装团本结算协调器所需的团本实例校验、周锁定读写与战利品日志持久化 SQL。
-// 【上游入口与下游输出】仅由 L008RaidSettlementCoordinator_PR1007 在同一 SQLite 事务连接上调用。
+// 【上游入口与下游输出】由 L008RaidSettlementCoordinator 在同一 SQLite 事务连接上调用。
 // 【线程模型与不变量】无状态包级辅助类；读写前检查表存在性，不修改任何存量表结构。
-// 【安全修改指南（供人类与轻量 AI 阅读）】变动团本表字段访问后运行 L008ContributionAndPendingLootTest_PR1007。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变动团本表字段访问后运行 L008ContributionAndPendingLootTest。
 package org.jfzr.expansion.l008;
 
 import java.sql.Connection;
@@ -20,7 +20,7 @@ final class L008RaidSettlementStore {
   private L008RaidSettlementStore() {}
 
   static RaidHeader loadAndValidateRaidHeader(Connection conn, int raidSerial) throws SQLException {
-    if (!L008RaidContributionLedger_PR1007.tableExists(conn, "raid_instance")) {
+    if (!L008RaidContributionLedger.tableExists(conn, "raid_instance")) {
       throw new BusinessRejectionException("Raid not found: " + raidSerial);
     }
     String sql =
@@ -74,7 +74,7 @@ final class L008RaidSettlementStore {
 
   static List<Integer> findExcludedMembers(
       Connection conn, int raidSerial, List<Integer> eligible) throws SQLException {
-    if (!L008RaidContributionLedger_PR1007.tableExists(conn, "raid_member")) {
+    if (!L008RaidContributionLedger.tableExists(conn, "raid_member")) {
       return List.of();
     }
     List<Integer> excluded = new ArrayList<>();
@@ -97,7 +97,7 @@ final class L008RaidSettlementStore {
 
   static boolean isWeeklyLockedOut(
       Connection conn, int characterId, String regionId, String weekKey) throws SQLException {
-    if (L008RaidContributionLedger_PR1007.tableExists(conn, "raid_weekly_lockout")
+    if (L008RaidContributionLedger.tableExists(conn, "raid_weekly_lockout")
         && queryExists(
             conn,
             "SELECT 1 FROM raid_weekly_lockout WHERE character_id=? AND region_id=? "
@@ -107,7 +107,7 @@ final class L008RaidSettlementStore {
             weekKey)) {
       return true;
     }
-    return L008RaidContributionLedger_PR1007.tableExists(conn, "p9_solo_raid_weekly_lock")
+    return L008RaidContributionLedger.tableExists(conn, "p9_solo_raid_weekly_lock")
         && queryExists(
             conn,
             "SELECT 1 FROM p9_solo_raid_weekly_lock WHERE character_id=? AND region_id=? "
@@ -133,7 +133,7 @@ final class L008RaidSettlementStore {
   static void upsertWeeklyLockoutIfPresent(
       Connection conn, int characterId, String region, String weekKey, int raidSerial, long now)
       throws SQLException {
-    if (!L008RaidContributionLedger_PR1007.tableExists(conn, "raid_weekly_lockout")) {
+    if (!L008RaidContributionLedger.tableExists(conn, "raid_weekly_lockout")) {
       return;
     }
     String sql =
@@ -163,7 +163,7 @@ final class L008RaidSettlementStore {
       String bossItemId,
       long now)
       throws SQLException {
-    if (!L008RaidContributionLedger_PR1007.tableExists(conn, "raid_loot_log")) {
+    if (!L008RaidContributionLedger.tableExists(conn, "raid_loot_log")) {
       return;
     }
     String sql =

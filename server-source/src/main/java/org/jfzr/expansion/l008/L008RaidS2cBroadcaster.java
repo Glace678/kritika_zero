@@ -228,7 +228,7 @@ public final class L008RaidS2cBroadcaster {
     }
   }
 
-  private static void handleRaidEvent(RaidEvent event) {
+  public static void handleRaidEvent(RaidEvent event) {
     if (event == null || boundDao == null) {
       return;
     }
