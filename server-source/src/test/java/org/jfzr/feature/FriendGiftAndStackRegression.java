@@ -23,6 +23,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.FriendQueries;
 import org.jfzr.social.community.FriendRequests;
 import org.jfzr.social.community.SocialBody;
 
@@ -36,6 +37,7 @@ public final class FriendGiftAndStackRegression {
   private final Database db;
   private final P12WaveStateDao dao;
   private final Session alice = actor(101, ACCT_A, "Alice");
+  private final Session aliceAlt = actor(104, ACCT_A, "Alice");
   private final Session bob = actor(102, ACCT_B, "Bob");
   private final Session casey = actor(103, ACCT_C, "Casey");
 
@@ -66,6 +68,7 @@ public final class FriendGiftAndStackRegression {
           + "(" + ACCT_A + ",'Alice'),(" + ACCT_B + ",'Bob'),(" + ACCT_C + ",'Casey')");
       st.execute("INSERT INTO game_character(id,account_id,slot_index,name,level,gold) VALUES "
           + "(101," + ACCT_A + ",0,'Wind',50,1000),"
+          + "(104," + ACCT_A + ",1,'Zephyr',42,1000),"
           + "(102," + ACCT_B + ",0,'Snow',45,1000),"
           + "(103," + ACCT_C + ",0,'Rain',60,1000)");
     }
@@ -94,6 +97,18 @@ public final class FriendGiftAndStackRegression {
         ResultSet rs = st.executeQuery(sql)) {
       check(rs.next(), "query returned no row: " + sql);
       return rs.getLong(1);
+    }
+  }
+
+  private long accountProgress(long accountId, String eventKey) throws Exception {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT progress_value FROM p12_account_social_progress WHERE account_id=? AND event_key=?")) {
+      ps.setLong(1, accountId);
+      ps.setString(2, eventKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
     }
   }
 
@@ -182,15 +197,16 @@ public final class FriendGiftAndStackRegression {
       check(((Number) sent.get("GiftCount")).intValue() == i, "unexpected GiftCount=" + sent.get("GiftCount"));
     }
     expect(alice, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
-    check(dao.loadEventProgress(102, "best_friend_pending_acct:" + ACCT_A) == 5,
+    check(accountProgress(ACCT_B, "best_friend_pending_acct:" + ACCT_A) == 5L,
         "6th send mutated best_friend_pending_acct");
-    check(dao.loadEventProgress(101, "best_friend_stack:default") == 5, "6th send mutated best_friend_stack");
+    check(accountProgress(ACCT_A, "best_friend_stack:default") == 5L, "6th send mutated best_friend_stack");
 
     // 2. Receive up to daily cap (5) succeeds and advances Bob's stack count
     for (int i = 1; i <= 5; i++) {
       expect(bob, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Alice"), true);
     }
-    check(dao.loadEventProgress(102, "best_friend_stack:default") == 5, "bob stack count not incremented");
+    check(accountProgress(ACCT_B, "best_friend_stack:default") == 5L, "bob stack count not incremented");
+    verifyStackInfo(bob, "default", 5, List.of());
 
     // 3. Query RequestBestFriendStackEventInfo (0x9BEC): BestFriendStackCount == 5, RewardStackList == []
     verifyStackInfo(alice, "default", 5, List.of());
@@ -241,6 +257,68 @@ public final class FriendGiftAndStackRegression {
     verifyStackInfo(bob, "BF_SPRING", 1, List.of());
   }
 
+  private void testAccountLevelAntiAbuseAndLegacyCompat() throws Exception {
+    // Case 3: Same-account alt character sees claimed tiers and cannot double-claim tier 1
+    verifyStackInfo(aliceAlt, "default", 5, List.of(1, 3));
+    byte[] claimTier1 = new PacketWriter().bytes(wide("default")).u32(1).toByteArray();
+    expect(aliceAlt, P12FriendMentorService.OP_BEST_STACK_COMPLETE, claimTier1, false);
+    check(scalarLong("SELECT gold FROM game_character WHERE id=104") == 1000L,
+        "alt double-claim granted gold");
+    check(dao.loadEventProgress(104, "friendship_points") == 0,
+        "alt double-claim granted friendship_points");
+    check(scalarLong("SELECT COUNT(*) FROM character_inventory WHERE character_id=104") == 0L,
+        "alt double-claim granted items");
+
+    // Case 1: Unbind and rebind with same-account alt character still hits daily send cap (5)
+    long pendingBefore = accountProgress(ACCT_B, "best_friend_pending_acct:" + ACCT_A);
+    long stackBefore = accountProgress(ACCT_A, "best_friend_stack:default");
+    expect(alice, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, true);
+    expect(aliceAlt, P12FriendMentorService.OP_ADD_BEST_FRIEND, target("Bob", ACCT_B), true);
+    expect(bob, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bestResp(2, ACCT_A, "Alice"), true);
+    expect(aliceAlt, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
+    check(accountProgress(ACCT_B, "best_friend_pending_acct:" + ACCT_A) == pendingBefore,
+        "alt rebind send mutated peer pending");
+    check(accountProgress(ACCT_A, "best_friend_stack:default") == stackBefore,
+        "alt rebind send mutated own stack");
+
+    // Case 2: Unbind Bob and bind new target account Casey on same day still hits daily send cap
+    expect(aliceAlt, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, true);
+    expect(aliceAlt, P12FriendMentorService.OP_ADD_BEST_FRIEND, target("Casey", ACCT_C), true);
+    expect(casey, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bestResp(2, ACCT_A, "Alice"), true);
+    expect(aliceAlt, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
+    check(accountProgress(ACCT_C, "best_friend_pending_acct:" + ACCT_A) == 0L,
+        "target switch send mutated new target pending");
+
+    // Case 4: Legacy p12_event_progress pending gift & claimed stack tier & gift count fallback
+    exec("INSERT INTO gameplay_setting VALUES ('best_friend_stack_reward:LEGACY_EVT:1','gold:3000','test')");
+    exec("INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) VALUES "
+        + "(103,'best_friend_gifts_acct',7,1700000000000),"
+        + "(103,'best_friend_pending_acct:" + ACCT_A + "',1,1700000000000),"
+        + "(103,'best_friend_stack:LEGACY_EVT',2,1700000000000),"
+        + "(103,'best_friend_stack_claimed:LEGACY_EVT:1',1,1700000000000)");
+    try (Connection conn = db.open()) {
+      var aliceSnap = FriendQueries.findBestFriendSnapshot(conn, ACCT_A).orElseThrow();
+      check(aliceSnap.giftCount() == 5,
+          "expected account-level giftCount=5 for ACCT_A, got " + aliceSnap.giftCount());
+      var caseyLegacySnap = FriendQueries.findBestFriendSnapshot(conn, ACCT_C).orElseThrow();
+      check(caseyLegacySnap.giftCount() == 7,
+          "expected legacy fallback giftCount=7 for ACCT_C, got " + caseyLegacySnap.giftCount());
+    }
+    expect(casey, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Alice"), true);
+    check(dao.loadEventProgress(103, "best_friend_pending_acct:" + ACCT_A) == 0,
+        "legacy pending gift not consumed");
+    try (Connection conn = db.open()) {
+      var caseyAcctSnap = FriendQueries.findBestFriendSnapshot(conn, ACCT_C).orElseThrow();
+      check(caseyAcctSnap.giftCount() == 1,
+          "expected account-level giftCount=1 for ACCT_C after receive, got " + caseyAcctSnap.giftCount());
+    }
+    verifyStackInfo(casey, "LEGACY_EVT", 2, List.of(1));
+    byte[] claimLegacyTier1 = new PacketWriter().bytes(wide("LEGACY_EVT")).u32(1).toByteArray();
+    expect(casey, P12FriendMentorService.OP_BEST_STACK_COMPLETE, claimLegacyTier1, false);
+    check(scalarLong("SELECT gold FROM game_character WHERE id=103") == 1000L,
+        "legacy claimed tier granted duplicate gold");
+  }
+
   private void verifyStackInfo(Session session, String eventId, int expectedCount, List<Integer> expectedTiers) {
     byte[] payload = raw(session, P12FriendMentorService.OP_BEST_STACK_INFO, wide(eventId));
     SocialBody reader = new SocialBody(new Packet(0x6E88, payload));
@@ -258,6 +336,7 @@ public final class FriendGiftAndStackRegression {
   private void run() throws Exception {
     testFriendDailyLimitAndCanSend();
     testBestFriendDailyLimitAndStackClosure();
+    testAccountLevelAntiAbuseAndLegacyCompat();
     P12WaveRouter.flushBatchEngine(db);
     check(P12WaveRouter.batchEngineFor(db).errors() == 0, "unexpected SQL error");
     System.out.println("{\"assertions\":" + checks.get() + ",\"result\":\"PASS\"}");
