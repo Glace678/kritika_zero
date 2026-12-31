@@ -60,6 +60,9 @@ public final class CharacterBuildGuides implements AutoCloseable {
 
   public boolean submit(CharacterDao.Character owner, EquipmentSnapshot equipped,
       String text, Consumer<List<String>> reply) {
+    if (owner == null || owner.id() <= 0) {
+      return false;
+    }
     try {
       worker.execute(() -> respond(owner, equipped, text, reply));
       return true;
@@ -84,6 +87,7 @@ public final class CharacterBuildGuides implements AutoCloseable {
 
   private List<String> command(CharacterDao.Character owner, EquipmentSnapshot gear, String text)
       throws Exception {
+    GuideDocument.require(owner != null && owner.id() > 0, "有效角色身份未就绪");
     if (text.equals("/build") || text.equals("/coach") || text.equals("/build help")) {
       return HELP;
     }
@@ -121,7 +125,8 @@ public final class CharacterBuildGuides implements AutoCloseable {
       case "list" -> listing(shelf, role, arg);
       case "pin" -> List.of("已置顶 " + shelf.pin(role, GuideDocument.safeId(arg)));
       case "like", "unlike" -> {
-        shelf.like(role, GuideDocument.safeId(arg), verb.equals("like"));
+        shelf.toggleLike(role, GuideDocument.safeId(arg), owner.id(),
+            verb.equals("like"), System.currentTimeMillis());
         yield List.of("已保存本角色的偏好：" + arg);
       }
       case "show" -> {
