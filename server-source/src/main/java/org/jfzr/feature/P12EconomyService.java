@@ -375,7 +375,7 @@ public final class P12EconomyService {
     }
   }
 
-  private static byte[] verifyWriteEnvelope(
+  static byte[] verifyWriteEnvelope(
       Session clientSession, Packet packet, int minBytes, int maxBytes) {
     if (packet == null) {
       return null;

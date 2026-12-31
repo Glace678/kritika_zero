@@ -5,6 +5,7 @@
 
 package org.jfzr.economy.zenith;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -24,11 +25,13 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class LoopG11CashExchangeClosureRegression {
   private static int assertions;
@@ -49,6 +52,44 @@ public final class LoopG11CashExchangeClosureRegression {
     s.playerSerial(charId * 10);
     s.account(name);
     return s;
+  }
+
+  private static Session makeOnlineSession(EmbeddedChannel ch, int charId, long accountId, String name) {
+    Session s = new Session("g11-ce-online-" + charId, ch, Stage.GAME);
+    s.characterId(charId);
+    s.accountId(accountId);
+    s.playerSerial(charId * 10);
+    s.account(name);
+    s.villageEntry(true);
+    return s;
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int seq) {
+    byte[] out = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, out, 0, payload.length);
+    out[payload.length] = (byte) (seq & 0xFF);
+    int total = FrameCodec.HEADER_LEN + out.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = crc16Step(0, total);
+    crc = crc16Step(crc, total >>> 8);
+    crc = crc16Step(crc, stream);
+    crc = crc16Step(crc, stream >>> 8);
+    crc = crc16Step(crc, opcode);
+    crc = crc16Step(crc, opcode >>> 8);
+    for (int i = 0; i < out.length - 2; i++) {
+      crc = crc16Step(crc, out[i]);
+    }
+    out[out.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    out[out.length - 1] = (byte) (crc & 0xFF);
+    return out;
+  }
+
+  private static int crc16Step(int value, int input) {
+    int x = ((value >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      x = ((x << 1) ^ ((x & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((value << 8) & 0xFFFF) ^ x;
   }
 
   private static void exec(Database db, String sql) throws Exception {
@@ -1042,6 +1083,104 @@ public final class LoopG11CashExchangeClosureRegression {
         label + "：track2_mail.claimed 已回滚为 0");
   }
 
+  private static void verifyOnlineEnvelopeAndReplayProtection() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-g11-ce-replay-");
+    Path dbPath = dir.resolve("ce-replay.db");
+    Database db = new Database(dbPath.toString());
+    EmbeddedChannel sellerCh = new EmbeddedChannel();
+    EmbeddedChannel bobCh = new EmbeddedChannel();
+    try {
+      seedStockSchema(db);
+      exec(db, "UPDATE game_character SET gold=10000, dia=500 WHERE id=201");
+      exec(db, "UPDATE game_character SET gold=10000, dia=900 WHERE id=202");
+      Session seller = makeOnlineSession(sellerCh, 201, 1L, "Seller");
+      Session bob = makeOnlineSession(bobCh, 202, 2L, "Bob");
+
+      // 1) 0xBB33 register with online envelope + replay rejection + incrementing seq pass
+      byte[] regPayload = new PacketWriter().u32(1000).u32(100).u32(24).toByteArray();
+      byte[] regSeq1 = wrapNativeEnvelope(P12EconomyService.OP_CASH_EXCHANGE_REGISTER, regPayload, 1);
+      Map<String, Object> regOk = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER, regSeq1);
+      long order1 = ((Number) regOk.get("CashExchangeSerial")).longValue();
+      check(((Number) regOk.get("Result")).intValue() == 0 && order1 > 0L,
+          "online 0xBB33 register seq=1 succeeds");
+      check(wallet(db, 201)[0] == 9000L, "online 0xBB33 seq=1 escrows 1000 gold");
+
+      // Replay identical 0xBB33 packet (seq=1) must be rejected with zero gold deducted and no 2nd order
+      Map<String, Object> regReplay = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER, regSeq1);
+      check(((Number) regReplay.get("Result")).intValue() != 0,
+          "replayed online 0xBB33 seq=1 rejected");
+      check(wallet(db, 201)[0] == 9000L, "replayed 0xBB33 deducts 0 extra gold");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_cash_exchange_order") == 1L,
+          "replayed 0xBB33 creates 0 extra orders");
+
+      // 2) PROBE 4: 0xCB21 partial buy seq=7 succeeds once, replay seq=7 rejected, seq=8 succeeds
+      byte[] buyPayload = new PacketWriter().u64(order1).u32(200).u32(20).toByteArray();
+      byte[] buySeq7 = wrapNativeEnvelope(P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD, buyPayload, 7);
+      Map<String, Object> buy1 = dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD, buySeq7);
+      check(((Number) buy1.get("Result")).intValue() == 0,
+          "PROBE4 online 0xCB21 partial buy seq=7 succeeds");
+      check(wallet(db, 202)[0] == 10200L && wallet(db, 202)[1] == 880L,
+          "PROBE4 Bob wallet updated once (gold=10200, dia=880)");
+      check(queryLong(db, "SELECT remaining_gold FROM p12_cash_exchange_meta WHERE order_id=?", order1) == 800L,
+          "PROBE4 remaining_gold=800 after 1st partial buy");
+      long journalAfterBuy1 = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+
+      // Replay exact seq=7 partial buy packet -> must return non-0 and leave Bob DIA & remaining_gold intact
+      Map<String, Object> buyReplay = dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD, buySeq7);
+      check(((Number) buyReplay.get("Result")).intValue() != 0,
+          "PROBE4 replayed online 0xCB21 seq=7 rejected");
+      check(wallet(db, 202)[0] == 10200L && wallet(db, 202)[1] == 880L,
+          "PROBE4 replayed 0xCB21 leaves Bob DIA at 880 and gold at 10200");
+      check(queryLong(db, "SELECT remaining_gold FROM p12_cash_exchange_meta WHERE order_id=?", order1) == 800L,
+          "PROBE4 replayed 0xCB21 leaves remaining_gold at 800");
+      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalAfterBuy1,
+          "PROBE4 replayed 0xCB21 writes 0 ledger rows");
+
+      // Incrementing seq=8 partial buy succeeds normally
+      byte[] buySeq8 = wrapNativeEnvelope(P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD, buyPayload, 8);
+      Map<String, Object> buy2 = dispatch(db, bob, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD, buySeq8);
+      check(((Number) buy2.get("Result")).intValue() == 0,
+          "online 0xCB21 partial buy with incremented seq=8 succeeds");
+      check(wallet(db, 202)[0] == 10400L && wallet(db, 202)[1] == 860L,
+          "incremented seq=8 updates Bob wallet (gold=10400, dia=860)");
+      check(queryLong(db, "SELECT remaining_gold FROM p12_cash_exchange_meta WHERE order_id=?", order1) == 600L,
+          "incremented seq=8 reduces remaining_gold to 600");
+
+      // 3) Incrementing 0xBB33 seq=2 succeeds, and 0x057A unregister seq=3 succeeds once & rejects replay
+      byte[] reg2Payload = new PacketWriter().u32(500).u32(50).u32(24).toByteArray();
+      byte[] regSeq2 = wrapNativeEnvelope(P12EconomyService.OP_CASH_EXCHANGE_REGISTER, reg2Payload, 2);
+      Map<String, Object> reg2Ok = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_REGISTER, regSeq2);
+      long order2 = ((Number) reg2Ok.get("CashExchangeSerial")).longValue();
+      check(((Number) reg2Ok.get("Result")).intValue() == 0 && order2 > 0L,
+          "online 0xBB33 register with incremented seq=2 succeeds");
+      check(wallet(db, 201)[0] == 8500L, "online 0xBB33 seq=2 escrows 500 gold");
+
+      byte[] unregPayload = new PacketWriter().u64(order2).toByteArray();
+      byte[] unregSeq3 = wrapNativeEnvelope(P12EconomyService.OP_CASH_EXCHANGE_UNREGISTER, unregPayload, 3);
+      Map<String, Object> unregOk = dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_UNREGISTER, unregSeq3);
+      check(((Number) unregOk.get("Result")).intValue() == 0,
+          "online 0x057A unregister seq=3 succeeds");
+      check(wallet(db, 201)[0] == 9000L, "online 0x057A seq=3 refunds 500 gold");
+
+      Map<String, Object> unregReplay =
+          dispatch(db, seller, P12EconomyService.OP_CASH_EXCHANGE_UNREGISTER, unregSeq3);
+      check(((Number) unregReplay.get("Result")).intValue() != 0,
+          "replayed online 0x057A seq=3 rejected");
+      check(wallet(db, 201)[0] == 9000L, "replayed 0x057A leaves seller gold unchanged");
+      assertLedgerBalanced(db, "double-entry journal balanced after online replay protection checks");
+    } finally {
+      sellerCh.finishAndReleaseAll();
+      bobCh.finishAndReleaseAll();
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
@@ -1061,6 +1200,7 @@ public final class LoopG11CashExchangeClosureRegression {
       verifySellerDiaOverflowBuyFallsBackToMail();
       verifyExpiryMailEscrowSettlement();
       verifyDiaMailEscrowSettlementAndAntiForgery();
+      verifyOnlineEnvelopeAndReplayProtection();
       System.out.printf("{\"loopG11CashExchangeClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
     } finally {
       if (prevStockSync == null) {

@@ -300,7 +300,7 @@ final class P12CashExchange {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = EconomyEnvelope.body(clientSession, packet, 8, 8);
+    byte[] body = P12EconomyService.verifyWriteEnvelope(clientSession, packet, 8, 8);
     long orderId = body == null ? 0L : new PacketReader(body).u64();
     if (orderId <= 0L) {
       overrides.put("Result", 1);
@@ -375,7 +375,7 @@ final class P12CashExchange {
       Packet packet,
       Map<String, Object> overrides) {
     int length = clientSession.channel() == null && packet.bodyLength() == 8 ? 8 : 12;
-    byte[] body = EconomyEnvelope.body(clientSession, packet, length, length);
+    byte[] body = P12EconomyService.verifyWriteEnvelope(clientSession, packet, length, length);
     if (body == null) {
       overrides.put("Result", 1);
       return true;
@@ -472,7 +472,7 @@ final class P12CashExchange {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 16);
+    byte[] body = P12EconomyService.verifyWriteEnvelope(clientSession, packet, 16, 16);
     if (body == null) {
       overrides.put("Result", 1);
       return true;
