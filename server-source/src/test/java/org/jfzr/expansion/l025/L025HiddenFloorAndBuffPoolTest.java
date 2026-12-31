@@ -7,20 +7,28 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.combat.ChaosTower;
 import org.jfzr.combat.CombatModifiers;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 /**
- * 校验 L025 隐藏楼层判定与秘境掉落幂等落盘、按层锁定 Buff 池与 0x73D2 (SYNC_CLEAR) 去重守卫。
+ * 校验 L025 第 20 层终局秘境 Boss 彩蛋判定、难度位次词缀、原子发奖与回滚、按层锁定 Buff 池及 0x73D2 去重守卫。
  */
 public final class L025HiddenFloorAndBuffPoolTest {
   public static void main(String[] args) throws Exception {
@@ -31,6 +39,7 @@ public final class L025HiddenFloorAndBuffPoolTest {
 
     Database db = new Database(dbPath.toString());
     try {
+      seedInventoryAndSdbTables(db);
       L025TowerBuffPoolStore buffStore = new L025TowerBuffPoolStore();
       L025ChaosHiddenFloorEngine hiddenEngine = new L025ChaosHiddenFloorEngine();
       buffStore.ensureSchema(db);
@@ -38,8 +47,9 @@ public final class L025HiddenFloorAndBuffPoolTest {
 
       testBuffCatalogScriptAndDelayedMapping(resDir);
       testBuffPoolPersistenceAndSingleClaim(db, resDir, buffStore);
-      testHiddenFloorTriggerAndIdempotentSettlement(db, hiddenEngine);
-      testFloor20SyncClearDeduplicationAndRealFields(hiddenEngine);
+      testVanillaAffixMonotonicityAndStrictValidation(db, hiddenEngine);
+      testHiddenFloorTriggerAndAtomicSettlement(db, hiddenEngine);
+      testFloor20SyncClearDeduplicationAndRealFields(db, hiddenEngine);
 
       System.out.println("L025_HIDDEN_FLOOR_AND_BUFF_POOL_TEST OK");
     } finally {
@@ -143,30 +153,125 @@ public final class L025HiddenFloorAndBuffPoolTest {
     }
   }
 
-  private static void testHiddenFloorTriggerAndIdempotentSettlement(
+  private static void testVanillaAffixMonotonicityAndStrictValidation(
+      Database db, L025ChaosHiddenFloorEngine engine) {
+    List<String> validatedNpcs =
+        L025ChaosHiddenFloorEngine.resolveValidatedSecretBossNpcIds(
+            db, List.of("Boss_ChaosAbyssLord", "NonExistent_GhostNpc", "Boss_ChaosChronoKnight"));
+    check(validatedNpcs.equals(List.of("Boss_ChaosAbyssLord", "Boss_ChaosChronoKnight")),
+        "SDB 校验应仅保留真实存在的秘境 Boss NPC，过滤不存在 ID");
+
+    List<String> defaultSdbBosses =
+        L025ChaosHiddenFloorEngine.resolveValidatedSecretBossNpcIds(db, List.of());
+    check(defaultSdbBosses.size() == 2, "未显式配置时应能从 SDB Npc(Rank=BOSS) 推导默认秘境 Boss");
+
+    var vanillaPlan =
+        new L025ChaosHiddenFloorEngine.PlanSummary(
+            60,
+            Set.of(4, 109, 1009),
+            Set.of("R1", "HIDDEN_BOSS_REWARD"),
+            "HIDDEN_BOSS_REWARD",
+            validatedNpcs);
+
+    // 原版 {4, 109, 1009} 难度词缀严格单调递增（普通与隐藏波次均不饱和碰撞）
+    int affix4 = L025ChaosHiddenFloorEngine.computeAffixLevel(4, vanillaPlan.validDifficulties(), 20, 4);
+    int affix109 = L025ChaosHiddenFloorEngine.computeAffixLevel(109, vanillaPlan.validDifficulties(), 20, 4);
+    int affix1009 = L025ChaosHiddenFloorEngine.computeAffixLevel(1009, vanillaPlan.validDifficulties(), 20, 4);
+    check(affix4 < affix109 && affix109 < affix1009,
+        "原版 {4,109,1009} 词缀必须严格递增，实际=" + affix4 + "," + affix109 + "," + affix1009);
+
+    var d4 = engine.evaluate(
+        new L025ChaosHiddenFloorEngine.RunContext("run-affix-4", 4, 20, 120L, 0, 4, false),
+        vanillaPlan);
+    var d109 = engine.evaluate(
+        new L025ChaosHiddenFloorEngine.RunContext("run-affix-109", 109, 20, 120L, 0, 4, false),
+        vanillaPlan);
+    var d1009 = engine.evaluate(
+        new L025ChaosHiddenFloorEngine.RunContext("run-affix-1009", 1009, 20, 120L, 0, 4, false),
+        vanillaPlan);
+    check(d4.affixLevel() < d109.affixLevel() && d109.affixLevel() < d1009.affixLevel(),
+        "隐藏波次下 {4,109,1009} 词缀仍须严格递增，实际="
+            + d4.affixLevel() + "," + d109.affixLevel() + "," + d1009.affixLevel());
+    check(d1009.affixLevel() <= 10, "词缀等级不得超过上限 10");
+
+    // 非法 difficulty / 伪造 clearedFloor / 负数 deathCount / 非正耗时 100% 拒绝
+    assertThrowsIllegalArgument(
+        () -> engine.evaluate(
+            new L025ChaosHiddenFloorEngine.RunContext("run-bad-diff", 99999, 20, 120L, 0, 1, false),
+            vanillaPlan),
+        "非法 difficulty=99999 必须被拒绝");
+    assertThrowsIllegalArgument(
+        () -> engine.evaluate(
+            new L025ChaosHiddenFloorEngine.RunContext("run-bad-floor-hi", 1009, 999, 120L, 0, 1, false),
+            vanillaPlan),
+        "伪造 clearedFloor=999 必须被拒绝而非静默 clamp");
+    assertThrowsIllegalArgument(
+        () -> engine.evaluate(
+            new L025ChaosHiddenFloorEngine.RunContext("run-bad-floor-lo", 1009, 0, 120L, 0, 1, false),
+            vanillaPlan),
+        "越界 clearedFloor=0 必须被拒绝");
+    assertThrowsIllegalArgument(
+        () -> engine.evaluate(
+            new L025ChaosHiddenFloorEngine.RunContext("run-bad-death", 1009, 20, 120L, -5, 1, false),
+            vanillaPlan),
+        "负数 deathCount=-5 必须被拒绝");
+    assertThrowsIllegalArgument(
+        () -> engine.evaluate(
+            new L025ChaosHiddenFloorEngine.RunContext("run-bad-time", 1009, 20, 0L, 0, 1, false),
+            vanillaPlan),
+        "非正 clearElapsedSeconds=0 必须被拒绝");
+    assertThrowsIllegalArgument(
+        () -> engine.evaluate(
+            new L025ChaosHiddenFloorEngine.RunContext("run-bad-party", 1009, 20, 120L, 0, 0, false),
+            vanillaPlan),
+        "非法 partySize=0 必须被拒绝");
+
+    // 未配置有效秘境 Boss NPC 时 fail-closed，避免空刷怪
+    var unconfiguredNpcPlan =
+        new L025ChaosHiddenFloorEngine.PlanSummary(
+            60, Set.of(4, 109, 1009), Set.of("HIDDEN_BOSS_REWARD"), "HIDDEN_BOSS_REWARD");
+    var noNpcDecision = engine.evaluate(
+        new L025ChaosHiddenFloorEngine.RunContext("run-no-npc", 1009, 20, 100L, 0, 1, false),
+        unconfiguredNpcPlan);
+    check(!noNpcDecision.hiddenTriggered()
+            && !noNpcDecision.bonusWave()
+            && "SECRET_BOSS_NPC_UNCONFIGURED".equals(noNpcDecision.triggerReason()),
+        "未注入有效 SDB Boss NPC 时必须 fail-closed 拒绝触发");
+  }
+
+  private static void testHiddenFloorTriggerAndAtomicSettlement(
       Database db, L025ChaosHiddenFloorEngine engine) throws Exception {
+    List<String> validatedNpcs =
+        L025ChaosHiddenFloorEngine.resolveValidatedSecretBossNpcIds(
+            db, List.of("Boss_ChaosAbyssLord", "Boss_ChaosChronoKnight"));
     var planSummary =
         new L025ChaosHiddenFloorEngine.PlanSummary(
-            60, Set.of(1, 2, 3), Set.of("R1", "HIDDEN_BOSS_REWARD"), "HIDDEN_BOSS_REWARD");
+            60, Set.of(4, 109, 1009), Set.of("R1", "HIDDEN_BOSS_REWARD"),
+            "HIDDEN_BOSS_REWARD", validatedNpcs);
 
     // 未满足隐藏触发条件（死亡过多、超时）
     var normalCtx = new L025ChaosHiddenFloorEngine.RunContext(
-        "run-normal-20", 2, 20, 480L, 3, 1, false);
+        "run-normal-20", 109, 20, 480L, 3, 1, false);
     var normalDecision = engine.evaluate(normalCtx, planSummary);
-    check(!normalDecision.hiddenTriggered(), "死亡过多且超时不应触发隐藏楼层");
+    check(!normalDecision.hiddenTriggered() && !normalDecision.bonusWave(),
+        "死亡过多且超时不应触发第 20 层彩蛋波次");
+    check(normalDecision.targetFloor() == L025ChaosHiddenFloorEngine.VANILLA_MAX_FLOOR,
+        "普通第 20 层 targetFloor 必须为 20");
     check(normalDecision.bossType() == L025ChaosHiddenFloorEngine.BOSS_TYPE_FINAL_OVERLORD,
         "普通第 20 层应输出真实 BossType 而非 0");
-    check(normalDecision.affixLevel() > 0, "词缀等级应为真实非零值");
 
-    // 满足速通无伤条件 -> 确定性触发隐藏楼层与秘境 Boss 彩蛋房
+    // 满足速通无伤条件 -> 第 20 层终局彩蛋波次（targetFloor=20, bonusWave=true）
     var hiddenCtx = new L025ChaosHiddenFloorEngine.RunContext(
-        "run-hidden-20-fast", 3, 20, 185L, 0, 4, false);
+        "run-hidden-20-fast", 1009, 20, 185L, 0, 4, false);
     var decision1 = engine.evaluate(hiddenCtx, planSummary);
     var decision2 = engine.evaluate(hiddenCtx, planSummary);
-    check(decision1.hiddenTriggered(), "满足速通条件必须触发隐藏楼层");
+    check(decision1.hiddenTriggered() && decision1.bonusWave(),
+        "满足速通条件必须触发第 20 层终局彩蛋波次");
     check(decision1.equals(decision2), "同一上下文多次判定必须完全确定一致");
-    check(decision1.targetFloor() == L025ChaosHiddenFloorEngine.HIDDEN_FLOOR_NUMBER,
-        "隐藏楼层目标层应为第 21 层");
+    check(decision1.targetFloor() == L025ChaosHiddenFloorEngine.VANILLA_MAX_FLOOR,
+        "隐藏彩蛋必须兼容主干 20 层契约（targetFloor=20）");
+    check(validatedNpcs.contains(decision1.hiddenBossNpcId()),
+        "秘境 Boss NPC 必须来自 SDB 校验集合");
     check(decision1.bossType() >= L025ChaosHiddenFloorEngine.BOSS_TYPE_SECRET_ABYSS_LORD,
         "隐藏秘境必须输出真实秘境 BossType");
     check(decision1.specialType() == L025ChaosHiddenFloorEngine.SPECIAL_TYPE_HIDDEN_BOSS_ROOM,
@@ -174,28 +279,151 @@ public final class L025HiddenFloorAndBuffPoolTest {
     check("HIDDEN_BOSS_REWARD".equals(decision1.hiddenRewardId()),
         "隐藏秘境必须绑定配置的隐藏房掉落表 ID");
 
-    // 秘境 Boss 掉落首次原子落盘
+    P12WaveStateDao dao = new P12WaveStateDao(db);
     int charId = 20001;
     List<L025ChaosHiddenFloorEngine.RewardGrant> grants =
         List.of(
             new L025ChaosHiddenFloorEngine.RewardGrant("SecretBossCore", 2),
             new L025ChaosHiddenFloorEngine.RewardGrant("ChaosCrystal", 5));
+
+    // 首次原子落盘：回执 + 真实背包入包同事务一致提交
     var firstSettle =
-        engine.settleHiddenBossReward(db, charId, hiddenCtx.runId(), decision1, 3, grants);
+        engine.settleHiddenBossReward(dao, charId, hiddenCtx.runId(), decision1, 1009, grants);
     check(firstSettle.newlyClaimed() && !firstSettle.alreadyClaimed(),
         "首次秘境掉落结算应返回 newlyClaimed=true");
+    check(firstSettle.totalGrantedQuantity() == 7, "首次结算应实际入包 7 件道具");
+    check(sumInventoryItem(db, charId, "SecretBossCore") == 2, "背包必须真实入账 SecretBossCore x2");
+    check(sumInventoryItem(db, charId, "ChaosCrystal") == 5, "背包必须真实入账 ChaosCrystal x5");
 
-    // 同一 run_id 重复结算必须幂等返回 alreadyClaimed，不能重复插入
+    // 同一 run_id 重复结算必须幂等返回 alreadyClaimed 且 0 发放
     var replaySettle =
-        engine.settleHiddenBossReward(db, charId, hiddenCtx.runId(), decision1, 3, grants);
+        engine.settleHiddenBossReward(dao, charId, hiddenCtx.runId(), decision1, 1009, grants);
     check(!replaySettle.newlyClaimed() && replaySettle.alreadyClaimed(),
         "重复结算同一 run_id 必须幂等返回 alreadyClaimed=true");
+    check(replaySettle.totalGrantedQuantity() == 0 && replaySettle.inventoryChanges().isEmpty(),
+        "重放结算必须 0 发放");
+    check(sumInventoryItem(db, charId, "SecretBossCore") == 2
+            && sumInventoryItem(db, charId, "ChaosCrystal") == 5,
+        "重放结算不得重复增加背包道具");
     check(countRows(db, "l025_hidden_floor_settlement", charId, hiddenCtx.runId()) == 1,
         "l025_hidden_floor_settlement 同一 (character_id, run_id) 只能有 1 条记录");
+
+    // 8 线程并发重放压测：精确 1 胜 7 幂等，背包只入账 1 次
+    testConcurrentReplayIdempotency(db, dao, engine, decision1);
+
+    // 背包满触发整单回滚（含前序道具与回执行均回滚），腾出格子后可重试成功
+    testInventoryFullAndMissingItemRollback(db, dao, engine, decision1);
+  }
+
+  private static void testConcurrentReplayIdempotency(
+      Database db,
+      P12WaveStateDao dao,
+      L025ChaosHiddenFloorEngine engine,
+      L025ChaosHiddenFloorEngine.HiddenFloorDecision decision)
+      throws Exception {
+    int charId = 20002;
+    String runId = "run-concurrent-replay-01";
+    List<L025ChaosHiddenFloorEngine.RewardGrant> grants =
+        List.of(new L025ChaosHiddenFloorEngine.RewardGrant("SecretBossCore", 3));
+    int threads = 8;
+    CyclicBarrier barrier = new CyclicBarrier(threads);
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+      List<Future<L025ChaosHiddenFloorEngine.SettlementResult>> futures = new ArrayList<>();
+      for (int i = 0; i < threads; i++) {
+        futures.add(
+            pool.submit(
+                () -> {
+                  barrier.await(5, TimeUnit.SECONDS);
+                  return engine.settleHiddenBossReward(dao, charId, runId, decision, 1009, grants);
+                }));
+      }
+      int wins = 0;
+      int replays = 0;
+      for (Future<L025ChaosHiddenFloorEngine.SettlementResult> f : futures) {
+        var r = f.get(10, TimeUnit.SECONDS);
+        if (r.newlyClaimed()) {
+          wins++;
+          check(r.totalGrantedQuantity() == 3, "并发胜出线程应发放 3 件");
+        } else {
+          replays++;
+          check(r.alreadyClaimed() && r.totalGrantedQuantity() == 0,
+              "并发重放败北线程必须返回 alreadyClaimed 且 0 发放");
+        }
+      }
+      check(wins == 1 && replays == threads - 1, "8 线程并发重放必须精确 1 胜 7 幂等");
+    } finally {
+      pool.shutdownNow();
+      pool.awaitTermination(5, TimeUnit.SECONDS);
+    }
+    check(countRows(db, "l025_hidden_floor_settlement", charId, runId) == 1,
+        "并发重放后回执表只能有 1 条记录");
+    check(sumInventoryItem(db, charId, "SecretBossCore") == 3,
+        "并发重放后背包只能入账 1 次（3 件）");
+  }
+
+  private static void testInventoryFullAndMissingItemRollback(
+      Database db,
+      P12WaveStateDao dao,
+      L025ChaosHiddenFloorEngine engine,
+      L025ChaosHiddenFloorEngine.HiddenFloorDecision decision)
+      throws Exception {
+    int fullCharId = 20003;
+    String fullRunId = "run-bag-full-01";
+    // 占满 31 个格子（共 32 格），剩余 1 格；发 2 个单叠道具时第 1 个入包、第 2 个触发满包 -> 整单回滚
+    fillConsumeBagSlots(db, fullCharId, 31);
+    List<L025ChaosHiddenFloorEngine.RewardGrant> twoSingleSlotGrants =
+        List.of(
+            new L025ChaosHiddenFloorEngine.RewardGrant("SecretBossCore", 1),
+            new L025ChaosHiddenFloorEngine.RewardGrant("SingleSlotRelic", 1));
+    boolean rejectedFull = false;
+    try {
+      engine.settleHiddenBossReward(dao, fullCharId, fullRunId, decision, 1009, twoSingleSlotGrants);
+    } catch (BusinessRejectionException ex) {
+      rejectedFull = ex.getMessage() != null && ex.getMessage().contains("INVENTORY_FULL:");
+    }
+    check(rejectedFull, "背包满时必须抛出 INVENTORY_FULL 业务拒绝");
+    check(countRows(db, "l025_hidden_floor_settlement", fullCharId, fullRunId) == 0,
+        "背包满回滚后 l025_hidden_floor_settlement 不得残留回执");
+    check(sumInventoryItem(db, fullCharId, "SecretBossCore") == 0
+            && sumInventoryItem(db, fullCharId, "SingleSlotRelic") == 0,
+        "背包满回滚后前序已入包道具也必须全部回滚");
+
+    // 腾出格子后重试同一 run_id 必须成功落盘
+    clearConsumeBagSlots(db, fullCharId);
+    var retryOk =
+        engine.settleHiddenBossReward(dao, fullCharId, fullRunId, decision, 1009, twoSingleSlotGrants);
+    check(retryOk.newlyClaimed() && retryOk.totalGrantedQuantity() == 2,
+        "腾出背包空间后重试结算必须成功");
+    check(sumInventoryItem(db, fullCharId, "SecretBossCore") == 1
+            && sumInventoryItem(db, fullCharId, "SingleSlotRelic") == 1,
+        "重试成功后全部道具必须真实入包");
+
+    // ItemInfo 缺失时抛出 REWARD_MISSING 业务拒绝并整单回滚
+    String missingRunId = "run-item-missing-01";
+    boolean rejectedMissing = false;
+    try {
+      engine.settleHiddenBossReward(
+          dao,
+          fullCharId,
+          missingRunId,
+          decision,
+          1009,
+          List.of(
+              new L025ChaosHiddenFloorEngine.RewardGrant("ChaosCrystal", 2),
+              new L025ChaosHiddenFloorEngine.RewardGrant("Unknown_Missing_Item", 1)));
+    } catch (BusinessRejectionException ex) {
+      rejectedMissing = ex.getMessage() != null && ex.getMessage().contains("REWARD_MISSING:");
+    }
+    check(rejectedMissing, "ItemInfo 缺失时必须抛出 REWARD_MISSING 业务拒绝");
+    check(countRows(db, "l025_hidden_floor_settlement", fullCharId, missingRunId) == 0,
+        "ItemInfo 缺失回滚后不得残留回执");
+    check(sumInventoryItem(db, fullCharId, "ChaosCrystal") == 0,
+        "ItemInfo 缺失回滚后同事务前序道具也必须全部回滚");
   }
 
   private static void testFloor20SyncClearDeduplicationAndRealFields(
-      L025ChaosHiddenFloorEngine engine) {
+      Database db, L025ChaosHiddenFloorEngine engine) {
     EmbeddedChannel leaderChannel = new EmbeddedChannel();
     EmbeddedChannel memberChannel = new EmbeddedChannel();
     try {
@@ -209,12 +437,15 @@ public final class L025HiddenFloorAndBuffPoolTest {
       member.playerSerial(9002);
       member.account("member_acc");
 
+      List<String> validatedNpcs =
+          L025ChaosHiddenFloorEngine.resolveValidatedSecretBossNpcIds(db, List.of());
       var planSummary =
           new L025ChaosHiddenFloorEngine.PlanSummary(
-              60, Set.of(1, 2, 3), Set.of("HIDDEN_BOSS_REWARD"), "HIDDEN_BOSS_REWARD");
+              60, Set.of(4, 109, 1009), Set.of("HIDDEN_BOSS_REWARD"),
+              "HIDDEN_BOSS_REWARD", validatedNpcs);
       var decision =
           engine.evaluate(
-              new L025ChaosHiddenFloorEngine.RunContext("run-f20-dedup", 3, 20, 160L, 0, 2, false),
+              new L025ChaosHiddenFloorEngine.RunContext("run-f20-dedup", 1009, 20, 160L, 0, 2, false),
               planSummary);
 
       List<L025SyncChaosTowerGuard.PlayerSnapshot> onlinePlayers =
@@ -267,6 +498,99 @@ public final class L025HiddenFloorAndBuffPoolTest {
       leaderChannel.finishAndReleaseAll();
       memberChannel.finishAndReleaseAll();
     }
+  }
+
+  private static void seedInventoryAndSdbTables(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, account_id INT, level INT NOT NULL, exp INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE character_inventory_expansion(character_id INT, paid_expand_level INT)");
+      st.execute(
+          "CREATE TABLE InventoryExtendLevelInfo("
+              + "ExpandLevel INT, SlotSize INT, CashInventoryNumber INT, src_file TEXT)");
+      st.execute("CREATE TABLE inventory_tab_map(code TEXT, tab_value INT, scope TEXT)");
+      st.execute(
+          "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+              + "MaxStackCount INT, MaxPossessionLimit INT, Grade TEXT, EquipInfo_MaxDurability REAL)");
+      st.execute(
+          "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, "
+              + "slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT, "
+              + "item_row_id INT, grade TEXT, durability REAL, stack_count INT, equipped INT, tab INT, "
+              + "option_choice TEXT, UNIQUE(character_id, tab, slot_index))");
+      st.execute("CREATE TABLE Npc(row_id INTEGER PRIMARY KEY, Id TEXT, Rank TEXT)");
+
+      st.execute("INSERT INTO game_character VALUES(20001, 20001, 60, 0)");
+      st.execute("INSERT INTO game_character VALUES(20002, 20002, 60, 0)");
+      st.execute("INSERT INTO game_character VALUES(20003, 20003, 60, 0)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES(301, 'SecretBossCore', 'CONSUME_TAB', 99, 0, 'RARE', 0.0)");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES(302, 'ChaosCrystal', 'CONSUME_TAB', 99, 0, 'HIGH', 0.0)");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES(303, 'SingleSlotRelic', 'CONSUME_TAB', 1, 0, 'RARE', 0.0)");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES(304, 'BagFillerItem', 'CONSUME_TAB', 1, 0, 'NORMAL', 0.0)");
+      st.execute("INSERT INTO Npc VALUES(1, 'Boss_ChaosAbyssLord', 'BOSS')");
+      st.execute("INSERT INTO Npc VALUES(2, 'Boss_ChaosChronoKnight', 'BOSS')");
+      st.execute("INSERT INTO Npc VALUES(3, 'Mob_ChaosMinion', 'NORMAL')");
+    }
+  }
+
+  private static int sumInventoryItem(Database db, int characterId, String itemId)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+                    + "WHERE character_id = ? AND item_id = ?")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void fillConsumeBagSlots(Database db, int characterId, int slotCount)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO character_inventory "
+                    + "(character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, "
+                    + "item_row_id, grade, durability, stack_count, equipped, tab, option_choice) "
+                    + "VALUES (?, ?, ?, ?, 0, 'BagFillerItem', 304, 'NORMAL', 0.0, 1, 0, 1, '')")) {
+      for (int i = 0; i < slotCount; i++) {
+        ps.setInt(1, characterId);
+        ps.setInt(2, 1000 + i);
+        ps.setInt(3, i);
+        ps.setInt(4, 50000 + i);
+        ps.executeUpdate();
+      }
+    }
+  }
+
+  private static void clearConsumeBagSlots(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("DELETE FROM character_inventory WHERE character_id = ?")) {
+      ps.setInt(1, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void assertThrowsIllegalArgument(Runnable action, String message) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      return;
+    }
+    throw new AssertionError(message);
   }
 
   private static int countRows(Database db, String table, int characterId, String runId)

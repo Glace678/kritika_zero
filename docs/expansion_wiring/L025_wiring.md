@@ -511,7 +511,7 @@ LC_ALL=C.UTF-8 java -Xmx512m \
 
 | 文件 | 职责 | 持久化表 |
 | --- | --- | --- |
-| `server-source/src/main/java/org/jfzr/expansion/l025/L025ChaosHiddenFloorEngine.java` | 隐藏楼层/秘境 Boss 彩蛋判定器与秘境掉落原子幂等落盘 | `l025_hidden_floor_settlement` |
+| `server-source/src/main/java/org/jfzr/expansion/l025/L025ChaosHiddenFloorEngine.java` | 第 20 层终局秘境 Boss 彩蛋波次判定、按难度位次算词缀与单事务原子发奖 | `l025_hidden_floor_settlement` + `character_inventory` |
 | `server-source/src/main/java/org/jfzr/expansion/l025/L025TowerBuffPoolStore.java` | 按层锁定 SQLite 候选祝福池与单次领取校验 | `l025_tower_buff_pool` |
 | `server-source/src/main/java/org/jfzr/expansion/l025/L025TowerBuffCatalogLoader.java` | Buff 配置 XML 安全解析、脚本/延迟型 Buff 显式白名单映射与结构化记录 | 无（只读 XML） |
 | `server-source/src/main/java/org/jfzr/expansion/l025/L025SyncChaosTowerGuard.java` | `0x73D2 (SyncChaosTower)` 按 `(run_id, floor, change_type)` 去重守卫与真实运行时字段构建 | 内存有界映射（按 `run_id` 回收） |
@@ -537,9 +537,14 @@ new L025TowerBuffPoolStore().ensureSchema(db);
 
 ## 3. 核心挂载点清单
 
-### 挂载点 A：进图包真实词缀/特殊房字段（`ChaosTower.java:L173-L187`）
-- **现状**：`ChaosTower.start(...)` 将 `IntrusionType`、`SpecialType`、`AffixLevel` 硬编码为 `0L`。
-- **接入方式**：在构建 `36249` 开局包前调用 `L025ChaosHiddenFloorEngine.evaluate(runCtx, planSummary)`，将返回的 `decision.intrusionType()`、`decision.specialType()`、`decision.affixLevel()` 填入对应字段；保持原版 20 层基础倍率与第 5/10/15/19 层里程碑节点不变。
+### 挂载点 A：进图包真实词缀/特殊房字段与 SDB 秘境 Boss 注入（`ChaosTower.java:L173-L187`）
+- **现状**：`ChaosTower.start(...)` 将 `IntrusionType`、`SpecialType`、`AffixLevel` 硬编码为 `0L`；原版 `ChaosTowerPlanFiles.java:308` 强制 20 层，`ChaosTower.advance` 在第 20 层终止推进。
+- **接入方式**：
+  1. 启动或构图阶段通过 `L025ChaosHiddenFloorEngine.resolveValidatedSecretBossNpcIds(db, configuredNpcIds)` 从 SDB `Npc`/`NamedNpc` 校验秘境 Boss NPC ID 并注入 `PlanSummary.fromPlan(plan, validatedBossNpcIds)`（空集合时 fail-closed 不触发彩蛋，杜绝空刷怪）。
+  2. 在构建 `36249` 开局包前调用 `L025ChaosHiddenFloorEngine.evaluate(runCtx, planSummary)`：
+     - 严格校验 `plan.validDifficulties().contains(ctx.difficulty())`、`clearedFloor ∈ [1..20]`、`deathCount >= 0`、`clearElapsedSeconds > 0`、`partySize >= 1`，任何越界或伪造参数立即抛出 `IllegalArgumentException`。
+     - 词缀等级按 `plan.validDifficulties()` 升序位次 `tierOrdinal`（如原版 `{4, 109, 1009}` 映射为 `1/2/3`）结合 `floorBand` 与 `partyBonus` 计算 `[1..10]`，保证 `affix(4) < affix(109) < affix(1009)`。
+     - 命中隐藏条件时以第 20 层终局彩蛋波次返回（`targetFloor == 20`、`bonusWave == true`），100% 兼容主干 20 层契约与第 5/10/15/19 层里程碑曲线。
 
 ### 挂载点 B：`0x82C2` 随机祝福候选池锁定与防断线重摇（`TowerBuffs.java:L54-L92, L120-L144` & `StageTowerSession.java:L45-L51`）
 - **现状**：`TowerBuffs` 静默丢弃 `ConditionFunc` 非空或 `StartTime != 0` 的 Buff 且未持久化候选池；`StageTowerSession.claimTowerBuff` 仅发计数不回传具体 Buff ID。
@@ -549,13 +554,15 @@ new L025TowerBuffPoolStore().ensureSchema(db);
      - 首次请求调用 `buffPoolStore.drawOrLoadPool(db, charId, runId, floor, 3, catalog)` 锁定候选池并下发 `candidateBuffIds`。
      - 玩家选定后调用 `buffPoolStore.claimBuff(db, charId, runId, floor, requestedBuffId, catalog, room.modifiers, System.nanoTime())`，仅当 `result.accepted()` 时下发真实 `result.claimedBuffId()` 并通过 `L025SyncChaosTowerGuard` 发送 `SYNC_BUFF`。
 
-### 挂载点 C：第 20 层 `0x73D2 (SYNC_CLEAR)` 去重与真实字段填充（`StageTowerSession.java:L65-L88`、`ChaosTower.java:L108-L115`、`ChaosTowerPlanFiles.java:L133-L141`、`CombatActionRouter.java:L510-L519`）
+### 挂载点 C：第 20 层 `0x73D2 (SYNC_CLEAR)` 去重、真实字段填充与单事务原子发奖（`StageTowerSession.java:L65-L88`、`ChaosTower.java:L108-L115`、`ChaosTowerPlanFiles.java:L133-L141`、`CombatActionRouter.java:L510-L519`）
 - **现状**：`StageTowerSession.checkTowerClear:L82` 下发第 1 次 `SYNC_CLEAR`，随后 `CombatActionRouter.settleOnOwner:L513` 调用 `ChaosTower.prepareSettlement:L113` 再次下发第 2 次 `SYNC_CLEAR`；且 `Season=1L`、`BossType=0L`、`Players=List.of()` 为硬编码占位。
 - **接入方式**：
   1. 两处发送 `0x73D2` 统一经由共享的 `L025SyncChaosTowerGuard.emitIfAllowed(clientSession, syncContext)` 发出。
   2. `syncContext` 填充真实运行时 `season`、`decision.bossType()` 与 `L025SyncChaosTowerGuard.collectOnlinePlayers(partySessions)`。
   3. 同一 `(run_id, 20, SYNC_CLEAR)` 仅首次生效，第二次调用返回 `DUPLICATE_SUPPRESSED` 不再写通道；本局退出/结算收尾时调用 `syncGuard.clearRun(runId)` 释放去重键。
-  4. 当 `decision.hiddenTriggered()` 为真且隐藏 Boss 房清场后，调用 `hiddenFloorEngine.settleHiddenBossReward(db, charId, runId, decision, difficulty, grants)` 原子幂等落盘彩蛋掉落。
+  4. 当 `decision.hiddenTriggered() && decision.bonusWave()` 为真且第 20 层彩蛋波次清场后，调用 `hiddenFloorEngine.settleHiddenBossReward(stateDao, charId, runId, decision, difficulty, grants)`：
+     - 经 `P12WaveStateDao.runAtomic(true, ...)` 在单次 `BEGIN IMMEDIATE` 事务内完成 `INSERT OR IGNORE` 幂等抢占 + `L025RewardGrantHelper.grantInventoryItemStrict` 真实道具入包。
+     - 背包满、超持有上限或 `ItemInfo` 缺失时抛出 `P12WaveStateDao.BusinessRejectionException` 并整单回滚（零残留回执、零半发道具）；并发重放返回 `alreadyClaimed=true` 且 0 发放。
 
 > **协议表兼容说明**：当前 `server-source/src/main/resources/native_structured_schema.xml:L12` 中 `SyncChaosTower.Info.Players` 的值类型 `Apple::ChaosTowerPlayerInfo`（writer `014cc470`）标记为 `kind="unsupported"`。`L025SyncChaosTowerGuard` 在 `SyncContext.players()` 完整保留真实在线队伍列表，并在 wire 编码时对 `Players` 暂传 `List.of()` 以确保 `NativeStructuredCodec` 编解码稳定；待后续导出 `014cc470` 结构定义后，直接将 `SyncContext.players()` 映射写入 `info.put("Players", ...)` 即可。
 
