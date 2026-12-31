@@ -68,7 +68,8 @@ public final class L036PhysicsKernelBoundaryTest {
         Path geometryDir = repoRoot.resolve("physics_kernel/geometry");
         Path tempDir = Files.createTempDirectory("l036-bvh-boundary-");
         try {
-            Path binary = tempDir.resolve("boundary-test");
+            boolean windows = System.getProperty("os.name").startsWith("Windows");
+            Path binary = tempDir.resolve(windows ? "boundary-test.exe" : "boundary-test");
             List<String> compileCmd = buildCompileCommand(geometryDir, binary);
             String compileOut = runProcess(compileCmd, repoRoot);
             require(Files.isExecutable(binary), "native binary not created: " + compileOut);
@@ -83,18 +84,11 @@ public final class L036PhysicsKernelBoundaryTest {
     private static List<String> buildCompileCommand(Path geometryDir, Path binary) {
         String cxx = System.getenv("CXX");
         String compiler = (cxx == null || cxx.isBlank()) ? "g++" : cxx;
-        List<String> cmd = new ArrayList<>();
-        cmd.add(compiler);
-        cmd.add("-std=c++20");
-        cmd.add("-O1");
-        cmd.add("-fsanitize=address,undefined");
-        cmd.add("-Wall");
-        cmd.add("-Wextra");
-        cmd.add("-Werror");
-        cmd.add(geometryDir.resolve("geometry.cpp").toString());
-        cmd.add(geometryDir.resolve("bvh.cpp").toString());
-        cmd.add(geometryDir.resolve("orient3.cpp").toString());
-        cmd.add(geometryDir.resolve("boundary_test.cpp").toString());
+        List<String> cmd = new ArrayList<>(List.of(compiler, "-std=c++20", "-O1",
+                "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Werror"));
+        for (String source : List.of("geometry.cpp", "bvh.cpp", "orient3.cpp", "epa.cpp", "boundary_test.cpp")) {
+            cmd.add(geometryDir.resolve(source).toString());
+        }
         cmd.add("-o");
         cmd.add(binary.toString());
         return cmd;

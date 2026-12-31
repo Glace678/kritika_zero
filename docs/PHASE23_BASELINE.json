@@ -1812,5 +1812,190 @@
       "cp019-edge-hud-retry2/3-feature/browser.json": "c4af0cf2744726d1e27f23c41c151a195971a9a174f9211f504dabdf9163b0ee",
       "cp019-edge-hud-retry2/3-feature/telemetry-hud.png": "2f477f29733aa39abf157b95d09bb843ae588e5b9ea961b19c82313cb11c905e"
     }
+  },
+  "cp020_owned_components": {
+    "captured_utc": "2026-12-31T16:18:48.725071+00:00",
+    "boundaries": "Synthetic first-party fixtures and full static data as labeled. No JFZR.exe, Playable, user saves, or original resource edits. Endpoint handshakes are not logged-in characters. Raw frozen-main startup remains unavailable; separate compatibility and CP019 comparisons never replace it. No gate changed.",
+    "server_and_client_refs_before": {
+      "kritika_zero": "3bd6dbf8053be3c82388da6912071442ee6998c8",
+      "kritika123": "2a339c2f137781de9f4451cdf0d37946e76befca"
+    },
+    "M10_M11": {
+      "profile_not_acceptance": {
+        "unmodified_order_timed_private_migrations": 34,
+        "median_ms": {
+          "StageLicenseRulesImporter": 250.248,
+          "QuestRulesMigration": 211.892,
+          "PromotionMigration": 76.588,
+          "LoginConfigurationMigration": 60.825,
+          "RoleProtocolMigration": 38.65,
+          "prepareGameplayDefaults": 34.308,
+          "ProgressionMigration": 33.186,
+          "SkillGrowthMigration": 29.711
+        },
+        "note": "timings.json inputs.full_resource_registry is the launcher configuration-file hash in this private attribution, not a whole-corpus hash."
+      },
+      "hold_one_idle_connection_candidate": {
+        "preliminary_after_migration": {
+          "cmd_s": {
+            "stock": 3.234863,
+            "candidate": 3.063219
+          },
+          "jvm_s": {
+            "stock": 2.97108,
+            "candidate": 2.811173
+          }
+        },
+        "confirmation_full_static_db_bytes": 916750336,
+        "confirmation_db_sha256": "6c59cf309ffffe03b4df05b416c69c9d3eb6ef7954414a42fb41ece8d3db8757",
+        "confirmation_changed_compiled_classes": [
+          "org/jfzr/game/GameStartupData.class"
+        ],
+        "confirmation_3_pairs": {
+          "data_cold": {
+            "cmd_s": {
+              "stock": 11.908577,
+              "candidate": 15.59415
+            },
+            "jvm_s": {
+              "stock": 11.641436,
+              "candidate": 15.326251
+            }
+          },
+          "warm_restart": {
+            "cmd_s": {
+              "stock": 3.24017,
+              "candidate": 3.907072
+            },
+            "jvm_s": {
+              "stock": 2.980587,
+              "candidate": 3.646566
+            }
+          }
+        },
+        "decision": "Rejected. Although the already-migrated private-seed first trial improved, both data-cold and genuine following warm restarts regressed in the full normal-build confirmation. No performance candidate deployed. Cold is fresh database, not OS-cache flush. Instruments excluded from both measured builds."
+      }
+    },
+    "M20": {
+      "meter": "Existing uninstrumented owned native Edge 159 software 20s (witness and NPC inputs fixed); in-page instrumented three-run profile is separate and not acceptance.",
+      "three_pairs": [
+        {
+          "round": 1,
+          "version": "baseline",
+          "samples": 91,
+          "p95_ms": 0.0950000025331974,
+          "screenshot_sha256": "9d74c47dd435dc32cfb1cbcd43127010a97b8b425e9705eefdb7931626b97406"
+        },
+        {
+          "round": 1,
+          "version": "feature",
+          "samples": 91,
+          "p95_ms": 0.10000000149011612,
+          "screenshot_sha256": "2ec490ebbaf01a2da91fcbfd3a25b19eed6fd167e4378c525f676ff48e6f37a9"
+        },
+        {
+          "round": 2,
+          "version": "feature",
+          "samples": 91,
+          "p95_ms": 0.09999999776482582,
+          "screenshot_sha256": "e3601340a99faf5ebc2832fda157a427367f242f14e55cd8b744bc2d3795a68f"
+        },
+        {
+          "round": 2,
+          "version": "baseline",
+          "samples": 90,
+          "p95_ms": 0.11500000208616257,
+          "screenshot_sha256": "05fb9aff9168980b008764085c922f572971e5541c111f34523db1312d2dd79f"
+        },
+        {
+          "round": 3,
+          "version": "baseline",
+          "samples": 90,
+          "p95_ms": 0.10999999940395355,
+          "screenshot_sha256": "6385aa01a120ec5bab8955ce78bff736190bfff3ff9b5a57e4ee75e1003ee117"
+        },
+        {
+          "round": 3,
+          "version": "feature",
+          "samples": 90,
+          "p95_ms": 0.10000000149011612,
+          "screenshot_sha256": "3ada6d31a5a39f85098515b2105e66390fd24d8a6773d61b1bab01fc80fb3b00"
+        }
+      ],
+      "robust_three_median_p95_ms": {
+        "baseline": 0.10999999940395355,
+        "feature": 0.10000000149011612
+      },
+      "decision": "Reordering canvas before DOM writes was not selected. Every measured native HUD P95 is above 0.080 ms, one pair reversed direction, and tool unpacking overlapped the beginning of the run. No production HUD source modified."
+    },
+    "M03_components": {
+      "strict_numeric_suffix_remaining_not_full_clone_audit": {
+        "kritika_zero": 341,
+        "kritika123": 9
+      },
+      "server_geometry": {
+        "former_fixtures": "Five BVH families plus eight geometry/layout/finite/overlap families. Geometry production implementation four SHA-checked objects unmodified.",
+        "native_exits": {
+          "old-bvh": 0,
+          "old-geometry": 0,
+          "union": 0,
+          "bvh-fault": 3221226505,
+          "geo-fault": 3221226505
+        },
+        "native_java_entry_actual": {
+          "rc": 0,
+          "output": "L036_PHYSICS_KERNEL_BOUNDARY_OK\r\n"
+        },
+        "java_compiler": "40c541726fcbe8ebb78f54f13c0a5303b82ce20d0b192ab18a6034444ef852ed",
+        "test_physical_lines_before": [
+          167,
+          193
+        ],
+        "test_physical_lines_after": 319,
+        "decision": "Preserved combined coverage; both independent fixture perturbations fail the intended check, not a disabled assertion. Existing JDK21 entry compiled and ran with its original ASan/UBSan + Werror settings using private official LLVM-MinGW."
+      },
+      "client_shader": {
+        "former_test_counts": [
+          6,
+          7
+        ],
+        "new_unique": 13,
+        "test_result": "12 of 13 old passed on Windows; all 13 pass after preserving the frozen LF digest AND checking exact raw local data, semantic fields and compile-entry contracts. CLI returns original WARN, not promoted to PASS.",
+        "old_cli_physical_lines": 571,
+        "new_cli_physical_lines": 390,
+        "face_module_physical_lines": 192,
+        "hash_control": "Modes raw stationary A/B and edits A→B/B→A. Old snapshot/hash agreed 2/4; new 4/4. Content mutation still fails canonical reference. No raw bytes changed in the actual shader or its pinned audit.",
+        "actual_exact_bytes_and_digest": {
+          "bytes": 914,
+          "sha256": "ca7ac3caed98b510ca95a67d978bc741e513ae455c561ca0dc2e450e556ac01a"
+        },
+        "pinned_lf_bytes_and_digest": {
+          "bytes": 895,
+          "sha256": "e00d7f107a92b5124b0a085b0422c55ab4113c66f8f05fca78e1693d27cec472"
+        }
+      }
+    },
+    "evidence_sha256": {
+      "cp020-warm-components/timings.json": "3a36635744acfbed8833a307391230ac35e139b46a4968399031fc0e7ddbaee5",
+      "cp020-open-wal-anchor/run.json": "02c3bf67e6b7d9e7b799d9124e0cdb8505703ed3a2f58981986398c66b080be6",
+      "cp020-anchor-canonical/run.json": "bcae8113eadd666a02bc33a3f2069ffaa548e7fff1dffdc2f634ce04beb5ba1f",
+      "cp020-anchor-canonical/canonical-build.log": "ec13e8d2e55749809717cb1730fcafd3edd1a045bb837be1a619a54e8bc88556",
+      "cp020-hud-attribution/profile.json": "ff9fb6dc9bcf651184c6255958f3fdc82ecb1e3bc978476e41d3e011bb6fd8fd",
+      "cp020-hud-ordered-writes/edge-run.json": "2e1fdc6652e45de337b09891fa0f40668f70b3f2629c6b959ad8c99a288f106d",
+      "cp020-native-clang/tool.json": "2be69481a20416c6f29e40a50de24c5689cb1b32effe103be33e9d566fe0cf32",
+      "cp020-geometry-boundaries/checks.json": "81488bf7c02100891adecc41b54d1472c2c0fc10366340aa032243961cbb5d2a",
+      "cp020-geometry-boundaries/java-sanitized.json": "82a65796948e75d412771096d247ed26ad8d9aade512887fa7216bb1f802b9d2",
+      "cp020-geometry-boundaries/java-test.log": "695cda9cc3e7ef1936c70882d69dd8a6a81170fcb452f57b8d6e081bfd68842d",
+      "cp020-shader-compat/snapshot-consistency.json": "f8128ff7375adf38564aa5f58881f0c5e5ca0f1cabbcfcbc3d97f62f5900e343",
+      "cp020-shader-compat/baseline.txt": "59d321e70dd39e05df94fa351c1329d8f55e0bfc3597768f073c3ce902aeafd3",
+      "cp020-shader-compat/after-extracted.txt": "c3d56816bb79c9a66beba373f1af2cff73cbbf0665c48d42dcaf1b87b7382807",
+      "cp020-shader-compat/exact-live-report.json": "63b629bd22bf50d04e15c8d7619c473bbda8dceb97b1fd8b86e28af25a1a4ba9",
+      "cp020-hud-ordered-writes/1-baseline/telemetry-hud.png": "9d74c47dd435dc32cfb1cbcd43127010a97b8b425e9705eefdb7931626b97406",
+      "cp020-hud-ordered-writes/1-feature/telemetry-hud.png": "2ec490ebbaf01a2da91fcbfd3a25b19eed6fd167e4378c525f676ff48e6f37a9",
+      "cp020-hud-ordered-writes/2-feature/telemetry-hud.png": "e3601340a99faf5ebc2832fda157a427367f242f14e55cd8b744bc2d3795a68f",
+      "cp020-hud-ordered-writes/2-baseline/telemetry-hud.png": "05fb9aff9168980b008764085c922f572971e5541c111f34523db1312d2dd79f",
+      "cp020-hud-ordered-writes/3-baseline/telemetry-hud.png": "6385aa01a120ec5bab8955ce78bff736190bfff3ff9b5a57e4ee75e1003ee117",
+      "cp020-hud-ordered-writes/3-feature/telemetry-hud.png": "3ada6d31a5a39f85098515b2105e66390fd24d8a6773d61b1bab01fc80fb3b00"
+    }
   }
 }
