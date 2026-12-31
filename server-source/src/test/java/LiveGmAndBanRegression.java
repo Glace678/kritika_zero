@@ -5483,7 +5483,6 @@ public final class LiveGmAndBanRegression {
     }
   }
 
-<<<<<<< HEAD
   private static void verifyNativeIpv6Rfc5952AndLegacyExpanded(Path dir) throws Exception {
     Path dbPath = dir.resolve("ipv6-rfc5952.db");
     try (Database isolatedDb = new Database(dbPath.toString())) {
