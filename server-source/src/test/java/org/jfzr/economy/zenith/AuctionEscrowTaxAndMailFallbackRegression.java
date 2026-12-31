@@ -17,11 +17,16 @@ import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.feature.Phase9Auction;
 
 public final class AuctionEscrowTaxAndMailFallbackRegression {
   private static final String FEE_SQL =
       "SELECT coalesce(sum(balance),0) FROM economy_system_account "
           + "WHERE account='system:auction_fee' AND asset='GOLD'";
+  private static final String ORPHAN_GOLD_SQL =
+      "SELECT coalesce(sum(balance),0) FROM economy_system_account "
+          + "WHERE account='system:orphan_escrow' AND asset='GOLD'";
+  private static final long BASE_EPOCH_SEC = 1_800_000_000L;
 
   private AuctionEscrowTaxAndMailFallbackRegression() {}
 
@@ -32,6 +37,7 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
     total += testFullBagCancelItemMailFallback();
     total += testExpiredItemMailSettlementAndLiquidation();
     total += testConcurrentBuyAndCancelMutex();
+    total += testHardDeletedParticipantActiveOrphanForfeiture();
     System.out.printf("PASS AuctionEscrowTaxAndMailFallbackRegression checks=%d%n", total);
   }
 
@@ -313,6 +319,142 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
       fx.audit();
       return fx.checks();
     }
+  }
+
+  private static int testHardDeletedParticipantActiveOrphanForfeiture() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      Phase9Auction.installSchema(fx.db);
+      TradeModels.runImmediate(fx.db, conn -> {
+        LedgerSchema.install(conn);
+        return null;
+      });
+      fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      fx.exec("UPDATE game_character SET gold=50000 WHERE id=3");
+      verifyHardDeletedBidderOutbid(fx);
+      verifyHardDeletedBidderBuyout(fx);
+      verifyHardDeletedSellerFullBuyout(fx);
+      verifyHardDeletedSellerMaterialEscrowSettle(fx);
+      verifySoftDeletedSellerActiveBuyoutKeepsMailFallback(fx);
+      assertBalancedJournal(fx);
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static void verifyHardDeletedBidderOutbid(LedgerFixture fx) throws Exception {
+    fx.exec("INSERT INTO game_character(id,name,account_id,gold,dia) VALUES (4,'BidderA',104,50000,0)");
+    fx.insert(1, 0, 0, 78001L, 3, 1);
+    long listingId = Phase9Auction.listItem(
+        fx.db, 1L, 0, 0, 1, 10_000L, 100L, 1, BASE_EPOCH_SEC).listingId();
+    Phase9Auction.placeBid(fx.db, 4L, listingId, 500L, BASE_EPOCH_SEC + 10L);
+    fx.exec("DELETE FROM game_character WHERE id=4");
+
+    long buyerBefore = fx.value("SELECT gold FROM game_character WHERE id=3");
+    long orphanBefore = fx.value(ORPHAN_GOLD_SQL);
+    var updated = Phase9Auction.placeBid(fx.db, 3L, listingId, 1_200L, BASE_EPOCH_SEC + 20L);
+    fx.check(updated.currentBid() == 1_200L && updated.currentBidderId() == 3L,
+        "硬删高价竞拍者后新买家加价应推进挂单");
+    fx.check(fx.value("SELECT gold FROM game_character WHERE id=3") == buyerBefore - 1_200L,
+        "新买家应扣除 1200 金币");
+    fx.check(fx.value(ORPHAN_GOLD_SQL) - orphanBefore == 500L,
+        "硬删高价竞拍者押金 500 应精确转入 system:orphan_escrow");
+    fx.check(fx.value("SELECT count(*) FROM track2_mail WHERE owner=4") == 0L,
+        "硬删竞拍者不得产生退回邮件");
+  }
+
+  private static void verifyHardDeletedBidderBuyout(LedgerFixture fx) throws Exception {
+    fx.exec("INSERT INTO game_character(id,name,account_id,gold,dia) VALUES (5,'BidderB',105,50000,0)");
+    fx.insert(1, 0, 1, 78002L, 3, 1);
+    long listingId = Phase9Auction.listItem(
+        fx.db, 1L, 0, 1, 1, 10_000L, 100L, 1, BASE_EPOCH_SEC).listingId();
+    Phase9Auction.placeBid(fx.db, 5L, listingId, 1_500L, BASE_EPOCH_SEC + 30L);
+    fx.exec("DELETE FROM game_character WHERE id=5");
+
+    long sellerBefore = fx.value("SELECT gold FROM game_character WHERE id=1");
+    long buyerBefore = fx.value("SELECT gold FROM game_character WHERE id=2");
+    long orphanBefore = fx.value(ORPHAN_GOLD_SQL);
+    var deal = Phase9Auction.buyout(fx.db, 2L, listingId, BASE_EPOCH_SEC + 40L);
+    fx.check("SOLD".equals(deal.status()) && deal.fee() == 500L && deal.netProceeds() == 9_500L,
+        "硬删高价竞拍者后买断应正常成交且扣 5% 税");
+    fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == sellerBefore + 9_500L,
+        "卖家应收到 9500 净收益");
+    fx.check(fx.value("SELECT gold FROM game_character WHERE id=2") == buyerBefore - 10_000L,
+        "买家应扣除 10000 全款");
+    fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=2 AND item_serial=78002") == 1L,
+        "买家应获得装备 UID 78002");
+    fx.check(fx.value(ORPHAN_GOLD_SQL) - orphanBefore == 1_500L,
+        "硬删竞拍者押金 1500 应精确转入 system:orphan_escrow");
+    fx.check(fx.value("SELECT fee_amount FROM auction_fee_ledger WHERE listing_id=?", listingId) == 500L,
+        "手续费台账应记录精确 500");
+  }
+
+  private static void verifyHardDeletedSellerFullBuyout(LedgerFixture fx) throws Exception {
+    fx.exec("INSERT INTO game_character(id,name,account_id,gold,dia) VALUES (6,'DeadSellerFull',106,1000,0)");
+    fx.insert(6, 0, 0, 78003L, 3, 1);
+    long listingId = Phase9Auction.listItem(
+        fx.db, 6L, 0, 0, 1, 8_000L, 100L, 1, BASE_EPOCH_SEC).listingId();
+    fx.exec("DELETE FROM game_character WHERE id=6");
+
+    long buyerBefore = fx.value("SELECT gold FROM game_character WHERE id=2");
+    long orphanBefore = fx.value(ORPHAN_GOLD_SQL);
+    var deal = Phase9Auction.buyout(fx.db, 2L, listingId, BASE_EPOCH_SEC + 50L);
+    fx.check("SOLD".equals(deal.status()) && deal.fee() == 400L && deal.netProceeds() == 7_600L,
+        "硬删卖家后完整物品买断应正常成交且扣 5% 税");
+    fx.check(fx.value("SELECT gold FROM game_character WHERE id=2") == buyerBefore - 8_000L,
+        "买家应扣除 8000 全款");
+    fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=2 AND item_serial=78003") == 1L,
+        "买家应获得装备 UID 78003");
+    fx.check(fx.value(ORPHAN_GOLD_SQL) - orphanBefore == 7_600L,
+        "硬删卖家净收益 7600 应精确转入 system:orphan_escrow");
+    fx.check(fx.value("SELECT count(*) FROM track2_mail WHERE owner=6") == 0L,
+        "硬删卖家不得产生收益邮件");
+  }
+
+  private static void verifyHardDeletedSellerMaterialEscrowSettle(LedgerFixture fx) throws Exception {
+    fx.exec("INSERT INTO game_character(id,name,account_id,gold,dia) VALUES (7,'DeadSellerMat',107,1000,0)");
+    long matRow = fx.insert(7, 3, 0, 78004L, 1, 2);
+    TradeModels.runImmediate(
+        fx.db, conn -> AuctionEscrow.register(conn, 7L, matRow, 2, 500L, BASE_EPOCH_SEC + 3600L));
+    long oid = fx.value("SELECT oid FROM p9_trades WHERE owner=7");
+    fx.exec("DELETE FROM game_character WHERE id=7");
+
+    long buyerBefore = fx.value("SELECT gold FROM game_character WHERE id=2");
+    long feeBefore = fx.value(FEE_SQL);
+    long orphanBefore = fx.value(ORPHAN_GOLD_SQL);
+    fx.check(fx.market(fx.marketB, 0x3356, -oid, 2) == 0,
+        "硬删卖家后材料托管挂单购买应正常成交");
+    fx.check(fx.value("SELECT gold FROM game_character WHERE id=2") == buyerBefore - 1_000L,
+        "材料买家应扣除 1000 全款");
+    fx.check(fx.value(FEE_SQL) - feeBefore == 50L,
+        "材料托管 5% 税费 50 应精确入 system:auction_fee");
+    fx.check(fx.value(ORPHAN_GOLD_SQL) - orphanBefore == 950L,
+        "硬删卖家材料净收益 950 应精确入 system:orphan_escrow");
+    StockIdentity.assertStack(fx.observer, 2L, 78004L, LedgerFixture.MATERIAL, 2);
+    fx.check(fx.value("SELECT count(*) FROM track2_mail WHERE owner=7") == 0L,
+        "硬删材料卖家不得产生收益邮件");
+    fx.check(fx.value("SELECT count(*) FROM p9_trades WHERE oid=?", oid) == 0L,
+        "成交后材料挂单应清零");
+  }
+
+  private static void verifySoftDeletedSellerActiveBuyoutKeepsMailFallback(LedgerFixture fx)
+      throws Exception {
+    fx.exec(
+        "INSERT INTO game_character(id,name,account_id,gold,dia,delete_at) "
+            + "VALUES (8,'SoftSeller',108,?,0,'2026-12-30T00:00:00Z')",
+        (long) Integer.MAX_VALUE);
+    fx.insert(8, 0, 0, 78005L, 3, 1);
+    long listingId = Phase9Auction.listItem(
+        fx.db, 8L, 0, 0, 1, 2_000L, 100L, 1, BASE_EPOCH_SEC).listingId();
+
+    long orphanBefore = fx.value(ORPHAN_GOLD_SQL);
+    var deal = Phase9Auction.buyout(fx.db, 2L, listingId, BASE_EPOCH_SEC + 60L);
+    fx.check("SOLD".equals(deal.status()) && deal.netProceeds() == 1_900L,
+        "软删满钱包卖家买断应正常成交");
+    fx.check(fx.value(ORPHAN_GOLD_SQL) == orphanBefore,
+        "软删卖家不得误判为孤儿没收");
+    fx.check(fx.value("SELECT count(*) FROM track2_mail WHERE owner=8 AND gold=1900 AND claimed=0") == 1L,
+        "软删满钱包卖家应保留原有货币邮件兜底语义");
   }
 
   private interface BoolTask {

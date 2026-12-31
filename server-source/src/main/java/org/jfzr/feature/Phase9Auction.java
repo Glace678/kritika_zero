@@ -292,9 +292,20 @@ public final class Phase9Auction {
 
   /** Credits gold to wallet when within the 32-bit cap, otherwise delivers currency mail in-txn. */
   private static void creditGoldOrMail(
-      Connection conn, long recipientId, long amount, String sourceKey, String title, String content)
+      Connection conn, long recipientId, long amount, String escrowAccount,
+      String sourceKey, String title, String content)
       throws SQLException {
     if (amount <= 0L) {
+      return;
+    }
+    if (!characterExists(conn, recipientId)) {
+      if (UnifiedGameLedgerRepository.enabled()) {
+        var ledger = new UnifiedGameLedgerRepository(conn, 0x057B, sourceKey);
+        ledger.forfeitToOrphanEscrow(escrowAccount, "GOLD", amount);
+      }
+      log.warn(
+          "Auction active credit forfeited to orphan escrow: recipientId={} amount={} escrowAccount={} sourceKey={}",
+          recipientId, amount, escrowAccount, sourceKey);
       return;
     }
     long current = TradeModels.readCharacterCurrency(conn, recipientId, "gold");
@@ -318,8 +329,9 @@ public final class Phase9Auction {
     }
     TradeModels.adjustCharacterCurrency(conn, buyer, "gold", -price);
     if (holder > 0 && previous > 0) {
+      String refundKey = "auction:refund:" + listing.listingId() + ":" + previous;
       creditGoldOrMail(
-          conn, holder, previous, "auction:refund:" + listing.listingId() + ":" + previous,
+          conn, holder, previous, "escrow:" + refundKey, refundKey,
           "拍卖竞价退回", "您的竞价已被超越，因钱包余额已达上限，退回金币已随信寄出。");
     }
   }
@@ -460,8 +472,9 @@ public final class Phase9Auction {
     long fee = calculateFee(listing.buyoutPrice(), listing.feeBps());
     long net = Math.subtractExact(listing.buyoutPrice(), fee);
     collectPrice(conn, listing, buyerId, listing.buyoutPrice());
+    String proceedsKey = "auction:buyout-proceeds:" + listingId;
     creditGoldOrMail(
-        conn, listing.sellerId(), net, "auction:buyout-proceeds:" + listingId,
+        conn, listing.sellerId(), net, "escrow:" + proceedsKey, proceedsKey,
         "拍卖售出结算", "您的物品已被一口价买断，因钱包余额已达上限，扣除手续费后收益已随信寄出。");
     boolean otherBidder = listing.currentBidderId() > 0L && listing.currentBidderId() != buyerId;
     if (listing.currentBid() > 0L) {
