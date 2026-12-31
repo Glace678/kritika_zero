@@ -38,7 +38,10 @@ public final class L070_GardenPlantFoodFuzzTest {
     testLegacySchemaWithoutExpireColumn();
     testMultiTraceRollbackOnExpiredTrace();
     testSameSlotMultiTraceAndBounds();
-    System.out.println("PASS: L070_GardenPlantFoodFuzzTest (9/9 boundary suites passed)");
+    testNegativeSlotCoexistencePrefersPositiveSlot();
+    testNegativeSlotOnlyAndInsufficientPositiveStackRejected();
+    testMinimalSchemaWithoutSlotIndexDegradesGracefully();
+    System.out.println("PASS: L070_GardenPlantFoodFuzzTest (12/12 boundary suites passed)");
   }
 
   private static void testExpiredPlantFoodRejected() throws Exception {
@@ -216,6 +219,88 @@ public final class L070_GardenPlantFoodFuzzTest {
     }
   }
 
+  private static void testNegativeSlotCoexistencePrefersPositiveSlot() throws Exception {
+    try (Connection conn = openDb(true)) {
+      String itemId = "Item_Homestead_Ticket";
+      insertItem(conn, -1, itemId, 5, 0, null);
+      insertItem(conn, 0, itemId, 5, 1, null);
+      insertItem(conn, 1, itemId, 5, 0, fmt(FIXED_NOW - 10L));
+      insertItem(conn, 2, itemId, 5, 0, fmt(FIXED_NOW + 600L));
+      insertItem(conn, 5, itemId, 5, 0, null);
+
+      long slot2RowId = queryRowId(conn, 2);
+      String sql = L070_GardenPlantFoodGuard.buildConsumableByItemIdQuery(conn, TAB, true);
+      assertTrue(sql.contains("AND slot_index>=0"), "query must enforce slot_index>=0");
+      assertTrue(
+          sql.endsWith("ORDER BY slot_index,rowid LIMIT 1"),
+          "query must sort by slot_index,rowid LIMIT 1");
+
+      PlantFoodRow row =
+          L070_GardenPlantFoodGuard.findConsumableRowByItemId(conn, OWNER, itemId, 3, TAB, FIXED_NOW);
+      assertNotNull(row, "valid slot_index=2 row must be selected");
+      assertEq(slot2RowId, row.rowId(), "must hit slot_index=2 row, never slot_index=-1");
+      assertEq(5, row.stackCount(), "selected slot_index=2 row stack must be 5");
+
+      boolean consumed =
+          L070_GardenPlantFoodGuard.consumeConsumableByItemId(conn, OWNER, itemId, 3, TAB, FIXED_NOW);
+      assertTrue(consumed, "consumeConsumableByItemId must succeed on slot_index=2");
+      assertEq(5, queryStack(conn, -1), "negative slot_index=-1 must remain untouched");
+      assertEq(2, queryStack(conn, 2), "normal slot_index=2 must be deducted from 5 to 2");
+      assertEq(5, queryStack(conn, 5), "higher slot_index=5 must remain untouched");
+    }
+  }
+
+  private static void testNegativeSlotOnlyAndInsufficientPositiveStackRejected() throws Exception {
+    try (Connection conn = openDb(true)) {
+      String itemId = "Item_Plant_Food_System";
+      insertItem(conn, -1, itemId, 5, 0, null);
+
+      PlantFoodRow onlyNeg =
+          L070_GardenPlantFoodGuard.findConsumableRowByItemId(conn, OWNER, itemId, 1, -1, FIXED_NOW);
+      assertNull(onlyNeg, "negative-slot-only inventory must return null");
+      assertTrue(
+          !L070_GardenPlantFoodGuard.consumeConsumableByItemId(conn, OWNER, itemId, 1, -1, FIXED_NOW),
+          "consume must reject negative-slot-only inventory");
+      assertEq(5, queryStack(conn, -1), "negative slot stack must remain untouched");
+
+      insertItem(conn, 2, itemId, 2, 0, null);
+      PlantFoodRow insufficientPos =
+          L070_GardenPlantFoodGuard.findConsumableRowByItemId(conn, OWNER, itemId, 5, -1, FIXED_NOW);
+      assertNull(
+          insufficientPos,
+          "insufficient positive stack must not fall back to sufficient negative slot");
+      assertTrue(
+          !L070_GardenPlantFoodGuard.consumeConsumableByItemId(conn, OWNER, itemId, 5, -1, FIXED_NOW),
+          "consume must return false when only negative slot has enough stack");
+      assertEq(5, queryStack(conn, -1), "negative slot must remain 5");
+      assertEq(2, queryStack(conn, 2), "positive slot must remain 2");
+    }
+  }
+
+  private static void testMinimalSchemaWithoutSlotIndexDegradesGracefully() throws Exception {
+    try (Connection conn = openMinimalDbWithoutSlotIndex()) {
+      String itemId = "Item_Minimal_Ticket";
+      insertMinimalItem(conn, itemId, 4);
+      insertMinimalItem(conn, itemId, 6);
+
+      String sql = L070_GardenPlantFoodGuard.buildConsumableByItemIdQuery(conn, TAB, true);
+      assertTrue(!sql.contains("slot_index"), "minimal schema query must omit slot_index");
+      assertTrue(
+          sql.endsWith("ORDER BY rowid LIMIT 1"),
+          "minimal schema query must fall back to ORDER BY rowid LIMIT 1");
+
+      PlantFoodRow row =
+          L070_GardenPlantFoodGuard.findConsumableRowByItemId(conn, OWNER, itemId, 2, TAB, FIXED_NOW);
+      assertNotNull(row, "minimal schema lookup must succeed without slot_index column");
+      assertEq(1L, row.rowId(), "minimal schema must select lowest rowid first");
+      assertTrue(
+          L070_GardenPlantFoodGuard.consumeConsumableByItemId(conn, OWNER, itemId, 2, TAB, FIXED_NOW),
+          "minimal schema consume must succeed");
+      assertEq(2, queryMinimalStackByRowId(conn, 1L), "rowid=1 stack must decrease from 4 to 2");
+      assertEq(6, queryMinimalStackByRowId(conn, 2L), "rowid=2 stack must remain untouched");
+    }
+  }
+
   private static int runAccelerateTx(
       Connection conn, int gardenSlot, List<TraceSpec> traces, long nowEpochSeconds)
       throws SQLException {
@@ -327,6 +412,55 @@ public final class L070_GardenPlantFoodFuzzTest {
       ps.setString(3, "Herb_A");
       ps.setLong(4, ready);
       ps.executeUpdate();
+    }
+  }
+
+  private static Connection openMinimalDbWithoutSlotIndex() throws SQLException {
+    Connection conn = DriverManager.getConnection("jdbc:sqlite::memory:");
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE character_inventory ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + " character_id INTEGER NOT NULL,"
+              + " item_id TEXT NOT NULL,"
+              + " stack_count INTEGER NOT NULL)");
+    }
+    return conn;
+  }
+
+  private static void insertMinimalItem(Connection conn, String itemId, int stack)
+      throws SQLException {
+    String sql =
+        "INSERT INTO character_inventory(character_id,item_id,stack_count) VALUES(?,?,?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, OWNER);
+      ps.setString(2, itemId);
+      ps.setInt(3, stack);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long queryRowId(Connection conn, int slot) throws SQLException {
+    String sql =
+        "SELECT rowid FROM character_inventory WHERE character_id=? AND tab=? AND slot_index=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, OWNER);
+      ps.setInt(2, TAB);
+      ps.setInt(3, slot);
+      try (ResultSet rs = ps.executeQuery()) {
+        assertTrue(rs.next(), "expected row at slot_index=" + slot);
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static int queryMinimalStackByRowId(Connection conn, long rowId) throws SQLException {
+    String sql = "SELECT stack_count FROM character_inventory WHERE rowid=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, rowId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
     }
   }
 

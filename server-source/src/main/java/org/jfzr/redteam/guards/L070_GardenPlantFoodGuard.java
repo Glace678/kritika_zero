@@ -1,7 +1,7 @@
-// 【模块职责】提供宠物花园作物加速肥料槽位查询与有效期（expire_time）防线，阻断已过期限时肥料被消费。
-// 【上游入口与下游输出】供 Phase9HomesteadActivities.consumePlantFoodAtSlot 单行接线委托；查询并扣减 character_inventory。
-// 【线程模型与不变量】无状态纯静态工具类，复用调用方 SQLite 事务连接；强制槽位 [0,4096)、单次数量 (0,100] 及未过期谓词，缺列时平滑降级。
-// 【安全修改指南（供人类与轻量 AI 阅读）】修改谓词后须与 HomesteadInventoryBridge.expireClause 对齐，并回归 L070_GardenPlantFoodFuzzTest 与 test.py。
+// 【模块职责】提供宠物花园作物加速肥料槽位有效期防线与按道具 ID 消耗的非负槽位（slot_index>=0）查询防线。
+// 【上游入口与下游输出】供 Phase9HomesteadActivities.consumePlantFoodAtSlot 及 HomesteadInventoryBridge.findConsumableRow 接线参考；读写 character_inventory。
+// 【线程模型与不变量】无状态纯静态工具类，复用调用方 SQLite 事务连接；强制非负槽位、未装备及未过期谓词，缺列时平滑降级。
+// 【安全修改指南（供人类与轻量 AI 阅读）】修改谓词后须与 HomesteadInventoryBridge.findConsumableRow 对齐，并回归 L070_GardenPlantFoodFuzzTest。
 package org.jfzr.redteam.guards;
 
 import java.sql.Connection;
@@ -9,8 +9,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 
 public final class L070_GardenPlantFoodGuard {
   public static final int MAX_INVENTORY_SLOT = 4096;
@@ -20,28 +22,101 @@ public final class L070_GardenPlantFoodGuard {
   private static final String BASE_QUERY =
       "SELECT rowid,item_id,stack_count FROM character_inventory"
           + " WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0 AND stack_count>=?";
+  private static final String BASE_ITEM_ID_QUERY =
+      "SELECT rowid,item_id,stack_count FROM character_inventory"
+          + " WHERE character_id=? AND item_id=? AND stack_count>=?";
   private static final String EXPIRE_EPOCH_CLAUSE =
       " AND (trim(coalesce(expire_time,''))='' OR julianday(expire_time)>julianday(?,'unixepoch'))";
   private static final String EXPIRE_NOW_CLAUSE =
       " AND (trim(coalesce(expire_time,''))='' OR julianday(expire_time)>julianday('now'))";
   private static final String ORDER_LIMIT_CLAUSE = " ORDER BY rowid LIMIT 1";
+  private static final String SLOT_ORDER_LIMIT_CLAUSE = " ORDER BY slot_index,rowid LIMIT 1";
 
   public record PlantFoodRow(long rowId, String itemId, int stackCount) {}
 
   private L070_GardenPlantFoodGuard() {}
 
-  public static boolean hasExpireTimeColumn(Connection conn) throws SQLException {
+  public static Set<String> inventoryColumns(Connection conn) throws SQLException {
     Objects.requireNonNull(conn, "conn");
+    Set<String> cols = new HashSet<>();
     try (Statement st = conn.createStatement();
         ResultSet rs = st.executeQuery("PRAGMA table_info('character_inventory')")) {
       while (rs.next()) {
         String name = rs.getString("name");
-        if (name != null && "expire_time".equalsIgnoreCase(name)) {
-          return true;
+        if (name != null && !name.isBlank()) {
+          cols.add(name.toLowerCase(Locale.ROOT));
         }
       }
     }
-    return false;
+    return cols;
+  }
+
+  public static boolean hasExpireTimeColumn(Connection conn) throws SQLException {
+    return inventoryColumns(conn).contains("expire_time");
+  }
+
+  public static String buildConsumableByItemIdQuery(
+      Connection conn, int tabFilter, boolean useEpochNow) throws SQLException {
+    Set<String> cols = inventoryColumns(conn);
+    boolean useTab = tabFilter >= 0 && cols.contains("tab");
+    boolean useNow = cols.contains("expire_time") && useEpochNow;
+    return buildItemIdQueryForSchema(cols, useTab, useNow);
+  }
+
+  public static PlantFoodRow findConsumableRowByItemId(
+      Connection conn,
+      long owner,
+      String itemId,
+      int count,
+      int tabFilter,
+      long nowEpochSeconds)
+      throws SQLException {
+    Objects.requireNonNull(conn, "conn");
+    validateItemIdConsumeArgs(owner, itemId, count);
+    Set<String> cols = inventoryColumns(conn);
+    if (!cols.contains("character_id")
+        || !cols.contains("item_id")
+        || !cols.contains("stack_count")) {
+      return null;
+    }
+    boolean useTab = tabFilter >= 0 && cols.contains("tab");
+    boolean useNow = cols.contains("expire_time") && nowEpochSeconds > 0L;
+    String sql = buildItemIdQueryForSchema(cols, useTab, useNow);
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = 1;
+      ps.setLong(idx++, owner);
+      ps.setString(idx++, itemId);
+      ps.setInt(idx++, count);
+      if (useTab) {
+        ps.setInt(idx++, tabFilter);
+      }
+      if (useNow) {
+        ps.setLong(idx, nowEpochSeconds);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new PlantFoodRow(rs.getLong(1), rs.getString(2), rs.getInt(3));
+      }
+    }
+  }
+
+  public static boolean consumeConsumableByItemId(
+      Connection conn,
+      long owner,
+      String itemId,
+      int count,
+      int tabFilter,
+      long nowEpochSeconds)
+      throws SQLException {
+    PlantFoodRow row =
+        findConsumableRowByItemId(conn, owner, itemId, count, tabFilter, nowEpochSeconds);
+    if (row == null) {
+      return false;
+    }
+    deductRow(conn, owner, row, count);
+    return true;
   }
 
   public static String buildUnexpiredPlantFoodQuery(Connection conn, boolean useEpochNow)
@@ -101,6 +176,35 @@ public final class L070_GardenPlantFoodGuard {
     }
     String expireClause = useEpochNow ? EXPIRE_EPOCH_CLAUSE : EXPIRE_NOW_CLAUSE;
     return BASE_QUERY + expireClause + ORDER_LIMIT_CLAUSE;
+  }
+
+  private static String buildItemIdQueryForSchema(
+      Set<String> cols, boolean useTab, boolean useEpochNow) {
+    String tabClause = useTab ? " AND tab=?" : "";
+    String equipClause = cols.contains("equipped") ? " AND equipped=0" : "";
+    String slotClause = cols.contains("slot_index") ? " AND slot_index>=0" : "";
+    String expireClause = buildExpireClause(cols.contains("expire_time"), useEpochNow);
+    String orderClause =
+        cols.contains("slot_index") ? SLOT_ORDER_LIMIT_CLAUSE : ORDER_LIMIT_CLAUSE;
+    return BASE_ITEM_ID_QUERY
+        + tabClause
+        + equipClause
+        + slotClause
+        + expireClause
+        + orderClause;
+  }
+
+  private static String buildExpireClause(boolean hasExpire, boolean useEpochNow) {
+    if (!hasExpire) {
+      return "";
+    }
+    return useEpochNow ? EXPIRE_EPOCH_CLAUSE : EXPIRE_NOW_CLAUSE;
+  }
+
+  private static void validateItemIdConsumeArgs(long owner, String itemId, int count) {
+    if (owner <= 0L || itemId == null || itemId.isBlank() || count <= 0) {
+      throw new IllegalArgumentException("Invalid owner, itemId, or consume count");
+    }
   }
 
   private static void validateSlotAndCount(int tab, int invSlot, int count) {
