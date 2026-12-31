@@ -13,7 +13,14 @@ from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import re
+import sys
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+_AUDITOR_DIR = str(Path(__file__).resolve().parent)
+if _AUDITOR_DIR not in sys.path:
+    sys.path.insert(0, _AUDITOR_DIR)
+
+from l106_scene_policy_drift import evaluate_scene_policy_drift
 
 FSM_STATES: Tuple[str, ...] = (
     "CONNECTED",
@@ -152,6 +159,8 @@ class FsmEdge:
     system: str = ""
     owner_service: str = ""
     missing_guards: Tuple[str, ...] = ()
+    category: str = "p12_shortcut"
+    route_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -398,27 +407,97 @@ def find_shortest_attack_path(
     return None
 
 
+def _make_policy_drift_edges(drifts: Sequence[Dict[str, object]]) -> List[FsmEdge]:
+    edges: List[FsmEdge] = []
+    for item in drifts:
+        declared = str(item["declared_policy"])
+        runtime = str(item["runtime_policy"])
+        route_name = str(item["route_name"])
+        op_hex = str(item["opcode_hex"])
+        src, dst = ("IN_STAGE", "TOWN_ASSET_MUTATION") if declared == "TOWN_ONLY" else ("IN_TOWN", "IN_STAGE")
+        edges.append(
+            FsmEdge(
+                source=src,
+                target=dst,
+                label=f"{op_hex} {route_name} ({declared}->{runtime})",
+                alert=True,
+                style="dashed",
+                color="red",
+                c2s_op=int(item["opcode"]),
+                system=route_name,
+                owner_service=str(item["route_binding_source"]),
+                missing_guards=("SceneOwnership.evaluate()",),
+                category="scene_policy_drift",
+                route_name=route_name,
+            )
+        )
+    return edges
+
+
 def render_dot(edges: Sequence[FsmEdge]) -> str:
     lines = ["digraph L106_P12_FSM {", '  rankdir="LR";']
     for state in FSM_STATES:
         lines.append(f'  "{state}";')
-    grouped_alerts: Dict[Tuple[str, str], List[FsmEdge]] = {}
+    grouped_p12: Dict[Tuple[str, str], List[FsmEdge]] = {}
+    grouped_drift: Dict[Tuple[str, str, str], List[FsmEdge]] = {}
     for edge in edges:
         if edge.alert:
-            grouped_alerts.setdefault((edge.source, edge.target), []).append(edge)
+            if edge.category == "scene_policy_drift":
+                grouped_drift.setdefault((edge.source, edge.target, edge.route_name), []).append(edge)
+            else:
+                grouped_p12.setdefault((edge.source, edge.target), []).append(edge)
             continue
         lines.append(
             f'  "{edge.source}" -> "{edge.target}" '
             f'[label="{edge.label}", color="{edge.color}", style="{edge.style}"];'
         )
-    for (src, dst), alert_edges in sorted(grouped_alerts.items()):
+    for (src, dst), alert_edges in sorted(grouped_p12.items()):
         sample = alert_edges[0].label
         label = f"{len(alert_edges)} unguarded P12 routes (e.g. {sample})"
         lines.append(
             f'  "{src}" -> "{dst}" '
             f'[label="{label}", color="red", style="dashed"];'
         )
+    for (src, dst, route_name), drift_edges in sorted(grouped_drift.items()):
+        ops = ", ".join(f"0x{e.c2s_op:04X}" for e in drift_edges if e.c2s_op is not None)
+        label = f"POLICY_DRIFT {route_name} ({len(drift_edges)} opcodes: {ops})"
+        lines.append(
+            f'  "{src}" -> "{dst}" '
+            f'[label="{label}", color="red", style="dashed"];'
+        )
     lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def render_mermaid(edges: Sequence[FsmEdge]) -> str:
+    lines = ["flowchart LR"]
+    grouped_p12: Dict[Tuple[str, str], List[FsmEdge]] = {}
+    grouped_drift: Dict[Tuple[str, str, str], List[FsmEdge]] = {}
+    alert_link_indices: List[int] = []
+    link_idx = 0
+    for edge in edges:
+        if edge.alert:
+            if edge.category == "scene_policy_drift":
+                grouped_drift.setdefault((edge.source, edge.target, edge.route_name), []).append(edge)
+            else:
+                grouped_p12.setdefault((edge.source, edge.target), []).append(edge)
+            continue
+        lines.append(f'  {edge.source} -->|"{edge.label}"| {edge.target}')
+        link_idx += 1
+    for (src, dst), alert_edges in sorted(grouped_p12.items()):
+        sample = alert_edges[0].label
+        label = f"{len(alert_edges)} unguarded P12 routes (e.g. {sample})"
+        lines.append(f'  {src} -.->|"{label}"| {dst}')
+        alert_link_indices.append(link_idx)
+        link_idx += 1
+    for (src, dst, route_name), drift_edges in sorted(grouped_drift.items()):
+        ops = ", ".join(f"0x{e.c2s_op:04X}" for e in drift_edges if e.c2s_op is not None)
+        label = f"POLICY_DRIFT {route_name} ({len(drift_edges)} opcodes: {ops})"
+        lines.append(f'  {src} -.->|"{label}"| {dst}')
+        alert_link_indices.append(link_idx)
+        link_idx += 1
+    for idx in alert_link_indices:
+        lines.append(f"  linkStyle {idx} stroke:#d32f2f,stroke-width:2px,stroke-dasharray:5 5")
     return "\n".join(lines) + "\n"
 
 
@@ -432,9 +511,14 @@ def run_audit(repo_root: Path) -> Dict[str, object]:
     unified_index, core_overlaps = build_unified_route_index(p12_routes, core_catalog)
     guard_matrix = scan_p12_guard_matrix(feature_dir)
     fsm_edges, findings, guarded_routes = analyze_shortcuts_and_fsm(p12_routes, guard_matrix)
+    policy_drift = evaluate_scene_policy_drift(repo_root)
+    fsm_edges.extend(_make_policy_drift_edges(policy_drift["scene_policy_drifts"]))
 
     shortest_stage = find_shortest_attack_path(fsm_edges, required_alert_source="IN_STAGE")
     shortest_dead = find_shortest_attack_path(fsm_edges, required_alert_source="DEAD")
+    shortest_town_to_stage = find_shortest_attack_path(
+        fsm_edges, target="IN_STAGE", required_alert_source="IN_TOWN"
+    )
     by_system = Counter(f.system for f in findings)
     by_service = Counter(f.owner_service for f in findings)
 
@@ -451,11 +535,21 @@ def run_audit(repo_root: Path) -> Dict[str, object]:
             "alert_edge_count": sum(1 for edge in fsm_edges if edge.alert),
             "findings_by_system": dict(sorted(by_system.items())),
             "findings_by_service": dict(sorted(by_service.items())),
+            "scene_policy_drift_route_count": policy_drift["drift_route_count"],
+            "scene_policy_drift_opcode_count": policy_drift["drift_opcode_count"],
+            "scene_policy_drifts_by_route": policy_drift["drifts_by_route"],
+            "scene_ownership_firewall_wired": policy_drift["scene_ownership_firewall_wired"],
+            "dispatcher_alive_hp_guard_present": policy_drift["dispatcher_alive_hp_guard_present"],
         },
+        "scene_ownership_firewall_wired": policy_drift["scene_ownership_firewall_wired"],
+        "dispatcher_alive_hp_guard_present": policy_drift["dispatcher_alive_hp_guard_present"],
+        "scene_policy_drifts": policy_drift["scene_policy_drifts"],
+        "policy_drift": policy_drift,
         "fsm_states": list(FSM_STATES),
         "shortest_attack_paths": {
             "in_stage_shortcut": shortest_stage,
             "dead_shortcut": shortest_dead,
+            "town_to_stage_drift_shortcut": shortest_town_to_stage,
         },
         "core_overlaps": core_overlaps,
         "guard_matrix": {name: asdict(entry) for name, entry in sorted(guard_matrix.items())},
@@ -473,6 +567,8 @@ def _parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument("--repo-root", type=Path, default=default_root)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--dot-output", type=Path, default=None)
+    parser.add_argument("--mermaid-output", type=Path, default=None)
+    parser.add_argument("--manifest-output", type=Path, default=None)
     return parser.parse_args(list(argv) if argv is not None else None)
 
 
@@ -488,6 +584,16 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
         args.dot_output.parent.mkdir(parents=True, exist_ok=True)
         edges = [FsmEdge(**edge) for edge in report["fsm_edges"]]
         args.dot_output.write_text(render_dot(edges), encoding="utf-8")
+    if args.mermaid_output is not None:
+        args.mermaid_output.parent.mkdir(parents=True, exist_ok=True)
+        edges = [FsmEdge(**edge) for edge in report["fsm_edges"]]
+        args.mermaid_output.write_text(render_mermaid(edges), encoding="utf-8")
+    if args.manifest_output is not None:
+        args.manifest_output.parent.mkdir(parents=True, exist_ok=True)
+        manifest = report["policy_drift"]["alignment_manifest"]
+        args.manifest_output.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
     return 0
 
 
