@@ -114,7 +114,7 @@ return org.jfzr.expansion.l015.L015SafeAppearanceCodec.wardrobeColorsSafe(catalo
 long product = org.jfzr.expansion.l015.L015SafeAppearanceCodec.decodeDyeProductSafe(packet);
 ```
 
-修复效果：对带 3 字节尾帧的 7 字节 `0xE036` 请求强制执行 `NativeRequestEnvelope.payload(packet, 4, 4)` CRC-16 完整性校验，拒绝篡改尾帧，同时兼容 4 字节无尾帧内部测试包。
+修复效果：生产默认对所有 `0xE036` 请求强制执行 `NativeRequestEnvelope.payload(packet, 4, 4)` 校验 3 字节 `[seq][crc16]` 帧尾（总长 7 字节），拒绝篡改尾帧及 4 字节无 CRC-16 裸包；仅测试模式显式开启 `-Djfzr.test.legacyUplinks=true` 时兼容 4 字节无尾帧旧测试夹具。
 
 ## 4. 验证与回滚
 

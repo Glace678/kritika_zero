@@ -25,7 +25,7 @@ public final class L015SafeAppearanceCodec {
   private static final int STATUS_BUNDLE_TAG_LO = 64627;
   private static final int STATUS_BUNDLE_TAG_HI = 52878;
   private static final int DYE_PRODUCT_RAW_LEN = 4;
-  private static final int DYE_PRODUCT_FRAMED_LEN = 7;
+  private static final String PROP_LEGACY_UPLINKS = "jfzr.test.legacyUplinks";
 
   private L015SafeAppearanceCodec() {}
 
@@ -107,10 +107,11 @@ public final class L015SafeAppearanceCodec {
   /**
    * Decodes a 0xE036 dye product purchase packet.
    *
-   * <p>7-byte framed requests are validated via {@link NativeRequestEnvelope#payload(Packet, int, int)}
-   * to enforce CRC-16 trailer integrity. 4-byte trailer-less internal test packets remain supported.
-   * Invalid lengths, mismatched CRC-16 trailers, or product ID {@code 0} throw
-   * {@link IllegalArgumentException}.
+   * <p>By default, requests are validated via {@link NativeRequestEnvelope#payload(Packet, int, int)}
+   * to enforce the 3-byte {@code [seq][crc16]} trailer (7 bytes total), rejecting 4-byte raw
+   * packets without CRC-16 trailers. 4-byte trailer-less legacy test packets are only accepted when
+   * {@code -Djfzr.test.legacyUplinks=true} is explicitly set. Invalid lengths, mismatched CRC-16
+   * trailers, or product ID {@code 0} throw {@link IllegalArgumentException}.
    */
   public static long decodeDyeProductSafe(Packet packet) {
     if (packet == null || packet.body() == null) {
@@ -118,12 +119,10 @@ public final class L015SafeAppearanceCodec {
     }
     byte[] body = packet.body();
     byte[] payload;
-    if (body.length == DYE_PRODUCT_FRAMED_LEN) {
-      payload = NativeRequestEnvelope.payload(packet, DYE_PRODUCT_RAW_LEN, DYE_PRODUCT_RAW_LEN);
-    } else if (body.length == DYE_PRODUCT_RAW_LEN) {
+    if (body.length == DYE_PRODUCT_RAW_LEN && Boolean.getBoolean(PROP_LEGACY_UPLINKS)) {
       payload = body;
     } else {
-      throw new IllegalArgumentException("Invalid dye purchase request length: " + body.length);
+      payload = NativeRequestEnvelope.payload(packet, DYE_PRODUCT_RAW_LEN, DYE_PRODUCT_RAW_LEN);
     }
     long productId = new PacketReader(payload).u32();
     if (productId == 0L) {
