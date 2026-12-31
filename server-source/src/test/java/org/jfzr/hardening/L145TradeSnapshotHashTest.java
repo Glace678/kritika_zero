@@ -146,7 +146,8 @@ public final class L145TradeSnapshotHashTest {
   private static void testSingleByteTamperInterception100Percent() throws Exception {
     String[] tamperCases = {
         "UID", "ITEM_ID", "STACK_COUNT", "ENHANCE_LEVEL", "OPTION_CHOICE",
-        "DURABILITY", "IS_BOUND", "ENCHANT", "JEWEL_SOCKET", "GOLD", "DIA"
+        "DURABILITY", "IS_BOUND", "ENCHANT", "JEWEL_SOCKET", "DYE", "GIVEN_NAME",
+        "LEDGER_PITY", "GOLD", "DIA"
     };
     int intercepted = 0;
     for (String kind : tamperCases) {
@@ -222,6 +223,12 @@ public final class L145TradeSnapshotHashTest {
           "UPDATE character_item_enchants SET enchant_id='ENCH_ATK_2' WHERE inventory_id=1");
       case "JEWEL_SOCKET" -> exec(db,
           "UPDATE p12_item_jewel_sockets SET primary_jewel_id='J_BLK' WHERE item_row_id=1");
+      case "DYE" -> exec(db,
+          "UPDATE p3_dye SET color=16711680 WHERE instance=1 AND channel=0");
+      case "GIVEN_NAME" -> exec(db,
+          "UPDATE p12_equipment_given_name SET given_name='FakeBlade' WHERE character_id=1 AND item_serial=1001");
+      case "LEDGER_PITY" -> exec(db,
+          "UPDATE economy_enhance_pity SET misses=4 WHERE instance_id=1 AND item_uid=1001");
       case "GOLD" -> {
         exec(db, "UPDATE p12_trade_escrow SET gold_a=501 WHERE trade_id='" + tradeId + "'");
         tamperInMemoryCurrency(tradeId, 501L, 200L);
@@ -412,6 +419,16 @@ public final class L145TradeSnapshotHashTest {
         + "secondary_socket_shape_id TEXT NOT NULL DEFAULT '', primary_jewel_id TEXT NOT NULL DEFAULT '', "
         + "secondary_jewel_id TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL, "
         + "PRIMARY KEY (character_id, item_row_id))");
+    exec(db, "CREATE TABLE p3_dye ("
+        + "instance INTEGER NOT NULL, channel INTEGER NOT NULL, color INTEGER NOT NULL, "
+        + "PRIMARY KEY (instance, channel))");
+    exec(db, "CREATE TABLE p12_equipment_given_name ("
+        + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, "
+        + "given_name TEXT NOT NULL, updated_at INTEGER NOT NULL, "
+        + "PRIMARY KEY (character_id, item_serial))");
+    exec(db, "CREATE TABLE economy_enhance_pity ("
+        + "instance_id INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL UNIQUE, "
+        + "level INTEGER NOT NULL, misses INTEGER NOT NULL)");
   }
 
   private static void seedStandardTradeData(Database db) throws Exception {
@@ -431,6 +448,11 @@ public final class L145TradeSnapshotHashTest {
     exec(db, "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,primary_socket_shape_id,"
         + "secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at) "
         + "VALUES (1,1,2,'CIRCLE','STAR','J_RED','J_BLUE',1000)");
+    exec(db, "INSERT INTO p3_dye(instance,channel,color) VALUES (1,0,255)");
+    exec(db, "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+        + "VALUES (1,1001,'DragonSlayer',1000)");
+    exec(db, "INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) "
+        + "VALUES (1,1001,7,3)");
   }
 
   private static Session makeSession(int charId, String name) {
