@@ -141,8 +141,7 @@ public final class BankService {
   private void postBankGold(
       Connection connection, long character, long owner, int category, long amount,
       GoldTransfer balances, boolean deposit) throws SQLException {
-    // The native request is unsigned 32-bit. Leave non-native direct calls outside this audit.
-    if (!db.solo().enabled() || !UnifiedGameLedgerRepository.enabled() || amount > 0xFFFFFFFFL) {
+    if (!UnifiedGameLedgerRepository.enabled() || amount <= 0) {
       return;
     }
     String wallet = UnifiedGameLedgerRepository.player(character);
@@ -442,7 +441,7 @@ public final class BankService {
           long wallet = EconomyTransaction.gold(connection, characterId, -EXPAND_GOLD_COST);
           int nextCap = Math.min(MAX_CAPACITY, st.capacity() + EXPAND_STEP);
           BankLedgerRows.storeCapacity(connection, owner, category, nextCap);
-          if (db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+          if (UnifiedGameLedgerRepository.enabled()) {
             var journal = new UnifiedGameLedgerRepository(connection, 0xE060, null);
             journal.consume(characterId, "bank_expansion", "GOLD", 0, EXPAND_GOLD_COST, wallet);
           }

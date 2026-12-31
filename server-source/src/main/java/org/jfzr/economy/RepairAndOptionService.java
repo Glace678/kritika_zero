@@ -232,7 +232,7 @@ public final class RepairAndOptionService {
             }
           }
 
-          recordOrdinaryRepair(connection, owner, fee, wallet, selected);
+          recordOrdinaryRepair(connection, owner, fee, wallet);
           return new Repair(wallet, fee, List.copyOf(changed));
         });
   }
@@ -258,8 +258,8 @@ public final class RepairAndOptionService {
   }
 
   private void recordOrdinaryRepair(
-      Connection connection, long owner, int fee, long wallet, Long selected) throws SQLException {
-    if (selected == null && fee > 0 && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+      Connection connection, long owner, int fee, long wallet) throws SQLException {
+    if (fee > 0 && UnifiedGameLedgerRepository.enabled()) {
       var journal = new UnifiedGameLedgerRepository(connection, 0xD1E1, null);
       journal.consume(owner, "repair", "GOLD", 0, fee, wallet);
     }
@@ -330,7 +330,7 @@ public final class RepairAndOptionService {
     var existing = EquipmentIdentificationValues.readIdentifiedOptions(connection, gear.id);
     var consumed = new ArrayList<RewardInventory.Removed>();
     var lockedIndices = new ArrayList<Integer>();
-    boolean journal = db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
+    boolean journal = UnifiedGameLedgerRepository.enabled();
     try {
       var locked = EquipmentIdentificationValues.consumeReidentifyBundle(
           connection, owner, catalystItemId, protectorId, evaluationId,
@@ -444,7 +444,7 @@ public final class RepairAndOptionService {
           long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
           EquipmentIdentificationValues.replace(connection, currentGear, rolled, details.stats());
           persistIdentifyFlag(connection, owner, currentGear.id);
-          if (!reforge && tab != null) {
+          if (!reforge) {
             recordIdentifyGold(connection, owner, fee, wallet);
           }
           return new Identification(
@@ -455,7 +455,7 @@ public final class RepairAndOptionService {
   private int consumeReforgeCatalyst(
       Connection connection, long owner, org.jfzr.feature.FeatureDb.InvRow before,
       boolean reassign, List<RewardInventory.Removed> consumed) throws SQLException {
-    boolean journal = db.solo().enabled() && UnifiedGameLedgerRepository.enabled();
+    boolean journal = UnifiedGameLedgerRepository.enabled();
     int opcode = reassign ? 0xCA0C : 0xDAFF;
     try {
       consumed.add(
@@ -486,7 +486,7 @@ public final class RepairAndOptionService {
 
   private void recordIdentifyGold(Connection connection, long owner, int fee, long wallet)
       throws SQLException {
-    if (fee > 0 && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+    if (fee > 0 && UnifiedGameLedgerRepository.enabled()) {
       var journal = new UnifiedGameLedgerRepository(connection, 0x2845, null);
       journal.consume(owner, "identify", "GOLD", 0, fee, wallet);
     }

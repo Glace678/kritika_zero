@@ -348,7 +348,7 @@ public final class CraftingService {
 
   private void recordGold(Connection connection, long owner, int fee, long wallet)
       throws SQLException {
-    if (fee > 0 && db.solo().enabled() && UnifiedGameLedgerRepository.enabled()) {
+    if (fee > 0 && UnifiedGameLedgerRepository.enabled()) {
       var ledger = new UnifiedGameLedgerRepository(connection, 0xE4E4, null);
       ledger.consume(owner, "craft", "GOLD", 0, fee, wallet);
     }
