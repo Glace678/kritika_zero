@@ -5,12 +5,19 @@
 
 package org.jfzr.expansion.l004;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** 原版奇雷诺斯骑士团赛季结算档位表（NO.1~NO.100，严禁零分或超百名保底）。 */
 public final class L004KirenosTierTable {
   public static final int MAX_RANKED_POSITION = 100;
+  private static final Pattern RECEIPT_ITEM_PATTERN = Pattern.compile(
+      "\\{\\s*\"itemId\"\\s*:\\s*\"((?:[^\"\\\\]|\\\\.)*)\"\\s*,\\s*"
+          + "\"quantity\"\\s*:\\s*(\\d+)\\s*,\\s*"
+          + "\"delivered\"\\s*:\\s*(true|false)\\s*\\}");
 
   public record RewardItemSpec(String itemId, int quantity) {
     public RewardItemSpec {
@@ -28,6 +35,10 @@ public final class L004KirenosTierTable {
       int knightsLevel,
       long goldReward,
       List<RewardItemSpec> items) {
+    public TierSpec {
+      items = List.copyOf(items);
+    }
+
     public boolean matchesRank(int rank) {
       return rank >= minRank && rank <= maxRank;
     }
@@ -141,6 +152,76 @@ public final class L004KirenosTierTable {
       sb.append(",\"delivered\":").append(item.deliveredToInventory());
       sb.append('}');
     }
+  }
+
+  /** 解析账本 reward_payload_json 中的 items 回执数组，供待补发道具核销使用。 */
+  public static List<GrantedItemReceipt> parseGrantedItemReceipts(String rewardPayloadJson) {
+    if (rewardPayloadJson == null || rewardPayloadJson.isBlank()) {
+      return List.of();
+    }
+    int[] bounds = findItemsArrayBounds(rewardPayloadJson);
+    if (bounds == null) {
+      return List.of();
+    }
+    String slice = rewardPayloadJson.substring(bounds[0], bounds[1]);
+    Matcher matcher = RECEIPT_ITEM_PATTERN.matcher(slice);
+    List<GrantedItemReceipt> out = new ArrayList<>();
+    while (matcher.find()) {
+      String itemId = unescapeJson(matcher.group(1));
+      int quantity = Integer.parseInt(matcher.group(2));
+      boolean delivered = Boolean.parseBoolean(matcher.group(3));
+      if (!itemId.isBlank() && quantity > 0) {
+        out.add(new GrantedItemReceipt(itemId, quantity, delivered));
+      }
+    }
+    return List.copyOf(out);
+  }
+
+  /** 判断回执列表中是否存在尚未入包的待补发道具。 */
+  public static boolean hasPendingItems(List<GrantedItemReceipt> receipts) {
+    for (GrantedItemReceipt receipt : receipts) {
+      if (!receipt.deliveredToInventory()) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 原地替换 reward_payload_json 中的 items 数组，保留档位、名次与金币审计字段。 */
+  public static String replaceReceiptItemsJson(
+      String rewardPayloadJson, List<GrantedItemReceipt> updatedReceipts) {
+    int[] bounds = findItemsArrayBounds(rewardPayloadJson);
+    if (bounds == null) {
+      throw new IllegalStateException("Ledger reward_payload_json missing items array");
+    }
+    StringBuilder sb = new StringBuilder(rewardPayloadJson.length() + 64);
+    sb.append(rewardPayloadJson, 0, bounds[0]);
+    appendItemsJson(sb, updatedReceipts);
+    sb.append(rewardPayloadJson, bounds[1], rewardPayloadJson.length());
+    return sb.toString();
+  }
+
+  private static int[] findItemsArrayBounds(String json) {
+    int keyIdx = json.indexOf("\"items\"");
+    if (keyIdx < 0) {
+      return null;
+    }
+    int openBracket = json.indexOf('[', keyIdx);
+    if (openBracket < 0) {
+      return null;
+    }
+    int closeBracket = json.indexOf(']', openBracket + 1);
+    if (closeBracket < 0) {
+      return null;
+    }
+    return new int[] {openBracket + 1, closeBracket};
+  }
+
+  private static String unescapeJson(String escaped) {
+    if (escaped == null || escaped.indexOf('\\') < 0) {
+      return escaped == null ? "" : escaped;
+    }
+    return escaped.replace("\\\"", "\"").replace("\\\\", "\\");
   }
 
   private static String escapeJson(String raw) {

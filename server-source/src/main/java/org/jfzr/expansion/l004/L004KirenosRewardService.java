@@ -38,6 +38,7 @@ public final class L004KirenosRewardService {
   private static final Logger log = LoggerFactory.getLogger(L004KirenosRewardService.class);
 
   public static final int OP_C2S_RECEIVE_KIRENOS_REWARD = 0x2359;
+  public static final int OP_C2S_LEGACY_KIRENOS_REWARD = 0x9914;
   public static final int OP_S2C_RECEIVE_KIRENOS_REWARD = 0xBEA6;
   public static final int OP_S2C_SYNC_KIRENOS_KNIGHTS_INFO = 0x08EA;
 
@@ -48,6 +49,7 @@ public final class L004KirenosRewardService {
   public static final int RESULT_ALREADY_CLAIMED = 4;
   public static final int RESULT_ACCOUNT_RESTRICTED = 5;
   public static final int RESULT_CLASS_MISMATCH = 6;
+  public static final int RESULT_REWARD_CATALOG_UNAVAILABLE = 7;
 
   private static final int BUSY_RETRY_LIMIT = 25;
   private static final long BUSY_RETRY_MS = 15L;
@@ -131,6 +133,22 @@ public final class L004KirenosRewardService {
     return new RewardRequest(seasonKey, classType, false);
   }
 
+  /** 判断 C2S 操作码是否为奇雷诺斯领奖权威入口 (0x2359) 或历史兼容入口 (0x9914)。 */
+  public static boolean supportsOpcode(int opcode) {
+    return opcode == OP_C2S_RECEIVE_KIRENOS_REWARD || opcode == OP_C2S_LEGACY_KIRENOS_REWARD;
+  }
+
+  /** 处理带操作码的 0x2359/0x9914 领奖报文：校验入口后统一输出 0xBEA6 及成功时的 0x08EA。 */
+  public ClaimOutcome handleReceiveReward(
+      int opcode, int characterId, byte[] body, Consumer<Packet> packetSink) {
+    if (!supportsOpcode(opcode)) {
+      ClaimOutcome rejected = ClaimOutcome.rejected(RESULT_INVALID_REQUEST, "");
+      emitPackets(rejected, packetSink);
+      return rejected;
+    }
+    return handleReceiveReward(characterId, body, packetSink);
+  }
+
   /** 处理原始 0x2359 报文：执行领奖并向 packetSink 输出 0xBEA6 回包及成功时的 0x08EA 同步包。 */
   public ClaimOutcome handleReceiveReward(
       int characterId, byte[] body, Consumer<Packet> packetSink) {
@@ -158,6 +176,23 @@ public final class L004KirenosRewardService {
     ClaimOutcome outcome = executeAtomicClaim(characterId, requestedSeasonKey, requestedClassType);
     emitPackets(outcome, packetSink);
     return outcome;
+  }
+
+  /** 显式幂等补发接口：单事务内核销历史账本中 delivered=false 的待补发道具，严禁重复发放金币。 */
+  public ClaimOutcome replayPendingItems(int characterId, String seasonKey) {
+    if (characterId <= 0) {
+      return ClaimOutcome.rejected(RESULT_INVALID_REQUEST, "");
+    }
+    String normalized = seasonKey == null ? "" : seasonKey.trim();
+    if (!L004KirenosEligibilityGuard.isValidArchivedSeasonKey(normalized)) {
+      return ClaimOutcome.rejected(RESULT_INVALID_SEASON, normalized);
+    }
+    try {
+      ledgerStore.ensureSchema();
+      return runImmediateWithRetry(conn -> replayInsideTxn(conn, characterId, normalized));
+    } catch (Exception failure) {
+      throw new IllegalStateException("Failed to replay pending L004 kirenos items", failure);
+    }
   }
 
   private ClaimOutcome validateInputs(
@@ -211,16 +246,29 @@ public final class L004KirenosRewardService {
     }
     List<String> eligible =
         L004KirenosEligibilityGuard.listEligibleArchivedSeasons(conn, characterId);
-    if (eligible.isEmpty()) {
-      return new SeasonResolution(RESULT_INELIGIBLE, "");
-    }
     Set<String> claimed = ledgerStore.findClaimedSeasons(conn, characterId);
+    String lastTieredSeason = "";
     for (String season : eligible) {
+      if (!isTieredSeason(conn, season, characterId)) {
+        continue;
+      }
+      lastTieredSeason = season;
       if (!claimed.contains(season)) {
         return new SeasonResolution(RESULT_OK, season);
       }
     }
-    return new SeasonResolution(RESULT_ALREADY_CLAIMED, eligible.get(eligible.size() - 1));
+    if (!lastTieredSeason.isEmpty()) {
+      return new SeasonResolution(RESULT_ALREADY_CLAIMED, lastTieredSeason);
+    }
+    return new SeasonResolution(RESULT_INELIGIBLE, "");
+  }
+
+  private static boolean isTieredSeason(Connection conn, String seasonKey, int characterId)
+      throws SQLException {
+    Optional<ArchivedKirenosRank> rankOpt =
+        L004KirenosEligibilityGuard.queryArchivedRank(conn, seasonKey, characterId);
+    return rankOpt.isPresent()
+        && L004KirenosTierTable.resolve(rankOpt.get().rank(), rankOpt.get().dps()).isPresent();
   }
 
   private ClaimOutcome grantForSeason(
@@ -245,6 +293,11 @@ public final class L004KirenosRewardService {
   private ClaimOutcome commitTierReward(
       Connection conn, ActiveCharacter active, ArchivedKirenosRank rankInfo, TierSpec tier)
       throws Exception {
+    if (!areAllItemsDeliverable(conn, tier.items())) {
+      log.warn("L004 Kirenos reward catalog unavailable for tier={} season={}, rolling back",
+          tier.tierId(), rankInfo.seasonKey());
+      return ClaimOutcome.rejected(RESULT_REWARD_CATALOG_UNAVAILABLE, rankInfo.seasonKey());
+    }
     int charId = active.characterId();
     LedgerEntry pending = new LedgerEntry(
         charId, rankInfo.seasonKey(), tier.tierId(),
@@ -252,7 +305,14 @@ public final class L004KirenosRewardService {
     if (!ledgerStore.tryInsertClaim(conn, pending)) {
       return ClaimOutcome.rejected(RESULT_ALREADY_CLAIMED, rankInfo.seasonKey());
     }
-    List<GrantedItemReceipt> receipts = deliverTierItems(conn, charId, tier);
+    List<GrantedItemReceipt> receipts;
+    try {
+      receipts = deliverTierItems(conn, charId, tier);
+    } catch (RewardInventory.Full full) {
+      log.warn("L004 Kirenos reward inventory full for char={} season={}, rolling back",
+          charId, rankInfo.seasonKey());
+      return ClaimOutcome.rejected(RESULT_REWARD_CATALOG_UNAVAILABLE, rankInfo.seasonKey());
+    }
     TradeModels.adjustCharacterCurrency(conn, charId, "gold", tier.goldReward());
     String payloadJson = L004KirenosTierTable.toRewardPayloadJson(
         tier, rankInfo.rank(), rankInfo.dps(), active.classType(), tier.goldReward(), receipts);
@@ -263,24 +323,90 @@ public final class L004KirenosRewardService {
         tier.knightsLevel(), tier.goldReward(), List.copyOf(receipts), syncPacket);
   }
 
+  private ClaimOutcome replayInsideTxn(Connection conn, int characterId, String seasonKey)
+      throws Exception {
+    if (L004KirenosEligibilityGuard.findActiveCharacter(conn, characterId).isEmpty()) {
+      return ClaimOutcome.rejected(RESULT_ACCOUNT_RESTRICTED, seasonKey);
+    }
+    Optional<LedgerEntry> entryOpt = ledgerStore.findEntry(conn, characterId, seasonKey);
+    if (entryOpt.isEmpty()) {
+      return ClaimOutcome.rejected(RESULT_INELIGIBLE, seasonKey);
+    }
+    LedgerEntry entry = entryOpt.get();
+    List<GrantedItemReceipt> receipts =
+        L004KirenosTierTable.parseGrantedItemReceipts(entry.rewardPayloadJson());
+    if (!L004KirenosTierTable.hasPendingItems(receipts)) {
+      return ClaimOutcome.rejected(RESULT_ALREADY_CLAIMED, seasonKey);
+    }
+    if (!arePendingReceiptsDeliverable(conn, receipts)) {
+      return ClaimOutcome.rejected(RESULT_REWARD_CATALOG_UNAVAILABLE, seasonKey);
+    }
+    List<GrantedItemReceipt> updated;
+    try {
+      updated = deliverPendingReceipts(conn, characterId, receipts);
+    } catch (RewardInventory.Full full) {
+      return ClaimOutcome.rejected(RESULT_REWARD_CATALOG_UNAVAILABLE, seasonKey);
+    }
+    String updatedJson =
+        L004KirenosTierTable.replaceReceiptItemsJson(entry.rewardPayloadJson(), updated);
+    ledgerStore.updateRewardPayload(conn, characterId, seasonKey, updatedJson);
+    return new ClaimOutcome(
+        RESULT_OK, seasonKey, 0, entry.tierId(),
+        entry.knightsLevel(), 0L, List.copyOf(updated), null);
+  }
+
   private List<GrantedItemReceipt> deliverTierItems(
       Connection conn, int characterId, TierSpec tier) throws Exception {
-    boolean canDeliverInventory = TradeModels.tableExists(conn, "character_inventory")
-        && TradeModels.tableExists(conn, "ItemInfo")
-        && TradeModels.tableExists(conn, "inventory_tab_map");
     List<GrantedItemReceipt> receipts = new ArrayList<>(tier.items().size());
     for (RewardItemSpec spec : tier.items()) {
-      boolean delivered = false;
-      if (canDeliverInventory && isItemRegistered(conn, spec.itemId())) {
-        RewardInventory.give(conn, characterId, spec.itemId(), spec.quantity());
-        delivered = true;
-      } else {
-        log.debug("L004 Kirenos item recorded as replayable receipt (catalog absent): {}",
-            spec.itemId());
-      }
-      receipts.add(new GrantedItemReceipt(spec.itemId(), spec.quantity(), delivered));
+      RewardInventory.give(conn, characterId, spec.itemId(), spec.quantity());
+      receipts.add(new GrantedItemReceipt(spec.itemId(), spec.quantity(), true));
     }
     return receipts;
+  }
+
+  private List<GrantedItemReceipt> deliverPendingReceipts(
+      Connection conn, int characterId, List<GrantedItemReceipt> receipts) throws Exception {
+    List<GrantedItemReceipt> updated = new ArrayList<>(receipts.size());
+    for (GrantedItemReceipt receipt : receipts) {
+      if (!receipt.deliveredToInventory()) {
+        RewardInventory.give(conn, characterId, receipt.itemId(), receipt.quantity());
+      }
+      updated.add(new GrantedItemReceipt(receipt.itemId(), receipt.quantity(), true));
+    }
+    return updated;
+  }
+
+  private static boolean hasInventoryCatalog(Connection conn) throws SQLException {
+    return TradeModels.tableExists(conn, "character_inventory")
+        && TradeModels.tableExists(conn, "ItemInfo")
+        && TradeModels.tableExists(conn, "inventory_tab_map");
+  }
+
+  private static boolean areAllItemsDeliverable(Connection conn, List<RewardItemSpec> items)
+      throws SQLException {
+    if (!hasInventoryCatalog(conn)) {
+      return false;
+    }
+    for (RewardItemSpec spec : items) {
+      if (!isItemRegistered(conn, spec.itemId())) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean arePendingReceiptsDeliverable(
+      Connection conn, List<GrantedItemReceipt> receipts) throws SQLException {
+    if (!hasInventoryCatalog(conn)) {
+      return false;
+    }
+    for (GrantedItemReceipt receipt : receipts) {
+      if (!receipt.deliveredToInventory() && !isItemRegistered(conn, receipt.itemId())) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private static boolean isItemRegistered(Connection conn, String itemId) throws SQLException {
@@ -328,16 +454,18 @@ public final class L004KirenosRewardService {
   }
 
   @FunctionalInterface
-  private interface TxWork<T> {
-    T run(Connection conn) throws Exception;
+  private interface TxWork {
+    ClaimOutcome run(Connection conn) throws Exception;
   }
 
-  private <T> T runImmediateWithRetry(TxWork<T> work) throws Exception {
+  private ClaimOutcome runImmediateWithRetry(TxWork work) throws Exception {
     for (int attempt = 1; ; attempt++) {
       try (Connection conn = database.open();
           WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
-        T result = work.run(conn);
-        tx.commit();
+        ClaimOutcome result = work.run(conn);
+        if (result.succeeded()) {
+          tx.commit();
+        }
         return result;
       } catch (SQLException busy) {
         if (!isBusy(busy) || attempt >= BUSY_RETRY_LIMIT) {

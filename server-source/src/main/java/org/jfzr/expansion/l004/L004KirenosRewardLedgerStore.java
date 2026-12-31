@@ -127,18 +127,24 @@ public final class L004KirenosRewardLedgerStore {
 
   public Optional<LedgerEntry> findEntry(int characterId, String seasonKey) throws SQLException {
     try (Connection conn = database.open()) {
-      if (!TradeModels.tableExists(conn, LEDGER_TABLE)) {
-        return Optional.empty();
-      }
-      String sql = "SELECT character_id, season_key, tier_id, knights_level, "
-          + "reward_payload_json, claimed_at FROM " + LEDGER_TABLE
-          + " WHERE character_id = ? AND season_key = ?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        ps.setString(2, seasonKey);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next() ? Optional.of(readRow(rs)) : Optional.empty();
-        }
+      return findEntry(conn, characterId, seasonKey);
+    }
+  }
+
+  /** 在调用方事务连接内读取指定角色与赛季的账本条目，供待补发回执原子核销使用。 */
+  public Optional<LedgerEntry> findEntry(Connection conn, int characterId, String seasonKey)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, LEDGER_TABLE)) {
+      return Optional.empty();
+    }
+    String sql = "SELECT character_id, season_key, tier_id, knights_level, "
+        + "reward_payload_json, claimed_at FROM " + LEDGER_TABLE
+        + " WHERE character_id = ? AND season_key = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, seasonKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Optional.of(readRow(rs)) : Optional.empty();
       }
     }
   }
