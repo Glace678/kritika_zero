@@ -512,6 +512,63 @@ final class GmMailOperations {
     return -positive;
   }
 
+  private static List<Long> loadRecallableBatchMailIds(Connection connection, long milestone)
+      throws SQLException {
+    List<Long> mailIds = new ArrayList<>();
+    for (var row :
+        rows(
+            connection,
+            "SELECT id FROM track2_mail "
+                + "WHERE milestone=? AND claimed=0 AND deleted=0 AND milestone<0 "
+                + "AND id IN (SELECT mail_id FROM p9_gm_mail_dispatches "
+                + "WHERE batch_milestone=? AND recalled_at IS NULL) "
+                + "ORDER BY id ASC",
+            milestone,
+            milestone)) {
+      mailIds.add(((Number) row.get("id")).longValue());
+    }
+    return mailIds;
+  }
+
+  private static List<Long> applyBatchRecall(
+      Connection connection, List<Long> candidateIds, long recalledAt) throws SQLException {
+    List<Long> recalledIds = new ArrayList<>(candidateIds.size());
+    try (var markDeleted =
+            connection.prepareStatement(
+                "UPDATE track2_mail SET deleted=1 WHERE id=? AND claimed=0 AND deleted=0");
+        var stampLedger =
+            connection.prepareStatement(
+                "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
+                    + "WHERE mail_id=? AND recalled_at IS NULL")) {
+      for (long mailId : candidateIds) {
+        markDeleted.setLong(1, mailId);
+        if (markDeleted.executeUpdate() != 1) {
+          continue;
+        }
+        stampLedger.setLong(1, recalledAt);
+        stampLedger.setLong(2, mailId);
+        stampLedger.executeUpdate();
+        recalledIds.add(mailId);
+      }
+    }
+    return recalledIds;
+  }
+
+  private static Map<String, Object> recallBatchAuditAfter(
+      String batchId, List<Long> recalledMailIds) {
+    Map<String, Object> after = new LinkedHashMap<>();
+    after.put("deleted", 1);
+    after.put("batchId", batchId);
+    after.put("recalledCount", recalledMailIds.size());
+    if (recalledMailIds.size() <= MAX_BROADCAST_RECIPIENTS) {
+      after.put("mailIds", recalledMailIds);
+    } else {
+      after.put("mailIds", recalledMailIds.subList(0, MAX_BROADCAST_RECIPIENTS));
+      after.put("mailIdsTruncated", true);
+    }
+    return after;
+  }
+
   private Map<String, Object> recallMailBatch(AdminAuth.Login user, String rawBatchId)
       throws Exception {
     String batchId = rawBatchId == null ? "" : rawBatchId.strip();
@@ -520,22 +577,14 @@ final class GmMailOperations {
         true,
         connection -> {
           GmDataOperations.ensureSchema(connection);
-          int recalledCount =
-              update(
-                  connection,
-                  "UPDATE track2_mail SET deleted=1 "
-                      + "WHERE milestone=? AND claimed=0 AND deleted=0 AND milestone<0 "
-                      + "AND id IN (SELECT mail_id FROM p9_gm_mail_dispatches WHERE recalled_at IS NULL)",
-                  milestone);
-          check(recalledCount >= 1, "mail_not_recallable");
-          update(
-              connection,
-              "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
-                  + "WHERE batch_milestone=? AND recalled_at IS NULL "
-                  + "AND mail_id IN (SELECT id FROM track2_mail WHERE milestone=? AND deleted=1)",
-              now(),
-              milestone,
-              milestone);
+          if (!tableExists(connection, "track2_mail")) {
+            check(false, "mail_batch_not_found");
+          }
+          List<Long> candidateIds = loadRecallableBatchMailIds(connection, milestone);
+          check(!candidateIds.isEmpty(), "mail_not_recallable");
+          List<Long> recalledMailIds = applyBatchRecall(connection, candidateIds, now());
+          check(!recalledMailIds.isEmpty(), "mail_not_recallable");
+          int recalledCount = recalledMailIds.size();
           long auditId =
               services.audit().append(
                   connection,
@@ -543,7 +592,7 @@ final class GmMailOperations {
                   "recall_mail",
                   "batch:" + batchId,
                   Map.of("deleted", 0, "batchId", batchId),
-                  Map.of("deleted", 1, "batchId", batchId, "recalledCount", recalledCount),
+                  recallBatchAuditAfter(batchId, recalledMailIds),
                   null);
           return Map.of(
               "ok",
