@@ -873,6 +873,23 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return false;
   }
 
+  private boolean blockDuringPendingCaptcha(
+      Session session, Packet packet, Target<GameHandler> target) {
+    if (session.characterId() > 0
+        && org.jfzr.feature.P12EventSessionService.hasPendingCaptcha(session.characterId())
+        && !OpcodeCatalog.isAllowedDuringCaptcha(packet.opcode())) {
+      log.warn(
+          "[Game] blocked packet during pending captcha route={} op={} charId={} session={} account={}",
+          target.name(),
+          packet.opcodeHex(),
+          session.characterId(),
+          session.id(),
+          session.account());
+      return true;
+    }
+    return false;
+  }
+
   private boolean ensureActiveOwner(Session session, String routeName, Packet packet) {
     if (session != null
         && !session.isRevoked()
@@ -935,6 +952,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return !session.isRevoked();
     }
     if (blockDuringLoading(session, packet, target)) {
+      return true;
+    }
+    if (blockDuringPendingCaptcha(session, packet, target)) {
       return true;
     }
     ScenePolicy scenePolicy = OpcodeCatalog.scenePolicyFor(op, target.name());

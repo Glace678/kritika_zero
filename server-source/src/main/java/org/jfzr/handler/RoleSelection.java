@@ -194,6 +194,7 @@ final class RoleSelection {
         });
 
     sendSelectedRoleBurst(game, clientSession, observedOwner);
+    P12EventSessionService.resendPendingCaptchaIfAny(game.ctx, clientSession);
   }
 
   private static boolean rejectSuspendedCharacter(
