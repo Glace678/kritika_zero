@@ -11,6 +11,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.util.List;
 import org.jfzr.expansion.l022.L022AuthoritativeWeatherGateway;
 import org.jfzr.expansion.l022.L022SafeAlmanacGuard;
 import org.jfzr.feature.zenith.TownWeatherClockService;
@@ -24,6 +25,8 @@ public final class L022SecurityAndCalendarTest {
     verifyHistoricalLeapAndPostY2038Determinism();
     verifyAuthoritativeWeatherGatewayAntiSpoof();
     verifyUnknownZoneNormalizationPreventsKeywordInjection();
+    verifyRealTownWhitelistAndDungeonRejection();
+    verifyDaytimeAuroraNightGatePreventsExpLeak();
     System.out.println("[PASS] L022SecurityAndCalendarTest all assertions passed");
   }
 
@@ -213,6 +216,124 @@ public final class L022SecurityAndCalendarTest {
             && citadelBuff.expBonusRate() > baselineBuff.expBonusRate(),
         "白名单合法主城 sky_citadel 必须正常享有 1.20x 加成");
     System.out.println("[PASS] 未知城镇 1.00 归一化与关键词词元注入防护");
+  }
+
+  private static void verifyRealTownWhitelistAndDungeonRejection() {
+    Instant serverNow = Instant.parse("2026-12-30T12:00:00Z");
+    Clock fixedClock = Clock.fixed(serverNow, ZoneOffset.UTC);
+    var gateway = new L022AuthoritativeWeatherGateway(fixedClock);
+
+    String[][] validTownCases = {
+      {"Ep01Village01", "Ep01Village01", "Ep01Village01"},
+      {"  ep02village01  ", "Ep02Village01", "Ep02Village01"},
+      {"Ep03Village01", "ep03village01", "Ep03Village01"},
+      {"RgRd01_WaitingVillage", "RgRd01_WaitingVillage", "RgRd01_WaitingVillage"},
+      {"rgrd07_waitingvillage", "RgRd07_WaitingVillage", "RgRd07_WaitingVillage"},
+      {"Village01", "village01", "Village01"},
+      {"ep04village02", "Ep04Village02", "Ep04Village02"},
+      {"rgrd08_waitingvillage", "RgRd08_WaitingVillage", "RgRd08_WaitingVillage"}
+    };
+    for (String[] tc : validTownCases) {
+      Session session = new Session("l022-real-town", null, null);
+      session.currentStage(tc[0]);
+      var req =
+          new L022AuthoritativeWeatherGateway.ClientWeatherQueryReq(
+              serverNow.toEpochMilli(), tc[1], null);
+      var resp = gateway.handleClientWeatherQuery(session, req);
+      check(!resp.spoofDetected(), "真实主城/等待村正常查询不得误报 ZONE_MISMATCH: " + tc[0]);
+      check(tc[2].equals(resp.authoritativeZoneId()), "主城应规范化为标准大小写: " + tc[0]);
+      check(tc[2].equals(resp.zoneBuff().zoneId()), "增益响应主城 ID 必须与真实主城一致: " + tc[0]);
+    }
+    check(gateway.spoofAttemptCount() == 0L, "全部真实主城正常查询后 spoofAttemptCount 必须为 0");
+
+    verifyDungeonAndInjectionStillRejected(gateway, serverNow);
+    verifyCustomWhitelistRemainsStrict(fixedClock);
+    System.out.println("[PASS] 真实主城与等待村白名单零误报、副本伪造拦截及自定义白名单兼容");
+  }
+
+  private static void verifyDungeonAndInjectionStillRejected(
+      L022AuthoritativeWeatherGateway gateway, Instant serverNow) {
+    String[] forgedStages = {
+      "Ep01Stage01",
+      "RgRd01_Stage01",
+      "Ep01Village01/../sanctum",
+      "Ep01Village01' OR '1'='1",
+      "<script>Ep01Village01</script>"
+    };
+    long expectedSpoofs = gateway.spoofAttemptCount();
+    for (String stage : forgedStages) {
+      Session session = new Session("l022-dungeon", null, null);
+      session.currentStage(stage);
+      var req =
+          new L022AuthoritativeWeatherGateway.ClientWeatherQueryReq(
+              serverNow.toEpochMilli(), "Ep01Village01", null);
+      var resp = gateway.handleClientWeatherQuery(session, req);
+      expectedSpoofs++;
+      check(
+          L022AuthoritativeWeatherGateway.DEFAULT_SAFE_ZONE_ID.equals(resp.authoritativeZoneId()),
+          "副本/注入 Stage ID 必须降级为 town_default: " + stage);
+      check(
+          resp.spoofDetected() && "ZONE_MISMATCH".equals(resp.spoofReason()),
+          "在副本或注入 Stage 中伪造真实主城必须触发 ZONE_MISMATCH: " + stage);
+      check(
+          Double.compare(
+                  resp.appliedZoneMultiplier(),
+                  L022AuthoritativeWeatherGateway.DEFAULT_SAFE_MULTIPLIER)
+              == 0,
+          "副本/注入 Stage 不得获得稀有主城倍率: " + stage);
+    }
+    check(gateway.spoofAttemptCount() == expectedSpoofs, "副本伪造告警计数必须准确递增");
+  }
+
+  private static void verifyCustomWhitelistRemainsStrict(Clock fixedClock) {
+    var customGateway = new L022AuthoritativeWeatherGateway(fixedClock, List.of("custom_hub"));
+    Session allowed = new Session("l022-custom-ok", null, null);
+    allowed.currentStage("custom_hub");
+    check("custom_hub".equals(customGateway.resolveAuthoritativeZoneId(allowed)), "自定义白名单城镇必须放行");
+
+    Session blocked = new Session("l022-custom-deny", null, null);
+    blocked.currentStage("Ep01Village01");
+    check(
+        L022AuthoritativeWeatherGateway.DEFAULT_SAFE_ZONE_ID.equals(
+            customGateway.resolveAuthoritativeZoneId(blocked)),
+        "自定义白名单构造器不得越权放行未登记的默认城镇");
+  }
+
+  private static void verifyDaytimeAuroraNightGatePreventsExpLeak() {
+    Instant daytimeAurora = Instant.parse("2026-01-01T06:30:00Z");
+    Clock fixedClock = Clock.fixed(daytimeAurora, ZoneOffset.UTC);
+    var rawClock = new TownWeatherClockService(fixedClock);
+    var rawAtmo = rawClock.sampleAt(daytimeAurora.toEpochMilli());
+    var rawBuff = rawClock.queryZoneBuff("Ep01Village01", daytimeAurora.toEpochMilli());
+    check(
+        rawAtmo.weather() == TownWeatherClockService.Weather.AURORA
+            && Double.compare(rawBuff.expBonusRate(), 0.10) == 0,
+        "前置条件：原始时钟在 2026-01-01T06:30:00Z 白昼输出 AURORA 与 0.10 经验加成");
+
+    var gateway = new L022AuthoritativeWeatherGateway(fixedClock);
+    Session session = new Session("l022-day-aurora", null, null);
+    session.currentStage("Ep01Village01");
+    var req =
+        new L022AuthoritativeWeatherGateway.ClientWeatherQueryReq(
+            daytimeAurora.toEpochMilli(), "Ep01Village01", "AURORA");
+    var resp = gateway.handleClientWeatherQuery(session, req);
+    check(!resp.spoofDetected(), "真实主城 Ep01Village01 白昼正常查询不得误报伪造");
+    check(
+        resp.atmosphere().weather() == TownWeatherClockService.Weather.OVERCAST,
+        "白昼极光必须经天象历夜间门控降级为 OVERCAST，实际=" + resp.atmosphere().weather());
+    check(
+        resp.zoneBuff().weather() == TownWeatherClockService.Weather.OVERCAST,
+        "白昼增益天气必须同步降级为 OVERCAST，实际=" + resp.zoneBuff().weather());
+    check(
+        Double.compare(resp.zoneBuff().expBonusRate(), 0.03) == 0,
+        "白昼不得泄漏 0.10 极光经验加成，应为 OVERCAST 的 0.03，实际=" + resp.zoneBuff().expBonusRate());
+    check(
+        Double.compare(resp.appliedZoneMultiplier(), 1.00) == 0,
+        "白昼门控后普通主城倍率必须保持 1.00，实际=" + resp.appliedZoneMultiplier());
+
+    var directBuff = gateway.resolveAuthoritativeZoneBuff(session);
+    check(directBuff.equals(resp.zoneBuff()), "resolveAuthoritativeZoneBuff 必须与网关查询增益完全一致");
+    System.out.println("[PASS] 2026-01-01T06:30:00Z 白昼极光夜间门控阻断 10% 经验加成泄漏");
   }
 
   private static String exportToString(LocalDate date, int days) {
