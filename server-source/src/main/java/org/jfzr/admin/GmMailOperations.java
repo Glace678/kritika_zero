@@ -454,7 +454,11 @@ final class GmMailOperations {
 
   Map<String, Object> sendMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
-    long owner = number(args, "owner", 0, Integer.MAX_VALUE); // 0 = all active characters
+    long owner = requiredNumber(args, "owner", 0, Integer.MAX_VALUE); // 0 = all active characters
+    if (owner == 0) {
+      String confirm = args.get("confirm_broadcast");
+      check(confirm != null && "true".equals(confirm.strip()), "broadcast_confirmation_required");
+    }
     final String title = mailField(args, "title", "GM 发放奖励", 80, false);
     final String message = mailField(args, "message", "来自自建服管理员发放", 300, true);
     long gold = number(args, "gold", 0, 1_000_000_000L);
