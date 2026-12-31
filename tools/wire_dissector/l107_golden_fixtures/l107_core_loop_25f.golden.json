@@ -1,13 +1,14 @@
 {
   "schema": "l107-golden-manifest-v1",
   "fixture": "l107_core_loop_25f.jsonl",
-  "s2c_count": 18,
-  "session_sha256": "8b0979c3cc1e0d1ffb4f506da5f50dd3d2074a93c8575161e6cde5129a64ac8f",
+  "s2c_count": 20,
+  "session_sha256": "522d693a12769b8276b71400fe722bc3905e1a83f84eea5ccaa63cf5281cda62",
   "frames": [
     {
       "s2c_index": 1,
       "frame_index": 1,
       "role": "worldstatus",
+      "stream_hash": "0x55E0",
       "opcode": "0xFF6D",
       "opcode_name": "Apple::Protocol::FromServer::SessionSystem::WorldInfo",
       "body_len": 46,
@@ -18,31 +19,29 @@
       "s2c_index": 2,
       "frame_index": 2,
       "role": "gateway",
+      "stream_hash": "0x55E0",
       "opcode": "0x945D",
       "opcode_name": "Apple::Protocol::FromServer::SessionSystem::WhoAreYou",
       "body_len": 24,
-      "mask_ranges": [
-        [
-          14,
-          22
-        ]
-      ],
+      "mask_ranges": [],
       "sha256": "5985f4c037014ccf62c718d841a90822838511027e35338619536b1eb8d6b836"
     },
     {
       "s2c_index": 3,
       "frame_index": 4,
       "role": "gateway",
+      "stream_hash": "0x55E0",
       "opcode": "0x57B6",
       "opcode_name": "Apple::Protocol::FromServer::SessionSystem::LogOn",
-      "body_len": 48,
+      "body_len": 167,
       "mask_ranges": [],
-      "sha256": "597e6200db763086973b28fe0d9f73dd1a2ad9aa3ad3df31b987e3236f4ab41b"
+      "sha256": "c6d07abd56a9b31f73fcb5d4a98d4d096b63ef9fbdb48ef3b8c90c0304344444"
     },
     {
       "s2c_index": 4,
       "frame_index": 6,
       "role": "gateway",
+      "stream_hash": "0x55E0",
       "opcode": "0x7E0B",
       "opcode_name": "Apple::Protocol::FromServer::SessionSystem::ChannelList",
       "body_len": 48,
@@ -53,36 +52,29 @@
       "s2c_index": 5,
       "frame_index": 8,
       "role": "gateway",
+      "stream_hash": "0x55E0",
       "opcode": "0x706C",
       "opcode_name": "Apple::Protocol::FromServer::SessionSystem::AllowSwitchChannel",
-      "body_len": 124,
-      "mask_ranges": [
-        [
-          68,
-          -1
-        ]
-      ],
-      "sha256": "d5786f86158474588970cebda9cda3824d3ed7e436d8850e0ab4b11cd42a7a6e"
+      "body_len": 194,
+      "mask_ranges": [],
+      "sha256": "60c7d96b2e6ad2907d8697aa4aeefadc89b07c3dc546cb23b1fa0047c42b2fc4"
     },
     {
       "s2c_index": 6,
       "frame_index": 9,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0x945D",
       "opcode_name": "Apple::Protocol::FromServer::SessionSystem::WhoAreYou",
       "body_len": 24,
-      "mask_ranges": [
-        [
-          14,
-          22
-        ]
-      ],
+      "mask_ranges": [],
       "sha256": "81684d19287ad98dbb5c9d3fa8b60dfbcc57bf7d75aec26ffdeda910c26f2fa3"
     },
     {
       "s2c_index": 7,
       "frame_index": 11,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0xBF8A",
       "opcode_name": "Apple::Protocol::FromServer::SessionSystem::SwitchChannel",
       "body_len": 32,
@@ -93,6 +85,7 @@
       "s2c_index": 8,
       "frame_index": 13,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0xEF98",
       "opcode_name": "Apple::Protocol::FromServer::SessionSystem::RequestSecondPasswordState",
       "body_len": 2,
@@ -103,6 +96,7 @@
       "s2c_index": 9,
       "frame_index": 15,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0xB775",
       "opcode_name": "Apple::Protocol::FromServer::CashShopSystem::DirectPurchaseProductInfoListResult",
       "body_len": 4,
@@ -113,6 +107,7 @@
       "s2c_index": 10,
       "frame_index": 17,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0x906E",
       "opcode_name": "0x906E",
       "body_len": 44,
@@ -123,6 +118,7 @@
       "s2c_index": 11,
       "frame_index": 18,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0xF512",
       "opcode_name": "Apple::Protocol::FromServer::PlantSystem::SyncPlantInfos",
       "body_len": 8,
@@ -133,6 +129,7 @@
       "s2c_index": 12,
       "frame_index": 20,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0x3B88",
       "opcode_name": "0x3B88",
       "body_len": 28,
@@ -143,6 +140,7 @@
       "s2c_index": 13,
       "frame_index": 21,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0xDD48",
       "opcode_name": "0xDD48",
       "body_len": 12,
@@ -153,6 +151,7 @@
       "s2c_index": 14,
       "frame_index": 23,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0xA425",
       "opcode_name": "0xA425",
       "body_len": 32,
@@ -163,6 +162,7 @@
       "s2c_index": 15,
       "frame_index": 25,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0x1DD9",
       "opcode_name": "0x1DD9",
       "body_len": 54,
@@ -173,6 +173,7 @@
       "s2c_index": 16,
       "frame_index": 27,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0xDE1C",
       "opcode_name": "Apple::Protocol::FromServer::QuestSystem::AcceptQuestResult",
       "body_len": 39,
@@ -183,6 +184,7 @@
       "s2c_index": 17,
       "frame_index": 29,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0x4297",
       "opcode_name": "Apple::Protocol::FromServer::StageSystem::StartStage",
       "body_len": 50,
@@ -193,11 +195,34 @@
       "s2c_index": 18,
       "frame_index": 30,
       "role": "game",
+      "stream_hash": "0x55E0",
       "opcode": "0xF704",
       "opcode_name": "Apple::Protocol::FromServer::ActorSystem::CreatePopInfoNpc",
       "body_len": 36,
       "mask_ranges": [],
       "sha256": "3369697eb170d7b0d2ac7fd24a8ae0efd5c9d4e72fed536628b5a4aa4e00482a"
+    },
+    {
+      "s2c_index": 19,
+      "frame_index": 31,
+      "role": "game",
+      "stream_hash": "0x55E0",
+      "opcode": "0x0867",
+      "opcode_name": "Apple::Protocol::FromServer::SessionSystem::AccountOption",
+      "body_len": 155,
+      "mask_ranges": [],
+      "sha256": "b6a3be998881e4baf4aa56965676cb7967882cb6ae9b5f79032c44ebb2a8756f"
+    },
+    {
+      "s2c_index": 20,
+      "frame_index": 32,
+      "role": "game",
+      "stream_hash": "0x73DE",
+      "opcode": "0x0000",
+      "opcode_name": "0x0000",
+      "body_len": 48,
+      "mask_ranges": [],
+      "sha256": "30430340bed5491a565a13cfb32925bec999f5f113cc1b04d04670d1902d7d85"
     }
   ]
 }
