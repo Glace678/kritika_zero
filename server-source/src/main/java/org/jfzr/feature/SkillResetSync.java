@@ -109,6 +109,30 @@ final class SkillResetSync {
     ctx.sendPacket(clientSession, new Packet(0x3725, response));
   }
 
+  private static boolean isTownSafe(Session clientSession) {
+    if (!clientSession.villageEntry()) {
+      return false;
+    }
+    String runId = clientSession.dungeonRunId();
+    if (runId != null && !runId.isBlank()) {
+      return false;
+    }
+    var room = clientSession.stageRoom();
+    if (room == null) {
+      return true;
+    }
+    var combat = room.combat();
+    return combat == null
+        || (combat.playerSerial() <= 0 && combat.monsterSerials().isEmpty());
+  }
+
+  private static void resetSpecialAttackState(GameContext ctx, Session clientSession) {
+    P12WaveStateDao stateDao =
+        new P12WaveStateDao(ctx.database(), P12WaveRouter.batchEngineFor(ctx.database()));
+    SpecialAttackStateService.resetActiveSession(
+        stateDao, clientSession.characterId(), System.currentTimeMillis());
+  }
+
   static boolean handle(GameContext ctx, Session clientSession, Packet packet) {
     if (packet.opcode() != 0xBBC1 || clientSession.characterId() <= 0) {
       return false;
@@ -122,7 +146,7 @@ final class SkillResetSync {
     }
     Result result;
     try (var connection = ctx.database().open()) {
-      result = applyIfReset(connection, clientSession, input);
+      result = applyIfReset(connection, clientSession, input, true);
       if (result == null) {
         return false;
       }
@@ -139,12 +163,24 @@ final class SkillResetSync {
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Apply skill reset transaction", currentFailure);
     }
+    resetSpecialAttackState(ctx, clientSession);
     publishSkillReset(ctx, clientSession, result);
+    clientSession.actorStatusPublishedRevision(null);
+    ActorEquipmentStatusSync.publish(ctx, clientSession);
     return true;
   }
 
   /** Non-reset items fall through without competing for a writer. Recheck ownership after acquiring it. */
   static Result applyIfReset(Connection connection, Session owner, ConsumableUseCodec.Request input)
+      throws Exception {
+    return applyIfReset(connection, owner, input, false);
+  }
+
+  private static Result applyIfReset(
+      Connection connection,
+      Session owner,
+      ConsumableUseCodec.Request input,
+      boolean requireTownSafe)
       throws Exception {
     try (var item = connection.prepareStatement(INPUT)) {
       item.setLong(1, owner.characterId());
@@ -154,6 +190,9 @@ final class SkillResetSync {
         if (!initial.next()) {
           return null;
         }
+      }
+      if (requireTownSafe && !isTownSafe(owner)) {
+        throw new IllegalArgumentException("Skill reset is only allowed in town");
       }
       try (var transaction = new WriteTxn(connection)) {
         var result = reset(connection, item, owner, input);
