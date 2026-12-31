@@ -26,9 +26,11 @@ record GmOperationServices(Database db, SessionManager sessions, SqliteWriteBatc
         Object before, Object after, String rollbackToken) throws Exception;
   }
 
-  @FunctionalInterface
   interface DeniedAuditWriter {
     void record(AdminAuth.Login operator, String action, String target,
         Map<String, Object> before, Map<String, Object> after);
+
+    void recordCategorized(AdminAuth.Login operator, String action, String target,
+        String reasonCategory, Map<String, Object> before, Map<String, Object> after);
   }
 }

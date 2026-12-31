@@ -90,19 +90,13 @@ final class GmCharacterOperations {
           key);
       AdminAuth.Login auditActor =
           user != null ? user : new AdminAuth.Login(actor, role, "", now(), "unknown");
-      services.sql().write(
-          true,
-          connection -> {
-            GmDataOperations.ensureSchema(connection);
-            return services.audit().append(
-                connection,
-                auditActor,
-                "gm_denied",
-                key,
-                Map.of("key", key, "role", role.name()),
-                Map.of("action", "rates", "key", key, "reason", "super_admin_required"),
-                null);
-          });
+      services.deniedAudit().recordCategorized(
+          auditActor,
+          "gm_denied",
+          key,
+          "super_admin_required",
+          Map.of("key", key, "role", role.name()),
+          Map.of("action", "rates", "key", key, "reason", "super_admin_required"));
       throw new AdminAuth.Denied(403);
     }
     double value = Double.parseDouble(args.getOrDefault("value", "NaN"));

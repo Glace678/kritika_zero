@@ -60,6 +60,8 @@ public final class LiveGmOperator {
   private volatile Set<String> protectedBindHosts = defaultProtectedBindHosts();
   private final GmDataOperations.DeniedAuditThrottle enforcementDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle();
+  private final GmDataOperations.DeniedAuditThrottle gmActionDeniedThrottle =
+      new GmDataOperations.DeniedAuditThrottle(10, 60);
   private final GmDataOperations.DeniedAuditThrottle unauthWebDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle(3, 20);
   private final GmDataOperations.DeniedAuditThrottle authRbacDeniedThrottle =
@@ -189,9 +191,32 @@ public final class LiveGmOperator {
     this.auditCooldownNanos = Math.max(0L, auditCooldownNanos);
     this.adminAuth = adminAuth;
     setProtectedBindHosts(bindHost, adminHost);
+    var deniedAuditWriter =
+        new GmOperationServices.DeniedAuditWriter() {
+          @Override
+          public void record(
+              AdminAuth.Login operator,
+              String action,
+              String target,
+              Map<String, Object> before,
+              Map<String, Object> after) {
+            recordEnforcementDenial(operator, action, target, before, after);
+          }
+
+          @Override
+          public void recordCategorized(
+              AdminAuth.Login operator,
+              String action,
+              String target,
+              String reasonCategory,
+              Map<String, Object> before,
+              Map<String, Object> after) {
+            recordCategorizedDenial(operator, action, target, reasonCategory, before, after);
+          }
+        };
     var services = new GmOperationServices(db, sessions, sql, tuning, mailSeq,
         () -> noticeBroadcaster, () -> globalNoticeBroadcaster, AUDIT_SELECT,
-        LiveGmOperator::appendAudit, this::recordEnforcementDenial, sharedGuardian);
+        LiveGmOperator::appendAudit, deniedAuditWriter, sharedGuardian);
     this.characters = new GmCharacterOperations(services);
     this.mail = new GmMailOperations(services);
     this.community = new GmCommunityOperations(services);
@@ -510,6 +535,13 @@ public final class LiveGmOperator {
             connection ->
                 persistBanOrDeny(connection, user, targetType, targetValue, duration, finalReason));
     if (outcome.banId() < 0) {
+      recordCategorizedDenial(
+          user,
+          "ban_denied",
+          targetType + ":" + targetValue,
+          "protected_super_admin_target",
+          Map.of("active", 0),
+          Map.of("denied", true, "reason", "protected_super_admin_target"));
       throw new AdminAuth.Denied(403);
     }
     int kicked =
@@ -539,14 +571,6 @@ public final class LiveGmOperator {
     if (nonSuperAdmin
         && GmEnforcementGuards.isProtectedTarget(
             connection, sessions, adminAuth, targetType, targetValue)) {
-      appendAudit(
-          connection,
-          user,
-          "ban_denied",
-          targetType + ":" + targetValue,
-          Map.of("active", 0),
-          Map.of("denied", true, "reason", "protected_super_admin_target"),
-          null);
       return new BanOutcome(-1L, Set.of());
     }
     Set<String> protectedAccounts =
@@ -579,6 +603,52 @@ public final class LiveGmOperator {
     if (suppressed < 0L) {
       return;
     }
+    persistDeniedAudit(user, action, target, safeAction, safeTarget, before, after, suppressed);
+  }
+
+  private void recordCategorizedDenial(
+      AdminAuth.Login user,
+      String action,
+      String target,
+      String reasonCategory,
+      Map<String, Object> before,
+      Map<String, Object> after) {
+    String safeActor = GmDataOperations.sanitizeLabel(user == null ? "" : user.user(), 64);
+    if (safeActor.isEmpty()) {
+      safeActor = "unknown";
+    }
+    String safeAction = GmDataOperations.sanitizeLabel(action, 40);
+    String safeReason = GmDataOperations.sanitizeLabel(reasonCategory, 64);
+    if (safeReason.isEmpty()) {
+      safeReason = "denied";
+    }
+    String safeTarget = GmDataOperations.sanitizeLabel(target, 120);
+    String throttleKey = safeActor + ":" + safeAction + ":" + safeReason;
+    long suppressed = gmActionDeniedThrottle.acquire(throttleKey, System.nanoTime());
+    if (suppressed < 0L) {
+      log.warn(
+          "Throttled {} denied audit actor={} reason={} target={}",
+          safeAction,
+          safeActor,
+          safeReason,
+          safeTarget);
+      return;
+    }
+    AdminAuth.Login effectiveUser =
+        user != null ? user : new AdminAuth.Login(safeActor, AdminAuth.Role.VIEWER, "", now(), "unknown");
+    persistDeniedAudit(
+        effectiveUser, action, target, safeAction, safeTarget, before, after, suppressed);
+  }
+
+  private void persistDeniedAudit(
+      AdminAuth.Login user,
+      String action,
+      String target,
+      String safeAction,
+      String safeTarget,
+      Map<String, Object> before,
+      Map<String, Object> after,
+      long suppressed) {
     Map<String, Object> payload = new LinkedHashMap<>(after == null ? Map.of() : after);
     if (suppressed > 0L) {
       payload.put("suppressed", suppressed);
