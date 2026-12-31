@@ -60,6 +60,7 @@ public final class P12MinigameEventService {
   public static final long KEYPUSH_MAX_SCORE_PER_SECOND = 250L;
   public static final int BUILDING_MAX_STEP = 5;
   public static final int BUILDING_MAX_FLOOR = 10_000;
+  public static final int BUILDING_REWARD_MIN_FLOOR = 1;
 
   public static final int PAPER_AIRPLANE_DAILY_LIMIT = 5;
   public static final int KEYPUSH_DAILY_LIMIT = 5;
@@ -144,7 +145,7 @@ public final class P12MinigameEventService {
 
   private record ValueSyncOutcome(int value, List<InventorySlotSync> syncedSlots) {}
 
-  private record ClaimSync(boolean goldUpdated, List<FeatureDb.InventoryChange> items) {}
+  record ClaimSync(boolean goldUpdated, List<FeatureDb.InventoryChange> items) {}
 
   private static final class SchemaGate {
     private volatile boolean committed;
@@ -341,7 +342,12 @@ public final class P12MinigameEventService {
 
   public static void handleBuildingEventReward(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleBuildingEventReward(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleBuildingEventReward(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleBuildingEventReward(
@@ -349,12 +355,15 @@ public final class P12MinigameEventService {
       long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid building reward actor");
     int minFloor = parseOptionalInt(packet.body(), 0, BUILDING_MAX_FLOOR, "building reward");
-    requireEventActive(stateDao, EVENT_KEY_BUILDING, nowMillis);
+    long effectiveNowMillis = P12EventConfigStore.monotonicNowMillis(nowMillis);
+    requireEventActive(stateDao, EVENT_KEY_BUILDING, effectiveNowMillis);
     ensureSchemaCommitted(stateDao);
-    String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
+    String businessDay =
+        DailyGrants.businessDay(Instant.ofEpochMilli(effectiveNowMillis)).toString();
     ClaimSync sync = stateDao.runAtomic(
         true,
-        connection -> runBuildingRewardTx(connection, characterId, minFloor, businessDay, nowMillis));
+        connection ->
+            runBuildingRewardTx(connection, characterId, minFloor, businessDay, effectiveNowMillis));
     overrides.put("Result", 0);
     applyClaimSync(overrides, sync);
   }
@@ -555,18 +564,24 @@ public final class P12MinigameEventService {
     return new ClaimSync(true, items);
   }
 
-  private static ClaimSync runBuildingRewardTx(
+  static ClaimSync runBuildingRewardTx(
       Connection connection, int characterId, int minFloor, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_BUILDING, nowMillis);
+    String effectiveDay =
+        resolveEffectiveDay(connection, characterId, EVENT_KEY_BUILDING, businessDay);
     MinigameState building = selectState(connection, characterId, GAME_BUILDING);
     if (building == null || building.playCount() <= 0 || building.currentValue() <= 0) {
       throw new BusinessRejectionException("no completed building record");
     }
-    if (minFloor > 0 && building.currentValue() < minFloor) {
+    if (!effectiveDay.equals(building.lastPlayDate())
+        || currentDailyCount(connection, characterId, EVENT_KEY_BUILDING, effectiveDay) <= 0) {
+      throw new BusinessRejectionException("building daily participation required");
+    }
+    int requiredFloor = Math.max(BUILDING_REWARD_MIN_FLOOR, minFloor);
+    if (building.currentValue() < requiredFloor) {
       throw new BusinessRejectionException("building floor requirement not met");
     }
-    String effectiveDay =
-        resolveEffectiveDay(connection, characterId, EVENT_KEY_BUILDING, businessDay);
     insertRewardClaimInTx(
         connection, characterId, GAME_BUILDING, effectiveDay, building.currentValue(),
         REWARD_ITEM_BUILDING, 1, BUILDING_EVENT_BONUS_GOLD, nowMillis);

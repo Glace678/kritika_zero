@@ -47,6 +47,7 @@ public final class P12MinigameEventRegression {
   private static final int CHAR_KEYPUSH_DAY = 9009;
   private static final int CHAR_CHALLENGE = 9010;
   private static final int CHAR_TICKET_BUILD = 9011;
+  private static final int CHAR_BUILD_REWARD = 9012;
   private static final byte[] EMPTY = new byte[0];
   private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
   private static int assertions;
@@ -160,7 +161,7 @@ public final class P12MinigameEventRegression {
               + "(109001, 'MiniMain'), (109002, 'MiniBroke'), (109003, 'MiniLimit'), "
               + "(109004, 'MiniRace'), (109005, 'MiniClock'), (109006, 'MiniOverflow'), "
               + "(109007, 'MiniTicket'), (109008, 'MiniKeyGuard'), (109009, 'MiniKeyDay'), "
-              + "(109010, 'MiniChallenge'), (109011, 'MiniTicketBuild')");
+              + "(109010, 'MiniChallenge'), (109011, 'MiniTicketBuild'), (109012, 'MiniBuildReward')");
       st.execute(
           "INSERT INTO game_character(id, account_id, slot_index, name, level, gold) VALUES "
               + "(9001, 109001, 0, 'PilotMain', 60, 50000), "
@@ -173,7 +174,8 @@ public final class P12MinigameEventRegression {
               + "(9008, 109008, 0, 'PilotKeyGuard', 60, 50000), "
               + "(9009, 109009, 0, 'PilotKeyDay', 60, 50000), "
               + "(9010, 109010, 0, 'PilotChallenge', 60, 100000), "
-              + "(9011, 109011, 0, 'PilotTicketBuild', 60, 100000)");
+              + "(9011, 109011, 0, 'PilotTicketBuild', 60, 100000), "
+              + "(9012, 109012, 0, 'PilotBuildReward', 60, 100000)");
       st.execute(
           "CREATE TABLE IF NOT EXISTS character_inventory("
               + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
@@ -1480,6 +1482,138 @@ public final class P12MinigameEventRegression {
         "0x4B53 allows fresh session after previous timeout and settles 2000");
   }
 
+  private static int readRewardClaimCount(
+      Database database, int characterId, String gameType) throws Exception {
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM p12_minigame_reward_claim "
+                + "WHERE character_id = ? AND game_type = ?")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, gameType);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static boolean expectBuildingRewardRejected(
+      P12WaveStateDao dao, int characterId, byte[] body, long nowMillis) {
+    try {
+      P12MinigameEventService.handleBuildingEventReward(
+          dao,
+          characterId,
+          new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, body),
+          new LinkedHashMap<>(),
+          nowMillis);
+      return false;
+    } catch (BusinessRejectionException expected) {
+      return true;
+    }
+  }
+
+  private static void verifyBuildingRewardDailyParticipation(
+      Database database, P12WaveStateDao dao) throws Exception {
+    long day1 = ZonedDateTime.of(2026, 6, 20, 12, 0, 0, 0, SHANGHAI).toInstant().toEpochMilli();
+    long day2 = ZonedDateTime.of(2026, 6, 21, 12, 0, 0, 0, SHANGHAI).toInstant().toEpochMilli();
+    P12EventConfigStore.resetHighWaterForTesting();
+    try {
+      // 1. Day1 游玩 1 次盖大楼（1 层），同日发空包 0xBF01 正常领奖
+      P12MinigameEventService.handleBuilding(
+          dao, CHAR_BUILD_REWARD, new Packet(P12EventSessionService.OP_EVENT_BUILDING, EMPTY),
+          new LinkedHashMap<>(), day1);
+      long goldBeforeDay1Claim = readGold(database, CHAR_BUILD_REWARD);
+      Map<String, Object> day1Claim = new LinkedHashMap<>();
+      P12MinigameEventService.handleBuildingEventReward(
+          dao, CHAR_BUILD_REWARD,
+          new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY), day1Claim, day1 + 1_000L);
+      check(intField(day1Claim, "Result") == 0, "Day1 游玩后 0xBF01 领奖成功");
+      check(
+          readGold(database, CHAR_BUILD_REWARD)
+              == goldBeforeDay1Claim + P12MinigameEventService.BUILDING_EVENT_BONUS_GOLD,
+          "Day1 0xBF01 发放 700 金币");
+      check(
+          readRewardClaimCount(database, CHAR_BUILD_REWARD, P12MinigameEventService.GAME_BUILDING) == 1,
+          "Day1 0xBF01 写入 1 条领奖记录");
+
+      // 2. Day2 未游玩直接发空包 0xBF01 必须被拒（PROBE-5 防刷回归）
+      long goldBeforeDay2Empty = readGold(database, CHAR_BUILD_REWARD);
+      check(
+          expectBuildingRewardRejected(dao, CHAR_BUILD_REWARD, EMPTY, day2),
+          "Day1 游玩后 Day2 未游玩发空包 0xBF01 被拒");
+      check(readGold(database, CHAR_BUILD_REWARD) == goldBeforeDay2Empty, "Day2 空包被拒不发放金币");
+      check(
+          readRewardClaimCount(database, CHAR_BUILD_REWARD, P12MinigameEventService.GAME_BUILDING) == 1,
+          "Day2 空包被拒不写入领奖记录");
+
+      // 3. Day2 实际游玩后 0xBF01 正常领奖；超过当前楼层的门槛仍被拒
+      P12MinigameEventService.handleBuilding(
+          dao, CHAR_BUILD_REWARD, new Packet(P12EventSessionService.OP_EVENT_BUILDING, EMPTY),
+          new LinkedHashMap<>(), day2 + 1_000L);
+      check(
+          expectBuildingRewardRejected(dao, CHAR_BUILD_REWARD, u32Body(5), day2 + 2_000L),
+          "Day2 楼层不足时 0xBF01 被拒");
+      long goldBeforeDay2Claim = readGold(database, CHAR_BUILD_REWARD);
+      Map<String, Object> day2Claim = new LinkedHashMap<>();
+      P12MinigameEventService.handleBuildingEventReward(
+          dao, CHAR_BUILD_REWARD,
+          new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY), day2Claim, day2 + 3_000L);
+      check(intField(day2Claim, "Result") == 0, "Day2 游玩后 0xBF01 正常领奖");
+      check(
+          readGold(database, CHAR_BUILD_REWARD)
+              == goldBeforeDay2Claim + P12MinigameEventService.BUILDING_EVENT_BONUS_GOLD,
+          "Day2 0xBF01 发放 700 金币");
+      check(
+          readRewardClaimCount(database, CHAR_BUILD_REWARD, P12MinigameEventService.GAME_BUILDING) == 2,
+          "Day2 0xBF01 累计 2 条领奖记录");
+    } finally {
+      P12EventConfigStore.resetHighWaterForTesting();
+    }
+  }
+
+  private static void verifyBuildingRewardClockRollbackAndInTxGate(
+      Database database, P12WaveStateDao dao) throws Exception {
+    long day3 = ZonedDateTime.of(2026, 6, 22, 12, 0, 0, 0, SHANGHAI).toInstant().toEpochMilli();
+    P12EventConfigStore.resetHighWaterForTesting();
+    try {
+      // 1. 活动过期后时钟回拨被拒（依赖 monotonicNowMillis 高水位）
+      P12EventConfigStore.configureWindow(
+          dao, P12MinigameEventService.EVENT_KEY_BUILDING, true, day3 - 60_000L, day3 + 60_000L);
+      P12MinigameEventService.handleBuilding(
+          dao, CHAR_BUILD_REWARD, new Packet(P12EventSessionService.OP_EVENT_BUILDING, EMPTY),
+          new LinkedHashMap<>(), day3);
+      long goldBeforeRollback = readGold(database, CHAR_BUILD_REWARD);
+      check(
+          expectBuildingRewardRejected(dao, CHAR_BUILD_REWARD, EMPTY, day3 + 120_000L),
+          "活动过期后 0xBF01 被拒并推进单调高水位");
+      check(
+          expectBuildingRewardRejected(dao, CHAR_BUILD_REWARD, EMPTY, day3 + 10_000L),
+          "活动过期后时钟回拨至窗口内调用 0xBF01 仍被拒");
+      check(readGold(database, CHAR_BUILD_REWARD) == goldBeforeRollback, "时钟回拨被拒不发放金币");
+
+      // 2. 事务内活动窗口关闭 fail-closed（模拟预检通过后写事务前窗口关闭的 TOCTOU）
+      P12EventConfigStore.configureWindow(
+          dao, P12MinigameEventService.EVENT_KEY_BUILDING, false, 0L, 0L);
+      long goldBeforeInTx = readGold(database, CHAR_BUILD_REWARD);
+      boolean inTxRejected = false;
+      try {
+        dao.runAtomic(
+            true,
+            conn -> P12MinigameEventService.runBuildingRewardTx(
+                conn, CHAR_BUILD_REWARD, 0, "2026-06-22", day3 + 1_000L));
+      } catch (BusinessRejectionException expected) {
+        inTxRejected = true;
+      }
+      check(inTxRejected, "事务内活动窗口关闭时 runBuildingRewardTx 必须 fail-closed 拒绝");
+      check(readGold(database, CHAR_BUILD_REWARD) == goldBeforeInTx, "事务内窗口关闭拒绝不发放金币");
+      check(
+          readRewardClaimCount(database, CHAR_BUILD_REWARD, P12MinigameEventService.GAME_BUILDING) == 2,
+          "事务内窗口关闭拒绝不写入领奖记录");
+    } finally {
+      P12EventConfigStore.resetHighWaterForTesting();
+      enableAllMinigameEvents(dao);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-minigame-");
     Path dbPath = tempDir.resolve("minigame.db");
@@ -1503,6 +1637,8 @@ public final class P12MinigameEventRegression {
           verifyKeypushStartQuotaAndCrossDaySettlement(database, dao);
           verifyAtomicRollbackAndOverflow(database, dao);
           verifyBuildingPerFloorTickets(database, dao);
+          verifyBuildingRewardDailyParticipation(database, dao);
+          verifyBuildingRewardClockRollbackAndInTxGate(database, dao);
 
           SqliteWriteBatchEngine engine = P12WaveRouter.batchEngineFor(database);
           check(engine != null && engine.errors() == 0L, "shared batch engine has 0 WAL errors");
