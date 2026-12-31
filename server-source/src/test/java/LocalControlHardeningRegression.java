@@ -11,6 +11,7 @@ import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.text.MessageFormat;
@@ -41,6 +42,8 @@ public final class LocalControlHardeningRegression {
       verifyCloseSkipsOversizedStateFileWithoutOom(tempDir);
       verifyCloseSkipsSymlinkStateFileWithoutDeletingTarget(tempDir);
       verifyCloseSkipsFifoStateFileWithoutBlocking(tempDir);
+      verifyCloseDoesNotDeleteReplacedLockFile(tempDir);
+      verifyCloseSkipsSymlinkLockFileWithoutDeletingTarget(tempDir);
       System.out.println("PASS LocalControlHardeningRegression");
     } finally {
       deleteRecursively(tempDir);
@@ -329,6 +332,87 @@ public final class LocalControlHardeningRegression {
     }
     if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
       throw new AssertionError("Lock file should be cleaned up after skipping FIFO state file");
+    }
+  }
+
+  private static void verifyCloseDoesNotDeleteReplacedLockFile(Path root) throws Exception {
+    if (!POSIX) {
+      return;
+    }
+    Path state = root.resolve("replaced-lock").resolve("control.json");
+    Path lockPath = state.resolveSibling(state.getFileName() + ".lock");
+    var oldControl = newLocalControl(state, () -> {});
+    Object oldKey =
+        Files.readAttributes(lockPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)
+            .fileKey();
+
+    // Simulate the directory entry being unlinked and recreated by a newer instance.
+    Files.delete(lockPath);
+    try (var newControl = newLocalControl(state, () -> {})) {
+      Object newKey =
+          Files.readAttributes(lockPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)
+              .fileKey();
+      if (newKey == null || newKey.equals(oldKey)) {
+        throw new AssertionError("Expected a distinct inode for the replacement lock file");
+      }
+      ControlEndpoint newEndpoint = readEndpoint(state);
+
+      // Closing the old instance must not delete the new instance's lock file or state file.
+      oldControl.close();
+
+      if (!Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+        throw new AssertionError("Old close() deleted replacement lock file: " + lockPath);
+      }
+      Object afterOldCloseKey =
+          Files.readAttributes(lockPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS)
+              .fileKey();
+      if (!newKey.equals(afterOldCloseKey)) {
+        throw new AssertionError("Replacement lock file identity changed after old close()");
+      }
+      if (!Files.exists(state, LinkOption.NOFOLLOW_LINKS)) {
+        throw new AssertionError("Old close() deleted replacement state file: " + state);
+      }
+
+      // The new instance must remain healthy and continue enforcing single-instance exclusion.
+      String pingReply = send(newEndpoint.port(), "PING " + newEndpoint.token() + "\n");
+      if (!newEndpoint.expectedOk().equals(pingReply)) {
+        throw new AssertionError("New instance PING failed after old close(): " + pingReply);
+      }
+      assertConstructionFailsWithIOException(state, "contending instance while new lock is held");
+    }
+
+    if (Files.exists(state, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("New instance state file remained after new close()");
+    }
+    if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("New instance lock file remained after new close()");
+    }
+  }
+
+  private static void verifyCloseSkipsSymlinkLockFileWithoutDeletingTarget(Path root)
+      throws Exception {
+    if (!POSIX) {
+      return;
+    }
+    Path state = root.resolve("symlink-close-lock").resolve("control.json");
+    Path lockPath = state.resolveSibling(state.getFileName() + ".lock");
+    Path victim = root.resolve("victim-lock-target.txt");
+    Files.writeString(victim, "preserve-lock-target", StandardCharsets.UTF_8);
+
+    var control = newLocalControl(state, () -> {});
+    Files.delete(lockPath);
+    Files.createSymbolicLink(lockPath, victim);
+
+    control.close();
+
+    if (!Files.exists(victim, LinkOption.NOFOLLOW_LINKS)) {
+      throw new AssertionError("Symlink lock target victim file must not be deleted");
+    }
+    if (!Files.isSymbolicLink(lockPath)) {
+      throw new AssertionError("Symlink lock file should have been skipped on close()");
+    }
+    if (!"preserve-lock-target".equals(Files.readString(victim, StandardCharsets.UTF_8))) {
+      throw new AssertionError("Symlink lock target victim content was modified");
     }
   }
 
