@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -71,6 +72,11 @@ public final class DailyGrants {
     return ZonedDateTime.now(ZONE).toLocalDateTime();
   }
 
+  static LocalDateTime now(Clock clock) {
+    Clock effectiveClock = clock == null ? Clock.systemUTC() : clock;
+    return LocalDateTime.ofInstant(effectiveClock.instant(), ZONE);
+  }
+
   public static LocalDate businessDay(LocalDateTime stamp) {
     LocalDate date = stamp.toLocalDate();
     return stamp.toLocalTime().isBefore(CUT) ? date.minusDays(1) : date;
@@ -126,7 +132,20 @@ public final class DailyGrants {
       FeatureDb db,
       long owner,
       long role) {
-    LocalDateTime stamp = now();
+    return onLogin(ctx, session, service, db, owner, role, Clock.systemUTC(), true);
+  }
+
+  static long onLogin(
+      GameContext ctx,
+      Session session,
+      FeatureService service,
+      FeatureDb db,
+      long owner,
+      long role,
+      Clock clock,
+      boolean pushAchievement) {
+    Clock effectiveClock = clock == null ? Clock.systemUTC() : clock;
+    LocalDateTime stamp = now(effectiveClock);
     try {
       long account = owner > 0 ? owner : db.accountIdOf(role);
       if (account > 0) {
@@ -141,10 +160,10 @@ public final class DailyGrants {
     }
 
     long revived = db.dailyRevival(role, stamp);
-    ensurePeriodicMissionsOnLogin(ctx, role);
-    if (ctx != null && session != null) {
+    ensurePeriodicMissionsOnLogin(ctx, role, effectiveClock);
+    if (pushAchievement && ctx != null && session != null) {
       try {
-        DailyMissionSync.pushAchievement(ctx, session, role);
+        DailyMissionSync.pushAchievement(ctx, session, role, effectiveClock);
       } catch (Exception ex) {
         log.warn("[daily] login achievement push failed role={}", role, ex);
       }
@@ -152,12 +171,12 @@ public final class DailyGrants {
     return revived;
   }
 
-  private static void ensurePeriodicMissionsOnLogin(GameContext ctx, long role) {
+  private static void ensurePeriodicMissionsOnLogin(GameContext ctx, long role, Clock clock) {
     if (ctx == null || ctx.database() == null || !ctx.database().solo().enabled()) {
       return;
     }
     try {
-      DailyMissionService missions = DailyMissionSync.forStageSettlement(ctx);
+      DailyMissionService missions = DailyMissionSync.forStageSettlement(ctx, clock);
       if (missions != null) {
         missions.ensurePeriodicActive(role);
       }
