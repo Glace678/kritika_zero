@@ -38,7 +38,8 @@ public final class PvpReturnRoomGuardAndResetRegression {
       verifyRankedRoomReturnBlocked(db, dao);
       verifyTournamentRoomsReturnBlocked(db, dao);
       verifyCustomRoomAtomicResetAndMvpIsolation(db, dao);
-      System.out.println("PASS: PvpReturnRoomGuardAndResetRegression (ranked/tournament guards, custom reset, MVP isolation)");
+      verifySpectatorAndMemberConflictReturnBlocked(db, dao);
+      System.out.println("PASS: PvpReturnRoomGuardAndResetRegression (ranked/tournament/spectator/conflict guards, idempotency, custom reset, MVP isolation)");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       db.close();
@@ -56,7 +57,8 @@ public final class PvpReturnRoomGuardAndResetRegression {
       st.execute("INSERT INTO game_character(id, account_id, class_type) VALUES "
           + "(7101, 71010, 1), (7102, 71020, 2), "
           + "(7201, 72010, 3), (7202, 72020, 4), (7203, 72030, 5), (7204, 72040, 6), "
-          + "(7301, 73010, 7), (7302, 73020, 8)");
+          + "(7301, 73010, 7), (7302, 73020, 8), "
+          + "(7401, 74010, 1), (7402, 74020, 2), (7403, 74030, 3)");
     }
   }
 
@@ -82,18 +84,36 @@ public final class PvpReturnRoomGuardAndResetRegression {
 
     Map<String, Object> retAlpha = invokeReturnRoom(dao, alpha);
     Map<String, Object> retBeta = invokeReturnRoom(dao, beta);
-    check(((Number) retAlpha.get("Result")).intValue() != 0, "排位房主回房应返回非零错误码: " + retAlpha);
-    check(((Number) retBeta.get("Result")).intValue() != 0, "排位房客回房应返回非零错误码: " + retBeta);
+    check(((Number) retAlpha.get("Result")).intValue() == 1, "排位房主回房应返回 Result=1: " + retAlpha);
+    check(((Number) retBeta.get("Result")).intValue() == 1, "排位房客回房应返回 Result=1: " + retBeta);
     dispatchRaw(db, alpha, PvpMatchService.OP_RETURN_ROOM, EMPTY);
     check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
         "排位房被拒回房后状态应保持 SETTLED");
     check(!PvpMatchService.startRoom(dao, 7101).started(), "排位房结算后禁止再次 startRoom");
+    dispatchRaw(db, beta, PvpMatchService.OP_GIVE_UP, EMPTY);
     check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 1,
         "排位房历史战绩应保持 1 条");
     int ratingAfterReject = queryInt(db,
         "SELECT rating FROM pvp_player_rating WHERE character_id=? ORDER BY season_id DESC LIMIT 1",
         7101);
     check(ratingAfterReject == ratingAfter1, "排位房被拒后积分不得二次刷分");
+
+    // 纵深幂等验证：手工改回 PLAYING 后再次调用 settleMatch，不得二次写入历史或变化 Glicko-2 评分
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "UPDATE pvp_room SET state='PLAYING', is_playing=1 WHERE room_serial=?")) {
+      ps.setInt(1, room);
+      ps.executeUpdate();
+    }
+    var dupRanked = PvpMatchService.settleMatch(dao, room, 7101, 7102, false, now + 5_000L);
+    check(dupRanked.matchId() == 0L, "已结算排位房纵深防重应返回 matchId=0");
+    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "纵深防重后排位房应恢复 SETTLED");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 1,
+        "纵深防重后排位历史应保持 1 条");
+    check(queryInt(db,
+        "SELECT rating FROM pvp_player_rating WHERE character_id=? ORDER BY season_id DESC LIMIT 1",
+        7101) == ratingAfter1, "纵深防重后排位积分不得二次累加");
   }
 
   private static void verifyTournamentRoomsReturnBlocked(Database db, P12WaveStateDao dao)
@@ -106,7 +126,12 @@ public final class PvpReturnRoomGuardAndResetRegression {
     check(PvpMatchService.applyTournament(dao, 1, 7204, "TournD").success(), "TournD 报名锦标赛");
 
     int prelimRoom1 = runPrelimMatch(dao, 7201, "TournA", 7202, "TournB", now);
+    int prelimWinsBefore = queryInt(db,
+        "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=1 AND character_id=?", 7201);
     assertRoomReturnBlocked(db, dao, prelimRoom1, 7201, "TournA", "锦标赛预选房");
+    check(queryInt(db,
+        "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=1 AND character_id=?", 7201)
+        == prelimWinsBefore, "预选房回房被拒后 prelim_wins 不得增长");
 
     int prelimRoom2 = runPrelimMatch(dao, 7203, "TournC", 7204, "TournD", now + 1_000L);
     assertRoomReturnBlocked(db, dao, prelimRoom2, 7203, "TournC", "锦标赛预选房2");
@@ -116,7 +141,52 @@ public final class PvpReturnRoomGuardAndResetRegression {
     check(join1.success() && join2.success() && join2.room() != null, "锦标赛决赛房应创建并开战");
     int finalsRoom = join2.room().roomSerial();
     PvpMatchService.settleMatch(dao, finalsRoom, 7201, 7203, false, now + 2_000L);
+    int finalsRedWins = queryInt(db,
+        "SELECT red_wins FROM pvp_tournament_match WHERE room_serial=?", finalsRoom);
+    int finalsBlueWins = queryInt(db,
+        "SELECT blue_wins FROM pvp_tournament_match WHERE room_serial=?", finalsRoom);
     assertRoomReturnBlocked(db, dao, finalsRoom, 7201, "TournA", "锦标赛决赛房");
+    check(queryInt(db, "SELECT red_wins FROM pvp_tournament_match WHERE room_serial=?", finalsRoom)
+        == finalsRedWins
+        && queryInt(db, "SELECT blue_wins FROM pvp_tournament_match WHERE room_serial=?", finalsRoom)
+        == finalsBlueWins, "决赛房回房被拒后 red_wins/blue_wins 不得增长");
+
+    // 纵深幂等验证 1：手工将决赛房改回 PLAYING 后再次 settleMatch，history 与 tournament_match 均不二次累加
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "UPDATE pvp_room SET state='PLAYING', is_playing=1 WHERE room_serial=?")) {
+      ps.setInt(1, finalsRoom);
+      ps.executeUpdate();
+    }
+    var dupFinals = PvpMatchService.settleMatch(dao, finalsRoom, 7201, 7203, false, now + 3_000L);
+    check(dupFinals.matchId() == 0L, "已结算决赛房纵深防重应返回 matchId=0");
+    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", finalsRoom)),
+        "纵深防重后决赛房应恢复 SETTLED");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", finalsRoom) == 1,
+        "纵深防重后决赛历史应保持 1 条");
+    check(queryInt(db, "SELECT red_wins FROM pvp_tournament_match WHERE room_serial=?", finalsRoom)
+        == finalsRedWins
+        && queryInt(db, "SELECT blue_wins FROM pvp_tournament_match WHERE room_serial=?", finalsRoom)
+        == finalsBlueWins, "纵深防重后决赛 red_wins/blue_wins 不得二次累加");
+
+    // 纵深幂等验证 2：即使脏数据缺失 history 行，applyFinalsSettlement 的 state<>'SETTLED' 守卫仍阻止二次累加
+    try (Connection conn = db.open()) {
+      try (PreparedStatement del = conn.prepareStatement(
+          "DELETE FROM pvp_match_history WHERE room_serial=?")) {
+        del.setInt(1, finalsRoom);
+        del.executeUpdate();
+      }
+      try (PreparedStatement up = conn.prepareStatement(
+          "UPDATE pvp_room SET state='PLAYING', is_playing=1 WHERE room_serial=?")) {
+        up.setInt(1, finalsRoom);
+        up.executeUpdate();
+      }
+    }
+    PvpMatchService.settleMatch(dao, finalsRoom, 7201, 7203, false, now + 4_000L);
+    check(queryInt(db, "SELECT red_wins FROM pvp_tournament_match WHERE room_serial=?", finalsRoom)
+        == finalsRedWins
+        && queryInt(db, "SELECT blue_wins FROM pvp_tournament_match WHERE room_serial=?", finalsRoom)
+        == finalsBlueWins, "applyFinalsSettlement state<>'SETTLED' 守卫必须阻止重复累加胜场");
   }
 
   private static int runPrelimMatch(
@@ -134,10 +204,51 @@ public final class PvpReturnRoomGuardAndResetRegression {
     check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
         label + "结算后应为 SETTLED");
     Map<String, Object> reply = invokeReturnRoom(dao, makeSession(actorId, actorName));
-    check(((Number) reply.get("Result")).intValue() != 0, label + "调用 OP_RETURN_ROOM 必须返回错误码: " + reply);
+    check(((Number) reply.get("Result")).intValue() == 1, label + "调用 OP_RETURN_ROOM 必须返回 Result=1: " + reply);
     check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
         label + "回房被拒后必须保持 SETTLED");
     check(!PvpMatchService.startRoom(dao, actorId).started(), label + "结算后禁止再次 startRoom");
+  }
+
+  private static void verifySpectatorAndMemberConflictReturnBlocked(
+      Database db, P12WaveStateDao dao) throws Exception {
+    Session p1 = makeSession(7401, "ConfA");
+    Session p2 = makeSession(7402, "ConfB");
+    Session spec = makeSession(7403, "ConfSpec");
+    int room = PvpMatchService.createRoom(dao, 7401, "ConfA", "SpecConflictRoom", "CUSTOM", "Arena01", 2, 1, false);
+    check(room > 0, "自定义冲突测试房创建成功");
+    check(PvpMatchService.joinRoom(dao, room, 7402, "ConfB", 2), "ConfB 加入自定义房");
+    dispatchRaw(db, p2, PvpMatchService.OP_READY, EMPTY);
+    Map<String, Object> start = dispatchDecoded(db, p1, PvpMatchService.OP_START_PVP);
+    check(((Number) start.get("Result")).intValue() == 0, "自定义冲突测试房开战成功");
+    try (Connection conn = db.open()) {
+      PvpMatchStore.upsertRoomMember(conn, room, 7403, "ConfSpec", 0, 0, false, 1, System.currentTimeMillis());
+    }
+    PvpMatchService.settleMatch(dao, room, 7401, 7402, false);
+    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "自定义冲突测试房结算为 SETTLED");
+
+    Map<String, Object> specRet = invokeReturnRoom(dao, spec);
+    check(((Number) specRet.get("Result")).intValue() == 1, "观战者 OP_RETURN_ROOM 应返回 Result=1: " + specRet);
+    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "观战者被拒后房间保持 SETTLED");
+
+    int otherRoom = PvpMatchService.createRoom(dao, 7402, "ConfB", "OtherActiveRoom", "CUSTOM", "Arena01", 2, 1, false);
+    check(otherRoom > 0 && otherRoom != room, "ConfB 创建其他活跃房成功");
+    Map<String, Object> activeConflict = invokeReturnRoom(dao, p1);
+    check(((Number) activeConflict.get("Result")).intValue() == 1,
+        "参战成员处于其他活跃房时 OP_RETURN_ROOM 应返回 Result=1: " + activeConflict);
+    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "活跃房冲突被拒后原房保持 SETTLED");
+
+    PvpMatchService.onDisconnect(dao, 7402);
+    var queued = PvpMatchService.enqueue(dao, 7402, "ConfB", "RANKED_1V1");
+    check(!queued.matched() && "QUEUED".equals(queued.status()), "ConfB 进入排位队列成功");
+    Map<String, Object> queueConflict = invokeReturnRoom(dao, p1);
+    check(((Number) queueConflict.get("Result")).intValue() == 1,
+        "参战成员处于排位队列时 OP_RETURN_ROOM 应返回 Result=1: " + queueConflict);
+    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+        "队列冲突被拒后原房保持 SETTLED");
   }
 
   private static void verifyCustomRoomAtomicResetAndMvpIsolation(Database db, P12WaveStateDao dao)
