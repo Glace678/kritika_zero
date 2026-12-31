@@ -2318,7 +2318,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       check(
           pushEvents.contains("202:" + P12FriendMentorService.S2C_OPPONENT_MENTORING_BREAK_DENIED),
           "BreakMentorAgreeRequest deny triggers OpponentMentoringBreakDenied push hook");
-      // Re-negotiate -> opponent agrees -> BROKEN with no penalty
+      // Re-negotiate -> opponent agrees -> BROKEN with no penalty and 24h unbind cooldown
       decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, negotiateBreak, true);
       callFriendSystem(
           dao, master, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(1).toByteArray(), true);
@@ -2329,33 +2329,43 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (201,202)") == 0L,
           "negotiated break incurs no penalty");
 
-      // Re-register & re-bind, then force break -> writes p12_mentor_penalty and blocks during cooldown
-      long regId2 =
-          ((Number) decodeFriendReply(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, true).get("OidRegist"))
-              .longValue();
-      long binding2 =
-          ((Number) decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), true).get("OidApply"))
-              .longValue();
-      callFriendSystem(dao, master, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(binding2).u8(1).toByteArray(), true);
+      // Advance clock past 24h unbind cooldown before re-binding to verify force break
+      Clock originalClock = P12FriendMentorService.clock;
+      P12FriendMentorService.clock =
+          Clock.offset(
+              originalClock,
+              java.time.Duration.ofSeconds(P12FriendMentorService.UNBIND_COOLDOWN_SECONDS + 1L));
+      try {
+        // Re-register & re-bind, then force break -> writes p12_mentor_penalty and blocks during cooldown
+        long regId2 =
+            ((Number) decodeFriendReply(dao, master, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, true).get("OidRegist"))
+                .longValue();
+        long binding2 =
+            ((Number) decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), true).get("OidApply"))
+                .longValue();
+        callFriendSystem(dao, master, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(binding2).u8(1).toByteArray(), true);
 
-      byte[] forceBreak =
-          new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_FORCE).u64(binding2).toByteArray();
-      Map<String, Object> forceResp =
-          decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, forceBreak, true);
-      check(
-          ((Number) forceResp.get("RequestType")).intValue() == P12FriendMentorService.BREAK_REQUEST_FORCE
-              && ((Number) forceResp.get("PenaltyExpireTime")).longValue() > 0L,
-          "force BreakMentor returns RequestType=2 and non-zero PenaltyExpireTime");
-      check(
-          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", binding2)),
-          "force BreakMentor sets binding to BROKEN");
-      check(
-          scalar(db, "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=202") > Instant.now().getEpochSecond(),
-          "force BreakMentor persisted active penalty cooldown");
-      // During penalty cooldown, pupil1 cannot register or apply
-      callFriendSystem(dao, pupil1, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, false);
-      callFriendSystem(
-          dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), false);
+        byte[] forceBreak =
+            new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_FORCE).u64(binding2).toByteArray();
+        Map<String, Object> forceResp =
+            decodeFriendReply(dao, pupil1, P12FriendMentorService.OP_BREAK_MENTOR, forceBreak, true);
+        check(
+            ((Number) forceResp.get("RequestType")).intValue() == P12FriendMentorService.BREAK_REQUEST_FORCE
+                && ((Number) forceResp.get("PenaltyExpireTime")).longValue() > 0L,
+            "force BreakMentor returns RequestType=2 and non-zero PenaltyExpireTime");
+        check(
+            "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", binding2)),
+            "force BreakMentor sets binding to BROKEN");
+        check(
+            scalar(db, "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=202") > Instant.now().getEpochSecond(),
+            "force BreakMentor persisted active penalty cooldown");
+        // During penalty cooldown, pupil1 cannot register or apply
+        callFriendSystem(dao, pupil1, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, false);
+        callFriendSystem(
+            dao, pupil1, P12FriendMentorService.OP_APPLY_MENTOR, new PacketWriter().u64(regId2).u64(201L).toByteArray(), false);
+      } finally {
+        P12FriendMentorService.clock = originalClock;
+      }
     } finally {
       P12FriendMentorService.setPushHook(null);
     }

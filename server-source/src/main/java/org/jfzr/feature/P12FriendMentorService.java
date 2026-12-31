@@ -550,20 +550,8 @@ public final class P12FriendMentorService {
                       target.bindingId());
               SocialBody.require(updated == 1, "active_binding_not_found");
               long penaltyExpireAt = now + FORCE_BREAK_PENALTY_SECONDS;
-              exec(
-                  conn,
-                  "INSERT INTO p12_mentor_penalty(character_id,penalty_expire_at,reason,updated_at) "
-                      + "VALUES(?,?,?,?) "
-                      + "ON CONFLICT(character_id) DO UPDATE SET "
-                      + "penalty_expire_at=excluded.penalty_expire_at,"
-                      + "reason=excluded.reason,updated_at=excluded.updated_at",
-                  oid,
-                  penaltyExpireAt,
-                  "FORCE_BREAK",
-                  now);
-              long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
-              recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
-              recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
+              recordBreakPenalty(conn, oid, penaltyExpireAt, "FORCE_BREAK", now);
+              recordPairUnbindCooldown(conn, target.mentorId(), target.apprenticeId(), now);
               return toAppleMicros(penaltyExpireAt);
             });
     overrides.put("RequestType", requestType);
@@ -600,6 +588,7 @@ public final class P12FriendMentorService {
                         now,
                         bindingId);
                 SocialBody.require(updated == 1, "active_binding_not_found");
+                recordPairUnbindCooldown(conn, target.mentorId(), target.apprenticeId(), now);
                 return 0L;
               }
               int updated =
@@ -880,6 +869,13 @@ public final class P12FriendMentorService {
     }
   }
 
+  private static void recordPairUnbindCooldown(
+      Connection conn, long mentorId, long apprenticeId, long now) throws SQLException {
+    long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
+    recordUnbindCooldown(conn, mentorId, cooldownUntil);
+    recordUnbindCooldown(conn, apprenticeId, cooldownUntil);
+  }
+
   private static void recordUnbindCooldown(Connection conn, long characterId, long cooldownUntil)
       throws SQLException {
     exec(
@@ -888,6 +884,103 @@ public final class P12FriendMentorService {
             + "ON CONFLICT(character_id) DO UPDATE SET cooldown_until=MAX(cooldown_until,excluded.cooldown_until)",
         characterId,
         cooldownUntil);
+  }
+
+  private static void recordBreakPenalty(
+      Connection conn, long characterId, long penaltyExpireAt, String reason, long now)
+      throws SQLException {
+    exec(
+        conn,
+        "INSERT INTO p12_mentor_penalty(character_id,penalty_expire_at,reason,updated_at) "
+            + "VALUES(?,?,?,?) "
+            + "ON CONFLICT(character_id) DO UPDATE SET "
+            + "penalty_expire_at=MAX(penalty_expire_at,excluded.penalty_expire_at),"
+            + "reason=excluded.reason,updated_at=excluded.updated_at",
+        characterId,
+        penaltyExpireAt,
+        reason,
+        now);
+  }
+
+  public static int breakActiveBindingsOnBlock(
+      Connection conn, long blockerCharId, long blockerAccountId, long targetAccountId)
+      throws SQLException {
+    if (!hasTable(conn, "p12_mentor_binding")) {
+      return 0;
+    }
+    List<BlockBreakTarget> targets = queryBlockBreakTargets(conn, blockerAccountId, targetAccountId);
+    if (targets.isEmpty()) {
+      return 0;
+    }
+    ensureMentorSchema(conn);
+    long now = nowEpochSecond();
+    boolean brokeActive = false;
+    int brokenCount = 0;
+    for (BlockBreakTarget target : targets) {
+      int updated =
+          exec(
+              conn,
+              "UPDATE p12_mentor_binding SET status='BROKEN',break_requester_id=0,"
+                  + "break_requested_at=0,break_expires_at=0,updated_at=? "
+                  + "WHERE id=? AND status IN ('PENDING','ACTIVE')",
+              now,
+              target.bindingId());
+      if (updated != 1) {
+        continue;
+      }
+      brokenCount++;
+      if ("ACTIVE".equals(target.status())) {
+        brokeActive = true;
+        recordPairUnbindCooldown(conn, target.mentorId(), target.apprenticeId(), now);
+      }
+    }
+    if (brokeActive && blockerCharId > 0) {
+      recordBreakPenalty(conn, blockerCharId, now + FORCE_BREAK_PENALTY_SECONDS, "BLOCK_BREAK", now);
+    }
+    return brokenCount;
+  }
+
+  private record BlockBreakTarget(long bindingId, long mentorId, long apprenticeId, String status) {}
+
+  private static boolean hasTable(Connection conn, String tableName) throws SQLException {
+    String sql = "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static List<BlockBreakTarget> queryBlockBreakTargets(
+      Connection conn, long accountA, long accountB) throws SQLException {
+    String sql =
+        """
+        SELECT id, mentor_id, apprentice_id, status
+        FROM p12_mentor_binding
+        WHERE status IN ('PENDING','ACTIVE')
+          AND (
+            (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
+              AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
+            OR
+            (mentor_id IN (SELECT id FROM game_character WHERE account_id=?)
+              AND apprentice_id IN (SELECT id FROM game_character WHERE account_id=?))
+          )
+        """;
+    List<BlockBreakTarget> targets = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountA);
+      ps.setLong(2, accountB);
+      ps.setLong(3, accountB);
+      ps.setLong(4, accountA);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          targets.add(
+              new BlockBreakTarget(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4)));
+        }
+      }
+    }
+    return targets;
   }
 
   private static void requireActiveMentorRegistration(
@@ -1046,9 +1139,7 @@ public final class P12FriendMentorService {
                   actorId);
           SocialBody.require(updated == 1, "mentor_binding_not_found");
           if ("ACTIVE".equals(target.status())) {
-            long cooldownUntil = now + UNBIND_COOLDOWN_SECONDS;
-            recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
-            recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
+            recordPairUnbindCooldown(conn, target.mentorId(), target.apprenticeId(), now);
           }
           return null;
         });
@@ -1203,7 +1294,7 @@ public final class P12FriendMentorService {
     if (bindings.isEmpty()) {
       return 0;
     }
-    long now = Instant.now().getEpochSecond();
+    long now = nowEpochSecond();
     int advanced = 0;
     for (MentorBinding binding : bindings) {
       int logged =

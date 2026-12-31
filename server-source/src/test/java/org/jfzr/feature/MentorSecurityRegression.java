@@ -742,6 +742,254 @@ public final class MentorSecurityRegression {
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
   }
 
+  private static String scalarText(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
+    }
+  }
+
+  private static void testNegotiatedBreakCooldownWithoutPenalty(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(30,'neg_mentor_acc','',0),(31,'neg_pupil_acc','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(30,30,0,'NegMentor',1,70,10000,NULL),"
+            + "(31,31,0,'NegPupil',2,30,5000,NULL)");
+    Session mentor = makeSession(30, 30L, "neg_mentor_acc");
+    Session pupil = makeSession(31, 31L, "neg_pupil_acc");
+    long regId = P12FriendMentorService.registerMentor(dao, 30L, "NegMentor", 0, "NM", "Hi");
+    long bindId = P12FriendMentorService.applyMentor(dao, regId, 30L, 31L);
+    check(P12FriendMentorService.replyMentor(dao, 30L, bindId, true), "协商解约前置绑定建立成功");
+
+    long breakAt = clock.epochSec;
+    byte[] negReq =
+        new PacketWriter().u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE).u64(bindId).toByteArray();
+    check(accepted(dispatch(db, pupil, P12FriendMentorService.OP_BREAK_MENTOR, negReq)), "发起协商解约成功");
+    check(
+        accepted(
+            dispatch(
+                db,
+                mentor,
+                P12FriendMentorService.OP_BREAK_MENTOR_AGREE,
+                new PacketWriter().u64(bindId).u8(1).toByteArray())),
+        "同意协商解约成功");
+    check(
+        "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", bindId)),
+        "协商解约后关系转为 BROKEN");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (30,31)") == 0L,
+        "协商解约不写入强解惩罚");
+    long expectedCd = breakAt + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS;
+    check(
+        scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=30") == expectedCd
+            && scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=31")
+                == expectedCd,
+        "协商解约写入双方 86400 秒解绑冷却");
+
+    byte[] applyBody = new PacketWriter().u64(regId).u64(30L).toByteArray();
+    check(!accepted(dispatch(db, pupil, P12FriendMentorService.OP_APPLY_MENTOR, applyBody)), "协商解约 0 秒重绑被拒绝");
+    expectRejectCode(
+        () -> P12FriendMentorService.applyMentor(dao, regId, 30L, 31L),
+        "mentor_unbind_cooldown_active",
+        "协商解约冷却期内直连拜师拒绝");
+
+    clock.epochSec += P12FriendMentorService.UNBIND_COOLDOWN_SECONDS + 1L;
+    Map<String, Object> reapply =
+        dispatch(db, pupil, P12FriendMentorService.OP_APPLY_MENTOR, applyBody);
+    check(accepted(reapply), "推进 86401 秒后允许重新拜师");
+    long newBindId = ((Number) reapply.get("OidApply")).longValue();
+    check(P12FriendMentorService.replyMentor(dao, 30L, newBindId, true), "推进 86401 秒后重绑成功");
+  }
+
+  private static void testBlockBreakPenaltyCooldownAndUnblockGuard(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(40,'blk_mentor_acc','',0),(41,'blk_pupil_acc','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(40,40,0,'BlkMentor',1,70,10000,NULL),"
+            + "(41,41,0,'BlkPupil',2,30,5000,NULL),"
+            + "(42,40,1,'BlkMentorAlt',1,70,10000,NULL),"
+            + "(43,41,1,'BlkPupilAlt',2,60,5000,NULL)");
+    Session mentor = makeSession(40, 40L, "blk_mentor_acc");
+    Session pupil = makeSession(41, 41L, "blk_pupil_acc");
+    long regId = P12FriendMentorService.registerMentor(dao, 40L, "BlkMentor", 0, "BM", "Hi");
+    long activeId = P12FriendMentorService.applyMentor(dao, regId, 40L, 41L);
+    check(P12FriendMentorService.replyMentor(dao, 40L, activeId, true), "拉黑断师徒前置 ACTIVE 建立");
+    // 先挂起一条协商解约请求以验证拉黑同时清空 break_requester_* 字段
+    check(
+        accepted(
+            dispatch(
+                db,
+                pupil,
+                P12FriendMentorService.OP_BREAK_MENTOR,
+                new PacketWriter()
+                    .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
+                    .u64(activeId)
+                    .toByteArray())),
+        "挂起协商解约请求");
+    exec(
+        db,
+        "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+            + "VALUES(" + regId + ",42,43,'GRADUATED',100,1," + clock.epochSec + ")");
+    long gradId =
+        scalar(
+            db,
+            "SELECT id FROM p12_mentor_binding WHERE mentor_id=42 AND apprentice_id=43 AND status='GRADUATED'");
+
+    long blockAt = clock.epochSec;
+    check(
+        accepted(
+            dispatch(
+                db,
+                mentor,
+                P12FriendMentorService.OP_ADD_BLOCKING,
+                RoleListBuilder.wstr("BlkPupil"))),
+        "导师一键拉黑徒弟成功");
+    check(
+        "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeId))
+            && scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", activeId)
+                == 0L
+            && scalar(db, "SELECT break_expires_at FROM p12_mentor_binding WHERE id=?", activeId)
+                == 0L,
+        "拉黑将 ACTIVE 置为 BROKEN 并清空协商字段");
+    check(
+        "GRADUATED".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", gradId)),
+        "拉黑不触碰历史 GRADUATED 记录");
+    long expectedExpire = blockAt + P12FriendMentorService.FORCE_BREAK_PENALTY_SECONDS;
+    check(
+        scalar(db, "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=40")
+                == expectedExpire
+            && "BLOCK_BREAK".equals(
+                scalarText(db, "SELECT reason FROM p12_mentor_penalty WHERE character_id=40")),
+        "拉黑发起方写入 86400 秒 BLOCK_BREAK 强解惩罚");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id=41") == 0L,
+        "被拉黑方不被写入强解惩罚");
+    check(
+        scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=40")
+                == expectedExpire
+            && scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=41")
+                == expectedExpire,
+        "拉黑断开 ACTIVE 写入双方 86400 秒解绑冷却");
+
+    // 立刻解除拉黑后仍无法 0 秒重绑或重新登记
+    check(
+        accepted(
+            dispatch(
+                db,
+                mentor,
+                P12FriendMentorService.OP_DELETE_BLOCKING,
+                RoleListBuilder.wstr("BlkPupil"))),
+        "解除拉黑成功");
+    byte[] applyBody = new PacketWriter().u64(regId).u64(40L).toByteArray();
+    check(!accepted(dispatch(db, pupil, P12FriendMentorService.OP_APPLY_MENTOR, applyBody)), "拉黑解除后 0 秒重绑被拒绝");
+    expectRejectCode(
+        () -> P12FriendMentorService.registerMentor(dao, 40L, "BlkMentor", 0, "BM2", "Hi"),
+        "mentor_penalty_active",
+        "拉黑发起方惩罚期内禁止登记导师");
+
+    clock.epochSec += P12FriendMentorService.UNBIND_COOLDOWN_SECONDS + 1L;
+    long regId2 = P12FriendMentorService.registerMentor(dao, 40L, "BlkMentor", 0, "BM2", "Hi");
+    long reboundId = P12FriendMentorService.applyMentor(dao, regId2, 40L, 41L);
+    check(P12FriendMentorService.replyMentor(dao, 40L, reboundId, true), "拉黑惩罚与冷却满 86401 秒后恢复正常");
+  }
+
+  private static void testAccountLevelGraduationRateLimit(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(50,'acct_cap_mentor','',0),(52,'acct_other_mentor','',0),"
+            + "(53,'acct_p1','',0),(54,'acct_p2','',0),(55,'acct_p3','',0),"
+            + "(56,'acct_p4','',0),(57,'acct_p5','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(50,50,0,'CapMentorA',1,70,10000,NULL),"
+            + "(51,50,1,'CapMentorB',1,70,10000,NULL),"
+            + "(52,52,0,'OtherMentor',1,70,10000,NULL),"
+            + "(53,53,0,'CapP1',2,59,5000,NULL),"
+            + "(54,54,0,'CapP2',2,59,5000,NULL),"
+            + "(55,55,0,'CapP3',2,59,5000,NULL),"
+            + "(56,56,0,'CapP4',2,59,5000,NULL),"
+            + "(57,57,0,'CapP5',2,59,5000,NULL)");
+
+    long regA = P12FriendMentorService.registerMentor(dao, 50L, "CapMentorA", 0, "MA", "Hi");
+    long regB = P12FriendMentorService.registerMentor(dao, 51L, "CapMentorB", 0, "MB", "Hi");
+    long regOther = P12FriendMentorService.registerMentor(dao, 52L, "OtherMentor", 0, "MO", "Hi");
+
+    // 同账号导师 A 完成 3 次出师（其中第 1 条模拟历史库 mentor_account_id IS NULL 行）
+    for (long pupilId : new long[] {53L, 54L, 55L}) {
+      long bid = P12FriendMentorService.applyMentor(dao, regA, 50L, pupilId);
+      check(P12FriendMentorService.replyMentor(dao, 50L, bid, true), "导师A收徒 " + pupilId);
+      exec(db, "UPDATE game_character SET level=60 WHERE id=" + pupilId);
+      P12FriendMentorService.recordMilestone(dao, bid, P12FriendMentorService.GRADUATION_POINTS);
+      check(P12FriendMentorService.claimGraduation(dao, bid), "导师A完成第次出师 pupil=" + pupilId);
+    }
+    check(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM p12_mentor_reward_claim WHERE mentor_id=50 AND mentor_account_id=50")
+            == 3L,
+        "出师记录正确回填 mentor_account_id");
+    exec(db, "UPDATE p12_mentor_reward_claim SET mentor_account_id=NULL WHERE apprentice_id=53");
+
+    // 切换同账号导师 B 尝试 24 小时内第 4 次出师 -> 被拦截且不发金币/精华
+    long bFourth = P12FriendMentorService.applyMentor(dao, regB, 51L, 56L);
+    check(P12FriendMentorService.replyMentor(dao, 51L, bFourth, true), "同账号导师B收徒 56");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=56");
+    P12FriendMentorService.recordMilestone(dao, bFourth, P12FriendMentorService.GRADUATION_POINTS);
+    long goldBBefore = scalar(db, "SELECT gold FROM game_character WHERE id=51");
+    long goldP4Before = scalar(db, "SELECT gold FROM game_character WHERE id=56");
+    expectRejectCode(
+        () -> P12FriendMentorService.claimGraduation(dao, bFourth),
+        "mentor_graduation_rate_limit_reached",
+        "同账号第二名导师 24 小时内第 4 次出师被拦截");
+    check(
+        scalar(
+                db,
+                "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0",
+                bFourth)
+            == 1L,
+        "第 4 次出师被拒后绑定仍为 ACTIVE");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=51") == goldBBefore
+            && scalar(db, "SELECT gold FROM game_character WHERE id=56") == goldP4Before
+            && scalar(db, "SELECT COUNT(*) FROM p9_goods WHERE owner IN (51,56)") == 0L,
+        "第 4 次出师被拒未发放金币与精华");
+
+    // 跨账号独立导师不受影响
+    long bOther = P12FriendMentorService.applyMentor(dao, regOther, 52L, 57L);
+    check(P12FriendMentorService.replyMentor(dao, 52L, bOther, true), "独立账号导师收徒 57");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=57");
+    P12FriendMentorService.recordMilestone(dao, bOther, P12FriendMentorService.GRADUATION_POINTS);
+    check(P12FriendMentorService.claimGraduation(dao, bOther), "跨账号独立导师正常出师");
+
+    // 推进时钟超过 24 小时后同账号导师 B 恢复出师
+    clock.epochSec += MentorGraduation.MENTOR_GRADUATION_WINDOW_SECONDS + 1L;
+    check(P12FriendMentorService.claimGraduation(dao, bFourth), "超过 24 小时后同账号导师B出师成功");
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=51")
+                == goldBBefore + P12FriendMentorService.GRADUATION_GOLD
+            && scalar(db, "SELECT n FROM p9_goods WHERE owner=51 AND item='P9_Essence'")
+                == P12FriendMentorService.GRADUATION_ESSENCE,
+        "窗口过期后正常发放金币与精华");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -756,6 +1004,9 @@ public final class MentorSecurityRegression {
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
         testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
+        testNegotiatedBreakCooldownWithoutPenalty(db, dao, clock);
+        testBlockBreakPenaltyCooldownAndUnblockGuard(db, dao, clock);
+        testAccountLevelGraduationRateLimit(db, dao, clock);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
