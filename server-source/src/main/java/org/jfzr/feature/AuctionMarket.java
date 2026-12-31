@@ -139,10 +139,17 @@ final class AuctionMarket {
 
   private int settleLegacyBuy(Connection connection, long oid, long seller, String item, int n)
       throws Exception {
-    require(seller != owner && n > 0 && n <= 12);
+    require(n > 0 && n <= 12);
+    if (AuctionListingStore.isSameAccount(connection, seller, owner)) {
+      P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY_BUY", seller, owner, oid);
+      throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY_BUY", oid, seller, owner);
+    }
+    require(seller != owner);
     long unitPrice = one(connection, "SELECT price FROM p9_trades WHERE oid=?", oid);
     require(unitPrice > 0 && unitPrice <= Integer.MAX_VALUE / n);
     long cost = Math.multiplyExact(unitPrice, (long) n);
+    P12MarketAudit.auditAuctionDealPrice(
+        connection, "AUCTION_LEGACY_BUY", oid, seller, owner, item, cost, n, now, true);
     int beforeQty = (int) one(connection, "SELECT qty FROM p9_trades WHERE oid=?", oid);
     require(
         exec(
@@ -153,15 +160,19 @@ final class AuctionMarket {
                 n,
                 now)
             == 1);
+    long fee = Phase9Auction.calculateFee(cost, Phase9Auction.feeBps());
+    long net = Math.subtractExact(cost, fee);
     game.gold(connection, -cost);
-    require(
-        exec(
-                connection,
-                "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
-                cost,
-                seller,
-                cost)
-            == 1);
+    if (net > 0L) {
+      require(
+          exec(
+                  connection,
+                  "UPDATE game_character SET gold=gold+? WHERE id=? AND gold+?<=2147483647",
+                  net,
+                  seller,
+                  net)
+              == 1);
+    }
     String sourceKey = "auction:legacy-buy:" + oid + ":" + beforeQty + ":" + n;
     Phase9MarketActivities.deliverPurchasedItem(
         connection,
@@ -203,11 +214,12 @@ final class AuctionMarket {
       EnchantService.bindMarketProductEnchants(connection, owner, marketProductId, inventoryId, itemUid);
       return 1;
     }
+    long expires = Math.addExact(now, duration);
     deductLegacyRow(connection, currentEntry, n);
     return exec(
         connection,
         "INSERT INTO p9_trades(owner,item,qty,price,expires) VALUES(?,?,?,?,?)",
-        owner, currentEntry.item(), n, price, now + duration);
+        owner, currentEntry.item(), n, price, expires);
   }
 
   private void deductLegacyRow(Connection connection, Entry currentEntry, int n) throws SQLException {
