@@ -60,6 +60,8 @@ public final class L028CooldownReplayTest {
       verifyConcurrentWalReplayAndCrossLeaderRace(tempDir, svc);
       verifyBidirectionalOwnershipAndBannedRejection(tempDir, svc);
       verifyReadOnlyZeroDdlAndPragma(tempDir, svc);
+      verifyReplayPreValidationAndDecisionConsistency(tempDir, svc);
+      verifyNullConnectionAndTimestampOverflowContracts(tempDir, svc);
       System.out.println("L028_COOLDOWN_REPLAY_TEST_PASSED");
     } finally {
       deleteTree(tempDir);
@@ -343,6 +345,169 @@ public final class L028CooldownReplayTest {
       check(upper.startsWith("SELECT "), "只读路径严禁执行非 SELECT 语句: " + sql);
     }
     System.out.println("[PASS] 只读零 DDL/PRAGMA 与只读跨账号拦截");
+  }
+
+  private static void verifyReplayPreValidationAndDecisionConsistency(
+      Path dir, AltSquadCompanionService svc) throws Exception {
+    Path db = dir.resolve("replay_prevalidation_decision.db");
+    long nowSec = System.currentTimeMillis() / 1000L;
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db.toAbsolutePath());
+        var st = conn.createStatement()) {
+      seedStandardCharacters(conn);
+      st.execute("CREATE TABLE account (id INTEGER PRIMARY KEY, banned INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT INTO account VALUES (10, 0)");
+      st.execute(
+          "CREATE TABLE p9_fairplay_bans ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, created_at INTEGER NOT NULL, "
+              + "expires_at INTEGER NOT NULL, target_type TEXT NOT NULL, target_value TEXT NOT NULL, "
+              + "reason TEXT NOT NULL, actor TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1)");
+      svc.saveSquad(conn, 10L, 101L, List.of(103L), List.of(TacticalRole.ROLE_ATTACKER_NEAR));
+
+      AssistTriggerResult first = svc.triggerAssist(
+          conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 30_000L, 10_000L, "req-sec-001");
+      // 合法状态同 decision 重放必须幂等返回
+      AssistTriggerResult okReplay = svc.triggerAssist(
+          conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 32_000L, 10_000L, "req-sec-001");
+      check(first.equals(okReplay), "合法状态同 decision 重放应幂等返回");
+
+      // 篡改 decision 重放必须拒绝
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(
+              conn, 10L, 101L, 103L, ActionDecision.GUARD_AND_HEAL, 32_000L, 10_000L, "req-sec-001"),
+          "篡改 decision 的同 requestId 重放必须被拒绝");
+
+      // 账号 account.banned = 1 后重放必须拒绝
+      st.execute("UPDATE account SET banned = 1 WHERE id = 10");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(
+              conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 32_000L, 10_000L, "req-sec-001"),
+          "account.banned=1 后重放既有 requestId 必须被拒绝");
+      st.execute("UPDATE account SET banned = 0 WHERE id = 10");
+
+      // FairPlay ACCOUNT 封禁后重放必须拒绝
+      st.execute(
+          "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+              + "VALUES (" + nowSec + ", 0, 'ACCOUNT', '10', 'fp_acct', 'gm', 1)");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(
+              conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 32_000L, 10_000L, "req-sec-001"),
+          "FairPlay ACCOUNT 封禁后重放既有 requestId 必须被拒绝");
+      st.execute("DELETE FROM p9_fairplay_bans");
+
+      // FairPlay CHARACTER 封禁小号后重放必须拒绝
+      st.execute(
+          "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+              + "VALUES (" + nowSec + ", 0, 'CHARACTER', '103', 'fp_alt', 'gm', 1)");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(
+              conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 32_000L, 10_000L, "req-sec-001"),
+          "FairPlay CHARACTER 封禁小号后重放既有 requestId 必须被拒绝");
+      st.execute("DELETE FROM p9_fairplay_bans");
+
+      // FairPlay CHARACTER 封禁主号后重放必须拒绝
+      st.execute(
+          "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+              + "VALUES (" + nowSec + ", 0, 'CHARACTER', '101', 'fp_leader', 'gm', 1)");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(
+              conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 32_000L, 10_000L, "req-sec-001"),
+          "FairPlay CHARACTER 封禁主号后重放既有 requestId 必须被拒绝");
+      st.execute("DELETE FROM p9_fairplay_bans");
+
+      // 小号软删除后重放必须拒绝
+      st.execute("UPDATE game_character SET delete_at = '2026-12-31T00:00:00Z' WHERE id = 103");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(
+              conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 32_000L, 10_000L, "req-sec-001"),
+          "小号软删除后重放既有 requestId 必须被拒绝");
+      st.execute("UPDATE game_character SET delete_at = NULL WHERE id = 103");
+
+      // 小号解编后重放必须拒绝
+      svc.clearSquad(conn, 10L, 101L);
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(
+              conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 32_000L, 10_000L, "req-sec-001"),
+          "小号解编后重放既有 requestId 必须被拒绝");
+    }
+    System.out.println("[PASS] 重放前置封禁/删角/解编校验与 decision 一致性核验");
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void verifyNullConnectionAndTimestampOverflowContracts(
+      Path dir, AltSquadCompanionService svc) throws Exception {
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.ensureSchema(null),
+        "ensureSchema(null) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.saveSquad(null, 10L, 101L, List.of(103L), List.of(TacticalRole.ROLE_ATTACKER_NEAR)),
+        "saveSquad(null, ...) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.clearSquad(null, 10L, 101L),
+        "clearSquad(null, ...) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.listEligibleCompanions(null, 10L, 101L),
+        "listEligibleCompanions(null, ...) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.loadSquad(null, 10L, 101L),
+        "loadSquad(null, ...) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.computeSquadBonus(null, 10L, 101L),
+        "computeSquadBonus(null, ...) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.triggerAssist(null, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 10_000L),
+        "6 参 triggerAssist(null, ...) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.triggerAssist(null, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 10_000L, 5_000L),
+        "7 参 triggerAssist(null, ...) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.triggerAssist(null, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, 10_000L, 5_000L, "req-null"),
+        "8 参 triggerAssist(null, ...) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.remainingCooldownMs(null, 10L, 101L, 103L, 10_000L),
+        "5 参 remainingCooldownMs(null, ...) 必须抛出 IllegalArgumentException");
+    checkThrows(
+        IllegalArgumentException.class,
+        () -> svc.remainingCooldownMs(null, 101L, 103L, 10_000L),
+        "4 参 remainingCooldownMs(null, ...) 必须抛出 IllegalArgumentException");
+
+    Path db = dir.resolve("timestamp_overflow.db");
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + db.toAbsolutePath())) {
+      seedStandardCharacters(conn);
+      svc.saveSquad(conn, 10L, 101L, List.of(103L), List.of(TacticalRole.ROLE_ATTACKER_NEAR));
+
+      long minCd = AltSquadCompanionService.MIN_ASSIST_COOLDOWN_MS;
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, Long.MAX_VALUE),
+          "nowMs=Long.MAX_VALUE 溢出必须抛出 IllegalArgumentException");
+      checkThrows(
+          IllegalArgumentException.class,
+          () -> svc.triggerAssist(
+              conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, Long.MAX_VALUE - minCd + 1L, minCd, "req-ovf"),
+          "nowMs + cooldownMs 边界溢出必须抛出 IllegalArgumentException");
+
+      AssistTriggerResult maxSafe = svc.triggerAssist(
+          conn, 10L, 101L, 103L, ActionDecision.SYNERGY_BURST, Long.MAX_VALUE - minCd, minCd, "req-max-safe");
+      check(maxSafe.nextReadyAtMs() == Long.MAX_VALUE, "未溢出上界应成功且 nextReadyAtMs == Long.MAX_VALUE");
+    }
+    System.out.println("[PASS] 全公开 JDBC 空连接与时间戳溢出 IllegalArgumentException 契约校验");
   }
 
   private static Connection spyReadOnlyConnection(Connection delegate, List<String> sqlLog) {
