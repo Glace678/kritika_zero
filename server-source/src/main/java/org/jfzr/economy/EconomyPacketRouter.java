@@ -29,18 +29,8 @@ public final class EconomyPacketRouter {
   private static final int CRAFT = 0xE4E4, REPAIR = 0xD1E1, CLAIM = 0x3096, DELETE = 0x28F6;
   private static final int ENCHANT = 0x9F50, ENCHANT_RESULT = 0x48DF;
 
-  private static void end(PacketReader packetReader) {
-    if (packetReader.remaining() == 0) {
-      return;
-    }
-
-    if (packetReader.remaining() == 3) {
-      packetReader.u8();
-      if (packetReader.u16() == 0x55aa) {
-        return;
-      }
-    }
-    throw new IllegalArgumentException("Unexpected trailer");
+  private static PacketReader envelopeReader(Packet packet, int min, int max) {
+    return new PacketReader(NativeRequestEnvelope.payload(packet, min, max));
   }
 
   private static final String REJECT = "本地交易未执行，请检查物品、条件及背包空间。";
@@ -99,12 +89,7 @@ public final class EconomyPacketRouter {
     boolean mailOp = op == CLAIM || op == DELETE;
     try {
       int owner = EconomySession.owner(ctx, clientSession, !mailOp, !mailOp);
-      var packetReader =
-          new PacketReader(
-              mailOp
-                  ? NativeRequestEnvelope.payload(packet, 9, 9)
-                  : packet.body());
-      dispatch(ctx, clientSession, op, owner, packet, packetReader);
+      dispatch(ctx, clientSession, op, owner, packet);
     } catch (IndexOutOfBoundsException
         | IllegalArgumentException
         | ArithmeticException
@@ -211,13 +196,13 @@ public final class EconomyPacketRouter {
       Session clientSession,
       int op,
       int owner,
-      Packet packet,
-      PacketReader packetReader)
+      Packet packet)
       throws Exception {
     switch (op) {
-      case CLAIM, DELETE -> handleMailMutation(ctx, clientSession, op, owner, packetReader);
-      case CRAFT -> handleCraft(ctx, clientSession, packetReader);
-      case 0x2845 -> handleIdentify(ctx, clientSession, owner, packetReader);
+      case CLAIM, DELETE ->
+          handleMailMutation(ctx, clientSession, op, owner, envelopeReader(packet, 9, 9));
+      case CRAFT -> handleCraft(ctx, clientSession, envelopeReader(packet, 12, 4093));
+      case 0x2845 -> handleIdentify(ctx, clientSession, owner, envelopeReader(packet, 7, 7));
       case 0x6F6B -> {
         var req = Phase8EconomyCodec.readDisassembly(packet);
         DisassembleSync.applyNative(ctx, clientSession, req);
@@ -226,11 +211,14 @@ public final class EconomyPacketRouter {
       case 0xDAFF, 0xD73C -> handleReidentify(ctx, clientSession, owner, packet);
       case 0x9F4C, 0x328C -> handleReidentifyConfirm(ctx, clientSession, owner, packet);
       case 0xBF00 -> {
+        var packetReader = envelopeReader(packet, 8, 8);
         long index = packetReader.u32(), result = packetReader.u32();
-        end(packetReader);
+        if (packetReader.remaining() != 0) {
+          throw new IllegalArgumentException("Unexpected trailing bytes");
+        }
         RebuyWire.restore(ctx, clientSession, index, result);
       }
-      case REPAIR -> handleRepair(ctx, clientSession, owner, packetReader);
+      case REPAIR -> handleRepair(ctx, clientSession, owner, envelopeReader(packet, 1, 1));
       case ENCHANT -> handleEnchant(ctx, clientSession, owner, packet);
       default -> throw new IllegalArgumentException("Unverified transaction variant");
     }
@@ -241,7 +229,9 @@ public final class EconomyPacketRouter {
       throws Exception {
     long id = packetReader.u64();
     int first = packetReader.u8();
-    end(packetReader);
+    if (packetReader.remaining() != 0) {
+      throw new IllegalArgumentException("Unexpected trailing bytes");
+    }
     if (id <= 0 || first > 1) {
       throw new IllegalArgumentException("Invalid mail selector");
     }
@@ -271,7 +261,9 @@ public final class EconomyPacketRouter {
       throws Exception {
     String npc = QuestCodec.readString(packetReader), key = QuestCodec.readString(packetReader);
     long count = packetReader.u32();
-    end(packetReader);
+    if (packetReader.remaining() != 0) {
+      throw new IllegalArgumentException("Unexpected trailing bytes");
+    }
     if (!key.matches("[1-9][0-9]{0,8}") || count <= 0 || count > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Invalid craft selection");
     }
@@ -284,7 +276,9 @@ public final class EconomyPacketRouter {
       throws Exception {
     long tab = packetReader.u32();
     int slot = packetReader.u16(), old = packetReader.u8();
-    end(packetReader);
+    if (packetReader.remaining() != 0) {
+      throw new IllegalArgumentException("Unexpected trailing bytes");
+    }
     if (tab > Integer.MAX_VALUE || old != 0) {
       throw new IllegalArgumentException("Invalid identification request");
     }
@@ -474,7 +468,9 @@ public final class EconomyPacketRouter {
   private static void handleRepair(
       GameContext ctx, Session clientSession, int owner, PacketReader packetReader) throws Exception {
     int worn = packetReader.u8();
-    end(packetReader);
+    if (packetReader.remaining() != 0) {
+      throw new IllegalArgumentException("Unexpected trailing bytes");
+    }
     if (worn > 1) {
       throw new IllegalArgumentException("Invalid IsEquipmentRepair boolean");
     }
