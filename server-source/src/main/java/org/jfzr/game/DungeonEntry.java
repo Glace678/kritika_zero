@@ -8,9 +8,6 @@ package org.jfzr.game;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.LocalDate;
-import java.util.Collections;
-import java.util.Map;
-import java.util.WeakHashMap;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
@@ -23,6 +20,7 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageLicenseCodec;
 import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionDungeonProgress;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
 import org.slf4j.Logger;
@@ -30,8 +28,6 @@ import org.slf4j.LoggerFactory;
 
 public final class DungeonEntry {
   private static final Logger log = LoggerFactory.getLogger(DungeonEntry.class);
-  private static final Map<Session, EntryReceipt> RECEIPTS =
-      Collections.synchronizedMap(new WeakHashMap<>());
 
   private DungeonEntry() {}
 
@@ -45,24 +41,18 @@ public final class DungeonEntry {
     static final Consumption NONE = new Consumption(false, false, 0, "", false, false);
   }
 
-  private record EntryReceipt(int characterId, String stageId, Consumption consumption) {}
-
   static Consumption latestConsumption(Session session, String stageId) {
-    if (session == null || session.characterId() <= 0 || stageId == null) {
+    SessionDungeonProgress progress = SessionDungeonProgress.of(session);
+    if (progress == null) {
       return null;
     }
-    EntryReceipt receipt = RECEIPTS.get(session);
-    if (receipt == null
-        || receipt.characterId() != session.characterId()
-        || !stageId.equals(receipt.stageId())) {
-      return null;
-    }
-    return receipt.consumption();
+    return progress.latestEntryConsumption(session.characterId(), stageId);
   }
 
   public static void clearReceipt(Session session) {
-    if (session != null) {
-      RECEIPTS.remove(session);
+    SessionDungeonProgress progress = SessionDungeonProgress.of(session);
+    if (progress != null) {
+      progress.clearEntryReceipt();
     }
   }
 
@@ -450,7 +440,10 @@ public final class DungeonEntry {
         && endgameMode == null
         && mazeCheck.step() == null
         && beforeCommit == null) {
-      RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, Consumption.NONE));
+      SessionDungeonProgress progress = SessionDungeonProgress.of(session);
+      if (progress != null) {
+        progress.recordEntryReceipt((int) character.id(), stageId, Consumption.NONE);
+      }
       return Consumption.NONE;
     }
     VipEffectsDao.Active vip = fatigueCost > 0
@@ -467,7 +460,10 @@ public final class DungeonEntry {
       var summary = new Consumption(
           out.usedFatigueTicket(), out.usedPlayCountTicket(), out.remainingDailyCount(),
           out.ticketId(), out.entryRecorded(), out.dailyLimited());
-      RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, summary));
+      SessionDungeonProgress progress = SessionDungeonProgress.of(session);
+      if (progress != null) {
+        progress.recordEntryReceipt((int) character.id(), stageId, summary);
+      }
       return summary;
     } catch (SQLException | RuntimeException failure) {
       log.warn("[dungeon-entry] resource transaction rejected char={} stage={}: {}",
