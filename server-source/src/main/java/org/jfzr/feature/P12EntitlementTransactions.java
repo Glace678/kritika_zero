@@ -850,13 +850,52 @@ final class P12EntitlementTransactions {
       return new PrecheckResult(
           row.oidProduct(), false, CONSTRAINT_ALREADY_OWNED, quotaRemainDays, 0);
     }
+    int stepUpFailure = checkVipStepUpTransition(session, row, entitlement);
+    if (stepUpFailure != CONSTRAINT_OK) {
+      return new PrecheckResult(row.oidProduct(), false, stepUpFailure, quotaRemainDays, 0);
+    }
     return evaluateStockAndLimitsInSession(
         session, characterId, row, entitlement, quotaState, quotaRemainDays);
   }
 
+  private static int checkVipStepUpTransition(
+      PrecheckSession session, CatalogProductRow row, BuyableTarget entitlement)
+      throws SQLException {
+    if (entitlement == null
+        || entitlement.opcode() != P12EconomyService.OP_CASHSHOP_VIP_STEP_UP) {
+      return CONSTRAINT_OK;
+    }
+    var spec = P12EntitlementCatalogGuard.directSpecFor(entitlement.opcode(), row.oidProduct());
+    if (spec == null || spec.targetVipStep() <= 0) {
+      return CONSTRAINT_NOT_FOUND;
+    }
+    if (!TradeModels.tableExists(session.connection, "account_vip")) {
+      return CONSTRAINT_VIP_REQUIRED;
+    }
+    int currentStep = readAccountVipStep(session.connection, session.buyer.accountId());
+    if (currentStep >= spec.targetVipStep()) {
+      return CONSTRAINT_ALREADY_OWNED;
+    }
+    return currentStep == spec.targetVipStep() - 1 ? CONSTRAINT_OK : CONSTRAINT_VIP_REQUIRED;
+  }
+
+  private static int readAccountVipStep(Connection connection, long accountId) throws SQLException {
+    try (PreparedStatement stmt =
+        connection.prepareStatement("SELECT vip_step FROM account_vip WHERE account_id = ?")) {
+      stmt.setLong(1, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getInt(1) : 1;
+      }
+    }
+  }
+
   private static int checkBasicAvailability(PrecheckSession session, CatalogProductRow row)
       throws SQLException {
-    if (!row.onShelf() || row.effectivePrice() <= 0L || (!row.cashUsable() && !row.goldUsable())) {
+    boolean priceAllowed =
+        row.effectivePrice() > 0L
+            || P12EntitlementCatalogGuard.isOfficialFreeDirectOffer(
+                row.sourceTable(), row.oidProduct(), row.effectivePrice());
+    if (!row.onShelf() || !priceAllowed || (!row.cashUsable() && !row.goldUsable())) {
       return CONSTRAINT_OFF_SHELF;
     }
     if (row.usableClass() != 0
@@ -923,9 +962,20 @@ final class P12EntitlementTransactions {
     }
     QuotaRule rule = entitlement != null ? entitlement.quotaRule() : null;
     if (rule != null) {
+      boolean isIntrusion = opcode == P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION;
+      int effectiveUsed =
+          isIntrusion && quotaState.expiresAt() > 0L && quotaState.expiresAt() <= session.nowMillis
+              ? 0
+              : quotaState.usedCount();
+      if (isIntrusion
+          && row.oidProduct() == P12EntitlementCatalogGuard.INTRUSION_RENEW_FREE_OID
+          && effectiveUsed > 0) {
+        return new PrecheckResult(
+            row.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, quotaRemainDays, 0);
+      }
       int maxCount = effectiveMaxCount(rule.defaultMaxCount(), row.purchaseLimit());
       if (maxCount > 0) {
-        int quotaRemain = maxCount - quotaState.usedCount();
+        int quotaRemain = maxCount - effectiveUsed;
         if (quotaRemain <= 0) {
           return new PrecheckResult(
               row.oidProduct(), false, CONSTRAINT_LIMIT_REACHED, quotaRemainDays, 0);

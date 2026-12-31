@@ -33,6 +33,7 @@ final class CashShopCatalogPolicy {
   private CashShopCatalogPolicy() {}
 
   record Offer(
+      String productId,
       long itemRowId,
       String itemId,
       boolean membership,
@@ -44,6 +45,8 @@ final class CashShopCatalogPolicy {
       int purchaseLimit,
       int accountMaxQuantity,
       int usableClass,
+      int minLevel,
+      int maxLevel,
       int productType,
       int isCashUsable,
       int purchaseInterval,
@@ -205,16 +208,26 @@ final class CashShopCatalogPolicy {
 
   static Offer loadOffer(FeatureDb owner, Connection connection, String productId)
       throws SQLException {
-    String soloColumn = owner.soloEnabled() ? "solo_offer" : "0 AS solo_offer";
+    String soloColumn = owner.soloEnabled() ? "c.solo_offer" : "0 AS solo_offer";
+    Set<String> cashCols = loadTableColumns(connection, "cash_product");
+    String minLevelExpr = cashCols.contains("min_level") ? "COALESCE(cp.min_level, 0)" : "0";
+    String maxLevelExpr = cashCols.contains("max_level") ? "COALESCE(cp.max_level, 0)" : "0";
     String sql =
-        "SELECT item_row_id,item_id,category,item_count,price_point,discount_price,on_shelf,"
-            + "purchase_limit,account_max_quantity,usable_class,product_type,is_cash_usable,"
-            + "purchase_interval,sale_period_start,sale_period_end,limit_product_count,sold_count,"
-            + "limit_week,limit_time,is_buyable_vip,memo,"
+        "SELECT c.item_row_id,c.item_id,c.category,c.item_count,c.price_point,c.discount_price,"
+            + "c.on_shelf,c.purchase_limit,c.account_max_quantity,c.usable_class,c.product_type,"
+            + "c.is_cash_usable,c.purchase_interval,c.sale_period_start,c.sale_period_end,"
+            + "c.limit_product_count,c.sold_count,c.limit_week,c.limit_time,c.is_buyable_vip,"
+            + "c.memo,"
             + soloColumn
+            + ","
+            + minLevelExpr
+            + " AS min_level,"
+            + maxLevelExpr
+            + " AS max_level"
             + " FROM "
             + owner.catalog()
-            + " WHERE product_id=?";
+            + " c LEFT JOIN cash_product cp ON cp.product_id=c.product_id"
+            + " WHERE c.product_id=?";
     try (var statement = connection.prepareStatement(sql)) {
       statement.setString(1, productId);
       try (var rows = statement.executeQuery()) {
@@ -224,6 +237,7 @@ final class CashShopCatalogPolicy {
         int pricePoint = rows.getInt("price_point");
         int discountPrice = rows.getInt("discount_price");
         return new Offer(
+            productId,
             rows.getLong("item_row_id"),
             rows.getString("item_id"),
             "MEMBERSHIP".equalsIgnoreCase(rows.getString("category")),
@@ -235,6 +249,8 @@ final class CashShopCatalogPolicy {
             rows.getInt("purchase_limit"),
             rows.getInt("account_max_quantity"),
             rows.getInt("usable_class"),
+            rows.getInt("min_level"),
+            rows.getInt("max_level"),
             rows.getInt("product_type"),
             rows.getInt("is_cash_usable"),
             rows.getInt("purchase_interval"),
@@ -254,6 +270,19 @@ final class CashShopCatalogPolicy {
   static boolean isOfferAvailable(
       Connection connection, Offer offer, long accountId, int roleClass, LocalDateTime now)
       throws SQLException {
+    return isOfferAvailable(connection, offer, accountId, 0L, roleClass, 0, false, now);
+  }
+
+  static boolean isOfferAvailable(
+      Connection connection,
+      Offer offer,
+      long accountId,
+      long characterId,
+      int roleClass,
+      int roleLevel,
+      boolean checkLevel,
+      LocalDateTime now)
+      throws SQLException {
     if (offer == null || offer.onShelf() != 1 || offer.isCashUsable() != 1 || offer.effectivePrice() <= 0) {
       return false;
     }
@@ -263,8 +292,21 @@ final class CashShopCatalogPolicy {
     if (offer.usableClass() != 0 && offer.usableClass() != roleClass) {
       return false;
     }
-    if (offer.purchaseInterval() != 0) {
+    if (checkLevel && !withinLevelRange(roleLevel, true, offer.minLevel(), offer.maxLevel())) {
       return false;
+    }
+    if (offer.purchaseInterval() != 0) {
+      CooldownResult cooldown =
+          evaluatePurchaseCooldown(
+              connection,
+              accountId,
+              (int) characterId,
+              offer.productId(),
+              offer.purchaseInterval(),
+              now);
+      if (!cooldown.allowed()) {
+        return false;
+      }
     }
     if (!withinSalePeriod(offer.salePeriodStart(), offer.salePeriodEnd(), now)) {
       return false;
@@ -294,7 +336,7 @@ final class CashShopCatalogPolicy {
     if (product.usableClass() != 0 && roleClass > 0 && product.usableClass() != roleClass) {
       return false;
     }
-    if (product.purchaseInterval() != 0) {
+    if (product.purchaseInterval() < 0) {
       return false;
     }
     if (product.limitProductCount() > 0 && product.soldCount() >= product.limitProductCount()) {
