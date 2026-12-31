@@ -110,11 +110,14 @@ public final class StageEntryFramesRegression {
     var channel = new EmbeddedChannel();
     try {
       var actor = select(FIRST, SECTOR, channel);
-      actor.clearedSectors().add(SECTOR);
-      actor.pendingSectorName("Sector02");
+      check(actor.gate().open("restart-frame-contract"), "failed to open loading gate");
+      check(actor.gate().intercept(0xF704, new byte[] {1, 2, 3, 4}), "failed to buffer gated frame");
       var packet = frames.start(actor, true);
-      check(actor.clearedSectors().isEmpty() && actor.pendingSectorName() == null, "old run retained");
-      return normalize(packet);
+      check(actor.gate().isOpen(), "restart start frame discarded loading gate");
+      check(actor.gate().bufferedFrames() == 1, "restart start frame cleared buffered gate frames");
+      var wire = normalize(packet);
+      check(((Number) wire.get("IsRestart")).longValue() == 1L, "restart flag not encoded");
+      return wire;
     } finally {
       channel.finishAndReleaseAll();
     }
