@@ -696,6 +696,9 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     if (post && gm != null && path.equals("/api/gm")) {
       var res = gm.execute(user, body(httpExchange));
+      if ("backup".equals(res.get("action"))) {
+        data.invalidateBackupsCache();
+      }
       data.record(user.user(), user.role(), "gm:" + res.getOrDefault("action", "op"));
       reply(httpExchange, 200, res);
       return;

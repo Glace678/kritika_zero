@@ -139,6 +139,7 @@ public final class LiveGmAndBanRegression {
         verifyCrossRoomRiskRegistryAndEpoch(db, sessions, dir);
         verifyInGameGmAuthBoundaryAndAuditFlood(db, sessions, adminClient, base, aCookie, csrf);
         verifySaveBackup(adminClient, base, aCookie, csrf);
+        verifyManualBackupIsolationAndConcurrency(db, adminClient, base, aCookie, csrf);
         verifyKickMuteAndRollbackGuards(db, adminClient, base, aCookie, csrf);
         verifyRoleHierarchyReservedIpAndUnbanGuards(db, sessions, adminClient, base, aCookie, csrf);
         verifyGmRoleGrantAuditActive(db);
@@ -2571,6 +2572,143 @@ public final class LiveGmAndBanRegression {
     ok(
         bakList.statusCode() == 200 && bakList.body().contains("\"indexVerified\":true"),
         "backup index verified");
+  }
+
+  private static void verifyManualBackupIsolationAndConcurrency(
+      Database db, HttpClient adminClient, String base, String aCookie, String csrf)
+      throws Exception {
+    // Concurrent manual backups without active guardian serialize cleanly via guardian channel
+    var concurrentGuardian = runConcurrentBackups(adminClient, base, aCookie, csrf);
+    for (int i = 0; i < concurrentGuardian.size(); i++) {
+      var res = concurrentGuardian.get(i);
+      ok(
+          res.statusCode() == 200 && res.body().contains(".idx"),
+          "concurrent backup without guardian ok idx=" + i + " status=" + res.statusCode());
+    }
+
+    // Active SaveGuardianService holding <db>.guard/single.lock coexists with manual backup
+    String guardianManifest;
+    String manualManifest;
+    try (var activeGuard = new org.jfzr.data.SaveGuardianService(db.file(), 5)) {
+      guardianManifest = activeGuard.snapshot().getFileName().toString();
+      var manualRes = post(adminClient, base + "/api/gm", aCookie, csrf, form("action", "backup"));
+      ok(
+          manualRes.statusCode() == 200,
+          "manual backup while guardian active returns 200 got=" + manualRes.statusCode());
+      manualManifest = extractJsonString(manualRes.body(), "manifest");
+      long manualAuditId = extractJsonLong(manualRes.body(), "auditId");
+      ok(
+          manualManifest != null && manualManifest.endsWith(".idx") && manualAuditId > 0,
+          "manual backup returns valid .idx manifest and auditId");
+
+      // Guardian lock and directory remain intact after manual backup
+      Path guardianAfter = activeGuard.snapshot();
+      ok(
+          Files.isRegularFile(guardianAfter, LinkOption.NOFOLLOW_LINKS),
+          "active guardian still snapshots cleanly after manual backup");
+
+      // Backups view immediately reflects manual snapshot (cache invalidated) with channel=manual
+      var bakList = get(adminClient, base + "/api/view?view=backups", aCookie);
+      ok(
+          bakList.statusCode() == 200
+              && bakList.body().contains(manualManifest)
+              && bakList.body().contains("\"indexVerified\":true")
+              && bakList.body().contains("\"channel\":\"manual\"")
+              && bakList.body().contains("\"channel\":\"guardian\""),
+          "backups view lists verified manual and guardian snapshots");
+
+      // Inspect view verifies both manual and guardian snapshots
+      var inspectManual =
+          get(
+              adminClient,
+              base + "/api/view?view=inspect&manifest=" + enc(manualManifest),
+              aCookie);
+      ok(
+          inspectManual.statusCode() == 200
+              && inspectManual.body().contains("\"payloadVerified\":true"),
+          "inspect verifies manual isolated snapshot");
+      var inspectGuardian =
+          get(
+              adminClient,
+              base + "/api/view?view=inspect&manifest=" + enc(guardianManifest),
+              aCookie);
+      ok(
+          inspectGuardian.statusCode() == 200
+              && inspectGuardian.body().contains("\"payloadVerified\":true"),
+          "inspect verifies guardian snapshot");
+
+      // Concurrent manual backups while guardian is active both succeed with HTTP 200
+      var concurrentManual = runConcurrentBackups(adminClient, base, aCookie, csrf);
+      for (int i = 0; i < concurrentManual.size(); i++) {
+        var res = concurrentManual.get(i);
+        ok(
+            res.statusCode() == 200 && res.body().contains(".idx"),
+            "concurrent backup while guardian active ok idx=" + i + " status=" + res.statusCode());
+      }
+
+      // Out-of-bounds jfzr.p9.keep values are safely clamped to [2, 64]
+      String previousKeep = System.getProperty("jfzr.p9.keep");
+      try {
+        for (String badKeep : List.of("1", "999")) {
+          System.setProperty("jfzr.p9.keep", badKeep);
+          var clampedRes =
+              post(adminClient, base + "/api/gm", aCookie, csrf, form("action", "backup"));
+          ok(
+              clampedRes.statusCode() == 200 && clampedRes.body().contains(".idx"),
+              "out-of-bounds jfzr.p9.keep=" + badKeep + " clamped safely");
+        }
+      } finally {
+        if (previousKeep == null) {
+          System.clearProperty("jfzr.p9.keep");
+        } else {
+          System.setProperty("jfzr.p9.keep", previousKeep);
+        }
+      }
+    }
+
+    // Verify audit chain and manual channel provenance
+    try (var conn = db.open()) {
+      var manualAuditRows =
+          AdminSupport.rows(
+              conn,
+              "SELECT after_json FROM p9_admin_audit_log WHERE action='backup' AND target=?",
+              manualManifest);
+      ok(
+          !manualAuditRows.isEmpty()
+              && String.valueOf(manualAuditRows.getFirst().get("after_json"))
+                  .contains("\"channel\":\"manual\""),
+          "manual backup audit records channel=manual");
+      ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after manual backup tests");
+    }
+  }
+
+  private static List<HttpResponse<String>> runConcurrentBackups(
+      HttpClient adminClient, String base, String aCookie, String csrf) throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    CountDownLatch ready = new CountDownLatch(2);
+    CountDownLatch go = new CountDownLatch(1);
+    try {
+      List<Future<HttpResponse<String>>> futures = new ArrayList<>();
+      for (int i = 0; i < 2; i++) {
+        futures.add(
+            pool.submit(
+                () -> {
+                  ready.countDown();
+                  go.await(5, TimeUnit.SECONDS);
+                  return post(
+                      adminClient, base + "/api/gm", aCookie, csrf, form("action", "backup"));
+                }));
+      }
+      ok(ready.await(5, TimeUnit.SECONDS), "concurrent backup threads ready");
+      go.countDown();
+      List<HttpResponse<String>> responses = new ArrayList<>(2);
+      for (var future : futures) {
+        responses.add(future.get(30, TimeUnit.SECONDS));
+      }
+      return responses;
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   private static void verifyGmRoleGrantAuditActive(Database db) throws Exception {

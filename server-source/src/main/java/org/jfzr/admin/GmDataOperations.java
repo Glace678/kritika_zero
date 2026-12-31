@@ -8,7 +8,6 @@ package org.jfzr.admin;
 import static org.jfzr.admin.AdminSupport.*;
 import java.sql.*;
 import java.util.*;
-import org.jfzr.data.SaveGuardianService;
 import org.jfzr.fairplay.FairPlayBanStore;
 
 final class GmDataOperations {
@@ -639,8 +638,16 @@ final class GmDataOperations {
                   null);
             });
     String manifest;
+    String channel;
     try {
-      manifest = executeBackupSnapshot(shared, keep);
+      if (shared != null) {
+        manifest = shared.snapshot().getFileName().toString();
+        channel = "shared";
+      } else {
+        var result = GmManualBackupStore.runBackup(services.db().file());
+        manifest = result.manifest();
+        channel = result.channel();
+      }
     } catch (Exception err) {
       recordBackupFailedAudit(user, mode, requestId, startAuditId, err);
       throw err;
@@ -658,6 +665,7 @@ final class GmDataOperations {
                   Map.of(),
                   Map.of(
                       "manifest", manifest,
+                      "channel", channel,
                       "requestId", requestId,
                       "startAuditId", startAuditId),
                   null);
