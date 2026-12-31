@@ -4,21 +4,27 @@
 // 【安全修改指南】这是清楚标记的原创训练道具，不是游戏商业网格、原版刀路或伤害权威源。
 package org.jfzr.physics.authored;
 
+import java.util.HashSet;
 import java.util.List;
 import org.jfzr.physics.authored.ScenePhysics.Contact;
 import org.jfzr.physics.authored.ScenePhysics.Control;
+import org.jfzr.physics.authored.ScenePhysics.Face;
 import org.jfzr.physics.authored.ScenePhysics.Geometry;
 import org.jfzr.physics.authored.ScenePhysics.Joint;
 import org.jfzr.physics.authored.ScenePhysics.Kind;
 import org.jfzr.physics.authored.ScenePhysics.Outcome;
 import org.jfzr.physics.authored.ScenePhysics.Rotation;
+import org.jfzr.physics.authored.ScenePhysics.Shard;
 import org.jfzr.physics.authored.ScenePhysics.Vector;
 
-final class TrainingLabLayout {
+public final class TrainingLabLayout {
   private static final int FIRST_TICK = 1;
   private static final int SECOND_TICK = 2;
   private static final int CLEARANCE_TICK = 3;
   private static final int FOLLOW_THROUGH_TICK = 4;
+  private static final int EXPECTED_SHARDS = 20;
+  private static final double VOLUME_REL_TOLERANCE = 1e-5;
+  private static final double TORQUE_TOLERANCE = 1e-9;
   private static final int ARTIST_SEED = 19593;
   private static final Rotation UPRIGHT = new Rotation(1, 0, 0, 0);
   private static final double CUT_HEIGHT = .96;
@@ -42,23 +48,109 @@ final class TrainingLabLayout {
 
   private TrainingLabLayout() {}
 
-  static Outcome doubleSlash(ScenePhysics provider) {
-    Outcome outcome = provider.evaluate(LAB, RIG, SWEEPS);
-    if (outcome.contacts().size() != SWEEPS.size() || outcome.shards().isEmpty()) {
-      throw new IllegalStateException("Incomplete authored scene; no room-side change");
+  public static Outcome doubleSlash(ScenePhysics provider) {
+    if (provider == null) {
+      throw new IllegalArgumentException("ScenePhysics provider must not be null");
     }
-    Contact first = outcome.contacts().getFirst();
-    Contact second = outcome.contacts().get(1);
-    Contact clear = outcome.contacts().get(2);
-    Contact finalHit = outcome.contacts().getLast();
-    int pieces = outcome.shards().size();
+    Outcome outcome = provider.evaluate(LAB, RIG, SWEEPS);
+    if (outcome == null || outcome.contacts().size() != SWEEPS.size()
+        || outcome.shards().size() != EXPECTED_SHARDS) {
+      throw new IllegalStateException("Incomplete authored scene; expected 4 contacts and 20 shards");
+    }
+    verifyContacts(outcome.contacts());
+    verifyRigTorque(outcome.contacts().getLast());
+    verifyShards(outcome.shards());
+    return outcome;
+  }
+
+  private static void verifyContacts(List<Contact> contacts) {
+    Contact first = contacts.getFirst();
+    Contact second = contacts.get(1);
+    Contact clear = contacts.get(2);
+    Contact finalHit = contacts.getLast();
     if (first.tick() != FIRST_TICK || second.tick() != SECOND_TICK || first.kind() != Kind.PROP
-        || second.kind() != Kind.PROP || first.fragments() != 0 || second.fragments() != pieces
-        || clear.tick() != CLEARANCE_TICK || clear.kind() != Kind.MISS || clear.fragments() != pieces
+        || second.kind() != Kind.PROP || first.fragments() != 0 || second.fragments() != EXPECTED_SHARDS
+        || clear.tick() != CLEARANCE_TICK || clear.kind() != Kind.MISS || clear.fragments() != EXPECTED_SHARDS
         || finalHit.tick() != FOLLOW_THROUGH_TICK || finalHit.kind() != Kind.RIG
-        || finalHit.joint() != 1 || finalHit.fragments() != pieces) {
+        || finalHit.joint() != 1 || finalHit.fragments() != EXPECTED_SHARDS) {
       throw new IllegalStateException("Unexpected authored scene contact sequence");
     }
-    return outcome;
+  }
+
+  private static void verifyRigTorque(Contact hit) {
+    double inverseInertia = RIG.get(hit.joint()).inverseInertia();
+    double ax = hit.point().x() - hit.anchor().x();
+    double ay = hit.point().y() - hit.anchor().y();
+    double az = hit.point().z() - hit.anchor().z();
+    Vector impulse = hit.impulse();
+    double tx = ay * impulse.z() - az * impulse.y();
+    double ty = az * impulse.x() - ax * impulse.z();
+    double tz = ax * impulse.y() - ay * impulse.x();
+    if (!Double.isFinite(tx) || !Double.isFinite(ty) || !Double.isFinite(tz)) {
+      throw new IllegalStateException("Non-finite authored scene rig torque");
+    }
+    if (!matchesScaled(hit.torque(), tx, ty, tz, 1.0)
+        || !matchesScaled(hit.angularDelta(), tx, ty, tz, inverseInertia)) {
+      throw new IllegalStateException("Authored scene rig torque or angularDelta mismatch");
+    }
+  }
+
+  private static boolean matchesScaled(Vector measured, double tx, double ty, double tz, double scale) {
+    return Math.abs(measured.x() - tx * scale) <= TORQUE_TOLERANCE
+        && Math.abs(measured.y() - ty * scale) <= TORQUE_TOLERANCE
+        && Math.abs(measured.z() - tz * scale) <= TORQUE_TOLERANCE;
+  }
+
+  private static void verifyShards(List<Shard> shards) {
+    double totalVolume = 0.0;
+    for (Shard shard : shards) {
+      totalVolume += verifyClosedShardVolume(shard);
+    }
+    double expectedVolume = 8.0 * LAB.half().x() * LAB.half().y() * LAB.half().z();
+    double relError = Math.abs(totalVolume - expectedVolume) / expectedVolume;
+    if (!Double.isFinite(totalVolume) || relError >= VOLUME_REL_TOLERANCE) {
+      throw new IllegalStateException("Authored scene total shard volume mismatch");
+    }
+  }
+
+  private static double verifyClosedShardVolume(Shard shard) {
+    HashSet<Long> halfEdges = new HashSet<>(shard.faces().size() * 4);
+    double signedVolume = 0.0;
+    for (Face face : shard.faces()) {
+      addHalfEdge(halfEdges, face.a(), face.b());
+      addHalfEdge(halfEdges, face.b(), face.c());
+      addHalfEdge(halfEdges, face.c(), face.a());
+      signedVolume += determinant(shard, face) / 6.0;
+    }
+    for (long edge : halfEdges) {
+      int from = (int) (edge >>> 32);
+      int to = (int) edge;
+      if (!halfEdges.contains(halfEdgeKey(to, from))) {
+        throw new IllegalStateException("Open or non-oriented manifold shard");
+      }
+    }
+    if (!Double.isFinite(signedVolume) || signedVolume <= 0.0) {
+      throw new IllegalStateException("Non-positive oriented shard volume");
+    }
+    return signedVolume;
+  }
+
+  private static void addHalfEdge(HashSet<Long> halfEdges, int from, int to) {
+    if (!halfEdges.add(halfEdgeKey(from, to))) {
+      throw new IllegalStateException("Duplicate directed half-edge in shard");
+    }
+  }
+
+  private static long halfEdgeKey(int from, int to) {
+    return (((long) from) << 32) | (to & 0xffffffffL);
+  }
+
+  private static double determinant(Shard shard, Face face) {
+    Vector a = shard.points().get(face.a());
+    Vector b = shard.points().get(face.b());
+    Vector c = shard.points().get(face.c());
+    return a.x() * (b.y() * c.z() - b.z() * c.y())
+        + a.y() * (b.z() * c.x() - b.x() * c.z())
+        + a.z() * (b.x() * c.y() - b.y() * c.x());
   }
 }
