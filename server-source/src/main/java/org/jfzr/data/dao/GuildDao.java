@@ -36,6 +36,8 @@ public final class GuildDao {
   public static final String RULE_RENAME_GOLD_COST = "GuildRenameGoldCost";
   private static final int DEFAULT_MAX_GUILD_ID_LENGTH = 12;
   static final String ALIVE_CHARACTER_PREDICATE = "delete_at IS NULL";
+  static final String ISO_DELETE_AT_GLOB =
+      "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]*";
   private static final WeakHashMap<Database, Boolean> DELETE_AT_COLUMN_CACHE =
       new WeakHashMap<>();
   private static final ThreadLocal<Database> ACTIVE_DATABASE = new ThreadLocal<>();
@@ -70,6 +72,28 @@ public final class GuildDao {
       return ALIVE_CHARACTER_PREDICATE;
     }
     return alias + ".delete_at IS NULL";
+  }
+
+  static String expiredDeletedPredicate(Connection connection, String alias) throws SQLException {
+    if (!hasDeleteAtColumn(ACTIVE_DATABASE.get(), connection)) {
+      return "1=0";
+    }
+    String column = deleteAtColumn(alias);
+    return "(" + column + " IS NOT NULL AND trim(" + column + ") != '' AND "
+        + column + " GLOB '" + ISO_DELETE_AT_GLOB + "' AND " + column + " <= ?)";
+  }
+
+  static String occupyingPredicate(Connection connection, String alias) throws SQLException {
+    if (!hasDeleteAtColumn(ACTIVE_DATABASE.get(), connection)) {
+      return "1=1";
+    }
+    String column = deleteAtColumn(alias);
+    return "(" + column + " IS NULL OR trim(" + column + ") = '' OR ("
+        + column + " GLOB '" + ISO_DELETE_AT_GLOB + "' AND " + column + " > ?))";
+  }
+
+  private static String deleteAtColumn(String alias) {
+    return (alias == null || alias.isEmpty()) ? "delete_at" : alias + ".delete_at";
   }
 
   private static boolean hasDeleteAtColumn(Database database, Connection connection)

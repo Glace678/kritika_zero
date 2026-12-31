@@ -289,7 +289,7 @@ public final class GuildLifecycleAdversarialRegression {
     System.out.println("PASS Case D: soft-deleted twin name isolation for character, invite & floatingLabels");
   }
 
-  // Case E: 72h soft-delete grace period does not block capacity and preserves membership on restore
+  // Case E: 72h soft-delete grace period reserves capacity and preserves membership on restore
   private static void verifyCaseEGracePeriodRestore(Database db, GuildDao dao) throws Exception {
     CharacterDao chars = new CharacterDao(db);
     addChar(db, 501, 40, "CaseEMaster");
@@ -301,11 +301,11 @@ public final class GuildLifecycleAdversarialRegression {
         + "(501,5001,'MASTER',1),(502,5001,'NORMAL',2),(503,5001,'NORMAL',3)");
 
     require(chars.markDeleted("adv-test", "CaseEMemberB"), "Case E: markDeleted succeeds");
-    require(dao.memberCount(5001) == 2, "Case E: soft-deleted member must not count toward capacity");
+    require(dao.memberCount(5001) == 2, "Case E: visible memberCount must exclude soft-deleted member");
 
     GuildDao.Change apply = dao.apply(504, 5001, "CaseEGuild", "join while grace");
-    require(apply.result() == 0 && apply.changed(),
-        "Case E: soft-deleted member in grace period must not block new application");
+    require(apply.result() == 6 && !apply.changed(),
+        "Case E: soft-deleted member in grace period must still reserve capacity (result 6)");
     require(rawCount(db, "guild_member", 5001) == 3,
         "Case E: grace-period member row must NOT be physically pruned");
 
@@ -314,7 +314,7 @@ public final class GuildLifecycleAdversarialRegression {
         "Case E: restored member must retain guild membership");
     require(dao.memberCount(5001) == 3 && dao.members(5001).size() == 3,
         "Case E: restored member must reappear in count and roster");
-    System.out.println("PASS Case E: 72h grace-period isolation & restore membership preservation");
+    System.out.println("PASS Case E: 72h grace-period capacity reservation & restore membership preservation");
   }
 
   // Case F: Full 26-table guild dissolution cleanup & rival/zone isolation
@@ -449,6 +449,138 @@ public final class GuildLifecycleAdversarialRegression {
     }
   }
 
+  // Case G: Soft-delete/restore capacity bypass blocked across apply, invite, approve & acceptInvite
+  private static void verifyCaseGSoftDeleteCapacityBypassBlocked(Database db, GuildDao dao)
+      throws Exception {
+    CharacterDao chars = new CharacterDao(db);
+    addChar(db, 701, 60, "Wind");
+    addChar(db, 702, 61, "Snow");
+    addChar(db, 703, 62, "Leaf");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(7001,'CapGuild',701,2)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at,contribution) VALUES"
+        + "(701,7001,'MASTER',1,100),(702,7001,'NORMAL',2,777)");
+    exec(db, "INSERT INTO guild_application(guild_id,character_id,memo,created_at) VALUES(7001,703,'pre-app',10)");
+    exec(db, "INSERT INTO guild_invitation(guild_id,character_id,inviter_id,created_at) VALUES(7001,703,701,10)");
+
+    require(chars.markDeleted("adv-test", "Snow"), "Case G: Snow markDeleted succeeds");
+    require(dao.memberCount(7001) == 1, "Case G: visible memberCount excludes soft-deleted Snow");
+
+    GuildDao.Change apply = dao.apply(703, 7001, "CapGuild", "bypass apply");
+    require(apply.result() == 6 && !apply.changed(),
+        "Case G: apply must reject with 6 while Snow is in grace period");
+
+    GuildDao.Change invite = dao.invite(701, "CapGuild", "Wind", "Leaf");
+    require(invite.result() == 8 && !invite.changed(),
+        "Case G: invite must reject with 8 while Snow is in grace period");
+
+    GuildDao.Change approve = dao.approve(701, "CapGuild", 703, true);
+    require(approve.result() == 6 && !approve.changed(),
+        "Case G: approve must reject with 6 while Snow is in grace period");
+
+    GuildDao.Change accept = dao.acceptInvite(703, "CapGuild", 7001, "Wind", 701, "Leaf", true);
+    require(accept.result() == 6 && !accept.changed(),
+        "Case G: acceptInvite must reject with 6 while Snow is in grace period");
+
+    require(chars.restore("adv-test", "Snow"), "Case G: Snow restore within 72h succeeds");
+    require(dao.memberCount(7001) == 2 && rawCount(db, "guild_member", 7001) == 2,
+        "Case G: guild must remain at exact capacity 2 after restore");
+    List<GuildDao.Member> roster = dao.members(7001);
+    GuildDao.Member restoredSnow = roster.stream()
+        .filter(member -> member.character() == 702L)
+        .findFirst()
+        .orElse(null);
+    require(restoredSnow != null && "NORMAL".equals(restoredSnow.grade())
+            && restoredSnow.contribution() == 777L,
+        "Case G: restored Snow must keep grade and contribution");
+    System.out.println("PASS Case G: soft-delete/restore capacity bypass blocked across all 4 entry points");
+  }
+
+  // Case H: MaxApplicantCount includes grace-period soft-deleted applicants
+  private static void verifyCaseHSoftDeleteApplicantLimit(Database db, GuildDao dao)
+      throws Exception {
+    CharacterDao chars = new CharacterDao(db);
+    addChar(db, 801, 63, "CaseHMaster");
+    addChar(db, 802, 64, "CaseHAppGrace");
+    addChar(db, 803, 65, "CaseHAppNew");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(8001,'AppCapGuild',801,10)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES(801,8001,'MASTER',1)");
+    exec(db, "UPDATE guild_rule SET value='1' WHERE key='MaxApplicantCount'");
+    try {
+      require(dao.apply(802, 8001, "AppCapGuild", "first").result() == 0,
+          "Case H: initial applicant succeeds");
+      require(chars.markDeleted("adv-test", "CaseHAppGrace"),
+          "Case H: applicant markDeleted succeeds");
+      require(dao.applicants(8001).isEmpty(),
+          "Case H: visible applicants must hide soft-deleted applicant");
+
+      GuildDao.Change blocked = dao.apply(803, 8001, "AppCapGuild", "second");
+      require(blocked.result() == 4 && !blocked.changed(),
+          "Case H: new applicant must be rejected with 4 while grace-period applicant occupies slot");
+      require(rawCount(db, "guild_application", 8001) == 1,
+          "Case H: grace-period application row must be preserved");
+    } finally {
+      exec(db, "UPDATE guild_rule SET value='5' WHERE key='MaxApplicantCount'");
+    }
+    System.out.println("PASS Case H: MaxApplicantCount counts grace-period soft-deleted applicants");
+  }
+
+  // Case I: Expired soft-deleted members/applicants/invitations are pruned and release slots
+  private static void verifyCaseIExpiredGracePeriodRelease(Database db, GuildDao dao)
+      throws Exception {
+    CharacterDao chars = new CharacterDao(db);
+    String expiredAt = LocalDateTime.now().minusHours(1).toString();
+
+    // I1: apply + approve path on CapGuild after Snow expires
+    exec(db, "DELETE FROM guild_application WHERE guild_id=7001");
+    exec(db, "DELETE FROM guild_invitation WHERE guild_id=7001");
+    exec(db, "UPDATE game_character SET delete_at='" + expiredAt + "' WHERE id=702");
+    require(!chars.restore("adv-test", "Snow"),
+        "Case I1: expired Snow must not be restorable");
+
+    GuildDao.Change apply = dao.apply(703, 7001, "CapGuild", "join after expiry");
+    require(apply.result() == 0 && apply.changed(),
+        "Case I1: apply must succeed after expired Snow is pruned");
+    require(rawCount(db, "guild_member", 7001) == 1,
+        "Case I1: expired Snow guild_member row must be pruned on write");
+
+    GuildDao.Change approve = dao.approve(701, "CapGuild", 703, true);
+    require(approve.result() == 0 && approve.changed(),
+        "Case I1: approve must admit Leaf into freed slot");
+    require(dao.memberCount(7001) == 2 && rawCount(db, "guild_member", 7001) == 2,
+        "Case I1: CapGuild must have 2 living and 2 raw members after Leaf joins");
+
+    // I2: invite + acceptInvite path & expired application/invitation pruning
+    addChar(db, 901, 66, "CaseIMaster");
+    addChar(db, 902, 67, "CaseIExpiredMember");
+    addChar(db, 903, 68, "CaseIExpiredApp");
+    addChar(db, 904, 69, "CaseIExpiredInvitee");
+    addChar(db, 905, 70, "CaseINewInvitee");
+    exec(db, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(9001,'ExpInvGuild',901,2)");
+    exec(db, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
+        + "(901,9001,'MASTER',1),(902,9001,'NORMAL',2)");
+    exec(db, "INSERT INTO guild_application(guild_id,character_id,memo,created_at) VALUES(9001,903,'old',10)");
+    exec(db, "INSERT INTO guild_invitation(guild_id,character_id,inviter_id,created_at) VALUES(9001,904,901,10)");
+    exec(db, "UPDATE game_character SET delete_at='" + expiredAt + "' WHERE id IN (902,903,904)");
+
+    GuildDao.Change inv = dao.invite(901, "ExpInvGuild", "CaseIMaster", "CaseINewInvitee");
+    require(inv.result() == 0 && inv.changed() && inv.target() == 905L,
+        "Case I2: invite must prune expired member and succeed");
+    require(rawCount(db, "guild_member", 9001) == 1,
+        "Case I2: expired member row must be pruned on invite");
+    require(rawCount(db, "guild_application", 9001) == 0,
+        "Case I2: expired application row must be pruned on invite");
+    require(rawCount(db, "guild_invitation", 9001) == 1,
+        "Case I2: expired invitation row must be pruned leaving only CaseINewInvitee");
+
+    GuildDao.Change acc =
+        dao.acceptInvite(905, "ExpInvGuild", 9001, "CaseIMaster", 901, "CaseINewInvitee", true);
+    require(acc.result() == 0 && acc.changed(),
+        "Case I2: acceptInvite must succeed into freed slot");
+    require(dao.memberCount(9001) == 2 && rawCount(db, "guild_member", 9001) == 2,
+        "Case I2: ExpInvGuild must have 2 living and 2 raw members");
+    System.out.println("PASS Case I: expired grace-period cleanup releases member/application/invitation slots");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("guild-lifecycle-adversarial-");
     ServerConfig cfg = new ServerConfig("127.0.0.1", 39138, 39136, 39135,
@@ -465,9 +597,12 @@ public final class GuildLifecycleAdversarialRegression {
         verifyCaseCMasterSelfHeal(db, dao, ctx);
         verifyCaseDSoftDeletedTwinName(db, dao);
         verifyCaseEGracePeriodRestore(db, dao);
+        verifyCaseGSoftDeleteCapacityBypassBlocked(db, dao);
+        verifyCaseHSoftDeleteApplicantLimit(db, dao);
+        verifyCaseIExpiredGracePeriodRelease(db, dao);
         verifyCaseFDissolveAll26Tables(db, dao);
       }
     }
-    System.out.println("PASS GuildLifecycleAdversarialRegression: all cases A-F verified");
+    System.out.println("PASS GuildLifecycleAdversarialRegression: all cases A-I verified");
   }
 }

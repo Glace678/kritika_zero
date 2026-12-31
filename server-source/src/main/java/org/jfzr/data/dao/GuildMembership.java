@@ -9,6 +9,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Objects;
 import org.jfzr.economy.zenith.GuildGoldJournal;
@@ -99,12 +100,55 @@ final class GuildMembership {
           : "DELETE FROM guild_invitation WHERE guild_id=? AND character_id NOT IN (SELECT id FROM game_character)";
       executeGuildDelete(connection, inviteSql, guildId);
     }
+    pruneExpiredSoftDeletedRows(connection, guildId);
+  }
+
+  private static void pruneExpiredSoftDeletedRows(Connection connection, long guildId)
+      throws SQLException {
+    String expired = GuildDao.expiredDeletedPredicate(connection, "");
+    if (expired.indexOf('?') < 0) {
+      return;
+    }
+    String nowText = LocalDateTime.now().toString();
+    String expiredIds = "SELECT id FROM game_character WHERE " + expired;
+    for (String table : List.of("guild_member", "guild_application")) {
+      if (!GuildDao.hasTable(connection, table)) {
+        continue;
+      }
+      String sql = "DELETE FROM " + table + " WHERE guild_id=? AND character_id IN ("
+          + expiredIds + ")";
+      executeGuildDeleteWithTimestamps(connection, sql, guildId, nowText);
+    }
+    if (!GuildDao.hasTable(connection, "guild_invitation")
+        || !GuildDao.hasColumn(connection, "guild_invitation", "guild_id")) {
+      return;
+    }
+    if (GuildDao.hasColumn(connection, "guild_invitation", "inviter_id")) {
+      String inviteSql = "DELETE FROM guild_invitation WHERE guild_id=? AND ("
+          + "character_id IN (" + expiredIds + ") OR inviter_id IN (" + expiredIds + "))";
+      executeGuildDeleteWithTimestamps(connection, inviteSql, guildId, nowText, nowText);
+    } else {
+      String inviteSql = "DELETE FROM guild_invitation WHERE guild_id=?"
+          + " AND character_id IN (" + expiredIds + ")";
+      executeGuildDeleteWithTimestamps(connection, inviteSql, guildId, nowText);
+    }
   }
 
   private static void executeGuildDelete(Connection connection, String sql, long guildId)
       throws SQLException {
     try (PreparedStatement delete = connection.prepareStatement(sql)) {
       delete.setLong(1, guildId);
+      delete.executeUpdate();
+    }
+  }
+
+  private static void executeGuildDeleteWithTimestamps(
+      Connection connection, String sql, long guildId, String... timestamps) throws SQLException {
+    try (PreparedStatement delete = connection.prepareStatement(sql)) {
+      delete.setLong(1, guildId);
+      for (int index = 0; index < timestamps.length; index++) {
+        delete.setString(index + 2, timestamps[index]);
+      }
       delete.executeUpdate();
     }
   }
@@ -365,12 +409,17 @@ final class GuildMembership {
   }
 
   static int count(Connection connection, String countKey, long countId) throws Exception {
-    String sql = GuildDao.hasTable(connection, "game_character")
+    boolean hasCharacterTable = GuildDao.hasTable(connection, "game_character");
+    String occupying = hasCharacterTable ? GuildDao.occupyingPredicate(connection, "ch") : null;
+    String sql = hasCharacterTable
         ? "SELECT count(*) FROM " + countKey + " t JOIN game_character ch ON ch.id=t.character_id"
-            + " WHERE t.guild_id=? AND " + GuildDao.alivePredicate(connection, "ch")
+            + " WHERE t.guild_id=? AND " + occupying
         : "SELECT count(*) FROM " + countKey + " t WHERE t.guild_id=?";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, countId);
+      if (occupying != null && occupying.indexOf('?') >= 0) {
+        statement.setString(2, LocalDateTime.now().toString());
+      }
       try (ResultSet rows = statement.executeQuery()) {
         rows.next();
         return rows.getInt(1);
