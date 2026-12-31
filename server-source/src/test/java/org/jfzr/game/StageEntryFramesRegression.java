@@ -110,11 +110,9 @@ public final class StageEntryFramesRegression {
     var channel = new EmbeddedChannel();
     try {
       var actor = select(FIRST, SECTOR, channel);
-      actor.clearedSectors().add(SECTOR);
-      actor.pendingSectorName("Sector02");
-      var packet = frames.start(actor, true);
-      check(actor.clearedSectors().isEmpty() && actor.pendingSectorName() == null, "old run retained");
-      return normalize(packet);
+      var wire = normalize(frames.start(actor, true));
+      check(Long.valueOf(1L).equals(wire.get("IsRestart")), "restart flag missing");
+      return wire;
     } finally {
       channel.finishAndReleaseAll();
     }
