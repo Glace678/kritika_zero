@@ -89,13 +89,15 @@ public final class MovementConsistencyValidator {
   private static final long SPIKE_WINDOW_MS = 6_000L;
   private static final double SPIKE_SPEED_MULTIPLIER = 1.8;
   private static final double SPIKE_MIN_STEP_RATIO = 0.25;
+  private static final long CLOCK_WINDOW_MS = 6000L;
   private static final long U32_WRAP_MOD = 1L << 32;
   private static final long U32_WRAP_MARGIN_MS = 60_000L;
 
   private final ServerPhysicsWorld world;
   private final Bounds bounds;
   private Vec accepted;
-  private long last = -1, lastClient = -1, start, clientStart, airStart = -1;
+  private long last = -1, lastClient = -1, start, clientStart, windowMaxClient, airStart = -1;
+  private boolean windowWrapped;
   private long longWindowDt, longWindowAdvanced;
   private long lastClientAdvanceAt = -1L;
   private long rollbackT0 = -1L, rollbackT1 = -1L, rollbackT2 = -1L;
@@ -161,6 +163,28 @@ public final class MovementConsistencyValidator {
     return Signal.OK;
   }
 
+  private void recordWindowClient(long client, boolean wrapped) {
+    if (wrapped) {
+      windowWrapped = true;
+      windowMaxClient = client;
+      return;
+    }
+    if (client > windowMaxClient
+        && (!windowWrapped || client < U32_WRAP_MOD - U32_WRAP_MARGIN_MS)) {
+      windowMaxClient = client;
+    }
+  }
+
+  private long computeAdvanced(long effectiveClient) {
+    if (!windowWrapped && effectiveClient >= clientStart) {
+      return effectiveClient - clientStart;
+    }
+    if (windowWrapped || (clientStart < U32_WRAP_MOD && effectiveClient < U32_WRAP_MOD)) {
+      return (effectiveClient + U32_WRAP_MOD) - clientStart;
+    }
+    return effectiveClient - clientStart;
+  }
+
   private Signal clock(long at, long client) {
     if (at < last) {
       return issue(CLOCK, 65, at - last, 0);
@@ -176,18 +200,21 @@ public final class MovementConsistencyValidator {
         if (!rollbackSignal.allowedEvent()) {
           return rollbackSignal;
         }
-        effectiveClient = lastClient;
       }
     }
+    recordWindowClient(client, wrapped);
 
     long dt = at - start;
-    if (dt < 6000) {
+    if (dt < CLOCK_WINDOW_MS) {
       return Signal.OK;
     }
 
-    long advanced = clientAdvance(clientStart, effectiveClient, wrapped);
+    long effectiveClient = windowWrapped ? windowMaxClient : Math.max(client, windowMaxClient);
+    long advanced = computeAdvanced(effectiveClient);
     start = at;
     clientStart = effectiveClient;
+    windowMaxClient = effectiveClient;
+    windowWrapped = false;
     reorderCount = 0;
     midRollbackCount = 0;
 
@@ -280,6 +307,8 @@ public final class MovementConsistencyValidator {
       if (last < 0 || authorized == Transition.STAGE_ENTRY) {
         start = at;
         clientStart = client;
+        windowMaxClient = client;
+        windowWrapped = false;
         drift = 0;
         reorderCount = 0;
         midRollbackCount = 0;
@@ -291,6 +320,8 @@ public final class MovementConsistencyValidator {
         rollbackT2 = -1L;
         spikePrev1 = -1L;
         spikePrev2 = -1L;
+      } else {
+        recordWindowClient(client, isU32Wrap(lastClient, client));
       }
       last = at;
       lastClient = client;

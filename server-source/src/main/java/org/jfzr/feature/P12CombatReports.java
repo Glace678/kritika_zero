@@ -885,44 +885,29 @@ public final class P12CombatReports {
       return;
     }
     boolean enforce = FairPlayReportBridge.enforceReportsEnabled();
-    long totalPlayerDelta = 0L;
-    long totalPlayerPositiveDelta = 0L;
-    boolean hasPlayerEntry = false;
     int playerSerial = session.playerSerial();
+    long totalPlayerDelta = 0L;
     long totalPositivePlayerDelta = 0L;
     int maxPositivePlayerDelta = 0;
+    boolean hasPlayerEntry = false;
     for (int i = 0; i < count; i++) {
       int serial = (int) r.u32();
       int deltaMp = (int) r.u32();
       if (serial == playerSerial) {
         totalPlayerDelta += deltaMp;
         if (deltaMp > 0) {
-          totalPlayerPositiveDelta += deltaMp;
+          totalPositivePlayerDelta = saturatingAddPositive(totalPositivePlayerDelta, deltaMp);
+          if (deltaMp > maxPositivePlayerDelta) {
+            maxPositivePlayerDelta = deltaMp;
+          }
         }
         hasPlayerEntry = true;
       }
     }
-    if (totalPlayerPositiveDelta > 0L) {
-      int checkedDelta = (int) Math.min(Integer.MAX_VALUE, totalPlayerPositiveDelta);
-      Signal signal = FairPlayReportBridge.checkMpDelta(db, session, playerSerial, checkedDelta);
+    if (totalPositivePlayerDelta > 0L) {
+      int clampedPositive = (int) Math.min(Integer.MAX_VALUE, totalPositivePlayerDelta);
+      Signal signal = FairPlayReportBridge.checkMpDelta(db, session, playerSerial, clampedPositive);
       if (!signal.allowedEvent() && enforce) {
-        return;
-      }
-      if (serial == session.playerSerial() && deltaMp > 0) {
-        totalPositivePlayerDelta = saturatingAddPositive(totalPositivePlayerDelta, deltaMp);
-        if (deltaMp > maxPositivePlayerDelta) {
-          maxPositivePlayerDelta = deltaMp;
-        }
-      }
-    }
-    if (totalPositivePlayerDelta > maxPositivePlayerDelta) {
-      int clampedTotal =
-          totalPositivePlayerDelta > Integer.MAX_VALUE
-              ? Integer.MAX_VALUE
-              : (int) totalPositivePlayerDelta;
-      Signal totalSignal =
-          FairPlayReportBridge.checkMpDelta(db, session, session.playerSerial(), clampedTotal);
-      if (!totalSignal.allowedEvent() && enforce) {
         return;
       }
     }

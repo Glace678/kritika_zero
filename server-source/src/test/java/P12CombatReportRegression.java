@@ -1607,6 +1607,7 @@ public final class P12CombatReportRegression {
     verifyEncounterGeometryLegitMovementAndTeleport();
     verifyRebirthGateFlightPhysicsAndClockJitter();
     verifyReviveAuthRadiusAndTerminalGuards();
+    verifySec01ClockSlopeAndResourceWindowHardening();
     verifyTelemetryBudgetAndEconomyProtocolHooks();
     verifyMotionOnlyTelemetryLifecycleAndArchive();
     verifyTelemetryMotionChannelPauseAndConcurrency();
@@ -2247,6 +2248,96 @@ public final class P12CombatReportRegression {
         System.clearProperty("jfzr.resourceRoot");
       } else {
         System.setProperty("jfzr.resourceRoot", prevRoot);
+      }
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifySec01ClockSlopeAndResourceWindowHardening() throws Exception {
+    // 1. CASE 3A: 20x clock acceleration + 1ms rollback triggers CLOCK in first 6s window
+    var world = new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
+    var bounds =
+        new MovementConsistencyValidator.Bounds(
+            new Vec(-10_000, -1_000, -10_000), new Vec(10_000, 1_000, 10_000));
+    var auth = new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 120.0, 1000L);
+    var clockValidator = new MovementConsistencyValidator(world, bounds);
+    check(
+        clockValidator.observe(
+                0L, 0L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.STAGE_ENTRY)
+            == Signal.OK,
+        "SEC-01 3A anchor");
+    check(
+        clockValidator.observe(
+                5000L, 100_000L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE)
+            == Signal.OK,
+        "SEC-01 3A 20x advance inside window");
+    Signal clockSig =
+        clockValidator.observe(
+            6000L, 99_999L, Vec.ZERO, 0.0, auth, MovementConsistencyValidator.Transition.NONE);
+    check(clockSig.kind() == Signal.Kind.CLOCK, "SEC-01 3A 1ms rollback cannot bypass 6s drift");
+
+    // 2. CASE 3B & 3C via FairPlayReportBridge and P12CombatReports under enforceReports=true
+    Path dir = Files.createTempDirectory("p12-sec01-3bc-");
+    Path dbPath = dir.resolve("sec01_3bc.sqlite");
+    String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    Session session = new Session("p12-sec01-3bc", null, Stage.GAME);
+    session.characterId(601);
+    session.account("sec01_3bc_tester");
+    session.playerSerial(1601);
+    session.actorStatusValues(Map.of("MaxHp", 10_000.0, "MaxMp", 10_000.0));
+    session.combatPlayerHp(1_000.0);
+    session.combatPlayerMp(0.0);
+    try (Database db = new Database(dbPath.toString())) {
+      System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+
+      check(
+          FairPlayReportBridge.checkPosition(db, session, new float[] {0f, 0f, 0f}, 1000L)
+              == Signal.OK,
+          "SEC-01 3B ground anchor");
+      int flightCount = 0;
+      for (int step = 1; step <= 50; step++) {
+        Signal s =
+            FairPlayReportBridge.checkPosition(
+                db, session, new float[] {step * 4.5f, step * 2.0f, 0f}, 1000L + step * 50L);
+        if (s.kind() == Signal.Kind.FLIGHT) {
+          flightCount++;
+        }
+      }
+      check(flightCount > 0, "SEC-01 3B air-slope 50 steps triggers FLIGHT");
+
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_HEAL, healBody(1601, 5_000L)), null, null);
+      check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "SEC-01 3C first 50% heal ok");
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_HEAL, healBody(1601, 5_000L)), null, null);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.HP,
+          "SEC-01 3C second 50% heal within 2s triggers HP");
+      check(session.combatPlayerHp() == 6_000.0, "SEC-01 3C second 50% heal blocked");
+
+      int[] serials = new int[20];
+      int[] deltas = new int[20];
+      for (int i = 0; i < 20; i++) {
+        serials[i] = 1601;
+        deltas[i] = 500;
+      }
+      P12CombatReports.handle(
+          db,
+          session,
+          new Packet(P12CombatReports.OP_CHANGE_MP_RESULTS, mpBatchBody(serials, deltas)),
+          null,
+          null);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.RESOURCE,
+          "SEC-01 3C single packet 20x +500 MP triggers RESOURCE");
+      check(session.combatPlayerMp() == 0.0, "SEC-01 3C spoofed MP batch rejected atomically");
+    } finally {
+      P12CombatReports.clearState(session);
+      if (prevEnforce == null) {
+        System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
       }
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);

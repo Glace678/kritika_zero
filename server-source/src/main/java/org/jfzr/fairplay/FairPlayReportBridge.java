@@ -92,7 +92,13 @@ public final class FairPlayReportBridge {
   private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
       new ConcurrentHashMap<>();
 
+  private static final double GROUND_CONTACT_EPSILON = 0.3;
+  private static final double GROUND_CONFIRM_DY_EPSILON = 0.05;
   private static final double MAX_SLOPE_STEP_Y = 2.0;
+  private static final double MAX_CONTINUOUS_SLOPE_GAIN_Y = 6.0;
+  private static final double MAX_UNSUPPORTED_AIR_HEIGHT = 50.0;
+
+  private record ResourceSample(long atMs, long amount) {}
 
   private record RecoverySample(long atMs, long amount) {}
 
@@ -118,6 +124,11 @@ public final class FairPlayReportBridge {
 
     long longSum() {
       return longTotal;
+    }
+
+    void clear() {
+      samples.clear();
+      longTotal = 0L;
     }
 
     void record(long nowMs, long amount) {
@@ -155,6 +166,7 @@ public final class FairPlayReportBridge {
     long mobilityExpiresAtMs;
     volatile boolean highRisk;
     double lastGroundedY = Double.NaN;
+    double continuousSlopeGainY;
     volatile Signal lastSignal = Signal.OK;
     volatile Signal lastMovementSignal = Signal.OK;
     volatile long lastMovementViolationMs = 0L;
@@ -433,6 +445,9 @@ public final class FairPlayReportBridge {
         long nowMs = nextServerMs(state);
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
         state.lastGroundedY = vec.y();
+        state.continuousSlopeGainY = 0.0;
+        state.healWindow.clear();
+        state.mpWindow.clear();
         validator.observe(
             nowMs,
             state.lastClientMs,
@@ -471,6 +486,13 @@ public final class FairPlayReportBridge {
         MovementConsistencyValidator.Authority authority = resolveAuthority(state, nowMs);
         MovementConsistencyValidator.Transition transition = resolveTransition(state, nowMs);
         signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
+        if (signal.allowedEvent()
+            && state.continuousSlopeGainY >= MAX_CONTINUOUS_SLOPE_GAIN_Y
+            && vec.y() - ground > MAX_UNSUPPORTED_AIR_HEIGHT) {
+          signal =
+              Signal.issue(
+                  Signal.Kind.FLIGHT, 60, vec.y(), ground + MAX_UNSUPPORTED_AIR_HEIGHT);
+        }
         if (signal.allowedEvent()) {
           if (clientMs >= state.lastClientMs
               || MovementConsistencyValidator.isU32Wrap(state.lastClientMs, clientMs)) {
@@ -1431,16 +1453,26 @@ public final class FairPlayReportBridge {
 
   private static void updateGroundedY(
       SessionState state, Vec prevAccepted, Vec current, double ground) {
-    if (Double.isNaN(state.lastGroundedY) || current.y() <= ground) {
+    if (Double.isNaN(state.lastGroundedY) || prevAccepted == null) {
       state.lastGroundedY = current.y();
+      state.continuousSlopeGainY = 0.0;
       return;
     }
-    if (prevAccepted != null) {
-      double dy = current.y() - ground;
-      double planar = current.minus(prevAccepted).planar();
-      if (dy <= MAX_SLOPE_STEP_Y && planar >= dy * 2.0) {
-        state.lastGroundedY = current.y();
-      }
+    double stepDy = current.y() - prevAccepted.y();
+    if (current.y() <= ground + GROUND_CONTACT_EPSILON && stepDy <= GROUND_CONFIRM_DY_EPSILON) {
+      state.lastGroundedY = current.y();
+      state.continuousSlopeGainY = 0.0;
+      return;
+    }
+    double dy = current.y() - ground;
+    double planar = current.minus(prevAccepted).planar();
+    if (stepDy > 0.0
+        && dy > 0.0
+        && dy <= MAX_SLOPE_STEP_Y
+        && planar >= dy * 2.0
+        && state.continuousSlopeGainY + stepDy <= MAX_CONTINUOUS_SLOPE_GAIN_Y) {
+      state.continuousSlopeGainY += stepDy;
+      state.lastGroundedY = current.y();
     }
   }
 
@@ -1453,6 +1485,9 @@ public final class FairPlayReportBridge {
       if (worldChanged) {
         state.lastMovementSignal = Signal.OK;
         state.lastMovementViolationMs = 0L;
+        state.continuousSlopeGainY = 0.0;
+        state.healWindow.clear();
+        state.mpWindow.clear();
         float[] authPos = session == null ? null : session.scenePosition();
         if (validPosition(authPos)) {
           Vec baseline = new Vec(authPos[0], authPos[1], authPos[2]);
