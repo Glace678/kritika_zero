@@ -303,7 +303,9 @@ public final class RechallengeEntryTxnCleanupRegression {
           "CREATE TABLE IF NOT EXISTS NpcInfo (Id TEXT PRIMARY KEY, BaseNpcId TEXT, Rank TEXT, Level INTEGER)",
           "INSERT OR REPLACE INTO NpcInfo(Id, BaseNpcId, Rank, Level) VALUES('Boss_Goblin01', 'Goblin', 'BOSS', 60)",
           "CREATE TABLE IF NOT EXISTS IntrusionInfo (Id TEXT, StageId TEXT, NpcId TEXT, Probability REAL, DropId TEXT)",
-          "INSERT INTO IntrusionInfo(Id, StageId, NpcId, Probability, DropId) VALUES('INT_1', 'Ep05Stage01', 'Npc_Intruder_01', 1.0, 'Drop_01')");
+          "INSERT INTO IntrusionInfo(Id, StageId, NpcId, Probability, DropId) VALUES('INT_1', 'Ep05Stage01', 'Npc_Intruder_01', 1.0, 'Drop_01')",
+          "CREATE TABLE IF NOT EXISTS p12_gm_privilege (account_login TEXT PRIMARY KEY, gm_level INTEGER)",
+          "INSERT OR REPLACE INTO p12_gm_privilege(account_login, gm_level) VALUES('Acc401', 1)");
 
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Session hero = newOnlineSession("rech-clean", ch, 401, 9401L, 5401, "Ep05Stage01");

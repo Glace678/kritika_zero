@@ -417,6 +417,15 @@ public final class StageLobbyStateStore {
       rejectTransformMonster(overrides);
       return;
     }
+    if (!P12CombatStageService.hasGmPrivilege(dao, clientSession)) {
+      log.warn(
+          "[Security] rejected unprivileged transform monster op=0x{} account='{}' npcId='{}'",
+          Integer.toHexString(P12CombatStageService.OP_TRANSFORM_MONSTER),
+          P12CombatStageService.safeAccount(clientSession),
+          npcId);
+      rejectTransformMonster(overrides);
+      return;
+    }
     StaticNpcLookup staticLookup = lookupStaticNpcProfile(dao, npcId);
     boolean liveSession = clientSession.channel() != null;
     if (staticLookup.catalogPresent() && staticLookup.profile() == null) {
@@ -1704,6 +1713,17 @@ public final class StageLobbyStateStore {
     return "";
   }
 
+  private static final String TRANSFORM_UPSERT_SQL =
+      "INSERT INTO g12_stage_transform_state "
+          + "(character_id, run_key, stage_id, target_serial, npc_id, source_table, "
+          + "base_npc_id, npc_rank, npc_level, move_position, updated_at) "
+          + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+          + "ON CONFLICT(character_id, run_key) DO UPDATE SET stage_id = excluded.stage_id, "
+          + "target_serial = excluded.target_serial, npc_id = excluded.npc_id, "
+          + "source_table = excluded.source_table, base_npc_id = excluded.base_npc_id, "
+          + "npc_rank = excluded.npc_rank, npc_level = excluded.npc_level, "
+          + "move_position = excluded.move_position, updated_at = excluded.updated_at";
+
   private static void applyTransformMonster(
       P12WaveStateDao dao,
       int characterId,
@@ -1712,6 +1732,9 @@ public final class StageLobbyStateStore {
       String npcId,
       NpcTransformProfile profile,
       boolean movePos) {
+    if (!P12CombatStageService.hasGmPrivilege(dao, clientSession)) {
+      return;
+    }
     double profileMaxHp = profile == null ? 0.0 : profile.maxHp();
     int npcLevel = profile == null ? 0 : profile.level();
     if (targetSerial > 0 && isCombatReadable(clientSession)) {
@@ -1727,17 +1750,7 @@ public final class StageLobbyStateStore {
         true,
         conn -> {
           ensureSchema(conn);
-          String sql =
-              "INSERT INTO g12_stage_transform_state "
-                  + "(character_id, run_key, stage_id, target_serial, npc_id, source_table, "
-                  + "base_npc_id, npc_rank, npc_level, move_position, updated_at) "
-                  + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                  + "ON CONFLICT(character_id, run_key) DO UPDATE SET stage_id = excluded.stage_id, "
-                  + "target_serial = excluded.target_serial, npc_id = excluded.npc_id, "
-                  + "source_table = excluded.source_table, base_npc_id = excluded.base_npc_id, "
-                  + "npc_rank = excluded.npc_rank, npc_level = excluded.npc_level, "
-                  + "move_position = excluded.move_position, updated_at = excluded.updated_at";
-          try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          try (PreparedStatement ps = conn.prepareStatement(TRANSFORM_UPSERT_SQL)) {
             ps.setInt(1, characterId);
             ps.setString(2, runKey);
             ps.setString(3, stageId);

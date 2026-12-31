@@ -1472,10 +1472,11 @@ public final class LoopG12StageRankingEventRegression {
         "offline combat dungeon still rejected");
   }
 
-  private static void verifyTransformRechallengeAndLobbyReady(Database db, P12WaveStateDao dao) {
+  private static void verifyTransformRechallengeAndLobbyReady(Database db, P12WaveStateDao dao)
+      throws Exception {
     Session hero = makeSession(601, 601L, 6010, "LobbyHero");
 
-    // 0xD509: empty, village, and invalid NpcId rejected; active dungeon + valid NpcId persisted
+    // 0xD509: empty, village, non-GM, and invalid NpcId rejected; GM + active dungeon + valid NpcId persisted
     Map<String, Object> emptyTransform =
         dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, new byte[0]);
     check(Boolean.FALSE.equals(emptyTransform.get("IsValiationPass"))
@@ -1496,6 +1497,19 @@ public final class LoopG12StageRankingEventRegression {
         && "".equals(dao.loadProgressionValue(601, "active_transform_monster", "")),
         "0xD509 rejects unsafe NpcId");
 
+    Map<String, Object> nonGmTransform =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, goblinMoveBody);
+    check(Boolean.FALSE.equals(nonGmTransform.get("IsValiationPass"))
+        && "".equals(nonGmTransform.get("NpcId"))
+        && "".equals(dao.loadProgressionValue(601, "active_transform_monster", ""))
+        && StageLobbyStateStore.loadActiveTransform(dao, 601, hero) == null,
+        "non-GM 0xD509 rejected even in active dungeon");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS p12_gm_privilege (account_login TEXT PRIMARY KEY, gm_level INTEGER)");
+      st.execute("INSERT OR REPLACE INTO p12_gm_privilege (account_login, gm_level) VALUES ('LobbyHero', 1)");
+    }
+
     Map<String, Object> okTransform =
         dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, goblinMoveBody);
     check(Boolean.TRUE.equals(okTransform.get("IsValiationPass"))
@@ -1503,7 +1517,7 @@ public final class LoopG12StageRankingEventRegression {
         && "Boss_Goblin01".equals(okTransform.get("NpcId"))
         && "Boss_Goblin01".equals(dao.loadProgressionValue(601, "active_transform_monster", ""))
         && dao.loadProgressionLevel(601, "active_transform_monster", 0) == 1,
-        "valid 0xD509 persists active_transform_monster with move flag");
+        "valid GM 0xD509 persists active_transform_monster with move flag");
 
     Map<String, Object> noMoveTransform = dispatchAndDecode(
         db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, RoleListBuilder.wstr("Mob_Wolf02"));
@@ -1511,13 +1525,17 @@ public final class LoopG12StageRankingEventRegression {
         && Boolean.FALSE.equals(noMoveTransform.get("IsMovePosition"))
         && "Mob_Wolf02".equals(noMoveTransform.get("NpcId"))
         && "Mob_Wolf02".equals(dao.loadProgressionValue(601, "active_transform_monster", "")),
-        "valid 0xD509 without move flag updates state");
+        "valid GM 0xD509 without move flag updates state");
 
     Map<String, Object> emptyAfterValid =
         dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, new byte[0]);
     check(Boolean.FALSE.equals(emptyAfterValid.get("IsValiationPass"))
         && "Mob_Wolf02".equals(dao.loadProgressionValue(601, "active_transform_monster", "")),
         "invalid 0xD509 does not overwrite persisted transform");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_gm_privilege WHERE account_login = 'LobbyHero'");
+    }
 
     // 0x1825, 0x1B9D, 0x2A96, 0x749E and 0xBDD4 vs 0x23BE
     hero.currentStage("");

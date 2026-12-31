@@ -351,29 +351,74 @@ public final class StageIntrusionSummonTransformRegression {
       st.execute("CREATE TABLE NpcInfo (Id TEXT, Rank TEXT, Level INTEGER, MaxHp REAL)");
       st.execute("CREATE TABLE NamedNpc (Id TEXT, BaseNpcId TEXT, Rank TEXT, MaxHp REAL)");
       st.execute("CREATE TABLE NpcTransformInfo (source_npc_id TEXT, target_npc_id TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS p12_gm_privilege (account_login TEXT PRIMARY KEY, gm_level INTEGER)");
+      st.execute("CREATE TABLE IF NOT EXISTS account (id INTEGER PRIMARY KEY, banned INTEGER NOT NULL DEFAULT 0)");
       st.execute("INSERT INTO NpcInfo VALUES ('Boss_Goblin01', 'BOSS', 45, 4500.0)");
       st.execute("INSERT INTO NpcInfo VALUES ('Mob_Slime01', 'NORMAL', 10, 1200.0)");
       st.execute("INSERT INTO NpcInfo VALUES ('Mob_Slime02', 'NORMAL', 15, 3000.0)");
       st.execute("INSERT INTO NpcInfo VALUES ('QuestBoss_999', 'BOSS', 60, 99999.0)");
+      st.execute("INSERT INTO NpcInfo VALUES ('NPC_TOWN_QUEST_GIVER', 'NORMAL', 1, 100.0)");
+      st.execute("INSERT INTO NpcInfo VALUES ('MOB_LOW_SLIME', 'NORMAL', 5, 500.0)");
       st.execute("INSERT INTO NamedNpc VALUES ('Named_Shadow01', 'Boss_Goblin01', 'NAMED', 6000.0)");
       st.execute("INSERT INTO NpcTransformInfo VALUES ('Mob_Slime01', 'Mob_Slime02')");
+      st.execute("INSERT INTO account VALUES (51004, 0)");
     }
 
+    // PROBE-6 漏洞防复现：非 GM 在低级副本内对存活小怪发送 0xD509(NPC_TOWN_QUEST_GIVER) 必须被拒绝
+    Session probePlayer = makeOfflineSession(8108, 51008, "NormalSlimePlayer");
+    probePlayer.currentStage("STAGE_LOW_SLIME");
+    probePlayer.dungeonRunId("run-probe6-001");
+    spawnAliveMonster(probePlayer, 0, 5001, "MOB_LOW_SLIME");
+    byte[] townNpcBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("NPC_TOWN_QUEST_GIVER")).u8(1).toByteArray();
+    Map<String, Object> probe6Reply =
+        dispatchAndDecode(db, probePlayer, P12CombatStageService.OP_TRANSFORM_MONSTER, townNpcBody);
+    check(
+        Boolean.FALSE.equals(probe6Reply.get("IsValiationPass"))
+            && "".equals(probe6Reply.get("NpcId"))
+            && !probePlayer.hasQuestNpc("NPC_TOWN_QUEST_GIVER")
+            && "MOB_LOW_SLIME".equals(probePlayer.questNpcId(5001))
+            && StageLobbyStateStore.loadActiveTransform(dao, 8108, probePlayer) == null,
+        "0xD509 rejects non-GM PROBE-6 town quest NPC spoof and preserves questNpc");
+
     Session hero = makeOfflineSession(8104, 51004, "TransformHero");
+    hero.accountId(51004L);
     hero.currentStage("Ep01Stage03");
     hero.dungeonRunId("run-transform-001");
+
+    // 授予 GM 权限前：即使房间存在存活小怪且目标在白名单内，非 GM 会话发送 0xD509 仍被拒绝
+    spawnAliveMonster(hero, 0, 900201, "Mob_Slime01");
+    byte[] slime2PreGmBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(1).toByteArray();
+    Map<String, Object> nonGmReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime2PreGmBody);
+    check(
+        Boolean.FALSE.equals(nonGmReply.get("IsValiationPass"))
+            && "".equals(nonGmReply.get("NpcId"))
+            && "Mob_Slime01".equals(hero.questNpcId(900201))
+            && StageLobbyStateStore.loadActiveTransform(dao, 8104, hero) == null,
+        "0xD509 rejects non-GM session even for whitelisted target");
+
+    // 授予 GM 权限后验证原有 NpcInfo / NamedNpc / 死亡拒绝与封禁 GM 拒绝闭环
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO p12_gm_privilege (account_login, gm_level) VALUES ('TransformHero', 1)");
+    }
+
+    Session gmEmptyRoom = makeOfflineSession(8109, 51009, "TransformHero");
+    gmEmptyRoom.accountId(51004L);
+    gmEmptyRoom.currentStage("Ep01Stage03");
+    gmEmptyRoom.dungeonRunId("run-transform-empty-001");
 
     // 存在 NpcInfo 表但房间无存活怪物 -> 拒绝合法目标
     byte[] validBossBody =
         new PacketWriter().bytes(RoleListBuilder.wstr("Boss_Goblin01")).u8(1).toByteArray();
     Map<String, Object> noMonsterReply =
-        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, validBossBody);
+        dispatchAndDecode(db, gmEmptyRoom, P12CombatStageService.OP_TRANSFORM_MONSTER, validBossBody);
     check(
         Boolean.FALSE.equals(noMonsterReply.get("IsValiationPass")),
         "0xD509 rejects valid NpcInfo target when room has no alive monster");
 
     // 生成普通小怪 Mob_Slime01 后：不存在目标与非白名单任务目标均被拒绝
-    spawnAliveMonster(hero, 0, 900201, "Mob_Slime01");
     byte[] fakeBossBody =
         new PacketWriter().bytes(RoleListBuilder.wstr("Fake_Boss_999")).u8(1).toByteArray();
     Map<String, Object> fakeReply =
@@ -450,9 +495,22 @@ public final class StageIntrusionSummonTransformRegression {
     check(
         Boolean.FALSE.equals(deadRoomReply.get("IsValiationPass")),
         "0xD509 rejects transform after room monsters are destroyed");
+
+    // 将 GM 账号置为封禁状态后，即使存活怪与目标合法也必须被 hasGmPrivilege 拒绝
+    spawnAliveMonster(hero, 2, 900203, "Mob_Slime01");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE account SET banned = 1 WHERE id = 51004");
+    }
+    Map<String, Object> bannedGmReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime2Body);
+    check(
+        Boolean.FALSE.equals(bannedGmReply.get("IsValiationPass"))
+            && "".equals(bannedGmReply.get("NpcId")),
+        "0xD509 rejects banned GM account");
   }
 
-  private static void verifyLiveSessionTransformSpoofBlocked(Database db, P12WaveStateDao dao) {
+  private static void verifyLiveSessionTransformSpoofBlocked(Database db, P12WaveStateDao dao)
+      throws Exception {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session liveHero = new Session("c09-live-8107", channel, null);
@@ -469,18 +527,39 @@ public final class StageIntrusionSummonTransformRegression {
           dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, spoofBody);
       check(
           Boolean.FALSE.equals(spoofReply.get("IsValiationPass"))
+              && "".equals(spoofReply.get("NpcId"))
               && "Mob_Slime01".equals(liveHero.questNpcId(900301)),
-          "online 0xD509 rejects non-whitelisted QuestBoss_999 spoof");
+          "online 0xD509 rejects non-GM QuestBoss_999 spoof");
 
       byte[] validBody =
           new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(0).toByteArray();
+      Map<String, Object> nonGmValidReply =
+          dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, validBody);
+      check(
+          Boolean.FALSE.equals(nonGmValidReply.get("IsValiationPass"))
+              && "".equals(nonGmValidReply.get("NpcId"))
+              && "Mob_Slime01".equals(liveHero.questNpcId(900301))
+              && StageLobbyStateStore.loadActiveTransform(dao, 8107, liveHero) == null,
+          "online 0xD509 rejects non-GM even for whitelisted transform");
+
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT OR REPLACE INTO p12_gm_privilege (account_login, gm_level) VALUES ('LiveTransformHero', 1)");
+      }
+      Map<String, Object> gmSpoofReply =
+          dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, spoofBody);
+      check(
+          Boolean.FALSE.equals(gmSpoofReply.get("IsValiationPass"))
+              && "Mob_Slime01".equals(liveHero.questNpcId(900301)),
+          "online GM 0xD509 still rejects non-whitelisted QuestBoss_999");
+
       Map<String, Object> validReply =
           dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, validBody);
       check(
           Boolean.TRUE.equals(validReply.get("IsValiationPass"))
               && "Mob_Slime01".equals(liveHero.questNpcId(900301))
               && Math.abs(liveHero.stageRoom().combat().monsterMaxHp(900301) - 3000.0) < 0.01,
-          "online 0xD509 accepts whitelisted transform without overwriting questNpc");
+          "online GM 0xD509 accepts whitelisted transform without overwriting questNpc");
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -490,6 +569,10 @@ public final class StageIntrusionSummonTransformRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try (Database db = new Database(liveDbPath.toString())) {
       try {
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          st.execute("CREATE TABLE IF NOT EXISTS p12_gm_privilege (account_login TEXT PRIMARY KEY, gm_level INTEGER)");
+          st.execute("INSERT OR REPLACE INTO p12_gm_privilege (account_login, gm_level) VALUES ('LiveHero', 1)");
+        }
         Session liveHero = new Session("c09-live-8106", channel, null);
         liveHero.characterId(8106);
         liveHero.playerSerial(51006);
