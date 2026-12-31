@@ -161,6 +161,7 @@ public final class LiveGmAndBanRegression {
       verifyConcurrentSameTargetBanDedupAndUpgrade(dir);
       verifyUnbanResetsRiskRegistryIsolated(dir);
       verifyMailQuotaRollbackIdempotencyAndRecallBounds(dir);
+      verifyEditQuotaRestartRollbackAndExpiryConsistency(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -3430,8 +3431,11 @@ public final class LiveGmAndBanRegression {
     }
 
     // 3. SUPER_ADMIN sliding-window edit quota rejections (zero DB mutation) under scoped caps
-    // Use a dedicated AdminControlPlane on the same DB/sessions so the sliding window starts fresh
-    // without carry-over deltas from earlier edit_character assertions in main().
+    // Clear prior admin quota rows from earlier edit_character assertions in main() so this
+    // scoped-cap check starts with a fresh 10-minute sliding window.
+    try (var conn = db.open()) {
+      AdminSupport.update(conn, "DELETE FROM p9_gm_character_edit_quota WHERE actor='admin'");
+    }
     String prevReqCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxRequests");
     String prevGoldCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
     String prevCashCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
@@ -5838,6 +5842,245 @@ public final class LiveGmAndBanRegression {
       ok(
           FairPlayRiskRegistry.size(dbA) == 1,
           "FP-4 char unban resets char:<id> entry while preserving other account entry");
+  private static void verifyEditQuotaRestartRollbackAndExpiryConsistency(
+      Path dir, SessionManager sessions) throws Exception {
+    var client = HttpClient.newHttpClient();
+    String prevReqCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxRequests");
+    String prevGoldCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
+    String prevCashCap = System.getProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
+    try {
+      System.setProperty("jfzr.p9.gmEditSuperAdminMaxRequests", "3");
+      System.setProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", "50000");
+      System.setProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta", "10000");
+
+      // 1. Rolled-back edit_character transactions must not deduct quota ([N06])
+      Path rollbackDbFile = dir.resolve("edit-quota-rollback.db");
+      try (Database rbDb = new Database(rollbackDbFile.toString())) {
+        rbDb.applySchema();
+        org.jfzr.data.EquipmentMigration.apply(rbDb);
+        seedFixture(rbDb);
+
+        try (var plane =
+            new AdminControlPlane(
+                rbDb,
+                sessions,
+                0,
+                Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+                true)) {
+          String base = "http://127.0.0.1:" + plane.port();
+          var loginRes =
+              post(
+                  client,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+          ok(loginRes.statusCode() == 200, "edit quota rollback admin login 200");
+          String cookie = extractCookie(loginRes);
+          String csrf = extractJsonString(loginRes.body(), "csrf");
+
+          try (var conn = rbDb.open()) {
+            AdminSupport.update(
+                conn,
+                "CREATE TRIGGER test_fail_edit_char_audit "
+                    + "BEFORE INSERT ON p9_admin_audit_log "
+                    + "WHEN NEW.action = 'edit_character' "
+                    + "BEGIN SELECT RAISE(ABORT, 'injected_edit_commit_failure'); END");
+          }
+          try {
+            for (int i = 1; i <= 4; i++) {
+              var failRes =
+                  post(
+                      client,
+                      base + "/api/gm",
+                      cookie,
+                      csrf,
+                      form("action", "edit_character", "id", "10", "gold", "45000"));
+              ok(failRes.statusCode() >= 500, "triggered rollback edit_character fails at i=" + i);
+            }
+            try (var conn = rbDb.open()) {
+              ok(
+                  AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5000L,
+                  "rolled-back edit_character leaves character gold unchanged at 5000");
+            }
+            ok(
+                countRowsIfTableExists(rbDb, "p9_gm_character_edit_quota") == 0,
+                "rolled-back edit_character leaves zero quota rows");
+          } finally {
+            try (var conn = rbDb.open()) {
+              AdminSupport.update(conn, "DROP TRIGGER IF EXISTS test_fail_edit_char_audit");
+            }
+          }
+
+          var leg1 =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "45000"));
+          ok(leg1.statusCode() == 200, "legitimate edit #1 succeeds after rollbacks (no false quota_exceeded)");
+          var leg2 =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "46000"));
+          ok(leg2.statusCode() == 200, "legitimate edit #2 succeeds after rollbacks");
+          var leg3 =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "47000"));
+          ok(leg3.statusCode() == 200, "legitimate edit #3 succeeds after rollbacks");
+          var over4 =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "48000"));
+          ok(
+              over4.statusCode() == 400,
+              "4th edit_character rejected 400 after 3 committed edits");
+          try (var conn = rbDb.open()) {
+            ok(
+                AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 47000L,
+                "4th quota-rejected edit leaves gold unchanged at 47000");
+            var deniedRows =
+                AdminSupport.rows(
+                    conn,
+                    "SELECT actor,after_json FROM p9_admin_audit_log "
+                        + "WHERE action='edit_character_denied' ORDER BY id DESC LIMIT 1");
+            ok(
+                !deniedRows.isEmpty()
+                    && "admin".equals(deniedRows.getFirst().get("actor"))
+                    && String.valueOf(deniedRows.getFirst().get("after_json"))
+                        .contains("edit_quota_exceeded"),
+                "4th edit rejection audited with edit_quota_exceeded");
+          }
+        }
+      }
+
+      // 2. Edit quota persists across AdminControlPlane / LiveGmOperator restart
+      // 3. Edit quota automatically recovers after 10-minute window expiry and prunes expired rows
+      Path restartDbFile = dir.resolve("edit-quota-restart.db");
+      try (Database quotaDb = new Database(restartDbFile.toString())) {
+        quotaDb.applySchema();
+        org.jfzr.data.EquipmentMigration.apply(quotaDb);
+        seedFixture(quotaDb);
+
+        try (var plane1 =
+            new AdminControlPlane(
+                quotaDb,
+                sessions,
+                0,
+                Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+                true)) {
+          String base = "http://127.0.0.1:" + plane1.port();
+          var loginRes =
+              post(
+                  client,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+          ok(loginRes.statusCode() == 200, "edit quota restart admin login #1 200");
+          String cookie = extractCookie(loginRes);
+          String csrf = extractJsonString(loginRes.body(), "csrf");
+          for (int i = 1; i <= 3; i++) {
+            var res =
+                post(
+                    client,
+                    base + "/api/gm",
+                    cookie,
+                    csrf,
+                    form("action", "edit_character", "id", "10", "gold", Long.toString(5000L + i * 100L)));
+            ok(res.statusCode() == 200, "pre-restart edit_character ok at i=" + i);
+          }
+        }
+
+        try (var plane2 =
+            new AdminControlPlane(
+                quotaDb,
+                sessions,
+                0,
+                Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+                true)) {
+          String base = "http://127.0.0.1:" + plane2.port();
+          var loginRes =
+              post(
+                  client,
+                  base + "/api/login",
+                  null,
+                  null,
+                  form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+          ok(loginRes.statusCode() == 200, "edit quota restart admin login #2 200");
+          String cookie = extractCookie(loginRes);
+          String csrf = extractJsonString(loginRes.body(), "csrf");
+
+          var deniedRes =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "5400"));
+          ok(
+              deniedRes.statusCode() == 400,
+              "post-restart 4th edit_character rejected 400 by persisted quota");
+          try (var conn = quotaDb.open()) {
+            ok(
+                AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5300L,
+                "post-restart quota denial leaves gold unchanged at 5300");
+            var deniedRows =
+                AdminSupport.rows(
+                    conn,
+                    "SELECT actor,after_json FROM p9_admin_audit_log "
+                        + "WHERE action='edit_character_denied' ORDER BY id DESC LIMIT 1");
+            ok(
+                !deniedRows.isEmpty()
+                    && "admin".equals(deniedRows.getFirst().get("actor"))
+                    && String.valueOf(deniedRows.getFirst().get("after_json"))
+                        .contains("edit_quota_exceeded"),
+                "post-restart edit quota denial wrote edit_character_denied audit");
+            ok(LiveGmOperator.verifyAuditChain(conn), "audit chain valid after edit quota restart denial");
+
+            // Age all quota rows beyond the 600s window to verify automatic recovery & cleanup
+            AdminSupport.update(
+                conn, "UPDATE p9_gm_character_edit_quota SET at_sec = at_sec - 601");
+          }
+
+          var recoveredRes =
+              post(
+                  client,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  form("action", "edit_character", "id", "10", "gold", "5400"));
+          ok(
+              recoveredRes.statusCode() == 200 && recoveredRes.body().contains("\"ok\":true"),
+              "edit_character succeeds automatically after 10-minute quota window expires");
+          try (var conn = quotaDb.open()) {
+            ok(
+                AdminSupport.scalar(conn, "SELECT gold FROM game_character WHERE id=10") == 5400L,
+                "post-expiry edit_character updated gold to 5400");
+            ok(
+                AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_gm_character_edit_quota") == 1L,
+                "expired quota rows pruned on subsequent edit_character commit");
+          }
+        }
+      }
+    } finally {
+      if (prevReqCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxRequests");
+      else System.setProperty("jfzr.p9.gmEditSuperAdminMaxRequests", prevReqCap);
+      if (prevGoldCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta");
+      else System.setProperty("jfzr.p9.gmEditSuperAdminMaxGoldDelta", prevGoldCap);
+      if (prevCashCap == null) System.clearProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta");
+      else System.setProperty("jfzr.p9.gmEditSuperAdminMaxCashDelta", prevCashCap);
     }
   }
 }

@@ -231,6 +231,18 @@ final class GmDataOperations {
             + "audit_id INTEGER NOT NULL, "
             + "sent_count INTEGER NOT NULL, "
             + "created_at INTEGER NOT NULL)");
+    update(
+        connection,
+        "CREATE TABLE IF NOT EXISTS p9_gm_character_edit_quota("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            + "actor TEXT NOT NULL, "
+            + "at_sec INTEGER NOT NULL, "
+            + "gold_delta INTEGER NOT NULL, "
+            + "cash_delta INTEGER NOT NULL)");
+    update(
+        connection,
+        "CREATE INDEX IF NOT EXISTS idx_p9_gm_char_edit_quota_actor_at "
+            + "ON p9_gm_character_edit_quota(actor, at_sec)");
   }
 
   private static final String RECENT_AUDIT_COLUMNS =
