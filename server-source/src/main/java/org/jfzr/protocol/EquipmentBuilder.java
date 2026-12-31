@@ -23,7 +23,7 @@ public final class EquipmentBuilder {
 
   public static byte[] build(
       String buildKey, String inputBuildKey, EquipmentSnapshot equipmentSnapshot) {
-    ArrayList entries = new ArrayList();
+    List<Location> entries = new ArrayList<>();
 
     for (EquipmentSnapshot.Item item : equipmentSnapshot.items()) {
       entries.add(
@@ -43,11 +43,10 @@ public final class EquipmentBuilder {
       writeU16(payloadStream, 16780);
       writeU16(payloadStream, 52878);
       writeU32(payloadStream, locationList.size());
-      HashSet members = new HashSet();
+      HashSet<String> members = new HashSet<>();
 
       for (int index = 0; index < locationList.size(); index++) {
-        EquipmentBuilder.Location currentLocation =
-            (EquipmentBuilder.Location) locationList.get(index);
+        EquipmentBuilder.Location currentLocation = locationList.get(index);
         if (currentLocation.kind() < 0
             || currentLocation.tab() < 0
             || currentLocation.slotIndex() < 0
@@ -150,12 +149,13 @@ public final class EquipmentBuilder {
     int invalid = 0;
     for (String part : storedIds.split(",")) {
       String value = part.trim();
-      if (!value.isEmpty()) {
-        try {
-          locations.add(Integer.parseInt(value));
-        } catch (NumberFormatException malformed) {
-          invalid++;
-        }
+      if (value.isEmpty()) {
+        continue;
+      }
+      try {
+        locations.add(Integer.parseInt(value));
+      } catch (NumberFormatException malformed) {
+        invalid++;
       }
     }
     if (invalid > 0) {
