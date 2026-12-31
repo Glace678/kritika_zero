@@ -194,7 +194,7 @@ final class SessionGatewayRouter {
             : game.ctx.characters().listByLogin(loginId);
     List<CharacterDao.Character> visibleCharacters = new java.util.ArrayList<>();
     for (CharacterDao.Character inputCharacter : characterList) {
-      if (game.ctx.characters().isDeleteExpired(loginId, inputCharacter.name())) {
+      if (game.ctx.characters().isDeleteExpiredById(inputCharacter.id())) {
         org.jfzr.game.MonsterLootSync.purgeCharacterSafely(game.ctx, inputCharacter.id());
       } else {
         visibleCharacters.add(inputCharacter);
