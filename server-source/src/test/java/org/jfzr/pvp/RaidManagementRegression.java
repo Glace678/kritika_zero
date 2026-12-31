@@ -323,6 +323,109 @@ public final class RaidManagementRegression {
         "leader transferred to remaining 7402 after leader timeout");
 
     RaidInstanceService.onDisconnect(dao, 7402);
+
+    verifyInProgressDisconnectLeaveAndAntiHijack(dao, wk);
+  }
+
+  private static void verifyInProgressDisconnectLeaveAndAntiHijack(
+      P12WaveStateDao dao, String wk) throws Exception {
+    int raid = RaidInstanceService.createRaid(dao, 7401, 74010L, "L7401", "GraceRaid", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(dao, raid, 7402, 74020L, "M7402", 2, wk), "7402 joined grace raid");
+    check(RaidInstanceService.joinRaid(dao, raid, 7403, 74030L, "M7403", 3, wk), "7403 joined grace raid");
+
+    // 1) RECRUITING LeaveRaid(isDelay=true) deletes member and echoes IsDelay=false
+    Map<String, Object> recLeave = dispatch(
+        dao, 7403, RaidInstanceService.OP_LEAVE_RAID, new byte[] {1});
+    check(Integer.valueOf(0).equals(recLeave.get("Result"))
+        && Boolean.FALSE.equals(recLeave.get("IsDelay"))
+        && Long.valueOf(0L).equals(recLeave.get("LogoutTime")),
+        "RECRUITING LeaveRaid(isDelay=true) echoes IsDelay=false");
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7403") == 0L, "7403 deleted on RECRUITING leave");
+
+    // Re-join 7403 and start IN_PROGRESS
+    check(RaidInstanceService.joinRaid(dao, raid, 7403, 74030L, "M7403", 3, wk), "7403 rejoined");
+    check(RaidInstanceService.startRaid(dao, raid, 7401, wk), "grace raid started");
+
+    // 2) IN_PROGRESS production onDisconnect marks delayed (no delete) and 0x555D restores
+    RaidInstanceService.onDisconnect(dao, 7402);
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 1L, "7402 preserved on IN_PROGRESS disconnect");
+    check(scalarLong(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 1L, "7402 is_delayed=1");
+    check(scalarLong(dao, "SELECT member_state FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 0L, "7402 member_state=0");
+    long firstLogout = scalarLong(dao, "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402");
+    check(firstLogout > 0L, "7402 logout_time_ms > 0");
+    RaidInstanceService.onDisconnect(dao, 7402);
+    check(scalarLong(dao, "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == firstLogout, "duplicate disconnect idempotent");
+
+    Map<String, Object> rejoinB = dispatch(
+        dao, 7402, RaidInstanceService.OP_AUTO_JOIN_DELAY, intBytes(raid));
+    check(Integer.valueOf(0).equals(rejoinB.get("Result")), "7402 rejoined via 0x555D");
+    check(scalarLong(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 0L, "7402 is_delayed reset to 0");
+    check(scalarLong(dao, "SELECT member_state FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7402") == 1L, "7402 member_state restored to 1");
+
+    // 3) IN_PROGRESS LeaveRaid(isDelay=true) marks delayed and echoes IsDelay=true + LogoutTime > 0
+    Map<String, Object> progDelayLeave = dispatch(
+        dao, 7403, RaidInstanceService.OP_LEAVE_RAID, new byte[] {1});
+    check(Integer.valueOf(0).equals(progDelayLeave.get("Result"))
+        && Boolean.TRUE.equals(progDelayLeave.get("IsDelay"))
+        && ((Number) progDelayLeave.get("LogoutTime")).longValue() > 0L,
+        "IN_PROGRESS LeaveRaid(isDelay=true) echoes IsDelay=true and LogoutTime > 0");
+    check(scalarLong(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7403") == 1L, "7403 marked delayed on IN_PROGRESS delay leave");
+
+    // 4) Anti-1ms-hijack: leader disconnects 5s ago, non-leader sends thresholdMs=1 -> rejected
+    RaidInstanceService.onDisconnect(dao, 7401);
+    long now = System.currentTimeMillis();
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7401, now - 5_000L), "backdate leader 5s");
+    Map<String, Object> hijack = dispatch(
+        dao, 7402, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(1).equals(hijack.get("Result"))
+        && Integer.valueOf(0).equals(hijack.get("RemovedCount")),
+        "non-leader 1ms timeout hijack rejected");
+    check(scalarLong(dao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 7401L,
+        "leader 7401 retained after rejected hijack");
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7401") == 1L, "leader 7401 still in raid");
+
+    // 5) Leader rejoins and calls RemoveTimeoutMembers(thresholdMs=1) on 7403 (not yet 180s) -> 0 removed
+    check(Integer.valueOf(0).equals(
+        dispatch(dao, 7401, RaidInstanceService.OP_AUTO_JOIN_DELAY, intBytes(raid)).get("Result")),
+        "leader 7401 rejoined");
+    Map<String, Object> earlyLeaderClean = dispatch(
+        dao, 7401, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(0).equals(earlyLeaderClean.get("Result"))
+        && Integer.valueOf(0).equals(earlyLeaderClean.get("RemovedCount")),
+        "server enforces 180s grace floor even for leader");
+
+    // 6) Backdate 7403 to 181s ago -> leader removes 7403
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7403, now - 181_000L), "backdate 7403 181s");
+    Map<String, Object> validClean = dispatch(
+        dao, 7401, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(0).equals(validClean.get("Result"))
+        && Integer.valueOf(1).equals(validClean.get("RemovedCount")),
+        "leader removed 7403 after 181s");
+    check(scalarLong(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7403") == 0L, "7403 removed from raid_member");
+
+    // 7) Leader times out (>180s) -> online member 7402 cleans leader and receives leadership
+    check(RaidInstanceService.markMemberDelayed(dao, raid, 7401, now - 181_000L), "backdate leader 181s");
+    Map<String, Object> leaderTimeoutClean = dispatch(
+        dao, 7402, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(1L));
+    check(Integer.valueOf(0).equals(leaderTimeoutClean.get("Result"))
+        && Integer.valueOf(1).equals(leaderTimeoutClean.get("RemovedCount")),
+        "online member removed timed-out leader after 181s");
+    check(scalarLong(dao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 7402L,
+        "leadership safely transferred to online member 7402");
+
+    // Cleanup via voluntary leave
+    dispatch(dao, 7402, RaidInstanceService.OP_LEAVE_RAID, new byte[0]);
   }
 
   private static void verifySimpleInfoAndMemberProfileSync(P12WaveStateDao dao) throws Exception {
