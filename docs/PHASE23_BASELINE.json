@@ -1183,5 +1183,252 @@
       "screen_capture_usable": false,
       "GM_UI_verified": false
     }
+  },
+  "cp017_owned_components": {
+    "scope": "Paired component evidence, not formal whole-app gate status; no original game run.",
+    "server": {
+      "inventory_old_new": "Three synthetic owners on independent copies of a 919805952-byte static DB. Old/new reopened inventory rows identical: split 3 of 8; merge to 9999 and 5; move a whole 5 preserving UID 41001; total 10009.",
+      "normal_50_writers": {
+        "transactions_each_run": 800,
+        "paired_rounds": 3,
+        "terminal_busy_each_run": 0,
+        "raw_retry_events": null,
+        "median_p99_ms": {
+          "pristine": 2240.6092,
+          "feature": 2145.6124
+        },
+        "network_or_logins": false,
+        "M15_pass": false
+      },
+      "candidate_admission": "Hold back fair, sem4/8 and keepalive sketches: in 3x1/10/50-worker trials, bounded 4 improves throughput/tail but increases normal 50-writer median 1.334 to 71.224 ms; still above M15."
+    },
+    "client": {
+      "full_owned_sbf4": {
+        "source_bytes": 2186356632,
+        "source_tree": {
+          "format": "relative-path,source-bytes,source-sha256/v1",
+          "files": 4653,
+          "unreadable": 0,
+          "sha256": "0cc351f7063a981f3c5ea4429706e52e048e8d4392651cfaeec2e038aacf9a1c"
+        },
+        "independent_readback_counts": {
+          "keep_plain_xml": 6,
+          "persisted_readback": 4125,
+          "failed": 522
+        },
+        "published": false,
+        "exit": 1
+      },
+      "formula_parity": {
+        "entry": "tools/kritika_ctl.py formula-parity fees|prices|five|vectors",
+        "native_interpreter_abi": 504.0,
+        "fee_contract": {
+          "inputs": 49,
+          "ordinary_method_calls": 98,
+          "numeric_field_controls": 49
+        },
+        "results": {
+          "fees": {
+            "exit": 0,
+            "output_sha256": "5c41bd3563200b345153e7896b1441eb73c7cd9878469cc2b737e75208f72ff7",
+            "normal_domain_cases": 2300,
+            "normal_domain_diffs": 0,
+            "edge_probe_cases": 206,
+            "edge_probe_crashes": 0,
+            "total_cases": 2506,
+            "status": "PASS"
+          },
+          "prices": {
+            "exit": 0,
+            "output_sha256": "b7de98b8105486c99114643c5fa1b3e2684c525986337da62af3c8d25efbc919",
+            "total_cases": 10616,
+            "drift": 0,
+            "crashes": 0
+          },
+          "five": {
+            "exit": 0,
+            "output_sha256": "eaf84017c23c12d31a2827efe510eedf69cb79c75573ec61f64bd3e1b31970d8",
+            "mode": "l173_write_lock",
+            "passed": true,
+            "formula_counts": [
+              {
+                "file": "GetPrice.lua",
+                "total": 1716,
+                "matched": 1716,
+                "crash": 0,
+                "drift": 0,
+                "status": "pass"
+              },
+              {
+                "file": "Enhance.lua",
+                "total": 334,
+                "matched": 334,
+                "crash": 0,
+                "drift": 0,
+                "status": "pass"
+              },
+              {
+                "file": "GetDisassembleFee.lua",
+                "total": 68,
+                "matched": 68,
+                "crash": 0,
+                "drift": 0,
+                "status": "pass"
+              },
+              {
+                "file": "ZenithGrowth.lua",
+                "total": 150,
+                "matched": 150,
+                "crash": 0,
+                "drift": 0,
+                "status": "pass"
+              },
+              {
+                "file": "ZenithImpact.lua",
+                "total": 2500,
+                "matched": 1800,
+                "crash": 150,
+                "drift": 550,
+                "status": "drift_detected"
+              }
+            ]
+          },
+          "strict": {
+            "exit": 1,
+            "output_sha256": "2869d97dd1da11032774e4d122c4fa92b6c76cc9309a57cad8f37a6e64854928",
+            "mode": "strict_all",
+            "passed": false,
+            "formula_counts": [
+              {
+                "file": "GetPrice.lua",
+                "total": 1716,
+                "matched": 1716,
+                "crash": 0,
+                "drift": 0,
+                "status": "pass"
+              },
+              {
+                "file": "Enhance.lua",
+                "total": 334,
+                "matched": 334,
+                "crash": 0,
+                "drift": 0,
+                "status": "pass"
+              },
+              {
+                "file": "GetDisassembleFee.lua",
+                "total": 68,
+                "matched": 68,
+                "crash": 0,
+                "drift": 0,
+                "status": "pass"
+              },
+              {
+                "file": "ZenithGrowth.lua",
+                "total": 150,
+                "matched": 150,
+                "crash": 0,
+                "drift": 0,
+                "status": "pass"
+              },
+              {
+                "file": "ZenithImpact.lua",
+                "total": 2500,
+                "matched": 1800,
+                "crash": 150,
+                "drift": 550,
+                "status": "drift_detected"
+              }
+            ]
+          },
+          "vectors": {
+            "exit": 1,
+            "output_sha256": "3945b07ea53b52f23e218e716cca57669b3d37883ad949d45de3acd77f0e969e",
+            "mode": "offline",
+            "total_vectors": 16151,
+            "in_lock_failures": 219,
+            "out_of_lock_failures": 26,
+            "passed": false
+          },
+          "vectors-java": {
+            "exit": 1,
+            "output_sha256": "fd377a06ee1273fd60a911a8981bd2c6aecfefb7cb001e75eff4b8f2f3a4c95d",
+            "mode": "server_java_oracle",
+            "total_vectors": 16151,
+            "in_lock_failures": 463,
+            "out_of_lock_failures": 26,
+            "passed": false
+          }
+        },
+        "original_java_oracle": {
+          "exit": 1,
+          "all_fields_except_wall_and_input_root_equal": true
+        }
+      },
+      "caption_private_candidate": {
+        "selected": false,
+        "visual_outputs_identical": true,
+        "measured_us": {
+          "primary": {
+            "stock": {
+              "spikes": [
+                2,
+                1,
+                0
+              ],
+              "median_p95_us": 5.9,
+              "median_p50_us": 3.5
+            },
+            "candidate": {
+              "spikes": [
+                2,
+                4,
+                4
+              ],
+              "median_p95_us": 6.5,
+              "median_p50_us": 4.0
+            }
+          },
+          "confirmation": {
+            "stock": {
+              "spikes": [
+                3,
+                4,
+                2,
+                2,
+                2
+              ],
+              "median_p95_us": 5.7,
+              "median_p50_us": 3.5
+            },
+            "candidate": {
+              "spikes": [
+                3,
+                1,
+                1,
+                3,
+                1
+              ],
+              "median_p95_us": 5.6,
+              "median_p50_us": 3.8
+            }
+          }
+        }
+      },
+      "sbf4_scalar_cache_candidate": "Rejected: reproducible manifests, median 1.332072 to 1.305983 s but sampled aggregate process private bytes rose from 70090752 to 73605120."
+    },
+    "local_receipts_sha256": {
+      "cp017-inventory-ordinary/run.json": "0c59f0c4354e8ee99e1338d4bb78edbacffcbd04bcd856c40d67c45a4b2c6a22",
+      "cp017-sbf4-full-real/run.json": "b9c4795eaca90766c681c4f63c33c687bd0f6dae347b9e55a3986885ddc6ee04",
+      "cp017-sbf4-full-real/file-receipt.json": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
+      "cp017-owned-mixed-writes/run.json": "08e36bde1ebaf3a6733d0eb705b5c429568f9bd618033984b8abac8f759ab670",
+      "cp017-fair-writer/run.json": "4ba7cfea6435ef96a598be22da29346153c4714d5175ac474488c2a5bc5fcc16",
+      "cp017-admission-alternatives/run.json": "85fbbdfdfc53d7a6a71b4c61c1356c274c1eb85b4e6b83becc7fa5a624380798",
+      "cp017-admission-load-matrix/run.json": "7d4caaeaef38e6eab1ba9969356fcbd8d63d63487db96a7d5540779ca98109db",
+      "cp017-wal-lifetime-matrix/run.json": "04119bc761d726e50b661405750bcaba83992bb107daa4ba111f95827fa39239",
+      "cp017-caption-pairs/pairs.json": "40cfe753276074b61e4cec6efd42114546535c0900afbbe95825a35935c764c6",
+      "cp017-sbf4-packed-scalars/run.json": "90320551a0136b5c33ad99c96a728daa488dc8801622b7fdb845656aac0e438c",
+      "cp017-formula-consolidation/final/run.json": "1a06206998e8215ad0595421fe371f353ffd954e4465bff0e694b3b12aadd288"
+    }
   }
 }
