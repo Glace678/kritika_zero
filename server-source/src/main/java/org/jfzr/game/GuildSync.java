@@ -11,9 +11,11 @@ import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.GuildDao;
@@ -27,7 +29,22 @@ import org.jfzr.pvp.GuildRankStore;
 import org.jfzr.session.Session;
 
 public final class GuildSync {
+  private static final Map<Database, GameContext> CONTEXTS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
   private GuildSync() {}
+
+  public static void registerContext(GameContext gameContext) {
+    if (gameContext != null && gameContext.database() != null) {
+      CONTEXTS.put(gameContext.database(), gameContext);
+    }
+  }
+
+  public static void unregisterContext(GameContext gameContext) {
+    if (gameContext != null && gameContext.database() != null) {
+      CONTEXTS.remove(gameContext.database(), gameContext);
+    }
+  }
 
   public static Map<String, Object> dynamic(GameContext gameContext, long dynamicId) {
     org.jfzr.protocol.GameBatch.registerWardrobe(gameContext, dynamicId);
@@ -126,8 +143,9 @@ public final class GuildSync {
         "Dia",
         inputGuild == null
             ? 0L
-            : org.jfzr.pvp.GuildExpeditionService.readGuildTreasuryDia(
-                gameContext.database(), inputGuild.oid()),
+            : clampU31(
+                org.jfzr.pvp.GuildExpeditionService.readGuildTreasuryDia(
+                    gameContext.database(), inputGuild.oid())),
         "SkillExpirationTime",
         org.jfzr.feature.SoloGuildProgress.toAppleMicros(snapshot.skillExpirationTimeMs()),
         "IsNoviceGuild",
@@ -159,15 +177,16 @@ public final class GuildSync {
   public static Map<String, Object> member(GameContext context, GuildDao.Member member) {
     Map<String, Object> fields = new LinkedHashMap<>(GuildMemberProjection.fields(context, member));
     if (context != null && member != null) {
-      long receivedDia = org.jfzr.pvp.GuildExpeditionService.readMemberReceivedDia(
-          context.database(), member.guild(), member.character());
+      long receivedDia = clampU31(org.jfzr.pvp.GuildExpeditionService.readMemberReceivedDia(
+          context.database(), member.guild(), member.character()));
       fields.put("ReceivedDia", receivedDia);
       overlayMemberSiege(context.database(), member.guild(), member.character(), fields);
       fields.put(
           "WeeklyContributionWarPoint",
           GuildRankStore.readMemberWeeklyWarPoint(
               context.database(), member.guild(), member.character()));
-      long bossPoint = new GuildDao(context.database()).bossPoint(member.guild(), member.character());
+      long bossPoint = clampU31(
+          new GuildDao(context.database()).bossPoint(member.guild(), member.character()));
       fields.put("BossPoint", bossPoint);
     }
     return fields;
@@ -175,11 +194,20 @@ public final class GuildSync {
 
   public static void refreshAfterBossPointChange(GameContext gameContext, long guildId) {
     if (gameContext != null && guildId > 0L) {
+      registerContext(gameContext);
       refreshGuild(gameContext, guildId);
     }
   }
 
+  public static void refreshAfterBossPointChange(Database database, long guildId) {
+    GameContext ctx = database == null ? null : CONTEXTS.get(database);
+    if (ctx != null && guildId > 0L) {
+      refreshAfterBossPointChange(ctx, guildId);
+    }
+  }
+
   public static Packet info(GameContext gameContext, Session clientSession) {
+    registerContext(gameContext);
     GuildDao guildDao = new GuildDao(gameContext.database());
     guildDao.reconcile((long) clientSession.characterId());
     GuildDao.Guild currentGuild = guildDao.current((long) clientSession.characterId());
@@ -189,6 +217,7 @@ public final class GuildSync {
   }
 
   public static void publish(GameContext gameContext, Session clientSession) {
+    registerContext(gameContext);
     if (clientSession.characterId() > 0) {
       GuildDao guildDao = new GuildDao(gameContext.database());
       GuildDao.Transition transition = guildDao.reconcile((long) clientSession.characterId());
@@ -223,6 +252,7 @@ public final class GuildSync {
   }
 
   public static void snapshot(GameContext gameContext, Session clientSession, boolean enabled) {
+    registerContext(gameContext);
     if (clientSession.characterId() > 0) {
       GuildDao guildDao = new GuildDao(gameContext.database());
       GuildDao.Guild currentGuild = guildDao.current((long) clientSession.characterId());
@@ -264,6 +294,7 @@ public final class GuildSync {
   }
 
   public static void afterPacket(GameContext context, Session session, Packet packet) {
+    registerContext(context);
     if (session.characterId() <= 0) {
       return;
     }
@@ -290,7 +321,15 @@ public final class GuildSync {
     refreshGuild(gameContext, guildOid);
   }
 
+  public static void refreshGuild(Database database, long refreshGuildId) {
+    GameContext ctx = database == null ? null : CONTEXTS.get(database);
+    if (ctx != null && refreshGuildId > 0L) {
+      refreshGuild(ctx, refreshGuildId);
+    }
+  }
+
   public static void refreshGuild(GameContext gameContext, long refreshGuildId) {
+    registerContext(gameContext);
     var dao = new GuildDao(gameContext.database());
     for (Session member : gameContext.sessions().all()) {
       if (member.characterId() <= 0) {
@@ -542,11 +581,15 @@ public final class GuildSync {
     }
   }
 
-  private static long clampI32(long value) {
-    if (value < 0L) {
+  public static long clampU31(long value) {
+    if (value <= 0L) {
       return 0L;
     }
     return Math.min(value, Integer.MAX_VALUE);
+  }
+
+  private static long clampI32(long value) {
+    return clampU31(value);
   }
 
   private static long normalizeEpochSeconds(long raw) {

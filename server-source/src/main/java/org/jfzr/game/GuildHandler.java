@@ -27,6 +27,7 @@ public final class GuildHandler {
     this.ctx = inputCtx;
     this.dao = new GuildDao(this.ctx.database());
     this.applications = new GuildApplications(ctx, dao);
+    GuildSync.registerContext(this.ctx);
   }
 
   public boolean handle(Session clientSession, int handleIndex, byte[] payload) {
