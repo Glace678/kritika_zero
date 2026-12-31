@@ -66,6 +66,7 @@ import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -1343,6 +1344,7 @@ public final class PhaseASecurityRegression {
       verifyP12VipDriftAndMinimalSchema(db, dao, bob);
       verifyP12IntervalAndTimezoneBoundary(db, dao, alice);
       verifyP12ConcurrentBattlePassReplay(db, dao, alice);
+      verifyDirectPurchaseFailClosedGuards(dir);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -2466,6 +2468,165 @@ public final class PhaseASecurityRegression {
         "0x4977 renewal increments used_count to 2");
     long renewedExpiresAt = queryLong(db, "SELECT expires_at FROM p12_cashshop_quota WHERE character_id=201 AND quota_key='vip_boost'");
     check(renewedExpiresAt >= beforeRenew + 30L * 86400_000L - 5_000L, "0x4977 renewal refreshes expires_at");
+  }
+
+  private static void verifyDirectPurchaseFailClosedGuards(Path dir) throws Exception {
+    Path guardDbPath = dir.resolve("p12-direct-fail-closed.db");
+    try (Database guardDb = new Database(guardDbPath.toString())) {
+      seedDirectFailClosedSecurityDb(guardDb);
+      P12WaveStateDao dao = new P12WaveStateDao(guardDb);
+      Session alice = makeSession("sec_direct_alice", 1L, 301);
+
+      // 正例：0x2184 首次免费刷新（104100801）放行且不扣费
+      Map<String, Object> freeOut = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 301, alice, "CashShopSystem",
+          new Packet(P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, new byte[0]), freeOut);
+      check(Integer.valueOf(0).equals(freeOut.get("Result"))
+              && Integer.valueOf(1).equals(freeOut.get("RenewalCount")),
+          "security 0x2184 free 1st renewal succeeds");
+      check(queryInt(guardDb, "SELECT cash_point FROM account WHERE id=1") == 50000,
+          "security 0x2184 free 1st renewal deducts 0");
+
+      // 反例 1：过期 sale_period_micros 拒绝 0x2263/0xA2CB/0x4977(含104100402)/0x2184
+      LocalDateTime shanghaiNow = ZonedDateTime.now(ZoneId.of("Asia/Shanghai")).toLocalDateTime();
+      long expiredMicros = RoleProtocolDefaults.micros(shanghaiNow.minusHours(1));
+      execSql(guardDb, "UPDATE direct_purchase_product SET sale_period_micros=" + expiredMicros
+          + " WHERE oid_product IN(105000023,104100501,104100401,104100802)");
+      assertDirectOffersFailClosed(guardDb, dao, alice, 50000, "expired sale_period_micros");
+
+      // 反例 2：全服售罄 limit_product_count=1, sold_count=1（104100402 校验父行 104100401）
+      execSql(guardDb, "UPDATE direct_purchase_product SET sale_period_micros=0,"
+          + " limit_product_count=1, sold_count=1"
+          + " WHERE oid_product IN(105000023,104100501,104100401,104100802)");
+      assertDirectOffersFailClosed(guardDb, dao, alice, 50000, "sold-out limit_product_count");
+
+      // 反例 3：异常折扣 discount_price = price + 100 按 fail-closed 拒绝
+      execSql(guardDb, "UPDATE direct_purchase_product SET limit_product_count=5, sold_count=0,"
+          + " discount_price=price+100 WHERE oid_product IN(105000023,104100501,104100401,104100802)");
+      execSql(guardDb, "UPDATE direct_purchase_relation SET discount_price=price+100 WHERE oid_product=104100402");
+      assertDirectOffersFailClosed(guardDb, dao, alice, 50000, "invalid discount_price > price");
+
+      // 正例：恢复合法折扣、有效档期与库存后全部协议正常成交
+      verifyDirectOffersHappyPath(guardDb, dao, alice);
+    } finally {
+      Files.deleteIfExists(guardDbPath);
+      Files.deleteIfExists(Path.of(guardDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(guardDbPath + "-shm"));
+    }
+  }
+
+  private static void seedDirectFailClosedSecurityDb(Database db) throws Exception {
+    execSql(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL,"
+        + " password_hash TEXT NOT NULL DEFAULT '', cash_point INTEGER NOT NULL DEFAULT 0)");
+    execSql(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0,"
+        + " vip_step INTEGER NOT NULL DEFAULT 1, membership_expire TEXT DEFAULT '')");
+    execSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+        + " name TEXT NOT NULL, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60,"
+        + " gold INTEGER NOT NULL DEFAULT 0, delete_at TEXT)");
+    execSql(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER NOT NULL DEFAULT 0,"
+        + " category TEXT NOT NULL DEFAULT '', price_point INTEGER NOT NULL DEFAULT 0,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, on_shelf INTEGER NOT NULL DEFAULT 1,"
+        + " is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0)");
+    execSql(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER,"
+        + " character_id INTEGER, product_id TEXT, price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+    execSql(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+        + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, price INTEGER NOT NULL,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+        + " is_gold_usable INTEGER NOT NULL DEFAULT 0, usable_class INTEGER NOT NULL DEFAULT 0,"
+        + " min_level INTEGER NOT NULL DEFAULT 0, max_level INTEGER NOT NULL DEFAULT 0,"
+        + " is_buyable_vip INTEGER NOT NULL DEFAULT 0, sale_period_start TEXT NOT NULL DEFAULT '',"
+        + " sale_period_end TEXT NOT NULL DEFAULT '', sale_period_micros INTEGER NOT NULL DEFAULT 0,"
+        + " limit_week TEXT NOT NULL DEFAULT '', limit_time TEXT NOT NULL DEFAULT '',"
+        + " purchase_limit INTEGER NOT NULL DEFAULT 0, account_max_quantity INTEGER NOT NULL DEFAULT 0,"
+        + " purchase_interval INTEGER NOT NULL DEFAULT 0, limit_product_count INTEGER NOT NULL DEFAULT 0,"
+        + " sold_count INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1)");
+    execSql(db, "CREATE TABLE direct_purchase_relation(parent_oid_product INTEGER NOT NULL,"
+        + " ordinal INTEGER NOT NULL, oid_product INTEGER NOT NULL, product_id TEXT NOT NULL,"
+        + " product_name TEXT NOT NULL, expire_product INTEGER NOT NULL DEFAULT 0,"
+        + " item_count INTEGER NOT NULL DEFAULT 1, price INTEGER NOT NULL,"
+        + " discount_price INTEGER NOT NULL DEFAULT 0, discount_rate INTEGER NOT NULL DEFAULT 0,"
+        + " PRIMARY KEY(parent_oid_product, ordinal))");
+    execSql(db, "INSERT INTO account(id,login,cash_point) VALUES(1,'sec_direct_alice',50000)");
+    execSql(db, "INSERT INTO game_character(id,account_id,name,class_id,level,gold)"
+        + " VALUES(301,1,'SecDirectAlice',1,60,5000)");
+    for (int i = 1; i <= 8; i++) {
+      execSql(db, "INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,is_cash_usable)"
+          + " VALUES('sec_cand_" + i + "'," + (92000 + i) + ",'GENERAL'," + (100 * i) + ",1,1)");
+    }
+    execSql(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+        + "discount_price,is_cash_usable,enabled) VALUES"
+        + "(105000023,'CN_Membership30days_01_Bind','疾风贵族（30天）',1500,1200,1,1),"
+        + "(104100501,'#direct#','疾风贵族白银座升级券',5800,5000,1,1),"
+        + "(104100401,'#direct#','疾风贵族加速秘药（3天）',450,400,1,1),"
+        + "(104100801,'#direct#','刷新列表（第1次）',0,0,1,1),"
+        + "(104100802,'#direct#','刷新列表（第2次）',100,80,1,1)");
+    execSql(db, "INSERT INTO direct_purchase_relation(parent_oid_product,ordinal,oid_product,"
+        + "product_id,product_name,price,discount_price) VALUES"
+        + "(104100401,1,104100402,'#direct#','疾风贵族加速秘药（7天）',1050,900)");
+  }
+
+  private static void assertDirectOffersFailClosed(
+      Database db, P12WaveStateDao dao, Session alice, int expectedCash, String label) throws Exception {
+    int[][] ops = {
+      {P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, 105000023},
+      {P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, 104100501},
+      {P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100401},
+      {P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100402},
+      {P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, 0}
+    };
+    for (int[] pair : ops) {
+      byte[] body = pair[1] > 0 ? new PacketWriter().u32(pair[1]).toByteArray() : new byte[0];
+      Map<String, Object> out = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 301, alice, "CashShopSystem", new Packet(pair[0], body), out);
+      check(Integer.valueOf(1).equals(out.get("Result")),
+          "security " + label + " rejects 0x" + Integer.toHexString(pair[0]) + "(" + pair[1] + ")");
+    }
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == expectedCash,
+        "security " + label + " leaves cash untouched");
+  }
+
+  private static void verifyDirectOffersHappyPath(
+      Database db, P12WaveStateDao dao, Session alice) throws Exception {
+    LocalDateTime shanghaiNow = ZonedDateTime.now(ZoneId.of("Asia/Shanghai")).toLocalDateTime();
+    long validMicros = RoleProtocolDefaults.micros(shanghaiNow.plusHours(2));
+    execSql(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=1200 WHERE oid_product=105000023");
+    execSql(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=5000 WHERE oid_product=104100501");
+    execSql(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=400 WHERE oid_product=104100401");
+    execSql(db, "UPDATE direct_purchase_product SET sale_period_micros=" + validMicros
+        + ", discount_price=80 WHERE oid_product=104100802");
+    execSql(db, "UPDATE direct_purchase_relation SET discount_price=900 WHERE oid_product=104100402");
+
+    int[][] ops = {
+      {P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, 105000023},
+      {P12EconomyService.OP_CASHSHOP_VIP_STEP_UP, 104100501},
+      {P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100401},
+      {P12EconomyService.OP_CASHSHOP_VIP_BOOST, 104100402},
+      {P12EconomyService.OP_CASHSHOP_RENEW_INTRUSION, 0}
+    };
+    for (int[] pair : ops) {
+      byte[] body = pair[1] > 0 ? new PacketWriter().u32(pair[1]).toByteArray() : new byte[0];
+      Map<String, Object> out = new LinkedHashMap<>();
+      P12EconomyService.handleWave2(dao, 301, alice, "CashShopSystem", new Packet(pair[0], body), out);
+      check(Integer.valueOf(0).equals(out.get("Result")),
+          "security happy path succeeds 0x" + Integer.toHexString(pair[0]) + "(" + pair[1] + ")");
+    }
+    check(queryInt(db, "SELECT cash_point FROM account WHERE id=1")
+            == 50000 - 1200 - 5000 - 400 - 900 - 80,
+        "security happy path deducted exact discount prices");
+    check(queryInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100401") == 2,
+        "security happy path parent 104100401 sold_count=2");
+    check(queryInt(db, "SELECT COUNT(*) FROM cash_purchase_log WHERE character_id=301"
+            + " AND product_id='direct_104100402' AND result='OK'") == 1,
+        "security happy path logged child direct_104100402");
+  }
+
+  private static void execSql(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
   }
 
   private static long queryLong(Database db, String sql) throws Exception {
