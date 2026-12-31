@@ -135,7 +135,7 @@ final class PvpMatchStore {
         + "PRIMARY KEY (room_serial, round_number, character_id))"
   };
 
-  record RoomMeta(int hostId, String state, boolean ranked, String mapId, String mode) {}
+  record RoomMeta(int hostId, String state, boolean ranked, String mapId, String mode, boolean trial) {}
 
   record RoundState(int roundNumber, int stageHash, int startedAtSec, boolean countdownCompleted) {}
 
@@ -728,7 +728,7 @@ final class PvpMatchStore {
   }
 
   static RoomMeta loadRoomMeta(Connection conn, int roomSerial) throws SQLException {
-    String sql = "SELECT host_id, state, is_ranked, map_id, mode FROM pvp_room WHERE room_serial=?";
+    String sql = "SELECT host_id, state, is_ranked, map_id, mode, is_trial FROM pvp_room WHERE room_serial=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       try (ResultSet rs = ps.executeQuery()) {
@@ -736,7 +736,8 @@ final class PvpMatchStore {
           return null;
         }
         return new RoomMeta(
-            rs.getInt(1), rs.getString(2), rs.getInt(3) != 0, rs.getString(4), rs.getString(5));
+            rs.getInt(1), rs.getString(2), rs.getInt(3) != 0,
+            rs.getString(4), rs.getString(5), rs.getInt(6) != 0);
       }
     }
   }
@@ -2194,7 +2195,7 @@ final class PvpMatchStore {
         + "password=CASE WHEN ? IS NOT NULL THEN ? ELSE password END, "
         + "is_secret=CASE WHEN ? IS NOT NULL THEN ? ELSE is_secret END, "
         + "updated_at=? WHERE room_serial=? AND host_id=? AND state='WAITING'";
-    String bt = battleType == null ? "" : battleType;
+    String bt = resolveUpdatedBattleType(meta.trial(), battleType);
     String mp = mapId == null ? "" : mapId;
     String rn = roomName == null ? "" : roomName;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -2218,6 +2219,17 @@ final class PvpMatchStore {
       ps.setInt(17, actorId);
       return ps.executeUpdate() > 0;
     }
+  }
+
+  private static String resolveUpdatedBattleType(boolean trial, String battleType) {
+    if (trial) {
+      return PvpMatchService.MODE_TRIAL;
+    }
+    if (battleType == null || battleType.isBlank()) {
+      return "";
+    }
+    String upper = battleType.trim().toUpperCase(Locale.ROOT);
+    return PvpMatchService.isAllowedCustomRoomMode(upper) ? upper : "";
   }
 
   static boolean changeLeader(

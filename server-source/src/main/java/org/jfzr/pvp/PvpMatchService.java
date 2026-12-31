@@ -15,6 +15,7 @@ import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -48,6 +49,7 @@ public final class PvpMatchService {
   public static final String MODE_TOURN_PRELIM = "TOURNAMENT_PRELIM";
   public static final String MODE_TOURN_FINALS = "TOURNAMENT_FINALS";
   public static final int OP_S2C_ALL_COUNTDOWN_END = PvpWirePayloads.OP_S2C_ALL_COUNTDOWN_END;
+  public static final String MODE_TRIAL = "TRIAL";
   public static final int OP_S2C_SCORE_CHANGED = PvpWirePayloads.OP_S2C_SCORE_CHANGED;
   public static final long DEFAULT_REVIVE_COOLDOWN_MS = PvpCombatLedger.DEFAULT_REVIVE_COOLDOWN_MS;
   public static final int OP_CANCEL_PRELIM = 0x035B;
@@ -379,6 +381,27 @@ public final class PvpMatchService {
     return new QueueMatchResult(true, roomSerial, oppId, "MATCHED");
   }
 
+  static boolean isAllowedCustomRoomMode(String mode) {
+    if (mode == null) {
+      return false;
+    }
+    return switch (mode) {
+      case "1V1", "DEATHMATCH", "TEAM", "PARTY" -> true;
+      default -> false;
+    };
+  }
+
+  static String normalizeCustomRoomMode(String requested, boolean isTrial) {
+    if (isTrial) {
+      return MODE_TRIAL;
+    }
+    if (requested == null) {
+      return "1V1";
+    }
+    String upper = requested.trim().toUpperCase(Locale.ROOT);
+    return isAllowedCustomRoomMode(upper) ? upper : "1V1";
+  }
+
   public static int createRoom(
       P12WaveStateDao dao, int hostId, String hostName, String roomName,
       String battleType, String mapId, int maxPlayers, int fightEndScore, boolean isRanked) {
@@ -386,7 +409,7 @@ public final class PvpMatchService {
       return 0;
     }
     String safeName = roomName == null || roomName.isBlank() ? "ArenaRoom" : roomName;
-    String safeType = battleType == null || battleType.isBlank() ? "1V1" : battleType;
+    String safeType = normalizeCustomRoomMode(battleType, false);
     String safeMap = mapId == null || mapId.isBlank() ? "Arena01" : mapId;
     int cap = Math.max(2, Math.min(8, maxPlayers));
     int targetScore = Math.max(1, fightEndScore);
@@ -760,15 +783,17 @@ public final class PvpMatchService {
     if (isDuplicateSettlement(conn, roomSerial, ranked, roomMeta)) {
       return rejectedSettlement(conn, seasonId, roomSerial, winnerId, loserId, draw, now, roomMeta);
     }
+    boolean trialOrMissing = roomMeta == null || roomMeta.trial();
+    boolean effectiveRanked = ranked && !trialOrMissing;
     boolean sameAccount = PvpMatchStore.sameAccount(conn, winnerId, loserId);
-    if (ranked && sameAccount) {
+    if (effectiveRanked && sameAccount) {
       return rejectedSettlement(conn, seasonId, roomSerial, winnerId, loserId, draw, now, roomMeta);
     }
     int wBefore;
     int wAfter;
     int lBefore;
     int lAfter;
-    if (ranked) {
+    if (effectiveRanked) {
       PracticeRating wOld = PvpMatchStore.loadPracticeRating(conn, seasonId, winnerId, now);
       PracticeRating lOld = PvpMatchStore.loadPracticeRating(conn, seasonId, loserId, now);
       PracticeRating.Result wRes = draw ? PracticeRating.Result.DRAW : PracticeRating.Result.WIN;
@@ -791,15 +816,15 @@ public final class PvpMatchService {
     }
     long matchId = PvpMatchStore.insertMatchHistory(
         conn, roomSerial, seasonId, winnerId, loserId, draw, wBefore, wAfter, lBefore, lAfter, now);
-    if (winnerId > 0 && loserId > 0 && winnerId != loserId && !sameAccount) {
+    if (!trialOrMissing && winnerId > 0 && loserId > 0 && winnerId != loserId && !sameAccount) {
       String day = dayKey(now);
       PvpMatchStore.recordDailyMatchProgress(conn, day, winnerId, !draw, now);
       PvpMatchStore.recordDailyMatchProgress(conn, day, loserId, false, now);
     }
     PvpMatchStore.markRoomSettled(conn, roomSerial, now);
-    if (roomMeta != null && MODE_TOURN_PRELIM.equals(roomMeta.mode())) {
+    if (!trialOrMissing && MODE_TOURN_PRELIM.equals(roomMeta.mode())) {
       applyPrelimSettlement(conn, seasonId, winnerId, loserId, draw, now);
-    } else if (roomMeta != null && MODE_TOURN_FINALS.equals(roomMeta.mode())) {
+    } else if (!trialOrMissing && MODE_TOURN_FINALS.equals(roomMeta.mode())) {
       applyFinalsSettlement(conn, roomSerial, winnerId, loserId, draw, now);
     }
     return new MatchSettlement(matchId, roomSerial, winnerId, loserId, draw,
