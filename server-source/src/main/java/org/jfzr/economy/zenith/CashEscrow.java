@@ -63,7 +63,7 @@ public record CashEscrow(long order, int seller, long gold, long dia) {
   public static CashEscrow forfeitOrphan(
       Connection connection, long order, int seller, long expectedGold) throws SQLException {
     var quote = withdraw(connection, order, seller, expectedGold);
-    var journal = new UnifiedGameLedgerRepository(connection, 0x057A, "forfeit:" + quote.escrow());
+    var journal = new UnifiedGameLedgerRepository(connection, 0x057A, "settle:" + quote.escrow());
     journal.forfeitToOrphanEscrow(quote.escrow(), "GOLD", quote.gold());
     return quote;
   }
