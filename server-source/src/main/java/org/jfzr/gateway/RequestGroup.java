@@ -21,7 +21,7 @@ public final class RequestGroup {
 
   private static final Map<String, ScenePolicy> DOMAIN_POLICIES =
       Map.ofEntries(
-          Map.entry("character.mail", ScenePolicy.ANY),
+          Map.entry("character.mail", ScenePolicy.TOWN_ONLY),
           Map.entry("character.bank", ScenePolicy.TOWN_ONLY),
           Map.entry("economy.order", ScenePolicy.TOWN_ONLY),
           Map.entry("gateway.settings", ScenePolicy.ANY),
@@ -44,17 +44,13 @@ public final class RequestGroup {
       if (session == null) {
         return false;
       }
+      SceneOwnership.ScenePhase phase = SceneOwnership.resolvePhase(session);
       return switch (this) {
-        case ANY -> true;
-        case TOWN_ONLY -> isTownScene(session);
-        case DUNGEON_ONLY -> !isTownScene(session);
+        case ANY -> phase != SceneOwnership.ScenePhase.PRE_AUTH;
+        case TOWN_ONLY -> phase == SceneOwnership.ScenePhase.TOWN;
+        case DUNGEON_ONLY -> phase == SceneOwnership.ScenePhase.DUNGEON;
         case DENY_ALL -> false;
       };
-    }
-
-    private static boolean isTownScene(Session session) {
-      String runId = session.dungeonRunId();
-      return session.villageEntry() && (runId == null || runId.isBlank());
     }
   }
 
@@ -228,6 +224,10 @@ public final class RequestGroup {
     private boolean passesSecurityGates(Binding binding, Session session, Packet packet, int op) {
       if (session.isRevoked()) {
         auditDenied("session_revoked", binding, session, packet);
+        return false;
+      }
+      if (session.account() == null || session.account().isBlank()) {
+        auditDenied("account_required", binding, session, packet);
         return false;
       }
       if (!isPreCharacterAllowed(binding.domain(), op) && session.characterId() <= 0) {

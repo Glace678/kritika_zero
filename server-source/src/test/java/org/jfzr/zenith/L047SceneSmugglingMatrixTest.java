@@ -25,18 +25,26 @@ import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
 import org.jfzr.handler.GameHandler;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 public final class L047SceneSmugglingMatrixTest {
   private static final int OPCODE_SPACE = 1 << 16;
   private static final int[] LOADING_WHITELIST = {
-    65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761,
-    0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C
+    65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C
   };
   private static final int[] SECOND_PWD_BINARY = {
     0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B
   };
+  private static final Set<String> P12_WAVE2_TOWN_SYSTEMS = Set.of(
+      "BankSystem",
+      "BettingSystem",
+      "CashExchangeSystem",
+      "CashShopSystem",
+      "ItemTransformSystem",
+      "LuckyNumbersSystem",
+      "ShopSystem");
   private static int checks;
 
   private L047SceneSmugglingMatrixTest() {}
@@ -54,6 +62,7 @@ public final class L047SceneSmugglingMatrixTest {
 
     testPhaseResolution(sessions);
     testFullRoutePolicyCoverage(dispatcher, sessions);
+    testP12BinaryPolicyMatrix(dispatcher, sessions);
     testRequestGroupSmugglingMatrix(dispatcher, sessions);
     testKeyCrossSceneSmugglingMatrix(dispatcher, sessions);
     testDefaultDenyAndExplicitBuilderPolicy(sessions);
@@ -180,6 +189,73 @@ public final class L047SceneSmugglingMatrixTest {
         activeRoutes, coveredRoutes, isolatedCount, unregisteredCount);
   }
 
+  private static void testP12BinaryPolicyMatrix(
+      UnifiedOpcodeDispatcher<GameHandler> dispatcher, Map<ScenePhase, Session> sessions) {
+    int totalBinary = 0;
+    int wave1Dungeon = 0;
+    int wave2Town = 0;
+    int preCharAuth = 0;
+    int sharedInGame = 0;
+    Set<ScenePhase> dungeonOnly = Set.of(ScenePhase.DUNGEON);
+    Set<ScenePhase> townOnly = Set.of(ScenePhase.TOWN);
+    Set<ScenePhase> inGameAny = Set.of(ScenePhase.TOWN, ScenePhase.DUNGEON);
+    Set<ScenePhase> authNoLoading = Set.of(ScenePhase.LOBBY, ScenePhase.TOWN, ScenePhase.DUNGEON);
+
+    for (int op = 0; op < OPCODE_SPACE; op++) {
+      Target<GameHandler> target = dispatcher.resolve(op, true, true);
+      if (!"binary".equals(target.name())) {
+        continue;
+      }
+      totalBinary++;
+      P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(op);
+      check(schema != null, "binary route missing P12 schema: op=0x" + Integer.toHexString(op));
+      if (!target.requiresCharacter()) {
+        preCharAuth++;
+        check(
+            target.scenePolicy() == ScenePolicy.ANY_AUTHENTICATED,
+            "pre-character binary must stay ANY_AUTHENTICATED: op=0x" + Integer.toHexString(op));
+        verifyTargetMatrix(op, target, authNoLoading, sessions);
+      } else if (schema.wave() == 1) {
+        wave1Dungeon++;
+        check(
+            target.scenePolicy() == ScenePolicy.DUNGEON_ONLY,
+            "Wave-1 binary must be DUNGEON_ONLY: op=0x" + Integer.toHexString(op));
+        verifyTargetMatrix(op, target, dungeonOnly, sessions);
+      } else if (schema.wave() == 2 && P12_WAVE2_TOWN_SYSTEMS.contains(schema.systemName())) {
+        wave2Town++;
+        check(
+            target.scenePolicy() == ScenePolicy.TOWN_ONLY,
+            "Wave-2 town economy binary must be TOWN_ONLY: op=0x"
+                + Integer.toHexString(op)
+                + " system="
+                + schema.systemName());
+        verifyTargetMatrix(op, target, townOnly, sessions);
+      } else {
+        sharedInGame++;
+        check(
+            target.scenePolicy() == ScenePolicy.IN_GAME_ANY,
+            "shared binary must stay IN_GAME_ANY: op=0x" + Integer.toHexString(op));
+        verifyTargetMatrix(op, target, inGameAny, sessions);
+      }
+    }
+
+    check(wave1Dungeon == 39, "expected 39 Wave-1 DUNGEON_ONLY binary routes, got " + wave1Dungeon);
+    check(wave2Town == 84, "expected 84 Wave-2 TOWN_ONLY binary routes, got " + wave2Town);
+    check(totalBinary == 465, "expected 465 active binary routes, got " + totalBinary);
+    check(
+        sharedInGame + preCharAuth == 342,
+        "expected 342 shared binary routes, got " + (sharedInGame + preCharAuth));
+    for (int op : SECOND_PWD_BINARY) {
+      Target<GameHandler> target = dispatcher.resolve(op, true, true);
+      check(
+          target.scenePolicy() == ScenePolicy.ANY_AUTHENTICATED,
+          "second-password binary must stay ANY_AUTHENTICATED: op=0x" + Integer.toHexString(op));
+    }
+    System.out.printf(
+        "p12Binary total=%d wave1Dungeon=%d wave2Town=%d preCharAuth=%d sharedInGame=%d%n",
+        totalBinary, wave1Dungeon, wave2Town, preCharAuth, sharedInGame);
+  }
+
   private static void testRequestGroupSmugglingMatrix(
       UnifiedOpcodeDispatcher<GameHandler> dispatcher, Map<ScenePhase, Session> sessions) {
     Map<String, List<Integer>> groups = new LinkedHashMap<>();
@@ -188,7 +264,7 @@ public final class L047SceneSmugglingMatrixTest {
     EconomyPacketRouter.register((domain, scope, req, codes) -> recordGroup(groups, allCodes, domain, codes));
 
     check(groups.size() == 10, "expected 10 RequestGroup domains, got " + groups.size());
-    check(allCodes.size() == 56, "expected 56 RequestGroup opcodes, got " + allCodes.size());
+    check(allCodes.size() == 53, "expected 53 RequestGroup opcodes, got " + allCodes.size());
 
     int verifiedCells = 0;
     for (var entry : groups.entrySet()) {
@@ -199,7 +275,10 @@ public final class L047SceneSmugglingMatrixTest {
         verifiedCells += verifyTargetMatrix(op, target, expectedAllowedPhases(domain, op), sessions);
       }
     }
-    check(verifiedCells == 56 * 5, "expected 280 RequestGroup matrix cells, got " + verifiedCells);
+    check(
+        verifiedCells == allCodes.size() * ScenePhase.values().length,
+        "expected " + (allCodes.size() * ScenePhase.values().length)
+            + " RequestGroup matrix cells, got " + verifiedCells);
   }
 
   private static void recordGroup(

@@ -6,8 +6,8 @@ package org.jfzr.gateway;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import org.jfzr.session.Session;
 import org.jfzr.protocol.LoadingGate;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -138,6 +138,38 @@ public final class SceneOwnership {
       return ScenePhase.DUNGEON;
     }
     return ScenePhase.LOBBY;
+  }
+
+  public static ScenePolicy defaultPolicyForOpcode(
+      int opcode, String routeName, boolean requiresCharacter, boolean allowDuringLoading) {
+    if ("binary".equals(routeName) && requiresCharacter) {
+      P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+      if (schema != null) {
+        if (schema.wave() == 1) {
+          return ScenePolicy.DUNGEON_ONLY;
+        }
+        if (schema.wave() == 2 && isTownOnlyP12Wave2System(schema.systemName())) {
+          return ScenePolicy.TOWN_ONLY;
+        }
+      }
+    }
+    return defaultPolicyForDomain(routeName, requiresCharacter, allowDuringLoading);
+  }
+
+  private static boolean isTownOnlyP12Wave2System(String systemName) {
+    if (systemName == null) {
+      return false;
+    }
+    return switch (systemName) {
+      case "BankSystem",
+          "BettingSystem",
+          "CashExchangeSystem",
+          "CashShopSystem",
+          "ItemTransformSystem",
+          "LuckyNumbersSystem",
+          "ShopSystem" -> true;
+      default -> false;
+    };
   }
 
   public static ScenePolicy defaultPolicyForDomain(

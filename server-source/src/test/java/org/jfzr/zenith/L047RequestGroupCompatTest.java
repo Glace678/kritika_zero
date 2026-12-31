@@ -96,7 +96,8 @@ public final class L047RequestGroupCompatTest {
         "duplicate across binds");
 
     require("character.mail".equals(compat.domainOf(OP_MAIL_LIST, false)), "retain mail domain");
-    require(compat.policyOf(OP_MAIL_LIST, false) == ScenePolicy.ANY, "mail policy must be ANY");
+    require(compat.policyOf(OP_MAIL_LIST, false) == ScenePolicy.TOWN_ONLY, "mail policy TOWN_ONLY");
+    require(RequestGroup.policyFor("character.mail") == ScenePolicy.TOWN_ONLY, "policyFor mail");
     require(compat.domainOf(OP_BANK_INIT, false) == null, "solo bank hidden when solo disabled");
     require("character.bank".equals(compat.domainOf(OP_BANK_INIT, true)), "retain bank domain");
     require(compat.policyOf(OP_BANK_INIT, true) == ScenePolicy.TOWN_ONLY, "bank policy TOWN_ONLY");
@@ -201,8 +202,21 @@ public final class L047RequestGroupCompatTest {
     compat.bind("economy.order", Scope.SOLO, counter, OP_REPAIR);
     compat.bind("unregistered.domain", Scope.ALL, counter, 0x3333);
 
+    Session preAuthNull = new Session("l047-preauth-null", channel, Stage.GAME);
+    appender.list.clear();
+    require(
+        !compat.run(soloCtx, preAuthNull, new Packet(OP_OPTION_QUERY, new byte[0])),
+        "PRE_AUTH null account must be blocked even for 0x80EA");
+    require(hasMessage(appender.list, "account_required", "0x80EA"), "PRE_AUTH audited");
+    Session preAuthBlank = new Session("l047-preauth-blank", channel, Stage.GAME);
+    preAuthBlank.account("   ");
+    require(
+        !compat.run(soloCtx, preAuthBlank, new Packet(OP_OPTION_QUERY, new byte[0])),
+        "PRE_AUTH blank account must be blocked even for 0x80EA");
+
     Session preChar = new Session("l047-prechar", channel, Stage.GAME);
     preChar.account("l047_hero");
+    verifyScenePolicyPhaseArbitration(preAuthNull, preChar, channel, actor);
     require(
         compat.run(soloCtx, preChar, new Packet(OP_OPTION_QUERY, new byte[0])),
         "0x80EA must be allowed before character selection");
@@ -234,13 +248,15 @@ public final class L047RequestGroupCompatTest {
     session.dungeonRunId("run-l047-1");
     require(!compat.run(soloCtx, session, new Packet(OP_BANK_INIT, new byte[0])), "bank in dungeon");
     require(!compat.run(soloCtx, session, new Packet(OP_REPAIR, new byte[0])), "order in dungeon");
-    require(compat.run(soloCtx, session, new Packet(OP_MAIL_LIST, new byte[0])), "mail in dungeon");
-    require(compat.run(soloCtx, session, new Packet(OP_MAIL_READ, new byte[0])), "read in dungeon");
+    require(!compat.run(soloCtx, session, new Packet(OP_MAIL_LIST, new byte[0])), "mail in dungeon");
+    require(!compat.run(soloCtx, session, new Packet(OP_MAIL_READ, new byte[0])), "read in dungeon");
 
     session.villageEntry(true);
     session.dungeonRunId(null);
     require(compat.run(soloCtx, session, new Packet(OP_BANK_INIT, new byte[0])), "bank in town");
     require(compat.run(soloCtx, session, new Packet(OP_REPAIR, new byte[0])), "order in town");
+    require(compat.run(soloCtx, session, new Packet(OP_MAIL_LIST, new byte[0])), "mail in town");
+    require(compat.run(soloCtx, session, new Packet(OP_MAIL_READ, new byte[0])), "read in town");
     require(!compat.run(soloCtx, session, new Packet(0x3333, new byte[0])), "DENY_ALL domain");
 
     session.revoke();
@@ -304,8 +320,13 @@ public final class L047RequestGroupCompatTest {
       CharacterDao.Character actor = seedActor(soloCtx.database(), "l047_router");
       EmbeddedChannel channel = new EmbeddedChannel();
       try {
+        Session preAuth = new Session("l047-router-preauth", channel, Stage.GAME);
+        require(
+            !P4FeatureRouter.handle(soloCtx, preAuth, new Packet(OP_OPTION_QUERY, new byte[0])),
+            "P4FeatureRouter must block PRE_AUTH 0x80EA");
         Session preChar = new Session("l047-router-prechar", channel, Stage.GAME);
         preChar.account("l047_router");
+        soloCtx.sessions().claimAccountOwnership(preChar);
         require(
             P4FeatureRouter.handle(soloCtx, preChar, new Packet(OP_OPTION_QUERY, new byte[0])),
             "P4FeatureRouter must still allow pre-character 0x80EA");
@@ -325,13 +346,36 @@ public final class L047RequestGroupCompatTest {
                 soloCtx, dungeonSession, new Packet(OP_REPAIR, new byte[] {0})),
             "EconomyPacketRouter must block order in dungeon");
         require(
-            EconomyPacketRouter.tryHandle(
+            !EconomyPacketRouter.tryHandle(
                 soloCtx, dungeonSession, new Packet(OP_MAIL_LIST, new byte[0])),
-            "EconomyPacketRouter must allow mail list in dungeon");
+            "EconomyPacketRouter must block mail list in dungeon");
+        Session townSession = selectedTownSession(channel, actor);
+        require(
+            EconomyPacketRouter.tryHandle(
+                soloCtx, townSession, new Packet(OP_MAIL_LIST, new byte[0])),
+            "EconomyPacketRouter must allow mail list in town");
       } finally {
         channel.finishAndReleaseAll();
       }
     }
+  }
+
+  private static void verifyScenePolicyPhaseArbitration(
+      Session preAuth, Session lobby, EmbeddedChannel channel, CharacterDao.Character actor) {
+    Session town = selectedTownSession(channel, actor);
+    Session dungeon = selectedTownSession(channel, actor);
+    dungeon.villageEntry(false);
+    dungeon.dungeonRunId("run-phase-check");
+    require(!ScenePolicy.DUNGEON_ONLY.allows(preAuth), "DUNGEON_ONLY must deny PRE_AUTH");
+    require(!ScenePolicy.DUNGEON_ONLY.allows(lobby), "DUNGEON_ONLY must deny LOBBY");
+    require(!ScenePolicy.DUNGEON_ONLY.allows(town), "DUNGEON_ONLY must deny TOWN");
+    require(ScenePolicy.DUNGEON_ONLY.allows(dungeon), "DUNGEON_ONLY must allow DUNGEON");
+    require(!ScenePolicy.TOWN_ONLY.allows(preAuth), "TOWN_ONLY must deny PRE_AUTH");
+    require(!ScenePolicy.TOWN_ONLY.allows(lobby), "TOWN_ONLY must deny LOBBY");
+    require(ScenePolicy.TOWN_ONLY.allows(town), "TOWN_ONLY must allow TOWN");
+    require(!ScenePolicy.TOWN_ONLY.allows(dungeon), "TOWN_ONLY must deny DUNGEON");
+    require(!ScenePolicy.ANY.allows(preAuth), "ANY must deny PRE_AUTH");
+    require(ScenePolicy.ANY.allows(lobby), "ANY must allow LOBBY");
   }
 
   private static Session selectedTownSession(
