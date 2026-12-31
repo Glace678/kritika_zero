@@ -8,7 +8,8 @@ import io.netty.channel.Channel;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashSet;
+import java.util.Collection;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -200,6 +201,40 @@ public final class SessionManager {
   void releaseAccountOwnershipKey(String normalizedKey, Session session) {
     if (normalizedKey != null && !normalizedKey.isEmpty() && session != null) {
       this.activeGameByAccount.remove(normalizedKey, session);
+    }
+  }
+
+  public int revokeAccountSessions(String account) {
+    String key = normalizeAccount(account);
+    if (key.isEmpty()) {
+      return 0;
+    }
+    var targets = new LinkedHashSet<Session>();
+    for (Session session : this.sessions.values()) {
+      if (key.equals(normalizeAccount(session.account()))) {
+        targets.add(session);
+      }
+    }
+    Session owner = this.activeGameByAccount.remove(key);
+    if (owner != null) {
+      targets.add(owner);
+    }
+    for (Session session : targets) {
+      session.revoke();
+      this.activeGameByAccount.remove(key, session);
+      closeChannelQuietly(session);
+    }
+    return targets.size();
+  }
+
+  private static void closeChannelQuietly(Session session) {
+    if (session != null && session.channel() != null) {
+      try {
+        session.channel().close();
+      } catch (RuntimeException failure) {
+        log.debug("Failed to close revoked session channel {}: {}", session.id(), failure.getMessage());
+      }
+>>>>>>> refs/remotes/pr/737
     }
   }
 

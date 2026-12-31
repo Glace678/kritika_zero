@@ -101,7 +101,7 @@ public final class AccountRegistry {
 
   public synchronized boolean claim(String channel, String account, String token) {
     String accountKey = SessionManager.accountKey(account);
-    if (token == null || token.length() != 36 || accountKey.isEmpty()) {
+    if (token == null || token.length() != 36 || channel == null || accountKey.isEmpty()) {
       return false;
     }
 
@@ -123,8 +123,8 @@ public final class AccountRegistry {
     return true;
   }
 
-  private static String normalizeAccount(String account) {
-    return account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+  public synchronized int revokeAccount(String account) {
+    return revokeByAccount(account);
   }
 
   public synchronized int revokeByAccount(String account) {

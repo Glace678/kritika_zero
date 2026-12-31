@@ -95,7 +95,35 @@ final class SessionGatewayRouter {
     SessionSelectionSync.onPacket(game.ctx, clientSession, packet);
   }
 
+  private static boolean rejectIfBanned(GameHandler game, Session session, String entry) {
+    if (session == null || game == null || game.ctx == null) {
+      return true;
+    }
+    if (game.ctx.loginFrames().resolveActiveAccount(session) != null) {
+      return false;
+    }
+    String account = session.account();
+    log.warn(
+        "[Game] rejected banned/revoked session at {} account='{}' session={}",
+        entry,
+        account,
+        session.id());
+    detachCharacterRuntime(game, session, false);
+    session.revoke();
+    if (account != null && !account.isBlank()) {
+      game.ctx.loginFrames().revokeSwitchTickets(account);
+      game.ctx.sessions().revokeAccountSessions(account);
+    }
+    if (session.channel() != null) {
+      session.channel().close();
+    }
+    return true;
+  }
+
   static void requestChannel(GameHandler game, Session session, Packet packet) throws Exception {
+    if (rejectIfBanned(game, session, "requestChannel")) {
+      return;
+    }
     if (!SessionSelectionSync.onPacket(game.ctx, session, packet)) {
       SessionPreparation.prepareSession(game, session, packet);
       onRequestSwitchChannel(game, session, packet);
@@ -103,7 +131,7 @@ final class SessionGatewayRouter {
   }
 
   static void onSwitchChannel(GameHandler game, Session clientSession, Packet packet) {
-    if (clientSession == null || clientSession.isRevoked()) {
+    if (rejectIfBanned(game, clientSession, "onSwitchChannel")) {
       return;
     }
     log.info("[Game] Accepted channel handoff");
@@ -156,7 +184,7 @@ final class SessionGatewayRouter {
   }
 
   static void onSecondPassword(GameHandler game, Session clientSession, Packet packet) {
-    if (clientSession == null || clientSession.isRevoked()) {
+    if (rejectIfBanned(game, clientSession, "onSecondPassword")) {
       return;
     }
     if (StagePresentationFrames.legacyReplayFallback()) {
@@ -191,7 +219,7 @@ final class SessionGatewayRouter {
   }
 
   static void onListPlayers(GameHandler game, Session clientSession, Packet packet) {
-    if (clientSession == null || clientSession.isRevoked()) {
+    if (rejectIfBanned(game, clientSession, "onListPlayers")) {
       return;
     }
     unbindActiveCharacter(game, clientSession);
@@ -409,7 +437,7 @@ final class SessionGatewayRouter {
   }
 
   static void onRequestServerTime(GameHandler game, Session clientSession, Packet packet) {
-    if (clientSession == null || clientSession.isRevoked()) {
+    if (rejectIfBanned(game, clientSession, "onRequestServerTime")) {
       return;
     }
     game.ctx.sendPacket(clientSession, new StageBusinessFrames(game.ctx).clock());
