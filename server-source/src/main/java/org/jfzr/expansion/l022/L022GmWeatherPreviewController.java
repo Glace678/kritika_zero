@@ -9,7 +9,6 @@ import java.time.ZoneOffset;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.feature.zenith.TownWeatherClockService;
@@ -46,8 +45,10 @@ public final class L022GmWeatherPreviewController {
   private final AtomicLong previewVersion = new AtomicLong(0L);
   private final AtomicLong unauthorizedAttemptCount = new AtomicLong(0L);
   private final AtomicLong stormInterceptCount = new AtomicLong(0L);
-  private final AtomicLong stormWindowSecond = new AtomicLong(Long.MIN_VALUE);
-  private final AtomicInteger stormWindowHits = new AtomicInteger(0);
+  private final Object stormWindowLock = new Object();
+  private long stormWindowSecond = Long.MIN_VALUE;
+  private int stormWindowHits = 0;
+  private long stormWindowAuditSeq = 0L;
   private final L022AuditChain auditChain = new L022AuditChain();
   private final L022WeatherObservabilityView observabilityView;
 
@@ -133,9 +134,15 @@ public final class L022GmWeatherPreviewController {
     if (denied != null) {
       return denied;
     }
+    L022CommandResult stormBlocked = checkStormBurst(principal, "CLEAR_PREVIEW", nowEpochMs);
+    if (stormBlocked != null) {
+      return stormBlocked;
+    }
     ActivePreview previous = activePreview.getAndSet(null);
-    String previousState = previous == null ? "none" : "v" + previous.version();
-    String detail = "cleared=" + previousState + ",reason=" + normalizeReason(reason);
+    if (previous == null) {
+      return L022CommandResult.ok("preview_cleared", null, 0L);
+    }
+    String detail = "cleared=v" + previous.version() + ",reason=" + normalizeReason(reason);
     L022AuditChain.AuditEntry entry =
         auditChain.append(
             nowEpochMs,
@@ -277,15 +284,29 @@ public final class L022GmWeatherPreviewController {
   private L022CommandResult checkStormBurst(
       L022CallerPrincipal principal, String action, long nowEpochMs) {
     long bucket = Math.floorDiv(nowEpochMs, STORM_WINDOW_MS);
-    long prevBucket = stormWindowSecond.get();
-    if (bucket != prevBucket && stormWindowSecond.compareAndSet(prevBucket, bucket)) {
-      stormWindowHits.set(0);
-    }
-    int hits = stormWindowHits.incrementAndGet();
-    if (hits <= stormBurstLimitPerSecond) {
-      return null;
+    int hits;
+    boolean firstOverflowInBucket;
+    long priorAuditSeq;
+    synchronized (stormWindowLock) {
+      if (bucket != stormWindowSecond) {
+        stormWindowSecond = bucket;
+        stormWindowHits = 0;
+        stormWindowAuditSeq = 0L;
+      }
+      if (stormWindowHits < Integer.MAX_VALUE) {
+        stormWindowHits++;
+      }
+      hits = stormWindowHits;
+      if (hits <= stormBurstLimitPerSecond) {
+        return null;
+      }
+      firstOverflowInBucket = (hits == stormBurstLimitPerSecond + 1);
+      priorAuditSeq = stormWindowAuditSeq;
     }
     stormInterceptCount.incrementAndGet();
+    if (!firstOverflowInBucket) {
+      return L022CommandResult.tooManyRequests("preview_storm_intercepted", priorAuditSeq);
+    }
     L022AuditChain.AuditEntry entry =
         auditChain.append(
             nowEpochMs,
@@ -296,6 +317,11 @@ public final class L022GmWeatherPreviewController {
             "INTERCEPTED_STORM_429",
             429,
             "burst_limit_exceeded=" + hits);
+    synchronized (stormWindowLock) {
+      if (stormWindowSecond == bucket) {
+        stormWindowAuditSeq = entry.sequence();
+      }
+    }
     return L022CommandResult.tooManyRequests("preview_storm_intercepted", entry.sequence());
   }
 

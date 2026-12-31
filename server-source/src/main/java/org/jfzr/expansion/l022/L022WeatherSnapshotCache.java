@@ -142,11 +142,12 @@ public final class L022WeatherSnapshotCache {
       if (current == null) {
         return true;
       }
-      if (this.previewVersion != current.previewVersion) {
-        return true;
-      }
       if (this.windowIndex != current.windowIndex) {
         return this.windowIndex > current.windowIndex;
+      }
+      if (this.previewVersion != current.previewVersion) {
+        return this.previewVersion > current.previewVersion
+            || this.canonicalEpochMs >= current.canonicalEpochMs;
       }
       if (this.inTransition != current.inTransition) {
         return !this.inTransition;
@@ -179,11 +180,12 @@ public final class L022WeatherSnapshotCache {
   }
 
   public CachedWindowSnapshot getOrRefresh(long epochMillis) {
-    long windowIndex = Math.floorDiv(epochMillis, WEATHER_WINDOW_MS);
-    long offsetInWindow = Math.floorMod(epochMillis, WEATHER_WINDOW_MS);
+    long safeEpochMs = sanitizeEpochMillis(epochMillis);
+    long windowIndex = Math.floorDiv(safeEpochMs, WEATHER_WINDOW_MS);
+    long offsetInWindow = Math.floorMod(safeEpochMs, WEATHER_WINDOW_MS);
     boolean inTransition = transitionDurationMs > 0L && offsetInWindow < transitionDurationMs;
-    long cacheBucket = inTransition ? Math.floorDiv(epochMillis, TRANSITION_BUCKET_MS) : windowIndex;
-    PreviewOverride activePreview = resolveActivePreview(epochMillis);
+    long cacheBucket = inTransition ? Math.floorDiv(safeEpochMs, TRANSITION_BUCKET_MS) : windowIndex;
+    PreviewOverride activePreview = resolveActivePreview(safeEpochMs);
     long previewVersion = activePreview == null ? NO_PREVIEW_VERSION : activePreview.previewVersion();
 
     CachedWindowSnapshot existing = slot.get();
@@ -195,6 +197,16 @@ public final class L022WeatherSnapshotCache {
     CachedWindowSnapshot computed =
         buildSnapshot(windowIndex, cacheBucket, inTransition, activePreview);
     return publishForward(computed, inTransition, cacheBucket, previewVersion);
+  }
+
+  static long sanitizeEpochMillis(long epochMillis) {
+    if (epochMillis < L022SafeAlmanacGuard.MIN_SAFE_EPOCH_MS) {
+      return L022SafeAlmanacGuard.MIN_SAFE_EPOCH_MS;
+    }
+    if (epochMillis > L022SafeAlmanacGuard.MAX_SAFE_EPOCH_MS) {
+      return L022SafeAlmanacGuard.MAX_SAFE_EPOCH_MS;
+    }
+    return epochMillis;
   }
 
   public CachedWindowSnapshot currentCached() {
@@ -246,9 +258,10 @@ public final class L022WeatherSnapshotCache {
       long cacheBucket,
       boolean inTransition,
       PreviewOverride activePreview) {
-    long canonicalEpochMs = inTransition
+    long rawCanonicalEpochMs = inTransition
         ? cacheBucket * TRANSITION_BUCKET_MS
         : windowIndex * WEATHER_WINDOW_MS + transitionDurationMs;
+    long canonicalEpochMs = sanitizeEpochMillis(rawCanonicalEpochMs);
     TownAtmosphere baseAtmo = clockService.sampleAt(canonicalEpochMs);
     TownAtmosphere effectiveAtmo = applyPreviewIfPresent(baseAtmo, activePreview);
     Weather prevWeather = clockService.weatherForWindow(windowIndex - 1L);

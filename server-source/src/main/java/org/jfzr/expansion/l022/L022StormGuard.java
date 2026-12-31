@@ -6,10 +6,9 @@
 
 package org.jfzr.expansion.l022;
 
-import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -40,6 +39,7 @@ public final class L022StormGuard {
   private final int maxTrackedSessions;
   private final long staleTtlMs;
   private final ConcurrentHashMap<Long, SessionSyncState> states = new ConcurrentHashMap<>();
+  private final Object evictionLock = new Object();
   private final AtomicLong allowedPushCount = new AtomicLong();
   private final AtomicLong suppressedStormCount = new AtomicLong();
   private final AtomicLong suppressedCooldownCount = new AtomicLong();
@@ -192,17 +192,53 @@ public final class L022StormGuard {
   }
 
   private void evictForCapacity(long nowEpochMs) {
-    evictStale(nowEpochMs);
-    int excess = states.size() - maxTrackedSessions + 1;
-    if (excess <= 0) {
-      return;
+    synchronized (evictionLock) {
+      if (states.size() < maxTrackedSessions) {
+        return;
+      }
+      evictStale(nowEpochMs);
+      int currentSize = states.size();
+      int excess = currentSize - maxTrackedSessions + 1;
+      if (excess <= 0) {
+        return;
+      }
+      int batchTarget = Math.min(currentSize, Math.max(excess, Math.max(1, maxTrackedSessions / 10)));
+      evictOldestBatch(batchTarget);
+      if (states.size() >= maxTrackedSessions) {
+        evictAnyRemaining(states.size() - maxTrackedSessions + 1);
+      }
     }
-    List<Map.Entry<Long, SessionSyncState>> snapshot = new ArrayList<>(states.entrySet());
-    snapshot.sort(Comparator.comparingLong(e -> e.getValue().lastPushMs()));
-    int limit = Math.min(excess, snapshot.size());
-    for (int i = 0; i < limit; i++) {
-      Map.Entry<Long, SessionSyncState> victim = snapshot.get(i);
+  }
+
+  private void evictOldestBatch(int batchTarget) {
+    PriorityQueue<Map.Entry<Long, SessionSyncState>> oldest =
+        new PriorityQueue<>(
+            batchTarget,
+            Comparator.comparingLong(
+                (Map.Entry<Long, SessionSyncState> e) -> e.getValue().lastPushMs()).reversed());
+    for (Map.Entry<Long, SessionSyncState> entry : states.entrySet()) {
+      if (oldest.size() < batchTarget) {
+        oldest.offer(entry);
+      } else if (entry.getValue().lastPushMs() < oldest.peek().getValue().lastPushMs()) {
+        oldest.poll();
+        oldest.offer(entry);
+      }
+    }
+    while (!oldest.isEmpty()) {
+      Map.Entry<Long, SessionSyncState> victim = oldest.poll();
       states.remove(victim.getKey(), victim.getValue());
+    }
+  }
+
+  private void evictAnyRemaining(int needed) {
+    int removed = 0;
+    for (Map.Entry<Long, SessionSyncState> entry : states.entrySet()) {
+      if (removed >= needed) {
+        return;
+      }
+      if (states.remove(entry.getKey(), entry.getValue())) {
+        removed++;
+      }
     }
   }
 }
