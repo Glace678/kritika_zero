@@ -65,10 +65,10 @@ public final class L015VisibilityCommitPipeline {
 
   public boolean handleEquipmentVisibility(GameContext ctx, Session session, Packet packet) {
     try {
+      Map<Integer, Boolean> requested = L015StrictVisibilityValidator.decode(packet);
       if (!passPreChecks(ctx, session)) {
         return true;
       }
-      Map<Integer, Boolean> requested = L015StrictVisibilityValidator.decode(packet);
       Map<Integer, Boolean> current =
           indexHiddenPreferences(WearPreferences.hidden(ctx.database(), session.characterId()));
       Map<Integer, Boolean> diff = diffHidden(requested, current);
@@ -92,11 +92,14 @@ public final class L015VisibilityCommitPipeline {
 
   public boolean handleAvatarVisibility(GameContext ctx, Session session, Packet packet) {
     try {
-      if (!passPreChecks(ctx, session)) {
-        return true;
+      if (packet == null) {
+        throw new IllegalArgumentException("Missing avatar visibility packet");
       }
       Map<Integer, Map<Integer, Boolean>> requested = PlayerEquipInfoBuilder.visibility(packet);
       validateAvatarTabsAndSlots(requested);
+      if (!passPreChecks(ctx, session)) {
+        return true;
+      }
       Map<Integer, Map<Integer, Boolean>> current =
           indexAvatarPreferences(WearPreferences.avatar(ctx.database(), session.characterId()));
       Map<Integer, Map<Integer, Boolean>> diff = diffAvatar(requested, current);
@@ -169,7 +172,8 @@ public final class L015VisibilityCommitPipeline {
     }
     RoleBusinessFrames frames = new RoleBusinessFrames(ctx);
     RoleBusinessFrames.Snapshot snap =
-        frames.snapshot(session.account(), player, session.villageEntry());
+        L015AppearanceProjectionAdapter.enrichSnapshot(
+            ctx.database(), frames.snapshot(session.account(), player, session.villageEntry()));
     snapshotBuilds.incrementAndGet();
     if (includeDynamicInfo) {
       ctx.sendPacket(session, frames.byOpcode(snap, OP_DYNAMIC_INFO));
@@ -194,12 +198,13 @@ public final class L015VisibilityCommitPipeline {
     return indexed;
   }
 
-  private static Map<Integer, Boolean> diffHidden(
+  public static Map<Integer, Boolean> diffHidden(
       Map<Integer, Boolean> requested, Map<Integer, Boolean> current) {
     Map<Integer, Boolean> diff = new LinkedHashMap<>();
     for (Map.Entry<Integer, Boolean> entry : requested.entrySet()) {
       Boolean existing = current.get(entry.getKey());
-      if (!entry.getValue().equals(existing)) {
+      Boolean normalized = existing != null ? existing : Boolean.FALSE;
+      if (!entry.getValue().equals(normalized)) {
         diff.put(entry.getKey(), entry.getValue());
       }
     }
@@ -258,12 +263,13 @@ public final class L015VisibilityCommitPipeline {
     return diff;
   }
 
-  private static Map<Integer, Boolean> diffSlots(
+  public static Map<Integer, Boolean> diffSlots(
       Map<Integer, Boolean> requestedSlots, Map<Integer, Boolean> currentSlots) {
     Map<Integer, Boolean> changed = new LinkedHashMap<>();
     for (Map.Entry<Integer, Boolean> entry : requestedSlots.entrySet()) {
       Boolean existing = currentSlots.get(entry.getKey());
-      if (!entry.getValue().equals(existing)) {
+      Boolean normalized = existing != null ? existing : Boolean.TRUE;
+      if (!entry.getValue().equals(normalized)) {
         changed.put(entry.getKey(), entry.getValue());
       }
     }
