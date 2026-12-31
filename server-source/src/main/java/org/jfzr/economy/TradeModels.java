@@ -582,6 +582,8 @@ public final class TradeModels {
     if (updated != 1) {
       throw new IllegalStateException("Concurrent wallet update for " + column);
     }
+    EconomyTransaction.recordCurrencyChange(
+        ownerId, org.jfzr.fairplay.EconomyAndProtocolValidator.Source.MARKET, current, delta, next);
     return next;
   }
 

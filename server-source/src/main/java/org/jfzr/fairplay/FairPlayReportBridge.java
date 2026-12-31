@@ -8,6 +8,9 @@ package org.jfzr.fairplay;
 import java.lang.ref.WeakReference;
 import java.net.InetSocketAddress;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -92,6 +95,9 @@ public final class FairPlayReportBridge {
   private record RetainedStream(ObservationStream stream, long updatedAtMs) {}
 
   private record ArchivedMonitor(SequentialMonitor monitor, long expiresAtMs) {}
+  private static final Object CHAR_ECONOMY_LOCK = new Object();
+  private static final Map<Database, ConcurrentHashMap<Long, CharacterEconomyState>>
+      CHARACTER_ECONOMY_STATES = new WeakHashMap<>();
   private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
       new ConcurrentHashMap<>();
   private static final Map<Database, FairPlayEnforcementEngine.Policy> LAST_VALID_POLICIES =
@@ -151,12 +157,19 @@ public final class FairPlayReportBridge {
     }
   }
 
+  private static final class CharacterEconomyState {
+    final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
+    long lastServerMs;
+    volatile Signal lastSignal = Signal.OK;
+  }
+
   private static final class SessionState {
     MovementConsistencyValidator movement;
     ServerPhysicsWorld physicsWorld;
     CombatConsistencyValidator combat =
         CombatConsistencyValidator.withJitterBudget(INITIAL_CAST_ENERGY);
     final EconomyAndProtocolValidator economy = new EconomyAndProtocolValidator();
+    final EconomyAndProtocolValidator protocolPhaseRate = new EconomyAndProtocolValidator();
     final FairPlayEnforcementEngine scorer =
         new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard());
     final RecoveryWindow healWindow = new RecoveryWindow();
@@ -421,6 +434,24 @@ public final class FairPlayReportBridge {
     }
   }
 
+  public static Signal lastCharacterCurrencySignal(Database db, long characterId) {
+    if (characterId <= 0L) {
+      return Signal.OK;
+    }
+    Session online = FairPlayBanStore.findOnlineSession(db, characterId);
+    if (online != null) {
+      return lastSignal(online);
+    }
+    if (db == null) {
+      return Signal.OK;
+    }
+    synchronized (CHAR_ECONOMY_LOCK) {
+      ConcurrentHashMap<Long, CharacterEconomyState> byChar = CHARACTER_ECONOMY_STATES.get(db);
+      CharacterEconomyState state = byChar == null ? null : byChar.get(characterId);
+      return state == null ? Signal.OK : state.lastSignal;
+    }
+  }
+
   public static boolean isWithinBounds(float[] pos) {
     if (!validPosition(pos)) {
       return false;
@@ -663,9 +694,12 @@ public final class FairPlayReportBridge {
   }
 
   /**
-   * Read-only protocol frequency/sequence/phase observation hook backed by
-   * {@link EconomyAndProtocolValidator#message}. Non-OK signals are routed to the account-level
-   * {@link FairPlayRiskRegistry} and recorded without blocking or mutating business state.
+   * Read-only protocol PHASE/RATE observation hook backed by
+   * {@link EconomyAndProtocolValidator#message} using a server-incremented monotonic sequence.
+   * Because the sequence is server-assigned, this overload validates scene/payload bounds
+   * ({@code PHASE}) and frequency ({@code RATE}) only; call the 8-argument overload with a
+   * client-supplied sequence number whenever replay/out-of-order {@code SEQUENCE} checks are
+   * required.
    */
   public static Signal checkProtocolMessage(
       Database db,
@@ -677,16 +711,33 @@ public final class FairPlayReportBridge {
     if (session == null) {
       return Signal.OK;
     }
-    SessionState state = stateOf(session);
-    long atMs;
-    long serial;
-    synchronized (state) {
-      atMs = nextServerMs(state);
-      serial = ++state.protocolMessageSeq;
+    try {
+      SessionState state = stateOf(session);
+      Signal signal;
+      synchronized (state) {
+        long atMs = nextServerMs(state);
+        long serial = ++state.protocolMessageSeq;
+        signal = state.protocolPhaseRate.message(atMs, serial, actual, required, value, maximum);
+        state.lastSignal = signal;
+        if (!signal.allowedEvent()) {
+          state.highRisk = true;
+        }
+      }
+      if (!signal.allowedEvent()) {
+        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+      }
+      return signal;
+    } catch (Exception ex) {
+      log.warn("[fairplay] protocol phase/rate check failed: {}", ex.getMessage());
+      return Signal.OK;
     }
-    return checkProtocolMessage(db, session, atMs, serial, actual, required, value, maximum);
   }
 
+  /**
+   * Read-only protocol PHASE/SEQUENCE/RATE observation hook using a caller/client-supplied
+   * monotonic {@code serial}. Non-OK signals are routed to {@link FairPlayRiskRegistry} without
+   * blocking or mutating business state.
+   */
   public static Signal checkProtocolMessage(
       Database db,
       Session session,
@@ -773,9 +824,55 @@ public final class FairPlayReportBridge {
   }
 
   /**
+   * Post-commit, read-only currency consistency observation hook keyed by {@code characterId}.
+   * Reuses the active online {@link Session} validator when bound in {@link FairPlayBanStore},
+   * or falls back to a lightweight per-character validator for offline settlements.
+   */
+  public static Signal auditCurrencyDelta(
+      Database db,
+      long characterId,
+      EconomyAndProtocolValidator.Source source,
+      long before,
+      long delta,
+      long after) {
+    if (characterId <= 0L) {
+      return Signal.OK;
+    }
+    Session online = FairPlayBanStore.findOnlineSession(db, characterId);
+    if (online != null) {
+      return auditCurrencyDelta(db, online, source, before, delta, after);
+    }
+    try {
+      CharacterEconomyState charState = characterEconomyState(db, characterId);
+      Signal signal;
+      synchronized (charState) {
+        long now = Math.max(0L, System.currentTimeMillis());
+        charState.lastServerMs = Math.max(charState.lastServerMs, now);
+        signal = charState.economy.currency(charState.lastServerMs, source, before, delta, after);
+        charState.lastSignal = signal;
+      }
+      if (!signal.allowedEvent()) {
+        recordReadOnlyRiskSignal(db, null, null, characterId, "", signal);
+      }
+      return signal;
+    } catch (Exception ex) {
+      log.warn("[fairplay] offline currency audit failed charId={}: {}", characterId, ex.getMessage());
+      return Signal.OK;
+    }
+  }
+
+  private static CharacterEconomyState characterEconomyState(Database db, long characterId) {
+    ConcurrentHashMap<Long, CharacterEconomyState> byChar;
+    synchronized (CHAR_ECONOMY_LOCK) {
+      byChar = CHARACTER_ECONOMY_STATES.computeIfAbsent(db, unused -> new ConcurrentHashMap<>());
+    }
+    return byChar.computeIfAbsent(characterId, unused -> new CharacterEconomyState());
+  }
+
+  /**
    * Read-only inventory OID collision audit backed by {@link EconomyAndProtocolValidator#inventory}.
-   * Queries {@code character_inventory} without mutating any rows and logs any duplicate OID
-   * signals to {@link FairPlayRiskRegistry} and read-only audit evidence.
+   * Queries {@code character_inventory} plus held {@code MAIL} and {@code ESCROW} containers when
+   * {@code other} is empty, without mutating any rows.
    */
   public static List<EconomyAndProtocolValidator.Collision> auditInventorySnapshot(Database db) {
     return auditInventorySnapshot(db, null, List.of());
@@ -791,7 +888,6 @@ public final class FairPlayReportBridge {
     if (db == null) {
       return List.of();
     }
-    Collection<EconomyAndProtocolValidator.Entry> extra = other == null ? List.of() : other;
     if (session != null && session.characterId() <= 0) {
       log.warn(
           "[fairplay] inventory snapshot audit skipped for session {} without bound characterId={}",
@@ -800,6 +896,8 @@ public final class FairPlayReportBridge {
       return List.of();
     }
     try (Connection conn = db.open()) {
+      Collection<EconomyAndProtocolValidator.Entry> extra =
+          (other == null || other.isEmpty()) ? loadHeldContainerEntries(conn) : other;
       if (session != null) {
         return auditCharacterInventory(db, conn, session, extra);
       }
@@ -866,6 +964,63 @@ public final class FairPlayReportBridge {
       int truncatedPriorityStreams,
       long totalDroppedFrames,
       long totalExtremeJumpRejections) {}
+
+  private static List<EconomyAndProtocolValidator.Entry> loadHeldContainerEntries(Connection conn)
+      throws SQLException {
+    List<EconomyAndProtocolValidator.Entry> entries = new ArrayList<>();
+    if (tableExists(conn, "mail_attachments") && tableExists(conn, "track2_mail")) {
+      try (PreparedStatement stmt =
+              conn.prepareStatement(
+                  "SELECT a.attach_id, m.owner, a.item_uid "
+                      + "FROM mail_attachments a JOIN track2_mail m ON m.id = a.mail_id "
+                      + "WHERE a.state='HELD' AND a.item_uid <> 0");
+          ResultSet rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          long rowId = rs.getLong(1);
+          long owner = rs.getLong(2);
+          long itemUid = rs.getLong(3);
+          if (owner > 0L && itemUid != 0L) {
+            entries.add(
+                new EconomyAndProtocolValidator.Entry(
+                    itemUid,
+                    new EconomyAndProtocolValidator.Position(
+                        owner, EconomyAndProtocolValidator.Container.MAIL, rowId)));
+          }
+        }
+      }
+    }
+    if (tableExists(conn, "trade_escrow_items")) {
+      try (PreparedStatement stmt =
+              conn.prepareStatement(
+                  "SELECT escrow_id, owner_id, item_uid "
+                      + "FROM trade_escrow_items WHERE state='HELD' AND item_uid <> 0");
+          ResultSet rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          long rowId = rs.getLong(1);
+          long owner = rs.getLong(2);
+          long itemUid = rs.getLong(3);
+          if (owner > 0L && itemUid != 0L) {
+            entries.add(
+                new EconomyAndProtocolValidator.Entry(
+                    itemUid,
+                    new EconomyAndProtocolValidator.Position(
+                        owner, EconomyAndProtocolValidator.Container.ESCROW, rowId)));
+          }
+        }
+      }
+    }
+    return entries;
+  }
+
+  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
+    try (PreparedStatement stmt =
+        conn.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?")) {
+      stmt.setString(1, tableName);
+      try (ResultSet rs = stmt.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
 
   /**
    * Submits one telemetry sample into the session's {@link ObservationStream}. Useful for

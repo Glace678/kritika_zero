@@ -95,6 +95,7 @@ public final class GatewayHandler
     this.authExecutor = authExecutor;
     this.ownsAuthExecutor = ownsAuthExecutor;
     this.loginRateLimiter = loginRateLimiter;
+    org.jfzr.fairplay.FairPlayBanStore.bindSessions(inputCtx.database(), inputCtx.sessions());
   }
 
   private static ThreadPoolExecutor createDefaultAuthExecutor() {
@@ -172,11 +173,25 @@ public final class GatewayHandler
       closeChannelQuietly(clientSession);
       return;
     }
-    if (!clientSession.account().isEmpty()
-        && packet.opcode() != OP_LOGON
-        && this.loginFrames.resolveActiveAccount(clientSession) == null) {
-      revokeBannedGatewaySession(clientSession, packet.opcode());
-      return;
+    if (!clientSession.account().isEmpty() && packet.opcode() != OP_LOGON) {
+      if (this.loginFrames.resolveActiveAccount(clientSession) == null) {
+        revokeBannedGatewaySession(clientSession, packet.opcode());
+        return;
+      }
+      var activeBan =
+          org.jfzr.fairplay.FairPlayBanStore.checkLiveSessionBan(
+              this.ctx.database(), clientSession);
+      if (activeBan != null) {
+        log.warn(
+            "[FairPlay] disconnected banned gateway session account={} op=0x{} banId={} reason={}",
+            clientSession.account(),
+            Integer.toHexString(packet.opcode()).toUpperCase(),
+            activeBan.get("id"),
+            activeBan.get("reason"));
+        clientSession.revoke();
+        closeChannelQuietly(clientSession);
+        return;
+      }
     }
     this.requests.beginPacket(clientSession, packet);
     switch (packet.opcode()) {
@@ -741,6 +756,7 @@ public final class GatewayHandler
   @Override
   public void onDisconnect(Session clientSession) {
     this.authInFlight.remove(clientSession);
+    org.jfzr.fairplay.FairPlayBanStore.clearSessionRecheck(clientSession);
     log.info("[Gateway] \u65ad\u5f00 account='{}'", clientSession.account());
   }
 }

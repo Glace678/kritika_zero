@@ -210,8 +210,13 @@ public final class LauncherApi implements AutoCloseable {
     }
     launcherApi.localLaunches.remove(canonical, key);
     try {
-      return launcherApi.accountsEnabled(credential.account());
+      boolean enabled = launcherApi.accountsEnabled(credential.account());
+      if (!enabled) {
+        launcherApi.revokeAccountCredentials(credential.account());
+      }
+      return enabled;
     } catch (Exception failure) {
+      launcherApi.revokeAccountCredentials(credential.account());
       log.error("Launcher ticket account verification failed for {}", credential.account(), failure);
       return false;
     }
@@ -827,9 +832,21 @@ public final class LauncherApi implements AutoCloseable {
     }
   }
 
+  private void revokeAccountCredentials(String account) {
+    if (account == null || account.isBlank()) {
+      return;
+    }
+    this.sessions.entrySet().removeIf(entry -> entry.getValue().account().equalsIgnoreCase(account));
+    this.tickets.entrySet().removeIf(entry -> entry.getValue().account().equalsIgnoreCase(account));
+    this.localLaunches.keySet().removeIf(key -> key.equalsIgnoreCase(account));
+  }
+
   private boolean accountsEnabled(String accountsEnabledKey) throws Exception {
     String canonicalAccount = normalizeAccount(accountsEnabledKey);
     if (canonicalAccount.isEmpty()) {
+      return false;
+    }
+    if (FairPlayBanStore.activeBan(this.db, canonicalAccount, 0L, "") != null) {
       return false;
     }
     boolean enabled;
