@@ -73,7 +73,13 @@ public final class AutoBattleForfeitAndReceiptRegression {
       verifyLeaveWithStaleReceiptThenCreateOwnRoomAllowsReady(work.resolve("cross-room-leave-create.db"));
       verifyDisconnectWithStaleReceiptAllowsClaimOrNewRoom(work.resolve("cross-room-disconnect.db"));
       verifyLegacyStaleReceiptRowDoesNotBlockOrHijackNewRoom(work.resolve("legacy-stale-receipt.db"));
-      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (15/15 passed)");
+      verifySingleStartNextRoundKeepsLockAndCards(work.resolve("single-next-leave.db"), false);
+      verifySingleStartNextRoundKeepsLockAndCards(work.resolve("single-next-disconnect.db"), true);
+      verifySingleStartNextRoundAllowsOpponentEndBattle(work.resolve("single-next-end.db"));
+      verifyDuplicateStartNextRoundCannotAdvance(work.resolve("dup-next-round.db"));
+      verifyRoundTwoCardSelectRemainsCombatLocked(work.resolve("round2-leave.db"), false);
+      verifyRoundTwoCardSelectRemainsCombatLocked(work.resolve("round2-disconnect.db"), true);
+      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (21/21 passed)");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -528,8 +534,11 @@ public final class AutoBattleForfeitAndReceiptRegression {
         applyOk(dao, guest, POSITIONED, EMPTY);
         applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
         applyOk(dao, owner, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+        check("1".equals(scalar(db, "SELECT round_no FROM p14_auto_room LIMIT 1")),
+            "single-side StartNextRound must keep round_no at 1");
+        applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
         check("2".equals(scalar(db, "SELECT round_no FROM p14_auto_room LIMIT 1")),
-            "StartNextRound must increment round_no to 2");
+            "both-side StartNextRound must increment round_no to 2");
 
         Map<String, Object> round2Select = applyOk(
             dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_SEVEN, true));
@@ -736,6 +745,134 @@ public final class AutoBattleForfeitAndReceiptRegression {
               "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=203 AND room_id=" + room2)),
           "ownerC must receive pending receipt for room2");
     }
+  }
+
+  private static void verifySingleStartNextRoundKeepsLockAndCards(
+      Path dbPath, boolean disconnect) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = enterBattleActive(dao, owner, guest);
+
+      applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      check("1".equals(scalar(db, "SELECT round_no FROM p14_auto_room WHERE id=" + roomId)),
+          "单方 0xD121 不得推进 round_no");
+      check("BATTLE_ACTIVE".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
+          "单方 0xD121 必须维持 BATTLE_ACTIVE");
+      check("NEXT_ROUND_READY".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "单方 0xD121 后调用方应进入 NEXT_ROUND_READY");
+      check(Integer.parseInt(scalar(db, "SELECT count(*) FROM p14_auto_card WHERE character_id=201")) > 0
+          && Integer.parseInt(scalar(db, "SELECT count(*) FROM p14_auto_card WHERE character_id=202")) > 0,
+          "单方 0xD121 不得清空双方卡牌");
+
+      if (disconnect) {
+        AutoBattleRooms.onDisconnect(dao, 202);
+      } else {
+        applyOk(dao, guest, OP_AUTOBATTLE_LEAVE, EMPTY);
+      }
+      String expectedSeed = disconnect ? "FORFEIT_DISCONNECT" : "forfeit";
+      check("1".equals(scalar(db,
+          "SELECT count(*) FROM p14_auto_battle_log WHERE room_id=" + roomId
+              + " AND winner_id=201 AND loser_id=202 AND seed_hex='" + expectedSeed + "'")),
+          "单方 0xD121 后逃跑/断线必须写入判负战报");
+      int ownerRating = Integer.parseInt(scalar(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201"));
+      int guestRating = Integer.parseInt(scalar(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202"));
+      check(ownerRating > 1000 && guestRating < 1000,
+          "单方 0xD121 后逃跑/断线必须触发 Elo 奖惩");
+    }
+  }
+
+  private static void verifySingleStartNextRoundAllowsOpponentEndBattle(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = enterBattleActive(dao, owner, guest);
+
+      applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      Map<String, Object> ownerEnd = applyOk(dao, owner, OP_AUTOBATTLE_END, EMPTY);
+      check(Boolean.TRUE.equals(ownerEnd.get("IsRoomOwner")),
+          "对手在对方单方 0xD121 后仍应正常结算 EndBattle");
+      check("1".equals(scalar(db,
+          "SELECT count(*) FROM p14_auto_battle_log WHERE room_id=" + roomId
+              + " AND seed_hex NOT IN ('forfeit','FORFEIT_DISCONNECT')")),
+          "应正常落库 1 条权威结算战报");
+      check("LOBBY".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
+          "结算后房间应回到 LOBBY");
+      Map<String, Object> guestReceipt = applyOk(dao, guest, OP_AUTOBATTLE_END, EMPTY);
+      assertGuestReceiptClaimed(db, guestReceipt, true);
+    }
+  }
+
+  private static void verifyDuplicateStartNextRoundCannotAdvance(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = enterBattleActive(dao, owner, guest);
+
+      applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      applyRejected(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      check("1".equals(scalar(db, "SELECT round_no FROM p14_auto_room WHERE id=" + roomId)),
+          "单方连发两次 0xD121 不得推进 round_no");
+      check("BATTLE_ACTIVE".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
+          "单方连发两次 0xD121 必须维持 BATTLE_ACTIVE");
+      check("2".equals(scalar(db, "SELECT count(*) FROM p14_auto_card")),
+          "单方连发两次 0xD121 不得清空卡牌");
+    }
+  }
+
+  private static void verifyRoundTwoCardSelectRemainsCombatLocked(
+      Path dbPath, boolean disconnect) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = enterBattleActive(dao, owner, guest);
+
+      applyOk(dao, owner, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      check("2".equals(scalar(db, "SELECT round_no FROM p14_auto_room WHERE id=" + roomId)),
+          "双方确认 0xD121 后 round_no 应为 2");
+      check("CARD_SELECT".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
+          "双方确认 0xD121 后 phase 应为 CARD_SELECT");
+      check("READY".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=201"))
+          && "READY".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "进入第 2 回合后双方座位应重置为 READY");
+
+      byte[] kickBody = new PacketWriter().bytes(RoleListBuilder.wstr("HeroGuest")).toByteArray();
+      assertRejected(dao, owner, KICK, kickBody, "第 2 回合选卡期应拒绝房主踢人");
+      assertRejected(dao, guest, OP_AUTOBATTLE_READY, new byte[] {0}, "第 2 回合选卡期应拒绝取消准备");
+
+      if (disconnect) {
+        AutoBattleRooms.onDisconnect(dao, 202);
+      } else {
+        applyOk(dao, guest, OP_AUTOBATTLE_LEAVE, EMPTY);
+      }
+      String expectedSeed = disconnect ? "FORFEIT_DISCONNECT" : "forfeit";
+      check("1".equals(scalar(db,
+          "SELECT count(*) FROM p14_auto_battle_log WHERE room_id=" + roomId
+              + " AND winner_id=201 AND loser_id=202 AND seed_hex='" + expectedSeed + "'")),
+          "第 2 回合选卡期离房/断线必须触发判负");
+      int ownerRating = Integer.parseInt(scalar(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201"));
+      int guestRating = Integer.parseInt(scalar(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202"));
+      check(ownerRating > 1000 && guestRating < 1000,
+          "第 2 回合选卡期离房/断线必须触发 Elo 奖惩");
+    }
+  }
+
+  private static int enterBattleActive(P12WaveStateDao dao, Session owner, Session guest) {
+    int roomId = createAndJoinReady(dao, owner, guest);
+    applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+    applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+    applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+    applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+    applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
+    applyOk(dao, owner, POSITIONED, EMPTY);
+    applyOk(dao, guest, POSITIONED, EMPTY);
+    applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
+    return roomId;
   }
 
   private static boolean roomListIsPlaying(P12WaveStateDao dao, Session session) {

@@ -596,7 +596,7 @@ final class RoomSql {
 
   record SeatSnapshot(int characterId, int roomId, int seat, String state) {}
 
-  record RoomMeta(String stageId, int ownerId) {}
+  record RoomMeta(String stageId, int ownerId, String phase, int roundNo) {}
 
   static SeatSnapshot findSeat(Connection conn, int characterId) throws SQLException {
     String sql = "SELECT room_id, seat, state FROM p14_auto_seat WHERE character_id=?";
@@ -612,11 +612,18 @@ final class RoomSql {
   }
 
   static RoomMeta loadRoomMeta(Connection conn, int roomId) throws SQLException {
-    String sql = "SELECT stage_id, owner_id FROM p14_auto_room WHERE id=?";
+    String phaseExpr = hasRoomColumn(conn, "phase") ? "COALESCE(phase, 'LOBBY')" : "'LOBBY'";
+    String roundExpr = hasRoomColumn(conn, "round_no") ? "COALESCE(round_no, 1)" : "1";
+    String sql = "SELECT stage_id, owner_id, " + phaseExpr + ", " + roundExpr
+        + " FROM p14_auto_room WHERE id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? new RoomMeta(rs.getString(1), rs.getInt(2)) : null;
+        if (!rs.next()) {
+          return null;
+        }
+        return new RoomMeta(
+            rs.getString(1), rs.getInt(2), normalizePhase(rs.getString(3)), Math.max(1, rs.getInt(4)));
       }
     }
   }
