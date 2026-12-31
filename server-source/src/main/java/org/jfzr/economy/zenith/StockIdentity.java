@@ -94,8 +94,23 @@ public final class StockIdentity {
   public static void assertStack(
       Connection connection, long owner, long uid, String item, int remaining) throws SQLException {
     int expected = remaining > 0 ? 1 : 0;
-    verify(connection, uid, expected);
-    if (remaining < 0 || scalar(connection, CHECK_ROW, owner, uid, remaining, item) != expected) {
+    assertStack(connection, owner, uid, item, remaining, expected);
+  }
+
+  public static void assertStack(
+      Connection connection,
+      long owner,
+      long uid,
+      String item,
+      int remaining,
+      int expectedCustody)
+      throws SQLException {
+    int expectedInventory = remaining > 0 ? 1 : 0;
+    if (remaining < 0 || expectedCustody < expectedInventory) {
+      throw new BusinessRejectionException("Invalid stock custody expectation");
+    }
+    verify(connection, uid, expectedCustody);
+    if (scalar(connection, CHECK_ROW, owner, uid, remaining, item) != expectedInventory) {
       throw new BusinessRejectionException("Stock count or owner diverged");
     }
   }

@@ -95,7 +95,7 @@ public final class MerchantRecoveryVault {
         || Math.addExact(EconomyTransaction.wallet(connection, sale.owner()), sale.price()) != wallet) {
       throw new SQLException("Merchant recovery sale projection or balance diverged");
     }
-    StockIdentity.assertStack(connection, sale.owner(), saved.uid(), saved.item().itemId(), 0);
+    StockIdentity.assertStack(connection, sale.owner(), saved.uid(), saved.item().itemId(), 0, 2);
     cleanupSoldCompanionRows(connection, sale.owner(), saved.item().id());
     SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection, """
         INSERT INTO p14_merchant_recovery(ticket,legacy_sale,vendor,price) VALUES(?,?,?,?)

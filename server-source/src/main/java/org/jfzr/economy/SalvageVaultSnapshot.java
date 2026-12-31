@@ -302,7 +302,7 @@ final class SalvageVaultSnapshot {
 
   static void checkDestination(Connection connection, Ticket stored) throws Exception {
     var item = stored.item();
-    StockIdentity.verify(connection, stored.uid(), 0);
+    StockIdentity.verify(connection, stored.uid(), 1);
     rejectReferenced(connection, item.id(), stored.uid());
     if (item.slot() < 0 || item.slot() >= InventoryCapacityDao.capacity(connection, stored.owner(), item.tab())
         || count(connection, "SELECT count(*) FROM character_inventory WHERE id=?", item.id()) != 0
@@ -334,7 +334,7 @@ final class SalvageVaultSnapshot {
     restorePity(connection, stored);
     restoreEnchants(connection, stored);
     restoreSockets(connection, stored);
-    StockIdentity.assertStack(connection, stored.owner(), stored.uid(), stored.item().itemId(), 1);
+    StockIdentity.assertStack(connection, stored.owner(), stored.uid(), stored.item().itemId(), 1, 2);
     if (!Arrays.equals(stored.nativeBytes(), nativeEncoding(connection, stored.item(), hasExpireTime))) {
       throw new IllegalArgumentException("Native inventory encoding changed; restore rolled back");
     }
