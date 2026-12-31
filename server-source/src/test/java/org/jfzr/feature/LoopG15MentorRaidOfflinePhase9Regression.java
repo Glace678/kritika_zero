@@ -33,6 +33,8 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -934,6 +936,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "router statistics match accepted/denied counts");
 
     // RegisterItemCollection (0xE990) wire-valid negative tab/slot returns 0x39E2 status=1
+    long expectedPet1Hash = Integer.toUnsignedLong(ItemHash.of("Pet1"));
+    long wrongPet1OpcodeHash = OpcodeHash.hash("Pet1");
     Packet negTabCollect = wirePacket(0xE990, "Pet1", "Pup", "", "Pup", -1, 0);
     Packet negTabReply = Phase9GameplayRouter.dispatch(game, negTabCollect, null, 1, 105L);
     check(
@@ -942,6 +946,14 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && negTabReply.bodyLength() == 12
             && negTabReply.body()[0] == 1,
         "0xE990 negative tab returns typed 0x39E2 status=1");
+    {
+      PacketReader r = new PacketReader(negTabReply.body());
+      check(r.u32() == 1 && r.u32() == 0, "0xE990 negative tab 0x39E2 status=1, category=0");
+      long hash = r.u32();
+      check(
+          hash == expectedPet1Hash && hash != wrongPet1OpcodeHash,
+          "0xE990 negative tab 0x39E2 CollectionIdHash equals ItemHash.of(\"Pet1\")");
+    }
     check(
         scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 1,
         "0xE990 negative tab increments denied");
@@ -954,9 +966,65 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && negSlotReply.bodyLength() == 12
             && negSlotReply.body()[0] == 1,
         "0xE990 negative slot returns typed 0x39E2 status=1");
+    {
+      PacketReader r = new PacketReader(negSlotReply.body());
+      check(r.u32() == 1 && r.u32() == 0, "0xE990 negative slot 0x39E2 status=1, category=0");
+      long hash = r.u32();
+      check(
+          hash == expectedPet1Hash && hash != wrongPet1OpcodeHash,
+          "0xE990 negative slot 0x39E2 CollectionIdHash equals ItemHash.of(\"Pet1\")");
+    }
     check(
         scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 2,
         "0xE990 negative slot increments denied");
+
+    // Empty collectionId on 0xE990 and 0x12A6 falls back to CollectionIdHash=0 without throwing
+    Packet emptyCollectReply =
+        Phase9GameplayRouter.dispatch(
+            game, wirePacket(0xE990, "", "Pup", "", "Pup", 0, 0), null, 1, 106L);
+    check(
+        emptyCollectReply != null
+            && emptyCollectReply.opcode() == 0x39E2
+            && emptyCollectReply.bodyLength() == 12,
+        "0xE990 empty collectionId returns typed 0x39E2");
+    {
+      PacketReader r = new PacketReader(emptyCollectReply.body());
+      check(
+          r.u32() == 1 && r.u32() == 0 && r.u32() == 0L,
+          "0xE990 empty collectionId returns status=1 and CollectionIdHash=0");
+    }
+    Packet emptyBookmarkReply =
+        Phase9GameplayRouter.dispatch(game, wirePacket(0x12A6, "", 1), null, 1, 106L);
+    check(
+        emptyBookmarkReply != null
+            && emptyBookmarkReply.opcode() == 0x16D2
+            && emptyBookmarkReply.bodyLength() == 9,
+        "0x12A6 empty collectionId returns typed 0x16D2");
+    {
+      PacketReader r = new PacketReader(emptyBookmarkReply.body());
+      check(
+          r.u32() == 1 && r.u8() == 1 && r.u32() == 0L,
+          "0x12A6 empty collectionId returns status=1 and CollectionIdHash=0");
+    }
+    Packet unknownBookmarkReply =
+        Phase9GameplayRouter.dispatch(game, wirePacket(0x12A6, "Pet1", 1), null, 1, 106L);
+    check(
+        unknownBookmarkReply != null
+            && unknownBookmarkReply.opcode() == 0x16D2
+            && unknownBookmarkReply.bodyLength() == 9,
+        "0x12A6 Pet1 returns typed 0x16D2");
+    {
+      PacketReader r = new PacketReader(unknownBookmarkReply.body());
+      long status = r.u32();
+      int enabled = r.u8();
+      long hash = r.u32();
+      check(
+          (status == 0 || status == 1)
+              && enabled == 1
+              && hash == expectedPet1Hash
+              && hash != wrongPet1OpcodeHash,
+          "0x12A6 0x16D2 CollectionIdHash equals ItemHash.of(\"Pet1\")");
+    }
 
     // Malformed 0xE990 with trailing byte is still rejected at wire decode
     var collectShape =

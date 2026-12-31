@@ -327,16 +327,16 @@ public final class Phase9GameplayRouter {
           QuestCodec.readString(packetReader);
           int tab = (int) packetReader.u32(), slot = (int) packetReader.u32();
           Phase9Endgame.require(packetReader.remaining() == 0);
-          // Server checks the complete collection independently of the proposed replacement and
-          // slot.
+          // Validate the complete collection and verify the requested (tab, slot) holds an
+          // eligible target item without consuming inventory items.
           try {
             Phase9Endgame.require(tab >= 0 && slot >= 0);
-            boolean registered = game.collect(name);
-            return result(0x39E2, registered ? 0 : 1, 0, OpcodeHash.hash(name));
+            boolean registered = game.collect(name, tab, slot);
+            return result(0x39E2, registered ? 0 : 1, 0, collectionIdHash(name));
           } catch (IllegalArgumentException
               | ArithmeticException
               | P12WaveStateDao.BusinessRejectionException rejected) {
-            return result(0x39E2, 1, 0, OpcodeHash.hash(name));
+            return result(0x39E2, 1, 0, collectionIdHash(name));
           }
         }
       case 0x1259:
@@ -370,9 +370,17 @@ public final class Phase9GameplayRouter {
     }
   }
 
+  private static long collectionIdHash(String id) {
+    if (id == null || id.isEmpty()) {
+      return 0L;
+    }
+    return Integer.toUnsignedLong(ItemHash.of(id));
+  }
+
   private static Packet bookmark(int status, int enabled, String id) {
     return new Packet(
-        0x16D2, new PacketWriter().u32(status).u8(enabled).u32(OpcodeHash.hash(id)).toByteArray());
+        0x16D2,
+        new PacketWriter().u32(status).u8(enabled).u32(collectionIdHash(id)).toByteArray());
   }
 
   private static Packet number(Phase9Endgame game, int opcode, int v) throws Exception {

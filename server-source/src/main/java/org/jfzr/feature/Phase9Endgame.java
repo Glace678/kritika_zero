@@ -239,6 +239,10 @@ public final class Phase9Endgame {
     return Phase9CollectionActivities.collect(this, id);
   }
 
+  public boolean collect(String id, int tab, int slot) throws Exception {
+    return Phase9CollectionActivities.collect(this, id, tab, slot);
+  }
+
   Phase9ForceCatalog forces() {
     return Phase9ForceCatalog.from(root);
   }
