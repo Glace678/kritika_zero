@@ -2,6 +2,9 @@ package org.jfzr.zenith;
 
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.crypto.ReplayDetectedException;
 import org.jfzr.crypto.ReplayWindow;
 import org.jfzr.crypto.SboxCryptor;
@@ -109,7 +112,7 @@ public final class L045SboxReplayAndBoundsTest {
     require(checkedDec.counter() == counterBeforeReplay, "counter polluted on replay rejection");
     require(checkedDec.frameCount() == framesBeforeReplay, "frameCount polluted on replay rejection");
     require(Arrays.equals(firstCipher, replayBuf), "input buffer mutated on replay rejection");
-    require(checkedDec.replayWindow().rejectedCount() == 1L, "rejectedCount should be 1");
+    require(checkedDec.replayRejectedCount() == 1L, "rejectedCount should be 1");
 
     // Stream remains synchronized for the legitimate next frame.
     byte[] decFollowUp = checkedDec.decodeFrameChecked(followUpCipher, 0, followUpCipher.length);
@@ -124,7 +127,7 @@ public final class L045SboxReplayAndBoundsTest {
     byte[] pad = new byte[254];
     dec.decodeFrameChecked(pad, 0, pad.length);
     dec.decodeFrameChecked(heartbeat2B, 0, 2);
-    require(dec.replayWindow().rejectedCount() == 0L, "2-byte heartbeat must not be rejected");
+    require(dec.replayRejectedCount() == 0L, "2-byte heartbeat must not be rejected");
 
     // Ring buffer capacity is bounded to 64; inserting 65 distinct frames evicts the oldest.
     ReplayWindow window = new ReplayWindow(ReplayWindow.DEFAULT_CAPACITY, ReplayWindow.DEFAULT_MIN_TRACKED_BYTES);
@@ -239,9 +242,133 @@ public final class L045SboxReplayAndBoundsTest {
     require(Arrays.equals(snap, buf), "uplink buffer mutated on OOB");
 
     // fresh() must isolate replay window and reset counters.
+    byte[] seedFrame = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, (byte) 0x80};
+    uplink.decodeFrameChecked(seedFrame, 0, seedFrame.length);
+    require(uplink.hasReplayWindow() && uplink.replayWindowSize() == 1, "uplink window should record 1 frame");
     SboxCryptor freshUplink = (SboxCryptor) uplink.fresh();
     require(freshUplink.counter() == DEFAULT_SEED && freshUplink.frameCount() == 0L, "fresh reset failed");
-    require(freshUplink.replayWindow() != uplink.replayWindow(), "fresh must not share ReplayWindow");
+    require(freshUplink.hasReplayWindow(), "fresh must preserve replay window presence");
+    require(
+        freshUplink.replayWindowCapacity() == uplink.replayWindowCapacity(),
+        "fresh must preserve replay window capacity");
+    require(
+        freshUplink.replayWindowSize() == 0 && freshUplink.replayRejectedCount() == 0L,
+        "fresh must start with empty replay window");
+    freshUplink.decodeFrameChecked(seedFrame, 0, seedFrame.length);
+    require(freshUplink.replayWindowSize() == 1, "fresh decode must not be blocked by parent window");
+  }
+
+  private static void testReplayWindowIsolationAndReadOnlyObservers() {
+    byte[] sensitivePlain = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28};
+    byte[] fillerPlain = new byte[REPLAY_DELTA - sensitivePlain.length];
+    new Random(145L).nextBytes(fillerPlain);
+    SboxCryptor enc = SboxCryptor.forServerDownlink(DEFAULT_SEED);
+    byte[] firstCipher = enc.encode(sensitivePlain, 0, sensitivePlain.length);
+    byte[] fillerCipher = enc.encode(fillerPlain, 0, fillerPlain.length);
+
+    ReplayWindow template = new ReplayWindow(16, 4);
+    SboxCryptor connA = SboxCryptor.forClientUplink(DEFAULT_SEED, template);
+    SboxCryptor connB = SboxCryptor.forClientUplink(DEFAULT_SEED, template);
+    require(connA.isDecodeDirection() && !enc.isDecodeDirection(), "isDecodeDirection mismatch");
+    require(connA.hasReplayWindow() && connA.replayWindowCapacity() == 16, "connA capacity mismatch");
+    require(connB.hasReplayWindow() && connB.replayWindowCapacity() == 16, "connB capacity mismatch");
+
+    require(Arrays.equals(sensitivePlain, connA.decodeFrameChecked(firstCipher, 0, firstCipher.length)), "connA first");
+    require(Arrays.equals(fillerPlain, connA.decodeFrameChecked(fillerCipher, 0, fillerCipher.length)), "connA filler");
+    require(connA.replayWindowSize() == 2 && connB.replayWindowSize() == 0, "template window shared across connections");
+    require(Arrays.equals(sensitivePlain, connB.decodeFrameChecked(firstCipher, 0, firstCipher.length)), "connB isolated");
+
+    // External reset on the caller-owned template must not clear connA's encapsulated window.
+    template.reset();
+    boolean replayBlocked = false;
+    try {
+      connA.decodeFrameChecked(firstCipher, 0, firstCipher.length);
+    } catch (ReplayDetectedException expected) {
+      replayBlocked = true;
+    }
+    require(replayBlocked, "external template.reset() must not bypass replay detection");
+    require(connA.replayRejectedCount() == 1L && connB.replayRejectedCount() == 0L, "rejectedCount isolation failed");
+
+    // Parameterized factory and null-window edge cases.
+    SboxCryptor paramDec = SboxCryptor.forClientUplinkWithReplayWindow(DEFAULT_SEED, 8, 4);
+    require(paramDec.hasReplayWindow() && paramDec.replayWindowCapacity() == 8, "param factory capacity mismatch");
+    SboxCryptor nullWinDec = SboxCryptor.forClientUplink(DEFAULT_SEED, null);
+    require(!nullWinDec.hasReplayWindow() && nullWinDec.replayWindowSize() == 0, "null window should report absent");
+    require(nullWinDec.replayWindowCapacity() == 0 && nullWinDec.replayRejectedCount() == 0L, "null window stats");
+    SboxCryptor nullWinFresh = (SboxCryptor) nullWinDec.fresh();
+    require(!nullWinFresh.hasReplayWindow(), "fresh on null-window cryptor must keep null window");
+  }
+
+  private static void testConcurrentStateReadsUnderDecodeLoad() {
+    SboxCryptor enc = SboxCryptor.forServerDownlink(DEFAULT_SEED);
+    SboxCryptor dec = SboxCryptor.forClientUplinkWithReplayWindow(DEFAULT_SEED);
+    int totalFrames = 200;
+    byte[][] frames = new byte[totalFrames][8];
+    Random rng = new Random(2045L);
+    for (int i = 0; i < totalFrames; i++) {
+      byte[] plain = new byte[8];
+      rng.nextBytes(plain);
+      frames[i] = enc.encode(plain, 0, plain.length);
+    }
+
+    AtomicBoolean done = new AtomicBoolean(false);
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    CountDownLatch started = new CountDownLatch(2);
+    Thread[] readers = new Thread[2];
+    for (int r = 0; r < readers.length; r++) {
+      readers[r] = new Thread(() -> runConcurrentReader(dec, done, started, failure));
+      readers[r].start();
+    }
+
+    try {
+      started.await();
+      for (int i = 0; i < totalFrames; i++) {
+        dec.decodeFrameChecked(frames[i], 0, frames[i].length);
+      }
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("concurrency test interrupted", interrupted);
+    } finally {
+      done.set(true);
+    }
+
+    for (Thread reader : readers) {
+      try {
+        reader.join(5000L);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new AssertionError("reader join interrupted", interrupted);
+      }
+      require(!reader.isAlive(), "reader thread did not terminate");
+    }
+    require(failure.get() == null, "concurrent reader failed: " + failure.get());
+    require(dec.frameCount() == totalFrames, "final frameCount mismatch");
+    require(dec.counter() == DEFAULT_SEED + totalFrames * 8, "final counter mismatch");
+  }
+
+  private static void runConcurrentReader(
+      SboxCryptor dec, AtomicBoolean done, CountDownLatch started, AtomicReference<Throwable> failure) {
+    started.countDown();
+    long lastFrames = 0L;
+    long lastRejected = 0L;
+    try {
+      while (!done.get()) {
+        long fc = dec.frameCount();
+        int cnt = dec.counter();
+        long rej = dec.replayRejectedCount();
+        int size = dec.replayWindowSize();
+        int cap = dec.replayWindowCapacity();
+        require(fc >= lastFrames, "frameCount went backwards");
+        require(rej >= lastRejected, "replayRejectedCount went backwards");
+        require(dec.hasReplayWindow() && cap == ReplayWindow.DEFAULT_CAPACITY, "window metadata corrupted");
+        require(size >= 0 && size <= cap, "window size out of bounds");
+        require(cnt == DEFAULT_SEED || fc >= 0L, "counter snapshot invalid");
+        lastFrames = fc;
+        lastRejected = rej;
+      }
+    } catch (Throwable err) {
+      failure.compareAndSet(null, err);
+    }
   }
 
   private static void assertThrowsIllegalArgument(Runnable action, String label) {
@@ -260,6 +387,8 @@ public final class L045SboxReplayAndBoundsTest {
     testMaxChunkBoundsAndStrongExceptionSafety();
     testZeroLengthCounterWrapAndFragmentedParity();
     testDirectionAndOutOfBoundsExceptionSafety();
-    System.out.println("PASS: L045SboxReplayAndBoundsTest (all 6 suites passed)");
+    testReplayWindowIsolationAndReadOnlyObservers();
+    testConcurrentStateReadsUnderDecodeLoad();
+    System.out.println("PASS: L045SboxReplayAndBoundsTest (all 8 suites passed)");
   }
 }
