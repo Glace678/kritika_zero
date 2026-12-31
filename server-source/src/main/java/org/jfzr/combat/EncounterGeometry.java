@@ -13,21 +13,56 @@ import org.jfzr.session.Session;
 
 /** Verified room-local floor-plane poses. Unknown or stale transforms never earn the back bonus. */
 public final class EncounterGeometry {
+  public static final double MAX_WORLD_COORD = 1_000_000.0;
+  public static final double MAX_DIR_NORM = 1_000_000.0;
+  public static final double MAX_NPC_STEP = 400.0;
+
+  private static final double NPC_INITIAL_CREDIT = 200.0;
+  private static final double NPC_SPEED_LIMIT = 1200.0;
+  private static final long NPC_FLIP_COOLDOWN_NANOS = 250_000_000L;
+  private static final double NPC_FLIP_COSINE_LIMIT = -0.5;
+  private static final double MIN_FLIP_TRAJECTORY_STEP = 5.0;
+  private static final double MIN_FLIP_TRAJECTORY_ALIGNMENT = 0.7;
+
   public record Pose(double x, double z, double dx, double dz) {
-    boolean valid() {
-      return Double.isFinite(x + z + dx + dz) && Math.hypot(dx, dz) > .01;
+    public boolean valid() {
+      if (!isValidCoord(x)
+          || !isValidCoord(z)
+          || !Double.isFinite(dx)
+          || !Double.isFinite(dz)) {
+        return false;
+      }
+      double dirNorm = Math.hypot(dx, dz);
+      return Double.isFinite(dirNorm) && dirNorm > 0.01 && dirNorm <= MAX_DIR_NORM;
+    }
+  }
+
+  private static final class NpcTrack {
+    long lastUpdatedNanos;
+    double credit;
+    long lastFlipNanos;
+    boolean hasFlipped;
+
+    NpcTrack(long now, double initialCredit) {
+      this.lastUpdatedNanos = now;
+      this.credit = initialCredit;
     }
   }
 
   private static final int OP_REBIRTH_POS = 0x0968;
 
   private final Map<Integer, Pose> enemies = new HashMap<>();
+  private final Map<Integer, NpcTrack> npcTracks = new HashMap<>();
   private List<SdbSectorReader.Pop> base;
   private Pose player;
   private long tick, accepted;
   private double credit;
   private double playerHeight = Double.NaN;
-  private boolean useVerticalTravel;
+  private boolean useVerticalTravel = true;
+
+  private static boolean isValidCoord(double value) {
+    return Double.isFinite(value) && Math.abs(value) <= MAX_WORLD_COORD;
+  }
 
   public void useVerticalTravel(boolean enabled) {
     useVerticalTravel = enabled;
@@ -36,6 +71,7 @@ public final class EncounterGeometry {
   public void reset() {
     playerHeight = Double.NaN;
     enemies.clear();
+    npcTracks.clear();
     base = null;
     player = null;
     tick = 0;
@@ -44,9 +80,80 @@ public final class EncounterGeometry {
   }
 
   public void npc(int serial, Pose pose) {
-    if (pose.valid()) {
-      enemies.put(serial, pose);
+    npc(serial, pose, System.nanoTime());
+  }
+
+  public void npc(int serial, Pose pose, long now) {
+    if (pose == null || !pose.valid()) {
+      return;
     }
+    Pose prev = enemies.get(serial);
+    NpcTrack track = npcTracks.get(serial);
+    if (prev == null || track == null) {
+      anchorNpc(serial, pose, now);
+      return;
+    }
+    long elapsedNanos = now - track.lastUpdatedNanos;
+    if (elapsedNanos < 0) {
+      return;
+    }
+    double dx = pose.x - prev.x;
+    double dz = pose.z - prev.z;
+    double step = Math.hypot(dx, dz);
+    if (!Double.isFinite(step) || step > MAX_NPC_STEP) {
+      return;
+    }
+    double availableCredit = Math.min(MAX_NPC_STEP, track.credit + elapsedNanos * 1e-9 * NPC_SPEED_LIMIT);
+    if (!Double.isFinite(availableCredit) || step > availableCredit) {
+      return;
+    }
+    boolean isFlip = facingDot(prev, pose) < NPC_FLIP_COSINE_LIMIT;
+    if (isFlip && !allowNpcFlip(track, dx, dz, step, pose, now, elapsedNanos)) {
+      return;
+    }
+    enemies.put(serial, pose);
+    track.credit = availableCredit - step;
+    track.lastUpdatedNanos = now;
+    if (isFlip) {
+      track.hasFlipped = true;
+      track.lastFlipNanos = now;
+    }
+  }
+
+  private void anchorNpc(int serial, Pose pose, long now) {
+    if (pose == null || !pose.valid()) {
+      return;
+    }
+    enemies.put(serial, pose);
+    npcTracks.put(serial, new NpcTrack(now, NPC_INITIAL_CREDIT));
+  }
+
+  private static double facingDot(Pose prev, Pose next) {
+    double prevNorm = Math.hypot(prev.dx, prev.dz);
+    double nextNorm = Math.hypot(next.dx, next.dz);
+    return (prev.dx * next.dx + prev.dz * next.dz) / (prevNorm * nextNorm);
+  }
+
+  private static boolean allowNpcFlip(
+      NpcTrack track,
+      double dx,
+      double dz,
+      double step,
+      Pose next,
+      long now,
+      long elapsedNanos) {
+    if (track.hasFlipped && now - track.lastFlipNanos < NPC_FLIP_COOLDOWN_NANOS) {
+      return false;
+    }
+    if (elapsedNanos >= NPC_FLIP_COOLDOWN_NANOS) {
+      return true;
+    }
+    if (track.hasFlipped || step < MIN_FLIP_TRAJECTORY_STEP) {
+      return false;
+    }
+    double nextNorm = Math.hypot(next.dx, next.dz);
+    double alignment = (dx * next.dx + dz * next.dz) / (step * nextNorm);
+    return Double.isFinite(alignment) && alignment >= MIN_FLIP_TRAJECTORY_ALIGNMENT;
   }
 
   public void base(Database db, Session clientSession, int serial, int ordinal) {
@@ -74,7 +181,7 @@ public final class EncounterGeometry {
     var xy = SdbSectorReader.parseVec(info.position());
     var dir = SdbSectorReader.parseVec(info.direction());
     if (xy != null && xy.length == 2 && dir != null && dir.length == 3) {
-      npc(serial, new Pose(xy[0], xy[1], dir[0], dir[2]));
+      anchorNpc(serial, new Pose(xy[0], xy[1], dir[0], dir[2]), System.nanoTime());
     }
   }
 
@@ -90,9 +197,9 @@ public final class EncounterGeometry {
     try {
       for (var pt : LootPositionCodec.read(packet.opcode(), packet.body())) {
         if (pt.serial() != clientSession.playerSerial()
-            || !Double.isFinite(pt.x())
-            || !Double.isFinite(pt.y())
-            || !Double.isFinite(pt.z())) {
+            || !isValidCoord(pt.x())
+            || !isValidCoord(pt.y())
+            || !isValidCoord(pt.z())) {
           continue;
         }
         if (player == null) {
@@ -120,6 +227,9 @@ public final class EncounterGeometry {
   }
 
   private void advancePose(LootPositionCodec.Position pt, long now) {
+    if (!isValidCoord(pt.y()) || !isValidCoord(playerHeight)) {
+      return;
+    }
     credit = Math.min(600, credit + Math.max(0, now - tick) * 1e-9 * 1200);
     tick = now;
     double dx = pt.x() - player.x;
@@ -146,9 +256,9 @@ public final class EncounterGeometry {
     if (pos == null || pos.length < 3 || dir == null || dir.length < 3) {
       return null;
     }
-    if (!Float.isFinite(pos[0])
-        || !Float.isFinite(pos[1])
-        || !Float.isFinite(pos[2])
+    if (!isValidCoord(pos[0])
+        || !isValidCoord(pos[1])
+        || !isValidCoord(pos[2])
         || !Float.isFinite(dir[0])
         || !Float.isFinite(dir[1])
         || !Float.isFinite(dir[2])) {
@@ -174,7 +284,7 @@ public final class EncounterGeometry {
     if (player == null
         || !player.valid()
         || accepted == 0
-        || !Double.isFinite(playerHeight)) {
+        || !isValidCoord(playerHeight)) {
       return null;
     }
     long age = now - accepted;

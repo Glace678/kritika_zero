@@ -158,6 +158,8 @@ public final class HitFeedbackValidator {
       double cosineLimit) {
     if (attacker == null
         || defender == null
+        || !attacker.valid()
+        || !defender.valid()
         || maxDistance <= 0
         || !Double.isFinite(maxDistance)
         || !Double.isFinite(cosineLimit)
@@ -169,7 +171,9 @@ public final class HitFeedbackValidator {
     double x = attacker.x() - defender.x(), z = attacker.z() - defender.z();
     double distance = Math.hypot(x, z), facing = Math.hypot(defender.dx(), defender.dz());
     double actorFacing = Math.hypot(attacker.dx(), attacker.dz());
-    return Double.isFinite(distance + facing + actorFacing)
+    return Double.isFinite(distance)
+        && Double.isFinite(facing)
+        && Double.isFinite(actorFacing)
         && distance > .01
         && distance <= maxDistance
         && facing > .01
@@ -188,9 +192,16 @@ public final class HitFeedbackValidator {
   }
 
   public static boolean airborne(double playerY, double targetY, double reach) {
-    return Double.isFinite(playerY + targetY + reach)
-        && reach >= 0
-        && Math.abs(playerY - targetY) <= reach;
+    if (!Double.isFinite(playerY)
+        || !Double.isFinite(targetY)
+        || !Double.isFinite(reach)
+        || reach < 0
+        || Math.abs(playerY) > EncounterGeometry.MAX_WORLD_COORD
+        || Math.abs(targetY) > EncounterGeometry.MAX_WORLD_COORD) {
+      return false;
+    }
+    double verticalGap = Math.abs(playerY - targetY);
+    return Double.isFinite(verticalGap) && verticalGap <= reach;
   }
 
   public static boolean airborneAboveGround(
@@ -199,7 +210,10 @@ public final class HitFeedbackValidator {
         || !Double.isFinite(targetY)
         || !Double.isFinite(groundY)
         || !Double.isFinite(minLift)
-        || !Double.isFinite(reach)) {
+        || !Double.isFinite(reach)
+        || Math.abs(playerY) > EncounterGeometry.MAX_WORLD_COORD
+        || Math.abs(targetY) > EncounterGeometry.MAX_WORLD_COORD
+        || Math.abs(groundY) > EncounterGeometry.MAX_WORLD_COORD) {
       return false;
     }
     double lift = targetY - groundY;
