@@ -250,7 +250,11 @@ public final class OrdinaryMailJournal {
       lastPairNo = pairNo;
       legs.add(readSystemPair(rows, opcode, recipient, source, sink, txId, pairNo));
     } while (rows.next());
-    return buildBookedEscrow(sink, legs, mail, expectedDia, heldByUid);
+    BookedEscrow booked = buildBookedEscrow(sink, legs, mail, expectedDia, heldByUid);
+    require(booked.gold() == mail.gold()
+        && booked.dia() == expectedDia
+        && booked.items().size() == heldByUid.size());
+    return booked;
   }
 
   private static BookedItem readSystemPair(
@@ -278,10 +282,14 @@ public final class OrdinaryMailJournal {
       return "GOLD".equals(asset) && source.matches("exchange:[1-9][0-9]{0,18}");
     }
     if (opcode == CASH_EXCHANGE_BUY_GOLD) {
-      return ("DIA".equals(asset) || "GOLD".equals(asset))
-          && ((source.matches("character:[1-9][0-9]{0,18}")
-              && !source.equals(UnifiedGameLedgerRepository.player(recipient)))
-              || source.matches("escrow:cash:[1-9][0-9]{0,18}(:[1-9][0-9]{0,18})?"));
+      if ("DIA".equals(asset)) {
+        return source.matches("character:[1-9][0-9]{0,18}")
+            && !source.equals(UnifiedGameLedgerRepository.player(recipient));
+      }
+      if ("GOLD".equals(asset)) {
+        return source.matches("escrow:cash:[1-9][0-9]{0,18}(:[1-9][0-9]{0,18})?");
+      }
+      return false;
     }
     if (opcode == AUCTION_BUY) {
       return "GOLD".equals(asset)
