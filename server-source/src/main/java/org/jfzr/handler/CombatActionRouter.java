@@ -21,6 +21,7 @@ import org.jfzr.game.MonsterExperienceSync;
 import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.QuestSceneSync;
 import org.jfzr.game.ReviveSync;
+import org.jfzr.game.StageSettlementSync;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.protocol.CombatHandler;
 import org.jfzr.protocol.Packet;
@@ -623,7 +624,15 @@ public final class CombatActionRouter {
       }
     }
     game.questSync.stageEvent(clientSession, true, allSectorsCleared(game, clientSession));
-    game.stageSettlement.open(clientSession);
+    StageSettlementSync.OpenResult openResult = game.stageSettlement.open(clientSession);
+    if (openResult == StageSettlementSync.OpenResult.RETRYABLE_FAILURE) {
+      state.retrySettlement(claim);
+      log.warn(
+          "[settlement] stage open deferred after transient failure; current settlement remains pending character={} run={} stage={}",
+          clientSession.characterId(),
+          clientSession.dungeonRunId(),
+          clientSession.currentStage());
+    }
   }
 
   private static boolean allSectorsCleared(GameHandler game, Session clientSession) {
