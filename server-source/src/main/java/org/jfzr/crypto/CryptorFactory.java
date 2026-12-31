@@ -17,9 +17,15 @@ public final class CryptorFactory {
       return SboxCryptor.forClientUplink(clientUplinkIndex);
     } catch (RuntimeException runtimeException) {
       log.error(
-          "DefaultCryptor(\u4e0a\u884c\u89e3\u5bc6) \u4e0d\u53ef\u7528\uff0c\u964d\u7ea7\u660e\u6587: {}",
-          runtimeException.getMessage());
-      return new IdentityCryptor();
+          "DefaultCryptor(上行解密) 初始化失败，拒绝明文降级: {}",
+          runtimeException.getMessage(),
+          runtimeException);
+      if (runtimeException instanceof IllegalStateException illegalState) {
+        throw illegalState;
+      }
+      throw new IllegalStateException(
+          "DefaultCryptor(上行解密) 初始化失败: " + runtimeException.getMessage(),
+          runtimeException);
     }
   }
 
@@ -28,9 +34,15 @@ public final class CryptorFactory {
       return SboxCryptor.forServerDownlink(serverDownlinkIndex);
     } catch (RuntimeException runtimeException) {
       log.error(
-          "DefaultCryptor(\u4e0b\u884c\u52a0\u5bc6) \u4e0d\u53ef\u7528\uff0c\u964d\u7ea7\u660e\u6587: {}",
-          runtimeException.getMessage());
-      return new IdentityCryptor();
+          "DefaultCryptor(下行加密) 初始化失败，拒绝明文降级: {}",
+          runtimeException.getMessage(),
+          runtimeException);
+      if (runtimeException instanceof IllegalStateException illegalState) {
+        throw illegalState;
+      }
+      throw new IllegalStateException(
+          "DefaultCryptor(下行加密) 初始化失败: " + runtimeException.getMessage(),
+          runtimeException);
     }
   }
 }
