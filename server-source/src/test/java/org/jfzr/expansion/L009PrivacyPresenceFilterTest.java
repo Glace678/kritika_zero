@@ -49,6 +49,8 @@ public final class L009PrivacyPresenceFilterTest {
       testVisibilityFiltersAndCacheInvalidation(db);
       testAntiEnumerationRateLimitAndSanitization(db);
       testSafeDegradationAndFeatureToggle(db);
+      testMasterSwitchDegradation(db);
+      testCacheInvalidationBoundaries(db);
       System.out.println("L009PrivacyPresenceFilterTest PASS (" + checks.get() + " checks)");
     } finally {
       L009PrivacyPresenceFilter.setEnabled(true);
@@ -282,6 +284,116 @@ public final class L009PrivacyPresenceFilterTest {
           "disabling feature toggle must bypass detail filter");
     } finally {
       L009PrivacyPresenceFilter.setEnabled(true);
+    }
+  }
+
+  private void testMasterSwitchDegradation(Database db) throws Exception {
+    String previous = System.getProperty(L009PrivacyPresenceFilter.PROP_ENABLED);
+    try (Connection conn = db.open()) {
+      L009PrivacyPresenceFilter.shared().clearAllState();
+      L009PrivacyPresenceFilter.setEnabled(true);
+      System.clearProperty(L009PrivacyPresenceFilter.PROP_ENABLED);
+      check(L009PrivacyPresenceFilter.isEnabled(),
+          "default master switch with runtime enabled=true must be enabled");
+
+      // Warm cache with active block (A2 -> B2 exists from previous test).
+      check(!L009PrivacyPresenceFilter.isTownAoiVisible(db, ACCT_B, ACCT_A),
+          "blocked pair must be hidden before master switch disables L009");
+
+      // Master switch false overrides runtime enabled=true across all entry points.
+      System.setProperty(L009PrivacyPresenceFilter.PROP_ENABLED, "false");
+      L009PrivacyPresenceFilter.setEnabled(true);
+      check(!L009PrivacyPresenceFilter.isEnabled(),
+          "-Djfzr.l009.enabled=false must disable isEnabled() even when runtime flag is true");
+      check(L009PrivacyPresenceFilter.isTownAoiVisible(conn, ACCT_B, ACCT_A),
+          "master switch false must bypass Connection AOI filter");
+      check(L009PrivacyPresenceFilter.isTownAoiVisible(db, ACCT_B, ACCT_A),
+          "master switch false must bypass cached Database AOI hot path");
+      check(L009PrivacyPresenceFilter.isOtherPlayerDetailAllowed(conn, ACCT_B, ACCT_A),
+          "master switch false must bypass detail filter");
+      check(L009PrivacyPresenceFilter.isPartyDirectoryEntryVisible(conn, ACCT_B, List.of(ACCT_A)),
+          "master switch false must bypass party directory filter");
+      check(L009PrivacyPresenceFilter.filterVisibleAccountIds(conn, ACCT_B, List.of(ACCT_A, ACCT_C))
+              .equals(List.of(ACCT_A, ACCT_C)),
+          "master switch false must bypass filterVisibleAccountIds");
+      check(L009PrivacyPresenceFilter.filterVisibleItems(
+              conn, ACCT_B, List.of(ACCT_A, ACCT_C), Long::longValue)
+              .equals(List.of(ACCT_A, ACCT_C)),
+          "master switch false must bypass filterVisibleItems");
+      check(L009PrivacyPresenceFilter.checkSocialActionGuard(
+              conn, ACCT_B, ACCT_A, P12FriendMentorService.OP_SEARCH_ACCOUNT).allowed(),
+          "master switch false must bypass social action guard");
+      check(L009PrivacyPresenceFilter.purgeAccountWideFriendlyRelationsOnBlock(conn, ACCT_A, ACCT_B)
+              .isEmpty(),
+          "master switch false must bypass purgeAccountWideFriendlyRelationsOnBlock");
+
+      // Whitespace-padded master switch values and runtime flag interaction.
+      System.setProperty(L009PrivacyPresenceFilter.PROP_ENABLED, " false ");
+      check(!L009PrivacyPresenceFilter.isEnabled(),
+          "trimmed false master switch must disable isEnabled()");
+      System.setProperty(L009PrivacyPresenceFilter.PROP_ENABLED, " true ");
+      check(L009PrivacyPresenceFilter.isEnabled(),
+          "trimmed true master switch with runtime flag true must enable isEnabled()");
+      L009PrivacyPresenceFilter.setEnabled(false);
+      check(!L009PrivacyPresenceFilter.isEnabled(),
+          "runtime setEnabled(false) must still disable when master switch is true");
+      L009PrivacyPresenceFilter.setEnabled(true);
+      check(!L009PrivacyPresenceFilter.isTownAoiVisible(conn, ACCT_B, ACCT_A),
+          "re-enabling both switches must restore active block filtering");
+    } finally {
+      L009PrivacyPresenceFilter.setEnabled(true);
+      if (previous == null) {
+        System.clearProperty(L009PrivacyPresenceFilter.PROP_ENABLED);
+      } else {
+        System.setProperty(L009PrivacyPresenceFilter.PROP_ENABLED, previous);
+      }
+    }
+  }
+
+  private void testCacheInvalidationBoundaries(Database db) throws Exception {
+    AtomicLong fakeNow = new AtomicLong(200_000L);
+    L009PrivacyPresenceFilter ttlFilter = new L009PrivacyPresenceFilter(
+        fakeNow::get, 3_000L, 60_000L, 5, 5, 5);
+    L009PrivacyPresenceFilter zeroTtlFilter = new L009PrivacyPresenceFilter(
+        fakeNow::get, 0L, 60_000L, 5, 5, 5);
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      // Populate cache at t=200_000 (expiresAt=203_000) via (ACCT_A, ACCT_B).
+      check(!ttlFilter.checkTownAoiVisible(conn, ACCT_A, ACCT_B),
+          "initial lookup should cache blocked=true");
+      check(!zeroTtlFilter.checkTownAoiVisible(conn, ACCT_A, ACCT_B),
+          "zero-TTL filter should see active block");
+
+      // Remove block in DB without invalidating cache yet.
+      st.execute("DELETE FROM p12_friend_relation WHERE character_id=302 AND relation_type='BLOCKED'");
+
+      // Zero-TTL filter observes unblock immediately.
+      check(zeroTtlFilter.checkTownAoiVisible(conn, ACCT_A, ACCT_B),
+          "zero-TTL filter must reflect DB unblock immediately without invalidation");
+
+      // Non-positive and self-pair invalidations must be safe no-ops and preserve (ACCT_A, ACCT_B).
+      ttlFilter.invalidatePair(0L, ACCT_B);
+      ttlFilter.invalidatePair(ACCT_A, -1L);
+      ttlFilter.invalidatePair(ACCT_A, ACCT_A);
+      fakeNow.set(202_999L);
+      check(!ttlFilter.checkTownAoiVisible(conn, ACCT_B, ACCT_A),
+          "cache must hold at expiresAtMs - 1 despite invalidation no-ops");
+
+      // At exact expiresAtMs boundary, entry expires and re-queries DB.
+      fakeNow.set(203_000L);
+      check(ttlFilter.checkTownAoiVisible(conn, ACCT_B, ACCT_A),
+          "cache entry must expire at exact expiresAtMs boundary");
+
+      // Re-insert block and verify reverse-order invalidatePair(B, A) clears entry cached as (A, B).
+      st.execute("INSERT INTO p12_friend_relation(character_id, target_name, relation_type, memo, updated_at) "
+          + "VALUES (302, 'BobAlt', 'BLOCKED', '', 203000)");
+      check(ttlFilter.checkTownAoiVisible(conn, ACCT_A, ACCT_B),
+          "cached unblocked=false should hold before explicit invalidation");
+      ttlFilter.invalidatePair(ACCT_B, ACCT_A);
+      check(!ttlFilter.checkTownAoiVisible(conn, ACCT_A, ACCT_B),
+          "reverse-order invalidatePair(B, A) must clear cache populated via (A, B)");
+      check(!ttlFilter.checkTownAoiVisible(conn, ACCT_B, ACCT_A),
+          "symmetric lookup (B, A) must also see refreshed block state");
     }
   }
 

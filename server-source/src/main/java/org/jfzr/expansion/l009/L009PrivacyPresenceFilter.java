@@ -1,6 +1,6 @@
 /* 【模块职责】提供全账号双向好友清理、短TTL黑名单可见性过滤（好友/详情/组队/城镇AOI）与防枚举滑动窗口限流脱敏守卫。
  * 【上游入口与下游输出】供 FriendLedger、FriendQueries、FriendPushBridge、P12TownOtherPlayerDetailService、PartyDirectoryOps、TownServiceRouter 与 FriendRequests 挂载调用；只读复用 FriendLedger.isBlockedBetweenAccounts，自举 l009_enum_rate_audit。
- * 【线程模型与不变量】并发安全（ConcurrentHashMap 缓存与按账号-操作码细粒度锁）；AOI 热路径优先读内存缓存，DB 异常安全降级不阻塞主线程；黑名单与限流拒绝回执统一不可区分。
+ * 【线程模型与不变量】并发安全（ConcurrentHashMap 缓存与按账号-操作码细粒度锁）；AOI 热路径优先读内存缓存，DB 异常安全降级不阻塞主线程；支持 -Djfzr.l009.enabled=false 与运行期开关一键降级；黑名单与限流拒绝回执统一不可区分。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改过滤或限流逻辑后执行 python3 server-source/build.py 并运行 org.jfzr.expansion.L009PrivacyPresenceFilterTest。
  */
 
@@ -29,6 +29,7 @@ import org.slf4j.LoggerFactory;
 public final class L009PrivacyPresenceFilter {
   private static final Logger log = LoggerFactory.getLogger(L009PrivacyPresenceFilter.class);
 
+  public static final String PROP_ENABLED = "jfzr.l009.enabled";
   public static final long DEFAULT_CACHE_TTL_MS = 3_000L;
   public static final long DEFAULT_RATE_WINDOW_MS = 60_000L;
   public static final int DEFAULT_SEARCH_ACCOUNT_LIMIT = 10;
@@ -94,7 +95,11 @@ public final class L009PrivacyPresenceFilter {
   }
 
   public static boolean isEnabled() {
-    return enabled;
+    if (!enabled) {
+      return false;
+    }
+    String raw = System.getProperty(PROP_ENABLED);
+    return raw == null || Boolean.parseBoolean(raw.trim());
   }
 
   public static void setEnabled(boolean value) {
@@ -167,7 +172,7 @@ public final class L009PrivacyPresenceFilter {
 
   public List<Integer> purgeFriendlyRelations(
       Connection conn, long actorAccountId, long targetAccountId) throws SQLException {
-    if (!enabled || conn == null || actorAccountId <= 0L
+    if (!isEnabled() || conn == null || actorAccountId <= 0L
         || targetAccountId <= 0L || actorAccountId == targetAccountId) {
       return List.of();
     }
@@ -208,7 +213,7 @@ public final class L009PrivacyPresenceFilter {
     if (items == null || items.isEmpty() || accountExtractor == null) {
       return List.of();
     }
-    if (!enabled || viewerAccountId <= 0L) {
+    if (!isEnabled() || viewerAccountId <= 0L) {
       return List.copyOf(items);
     }
     List<T> visible = new ArrayList<>(items.size());
@@ -228,7 +233,7 @@ public final class L009PrivacyPresenceFilter {
 
   public boolean checkPartyDirectoryVisible(
       Connection conn, long viewerAccountId, Collection<Long> memberAccountIds) {
-    if (!enabled || viewerAccountId <= 0L
+    if (!isEnabled() || viewerAccountId <= 0L
         || memberAccountIds == null || memberAccountIds.isEmpty()) {
       return true;
     }
@@ -246,7 +251,7 @@ public final class L009PrivacyPresenceFilter {
   }
 
   public boolean checkTownAoiVisible(Database db, long viewerAccountId, long otherAccountId) {
-    if (!enabled || viewerAccountId <= 0L || otherAccountId <= 0L
+    if (!isEnabled() || viewerAccountId <= 0L || otherAccountId <= 0L
         || viewerAccountId == otherAccountId) {
       return true;
     }
@@ -268,7 +273,7 @@ public final class L009PrivacyPresenceFilter {
 
   public GuardDecision evaluateSocialActionGuard(
       Connection conn, long actorAccountId, long targetAccountId, int opcode) {
-    if (!enabled || actorAccountId <= 0L) {
+    if (!isEnabled() || actorAccountId <= 0L) {
       return GuardDecision.allow();
     }
     if (!tryConsumeRateQuota(actorAccountId, opcode)) {
@@ -284,7 +289,7 @@ public final class L009PrivacyPresenceFilter {
   }
 
   public boolean isMutuallyBlockedCached(Connection conn, long accountA, long accountB) {
-    if (!enabled || accountA <= 0L || accountB <= 0L || accountA == accountB) {
+    if (!isEnabled() || accountA <= 0L || accountB <= 0L || accountA == accountB) {
       return false;
     }
     Boolean cached = readCachedBlock(accountA, accountB);
