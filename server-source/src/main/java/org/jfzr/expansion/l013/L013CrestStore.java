@@ -11,6 +11,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
@@ -363,30 +364,52 @@ final class L013CrestStore {
     if (!tableExists(connection, "p9_traits")) {
       return;
     }
-    if (state.enhanceLevel() > 0) {
-      update(
-          connection,
-          "INSERT INTO p9_traits(owner,k,v) VALUES(?,?,?)"
-              + " ON CONFLICT(owner,k) DO UPDATE SET v=excluded.v",
-          characterId,
-          "enhance:" + state.crestId(),
-          state.enhanceLevel());
-    }
+    Set<Long> owners = resolveAccountCharacterIds(connection, state.accountId(), characterId);
+    String enhanceKey = "enhance:" + state.crestId();
+    String growthKey = "growth:" + state.crestId();
     int totalGrowth = state.totalGrowth();
-    if (totalGrowth > 0) {
+    for (long ownerId : owners) {
+      syncTraitValue(connection, ownerId, enhanceKey, state.enhanceLevel());
+      syncTraitValue(connection, ownerId, growthKey, totalGrowth);
+    }
+  }
+
+  private static Set<Long> resolveAccountCharacterIds(
+      Connection connection, long accountId, long characterId) throws SQLException {
+    Set<Long> owners = new LinkedHashSet<>();
+    if (characterId > 0) {
+      owners.add(characterId);
+    }
+    if (accountId <= 0 || !tableExists(connection, "game_character")) {
+      return owners;
+    }
+    try (PreparedStatement ps =
+        connection.prepareStatement("SELECT id FROM game_character WHERE account_id=?")) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          long id = rs.getLong(1);
+          if (id > 0) {
+            owners.add(id);
+          }
+        }
+      }
+    }
+    return owners;
+  }
+
+  private static void syncTraitValue(
+      Connection connection, long ownerId, String key, int value) throws SQLException {
+    if (value > 0) {
       update(
           connection,
           "INSERT INTO p9_traits(owner,k,v) VALUES(?,?,?)"
               + " ON CONFLICT(owner,k) DO UPDATE SET v=excluded.v",
-          characterId,
-          "growth:" + state.crestId(),
-          totalGrowth);
+          ownerId,
+          key,
+          value);
     } else {
-      update(
-          connection,
-          "DELETE FROM p9_traits WHERE owner=? AND k=?",
-          characterId,
-          "growth:" + state.crestId());
+      update(connection, "DELETE FROM p9_traits WHERE owner=? AND k=?", ownerId, key);
     }
   }
 

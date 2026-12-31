@@ -5,7 +5,8 @@
 | 文件路径 | 职责 | 依赖关系 |
 | --- | --- | --- |
 | `server-source/src/main/java/org/jfzr/expansion/l013/L013CrestOwnershipResolver.java` | 只读联合校验 `p4_account_collection(account_id,'CREST',crest)` 账号级解锁权威源与角色独享 `p9_traits` 进阶读取 | 仅只读 SQLite (`game_character` / `p4_account_collection` / `p9_traits`) |
-| `server-source/src/main/java/org/jfzr/expansion/l013/L013CrestProgressionService.java` | 基于账号解锁门禁执行角色独享 `0x2267`（强化）、`0xAA10`（成长）与 `0x70E6`（重置成长）并递增角色层版本戳 | 依赖 `L013CrestOwnershipResolver`、`L013ScopedPassiveCache` |
+| `server-source/src/main/java/org/jfzr/expansion/l013/L013CrestAdvancementHandler.java` | 账号级 `0x2267`（强化）、`0xAA10`（成长）与 `0x70E6`（付费成长重置）唯一权威线上原子处理器，串行锁 + 单事务写 `l013_crest_advancement` 并同步同号 `p9_traits` 镜像 | 依赖 `L013CrestStore`、`L013CrestCurveTable`、`L013StatusRevisionHook` |
+| `server-source/src/main/java/org/jfzr/expansion/l013/L013CrestProgressionService.java` | 兼容适配层（不再作为独立线上写路径）：内部委派账号级 `L013CrestStore` 落盘 `l013_crest_advancement` 并同步同账号全角色 `p9_traits` 镜像 | 依赖 `L013CrestOwnershipResolver`、`L013CrestStore`、`L013ScopedPassiveCache` |
 | `server-source/src/main/java/org/jfzr/expansion/l013/L013ScopedPassiveCache.java` | 账号共享图鉴层 `(dbFile, resourceRoot, accountId, accountEpoch)` + 角色独享纹章层 `(dbFile, resourceRoot, accountId, characterId, charEpoch)` 双层缓存与原子 `compute` CAS | 只读委派 `CollectionPassiveService.bonuses(...)` 与 `CollectionPassiveService.invalidateAccount(...)` |
 | `server-source/src/test/java/org/jfzr/expansion/L013CrestOwnershipTest.java` | 验证角色 101 登记后同账号小号 102 执行 `0x2267`/`0xAA10`/`0x70E6`、跨账号拒绝与旧库降级 | 独立隔离 SQLite 夹具 |
 | `server-source/src/test/java/org/jfzr/expansion/L013PassiveCacheIsolationTest.java` | 16 线程交错读写/切角/版本失效压测、陈旧快照 CAS 拒绝验证、服务端重启重算零偏差校验 | 独立隔离 SQLite + 临时 XML 目录 |
@@ -16,20 +17,20 @@
 
 ## 2. 次日挂载入口（Wiring Hooks）
 
-### 入口 A：纹章强化/成长/重置拥有权门禁替换
-- **目标文件**：`server-source/src/main/java/org/jfzr/feature/Phase9WireEquipmentCollections.java`
-- **精确位置**：`crest(Phase9Expansion ctx, Connection connection, Phase9Wire.Request request)` 第 `153–171` 行
-- **现状问题**：当前使用 `SELECT v FROM p9_traits WHERE owner=? AND k=?`（单角色校验），导致同账号小号对已登记在 `p4_account_collection` 的纹章被拒绝（`P03 altStatus=1`）。
+### 入口 A：纹章强化（`0x2267`）/ 成长（`0xAA10`）/ 重置（`0x70E6`）唯一总路由接线
+- **目标文件**：`server-source/src/main/java/org/jfzr/feature/Phase9GameplayRouter.java`
+- **权威数据源**：以账号级表 `l013_crest_advancement`（`PRIMARY KEY(account_id, crest_id)`）作为唯一事实来源；写入事务内由 `L013CrestStore.mirrorTraits(...)` 同步刷新或清理同账号全部角色的 `p9_traits` 兼容镜像，不再保留旧 `Phase9WireEquipmentCollections.crest(...)` 单角色写 `p9_traits` 路径。
 - **挂载动作**：
-  1. 将第 `155–157` 行的单角色 `p9_traits` 存在性校验替换为：
+  1. 在 `Phase9GameplayRouter.handle(...)` 派发前拦截 `0x2267` / `0xAA10` / `0x70E6`，统一委托给唯一线上入口 `L013CrestAdvancementHandler.handleOnline(ctx, clientSession, inputPacket)`：
      ```java
-     L013CrestOwnershipResolver.OwnershipDecision decision =
-         L013CrestOwnershipResolver.requireUnlocked(connection, ctx.owner, item);
+     if (org.jfzr.expansion.l013.L013CrestAdvancementHandler.handleOnline(ctx, clientSession, inputPacket)) {
+       return true;
+     }
      ```
-  2. 保留第 `158–171` 行向当前角色 `ctx.owner` 写入 `enhance:<item>` / `growth:<item>` 或删除 `growth:<item>` 的角色独享语义。
-  3. 事务提交后（建议在 `Phase9GameplayRouter.java` 第 `124–129` 行提交确认分支）：
+  2. 在 `Phase9GameplayRouter.STATUS_SYNC_OPCODES` 白名单中补入纹章进阶协议号（`0x2267, 0xAA10, 0x70E6`），确保状态同步通道与在线回推一致。
+  3. 事务提交后（`Phase9GameplayRouter.java` 提交确认分支）：
      - `0x5B01` 成功后调用 `L013ScopedPassiveCache.shared().onCollectionChanged(accountId)`；
-     - `0x2267` / `0xAA10` / `0x70E6` 成功后调用 `L013ScopedPassiveCache.shared().onCharacterCrestChanged(accountId, characterId)`。
+     - `0x2267` / `0xAA10` / `0x70E6` 由 `L013CrestAdvancementHandler` 完成提交后刷新 `L013StatusRevisionHook` 并可联动 `L013ScopedPassiveCache.shared().onCharacterCrestChanged(accountId, characterId)`。
 
 ### 入口 B：角色面板属性汇总接入双层缓存
 - **目标文件**：`server-source/src/main/java/org/jfzr/game/PlayerStatusCalculator.java`
@@ -111,7 +112,7 @@
 - `server-source/src/main/java/org/jfzr/expansion/l013/L013SyncItemCollectionCodec.java`
   - 依据 `opcodes.csv:994` 与 `p12_s2c_catalog.tsv:227` (`40885`, `ItemCollectionList|map|46418|52878`) 编码/解码 `0x9FB5` (`SyncItemCollectionInfo`)，合并 `p4_account_collection` 与 `p9_book` 并强制单包体积上限（默认 `32768` 字节，支持分片）。
 - `server-source/src/main/java/org/jfzr/expansion/l013/L013PartialCrestSnapshotBuilder.java`
-  - 依据 `native_structured_schema.xml:49` 与 `p12_s2c_catalog.tsv:23` (`42893`, `CrestInfos|map|58990|52878`, `PetStorageInfos|array|33899|14652`)，只读 `p9_traits` 与 `p4_account_collection` 构建非空 `0xA78D` (`PartialListPlayersCrestInfos`) 快照。
+  - 依据 `native_structured_schema.xml:49` 与 `p12_s2c_catalog.tsv:23` (`42893`, `CrestInfos|map|58990|52878`, `PetStorageInfos|array|33899|14652`)，优先直读账号级权威表 `l013_crest_advancement` 与 `p4_account_collection`（无表或无行时平滑降级读 `p9_traits`），构建非空 `0xA78D` (`PartialListPlayersCrestInfos`) 快照。
 
 ## 2. 次日 2 行挂载点
 
@@ -214,26 +215,18 @@ JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
 
 <!-- Merged from PR #1015 -->
 
-# L013 纹章阶梯进阶与被动精算次日接线清单
+# L013 纹章阶梯进阶被动精算与建表接线补充
 
-本模块位于独立无冲突扩展包 `org.jfzr.expansion.l013`，次日合入主干时仅需在两处共享入口完成以下 2 行标准注册：
+> `0x2267` / `0xAA10` / `0x70E6` 的总路由与 `STATUS_SYNC_OPCODES` 唯一挂载入口已统一收拢至上文「入口 A（`Phase9GameplayRouter.java` -> `L013CrestAdvancementHandler.handleOnline(ctx, clientSession, inputPacket)`）」。以下为同模块的被动精算与建表挂点：
 
-## 1. 总路由与状态同步白名单接入（`Phase9GameplayRouter.java`）
-
-1. 在 `Phase9GameplayRouter.handle(...)` 派发前拦截 `0x2267` / `0xAA10` / `0x70E6` 并委托给 L013 原子处理器：
-   ```java
-   if (org.jfzr.expansion.l013.L013CrestAdvancementHandler.handleOnline(ctx, clientSession, inputPacket)) { return true; }
-   ```
-2. 在 `Phase9GameplayRouter.STATUS_SYNC_OPCODES` 白名单中补入纹章进阶协议号（`0x2267, 0xAA10, 0x70E6`），确保状态同步通道与在线回推一致。
-
-## 2. 被动属性汇总与面板精算接入（`CollectionPassiveService.java`）
+## 1. 被动属性汇总与面板精算接入（`CollectionPassiveService.java`）
 
 在 `CollectionPassiveService.bonuses(Database db, String resourceRoot, long characterId)` 返回前合并 L013 纹章强化/成长阶梯被动（非递归调用）：
 ```java
 return org.jfzr.expansion.l013.L013CrestPassiveAggregator.mergeInto(db, characterId, CollectionPassiveCache.resolveBonuses(db, resourceRoot, characterId));
 ```
 
-## 3. 启动建表与触发器安装（可选，Handler 首次写事务亦会幂等建表）
+## 2. 启动建表与触发器安装（可选，Handler 首次写事务亦会幂等建表）
 
 在 `Phase9Endgame.install(Database db)` 末尾追加：
 ```java

@@ -19,6 +19,8 @@ import org.jfzr.expansion.l013.L013CrestOwnershipResolver.OwnershipDecision;
 import org.jfzr.expansion.l013.L013CrestOwnershipResolver.Source;
 import org.jfzr.expansion.l013.L013CrestProgressionService;
 import org.jfzr.expansion.l013.L013CrestProgressionService.ProgressionResult;
+import org.jfzr.expansion.l013.L013PartialCrestSnapshotBuilder;
+import org.jfzr.expansion.l013.L013PartialCrestSnapshotBuilder.CrestInfo;
 import org.jfzr.expansion.l013.L013ScopedPassiveCache;
 
 public final class L013CrestOwnershipTest {
@@ -76,25 +78,43 @@ public final class L013CrestOwnershipTest {
           L013CrestProgressionService.growCrest(db, 102L, "crest_north", 2, 6, cache);
       check(growth2.newLevel() == 10, "alt char 102 0xAA10 cumulative growth = 10");
 
-      // 验证持久层：角色 102 有独立进阶，角色 101 未被污染
+      // 验证持久层：账号级 l013_crest_advancement 唯一事实来源与同账号 p9_traits 镜像同步一致
       check(readTrait(db, 102L, "enhance:crest_north") == 5, "db persist enhance=5 for char 102");
       check(readTrait(db, 102L, "growth:crest_north") == 10, "db persist growth=10 for char 102");
-      check(readTrait(db, 101L, "enhance:crest_north") == 0, "char 101 enhance untouched");
-      check(readTrait(db, 101L, "growth:crest_north") == 0, "char 101 growth untouched");
+      check(readTrait(db, 101L, "enhance:crest_north") == 5, "char 101 enhance synced with account");
+      check(readTrait(db, 101L, "growth:crest_north") == 10, "char 101 growth synced with account");
 
-      // 验证角色层版本戳仅递增角色 102，不影响角色 101 或账号层
+      CrestInfo mainSnapBeforeReset =
+          L013PartialCrestSnapshotBuilder.loadCrestInfos(db, 1L, 101L).get(0);
+      CrestInfo altSnapBeforeReset =
+          L013PartialCrestSnapshotBuilder.loadCrestInfos(db, 1L, 102L).get(0);
+      check(
+          mainSnapBeforeReset.enhanceLevel() == 5
+              && mainSnapBeforeReset.growthStage() == 10
+              && altSnapBeforeReset.enhanceLevel() == 5
+              && altSnapBeforeReset.growthStage() == 10,
+          "main and alt 0xA78D crest infos match account enhance=5 growth=10");
+
+      // 验证角色层版本戳仅递增操作角色 102，不影响账号层
       check(cache.characterEpoch(1L, 102L) == initialAltEpoch + 4, "alt charEpoch bumped 4 times");
       check(cache.characterEpoch(1L, 101L) == initialMainEpoch, "main charEpoch unchanged");
       check(cache.accountEpoch(1L) == initialAccountEpoch, "accountEpoch unchanged");
 
-      // 验证 0x70E6 重置成长只清空 growth，不清空 enhance
+      // 验证 0x70E6 重置成长清空同账号全角色 growth，保留 enhance
       ProgressionResult reset =
           L013CrestProgressionService.resetCrestGrowth(db, 102L, "crest_north", cache);
       check(reset.opcode() == L013CrestProgressionService.OPCODE_GROWTH_RESET_CREST
               && reset.delta() == 1 && reset.newLevel() == 0,
           "alt char 102 0x70E6 growth reset succeeded");
-      check(readTrait(db, 102L, "growth:crest_north") == 0, "db growth cleared after 0x70E6");
-      check(readTrait(db, 102L, "enhance:crest_north") == 5, "db enhance preserved after 0x70E6");
+      check(readTrait(db, 102L, "growth:crest_north") == 0, "char 102 growth cleared after 0x70E6");
+      check(readTrait(db, 101L, "growth:crest_north") == 0, "char 101 growth cleared after 0x70E6");
+      check(readTrait(db, 102L, "enhance:crest_north") == 5, "char 102 enhance preserved after 0x70E6");
+      check(readTrait(db, 101L, "enhance:crest_north") == 5, "char 101 enhance preserved after 0x70E6");
+      CrestInfo mainSnapAfterReset =
+          L013PartialCrestSnapshotBuilder.loadCrestInfos(db, 1L, 101L).get(0);
+      check(
+          mainSnapAfterReset.enhanceLevel() == 5 && mainSnapAfterReset.growthStage() == 0,
+          "char 101 snapshot growth=0 enhance=5 after char 102 reset");
 
       verifyReadOnlyProgressionAndRejections(db, cache);
     }

@@ -1,7 +1,7 @@
-// 【模块职责】基于账号共享解锁权威校验，执行角色独享纹章强化(0x2267)、成长(0xAA10)与重置(0x70E6)。
-// 【上游入口与下游输出】由次日接线入口及测试调用，读 p4_account_collection，写目标角色 p9_traits 并刷新角色层版本戳。
-// 【线程模型与不变量】每次写操作在 BEGIN IMMEDIATE 事务内原子校验并提交；仅影响当前角色进阶，不污染同账号其他角色。
-// 【安全修改指南（供人类与轻量 AI 阅读）】修改进阶边界后复跑 L013CrestOwnershipTest 与 L013PassiveCacheIsolationTest。
+// 【模块职责】兼容适配层：不再作为独立写路径，将强化(0x2267)、成长(0xAA10)与重置(0x70E6)统一收拢至账号级 l013_crest_advancement 存储。
+// 【上游入口与下游输出】线上唯一入口为 L013CrestAdvancementHandler.handleOnline；本类仅保留轻量签名并委派 L013CrestStore 落盘与同账号 p9_traits 镜像同步。
+// 【线程模型与不变量】每次写操作在 BEGIN IMMEDIATE 事务内原子校验并提交，以 (account_id, crest_id) 为唯一事实来源，同账号全角色共享一致状态。
+// 【安全修改指南（供人类与轻量 AI 阅读）】变更后复跑 L013CrestOwnershipTest、L013CrestAdvancementTest 与 L013PassiveCacheIsolationTest。
 package org.jfzr.expansion.l013;
 
 import java.sql.Connection;
@@ -9,12 +9,18 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.Objects;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l013.L013CrestStore.CrestState;
 
 /**
- * Character-scoped crest progression executor gated by {@link L013CrestOwnershipResolver} and
- * synchronized with {@link L013ScopedPassiveCache}.
+ * Compatibility adapter over account-scoped {@link L013CrestStore} ({@code l013_crest_advancement})
+ * gated by {@link L013CrestOwnershipResolver} and synchronized with {@link L013ScopedPassiveCache}.
+ *
+ * <p>This class is no longer an independent online write path; online routing for {@code 0x2267},
+ * {@code 0xAA10}, and {@code 0x70E6} must go exclusively through {@link
+ * L013CrestAdvancementHandler#handleOnline}.
  */
 public final class L013CrestProgressionService {
   public static final int OPCODE_ENHANCE_CREST = 0x2267;
@@ -42,6 +48,7 @@ public final class L013CrestProgressionService {
     try (Connection connection = db.open();
         Statement statement = connection.createStatement()) {
       statement.execute(ENSURE_TRAITS_SQL);
+      L013CrestStore.ensureSchema(connection);
     }
   }
 
@@ -56,8 +63,8 @@ public final class L013CrestProgressionService {
     if (materialCount <= 0) {
       throw new IllegalArgumentException("Enhancement materialCount must be positive");
     }
-    return mutateTrait(
-        db, OPCODE_ENHANCE_CREST, characterId, crestId, "enhance:", materialCount, cache);
+    return mutateAccountCrest(
+        db, OPCODE_ENHANCE_CREST, characterId, crestId, -1, materialCount, cache);
   }
 
   public static ProgressionResult growCrest(
@@ -73,55 +80,43 @@ public final class L013CrestProgressionService {
       throw new IllegalArgumentException(
           "Invalid growth parameters: tier=" + tier + ", amount=" + amount);
     }
-    return mutateTrait(db, OPCODE_GROWTH_CREST, characterId, crestId, "growth:", amount, cache);
+    return mutateAccountCrest(db, OPCODE_GROWTH_CREST, characterId, crestId, tier, amount, cache);
   }
 
   public static ProgressionResult resetCrestGrowth(
       Database db, long characterId, String crestId, L013ScopedPassiveCache cache)
       throws SQLException {
     Objects.requireNonNull(db, "db");
-    long accountId;
-    int deleted;
-    try (Connection connection = db.open()) {
-      beginImmediate(connection);
-      try {
-        L013CrestOwnershipResolver.OwnershipDecision decision =
-            L013CrestOwnershipResolver.requireUnlocked(connection, characterId, crestId);
-        accountId = decision.accountId();
-        deleted = deleteTrait(connection, characterId, "growth:" + decision.crestId());
-        commit(connection);
-      } catch (SQLException | RuntimeException failure) {
-        rollbackQuietly(connection, failure);
-        throw failure;
-      }
-    }
-    notifyCharacterCache(cache, accountId, characterId);
-    return new ProgressionResult(
-        OPCODE_GROWTH_RESET_CREST, accountId, characterId, crestId.strip(), deleted, 0);
+    return mutateAccountCrest(db, OPCODE_GROWTH_RESET_CREST, characterId, crestId, -1, 0, cache);
   }
 
-  private static ProgressionResult mutateTrait(
+  private static ProgressionResult mutateAccountCrest(
       Database db,
       int opcode,
       long characterId,
       String crestId,
-      String keyPrefix,
-      int delta,
+      int tier,
+      int amount,
       L013ScopedPassiveCache cache)
       throws SQLException {
     long accountId;
+    int delta;
     int newLevel;
     String normalizedCrest;
     try (Connection connection = db.open()) {
       beginImmediate(connection);
       try {
+        L013CrestStore.ensureSchema(connection);
         L013CrestOwnershipResolver.OwnershipDecision decision =
             L013CrestOwnershipResolver.requireUnlocked(connection, characterId, crestId);
         accountId = decision.accountId();
         normalizedCrest = decision.crestId();
-        String traitKey = keyPrefix + normalizedCrest;
-        upsertTrait(connection, characterId, traitKey, delta);
-        newLevel = readTrait(connection, characterId, traitKey);
+        int[] outcome =
+            accountId > 0
+                ? applyViaAccountStore(connection, accountId, characterId, normalizedCrest, opcode, tier, amount)
+                : applyLegacyTraitOnly(connection, characterId, normalizedCrest, opcode, amount);
+        delta = outcome[0];
+        newLevel = outcome[1];
         commit(connection);
       } catch (SQLException | RuntimeException failure) {
         rollbackQuietly(connection, failure);
@@ -130,6 +125,53 @@ public final class L013CrestProgressionService {
     }
     notifyCharacterCache(cache, accountId, characterId);
     return new ProgressionResult(opcode, accountId, characterId, normalizedCrest, delta, newLevel);
+  }
+
+  private static int[] applyViaAccountStore(
+      Connection connection,
+      long accountId,
+      long characterId,
+      String crestId,
+      int opcode,
+      int tier,
+      int amount)
+      throws SQLException {
+    CrestState before = L013CrestStore.loadState(connection, accountId, crestId, 1);
+    long nowSec = Instant.now().getEpochSecond();
+    if (opcode == OPCODE_ENHANCE_CREST) {
+      int nextEnhance = Math.addExact(before.enhanceLevel(), amount);
+      CrestState after =
+          new CrestState(
+              accountId, crestId, before.starTier(), nextEnhance, L013CrestStore.copySlots(before.slotGrowths()));
+      L013CrestStore.saveState(connection, characterId, after, nowSec);
+      return new int[] {amount, nextEnhance};
+    }
+    if (opcode == OPCODE_GROWTH_CREST) {
+      int[] nextSlots = L013CrestStore.copySlots(before.slotGrowths());
+      nextSlots[tier] = Math.addExact(nextSlots[tier], amount);
+      CrestState after =
+          new CrestState(accountId, crestId, before.starTier(), before.enhanceLevel(), nextSlots);
+      L013CrestStore.saveState(connection, characterId, after, nowSec);
+      return new int[] {amount, after.totalGrowth()};
+    }
+    int resetFlag = before.totalGrowth() > 0 ? 1 : 0;
+    CrestState after =
+        new CrestState(
+            accountId, crestId, before.starTier(), before.enhanceLevel(), new int[L013CrestCurveTable.SLOT_COUNT]);
+    L013CrestStore.saveState(connection, characterId, after, nowSec);
+    return new int[] {resetFlag, 0};
+  }
+
+  private static int[] applyLegacyTraitOnly(
+      Connection connection, long characterId, String crestId, int opcode, int amount)
+      throws SQLException {
+    if (opcode == OPCODE_GROWTH_RESET_CREST) {
+      int deleted = deleteTrait(connection, characterId, "growth:" + crestId);
+      return new int[] {deleted, 0};
+    }
+    String key = (opcode == OPCODE_ENHANCE_CREST ? "enhance:" : "growth:") + crestId;
+    upsertTrait(connection, characterId, key, amount);
+    return new int[] {amount, readTrait(connection, characterId, key)};
   }
 
   private static void notifyCharacterCache(

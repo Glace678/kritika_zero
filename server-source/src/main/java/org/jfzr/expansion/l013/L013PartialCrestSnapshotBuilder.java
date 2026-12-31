@@ -1,7 +1,7 @@
 // 【模块职责】依据 native_structured_schema.xml:49 与 0xA78D (42893) 定义构建非空 CrestInfos 快照并支持严格解码。
-// 【上下游】只读 p9_traits 与 p4_account_collection；输出标准 S2C 0xA78D 帧替代空数组占位。
+// 【上下游】优先直读账号级权威表 l013_crest_advancement 与 p4_account_collection，无表或无行时平滑降级读 p9_traits；输出标准 S2C 0xA78D 帧。
 // 【线程模型与不变量】严格只读、无状态；编码包体受 maxPacketBytes 上限约束，往返解码零字节偏差。
-// 【修改后的验证入口】编译 server-source/build.py 后运行 org.jfzr.expansion.L013BookmarkAndSyncTest。
+// 【修改后的验证入口】编译 server-source/build.py 后运行 org.jfzr.expansion.L013BookmarkAndSyncTest 与 L013CrestAdvancementTest。
 
 package org.jfzr.expansion.l013;
 
@@ -67,6 +67,7 @@ public final class L013PartialCrestSnapshotBuilder {
     LinkedHashMap<String, MutableCrest> crests = new LinkedHashMap<>();
     try (Connection conn = db.open()) {
       readAccountCrests(conn, accountId, crests);
+      readAccountAdvancements(conn, accountId, crests);
       readCharacterTraits(conn, characterId, crests);
     }
     return crests.values().stream()
@@ -210,6 +211,7 @@ public final class L013PartialCrestSnapshotBuilder {
     int unlockCount;
     int enhanceLevel;
     int growthStage;
+    boolean authoritative;
 
     MutableCrest(String crestId) {
       this.crestId = crestId;
@@ -240,6 +242,36 @@ public final class L013PartialCrestSnapshotBuilder {
         }
       }
     }
+  }
+
+  private static void readAccountAdvancements(
+      Connection conn, long accountId, Map<String, MutableCrest> crests) throws SQLException {
+    if (!TradeModels.tableExists(conn, "l013_crest_advancement")) {
+      return;
+    }
+    String sql =
+        "SELECT crest_id, enhance_level,"
+            + " (slot0_growth + slot1_growth + slot2_growth + slot3_growth)"
+            + " FROM l013_crest_advancement WHERE account_id=? ORDER BY crest_id";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          applyAdvancementRow(rs.getString(1), rs.getInt(2), rs.getInt(3), crests);
+        }
+      }
+    }
+  }
+
+  private static void applyAdvancementRow(
+      String id, int enhanceLevel, int totalGrowth, Map<String, MutableCrest> crests) {
+    if (id == null || id.isBlank()) {
+      return;
+    }
+    MutableCrest entry = crests.computeIfAbsent(id, MutableCrest::new);
+    entry.enhanceLevel = Math.max(0, enhanceLevel);
+    entry.growthStage = Math.max(0, totalGrowth);
+    entry.authoritative = true;
   }
 
   private static void readCharacterTraits(
@@ -274,13 +306,17 @@ public final class L013PartialCrestSnapshotBuilder {
       String id = key.substring("enhance:".length());
       if (!id.isBlank()) {
         MutableCrest entry = crests.computeIfAbsent(id, MutableCrest::new);
-        entry.enhanceLevel = Math.max(entry.enhanceLevel, value);
+        if (!entry.authoritative) {
+          entry.enhanceLevel = Math.max(entry.enhanceLevel, value);
+        }
       }
     } else if (key.startsWith("growth:")) {
       String id = key.substring("growth:".length());
       if (!id.isBlank()) {
         MutableCrest entry = crests.computeIfAbsent(id, MutableCrest::new);
-        entry.growthStage = Math.max(entry.growthStage, value);
+        if (!entry.authoritative) {
+          entry.growthStage = Math.max(entry.growthStage, value);
+        }
       }
     }
   }

@@ -390,6 +390,96 @@ public final class L013BookmarkAndSyncTest {
     }
   }
 
+  private static void testAccountAdvancementSnapshotAndLegacyFallback(Path tempDir)
+      throws Exception {
+    // 1) Legacy DB without l013_crest_advancement smoothly falls back to p4_account_collection + p9_traits
+    Path legacyPath = tempDir.resolve("l013-legacy.db");
+    try (Database legacyDb =
+        new Database(legacyPath.toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      try (Connection conn = legacyDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE p4_account_collection("
+                + "account_id INTEGER, category TEXT, collection_id TEXT,"
+                + " PRIMARY KEY(account_id, category, collection_id))");
+        st.execute(
+            "CREATE TABLE p9_traits(owner INTEGER, k TEXT, v INTEGER NOT NULL, PRIMARY KEY(owner,k))");
+        st.execute("INSERT INTO p4_account_collection VALUES(1000, 'CREST', 'Crest_Legacy')");
+        st.execute("INSERT INTO p9_traits VALUES(101, 'enhance:Crest_Legacy', 3)");
+        st.execute("INSERT INTO p9_traits VALUES(101, 'growth:Crest_Legacy', 2)");
+      }
+      Packet legacyPacket =
+          L013PartialCrestSnapshotBuilder.buildPacket(
+              legacyDb, 1000L, 101L, "acc1000", "LegacyHero");
+      L013PartialCrestSnapshotBuilder.Snapshot legacySnap =
+          L013PartialCrestSnapshotBuilder.decode(legacyPacket);
+      check(legacySnap.crestInfos().size() == 1, "legacy fallback returns non-empty snapshot");
+      CrestInfo legacyCrest = legacySnap.crestInfos().get(0);
+      check(
+          "Crest_Legacy".equals(legacyCrest.crestId())
+              && legacyCrest.enhanceLevel() == 3
+              && legacyCrest.growthStage() == 2,
+          "legacy fallback reads enhance=3 growth=2 from p9_traits");
+    }
+
+    // 2) Account-level l013_crest_advancement is authoritative across characters and never overwritten by stale p9_traits
+    Path authPath = tempDir.resolve("l013-auth.db");
+    try (Database authDb =
+        new Database(authPath.toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      try (Connection conn = authDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE p4_account_collection("
+                + "account_id INTEGER, category TEXT, collection_id TEXT,"
+                + " PRIMARY KEY(account_id, category, collection_id))");
+        st.execute(
+            "CREATE TABLE p9_traits(owner INTEGER, k TEXT, v INTEGER NOT NULL, PRIMARY KEY(owner,k))");
+        st.execute(
+            "CREATE TABLE l013_crest_advancement("
+                + "account_id INTEGER NOT NULL, character_id INTEGER NOT NULL,"
+                + " crest_id TEXT NOT NULL, star_tier INTEGER NOT NULL,"
+                + " enhance_level INTEGER NOT NULL DEFAULT 0,"
+                + " slot0_growth INTEGER NOT NULL DEFAULT 0, slot1_growth INTEGER NOT NULL DEFAULT 0,"
+                + " slot2_growth INTEGER NOT NULL DEFAULT 0, slot3_growth INTEGER NOT NULL DEFAULT 0,"
+                + " updated_at INTEGER NOT NULL DEFAULT 0,"
+                + " PRIMARY KEY(account_id, crest_id))");
+        st.execute("INSERT INTO p4_account_collection VALUES(1000, 'CREST', 'Crest_Shared')");
+        st.execute(
+            "INSERT INTO l013_crest_advancement VALUES(1000, 101, 'Crest_Shared', 1, 5, 1, 1, 1, 0, 100)");
+        // Stale p9_traits on char 101 must not override authoritative table
+        st.execute("INSERT INTO p9_traits VALUES(101, 'growth:Crest_Shared', 9)");
+      }
+
+      // Char 102 (no p9_traits) reads enhance=5, growth=3 directly from l013_crest_advancement
+      Packet altPacket =
+          L013PartialCrestSnapshotBuilder.buildPacket(authDb, 1000L, 102L, "acc1000", "Alt102");
+      L013PartialCrestSnapshotBuilder.Snapshot altSnap =
+          L013PartialCrestSnapshotBuilder.decode(altPacket);
+      check(altSnap.crestInfos().size() == 1, "alt 102 receives Crest_Shared");
+      CrestInfo altCrest = altSnap.crestInfos().get(0);
+      check(
+          "Crest_Shared".equals(altCrest.crestId())
+              && altCrest.enhanceLevel() == 5
+              && altCrest.growthStage() == 3,
+          "alt 102 snapshot matches account enhance=5 growth=3");
+
+      // After reset in l013_crest_advancement (growth=0), stale p9_traits growth=9 on char 101 must NOT leak back
+      try (Connection conn = authDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "UPDATE l013_crest_advancement SET slot0_growth=0, slot1_growth=0, slot2_growth=0, slot3_growth=0"
+                + " WHERE account_id=1000 AND crest_id='Crest_Shared'");
+      }
+      Packet mainAfterReset =
+          L013PartialCrestSnapshotBuilder.buildPacket(authDb, 1000L, 101L, "acc1000", "Main101");
+      CrestInfo mainCrest =
+          L013PartialCrestSnapshotBuilder.decode(mainAfterReset).crestInfos().get(0);
+      check(
+          mainCrest.enhanceLevel() == 5 && mainCrest.growthStage() == 0,
+          "authoritative zero growth is not overwritten by stale p9_traits");
+    }
+  }
+
   private static ItemCollectionEntry findCollection(
       List<ItemCollectionEntry> list, String storageKey) {
     for (ItemCollectionEntry entry : list) {
@@ -414,6 +504,7 @@ public final class L013BookmarkAndSyncTest {
     testSync0x9FB5AndChunking(db);
     testPartialCrest0xA78D(db);
     testCrossLoginAndCharacterSwitch(dbPath);
+    testAccountAdvancementSnapshotAndLegacyFallback(tempDir);
 
     System.out.println("L013BookmarkAndSyncTest PASSED (" + assertions + " assertions)");
   }
