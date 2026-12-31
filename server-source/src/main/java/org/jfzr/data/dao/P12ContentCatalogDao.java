@@ -521,8 +521,7 @@ public final class P12ContentCatalogDao {
     }
     String sellableExpr =
         hasColumn(connection, "ItemInfo", "CanSellTotheShop")
-            ? "COALESCE(SUM(CASE WHEN LOWER(COALESCE(CanSellTotheShop,'')) "
-                + "IN ('false','no','0') THEN 0 ELSE 1 END), 0)"
+            ? org.jfzr.redteam.guards.L066_DualRouteShopParityGuard.CAN_SELL_SQL_SUM_EXPR
             : "COUNT(*)";
     appendTripleSummary(
         connection,
@@ -672,11 +671,7 @@ public final class P12ContentCatalogDao {
   }
 
   static boolean parseCanSell(String text) {
-    if (text == null || text.isBlank()) {
-      return true;
-    }
-    String lower = text.trim().toLowerCase(Locale.ROOT);
-    return !("false".equals(lower) || "no".equals(lower) || "0".equals(lower));
+    return org.jfzr.redteam.guards.L066_DualRouteShopParityGuard.isSellableFlag(text);
   }
 
   private static String loadResourceSql(String resourcePath) {
