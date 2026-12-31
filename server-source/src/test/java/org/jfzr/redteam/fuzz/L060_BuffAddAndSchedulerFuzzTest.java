@@ -4,8 +4,12 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】运行前先执行 build.py，使用 javac --release 21 编译后直接运行 main。
 package org.jfzr.redteam.fuzz;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -15,10 +19,19 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.data.Database;
+import org.jfzr.feature.P12CombatStageService;
+import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.Packet;
 import org.jfzr.redteam.guards.L060_BuffAuthorityGuard;
 import org.jfzr.redteam.guards.L060_BuffAuthorityGuard.BuffDecision;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 /**
  * L060 实弹渗透与压测套件（无 JUnit 依赖）。
@@ -39,6 +52,7 @@ public final class L060_BuffAddAndSchedulerFuzzTest {
     runCaseC_FloodAndConcurrentCapacityCaps();
     runCaseD_RefreshConsistencyAndSaturation();
     runCaseE_BaselineReproductionAndNegativeControl();
+    runCaseF_WiredProcessBadgeEchoSuppression();
 
     System.out.println("ALL L060 FUZZ AND STRESS CASES PASS");
   }
@@ -252,27 +266,70 @@ public final class L060_BuffAddAndSchedulerFuzzTest {
     System.out.println("Case D (refresh consistency & saturating addition) PASS");
   }
 
-  /** 用例 E：隔离 BuffTickScheduler 复现 C5 现状基线并核对 Case 8 地板防护阴性对照。 */
+  /** 用例 E：隔离 BuffTickScheduler 验证接线后 C5 拒绝契约（0 时长拒收、500 条洪泛封顶 64、HP 8192 封顶、白名单拒收、刷新一致）与 Case 8 地板阴性对照。 */
   private static void runCaseE_BaselineReproductionAndNegativeControl() {
     long nowMs = 1_000_000L;
     try (BuffTickScheduler scheduler = new BuffTickScheduler(null, null)) {
       BuffTickScheduler.BuffSpec permSpec =
           new BuffTickScheduler.BuffSpec(
               "C5_PERM_ZERO", "debug", 1, 1, 0L, 0L, 0.0, 0.0, Map.of(), true, false);
-      BuffTickScheduler.BuffSnapshot permSnap =
-          scheduler.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, permSpec, nowMs);
-      boolean permZeroObserved = permSnap.endTimeMs() == Long.MAX_VALUE;
+      boolean permZeroRejected = false;
+      try {
+        scheduler.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, permSpec, nowMs);
+      } catch (IllegalArgumentException expected) {
+        permZeroRejected = expected.getMessage() != null
+            && expected.getMessage().contains("PERMANENT_BUFF_DISALLOWED");
+      }
+      require(permZeroRejected, "wired C5 must reject durationMs=0 when global=false");
 
+      int floodAccepted = 0;
+      int floodRejected = 0;
       for (int i = 0; i < 500; i++) {
         BuffTickScheduler.BuffSpec floodSpec =
             new BuffTickScheduler.BuffSpec(
                 "C5_FLOOD_" + i, "debug", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of(), false, false);
-        scheduler.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, floodSpec, nowMs);
+        try {
+          scheduler.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, floodSpec, nowMs);
+          floodAccepted++;
+        } catch (IllegalStateException expected) {
+          floodRejected++;
+        }
       }
       List<BuffTickScheduler.BuffSnapshot> active = scheduler.activeBuffs(PLAYER_SERIAL, nowMs);
       int activeCount = active.size();
-      require(permZeroObserved, "baseline C5 must reproduce perm(dur=0)=true prior to wiring");
-      require(activeCount == 501, "baseline C5 must reproduce flood_500_activeBuffs=501");
+      require(
+          floodAccepted == L060_BuffAuthorityGuard.MAX_BUFFS_PER_ACTOR
+              && floodRejected == 500 - L060_BuffAuthorityGuard.MAX_BUFFS_PER_ACTOR
+              && activeCount <= L060_BuffAuthorityGuard.MAX_BUFFS_PER_ACTOR
+              && activeCount == L060_BuffAuthorityGuard.MAX_BUFFS_PER_ACTOR,
+          "wired C5 500-buff flood must cap at 64, got active=" + activeCount);
+
+      // 叠层刷新必须对齐 existing.spec.durationMs()，而非新入参的短时长
+      BuffTickScheduler.BuffSpec initialRefresh =
+          new BuffTickScheduler.BuffSpec(
+              "C5_REFRESH_SPEC", "buff", 1, 5, 20_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      BuffTickScheduler.BuffSpec mismatchedReapply =
+          new BuffTickScheduler.BuffSpec(
+              "C5_REFRESH_SPEC", "buff", 1, 5, 1_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      scheduler.applyBuff(VICTIM_SERIAL, PLAYER_SERIAL, initialRefresh, nowMs);
+      BuffTickScheduler.BuffSnapshot refreshed =
+          scheduler.applyBuff(VICTIM_SERIAL, PLAYER_SERIAL, mismatchedReapply, nowMs + 5_000L);
+      require(
+          refreshed.endTimeMs() == nowMs + 5_000L + 20_000L,
+          "refresh must align with existing.spec.durationMs()");
+
+      // actorHps 全局容量 8192 封顶，已有角色更新不受影响
+      for (int i = 1; i <= L060_BuffAuthorityGuard.MAX_GLOBAL_ACTOR_HPS + 200; i++) {
+        scheduler.setActorHp(i, 100.0, 100.0);
+      }
+      require(
+          scheduler.actorHp(L060_BuffAuthorityGuard.MAX_GLOBAL_ACTOR_HPS) == 100.0,
+          "actorHps entry 8192 must be accepted");
+      require(
+          scheduler.actorHp(L060_BuffAuthorityGuard.MAX_GLOBAL_ACTOR_HPS + 1) == -1.0,
+          "actorHps entry 8193 must be rejected at cap");
+      scheduler.setActorHp(1, 50.0, 100.0);
+      require(scheduler.actorHp(1) == 50.0, "updating existing actorHp at cap must remain allowed");
 
       // Case 8 阴性对照：BuffTickScheduler.addFloor 既有 Long.MAX_VALUE 与 NaN 防护必须保持有效
       scheduler.addFloor(
@@ -285,10 +342,103 @@ public final class L060_BuffAddAndSchedulerFuzzTest {
       require(acceptedFloors == 0, "Case 8 negative control addFloor must reject invalid floors");
 
       System.out.println(
-          "Case E [baseline C5] perm(dur=0)=" + permZeroObserved
+          "Case E [wired C5] perm(dur=0)_rejected=" + permZeroRejected
               + ", flood_500_activeBuffs=" + activeCount
               + " | [negative C8] accepted=" + acceptedFloors + " PASS");
     }
+
+    // 白名单模式校验：显式注入 allowedBuffIds 时拒绝非白名单 buffId
+    try (BuffTickScheduler whitelisted =
+        new BuffTickScheduler(200L, null, null, Set.of("ALLOWED_BUFF_1"))) {
+      BuffTickScheduler.BuffSpec allowed =
+          new BuffTickScheduler.BuffSpec(
+              "ALLOWED_BUFF_1", "buff", 1, 1, 10_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      BuffTickScheduler.BuffSpec denied =
+          new BuffTickScheduler.BuffSpec(
+              "UNLISTED_BUFF", "buff", 1, 1, 10_000L, 0L, 0.0, 0.0, Map.of(), true, false);
+      require(
+          whitelisted.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, allowed, nowMs).stacks() == 1,
+          "whitelisted buffId must be accepted");
+      boolean rejectedUnlisted = false;
+      try {
+        whitelisted.applyBuff(PLAYER_SERIAL, PLAYER_SERIAL, denied, nowMs);
+      } catch (IllegalArgumentException expected) {
+        rejectedUnlisted = expected.getMessage() != null
+            && expected.getMessage().contains("BUFF_ID_NOT_WHITELISTED");
+      }
+      require(rejectedUnlisted, "non-whitelisted buffId must be rejected when whitelist is configured");
+    }
+  }
+
+  /** 用例 F：直调 P12WaveRouter 验证非单人在线 0xBB4E 回显抑制与离线编解码透传。 */
+  private static void runCaseF_WiredProcessBadgeEchoSuppression() throws Exception {
+    Path dbFile = Files.createTempFile("l060-badge-", ".db");
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbFile.toString(), SoloBalance.VANILLA)) {
+      require(!db.solo().enabled(), "Case F requires solo().enabled() == false");
+      byte[] raw30 = buildBuffAddWirePayload(9001, PLAYER_SERIAL, ItemHash.of("GM_GOD_MODE"), 10, 60.0F);
+
+      Session online = new Session("l060-online", channel, Stage.GAME);
+      online.characterId(1);
+      online.playerSerial(PLAYER_SERIAL);
+      List<Packet> onlineSink = new ArrayList<>();
+      byte[] framed33 = wrapNativeRequest(P12CombatStageService.OP_BUFF_ADD, raw30);
+      boolean onlineHandled = P12WaveRouter.dispatch(
+          db, online, new Packet(P12CombatStageService.OP_BUFF_ADD, framed33), onlineSink::add);
+      require(onlineHandled && onlineSink.isEmpty(),
+          "online 0xBB4E echo must be handled and suppressed when solo disabled");
+
+      Session offline = new Session("l060-offline", null, Stage.GAME);
+      offline.characterId(1);
+      List<Packet> offlineSink = new ArrayList<>();
+      boolean offlineHandled = P12WaveRouter.dispatch(
+          db, offline, new Packet(P12CombatStageService.OP_BUFF_ADD, raw30), offlineSink::add);
+      require(offlineHandled && offlineSink.size() == 1,
+          "offline 0xBB4E codec test must still pass through");
+      Map<String, Object> decoded =
+          P12BinaryWireCodec.decodeReply(
+              P12BinaryWireCodec.route(P12CombatStageService.OP_BUFF_ADD),
+              offlineSink.get(0).body());
+      require(((Number) decoded.get("RandomSeed")).intValue() == 0x13572468,
+          "offline 0xBB4E RandomSeed must round-trip intact");
+      System.out.println("Case F (wired P12CombatStageService 0xBB4E online suppression & offline passthrough) PASS");
+      var engine = P12WaveRouter.batchEngineFor(db);
+      if (engine != null) {
+        engine.close();
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+      Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static byte[] wrapNativeRequest(int opcode, byte[] payload) {
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    body[payload.length] = 1; // seq byte
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    crc = crc16Step(crc, total);
+    crc = crc16Step(crc, total >>> 8);
+    crc = crc16Step(crc, stream);
+    crc = crc16Step(crc, stream >>> 8);
+    crc = crc16Step(crc, opcode);
+    crc = crc16Step(crc, opcode >>> 8);
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crc16Step(crc, body[i]);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return body;
+  }
+
+  private static int crc16Step(int value, int input) {
+    int cur = ((value >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      cur = ((cur << 1) ^ ((cur & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((value << 8) & 0xFFFF) ^ cur;
   }
 
   private static byte[] buildBuffAddWirePayload(
